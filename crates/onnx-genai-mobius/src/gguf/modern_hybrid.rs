@@ -111,6 +111,27 @@ fn profile_for(arch: &str) -> Option<HybridProfile> {
             prefix: "bamba",
             ..base
         },
+        "plamo2" => HybridProfile {
+            prefix: "plamo2",
+            ..base
+        },
+        "zaya1" => HybridProfile {
+            prefix: "zaya1",
+            ..base
+        },
+        "clover_moe" => HybridProfile {
+            prefix: "clover_moe",
+            ..base
+        },
+        "clef" => HybridProfile {
+            prefix: "clef",
+            ..base
+        },
+        "zonos3" => HybridProfile {
+            prefix: "zonos3",
+            rotary_layout: RotaryLayout::AdjacentPairs,
+            ..base
+        },
         _ => return None,
     })
 }
@@ -562,6 +583,14 @@ pub(super) fn resolve(
         });
     }
 
+    let output_norm = if matches!(arch, "lfm2" | "lfm2moe")
+        && !tensors.contains_key("output_norm.weight")
+        && tensors.contains_key("token_embd_norm.weight")
+    {
+        "token_embd_norm.weight".into()
+    } else {
+        "output_norm.weight".into()
+    };
     let sources = DecoderSources {
         hidden,
         context,
@@ -569,7 +598,7 @@ pub(super) fn resolve(
         epsilon,
         activation: profile.activation,
         embedding: "token_embd.weight".into(),
-        output_norm: "output_norm.weight".into(),
+        output_norm,
         output: resolve_output_head(&tensors),
         embedding_gain,
         residual_gain,

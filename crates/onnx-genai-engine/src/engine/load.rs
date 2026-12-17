@@ -1211,9 +1211,11 @@ impl Engine {
                 let native_device =
                     resolve_native_decode_device(config.native_device.clone(), &session_options)?;
                 // An imported GGUF retains original keyed mappings under its
-                // admitted Host authority, including with unscoped plugins.
+                // admitted Host authority for unscoped plugins, while devices
+                // with dedicated Device-tier VRAM authority retain that domain
+                // (`planning.local` still governs Host-side mapped bytes).
                 let domain = if prepared.is_imported() {
-                    DeviceCompatibilityDomain::Host
+                    imported_native_device_domain(&native_device)
                 } else {
                     native_device_domain(&native_device)
                 };
@@ -1860,13 +1862,19 @@ impl Engine {
                 .map_or(0, |(bytes, max_context)| {
                     bytes.saturating_mul(max_context as u64)
                 });
-            let graph = onnx_runtime_loader::load_model(
-                &model_directory.model_path,
-                &config.onnx_load_limits,
-            )
-            .context("loading native graph for recurrent-state memory planning")?;
-            let recurrent_bytes =
-                crate::native_decode::recurrent_state_bytes_from_graph(&graph, decoder_abi)?;
+            let recurrent_bytes = if let Some(imported) = prepared.import() {
+                crate::native_decode::recurrent_state_bytes_from_graph(
+                    &imported.graph,
+                    decoder_abi,
+                )?
+            } else {
+                let graph = onnx_runtime_loader::load_model(
+                    &model_directory.model_path,
+                    &config.onnx_load_limits,
+                )
+                .context("loading native graph for recurrent-state memory planning")?;
+                crate::native_decode::recurrent_state_bytes_from_graph(&graph, decoder_abi)?
+            };
             kv_bytes.saturating_add(recurrent_bytes)
         } else {
             0
@@ -3358,6 +3366,19 @@ fn native_device_domain(
                 index: 0,
             }
         }
+    }
+}
+
+#[cfg(feature = "native-backend")]
+fn imported_native_device_domain(
+    device: &crate::native_decode::NativeDecodeDevice,
+) -> DeviceCompatibilityDomain {
+    match device {
+        crate::native_decode::NativeDecodeDevice::Plugin {
+            plugin_host_resources: None,
+            ..
+        } => DeviceCompatibilityDomain::Host,
+        _ => native_device_domain(device),
     }
 }
 

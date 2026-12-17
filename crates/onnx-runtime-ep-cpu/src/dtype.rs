@@ -1086,10 +1086,10 @@ pub(crate) fn to_dense_borrowed<'a, T: NumericElem>(
         )));
     }
     let len = view.numel();
+    if len == 0 {
+        return Ok(Cow::Borrowed(&[]));
+    }
     if can_borrow_dense::<T>(view) {
-        if len == 0 {
-            return Ok(Cow::Borrowed(&[]));
-        }
         let byte_len = std::alloc::Layout::array::<T>(len)
             .map(|layout| layout.size())
             .map_err(|_| {
@@ -1110,7 +1110,16 @@ pub(crate) fn to_dense_borrowed<'a, T: NumericElem>(
         let data = unsafe { std::slice::from_raw_parts(ptr, len) };
         return Ok(Cow::Borrowed(data));
     }
-    Ok(Cow::Owned(to_dense::<T>(view)?))
+    let mut values = Vec::new();
+    values.try_reserve_exact(len).map_err(|_| {
+        EpError::KernelFailed(format!(
+            "{op}: failed to allocate {len} {:?} elements while materializing strided input; reduce tensor shape",
+            view.dtype
+        ))
+    })?;
+    values.resize(len, T::from_f32_scalar(0.0));
+    to_dense_into(op, view, &mut values)?;
+    Ok(Cow::Owned(values))
 }
 
 /// Borrow a contiguous f32 view zero-copy, or materialize/widen any other
@@ -1119,15 +1128,22 @@ pub(crate) fn to_dense_borrowed<'a, T: NumericElem>(
 pub fn to_dense_f32_widen<'a>(op: &str, view: &'a TensorView<'_>) -> Result<Cow<'a, [f32]>> {
     validate_f32_widen_input(op, view)?;
     let len = view.numel();
+    if len == 0 {
+        return Ok(Cow::Borrowed(&[]));
+    }
     if can_borrow_dense::<f32>(view) {
-        if len == 0 {
-            return Ok(Cow::Borrowed(&[]));
-        }
         // SAFETY: validated, aligned contiguous host Float32 storage lives for this borrow.
         let data = unsafe { std::slice::from_raw_parts(view.data_ptr::<f32>(), len) };
         return Ok(Cow::Borrowed(data));
     }
-    let mut values = vec![0.; len];
+    let mut values = Vec::new();
+    values.try_reserve_exact(len).map_err(|_| {
+        EpError::KernelFailed(format!(
+            "{op}: failed to allocate {len} f32 elements while widening {:?} input; reduce tensor shape",
+            view.dtype
+        ))
+    })?;
+    values.resize(len, 0.0);
     to_dense_f32_widen_into(op, view, &mut values)?;
     Ok(Cow::Owned(values))
 }

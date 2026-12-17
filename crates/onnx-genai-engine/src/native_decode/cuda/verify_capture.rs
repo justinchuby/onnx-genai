@@ -58,6 +58,9 @@ impl NativeDecodeSession {
             if !state.graph_enabled || state.verify_width.is_some() {
                 return Ok(());
             }
+            if state.logits_indices_binding.is_some() {
+                return Ok(());
+            }
             if state.position_ids_binding.is_some() && state.position_rank != 1 {
                 return Ok(());
             }

@@ -67,6 +67,14 @@ pub(super) fn hash_gguf_shared_compiler_sources(hash: &mut sha2::Sha256) {
     }
 }
 
+#[cfg(feature = "native-backend")]
+#[derive(Clone, Copy, Debug)]
+pub(super) struct PreparedAudioGeometry {
+    pub(super) max_context: usize,
+    pub(super) sample_rate: u32,
+    pub(super) hop_length: usize,
+    pub(super) total_frame_stride: usize,
+}
 /// Concrete public media edges declared by a prepared paired graph product.
 #[derive(Debug, Clone, Copy)]
 pub struct ImageInputContract {
@@ -161,7 +169,8 @@ impl PreparedModel {
                 && imported.paired_workflow.is_none()
                 && imported.companion_sources.is_empty()
                 && imported.config_sources.is_empty()
-                && imported.image_geometry.is_none(),
+                && imported.image_geometry.is_none()
+                && imported.audio_geometry.is_none(),
             "fixed-capacity Host growth requires a Native CPU token-only GGUF without adapters, companion inputs, or custom model configuration; retain the ordinary decoder for this source"
         );
         ensure!(
@@ -301,6 +310,19 @@ impl PreparedModel {
         }
         None
     }
+    pub(crate) fn has_prepared_audio_span(&self) -> bool {
+        #[cfg(feature = "native-backend")]
+        {
+            self.import()
+                .and_then(|imported| imported.audio_geometry)
+                .is_some()
+        }
+        #[cfg(not(feature = "native-backend"))]
+        {
+            false
+        }
+    }
+
     pub fn image_input_contract(&self) -> Option<ImageInputContract> {
         #[cfg(feature = "native-backend")]
         if let Some((feature_positions, context_limit)) = self
@@ -640,6 +662,7 @@ pub(crate) struct PreparedImport {
     // Later workers compare known paths without reopening a replaced/unlinked file.
     pub(super) companion_selection: Option<crate::GgufSourceSelection>,
     pub(super) image_geometry: Option<(usize, usize)>,
+    pub(super) audio_geometry: Option<PreparedAudioGeometry>,
     kv_storage: super::ImportedKvStorage,
     pub(super) source_context: usize,
     pub(super) effective_context: usize,
@@ -691,14 +714,11 @@ impl PreparedImport {
         );
         let device = resolve_native_decode_device(config.native_device.clone(), session_options)
             .context("resolve Native device before admitting the bare GGUF source")?;
+        super::governor::ensure_native_decode_device_available(&device)
+            .context("verify Native device availability before admitting the bare GGUF source")?;
         ensure!(
-            matches!(
-                device,
-                crate::NativeDecodeDevice::Cpu
-                    | crate::NativeDecodeDevice::HybridExperts { .. }
-                    | crate::NativeDecodeDevice::Plugin { .. }
-            ),
-            "bare GGUF graph import has no original keyed source admission for {device:?}; select Native CPU, HybridExperts, or Plugin, or use a package supporting that device; no CPU fallback was performed"
+            device.supports_bare_gguf_import(),
+            "bare GGUF graph import has no original keyed source admission for {device:?}; select Native CPU, CUDA, HybridExperts, or Plugin, or use a package supporting that device; no CPU fallback was performed"
         );
         ensure!(
             config.startup_lora.is_empty() || config.mmproj.is_none(),
@@ -708,8 +728,11 @@ impl PreparedImport {
             config.package_variant.is_none(),
             "a bare GGUF file has no package variants; remove package_variant or select an authored model package"
         );
-        let planning =
-            super::governor::HostPlanningDomain::resolve(&config.limits, None, provider)?;
+        let planning = super::governor::HostPlanningDomain::resolve(
+            &config.limits,
+            device.cuda_index(),
+            provider,
+        )?;
         let mapping = planning.mapping_admission();
         let policy = &config.gguf_import;
         let selection_mmproj = config.mmproj.as_ref();
@@ -951,13 +974,12 @@ impl PreparedImport {
         let module = gguf::resolve(&group, options, decoder_config)
             .context("resolve original GGUF semantic roles once")?;
         let source_context = module.source_context();
-        let logits_indices = (matches!(
-            device,
-            crate::NativeDecodeDevice::Plugin { .. } | crate::NativeDecodeDevice::Cpu
-        ) && sequence_source
-            == onnx_genai_metadata::SequenceInputKind::TokenIds
+        let logits_indices = (sequence_source == onnx_genai_metadata::SequenceInputKind::TokenIds
             && module.supports_logits_indices())
         .then_some("logits_indices");
+        let attention_mask = (sequence_source == onnx_genai_metadata::SequenceInputKind::TokenIds
+            && module.supports_attention_mask())
+        .then_some("attention_mask");
         if let Some(decision_cfg) = module.decision_config().cloned() {
             ensure!(
                 config.mmproj.is_none() && config.startup_lora.is_empty(),
@@ -1013,6 +1035,7 @@ impl PreparedImport {
                 config_sources,
                 companion_selection: None,
                 image_geometry: None,
+                audio_geometry: None,
                 adapter_product: None,
                 directory,
                 metadata,
@@ -1087,6 +1110,7 @@ impl PreparedImport {
                 config_sources,
                 companion_selection: None,
                 image_geometry: None,
+                audio_geometry: None,
                 adapter_product: None,
                 directory,
                 metadata,
@@ -1112,7 +1136,8 @@ impl PreparedImport {
             .context_limit
             .map_or(source_context, |limit| source_context.min(limit.get()));
         let fixed_sparse_qsa = fixed_qsa && (1..=1_048_576).contains(&profile_context);
-        let valid_tokens = (logits_indices.is_some()
+        let valid_tokens = (device.admits_host_valid_tokens()
+            && logits_indices.is_some()
             && module.supports_valid_tokens_for_qsa(
                 fixed_qsa,
                 fixed_sparse_qsa,
@@ -1207,13 +1232,14 @@ impl PreparedImport {
         }
         let hidden_tap_layers: &[usize] = &union_taps;
         let mut product = module
-            .build_with_hybrid_extras(
+            .build_with_attention_mask_and_hybrid_extras(
                 sequence_source,
                 onnx_genai_mobius::builder::Limits {
                     max_nodes: options.max_nodes,
                     max_inline_bytes: options.max_inline_bytes,
                 },
                 logits_indices,
+                attention_mask,
                 valid_tokens,
                 fixed_qsa,
                 fixed_sparse_qsa,
@@ -1374,6 +1400,7 @@ impl PreparedImport {
                 .map(crate::GgufSourceSelection::absolute)
                 .transpose()?,
             image_geometry: None,
+            audio_geometry: None,
             adapter_product,
             directory,
             metadata,
@@ -1404,6 +1431,24 @@ impl PreparedImport {
                     config,
                     control,
                 )?,
+                gguf::MmprojFrontend::Audio => super::prepared_image::attach_audio(
+                    &mut imported,
+                    product,
+                    metadata_document,
+                    &group,
+                    config,
+                    control,
+                )?,
+                gguf::MmprojFrontend::VisionAndAudio => {
+                    super::prepared_image::attach_vision_and_audio(
+                        &mut imported,
+                        product,
+                        metadata_document,
+                        &group,
+                        config,
+                        control,
+                    )?
+                }
                 gguf::MmprojFrontend::RealtimeAudio => super::prepared_audio::attach(
                     &mut imported,
                     product,

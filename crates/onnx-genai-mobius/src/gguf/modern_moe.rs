@@ -539,6 +539,73 @@ fn profile_for(arch: &str) -> Option<ModernMoeProfile> {
             router_from_block_input: true,
             ..base
         },
+        "clef-omni" => ModernMoeProfile {
+            prefix: "clef-omni",
+            rotary_layout: RotaryLayout::SplitHalves,
+            default_rope_base: 1_000_000.0,
+            ..base
+        },
+        "muse-spark" => ModernMoeProfile {
+            prefix: "muse-spark",
+            rotary_layout: RotaryLayout::AdjacentPairs,
+            default_rope_base: 1_000_000.0,
+            separate_swa_rope: true,
+            ..base
+        },
+        "laguna" => ModernMoeProfile {
+            prefix: "laguna",
+            rotary_layout: RotaryLayout::SplitHalves,
+            default_rope_base: 1_000_000.0,
+            separate_swa_rope: true,
+            ..base
+        },
+        "grovemoe" => ModernMoeProfile {
+            prefix: "grovemoe",
+            rotary_layout: RotaryLayout::SplitHalves,
+            default_rope_base: 1_000_000.0,
+            ..base
+        },
+        "minimax-01" => ModernMoeProfile {
+            prefix: "minimax-01",
+            rotary_layout: RotaryLayout::SplitHalves,
+            default_rope_base: 1_000_000.0,
+            ..base
+        },
+        "minimax-m3" => ModernMoeProfile {
+            prefix: "minimax-m3",
+            rotary_layout: RotaryLayout::SplitHalves,
+            default_rope_base: 1_000_000.0,
+            default_score: RouterScore::Sigmoid,
+            ..base
+        },
+        "k2-horizon" => ModernMoeProfile {
+            prefix: "k2-horizon",
+            rotary_layout: RotaryLayout::SplitHalves,
+            default_rope_base: 1_000_000.0,
+            default_score: RouterScore::Sigmoid,
+            ..base
+        },
+        "beam" => ModernMoeProfile {
+            prefix: "beam",
+            rotary_layout: RotaryLayout::SplitHalves,
+            default_rope_base: 1_000_000.0,
+            separate_swa_rope: true,
+            ..base
+        },
+        "ergo" => ModernMoeProfile {
+            prefix: "ergo",
+            activation: Activation::ReluSquared,
+            rotary_layout: RotaryLayout::AdjacentPairs,
+            default_rope_base: 1_000_000.0,
+            separate_swa_rope: true,
+            ..base
+        },
+        "inkling2" => ModernMoeProfile {
+            prefix: "inkling2",
+            rotary_layout: RotaryLayout::SplitHalves,
+            default_nope_step: Some(1),
+            ..base
+        },
         _ => return None,
     })
 }

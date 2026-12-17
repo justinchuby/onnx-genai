@@ -2032,12 +2032,17 @@ impl Executor {
         // zero-host-work fast path: just relaunch the one installed graph.
         // Segmented capture must re-establish the run context and interleave
         // segment replays with eager seam-node execution, so it routes through
-        // the scoped runner in replay mode.
-        let single_graph = self
+        // the scoped runner in replay mode. A missing schedule means prior
+        // segmented state was lost — never assume whole-graph replay.
+        let Some(single_graph) = self
             .cap()
             .capture_schedule
             .as_ref()
-            .is_none_or(CaptureSchedule::is_single_graph);
+            .map(CaptureSchedule::is_single_graph)
+        else {
+            self.reset_device_graph()?;
+            return Ok(false);
+        };
         if single_graph {
             let exact_requirement = &self.cap().provider_artifact_requirement;
             let artifact_use = self.provider_artifact_readiness.acquire_use(
@@ -2104,8 +2109,19 @@ impl Executor {
         if self.heterogeneous.is_some() {
             return Err(heterogeneous_api_error("mixed-provider device-graph reset"));
         }
-        self.finish_device_validation_boundary()?;
+        // Only upgrade a clean completed receipt here. If an earlier output read
+        // already observed a failed receipt, leave `AwaitingValidation` intact so
+        // `finish_device_validation_boundary()` below consumes and clears the
+        // failed boundary while still surfacing the error.
+        let _ = self.refresh_awaiting_workspace_completion();
         let token = self.cap().device_graph_token;
+        let has_pending_validation = self.pending_device_validation.is_some()
+            || self.workspace_completion == WorkspaceCompletion::AwaitingValidation;
+        if has_pending_validation {
+            self.finish_device_validation_boundary()?;
+        } else {
+            self.ep.sync()?;
+        }
         let reset = match token {
             Some(token) => self.ep.reset_owned_device_graph(token)?,
             None => false,
@@ -2119,7 +2135,50 @@ impl Executor {
             cap.capture_cf_shapes.clear();
             cap.capture_warm_seeded.clear();
         }
+        self.drain_capture_deferred_frees()?;
         Ok(reset)
+    }
+
+    /// Release every buffer parked in [`Self::capture_deferred_frees`] once
+    /// stream capture is no longer active. Frees entries independently so one
+    /// provider deallocation failure cannot leak the remaining allocations.
+    pub(super) fn drain_capture_deferred_frees(&mut self) -> Result<()> {
+        let mut first_error = None;
+        for old in self.capture_deferred_frees.drain(..) {
+            if let Err(error) = self.ep.deallocate(old)
+                && first_error.is_none()
+            {
+                first_error = Some(SessionError::from(error));
+            }
+        }
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+
+    /// Retire every graph slot that currently holds an installed device graph.
+    /// Called before a streaming-transient eager run can reclaim or recycle
+    /// internal executor buffers whose device addresses may be baked into an
+    /// installed graph.
+    pub(super) fn reset_all_device_graphs(&mut self) -> Result<()> {
+        let original_slot = self.graph_slot;
+        let mut first_error = None;
+        for slot in [DeviceGraphSlot::Primary, DeviceGraphSlot::Verify] {
+            if self.slot_capture[slot.index()].device_graph_token.is_some() {
+                self.graph_slot = slot;
+                if let Err(error) = self.reset_device_graph()
+                    && first_error.is_none()
+                {
+                    first_error = Some(error);
+                }
+            }
+        }
+        self.graph_slot = original_slot;
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     }
 
     /// Which of the EP's captured-graph slots this executor drives.
@@ -2542,6 +2601,56 @@ impl Executor {
                 value.len = len;
                 value.alignment = alignment;
                 value.device = device;
+            }
+        }
+        // If this run mixes logical-exposing and capacity-exposing device input
+        // bindings that share a non-batch symbolic dimension (e.g., an input-only
+        // binding and an output-aliasing binding sharing `past_tokens`), align the
+        // capacity-exposing peers to their logical shape so `bind_symbols` does
+        // not fail with `SymbolConflict`.
+        if !plan_capacity
+            && bindings
+                .iter()
+                .any(|b| b.binds_input() && b.exposes_logical_input_shape())
+            && bindings
+                .iter()
+                .any(|b| b.binds_input() && !b.exposes_logical_input_shape())
+        {
+            let mut logical_symbols = std::collections::HashSet::new();
+            for binding in bindings.iter() {
+                if !binding.binds_input() || !binding.exposes_logical_input_shape() {
+                    continue;
+                }
+                if let Some(&vid) = self.input_index.get(binding.input_name())
+                    && let Some(Some(shape)) = self.value_shapes.get(&vid)
+                {
+                    for dim in shape.iter().skip(1) {
+                        if let Dim::Symbolic(sym) = dim {
+                            logical_symbols.insert(*sym);
+                        }
+                    }
+                }
+            }
+            if !logical_symbols.is_empty() {
+                for binding in bindings.iter() {
+                    if !binding.binds_input() || binding.exposes_logical_input_shape() {
+                        continue;
+                    }
+                    if let Some(&vid) = self.input_index.get(binding.input_name())
+                        && !self
+                            .input_binding_shape_policies
+                            .get(&vid)
+                            .is_some_and(|p| p.requires_physical_capacity)
+                        && let Some(Some(shape)) = self.value_shapes.get(&vid)
+                        && shape.iter().skip(1).any(|dim| {
+                            matches!(dim, Dim::Symbolic(sym) if logical_symbols.contains(sym))
+                        })
+                        && let Some(value) = external.inputs.get_mut(&vid)
+                    {
+                        value.shape.clear();
+                        value.shape.extend_from_slice(binding.logical_shape());
+                    }
+                }
             }
         }
         external.device_bindings = bindings;

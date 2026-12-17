@@ -9,7 +9,7 @@ tags:
 status: maintained
 lang: zh-CN
 created: 2026-08-18
-updated: 2026-12-16
+updated: 2026-12-17
 ---
 
 # onnx-genai Knowledge Base
@@ -44,6 +44,7 @@ updated: 2026-12-16
 - [[execution/CPU Execution Provider]]
 - [[execution/CUDA Execution Provider]]
 - [[execution/Drift Execution Provider]]
+- [[execution/QNN Execution Provider and Heterogeneous NPU Placement]]
 - [[execution/Plugin Execution Providers]]
 - [[execution/Dynamic CUDA Plugin Architecture]]
 
@@ -68,6 +69,10 @@ MoE 模型测量专家选择的倾斜,以及为什么它决定了一项驻留策
 序列:模板结构与约定、为什么生成从渲染出的 assistant 前缀之后的位置开始、
 多模态占位符的变体、按接收方限定作用域的 channel(`to=self` / `to=user` /
 `to=<tool>`),以及工具调用如何被渲染并回喂。
+
+[[prompting/Tool-Call Protocols and Dialects]] 深入讲解 13 种版本化
+`ToolProtocol` 线协议扩展、GGUF 模板自动探测与消歧规则、有界流式解析、
+强制 `tool_choice` 与约束解码语法的协调,以及多轮历史回喂契约。
 
 [[performance/Chunked Prefill]] 解释了为什么一段 prompt 可以分块 prefill,而不必
 重算某一块所要 attend 的 KV;限制 query 宽度换来了什么;以及为什么最后那个残余

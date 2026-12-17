@@ -251,6 +251,102 @@ impl DecodeTilingProfile {
     }
 }
 
+/// Minimum L2-resident FP32 weight dequant chunk budget (2 MiB).
+const BLOCK_MATMUL_MIN_DEQUANT_CHUNK_BYTES: usize = 2 * 1024 * 1024;
+/// Maximum L2-resident FP32 weight dequant chunk budget (16 MiB).
+const BLOCK_MATMUL_MAX_DEQUANT_CHUNK_BYTES: usize = 16 * 1024 * 1024;
+/// Fallback chunk budget when the driver reports `l2_cache_size == 0` (4 MiB).
+const BLOCK_MATMUL_FALLBACK_DEQUANT_CHUNK_BYTES: usize = 4 * 1024 * 1024;
+
+/// SM-aware dispatch configuration for `BlockQuantizedMatMul`.
+///
+/// Sizes decode warp cooperation from `(multiprocessor_count, resident_warps_per_sm)`
+/// so small-`N` projections saturate high-SM datacenter GPUs (e.g. 132-SM Hopper)
+/// without adding cross-warp synchronization overhead on lower-SM consumer RTX GPUs,
+/// and sizes prefill dequant chunks from `l2_cache_size` so dequantized weight tiles
+/// stay L2-resident while capping transient VRAM across GPU generations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BlockMatmulArchConfig {
+    pub tier: ArchTier,
+    pub multiprocessor_count: u32,
+    pub resident_warps_per_sm: u32,
+    pub l2_cache_bytes: u32,
+    /// Minimum batch `M` at which L2-chunked dequant + cuBLASLt replaces direct
+    /// small-batch coalesced GEMV.
+    pub prefill_cublas_min_m: usize,
+    /// Target byte budget for each dequantized FP32 weight chunk `W_chunk[n_chunk, K]`.
+    pub prefill_dequant_chunk_bytes: usize,
+    /// Output columns (warps) packed per CTA in the 1-warp-per-column decode path.
+    pub decode_cols_per_cta: u32,
+}
+
+impl BlockMatmulArchConfig {
+    /// Build a `BlockQuantizedMatMul` configuration from probed device properties.
+    #[must_use]
+    pub fn for_capabilities(capabilities: CudaDeviceCapabilities) -> Self {
+        let tier = capabilities.arch_tier();
+        let multiprocessor_count = capabilities.multiprocessor_count().max(1);
+        let resident_warps_per_sm = decode_resident_warps_per_sm(capabilities.compute_capability());
+        let l2_cache_bytes = capabilities.l2_cache_size();
+        // Aim for ~25% of L2 so dequantized weights stay resident in L2 alongside
+        // activations and outputs while bounding peak transient prefill VRAM.
+        let prefill_dequant_chunk_bytes = if l2_cache_bytes > 0 {
+            ((l2_cache_bytes as usize) / 4).clamp(
+                BLOCK_MATMUL_MIN_DEQUANT_CHUNK_BYTES,
+                BLOCK_MATMUL_MAX_DEQUANT_CHUNK_BYTES,
+            )
+        } else {
+            BLOCK_MATMUL_FALLBACK_DEQUANT_CHUNK_BYTES
+        };
+        Self {
+            tier,
+            multiprocessor_count,
+            resident_warps_per_sm,
+            l2_cache_bytes,
+            prefill_cublas_min_m: 9,
+            prefill_dequant_chunk_bytes,
+            decode_cols_per_cta: 4,
+        }
+    }
+
+    /// Number of warps cooperating on one output column during decode/small-batch.
+    ///
+    /// Returns `1` (zero `__syncthreads()`, `decode_cols_per_cta` columns/CTA) once
+    /// `n` already fills at least half of one GPU warp wave; returns `2` or `4` for
+    /// narrow projections when there are enough quantized blocks along `K` to split.
+    #[must_use]
+    pub fn decode_warps_per_col(self, n: usize, blocks: usize) -> u32 {
+        let target_warps = (self.multiprocessor_count as usize)
+            .saturating_mul(self.resident_warps_per_sm as usize);
+        if n >= target_warps / 2 || blocks < 4 {
+            1
+        } else if n < target_warps / 4 && blocks >= 8 {
+            4
+        } else {
+            2
+        }
+    }
+
+    /// Number of output columns `N_chunk` dequantized per prefill cuBLASLt slice.
+    #[must_use]
+    pub fn prefill_n_chunk(self, k: usize, n: usize, elem_bytes: usize) -> usize {
+        if n == 0 {
+            return 0;
+        }
+        let row_bytes = k.saturating_mul(elem_bytes).max(1);
+        let max_rows = (self.prefill_dequant_chunk_bytes / row_bytes).max(1);
+        if max_rows >= n {
+            n
+        } else if max_rows >= 64 {
+            max_rows & !63
+        } else if max_rows >= 16 {
+            max_rows & !15
+        } else {
+            max_rows
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -462,6 +558,51 @@ mod tests {
         assert_eq!(profile.one_wave_ctas(256), 600);
         // A narrower single-warp CTA fits 48 resident CTAs/SM.
         assert_eq!(profile.one_wave_ctas(32), 4800);
+    }
+
+    #[test]
+    fn block_matmul_arch_config_tracks_sm_and_l2_across_gpus() {
+        // RTX 4060 Laptop (Ada, 24 SMs, 32 MiB L2)
+        let rtx4060 = BlockMatmulArchConfig::for_capabilities(CudaDeviceCapabilities::for_test(
+            (8, 9),
+            24,
+            32 * 1024 * 1024,
+        ));
+        assert_eq!(rtx4060.tier, ArchTier::Ada);
+        assert_eq!(rtx4060.resident_warps_per_sm, 48);
+        assert_eq!(rtx4060.prefill_dequant_chunk_bytes, 8 * 1024 * 1024);
+        // target_warps = 24 * 48 = 1152 -> N=1024 >= 576 uses 1 warp/col (zero sync).
+        assert_eq!(rtx4060.decode_warps_per_col(1024, 8), 1);
+        // Narrow N=128 < 288 with 8 blocks uses 4 warps/col to saturate SMs.
+        assert_eq!(rtx4060.decode_warps_per_col(128, 8), 4);
+        // K=2048 f32 (8 KiB/row) -> 8 MiB / 8 KiB = 1024 rows/chunk.
+        assert_eq!(rtx4060.prefill_n_chunk(2048, 6144, 4), 1024);
+        assert_eq!(rtx4060.prefill_n_chunk(2048, 512, 4), 512);
+
+        // H200 (Hopper, 132 SMs, 50 MiB L2)
+        let h200 = BlockMatmulArchConfig::for_capabilities(CudaDeviceCapabilities::for_test(
+            (9, 0),
+            132,
+            50 * 1024 * 1024,
+        ));
+        assert_eq!(h200.tier, ArchTier::Hopper);
+        assert_eq!(h200.resident_warps_per_sm, 64);
+        assert_eq!(h200.prefill_dequant_chunk_bytes, (50 * 1024 * 1024) / 4);
+        // target_warps = 132 * 64 = 8448 -> N=1024 < 2112 with 8 blocks cooperates with 4 warps/col!
+        assert_eq!(h200.decode_warps_per_col(1024, 8), 4);
+        // Wide vocab/MLP N=6144 >= 4224 uses 1 warp/col.
+        assert_eq!(h200.decode_warps_per_col(6144, 8), 1);
+
+        // Legacy/Turing with L2=0 fallback -> 4 MiB default chunk.
+        let legacy = BlockMatmulArchConfig::for_capabilities(CudaDeviceCapabilities::for_test(
+            (7, 5),
+            40,
+            0,
+        ));
+        assert_eq!(
+            legacy.prefill_dequant_chunk_bytes,
+            BLOCK_MATMUL_FALLBACK_DEQUANT_CHUNK_BYTES
+        );
         // Degenerate device is clamped to at least one SM / one resident CTA.
         let tiny =
             DecodeTilingProfile::for_capabilities(CudaDeviceCapabilities::for_test((8, 9), 0, 0));

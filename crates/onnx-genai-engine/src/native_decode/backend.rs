@@ -174,7 +174,7 @@ impl NativeDecodeSession {
                 return self.decode_cuda_greedy(token_ids[0], past_len).map(Some);
             }
             let token = self
-                .decode_cuda(token_ids, past_len, &[])?
+                .decode_cuda(token_ids, past_len, &[], true)?
                 .pop()
                 .map(|logits| sample_greedy(&logits))
                 .context("native CUDA decoder produced no logits")?;
@@ -215,7 +215,7 @@ impl NativeDecodeSession {
         self.maybe_enable_decode_inline(&[token]);
         if self.cuda.is_some() {
             let logits = self
-                .decode_cuda(&[token], past_len, &[])?
+                .decode_cuda(&[token], past_len, &[], true)?
                 .pop()
                 .context("native CUDA decoder produced no logits")?;
             return Ok(tensor::sample_slice_f32(&logits, params));

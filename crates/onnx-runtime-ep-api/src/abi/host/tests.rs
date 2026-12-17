@@ -1031,6 +1031,239 @@ fn external_initializer_projection_without_original_owner_fails_before_any_file_
 }
 
 #[test]
+fn plugin_host_exposes_semver_version_kvp_logger_session_options_and_model_editor() {
+    let base = unsafe { &*ort_api_base() };
+    let version = unsafe { CStr::from_ptr(base.GetVersionString.unwrap()()) }
+        .to_str()
+        .unwrap();
+    assert_eq!(version, ort::ORT_VERSION);
+    assert!(version.starts_with("1."));
+
+    let api = unsafe { &*ort_api() };
+    let ep_api = unsafe { &*ort_ep_api() };
+
+    // Logger + Experimental + EpContextConfig callbacks
+    let logger = host_default_logger();
+    assert!(!logger.is_null());
+    let mut severity = ort::ORT_LOGGING_LEVEL_VERBOSE;
+    assert!(
+        unsafe { api.Logger_GetLoggingSeverityLevel.unwrap()(logger, &mut severity) }.is_null()
+    );
+    assert_eq!(severity, ort::ORT_LOGGING_LEVEL_WARNING);
+    assert!(unsafe { api.GetExperimentalFunction.unwrap()(c"unknown".as_ptr()) }.is_none());
+
+    // KeyValuePairs round-trip + GetEnvConfigEntries
+    let mut kvp = ptr::null_mut();
+    unsafe {
+        api.CreateKeyValuePairs.unwrap()(&mut kvp);
+        api.AddKeyValuePair.unwrap()(kvp, c"k1".as_ptr(), c"v1".as_ptr());
+        api.AddKeyValuePair.unwrap()(kvp, c"k2".as_ptr(), c"v2".as_ptr());
+        assert_eq!(
+            CStr::from_ptr(api.GetKeyValue.unwrap()(kvp, c"k1".as_ptr())),
+            c"v1"
+        );
+        let (mut keys, mut vals, mut count) = (ptr::null(), ptr::null(), 0usize);
+        api.GetKeyValuePairs.unwrap()(kvp, &mut keys, &mut vals, &mut count);
+        assert_eq!(count, 2);
+        // Removing via a key pointer returned by GetKeyValuePairs must not UAF.
+        let borrowed_k1 = *keys;
+        api.RemoveKeyValuePair.unwrap()(kvp, borrowed_k1);
+        assert!(api.GetKeyValue.unwrap()(kvp, c"k1".as_ptr()).is_null());
+        assert_eq!(
+            CStr::from_ptr(api.GetKeyValue.unwrap()(kvp, c"k2".as_ptr())),
+            c"v2"
+        );
+        api.ReleaseKeyValuePairs.unwrap()(kvp);
+
+        let mut env_kvp = ptr::null_mut();
+        assert!(ep_api.GetEnvConfigEntries.unwrap()(&mut env_kvp).is_null());
+        assert!(!env_kvp.is_null());
+        api.ReleaseKeyValuePairs.unwrap()(env_kvp);
+    }
+
+    // SessionOptions Create/Add/Clone/GetEntries/Release
+    let mut opts = ptr::null_mut();
+    let mut cloned = ptr::null_mut();
+    unsafe {
+        assert!(api.CreateSessionOptions.unwrap()(&mut opts).is_null());
+        assert!(
+            api.AddSessionConfigEntry.unwrap()(opts, c"ep.test.k".as_ptr(), c"val".as_ptr())
+                .is_null()
+        );
+        assert!(api.CloneSessionOptions.unwrap()(opts, &mut cloned).is_null());
+        let mut entries = ptr::null_mut();
+        assert!(api.GetSessionOptionsConfigEntries.unwrap()(cloned, &mut entries).is_null());
+        assert_eq!(
+            CStr::from_ptr(api.GetKeyValue.unwrap()(entries, c"ep.test.k".as_ptr())),
+            c"val"
+        );
+        api.ReleaseKeyValuePairs.unwrap()(entries);
+        api.ReleaseSessionOptions.unwrap()(cloned);
+        api.ReleaseSessionOptions.unwrap()(opts);
+    }
+
+    // ModelEditorApi::CreateNode + CreateOpAttr ownership transfer -> HostNode::into_plugin_ep_context_node
+    let editor = unsafe { &*api.GetModelEditorApi.unwrap()() };
+    let mut attr = ptr::null_mut();
+    let v: i64 = 1;
+    let mut node_ptr = ptr::null_mut();
+    let in_names = [c"X".as_ptr()];
+    let out_names = [c"Y".as_ptr()];
+    unsafe {
+        assert!(
+            api.CreateOpAttr.unwrap()(
+                c"main_context".as_ptr(),
+                (&v as *const i64).cast(),
+                1,
+                ort::ORT_OP_ATTR_INT,
+                &mut attr
+            )
+            .is_null()
+        );
+        // Duplicate handles must be rejected without consuming any slot.
+        let mut dup_attrs = [attr, attr];
+        let dup_status = editor.CreateNode.unwrap()(
+            c"EPContext".as_ptr(),
+            c"com.microsoft".as_ptr(),
+            c"ctx_dup".as_ptr(),
+            in_names.as_ptr(),
+            in_names.len(),
+            out_names.as_ptr(),
+            out_names.len(),
+            dup_attrs.as_mut_ptr(),
+            dup_attrs.len(),
+            &mut node_ptr,
+        );
+        assert!(!dup_status.is_null());
+        assert!(node_ptr.is_null());
+        assert!(!dup_attrs[0].is_null());
+        api.ReleaseStatus.unwrap()(dup_status);
+
+        let mut attrs = [attr];
+        assert!(
+            editor.CreateNode.unwrap()(
+                c"EPContext".as_ptr(),
+                c"com.microsoft".as_ptr(),
+                c"ctx_0".as_ptr(),
+                in_names.as_ptr(),
+                in_names.len(),
+                out_names.as_ptr(),
+                out_names.len(),
+                attrs.as_mut_ptr(),
+                attrs.len(),
+                &mut node_ptr
+            )
+            .is_null()
+        );
+        // Consumed slots are nulled so caller cleanup cannot double-free.
+        assert!(attrs[0].is_null());
+        api.ReleaseOpAttr.unwrap()(attrs[0]);
+        let owned = Box::from_raw(node_ptr.cast::<HostNode<'static>>());
+        let ctx_node = owned.into_plugin_ep_context_node();
+        assert_eq!(ctx_node.op_type, "EPContext");
+        assert_eq!(ctx_node.domain, "com.microsoft");
+        assert_eq!(ctx_node.inputs, vec!["X"]);
+        assert_eq!(ctx_node.outputs, vec!["Y"]);
+        assert_eq!(ctx_node.attributes.len(), 1);
+    }
+}
+
+#[test]
+fn graph_value_info_consumers_flags_and_node_ep_name_match_ort_contract() {
+    let mut graph = Graph::new();
+    graph.set_opset_import(String::new(), 21);
+    let x = graph.create_named_value("x", DataType::Float32, static_shape([2]));
+    graph.add_input(x);
+    let y = graph.create_named_value("y", DataType::Float32, static_shape([2]));
+    graph.insert_node(Node::new(NodeId(0), "Add", vec![Some(x), Some(x)], vec![y]));
+    graph.add_output(y);
+
+    let host =
+        HostGraph::new_with_model_path(&graph, None, None, Some(Path::new("/tmp/m.onnx"))).unwrap();
+    let api = unsafe { &*ort_api() };
+    let x_info = value_ptr(&host.values[&x]);
+    let y_info = value_ptr(&host.values[&y]);
+    let node_ptr = (&*host.nodes[0] as *const HostNode).cast::<ort::OrtNode>();
+
+    unsafe {
+        let mut num_consumers = 0usize;
+        assert!(api.ValueInfo_GetValueNumConsumers.unwrap()(x_info, &mut num_consumers).is_null());
+        assert_eq!(num_consumers, 2);
+        let mut c_nodes = [ptr::null(); 2];
+        let mut c_idxs = [0i64; 2];
+        assert!(
+            api.ValueInfo_GetValueConsumers.unwrap()(
+                x_info,
+                c_nodes.as_mut_ptr(),
+                c_idxs.as_mut_ptr(),
+                2
+            )
+            .is_null()
+        );
+        assert_eq!(c_nodes, [node_ptr, node_ptr]);
+        assert_eq!(c_idxs, [0, 1]);
+
+        let (mut is_req_in, mut is_out) = (false, false);
+        assert!(api.ValueInfo_IsRequiredGraphInput.unwrap()(x_info, &mut is_req_in).is_null());
+        assert!(api.ValueInfo_IsGraphOutput.unwrap()(y_info, &mut is_out).is_null());
+        assert!(is_req_in && is_out);
+
+        let mut ep_name = ptr::null();
+        assert!(api.Node_GetEpName.unwrap()(node_ptr, &mut ep_name).is_null());
+        assert!(!ep_name.is_null());
+        assert_eq!(CStr::from_ptr(ep_name), c"");
+    }
+
+    // Implicit subgraph capture is also reported with input index -1.
+    let mut g2 = Graph::new();
+    g2.set_opset_import(String::new(), 21);
+    let cond = g2.create_named_value("cond", DataType::Bool, static_shape([1]));
+    let cap = g2.create_named_value("cap", DataType::Float32, static_shape([2]));
+    g2.add_input(cond);
+    g2.add_input(cap);
+    let out = g2.create_named_value("out", DataType::Float32, static_shape([2]));
+    let if_id = g2.insert_node(Node::new(NodeId(0), "If", vec![Some(cond)], vec![out]));
+    let make_branch = || {
+        let mut b = Graph::new();
+        b.set_opset_import(String::new(), 21);
+        let c_ref = b.create_named_value("cap", DataType::Float32, static_shape([2]));
+        let b_out = b.create_named_value("b_out", DataType::Float32, static_shape([2]));
+        b.insert_node(Node::new(
+            NodeId(0),
+            "Identity",
+            vec![Some(c_ref)],
+            vec![b_out],
+        ));
+        b.add_output(b_out);
+        b
+    };
+    g2.set_subgraph(if_id, "then_branch", make_branch());
+    g2.set_subgraph(if_id, "else_branch", make_branch());
+    g2.add_output(out);
+    let h2 = HostGraph::new(&g2, None, None).unwrap();
+    let cap_info = value_ptr(&h2.values[&cap]);
+    let if_ptr = (&*h2.nodes[0] as *const HostNode).cast::<ort::OrtNode>();
+    unsafe {
+        let mut n = 0usize;
+        assert!(api.ValueInfo_GetValueNumConsumers.unwrap()(cap_info, &mut n).is_null());
+        assert_eq!(n, 1);
+        let mut nodes = [ptr::null()];
+        let mut idxs = [0i64];
+        assert!(
+            api.ValueInfo_GetValueConsumers.unwrap()(
+                cap_info,
+                nodes.as_mut_ptr(),
+                idxs.as_mut_ptr(),
+                1
+            )
+            .is_null()
+        );
+        assert_eq!(nodes, [if_ptr]);
+        assert_eq!(idxs, [-1]);
+    }
+}
+
+#[test]
 fn retained_initializers_reject_short_packed_payloads_and_mutable_aliases() {
     use onnx_runtime_ir::{TensorData, WeightRef};
     for (dtype, dims, data) in [
@@ -1337,6 +1570,7 @@ fn anonymous_scope_values_do_not_shadow_names_captured_by_nested_bodies() {
             ir_version: None,
             model_metadata: root.model_metadata_props.clone(),
             resource_domain: root_host.resource_domain.clone(),
+            model_path: None,
         },
     )
     .unwrap();

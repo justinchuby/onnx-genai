@@ -323,15 +323,7 @@ impl Kernel for SliceKernel {
             let mut origin_elems: i64 = 0;
             for i in 0..n_params {
                 let raw_axis = axes_in.map_or(i as i64, |a| a[i]);
-                let axis = if raw_axis < 0 {
-                    raw_axis + rank as i64
-                } else {
-                    raw_axis
-                };
-                if axis < 0 || axis >= rank as i64 {
-                    return None;
-                }
-                let d = axis as usize;
+                let d = super::try_resolve_axis(raw_axis, rank)?;
                 if seen[d] {
                     return None;
                 }

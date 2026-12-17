@@ -1,14 +1,35 @@
 //! ONNX `Resize` (opset 10+): N-D nearest, linear, and cubic interpolation.
 
+use std::borrow::Cow;
+use std::mem::MaybeUninit;
+
 use onnx_runtime_ep_api::{EpError, Kernel, KernelFactory, Result, TensorMut, TensorView};
-use onnx_runtime_ir::{Attribute, Node};
-use rayon::prelude::*;
+use onnx_runtime_ir::{Attribute, DataType, Node};
 
 use super::{check_arity, to_dense_i64};
-use crate::dtype::{to_dense, to_dense_f32_widen, write_dense, write_dense_f32_narrow};
+use crate::dtype::{
+    NumericElem, output_direct_write_eligible_typed, slice_byte_range, to_dense, to_dense_borrowed,
+    to_dense_f32_widen, validate_host_output, write_dense,
+};
 use crate::strided::next_index;
 
 const OP: &str = "Resize";
+const MIN_PARALLEL_RESIZE_ELEMENTS: usize = if cfg!(miri) { 64 } else { 16 * 1024 };
+const RESIZE_TASK_WORK_ELEMS: usize = if cfg!(miri) { 16 } else { 8 * 1024 };
+
+#[cfg(test)]
+static PARALLEL_RESIZE_NATIVE_DISPATCHES: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[inline]
+fn record_parallel_resize_dispatch(backend: crate::task_runtime::Backend) {
+    #[cfg(test)]
+    if matches!(backend, crate::task_runtime::Backend::Native) {
+        PARALLEL_RESIZE_NATIVE_DISPATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    #[cfg(not(test))]
+    let _ = backend;
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mode {
@@ -193,15 +214,13 @@ fn normalize_axes(raw: Option<&[i64]>, rank: usize) -> Result<Vec<usize>> {
     };
     let mut axes = Vec::with_capacity(raw.len());
     for &axis in raw {
-        let normalized = if axis < 0 { axis + rank as i64 } else { axis };
-        if normalized < 0 || normalized as usize >= rank {
+        let Some(normalized) = super::try_resolve_axis(axis, rank) else {
             return Err(EpError::KernelFailed(format!(
                 "{OP}: WHAT: axis {axis} is out of range for rank {rank}. \
                  WHY: every resize axis must identify an input dimension. \
                  HOW: use axes in [-{rank}, {rank})."
             )));
-        }
-        let normalized = normalized as usize;
+        };
         if axes.contains(&normalized) {
             return Err(EpError::KernelFailed(format!(
                 "{OP}: WHAT: axis {axis} appears more than once. \
@@ -631,17 +650,47 @@ impl ResizeKernel {
                 ))
             })?;
             next.resize(next_len, 0.0);
-            for o in 0..outer {
-                let src_base = o * in_dim * inner;
-                let dst_base = o * out_dim * inner;
+            let in_slab = in_dim * inner;
+            let out_slab = out_dim * inner;
+            let process_outer = |o: usize, dst_slab: &mut [f64]| {
+                let src_base = o * in_slab;
                 for (out_idx, taps) in axis_map.iter().enumerate() {
-                    let dst_slice = &mut next[dst_base + out_idx * inner..][..inner];
+                    let dst_slice = &mut dst_slab[out_idx * inner..][..inner];
                     for &(in_idx, weight) in taps {
                         let src_slice = &current[src_base + in_idx * inner..][..inner];
                         for (dst, &src) in dst_slice.iter_mut().zip(src_slice) {
                             *dst += src * weight;
                         }
                     }
+                }
+            };
+            if outer >= 2
+                && next_len >= MIN_PARALLEL_RESIZE_ELEMENTS
+                && crate::task_runtime::caller_has_standard_fp_mode()
+            {
+                let min_outer = (RESIZE_TASK_WORK_ELEMS / out_slab.max(1)).clamp(1, outer);
+                if outer / min_outer >= 2 {
+                    let backend = crate::task_runtime::chunk_runs_mut(
+                        &mut next,
+                        out_slab,
+                        min_outer,
+                        |start_o, dst_run| {
+                            let _fp_guard = crate::task_runtime::StandardFpModeGuard::enter();
+                            for (local_o, dst_slab) in dst_run.chunks_exact_mut(out_slab).enumerate()
+                            {
+                                process_outer(start_o + local_o, dst_slab);
+                            }
+                        },
+                    );
+                    record_parallel_resize_dispatch(backend);
+                } else {
+                    for (o, dst_slab) in next.chunks_exact_mut(out_slab).enumerate() {
+                        process_outer(o, dst_slab);
+                    }
+                }
+            } else {
+                for (o, dst_slab) in next.chunks_exact_mut(out_slab).enumerate() {
+                    process_outer(o, dst_slab);
                 }
             }
             current = next;
@@ -668,26 +717,33 @@ impl ResizeKernel {
         Ok(current)
     }
 
-    fn weighted_sample<T: Copy>(
+    fn weighted_sample_nd<T: Copy>(
         input: &[T],
         to_f64: impl Copy + Fn(T) -> f64,
         strides: &[usize],
-        samples: &[&[(usize, f64)]],
+        row_samples: &[&[(usize, f64)]],
+        x_taps: &[(usize, f64)],
+        last_stride: usize,
         axis: usize,
         offset: usize,
         weight: f64,
     ) -> f64 {
-        if axis == samples.len() {
-            return to_f64(input[offset]) * weight;
+        if axis == row_samples.len() {
+            return x_taps
+                .iter()
+                .map(|&(ix, wx)| to_f64(input[offset + ix * last_stride]) * (weight * wx))
+                .sum();
         }
-        samples[axis]
+        row_samples[axis]
             .iter()
             .map(|&(index, axis_weight)| {
-                Self::weighted_sample(
+                Self::weighted_sample_nd(
                     input,
                     to_f64,
                     strides,
-                    samples,
+                    row_samples,
+                    x_taps,
+                    last_stride,
                     axis + 1,
                     offset + index * strides[axis],
                     weight * axis_weight,
@@ -697,7 +753,7 @@ impl ResizeKernel {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn execute_nearest<T: Copy + Send + Sync>(
+    fn execute_nearest_into<T: Copy + Send + Sync>(
         input: &[T],
         input_strides: &[usize],
         output_shape: &[usize],
@@ -705,67 +761,438 @@ impl ResizeKernel {
         sample_maps: &[Vec<Vec<(usize, f64)>>],
         outside_maps: &[Vec<bool>],
         extrapolation_value: T,
-    ) -> Vec<T> {
-        let sample = |linear_index: usize| {
-            let mut remaining = linear_index;
-            let mut offset = 0usize;
-            for axis in (0..output_shape.len()).rev() {
-                let output_axis_index = remaining % output_shape[axis];
-                remaining /= output_shape[axis];
-                if outside_maps[axis][output_axis_index] {
-                    return extrapolation_value;
+        dst: &mut [MaybeUninit<T>],
+    ) {
+        let rank = output_shape.len();
+        if rank == 0 {
+            dst[0].write(input[0]);
+            return;
+        }
+        let last_axis = rank - 1;
+        let last_dim = output_shape[last_axis];
+        let outer_rows = output_numel / last_dim;
+        let last_outside = &outside_maps[last_axis];
+        let last_has_outside = last_outside.iter().any(|&v| v);
+        let last_samples = &sample_maps[last_axis];
+        let last_stride = input_strides[last_axis];
+
+        if outer_rows == 1 {
+            let mut row_base = 0usize;
+            for axis in 0..last_axis {
+                if outside_maps[axis][0] {
+                    for slot in dst.iter_mut() {
+                        slot.write(extrapolation_value);
+                    }
+                    return;
                 }
-                offset += sample_maps[axis][output_axis_index][0].0 * input_strides[axis];
+                row_base += sample_maps[axis][0][0].0 * input_strides[axis];
             }
-            input[offset]
+            let fill_span = |start_w: usize, run: &mut [MaybeUninit<T>]| {
+                if last_has_outside {
+                    for (local_w, slot) in run.iter_mut().enumerate() {
+                        let ow = start_w + local_w;
+                        slot.write(if last_outside[ow] {
+                            extrapolation_value
+                        } else {
+                            input[row_base + last_samples[ow][0].0 * last_stride]
+                        });
+                    }
+                } else {
+                    for (local_w, slot) in run.iter_mut().enumerate() {
+                        let ow = start_w + local_w;
+                        slot.write(input[row_base + last_samples[ow][0].0 * last_stride]);
+                    }
+                }
+            };
+            if last_dim >= MIN_PARALLEL_RESIZE_ELEMENTS {
+                let min_elems = RESIZE_TASK_WORK_ELEMS.clamp(1, last_dim);
+                if last_dim / min_elems >= 2 {
+                    let backend = crate::task_runtime::chunk_runs_mut(dst, 1, min_elems, fill_span);
+                    record_parallel_resize_dispatch(backend);
+                    return;
+                }
+            }
+            fill_span(0, dst);
+            return;
+        }
+
+        let cached_x_off: Option<Vec<usize>> = (last_dim <= 65_536).then(|| {
+            (0..last_dim)
+                .map(|ow| {
+                    if last_outside[ow] {
+                        0
+                    } else {
+                        last_samples[ow][0].0 * last_stride
+                    }
+                })
+                .collect()
+        });
+
+        let fill_row = |row_idx: usize, row_dst: &mut [MaybeUninit<T>]| {
+            let mut rem = row_idx;
+            let mut row_base = 0usize;
+            for axis in (0..last_axis).rev() {
+                let c = rem % output_shape[axis];
+                rem /= output_shape[axis];
+                if outside_maps[axis][c] {
+                    for slot in row_dst.iter_mut() {
+                        slot.write(extrapolation_value);
+                    }
+                    return;
+                }
+                row_base += sample_maps[axis][c][0].0 * input_strides[axis];
+            }
+            if let Some(x_off) = cached_x_off.as_deref() {
+                if last_has_outside {
+                    for (ow, slot) in row_dst.iter_mut().enumerate() {
+                        slot.write(if last_outside[ow] {
+                            extrapolation_value
+                        } else {
+                            input[row_base + x_off[ow]]
+                        });
+                    }
+                } else {
+                    for (ow, slot) in row_dst.iter_mut().enumerate() {
+                        slot.write(input[row_base + x_off[ow]]);
+                    }
+                }
+            } else if last_has_outside {
+                for (ow, slot) in row_dst.iter_mut().enumerate() {
+                    slot.write(if last_outside[ow] {
+                        extrapolation_value
+                    } else {
+                        input[row_base + last_samples[ow][0].0 * last_stride]
+                    });
+                }
+            } else {
+                for (ow, slot) in row_dst.iter_mut().enumerate() {
+                    slot.write(input[row_base + last_samples[ow][0].0 * last_stride]);
+                }
+            }
         };
-        let parallel_threshold = rayon::current_num_threads().saturating_mul(32 * 1024);
-        if output_numel >= parallel_threshold {
-            (0..output_numel).into_par_iter().map(sample).collect()
-        } else {
-            (0..output_numel).map(sample).collect()
+
+        if output_numel >= MIN_PARALLEL_RESIZE_ELEMENTS {
+            let min_rows = (RESIZE_TASK_WORK_ELEMS / last_dim.max(1)).clamp(1, outer_rows);
+            if outer_rows / min_rows >= 2 {
+                let backend = crate::task_runtime::chunk_runs_mut(
+                    dst,
+                    last_dim,
+                    min_rows,
+                    |start_r, run| {
+                        for (local_r, row_dst) in run.chunks_exact_mut(last_dim).enumerate() {
+                            fill_row(start_r + local_r, row_dst);
+                        }
+                    },
+                );
+                record_parallel_resize_dispatch(backend);
+                return;
+            }
+        }
+        for (r, row_dst) in dst.chunks_exact_mut(last_dim).enumerate() {
+            fill_row(r, row_dst);
         }
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn execute_weighted<T: Copy>(
+    fn execute_weighted_into<T: Copy + Send + Sync>(
         input: &[T],
-        to_f64: impl Copy + Fn(T) -> f64,
-        from_f64: impl Copy + Fn(f64) -> T,
+        to_f64: impl Copy + Fn(T) -> f64 + Sync,
+        from_f64: impl Copy + Fn(f64) -> T + Sync,
         input_strides: &[usize],
         output_shape: &[usize],
         output_numel: usize,
         sample_maps: &[Vec<Vec<(usize, f64)>>],
         outside_maps: &[Vec<bool>],
         extrapolation_value: T,
-    ) -> Vec<T> {
-        let mut output = Vec::with_capacity(output_numel);
-        let mut output_index = vec![0usize; output_shape.len()];
-        let mut selected_samples: Vec<&[(usize, f64)]> = vec![&[]; output_shape.len()];
-        for linear_index in 0..output_numel {
-            let outside_roi =
-                (0..output_index.len()).any(|axis| outside_maps[axis][output_index[axis]]);
-            output.push(if outside_roi {
-                extrapolation_value
-            } else {
-                for axis in 0..output_index.len() {
-                    selected_samples[axis] = &sample_maps[axis][output_index[axis]];
+        dst: &mut [MaybeUninit<T>],
+    ) {
+        let rank = output_shape.len();
+        if rank == 0 {
+            dst[0].write(input[0]);
+            return;
+        }
+        let last_axis = rank - 1;
+        let last_dim = output_shape[last_axis];
+        let outer_rows = output_numel / last_dim;
+        let last_outside = &outside_maps[last_axis];
+        let last_all_outside = last_outside.iter().all(|&v| v);
+        if last_all_outside {
+            for slot in dst.iter_mut() {
+                slot.write(extrapolation_value);
+            }
+            return;
+        }
+        let last_has_outside = last_outside.iter().any(|&v| v);
+        let last_samples = &sample_maps[last_axis];
+        let last_stride = input_strides[last_axis];
+
+        let fill_rows = |start_r: usize, run: &mut [MaybeUninit<T>]| {
+            let mut row_samples: Vec<&[(usize, f64)]> = vec![&[]; last_axis];
+            for (local_r, row_dst) in run.chunks_exact_mut(last_dim).enumerate() {
+                let mut rem = start_r + local_r;
+                let mut row_outside = false;
+                for axis in (0..last_axis).rev() {
+                    let c = rem % output_shape[axis];
+                    rem /= output_shape[axis];
+                    if outside_maps[axis][c] {
+                        row_outside = true;
+                    } else {
+                        row_samples[axis] = &sample_maps[axis][c];
+                    }
                 }
-                from_f64(Self::weighted_sample(
-                    input,
-                    to_f64,
-                    input_strides,
-                    &selected_samples,
-                    0,
-                    0,
-                    1.0,
-                ))
-            });
-            if linear_index + 1 < output_numel {
-                next_index(output_shape, &mut output_index);
+                if row_outside {
+                    for slot in row_dst.iter_mut() {
+                        slot.write(extrapolation_value);
+                    }
+                    continue;
+                }
+
+                // Fast path for 1D or 2D-spatial resize where all axes before
+                // `rank - 2` have a single tap (e.g. `[N, C, H, W]` bilinear/bicubic).
+                let single_outer_prefix =
+                    last_axis == 0 || row_samples[..last_axis.saturating_sub(1)].iter().all(|s| s.len() == 1);
+                if single_outer_prefix && last_axis >= 1 {
+                    let mut outer_off = 0usize;
+                    let mut outer_w = 1.0f64;
+                    for axis in 0..last_axis - 1 {
+                        let (idx, w) = row_samples[axis][0];
+                        outer_off += idx * input_strides[axis];
+                        outer_w *= w;
+                    }
+                    let y_axis = last_axis - 1;
+                    let y_taps = row_samples[y_axis];
+                    let y_stride = input_strides[y_axis];
+                    if last_stride == 1 && !last_has_outside {
+                        for (ow, slot) in row_dst.iter_mut().enumerate() {
+                            let x_taps = &last_samples[ow];
+                            let mut total = -0.0f64;
+                            for &(iy, wy) in y_taps {
+                                let row_y = outer_off + iy * y_stride;
+                                let w_y = outer_w * wy;
+                                let mut row_acc = -0.0f64;
+                                for &(ix, wx) in x_taps {
+                                    row_acc += to_f64(input[row_y + ix]) * (w_y * wx);
+                                }
+                                total += row_acc;
+                            }
+                            slot.write(from_f64(total));
+                        }
+                    } else {
+                        for (ow, slot) in row_dst.iter_mut().enumerate() {
+                            if last_outside[ow] {
+                                slot.write(extrapolation_value);
+                                continue;
+                            }
+                            let x_taps = &last_samples[ow];
+                            let mut total = -0.0f64;
+                            for &(iy, wy) in y_taps {
+                                let row_y = outer_off + iy * y_stride;
+                                let w_y = outer_w * wy;
+                                let mut row_acc = -0.0f64;
+                                for &(ix, wx) in x_taps {
+                                    row_acc +=
+                                        to_f64(input[row_y + ix * last_stride]) * (w_y * wx);
+                                }
+                                total += row_acc;
+                            }
+                            slot.write(from_f64(total));
+                        }
+                    }
+                } else {
+                    // Exact per-axis recursive grouping for arbitrary N-D multi-axis
+                    // resize (O(rank) stack space, zero Cartesian product allocation,
+                    // bit-identical reduction order to nested axis summation).
+                    for (ow, slot) in row_dst.iter_mut().enumerate() {
+                        if last_outside[ow] {
+                            slot.write(extrapolation_value);
+                            continue;
+                        }
+                        let x_taps = &last_samples[ow];
+                        let total = Self::weighted_sample_nd(
+                            input,
+                            to_f64,
+                            input_strides,
+                            &row_samples,
+                            x_taps,
+                            last_stride,
+                            0,
+                            0,
+                            1.0,
+                        );
+                        slot.write(from_f64(total));
+                    }
+                }
+            }
+        };
+
+        if outer_rows >= 2
+            && output_numel >= MIN_PARALLEL_RESIZE_ELEMENTS
+            && crate::task_runtime::caller_has_standard_fp_mode()
+        {
+            let min_rows = (RESIZE_TASK_WORK_ELEMS / last_dim.max(1)).clamp(1, outer_rows);
+            if outer_rows / min_rows >= 2 {
+                let backend = crate::task_runtime::chunk_runs_mut(
+                    dst,
+                    last_dim,
+                    min_rows,
+                    |start_r, run| {
+                        let _fp_guard = crate::task_runtime::StandardFpModeGuard::enter();
+                        fill_rows(start_r, run);
+                    },
+                );
+                record_parallel_resize_dispatch(backend);
+                return;
             }
         }
-        output
+        fill_rows(0, dst);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_typed<T>(
+        &self,
+        input_view: &TensorView,
+        output_mut: &mut TensorMut,
+        input_strides: &[usize],
+        output_numel: usize,
+        sample_maps: &[Vec<Vec<(usize, f64)>>],
+        outside_maps: &[Vec<bool>],
+        extrapolation_value: T,
+        to_f64: impl Copy + Fn(T) -> f64 + Sync,
+        from_f64: impl Copy + Fn(f64) -> T + Sync,
+    ) -> Result<()>
+    where
+        T: NumericElem + Copy + Send + Sync,
+    {
+        if self.mode != Mode::Nearest && self.antialias {
+            // Materialize the single f64 working buffer once (for Float64 this
+            // avoids double-copying strided inputs), then release the input view
+            // before checking direct output eligibility.
+            let input_f64 = if T::DTYPE == DataType::Float64 {
+                to_dense::<f64>(input_view)?
+            } else {
+                let input = to_dense_borrowed::<T>(OP, input_view)?;
+                let mut buf = Vec::<f64>::new();
+                buf.try_reserve_exact(input.len()).map_err(|err| {
+                    EpError::KernelFailed(format!(
+                        "{OP}: WHAT: cannot allocate {} f64 input elements ({err}). \
+                         WHY: Resize antialias buffer exceeds available memory. \
+                         HOW: reduce input dimensions.",
+                        input.len()
+                    ))
+                })?;
+                buf.extend(input.iter().map(|&v| to_f64(v)));
+                buf
+            };
+            let output_f64 = Self::separable_interpolate(
+                input_f64,
+                input_view.shape,
+                output_mut.shape,
+                sample_maps,
+                outside_maps,
+                f64::from(self.extrapolation_value),
+            )?;
+            // `input_view` is no longer read after `separable_interpolate`, so
+            // any aligned contiguous host output can be written directly.
+            if output_direct_write_eligible_typed::<T>(output_mut, output_numel, &[]) {
+                // SAFETY: `output_direct_write_eligible_typed` proved aligned,
+                // contiguous host storage of `output_numel` `T`s.
+                let dst = unsafe {
+                    std::slice::from_raw_parts_mut(
+                        output_mut.data_ptr_mut::<MaybeUninit<T>>(),
+                        output_numel,
+                    )
+                };
+                for (slot, val) in dst.iter_mut().zip(output_f64) {
+                    slot.write(from_f64(val));
+                }
+                return Ok(());
+            }
+            let staged: Vec<T> = output_f64.into_iter().map(from_f64).collect();
+            return write_dense::<T>(output_mut, &staged);
+        }
+
+        let input = to_dense_borrowed::<T>(OP, input_view)?;
+        let src_range = match &input {
+            Cow::Borrowed(slice) => Some(slice_byte_range(slice)),
+            Cow::Owned(_) => None,
+        };
+        let direct =
+            output_direct_write_eligible_typed::<T>(output_mut, output_numel, src_range.as_slice());
+
+        if direct {
+            // SAFETY: `output_direct_write_eligible_typed` proved aligned,
+            // contiguous host storage of `output_numel` `T`s disjoint from `input`.
+            let dst = unsafe {
+                std::slice::from_raw_parts_mut(
+                    output_mut.data_ptr_mut::<MaybeUninit<T>>(),
+                    output_numel,
+                )
+            };
+            if self.mode == Mode::Nearest {
+                Self::execute_nearest_into(
+                    &input,
+                    input_strides,
+                    output_mut.shape,
+                    output_numel,
+                    sample_maps,
+                    outside_maps,
+                    extrapolation_value,
+                    dst,
+                );
+            } else {
+                Self::execute_weighted_into(
+                    &input,
+                    to_f64,
+                    from_f64,
+                    input_strides,
+                    output_mut.shape,
+                    output_numel,
+                    sample_maps,
+                    outside_maps,
+                    extrapolation_value,
+                    dst,
+                );
+            }
+            return Ok(());
+        }
+
+        let mut staged = Vec::<T>::new();
+        staged.try_reserve_exact(output_numel).map_err(|err| {
+            EpError::KernelFailed(format!(
+                "{OP}: WHAT: cannot allocate {output_numel} output elements ({err}). \
+                 WHY: Resize output exceeds available memory. HOW: reduce output dimensions."
+            ))
+        })?;
+        let dst = &mut staged.spare_capacity_mut()[..output_numel];
+        if self.mode == Mode::Nearest {
+            Self::execute_nearest_into(
+                &input,
+                input_strides,
+                output_mut.shape,
+                output_numel,
+                sample_maps,
+                outside_maps,
+                extrapolation_value,
+                dst,
+            );
+        } else {
+            Self::execute_weighted_into(
+                &input,
+                to_f64,
+                from_f64,
+                input_strides,
+                output_mut.shape,
+                output_numel,
+                sample_maps,
+                outside_maps,
+                extrapolation_value,
+                dst,
+            );
+        }
+        // SAFETY: both `execute_*_into` helpers initialize all `output_numel` slots.
+        unsafe { staged.set_len(output_numel) };
+        drop(input);
+        write_dense::<T>(output_mut, &staged)
     }
 }
 
@@ -941,13 +1368,36 @@ impl ResizeKernel {
 }
 
 impl Kernel for ResizeKernel {
+    fn uses_workspace(&self) -> bool {
+        false
+    }
+
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         check_arity(OP, inputs, outputs, 1, 4, 1)?;
+        inputs[0].validate()?;
+        if !inputs[0].device.is_host_accessible() {
+            return Err(EpError::InvalidTensorView {
+                reason: format!(
+                    "{OP}: input 0 is on non-host device {:?}; transfer it to CPU first",
+                    inputs[0].device
+                ),
+            });
+        }
+        validate_host_output(OP, &outputs[0])?;
         if inputs[0].dtype != outputs[0].dtype {
             return Err(EpError::KernelFailed(format!(
                 "{OP}: WHAT: input dtype {:?} differs from output dtype {:?}. \
                  WHY: Resize preserves the element type. HOW: allocate Y with X's dtype.",
                 inputs[0].dtype, outputs[0].dtype
+            )));
+        }
+        if !matches!(
+            inputs[0].dtype,
+            DataType::Float32 | DataType::Float64 | DataType::Float16 | DataType::BFloat16
+        ) {
+            return Err(EpError::KernelFailed(format!(
+                "{OP}: unsupported dtype {:?}; expected Float16, BFloat16, Float32, or Float64",
+                inputs[0].dtype
             )));
         }
         let plan = self.sampling_tables(inputs, outputs[0].shape)?;
@@ -962,93 +1412,53 @@ impl Kernel for ResizeKernel {
             ..
         } = plan;
 
-        if inputs[0].dtype == onnx_runtime_ir::DataType::Float64 {
-            let input = to_dense::<f64>(&inputs[0])?;
-            let extrap = f64::from(self.extrapolation_value);
-            let output = if self.mode == Mode::Nearest {
-                Self::execute_nearest(
-                    &input,
-                    &input_strides,
-                    outputs[0].shape,
-                    output_numel,
-                    &sample_maps,
-                    &outside_maps,
-                    extrap,
-                )
-            } else if self.antialias {
-                Self::separable_interpolate(
-                    input,
-                    inputs[0].shape,
-                    outputs[0].shape,
-                    &sample_maps,
-                    &outside_maps,
-                    extrap,
-                )?
-            } else {
-                Self::execute_weighted(
-                    &input,
-                    |v| v,
-                    |v| v,
-                    &input_strides,
-                    outputs[0].shape,
-                    output_numel,
-                    &sample_maps,
-                    &outside_maps,
-                    extrap,
-                )
-            };
-            return write_dense::<f64>(&mut outputs[0], &output);
-        }
-
-        let input = to_dense_f32_widen(OP, &inputs[0])?;
-        if self.mode == Mode::Nearest {
-            let output = Self::execute_nearest(
-                &input,
+        match inputs[0].dtype {
+            DataType::Float64 => self.execute_typed::<f64>(
+                &inputs[0],
+                &mut outputs[0],
                 &input_strides,
-                outputs[0].shape,
+                output_numel,
+                &sample_maps,
+                &outside_maps,
+                f64::from(self.extrapolation_value),
+                |v| v,
+                |v| v,
+            ),
+            DataType::Float32 => self.execute_typed::<f32>(
+                &inputs[0],
+                &mut outputs[0],
+                &input_strides,
                 output_numel,
                 &sample_maps,
                 &outside_maps,
                 self.extrapolation_value,
-            );
-            return write_dense_f32_narrow(OP, &mut outputs[0], &output);
-        }
-
-        if self.antialias {
-            let mut input_f64 = Vec::<f64>::new();
-            input_f64.try_reserve_exact(input.len()).map_err(|err| {
-                EpError::KernelFailed(format!(
-                    "{OP}: WHAT: cannot allocate {} f64 input elements ({err}). \
-                     WHY: Resize antialias buffer exceeds available memory. \
-                     HOW: reduce input dimensions.",
-                    input.len()
-                ))
-            })?;
-            input_f64.extend(input.iter().map(|&v| f64::from(v)));
-            let output_f64 = Self::separable_interpolate(
-                input_f64,
-                inputs[0].shape,
-                outputs[0].shape,
+                f64::from,
+                |v| v as f32,
+            ),
+            DataType::Float16 => self.execute_typed::<half::f16>(
+                &inputs[0],
+                &mut outputs[0],
+                &input_strides,
+                output_numel,
                 &sample_maps,
                 &outside_maps,
-                f64::from(self.extrapolation_value),
-            )?;
-            let output: Vec<f32> = output_f64.into_iter().map(|v| v as f32).collect();
-            return write_dense_f32_narrow(OP, &mut outputs[0], &output);
+                half::f16::from_f32(self.extrapolation_value),
+                |v| f64::from(v.to_f32()),
+                |v| half::f16::from_f32(v as f32),
+            ),
+            DataType::BFloat16 => self.execute_typed::<half::bf16>(
+                &inputs[0],
+                &mut outputs[0],
+                &input_strides,
+                output_numel,
+                &sample_maps,
+                &outside_maps,
+                half::bf16::from_f32(self.extrapolation_value),
+                |v| f64::from(v.to_f32()),
+                |v| half::bf16::from_f32(v as f32),
+            ),
+            _ => unreachable!("dtype validated above"),
         }
-
-        let output = Self::execute_weighted(
-            &input,
-            f64::from,
-            |v| v as f32,
-            &input_strides,
-            outputs[0].shape,
-            output_numel,
-            &sample_maps,
-            &outside_maps,
-            self.extrapolation_value,
-        );
-        write_dense_f32_narrow(OP, &mut outputs[0], &output)
     }
 
     fn supports_strided_input(&self, input_idx: usize) -> bool {
@@ -1782,5 +2192,295 @@ mod tests {
         assert!(registry.lookup(OP, "", 10).is_some());
         assert!(registry.lookup(OP, "", 11).is_some());
         assert!(registry.lookup(OP, "", 25).is_some());
+    }
+
+    #[test]
+    fn resize_parallel_task_runtime_modes_validation_and_miri_aliasing() {
+        use onnx_runtime_ep_api::{DeviceId, DevicePtr, DevicePtrMut};
+        use std::sync::atomic::Ordering;
+
+        let pool_width = crate::task_runtime::testing::pool_width();
+        if cfg!(miri) {
+            assert!(
+                pool_width >= 2,
+                "parallel Resize Miri test requires at least 2 task workers (got {pool_width})"
+            );
+        }
+        let expect_native = pool_width >= 2;
+
+        // 1. Upfront host-device & dtype validation even on empty outputs.
+        let gpu_x = TensorView::new(
+            DevicePtr(std::ptr::NonNull::<f32>::dangling().as_ptr().cast()),
+            DataType::Float32,
+            &[1, 0, 2, 2],
+            &[0, 4, 2, 1],
+            DeviceId::cuda(0),
+        );
+        let scales = Owned::f32(&[4], &[1.0, 1.0, 2.0, 2.0]);
+        let mut empty_y = Owned::zeros_f32(&[1, 0, 4, 4]);
+        let k_lin = ResizeFactory { since_version: 11 }
+            .parse(&node(&[("mode", Attribute::String("linear".into()))]))
+            .unwrap();
+        assert!(
+            k_lin
+                .execute(
+                    &[gpu_x, TensorView::absent(DataType::Float32), scales.view()],
+                    &mut [empty_y.view_mut()]
+                )
+                .unwrap_err()
+                .to_string()
+                .contains("non-host")
+        );
+        let bool_x = Owned::zeros(DataType::Bool, &[1, 0, 2, 2]);
+        let mut bool_y = Owned::zeros(DataType::Bool, &[1, 0, 4, 4]);
+        assert!(
+            k_lin
+                .execute(
+                    &[
+                        bool_x.view(),
+                        TensorView::absent(DataType::Float32),
+                        scales.view()
+                    ],
+                    &mut [bool_y.view_mut()]
+                )
+                .unwrap_err()
+                .to_string()
+                .contains("unsupported dtype")
+        );
+
+        // 2. Parallel nearest, linear, and antialias separable resize via task_runtime.
+        let (c, ih, iw, oh, ow) = if cfg!(miri) {
+            (4usize, 4usize, 4usize, 6usize, 6usize)
+        } else {
+            (16usize, 16usize, 16usize, 36usize, 36usize)
+        };
+        let x_data: Vec<f32> = (0..c * ih * iw)
+            .map(|i| ((i % 31) as f32 - 15.0) * 0.125)
+            .collect();
+        let x = Owned::f32(&[1, c, ih, iw], &x_data);
+        let sizes = Owned::i64(&[4], &[1, c as i64, oh as i64, ow as i64]);
+
+        for (mode_name, antialias) in [("nearest", 0i64), ("linear", 0i64), ("linear", 1i64)] {
+            let kernel = ResizeFactory { since_version: 18 }
+                .parse(&node(&[
+                    ("mode", Attribute::String(mode_name.into())),
+                    ("antialias", Attribute::Int(antialias)),
+                ]))
+                .unwrap();
+            let mut y = Owned::zeros_f32(&[1, c, oh, ow]);
+            let before = PARALLEL_RESIZE_NATIVE_DISPATCHES.load(Ordering::Relaxed);
+            kernel
+                .execute(
+                    &[
+                        x.view(),
+                        TensorView::absent(DataType::Float32),
+                        TensorView::absent(DataType::Float32),
+                        sizes.view(),
+                    ],
+                    &mut [y.view_mut()],
+                )
+                .unwrap();
+            let after = PARALLEL_RESIZE_NATIVE_DISPATCHES.load(Ordering::Relaxed);
+            if expect_native {
+                assert!(
+                    after > before,
+                    "Resize mode={mode_name} antialias={antialias} expected Backend::Native parallel dispatch"
+                );
+            }
+            // Verify channel 0 matches a 1-channel serial execution bit-identically.
+            let x0 = Owned::f32(&[1, 1, ih, iw], &x_data[..ih * iw]);
+            let sizes0 = Owned::i64(&[4], &[1, 1, oh as i64, ow as i64]);
+            let mut y0 = Owned::zeros_f32(&[1, 1, oh, ow]);
+            kernel
+                .execute(
+                    &[
+                        x0.view(),
+                        TensorView::absent(DataType::Float32),
+                        TensorView::absent(DataType::Float32),
+                        sizes0.view(),
+                    ],
+                    &mut [y0.view_mut()],
+                )
+                .unwrap();
+            let got = y.to_f32();
+            let want = y0.to_f32();
+            for i in 0..oh * ow {
+                assert_eq!(
+                    got[i].to_bits(),
+                    want[i].to_bits(),
+                    "Resize parity mismatch for mode={mode_name} antialias={antialias} at {i}"
+                );
+            }
+
+            // 2b. Aligned, truly uninitialized MaybeUninit<f32> output directly
+            //     exercises the direct-write path under Miri strict provenance.
+            let uninit_shape = [1, c, oh, ow];
+            let uninit_strides = [(c * oh * ow) as i64, (oh * ow) as i64, ow as i64, 1];
+            let mut uninit_out: Vec<MaybeUninit<f32>> = vec![MaybeUninit::uninit(); c * oh * ow];
+            let mut uninit_view = TensorMut::new(
+                DevicePtrMut(uninit_out.as_mut_ptr().cast()),
+                DataType::Float32,
+                &uninit_shape,
+                &uninit_strides,
+                DeviceId::cpu(),
+            );
+            kernel
+                .execute(
+                    &[
+                        x.view(),
+                        TensorView::absent(DataType::Float32),
+                        TensorView::absent(DataType::Float32),
+                        sizes.view(),
+                    ],
+                    std::slice::from_mut(&mut uninit_view),
+                )
+                .unwrap();
+            for (i, slot) in uninit_out.iter().enumerate() {
+                // SAFETY: Resize must initialize every element of `uninit_out`.
+                let v = unsafe { slot.assume_init() };
+                assert_eq!(
+                    v.to_bits(),
+                    got[i].to_bits(),
+                    "uninit direct-write mismatch for mode={mode_name} antialias={antialias} at {i}"
+                );
+            }
+
+            // 2c. Partially overlapping input & output derived from ONE aligned
+            //     mutable buffer must stage cleanly and match disjoint reference.
+            let ov_in = [1usize, 1, 2, 2];
+            let ov_out = [1usize, 1, 2, 3];
+            let mut shared = vec![1.5f32, -2.0, 3.25, 4.5, 0.0, 0.0, 0.0, 0.0];
+            let ov_sizes = Owned::i64(&[4], &[1, 1, 2, 3]);
+            let ref_x = Owned::f32(&ov_in, &shared[..4]);
+            let mut ref_y = Owned::zeros_f32(&ov_out);
+            kernel
+                .execute(
+                    &[
+                        ref_x.view(),
+                        TensorView::absent(DataType::Float32),
+                        TensorView::absent(DataType::Float32),
+                        ov_sizes.view(),
+                    ],
+                    &mut [ref_y.view_mut()],
+                )
+                .unwrap();
+            let base = shared.as_mut_ptr();
+            let x_ov = TensorView::new(
+                DevicePtr(base.cast_const().cast()),
+                DataType::Float32,
+                &ov_in,
+                &[4, 4, 2, 1],
+                DeviceId::cpu(),
+            );
+            let mut y_ov = TensorMut::new(
+                DevicePtrMut(unsafe { base.add(1).cast() }),
+                DataType::Float32,
+                &ov_out,
+                &[6, 6, 3, 1],
+                DeviceId::cpu(),
+            );
+            kernel
+                .execute(
+                    &[
+                        x_ov,
+                        TensorView::absent(DataType::Float32),
+                        TensorView::absent(DataType::Float32),
+                        ov_sizes.view(),
+                    ],
+                    std::slice::from_mut(&mut y_ov),
+                )
+                .unwrap();
+            let exp_ov = ref_y.to_f32();
+            for i in 0..6 {
+                assert_eq!(
+                    shared[1 + i].to_bits(),
+                    exp_ov[i].to_bits(),
+                    "overlapping Resize mismatch for mode={mode_name} antialias={antialias} at {i}"
+                );
+            }
+        }
+
+        // 3. Multi-axis cancellation parity: preserve exact per-axis reduction
+        //    grouping (`[2, 2, 2] -> [1, 1, 1]` returns 1.0, not 0.0).
+        {
+            let x3 = Owned {
+                bytes: [8.0f64, 0.0, 0.0, 0.0, 8e16, 0.0, -8e16, 0.0]
+                    .iter()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect(),
+                shape: vec![2, 2, 2],
+                strides: vec![4, 2, 1],
+                dtype: DataType::Float64,
+            };
+            let s3 = Owned::i64(&[3], &[1, 1, 1]);
+            let mut y3 = Owned::zeros(DataType::Float64, &[1, 1, 1]);
+            k_lin
+                .execute(
+                    &[
+                        x3.view(),
+                        TensorView::absent(DataType::Float32),
+                        TensorView::absent(DataType::Float32),
+                        s3.view(),
+                    ],
+                    &mut [y3.view_mut()],
+                )
+                .unwrap();
+            let got = to_dense::<f64>(&y3.view()).unwrap();
+            assert_eq!(got, vec![1.0]);
+
+            // 2D fast path must also preserve -0.0 sign bit identically to f64::sum().
+            let neg_zero_in = Owned::f32(&[2, 2], &[-0.0, -0.0, -0.0, -0.0]);
+            let s2 = Owned::i64(&[2], &[1, 1]);
+            let mut neg_zero_out = Owned::zeros_f32(&[1, 1]);
+            k_lin
+                .execute(
+                    &[
+                        neg_zero_in.view(),
+                        TensorView::absent(DataType::Float32),
+                        TensorView::absent(DataType::Float32),
+                        s2.view(),
+                    ],
+                    &mut [neg_zero_out.view_mut()],
+                )
+                .unwrap();
+            assert_eq!(neg_zero_out.to_f32()[0].to_bits(), (-0.0f32).to_bits());
+        }
+
+        // 4. Wide single-row nearest resize (`[1, 1, N]`) must parallelize along
+        //    the last axis rather than degenerating to serial.
+        {
+            let wide_in = if cfg!(miri) { 32usize } else { 8192usize };
+            let wide_out = if cfg!(miri) { 96usize } else { 32_768usize };
+            let x_wide = Owned::f32(
+                &[1, 1, wide_in],
+                &(0..wide_in).map(|v| v as f32).collect::<Vec<_>>(),
+            );
+            let s_wide = Owned::i64(&[3], &[1, 1, wide_out as i64]);
+            let mut y_wide = Owned::zeros_f32(&[1, 1, wide_out]);
+            let k_near = ResizeFactory { since_version: 18 }
+                .parse(&node(&[("mode", Attribute::String("nearest".into()))]))
+                .unwrap();
+            let before = PARALLEL_RESIZE_NATIVE_DISPATCHES.load(Ordering::Relaxed);
+            k_near
+                .execute(
+                    &[
+                        x_wide.view(),
+                        TensorView::absent(DataType::Float32),
+                        TensorView::absent(DataType::Float32),
+                        s_wide.view(),
+                    ],
+                    &mut [y_wide.view_mut()],
+                )
+                .unwrap();
+            let after = PARALLEL_RESIZE_NATIVE_DISPATCHES.load(Ordering::Relaxed);
+            if expect_native {
+                assert!(
+                    after > before,
+                    "wide single-row nearest Resize expected Backend::Native parallel dispatch"
+                );
+            }
+            assert_eq!(y_wide.to_f32()[0], 0.0);
+            assert_eq!(y_wide.to_f32()[wide_out - 1], (wide_in - 1) as f32);
+        }
     }
 }

@@ -1,11 +1,34 @@
 //! N-D spatial pooling kernels.
 
+use std::borrow::Cow;
+use std::mem::MaybeUninit;
+
 use onnx_runtime_ep_api::{EpError, Kernel, KernelFactory, Result, TensorMut, TensorView};
 use onnx_runtime_ir::{Attribute, DataType, Node};
 
-use super::{check_arity, write_dense_bytes};
-use crate::dtype::{to_dense, to_dense_f32_widen, write_dense, write_dense_f32_narrow};
+use super::{check_arity, outputs_actually_overlap, outputs_may_overlap};
+use crate::dtype::{
+    NumericElem, output_direct_write_eligible_typed, slice_byte_range, to_dense_borrowed,
+    to_dense_f32_widen, validate_host_output, write_dense,
+};
 use crate::strided::{next_index, numel};
+
+const MIN_PARALLEL_POOL_WORK: usize = if cfg!(miri) { 64 } else { 16 * 1024 };
+const POOL_TASK_WORK_ITEMS: usize = if cfg!(miri) { 16 } else { 8 * 1024 };
+
+#[cfg(test)]
+static PARALLEL_POOL_NATIVE_DISPATCHES: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[inline]
+fn record_parallel_pool_dispatch(backend: crate::task_runtime::Backend) {
+    #[cfg(test)]
+    if matches!(backend, crate::task_runtime::Backend::Native) {
+        PARALLEL_POOL_NATIVE_DISPATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    #[cfg(not(test))]
+    let _ = backend;
+}
 
 /// Dispatch counter for the BNNS pooling fast path (macOS/iOS).
 #[cfg(any(target_os = "macos", target_os = "ios"))]
@@ -37,45 +60,78 @@ impl PoolParams {
         spatial: &[usize],
         auto_pad: AutoPad,
         ceil_mode: bool,
-    ) -> (Vec<usize>, Vec<usize>) {
+    ) -> Result<(Vec<usize>, Vec<usize>)> {
         let dims = spatial.len();
         let mut output = Vec::with_capacity(dims);
         let mut pads = self.pads.clone();
         for axis in 0..dims {
-            let effective = self.dilations[axis] * (self.kernel[axis] - 1) + 1;
+            let sp = spatial[axis] as i128;
+            let stride = self.strides[axis] as i128;
+            let dilation = self.dilations[axis] as i128;
+            let kernel = self.kernel[axis] as i128;
+            let effective = dilation
+                .checked_mul(kernel - 1)
+                .and_then(|v| v.checked_add(1))
+                .ok_or_else(|| {
+                    EpError::KernelFailed(format!(
+                        "Pool: effective kernel size overflows on spatial axis {axis}"
+                    ))
+                })?;
             let (begin, end, out) = match auto_pad {
                 AutoPad::SameUpper | AutoPad::SameLower => {
                     let out = spatial[axis].div_ceil(self.strides[axis]);
-                    let total = ((out.saturating_sub(1)) * self.strides[axis] + effective)
-                        .saturating_sub(spatial[axis]);
-                    let begin = if matches!(auto_pad, AutoPad::SameUpper) {
+                    let needed = (out.saturating_sub(1) as i128)
+                        .checked_mul(stride)
+                        .and_then(|v| v.checked_add(effective))
+                        .ok_or_else(|| {
+                            EpError::KernelFailed(format!(
+                                "Pool: SAME padding geometry overflows on spatial axis {axis}"
+                            ))
+                        })?;
+                    let total = (needed - sp).max(0);
+                    let begin_i = if matches!(auto_pad, AutoPad::SameUpper) {
                         total / 2
                     } else {
                         total - total / 2
                     };
-                    (begin, total - begin, out)
+                    let end_i = total - begin_i;
+                    let begin = usize::try_from(begin_i).map_err(|_| {
+                        EpError::KernelFailed(format!(
+                            "Pool: SAME begin pad overflows usize on spatial axis {axis}"
+                        ))
+                    })?;
+                    let end = usize::try_from(end_i).map_err(|_| {
+                        EpError::KernelFailed(format!(
+                            "Pool: SAME end pad overflows usize on spatial axis {axis}"
+                        ))
+                    })?;
+                    (begin, end, out)
                 }
-                AutoPad::Valid => (
-                    0,
-                    0,
-                    (((spatial[axis] as i64 - effective as i64) / self.strides[axis] as i64) + 1)
-                        .max(0) as usize,
-                ),
+                AutoPad::Valid => {
+                    let out_i = ((sp - effective) / stride + 1).max(0);
+                    let out = usize::try_from(out_i).map_err(|_| {
+                        EpError::KernelFailed(format!(
+                            "Pool: VALID output dimension overflows usize on spatial axis {axis}"
+                        ))
+                    })?;
+                    (0, 0, out)
+                }
                 AutoPad::NotSet => {
-                    let numerator =
-                        spatial[axis] as i64 + pads[axis] as i64 + pads[axis + dims] as i64
-                            - effective as i64;
-                    let stride = self.strides[axis] as i64;
-                    let mut out = (numerator.div_euclid(stride)
-                        + i64::from(ceil_mode && numerator.rem_euclid(stride) != 0)
+                    let p_begin = pads[axis] as i128;
+                    let p_end = pads[axis + dims] as i128;
+                    let numerator = sp + p_begin + p_end - effective;
+                    let mut out_i = (numerator.div_euclid(stride)
+                        + i128::from(ceil_mode && numerator.rem_euclid(stride) != 0)
                         + 1)
-                    .max(0) as usize;
-                    if ceil_mode
-                        && out > 0
-                        && (out - 1) * self.strides[axis] >= spatial[axis] + pads[axis]
-                    {
-                        out -= 1;
+                    .max(0);
+                    if ceil_mode && out_i > 0 && (out_i - 1) * stride >= sp + p_begin {
+                        out_i -= 1;
                     }
+                    let out = usize::try_from(out_i).map_err(|_| {
+                        EpError::KernelFailed(format!(
+                            "Pool: output dimension overflows usize on spatial axis {axis}"
+                        ))
+                    })?;
                     (pads[axis], pads[axis + dims], out)
                 }
             };
@@ -83,7 +139,7 @@ impl PoolParams {
             pads[axis + dims] = end;
             output.push(out);
         }
-        (output, pads)
+        Ok((output, pads))
     }
 }
 
@@ -188,27 +244,52 @@ pub struct PoolKernel {
     kind: PoolKind,
 }
 
-trait PoolScalar: Copy + PartialOrd + std::ops::AddAssign + std::ops::Div<Output = Self> {
+trait PoolScalar:
+    Copy + Send + Sync + PartialOrd + std::ops::AddAssign + std::ops::Div<Output = Self>
+{
     const ZERO: Self;
+    const NEG_ZERO: Self;
     const NEG_INFINITY: Self;
     fn from_count(count: usize) -> Self;
     fn lp_power(self, p: i32) -> Self;
     fn lp_root(self, p: i32) -> Self;
+    fn fmax(self, other: Self) -> Self;
+    fn is_nan_val(self) -> bool;
 }
 
 macro_rules! impl_pool_scalar {
     ($t:ty) => {
         impl PoolScalar for $t {
             const ZERO: Self = 0.0;
+            const NEG_ZERO: Self = -0.0;
             const NEG_INFINITY: Self = <$t>::NEG_INFINITY;
+            #[inline]
             fn from_count(count: usize) -> Self {
                 count as Self
             }
+            #[inline]
             fn lp_power(self, p: i32) -> Self {
-                self.abs().powi(p)
+                if p == 1 {
+                    self.abs()
+                } else {
+                    self.abs().powi(p)
+                }
             }
+            #[inline]
             fn lp_root(self, p: i32) -> Self {
-                self.powf(1.0 / p as Self)
+                if p == 1 {
+                    self
+                } else {
+                    self.powf(1.0 / p as Self)
+                }
+            }
+            #[inline]
+            fn fmax(self, other: Self) -> Self {
+                self.max(other)
+            }
+            #[inline]
+            fn is_nan_val(self) -> bool {
+                self.is_nan()
             }
         }
     };
@@ -308,9 +389,322 @@ impl KernelFactory for MaxPoolFactory {
 }
 
 impl PoolKernel {
-    /// Walk the validated dense input in row-major kernel order. Output staging
-    /// remains call-local so strided/aliased tensor boundaries keep their prior
-    /// materialization semantics; only the window-coordinate scratch is reused.
+    /// Compute one `(n, c)` spatial channel in 2D without heap coordinate buffers.
+    #[allow(clippy::too_many_arguments)]
+    fn pool_channel_2d<T, OutT>(
+        &self,
+        x: &[T],
+        nc: usize,
+        ih: usize,
+        iw: usize,
+        oh: usize,
+        ow: usize,
+        pads: &[usize],
+        val_dst: &mut [MaybeUninit<OutT>],
+        mut idx_dst: Option<&mut [MaybeUninit<i64>]>,
+        narrow: impl Copy + Fn(T) -> OutT,
+    ) where
+        T: PoolScalar,
+    {
+        let kh = self.params.kernel[0];
+        let kw = self.params.kernel[1];
+        let sh = self.params.strides[0] as i128;
+        let sw = self.params.strides[1] as i128;
+        let dh = self.params.dilations[0] as i128;
+        let dw = self.params.dilations[1] as i128;
+        let pad_h = pads[0] as i128;
+        let pad_w = pads[1] as i128;
+        let ih_i = ih as i128;
+        let iw_i = iw as i128;
+        let kernel_size = kh * kw;
+        let spatial_size = ih * iw;
+        let nc_base = nc * spatial_size;
+        let x_ch = &x[nc_base..nc_base + spatial_size];
+
+        for out_y in 0..oh {
+            let h_start = (out_y as i128) * sh - pad_h;
+            let row_off = out_y * ow;
+            for out_x in 0..ow {
+                let w_start = (out_x as i128) * sw - pad_w;
+                let mut sum = T::ZERO;
+                let mut count = 0usize;
+                let mut maximum = T::NEG_INFINITY;
+                let mut has_max = false;
+                let mut maximum_index = 0usize;
+
+                for ky in 0..kh {
+                    let iy = h_start + (ky as i128) * dh;
+                    if iy < 0 || iy >= ih_i {
+                        continue;
+                    }
+                    let iy_u = iy as usize;
+                    let row_in = iy_u * iw;
+                    for kx in 0..kw {
+                        let ix = w_start + (kx as i128) * dw;
+                        if ix < 0 || ix >= iw_i {
+                            continue;
+                        }
+                        let ix_u = ix as usize;
+                        let value = x_ch[row_in + ix_u];
+                        match self.kind {
+                            PoolKind::Average { .. } => {
+                                sum += value;
+                                count += 1;
+                            }
+                            PoolKind::Lp { p } => {
+                                sum += value.lp_power(p);
+                                count += 1;
+                            }
+                            PoolKind::Max { storage_order } => {
+                                if (!has_max && !value.is_nan_val()) || value > maximum {
+                                    maximum = value;
+                                    has_max = true;
+                                    if idx_dst.is_some() {
+                                        let sp_idx = if storage_order {
+                                            ix_u * ih + iy_u
+                                        } else {
+                                            row_in + ix_u
+                                        };
+                                        maximum_index = nc_base + sp_idx;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                let dst_slot = row_off + out_x;
+                match self.kind {
+                    PoolKind::Average { include_pad } => {
+                        let divisor = if include_pad { kernel_size } else { count };
+                        let out_val = if divisor == 0 {
+                            T::ZERO
+                        } else {
+                            sum / T::from_count(divisor)
+                        };
+                        val_dst[dst_slot].write(narrow(out_val));
+                    }
+                    PoolKind::Lp { p } => {
+                        let out_val = if count == 0 { T::ZERO } else { sum.lp_root(p) };
+                        val_dst[dst_slot].write(narrow(out_val));
+                    }
+                    PoolKind::Max { .. } => {
+                        val_dst[dst_slot].write(narrow(maximum));
+                        if let Some(ref mut idxs) = idx_dst {
+                            idxs[dst_slot].write(maximum_index as i64);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Compute one `(n, c)` spatial channel for arbitrary N-D pooling.
+    #[allow(clippy::too_many_arguments)]
+    fn pool_channel_nd<T, OutT>(
+        &self,
+        x: &[T],
+        nc: usize,
+        spatial: &[usize],
+        output_spatial: &[usize],
+        pads: &[usize],
+        spatial_size: usize,
+        output_size: usize,
+        kernel_size: usize,
+        val_dst: &mut [MaybeUninit<OutT>],
+        mut idx_dst: Option<&mut [MaybeUninit<i64>]>,
+        narrow: impl Copy + Fn(T) -> OutT,
+        out_coords: &mut [usize],
+        starts: &mut [i128],
+        kernel_coords: &mut [usize],
+        input_coords: &mut [usize],
+    ) where
+        T: PoolScalar,
+    {
+        out_coords.fill(0);
+        let nc_base = nc * spatial_size;
+        for out_flat in 0..output_size {
+            for (axis, start) in starts.iter_mut().enumerate() {
+                *start = (out_coords[axis] as i128) * (self.params.strides[axis] as i128)
+                    - (pads[axis] as i128);
+            }
+            let mut sum = T::ZERO;
+            let mut count = 0usize;
+            let mut maximum = T::NEG_INFINITY;
+            let mut has_max = false;
+            let mut maximum_index = 0usize;
+            kernel_coords.fill(0);
+            for _ in 0..kernel_size {
+                let mut in_bounds = true;
+                for axis in 0..spatial.len() {
+                    let coordinate = starts[axis]
+                        + (kernel_coords[axis] as i128) * (self.params.dilations[axis] as i128);
+                    if coordinate < 0 || coordinate >= spatial[axis] as i128 {
+                        in_bounds = false;
+                        break;
+                    }
+                    input_coords[axis] = coordinate as usize;
+                }
+                // Advance even for padding-only samples, preserving the row-major
+                // order of floating-point accumulation and ties.
+                next_index(&self.params.kernel, kernel_coords);
+                if !in_bounds {
+                    continue;
+                }
+                let index = nc_base + spatial_index(input_coords, spatial, false);
+                let value = x[index];
+                match self.kind {
+                    PoolKind::Average { .. } => {
+                        sum += value;
+                        count += 1;
+                    }
+                    PoolKind::Lp { p } => {
+                        sum += value.lp_power(p);
+                        count += 1;
+                    }
+                    PoolKind::Max { storage_order } => {
+                        if (!has_max && !value.is_nan_val()) || value > maximum {
+                            maximum = value;
+                            has_max = true;
+                            if idx_dst.is_some() {
+                                maximum_index =
+                                    nc_base + spatial_index(input_coords, spatial, storage_order);
+                            }
+                        }
+                    }
+                }
+            }
+            match self.kind {
+                PoolKind::Average { include_pad } => {
+                    let divisor = if include_pad { kernel_size } else { count };
+                    let out_val = if divisor == 0 {
+                        T::ZERO
+                    } else {
+                        sum / T::from_count(divisor)
+                    };
+                    val_dst[out_flat].write(narrow(out_val));
+                }
+                PoolKind::Lp { p } => {
+                    let out_val = if count == 0 { T::ZERO } else { sum.lp_root(p) };
+                    val_dst[out_flat].write(narrow(out_val));
+                }
+                PoolKind::Max { .. } => {
+                    val_dst[out_flat].write(narrow(maximum));
+                    if let Some(ref mut idxs) = idx_dst {
+                        idxs[out_flat].write(maximum_index as i64);
+                    }
+                }
+            }
+            if out_flat + 1 < output_size {
+                next_index(output_spatial, out_coords);
+            }
+        }
+    }
+
+    /// Walk the validated dense input into uninitialized value (and optional
+    /// index) buffers, dispatching across `(N, C)` channels in parallel when
+    /// work exceeds [`MIN_PARALLEL_POOL_WORK`].
+    ///
+    /// # Safety
+    /// `val_dst` must point to `nc_total * output_size` writable `MaybeUninit<OutT>`
+    /// slots, and `idx_dst` (when `Some`) must point to `nc_total * output_size`
+    /// writable `MaybeUninit<i64>` slots disjoint from `val_dst` and `x`.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn pool_into_raw<T, OutT>(
+        &self,
+        x: &[T],
+        x_shape: &[usize],
+        output_spatial: &[usize],
+        pads: &[usize],
+        val_dst: *mut MaybeUninit<OutT>,
+        idx_dst: Option<*mut MaybeUninit<i64>>,
+        narrow: impl Copy + Fn(T) -> OutT + Sync,
+    ) where
+        T: PoolScalar,
+        OutT: Send + Sync,
+    {
+        let spatial = &x_shape[2..];
+        let nc_total = x_shape[0] * x_shape[1];
+        let output_size = onnx_runtime_ir::checked_numel(output_spatial).unwrap_or(0);
+        if nc_total == 0 || output_size == 0 {
+            return;
+        }
+        let spatial_size = numel(spatial);
+        let kernel_size = numel(&self.params.kernel);
+        let total_work = nc_total
+            .saturating_mul(output_size)
+            .saturating_mul(kernel_size.max(1));
+
+        let run_range = |start_nc: usize,
+                         end_nc: usize,
+                         vp: *mut MaybeUninit<OutT>,
+                         ip: Option<*mut MaybeUninit<i64>>| {
+            if spatial.len() == 2 {
+                let (ih, iw) = (spatial[0], spatial[1]);
+                let (oh, ow) = (output_spatial[0], output_spatial[1]);
+                for nc in start_nc..end_nc {
+                    let off = nc * output_size;
+                    // SAFETY: each worker owns disjoint `[start_nc..end_nc]` channels.
+                    let val_slice = unsafe { std::slice::from_raw_parts_mut(vp.add(off), output_size) };
+                    let idx_slice = ip.map(|p| unsafe {
+                        std::slice::from_raw_parts_mut(p.add(off), output_size)
+                    });
+                    self.pool_channel_2d(x, nc, ih, iw, oh, ow, pads, val_slice, idx_slice, narrow);
+                }
+            } else {
+                let mut out_coords = vec![0; spatial.len()];
+                let mut starts = vec![0i128; spatial.len()];
+                let mut kernel_coords = vec![0; spatial.len()];
+                let mut input_coords = vec![0; spatial.len()];
+                for nc in start_nc..end_nc {
+                    let off = nc * output_size;
+                    // SAFETY: each worker owns disjoint `[start_nc..end_nc]` channels.
+                    let val_slice = unsafe { std::slice::from_raw_parts_mut(vp.add(off), output_size) };
+                    let idx_slice = ip.map(|p| unsafe {
+                        std::slice::from_raw_parts_mut(p.add(off), output_size)
+                    });
+                    self.pool_channel_nd(
+                        x,
+                        nc,
+                        spatial,
+                        output_spatial,
+                        pads,
+                        spatial_size,
+                        output_size,
+                        kernel_size,
+                        val_slice,
+                        idx_slice,
+                        narrow,
+                        &mut out_coords,
+                        &mut starts,
+                        &mut kernel_coords,
+                        &mut input_coords,
+                    );
+                }
+            }
+        };
+
+        if nc_total >= 2
+            && total_work >= MIN_PARALLEL_POOL_WORK
+            && crate::task_runtime::caller_has_standard_fp_mode()
+        {
+            let work_per_nc = output_size.saturating_mul(kernel_size.max(1)).max(1);
+            let min_nc = (POOL_TASK_WORK_ITEMS / work_per_nc).clamp(1, nc_total);
+            if nc_total / min_nc >= 2 {
+                let val_sync = crate::strided::SyncMutPtr(val_dst);
+                let idx_sync = idx_dst.map(crate::strided::SyncMutPtr);
+                let backend = crate::task_runtime::for_each_range(nc_total, min_nc, |start, end| {
+                    let _fp_guard = crate::task_runtime::StandardFpModeGuard::enter();
+                    run_range(start, end, val_sync.as_ptr(), idx_sync.map(|p| p.as_ptr()));
+                });
+                record_parallel_pool_dispatch(backend);
+                return;
+            }
+        }
+        run_range(0, nc_total, val_dst, idx_dst);
+    }
+
+    #[cfg(test)]
     fn pool_dense<T: PoolScalar>(
         &self,
         x: &[T],
@@ -319,111 +713,158 @@ impl PoolKernel {
         pads: &[usize],
         indices_requested: bool,
     ) -> (Vec<T>, Vec<i64>) {
-        let spatial = &x_shape[2..];
         let output_size = onnx_runtime_ir::checked_numel(output_spatial).unwrap_or(0);
-        if x_shape[0] == 0 || x_shape[1] == 0 || output_size == 0 {
+        let elements = x_shape[0] * x_shape[1] * output_size;
+        if elements == 0 {
             return (Vec::new(), Vec::new());
         }
-        let spatial_size = numel(spatial);
-        let kernel_size = numel(&self.params.kernel);
-        let elements = x_shape[0] * x_shape[1] * output_size;
-        let mut values = Vec::with_capacity(elements);
+        let mut values = Vec::<T>::with_capacity(elements);
         let mut indices = if indices_requested {
-            Vec::with_capacity(elements)
+            Vec::<i64>::with_capacity(elements)
         } else {
             Vec::new()
         };
-        // One invocation owns its rank-sized workspace. Neither output windows
-        // nor kernel samples allocate coordinates; no retained cache is needed.
-        let mut out_coords = vec![0; spatial.len()];
-        let mut starts = vec![0isize; spatial.len()];
-        let mut kernel_coords = vec![0; spatial.len()];
-        let mut input_coords = vec![0; spatial.len()];
-        for nc in 0..x_shape[0] * x_shape[1] {
-            out_coords.fill(0);
-            for _ in 0..output_size {
-                for (axis, start) in starts.iter_mut().enumerate() {
-                    *start = (out_coords[axis] * self.params.strides[axis]) as isize
-                        - pads[axis] as isize;
-                }
-                let mut sum = T::ZERO;
-                let mut count = 0usize;
-                let mut maximum = T::NEG_INFINITY;
-                let mut maximum_index = 0usize;
-                kernel_coords.fill(0);
-                for _ in 0..kernel_size {
-                    let mut in_bounds = true;
-                    for axis in 0..spatial.len() {
-                        let coordinate = starts[axis]
-                            + (kernel_coords[axis] * self.params.dilations[axis]) as isize;
-                        if coordinate < 0 || coordinate >= spatial[axis] as isize {
-                            in_bounds = false;
-                            break;
-                        }
-                        input_coords[axis] = coordinate as usize;
-                    }
-                    // Advance even for padding-only samples, preserving the old
-                    // row-major order of floating-point accumulation and ties.
-                    next_index(&self.params.kernel, &mut kernel_coords);
-                    if !in_bounds {
-                        continue;
-                    }
-                    let index = nc * spatial_size + spatial_index(&input_coords, spatial, false);
-                    let value = x[index];
-                    match self.kind {
-                        PoolKind::Average { .. } => {
-                            sum += value;
-                            count += 1;
-                        }
-                        PoolKind::Lp { p } => {
-                            sum += value.lp_power(p);
-                            count += 1;
-                        }
-                        PoolKind::Max { storage_order } => {
-                            if value > maximum {
-                                maximum = value;
-                                if indices_requested {
-                                    maximum_index = nc * spatial_size
-                                        + spatial_index(&input_coords, spatial, storage_order);
-                                }
-                            }
-                        }
-                    }
-                }
-                match self.kind {
-                    PoolKind::Average { include_pad } => {
-                        let divisor = if include_pad { kernel_size } else { count };
-                        values.push(if divisor == 0 {
-                            T::ZERO
-                        } else {
-                            sum / T::from_count(divisor)
-                        });
-                    }
-                    PoolKind::Lp { p } => {
-                        values.push(if count == 0 { T::ZERO } else { sum.lp_root(p) });
-                    }
-                    PoolKind::Max { .. } => {
-                        values.push(maximum);
-                        if indices_requested {
-                            indices.push(maximum_index as i64);
-                        }
-                    }
-                }
-                next_index(output_spatial, &mut out_coords);
+        let idx_ptr = indices_requested.then(|| indices.spare_capacity_mut().as_mut_ptr());
+        // SAFETY: both spare capacities cover `elements` uninitialized slots.
+        unsafe {
+            self.pool_into_raw(
+                x,
+                x_shape,
+                output_spatial,
+                pads,
+                values.spare_capacity_mut().as_mut_ptr(),
+                idx_ptr,
+                |v| v,
+            );
+            values.set_len(elements);
+            if indices_requested {
+                indices.set_len(elements);
             }
         }
         (values, indices)
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_typed<T, OutT>(
+        &self,
+        input: &TensorView,
+        outputs: &mut [TensorMut],
+        output_spatial: &[usize],
+        pads: &[usize],
+        out_len: usize,
+        force_stage_outputs: bool,
+        load_input: impl for<'a> FnOnce(&'a TensorView<'_>) -> Result<Cow<'a, [T]>>,
+        narrow: impl Copy + Fn(T) -> OutT + Sync,
+    ) -> Result<()>
+    where
+        T: PoolScalar,
+        OutT: NumericElem + Copy + Send + Sync,
+    {
+        let has_idx = outputs.len() == 2;
+        let mut owned_vals: Vec<MaybeUninit<OutT>> = Vec::new();
+        let mut owned_idxs: Vec<MaybeUninit<i64>> = Vec::new();
+        let val_direct;
+        let idx_direct;
+        {
+            // Keep `x_cow` strictly scoped inside this block (never passed by
+            // value as a function argument) so Stacked Borrows does not keep an
+            // argument protector alive when staged outputs write into aliased
+            // input/output storage.
+            let x_cow = load_input(input)?;
+            let src_range = match &x_cow {
+                Cow::Borrowed(slice) => Some(slice_byte_range(slice)),
+                Cow::Owned(_) => None,
+            };
+            val_direct = !force_stage_outputs
+                && output_direct_write_eligible_typed::<OutT>(
+                    &outputs[0],
+                    out_len,
+                    src_range.as_slice(),
+                );
+            idx_direct = has_idx
+                && !force_stage_outputs
+                && output_direct_write_eligible_typed::<i64>(
+                    &outputs[1],
+                    out_len,
+                    src_range.as_slice(),
+                );
+
+            if !val_direct {
+                owned_vals.try_reserve_exact(out_len).map_err(|_| {
+                    EpError::KernelFailed(format!(
+                        "Pool: failed to allocate {out_len} output elements; reduce tensor dimensions"
+                    ))
+                })?;
+                owned_vals.resize_with(out_len, MaybeUninit::uninit);
+            }
+            if has_idx && !idx_direct {
+                owned_idxs.try_reserve_exact(out_len).map_err(|_| {
+                    EpError::KernelFailed(format!(
+                        "MaxPool: failed to allocate {out_len} index elements; reduce tensor dimensions"
+                    ))
+                })?;
+                owned_idxs.resize_with(out_len, MaybeUninit::uninit);
+            }
+
+            let val_dst = if val_direct {
+                outputs[0].data_ptr_mut::<MaybeUninit<OutT>>()
+            } else {
+                owned_vals.as_mut_ptr()
+            };
+            let idx_dst = if !has_idx {
+                None
+            } else if idx_direct {
+                Some(outputs[1].data_ptr_mut::<MaybeUninit<i64>>())
+            } else {
+                Some(owned_idxs.as_mut_ptr())
+            };
+
+            // SAFETY: `val_dst` and `idx_dst` point to disjoint, aligned, writable
+            // regions of `out_len` elements each, disjoint from `x_cow`.
+            unsafe {
+                self.pool_into_raw(
+                    &x_cow,
+                    input.shape,
+                    output_spatial,
+                    pads,
+                    val_dst,
+                    idx_dst,
+                    narrow,
+                );
+            }
+        }
+
+        if !val_direct {
+            // SAFETY: `pool_into_raw` initialized every slot in `0..out_len`.
+            let vals =
+                unsafe { std::slice::from_raw_parts(owned_vals.as_ptr().cast::<OutT>(), out_len) };
+            write_dense(&mut outputs[0], vals)?;
+        }
+        if has_idx && !idx_direct {
+            // SAFETY: `pool_into_raw` initialized every slot in `0..out_len`.
+            let idxs =
+                unsafe { std::slice::from_raw_parts(owned_idxs.as_ptr().cast::<i64>(), out_len) };
+            write_dense(&mut outputs[1], idxs)?;
+        }
+        Ok(())
+    }
 }
 
 impl Kernel for PoolKernel {
+    fn uses_workspace(&self) -> bool {
+        false
+    }
+
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         check_arity("Pool", inputs, outputs, 1, 1, 1)?;
-        let x_shape = inputs[0].shape;
-        if x_shape.len() < 3 {
-            return Err(EpError::KernelFailed(
-                "Pool: input must have rank >= 3".into(),
-            ));
+        inputs[0].validate()?;
+        if !inputs[0].device.is_host_accessible() {
+            return Err(EpError::InvalidTensorView {
+                reason: format!(
+                    "Pool: input 0 is on non-host device {:?}; transfer it to CPU first",
+                    inputs[0].device
+                ),
+            });
         }
         if outputs.len() > 2 {
             return Err(EpError::KernelFailed(
@@ -436,10 +877,35 @@ impl Kernel for PoolKernel {
                 "AveragePool and LpPool have exactly one output".into(),
             ));
         }
+        validate_host_output("Pool", &outputs[0])?;
+        if outputs.len() == 2 {
+            validate_host_output("MaxPool", &outputs[1])?;
+        }
+        if inputs[0].dtype != outputs[0].dtype {
+            return Err(EpError::KernelFailed(format!(
+                "Pool: output Y must match input X dtype {:?}, got {:?}",
+                inputs[0].dtype, outputs[0].dtype
+            )));
+        }
+        if !matches!(
+            inputs[0].dtype,
+            DataType::Float16 | DataType::BFloat16 | DataType::Float32 | DataType::Float64
+        ) {
+            return Err(EpError::KernelFailed(format!(
+                "Pool: unsupported dtype {:?}; expected Float16, BFloat16, Float32, or Float64",
+                inputs[0].dtype
+            )));
+        }
+        let x_shape = inputs[0].shape;
+        if x_shape.len() < 3 {
+            return Err(EpError::KernelFailed(
+                "Pool: input must have rank >= 3".into(),
+            ));
+        }
         let spatial = &x_shape[2..];
         let (output_spatial, pads) =
             self.params
-                .output_shape(spatial, self.auto_pad, self.ceil_mode);
+                .output_shape(spatial, self.auto_pad, self.ceil_mode)?;
         let expected = [x_shape[0], x_shape[1]]
             .into_iter()
             .chain(output_spatial.iter().copied())
@@ -457,6 +923,21 @@ impl Kernel for PoolKernel {
                 "MaxPool: Indices must be an Int64 tensor with the output shape".into(),
             ));
         }
+        if expected.contains(&0) {
+            return Ok(());
+        }
+        let out_len = onnx_runtime_ir::checked_numel(&expected).ok_or_else(|| {
+            EpError::KernelFailed(format!(
+                "Pool: output shape {expected:?} overflows element count"
+            ))
+        })?;
+
+        let outputs_span_intersect = outputs.len() == 2 && outputs_may_overlap(&outputs[0], &outputs[1]);
+        if outputs_span_intersect && outputs_actually_overlap(&outputs[0], &outputs[1]) {
+            return Err(EpError::InvalidTensorView {
+                reason: "MaxPool: values output 0 and indices output 1 alias overlapping memory; bind disjoint output buffers".into(),
+            });
+        }
 
         #[cfg(all(any(target_os = "macos", target_os = "ios"), not(miri)))]
         if try_bnns_pool(self, inputs, outputs, &expected, &pads)? {
@@ -465,33 +946,49 @@ impl Kernel for PoolKernel {
         }
         POOL_SCALAR_TEST_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
-        if matches!(self.kind, PoolKind::Lp { .. }) {
-            if inputs[0].dtype != outputs[0].dtype {
-                return Err(EpError::KernelFailed(format!(
-                    "LpPool: output Y must match input X dtype {:?}, got {:?}",
-                    inputs[0].dtype, outputs[0].dtype
-                )));
-            }
-            if inputs[0].dtype == DataType::Float64 {
-                let x = to_dense::<f64>(&inputs[0])?;
-                let (values, _) = self.pool_dense(&x, x_shape, &output_spatial, &pads, false);
-                return write_dense(&mut outputs[0], &values);
-            }
+        match inputs[0].dtype {
+            DataType::Float64 => self.execute_typed::<f64, f64>(
+                &inputs[0],
+                outputs,
+                &output_spatial,
+                &pads,
+                out_len,
+                outputs_span_intersect,
+                |v| to_dense_borrowed::<f64>("Pool", v),
+                |v| v,
+            ),
+            DataType::Float32 => self.execute_typed::<f32, f32>(
+                &inputs[0],
+                outputs,
+                &output_spatial,
+                &pads,
+                out_len,
+                outputs_span_intersect,
+                |v| to_dense_borrowed::<f32>("Pool", v),
+                |v| v,
+            ),
+            DataType::Float16 => self.execute_typed::<f32, half::f16>(
+                &inputs[0],
+                outputs,
+                &output_spatial,
+                &pads,
+                out_len,
+                outputs_span_intersect,
+                |v| to_dense_f32_widen("Pool", v),
+                half::f16::from_f32,
+            ),
+            DataType::BFloat16 => self.execute_typed::<f32, half::bf16>(
+                &inputs[0],
+                outputs,
+                &output_spatial,
+                &pads,
+                out_len,
+                outputs_span_intersect,
+                |v| to_dense_f32_widen("Pool", v),
+                half::bf16::from_f32,
+            ),
+            _ => unreachable!("dtype validated above"),
         }
-        let x = to_dense_f32_widen("Pool", &inputs[0])?;
-        let (values, indices) =
-            self.pool_dense(&x, x_shape, &output_spatial, &pads, outputs.len() == 2);
-        write_dense_f32_narrow("Pool", &mut outputs[0], &values)?;
-        if outputs.len() == 2 {
-            write_dense_bytes(
-                &mut outputs[1],
-                &indices
-                    .iter()
-                    .flat_map(|value| value.to_le_bytes())
-                    .collect::<Vec<_>>(),
-            )?;
-        }
-        Ok(())
     }
 
     fn supports_strided_input(&self, _input_idx: usize) -> bool {
@@ -543,9 +1040,149 @@ impl KernelFactory for GlobalMaxPoolFactory {
     }
 }
 
+impl GlobalPoolKernel {
+    fn reduce_channel<T: PoolScalar>(&self, input: &[T]) -> T {
+        let spatial_size = input.len();
+        match self.kind {
+            GlobalPoolKind::Max => input.iter().copied().fold(T::NEG_INFINITY, T::fmax),
+            GlobalPoolKind::Average if spatial_size != 0 => {
+                // Seed with `-0.0` (matching `Iterator::sum::<f32/f64>`) so an
+                // all-negative-zero channel preserves its `-0.0` sign bit.
+                let mut sum = T::NEG_ZERO;
+                for &v in input {
+                    sum += v;
+                }
+                sum / T::from_count(spatial_size)
+            }
+            GlobalPoolKind::Lp(p) if spatial_size != 0 => {
+                let mut sum = T::ZERO;
+                for &v in input {
+                    sum += v.lp_power(p);
+                }
+                sum.lp_root(p)
+            }
+            GlobalPoolKind::Average | GlobalPoolKind::Lp(_) => T::ZERO,
+        }
+    }
+
+    fn execute_typed<T, OutT>(
+        &self,
+        input: &TensorView,
+        output: &mut TensorMut,
+        nc_total: usize,
+        spatial_size: usize,
+        load_input: impl for<'a> FnOnce(&'a TensorView<'_>) -> Result<Cow<'a, [T]>>,
+        narrow: impl Copy + Fn(T) -> OutT + Sync,
+    ) -> Result<()>
+    where
+        T: PoolScalar,
+        OutT: NumericElem + Copy + Send + Sync,
+    {
+        let mut staged: Vec<OutT> = Vec::new();
+        let direct;
+        {
+            // Keep `x_cow` strictly scoped inside this block so Stacked Borrows
+            // does not retain a function-argument protector during staged writeback.
+            let x_cow = load_input(input)?;
+            let src_range = match &x_cow {
+                Cow::Borrowed(slice) => Some(slice_byte_range(slice)),
+                Cow::Owned(_) => None,
+            };
+            direct =
+                output_direct_write_eligible_typed::<OutT>(output, nc_total, src_range.as_slice());
+
+            let fill = |dst: &mut [MaybeUninit<OutT>]| {
+                let x: &[T] = &x_cow;
+                let total_work = nc_total.saturating_mul(spatial_size.max(1));
+                if nc_total >= 2
+                    && total_work >= MIN_PARALLEL_POOL_WORK
+                    && crate::task_runtime::caller_has_standard_fp_mode()
+                {
+                    let min_nc = (POOL_TASK_WORK_ITEMS / spatial_size.max(1)).clamp(1, nc_total);
+                    if nc_total / min_nc >= 2 {
+                        let backend = crate::task_runtime::chunk_runs_mut(
+                            dst,
+                            1,
+                            min_nc,
+                            |start_nc, run| {
+                                let _fp_guard = crate::task_runtime::StandardFpModeGuard::enter();
+                                for (local_nc, slot) in run.iter_mut().enumerate() {
+                                    let nc = start_nc + local_nc;
+                                    let slice = &x[nc * spatial_size..(nc + 1) * spatial_size];
+                                    slot.write(narrow(self.reduce_channel(slice)));
+                                }
+                            },
+                        );
+                        record_parallel_pool_dispatch(backend);
+                        return;
+                    }
+                }
+                for (nc, slot) in dst.iter_mut().enumerate() {
+                    let slice = &x[nc * spatial_size..(nc + 1) * spatial_size];
+                    slot.write(narrow(self.reduce_channel(slice)));
+                }
+            };
+
+            if direct {
+                // SAFETY: `output_direct_write_eligible_typed` proved aligned,
+                // contiguous host storage of `nc_total` `OutT`s disjoint from `x_cow`.
+                let dst = unsafe {
+                    std::slice::from_raw_parts_mut(
+                        output.data_ptr_mut::<MaybeUninit<OutT>>(),
+                        nc_total,
+                    )
+                };
+                fill(dst);
+            } else {
+                staged.try_reserve_exact(nc_total).map_err(|_| {
+                    EpError::KernelFailed(format!(
+                        "GlobalPool: failed to allocate {nc_total} output elements; reduce tensor dimensions"
+                    ))
+                })?;
+                fill(&mut staged.spare_capacity_mut()[..nc_total]);
+                // SAFETY: `fill` initializes every slot in `0..nc_total`.
+                unsafe { staged.set_len(nc_total) };
+            }
+        }
+        if direct {
+            return Ok(());
+        }
+        write_dense(output, &staged)
+    }
+}
+
 impl Kernel for GlobalPoolKernel {
+    fn uses_workspace(&self) -> bool {
+        false
+    }
+
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         check_arity("GlobalPool", inputs, outputs, 1, 1, 1)?;
+        inputs[0].validate()?;
+        if !inputs[0].device.is_host_accessible() {
+            return Err(EpError::InvalidTensorView {
+                reason: format!(
+                    "GlobalPool: input 0 is on non-host device {:?}; transfer it to CPU first",
+                    inputs[0].device
+                ),
+            });
+        }
+        validate_host_output("GlobalPool", &outputs[0])?;
+        if inputs[0].dtype != outputs[0].dtype {
+            return Err(EpError::KernelFailed(format!(
+                "GlobalPool: output Y must match input X dtype {:?}, got {:?}",
+                inputs[0].dtype, outputs[0].dtype
+            )));
+        }
+        if !matches!(
+            inputs[0].dtype,
+            DataType::Float16 | DataType::BFloat16 | DataType::Float32 | DataType::Float64
+        ) {
+            return Err(EpError::KernelFailed(format!(
+                "GlobalPool: unsupported dtype {:?}; expected Float16, BFloat16, Float32, or Float64",
+                inputs[0].dtype
+            )));
+        }
         let shape = inputs[0].shape;
         if shape.len() < 3 {
             return Err(EpError::KernelFailed(
@@ -562,27 +1199,54 @@ impl Kernel for GlobalPoolKernel {
                 outputs[0].shape
             )));
         }
-
-        let x = to_dense_f32_widen("GlobalPool", &inputs[0])?;
-        let spatial_size = numel(&shape[2..]);
-        let mut values = Vec::with_capacity(shape[0] * shape[1]);
-        for nc in 0..shape[0] * shape[1] {
-            let input = &x[nc * spatial_size..(nc + 1) * spatial_size];
-            let value = match self.kind {
-                GlobalPoolKind::Max => input.iter().copied().fold(f32::NEG_INFINITY, f32::max),
-                GlobalPoolKind::Average if spatial_size != 0 => {
-                    input.iter().sum::<f32>() / spatial_size as f32
-                }
-                GlobalPoolKind::Lp(p) if spatial_size != 0 => input
-                    .iter()
-                    .map(|value| value.abs().powi(p))
-                    .sum::<f32>()
-                    .powf(1.0 / p as f32),
-                GlobalPoolKind::Average | GlobalPoolKind::Lp(_) => 0.0,
-            };
-            values.push(value);
+        let nc_total = shape[0].checked_mul(shape[1]).ok_or_else(|| {
+            EpError::KernelFailed("GlobalPool: batch*channel count overflowed".into())
+        })?;
+        if nc_total == 0 {
+            return Ok(());
         }
-        write_dense_f32_narrow("GlobalPool", &mut outputs[0], &values)
+        let spatial_size = onnx_runtime_ir::checked_numel(&shape[2..]).ok_or_else(|| {
+            EpError::KernelFailed(format!(
+                "GlobalPool: spatial shape {:?} overflows element count",
+                &shape[2..]
+            ))
+        })?;
+
+        match inputs[0].dtype {
+            DataType::Float64 => self.execute_typed::<f64, f64>(
+                &inputs[0],
+                &mut outputs[0],
+                nc_total,
+                spatial_size,
+                |v| to_dense_borrowed::<f64>("GlobalPool", v),
+                |v| v,
+            ),
+            DataType::Float32 => self.execute_typed::<f32, f32>(
+                &inputs[0],
+                &mut outputs[0],
+                nc_total,
+                spatial_size,
+                |v| to_dense_borrowed::<f32>("GlobalPool", v),
+                |v| v,
+            ),
+            DataType::Float16 => self.execute_typed::<f32, half::f16>(
+                &inputs[0],
+                &mut outputs[0],
+                nc_total,
+                spatial_size,
+                |v| to_dense_f32_widen("GlobalPool", v),
+                half::f16::from_f32,
+            ),
+            DataType::BFloat16 => self.execute_typed::<f32, half::bf16>(
+                &inputs[0],
+                &mut outputs[0],
+                nc_total,
+                spatial_size,
+                |v| to_dense_f32_widen("GlobalPool", v),
+                half::bf16::from_f32,
+            ),
+            _ => unreachable!("dtype validated above"),
+        }
     }
 
     fn supports_strided_input(&self, _input_idx: usize) -> bool {
@@ -1036,6 +1700,7 @@ mod tests {
                 let mut sum = 0.0;
                 let mut count = 0usize;
                 let mut maximum = f32::NEG_INFINITY;
+                let mut has_max = false;
                 let mut maximum_index = 0usize;
                 for kernel_flat in 0..kernel_size {
                     let kernel_coords = coordinates(kernel_flat, &kernel.params.kernel);
@@ -1061,12 +1726,17 @@ mod tests {
                             count += 1;
                         }
                         PoolKind::Lp { p } => {
-                            sum += value.abs().powi(p);
+                            sum += if p == 1 {
+                                value.abs()
+                            } else {
+                                value.abs().powi(p)
+                            };
                             count += 1;
                         }
                         PoolKind::Max { storage_order } => {
-                            if value > maximum {
+                            if (!has_max && !value.is_nan()) || value > maximum {
                                 maximum = value;
+                                has_max = true;
                                 maximum_index = nc * spatial_size
                                     + spatial_index(&input_coords, spatial, storage_order);
                             }
@@ -1157,7 +1827,7 @@ mod tests {
                     ] {
                         for ceil_mode in [false, true] {
                             let (out, pads) =
-                                parameters.output_shape(&spatial, auto_pad, ceil_mode);
+                                parameters.output_shape(&spatial, auto_pad, ceil_mode).unwrap();
                             for kind in [
                                 PoolKind::Average { include_pad: false },
                                 PoolKind::Average { include_pad: true },
@@ -1229,7 +1899,9 @@ mod tests {
             (vec![1, 1, 1], params(&[1], &[1], &[2, 2], &[1])),
         ] {
             let x = vec![-0.0; numel(&shape)];
-            let (out, pads) = parameters.output_shape(&shape[2..], AutoPad::NotSet, false);
+            let (out, pads) = parameters
+                .output_shape(&shape[2..], AutoPad::NotSet, false)
+                .unwrap();
             for kind in [
                 PoolKind::Average { include_pad: false },
                 PoolKind::Average { include_pad: true },
@@ -1733,5 +2405,423 @@ mod tests {
         kernel.execute(&[x.view()], &mut [out.view_mut()]).unwrap();
         let after = super::POOL_SCALAR_TEST_HITS.load(Ordering::Relaxed);
         assert!(after > before, "Dilated pool did not reach scalar fallback");
+    }
+
+    #[test]
+    fn pooling_f64_precision_validation_overlap_2d_and_parallel_miri_aliasing() {
+        use onnx_runtime_ep_api::{DeviceId, DevicePtr, DevicePtrMut};
+        use std::sync::atomic::Ordering;
+
+        let pool_width = crate::task_runtime::testing::pool_width();
+        if cfg!(miri) {
+            assert!(
+                pool_width >= 2,
+                "parallel Pool Miri test requires at least 2 task workers (got {pool_width})"
+            );
+        }
+        let expect_native = pool_width >= 2;
+
+        // 1. Float64 full 53-bit precision & > f32::MAX range across AveragePool,
+        //    MaxPool, GlobalAveragePool, GlobalMaxPool, and GlobalLpPool.
+        {
+            let big = 1.0e100_f64;
+            let vals = [big + 1.0e85, big + 3.0e85, big + 2.0e85, big + 4.0e85];
+            let x64 = Owned {
+                bytes: vals.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                shape: vec![1, 1, 2, 2],
+                strides: vec![4, 4, 2, 1],
+                dtype: DataType::Float64,
+            };
+            let avg = PoolKernel {
+                params: params(&[2, 2], &[2, 2], &[0, 0, 0, 0], &[1, 1]),
+                auto_pad: AutoPad::NotSet,
+                ceil_mode: false,
+                kind: PoolKind::Average { include_pad: false },
+            };
+            let mut y_avg = Owned::zeros(DataType::Float64, &[1, 1, 1, 1]);
+            avg.execute(&[x64.view()], &mut [y_avg.view_mut()]).unwrap();
+            let got_avg = crate::dtype::to_dense::<f64>(&y_avg.view()).unwrap();
+            assert_eq!(got_avg[0], (vals[0] + vals[1] + vals[2] + vals[3]) / 4.0);
+            assert!(got_avg[0].is_finite());
+
+            let maxp = PoolKernel {
+                params: params(&[2, 2], &[2, 2], &[0, 0, 0, 0], &[1, 1]),
+                auto_pad: AutoPad::NotSet,
+                ceil_mode: false,
+                kind: PoolKind::Max {
+                    storage_order: false,
+                },
+            };
+            let mut y_max = Owned::zeros(DataType::Float64, &[1, 1, 1, 1]);
+            let mut y_idx = Owned::zeros(DataType::Int64, &[1, 1, 1, 1]);
+            maxp.execute(&[x64.view()], &mut [y_max.view_mut(), y_idx.view_mut()])
+                .unwrap();
+            assert_eq!(
+                crate::dtype::to_dense::<f64>(&y_max.view()).unwrap()[0],
+                vals[3]
+            );
+            assert_eq!(y_idx.to_i64(), vec![3]);
+
+            // GlobalAveragePool / GlobalMaxPool / GlobalLpPool with distinct f64 bits
+            // that collapse under f32 rounding (`1.0 + 1e-12`).
+            let fine = [1.0_f64, 1.0 + 1e-12_f64, 1.0 + 2e-12_f64, 1.0 + 3e-12_f64];
+            let x_fine = Owned {
+                bytes: fine.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                shape: vec![1, 1, 2, 2],
+                strides: vec![4, 4, 2, 1],
+                dtype: DataType::Float64,
+            };
+            let mut g_max = Owned::zeros(DataType::Float64, &[1, 1, 1, 1]);
+            GlobalPoolKernel {
+                kind: GlobalPoolKind::Max,
+            }
+            .execute(&[x_fine.view()], &mut [g_max.view_mut()])
+            .unwrap();
+            assert_eq!(
+                crate::dtype::to_dense::<f64>(&g_max.view()).unwrap()[0].to_bits(),
+                fine[3].to_bits()
+            );
+
+            let mut g_avg = Owned::zeros(DataType::Float64, &[1, 1, 1, 1]);
+            GlobalPoolKernel {
+                kind: GlobalPoolKind::Average,
+            }
+            .execute(&[x_fine.view()], &mut [g_avg.view_mut()])
+            .unwrap();
+            assert_eq!(
+                crate::dtype::to_dense::<f64>(&g_avg.view()).unwrap()[0].to_bits(),
+                ((fine[0] + fine[1] + fine[2] + fine[3]) / 4.0).to_bits()
+            );
+
+            let mut g_lp = Owned::zeros(DataType::Float64, &[1, 1, 1, 1]);
+            GlobalPoolKernel {
+                kind: GlobalPoolKind::Lp(1),
+            }
+            .execute(&[x_fine.view()], &mut [g_lp.view_mut()])
+            .unwrap();
+            assert_eq!(
+                crate::dtype::to_dense::<f64>(&g_lp.view()).unwrap()[0].to_bits(),
+                (fine[0] + fine[1] + fine[2] + fine[3]).to_bits()
+            );
+        }
+
+        // 2. Host-device & dtype validation (including empty outputs) and MaxPool
+        //    overlapping-outputs rejection + input/output overlap staging.
+        {
+            let gpu_x = TensorView::new(
+                DevicePtr(std::ptr::NonNull::<f32>::dangling().as_ptr().cast()),
+                DataType::Float32,
+                &[1, 0, 2, 2],
+                &[0, 4, 2, 1],
+                DeviceId::cuda(0),
+            );
+            let mut empty_y = Owned::zeros_f32(&[1, 0, 1, 1]);
+            let k_max = PoolKernel {
+                params: params(&[2, 2], &[2, 2], &[0, 0, 0, 0], &[1, 1]),
+                auto_pad: AutoPad::NotSet,
+                ceil_mode: false,
+                kind: PoolKind::Max {
+                    storage_order: false,
+                },
+            };
+            assert!(
+                k_max
+                    .execute(&[gpu_x], &mut [empty_y.view_mut()])
+                    .unwrap_err()
+                    .to_string()
+                    .contains("non-host")
+            );
+            assert!(
+                GlobalPoolKernel {
+                    kind: GlobalPoolKind::Average
+                }
+                .execute(&[gpu_x], &mut [empty_y.view_mut()])
+                .unwrap_err()
+                .to_string()
+                .contains("non-host")
+            );
+
+            // Overlapping MaxPool values & indices (Float64 + Int64 sharing 8-byte slots).
+            let x_f64 = Owned {
+                bytes: [1.0f64, 5.0, 2.0, 4.0, 3.0, 7.0, 6.0, 8.0]
+                    .iter()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect(),
+                shape: vec![1, 1, 2, 4],
+                strides: vec![8, 8, 4, 1],
+                dtype: DataType::Float64,
+            };
+            let mut shared = [0u64; 4];
+            let base = shared.as_mut_ptr();
+            let v_ov = TensorMut::new(
+                DevicePtrMut(base.cast()),
+                DataType::Float64,
+                &[1, 1, 1, 2],
+                &[2, 2, 2, 1],
+                DeviceId::cpu(),
+            );
+            let i_ov = TensorMut::new(
+                DevicePtrMut(unsafe { base.add(1).cast() }),
+                DataType::Int64,
+                &[1, 1, 1, 2],
+                &[2, 2, 2, 1],
+                DeviceId::cpu(),
+            );
+            assert!(
+                k_max
+                    .execute(&[x_f64.view()], &mut [v_ov, i_ov])
+                    .unwrap_err()
+                    .to_string()
+                    .contains("overlapping")
+            );
+            assert_eq!(shared, [0u64; 4]);
+
+            // Disjoint interleaved strided outputs ({0, 3} vs {1, 2}) succeed cleanly.
+            let v_inter = TensorMut::new(
+                DevicePtrMut(base.cast()),
+                DataType::Float64,
+                &[1, 1, 1, 2],
+                &[4, 4, 4, 3],
+                DeviceId::cpu(),
+            );
+            let i_inter = TensorMut::new(
+                DevicePtrMut(unsafe { base.add(1).cast() }),
+                DataType::Int64,
+                &[1, 1, 1, 2],
+                &[2, 2, 2, 1],
+                DeviceId::cpu(),
+            );
+            k_max
+                .execute(&[x_f64.view()], &mut [v_inter, i_inter])
+                .unwrap();
+            assert_eq!(f64::from_bits(shared[0]), 7.0);
+            assert_eq!(shared[1] as i64, 5);
+            assert_eq!(shared[2] as i64, 7);
+            assert_eq!(f64::from_bits(shared[3]), 8.0);
+        }
+
+        // 3. Parallel 2D MaxPool (with uninitialized MaybeUninit values & indices),
+        //    parallel 3D AveragePool, and parallel GlobalAveragePool under Miri.
+        let (c, h, w) = if cfg!(miri) {
+            (4usize, 4usize, 4usize)
+        } else {
+            (32usize, 32usize, 32usize)
+        };
+        let x_data: Vec<f32> = (0..c * h * w)
+            .map(|i| ((i * 17 + 3) % 41) as f32 - 20.0)
+            .collect();
+        let x = Owned::f32(&[1, c, h, w], &x_data);
+        let k_max2d = PoolKernel {
+            params: params(&[2, 2], &[2, 2], &[0, 0, 0, 0], &[1, 1]),
+            auto_pad: AutoPad::NotSet,
+            ceil_mode: false,
+            kind: PoolKind::Max {
+                storage_order: true,
+            },
+        };
+        let (oh, ow) = (h / 2, w / 2);
+        let out_shape = [1, c, oh, ow];
+        let out_strides = [(c * oh * ow) as i64, (oh * ow) as i64, ow as i64, 1];
+        let mut uninit_v: Vec<MaybeUninit<f32>> = vec![MaybeUninit::uninit(); c * oh * ow];
+        let mut uninit_i: Vec<MaybeUninit<i64>> = vec![MaybeUninit::uninit(); c * oh * ow];
+        let v_mut = TensorMut::new(
+            DevicePtrMut(uninit_v.as_mut_ptr().cast()),
+            DataType::Float32,
+            &out_shape,
+            &out_strides,
+            DeviceId::cpu(),
+        );
+        let i_mut = TensorMut::new(
+            DevicePtrMut(uninit_i.as_mut_ptr().cast()),
+            DataType::Int64,
+            &out_shape,
+            &out_strides,
+            DeviceId::cpu(),
+        );
+        let before = PARALLEL_POOL_NATIVE_DISPATCHES.load(Ordering::Relaxed);
+        k_max2d.execute(&[x.view()], &mut [v_mut, i_mut]).unwrap();
+        let after = PARALLEL_POOL_NATIVE_DISPATCHES.load(Ordering::Relaxed);
+        if expect_native {
+            assert!(
+                after > before,
+                "2D MaxPool expected Backend::Native parallel dispatch"
+            );
+        }
+        let (exp_v, exp_i) = historical_pool_values(
+            &k_max2d,
+            &x_data,
+            &[1, c, h, w],
+            &[oh, ow],
+            &[0, 0, 0, 0],
+        );
+        for k in 0..c * oh * ow {
+            let gv = unsafe { uninit_v[k].assume_init() };
+            let gi = unsafe { uninit_i[k].assume_init() };
+            assert_eq!(gv.to_bits(), exp_v[k].to_bits());
+            assert_eq!(gi, exp_i[k]);
+        }
+
+        // Parallel GlobalAveragePool into uninitialized MaybeUninit<f32>.
+        let g_shape = [1, c, 1, 1];
+        let g_strides = [c as i64, 1, 1, 1];
+        let mut uninit_g: Vec<MaybeUninit<f32>> = vec![MaybeUninit::uninit(); c];
+        let g_mut = TensorMut::new(
+            DevicePtrMut(uninit_g.as_mut_ptr().cast()),
+            DataType::Float32,
+            &g_shape,
+            &g_strides,
+            DeviceId::cpu(),
+        );
+        let before = PARALLEL_POOL_NATIVE_DISPATCHES.load(Ordering::Relaxed);
+        GlobalPoolKernel {
+            kind: GlobalPoolKind::Average,
+        }
+        .execute(&[x.view()], &mut [g_mut])
+        .unwrap();
+        let after = PARALLEL_POOL_NATIVE_DISPATCHES.load(Ordering::Relaxed);
+        if expect_native {
+            assert!(
+                after > before,
+                "GlobalAveragePool expected Backend::Native parallel dispatch"
+            );
+        }
+        for ch in 0..c {
+            let gv = unsafe { uninit_g[ch].assume_init() };
+            let want = x_data[ch * h * w..(ch + 1) * h * w].iter().sum::<f32>() / (h * w) as f32;
+            assert_eq!(gv.to_bits(), want.to_bits());
+        }
+
+        // 4. Parallel 3D (rank-5) AveragePool exercises the parallel N-D path.
+        {
+            let (c3, d3, h3, w3) = if cfg!(miri) {
+                (4usize, 4usize, 2usize, 2usize)
+            } else {
+                (32usize, 8usize, 8usize, 8usize)
+            };
+            let x3_data: Vec<f32> = (0..c3 * d3 * h3 * w3)
+                .map(|i| ((i * 13 + 5) % 29) as f32 - 14.0)
+                .collect();
+            let x3 = Owned::f32(&[1, c3, d3, h3, w3], &x3_data);
+            let k_avg3d = PoolKernel {
+                params: params(&[2, 2, 2], &[2, 2, 2], &[0, 0, 0, 0, 0, 0], &[1, 1, 1]),
+                auto_pad: AutoPad::NotSet,
+                ceil_mode: false,
+                kind: PoolKind::Average { include_pad: false },
+            };
+            let (od, oh3, ow3) = (d3 / 2, h3 / 2, w3 / 2);
+            let mut y3 = Owned::zeros_f32(&[1, c3, od, oh3, ow3]);
+            let before = PARALLEL_POOL_NATIVE_DISPATCHES.load(Ordering::Relaxed);
+            k_avg3d.execute(&[x3.view()], &mut [y3.view_mut()]).unwrap();
+            let after = PARALLEL_POOL_NATIVE_DISPATCHES.load(Ordering::Relaxed);
+            if expect_native {
+                assert!(
+                    after > before,
+                    "3D AveragePool expected Backend::Native parallel dispatch"
+                );
+            }
+            let (exp3, _) = historical_pool_values(
+                &k_avg3d,
+                &x3_data,
+                &[1, c3, d3, h3, w3],
+                &[od, oh3, ow3],
+                &[0, 0, 0, 0, 0, 0],
+            );
+            for (g, w) in y3.to_f32().iter().zip(&exp3) {
+                assert_eq!(g.to_bits(), w.to_bits());
+            }
+        }
+
+        // 5. Aliased input/output staging under Miri Stacked Borrows (no
+        //    function-argument protector conflict when writing back into input).
+        {
+            let mut aliased = [1.0f32, 5.0, 3.0, 2.0, 9.0, 4.0, 6.0, 8.0];
+            let base = aliased.as_mut_ptr();
+            let in_v = TensorView::new(
+                DevicePtr(base.cast_const().cast()),
+                DataType::Float32,
+                &[1, 2, 2, 2],
+                &[8, 4, 2, 1],
+                DeviceId::cpu(),
+            );
+            let out_v = TensorMut::new(
+                DevicePtrMut(base.cast()),
+                DataType::Float32,
+                &[1, 2, 1, 1],
+                &[2, 1, 1, 1],
+                DeviceId::cpu(),
+            );
+            let mut idx_o = Owned::zeros(DataType::Int64, &[1, 2, 1, 1]);
+            PoolKernel {
+                params: params(&[2, 2], &[2, 2], &[0, 0, 0, 0], &[1, 1]),
+                auto_pad: AutoPad::NotSet,
+                ceil_mode: false,
+                kind: PoolKind::Max {
+                    storage_order: false,
+                },
+            }
+            .execute(&[in_v], &mut [out_v, idx_o.view_mut()])
+            .unwrap();
+            assert_eq!(&aliased[..2], &[5.0, 9.0]);
+            assert_eq!(idx_o.to_i64(), vec![1, 4]);
+
+            // Same-buffer aliased GlobalAveragePool + negative-zero sign parity.
+            let mut g_alias = [-0.0f32; 8];
+            let gb = g_alias.as_mut_ptr();
+            let gin = TensorView::new(
+                DevicePtr(gb.cast_const().cast()),
+                DataType::Float32,
+                &[1, 2, 2, 2],
+                &[8, 4, 2, 1],
+                DeviceId::cpu(),
+            );
+            let mut gout = TensorMut::new(
+                DevicePtrMut(gb.cast()),
+                DataType::Float32,
+                &[1, 2, 1, 1],
+                &[2, 1, 1, 1],
+                DeviceId::cpu(),
+            );
+            GlobalPoolKernel {
+                kind: GlobalPoolKind::Average,
+            }
+            .execute(&[gin], std::slice::from_mut(&mut gout))
+            .unwrap();
+            assert_eq!(g_alias[0].to_bits(), (-0.0f32).to_bits());
+            assert_eq!(g_alias[1].to_bits(), (-0.0f32).to_bits());
+        }
+
+        // 6. All-(-inf) MaxPool window returns valid in-window index per channel,
+        //    and huge dilation with SAME_UPPER does not overflow signed coords.
+        {
+            let neg_inf = Owned::f32(&[1, 2, 1, 1], &[f32::NEG_INFINITY, f32::NEG_INFINITY]);
+            let mut mv = Owned::zeros_f32(&[1, 2, 1, 1]);
+            let mut mi = Owned::zeros(DataType::Int64, &[1, 2, 1, 1]);
+            PoolKernel {
+                params: params(&[1, 1], &[1, 1], &[0, 0, 0, 0], &[1, 1]),
+                auto_pad: AutoPad::NotSet,
+                ceil_mode: false,
+                kind: PoolKind::Max {
+                    storage_order: false,
+                },
+            }
+            .execute(&[neg_inf.view()], &mut [mv.view_mut(), mi.view_mut()])
+            .unwrap();
+            assert_eq!(mv.to_f32(), vec![f32::NEG_INFINITY, f32::NEG_INFINITY]);
+            assert_eq!(mi.to_i64(), vec![0, 1]);
+
+            let one = Owned::f32(&[1, 1, 1, 1], &[42.0]);
+            let mut out_huge = Owned::zeros_f32(&[1, 1, 1, 1]);
+            PoolKernel {
+                params: params(&[5, 1], &[1, 1], &[0, 0, 0, 0], &[(1 << 62) + 1, 1]),
+                auto_pad: AutoPad::SameUpper,
+                ceil_mode: false,
+                kind: PoolKind::Max {
+                    storage_order: false,
+                },
+            }
+            .execute(&[one.view()], &mut [out_huge.view_mut()])
+            .unwrap();
+            assert_eq!(out_huge.to_f32(), vec![42.0]);
+        }
     }
 }

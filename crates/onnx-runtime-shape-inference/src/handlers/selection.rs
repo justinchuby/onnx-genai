@@ -162,11 +162,11 @@ fn one_hot(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
     {
         Some(depth) => {
             if let Some(value) = depth.as_const()
-                && value < 1
+                && value < 0
             {
                 return Err(ShapeInferError::Invalid {
                     op: "OneHot".into(),
-                    detail: format!("depth must be positive, found {value}"),
+                    detail: format!("depth must be non-negative, found {value}"),
                 });
             }
             depth
@@ -181,16 +181,16 @@ fn one_hot(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
         .and_then(Attribute::as_int)
         .unwrap_or(-1);
     let axis = if axis_attr < 0 {
-        axis_attr + output_rank as i64
+        axis_attr.checked_add(output_rank as i64)
     } else {
-        axis_attr
+        Some(axis_attr)
     };
-    if !(0..output_rank as i64).contains(&axis) {
+    let Some(axis) = axis.filter(|a| (0..output_rank as i64).contains(a)) else {
         return Err(ShapeInferError::Invalid {
             op: "OneHot".into(),
             detail: format!("axis {axis_attr} is outside [-{output_rank}, {output_rank})"),
         });
-    }
+    };
 
     let mut output = indices;
     output.insert(axis as usize, depth);
@@ -221,19 +221,14 @@ fn compress(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
         return Ok(());
     };
     let rank = data.rank();
-    let axis = if axis_attr < 0 {
-        axis_attr + rank as i64
-    } else {
-        axis_attr
-    };
-    if !(0..rank as i64).contains(&axis) {
+    let Some(axis) = checked_axis(axis_attr, rank) else {
         return Err(ShapeInferError::Invalid {
             op: "Compress".into(),
             detail: format!("axis {axis_attr} is outside [-{rank}, {rank})"),
         });
-    }
+    };
     let mut output = data.shape;
-    output[axis as usize] = ctx.fresh_dim();
+    output[axis] = ctx.fresh_dim();
     ctx.set_output(0, data.dtype, output);
     Ok(())
 }

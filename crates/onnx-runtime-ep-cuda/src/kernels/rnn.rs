@@ -1,7 +1,7 @@
 use std::{ffi::c_void, sync::Arc};
 
 use cudarc::driver::{LaunchConfig, PushKernelArg};
-use onnx_runtime_ep_api::rnn::{self, Config, Geometry};
+use onnx_runtime_ep_api::rnn::{self, CellKind, Config, Geometry};
 use onnx_runtime_ep_api::{
     CaptureSupport, Kernel, KernelFactory, OutputMetadata, Result, TensorMetadata, TensorMut,
     TensorView, WorkspaceLifetime, WorkspacePreparation, WorkspaceRequirement,
@@ -31,15 +31,35 @@ impl KernelFactory for Factory {
     }
 }
 
-fn workspace_bytes(g: &Geometry, dtype: DataType) -> Result<usize> {
+fn workspace_slots(config: &Config) -> usize {
+    match config.cell {
+        CellKind::Rnn => 2,
+        CellKind::Gru => {
+            if config.linear_before_reset {
+                2
+            } else {
+                4
+            }
+        }
+        CellKind::Lstm => 3,
+    }
+}
+
+fn workspace_bytes(config: &Config, g: &Geometry, dtype: DataType) -> Result<usize> {
     if g.time == 0 {
         return Ok(0);
     }
     let accum = if dtype == DataType::Float64 { 8 } else { 4 };
-    [g.batch, g.directions, g.hidden, 2, accum]
-        .into_iter()
-        .try_fold(1usize, usize::checked_mul)
-        .ok_or_else(|| rnn::error("CUDA recurrent state scratch size overflows"))
+    [
+        g.batch,
+        g.directions,
+        g.hidden,
+        workspace_slots(config),
+        accum,
+    ]
+    .into_iter()
+    .try_fold(1usize, usize::checked_mul)
+    .ok_or_else(|| rnn::cell_error(config.cell, "CUDA recurrent state scratch size overflows"))
 }
 
 impl Kernel for Rnn {
@@ -56,9 +76,11 @@ impl Kernel for Rnn {
         };
         let g = self.config.geometry(x.shape, r.shape)?;
         Ok(WorkspacePreparation::Ready(WorkspaceRequirement {
-            capacity: onnx_runtime_ep_api::CapacityRange::exact(
-                workspace_bytes(&g, x.dtype)? as u64
-            ),
+            capacity: onnx_runtime_ep_api::CapacityRange::exact(workspace_bytes(
+                &self.config,
+                &g,
+                x.dtype,
+            )? as u64),
             alignment: 8,
             lifetime: WorkspaceLifetime::StepScoped,
         }))
@@ -84,7 +106,8 @@ impl Kernel for Rnn {
         if inputs.iter().any(|t| !t.is_absent() && !t.is_contiguous())
             || outputs.iter().any(|t| !t.is_absent() && !t.is_contiguous())
         {
-            return Err(rnn::error(
+            return Err(rnn::cell_error(
+                self.config.cell,
                 "CUDA requires contiguous input and output tensors",
             ));
         }
@@ -100,8 +123,12 @@ impl Kernel for Rnn {
             // reads the original device lengths and does all recurrence on GPU.
             let size = g.batch * size_of::<i32>();
             let mut raw = Vec::new();
-            raw.try_reserve_exact(size)
-                .map_err(|e| rnn::error(format!("cannot stage CUDA sequence_lens: {e}")))?;
+            raw.try_reserve_exact(size).map_err(|e| {
+                rnn::cell_error(
+                    self.config.cell,
+                    format!("cannot stage CUDA sequence_lens: {e}"),
+                )
+            })?;
             raw.resize(size, 0);
             // SAFETY: the validated length tensor contains exactly batch i32s.
             unsafe {
@@ -121,32 +148,56 @@ impl Kernel for Rnn {
                 .filter(|t: &&mut TensorMut| !t.is_absent() && !t.shape.contains(&0))
                 .map_or(0, |t| cuptr(t.data_ptr_mut::<u8>() as *const c_void))
         };
-        let (y, yh) = (optr(0), optr(1));
-        if y == 0 && yh == 0 {
+        let (y, yh, yc) = (optr(0), optr(1), optr(2));
+        if y == 0 && yh == 0 && yc == 0 {
             return Ok(());
         }
-        let scratch_bytes = workspace_bytes(&g, inputs[0].dtype)?;
+        let scratch_bytes = workspace_bytes(&self.config, &g, inputs[0].dtype)?;
         let scratch = if scratch_bytes == 0 {
             0
         } else {
             let w = workspace
                 .filter(|w| w.bytes() >= scratch_bytes)
                 .ok_or_else(|| {
-                    rnn::error(format!(
-                        "CUDA recurrence needs {scratch_bytes} bytes of executor workspace"
-                    ))
+                    rnn::cell_error(
+                        self.config.cell,
+                        format!(
+                            "CUDA recurrence needs {scratch_bytes} bytes of executor workspace"
+                        ),
+                    )
                 })?;
             cuptr(w.ptr().0 as *const c_void)
         };
-        let entry = match inputs[0].dtype {
-            DataType::Float16 => "rnn_f16",
-            DataType::BFloat16 => "rnn_bf16",
-            DataType::Float32 => "rnn_f32",
-            DataType::Float64 => "rnn_f64",
-            dtype => return Err(rnn::error(format!("unsupported CUDA dtype {dtype:?}"))),
+        let entry = match (self.config.cell, inputs[0].dtype) {
+            (CellKind::Rnn, DataType::Float16) => "rnn_f16",
+            (CellKind::Rnn, DataType::BFloat16) => "rnn_bf16",
+            (CellKind::Rnn, DataType::Float32) => "rnn_f32",
+            (CellKind::Rnn, DataType::Float64) => "rnn_f64",
+            (CellKind::Gru, DataType::Float16) => "gru_f16",
+            (CellKind::Gru, DataType::BFloat16) => "gru_bf16",
+            (CellKind::Gru, DataType::Float32) => "gru_f32",
+            (CellKind::Gru, DataType::Float64) => "gru_f64",
+            (CellKind::Lstm, DataType::Float16) => "lstm_f16",
+            (CellKind::Lstm, DataType::BFloat16) => "lstm_bf16",
+            (CellKind::Lstm, DataType::Float32) => "lstm_f32",
+            (CellKind::Lstm, DataType::Float64) => "lstm_f64",
+            (_, dtype) => {
+                return Err(rnn::cell_error(
+                    self.config.cell,
+                    format!("unsupported CUDA dtype {dtype:?}"),
+                ));
+            }
         };
-        let function = self.runtime.nvrtc_function("rnn", SOURCE, entry)?;
-        let (x, w, r, b, initial) = (iptr(0), iptr(1), iptr(2), iptr(3), iptr(5));
+        let function = self.runtime.nvrtc_function("rnn_v2", SOURCE, entry)?;
+        let (x, w, r, b, initial_h, initial_c, peephole) = (
+            iptr(0),
+            iptr(1),
+            iptr(2),
+            iptr(3),
+            iptr(5),
+            iptr(6),
+            iptr(7),
+        );
         let (batch, time, input, hidden) = (
             g.batch as u64,
             g.time as u64,
@@ -159,50 +210,164 @@ impl Kernel for Rnn {
             i32::from(self.config.reverse_first),
         );
         let clip = self.config.clip.unwrap_or(-1.0);
-        let a = self.config.activation(0, 0);
-        let b_act = self.config.activation(1, 0);
-        let (act0, act1) = (a.kind as i32, b_act.kind as i32);
-        let mut launch = self.runtime.stream().launch_builder(&function);
-        launch
-            .arg(&x)
-            .arg(&w)
-            .arg(&r)
-            .arg(&b)
-            .arg(&lengths)
-            .arg(&initial)
-            .arg(&y)
-            .arg(&yh)
-            .arg(&scratch)
-            .arg(&batch)
-            .arg(&time)
-            .arg(&input)
-            .arg(&hidden)
-            .arg(&dirs)
-            .arg(&batch_first)
-            .arg(&reverse_first)
-            .arg(&clip)
-            .arg(&act0)
-            .arg(&a.alpha)
-            .arg(&a.beta)
-            .arg(&act1)
-            .arg(&b_act.alpha)
-            .arg(&b_act.beta);
-        // SAFETY: geometry validates tensor extents and optional pointers, and
-        // step-scoped workspace holds both accumulator vectors for each lane.
-        unsafe {
-            launch.launch(LaunchConfig {
-                grid_dim: ((g.batch * g.directions).min(65535) as u32, 1, 1),
-                block_dim: (128, 1, 1),
-                shared_mem_bytes: 0,
-            })
+        let cfg = LaunchConfig {
+            grid_dim: ((g.batch * g.directions).min(65535) as u32, 1, 1),
+            block_dim: (128, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        match self.config.cell {
+            CellKind::Rnn => {
+                let a = self.config.activation(0, 0);
+                let b_act = self.config.activation(1, 0);
+                let (act0, act1) = (a.kind as i32, b_act.kind as i32);
+                let mut launch = self.runtime.stream().launch_builder(&function);
+                launch
+                    .arg(&x)
+                    .arg(&w)
+                    .arg(&r)
+                    .arg(&b)
+                    .arg(&lengths)
+                    .arg(&initial_h)
+                    .arg(&y)
+                    .arg(&yh)
+                    .arg(&scratch)
+                    .arg(&batch)
+                    .arg(&time)
+                    .arg(&input)
+                    .arg(&hidden)
+                    .arg(&dirs)
+                    .arg(&batch_first)
+                    .arg(&reverse_first)
+                    .arg(&clip)
+                    .arg(&act0)
+                    .arg(&a.alpha)
+                    .arg(&a.beta)
+                    .arg(&act1)
+                    .arg(&b_act.alpha)
+                    .arg(&b_act.beta);
+                // SAFETY: geometry validates tensor extents and optional pointers, and
+                // step-scoped workspace holds all accumulator vectors for each lane.
+                unsafe { launch.launch(cfg) }
+                    .map_err(|e| driver_err("launching native CUDA RNN", e))?;
+            }
+            CellKind::Gru => {
+                let linear_before_reset = i32::from(self.config.linear_before_reset);
+                let f0 = self.config.activation(0, 0);
+                let g0 = self.config.activation(0, 1);
+                let f1 = self.config.activation(1, 0);
+                let g1 = self.config.activation(1, 1);
+                let (fk0, gk0, fk1, gk1) = (
+                    f0.kind as i32,
+                    g0.kind as i32,
+                    f1.kind as i32,
+                    g1.kind as i32,
+                );
+                let mut launch = self.runtime.stream().launch_builder(&function);
+                launch
+                    .arg(&x)
+                    .arg(&w)
+                    .arg(&r)
+                    .arg(&b)
+                    .arg(&lengths)
+                    .arg(&initial_h)
+                    .arg(&y)
+                    .arg(&yh)
+                    .arg(&scratch)
+                    .arg(&batch)
+                    .arg(&time)
+                    .arg(&input)
+                    .arg(&hidden)
+                    .arg(&dirs)
+                    .arg(&batch_first)
+                    .arg(&reverse_first)
+                    .arg(&linear_before_reset)
+                    .arg(&clip)
+                    .arg(&fk0)
+                    .arg(&f0.alpha)
+                    .arg(&f0.beta)
+                    .arg(&gk0)
+                    .arg(&g0.alpha)
+                    .arg(&g0.beta)
+                    .arg(&fk1)
+                    .arg(&f1.alpha)
+                    .arg(&f1.beta)
+                    .arg(&gk1)
+                    .arg(&g1.alpha)
+                    .arg(&g1.beta);
+                // SAFETY: geometry validates tensor extents and optional pointers, and
+                // step-scoped workspace holds all accumulator vectors for each lane.
+                unsafe { launch.launch(cfg) }
+                    .map_err(|e| driver_err("launching native CUDA GRU", e))?;
+            }
+            CellKind::Lstm => {
+                let input_forget = i32::from(self.config.input_forget);
+                let f0 = self.config.activation(0, 0);
+                let g0 = self.config.activation(0, 1);
+                let h0 = self.config.activation(0, 2);
+                let f1 = self.config.activation(1, 0);
+                let g1 = self.config.activation(1, 1);
+                let h1 = self.config.activation(1, 2);
+                let (fk0, gk0, hk0, fk1, gk1, hk1) = (
+                    f0.kind as i32,
+                    g0.kind as i32,
+                    h0.kind as i32,
+                    f1.kind as i32,
+                    g1.kind as i32,
+                    h1.kind as i32,
+                );
+                let mut launch = self.runtime.stream().launch_builder(&function);
+                launch
+                    .arg(&x)
+                    .arg(&w)
+                    .arg(&r)
+                    .arg(&b)
+                    .arg(&lengths)
+                    .arg(&initial_h)
+                    .arg(&initial_c)
+                    .arg(&peephole)
+                    .arg(&y)
+                    .arg(&yh)
+                    .arg(&yc)
+                    .arg(&scratch)
+                    .arg(&batch)
+                    .arg(&time)
+                    .arg(&input)
+                    .arg(&hidden)
+                    .arg(&dirs)
+                    .arg(&batch_first)
+                    .arg(&reverse_first)
+                    .arg(&input_forget)
+                    .arg(&clip)
+                    .arg(&fk0)
+                    .arg(&f0.alpha)
+                    .arg(&f0.beta)
+                    .arg(&gk0)
+                    .arg(&g0.alpha)
+                    .arg(&g0.beta)
+                    .arg(&hk0)
+                    .arg(&h0.alpha)
+                    .arg(&h0.beta)
+                    .arg(&fk1)
+                    .arg(&f1.alpha)
+                    .arg(&f1.beta)
+                    .arg(&gk1)
+                    .arg(&g1.alpha)
+                    .arg(&g1.beta)
+                    .arg(&hk1)
+                    .arg(&h1.alpha)
+                    .arg(&h1.beta);
+                // SAFETY: geometry validates tensor extents and optional pointers, and
+                // step-scoped workspace holds all accumulator vectors for each lane.
+                unsafe { launch.launch(cfg) }
+                    .map_err(|e| driver_err("launching native CUDA LSTM", e))?;
+            }
         }
-        .map_err(|e| driver_err("launching native CUDA RNN", e))?;
         Ok(())
     }
 
     fn capture_support(&self) -> CaptureSupport {
         CaptureSupport::unsupported(
-            "RNN validates runtime sequence_lens with a device-to-host synchronization",
+            "Recurrent ops validate runtime sequence_lens with a device-to-host synchronization",
         )
     }
 }

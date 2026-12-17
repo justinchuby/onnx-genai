@@ -57,17 +57,21 @@ impl Attributes {
 
     pub fn reduction_mask(&self, rank: usize) -> Result<Vec<bool>> {
         let mut reduce = vec![self.axes.is_empty(); rank];
-        let rank = rank as i64;
+        let rank_i64 = rank as i64;
         for &axis in &self.axes {
-            let normalized = if axis < 0 { axis + rank } else { axis };
-            if !(0..rank).contains(&normalized) {
+            let normalized = if axis < 0 {
+                axis.checked_add(rank_i64)
+            } else {
+                Some(axis)
+            };
+            let Some(normalized) = normalized.filter(|a| (0..rank_i64).contains(a)) else {
                 return Err(EpError::KernelFailed(format!(
-                    "{OP}: axes contains {axis}, out of range for X rank {rank}; use axes in [-{rank}, {rank})"
+                    "{OP}: axes contains {axis}, out of range for X rank {rank_i64}; use axes in [-{rank_i64}, {rank_i64})"
                 )));
-            }
+            };
             if std::mem::replace(&mut reduce[normalized as usize], true) {
                 return Err(EpError::KernelFailed(format!(
-                    "{OP}: axes contains duplicate axis {axis} for rank {rank}; specify each axis once"
+                    "{OP}: axes contains duplicate axis {axis} for rank {rank_i64}; specify each axis once"
                 )));
             }
         }

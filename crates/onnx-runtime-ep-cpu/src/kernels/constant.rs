@@ -8,10 +8,16 @@ use onnx_runtime_ep_api::{EpError, Kernel, KernelFactory, Result, TensorMut, Ten
 use onnx_runtime_ir::{Attribute, DataType, Node, TensorData};
 
 use super::{check_arity, write_dense_bytes};
+use crate::dtype::validate_host_output;
 
 enum ConstantValue {
-    ByteAligned(onnx_runtime_ir::TensorBytes),
+    ByteAligned {
+        dtype: DataType,
+        dims: Vec<usize>,
+        bytes: onnx_runtime_ir::TensorBytes,
+    },
     Packed(TensorData),
+    UnsupportedDtype(DataType),
 }
 
 /// Constant kernel carrying the decoded value (`None` if no supported
@@ -45,37 +51,111 @@ fn decode_value(node: &Node) -> Option<ConstantValue> {
                     | DataType::Uint2
             ) {
                 ConstantValue::Packed(t.clone())
+            } else if t.dtype.is_sub_byte() || t.dtype.byte_size() == 0 {
+                ConstantValue::UnsupportedDtype(t.dtype)
             } else {
-                ConstantValue::ByteAligned(t.data.clone())
+                ConstantValue::ByteAligned {
+                    dtype: t.dtype,
+                    dims: t.dims.clone(),
+                    bytes: t.data.clone(),
+                }
             },
         );
     }
-    decode_numeric_bytes(node).map(|bytes| ConstantValue::ByteAligned(bytes.into()))
+    decode_numeric_value(node)
 }
 
-fn decode_numeric_bytes(node: &Node) -> Option<Vec<u8>> {
+fn decode_numeric_value(node: &Node) -> Option<ConstantValue> {
     if let Some(Attribute::Float(f)) = node.attr("value_float") {
-        return Some(f.to_le_bytes().to_vec());
+        return Some(ConstantValue::ByteAligned {
+            dtype: DataType::Float32,
+            dims: Vec::new(),
+            bytes: f.to_le_bytes().to_vec().into(),
+        });
     }
     if let Some(Attribute::Floats(v)) = node.attr("value_floats") {
-        return Some(v.iter().flat_map(|f| f.to_le_bytes()).collect());
+        return Some(ConstantValue::ByteAligned {
+            dtype: DataType::Float32,
+            dims: vec![v.len()],
+            bytes: v
+                .iter()
+                .flat_map(|f| f.to_le_bytes())
+                .collect::<Vec<_>>()
+                .into(),
+        });
     }
     if let Some(Attribute::Int(i)) = node.attr("value_int") {
-        return Some(i.to_le_bytes().to_vec());
+        return Some(ConstantValue::ByteAligned {
+            dtype: DataType::Int64,
+            dims: Vec::new(),
+            bytes: i.to_le_bytes().to_vec().into(),
+        });
     }
     if let Some(Attribute::Ints(v)) = node.attr("value_ints") {
-        return Some(v.iter().flat_map(|i| i.to_le_bytes()).collect());
+        return Some(ConstantValue::ByteAligned {
+            dtype: DataType::Int64,
+            dims: vec![v.len()],
+            bytes: v
+                .iter()
+                .flat_map(|i| i.to_le_bytes())
+                .collect::<Vec<_>>()
+                .into(),
+        });
     }
     None
 }
 
 impl Kernel for ConstantKernel {
+    fn uses_workspace(&self) -> bool {
+        false
+    }
+
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         check_arity("Constant", inputs, outputs, 0, 0, 1)?;
         let out = &mut outputs[0];
+        validate_host_output("Constant", out)?;
         match &self.value {
-            Some(ConstantValue::ByteAligned(bytes)) => write_dense_bytes(out, bytes),
+            Some(ConstantValue::ByteAligned { dtype, dims, bytes }) => {
+                if out.dtype != *dtype || out.shape != dims.as_slice() {
+                    return Err(EpError::KernelFailed(format!(
+                        "Constant: value has dtype {dtype:?} and shape {dims:?}, but output declares {:?} {:?}; the output must match the constant value",
+                        out.dtype, out.shape
+                    )));
+                }
+                let expected = onnx_runtime_ir::checked_numel(dims)
+                    .and_then(|n| dtype.checked_storage_bytes(n))
+                    .ok_or_else(|| {
+                        EpError::KernelFailed(format!(
+                            "Constant: storage size overflows for dtype {dtype:?} and shape {dims:?}"
+                        ))
+                    })?;
+                if bytes.len() != expected {
+                    return Err(EpError::KernelFailed(format!(
+                        "Constant: value for {dtype:?} {dims:?} has {} bytes; expected {expected}",
+                        bytes.len()
+                    )));
+                }
+                if expected == 0 {
+                    return Ok(());
+                }
+                if out.is_contiguous() {
+                    // SAFETY: validated contiguous host output covers `expected` writable bytes;
+                    // `bytes` lives separately on the kernel.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            bytes.as_ptr(),
+                            out.data_ptr_mut::<u8>(),
+                            expected,
+                        );
+                    }
+                    return Ok(());
+                }
+                write_dense_bytes(out, bytes)
+            }
             Some(ConstantValue::Packed(value)) => write_packed_value(out, value),
+            Some(ConstantValue::UnsupportedDtype(dtype)) => Err(EpError::KernelFailed(format!(
+                "Constant: unsupported tensor dtype {dtype:?} for CPU Constant execution"
+            ))),
             None => Err(EpError::KernelFailed(
                 "Constant: no supported value attribute".into(),
             )),
@@ -152,8 +232,11 @@ mod tests {
             let node = node_with("value", Attribute::Tensor(tensor.clone()));
             let decoded = decode_value(&node).unwrap();
             let payload = match &decoded {
-                ConstantValue::ByteAligned(bytes) => bytes,
+                ConstantValue::ByteAligned { bytes, .. } => bytes,
                 ConstantValue::Packed(tensor) => &tensor.data,
+                ConstantValue::UnsupportedDtype(dt) => {
+                    panic!("unexpected unsupported dtype {dt:?}")
+                }
             };
             assert_eq!(payload.as_ptr(), tensor.data.as_ptr());
             drop(node);
@@ -335,5 +418,91 @@ mod tests {
             assert!(err.contains(expected_error), "{err}");
             assert_eq!(storage, [0xA5; 3]);
         }
+    }
+
+    #[test]
+    fn constant_host_validation_uninit_and_dtype_shape_guard_miri() {
+        use std::mem::MaybeUninit;
+
+        let node = node_with("value_floats", Attribute::Floats(vec![1.5, -2.5, 4.0]));
+        let k = kernel_from(&node);
+        assert!(!k.uses_workspace());
+
+        // Direct write into MaybeUninit<f32> output.
+        let mut uninit = [MaybeUninit::<f32>::uninit(); 3];
+        let mut ov = TensorMut::new(
+            DevicePtrMut(uninit.as_mut_ptr().cast()),
+            DataType::Float32,
+            &[3],
+            &[1],
+            DeviceId::cpu(),
+        );
+        k.execute(&[], std::slice::from_mut(&mut ov)).unwrap();
+        assert_eq!(
+            [
+                unsafe { uninit[0].assume_init() },
+                unsafe { uninit[1].assume_init() },
+                unsafe { uninit[2].assume_init() },
+            ],
+            [1.5, -2.5, 4.0]
+        );
+
+        // Mismatched dtype or shape must be rejected.
+        let mut wrong_dtype = Owned::zeros(DataType::Int32, &[3]);
+        assert!(k.execute(&[], &mut [wrong_dtype.view_mut()]).is_err());
+        let mut wrong_shape = Owned::zeros_f32(&[1, 3]);
+        assert!(k.execute(&[], &mut [wrong_shape.view_mut()]).is_err());
+
+        // Non-host outputs rejected for both ByteAligned and Packed constants.
+        let mut gpu_out = TensorMut::new(
+            DevicePtrMut(std::ptr::NonNull::<f32>::dangling().as_ptr().cast()),
+            DataType::Float32,
+            &[3],
+            &[1],
+            DeviceId::cuda(0),
+        );
+        assert!(k.execute(&[], std::slice::from_mut(&mut gpu_out)).is_err());
+
+        let packed_node = node_with(
+            "value",
+            Attribute::Tensor(TensorData::from_raw(DataType::Uint4, vec![2], vec![0x21])),
+        );
+        let packed_k = kernel_from(&packed_node);
+        let mut gpu_packed = TensorMut::new(
+            DevicePtrMut(std::ptr::NonNull::<u8>::dangling().as_ptr().cast()),
+            DataType::Uint4,
+            &[2],
+            &[1],
+            DeviceId::cuda(0),
+        );
+        assert!(
+            packed_k
+                .execute(&[], std::slice::from_mut(&mut gpu_packed))
+                .is_err()
+        );
+
+        // Unsupported sub-byte dtype (e.g. Float6) must be rejected even on contiguous host output.
+        let float6_node = node_with(
+            "value",
+            Attribute::Tensor(TensorData::from_raw(
+                DataType::Float6E2M3,
+                vec![4],
+                vec![0u8; 3],
+            )),
+        );
+        let float6_k = kernel_from(&float6_node);
+        let mut float6_out = [0u8; 3];
+        let mut float6_mut = TensorMut::new(
+            DevicePtrMut(float6_out.as_mut_ptr().cast()),
+            DataType::Float6E2M3,
+            &[4],
+            &[1],
+            DeviceId::cpu(),
+        );
+        assert!(
+            float6_k
+                .execute(&[], std::slice::from_mut(&mut float6_mut))
+                .is_err()
+        );
     }
 }

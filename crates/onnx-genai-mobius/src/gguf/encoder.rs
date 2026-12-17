@@ -42,6 +42,9 @@ pub(crate) fn supports(arch: &str) -> bool {
             | "llada"
             | "llada-moe"
             | "rnd1"
+            | "kokoro"
+            | "tiny-voca"
+            | "cohere_asr_v2"
     )
 }
 
@@ -191,13 +194,16 @@ pub(crate) fn resolve(
 
     let is_diffusion = matches!(arch, "dream" | "llada" | "llada-moe" | "rnd1");
     let is_t5 = matches!(arch, "t5" | "t5encoder");
+    let is_cohere_asr = arch == "cohere_asr_v2";
+    let is_kokoro = arch == "kokoro";
+    let is_tiny_voca = arch == "tiny-voca";
     let is_post_norm_bert = matches!(
         arch,
-        "bert" | "nomic-bert" | "nomic-bert-moe" | "jina-bert-v2" | "jina-bert-v3"
+        "bert" | "nomic-bert" | "nomic-bert-moe" | "jina-bert-v2" | "jina-bert-v3" | "kokoro"
     );
     let is_gemma_emb = matches!(arch, "gemma-embedding" | "gemma-embedding2");
 
-    let norm_kind = if is_post_norm_bert || arch == "modern-bert" {
+    let norm_kind = if is_post_norm_bert || arch == "modern-bert" || is_tiny_voca {
         NormalizationKind::Layer
     } else {
         NormalizationKind::Rms
@@ -216,16 +222,30 @@ pub(crate) fn resolve(
     } else {
         1.0
     };
+    let token_embd_proj = if is_kokoro {
+        let proj = req_linear(&tensors, "token_embd_proj")?;
+        let shape = &tensors[&proj.weight].logical_shape;
+        if shape.len() != 2 || shape[1] == 0 {
+            return Err(invalid(
+                "token_embd_proj.weight",
+                format!("expected rank-2 projection weight, got {shape:?}"),
+            ));
+        }
+        Some((shape[1], proj))
+    } else {
+        None
+    };
     let token_types = if is_post_norm_bert && tensors.contains_key("token_types.weight") {
         Some("token_types.weight".to_string())
     } else {
         None
     };
-    let position_embedding = if arch == "bert" && tensors.contains_key("position_embd.weight") {
-        Some("position_embd.weight".to_string())
-    } else {
-        None
-    };
+    let position_embedding =
+        if (arch == "bert" || is_kokoro) && tensors.contains_key("position_embd.weight") {
+            Some("position_embd.weight".to_string())
+        } else {
+            None
+        };
     let embedding_norm = if is_post_norm_bert || arch == "modern-bert" {
         opt_norm(
             &tensors,
@@ -253,9 +273,11 @@ pub(crate) fn resolve(
             | "llada"
             | "llada-moe"
             | "rnd1"
+            | "tiny-voca"
+            | "cohere_asr_v2"
     );
     let rope_layout = match arch {
-        "neo-bert" | "llama-embed" | "llada" => RotaryLayout::AdjacentPairs,
+        "neo-bert" | "llama-embed" | "llada" | "tiny-voca" => RotaryLayout::AdjacentPairs,
         _ => RotaryLayout::SplitHalves,
     };
     let default_rope_base = match arch {
@@ -320,10 +342,16 @@ pub(crate) fn resolve(
         32
     };
 
-    let mut layers = Vec::with_capacity(count);
+    let mut layers = Vec::with_capacity(if is_cohere_asr { 0 } else { count });
     for (i, &is_swa_layer) in swa_flags.iter().enumerate() {
+        if is_cohere_asr {
+            break;
+        }
         let stem = if is_t5 {
             format!("enc.blk.{i}")
+        } else if is_kokoro {
+            // ALBERT phoneme encoder shares blk.0 weights across all `count` layers.
+            "blk.0".to_string()
         } else {
             format!("blk.{i}")
         };
@@ -597,11 +625,17 @@ pub(crate) fn resolve(
                     }
                 }
             }
-        } else if matches!(arch, "bert" | "nomic-bert-moe" | "jina-bert-v3") {
+        } else if matches!(arch, "bert" | "nomic-bert-moe" | "jina-bert-v3" | "kokoro") {
             EncoderFfn::Plain {
                 up: req_linear(&tensors, &format!("{stem}.ffn_up"))?,
                 down: req_linear(&tensors, &format!("{stem}.ffn_down"))?,
                 activation: Activation::GeluTanh,
+            }
+        } else if is_tiny_voca {
+            EncoderFfn::Plain {
+                up: req_linear(&tensors, &format!("{stem}.ffn_up"))?,
+                down: req_linear(&tensors, &format!("{stem}.ffn_down"))?,
+                activation: Activation::GeluErf,
             }
         } else if is_gemma_emb {
             EncoderFfn::Gated {
@@ -636,6 +670,14 @@ pub(crate) fn resolve(
             None
         };
 
+        let ffn_pre_dwconv = if is_tiny_voca {
+            let w = format!("{stem}.ssm_conv1d.weight");
+            let b = format!("{stem}.ssm_conv1d.bias");
+            Some((w, tensors.contains_key(&b).then_some(b)))
+        } else {
+            None
+        };
+
         layers.push(EncoderLayerDefinition {
             heads,
             kv_heads,
@@ -651,12 +693,13 @@ pub(crate) fn resolve(
             attn_norm_2,
             ffn_norm,
             ffn_post_norm,
+            ffn_pre_dwconv,
             ffn,
             per_layer_embed,
         });
     }
 
-    let final_norm = if is_post_norm_bert {
+    let final_norm = if is_post_norm_bert || is_cohere_asr {
         None
     } else if is_t5 || arch == "neo-bert" {
         Some(req_norm(
@@ -708,7 +751,7 @@ pub(crate) fn resolve(
     };
     let pooling = parse_pooling(index, p, default_pooling);
 
-    // Optional T5 cross-attention decoder for full `t5` encoder-decoder GGUFs.
+    // Optional cross-attention decoder for full `t5` and `cohere_asr_v2` GGUFs.
     let t5_decoder = if arch == "t5" && tensors.contains_key("dec.blk.0.attn_q.weight") {
         let dec_count = opt_usize(index, &key("decoder_block_count"))?.unwrap_or(count);
         if dec_count == 0 || dec_count > options.max_layers {
@@ -746,11 +789,15 @@ pub(crate) fn resolve(
                     NormalizationKind::Rms,
                     epsilon,
                 )?,
-                self_q: req_linear(&tensors, &format!("{stem}.attn_q"))?,
-                self_k: req_linear(&tensors, &format!("{stem}.attn_k"))?,
-                self_v: req_linear(&tensors, &format!("{stem}.attn_v"))?,
+                self_qkv: QkvWeights::Separate {
+                    query: req_linear(&tensors, &format!("{stem}.attn_q"))?,
+                    key: req_linear(&tensors, &format!("{stem}.attn_k"))?,
+                    value: req_linear(&tensors, &format!("{stem}.attn_v"))?,
+                },
                 self_o: req_linear(&tensors, &format!("{stem}.attn_o"))?,
-                self_rel_bias,
+                self_q_norm: None,
+                self_k_norm: None,
+                self_rel_bias: Some(self_rel_bias),
                 cross_norm: req_norm(
                     &tensors,
                     &format!("{stem}.cross_attn_norm"),
@@ -761,6 +808,8 @@ pub(crate) fn resolve(
                 cross_k: req_linear(&tensors, &format!("{stem}.cross_attn_k"))?,
                 cross_v: req_linear(&tensors, &format!("{stem}.cross_attn_v"))?,
                 cross_o: req_linear(&tensors, &format!("{stem}.cross_attn_o"))?,
+                cross_q_norm: None,
+                cross_k_norm: None,
                 ffn_norm: req_norm(
                     &tensors,
                     &format!("{stem}.ffn_norm"),
@@ -777,11 +826,112 @@ pub(crate) fn resolve(
         Some(T5DecoderDefinition {
             heads: dec_heads,
             kv_heads: dec_kv_heads,
+            cross_kv_heads: dec_kv_heads,
             head_width: dec_head_width,
+            attention_scale: 1.0,
+            self_rope: None,
             num_buckets: t5_rel_buckets,
             max_distance: 128,
+            epsilon,
             layers: dec_layers,
             output_norm: req_norm(&tensors, "dec.output_norm", NormalizationKind::Rms, epsilon)?,
+            output,
+            output_vocab,
+            decoder_start_token_id,
+        })
+    } else if is_cohere_asr {
+        let dec_heads = layer_integer(index, &key("attention.head_count"), 0, count, None)?;
+        let dec_kv_heads = layer_integer(
+            index,
+            &key("attention.head_count_kv"),
+            0,
+            count,
+            Some(dec_heads),
+        )?;
+        let declared_k = optional_layer_integer(index, &key("attention.key_length"), 0, count)?;
+        let dec_head_width = infer_head_width(&tensors, "blk.0", hidden, dec_heads, declared_k);
+        let mut dec_layers = Vec::with_capacity(count);
+        for i in 0..count {
+            let s = format!("blk.{i}");
+            let dec_s = format!("dec.blk.{i}");
+            let cross_prefix = if tensors.contains_key(&format!("{dec_s}.cross_attn_q.weight")) {
+                dec_s
+            } else {
+                s.clone()
+            };
+            dec_layers.push(T5CrossDecoderLayer {
+                self_norm: req_norm(
+                    &tensors,
+                    &format!("{s}.attn_norm"),
+                    NormalizationKind::Rms,
+                    epsilon,
+                )?,
+                self_qkv: resolve_qkv(
+                    &tensors,
+                    &s,
+                    dec_heads,
+                    dec_kv_heads,
+                    dec_head_width,
+                    dec_head_width,
+                )?,
+                self_o: req_linear(&tensors, &format!("{s}.attn_output"))?,
+                self_q_norm: tensors
+                    .contains_key(&format!("{s}.attn_q_norm.weight"))
+                    .then(|| format!("{s}.attn_q_norm.weight")),
+                self_k_norm: tensors
+                    .contains_key(&format!("{s}.attn_k_norm.weight"))
+                    .then(|| format!("{s}.attn_k_norm.weight")),
+                self_rel_bias: None,
+                cross_norm: req_norm(
+                    &tensors,
+                    &format!("{cross_prefix}.cross_attn_norm"),
+                    NormalizationKind::Rms,
+                    epsilon,
+                )?,
+                cross_q: req_linear(&tensors, &format!("{cross_prefix}.cross_attn_q"))?,
+                cross_k: req_linear(&tensors, &format!("{cross_prefix}.cross_attn_k"))?,
+                cross_v: req_linear(&tensors, &format!("{cross_prefix}.cross_attn_v"))?,
+                cross_o: req_linear(&tensors, &format!("{cross_prefix}.cross_attn_o"))?,
+                cross_q_norm: tensors
+                    .contains_key(&format!("{cross_prefix}.cross_attn_q_norm.weight"))
+                    .then(|| format!("{cross_prefix}.cross_attn_q_norm.weight")),
+                cross_k_norm: tensors
+                    .contains_key(&format!("{cross_prefix}.cross_attn_k_norm.weight"))
+                    .then(|| format!("{cross_prefix}.cross_attn_k_norm.weight")),
+                ffn_norm: req_norm(
+                    &tensors,
+                    &format!("{s}.ffn_norm"),
+                    NormalizationKind::Rms,
+                    epsilon,
+                )?,
+                ffn: EncoderFfn::Gated {
+                    gate: req_linear(&tensors, &format!("{s}.ffn_gate"))?,
+                    up: req_linear(&tensors, &format!("{s}.ffn_up"))?,
+                    down: req_linear(&tensors, &format!("{s}.ffn_down"))?,
+                    activation: Activation::Silu,
+                },
+            });
+        }
+        let output = resolve_output_head(&tensors);
+        let output_vocab = tensors[&output.weight].logical_shape[0];
+        let decoder_start_token_id =
+            opt_usize(index, &key("decoder_start_token_id"))?.and_then(|v| u32::try_from(v).ok());
+        let rot_w = declared_rope_dim
+            .unwrap_or(dec_head_width)
+            .min(dec_head_width);
+        let rope_cfg = rope.as_ref().map(|r| (rot_w, r.base, r.scale, rope_layout));
+        Some(T5DecoderDefinition {
+            heads: dec_heads,
+            kv_heads: dec_kv_heads,
+            cross_kv_heads: dec_heads,
+            head_width: dec_head_width,
+            attention_scale: 1.0 / (dec_head_width as f32).sqrt(),
+            self_rope: rope_cfg,
+            num_buckets: 0,
+            max_distance: 0,
+            epsilon,
+            layers: dec_layers,
+            output_norm: req_norm(&tensors, "output_norm", NormalizationKind::Rms, epsilon)?,
             output,
             output_vocab,
             decoder_start_token_id,
@@ -798,6 +948,7 @@ pub(crate) fn resolve(
             input_vocab,
             embedding: "token_embd.weight".to_string(),
             embedding_scale,
+            token_embd_proj,
             token_types,
             position_embedding,
             embedding_norm,

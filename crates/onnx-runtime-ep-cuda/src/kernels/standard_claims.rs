@@ -26,7 +26,9 @@ pub(crate) fn unsupported_reason_at_opset(
                 .filter(|&&dtype| dtype != DataType::Undefined)
                 .and_then(|&dtype| onnx_runtime_ir::pad::validate_dtype(dtype, opset).err());
         }
-        "RNN" => return onnx_runtime_ep_api::rnn::unsupported_reason(node, input_dtypes),
+        "RNN" | "GRU" | "LSTM" => {
+            return onnx_runtime_ep_api::rnn::unsupported_reason(node, input_dtypes);
+        }
         "ScatterElements" | "ScatterND" => scatter(node, opset, input_dtypes),
         "GatherND" => gather_nd(node, opset, input_dtypes),
         "Mod"
@@ -414,12 +416,18 @@ fn resize(node: &Node, input_dtypes: &[DataType]) -> Result<(), String> {
     if node.inputs()[0].is_none() {
         return Err("requires present data input".into());
     }
-    require_one_of(input_dtypes, 0, CUDA_FLOAT_DTYPES, "X")?;
+    const RESIZE_DTYPES: &[DataType] = &[
+        DataType::Float32,
+        DataType::Float16,
+        DataType::BFloat16,
+        DataType::Float64,
+    ];
+    require_one_of(input_dtypes, 0, RESIZE_DTYPES, "X")?;
     match node.attr("mode").and_then(Attribute::as_str) {
-        None | Some("nearest" | "linear") => {}
+        None | Some("nearest" | "linear" | "cubic") => {}
         Some(value) => {
             return Err(format!(
-                "mode {value:?} unsupported; expected nearest or linear"
+                "mode {value:?} unsupported; expected nearest, linear, or cubic"
             ));
         }
     }
@@ -433,15 +441,13 @@ fn resize(node: &Node, input_dtypes: &[DataType]) -> Result<(), String> {
         None | Some("round_prefer_floor" | "round_prefer_ceil" | "floor" | "ceil") => {}
         Some(value) => return Err(format!("nearest_mode {value:?} unsupported")),
     }
-    match node.attr("antialias").and_then(Attribute::as_int) {
-        None | Some(0) => {}
-        Some(_) => return Err("antialias=1 unsupported".into()),
-    }
+    bool_attribute(node, "antialias")?;
+    bool_attribute(node, "exclude_outside")?;
     match node
         .attr("keep_aspect_ratio_policy")
         .and_then(Attribute::as_str)
     {
-        None | Some("stretch") => {}
+        None | Some("stretch" | "not_larger" | "not_smaller") => {}
         Some(value) => return Err(format!("keep_aspect_ratio_policy {value:?} unsupported")),
     }
     if node.inputs().len() == 2 {
@@ -449,6 +455,9 @@ fn resize(node: &Node, input_dtypes: &[DataType]) -> Result<(), String> {
             return Err("opset-10 form requires a present scales input".into());
         }
         return require_dtype(input_dtypes, 1, DataType::Float32, "scales");
+    }
+    if node.inputs().get(1).is_some_and(Option::is_some) {
+        require_one_of(input_dtypes, 1, RESIZE_DTYPES, "roi")?;
     }
     let scales_present = node.inputs().get(2).is_some_and(Option::is_some);
     let sizes_present = node.inputs().get(3).is_some_and(Option::is_some);
@@ -689,7 +698,7 @@ fn rotary_embedding(node: &Node, input_dtypes: &[DataType]) -> Result<(), String
 
 fn topk(node: &Node, input_dtypes: &[DataType]) -> Result<(), String> {
     required_arity(node, input_dtypes, 2, 2, 2)?;
-    require_one_of(input_dtypes, 0, CUDA_FLOAT_DTYPES, "X")?;
+    require_one_of(input_dtypes, 0, super::topk::TOPK_VALUE_DTYPES, "X")?;
     require_dtype(input_dtypes, 1, DataType::Int64, "K")?;
     bool_attribute(node, "largest")?;
     bool_attribute(node, "sorted")

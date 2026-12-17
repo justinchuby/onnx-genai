@@ -1137,13 +1137,22 @@ fn bare_gguf_explicit_accelerator_refuses_before_source_admission_without_cpu_fa
     )
     .unwrap();
     let mut policy = config();
-    policy.native_device = Some(crate::NativeDecodeDevice::Cuda { index: Some(0) });
+    // Without `native-cuda`, CUDA:0 is unsupported; with `native-cuda`, an
+    // out-of-range ordinal is unavailable and must still refuse before source
+    // admission without silently falling back to CPU.
+    policy.native_device = Some(crate::NativeDecodeDevice::Cuda {
+        index: Some(if cfg!(feature = "native-cuda") {
+            u32::MAX
+        } else {
+            0
+        }),
+    });
     let error = match Engine::from_dir_with_session_options(
         &path,
         policy,
         SessionOptions::with_execution_provider(onnx_genai_ort::ep_selection("cpu")),
     ) {
-        Ok(_) => panic!("an explicit accelerator cannot run through the CPU import recipe"),
+        Ok(_) => panic!("an unavailable accelerator must not fall back to CPU"),
         Err(error) => error,
     };
     let message = format!("{error:#}");
@@ -1156,6 +1165,54 @@ fn bare_gguf_explicit_accelerator_refuses_before_source_admission_without_cpu_fa
         1,
         "unsupported placement leaves only the immutable original source"
     );
+}
+
+#[cfg(feature = "native-cuda")]
+#[cfg_attr(not(feature = "gpu-tests"), ignore)]
+#[test]
+fn bare_gguf_loads_and_generates_repeatedly_on_native_cuda() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("cuda-bare.gguf");
+    std::fs::write(
+        &path,
+        oracle::Fixture::new(12, vec![2, 4, 6]).bare_container(),
+    )
+    .unwrap();
+
+    let cpu_policy = config();
+    let mut cpu_engine = Engine::from_dir(&path, cpu_policy).unwrap();
+    let mut cuda_policy = config();
+    cuda_policy.native_device = Some(crate::NativeDecodeDevice::Cuda { index: Some(0) });
+    let mut cuda_engine = Engine::from_dir(&path, cuda_policy).unwrap();
+
+    let make_req = || crate::GenerateRequest {
+        prompt: crate::GeneratePrompt::TokenIds(vec![0, 1, 3]),
+        options: GenerateOptions {
+            max_new_tokens: 4,
+            ..Default::default()
+        },
+    };
+    let cpu_tokens = cpu_engine.generate(make_req()).unwrap().token_ids;
+    assert!(!cpu_tokens.is_empty());
+
+    // Two consecutive callback-driven generations exercise maskless CUDA decode
+    // and `generate_bound_with_callback_and_staged_observer` preserving the
+    // bound logical owner across requests without losing the device binding.
+    for run in 0..2 {
+        let mut streamed = Vec::new();
+        let mut callback = |tok: crate::GenerateToken| {
+            streamed.push(tok.token_id);
+            Ok(())
+        };
+        let res = cuda_engine
+            .generate_with_callback(make_req(), Some(&mut callback))
+            .unwrap();
+        assert_eq!(
+            res.token_ids, cpu_tokens,
+            "run {run}: CUDA bare-GGUF tokens diverged from CPU reference"
+        );
+        assert_eq!(streamed, cpu_tokens);
+    }
 }
 
 #[test]
@@ -3095,3 +3152,369 @@ fn qwen3next_prepared_native_engine_grouped_source_zero_conv_commit_reset_retry(
 
 include!("prepared_dense_frontends_tests.rs");
 include!("prepared_position_history_tests.rs");
+
+#[test]
+fn paired_omni_vision_and_audio_mmproj_orchestrates_all_four_modality_combinations()
+-> anyhow::Result<()> {
+    fn gguf_str(s: &str) -> Vec<u8> {
+        let mut out = (s.len() as u64).to_le_bytes().to_vec();
+        out.extend_from_slice(s.as_bytes());
+        out
+    }
+    fn gguf_f32_arr(vals: &[f32]) -> Vec<u8> {
+        let mut raw = Vec::with_capacity(12 + vals.len() * 4);
+        raw.extend(6u32.to_le_bytes());
+        raw.extend((vals.len() as u64).to_le_bytes());
+        for v in vals {
+            raw.extend(v.to_le_bytes());
+        }
+        raw
+    }
+    fn make_f32(count: usize, seed: u32, scale: f32) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(count * 4);
+        let mut state = seed.wrapping_mul(0x9E37_79B9).wrapping_add(13);
+        for _ in 0..count {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            let v = (((state >> 8) as f32 / ((1u32 << 24) as f32)) * 2.0 - 1.0) * scale;
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        bytes
+    }
+    fn make_ones(count: usize) -> Vec<u8> {
+        (0..count).flat_map(|_| 1.0f32.to_le_bytes()).collect()
+    }
+    fn make_zeros(count: usize) -> Vec<u8> {
+        vec![0u8; count * 4]
+    }
+    fn pack_gguf(
+        facts: &[(String, u32, Vec<u8>)],
+        tensors: &[(String, Vec<u64>, Vec<u8>)],
+    ) -> Vec<u8> {
+        let mut out = b"GGUF".to_vec();
+        out.extend(3u32.to_le_bytes());
+        out.extend((tensors.len() as u64).to_le_bytes());
+        out.extend((facts.len() as u64).to_le_bytes());
+        for (k, ty, v) in facts {
+            out.extend(gguf_str(k));
+            out.extend(ty.to_le_bytes());
+            out.extend(v);
+        }
+        let mut payload = Vec::new();
+        for (name, dims, data) in tensors {
+            payload.resize(payload.len().next_multiple_of(32), 0);
+            out.extend(gguf_str(name));
+            out.extend((dims.len() as u32).to_le_bytes());
+            for d in dims.iter().rev() {
+                out.extend(d.to_le_bytes());
+            }
+            out.extend(0u32.to_le_bytes()); // F32
+            out.extend((payload.len() as u64).to_le_bytes());
+            payload.extend_from_slice(data);
+        }
+        out.resize(out.len().next_multiple_of(32), 0);
+        out.extend(payload);
+        out
+    }
+
+    let build_mmproj = |with_vision: bool, with_audio: bool| -> Vec<u8> {
+        let (h, ff, proj, n_mel) = (4usize, 8usize, 4usize, 16usize);
+        let mut facts: Vec<(String, u32, Vec<u8>)> = vec![
+            ("general.architecture".into(), 8, gguf_str("clip")),
+            ("general.name".into(), 8, gguf_str("tiny-omni-mmproj")),
+            (
+                "clip.has_vision_encoder".into(),
+                7,
+                vec![u8::from(with_vision)],
+            ),
+            (
+                "clip.has_audio_encoder".into(),
+                7,
+                vec![u8::from(with_audio)],
+            ),
+        ];
+        let mut tensors: Vec<(String, Vec<u64>, Vec<u8>)> = Vec::new();
+        if with_vision {
+            facts.extend([
+                ("clip.vision.projector_type".into(), 8, gguf_str("gemma3")),
+                (
+                    "clip.vision.image_size".into(),
+                    4,
+                    4u32.to_le_bytes().to_vec(),
+                ),
+                (
+                    "clip.vision.patch_size".into(),
+                    4,
+                    2u32.to_le_bytes().to_vec(),
+                ),
+                (
+                    "clip.vision.embedding_length".into(),
+                    4,
+                    (h as u32).to_le_bytes().to_vec(),
+                ),
+                (
+                    "clip.vision.feed_forward_length".into(),
+                    4,
+                    (ff as u32).to_le_bytes().to_vec(),
+                ),
+                (
+                    "clip.vision.projection_dim".into(),
+                    4,
+                    (proj as u32).to_le_bytes().to_vec(),
+                ),
+                (
+                    "clip.vision.attention.head_count".into(),
+                    4,
+                    2u32.to_le_bytes().to_vec(),
+                ),
+                (
+                    "clip.vision.block_count".into(),
+                    4,
+                    1u32.to_le_bytes().to_vec(),
+                ),
+                (
+                    "clip.vision.spatial_merge_size".into(),
+                    4,
+                    2u32.to_le_bytes().to_vec(),
+                ),
+                (
+                    "clip.vision.attention.layer_norm_epsilon".into(),
+                    6,
+                    1e-6f32.to_le_bytes().to_vec(),
+                ),
+                (
+                    "clip.vision.image_mean".into(),
+                    9,
+                    gguf_f32_arr(&[0.5, 0.5, 0.5]),
+                ),
+                (
+                    "clip.vision.image_std".into(),
+                    9,
+                    gguf_f32_arr(&[0.5, 0.5, 0.5]),
+                ),
+            ]);
+            tensors.extend([
+                (
+                    "v.patch_embd.weight".into(),
+                    vec![h as u64, 3, 2, 2],
+                    make_f32(h * 12, 1, 0.1),
+                ),
+                (
+                    "v.position_embd.weight".into(),
+                    vec![4, h as u64],
+                    make_f32(4 * h, 2, 0.02),
+                ),
+                ("v.blk.0.ln1.weight".into(), vec![h as u64], make_ones(h)),
+                ("v.blk.0.ln1.bias".into(), vec![h as u64], make_zeros(h)),
+                (
+                    "v.blk.0.attn_q.weight".into(),
+                    vec![h as u64, h as u64],
+                    make_f32(h * h, 3, 0.1),
+                ),
+                (
+                    "v.blk.0.attn_k.weight".into(),
+                    vec![h as u64, h as u64],
+                    make_f32(h * h, 4, 0.1),
+                ),
+                (
+                    "v.blk.0.attn_v.weight".into(),
+                    vec![h as u64, h as u64],
+                    make_f32(h * h, 5, 0.1),
+                ),
+                (
+                    "v.blk.0.attn_out.weight".into(),
+                    vec![h as u64, h as u64],
+                    make_f32(h * h, 6, 0.1),
+                ),
+                ("v.blk.0.ln2.weight".into(), vec![h as u64], make_ones(h)),
+                ("v.blk.0.ln2.bias".into(), vec![h as u64], make_zeros(h)),
+                (
+                    "v.blk.0.ffn_up.weight".into(),
+                    vec![ff as u64, h as u64],
+                    make_f32(ff * h, 7, 0.1),
+                ),
+                (
+                    "v.blk.0.ffn_down.weight".into(),
+                    vec![h as u64, ff as u64],
+                    make_f32(h * ff, 8, 0.1),
+                ),
+                (
+                    "mm.soft_emb_norm.weight".into(),
+                    vec![h as u64],
+                    make_ones(h),
+                ),
+                (
+                    "mm.input_projection.weight".into(),
+                    vec![proj as u64, h as u64],
+                    make_f32(proj * h, 9, 0.1),
+                ),
+            ]);
+        }
+        if with_audio {
+            facts.extend([
+                ("clip.audio.projector_type".into(), 8, gguf_str("qwen2a")),
+                (
+                    "clip.audio.num_mel_bins".into(),
+                    4,
+                    (n_mel as u32).to_le_bytes().to_vec(),
+                ),
+                (
+                    "clip.audio.sample_rate".into(),
+                    4,
+                    16000u32.to_le_bytes().to_vec(),
+                ),
+                ("clip.audio.n_fft".into(), 4, 400u32.to_le_bytes().to_vec()),
+                (
+                    "clip.audio.hop_length".into(),
+                    4,
+                    160u32.to_le_bytes().to_vec(),
+                ),
+                (
+                    "clip.audio.embedding_length".into(),
+                    4,
+                    (h as u32).to_le_bytes().to_vec(),
+                ),
+                (
+                    "clip.audio.attention.head_count".into(),
+                    4,
+                    2u32.to_le_bytes().to_vec(),
+                ),
+                (
+                    "clip.audio.block_count".into(),
+                    4,
+                    1u32.to_le_bytes().to_vec(),
+                ),
+                (
+                    "clip.audio.projection_dim".into(),
+                    4,
+                    (proj as u32).to_le_bytes().to_vec(),
+                ),
+            ]);
+            tensors.extend([
+                (
+                    "a.conv1d.0.weight".into(),
+                    vec![h as u64, n_mel as u64, 3],
+                    make_f32(h * n_mel * 3, 11, 0.1),
+                ),
+                ("a.conv1d.0.bias".into(), vec![h as u64], make_zeros(h)),
+                (
+                    "a.conv1d.1.weight".into(),
+                    vec![h as u64, h as u64, 3],
+                    make_f32(h * h * 3, 12, 0.1),
+                ),
+                ("a.conv1d.1.bias".into(), vec![h as u64], make_zeros(h)),
+                (
+                    "a.position_embd.weight".into(),
+                    vec![128, h as u64],
+                    make_f32(128 * h, 13, 0.02),
+                ),
+                ("a.blk.0.ln1.weight".into(), vec![h as u64], make_ones(h)),
+                ("a.blk.0.ln1.bias".into(), vec![h as u64], make_zeros(h)),
+                (
+                    "a.blk.0.attn_q.weight".into(),
+                    vec![h as u64, h as u64],
+                    make_f32(h * h, 14, 0.1),
+                ),
+                (
+                    "a.blk.0.attn_k.weight".into(),
+                    vec![h as u64, h as u64],
+                    make_f32(h * h, 15, 0.1),
+                ),
+                (
+                    "a.blk.0.attn_v.weight".into(),
+                    vec![h as u64, h as u64],
+                    make_f32(h * h, 16, 0.1),
+                ),
+                (
+                    "a.blk.0.attn_out.weight".into(),
+                    vec![h as u64, h as u64],
+                    make_f32(h * h, 17, 0.1),
+                ),
+                ("a.blk.0.ln2.weight".into(), vec![h as u64], make_ones(h)),
+                ("a.blk.0.ln2.bias".into(), vec![h as u64], make_zeros(h)),
+                (
+                    "a.blk.0.ffn_up.weight".into(),
+                    vec![ff as u64, h as u64],
+                    make_f32(ff * h, 18, 0.1),
+                ),
+                (
+                    "a.blk.0.ffn_down.weight".into(),
+                    vec![h as u64, ff as u64],
+                    make_f32(h * ff, 19, 0.1),
+                ),
+                (
+                    "mm.a.fc.weight".into(),
+                    vec![proj as u64, h as u64],
+                    make_f32(proj * h, 20, 0.1),
+                ),
+                ("mm.a.fc.bias".into(), vec![proj as u64], make_zeros(proj)),
+            ]);
+        }
+        pack_gguf(&facts, &tensors)
+    };
+
+    let image =
+        include_bytes!("../../../onnx-genai-preprocess/tests/fixtures/clip_pillow/wide_odd.png");
+    let samples: Vec<f32> = (0..1600).map(|i| (i as f32 * 0.05).sin() * 0.25).collect();
+    let wav = onnx_genai_preprocess::audio::encode_wav_f32(&samples, 16_000, 1)?;
+    let gen_opts = crate::GenerateOptions {
+        max_new_tokens: 2,
+        greedy: true,
+        stop_on_eos: false,
+        ..Default::default()
+    };
+
+    // 1. Combined Vision+Audio (`MmprojFrontend::VisionAndAudio`) orchestrating ALL 4 combinations!
+    let root = tempfile::tempdir()?;
+    let dec_path = root.path().join("decoder.gguf");
+    let omni_path = root.path().join("omni_mmproj.gguf");
+    std::fs::write(
+        &dec_path,
+        oracle::Fixture::new(4, vec![4, 4]).bare_container_with_context(64),
+    )?;
+    std::fs::write(&omni_path, build_mmproj(true, true))?;
+    let mut policy = config();
+    policy.mmproj = Some(crate::GgufSourceSelection::Discover(omni_path));
+    let prepared =
+        Engine::prepare_model_source(&dec_path, &policy, None, ModelLoadControl::uncancelled())?;
+    let mut engine = Engine::from_prepared(prepared, policy)?;
+
+    // (a) Text-only turn: skips both vision and audio branches cleanly
+    let text_req = crate::PipelineGenerateRequest::new(crate::GenerateRequest {
+        prompt: crate::GeneratePrompt::Text("a b".into()),
+        options: gen_opts.clone(),
+    });
+    let r_text = engine.generate_with_pipeline_request(text_req)?;
+    assert_eq!(r_text.token_ids.len(), 2);
+
+    // (b) Image-only turn: runs vision, skips audio
+    let img_req = engine.image_request("a ", " b", image, gen_opts.clone())?;
+    let r_img = engine.generate_with_pipeline_request(img_req)?;
+    assert_eq!(r_img.token_ids.len(), 2);
+
+    // (c) Audio-only turn: runs audio, skips vision
+    let aud_req = engine.audio_request("a ", " b", &wav, gen_opts.clone())?;
+    let r_aud = engine.generate_with_pipeline_request(aud_req)?;
+    assert_eq!(r_aud.token_ids.len(), 2);
+
+    // (d) Combined Vision + Audio turn: runs BOTH vision and audio once in setup and splices both!
+    let both_req = engine.multimodal_request("a ", " ", " b", image, &wav, gen_opts.clone())?;
+    let r_both = engine.generate_with_pipeline_request(both_req)?;
+    assert_eq!(r_both.token_ids.len(), 2);
+
+    // 2. Standalone Audio-only (`MmprojFrontend::Audio`) companion without vision!
+    let aud_only_path = root.path().join("audio_mmproj.gguf");
+    std::fs::write(&aud_only_path, build_mmproj(false, true))?;
+    let mut aud_policy = config();
+    aud_policy.mmproj = Some(crate::GgufSourceSelection::Discover(aud_only_path));
+    let aud_prepared = Engine::prepare_model_source(
+        &dec_path,
+        &aud_policy,
+        None,
+        ModelLoadControl::uncancelled(),
+    )?;
+    let mut aud_engine = Engine::from_prepared(aud_prepared, aud_policy)?;
+    let r_aud_only = aud_engine
+        .generate_with_pipeline_request(aud_engine.audio_request("a ", " b", &wav, gen_opts)?)?;
+    assert_eq!(r_aud_only.token_ids.len(), 2);
+    Ok(())
+}

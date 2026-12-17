@@ -92,6 +92,8 @@ impl CpuWorkerPlan {
                 providers: ExecutionProviderOrder::new(provider),
                 fallback_provider: None,
                 execution_resources: self.execution_resources.clone(),
+                shared_weights: None,
+                placement_plan: None,
             },
         )?;
         // Fresh placement must not silently introduce an inline constant or

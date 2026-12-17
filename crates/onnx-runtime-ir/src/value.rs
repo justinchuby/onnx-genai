@@ -357,11 +357,33 @@ impl Value {
     }
 
     /// Transform stored dimensions in place without allocating or altering
-    /// `tensor_shape_known` (used by symbol specialization passes).
+    /// `tensor_shape_known` (used by symbol specialization passes). Keeps any
+    /// matching tensor `declared_type` shape in sync when a symbolic dimension
+    /// is specialized to a static extent so re-encoded models (such as
+    /// `EPContext` caches) carry the resolved static shapes.
     #[inline]
     pub fn map_shape_dims(&mut self, mut f: impl FnMut(Dim) -> Dim) {
+        let mut changed = false;
         for dim in &mut self.shape {
-            *dim = f(*dim);
+            let next = f(*dim);
+            if next != *dim {
+                *dim = next;
+                changed = true;
+            }
+        }
+        if changed
+            && let Some(tp) = &mut self.declared_type
+            && let Some(crate::onnx::type_proto::Value::TensorType(tensor)) = &mut tp.value
+            && let Some(shape) = &mut tensor.shape
+            && shape.dim.len() == self.shape.len()
+        {
+            for (proto_dim, &ir_dim) in shape.dim.iter_mut().zip(&self.shape) {
+                if let Dim::Static(n) = ir_dim {
+                    proto_dim.value = Some(
+                        crate::onnx::tensor_shape_proto::dimension::Value::DimValue(n as i64),
+                    );
+                }
+            }
         }
     }
 

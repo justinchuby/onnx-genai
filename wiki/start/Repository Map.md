@@ -10,7 +10,7 @@ tags:
 status: maintained
 lang: zh-CN
 created: 2026-08-17
-updated: 2026-12-16
+updated: 2026-12-17
 ---
 
 # Repository Map
@@ -80,11 +80,12 @@ flowchart TD
 | CLI 与 REPL | `crates/onnx-genai-cli` |
 | ONNX 图表示 | `crates/onnx-runtime-ir` |
 | PyTorch `.pt2` 归档导入（opset 29） | `crates/onnx-torch-importer`，再看 [[architecture/PyTorch PT2 Pure-Rust Importer]] |
+| GGUF / Mobius 声明式图构建 | `crates/onnx-genai-mobius`，再看 [[architecture/GGUF and Mobius Graph Construction]] |
 | 模型加载与外部权重 | `crates/onnx-runtime-loader`、`crates/onnx-model-package` |
-| 图优化或形状推断 | `crates/onnx-runtime-optimizer`、`crates/onnx-runtime-shape-inference` |
-| 原生 session/executor | `crates/onnx-runtime-session` |
+| 图优化、形状推断与算子裁剪 | `crates/onnx-runtime-optimizer`、`crates/onnx-runtime-shape-inference`、`crates/onnx-runtime-operator-selection` |
+| 原生 session/executor 与异构代价模型 | `crates/onnx-runtime-session`、`crates/onnx-runtime-cost-model` |
 | execution-provider 契约 | `crates/onnx-runtime-ep-api` |
-| CPU、CUDA 或 Drift kernel / 插件 | `crates/onnx-runtime-ep-cpu`、`crates/onnx-runtime-ep-cuda`、`crates/onnx-runtime-ep-cuda-plugin`、`crates/onnx-runtime-ep-drift-plugin` |
+| CPU、CUDA、Drift 或 QNN NPU kernel / 插件 | `crates/onnx-runtime-ep-cpu`、`crates/onnx-runtime-ep-cpu-plugin`、`crates/onnx-runtime-ep-cuda`、`crates/onnx-runtime-ep-cuda-plugin`、`crates/onnx-runtime-ep-drift-plugin`、`crates/onnx-runtime-ep-qnn`、`crates/onnx-runtime-qnn-sys`（参见 [[execution/QNN Execution Provider and Heterogeneous NPU Placement]]） |
 | plugin EP 导出与互操作 | `crates/onnx-runtime-ep-plugin`、`onnx-runtime-ep-api::abi::extensions` |
 | 内存治理或 VMM | `crates/onnx-runtime-memory-*`,再看 [[memory/Memory Management for Beginners]] |
 | 追踪与性能分析 | `crates/onnx-runtime-tracer` 与 engine 的 `runtime_trace` |

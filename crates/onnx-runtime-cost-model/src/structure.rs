@@ -14,23 +14,138 @@ use std::time::Duration;
 use onnx_runtime_ir::DataType;
 use serde::{Deserialize, Serialize};
 
+use crate::hardware::QuantizationFormat;
+
+/// Coarse memory access pattern of an operator, derived structurally from its
+/// graph geometry and operator semantics.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum MemoryAccessPattern {
+    /// Dense matrix/tensor streaming over contiguous weight + activation tiles.
+    DenseStreaming,
+    /// Sparse indexed lookup into a table much larger than the gathered output
+    /// (e.g., high-vocab token embedding `Gather`).
+    SparseIndexed,
+    /// Pointwise, layout, or normalization pass over activations.
+    Elementwise,
+    /// Reduction across one or more axes.
+    Reduction,
+    /// Scaled dot-product attention over Q/K/V and KV state.
+    Attention,
+    /// Pattern could not be classified structurally.
+    #[default]
+    Unknown,
+}
+
+/// Execution phase used to evaluate phase-asymmetric workloads (e.g. Prefill
+/// high-M compute-bound projections vs. Decode M=1 bandwidth-bound projections).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ExecutionPhase {
+    /// Prompt / chunk prefill processing `token_count` tokens in parallel.
+    Prefill { token_count: u64 },
+    /// Autoregressive decode processing `batch_size` tokens per step.
+    Decode { batch_size: u64 },
+    /// Phase-neutral / general execution.
+    #[default]
+    General,
+}
+
+/// Coarse phase discriminant for phase-specific placement overrides.
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+pub enum PhaseKind {
+    Prefill,
+    Decode,
+    #[default]
+    General,
+}
+
+impl ExecutionPhase {
+    /// Coarse phase category for table/override lookup.
+    pub const fn kind(self) -> PhaseKind {
+        match self {
+            Self::Prefill { .. } => PhaseKind::Prefill,
+            Self::Decode { .. } => PhaseKind::Decode,
+            Self::General => PhaseKind::General,
+        }
+    }
+
+    /// Effective token/batch multiplier `M` implied by this phase, if any.
+    pub const fn effective_m(self) -> Option<u64> {
+        match self {
+            Self::Prefill { token_count } => Some(token_count),
+            Self::Decode { batch_size } => Some(batch_size),
+            Self::General => None,
+        }
+    }
+}
+
+/// Roofline bottleneck classification derived from `(KernelStructure, DeviceProfile)`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum RooflineRegime {
+    /// Dominated by device memory bandwidth (`memory_time > compute_time`).
+    MemoryBound,
+    /// Dominated by compute throughput (`compute_time >= memory_time`).
+    ComputeBound,
+    /// Dominated by fixed kernel launch / dispatch latency.
+    LaunchBound,
+    /// Cannot classify because required rates or FLOPs are unknown.
+    #[default]
+    Unknown,
+}
+
+/// Structural workload category derived from ONNX IR topology, tensor geometry,
+/// and arithmetic intensity — never from model or layer names.
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+pub enum WorkloadClass {
+    /// Large indexed table lookup whose table footprint vastly exceeds gathered output.
+    SparseEmbeddingLookup,
+    /// Low-M / low-arithmetic-intensity linear projection (bandwidth-bound GEMV).
+    DecodeMemoryBoundProjection,
+    /// High-M / high-arithmetic-intensity linear projection (compute-bound GEMM).
+    ComputeBoundProjection,
+    /// Attention / KV-state operation.
+    Attention,
+    /// Elementwise, normalization, cast, or view-like operation.
+    ElementwiseOrNorm,
+    /// Region containing symbolic/runtime-varying shapes or data-dependent shapes.
+    DynamicShapeRegion,
+    /// General / uncategorized operator.
+    #[default]
+    General,
+}
+
 /// The portable, machine-independent cost structure of one kernel invocation.
 ///
 /// FLOPs are `Option` because they are genuinely unknown for some kernels (a
 /// dynamic batch dimension the EP could not resolve at match time). An unknown
 /// FLOP count must stay unknown so the model declines a compute-bound estimate
 /// rather than inventing one — the same discipline the rate side follows.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct KernelStructure {
     /// Total memory traffic (bytes) read + written by the kernel. Derived from
     /// the real dtypes and shapes (sub-byte-aware), never assumed `elems * 4`.
     pub bytes_moved: u64,
+    /// Persistent immutable weight bytes required resident for this kernel.
+    #[serde(default)]
+    pub weight_bytes: u64,
+    /// Transient input + output activation bytes touched by this kernel.
+    #[serde(default)]
+    pub activation_bytes: u64,
     /// Floating-point operations, or `None` if the EP could not derive it.
     pub flops: Option<u64>,
     /// The dtype whose compute-throughput rate governs this kernel (the compute
     /// dtype), or `None` if the kernel is not compute-bound / dtype is unknown.
     #[serde(with = "opt_dtype_serde")]
     pub compute_dtype: Option<DataType>,
+    /// Quantization / storage format of the primary operand/weights, if known.
+    #[serde(default)]
+    pub quantization_format: Option<QuantizationFormat>,
+    /// Structural memory access pattern of this kernel.
+    #[serde(default)]
+    pub access_pattern: MemoryAccessPattern,
     /// Number of device launches / dispatches (for launch-overhead accounting).
     pub launch_count: u32,
 }
@@ -45,6 +160,18 @@ impl KernelStructure {
         }
     }
 
+    /// Set persistent weight footprint in bytes.
+    pub fn with_weight_bytes(mut self, weight_bytes: u64) -> Self {
+        self.weight_bytes = weight_bytes;
+        self
+    }
+
+    /// Set transient activation footprint in bytes.
+    pub fn with_activation_bytes(mut self, activation_bytes: u64) -> Self {
+        self.activation_bytes = activation_bytes;
+        self
+    }
+
     /// Set the FLOP count.
     pub fn with_flops(mut self, flops: u64) -> Self {
         self.flops = Some(flops);
@@ -57,11 +184,53 @@ impl KernelStructure {
         self
     }
 
+    /// Set the primary quantization / numeric format.
+    pub fn with_quantization_format(mut self, format: QuantizationFormat) -> Self {
+        self.quantization_format = Some(format);
+        self
+    }
+
+    /// Set the structural memory access pattern.
+    pub fn with_access_pattern(mut self, pattern: MemoryAccessPattern) -> Self {
+        self.access_pattern = pattern;
+        self
+    }
+
     /// Set the launch count.
     pub fn with_launch_count(mut self, launch_count: u32) -> Self {
         self.launch_count = launch_count;
         self
     }
+
+    /// Operational / arithmetic intensity (`FLOPs / bytes_moved`), or `None`
+    /// when FLOPs are unknown or memory traffic is zero.
+    pub fn arithmetic_intensity(&self) -> Option<f64> {
+        let flops = self.flops?;
+        if self.bytes_moved == 0 {
+            return None;
+        }
+        Some(flops as f64 / self.bytes_moved as f64)
+    }
+
+    /// Combined persistent weight + transient activation footprint in bytes.
+    pub fn memory_footprint_bytes(&self) -> u64 {
+        self.weight_bytes.saturating_add(self.activation_bytes)
+    }
+}
+
+/// Detailed roofline evaluation pairing a [`Cost`] with its bottleneck regime
+/// and arithmetic-intensity context for inspectable placement explanations.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CostEstimate {
+    /// Estimated wall time, memory traffic, and lower-bound honesty flag.
+    pub cost: Cost,
+    /// Dominant roofline bottleneck on the evaluated device.
+    pub regime: RooflineRegime,
+    /// Kernel arithmetic intensity (`FLOPs / byte`), when known.
+    pub arithmetic_intensity: Option<f64>,
+    /// Device ridge point (`FLOP/s / (B/s)`), when both compute and memory
+    /// rates are calibrated for the kernel's dtype.
+    pub ridge_point: Option<f64>,
 }
 
 /// Serde adapter for `Option<DataType>`: `DataType` lives in the IR crate and

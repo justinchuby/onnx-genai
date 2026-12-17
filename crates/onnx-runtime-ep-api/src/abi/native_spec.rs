@@ -167,6 +167,17 @@ impl NativePluginSpec {
                 path: library.clone(),
                 reason: "plugin registration name contains an interior NUL byte; provide a valid registration name".into(),
             })?;
+        // Standard ORT session config contract: when CPU fallback is disabled
+        // (`Exclusive` / `StrictDevice`), inform plugin EPs via
+        // `session.disable_cpu_ep_fallback = "1"` so they do not intentionally
+        // leave graph-boundary Q/DQ or cast nodes for a CPU fallback EP.
+        let options = if !profile.allows_cpu_fallback()
+            && options.get("session.disable_cpu_ep_fallback").is_none()
+        {
+            options.with_entry("session.disable_cpu_ep_fallback", "1")?
+        } else {
+            options
+        };
         Ok(Self {
             library,
             registration,
@@ -200,6 +211,35 @@ impl NativePluginSpec {
 
     pub fn profile(&self) -> &NativePluginProfile {
         &self.profile
+    }
+
+    pub fn options(&self) -> &PluginSessionOptions {
+        &self.options
+    }
+
+    /// Return a copy of this spec modifying only standard ORT `EPContext`
+    /// cache-serialization entries (`ep.context_enable`,
+    /// `ep.context_file_path`), preserving all trusted profile and FFI safety
+    /// invariants.
+    pub fn with_ep_context_options(&self, enable: bool, file_path: Option<&Path>) -> Result<Self> {
+        let mut options = self
+            .options
+            .without_entries(&["ep.context_enable", "ep.context_file_path"]);
+        if enable {
+            options = options.with_entry("ep.context_enable", "1")?;
+            if options.get("ep.context_embed_mode").is_none() {
+                // Default disk-cache serialization to external binary sidecar
+                // mode (`0`) so large LLM contexts avoid the 2 GiB protobuf
+                // attribute limit and reload quickly.
+                options = options.with_entry("ep.context_embed_mode", "0")?;
+            }
+            if let Some(path) = file_path {
+                options = options.with_entry("ep.context_file_path", &path.to_string_lossy())?;
+            }
+        }
+        let mut next = self.clone();
+        next.options = options;
+        Ok(next)
     }
 }
 

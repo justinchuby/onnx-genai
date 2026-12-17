@@ -1,30 +1,183 @@
-//! Complete stateless CLIP tower and two-affine MLP. All weight keys and
-//! geometry are semantic inputs; no container names, I/O or decoder ABI.
+//! Complete stateless Vision Transformer (ViT / SigLIP / Qwen-VL / Pixtral /
+//! InternVL / Gemma3-4V / Llama4 / Idefics3 / MiniCPMV / GLM4V / LFM2-3VL / etc.)
+//! encoder and multimodal projector builder.
+//!
+//! All weight keys and geometry are semantic inputs; no container names, file I/O,
+//! or decoder ABI live here. Quantized (`pkg.gguf`) and floating weights both lower
+//! cleanly through `nn::Linear`.
 use crate::{
     MobiusError, Result,
     builder::{GraphBuilder, Input, Limits, Module, OpBuilder, Parameter, Value},
     component::{GraphArtifact, LinearWeights, TensorBinding},
-    nn::{self, Activation, LayerNorm, Linear, Mlp},
+    nn::{self, Activation, LayerNorm, Linear, Mlp, RmsNorm},
 };
-use onnx_runtime_ir::{Attribute, DataType};
+use onnx_runtime_ir::{Attribute, DataType, TensorData};
 use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NormKind {
+    LayerNorm,
+    RmsNorm,
+}
 
 #[derive(Clone, Debug)]
 pub struct NormWeights {
     pub scale: String,
-    pub bias: String,
+    pub bias: Option<String>,
+    pub kind: NormKind,
 }
+
+#[derive(Clone, Debug)]
+pub enum AttentionWeights {
+    Separate {
+        query: LinearWeights,
+        key: LinearWeights,
+        value: LinearWeights,
+    },
+    Fused {
+        qkv: LinearWeights,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub enum FfnWeights {
+    TwoLayer {
+        up: LinearWeights,
+        down: LinearWeights,
+        activation: Activation,
+    },
+    Gated {
+        gate: LinearWeights,
+        up: LinearWeights,
+        down: LinearWeights,
+        activation: Activation,
+    },
+}
+
 #[derive(Clone, Debug)]
 pub struct LayerWeights {
     pub norm1: NormWeights,
-    pub query: LinearWeights,
-    pub key: LinearWeights,
-    pub value: LinearWeights,
+    pub attention: AttentionWeights,
+    pub q_norm: Option<NormWeights>,
+    pub k_norm: Option<NormWeights>,
     pub attention_output: LinearWeights,
+    pub ls1: Option<String>,
     pub norm2: NormWeights,
-    pub up: LinearWeights,
-    pub down: LinearWeights,
+    pub ffn: FfnWeights,
+    pub ls2: Option<String>,
 }
+
+#[derive(Clone, Debug)]
+pub enum ClassTokenPlacement {
+    None,
+    Prefix(String),
+    Suffix(String),
+}
+
+#[derive(Clone, Debug)]
+pub enum PositionEmbeddingKind {
+    None,
+    Table1D { key: String, resize_2d: bool },
+    Separable2D { key: String },
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum VisionRotary {
+    None,
+    /// GGML `GGML_ROPE_TYPE_VISION` with `n_dims = head_dim / 2` (Qwen2-VL, Qwen2.5-VL, Qwen3-VL, etc.):
+    /// pairs full-head halves `(i, i + head_dim / 2)` where `0..head_dim/4` uses height (row)
+    /// frequencies and `head_dim/4..head_dim/2` uses width (col) frequencies.
+    GgmlVision {
+        theta: f32,
+    },
+    /// 2D rotary position embeddings over `(grid_h, grid_w)` patch coordinates.
+    Rope2D {
+        theta: f32,
+        /// When true, each axis half uses independent split-half (NeoX) pairing (Gemma4V);
+        /// otherwise interleaved pairs across full head_dim (Pixtral, Llama4).
+        neox: bool,
+        /// When true, first half rotates width (x) and second half rotates height (y).
+        swap_hw: bool,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub struct ResamplerWeights {
+    pub query: String,
+    pub kv_proj: LinearWeights,
+    pub q_proj: LinearWeights,
+    pub k_proj: LinearWeights,
+    pub v_proj: LinearWeights,
+    pub out_proj: LinearWeights,
+    pub norm_q: NormWeights,
+    pub norm_kv: NormWeights,
+    pub post_norm: Option<NormWeights>,
+    pub proj: Option<LinearWeights>,
+    pub heads: usize,
+}
+
+#[derive(Clone, Debug)]
+pub enum VisionProjector {
+    /// Two-layer MLP with optional spatial patch merging (pixel-unshuffle) and optional pre-norm.
+    /// Covers CLIP/LLaVA, Phi4, Janus-Pro, InternVL, Qwen2VL, Qwen2.5VL, Qwen3VL, LFM2, LFM3VL,
+    /// D1-Omni, GLM4V/5V, KimiVL/K2.5, HunyuanVL, PaddleOCR, DotsOCR, DeepSeek4V, Nemotron-VL,
+    /// Exaone4.5, Granite4-Vision, MiMoVL, MageVL, Step3VL, Ling3VL, YouTuVL, Minimax-M3, etc.
+    Mlp {
+        pre_norm: Option<NormWeights>,
+        first: LinearWeights,
+        second: LinearWeights,
+        activation: Activation,
+        spatial_merge: usize,
+        merge_before_norm: bool,
+    },
+    /// 2D average pooling (`kernel = stride = kernel_size`) + RMS/LayerNorm + linear projection.
+    /// Covers Gemma 3, Gemma 3nV, Gemma 4V, Gemma 4UV.
+    AvgPool2dLinear {
+        kernel_size: usize,
+        norm: NormWeights,
+        projection: LinearWeights,
+        transpose_projection: bool,
+    },
+    /// Spatial merge (pixel-unshuffle) + optional norm + single linear projection.
+    /// Covers Idefics3 / SmolVLM / DeepSeekOCR.
+    SingleLinear {
+        spatial_merge: usize,
+        norm: Option<NormWeights>,
+        projection: LinearWeights,
+    },
+    /// Spatial merge + optional norm + fused `[x, gate]` linear + SwiGLU + output linear.
+    /// Covers Cohere2V / Llama4 pixel-shuffle SwiGLU projectors.
+    SwiGlu {
+        spatial_merge: usize,
+        norm: Option<NormWeights>,
+        gate_up: LinearWeights,
+        down: LinearWeights,
+        swapped: bool,
+    },
+    /// RMSNorm + `n_merge x n_merge` patch unfold linear + 2-affine GELU MLP.
+    /// Covers Pixtral / Mistral Small 3.1.
+    PatchMergerMlp {
+        spatial_merge: usize,
+        norm: NormWeights,
+        merger: LinearWeights,
+        first: LinearWeights,
+        second: LinearWeights,
+        activation: Activation,
+    },
+    /// Perceiver cross-attention resampler (`MiniCPMV`, `MiniCPMV4.6/4.7`, `MiniCPM-OCR`).
+    Resampler(Box<ResamplerWeights>),
+    /// Stride-`stride` 2D conv downsample + optional pre-norm + 2-affine MLP (`LDP`, `LDPv2`, `GLM-Edge`).
+    ConvDownsampleMlp {
+        conv_weight: String,
+        conv_bias: Option<String>,
+        stride: usize,
+        pre_norm: Option<NormWeights>,
+        first: LinearWeights,
+        second: LinearWeights,
+        activation: Activation,
+    },
+}
+
 #[derive(Clone, Debug)]
 pub struct ClipDefinition {
     pub image_size: usize,
@@ -33,37 +186,54 @@ pub struct ClipDefinition {
     pub heads: usize,
     pub feed_forward: usize,
     pub epsilon: f32,
-    pub activation: Activation,
-    pub projector_activation: Activation,
-    /// None means every actually stored block. Some(k) is the exact hidden
-    /// state after k blocks, not a subtraction from original HF depth.
+    pub projector_epsilon: f32,
+    /// Optional affine input transform `x * scale + bias` before patch conv (e.g. Gemma4V `2*x - 1`).
+    pub input_scale_bias: Option<(f32, f32)>,
+    /// Override attention scaling (default `1 / sqrt(d_head)`; Gemma4V uses `1.0`).
+    pub kq_scale: Option<f32>,
+    /// None means all stored layers. Some(k) takes hidden state after k layers.
     pub feature_tap: Option<usize>,
+    /// Optional multi-layer feature concatenation indices (e.g. Granite-Vision).
+    pub feature_layers: Vec<usize>,
     pub patch_weight: String,
+    /// Optional second temporal patch kernel summed with `patch_weight` for static images
+    /// (Qwen2VL / Qwen2.5VL / Qwen3VL / GLM4V 3D temporal-merge conv).
+    pub patch_weight_temporal: Option<String>,
     pub patch_bias: Option<String>,
-    pub class_token: String,
-    pub positions: String,
-    pub pre_norm: NormWeights,
+    pub class_token: ClassTokenPlacement,
+    pub positions: PositionEmbeddingKind,
+    pub rotary: VisionRotary,
+    pub pre_norm: Option<NormWeights>,
+    pub post_norm: Option<NormWeights>,
     pub layers: Vec<LayerWeights>,
-    pub projector_first: LinearWeights,
-    pub projector_second: LinearWeights,
+    pub projector: VisionProjector,
     pub declared_projection: Option<usize>,
     pub tensors: BTreeMap<String, TensorBinding>,
+    /// Optional prefixes of tensors belonging to a separate modality in a shared
+    /// container (e.g. `a.` / `mm.a.` when `has_audio_encoder = true`) that are
+    /// skipped by strict vision tensor validation. Vision tensors (`v.*` / `mm.*`)
+    /// are NEVER silently ignored unless explicitly listed.
+    pub allowed_extra_prefixes: Vec<String>,
 }
+
 /// Private validated geometry cannot be forged through public field mutation.
 pub struct ResolvedClip {
     definition: ClipDefinition,
-    patches: usize,
+    output_tokens: usize,
     selected: usize,
     projected: usize,
 }
+
 pub struct BuiltClip {
     pub artifact: GraphArtifact,
     pub image_size: usize,
     pub patch_size: usize,
+    /// Number of projected visual tokens emitted per image (after any spatial merge/pooling/resampling).
     pub patch_rows: usize,
     pub projected_width: usize,
     pub executed_layers: usize,
 }
+
 fn bad(field: &str, message: &str) -> MobiusError {
     MobiusError::InvalidArgument(format!("CLIP {field}: {message}"))
 }
@@ -76,18 +246,29 @@ fn shape<'a>(d: &'a ClipDefinition, key: &str) -> Result<&'a [usize]> {
         .map(|t| t.logical_shape.as_slice())
         .ok_or_else(|| bad(key, "missing required semantic weight"))
 }
-fn norm(d: &ClipDefinition, n: &NormWeights, used: &mut BTreeSet<String>) -> Result<()> {
-    for key in [&n.scale, &n.bias] {
+fn validate_norm(
+    d: &ClipDefinition,
+    n: &NormWeights,
+    expected_width: usize,
+    used: &mut BTreeSet<String>,
+) -> Result<()> {
+    require(
+        &n.scale,
+        shape(d, &n.scale)? == [expected_width],
+        "normalization scale width mismatch",
+    )?;
+    used.insert(n.scale.clone());
+    if let Some(bias) = &n.bias {
         require(
-            key,
-            shape(d, key)? == [d.hidden],
-            "LayerNorm needs one scale/bias per hidden feature",
+            bias,
+            shape(d, bias)? == [expected_width],
+            "normalization bias width mismatch",
         )?;
-        used.insert(key.clone());
+        used.insert(bias.clone());
     }
     Ok(())
 }
-fn linear(
+fn validate_linear(
     d: &ClipDefinition,
     w: &LinearWeights,
     used: &mut BTreeSet<String>,
@@ -109,6 +290,7 @@ fn linear(
     }
     Ok((dims[0], dims[1]))
 }
+
 pub fn resolve(d: ClipDefinition, max_layers: usize, max_tensors: usize) -> Result<ResolvedClip> {
     require(
         "layers",
@@ -132,40 +314,47 @@ pub fn resolve(d: ClipDefinition, max_layers: usize, max_tensors: usize) -> Resu
     )?;
     require(
         "epsilon",
-        d.epsilon.is_finite() && d.epsilon > 0.,
-        "LayerNorm epsilon must be finite and positive",
+        d.epsilon.is_finite()
+            && d.epsilon > 0.
+            && d.projector_epsilon.is_finite()
+            && d.projector_epsilon > 0.,
+        "normalization epsilon must be finite and positive",
     )?;
     let grid = d.image_size / d.patch_size;
     let patches = grid
         .checked_mul(grid)
         .ok_or_else(|| bad("patches", "grid overflow"))?;
+    let has_cls = !matches!(d.class_token, ClassTokenPlacement::None);
     let positions = patches
-        .checked_add(1)
+        .checked_add(usize::from(has_cls))
         .ok_or_else(|| bad("positions", "CLS extent overflow"))?;
     require(
         "positions",
         i64::try_from(positions).is_ok(),
         "position extent exceeds graph dimension range",
     )?;
+
     for (key, t) in &d.tensors {
         require(
             key,
             key == &t.name,
             "initializer binding key and actual source name differ",
         )?;
-        require(
-            key,
-            t.packed_format.is_none() && t.logical_shape == t.storage_shape,
-            "packed/transformed vision storage requires its actual implementation",
-        )?;
-        require(
-            key,
-            matches!(
-                t.storage_dtype,
-                DataType::Float32 | DataType::Float16 | DataType::BFloat16
-            ),
-            "vision weights must have actual supported floating storage",
-        )?;
+        if t.packed_format.is_none() {
+            require(
+                key,
+                t.logical_shape == t.storage_shape,
+                "unpacked vision tensor storage/logical shape mismatch",
+            )?;
+            require(
+                key,
+                matches!(
+                    t.storage_dtype,
+                    DataType::Float32 | DataType::Float16 | DataType::BFloat16
+                ),
+                "unpacked vision weights must have floating storage",
+            )?;
+        }
         require(
             key,
             t.logical_shape
@@ -178,13 +367,25 @@ pub fn resolve(d: ClipDefinition, max_layers: usize, max_tensors: usize) -> Resu
             "weight extent is zero, unrepresentable or overflows",
         )?;
     }
+
     let mut used = BTreeSet::new();
+    let patch_shape = shape(&d, &d.patch_weight)?;
+    let patch_valid = patch_shape == [d.hidden, 3, d.patch_size, d.patch_size]
+        || patch_shape == [d.hidden, 3 * d.patch_size * d.patch_size];
     require(
         &d.patch_weight,
-        shape(&d, &d.patch_weight)? == [d.hidden, 3, d.patch_size, d.patch_size],
-        "patch convolution must be [hidden,RGB,patch,patch]",
+        patch_valid,
+        "patch convolution must be [hidden,3,patch,patch] or flattened [hidden,3*patch*patch]",
     )?;
     used.insert(d.patch_weight.clone());
+    if let Some(t1) = &d.patch_weight_temporal {
+        require(
+            t1,
+            shape(&d, t1)? == patch_shape,
+            "temporal patch weight must match primary patch weight shape",
+        )?;
+        used.insert(t1.clone());
+    }
     if let Some(bias) = &d.patch_bias {
         require(
             bias,
@@ -193,70 +394,441 @@ pub fn resolve(d: ClipDefinition, max_layers: usize, max_tensors: usize) -> Resu
         )?;
         used.insert(bias.clone());
     }
-    require(
-        &d.class_token,
-        shape(&d, &d.class_token)? == [d.hidden],
-        "CLS must have one row of hidden features",
-    )?;
-    used.insert(d.class_token.clone());
-    require(
-        &d.positions,
-        shape(&d, &d.positions)? == [positions, d.hidden],
-        "position table must include the leading CLS row and every patch",
-    )?;
-    used.insert(d.positions.clone());
-    norm(&d, &d.pre_norm, &mut used)?;
-    for layer in &d.layers {
-        norm(&d, &layer.norm1, &mut used)?;
-        norm(&d, &layer.norm2, &mut used)?;
-        for w in [
-            &layer.query,
-            &layer.key,
-            &layer.value,
-            &layer.attention_output,
-        ] {
+    match &d.class_token {
+        ClassTokenPlacement::None => {}
+        ClassTokenPlacement::Prefix(key) | ClassTokenPlacement::Suffix(key) => {
+            let cs = shape(&d, key)?;
             require(
-                &w.weight,
-                linear(&d, w, &mut used)? == (d.hidden, d.hidden),
-                "complete noncausal attention projection width mismatch",
+                key,
+                cs == [d.hidden] || cs == [1, d.hidden] || cs == [1, 1, d.hidden],
+                "CLS token must have one row of hidden features",
+            )?;
+            used.insert(key.clone());
+        }
+    }
+    match &d.positions {
+        PositionEmbeddingKind::None => {}
+        PositionEmbeddingKind::Table1D { key, resize_2d } => {
+            let ps = shape(&d, key)?;
+            require(
+                key,
+                ps.len() == 2 && ps[1] == d.hidden,
+                "1D position table must be [rows, hidden]",
+            )?;
+            if !*resize_2d {
+                require(
+                    key,
+                    ps[0] == positions,
+                    "position table must include every patch (and leading/trailing CLS if present)",
+                )?;
+            } else {
+                let side = (ps[0] as f64).sqrt().round() as usize;
+                require(
+                    key,
+                    ps[0] == positions || (side * side == ps[0] && side > 0),
+                    "resizable 2D position table must be a perfect square grid or exact patch count",
+                )?;
+            }
+            used.insert(key.clone());
+        }
+        PositionEmbeddingKind::Separable2D { key } => {
+            let ps = shape(&d, key)?;
+            require(
+                key,
+                (ps.len() == 3 && ps[0] == 2 && ps[1] >= grid && ps[2] == d.hidden)
+                    || (ps.len() == 2
+                        && ps[0] >= 2 * grid
+                        && ps[0].is_multiple_of(2)
+                        && ps[1] == d.hidden),
+                "separable 2D position table must be [2, side, hidden] or [2*side, hidden]",
+            )?;
+            used.insert(key.clone());
+        }
+    }
+    if let Some(pre) = &d.pre_norm {
+        validate_norm(&d, pre, d.hidden, &mut used)?;
+    }
+    if let Some(post) = &d.post_norm {
+        validate_norm(&d, post, d.hidden, &mut used)?;
+    }
+
+    let head_dim = d.hidden / d.heads;
+    match d.rotary {
+        VisionRotary::None => {}
+        VisionRotary::GgmlVision { theta } | VisionRotary::Rope2D { theta, .. } => {
+            require(
+                "rotary",
+                theta.is_finite() && theta > 0. && head_dim.is_multiple_of(4),
+                "2D vision RoPE requires finite positive theta and head_dim divisible by 4",
             )?;
         }
-        require(
-            &layer.up.weight,
-            linear(&d, &layer.up, &mut used)? == (d.feed_forward, d.hidden),
-            "FFN expansion geometry mismatch",
-        )?;
-        require(
-            &layer.down.weight,
-            linear(&d, &layer.down, &mut used)? == (d.hidden, d.feed_forward),
-            "FFN contraction geometry mismatch",
-        )?;
     }
-    let (middle, input) = linear(&d, &d.projector_first, &mut used)?;
-    let (projected, second_input) = linear(&d, &d.projector_second, &mut used)?;
+
+    for layer in &d.layers {
+        validate_norm(&d, &layer.norm1, d.hidden, &mut used)?;
+        validate_norm(&d, &layer.norm2, d.hidden, &mut used)?;
+        match &layer.attention {
+            AttentionWeights::Separate { query, key, value } => {
+                for w in [query, key, value] {
+                    require(
+                        &w.weight,
+                        validate_linear(&d, w, &mut used)? == (d.hidden, d.hidden),
+                        "attention projection width mismatch",
+                    )?;
+                }
+            }
+            AttentionWeights::Fused { qkv } => {
+                require(
+                    &qkv.weight,
+                    validate_linear(&d, qkv, &mut used)? == (3 * d.hidden, d.hidden),
+                    "fused QKV weight must be [3*hidden, hidden]",
+                )?;
+            }
+        }
+        if let Some(qn) = &layer.q_norm {
+            let w = shape(&d, &qn.scale)?[0];
+            require(
+                &qn.scale,
+                w == head_dim || w == d.hidden,
+                "q_norm width must be head_dim or hidden",
+            )?;
+            validate_norm(&d, qn, w, &mut used)?;
+        }
+        if let Some(kn) = &layer.k_norm {
+            let w = shape(&d, &kn.scale)?[0];
+            require(
+                &kn.scale,
+                w == head_dim || w == d.hidden,
+                "k_norm width must be head_dim or hidden",
+            )?;
+            validate_norm(&d, kn, w, &mut used)?;
+        }
+        require(
+            &layer.attention_output.weight,
+            validate_linear(&d, &layer.attention_output, &mut used)? == (d.hidden, d.hidden),
+            "attention output projection width mismatch",
+        )?;
+        for ls in [&layer.ls1, &layer.ls2].into_iter().flatten() {
+            require(
+                ls,
+                shape(&d, ls)? == [d.hidden],
+                "LayerScale width mismatch",
+            )?;
+            used.insert(ls.clone());
+        }
+        match &layer.ffn {
+            FfnWeights::TwoLayer { up, down, .. } => {
+                let (ff_out, ff_in) = validate_linear(&d, up, &mut used)?;
+                let (d_out, d_in) = validate_linear(&d, down, &mut used)?;
+                require(
+                    &up.weight,
+                    ff_in == d.hidden && d_out == d.hidden && ff_out == d_in,
+                    "FFN expansion/contraction geometry mismatch",
+                )?;
+            }
+            FfnWeights::Gated { gate, up, down, .. } => {
+                let (g_out, g_in) = validate_linear(&d, gate, &mut used)?;
+                let (u_out, u_in) = validate_linear(&d, up, &mut used)?;
+                let (d_out, d_in) = validate_linear(&d, down, &mut used)?;
+                require(
+                    &gate.weight,
+                    g_in == d.hidden
+                        && u_in == d.hidden
+                        && d_out == d.hidden
+                        && g_out == u_out
+                        && g_out == d_in,
+                    "gated FFN geometry mismatch",
+                )?;
+            }
+        }
+    }
+
+    let tap_mult = if d.feature_layers.is_empty() {
+        1
+    } else {
+        d.feature_layers.len()
+    };
+    let trunk_out_width = d.hidden * tap_mult;
+
+    let (output_tokens, projected) = match &d.projector {
+        VisionProjector::Mlp {
+            pre_norm,
+            first,
+            second,
+            spatial_merge,
+            merge_before_norm,
+            ..
+        } => {
+            let m = (*spatial_merge).max(1);
+            require(
+                "spatial_merge",
+                grid.is_multiple_of(m),
+                "patch grid must be divisible by spatial_merge",
+            )?;
+            let merged_width = trunk_out_width * m * m;
+            if let Some(pn) = pre_norm {
+                let norm_w = if *merge_before_norm {
+                    merged_width
+                } else {
+                    trunk_out_width
+                };
+                validate_norm(&d, pn, norm_w, &mut used)?;
+            }
+            let (mid, in1) = validate_linear(&d, first, &mut used)?;
+            let (proj, in2) = validate_linear(&d, second, &mut used)?;
+            require(
+                "projector",
+                in1 == merged_width && mid == in2,
+                "two-affine MLP projector width mismatch",
+            )?;
+            (patches / (m * m), proj)
+        }
+        VisionProjector::AvgPool2dLinear {
+            kernel_size,
+            norm,
+            projection,
+            transpose_projection,
+        } => {
+            let k = (*kernel_size).max(1);
+            require(
+                "avg_pool_kernel",
+                grid.is_multiple_of(k),
+                "patch grid must be divisible by AvgPool2d kernel_size",
+            )?;
+            validate_norm(&d, norm, trunk_out_width, &mut used)?;
+            let dims = shape(&d, &projection.weight)?;
+            require(
+                &projection.weight,
+                dims.len() == 2,
+                "AvgPool2d projection weight must be rank-2",
+            )?;
+            used.insert(projection.weight.clone());
+            let (proj, inp) = if *transpose_projection {
+                (dims[1], dims[0])
+            } else {
+                (dims[0], dims[1])
+            };
+            if let Some(bias) = &projection.bias {
+                require(
+                    bias,
+                    shape(&d, bias)? == [proj],
+                    "AvgPool2d projection bias must match resolved output width",
+                )?;
+                used.insert(bias.clone());
+            }
+            require(
+                &projection.weight,
+                inp == trunk_out_width,
+                "AvgPool2d projector input width mismatch",
+            )?;
+            (patches / (k * k), proj)
+        }
+        VisionProjector::SingleLinear {
+            spatial_merge,
+            norm,
+            projection,
+        } => {
+            let m = (*spatial_merge).max(1);
+            require(
+                "spatial_merge",
+                grid.is_multiple_of(m),
+                "patch grid must be divisible by spatial_merge",
+            )?;
+            let merged_width = trunk_out_width * m * m;
+            if let Some(n) = norm {
+                validate_norm(&d, n, merged_width, &mut used)?;
+            }
+            let (proj, inp) = validate_linear(&d, projection, &mut used)?;
+            require(
+                &projection.weight,
+                inp == merged_width,
+                "single-linear projector input width mismatch",
+            )?;
+            (patches / (m * m), proj)
+        }
+        VisionProjector::SwiGlu {
+            spatial_merge,
+            norm,
+            gate_up,
+            down,
+            ..
+        } => {
+            let m = (*spatial_merge).max(1);
+            require(
+                "spatial_merge",
+                grid.is_multiple_of(m),
+                "patch grid must be divisible by spatial_merge",
+            )?;
+            let merged_width = trunk_out_width * m * m;
+            if let Some(n) = norm {
+                validate_norm(&d, n, merged_width, &mut used)?;
+            }
+            let (gu_out, gu_in) = validate_linear(&d, gate_up, &mut used)?;
+            let (proj, d_in) = validate_linear(&d, down, &mut used)?;
+            require(
+                &gate_up.weight,
+                gu_in == merged_width && gu_out == 2 * d_in,
+                "SwiGLU projector geometry mismatch",
+            )?;
+            (patches / (m * m), proj)
+        }
+        VisionProjector::PatchMergerMlp {
+            spatial_merge,
+            norm,
+            merger,
+            first,
+            second,
+            ..
+        } => {
+            let m = (*spatial_merge).max(1);
+            require(
+                "spatial_merge",
+                grid.is_multiple_of(m),
+                "patch grid must be divisible by spatial_merge",
+            )?;
+            validate_norm(&d, norm, trunk_out_width, &mut used)?;
+            let (m_out, m_in) = validate_linear(&d, merger, &mut used)?;
+            let (mid, in1) = validate_linear(&d, first, &mut used)?;
+            let (proj, in2) = validate_linear(&d, second, &mut used)?;
+            require(
+                &merger.weight,
+                m_in == trunk_out_width * m * m && m_out == in1 && mid == in2,
+                "PatchMerger MLP geometry mismatch",
+            )?;
+            (patches / (m * m), proj)
+        }
+        VisionProjector::Resampler(res) => {
+            let ResamplerWeights {
+                query,
+                kv_proj,
+                q_proj,
+                k_proj,
+                v_proj,
+                out_proj,
+                norm_q,
+                norm_kv,
+                post_norm,
+                proj,
+                heads,
+            } = res.as_ref();
+            let q_shape = shape(&d, query)?;
+            require(
+                query,
+                q_shape.len() == 2 && q_shape[0] > 0 && q_shape[1] > 0,
+                "resampler query must be [num_queries, resampler_dim]",
+            )?;
+            used.insert(query.clone());
+            let (num_q, r_dim) = (q_shape[0], q_shape[1]);
+            require(
+                "resampler.heads",
+                *heads > 0 && r_dim.is_multiple_of(*heads),
+                "resampler dim must be divisible by resampler heads",
+            )?;
+            let (kv_out, kv_in) = validate_linear(&d, kv_proj, &mut used)?;
+            require(
+                &kv_proj.weight,
+                kv_in == trunk_out_width && kv_out == r_dim,
+                "resampler kv_proj geometry mismatch",
+            )?;
+            validate_norm(&d, norm_q, r_dim, &mut used)?;
+            validate_norm(&d, norm_kv, r_dim, &mut used)?;
+            for w in [q_proj, k_proj, v_proj, out_proj] {
+                require(
+                    &w.weight,
+                    validate_linear(&d, w, &mut used)? == (r_dim, r_dim),
+                    "resampler attention projection mismatch",
+                )?;
+            }
+            if let Some(pn) = post_norm {
+                validate_norm(&d, pn, r_dim, &mut used)?;
+            }
+            let out_w = if let Some(p) = proj {
+                let (po, pi) = validate_linear(&d, p, &mut used)?;
+                require(&p.weight, pi == r_dim, "resampler output proj mismatch")?;
+                po
+            } else {
+                r_dim
+            };
+            (num_q, out_w)
+        }
+        VisionProjector::ConvDownsampleMlp {
+            conv_weight,
+            conv_bias,
+            stride,
+            pre_norm,
+            first,
+            second,
+            ..
+        } => {
+            let s = (*stride).max(1);
+            require(
+                "conv_stride",
+                grid.is_multiple_of(s),
+                "patch grid must be divisible by conv downsample stride",
+            )?;
+            let cs = shape(&d, conv_weight)?;
+            require(
+                conv_weight,
+                cs.len() == 4 && (cs[1] == trunk_out_width || cs[1] == 1),
+                "conv downsample weight must be [out_c, in_c_or_1, kh, kw]",
+            )?;
+            used.insert(conv_weight.clone());
+            let conv_out = cs[0];
+            if let Some(cb) = conv_bias {
+                require(cb, shape(&d, cb)? == [conv_out], "conv bias width mismatch")?;
+                used.insert(cb.clone());
+            }
+            if let Some(pn) = pre_norm {
+                validate_norm(&d, pn, conv_out, &mut used)?;
+            }
+            let (mid, in1) = validate_linear(&d, first, &mut used)?;
+            let (proj, in2) = validate_linear(&d, second, &mut used)?;
+            require(
+                "projector",
+                in1 == conv_out && mid == in2,
+                "conv downsample MLP width mismatch",
+            )?;
+            (patches / (s * s), proj)
+        }
+    };
+
     require(
-        "projector",
-        input == d.hidden
-            && middle == second_input
-            && d.declared_projection.is_none_or(|n| n == projected),
-        "two-affine projector or declared output width mismatch",
+        "declared_projection",
+        d.declared_projection.is_none_or(|n| n == projected),
+        "projected output width differs from declared projection_dim",
     )?;
     for key in d.tensors.keys() {
+        let allowed_extra = d
+            .allowed_extra_prefixes
+            .iter()
+            .any(|prefix| key.starts_with(prefix));
         require(
             key,
-            used.contains(key),
-            "source tensor is not declared by this complete CLIP/MLP topology",
+            used.contains(key) || allowed_extra,
+            "source tensor is not declared by this complete vision topology",
         )?;
     }
-    let selected = d.feature_tap.unwrap_or(d.layers.len());
-    require(
-        "feature tap",
-        selected <= d.layers.len(),
-        "hidden-state index exceeds actual stored block inventory",
-    )?;
+    let selected = if !d.feature_layers.is_empty() {
+        let max_l = *d.feature_layers.iter().max().unwrap_or(&0);
+        require(
+            "feature_layers",
+            max_l <= d.layers.len(),
+            "feature_layers index exceeds stored block inventory",
+        )?;
+        max_l
+    } else {
+        let s = d.feature_tap.unwrap_or(d.layers.len());
+        require(
+            "feature tap",
+            s <= d.layers.len(),
+            "hidden-state index exceeds actual stored block inventory",
+        )?;
+        s
+    };
+
     Ok(ResolvedClip {
         definition: d,
-        patches,
+        output_tokens,
         selected,
         projected,
     })
@@ -276,47 +848,379 @@ fn affine_module(d: &ClipDefinition, w: &LinearWeights) -> Result<Linear> {
         DataType::Float32,
     )
 }
-fn norm_module(d: &ClipDefinition, w: &NormWeights) -> Result<LayerNorm> {
-    LayerNorm::new(
-        parameter(d, &w.scale)?,
-        Some(parameter(d, &w.bias)?),
-        d.epsilon,
-        DataType::Float32,
-    )
+
+#[derive(Clone)]
+enum NormLayer {
+    Layer(LayerNorm),
+    Rms(RmsNorm),
 }
+impl NormLayer {
+    fn new(d: &ClipDefinition, w: &NormWeights, eps: f32) -> Result<Self> {
+        let scale = parameter(d, &w.scale)?;
+        match w.kind {
+            NormKind::LayerNorm => {
+                let bias = w.bias.as_ref().map(|b| parameter(d, b)).transpose()?;
+                Ok(Self::Layer(LayerNorm::new(
+                    scale,
+                    bias,
+                    eps,
+                    DataType::Float32,
+                )?))
+            }
+            NormKind::RmsNorm => Ok(Self::Rms(RmsNorm::new(scale, eps, DataType::Float32)?)),
+        }
+    }
+    fn forward(&self, op: &mut OpBuilder<'_>, input: Value) -> Result<Value> {
+        match self {
+            Self::Layer(l) => l.forward(op, input),
+            Self::Rms(r) => r.forward(op, input),
+        }
+    }
+}
+
+fn build_2d_rope_tables(
+    grid: usize,
+    head_dim: usize,
+    theta: f32,
+    swap_hw: bool,
+    cls_prefix: bool,
+    cls_suffix: bool,
+) -> (Vec<f32>, Vec<f32>) {
+    let n_patches = grid * grid;
+    let total = n_patches + usize::from(cls_prefix) + usize::from(cls_suffix);
+    let quarter = head_dim / 4;
+    let half = head_dim / 2;
+    let mut cos = vec![1.0f32; total * half];
+    let mut sin = vec![0.0f32; total * half];
+    let inv_freq: Vec<f32> = (0..quarter)
+        .map(|i| 1.0f32 / theta.powf((2 * i) as f32 / (half as f32)))
+        .collect();
+    for p in 0..n_patches {
+        let row = (p / grid) as f32;
+        let col = (p % grid) as f32;
+        let (a, b) = if swap_hw { (col, row) } else { (row, col) };
+        let dst = (p + usize::from(cls_prefix)) * half;
+        for (i, &freq) in inv_freq.iter().enumerate() {
+            let ang_a = a * freq;
+            cos[dst + i] = ang_a.cos();
+            sin[dst + i] = ang_a.sin();
+            let ang_b = b * freq;
+            cos[dst + quarter + i] = ang_b.cos();
+            sin[dst + quarter + i] = ang_b.sin();
+        }
+    }
+    (cos, sin)
+}
+
+#[derive(Clone, Copy)]
+enum RopeMode {
+    /// GGML `GGML_ROPE_TYPE_VISION` (`n_dims = head_dim / 2`): pairs `(i, i + head_dim/2)`.
+    GgmlVision,
+    /// Two independent NeoX halves (`[0..D/2]` and `[D/2..D]`), e.g. Gemma 4V.
+    SplitNeoX,
+    /// Interleaved pairs across full head dim (`(2i, 2i+1)`), e.g. Pixtral / Llama 4.
+    Interleaved,
+}
+
+fn apply_vision_rope(
+    op: &mut OpBuilder<'_>,
+    x: &Value,
+    cos: &Value,
+    sin: &Value,
+    head_dim: i64,
+    mode: RopeMode,
+) -> Result<Value> {
+    // x: [B, H, S, D], cos/sin: [1, 1, S, D/2]
+    let half = head_dim / 2;
+    let quarter = head_dim / 4;
+    match mode {
+        RopeMode::GgmlVision => {
+            // Pairs `(i, i + D/2)` across full head width D, matching GGML_ROPE_TYPE_VISION.
+            let x1 = op.onnx(
+                "Slice",
+                &[
+                    Input::Value(x),
+                    Input::Ints(&[0]),
+                    Input::Ints(&[half]),
+                    Input::Ints(&[3]),
+                ],
+                &[],
+            )?;
+            let x2 = op.onnx(
+                "Slice",
+                &[
+                    Input::Value(x),
+                    Input::Ints(&[half]),
+                    Input::Ints(&[head_dim]),
+                    Input::Ints(&[3]),
+                ],
+                &[],
+            )?;
+            let a = op.mul(&x1, cos)?;
+            let b = op.mul(&x2, sin)?;
+            let r1 = op.sub(&a, &b)?;
+            let c = op.mul(&x2, cos)?;
+            let d = op.mul(&x1, sin)?;
+            let r2 = op.add(&c, &d)?;
+            op.onnx(
+                "Concat",
+                &[Input::Value(&r1), Input::Value(&r2)],
+                &[("axis", Attribute::Int(-1))],
+            )
+        }
+        RopeMode::SplitNeoX => {
+            // Two independent NeoX halves: [0..half] (axis A) and [half..D] (axis B).
+            let x_a = op.onnx(
+                "Slice",
+                &[
+                    Input::Value(x),
+                    Input::Ints(&[0]),
+                    Input::Ints(&[half]),
+                    Input::Ints(&[3]),
+                ],
+                &[],
+            )?;
+            let x_b = op.onnx(
+                "Slice",
+                &[
+                    Input::Value(x),
+                    Input::Ints(&[half]),
+                    Input::Ints(&[head_dim]),
+                    Input::Ints(&[3]),
+                ],
+                &[],
+            )?;
+            let cos_a = op.onnx(
+                "Slice",
+                &[
+                    Input::Value(cos),
+                    Input::Ints(&[0]),
+                    Input::Ints(&[quarter]),
+                    Input::Ints(&[3]),
+                ],
+                &[],
+            )?;
+            let sin_a = op.onnx(
+                "Slice",
+                &[
+                    Input::Value(sin),
+                    Input::Ints(&[0]),
+                    Input::Ints(&[quarter]),
+                    Input::Ints(&[3]),
+                ],
+                &[],
+            )?;
+            let cos_b = op.onnx(
+                "Slice",
+                &[
+                    Input::Value(cos),
+                    Input::Ints(&[quarter]),
+                    Input::Ints(&[half]),
+                    Input::Ints(&[3]),
+                ],
+                &[],
+            )?;
+            let sin_b = op.onnx(
+                "Slice",
+                &[
+                    Input::Value(sin),
+                    Input::Ints(&[quarter]),
+                    Input::Ints(&[half]),
+                    Input::Ints(&[3]),
+                ],
+                &[],
+            )?;
+            let rot_half =
+                |op: &mut OpBuilder<'_>, seg: &Value, c: &Value, s: &Value| -> Result<Value> {
+                    let s1 = op.onnx(
+                        "Slice",
+                        &[
+                            Input::Value(seg),
+                            Input::Ints(&[0]),
+                            Input::Ints(&[quarter]),
+                            Input::Ints(&[3]),
+                        ],
+                        &[],
+                    )?;
+                    let s2 = op.onnx(
+                        "Slice",
+                        &[
+                            Input::Value(seg),
+                            Input::Ints(&[quarter]),
+                            Input::Ints(&[half]),
+                            Input::Ints(&[3]),
+                        ],
+                        &[],
+                    )?;
+                    let a = op.mul(&s1, c)?;
+                    let b = op.mul(&s2, s)?;
+                    let r1 = op.sub(&a, &b)?;
+                    let c2 = op.mul(&s2, c)?;
+                    let d2 = op.mul(&s1, s)?;
+                    let r2 = op.add(&c2, &d2)?;
+                    op.onnx(
+                        "Concat",
+                        &[Input::Value(&r1), Input::Value(&r2)],
+                        &[("axis", Attribute::Int(-1))],
+                    )
+                };
+            let ra = rot_half(op, &x_a, &cos_a, &sin_a)?;
+            let rb = rot_half(op, &x_b, &cos_b, &sin_b)?;
+            op.onnx(
+                "Concat",
+                &[Input::Value(&ra), Input::Value(&rb)],
+                &[("axis", Attribute::Int(-1))],
+            )
+        }
+        RopeMode::Interleaved => {
+            // Interleaved pairs across full D: (x[2i], x[2i+1]).
+            let x_even = op.onnx(
+                "Slice",
+                &[
+                    Input::Value(x),
+                    Input::Ints(&[0]),
+                    Input::Ints(&[head_dim]),
+                    Input::Ints(&[3]),
+                    Input::Ints(&[2]),
+                ],
+                &[],
+            )?;
+            let x_odd = op.onnx(
+                "Slice",
+                &[
+                    Input::Value(x),
+                    Input::Ints(&[1]),
+                    Input::Ints(&[head_dim]),
+                    Input::Ints(&[3]),
+                    Input::Ints(&[2]),
+                ],
+                &[],
+            )?;
+            let ec = op.mul(&x_even, cos)?;
+            let os = op.mul(&x_odd, sin)?;
+            let r_even = op.sub(&ec, &os)?;
+            let es = op.mul(&x_even, sin)?;
+            let oc = op.mul(&x_odd, cos)?;
+            let r_odd = op.add(&es, &oc)?;
+            let r_even_u = op.onnx(
+                "Unsqueeze",
+                &[Input::Value(&r_even), Input::Ints(&[4])],
+                &[],
+            )?;
+            let r_odd_u = op.onnx("Unsqueeze", &[Input::Value(&r_odd), Input::Ints(&[4])], &[])?;
+            let stacked = op.onnx(
+                "Concat",
+                &[Input::Value(&r_even_u), Input::Value(&r_odd_u)],
+                &[("axis", Attribute::Int(4))],
+            )?;
+            op.reshape_to(&stacked, &[0, 0, -1, head_dim])
+        }
+    }
+}
+
+#[derive(Clone)]
+enum AttnProj {
+    Separate {
+        query: Linear,
+        key: Linear,
+        value: Linear,
+    },
+    Fused {
+        qkv: Linear,
+    },
+}
+
 #[derive(Clone)]
 struct ClipAttention {
-    query: Linear,
-    key: Linear,
-    value: Linear,
+    proj: AttnProj,
+    q_norm: Option<(NormLayer, bool)>,
+    k_norm: Option<(NormLayer, bool)>,
     output: Linear,
     heads: i64,
     width: i64,
     hidden: i64,
+    kq_scale: f32,
 }
-impl Module for ClipAttention {
-    type Inputs = Value;
-    type Outputs = Value;
-    fn forward(&self, op: &mut OpBuilder<'_>, input: Value) -> Result<Value> {
+impl ClipAttention {
+    fn forward(
+        &self,
+        op: &mut OpBuilder<'_>,
+        input: Value,
+        rope: Option<(&Value, &Value, RopeMode)>,
+    ) -> Result<Value> {
         op.type_info(&input)?;
-        let q = self.query.forward(op, input.clone())?;
-        let k = self.key.forward(op, input.clone())?;
-        let v = self.value.forward(op, input)?;
-        let q = op.reshape_to(&q, &[0, -1, self.heads, self.width])?;
-        let q = op.transpose(&q, &[0, 2, 1, 3])?;
-        let k = op.reshape_to(&k, &[0, -1, self.heads, self.width])?;
-        let k = op.transpose(&k, &[0, 2, 3, 1])?;
+        let (mut q, mut k, v) = match &self.proj {
+            AttnProj::Separate { query, key, value } => (
+                query.forward(op, input.clone())?,
+                key.forward(op, input.clone())?,
+                value.forward(op, input)?,
+            ),
+            AttnProj::Fused { qkv } => {
+                let packed = qkv.forward(op, input)?;
+                let q = op.onnx(
+                    "Slice",
+                    &[
+                        Input::Value(&packed),
+                        Input::Ints(&[0]),
+                        Input::Ints(&[self.hidden]),
+                        Input::Ints(&[2]),
+                    ],
+                    &[],
+                )?;
+                let k = op.onnx(
+                    "Slice",
+                    &[
+                        Input::Value(&packed),
+                        Input::Ints(&[self.hidden]),
+                        Input::Ints(&[2 * self.hidden]),
+                        Input::Ints(&[2]),
+                    ],
+                    &[],
+                )?;
+                let v = op.onnx(
+                    "Slice",
+                    &[
+                        Input::Value(&packed),
+                        Input::Ints(&[2 * self.hidden]),
+                        Input::Ints(&[3 * self.hidden]),
+                        Input::Ints(&[2]),
+                    ],
+                    &[],
+                )?;
+                (q, k, v)
+            }
+        };
+        if let Some((qn, true)) = &self.q_norm {
+            q = qn.forward(op, q)?;
+        }
+        if let Some((kn, true)) = &self.k_norm {
+            k = kn.forward(op, k)?;
+        }
+        let mut q = op.reshape_to(&q, &[0, -1, self.heads, self.width])?;
+        let mut k = op.reshape_to(&k, &[0, -1, self.heads, self.width])?;
+        if let Some((qn, false)) = &self.q_norm {
+            q = qn.forward(op, q)?;
+        }
+        if let Some((kn, false)) = &self.k_norm {
+            k = kn.forward(op, k)?;
+        }
+        let mut q = op.transpose(&q, &[0, 2, 1, 3])?;
+        let mut k = op.transpose(&k, &[0, 2, 1, 3])?;
+        if let Some((cos, sin, neox)) = rope {
+            q = apply_vision_rope(op, &q, cos, sin, self.width, neox)?;
+            k = apply_vision_rope(op, &k, cos, sin, self.width, neox)?;
+        }
+        let k_t = op.transpose(&k, &[0, 1, 3, 2])?;
         let v = op.reshape_to(&v, &[0, -1, self.heads, self.width])?;
         let v = op.transpose(&v, &[0, 2, 1, 3])?;
-        let scores = op.matmul(&q, &k)?;
-        let scores = op.onnx(
-            "Mul",
-            &[
-                Input::Value(&scores),
-                Input::F32(1. / (self.width as f32).sqrt()),
-            ],
-            &[],
-        )?;
+        let mut scores = op.matmul(&q, &k_t)?;
+        if (self.kq_scale - 1.0).abs() > 1e-7 {
+            scores = op.onnx(
+                "Mul",
+                &[Input::Value(&scores), Input::F32(self.kq_scale)],
+                &[],
+            )?;
+        }
         let probabilities = op.onnx(
             "Softmax",
             &[Input::Value(&scores)],
@@ -328,51 +1232,132 @@ impl Module for ClipAttention {
         self.output.forward(op, context)
     }
 }
+
+#[derive(Clone)]
+enum BlockFfn {
+    TwoLayer(Mlp),
+    Gated {
+        gate: Linear,
+        up: Linear,
+        down: Linear,
+        activation: Activation,
+    },
+}
+impl BlockFfn {
+    fn forward(&self, op: &mut OpBuilder<'_>, input: Value) -> Result<Value> {
+        match self {
+            Self::TwoLayer(mlp) => mlp.forward(op, input),
+            Self::Gated {
+                gate,
+                up,
+                down,
+                activation,
+            } => {
+                let g = gate.forward(op, input.clone())?;
+                let g = activation.forward(op, g)?;
+                let u = up.forward(op, input)?;
+                let h = op.mul(&g, &u)?;
+                down.forward(op, h)
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 struct ClipBlock {
-    norm1: LayerNorm,
+    norm1: NormLayer,
     attention: ClipAttention,
-    norm2: LayerNorm,
-    mlp: Mlp,
+    ls1: Option<Parameter>,
+    norm2: NormLayer,
+    ffn: BlockFfn,
+    ls2: Option<Parameter>,
 }
-impl Module for ClipBlock {
-    type Inputs = Value;
-    type Outputs = Value;
-    fn forward(&self, op: &mut OpBuilder<'_>, input: Value) -> Result<Value> {
+impl ClipBlock {
+    fn forward(
+        &self,
+        op: &mut OpBuilder<'_>,
+        input: Value,
+        rope: Option<(&Value, &Value, RopeMode)>,
+    ) -> Result<Value> {
         op.type_info(&input)?;
         let normalized = self.norm1.forward(op, input.clone())?;
-        let attended = self.attention.forward(op, normalized)?;
+        let mut attended = self.attention.forward(op, normalized, rope)?;
+        if let Some(ls1) = &self.ls1 {
+            let s = nn::read_parameter(op, ls1, DataType::Float32)?;
+            attended = op.mul(&attended, &s)?;
+        }
         let residual = op.add(&input, &attended)?;
         let normalized = self.norm2.forward(op, residual.clone())?;
-        let projected = self.mlp.forward(op, normalized)?;
+        let mut projected = self.ffn.forward(op, normalized)?;
+        if let Some(ls2) = &self.ls2 {
+            let s = nn::read_parameter(op, ls2, DataType::Float32)?;
+            projected = op.mul(&projected, &s)?;
+        }
         op.add(&residual, &projected)
     }
 }
+
 /// Semantic observations are returned edges, not recoverable SSA spellings.
 pub struct ClipFeatures {
     pub encoder_input: Value,
     pub encoder_features: Value,
     pub patch_features: Value,
 }
+
+#[derive(Clone)]
+enum ClsModule {
+    None,
+    Prefix(Parameter),
+    Suffix(Parameter),
+}
+
+#[derive(Clone)]
+enum PosModule {
+    None,
+    Table1D { param: Parameter, resize_2d: bool },
+    Separable2D { param: Parameter },
+}
+
 /// Reusable graph-independent encoder. All source names were resolved to
 /// Parameters during construction; forward wires only actual Value handles.
 #[derive(Clone)]
 pub struct ClipEncoder {
     patch_weight: Parameter,
+    patch_weight_temporal: Option<Parameter>,
     patch_bias: Option<Parameter>,
-    class_token: Parameter,
-    positions: Parameter,
-    pre_norm: LayerNorm,
+    input_scale_bias: Option<(f32, f32)>,
+    class_token: ClsModule,
+    positions: PosModule,
+    rotary: VisionRotary,
+    pre_norm: Option<NormLayer>,
+    post_norm: Option<NormLayer>,
     blocks: Vec<ClipBlock>,
+    feature_layers: Vec<usize>,
     patch_size: i64,
+    grid: usize,
     hidden: i64,
+    head_dim: usize,
 }
+
 impl Module for ClipEncoder {
     type Inputs = Value;
     type Outputs = ClipFeatures;
-    fn forward(&self, op: &mut OpBuilder<'_>, input: Value) -> Result<ClipFeatures> {
+    fn forward(&self, op: &mut OpBuilder<'_>, mut input: Value) -> Result<ClipFeatures> {
         op.type_info(&input)?;
-        let weight = nn::read_parameter(op, &self.patch_weight, DataType::Float32)?;
+        if let Some((scale, bias)) = self.input_scale_bias {
+            input = op.onnx("Mul", &[Input::Value(&input), Input::F32(scale)], &[])?;
+            if bias != 0.0 {
+                input = op.onnx("Add", &[Input::Value(&input), Input::F32(bias)], &[])?;
+            }
+        }
+        let mut weight = nn::read_parameter(op, &self.patch_weight, DataType::Float32)?;
+        if let Some(t1) = &self.patch_weight_temporal {
+            let w1 = nn::read_parameter(op, t1, DataType::Float32)?;
+            weight = op.add(&weight, &w1)?;
+        }
+        if self.patch_weight.binding().logical_shape.len() == 2 {
+            weight = op.reshape_to(&weight, &[self.hidden, 3, self.patch_size, self.patch_size])?;
+        }
         let bias = self
             .patch_bias
             .as_ref()
@@ -392,54 +1377,265 @@ impl Module for ClipEncoder {
         )?;
         let patches = op.reshape_to(&patches, &[0, self.hidden, -1])?;
         let patches = op.transpose(&patches, &[0, 2, 1])?;
-        let cls = nn::read_parameter(op, &self.class_token, DataType::Float32)?;
-        let cls = op.onnx(
-            "Unsqueeze",
-            &[Input::Value(&cls), Input::Ints(&[0, 1])],
-            &[],
-        )?;
-        let patch_shape = op.shape(&patches)?;
-        let batch = op.onnx(
-            "Slice",
-            &[
-                Input::Value(&patch_shape),
-                Input::Ints(&[0]),
-                Input::Ints(&[1]),
-            ],
-            &[],
-        )?;
-        let cls_shape = op.onnx(
-            "Concat",
-            &[Input::Value(&batch), Input::Ints(&[1, self.hidden])],
-            &[("axis", Attribute::Int(0))],
-        )?;
-        let cls = op.onnx(
-            "Expand",
-            &[Input::Value(&cls), Input::Value(&cls_shape)],
-            &[],
-        )?;
-        let combined = op.onnx(
-            "Concat",
-            &[Input::Value(&cls), Input::Value(&patches)],
-            &[("axis", Attribute::Int(1))],
-        )?;
-        let positions = nn::read_parameter(op, &self.positions, DataType::Float32)?;
-        let positioned = op.add(&combined, &positions)?;
-        let encoder_input = self.pre_norm.forward(op, positioned)?;
+
+        let combined = match &self.class_token {
+            ClsModule::None => patches,
+            ClsModule::Prefix(cls_param) | ClsModule::Suffix(cls_param) => {
+                let cls = nn::read_parameter(op, cls_param, DataType::Float32)?;
+                let cls = op.reshape_to(&cls, &[1, 1, self.hidden])?;
+                let patch_shape = op.shape(&patches)?;
+                let batch = op.onnx(
+                    "Slice",
+                    &[
+                        Input::Value(&patch_shape),
+                        Input::Ints(&[0]),
+                        Input::Ints(&[1]),
+                    ],
+                    &[],
+                )?;
+                let cls_shape = op.onnx(
+                    "Concat",
+                    &[Input::Value(&batch), Input::Ints(&[1, self.hidden])],
+                    &[("axis", Attribute::Int(0))],
+                )?;
+                let cls = op.onnx(
+                    "Expand",
+                    &[Input::Value(&cls), Input::Value(&cls_shape)],
+                    &[],
+                )?;
+                if matches!(self.class_token, ClsModule::Prefix(_)) {
+                    op.onnx(
+                        "Concat",
+                        &[Input::Value(&cls), Input::Value(&patches)],
+                        &[("axis", Attribute::Int(1))],
+                    )?
+                } else {
+                    op.onnx(
+                        "Concat",
+                        &[Input::Value(&patches), Input::Value(&cls)],
+                        &[("axis", Attribute::Int(1))],
+                    )?
+                }
+            }
+        };
+
+        let n_patches = self.grid * self.grid;
+        let has_cls = !matches!(self.class_token, ClsModule::None);
+        let positioned = match &self.positions {
+            PosModule::None => combined,
+            PosModule::Table1D { param, resize_2d } => {
+                let pos = nn::read_parameter(op, param, DataType::Float32)?;
+                let pos_rows = param.binding().logical_shape[0];
+                let expected = n_patches + usize::from(has_cls);
+                let pos = if *resize_2d && pos_rows != expected {
+                    // Bilinear resize square 2D position table `[S*S, C]` -> `[grid*grid, C]`.
+                    let side = (pos_rows as f64).sqrt().round() as i64;
+                    let p4 = op.reshape_to(&pos, &[1, side, side, self.hidden])?;
+                    let p4 = op.transpose(&p4, &[0, 3, 1, 2])?;
+                    let target = [1i64, self.hidden, self.grid as i64, self.grid as i64];
+                    let resized = op.onnx(
+                        "Resize",
+                        &[
+                            Input::Value(&p4),
+                            Input::Missing,
+                            Input::Missing,
+                            Input::Ints(&target),
+                        ],
+                        &[
+                            ("mode", Attribute::String("linear".into())),
+                            (
+                                "coordinate_transformation_mode",
+                                Attribute::String("align_corners".into()),
+                            ),
+                        ],
+                    )?;
+                    let resized = op.transpose(&resized, &[0, 2, 3, 1])?;
+                    op.reshape_to(&resized, &[n_patches as i64, self.hidden])?
+                } else {
+                    pos
+                };
+                op.add(&combined, &pos)?
+            }
+            PosModule::Separable2D { param } => {
+                let tbl = nn::read_parameter(op, param, DataType::Float32)?;
+                let pshape = param.binding().logical_shape.as_slice();
+                let side = if pshape.len() == 3 {
+                    pshape[1] as i64
+                } else {
+                    (pshape[0] / 2) as i64
+                };
+                let tbl3 = op.reshape_to(&tbl, &[2, side, self.hidden])?;
+                let tbl_x = op.onnx(
+                    "Gather",
+                    &[Input::Value(&tbl3), Input::I64(0)],
+                    &[("axis", Attribute::Int(0))],
+                )?;
+                let tbl_y = op.onnx(
+                    "Gather",
+                    &[Input::Value(&tbl3), Input::I64(1)],
+                    &[("axis", Attribute::Int(0))],
+                )?;
+                let needed = n_patches
+                    .checked_mul(16)
+                    .ok_or_else(|| bad("positions", "separable 2D position table overflow"))?;
+                op.check_inline_budget(needed)?;
+                let mut px = Vec::with_capacity(n_patches);
+                let mut py = Vec::with_capacity(n_patches);
+                for r in 0..self.grid {
+                    for c in 0..self.grid {
+                        px.push(c as i64);
+                        py.push(r as i64);
+                    }
+                }
+                let idx_x = op.constant(&TensorData::from_raw(
+                    DataType::Int64,
+                    vec![n_patches],
+                    px.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                ))?;
+                let idx_y = op.constant(&TensorData::from_raw(
+                    DataType::Int64,
+                    vec![n_patches],
+                    py.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                ))?;
+                let ex = op.onnx(
+                    "Gather",
+                    &[Input::Value(&tbl_x), Input::Value(&idx_x)],
+                    &[("axis", Attribute::Int(0))],
+                )?;
+                let ey = op.onnx(
+                    "Gather",
+                    &[Input::Value(&tbl_y), Input::Value(&idx_y)],
+                    &[("axis", Attribute::Int(0))],
+                )?;
+                let pos = op.add(&ex, &ey)?;
+                op.add(&combined, &pos)?
+            }
+        };
+
+        let encoder_input = match &self.pre_norm {
+            Some(norm) => norm.forward(op, positioned)?,
+            None => positioned,
+        };
+
+        let rope_tensors = match self.rotary {
+            VisionRotary::None => None,
+            VisionRotary::GgmlVision { theta } => {
+                let cls_prefix = matches!(self.class_token, ClsModule::Prefix(_));
+                let cls_suffix = matches!(self.class_token, ClsModule::Suffix(_));
+                let total = n_patches + usize::from(cls_prefix) + usize::from(cls_suffix);
+                let half = self.head_dim / 2;
+                let needed = total
+                    .checked_mul(half)
+                    .and_then(|n| n.checked_mul(8))
+                    .ok_or_else(|| bad("rotary", "2D RoPE constant size overflow"))?;
+                op.check_inline_budget(needed)?;
+                let (cos_v, sin_v) = build_2d_rope_tables(
+                    self.grid,
+                    self.head_dim,
+                    theta,
+                    false,
+                    cls_prefix,
+                    cls_suffix,
+                );
+                let cos = op.constant(&TensorData::from_raw(
+                    DataType::Float32,
+                    vec![1, 1, total, half],
+                    cos_v.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                ))?;
+                let sin = op.constant(&TensorData::from_raw(
+                    DataType::Float32,
+                    vec![1, 1, total, half],
+                    sin_v.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                ))?;
+                Some((cos, sin, RopeMode::GgmlVision))
+            }
+            VisionRotary::Rope2D {
+                theta,
+                neox,
+                swap_hw,
+            } => {
+                let cls_prefix = matches!(self.class_token, ClsModule::Prefix(_));
+                let cls_suffix = matches!(self.class_token, ClsModule::Suffix(_));
+                let total = n_patches + usize::from(cls_prefix) + usize::from(cls_suffix);
+                let half = self.head_dim / 2;
+                let needed = total
+                    .checked_mul(half)
+                    .and_then(|n| n.checked_mul(8))
+                    .ok_or_else(|| bad("rotary", "2D RoPE constant size overflow"))?;
+                op.check_inline_budget(needed)?;
+                let (cos_v, sin_v) = build_2d_rope_tables(
+                    self.grid,
+                    self.head_dim,
+                    theta,
+                    swap_hw,
+                    cls_prefix,
+                    cls_suffix,
+                );
+                let cos = op.constant(&TensorData::from_raw(
+                    DataType::Float32,
+                    vec![1, 1, total, half],
+                    cos_v.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                ))?;
+                let sin = op.constant(&TensorData::from_raw(
+                    DataType::Float32,
+                    vec![1, 1, total, half],
+                    sin_v.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                ))?;
+                Some((
+                    cos,
+                    sin,
+                    if neox {
+                        RopeMode::SplitNeoX
+                    } else {
+                        RopeMode::Interleaved
+                    },
+                ))
+            }
+        };
+
         let mut hidden = encoder_input.clone();
-        for block in &self.blocks {
-            hidden = block.forward(op, hidden)?;
+        let mut tapped = Vec::new();
+        for (idx, block) in self.blocks.iter().enumerate() {
+            if self.feature_layers.contains(&idx) {
+                tapped.push(hidden.clone());
+            }
+            let rope_ref = rope_tensors.as_ref().map(|(c, s, n)| (c, s, *n));
+            hidden = block.forward(op, hidden, rope_ref)?;
         }
-        let patch_features = op.onnx(
-            "Slice",
-            &[
-                Input::Value(&hidden),
-                Input::Ints(&[1]),
-                Input::Ints(&[i64::MAX]),
-                Input::Ints(&[1]),
-            ],
-            &[],
-        )?;
+        if self.feature_layers.contains(&self.blocks.len()) {
+            tapped.push(hidden.clone());
+        }
+        if !tapped.is_empty() {
+            let refs: Vec<Input<'_>> = tapped.iter().map(Input::Value).collect();
+            hidden = op.onnx("Concat", &refs, &[("axis", Attribute::Int(-1))])?;
+        }
+        if let Some(post) = &self.post_norm {
+            hidden = post.forward(op, hidden)?;
+        }
+
+        let patch_features = match &self.class_token {
+            ClsModule::None => hidden.clone(),
+            ClsModule::Prefix(_) => op.onnx(
+                "Slice",
+                &[
+                    Input::Value(&hidden),
+                    Input::Ints(&[1]),
+                    Input::Ints(&[i64::MAX]),
+                    Input::Ints(&[1]),
+                ],
+                &[],
+            )?,
+            ClsModule::Suffix(_) => op.onnx(
+                "Slice",
+                &[
+                    Input::Value(&hidden),
+                    Input::Ints(&[0]),
+                    Input::Ints(&[n_patches as i64]),
+                    Input::Ints(&[1]),
+                ],
+                &[],
+            )?,
+        };
         Ok(ClipFeatures {
             encoder_input,
             encoder_features: hidden,
@@ -447,71 +1643,752 @@ impl Module for ClipEncoder {
         })
     }
 }
-/// Encoder plus actual two-affine projector. Neither owns public task ports.
+
+fn spatial_merge_2d(
+    op: &mut OpBuilder<'_>,
+    x: Value,
+    grid: usize,
+    merge: usize,
+    channels: usize,
+) -> Result<Value> {
+    if merge <= 1 {
+        return Ok(x);
+    }
+    let gh = (grid / merge) as i64;
+    let m = merge as i64;
+    let c = channels as i64;
+    let reshaped = op.reshape_to(&x, &[0, gh, m, gh, m, c])?;
+    let permuted = op.transpose(&reshaped, &[0, 1, 3, 2, 4, 5])?;
+    op.reshape_to(&permuted, &[0, gh * gh, m * m * c])
+}
+
+fn spatial_unfold_nchw_2d(
+    op: &mut OpBuilder<'_>,
+    x: Value,
+    grid: usize,
+    merge: usize,
+    channels: usize,
+) -> Result<Value> {
+    if merge <= 1 {
+        return Ok(x);
+    }
+    // Channel-major NCHW unfold matching Pixtral/Mistral3 `F.unfold`:
+    // `[B, gh, m, gw, m, C]` -> `[B, gh, gw, C, m, m]` -> `[B, gh*gw, C*m*m]`.
+    let gh = (grid / merge) as i64;
+    let m = merge as i64;
+    let c = channels as i64;
+    let reshaped = op.reshape_to(&x, &[0, gh, m, gh, m, c])?;
+    let permuted = op.transpose(&reshaped, &[0, 1, 3, 5, 2, 4])?;
+    op.reshape_to(&permuted, &[0, gh * gh, c * m * m])
+}
+
+fn build_2d_sin_cos_pos_embd(grid: usize, dim: usize) -> Vec<f32> {
+    let n = grid * grid;
+    let mut out = vec![0.0f32; n * dim];
+    let half = dim / 2;
+    let quarter = half / 2;
+    if quarter == 0 {
+        return out;
+    }
+    let omega: Vec<f32> = (0..quarter)
+        .map(|i| 1.0f32 / 10_000.0f32.powf((i as f32) / (quarter as f32)))
+        .collect();
+    for p in 0..n {
+        let r = (p / grid) as f32;
+        let c = (p % grid) as f32;
+        let base = p * dim;
+        for (i, &w) in omega.iter().enumerate() {
+            let ar = r * w;
+            out[base + i] = ar.sin();
+            out[base + quarter + i] = ar.cos();
+            let ac = c * w;
+            out[base + half + i] = ac.sin();
+            out[base + half + quarter + i] = ac.cos();
+        }
+    }
+    out
+}
+
+#[derive(Clone)]
+enum AvgPoolProj {
+    Standard(Linear),
+    Transposed {
+        weight: Parameter,
+        bias: Option<Parameter>,
+    },
+}
+
+#[derive(Clone)]
+enum ProjectorModule {
+    Mlp {
+        pre_norm: Option<NormLayer>,
+        mlp: Mlp,
+        spatial_merge: usize,
+        merge_before_norm: bool,
+        grid: usize,
+        in_channels: usize,
+    },
+    AvgPool2dLinear {
+        kernel_size: usize,
+        grid: usize,
+        in_channels: usize,
+        norm: NormLayer,
+        projection: AvgPoolProj,
+    },
+    SingleLinear {
+        spatial_merge: usize,
+        grid: usize,
+        in_channels: usize,
+        norm: Option<NormLayer>,
+        projection: Linear,
+    },
+    SwiGlu {
+        spatial_merge: usize,
+        grid: usize,
+        in_channels: usize,
+        norm: Option<NormLayer>,
+        gate_up: Linear,
+        down: Linear,
+        half_width: i64,
+        swapped: bool,
+    },
+    PatchMergerMlp {
+        spatial_merge: usize,
+        grid: usize,
+        in_channels: usize,
+        norm: NormLayer,
+        merger: Linear,
+        mlp: Mlp,
+    },
+    Resampler {
+        query: Parameter,
+        kv_proj: Linear,
+        q_proj: Linear,
+        k_proj: Linear,
+        v_proj: Linear,
+        out_proj: Linear,
+        norm_q: NormLayer,
+        norm_kv: NormLayer,
+        post_norm: Option<NormLayer>,
+        proj: Option<Linear>,
+        grid: usize,
+        heads: i64,
+        head_dim: i64,
+        r_dim: i64,
+    },
+    ConvDownsampleMlp {
+        conv_weight: Parameter,
+        conv_bias: Option<Parameter>,
+        stride: usize,
+        grid: usize,
+        in_channels: usize,
+        pre_norm: Option<NormLayer>,
+        mlp: Mlp,
+    },
+}
+
+impl ProjectorModule {
+    fn forward(&self, op: &mut OpBuilder<'_>, mut x: Value) -> Result<Value> {
+        match self {
+            Self::Mlp {
+                pre_norm,
+                mlp,
+                spatial_merge,
+                merge_before_norm,
+                grid,
+                in_channels,
+            } => {
+                if *merge_before_norm {
+                    x = spatial_merge_2d(op, x, *grid, *spatial_merge, *in_channels)?;
+                }
+                if let Some(norm) = pre_norm {
+                    x = norm.forward(op, x)?;
+                }
+                if !*merge_before_norm {
+                    x = spatial_merge_2d(op, x, *grid, *spatial_merge, *in_channels)?;
+                }
+                mlp.forward(op, x)
+            }
+            Self::AvgPool2dLinear {
+                kernel_size,
+                grid,
+                in_channels,
+                norm,
+                projection,
+            } => {
+                let g = *grid as i64;
+                let k = *kernel_size as i64;
+                let c = *in_channels as i64;
+                let nhwc_in = op.reshape_to(&x, &[0, g, g, c])?;
+                let nchw = op.transpose(&nhwc_in, &[0, 3, 1, 2])?;
+                let pooled = if *kernel_size > 1 {
+                    op.onnx(
+                        "AveragePool",
+                        &[Input::Value(&nchw)],
+                        &[
+                            ("kernel_shape", Attribute::Ints(vec![k, k])),
+                            ("strides", Attribute::Ints(vec![k, k])),
+                        ],
+                    )?
+                } else {
+                    nchw
+                };
+                let nhwc = op.transpose(&pooled, &[0, 2, 3, 1])?;
+                let flat = op.reshape_to(&nhwc, &[0, (g / k) * (g / k), c])?;
+                let normed = norm.forward(op, flat)?;
+                match projection {
+                    AvgPoolProj::Standard(linear) => linear.forward(op, normed),
+                    AvgPoolProj::Transposed { weight, bias } => {
+                        let w = nn::read_parameter(op, weight, DataType::Float32)?;
+                        let mut out = op.matmul(&normed, &w)?;
+                        if let Some(bp) = bias {
+                            let b = nn::read_parameter(op, bp, DataType::Float32)?;
+                            out = op.add(&out, &b)?;
+                        }
+                        Ok(out)
+                    }
+                }
+            }
+            Self::SingleLinear {
+                spatial_merge,
+                grid,
+                in_channels,
+                norm,
+                projection,
+            } => {
+                x = spatial_merge_2d(op, x, *grid, *spatial_merge, *in_channels)?;
+                if let Some(n) = norm {
+                    x = n.forward(op, x)?;
+                }
+                projection.forward(op, x)
+            }
+            Self::SwiGlu {
+                spatial_merge,
+                grid,
+                in_channels,
+                norm,
+                gate_up,
+                down,
+                half_width,
+                swapped,
+            } => {
+                x = spatial_merge_2d(op, x, *grid, *spatial_merge, *in_channels)?;
+                if let Some(n) = norm {
+                    x = n.forward(op, x)?;
+                }
+                let gu = gate_up.forward(op, x)?;
+                let a = op.onnx(
+                    "Slice",
+                    &[
+                        Input::Value(&gu),
+                        Input::Ints(&[0]),
+                        Input::Ints(&[*half_width]),
+                        Input::Ints(&[2]),
+                    ],
+                    &[],
+                )?;
+                let b = op.onnx(
+                    "Slice",
+                    &[
+                        Input::Value(&gu),
+                        Input::Ints(&[*half_width]),
+                        Input::Ints(&[2 * *half_width]),
+                        Input::Ints(&[2]),
+                    ],
+                    &[],
+                )?;
+                let gated = if *swapped {
+                    let g = Activation::Silu.forward(op, b)?;
+                    op.mul(&g, &a)?
+                } else {
+                    let g = Activation::Silu.forward(op, a)?;
+                    op.mul(&g, &b)?
+                };
+                down.forward(op, gated)
+            }
+            Self::PatchMergerMlp {
+                spatial_merge,
+                grid,
+                in_channels,
+                norm,
+                merger,
+                mlp,
+            } => {
+                x = norm.forward(op, x)?;
+                x = spatial_unfold_nchw_2d(op, x, *grid, *spatial_merge, *in_channels)?;
+                x = merger.forward(op, x)?;
+                mlp.forward(op, x)
+            }
+            Self::Resampler {
+                query,
+                kv_proj,
+                q_proj,
+                k_proj,
+                v_proj,
+                out_proj,
+                norm_q,
+                norm_kv,
+                post_norm,
+                proj,
+                grid,
+                heads,
+                head_dim,
+                r_dim,
+            } => {
+                let kv = kv_proj.forward(op, x)?;
+                let kv = norm_kv.forward(op, kv)?;
+                let q_raw = nn::read_parameter(op, query, DataType::Float32)?;
+                let q_raw =
+                    op.onnx("Unsqueeze", &[Input::Value(&q_raw), Input::Ints(&[0])], &[])?;
+                let kv_shape = op.shape(&kv)?;
+                let batch = op.onnx(
+                    "Slice",
+                    &[
+                        Input::Value(&kv_shape),
+                        Input::Ints(&[0]),
+                        Input::Ints(&[1]),
+                    ],
+                    &[],
+                )?;
+                let num_q = query.binding().logical_shape[0] as i64;
+                let q_shape = op.onnx(
+                    "Concat",
+                    &[Input::Value(&batch), Input::Ints(&[num_q, *r_dim])],
+                    &[("axis", Attribute::Int(0))],
+                )?;
+                let q_exp = op.onnx(
+                    "Expand",
+                    &[Input::Value(&q_raw), Input::Value(&q_shape)],
+                    &[],
+                )?;
+                let q_n = norm_q.forward(op, q_exp)?;
+                // MiniCPM Resampler adds 2D sinusoidal spatial embeddings to K input only (not V).
+                let r_dim_u = *r_dim as usize;
+                let n_patches = (*grid) * (*grid);
+                let pos_bytes = n_patches
+                    .checked_mul(r_dim_u)
+                    .and_then(|n| n.checked_mul(4))
+                    .ok_or_else(|| bad("resampler", "2D sinusoidal table overflow"))?;
+                op.check_inline_budget(pos_bytes)?;
+                let pos_vals = build_2d_sin_cos_pos_embd(*grid, r_dim_u);
+                let pos_2d = op.constant(&TensorData::from_raw(
+                    DataType::Float32,
+                    vec![1, n_patches, r_dim_u],
+                    pos_vals.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                ))?;
+                let k_in = op.add(&kv, &pos_2d)?;
+                let q = q_proj.forward(op, q_n)?;
+                let k = k_proj.forward(op, k_in)?;
+                let v = v_proj.forward(op, kv)?;
+                let q = op.reshape_to(&q, &[0, -1, *heads, *head_dim])?;
+                let q = op.transpose(&q, &[0, 2, 1, 3])?;
+                let k = op.reshape_to(&k, &[0, -1, *heads, *head_dim])?;
+                let k = op.transpose(&k, &[0, 2, 3, 1])?;
+                let v = op.reshape_to(&v, &[0, -1, *heads, *head_dim])?;
+                let v = op.transpose(&v, &[0, 2, 1, 3])?;
+                let qk = op.matmul(&q, &k)?;
+                let scores = op.onnx(
+                    "Mul",
+                    &[
+                        Input::Value(&qk),
+                        Input::F32(1.0 / (*head_dim as f32).sqrt()),
+                    ],
+                    &[],
+                )?;
+                let probs = op.onnx(
+                    "Softmax",
+                    &[Input::Value(&scores)],
+                    &[("axis", Attribute::Int(-1))],
+                )?;
+                let pv = op.matmul(&probs, &v)?;
+                let pv_t = op.transpose(&pv, &[0, 2, 1, 3])?;
+                let ctx = op.reshape_to(&pv_t, &[0, 0, *r_dim])?;
+                let mut out = out_proj.forward(op, ctx)?;
+                if let Some(pn) = post_norm {
+                    out = pn.forward(op, out)?;
+                }
+                if let Some(p) = proj {
+                    out = p.forward(op, out)?;
+                }
+                Ok(out)
+            }
+            Self::ConvDownsampleMlp {
+                conv_weight,
+                conv_bias,
+                stride,
+                grid,
+                in_channels,
+                pre_norm,
+                mlp,
+            } => {
+                let g = *grid as i64;
+                let s = *stride as i64;
+                let c = *in_channels as i64;
+                let nhwc_in = op.reshape_to(&x, &[0, g, g, c])?;
+                let nchw = op.transpose(&nhwc_in, &[0, 3, 1, 2])?;
+                let cw = nn::read_parameter(op, conv_weight, DataType::Float32)?;
+                let cb = conv_bias
+                    .as_ref()
+                    .map(|b| nn::read_parameter(op, b, DataType::Float32))
+                    .transpose()?;
+                let cs = conv_weight.binding().logical_shape.as_slice();
+                let kh = cs[2] as i64;
+                let kw = cs[3] as i64;
+                let pad_h = (kh - 1) / 2;
+                let pad_w = (kw - 1) / 2;
+                let group = if cs[1] == 1 && *in_channels > 1 { c } else { 1 };
+                let conv = op.onnx(
+                    "Conv",
+                    &[
+                        Input::Value(&nchw),
+                        Input::Value(&cw),
+                        cb.as_ref().map_or(Input::Missing, Input::Value),
+                    ],
+                    &[
+                        ("strides", Attribute::Ints(vec![s, s])),
+                        ("pads", Attribute::Ints(vec![pad_h, pad_w, pad_h, pad_w])),
+                        ("group", Attribute::Int(group)),
+                    ],
+                )?;
+                let conv_out = cs[0] as i64;
+                let nhwc = op.transpose(&conv, &[0, 2, 3, 1])?;
+                let mut flat = op.reshape_to(&nhwc, &[0, -1, conv_out])?;
+                if let Some(pn) = pre_norm {
+                    flat = pn.forward(op, flat)?;
+                }
+                mlp.forward(op, flat)
+            }
+        }
+    }
+}
+
+/// Encoder plus multimodal projector. Neither owns public task ports.
 #[derive(Clone)]
 pub struct ClipModel {
     pub encoder: ClipEncoder,
-    pub projector: Mlp,
+    projector: ProjectorModule,
     image_size: usize,
     patch_size: usize,
     patch_rows: usize,
     projected: usize,
     source_bindings: Vec<TensorBinding>,
 }
+
 pub struct VisionFeatures {
     pub encoder_input: Value,
     pub encoder_features: Value,
     pub patch_features: Value,
     pub image_features: Value,
 }
+
 impl ClipModel {
     pub fn new(c: ResolvedClip) -> Result<Self> {
         let d = &c.definition;
+        let grid = d.image_size / d.patch_size;
+        let head_dim = d.hidden / d.heads;
+        let kq_scale = d.kq_scale.unwrap_or_else(|| 1.0 / (head_dim as f32).sqrt());
+
         let mut blocks = Vec::new();
         for layer in d.layers.iter().take(c.selected) {
+            let proj = match &layer.attention {
+                AttentionWeights::Separate { query, key, value } => AttnProj::Separate {
+                    query: affine_module(d, query)?,
+                    key: affine_module(d, key)?,
+                    value: affine_module(d, value)?,
+                },
+                AttentionWeights::Fused { qkv } => AttnProj::Fused {
+                    qkv: affine_module(d, qkv)?,
+                },
+            };
+            let q_norm = layer
+                .q_norm
+                .as_ref()
+                .map(|n| {
+                    let full_hidden = shape(d, &n.scale)?[0] == d.hidden && d.heads > 1;
+                    Ok::<_, MobiusError>((NormLayer::new(d, n, d.epsilon)?, full_hidden))
+                })
+                .transpose()?;
+            let k_norm = layer
+                .k_norm
+                .as_ref()
+                .map(|n| {
+                    let full_hidden = shape(d, &n.scale)?[0] == d.hidden && d.heads > 1;
+                    Ok::<_, MobiusError>((NormLayer::new(d, n, d.epsilon)?, full_hidden))
+                })
+                .transpose()?;
+            let ffn = match &layer.ffn {
+                FfnWeights::TwoLayer {
+                    up,
+                    down,
+                    activation,
+                } => BlockFfn::TwoLayer(Mlp::new(
+                    affine_module(d, up)?,
+                    affine_module(d, down)?,
+                    *activation,
+                )?),
+                FfnWeights::Gated {
+                    gate,
+                    up,
+                    down,
+                    activation,
+                } => BlockFfn::Gated {
+                    gate: affine_module(d, gate)?,
+                    up: affine_module(d, up)?,
+                    down: affine_module(d, down)?,
+                    activation: *activation,
+                },
+            };
             blocks.push(ClipBlock {
-                norm1: norm_module(d, &layer.norm1)?,
-                norm2: norm_module(d, &layer.norm2)?,
+                norm1: NormLayer::new(d, &layer.norm1, d.epsilon)?,
                 attention: ClipAttention {
-                    query: affine_module(d, &layer.query)?,
-                    key: affine_module(d, &layer.key)?,
-                    value: affine_module(d, &layer.value)?,
+                    proj,
+                    q_norm,
+                    k_norm,
                     output: affine_module(d, &layer.attention_output)?,
                     heads: d.heads as i64,
-                    width: (d.hidden / d.heads) as i64,
+                    width: head_dim as i64,
                     hidden: d.hidden as i64,
+                    kq_scale,
                 },
-                mlp: Mlp::new(
-                    affine_module(d, &layer.up)?,
-                    affine_module(d, &layer.down)?,
-                    d.activation,
-                )?,
+                ls1: layer.ls1.as_ref().map(|k| parameter(d, k)).transpose()?,
+                norm2: NormLayer::new(d, &layer.norm2, d.epsilon)?,
+                ffn,
+                ls2: layer.ls2.as_ref().map(|k| parameter(d, k)).transpose()?,
             });
         }
+
+        let tap_mult = if d.feature_layers.is_empty() {
+            1
+        } else {
+            d.feature_layers.len()
+        };
+        let in_channels = d.hidden * tap_mult;
+
+        let projector = match &d.projector {
+            VisionProjector::Mlp {
+                pre_norm,
+                first,
+                second,
+                activation,
+                spatial_merge,
+                merge_before_norm,
+            } => ProjectorModule::Mlp {
+                pre_norm: pre_norm
+                    .as_ref()
+                    .map(|n| NormLayer::new(d, n, d.projector_epsilon))
+                    .transpose()?,
+                mlp: Mlp::new(
+                    affine_module(d, first)?,
+                    affine_module(d, second)?,
+                    *activation,
+                )?,
+                spatial_merge: (*spatial_merge).max(1),
+                merge_before_norm: *merge_before_norm,
+                grid,
+                in_channels,
+            },
+            VisionProjector::AvgPool2dLinear {
+                kernel_size,
+                norm,
+                projection,
+                transpose_projection,
+            } => {
+                let proj_mod = if *transpose_projection {
+                    AvgPoolProj::Transposed {
+                        weight: parameter(d, &projection.weight)?,
+                        bias: projection
+                            .bias
+                            .as_ref()
+                            .map(|b| parameter(d, b))
+                            .transpose()?,
+                    }
+                } else {
+                    AvgPoolProj::Standard(affine_module(d, projection)?)
+                };
+                ProjectorModule::AvgPool2dLinear {
+                    kernel_size: (*kernel_size).max(1),
+                    grid,
+                    in_channels,
+                    norm: NormLayer::new(d, norm, d.projector_epsilon)?,
+                    projection: proj_mod,
+                }
+            }
+            VisionProjector::SingleLinear {
+                spatial_merge,
+                norm,
+                projection,
+            } => ProjectorModule::SingleLinear {
+                spatial_merge: (*spatial_merge).max(1),
+                grid,
+                in_channels,
+                norm: norm
+                    .as_ref()
+                    .map(|n| NormLayer::new(d, n, d.projector_epsilon))
+                    .transpose()?,
+                projection: affine_module(d, projection)?,
+            },
+            VisionProjector::SwiGlu {
+                spatial_merge,
+                norm,
+                gate_up,
+                down,
+                swapped,
+            } => {
+                let half_width = (shape(d, &gate_up.weight)?[0] / 2) as i64;
+                ProjectorModule::SwiGlu {
+                    spatial_merge: (*spatial_merge).max(1),
+                    grid,
+                    in_channels,
+                    norm: norm
+                        .as_ref()
+                        .map(|n| NormLayer::new(d, n, d.projector_epsilon))
+                        .transpose()?,
+                    gate_up: affine_module(d, gate_up)?,
+                    down: affine_module(d, down)?,
+                    half_width,
+                    swapped: *swapped,
+                }
+            }
+            VisionProjector::PatchMergerMlp {
+                spatial_merge,
+                norm,
+                merger,
+                first,
+                second,
+                activation,
+            } => ProjectorModule::PatchMergerMlp {
+                spatial_merge: (*spatial_merge).max(1),
+                grid,
+                in_channels,
+                norm: NormLayer::new(d, norm, d.projector_epsilon)?,
+                merger: affine_module(d, merger)?,
+                mlp: Mlp::new(
+                    affine_module(d, first)?,
+                    affine_module(d, second)?,
+                    *activation,
+                )?,
+            },
+            VisionProjector::Resampler(res) => {
+                let ResamplerWeights {
+                    query,
+                    kv_proj,
+                    q_proj,
+                    k_proj,
+                    v_proj,
+                    out_proj,
+                    norm_q,
+                    norm_kv,
+                    post_norm,
+                    proj,
+                    heads,
+                } = res.as_ref();
+                let r_dim = shape(d, query)?[1];
+                ProjectorModule::Resampler {
+                    query: parameter(d, query)?,
+                    kv_proj: affine_module(d, kv_proj)?,
+                    q_proj: affine_module(d, q_proj)?,
+                    k_proj: affine_module(d, k_proj)?,
+                    v_proj: affine_module(d, v_proj)?,
+                    out_proj: affine_module(d, out_proj)?,
+                    norm_q: NormLayer::new(d, norm_q, d.projector_epsilon)?,
+                    norm_kv: NormLayer::new(d, norm_kv, d.projector_epsilon)?,
+                    post_norm: post_norm
+                        .as_ref()
+                        .map(|n| NormLayer::new(d, n, d.projector_epsilon))
+                        .transpose()?,
+                    proj: proj.as_ref().map(|p| affine_module(d, p)).transpose()?,
+                    grid,
+                    heads: *heads as i64,
+                    head_dim: (r_dim / *heads) as i64,
+                    r_dim: r_dim as i64,
+                }
+            }
+            VisionProjector::ConvDownsampleMlp {
+                conv_weight,
+                conv_bias,
+                stride,
+                pre_norm,
+                first,
+                second,
+                activation,
+            } => ProjectorModule::ConvDownsampleMlp {
+                conv_weight: parameter(d, conv_weight)?,
+                conv_bias: conv_bias.as_ref().map(|b| parameter(d, b)).transpose()?,
+                stride: (*stride).max(1),
+                grid,
+                in_channels,
+                pre_norm: pre_norm
+                    .as_ref()
+                    .map(|n| NormLayer::new(d, n, d.projector_epsilon))
+                    .transpose()?,
+                mlp: Mlp::new(
+                    affine_module(d, first)?,
+                    affine_module(d, second)?,
+                    *activation,
+                )?,
+            },
+        };
+
+        let class_token = match &d.class_token {
+            ClassTokenPlacement::None => ClsModule::None,
+            ClassTokenPlacement::Prefix(k) => ClsModule::Prefix(parameter(d, k)?),
+            ClassTokenPlacement::Suffix(k) => ClsModule::Suffix(parameter(d, k)?),
+        };
+        let positions = match &d.positions {
+            PositionEmbeddingKind::None => PosModule::None,
+            PositionEmbeddingKind::Table1D { key, resize_2d } => PosModule::Table1D {
+                param: parameter(d, key)?,
+                resize_2d: *resize_2d,
+            },
+            PositionEmbeddingKind::Separable2D { key } => PosModule::Separable2D {
+                param: parameter(d, key)?,
+            },
+        };
+
         Ok(Self {
             encoder: ClipEncoder {
                 patch_weight: parameter(d, &d.patch_weight)?,
+                patch_weight_temporal: d
+                    .patch_weight_temporal
+                    .as_ref()
+                    .map(|k| parameter(d, k))
+                    .transpose()?,
                 patch_bias: d.patch_bias.as_ref().map(|n| parameter(d, n)).transpose()?,
-                class_token: parameter(d, &d.class_token)?,
-                positions: parameter(d, &d.positions)?,
-                pre_norm: norm_module(d, &d.pre_norm)?,
+                input_scale_bias: d.input_scale_bias,
+                class_token,
+                positions,
+                rotary: d.rotary,
+                pre_norm: d
+                    .pre_norm
+                    .as_ref()
+                    .map(|n| NormLayer::new(d, n, d.epsilon))
+                    .transpose()?,
+                post_norm: d
+                    .post_norm
+                    .as_ref()
+                    .map(|n| NormLayer::new(d, n, d.epsilon))
+                    .transpose()?,
                 blocks,
+                feature_layers: d.feature_layers.clone(),
                 patch_size: d.patch_size as i64,
+                grid,
                 hidden: d.hidden as i64,
+                head_dim,
             },
-            projector: Mlp::new(
-                affine_module(d, &d.projector_first)?,
-                affine_module(d, &d.projector_second)?,
-                d.projector_activation,
-            )?,
+            projector,
             image_size: d.image_size,
             patch_size: d.patch_size,
-            patch_rows: c.patches,
+            patch_rows: c.output_tokens,
             projected: c.projected,
             source_bindings: d.tensors.values().cloned().collect(),
         })
     }
+
+    pub fn raw_patches(&self) -> usize {
+        self.encoder.grid * self.encoder.grid
+    }
 }
+
 impl Module for ClipModel {
     type Inputs = Value;
     type Outputs = VisionFeatures;
@@ -529,6 +2406,7 @@ impl Module for ClipModel {
         })
     }
 }
+
 /// Only the task binds ABI names, source input dtype/geometry and observation exports.
 #[derive(Clone, Copy, Default)]
 pub struct VisionTask {
@@ -536,17 +2414,32 @@ pub struct VisionTask {
 }
 impl VisionTask {
     pub fn build(self, model: &ClipModel, limits: Limits) -> Result<BuiltClip> {
+        self.build_with_batch(model, limits, false)
+    }
+
+    /// Build the vision graph with either fixed batch=1 or dynamic multi-image batching.
+    pub fn build_with_batch(
+        self,
+        model: &ClipModel,
+        limits: Limits,
+        dynamic_batch: bool,
+    ) -> Result<BuiltClip> {
         require(
             "node bound",
             limits.max_nodes > 0,
             "graph expansion bound must be positive",
         )?;
         let mut graph = GraphBuilder::new(limits);
+        let batch_dim = if dynamic_batch {
+            graph.symbol("images")?
+        } else {
+            1.into()
+        };
         let input = graph.input(
             "pixel_values",
             DataType::Float32,
             vec![
-                1.into(),
+                batch_dim,
                 3.into(),
                 model.image_size.into(),
                 model.image_size.into(),

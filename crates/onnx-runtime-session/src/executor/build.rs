@@ -79,6 +79,7 @@ pub(super) fn run_ep_scoped_passes(
     graph: &mut Graph,
     weights: &Arc<WeightStore>,
     ep: &dyn ExecutionProvider,
+    model_path: Option<&std::path::Path>,
     preserve_single_opset: bool,
 ) -> Result<()> {
     let mut passes = ep.partition_preparation_passes();
@@ -88,8 +89,11 @@ pub(super) fn run_ep_scoped_passes(
     }
 
     let resolver = Arc::new(WeightStoreInitializerResolver(Arc::clone(weights)));
-    let context =
+    let mut context =
         onnx_runtime_ir::graph_rewrite::PassContext::new().with_initializer_resolver(resolver);
+    if let Some(path) = model_path {
+        context = context.with_model_path(path);
+    }
     if preserve_single_opset && crate::reject_mixed_versions_for_ep_context_export(graph).is_ok() {
         for pass in passes {
             let snapshot = graph.clone();
@@ -1157,6 +1161,8 @@ struct BuildEnvironment {
     placement_mode: BuildPlacement,
     fallback_ep: Option<Arc<dyn ExecutionProvider>>,
     execution_resources: Option<Arc<onnx_runtime_ep_api::resources::ExecutionResources>>,
+    model_path: Option<std::path::PathBuf>,
+    shared_weights: Option<Arc<onnx_runtime_ep_api::SharedWeightSessionGuard>>,
 }
 
 fn validate_native_execution_resources(
@@ -1245,7 +1251,7 @@ impl Executor {
 
     #[allow(
         clippy::too_many_arguments,
-        reason = "Cold construction carries immutable load limits and export constraints independently of execution resources."
+        reason = "Cold construction carries immutable load limits, export constraints, and optional model path independently of execution resources."
     )]
     pub(crate) fn build_ordered(
         graph: Graph,
@@ -1258,6 +1264,9 @@ impl Executor {
         runtime_policy: crate::SessionRuntimePolicy,
         preserve_single_opset: bool,
         limits: &onnx_runtime_loader::OnnxLoadLimits,
+        model_path: Option<std::path::PathBuf>,
+        shared_weights: Option<Arc<onnx_runtime_ep_api::SharedWeightSessionGuard>>,
+        explicit_plan: Option<crate::hetero::HeterogeneousPlan>,
     ) -> Result<Self> {
         Self::build_ordered_with_policy(
             graph,
@@ -1269,6 +1278,9 @@ impl Executor {
             fallback_ep,
             execution_resources.clone(),
             limits,
+            model_path,
+            shared_weights,
+            explicit_plan,
         )
     }
 
@@ -1299,6 +1311,9 @@ impl Executor {
             fallback_ep,
             execution_resources,
             limits,
+            None,
+            None,
+            None,
         )
     }
 
@@ -1318,6 +1333,9 @@ impl Executor {
             std::sync::Arc<onnx_runtime_ep_api::resources::ExecutionResources>,
         >,
         limits: &onnx_runtime_loader::OnnxLoadLimits,
+        model_path: Option<std::path::PathBuf>,
+        shared_weights: Option<Arc<onnx_runtime_ep_api::SharedWeightSessionGuard>>,
+        explicit_plan: Option<crate::hetero::HeterogeneousPlan>,
     ) -> Result<Self> {
         use crate::hetero::{PlacementDecision, ProviderPlacement};
         use onnx_runtime_ep_api::EpId;
@@ -1328,6 +1346,74 @@ impl Executor {
             primary,
             additional,
         } = providers;
+
+        // Honor an explicit PlacementPlanner assignment directly so hard
+        // caller controls (require_exclusive, exclude_ep, pin_region, budget
+        // spills) govern actual execution rather than being ignored.
+        if let Some(plan) = explicit_plan {
+            let slots: Vec<ProviderPlacement> = std::iter::once(Arc::clone(&primary))
+                .chain(additional.iter().cloned())
+                .enumerate()
+                .map(|(idx, provider)| ProviderPlacement {
+                    ep: EpId(idx as u32),
+                    provider,
+                })
+                .collect();
+            let distinct: std::collections::BTreeSet<EpId> =
+                plan.node_placement.values().copied().collect();
+            if distinct.len() <= 1 {
+                let target_ep = distinct.into_iter().next().unwrap_or(EpId(0));
+                let chosen = slots
+                    .iter()
+                    .find(|s| s.ep == target_ep)
+                    .map(|s| Arc::clone(&s.provider))
+                    .ok_or_else(|| {
+                        SessionError::Internal(format!(
+                            "PlacementPlan selected unknown EpId({}); ensure candidate order matches ExecutionProviderOrder",
+                            target_ep.0
+                        ))
+                    })?;
+                let effective_graph = plan.legalized_graph.as_deref().cloned().unwrap_or(graph);
+                return Self::build_single(
+                    effective_graph,
+                    weights,
+                    chosen,
+                    BuildPlacement {
+                        require_cuda,
+                        log_growing_symbols,
+                        hetero_enabled: false,
+                        ordered_probe: false,
+                        preserve_single_opset,
+                    },
+                    fallback_ep,
+                    None,
+                    execution_resources,
+                    limits,
+                    model_path,
+                    shared_weights,
+                );
+            }
+            let effective_graph = plan.legalized_graph.as_deref().unwrap_or(&graph);
+            crate::hetero::validate_execution_subset(effective_graph)?;
+            let cpu = match slots
+                .iter()
+                .find(|s| s.provider.device_type() == DeviceType::Cpu)
+            {
+                Some(slot) => Arc::clone(&slot.provider),
+                None => resolve_cpu_fallback(fallback_ep.as_ref())?,
+            };
+            return Self::build_mixed(
+                plan,
+                &graph,
+                &weights,
+                &slots,
+                &cpu,
+                execution_resources,
+                log_growing_symbols,
+                limits,
+                shared_weights,
+            );
+        }
         if !additional.is_empty() && require_cuda && primary.device_type() != DeviceType::Cuda {
             return Err(SessionError::ExecutionProviderUnavailable(format!(
                 "SessionRuntimePolicy::require_cuda requires a CUDA primary in the ordered provider list; '{}' is bound to {:?}. Configure CUDA first or disable require_cuda",
@@ -1358,6 +1444,8 @@ impl Executor {
                     fallback_ep,
                     node_state_scope: None,
                     execution_resources,
+                    model_path,
+                    shared_weights,
                 },
             );
         }
@@ -1383,6 +1471,8 @@ impl Executor {
                     fallback_ep,
                     node_state_scope: None,
                     execution_resources,
+                    model_path,
+                    shared_weights,
                 },
             );
         }
@@ -1407,6 +1497,8 @@ impl Executor {
                 None,
                 execution_resources.clone(),
                 limits,
+                model_path.clone(),
+                shared_weights.clone(),
             ) {
                 Ok(exec) => return Ok(exec),
                 Err(error @ SessionError::OrderedProviderDeclined { .. }) => {
@@ -1442,6 +1534,8 @@ impl Executor {
                     fallback_ep,
                     node_state_scope: None,
                     execution_resources,
+                    model_path,
+                    shared_weights,
                 },
             );
         }
@@ -1474,6 +1568,7 @@ impl Executor {
                             execution_resources.clone(),
                             log_growing_symbols,
                             limits,
+                            shared_weights.clone(),
                         )
                         .map(Some)
                     }
@@ -1506,6 +1601,8 @@ impl Executor {
                 None,
                 execution_resources.clone(),
                 limits,
+                model_path,
+                shared_weights,
             )
         } else if let Some(cpu) = fallback_ep {
             Self::build_with_mode_and_state(
@@ -1524,6 +1621,8 @@ impl Executor {
                     fallback_ep: None,
                     node_state_scope: None,
                     execution_resources,
+                    model_path,
+                    shared_weights,
                 },
             )
         } else {
@@ -1610,6 +1709,8 @@ impl Executor {
                 fallback_ep: None,
                 node_state_scope: Some(child_scope),
                 execution_resources: None,
+                model_path: None,
+                shared_weights: None,
             },
         )?;
         Ok((exec, parent_scope.ensure_inventory()))
@@ -1629,6 +1730,34 @@ impl Executor {
         execution_resources: Option<Arc<onnx_runtime_ep_api::resources::ExecutionResources>>,
         limits: &onnx_runtime_loader::OnnxLoadLimits,
     ) -> Result<Self> {
+        Self::build_with_policy_and_mode_and_shared_weights(
+            graph,
+            weights,
+            ep,
+            runtime_policy,
+            hetero_enabled,
+            fallback_ep,
+            execution_resources,
+            limits,
+            None,
+        )
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Cold construction carries immutable load limits and optional shared-weight session guard independently of execution resources."
+    )]
+    pub(crate) fn build_with_policy_and_mode_and_shared_weights(
+        graph: Graph,
+        weights: Arc<WeightStore>,
+        ep: Arc<dyn ExecutionProvider>,
+        runtime_policy: crate::SessionRuntimePolicy,
+        hetero_enabled: bool,
+        fallback_ep: Option<Arc<dyn ExecutionProvider>>,
+        execution_resources: Option<Arc<onnx_runtime_ep_api::resources::ExecutionResources>>,
+        limits: &onnx_runtime_loader::OnnxLoadLimits,
+        shared_weights: Option<Arc<onnx_runtime_ep_api::SharedWeightSessionGuard>>,
+    ) -> Result<Self> {
         Self::build_with_mode_and_state(
             graph,
             weights,
@@ -1645,6 +1774,8 @@ impl Executor {
                 fallback_ep,
                 node_state_scope: None,
                 execution_resources,
+                model_path: None,
+                shared_weights,
             },
         )
     }
@@ -1705,6 +1836,8 @@ impl Executor {
                 fallback_ep,
                 node_state_scope: Some(state),
                 execution_resources,
+                model_path: None,
+                shared_weights: None,
             },
         )
     }
@@ -1721,6 +1854,8 @@ impl Executor {
             fallback_ep,
             node_state_scope,
             execution_resources,
+            model_path,
+            shared_weights,
         } = environment;
         let BuildPlacement {
             require_cuda,
@@ -1764,6 +1899,7 @@ impl Executor {
                     execution_resources.clone(),
                     log_growing_symbols,
                     &load_limits,
+                    shared_weights,
                 )?;
                 if let Some(scope) = &node_state_scope {
                     scope.mark_mixed_placement()?;
@@ -1787,6 +1923,8 @@ impl Executor {
             node_state_scope,
             execution_resources.clone(),
             &load_limits,
+            model_path,
+            shared_weights,
         )
     }
 
@@ -1805,6 +1943,8 @@ impl Executor {
             std::sync::Arc<onnx_runtime_ep_api::resources::ExecutionResources>,
         >,
         limits: &onnx_runtime_loader::OnnxLoadLimits,
+        model_path: Option<std::path::PathBuf>,
+        shared_weights: Option<Arc<onnx_runtime_ep_api::SharedWeightSessionGuard>>,
     ) -> Result<Self> {
         ensure_provider_supports_initializer_defaults(&graph, ep.as_ref())?;
         let instance_id = issue_executor_instance_id()?;
@@ -1823,6 +1963,8 @@ impl Executor {
                 fallback_ep,
                 execution_resources,
                 node_state_scope,
+                model_path,
+                shared_weights,
             },
         );
         match build {
@@ -1843,7 +1985,7 @@ impl Executor {
 
     #[allow(
         clippy::too_many_arguments,
-        reason = "Mixed coordinator carries explicit logging policy alongside immutable load limits."
+        reason = "Mixed coordinator carries explicit logging policy, immutable load limits, and optional shared-weight session guard."
     )]
     fn build_mixed(
         plan: crate::hetero::HeterogeneousPlan,
@@ -1856,6 +1998,7 @@ impl Executor {
         >,
         log_growing_symbols: bool,
         limits: &onnx_runtime_loader::OnnxLoadLimits,
+        shared_weights: Option<Arc<onnx_runtime_ep_api::SharedWeightSessionGuard>>,
     ) -> Result<Self> {
         if graph.overridable_initializer_inputs().next().is_some() {
             return Err(SessionError::UnsupportedModel { reason: "heterogeneous execution does not support overridable initializer inputs; select a single provider declaring mutable parameter-default support or export immutable initializers".into() });
@@ -1869,6 +2012,7 @@ impl Executor {
             execution_resources.clone(),
             log_growing_symbols,
             limits,
+            shared_weights,
         )?;
         // No whole-model CPU kernels, weights or activations in the coordinator.
         let mut coordinator = Self::build_with_policy_and_mode(
@@ -1908,6 +2052,8 @@ impl Executor {
             placement_mode,
             fallback_ep,
             execution_resources,
+            model_path,
+            shared_weights,
         } = environment;
         validate_native_execution_resources(ep.as_ref(), execution_resources.as_deref())?;
         // Bind the final loader-owned mappings once at this common cold leaf
@@ -1944,6 +2090,7 @@ impl Executor {
             placement_mode,
             fallback_ep.as_ref(),
             &load_limits,
+            model_path.as_deref(),
         )?;
         validate_native_execution_resources(ep.as_ref(), execution_resources.as_deref())?;
         // Placement and provider passes may change the graph or selected provider.
@@ -2208,6 +2355,7 @@ impl Executor {
             streaming_transient_run: false,
             streaming_view_refcounts: FastMap::default(),
             streaming_dead_view_roots: FastSet::default(),
+            streaming_free_pool: Vec::new(),
             compute_in_place_alias_count: 0,
             scan_inline_single_trip_enabled: scan_inline_single_trip_env_enabled(),
             scan_inline_single_trip_count: 0,
@@ -2283,12 +2431,39 @@ impl Executor {
                         })
                     })
                     .collect::<Vec<_>>();
-                if let Some(state) = exec.ep.prepare_static_constants(
-                    node,
-                    effective_opset(&exec.graph, node),
-                    &constant_inputs,
-                    &constants,
-                )? {
+                let prepared = if let Some(guard) = shared_weights.as_deref() {
+                    let weight_ids: Vec<Option<onnx_runtime_ep_api::WeightId>> = node_plan
+                        .inputs
+                        .iter()
+                        .map(|input| {
+                            let value = (*input)?;
+                            if !is_immutable_initializer(&exec.graph, value) {
+                                return None;
+                            }
+                            let wref = exec.graph.initializers().get(&value)?;
+                            exec.weights
+                                .content_digest(wref)
+                                .map(onnx_runtime_ep_api::WeightId::from_digest)
+                        })
+                        .collect();
+                    exec.ep.prepare_shared_static_constants(
+                        node,
+                        effective_opset(&exec.graph, node),
+                        &constant_inputs,
+                        &constants,
+                        &weight_ids,
+                        guard.group(),
+                        guard,
+                    )?
+                } else {
+                    exec.ep.prepare_static_constants(
+                        node,
+                        effective_opset(&exec.graph, node),
+                        &constant_inputs,
+                        &constants,
+                    )?
+                };
+                if let Some(state) = prepared {
                     exec.cache
                         .constant_states
                         .entry(node.id())
@@ -2500,6 +2675,7 @@ impl Executor {
         }: BuildPlacement,
         fallback_ep: Option<&Arc<dyn ExecutionProvider>>,
         limits: &onnx_runtime_loader::OnnxLoadLimits,
+        model_path: Option<&std::path::Path>,
     ) -> Result<Option<ExecutionProviderFallbackReport>> {
         let mut placement_span = trace_span("session.node_placement", "session");
         let requested_provider = placement_span.as_ref().map(|_| ep.name().to_string());
@@ -2529,7 +2705,22 @@ impl Executor {
         }
         let graph_before_ep_passes = graph.clone();
         let ep_pass_nodes_before = graph.num_nodes();
-        run_ep_scoped_passes(graph, weights, ep.as_ref(), preserve_single_opset)?;
+        run_ep_scoped_passes(
+            graph,
+            weights,
+            ep.as_ref(),
+            model_path,
+            preserve_single_opset,
+        )?;
+        if ep.handles_ep_context_in_custom_passes() {
+            let model_dir = model_path
+                .and_then(std::path::Path::parent)
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| std::path::Path::new("."));
+            let eps: [(onnx_runtime_ep_api::EpId, &dyn ExecutionProvider); 1] =
+                [(onnx_runtime_ep_api::EpId(0), ep.as_ref())];
+            crate::epcontext::load_ep_context_nodes(graph, model_dir, &eps)?;
+        }
         let expanded =
             !exclusive && crate::hetero::legalize_declined_model_functions(graph, ep, limits)?;
         if exclusive || expanded {
@@ -2584,7 +2775,13 @@ impl Executor {
             artifact_transaction.rebind(Arc::clone(&cpu), cpu_artifact_config)?;
             *graph = graph_before_ep_passes;
             *ep = cpu;
-            run_ep_scoped_passes(graph, weights, ep.as_ref(), preserve_single_opset)?;
+            run_ep_scoped_passes(
+                graph,
+                weights,
+                ep.as_ref(),
+                model_path,
+                preserve_single_opset,
+            )?;
             let mut assigned_ops = BTreeSet::new();
             report.assigned_node_count = collect_executable_ops(graph, &mut assigned_ops);
             report.assigned_ops = assigned_ops.into_iter().collect();
@@ -2968,12 +3165,18 @@ impl Executor {
             }
         }
         for (pi, node) in plan.iter_mut().enumerate() {
+            // Initializers are built once during `Executor::build` and reused
+            // across every run (including empty, unaligned, overridable, or
+            // non-host initializers uploaded into owned EP buffers), so they
+            // must never be moved or overwritten by in-place compute aliasing.
             node.inplace_dead_inputs = node
                 .inputs
                 .iter()
                 .map(|input| {
                     input.is_some_and(|vid| {
-                        last_use.get(&vid) == Some(&pi) && !graph_outputs.contains(&vid)
+                        last_use.get(&vid) == Some(&pi)
+                            && !graph_outputs.contains(&vid)
+                            && !graph.is_initializer(vid)
                     })
                 })
                 .collect();
@@ -4000,21 +4203,25 @@ impl Executor {
         if input_index.is_empty() {
             return FastMap::default();
         }
-        // `(found_in_plan, all_physical_capacity, all_direct_padded)` per input.
-        let mut stats: FastMap<ValueId, (bool, bool, bool)> = FastMap::default();
+        // `(found_in_plan, all_physical_capacity, requires_physical_capacity, all_direct_padded)` per input.
+        let mut stats: FastMap<ValueId, (bool, bool, bool, bool)> = FastMap::default();
         stats.reserve(input_index.len());
         for &vid in input_index.values() {
-            stats.insert(vid, (false, true, true));
+            stats.insert(vid, (false, true, false, true));
         }
         for entry in plan {
             let node = graph.node(entry.node_id);
             for (slot, value) in entry.inputs.iter().enumerate() {
                 if let Some(vid) = value
-                    && let Some((found, all_physical, all_direct_padded)) = stats.get_mut(vid)
+                    && let Some((found, all_physical, requires_physical, all_direct_padded)) =
+                        stats.get_mut(vid)
                 {
                     *found = true;
                     if *all_physical && !kernel_input_uses_physical_capacity(node, slot) {
                         *all_physical = false;
+                    }
+                    if !*requires_physical && kernel_input_requires_physical_capacity(node, slot) {
+                        *requires_physical = true;
                     }
                     if *all_direct_padded && !kernel_input_uses_padded_capacity(node, slot) {
                         *all_direct_padded = false;
@@ -4025,8 +4232,9 @@ impl Executor {
         let mask_index = MaskConeIndex::new(graph);
         let mut policies: FastMap<ValueId, InputBindingShapePolicy> = FastMap::default();
         policies.reserve(stats.len());
-        for (vid, (found, all_physical, all_direct_padded)) in stats {
+        for (vid, (found, all_physical, requires_physical, all_direct_padded)) in stats {
             let uses_physical_capacity = found && all_physical;
+            let requires_physical_capacity = found && requires_physical;
             let uses_padded_capacity = (found
                 && all_direct_padded
                 && !mask_index.binding_shape_result_is_observed(graph, vid))
@@ -4037,10 +4245,41 @@ impl Executor {
                 vid,
                 InputBindingShapePolicy {
                     uses_physical_capacity,
+                    requires_physical_capacity,
                     uses_padded_capacity,
                     decode_freeze_safe_mask,
                 },
             );
+        }
+        // Any symbolic dimension shared with an input that always exposes its
+        // logical extent (e.g., sliding-window KV sharing `past_tokens` with
+        // full-attention KV) cannot simultaneously be bound to physical
+        // capacity by another input without causing `SymbolConflict`. Ignore
+        // axis 0 (`batch`), which agrees between physical and logical shapes,
+        // and never downgrade an input whose consumer *requires* physical
+        // capacity (such as `KvCacheCapacityAppend`).
+        let mut logical_only_symbols: HashSet<SymbolId> = HashSet::new();
+        for (&vid, policy) in &policies {
+            if !policy.uses_physical_capacity && !policy.uses_padded_capacity {
+                for dim in graph.value(vid).shape().iter().skip(1) {
+                    if let Dim::Symbolic(sym) = dim {
+                        logical_only_symbols.insert(*sym);
+                    }
+                }
+            }
+        }
+        if !logical_only_symbols.is_empty() {
+            for (&vid, policy) in &mut policies {
+                if !policy.requires_physical_capacity
+                    && (policy.uses_physical_capacity || policy.uses_padded_capacity)
+                    && graph.value(vid).shape().iter().skip(1).any(|dim| {
+                        matches!(dim, Dim::Symbolic(sym) if logical_only_symbols.contains(sym))
+                    })
+                {
+                    policy.uses_physical_capacity = false;
+                    policy.uses_padded_capacity = false;
+                }
+            }
         }
         policies
     }
@@ -4571,6 +4810,8 @@ fn fold_constant_weight_subgraphs(
         None,
         None,
         limits,
+        None,
+        None,
     ) else {
         return;
     };

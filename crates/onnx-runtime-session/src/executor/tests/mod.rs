@@ -2101,6 +2101,183 @@ fn compute_in_place_refuses_live_and_graph_output_inputs() {
     }
 }
 
+#[test]
+fn compute_in_place_preserves_owned_initializers_across_runs() {
+    use onnx_runtime_ir::TensorData;
+    // Empty initializers (0 bytes) and overridable initializers are uploaded
+    // into owned EP buffers rather than borrowed read-only slices. An in-place
+    // kernel such as `CumSum` must never consume or mutate those initializer
+    // buffers on run 1, otherwise run 2 either fails with a missing buffer or
+    // reads corrupted weights.
+    let ep = auto_detect_cpu_ep().unwrap();
+    let axis = Tensor::from_i64(&[], &[0]).unwrap();
+
+    // Case 1: Empty [0] constant initializer + runtime axis, executed twice.
+    {
+        let mut graph = Graph::new();
+        graph.set_opset_import(String::new(), 17);
+        let init = graph.create_named_value("empty_x", DataType::Float32, static_shape([0]));
+        graph.set_initializer(
+            init,
+            WeightRef::Inline(TensorData::from_raw(DataType::Float32, vec![0], Vec::new()).into()),
+        );
+        let ax = graph.create_named_value("axis", DataType::Int64, static_shape([]));
+        graph.add_input(ax);
+        let out = graph.create_named_value("y", DataType::Float32, static_shape([0]));
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "CumSum",
+            vec![Some(init), Some(ax)],
+            vec![out],
+        ));
+        graph.add_output(out);
+
+        let mut executor = Executor::build(
+            graph,
+            Arc::new(WeightStore::new()),
+            Arc::clone(&ep),
+            None,
+            None,
+            &Default::default(),
+        )
+        .unwrap();
+        for run in 0..2 {
+            let outputs = executor
+                .run(&[("axis", &axis)])
+                .unwrap_or_else(|e| panic!("empty-initializer CumSum run {run} failed: {e}"));
+            assert_eq!(outputs[0].shape, vec![0]);
+            assert!(outputs[0].as_bytes().is_empty());
+        }
+        assert_eq!(executor.compute_in_place_alias_count, 0);
+    }
+
+    // Case 2: Non-empty [4] overridable initializer + runtime axis, executed
+    // twice without caller override; the second run must see the original data.
+    {
+        let mut graph = Graph::new();
+        graph.set_opset_import(String::new(), 17);
+        let init = graph.create_named_value("x", DataType::Float32, static_shape([4]));
+        graph.add_input(init);
+        graph.set_initializer(
+            init,
+            WeightRef::Inline(
+                TensorData::from_raw(
+                    DataType::Float32,
+                    vec![4],
+                    [1.0f32, 2.0, 3.0, 4.0]
+                        .into_iter()
+                        .flat_map(f32::to_le_bytes)
+                        .collect(),
+                )
+                .into(),
+            ),
+        );
+        let ax = graph.create_named_value("axis", DataType::Int64, static_shape([]));
+        graph.add_input(ax);
+        let out = graph.create_named_value("y", DataType::Float32, static_shape([4]));
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "CumSum",
+            vec![Some(init), Some(ax)],
+            vec![out],
+        ));
+        graph.add_output(out);
+
+        let mut executor = Executor::build(
+            graph,
+            Arc::new(WeightStore::new()),
+            ep,
+            None,
+            None,
+            &Default::default(),
+        )
+        .unwrap();
+        let expected: Vec<u8> = [1.0f32, 3.0, 6.0, 10.0]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        for run in 0..2 {
+            let outputs = executor
+                .run(&[("axis", &axis)])
+                .unwrap_or_else(|e| panic!("overridable-initializer CumSum run {run} failed: {e}"));
+            assert_eq!(outputs[0].as_bytes(), expected.as_slice());
+        }
+        assert_eq!(executor.compute_in_place_alias_count, 0);
+    }
+}
+
+#[test]
+fn compute_in_place_validates_external_output_shape() {
+    // A dead internal producer feeding an in-place op (`ScatterElements`) must
+    // still run external output binding shape validation instead of bypassing
+    // `ensure_output_backings` when the caller supplies a same-byte-count,
+    // wrong-shape external binding (`[4]` for a `[2, 2]` graph output).
+    let mut graph = Graph::new();
+    graph.set_opset_import(String::new(), 17);
+    let x = graph.create_named_value("x", DataType::Float32, static_shape([2, 2]));
+    let idx = graph.create_named_value("idx", DataType::Int64, static_shape([2, 1]));
+    let upd = graph.create_named_value("upd", DataType::Float32, static_shape([2, 1]));
+    graph.add_input(x);
+    graph.add_input(idx);
+    graph.add_input(upd);
+
+    let mid = graph.create_named_value("mid", DataType::Float32, static_shape([2, 2]));
+    graph.insert_node(Node::new(NodeId(0), "Tanh", vec![Some(x)], vec![mid]));
+    let out = graph.create_named_value("out", DataType::Float32, static_shape([2, 2]));
+    graph.insert_node(Node::new(
+        NodeId(1),
+        "ScatterElements",
+        vec![Some(mid), Some(idx), Some(upd)],
+        vec![out],
+    ));
+    graph.add_output(out);
+
+    let mut exec = Executor::build(
+        graph,
+        Arc::new(WeightStore::new()),
+        auto_detect_cpu_ep().unwrap(),
+        None,
+        None,
+        &Default::default(),
+    )
+    .unwrap();
+
+    let x_val = Tensor::from_f32(&[2, 2], &[0.1, 0.2, 0.3, 0.4]).unwrap();
+    let idx_val = Tensor::from_i64(&[2, 1], &[0, 1]).unwrap();
+    let upd_val = Tensor::from_f32(&[2, 1], &[9.0, 8.0]).unwrap();
+    let mut ext_buf = vec![-1.0f32; 4];
+    let ptr = ext_buf.as_mut_ptr().cast::<core::ffi::c_void>();
+    let len_bytes = std::mem::size_of_val(ext_buf.as_slice());
+    let mut binding = unsafe {
+        exec.device_binding_from_external_memory(crate::tensor::ExternalMemorySpec::output(
+            "out",
+            DataType::Float32,
+            vec![4],
+            vec![4],
+            ptr,
+            len_bytes,
+        ))
+    }
+    .unwrap();
+
+    let err = exec
+        .run_with_device_bindings(
+            &[("x", &x_val), ("idx", &idx_val), ("upd", &upd_val)],
+            std::slice::from_mut(&mut binding),
+        )
+        .unwrap_err();
+    drop(binding);
+    assert!(
+        err.to_string().contains("shape") || err.to_string().contains("[2, 2]"),
+        "expected external output shape mismatch error, got: {err}"
+    );
+    assert_eq!(
+        ext_buf,
+        vec![-1.0f32; 4],
+        "rejected wrong-shape external output binding must not be written"
+    );
+}
+
 /// An `If` branch body of `branch_out = Identity(h)`, capturing the outer value
 /// `h` by name (a producer-less named value bound from the enclosing scope).
 fn identity_capture_body() -> Graph {
@@ -4347,6 +4524,7 @@ fn precomputed_input_binding_shape_policies_match_mask_and_kv_alias_semantics() 
             .get(&decode_safe_mask),
         Some(&InputBindingShapePolicy {
             uses_physical_capacity: false,
+            requires_physical_capacity: false,
             uses_padded_capacity: false,
             decode_freeze_safe_mask: true,
         })
@@ -4373,6 +4551,7 @@ fn precomputed_input_binding_shape_policies_match_mask_and_kv_alias_semantics() 
         exec_foreign.input_binding_shape_policies.get(&foreign_mask),
         Some(&InputBindingShapePolicy {
             uses_physical_capacity: false,
+            requires_physical_capacity: false,
             uses_padded_capacity: false,
             decode_freeze_safe_mask: false,
         })
@@ -4429,6 +4608,7 @@ fn precomputed_input_binding_shape_policies_match_mask_and_kv_alias_semantics() 
         exec_kv.input_binding_shape_policies.get(&mask),
         Some(&InputBindingShapePolicy {
             uses_physical_capacity: false,
+            requires_physical_capacity: false,
             uses_padded_capacity: true,
             decode_freeze_safe_mask: true,
         })
@@ -4437,6 +4617,7 @@ fn precomputed_input_binding_shape_policies_match_mask_and_kv_alias_semantics() 
         exec_kv.input_binding_shape_policies.get(&past_k),
         Some(&InputBindingShapePolicy {
             uses_physical_capacity: false,
+            requires_physical_capacity: false,
             uses_padded_capacity: false,
             decode_freeze_safe_mask: false,
         })
@@ -4473,6 +4654,133 @@ fn precomputed_input_binding_shape_policies_match_mask_and_kv_alias_semantics() 
         unsafe { exec_kv.device_binding_from_external_memory(spec_unknown) }.unwrap();
     assert!(!unknown_binding.exposes_logical_input_shape());
     assert!(!unknown_binding.mask_decode_freeze_safe());
+}
+
+#[test]
+fn shared_symbolic_kv_dim_downgrades_physical_capacity_when_any_peer_exposes_logical_extent() {
+    use onnx_runtime_ir::{Dim, SymbolId, static_shape};
+
+    let build_graph = |with_sliding_peer: bool| {
+        let mut g = Graph::new();
+        g.set_opset_import(String::new(), 25);
+        let batch = SymbolId(10);
+        let past_tokens = SymbolId(11);
+        let kv_shape = vec![
+            Dim::Symbolic(batch),
+            Dim::Static(1),
+            Dim::Symbolic(past_tokens),
+            Dim::Static(4),
+        ];
+        let q = g.create_named_value("q", DataType::Float32, static_shape([1, 1, 1, 4]));
+        let mask = g.create_named_value("mask", DataType::Bool, static_shape([1, 8]));
+        let full_k = g.create_named_value("full_k", DataType::Float32, kv_shape.clone());
+        let full_v = g.create_named_value("full_v", DataType::Float32, kv_shape.clone());
+        let peer_k = g.create_named_value("peer_k", DataType::Float32, kv_shape.clone());
+        let peer_v = g.create_named_value("peer_v", DataType::Float32, kv_shape);
+        for id in [q, mask, full_k, full_v, peer_k, peer_v] {
+            g.add_input(id);
+        }
+
+        let out_full = g.create_value(DataType::Float32, static_shape([1, 1, 1, 4]));
+        let out_full_k = g.create_value(DataType::Float32, static_shape([1, 1, 8, 4]));
+        let out_full_v =
+            g.create_named_value("out_full_v", DataType::Float32, static_shape([1, 1, 8, 4]));
+        g.insert_node(Node::new(
+            NodeId(0),
+            "Attention",
+            vec![
+                Some(q),
+                Some(q),
+                Some(q),
+                Some(mask),
+                Some(full_k),
+                Some(full_v),
+            ],
+            vec![out_full, out_full_k, out_full_v],
+        ));
+
+        let out_peer = g.create_value(DataType::Float32, static_shape([1, 1, 1, 4]));
+        let out_peer_k = g.create_value(DataType::Float32, static_shape([1, 1, 8, 4]));
+        let out_peer_v = g.create_value(DataType::Float32, static_shape([1, 1, 8, 4]));
+        let mut peer_attn = Node::new(
+            NodeId(1),
+            "Attention",
+            vec![
+                Some(q),
+                Some(q),
+                Some(q),
+                Some(mask),
+                Some(peer_k),
+                Some(peer_v),
+            ],
+            vec![out_peer, out_peer_k, out_peer_v],
+        );
+        if with_sliding_peer {
+            peer_attn
+                .attributes
+                .insert("left_window_size".into(), Attribute::Int(128));
+        }
+        g.insert_node(peer_attn);
+        g.add_output(out_full);
+        g.add_output(out_full_v);
+        g.add_output(out_peer);
+
+        let exec = build_main_exec(g);
+        (exec, full_k, full_v, peer_k, peer_v)
+    };
+
+    // Control: when both peers use physical capacity, `past_tokens` binds
+    // uniformly to physical capacity.
+    let (exec_uniform, full_k, full_v, peer_k, peer_v) = build_graph(false);
+    for vid in [full_k, full_v, peer_k, peer_v] {
+        assert!(exec_uniform.binding_consumers_use_physical_capacity(vid));
+    }
+
+    // Mixed full + sliding-window attention (e.g. Gemma-3): sliding-window KV
+    // exposes logical extent, so full-attention KV sharing `past_tokens` must
+    // downgrade to logical extent too instead of triggering `SymbolConflict`.
+    let (exec_mixed, full_k, full_v, peer_k, peer_v) = build_graph(true);
+    for vid in [full_k, full_v, peer_k, peer_v] {
+        assert!(
+            !exec_mixed.binding_consumers_use_physical_capacity(vid),
+            "input {vid:?} sharing logical-only past_tokens must not bind physical capacity"
+        );
+    }
+
+    // Even when all peers statically support physical capacity on output-aliasing
+    // bindings (`exec_uniform`), binding one peer input-only (`exposes_logical == true`)
+    // and another output-aliasing (`exposes_logical == false`) with `logical < physical`
+    // must reconcile the shared `past_tokens` symbol to logical extent at bind time
+    // instead of failing `bind_symbols` with `SymbolConflict`.
+    let mut exec_mixed_mode = exec_uniform;
+    let full_k_binding = exec_mixed_mode
+        .allocate_device_binding(
+            "full_k".into(),
+            None,
+            DataType::Float32,
+            vec![1, 1, 8, 4],
+            vec![1, 1, 3, 4],
+        )
+        .unwrap();
+    let full_v_binding = exec_mixed_mode
+        .allocate_device_binding(
+            "full_v".into(),
+            Some("out_full_v".into()),
+            DataType::Float32,
+            vec![1, 1, 8, 4],
+            vec![1, 1, 3, 4],
+        )
+        .unwrap();
+    assert!(full_k_binding.exposes_logical_input_shape());
+    assert!(!full_v_binding.exposes_logical_input_shape());
+    let mut mixed_bindings = [full_k_binding, full_v_binding];
+    let external = exec_mixed_mode
+        .prepare_external_bindings_mode(&mut mixed_bindings, false)
+        .unwrap();
+    let bound = exec_mixed_mode
+        .bind_symbols::<&Tensor>(&[], &external)
+        .unwrap();
+    assert_eq!(bound.get(&SymbolId(11)), Some(&3));
 }
 
 #[test]
@@ -6755,6 +7063,8 @@ fn inference_session_fallback_workspace_grows_retries_and_reuses() {
         sibling_storage: None,
         verify_exec: None,
         ep_context_config: crate::EpContextDumpConfig::default(),
+        shared_weights: None,
+        placement_plan: None,
     };
 
     let small = Tensor::from_f32(&[2], &[1.0, 2.0]).unwrap();
@@ -6887,6 +7197,8 @@ fn prepared_session_reprepares_workspace_when_execution_rebuckets() {
         sibling_storage: None,
         verify_exec: None,
         ep_context_config: crate::EpContextDumpConfig::default(),
+        shared_weights: None,
+        placement_plan: None,
     };
 
     // Bucket A: preparation reserves the SessionPersistent slot for a 2-row

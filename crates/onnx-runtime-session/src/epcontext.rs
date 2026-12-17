@@ -164,6 +164,54 @@ pub fn load_ep_context_nodes(
     Ok(EpContextPlacement { handled })
 }
 
+/// Pre-validate `com.microsoft::EPContext` nodes recursively across the root
+/// graph and all nested subgraphs before handing them to an ORT plugin EP's
+/// `GetCapability`/`Compile` callbacks: every `main_context=1` external sidecar
+/// path must pass the loader's model-relative containment and readability
+/// checks, and every `main_context=0` reference must have a primary context
+/// (`main_context=1`) for the same `source` (allowing distinct `partition_name`
+/// values across multi-partition plugin contexts).
+pub(crate) fn validate_ep_context_nodes_before_plugin(
+    graph: &Graph,
+    model_dir: &Path,
+) -> Result<()> {
+    fn collect_and_validate(
+        graph: &Graph,
+        model_dir: &Path,
+        primary_sources: &mut HashSet<Option<String>>,
+        secondaries: &mut Vec<(Option<String>, Option<String>)>,
+    ) -> Result<()> {
+        for node in ep_context_nodes(graph) {
+            if node.main_context {
+                let _ = resolve_ep_context(model_dir, &node)?;
+                primary_sources.insert(node.source.map(str::to_owned));
+            } else {
+                secondaries.push((
+                    node.source.map(str::to_owned),
+                    node.partition_name.map(str::to_owned),
+                ));
+            }
+        }
+        for sub in graph.subgraphs().values() {
+            collect_and_validate(sub, model_dir, primary_sources, secondaries)?;
+        }
+        Ok(())
+    }
+
+    let mut primary_sources = HashSet::new();
+    let mut secondaries = Vec::new();
+    collect_and_validate(graph, model_dir, &mut primary_sources, &mut secondaries)?;
+    for (source_key, partition_name) in secondaries {
+        if !primary_sources.contains(&source_key) {
+            return Err(SessionError::DanglingEpContext {
+                source_key,
+                partition_name,
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Resolve the EP that owns `node` by its `source` key (§55.6). An unclaimed
 /// node is a clear [`EpError::NoEpForContext`] naming the missing source, never
 /// a guess.

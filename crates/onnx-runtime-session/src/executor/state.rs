@@ -449,6 +449,7 @@ impl ProviderArtifactReadiness {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct InputBindingShapePolicy {
     pub(super) uses_physical_capacity: bool,
+    pub(super) requires_physical_capacity: bool,
     pub(super) uses_padded_capacity: bool,
     pub(super) decode_freeze_safe_mask: bool,
 }
@@ -813,15 +814,18 @@ pub(crate) struct Executor {
     /// this alone. Prompt-phase component graphs never capture and are where the
     /// resident set actually hurts, so they turn it on.
     pub(super) release_dead_values_enabled: bool,
-    /// Active only during a single large-footprint eager host run (e.g.
-    /// multi-token CPU prefill) whose estimated intermediate activations exceed
-    /// the transient streaming threshold. Skips upfront pre-allocation of
-    /// internal node outputs, tracks exact view-source refcounts so view roots
-    /// are reclaimed as soon as their last viewer dies, and sweeps any residual
-    /// internal prefill buffers before returning to steady decode.
+    /// Active only during a single large-footprint eager run (e.g. multi-token
+    /// prefill) whose estimated intermediate activations exceed the transient
+    /// streaming threshold. Skips upfront pre-allocation of internal node
+    /// outputs, recycles dead intermediate buffers within the same stream-
+    /// ordered run via `streaming_free_pool`, tracks exact view-source
+    /// refcounts so view roots are reclaimed as soon as their last viewer dies,
+    /// and sweeps any residual internal prefill buffers before returning to
+    /// steady decode.
     pub(super) streaming_transient_run: bool,
     pub(super) streaming_view_refcounts: FastMap<ValueId, usize>,
     pub(super) streaming_dead_view_roots: FastSet<ValueId>,
+    pub(super) streaming_free_pool: Vec<DeviceBuffer>,
     /// Successful dead-input buffer aliases, retained for parity/safety tests.
     pub(super) compute_in_place_alias_count: u64,
     /// Opt-in (default OFF) master switch for the single-trip `Scan` inline
@@ -1956,7 +1960,7 @@ pub(super) const STAGE2_SIG_MISMATCH_LIMIT: u32 = 2;
 /// negative-strided) geometry. `strides`/`byte_offset` are expressed relative
 /// to `source`'s allocation base, so a view-of-a-view is flattened to a single
 /// hop whose `source` is always a real buffer owner (never itself a view).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct ValueView {
     pub(super) source: ValueId,
     pub(super) shape: Vec<usize>,

@@ -517,7 +517,10 @@ impl Executor {
         let token = self.pending_device_validation.ok_or_else(|| SessionError::Internal("successful deferred workspace is missing its exact validation token; recreate the session instead of reusing unproven backing".into()))?;
         let registration = self.validation_registration.as_ref().ok_or_else(|| SessionError::Internal("successful deferred workspace is missing its validation registration; recreate the session".into()))?;
         match self.ep.poll_device_validation_completion(registration, token)? {
-            onnx_runtime_ep_api::DeviceValidationCompletion::Complete { flags: 0 } => self.workspace_completion = WorkspaceCompletion::Completed,
+            onnx_runtime_ep_api::DeviceValidationCompletion::Complete { flags: 0 } => {
+                self.pending_device_validation = None;
+                self.workspace_completion = WorkspaceCompletion::Completed;
+            }
             onnx_runtime_ep_api::DeviceValidationCompletion::Complete { flags } => return Err(EpError::KernelFailed(format!("{}: previous workspace submission failed device validation (flags=0x{flags:x}); finish its failed request boundary before submitting another generation", self.ep.name())).into()),
             onnx_runtime_ep_api::DeviceValidationCompletion::Pending => {}
             onnx_runtime_ep_api::DeviceValidationCompletion::Unavailable => self.workspace_completion = WorkspaceCompletion::Pending,

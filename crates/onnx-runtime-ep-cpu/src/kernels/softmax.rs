@@ -1193,6 +1193,107 @@ fn softmax_slices_uninit(
     softmax_strided_slices_uninit(x, out, outer, axis_dim, inner);
 }
 
+const STRIDED_COL_TILE: usize = 128;
+
+fn softmax_strided_tile_uninit(
+    x: &[f32],
+    out: &mut [MaybeUninit<f32>],
+    slab_base: usize,
+    col: usize,
+    w: usize,
+    axis_dim: usize,
+    inner: usize,
+) {
+    debug_assert!(w <= STRIDED_COL_TILE);
+    let mut max_tile = [f32::NEG_INFINITY; STRIDED_COL_TILE];
+    let mut sum_tile = [0.0f32; STRIDED_COL_TILE];
+    let max_s = &mut max_tile[..w];
+    let sum_s = &mut sum_tile[..w];
+
+    for a in 0..axis_dim {
+        let row = &x[slab_base + a * inner + col..slab_base + a * inner + col + w];
+        for (m, &v) in max_s.iter_mut().zip(row) {
+            if v > *m {
+                *m = v;
+            }
+        }
+    }
+    for a in 0..axis_dim {
+        let off = slab_base + a * inner + col;
+        let row = &x[off..off + w];
+        let out_row = &mut out[off..off + w];
+        for ((slot, s), (&v, &m)) in out_row
+            .iter_mut()
+            .zip(sum_s.iter_mut())
+            .zip(row.iter().zip(max_s.iter()))
+        {
+            let e = (v - m).exp();
+            slot.write(e);
+            *s += e;
+        }
+    }
+    let mut inv_tile = [0.0f32; STRIDED_COL_TILE];
+    let inv_s = &mut inv_tile[..w];
+    for (inv, &s) in inv_s.iter_mut().zip(sum_s.iter()) {
+        *inv = 1.0 / s;
+    }
+    for a in 0..axis_dim {
+        let off = slab_base + a * inner + col;
+        let out_row = &mut out[off..off + w];
+        for (slot, &inv) in out_row.iter_mut().zip(inv_s.iter()) {
+            // SAFETY: the loop immediately above initialized every element in `out_row`.
+            let e = unsafe { slot.assume_init_read() };
+            slot.write(e * inv);
+        }
+    }
+}
+
+fn softmax_strided_tile_in_place(
+    data: &mut [f32],
+    slab_base: usize,
+    col: usize,
+    w: usize,
+    axis_dim: usize,
+    inner: usize,
+) {
+    debug_assert!(w <= STRIDED_COL_TILE);
+    let mut max_tile = [f32::NEG_INFINITY; STRIDED_COL_TILE];
+    let mut sum_tile = [0.0f32; STRIDED_COL_TILE];
+    let max_s = &mut max_tile[..w];
+    let sum_s = &mut sum_tile[..w];
+
+    for a in 0..axis_dim {
+        let off = slab_base + a * inner + col;
+        let row = &data[off..off + w];
+        for (m, &v) in max_s.iter_mut().zip(row) {
+            if v > *m {
+                *m = v;
+            }
+        }
+    }
+    for a in 0..axis_dim {
+        let off = slab_base + a * inner + col;
+        let row = &mut data[off..off + w];
+        for ((slot, s), &m) in row.iter_mut().zip(sum_s.iter_mut()).zip(max_s.iter()) {
+            let e = (*slot - m).exp();
+            *slot = e;
+            *s += e;
+        }
+    }
+    let mut inv_tile = [0.0f32; STRIDED_COL_TILE];
+    let inv_s = &mut inv_tile[..w];
+    for (inv, &s) in inv_s.iter_mut().zip(sum_s.iter()) {
+        *inv = 1.0 / s;
+    }
+    for a in 0..axis_dim {
+        let off = slab_base + a * inner + col;
+        let row = &mut data[off..off + w];
+        for (slot, &inv) in row.iter_mut().zip(inv_s.iter()) {
+            *slot *= inv;
+        }
+    }
+}
+
 /// The admitted snapshot is dense; reduction groups are disjoint and finish
 /// their maximum before overwriting any source element. Each exponential then
 /// reads only its own original input, followed by normalization of that group.
@@ -1200,7 +1301,7 @@ fn softmax_slices_in_place(data: &mut [f32], outer: usize, axis_dim: usize, inne
     if inner == 1 {
         scale_mask_softmax_rows(data, outer, axis_dim, 1.0, None);
     } else {
-        softmax_strided_slices(data, |lane, index| lane[index], outer, axis_dim, inner);
+        softmax_strided_slices_in_place(data, outer, axis_dim, inner);
     }
 }
 
@@ -1211,62 +1312,176 @@ fn softmax_strided_slices_uninit(
     axis_dim: usize,
     inner: usize,
 ) {
+    let slab_len = axis_dim * inner;
+    let tiles_per_outer = inner.div_ceil(STRIDED_COL_TILE);
+    #[cfg(not(miri))]
+    {
+        let total_elems = outer.saturating_mul(slab_len);
+        let total_tiles = outer.saturating_mul(tiles_per_outer);
+        if total_tiles >= 2
+            && total_elems >= MIN_PARALLEL_SOFTMAX_ELEMENTS
+            && crate::task_runtime::caller_has_standard_fp_mode()
+        {
+            let tile_bytes = axis_dim
+                .saturating_mul(inner.min(STRIDED_COL_TILE))
+                .saturating_mul(size_of::<f32>())
+                .max(1);
+            let min_tiles = (ROW_TILE_BYTES / tile_bytes).clamp(1, total_tiles);
+            if total_tiles / min_tiles >= 2 {
+                let x_sync = crate::strided::SyncConstPtr(x.as_ptr());
+                let out_sync = crate::strided::SyncMutPtr(out.as_mut_ptr());
+                crate::task_runtime::for_each_range(total_tiles, min_tiles, |start, end| {
+                    let _fp_guard = crate::task_runtime::StandardFpModeGuard::enter();
+                    let xp = x_sync.as_ptr();
+                    let op = out_sync.as_ptr();
+                    for tile_idx in start..end {
+                        let o = tile_idx / tiles_per_outer;
+                        let col = (tile_idx % tiles_per_outer) * STRIDED_COL_TILE;
+                        let w = (inner - col).min(STRIDED_COL_TILE);
+                        let slab_base = o * slab_len;
+                        // SAFETY: `(o, col..col+w)` tiles partition `out` disjointly across
+                        // workers; each worker reads only its own tile in `x` and writes only
+                        // its own tile in `out`, within `0..outer * slab_len`.
+                        unsafe {
+                            let mut max_tile = [f32::NEG_INFINITY; STRIDED_COL_TILE];
+                            let mut sum_tile = [0.0f32; STRIDED_COL_TILE];
+                            let max_s = &mut max_tile[..w];
+                            let sum_s = &mut sum_tile[..w];
+                            for a in 0..axis_dim {
+                                let row = std::slice::from_raw_parts(
+                                    xp.add(slab_base + a * inner + col),
+                                    w,
+                                );
+                                for (m, &v) in max_s.iter_mut().zip(row) {
+                                    if v > *m {
+                                        *m = v;
+                                    }
+                                }
+                            }
+                            for a in 0..axis_dim {
+                                let off = slab_base + a * inner + col;
+                                let row = std::slice::from_raw_parts(xp.add(off), w);
+                                let out_row = std::slice::from_raw_parts_mut(op.add(off), w);
+                                for ((slot, s), (&v, &m)) in out_row
+                                    .iter_mut()
+                                    .zip(sum_s.iter_mut())
+                                    .zip(row.iter().zip(max_s.iter()))
+                                {
+                                    let e = (v - m).exp();
+                                    slot.write(e);
+                                    *s += e;
+                                }
+                            }
+                            let mut inv_tile = [0.0f32; STRIDED_COL_TILE];
+                            let inv_s = &mut inv_tile[..w];
+                            for (inv, &s) in inv_s.iter_mut().zip(sum_s.iter()) {
+                                *inv = 1.0 / s;
+                            }
+                            for a in 0..axis_dim {
+                                let off = slab_base + a * inner + col;
+                                let out_row = std::slice::from_raw_parts_mut(op.add(off), w);
+                                for (slot, &inv) in out_row.iter_mut().zip(inv_s.iter()) {
+                                    let e = slot.assume_init_read();
+                                    slot.write(e * inv);
+                                }
+                            }
+                        }
+                    }
+                });
+                return;
+            }
+        }
+    }
     for o in 0..outer {
-        for i in 0..inner {
-            let base = o * axis_dim * inner + i;
-            let mut max = f32::NEG_INFINITY;
-            for a in 0..axis_dim {
-                let v = x[base + a * inner];
-                if v > max {
-                    max = v;
-                }
-            }
-            let mut sum = 0.0f32;
-            for a in 0..axis_dim {
-                let e = (x[base + a * inner] - max).exp();
-                out[base + a * inner].write(e);
-                sum += e;
-            }
-            let inv = 1.0 / sum;
-            for a in 0..axis_dim {
-                // SAFETY: the loop immediately above initialized `out[base + a * inner]`.
-                let slot = &mut out[base + a * inner];
-                let e = unsafe { slot.assume_init_read() };
-                slot.write(e * inv);
-            }
+        let slab_base = o * slab_len;
+        for tile in 0..tiles_per_outer {
+            let col = tile * STRIDED_COL_TILE;
+            let w = (inner - col).min(STRIDED_COL_TILE);
+            softmax_strided_tile_uninit(x, out, slab_base, col, w, axis_dim, inner);
         }
     }
 }
 
-// Share the exact original arithmetic with borrowed-input execution. Static
-// accessors avoid shared/mutable slice aliasing and per-element dynamic calls.
-fn softmax_strided_slices(
-    out: &mut [f32],
-    read: impl Fn(&[f32], usize) -> f32,
-    outer: usize,
-    axis_dim: usize,
-    inner: usize,
-) {
+fn softmax_strided_slices_in_place(data: &mut [f32], outer: usize, axis_dim: usize, inner: usize) {
+    let slab_len = axis_dim * inner;
+    let tiles_per_outer = inner.div_ceil(STRIDED_COL_TILE);
+    #[cfg(not(miri))]
+    {
+        let total_elems = outer.saturating_mul(slab_len);
+        let total_tiles = outer.saturating_mul(tiles_per_outer);
+        if total_tiles >= 2
+            && total_elems >= MIN_PARALLEL_SOFTMAX_ELEMENTS
+            && crate::task_runtime::caller_has_standard_fp_mode()
+        {
+            let tile_bytes = axis_dim
+                .saturating_mul(inner.min(STRIDED_COL_TILE))
+                .saturating_mul(size_of::<f32>())
+                .max(1);
+            let min_tiles = (ROW_TILE_BYTES / tile_bytes).clamp(1, total_tiles);
+            if total_tiles / min_tiles >= 2 {
+                let data_sync = crate::strided::SyncMutPtr(data.as_mut_ptr());
+                crate::task_runtime::for_each_range(total_tiles, min_tiles, |start, end| {
+                    let _fp_guard = crate::task_runtime::StandardFpModeGuard::enter();
+                    let dp = data_sync.as_ptr();
+                    for tile_idx in start..end {
+                        let o = tile_idx / tiles_per_outer;
+                        let col = (tile_idx % tiles_per_outer) * STRIDED_COL_TILE;
+                        let w = (inner - col).min(STRIDED_COL_TILE);
+                        let slab_base = o * slab_len;
+                        // SAFETY: `(o, col..col+w)` tiles partition `data` disjointly across
+                        // workers within `0..outer * slab_len`.
+                        unsafe {
+                            let mut max_tile = [f32::NEG_INFINITY; STRIDED_COL_TILE];
+                            let mut sum_tile = [0.0f32; STRIDED_COL_TILE];
+                            let max_s = &mut max_tile[..w];
+                            let sum_s = &mut sum_tile[..w];
+                            for a in 0..axis_dim {
+                                let row = std::slice::from_raw_parts(
+                                    dp.add(slab_base + a * inner + col),
+                                    w,
+                                );
+                                for (m, &v) in max_s.iter_mut().zip(row) {
+                                    if v > *m {
+                                        *m = v;
+                                    }
+                                }
+                            }
+                            for a in 0..axis_dim {
+                                let off = slab_base + a * inner + col;
+                                let row = std::slice::from_raw_parts_mut(dp.add(off), w);
+                                for ((slot, s), &m) in
+                                    row.iter_mut().zip(sum_s.iter_mut()).zip(max_s.iter())
+                                {
+                                    let e = (*slot - m).exp();
+                                    *slot = e;
+                                    *s += e;
+                                }
+                            }
+                            let mut inv_tile = [0.0f32; STRIDED_COL_TILE];
+                            let inv_s = &mut inv_tile[..w];
+                            for (inv, &s) in inv_s.iter_mut().zip(sum_s.iter()) {
+                                *inv = 1.0 / s;
+                            }
+                            for a in 0..axis_dim {
+                                let off = slab_base + a * inner + col;
+                                let row = std::slice::from_raw_parts_mut(dp.add(off), w);
+                                for (slot, &inv) in row.iter_mut().zip(inv_s.iter()) {
+                                    *slot *= inv;
+                                }
+                            }
+                        }
+                    }
+                });
+                return;
+            }
+        }
+    }
     for o in 0..outer {
-        for i in 0..inner {
-            let base = o * axis_dim * inner + i;
-            let mut max = f32::NEG_INFINITY;
-            for a in 0..axis_dim {
-                let v = read(out, base + a * inner);
-                if v > max {
-                    max = v;
-                }
-            }
-            let mut sum = 0.0f32;
-            for a in 0..axis_dim {
-                let e = (read(out, base + a * inner) - max).exp();
-                out[base + a * inner] = e;
-                sum += e;
-            }
-            let inv = 1.0 / sum;
-            for a in 0..axis_dim {
-                out[base + a * inner] *= inv;
-            }
+        let slab_base = o * slab_len;
+        for tile in 0..tiles_per_outer {
+            let col = tile * STRIDED_COL_TILE;
+            let w = (inner - col).min(STRIDED_COL_TILE);
+            softmax_strided_tile_in_place(data, slab_base, col, w, axis_dim, inner);
         }
     }
 }
@@ -2442,6 +2657,95 @@ mod native_row_boundaries {
         for row in got_bf16.chunks_exact(11) {
             let sum: f32 = row.iter().sum();
             assert!((sum - 1.0).abs() <= 1e-5, "bf16->f32 sum={sum}");
+        }
+    }
+
+    #[test]
+    fn softmax_strided_tiled_and_parallel_paths_are_bit_exact() {
+        // Test both outer==1 wide spatial (`[1, 8, 2560]` > 16K elems, splits across tiles)
+        // and outer>1 multi-slab (`[4, 6, 700]` > 16K elems), plus NaN/Inf lanes,
+        // across both uninit disjoint output and in-place paths.
+        let shapes = if cfg!(miri) {
+            [(1usize, 4usize, 140usize), (2, 3, 135)]
+        } else {
+            [(1usize, 8usize, 2560usize), (4, 6, 700)]
+        };
+        for (outer, axis_dim, inner) in shapes {
+            let total = outer * axis_dim * inner;
+            let mut src: Vec<f32> = (0..total)
+                .map(|i| ((i % 113) as f32 - 56.5) * 0.15)
+                .collect();
+            // Inject NaN, -Inf, +Inf, and all--Inf edge columns to verify exact propagation.
+            src[3] = f32::NAN;
+            src[axis_dim * inner - inner + 5] = f32::NEG_INFINITY;
+            src[7] = f32::INFINITY;
+            for a in 0..axis_dim {
+                src[a * inner + 9] = f32::NEG_INFINITY;
+            }
+
+            let mut expected = vec![0.0f32; total];
+            for o in 0..outer {
+                for i in 0..inner {
+                    let base = o * axis_dim * inner + i;
+                    let mut max = f32::NEG_INFINITY;
+                    for a in 0..axis_dim {
+                        let v = src[base + a * inner];
+                        if v > max {
+                            max = v;
+                        }
+                    }
+                    let mut sum = 0.0f32;
+                    for a in 0..axis_dim {
+                        let e = (src[base + a * inner] - max).exp();
+                        expected[base + a * inner] = e;
+                        sum += e;
+                    }
+                    let inv = 1.0 / sum;
+                    for a in 0..axis_dim {
+                        expected[base + a * inner] *= inv;
+                    }
+                }
+            }
+
+            let mut uninit = vec![MaybeUninit::<f32>::uninit(); total];
+            softmax_strided_slices_uninit(&src, &mut uninit, outer, axis_dim, inner);
+            let got_uninit: Vec<f32> = uninit
+                .into_iter()
+                .map(|slot| unsafe { slot.assume_init() })
+                .collect();
+
+            let mut inplace = src.clone();
+            softmax_strided_slices_in_place(&mut inplace, outer, axis_dim, inner);
+
+            for idx in 0..total {
+                let want = expected[idx];
+                if want.is_nan() {
+                    assert!(got_uninit[idx].is_nan(), "uninit NaN mismatch at {idx}");
+                    assert!(inplace[idx].is_nan(), "inplace NaN mismatch at {idx}");
+                } else if cfg!(miri) && want.is_finite() {
+                    assert!(
+                        (got_uninit[idx] - want).abs() <= 1e-5,
+                        "uninit miri mismatch at {idx}: {} vs {want}",
+                        got_uninit[idx]
+                    );
+                    assert!(
+                        (inplace[idx] - want).abs() <= 1e-5,
+                        "inplace miri mismatch at {idx}: {} vs {want}",
+                        inplace[idx]
+                    );
+                } else {
+                    assert_eq!(
+                        got_uninit[idx].to_bits(),
+                        want.to_bits(),
+                        "uninit bit mismatch at {idx} ({outer}x{axis_dim}x{inner})"
+                    );
+                    assert_eq!(
+                        inplace[idx].to_bits(),
+                        want.to_bits(),
+                        "inplace bit mismatch at {idx} ({outer}x{axis_dim}x{inner})"
+                    );
+                }
+            }
         }
     }
 }

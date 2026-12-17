@@ -340,11 +340,7 @@ impl Kernel for SqueezeKernel {
         let mut removed = [false; 8];
         if let Some(axes) = axes {
             for &raw in axes {
-                let axis = if raw < 0 { raw + rank as i64 } else { raw };
-                if axis < 0 || axis >= rank as i64 {
-                    return None;
-                }
-                let idx = axis as usize;
+                let idx = super::try_resolve_axis(raw, rank)?;
                 if removed[idx] || shape[idx] != 1 {
                     return None;
                 }

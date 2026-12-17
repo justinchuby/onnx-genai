@@ -14,6 +14,8 @@ on:
       - crates/onnx-runtime-memory/**
       - crates/onnx-runtime-memory-api/**
       - crates/onnx-runtime-dlpack/**
+      - crates/onnx-runtime-qnn-sys/**
+      - crates/onnx-runtime-ep-qnn/**
   push:
     branches:
       - main
@@ -30,6 +32,8 @@ on:
       - crates/onnx-runtime-memory/**
       - crates/onnx-runtime-memory-api/**
       - crates/onnx-runtime-dlpack/**
+      - crates/onnx-runtime-qnn-sys/**
+      - crates/onnx-runtime-ep-qnn/**
   schedule:
     - cron: "17 10 * * 1"
   workflow_dispatch:
@@ -189,6 +193,57 @@ jobs:
           # green only because those are *local* pools that join on drop.
           run_miri "onnx-runtime-ep-cpu task runtime concurrent retag" \
             env MIRIFLAGS="-Zmiri-disable-isolation -Zmiri-num-cpus=4 -Zmiri-ignore-leaks" cargo +nightly miri test --locked -p onnx-runtime-ep-cpu --lib task_runtime::tests::concurrent_tasks_retag_only_their_own_range
+          run_miri "onnx-runtime-ep-cpu parallel sequence scan aliasing" \
+            env ONNX_GENAI_CPU_TASK_THREADS=4 MIRIFLAGS="-Zmiri-disable-isolation -Zmiri-num-cpus=4 -Zmiri-strict-provenance -Zmiri-ignore-leaks" cargo +nightly miri test --locked -p onnx-runtime-ep-cpu --lib kernels::sequence::log_cum_sum_exp_tests::cumsum_cumprod_logcumsumexp_parallel_row_and_tiled_inplace_aliasing
+          run_miri "onnx-runtime-ep-cpu parallel topk aliasing" \
+            env ONNX_GENAI_CPU_TASK_THREADS=4 MIRIFLAGS="-Zmiri-disable-isolation -Zmiri-num-cpus=4 -Zmiri-strict-provenance -Zmiri-ignore-leaks" cargo +nightly miri test --locked -p onnx-runtime-ep-cpu --lib kernels::selection::tests::topk_all_selection_strategies_validation_and_parallel_aliasing
+          run_miri "onnx-runtime-ep-cpu parallel indexing aliasing" \
+            env ONNX_GENAI_CPU_TASK_THREADS=4 MIRIFLAGS="-Zmiri-disable-isolation -Zmiri-num-cpus=4 -Zmiri-strict-provenance -Zmiri-ignore-leaks" cargo +nightly miri test --locked -p onnx-runtime-ep-cpu --lib kernels::indexing::tests::indexing_overflow_inplace_subshape_and_parallel_aliasing
+          run_miri "onnx-runtime-ep-cpu parallel resize aliasing" \
+            env ONNX_GENAI_CPU_TASK_THREADS=4 MIRIFLAGS="-Zmiri-disable-isolation -Zmiri-num-cpus=4 -Zmiri-strict-provenance -Zmiri-ignore-leaks" cargo +nightly miri test --locked -p onnx-runtime-ep-cpu --lib kernels::resize::tests::resize_parallel_task_runtime_modes_validation_and_miri_aliasing
+          run_miri "onnx-runtime-ep-cpu parallel pooling aliasing" \
+            env ONNX_GENAI_CPU_TASK_THREADS=4 MIRIFLAGS="-Zmiri-disable-isolation -Zmiri-num-cpus=4 -Zmiri-strict-provenance -Zmiri-ignore-leaks" cargo +nightly miri test --locked -p onnx-runtime-ep-cpu --lib kernels::pooling::tests::pooling_f64_precision_validation_overlap_2d_and_parallel_miri_aliasing
+          run_miri "onnx-runtime-ep-cpu parallel col2im and grid_sample aliasing" \
+            env ONNX_GENAI_CPU_TASK_THREADS=4 MIRIFLAGS="-Zmiri-disable-isolation -Zmiri-num-cpus=4 -Zmiri-strict-provenance -Zmiri-ignore-leaks" cargo +nightly miri test --locked -p onnx-runtime-ep-cpu --lib _f64_precision_aliased_staging_and_parallel_miri
+          run_miri "onnx-runtime-ep-cpu parallel roi_align aliasing" \
+            env ONNX_GENAI_CPU_TASK_THREADS=4 MIRIFLAGS="-Zmiri-disable-isolation -Zmiri-num-cpus=4 -Zmiri-strict-provenance -Zmiri-ignore-leaks" cargo +nightly miri test --locked -p onnx-runtime-ep-cpu --lib kernels::roi_align::tests::roi_align_parallel_direct_write_aliased_and_miri
+          run_miri "onnx-runtime-ep-cpu parallel space_depth/center_crop_pad/reverse_sequence/compress aliasing" \
+            env ONNX_GENAI_CPU_TASK_THREADS=4 MIRIFLAGS="-Zmiri-disable-isolation -Zmiri-num-cpus=4 -Zmiri-strict-provenance -Zmiri-ignore-leaks" cargo +nightly miri test --locked -p onnx-runtime-ep-cpu --lib -- \
+              kernels::space_depth::tests::space_depth_parallel_uninit_and_aliased_miri \
+              kernels::center_crop_pad::tests::center_crop_pad_validation_duplicate_axes_empty_and_aliased_miri \
+              kernels::reverse_sequence::tests::reverse_sequence_parallel_inplace_and_disjoint_miri \
+              kernels::compress::tests::compress_host_validation_uninit_and_aliased_miri
+          run_miri "onnx-runtime-ep-cpu parallel bitshift/bitwise/eye_like/max_unpool aliasing" \
+            env ONNX_GENAI_CPU_TASK_THREADS=4 MIRIFLAGS="-Zmiri-disable-isolation -Zmiri-num-cpus=4 -Zmiri-strict-provenance -Zmiri-ignore-leaks" cargo +nightly miri test --locked -p onnx-runtime-ep-cpu --lib -- \
+              kernels::bitshift::tests::u64_bitshift_counts_above_u32_max_do_not_truncate_and_parallel_miri \
+              kernels::bitwise::tests::bitwise_parallel_inplace_uninit_and_aliased_miri \
+              kernels::eye_like::tests::eye_like_direct_uninit_and_host_validation_miri \
+              kernels::max_unpool::tests::max_unpool_host_validation_uninit_direct_write_and_aliased_miri
+          run_miri "onnx-runtime-ep-cpu parallel tensor_scatter/bit_cast/is_inf/is_nan/window/affine_grid aliasing" \
+            env ONNX_GENAI_CPU_TASK_THREADS=4 MIRIFLAGS="-Zmiri-disable-isolation -Zmiri-num-cpus=4 -Zmiri-strict-provenance -Zmiri-ignore-leaks" cargo +nightly miri test --locked -p onnx-runtime-ep-cpu --lib -- \
+              kernels::tensor_scatter::tests::tensor_scatter_inplace_disjoint_uninit_overlapping_update_and_host_miri \
+              kernels::bit_cast::tests::bitcast_rejects_non_host_and_handles_uninit_and_overlap_miri \
+              kernels::is_inf::tests::is_inf_parallel_uninit_aliased_shape_and_host_miri \
+              kernels::is_nan::tests::is_nan_parallel_uninit_aliased_shape_and_host_miri \
+              kernels::window::tests::window_rejects_truncated_output_datatype_non_host_and_writes_uninit_miri \
+              kernels::affine_grid::tests::affine_grid_parallel_uninit_validation_and_host_miri
+          run_miri "onnx-runtime-ep-cpu parallel dropout/random/det/nll_loss/bit_packing aliasing" \
+            env ONNX_GENAI_CPU_TASK_THREADS=4 MIRIFLAGS="-Zmiri-disable-isolation -Zmiri-num-cpus=4 -Zmiri-strict-provenance -Zmiri-ignore-leaks" cargo +nightly miri test --locked -p onnx-runtime-ep-cpu --lib -- \
+              kernels::dropout::tests::dropout_inplace_disjoint_uninit_overlapping_and_host_miri \
+              kernels::random::tests::random_parallel_uninit_deterministic_and_host_miri \
+              kernels::det::tests::det_parallel_uninit_aliased_and_host_miri \
+              kernels::negative_log_likelihood_loss::tests::nll_loss_host_validation_uninit_transactional_and_aliased_miri \
+              kernels::bit_packing::tests::bit_packing_host_validation_uninit_transactional_and_aliased_miri
+          run_miri "onnx-runtime-ep-cpu parallel quantization/matrix_ops aliasing" \
+            env ONNX_GENAI_CPU_TASK_THREADS=4 MIRIFLAGS="-Zmiri-disable-isolation -Zmiri-num-cpus=4 -Zmiri-strict-provenance -Zmiri-ignore-leaks" cargo +nightly miri test --locked -p onnx-runtime-ep-cpu --lib -- \
+              kernels::quantization::tests::quantization_saturating_add_parallel_uninit_and_host_miri \
+              kernels::matrix_ops::tests::matrix_ops_cdist_inverse_parallel_uninit_transactional_and_host_miri
+          run_miri "onnx-runtime-ep-cpu identity/shape/constant/unsqueeze uninit and aliasing" \
+            env ONNX_GENAI_CPU_TASK_THREADS=4 MIRIFLAGS="-Zmiri-disable-isolation -Zmiri-num-cpus=4 -Zmiri-strict-provenance -Zmiri-ignore-leaks" cargo +nightly miri test --locked -p onnx-runtime-ep-cpu --lib -- \
+              kernels::identity::tests::identity_inplace_uninit_and_dtype_shape_guard_miri \
+              kernels::shape::tests::shape_direct_uninit_host_and_shape_validation_miri \
+              kernels::constant::tests::constant_host_validation_uninit_and_dtype_shape_guard_miri \
+              kernels::unsqueeze::tests::unsqueeze_validates_axes_duplicates_oob_host_and_uninit_miri
           # The lib step above covers the pool's own unsafe. It does not cover
           # `tests/`, and that is the gap #1377 actually escaped through: every
           # other step in this lane is `--lib`, so an integration test could
@@ -299,3 +354,9 @@ jobs:
             run_miri "onnx-runtime-capi ${filter}" \
               env MIRIFLAGS=-Zmiri-disable-isolation cargo +nightly miri test --locked -p onnx-runtime-capi --test capi "$filter"
           done
+
+          # onnx-runtime-ep-qnn exercises raw Qualcomm QAIRT C vtable FFI, pinned
+          # Qnn_Tensor_t/Qnn_OpConfig_t descriptors, zero-allocation PreparedRawIo,
+          # and cross-session QnnSharedContext binary round-trips via a mock C vtable.
+          run_miri "onnx-runtime-ep-qnn" \
+            cargo +nightly miri test --locked -p onnx-runtime-ep-qnn --lib

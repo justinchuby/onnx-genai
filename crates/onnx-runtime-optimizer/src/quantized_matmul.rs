@@ -156,7 +156,9 @@ impl OptimizationPass for AffineMatMulFusion {
                 }
                 continue;
             };
-            if !self.accepts(pattern.k, pattern.n, pattern.single_row)
+            if pattern.bits != 4
+                || pattern.compute_dtype != DataType::Float32
+                || !self.accepts(pattern.k, pattern.n, pattern.single_row)
                 || self.single_row_only && pattern.block > i32::MAX as usize
             {
                 continue;

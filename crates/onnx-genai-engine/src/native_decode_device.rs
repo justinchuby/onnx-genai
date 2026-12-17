@@ -109,6 +109,33 @@ impl NativeDecodeDevice {
             | NativeDecodeDevice::TrustedDevicePlugin(_) => None,
         }
     }
+
+    /// Whether bare GGUF graph import can admit original keyed mappings and
+    /// run directly on this decode device in the current build.
+    #[cfg(feature = "native-backend")]
+    #[must_use]
+    pub(crate) fn supports_bare_gguf_import(&self) -> bool {
+        match self {
+            NativeDecodeDevice::Cpu
+            | NativeDecodeDevice::HybridExperts { .. }
+            | NativeDecodeDevice::Plugin { .. } => true,
+            NativeDecodeDevice::Cuda { .. } => cfg!(feature = "native-cuda"),
+            NativeDecodeDevice::TrustedDevicePlugin(_) => false,
+        }
+    }
+
+    /// Whether this decode session route supplies the host-bound `valid_tokens`
+    /// step input used by padded recurrent/QSA prefill buckets.
+    #[cfg(feature = "native-backend")]
+    #[must_use]
+    pub(crate) fn admits_host_valid_tokens(&self) -> bool {
+        match self {
+            NativeDecodeDevice::Cpu
+            | NativeDecodeDevice::HybridExperts { .. }
+            | NativeDecodeDevice::Plugin { .. } => true,
+            NativeDecodeDevice::Cuda { .. } | NativeDecodeDevice::TrustedDevicePlugin(_) => false,
+        }
+    }
 }
 
 /// Compile expert bodies against the same CPU Host owner used by the enclosing

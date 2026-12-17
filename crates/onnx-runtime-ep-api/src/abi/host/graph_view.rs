@@ -21,6 +21,11 @@ pub(in crate::abi) struct HostValueInfo<'resolver> {
     pub(super) type_info: HostTypeInfo,
     pub(super) initializer: Option<LazyInitializer<'resolver>>,
     pub(super) producer: Option<*const ort::OrtNode>,
+    pub(super) producer_output_index: usize,
+    pub(super) consumers: Vec<(*const ort::OrtNode, i64)>,
+    pub(super) is_graph_input: bool,
+    pub(super) is_graph_output: bool,
+    pub(super) is_from_outer_scope: bool,
     pub(super) is_constant_initializer: bool,
 }
 
@@ -100,6 +105,8 @@ pub(in crate::abi) struct HostNode<'resolver> {
 #[repr(C)]
 pub(in crate::abi) struct HostGraph<'resolver> {
     pub(in crate::abi) resource_domain: Option<crate::resources::ResourceDomain>,
+    pub(super) name: CString,
+    pub(super) model_path: Vec<OrtChar>,
     pub(super) ir_version: i64,
     pub(super) model_metadata: Arc<[onnx_runtime_ir::onnx::StringStringEntryProto]>,
     pub(super) opsets: Vec<(CString, i64)>,
@@ -223,6 +230,30 @@ impl HostSupportInfo {
     }
 }
 
+pub(super) fn encode_model_path(path: Option<&std::path::Path>) -> Vec<OrtChar> {
+    let Some(path) = path else {
+        return vec![0 as OrtChar];
+    };
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        path.as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    }
+    #[cfg(not(windows))]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        path.as_os_str()
+            .as_bytes()
+            .iter()
+            .map(|&b| b as OrtChar)
+            .chain(std::iter::once(0 as OrtChar))
+            .collect()
+    }
+}
+
 /// Model metadata and lexical bindings inherited by one projected scope.
 pub(super) struct HostGraphScope<'a, 'resolver> {
     pub(super) initializer_resolver:
@@ -232,6 +263,7 @@ pub(super) struct HostGraphScope<'a, 'resolver> {
     pub(super) values: &'a HashMap<String, *const ort::OrtValueInfo>,
     pub(super) ir_version: Option<i64>,
     pub(super) model_metadata: Arc<[onnx_runtime_ir::onnx::StringStringEntryProto]>,
+    pub(super) model_path: Option<&'a std::path::Path>,
 }
 
 // ORT reserves an empty value name for an absent optional input. Every live
@@ -410,6 +442,17 @@ impl<'resolver> HostGraph<'resolver> {
             &'resolver dyn onnx_runtime_ir::graph_rewrite::InitializerResolver,
         >,
     ) -> std::result::Result<Self, String> {
+        Self::new_with_model_path(graph, resource_domain, initializer_resolver, None)
+    }
+
+    pub(in crate::abi) fn new_with_model_path(
+        graph: &Graph,
+        resource_domain: Option<crate::resources::ResourceDomain>,
+        initializer_resolver: Option<
+            &'resolver dyn onnx_runtime_ir::graph_rewrite::InitializerResolver,
+        >,
+        model_path: Option<&std::path::Path>,
+    ) -> std::result::Result<Self, String> {
         let order = graph.topological_order().map_err(|err| {
             format!("cannot expose graph to plugin because topological ordering failed: {err}")
         })?;
@@ -426,10 +469,12 @@ impl<'resolver> HostGraph<'resolver> {
                 ir_version: None,
                 model_metadata: graph.model_metadata_props.clone(),
                 resource_domain,
+                model_path,
             },
         )
     }
 
+    #[cfg(test)]
     pub(in crate::abi) fn new_for_claim(
         graph: &Graph,
         claim: &SubgraphClaim,
@@ -437,6 +482,24 @@ impl<'resolver> HostGraph<'resolver> {
         initializer_resolver: Option<
             &'resolver dyn onnx_runtime_ir::graph_rewrite::InitializerResolver,
         >,
+    ) -> std::result::Result<Self, String> {
+        Self::new_for_claim_with_model_path(
+            graph,
+            claim,
+            resource_domain,
+            initializer_resolver,
+            None,
+        )
+    }
+
+    pub(in crate::abi) fn new_for_claim_with_model_path(
+        graph: &Graph,
+        claim: &SubgraphClaim,
+        resource_domain: Option<crate::resources::ResourceDomain>,
+        initializer_resolver: Option<
+            &'resolver dyn onnx_runtime_ir::graph_rewrite::InitializerResolver,
+        >,
+        model_path: Option<&std::path::Path>,
     ) -> std::result::Result<Self, String> {
         let selected: HashSet<NodeId> = claim.node_ids.iter().copied().collect();
         let order = graph
@@ -460,6 +523,7 @@ impl<'resolver> HostGraph<'resolver> {
                 ir_version: None,
                 model_metadata: graph.model_metadata_props.clone(),
                 resource_domain,
+                model_path,
             },
         )
     }
@@ -496,6 +560,8 @@ impl<'resolver> HostGraph<'resolver> {
                 required.extend(values.iter().copied());
             }
         }
+        let graph_input_set: HashSet<ValueId> = graph_inputs.iter().copied().collect();
+        let graph_output_set: HashSet<ValueId> = graph_outputs.iter().copied().collect();
         let mut values: HashMap<ValueId, Box<HostValueInfo>> = HashMap::new();
         for (value_id, value) in graph.values().iter() {
             let initializer = graph
@@ -507,6 +573,14 @@ impl<'resolver> HostGraph<'resolver> {
                     resolver: inherited.initializer_resolver,
                     materialized: std::sync::OnceLock::new(),
                 });
+            let is_from_outer_scope = depth > 0
+                && value.producer().is_none()
+                && !graph_input_set.contains(&value_id)
+                && !graph.is_initializer(value_id)
+                && value
+                    .name
+                    .as_ref()
+                    .is_some_and(|name| inherited.values.contains_key(name));
             values.insert(
                 value_id,
                 Box::new(HostValueInfo {
@@ -515,6 +589,11 @@ impl<'resolver> HostGraph<'resolver> {
                     type_info: HostTypeInfo::for_value(graph, value)?,
                     initializer,
                     producer: None,
+                    producer_output_index: 0,
+                    consumers: Vec::new(),
+                    is_graph_input: graph_input_set.contains(&value_id),
+                    is_graph_output: graph_output_set.contains(&value_id),
+                    is_from_outer_scope,
                     is_constant_initializer: graph.is_constant_initializer(value_id),
                 }),
             );
@@ -637,6 +716,7 @@ impl<'resolver> HostGraph<'resolver> {
                             ir_version,
                             model_metadata: inherited.model_metadata.clone(),
                             resource_domain: inherited.resource_domain.clone(),
+                            model_path: inherited.model_path,
                         },
                     )
                     .map_err(|reason| format!("node {node_id:?} subgraph {attribute}: {reason}"))?,
@@ -648,9 +728,28 @@ impl<'resolver> HostGraph<'resolver> {
                 ));
             }
 
-            for output in node.output_values() {
-                if let Some(value) = values.get_mut(&output) {
+            for (output_idx, slot) in node.outputs().iter().enumerate() {
+                if let Some(output) = slot
+                    && let Some(value) = values.get_mut(output)
+                {
                     value.producer = Some(node_ptr);
+                    value.producer_output_index = output_idx;
+                }
+            }
+            for (input_idx, slot) in node.inputs().iter().enumerate() {
+                if let Some(input) = slot
+                    && let Some(value) = values.get_mut(input)
+                {
+                    value.consumers.push((node_ptr, input_idx as i64));
+                }
+            }
+            // ORT ValueInfo_GetValueConsumers also reports implicit subgraph
+            // captures with input index -1.
+            if let Some(captured) = captures.get(&node_id) {
+                for input in captured {
+                    if let Some(value) = values.get_mut(input) {
+                        value.consumers.push((node_ptr, -1));
+                    }
                 }
             }
             node_index.insert(node_id, nodes.len());
@@ -684,6 +783,8 @@ impl<'resolver> HostGraph<'resolver> {
             .collect::<std::result::Result<Vec<_>, String>>()?;
         opsets.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         Ok(Self {
+            name: c"main_graph".to_owned(),
+            model_path: encode_model_path(inherited.model_path),
             ir_version: ir_version.unwrap_or(0),
             model_metadata: inherited.model_metadata,
             resource_domain: inherited.resource_domain,
@@ -738,6 +839,11 @@ impl HostNode<'_> {
                 type_info: HostTypeInfo::for_value(graph, value)?,
                 initializer: None,
                 producer: None,
+                producer_output_index: 0,
+                consumers: Vec::new(),
+                is_graph_input: false,
+                is_graph_output: false,
+                is_from_outer_scope: false,
                 is_constant_initializer: false,
             }));
         }
@@ -776,6 +882,50 @@ impl HostNode<'_> {
 
     pub(in crate::abi) fn compute_context(&self) -> HostNodeComputeContext {
         HostNodeComputeContext(self.name.clone())
+    }
+
+    pub(in crate::abi) fn into_plugin_ep_context_node(self) -> crate::abi::PluginEpContextNode {
+        let inputs = self
+            .inputs
+            .iter()
+            .map(|&p| {
+                if p.is_null() {
+                    String::new()
+                } else {
+                    unsafe { &*p.cast::<HostValueInfo>() }
+                        .name
+                        .to_string_lossy()
+                        .into_owned()
+                }
+            })
+            .collect();
+        let outputs = self
+            .outputs
+            .iter()
+            .map(|&p| {
+                if p.is_null() {
+                    String::new()
+                } else {
+                    unsafe { &*p.cast::<HostValueInfo>() }
+                        .name
+                        .to_string_lossy()
+                        .into_owned()
+                }
+            })
+            .collect();
+        let attributes = self
+            .attrs
+            .into_iter()
+            .map(|a| (a.name.to_string_lossy().into_owned(), a.attr))
+            .collect();
+        crate::abi::PluginEpContextNode {
+            name: self.name.to_string_lossy().into_owned(),
+            op_type: self.op_type.to_string_lossy().into_owned(),
+            domain: self.domain.to_string_lossy().into_owned(),
+            inputs,
+            outputs,
+            attributes,
+        }
     }
 }
 

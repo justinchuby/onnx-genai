@@ -460,6 +460,21 @@ fn equal(a: &TensorData, b: &TensorData) -> bool {
     a.dtype == b.dtype && a.dims == b.dims && a.data == b.data
 }
 impl OpBuilder<'_> {
+    /// Fail closed before allocating large inline constant buffers that would
+    /// exceed the configured `Limits::max_inline_bytes` ceiling.
+    pub fn check_inline_budget(&self, needed_bytes: usize) -> Result<()> {
+        if self
+            .builder
+            .inline_bytes
+            .checked_add(needed_bytes)
+            .is_none_or(|n| n > self.builder.limits.max_inline_bytes)
+        {
+            return Err(invalid(
+                "planned inline constant allocation exceeds max_inline_bytes; reduce graph constants or increase the coarse limit",
+            ));
+        }
+        Ok(())
+    }
     /// Execute `f` with `segment` pushed onto the hierarchical node name scope
     /// (e.g., `/model/layers.0/self_attn/q_proj/Gemm`). Always pops on return.
     pub fn with_scope<T>(
