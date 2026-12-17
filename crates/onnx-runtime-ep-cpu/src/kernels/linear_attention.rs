@@ -375,13 +375,20 @@ impl Kernel for LinearAttentionKernel {
         // full-state copy on Qwen3.5. If it would alias an input (e.g. an
         // in-place present==past_state binding), fall back to an owned buffer so
         // the copy and the in-place updates stay sound.
-        let parallel_single_step = !cfg!(miri)
-            && batch * state_heads > 1
+        let in_rayon = crate::kernels::decoded_projection::in_explicit_rayon_pool();
+        let has_parallel_workers = if in_rayon {
+            rayon::current_num_threads() > 1
+        } else {
+            crate::task_runtime::can_parallelize()
+        };
+        let standard_fp_mode = crate::task_runtime::caller_has_standard_fp_mode();
+        let parallel_single_step = batch * state_heads > 1
             && seq == 1
             && state_per_head > 0
             && d_v > 0
             && trajectory.is_none()
-            && rayon::current_num_threads() > 1;
+            && has_parallel_workers
+            && standard_fp_mode;
 
         let mut owned_state;
         let (state, state_is_direct, deferred_init): (
@@ -507,9 +514,9 @@ impl Kernel for LinearAttentionKernel {
                 d_v
             };
             let init_ref = deferred_init.then_some(state_init.as_deref());
-            if !crate::kernels::decoded_projection::in_explicit_rayon_pool() {
-                let state_addr = state.as_mut_ptr() as usize;
-                let out_addr = output.as_mut_ptr() as usize;
+            if !in_rayon {
+                let state_base = crate::strided::SyncMutPtr(state.as_mut_ptr());
+                let out_base = crate::strided::SyncMutPtr(output.as_mut_ptr());
                 let q_ref = &q;
                 let k_ref = &k;
                 let v_ref = &v;
@@ -535,13 +542,11 @@ impl Kernel for LinearAttentionKernel {
                         let (head_state, head_out) = unsafe {
                             (
                                 std::slice::from_raw_parts_mut(
-                                    (state_addr as *mut std::mem::MaybeUninit<f32>)
-                                        .add(idx * state_per_head),
+                                    state_base.as_ptr().add(idx * state_per_head),
                                     state_per_head,
                                 ),
                                 std::slice::from_raw_parts_mut(
-                                    (out_addr as *mut std::mem::MaybeUninit<f32>)
-                                        .add(idx * out_per_kv_head),
+                                    out_base.as_ptr().add(idx * out_per_kv_head),
                                     out_per_kv_head,
                                 ),
                             )
@@ -590,10 +595,9 @@ impl Kernel for LinearAttentionKernel {
                         );
                     });
             }
-        } else if !cfg!(miri)
-            && batch * state_heads > 1
-            && (!crate::kernels::decoded_projection::in_explicit_rayon_pool()
-                || rayon::current_num_threads() > 1)
+        } else if batch * state_heads > 1
+            && has_parallel_workers
+            && standard_fp_mode
             && batch * state_heads * seq * d_k * d_v >= 64 * 1024
         {
             // SAFETY: when `!parallel_single_step`, `state` was fully initialized above.
@@ -602,24 +606,12 @@ impl Kernel for LinearAttentionKernel {
                 std::slice::from_raw_parts_mut(state.as_mut_ptr().cast::<f32>(), state_len)
             };
             use rayon::prelude::*;
-            #[derive(Clone, Copy)]
-            struct MutPtr<T>(*mut T);
-            impl<T> MutPtr<T> {
-                #[inline]
-                fn ptr(self) -> *mut T {
-                    self.0
-                }
-            }
-            // SAFETY: each (b, h_kv) task owns its disjoint state slice and
-            // writes strictly disjoint head columns of `output` and `trajectory`.
-            unsafe impl<T> Send for MutPtr<T> {}
-            unsafe impl<T> Sync for MutPtr<T> {}
-            let state_ptr = MutPtr(state_init_slice.as_mut_ptr());
-            let out_ptr = MutPtr(output.as_mut_ptr());
+            let state_ptr = crate::strided::SyncMutPtr(state_init_slice.as_mut_ptr());
+            let out_ptr = crate::strided::SyncMutPtr(output.as_mut_ptr());
             let out_len = output.len();
             let traj_ptr = trajectory
                 .as_deref_mut()
-                .map(|t| (MutPtr(t.as_mut_ptr()), t.len()));
+                .map(|t| (crate::strided::SyncMutPtr(t.as_mut_ptr()), t.len()));
             let q_ref = &q;
             let k_ref = &k;
             let v_ref = &v;
@@ -642,7 +634,7 @@ impl Kernel for LinearAttentionKernel {
                 // own `(row * state_heads + h_kv)` slice in `trajectory`.
                 unsafe {
                     let head_state = std::slice::from_raw_parts_mut(
-                        state_ptr.ptr().add(idx * state_per_head),
+                        state_ptr.as_ptr().add(idx * state_per_head),
                         state_per_head,
                     );
                     process_head_raw(
@@ -652,9 +644,9 @@ impl Kernel for LinearAttentionKernel {
                         v_ref,
                         decay_ref,
                         beta_ref,
-                        out_ptr.ptr(),
+                        out_ptr.as_ptr(),
                         out_len,
-                        traj_ptr.map(|(p, l)| (p.ptr(), l)),
+                        traj_ptr.map(|(p, l)| (p.as_ptr(), l)),
                         retrieved,
                         b,
                         h_kv,
@@ -664,7 +656,7 @@ impl Kernel for LinearAttentionKernel {
                 }
             };
             let total_heads = batch * state_heads;
-            if crate::kernels::decoded_projection::in_explicit_rayon_pool() {
+            if in_rayon {
                 (0..total_heads).into_par_iter().for_each(run_head);
             } else {
                 crate::task_runtime::for_each_range(total_heads, 1, |start, end| {
@@ -777,13 +769,53 @@ fn process_head_single_step(
 
     let state: &mut [f32] = match deferred_init {
         Some(None) => {
-            // Initial state is all zeros: decay and retrieval both stay zero.
-            // SAFETY: all-zero bytes represent valid `0.0f32`.
-            let state_len = state.len();
-            unsafe {
-                let ptr = state.as_mut_ptr().cast::<f32>();
-                std::ptr::write_bytes(ptr, 0, state_len);
-                std::slice::from_raw_parts_mut(ptr, state_len)
+            // Omitted initial state is semantically an all-zero tensor: only take
+            // the zero-fill shortcut when all decay factors and (for delta mode)
+            // key elements are finite so `0.0 * Inf`/`NaN` still propagates `NaN`.
+            let decays_finite = if let Some(sd) = scalar_decay {
+                sd.is_finite()
+            } else if let Some(pk) = per_key_decay {
+                pk.iter().all(|&d| d.exp().is_finite())
+            } else {
+                true
+            };
+            let keys_finite = !p.needs_delta || kt.iter().all(|&x| x.is_finite());
+            if decays_finite && keys_finite {
+                // SAFETY: all-zero bytes represent valid `0.0f32`.
+                let state_len = state.len();
+                unsafe {
+                    let ptr = state.as_mut_ptr().cast::<f32>();
+                    std::ptr::write_bytes(ptr, 0, state_len);
+                    std::slice::from_raw_parts_mut(ptr, state_len)
+                }
+            } else {
+                for i in 0..d_k {
+                    let s_row = &mut state[i * d_v..(i + 1) * d_v];
+                    let g = if let Some(sd) = scalar_decay {
+                        sd
+                    } else if let Some(pk) = per_key_decay {
+                        pk[i].exp()
+                    } else {
+                        1.0
+                    };
+                    let val = if p.needs_decay { 0.0f32 * g } else { 0.0f32 };
+                    if p.needs_delta {
+                        let ki = kt[i];
+                        for (s, r) in s_row.iter_mut().zip(retrieved.iter_mut()) {
+                            s.write(val);
+                            *r += val * ki;
+                        }
+                    } else {
+                        for s in s_row.iter_mut() {
+                            s.write(val);
+                        }
+                    }
+                }
+                let state_len = state.len();
+                // SAFETY: every element of `state` was written in the loop above.
+                unsafe {
+                    std::slice::from_raw_parts_mut(state.as_mut_ptr().cast::<f32>(), state_len)
+                }
             }
         }
         Some(Some(init)) => {
@@ -1583,6 +1615,85 @@ mod tests {
                 assert_eq!(outputs[2].numel(), 0);
             }
             assert_eq!(present_state.to_f32(), past);
+        }
+    }
+
+    #[test]
+    fn omitted_state_matches_explicit_zero_state_with_infinite_exp_decay() {
+        // Multi-head single-step (seq=1, kv_num_heads=2) enters the parallel single-step
+        // path; log-decay 100.0 exponentiates to +Inf, so `0.0 * +Inf = NaN` must match
+        // an explicit all-zero past_state tensor.
+        let mut node = Node::new(NodeId(0), "LinearAttention", vec![], vec![]);
+        node.version = Some(29);
+        node.attributes
+            .insert("q_num_heads".into(), Attribute::Int(2));
+        node.attributes
+            .insert("kv_num_heads".into(), Attribute::Int(2));
+        node.attributes.insert(
+            "update_rule".into(),
+            Attribute::String(b"gated_delta".to_vec()),
+        );
+        let k_op = LinearAttentionFactory.create(&node, &[]).unwrap();
+
+        let q = Owned::f32(&[1, 1, 4], &[0.5, -0.25, 0.25, 0.5]);
+        let kk = Owned::f32(&[1, 1, 4], &[0.25, 0.5, -0.5, 0.25]);
+        let v = Owned::f32(&[1, 1, 4], &[1.0, -1.0, 0.5, 2.0]);
+        let zero_st = Owned::zeros_f32(&[1, 2, 2, 2]);
+        let gd = Owned::f32(&[1, 1, 2], &[100.0, -0.5]); // head 0 exp(100) == +Inf
+        let bd = Owned::f32(&[1, 1, 2], &[0.5, 0.75]);
+
+        let mut out_omitted = Owned::zeros_f32(&[1, 1, 4]);
+        let mut st_omitted = Owned::zeros_f32(&[1, 2, 2, 2]);
+        k_op.execute(
+            &[
+                q.view(),
+                kk.view(),
+                v.view(),
+                TensorView::absent(onnx_runtime_ir::DataType::Float32),
+                gd.view(),
+                bd.view(),
+            ],
+            &mut [out_omitted.view_mut(), st_omitted.view_mut()],
+        )
+        .unwrap();
+
+        let mut out_zero = Owned::zeros_f32(&[1, 1, 4]);
+        let mut st_zero = Owned::zeros_f32(&[1, 2, 2, 2]);
+        k_op.execute(
+            &[
+                q.view(),
+                kk.view(),
+                v.view(),
+                zero_st.view(),
+                gd.view(),
+                bd.view(),
+            ],
+            &mut [out_zero.view_mut(), st_zero.view_mut()],
+        )
+        .unwrap();
+
+        for (i, (&got, &want)) in out_omitted
+            .to_f32()
+            .iter()
+            .zip(out_zero.to_f32().iter())
+            .enumerate()
+        {
+            assert!(
+                (got.is_nan() && want.is_nan()) || got.to_bits() == want.to_bits(),
+                "out[{i}]: omitted={got:?}, zero={want:?}"
+            );
+        }
+        assert!(out_omitted.to_f32()[0].is_nan());
+        for (i, (&got, &want)) in st_omitted
+            .to_f32()
+            .iter()
+            .zip(st_zero.to_f32().iter())
+            .enumerate()
+        {
+            assert!(
+                (got.is_nan() && want.is_nan()) || got.to_bits() == want.to_bits(),
+                "state[{i}]: omitted={got:?}, zero={want:?}"
+            );
         }
     }
 

@@ -322,6 +322,27 @@ pub fn planning_width() -> usize {
     built_pool().map_or_else(resolve_width_cached, TaskPool::width)
 }
 
+/// Whether a fan-out outside an explicit Rayon pool can use more than one
+/// worker, accounting for both an active ORT host pool and the native pool
+/// without building the native pool or mutating host probe state.
+pub(crate) fn can_parallelize() -> bool {
+    if testing::forced_serial() || host_parallel::in_host_task() || in_task() {
+        return false;
+    }
+    if host_parallel::current().is_some() && cached_host_parallelism() > 1 {
+        return true;
+    }
+    if let Some(pool) = built_pool() {
+        return pool.width() > 1;
+    }
+    if resolve_width_cached() > 1 {
+        return true;
+    }
+    // Before the native pool exists, an inferred width of 1 may reflect an
+    // earlier temporarily pinned caller; re-check live affinity before refusing.
+    resolve_width_live() > 1
+}
+
 /// Whether the calling thread uses the default IEEE-754 floating-point control
 /// mode (round-to-nearest-even, no FTZ/DAZ/DN/AHP/AH overrides).
 ///

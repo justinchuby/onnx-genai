@@ -2327,16 +2327,16 @@ fn prepare_activations<'a>(
     bytes: &'a mut [u8],
 ) -> Result<&'a [u8]> {
     let stride = k.div_ceil(QK_K) * ACTIVATION_BYTES;
-    if rows >= 8 && rows.saturating_mul(k) >= 32 * 1024 {
-        let base_ptr = bytes.as_mut_ptr() as usize;
+    if rows >= 8
+        && stride > 0
+        && rows.saturating_mul(k) >= 32 * 1024
+        && crate::task_runtime::caller_has_standard_fp_mode()
+    {
+        let active_bytes = &mut bytes[..rows * stride];
         let err_slot = std::sync::Mutex::new(None::<onnx_runtime_ep_api::EpError>);
-        let run_range = |start: usize, end: usize| {
-            for row in start..end {
-                // SAFETY: `[start..end]` are strictly disjoint across tasks and
-                // each row occupies `stride` bytes inside `bytes`.
-                let dst = unsafe {
-                    std::slice::from_raw_parts_mut((base_ptr as *mut u8).add(row * stride), stride)
-                };
+        let run_chunk = |row_start: usize, out_run: &mut [u8]| {
+            for (offset, dst) in out_run.chunks_exact_mut(stride).enumerate() {
+                let row = row_start + offset;
                 if let Err(e) = quantize_row(row, &input[row * k..(row + 1) * k], dst) {
                     let mut guard = err_slot.lock().unwrap();
                     if guard.is_none() {
@@ -2349,15 +2349,15 @@ fn prepare_activations<'a>(
         if crate::kernels::decoded_projection::in_explicit_rayon_pool() {
             use rayon::prelude::*;
             let tasks = rayon::current_num_threads().max(1).min(rows);
-            (0..tasks).into_par_iter().for_each(|task| {
-                let start = task * rows / tasks;
-                let end = (task + 1) * rows / tasks;
-                if start < end {
-                    run_range(start, end);
-                }
-            });
+            let rows_per_task = rows.div_ceil(tasks);
+            active_bytes
+                .par_chunks_mut(rows_per_task * stride)
+                .enumerate()
+                .for_each(|(task, out_run)| {
+                    run_chunk(task * rows_per_task, out_run);
+                });
         } else {
-            crate::task_runtime::for_each_range(rows, 1, run_range);
+            crate::task_runtime::chunk_runs_mut(active_bytes, stride, 1, run_chunk);
         }
         if let Some(e) = err_slot.into_inner().unwrap() {
             return Err(e);
