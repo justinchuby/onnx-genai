@@ -234,6 +234,12 @@ pub(crate) struct WorkerCounters {
     pub(crate) workflow_performance: RefCell<WorkflowPerformanceCounters>,
 }
 
+/// Cache key for immutable worker-shared scalar broadcast literals.
+pub(crate) type ScalarLiteralKey = (onnx_genai_model_io::DataType, Vec<u8>, Vec<i64>);
+
+/// Worker-local map of shared immutable scalar broadcast literals.
+pub(crate) type ScalarLiteralCache = HashMap<ScalarLiteralKey, Arc<onnx_genai_model_io::Value>>;
+
 /// Everything one worker mutates while it executes a plan (§3.2 storage under
 /// §3.3 access discipline).
 ///
@@ -258,6 +264,11 @@ pub(crate) struct WorkerRuntimeState {
     /// them: a `Value` has no back-reference to its allocator (§3.4).
     pub(crate) component_outputs:
         RefCell<HashMap<ComponentOutputKey, Arc<onnx_genai_model_io::Value>>>,
+    /// Immutable large broadcast scalar literals (e.g. fixed-capacity zero KV
+    /// seeds) shared across identical `(dtype, element_bytes, shape)` inputs
+    /// for this worker's lifetime so every invocation re-aliases them in O(1)
+    /// instead of allocating and zero-filling multi-megabyte buffers per step.
+    pub(crate) cached_scalar_literals: RefCell<ScalarLiteralCache>,
     /// Embedding tables read out of a component's artifact, cached for the
     /// worker's life.
     ///
@@ -374,6 +385,7 @@ impl WorkerRuntimeState {
             component_bindings: RefCell::new(HashMap::new()),
             component_allocators: RefCell::new(HashMap::new()),
             component_outputs: RefCell::new(HashMap::new()),
+            cached_scalar_literals: RefCell::new(HashMap::new()),
             embedding_tables: RefCell::new(HashMap::new()),
             shared_initializers: RefCell::new(HashMap::new()),
             session_state: RefCell::new(super::session_tables::SessionTable::default()),
@@ -442,6 +454,7 @@ impl WorkerRuntimeState {
     pub(crate) fn release_ort_state(&mut self) {
         self.component_bindings.get_mut().clear();
         self.component_outputs.get_mut().clear();
+        self.cached_scalar_literals.get_mut().clear();
         self.component_allocators.get_mut().clear();
     }
 }

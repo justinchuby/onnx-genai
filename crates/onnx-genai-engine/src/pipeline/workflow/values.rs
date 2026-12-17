@@ -284,6 +284,57 @@ pub(crate) fn literal_element_bytes(
     }
 }
 
+/// Minimum byte payload for wrapping an immutable literal as a shared
+/// `Arc`-backed alias so `clone_value` re-aliases it in O(1) without copying.
+const SHARED_LITERAL_MIN_BYTES: usize = 4096;
+/// Upper bound on cached immutable scalar literals per worker.
+const MAX_CACHED_SCALAR_LITERALS: usize = 64;
+
+pub(super) type ScalarLiteralCache = super::super::runtime_state::ScalarLiteralCache;
+
+pub(super) fn workflow_cached_literal_value(
+    cache: &std::cell::RefCell<ScalarLiteralCache>,
+    literal: &LiteralValue,
+    contract: &TensorContract,
+) -> anyhow::Result<Value> {
+    let shape = literal_shape(literal, contract)?;
+    // Cache only statically fixed-shape literals (e.g. fixed-capacity KV zero
+    // seeds) so caller-bound symbolic request shapes never accumulate across
+    // invocations or before request validation.
+    let is_fixed_shape = contract
+        .shape
+        .iter()
+        .all(|dim| matches!(dim, onnx_genai_metadata::TensorDimension::Fixed(_)));
+    if is_fixed_shape && let LiteralValue::Scalar(scalar) = literal {
+        let (bytes, dtype) = literal_element_bytes(scalar, contract.dtype.as_str())?;
+        let numel = shape_numel(&shape);
+        let total_bytes = numel
+            .checked_mul(bytes.len())
+            .context("workflow literal byte length overflows")?;
+        if total_bytes >= SHARED_LITERAL_MIN_BYTES {
+            let key = (dtype, bytes.clone(), shape.clone());
+            if let Some(owner) = cache.borrow().get(&key).cloned() {
+                return Value::alias_from_shared_owner(owner, &shape).map_err(Into::into);
+            }
+            let payload = if bytes.iter().all(|&b| b == 0) {
+                vec![0u8; total_bytes]
+            } else {
+                bytes.repeat(numel)
+            };
+            let owned = Value::from_raw_bytes(payload, &shape, dtype)?;
+            #[allow(clippy::arc_with_non_send_sync)]
+            let owner = Arc::new(owned);
+            let mut guard = cache.borrow_mut();
+            if guard.len() < MAX_CACHED_SCALAR_LITERALS {
+                guard.insert(key, Arc::clone(&owner));
+            }
+            return Value::alias_from_shared_owner(owner, &shape).map_err(Into::into);
+        }
+    }
+    workflow_literal_value_with_shape(literal, contract, &shape)
+}
+
+#[cfg(test)]
 pub(super) fn workflow_literal_value(
     literal: &LiteralValue,
     contract: &TensorContract,
@@ -308,7 +359,20 @@ pub(crate) fn workflow_literal_value_with_shape(
         // One scalar broadcasts to the whole tensor.
         LiteralValue::Scalar(scalar) => {
             let (bytes, dtype) = literal_element_bytes(scalar, contract.dtype.as_str())?;
-            Value::from_raw_bytes(bytes.repeat(numel), &shape, dtype).map_err(Into::into)
+            let total_bytes = numel
+                .checked_mul(bytes.len())
+                .context("workflow literal byte length overflows")?;
+            let payload = if bytes.iter().all(|&b| b == 0) {
+                vec![0u8; total_bytes]
+            } else {
+                bytes.repeat(numel)
+            };
+            let owned = Value::from_raw_bytes(payload, &shape, dtype)?;
+            if total_bytes >= SHARED_LITERAL_MIN_BYTES {
+                Value::into_alias_with_shape(owned, &shape).map_err(Into::into)
+            } else {
+                Ok(owned)
+            }
         }
         // Explicit elements are laid out row-major and must fill the contract.
         LiteralValue::Elements(elements) => {

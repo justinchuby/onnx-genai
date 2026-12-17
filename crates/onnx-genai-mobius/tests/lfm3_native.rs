@@ -693,6 +693,194 @@ fn native_lfm3_logits_indices_selects_requested_rows_and_preserves_full_hidden()
 }
 
 #[test]
+fn native_lfm3_fixed_kv_tensor_scatter_matches_scalar_reference() {
+    let fixture = Fixture::new(true);
+    let bytes = fixture.bytes();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("original_fixed_kv.gguf");
+    std::fs::write(&path, &bytes).unwrap();
+    let original = source::open(&path);
+    let group =
+        AdmittedGgufGroup::from_sources(std::slice::from_ref(&original), 1, bytes.len(), || Ok(()))
+            .unwrap();
+    let resolved = gguf::resolve(&group, options(), None).unwrap();
+    let built = resolved
+        .build_with_qsa_profiles_and_valid_tokens(
+            SequenceInputKind::TokenIds,
+            onnx_genai_mobius::builder::Limits {
+                max_nodes: 100_000,
+                max_inline_bytes: 16 * 1024 * 1024,
+            },
+            None,
+            None,
+            true,
+            false,
+        )
+        .unwrap();
+
+    // Fixed-capacity LFM3 emits TensorScatter KV updates with StateAliasing::Permitted.
+    let scatter_count = built
+        .graph
+        .nodes()
+        .values()
+        .filter(|n| n.is_default_domain() && n.op_type == "TensorScatter")
+        .count();
+    assert_eq!(
+        scatter_count, 4,
+        "2 attention layers (full + sliding) must emit 4 TensorScatter nodes"
+    );
+    for layer_group in &built.decoder.state_groups[1..] {
+        assert_eq!(
+            layer_group.aliasing,
+            onnx_genai_metadata::StateAliasing::Permitted
+        );
+        assert!(layer_group.ports.iter().all(|p| {
+            matches!(
+                p.recurrence,
+                onnx_genai_metadata::ShapeRecurrence::Invariant
+            ) && matches!(
+                p.contract.shape[2],
+                onnx_genai_metadata::TensorDimension::Fixed(8)
+            )
+        }));
+    }
+
+    // Build matching dynamic-KV reference graph at 0-based positions [0..5]
+    // (fixed-capacity TensorScatter indexes slots 0..capacity from position_ids).
+    let dynamic_built = resolved
+        .build_with_qsa_profiles_and_valid_tokens(
+            SequenceInputKind::TokenIds,
+            onnx_genai_mobius::builder::Limits {
+                max_nodes: 100_000,
+                max_inline_bytes: 16 * 1024 * 1024,
+            },
+            None,
+            None,
+            false,
+            false,
+        )
+        .unwrap();
+    let mut dynamic_session = InferenceSession::builder()
+        .model_graph_with_keyed_weights(
+            dynamic_built.graph,
+            vec![KeyedWeightFile::gguf_source(source::open(&path))],
+        )
+        .device(DevicePreference::Cpu)
+        .option("optimization", "none")
+        .build()
+        .unwrap();
+    let zero_positions: [i64; 5] = [0, 1, 2, 3, 4];
+    let mut dyn_inputs: Vec<(String, Tensor)> = vec![
+        (
+            "input_ids".into(),
+            Tensor::from_i64(&[1, IDS.len()], &IDS).unwrap(),
+        ),
+        (
+            "position_ids".into(),
+            Tensor::from_i64(&[1, zero_positions.len()], &zero_positions).unwrap(),
+        ),
+    ];
+    for state_group in &dynamic_built.decoder.state_groups {
+        for port in &state_group.ports {
+            let dims: Vec<usize> = port
+                .contract
+                .shape
+                .iter()
+                .map(|d| match d {
+                    onnx_genai_metadata::TensorDimension::Fixed(n) => usize::try_from(*n).unwrap(),
+                    _ => 0,
+                })
+                .collect();
+            dyn_inputs.push((
+                port.input.clone(),
+                Tensor::zeros(DataType::Float32, dims).unwrap(),
+            ));
+        }
+    }
+    let dyn_refs: Vec<(&str, &Tensor)> = dyn_inputs.iter().map(|(k, v)| (k.as_str(), v)).collect();
+    let dyn_names: Vec<_> = dynamic_session
+        .outputs()
+        .iter()
+        .map(|p| p.name.clone())
+        .collect();
+    let dyn_out: BTreeMap<String, Tensor> = dyn_names
+        .into_iter()
+        .zip(dynamic_session.run(&dyn_refs).unwrap())
+        .collect();
+    let expected_logits = tensor_values(&dyn_out["logits"]);
+
+    let mut session = InferenceSession::builder()
+        .model_graph_with_keyed_weights(built.graph, vec![KeyedWeightFile::gguf_source(original)])
+        .device(DevicePreference::Cpu)
+        .option("optimization", "none")
+        .build()
+        .unwrap();
+
+    let mut states: BTreeMap<String, Tensor> = BTreeMap::new();
+    for state_group in &built.decoder.state_groups {
+        for port in &state_group.ports {
+            let dims: Vec<usize> = port
+                .contract
+                .shape
+                .iter()
+                .map(|d| match d {
+                    onnx_genai_metadata::TensorDimension::Fixed(n) => usize::try_from(*n).unwrap(),
+                    other => panic!("fixed KV port has non-static dim {other:?}"),
+                })
+                .collect();
+            states.insert(
+                port.input.clone(),
+                Tensor::zeros(DataType::Float32, dims).unwrap(),
+            );
+        }
+    }
+
+    // Run 3-token prefill followed by two 1-token decode steps (spanning beyond WINDOW=2).
+    let chunks: &[(&[i64], &[i64])] = &[
+        (&IDS[..3], &zero_positions[..3]),
+        (&IDS[3..4], &zero_positions[3..4]),
+        (&IDS[4..5], &zero_positions[4..5]),
+    ];
+    let names: Vec<_> = session.outputs().iter().map(|p| p.name.clone()).collect();
+    let mut collected_logits = Vec::new();
+    for &(tok_slice, pos_slice) in chunks {
+        let mut owned: Vec<(String, Tensor)> = vec![
+            (
+                "input_ids".into(),
+                Tensor::from_i64(&[1, tok_slice.len()], tok_slice).unwrap(),
+            ),
+            (
+                "position_ids".into(),
+                Tensor::from_i64(&[1, pos_slice.len()], pos_slice).unwrap(),
+            ),
+        ];
+        for (name, tensor) in &states {
+            owned.push((name.clone(), tensor.clone()));
+        }
+        let refs: Vec<(&str, &Tensor)> = owned.iter().map(|(k, v)| (k.as_str(), v)).collect();
+        let out: BTreeMap<String, Tensor> = names
+            .iter()
+            .cloned()
+            .zip(session.run(&refs).unwrap())
+            .collect();
+        collected_logits.extend_from_slice(&tensor_values(&out["logits"]));
+        for state_group in &built.decoder.state_groups {
+            for port in &state_group.ports {
+                states.insert(port.input.clone(), out[&port.output].clone());
+            }
+        }
+    }
+
+    assert_eq!(collected_logits.len(), expected_logits.len());
+    for (&got, &want) in collected_logits.iter().zip(&expected_logits) {
+        assert!(
+            (got - want).abs() <= 0.0004 * (1. + want.abs()),
+            "fixed-KV TensorScatter (full + sliding window) logit mismatch: got={got} want={want}"
+        );
+    }
+}
+
+#[test]
 #[ignore = "requires the original LiquidAI LFM3-1.7B Q4_K_M checkpoint in LFM3_GGUF"]
 fn vendor_lfm3_q4_k_m_prefill_and_cached_decode_keep_weights_packed() {
     let path = std::env::var_os("LFM3_GGUF").expect("set LFM3_GGUF to the original vendor file");

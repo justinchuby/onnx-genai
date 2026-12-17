@@ -3896,4 +3896,117 @@ steps:
         );
         Ok(())
     }
+
+    #[test]
+    fn cached_scalar_literals_share_owner_and_branch_scoping_preserves_outer_state_without_copying()
+    -> anyhow::Result<()> {
+        let cache = std::cell::RefCell::new(ScalarLiteralCache::new());
+        let contract: TensorContract =
+            serde_yaml::from_str("{ dtype: float32, shape: [1, 4, 64, 16] }")?;
+        let zero = LiteralValue::Scalar(ScalarValue::Float(0.0));
+        let a = workflow_cached_literal_value(&cache, &zero, &contract)?;
+        let b = workflow_cached_literal_value(&cache, &zero, &contract)?;
+        assert_eq!(
+            a.as_raw_bytes()?.as_ptr(),
+            b.as_raw_bytes()?.as_ptr(),
+            "identical large scalar literals must alias the same shared allocation"
+        );
+        let cloned = clone_value(&a)?;
+        assert_eq!(
+            a.as_raw_bytes()?.as_ptr(),
+            cloned.as_raw_bytes()?.as_ptr(),
+            "clone_value must O(1)-alias shared scalar literals without deep copy"
+        );
+
+        let workflow: WorkflowSpec = serde_yaml::from_str(
+            r#"
+manifest: {}
+inputs:
+  branch_key:
+    contract: { dtype: int64, shape: [] }
+    role: { kind: opaque }
+    source: { kind: application, name: branch_key }
+  big_zero:
+    contract: { dtype: float32, shape: [1, 4, 64, 16] }
+    role: { kind: opaque }
+    source: { kind: literal }
+    required: false
+    default: 0.0
+  seed:
+    contract: { dtype: int64, shape: [1] }
+    role: { kind: opaque }
+    source: { kind: application, name: seed }
+outputs: {}
+components:
+  bump:
+    implementation: { kind: binding }
+    contract: { id: test.branch.bump, version: "1" }
+    ports:
+      inputs: { x: { dtype: int64, shape: [1] } }
+      outputs: { y: { dtype: int64, shape: [1] } }
+state: {}
+steps:
+  - kind: branch
+    predicate: branch_key
+    cases:
+      "1":
+        kind: sequence
+        steps:
+          - kind: invoke
+            component: bump
+            inputs: { x: seed }
+            outputs: { y: local_only }
+    default:
+      kind: sequence
+      steps: []
+    outputs:
+      merged:
+        cases: { "1": local_only }
+        default: seed
+      untouched_zero:
+        cases: { "1": big_zero }
+        default: big_zero
+"#,
+        )?;
+        let runtime = super::node_host_tests::test_runtime(workflow);
+
+        struct BumpHost;
+        impl WorkflowNodeHost for BumpHost {
+            fn hosted_contracts(&self) -> &'static [&'static str] {
+                &["test.branch.bump"]
+            }
+            fn execute_contract_node(
+                &mut self,
+                call: WorkflowNodeRequest<'_>,
+            ) -> anyhow::Result<bool> {
+                let x = call.values[&call.inputs["x"]].to_vec_i64()?[0];
+                call.values.insert(
+                    call.outputs["y"].clone(),
+                    Value::from_slice_i64(&[x + 7], &[1])?,
+                );
+                Ok(true)
+            }
+        }
+
+        let req = PipelineGenerateRequest::new(GenerateRequest::new(GeneratePrompt::TokenIds(
+            Vec::new(),
+        )))
+        .with_input("branch_key", Value::from_slice_i64(&[1], &[])?)
+        .with_input("seed", Value::from_slice_i64(&[5], &[1])?);
+        let mut plan = WorkflowExecutionPlan::new_hosted(&runtime, req, &["test.branch.bump"])?;
+        let mut host = BumpHost;
+        let (values, _) = plan.execute_retained_with_host(&mut Some(&mut host))?;
+        assert_eq!(values["merged"].to_vec_i64()?, vec![12]);
+        assert_eq!(values["seed"].to_vec_i64()?, vec![5]);
+        assert!(
+            !values.contains_key("local_only"),
+            "branch-local SSA values must not leak out of Branch"
+        );
+        assert_eq!(
+            values["big_zero"].as_raw_bytes()?.as_ptr(),
+            values["untouched_zero"].as_raw_bytes()?.as_ptr(),
+            "Branch phi pass-through of untouched large tensor must stay zero-copy"
+        );
+        Ok(())
+    }
 }
