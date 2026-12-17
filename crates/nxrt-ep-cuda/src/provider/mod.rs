@@ -402,6 +402,13 @@ pub struct CudaExecutionProvider {
     /// producer instances instead of a controllable test double. Empty until a
     /// model with `QMoE` nodes is compiled; drained at teardown.
     route_telemetry_registry: Arc<crate::kernels::qmoe::RouteTelemetrySourceRegistry>,
+    /// Shared `NXRT_PACKED_ACTIVATION_ARITHMETIC` policy read once at
+    /// construction, restricted to arithmetics CUDA kernels implement. An
+    /// invalid value is kept as its error so graph optimization fails closed.
+    packed_arithmetic: std::result::Result<
+        Option<nxrt_optimizer::quantized_matmul::PackedArithmeticPolicy>,
+        String,
+    >,
 }
 
 struct RouteFinalizationAdmissionGuard<'a> {
@@ -899,6 +906,9 @@ impl CudaExecutionProvider {
             route_prepare_commit_interlock: Mutex::new(None),
             route_diag: Arc::new(RouteResidencyDiagnostics::default()),
             route_telemetry_registry,
+            packed_arithmetic: nxrt_optimizer::quantized_matmul::PackedArithmeticPolicy::from_env(
+                crate::kernels::implements_packed_arithmetic,
+            ),
         };
         if let Some(residency) = provider.residency.as_ref() {
             residency

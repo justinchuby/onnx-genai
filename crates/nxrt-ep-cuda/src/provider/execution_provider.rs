@@ -4,7 +4,11 @@ fn specialized_opset(node: &Node) -> u64 {
     if node.domain().is_empty() { 29 } else { 1 }
 }
 
-fn specialize_cuda_gguf_op(op: &Node, spec: nxrt_ir::gguf_functions::VerifiedGgufOp) -> Node {
+fn specialize_cuda_gguf_op(
+    op: &Node,
+    spec: nxrt_ir::gguf_functions::VerifiedGgufOp,
+    packed_arithmetic: Option<&nxrt_optimizer::quantized_matmul::PackedArithmeticPolicy>,
+) -> Node {
     if let nxrt_ir::gguf_functions::VerifiedGgufOp::PackedMulMat(cfg) = spec
         && cfg.activation_dtype == DataType::Float32
         && cfg.output_dtype == DataType::Float32
@@ -25,16 +29,31 @@ fn specialize_cuda_gguf_op(op: &Node, spec: nxrt_ir::gguf_functions::VerifiedGgu
         lowered
             .attributes
             .insert("K".into(), nxrt_ir::Attribute::Int(cfg.depth));
+        if let Some(policy) = packed_arithmetic {
+            policy.stamp_attributes(&mut lowered.attributes, cfg.format.name());
+        }
         return lowered;
     }
     nxrt_ep_ops::gguf::specialize_op(op, spec)
 }
 
-fn specialized_gguf_node(op: &Node) -> Option<(Node, u64)> {
-    let spec = nxrt_ir::gguf_functions::parse_verified(op)?;
-    let specialized = specialize_cuda_gguf_op(op, spec);
-    let opset = specialized_opset(&specialized);
-    Some((specialized, opset))
+impl CudaExecutionProvider {
+    /// The valid shared packed-arithmetic policy, if one was selected.
+    fn packed_arithmetic_policy(
+        &self,
+    ) -> Option<&nxrt_optimizer::quantized_matmul::PackedArithmeticPolicy> {
+        self.packed_arithmetic
+            .as_ref()
+            .ok()
+            .and_then(Option::as_ref)
+    }
+
+    fn specialized_gguf_node(&self, op: &Node) -> Option<(Node, u64)> {
+        let spec = nxrt_ir::gguf_functions::parse_verified(op)?;
+        let specialized = specialize_cuda_gguf_op(op, spec, self.packed_arithmetic_policy());
+        let opset = specialized_opset(&specialized);
+        Some((specialized, opset))
+    }
 }
 
 impl ExecutionProvider for CudaExecutionProvider {
@@ -351,7 +370,7 @@ impl ExecutionProvider for CudaExecutionProvider {
         _has_local_calls: bool,
     ) -> bool {
         if let Some(spec) = nxrt_ir::gguf_functions::parse_for_function(node, function) {
-            let specialized = specialize_cuda_gguf_op(node, spec);
+            let specialized = specialize_cuda_gguf_op(node, spec, self.packed_arithmetic_policy());
             let spec_opset = specialized_opset(&specialized);
             return self
                 .supports_op(&specialized, spec_opset, &[], dtypes, &[])
@@ -369,7 +388,7 @@ impl ExecutionProvider for CudaExecutionProvider {
         input_dtypes: &[DataType],
         layouts: &[TensorLayout],
     ) -> KernelMatch {
-        if let Some((specialized, spec_opset)) = specialized_gguf_node(op) {
+        if let Some((specialized, spec_opset)) = self.specialized_gguf_node(op) {
             return self.supports_op(&specialized, spec_opset, shapes, input_dtypes, layouts);
         }
         // Keyed on (op_type, domain, opset) via the registry, the same single
@@ -780,7 +799,7 @@ impl ExecutionProvider for CudaExecutionProvider {
     }
 
     fn weight_delivery(&self, node: &Node, opset: u64) -> nxrt_ep_api::NodeWeightDelivery {
-        if let Some((specialized, spec_opset)) = specialized_gguf_node(node) {
+        if let Some((specialized, spec_opset)) = self.specialized_gguf_node(node) {
             return self.weight_delivery(&specialized, spec_opset);
         }
         self.registry
@@ -795,7 +814,7 @@ impl ExecutionProvider for CudaExecutionProvider {
         graph: &nxrt_ir::Graph,
         node: &Node,
     ) -> Result<Vec<nxrt_ep_api::ExpertBankMetadata>> {
-        if let Some((specialized, spec_opset)) = specialized_gguf_node(node) {
+        if let Some((specialized, spec_opset)) = self.specialized_gguf_node(node) {
             let Some(factory) =
                 self.registry
                     .lookup(&specialized.op_type, specialized.domain(), spec_opset)
@@ -814,7 +833,7 @@ impl ExecutionProvider for CudaExecutionProvider {
     }
 
     fn get_kernel(&self, op: &Node, shapes: &[Vec<usize>], opset: u64) -> Result<Box<dyn Kernel>> {
-        if let Some((specialized, spec_opset)) = specialized_gguf_node(op) {
+        if let Some((specialized, spec_opset)) = self.specialized_gguf_node(op) {
             return self.get_kernel(&specialized, shapes, spec_opset);
         }
         if self.executor_kernel_scope(op) == ExecutorKernelScope::Required {
@@ -842,7 +861,7 @@ impl ExecutionProvider for CudaExecutionProvider {
         shapes: &[Vec<usize>],
         opset: u64,
     ) -> Result<Box<dyn Kernel>> {
-        if let Some((specialized, spec_opset)) = specialized_gguf_node(op) {
+        if let Some((specialized, spec_opset)) = self.specialized_gguf_node(op) {
             return self.get_kernel_for_executor(
                 provider,
                 executor,
@@ -873,7 +892,18 @@ impl ExecutionProvider for CudaExecutionProvider {
 
     fn custom_passes(&self) -> Vec<Box<dyn nxrt_ir::graph_rewrite::OptimizationPass>> {
         let caps = self.runtime.capabilities();
-        let mut passes = cuda_optimization_passes(Some(caps));
+        let mut passes =
+            cuda_optimization_passes(Some(caps), self.packed_arithmetic_policy().cloned());
+        if let Err(message) = &self.packed_arithmetic {
+            passes.insert(
+                0,
+                Box::new(
+                    nxrt_optimizer::quantized_matmul::InvalidPackedArithmeticPolicy(
+                        message.clone(),
+                    ),
+                ),
+            );
+        }
         if self.registry.supports(
             nxrt_ir::routed_moe::softmax_first::OP,
             nxrt_ir::RUNTIME_DOMAIN,

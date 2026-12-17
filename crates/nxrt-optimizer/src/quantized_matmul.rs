@@ -128,7 +128,9 @@ impl PackedArithmeticPolicy {
         )
     }
 
-    fn stamp_attributes(
+    /// Stamp the selected arithmetic and its ABI tag onto a lowered projection's
+    /// attributes; formats the policy does not select stay float32.
+    pub fn stamp_attributes(
         &self,
         attributes: &mut std::collections::HashMap<String, Attribute>,
         format: &str,

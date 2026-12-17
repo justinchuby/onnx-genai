@@ -47,6 +47,8 @@ pub(crate) fn packed_matmul_layout(name: &str) -> Option<(usize, usize)> {
     Some((format.qk(), format.block_bytes()))
 }
 const GEMM_TILE_M: u32 = 8;
+/// Largest batch whose integer activation workspace is session-persistent.
+const Q8_PERSISTENT_MAX_ROWS: usize = 64;
 const CUDA_MAX_GRID_DIM_Y: u32 = 65_535;
 // 4K row tiles saturate the device while keeping the grid-stride path testable.
 const GEMM_GRID_DIM_Y_CAP: u32 = 4_096;
@@ -957,7 +959,7 @@ pub(crate) enum BlockFormat {
 }
 
 impl BlockFormat {
-    fn parse_projection(value: &str) -> Result<Self> {
+    pub(crate) fn parse_projection(value: &str) -> Result<Self> {
         if let Some(format) = nxrt_ir::dequantize_packed::Format::parse(value) {
             return Ok(Self::Onnx(format));
         }
@@ -1068,12 +1070,27 @@ impl KernelFactory for BlockQuantizedMatMulFactory {
             None => return Err(error("missing required string attribute 'format'")),
         };
         let arch = BlockMatmulArchConfig::for_capabilities(self.runtime.capabilities());
+        let arithmetic = nxrt_ir::packed_arithmetic::ActivationArithmetic::from_node(node)
+            .map_err(EpError::KernelFailed)?;
+        let q8 = if arithmetic == nxrt_ir::packed_arithmetic::ActivationArithmetic::Float32 {
+            None
+        } else {
+            Some(
+                super::q8_projection::Q8Format::new(arithmetic, format).ok_or_else(|| {
+                    error(format!(
+                        "activation_arithmetic='{}' is not implemented for format {format:?}; CUDA implements q8_k for gguf:q4_k/q5_k/q6_k and q8_0 for gguf:q8_0/q4_0/q5_0 weights, or select activation_arithmetic='float32'",
+                        arithmetic.name()
+                    ))
+                })?,
+            )
+        };
         Ok(Box::new(BlockQuantizedMatMulKernel {
             runtime: self.runtime.clone(),
             k,
             n,
             format,
             arch,
+            q8,
             prefill_plan: Mutex::new(None),
         }))
     }
@@ -1114,10 +1131,84 @@ struct BlockQuantizedMatMulKernel {
     n: usize,
     format: BlockFormat,
     arch: BlockMatmulArchConfig,
+    /// Set when the node declares an integer `activation_arithmetic`
+    /// (`q8_k` / `q8_0`); every batch size then uses integer activation dots
+    /// instead of float32.
+    q8: Option<super::q8_projection::Q8Format>,
     prefill_plan: Mutex<Option<CachedPrefillPlan>>,
 }
 
 impl BlockQuantizedMatMulKernel {
+    /// Integer activation arithmetic for every batch size. Eager runs check
+    /// violations synchronously through the workspace status word; captured
+    /// and sync-deferred runs latch them on device.
+    #[allow(clippy::too_many_arguments)]
+    fn run_q8(
+        &self,
+        format: super::q8_projection::Q8Format,
+        activation: cudarc::driver::sys::CUdeviceptr,
+        packed: cudarc::driver::sys::CUdeviceptr,
+        bias: cudarc::driver::sys::CUdeviceptr,
+        output: cudarc::driver::sys::CUdeviceptr,
+        m: usize,
+        workspace: Option<WorkspaceView>,
+    ) -> Result<()> {
+        let layout = super::q8_projection::Q8Layout::new(format, m, self.k)?;
+        let ws = workspace
+            .filter(|ws| ws.bytes() >= layout.total)
+            .ok_or_else(|| {
+                error(format!(
+                    "integer activation_arithmetic needs a {}-byte caller workspace for M={m}, K={}; prepare and pass the kernel's declared workspace",
+                    layout.total, self.k
+                ))
+            })?;
+        let base = cuptr(ws.ptr().as_ptr() as *const c_void);
+        let capturing = self.runtime.is_capturing()?;
+        let latch = self.runtime.capture_error_ptr();
+        let deferred = latch != 0 && (capturing || self.runtime.eager_sync_deferred());
+        if capturing && latch == 0 {
+            return Err(error(
+                "integer activation_arithmetic capture needs the runtime capture-error latch to report arithmetic violations; run this projection eagerly",
+            ));
+        }
+        let lane_status = base + layout.status as u64;
+        let (status, status_override) = if deferred {
+            (latch, super::q8_projection::Q8_CAPTURE_ERROR_ARITHMETIC)
+        } else {
+            // SAFETY: the checked workspace covers the four-byte status word.
+            unsafe { self.runtime.htod(&[0; 4], lane_status)? };
+            (lane_status, 0)
+        };
+        super::q8_projection::launch(
+            &self.runtime,
+            &super::q8_projection::Q8Projection {
+                format,
+                activation,
+                packed,
+                bias,
+                output,
+                workspace: base,
+                layout,
+                status,
+                status_override,
+                rows: m,
+                k: self.k,
+                n: self.n,
+            },
+        )?;
+        if !deferred {
+            let mut bytes = [0; 4];
+            // SAFETY: the live status word covers exactly four bytes.
+            unsafe { self.runtime.dtoh(&mut bytes, status)? };
+            if let Some(message) =
+                super::q8_projection::status_error(format, m, self.k, u32::from_ne_bytes(bytes))
+            {
+                return Err(error(message));
+            }
+        }
+        Ok(())
+    }
+
     fn prefill_gemm_descriptor(
         &self,
         m: usize,
@@ -1562,6 +1653,18 @@ impl BlockQuantizedMatMulKernel {
         let bias_ptr = bias_opt_ptr.unwrap_or(0);
         let output_ptr = cuptr(outputs[0].data_ptr_mut::<u8>() as *const c_void);
 
+        if let Some(format) = self.q8 {
+            return self.run_q8(
+                format,
+                activation_ptr,
+                packed_ptr,
+                bias_ptr,
+                output_ptr,
+                m,
+                workspace,
+            );
+        }
+
         // Prefill path: L2-chunked dequantization + cuBLASLt GemmEx when M is
         // large enough to benefit, we are outside CUDA graph capture, and the
         // executor supplied a StepScoped workspace.
@@ -1672,6 +1775,26 @@ impl Kernel for BlockQuantizedMatMulKernel {
             return Ok(WorkspacePreparation::Ready(WorkspaceRequirement::NONE));
         }
         let m = checked_product(&a.shape[..a.shape.len() - 1], "A leading dimension product")?;
+        if let Some(format) = self.q8 {
+            if m == 0 {
+                return Ok(WorkspacePreparation::Ready(WorkspaceRequirement::NONE));
+            }
+            let layout = super::q8_projection::Q8Layout::new(format, m, self.k)?;
+            let bytes = u64::try_from(layout.total)
+                .map_err(|_| error("integer activation workspace size exceeds u64 limits"))?;
+            // Decode-sized activations stay resident across requests like other
+            // captured decode scratch; prefill-sized ones retire per step.
+            let lifetime = if m <= Q8_PERSISTENT_MAX_ROWS {
+                WorkspaceLifetime::SessionPersistent
+            } else {
+                WorkspaceLifetime::StepScoped
+            };
+            return Ok(WorkspacePreparation::Ready(WorkspaceRequirement {
+                capacity: CapacityRange::exact(bytes),
+                alignment: PREFILL_WORKSPACE_ALIGN,
+                lifetime,
+            }));
+        }
         let has_bias = inputs.get(2).is_some_and(|meta| meta.present);
         let Some(layout) = self.prefill_workspace_layout(m, has_bias)? else {
             return Ok(WorkspacePreparation::Ready(WorkspaceRequirement::NONE));
@@ -2229,6 +2352,7 @@ mod tests {
                 format: fmt,
                 k,
                 n,
+                q8: None,
                 prefill_plan: std::sync::Mutex::new(None),
             };
             BenchItem {

@@ -288,6 +288,7 @@ pub(crate) struct CudaSiluFusion;
 
 pub(crate) fn cuda_optimization_passes(
     device: Option<CudaDeviceCapabilities>,
+    packed_arithmetic: Option<nxrt_optimizer::quantized_matmul::PackedArithmeticPolicy>,
 ) -> Vec<Box<dyn OptimizationPass>> {
     vec![
         Box::new(nxrt_optimizer::quantized_grouped::QuantizedGroupedFusion),
@@ -352,7 +353,7 @@ pub(crate) fn cuda_optimization_passes(
                 })
                 .map_or(0, |caps| caps.max_grid_dim_x() as usize),
             gguf_layout: crate::kernels::block_quantized_matmul::packed_matmul_layout,
-            packed_arithmetic: None,
+            packed_arithmetic,
         }),
     ]
 }
@@ -4422,7 +4423,7 @@ mod tests {
 
     #[test]
     fn reversed_masked_affine_moe_is_not_admitted_by_cuda_optimizer() {
-        let passes = cuda_optimization_passes(None);
+        let passes = cuda_optimization_passes(None, None);
         assert!(
             passes
                 .iter()
@@ -6221,7 +6222,7 @@ mod tests {
         ));
         graph.add_output(out);
 
-        for pass in cuda_optimization_passes(None) {
+        for pass in cuda_optimization_passes(None, None) {
             pass.run(&mut graph, &PassContext::new()).unwrap();
         }
 
@@ -6635,7 +6636,7 @@ mod tests {
         // End-to-end through the registered CUDA passes: the fusion is the last
         // pass and must fire on the eligible chain.
         let mut graph = skip_rms_graph(RMSNORM_FUSION_MIN_HIDDEN, RMSNORM_FUSION_MIN_HIDDEN + 256);
-        for pass in cuda_optimization_passes(None) {
+        for pass in cuda_optimization_passes(None, None) {
             pass.run(&mut graph, &PassContext::new()).unwrap();
         }
         assert!(
@@ -6873,7 +6874,7 @@ mod tests {
         let intermediate = hidden * 2;
         let mut graph = post_attention_swiglu_graph(hidden, intermediate);
 
-        for pass in cuda_optimization_passes(None) {
+        for pass in cuda_optimization_passes(None, None) {
             pass.run(&mut graph, &PassContext::new()).unwrap();
         }
 
@@ -6928,7 +6929,7 @@ mod tests {
         let intermediate = hidden * 2;
         let mut graph = post_attention_swiglu_graph(hidden, intermediate);
 
-        for pass in cuda_optimization_passes(None) {
+        for pass in cuda_optimization_passes(None, None) {
             pass.run(&mut graph, &PassContext::new()).unwrap();
         }
 
@@ -7231,7 +7232,7 @@ mod tests {
         // End-to-end through the registered CUDA passes: the cast-drop pass runs
         // and removes every wrapper, leaving the norm in fp16-native form.
         let (mut graph, ..) = cast_wrapped_skip_norm_graph(128);
-        for pass in cuda_optimization_passes(None) {
+        for pass in cuda_optimization_passes(None, None) {
             pass.run(&mut graph, &PassContext::new()).unwrap();
         }
         assert_eq!(

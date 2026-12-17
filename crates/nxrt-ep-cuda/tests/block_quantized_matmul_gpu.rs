@@ -425,6 +425,160 @@ fn block_quantized_gemm_prefill_matches_cpu_for_partial_and_grid_stride_tiles() 
     ignore = "requires CUDA device; enable the gpu-tests feature on a CUDA runner"
 )]
 #[test]
+fn block_quantized_integer_arithmetic_matches_cpu_bit_for_bit() {
+    let ep = require_cuda();
+    let run_gpu_with_workspace = |graph: &Graph,
+                                  node: NodeId,
+                                  inputs: &[HostTensor],
+                                  output_shape: &[usize]|
+     -> nxrt_ep_api::Result<Vec<f32>> {
+        let model = Model::new(graph);
+        let shapes: Vec<Vec<usize>> = inputs.iter().map(|input| input.shape.clone()).collect();
+        let kernel = ep.get_kernel(model.graph.node(node), &shapes, 1)?;
+        let runtime = ep.runtime();
+        let mut buffers = Vec::<DeviceBuffer>::new();
+        for input in inputs {
+            let buffer = ep.allocate(input.bytes.len().max(1), 256)?;
+            // SAFETY: each allocation covers its source tensor.
+            unsafe { runtime.htod(&input.bytes, cuptr(buffer.as_ptr()))? };
+            buffers.push(buffer);
+        }
+        let strides: Vec<_> = inputs
+            .iter()
+            .map(|input| compute_contiguous_strides(&input.shape).unwrap())
+            .collect();
+        let views: Vec<_> = inputs
+            .iter()
+            .zip(&buffers)
+            .zip(&strides)
+            .map(|((input, buffer), strides)| {
+                TensorView::new(
+                    DevicePtr(buffer.as_ptr()),
+                    input.dtype,
+                    &input.shape,
+                    strides,
+                    ep.device_id(),
+                )
+            })
+            .collect();
+        let output_len = output_shape.iter().product::<usize>();
+        let mut output_buffer = ep.allocate(output_len * 4, 256)?;
+        let output_strides = compute_contiguous_strides(output_shape).unwrap();
+        let mut outputs = [TensorMut::new(
+            DevicePtrMut(output_buffer.as_mut_ptr()),
+            DataType::Float32,
+            output_shape,
+            &output_strides,
+            ep.device_id(),
+        )];
+        let requirement = common::runtime_workspace_requirement(
+            kernel.as_ref(),
+            &views,
+            &[nxrt_ep_api::OutputMetadata::tensor(
+                DataType::Float32,
+                output_shape,
+            )],
+            &outputs,
+        )?;
+        assert!(
+            requirement.capacity.minimum() > 0,
+            "integer arithmetic must declare its activation workspace"
+        );
+        let mut workspace = None;
+        let view = common::prepare_workspace(&ep, requirement, &mut workspace)?;
+        kernel.execute_in_context(
+            &views,
+            &mut outputs,
+            nxrt_ep_api::resources::KernelExecutionContext::new(view, None),
+        )?;
+        let mut output = vec![0u8; output_len * 4];
+        // SAFETY: the destination exactly covers the f32 output allocation.
+        unsafe { runtime.dtoh(&mut output, cuptr(output_buffer.as_ptr()))? };
+        drop(views);
+        for buffer in buffers {
+            ep.deallocate(buffer)?;
+        }
+        ep.deallocate(output_buffer)?;
+        Ok(output
+            .chunks_exact(4)
+            .map(|bytes| f32::from_ne_bytes(bytes.try_into().unwrap()))
+            .collect())
+    };
+
+    // Rows cover decode and the warp-per-output kernel (1, 3), the tiled kernel
+    // just above its threshold (9) and across two row tiles past the
+    // persistent workspace bound (70); K=1000 ends in a partial block.
+    for (arithmetic, version, format) in [
+        ("q8_k", 3, "gguf:q4_k"),
+        ("q8_k", 3, "gguf:q5_k"),
+        ("q8_k", 3, "gguf:q6_k"),
+        ("q8_0", 2, "gguf:q8_0"),
+        ("q8_0", 2, "gguf:q4_0"),
+        ("q8_0", 2, "gguf:q5_0"),
+    ] {
+        for (m, k, n, with_bias) in [
+            (1usize, 768usize, 37usize, false),
+            (3, 1000, 37, true),
+            (9, 1000, 37, true),
+            (70, 512, 9, false),
+        ] {
+            let (qk, block_bytes) = format_info(format);
+            let packed_shape = [n, k.div_ceil(qk), block_bytes];
+            let (mut activations, packed, bias) = random_gemm_case(format, m, k, n);
+            // An all-zero super-block must quantize to the all-zero block.
+            for value in &mut activations[..k.min(256)] {
+                *value = 0.0;
+            }
+            let mut inputs = vec![
+                HostTensor::f32(&[m, k], &activations),
+                HostTensor::u8(&packed_shape, &packed),
+            ];
+            if with_bias {
+                inputs.push(HostTensor::f32(&[n], &bias));
+            }
+            let (mut graph, node) =
+                model_node(format, &[m, k], &packed_shape, &[m, n], k, n, with_bias);
+            for mut node in graph.nodes_mut() {
+                node.attributes_mut().insert(
+                    "activation_arithmetic".into(),
+                    Attribute::String(arithmetic.as_bytes().to_vec()),
+                );
+                node.attributes_mut()
+                    .insert("block_layout_version".into(), Attribute::Int(version));
+            }
+            let expected = run_cpu(&graph, node, &inputs, &[m, n]);
+            let actual = run_gpu_with_workspace(&graph, node, &inputs, &[m, n]).unwrap();
+            for (index, (actual, expected)) in actual.iter().zip(&expected).enumerate() {
+                assert_eq!(
+                    actual.to_bits(),
+                    expected.to_bits(),
+                    "{arithmetic} {format} m={m} k={k} n={n} bias={with_bias} [{index}]: cuda={actual} cpu={expected}"
+                );
+            }
+
+            // Non-finite activations are rejected, never silently quantized.
+            if m == 3 {
+                let mut poisoned = inputs.clone();
+                let mut values = activations.clone();
+                values[k + 5] = f32::NAN;
+                poisoned[0] = HostTensor::f32(&[m, k], &values);
+                let prior_deferral = ep.runtime().eager_sync_deferred();
+                ep.runtime().set_defer_eager_sync(false);
+                let error = run_gpu_with_workspace(&graph, node, &poisoned, &[m, n])
+                    .unwrap_err()
+                    .to_string();
+                ep.runtime().set_defer_eager_sync(prior_deferral);
+                assert!(error.contains("non-finite"), "{error}");
+            }
+        }
+    }
+}
+
+#[cfg_attr(
+    not(feature = "gpu-tests"),
+    ignore = "requires CUDA device; enable the gpu-tests feature on a CUDA runner"
+)]
+#[test]
 fn block_quantized_gemv_dequant_is_bit_exact_against_cpu() {
     let ep = require_cuda();
     let n = 2usize;

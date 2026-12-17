@@ -1,0 +1,396 @@
+//! CUDA packed activation arithmetic (`q8_k`, `q8_0`) for GGUF projections.
+//!
+//! Activations are quantized once per row into ggml `block_q8_K` or
+//! `block_q8_0` values held in caller-workspace planes, then each output
+//! feature folds its exact integer block dots in K order. The arithmetic
+//! matches the CPU EP's reference bit for bit; see
+//! `docs/quantization/PACKED_ACTIVATION_ARITHMETIC.md`.
+
+use cudarc::driver::{LaunchConfig, PushKernelArg, sys::CUdeviceptr};
+use nxrt_ep_api::{EpError, Result};
+use nxrt_ir::packed_arithmetic::ActivationArithmetic;
+
+use super::block_quantized_matmul::BlockFormat;
+use crate::error::driver_err;
+use crate::runtime::CudaRuntime;
+
+const MODULE: &str = "q8_projection_v1";
+const SOURCE: &str = include_str!("q8_projection.cu");
+const PLANE_ALIGN: usize = 256;
+const WARPS_PER_CTA: u32 = 4;
+
+/// Latch code for a q8 arithmetic violation (non-finite activation,
+/// activation scale not representable in f16, or non-finite weight scale) in a
+/// captured or sync-deferred projection; eager runs report the precise
+/// violation synchronously.
+pub const Q8_CAPTURE_ERROR_ARITHMETIC: u32 = 65_536;
+
+/// Weight formats with a CUDA integer activation dot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Q8Format {
+    Q4K,
+    Q5K,
+    Q6K,
+    Q8_0,
+    Q4_0,
+    Q5_0,
+}
+
+impl Q8Format {
+    /// The CUDA kernel for `arithmetic` over `format`, if implemented.
+    pub(super) fn new(arithmetic: ActivationArithmetic, format: BlockFormat) -> Option<Self> {
+        use nxrt_ir::dequantize_packed::Format;
+        match (arithmetic, format) {
+            (ActivationArithmetic::Q8K, BlockFormat::Onnx(Format::Q4K)) => Some(Self::Q4K),
+            (ActivationArithmetic::Q8K, BlockFormat::Q5K | BlockFormat::Onnx(Format::Q5K)) => {
+                Some(Self::Q5K)
+            }
+            (ActivationArithmetic::Q8K, BlockFormat::Q6K | BlockFormat::Onnx(Format::Q6K)) => {
+                Some(Self::Q6K)
+            }
+            (ActivationArithmetic::Q8_0, BlockFormat::Q8_0 | BlockFormat::Onnx(Format::Q8_0)) => {
+                Some(Self::Q8_0)
+            }
+            (ActivationArithmetic::Q8_0, BlockFormat::Onnx(Format::Q4_0)) => Some(Self::Q4_0),
+            (ActivationArithmetic::Q8_0, BlockFormat::Onnx(Format::Q5_0)) => Some(Self::Q5_0),
+            _ => None,
+        }
+    }
+
+    fn arithmetic(self) -> ActivationArithmetic {
+        match self {
+            Self::Q4K | Self::Q5K | Self::Q6K => ActivationArithmetic::Q8K,
+            Self::Q8_0 | Self::Q4_0 | Self::Q5_0 => ActivationArithmetic::Q8_0,
+        }
+    }
+
+    /// Activation values per quantized block.
+    fn block_values(self) -> usize {
+        match self.arithmetic() {
+            ActivationArithmetic::Q8K => 256,
+            _ => 32,
+        }
+    }
+
+    fn quantize_entry(self) -> &'static str {
+        match self.arithmetic() {
+            ActivationArithmetic::Q8K => "q8k_quantize_f32",
+            _ => "q8_0_quantize_f32",
+        }
+    }
+
+    fn project_entry(self) -> &'static str {
+        match self {
+            Self::Q4K => "q8k_project_q4_k",
+            Self::Q5K => "q8k_project_q5_k",
+            Self::Q6K => "q8k_project_q6_k",
+            Self::Q8_0 => "q8_0_project_q8_0",
+            Self::Q4_0 => "q8_0_project_q4_0",
+            Self::Q5_0 => "q8_0_project_q5_0",
+        }
+    }
+
+    /// Tiled multi-row entry with the same argument list as
+    /// [`Self::project_entry`].
+    fn gemm_entry(self) -> &'static str {
+        match self {
+            Self::Q4K => "q8k_gemm_q4_k",
+            Self::Q5K => "q8k_gemm_q5_k",
+            Self::Q6K => "q8k_gemm_q6_k",
+            Self::Q8_0 => "q8_0_gemm_q8_0",
+            Self::Q4_0 => "q8_0_gemm_q4_0",
+            Self::Q5_0 => "q8_0_gemm_q5_0",
+        }
+    }
+}
+
+/// Rows at which the shared-memory tile kernel (each weight byte read once per
+/// `GEMM_TILE_ROWS` rows) replaces the warp-per-output row kernel (each weight
+/// byte read once per row).
+const GEMM_MIN_ROWS: usize = 8;
+/// Rows and columns per tile CTA (`Q8_TM`, `Q8_TN` in `q8_projection.cu`).
+const GEMM_TILE_ROWS: usize = 64;
+const GEMM_TILE_COLS: usize = 32;
+const GEMM_THREADS: u32 = 128;
+const MAX_GRID_Y: usize = 65_535;
+
+/// Whether CUDA's `BlockQuantizedMatMul` implements `arithmetic` for the GGUF
+/// projection format `name`. This is CUDA's predicate for the shared
+/// `NXRT_PACKED_ACTIVATION_ARITHMETIC` policy.
+pub(crate) fn implements(arithmetic: ActivationArithmetic, name: &str) -> bool {
+    arithmetic == ActivationArithmetic::Float32
+        || BlockFormat::parse_projection(name)
+            .ok()
+            .and_then(|format| Q8Format::new(arithmetic, format))
+            .is_some()
+}
+
+/// Byte offsets of the activation planes inside one caller workspace. The
+/// first plane holds the eager status word.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Q8Layout {
+    pub status: usize,
+    pub codes: usize,
+    pub scales: usize,
+    /// Per-16-code sums; q8_k only (zero bytes for q8_0).
+    pub bsums: usize,
+    pub total: usize,
+}
+
+fn align(value: usize) -> Option<usize> {
+    value.checked_next_multiple_of(PLANE_ALIGN)
+}
+
+impl Q8Layout {
+    /// Workspace layout for `rows` activation rows of depth `k`.
+    pub(super) fn new(format: Q8Format, rows: usize, k: usize) -> Result<Self> {
+        let overflow = || {
+            EpError::KernelFailed(format!(
+                "BlockQuantizedMatMul {} activation workspace for rows={rows}, K={k} overflows usize; reduce the batch or projection depth",
+                format.arithmetic().name()
+            ))
+        };
+        let values = format.block_values();
+        let blocks = rows.checked_mul(k.div_ceil(values)).ok_or_else(overflow)?;
+        let sums_per_block = if format.arithmetic() == ActivationArithmetic::Q8K {
+            32
+        } else {
+            0
+        };
+        let codes = PLANE_ALIGN;
+        let scales = blocks
+            .checked_mul(values)
+            .and_then(|bytes| codes.checked_add(bytes))
+            .and_then(align)
+            .ok_or_else(overflow)?;
+        let bsums = blocks
+            .checked_mul(4)
+            .and_then(|bytes| scales.checked_add(bytes))
+            .and_then(align)
+            .ok_or_else(overflow)?;
+        let total = blocks
+            .checked_mul(sums_per_block)
+            .and_then(|bytes| bsums.checked_add(bytes))
+            .and_then(align)
+            .ok_or_else(overflow)?;
+        Ok(Self {
+            status: 0,
+            codes,
+            scales,
+            bsums,
+            total,
+        })
+    }
+}
+
+/// Device pointers and geometry for one integer-activation projection.
+pub(super) struct Q8Projection {
+    pub format: Q8Format,
+    pub activation: CUdeviceptr,
+    pub packed: CUdeviceptr,
+    pub bias: CUdeviceptr,
+    pub output: CUdeviceptr,
+    pub workspace: CUdeviceptr,
+    pub layout: Q8Layout,
+    /// Word receiving violation codes.
+    pub status: CUdeviceptr,
+    /// Nonzero: OR this single bit instead of the precise violation code.
+    pub status_override: u32,
+    pub rows: usize,
+    pub k: usize,
+    pub n: usize,
+}
+
+/// Decode an eager status word into an actionable error.
+pub(super) fn status_error(format: Q8Format, rows: usize, k: usize, status: u32) -> Option<String> {
+    if status == 0 {
+        return None;
+    }
+    let mut causes = Vec::new();
+    if status & 1 != 0 {
+        causes.push("the activation contains non-finite values");
+    }
+    if status & 2 != 0 {
+        causes.push("an activation block scale cannot be stored as a finite nonzero f16");
+    }
+    if status & 4 != 0 {
+        causes.push("a weight block has a non-finite scale");
+    }
+    Some(format!(
+        "activation_arithmetic='{}' projection (M={rows}, K={k}, format {format:?}): {}; select activation_arithmetic='float32' with block_layout_version=1",
+        format.arithmetic().name(),
+        causes.join(" and ")
+    ))
+}
+
+fn as_i32(name: &str, value: usize) -> Result<i32> {
+    i32::try_from(value).map_err(|_| {
+        EpError::KernelFailed(format!(
+            "BlockQuantizedMatMul integer activation {name}={value} exceeds the kernel's 32-bit index range; split the projection"
+        ))
+    })
+}
+
+/// Quantize every activation row, then project. Both launches are
+/// stream-ordered and capture-safe.
+pub(super) fn launch(runtime: &CudaRuntime, p: &Q8Projection) -> Result<()> {
+    if p.rows == 0 || p.n == 0 {
+        return Ok(());
+    }
+    let blocks = p.k.div_ceil(p.format.block_values());
+    let (k, n, blocks_i32) = (
+        as_i32("K", p.k)?,
+        as_i32("N", p.n)?,
+        as_i32("blocks", blocks)?,
+    );
+    let rows = p.rows as u64;
+    let codes = p.workspace + p.layout.codes as u64;
+    let scales = p.workspace + p.layout.scales as u64;
+    let bsums = p.workspace + p.layout.bsums as u64;
+
+    let quantize = runtime.nvrtc_function(MODULE, SOURCE, p.format.quantize_entry())?;
+    let warps = rows.checked_mul(blocks as u64).ok_or_else(|| {
+        EpError::KernelFailed("integer activation block count overflows u64".into())
+    })?;
+    let threads = 256u32;
+    let grid = u32::try_from(warps.div_ceil(u64::from(threads / 32))).map_err(|_| {
+        EpError::KernelFailed(format!(
+            "integer activation quantization needs {warps} warps, beyond one CUDA grid; split the batch"
+        ))
+    })?;
+    let mut builder = runtime.stream().launch_builder(&quantize);
+    builder.arg(&p.activation).arg(&codes).arg(&scales);
+    if p.format.arithmetic() == ActivationArithmetic::Q8K {
+        builder.arg(&bsums);
+    }
+    builder
+        .arg(&p.status)
+        .arg(&p.status_override)
+        .arg(&rows)
+        .arg(&k)
+        .arg(&blocks_i32);
+    // SAFETY: the activation covers rows*K floats and the workspace layout
+    // covers every plane for rows*blocks blocks.
+    unsafe {
+        builder.launch(LaunchConfig {
+            grid_dim: (grid.max(1), 1, 1),
+            block_dim: (threads, 1, 1),
+            shared_mem_bytes: 0,
+        })
+    }
+    .map_err(|error| driver_err(&format!("launch {}", p.format.quantize_entry()), error))?;
+
+    let tiled = p.rows >= GEMM_MIN_ROWS && p.rows.div_ceil(GEMM_TILE_ROWS) <= MAX_GRID_Y;
+    let entry = if tiled {
+        p.format.gemm_entry()
+    } else {
+        p.format.project_entry()
+    };
+    let project = runtime.nvrtc_function(MODULE, SOURCE, entry)?;
+    let (grid, block) = if tiled {
+        let grid_x = u32::try_from(p.n.div_ceil(GEMM_TILE_COLS)).map_err(|_| {
+            EpError::KernelFailed(format!(
+                "integer activation projection N={} exceeds CUDA gridDim.x; split the projection",
+                p.n
+            ))
+        })?;
+        let grid_y =
+            u32::try_from(p.rows.div_ceil(GEMM_TILE_ROWS)).expect("checked grid_y fits u32");
+        ((grid_x, grid_y, 1), GEMM_THREADS)
+    } else {
+        let grid_x = u32::try_from(p.n.div_ceil(WARPS_PER_CTA as usize)).map_err(|_| {
+            EpError::KernelFailed(format!(
+                "integer activation projection N={} exceeds CUDA gridDim.x; split the projection",
+                p.n
+            ))
+        })?;
+        let grid_y = u32::try_from(p.rows.min(MAX_GRID_Y)).expect("clamped grid_y fits u32");
+        ((grid_x, grid_y, 1), WARPS_PER_CTA * 32)
+    };
+    let mut builder = runtime.stream().launch_builder(&project);
+    builder.arg(&p.packed).arg(&codes).arg(&scales);
+    if p.format.arithmetic() == ActivationArithmetic::Q8K {
+        builder.arg(&bsums).arg(&p.bias).arg(&p.output);
+    } else {
+        builder
+            .arg(&p.bias)
+            .arg(&p.output)
+            .arg(&p.status)
+            .arg(&p.status_override);
+    }
+    builder.arg(&rows).arg(&n).arg(&blocks_i32);
+    // SAFETY: packed holds N rows of `blocks` weight blocks, the output covers
+    // rows*N floats, and the scalar ABI matches the selected entry.
+    unsafe {
+        builder.launch(LaunchConfig {
+            grid_dim: grid,
+            block_dim: (block, 1, 1),
+            shared_mem_bytes: 0,
+        })
+    }
+    .map_err(|error| driver_err(&format!("launch {entry}"), error))?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cuda_implements_the_cpu_integer_arithmetic_formats() {
+        for (format, q8_k, q8_0) in [
+            ("gguf:q4_k", true, false),
+            ("gguf:q5_k", true, false),
+            ("gguf:q6_k", true, false),
+            ("gguf:q8_0", false, true),
+            ("gguf:q4_0", false, true),
+            ("gguf:q5_0", false, true),
+            ("gguf:q3_k", false, false),
+            ("gguf:q4_1", false, false),
+        ] {
+            assert_eq!(
+                implements(ActivationArithmetic::Q8K, format),
+                q8_k,
+                "{format}"
+            );
+            assert_eq!(
+                implements(ActivationArithmetic::Q8_0, format),
+                q8_0,
+                "{format}"
+            );
+            assert!(
+                implements(ActivationArithmetic::Float32, format),
+                "{format}"
+            );
+        }
+    }
+
+    #[test]
+    fn layout_planes_are_aligned_disjoint_and_sized() {
+        let q8_k = Q8Layout::new(Q8Format::Q4K, 3, 2048 + 7).unwrap();
+        let blocks = 3 * 9;
+        assert_eq!(q8_k.codes % PLANE_ALIGN, 0);
+        assert!(q8_k.scales >= q8_k.codes + blocks * 256);
+        assert!(q8_k.bsums >= q8_k.scales + blocks * 4);
+        assert!(q8_k.total >= q8_k.bsums + blocks * 32);
+        assert_eq!(q8_k.total % PLANE_ALIGN, 0);
+
+        let q8_0 = Q8Layout::new(Q8Format::Q5_0, 3, 1000).unwrap();
+        let blocks = 3 * 32;
+        assert!(q8_0.scales >= q8_0.codes + blocks * 32);
+        assert!(q8_0.total >= q8_0.scales + blocks * 4);
+        assert!(Q8Layout::new(Q8Format::Q4K, usize::MAX, 512).is_err());
+    }
+
+    #[test]
+    fn eager_status_names_every_violation() {
+        let error = status_error(Q8Format::Q8_0, 2, 64, 1 | 4).unwrap();
+        assert!(
+            error.contains("non-finite values")
+                && error.contains("non-finite scale")
+                && error.contains("float32"),
+            "{error}"
+        );
+        assert!(status_error(Q8Format::Q4K, 1, 256, 0).is_none());
+    }
+}

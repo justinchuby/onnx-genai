@@ -3132,3 +3132,6 @@ mod tests {
 }
 
 mod packed_arithmetic;
+mod q8_projection;
+pub use q8_projection::Q8_CAPTURE_ERROR_ARITHMETIC;
+pub(crate) use q8_projection::implements as implements_packed_arithmetic;
