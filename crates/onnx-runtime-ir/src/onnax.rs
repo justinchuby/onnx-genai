@@ -46,7 +46,7 @@ fn attribute(expected: Attr) -> Vec<AttributeProto> {
         Attr::Int(name, value) => vec![AttributeProto {
             name: name.into(),
             r#type: attribute_proto::AttributeType::Int as i32,
-            i: value,
+            i: Some(value),
             ..Default::default()
         }],
         Attr::Tensor(shape, value) => vec![AttributeProto {
@@ -247,7 +247,7 @@ mod tests {
             .iter_mut()
             .find(|node| node.op_type == "ReduceSum")
             .expect("canonical body contains a reduction");
-        reduction.attribute[0].i = 0;
+        reduction.attribute[0].i = Some(0);
         assert!(!is_sum_to_shape_function(&bad));
 
         let mut bad = f.clone();

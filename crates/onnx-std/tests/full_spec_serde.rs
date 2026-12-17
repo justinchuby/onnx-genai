@@ -292,7 +292,7 @@ fn full_spec_proto() -> ModelProto {
         AttributeProto {
             name: "opaque_string".into(),
             r#type: attribute_proto::AttributeType::String as i32,
-            s: vec![0xff, 0xfe],
+            s: Some(vec![0xff, 0xfe]),
             ..Default::default()
         },
         AttributeProto {
@@ -438,7 +438,7 @@ fn full_spec_proto() -> ModelProto {
             attribute_proto: vec![AttributeProto {
                 name: "beta".into(),
                 r#type: attribute_proto::AttributeType::Float as i32,
-                f: 0.5,
+                f: Some(0.5),
                 ..Default::default()
             }],
             node: vec![NodeProto {
@@ -909,7 +909,10 @@ fn readable_body_edits_are_authoritative_over_extensions() {
             .unwrap()
             .tensors[0]
     );
-    assert_eq!(node_attribute(node, "opaque_string").s, b"edited".to_vec());
+    assert_eq!(
+        node_attribute(node, "opaque_string").s,
+        Some(b"edited".to_vec())
+    );
     assert_eq!(
         node_attribute(node, "opaque_strings").strings,
         vec![b"left".to_vec(), b"right".to_vec()]

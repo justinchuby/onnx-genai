@@ -78,7 +78,7 @@ fn float_attr(name: &str, v: f32) -> onnx::AttributeProto {
     onnx::AttributeProto {
         name: name.into(),
         r#type: onnx::attribute_proto::AttributeType::Float as i32,
-        f: v,
+        f: Some(v),
         ..Default::default()
     }
 }
@@ -87,7 +87,7 @@ fn int_attr(name: &str, v: i64) -> onnx::AttributeProto {
     onnx::AttributeProto {
         name: name.into(),
         r#type: onnx::attribute_proto::AttributeType::Int as i32,
-        i: v,
+        i: Some(v),
         ..Default::default()
     }
 }
@@ -114,7 +114,7 @@ fn str_attr(name: &str, v: &str) -> onnx::AttributeProto {
     onnx::AttributeProto {
         name: name.into(),
         r#type: onnx::attribute_proto::AttributeType::String as i32,
-        s: v.as_bytes().to_vec(),
+        s: Some(v.as_bytes().to_vec()),
         ..Default::default()
     }
 }
@@ -134,7 +134,7 @@ fn bytes_attr(name: &str, bytes: &[u8]) -> onnx::AttributeProto {
     onnx::AttributeProto {
         name: name.into(),
         r#type: onnx::attribute_proto::AttributeType::String as i32,
-        s: bytes.to_vec(),
+        s: Some(bytes.to_vec()),
         ..Default::default()
     }
 }
@@ -495,7 +495,7 @@ fn encoded_ep_cache_context_is_a_string_attribute_on_the_wire() {
     );
     assert_eq!(
         attr.s,
-        opaque_blob(),
+        Some(opaque_blob()),
         "STRING attribute bytes must be byte-exact"
     );
     assert!(
@@ -827,4 +827,153 @@ fn graphs_attribute_encodes_every_indexed_body() {
     assert_eq!(attribute.graphs.len(), 2);
     assert_eq!(attribute.graphs[0].node[0].op_type, "Relu");
     assert_eq!(attribute.graphs[1].node[0].op_type, "Neg");
+}
+
+#[test]
+fn scalar_zero_and_empty_attributes_preserve_wire_presence_and_ref_omits_payload() {
+    use onnx_runtime_ir::{Attribute, DataType, Graph, Node, NodeId};
+
+    let mut graph = Graph::new();
+    graph.set_opset_import(String::new(), 24);
+    let x = graph.create_named_value("x", DataType::Float32, vec![1usize.into()]);
+    let y = graph.create_named_value("y", DataType::Float32, vec![1usize.into()]);
+    graph.add_input(x);
+    let mut node = Node::new(NodeId(0), "Custom", vec![Some(x)], vec![y]);
+    node.attributes.insert("zero_int".into(), Attribute::Int(0));
+    node.attributes
+        .insert("zero_float".into(), Attribute::Float(0.0));
+    node.attributes
+        .insert("empty_str".into(), Attribute::String(Vec::new()));
+    node.attributes.insert(
+        "ref_int".into(),
+        Attribute::Ref {
+            name: "formal_int".into(),
+            kind: onnx::attribute_proto::AttributeType::Int,
+        },
+    );
+    graph.insert_node(node);
+    graph.add_output(y);
+
+    let proto = encode_model_proto(&Model::new(&graph)).expect("encode scalar zero/empty attrs");
+    let attrs = &proto.graph.as_ref().unwrap().node[0].attribute;
+    let find = |name: &str| {
+        attrs
+            .iter()
+            .find(|a| a.name == name)
+            .unwrap_or_else(|| panic!("missing attribute {name}"))
+    };
+
+    let zero_int = find("zero_int");
+    assert_eq!(zero_int.i, Some(0));
+    assert!(
+        zero_int
+            .encode_to_vec()
+            .windows(2)
+            .any(|w| w == [0x18, 0x00]),
+        "zero int attribute must serialize tag 3 (0x18) + varint 0 on the wire: {:02x?}",
+        zero_int.encode_to_vec()
+    );
+
+    let zero_float = find("zero_float");
+    assert_eq!(zero_float.f, Some(0.0));
+    assert!(
+        zero_float
+            .encode_to_vec()
+            .windows(5)
+            .any(|w| w == [0x15, 0x00, 0x00, 0x00, 0x00]),
+        "zero float attribute must serialize tag 2 (0x15) + 4 zero bytes on the wire: {:02x?}",
+        zero_float.encode_to_vec()
+    );
+
+    let empty_str = find("empty_str");
+    assert_eq!(empty_str.s, Some(Vec::new()));
+    assert!(
+        empty_str
+            .encode_to_vec()
+            .windows(2)
+            .any(|w| w == [0x22, 0x00]),
+        "empty string attribute must serialize tag 4 (0x22) + length 0 on the wire: {:02x?}",
+        empty_str.encode_to_vec()
+    );
+
+    let ref_int = find("ref_int");
+    assert_eq!(ref_int.ref_attr_name, "formal_int");
+    assert_eq!(ref_int.i, None);
+    assert_eq!(ref_int.f, None);
+    assert_eq!(ref_int.s, None);
+
+    // Round-trip through binary bytes preserves Option presence.
+    let bytes = proto.encode_to_vec();
+    let decoded = onnx::ModelProto::decode(bytes.as_slice()).expect("decode wire bytes");
+    let decoded_attrs = &decoded.graph.unwrap().node[0].attribute;
+    let decoded_find = |name: &str| decoded_attrs.iter().find(|a| a.name == name).unwrap();
+    assert_eq!(decoded_find("zero_int").i, Some(0));
+    assert_eq!(decoded_find("zero_float").f, Some(0.0));
+    assert_eq!(decoded_find("empty_str").s, Some(Vec::new()));
+    assert_eq!(decoded_find("ref_int").i, None);
+}
+
+#[test]
+fn decodes_legacy_proto3_attributes_with_omitted_zero_or_empty_scalars() {
+    let legacy_model = onnx::ModelProto {
+        ir_version: 10,
+        opset_import: vec![
+            onnx::OperatorSetIdProto {
+                domain: String::new(),
+                version: 21,
+            },
+            onnx::OperatorSetIdProto {
+                domain: "local.test".into(),
+                version: 1,
+            },
+        ],
+        graph: Some(onnx::GraphProto {
+            name: "legacy_proto3_attrs".into(),
+            input: vec![value_info("x", 1, &[Dimlike::Static(2)])],
+            output: vec![value_info("y", 1, &[Dimlike::Static(2)])],
+            node: vec![onnx::NodeProto {
+                op_type: "Custom".into(),
+                domain: "local.test".into(),
+                input: vec!["x".into()],
+                output: vec!["y".into()],
+                attribute: vec![
+                    onnx::AttributeProto {
+                        name: "zero_int".into(),
+                        r#type: onnx::attribute_proto::AttributeType::Int as i32,
+                        i: None,
+                        ..Default::default()
+                    },
+                    onnx::AttributeProto {
+                        name: "zero_float".into(),
+                        r#type: onnx::attribute_proto::AttributeType::Float as i32,
+                        f: None,
+                        ..Default::default()
+                    },
+                    onnx::AttributeProto {
+                        name: "empty_str".into(),
+                        r#type: onnx::attribute_proto::AttributeType::String as i32,
+                        s: None,
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            }],
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+
+    let (graph, _) =
+        load_model_bytes_with_weights(&legacy_model.encode_to_vec(), ".", &Default::default())
+            .expect("legacy proto3 omitted defaults must decode");
+    let node = graph.nodes().values().next().expect("node");
+    assert_eq!(node.attr("zero_int").and_then(Attribute::as_int), Some(0));
+    assert_eq!(
+        node.attr("zero_float").and_then(Attribute::as_float),
+        Some(0.0)
+    );
+    assert_eq!(
+        node.attr("empty_str").and_then(Attribute::as_bytes),
+        Some(&[][..])
+    );
 }

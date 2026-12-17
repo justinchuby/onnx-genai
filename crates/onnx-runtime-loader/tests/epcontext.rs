@@ -50,7 +50,7 @@ fn int_attr(name: &str, v: i64) -> onnx::AttributeProto {
     onnx::AttributeProto {
         name: name.to_string(),
         r#type: onnx::attribute_proto::AttributeType::Int as i32,
-        i: v,
+        i: Some(v),
         ..Default::default()
     }
 }
@@ -59,7 +59,7 @@ fn str_attr(name: &str, v: &str) -> onnx::AttributeProto {
     onnx::AttributeProto {
         name: name.to_string(),
         r#type: onnx::attribute_proto::AttributeType::String as i32,
-        s: v.as_bytes().to_vec(),
+        s: Some(v.as_bytes().to_vec()),
         ..Default::default()
     }
 }
@@ -70,7 +70,7 @@ fn bytes_attr(name: &str, bytes: &[u8]) -> onnx::AttributeProto {
     onnx::AttributeProto {
         name: name.to_string(),
         r#type: onnx::attribute_proto::AttributeType::String as i32,
-        s: bytes.to_vec(),
+        s: Some(bytes.to_vec()),
         ..Default::default()
     }
 }

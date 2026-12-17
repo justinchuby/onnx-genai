@@ -141,7 +141,7 @@ pub fn build(root: &Path, source: &Path) -> anyhow::Result<FixtureTokens> {
     sum.attribute.push(onnx::AttributeProto {
         name: "keepdims".into(),
         r#type: onnx::attribute_proto::AttributeType::Int as i32,
-        i: 1,
+        i: Some(1),
         ..Default::default()
     });
     let mut concat = node(
@@ -152,7 +152,7 @@ pub fn build(root: &Path, source: &Path) -> anyhow::Result<FixtureTokens> {
     concat.attribute.push(onnx::AttributeProto {
         name: "axis".into(),
         r#type: onnx::attribute_proto::AttributeType::Int as i32,
-        i: -1,
+        i: Some(-1),
         ..Default::default()
     });
     graph.node.extend([

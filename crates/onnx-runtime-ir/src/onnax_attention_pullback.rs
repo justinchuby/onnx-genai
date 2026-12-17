@@ -266,7 +266,7 @@ impl<'a> Matcher<'a> {
                 AttributeProto {
                     name: "scale".into(),
                     r#type: attribute_proto::AttributeType::Float as i32,
-                    f: scale,
+                    f: Some(scale),
                     ..Default::default()
                 },
             ];
@@ -444,7 +444,7 @@ fn integer(name: &str, value: i64) -> AttributeProto {
     AttributeProto {
         name: name.into(),
         r#type: attribute_proto::AttributeType::Int as i32,
-        i: value,
+        i: Some(value),
         ..Default::default()
     }
 }

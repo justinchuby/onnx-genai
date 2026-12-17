@@ -80,7 +80,7 @@ fn int_attr(name: &str, value: i64) -> AttributeProto {
     AttributeProto {
         name: name.into(),
         r#type: attribute_proto::AttributeType::Int as i32,
-        i: value,
+        i: Some(value),
         ..Default::default()
     }
 }
@@ -89,7 +89,7 @@ fn string_attr(name: &str, value: &str) -> AttributeProto {
     AttributeProto {
         name: name.into(),
         r#type: attribute_proto::AttributeType::String as i32,
-        s: value.as_bytes().to_vec(),
+        s: Some(value.as_bytes().to_vec()),
         ..Default::default()
     }
 }
@@ -414,7 +414,7 @@ impl PackedExpertMlp {
             vec![AttributeProto {
                 name: "value_float".into(),
                 r#type: attribute_proto::AttributeType::Float as i32,
-                f: 0.,
+                f: Some(0.),
                 ..Default::default()
             }],
         );
@@ -642,7 +642,7 @@ impl PackedRouted {
                 vec![AttributeProto {
                     name: "value_float".into(),
                     r#type: attribute_proto::AttributeType::Float as i32,
-                    f: 0.,
+                    f: Some(0.),
                     ..Default::default()
                 }],
             );
@@ -1242,16 +1242,20 @@ fn attribute_matches_proto(attr: &crate::Attribute, proto: &crate::onnx::Attribu
         return false;
     }
     match (AttributeType::try_from(proto.r#type).ok(), attr) {
-        (Some(AttributeType::Int), Attribute::Int(v)) => *v == proto.i,
+        (Some(AttributeType::Int), Attribute::Int(v)) => *v == proto.i.unwrap_or(0),
         (Some(AttributeType::Ints), Attribute::Ints(v)) => v.as_slice() == proto.ints.as_slice(),
-        (Some(AttributeType::Float), Attribute::Float(v)) => v.to_bits() == proto.f.to_bits(),
+        (Some(AttributeType::Float), Attribute::Float(v)) => {
+            v.to_bits() == proto.f.unwrap_or(0.0).to_bits()
+        }
         (Some(AttributeType::Floats), Attribute::Floats(v)) => {
             v.len() == proto.floats.len()
                 && v.iter()
                     .zip(&proto.floats)
                     .all(|(a, b)| a.to_bits() == b.to_bits())
         }
-        (Some(AttributeType::String), Attribute::String(v)) => v.as_slice() == proto.s.as_slice(),
+        (Some(AttributeType::String), Attribute::String(v)) => {
+            v.as_slice() == proto.s.as_deref().unwrap_or(&[])
+        }
         (Some(AttributeType::Strings), Attribute::Strings(v)) => {
             v.len() == proto.strings.len()
                 && v.iter()

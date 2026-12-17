@@ -89,7 +89,7 @@ fn check_projection<const K: usize, const N: usize>(device: DevicePreference, cu
                         output: vec!["F".into()],
                         attribute: vec![onnx::AttributeProto {
                             name: "to".into(),
-                            i: 1,
+                            i: Some(1),
                             r#type: onnx::attribute_proto::AttributeType::Int as i32,
                             ..Default::default()
                         }],

@@ -101,7 +101,7 @@ pub fn build(root: &Path, source: &Path, bits: usize) -> anyhow::Result<FixtureT
             .map(|(name, value)| onnx::AttributeProto {
                 name: name.into(),
                 r#type: onnx::attribute_proto::AttributeType::Int as i32,
-                i: value as i64,
+                i: Some(value as i64),
                 ..Default::default()
             })
             .collect();

@@ -356,7 +356,7 @@ fn attribute_int(node: &NodeProto, name: &str) -> Option<i64> {
     node.attribute
         .iter()
         .find(|attribute| attribute.name == name)
-        .map(|attribute| attribute.i)
+        .map(|attribute| attribute.i.unwrap_or(0))
 }
 
 fn int64_initializer(name: &str, values: &[i64]) -> TensorProto {
@@ -405,7 +405,7 @@ impl WithIntAttribute for NodeProto {
                 name: name.to_string(),
                 r#type: onnx_runtime_loader::proto::onnx::attribute_proto::AttributeType::Int
                     as i32,
-                i: value,
+                i: Some(value),
                 ..Default::default()
             });
         self
