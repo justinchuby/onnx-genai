@@ -7,6 +7,7 @@ pub mod decision;
 pub mod dense;
 pub mod depthformer;
 pub mod dflash2;
+pub mod dsa_mhc;
 pub mod eagle3;
 pub mod embedding;
 pub mod encoder;

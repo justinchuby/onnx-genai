@@ -102,6 +102,109 @@ pub(super) fn lower_indexer(graph: &mut Graph, node: &Node) -> Result<Node, Stri
         "LightningIndexer mask",
         &[DataType::Float16, DataType::Float32],
     )?;
+    let q_dims = graph
+        .value(*q)
+        .tensor_shape()
+        .filter(|s| s.len() == 4)
+        .cloned()
+        .ok_or("declare LightningIndexer Q with rank-4 shape")?;
+    let w_dims = graph
+        .value(*w)
+        .tensor_shape()
+        .filter(|s| s.len() == 3)
+        .cloned()
+        .ok_or("declare LightningIndexer weights with rank-3 shape")?;
+    let m_dims = graph
+        .value(*mask)
+        .tensor_shape()
+        .filter(|s| s.len() == 3)
+        .cloned()
+        .ok_or("declare LightningIndexer mask with rank-3 shape")?;
+    let k_is_packed = graph.value(*k).dtype() == DataType::Uint8;
+    let all_static = !k_is_packed
+        && q_dims.iter().all(|d| d.as_static().is_some())
+        && w_dims.iter().all(|d| d.as_static().is_some())
+        && m_dims.iter().all(|d| d.as_static().is_some());
+    if !k_is_packed && !all_static {
+        if !node.attributes.is_empty() {
+            return Err("remove packed attributes from typed LightningIndexer K".into());
+        }
+        dtype(
+            graph,
+            *k,
+            "LightningIndexer K",
+            &[
+                DataType::Float32,
+                DataType::Float16,
+                DataType::BFloat16,
+                DataType::Float8E4M3FN,
+            ],
+        )?;
+        let k_dims = graph
+            .value(*k)
+            .tensor_shape()
+            .filter(|s| s.len() == 3)
+            .cloned()
+            .ok_or("declare LightningIndexer K with rank-3 shape")?;
+        let compat = |a: crate::Dim, b: crate::Dim| match (a.as_static(), b.as_static()) {
+            (Some(a), Some(b)) => a == b,
+            _ => true,
+        };
+        if !compat(q_dims[0], w_dims[0])
+            || !compat(q_dims[1], w_dims[1])
+            || !compat(q_dims[2], w_dims[2])
+            || !compat(q_dims[0], k_dims[0])
+            || !compat(q_dims[3], k_dims[2])
+            || !compat(q_dims[1], m_dims[1])
+            || !compat(k_dims[1], m_dims[2])
+        {
+            return Err("LightningIndexer dynamic Q/K/weights/mask shapes disagree".into());
+        }
+        let k = cast(graph, *k, DataType::Float32);
+        let k_t = emit_node(
+            graph,
+            "Transpose",
+            13,
+            vec![Some(k)],
+            DataType::Float32,
+            [("perm", Attribute::Ints(vec![0, 2, 1]))],
+        );
+        let axis1 = int64_vector(graph, &[1]);
+        let k_4d = emit_float_node(graph, "Unsqueeze", 13, vec![Some(k_t), Some(axis1)]);
+        let dot = emit_float_node(graph, "MatMul", 13, vec![Some(*q), Some(k_4d)]);
+        let dot = emit_float_node(graph, "Relu", 14, vec![Some(dot)]);
+        let axis_last = int64_vector(graph, &[-1]);
+        let weights = emit_float_node(graph, "Unsqueeze", 13, vec![Some(*w), Some(axis_last)]);
+        let weighted = emit_float_node(graph, "Mul", 14, vec![Some(dot), Some(weights)]);
+        let axis2 = int64_vector(graph, &[2]);
+        let score = emit_node(
+            graph,
+            "ReduceSum",
+            13,
+            vec![Some(weighted), Some(axis2)],
+            DataType::Float32,
+            [("keepdims", Attribute::Int(0))],
+        );
+        let mask = cast(graph, *mask, DataType::Float32);
+        let mask = match (q_dims[0].as_static(), m_dims[0].as_static()) {
+            (Some(qs), Some(ms)) if ms == 1 || ms == qs => mask,
+            (Some(qs), Some(ms)) if ms > 0 && qs.is_multiple_of(ms) => {
+                let idx =
+                    int64_vector(graph, &(0..qs).map(|i| (i % ms) as i64).collect::<Vec<_>>());
+                gather(graph, mask, idx, 0)
+            }
+            (None, Some(1)) => mask,
+            (a, b) if a == b => mask,
+            _ => {
+                return Err(
+                    "LightningIndexer dynamic mask streams must be 1, match Q streams, or statically divide Q streams"
+                        .into(),
+                );
+            }
+        };
+        return Ok(finish(node, "Add", 14, vec![Some(score), Some(mask)]));
+    }
+
     let qs = dimensions(graph, *q, "LightningIndexer Q", 4)?;
     let (streams, tokens, heads, depth) = (qs[0], qs[1], qs[2], qs[3]);
     let ms = dimensions(graph, *mask, "LightningIndexer mask", 3)?;
