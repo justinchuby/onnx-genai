@@ -385,13 +385,7 @@ impl Params {
             });
         }
         let rank = x_shape.len();
-        let normalized_axis = if axis < 0 { axis + rank as i64 } else { axis };
-        if normalized_axis < 0 || normalized_axis as usize >= rank {
-            return Err(EpError::KernelFailed(format!(
-                "{op}: axis {axis} is out of range for rank {rank}"
-            )));
-        }
-        let axis = normalized_axis as usize;
+        let axis = super::resolve_axis(op, axis, rank)?;
         let axis_dim = x_shape[axis];
         let blocked = block_size.is_some();
         let block_size = block_size.unwrap_or(1);

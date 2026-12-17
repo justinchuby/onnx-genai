@@ -164,12 +164,7 @@ impl Kernel for GatherNDKernel {
 }
 
 fn normalize_axis(op: &str, axis: i64, rank: usize) -> Result<usize> {
-    let axis = if axis < 0 { axis + rank as i64 } else { axis };
-    if axis < 0 || axis as usize >= rank {
-        Err(EpError::KernelFailed(format!("{op}: axis out of range")))
-    } else {
-        Ok(axis as usize)
-    }
+    super::resolve_axis(op, axis, rank)
 }
 fn contiguous(shape: &[usize]) -> Vec<usize> {
     let mut result = vec![1; shape.len()];

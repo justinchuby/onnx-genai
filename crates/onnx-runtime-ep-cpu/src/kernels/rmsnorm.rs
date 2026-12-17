@@ -492,13 +492,7 @@ fn rms_norm_dense_staged(
     stash: RmsNormStash,
 ) -> Result<Vec<f32>> {
     let rank = x_shape.len();
-    let axis = if axis < 0 { axis + rank as i64 } else { axis };
-    if axis < 0 || axis as usize >= rank {
-        return Err(EpError::KernelFailed(format!(
-            "RMSNormalization: axis {axis} out of range for rank {rank}"
-        )));
-    }
-    let axis = axis as usize;
+    let axis = super::resolve_axis("RMSNormalization", axis, rank)?;
     let norm_size: usize = x_shape[axis..].iter().product();
     let num_groups: usize = x_shape[..axis].iter().product();
     if norm_size == 0 {

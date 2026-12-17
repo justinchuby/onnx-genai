@@ -3254,6 +3254,29 @@ fn require_dtype(got: DataType, want: DataType, ctx: &str) -> Result<()> {
     Ok(())
 }
 
+/// Normalize a signed ONNX axis against `rank` without overflowing on `i64::MIN`.
+#[inline]
+pub(super) fn try_resolve_axis(raw: i64, rank: usize) -> Option<usize> {
+    let rank_i64 = i64::try_from(rank).ok()?;
+    let normalized = if raw < 0 {
+        raw.checked_add(rank_i64)?
+    } else {
+        raw
+    };
+    usize::try_from(normalized).ok().filter(|&a| a < rank)
+}
+
+/// Normalize a signed ONNX axis against `rank`, returning an actionable error
+/// naming `op`, `raw`, and the valid range `[-rank, rank)`.
+#[inline]
+pub(super) fn resolve_axis(op: &str, raw: i64, rank: usize) -> Result<usize> {
+    try_resolve_axis(raw, rank).ok_or_else(|| {
+        EpError::KernelFailed(format!(
+            "{op}: axis {raw} is out of range for rank {rank}; use an axis in [-{rank}, {rank})"
+        ))
+    })
+}
+
 /// Validate the arity of a kernel's input/output slices.
 fn check_arity(
     op: &str,

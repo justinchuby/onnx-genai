@@ -62,17 +62,12 @@ impl CompressKernel {
         let (mut output, axis) = match self.axis {
             Some(requested) => {
                 let rank = shape.len();
-                let axis = if requested < 0 {
-                    requested + rank as i64
-                } else {
-                    requested
-                };
-                if !(0..rank as i64).contains(&axis) {
+                let Some(axis) = super::try_resolve_axis(requested, rank) else {
                     return Err(error(format!(
                         "axis {requested} is outside [-{rank}, {rank}); supply an axis within the input rank"
                     )));
-                }
-                (shape.to_vec(), axis as usize)
+                };
+                (shape.to_vec(), axis)
             }
             None => (vec![numel(shape)?], 0),
         };

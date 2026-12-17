@@ -1366,17 +1366,7 @@ impl Kernel for NonZeroKernel {
     }
 }
 fn axis(name: &str, raw: i64, rank: usize) -> Result<usize> {
-    let normalized = if raw < 0 {
-        raw.checked_add(rank as i64)
-    } else {
-        Some(raw)
-    };
-    match normalized.and_then(|v| usize::try_from(v).ok()) {
-        Some(a) if a < rank => Ok(a),
-        _ => Err(EpError::KernelFailed(format!(
-            "{name}: axis {raw} out of range for rank {rank}"
-        ))),
-    }
+    super::resolve_axis(name, raw, rank)
 }
 fn contiguous(shape: &[usize]) -> Vec<usize> {
     let mut r = vec![1; shape.len()];
