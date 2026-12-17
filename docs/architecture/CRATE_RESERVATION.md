@@ -98,16 +98,16 @@ prerelease versions are immutable and remain on crates.io.
 
 ## Maintained GenAI compiler dependency
 
-`onnx-genai-llguidance` is a workspace-owned maintained compiler package derived
+`nxrt-llguidance` is a workspace-owned maintained compiler package derived
 from the audited MIT-licensed llguidance archive. It uses the workspace version
 and is published before `nxrt-engine`; the engine exact-pins that package.
-Its canonical Rust import is `onnx_genai_llguidance`, with no legacy import alias
+Its canonical Rust import is `nxrt_llguidance`, with no legacy import alias
 or registry/path fallback. The source remains one tree in `vendor/llguidance`.
 See [compiler provenance and registry artifact verification](../GRAMMAR_COMPILER.md).
 
 ## Maintained GenAI Matroska reader
 
-`onnx-genai-symphonia-mkv` is the workspace-owned MPL-2.0 format-only reader
+`nxrt-symphonia-mkv` is the workspace-owned MPL-2.0 format-only reader
 maintained from the exact Symphonia 0.6.1 archive. Publish it before
 `nxrt-preprocess`, which exact-pins the normal package identity; there is no
 legacy import alias or registry/path fallback. It retains unchanged published
@@ -116,7 +116,7 @@ archive, copied-file hashes, notices and modified source. Registry-only package
 and consumer verification are required before a release; no crate publication is
 part of adding this source to the repository.
 
-`onnx-genai-symphonia-ogg` is the separate workspace-owned MPL-2.0 Ogg reader
+`nxrt-symphonia-ogg` is the separate workspace-owned MPL-2.0 Ogg reader
 maintained from Symphonia 0.6.1, with declared Opus initial-granule semantics
 and six-bit packet timing. Publish it before `nxrt-preprocess`. Like the
 Matroska reader it keeps exact published core/common types and distributes
@@ -128,12 +128,12 @@ GenAI wheels. There is no registry/path fallback or legacy alias.
 The contextual decoder foundation uses four workspace-owned packages, pinned to
 the workspace version, in this publication order:
 
-1. `onnx-genai-regex-automata` (maintained regex-automata 0.4.16).
-2. `onnx-genai-fancy-regex` (maintained fancy-regex 0.17.0).
-3. `onnx-genai-tokenizers` (maintained tokenizers 0.23.2).
-4. `onnx-genai-toktrie-hf-tokenizers` (maintained adapter 1.9.1).
+1. `nxrt-regex-automata` (maintained regex-automata 0.4.16).
+2. `nxrt-fancy-regex` (maintained fancy-regex 0.17.0).
+3. `nxrt-tokenizers` (maintained tokenizers 0.23.2).
+4. `nxrt-toktrie-hf-tokenizers` (maintained adapter 1.9.1).
 
-Publish these before `onnx-genai-llguidance` and `nxrt-engine`. Production
+Publish these before `nxrt-llguidance` and `nxrt-engine`. Production
 Cargo aliases resolve one private tokenizer/matcher type source, including the
 llguidance adapter; there is no global registry patch or fallback. Unchanged
 registry tokenizers/fancy-regex remain independent development oracles.

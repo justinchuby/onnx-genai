@@ -1,15 +1,15 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/onnx-genai-minijinja",
-    "crates/onnx-genai-minijinja-contrib",
+    "crates/nxrt-minijinja",
+    "crates/nxrt-minijinja-contrib",
     "vendor/llguidance",
     "xtask",
     "crates/nxrt",
     "crates/nxrt-preprocess",
-    "crates/onnx-genai-symphonia-mkv",
-    "crates/onnx-genai-symphonia-ogg",
-    "crates/onnx-genai-symphonia-isomp4",
+    "crates/nxrt-symphonia-mkv",
+    "crates/nxrt-symphonia-ogg",
+    "crates/nxrt-symphonia-isomp4",
     "crates/nxrt-metadata",
     "crates/nxrt-mobius",
     "crates/nxrt-comfyui-config",
@@ -18,10 +18,10 @@ members = [
     "crates/nxrt-paged-attention-conformance",
     "crates/nxrt-scheduler",
     "crates/nxrt-engine",
-    "crates/onnx-genai-regex-automata",
-    "crates/onnx-genai-fancy-regex",
-    "crates/onnx-genai-tokenizers",
-    "crates/onnx-genai-toktrie-hf-tokenizers",
+    "crates/nxrt-regex-automata",
+    "crates/nxrt-fancy-regex",
+    "crates/nxrt-tokenizers",
+    "crates/nxrt-toktrie-hf-tokenizers",
     "crates/nxrt-ort",
     "crates/nxrt-model-io",
     "crates/nxrt-server",
@@ -205,15 +205,15 @@ chunks_exact_to_as_chunks = "allow"
 
 [workspace.dependencies]
 nxrt-model-io = { path = "crates/nxrt-model-io", version = "=0.1.0-dev.6" }
-minijinja = { package = "onnx-genai-minijinja", path = "crates/onnx-genai-minijinja", version = "=0.1.0-dev.6" }
-minijinja-contrib = { package = "onnx-genai-minijinja-contrib", path = "crates/onnx-genai-minijinja-contrib", version = "=0.1.0-dev.6" }
-onnx-genai-llguidance = { path = "vendor/llguidance", version = "=0.1.0-dev.6" }
+minijinja = { package = "nxrt-minijinja", path = "crates/nxrt-minijinja", version = "=0.1.0-dev.6" }
+minijinja-contrib = { package = "nxrt-minijinja-contrib", path = "crates/nxrt-minijinja-contrib", version = "=0.1.0-dev.6" }
+nxrt-llguidance = { path = "vendor/llguidance", version = "=0.1.0-dev.6" }
 # Internal crates
 nxrt = { path = "crates/nxrt", version = "=0.1.0-dev.6" }
 nxrt-preprocess = { path = "crates/nxrt-preprocess", version = "=0.1.0-dev.6" }
-onnx-genai-symphonia-isomp4 = { path = "crates/onnx-genai-symphonia-isomp4", version = "=0.1.0-dev.6" }
-onnx-genai-symphonia-ogg = { path = "crates/onnx-genai-symphonia-ogg", version = "=0.1.0-dev.6" }
-onnx-genai-symphonia-mkv = { path = "crates/onnx-genai-symphonia-mkv", version = "=0.1.0-dev.6" }
+nxrt-symphonia-isomp4 = { path = "crates/nxrt-symphonia-isomp4", version = "=0.1.0-dev.6" }
+nxrt-symphonia-ogg = { path = "crates/nxrt-symphonia-ogg", version = "=0.1.0-dev.6" }
+nxrt-symphonia-mkv = { path = "crates/nxrt-symphonia-mkv", version = "=0.1.0-dev.6" }
 nxrt-metadata = { path = "crates/nxrt-metadata", version = "=0.1.0-dev.6" }
 nxrt-mobius = { path = "crates/nxrt-mobius", version = "=0.1.0-dev.6" }
 nxrt-comfyui-config = { path = "crates/nxrt-comfyui-config", version = "=0.1.0-dev.6" }
@@ -275,9 +275,9 @@ nxrt-ort-testkit = { path = "crates/nxrt-ort-testkit" }
 # External
 # Production tokenizer, grammar adapter and matcher use one private source/type
 # authority. Registry aliases used by tests remain independent canonical oracles.
-tokenizers = { package = "onnx-genai-tokenizers", path = "crates/onnx-genai-tokenizers", version = "=0.1.0-dev.6", default-features = false, features = ["fancy-regex"] }
-toktrie_hf_tokenizers = { package = "onnx-genai-toktrie-hf-tokenizers", path = "crates/onnx-genai-toktrie-hf-tokenizers", version = "=0.1.0-dev.6" }
-regex-automata = { package = "onnx-genai-regex-automata", path = "crates/onnx-genai-regex-automata", version = "=0.1.0-dev.6" }
+tokenizers = { package = "nxrt-tokenizers", path = "crates/nxrt-tokenizers", version = "=0.1.0-dev.6", default-features = false, features = ["fancy-regex"] }
+toktrie_hf_tokenizers = { package = "nxrt-toktrie-hf-tokenizers", path = "crates/nxrt-toktrie-hf-tokenizers", version = "=0.1.0-dev.6" }
+regex-automata = { package = "nxrt-regex-automata", path = "crates/nxrt-regex-automata", version = "=0.1.0-dev.6" }
 
 tokio = { version = "1.53.3", features = ["full"] }
 tokio-stream = "0.1"

@@ -1620,10 +1620,10 @@ mod tests {
         .prepare_test_catalog(128)
         .unwrap_err();
         assert!(
-            error.is::<onnx_genai_llguidance::RootObjectKeyPolicyError>(),
+            error.is::<nxrt_llguidance::RootObjectKeyPolicyError>(),
             "{error:#}"
         );
-        assert!(!error.is::<onnx_genai_llguidance::UnsatisfiableSchemaError>());
+        assert!(!error.is::<nxrt_llguidance::UnsatisfiableSchemaError>());
         assert!(error.to_string().contains("before generation"));
     }
 

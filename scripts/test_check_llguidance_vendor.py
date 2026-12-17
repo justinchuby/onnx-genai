@@ -21,7 +21,7 @@ class ProvenanceTests(unittest.TestCase):
 
     def test_source_and_preserved_original_manifest_are_distinct(self):
         result = audit.verify(self.root)
-        self.assertEqual(result["package"], "onnx-genai-llguidance")
+        self.assertEqual(result["package"], "nxrt-llguidance")
         self.assertEqual(result["upstream"], "llguidance 1.9.1")
         (self.root / "UPSTREAM-Cargo.toml").write_text("tampered original")
         with self.assertRaisesRegex(RuntimeError, "preserved upstream metadata"):
@@ -56,7 +56,7 @@ class ProvenanceTests(unittest.TestCase):
         self.package()
         self.assertTrue(audit.verify(self.root, packaged=True)["packaged"])
         path = self.root / "Cargo.toml"
-        path.write_text(path.read_text().replace('name = "onnx-genai-llguidance"', 'name = "llguidance"'))
+        path.write_text(path.read_text().replace('name = "nxrt-llguidance"', 'name = "llguidance"'))
         with self.assertRaisesRegex(RuntimeError, "identity/version/edition"):
             audit.verify(self.root, packaged=True)
 

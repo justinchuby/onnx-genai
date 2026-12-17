@@ -405,7 +405,7 @@ fn compile_constraint(
                     }
                     _ => crate::gbnf::compile(grammar, options.max_constraint_bytes, tokenizer)?,
                 };
-                let constraint = onnx_genai_llguidance::panic_utils::catch_unwind(
+                let constraint = nxrt_llguidance::panic_utils::catch_unwind(
                         std::panic::AssertUnwindSafe(|| {
                             LlguidanceConstraint::from_token_bytes(
                                 GrammarConstraintKind::Lark, &lark, contract.pieces, &endings, "", scope, options.max_new_tokens)
@@ -573,10 +573,7 @@ fn compile_constraint(
                         bytes
                             .get_mut(usize::try_from(id)?)
                             .context("Lark special token is outside the declared byte vocabulary")?
-                            .insert(
-                                0,
-                                onnx_genai_llguidance::toktrie::TokTrie::SPECIAL_TOKEN_MARKER,
-                            );
+                            .insert(0, nxrt_llguidance::toktrie::TokTrie::SPECIAL_TOKEN_MARKER);
                     }
                 }
                 Box::new(LlguidanceConstraint::from_token_bytes(
@@ -945,7 +942,7 @@ fn tokenizer_token_texts(
         .filter(|id| (*id as usize) < width)
     {
         token_texts[id as usize] = Some(
-            onnx_genai_llguidance::panic_utils::catch_unwind(std::panic::AssertUnwindSafe(|| tokenizer.decode(&[id]).map_err(anyhow::Error::from)))
+            nxrt_llguidance::panic_utils::catch_unwind(std::panic::AssertUnwindSafe(|| tokenizer.decode(&[id]).map_err(anyhow::Error::from)))
                 .with_context(|| format!("decode vocabulary token {id} for sampling; repair tokenizer.decoder or this vocabulary entry"))?
         );
     }

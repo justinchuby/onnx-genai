@@ -123,27 +123,27 @@ operator, ABI or platform support. Integration limits above still apply.
 | [`nxrt-comfyui-config`](../../crates/nxrt-comfyui-config/Cargo.toml) | One-way importer that lowers a ComfyUI API-format workflow JSON into canonical nxrt workflow inference metadata |
 | [`nxrt-cuda-version-guard`](../../crates/nxrt-cuda-version-guard/Cargo.toml) | Build-time CUDA binding version guard and shared library discovery tables for onnx-runtime/nxrt crates |
 | [`nxrt-engine`](../../crates/nxrt-engine/Cargo.toml) | Text generation engine combining ONNX Runtime, scheduling, and KV caching |
-| [`onnx-genai-fancy-regex`](../../crates/onnx-genai-fancy-regex/Cargo.toml) | Maintained Fancy Regex matcher with local fuel, scratch limits and cancellation for contextual tokenizer decoding |
+| [`nxrt-fancy-regex`](../../crates/nxrt-fancy-regex/Cargo.toml) | Maintained Fancy Regex matcher with local fuel, scratch limits and cancellation for contextual tokenizer decoding |
 | [`nxrt-kv`](../../crates/nxrt-kv/Cargo.toml) | Paged KV cache manager with tiered storage and prefix sharing |
-| [`onnx-genai-llguidance`](../../vendor/llguidance/Cargo.toml) | Audited llguidance compiler with nxrt schema correctness fixes |
+| [`nxrt-llguidance`](../../vendor/llguidance/Cargo.toml) | Audited llguidance compiler with nxrt schema correctness fixes |
 | [`nxrt-metadata`](../../crates/nxrt-metadata/Cargo.toml) | Metadata parsing and validation for generative ONNX models |
-| [`onnx-genai-minijinja`](../../crates/onnx-genai-minijinja/Cargo.toml) | a powerful template engine for Rust with minimal dependencies |
-| [`onnx-genai-minijinja-contrib`](../../crates/onnx-genai-minijinja-contrib/Cargo.toml) | Extra utilities for MiniJinja |
+| [`nxrt-minijinja`](../../crates/nxrt-minijinja/Cargo.toml) | a powerful template engine for Rust with minimal dependencies |
+| [`nxrt-minijinja-contrib`](../../crates/nxrt-minijinja-contrib/Cargo.toml) | Extra utilities for MiniJinja |
 | [`nxrt-mobius`](../../crates/nxrt-mobius/Cargo.toml) | Typed model graph construction and input frontends for Native GenAI inference |
 | [`nxrt-model-io`](../../crates/nxrt-model-io/Cargo.toml) | Backend-neutral model text and workflow I/O contracts |
 | [`nxrt-ort`](../../crates/nxrt-ort/Cargo.toml) | Safe Rust APIs for generative model inference with ONNX Runtime |
 | [`nxrt-ort-sys`](../../crates/nxrt-ort-sys/Cargo.toml) | Raw FFI bindings to the ONNX Runtime C API |
 | [`nxrt-preprocess`](../../crates/nxrt-preprocess/Cargo.toml) | Native image and audio preprocessing for ONNX generative AI models |
-| [`onnx-genai-regex-automata`](../../crates/onnx-genai-regex-automata/Cargo.toml) | Automata construction and matching using regular expressions. |
+| [`nxrt-regex-automata`](../../crates/nxrt-regex-automata/Cargo.toml) | Automata construction and matching using regular expressions. |
 | [`nxrt-router`](../../crates/nxrt-router/Cargo.toml) | Lightweight, session-aware router for nxrt inference clusters |
 | [`nxrt-runtime-config`](../../crates/nxrt-runtime-config/Cargo.toml) | Typed, process-wide runtime environment configuration for nxrt |
 | [`nxrt-scheduler`](../../crates/nxrt-scheduler/Cargo.toml) | Continuous batching and preemption scheduler for LLM inference |
 | [`nxrt-server`](../../crates/nxrt-server/Cargo.toml) | OpenAI-compatible HTTP server for nxrt |
-| [`onnx-genai-symphonia-isomp4`](../../crates/onnx-genai-symphonia-isomp4/Cargo.toml) | Maintained Symphonia ISO MP4 reader with bounded sample-exact Opus presentation |
-| [`onnx-genai-symphonia-mkv`](../../crates/onnx-genai-symphonia-mkv/Cargo.toml) | Maintained Symphonia Matroska reader with explicit bounded Opus presentation |
-| [`onnx-genai-symphonia-ogg`](../../crates/onnx-genai-symphonia-ogg/Cargo.toml) | Maintained Symphonia Ogg reader with exact Opus packet and initial granule clocks |
-| [`onnx-genai-tokenizers`](../../crates/onnx-genai-tokenizers/Cargo.toml) | Provides an implementation of today's most used tokenizers, with a focus on performances and versatility. |
-| [`onnx-genai-toktrie-hf-tokenizers`](../../crates/onnx-genai-toktrie-hf-tokenizers/Cargo.toml) | HuggingFace tokenizers library support for toktrie and llguidance |
+| [`nxrt-symphonia-isomp4`](../../crates/nxrt-symphonia-isomp4/Cargo.toml) | Maintained Symphonia ISO MP4 reader with bounded sample-exact Opus presentation |
+| [`nxrt-symphonia-mkv`](../../crates/nxrt-symphonia-mkv/Cargo.toml) | Maintained Symphonia Matroska reader with explicit bounded Opus presentation |
+| [`nxrt-symphonia-ogg`](../../crates/nxrt-symphonia-ogg/Cargo.toml) | Maintained Symphonia Ogg reader with exact Opus packet and initial granule clocks |
+| [`nxrt-tokenizers`](../../crates/nxrt-tokenizers/Cargo.toml) | Provides an implementation of today's most used tokenizers, with a focus on performances and versatility. |
+| [`nxrt-toktrie-hf-tokenizers`](../../crates/nxrt-toktrie-hf-tokenizers/Cargo.toml) | HuggingFace tokenizers library support for toktrie and llguidance |
 | [`onnx-model-package`](../../crates/onnx-model-package/Cargo.toml) | Pure-Rust parsing, selection, resolution, and validation for ORT model-package directories |
 | [`nxrt-capi`](../../crates/nxrt-capi/Cargo.toml) | C ABI for the ORT 2.0 runtime: a libonnxruntime.so drop-in surface (skeleton) |
 | [`nxrt-comm`](../../crates/nxrt-comm/Cargo.toml) | Runtime communicator, in-process collective oracle, ordering sequencer, and buffer leases |

@@ -783,7 +783,7 @@ impl ContextualDecoderPlan {
                     } output
                 }
                 Stage::JoinTokens => vec![units.join(" ")],
-                Stage::Canonical {decoder,path}=>onnx_genai_llguidance::panic_utils::catch_unwind(std::panic::AssertUnwindSafe(||decoder.decode_chain(units).map_err(anyhow::Error::from_boxed)))
+                Stage::Canonical {decoder,path}=>nxrt_llguidance::panic_utils::catch_unwind(std::panic::AssertUnwindSafe(||decoder.decode_chain(units).map_err(anyhow::Error::from_boxed)))
                     .with_context(||format!("execute {path} canonical string-list decoder; repair its declared input/boundary if decoding failed"))?,
             };
             bytes = units

@@ -435,7 +435,7 @@ pub(crate) fn stream_state_text(
         u64::try_from(bytes)?,
         ProcessorAllocationRole::Output,
         || {
-            onnx_genai_llguidance::panic_utils::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            nxrt_llguidance::panic_utils::catch_unwind(std::panic::AssertUnwindSafe(|| {
             tokenizer.decode_with_special_tokens(ids).map_err(anyhow::Error::from)
         })).context("decode funded incremental canonical state; repair tokenizer.decoder or its vocabulary if canonical decoding failed")
         },

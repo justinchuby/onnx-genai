@@ -194,22 +194,22 @@ jobs:
           publish_crate nxrt-eager
           publish_crate nxrt-cuda-memory
           publish_crate nxrt-metadata
-          publish_crate onnx-genai-symphonia-mkv
-          publish_crate onnx-genai-symphonia-isomp4
-          publish_crate onnx-genai-symphonia-ogg
+          publish_crate nxrt-symphonia-mkv
+          publish_crate nxrt-symphonia-isomp4
+          publish_crate nxrt-symphonia-ogg
           publish_crate nxrt-preprocess
           publish_crate nxrt-router
           publish_crate nxrt-comfyui-config
           publish_crate nxrt-kv
           publish_crate nxrt-protocol-trace
           publish_crate nxrt-scheduler
-          publish_crate onnx-genai-regex-automata
-          publish_crate onnx-genai-fancy-regex
-          publish_crate onnx-genai-tokenizers
-          publish_crate onnx-genai-minijinja
-          publish_crate onnx-genai-minijinja-contrib
-          publish_crate onnx-genai-toktrie-hf-tokenizers
-          publish_crate onnx-genai-llguidance
+          publish_crate nxrt-regex-automata
+          publish_crate nxrt-fancy-regex
+          publish_crate nxrt-tokenizers
+          publish_crate nxrt-minijinja
+          publish_crate nxrt-minijinja-contrib
+          publish_crate nxrt-toktrie-hf-tokenizers
+          publish_crate nxrt-llguidance
           publish_crate nxrt-model-io
           publish_crate nxrt-paged-attention-conformance
           publish_crate nxrt-ep-cuda
@@ -316,15 +316,15 @@ jobs:
           output-dir: wheelhouse
       - name: Check wheel notices and corresponding reader source
         run: |
-          python crates/onnx-genai-symphonia-mkv/verify_distribution.py --source-root . --directory wheelhouse
-          python crates/onnx-genai-symphonia-isomp4/verify_distribution.py --source-root . --directory wheelhouse
-          python crates/onnx-genai-symphonia-ogg/verify_distribution.py --source-root . --directory wheelhouse
-          python crates/onnx-genai-fancy-regex/verify_distribution.py --source-root . --directory wheelhouse
-          python crates/onnx-genai-regex-automata/verify_distribution.py --source-root . --directory wheelhouse
-          python crates/onnx-genai-tokenizers/verify_distribution.py --source-root . --directory wheelhouse
-          python crates/onnx-genai-toktrie-hf-tokenizers/verify_distribution.py --source-root . --directory wheelhouse
-          python crates/onnx-genai-minijinja/verify_distribution.py --source-root . --directory wheelhouse
-          python crates/onnx-genai-minijinja-contrib/verify_distribution.py --source-root . --directory wheelhouse
+          python crates/nxrt-symphonia-mkv/verify_distribution.py --source-root . --directory wheelhouse
+          python crates/nxrt-symphonia-isomp4/verify_distribution.py --source-root . --directory wheelhouse
+          python crates/nxrt-symphonia-ogg/verify_distribution.py --source-root . --directory wheelhouse
+          python crates/nxrt-fancy-regex/verify_distribution.py --source-root . --directory wheelhouse
+          python crates/nxrt-regex-automata/verify_distribution.py --source-root . --directory wheelhouse
+          python crates/nxrt-tokenizers/verify_distribution.py --source-root . --directory wheelhouse
+          python crates/nxrt-toktrie-hf-tokenizers/verify_distribution.py --source-root . --directory wheelhouse
+          python crates/nxrt-minijinja/verify_distribution.py --source-root . --directory wheelhouse
+          python crates/nxrt-minijinja-contrib/verify_distribution.py --source-root . --directory wheelhouse
 
       - name: Upload nxrt CPU wheel
         uses: actions/upload-artifact@v7
@@ -385,15 +385,15 @@ jobs:
         run: maturin sdist --manifest-path crates/nxrt-cli/Cargo.toml --out dist
       - name: Check server source distribution notices and corresponding reader source
         run: |
-          python crates/onnx-genai-symphonia-mkv/verify_distribution.py --source-root . --directory dist
-          python crates/onnx-genai-symphonia-isomp4/verify_distribution.py --source-root . --directory dist
-          python crates/onnx-genai-symphonia-ogg/verify_distribution.py --source-root . --directory dist
-          python crates/onnx-genai-fancy-regex/verify_distribution.py --source-root . --directory dist
-          python crates/onnx-genai-regex-automata/verify_distribution.py --source-root . --directory dist
-          python crates/onnx-genai-tokenizers/verify_distribution.py --source-root . --directory dist
-          python crates/onnx-genai-toktrie-hf-tokenizers/verify_distribution.py --source-root . --directory dist
-          python crates/onnx-genai-minijinja/verify_distribution.py --source-root . --directory dist
-          python crates/onnx-genai-minijinja-contrib/verify_distribution.py --source-root . --directory dist
+          python crates/nxrt-symphonia-mkv/verify_distribution.py --source-root . --directory dist
+          python crates/nxrt-symphonia-isomp4/verify_distribution.py --source-root . --directory dist
+          python crates/nxrt-symphonia-ogg/verify_distribution.py --source-root . --directory dist
+          python crates/nxrt-fancy-regex/verify_distribution.py --source-root . --directory dist
+          python crates/nxrt-regex-automata/verify_distribution.py --source-root . --directory dist
+          python crates/nxrt-tokenizers/verify_distribution.py --source-root . --directory dist
+          python crates/nxrt-toktrie-hf-tokenizers/verify_distribution.py --source-root . --directory dist
+          python crates/nxrt-minijinja/verify_distribution.py --source-root . --directory dist
+          python crates/nxrt-minijinja-contrib/verify_distribution.py --source-root . --directory dist
       - name: Publish nxrt-server source distribution to PyPI
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
@@ -484,15 +484,15 @@ jobs:
 
       - name: Check wheel notices and corresponding reader source
         run: |
-          python crates/onnx-genai-symphonia-mkv/verify_distribution.py --source-root . --directory wheelhouse
-          python crates/onnx-genai-symphonia-isomp4/verify_distribution.py --source-root . --directory wheelhouse
-          python crates/onnx-genai-symphonia-ogg/verify_distribution.py --source-root . --directory wheelhouse
-          python crates/onnx-genai-fancy-regex/verify_distribution.py --source-root . --directory wheelhouse
-          python crates/onnx-genai-regex-automata/verify_distribution.py --source-root . --directory wheelhouse
-          python crates/onnx-genai-tokenizers/verify_distribution.py --source-root . --directory wheelhouse
-          python crates/onnx-genai-toktrie-hf-tokenizers/verify_distribution.py --source-root . --directory wheelhouse
-          python crates/onnx-genai-minijinja/verify_distribution.py --source-root . --directory wheelhouse
-          python crates/onnx-genai-minijinja-contrib/verify_distribution.py --source-root . --directory wheelhouse
+          python crates/nxrt-symphonia-mkv/verify_distribution.py --source-root . --directory wheelhouse
+          python crates/nxrt-symphonia-isomp4/verify_distribution.py --source-root . --directory wheelhouse
+          python crates/nxrt-symphonia-ogg/verify_distribution.py --source-root . --directory wheelhouse
+          python crates/nxrt-fancy-regex/verify_distribution.py --source-root . --directory wheelhouse
+          python crates/nxrt-regex-automata/verify_distribution.py --source-root . --directory wheelhouse
+          python crates/nxrt-tokenizers/verify_distribution.py --source-root . --directory wheelhouse
+          python crates/nxrt-toktrie-hf-tokenizers/verify_distribution.py --source-root . --directory wheelhouse
+          python crates/nxrt-minijinja/verify_distribution.py --source-root . --directory wheelhouse
+          python crates/nxrt-minijinja-contrib/verify_distribution.py --source-root . --directory wheelhouse
 
       - name: Upload wheel
         uses: actions/upload-artifact@v7

@@ -170,12 +170,12 @@ tokenizers = { workspace = true }
 rand = "0.9.5"
 half = { workspace = true, features = ["use-intrinsics"] }
 nxrt-quantization = { workspace = true }
-fancy-regex = { package = "onnx-genai-fancy-regex", path = "../onnx-genai-fancy-regex", version = "=0.1.0-dev.6" }
+fancy-regex = { package = "nxrt-fancy-regex", path = "../nxrt-fancy-regex", version = "=0.1.0-dev.6" }
 regex = "1.12"
 regex-automata = { workspace = true }
 regex-syntax = "0.8.11"
 # One maintained, publishable compiler source, also bundled in Python sdists.
-onnx-genai-llguidance = { workspace = true }
+nxrt-llguidance = { workspace = true }
 toktrie_hf_tokenizers = { workspace = true }
 tempfile = "3"
 

@@ -4,7 +4,7 @@
 use crate::byte_grammar::{GrammarByteCursor, GrammarCandidate};
 use crate::{GenerateConstraint, GenerateOptions, ToolCallPolicy};
 use anyhow::{Context, ensure};
-use onnx_genai_llguidance::api::GrammarRootStatus;
+use nxrt_llguidance::api::GrammarRootStatus;
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,

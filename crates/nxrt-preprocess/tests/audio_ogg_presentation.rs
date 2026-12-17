@@ -3,7 +3,7 @@ use nxrt_preprocess::audio::{AudioDecodeLimits, decode_audio};
 use std::{num::NonZeroUsize, path::PathBuf};
 
 fn fixtures() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../onnx-genai-symphonia-ogg/tests/fixtures")
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../nxrt-symphonia-ogg/tests/fixtures")
 }
 fn limit(bytes: usize) -> AudioDecodeLimits {
     AudioDecodeLimits {

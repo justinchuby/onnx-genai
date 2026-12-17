@@ -374,8 +374,8 @@ fn native_ogg_long_packets_and_cropped_origin_reach_the_authored_waveform_head()
     use nxrt_engine::{EngineDecodeBackend, NativeDecodeDevice};
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
     let package = opus_waveform_package(&root);
-    let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../onnx-genai-symphonia-ogg/tests/fixtures");
+    let fixtures =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../nxrt-symphonia-ogg/tests/fixtures");
     let mut engine = Engine::from_dir(
         package.path(),
         EngineConfig {
@@ -449,7 +449,7 @@ fn native_ogg_long_packets_and_cropped_origin_reach_the_authored_waveform_head()
     }
 }
 
-#[path = "../../onnx-genai-symphonia-isomp4/tests/support.rs"]
+#[path = "../../nxrt-symphonia-isomp4/tests/support.rs"]
 mod mp4_support;
 
 #[cfg(feature = "native-backend")]

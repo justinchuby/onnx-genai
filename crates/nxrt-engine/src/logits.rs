@@ -14,11 +14,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::config::MirostatVersion;
-use onnx_genai_llguidance::api::{GrammarInit, ParserLimits, TopLevelGrammar};
-use onnx_genai_llguidance::toktrie::{
-    ApproximateTokEnv, InferenceCapabilities, TokRxInfo, TokTrie,
-};
-use onnx_genai_llguidance::{Constraint as LlgConstraint, ParserFactory};
+use nxrt_llguidance::api::{GrammarInit, ParserLimits, TopLevelGrammar};
+use nxrt_llguidance::toktrie::{ApproximateTokEnv, InferenceCapabilities, TokRxInfo, TokTrie};
+use nxrt_llguidance::{Constraint as LlgConstraint, ParserFactory};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 
@@ -1181,10 +1179,10 @@ impl LlguidanceConstraint {
             endings
                 .first()
                 .copied()
-                .unwrap_or(onnx_genai_llguidance::toktrie::INVALID_TOKEN),
+                .unwrap_or(nxrt_llguidance::toktrie::INVALID_TOKEN),
             endings,
         )?;
-        let (parsed, mut lexemes) = onnx_genai_llguidance::panic_utils::catch_unwind(
+        let (parsed, mut lexemes) = nxrt_llguidance::panic_utils::catch_unwind(
             std::panic::AssertUnwindSafe(|| GrammarInit::Serialized(top_level_grammar(kind, grammar)?)
                 .to_internal(Some(model_env), ParserLimits::default())),
         ).with_context(|| format!("compile grammar against {sampled_vocab_size} actual model IDs before adding recognizer-only prefix/ending cells; use only declared model-token terminals"))?;
@@ -1233,7 +1231,7 @@ impl LlguidanceConstraint {
     fn from_tok_env(
         kind: GrammarConstraintKind,
         grammar: GrammarInit,
-        tok_env: &onnx_genai_llguidance::toktrie::TokEnv,
+        tok_env: &nxrt_llguidance::toktrie::TokEnv,
         prefix_ids: &[TokenId],
         sampled_vocab_size: usize,
         sampled_token_ids: nxrt_model_io::TokenIdInventory,
@@ -1270,13 +1268,13 @@ fn grammar_token_environment(
     token_bytes: &[Vec<u8>],
     eos: TokenId,
     endings: &[TokenId],
-) -> anyhow::Result<onnx_genai_llguidance::toktrie::TokEnv> {
+) -> anyhow::Result<nxrt_llguidance::toktrie::TokEnv> {
     anyhow::ensure!(
         !token_bytes.is_empty(),
         "grammar model vocabulary is empty; declare real token byte pieces"
     );
     anyhow::ensure!(
-        eos == onnx_genai_llguidance::toktrie::INVALID_TOKEN || (eos as usize) < token_bytes.len(),
+        eos == nxrt_llguidance::toktrie::INVALID_TOKEN || (eos as usize) < token_bytes.len(),
         "grammar EOS {eos} is outside its declared vocabulary"
     );
     anyhow::ensure!(

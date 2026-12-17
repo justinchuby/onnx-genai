@@ -11,7 +11,7 @@ use rustfft::{Fft, FftPlanner};
 mod audio_format;
 mod opus;
 mod streaming;
-pub use onnx_genai_symphonia_isomp4::PacketStagingLimit as Mp4PacketStagingLimit;
+pub use nxrt_symphonia_isomp4::PacketStagingLimit as Mp4PacketStagingLimit;
 pub use streaming::{
     StreamingIstft, StreamingIstftConfig, StreamingIstftState, StreamingLogMel,
     StreamingLogMelState,
@@ -25,15 +25,15 @@ fn audio_probe() -> &'static symphonia::core::formats::probe::Probe {
             symphonia::default::register_enabled_formats(&mut probe);
             // Preferred also prevents external Cargo feature unification from making
             // an old standard-tier MKV reader a silent fallback for rejected Opus.
-            probe.register_format_at_tier::<onnx_genai_symphonia_ogg::OggReader<'_>>(
+            probe.register_format_at_tier::<nxrt_symphonia_ogg::OggReader<'_>>(
                 symphonia::core::common::Tier::Preferred,
             );
-            probe.register_format_at_tier::<onnx_genai_symphonia_mkv::MkvReader<'_>>(
+            probe.register_format_at_tier::<nxrt_symphonia_mkv::MkvReader<'_>>(
                 symphonia::core::common::Tier::Preferred,
             );
             // Probe constructs metadata only. Prefer the maintained bounded edit
             // parser before rebuilding the reader with its packet-copy quota.
-            probe.register_format_at_tier::<onnx_genai_symphonia_isomp4::IsoMp4Reader<'_>>(
+            probe.register_format_at_tier::<nxrt_symphonia_isomp4::IsoMp4Reader<'_>>(
                 symphonia::core::common::Tier::Preferred,
             );
             probe
@@ -1000,7 +1000,7 @@ pub fn decode_audio(
             .and_then(|channels| {
                 channels
                     .count()
-                    .checked_mul(onnx_genai_symphonia_mkv::opus::MAX_PACKET_FRAMES)
+                    .checked_mul(nxrt_symphonia_mkv::opus::MAX_PACKET_FRAMES)
             })
             .and_then(|count| count.checked_mul(size_of::<f32>()))
             .ok_or_else(|| {

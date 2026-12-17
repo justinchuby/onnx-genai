@@ -96,24 +96,24 @@ class PublishOrderTests(unittest.TestCase):
 
     def test_managed_compiler_is_an_owned_dependency_published_before_engine(self):
         packages = [
-            package("onnx-genai-llguidance", "/repo/vendor/llguidance/Cargo.toml"),
+            package("nxrt-llguidance", "/repo/vendor/llguidance/Cargo.toml"),
             package("nxrt-engine", "/repo/crates/nxrt-engine/Cargo.toml"),
         ]
-        packages[1]["dependencies"] = [{"name":"onnx-genai-llguidance","path":"/repo/vendor/llguidance","req":"=0.1.0-dev.6"}]
+        packages[1]["dependencies"] = [{"name":"nxrt-llguidance","path":"/repo/vendor/llguidance","req":"=0.1.0-dev.6"}]
         graph = metadata(packages)
         problems, edges = check_publish_order.validate_publish_order(
-            ["onnx-genai-llguidance", "nxrt-engine"], graph, exclusions=frozenset()
+            ["nxrt-llguidance", "nxrt-engine"], graph, exclusions=frozenset()
         )
         self.assertEqual(problems, [])
         self.assertEqual(edges, 1)
         problems, _ = check_publish_order.validate_publish_order(
-            ["nxrt-engine", "onnx-genai-llguidance"], graph, exclusions=frozenset()
+            ["nxrt-engine", "nxrt-llguidance"], graph, exclusions=frozenset()
         )
         self.assertTrue(any("published later" in problem for problem in problems), problems)
 
     def test_template_core_then_contrib_then_ort_are_versioned_owned_edges(self):
-        core=package("onnx-genai-minijinja","/repo/crates/onnx-genai-minijinja/Cargo.toml")
-        contrib=package("onnx-genai-minijinja-contrib","/repo/crates/onnx-genai-minijinja-contrib/Cargo.toml")
+        core=package("nxrt-minijinja","/repo/crates/nxrt-minijinja/Cargo.toml")
+        contrib=package("nxrt-minijinja-contrib","/repo/crates/nxrt-minijinja-contrib/Cargo.toml")
         ort=package("nxrt-ort","/repo/crates/nxrt-ort/Cargo.toml")
         def edge(target,kind=None):return {"name":target["name"],"path":str(Path(target["manifest_path"]).parent),"req":"=0.1.0-dev.6","kind":kind,"publish_omitted":False}
         contrib["dependencies"]=[edge(core),edge(core,"dev")]

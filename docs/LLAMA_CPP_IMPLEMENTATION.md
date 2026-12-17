@@ -2116,7 +2116,7 @@ model in buffered/SSE mode, with and without response projection.
 
 The former external vendored-package identity did not supply these fixes to
 registry-only consumers after Cargo removed local dependency paths. The compiler
-is now the first-class `onnx-genai-llguidance` package, published before the engine
+is now the first-class `nxrt-llguidance` package, published before the engine
 with the same audited source and public typed distinction. See the
 [compiler artifact verification](GRAMMAR_COMPILER.md) for the exact packaged/local
 registry proof; configuring that release graph does not claim an upload occurred.
@@ -2891,7 +2891,7 @@ cross-product remain open; parser and process evidence are distinct.
 ## Publishable maintained grammar dependency
 
 The single audited compiler tree now has the owned package identity
-`onnx-genai-llguidance`; engine imports use its canonical Rust name. Its exact
+`nxrt-llguidance`; engine imports use its canonical Rust name. Its exact
 versioned release dependency precedes the engine in the publish graph, retaining
 the original MIT source, archive hash and all 71 provenance records. There is no
 registry/path switch or duplicate compiler implementation. Two token-range
