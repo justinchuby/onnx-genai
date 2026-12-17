@@ -189,6 +189,8 @@ jobs:
           # green only because those are *local* pools that join on drop.
           run_miri "onnx-runtime-ep-cpu task runtime concurrent retag" \
             env MIRIFLAGS="-Zmiri-disable-isolation -Zmiri-num-cpus=4 -Zmiri-ignore-leaks" cargo +nightly miri test --locked -p onnx-runtime-ep-cpu --lib task_runtime::tests::concurrent_tasks_retag_only_their_own_range
+          run_miri "onnx-runtime-ep-cpu parallel sequence scan aliasing" \
+            env ONNX_GENAI_CPU_TASK_THREADS=4 MIRIFLAGS="-Zmiri-disable-isolation -Zmiri-num-cpus=4 -Zmiri-strict-provenance -Zmiri-ignore-leaks" cargo +nightly miri test --locked -p onnx-runtime-ep-cpu --lib kernels::sequence::log_cum_sum_exp_tests::cumsum_cumprod_logcumsumexp_parallel_row_and_tiled_inplace_aliasing
           # The lib step above covers the pool's own unsafe. It does not cover
           # `tests/`, and that is the gap #1377 actually escaped through: every
           # other step in this lane is `--lib`, so an integration test could

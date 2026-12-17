@@ -2101,6 +2101,111 @@ fn compute_in_place_refuses_live_and_graph_output_inputs() {
     }
 }
 
+#[test]
+fn compute_in_place_preserves_owned_initializers_across_runs() {
+    use onnx_runtime_ir::TensorData;
+    // Empty initializers (0 bytes) and overridable initializers are uploaded
+    // into owned EP buffers rather than borrowed read-only slices. An in-place
+    // kernel such as `CumSum` must never consume or mutate those initializer
+    // buffers on run 1, otherwise run 2 either fails with a missing buffer or
+    // reads corrupted weights.
+    let ep = auto_detect_cpu_ep().unwrap();
+    let axis = Tensor::from_i64(&[], &[0]).unwrap();
+
+    // Case 1: Empty [0] constant initializer + runtime axis, executed twice.
+    {
+        let mut graph = Graph::new();
+        graph.set_opset_import(String::new(), 17);
+        let init = graph.create_named_value("empty_x", DataType::Float32, static_shape([0]));
+        graph.set_initializer(
+            init,
+            WeightRef::Inline(TensorData::from_raw(DataType::Float32, vec![0], Vec::new()).into()),
+        );
+        let ax = graph.create_named_value("axis", DataType::Int64, static_shape([]));
+        graph.add_input(ax);
+        let out = graph.create_named_value("y", DataType::Float32, static_shape([0]));
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "CumSum",
+            vec![Some(init), Some(ax)],
+            vec![out],
+        ));
+        graph.add_output(out);
+
+        let mut executor = Executor::build(
+            graph,
+            Arc::new(WeightStore::new()),
+            Arc::clone(&ep),
+            None,
+            None,
+            &Default::default(),
+        )
+        .unwrap();
+        for run in 0..2 {
+            let outputs = executor
+                .run(&[("axis", &axis)])
+                .unwrap_or_else(|e| panic!("empty-initializer CumSum run {run} failed: {e}"));
+            assert_eq!(outputs[0].shape, vec![0]);
+            assert!(outputs[0].as_bytes().is_empty());
+        }
+        assert_eq!(executor.compute_in_place_alias_count, 0);
+    }
+
+    // Case 2: Non-empty [4] overridable initializer + runtime axis, executed
+    // twice without caller override; the second run must see the original data.
+    {
+        let mut graph = Graph::new();
+        graph.set_opset_import(String::new(), 17);
+        let init = graph.create_named_value("x", DataType::Float32, static_shape([4]));
+        graph.add_input(init);
+        graph.set_initializer(
+            init,
+            WeightRef::Inline(
+                TensorData::from_raw(
+                    DataType::Float32,
+                    vec![4],
+                    [1.0f32, 2.0, 3.0, 4.0]
+                        .into_iter()
+                        .flat_map(f32::to_le_bytes)
+                        .collect(),
+                )
+                .into(),
+            ),
+        );
+        let ax = graph.create_named_value("axis", DataType::Int64, static_shape([]));
+        graph.add_input(ax);
+        let out = graph.create_named_value("y", DataType::Float32, static_shape([4]));
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "CumSum",
+            vec![Some(init), Some(ax)],
+            vec![out],
+        ));
+        graph.add_output(out);
+
+        let mut executor = Executor::build(
+            graph,
+            Arc::new(WeightStore::new()),
+            ep,
+            None,
+            None,
+            &Default::default(),
+        )
+        .unwrap();
+        let expected: Vec<u8> = [1.0f32, 3.0, 6.0, 10.0]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        for run in 0..2 {
+            let outputs = executor
+                .run(&[("axis", &axis)])
+                .unwrap_or_else(|e| panic!("overridable-initializer CumSum run {run} failed: {e}"));
+            assert_eq!(outputs[0].as_bytes(), expected.as_slice());
+        }
+        assert_eq!(executor.compute_in_place_alias_count, 0);
+    }
+}
+
 /// An `If` branch body of `branch_out = Identity(h)`, capturing the outer value
 /// `h` by name (a producer-less named value bound from the enclosing scope).
 fn identity_capture_body() -> Graph {

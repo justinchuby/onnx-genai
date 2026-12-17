@@ -2968,12 +2968,18 @@ impl Executor {
             }
         }
         for (pi, node) in plan.iter_mut().enumerate() {
+            // Initializers are built once during `Executor::build` and reused
+            // across every run (including empty, unaligned, overridable, or
+            // non-host initializers uploaded into owned EP buffers), so they
+            // must never be moved or overwritten by in-place compute aliasing.
             node.inplace_dead_inputs = node
                 .inputs
                 .iter()
                 .map(|input| {
                     input.is_some_and(|vid| {
-                        last_use.get(&vid) == Some(&pi) && !graph_outputs.contains(&vid)
+                        last_use.get(&vid) == Some(&pi)
+                            && !graph_outputs.contains(&vid)
+                            && !graph.is_initializer(vid)
                     })
                 })
                 .collect();

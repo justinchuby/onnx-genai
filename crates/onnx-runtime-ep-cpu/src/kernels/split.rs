@@ -99,20 +99,14 @@ impl Kernel for SplitKernel {
                     .into(),
             ));
         }
-        let resolved = if self.axis < 0 {
-            self.axis + rank as i64
-        } else {
-            self.axis
-        };
-        if resolved < 0 || resolved as usize >= rank {
+        let Some(axis) = super::try_resolve_axis(self.axis, rank) else {
             return Err(EpError::KernelFailed(format!(
                 "Split: WHAT: axis {} is out of range for input shape {in_shape:?} (rank {rank}). \
                  WHY: the axis must identify an existing dimension. \
                  HOW: use an axis in [-{rank}, {rank}).",
                 self.axis
             )));
-        }
-        let axis = resolved as usize;
+        };
         let axis_dim = in_shape[axis];
         let n_out = outputs.len();
         if let Some(raw) = self.num_outputs {

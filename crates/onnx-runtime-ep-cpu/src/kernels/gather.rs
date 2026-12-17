@@ -165,18 +165,7 @@ impl Kernel for GatherKernel {
         }
 
         // Normalize axis into [0, rank).
-        let axis = if self.axis < 0 {
-            self.axis + rank as i64
-        } else {
-            self.axis
-        };
-        if axis < 0 || axis as usize >= rank {
-            return Err(EpError::KernelFailed(format!(
-                "Gather: axis {} out of range for rank {rank}",
-                self.axis
-            )));
-        }
-        let axis = axis as usize;
+        let axis = super::resolve_axis("Gather", self.axis, rank)?;
 
         let axis_dim = data_shape[axis];
         let outer = checked_product(&data_shape[..axis], "outer element count")?;

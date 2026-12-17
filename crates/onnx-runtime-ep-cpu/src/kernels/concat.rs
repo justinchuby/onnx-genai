@@ -81,20 +81,14 @@ impl Kernel for ConcatKernel {
             ));
         }
 
-        let resolved_axis = if self.axis < 0 {
-            self.axis + rank as i64
-        } else {
-            self.axis
-        };
-        if resolved_axis < 0 || resolved_axis as usize >= rank {
+        let Some(axis) = super::try_resolve_axis(self.axis, rank) else {
             return Err(EpError::KernelFailed(format!(
                 "Concat: WHAT: axis {} is out of range for input 0 shape {:?} (rank {rank}). \
                  WHY: the axis must identify an existing dimension. \
                  HOW: use an axis in [-{rank}, {rank}).",
                 self.axis, inputs[0].shape
             )));
-        }
-        let axis = resolved_axis as usize;
+        };
         let output = &mut outputs[0];
         output.validate().map_err(|err| {
             EpError::KernelFailed(format!(
