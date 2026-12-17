@@ -81,6 +81,7 @@ pub mod index_transform;
 pub mod indexing;
 pub mod kv_cache_capacity_append;
 pub(crate) mod kv_stride;
+pub mod linalg_ops;
 pub mod linear_attention;
 pub mod log_softmax;
 pub mod marlin_gemm;
@@ -413,6 +414,14 @@ pub const CUDA_COVERED_OPS: &[&str] = &[
     "GatherBlockQuantized",
     "CausalConvWithState",
     "LinearAttention",
+    "linalg_inv",
+    "linalg_cholesky_ex",
+    "linalg_solve_triangular",
+    "linalg_lu_factor_ex",
+    "linalg_lu_solve",
+    "linalg_qr",
+    "linalg_svd",
+    "linalg_eigh",
 ];
 
 // ─── Kernel-registry descriptor derivation (plugin-EP advertisement) ──────────
@@ -594,6 +603,14 @@ pub fn cuda_supported_dtypes_for_op(op_type: &str, domain: &str) -> &'static [Da
         ("CumProd", "") => CUM_PROD_TYPES,
         ("DFT", "") => CUDA_DFT_DTYPES,
         ("Det", "") => onnx_runtime_ep_api::det::DTYPES,
+        (
+            "linalg_inv" | "linalg_solve_triangular" | "linalg_qr" | "linalg_svd" | "linalg_eigh",
+            onnx_runtime_ir::linalg_ops::TORCH_ATEN_DOMAIN,
+        ) => onnx_runtime_ir::linalg_ops::FLOAT_DTYPES,
+        (
+            "linalg_cholesky_ex" | "linalg_lu_factor_ex" | "linalg_lu_solve",
+            onnx_runtime_ir::linalg_ops::TORCH_ATEN_DOMAIN,
+        ) => linalg_ops::LINALG_FLOAT_AND_INT32_DTYPES,
         ("STFT", "") => CUDA_STFT_DTYPES,
         ("ReverseSequence", "" | "ai.onnx") => onnx_runtime_ep_api::reverse_sequence::DTYPES,
         ("RNN", "") => onnx_runtime_ep_api::rnn::DTYPES,
@@ -923,6 +940,18 @@ pub(crate) fn build_cuda_registry_for_contract(
         onnx_runtime_ep_api::WorkspacePlanning::Metadata,
         Box::new(det::Factory(runtime.clone())),
     );
+    for &name in onnx_runtime_ir::linalg_ops::OPS {
+        reg.register_through(
+            OpKey::new(
+                name,
+                onnx_runtime_ir::linalg_ops::TORCH_ATEN_DOMAIN,
+                onnx_runtime_ir::linalg_ops::OPSET,
+            ),
+            onnx_runtime_ir::linalg_ops::OPSET,
+            onnx_runtime_ep_api::WorkspacePlanning::Metadata,
+            Box::new(linalg_ops::Factory(runtime.clone())),
+        );
+    }
     reg.register(
         OpKey::new("DFT", "", 17),
         onnx_runtime_ep_api::WorkspacePlanning::Metadata,
@@ -3026,6 +3055,40 @@ mod tests {
             assert!(
                 CUDA_COVERED_OPS.contains(&op),
                 "{op} missing from CUDA_COVERED_OPS"
+            );
+        }
+    }
+
+    #[test]
+    fn torch_aten_linalg_ops_registration_matches_ir_contract() {
+        use onnx_runtime_ir::linalg_ops::{FLOAT_DTYPES, OPS, TORCH_ATEN_DOMAIN};
+
+        for &op in OPS {
+            assert!(
+                CUDA_COVERED_OPS.contains(&op),
+                "{op} missing from CUDA_COVERED_OPS"
+            );
+            let advertised = cuda_supported_dtypes_for_op(op, TORCH_ATEN_DOMAIN);
+            for &dt in FLOAT_DTYPES {
+                assert!(
+                    advertised.contains(&dt),
+                    "{op} in {TORCH_ATEN_DOMAIN} must advertise {dt:?}"
+                );
+            }
+            let expects_i32 = matches!(
+                op,
+                "linalg_cholesky_ex" | "linalg_lu_factor_ex" | "linalg_lu_solve"
+            );
+            assert_eq!(
+                advertised.contains(&DataType::Int32),
+                expects_i32,
+                "{op} Int32 advertisement mismatch"
+            );
+            // Must not advertise linalg float64/int32 extensions under com.microsoft.
+            assert_eq!(
+                cuda_supported_dtypes_for_op(op, "com.microsoft"),
+                CUDA_FLOAT_DTYPES,
+                "{op} must not be wired under com.microsoft"
             );
         }
     }

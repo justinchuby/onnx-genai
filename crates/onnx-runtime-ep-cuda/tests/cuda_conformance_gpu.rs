@@ -4369,6 +4369,14 @@ fn conformance_profile() -> Vec<ProfileEntry> {
     ));
     p.push(sweep("TensorScatter", tensor_scatter_cases()));
 
+    for op in onnx_runtime_ir::linalg_ops::OPS {
+        p.push(dedicated(
+            op,
+            "cuda_conformance_gpu.rs",
+            "pkg.torch.aten opset-1 linalg GPU parity vs CPU EP",
+        ));
+    }
+
     p
 }
 
@@ -5032,6 +5040,805 @@ fn celu28_native_cuda_matches_typed_schema() {
             (y - expected).abs() < 2e-7
         });
     }
+}
+
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "requires CUDA device")]
+#[test]
+fn torch_aten_linalg_ops_cuda_parity_matches_cpu() {
+    use onnx_runtime_ir::linalg_ops::TORCH_ATEN_DOMAIN;
+
+    let ep = require_cuda();
+
+    let encode_typed = |dtype: DataType, shape: &[usize], vals: &[f64]| -> Tensor {
+        match dtype {
+            DataType::Float64 => input(dtype, shape, vals),
+            DataType::Float32 | DataType::Float16 | DataType::BFloat16 => {
+                let f32s: Vec<f32> = vals.iter().map(|&v| v as f32).collect();
+                float_input(dtype, shape, &f32s)
+            }
+            other => panic!("unexpected float dtype {other:?}"),
+        }
+    };
+    let decode_f64 = |bytes: &[u8], dtype: DataType| -> Vec<f64> {
+        match dtype {
+            DataType::Float64 => bytes
+                .chunks_exact(8)
+                .map(|c| f64::from_ne_bytes(c.try_into().unwrap()))
+                .collect(),
+            _ => decode_floats(bytes, dtype)
+                .into_iter()
+                .map(f64::from)
+                .collect(),
+        }
+    };
+    let tol_for = |dtype: DataType| -> f64 {
+        match dtype {
+            DataType::Float64 => 1e-10,
+            DataType::Float32 => 5e-4,
+            DataType::Float16 => 2e-2,
+            DataType::BFloat16 => 8e-2,
+            _ => 0.0,
+        }
+    };
+    let assert_f64_close = |label: &str, got: &[f64], want: &[f64], tol: f64| {
+        assert_eq!(got.len(), want.len(), "{label}: length mismatch");
+        for (i, (&g, &w)) in got.iter().zip(want).enumerate() {
+            assert!(
+                (g - w).abs() <= tol,
+                "{label}[{i}]: got {g}, want {w}, diff {} > tol {tol}",
+                (g - w).abs()
+            );
+        }
+    };
+    let matmul = |a: &[f64], b: &[f64], m: usize, k: usize, n: usize| -> Vec<f64> {
+        let mut out = vec![0.0; m * n];
+        for r in 0..m {
+            for c in 0..n {
+                let mut sum = 0.0;
+                for p in 0..k {
+                    sum += a[r * k + p] * b[p * n + c];
+                }
+                out[r * n + c] = sum;
+            }
+        }
+        out
+    };
+    let transpose = |a: &[f64], m: usize, n: usize| -> Vec<f64> {
+        let mut out = vec![0.0; m * n];
+        for r in 0..m {
+            for c in 0..n {
+                out[c * m + r] = a[r * n + c];
+            }
+        }
+        out
+    };
+
+    // Claim gate + registry bounds: opset 2 and com.microsoft must be rejected for all 8 ops,
+    // and advertised descriptors must end at opset 1.
+    let descriptors = onnx_runtime_ep_cuda::build_cuda_registry_descriptors(ep.registry());
+    for &op in onnx_runtime_ir::linalg_ops::OPS {
+        let matching: Vec<_> = descriptors
+            .iter()
+            .filter(|d| d.domain == TORCH_ATEN_DOMAIN && d.op_type == op)
+            .collect();
+        assert_eq!(matching.len(), 1, "{op} must have one descriptor");
+        assert_eq!(
+            (matching[0].since_version, matching[0].end_version),
+            (1, 1),
+            "{op} descriptor must cover only opset 1"
+        );
+        let dummy = [float_input(DataType::Float32, &[2, 2], &[1., 0., 0., 1.])];
+        let (g_bad_opset, nid) = build_graph(
+            op,
+            TORCH_ATEN_DOMAIN,
+            2,
+            &dummy,
+            &[(DataType::Float32, vec![2, 2])],
+            &[],
+        );
+        assert!(
+            !ep.supports_op(
+                g_bad_opset.node(nid),
+                2,
+                &[static_shape([2, 2])],
+                &[DataType::Float32],
+                &[],
+            )
+            .is_supported(),
+            "{op} must reject opset 2"
+        );
+        assert!(
+            ep.get_kernel(g_bad_opset.node(nid), &[vec![2, 2]], 2)
+                .is_err(),
+            "{op} direct get_kernel must reject opset 2"
+        );
+        let (g_bad_domain, nid2) = build_graph(
+            op,
+            "com.microsoft",
+            1,
+            &dummy,
+            &[(DataType::Float32, vec![2, 2])],
+            &[],
+        );
+        assert!(
+            !ep.supports_op(
+                g_bad_domain.node(nid2),
+                1,
+                &[static_shape([2, 2])],
+                &[DataType::Float32],
+                &[],
+            )
+            .is_supported(),
+            "{op} must not be claimed under com.microsoft"
+        );
+    }
+
+    let all_floats = [
+        DataType::Float32,
+        DataType::Float64,
+        DataType::Float16,
+        DataType::BFloat16,
+    ];
+
+    // 1. linalg_inv (all dtypes, batched, empty, singular/NaN errors)
+    let inv_data = [
+        4.0, 1.0, 0.5, 1.0, 3.0, 0.25, 0.5, 0.25, 2.0, // batch 0
+        2.0, -0.5, 0.25, 0.5, 3.0, -0.5, -0.25, 0.5, 4.0, // batch 1
+    ];
+    for dtype in all_floats {
+        let a = encode_typed(dtype, &[2, 3, 3], &inv_data);
+        let cuda = run_cuda(
+            &ep,
+            "linalg_inv",
+            TORCH_ATEN_DOMAIN,
+            1,
+            &[a.clone()],
+            &[(dtype, vec![2, 3, 3])],
+            &[],
+        );
+        let cpu = run_cpu(
+            "linalg_inv",
+            TORCH_ATEN_DOMAIN,
+            1,
+            &[a],
+            &[(dtype, vec![2, 3, 3])],
+            &[],
+        );
+        assert_f64_close(
+            &format!("linalg_inv[{dtype:?}]"),
+            &decode_f64(&cuda[0], dtype),
+            &decode_f64(&cpu[0], dtype),
+            tol_for(dtype),
+        );
+    }
+    let empty_inv = run_cuda(
+        &ep,
+        "linalg_inv",
+        TORCH_ATEN_DOMAIN,
+        1,
+        &[input::<f32>(DataType::Float32, &[2, 0, 0], &[])],
+        &[(DataType::Float32, vec![2, 0, 0])],
+        &[],
+    );
+    assert!(empty_inv[0].is_empty());
+    assert!(
+        common::try_run_cuda(
+            &ep,
+            "linalg_inv",
+            TORCH_ATEN_DOMAIN,
+            1,
+            &[float_input(DataType::Float32, &[2, 2], &[1., 2., 2., 4.])],
+            &[(DataType::Float32, vec![2, 2])],
+            &[],
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("singular")
+    );
+    assert!(
+        common::try_run_cuda(
+            &ep,
+            "linalg_inv",
+            TORCH_ATEN_DOMAIN,
+            1,
+            &[float_input(
+                DataType::Float32,
+                &[2, 2],
+                &[1., f32::NAN, 0., 1.]
+            )],
+            &[(DataType::Float32, vec![2, 2])],
+            &[],
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("non-finite")
+    );
+
+    // 2. linalg_cholesky_ex (lower/upper, info bound/unbound, non-SPD)
+    let spd_data = [
+        4.0, 1.0, 0.5, 1.0, 5.0, 0.5, 0.5, 0.5, 3.0, // SPD
+        3.0, -0.5, 0.25, -0.5, 4.0, 0.5, 0.25, 0.5, 5.0, // SPD
+    ];
+    for dtype in all_floats {
+        for upper in [0i64, 1] {
+            let a = encode_typed(dtype, &[2, 3, 3], &spd_data);
+            let attrs = [("upper", Attribute::Int(upper))];
+            let outs = [(dtype, vec![2, 3, 3]), (DataType::Int32, vec![2])];
+            let cuda = run_cuda(
+                &ep,
+                "linalg_cholesky_ex",
+                TORCH_ATEN_DOMAIN,
+                1,
+                &[a.clone()],
+                &outs,
+                &attrs,
+            );
+            let cpu = run_cpu(
+                "linalg_cholesky_ex",
+                TORCH_ATEN_DOMAIN,
+                1,
+                &[a],
+                &outs,
+                &attrs,
+            );
+            assert_eq!(cuda[1], cpu[1], "cholesky info[{dtype:?},upper={upper}]");
+            assert_f64_close(
+                &format!("linalg_cholesky_ex[{dtype:?},upper={upper}]"),
+                &decode_f64(&cuda[0], dtype),
+                &decode_f64(&cpu[0], dtype),
+                tol_for(dtype),
+            );
+        }
+    }
+    let non_spd = float_input(DataType::Float32, &[2, 2], &[1.0, 2.0, 2.0, 1.0]);
+    let non_spd_with_info = run_cuda(
+        &ep,
+        "linalg_cholesky_ex",
+        TORCH_ATEN_DOMAIN,
+        1,
+        &[non_spd.clone()],
+        &[(DataType::Float32, vec![2, 2]), (DataType::Int32, vec![])],
+        &[],
+    );
+    assert_eq!(non_spd_with_info[1], common::raw(&[2i32]));
+    assert!(
+        common::try_run_cuda(
+            &ep,
+            "linalg_cholesky_ex",
+            TORCH_ATEN_DOMAIN,
+            1,
+            &[non_spd],
+            &[(DataType::Float32, vec![2, 2])],
+            &[],
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("not positive definite")
+    );
+
+    // 3. linalg_solve_triangular (all 8 modes + batch broadcasting)
+    let tri_a = [
+        2.0, 0.5, -0.25, 0.5, 3.0, 0.5, -0.25, 0.5, 4.0, // batch 0
+        3.0, -0.5, 0.25, -0.5, 2.0, 0.25, 0.25, 0.25, 5.0, // batch 1
+    ];
+    let tri_b_left = [
+        1.0, 2.0, 3.0, 4.0, 5.0, 6.0, // [1, 3, 2] -> broadcasts with [2, 1, 3, 3]
+        -1.0, 0.5, 2.0, -0.5, 1.5, 0.25, // [2, 3, 2]
+        0.25, -1.0, 0.5, 2.0, -0.5, 1.0, // [3, 3, 2]
+    ];
+    for dtype in all_floats {
+        for upper in [0i64, 1] {
+            for left in [0i64, 1] {
+                for unitriangular in [0i64, 1] {
+                    let a = encode_typed(dtype, &[2, 1, 3, 3], &tri_a);
+                    let (b_shape, out_shape) = if left == 1 {
+                        (vec![1, 3, 3, 2], vec![2, 3, 3, 2])
+                    } else {
+                        (vec![1, 3, 2, 3], vec![2, 3, 2, 3])
+                    };
+                    let b = encode_typed(dtype, &b_shape, &tri_b_left);
+                    let attrs = [
+                        ("upper", Attribute::Int(upper)),
+                        ("left", Attribute::Int(left)),
+                        ("unitriangular", Attribute::Int(unitriangular)),
+                    ];
+                    let cuda = run_cuda(
+                        &ep,
+                        "linalg_solve_triangular",
+                        TORCH_ATEN_DOMAIN,
+                        1,
+                        &[a.clone(), b.clone()],
+                        &[(dtype, out_shape.clone())],
+                        &attrs,
+                    );
+                    let cpu = run_cpu(
+                        "linalg_solve_triangular",
+                        TORCH_ATEN_DOMAIN,
+                        1,
+                        &[a, b],
+                        &[(dtype, out_shape)],
+                        &attrs,
+                    );
+                    assert_f64_close(
+                        &format!(
+                            "linalg_solve_triangular[{dtype:?},u={upper},l={left},unit={unitriangular}]"
+                        ),
+                        &decode_f64(&cuda[0], dtype),
+                        &decode_f64(&cpu[0], dtype),
+                        tol_for(dtype),
+                    );
+                }
+            }
+        }
+    }
+
+    // 4 & 5. linalg_lu_factor_ex + linalg_lu_solve (rectangular, singular info, all 4 solve modes, bad pivot)
+    let lu_rect = [
+        2.0, 1.0, -0.5, 0.5, 3.0, 1.0, -0.25, 0.5, 4.0, 1.0, -0.5, 0.25,
+    ];
+    for dtype in all_floats {
+        let a = encode_typed(dtype, &[4, 3], &lu_rect);
+        let outs = [
+            (dtype, vec![4, 3]),
+            (DataType::Int32, vec![3]),
+            (DataType::Int32, vec![]),
+        ];
+        let cuda = run_cuda(
+            &ep,
+            "linalg_lu_factor_ex",
+            TORCH_ATEN_DOMAIN,
+            1,
+            &[a.clone()],
+            &outs,
+            &[("pivot", Attribute::Int(1))],
+        );
+        let cpu = run_cpu(
+            "linalg_lu_factor_ex",
+            TORCH_ATEN_DOMAIN,
+            1,
+            &[a],
+            &outs,
+            &[("pivot", Attribute::Int(1))],
+        );
+        assert_eq!(cuda[1], cpu[1], "lu_factor pivots[{dtype:?}]");
+        assert_eq!(cuda[2], cpu[2], "lu_factor info[{dtype:?}]");
+        assert_f64_close(
+            &format!("linalg_lu_factor_ex[{dtype:?}]"),
+            &decode_f64(&cuda[0], dtype),
+            &decode_f64(&cpu[0], dtype),
+            tol_for(dtype),
+        );
+    }
+    let sing = float_input(DataType::Float32, &[2, 2], &[1.0, 2.0, 2.0, 4.0]);
+    let sing_info = run_cuda(
+        &ep,
+        "linalg_lu_factor_ex",
+        TORCH_ATEN_DOMAIN,
+        1,
+        &[sing.clone()],
+        &[
+            (DataType::Float32, vec![2, 2]),
+            (DataType::Int32, vec![2]),
+            (DataType::Int32, vec![]),
+        ],
+        &[],
+    );
+    assert_eq!(sing_info[2], common::raw(&[2i32]));
+    assert!(
+        common::try_run_cuda(
+            &ep,
+            "linalg_lu_factor_ex",
+            TORCH_ATEN_DOMAIN,
+            1,
+            &[sing],
+            &[(DataType::Float32, vec![2, 2]), (DataType::Int32, vec![2])],
+            &[],
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("singular")
+    );
+
+    for dtype in all_floats {
+        let a = encode_typed(dtype, &[2, 3, 3], &inv_data);
+        let fac = run_cuda(
+            &ep,
+            "linalg_lu_factor_ex",
+            TORCH_ATEN_DOMAIN,
+            1,
+            &[a],
+            &[
+                (dtype, vec![2, 3, 3]),
+                (DataType::Int32, vec![2, 3]),
+                (DataType::Int32, vec![2]),
+            ],
+            &[],
+        );
+        let lu_t = Tensor {
+            dtype,
+            shape: vec![2, 3, 3],
+            bytes: fac[0].clone(),
+            absent: false,
+        };
+        let piv_t = Tensor {
+            dtype: DataType::Int32,
+            shape: vec![2, 3],
+            bytes: fac[1].clone(),
+            absent: false,
+        };
+        for left in [0i64, 1] {
+            for adjoint in [0i64, 1] {
+                let (b_shape, out_shape) = if left == 1 {
+                    (vec![1, 3, 2], vec![2, 3, 2])
+                } else {
+                    (vec![1, 2, 3], vec![2, 2, 3])
+                };
+                let b_t = encode_typed(dtype, &b_shape, &tri_b_left[..6]);
+                let attrs = [
+                    ("left", Attribute::Int(left)),
+                    ("adjoint", Attribute::Int(adjoint)),
+                ];
+                let cuda = run_cuda(
+                    &ep,
+                    "linalg_lu_solve",
+                    TORCH_ATEN_DOMAIN,
+                    1,
+                    &[lu_t.clone(), piv_t.clone(), b_t.clone()],
+                    &[(dtype, out_shape.clone())],
+                    &attrs,
+                );
+                let cpu = run_cpu(
+                    "linalg_lu_solve",
+                    TORCH_ATEN_DOMAIN,
+                    1,
+                    &[lu_t.clone(), piv_t.clone(), b_t],
+                    &[(dtype, out_shape)],
+                    &attrs,
+                );
+                assert_f64_close(
+                    &format!("linalg_lu_solve[{dtype:?},left={left},adj={adjoint}]"),
+                    &decode_f64(&cuda[0], dtype),
+                    &decode_f64(&cpu[0], dtype),
+                    tol_for(dtype) * 2.0,
+                );
+            }
+        }
+    }
+    assert!(
+        common::try_run_cuda(
+            &ep,
+            "linalg_lu_solve",
+            TORCH_ATEN_DOMAIN,
+            1,
+            &[
+                float_input(DataType::Float32, &[2, 2], &[2., 1., 0.5, 3.]),
+                input(DataType::Int32, &[2], &[1i32, 9]),
+                float_input(DataType::Float32, &[2, 1], &[1., 2.]),
+            ],
+            &[(DataType::Float32, vec![2, 1])],
+            &[],
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("out-of-range 1-based pivot")
+    );
+
+    // 6. linalg_qr (reduced, complete, r; tall & wide; zero-area identity)
+    for dtype in all_floats {
+        let a_vals = lu_rect;
+        let a = encode_typed(dtype, &[4, 3], &a_vals);
+        for (mode, q_shape, r_shape) in [
+            ("reduced", vec![4, 3], vec![3, 3]),
+            ("complete", vec![4, 4], vec![4, 3]),
+        ] {
+            let attrs = [("mode", Attribute::String(mode.as_bytes().to_vec()))];
+            let outs = [(dtype, q_shape.clone()), (dtype, r_shape.clone())];
+            let cuda = run_cuda(
+                &ep,
+                "linalg_qr",
+                TORCH_ATEN_DOMAIN,
+                1,
+                &[a.clone()],
+                &outs,
+                &attrs,
+            );
+            let q = decode_f64(&cuda[0], dtype);
+            let r = decode_f64(&cuda[1], dtype);
+            let q_cols = q_shape[1];
+            let recon = matmul(&q, &r, 4, q_cols, 3);
+            let a_ref = decode_f64(&a.bytes, dtype);
+            assert_f64_close(
+                &format!("linalg_qr[{dtype:?},{mode}] Q@R"),
+                &recon,
+                &a_ref,
+                tol_for(dtype) * 2.0,
+            );
+            let qtq = matmul(&transpose(&q, 4, q_cols), &q, q_cols, 4, q_cols);
+            let mut eye = vec![0.0; q_cols * q_cols];
+            for i in 0..q_cols {
+                eye[i * q_cols + i] = 1.0;
+            }
+            assert_f64_close(
+                &format!("linalg_qr[{dtype:?},{mode}] Q^T Q"),
+                &qtq,
+                &eye,
+                tol_for(dtype) * 2.0,
+            );
+        }
+        let r_only = run_cuda(
+            &ep,
+            "linalg_qr",
+            TORCH_ATEN_DOMAIN,
+            1,
+            &[a],
+            &[(dtype, vec![0, 0]), (dtype, vec![3, 3])],
+            &[("mode", Attribute::String(b"r".to_vec()))],
+        );
+        assert!(r_only[0].is_empty());
+    }
+    let qr_zero_area = run_cuda(
+        &ep,
+        "linalg_qr",
+        TORCH_ATEN_DOMAIN,
+        1,
+        &[input::<f32>(DataType::Float32, &[2, 3, 0], &[])],
+        &[
+            (DataType::Float32, vec![2, 3, 3]),
+            (DataType::Float32, vec![2, 3, 0]),
+        ],
+        &[("mode", Attribute::String(b"complete".to_vec()))],
+    );
+    assert_eq!(
+        decode_floats(&qr_zero_area[0], DataType::Float32),
+        vec![
+            1., 0., 0., 0., 1., 0., 0., 0., 1., 1., 0., 0., 0., 1., 0., 0., 0., 1.,
+        ]
+    );
+
+    // 7. linalg_svd (tall, wide, full/reduced, compute_uv=0, zero-area identity, non-finite)
+    for dtype in all_floats {
+        for (m, n) in [(4usize, 3usize), (3, 4)] {
+            let k = m.min(n);
+            let a = encode_typed(dtype, &[m, n], &lu_rect);
+            for full in [0i64, 1] {
+                let u_cols = if full == 1 { m } else { k };
+                let vh_rows = if full == 1 { n } else { k };
+                let attrs = [
+                    ("full_matrices", Attribute::Int(full)),
+                    ("compute_uv", Attribute::Int(1)),
+                ];
+                let outs = [
+                    (dtype, vec![m, u_cols]),
+                    (dtype, vec![k]),
+                    (dtype, vec![vh_rows, n]),
+                ];
+                let cuda = run_cuda(
+                    &ep,
+                    "linalg_svd",
+                    TORCH_ATEN_DOMAIN,
+                    1,
+                    &[a.clone()],
+                    &outs,
+                    &attrs,
+                );
+                let cpu = run_cpu(
+                    "linalg_svd",
+                    TORCH_ATEN_DOMAIN,
+                    1,
+                    &[a.clone()],
+                    &outs,
+                    &attrs,
+                );
+                let s_cuda = decode_f64(&cuda[1], dtype);
+                let s_cpu = decode_f64(&cpu[1], dtype);
+                assert_f64_close(
+                    &format!("linalg_svd[{dtype:?},{m}x{n},full={full}] S"),
+                    &s_cuda,
+                    &s_cpu,
+                    tol_for(dtype) * 2.0,
+                );
+                let u = decode_f64(&cuda[0], dtype);
+                let vh = decode_f64(&cuda[2], dtype);
+                let mut u_s = vec![0.0; m * k];
+                for r in 0..m {
+                    for c in 0..k {
+                        u_s[r * k + c] = u[r * u_cols + c] * s_cuda[c];
+                    }
+                }
+                let vh_k = &vh[..k * n];
+                let recon = matmul(&u_s, vh_k, m, k, n);
+                let a_ref = decode_f64(&a.bytes, dtype);
+                assert_f64_close(
+                    &format!("linalg_svd[{dtype:?},{m}x{n},full={full}] U S Vh"),
+                    &recon,
+                    &a_ref,
+                    tol_for(dtype) * 3.0,
+                );
+            }
+            let s_only_cuda = run_cuda(
+                &ep,
+                "linalg_svd",
+                TORCH_ATEN_DOMAIN,
+                1,
+                &[a.clone()],
+                &[(dtype, vec![k])],
+                &[("compute_uv", Attribute::Int(0))],
+            );
+            let s_only_cpu = run_cpu(
+                "linalg_svd",
+                TORCH_ATEN_DOMAIN,
+                1,
+                &[a],
+                &[(dtype, vec![k])],
+                &[("compute_uv", Attribute::Int(0))],
+            );
+            assert_f64_close(
+                &format!("linalg_svd[{dtype:?},{m}x{n},compute_uv=0]"),
+                &decode_f64(&s_only_cuda[0], dtype),
+                &decode_f64(&s_only_cpu[0], dtype),
+                tol_for(dtype) * 2.0,
+            );
+        }
+    }
+
+    // 8. linalg_eigh (uplo L/U, decoupled multi-scale blocks, eigenvalues+vectors)
+    for dtype in all_floats {
+        for uplo in ["L", "U"] {
+            let a = encode_typed(dtype, &[2, 3, 3], &spd_data);
+            let attrs = [("uplo", Attribute::String(uplo.as_bytes().to_vec()))];
+            let outs = [(dtype, vec![2, 3]), (dtype, vec![2, 3, 3])];
+            let cuda = run_cuda(
+                &ep,
+                "linalg_eigh",
+                TORCH_ATEN_DOMAIN,
+                1,
+                &[a.clone()],
+                &outs,
+                &attrs,
+            );
+            let cpu = run_cpu(
+                "linalg_eigh",
+                TORCH_ATEN_DOMAIN,
+                1,
+                &[a.clone()],
+                &outs,
+                &attrs,
+            );
+            let w_cuda = decode_f64(&cuda[0], dtype);
+            let w_cpu = decode_f64(&cpu[0], dtype);
+            assert_f64_close(
+                &format!("linalg_eigh[{dtype:?},uplo={uplo}] W"),
+                &w_cuda,
+                &w_cpu,
+                tol_for(dtype) * 2.0,
+            );
+            let v_all = decode_f64(&cuda[1], dtype);
+            let a_ref = decode_f64(&a.bytes, dtype);
+            for b in 0..2 {
+                let v = &v_all[b * 9..(b + 1) * 9];
+                let w = &w_cuda[b * 3..(b + 1) * 3];
+                let mut v_w = vec![0.0; 9];
+                for r in 0..3 {
+                    for c in 0..3 {
+                        v_w[r * 3 + c] = v[r * 3 + c] * w[c];
+                    }
+                }
+                let recon = matmul(&v_w, &transpose(v, 3, 3), 3, 3, 3);
+                assert_f64_close(
+                    &format!("linalg_eigh[{dtype:?},uplo={uplo},b={b}] V W V^T"),
+                    &recon,
+                    &a_ref[b * 9..(b + 1) * 9],
+                    tol_for(dtype) * 3.0,
+                );
+            }
+        }
+    }
+    // Decoupled multi-scale blocks in f64 preserve tiny block eigenvalues accurately.
+    let decoupled = input(
+        DataType::Float64,
+        &[3, 3],
+        &[1e12f64, 0.0, 0.0, 0.0, 2e-12, 1e-12, 0.0, 1e-12, 2e-12],
+    );
+    let eig_dec = run_cuda(
+        &ep,
+        "linalg_eigh",
+        TORCH_ATEN_DOMAIN,
+        1,
+        &[decoupled],
+        &[(DataType::Float64, vec![3])],
+        &[],
+    );
+    let w_dec = decode_f64(&eig_dec[0], DataType::Float64);
+    assert!((w_dec[0] - 1e-12).abs() <= 1e-24, "w_dec={w_dec:?}");
+    assert!((w_dec[1] - 3e-12).abs() <= 1e-24, "w_dec={w_dec:?}");
+    assert!((w_dec[2] - 1e12).abs() <= 1e-2, "w_dec={w_dec:?}");
+
+    // FMA-sensitive singular/rank-1 checks: separately rounded elimination preserves exact zero pivots.
+    assert!(
+        common::try_run_cuda(
+            &ep,
+            "linalg_inv",
+            TORCH_ATEN_DOMAIN,
+            1,
+            &[input(DataType::Float64, &[2, 2], &[3.0f64, 3.0, 1.0, 1.0])],
+            &[(DataType::Float64, vec![2, 2])],
+            &[],
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("singular")
+    );
+    let fma_chol_info = run_cuda(
+        &ep,
+        "linalg_cholesky_ex",
+        TORCH_ATEN_DOMAIN,
+        1,
+        &[input(
+            DataType::Float64,
+            &[2, 2],
+            &[2.0f64, 18.0, 18.0, 162.0],
+        )],
+        &[(DataType::Float64, vec![2, 2]), (DataType::Int32, vec![])],
+        &[],
+    );
+    assert_eq!(fma_chol_info[1], common::raw(&[2i32]));
+
+    // Zero-coefficient guard prevents 0 * Inf = NaN across independent triangular rows.
+    let overflow_tri = run_cuda(
+        &ep,
+        "linalg_solve_triangular",
+        TORCH_ATEN_DOMAIN,
+        1,
+        &[
+            float_input(DataType::Float32, &[2, 2], &[1e-30, 0.0, 0.0, 1.0]),
+            float_input(DataType::Float32, &[2, 1], &[1e20, 1.0]),
+        ],
+        &[(DataType::Float32, vec![2, 1])],
+        &[("upper", Attribute::Int(0)), ("left", Attribute::Int(1))],
+    );
+    let overflow_vals = decode_floats(&overflow_tri[0], DataType::Float32);
+    assert!(overflow_vals[0].is_infinite());
+    assert_eq!(overflow_vals[1], 1.0);
+
+    // SVD immediate deflation & Eigh eigenvalues-only QL convergence barrier regressions.
+    let svd_deflate = run_cuda(
+        &ep,
+        "linalg_svd",
+        TORCH_ATEN_DOMAIN,
+        1,
+        &[float_input(
+            DataType::Float32,
+            &[2, 2],
+            &[1.0, 2.0f32.powi(-25), 0.0, 1.0],
+        )],
+        &[(DataType::Float32, vec![2])],
+        &[("compute_uv", Attribute::Int(0))],
+    );
+    assert_f64_close(
+        "svd immediate deflation",
+        &decode_f64(&svd_deflate[0], DataType::Float32),
+        &[1.0, 1.0],
+        1e-6,
+    );
+    let eigh_2x2 = run_cuda(
+        &ep,
+        "linalg_eigh",
+        TORCH_ATEN_DOMAIN,
+        1,
+        &[float_input(
+            DataType::Float32,
+            &[2, 2],
+            &[2.0, 1.0, 1.0, 2.0],
+        )],
+        &[(DataType::Float32, vec![2])],
+        &[],
+    );
+    assert_f64_close(
+        "eigh 2x2 eigenvalues-only",
+        &decode_f64(&eigh_2x2[0], DataType::Float32),
+        &[1.0, 3.0],
+        1e-5,
+    );
 }
 
 #[cfg_attr(not(feature = "gpu-tests"), ignore = "requires CUDA device")]
