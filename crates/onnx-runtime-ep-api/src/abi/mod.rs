@@ -386,6 +386,32 @@ pub struct SubgraphClaim {
     pub meta_def: Option<String>,
 }
 
+/// Result of asking an ORT plugin EP factory whether a cached `EPContext`
+/// compatibility string is still valid for the current hardware/driver/SDK.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PluginModelCompatibility {
+    /// Cached model is optimal for the current device/EP.
+    Optimal,
+    /// Cached model can still run, though recompiling may improve performance.
+    PreferRecompilation,
+    /// Cached model is not compatible and must be recompiled.
+    Unsupported,
+    /// Plugin factory does not implement `ValidateCompiledModelCompatibilityInfo`.
+    Unavailable,
+}
+
+/// Metadata for a single `com.microsoft::EPContext` node emitted by an ORT
+/// plugin EP during `OrtEp::Compile` when `ep.context_enable=1`.
+#[derive(Clone, Debug)]
+pub struct PluginEpContextNode {
+    pub name: String,
+    pub op_type: String,
+    pub domain: String,
+    pub inputs: Vec<String>,
+    pub outputs: Vec<String>,
+    pub attributes: Vec<(String, onnx_runtime_ir::Attribute)>,
+}
+
 /// A compiled ORT plugin-EP subgraph that can be dispatched by the native executor.
 ///
 /// ORT plugin EPs return opaque `OrtNodeComputeInfo` callbacks instead of native
@@ -397,6 +423,8 @@ pub struct PluginExecutionPlan {
     #[allow(dead_code)]
     inner: Arc<PluginRuntime>,
     kernels: Vec<Arc<PluginKernelShared>>,
+    ep_context_nodes: Vec<Option<PluginEpContextNode>>,
+    compatibility_info: Option<String>,
 }
 
 /// A pinned native plugin image shared by one provider's compile and allocation paths.
@@ -570,6 +598,71 @@ impl PluginLibrary {
             });
         }
         shared_tensor::PluginSharedTensorAllocator::from_image(&self.image, registration)
+    }
+
+    /// Ask the plugin's `OrtEpFactory::ValidateCompiledModelCompatibilityInfo`
+    /// whether a previously cached `EPContext` compatibility string is valid on
+    /// this device/driver/SDK, passing the exact hardware descriptor used by
+    /// `CreateEp` for `profile`. Returns [`PluginModelCompatibility::Unavailable`]
+    /// when the factory does not implement the hook or when the profile's
+    /// hardware descriptor is not statically known.
+    pub fn validate_compiled_model_compatibility(
+        &self,
+        registration: Option<&CStr>,
+        device_type: onnx_runtime_ir::DeviceType,
+        profile: &NativePluginProfile,
+        compatibility_info: &str,
+    ) -> Result<PluginModelCompatibility> {
+        let hw_device = match (profile, device_type) {
+            (NativePluginProfile::Host(_), onnx_runtime_ir::DeviceType::Cpu) => {
+                device::cpu_hardware_device()
+            }
+            // Non-CPU Host-profile plugins (e.g. QNN HTP selected via
+            // `backend_path`) do not have a platform-enumerated accelerator
+            // OrtHardwareDevice here; passing a synthetic CPU descriptor would
+            // misreport hardware incompatibility. Let the EP's own Compile()
+            // on the real backend validate the cached EPContext binary.
+            _ => return Ok(PluginModelCompatibility::Unavailable),
+        };
+        let compat_c = CString::new(compatibility_info).map_err(|_| EpError::EpLoadFailed {
+            path: self.path.clone(),
+            reason: "compiled model compatibility string contains an interior NUL byte".into(),
+        })?;
+        let runtime = PluginRuntime::create_factory_only(self, registration)?;
+        if unsafe { (*runtime.factory).ort_version_supported } < 23 {
+            return Ok(PluginModelCompatibility::Unavailable);
+        }
+        let Some(validate) = (unsafe { (*runtime.factory).ValidateCompiledModelCompatibilityInfo })
+        else {
+            return Ok(PluginModelCompatibility::Unavailable);
+        };
+        let hardware = [hw_device];
+        let mut compat = ort::OrtCompiledModelCompatibility_EP_NOT_APPLICABLE;
+        let status = unsafe {
+            validate(
+                runtime.factory,
+                hardware.as_ptr(),
+                hardware.len(),
+                compat_c.as_ptr(),
+                &mut compat,
+            )
+        };
+        if !status.is_null() {
+            host::release_status(status);
+            return Ok(PluginModelCompatibility::Unsupported);
+        }
+        Ok(match compat {
+            ort::OrtCompiledModelCompatibility_EP_SUPPORTED_OPTIMAL => {
+                PluginModelCompatibility::Optimal
+            }
+            ort::OrtCompiledModelCompatibility_EP_SUPPORTED_PREFER_RECOMPILATION => {
+                PluginModelCompatibility::PreferRecompilation
+            }
+            ort::OrtCompiledModelCompatibility_EP_UNSUPPORTED => {
+                PluginModelCompatibility::Unsupported
+            }
+            _ => PluginModelCompatibility::Unavailable,
+        })
     }
 }
 
@@ -768,6 +861,32 @@ impl PluginExecutionPlan {
         host_provider: Arc<dyn ExecutionProvider>,
         requirement: PluginClaimRequirement,
     ) -> Result<(Vec<SubgraphClaim>, Self)> {
+        Self::compile_with_device_label_and_model_path(
+            graph,
+            initializer_resolver,
+            library,
+            registration_name,
+            device_label,
+            host_provider,
+            requirement,
+            None,
+        )
+    }
+
+    /// Like [`Self::compile_with_device_label`], also threading `model_path` to
+    /// `OrtApi::Graph_GetModelPath` so plugin EPs can resolve relative external
+    /// artifacts (such as `embed_mode=0` EPContext binaries).
+    #[allow(clippy::too_many_arguments)]
+    pub fn compile_with_device_label_and_model_path(
+        graph: &Graph,
+        initializer_resolver: Option<&dyn onnx_runtime_ir::graph_rewrite::InitializerResolver>,
+        library: &PluginLibrary,
+        registration_name: Option<&CStr>,
+        device_label: impl Into<String>,
+        host_provider: Arc<dyn ExecutionProvider>,
+        requirement: PluginClaimRequirement,
+        model_path: Option<&Path>,
+    ) -> Result<(Vec<SubgraphClaim>, Self)> {
         Self::compile_checked(
             graph,
             initializer_resolver,
@@ -777,6 +896,7 @@ impl PluginExecutionPlan {
             host_provider,
             requirement,
             false,
+            model_path,
         )
     }
 
@@ -837,6 +957,7 @@ impl PluginExecutionPlan {
                 device_label,
                 host_provider,
                 PluginClaimRequirement::AtLeastOneNode,
+                None,
             )
         }
     }
@@ -851,6 +972,7 @@ impl PluginExecutionPlan {
         device_label: impl Into<String>,
         host_provider: Arc<dyn ExecutionProvider>,
         requirement: PluginClaimRequirement,
+        model_path: Option<&Path>,
     ) -> Result<(Vec<SubgraphClaim>, Self)> {
         Self::compile_checked(
             graph,
@@ -861,6 +983,7 @@ impl PluginExecutionPlan {
             host_provider,
             requirement,
             true,
+            model_path,
         )
     }
 
@@ -884,6 +1007,7 @@ impl PluginExecutionPlan {
             host_provider,
             PluginClaimRequirement::CompleteTensorBody,
             false,
+            None,
         )?;
         let kernel = plan.kernel(0).ok_or_else(|| EpError::KernelFailed(
             "complete plugin tensor body has no compiled kernel; rebuild the plugin's compile callbacks".into()
@@ -901,6 +1025,7 @@ impl PluginExecutionPlan {
         host_provider: Arc<dyn ExecutionProvider>,
         requirement: PluginClaimRequirement,
         explicit_extents: bool,
+        model_path: Option<&Path>,
     ) -> Result<(Vec<SubgraphClaim>, Self)> {
         if host_provider.device_type() != onnx_runtime_ir::DeviceType::Cpu {
             return Err(EpError::KernelFailed(format!(
@@ -926,10 +1051,11 @@ impl PluginExecutionPlan {
             )),
             _ => None,
         };
-        let host = HostGraph::new(
+        let host = HostGraph::new_with_model_path(
             graph,
             host_provider.resource_domain().cloned(),
             initializer_resolver,
+            model_path,
         )
         .map_err(|reason| EpError::EpLoadFailed {
             path: library_path.to_path_buf(),
@@ -1025,6 +1151,8 @@ impl PluginExecutionPlan {
                     Self {
                         inner: Arc::new(runtime),
                         kernels: Vec::new(),
+                        ep_context_nodes: Vec::new(),
+                        compatibility_info: None,
                     },
                 ));
             }
@@ -1085,11 +1213,12 @@ impl PluginExecutionPlan {
         let mut input_bindings = Vec::with_capacity(claims.len());
         for (index, claim) in claims.iter_mut().enumerate() {
             let mut compile_claim = claim.clone();
-            let mut subgraph = HostGraph::new_for_claim(
+            let mut subgraph = HostGraph::new_for_claim_with_model_path(
                 graph,
                 claim,
                 host.resource_domain.clone(),
                 initializer_resolver,
+                model_path,
             )
             .map_err(|reason| EpError::EpLoadFailed {
                 path: library_path.to_path_buf(),
@@ -1149,6 +1278,19 @@ impl PluginExecutionPlan {
             .copied()
             .filter(|info| !info.is_null())
             .collect();
+        // Reclaim any plugin-emitted EPContext OrtNodes before checking status
+        // so error paths never leak heap allocations created by ModelEditorApi.
+        let captured_ep_context_nodes: Vec<Option<PluginEpContextNode>> = ep_context_nodes
+            .into_iter()
+            .map(|node_ptr| {
+                if node_ptr.is_null() {
+                    return None;
+                }
+                // SAFETY: non-null entries were allocated by host_model_editor_create_node.
+                let boxed = unsafe { Box::from_raw(node_ptr.cast::<HostNode<'static>>()) };
+                Some(boxed.into_plugin_ep_context_node())
+            })
+            .collect();
         check_status(library_path, "OrtEp.Compile", status)?;
         if infos.iter().any(|info| info.is_null()) {
             return Err(EpError::EpLoadFailed {
@@ -1158,6 +1300,22 @@ impl PluginExecutionPlan {
                         .into(),
             });
         }
+        let compatibility_info = if unsafe { (*runtime.ep).ort_version_supported } >= 23 {
+            unsafe { (*runtime.ep).GetCompiledModelCompatibilityInfo }.and_then(|get_compat| {
+                let ptr = unsafe { get_compat(runtime.ep, host.as_ort_graph()) };
+                if ptr.is_null() {
+                    None
+                } else {
+                    unsafe { CStr::from_ptr(ptr) }
+                        .to_str()
+                        .ok()
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                }
+            })
+        } else {
+            None
+        };
         let inner = Arc::new(runtime);
         let semantic_api = semantic_state::load(inner.lib.as_ref());
         let mut kernels = Vec::with_capacity(infos.len());
@@ -1201,7 +1359,15 @@ impl PluginExecutionPlan {
                 device_contract: contract.cloned(),
             }));
         }
-        Ok((claims, Self { inner, kernels }))
+        Ok((
+            claims,
+            Self {
+                inner,
+                kernels,
+                ep_context_nodes: captured_ep_context_nodes,
+                compatibility_info,
+            },
+        ))
     }
 
     /// Return a runnable kernel for the claim at `index`.
@@ -1209,6 +1375,18 @@ impl PluginExecutionPlan {
         self.kernels.get(index).map(|shared| PluginCompiledKernel {
             shared: Arc::clone(shared),
         })
+    }
+
+    /// Plugin-emitted `EPContext` nodes returned by `OrtEp::Compile`, aligned
+    /// with the compiled claims.
+    pub fn ep_context_nodes(&self) -> &[Option<PluginEpContextNode>] {
+        &self.ep_context_nodes
+    }
+
+    /// Opaque compiled-model compatibility string returned by
+    /// `OrtEp::GetCompiledModelCompatibilityInfo`, if implemented by the plugin.
+    pub fn compatibility_info(&self) -> Option<&str> {
+        self.compatibility_info.as_deref()
     }
 
     /// Number of fused subgraph compute calls observed through this plan.

@@ -15,12 +15,13 @@ use crate::tensor::{TensorMut, TensorView};
 
 mod c_api;
 mod graph_view;
+pub(super) mod kvp;
 #[cfg(test)]
 mod tests;
 
 pub(super) use c_api::{
-    check_compute_status, check_status, host_create_status, ort_api, ort_api_base, release_status,
-    status_error,
+    OrtChar, check_compute_status, check_status, host_create_status, host_default_logger, ort_api,
+    ort_api_base, release_status, status_error,
 };
 #[allow(unused_imports)]
 pub(super) use graph_view::since_version;
@@ -29,6 +30,7 @@ pub(super) use graph_view::{
     HostGraph, HostNode, HostNodeComputeContext, HostOpAttr, HostSupportInfo, HostValueInfo,
     dtype_to_ort,
 };
+pub(super) use kvp::HostKeyValuePairs;
 
 #[repr(C)]
 pub(super) struct HostStatus {

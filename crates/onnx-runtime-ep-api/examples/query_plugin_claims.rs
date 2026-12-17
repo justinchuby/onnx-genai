@@ -1,23 +1,29 @@
 use std::ffi::CString;
 use std::path::PathBuf;
 
-use onnx_runtime_ep_api::abi::{OrtGraphView, PluginLibrary};
+use onnx_runtime_ep_api::abi::{OrtGraphView, PluginLibrary, PluginSessionOptions};
 use onnx_runtime_ir::FrozenGraph;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args_os().skip(1);
     let model = PathBuf::from(
         args.next()
-            .ok_or("usage: query_plugin_claims <model.onnx> <plugin.dylib> [registration-name]")?,
+            .ok_or("usage: query_plugin_claims <model.onnx> <plugin.dylib> [registration-name] [key=value ...]")?,
     );
     let plugin = PathBuf::from(
         args.next()
-            .ok_or("usage: query_plugin_claims <model.onnx> <plugin.dylib> [registration-name]")?,
+            .ok_or("usage: query_plugin_claims <model.onnx> <plugin.dylib> [registration-name] [key=value ...]")?,
     );
-    let registration_name = args
-        .next()
-        .map(|s| CString::new(s.to_string_lossy().as_bytes()))
-        .transpose()?;
+    let mut registration_name = None;
+    let mut options = Vec::new();
+    for arg in args {
+        let s = arg.to_string_lossy();
+        if let Some((k, v)) = s.split_once('=') {
+            options.push((k.to_owned(), v.to_owned()));
+        } else if registration_name.is_none() {
+            registration_name = Some(CString::new(s.as_bytes())?);
+        }
+    }
 
     let (model_graph, weights) = onnx_runtime_loader::load_model_with_weights(
         &model,
@@ -40,7 +46,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let graph_view = graph.view();
     let view = OrtGraphView::new(&graph_view);
     // SAFETY: the user explicitly selected this native plugin.
-    let plugin = unsafe { PluginLibrary::open(&plugin) }?;
+    let mut plugin = unsafe { PluginLibrary::open(&plugin) }?;
+    if !options.is_empty() {
+        plugin = plugin.with_session_config(PluginSessionOptions::new(options)?);
+    }
     let claims =
         view.query_plugin_capabilities(&plugin, registration_name.as_deref(), Some(&resolver))?;
 

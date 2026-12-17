@@ -14,6 +14,8 @@ pub struct AffineMatMul {
     pub k: usize,
     pub n: usize,
     pub block: usize,
+    pub bits: u8,
+    pub compute_dtype: DataType,
     pub transposed: bool,
     pub single_row: bool,
     pub codes: Codes,
@@ -126,9 +128,18 @@ impl AffineMatMul {
         if as_static_shape(graph.value(scale).shape()).as_deref() != Some(&scale_shape) {
             return Err("scale shape must preserve N and replace K with ceil(K/block_size)");
         }
-        for id in [*activation, scale, *dq_output, *rhs, *output] {
-            if !graph.value_type_is_known(id) || graph.value(id).dtype() != DataType::Float32 {
-                return Err("packed dot requires FP32 activation, scales, and results");
+        if !graph.value_type_is_known(*activation) {
+            return Err("packed dot requires known activation dtype");
+        }
+        let compute_dtype = graph.value(*activation).dtype();
+        if !matches!(compute_dtype, DataType::Float32 | DataType::Float16) {
+            return Err("packed dot requires FP32 or FP16 activation, scales, and results");
+        }
+        for id in [scale, *dq_output, *rhs, *output] {
+            if !graph.value_type_is_known(id) || graph.value(id).dtype() != compute_dtype {
+                return Err(
+                    "packed dot requires matching FP32 or FP16 activation, scales, and results",
+                );
             }
         }
         let dtype = graph.value(x).dtype();
@@ -145,13 +156,15 @@ impl AffineMatMul {
             return Err("activation must have known matching K");
         }
         removed.push(dq.id);
-        let (weight, codes) = match dtype {
+        let (weight, bits, codes) = match dtype {
             DataType::Int4 | DataType::Uint4 => (
                 x,
+                4,
                 Codes::Native {
                     signed: dtype == DataType::Int4,
                 },
             ),
+            DataType::Int8 => (x, 8, Codes::Native { signed: true }),
             DataType::Uint8 => {
                 let unpack = private_producer(x, dq.id)?;
                 if !unpack.is_default_domain()
@@ -189,9 +202,9 @@ impl AffineMatMul {
                     return Err("Unpack must expose unsigned nibbles along K from UINT8 words");
                 }
                 removed.push(unpack.id);
-                (*weight, Codes::Unpacked { count: *count })
+                (*weight, 4, Codes::Unpacked { count: *count })
             }
-            _ => return Err("expected INT4/UINT4 weights or UINT8 codes from Unpack"),
+            _ => return Err("expected INT4/UINT4/INT8 weights or UINT8 codes from Unpack"),
         };
         Ok(Self {
             activation: *activation,
@@ -203,6 +216,8 @@ impl AffineMatMul {
             k,
             n,
             block,
+            bits,
+            compute_dtype,
             transposed,
             codes,
             single_row: leading.iter().all(|d| *d == Dim::Static(1)),

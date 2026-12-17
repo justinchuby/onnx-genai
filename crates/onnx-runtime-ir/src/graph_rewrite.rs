@@ -68,6 +68,7 @@ pub trait InitializerResolver: Send + Sync {
 #[non_exhaustive]
 pub struct PassContext {
     initializer_resolver: Option<Arc<dyn InitializerResolver>>,
+    model_path: Option<std::path::PathBuf>,
     // Phase 2b (deferred): pub cost_model: Arc<CostModel>,
     //                      pub ep_registry: Arc<EpRegistry>,
     //                      pub target_devices: Vec<DeviceId>,
@@ -80,6 +81,7 @@ impl std::fmt::Debug for PassContext {
                 "initializer_resolver",
                 &self.initializer_resolver.as_ref().map(|_| "<resolver>"),
             )
+            .field("model_path", &self.model_path)
             .finish()
     }
 }
@@ -88,6 +90,19 @@ impl PassContext {
     /// A context with no device/cost information (the Phase-1 default).
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Attach the model file path (or a synthetic file path inside `model_dir`)
+    /// so EP passes can resolve relative external artifacts such as EPContext bins.
+    #[must_use]
+    pub fn with_model_path(mut self, path: impl Into<std::path::PathBuf>) -> Self {
+        self.model_path = Some(path.into());
+        self
+    }
+
+    /// The model path associated with this graph, if known.
+    pub fn model_path(&self) -> Option<&std::path::Path> {
+        self.model_path.as_deref()
     }
 
     /// Attach the resolver that exposes inline or externally mapped initializer

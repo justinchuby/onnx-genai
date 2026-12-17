@@ -76,9 +76,16 @@ impl PluginRuntime {
             super::device::RegisteredDevice::hardware,
         )];
         let metadata = [ptr::null()];
+        let factory_ep_name = unsafe { (*runtime.factory).GetName }.and_then(|get_name| {
+            let ptr = unsafe { get_name(runtime.factory) };
+            (!ptr.is_null())
+                .then(|| unsafe { CStr::from_ptr(ptr) }.to_str().ok())
+                .flatten()
+        });
         let session_options = library
             .session_options
             .clone()
+            .with_ep_prefix(factory_ep_name)
             .with_staged_marker(library.execution == super::PluginExecution::StagedDevice);
         // SAFETY: the aligned arrays, immutable options and EP out-pointer
         // remain live for this synchronous CreateEp call.
@@ -97,7 +104,7 @@ impl PluginRuntime {
                 metadata.as_ptr(),
                 hardware.len(),
                 session_options.as_ort(),
-                ptr::null(),
+                super::host::host_default_logger(),
                 &mut ep,
             )
         };
@@ -166,6 +173,13 @@ impl PluginRuntime {
             )));
         }
         Ok(())
+    }
+
+    pub(super) fn create_factory_only(
+        library: &super::PluginLibrary,
+        registration_name: Option<&CStr>,
+    ) -> Result<Self> {
+        Self::create_factory(library, registration_name)
     }
 
     fn create_factory(
@@ -300,7 +314,7 @@ impl PluginRuntime {
                 create(
                     name_ptr,
                     ort_api_base(),
-                    ptr::null(),
+                    super::host::host_default_logger(),
                     factories.as_mut_ptr(),
                     factories.len(),
                     &mut num_factories,

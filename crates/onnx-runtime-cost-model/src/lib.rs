@@ -40,18 +40,28 @@
 //! artifact, and pass it back in for offline cost and plan computation — an
 //! explicit product requirement (issue #995).
 
+pub mod analysis;
 pub mod calibration;
 pub mod device;
+pub mod hardware;
 pub mod model;
 pub mod profile;
 pub mod serde_util;
 pub mod structure;
 pub mod transfer;
 
+pub use analysis::{
+    GraphWorkloadAnalysis, NodeWorkloadAnalysis, QdqProjectionRegion, analyze_graph, analyze_node,
+    tensor_storage_bytes,
+};
 pub use device::DeviceKey;
+pub use hardware::{DynamicShapeSupport, EpHardwareProfile, MemoryTopology, QuantizationFormat};
 pub use model::{CostModelError, PlacementCostModel};
 pub use profile::{ComputeThroughput, DeviceProfile, MemoryBandwidth};
-pub use structure::{Cost, KernelStructure};
+pub use structure::{
+    Cost, CostEstimate, ExecutionPhase, KernelStructure, MemoryAccessPattern, PhaseKind,
+    RooflineRegime, WorkloadClass,
+};
 pub use transfer::{
     HostMemoryKind, MeasuredLinkState, TransferCostMatrix, TransferKey, TransferProfile,
 };

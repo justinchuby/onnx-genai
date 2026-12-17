@@ -6886,6 +6886,8 @@ fn inference_session_fallback_workspace_grows_retries_and_reuses() {
         sibling_storage: None,
         verify_exec: None,
         ep_context_config: crate::EpContextDumpConfig::default(),
+        shared_weights: None,
+        placement_plan: None,
     };
 
     let small = Tensor::from_f32(&[2], &[1.0, 2.0]).unwrap();
@@ -7018,6 +7020,8 @@ fn prepared_session_reprepares_workspace_when_execution_rebuckets() {
         sibling_storage: None,
         verify_exec: None,
         ep_context_config: crate::EpContextDumpConfig::default(),
+        shared_weights: None,
+        placement_plan: None,
     };
 
     // Bucket A: preparation reserves the SessionPersistent slot for a 2-row
