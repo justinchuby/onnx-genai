@@ -15,7 +15,7 @@ use std::ffi::CString;
 use nxrt_ir::graph_rewrite::InitializerResolver;
 use nxrt_ir::{Attribute, DataType, Graph, Node, NodeId, ValueId, WeightRef, as_static_shape};
 
-use crate::config::QnnBackendKind;
+use crate::config::{HtpPrecision, QnnBackendKind};
 use crate::error::{QnnError, Result};
 use crate::ffi::{
     QNN_DATATYPE_BOOL_8, QNN_DATATYPE_FLOAT_16, QNN_DATATYPE_FLOAT_32, QNN_DATATYPE_INT_4,
@@ -212,6 +212,37 @@ pub fn read_initializer_bytes<'a>(
         WeightRef::External { .. } => resolver?.bytes(weight),
         WeightRef::Unresolved { .. } => None,
     }
+}
+
+fn broadcast_scalar_constant(
+    graph: &Graph,
+    resolver: Option<&dyn InitializerResolver>,
+    tensor: LoweredTensor,
+    output_rank: usize,
+) -> LoweredTensor {
+    // Broadcasting into a nonscalar output cannot distinguish a scalar from
+    // a one-element vector. Keep this view local to the broadcast operand:
+    // other consumers may, for example, require scalar Gather indices.
+    if let LoweredTensor::OnnxValue {
+        value_id,
+        data_type,
+        dims,
+        quant: QuantEncoding::None,
+    } = &tensor
+        && output_rank != 0
+        && dims.is_empty()
+        && graph.is_constant_initializer(*value_id)
+        && let Some(bytes) = read_initializer_bytes(graph, *value_id, resolver)
+    {
+        return LoweredTensor::StaticConstant {
+            name: format!("broadcast_scalar_v{}", value_id.0),
+            data_type: *data_type,
+            dims: vec![1],
+            quant: QuantEncoding::None,
+            bytes: bytes.to_vec(),
+        };
+    }
+    tensor
 }
 
 /// Read a constant 1-D or scalar `i64` / `i32` initializer as `Vec<i64>`.
@@ -601,6 +632,26 @@ pub fn validate_single_lowered_op(
     resolver: Option<&dyn InitializerResolver>,
     op: &LoweredQnnOp,
 ) -> Result<()> {
+    if runtime.backend() == QnnBackendKind::Htp
+        && runtime.config().htp.precision == HtpPrecision::PreserveFloat32
+        && op.inputs.iter().chain(&op.outputs).any(|tensor| {
+            tensor.data_type() == QNN_DATATYPE_FLOAT_32
+                || matches!(tensor, LoweredTensor::OnnxValue { value_id, .. }
+                    if graph.value(*value_id).dtype() == DataType::Float32)
+        })
+    {
+        return Err(QnnError::UnsupportedOp {
+            backend: runtime.backend(),
+            node: op.name.clone(),
+            domain: "qti.aisw".into(),
+            op_type: op.qnn_op_type.into(),
+            reason: "PreserveFloat32 leaves float32 tensor operands on CPU because QAIRT may use \
+                     float16 arithmetic; enable CPU fallback or select Default if lower \
+                     precision is acceptable"
+                .into(),
+        });
+    }
+
     let build_validation_tensor =
         |t: &LoweredTensor, idx: usize, prefix: &str| -> Result<OwnedQnnTensor> {
             match t {
@@ -923,6 +974,22 @@ pub fn lower_standard_node(
         })
     };
 
+    let elementwise = |qnn_op, input_count| {
+        let y = make_tensor(req_output(0)?)?;
+        let inputs = (0..input_count)
+            .map(|slot| {
+                let tensor = make_tensor(req_input(slot)?)?;
+                Ok(broadcast_scalar_constant(
+                    graph,
+                    resolver,
+                    tensor,
+                    y.dims().len(),
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        single_op(qnn_op, Vec::new(), inputs, vec![y])
+    };
+
     match op {
         // ── Linear / MatMul ───────────────────────────────────────────────────
         "MatMul" => {
@@ -1029,46 +1096,12 @@ pub fn lower_standard_node(
         }
 
         // ── Elementwise binary ────────────────────────────────────────────────
-        "Add" => single_op(
-            "ElementWiseAdd",
-            Vec::new(),
-            vec![make_tensor(req_input(0)?)?, make_tensor(req_input(1)?)?],
-            vec![make_tensor(req_output(0)?)?],
-        ),
-        "Sub" => single_op(
-            "ElementWiseSubtract",
-            Vec::new(),
-            vec![make_tensor(req_input(0)?)?, make_tensor(req_input(1)?)?],
-            vec![make_tensor(req_output(0)?)?],
-        ),
-        "Mul" => single_op(
-            "ElementWiseMultiply",
-            Vec::new(),
-            vec![make_tensor(req_input(0)?)?, make_tensor(req_input(1)?)?],
-            vec![make_tensor(req_output(0)?)?],
-        ),
-        "Div" => single_op(
-            "ElementWiseDivide",
-            Vec::new(),
-            vec![make_tensor(req_input(0)?)?, make_tensor(req_input(1)?)?],
-            vec![make_tensor(req_output(0)?)?],
-        ),
-        "Pow" => single_op(
-            "ElementWisePower",
-            Vec::new(),
-            vec![make_tensor(req_input(0)?)?, make_tensor(req_input(1)?)?],
-            vec![make_tensor(req_output(0)?)?],
-        ),
-        "Where" => single_op(
-            "ElementWiseSelect",
-            Vec::new(),
-            vec![
-                make_tensor(req_input(0)?)?,
-                make_tensor(req_input(1)?)?,
-                make_tensor(req_input(2)?)?,
-            ],
-            vec![make_tensor(req_output(0)?)?],
-        ),
+        "Add" => elementwise("ElementWiseAdd", 2),
+        "Sub" => elementwise("ElementWiseSubtract", 2),
+        "Mul" => elementwise("ElementWiseMultiply", 2),
+        "Div" => elementwise("ElementWiseDivide", 2),
+        "Pow" => elementwise("ElementWisePower", 2),
+        "Where" => elementwise("ElementWiseSelect", 3),
 
         // ── Unary math & activations ──────────────────────────────────────────
         "Sigmoid" => single_op(

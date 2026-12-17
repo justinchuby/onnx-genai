@@ -1258,10 +1258,11 @@ impl Executor {
         }
 
         // --- Compute path ----------------------------------------------------
-        // Size (allocate or reuse) each output's contiguous buffer, JIT-sizing
-        // data-dependent ones.
+        // A replayed view can already pin the output's backing before this node
+        // runs. Moving a dead input into the output would replace that backing.
         let inplace_input = if self.compute_in_place_enabled
             && outputs.len() == 1
+            && !ctx.pinned.contains(&outputs[0])
             && !has_lazy_inputs
             && (external.outputs.is_empty() || !external.outputs.contains_key(&outputs[0]))
         {

@@ -195,6 +195,89 @@ impl PreparedModel {
         Ok(decoder)
     }
 
+    /// Open an independent decoder over the already-admitted bare GGUF graph.
+    /// The caller selects a Host-staged provider, using the supplied CPU
+    /// provider for staging and fallback. The original source ownership and
+    /// native decoder state stay under this prepared model's Host authority.
+    #[cfg(feature = "native-backend")]
+    pub fn open_host_staged_decoder(
+        &self,
+        dimensions: &[(String, usize, usize)],
+        make_provider: impl FnOnce(
+            Arc<dyn nxrt_ep_api::ExecutionProvider>,
+        ) -> anyhow::Result<Arc<dyn nxrt_ep_api::ExecutionProvider>>,
+    ) -> anyhow::Result<crate::native_decode::NativeDecodeSession> {
+        self.checkpoint(ModelLoadPhase::BuildGraph)?;
+        let imported = self.import().context(
+            "Host-staged decoder requires an admitted bare GGUF source; prepare the complete GGUF group",
+        )?;
+        ensure!(
+            imported.device == crate::NativeDecodeDevice::Cpu
+                && imported.adapter_product.is_none()
+                && imported.paired_workflow.is_none()
+                && imported.companion_sources.is_empty(),
+            "Host-staged decoder requires a GGUF prepared for Native CPU without adapters \
+             or companion graphs; supply a token-only source and select the in-process \
+             provider when opening the decoder"
+        );
+        imported.verify_sources_unchanged()?;
+        let io = imported.metadata.decoder_io().context(
+            "prepared GGUF has no decoder I/O contract; prepare a causal decoder, not an encoder or decision graph",
+        )?;
+        let (cpu, scope) = imported.planning.exclusive_cpu_resources()?;
+        let cpu: Arc<dyn nxrt_ep_api::ExecutionProvider> = Arc::new(
+            nxrt_ep_cpu::CpuExecutionProvider::initialized_with_resources(cpu)
+                .context("initialize the prepared decoder's Host execution resources")?,
+        );
+        let domain = cpu
+            .resource_domain()
+            .context("missing prepared CPU resource domain")?;
+        let funding = scope.host_resource_funding()?;
+        let provider =
+            make_provider(Arc::clone(&cpu)).context("initialize Host-staged decoder provider")?;
+        ensure!(
+            provider.device_id().is_host_accessible()
+                && provider
+                    .host_payload_funding()
+                    .is_some_and(|proof| funding.matches_host_payload(&proof)),
+            "provider '{}' does not stage tensors under the prepared Host authority; \
+             retain and delegate the supplied CPU allocation owner",
+            provider.name()
+        );
+        let mut builder = nxrt_session::InferenceSession::builder()
+            .model_graph_with_keyed_weights(imported.graph.clone(), imported.keyed_files.clone())
+            .external_weight_mapping_admission(imported.mapping.clone())
+            .load_limits(imported.onnx_load_limits)
+            .option("optimization", "basic")
+            .execution_resources(Arc::new(nxrt_ep_api::resources::ExecutionResources::new(
+                domain.clone(),
+                vec![],
+            )?))
+            .sibling_executor_storage(nxrt_session::SiblingStoragePolicy::HostFunding(
+                nxrt_session::HostExecutorFunding::new(funding)?,
+            ))
+            .cpu_fallback_provider(cpu)
+            .execution_provider(provider)
+            .runtime_policy(crate::native_decode_device::session_runtime_policy());
+        for (port, axis, extent) in dimensions {
+            builder = builder.dimension_override(port, *axis, *extent);
+        }
+        let decoder =
+            crate::native_decode::NativeDecodeSession::from_session_with_cuda_options_and_io(
+                builder
+                    .build()
+                    .context("build the prepared Host-staged decoder graph")?,
+                crate::native_decode::NativeDecodeCudaOptions {
+                    metadata_max_len: Some(imported.effective_context),
+                    ..Default::default()
+                },
+                Some(io),
+                Some(scope),
+            )?;
+        self.checkpoint(ModelLoadPhase::PublishModel)?;
+        Ok(decoder)
+    }
+
     #[cfg(feature = "native-backend")]
     pub(super) fn hosted_workflow(&self) -> Option<crate::pipeline::HostedWorkflowSource<'_>> {
         self.file_workflow

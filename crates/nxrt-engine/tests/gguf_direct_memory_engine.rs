@@ -1493,6 +1493,46 @@ fn qwen4_mixed_source() -> anyhow::Result<(tempfile::TempDir, PathBuf)> {
     Ok((root, path))
 }
 
+#[test]
+fn qwen4_host_staged_decoder_rejects_unscoped_buffers_and_preserves_cached_output()
+-> anyhow::Result<()> {
+    let (_root, path) = qwen4_mixed_source()?;
+    let config = config();
+    let prepared =
+        Engine::prepare_model_source(&path, &config, None, ModelLoadControl::uncancelled())?;
+    let error = prepared
+        .open_host_staged_decoder(&[], |_| {
+            Ok(Arc::new(nxrt_ep_cpu::CpuExecutionProvider::new()?))
+        })
+        .err()
+        .context("an unrelated CPU allocator must not stand in for the admitted Host owner")?;
+    assert!(
+        error.to_string().contains("prepared Host authority"),
+        "{error:#}"
+    );
+
+    let dims = [("input_ids".to_owned(), 1, 1)];
+    let mut staged = prepared.open_host_staged_decoder(&dims, Ok)?;
+    let mut engine = Engine::from_prepared(prepared, config)?;
+    let reference = engine
+        .native_decode_session_mut()
+        .context("missing CPU decoder")?;
+    for (past, &id) in qwen4_mixed_fixture::TOKENS.iter().enumerate() {
+        let token = [u32::try_from(id)?];
+        let actual = staged.decode(&token, past)?;
+        let expected = reference.decode(&token, past)?;
+        near(
+            actual.iter().next().context("missing Host-staged logits")?,
+            expected
+                .iter()
+                .next()
+                .context("missing Native CPU logits")?,
+        );
+        assert_eq!(staged.current_len(), past + 1);
+    }
+    Ok(())
+}
+
 #[cfg(unix)]
 #[test]
 fn qwen4_mixed_prepared_native_engine_readonly_no_disk_whole_chunk_and_cached_probe()

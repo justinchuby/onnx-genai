@@ -74,6 +74,14 @@ pub fn is_qnn_fused_node(node: &Node) -> bool {
     node.domain() == QNN_FUSED_DOMAIN && node.op_type == QNN_FUSED_OP
 }
 
+/// Return the backend of an actual compiled partition, not a model-authored label.
+pub fn compiled_qnn_backend(node: &Node) -> Option<QnnBackendKind> {
+    is_qnn_fused_node(node)
+        .then(|| node.runtime_artifact::<QnnGraphArtifact>())
+        .flatten()
+        .map(|artifact| artifact.provider.config.backend)
+}
+
 /// Unified pure-Rust Qualcomm QAIRT/QNN Execution Provider supporting both
 /// `QnnBackendKind::Htp` (Hexagon NPU) and `QnnBackendKind::Gpu` (Adreno GPU).
 ///
@@ -83,14 +91,17 @@ pub fn is_qnn_fused_node(node: &Node) -> bool {
 /// `.bin` context file.
 pub struct QnnExecutionProvider {
     identity: Arc<QnnProviderIdentity>,
-    cpu_fallback: Option<Arc<dyn ExecutionProvider>>,
+    host_fallback: Option<Arc<dyn ExecutionProvider>>,
 }
 
 impl std::fmt::Debug for QnnExecutionProvider {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("QnnExecutionProvider")
             .field("backend", &self.identity.config.backend)
-            .field("has_cpu_fallback", &self.cpu_fallback.is_some())
+            .field(
+                "host_fallback",
+                &self.host_fallback.as_ref().map(|ep| ep.name()),
+            )
             .finish()
     }
 }
@@ -106,7 +117,7 @@ impl QnnExecutionProvider {
                 restored_context: Mutex::new(None),
                 group_guards: Mutex::new(Vec::new()),
             }),
-            cpu_fallback: None,
+            host_fallback: None,
         }
     }
 
@@ -125,7 +136,7 @@ impl QnnExecutionProvider {
                 restored_context: Mutex::new(None),
                 group_guards: Mutex::new(Vec::new()),
             }),
-            cpu_fallback: None,
+            host_fallback: None,
         }
     }
 
@@ -135,13 +146,41 @@ impl QnnExecutionProvider {
         Self::with_shared_context(config, shared_context)
     }
 
-    /// Attach a CPU execution provider for hybrid execution of ops not claimed by QNN.
-    /// When omitted (default), QNN requires exclusive graph ownership and surfaces an
-    /// actionable error if any node cannot be lowered/validated on QNN.
-    #[must_use]
-    pub fn with_cpu_fallback(mut self, cpu: Arc<dyn ExecutionProvider>) -> Self {
-        self.cpu_fallback = Some(cpu);
-        self
+    /// Hand unclaimed ops to a provider using the same Host tensor boundary.
+    /// Chain HTP, Adreno, and CPU in the requested claim order. An omitted
+    /// fallback requires an exclusive claim; a selected backend error is not retried.
+    pub fn with_host_fallback(
+        mut self,
+        fallback: Arc<dyn ExecutionProvider>,
+    ) -> nxrt_ep_api::Result<Self> {
+        if !fallback.device_id().is_host_accessible() {
+            return Err(EpError::KernelFailed(format!(
+                "{} cannot stage tensors through fallback '{}': {:?} is not Host-accessible; \
+                 select a Host-staged provider",
+                self.name(),
+                fallback.name(),
+                fallback.device_id()
+            )));
+        }
+        self.host_fallback = Some(fallback);
+        Ok(self)
+    }
+
+    fn own_artifact<'a>(
+        &self,
+        node: &'a Node,
+    ) -> nxrt_ep_api::Result<Option<&'a QnnGraphArtifact>> {
+        if !is_qnn_fused_node(node) {
+            return Ok(None);
+        }
+        let artifact = node.runtime_artifact::<QnnGraphArtifact>().ok_or_else(|| {
+            EpError::KernelFailed(format!(
+                "QNN fused node '{}' has no compiled runtime artifact; model-authored \
+                 QnnCompiledGraph nodes cannot bypass compilation",
+                node.name
+            ))
+        })?;
+        Ok(Arc::ptr_eq(&artifact.provider, &self.identity).then_some(artifact))
     }
 
     pub fn backend_kind(&self) -> QnnBackendKind {
@@ -201,7 +240,73 @@ fn deallocate_host_aligned(buffer: DeviceBuffer) -> nxrt_ep_api::Result<()> {
     Ok(())
 }
 
+fn minimum_workspace_bytes(capacity: nxrt_ep_api::CapacityRange) -> nxrt_ep_api::Result<usize> {
+    usize::try_from(capacity.minimum()).map_err(|_| {
+        EpError::KernelFailed(format!(
+            "QNN Host workspace capacity {} exceeds addressable size; reduce workspace dimensions",
+            capacity.minimum()
+        ))
+    })
+}
+
 impl ExecutionProvider for QnnExecutionProvider {
+    fn resource_domain(&self) -> Option<&nxrt_ep_api::resources::ResourceDomain> {
+        self.host_fallback
+            .as_ref()
+            .and_then(|ep| ep.resource_domain())
+    }
+
+    fn host_payload_funding(&self) -> Option<nxrt_ep_api::HostPayloadFunding> {
+        self.host_fallback
+            .as_ref()
+            .and_then(|ep| ep.host_payload_funding())
+    }
+
+    fn workspace_preparation_context(&self) -> nxrt_ep_api::WorkspaceContextReader {
+        self.host_fallback
+            .as_ref()
+            .map_or(nxrt_ep_api::WorkspaceContextReader::STABLE, |ep| {
+                ep.workspace_preparation_context()
+            })
+    }
+
+    fn weight_delivery(&self, node: &Node, opset: u64) -> nxrt_ep_api::NodeWeightDelivery {
+        if !is_qnn_fused_node(node)
+            && let Some(fallback) = &self.host_fallback
+        {
+            return fallback.weight_delivery(node, opset);
+        }
+        nxrt_ep_api::NodeWeightDelivery::Resident
+    }
+
+    fn expert_bank_metadata(
+        &self,
+        graph: &Graph,
+        node: &Node,
+    ) -> nxrt_ep_api::Result<Vec<nxrt_ep_api::ExpertBankMetadata>> {
+        if !is_qnn_fused_node(node)
+            && let Some(fallback) = &self.host_fallback
+        {
+            return fallback.expert_bank_metadata(graph, node);
+        }
+        Ok(Vec::new())
+    }
+
+    fn prepare_static_constants(
+        &self,
+        node: &Node,
+        opset: u64,
+        constant_inputs: &[bool],
+        constants: &[Option<nxrt_ep_api::KernelConstantInput<'_>>],
+    ) -> nxrt_ep_api::Result<Option<Arc<dyn std::any::Any + Send + Sync>>> {
+        if !is_qnn_fused_node(node)
+            && let Some(fallback) = &self.host_fallback
+        {
+            return fallback.prepare_static_constants(node, opset, constant_inputs, constants);
+        }
+        Ok(None)
+    }
+
     fn name(&self) -> &str {
         self.identity.config.backend.provider_name()
     }
@@ -238,20 +343,24 @@ impl ExecutionProvider for QnnExecutionProvider {
         input_dtypes: &[DataType],
         layouts: &[TensorLayout],
     ) -> KernelMatch {
-        if is_qnn_fused_node(op) {
-            return KernelMatch::Supported {
-                workspace_planning: WorkspacePlanning::Metadata,
-                cost: Cost::ZERO,
-                required_input_layouts: None,
-                output_layouts: vec![TensorLayout::contiguous(); op.outputs().len()],
-            };
+        match self.own_artifact(op) {
+            Ok(Some(_)) => {
+                return KernelMatch::Supported {
+                    workspace_planning: WorkspacePlanning::Metadata,
+                    cost: Cost::ZERO,
+                    required_input_layouts: None,
+                    output_layouts: vec![TensorLayout::contiguous(); op.outputs().len()],
+                };
+            }
+            Err(error) => return KernelMatch::unsupported(error.to_string()),
+            Ok(None) => {}
         }
-        if let Some(cpu) = &self.cpu_fallback {
-            return cpu.supports_op(op, opset, shapes, input_dtypes, layouts);
+        if let Some(fallback) = &self.host_fallback {
+            return fallback.supports_op(op, opset, shapes, input_dtypes, layouts);
         }
         KernelMatch::unsupported(format!(
-            "{} did not claim '{}' ({}::{}); enable CPU fallback via \
-             QnnExecutionProvider::with_cpu_fallback or lower the model to QNN-supported standard ONNX ops",
+            "{} does not own '{}' ({}::{}); configure its Host fallback or lower the model to \
+             QNN-supported standard ONNX ops",
             self.name(),
             op.name,
             op.domain(),
@@ -264,12 +373,12 @@ impl ExecutionProvider for QnnExecutionProvider {
         op: &Node,
         opset: u64,
     ) -> nxrt_ep_api::Result<Option<Box<dyn nxrt_ep_api::NodeRunState>>> {
-        if is_qnn_fused_node(op) {
+        if self.own_artifact(op)?.is_some() {
             // Compiled QNN partitions hold static weights and have no mutable cross-run node state.
             return Ok(None);
         }
-        if let Some(cpu) = &self.cpu_fallback {
-            return cpu.create_node_run_state(op, opset);
+        if let Some(fallback) = &self.host_fallback {
+            return fallback.create_node_run_state(op, opset);
         }
         Err(EpError::KernelFailed(format!(
             "{} cannot build node run state for unclaimed node '{}' ({})",
@@ -285,27 +394,14 @@ impl ExecutionProvider for QnnExecutionProvider {
         shapes: &[Vec<usize>],
         opset: u64,
     ) -> nxrt_ep_api::Result<Box<dyn Kernel>> {
-        if is_qnn_fused_node(op) {
-            let artifact = op.runtime_artifact::<QnnGraphArtifact>().ok_or_else(|| {
-                EpError::KernelFailed(format!(
-                    "QNN fused node '{}' has no compiled runtime artifact; model-authored \
-                     QnnCompiledGraph nodes cannot bypass compilation",
-                    op.name
-                ))
-            })?;
-            if !Arc::ptr_eq(&artifact.provider, &self.identity) {
-                return Err(EpError::KernelFailed(format!(
-                    "QNN fused node '{}' belongs to a different QnnExecutionProvider instance",
-                    op.name
-                )));
-            }
+        if let Some(artifact) = self.own_artifact(op)? {
             return Ok(Box::new(artifact.kernel.clone()));
         }
-        if let Some(cpu) = &self.cpu_fallback {
-            return cpu.get_kernel(op, shapes, opset);
+        if let Some(fallback) = &self.host_fallback {
+            return fallback.get_kernel(op, shapes, opset);
         }
         Err(EpError::KernelFailed(format!(
-            "{} did not claim '{}' ({}::{}); CPU fallback is disabled",
+            "{} does not own '{}' ({}::{}); no Host fallback can execute it",
             self.name(),
             op.name,
             op.domain(),
@@ -314,18 +410,64 @@ impl ExecutionProvider for QnnExecutionProvider {
     }
 
     fn allocate(&self, size: usize, alignment: usize) -> nxrt_ep_api::Result<DeviceBuffer> {
-        if let Some(cpu) = &self.cpu_fallback {
-            return cpu.allocate(size, alignment);
+        if let Some(fallback) = &self.host_fallback {
+            return fallback.allocate(size, alignment);
         }
         allocate_host_aligned(size, alignment)
+    }
+
+    fn synchronous_host_workspace(&self) -> Option<&dyn nxrt_ep_api::SynchronousHostWorkspace> {
+        self.host_fallback
+            .as_ref()
+            .and_then(|ep| ep.synchronous_host_workspace())
+    }
+
+    fn allocate_workspace(
+        &self,
+        capacity: nxrt_ep_api::CapacityRange,
+        alignment: usize,
+        role: nxrt_memory_api::MemoryRole,
+    ) -> nxrt_ep_api::Result<nxrt_ep_api::WorkspaceAllocation> {
+        if let Some(fallback) = &self.host_fallback {
+            return fallback.allocate_workspace(capacity, alignment, role);
+        }
+        let bytes = minimum_workspace_bytes(capacity)?;
+        allocate_host_aligned(bytes, alignment).map(nxrt_ep_api::WorkspaceAllocation::new)
+    }
+
+    fn deallocate_workspace(
+        &self,
+        workspace: nxrt_ep_api::WorkspaceAllocation,
+    ) -> nxrt_ep_api::Result<()> {
+        if let Some(fallback) = &self.host_fallback {
+            return fallback.deallocate_workspace(workspace);
+        }
+        self.deallocate(workspace.into_buffer())
+    }
+
+    fn replace_workspace(
+        &self,
+        old: &mut Option<nxrt_ep_api::WorkspaceAllocation>,
+        capacity: nxrt_ep_api::CapacityRange,
+        alignment: usize,
+        role: nxrt_memory_api::MemoryRole,
+    ) -> nxrt_ep_api::Result<nxrt_ep_api::WorkspaceAllocation> {
+        if let Some(fallback) = &self.host_fallback {
+            return fallback.replace_workspace(old, capacity, alignment, role);
+        }
+        let bytes = minimum_workspace_bytes(capacity)?;
+        if let Some(previous) = old.take() {
+            self.deallocate_workspace(previous)?;
+        }
+        allocate_host_aligned(bytes, alignment).map(nxrt_ep_api::WorkspaceAllocation::new)
     }
 
     fn deallocate(&self, buffer: DeviceBuffer) -> nxrt_ep_api::Result<()> {
         if buffer.is_borrowed() {
             return Ok(());
         }
-        if let Some(cpu) = &self.cpu_fallback {
-            return cpu.deallocate(buffer);
+        if let Some(fallback) = &self.host_fallback {
+            return fallback.deallocate(buffer);
         }
         deallocate_host_aligned(buffer)
     }
@@ -336,8 +478,8 @@ impl ExecutionProvider for QnnExecutionProvider {
         dst: &mut DeviceBuffer,
         size: usize,
     ) -> nxrt_ep_api::Result<()> {
-        if let Some(cpu) = &self.cpu_fallback {
-            return cpu.copy(src, dst, size);
+        if let Some(fallback) = &self.host_fallback {
+            return fallback.copy(src, dst, size);
         }
         if size > src.len() || size > dst.len() {
             return Err(EpError::KernelFailed(format!(
@@ -371,28 +513,64 @@ impl ExecutionProvider for QnnExecutionProvider {
     }
 
     fn sync(&self) -> nxrt_ep_api::Result<()> {
-        Ok(())
+        self.host_fallback.as_ref().map_or(Ok(()), |ep| ep.sync())
     }
 
     fn requires_exclusive_graph_claim(&self) -> bool {
-        self.cpu_fallback.is_none()
+        self.host_fallback.is_none()
     }
 
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         Some(self)
     }
 
-    fn custom_passes(&self) -> Vec<Box<dyn OptimizationPass>> {
-        let mut passes: Vec<Box<dyn OptimizationPass>> = Vec::new();
-        if let Some(cpu) = &self.cpu_fallback {
-            passes.extend(cpu.partition_preparation_passes());
+    fn retains_model_function(
+        &self,
+        node: &Node,
+        opset: u64,
+        dtypes: &[DataType],
+        function: &nxrt_ir::onnx::FunctionProto,
+        has_local_calls: bool,
+    ) -> bool {
+        self.host_fallback.as_ref().is_some_and(|fallback| {
+            fallback.retains_model_function(node, opset, dtypes, function, has_local_calls)
+        })
+    }
+
+    fn claim_graph(&self, graph: &Graph) -> nxrt_ep_api::Result<Vec<NodeId>> {
+        self.host_fallback
+            .as_ref()
+            .map_or_else(|| Ok(Vec::new()), |ep| ep.claim_graph(graph))
+    }
+
+    fn get_graph_kernel(
+        &self,
+        request: nxrt_ep_api::GraphKernelRequest<'_>,
+        shapes: &[Vec<usize>],
+        opset: u64,
+    ) -> nxrt_ep_api::Result<Box<dyn Kernel>> {
+        if let Some(artifact) = self.own_artifact(request.node)? {
+            return Ok(Box::new(artifact.kernel.clone()));
         }
-        passes.push(Box::new(QnnCompilePass {
+        if let Some(fallback) = &self.host_fallback {
+            return fallback.get_graph_kernel(request, shapes, opset);
+        }
+        self.get_kernel(request.node, shapes, opset)
+    }
+
+    fn partition_preparation_passes(&self) -> Vec<Box<dyn OptimizationPass>> {
+        self.host_fallback
+            .as_ref()
+            .map_or_else(Vec::new, |ep| ep.partition_preparation_passes())
+    }
+
+    fn custom_passes(&self) -> Vec<Box<dyn OptimizationPass>> {
+        let mut passes: Vec<Box<dyn OptimizationPass>> = vec![Box::new(QnnCompilePass {
             identity: Arc::clone(&self.identity),
-            allow_partial: self.cpu_fallback.is_some(),
-        }));
-        if let Some(cpu) = &self.cpu_fallback {
-            passes.extend(cpu.custom_passes());
+            allow_partial: self.host_fallback.is_some(),
+        })];
+        if let Some(fallback) = &self.host_fallback {
+            passes.extend(fallback.custom_passes());
         }
         passes
     }
@@ -502,8 +680,11 @@ impl ExecutionProvider for QnnExecutionProvider {
         let cfg = &self.identity.config;
         let fp = match cfg.backend {
             QnnBackendKind::Htp => format!(
-                "htp:opt={}:prec={:?}:ws={}",
-                cfg.htp.optimization_level, cfg.htp.precision, cfg.htp.weight_sharing_enabled
+                "htp:opt={}:prec={:?}:ws={}:precise_sigmoid={}",
+                cfg.htp.optimization_level,
+                cfg.htp.precision,
+                cfg.htp.weight_sharing_enabled,
+                cfg.htp.enable_high_precision_sigmoid,
             ),
             QnnBackendKind::Gpu => format!("gpu:prec={:?}", cfg.gpu.precision),
         };

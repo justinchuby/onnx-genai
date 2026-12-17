@@ -41,7 +41,7 @@ pub fn partition_graph(
     allow_partial: bool,
 ) -> Result<Vec<QnnPartition>> {
     let runtime = shared_context.runtime();
-    let candidates = lower_graph_candidates(runtime, graph, resolver);
+    let mut candidates = lower_graph_candidates(runtime, graph, resolver);
     let topo = graph
         .topological_order()
         .map_err(|err| QnnError::InvalidConfig {
@@ -58,7 +58,7 @@ pub fn partition_graph(
         if node_to_unit.contains_key(&nid) {
             continue;
         }
-        match candidates.get(&nid) {
+        match candidates.remove(&nid) {
             Some(Ok(unit)) => {
                 // Ensure none of `unit.consumed_nodes` was already assigned.
                 if unit
@@ -72,7 +72,7 @@ pub fn partition_graph(
                 for &cid in &unit.consumed_nodes {
                     node_to_unit.insert(cid, idx);
                 }
-                accepted_units.push(unit.clone());
+                accepted_units.push(unit);
             }
             Some(Err(err)) if !allow_partial && first_error.is_none() => {
                 let node = graph.node(nid);
@@ -111,21 +111,23 @@ pub fn partition_graph(
         return Ok(Vec::new());
     }
 
+    let mut remaining: Vec<usize> = accepted_units
+        .iter()
+        .map(|unit| unit.consumed_nodes.len())
+        .collect();
+
     // Fast path: if every node in the graph is supported, emit ONE whole-graph partition.
     // Emit each (possibly multi-node fused) unit at the topological position of its LAST
     // consumed node so every external producer of every consumed node is guaranteed to
     // precede the unit in QNN `QnnGraph_addNode` order.
     if node_to_unit.len() == topo.len() {
-        let mut remaining: Vec<usize> = accepted_units
-            .iter()
-            .map(|u| u.consumed_nodes.len())
-            .collect();
         let mut ordered_units = Vec::with_capacity(accepted_units.len());
+        let mut units: Vec<_> = accepted_units.into_iter().map(Some).collect();
         for &nid in &topo {
             let uid = node_to_unit[&nid];
             remaining[uid] -= 1;
             if remaining[uid] == 0 {
-                ordered_units.push(accepted_units[uid].clone());
+                ordered_units.push(units[uid].take().expect("emit each lowered unit once"));
             }
         }
         let partition = build_partition(graph, topo, ordered_units);
@@ -181,10 +183,7 @@ pub fn partition_graph(
     }
 
     let mut by_epoch: HashMap<usize, (Vec<NodeId>, Vec<LoweredUnit>)> = HashMap::new();
-    let mut remaining: Vec<usize> = accepted_units
-        .iter()
-        .map(|u| u.consumed_nodes.len())
-        .collect();
+    let mut units: Vec<_> = accepted_units.into_iter().map(Some).collect();
     for &nid in &topo {
         let Some(&uid) = node_to_unit.get(&nid) else {
             continue;
@@ -194,7 +193,9 @@ pub fn partition_graph(
         entry.0.push(nid);
         remaining[uid] -= 1;
         if remaining[uid] == 0 {
-            entry.1.push(accepted_units[uid].clone());
+            entry
+                .1
+                .push(units[uid].take().expect("emit each lowered unit once"));
         }
     }
 

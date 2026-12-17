@@ -1,4 +1,4 @@
-//! Actual GGUF frontend/task and canonical declared state, Native CPU only.
+//! Actual GGUF frontend/task and canonical declared state.
 #[allow(dead_code)]
 mod fixture {
     include!("support/qwen4exp_mixed_fixture.rs");
@@ -114,6 +114,78 @@ fn qwen4_mixed_ai_ggml_packed_projections_and_complete_state() {
 }
 
 #[test]
+#[ignore = "requires a Snapdragon HTP device and QAIRT libraries (QNN_TEST_LIB_DIR)"]
+fn qwen4_mixed_gguf_prefill_and_decode_on_htp_with_cpu_fallback() {
+    use nxrt_ep_cpu::CpuExecutionProvider;
+    use nxrt_ep_qnn::{HtpPrecision, QnnConfig, QnnExecutionProvider, is_qnn_fused_node};
+    use std::{path::PathBuf, sync::Arc};
+
+    let library_dir = std::env::var_os("QNN_TEST_LIB_DIR")
+        .map(PathBuf::from)
+        .expect("set QNN_TEST_LIB_DIR to the QAIRT library directory on the Snapdragon host");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("actual.gguf");
+    std::fs::write(&path, include_bytes!("fixtures/qwen4_mixed/source.gguf")).unwrap();
+    let config = QnnConfig::htp()
+        .with_library_dir(library_dir)
+        .with_htp(|htp| htp.precision = HtpPrecision::PreserveFloat32);
+    let cpu = Arc::new(CpuExecutionProvider::new().unwrap());
+    let qnn = Arc::new(
+        QnnExecutionProvider::new(config)
+            .with_host_fallback(cpu)
+            .unwrap(),
+    );
+
+    for (phase, chunks) in [
+        ("prefill", vec![TOKENS.len()]),
+        ("decode", vec![1; TOKENS.len()]),
+    ] {
+        let (_, expected_logits, expected) = run(&path, &chunks);
+        let (_, actual_logits, actual) = task::run_with_session(
+            &path,
+            &chunks,
+            &TOKENS,
+            |_| {},
+            |builder| {
+                let session = builder
+                    .dimension_override("input_ids", 0, 1)
+                    .dimension_override("input_ids", 1, chunks[0])
+                    .execution_provider(qnn.clone())
+                    .build()
+                    .unwrap_or_else(|error| panic!("build Qwen4 {phase} for HTP + CPU: {error:#}"));
+                let count = session
+                    .graph()
+                    .nodes()
+                    .values()
+                    .filter(|node| is_qnn_fused_node(node))
+                    .count();
+                println!(
+                    "Qwen4 {phase}: {count} HTP partitions, {} other nodes",
+                    session.graph().num_nodes() - count
+                );
+                assert!(count > 0, "Qwen4 {phase} would execute entirely on CPU");
+                session
+            },
+        );
+        compare_steps(phase, &actual, &expected);
+        let vocab = expected_logits.len() / TOKENS.len();
+        let greedy = |logits: &[f32]| {
+            (0..logits.len())
+                .rev()
+                .max_by(|&a, &b| logits[a].total_cmp(&logits[b]))
+                .unwrap()
+        };
+        for (row, (actual, expected)) in actual_logits
+            .chunks_exact(vocab)
+            .zip(expected_logits.chunks_exact(vocab))
+            .enumerate()
+        {
+            assert_eq!(greedy(actual), greedy(expected), "{phase} row {row}");
+        }
+    }
+}
+
+#[test]
 fn qwen4_mixed_task_refuses_changed_state_precision_then_healthy_build() {
     let bytes = MixedQwen4Fixture::new().single_file();
     let index = gguf_index(&bytes, bytes.len() as u64).unwrap();
@@ -143,47 +215,49 @@ fn check_independent_reference(
         serde_json::from_str(include_str!("fixtures/qwen4_mixed/expected.json")).unwrap();
     for (schedule, actual) in [("whole", whole), ("chunked", chunked)] {
         let expected = reference[schedule].as_array().unwrap();
-        assert_eq!(actual.len(), expected.len(), "{schedule} step count");
-        for (step, (actual, expected)) in actual.iter().zip(expected).enumerate() {
-            assert_eq!(actual["query_start"], expected["query_start"]);
-            assert_eq!(actual["query_length"], expected["query_length"]);
-            let actual = actual["outputs"].as_object().unwrap();
-            let expected = expected["outputs"].as_object().unwrap();
+        compare_steps(schedule, actual, expected);
+    }
+}
+
+fn compare_steps(schedule: &str, actual: &[serde_json::Value], expected: &[serde_json::Value]) {
+    assert_eq!(actual.len(), expected.len(), "{schedule} step count");
+    for (step, (actual, expected)) in actual.iter().zip(expected).enumerate() {
+        assert_eq!(actual["query_start"], expected["query_start"]);
+        assert_eq!(actual["query_length"], expected["query_length"]);
+        let actual = actual["outputs"].as_object().unwrap();
+        let expected = expected["outputs"].as_object().unwrap();
+        assert_eq!(
+            actual.keys().collect::<BTreeSet<_>>(),
+            expected.keys().collect::<BTreeSet<_>>(),
+            "{schedule}/{step} complete output inventory"
+        );
+        for (name, expected) in expected {
+            let actual = &actual[name];
             assert_eq!(
-                actual.keys().collect::<BTreeSet<_>>(),
-                expected.keys().collect::<BTreeSet<_>>(),
-                "{schedule}/{step} complete output inventory"
+                actual["dtype"], expected["dtype"],
+                "{schedule}/{step}/{name} dtype"
             );
-            for (name, expected) in expected {
-                let actual = &actual[name];
-                assert_eq!(
-                    actual["dtype"], expected["dtype"],
-                    "{schedule}/{step}/{name} dtype"
-                );
-                assert_eq!(
-                    actual["shape"], expected["shape"],
-                    "{schedule}/{step}/{name} shape"
-                );
-                let a = actual["values"].as_array().unwrap();
-                let b = expected["values"].as_array().unwrap();
-                assert_eq!(
-                    a.len(),
-                    b.len(),
-                    "{schedule}/{step}/{name} complete array length"
-                );
-                if expected["dtype"] == "I64" {
-                    assert_eq!(a, b, "{schedule}/{step}/{name} exact integer history");
-                } else {
-                    assert_eq!(expected["dtype"], "F32");
-                    for (index, (a, b)) in a.iter().zip(b).enumerate() {
-                        let (a, b) = (a.as_f64().unwrap(), b.as_f64().unwrap());
-                        assert!(
-                            a.is_finite()
-                                && b.is_finite()
-                                && (a - b).abs() <= 2e-4 * (1. + b.abs()),
-                            "{schedule}/{step}/{name}[{index}] actual {a}, independent NumPy {b}"
-                        );
-                    }
+            assert_eq!(
+                actual["shape"], expected["shape"],
+                "{schedule}/{step}/{name} shape"
+            );
+            let a = actual["values"].as_array().unwrap();
+            let b = expected["values"].as_array().unwrap();
+            assert_eq!(
+                a.len(),
+                b.len(),
+                "{schedule}/{step}/{name} complete array length"
+            );
+            if expected["dtype"] == "I64" {
+                assert_eq!(a, b, "{schedule}/{step}/{name} exact integer history");
+            } else {
+                assert_eq!(expected["dtype"], "F32");
+                for (index, (a, b)) in a.iter().zip(b).enumerate() {
+                    let (a, b) = (a.as_f64().unwrap(), b.as_f64().unwrap());
+                    assert!(
+                        a.is_finite() && b.is_finite() && (a - b).abs() <= 2e-4 * (1. + b.abs()),
+                        "{schedule}/{step}/{name}[{index}] actual {a}, reference {b}"
+                    );
                 }
             }
         }
