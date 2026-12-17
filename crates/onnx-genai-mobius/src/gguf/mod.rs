@@ -6,6 +6,7 @@ pub mod causal_audio;
 mod command_r;
 mod companion;
 mod deci;
+pub mod decision;
 mod deepseek2;
 pub mod depthformer;
 mod granite;
@@ -245,6 +246,7 @@ pub struct ResolvedDecoder {
     context_limit: Option<std::num::NonZeroUsize>,
     graph_name: String,
     model_metadata_props: Vec<(String, String)>,
+    decision: Option<decision::DecisionGgufConfig>,
 }
 enum ResolvedKind {
     Dense(Box<model::DenseDecoder>),
@@ -304,6 +306,52 @@ impl ResolvedDecoder {
                 elements,
             })
             .collect())
+    }
+    pub fn decision_config(&self) -> Option<&decision::DecisionGgufConfig> {
+        self.decision.as_ref()
+    }
+    /// Build a prefill-only non-generative decision graph emitting calibrated
+    /// `probabilities: float32 [options]` with packaged `pkg.gguf` functions.
+    pub fn build_decision(
+        &self,
+        head: &crate::models::decision::DecisionHeadSpec,
+        limits: crate::builder::Limits,
+    ) -> Result<crate::models::decision::BuiltDecisionModel> {
+        let mut built = match &self.model {
+            ResolvedKind::Sequential(module) => {
+                module.build_decision(self.context_limit, head, limits)
+            }
+            ResolvedKind::Dense(module) => model::CausalLMTask {
+                options: crate::models::decoder::TaskOptions {
+                    sequence_source: onnx_genai_metadata::SequenceInputKind::TokenIds,
+                    context_limit: self.context_limit,
+                },
+            }
+            .build_decision(module, head, limits),
+            _ => Err(MobiusError::InvalidArgument(
+                "bare GGUF decision graph construction is currently implemented for Dense and SequentialHybrid backbones".into(),
+            )),
+        }?;
+        if !self.graph_name.is_empty() {
+            built.graph.name = self.graph_name.clone();
+        }
+        if !self.model_metadata_props.is_empty() {
+            let mut props: Vec<onnx_runtime_ir::onnx::StringStringEntryProto> =
+                built.graph.model_metadata_props.iter().cloned().collect();
+            for (key, value) in &self.model_metadata_props {
+                if let Some(existing) = props.iter_mut().find(|entry| entry.key == *key) {
+                    existing.value = value.clone();
+                } else {
+                    props.push(onnx_runtime_ir::onnx::StringStringEntryProto {
+                        key: key.clone(),
+                        value: value.clone(),
+                    });
+                }
+            }
+            built.graph.model_metadata_props = props.into();
+        }
+        package_functions::package_gguf_functions(&mut built.graph)?;
+        Ok(built)
     }
     pub fn source_context(&self) -> usize {
         match &self.model {
@@ -740,12 +788,17 @@ fn resolve_header_topology(
     }
     let graph_name = gguf_graph_name(index);
     let model_metadata_props = gguf_model_metadata_props(index);
+    let decision = match index.metadata.get("general.architecture") {
+        Some(GgufMetadataValue::String(arch)) => decision::parse_decision_config(index, arch)?,
+        _ => None,
+    };
     let wrap = |model| {
         Ok(ResolvedDecoder {
             model,
             context_limit: options.context_limit,
             graph_name,
             model_metadata_props,
+            decision,
         })
     };
     if let Some(GgufMetadataValue::String(arch)) = index.metadata.get("general.architecture")
@@ -1004,7 +1057,12 @@ pub fn compiler_source_inputs() -> Vec<(&'static str, &'static [u8])> {
             include_bytes!("../nn/linear_distance_bias.rs"),
         ),
         ("models/mod.rs", include_bytes!("../models/mod.rs")),
+        (
+            "models/decision.rs",
+            include_bytes!("../models/decision.rs"),
+        ),
         ("models/dense.rs", include_bytes!("../models/dense.rs")),
+        ("gguf/decision.rs", include_bytes!("decision.rs")),
         ("builder.rs", include_bytes!("../builder.rs")),
         ("nn.rs", include_bytes!("../nn.rs")),
         (

@@ -3576,6 +3576,96 @@ impl CausalLMTask {
             max_sequence_length: capacity.get(),
         })
     }
+
+    /// Build a prefill-only non-generative decision graph emitting calibrated
+    /// `probabilities: float32 [options]` with zero KV state ports.
+    pub fn build_decision(
+        self,
+        module: &DenseDecoder,
+        head: &super::decision::DecisionHeadSpec,
+        limits: Limits,
+    ) -> Result<super::decision::BuiltDecisionModel> {
+        let capacity =
+            std::num::NonZeroUsize::new(self.options.effective_context(module.max_sequence_length))
+                .ok_or_else(|| invalid("task context", "effective capacity must be positive"))?;
+        let lowered = module.lower(capacity)?;
+        let mut graph = GraphBuilder::new(limits);
+        let tokens = graph.symbol("tokens")?;
+        let input_ids = graph.input("input_ids", DataType::Int64, vec![1.into(), tokens])?;
+        let option_count = if head.needs_option_count() {
+            Some(graph.input("option_count", DataType::Int64, vec![1.into()])?)
+        } else {
+            None
+        };
+        let mut op = graph.ops();
+        let pos_dtype = if module.position_history {
+            DataType::Int32
+        } else {
+            DataType::Int64
+        };
+        let (_seq_len, last_idx, positions) =
+            super::decision::build_prefill_positions(&mut op, &input_ids, pos_dtype)?;
+        let position_history = if module.position_history {
+            let empty = super::decision::zero_tensor(&mut op, &[1, 0], DataType::Int32)?;
+            Some(PositionHistory::new(&op, empty)?)
+        } else {
+            None
+        };
+        let mut caches = Vec::with_capacity(module.cache_layers.len());
+        for &i in &module.cache_layers {
+            let AttentionModule::Causal(layer) = &module.blocks[i].attention else {
+                return Err(invalid(
+                    "cache participants",
+                    format!("original source layer {i} is not its validated causal cache owner"),
+                ));
+            };
+            let key = super::decision::zero_tensor(
+                &mut op,
+                &[1, layer.kv_heads as i64, 0, layer.width as i64],
+                module.cache_dtype,
+            )?;
+            let value = super::decision::zero_tensor(
+                &mut op,
+                &[1, layer.kv_heads as i64, 0, layer.value_width as i64],
+                module.cache_dtype,
+            )?;
+            caches.push(KvValues { key, value });
+        }
+        let embeddings = op.with_scope("model/embed_tokens", |op| {
+            crate::models::embedding::TokenEmbedding::new(module.input_embedding.clone())?
+                .forward(op, input_ids.clone())
+        })?;
+        let logits_indices = match head {
+            super::decision::DecisionHeadSpec::KevPointer { .. } => None,
+            super::decision::DecisionHeadSpec::LogitLabels { .. } => Some(&last_idx),
+        };
+        let result = lowered.forward_with_logits_indices(
+            &mut op,
+            DenseInputs {
+                embeddings,
+                positions,
+                caches,
+                position_history,
+            },
+            logits_indices,
+        )?;
+        let probabilities = super::decision::apply_decision_head(
+            &mut op,
+            &input_ids,
+            &last_idx,
+            &result.logits,
+            option_count.as_ref(),
+            head,
+        )?;
+        graph.output("probabilities", &probabilities)?;
+        Ok(super::decision::BuiltDecisionModel {
+            graph: graph.finish()?,
+            source_bindings: module.source_bindings.clone(),
+            input_vocab: module.input_vocab,
+            max_sequence_length: capacity.get(),
+            needs_option_count: head.needs_option_count(),
+        })
+    }
 }
 
 #[cfg(test)]
