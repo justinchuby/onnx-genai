@@ -35,9 +35,9 @@ updated: 2026-12-15
 
 解法是把**纯数据策略与契约**留在轻量共享层 `nxrt-ep-api::offload`（零 CUDA 依赖），
 将动态加载路径上的 CUDA 实现封装进单一动态库 `nxrt-ep-cuda-plugin`（`cdylib`），
-由宿主按需 `dlopen` 发现并协商能力（`nxrt-python` 已彻底移除对 `nxrt-ep-cuda`
-的静态依赖；`nxrt-session/cuda` 与 `nxrt-engine/native-cuda` 目前在显式开启时仍
-静态链接 `nxrt-ep-cuda`，直至单 factory 设备常驻插件路径完成实机验证）。
+由宿主按需 `dlopen` 发现并协商能力。`nxrt-python`、`nxrt-session/cuda`
+和 `nxrt-engine/native-cuda` 的生产构建不再依赖 `nxrt-ep-cuda`；直接调用具体
+CUDA EP 的测试仍使用开发依赖。
 
 ```mermaid
 flowchart TB
@@ -200,12 +200,20 @@ C 调用方完全可能把 `malloc` 出来的未初始化内存传给 `rt_copy_t
 | `nxrt-ep-cuda-plugin` 完整 V1 扩展（见上表） | 已落地 |
 | `nxrt-python`（含 `--features cuda`）移除对 `nxrt-ep-cuda` 的静态链接 | 已落地 |
 | `nxrt-session::load_cuda_plugin_provider`（host-staged 适配路径） | 已落地 |
-| 单 factory 直传 `DeviceId::cuda(ordinal)` 设备指针的 `PluginRuntime` `Compute` 执行模式 + 物理 CUDA 实机 decode/graph/residency 对等验证 | **未实现 / 待实机验证（见 issue #3505）**：在此之前，`nxrt-session/cuda` 与 `nxrt-engine/native-cuda` 仍保留显式 opt-in 的静态 `nxrt-ep-cuda` 依赖，绝不用"双 factory + host-staged"的伪设备常驻包装替代 |
+| `CudaPluginFactoryHandle::compile_device_graph` | 复用已配置的 factory 和设备描述符执行完整、已声明无隐式状态的图。来自同一 factory 和分配器的已完成只读张量可在计划间直接传递；不同 factory 即使使用同一设备编号也不能共享。 |
+| `CAP_DEVICE_BACKING_V1` | 已提供稳定虚拟地址的部分映射和成批扩容。初始映射及后续扩容使用同一 factory、分配记录和预算；不支持按需映射或预算授予时明确拒绝。 |
+| `CAP_DEVICE_COMPUTE_CAPTURE_V1` | 固定形状的 Device 调用可复用预热后的输入、输出和工作区录制整步；回放在同一流更新小输入并检查设备错误。固定容量状态可扩容而不更换地址。 |
+| 原生 Session / GenAI decode 使用 CUDA 插件设备执行 | 默认 CUDA 请求走完整 Device 分区。缺少插件、设备或无法完整编译时明确报错。NVIDIA 实机验收跟踪于 [#3505](https://github.com/justinchuby/nxrt/issues/3505)。 |
 
-为什么不在实机验证前用一个临时 `ExecutionProvider` 包装去拼接 `CudaPluginFactoryHandle`
-与 `PluginExecutionProvider`？因为两者各自拥有独立的 `OrtEpFactory`、`CudaRuntime` stream
-与 `CudaWeightResidency`，而且当前的 `staged_device` 执行器会拒绝非 CPU `TensorView`；
-单 factory 直传设备指针才是唯一架构正确的终态。
+CUDA 插件根据实际编译内核的节点状态绑定生成语义清单；持有隐式状态或无法确认状态的计划
+不会通过严格 Device 的无状态检查。编译计划先释放其 `OrtEp`，最后一个持有者才释放
+factory。计划共用提交事务，前一次提交无法确认完成时会隔离后续提交。共享 factory 不是
+授权任意设备指针的凭证。严格 Device 调用可显式配对固定容量状态输入和输出：实际编译的
+写入内核必须允许完整别名，且路由中不得有后续使用旧输入的内核。宿主消耗独占输入的所有权，
+验证形状与类型一致，完成前不发布输出；失败后不得重用旧的逻辑状态。捕获计划退役时才能
+交出设备输出所有权。Session 可为完整的已编译分区请求别名与捕获。Engine 默认 CUDA
+解码依赖模型声明的单 token I/O 与设备常驻权重，采用可回滚的替换式状态。权重卸载、
+多 token 批量 prefill 和投机解码尚未迁移到这个默认路径；不能把编译验证视作吞吐等价。
 
 ## 正式来源
 

@@ -20,6 +20,7 @@ pub(super) struct ResidentPlan {
     resident_count: usize,
     logits_shape: Vec<usize>,
     growth: Option<Growth>,
+    serves_stateless: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -181,12 +182,19 @@ impl NativeDecodeSession {
             resident_count: self.kv_inputs.len(),
             logits_shape,
             growth: explicit_extents.then_some(growth),
+            serves_stateless: provider.spec().cuda_factory().is_some(),
         });
         Ok(())
     }
 
     pub(crate) fn has_resident_plan(&self) -> bool {
         self.resident_plan.is_some()
+    }
+
+    pub(crate) fn supports_resident_stateless(&self) -> bool {
+        self.resident_plan
+            .as_ref()
+            .is_some_and(|plan| plan.serves_stateless)
     }
 
     pub(super) fn resident_next_logits(
@@ -385,6 +393,26 @@ pub(crate) fn fixture_decoder(
 }
 
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+pub(crate) fn configured_cuda_fixture_decoder(
+    governor: &crate::EngineResourceGovernor,
+) -> anyhow::Result<(tempfile::TempDir, NativeDecodeSession)> {
+    use nxrt_session::plugin_interop::{CudaPluginFactoryHandle, PluginDeviceGeometry};
+
+    let (directory, library) = tests::fixture_library_with_flags(&["-DFIXTURE_CONFIGURED_CUDA"])?;
+    // SAFETY: the first-party fixture emulates completed Device storage and
+    // refuses a second factory for its image.
+    let factory = unsafe { CudaPluginFactoryHandle::open_path(&library, 7, None, None) }?;
+    let spec =
+        crate::StrictDevicePluginSpec::from_cuda_factory(factory, PluginDeviceGeometry::Static)?;
+    std::fs::rename(&library, directory.path().join("pinned-fixture.so"))?;
+    crate::engine::validate_native_decode_device(crate::NativeDecodeDevice::TrustedDevicePlugin(
+        spec.clone(),
+    ))?;
+    let decoder = load_resident_fixture(governor, directory.path(), false, spec)?;
+    Ok((directory, decoder))
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 pub(crate) fn load_resident_fixture(
     governor: &crate::EngineResourceGovernor,
     directory: &std::path::Path,
@@ -524,11 +552,19 @@ mod tests {
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(super) fn fixture_library() -> anyhow::Result<(tempfile::TempDir, std::path::PathBuf)> {
+        fixture_library_with_flags(&[])
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(super) fn fixture_library_with_flags(
+        flags: &[&str],
+    ) -> anyhow::Result<(tempfile::TempDir, std::path::PathBuf)> {
         let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
         let directory = tempfile::tempdir()?;
         let library = directory.path().join("fixture.so");
         ensure!(
             std::process::Command::new("cc")
+                .args(flags)
                 .args(["-shared", "-fPIC", "-I"])
                 .arg(crates.join("nxrt-ort-sys/third_party/onnxruntime/include"))
                 .arg(crates.join("nxrt-session/tests/fixtures/plugin_device_profile.c"))
@@ -599,6 +635,7 @@ mod tests {
             resident_count: 1,
             logits_shape: vec![1],
             growth: None,
+            serves_stateless: false,
         };
         drop(session);
         let seed = 7_f32.to_ne_bytes();

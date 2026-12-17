@@ -39,6 +39,7 @@ pub mod host_pool;
 mod initializer_metadata;
 pub mod kernel_ctx;
 pub mod pin;
+pub mod semantic_state;
 mod shared_shapes;
 pub mod status;
 pub mod transfer;

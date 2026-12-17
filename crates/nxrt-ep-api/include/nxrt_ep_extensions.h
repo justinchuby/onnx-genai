@@ -38,10 +38,14 @@ extern "C" {
 #define NXRT_EP_EXT_CAP_DEVICE_GRAPH_V1 (1ULL << 10)
 #define NXRT_EP_EXT_CAP_CREATE_CONFIGURED_FACTORY_V1 (1ULL << 11)
 #define NXRT_EP_EXT_CAP_DEVICE_RUNTIME_V1 (1ULL << 12)
-#define NXRT_EP_EXT_CAP_KNOWN_MASK ((1ULL << 13) - 1ULL)
+#define NXRT_EP_EXT_CAP_DEVICE_ALIAS_V1 (1ULL << 13)
+#define NXRT_EP_EXT_CAP_DEVICE_BACKING_V1 (1ULL << 14)
+#define NXRT_EP_EXT_CAP_DEVICE_COMPUTE_CAPTURE_V1 (1ULL << 15)
+#define NXRT_EP_EXT_CAP_KNOWN_MASK ((1ULL << 16) - 1ULL)
 
 struct OrtApiBase;
 struct OrtEpFactory;
+struct OrtNodeComputeInfo;
 struct OrtStatus;
 struct OrtSyncStreamImpl;
 
@@ -117,6 +121,60 @@ typedef struct NxrtDeviceRuntimeApiV1 {
       uint64_t *previous_out, uint8_t *has_previous_out);
 } NxrtDeviceRuntimeApiV1;
 
+typedef struct NxrtByteRangeV1 {
+  size_t offset;
+  size_t bytes;
+} NxrtByteRangeV1;
+
+typedef struct NxrtDeviceCommitRangeV1 {
+  const void *allocation;
+  NxrtByteRangeV1 range;
+} NxrtDeviceCommitRangeV1;
+
+/* All allocations are owned by this exact factory and are released through
+ * NxrtDeviceRuntimeApiV1.deallocate. allocate_committed maps only the requested
+ * ranges (rounded to backing granules); an empty list reserves address space
+ * without committing. commit_ranges validates the entire batch, then maps it
+ * atomically without changing any allocation address. Neither initializes the
+ * newly committed bytes. committed_bytes reports this allocation's mapped
+ * extent, not a physical memory pressure or budget measurement. */
+typedef struct NxrtDeviceBackingApiV1 {
+  uint32_t struct_size;
+  uint32_t version;
+  struct OrtStatus *(*allocate_committed)(
+      struct OrtEpFactory *factory, size_t size, size_t alignment,
+      const NxrtByteRangeV1 *ranges, size_t count, void **out);
+  struct OrtStatus *(*commit_ranges)(
+      struct OrtEpFactory *factory,
+      const NxrtDeviceCommitRangeV1 *ranges, size_t count);
+  struct OrtStatus *(*committed_bytes)(
+      struct OrtEpFactory *factory, const void *allocation, size_t *out);
+} NxrtDeviceBackingApiV1;
+
+typedef struct NxrtDeviceReplayUploadV1 {
+  const uint8_t *source;
+  void *destination;
+  size_t bytes;
+} NxrtDeviceReplayUploadV1;
+
+/* Uses the lifecycles from NxrtDeviceGraphApiV1. Warm on the exact fixed
+ * bindings before begin_warmed_plan, which validates the compiled kernels
+ * and pins their declared dependencies for the returned generation.
+ * replay_complete queues uploads on the graph stream, launches one installed
+ * generation, and checks device faults at completion. Sources and nonaliasing
+ * destinations must be retained by the host; each destination must be a
+ * live, backed input of this generation. On error completion is unproven. */
+typedef struct NxrtDeviceComputeCaptureApiV1 {
+  uint32_t struct_size;
+  uint32_t version;
+  struct OrtStatus *(*begin_warmed_plan)(struct OrtEpFactory *factory,
+      const struct OrtNodeComputeInfo *info, uint64_t owner, uint32_t slot,
+      uint64_t *generation_out);
+  struct OrtStatus *(*replay_complete)(struct OrtEpFactory *factory,
+      uint64_t owner, uint32_t slot, uint64_t generation,
+      const NxrtDeviceReplayUploadV1 *uploads, size_t upload_count);
+} NxrtDeviceComputeCaptureApiV1;
+
 typedef struct NxrtEpExtensionsV1 {
   uint32_t struct_size;
   uint32_t version;
@@ -182,6 +240,18 @@ typedef struct NxrtEpExtensionsV1 {
 
   /* CAP_DEVICE_RUNTIME_V1: factory-scoped device allocation/transfer/sync table. */
   int32_t (*query_device_runtime_api)(NxrtDeviceRuntimeApiV1 *out);
+
+  /* CAP_DEVICE_ALIAS_V1: cold query on this image's live compiled plan.
+   * Indices use compiled boundary order. Return 1 only if binding the exact
+   * same dense device allocation to this input and output is valid, including
+   * all reads of the old input in the partition. The host separately proves
+   * exclusive ownership, matching geometry and device. */
+  int32_t (*query_device_alias)(const struct OrtNodeComputeInfo *info,
+                                size_t input, size_t output);
+
+  /* CAP_DEVICE_BACKING_V1: optional virtual backing; caller initializes the size/version header. */
+  int32_t (*query_device_backing_api)(NxrtDeviceBackingApiV1 *out);
+  int32_t (*query_device_compute_capture_api)(NxrtDeviceComputeCaptureApiV1 *out);
 } NxrtEpExtensionsV1;
 
 /* Populate *out and return 0 on success, or non-zero with a NUL-terminated

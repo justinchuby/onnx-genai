@@ -159,10 +159,10 @@ cargo run -p nxrt-cli --bin nxrt -- version
 
 CUDA has two independent switches:
 
-1. Build-time features select which CUDA code is compiled in. `--features cuda`
-   enables ONNX Runtime's built-in `CUDAExecutionProvider` path only. `--features
-   native-cuda` enables the native backend plus the project's hand-written CUDA
-   EP (`nxrt-ep-cuda`).
+1. `--features ort-cuda` enables ONNX Runtime's built-in
+   `CUDAExecutionProvider`. `--features native-cuda` also enables the Native
+   CUDA route, which loads `nxrt-ep-cuda-plugin` at runtime rather than linking
+   `nxrt-ep-cuda` into the CLI.
 2. Runtime settings select which path to use. `ONNX_GENAI_EP=cuda` asks the ORT
    session to use CUDA, while `--backend auto|ort|native` selects the decoder
    for `generate` and `transcribe`. Speech transcription uses the same
@@ -178,17 +178,17 @@ CUDA failure modes are intentionally distinct:
   (for example, no loadable CUDA provider library, driver, or GPU),
   `ONNX_GENAI_EP=cuda` also fails session creation and tells you to request
   `ONNX_GENAI_EP=cpu` when CPU execution is intentional.
-- When CUDA is compiled in and available for the ORT/native session but the
-  native CUDA EP cannot claim every executable node, the native runtime falls
-  back to its CPU EP. Set `ONNX_GENAI_REQUIRE_CUDA=1` to reject that node-level
-  CPU fallback. On Apple Silicon, install the optional plugin with
-  `pip install 'nxrt-server[mlx]'` and select its EP explicitly.
+- A Native CUDA session requires a complete Device plan. A missing plugin or
+  an unsupported graph is an error, not a node-level CPU fallback. On Apple
+  Silicon, install the optional plugin with `pip install 'nxrt-server[mlx]'`
+  and select its EP explicitly.
 
 Windows PowerShell example for the native CUDA path:
 
 ```powershell
 $env:ONNX_GENAI_EP = "cuda"
-$env:ONNX_GENAI_REQUIRE_CUDA = "1"
+cargo build --locked --release -p nxrt-ep-cuda-plugin --features cuda
+$env:ONNX_GENAI_CUDA_EP_LIB = (Resolve-Path .\target\release\nxrt_ep_cuda_plugin.dll).Path
 cargo run --release -p nxrt-cli --features native-cuda --bin nxrt -- `
   generate .\path\to\model --prompt "Hello" --max-new-tokens 64 --backend native --profile
 ```

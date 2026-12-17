@@ -182,7 +182,11 @@ static OrtStatus *compute(OrtNodeComputeInfo *info, void *state, OrtKernelContex
         if (!stream || (mode == 4 && (copies != 1 || *(const float *)seed != (resident_calls ? 8.f : 7.f))))
             return api->CreateStatus(ORT_FAIL, "fixture expected a single upload and a completed resident seed");
         if (mode == 5 && (!stream || resident_readbacks != resident_calls ||
+#ifdef FIXTURE_CONFIGURED_CUDA
+                          resident_uploads < 1 + resident_calls * (input_count - 1) + (input_count - 1)))
+#else
                           resident_uploads != 1 + resident_calls * (input_count - 1) + (input_count - 1)))
+#endif
             return api->CreateStatus(ORT_FAIL, "expected one seed upload and one logits readback per completed invocation");
         CHECK(api->KernelContext_GetOutput(context, input_count == 2 ? 1 : 0, dims, rank, &output));
         CHECK(api->GetTensorMutableData(output, &value));
@@ -404,7 +408,8 @@ static OrtStatus *copy(OrtDataTransferImpl *transfer, const OrtValue **src, OrtV
     if (count != 1 || (mode == 4 ? !streams || !*streams || copies : mode != 5 && mode != 6 && mode != 7 && mode != 8 && streams != NULL))
         return api->CreateStatus(ORT_FAIL, "expected one synchronous boundary copy");
     if (mode == 5 || mode == 7 || mode == 8) {
-        if (streams && *streams)
+        const OrtMemoryDevice *memory = api->GetEpApi()->Value_GetMemoryDevice(src[0]);
+        if (api->GetEpApi()->MemoryDevice_GetDeviceType(memory) == OrtMemoryInfoDeviceType_CPU)
             ++resident_uploads;
         else
             ++resident_readbacks;
@@ -493,3 +498,74 @@ OrtStatus *ReleaseEpFactory(OrtEpFactory *factory) {
     }
     return NULL;
 }
+
+#ifdef FIXTURE_CONFIGURED_CUDA
+#include "../../../nxrt-ep-api/include/nxrt_ep_extensions.h"
+
+static OrtStatus *configured_factory(
+    const void *governed, const char *name, const OrtApiBase *base,
+    const char *const *keys, const char *const *values, size_t count,
+    OrtEpFactory **out
+) {
+    api = base->GetApi(ORT_API_VERSION);
+    size_t written = 0;
+    if (governed || name || mode)
+        return api->CreateStatus(ORT_FAIL, "fixture factory must be configured exactly once");
+    for (size_t i = 0; i < count; ++i) {
+        if (!strcmp(keys[i], "cuda.device_ordinal") && !strcmp(values[i], "7"))
+            return CreateEpFactories("resident-mixed", base, NULL, out, 1, &written);
+    }
+    return api->CreateStatus(ORT_FAIL, "fixture requires configured CUDA ordinal 7");
+}
+
+static uint32_t runtime_ordinal(OrtEpFactory *factory) { return 7; }
+static OrtStatus *runtime_allocate(OrtEpFactory *factory, size_t bytes, size_t align, void **out) {
+    *out = malloc(bytes);
+    return *out ? NULL : api->CreateStatus(ORT_FAIL, "fixture allocation failed");
+}
+static OrtStatus *runtime_release(OrtEpFactory *factory, void *ptr, size_t bytes, size_t align) {
+    free(ptr);
+    return NULL;
+}
+static OrtStatus *runtime_upload(OrtEpFactory *factory, const uint8_t *src, void *dst, size_t len) {
+    memcpy(dst, src, len);
+    return NULL;
+}
+static OrtStatus *runtime_upload_at(OrtEpFactory *factory, const uint8_t *src, void *dst,
+                                   size_t offset, size_t len) {
+    return runtime_upload(factory, src, (uint8_t *)dst + offset, len);
+}
+static OrtStatus *runtime_download(OrtEpFactory *factory, const void *src, uint8_t *dst, size_t len) {
+    memcpy(dst, src, len);
+    return NULL;
+}
+static OrtStatus *runtime_copy(OrtEpFactory *factory, const void *src, size_t src_offset,
+                               void *dst, size_t dst_offset, size_t len) {
+    memmove((uint8_t *)dst + dst_offset, (const uint8_t *)src + src_offset, len);
+    return NULL;
+}
+static OrtStatus *runtime_sync(OrtEpFactory *factory) { return NULL; }
+
+static int32_t query_runtime(NxrtDeviceRuntimeApiV1 *out) {
+    if (!out || out->struct_size < sizeof(*out) || out->version != 1)
+        return -1;
+    *out = (NxrtDeviceRuntimeApiV1){
+        .struct_size = sizeof(*out), .version = 1, .device_ordinal = runtime_ordinal,
+        .allocate = runtime_allocate, .deallocate = runtime_release,
+        .copy_from_host = runtime_upload, .copy_from_host_at = runtime_upload_at,
+        .copy_to_host = runtime_download, .copy_device_to_device = runtime_copy, .sync = runtime_sync,
+    };
+    return 0;
+}
+
+int32_t nxrt_ep_query_extensions_v1(NxrtEpExtensionsV1 *out, char *error, size_t capacity) {
+    if (!out || out->struct_size < sizeof(*out) || out->version != 1)
+        return -1;
+    *out = (NxrtEpExtensionsV1){
+        .struct_size = sizeof(*out), .version = 1,
+        .capabilities = NXRT_EP_EXT_CAP_CREATE_CONFIGURED_FACTORY_V1 | NXRT_EP_EXT_CAP_DEVICE_RUNTIME_V1,
+        .create_configured_factory = configured_factory, .query_device_runtime_api = query_runtime,
+    };
+    return 0;
+}
+#endif

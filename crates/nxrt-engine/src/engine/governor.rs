@@ -33,7 +33,7 @@ pub(crate) fn resolve_native_decode_device(
             // information, not a preference, so probe for a usable device
             // instead. `--device cpu` remains the way to ask for the CPU.
             #[cfg(feature = "native-cuda")]
-            if nxrt_ep_cuda::CudaExecutionProvider::is_available(0) {
+            if nxrt_ep_api::abi::cuda_plugin::probe_cuda_available(0) {
                 let device = NativeDecodeDevice::Cuda { index: Some(0) };
                 log_resolved_native_decode_device(
                     &device,
@@ -185,7 +185,7 @@ pub(crate) fn validate_native_decode_device(
         crate::native_decode::NativeDecodeDevice::Cpu => Ok(device),
         crate::native_decode::NativeDecodeDevice::TrustedDevicePlugin(ref plugin) => {
             anyhow::ensure!(
-                plugin.spec().library().is_file(),
+                plugin.spec().cuda_factory().is_some() || plugin.spec().library().is_file(),
                 "trusted Device plugin library '{}' is missing; configure the path to the trusted plugin image",
                 plugin.spec().library().display()
             );
@@ -233,15 +233,18 @@ pub(super) fn ensure_native_decode_device_available(
             #[cfg(feature = "native-cuda")]
             {
                 let ordinal = index.unwrap_or(0);
-                nxrt_ep_cuda::CudaExecutionProvider::initialized(ordinal)
-                    .map(|_| ())
-                    .with_context(|| {
-                        format!(
-                            "requested CUDA device {ordinal} could not be initialized on this host; \
-                             verify CUDA drivers/libraries and device ordinal or select Native CPU; \
-                             no CPU fallback was performed"
-                        )
-                    })
+                use nxrt_ep_api::abi::cuda_plugin::{
+                    CUDA_EP_LIB_ENV, discover_cuda_plugin_library, probe_cuda_available,
+                };
+                let plugin = discover_cuda_plugin_library().with_context(|| format!(
+                    "requested CUDA device {ordinal} needs the Native CUDA plugin; set {CUDA_EP_LIB_ENV} to the CUDA-enabled cdylib"
+                ))?;
+                anyhow::ensure!(
+                    probe_cuda_available(ordinal),
+                    "CUDA plugin '{}' could not use device {ordinal}; verify the NVIDIA driver, CUDA libraries and ordinal or select Native CPU; no CPU fallback was performed",
+                    plugin.display(),
+                );
+                Ok(())
             }
             #[cfg(not(feature = "native-cuda"))]
             {
@@ -1966,7 +1969,7 @@ mod tests {
 
         let resolved = resolve_native_decode_device(None, &SessionOptions::default()).unwrap();
 
-        if nxrt_ep_cuda::CudaExecutionProvider::is_available(0) {
+        if nxrt_ep_api::abi::cuda_plugin::probe_cuda_available(0) {
             assert_eq!(
                 resolved,
                 NativeDecodeDevice::Cuda { index: Some(0) },

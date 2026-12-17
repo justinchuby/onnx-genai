@@ -260,6 +260,10 @@ struct KvCacheCapacityAppendKernel {
 }
 
 impl Kernel for KvCacheCapacityAppendKernel {
+    fn exact_device_output_alias(&self, output: usize) -> Option<usize> {
+        (output == 0).then_some(0)
+    }
+
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         if inputs.len() != 3 || outputs.len() != 1 {
             return Err(EpError::KernelFailed(

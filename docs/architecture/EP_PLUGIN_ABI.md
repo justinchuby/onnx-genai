@@ -19,11 +19,23 @@ Plugins that opt into nxrt-native capabilities export **one** additional C symbo
 
 Design invariants (fail-closed):
 1. **Size & version negotiation**: The host initializes `struct_size = sizeof(NxrtEpExtensionsV1)` and `version = 1`. Mismatched `version` or truncated `struct_size` fails load immediately.
-2. **Explicit capability bitmask**: Every optional callback has a dedicated `CAP_*` bit (`configure`, `create_governed_factory`, `cuda_legacy_stream_fence`, `validate_external_device_range`, `retain_model_function`, `get_shared_tensor_allocator`, `query_unload_readiness`, `probe_device_available`, `query_offload_telemetry`, `device_argmax`, `query_device_graph_api`). Unknown bits outside `CAP_KNOWN_MASK` fail closed; advertised bits with NULL pointers fail closed; unadvertised slots are ignored.
+2. **Explicit capability bitmask**: Every optional callback in the extension table has a dedicated `CAP_*` bit. Unknown bits outside `CAP_KNOWN_MASK` fail closed; advertised bits with NULL pointers fail closed; unadvertised slots are ignored.
 3. **Panic containment & explicit ownership**: Every `extern "C"` entry catches panics before returning across FFI, and every owned handle has a paired release callback (plus optional `query_unload_readiness` for teardown gating).
 4. **In-kernel resource envelopes**: Per-invocation host resource/arena bindings flow through the versioned `resources.rs` envelope inside `OrtKernelContext` (preserving raw pointer provenance under Miri Stacked Borrows).
 
 Legacy plugins and C test fixtures that do not export `nxrt_ep_query_extensions_v1` fall back to individual legacy symbol probing; new plugins MUST export `nxrt_ep_query_extensions_v1`.
+
+`CAP_DEVICE_ALIAS_V1` certifies exact device aliases for the actual compiled partition, not for an operator name. The writer must accept aliasing and no later operation may read the old input. The host checks exclusive ownership, registered allocator identity, and equal dense geometry before exposing the same allocation as a read-only input and writable output. An in-place step consumes its input owner and publishes the output only after completion; a failed step cannot restore the previous state.
+
+`CAP_DEVICE_BACKING_V1` exposes partial device backing through the configured factory. The host and plugin validate each byte range against its live allocation before an atomic growth operation. New mappings keep the virtual address and existing bytes intact; callers must initialize the new bytes before reading them. Factories without on-demand backing or with a governor that cannot admit the requested mapped growth reject the operation rather than substituting eager memory or dropping the budget requirement.
+
+Native Device invocations can consume a typed allocation from their own configured CUDA factory. An in-place step returns that same owner, not an ORT allocator wrapper around a borrowed pointer. Partial backing is permitted only when the caller can prove the actual kernel's read/write footprint is mapped and all previous work is ordered.
+
+`CAP_DEVICE_COMPUTE_CAPTURE_V1` admits the actual warmed plan. The fixed invocation owns its state, I/O, and exact scratch sequence through graph retirement; ordinary calls to the same plan are refused while it is captured. Replay queues small input changes on the graph stream without allocating Device storage, checks the completion latch, and leaves outputs resident until an explicit readback or handoff. Stable in-place allocations may grow backing without rebinding. Failed completion never publishes an output or releases potentially live storage.
+
+`StrictDevicePluginSpec::from_cuda_factory` attaches a Session (or an Engine trusted Device model) to an already configured CUDA factory. Compilation uses the pinned image and retains the registered device even if the file at its former path is replaced. The Session can prepare exactly the aliases admitted by the compiled partition; the Engine's named-turn path still requires rollback-safe replacement state.
+
+The strict Device boundary includes only actual graph values. An omitted ONNX input or output slot remains absent inside the compiled partition; it does not add an invocation port or waive schema and kernel admission.
 
 ### Runtime Discovery for First-Party CUDA Plugin (`ONNX_GENAI_CUDA_EP_LIB`)
 

@@ -1,41 +1,34 @@
 # Build features
 
-This repository has two entirely different CUDA execution providers. Which one a
-binary contains is decided at build time, by a Cargo feature, and the two produce
-indistinguishable command lines and wildly different performance. Getting it
-wrong reads as a 22x regression in your own code rather than as a wrong build
-(see Trap 7 in `.github/skills/cuda-perf-measurement/SKILL.md`).
+The Native and ONNX Runtime backends use different CUDA providers. Cargo features
+enable the host routes. Native CUDA loads its kernels from a separate plugin
+image; select the backend explicitly when comparing execution paths.
 
 ## The two CUDA paths
 
 | Feature | Execution provider | Needs a CUDA toolkit to build? | Ships in |
 | --- | --- | --- | --- |
 | `ort-cuda` | ONNX Runtime's built-in `CUDAExecutionProvider` | No. GPU ONNX Runtime arrives at runtime from the `onnxruntime-gpu` wheel. | The Python wheels |
-| `native-cuda` | This repo's hand-written EP, `nxrt-ep-cuda` | Yes | The standalone binaries |
+| `native-cuda` | `nxrt-ep-cuda-plugin` loaded at runtime | No. Build or install the CUDA-enabled plugin separately. | Native hosts |
 
 `native-cuda` is a **strict superset** of `ort-cuda`: it enables everything
-`ort-cuda` does and adds our kernels plus the `native-backend` needed to reach
-them. There is no configuration in which you want both spelled out.
+`ort-cuda` does and adds `native-backend` and the Native plugin selection path.
 
 They are deliberately **not merged into one `cuda` feature**. The CUDA wheels are
 built from the same crates with `--features ort-cuda` precisely so that no CUDA
 code is bundled and no CUDA toolkit is required on the wheel builders
-(`.github/workflows/wheels.yml`, `.github/workflows/publish.yml`). Merging would
-force every wheel build to compile our kernels.
+(`.github/workflows/wheels.yml`, `.github/workflows/publish.yml`).
 
 ## Checking what you actually built
 
-Feature names are a claim; the binary is the evidence. The two differ by ~13 MB
-and by every kernel symbol:
+The concrete CUDA EP must not be a normal or build dependency of a production host:
 
-```console
-$ strings -a target/release/nxrt | grep -c matmul_nbits_gemv
-129     # native-cuda
-0       # ort-cuda
+```bash
+cargo tree --locked --edges normal,build -p nxrt-cli --features native-cuda
 ```
 
-`cargo tree -p nxrt-cli -i nxrt-ep-cuda` printing "nothing to
-print" is the other tell.
+The tree does not contain `nxrt-ep-cuda`. Direct CUDA kernel references in test
+targets are development dependencies and use the default CUDA 13.0 test baseline.
 
 ## Which crates offer a choice
 
@@ -57,11 +50,10 @@ with.
 
 ## `native-cuda` implies `native-backend`
 
-Enabling our CUDA EP without `native-backend` compiles the whole EP and then
-cannot reach it, because the native session that dispatches to it is absent. The
-build looks like it should be fast and behaves exactly like `ort-cuda`. Every
-`native-cuda` feature therefore enables `native-backend` itself rather than
-leaving it to the caller.
+`native-cuda` enables the Native session that selects the plugin. Install the
+matching plugin image beside the host or set `ONNX_GENAI_CUDA_EP_LIB` to its
+absolute path. A requested CUDA session does not fall back to CPU if it cannot
+load the plugin or compile a complete Device plan.
 
 `native-backend` on its own (without `native-cuda`) remains valid and means the
 native CPU backend.
@@ -76,8 +68,10 @@ never build-depend on a toolkit — the driver is `dlopen`ed at runtime.
 ## Common invocations
 
 ```bash
-# Measure our kernels.
-cargo build --release -p nxrt-cli --features native-cuda --bin nxrt
+# Build the Native CUDA host and its plugin (Linux).
+cargo build --locked --release -p nxrt-cli --features native-cuda --bin nxrt
+cargo build --locked --release -p nxrt-ep-cuda-plugin --features cuda
+export ONNX_GENAI_CUDA_EP_LIB="$PWD/target/release/libnxrt_ep_cuda_plugin.so"
 
 # The wheel-compatible path.
 cargo build --release -p nxrt-cli --no-default-features \
@@ -87,3 +81,9 @@ cargo build --release -p nxrt-cli --no-default-features \
 cargo build --release -p nxrt-bench --features native-cuda,ort-cuda \
   --bin profile_native
 ```
+
+Default Native CUDA generation requires authored decoder I/O metadata and
+device-resident weights. It currently processes prompt tokens through the
+single-token Device plan; weight offload, batched prefill and speculative
+decoding are not supported by this route. The Session API separately exposes
+fixed-state aliasing and graph capture for complete eligible Device plans.

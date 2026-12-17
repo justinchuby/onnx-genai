@@ -3,11 +3,12 @@ use std::ffi::{CStr, CString, c_char, c_void};
 use std::ptr;
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicU64, AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
 
 use nxrt_ort_sys as ort;
 
+use super::device::{DeviceBoundary, RegisteredDevice};
 use super::ffi_helpers::MAX_PLUGIN_THREAD_STATES;
 use super::host::{
     HostKernelContext, check_compute_status, check_status, ort_api_base, release_status,
@@ -29,8 +30,11 @@ pub(super) struct PluginRuntime {
     pub(super) release_factory:
         Option<unsafe extern "C" fn(*mut ort::OrtEpFactory) -> *mut ort::OrtStatus>,
     pub(super) compute_infos: Vec<*mut ort::OrtNodeComputeInfo>,
-    pub(super) registered_device: Option<super::device::RegisteredDevice>,
-    pub(super) device: Option<super::device::DeviceBoundary>,
+    pub(super) registered_device: Option<RegisteredDevice>,
+    pub(super) device: Option<DeviceBoundary>,
+    // An attached EP releases its compute infos and EP before dropping this
+    // handle. Only the handle's factory runtime can release the factory itself.
+    pub(super) cuda_factory_owner: Option<super::cuda_plugin::CudaPluginFactoryHandle>,
 }
 
 unsafe impl Send for PluginRuntime {}
@@ -41,40 +45,103 @@ impl PluginRuntime {
         library: &super::PluginLibrary,
         registration_name: Option<&CStr>,
     ) -> Result<Self> {
-        let library_path = &library.path;
+        if let Some(factory) = &library.attached_cuda_factory {
+            let (_, original) = factory.factory_parts();
+            if library.execution != super::PluginExecution::StrictDevice
+                || registration_name.is_some()
+                || !library.session_options.pre_factory.is_empty()
+                || library.governed_device != original.governed_device
+            {
+                return Err(EpError::EpLoadFailed {
+                    path: library.path.clone(),
+                    reason: "attached CUDA factory requires its original Device profile, registration, and authority; pass pre-factory options when opening the factory".into(),
+                });
+            }
+            return Self::load_from_cuda_factory(factory, library);
+        }
         let mut runtime = Self::create_factory(library, registration_name)?;
         if library.execution != super::PluginExecution::Host {
-            if unsafe { (*runtime.factory).ort_version_supported } < 23 {
-                return Err(runtime.load_error(
-                    "Native device execution requires ORT EP ABI 1.23 or newer for allocator and transfer callbacks; upgrade the plugin or select the Host profile",
-                ));
-            }
-            if runtime.release_factory.is_none()
-                || unsafe { (*runtime.factory).ReleaseEp }.is_none()
-            {
-                return Err(runtime.load_error(
-                    "Native device execution requires ReleaseEpFactory and ReleaseEp to own device lifetimes; use a complete device plugin",
-                ));
-            }
-            let registration = super::device::RegisteredDevice::open(
-                &runtime,
+            runtime.register_device(
                 library.empty_device_enumeration || library.governed_device.is_some(),
+                library
+                    .governed_device
+                    .as_ref()
+                    .map(|memory| memory.ordinal()),
             )?;
-            if let Some(memory) = &library.governed_device
-                && registration.ordinal() != memory.ordinal()
-            {
-                return Err(runtime.load_error(&format!(
-                    "governed device {} registered device {}; bind the factory to the selected device allocator",
-                    memory.ordinal(),
-                    registration.ordinal()
-                )));
-            }
-            runtime.registered_device = Some(registration);
         }
-        let hardware = [runtime.registered_device.as_ref().map_or_else(
-            super::device::cpu_hardware_device,
-            super::device::RegisteredDevice::hardware,
-        )];
+        Self::initialize_ep(runtime, library)
+    }
+
+    fn load_from_cuda_factory(
+        handle: &super::cuda_plugin::CudaPluginFactoryHandle,
+        library: &super::PluginLibrary,
+    ) -> Result<Self> {
+        let (factory, _) = handle.factory_parts();
+        debug_assert!(factory.ep.is_null());
+        let runtime = Self {
+            initializer_owners: Vec::new(),
+            path: factory.path.clone(),
+            lib: Arc::clone(&factory.lib),
+            factory: factory.factory,
+            ep: ptr::null_mut(),
+            release_factory: None,
+            compute_infos: Vec::new(),
+            registered_device: None,
+            device: None,
+            cuda_factory_owner: Some(handle.clone()),
+        };
+        Self::initialize_ep(runtime, library)
+    }
+
+    pub(super) fn register_device(
+        &mut self,
+        empty: bool,
+        expected_ordinal: Option<u32>,
+    ) -> Result<()> {
+        if unsafe { (*self.factory).ort_version_supported } < 23 {
+            return Err(self.load_error(
+                "Native device execution requires ORT EP ABI 1.23 or newer for allocator and transfer callbacks; upgrade the plugin or select the Host profile",
+            ));
+        }
+        if unsafe { (*self.factory).ReleaseEp }.is_none() {
+            return Err(self.load_error(
+                "Native device execution requires OrtEpFactory.ReleaseEp to own EP lifetimes; use a complete device plugin",
+            ));
+        }
+        let registration = RegisteredDevice::open(self, empty)?;
+        if let Some(expected) = expected_ordinal
+            && registration.ordinal() != expected
+        {
+            return Err(self.load_error(&format!(
+                "configured device {expected} registered device {}; bind the factory to the selected device allocator",
+                registration.ordinal()
+            )));
+        }
+        self.registered_device = Some(registration);
+        Ok(())
+    }
+
+    pub(super) fn device_registration(&self) -> Option<&RegisteredDevice> {
+        if let Some(owner) = &self.cuda_factory_owner {
+            owner.factory_parts().0.registered_device.as_ref()
+        } else {
+            self.registered_device.as_ref()
+        }
+    }
+
+    fn initialize_ep(mut runtime: Self, library: &super::PluginLibrary) -> Result<Self> {
+        let library_path = &library.path;
+        let hardware = [match runtime.device_registration() {
+            Some(device) => device.hardware(),
+            None if library.execution == super::PluginExecution::Host => {
+                super::device::cpu_hardware_device()
+            }
+            None => {
+                return Err(runtime.load_error(
+                    "Device execution has no allocator registration; open a configured device factory",
+                ));
+            }
+        }];
         let metadata = [ptr::null()];
         let factory_ep_name = unsafe { (*runtime.factory).GetName }.and_then(|get_name| {
             let ptr = unsafe { get_name(runtime.factory) };
@@ -125,14 +192,17 @@ impl PluginRuntime {
             });
         }
         runtime.ep = ep;
-        if let Some(registration) = &runtime.registered_device {
+        if let Some(registration) = runtime.device_registration() {
             let explicit = runtime.default_memory_device()?;
             let info = registration.resolve(explicit).ok_or_else(|| runtime.load_error(
                 &format!("default memory {explicit:?} does not match a registered device allocator (including alignment); use a plugin that registers its device default with EpDevice_AddAllocatorInfo"),
             ))?;
-            runtime.device = Some(super::device::DeviceBoundary {
+            runtime.device = Some(DeviceBoundary {
                 info,
-                transaction: Mutex::new(super::device::DeviceTransaction::Idle),
+                transaction: runtime
+                    .cuda_factory_owner
+                    .as_ref()
+                    .map_or_else(Default::default, |factory| factory.device_transaction()),
             });
         } else {
             runtime.require_host_memory_boundary()?;
@@ -186,6 +256,12 @@ impl PluginRuntime {
         library: &super::PluginLibrary,
         registration_name: Option<&CStr>,
     ) -> Result<Self> {
+        if library.attached_cuda_factory.is_some() {
+            return Err(EpError::EpLoadFailed {
+                path: library.path.clone(),
+                reason: "plugin already has a live configured CUDA factory; compile using the retained Device factory instead of opening a second factory".into(),
+            });
+        }
         let library_path = &library.path;
         let lib = Arc::clone(&library.image);
         type CreateEpFactories = unsafe extern "C" fn(
@@ -204,6 +280,15 @@ impl PluginRuntime {
                 .ok()
                 .map(|symbol| *symbol)
         };
+        let require_release = || {
+            if library.execution != super::PluginExecution::Host && release_factory.is_none() {
+                return Err(EpError::EpLoadFailed {
+                    path: library_path.to_path_buf(),
+                    reason: "Native Device factory requires the ReleaseEpFactory export before construction; use a plugin that can tear down its factory and device leases".into(),
+                });
+            }
+            Ok(())
+        };
         let mut factories: [*mut ort::OrtEpFactory; 1] = [ptr::null_mut()];
         let mut num_factories = 0usize;
         let name_ptr = registration_name.map_or(ptr::null(), CStr::as_ptr);
@@ -212,16 +297,14 @@ impl PluginRuntime {
                 path: library_path.to_path_buf(),
                 reason,
             };
-            if library.governed_device.is_some() {
-                if library.execution == super::PluginExecution::Host {
-                    return Err(error(
-                        "governed factory requires the trusted Native Device profile; select that profile".into(),
-                    ));
-                }
-                if release_factory.is_none() {
-                    return Err(error("Native governed factories require ReleaseEpFactory; use a plugin that can tear down its factory and leases".into()));
-                }
+            if library.governed_device.is_some()
+                && library.execution == super::PluginExecution::Host
+            {
+                return Err(error(
+                    "governed factory requires the trusted Native Device profile; select that profile".into(),
+                ));
             }
+            require_release()?;
             let entries = &library.session_options.pre_factory;
             let (keys, values): (Vec<_>, Vec<_>) = entries
                 .iter()
@@ -278,9 +361,7 @@ impl PluginRuntime {
                 .ok_or_else(|| error(
                     "governed factory requires nxrt_ep_create_governed_factory_v1 (via nxrt_ep_query_extensions_v1 or direct symbol); use a plugin with Native governed allocation support".into(),
                 ))?;
-            if release_factory.is_none() {
-                return Err(error("Native governed factories require ReleaseEpFactory; use a plugin that can tear down its factory and leases".into()));
-            }
+            require_release()?;
             apply_pre_factory_options(library)?;
             // Even failed construction can retire backing asynchronously.
             let _pin = lib.retain_for_callback()?;
@@ -308,6 +389,7 @@ impl PluginRuntime {
                     ),
                 }
             })?;
+            require_release()?;
             apply_pre_factory_options(library)?;
             // SAFETY: Output pointers reference live stack storage and API base is static.
             let status = unsafe {
@@ -358,6 +440,7 @@ impl PluginRuntime {
             initializer_owners: Vec::new(),
             registered_device: None,
             device: None,
+            cuda_factory_owner: None,
         })
     }
 }
@@ -451,6 +534,7 @@ pub(super) struct PluginKernelShared {
     pub(super) states: Mutex<HashMap<std::thread::ThreadId, *mut c_void>>,
     pub(super) index: usize,
     pub(super) calls: AtomicU64,
+    pub(super) capture_live: AtomicBool,
     pub(super) device_label: Arc<str>,
     pub(super) dynamic_output_dtypes: Option<Vec<nxrt_ir::DataType>>,
     pub(super) host_provider: Arc<dyn crate::ExecutionProvider>,
@@ -509,10 +593,61 @@ pub struct PluginCompiledKernel {
 pub struct PreparedDeviceInvocation {
     kernel: PluginCompiledKernel,
     host_slots: Box<[usize]>,
+    aliases: Option<super::device::DeviceAliases>,
 }
 
 impl PreparedDeviceInvocation {
-    /// Run with Host seeds or read-only residents in compiled input order.
+    /// Warm once and record a fixed CUDA invocation on this exact compiled
+    /// plan. The result owns every binding and never allocates Device scratch
+    /// during recording or replay. In-place inputs are consumed even on error;
+    /// a successful warmup applies one step of the model's state transition.
+    pub fn capture_fixed_cuda(
+        &self,
+        inputs: Vec<super::PluginDeviceInput<'_>>,
+        extents: Option<&HashMap<nxrt_ir::SymbolId, usize>>,
+    ) -> Result<super::CapturedDeviceInvocation> {
+        if !self.host_slots.is_empty() {
+            return Err(super::device::kernel_error(
+                "CUDA capture requires resident outputs; request explicit readback from the captured invocation after replay",
+            ));
+        }
+        let shared = &self.kernel.shared;
+        let partition = shared
+            .device_contract
+            .as_ref()
+            .expect("prepared Device invocation")
+            .invocation_partition(extents)?;
+        super::device::capture_device_invocation(shared, &partition, inputs, self.aliases.as_ref())
+    }
+
+    /// Bind an owned allocation from the same CUDA factory to one compiled input
+    /// without uploading, copying, or materializing the full tensor.
+    ///
+    /// # Safety
+    /// All prior device work using this allocation must have completed. No
+    /// outstanding capture, graph replay, or external pointer may access it
+    /// independently of this owner. Back and initialize every byte read by
+    /// the plan and back every byte written at each invocation, including
+    /// when rebinding an output as the next input.
+    pub unsafe fn bind_cuda_input(
+        &self,
+        index: usize,
+        allocation: super::cuda_plugin::CudaPluginBuffer,
+        extents: Option<&HashMap<nxrt_ir::SymbolId, usize>>,
+    ) -> Result<super::PluginDeviceTensor> {
+        let shared = &self.kernel.shared;
+        let partition = shared
+            .device_contract
+            .as_ref()
+            .expect("prepared Device invocation")
+            .invocation_partition(extents)?;
+        partition.bind_cuda_input(&shared.runtime, index, allocation)
+    }
+
+    /// Run with Host seeds, read-only residents or exclusive in-place
+    /// allocations in compiled input order. An in-place allocation is consumed
+    /// even on failure; callers must not reuse a previous logical state after
+    /// a failed in-place step.
     ///
     /// For symbolic geometry, supply extents for every boundary symbol from
     /// the caller's shape contract; this checks bindings, not shape equations.
@@ -530,7 +665,13 @@ impl PreparedDeviceInvocation {
             .as_ref()
             .expect("prepared Device invocation")
             .invocation_partition(extents)?;
-        super::device::execute_prepared_device(shared, &partition, inputs, &self.host_slots)
+        super::device::execute_prepared_device(
+            shared,
+            &partition,
+            inputs,
+            &self.host_slots,
+            self.aliases.as_ref(),
+        )
     }
 }
 
@@ -603,6 +744,17 @@ impl PluginCompiledKernel {
         &self,
         dispositions: &[super::PluginOutputDisposition],
     ) -> Result<PreparedDeviceInvocation> {
+        self.prepare_device_invocation_with_aliases(dispositions, &[])
+    }
+
+    /// Request exact input/output aliases certified by this compiled plan.
+    /// Aliased outputs must remain resident and their inputs must transfer
+    /// exclusive ownership at invocation time.
+    pub fn prepare_device_invocation_with_aliases(
+        &self,
+        dispositions: &[super::PluginOutputDisposition],
+        aliases: &[super::PluginDeviceAlias],
+    ) -> Result<PreparedDeviceInvocation> {
         self.require_stateless_semantic_inventory()?;
         let contract = self
             .shared
@@ -618,6 +770,36 @@ impl PluginCompiledKernel {
                 dispositions.len(),
             )));
         }
+        let aliases = if aliases.is_empty() {
+            None
+        } else {
+            let query = self.shared.runtime.lib.extensions().query_device_alias.ok_or_else(|| {
+                super::device::kernel_error(
+                    "this plugin does not certify exact Device output aliasing; install a plugin advertising CAP_DEVICE_ALIAS_V1",
+                )
+            })?;
+            let mut inputs = std::collections::HashSet::new();
+            let mut outputs = std::collections::HashSet::new();
+            for &super::PluginDeviceAlias { input, output } in aliases {
+                if input >= contract.resident_input_count()
+                    || dispositions.get(output) != Some(&super::PluginOutputDisposition::Resident)
+                    || !inputs.insert(input)
+                    || !outputs.insert(output)
+                {
+                    return Err(super::device::kernel_error(format!(
+                        "invalid Device alias {input} -> {output}; pair distinct existing inputs and resident outputs exactly once"
+                    )));
+                }
+                // SAFETY: this callback and the live compute-info belong to
+                // the same trusted, pinned plugin image.
+                if unsafe { query(self.shared.info, input, output) } != 1 {
+                    return Err(super::device::kernel_error(format!(
+                        "compiled Device plan does not authorize alias {input} -> {output}; use separate allocations or compile a plan with a proven final in-place writer"
+                    )));
+                }
+            }
+            Some(super::device::DeviceAliases::new(aliases))
+        };
         Ok(PreparedDeviceInvocation {
             kernel: self.clone(),
             host_slots: dispositions
@@ -627,6 +809,7 @@ impl PluginCompiledKernel {
                     (*disposition == super::PluginOutputDisposition::Host).then_some(slot)
                 })
                 .collect(),
+            aliases,
         })
     }
 
@@ -635,9 +818,8 @@ impl PluginCompiledKernel {
     pub fn registered_device_ordinal(&self) -> Option<u32> {
         self.shared
             .runtime
-            .registered_device
-            .as_ref()
-            .map(super::device::RegisteredDevice::ordinal)
+            .device_registration()
+            .map(RegisteredDevice::ordinal)
     }
 
     /// Inspect the allocation protocol selected for this compiled plan.
@@ -917,7 +1099,7 @@ impl Kernel for PluginCompiledKernel {
         kernel_execution_context: crate::resources::KernelExecutionContext<'_>,
     ) -> Result<()> {
         if let Some(contract) = &self.shared.device_contract {
-            let contract = contract.static_partition()?;
+            let contract = contract.partition_for_host_bindings(inputs, outputs)?;
             if kernel_execution_context.resources().is_some()
                 || kernel_execution_context.workspace().is_some()
             {
@@ -925,7 +1107,7 @@ impl Kernel for PluginCompiledKernel {
                     "this profile does not accept governed execution resources or borrowed scratch; use the Host profile for a governed session",
                 ));
             }
-            return super::device::execute(&self.shared, contract, inputs, outputs, |_| Ok(()));
+            return super::device::execute(&self.shared, &contract, inputs, outputs, |_| Ok(()));
         }
         let scratch = self
             .shared
@@ -1172,6 +1354,7 @@ mod factory_release_tests {
                 compute_infos: vec![],
                 initializer_owners: vec![],
                 registered_device: None,
+                cuda_factory_owner: None,
                 device: None,
             };
             drop(runtime);
@@ -1225,6 +1408,7 @@ mod memory_device_tests {
             compute_infos: vec![],
             initializer_owners: vec![],
             registered_device: None,
+            cuda_factory_owner: None,
             device: None,
         };
         // SAFETY: The test owns every fixture descriptor and releases it after the query.

@@ -1958,7 +1958,7 @@ mod softmax_first {
             assert!(
                 reference
                     .graph()
-                    .nodes
+                    .nodes()
                     .values()
                     .any(|n| n.op_type == "TopK")
             );
@@ -1972,13 +1972,13 @@ mod softmax_first {
             .unwrap();
             let target = cuda
                 .graph()
-                .nodes
+                .nodes()
                 .values()
                 .find(|n| n.op_type == OP)
                 .unwrap();
-            assert_eq!(target.domain, nxrt_ir::RUNTIME_DOMAIN);
+            assert_eq!(target.domain(), nxrt_ir::RUNTIME_DOMAIN);
             assert_eq!(cuda.graph().effective_opset(target), Some(1));
-            assert!(!cuda.graph().nodes.values().any(|n| n.op_type == "QMoE"));
+            assert!(!cuda.graph().nodes().values().any(|n| n.op_type == "QMoE"));
             assert!(
                 cuda.execution_provider_fallback_report().is_none(),
                 "{:?}",
@@ -2067,7 +2067,7 @@ mod softmax_first {
                 }
                 let output_name = cuda
                     .graph()
-                    .value(cuda.graph().outputs[0])
+                    .value(cuda.graph().outputs()[0])
                     .name
                     .clone()
                     .expect("softmax-first MoE fixture output must be named");

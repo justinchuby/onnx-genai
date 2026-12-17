@@ -2785,6 +2785,7 @@ dependencies = [
  "nxrt-ep-cuda",
  "nxrt-ep-plugin",
  "nxrt-ir",
+ "nxrt-memory-api",
  "nxrt-ort-sys",
  "nxrt-ort-testkit",
  "onnx-std",
@@ -3383,6 +3384,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "smallvec",
+ "tempfile",
  "thiserror 2.0.21",
 ]
 

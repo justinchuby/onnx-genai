@@ -1490,6 +1490,14 @@ pub trait Kernel: Send + KernelType {
         None
     }
 
+    /// Positional input that may share this output's entire dense device
+    /// allocation. The compiled kernel must support exact aliasing at every
+    /// admitted geometry; the executor must prove exclusive ownership, equal
+    /// tensor geometry, and that this is the old input's last use.
+    fn exact_device_output_alias(&self, _output: usize) -> Option<usize> {
+        None
+    }
+
     /// Optional scoped routed execution for resident tensor-view delivery.
     /// Discovery returns only a compiled capability; it must not route inputs,
     /// allocate storage or obtain memory grants. Other delivery seams remain
@@ -1536,6 +1544,7 @@ pub trait Kernel: Send + KernelType {
     /// eviction; kernels without per-node state must not call it. All mutable
     /// semantic state must use this participant, not an opaque private cache.
     /// Derived immutable-weight preparations and disposable scratch are excluded.
+    /// Returning the supplied owner unchanged must preserve semantic state.
     fn bind_node_run_state(
         &mut self,
         _bind: &mut dyn FnMut(Arc<dyn NodeRunState>) -> Arc<dyn NodeRunState>,

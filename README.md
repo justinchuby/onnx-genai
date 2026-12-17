@@ -56,9 +56,11 @@ cargo build --release --locked -p nxrt-cli --bin nxrt
 ./target/release/nxrt version
 ```
 
-The default CLI build enables native CPU execution. Native CUDA requires the
-`native-cuda` build feature and its build prerequisites; installing an ORT CUDA
-extra does not enable nxrt's CUDA kernels. See [build features](docs/build-features.md).
+The default CLI build enables native CPU execution. For Native CUDA, build the
+host with `--features native-cuda` and install a matching `nxrt-ep-cuda-plugin`
+shared library built with `--features cuda`. Place it beside the executable, or
+set `ONNX_GENAI_CUDA_EP_LIB` to its absolute path. Installing an ORT CUDA extra
+does not enable nxrt's CUDA kernels. See [build features](docs/build-features.md).
 
 ### Choose a model
 
@@ -130,7 +132,7 @@ quantization format, dynamic shape, or control-flow pattern.
 | Execution path | Purpose | Details |
 | --- | --- | --- |
 | Native CPU | Default local execution | Portable execution with architecture-specific fast paths where supported. |
-| Native CUDA | nxrt GPU execution | Build with `--features native-cuda`; requires compatible NVIDIA hardware and runtime support. |
+| Native CUDA | nxrt GPU execution | Loads the CUDA plugin at runtime. Explicit CUDA requests require a complete Device plan; they do not fall back to CPU. |
 | Plugin EPs | External execution providers | Availability depends on the plugin's ABI, capabilities, and platform. |
 | ONNX Runtime | Reference execution and comparison | Select `--backend ort` and install the appropriate optional reference runtime. |
 

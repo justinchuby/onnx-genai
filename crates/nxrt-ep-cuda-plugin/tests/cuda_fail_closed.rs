@@ -109,12 +109,9 @@ fn cuda_plugin_diagnostic_message_is_actionable() {
         // Built WITH cuda but no GPU: the message must point at the missing
         // GPU/driver and mention the CUDA EP construction failure.
         assert!(
-            diagnostic.contains("CUDA EP construction failed"),
-            "cuda-feature diagnostic must report the construction failure; got: {diagnostic}"
-        );
-        assert!(
-            diagnostic.contains("no GPU or driver unavailable"),
-            "cuda-feature diagnostic must explain the actionable cause; got: {diagnostic}"
+            diagnostic.contains("CUDA EP construction (ordinal ")
+                && diagnostic.contains("failed (no GPU or driver unavailable)"),
+            "cuda-feature diagnostic must report the device and the actionable cause; got: {diagnostic}"
         );
     }
 
@@ -154,6 +151,34 @@ fn cuda_plugin_exports_create_and_release_symbols() {
     // ReleaseEpFactory with null is a no-op (safe).
     let _status = unsafe { nxrt_ep_cuda_plugin::ReleaseEpFactory(ptr::null_mut()) };
     eprintln!("✓ cuda_plugin_exports_create_and_release_symbols: both ABI symbols present");
+}
+
+#[test]
+#[cfg(feature = "cuda")]
+fn cuda_plugin_negotiates_the_semantic_state_abi_without_a_gpu() {
+    let mut api = ptr::null();
+    let mut error = [0; 64];
+    let status = unsafe {
+        nxrt_ep_cuda_plugin::nxrt_get_semantic_state_api(
+            1,
+            &mut api,
+            error.as_mut_ptr(),
+            error.len(),
+        )
+    };
+    assert_eq!(status, 0);
+    assert!(!api.is_null());
+
+    let status = unsafe {
+        nxrt_ep_cuda_plugin::nxrt_get_semantic_state_api(
+            2,
+            &mut api,
+            error.as_mut_ptr(),
+            error.len(),
+        )
+    };
+    assert_ne!(status, 0);
+    assert!(api.is_null());
 }
 
 // ─── B1 regression: EP outliving the MutexGuard ──────────────────────────────
