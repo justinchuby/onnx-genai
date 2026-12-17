@@ -16,6 +16,31 @@ use std::arch::x86::*;
 #[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::*;
 
+const MXFP4_QK: usize = 32;
+const MXFP4_BLOCK_BYTES: usize = 17;
+
+#[inline]
+#[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn finalize_mxfp4_tile<const ROWS: usize>(
+    bank: &Bank<'_>,
+    first: usize,
+    row: usize,
+    fallback_mask: u32,
+    sums: [f32; ROWS],
+    input: &[f32],
+    output: &mut [f32],
+    scratch: &mut [f32; 256],
+) {
+    for (r, &sum) in sums.iter().enumerate() {
+        output[row + r] = if (fallback_mask & (1 << r)) == 0 && sum.is_finite() {
+            sum
+        } else {
+            bank.dot(first + row + r, input, scratch)
+        };
+    }
+}
+
 #[cfg(target_arch = "x86_64")]
 #[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx2,fma")]
@@ -31,9 +56,8 @@ unsafe fn project_mxfp4_avx512_tile<const ROWS: usize>(
     mask_lo: __m128i,
     input: &[f32],
     output: &mut [f32],
+    scratch: &mut [f32; 256],
 ) {
-    const QK: usize = 32;
-    const BB: usize = 17;
     let data_ptr = bank.data.as_ptr();
     let x_ptr = input.as_ptr();
     let mut acc = [_mm512_setzero_ps(); ROWS];
@@ -41,9 +65,9 @@ unsafe fn project_mxfp4_avx512_tile<const ROWS: usize>(
     let row_ptrs: [*const u8; ROWS] =
         std::array::from_fn(|r| unsafe { data_ptr.add((first + row + r) * row_stride) });
     for b in 0..blocks {
-        let x_lo = unsafe { _mm512_loadu_ps(x_ptr.add(b * QK)) };
-        let x_hi = unsafe { _mm512_loadu_ps(x_ptr.add(b * QK + 16)) };
-        let boff = b * BB;
+        let x_lo = unsafe { _mm512_loadu_ps(x_ptr.add(b * MXFP4_QK)) };
+        let x_hi = unsafe { _mm512_loadu_ps(x_ptr.add(b * MXFP4_QK + 16)) };
+        let boff = b * MXFP4_BLOCK_BYTES;
         for r in 0..ROWS {
             if (fallback_mask & (1 << r)) != 0 {
                 continue;
@@ -64,18 +88,25 @@ unsafe fn project_mxfp4_avx512_tile<const ROWS: usize>(
             acc[r] = _mm512_fmadd_ps(scale, dot, acc[r]);
         }
     }
-    let mut scratch = [0.0f32; 256];
-    for r in 0..ROWS {
-        if (fallback_mask & (1 << r)) != 0 {
-            output[row + r] = bank.dot(first + row + r, input, &mut scratch);
+    let sums: [f32; ROWS] = std::array::from_fn(|r| {
+        if (fallback_mask & (1 << r)) == 0 {
+            _mm512_reduce_add_ps(acc[r])
         } else {
-            let sum = _mm512_reduce_add_ps(acc[r]);
-            output[row + r] = if sum.is_finite() {
-                sum
-            } else {
-                bank.dot(first + row + r, input, &mut scratch)
-            };
+            0.0
         }
+    });
+    // SAFETY: avx512f/avx2/fma are enabled on this caller.
+    unsafe {
+        finalize_mxfp4_tile(
+            bank,
+            first,
+            row,
+            fallback_mask,
+            sums,
+            input,
+            output,
+            scratch,
+        );
     }
 }
 
@@ -88,12 +119,11 @@ unsafe fn project_mxfp4_avx512(
     input: &[f32],
     output: &mut [f32],
 ) {
-    const QK: usize = 32;
-    const BB: usize = 17;
-    let blocks = bank.depth / QK;
-    let row_stride = blocks * BB;
+    let blocks = bank.depth / MXFP4_QK;
+    let row_stride = blocks * MXFP4_BLOCK_BYTES;
     let lut = unsafe { _mm_loadu_si128(E2M1_DOUBLED.as_ptr().cast()) };
     let mask_lo = _mm_set1_epi8(0x0f);
+    let mut scratch = [0.0f32; 256];
 
     let mut row = 0usize;
     while row + 8 <= output.len() {
@@ -109,6 +139,7 @@ unsafe fn project_mxfp4_avx512(
                 mask_lo,
                 input,
                 output,
+                &mut scratch,
             );
         }
         row += 8;
@@ -127,12 +158,12 @@ unsafe fn project_mxfp4_avx512(
                 mask_lo,
                 input,
                 output,
+                &mut scratch,
             );
         }
         row += 4;
     }
 
-    let mut scratch = [0.0f32; 256];
     for (offset, dst) in output[row..].iter_mut().enumerate() {
         *dst = bank.dot(first + row + offset, input, &mut scratch);
     }
@@ -146,10 +177,8 @@ unsafe fn project_mxfp4_avx2(
     input: &[f32],
     output: &mut [f32],
 ) {
-    const QK: usize = 32;
-    const BB: usize = 17;
-    let blocks = bank.depth / QK;
-    let row_stride = blocks * BB;
+    let blocks = bank.depth / MXFP4_QK;
+    let row_stride = blocks * MXFP4_BLOCK_BYTES;
     let lut = unsafe { _mm_loadu_si128(E2M1_DOUBLED.as_ptr().cast()) };
     let mask_lo = _mm_set1_epi8(0x0f);
     let data_ptr = bank.data.as_ptr();
@@ -175,11 +204,11 @@ unsafe fn project_mxfp4_avx2(
         let row_ptrs: [*const u8; 4] =
             std::array::from_fn(|r| unsafe { data_ptr.add((first + row + r) * row_stride) });
         for b in 0..blocks {
-            let x0 = unsafe { _mm256_loadu_ps(x_ptr.add(b * QK)) };
-            let x1 = unsafe { _mm256_loadu_ps(x_ptr.add(b * QK + 8)) };
-            let x2 = unsafe { _mm256_loadu_ps(x_ptr.add(b * QK + 16)) };
-            let x3 = unsafe { _mm256_loadu_ps(x_ptr.add(b * QK + 24)) };
-            let boff = b * BB;
+            let x0 = unsafe { _mm256_loadu_ps(x_ptr.add(b * MXFP4_QK)) };
+            let x1 = unsafe { _mm256_loadu_ps(x_ptr.add(b * MXFP4_QK + 8)) };
+            let x2 = unsafe { _mm256_loadu_ps(x_ptr.add(b * MXFP4_QK + 16)) };
+            let x3 = unsafe { _mm256_loadu_ps(x_ptr.add(b * MXFP4_QK + 24)) };
+            let boff = b * MXFP4_BLOCK_BYTES;
             for r in 0..4 {
                 if (fallback_mask & (1 << r)) != 0 {
                     continue;
@@ -203,17 +232,25 @@ unsafe fn project_mxfp4_avx2(
                 acc[r] = _mm256_fmadd_ps(scale, _mm256_add_ps(d0, d1), acc[r]);
             }
         }
-        for r in 0..4 {
-            if (fallback_mask & (1 << r)) != 0 {
-                output[row + r] = bank.dot(first + row + r, input, &mut scratch);
+        let sums: [f32; 4] = std::array::from_fn(|r| {
+            if (fallback_mask & (1 << r)) == 0 {
+                unsafe { hsum256_ps(acc[r]) }
             } else {
-                let sum = unsafe { hsum256_ps(acc[r]) };
-                output[row + r] = if sum.is_finite() {
-                    sum
-                } else {
-                    bank.dot(first + row + r, input, &mut scratch)
-                };
+                0.0
             }
+        });
+        // SAFETY: avx2 is enabled on this caller.
+        unsafe {
+            finalize_mxfp4_tile(
+                bank,
+                first,
+                row,
+                fallback_mask,
+                sums,
+                input,
+                output,
+                &mut scratch,
+            );
         }
         row += 4;
     }

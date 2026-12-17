@@ -1144,6 +1144,7 @@ mod q6_k_rows8;
 mod q8_0_avx2;
 mod q8_0_rows8;
 mod q8_k;
+mod rows8_common;
 
 #[cfg(test)]
 mod tests;
