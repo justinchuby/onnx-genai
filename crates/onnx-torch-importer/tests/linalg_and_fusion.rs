@@ -3294,3 +3294,396 @@ fn mixed_real_and_complex_linalg_prunes_conflicting_function_proto_and_roundtrip
     #[cfg(not(feature = "session"))]
     let _ = onnx_bytes;
 }
+
+/// Regression tests for complex linalg edge cases:
+/// 1. Mixed real/complex `solve` (lifted real shape preserved for vector vs matrix RHS).
+/// 2. `complex128 diag(2e-60, 1e-61)` native Float64 reductions (spectral norm, cond, matrix_rank).
+/// 3. Exact complex `slogdet` pivot product on `-I_1024` (im == 0), `[[inf+0j]]` (NaN+NaN*j), `[0, 0]`.
+/// 4. Scaled Frobenius norm & Frobenius `cond` on `complex64 [[1e20+1e20j]]` without overflow.
+/// 5. Empty `[2, 0]` complex `linalg_lu` returns 2x2 complex identity `P`.
+/// 6. Empty `[0, 0]` / `[2, 0, 0]` complex `linalg_cond` returns real zeros of batch shape.
+/// 7. Negative `rcond=-1` in SVD `linalg_lstsq` normalizes to machine precision.
+/// 8. Empty-batch `A[0, 3, 2], B[0, 3, 1]` `linalg_lstsq(driver="gelsd")` returns residuals `[0, 1]`.
+/// 9. Dead complex `linalg_inv` eliminated by DCE preserves the real `linalg_inv` `FunctionProto`.
+#[test]
+fn complex_linalg_precision_empty_scaled_fro_slogdet_and_dce_reconciliation() {
+    // Item 9: dead complex linalg_inv eliminated by DCE must NOT strip real linalg_inv FunctionProto!
+    let dce_nodes = json!([
+        {
+            "target": "torch.ops.aten.linalg_inv.default",
+            "inputs": [{"name": "self", "arg": {"as_tensor": {"name": "a_cplx"}}, "kind": 1}],
+            "outputs": [{"as_tensor": {"name": "dead_inv_cplx"}}],
+            "metadata": {}
+        },
+        {
+            "target": "torch.ops.aten.linalg_inv.default",
+            "inputs": [{"name": "self", "arg": {"as_tensor": {"name": "a_real"}}, "kind": 1}],
+            "outputs": [{"as_tensor": {"name": "live_inv_real"}}],
+            "metadata": {}
+        }
+    ]);
+    let dce_bytes = build_stateless_pt2(
+        &[("a_cplx", 10, &[2, 2]), ("a_real", 7, &[2, 2])],
+        &["live_inv_real"],
+        dce_nodes,
+        vec![
+            ("dead_inv_cplx", 10, &[2, 2]),
+            ("live_inv_real", 7, &[2, 2]),
+        ],
+    );
+    let dce_prog = import_pt2_bytes(&dce_bytes, &ImportOptions::default()).unwrap();
+    assert!(
+        dce_prog
+            .graph
+            .model_functions
+            .contains_key(&ModelFunctionKey::new(TORCH_ATEN_DOMAIN, "linalg_inv", "")),
+        "post-DCE reconciliation must retain real linalg_inv FunctionProto when dead complex call is removed"
+    );
+
+    // Items 1, 3, 4, 5, 6, 7, 8 in one complex64 execution graph + Item 2 in a complex128 graph
+    let c64_nodes = json!([
+        // 1: mixed real A + complex vector B -> solve
+        {
+            "target": "torch.ops.aten.linalg_solve.default",
+            "inputs": [
+                {"name": "self", "arg": {"as_tensor": {"name": "a_real"}}, "kind": 1},
+                {"name": "B", "arg": {"as_tensor": {"name": "b_cvec"}}, "kind": 1},
+                {"name": "left", "arg": {"as_bool": true}, "kind": 1}
+            ],
+            "outputs": [{"as_tensor": {"name": "sol_mixed_vec"}}],
+            "metadata": {}
+        },
+        // 3a: slogdet(-I_1024) -> exact (1+0j, 0)
+        {
+            "target": "torch.ops.aten.linalg_slogdet.default",
+            "inputs": [{"name": "self", "arg": {"as_tensor": {"name": "neg_eye_1024"}}, "kind": 1}],
+            "outputs": [{"as_tensor": {"name": "sd1024_sign"}}, {"as_tensor": {"name": "sd1024_log"}}],
+            "metadata": {}
+        },
+        // 3b: slogdet([[inf+0j]]) -> (nan+nanj, +inf)
+        {
+            "target": "torch.ops.aten.linalg_slogdet.default",
+            "inputs": [{"name": "self", "arg": {"as_tensor": {"name": "inf_mat"}}, "kind": 1}],
+            "outputs": [{"as_tensor": {"name": "sd_inf_sign"}}, {"as_tensor": {"name": "sd_inf_log"}}],
+            "metadata": {}
+        },
+        // 3c: slogdet([0, 0]) -> (1+0j, 0)
+        {
+            "target": "torch.ops.aten.linalg_slogdet.default",
+            "inputs": [{"name": "self", "arg": {"as_tensor": {"name": "empty_sq"}}, "kind": 1}],
+            "outputs": [{"as_tensor": {"name": "sd_e_sign"}}, {"as_tensor": {"name": "sd_e_log"}}],
+            "metadata": {}
+        },
+        // 4: scaled Frobenius norm & cond on [[1e20+1e20j]]
+        {
+            "target": "torch.ops.aten.linalg_matrix_norm.str_ord",
+            "inputs": [
+                {"name": "self", "arg": {"as_tensor": {"name": "huge_1x1"}}, "kind": 1},
+                {"name": "ord", "arg": {"as_string": "fro"}, "kind": 1}
+            ],
+            "outputs": [{"as_tensor": {"name": "huge_fro"}}],
+            "metadata": {}
+        },
+        {
+            "target": "torch.ops.aten.linalg_cond.p_str",
+            "inputs": [
+                {"name": "self", "arg": {"as_tensor": {"name": "huge_1x1"}}, "kind": 1},
+                {"name": "p", "arg": {"as_string": "fro"}, "kind": 1}
+            ],
+            "outputs": [{"as_tensor": {"name": "huge_cond_fro"}}],
+            "metadata": {}
+        },
+        // 5: empty [2, 0] complex linalg_lu -> P is 2x2 complex identity
+        {
+            "target": "torch.ops.aten.linalg_lu.default",
+            "inputs": [
+                {"name": "A", "arg": {"as_tensor": {"name": "empty_2x0"}}, "kind": 1},
+                {"name": "pivot", "arg": {"as_bool": true}, "kind": 1}
+            ],
+            "outputs": [
+                {"as_tensor": {"name": "lu_e_p"}},
+                {"as_tensor": {"name": "lu_e_l"}},
+                {"as_tensor": {"name": "lu_e_u"}}
+            ],
+            "metadata": {}
+        },
+        // 6: empty [2, 0, 0] complex linalg_cond for p=2, p="fro", p=1
+        {
+            "target": "torch.ops.aten.linalg_cond.default",
+            "inputs": [{"name": "self", "arg": {"as_tensor": {"name": "empty_b2"}}, "kind": 1}],
+            "outputs": [{"as_tensor": {"name": "cond_e2"}}],
+            "metadata": {}
+        },
+        {
+            "target": "torch.ops.aten.linalg_cond.p_str",
+            "inputs": [
+                {"name": "self", "arg": {"as_tensor": {"name": "empty_b2"}}, "kind": 1},
+                {"name": "p", "arg": {"as_string": "fro"}, "kind": 1}
+            ],
+            "outputs": [{"as_tensor": {"name": "cond_efro"}}],
+            "metadata": {}
+        },
+        {
+            "target": "torch.ops.aten.linalg_cond.default",
+            "inputs": [
+                {"name": "self", "arg": {"as_tensor": {"name": "empty_b2"}}, "kind": 1},
+                {"name": "p", "arg": {"as_float": 1.0}, "kind": 1}
+            ],
+            "outputs": [{"as_tensor": {"name": "cond_e1"}}],
+            "metadata": {}
+        },
+        // 7: negative rcond=-1.0 in SVD lstsq(driver="gelsd") on rank-1 matrix
+        {
+            "target": "torch.ops.aten.linalg_lstsq.default",
+            "inputs": [
+                {"name": "self", "arg": {"as_tensor": {"name": "ls_def_a"}}, "kind": 1},
+                {"name": "b", "arg": {"as_tensor": {"name": "ls_def_b"}}, "kind": 1},
+                {"name": "rcond", "arg": {"as_float": -1.0}, "kind": 1},
+                {"name": "driver", "arg": {"as_string": "gelsd"}, "kind": 1}
+            ],
+            "outputs": [
+                {"as_tensor": {"name": "ls_neg_sol"}},
+                {"as_tensor": {"name": "ls_neg_res"}},
+                {"as_tensor": {"name": "ls_neg_rk"}},
+                {"as_tensor": {"name": "ls_neg_sv"}}
+            ],
+            "metadata": {}
+        },
+        // 8: empty-batch [0, 3, 2] lstsq(driver="gelsd") returns residuals shape [0, 1]
+        {
+            "target": "torch.ops.aten.linalg_lstsq.default",
+            "inputs": [
+                {"name": "self", "arg": {"as_tensor": {"name": "ls_eb_a"}}, "kind": 1},
+                {"name": "b", "arg": {"as_tensor": {"name": "ls_eb_b"}}, "kind": 1},
+                {"name": "driver", "arg": {"as_string": "gelsd"}, "kind": 1}
+            ],
+            "outputs": [
+                {"as_tensor": {"name": "ls_eb_sol"}},
+                {"as_tensor": {"name": "ls_eb_res"}},
+                {"as_tensor": {"name": "ls_eb_rk"}},
+                {"as_tensor": {"name": "ls_eb_sv"}}
+            ],
+            "metadata": {}
+        }
+    ]);
+    let c64_bytes = build_stateless_pt2(
+        &[
+            ("a_real", 7, &[2, 2]),
+            ("b_cvec", 10, &[2]),
+            ("neg_eye_1024", 10, &[1024, 1024]),
+            ("inf_mat", 10, &[1, 1]),
+            ("empty_sq", 10, &[0, 0]),
+            ("huge_1x1", 10, &[1, 1]),
+            ("empty_2x0", 10, &[2, 0]),
+            ("empty_b2", 10, &[2, 0, 0]),
+            ("ls_def_a", 10, &[3, 2]),
+            ("ls_def_b", 10, &[3, 1]),
+            ("ls_eb_a", 10, &[0, 3, 2]),
+            ("ls_eb_b", 10, &[0, 3, 1]),
+        ],
+        &[
+            "sol_mixed_vec",
+            "sd1024_sign",
+            "sd1024_log",
+            "sd_inf_sign",
+            "sd_inf_log",
+            "sd_e_sign",
+            "sd_e_log",
+            "huge_fro",
+            "huge_cond_fro",
+            "lu_e_p",
+            "cond_e2",
+            "cond_efro",
+            "cond_e1",
+            "ls_neg_sol",
+            "ls_neg_rk",
+            "ls_eb_res",
+        ],
+        c64_nodes,
+        vec![
+            ("sol_mixed_vec", 10, &[2]),
+            ("sd1024_sign", 10, &[]),
+            ("sd1024_log", 7, &[]),
+            ("sd_inf_sign", 10, &[]),
+            ("sd_inf_log", 7, &[]),
+            ("sd_e_sign", 10, &[]),
+            ("sd_e_log", 7, &[]),
+            ("huge_fro", 7, &[]),
+            ("huge_cond_fro", 7, &[]),
+            ("lu_e_p", 10, &[2, 2]),
+            ("lu_e_l", 10, &[2, 0]),
+            ("lu_e_u", 10, &[0, 0]),
+            ("cond_e2", 7, &[2]),
+            ("cond_efro", 7, &[2]),
+            ("cond_e1", 7, &[2]),
+            ("ls_neg_sol", 10, &[2, 1]),
+            ("ls_neg_res", 7, &[0]),
+            ("ls_neg_rk", 5, &[]),
+            ("ls_neg_sv", 7, &[2]),
+            ("ls_eb_sol", 10, &[0, 2, 1]),
+            ("ls_eb_res", 7, &[0, 1]),
+            ("ls_eb_rk", 5, &[0]),
+            ("ls_eb_sv", 7, &[0, 2]),
+        ],
+    );
+    let c64_prog = import_pt2_bytes(&c64_bytes, &ImportOptions::default()).unwrap();
+    assert_eq!(c64_prog.graph.outputs().len(), 16);
+
+    // Item 2: complex128 diag(2e-60, 1e-61) spectral norm, cond, matrix_rank(rtol=0.25)
+    let c128_nodes = json!([
+        {
+            "target": "torch.ops.aten.linalg_matrix_norm.default",
+            "inputs": [
+                {"name": "self", "arg": {"as_tensor": {"name": "tiny"}}, "kind": 1},
+                {"name": "ord", "arg": {"as_float": 2.0}, "kind": 1}
+            ],
+            "outputs": [{"as_tensor": {"name": "tiny_n2"}}],
+            "metadata": {}
+        },
+        {
+            "target": "torch.ops.aten.linalg_cond.default",
+            "inputs": [{"name": "self", "arg": {"as_tensor": {"name": "tiny"}}, "kind": 1}],
+            "outputs": [{"as_tensor": {"name": "tiny_cond"}}],
+            "metadata": {}
+        },
+        {
+            "target": "torch.ops.aten.linalg_matrix_rank.atol_rtol_float",
+            "inputs": [
+                {"name": "self", "arg": {"as_tensor": {"name": "tiny"}}, "kind": 1},
+                {"name": "rtol", "arg": {"as_float": 0.25}, "kind": 2}
+            ],
+            "outputs": [{"as_tensor": {"name": "tiny_rk"}}],
+            "metadata": {}
+        }
+    ]);
+    let c128_bytes = build_stateless_pt2(
+        &[("tiny", 11, &[2, 2])],
+        &["tiny_n2", "tiny_cond", "tiny_rk"],
+        c128_nodes,
+        vec![
+            ("tiny_n2", 8, &[]),
+            ("tiny_cond", 8, &[]),
+            ("tiny_rk", 5, &[]),
+        ],
+    );
+    let c128_prog = import_pt2_bytes(&c128_bytes, &ImportOptions::default()).unwrap();
+    assert_eq!(c128_prog.graph.outputs().len(), 3);
+
+    #[cfg(feature = "session")]
+    {
+        let read_i64 = |t: &Tensor| -> Vec<i64> {
+            t.as_bytes()
+                .chunks_exact(8)
+                .map(|c| i64::from_le_bytes(c.try_into().unwrap()))
+                .collect()
+        };
+        let read_f64 = |t: &Tensor| -> Vec<f64> {
+            t.as_bytes()
+                .chunks_exact(8)
+                .map(|c| f64::from_le_bytes(c.try_into().unwrap()))
+                .collect()
+        };
+        let mk_f64 = |shape: &[usize], vals: &[f64]| -> Tensor {
+            let mut raw = Vec::with_capacity(vals.len() * 8);
+            for &v in vals {
+                raw.extend_from_slice(&v.to_le_bytes());
+            }
+            Tensor::from_raw(onnx_runtime_ir::DataType::Float64, shape.to_vec(), &raw).unwrap()
+        };
+
+        // Run complex64 edge-case suite
+        let a_real = Tensor::from_f32(&[2, 2], &[2.0, 0.0, 0.0, 4.0]).unwrap();
+        let b_cvec = Tensor::from_f32(&[2, 2], &[2.0, 4.0, 8.0, -4.0]).unwrap();
+        let mut neg_eye = vec![0.0f32; 1024 * 1024 * 2];
+        for i in 0..1024 {
+            neg_eye[(i * 1024 + i) * 2] = -1.0;
+        }
+        let neg_eye_1024 = Tensor::from_f32(&[1024, 1024, 2], &neg_eye).unwrap();
+        let inf_mat = Tensor::from_f32(&[1, 1, 2], &[f32::INFINITY, 0.0]).unwrap();
+        let empty_sq = Tensor::from_f32(&[0, 0, 2], &[]).unwrap();
+        let huge_1x1 = Tensor::from_f32(&[1, 1, 2], &[1e20, 1e20]).unwrap();
+        let empty_2x0 = Tensor::from_f32(&[2, 0, 2], &[]).unwrap();
+        let empty_b2 = Tensor::from_f32(&[2, 0, 0, 2], &[]).unwrap();
+        let ls_def_a = Tensor::from_f32(
+            &[3, 2, 2],
+            &[1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        )
+        .unwrap();
+        let ls_def_b = Tensor::from_f32(&[3, 1, 2], &[1.0, 0.0, 0.0, 0.0, 0.0, 0.0]).unwrap();
+        let ls_eb_a = Tensor::from_f32(&[0, 3, 2, 2], &[]).unwrap();
+        let ls_eb_b = Tensor::from_f32(&[0, 3, 1, 2], &[]).unwrap();
+
+        let outs = run_cpu(
+            &c64_bytes,
+            &ImportOptions::default(),
+            &[
+                ("a_real", &a_real),
+                ("b_cvec", &b_cvec),
+                ("neg_eye_1024", &neg_eye_1024),
+                ("inf_mat", &inf_mat),
+                ("empty_sq", &empty_sq),
+                ("huge_1x1", &huge_1x1),
+                ("empty_2x0", &empty_2x0),
+                ("empty_b2", &empty_b2),
+                ("ls_def_a", &ls_def_a),
+                ("ls_def_b", &ls_def_b),
+                ("ls_eb_a", &ls_eb_a),
+                ("ls_eb_b", &ls_eb_b),
+            ],
+        );
+
+        // 1: mixed real diag(2, 4) solve [2+4j, 8-4j] == [1+2j, 2-1j]
+        assert_eq!(outs[0].shape.as_slice(), &[2, 2]);
+        assert_close(&outs[0].to_vec_f32(), &[1.0, 2.0, 2.0, -1.0], 1e-5);
+        // 3a: slogdet(-I_1024) == (1.0 + 0.0j, 0.0) with exact 0.0 imaginary part!
+        let s1024 = outs[1].to_vec_f32();
+        assert_eq!(s1024[0], 1.0);
+        assert_eq!(
+            s1024[1], 0.0,
+            "imag part of slogdet(-I_1024) must be exact 0.0"
+        );
+        assert_close(&outs[2].to_vec_f32(), &[0.0], 1e-6);
+        // 3b: slogdet([[inf+0j]]) == (nan+nanj, +inf)
+        let sinf = outs[3].to_vec_f32();
+        assert!(sinf[0].is_nan() && sinf[1].is_nan());
+        assert!(outs[4].to_vec_f32()[0].is_infinite() && outs[4].to_vec_f32()[0] > 0.0);
+        // 3c: slogdet([0, 0]) == (1+0j, 0.0)
+        assert_close(&outs[5].to_vec_f32(), &[1.0, 0.0], 1e-6);
+        assert_close(&outs[6].to_vec_f32(), &[0.0], 1e-6);
+        // 4: scaled Frobenius norm & cond on [[1e20+1e20j]]
+        let expected_fro = 1e20_f32 * std::f32::consts::SQRT_2;
+        assert!((outs[7].to_vec_f32()[0] - expected_fro).abs() / expected_fro < 1e-5);
+        assert_close(&outs[8].to_vec_f32(), &[1.0], 1e-5);
+        // 5: linalg_lu([2, 0]) -> P is 2x2 complex identity
+        assert_eq!(outs[9].shape.as_slice(), &[2, 2, 2]);
+        assert_close(
+            &outs[9].to_vec_f32(),
+            &[1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+            1e-6,
+        );
+        // 6: empty [2, 0, 0] cond returns [0.0, 0.0] across p=2, "fro", 1
+        assert_close(&outs[10].to_vec_f32(), &[0.0, 0.0], 1e-6);
+        assert_close(&outs[11].to_vec_f32(), &[0.0, 0.0], 1e-6);
+        assert_close(&outs[12].to_vec_f32(), &[0.0, 0.0], 1e-6);
+        // 7: negative rcond=-1.0 in gelsd returns rank 1 and finite solution [0.5-0.5j, 0+0j]
+        assert_close(&outs[13].to_vec_f32(), &[0.5, -0.5, 0.0, 0.0], 1e-5);
+        assert_eq!(read_i64(&outs[14]), vec![1]);
+        // 8: empty-batch [0, 3, 2] lstsq(driver="gelsd") returns residuals of shape [0, 1]
+        assert_eq!(outs[15].shape.as_slice(), &[0, 1]);
+
+        // Run complex128 sub-f32-range suite
+        let tiny = mk_f64(&[2, 2, 2], &[2e-60, 0.0, 0.0, 0.0, 0.0, 0.0, 1e-61, 0.0]);
+        let outs128 = run_cpu(&c128_bytes, &ImportOptions::default(), &[("tiny", &tiny)]);
+        let n2 = read_f64(&outs128[0])[0];
+        let cond2 = read_f64(&outs128[1])[0];
+        assert!(
+            (n2 - 2e-60).abs() <= 1e-72,
+            "complex128 spectral norm must preserve 2e-60, got {n2}"
+        );
+        assert!(
+            (cond2 - 20.0).abs() < 1e-10,
+            "complex128 cond must be 20.0, got {cond2}"
+        );
+        assert_eq!(read_i64(&outs128[2]), vec![1]);
+    }
+}

@@ -160,14 +160,21 @@ pub(crate) fn pack_parts(builder: &mut IrBuilder<'_>, re: ValueId, im: ValueId) 
     out
 }
 
-/// Promote a real tensor `r` into packed complex `[r, 0]` with float component dtype `comp_dt`.
+/// Promote a real tensor `r` into packed complex `[r, 0]` with float component dtype `comp_dt`,
+/// preserving known shape metadata (`original_shape + [2]`) so downstream shape-dependent ops
+/// (such as `linalg_solve` vector-vs-matrix RHS detection) observe exact shapes immediately.
 pub(crate) fn lift_real(
     builder: &mut IrBuilder<'_>,
     r: ValueId,
     comp_dt: DataType,
 ) -> Result<ValueId> {
+    let lifted_shape = builder.known_shape(r).map(|sh| {
+        let mut s = sh.to_vec();
+        s.push(onnx_runtime_ir::Dim::Static(2));
+        s
+    });
     let r_c = builder.cast(r, comp_dt);
-    let zeros = if let Some(sh) = builder.known_shape(r_c)
+    let zeros = if let Some(sh) = builder.known_shape(r)
         && let Some(dims) = sh
             .iter()
             .map(|d| d.as_static().map(|v| v as i64))
@@ -179,7 +186,11 @@ pub(crate) fn lift_real(
         let sh_t = builder.shape(r_c, None, None);
         builder.constant_of_shape(sh_t, 0.0, comp_dt)?
     };
-    Ok(pack_parts(builder, r_c, zeros))
+    let out = pack_parts(builder, r_c, zeros);
+    if let Some(sh) = lifted_shape {
+        builder.set_value_meta(out, comp_dt, sh);
+    }
+    Ok(out)
 }
 
 /// Inspect exported FX output `TensorMeta` (slot 0) for a complex storage component dtype

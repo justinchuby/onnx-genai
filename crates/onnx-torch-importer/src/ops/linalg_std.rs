@@ -428,12 +428,14 @@ fn lower_matrix_norm(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
     let d1 = ctx.normalize_axis(dim[1], rank)?;
     if let Ok(Some(ord_str)) = ctx.opt_str_arg("ord", 1) {
         if ord_str == "fro" {
-            let mag = if is_complex {
-                crate::ops::complex::emit_complex_abs(ctx.builder, x)?
-            } else {
-                x
-            };
-            return emit_vector_norm(ctx, mag, 2.0, Some(&[d0, d1]), keepdim);
+            let norm = crate::ops::linalg::emit_scaled_frobenius_norm(
+                ctx,
+                x,
+                is_complex,
+                &[d0, d1],
+                keepdim,
+            )?;
+            return Ok(vec![norm]);
         }
         if ord_str == "nuc" {
             return crate::ops::linalg::lower_svd_matrix_norm(

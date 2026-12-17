@@ -123,30 +123,51 @@ fn graph_has_complex_linalg_op(graph: &Graph, op_type: &str) -> bool {
         .any(|sub| graph_has_complex_linalg_op(sub, op_type))
 }
 
-fn collect_complex_linalg_ops(graph: &Graph, out: &mut HashSet<String>) {
+fn collect_linalg_ops(
+    graph: &Graph,
+    real_ops: &mut HashSet<String>,
+    complex_ops: &mut HashSet<String>,
+) {
     for node in graph.nodes().values() {
-        if node.domain() == TORCH_ATEN_DOMAIN
-            && node.attr("complex").and_then(Attribute::as_int) == Some(1)
-        {
-            out.insert(node.op_type.clone());
+        if node.domain() == TORCH_ATEN_DOMAIN {
+            if node.attr("complex").and_then(Attribute::as_int) == Some(1) {
+                complex_ops.insert(node.op_type.clone());
+            } else {
+                real_ops.insert(node.op_type.clone());
+            }
         }
     }
     for sub in graph.subgraphs().values() {
-        collect_complex_linalg_ops(sub, out);
+        collect_linalg_ops(sub, real_ops, complex_ops);
     }
 }
 
-/// Remove any real-only model-local `FunctionProto` in `graph.model_functions` for `pkg.torch.aten`
-/// operators that are also invoked with `complex=1` anywhere in `graph` or its subgraphs, so
-/// serialization and function inlining never mismatch a complex `[..., 2]` call against a
-/// real-only fallback body.
-pub(crate) fn prune_complex_conflicting_functions(graph: &mut Graph) {
+/// Reconcile `pkg.torch.aten` model-local `FunctionProto`s against the surviving nodes of `graph`
+/// (recursively across subgraphs):
+/// - Removes any real-only `FunctionProto` whose op is either dead (eliminated by DCE) or invoked
+///   with `complex=1` anywhere in the graph.
+/// - Attaches the real-only portable `FunctionProto` for every surviving op invoked exclusively
+///   with `complex=0` (recovering the fallback if a dead `complex=1` call was removed by DCE).
+pub(crate) fn reconcile_linalg_functions(graph: &mut Graph) {
+    let mut real_ops = HashSet::new();
     let mut complex_ops = HashSet::new();
-    collect_complex_linalg_ops(graph, &mut complex_ops);
-    for op_type in complex_ops {
-        graph
-            .model_functions
-            .remove(&ModelFunctionKey::new(TORCH_ATEN_DOMAIN, &op_type, ""));
+    collect_linalg_ops(graph, &mut real_ops, &mut complex_ops);
+    let to_remove: Vec<ModelFunctionKey> = graph
+        .model_functions
+        .keys()
+        .filter(|k| {
+            k.domain == TORCH_ATEN_DOMAIN
+                && (!real_ops.contains(&k.name) || complex_ops.contains(&k.name))
+        })
+        .cloned()
+        .collect();
+    for key in to_remove {
+        graph.model_functions.remove(&key);
+    }
+    for op_type in real_ops {
+        if !complex_ops.contains(&op_type) {
+            crate::ops::linalg_functions::ensure_attached(graph, &op_type);
+        }
     }
 }
 
@@ -409,6 +430,7 @@ fn ensure_linalg_pair(
     };
     let a_c = if a_is_cplx {
         let v = ctx.builder.cast(a_raw, dt);
+        copy_shape_from(ctx.builder, v, a_raw);
         ctx.builder.mark_complex(v);
         v
     } else {
@@ -416,12 +438,59 @@ fn ensure_linalg_pair(
     };
     let b_c = if b_is_cplx {
         let v = ctx.builder.cast(b_raw, dt);
+        copy_shape_from(ctx.builder, v, b_raw);
         ctx.builder.mark_complex(v);
         v
     } else {
         crate::ops::complex::lift_real(ctx.builder, b_raw, dt)?
     };
     Ok((a_c, b_c, dt, true))
+}
+
+/// Overflow-safe scaled Frobenius norm over `logical_axes` of real or packed complex tensor `x`:
+/// `max_mag * sqrt(sum((mag / safe_max)^2))`, returning `0.0` for all-zero / empty slices and
+/// propagating `+inf` / `NaN` cleanly without overflowing intermediate squares (e.g. `1e20+1e20j`).
+pub(crate) fn emit_scaled_frobenius_norm(
+    ctx: &mut LoweringCtx<'_, '_>,
+    x: ValueId,
+    is_complex: bool,
+    logical_axes: &[i64],
+    keepdim: bool,
+) -> Result<ValueId> {
+    let dt = ctx.builder.dtype(x);
+    let mag = if is_complex {
+        crate::ops::complex::emit_complex_abs(ctx.builder, x)?
+    } else {
+        ctx.builder.abs(x)
+    };
+    let ax_v = ctx.builder.const_i64_vec(logical_axes);
+    let max_mag = ctx
+        .builder
+        .reduce("ReduceMax", mag, Some(ax_v), true, false);
+    let zero = ctx.builder.const_scalar(0.0, dt)?;
+    let one = ctx.builder.const_scalar(1.0, dt)?;
+    // Since `mag >= 0`, `max_mag <= 0` iff all elements are 0 or the reduced slice is empty (`-inf`).
+    let is_zero_or_empty = ctx.builder.less_or_equal(max_mag, zero);
+    let is_inf = ctx
+        .builder
+        .emit1("IsInf", vec![Some(max_mag)], DataType::Bool, Vec::new());
+    let is_nan = ctx
+        .builder
+        .emit1("IsNaN", vec![Some(max_mag)], DataType::Bool, Vec::new());
+    let non_finite = ctx.builder.or(is_inf, is_nan);
+    let non_normal = ctx.builder.or(is_zero_or_empty, non_finite);
+    let safe_max = ctx.builder.where_op(non_normal, one, max_mag);
+    let scaled = ctx.builder.div(mag, safe_max);
+    let sq = ctx.builder.mul(scaled, scaled);
+    let sum_sq = ctx.builder.reduce("ReduceSum", sq, Some(ax_v), true, false);
+    let root = ctx.builder.sqrt(sum_sq);
+    let raw_norm = ctx.builder.mul(max_mag, root);
+    let non_zero_res = ctx.builder.where_op(non_finite, max_mag, raw_norm);
+    let mut out = ctx.builder.where_op(is_zero_or_empty, zero, non_zero_res);
+    if !keepdim {
+        out = ctx.builder.squeeze(out, Some(ax_v));
+    }
+    Ok(out)
 }
 
 /// Emit spectral/nuclear matrix norm (`ord = 2`, `ord = -2`, `ord = "nuc"`) via
@@ -898,14 +967,20 @@ fn build_perm_matrix_from_pivots(
     let m_s = ctx.builder.squeeze(m_1d, Some(ax0));
     let k_s = ctx.builder.squeeze(k_1d, Some(ax0));
 
-    // Flatten leading batch dims into `[B, K]` and `[B, M]` so the loop is uniform for any rank.
+    // Flatten leading batch dims into `[B, K]` and `[B, M]` explicitly with `allowzero=1`
+    // (no `-1`) so empty matrices like `[2, 0]` (`K == 0`) or `[0, 2, 2]` (`B == 0`) work cleanly.
     let piv_i64 = ctx.builder.cast(pivots, DataType::Int64);
     let one_s = ctx.builder.const_i64(1);
     let piv_0based = ctx.builder.sub(piv_i64, one_s);
-    let neg1 = ctx.builder.const_i64_vec(&[-1]);
-    let flat_piv_sh = ctx.builder.concat(&[neg1, k_1d], 0);
-    let piv_2d = ctx.builder.reshape(piv_0based, flat_piv_sh, false); // [B, K]
-    let b_1d = ctx.builder.shape(piv_2d, Some(0), Some(1));
+    let b_1d = if log_rank == 2 {
+        ctx.builder.const_i64_vec(&[1])
+    } else {
+        let batch_sh = ctx.builder.shape(a, Some(0), Some((log_rank - 2) as i64));
+        ctx.builder
+            .reduce("ReduceProd", batch_sh, Some(ax0), true, false)
+    };
+    let flat_piv_sh = ctx.builder.concat(&[b_1d, k_1d], 0);
+    let piv_2d = ctx.builder.reshape(piv_0based, flat_piv_sh, true); // [B, K]
     let zero_s = ctx.builder.const_i64(0);
     let base_idx = ctx.builder.range(zero_s, m_s, one_s); // [M]
     let bm_sh = ctx.builder.concat(&[b_1d, m_1d], 0);
@@ -996,7 +1071,7 @@ fn build_perm_matrix_from_pivots(
         let batch_sh = ctx.builder.shape(a, Some(0), Some((log_rank - 2) as i64));
         ctx.builder.concat(&[batch_sh, m_1d, m_1d], 0)
     };
-    Ok(ctx.builder.reshape(p_3d, out_sh, false))
+    Ok(ctx.builder.reshape(p_3d, out_sh, true))
 }
 
 fn lower_lu_solve(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
@@ -1395,29 +1470,118 @@ fn lower_slogdet(ctx: &mut LoweringCtx<'_, '_>, is_internal: bool) -> Result<Vec
             .builder
             .reduce("ReduceSum", log_abs_diag, Some(ax_last), false, false);
 
+        // Normalize each complex pivot `u_k = diag[k] / |diag[k]|`:
+        // - singular (`|diag[k]| == 0`) -> `0 + 0j`
+        // - infinite (`|diag[k]| == +inf`) -> `NaN + NaN*j`
         let zero = ctx.builder.const_scalar(0.0, dt)?;
+        let one = ctx.builder.const_scalar(1.0, dt)?;
+        let nan_v = ctx.builder.const_scalar(f64::NAN, dt)?;
         let is_zero = ctx.builder.equal(abs_diag, zero);
-        let zero_i64 = ctx.builder.const_i64(0);
-        let is_zero_i64 = ctx.builder.cast(is_zero, DataType::Int64);
-        let zero_cnt = ctx
+        let is_inf = ctx
             .builder
-            .reduce("ReduceSum", is_zero_i64, Some(ax_last), false, false);
-        let any_zero = ctx.builder.greater(zero_cnt, zero_i64);
+            .emit1("IsInf", vec![Some(abs_diag)], DataType::Bool, Vec::new());
+        let safe_abs = ctx.builder.where_op(is_zero, one, abs_diag);
+        let ur_raw = ctx.builder.div(diag_re, safe_abs);
+        let ui_raw = ctx.builder.div(diag_im, safe_abs);
+        let ur_nz = ctx.builder.where_op(is_inf, nan_v, ur_raw);
+        let ui_nz = ctx.builder.where_op(is_inf, nan_v, ui_raw);
+        let u_re = ctx.builder.where_op(is_zero, zero, ur_nz);
+        let u_im = ctx.builder.where_op(is_zero, zero, ui_nz);
 
-        let angles = crate::ops::complex::emit_atan2(ctx.builder, diag_im, diag_re)?;
-        let total_angle = ctx
-            .builder
-            .reduce("ReduceSum", angles, Some(ax_last), false, false);
-        let cos_a = ctx
-            .builder
-            .emit1("Cos", vec![Some(total_angle)], dt, Vec::new());
-        let sin_a = ctx
-            .builder
-            .emit1("Sin", vec![Some(total_angle)], dt, Vec::new());
-        let re_nz = ctx.builder.mul(cos_a, piv_sign);
-        let im_nz = ctx.builder.mul(sin_a, piv_sign);
-        let sign_re = ctx.builder.where_op(any_zero, zero, re_nz);
-        let sign_im = ctx.builder.where_op(any_zero, zero, im_nz);
+        // Multiply normalized complex pivots directly via `Loop(trips = N)` initialized to `1 + 0j`
+        // (exact on real/orthogonal pivots like `-I_1024`, returns `1 + 0j` on `[0, 0]`, `0 + 0j`
+        // on singular matrices, and `NaN + NaN*j` on infinite pivots).
+        let (prod_re0, prod_im0) = if log_rank == 2 {
+            (one, zero)
+        } else {
+            let batch_sh = ctx.builder.shape(a, Some(0), Some((log_rank - 2) as i64));
+            (
+                ctx.builder.constant_of_shape(batch_sh, 1.0, dt)?,
+                ctx.builder.constant_of_shape(batch_sh, 0.0, dt)?,
+            )
+        };
+
+        let mut body = Graph::new();
+        body.name = ctx.builder.fresh_name("slogdet_cplx_prod_body");
+        body.ir_version = Some(DEFAULT_IMPORT_IR_VERSION);
+        body.set_opset_import("", DEFAULT_IMPORT_OPSET_VERSION);
+
+        let visible = ctx.builder.visible_value_names();
+        let start_id = ctx.builder.next_id();
+        let end_id;
+        {
+            let mut sub = IrBuilder::new_child(&mut body, start_id, visible);
+            let iter_n = sub.fresh_name("iter");
+            let iter = sub
+                .graph
+                .create_named_value(iter_n, DataType::Int64, Vec::new());
+            sub.graph.add_input(iter);
+            let cond_n = sub.fresh_name("cond");
+            let cond_in = sub
+                .graph
+                .create_named_value(cond_n, DataType::Bool, Vec::new());
+            sub.graph.add_input(cond_in);
+            let pr_n = sub.fresh_name("prod_re");
+            let prod_re = sub.graph.create_named_value(pr_n, dt, Vec::new());
+            sub.graph.mark_value_shape_unknown(prod_re);
+            sub.graph.add_input(prod_re);
+            let pi_n = sub.fresh_name("prod_im");
+            let prod_im = sub.graph.create_named_value(pi_n, dt, Vec::new());
+            sub.graph.mark_value_shape_unknown(prod_im);
+            sub.graph.add_input(prod_im);
+
+            let cap_ur = sub.graph.create_named_value(
+                ctx.builder
+                    .graph
+                    .value(u_re)
+                    .name
+                    .as_deref()
+                    .unwrap()
+                    .to_string(),
+                dt,
+                Vec::new(),
+            );
+            sub.graph.mark_value_shape_unknown(cap_ur);
+            let cap_ui = sub.graph.create_named_value(
+                ctx.builder
+                    .graph
+                    .value(u_im)
+                    .name
+                    .as_deref()
+                    .unwrap()
+                    .to_string(),
+                dt,
+                Vec::new(),
+            );
+            sub.graph.mark_value_shape_unknown(cap_ui);
+
+            let ur = sub.gather(cap_ur, iter, -1);
+            let ui = sub.gather(cap_ui, iter, -1);
+            let pr_ur = sub.mul(prod_re, ur);
+            let pi_ui = sub.mul(prod_im, ui);
+            let next_re = sub.sub(pr_ur, pi_ui);
+            let pr_ui = sub.mul(prod_re, ui);
+            let pi_ur = sub.mul(prod_im, ur);
+            let next_im = sub.add(pr_ui, pi_ur);
+
+            let cond_out = sub.const_bool(true);
+            sub.graph.add_output(cond_out);
+            sub.graph.add_output(next_re);
+            sub.graph.add_output(next_im);
+            end_id = sub.next_id();
+        }
+        ctx.builder.advance_next_id(end_id);
+
+        let init_cond = ctx.builder.const_bool(true);
+        let prod_outs = ctx.builder.emit_with_subgraphs(
+            "Loop",
+            vec![Some(n_s), Some(init_cond), Some(prod_re0), Some(prod_im0)],
+            &[dt, dt],
+            Vec::new(),
+            vec![("body", body)],
+        );
+        let sign_re = ctx.builder.mul(prod_outs[0], piv_sign);
+        let sign_im = ctx.builder.mul(prod_outs[1], piv_sign);
         let sign = crate::ops::complex::pack_parts(ctx.builder, sign_re, sign_im);
         return Ok(vec![sign, logabsdet]);
     }
@@ -1759,23 +1923,52 @@ fn unchecked_inv_with_singular_mask(
 fn lower_cond(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
     let a_raw = ctx.tensor_arg("self", 0)?;
     let (a, dt, is_complex) = ensure_linalg_operand(ctx, a_raw)?;
+    let log_rank = ctx
+        .builder
+        .logical_rank(a)
+        .ok_or_else(|| ctx.err("aten.linalg_cond requires known input rank >= 2"))?;
     let ax_last = ctx.builder.const_i64_vec(&[-1]);
     let pos_inf = ctx.builder.const_scalar(f64::INFINITY, dt)?;
+    let zero = ctx.builder.const_scalar(0.0, dt)?;
+
+    // PyTorch returns real zeros of `A`'s batch shape when either logical matrix extent is 0
+    // across all `cond` orders (while nonempty all-zero matrices still return `NaN` for `±2`/`"nuc"`).
+    let batch_zeros = if log_rank == 2 {
+        zero
+    } else {
+        let batch_sh = ctx.builder.shape(a, Some(0), Some((log_rank - 2) as i64));
+        ctx.builder.constant_of_shape(batch_sh, 0.0, dt)?
+    };
+    let static_empty = ctx.builder.known_shape(a).is_some_and(|sh| {
+        sh[log_rank - 2].as_static() == Some(0) || sh[log_rank - 1].as_static() == Some(0)
+    });
+    if static_empty {
+        return Ok(vec![batch_zeros]);
+    }
+    let ax0 = ctx.builder.const_i64_vec(&[0]);
+    let m_1d = ctx
+        .builder
+        .shape(a, Some((log_rank - 2) as i64), Some((log_rank - 1) as i64));
+    let n_1d = ctx
+        .builder
+        .shape(a, Some((log_rank - 1) as i64), Some(log_rank as i64));
+    let m_s = ctx.builder.squeeze(m_1d, Some(ax0));
+    let n_s = ctx.builder.squeeze(n_1d, Some(ax0));
+    let zero_i64 = ctx.builder.const_i64(0);
+    let m_is_0 = ctx.builder.equal(m_s, zero_i64);
+    let n_is_0 = ctx.builder.equal(n_s, zero_i64);
+    let is_empty_mat = ctx.builder.or(m_is_0, n_is_0);
 
     if let Ok(Some(p_str)) = ctx.opt_str_arg("p", 1) {
         if p_str == "fro" {
             let (inv_a, is_sing) = unchecked_inv_with_singular_mask(ctx, a, dt, is_complex)?;
-            let ax = if is_complex {
-                ctx.builder.const_i64_vec(&[-3, -2, -1])
-            } else {
-                ctx.builder.const_i64_vec(&[-2, -1])
-            };
-            let na = ctx.builder.reduce("ReduceL2", a, Some(ax), false, false);
-            let ni = ctx
-                .builder
-                .reduce("ReduceL2", inv_a, Some(ax), false, false);
+            let d0 = (log_rank - 2) as i64;
+            let d1 = (log_rank - 1) as i64;
+            let na = emit_scaled_frobenius_norm(ctx, a, is_complex, &[d0, d1], false)?;
+            let ni = emit_scaled_frobenius_norm(ctx, inv_a, is_complex, &[d0, d1], false)?;
             let prod = ctx.builder.mul(na, ni);
-            return Ok(vec![ctx.builder.where_op(is_sing, pos_inf, prod)]);
+            let res = ctx.builder.where_op(is_sing, pos_inf, prod);
+            return Ok(vec![ctx.builder.where_op(is_empty_mat, batch_zeros, res)]);
         }
         if p_str == "nuc" {
             let s = emit_aten_linalg(
@@ -1790,7 +1983,6 @@ fn lower_cond(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
                 is_complex,
             )?[0]
                 .unwrap();
-            let zero = ctx.builder.const_scalar(0.0, dt)?;
             let one = ctx.builder.const_scalar(1.0, dt)?;
             let nan_v = ctx.builder.const_scalar(f64::NAN, dt)?;
             let s_max = ctx
@@ -1812,7 +2004,8 @@ fn lower_cond(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
                 .reduce("ReduceSum", inv_s, Some(ax_last), false, false);
             let prod = ctx.builder.mul(sum_s, sum_inv_s);
             let sing_or_prod = ctx.builder.where_op(is_sing, pos_inf, prod);
-            return Ok(vec![ctx.builder.where_op(is_zero_mat, nan_v, sing_or_prod)]);
+            let res = ctx.builder.where_op(is_zero_mat, nan_v, sing_or_prod);
+            return Ok(vec![ctx.builder.where_op(is_empty_mat, batch_zeros, res)]);
         }
         return Err(ctx.err(format!(
             "aten.linalg_cond unsupported string p={p_str:?}; expected \"fro\" or \"nuc\""
@@ -1839,20 +2032,17 @@ fn lower_cond(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
         let s_min = ctx
             .builder
             .reduce("ReduceMin", s, Some(ax_last), false, false);
-        return Ok(vec![if p > 0.0 {
+        let res = if p > 0.0 {
             ctx.builder.div(s_max, s_min)
         } else {
             ctx.builder.div(s_min, s_max)
-        }]);
+        };
+        return Ok(vec![ctx.builder.where_op(is_empty_mat, batch_zeros, res)]);
     }
 
     // Matrix-norm product `||A||_p * ||A^{-1}||_p` for p in {1, -1, inf, -inf}, returning `+inf`
-    // for singular matrices via unchecked LU + `info`.
+    // for singular matrices via unchecked LU + `info` (and `0.0` for empty `0x0` matrices).
     let (inv_a, is_sing) = unchecked_inv_with_singular_mask(ctx, a, dt, is_complex)?;
-    let log_rank = ctx
-        .builder
-        .logical_rank(a)
-        .ok_or_else(|| ctx.err("aten.linalg_cond requires known input rank >= 2"))?;
     let norm_of = |ctx: &mut LoweringCtx<'_, '_>, m: ValueId| -> Result<ValueId> {
         let m_real = if is_complex {
             crate::ops::complex::emit_complex_abs(ctx.builder, m)?
@@ -1886,7 +2076,8 @@ fn lower_cond(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
     let na = norm_of(ctx, a)?;
     let ni = norm_of(ctx, inv_a)?;
     let prod = ctx.builder.mul(na, ni);
-    Ok(vec![ctx.builder.where_op(is_sing, pos_inf, prod)])
+    let res = ctx.builder.where_op(is_sing, pos_inf, prod);
+    Ok(vec![ctx.builder.where_op(is_empty_mat, batch_zeros, res)])
 }
 
 /// Lower `aten.linalg_lstsq(A, B, rcond=None, driver=None) -> (solution, residuals, rank, singular_values)`
@@ -1900,10 +2091,6 @@ fn lower_lstsq(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
     let a_arg = ctx.scalar_or_tensor_arg("self", 0)?;
     let b_arg = ctx.scalar_or_tensor_arg("b", 1)?;
     let (a, b, dt, is_complex) = ensure_linalg_pair(ctx, &a_arg, &b_arg)?;
-    let rcond = ctx
-        .opt_float_arg("rcond", 2)?
-        .map(|v| ctx.builder.const_scalar(v, dt))
-        .transpose()?;
     let driver = ctx.opt_str_arg("driver", 3)?;
     let is_svd_driver = match driver {
         None | Some("gelsy") => false,
@@ -1919,6 +2106,13 @@ fn lower_lstsq(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
                 "aten.linalg_lstsq unrecognized driver={other:?}; expected None, \"gelsy\", \"gelsd\", or \"gelss\""
             )));
         }
+    };
+    // LAPACK SVD drivers (`gelsd`/`gelss`) treat any negative `rcond` as machine-precision default
+    // `eps * max(M, N)` (matching PyTorch 2.15).
+    let rcond = match ctx.opt_float_arg("rcond", 2)? {
+        Some(v) if is_svd_driver && v < 0.0 => None,
+        Some(v) => Some(ctx.builder.const_scalar(v, dt)?),
+        None => None,
     };
 
     let a_log_rank = ctx
@@ -2024,10 +2218,16 @@ fn lower_lstsq(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
                 .shape(a, Some((a_log_rank - 1) as i64), Some(a_log_rank as i64));
             let n_s = ctx.builder.squeeze(n_1d, Some(ax0));
             let m_gt_n = ctx.builder.greater(m_s, n_s);
-            let min_rank = ctx
+            // Count batch entries with `rank != N` so empty batches (0 entries) cleanly evaluate
+            // `bad_count == 0` -> `full_rank == true` and preserve `[0, K]` residuals shape.
+            let eq_n = ctx.builder.equal(rank_val, n_s);
+            let not_full = ctx.builder.not(eq_n);
+            let not_full_i64 = ctx.builder.cast(not_full, DataType::Int64);
+            let bad_count = ctx
                 .builder
-                .reduce("ReduceMin", rank_val, None, false, false);
-            let full_rank = ctx.builder.equal(min_rank, n_s);
+                .reduce("ReduceSum", not_full_i64, None, false, false);
+            let zero_i64 = ctx.builder.const_i64(0);
+            let full_rank = ctx.builder.equal(bad_count, zero_i64);
             let want_res = ctx.builder.and(m_gt_n, full_rank);
 
             let ax = matmul_maybe_complex(ctx.builder, a, sol_mat, is_complex);
