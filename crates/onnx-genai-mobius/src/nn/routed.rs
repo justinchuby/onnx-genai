@@ -545,10 +545,13 @@ impl RoutedMlp {
         op.reshape_to(&masked_3d, &[-1, experts as i64])
     }
 }
-impl Module for RoutedMlp {
-    type Inputs = Value;
-    type Outputs = Value;
-    fn forward(&self, op: &mut OpBuilder<'_>, input: Value) -> Result<Value> {
+impl RoutedMlp {
+    pub(crate) fn forward_with_router_input(
+        &self,
+        op: &mut OpBuilder<'_>,
+        input: Value,
+        router_input: Value,
+    ) -> Result<Value> {
         if let Some(ty) = op.type_info(&input)?
             && (ty.dtype != DataType::Float32 || ty.shape.is_empty())
         {
@@ -564,7 +567,7 @@ impl Module for RoutedMlp {
         )?;
         // A linear projection acts on the last axis, so preserve the input
         // edge for other projections and flatten only the routing scores.
-        let logits = self.router.forward(op, input)?;
+        let logits = self.router.forward(op, router_input)?;
         let logits = op.onnx(
             "Flatten",
             &[(&logits).into()],
@@ -821,6 +824,13 @@ impl Module for RoutedMlp {
             output
         };
         op.reshape(&output, &original_shape)
+    }
+}
+impl Module for RoutedMlp {
+    type Inputs = Value;
+    type Outputs = Value;
+    fn forward(&self, op: &mut OpBuilder<'_>, input: Value) -> Result<Value> {
+        self.forward_with_router_input(op, input.clone(), input)
     }
 }
 

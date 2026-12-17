@@ -9,8 +9,9 @@ use super::BuildOptions;
 use super::dense::{bindings, layer_integer, optional_layer_integer, projection, scalar};
 use super::modern_dense::{
     detect_qk_norm, infer_head_width, invalid, norm_epsilon, opt_bool, opt_f64,
-    opt_layer_f32_array, opt_norm_slot, opt_usize, parse_rope, resolve_dense_ffn,
-    resolve_output_head, resolve_qkv, resolve_swa_layer_flags_ordered, validate_common_header,
+    opt_layer_f32_array, opt_norm_slot, opt_usize, parse_bool_flag_array, parse_rope,
+    resolve_dense_ffn, resolve_output_head, resolve_qkv, resolve_swa_layer_flags_ordered,
+    validate_common_header,
 };
 use crate::Result;
 use crate::component::TensorBinding;
@@ -253,6 +254,9 @@ struct ModernMoeProfile {
     /// SwiGLU clamp mode when `swiglu_clamp_{exp,shexp}` metadata is positive:
     /// `Some(false)` = `ggml_swiglu_clamp` (Maple), `Some(true)` = clamp after SiLU (Step3.5).
     swiglu_clamp_after_silu: Option<bool>,
+    /// SmallThinker (`smallthinker.cpp:107`): router logits are computed from the
+    /// pre-attention block input `inpL` rather than `ffn_norm(ffn_inp)`.
+    router_from_block_input: bool,
 }
 
 fn profile_for(arch: &str) -> Option<ModernMoeProfile> {
@@ -285,6 +289,7 @@ fn profile_for(arch: &str) -> Option<ModernMoeProfile> {
         unscaled_full_rope: false,
         half_global_rope: false,
         swiglu_clamp_after_silu: None,
+        router_from_block_input: false,
     };
     Some(match arch {
         "llama4" => ModernMoeProfile {
@@ -522,6 +527,18 @@ fn profile_for(arch: &str) -> Option<ModernMoeProfile> {
             swiglu_clamp_after_silu: Some(true),
             ..base
         },
+        "smallthinker" => ModernMoeProfile {
+            prefix: "smallthinker",
+            activation: Activation::Relu,
+            rotary_layout: RotaryLayout::SplitHalves,
+            default_score: RouterScore::Softmax,
+            default_norm_weights: true,
+            default_swa_pattern: Some(4),
+            dense_first_swa: true,
+            separate_swa_rope: true,
+            router_from_block_input: true,
+            ..base
+        },
         _ => return None,
     })
 }
@@ -593,6 +610,9 @@ pub(super) fn resolve(
     let use_chunked_mask = profile.chunked_attention_default.is_some() && !swa_disabled;
     let swa_window = if swa_disabled {
         None
+    } else if arch == "smallthinker" && raw_swa.is_some_and(|w| w > 0) {
+        // Upstream `smallthinker.cpp:6-8`: any positive sliding_window enables SWA with 4096 window.
+        Some(4096)
     } else {
         raw_swa
             .or(profile.chunked_attention_default)
@@ -608,20 +628,29 @@ pub(super) fn resolve(
         Some(M::Array(_)) | None => None,
         Some(_) => opt_usize(index, &rope_pattern_key)?,
     };
-    let rope_pattern_is_array = matches!(
+    let rope_pattern_flags = if matches!(
         index.metadata.get(rope_pattern_key.as_str()),
         Some(M::Array(_))
-    );
+    ) {
+        Some(parse_bool_flag_array(
+            index,
+            &rope_pattern_key,
+            total_blocks,
+        )?)
+    } else {
+        None
+    };
     let nope_layers_key = key("rope.no_rope_layers");
     let has_explicit_rope_schedule = explicit_nope_step.is_some()
         || rope_pattern_scalar.is_some()
-        || rope_pattern_is_array
+        || rope_pattern_flags.is_some()
         || index.metadata.contains_key(nope_layers_key.as_str());
     let nope_step = if let Some(step) = explicit_nope_step {
         Some(step)
     } else if let Some(step) = rope_pattern_scalar {
         (step > 0).then_some(step)
-    } else if rope_pattern_is_array || (swa_disabled && profile.chunked_attention_default.is_some())
+    } else if rope_pattern_flags.is_some()
+        || (swa_disabled && profile.chunked_attention_default.is_some())
     {
         // `llama4.cpp`: explicit `sliding_window = 0` disables implicit default chunked attention
         // and default NoPE unless an explicit rope/no-rope schedule was provided.
@@ -738,12 +767,19 @@ pub(super) fn resolve(
 
         let explicit_nope = if index.metadata.contains_key(nope_layers_key.as_str()) {
             layer_integer(index, &nope_layers_key, i, total_blocks, Some(0))? != 0
-        } else if rope_pattern_is_array {
-            layer_integer(index, &rope_pattern_key, i, total_blocks, Some(1))? == 0
+        } else if let Some(ref flags) = rope_pattern_flags {
+            !flags[i]
         } else {
             false
         };
-        let is_nope = if has_explicit_rope_schedule {
+        let is_nope = if arch == "smallthinker" {
+            // Upstream `smallthinker.cpp:6-21`: when SWA is enabled, `n_no_rope_layer_step`
+            // defaults to 4 (so dense-first global layers 0, 4, 8... are NoPE).
+            swa_window.is_some() && {
+                let step = explicit_nope_step.unwrap_or(4);
+                step > 0 && step != total_blocks && i.is_multiple_of(step)
+            }
+        } else if has_explicit_rope_schedule {
             explicit_nope || nope_step.is_some_and(|step| (i + 1).is_multiple_of(step))
         } else {
             let global_nope = profile.nope_on_global_layers
@@ -915,9 +951,11 @@ pub(super) fn resolve(
             temp_tuning: if is_nope { temp_tuning } else { None },
             post_rotary_qk_norm_epsilon,
             post_rotary_qk_norm: None,
+            weightless_q_weighted_k_rms: None,
             attention_sub_norm: None,
             attention_value_scale,
             loop_post_norm: None,
+            router_from_block_input: profile.router_from_block_input,
             sinks,
             attn_gate,
         });

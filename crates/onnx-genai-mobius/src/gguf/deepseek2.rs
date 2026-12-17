@@ -1,6 +1,6 @@
 // Copyright (c) Microsoft Corporation. Licensed under the MIT License.
-//! GGUF frontend for Multi-Head Latent Attention (MLA) architectures (`deepseek2`, `minicpm3`,
-//! `plm`): DeepSeek-V2/V3/R1, Moonlight, Kimi-K2, MiniCPM3, and PLM.
+//! GGUF frontend for Multi-Head Latent Attention (MLA) architectures (`deepseek2`, `mistral4`,
+//! `minicpm3`, `plm`): DeepSeek-V2/V3/R1, Moonlight, Kimi-K2, Mistral 4, MiniCPM3, and PLM.
 use super::BuildOptions;
 use super::dense::{bindings, layer_integer, optional_layer_integer, projection, scalar};
 use super::modern_dense::{
@@ -18,7 +18,7 @@ use crate::nn::{Activation, ExpertActivation, RouterScore};
 use onnx_runtime_loader::GgufIndex;
 
 pub(super) fn supports(arch: &str) -> bool {
-    matches!(arch, "deepseek2" | "minicpm3" | "plm")
+    matches!(arch, "deepseek2" | "mistral4" | "minicpm3" | "plm")
 }
 
 pub(super) fn resolve(
@@ -129,12 +129,18 @@ pub(super) fn resolve(
     let nope_width = key_length - rope_width;
 
     // DeepSeek-V2/V3/R1 YaRN (`llama.cpp` `deepseek2.cpp::get_yarn_attn_factor`):
-    // cos/sin amplitude cancels to 1.0 when `mscale == mscale_all_dim`, while the
-    // QK softmax scale receives `(1 / sqrt(key_length_mla)) * mscale^2`.
-    let mla_yarn = rope
-        .yarn
-        .map(|(orig_ctx, beta_fast, beta_slow, _)| (orig_ctx, beta_fast, beta_slow, 1.0f32));
-    let mscale = if arch == "deepseek2" {
+    // cos/sin amplitude cancels to 1.0 for `deepseek2`, while the QK softmax
+    // scale receives `(1 / sqrt(key_length_mla)) * mscale^2`. Other MLA arches
+    // (e.g. `mistral4`) preserve their resolved `cos_sin_scale`.
+    let mla_yarn = rope.yarn.map(|(orig_ctx, beta_fast, beta_slow, cs)| {
+        (
+            orig_ctx,
+            beta_fast,
+            beta_slow,
+            if arch == "deepseek2" { 1.0f32 } else { cs },
+        )
+    });
+    let mscale = if arch == "deepseek2" || arch == "mistral4" {
         rope.yarn_mscale
     } else {
         1.0

@@ -15,10 +15,10 @@ use crate::{
     nn::{
         Activation, CausalDepthwiseConv, ExpertGateUp, ExpertLinear, GatedDeltaMixer,
         GatedDeltaMixerConfig, GatedDeltaMixerInputs, GatedDeltaMixerWeights,
-        HeadwiseGateProjection, Linear, Mamba2Mixer, Mamba2MixerConfig, Mamba2MixerInputs,
-        Mamba2MixerWeights, Projection3, ProjectionPairWeights, RmsNorm, RoutedMlp,
-        RoutedWithShared, RouterScore, Routing, ShortConvActivation, ShortConvInputs,
-        SlidingWindowMask, Softcap, read_parameter,
+        HeadwiseGateProjection, Linear, Mamba1Mixer, Mamba1MixerConfig, Mamba1MixerInputs,
+        Mamba1MixerWeights, Mamba2Mixer, Mamba2MixerConfig, Mamba2MixerInputs, Mamba2MixerWeights,
+        Projection3, ProjectionPairWeights, RmsNorm, RoutedMlp, RoutedWithShared, RouterScore,
+        Routing, ShortConvActivation, ShortConvInputs, SlidingWindowMask, Softcap, read_parameter,
     },
 };
 use onnx_genai_metadata::{
@@ -200,6 +200,21 @@ pub(crate) struct ShortConvSources {
     pub out_proj: LinearWeights,
 }
 
+pub(crate) struct Mamba1Sources {
+    pub config: Mamba1MixerConfig,
+    pub in_proj: LinearWeights,
+    pub conv: String,
+    pub conv_bias: Option<String>,
+    pub x_proj: LinearWeights,
+    pub dt_norm: Option<String>,
+    pub b_norm: Option<String>,
+    pub c_norm: Option<String>,
+    pub dt_proj: LinearWeights,
+    pub ssm_a: String,
+    pub ssm_d: String,
+    pub out_proj: LinearWeights,
+}
+
 pub(crate) struct Mamba2Sources {
     pub config: Mamba2MixerConfig,
     pub in_proj: LinearWeights,
@@ -234,6 +249,7 @@ pub(crate) enum MixerSources {
     },
     Mla(Box<MlaSources>),
     ShortConv(ShortConvSources),
+    Mamba1(Box<Mamba1Sources>),
     Mamba2(Box<Mamba2Sources>),
     ParallelAttnMamba2 {
         attention: Box<AttentionDefinition>,
@@ -736,6 +752,7 @@ enum Mixer {
     Delta(Box<GatedDeltaMixer>),
     Mla(Box<Mla>),
     ShortConv(Box<ShortConv>),
+    Mamba1(Box<Mamba1Mixer>),
     Mamba2(Box<Mamba2Mixer>),
     ParallelAttnMamba2 {
         attention: Box<Attention>,
@@ -1360,6 +1377,69 @@ impl SequentialHybrid {
                         },
                     )
                 }
+                Some(MixerSources::Mamba1(m)) => {
+                    let conv = parameter(&m.conv, &mut used)?;
+                    let shape = &conv.binding().logical_shape;
+                    if !matches!(shape.as_slice(), [_, k] if *k > 0)
+                        && !matches!(shape.as_slice(), [_, 1, k] if *k > 0)
+                    {
+                        return Err(bad(
+                            "Mamba1 convolution requires positive [channels,kernel] or [channels,1,kernel]",
+                        ));
+                    }
+                    let channels = shape[0];
+                    let history = shape.last().copied().unwrap_or(1).saturating_sub(1);
+                    let conv_bias = m
+                        .conv_bias
+                        .as_deref()
+                        .map(|n| parameter(n, &mut used))
+                        .transpose()?;
+                    let in_proj = dense::source_affine(&def.tensors, &m.in_proj, &mut used)?;
+                    let x_proj = dense::source_affine(&def.tensors, &m.x_proj, &mut used)?;
+                    let dt_norm = m
+                        .dt_norm
+                        .as_deref()
+                        .map(|n| parameter(n, &mut used))
+                        .transpose()?;
+                    let b_norm = m
+                        .b_norm
+                        .as_deref()
+                        .map(|n| parameter(n, &mut used))
+                        .transpose()?;
+                    let c_norm = m
+                        .c_norm
+                        .as_deref()
+                        .map(|n| parameter(n, &mut used))
+                        .transpose()?;
+                    let dt_proj = dense::source_affine(&def.tensors, &m.dt_proj, &mut used)?;
+                    let a_neg = parameter(&m.ssm_a, &mut used)?;
+                    let d_skip = parameter(&m.ssm_d, &mut used)?;
+                    let out_proj = dense::source_affine(&def.tensors, &m.out_proj, &mut used)?;
+                    let mixer = Mamba1Mixer::new(
+                        m.config,
+                        Mamba1MixerWeights {
+                            in_proj,
+                            conv_weight: conv,
+                            conv_bias,
+                            x_proj,
+                            dt_norm,
+                            b_norm,
+                            c_norm,
+                            dt_proj,
+                            a_neg,
+                            d_skip,
+                            out_proj,
+                        },
+                    )?;
+                    let carry = CarryKind::Delta {
+                        channels,
+                        history,
+                        heads: m.config.d_inner,
+                        key_width: m.config.d_state,
+                        value_width: 1,
+                    };
+                    (Some(Mixer::Mamba1(Box::new(mixer))), carry)
+                }
                 Some(MixerSources::Mamba2(m)) => {
                     let (mixer, channels, history) = resolve_mamba2(m, &mut used)?;
                     let carry = CarryKind::Delta {
@@ -1750,6 +1830,31 @@ impl SequentialHybrid {
                                             m.forward(
                                                 op,
                                                 GatedDeltaMixerInputs {
+                                                    hidden: normalized,
+                                                    convolution_history: Some(convolution),
+                                                    recurrent_state: Some(recurrent),
+                                                },
+                                            )
+                                        })?;
+                                        (
+                                            y.output,
+                                            Carry::Delta {
+                                                convolution: y.convolution_history,
+                                                recurrent: y.recurrent_state,
+                                            },
+                                        )
+                                    }
+                                    (
+                                        Mixer::Mamba1(m),
+                                        Carry::Delta {
+                                            convolution,
+                                            recurrent,
+                                        },
+                                    ) => {
+                                        let y = op.with_scope("mamba1", |op| {
+                                            m.forward(
+                                                op,
+                                                Mamba1MixerInputs {
                                                     hidden: normalized,
                                                     convolution_history: Some(convolution),
                                                     recurrent_state: Some(recurrent),

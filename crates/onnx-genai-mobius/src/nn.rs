@@ -196,6 +196,7 @@ impl Module for Linear {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Activation {
     Silu,
+    Relu,
     GeluErf,
     GeluTanh,
     QuickGelu,
@@ -208,6 +209,7 @@ impl Module for Activation {
         op.type_info(&input)?;
         match self {
             Self::Silu => op.unary("Swish", &input),
+            Self::Relu => op.unary("Relu", &input),
             Self::ReluSquared => {
                 let activated = op.unary("Relu", &input)?;
                 op.mul(&activated, &activated)
@@ -655,6 +657,10 @@ pub use routed::{
     ExpertGateUp, ExpertLinear, GateUpValues, RoutedMlp, Routing, SelectedNormalization,
 };
 
+mod mamba1;
+pub use mamba1::{
+    Mamba1Mixer, Mamba1MixerConfig, Mamba1MixerInputs, Mamba1MixerOutputs, Mamba1MixerWeights,
+};
 mod mamba2;
 pub use mamba2::{
     Mamba2Mixer, Mamba2MixerConfig, Mamba2MixerInputs, Mamba2MixerOutputs, Mamba2MixerWeights,
