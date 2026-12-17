@@ -8,9 +8,8 @@ use onnx_runtime_ep_api::{
 };
 use onnx_runtime_ir::{Attribute, DataType, Node};
 
-use super::{elem_size, to_dense_bytes, write_dense_bytes};
-use crate::dtype::unsupported_dtype;
-use crate::strided::numel;
+use super::{elem_size, to_dense_bytes, try_resolve_axis, write_dense_bytes};
+use crate::dtype::{unsupported_dtype, validate_host_output};
 
 #[cfg(test)]
 std::thread_local! {
@@ -78,7 +77,14 @@ fn unsupported_dtype_for_opset(dtype: DataType, opset: u64) -> Option<String> {
 }
 
 impl Kernel for UniqueKernel {
+    fn uses_workspace(&self) -> bool {
+        false
+    }
+
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
+        for output in outputs.iter().filter(|o| !o.is_absent()) {
+            validate_host_output("Unique", output)?;
+        }
         let requested_outputs: Vec<bool> =
             outputs.iter().map(|output| !output.is_absent()).collect();
         let owned = self.compute_owned_outputs(inputs, &requested_outputs)?;
@@ -190,6 +196,7 @@ impl UniqueKernel {
 
         let element_size = elem_size(input.dtype)?;
         let dense = to_dense_bytes(input)?;
+        let need_inverse = requested_outputs.get(2).copied().unwrap_or(false);
         let plan = unique_plan(
             &dense,
             input.dtype,
@@ -197,6 +204,7 @@ impl UniqueKernel {
             element_size,
             self.axis,
             self.sorted,
+            need_inverse,
         )?;
         let unique_len = plan.first_indices.len();
         let y_shape = match plan.axis {
@@ -268,6 +276,25 @@ struct UniquePlan {
     counts: Vec<usize>,
 }
 
+enum UniqueItems<'a> {
+    /// Zero-copy view directly into `dense` (used for flat `axis == None` and
+    /// for `axis.is_some()` whenever `outer == 1`).
+    Slices { dense: &'a [u8], stride: usize },
+    /// Single flat contiguous buffer storing each axis slice back-to-back
+    /// (used only when `axis.is_some()` and `outer > 1`).
+    Contiguous { buf: Vec<u8>, stride: usize },
+}
+
+impl<'a> UniqueItems<'a> {
+    #[inline]
+    fn get(&self, index: usize) -> &[u8] {
+        match self {
+            Self::Slices { dense, stride } => &dense[index * *stride..(index + 1) * *stride],
+            Self::Contiguous { buf, stride } => &buf[index * *stride..(index + 1) * *stride],
+        }
+    }
+}
+
 fn unique_plan(
     dense: &[u8],
     dtype: DataType,
@@ -275,6 +302,7 @@ fn unique_plan(
     element_size: usize,
     axis: Option<i64>,
     sorted: bool,
+    need_inverse: bool,
 ) -> Result<UniquePlan> {
     #[cfg(test)]
     UNIQUE_PLAN_RUNS.with(|runs| runs.set(runs.get() + 1));
@@ -282,8 +310,42 @@ fn unique_plan(
     let axis = axis
         .map(|axis| normalize_axis(axis, shape.len()))
         .transpose()?;
-    let item_count = axis.map_or_else(|| numel(shape), |axis| shape[axis]);
-    let items = make_items(dense, shape, element_size, axis);
+    let item_count = match axis {
+        Some(axis) => shape[axis],
+        None => onnx_runtime_ir::checked_numel(shape).ok_or_else(|| {
+            EpError::KernelFailed(format!(
+                "Unique: input shape {shape:?} overflows element count"
+            ))
+        })?,
+    };
+    if item_count == 0 {
+        return Ok(UniquePlan {
+            axis,
+            first_indices: Vec::new(),
+            inverse_indices: Vec::new(),
+            counts: Vec::new(),
+        });
+    }
+    if dense.is_empty() {
+        // Non-zero slices along `axis`, but every slice has zero elements (another
+        // dimension is 0). All empty slices are identical and form one group.
+        let mut inverse_indices = Vec::new();
+        if need_inverse {
+            inverse_indices.try_reserve_exact(item_count).map_err(|_| {
+                EpError::KernelFailed(format!(
+                    "Unique: failed to allocate {item_count} inverse indices; reduce axis length"
+                ))
+            })?;
+            inverse_indices.resize(item_count, 0);
+        }
+        return Ok(UniquePlan {
+            axis,
+            first_indices: vec![0],
+            inverse_indices,
+            counts: vec![item_count],
+        });
+    }
+    let items = make_items(dense, shape, element_size, axis)?;
 
     let (first_indices, inverse_indices, counts) = unique_groups(&items, dtype, item_count, sorted);
 
@@ -296,16 +358,17 @@ fn unique_plan(
 }
 
 fn unique_groups(
-    items: &[Vec<u8>],
+    items: &UniqueItems<'_>,
     dtype: DataType,
     item_count: usize,
     sorted: bool,
 ) -> (Vec<usize>, Vec<usize>, Vec<usize>) {
-    let compare = |a: usize, b: usize| compare_items(dtype, &items[a], &items[b]);
+    let compare = |a: usize, b: usize| compare_items(dtype, items.get(a), items.get(b));
     // Keep a total sort order, but do not merge BF16 NaNs (including in slices).
     let contains_bfloat16_nan = |index: usize| {
         dtype == DataType::BFloat16
-            && items[index]
+            && items
+                .get(index)
                 .chunks_exact(2)
                 .any(|bytes| half::bf16::from_le_bytes(bytes.try_into().unwrap()).is_nan())
     };
@@ -352,30 +415,67 @@ fn unique_groups(
     (first_indices, inverse_indices, counts)
 }
 
-fn make_items(
-    dense: &[u8],
+fn make_items<'a>(
+    dense: &'a [u8],
     shape: &[usize],
     element_size: usize,
     axis: Option<usize>,
-) -> Vec<Vec<u8>> {
+) -> Result<UniqueItems<'a>> {
     let Some(axis) = axis else {
-        return dense
-            .chunks_exact(element_size)
-            .map(<[u8]>::to_vec)
-            .collect();
+        return Ok(UniqueItems::Slices {
+            dense,
+            stride: element_size,
+        });
     };
     let axis_len = shape[axis];
-    let inner: usize = shape[axis + 1..].iter().product();
-    let outer: usize = shape[..axis].iter().product();
-    let block_bytes = inner * element_size;
-    let mut items = vec![Vec::with_capacity(outer * block_bytes); axis_len];
-    for outer_index in 0..outer {
-        for (axis_index, item) in items.iter_mut().enumerate() {
-            let start = (outer_index * axis_len + axis_index) * block_bytes;
-            item.extend_from_slice(&dense[start..start + block_bytes]);
+    let inner = onnx_runtime_ir::checked_numel(&shape[axis + 1..]).ok_or_else(|| {
+        EpError::KernelFailed(format!(
+            "Unique: trailing shape {:?} overflows element count",
+            &shape[axis + 1..]
+        ))
+    })?;
+    let outer = onnx_runtime_ir::checked_numel(&shape[..axis]).ok_or_else(|| {
+        EpError::KernelFailed(format!(
+            "Unique: leading shape {:?} overflows element count",
+            &shape[..axis]
+        ))
+    })?;
+    let block_bytes = inner
+        .checked_mul(element_size)
+        .ok_or_else(|| EpError::KernelFailed("Unique: slice byte size overflows usize".into()))?;
+    if outer == 1 {
+        return Ok(UniqueItems::Slices {
+            dense,
+            stride: block_bytes,
+        });
+    }
+    let item_bytes = outer
+        .checked_mul(block_bytes)
+        .ok_or_else(|| EpError::KernelFailed("Unique: item byte size overflows usize".into()))?;
+    let total_bytes = axis_len.checked_mul(item_bytes).ok_or_else(|| {
+        EpError::KernelFailed("Unique: grouping buffer size overflows usize".into())
+    })?;
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(total_bytes).map_err(|_| {
+        EpError::KernelFailed(format!(
+            "Unique: failed to allocate {total_bytes} grouping bytes; reduce tensor shape"
+        ))
+    })?;
+    buf.resize(total_bytes, 0);
+    if block_bytes > 0 {
+        for outer_index in 0..outer {
+            for axis_index in 0..axis_len {
+                let src_start = (outer_index * axis_len + axis_index) * block_bytes;
+                let dst_start = axis_index * item_bytes + outer_index * block_bytes;
+                buf[dst_start..dst_start + block_bytes]
+                    .copy_from_slice(&dense[src_start..src_start + block_bytes]);
+            }
         }
     }
-    items
+    Ok(UniqueItems::Contiguous {
+        buf,
+        stride: item_bytes,
+    })
 }
 
 fn gather_y(
@@ -385,6 +485,9 @@ fn gather_y(
     axis: Option<usize>,
     first_indices: &[usize],
 ) -> Vec<u8> {
+    if first_indices.is_empty() || dense.is_empty() {
+        return Vec::new();
+    }
     let Some(axis) = axis else {
         let mut output = Vec::with_capacity(first_indices.len() * element_size);
         for &index in first_indices {
@@ -474,15 +577,11 @@ fn compare_element(dtype: DataType, a: &[u8], b: &[u8]) -> Ordering {
 }
 
 fn normalize_axis(axis: i64, rank: usize) -> Result<usize> {
-    let rank = i64::try_from(rank)
-        .map_err(|_| EpError::KernelFailed("Unique: input rank is too large".into()))?;
-    let axis = if axis < 0 { axis + rank } else { axis };
-    if !(0..rank).contains(&axis) {
-        return Err(EpError::KernelFailed(format!(
+    try_resolve_axis(axis, rank).ok_or_else(|| {
+        EpError::KernelFailed(format!(
             "Unique: axis {axis} is out of range for rank {rank}"
-        )));
-    }
-    Ok(axis as usize)
+        ))
+    })
 }
 
 fn ensure_supported_dtype(dtype: DataType) -> Result<()> {
@@ -519,7 +618,12 @@ fn encode_i64(values: &[usize]) -> Result<Vec<u8>> {
         .len()
         .checked_mul(std::mem::size_of::<i64>())
         .ok_or_else(|| EpError::KernelFailed("Unique: int64 output byte length overflow".into()))?;
-    let mut bytes = Vec::with_capacity(capacity);
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(capacity).map_err(|_| {
+        EpError::KernelFailed(format!(
+            "Unique: failed to allocate {capacity} int64 output bytes; reduce tensor shape"
+        ))
+    })?;
     for &value in values {
         let value = i64::try_from(value)
             .map_err(|_| EpError::KernelFailed("Unique: index exceeds i64 range".into()))?;
@@ -734,10 +838,14 @@ mod tests {
     #[test]
     fn large_unique_input_uses_sort_and_linear_grouping() {
         let item_count = 50_000usize;
-        let items: Vec<Vec<u8>> = (0..item_count)
+        let dense: Vec<u8> = (0..item_count)
             .rev()
-            .map(|value| (value as u64).to_le_bytes().to_vec())
+            .flat_map(|value| (value as u64).to_le_bytes())
             .collect();
+        let items = UniqueItems::Slices {
+            dense: &dense,
+            stride: 8,
+        };
 
         let (indices, inverse, counts) = unique_groups(&items, DataType::Uint64, item_count, true);
         assert_eq!(indices.len(), item_count);
@@ -873,5 +981,140 @@ mod tests {
         .unwrap_err();
         assert!(error.to_string().contains("host-only"));
         assert_eq!(UNIQUE_PLAN_RUNS.with(std::cell::Cell::get), 0);
+    }
+
+    #[test]
+    fn unique_zero_copy_slices_axis_overflow_and_host_output_miri() {
+        use onnx_runtime_ep_api::DevicePtrMut;
+        use onnx_runtime_ir::DeviceId;
+
+        // 1. Flat (axis=None) and outer>1 axis=1 both produce exact groups without per-item Vecs.
+        let flat = Owned::f32(&[5], &[3.0, 1.0, 3.0, 2.0, 1.0]);
+        let mut y = Owned::zeros_f32(&[3]);
+        UniqueKernel {
+            axis: None,
+            sorted: true,
+            opset: 11,
+        }
+        .execute(&[flat.view()], &mut [y.view_mut()])
+        .unwrap();
+        assert_eq!(y.to_f32(), [1.0, 2.0, 3.0]);
+
+        let tensor = Owned::i32(&[2, 3, 2], &[1, 2, 3, 4, 1, 2, 5, 6, 7, 8, 5, 6]);
+        let mut y_ax = Owned::zeros(DataType::Int32, &[2, 2, 2]);
+        UniqueKernel {
+            axis: Some(1),
+            sorted: false,
+            opset: 11,
+        }
+        .execute(&[tensor.view()], &mut [y_ax.view_mut()])
+        .unwrap();
+        assert_eq!(y_ax.to_i32(), [1, 2, 3, 4, 5, 6, 7, 8]);
+
+        // 2. Extreme negative axis (i64::MIN) rejected cleanly without overflow.
+        assert!(
+            UniqueKernel {
+                axis: Some(i64::MIN),
+                sorted: true,
+                opset: 11,
+            }
+            .execute(&[flat.view()], &mut [y.view_mut()])
+            .is_err()
+        );
+
+        // 3. Non-host output rejected before planning.
+        let mut gpu_out = TensorMut::new(
+            DevicePtrMut(std::ptr::NonNull::<f32>::dangling().as_ptr().cast()),
+            DataType::Float32,
+            &[3],
+            &[1],
+            DeviceId::cuda(0),
+        );
+        assert!(
+            UniqueKernel {
+                axis: None,
+                sorted: true,
+                opset: 11,
+            }
+            .execute(&[flat.view()], std::slice::from_mut(&mut gpu_out))
+            .is_err()
+        );
+
+        // 4. Empty tensors along axis:
+        //    (a) zero slices with huge trailing dim must not overflow slice byte size.
+        let big_dim = 1usize << (usize::BITS - 3);
+        let zero_slices_shape = [0usize, big_dim];
+        let zero_slices_strides = [big_dim as i64, 1];
+        let zero_slices = TensorView::new(
+            onnx_runtime_ep_api::DevicePtr(std::ptr::NonNull::<f64>::dangling().as_ptr().cast()),
+            DataType::Float64,
+            &zero_slices_shape,
+            &zero_slices_strides,
+            DeviceId::cpu(),
+        );
+        let out_zero = UniqueKernel {
+            axis: Some(0),
+            sorted: true,
+            opset: 11,
+        }
+        .execute_kernel_sized(
+            &[zero_slices],
+            &[true, true, true, true],
+            onnx_runtime_ep_api::resources::KernelExecutionContext::new(None, None),
+        )
+        .unwrap();
+        assert_eq!(out_zero[0].as_ref().unwrap().shape, [0, big_dim]);
+        assert!(output_i64(out_zero[1].as_ref().unwrap()).is_empty());
+        assert!(output_i64(out_zero[2].as_ref().unwrap()).is_empty());
+        assert!(output_i64(out_zero[3].as_ref().unwrap()).is_empty());
+
+        //    (b) huge number of empty slices collapses to 1 group without allocating O(N) when
+        //        inverse_indices is not requested.
+        let many_slices = usize::try_from(i64::MAX).unwrap_or(usize::MAX >> 1);
+        let many_empty_shape = [many_slices, 0usize];
+        let many_empty_strides = [0i64, 1];
+        let many_empty = TensorView::new(
+            onnx_runtime_ep_api::DevicePtr(std::ptr::NonNull::<f32>::dangling().as_ptr().cast()),
+            DataType::Float32,
+            &many_empty_shape,
+            &many_empty_strides,
+            DeviceId::cpu(),
+        );
+        let out_many = UniqueKernel {
+            axis: Some(0),
+            sorted: true,
+            opset: 11,
+        }
+        .execute_kernel_sized(
+            &[many_empty],
+            &[true, true, false, true],
+            onnx_runtime_ep_api::resources::KernelExecutionContext::new(None, None),
+        )
+        .unwrap();
+        assert_eq!(out_many[0].as_ref().unwrap().shape, [1, 0]);
+        assert_eq!(output_i64(out_many[1].as_ref().unwrap()), [0]);
+        assert!(out_many[2].is_none());
+        assert_eq!(
+            output_i64(out_many[3].as_ref().unwrap()),
+            [many_slices as i64]
+        );
+
+        //    (c) small number of empty slices with inverse_indices requested produces all zeros.
+        let small_empty = Owned::f32(&[4, 0], &[]);
+        let out_small = UniqueKernel {
+            axis: Some(0),
+            sorted: false,
+            opset: 11,
+        }
+        .execute_kernel_sized(
+            &[small_empty.view()],
+            &[true, true, true, true],
+            onnx_runtime_ep_api::resources::KernelExecutionContext::new(None, None),
+        )
+        .unwrap();
+        assert_eq!(out_small[0].as_ref().unwrap().shape, [1, 0]);
+        assert_eq!(output_i64(out_small[1].as_ref().unwrap()), [0]);
+        assert_eq!(output_i64(out_small[2].as_ref().unwrap()), [0, 0, 0, 0]);
+        assert_eq!(output_i64(out_small[3].as_ref().unwrap()), [4]);
     }
 }

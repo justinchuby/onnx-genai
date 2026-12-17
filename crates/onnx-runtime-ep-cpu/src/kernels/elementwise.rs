@@ -24,8 +24,7 @@ use super::add::{broadcast_apply, require_same_dtype};
 use super::check_arity;
 use super::simd_activations;
 use crate::dtype::{
-    ComputeDomain, FloatElem, NumericElem, to_dense, to_dense_f32_widen, to_dense_float,
-    write_dense, write_dense_float,
+    ComputeDomain, NumericElem, to_dense, to_dense_f32_widen, unsupported_dtype, write_dense,
 };
 use crate::strided::numel;
 use crate::{dispatch_arith, dispatch_float};
@@ -2003,14 +2002,6 @@ impl UnOp {
             UnOp::Tanh => "Tanh",
         }
     }
-
-    fn apply(self, x: f32) -> f32 {
-        match self {
-            UnOp::Sqrt => x.sqrt(),
-            UnOp::Erf => erf(x as f64) as f32,
-            UnOp::Tanh => x.tanh(),
-        }
-    }
 }
 
 /// A stateless unary elementwise kernel.
@@ -2064,21 +2055,31 @@ impl Kernel for UnaryKernel {
         // whole `Vec<T>`, then copied that into the output, and the per-element
         // `match` on the runtime `UnOp` blocked vectorisation of even the plain
         // f32 case.
-        if matches!(op, UnOp::Tanh | UnOp::Sqrt | UnOp::Erf) && inputs[0].dtype != DataType::Float64
-        {
-            let x = to_dense_f32_widen(op.name(), &inputs[0])?;
-            return simd_activations::write_mapped!(
+        if inputs[0].dtype == DataType::Float64 {
+            return super::unary_math::execute_typed_unary::<f64>(
                 op.name(),
+                &inputs[0],
                 &mut outputs[0],
-                &x,
-                |x, y| match op {
-                    UnOp::Tanh => simd_activations::tanh_f32_slice(x, y),
-                    UnOp::Sqrt => simd_activations::sqrt_f32_slice(x, y),
-                    UnOp::Erf => simd_activations::erf_f32_slice(x, y),
+                true,
+                move |v| match op {
+                    UnOp::Sqrt => v.sqrt(),
+                    UnOp::Erf => erf(v),
+                    UnOp::Tanh => v.tanh(),
                 },
             );
         }
-        dispatch_float!(inputs[0].dtype, op.name(), T => unary_typed::<T>(op, inputs, outputs))
+        if !matches!(
+            inputs[0].dtype,
+            DataType::Float16 | DataType::BFloat16 | DataType::Float32
+        ) {
+            return Err(unsupported_dtype(op.name(), inputs[0].dtype));
+        }
+        let x = to_dense_f32_widen(op.name(), &inputs[0])?;
+        simd_activations::write_mapped!(op.name(), &mut outputs[0], &x, |x, y| match op {
+            UnOp::Tanh => simd_activations::tanh_f32_slice(x, y),
+            UnOp::Sqrt => simd_activations::sqrt_f32_slice(x, y),
+            UnOp::Erf => simd_activations::erf_f32_slice(x, y),
+        },)
     }
 
     fn supports_strided_input(&self, _input_idx: usize) -> bool {
@@ -2092,22 +2093,6 @@ impl Kernel for UnaryKernel {
     fn estimated_flops(&self) -> Option<u64> {
         self.flops
     }
-}
-
-/// Dtype-generic unary map: widen each element to `f32`, apply the (unchanged)
-/// f32 transcendental, narrow back. Float dtypes only (ONNX defines `Sqrt`,
-/// `Erf`, `Tanh` over float16/float/double/bfloat16).
-fn unary_typed<T: FloatElem>(
-    op: UnOp,
-    inputs: &[TensorView],
-    outputs: &mut [TensorMut],
-) -> Result<()> {
-    let x = to_dense_float::<T>(&inputs[0])?;
-    let y: Vec<T> = x
-        .iter()
-        .map(|&v| T::from_f32(op.apply(v.to_f32())))
-        .collect();
-    write_dense_float::<T>(&mut outputs[0], &y)
 }
 
 /// Gauss error function. Delegates to the pure-Rust `libm::erf`, which is the
@@ -2192,6 +2177,42 @@ mod tests {
         let mut out = Owned::zeros_f32(&[2, 2]);
         run_bin(BinOp::Sub, &a, &b, &mut out);
         assert_eq!(out.to_f32(), vec![9., 18., 27., 36.]);
+    }
+
+    #[test]
+    fn sqrt_erf_tanh_preserve_float64_precision() {
+        let x_sqrt = Owned::f64(&[2], &[1.0e100, 1.0e-100]);
+        let mut y_sqrt = Owned::zeros(DataType::Float64, &[2]);
+        UnaryKernel {
+            op: UnOp::Sqrt,
+            flops: None,
+        }
+        .execute(&[x_sqrt.view()], &mut [y_sqrt.view_mut()])
+        .unwrap();
+        let ys = y_sqrt.to_f64();
+        assert!((ys[0] - 1.0e50).abs() <= 1.0e35);
+        assert!((ys[1] - 1.0e-50).abs() <= 1.0e-65);
+
+        let x_erf = Owned::f64(&[1], &[1.0e-100]);
+        let mut y_erf = Owned::zeros(DataType::Float64, &[1]);
+        UnaryKernel {
+            op: UnOp::Erf,
+            flops: None,
+        }
+        .execute(&[x_erf.view()], &mut [y_erf.view_mut()])
+        .unwrap();
+        let expected_erf = 2.0 / std::f64::consts::PI.sqrt() * 1.0e-100;
+        assert!((y_erf.to_f64()[0] - expected_erf).abs() <= 1.0e-114);
+
+        let x_tanh = Owned::f64(&[1], &[1.0e-20]);
+        let mut y_tanh = Owned::zeros(DataType::Float64, &[1]);
+        UnaryKernel {
+            op: UnOp::Tanh,
+            flops: None,
+        }
+        .execute(&[x_tanh.view()], &mut [y_tanh.view_mut()])
+        .unwrap();
+        assert!((y_tanh.to_f64()[0] - 1.0e-20).abs() <= 1.0e-34);
     }
 
     #[test]

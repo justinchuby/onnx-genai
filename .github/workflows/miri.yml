@@ -246,7 +246,9 @@ jobs:
               kernels::unsqueeze::tests::unsqueeze_validates_axes_duplicates_oob_host_and_uninit_miri \
               kernels::movement_ops::tests::trilu_and_size_parallel_inplace_uninit_extreme_k_and_host_miri \
               kernels::gather::tests::gather_and_affine_gather_parallel_uninit_aliased_and_host_miri \
-              kernels::gelu::tests::gelu_parallel_f64_inplace_aliased_attr_and_host_miri
+              kernels::gelu::tests::gelu_parallel_f64_inplace_aliased_attr_and_host_miri \
+              kernels::unary_math::tests::unary_math_f64_precision_parallel_inplace_int_neg_sign_and_host_miri \
+              kernels::unique::tests::unique_zero_copy_slices_axis_overflow_and_host_output_miri
           # The lib step above covers the pool's own unsafe. It does not cover
           # `tests/`, and that is the gap #1377 actually escaped through: every
           # other step in this lane is `--lib`, so an integration test could
