@@ -45,6 +45,7 @@ mod qwen;
 mod qwen2moe;
 mod qwen35;
 pub mod qwen4exp_facts;
+mod rwkv;
 pub use crate::models::decoder::BuiltModel;
 mod olmo;
 mod olmo2;
@@ -255,6 +256,7 @@ enum ResolvedKind {
     Lfm3(Box<crate::models::lfm3::Lfm3>),
     Sequential(Box<crate::models::sequential_hybrid::SequentialHybrid>),
     Encoder(Box<crate::models::encoder::NonCausalEncoder>),
+    Rwkv(Box<crate::models::rwkv::RwkvDecoder>),
     Hybrid {
         facts: Box<qwen4exp_facts::Qwen4ExpDefinition>,
         module: Box<crate::models::hybrid::HybridBackbone>,
@@ -269,6 +271,7 @@ impl ResolvedDecoder {
             ResolvedKind::Lfm3(module) => vec![&module.rotary_factors],
             ResolvedKind::Sequential(_)
             | ResolvedKind::Encoder(_)
+            | ResolvedKind::Rwkv(_)
             | ResolvedKind::Hybrid { .. } => Vec::new(),
         };
         let mut requirements = std::collections::BTreeMap::new();
@@ -431,6 +434,7 @@ impl ResolvedDecoder {
             ResolvedKind::Lfm3(module) => module.context,
             ResolvedKind::Sequential(module) => module.source_context(),
             ResolvedKind::Encoder(module) => module.source_context(),
+            ResolvedKind::Rwkv(module) => module.source_context(),
             ResolvedKind::Hybrid { facts, .. } => facts.geometry().context,
         }
     }
@@ -593,6 +597,7 @@ impl ResolvedDecoder {
                 module.build_with_logits_indices(task, limits, logits_indices_input)
             }
             ResolvedKind::Lfm3(module) => module.build(task, limits, logits_indices_input),
+            ResolvedKind::Rwkv(module) => module.build(task, limits, logits_indices_input),
             ResolvedKind::Encoder(_) => {
                 return Err(MobiusError::InvalidArgument(
                     "non-causal encoder / masked diffusion GGUF requires build_encoder() rather than the causal KV-cached decoder task".into(),
@@ -879,6 +884,13 @@ fn resolve_header_topology(
         })
     };
     if let Some(GgufMetadataValue::String(arch)) = index.metadata.get("general.architecture")
+        && rwkv::supports(arch)
+    {
+        return wrap(ResolvedKind::Rwkv(Box::new(rwkv::resolve(
+            index, arch, options,
+        )?)));
+    }
+    if let Some(GgufMetadataValue::String(arch)) = index.metadata.get("general.architecture")
         && encoder::supports(arch)
     {
         return wrap(ResolvedKind::Encoder(Box::new(encoder::resolve(
@@ -1087,6 +1099,8 @@ pub fn compiler_source_inputs() -> Vec<(&'static str, &'static [u8])> {
         ("gguf/deepseek2.rs", include_bytes!("deepseek2.rs")),
         ("gguf/encoder.rs", include_bytes!("encoder.rs")),
         ("models/encoder.rs", include_bytes!("../models/encoder.rs")),
+        ("gguf/rwkv.rs", include_bytes!("rwkv.rs")),
+        ("models/rwkv.rs", include_bytes!("../models/rwkv.rs")),
         ("gguf/modern_dense.rs", include_bytes!("modern_dense.rs")),
         ("gguf/modern_hybrid.rs", include_bytes!("modern_hybrid.rs")),
         ("gguf/modern_moe.rs", include_bytes!("modern_moe.rs")),

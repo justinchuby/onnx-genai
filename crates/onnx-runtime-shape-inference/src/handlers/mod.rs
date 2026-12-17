@@ -165,6 +165,33 @@ pub fn register_all(registry: &mut InferenceRegistry) {
             );
         }
     }
+    for op in [
+        onnx_runtime_ir::ai_ggml::RWKV_WKV6,
+        onnx_runtime_ir::ai_ggml::RWKV_WKV7,
+        onnx_runtime_ir::ai_ggml::GATED_LINEAR_ATTN,
+    ] {
+        registry.register(
+            onnx_runtime_ir::ai_ggml::DOMAIN,
+            op,
+            onnx_runtime_ir::ai_ggml::VERSION,
+            infer_ai_ggml_recurrent,
+        );
+    }
+    for op in [
+        onnx_runtime_ir::ai_ggml::DSV4_HC_COMB,
+        onnx_runtime_ir::ai_ggml::DSV4_HC_PRE,
+        onnx_runtime_ir::ai_ggml::DSV4_HC_PRE_GATED,
+        onnx_runtime_ir::ai_ggml::DSV4_HC_POST,
+        onnx_runtime_ir::ai_ggml::LIGHTNING_INDEXER,
+        onnx_runtime_ir::ai_ggml::TOP_K_MASK,
+    ] {
+        registry.register(
+            onnx_runtime_ir::ai_ggml::DOMAIN,
+            op,
+            onnx_runtime_ir::ai_ggml::VERSION,
+            infer_ai_ggml_dsa_hc,
+        );
+    }
     pooling::register(registry);
     for version in onnx_runtime_ir::roi_align::VERSIONS {
         registry.register("", "RoiAlign", version, roi_align::infer);
@@ -334,5 +361,104 @@ fn infer_ggml_same_shape(
         return Ok(());
     };
     ctx.set_output(0, dtype, shape.to_vec());
+    Ok(())
+}
+
+fn infer_ai_ggml_recurrent(
+    ctx: &mut crate::context::InferenceContext,
+) -> Result<(), crate::error::ShapeInferError> {
+    use onnx_runtime_ir::{DataType, ai_ggml};
+    let state_idx = match ctx.node.op_type.as_str() {
+        ai_ggml::RWKV_WKV6 => 5,
+        ai_ggml::RWKV_WKV7 => 6,
+        ai_ggml::GATED_LINEAR_ATTN => 4,
+        _ => return Ok(()),
+    };
+    if let Some(seq_shape) = ctx.input_shape(0) {
+        ctx.set_output(0, DataType::Float32, seq_shape.to_vec());
+    }
+    if let Some(state_shape) = ctx.input_shape(state_idx) {
+        ctx.set_output(1, DataType::Float32, state_shape.to_vec());
+    }
+    Ok(())
+}
+
+fn infer_ai_ggml_dsa_hc(
+    ctx: &mut crate::context::InferenceContext,
+) -> Result<(), crate::error::ShapeInferError> {
+    use crate::dim_expr::DimExpr;
+    use onnx_runtime_ir::{DataType, ai_ggml};
+    match ctx.node.op_type.as_str() {
+        ai_ggml::DSV4_HC_COMB => {
+            if let Some(mix_shape) = ctx.input_shape(0)
+                && mix_shape.len() == 2
+                && let Some(width) = mix_shape[1]
+                    .as_const()
+                    .and_then(|v| usize::try_from(v).ok())
+                && let Some(lanes) = width
+                    .checked_add(1)
+                    .map(usize::isqrt)
+                    .and_then(|r| r.checked_sub(1))
+                    .filter(|&n| n > 0 && n.checked_mul(n + 2) == Some(width))
+            {
+                ctx.set_output(
+                    0,
+                    DataType::Float32,
+                    vec![
+                        mix_shape[0].clone(),
+                        DimExpr::constant(lanes as i64),
+                        DimExpr::constant(lanes as i64),
+                    ],
+                );
+            }
+        }
+        ai_ggml::DSV4_HC_PRE | ai_ggml::DSV4_HC_PRE_GATED => {
+            if let (Some(dtype), Some(x_shape)) = (ctx.input_dtype(0), ctx.input_shape(0))
+                && x_shape.len() == 3
+            {
+                ctx.set_output(0, dtype, vec![x_shape[0].clone(), x_shape[2].clone()]);
+            }
+        }
+        ai_ggml::DSV4_HC_POST => {
+            if let (Some(dtype), Some(res_shape)) = (ctx.input_dtype(1), ctx.input_shape(1)) {
+                ctx.set_output(0, dtype, res_shape.to_vec());
+            }
+        }
+        ai_ggml::LIGHTNING_INDEXER => {
+            if let (Some(q_shape), Some(mask_shape)) = (ctx.input_shape(0), ctx.input_shape(3))
+                && q_shape.len() == 4
+                && mask_shape.len() == 3
+            {
+                ctx.set_output(
+                    0,
+                    DataType::Float32,
+                    vec![
+                        q_shape[0].clone(),
+                        q_shape[1].clone(),
+                        mask_shape[2].clone(),
+                    ],
+                );
+            }
+        }
+        ai_ggml::TOP_K_MASK => {
+            if let (Some(mask_dtype), Some(picks_shape), Some(mask_shape)) =
+                (ctx.input_dtype(1), ctx.input_shape(0), ctx.input_shape(1))
+                && picks_shape.len() == 4
+                && mask_shape.len() == 4
+            {
+                ctx.set_output(
+                    0,
+                    mask_dtype,
+                    vec![
+                        picks_shape[0].clone(),
+                        picks_shape[1].clone(),
+                        picks_shape[2].clone(),
+                        mask_shape[3].clone(),
+                    ],
+                );
+            }
+        }
+        _ => {}
+    }
     Ok(())
 }
