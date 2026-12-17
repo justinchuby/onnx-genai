@@ -217,7 +217,9 @@ pub(crate) fn diagnose_default_rejection(graph: &Graph) -> String {
                     bad.push(format!("Slice {} slot {s}", node.name));
                 }
             }
-            "Reshape" | "Expand" | "Tile" | "Pad" if !has_static_int64_param(graph, node, 1) => {
+            "Reshape" | "Expand" | "Tile" | "Pad" | "Split"
+                if !has_static_int64_param(graph, node, 1) =>
+            {
                 bad.push(format!("{} {} slot 1", node.op_type, node.name));
             }
             _ => {}
@@ -286,7 +288,8 @@ pub(crate) fn diagnose_source_rejection(graph: &Graph) -> String {
                     || crate::scatter::is_scatter_elements(node, version)
                     || crate::scatter::is_tensor_scatter(node, version)
                     || onnx_runtime_ir::packed_matmul::is_transposed_gemm(graph, node)
-                    || is_graph_conv1d_or_transpose(graph, node)
+                    || is_graph_conv_or_transpose(graph, node)
+                    || is_graph_resize(graph, node)
                     || (node.op_type == "ConstantOfShape"
                         && matches!(
                             node.outputs(),
@@ -323,6 +326,7 @@ pub(crate) fn diagnose_source_rejection(graph: &Graph) -> String {
                             | "Sin"
                             | "Softmax"
                             | "Softplus"
+                            | "Split"
                             | "Sqrt"
                             | "Sub"
                             | "Swish"
@@ -362,7 +366,9 @@ pub(crate) fn admits_default_whole_partition(graph: &Graph) -> bool {
                     return false;
                 }
             }
-            "Reshape" | "Expand" | "Tile" | "Pad" if !has_static_int64_param(graph, node, 1) => {
+            "Reshape" | "Expand" | "Tile" | "Pad" | "Split"
+                if !has_static_int64_param(graph, node, 1) =>
+            {
                 return false;
             }
             _ => {}
@@ -382,7 +388,7 @@ pub(crate) fn has_gpu_compute(graph: &Graph) -> bool {
             || crate::causal_conv::matches(node, version)
             || crate::linear_attention::matches(node, version)
             || onnx_runtime_ir::packed_matmul::is_transposed_gemm(graph, node)
-            || is_graph_conv1d_or_transpose(graph, node)
+            || is_graph_conv_or_transpose(graph, node)
             || (node.is_default_domain()
                 && matches!(
                     node.op_type.as_str(),
@@ -447,7 +453,8 @@ pub(crate) fn admits_source(graph: &Graph) -> bool {
                 || crate::scatter::is_scatter_elements(node, version)
                 || crate::scatter::is_tensor_scatter(node, version)
                 || onnx_runtime_ir::packed_matmul::is_transposed_gemm(graph, node)
-                || is_graph_conv1d_or_transpose(graph, node)
+                || is_graph_conv_or_transpose(graph, node)
+                || is_graph_resize(graph, node)
                 || (node.op_type == "ConstantOfShape"
                     && matches!(
                         node.outputs(),
@@ -484,6 +491,7 @@ pub(crate) fn admits_source(graph: &Graph) -> bool {
                         | "Sin"
                         | "Softmax"
                         | "Softplus"
+                        | "Split"
                         | "Sqrt"
                         | "Sub"
                         | "Swish"
@@ -2357,6 +2365,7 @@ fn compile_graph(
 
     let packed_cache_casts = packed_attention_casts(graph);
     let packed_update_casts = packed_scatter_casts(graph, aliased_outputs);
+    let half_conv_casts = half_conv_weight_casts(graph);
     // Identify single-row fixed-KV ScatterElements whose input and output alias
     // the exact same live MetalSharedTensor so we can omit the input port and
     // update only the single target row in place (O(head_dim) instead of O(ctx)).
@@ -5107,7 +5116,13 @@ MAIN_FUNCTION($0) {{
             continue;
         }
         if skipped_views.contains(&id)
-            || matches!(node.outputs(), [Some(output)] if packed_cache_casts.contains_key(output) || packed_update_casts.contains_key(output))
+            || matches!(
+                node.outputs(),
+                [Some(output)]
+                    if packed_cache_casts.contains_key(output)
+                        || packed_update_casts.contains_key(output)
+                        || half_conv_casts.contains_key(output)
+            )
         {
             continue;
         }
@@ -6416,6 +6431,15 @@ MAIN_FUNCTION($0) {{
             continue;
         }
         if node.is_default_domain()
+            && node.op_type == "Split"
+            && node.overload.is_empty()
+            && !node.has_runtime_artifact()
+            && !node.outputs().is_empty()
+        {
+            emit_graph_split(graph, &mut builder, &mut values, node, opset)?;
+            continue;
+        }
+        if node.is_default_domain()
             && node.op_type == "Pad"
             && node.overload.is_empty()
             && !node.has_runtime_artifact()
@@ -6483,8 +6507,9 @@ MAIN_FUNCTION($0) {{
         let mut inputs = Vec::with_capacity(node.inputs().len());
         let operands = if (is_static_view(node) && !runtime_gather)
             || graph_reduction(graph, node).is_some()
+            || is_graph_resize(graph, node)
         {
-            // Slice and Reshape parameters are compiler facts, not GPU ports.
+            // Slice, Reshape, Reduction, and Resize parameters are compiler facts, not GPU ports.
             &node.inputs()[..node.inputs().len().min(1)]
         } else {
             node.inputs()
@@ -6528,6 +6553,11 @@ MAIN_FUNCTION($0) {{
                 .flatten();
             let id = index_source
                 .or_else(|| packed_update_casts.get(&id))
+                .or_else(|| {
+                    (node.is_default_domain() && node.op_type == "Conv" && matches!(index, 1 | 2))
+                        .then(|| half_conv_casts.get(&id))
+                        .flatten()
+                })
                 .copied()
                 .unwrap_or(id);
             if !chunked.contains_key(&id) {
@@ -7043,11 +7073,15 @@ fn wire_shape(shape: &[usize]) -> Option<[i32; 4]> {
     if shape.len() <= 4 {
         return crate::bhwc(shape);
     }
-    let compact: Vec<_> = shape
+    let mut compact: Vec<_> = shape
         .iter()
         .copied()
         .filter(|&extent| extent != 1)
         .collect();
+    while compact.len() > 4 {
+        let leading = compact.remove(0);
+        compact[0] = leading.checked_mul(compact[0])?;
+    }
     crate::bhwc(&compact)
 }
 
@@ -7494,7 +7528,7 @@ fn l2_square_reduction(
 
 fn graph_reduction(graph: &Graph, node: &Node) -> Option<crate::reduction::Reduction> {
     let spec = crate::reduction::Reduction::for_node(node, graph.effective_opset(node)?)?;
-    (spec.graph_primitive().is_some() || spec.graph_int64_scan()).then_some(spec)
+    (spec.graph_primitive().is_some() || spec.graph_int64_scan() || spec.graph_l2()).then_some(spec)
 }
 
 pub(super) fn constant_i64(graph: &Graph, node: &Node, slot: usize) -> Result<Vec<i64>> {
@@ -7715,6 +7749,9 @@ fn emit_view(
             tuple.into_iter().enumerate().collect()
         };
         let kept = retained_axes(&shape);
+        if kept.len() > 4 {
+            return Err(unsupported(node, "Gather exceeds four non-unit axes"));
+        }
         let mut start = [0; 4];
         let mut end = input.shape();
         for &(axis, index) in &coordinates {
@@ -7777,6 +7814,11 @@ fn emit_view(
             ));
         }
         let target = tensor(graph, output)?.shape();
+        if dtype == DataType::Float32
+            && (retained_axes(&shape).len() > 4 || retained_axes(&expected).len() > 4)
+        {
+            return emit_nd_tile(builder, node, input, &shape, &expected, target);
+        }
         let input_wire = if dtype == DataType::Float32 {
             aligned_wire(&shape, &expected)
                 .ok_or_else(|| unsupported(node, "Tile alignment exceeds BHWC limits"))?
@@ -7867,6 +7909,9 @@ fn emit_view(
     } else {
         (0..shape.len()).collect()
     };
+    if axes.len() > 4 {
+        return Err(unsupported(node, "Slice exceeds four non-unit axes"));
+    }
     let unpack_axis = paired
         && plan
             .last()
@@ -7944,16 +7989,12 @@ fn emit_pad(
     use onnx_runtime_ir::Attribute;
     if graph.value(output).dtype() != DataType::Float32
         || opset < 11
-        || shape.len() > 4
         || !(2..=if opset >= 18 { 4 } else { 3 }).contains(&node.inputs().len())
         || !node.attributes.iter().all(|(key, attr)| {
             key == "mode" && matches!(attr, Attribute::String(mode) if mode == b"constant")
         })
     {
-        return Err(unsupported(
-            node,
-            "Pad requires rank at most four and constant FP32 padding",
-        ));
+        return Err(unsupported(node, "Pad requires constant FP32 padding"));
     }
     let pads = constant_i64(graph, node, 1)?;
     let axes = if node.inputs().get(3).is_some_and(Option::is_some) {
@@ -7970,7 +8011,7 @@ fn emit_pad(
         ));
     }
     let mut result = shape.to_vec();
-    let (mut before, mut after) = ([0; 4], [0; 4]);
+    let mut per_axis = vec![(0i32, 0i32); shape.len()];
     for (slot, axis) in axes.iter().copied().enumerate() {
         let extent = |pad| {
             i32::try_from(pad)
@@ -7980,9 +8021,7 @@ fn emit_pad(
         };
         let lo = extent(pads[slot])?;
         let hi = extent(pads[axes.len() + slot])?;
-        let wire = 4 - shape.len() + axis;
-        before[wire] = lo;
-        after[wire] = hi;
+        per_axis[axis] = (lo, hi);
         result[axis] += lo as usize + hi as usize;
     }
     if result != logical_shape(graph, output)? {
@@ -8016,7 +8055,40 @@ fn emit_pad(
     };
     match input {
         Some(input) if result == shape => Ok(input.clone()),
-        Some(input) => builder.pad(input, before, after, fill),
+        Some(input) => {
+            let kept = retained_axes(&result);
+            if kept.len() > 4 {
+                return Err(unsupported(node, "Pad output exceeds four non-unit axes"));
+            }
+            let (mut before, mut after) = ([0; 4], [0; 4]);
+            for (axis, &(lo, hi)) in per_axis.iter().enumerate() {
+                if let Some(slot) = kept.iter().position(|&k| k == axis) {
+                    let wire = 4 - kept.len() + slot;
+                    before[wire] = lo;
+                    after[wire] = hi;
+                } else if lo != 0 || hi != 0 {
+                    return Err(unsupported(node, "Pad cannot pad a dropped unit axis"));
+                }
+            }
+            let aligned = if shape.len() > 4 {
+                let wire = aligned_wire(shape, &result)
+                    .ok_or_else(|| unsupported(node, "Pad input alignment exceeds BHWC limits"))?;
+                if input.shape() == wire {
+                    input.clone()
+                } else {
+                    builder.reshape(input, wire)?
+                }
+            } else {
+                input.clone()
+            };
+            let padded = builder.pad(&aligned, before, after, fill)?;
+            let target = tensor(graph, output)?.shape();
+            if padded.shape() == target {
+                Ok(padded)
+            } else {
+                builder.reshape(&padded, target)
+            }
+        }
         None => {
             let target = tensor(graph, output)?;
             let scalar =
@@ -9732,14 +9804,8 @@ fn emit(
             None => None,
         };
         let shape = logical_shape(graph, data)?;
-        if shape.len() > 4 {
-            return Err(unsupported(
-                node,
-                "reduction requires a rank-four logical shape",
-            ));
-        }
-        let (mask, reduced_shape) = spec
-            .graph_axes(&shape, axes.as_deref())
+        let (mask, reduced_shape, collapsed) = spec
+            .graph_axes_collapsed(&shape, axes.as_deref())
             .map_err(|error| unsupported(node, error))?;
         if reduced_shape != logical_shape(graph, output)? {
             return Err(unsupported(
@@ -9748,16 +9814,48 @@ fn emit(
             ));
         }
         let result = if mask == 0 {
-            input.clone()
+            if spec.graph_l2()
+                && dtype == DataType::Float32
+                && !(shape.is_empty() && spec.is_noop_empty_axes())
+                && !(axes.as_deref().is_some_and(|a| a.is_empty()) && spec.is_noop_empty_axes())
+            {
+                // Scalar ReduceL2 (or empty-axes ReduceL2 with noop_with_empty_axes=0)
+                // still computes sqrt(x^2) = |x|, never returning negative values unchanged.
+                if shape.is_empty() {
+                    builder.unary(Unary::Abs, input)?
+                } else {
+                    input.clone()
+                }
+            } else {
+                input.clone()
+            }
         } else if dtype == DataType::Int64 {
+            if shape.len() > 4 {
+                return Err(unsupported(
+                    node,
+                    "INT64 reduction requires a rank-four logical shape",
+                ));
+            }
             spec.emit_graph_int64(builder, input, &shape, &reduced_shape, mask)
                 .map_err(|error| unsupported(node, error))?
         } else {
-            builder.reduce(
-                spec.graph_primitive().expect("admitted primitive"),
-                input,
-                mask,
-            )?
+            let collapsed_wire = crate::bhwc(&collapsed).ok_or_else(|| {
+                unsupported(node, "collapsed reduction shape exceeds BHWC limits")
+            })?;
+            let prepared = if input.shape() == collapsed_wire {
+                input.clone()
+            } else {
+                builder.reshape(input, collapsed_wire)?
+            };
+            if spec.graph_l2() {
+                emit_graph_reduce_l2(builder, &prepared, mask)?
+            } else {
+                builder.reduce(
+                    spec.graph_primitive().expect("admitted primitive"),
+                    &prepared,
+                    mask,
+                )?
+            }
         };
         let expected = tensor(graph, output)?.shape();
         return if result.shape() == expected {
@@ -9887,7 +9985,7 @@ fn emit(
             .input_values()
             .map(|id| logical_shape(graph, id))
             .collect::<Result<Vec<_>>>()?;
-        let spec = crate::region::Clip::new(node, version, &shapes)
+        let spec = crate::region::Clip::new_graph(node, version, &shapes)
             .ok_or_else(|| unsupported(node, "invalid Clip signature or nonscalar bounds"))?;
         if first != logical_shape(graph, output)? {
             return Err(unsupported(node, "Clip must preserve its input shape"));
@@ -9896,12 +9994,21 @@ fn emit(
             .emit_graph(builder, inputs)
             .map_err(|error| unsupported(node, error));
     }
-    if is_graph_conv1d_or_transpose(graph, node) {
-        return emit_graph_conv1d_or_transpose(graph, builder, node, inputs, output);
+    if is_graph_resize(graph, node) {
+        let [x] = inputs else {
+            return Err(unsupported(node, "Resize expects one data operand"));
+        };
+        return emit_graph_resize(graph, builder, node, x, output);
+    }
+    if is_graph_conv_or_transpose(graph, node) {
+        return emit_graph_conv_or_transpose(graph, builder, node, inputs, output, subgroup);
     }
     let rank = first.len();
     let kept = retained_axes(&first);
     let axis = |raw: i64| {
+        if kept.len() > 4 {
+            return None;
+        }
         let rank = rank as i64;
         let normalized = if raw < 0 { raw + rank } else { raw };
         kept.iter()
@@ -10168,15 +10275,20 @@ MAIN_FUNCTION($0) {{
                     "Transpose shape differs from the declaration",
                 ));
             }
-            let shift = 4 - kept.len();
-            let mut axes = [0, 1, 2, 3];
-            let logical = perm
-                .into_iter()
-                .filter_map(|axis| kept.iter().position(|&index| index == axis as usize));
-            for (target, index) in axes[shift..].iter_mut().zip(logical) {
-                *target = (shift + index) as u32;
+            if kept.len() > 4 || retained_axes(&shape).len() > 4 {
+                let target = tensor(graph, output)?.shape();
+                emit_nd_transpose(builder, node, x, &first, &shape, &perm, target)
+            } else {
+                let shift = 4 - kept.len();
+                let mut axes = [0, 1, 2, 3];
+                let logical = perm
+                    .into_iter()
+                    .filter_map(|axis| kept.iter().position(|&index| index == axis as usize));
+                for (target, index) in axes[shift..].iter_mut().zip(logical) {
+                    *target = (shift + index) as u32;
+                }
+                builder.transpose(x, axes)
             }
-            builder.transpose(x, axes)
         }
         _ => {
             return Err(unsupported(
@@ -10228,9 +10340,9 @@ pub(crate) fn prepare(api: Api, graph: &Graph) -> Result<Box<dyn Kernel>> {
     prepare_concrete(api, graph)
 }
 
-/// Whole-graph admission for rank-3 ungrouped FP32 1D `Conv` and 1D
-/// `ConvTranspose` (e.g. Oobleck / HiFi-GAN / EnCodec audio decoders).
-fn is_graph_conv1d_or_transpose(graph: &Graph, node: &Node) -> bool {
+/// Whole-graph admission for ungrouped FP32 1D `Conv`/`ConvTranspose` (rank 3)
+/// and ungrouped FP32 2D/3D `Conv` (rank 4/5, including `Cast(BF16|FP16->F32) -> Conv`).
+fn is_graph_conv_or_transpose(graph: &Graph, node: &Node) -> bool {
     if !node.is_default_domain()
         || !matches!(node.op_type.as_str(), "Conv" | "ConvTranspose")
         || !matches!(node.inputs().len(), 2 | 3)
@@ -10257,8 +10369,20 @@ fn is_graph_conv1d_or_transpose(graph: &Graph, node: &Node) -> bool {
     {
         return false;
     }
-    let is_rank3 = |v: &onnx_runtime_ir::Value| v.tensor_shape().is_some_and(|s| s.len() == 3);
-    if !is_rank3(xv) || !is_rank3(wv) || !is_rank3(yv) {
+    let (Some(xs), Some(ws), Some(ys)) = (xv.tensor_shape(), wv.tensor_shape(), yv.tensor_shape())
+    else {
+        return false;
+    };
+    let rank = xs.len();
+    if ws.len() != rank || ys.len() != rank {
+        return false;
+    }
+    let rank_ok = if node.op_type == "ConvTranspose" {
+        rank == 3
+    } else {
+        matches!(rank, 3..=5)
+    };
+    if !rank_ok {
         return false;
     }
     if node.attr("group").and_then(|a| a.as_int()).unwrap_or(1) != 1 {
@@ -10281,6 +10405,934 @@ fn is_graph_conv1d_or_transpose(graph: &Graph, node: &Node) -> bool {
         return false;
     }
     true
+}
+
+fn half_conv_cast_input(graph: &Graph, value: ValueId) -> Option<(ValueId, DataType)> {
+    if graph.value(value).dtype() != DataType::Float32 || graph.outputs().contains(&value) {
+        return None;
+    }
+    let prod_id = graph.value(value).producer()?;
+    let prod = graph.node(prod_id);
+    if !prod.is_default_domain()
+        || prod.op_type != "Cast"
+        || !prod.overload.is_empty()
+        || prod.has_runtime_artifact()
+    {
+        return None;
+    }
+    let ([Some(raw_id)], [Some(out_id)]) = (prod.inputs(), prod.outputs()) else {
+        return None;
+    };
+    if *out_id != value {
+        return None;
+    }
+    let raw_dtype = graph.value(*raw_id).dtype();
+    if !matches!(raw_dtype, DataType::BFloat16 | DataType::Float16) {
+        return None;
+    }
+    let raw_shape = logical_shape(graph, *raw_id).ok()?;
+    let numel = onnx_runtime_ir::checked_numel(&raw_shape)?;
+    if numel == 0 || !numel.is_multiple_of(2) {
+        return None;
+    }
+    Some((*raw_id, raw_dtype))
+}
+
+fn half_conv_weight_source(graph: &Graph, value: ValueId) -> Option<(ValueId, DataType)> {
+    let (raw_id, raw_dtype) = half_conv_cast_input(graph, value)?;
+    let uses = graph.uses(value);
+    if uses.is_empty() {
+        return None;
+    }
+    let ok = uses.iter().all(|&(consumer_id, slot)| {
+        let consumer = graph.node(consumer_id);
+        slot == 1
+            && is_graph_conv_or_transpose(graph, consumer)
+            && consumer.op_type == "Conv"
+            && consumer
+                .inputs()
+                .first()
+                .copied()
+                .flatten()
+                .and_then(|x_id| graph.value(x_id).tensor_shape())
+                .is_some_and(|s| matches!(s.len(), 4..=5))
+    });
+    ok.then_some((raw_id, raw_dtype))
+}
+
+/// Identifies `Cast(BF16|FP16 -> F32)` outputs consumed exclusively as weight
+/// or bias operands of rank-4/5 ungrouped `Conv` nodes so whole-graph lowering
+/// binds the raw half-precision port directly into `emit_graph_conv3d_half`.
+/// Bias casts are only elided when every consumer Conv actually fuses its weight.
+fn half_conv_source(graph: &Graph, value: ValueId) -> Option<(ValueId, DataType)> {
+    if let Some(found) = half_conv_weight_source(graph, value) {
+        return Some(found);
+    }
+    let (raw_id, raw_dtype) = half_conv_cast_input(graph, value)?;
+    let uses = graph.uses(value);
+    if uses.is_empty() {
+        return None;
+    }
+    let ok = uses.iter().all(|&(consumer_id, slot)| {
+        let consumer = graph.node(consumer_id);
+        if !is_graph_conv_or_transpose(graph, consumer)
+            || consumer.op_type != "Conv"
+            || !matches!(slot, 1 | 2)
+        {
+            return false;
+        }
+        let Some(Some(x_id)) = consumer.inputs().first() else {
+            return false;
+        };
+        if !graph
+            .value(*x_id)
+            .tensor_shape()
+            .is_some_and(|s| matches!(s.len(), 4..=5))
+        {
+            return false;
+        }
+        if slot == 2 {
+            // Bias can remain half only when the Conv weight itself actually fuses.
+            consumer
+                .inputs()
+                .get(1)
+                .copied()
+                .flatten()
+                .and_then(|w_id| half_conv_weight_source(graph, w_id))
+                .is_some()
+        } else {
+            true
+        }
+    });
+    ok.then_some((raw_id, raw_dtype))
+}
+
+fn half_conv_weight_casts(graph: &Graph) -> HashMap<ValueId, ValueId> {
+    let mut casts = HashMap::new();
+    for node in graph.nodes().values() {
+        if !is_graph_conv_or_transpose(graph, node) || node.op_type != "Conv" {
+            continue;
+        }
+        for slot in [1usize, 2usize] {
+            if let Some(Some(id)) = node.inputs().get(slot)
+                && let Some((raw_id, _)) = half_conv_source(graph, *id)
+            {
+                casts.insert(*id, raw_id);
+            }
+        }
+    }
+    casts
+}
+
+fn emit_graph_conv_or_transpose(
+    graph: &Graph,
+    builder: &mut Builder,
+    node: &Node,
+    inputs: &[Value],
+    output: ValueId,
+    subgroup: bool,
+) -> Result<Value> {
+    let x_shape = logical_shape(graph, node.inputs()[0].unwrap())?;
+    match x_shape.len() {
+        3 => emit_graph_conv1d_or_transpose(graph, builder, node, inputs, output),
+        4 | 5 if node.op_type == "Conv" => {
+            emit_graph_conv2d_or_3d(graph, builder, node, inputs, output, subgroup)
+        }
+        _ => Err(unsupported(node, "unsupported Conv rank")),
+    }
+}
+
+fn emit_graph_conv2d_or_3d(
+    graph: &Graph,
+    builder: &mut Builder,
+    node: &Node,
+    inputs: &[Value],
+    output: ValueId,
+    subgroup: bool,
+) -> Result<Value> {
+    let (x, w, bias) = match inputs {
+        [x, w] => (x, w, None),
+        [x, w, b] => (x, w, Some(b)),
+        _ => return Err(unsupported(node, "Conv expects 2 or 3 inputs")),
+    };
+    let x_id = node.inputs()[0].unwrap();
+    let w_id = node.inputs()[1].unwrap();
+    let b_id = node.inputs().get(2).copied().flatten();
+    let x_shape = logical_shape(graph, x_id)?;
+    let w_shape = logical_shape(graph, w_id)?;
+    let y_shape = logical_shape(graph, output)?;
+    let spatial_rank = x_shape.len() - 2;
+    let (batch, ic, id, ih, iw, oc, w_ic, kd, kh, kw, out_b, out_oc, od, oh, ow) =
+        match (x_shape.as_slice(), w_shape.as_slice(), y_shape.as_slice()) {
+            ([b, ic, ih, iw], [oc, wic, kh, kw], [ob, ooc, oh, ow]) => (
+                *b, *ic, 1usize, *ih, *iw, *oc, *wic, 1usize, *kh, *kw, *ob, *ooc, 1usize, *oh, *ow,
+            ),
+            ([b, ic, id, ih, iw], [oc, wic, kd, kh, kw], [ob, ooc, od, oh, ow]) => (
+                *b, *ic, *id, *ih, *iw, *oc, *wic, *kd, *kh, *kw, *ob, *ooc, *od, *oh, *ow,
+            ),
+            _ => return Err(unsupported(node, "Conv expects rank 4 or 5 tensors")),
+        };
+    if batch == 0
+        || out_b != batch
+        || ic == 0
+        || w_ic != ic
+        || oc == 0
+        || out_oc != oc
+        || id == 0
+        || ih == 0
+        || iw == 0
+        || kd == 0
+        || kh == 0
+        || kw == 0
+        || od == 0
+        || oh == 0
+        || ow == 0
+    {
+        return Err(unsupported(node, "Conv dimension mismatch or empty tensor"));
+    }
+    let read_spatial = |name: &str, default: i64| -> Result<[i32; 3]> {
+        let vals = node
+            .attr(name)
+            .and_then(|a| a.as_ints())
+            .map(|v| v.to_vec())
+            .unwrap_or_else(|| vec![default; spatial_rank]);
+        if vals.len() != spatial_rank {
+            return Err(unsupported(node, format!("Conv invalid {name} length")));
+        }
+        let to_i32 = |v: i64| {
+            i32::try_from(v)
+                .ok()
+                .filter(|&n| n > 0)
+                .ok_or_else(|| unsupported(node, format!("Conv invalid {name}")))
+        };
+        if spatial_rank == 2 {
+            Ok([1, to_i32(vals[0])?, to_i32(vals[1])?])
+        } else {
+            Ok([to_i32(vals[0])?, to_i32(vals[1])?, to_i32(vals[2])?])
+        }
+    };
+    let strides = read_spatial("strides", 1)?;
+    let dilations = read_spatial("dilations", 1)?;
+    let pads_raw = node
+        .attr("pads")
+        .and_then(|a| a.as_ints())
+        .map(|v| v.to_vec())
+        .unwrap_or_else(|| vec![0; spatial_rank * 2]);
+    if pads_raw.len() != spatial_rank * 2 {
+        return Err(unsupported(node, "Conv invalid pads length"));
+    }
+    let pad_i32 = |v: i64| {
+        i32::try_from(v)
+            .ok()
+            .filter(|&n| n >= 0)
+            .ok_or_else(|| unsupported(node, "Conv negative pad"))
+    };
+    let (pads_before, pads_after) = if spatial_rank == 2 {
+        (
+            [0, pad_i32(pads_raw[0])?, pad_i32(pads_raw[1])?],
+            [0, pad_i32(pads_raw[2])?, pad_i32(pads_raw[3])?],
+        )
+    } else {
+        (
+            [
+                pad_i32(pads_raw[0])?,
+                pad_i32(pads_raw[1])?,
+                pad_i32(pads_raw[2])?,
+            ],
+            [
+                pad_i32(pads_raw[3])?,
+                pad_i32(pads_raw[4])?,
+                pad_i32(pads_raw[5])?,
+            ],
+        )
+    };
+    let in_dhw = [
+        i32::try_from(id).map_err(|_| unsupported(node, "Conv id overflow"))?,
+        i32::try_from(ih).map_err(|_| unsupported(node, "Conv ih overflow"))?,
+        i32::try_from(iw).map_err(|_| unsupported(node, "Conv iw overflow"))?,
+    ];
+    let k_dhw = [
+        i32::try_from(kd).map_err(|_| unsupported(node, "Conv kd overflow"))?,
+        i32::try_from(kh).map_err(|_| unsupported(node, "Conv kh overflow"))?,
+        i32::try_from(kw).map_err(|_| unsupported(node, "Conv kw overflow"))?,
+    ];
+    let out_dhw = [
+        i32::try_from(od).map_err(|_| unsupported(node, "Conv od overflow"))?,
+        i32::try_from(oh).map_err(|_| unsupported(node, "Conv oh overflow"))?,
+        i32::try_from(ow).map_err(|_| unsupported(node, "Conv ow overflow"))?,
+    ];
+    for d in 0..3 {
+        let eff_k = (k_dhw[d] as i64 - 1) * dilations[d] as i64 + 1;
+        let numer = in_dhw[d] as i64 + pads_before[d] as i64 + pads_after[d] as i64 - eff_k;
+        if numer < 0 || numer / strides[d] as i64 + 1 != out_dhw[d] as i64 {
+            return Err(unsupported(node, "Conv output shape mismatch"));
+        }
+    }
+    let b_i32 = i32::try_from(batch).map_err(|_| unsupported(node, "Conv batch overflow"))?;
+    let ic_i32 = i32::try_from(ic).map_err(|_| unsupported(node, "Conv ic overflow"))?;
+    let oc_i32 = i32::try_from(oc).map_err(|_| unsupported(node, "Conv oc overflow"))?;
+    let id_ih = in_dhw[0]
+        .checked_mul(in_dhw[1])
+        .ok_or_else(|| unsupported(node, "Conv id*ih overflow"))?;
+    let x_4d = builder.reshape(x, [b_i32, ic_i32, id_ih, in_dhw[2]])?;
+
+    let conv_out = if let Some((_, w_dtype)) = half_conv_source(graph, w_id) {
+        let bias_arg = match (bias, b_id) {
+            (Some(b_val), Some(bid)) => {
+                if let Some((_, b_dtype)) = half_conv_source(graph, bid) {
+                    Some((b_val.clone(), b_dtype))
+                } else {
+                    Some((
+                        builder.reshape(b_val, [1, oc_i32, 1, 1])?,
+                        DataType::Float32,
+                    ))
+                }
+            }
+            _ => None,
+        };
+        let bias_ref = bias_arg.as_ref().map(|(v, dt)| (v, *dt));
+        crate::region::spatial::emit_graph_conv3d_half(
+            builder,
+            subgroup,
+            &x_4d,
+            w,
+            bias_ref,
+            w_dtype,
+            in_dhw,
+            k_dhw,
+            out_dhw,
+            strides,
+            dilations,
+            pads_before,
+            oc_i32,
+        )?
+    } else {
+        let kd_kh = k_dhw[0]
+            .checked_mul(k_dhw[1])
+            .ok_or_else(|| unsupported(node, "Conv kd*kh overflow"))?;
+        let w_4d = builder.reshape(w, [oc_i32, ic_i32, kd_kh, k_dhw[2]])?;
+        let b_4d = bias
+            .map(|b_val| builder.reshape(b_val, [1, oc_i32, 1, 1]))
+            .transpose()?;
+        crate::region::spatial::emit_graph_conv3d(
+            builder,
+            subgroup,
+            &x_4d,
+            &w_4d,
+            b_4d.as_ref(),
+            in_dhw,
+            k_dhw,
+            out_dhw,
+            strides,
+            dilations,
+            pads_before,
+            1,
+        )?
+    };
+    let target = tensor(graph, output)?.shape();
+    if conv_out.shape() == target {
+        Ok(conv_out)
+    } else {
+        builder.reshape(&conv_out, target)
+    }
+}
+
+fn constant_f32_vec(graph: &Graph, node: &Node, slot: usize) -> Result<Vec<f32>> {
+    let id = node.inputs().get(slot).copied().flatten().ok_or_else(|| {
+        unsupported(
+            node,
+            format!("input slot {slot} requires a constant 1D FP32 parameter"),
+        )
+    })?;
+    if let Some(WeightRef::Inline(tensor)) = graph.initializers().get(&id)
+        && graph.is_constant_initializer(id)
+    {
+        if tensor.dtype != DataType::Float32
+            || tensor.dims.len() != 1
+            || tensor.checked_expected_bytes() != Some(tensor.data.len())
+        {
+            return Err(unsupported(
+                node,
+                format!("input slot {slot} has invalid FP32 parameter storage"),
+            ));
+        }
+        return onnx_runtime_ir::read_vec_le::<f32>(&tensor.data)
+            .map_err(|error| unsupported(node, error));
+    }
+    if let Some(producer_id) = graph.value(id).producer() {
+        let producer = graph.node(producer_id);
+        if producer.is_default_domain() && producer.op_type == "Constant" {
+            if let Some(onnx_runtime_ir::Attribute::Tensor(tensor)) = producer.attr("value") {
+                if tensor.dtype != DataType::Float32
+                    || tensor.dims.len() != 1
+                    || tensor.checked_expected_bytes() != Some(tensor.data.len())
+                {
+                    return Err(unsupported(
+                        node,
+                        format!("input slot {slot} has invalid Constant FP32 parameter storage"),
+                    ));
+                }
+                return onnx_runtime_ir::read_vec_le::<f32>(&tensor.data)
+                    .map_err(|error| unsupported(node, error));
+            }
+            if let Some(onnx_runtime_ir::Attribute::Floats(values)) = producer.attr("value_floats")
+            {
+                return Ok(values.clone());
+            }
+        }
+    }
+    Err(unsupported(
+        node,
+        format!("input slot {slot} requires a constant 1D FP32 parameter"),
+    ))
+}
+
+fn is_graph_resize(graph: &Graph, node: &Node) -> bool {
+    if !node.is_default_domain()
+        || node.op_type != "Resize"
+        || !node.overload.is_empty()
+        || node.has_runtime_artifact()
+        || graph.effective_opset(node).unwrap_or(0) < 11
+        || node.outputs().len() != 1
+    {
+        return false;
+    }
+    let (Some(Some(x_id)), Some(Some(y_id))) = (node.inputs().first(), node.outputs().first())
+    else {
+        return false;
+    };
+    if graph.value(*x_id).dtype() != DataType::Float32
+        || graph.value(*y_id).dtype() != DataType::Float32
+    {
+        return false;
+    }
+    let mode = node
+        .attr("mode")
+        .and_then(|a| a.as_str())
+        .unwrap_or("nearest");
+    if mode != "nearest" {
+        return false;
+    }
+    let coord_mode = node
+        .attr("coordinate_transformation_mode")
+        .and_then(|a| a.as_str())
+        .unwrap_or("half_pixel");
+    if !matches!(
+        coord_mode,
+        "asymmetric" | "half_pixel" | "pytorch_half_pixel" | "align_corners"
+    ) {
+        return false;
+    }
+    let nearest_mode = node
+        .attr("nearest_mode")
+        .and_then(|a| a.as_str())
+        .unwrap_or("round_prefer_floor");
+    if !matches!(nearest_mode, "floor" | "ceil" | "round_prefer_floor") {
+        return false;
+    }
+    if node.attr("axes").is_some()
+        || node
+            .attr("keep_aspect_ratio_policy")
+            .and_then(|a| a.as_str())
+            .is_some_and(|s| s != "stretch")
+        || node
+            .attr("antialias")
+            .and_then(|a| a.as_int())
+            .is_some_and(|v| v != 0)
+        || node
+            .attr("exclude_outside")
+            .and_then(|a| a.as_int())
+            .is_some_and(|v| v != 0)
+    {
+        return false;
+    }
+    let has_scales = node.inputs().get(2).copied().flatten().is_some();
+    let has_sizes = node.inputs().get(3).copied().flatten().is_some();
+    if !has_scales && !has_sizes {
+        return false;
+    }
+    if has_scales && constant_f32_vec(graph, node, 2).is_err() {
+        return false;
+    }
+    if has_sizes && !has_static_int64_param(graph, node, 3) {
+        return false;
+    }
+    true
+}
+
+fn emit_graph_resize(
+    graph: &Graph,
+    builder: &mut Builder,
+    node: &Node,
+    x: &Value,
+    output: ValueId,
+) -> Result<Value> {
+    let x_id = node.inputs()[0].unwrap();
+    let in_shape = logical_shape(graph, x_id)?;
+    let out_shape = logical_shape(graph, output)?;
+    if in_shape.len() != out_shape.len() || in_shape.contains(&0) || out_shape.contains(&0) {
+        return Err(unsupported(node, "Resize rank mismatch or empty shape"));
+    }
+    let scales: Vec<f32> = if node.inputs().get(2).copied().flatten().is_some() {
+        let s = constant_f32_vec(graph, node, 2)?;
+        if s.len() != in_shape.len() || s.iter().any(|&v| !v.is_finite() || v <= 0.0) {
+            return Err(unsupported(node, "Resize invalid scales"));
+        }
+        s
+    } else {
+        let sizes = constant_i64(graph, node, 3)?;
+        if sizes.len() != in_shape.len() {
+            return Err(unsupported(node, "Resize invalid sizes"));
+        }
+        in_shape
+            .iter()
+            .zip(&sizes)
+            .map(|(&i, &o)| o as f32 / i as f32)
+            .collect()
+    };
+    let kept = retained_axes(&out_shape);
+    if kept.len() > 4 {
+        return Err(unsupported(node, "Resize exceeds four non-unit axes"));
+    }
+    let in_wire = aligned_wire(&in_shape, &out_shape)
+        .ok_or_else(|| unsupported(node, "Resize input exceeds BHWC limits"))?;
+    let out_wire = tensor(graph, output)?.shape();
+    let x_aligned = if x.shape() == in_wire {
+        x.clone()
+    } else {
+        builder.reshape(x, in_wire)?
+    };
+    let mut wire_scales = [1.0f32; 4];
+    for (slot, &axis) in kept.iter().enumerate() {
+        wire_scales[4 - kept.len() + slot] = scales[axis];
+    }
+    let coord_mode = node
+        .attr("coordinate_transformation_mode")
+        .and_then(|a| a.as_str())
+        .unwrap_or("half_pixel");
+    let nearest_mode = node
+        .attr("nearest_mode")
+        .and_then(|a| a.as_str())
+        .unwrap_or("round_prefer_floor");
+    let map_expr = |out_var: &str, in_dim: i32, out_dim: i32, scale: f32| -> String {
+        if in_dim == out_dim && scale == 1.0 {
+            return out_var.to_string();
+        }
+        let raw = match coord_mode {
+            "asymmetric" => format!("(float({out_var}) / {scale:.9e}f)"),
+            "half_pixel" => format!("((float({out_var}) + 0.5f) / {scale:.9e}f - 0.5f)"),
+            "pytorch_half_pixel" => {
+                if out_dim > 1 {
+                    format!("((float({out_var}) + 0.5f) / {scale:.9e}f - 0.5f)")
+                } else {
+                    "0.0f".to_string()
+                }
+            }
+            "align_corners" => {
+                if out_dim > 1 {
+                    format!(
+                        "(float({out_var}) * float({in_m1}) / float({out_m1}))",
+                        in_m1 = in_dim - 1,
+                        out_m1 = out_dim - 1
+                    )
+                } else {
+                    "0.0f".to_string()
+                }
+            }
+            _ => unreachable!("validated coord_mode"),
+        };
+        let rounded = match nearest_mode {
+            "floor" => format!("int(floor({raw}))"),
+            "ceil" => format!("int(ceil({raw}))"),
+            "round_prefer_floor" => format!("int(ceil({raw} - 0.5f))"),
+            _ => unreachable!("validated nearest_mode"),
+        };
+        format!("clamp({rounded}, 0, {})", in_dim - 1)
+    };
+    let [ib, ih, iw, ic] = in_wire;
+    let [ob, oh, ow, oc] = out_wire;
+    let mb = map_expr("ob", ib, ob, wire_scales[0]);
+    let my = map_expr("oy", ih, oh, wire_scales[1]);
+    let mx = map_expr("ox", iw, ow, wire_scales[2]);
+    let mc = map_expr("oc", ic, oc, wire_scales[3]);
+    let slices = (oc as usize).div_ceil(4) as u32;
+    let shader = format!(
+        r#"
+MAIN_FUNCTION($0) {{
+  int os = ucl::GetGlobalId<0>();
+  int ox = ucl::GetGlobalId<1>();
+  int ob_oy = ucl::GetGlobalId<2>();
+  int ob = ob_oy / {oh};
+  int oy = ob_oy % {oh};
+  if (os >= args.output.Slices() || ox >= {ow} || ob >= {ob}) return;
+  int ib = {mb};
+  int iy = {my};
+  int ix = {mx};
+  float4 res = ucl::Init<float4>(0.0f);
+  for (int lane = 0; lane < 4; ++lane) {{
+    int oc = os * 4 + lane;
+    if (oc >= {oc}) break;
+    int ic_i = {mc};
+    res[lane] = args.src.Read(ix, iy, ic_i / 4, ib)[ic_i % 4];
+  }}
+  args.output.Write(res, ox, oy, os, ob);
+}}
+"#
+    );
+    // SAFETY: coordinates are clamped to `[0, in_dim - 1]` and output writes are bounds-checked.
+    let res = unsafe {
+        builder.shader(
+            &shader,
+            &[(c"src", &x_aligned)],
+            &[(c"output", Tensor::new(out_wire, Scalar::F32)?)],
+            Some([slices, ow as u32, (ob * oh) as u32]),
+            None,
+        )
+    }?;
+    Ok(res[0].clone())
+}
+
+fn emit_graph_split(
+    graph: &Graph,
+    builder: &mut Builder,
+    values: &mut HashMap<ValueId, Value>,
+    node: &Node,
+    opset: u64,
+) -> Result<()> {
+    if opset < 11 {
+        return Err(unsupported(node, "Split requires opset >= 11"));
+    }
+    let Some(Some(input_id)) = node.inputs().first() else {
+        return Err(unsupported(node, "Split missing data input"));
+    };
+    let dtype = graph.value(*input_id).dtype();
+    if !matches!(dtype, DataType::Float32 | DataType::Int64 | DataType::Bool) {
+        return Err(unsupported(node, "Split requires FP32, INT64, or BOOL"));
+    }
+    let shape = logical_shape(graph, *input_id)?;
+    let rank = shape.len();
+    let raw_axis = node.attr("axis").and_then(|a| a.as_int()).unwrap_or(0);
+    let axis = onnx_runtime_ir::squeeze::normalize_axes(&[raw_axis], rank)
+        .map_err(|error| unsupported(node, error))?[0];
+    let num_outputs = node.outputs().len();
+    if let Some(attr_n) = node.attr("num_outputs").and_then(|a| a.as_int())
+        && attr_n as usize != num_outputs
+    {
+        return Err(unsupported(
+            node,
+            "Split num_outputs disagrees with output count",
+        ));
+    }
+    let extent = shape[axis];
+    let sizes: Vec<usize> = if node.inputs().get(1).copied().flatten().is_some() {
+        constant_i64(graph, node, 1)?
+            .into_iter()
+            .map(|v| usize::try_from(v).map_err(|_| unsupported(node, "negative Split size")))
+            .collect::<Result<Vec<_>>>()?
+    } else if let Some(attr_split) = node.attr("split").and_then(|a| a.as_ints()) {
+        attr_split
+            .iter()
+            .map(|&v| usize::try_from(v).map_err(|_| unsupported(node, "negative Split size")))
+            .collect::<Result<Vec<_>>>()?
+    } else {
+        let chunk = extent.div_ceil(num_outputs);
+        let mut remaining = extent;
+        (0..num_outputs)
+            .map(|_| {
+                let take = remaining.min(chunk);
+                remaining -= take;
+                take
+            })
+            .collect()
+    };
+    if sizes.len() != num_outputs || sizes.iter().sum::<usize>() != extent {
+        return Err(unsupported(node, "Split sizes do not partition axis"));
+    }
+    let kept = if dtype == DataType::Float32 {
+        retained_axes(&shape)
+    } else {
+        (0..rank).collect()
+    };
+    if kept.len() > 4 {
+        return Err(unsupported(node, "Split exceeds four non-unit axes"));
+    }
+    let input = bind_value(graph, builder, values, *input_id)?;
+    let mut offset = 0usize;
+    for (slot, &size) in sizes.iter().enumerate() {
+        let Some(out_id) = node.outputs()[slot] else {
+            offset += size;
+            continue;
+        };
+        if graph.value(out_id).dtype() != dtype {
+            return Err(unsupported(node, "Split output dtype mismatch"));
+        }
+        let mut expected = shape.clone();
+        expected[axis] = size;
+        if expected != logical_shape(graph, out_id)? || size == 0 {
+            return Err(unsupported(node, "Split output shape mismatch or empty"));
+        }
+        let target = tensor(graph, out_id)?.shape();
+        let sliced = if size == extent {
+            input.clone()
+        } else {
+            let wire_pos = kept
+                .iter()
+                .position(|&a| a == axis)
+                .ok_or_else(|| unsupported(node, "Split axis not retained in wire shape"))?;
+            let wire_axis = 4 - kept.len() + wire_pos;
+            let words = if dtype == DataType::Int64 && wire_axis == 3 {
+                2
+            } else {
+                1
+            };
+            let mut start = [0; 4];
+            let mut end = input.shape();
+            start[wire_axis] = i32::try_from(offset * words)
+                .map_err(|_| unsupported(node, "Split start overflow"))?;
+            end[wire_axis] = i32::try_from((offset + size) * words)
+                .map_err(|_| unsupported(node, "Split end overflow"))?;
+            builder.slice(&input, start, end, [1; 4])?
+        };
+        let result = if sliced.shape() == target {
+            sliced
+        } else {
+            builder.reshape(&sliced, target)?
+        };
+        values.insert(out_id, result);
+        offset += size;
+    }
+    Ok(())
+}
+
+fn emit_graph_reduce_l2(builder: &mut Builder, input: &Value, mask: u32) -> Result<Value> {
+    let [b, h, w, c] = input.shape();
+    let slices = (c as usize).div_ceil(4) as u32;
+    // Fast single-pass coalesced ReduceL2 shader when reducing a single non-C axis
+    // (`b`, `h`, or `w`), keeping `s = C/4` 100% coalesced with zero squared scratch tensor.
+    if mask.count_ones() == 1 && (mask & 8) == 0 {
+        let (out_shape, grid, shader) = match mask {
+            1 => (
+                [1, h, w, c],
+                [slices, w as u32, h as u32],
+                format!(
+                    r#"
+MAIN_FUNCTION($0) {{
+  int s = ucl::GetGlobalId<0>();
+  int x = ucl::GetGlobalId<1>();
+  int y = ucl::GetGlobalId<2>();
+  if (s >= args.output.Slices() || x >= {w} || y >= {h}) return;
+  float4 acc = ucl::Init<float4>(0.0f);
+  for (int bi = 0; bi < {b}; ++bi) {{
+    float4 v = args.src.Read(x, y, s, bi);
+    acc += v * v;
+  }}
+  float4 res = sqrt(acc);
+  args.output.Write(res, x, y, s, 0);
+}}
+"#
+                ),
+            ),
+            2 => (
+                [b, 1, w, c],
+                [slices, w as u32, b as u32],
+                format!(
+                    r#"
+MAIN_FUNCTION($0) {{
+  int s = ucl::GetGlobalId<0>();
+  int x = ucl::GetGlobalId<1>();
+  int bi = ucl::GetGlobalId<2>();
+  if (s >= args.output.Slices() || x >= {w} || bi >= {b}) return;
+  float4 acc = ucl::Init<float4>(0.0f);
+  for (int yi = 0; yi < {h}; ++yi) {{
+    float4 v = args.src.Read(x, yi, s, bi);
+    acc += v * v;
+  }}
+  float4 res = sqrt(acc);
+  args.output.Write(res, x, 0, s, bi);
+}}
+"#
+                ),
+            ),
+            4 => (
+                [b, h, 1, c],
+                [slices, h as u32, b as u32],
+                format!(
+                    r#"
+MAIN_FUNCTION($0) {{
+  int s = ucl::GetGlobalId<0>();
+  int yi = ucl::GetGlobalId<1>();
+  int bi = ucl::GetGlobalId<2>();
+  if (s >= args.output.Slices() || yi >= {h} || bi >= {b}) return;
+  float4 acc = ucl::Init<float4>(0.0f);
+  for (int xi = 0; xi < {w}; ++xi) {{
+    float4 v = args.src.Read(xi, yi, s, bi);
+    acc += v * v;
+  }}
+  float4 res = sqrt(acc);
+  args.output.Write(res, 0, yi, s, bi);
+}}
+"#
+                ),
+            ),
+            _ => unreachable!("validated mask"),
+        };
+        // SAFETY: grid coordinates and loop bounds match exact `[b, h, w, c]` extents.
+        let res = unsafe {
+            builder.shader(
+                &shader,
+                &[(c"src", input)],
+                &[(c"output", Tensor::new(out_shape, Scalar::F32)?)],
+                Some(grid),
+                None,
+            )
+        }?;
+        return Ok(res[0].clone());
+    }
+    let sq = builder.binary(Binary::Mul, input, input)?;
+    let sum = builder.reduce(crate::drift::builder::Reduction::Sum, &sq, mask)?;
+    builder.unary(Unary::Sqrt, &sum)
+}
+
+fn row_major_strides(dims: &[usize]) -> Result<Vec<i32>> {
+    let mut strides = vec![1i32; dims.len()];
+    let mut acc = 1usize;
+    for i in (0..dims.len()).rev() {
+        strides[i] =
+            i32::try_from(acc).map_err(|_| invalid("high-rank tensor stride exceeds i32 range"))?;
+        acc = acc
+            .checked_mul(dims[i])
+            .ok_or_else(|| invalid("high-rank tensor element count overflows"))?;
+    }
+    if acc > i32::MAX as usize {
+        return Err(invalid("high-rank tensor element count exceeds i32 range"));
+    }
+    Ok(strides)
+}
+
+fn emit_nd_tile(
+    builder: &mut Builder,
+    node: &Node,
+    input: &Value,
+    in_dims: &[usize],
+    out_dims: &[usize],
+    out_wire: [i32; 4],
+) -> Result<Value> {
+    let in_strides = row_major_strides(in_dims).map_err(|e| unsupported(node, e))?;
+    let out_strides = row_major_strides(out_dims).map_err(|e| unsupported(node, e))?;
+    let [_ib, ih, iw, ic] = input.shape();
+    let [ob, oh, ow, oc] = out_wire;
+    let mut coord_map = String::new();
+    for d in 0..out_dims.len() {
+        let os = out_strides[d];
+        let id = in_dims[d] as i32;
+        let is = in_strides[d];
+        coord_map.push_str(&format!(
+            "    {{ int coord = rem / {os}; rem -= coord * {os}; in_flat += (coord % {id}) * {is}; }}\n"
+        ));
+    }
+    let slices = (oc as usize).div_ceil(4) as u32;
+    let shader = format!(
+        r#"
+MAIN_FUNCTION($0) {{
+  int os = ucl::GetGlobalId<0>();
+  int ox = ucl::GetGlobalId<1>();
+  int ob_oy = ucl::GetGlobalId<2>();
+  int ob = ob_oy / {oh};
+  int oy = ob_oy % {oh};
+  if (os >= args.output.Slices() || ox >= {ow} || ob >= {ob}) return;
+  float4 res = ucl::Init<float4>(0.0f);
+  int base_flat = ((ob * {oh} + oy) * {ow} + ox) * {oc} + os * 4;
+  for (int lane = 0; lane < 4; ++lane) {{
+    int c_lane = os * 4 + lane;
+    if (c_lane >= {oc}) break;
+    int rem = base_flat + lane;
+    int in_flat = 0;
+{coord_map}    int ic_i = in_flat % {ic};
+    int t = in_flat / {ic};
+    int ix_i = t % {iw};
+    t /= {iw};
+    int iy_i = t % {ih};
+    int ib_i = t / {ih};
+    res[lane] = args.src.Read(ix_i, iy_i, ic_i / 4, ib_i)[ic_i % 4];
+  }}
+  args.output.Write(res, ox, oy, os, ob);
+}}
+"#
+    );
+    // SAFETY: `in_flat` is bounded by input numel and output indices are bounds-checked.
+    let res = unsafe {
+        builder.shader(
+            &shader,
+            &[(c"src", input)],
+            &[(c"output", Tensor::new(out_wire, Scalar::F32)?)],
+            Some([slices, ow as u32, (ob * oh) as u32]),
+            None,
+        )
+    }?;
+    Ok(res[0].clone())
+}
+
+fn emit_nd_transpose(
+    builder: &mut Builder,
+    node: &Node,
+    input: &Value,
+    in_dims: &[usize],
+    out_dims: &[usize],
+    perm: &[i64],
+    out_wire: [i32; 4],
+) -> Result<Value> {
+    let in_strides = row_major_strides(in_dims).map_err(|e| unsupported(node, e))?;
+    let out_strides = row_major_strides(out_dims).map_err(|e| unsupported(node, e))?;
+    let [_ib, ih, iw, ic] = input.shape();
+    let [ob, oh, ow, oc] = out_wire;
+    let mut coord_map = String::new();
+    for (d, &src_axis) in perm.iter().enumerate() {
+        let os = out_strides[d];
+        let is = in_strides[src_axis as usize];
+        coord_map.push_str(&format!(
+            "    {{ int coord = rem / {os}; rem -= coord * {os}; in_flat += coord * {is}; }}\n"
+        ));
+    }
+    let slices = (oc as usize).div_ceil(4) as u32;
+    let shader = format!(
+        r#"
+MAIN_FUNCTION($0) {{
+  int os = ucl::GetGlobalId<0>();
+  int ox = ucl::GetGlobalId<1>();
+  int ob_oy = ucl::GetGlobalId<2>();
+  int ob = ob_oy / {oh};
+  int oy = ob_oy % {oh};
+  if (os >= args.output.Slices() || ox >= {ow} || ob >= {ob}) return;
+  float4 res = ucl::Init<float4>(0.0f);
+  int base_flat = ((ob * {oh} + oy) * {ow} + ox) * {oc} + os * 4;
+  for (int lane = 0; lane < 4; ++lane) {{
+    int c_lane = os * 4 + lane;
+    if (c_lane >= {oc}) break;
+    int rem = base_flat + lane;
+    int in_flat = 0;
+{coord_map}    int ic_i = in_flat % {ic};
+    int t = in_flat / {ic};
+    int ix_i = t % {iw};
+    t /= {iw};
+    int iy_i = t % {ih};
+    int ib_i = t / {ih};
+    res[lane] = args.src.Read(ix_i, iy_i, ic_i / 4, ib_i)[ic_i % 4];
+  }}
+  args.output.Write(res, ox, oy, os, ob);
+}}
+"#
+    );
+    // SAFETY: `perm` is a validated bijection so `in_flat` is strictly within input bounds.
+    let res = unsafe {
+        builder.shader(
+            &shader,
+            &[(c"src", input)],
+            &[(c"output", Tensor::new(out_wire, Scalar::F32)?)],
+            Some([slices, ow as u32, (ob * oh) as u32]),
+            None,
+        )
+    }?;
+    Ok(res[0].clone())
 }
 
 fn emit_graph_conv1d_bias(
@@ -10516,11 +11568,29 @@ MAIN_FUNCTION($0) {{
         };
     }
 
-    // Case 2: im2col + GPU GEMM (fast tiled Metal matmul). When `ic * kw * ow`
-    // exceeds 16M floats (e.g. final 48 kHz waveform layers with L=36480),
-    // chunk along `ow` into <=16M-element tiles and concat outputs so scratch
-    // stays <=64 MiB while running at full GEMM throughput.
+    // Case 2: im2col + GPU GEMM (fast tiled Metal matmul). Only materialize zero-padded
+    // im2col entries when there are no padded taps OR weights are constant finite initializers
+    // (preserving IEEE-754 `0 * Inf` semantics for runtime weights with padded borders).
+    let last_tap = (ow as i64 - 1)
+        .checked_mul(sw as i64)
+        .and_then(|a| a.checked_add((kw as i64 - 1).checked_mul(dw as i64)?));
+    let no_pad_taps = pl == 0 && last_tap.is_some_and(|t| t < iw as i64);
+    let weights_finite_const = node
+        .inputs()
+        .get(1)
+        .copied()
+        .flatten()
+        .filter(|&id| graph.is_constant_initializer(id))
+        .and_then(|id| graph.initializers().get(&id))
+        .is_some_and(|wref| match wref {
+            WeightRef::Inline(td) if td.dtype == DataType::Float32 => td
+                .data
+                .chunks_exact(4)
+                .all(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]).is_finite()),
+            _ => false,
+        });
     if batch == 1
+        && (no_pad_taps || weights_finite_const)
         && let Some(ic_kw) = ic.checked_mul(kw)
         && ic_kw > 0
         && ic_kw <= 16_000_000 / 64
