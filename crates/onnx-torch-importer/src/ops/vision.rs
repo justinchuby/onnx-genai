@@ -389,6 +389,15 @@ fn lower_upsample(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<Vec<Val
         ctx.bool_arg("align_corners", 2, Some(false))?
     };
 
+    if is_aa && align_corners {
+        return Err(ctx.err(
+            "antialiased upsample (`_upsample_*_aa`) with `align_corners=true` is not supported: \
+             PyTorch's antialiased `align_corners=True` filter support and center differ from ONNX \
+             `Resize(antialias=1, coordinate_transformation_mode=\"align_corners\")`; use \
+             `align_corners=False` or non-antialiased `interpolate` instead",
+        ));
+    }
+
     // Non-aligned linear/cubic and nearest_exact all use `half_pixel` to match PyTorch 2.15
     // (including length-1 output averaging on linear interpolation).
     let coord_mode = if is_nearest_exact {
@@ -517,10 +526,14 @@ fn lower_upsample(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<Vec<Val
         attrs.push(("nearest_mode", Attribute::String(b"floor".to_vec())));
     }
     if is_bicubic {
-        attrs.push(("cubic_coeff_a", Attribute::Float(-0.75)));
+        // PyTorch uses Pillow's `-0.5` cubic kernel for antialiased bicubic downsampling and
+        // `-0.75` for non-antialiased bicubic interpolation.
+        let coeff = if is_aa { -0.5 } else { -0.75 };
+        attrs.push(("cubic_coeff_a", Attribute::Float(coeff)));
     }
     if is_aa {
         attrs.push(("antialias", Attribute::Int(1)));
+        attrs.push(("exclude_outside", Attribute::Int(1)));
     }
 
     let mut out = ctx.builder.emit1("Resize", inputs, dt, attrs);

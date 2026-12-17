@@ -1,5 +1,5 @@
 //! Lowering for residual ATen operators using ONNX opset 29 native ops (`BitCast`,
-//! `LogCumSumExp`, `Unique`, `CenterCropPad`, `com.microsoft::CDist`, `Det`, `STFT`,
+//! `LogCumSumExp`, `Unique`, `CenterCropPad`, `Det`, `STFT`,
 //! `Compress`, `TopK`, `ScatterElements`, `ScatterND`, etc.).
 
 use onnx_runtime_ir::{Attribute, DataType, ValueId};
@@ -19,7 +19,7 @@ pub fn supports(target: &str) -> bool {
             | "aten.copysign.Scalar"
             // Cumulative / scan ops (opset 29+)
             | "aten.logcumsumexp.default"
-            // Pairwise distance (com.microsoft::CDist + general Lp)
+            // Pairwise distance (standard ONNX Lp reduction)
             | "aten._cdist_forward.default"
             | "aten.cdist.default"
             // Unique & consecutive unique
@@ -303,9 +303,8 @@ fn lower_logcumsumexp(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
     Ok(vec![ctx.builder.log_cum_sum_exp(x, dim)])
 }
 
-/// Lower `aten._cdist_forward` / `aten.cdist`:
-/// uses `com.microsoft::CDist(metric="euclidean")` for rank-2 Euclidean distance (`p == 2.0`)
-/// and general Lp reduction for all other `p` or batched rank >= 3 inputs.
+/// Lower `aten._cdist_forward` / `aten.cdist` using standard ONNX opset-29 operators
+/// (for both 2-D and batched rank >= 3 inputs across `p == 0`, `1`, `2`, `+inf`, and general `p`).
 fn lower_cdist(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
     let x1 = ctx.tensor_arg("x1", 0)?;
     let x2 = ctx.tensor_arg("x2", 1)?;
@@ -313,27 +312,20 @@ fn lower_cdist(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
     let dt = ctx.builder.dtype(x1);
     let x2 = ctx.builder.cast(x2, dt);
 
-    // Emit native `com.microsoft::CDist` for 2-D Euclidean distance (p == 2.0).
-    if (p - 2.0).abs() == 0.0 && ctx.builder.rank(x1) == Some(2) && ctx.builder.rank(x2) == Some(2)
-    {
-        let x1_f64 = ctx.builder.cast(x1, DataType::Float64);
-        let x2_f64 = ctx.builder.cast(x2, DataType::Float64);
-        let out_f64 = ctx.builder.emit_domain(
-            "com.microsoft",
-            1,
-            "CDist",
-            vec![Some(x1_f64), Some(x2_f64)],
-            &[DataType::Float64],
-            vec![("metric", Attribute::String(b"euclidean".to_vec()))],
-        )[0];
-        return Ok(vec![ctx.builder.cast(out_f64, dt)]);
-    }
-
     let x1_u = ctx.builder.unsqueeze(x1, &[-2]);
     let x2_u = ctx.builder.unsqueeze(x2, &[-3]);
     let raw_diff = ctx.builder.sub(x1_u, x2_u);
-    let diff = ctx.builder.abs(raw_diff);
     let last_ax = ctx.builder.const_i64_vec(&[-1]);
+
+    if (p - 2.0).abs() == 0.0 {
+        let sq = ctx.builder.mul(raw_diff, raw_diff);
+        let sum_sq = ctx
+            .builder
+            .reduce("ReduceSum", sq, Some(last_ax), false, false);
+        return Ok(vec![ctx.builder.sqrt(sum_sq)]);
+    }
+
+    let diff = ctx.builder.abs(raw_diff);
 
     if p == 0.0 {
         let zero = ctx.builder.const_scalar(0.0, dt)?;
@@ -1079,12 +1071,10 @@ fn lower_histc(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
     )])
 }
 
-/// Run ONNX `TopK(largest, sorted=1)` across all PyTorch dtypes cleanly on CPU EP:
-/// - `Int32` and float dtypes (`Float16`/`BFloat16`/`Float32`/`Float64`) pass directly to `TopK`.
-/// - `Bool` and narrow integers (`Int8`/`Int16`/`Uint8`/`Uint16`) widen losslessly to `Int32`
-///   for `TopK` and convert/gather back to exact original dtype.
-/// - `Int64`/`Uint32`/`Uint64` sort via `Float64` key (CPU EP `TopK` does not yet implement
-///   native `Int64`) and gather exact original-dtype values via `GatherElements`.
+/// Run ONNX `TopK(largest, sorted=1)` across all PyTorch dtypes cleanly:
+/// - All numeric dtypes (floats and signed/unsigned integers including `Int64` and `Int32`) pass
+///   directly to native `TopK` without lossy float widening.
+/// - `Bool` (which ONNX `TopK` does not accept) casts to `Int32` for `TopK` and casts values back.
 pub(crate) fn topk_sorted(
     ctx: &mut LoweringCtx<'_, '_>,
     x: ValueId,
@@ -1098,7 +1088,7 @@ pub(crate) fn topk_sorted(
         ("largest", Attribute::Int(i64::from(largest))),
         ("sorted", Attribute::Int(1)),
     ];
-    if dt.is_float() || dt == DataType::Int32 {
+    if dt != DataType::Bool {
         let outs = ctx.builder.emit(
             "TopK",
             vec![Some(x), Some(k_1d)],
@@ -1107,24 +1097,14 @@ pub(crate) fn topk_sorted(
         );
         return (outs[0], outs[1]);
     }
-    let key_dt = match dt {
-        DataType::Bool | DataType::Int8 | DataType::Int16 | DataType::Uint8 | DataType::Uint16 => {
-            DataType::Int32
-        }
-        _ => DataType::Float64,
-    };
-    let x_key = ctx.builder.cast(x, key_dt);
+    let x_key = ctx.builder.cast(x, DataType::Int32);
     let outs = ctx.builder.emit(
         "TopK",
         vec![Some(x_key), Some(k_1d)],
-        &[key_dt, DataType::Int64],
+        &[DataType::Int32, DataType::Int64],
         attrs,
     );
-    let exact_vals = if dt == DataType::Bool {
-        ctx.builder.cast(outs[0], DataType::Bool)
-    } else {
-        ctx.builder.gather_elements(x, outs[1], axis)
-    };
+    let exact_vals = ctx.builder.cast(outs[0], DataType::Bool);
     (exact_vals, outs[1])
 }
 
