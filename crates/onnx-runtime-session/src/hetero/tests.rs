@@ -576,7 +576,7 @@ fn onnx_float_attr(name: &str, value: f32) -> onnx::AttributeProto {
     onnx::AttributeProto {
         name: name.to_string(),
         r#type: onnx::attribute_proto::AttributeType::Float as i32,
-        f: value,
+        f: Some(value),
         ..Default::default()
     }
 }

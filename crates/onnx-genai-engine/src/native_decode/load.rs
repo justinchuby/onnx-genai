@@ -1601,6 +1601,8 @@ impl NativeDecodeSession {
             && session.device_id().device_type != DeviceType::Cuda
             && !has_plugin_fused
             && compact_gqa.is_empty()
+            && compressed_state.is_empty()
+            && !state_bindings.has_bounded_replacement()
             && io
                 .and_then(|abi| super::prefix_window::Binding::resolve(session.graph(), abi))
                 .is_none()

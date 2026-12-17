@@ -12,6 +12,11 @@
 //! [`super::q8_k::q5_k_row_scalar`].
 use super::error;
 use super::q8_k::{ACTIVATION_BYTES, QK_K, ROWS8};
+#[cfg(target_arch = "x86_64")]
+use super::rows8_common::{self, GEMM_ROWS4, GEMM_ROWS8};
+use super::rows8_common::{
+    Rows8Kernels, f16_le, f32_le, parallel_repack_groups, strip_q8_k_rows8, u32_le,
+};
 use onnx_runtime_ep_api::Result;
 
 const Q5_K_BYTES: usize = 176;
@@ -25,9 +30,6 @@ const QH_OFFSET: usize = 1216;
 /// 32-bit high-bit masks `qh` (256 B).
 pub(super) const Q5_K_ROWS8_BYTES: usize = 32 + 32 + 64 + 64 + 1024 + 256;
 
-pub(super) const GEMM_ROWS4: usize = 4;
-pub(super) const GEMM_ROWS8: usize = 8;
-
 /// Repacked byte count for `floor(N / 8) * 8` leading `Q5_K` rows; `None` when
 /// `N < 8` or `K == 0` or dimensions overflow.
 pub(super) fn q5_k_rows8_bytes(k: usize, n: usize) -> Option<usize> {
@@ -37,11 +39,6 @@ pub(super) fn q5_k_rows8_bytes(k: usize, n: usize) -> Option<usize> {
     (n / ROWS8)
         .checked_mul(k.div_ceil(QK_K))?
         .checked_mul(Q5_K_ROWS8_BYTES)
-}
-
-#[inline]
-fn f16_le(bytes: &[u8], off: usize) -> f32 {
-    half::f16::from_le_bytes([bytes[off], bytes[off + 1]]).to_f32()
 }
 
 #[inline]
@@ -126,37 +123,10 @@ pub(super) fn repack_q5_k_rows8(
     let row_stride = blocks * Q5_K_BYTES;
     let group_bytes = blocks * Q5_K_ROWS8_BYTES;
     let groups = n / ROWS8;
-    #[cfg(not(miri))]
-    if groups >= 16 && !crate::kernels::decoded_projection::in_explicit_rayon_pool() {
-        let target_addr = target.as_mut_ptr() as usize;
-        crate::task_runtime::for_each_range(groups, 4, |g_start, g_end| {
-            for group_index in g_start..g_end {
-                // SAFETY: disjoint `[group_index * group_bytes .. +group_bytes]` ranges.
-                let group_out = unsafe {
-                    std::slice::from_raw_parts_mut(
-                        (target_addr as *mut u8).add(group_index * group_bytes),
-                        group_bytes,
-                    )
-                };
-                repack_one_group(packed, row_stride, group_index, group_out);
-            }
-        });
-        return Ok(());
-    }
-    for (group_index, group_out) in target.chunks_exact_mut(group_bytes).enumerate() {
+    parallel_repack_groups(target, group_bytes, groups, |group_index, group_out| {
         repack_one_group(packed, row_stride, group_index, group_out);
-    }
+    });
     Ok(())
-}
-
-#[inline]
-fn f32_le(bytes: &[u8], off: usize) -> f32 {
-    f32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
-}
-
-#[inline]
-fn u32_le(bytes: &[u8], off: usize) -> u32 {
-    u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
 }
 
 #[inline]
@@ -233,20 +203,7 @@ mod simd {
     use std::arch::x86_64::*;
 
     #[inline]
-    pub(super) fn has_avx512_vnni() -> bool {
-        std::arch::is_x86_feature_detected!("avx512f")
-            && std::arch::is_x86_feature_detected!("avx512bw")
-            && std::arch::is_x86_feature_detected!("avx512vl")
-            && std::arch::is_x86_feature_detected!("avx512vnni")
-    }
-
-    #[inline]
-    pub(super) fn has_avx2() -> bool {
-        std::arch::is_x86_feature_detected!("avx2")
-    }
-
-    #[inline]
-    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,avx2")]
     unsafe fn combine_block_avx512(
         bp: *const u8,
         ap: *const u8,
@@ -263,7 +220,47 @@ mod simd {
     }
 
     #[inline]
-    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,avx2")]
+    unsafe fn fold_pair_scales_mins_avx512(
+        bp: *const u8,
+        pair: usize,
+        acc: __m512i,
+        bsums: &[__m256i; 8],
+        scaled: &mut __m256i,
+        min_sum: &mut __m256i,
+    ) {
+        let sub_lo = 2 * pair;
+        let sub_hi = 2 * pair + 1;
+        let sc_lo = _mm256_cvtepu8_epi32(unsafe {
+            _mm_loadl_epi64(bp.add(SCALES_OFFSET + 8 * sub_lo).cast())
+        });
+        let sc_hi = _mm256_cvtepu8_epi32(unsafe {
+            _mm_loadl_epi64(bp.add(SCALES_OFFSET + 8 * sub_hi).cast())
+        });
+        let mn_lo = _mm256_cvtepu8_epi32(unsafe {
+            _mm_loadl_epi64(bp.add(MINS_OFFSET + 8 * sub_lo).cast())
+        });
+        let mn_hi = _mm256_cvtepu8_epi32(unsafe {
+            _mm_loadl_epi64(bp.add(MINS_OFFSET + 8 * sub_hi).cast())
+        });
+        *scaled = _mm256_add_epi32(
+            *scaled,
+            _mm256_add_epi32(
+                _mm256_mullo_epi32(sc_lo, _mm512_castsi512_si256(acc)),
+                _mm256_mullo_epi32(sc_hi, _mm512_extracti64x4_epi64::<1>(acc)),
+            ),
+        );
+        *min_sum = _mm256_add_epi32(
+            *min_sum,
+            _mm256_add_epi32(
+                _mm256_mullo_epi32(mn_lo, bsums[sub_lo]),
+                _mm256_mullo_epi32(mn_hi, bsums[sub_hi]),
+            ),
+        );
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,avx2")]
     unsafe fn bsum_sub_vec(ap: *const u8) -> [__m256i; 8] {
         let bptr = unsafe { ap.add(4 + QK_K).cast::<i16>() };
         let mut out = [_mm256_setzero_si256(); 8];
@@ -276,7 +273,7 @@ mod simd {
     }
 
     #[inline]
-    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,avx2")]
     unsafe fn unpack_q5_pair(bp: *const u8, pair: usize, t: usize) -> __m512i {
         let m0f = _mm256_set1_epi8(0x0f);
         let bit16 = _mm512_set1_epi8(0x10);
@@ -298,7 +295,7 @@ mod simd {
         _mm512_or_si512(q4, hi)
     }
 
-    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,avx2")]
     pub(super) unsafe fn q5_k_rows8_avx512(group: &[u8], activations: &[u8]) -> [f32; ROWS8] {
         let mut sums = _mm256_setzero_ps();
         let zero256 = _mm256_setzero_si256();
@@ -326,36 +323,16 @@ mod simd {
                     let a_pair = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(a_lo), a_hi);
                     acc_pair = _mm512_dpbusd_epi32(acc_pair, q5, a_pair);
                 }
-                let sub_lo = 2 * pair;
-                let sub_hi = 2 * pair + 1;
-                let dot_lo = _mm512_castsi512_si256(acc_pair);
-                let dot_hi = _mm512_extracti64x4_epi64::<1>(acc_pair);
-                let sc_lo = _mm256_cvtepu8_epi32(unsafe {
-                    _mm_loadl_epi64(bp.add(SCALES_OFFSET + 8 * sub_lo).cast())
-                });
-                let sc_hi = _mm256_cvtepu8_epi32(unsafe {
-                    _mm_loadl_epi64(bp.add(SCALES_OFFSET + 8 * sub_hi).cast())
-                });
-                let mn_lo = _mm256_cvtepu8_epi32(unsafe {
-                    _mm_loadl_epi64(bp.add(MINS_OFFSET + 8 * sub_lo).cast())
-                });
-                let mn_hi = _mm256_cvtepu8_epi32(unsafe {
-                    _mm_loadl_epi64(bp.add(MINS_OFFSET + 8 * sub_hi).cast())
-                });
-                scaled = _mm256_add_epi32(
-                    scaled,
-                    _mm256_add_epi32(
-                        _mm256_mullo_epi32(sc_lo, dot_lo),
-                        _mm256_mullo_epi32(sc_hi, dot_hi),
-                    ),
-                );
-                min_sum = _mm256_add_epi32(
-                    min_sum,
-                    _mm256_add_epi32(
-                        _mm256_mullo_epi32(mn_lo, bsums[sub_lo]),
-                        _mm256_mullo_epi32(mn_hi, bsums[sub_hi]),
-                    ),
-                );
+                unsafe {
+                    fold_pair_scales_mins_avx512(
+                        bp,
+                        pair,
+                        acc_pair,
+                        &bsums,
+                        &mut scaled,
+                        &mut min_sum,
+                    );
+                }
             }
             sums = unsafe { combine_block_avx512(bp, ap, scaled, min_sum, sums) };
         }
@@ -364,7 +341,7 @@ mod simd {
         out
     }
 
-    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,avx2")]
     pub(super) unsafe fn q5_k_rows16_avx512(
         g0: &[u8],
         g1: &[u8],
@@ -404,61 +381,10 @@ mod simd {
                     acc0 = _mm512_dpbusd_epi32(acc0, q5_0, a_pair);
                     acc1 = _mm512_dpbusd_epi32(acc1, q5_1, a_pair);
                 }
-                let sub_lo = 2 * pair;
-                let sub_hi = 2 * pair + 1;
-                let sc0_lo = _mm256_cvtepu8_epi32(unsafe {
-                    _mm_loadl_epi64(bp0.add(SCALES_OFFSET + 8 * sub_lo).cast())
-                });
-                let sc0_hi = _mm256_cvtepu8_epi32(unsafe {
-                    _mm_loadl_epi64(bp0.add(SCALES_OFFSET + 8 * sub_hi).cast())
-                });
-                let mn0_lo = _mm256_cvtepu8_epi32(unsafe {
-                    _mm_loadl_epi64(bp0.add(MINS_OFFSET + 8 * sub_lo).cast())
-                });
-                let mn0_hi = _mm256_cvtepu8_epi32(unsafe {
-                    _mm_loadl_epi64(bp0.add(MINS_OFFSET + 8 * sub_hi).cast())
-                });
-                scaled0 = _mm256_add_epi32(
-                    scaled0,
-                    _mm256_add_epi32(
-                        _mm256_mullo_epi32(sc0_lo, _mm512_castsi512_si256(acc0)),
-                        _mm256_mullo_epi32(sc0_hi, _mm512_extracti64x4_epi64::<1>(acc0)),
-                    ),
-                );
-                min0 = _mm256_add_epi32(
-                    min0,
-                    _mm256_add_epi32(
-                        _mm256_mullo_epi32(mn0_lo, bsums[sub_lo]),
-                        _mm256_mullo_epi32(mn0_hi, bsums[sub_hi]),
-                    ),
-                );
-
-                let sc1_lo = _mm256_cvtepu8_epi32(unsafe {
-                    _mm_loadl_epi64(bp1.add(SCALES_OFFSET + 8 * sub_lo).cast())
-                });
-                let sc1_hi = _mm256_cvtepu8_epi32(unsafe {
-                    _mm_loadl_epi64(bp1.add(SCALES_OFFSET + 8 * sub_hi).cast())
-                });
-                let mn1_lo = _mm256_cvtepu8_epi32(unsafe {
-                    _mm_loadl_epi64(bp1.add(MINS_OFFSET + 8 * sub_lo).cast())
-                });
-                let mn1_hi = _mm256_cvtepu8_epi32(unsafe {
-                    _mm_loadl_epi64(bp1.add(MINS_OFFSET + 8 * sub_hi).cast())
-                });
-                scaled1 = _mm256_add_epi32(
-                    scaled1,
-                    _mm256_add_epi32(
-                        _mm256_mullo_epi32(sc1_lo, _mm512_castsi512_si256(acc1)),
-                        _mm256_mullo_epi32(sc1_hi, _mm512_extracti64x4_epi64::<1>(acc1)),
-                    ),
-                );
-                min1 = _mm256_add_epi32(
-                    min1,
-                    _mm256_add_epi32(
-                        _mm256_mullo_epi32(mn1_lo, bsums[sub_lo]),
-                        _mm256_mullo_epi32(mn1_hi, bsums[sub_hi]),
-                    ),
-                );
+                unsafe {
+                    fold_pair_scales_mins_avx512(bp0, pair, acc0, &bsums, &mut scaled0, &mut min0);
+                    fold_pair_scales_mins_avx512(bp1, pair, acc1, &bsums, &mut scaled1, &mut min1);
+                }
             }
             sums0 = unsafe { combine_block_avx512(bp0, ap, scaled0, min0, sums0) };
             sums1 = unsafe { combine_block_avx512(bp1, ap, scaled1, min1, sums1) };
@@ -472,7 +398,7 @@ mod simd {
         (o0, o1)
     }
 
-    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,avx2")]
     pub(super) unsafe fn q5_k_rows8_gemm_avx512<const MR: usize>(
         group: &[u8],
         activations: [&[u8]; MR],
@@ -674,11 +600,170 @@ mod simd {
         unsafe { _mm256_storeu_ps(out.as_mut_ptr(), sums) };
         out
     }
+
+    macro_rules! define_q5_k_vnni256 {
+        ($fn_gemm:ident, $fn_m1:ident, $features:literal, $dpbusd:ident) => {
+            #[target_feature(enable = $features)]
+            pub(super) unsafe fn $fn_gemm<const MR: usize>(
+                group: &[u8],
+                activations: [&[u8]; MR],
+            ) -> [[f32; ROWS8]; MR] {
+                let mut sums = [_mm256_setzero_ps(); MR];
+                let zero = _mm256_setzero_si256();
+                let m0f = _mm256_set1_epi8(0x0f);
+                let bit16 = _mm256_set1_epi8(0x10);
+                let byte_sel = _mm256_setr_epi8(
+                    0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 3, 3,
+                    3, 3, 3, 3, 3, 3,
+                );
+                let bit_mask = _mm256_set1_epi64x(0x8040_2010_0804_0201u64 as i64);
+                let blocks = group.len() / Q5_K_ROWS8_BYTES;
+                for b in 0..blocks {
+                    let bp = unsafe { group.as_ptr().add(b * Q5_K_ROWS8_BYTES) };
+                    let aps: [*const u8; MR] = std::array::from_fn(|r| unsafe {
+                        activations[r].as_ptr().add(b * ACTIVATION_BYTES)
+                    });
+                    let mut scaled = [zero; MR];
+                    let mut min_sum = [zero; MR];
+                    for pair in 0..4 {
+                        let sub_lo = 2 * pair;
+                        let sub_hi = 2 * pair + 1;
+                        let mut dot_lo = [zero; MR];
+                        let mut dot_hi = [zero; MR];
+                        for t in 0..8 {
+                            let ql = unsafe {
+                                _mm256_loadu_si256(bp.add(QS_OFFSET + (pair * 8 + t) * 32).cast())
+                            };
+                            let m_lo = _mm256_set1_epi32(unsafe {
+                                std::ptr::read_unaligned(
+                                    bp.add(QH_OFFSET + (sub_lo * 8 + t) * 4).cast::<i32>(),
+                                )
+                            });
+                            let m_hi = _mm256_set1_epi32(unsafe {
+                                std::ptr::read_unaligned(
+                                    bp.add(QH_OFFSET + (sub_hi * 8 + t) * 4).cast::<i32>(),
+                                )
+                            });
+                            let hi_lo = _mm256_and_si256(
+                                _mm256_cmpeq_epi8(
+                                    _mm256_and_si256(_mm256_shuffle_epi8(m_lo, byte_sel), bit_mask),
+                                    bit_mask,
+                                ),
+                                bit16,
+                            );
+                            let hi_hi = _mm256_and_si256(
+                                _mm256_cmpeq_epi8(
+                                    _mm256_and_si256(_mm256_shuffle_epi8(m_hi, byte_sel), bit_mask),
+                                    bit_mask,
+                                ),
+                                bit16,
+                            );
+                            let q_lo = _mm256_or_si256(_mm256_and_si256(ql, m0f), hi_lo);
+                            let q_hi = _mm256_or_si256(
+                                _mm256_and_si256(_mm256_srli_epi16::<4>(ql), m0f),
+                                hi_hi,
+                            );
+                            for r in 0..MR {
+                                let codes = unsafe { aps[r].add(4) };
+                                let a_lo = _mm256_set1_epi32(unsafe {
+                                    std::ptr::read_unaligned(
+                                        codes.add(64 * pair + 4 * t).cast::<i32>(),
+                                    )
+                                });
+                                let a_hi = _mm256_set1_epi32(unsafe {
+                                    std::ptr::read_unaligned(
+                                        codes.add(64 * pair + 32 + 4 * t).cast::<i32>(),
+                                    )
+                                });
+                                dot_lo[r] = $dpbusd(dot_lo[r], q_lo, a_lo);
+                                dot_hi[r] = $dpbusd(dot_hi[r], q_hi, a_hi);
+                            }
+                        }
+                        let sc_lo = _mm256_cvtepu8_epi32(unsafe {
+                            _mm_loadl_epi64(bp.add(SCALES_OFFSET + 8 * sub_lo).cast())
+                        });
+                        let sc_hi = _mm256_cvtepu8_epi32(unsafe {
+                            _mm_loadl_epi64(bp.add(SCALES_OFFSET + 8 * sub_hi).cast())
+                        });
+                        let mn_lo = _mm256_cvtepu8_epi32(unsafe {
+                            _mm_loadl_epi64(bp.add(MINS_OFFSET + 8 * sub_lo).cast())
+                        });
+                        let mn_hi = _mm256_cvtepu8_epi32(unsafe {
+                            _mm_loadl_epi64(bp.add(MINS_OFFSET + 8 * sub_hi).cast())
+                        });
+                        for r in 0..MR {
+                            let bptr = unsafe { aps[r].add(4 + QK_K).cast::<i16>() };
+                            let bs_lo = _mm256_set1_epi32(unsafe {
+                                i32::from(std::ptr::read_unaligned(bptr.add(2 * sub_lo)))
+                                    + i32::from(std::ptr::read_unaligned(bptr.add(2 * sub_lo + 1)))
+                            });
+                            let bs_hi = _mm256_set1_epi32(unsafe {
+                                i32::from(std::ptr::read_unaligned(bptr.add(2 * sub_hi)))
+                                    + i32::from(std::ptr::read_unaligned(bptr.add(2 * sub_hi + 1)))
+                            });
+                            scaled[r] = _mm256_add_epi32(
+                                scaled[r],
+                                _mm256_add_epi32(
+                                    _mm256_mullo_epi32(sc_lo, dot_lo[r]),
+                                    _mm256_mullo_epi32(sc_hi, dot_hi[r]),
+                                ),
+                            );
+                            min_sum[r] = _mm256_add_epi32(
+                                min_sum[r],
+                                _mm256_add_epi32(
+                                    _mm256_mullo_epi32(mn_lo, bs_lo),
+                                    _mm256_mullo_epi32(mn_hi, bs_hi),
+                                ),
+                            );
+                        }
+                    }
+                    let w_d = unsafe { _mm256_loadu_ps(bp.cast::<f32>()) };
+                    let w_dmin = unsafe { _mm256_loadu_ps(bp.add(32).cast::<f32>()) };
+                    for r in 0..MR {
+                        let a_d = _mm256_set1_ps(unsafe {
+                            std::ptr::read_unaligned(aps[r].cast::<f32>())
+                        });
+                        let pos =
+                            _mm256_mul_ps(_mm256_mul_ps(a_d, w_d), _mm256_cvtepi32_ps(scaled[r]));
+                        let neg = _mm256_mul_ps(
+                            _mm256_mul_ps(a_d, w_dmin),
+                            _mm256_cvtepi32_ps(min_sum[r]),
+                        );
+                        sums[r] = _mm256_add_ps(sums[r], _mm256_sub_ps(pos, neg));
+                    }
+                }
+                let mut out = [[0.0f32; ROWS8]; MR];
+                for r in 0..MR {
+                    unsafe { _mm256_storeu_ps(out[r].as_mut_ptr(), sums[r]) };
+                }
+                out
+            }
+
+            #[target_feature(enable = $features)]
+            pub(super) unsafe fn $fn_m1(group: &[u8], activations: &[u8]) -> [f32; ROWS8] {
+                unsafe { $fn_gemm::<1>(group, [activations])[0] }
+            }
+        };
+    }
+
+    define_q5_k_vnni256!(
+        q5_k_rows8_gemm_avx_vnni,
+        q5_k_rows8_avx_vnni,
+        "avx2,avxvnni",
+        _mm256_dpbusd_avx_epi32
+    );
+    #[cfg(test)]
+    define_q5_k_vnni256!(
+        q5_k_rows8_gemm_evex256_test,
+        q5_k_rows8_evex256_test,
+        "avx512vl,avx512vnni,avx2",
+        _mm256_dpbusd_epi32
+    );
 }
 
 #[cfg(target_arch = "x86_64")]
 fn q5_k_rows8_avx512_dispatch(group: &[u8], activations: &[u8]) -> [f32; ROWS8] {
-    // SAFETY: caller verified AVX-512F/BW/VL/VNNI.
+    // SAFETY: caller verified AVX-512F/BW/VL/VNNI + AVX2.
     unsafe { simd::q5_k_rows8_avx512(group, activations) }
 }
 
@@ -688,7 +773,7 @@ fn q5_k_rows16_avx512_dispatch(
     g1: &[u8],
     activations: &[u8],
 ) -> ([f32; ROWS8], [f32; ROWS8]) {
-    // SAFETY: caller verified AVX-512F/BW/VL/VNNI.
+    // SAFETY: caller verified AVX-512F/BW/VL/VNNI + AVX2.
     unsafe { simd::q5_k_rows16_avx512(g0, g1, activations) }
 }
 
@@ -697,7 +782,7 @@ fn q5_k_rows8_gemm4_avx512_dispatch(
     group: &[u8],
     activations: [&[u8]; GEMM_ROWS4],
 ) -> [[f32; ROWS8]; GEMM_ROWS4] {
-    // SAFETY: caller verified AVX-512F/BW/VL/VNNI.
+    // SAFETY: caller verified AVX-512F/BW/VL/VNNI + AVX2.
     unsafe { simd::q5_k_rows8_gemm_avx512::<GEMM_ROWS4>(group, activations) }
 }
 
@@ -706,8 +791,23 @@ fn q5_k_rows8_gemm8_avx512_dispatch(
     group: &[u8],
     activations: [&[u8]; GEMM_ROWS8],
 ) -> [[f32; ROWS8]; GEMM_ROWS8] {
-    // SAFETY: caller verified AVX-512F/BW/VL/VNNI.
+    // SAFETY: caller verified AVX-512F/BW/VL/VNNI + AVX2.
     unsafe { simd::q5_k_rows8_gemm_avx512::<GEMM_ROWS8>(group, activations) }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn q5_k_rows8_avx_vnni_dispatch(group: &[u8], activations: &[u8]) -> [f32; ROWS8] {
+    // SAFETY: caller verified AVX2 + AVX-VNNI.
+    unsafe { simd::q5_k_rows8_avx_vnni(group, activations) }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn q5_k_rows8_gemm4_avx_vnni_dispatch(
+    group: &[u8],
+    activations: [&[u8]; GEMM_ROWS4],
+) -> [[f32; ROWS8]; GEMM_ROWS4] {
+    // SAFETY: caller verified AVX2 + AVX-VNNI.
+    unsafe { simd::q5_k_rows8_gemm_avx_vnni::<GEMM_ROWS4>(group, activations) }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -716,46 +816,40 @@ fn q5_k_rows8_avx2_dispatch(group: &[u8], activations: &[u8]) -> [f32; ROWS8] {
     unsafe { simd::q5_k_rows8_avx2(group, activations) }
 }
 
-type Rows8Dot = fn(&[u8], &[u8]) -> [f32; ROWS8];
-type Rows16Dot = fn(&[u8], &[u8], &[u8]) -> ([f32; ROWS8], [f32; ROWS8]);
-type Rows8Gemm4Dot = fn(&[u8], [&[u8]; GEMM_ROWS4]) -> [[f32; ROWS8]; GEMM_ROWS4];
-type Rows8Gemm8Dot = fn(&[u8], [&[u8]; GEMM_ROWS8]) -> [[f32; ROWS8]; GEMM_ROWS8];
-
-fn select_rows8() -> Rows8Dot {
+fn select_kernels() -> Rows8Kernels {
     #[cfg(target_arch = "x86_64")]
     {
-        if simd::has_avx512_vnni() {
-            return q5_k_rows8_avx512_dispatch;
+        if rows8_common::has_avx512_vnni() {
+            return Rows8Kernels {
+                rows8: q5_k_rows8_avx512_dispatch,
+                rows16: Some(q5_k_rows16_avx512_dispatch),
+                gemm4: Some(q5_k_rows8_gemm4_avx512_dispatch),
+                gemm8: Some(q5_k_rows8_gemm8_avx512_dispatch),
+            };
         }
-        if simd::has_avx2() {
-            return q5_k_rows8_avx2_dispatch;
+        if rows8_common::has_avx_vnni() {
+            return Rows8Kernels {
+                rows8: q5_k_rows8_avx_vnni_dispatch,
+                rows16: None,
+                gemm4: Some(q5_k_rows8_gemm4_avx_vnni_dispatch),
+                gemm8: None,
+            };
+        }
+        if rows8_common::has_avx2() {
+            return Rows8Kernels {
+                rows8: q5_k_rows8_avx2_dispatch,
+                rows16: None,
+                gemm4: None,
+                gemm8: None,
+            };
         }
     }
-    q5_k_rows8_scalar
-}
-
-fn select_rows16() -> Option<Rows16Dot> {
-    #[cfg(target_arch = "x86_64")]
-    if simd::has_avx512_vnni() {
-        return Some(q5_k_rows16_avx512_dispatch);
+    Rows8Kernels {
+        rows8: q5_k_rows8_scalar,
+        rows16: None,
+        gemm4: None,
+        gemm8: None,
     }
-    None
-}
-
-fn select_gemm4() -> Option<Rows8Gemm4Dot> {
-    #[cfg(target_arch = "x86_64")]
-    if simd::has_avx512_vnni() {
-        return Some(q5_k_rows8_gemm4_avx512_dispatch);
-    }
-    None
-}
-
-fn select_gemm8() -> Option<Rows8Gemm8Dot> {
-    #[cfg(target_arch = "x86_64")]
-    if simd::has_avx512_vnni() {
-        return Some(q5_k_rows8_gemm8_avx512_dispatch);
-    }
-    None
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -769,134 +863,23 @@ pub(super) fn strip_rows8(
     activation_stride: usize,
     rows: usize,
     features: std::ops::Range<usize>,
-    mut emit: impl FnMut(usize, usize, f32),
+    emit: impl FnMut(usize, usize, f32),
 ) -> Result<()> {
-    let blocks = activation_stride / ACTIVATION_BYTES;
-    let group_stride = blocks * Q5_K_ROWS8_BYTES;
-    if blocks == 0
-        || activation_stride != blocks * ACTIVATION_BYTES
-        || (n / ROWS8).checked_mul(group_stride) != Some(rows8.len())
-        || features.end > n
-    {
-        return Err(error(format!(
-            "q5_k rows8 strip requires {}-byte repack for N={n}, features {features:?}; got {} bytes with activation stride {activation_stride}",
-            (n / ROWS8).saturating_mul(group_stride),
-            rows8.len()
-        )));
-    }
-    let grouped = n / ROWS8 * ROWS8;
-    let r8 = select_rows8();
-    let r16 = select_rows16();
-    let g4 = select_gemm4();
-    let g8 = select_gemm8();
-    let act_row = |r: usize| &activations[r * activation_stride..(r + 1) * activation_stride];
-
-    if rows == 1 {
-        let act = act_row(0);
-        let mut f = features.start;
-        while f < features.end {
-            if let Some(r16_fn) = r16
-                && f.is_multiple_of(ROWS8)
-                && f + 2 * ROWS8 <= features.end.min(grouped)
-            {
-                let g0 = &rows8[(f / ROWS8) * group_stride..][..group_stride];
-                let g1 = &rows8[(f / ROWS8 + 1) * group_stride..][..group_stride];
-                let (d0, d1) = r16_fn(g0, g1, act);
-                for (lane, val) in d0.into_iter().enumerate() {
-                    emit(0, f + lane, val);
-                }
-                for (lane, val) in d1.into_iter().enumerate() {
-                    emit(0, f + ROWS8 + lane, val);
-                }
-                f += 2 * ROWS8;
-            } else if f.is_multiple_of(ROWS8) && f + ROWS8 <= features.end.min(grouped) {
-                let g = &rows8[(f / ROWS8) * group_stride..][..group_stride];
-                for (lane, val) in r8(g, act).into_iter().enumerate() {
-                    emit(0, f + lane, val);
-                }
-                f += ROWS8;
-            } else {
-                let tail_end = if f < grouped {
-                    features.end.min((f / ROWS8 + 1) * ROWS8)
-                } else {
-                    features.end
-                };
-                dot.strip(
-                    packed,
-                    row_bytes,
-                    activations,
-                    activation_stride,
-                    1,
-                    f..tail_end,
-                    &mut emit,
-                )?;
-                f = tail_end;
-            }
-        }
-        return Ok(());
-    }
-
-    const ROW_TILE: usize = 64;
-    let mut row_base = 0;
-    while row_base < rows {
-        let row_end = (row_base + ROW_TILE).min(rows);
-        let mut f = features.start;
-        while f < features.end {
-            if f.is_multiple_of(ROWS8) && f + ROWS8 <= features.end.min(grouped) {
-                let g = &rows8[(f / ROWS8) * group_stride..][..group_stride];
-                let mut r = row_base;
-                if let Some(g8_fn) = g8 {
-                    while r + GEMM_ROWS8 <= row_end {
-                        let acts = std::array::from_fn(|i| act_row(r + i));
-                        let block = g8_fn(g, acts);
-                        for (i, vals) in block.into_iter().enumerate() {
-                            for (lane, val) in vals.into_iter().enumerate() {
-                                emit(r + i, f + lane, val);
-                            }
-                        }
-                        r += GEMM_ROWS8;
-                    }
-                }
-                if let Some(g4_fn) = g4 {
-                    while r + GEMM_ROWS4 <= row_end {
-                        let acts = std::array::from_fn(|i| act_row(r + i));
-                        let block = g4_fn(g, acts);
-                        for (i, vals) in block.into_iter().enumerate() {
-                            for (lane, val) in vals.into_iter().enumerate() {
-                                emit(r + i, f + lane, val);
-                            }
-                        }
-                        r += GEMM_ROWS4;
-                    }
-                }
-                while r < row_end {
-                    for (lane, val) in r8(g, act_row(r)).into_iter().enumerate() {
-                        emit(r, f + lane, val);
-                    }
-                    r += 1;
-                }
-                f += ROWS8;
-            } else {
-                let tail_end = if f < grouped {
-                    features.end.min((f / ROWS8 + 1) * ROWS8)
-                } else {
-                    features.end
-                };
-                dot.strip(
-                    packed,
-                    row_bytes,
-                    &activations[row_base * activation_stride..row_end * activation_stride],
-                    activation_stride,
-                    row_end - row_base,
-                    f..tail_end,
-                    |local_r, feat, val| emit(row_base + local_r, feat, val),
-                )?;
-                f = tail_end;
-            }
-        }
-        row_base = row_end;
-    }
-    Ok(())
+    strip_q8_k_rows8(
+        "q5_k",
+        Q5_K_ROWS8_BYTES,
+        select_kernels(),
+        dot,
+        packed,
+        rows8,
+        row_bytes,
+        n,
+        activations,
+        activation_stride,
+        rows,
+        features,
+        emit,
+    )
 }
 
 #[cfg(test)]
@@ -979,6 +962,55 @@ mod tests {
                         "rows={rows} r={r} f={f}"
                     );
                 }
+            }
+        }
+
+        #[cfg(target_arch = "x86_64")]
+        {
+            let group_stride = blocks * Q5_K_ROWS8_BYTES;
+            let act_stride = blocks * ACTIVATION_BYTES;
+            let mut acts = vec![0u8; GEMM_ROWS4 * act_stride];
+            for r in 0..GEMM_ROWS4 {
+                let row_in: Vec<f32> = (0..k)
+                    .map(|i| (((i * 29 + r * 13) % 97) as f32 - 48.0) * 0.04)
+                    .collect();
+                quantize_row(r, &row_in, &mut acts[r * act_stride..][..act_stride]).unwrap();
+            }
+            let a_refs: [&[u8]; GEMM_ROWS4] =
+                std::array::from_fn(|r| &acts[r * act_stride..(r + 1) * act_stride]);
+            let g0 = &r8[..group_stride];
+            let check = |m1: [f32; ROWS8], m4: [[f32; ROWS8]; GEMM_ROWS4], label: &str| {
+                for r in 0..GEMM_ROWS4 {
+                    let want = q5_k_rows8_scalar(g0, a_refs[r]);
+                    for lane in 0..ROWS8 {
+                        assert_eq!(
+                            m4[r][lane].to_bits(),
+                            want[lane].to_bits(),
+                            "q5_k {label} gemm4 r={r} lane={lane}"
+                        );
+                        if r == 0 {
+                            assert_eq!(
+                                m1[lane].to_bits(),
+                                want[lane].to_bits(),
+                                "q5_k {label} m1 lane={lane}"
+                            );
+                        }
+                    }
+                }
+            };
+            if rows8_common::has_avx_vnni() {
+                check(
+                    unsafe { simd::q5_k_rows8_avx_vnni(g0, a_refs[0]) },
+                    unsafe { simd::q5_k_rows8_gemm_avx_vnni::<GEMM_ROWS4>(g0, a_refs) },
+                    "avx_vnni",
+                );
+            }
+            if rows8_common::has_avx512_vnni() {
+                check(
+                    unsafe { simd::q5_k_rows8_evex256_test(g0, a_refs[0]) },
+                    unsafe { simd::q5_k_rows8_gemm_evex256_test::<GEMM_ROWS4>(g0, a_refs) },
+                    "evex256",
+                );
             }
         }
     }

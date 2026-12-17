@@ -297,6 +297,8 @@ pub fn input_dtype_constraints_for_op(
     // signal, dft_length?, axis? (DFT-20 axis is strictly int64).
     static DFT_SLOTS: &[(usize, &[DataType])] =
         &[(0, FLOAT_DTYPES), (1, INDEX_DTYPES), (2, I64_ONLY)];
+    // size (int32 or int64 scalar).
+    static WINDOW_SLOTS: &[(usize, &[DataType])] = &[(0, INDEX_DTYPES)];
     // signal, frame_step, window?, frame_length?
     static STFT_SLOTS: &[(usize, &[DataType])] = &[
         (0, FLOAT_COMPUTE_DTYPES),
@@ -357,6 +359,7 @@ pub fn input_dtype_constraints_for_op(
         ("PackedMultiHeadAttention", "com.microsoft") => PACKED_MHA_SLOTS,
         ("QMoE", "com.microsoft") => QMOE_SLOTS,
         ("DFT", "") => DFT_SLOTS,
+        ("HannWindow", "") | ("HammingWindow", "") | ("BlackmanWindow", "") => WINDOW_SLOTS,
         ("STFT", "") => STFT_SLOTS,
         (onnx_runtime_ep_api::negative_log_likelihood_loss::OP, "") => {
             onnx_runtime_ep_api::negative_log_likelihood_loss::INPUT_DTYPES
@@ -396,6 +399,7 @@ pub fn output_dtype_constraints_for_op(
     domain: &str,
 ) -> &'static [(usize, &'static [DataType])] {
     static DFT_OUTPUTS: &[(usize, &[DataType])] = &[(0, FLOAT_DTYPES)];
+    static WINDOW_OUTPUTS: &[(usize, &[DataType])] = &[(0, ARITH_DTYPES)];
     static DSA_INDEX_SELECT_OUTPUTS: &[(usize, &[DataType])] = &[(0, I64_ONLY)];
     static REGEX_OUTPUTS: &[(usize, &[DataType])] = &[(0, &[DataType::Bool])];
     static STRING_SPLIT_OUTPUTS: &[(usize, &[DataType])] = &[(0, STRING_ONLY), (1, I64_ONLY)];
@@ -414,6 +418,7 @@ pub fn output_dtype_constraints_for_op(
             LINALG_LU_SOLVE_OUTPUTS
         }
         ("DFT", "") => DFT_OUTPUTS,
+        ("HannWindow", "") | ("HammingWindow", "") | ("BlackmanWindow", "") => WINDOW_OUTPUTS,
         ("DequantizePacked", "") => onnx_runtime_ir::dequantize_packed::OUTPUT_DTYPES,
         (
             onnx_runtime_ir::packed_matmul::OP | onnx_runtime_ir::packed_matmul::HALF_OP,
@@ -681,12 +686,13 @@ pub fn supported_dtypes_for_op(op_type: &str, domain: &str) -> &'static [DataTyp
             DataType::Int64,
         ],
         ("CumSum", "") => ARITH_DTYPES,
-        ("RNN", "") => onnx_runtime_ep_api::rnn::DTYPES,
+        ("RNN", "") | ("GRU", "") | ("LSTM", "") => onnx_runtime_ep_api::rnn::DTYPES,
         ("CumProd", "") => CUM_PROD_TYPES,
         ("BitCast", "") => BIT_CAST_TYPES,
 
-        // Window functions.
-        ("HannWindow", "") | ("HammingWindow", "") | ("BlackmanWindow", "") => FLOAT_DTYPES,
+        // Window functions: size input is int32/int64 (slot 0), output is any
+        // numeric dtype (ARITH_DTYPES) per ONNX schema and dispatch_arith!.
+        ("HannWindow", "") | ("HammingWindow", "") | ("BlackmanWindow", "") => ARITH_DTYPES,
         ("DFT", "") => DFT_DTYPES,
         ("STFT", "") => STFT_DTYPES,
 
@@ -1046,6 +1052,8 @@ pub const PHASE1_OPS: &[&str] = &[
     "Tile",
     "Range",
     "RNN",
+    "GRU",
+    "LSTM",
     "CumSum",
     "Clip",
     "ArgMax",
@@ -2608,17 +2616,19 @@ pub(crate) fn build_cpu_registry_with_resources(
         onnx_runtime_ep_api::WorkspacePlanning::None,
         Box::new(sequence::CumSumFactory),
     );
-    rec.register_through(
-        OpKey::new("RNN", "", 14),
-        21,
-        onnx_runtime_ep_api::WorkspacePlanning::None,
-        Box::new(rnn::Factory),
-    );
-    rec.register(
-        OpKey::new("RNN", "", 22),
-        onnx_runtime_ep_api::WorkspacePlanning::None,
-        Box::new(rnn::Factory),
-    );
+    for op in ["RNN", "GRU", "LSTM"] {
+        rec.register_through(
+            OpKey::new(op, "", 14),
+            21,
+            onnx_runtime_ep_api::WorkspacePlanning::None,
+            Box::new(rnn::Factory),
+        );
+        rec.register(
+            OpKey::new(op, "", 22),
+            onnx_runtime_ep_api::WorkspacePlanning::None,
+            Box::new(rnn::Factory),
+        );
+    }
     rec.register(
         OpKey::new("CumProd", "", 26),
         onnx_runtime_ep_api::WorkspacePlanning::None,
@@ -2629,10 +2639,16 @@ pub(crate) fn build_cpu_registry_with_resources(
         onnx_runtime_ep_api::WorkspacePlanning::None,
         Box::new(window::HannWindowFactory),
     );
-    rec.register(
+    rec.register_through(
         OpKey::new("HammingWindow", "", 17),
+        28,
         onnx_runtime_ep_api::WorkspacePlanning::None,
-        Box::new(window::HammingWindowFactory),
+        Box::new(window::HammingWindowFactory { since_version: 17 }),
+    );
+    rec.register(
+        OpKey::new("HammingWindow", "", 29),
+        onnx_runtime_ep_api::WorkspacePlanning::None,
+        Box::new(window::HammingWindowFactory { since_version: 29 }),
     );
     rec.register(
         OpKey::new("BlackmanWindow", "", 17),
@@ -4489,7 +4505,8 @@ mod tests {
         // Cast and CastLike each add FP8 registrations at opsets 19 and 24.
         // Opset-29 LinearAttention adds one standalone registration.
         // Standalone QLinearMatMul-21 adds one registration.
-        // RNN has separate opset-14-through-21 and opset-22 registrations.
+        // RNN, GRU, and LSTM each have separate opset-14-through-21 and opset-22 registrations.
+        // HammingWindow adds an opset-29 registration with alpha/beta defaults (0.54/0.46).
         // The four random generators each have a second (opset-22) revision.
         // NegativeLogLikelihoodLoss adds opset 12, 13, and 22 entries.
         // Det and ReverseSequence add one registration each, while MaxUnpool
@@ -4512,7 +4529,7 @@ mod tests {
         assert_eq!(
             reg.len(),
             PHASE1_OPS.len()
-                + 170
+                + 173
                 + 9 // Fixed pkg.gguf movement, selection, geometry and backward ops.
                 + onnx_runtime_ir::ai_ggml::reduction::Reduction::ALL.len()
                 + onnx_runtime_ir::ai_ggml::normalization::Kind::ALL.len()

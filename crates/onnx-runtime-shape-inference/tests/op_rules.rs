@@ -1259,20 +1259,30 @@ fn recurrent_only_sets_declared_outputs() {
 
 #[test]
 fn rnn_infers_optional_hidden_size_from_recurrent_weights() {
-    let outputs = run(
-        &node("RNN", 3, 2),
-        vec![
-            f32in(vec![c(5), c(3), c(7)]),
-            f32in(vec![c(1), sym(90), c(7)]),
-            f32in(vec![c(1), sym(90), sym(90)]),
-        ],
-        22,
-    );
-    assert_eq!(out_shape(&outputs), vec![c(5), c(1), c(3), sym(90)]);
-    assert_eq!(
-        outputs[1].type_info.as_ref().unwrap().shape,
-        vec![c(1), c(3), sym(90)]
-    );
+    for (op, gates, output_count) in [("RNN", 1, 2), ("GRU", 3, 2), ("LSTM", 4, 3)] {
+        let outputs = run(
+            &node(op, 3, output_count),
+            vec![
+                f32in(vec![c(5), c(3), c(7)]),
+                f32in(vec![c(1), c(gates * 11), c(7)]),
+                f32in(vec![c(1), c(gates * 11), sym(90)]),
+            ],
+            22,
+        );
+        assert_eq!(out_shape(&outputs), vec![c(5), c(1), c(3), sym(90)], "{op}");
+        assert_eq!(
+            outputs[1].type_info.as_ref().unwrap().shape,
+            vec![c(1), c(3), sym(90)],
+            "{op} Y_h"
+        );
+        if op == "LSTM" {
+            assert_eq!(
+                outputs[2].type_info.as_ref().unwrap().shape,
+                vec![c(1), c(3), sym(90)],
+                "LSTM Y_c"
+            );
+        }
+    }
 }
 
 #[test]
@@ -7900,6 +7910,16 @@ fn window_generators_length_dtype_and_since_version() {
             "{op}"
         );
     }
+
+    // HammingWindow opset 29 accepts alpha and beta float attributes.
+    let hamming29 = with_attr(
+        with_attr(node("HammingWindow", 1, 1), "alpha", Attribute::Float(0.54)),
+        "beta",
+        Attribute::Float(0.46),
+    );
+    let out29 = run(&hamming29, vec![i64_scalar(16)], 29);
+    assert_eq!(out_dtype(&out29), DataType::Float32);
+    assert_eq!(out_shape(&out29), vec![c(16)]);
 }
 
 #[test]

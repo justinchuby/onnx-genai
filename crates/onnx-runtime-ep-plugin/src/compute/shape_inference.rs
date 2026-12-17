@@ -2057,8 +2057,8 @@ pub(super) fn infer_shapes(
             let extent = data.shape[axis];
             let k = usize::try_from(requested)
                 .ok()
-                .filter(|&k| (1..=extent).contains(&k))
-                .ok_or_else(|| format!("TopK: K must be in 1..={extent}, got {requested}"))?;
+                .filter(|&k| (0..=extent).contains(&k))
+                .ok_or_else(|| format!("TopK: K must be in 0..={extent}, got {requested}"))?;
             let mut shape = data.shape.to_vec();
             shape[axis] = k;
             Ok(vec![shape.clone(), shape])

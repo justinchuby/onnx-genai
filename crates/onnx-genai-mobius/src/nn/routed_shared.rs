@@ -58,6 +58,7 @@ pub struct RoutedWithShared {
     shared: SharedBranch,
     shared_gate: Option<SharedGate>,
     hidden: usize,
+    sum_scale: f32,
 }
 #[derive(Clone)]
 enum SharedGate {
@@ -120,6 +121,13 @@ impl RoutedWithShared {
     pub fn hidden_width(&self) -> usize {
         self.hidden
     }
+    pub(crate) fn with_sum_scale(mut self, scale: f32) -> Result<Self> {
+        if !scale.is_finite() {
+            return Err(invalid("routed-with-shared sum scale must be finite"));
+        }
+        self.sum_scale = scale;
+        Ok(self)
+    }
     fn with_gate(
         routed: RoutedMlp,
         shared: SharedBranch,
@@ -143,6 +151,7 @@ impl RoutedWithShared {
             shared,
             shared_gate,
             hidden,
+            sum_scale: 1.0,
         })
     }
 }
@@ -166,18 +175,34 @@ impl Module for RoutedWithShared {
         }
         let routed = self.routed.forward(op, input.clone())?;
         let shared = self.shared.forward(op, input.clone())?;
-        let scalar = match &self.shared_gate {
-            None => return op.add(&routed, &shared),
-            Some(SharedGate::Matrix(linear)) => linear.forward(op, input)?,
-            Some(SharedGate::Vector(parameter)) => {
-                let vector = read_parameter(op, parameter, DataType::Float32)?;
-                let matrix = op.reshape_to(&vector, &[1, self.hidden as i64])?;
-                let matrix = op.transpose(&matrix, &[1, 0])?;
-                op.matmul(&input, &matrix)?
+        let sum = match &self.shared_gate {
+            None => op.add(&routed, &shared)?,
+            Some(gate) => {
+                let scalar = match gate {
+                    SharedGate::Matrix(linear) => linear.forward(op, input)?,
+                    SharedGate::Vector(parameter) => {
+                        let vector = read_parameter(op, parameter, DataType::Float32)?;
+                        let matrix = op.reshape_to(&vector, &[1, self.hidden as i64])?;
+                        let matrix = op.transpose(&matrix, &[1, 0])?;
+                        op.matmul(&input, &matrix)?
+                    }
+                };
+                let scalar = op.unary("Sigmoid", &scalar)?;
+                let shared = op.mul(&shared, &scalar)?;
+                op.add(&routed, &shared)?
             }
         };
-        let scalar = op.unary("Sigmoid", &scalar)?;
-        let shared = op.mul(&shared, &scalar)?;
-        op.add(&routed, &shared)
+        if self.sum_scale == 1.0 {
+            Ok(sum)
+        } else {
+            op.onnx(
+                "Mul",
+                &[
+                    crate::builder::Input::Value(&sum),
+                    crate::builder::Input::F32(self.sum_scale),
+                ],
+                &[],
+            )
+        }
     }
 }

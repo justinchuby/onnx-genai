@@ -14,6 +14,7 @@ pub mod decoder;
 pub mod hybrid_causal;
 pub mod hybrid_mtp;
 
+pub(crate) mod gemma4;
 pub(crate) mod lfm3;
 pub mod sequential_hybrid;
 mod state_ports;

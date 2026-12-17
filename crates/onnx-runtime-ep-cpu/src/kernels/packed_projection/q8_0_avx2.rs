@@ -19,16 +19,12 @@ pub(super) fn has_rows8_features8() -> bool {
 
 #[inline]
 fn has_avx512_vnni_f16c() -> bool {
-    std::arch::is_x86_feature_detected!("avx512f")
-        && std::arch::is_x86_feature_detected!("avx512bw")
-        && std::arch::is_x86_feature_detected!("avx512vl")
-        && std::arch::is_x86_feature_detected!("avx512vnni")
-        && std::arch::is_x86_feature_detected!("f16c")
+    super::rows8_common::has_avx512_vnni_f16c()
 }
 
 #[inline]
 fn has_avx2_f16c() -> bool {
-    std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("f16c")
+    super::rows8_common::has_avx2_f16c()
 }
 
 #[inline(always)]

@@ -2389,3 +2389,142 @@ fn review_final_three_fixes_info_only_dce_real_full_and_cond_nuc_zero() {
         );
     }
 }
+
+#[test]
+fn linalg_zero_int_attributes_serialize_explicit_wire_presence() {
+    fn decode_varint(bytes: &[u8], cursor: &mut usize) -> u64 {
+        let mut val = 0u64;
+        let mut shift = 0u32;
+        loop {
+            let b = bytes[*cursor];
+            *cursor += 1;
+            val |= u64::from(b & 0x7f) << shift;
+            if b & 0x80 == 0 {
+                return val;
+            }
+            shift += 7;
+        }
+    }
+
+    fn length_delimited_fields(msg: &[u8], wanted_field: u64) -> Vec<&[u8]> {
+        let mut out = Vec::new();
+        let mut cursor = 0;
+        while cursor < msg.len() {
+            let key = decode_varint(msg, &mut cursor);
+            let field = key >> 3;
+            match key & 7 {
+                0 => {
+                    decode_varint(msg, &mut cursor);
+                }
+                1 => cursor += 8,
+                2 => {
+                    let len = decode_varint(msg, &mut cursor) as usize;
+                    let slice = &msg[cursor..cursor + len];
+                    cursor += len;
+                    if field == wanted_field {
+                        out.push(slice);
+                    }
+                }
+                5 => cursor += 4,
+                wire => panic!("unexpected wire type {wire}"),
+            }
+        }
+        out
+    }
+
+    let nodes = json!([
+        {
+            "target": "torch.ops.aten.linalg_cholesky_ex.default",
+            "inputs": [
+                {"name": "self", "arg": {"as_tensor": {"name": "a"}}, "kind": 1},
+                {"name": "upper", "arg": {"as_bool": false}, "kind": 2}
+            ],
+            "outputs": [{"as_tensor": {"name": "chol_l"}}, {"as_tensor": {"name": "chol_info"}}],
+            "metadata": {}
+        },
+        {
+            "target": "torch.ops.aten.linalg_lu_factor_ex.default",
+            "inputs": [
+                {"name": "self", "arg": {"as_tensor": {"name": "a"}}, "kind": 1},
+                {"name": "pivot", "arg": {"as_bool": false}, "kind": 2}
+            ],
+            "outputs": [
+                {"as_tensor": {"name": "lu"}},
+                {"as_tensor": {"name": "piv"}},
+                {"as_tensor": {"name": "lu_info"}}
+            ],
+            "metadata": {}
+        }
+    ]);
+    let pt2 = build_stateless_pt2(
+        &[("a", 7, &[2, 3, 3])],
+        &["chol_l", "chol_info", "lu", "piv", "lu_info"],
+        nodes,
+        vec![
+            ("chol_l", 7, &[2, 3, 3]),
+            ("chol_info", 4, &[2]),
+            ("lu", 7, &[2, 3, 3]),
+            ("piv", 4, &[2, 3]),
+            ("lu_info", 4, &[2]),
+        ],
+    );
+    let prog = import_pt2_bytes(&pt2, &ImportOptions::default()).unwrap();
+    let onnx_model = prog.to_onnx_model();
+    let proto = encode_model_proto(&onnx_model).unwrap();
+    let wire = encode_model(&onnx_model).unwrap();
+
+    // Verify decoded proto preserves Some(0) on call-site attributes and None on ref_attr_name.
+    let graph = proto.graph.as_ref().unwrap();
+    for (op, attr_name) in [
+        ("linalg_cholesky_ex", "upper"),
+        ("linalg_lu_factor_ex", "pivot"),
+    ] {
+        let node = graph
+            .node
+            .iter()
+            .find(|n| n.domain == TORCH_ATEN_DOMAIN && n.op_type == op)
+            .unwrap_or_else(|| panic!("missing {op} node"));
+        let attr = node
+            .attribute
+            .iter()
+            .find(|a| a.name == attr_name)
+            .unwrap_or_else(|| panic!("missing {op}.{attr_name} attribute"));
+        assert_eq!(attr.i, Some(0), "{op}.{attr_name} must be Some(0)");
+    }
+    for func in &proto.functions {
+        for node in &func.node {
+            for attr in &node.attribute {
+                if !attr.ref_attr_name.is_empty() {
+                    assert_eq!(
+                        attr.i, None,
+                        "ref_attr_name attribute {} in {} must not populate i",
+                        attr.name, func.name
+                    );
+                }
+            }
+        }
+    }
+
+    // Verify raw wire bytes of the serialized ModelProto contain tag 0x18 0x00 (field 3 = 0)
+    // inside both `upper` and `pivot` AttributeProto messages.
+    let graph_wire = length_delimited_fields(&wire, 7)[0];
+    let mut found = Vec::new();
+    for node_wire in length_delimited_fields(graph_wire, 1) {
+        for attr_wire in length_delimited_fields(node_wire, 5) {
+            let name = length_delimited_fields(attr_wire, 1)
+                .into_iter()
+                .next()
+                .and_then(|b| std::str::from_utf8(b).ok())
+                .unwrap_or("");
+            if matches!(name, "upper" | "pivot") {
+                assert!(
+                    attr_wire.windows(2).any(|w| w == [0x18, 0x00]),
+                    "wire bytes for attribute {name:?} must contain tag 0x18 0x00: {attr_wire:02x?}"
+                );
+                found.push(name.to_string());
+            }
+        }
+    }
+    found.sort();
+    assert_eq!(found, vec!["pivot".to_string(), "upper".to_string()]);
+}

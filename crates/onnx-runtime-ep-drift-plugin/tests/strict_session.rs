@@ -8779,7 +8779,7 @@ fn check_verified_onnax_attention_model_bytes(
         .expect("pinned exported centered pullback has ScatterND");
     scatter.attribute.push(onnx::AttributeProto {
         name: "reduction".to_owned(),
-        s: b"add".to_vec(),
+        s: Some(b"add".to_vec()),
         r#type: onnx::attribute_proto::AttributeType::String as i32,
         ..Default::default()
     });
@@ -9045,7 +9045,7 @@ fn check_verified_onnax_causal_dv(path: &std::path::Path, device: &str) -> anyho
         .push(onnx::AttributeProto {
             name: "nxrt.model_function".to_owned(),
             r#type: onnx::attribute_proto::AttributeType::Int as i32,
-            i: 2,
+            i: Some(2),
             ..Default::default()
         });
     assert!(build(changed.encode_to_vec()).is_err());

@@ -318,17 +318,19 @@ pub fn encode_gguf_model(model: &Model) -> Result<Vec<u8>, LoaderError> {
                 return None;
             }
             let attr = |name: &str| node.attribute.iter().find(|attr| attr.name == name);
-            if attr("activation_arithmetic").is_some_and(|attr| attr.s.as_slice() != b"float32") {
+            if attr("activation_arithmetic")
+                .is_some_and(|attr| attr.s.as_deref().unwrap_or(&[]) != b"float32")
+            {
                 return None;
             }
             let format = |name| {
                 attr(name)
-                    .and_then(|attr| std::str::from_utf8(&attr.s).ok())
+                    .and_then(|attr| std::str::from_utf8(attr.s.as_deref().unwrap_or(&[])).ok())
                     .and_then(Format::parse)
             };
             let shape = |name| attr(name).map(|attr| attr.ints.as_slice());
             let explicit_output_dtype = attr("output_dtype")
-                .and_then(|attr| i32::try_from(attr.i).ok())
+                .and_then(|attr| i32::try_from(attr.i.unwrap_or(0)).ok())
                 .and_then(DataType::from_onnx);
             let y_dtype = explicit_output_dtype.unwrap_or_else(|| {
                 port_dtype(
@@ -496,7 +498,7 @@ pub fn encode_gguf_model(model: &Model) -> Result<Vec<u8>, LoaderError> {
                         hidden: *hidden,
                         depth: *depth,
                         width: *width,
-                        selections: selections.i,
+                        selections: selections.i.unwrap_or(0),
                     }
                     .function_typed(x_dtype, y_dtype)
                 }
@@ -1045,15 +1047,15 @@ fn encode_attribute<'a>(
             ap.r#type = *kind as i32;
         }
         Attribute::Int(v) => {
-            ap.i = *v;
+            ap.i = Some(*v);
             ap.r#type = AttributeType::Int as i32;
         }
         Attribute::Float(v) => {
-            ap.f = *v;
+            ap.f = Some(*v);
             ap.r#type = AttributeType::Float as i32;
         }
         Attribute::String(s) => {
-            ap.s = s.clone();
+            ap.s = Some(s.clone());
             ap.r#type = AttributeType::String as i32;
         }
         Attribute::Ints(v) => {

@@ -607,16 +607,16 @@ pub enum DecodePrecision {
 /// (`docs/architecture/ORT2.md` §18). Selected via the generic `"optimization"` session
 /// option (see [`SessionBuilder::option`]).
 ///
-/// The default is [`OptimizationLevel::None`]: with optimization off the graph
-/// reaches the executor exactly as the loader produced it, so default runtime
-/// behavior is byte-identical to a build with no optimizer wired in at all.
+/// The default is [`OptimizationLevel::All`], running the device-independent
+/// optimization stage (constant folding, dead-node elimination, and portable
+/// standard-ONNX `ai.onnx` opset 17–29 fusion via
+/// [`onnx_runtime_optimizer::StandardOpFusion`]). Set `"optimization"` to
+/// `"none"` to make the device-independent `optimize` stage a no-op, or
+/// `"basic"` to skip device-independent fusion. Provider-scoped preparation and
+/// custom passes still run separately during executor compilation.
 ///
 /// This is a generic, model-agnostic knob — no level ever special-cases a model
-/// name or op. Higher levels simply enable more of the device-independent pass
-/// pipeline from [`onnx_runtime_optimizer`]. [`OptimizationLevel::All`] adds
-/// portable standard-ONNX (`ai.onnx` opset 17–29) fusion via
-/// [`onnx_runtime_optimizer::StandardOpFusion`]; provider-private fused
-/// operators remain EP-scoped.
+/// name or op. Provider-private fused operators remain EP-scoped.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum OptimizationLevel {
@@ -1086,9 +1086,11 @@ impl SessionBuilder {
     /// Build the session: load → detect device → optimize → compile → allocate.
     ///
     /// The `optimize` stage is driven by the `"optimization"` session option and
-    /// defaults to [`OptimizationLevel::None`] (a no-op), so the default path is
-    /// byte-identical to loading straight into the executor. When optimization
-    /// is enabled the pipeline is:
+    /// defaults to [`OptimizationLevel::All`]. Set `"optimization"` to `"none"`
+    /// to make the device-independent `optimize` stage a no-op, or `"basic"` to
+    /// run only constant folding and dead-node elimination; provider-scoped
+    /// preparation and custom passes still run during executor compilation. When
+    /// device-independent optimization is enabled the pipeline is:
     ///
     /// ```text
     /// load (+ loader shape inference)

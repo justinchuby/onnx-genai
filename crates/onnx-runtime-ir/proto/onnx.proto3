@@ -180,9 +180,9 @@ message AttributeProto {
   AttributeType type = 20;   // discriminator that indicates which field below is in use
 
   // Exactly ONE of the following fields must be present for this version of the IR
-  float f = 2;               // float
-  int64 i = 3;               // int
-  bytes s = 4;               // UTF-8 string
+  optional float f = 2;      // float
+  optional int64 i = 3;      // int
+  optional bytes s = 4;      // UTF-8 string
   TensorProto t = 5;         // tensor value
   GraphProto g = 6;          // graph
   SparseTensorProto sparse_tensor = 22;  // sparse tensor value

@@ -794,6 +794,15 @@ impl NativeStateBindings {
             .filter(|(_, b)| matches!(b.update, StateUpdate::Replace))
             .map(|(name, _)| name)
     }
+
+    /// Whether any declared replacement state has bounded variable-length
+    /// recurrence (such as coordinate history), which must retain whole-state
+    /// host snapshots rather than KV-only in-place CPU cache bindings.
+    pub fn has_bounded_replacement(&self) -> bool {
+        self.0
+            .values()
+            .any(|b| matches!(b.update, StateUpdate::Replace) && b.bounded.is_some())
+    }
 }
 impl NativeStateBinding {
     pub fn shared_output_shape(
