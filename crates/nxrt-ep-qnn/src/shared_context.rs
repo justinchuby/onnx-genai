@@ -861,6 +861,19 @@ impl QnnSharedContext {
         quant: &QuantEncoding,
         raw_bytes: &[u8],
     ) -> Result<RegisteredContextWeight> {
+        self.register_weight(data_type, dims, quant, raw_bytes)
+            .map(|(weight, _)| weight)
+    }
+
+    /// Return the prepared backing if context registration was attempted but
+    /// declined; the caller can pin it through graph-local finalization.
+    pub(crate) fn register_weight(
+        &self,
+        data_type: Qnn_DataType_t,
+        dims: &[u32],
+        quant: &QuantEncoding,
+        raw_bytes: &[u8],
+    ) -> Result<(RegisteredContextWeight, Option<Box<OwnedQnnTensor>>)> {
         let weight_id = WeightId::compute(data_type, dims, quant, raw_bytes);
         let mut inner = self.inner.lock().expect("QnnSharedContext mutex poisoned");
 
@@ -870,7 +883,7 @@ impl QnnSharedContext {
                 .stats
                 .deduplicated_bytes_saved
                 .saturating_add(raw_bytes.len() as u64);
-            return Ok(existing);
+            return Ok((existing, None));
         }
 
         if inner.from_binary {
@@ -883,10 +896,11 @@ impl QnnSharedContext {
         }
 
         let qnn_name = format!("w_shared_{}", weight_id.short_hex());
-        let (is_context_tensor, context_tensor_id) = if inner.context_tensors_supported
+        let (is_context_tensor, context_tensor_id, graph_local_backing) = if inner
+            .context_tensors_supported
             && let Some(create_ctx_tensor) = self.runtime.vtable().tensorCreateContextTensor
         {
-            let mut owned = OwnedQnnTensor::new(
+            let mut owned = Box::new(OwnedQnnTensor::new(
                 0,
                 &qnn_name,
                 QNN_TENSOR_TYPE_STATIC,
@@ -894,19 +908,20 @@ impl QnnSharedContext {
                 dims,
                 quant,
                 Some(raw_bytes),
-            )?;
+            )?);
             let mut raw_tensor = owned.to_raw_tensor();
             // SAFETY: `owned` remains live and unmoved for the synchronous call.
             let status = unsafe { create_ctx_tensor(inner.context_handle, &mut raw_tensor) };
             if status == QNN_SUCCESS {
                 // SAFETY: `raw_tensor` is V1 and written by QNN with its assigned ID.
                 let assigned_id = unsafe { qnn_tensor_id(&raw_tensor) };
-                (true, assigned_id)
-            } else if (status & 0xFFFF) == 1000 {
-                // Backend returned QNN_COMMON_ERROR_NOT_SUPPORTED for context tensors:
-                // cache this capability and register per-graph with the identical shared name.
+                (true, assigned_id, None)
+            } else if (status & 0xFFFF) == u64::from(crate::ffi::QNN_COMMON_ERROR_NOT_SUPPORTED) {
+                // The rejected registration owns no QNN tensor. Hand its pinned
+                // backing to graph registration rather than staging the bytes again.
                 inner.context_tensors_supported = false;
-                (false, 0)
+                owned.set_id(0);
+                (false, 0, Some(owned))
             } else {
                 return Err(QnnError::from_status(
                     self.runtime.backend(),
@@ -919,7 +934,7 @@ impl QnnSharedContext {
                 ));
             }
         } else {
-            (false, 0)
+            (false, 0, None)
         };
 
         let entry = RegisteredContextWeight {
@@ -937,7 +952,7 @@ impl QnnSharedContext {
             .stats
             .unique_weight_bytes
             .saturating_add(raw_bytes.len() as u64);
-        Ok(entry)
+        Ok((entry, graph_local_backing))
     }
 
     /// Create a new QNN graph inside this shared context with backend-specific HTP or GPU
