@@ -129,6 +129,10 @@ jobs:
             env MIRIFLAGS="-Zmiri-strict-provenance" cargo +nightly miri test --locked \
               -p nxrt-ep-api --lib -- \
               --exact host_buffer::tests::release_raw_preserves_layout_and_backing_release_intent
+          run_miri "nxrt-ep-api Host broadcast copy" \
+            env MIRIFLAGS="-Zmiri-strict-provenance" cargo +nightly miri test --locked \
+              -p nxrt-ep-api --lib -- \
+              --exact tensor::host_broadcast::tests::expand_strided_overlap_snapshots_source_before_writing
           run_miri "nxrt-ep-api registry" \
             cargo +nightly miri test --locked -p nxrt-ep-api --lib registry::tests
           run_miri "nxrt-ep-api tensor" \
