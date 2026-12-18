@@ -3483,6 +3483,7 @@ version = "0.1.0-dev.8"
 dependencies = [
  "anyhow",
  "log",
+ "nxrt-metadata",
  "nxrt-tokenizers",
  "rstest",
  "serde",

@@ -11,3 +11,5 @@
 - Require explicit admitted output extent for ByteTokenizerEnv/into_tok_env. Store original-ID DecodedTokenRoles separately; construct TokRxInfo only for an explicit generated projection, filtering input-only role IDs.
 
 The shared toktrie24-bit format preflight runs before dense output projection and accepts actual recognizer prefix/EOF cell counts.
+
+- Share the original-ID inventory contract from nxrt-metadata with the model loader, independently of the tokenizer implementation.

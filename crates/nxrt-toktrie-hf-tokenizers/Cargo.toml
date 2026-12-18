@@ -36,6 +36,11 @@ version = "1.0.95"
 [dependencies.log]
 version = "0.4.25"
 
+[dependencies.nxrt-metadata]
+path = "../nxrt-metadata"
+version = "=0.1.0-dev.8"
+default-features = false
+
 [dependencies.serde]
 version = "1.0.217"
 features = ["derive"]

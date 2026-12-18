@@ -1,7 +1,7 @@
 //! Minimal Hugging Face tokenizer adapter.
 
+pub use nxrt_metadata::TokenIdInventory;
 use std::{path::Path, sync::Arc};
-pub use tokenizers::TokenIdInventory;
 
 use crate::{ModelIoError, Result};
 use serde_json::Value;
@@ -126,7 +126,7 @@ pub struct Tokenizer {
     legacy_eos_token_ids: Vec<u32>,
     maximum_stored_string_bytes: usize,
     canonical_serialized_bytes: u64,
-    token_id_inventory: tokenizers::TokenIdInventory,
+    token_id_inventory: TokenIdInventory,
 }
 
 /// Only invoked at immutable tokenizer construction. A BPE serializer can
@@ -204,8 +204,7 @@ impl Tokenizer {
                 "count exact canonical tokenizer JSON {origin} during load: {error}; repair the tokenizer or reduce its vocabulary/merge table"
             ))
         })?;
-        let token_id_inventory =
-            tokenizers::TokenIdInventory::from_ids(inner.get_vocab(true).into_values());
+        let token_id_inventory = TokenIdInventory::from_ids(inner.get_vocab(true).into_values());
         Ok(Self {
             token_id_inventory,
             maximum_stored_string_bytes,
@@ -236,7 +235,7 @@ impl Tokenizer {
     }
 
     /// Actual defined IDs, shared by clones. Count is never an ID upper bound.
-    pub fn token_id_inventory(&self) -> &tokenizers::TokenIdInventory {
+    pub fn token_id_inventory(&self) -> &TokenIdInventory {
         &self.token_id_inventory
     }
     pub fn maximum_token_id(&self) -> Option<u32> {
@@ -538,9 +537,7 @@ mod tokenization_policy_tests {
         json["added_tokens"] = serde_json::json!([{"id":31,"content":"tok31","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true}]);
         let inner = TokenizerProgram::from_bytes(serde_json::to_vec(&json).unwrap()).unwrap();
         let tokenizer = Tokenizer {
-            token_id_inventory: tokenizers::TokenIdInventory::from_ids(
-                inner.get_vocab(true).into_values(),
-            ),
+            token_id_inventory: TokenIdInventory::from_ids(inner.get_vocab(true).into_values()),
             maximum_stored_string_bytes: string_bound::maximum(&serde_json::to_vec(&json).unwrap()),
             canonical_serialized_bytes: canonical_size(&inner).unwrap(),
             inner: Arc::new(inner),

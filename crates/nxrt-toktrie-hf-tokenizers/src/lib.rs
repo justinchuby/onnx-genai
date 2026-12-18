@@ -4,6 +4,7 @@
 //! infrastructure.
 
 use anyhow::{anyhow, bail, Context, Result};
+use nxrt_metadata::TokenIdInventory;
 use std::{
     collections::{HashMap, HashSet},
     path::Path,
@@ -32,7 +33,7 @@ thread_local! {static DENSE_PROJECTIONS:std::cell::Cell<usize>=const {std::cell:
 
 /// Occupied rows in sorted original-ID order and explicit role facts resolved by the model loader.
 pub struct DecodedVocabulary {
-    pub ids: tokenizers::TokenIdInventory,
+    pub ids: TokenIdInventory,
     pub token_bytes: Vec<Vec<u8>>,
     pub roles: DecodedTokenRoles,
 }
@@ -62,7 +63,7 @@ impl Default for DecodedTokenRoles {
 /// absent slot is internal storage only; `ids` is authoritative membership.
 pub struct DecodedProjection {
     pub token_bytes: Vec<Vec<u8>>,
-    pub ids: tokenizers::TokenIdInventory,
+    pub ids: TokenIdInventory,
     pub info: TokRxInfo,
 }
 
@@ -99,7 +100,7 @@ pub struct ByteTokenizer<M = ModelWrapper> {
     hf_tokenizer: ModelTokenizer<M>,
     roles: DecodedTokenRoles,
     token_bytes: Vec<Vec<u8>>,
-    inventory: tokenizers::TokenIdInventory,
+    inventory: TokenIdInventory,
     eos_tokens_extra: Vec<TokenId>,
 }
 
@@ -209,7 +210,7 @@ impl<M: Model + Clone + serde::Serialize + Send + Sync + 'static> ByteTokenizer<
         vocabulary: DecodedVocabulary,
     ) -> Result<Self> {
         let mut hft = hft.into_model_tokenizer();
-        let inventory = tokenizers::TokenIdInventory::from_ids(hft.get_vocab(true).into_values());
+        let inventory = TokenIdInventory::from_ids(hft.get_vocab(true).into_values());
         let count = inventory.len();
         anyhow::ensure!(
             vocabulary.token_bytes.len() == count && vocabulary.ids == inventory,
@@ -248,12 +249,12 @@ impl<M: Model + Clone + serde::Serialize + Send + Sync + 'static> ByteTokenizer<
     /// token representations.
     pub fn from_tokenizer(hft: impl IntoModelTokenizer<M>) -> Result<Self> {
         let hft = hft.into_model_tokenizer();
-        let inventory = tokenizers::TokenIdInventory::from_ids(hft.get_vocab(true).into_values());
+        let inventory = TokenIdInventory::from_ids(hft.get_vocab(true).into_values());
         Self::from_tokenizer_with_inventory(hft, inventory)
     }
     pub fn from_tokenizer_with_inventory(
         hft: impl IntoModelTokenizer<M>,
-        inventory: tokenizers::TokenIdInventory,
+        inventory: TokenIdInventory,
     ) -> Result<Self> {
         let mut hft = hft.into_model_tokenizer();
         anyhow::ensure!(
@@ -410,7 +411,7 @@ impl<M: Model + Clone + serde::Serialize + Send + Sync + 'static> ByteTokenizer<
             .copied()
             .zip(self.token_bytes.iter().map(Vec::as_slice))
     }
-    pub fn inventory(&self) -> &tokenizers::TokenIdInventory {
+    pub fn inventory(&self) -> &TokenIdInventory {
         &self.inventory
     }
     pub fn token_piece(&self, id: TokenId) -> Result<&[u8]> {
@@ -431,7 +432,7 @@ impl<M: Model + Clone + serde::Serialize + Send + Sync + 'static> ByteTokenizer<
         for (id, bytes) in self.decoded_rows().filter(|(id, _)| (*id as usize) < width) {
             rows[id as usize] = bytes.to_vec();
         }
-        let ids = tokenizers::TokenIdInventory::from_ids(
+        let ids = TokenIdInventory::from_ids(
             self.inventory
                 .ids()
                 .iter()
@@ -505,7 +506,7 @@ pub struct ByteTokenizerEnv<M = ModelWrapper> {
     tokenizer: ByteTokenizer<M>,
     /// The token trie built from the tokenizer's vocabulary.
     tok_trie: TokTrie,
-    generated_inventory: tokenizers::TokenIdInventory,
+    generated_inventory: TokenIdInventory,
 }
 
 impl<M: Model + Clone + serde::Serialize + Send + Sync + 'static> ByteTokenizerEnv<M> {
@@ -533,7 +534,7 @@ impl<M: Model + Clone + serde::Serialize + Send + Sync + 'static> ByteTokenizerE
     /// Defined IDs in this explicit output projection. Model-token grammar
     /// consumers must intersect their numeric ranges with this membership;
     /// the upstream `TokEnv` trait represents only trie bytes and extent.
-    pub fn generated_inventory(&self) -> &tokenizers::TokenIdInventory {
+    pub fn generated_inventory(&self) -> &TokenIdInventory {
         &self.generated_inventory
     }
 
@@ -768,7 +769,7 @@ mod tests {
             hf_tokenizer: hf_tokenizer.into_inner(),
             roles,
             token_bytes,
-            inventory: tokenizers::TokenIdInventory::from_ids([0, 1]),
+            inventory: TokenIdInventory::from_ids([0, 1]),
             eos_tokens_extra: Vec::new(),
         };
         let env = ByteTokenizerEnv::new(tokenizer, 2).unwrap();

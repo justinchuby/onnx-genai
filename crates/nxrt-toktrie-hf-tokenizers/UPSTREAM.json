@@ -12,7 +12,7 @@
     "src/lib.rs": "374768bea20ff4cd8dfd5d61fcf009dd4f561de7f478629a3b55f6ae22fe65fd"
   },
   "maintained_files": {
-    "src/lib.rs": "a0770de9c549fbeb409474e195e0da737936b5e8d8f7a78f7c0d3abec021822c",
+    "src/lib.rs": "64019179ff5c5eeb405fbda5cb74c814588e7555f270733514620a189a9a990a",
     "tests/test_distribution.py": "fded7154b30f613d52d4c75f4d9d914dfa9c0a55740c048997a93d28245edbde"
   }
 }

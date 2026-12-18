@@ -21,6 +21,7 @@ pub mod decoder_workflow;
 pub mod execution_semantics;
 pub mod extensions;
 mod graph_cardinality;
+mod id_inventory;
 pub mod identity;
 pub mod lowering;
 pub mod parser;
@@ -41,6 +42,7 @@ pub use graph_cardinality::{
     DecoderEvidence, GraphCardinality, WorkflowClassification, classify_workflow,
     is_single_decoder_workflow, sole_decoder_component,
 };
+pub use id_inventory::TokenIdInventory;
 pub use identity::{IDENTITY_SCHEME, semantic_identity, semantic_identity_of_str};
 pub use parser::{
     METADATA_FILE_NAMES, find_metadata_path, load_metadata, load_metadata_from_dir,
