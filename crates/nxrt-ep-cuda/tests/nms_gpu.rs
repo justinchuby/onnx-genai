@@ -6,11 +6,11 @@ use common::{Tensor, absent_input, build_graph, input, prepare_workspace, requir
 use nxrt_ep_api::{
     DevicePtr, DevicePtrMut, ExecutionProvider, KernelMatch, TensorMetadata, TensorMut, TensorView,
 };
-use nxrt_ep_cpu::kernels::selection::non_max_suppression;
 use nxrt_ep_cuda::runtime::cuptr;
 use nxrt_ep_cuda::{
     CUDA_COVERED_OPS, CudaExecutionProvider, nms_execution_stats, reset_nms_execution_stats,
 };
+use nxrt_ep_ops::non_max_suppression::{NmsParameters, non_max_suppression};
 use nxrt_ir::{
     Attribute, DataType, Dim, Shape, SymbolId, TensorLayout, compute_contiguous_strides,
     static_shape,
@@ -221,11 +221,22 @@ fn multi_batch_multi_class_rows_match_cpu_exactly() {
         Some(0.15),
     );
     let actual = run_nms(&ep, &inputs, &[]);
-    let expected = non_max_suppression(&boxes, &[2, 3, 4], &scores, &[2, 2, 3], 2, 0.5, 0.15, 0)
-        .unwrap()
-        .into_iter()
-        .flatten()
-        .collect::<Vec<_>>();
+    let expected = non_max_suppression(
+        &boxes,
+        &[2, 3, 4],
+        &scores,
+        &[2, 2, 3],
+        NmsParameters {
+            max_output_boxes_per_class: 2,
+            iou_threshold: 0.5,
+            score_threshold: 0.15,
+            center_point_box: 0,
+        },
+    )
+    .unwrap()
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>();
     assert_eq!(actual, expected);
 }
 
@@ -253,11 +264,22 @@ fn center_mode_thresholds_and_ties_match_cpu() {
     );
     let attrs = [("center_point_box", Attribute::Int(1))];
     let actual = run_nms(&ep, &inputs, &attrs);
-    let expected = non_max_suppression(&boxes, &[1, 4, 4], &scores, &[1, 1, 4], 4, 0.4, 0.65, 1)
-        .unwrap()
-        .into_iter()
-        .flatten()
-        .collect::<Vec<_>>();
+    let expected = non_max_suppression(
+        &boxes,
+        &[1, 4, 4],
+        &scores,
+        &[1, 1, 4],
+        NmsParameters {
+            max_output_boxes_per_class: 4,
+            iou_threshold: 0.4,
+            score_threshold: 0.65,
+            center_point_box: 1,
+        },
+    )
+    .unwrap()
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>();
     assert_eq!(actual, expected);
     assert_eq!(&actual[3..], &[0, 0, 2]);
 }
@@ -497,10 +519,12 @@ fn omitted_score_threshold_matches_negative_infinity_cpu_default() {
         &[1, 2, 4],
         &scores,
         &[1, 1, 2],
-        2,
-        0.5,
-        f32::NEG_INFINITY,
-        0,
+        NmsParameters {
+            max_output_boxes_per_class: 2,
+            iou_threshold: 0.5,
+            score_threshold: f32::NEG_INFINITY,
+            center_point_box: 0,
+        },
     )
     .unwrap()
     .into_iter()
@@ -544,10 +568,12 @@ fn signed_zero_scores_follow_cpu_total_order() {
         &[1, 2, 4],
         &scores,
         &[1, 1, 2],
-        2,
-        0.5,
-        f32::NEG_INFINITY,
-        0,
+        NmsParameters {
+            max_output_boxes_per_class: 2,
+            iou_threshold: 0.5,
+            score_threshold: f32::NEG_INFINITY,
+            center_point_box: 0,
+        },
     )
     .unwrap()
     .into_iter()
