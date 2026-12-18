@@ -66,6 +66,8 @@ pub enum Route {
         cut: Option<NonZeroUsize>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         extra_rows: Vec<NonZeroUsize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        shorter: Option<GuardPrefix>,
         regions: Regions,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         peer_wait_us: Option<std::num::NonZeroU16>,
@@ -84,12 +86,21 @@ pub enum Route {
     },
 }
 
+/// Second measured depth using the leading banks of the primary prefix.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct GuardPrefix {
+    pub cut: NonZeroUsize,
+    pub rows: Vec<NonZeroUsize>,
+    pub regions: Regions,
+}
+
 /// Original optimized node id and immutable FP16 bytes, in admission order.
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Regions(pub Vec<(u32, NonZeroUsize)>);
 
 impl Regions {
-    pub(super) fn resolve(&self, offers: &[RegionEstimate]) -> Result<Vec<usize>> {
+    pub fn resolve(&self, offers: &[RegionEstimate]) -> Result<Vec<usize>> {
         self.0.iter().map(|&(node, bytes)| {
             offers.iter().position(|r| r.node.0 == node && r.weight_bytes == bytes)
                 .with_context(|| format!("planned ANE node {node} ({bytes} bytes) missing from this optimized graph. Re-run --serve-plan with the deployed model and build"))
@@ -210,7 +221,29 @@ impl FleetPlan {
                     m.id
                 );
             }
-            if let Route::DecodeGuard { extra_rows, .. } = &m.route {
+            if let Route::DecodeGuard {
+                extra_rows,
+                shorter,
+                cut,
+                ..
+            } = &m.route
+            {
+                if let Some(branch) = shorter {
+                    ensure!(
+                        cut.is_some_and(|deep| deep > branch.cut)
+                            && !branch.rows.is_empty()
+                            && branch.rows.len() <= extra_rows.len()
+                            && branch.rows.windows(2).all(|p| p[0] < p[1])
+                            && branch
+                                .rows
+                                .iter()
+                                .all(|&r| r == m.prompt_rows || extra_rows.contains(&r)),
+                        "invalid shorter prefix for '{}'. Choose a shallower cut for a sorted, nonempty proper subset of calibrated lengths",
+                        m.id
+                    );
+                    nxrt_ep_ane::prefill::ProgramPool::default()
+                        .prefix_view(&regions.0, &branch.regions.0)?;
+                }
                 ensure!(
                     extra_rows.windows(2).all(|pair| pair[0] < pair[1])
                         && extra_rows
@@ -348,11 +381,32 @@ impl FleetPlan {
             Route::DecodeGuard {
                 cut: Some(cut),
                 regions,
+                shorter,
                 ..
             } => {
-                let mut pipeline =
-                    crate::engine::FixedPipeline::new(*cut, policy(regions, false, false), false);
+                let mut primary = policy(regions, false, false);
+                let mut alternate = None;
+                if let Some(branch) = shorter {
+                    let model = Arc::new(super::Model {
+                        pool: Arc::default(),
+                        funding: Default::default(),
+                    });
+                    Arc::make_mut(&mut primary).siblings = Some(model.clone());
+                    let mut other = policy(&branch.regions, false, false);
+                    let p = Arc::make_mut(&mut other);
+                    p.siblings = Some(model);
+                    p.prefix_owner = primary.assigned.clone();
+                    p.prompt_rows = *branch
+                        .rows
+                        .last()
+                        .context("missing shorter prefix lengths. Recalibrate the plan")?;
+                    alternate = Some((branch, other));
+                }
+                let mut pipeline = crate::engine::FixedPipeline::new(*cut, primary, false);
                 pipeline.prefill_only = true;
+                if let Some((branch, other)) = alternate {
+                    pipeline.set_shorter_prefix(branch.rows.clone(), branch.cut, other)?;
+                }
                 config.fixed_pipeline = Some(pipeline);
                 "guarded_pipeline"
             }
@@ -600,6 +654,7 @@ mod tests {
         assert!(!Arc::ptr_eq(&loaded.load, &a.load));
         plan.models[0].route = Route::DecodeGuard {
             cut: None,
+            shorter: None,
             extra_rows: vec![],
             peer_wait_us: std::num::NonZeroU16::new(1000),
             regions: Regions(vec![]),
@@ -609,6 +664,7 @@ mod tests {
         assert!(plan.validate().is_err());
         plan.models[0].route = Route::DecodeGuard {
             cut: None,
+            shorter: None,
             extra_rows: vec![],
             peer_wait_us: std::num::NonZeroU16::new(1000),
             regions: Regions(vec![(1, NonZeroUsize::MIN)]),
@@ -636,6 +692,26 @@ mod tests {
         assert!(plan.validate().is_err());
         if let Route::DecodeGuard { extra_rows, .. } = &mut plan.models[0].route {
             extra_rows[0] = NonZeroUsize::new(3).unwrap();
+        }
+        if let Route::DecodeGuard { shorter, .. } = &mut plan.models[0].route {
+            *shorter = Some(GuardPrefix {
+                cut: NonZeroUsize::MIN,
+                rows: vec![NonZeroUsize::new(3).unwrap()],
+                regions: Regions(vec![(7, NonZeroUsize::MIN)]),
+            });
+        }
+        plan.validate()?;
+        for (row, bytes) in [(4, 1), (3, 2)] {
+            let mut invalid: FleetPlan = serde_json::from_value(serde_json::to_value(&plan)?)?;
+            if let Route::DecodeGuard {
+                shorter: Some(branch),
+                ..
+            } = &mut invalid.models[0].route
+            {
+                branch.rows[0] = NonZeroUsize::new(row).unwrap();
+                branch.regions.0[0].1 = NonZeroUsize::new(bytes).unwrap();
+            }
+            assert!(invalid.validate().is_err());
         }
         let mut guarded = base.clone();
         plan.configure("local", path, &mut guarded)?;

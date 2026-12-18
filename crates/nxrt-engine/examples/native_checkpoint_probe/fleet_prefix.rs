@@ -20,11 +20,40 @@ pub(super) struct Prefix {
     direct: bool,
     blockwise: bool,
     admission: Arc<Admission>,
+    pub pool: Option<Arc<nxrt_ep_ane::prefill::ProgramPool>>,
     pub ready: Arc<OnceLock<Prepared>>,
+}
+
+#[cfg(feature = "ane")]
+type Order = std::collections::HashMap<nxrt_ir::NodeId, usize>;
+
+#[cfg(feature = "ane")]
+pub(super) fn order_banks(chosen: &mut [&RegionEstimate], order: &Order) {
+    chosen.sort_by_key(|r| order[&r.node]);
+}
+
+#[cfg(all(test, feature = "ane"))]
+#[test]
+fn optimized_prefix_can_append_its_first_bank_last() {
+    let offer = |id| RegionEstimate {
+        node: nxrt_ir::NodeId(id),
+        weight_bytes: NonZeroUsize::MIN,
+        prefill_saved_us: 1.,
+        decode_saved_us: 0.,
+    };
+    let (first, next) = (offer(7), offer(2));
+    let mut selected = [&next, &first];
+    order_banks(
+        &mut selected,
+        &Order::from([(first.node, 0), (next.node, 1)]),
+    );
+    assert_eq!(selected[0].node, first.node);
 }
 
 pub(super) struct Prepared {
     pub counters: Arc<Counters>,
+    #[cfg(feature = "ane")]
+    pub order: Order,
     pub offers: Vec<RegionEstimate>,
     scope: ProcessorAllocationScope,
     funding: OnceLock<ProcessorExternalAdmission>,
@@ -61,6 +90,7 @@ impl Prefix {
             direct: model.ane_direct_input,
             blockwise: model.ane_blockwise,
             admission,
+            pool: None,
             ready: Arc::default(),
         }
     }
@@ -80,6 +110,9 @@ impl HostPlacement for Prefix {
         let mut ep = apple::provider(cpu, self.profile, None)?
             .with_direct_normalization(self.direct)
             .with_admission(self.admission.clone());
+        if let Some(pool) = &self.pool {
+            ep = ep.with_program_pool(pool.clone());
+        }
         if self.blockwise {
             ep = ep.with_blockwise_weights();
         }
@@ -97,10 +130,21 @@ impl HostPlacementRun for Run {
             .prefix
             .profile
             .estimate_regions(graph, self.prefix.rows)?;
+        // Optimizers can append an early layer at the end of the node
+        // arena. Match prefix banks in dependency order after admission.
+        #[cfg(feature = "ane")]
+        let order = graph
+            .topological_order()?
+            .into_iter()
+            .enumerate()
+            .map(|(i, id)| (id, i))
+            .collect();
         ensure!(
             self.prefix
                 .ready
                 .set(Prepared {
+                    #[cfg(feature = "ane")]
+                    order,
                     offers,
                     counters: self.counters.clone(),
                     scope: scope.clone(),

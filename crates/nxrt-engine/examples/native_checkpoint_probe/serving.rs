@@ -76,6 +76,10 @@ struct DriftSearch {
     /// Reserve this many measured prefill cuts per full guard variant.
     #[cfg(feature = "ane")]
     guard_cut_probes: Option<NonZeroUsize>,
+    /// Reopen one combination of measured depths under the same bank budget.
+    #[cfg(feature = "ane")]
+    #[serde(default)]
+    combine_guard_cuts: bool,
     /// Compare a bounded wait for concurrent arrivals with the immediate guard.
     #[cfg(feature = "ane")]
     peer_wait_us: Option<std::num::NonZeroU16>,
@@ -93,8 +97,18 @@ struct DriftSearch {
     adaptive_prefill: Vec<usize>,
 }
 
+#[cfg(feature = "ane")]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+struct Combo {
+    owner: Vec<(u32, NonZeroUsize)>,
+    prefix: nxrt_engine::apple::fleet::GuardPrefix,
+}
+
 #[derive(Default, Clone, Debug, PartialEq, Eq, serde::Serialize)]
 struct Placement {
+    #[cfg(feature = "ane")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    shorter: Option<Combo>,
     #[cfg(feature = "ane")]
     #[serde(skip_serializing_if = "Vec::is_empty")]
     guarded_rows: Vec<NonZeroUsize>,
@@ -479,6 +493,17 @@ impl Config {
             }
         }
         #[cfg(feature = "ane")]
+        if search.combine_guard_cuts {
+            ensure!(
+                search
+                    .decode_guard
+                    .and_then(|i| self.models.get(i))
+                    .is_some_and(|m| m.guard_prompt_weights.is_some())
+                    && plans.len() < search.max_candidates.get(),
+                "combine_guard_cuts requires weighted decode_guard and one spare candidate. Set guard_prompt_weights and increase max_candidates"
+            );
+        }
+        #[cfg(feature = "ane")]
         if let Some(probes) = search.guard_cut_probes {
             let i = search.decode_guard.context(
                 "guard_cut_probes requires decode_guard. Choose the follower model to calibrate",
@@ -491,6 +516,7 @@ impl Config {
                 probes
                     .get()
                     .checked_mul(variants)
+                    .and_then(|n| n.checked_add(usize::from(search.combine_guard_cuts)))
                     .and_then(|extra| plans.len().checked_add(extra))
                     .is_some_and(|total| total <= search.max_candidates.get()),
                 "guard_cut_probes={probes} for {variants} guard variants plus {} explicit placements exceeds max_candidates={}. Reduce probes or raise the search limit",
@@ -578,6 +604,8 @@ impl Model {
 
 struct Ready {
     #[cfg(feature = "ane")]
+    shorter: Option<(Arc<Admission>, Arc<Counters>)>,
+    #[cfg(feature = "ane")]
     residuals: usize,
     prefix: Option<Arc<std::sync::OnceLock<fleet_prefix::Prepared>>>,
     #[cfg(feature = "ane")]
@@ -663,6 +691,8 @@ impl Replay {
 
 struct Target<'a> {
     #[cfg(feature = "ane")]
+    shorter: Option<&'a Combo>,
+    #[cfg(feature = "ane")]
     anchor: Option<NonZeroUsize>,
     drift: Option<&'a Path>,
     split: bool,
@@ -677,6 +707,8 @@ fn serve(
         cut,
         #[cfg(feature = "ane")]
         anchor,
+        #[cfg(feature = "ane")]
+        shorter,
     }: Target<'_>,
     replay: Replay,
     ready: &mpsc::Sender<anyhow::Result<Ready>>,
@@ -763,6 +795,8 @@ fn serve(
     } else {
         admission_rows
     };
+    #[cfg(feature = "ane")]
+    let mut alternate = None;
     let mut guard_load = None;
     if let Some(cut) = cut {
         let rows = prompt.len();
@@ -789,9 +823,34 @@ fn serve(
             "prefill cut {cut} requires a multi-token prompt. Supply a longer calibration prompt"
         );
         let policy = fleet_prefix::Prefix::new(model, admission_rows, admission.clone());
+        #[cfg(feature = "ane")]
+        let policy = if let Some(combo) = shorter {
+            let mut policy = policy;
+            let pool = Arc::new(nxrt_ep_ane::prefill::ProgramPool::default());
+            let alt = Arc::new(Admission::default());
+            let branch = &combo.prefix;
+            let mut other = fleet_prefix::Prefix::new(
+                model,
+                *branch
+                    .rows
+                    .last()
+                    .context("empty shorter prefix. Recalibrate guard lengths")?,
+                alt.clone(),
+            );
+            other.pool = Some(Arc::new(pool.prefix_view(&combo.owner, &branch.regions.0)?));
+            policy.pool = Some(pool);
+            alternate = Some((alt, Arc::new(other), branch));
+            policy
+        } else {
+            policy
+        };
         prefix = Some(policy.ready.clone());
         let mut pipeline = nxrt_engine::engine::FixedPipeline::new(cut, Arc::new(policy), false);
         pipeline.prefill_only = !model.ane_decode;
+        #[cfg(feature = "ane")]
+        if let Some((_, other, branch)) = &alternate {
+            pipeline.set_shorter_prefix(branch.rows.clone(), branch.cut, other.clone())?;
+        }
         target.fixed_pipeline = Some(pipeline);
     }
     let mut engine = if drift.is_some() {
@@ -873,6 +932,18 @@ fn serve(
     };
     if ready
         .send(Ok(Ready {
+            #[cfg(feature = "ane")]
+            shorter: if let Some((alt, other, branch)) = alternate {
+                let prepared = other
+                    .ready
+                    .get()
+                    .context("missing alternate prefix. Reopen the guard")?;
+                let indices = branch.regions.resolve(&prepared.offers)?;
+                alt.commit(indices.iter().map(|&i| &prepared.offers[i]))?;
+                Some((alt, prepared.counters.clone()))
+            } else {
+                None
+            },
             prefix,
             #[cfg(feature = "ane")]
             identity: source.import_identity(),
@@ -1054,6 +1125,19 @@ fn assign(config: &Config, ready: &[Ready]) -> anyhow::Result<Assigned> {
                 .reserve(weight_bytes as u64)?;
         }
         entry.admission.commit(chosen.iter().copied())?;
+        #[cfg(feature = "ane")]
+        let chosen = if let Some(prepared) = entry.prefix.as_ref().and_then(|p| p.get())
+            && config
+                .drift_search
+                .as_ref()
+                .is_some_and(|s| s.combine_guard_cuts && s.decode_guard == Some(i))
+        {
+            let mut ordered = chosen;
+            fleet_prefix::order_banks(&mut ordered, &prepared.order);
+            ordered
+        } else {
+            chosen
+        };
         assigned.push(chosen.iter().map(|r| (r.node.0, r.weight_bytes)).collect());
         let nodes: Vec<_> = chosen.iter().map(|r| r.node.0).collect();
         println!(
@@ -1548,6 +1632,14 @@ fn verify(config: &Config, ready: &[Ready], drift: &Placement) -> anyhow::Result
     for (i, entry) in ready.iter().enumerate() {
         let (compiled, calls, rows) = entry.counters.snapshot();
         entry.admission.verify_bindings()?;
+        #[cfg(feature = "ane")]
+        if let Some((admission, counters)) = &entry.shorter {
+            admission.verify_bindings()?;
+            println!(
+                "{}",
+                json!({"shorter_model":i,"compiled_calls_rows":counters.snapshot(),"staged_bytes":counters.staged_bytes()})
+            );
+        }
         ensure!(
             drift.cut(i).is_none() || calls > 0,
             "model {i} ran no ANE work on the funded prefix. Check the cut and prompt shape"
@@ -1775,6 +1867,17 @@ fn run_budget(config: Config) -> anyhow::Result<()> {
         return Ok(());
     };
     let margin = search.min_pipeline_gain_percent.unwrap_or(3.);
+    #[cfg(feature = "ane")]
+    if let Some((candidate, score)) = weighted.as_ref().and_then(|mix| mix.combined(&config)) {
+        println!(
+            "{}",
+            score.report(
+                json!({"candidate":candidate,"combined":true}),
+                config.arrival_mix()
+            )
+        );
+        scores.push((candidate, score));
+    }
     let ranked = ranked_placements(scores, margin);
     let limit = search
         .max_validation_candidates
@@ -1904,6 +2007,11 @@ fn with_workers<T>(
                     model,
                     Target {
                         #[cfg(feature = "ane")]
+                        shorter: drift
+                            .shorter
+                            .as_ref()
+                            .filter(|_| drift.decode_guard == Some(i)),
+                        #[cfg(feature = "ane")]
                         anchor: drift
                             .guarded_rows
                             .last()
@@ -1953,6 +2061,7 @@ fn with_workers<T>(
                     Route::Drift
                 } else if drift.decode_guard == Some(i) {
                     Route::DecodeGuard {
+                        shorter: drift.shorter.as_ref().map(|c| c.prefix.clone()),
                         cut: drift.cut(i),
                         extra_rows: if let Some((&anchor, others)) = drift.guarded_rows.split_last()
                         {
@@ -2080,6 +2189,8 @@ mod tests {
 
     fn ready() -> Ready {
         Ready {
+            #[cfg(feature = "ane")]
+            shorter: None,
             prefix: None,
             #[cfg(feature = "ane")]
             identity: None,
@@ -2512,6 +2623,8 @@ mod tests {
                 #[cfg(feature = "ane")]
                 decode_guard: None,
                 #[cfg(feature = "ane")]
+                combine_guard_cuts: false,
+                #[cfg(feature = "ane")]
                 guard_cut_probes: None,
                 #[cfg(feature = "ane")]
                 peer_wait_us: None,
@@ -2566,6 +2679,13 @@ mod tests {
                 .push("second prompt".into());
             assert!(weighted.placements().is_err());
             weighted.models[0].guard_prompt_weights = weights(json!([1, 7]));
+            assert_eq!(weighted.placements().unwrap(), plans);
+            weighted.drift_search.as_mut().unwrap().combine_guard_cuts = true;
+            assert!(weighted.placements().is_err());
+            weighted.drift_search.as_mut().unwrap().guard_cut_probes = NonZeroUsize::new(2);
+            weighted.drift_search.as_mut().unwrap().max_candidates = NonZeroUsize::new(11).unwrap();
+            assert!(weighted.placements().is_err());
+            weighted.drift_search.as_mut().unwrap().max_candidates = NonZeroUsize::new(12).unwrap();
             assert_eq!(weighted.placements().unwrap(), plans);
             assert!(serde_json::from_value::<Vec<std::num::NonZeroU32>>(json!([1, 0])).is_err());
             let mut auto = guarded.clone();
@@ -2698,6 +2818,7 @@ mod tests {
             config.models[0].id = Some("first".into());
             assert_eq!(config.placements().unwrap().len(), 9);
             let selected = Placement {
+                shorter: None,
                 guarded_rows: vec![],
                 cuts: vec![],
                 prefill_only: vec![],

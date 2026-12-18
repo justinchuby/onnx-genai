@@ -681,11 +681,14 @@ struct LocalProgram {
     program: Arc<SharedProgram>,
 }
 
+type PoolEntries = Mutex<HashMap<nxrt_ir::NodeId, (BankKey, Arc<SharedProgram>)>>;
+
 /// Scope to one model and tile policy. No process-global pointers or KV.
 #[derive(Default)]
 pub struct ProgramPool {
     pairing: Option<Pairing>,
-    entries: Mutex<HashMap<nxrt_ir::NodeId, (BankKey, Arc<SharedProgram>)>>,
+    entries: Arc<PoolEntries>,
+    aliases: Option<HashMap<nxrt_ir::NodeId, nxrt_ir::NodeId>>,
 }
 
 #[derive(Clone)]
@@ -694,6 +697,42 @@ struct Pairing {
     active: Arc<AtomicUsize>,
 }
 impl ProgramPool {
+    /// A shorter optimized prefix may renumber its final projection.
+    /// Positions propose a correspondence only. Binding still verifies
+    /// the actual immutable banks, geometry and phase before sharing.
+    pub fn prefix_view(
+        &self,
+        owner: &[(u32, std::num::NonZeroUsize)],
+        local: &[(u32, std::num::NonZeroUsize)],
+    ) -> Result<Self> {
+        if self.aliases.is_some()
+            || self.pairing.is_some()
+            || local.is_empty()
+            || local.len() > owner.len()
+        {
+            return Err(error(
+                "ANE prefix sharing needs a nonempty subset of an unpaired root pool. Recalibrate the cuts",
+            ));
+        }
+        let mut aliases = HashMap::new();
+        for (&(id, bytes), &(target, funded)) in local.iter().zip(owner) {
+            if bytes != funded
+                || aliases
+                    .insert(nxrt_ir::NodeId(id), nxrt_ir::NodeId(target))
+                    .is_some()
+            {
+                return Err(error(format!(
+                    "ANE prefix node {id} repeats or differs in size from funded node {target}. Recalibrate both cuts"
+                )));
+            }
+        }
+        Ok(Self {
+            entries: self.entries.clone(),
+            aliases: Some(aliases),
+            pairing: None,
+        })
+    }
+
     /// A serving owner holds a credit only for a single-row prefix forward.
     pub fn active_decoders(&self) -> Option<&AtomicUsize> {
         self.pairing.as_ref().map(|p| p.active.as_ref())
@@ -716,6 +755,14 @@ impl ProgramPool {
         key: &BankKey,
         candidate: SharedProgram,
     ) -> Result<Arc<SharedProgram>> {
+        let node = match &self.aliases {
+            Some(map) => *map.get(&node).ok_or_else(|| {
+                error(format!(
+                    "unfunded ANE prefix node {node:?}. Recalibrate the shorter prefix"
+                ))
+            })?,
+            None => node,
+        };
         let mut entries = self
             .entries
             .lock()
@@ -1427,11 +1474,11 @@ mod tests {
         let (op, shapes) = fixture();
         let region = Region::parse(&op, &shapes).unwrap();
         let pool = ProgramPool::default();
-        let bind = |v, tile, blockwise| {
+        let bind_at = |pool: &ProgramPool, node, v, tile, blockwise| {
             let banks = std::array::from_fn(|_| nxrt_ir::TensorBytes::from(vec![v; 16]));
             let key = BankKey::new(&region, &banks);
             pool.bind(
-                nxrt_ir::NodeId(3),
+                nxrt_ir::NodeId(node),
                 &key,
                 SharedProgram {
                     banks,
@@ -1443,7 +1490,16 @@ mod tests {
                 },
             )
         };
+        let bind = |v, tile, blockwise| bind_at(&pool, 3, v, tile, blockwise);
         let first = bind(1, 128, false).unwrap();
+        let bytes = std::num::NonZeroUsize::new(48).unwrap();
+        let shorter = pool.prefix_view(&[(3, bytes)], &[(7, bytes)]).unwrap();
+        assert!(Arc::ptr_eq(
+            &first,
+            &bind_at(&shorter, 7, 1, 128, false).unwrap()
+        ));
+        assert!(bind_at(&shorter, 7, 2, 128, false).is_err());
+        assert!(bind_at(&shorter, 3, 1, 128, false).is_err());
         assert!(Arc::ptr_eq(&first, &bind(1, 128, false).unwrap()));
         assert!(bind(2, 128, false).is_err());
         assert!(bind(1, 64, false).is_err());

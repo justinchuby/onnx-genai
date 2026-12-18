@@ -30,6 +30,7 @@ pub struct ApplePlacement {
     /// Compare streamed host and device projections on real single-row calls.
     pub calibrate_projection: bool,
     pub drift_projection: Option<PathBuf>,
+    prefix_owner: Option<Arc<fleet::Regions>>,
     assigned: Option<Arc<fleet::Regions>>,
     siblings: Option<Arc<Model>>,
 }
@@ -68,6 +69,7 @@ impl ApplePlacement {
             decode_pair_us: None,
             tile_rows: provider::profile(decode).tile_rows,
             drift_projection: None,
+            prefix_owner: None,
             assigned: None,
             siblings: None,
         }
@@ -98,7 +100,10 @@ impl HostPlacement for ApplePlacement {
         let ep = provider::provider(cpu, self.profile(), self.drift_projection.as_deref())?
             .with_direct_normalization(self.direct_input)
             .with_admission(admission.clone())
-            .with_program_pool(model.pool.clone());
+            .with_program_pool(match (&self.prefix_owner, &self.assigned) {
+                (Some(owner), Some(local)) => Arc::new(model.pool.prefix_view(&owner.0, &local.0)?),
+                _ => model.pool.clone(),
+            });
         let ep = if self.blockwise {
             ep.with_blockwise_weights()
         } else {
@@ -134,9 +139,13 @@ impl HostPlacementRun for PlacementRun {
             return Ok(false);
         };
         let offers = policy.profile().estimate_regions(graph, rows)?;
-        Ok(offers
-            .iter()
-            .any(|r| r.prefill_saved_us > 0. && slots.contains(&(r.node.0, r.weight_bytes.get()))))
+        Ok(offers.iter().any(|r| {
+            r.prefill_saved_us > 0.
+                && policy.assigned.as_ref().map_or_else(
+                    || slots.contains(&(r.node.0, r.weight_bytes.get())),
+                    |local| local.0.contains(&(r.node.0, r.weight_bytes)),
+                )
+        }))
     }
 
     fn worker_policy(&self) -> Arc<dyn HostPlacement> {
@@ -193,7 +202,15 @@ impl HostPlacementRun for PlacementRun {
             .iter()
             .map(|&i| (regions[i].node.0, regions[i].weight_bytes.get()))
             .collect::<Vec<_>>();
-        if let Some((prior, _)) = model.funding.get() {
+        if let Some(owner) = &policy.prefix_owner {
+            ensure!(
+                model.funding.get().is_some_and(|(prior, _)| prior
+                    .iter()
+                    .copied()
+                    .eq(owner.0.iter().map(|&(id, b)| (id, b.get())))),
+                "shorter ANE prefix has no matching funded owner. Load the primary cut first"
+            );
+        } else if let Some((prior, _)) = model.funding.get() {
             ensure!(
                 prior == &slots,
                 "ANE worker placement differs from the primary owner. Reload the original model with the same placement"

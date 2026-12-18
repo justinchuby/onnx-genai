@@ -23,9 +23,34 @@ pub struct FixedPipeline {
     /// Keep single-row steps on the original decoder with the same fixed KV.
     pub prefill_only: bool,
     group: Option<Arc<Group>>,
+    shorter: Option<(Vec<NonZeroUsize>, Box<FixedPipeline>)>,
 }
 
 impl FixedPipeline {
+    /// Bind an exact set of prefill lengths to a shallower split. Both
+    /// splits borrow the same caller-owned fixed KV and append journal.
+    pub fn set_shorter_prefix(
+        &mut self,
+        rows: Vec<NonZeroUsize>,
+        cut: NonZeroUsize,
+        placement: Arc<dyn HostPlacement>,
+    ) -> Result<()> {
+        ensure!(
+            self.prefill_only
+                && !self.calibrate
+                && self.shorter.is_none()
+                && cut < self.cut
+                && !rows.is_empty()
+                && rows[0].get() > 1
+                && rows.windows(2).all(|p| p[0] < p[1]),
+            "invalid alternate prefix at cut {cut}. Use a single shallower cut with distinct sorted multi-token lengths on a fixed prefill pipeline"
+        );
+        let mut other = Self::new(cut, placement, false);
+        other.prefill_only = true;
+        self.shorter = Some((rows, Box::new(other)));
+        Ok(())
+    }
+
     pub fn new(cut: NonZeroUsize, placement: Arc<dyn HostPlacement>, calibrate: bool) -> Self {
         Self {
             cut,
@@ -33,6 +58,7 @@ impl FixedPipeline {
             calibrate,
             prefill_only: false,
             group: None,
+            shorter: None,
         }
     }
 }
@@ -51,6 +77,7 @@ impl std::fmt::Debug for Group {
 }
 
 pub(crate) struct OnlinePipeline {
+    shorter: Option<(Vec<NonZeroUsize>, Box<OnlinePipeline>)>,
     prefix: FixedPipelineStage,
     suffix: FixedPipelineStage,
     placement: Box<dyn HostPlacementRun>,
@@ -97,6 +124,18 @@ impl PreparedModel {
         )?;
         let placement = placement.context("missing pipeline placement")?;
         placement.commit(prefix.session.graph(), &scope)?;
+        let shorter = if let Some((rows, branch)) = &policy.shorter {
+            ensure!(
+                policy.prefill_only && !policy.calibrate && branch.cut < policy.cut,
+                "alternate prefix policy changed after configuration. Restore the calibrated prefill cuts"
+            );
+            Some((
+                rows.clone(),
+                self.online_pipeline(branch, device.clone(), resources.clone(), scope.clone())?,
+            ))
+        } else {
+            None
+        };
         let suffix = self.open_fixed_stage(cut, Some(device), Ok, Some((resources, scope)))?;
         ensure!(
             prefix.session.device_id() == suffix.session.device_id(),
@@ -109,6 +148,7 @@ impl PreparedModel {
             "loaded fixed layer pipeline"
         );
         Ok(Box::new(OnlinePipeline {
+            shorter,
             prefix,
             suffix,
             placement,
@@ -150,6 +190,10 @@ impl OnlinePipeline {
             calibrate: self.calibrate,
             prefill_only: self.prefill_only,
             group: Some(self.group.clone()),
+            shorter: self
+                .shorter
+                .as_ref()
+                .map(|(rows, branch)| (rows.clone(), Box::new(branch.sibling()))),
         }
     }
 
@@ -178,6 +222,18 @@ impl OnlinePipeline {
         outputs: &[nxrt_session::IoMeta],
         scratch: &mut [(usize, String, DataType, Vec<usize>, B)],
     ) -> Result<nxrt_session::DeviceBindingOutputs> {
+        if let Some((lengths, branch)) = &mut self.shorter
+            && lengths.binary_search_by_key(&rows, |r| r.get()).is_ok()
+        {
+            tracing::debug!(
+                rows,
+                cut = branch.prefix.cut,
+                "selected shorter prefill prefix"
+            );
+            let result = branch.run(rows, inputs, states, outputs, scratch)?;
+            branch.counts[1] += 1;
+            return Ok(result);
+        }
         let slot = &mut self.buffers[usize::from(rows > 1)];
         if slot.as_ref().is_none_or(|r| r.shape[1] != rows) {
             *slot = None;
