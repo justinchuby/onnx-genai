@@ -61,6 +61,13 @@ enum Kind {
     },
 }
 
+struct RmsAttributes {
+    simplified: bool,
+    stash: i32,
+    axis: i64,
+    epsilon: f32,
+}
+
 pub(super) struct Spec {
     kind: Kind,
     axis: usize,
@@ -119,7 +126,7 @@ impl Spec {
         }
     }
 
-    pub(super) fn rms(node: &Node, opset: u64, rank: usize) -> Option<Self> {
+    fn rms_attributes(node: &Node, opset: u64) -> Option<RmsAttributes> {
         let simplified = match node.op_type.as_str() {
             "RMSNormalization" if node.is_default_domain() && opset >= 23 => false,
             "SimplifiedLayerNormalization"
@@ -145,18 +152,36 @@ impl Spec {
         let ([Some(_), Some(_)], [Some(_), stats @ ..]) = (node.inputs(), node.outputs()) else {
             return None;
         };
-        if stats.len() > usize::from(simplified) || rank == 0 || (simplified && rank > 4) {
+        if stats.len() > usize::from(simplified) {
             return None;
         }
         let axis = match node.attr("axis") {
             Some(axis) => axis.as_int()?,
             None => -1,
         };
-        let axis = nxrt_ir::squeeze::normalize_axes(&[axis], rank).ok()?[0];
+        Some(RmsAttributes {
+            simplified,
+            stash,
+            axis,
+            epsilon: Self::epsilon(node)?,
+        })
+    }
+
+    pub(super) fn rms(node: &Node, opset: u64, rank: usize) -> Option<Self> {
+        let RmsAttributes {
+            simplified,
+            stash,
+            axis,
+            epsilon,
+        } = Self::rms_attributes(node, opset)?;
+        if rank == 0 || (simplified && rank > 4) {
+            return None;
+        }
+        let axis = nxrt_ir::try_resolve_axis(axis, rank)?;
         Some(Self {
             kind: Kind::Rms { simplified, stash },
             axis,
-            epsilon: Self::epsilon(node)?,
+            epsilon,
             bias: false,
             outputs: node.outputs().iter().map(Option::is_some).collect(),
         })
@@ -689,6 +714,66 @@ MAIN_FUNCTION($0) {{
     }
 }
 
+fn rms_fp32(node: &Node, opset: u64, x: &Shape, scale: &Shape) -> Option<Spec> {
+    let spec = Spec::rms(node, opset, x.len())?;
+    (matches!(
+        spec.kind,
+        Kind::Rms {
+            simplified: false,
+            stash: 0
+        }
+    ) && bias_broadcasts(scale, x, |dim| dim.as_static()))
+    .then_some(spec)
+}
+
+fn graph_rms_fp32_shapes<'a>(
+    node: &Node,
+    graph: &'a Graph,
+    accepts_dtype: impl Fn(DataType) -> bool,
+) -> Option<[Option<&'a Shape>; 2]> {
+    let ([Some(x), Some(scale)], [Some(y)]) = (node.inputs(), node.outputs()) else {
+        return None;
+    };
+    let [x, scale, y] = [x, scale, y].map(|&id| graph.value(id));
+    if [x, scale, y]
+        .iter()
+        .any(|value| !accepts_dtype(value.dtype()))
+    {
+        return None;
+    }
+    Some([x.tensor_shape(), scale.tensor_shape()])
+}
+
+pub(super) fn admits_graph_rms_fp32(node: &Node, graph: &Graph, opset: u64) -> bool {
+    match graph_rms_fp32_shapes(node, graph, |dtype| {
+        matches!(dtype, DataType::Float32 | DataType::Undefined)
+    }) {
+        Some([Some(x), Some(scale)]) => rms_fp32(node, opset, x, scale).is_some(),
+        Some(_) => {
+            // Intermediate ranks may require specializing a shape-derived
+            // view. Parse all rank-independent properties before deferring.
+            matches!(
+                Spec::rms_attributes(node, opset),
+                Some(RmsAttributes {
+                    simplified: false,
+                    stash: 0,
+                    ..
+                })
+            )
+        }
+        None => false,
+    }
+}
+
+pub(super) fn graph_rms_fp32(node: &Node, graph: &Graph, opset: u64) -> Option<Spec> {
+    let [Some(x), Some(scale)] =
+        graph_rms_fp32_shapes(node, graph, |dtype| dtype == DataType::Float32)?
+    else {
+        return None;
+    };
+    rms_fp32(node, opset, x, scale)
+}
+
 pub(super) fn supports_rms_fp32(
     node: &Node,
     opset: u64,
@@ -699,17 +784,8 @@ pub(super) fn supports_rms_fp32(
         return false;
     };
     dtypes == [DataType::Float32; 2]
-        && Spec::rms(node, opset, x.len()).is_some_and(|spec| {
-            spec.rms_layout_supported(x, scale, |dim| dim.as_static())
-                && matches!(
-                    spec.kind,
-                    Kind::Rms {
-                        simplified: false,
-                        stash: 0
-                    }
-                )
-        })
-        && bias_broadcasts(scale, x, |dim| dim.as_static())
+        && rms_fp32(node, opset, x, scale)
+            .is_some_and(|spec| spec.rms_layout_supported(x, scale, |dim| dim.as_static()))
 }
 
 pub(super) fn admit(node: &Node, opset: u64, shapes: &[Shape], dtypes: &[DataType]) -> Result<()> {
