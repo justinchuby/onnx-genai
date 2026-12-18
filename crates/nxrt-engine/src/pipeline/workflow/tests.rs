@@ -2324,7 +2324,6 @@ graph {
                 sequence: 0,
                 lineage: 0,
                 closed: false,
-                legacy_event_sequence: None,
             }]
         );
         Ok(())
