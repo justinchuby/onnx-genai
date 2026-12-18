@@ -211,6 +211,29 @@ pub fn build(group: &AdmittedGgufGroup<'_>, options: BuildOptions) -> Result<Bui
         },
     )
 }
+
+/// Explicit opt-in graph for a decoder with declared split-half MRoPE sections.
+/// The caller binds INT64 `[3, batch, tokens]` in temporal, height, width order.
+/// Cache input lengths and causal visibility remain physical append order;
+/// continuation positions must come from the caller's rotary cursor, not the
+/// number of cached rows. The ordinary GGUF serving build does not use this API.
+pub fn build_mrope(group: &AdmittedGgufGroup<'_>, options: BuildOptions) -> Result<BuiltModel> {
+    let sections = modern_dense::mrope_sections(&group.index().index)?;
+    let mut model = resolve(group, options, None)?;
+    let ResolvedKind::Dense(dense) = &mut model.model else {
+        return Err(MobiusError::InvalidArgument(
+            "GGUF multi-axis rotary task requires the resolved dense decoder".into(),
+        ));
+    };
+    dense.set_rotary_sections(sections)?;
+    model.build(
+        options.sequence_source,
+        crate::builder::Limits {
+            max_nodes: options.max_nodes,
+            max_inline_bytes: options.max_inline_bytes,
+        },
+    )
+}
 /// Structural graph inspection only, not executable source-value admission.
 /// The graph remains editable IR; canonical Engine execution uses resolve(group).
 pub struct HeaderInspection {

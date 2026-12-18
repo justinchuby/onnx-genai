@@ -287,6 +287,16 @@ impl Fixture {
         cache_dtype: i32,
     ) -> BTreeMap<String, Vec<f32>> {
         assert_eq!(ids.len(), positions.len());
+        self.reference_with_coordinates(ids, factor, cache_dtype, |row, _| positions[row])
+    }
+
+    pub fn reference_with_coordinates(
+        &self,
+        ids: &[usize],
+        factor: f32,
+        cache_dtype: i32,
+        coordinate: impl Fn(usize, usize) -> i64,
+    ) -> BTreeMap<String, Vec<f32>> {
         let h = self.hidden;
         let mut xs = ids
             .iter()
@@ -398,7 +408,7 @@ impl Fixture {
                 for values in [&mut q, &mut k] {
                     for head in values.chunks_exact_mut(d) {
                         for pair in 0..rotary / 2 {
-                            let mut angle = positions[position] as f32
+                            let mut angle = coordinate(position, pair) as f32
                                 * 10000f32.powf(-2.0 * pair as f32 / rotary as f32)
                                 / factor;
                             if let Some(factors) = &self.rotary_frequency_factors {

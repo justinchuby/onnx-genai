@@ -1011,6 +1011,43 @@ pub(super) fn supports(arch: &str) -> bool {
     profile_for(arch).is_some()
 }
 
+pub(super) fn mrope_sections(index: &GgufIndex<'_>) -> Result<[usize; 3]> {
+    // This frontend declares contiguous split-half MRoPE bands. Other
+    // architectures may use different layouts for similarly named metadata.
+    let Some(M::String("qwen2vl")) = index.metadata.get("general.architecture") else {
+        return Err(invalid(
+            "general.architecture",
+            "the explicit multi-axis decoder requires the contiguous split-half Qwen2-VL rotary dialect",
+        ));
+    };
+    let key = "qwen2vl.rope.dimension_sections";
+    let Some(M::Array(array)) = index.metadata.get(key) else {
+        return Err(invalid(
+            key,
+            "declare the three temporal/height/width frequency-pair counts",
+        ));
+    };
+    if !matches!(array.len(), 3 | 4) {
+        return Err(invalid(
+            key,
+            "expected three axis sections and an optional zero fourth section",
+        ));
+    }
+    let mut sections = [0; 3];
+    for (axis, value) in array.iter().enumerate() {
+        let pairs = integer(value?, key)?;
+        if let Some(section) = sections.get_mut(axis) {
+            *section = pairs;
+        } else if pairs != 0 {
+            return Err(invalid(
+                key,
+                format!("the unused fourth section must be zero, got {pairs}"),
+            ));
+        }
+    }
+    Ok(sections)
+}
+
 pub(super) fn resolve(
     index: &GgufIndex<'_>,
     arch: &str,
