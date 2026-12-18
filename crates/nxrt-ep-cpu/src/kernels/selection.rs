@@ -6,7 +6,7 @@ use std::mem::MaybeUninit;
 use nxrt_ep_api::{
     EpError, Kernel, KernelFactory, KernelSizedOutput, Result, TensorMut, TensorView,
 };
-use nxrt_ep_ops::non_max_suppression::non_max_suppression;
+use nxrt_ep_ops::non_max_suppression::{NmsParameters, non_max_suppression};
 use nxrt_ir::{DataType, Node};
 
 use super::{check_arity, contiguous_f32_slice, to_dense_f32, to_dense_i64, write_dense_bytes};
@@ -955,10 +955,12 @@ impl NonMaxSuppressionKernel {
             inputs[0].shape,
             &scores,
             inputs[1].shape,
-            max_output_boxes_per_class,
-            iou_threshold,
-            score_threshold,
-            self.center_point_box,
+            NmsParameters {
+                max_output_boxes_per_class,
+                iou_threshold,
+                score_threshold,
+                center_point_box: self.center_point_box,
+            },
         )?;
         let bytes = selected
             .iter()
@@ -3370,10 +3372,7 @@ mod tests {
             &[1, 3, 4],
             &[0.9, 0.8, 0.7],
             &[1, 1, 3],
-            3,
-            0.4,
-            0.75,
-            1,
+            nms_parameters(3, 0.4, 0.75, 1),
         )
         .unwrap();
         assert_eq!(selected, [[0, 0, 0]]);
@@ -3383,10 +3382,7 @@ mod tests {
             &[1, 3, 4],
             &[0.9, 0.8, 0.7],
             &[1, 1, 3],
-            3,
-            0.4,
-            0.65,
-            1,
+            nms_parameters(3, 0.4, 0.65, 1),
         )
         .unwrap();
         assert_eq!(selected, [[0, 0, 0], [0, 0, 2]]);
@@ -3403,23 +3399,48 @@ mod tests {
             0.7, 0.6, 0.2, 0.95, // batch 1 classes 0,1
         ];
         assert_eq!(
-            non_max_suppression(&boxes, &[2, 2, 4], &scores, &[2, 2, 2], 1, 0.5, 0.0, 0).unwrap(),
+            non_max_suppression(
+                &boxes,
+                &[2, 2, 4],
+                &scores,
+                &[2, 2, 2],
+                nms_parameters(1, 0.5, 0.0, 0)
+            )
+            .unwrap(),
             [[0, 0, 1], [0, 1, 0], [1, 0, 0], [1, 1, 1]]
         );
         assert!(
-            non_max_suppression(&boxes, &[2, 2, 4], &scores, &[2, 2, 2], 0, 0.5, 0.0, 0)
-                .unwrap()
-                .is_empty()
+            non_max_suppression(
+                &boxes,
+                &[2, 2, 4],
+                &scores,
+                &[2, 2, 2],
+                nms_parameters(0, 0.5, 0.0, 0)
+            )
+            .unwrap()
+            .is_empty()
         );
         assert!(
-            non_max_suppression(&[], &[1, 0, 4], &[], &[1, 2, 0], 3, 0.5, 0.0, 0)
-                .unwrap()
-                .is_empty()
+            non_max_suppression(
+                &[],
+                &[1, 0, 4],
+                &[],
+                &[1, 2, 0],
+                nms_parameters(3, 0.5, 0.0, 0)
+            )
+            .unwrap()
+            .is_empty()
         );
         assert!(
-            non_max_suppression(&boxes, &[2, 2, 4], &scores, &[2, 2, 2], 2, 0.5, 2.0, 0)
-                .unwrap()
-                .is_empty()
+            non_max_suppression(
+                &boxes,
+                &[2, 2, 4],
+                &scores,
+                &[2, 2, 2],
+                nms_parameters(2, 0.5, 2.0, 0)
+            )
+            .unwrap()
+            .is_empty()
         );
     }
 
@@ -3428,7 +3449,14 @@ mod tests {
         let boxes = [0., 0., 1., 1., 2., 2., 3., 3., 4., 4., 5., 5.];
         let scores = [f32::NAN, 0.5, 0.500_001];
         assert_eq!(
-            non_max_suppression(&boxes, &[1, 3, 4], &scores, &[1, 1, 3], 3, 0.5, 0.5, 0).unwrap(),
+            non_max_suppression(
+                &boxes,
+                &[1, 3, 4],
+                &scores,
+                &[1, 1, 3],
+                nms_parameters(3, 0.5, 0.5, 0)
+            )
+            .unwrap(),
             [[0, 0, 2]]
         );
     }
@@ -3446,14 +3474,25 @@ mod tests {
                 &[1, 3, 4],
                 &[0.5, 0.5, 0.5],
                 &[1, 1, 3],
-                3,
-                0.5,
-                0.0,
-                0,
+                nms_parameters(3, 0.5, 0.0, 0),
             )
             .unwrap(),
             [[0, 0, 0], [0, 0, 1], [0, 0, 2]]
         );
+    }
+
+    fn nms_parameters(
+        max_output_boxes_per_class: i64,
+        iou_threshold: f32,
+        score_threshold: f32,
+        center_point_box: i64,
+    ) -> NmsParameters {
+        NmsParameters {
+            max_output_boxes_per_class,
+            iou_threshold,
+            score_threshold,
+            center_point_box,
+        }
     }
 
     #[test]

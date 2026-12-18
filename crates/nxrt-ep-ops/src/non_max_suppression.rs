@@ -1,18 +1,30 @@
 use nxrt_ep_api::{EpError, Result};
 
+/// Resolved `NonMaxSuppression` options; callers supply their parsed defaults.
+#[derive(Clone, Copy)]
+pub struct NmsParameters {
+    pub max_output_boxes_per_class: i64,
+    pub iou_threshold: f32,
+    pub score_threshold: f32,
+    pub center_point_box: i64,
+}
+
 /// Calculate the selected `[batch_index, class_index, box_index]` rows for
-/// ONNX `NonMaxSuppression`. The session uses this same reference routine to
+/// ONNX `NonMaxSuppression`. The executor uses this same reference routine to
 /// resolve the data-dependent output extent before allocating its output.
 pub fn non_max_suppression(
     boxes: &[f32],
     boxes_shape: &[usize],
     scores: &[f32],
     scores_shape: &[usize],
-    max_output_boxes_per_class: i64,
-    iou_threshold: f32,
-    score_threshold: f32,
-    center_point_box: i64,
+    parameters: NmsParameters,
 ) -> Result<Vec<[i64; 3]>> {
+    let NmsParameters {
+        max_output_boxes_per_class,
+        iou_threshold,
+        score_threshold,
+        center_point_box,
+    } = parameters;
     if boxes_shape.len() != 3 || boxes_shape[2] != 4 {
         return Err(EpError::KernelFailed(format!(
             "NonMaxSuppression: boxes must have shape [batch, spatial_dimension, 4], got {boxes_shape:?}"
@@ -34,10 +46,20 @@ pub fn non_max_suppression(
     let batch = boxes_shape[0];
     let box_count = boxes_shape[1];
     let classes = scores_shape[1];
-    if boxes.len() != batch * box_count * 4 || scores.len() != batch * classes * box_count {
-        return Err(EpError::KernelFailed(
-            "NonMaxSuppression: input data length does not match its declared shape".into(),
-        ));
+    for (name, shape, elements) in [
+        ("boxes", boxes_shape, boxes.len()),
+        ("scores", scores_shape, scores.len()),
+    ] {
+        let expected = nxrt_ir::checked_numel(shape).ok_or_else(|| {
+            EpError::KernelFailed(format!(
+                "NonMaxSuppression: {name} shape {shape:?} exceeds the addressable element count; reduce its dimensions"
+            ))
+        })?;
+        if expected != elements {
+            return Err(EpError::KernelFailed(format!(
+                "NonMaxSuppression: {name} shape {shape:?} needs {expected} elements but received {elements}; supply matching data and shape"
+            )));
+        }
     }
     let limit = usize::try_from(max_output_boxes_per_class).map_err(|_| {
         EpError::KernelFailed(
@@ -117,5 +139,45 @@ fn iou(left: (f32, f32, f32, f32), right: (f32, f32, f32, f32)) -> f32 {
         intersection / union
     } else {
         0.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nms_checks_input_counts_before_indexing_the_payloads() {
+        let parameters = NmsParameters {
+            max_output_boxes_per_class: 1,
+            iou_threshold: 0.5,
+            score_threshold: 0.0,
+            center_point_box: 0,
+        };
+        let error = non_max_suppression(
+            &[],
+            &[usize::MAX, 2, 4],
+            &[],
+            &[usize::MAX, 1, 2],
+            parameters,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("boxes shape") && error.contains("addressable"),
+            "{error}"
+        );
+
+        assert!(
+            non_max_suppression(
+                &[],
+                &[usize::MAX, 0, 4],
+                &[],
+                &[usize::MAX, 2, 0],
+                parameters,
+            )
+            .unwrap()
+            .is_empty()
+        );
     }
 }
