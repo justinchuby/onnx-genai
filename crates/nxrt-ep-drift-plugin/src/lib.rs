@@ -3064,7 +3064,7 @@ impl ExecutionProvider for DriftProvider {
         // receives raw buffers back through deallocate with their layouts.
         unsafe {
             nxrt_ep_api::host_buffer::allocate(
-                self.host.raw_host_allocator(),
+                self.host.raw_host_allocator().as_ref(),
                 self.device_id(),
                 size,
                 alignment,
@@ -3072,7 +3072,18 @@ impl ExecutionProvider for DriftProvider {
         }
     }
     fn deallocate(&self, buffer: DeviceBuffer) -> Result<()> {
-        self.host.deallocate(buffer)
+        if buffer.is_bound() {
+            return self.host.deallocate(buffer);
+        }
+        // SAFETY: the Host leaf shares the allocating context, and Drift
+        // completes execution synchronously before a buffer is retired.
+        unsafe {
+            nxrt_ep_api::host_buffer::release_raw(
+                self.host.raw_host_allocator(),
+                self.device_id(),
+                buffer,
+            )
+        }
     }
     fn copy(&self, src: &DeviceBuffer, dst: &mut DeviceBuffer, size: usize) -> Result<()> {
         // SAFETY: Drift's public buffers are Host storage and its kernels
