@@ -10,8 +10,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use nxrt_ep_qnn::{
-    GpuPrecision, HtpPerformanceMode, HtpPrecision, QnnCompiledGraphKernel, QnnConfig, QnnRuntime,
-    QnnSharedContext, compile_partition, partition_graph,
+    BwFloatBlockBitwidth, GpuPrecision, HtpPerformanceMode, HtpPrecision, QnnCompiledGraphKernel,
+    QnnConfig, QnnRuntime, QnnSharedContext, compile_partition, partition_graph,
 };
 use nxrt_ir::{
     Attribute, DataType, Graph, Node, NodeId, TensorData, ValueId, WeightRef, static_shape,
@@ -595,6 +595,16 @@ fn htp_real_hardware_qdq_int4_block32_and_uint16_session() {
 #[test]
 #[ignore = "requires Qualcomm QAIRT QnnHtp.dll + Hexagon NPU hardware"]
 fn htp_real_hardware_opset29_int8_bw_float_block_a16_context_roundtrip() {
+    htp_opset29_bw_float_block_a16_context_roundtrip(BwFloatBlockBitwidth::Int8);
+}
+
+#[test]
+#[ignore = "requires Qualcomm QAIRT QnnHtp.dll + Hexagon NPU hardware"]
+fn htp_real_hardware_opset29_int4_bw_float_block_a16_context_roundtrip() {
+    htp_opset29_bw_float_block_a16_context_roundtrip(BwFloatBlockBitwidth::Int4);
+}
+
+fn htp_opset29_bw_float_block_a16_context_roundtrip(bitwidth: BwFloatBlockBitwidth) {
     use nxrt_ep_qnn::{QuantEncoding, lowering::LoweredTensor};
 
     const K: usize = 128;
@@ -611,9 +621,23 @@ fn htp_real_hardware_opset29_int8_bw_float_block_a16_context_roundtrip() {
     )
     .expect("initialize the signed QAIRT HTP backend with explicit FP16 precision");
     let blocks = K / BLOCK;
-    let code = |k: usize, n: usize| ((k * 7 + n * 37) % 97) as i8 - 48;
+    let (weight_dtype, code_modulus, code_center) = match bitwidth {
+        BwFloatBlockBitwidth::Int4 => (DataType::Int4, 16, 8),
+        BwFloatBlockBitwidth::Int8 => (DataType::Int8, 97, 48),
+    };
+    let code = |k: usize, n: usize| ((k * 7 + n * 37) % code_modulus) as i8 - code_center;
     let scale = |b: usize, n: usize| [16.0, 17.0, 19.0, 23.0][(b + n) % blocks] / 4096.0;
     let zero = |b: usize, n: usize| ((b * 5 + n * 3) % 15) as i8 - 7;
+    let onnx_codes = |codes: Vec<u8>| {
+        if bitwidth == BwFloatBlockBitwidth::Int4 {
+            codes
+                .chunks(2)
+                .map(|p| (p[0] & 0x0f) | (p.get(1).copied().unwrap_or(0) << 4))
+                .collect()
+        } else {
+            codes
+        }
+    };
 
     for (rows, transposed) in [(1, false), (128, true)] {
         let mut g = Graph::new();
@@ -647,14 +671,20 @@ fn htp_real_hardware_opset29_int8_bw_float_block_a16_context_roundtrip() {
                 (i / N, i % N)
             }
         };
-        let w_q = add_val(&mut g, "w", DataType::Int8, &w_dims);
+        let w_q = add_val(&mut g, "w", weight_dtype, &w_dims);
         let w_bytes = (0..K * N)
             .map(|i| {
                 let (k, n) = coordinates(i, K);
                 code(k, n) as u8
             })
             .collect();
-        set_inline_init(&mut g, w_q, DataType::Int8, w_dims.to_vec(), w_bytes);
+        set_inline_init(
+            &mut g,
+            w_q,
+            weight_dtype,
+            w_dims.to_vec(),
+            onnx_codes(w_bytes),
+        );
         let w_scales: Vec<_> = (0..blocks * N)
             .map(|i| {
                 let (b, n) = coordinates(i, blocks);
@@ -662,14 +692,20 @@ fn htp_real_hardware_opset29_int8_bw_float_block_a16_context_roundtrip() {
             })
             .collect();
         let w_scale = add_f16_init(&mut g, "w_scale", &s_dims, &w_scales);
-        let w_zp = add_val(&mut g, "w_zp", DataType::Int8, &s_dims);
+        let w_zp = add_val(&mut g, "w_zp", weight_dtype, &s_dims);
         let w_zps = (0..blocks * N)
             .map(|i| {
                 let (b, n) = coordinates(i, blocks);
                 zero(b, n) as u8
             })
             .collect();
-        set_inline_init(&mut g, w_zp, DataType::Int8, s_dims.to_vec(), w_zps);
+        set_inline_init(
+            &mut g,
+            w_zp,
+            weight_dtype,
+            s_dims.to_vec(),
+            onnx_codes(w_zps),
+        );
         let w_fp = add_val(&mut g, "w_fp", DataType::Float16, &w_dims);
         let mut dw = Node::new(
             NodeId(0),
@@ -738,14 +774,14 @@ fn htp_real_hardware_opset29_int8_bw_float_block_a16_context_roundtrip() {
                     matches!(
                         t,
                         LoweredTensor::StaticConstant {
-                            quant: QuantEncoding::BwFloatBlock { .. },
+                            quant: QuantEncoding::BwFloatBlock { bitwidth: lowered, .. },
                             ..
-                        }
+                        } if *lowered == bitwidth
                     )
                 }),
             "the signed backend must validate BW_FLOAT_BLOCK, not a legacy fallback"
         );
-        let name = format!("opset29_int8_block_ar{rows}");
+        let name = format!("opset29_int{}_block_ar{rows}", bitwidth as u32);
         let kernel = compile_partition(&shared, &g, None, partition, name.clone())
             .expect("compile BW_FLOAT_BLOCK on the signed HTP device");
 
