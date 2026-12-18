@@ -574,28 +574,19 @@ fn validate_outputs(outputs: &[OutputSpec]) -> anyhow::Result<()> {
 fn pack_image(image: &PreparedImage, patchify: &PatchifySpec) -> anyhow::Result<PackedImage> {
     let (width, height) = image.tile_size;
     let patch_size = patchify.patch_size;
-    let patches_w = width / patch_size;
-    let patches_h = height / patch_size;
-    if !width.is_multiple_of(patch_size) || !height.is_multiple_of(patch_size) {
-        anyhow::bail!(
-            "image dimensions {width}x{height} are not divisible by declared patch_size {patch_size}"
-        );
-    }
-    if !patches_w.is_multiple_of(patchify.merge_size)
-        || !patches_h.is_multiple_of(patchify.merge_size)
-    {
-        anyhow::bail!(
-            "image patch grid {patches_w}x{patches_h} is not divisible by merge_size {}",
-            patchify.merge_size
-        );
-    }
-    let per_tile = patches_w
-        .checked_mul(patches_h)
-        .context("image patch count is too large")?;
+    let grid = super::ImageGridPlan::from_resized_dimensions(
+        (
+            u32::try_from(width).context("image tile width exceeds the supported pixel range")?,
+            u32::try_from(height).context("image tile height exceeds the supported pixel range")?,
+        ),
+        patch_size,
+        patchify.merge_size,
+    )?;
+    let (patches_w, patches_h) = grid.patch_grid();
     let patch_count = image
         .tiles
         .len()
-        .checked_mul(per_tile)
+        .checked_mul(grid.patch_count())
         .context("image patch count is too large")?;
     ensure_element_limit(patch_count, "image patch count")?;
     let feature_size = checked_element_product(
