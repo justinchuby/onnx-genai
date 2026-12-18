@@ -401,7 +401,7 @@ pub fn estimate_local_model_bytes(path: &Path) -> u64 {
 }
 
 fn estimate_gguf_sibling_bytes(path: &Path, bytes: u64) -> u64 {
-    use nxrt_loader::keyed_weights::gguf_split_filename;
+    use nxrt_loader::gguf_split_filename;
 
     let Some((prefix, index, count)) = path
         .file_name()
