@@ -2,12 +2,13 @@
 
 use anyhow::Context;
 use nxrt_engine::{
-    Engine, EngineConfig, EngineDecodeBackend, GenerationControl, GgufSourceSelection,
-    ModelLoadControl, NativeDecodeDevice, TextResources,
+    Engine, EngineConfig, EngineDecodeBackend, GenerationControl, ModelLoadControl,
+    NativeDecodeDevice, TextResources,
     realtime::{RealtimeInput, RealtimeTokenBudget},
 };
 use nxrt_metadata::RealtimeMode;
 use nxrt_model_io::TokenizationOptions;
+use nxrt_model_io::gguf_source::GgufSourceSelection;
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
 

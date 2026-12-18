@@ -11,7 +11,10 @@ use crate::{
 use anyhow::{Context, ensure};
 pub(crate) use artifact_transaction::ArtifactCommitPending;
 use cap_std::fs::{Dir, OpenOptions};
-use nxrt_model_io::gguf_inspection::{inspect_gguf_group, probe_gguf_group};
+use nxrt_model_io::gguf_inspection::{
+    DEFAULT_GGUF_HEADER_BYTES, DEFAULT_GGUF_MAX_SHARDS, inspect_gguf_group, probe_gguf_group,
+};
+use nxrt_model_io::gguf_source::{GgufSourceFiles, GgufSourceSelection};
 use sha2::{Digest, Sha256};
 use std::{
     io::{Read, Write},
@@ -112,9 +115,8 @@ impl ExecutableSource {
         if roles.primary.is_empty() {
             return Self::CacheOnly;
         }
-        let policy = nxrt_engine::GgufImportPolicy::default();
-        let max_shards = policy.max_shards.get();
-        let header_bytes = policy.header_bytes.get();
+        let max_shards = DEFAULT_GGUF_MAX_SHARDS.get();
+        let header_bytes = DEFAULT_GGUF_HEADER_BYTES.get();
         let open_member = |name: &str| {
             let file = directory.open(name)?;
             let file_len = file.metadata()?.len();
@@ -141,7 +143,7 @@ impl ExecutableSource {
                 let source = inspect(&role.files)
                     .map_err(anyhow::Error::from)
                     .and_then(|files| {
-                        nxrt_engine::GgufSourceFiles::new(files.into_iter().map(PathBuf::from).collect())
+                        GgufSourceFiles::new(files.into_iter().map(PathBuf::from).collect())
                     });
                 match source {
                     Ok(files) => SourceMmproj::Files(files),
@@ -214,7 +216,7 @@ impl PublishedPackage {
         if let ExecutableSource::Gguf { primary, mmproj } = &self.executable {
             let runtime = spec.preset.get_or_insert_with(Default::default);
             runtime.source_primary = Some(
-                nxrt_engine::GgufSourceSelection::exact(
+                GgufSourceSelection::exact(
                     primary
                         .iter()
                         .map(|path| self.root.path.join(&self.directory).join(path))
@@ -225,7 +227,7 @@ impl PublishedPackage {
             runtime.source_mmproj = mmproj.as_ref().map(|source| match source {
                 crate::model_preset::SourceMmproj::Files(files) => {
                     crate::model_preset::SourceMmproj::Files(
-                        nxrt_engine::GgufSourceFiles::new(
+                        GgufSourceFiles::new(
                             files
                                 .members()
                                 .iter()
@@ -1855,24 +1857,16 @@ pub(crate) mod gguf_execution_tests {
         assert_eq!(runtime.resolved_mmproj(None).unwrap(), None);
         assert_eq!(
             runtime
-                .resolved_mmproj(Some(&nxrt_engine::GgufSourceSelection::Discover(
-                    "global.gguf".into()
-                )))
+                .resolved_mmproj(Some(&GgufSourceSelection::Discover("global.gguf".into())))
                 .unwrap(),
-            Some(nxrt_engine::GgufSourceSelection::Discover(
-                "global.gguf".into()
-            ))
+            Some(GgufSourceSelection::Discover("global.gguf".into()))
         );
         runtime.mmproj = Some("explicit.gguf".into());
         assert_eq!(
             runtime
-                .resolved_mmproj(Some(&nxrt_engine::GgufSourceSelection::Discover(
-                    "global.gguf".into()
-                )))
+                .resolved_mmproj(Some(&GgufSourceSelection::Discover("global.gguf".into())))
                 .unwrap(),
-            Some(nxrt_engine::GgufSourceSelection::Discover(
-                "explicit.gguf".into()
-            ))
+            Some(GgufSourceSelection::Discover("explicit.gguf".into()))
         );
     }
 }
@@ -1933,7 +1927,7 @@ mod split_gguf_role_tests {
             .source_primary
             .as_ref()
             .unwrap();
-        let nxrt_engine::GgufSourceSelection::Exact(members) = source else {
+        let GgufSourceSelection::Exact(members) = source else {
             panic!("exact selected role required")
         };
         assert_eq!(members.members().len(), files.len());
@@ -2043,7 +2037,7 @@ mod split_gguf_role_tests {
         package.apply_source_defaults(&mut spec);
         let runtime = spec.preset.as_mut().unwrap();
         let source = runtime.resolved_mmproj(None).unwrap().unwrap();
-        let nxrt_engine::GgufSourceSelection::Exact(members) = source else {
+        let GgufSourceSelection::Exact(members) = source else {
             panic!("complete companion role required")
         };
         assert_eq!(members.members().len(), files.len() - 1);
@@ -2052,7 +2046,7 @@ mod split_gguf_role_tests {
         }
         runtime.mmproj_auto = Some(false);
         assert_eq!(runtime.resolved_mmproj(None).unwrap(), None);
-        let explicit = nxrt_engine::GgufSourceSelection::Discover("operator.gguf".into());
+        let explicit = GgufSourceSelection::Discover("operator.gguf".into());
         assert_eq!(
             runtime.resolved_mmproj(Some(&explicit)).unwrap(),
             Some(explicit)
