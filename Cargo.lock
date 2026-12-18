@@ -2700,6 +2700,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "nxrt-ep-amdgpu"
+version = "0.1.0-dev.8"
+dependencies = [
+ "libc",
+ "libloading 0.8.9",
+ "nxrt-ep-api",
+ "nxrt-ir",
+ "prost",
+ "tracing",
+]
+
+[[package]]
+name = "nxrt-ep-amdgpu-plugin"
+version = "0.1.0-dev.8"
+dependencies = [
+ "nxrt-ep-amdgpu",
+ "nxrt-ep-api",
+ "nxrt-ep-plugin",
+]
+
+[[package]]
 name = "nxrt-ep-api"
 version = "0.1.0-dev.8"
 dependencies = [

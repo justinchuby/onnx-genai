@@ -2525,7 +2525,6 @@ impl WorkflowRuntime {
                     cursor: state.cursor,
                     lineage: state.lineage,
                     closed: state.closed,
-                    legacy_event_sequence: state.legacy_event_sequence,
                     payload: state
                         .payload
                         .as_ref()

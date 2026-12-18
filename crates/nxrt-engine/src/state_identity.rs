@@ -72,11 +72,7 @@ pub(crate) fn hash_tokenizer_program(
     if let Some(revision) = tokenizer.inner().semantics_revision() {
         part(hash, revision.as_bytes());
     }
-    canonical(hash, program)?;
-    canonical(
-        hash,
-        &serde_json::to_value(tokenizer.legacy_eos_token_ids())?,
-    )
+    canonical(hash, program)
 }
 
 /// Hash the actual graph artifacts without requiring decoder or tokenizer

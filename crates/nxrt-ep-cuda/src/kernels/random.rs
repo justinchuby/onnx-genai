@@ -63,6 +63,13 @@ pub struct RandomFactory {
 }
 
 impl KernelFactory for RandomFactory {
+    fn create_node_run_state(
+        &self,
+        _node: &Node,
+    ) -> Result<Option<Box<dyn nxrt_ep_api::NodeRunState>>> {
+        Ok(Some(Generator::initial_node_run_state()))
+    }
+
     fn create(&self, node: &Node, _: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
         Ok(Box::new(RandomKernel {
             generator: Generator::from_node(node, self.version)?,

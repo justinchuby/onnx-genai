@@ -72,12 +72,21 @@ impl OpAdapter for Builtin {
     }
 
     fn adapt(&self, node: &Node, graph: &mut Graph) -> Result<AdaptResult, ConvertError> {
+        self.adapt_for_target(node, graph, self.target)
+    }
+
+    fn adapt_for_target(
+        &self,
+        node: &Node,
+        graph: &mut Graph,
+        target: u32,
+    ) -> Result<AdaptResult, ConvertError> {
         let id = node.id();
         let result = (|| -> Result<AdaptResult, ConvertError> {
             let changed = match self.action {
                 Action::Reshape4 => reshape4(node, graph)?,
                 Action::Reshape14 => default_int(node, graph, "allowzero", 0),
-                Action::Softmax => return softmax(node, graph),
+                Action::Softmax => return softmax(node, graph, target),
                 Action::Axes(name) => axes_to_input(node, graph, name)?,
                 Action::Axis(name, index, default) => {
                     axis_to_input(node, graph, name, index, default)?
@@ -598,7 +607,7 @@ fn axis_to_input(
     Ok(true)
 }
 
-fn softmax(node: &Node, graph: &mut Graph) -> Result<AdaptResult, ConvertError> {
+fn softmax(node: &Node, graph: &mut Graph, target: u32) -> Result<AdaptResult, ConvertError> {
     if node.inputs().len() != 1 || node.outputs().len() != 1 {
         return incompatible(format!(
             "{} requires exactly one input and one output",
@@ -648,7 +657,7 @@ fn softmax(node: &Node, graph: &mut Graph) -> Result<AdaptResult, ConvertError> 
                 .insert("axis".into(), Attribute::Int(-1));
             return Ok(AdaptResult::Rewritten);
         }
-        return flatten_softmax(node, graph, input, output, normalized);
+        return flatten_softmax(node, graph, input, output, normalized, target);
     }
     if axis < 0 {
         return incompatible(format!(
@@ -656,7 +665,7 @@ fn softmax(node: &Node, graph: &mut Graph) -> Result<AdaptResult, ConvertError> 
             node.op_type
         ));
     }
-    flatten_softmax(node, graph, input, output, axis)
+    flatten_softmax(node, graph, input, output, axis, target)
 }
 
 fn flatten_softmax(
@@ -665,7 +674,21 @@ fn flatten_softmax(
     input: ValueId,
     output: ValueId,
     axis: i64,
+    target: u32,
 ) -> Result<AdaptResult, ConvertError> {
+    let literal_zeros = target >= 14;
+    if !literal_zeros
+        && !graph.value(input).tensor_shape().is_some_and(|shape| {
+            shape
+                .iter()
+                .all(|dim| matches!(dim, Dim::Static(extent) if *extent > 0))
+        })
+    {
+        return incompatible(format!(
+            "{} flattening at axis {axis} needs to restore the original shape; opset {target} cannot restore zero or possibly zero extents with Reshape. Use target opset 14 or newer, or provide a statically nonempty input shape",
+            node.op_type
+        ));
+    }
     let dtype = graph.value(input).dtype();
     let shape = unknown_value(graph, DataType::Int64);
     let flattened = unknown_value(graph, dtype);
@@ -687,6 +710,12 @@ fn flatten_softmax(
         vec![Some(intermediate), Some(shape)],
         vec![output],
     );
+    if literal_zeros {
+        reshape.version = Some(14);
+        reshape
+            .attributes
+            .insert("allowzero".into(), Attribute::Int(1));
+    }
     reshape.device = node.device;
     let names = ["shape", "flatten", "", "reshape"];
     for (index, item) in [&mut shape_node, &mut flatten, &mut result, &mut reshape]
@@ -1232,23 +1261,57 @@ fn split18(node: &Node, graph: &mut Graph) -> bool {
 }
 
 fn batch14(node: &Node, graph: &mut Graph) -> Result<bool, ConvertError> {
-    if node.outputs().iter().skip(3).any(Option::is_some) {
+    let [Some(x), Some(_), Some(_), Some(mean), Some(var)] = *node.inputs() else {
+        return Err(ConvertError::Adapter {
+            node: node.name.clone(),
+            message: "BatchNormalization requires exactly five present inputs; supply X, scale, B, mean and variance".into(),
+        });
+    };
+    let outputs = node.outputs();
+    if outputs.first().is_none_or(Option::is_none) || outputs.len() > 5 {
+        return Err(ConvertError::Adapter {
+            node: node.name.clone(),
+            message: "BatchNormalization requires Y in output slot 1 and at most five legacy output slots; correct the source outputs".into(),
+        });
+    }
+    if outputs.iter().skip(3).any(Option::is_some) {
         return Err(ConvertError::Adapter { node: node.name.clone(), message: "BatchNormalization training outputs 4 and 5 are unavailable at opset 14; omit those outputs or retain opset 13".into() });
     }
-    let mut changed = false;
-    if node.outputs().iter().skip(1).take(2).any(Option::is_some) {
-        let training = constant(
-            graph,
-            TensorData::from_raw(DataType::Bool, Vec::new(), vec![1]),
-        );
-        set_input(graph, node.id(), 5, Some(training));
-        changed = true;
+    for (index, (&output, input)) in outputs.iter().zip([x, mean, var]).enumerate() {
+        let Some(shape) = output.and_then(|value| graph.value(value).tensor_shape()) else {
+            continue;
+        };
+        let incompatible = (index != 0 && shape.len() != 1)
+            || graph.value(input).tensor_shape().is_some_and(|expected| {
+                expected.len() != shape.len()
+                    || expected.iter().zip(shape).any(|(a, b)| {
+                        matches!((a.as_static(), b.as_static()), (Some(a), Some(b)) if a != b)
+                    })
+            });
+        if incompatible {
+            return Err(ConvertError::Adapter {
+                node: node.name.clone(),
+                message: format!(
+                    "BatchNormalization output slot {} has incompatible shape {shape:?}; match Y to X and each running statistic to its rank-one input, or retain opset 13",
+                    index + 1
+                ),
+            });
+        }
     }
-    if node.outputs().len() > 3 {
-        graph.truncate_outputs(node.id(), 3);
-        changed = true;
+    let training = outputs.len() == 5 || outputs.iter().skip(1).any(Option::is_some);
+    let target_outputs = if training { 3 } else { 1 };
+    if outputs.len() != target_outputs {
+        let mut converted = outputs.to_vec();
+        converted.resize(target_outputs, None);
+        graph.set_node_outputs(node.id(), converted);
     }
-    Ok(changed)
+    if training {
+        graph
+            .node_mut(node.id())
+            .attributes_mut()
+            .insert("training_mode".into(), Attribute::Int(1));
+    }
+    Ok(training || outputs.len() != target_outputs)
 }
 
 fn grid_sample20(node: &Node, graph: &mut Graph) -> Result<bool, ConvertError> {

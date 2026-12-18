@@ -1,6 +1,6 @@
 //! `EpError` → `*mut OrtStatus` projection and helpers.
 
-use std::ffi::CString;
+use std::ffi::{CStr, CString};
 use std::ptr;
 use std::sync::atomic::{AtomicPtr, Ordering};
 
@@ -73,6 +73,30 @@ pub(crate) fn status_with_api(
             None => ptr::null_mut(),
         }
     }
+}
+
+/// Copy a host diagnostic and consume the status that owns it.
+///
+/// # Safety
+/// `status` must be a live, owned error from `api`, and `release` must be
+/// that API's `ReleaseStatus` callback.
+pub(crate) unsafe fn take_status_message(
+    api: &ort::OrtApi,
+    status: ort::OrtStatusPtr,
+    release: unsafe extern "C" fn(ort::OrtStatusPtr),
+) -> Option<String> {
+    let message = api.GetErrorMessage.and_then(|get_message| {
+        crate::dispatch_probe::ort_call();
+        let message = unsafe { get_message(status) };
+        (!message.is_null()).then(|| {
+            unsafe { CStr::from_ptr(message) }
+                .to_string_lossy()
+                .into_owned()
+        })
+    });
+    crate::dispatch_probe::ort_call();
+    unsafe { release(status) };
+    message
 }
 
 /// Success: null status pointer.

@@ -1374,7 +1374,9 @@ pub(super) fn validate_workflow_node(
 ) {
     match node {
         WorkflowNode::Sequence { nodes } => {
-            if nodes.is_empty() && !path.ends_with(".setup") {
+            let allows_empty =
+                path.ends_with(".setup") || path.ends_with(".default") || path.contains(".cases.");
+            if nodes.is_empty() && !allows_empty {
                 errors.push(format!("{path}.nodes must not be empty"));
             }
             for (index, node) in nodes.iter().enumerate() {
@@ -2308,14 +2310,32 @@ pub(super) fn validate_state_group_properties(
                 }
             }
         }
+        (
+            StateKind::SlidingAttention,
+            Some(StateGroupProperties::SlidingAttention {
+                window_size,
+                sink_tokens,
+            }),
+        ) => {
+            if *sink_tokens >= window_size.get() {
+                errors.push(format!(
+                    "sliding-attention state group '{group_name}' declares sink_tokens \
+                     ({sink_tokens}) >= window_size ({window_size}); sink_tokens must be \
+                     strictly smaller than window_size"
+                ));
+            }
+        }
+        (_, Some(StateGroupProperties::Extension { .. })) => {
+            // Syntactic identity/version validation and extension admission are
+            // enforced uniformly by `validate_extensions_and_admission`.
+        }
         (StateKind::CompressedAttention, None) => errors.push(format!(
             "state service group '{group_name}' has kind compressed_attention but declares no \
              compressed_attention properties"
         )),
-        (_, Some(_)) => errors.push(format!(
-            "state service group '{group_name}' declares compressed_attention properties but \
-             its kind is '{:?}'",
-            group.kind
+        (kind, Some(properties)) => errors.push(format!(
+            "state service group '{group_name}' declares incompatible properties {properties:?} \
+             for kind '{kind:?}'"
         )),
         _ => {}
     }
@@ -2342,14 +2362,15 @@ pub(super) fn validate_compressed_attention_layers(
         if group.kind != StateKind::CompressedAttention {
             continue;
         }
-        let properties = group.properties.as_ref().map(
-            |StateGroupProperties::CompressedAttention {
-                 ratio,
-                 record_format,
-                 indexed,
-                 recurrence,
-             }| (*ratio, *record_format, *indexed, *recurrence),
-        );
+        let properties = group.properties.as_ref().and_then(|props| match props {
+            StateGroupProperties::CompressedAttention {
+                ratio,
+                record_format,
+                indexed,
+                recurrence,
+            } => Some((*ratio, *record_format, *indexed, *recurrence)),
+            _ => None,
+        });
         for (component, aliases) in &group.ports {
             let mut group_layers: BTreeMap<usize, Vec<(StatePortRole, String)>> = BTreeMap::new();
             for (cell, alias) in aliases {

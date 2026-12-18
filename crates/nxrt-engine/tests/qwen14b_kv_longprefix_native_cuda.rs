@@ -278,7 +278,7 @@ fn generate(
         // accounting; the legacy allocator reports nominal bytes and must not be
         // used for a physical-floor measurement.
         std::env::set_var("ONNX_GENAI_CUDA_VMM", "1");
-        std::env::remove_var("ONNX_GENAI_LEGACY_ALLOCATOR");
+        std::env::set_var("ONNX_GENAI_DYNAMIC_KV_WEIGHT_LENDING", "1");
         if seq_major {
             std::env::set_var("ONNX_GENAI_CUDA_KV_LAYOUT", "seq_major");
         } else {

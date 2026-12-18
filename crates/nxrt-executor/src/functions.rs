@@ -75,10 +75,21 @@ pub fn node_capability(
     node: &Node,
     provider: &dyn ExecutionProvider,
 ) -> KernelMatch {
+    let opset = graph.effective_opset(node).unwrap_or(u64::MAX);
+    node_capability_at_opset(graph, node, opset, provider)
+}
+
+/// Query the provider with the graph's input metadata at a resolved opset.
+/// A caller walking lexical subgraphs can supply an inherited opset.
+pub fn node_capability_at_opset(
+    graph: &Graph,
+    node: &Node,
+    opset: u64,
+    provider: &dyn ExecutionProvider,
+) -> KernelMatch {
     if !provider.device_id().is_host_accessible() && uses_managed_strings(graph, node) {
         return KernelMatch::unsupported(MANAGED_STRING_DEVICE_DECLINE);
     }
-    let opset = graph.effective_opset(node).unwrap_or(u64::MAX);
     let (shapes, dtypes, layouts) = node_capability_inputs(graph, node);
     provider.supports_op(node, opset, &shapes, &dtypes, &layouts)
 }

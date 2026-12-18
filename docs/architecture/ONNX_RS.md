@@ -899,6 +899,12 @@ pub trait OpAdapter: Send + Sync {
     fn target_version(&self) -> u32;
     /// Convert: may rewrite the node, add helper nodes, or change attributes.
     fn adapt(&self, node: &Node, graph: &mut Graph) -> Result<AdaptResult, ConvertError>;
+    /// Optional final-opset context for decompositions with versioned helpers.
+    fn adapt_for_target(
+        &self, node: &Node, graph: &mut Graph, target: u32,
+    ) -> Result<AdaptResult, ConvertError> {
+        self.adapt(node, graph)
+    }
 }
 
 pub enum AdaptResult {
@@ -965,6 +971,12 @@ the body explicitly. Legacy Cast string `to` names are translated to the
 integer tensor enum. BatchNormalization and Dropout at opset 6 require
 explicit inference `is_test=1` (or another nonzero value); omitted means
 training and is rejected rather than silently changing to inference.
+Legacy `Softmax`, `LogSoftmax`, and `Hardmax` rewrites that flatten the input
+restore literal zero extents with `Reshape` at opset 14 and newer. At opset 13
+these rewrites require a statically nonempty input shape.
+Later legacy BatchNormalization forms with running statistics use the integer
+`training_mode` attribute and keep their statistic output positions at opset 14
+and newer; live saved statistics cannot be represented and reject conversion.
 
 An existing `Model` retains its source protobuf for lossless metadata. Successful
 conversion synchronizes the graph, functions and opset imports without discarding
@@ -977,6 +989,9 @@ transactional in-place graph entry point; `convert_graph_candidate` borrows the
 source and returns an independent candidate only when conversion is needed, so
 session EP checks can keep the original graph without cloning it a second time.
 `convert_copy` returns an independent model without cloning its graph twice.
+Conversion also declines if it would change a function's standard import while
+the function has a graph-valued default attribute. Such defaults are bound
+when the function is called, not visited as part of its body during conversion.
 
 Users can register adapters for schema revisions not covered by the standard
 history:
@@ -991,7 +1006,8 @@ Native sessions use `opset_conversion=auto` under full optimization: a proven
 upgrade is committed, otherwise the source graph is retained with a diagnostic.
 `opset_conversion=strict` rejects unproven upgrades; `none` disables conversion.
 EPContext export retains its existing single-opset policy in automatic mode.
-Rewritten nodes are checked against the selected providers; automatic mode
+Rewritten nodes are checked against the selected providers with the graph's
+per-input shapes, types and layouts; automatic mode
 retains the source graph if a rewrite is unsupported, while strict mode reports
 the provider decline. The check also covers compatible nodes whose effective
 opset changed; moving support from the primary to an additional provider emits

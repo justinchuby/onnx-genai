@@ -545,9 +545,7 @@ struct OutputPublicationJournalResolutionError {
     operation: &'static str,
 }
 
-/// Complete immutable facts needed to re-admit an output stream. The implicit
-/// legacy contract can carry both a materialized head and an event allocator;
-/// declared output families have one allocator and never use that extra field.
+/// Complete immutable facts needed to re-admit an output stream.
 pub(crate) struct OutputStreamFacts<'a> {
     pub(crate) stream: &'a str,
     pub(crate) head: OutputRevision,
@@ -555,7 +553,6 @@ pub(crate) struct OutputStreamFacts<'a> {
     pub(crate) lineage: OutputLineage,
     pub(crate) closed: bool,
     pub(crate) payload_present: bool,
-    pub(crate) legacy_event_sequence: Option<OutputSequence>,
 }
 impl OutputStreamFacts<'_> {
     pub(crate) fn validate(
@@ -564,11 +561,6 @@ impl OutputStreamFacts<'_> {
         family: Option<&WorkflowOutputFamily>,
     ) -> Result<()> {
         let (head, cursor, lineage) = (self.head.0, self.cursor.0, self.lineage.0);
-        ensure!(
-            family.is_none() || self.legacy_event_sequence.is_none(),
-            "output '{output}' stream '{}' has an implicit legacy event allocator under an explicit family; restore its original complete boundary",
-            self.stream
-        );
         match family {
             Some(WorkflowOutputFamily::Revisions { .. }) => {
                 ensure!(
@@ -767,7 +759,6 @@ impl OutputPublicationJournal {
                 lineage: OutputLineage(baseline.lineage),
                 closed: baseline.closed,
                 payload_present: baseline.payload.is_some(),
-                legacy_event_sequence: baseline.legacy_event_sequence,
             }
             .validate(&output, Some(family))?;
             match family {
@@ -800,7 +791,6 @@ impl OutputPublicationJournal {
                             cursor: baseline.cursor,
                             lineage: baseline.lineage,
                             closed: baseline.closed,
-                            legacy_event_sequence: None,
                             payload: baseline.payload,
                         },
                     );
@@ -1281,7 +1271,6 @@ impl OutputPublicationJournal {
                         cursor: state.cursor,
                         lineage: state.lineage,
                         closed: state.closed,
-                        legacy_event_sequence: state.legacy_event_sequence,
                         payload: state
                             .payload
                             .as_ref()
@@ -1299,7 +1288,6 @@ impl OutputPublicationJournal {
                     cursor: *sequence,
                     lineage: *sequence,
                     closed: false,
-                    legacy_event_sequence: None,
                     payload: None,
                 },
             );
@@ -1312,7 +1300,6 @@ impl OutputPublicationJournal {
                     cursor: stream.sequence,
                     lineage: stream.lineage,
                     closed: stream.closed,
-                    legacy_event_sequence: None,
                     payload: self
                         .revision_payloads
                         .get(identity)
@@ -1779,7 +1766,6 @@ mod tests {
             cursor: reference.cursor,
             lineage: reference.lineage,
             closed: reference.closed,
-            legacy_event_sequence: None,
             payload: reference.payload.map(|raw| fixture_value(value(raw))),
         }
     }
@@ -2697,7 +2683,6 @@ mod tests {
                     cursor: 2,
                     lineage: 1,
                     closed: false,
-                    legacy_event_sequence: None,
                     payload: Some(fixture_value(value(1))),
                 },
             )]),
@@ -2749,7 +2734,6 @@ mod tests {
                 ("answer".to_string(), OutputStreamId("answer".to_string())),
                 OutputPublicationBaseline {
                     closed: true,
-                    legacy_event_sequence: None,
                     ..Default::default()
                 },
             )]),
@@ -2939,7 +2923,6 @@ mod tests {
                         cursor: state.cursor,
                         lineage: state.lineage,
                         closed: state.closed,
-                        legacy_event_sequence: state.legacy_event_sequence,
                         payload: state
                             .payload
                             .as_ref()
@@ -2984,7 +2967,6 @@ mod tests {
                         cursor: state.cursor,
                         lineage: state.lineage,
                         closed: state.closed,
-                        legacy_event_sequence: state.legacy_event_sequence,
                         payload: state
                             .payload
                             .as_ref()
@@ -3443,7 +3425,6 @@ mod tests {
                     sequence: 0,
                     lineage: 0,
                     closed: false,
-                    legacy_event_sequence: None,
                 }),
             "a dynamically introduced stream must reconcile to its empty admission baseline"
         );

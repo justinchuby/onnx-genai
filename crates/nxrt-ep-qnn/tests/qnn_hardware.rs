@@ -10,8 +10,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use nxrt_ep_qnn::{
-    GpuPrecision, HtpPerformanceMode, HtpPrecision, QnnCompiledGraphKernel, QnnConfig, QnnRuntime,
-    QnnSharedContext, compile_partition, partition_graph,
+    BwFloatBlockBitwidth, GpuPrecision, HtpPerformanceMode, HtpPrecision, QnnCompiledGraphKernel,
+    QnnConfig, QnnRuntime, QnnSharedContext, compile_partition, partition_graph,
 };
 use nxrt_ir::{
     Attribute, DataType, Graph, Node, NodeId, TensorData, ValueId, WeightRef, static_shape,
@@ -590,6 +590,253 @@ fn htp_real_hardware_qdq_int4_block32_and_uint16_session() {
         "[HTP Full-QDQ W4A16 LPBQ] avg latency = {:.3} ms ({iters} iters)",
         t0.elapsed().as_secs_f64() * 1e3 / iters as f64
     );
+}
+
+#[test]
+#[ignore = "requires Qualcomm QAIRT QnnHtp.dll + Hexagon NPU hardware"]
+fn htp_real_hardware_opset29_int8_bw_float_block_a16_context_roundtrip() {
+    htp_opset29_bw_float_block_a16_context_roundtrip(BwFloatBlockBitwidth::Int8);
+}
+
+#[test]
+#[ignore = "requires Qualcomm QAIRT QnnHtp.dll + Hexagon NPU hardware"]
+fn htp_real_hardware_opset29_int4_bw_float_block_a16_context_roundtrip() {
+    htp_opset29_bw_float_block_a16_context_roundtrip(BwFloatBlockBitwidth::Int4);
+}
+
+fn htp_opset29_bw_float_block_a16_context_roundtrip(bitwidth: BwFloatBlockBitwidth) {
+    use nxrt_ep_qnn::{QuantEncoding, lowering::LoweredTensor};
+
+    const K: usize = 128;
+    const N: usize = 96;
+    const BLOCK: usize = 32;
+    const A_SCALE: f32 = 1.0 / 32.0;
+    const Y_SCALE: f32 = 1.0 / 256.0;
+    const A_ZP: u16 = 32761;
+    const Y_ZP: u16 = 32773;
+    let runtime = QnnRuntime::new(
+        QnnConfig::htp()
+            .with_library_dir(qnn_lib_dir())
+            .with_htp(|h| h.precision = HtpPrecision::Float16),
+    )
+    .expect("initialize the signed QAIRT HTP backend with explicit FP16 precision");
+    let blocks = K / BLOCK;
+    let (weight_dtype, code_modulus, code_center) = match bitwidth {
+        BwFloatBlockBitwidth::Int4 => (DataType::Int4, 16, 8),
+        BwFloatBlockBitwidth::Int8 => (DataType::Int8, 97, 48),
+    };
+    let code = |k: usize, n: usize| ((k * 7 + n * 37) % code_modulus) as i8 - code_center;
+    let scale = |b: usize, n: usize| [16.0, 17.0, 19.0, 23.0][(b + n) % blocks] / 4096.0;
+    let zero = |b: usize, n: usize| ((b * 5 + n * 3) % 15) as i8 - 7;
+    let onnx_codes = |codes: Vec<u8>| {
+        if bitwidth == BwFloatBlockBitwidth::Int4 {
+            codes
+                .chunks(2)
+                .map(|p| (p[0] & 0x0f) | (p.get(1).copied().unwrap_or(0) << 4))
+                .collect()
+        } else {
+            codes
+        }
+    };
+
+    for (rows, transposed) in [(1, false), (128, true)] {
+        let mut g = Graph::new();
+        g.ensure_opset_import("", 29);
+        let a_dims = [1, rows, K];
+        let y_dims = [1, rows, N];
+        let a_q = add_val(&mut g, "a", DataType::Uint16, &a_dims);
+        let a_scale = add_f16_init(&mut g, "a_scale", &[], &[A_SCALE]);
+        let a_zp = add_val(&mut g, "a_zp", DataType::Uint16, &[]);
+        set_inline_init(
+            &mut g,
+            a_zp,
+            DataType::Uint16,
+            vec![],
+            A_ZP.to_le_bytes().to_vec(),
+        );
+        let a_fp = add_val(&mut g, "a_fp", DataType::Float16, &a_dims);
+        g.insert_node(Node::new(
+            NodeId(0),
+            "DequantizeLinear",
+            vec![Some(a_q), Some(a_scale), Some(a_zp)],
+            vec![a_fp],
+        ));
+
+        let w_dims = if transposed { [N, K] } else { [K, N] };
+        let s_dims = if transposed { [N, blocks] } else { [blocks, N] };
+        let coordinates = |i: usize, contraction: usize| {
+            if transposed {
+                (i % contraction, i / contraction)
+            } else {
+                (i / N, i % N)
+            }
+        };
+        let w_q = add_val(&mut g, "w", weight_dtype, &w_dims);
+        let w_bytes = (0..K * N)
+            .map(|i| {
+                let (k, n) = coordinates(i, K);
+                code(k, n) as u8
+            })
+            .collect();
+        set_inline_init(
+            &mut g,
+            w_q,
+            weight_dtype,
+            w_dims.to_vec(),
+            onnx_codes(w_bytes),
+        );
+        let w_scales: Vec<_> = (0..blocks * N)
+            .map(|i| {
+                let (b, n) = coordinates(i, blocks);
+                scale(b, n)
+            })
+            .collect();
+        let w_scale = add_f16_init(&mut g, "w_scale", &s_dims, &w_scales);
+        let w_zp = add_val(&mut g, "w_zp", weight_dtype, &s_dims);
+        let w_zps = (0..blocks * N)
+            .map(|i| {
+                let (b, n) = coordinates(i, blocks);
+                zero(b, n) as u8
+            })
+            .collect();
+        set_inline_init(
+            &mut g,
+            w_zp,
+            weight_dtype,
+            s_dims.to_vec(),
+            onnx_codes(w_zps),
+        );
+        let w_fp = add_val(&mut g, "w_fp", DataType::Float16, &w_dims);
+        let mut dw = Node::new(
+            NodeId(0),
+            "DequantizeLinear",
+            vec![Some(w_q), Some(w_scale), Some(w_zp)],
+            vec![w_fp],
+        );
+        dw.attributes
+            .insert("axis".into(), Attribute::Int(i64::from(transposed)));
+        dw.attributes
+            .insert("block_size".into(), Attribute::Int(BLOCK as i64));
+        g.insert_node(dw);
+        let rhs = if transposed {
+            let rhs = add_val(&mut g, "rhs", DataType::Float16, &[K, N]);
+            let mut tr = Node::new(NodeId(0), "Transpose", vec![Some(w_fp)], vec![rhs]);
+            tr.attributes
+                .insert("perm".into(), Attribute::Ints(vec![1, 0]));
+            g.insert_node(tr);
+            rhs
+        } else {
+            w_fp
+        };
+        let y_fp = add_val(&mut g, "y_fp", DataType::Float16, &y_dims);
+        g.insert_node(Node::new(
+            NodeId(0),
+            "MatMul",
+            vec![Some(a_fp), Some(rhs)],
+            vec![y_fp],
+        ));
+        let y_scale = add_f16_init(&mut g, "y_scale", &[], &[Y_SCALE]);
+        let y_zp = add_val(&mut g, "y_zp", DataType::Uint16, &[]);
+        set_inline_init(
+            &mut g,
+            y_zp,
+            DataType::Uint16,
+            vec![],
+            Y_ZP.to_le_bytes().to_vec(),
+        );
+        let y_q = add_val(&mut g, "y", DataType::Uint16, &y_dims);
+        g.insert_node(Node::new(
+            NodeId(0),
+            "QuantizeLinear",
+            vec![Some(y_fp), Some(y_scale), Some(y_zp)],
+            vec![y_q],
+        ));
+        g.set_inputs(vec![a_q]);
+        g.set_outputs(vec![y_q]);
+        g.validate().expect("valid standard opset 29 QDQ graph");
+
+        let shared =
+            QnnSharedContext::new(Arc::clone(&runtime)).expect("create signed HTP context");
+        let parts =
+            partition_graph(&shared, &g, None, false).expect("partition without CPU fallback");
+        let [partition] = parts.as_slice() else {
+            panic!("expected exactly one HTP partition");
+        };
+        assert_eq!(partition.input_values, [a_q]);
+        assert_eq!(partition.output_values, [y_q]);
+        assert!(
+            partition
+                .units
+                .iter()
+                .flat_map(|u| &u.ops)
+                .flat_map(|op| &op.inputs)
+                .any(|t| {
+                    matches!(
+                        t,
+                        LoweredTensor::StaticConstant {
+                            quant: QuantEncoding::BwFloatBlock { bitwidth: lowered, .. },
+                            ..
+                        } if *lowered == bitwidth
+                    )
+                }),
+            "the signed backend must validate BW_FLOAT_BLOCK, not a legacy fallback"
+        );
+        let name = format!("opset29_int{}_block_ar{rows}", bitwidth as u32);
+        let kernel = compile_partition(&shared, &g, None, partition, name.clone())
+            .expect("compile BW_FLOAT_BLOCK on the signed HTP device");
+
+        let input: Vec<_> = (0..rows * K)
+            .map(|i| (i32::from(A_ZP) + ((i * 13 + (i / K) * 11) % 41) as i32 - 20) as u16)
+            .collect();
+        let input_bytes: Vec<_> = input.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let mut output = vec![0xff; rows * N * 2];
+        kernel
+            .execute_raw(&[&input_bytes], &mut [&mut output])
+            .expect("execute native HTP MatMul");
+        let round_fp16 = |v| half::f16::from_f32(v).to_f32();
+        for (i, &got) in output.as_chunks::<2>().0.iter().enumerate() {
+            let (row, n) = (i / N, i % N);
+            let dot: f32 = (0..K)
+                .map(|k| {
+                    let b = k / BLOCK;
+                    let a = round_fp16((f32::from(input[row * K + k]) - f32::from(A_ZP)) * A_SCALE);
+                    let w = round_fp16(
+                        f32::from(i16::from(code(k, n)) - i16::from(zero(b, n))) * scale(b, n),
+                    );
+                    a * w
+                })
+                .sum();
+            let expected = (round_fp16(round_fp16(dot) / Y_SCALE).round_ties_even() as i32
+                + i32::from(Y_ZP))
+            .clamp(0, i32::from(u16::MAX)) as u16;
+            let got = u16::from_le_bytes(got);
+            assert!(
+                got.abs_diff(expected) <= 1,
+                "AR{rows} output[{row}, {n}]: got {got}, expected {expected}"
+            );
+        }
+
+        let inputs = kernel.input_specs().to_vec();
+        let outputs = kernel.output_specs().to_vec();
+        let binary = shared
+            .serialize_binary()
+            .expect("save the compiled HTP context");
+        drop(kernel);
+        drop(shared);
+        drop(parts);
+        drop(g);
+        let reloaded = QnnSharedContext::from_binary(Arc::clone(&runtime), &binary)
+            .expect("reload the serialized HTP context");
+        let kernel = QnnCompiledGraphKernel::new(reloaded, name, inputs, outputs).unwrap();
+        let mut replay = vec![0xff; output.len()];
+        kernel
+            .execute_raw(&[&input_bytes], &mut [&mut replay])
+            .expect("execute reloaded HTP MatMul");
+        assert_eq!(
+            replay, output,
+            "AR{rows} reloaded A16 outputs must be bit-identical"
+        );
+    }
 }
 
 #[test]

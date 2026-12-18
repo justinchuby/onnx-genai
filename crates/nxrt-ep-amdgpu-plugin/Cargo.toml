@@ -1,0 +1,18 @@
+[package]
+name = "nxrt-ep-amdgpu-plugin"
+description = "AMD GPU execution provider exported as an ORT plugin EP cdylib"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+crate-type = ["cdylib", "lib"]
+
+[target.'cfg(target_os = "linux")'.dependencies]
+nxrt-ep-amdgpu = { workspace = true }
+nxrt-ep-api = { workspace = true }
+nxrt-ep-plugin = { workspace = true }
+
+[lints]
+workspace = true

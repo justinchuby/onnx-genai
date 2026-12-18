@@ -4,6 +4,7 @@ mod config;
 mod decode;
 pub use decode::InvalidEncodedImage;
 mod encoded;
+mod grid;
 mod grouped;
 pub mod packed;
 
@@ -13,6 +14,7 @@ pub use config::{
     expand_image_placeholders,
 };
 pub use encoded::{EncodedImageBatch, indexed_encoded_images};
+pub use grid::ImageGridPlan;
 pub use grouped::{GroupedVisionBundle, GroupedVisionPreprocessor, MediaItem, MediaRequest};
 pub use packed::{
     ImageExpansionSummary, ImageTensorBundle, ImageTensorDType, ImageTensorData, NamedImageTensor,

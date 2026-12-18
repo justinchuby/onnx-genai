@@ -1877,12 +1877,51 @@ fn select_execution_provider(
             device_type: DeviceType::Cuda,
             index,
         } => cuda_execution_provider(*index),
+        #[cfg(target_os = "linux")]
+        DevicePreference::Explicit {
+            device_type: DeviceType::Rocm,
+            index,
+        } => amdgpu_plugin_provider(*index),
         DevicePreference::Explicit { device_type, index } => {
             Err(SessionError::ExecutionProviderUnavailable(format!(
                 "{device_type:?}:{index} is not implemented by nxrt-session"
             )))
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+fn amdgpu_plugin_provider(
+    index: u32,
+) -> Result<std::sync::Arc<dyn nxrt_ep_api::ExecutionProvider>> {
+    use nxrt_ep_api::abi::amdgpu_plugin::{
+        AMDGPU_ORDINAL_OPTION, AMDGPU_PROVIDER_NAME, discover_amdgpu_plugin_library,
+    };
+    use nxrt_ep_api::abi::{
+        PluginDeviceEnumeration, PluginDeviceFactory, PluginDeviceGeometry, PluginSessionOptions,
+        StrictDevicePluginSpec,
+    };
+
+    let library = discover_amdgpu_plugin_library()?;
+    let options = PluginSessionOptions::new([(
+        format!("nxrt.pre_factory.{AMDGPU_ORDINAL_OPTION}"),
+        index.to_string(),
+    )])?;
+    // SAFETY: Explicit ROCm selection loads the trusted first-party image from
+    // the installation, whose HIP transfers and kernels complete synchronously.
+    let spec = unsafe {
+        StrictDevicePluginSpec::new(
+            library,
+            None,
+            AMDGPU_PROVIDER_NAME,
+            DeviceType::Rocm,
+            options,
+            PluginDeviceFactory::Standard(PluginDeviceEnumeration::Plugin),
+            PluginDeviceGeometry::Static,
+        )
+    }?;
+    let provider = PluginExecutionProvider::new(spec, session_build::auto_detect_cpu_ep()?)?;
+    Ok(std::sync::Arc::new(provider))
 }
 
 /// Dynamically discover and wrap `nxrt-ep-cuda-plugin` as an
@@ -2041,7 +2080,13 @@ fn optimize_graph(
             Ok((candidate, report)) if report.is_success() => {
                 let decline = candidate.as_ref().and_then(|candidate| {
                     providers.and_then(|providers| {
-                        changed_provider_decline(candidate, Some(graph), &report, providers)
+                        changed_provider_decline(
+                            candidate,
+                            Some(graph),
+                            weights,
+                            &report,
+                            providers,
+                        )
                     })
                 });
                 if let Some(decline) = decline {
@@ -2210,58 +2255,97 @@ fn has_standard_nodes(graph: &nxrt_ir::Graph) -> bool {
 fn changed_provider_decline(
     graph: &nxrt_ir::Graph,
     original: Option<&nxrt_ir::Graph>,
+    weights: &std::sync::Arc<nxrt_loader::WeightStore>,
     report: &onnx_std::ConvertReport,
     providers: &ExecutionProviderOrder,
 ) -> Option<String> {
+    let initializers =
+        nxrt_executor::WeightStoreInitializerResolver(std::sync::Arc::clone(weights));
+    let mut plugin_claims = HashMap::new();
+    let mut admits = |index: usize,
+                      provider: &dyn nxrt_ep_api::ExecutionProvider,
+                      scope: &nxrt_ir::Graph,
+                      node: &nxrt_ir::Node,
+                      opset|
+     -> std::result::Result<(), String> {
+        let leaf = nxrt_executor::node_capability_at_opset(scope, node, opset, provider);
+        if leaf.is_supported() {
+            return Ok(());
+        }
+        if let Some(plugin) = provider
+            .as_any()
+            .and_then(|provider| provider.downcast_ref::<PluginExecutionProvider>())
+        {
+            // Leaf support sees only compiled plugin nodes. Preflight needs
+            // the plugin's source-graph claim, once per provider and scope.
+            let claimed = plugin_claims
+                .entry((index, std::ptr::from_ref(scope)))
+                .or_insert_with(|| {
+                    plugin
+                        .uncompiled_claims(scope, &initializers)
+                        .map_err(|error| error.to_string())
+                });
+            match claimed {
+                Ok(nodes) if nodes.contains(&node.id()) => return Ok(()),
+                Err(error) => return Err(format!("could not query plugin graph claims: {error}")),
+                Ok(_) => {}
+            }
+        }
+        Err(leaf.reason().unwrap_or("no actionable claim reason").into())
+    };
     for changed in &report.changed_nodes {
-        let Some(scope) = graph_scope(graph, "model", &changed.scope) else {
-            continue;
+        let Some((scope, node)) = changed
+            .resolve_scope(graph)
+            .and_then(|scope| scope.try_node(changed.node_id).map(|node| (scope, node)))
+        else {
+            return Some(format!(
+                "{}/node #{} ({}) could not be located for provider validation; retain the source opset",
+                changed.scope, changed.node_id.0, changed.op_type
+            ));
         };
-        let Some(node) = scope.try_node(changed.node_id) else {
-            continue;
-        };
-        if !node.is_default_domain() {
+        if !node.is_default_domain()
+            || (providers.additional.is_empty() && executor::executor_owns_node(node))
+        {
             continue;
         }
         let opset = scope
             .effective_opset(node)
             .unwrap_or(u64::from(onnx_std::TARGET_OPSET));
-        let (shapes, dtypes) = provider_inputs(scope, node);
         let mut reasons = Vec::new();
         let mut supported = false;
-        for provider in std::iter::once(&providers.primary).chain(&providers.additional) {
-            let claim = provider.supports_op(node, opset, &shapes, &dtypes, &[]);
-            if claim.is_supported() {
+        for (index, provider) in std::iter::once(&providers.primary)
+            .chain(&providers.additional)
+            .enumerate()
+        {
+            if let Err(reason) = admits(index, provider.as_ref(), scope, node, opset) {
+                reasons.push(format!("{}: {reason}", provider.name()));
+            } else {
                 supported = true;
                 if !reasons.is_empty()
                     && let (Some(original), Some(source)) = (original, changed.source_version)
-                    && let Some(old_scope) = graph_scope(original, "model", &changed.scope)
+                    && let Some(old_scope) = changed.resolve_scope(original)
                     && let Some(old_node) = old_scope.try_node(changed.node_id)
+                    && admits(
+                        0,
+                        providers.primary.as_ref(),
+                        old_scope,
+                        old_node,
+                        u64::from(source),
+                    )
+                    .is_ok()
                 {
-                    let (old_shapes, old_dtypes) = provider_inputs(old_scope, old_node);
-                    if providers
-                        .primary
-                        .supports_op(old_node, u64::from(source), &old_shapes, &old_dtypes, &[])
-                        .is_supported()
-                    {
-                        tracing::warn!(
-                            scope = %changed.scope,
-                            node = %if node.name.is_empty() { node.op_type.clone() } else { node.name.clone() },
-                            source,
-                            target = opset,
-                            primary = %providers.primary.name(),
-                            selected = %provider.name(),
-                            "standard ONNX conversion moved node support from the primary to an additional provider"
-                        );
-                    }
+                    tracing::warn!(
+                        scope = %changed.scope,
+                        node = %if node.name.is_empty() { node.op_type.clone() } else { node.name.clone() },
+                        source,
+                        target = opset,
+                        primary = %providers.primary.name(),
+                        selected = %provider.name(),
+                        "standard ONNX conversion moved node support from the primary to an additional provider"
+                    );
                 }
                 break;
             }
-            reasons.push(format!(
-                "{}: {}",
-                provider.name(),
-                claim.reason().unwrap_or("no actionable claim reason")
-            ));
         }
         if !supported {
             return Some(format!(
@@ -2275,62 +2359,6 @@ fn changed_provider_decline(
                 node.op_type,
                 reasons.join("; ")
             ));
-        }
-    }
-    None
-}
-
-fn provider_inputs(
-    graph: &nxrt_ir::Graph,
-    node: &nxrt_ir::Node,
-) -> (Vec<nxrt_ir::Shape>, Vec<DataType>) {
-    let shapes = node
-        .inputs()
-        .iter()
-        .map(|slot| {
-            slot.and_then(|id| graph.value(id).tensor_shape())
-                .cloned()
-                .unwrap_or_default()
-        })
-        .collect();
-    let dtypes = node
-        .inputs()
-        .iter()
-        .map(|slot| {
-            slot.and_then(|id| graph.value(id).tensor_dtype())
-                .unwrap_or(DataType::Undefined)
-        })
-        .collect();
-    (shapes, dtypes)
-}
-
-fn graph_scope<'a>(
-    graph: &'a nxrt_ir::Graph,
-    current: &str,
-    wanted: &str,
-) -> Option<&'a nxrt_ir::Graph> {
-    if current == wanted {
-        return Some(graph);
-    }
-    for ((owner, key), body) in graph.subgraphs() {
-        let node = graph.try_node(*owner)?;
-        let name = if node.name.is_empty() {
-            format!("#{} ({})", node.id().0, node.op_type)
-        } else {
-            node.name.clone()
-        };
-        let nested = format!("{current}/node {name}/attribute {key}");
-        if let Some(found) = graph_scope(body, &nested, wanted) {
-            return Some(found);
-        }
-    }
-    for (key, function) in &graph.model_functions {
-        let nested = format!(
-            "{current}/function {}::{} [{}]",
-            key.domain, key.name, key.overload
-        );
-        if let Some(found) = graph_scope(&function.body, &nested, wanted) {
-            return Some(found);
         }
     }
     None

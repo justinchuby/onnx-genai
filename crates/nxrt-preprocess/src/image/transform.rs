@@ -46,6 +46,18 @@ fn pixel_area_size(
     max_pixels: usize,
     multiple: usize,
 ) -> anyhow::Result<(u32, u32)> {
+    let (width, height) = pixel_area_dimensions(width, height, min_pixels, max_pixels, multiple)?;
+    validate_image_dimensions(width, height, "pixel_area resize")?;
+    Ok((width, height))
+}
+
+pub(super) fn pixel_area_dimensions(
+    width: u32,
+    height: u32,
+    min_pixels: usize,
+    max_pixels: usize,
+    multiple: usize,
+) -> anyhow::Result<(u32, u32)> {
     let aspect = width.max(height) as f64 / width.min(height) as f64;
     if aspect > 200.0 {
         anyhow::bail!("pixel_area resize requires absolute aspect ratio <= 200, got {aspect}");
@@ -64,7 +76,6 @@ fn pixel_area_size(
         resized_height = ((height as f64 * beta / multiple as f64).ceil() as u32).max(1) * multiple;
         resized_width = ((width as f64 * beta / multiple as f64).ceil() as u32).max(1) * multiple;
     }
-    validate_image_dimensions(resized_width, resized_height, "pixel_area resize")?;
     Ok((resized_width, resized_height))
 }
 

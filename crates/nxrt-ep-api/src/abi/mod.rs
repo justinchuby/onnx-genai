@@ -24,6 +24,7 @@ use nxrt_ort_sys as ort;
 use crate::error::{EpError, Result};
 use crate::kernel::{Kernel, KernelMatch};
 use crate::provider::{DeviceBuffer, EpConfig, EpId, ExecutionProvider, Fence};
+pub mod amdgpu_plugin;
 mod code;
 pub mod cuda_plugin;
 mod device;
@@ -39,7 +40,7 @@ mod native_spec;
 mod output_allocation;
 pub mod resources;
 mod runtime;
-mod semantic_state;
+pub mod semantic_state;
 mod session_options;
 pub use governed::{ForeignDeviceGovernor, GovernedDeviceMemory, GovernedDeviceV1};
 pub use native_spec::{
@@ -552,6 +553,8 @@ impl PluginLibrary {
     /// upload needed initializer data into its own storage during Compile.
     /// A stream-aware plugin must submit invocation work to the supplied stream
     /// (or order it before that stream's `Flush` completes).
+    /// An `ORT_INVALID_ARGUMENT` Compute error is recoverable only after this
+    /// same stream's `Flush` proves that every use of invocation buffers ended.
     /// A single-output plugin without stream support must order its synchronous
     /// readback after the output's producer on the calling thread. Multiple
     /// outputs require a stream completion proof. For an admitted partition it

@@ -9,6 +9,14 @@ The schema has no generic model-name or model-source field. Identity and intende
 provenance are therefore stated here and in YAML comments rather than invented as
 non-schema keys.
 
+Catalogue review checks ownership, not whether model data is present: component
+paths and names are package-local, and shapes, layouts and state are typed model
+data. The interpreter follows the declared steps; ONNX handles tensor math.
+Hosted bindings and adapters identify reusable, versioned capabilities. Media
+format belongs on the corresponding output rather than in a per-model extension.
+The optional DSpark declaration illustrates a capability hint, not an instruction
+to dispatch or proof that the runtime implements it.
+
 | # | Example | Distinguishing contract |
 |---|---|---|
 | 1 | [Gemma 4 text decoder](01-gemma4-text-decoder.yaml) | Separate full- and sliding-attention KV groups |
@@ -36,6 +44,32 @@ non-schema keys.
 | 23 | [Gemma 4 E2B decoder](23-gemma4-e2b-decoder.yaml) | Dense hybrid full/sliding KV with heterogeneous global/local head widths and shared owners |
 | 24 | [Gemma 4 E2B assistant](24-gemma4-e2b-assistant-speculative.yaml) | Cacheless read-only merged shared-KV drafter with a folded chained carry and graph-internal centroid pruning |
 | 25 | [Gemma 4 26B-A4B MoE decoder](25-gemma4-26b-a4b-moe-decoder.yaml) | Sparse MoE (128 routed + 1 shared) with hybrid attention and heterogeneous global/local KV head count and width |
+| 26 | [ACE-Music V1 Flash](26-ace-music-v1-flash.yaml) | Looped Qwen3.5 transformer (shared recurrent block × 2 passes with per-pass hybrid full KV / GatedDeltaNet SSM / causal conv), `depth_1` variant, optional DSpark block extension, nested 16-step DiT flow loop → streaming 48 kHz stereo audio |
+
+Run the ACE-Music Native CPU tests against the checked-in
+[TextFormat fixtures](../../../tests/fixtures/onnx_genai_workflows/README.md#ace-music-fixtures):
+
+```shell
+cargo test -p nxrt-engine --test ace_music_v1_flash_e2e
+```
+
+The tests do not run Python or download weights. The full-weight converter in
+`scripts/convert_ace_music_v1_flash_mobius_opset29.py` takes a local checkpoint
+snapshot and an output directory. In that package the root workflow emits LM
+token IDs, and `render_audio` is a separate named workflow that accepts
+`prompt_ids` and `lyric_ids` (single-row IDs from the DiT tokenizer),
+`music_codes` (a nonempty vector of zero-based codebook IDs), and `noise`
+(`[frames, 128]` float32, one row per code). The caller maps published LM token
+IDs into the music codebook and supplies noise; neither requires a model-name
+branch in NXRT. Execute `render_audio` with `Engine::run_named_pipeline_outputs`.
+
+The named workflow prepares each denoising window, advances the solver, keeps
+locked overlap, and trims overlapping decoder chunks before appending stereo
+PCM. The output declares its 48 kHz rate and channel count. It is buffered and
+is distinct from the catalogue's illustrative interleaved streaming workflow.
+The standalone `ace_music_v1_flash_render` example is a reference harness, not
+the interpreter for this metadata. The Native test exercises the authored
+window and chunk scheduling with weight-free graph stand-ins.
 
 ## Shared-prefix alternating branches
 
