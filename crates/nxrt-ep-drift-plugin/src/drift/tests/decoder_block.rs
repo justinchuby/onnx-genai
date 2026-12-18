@@ -2084,16 +2084,12 @@ fn metal_v5_whole_graph_casts_internal_bool_mask() -> anyhow::Result<()> {
 #[test]
 #[ignore = "requires the primitive Drift Metal backend"]
 fn metal_v5_whole_graph_constant_pad() -> anyhow::Result<()> {
-    for width in [2, 0] {
-        for shape_derived in [false, true] {
-            check_whole_graph_constant_pad(width, shape_derived)?;
-        }
-    }
-    Ok(())
+    check_whole_graph_constant_pad(2)?;
+    check_whole_graph_constant_pad(0)
 }
 
-fn check_whole_graph_constant_pad(width: usize, shape_derived: bool) -> anyhow::Result<()> {
-    use nxrt_ir::{Attribute, DataType, Node, NodeId, TensorData, WeightRef, static_shape};
+fn check_whole_graph_constant_pad(width: usize) -> anyhow::Result<()> {
+    use nxrt_ir::{DataType, Node, NodeId, TensorData, WeightRef, static_shape};
     use std::sync::Arc;
     let device = metal_device()?;
     let mut graph = ir();
@@ -2102,34 +2098,17 @@ fn check_whole_graph_constant_pad(width: usize, shape_derived: bool) -> anyhow::
     let output = graph.create_value(DataType::Float32, static_shape([2, width + 3]));
     let pads = graph.create_value(DataType::Int64, static_shape([4]));
     let fill = graph.create_value(DataType::Float32, static_shape([]));
-    let ints = |graph: &mut nxrt_ir::Graph, id, values: &[i64]| {
-        graph.set_initializer(
-            id,
-            WeightRef::Inline(Arc::new(TensorData::from_raw(
-                DataType::Int64,
-                vec![values.len()],
-                values.iter().flat_map(|&v| v.to_le_bytes()).collect(),
-            ))),
-        );
-    };
-    if shape_derived {
-        let prefix = graph.create_value(DataType::Int64, static_shape([3]));
-        ints(&mut graph, prefix, &[0, 1, 0]);
-        let rows = graph.create_value(DataType::Int64, static_shape([1]));
-        let mut shape = Node::new(NodeId(0), "Shape", vec![Some(input)], vec![rows]);
-        shape.attributes.insert("end".into(), Attribute::Int(1));
-        graph.insert_node(shape);
-        let mut concat = Node::new(
-            NodeId(0),
-            "Concat",
-            vec![Some(prefix), Some(rows)],
-            vec![pads],
-        );
-        concat.attributes.insert("axis".into(), Attribute::Int(0));
-        graph.insert_node(concat);
-    } else {
-        ints(&mut graph, pads, &[0, 1, 0, 2]);
-    }
+    graph.set_initializer(
+        pads,
+        WeightRef::Inline(Arc::new(TensorData::from_raw(
+            DataType::Int64,
+            vec![4],
+            [0_i64, 1, 0, 2]
+                .into_iter()
+                .flat_map(i64::to_le_bytes)
+                .collect(),
+        ))),
+    );
     graph.set_initializer(
         fill,
         WeightRef::Inline(Arc::new(TensorData::from_raw(
@@ -2152,11 +2131,6 @@ fn check_whole_graph_constant_pad(width: usize, shape_derived: bool) -> anyhow::
         vec![Some(padded)],
         vec![output],
     ));
-    assert!(
-        crate::drift::graph::admits_source(&graph),
-        "{}",
-        crate::drift::graph::diagnose_source_rejection(&graph)
-    );
     let executable = crate::drift::graph::compile(&device, &graph)?;
     let mut values = vec![vec![1., 2., 3., 4.], vec![0.; 2 * (width + 3)]];
     let inputs = if width == 0 { &[][..] } else { &[0][..] };
@@ -3097,7 +3071,7 @@ fn whole_graph_packed_grouped_projection_admission() -> anyhow::Result<()> {
 }
 
 #[test]
-fn whole_graph_packed_grouped_requires_bindable_bank() -> anyhow::Result<()> {
+fn whole_graph_retained_grouped_requires_bindable_bank() -> anyhow::Result<()> {
     use crate::{drift::graph::admits_source, packed_grouped};
     use nxrt_ir::{
         NodeId,
@@ -3114,7 +3088,7 @@ fn whole_graph_packed_grouped_requires_bindable_bank() -> anyhow::Result<()> {
         .into_iter()
         .chain([(119_304_646, true), (119_304_648, false)]);
     for (groups, bindable) in cases {
-        let canonical = packed_grouped_graph(2, false, false, Format::Q4_0, [groups, 1, 32]);
+        let mut canonical = packed_grouped_graph(2, false, false, Format::Q4_0, [groups, 1, 32]);
         let mut retained = canonical.clone();
         retain_expert_dequantize(&mut retained)?;
         assert_eq!(
@@ -3122,91 +3096,48 @@ fn whole_graph_packed_grouped_requires_bindable_bank() -> anyhow::Result<()> {
             bindable,
             "retained Q4_0: {groups} experts"
         );
+        QuantizedGroupedFusion::selecting(packed_grouped::accepts)
+            .run(&mut canonical, &PassContext::new())?;
         assert_eq!(
-            admits_source(&canonical),
-            bindable,
-            "canonical Q4_0: {groups} experts"
+            canonical.node(NodeId(1)).op_type,
+            PACKED_OP,
+            "standalone Q4_0: {groups} experts"
         );
-
-        for (accepts, should_fuse) in [
-            (
-                packed_grouped::accepts_graph as fn(&nxrt_ir::Node) -> bool,
-                bindable,
-            ),
-            (packed_grouped::accepts, true),
-        ] {
-            let mut fused = canonical.clone();
-            QuantizedGroupedFusion::selecting(accepts).run(&mut fused, &PassContext::new())?;
-            assert_eq!(
-                fused.node(NodeId(1)).op_type == PACKED_OP,
-                should_fuse,
-                "Q4_0 optimizer selection: {groups} experts"
-            );
-        }
     }
     Ok(())
 }
 
 #[test]
-fn whole_graph_packed_grouped_requires_routes_if_any_output_is_live() -> anyhow::Result<()> {
-    use crate::drift::graph::{admits_source, diagnose_source_rejection};
-    use nxrt_ir::{DataType, Dim, Node, NodeId, TensorData, WeightRef, static_shape};
+fn whole_graph_retained_grouped_does_not_claim_consumers() -> anyhow::Result<()> {
+    use crate::drift::graph::admits_source;
+    use nxrt_ir::{DataType, Dim, Node, NodeId, static_shape};
 
-    let mut graph = packed_expert_routes_graph(2, false, false);
-    retain_expert_dequantize(&mut graph)?;
-    let activation = graph.inputs()[0];
-    let routes = graph.inputs()[2];
-    let projection = graph.outputs()[0];
-    let rows = graph.intern_symbol("rows");
-    for port in [activation, routes, projection] {
-        graph.value_mut(port).set_dim(0, Dim::Symbolic(rows));
-    }
-    assert!(admits_source(&graph), "zero routes empty every output");
-
-    let shape = graph.create_value(DataType::Int64, static_shape([2]));
-    graph.set_initializer(
-        shape,
-        WeightRef::Inline(
-            TensorData::from_raw(
-                DataType::Int64,
-                vec![2],
-                [-1_i64, 2].into_iter().flat_map(i64::to_le_bytes).collect(),
-            )
-            .into(),
-        ),
-    );
-    let route_rows = graph.intern_symbol("route_rows");
-    let reshaped = graph.create_value(
-        DataType::Int64,
-        vec![Dim::Symbolic(route_rows), Dim::Static(2)],
-    );
-    graph.insert_node(Node::new(
+    let mut retained = packed_expert_routes_graph(2, false, false);
+    retain_expert_dequantize(&mut retained)?;
+    let projection = retained.outputs()[0];
+    let consumer = retained.create_value(DataType::Float32, static_shape([2, 2, 2]));
+    retained.insert_node(Node::new(
         NodeId(2),
-        "Reshape",
-        vec![Some(routes), Some(shape)],
-        vec![reshaped],
+        "Neg",
+        vec![Some(projection)],
+        vec![consumer],
     ));
-    graph.replace_input(NodeId(1), 2, Some(reshaped));
-    assert!(admits_source(&graph), "reshape preserves the route count");
-
-    let other = graph.create_value(DataType::Float32, static_shape([2, 256]));
-    let live = graph.create_value(DataType::Float32, static_shape([2, 256]));
-    graph.add_input(other);
-    graph.insert_node(Node::new(NodeId(3), "Neg", vec![Some(other)], vec![live]));
-    graph.add_output(live);
-    assert!(!admits_source(&graph));
-    assert!(diagnose_source_rejection(&graph).contains("GroupedMatMul"));
-
-    graph.symbol_constraints.get_mut(&rows).unwrap().min = Some(1);
+    retained.set_outputs(vec![consumer]);
     assert!(
-        admits_source(&graph),
-        "a positive bound protects both outputs"
+        !admits_source(&retained),
+        "a supported consumer is still outside the retained proof"
     );
-    for port in [activation, routes, reshaped, projection] {
-        graph.value_mut(port).set_dim(0, Dim::Static(0));
-    }
-    assert!(!admits_source(&graph));
-    assert!(diagnose_source_rejection(&graph).contains("GroupedMatMul"));
+
+    let mut empty = packed_expert_routes_graph(2, false, false);
+    retain_expert_dequantize(&mut empty)?;
+    let routes = empty.inputs()[2];
+    let projection = empty.outputs()[0];
+    empty.value_mut(routes).set_dim(1, Dim::Static(0));
+    empty.value_mut(projection).set_dim(1, Dim::Static(0));
+    assert!(
+        !admits_source(&empty),
+        "empty routes stay on standalone dispatch"
+    );
     Ok(())
 }
 

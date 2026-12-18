@@ -207,7 +207,7 @@ fn has_static_int64_param(graph: &Graph, node: &Node, slot: usize) -> bool {
 }
 
 /// Non-strict default whole-partition gate: requires GPU compute and rejects
-/// symbolic graphs whose `Slice`/`Reshape`/`Expand`/`Tile`/`Split` parameters
+/// symbolic graphs whose `Slice`/`Reshape`/`Expand`/`Tile`/`Pad` parameters
 /// depend on runtime inputs that whole-graph lowering cannot specialize.
 pub(crate) fn diagnose_default_rejection(graph: &Graph) -> String {
     if !has_gpu_compute(graph) {
@@ -226,7 +226,9 @@ pub(crate) fn diagnose_default_rejection(graph: &Graph) -> String {
                     bad.push(format!("Slice {} slot {s}", node.name));
                 }
             }
-            "Reshape" | "Expand" | "Tile" | "Split" if !has_static_int64_param(graph, node, 1) => {
+            "Reshape" | "Expand" | "Tile" | "Pad" | "Split"
+                if !has_static_int64_param(graph, node, 1) =>
+            {
                 bad.push(format!("{} {} slot 1", node.op_type, node.name));
             }
             _ => {}
@@ -287,13 +289,75 @@ fn admits_grouped_projection<'g>(
     }
     // The whole-graph emitter only lowers the packed replacement. Unfused
     // dense banks belong to Drift's standalone GroupedMatMul kernel.
+    let Ok((mut folded, replacement)) = nxrt_ir::quantized_grouped::recognize_packed(graph, node)
+    else {
+        return retained_grouped_replacement(graph, node, matcher).is_some();
+    };
+    if !crate::packed_grouped::accepts_graph(&replacement)
+        || folded
+            .iter()
+            .any(|id| graph.node(*id).has_runtime_artifact())
+    {
+        return false;
+    }
+    folded.push(node.id());
     matcher
         .get_or_init(|| MatchSession::new(graph).ok())
         .as_ref()
-        .and_then(|session| {
-            closed_packed_replacement(graph, session, node, specialize_gguf_for_graph)
+        .is_some_and(|session| {
+            let outputs: Vec<_> = node.output_values().collect();
+            session.first_escaping_use(&folded, &outputs).is_none()
         })
-        .is_some_and(|replacement| crate::packed_grouped::admits_graph(graph, &replacement))
+}
+
+fn retained_grouped_replacement<'g>(
+    graph: &'g Graph,
+    node: &Node,
+    matcher: &OnceCell<Option<MatchSession<'g>>>,
+) -> Option<(NodeId, Node)> {
+    // This proof owns the retained producer and its projection, not any
+    // neighboring kernels. Mixed partitions use ordinary plugin dispatch.
+    let [output] = graph.outputs() else {
+        return None;
+    };
+    if graph.num_nodes() != 2 || node.outputs() != [Some(*output)] {
+        return None;
+    }
+    let [_, Some(decoded), _] = node.inputs() else {
+        return None;
+    };
+    let producer = graph.value(*decoded).producer()?;
+    let specialized = nxrt_ep_ops::gguf::specialize_packed_dequantize(graph.node(producer))?;
+    let session = matcher
+        .get_or_init(|| MatchSession::new(graph).ok())
+        .as_ref()?;
+    let replacement = closed_packed_replacement(graph, session, node, |_| Some(specialized))?;
+    if !crate::packed_grouped::accepts_graph(&replacement) {
+        return None;
+    }
+    let [Some(activation), Some(bank), Some(routes)] = replacement.inputs() else {
+        return None;
+    };
+    if graph.value(*routes).dtype() != DataType::Int64
+        || graph
+            .inputs()
+            .iter()
+            .any(|id| !replacement.inputs().contains(&Some(*id)))
+        || [activation, bank, routes].into_iter().any(|id| {
+            !graph.inputs().contains(id)
+                && !(graph.is_constant_initializer(*id)
+                    && matches!(graph.initializer(*id), Some(WeightRef::Inline(_))))
+        })
+    {
+        return None;
+    }
+    for &id in [activation, bank, routes, output] {
+        tensor(graph, id).ok()?;
+    }
+    let bank_bytes = graph.value(*bank).shape()[0].as_static()?;
+    let [rows, selections]: [usize; 2] = logical_shape(graph, *routes).ok()?.try_into().ok()?;
+    crate::packed_grouped::supports_graph_geometry(bank_bytes, rows.checked_mul(selections)?)
+        .then_some((producer, replacement))
 }
 
 fn admits_source_port(graph: &Graph, id: ValueId) -> bool {
@@ -472,17 +536,11 @@ fn admits_source_node<'g>(
     if !effective.is_default_domain() {
         return crate::packed_codecs::is_dequantize_gather(effective, version)
             || crate::packed_matmul::accepts_graph(effective)
-            || crate::packed_grouped::admits_graph(graph, effective);
+            || crate::packed_grouped::accepts_graph(effective);
     }
     if effective.op_type == "MatMul" {
         return graph_float_matmul_fits_primitive(graph, effective)
             || matmul_result_is_shape_only(graph, effective);
-    }
-    if effective.op_type == "Pad" {
-        return GraphPadPlan::parse(graph, effective, version).is_ok();
-    }
-    if effective.op_type == "TopK" {
-        return GraphTopKPlan::parse(graph, effective, version).is_ok();
     }
     if effective.op_type == "Transpose"
         && effective
@@ -551,6 +609,7 @@ fn admits_source_node<'g>(
                 | "Sqrt"
                 | "Sub"
                 | "Swish"
+                | "TopK"
                 | "Transpose"
         )
 }
@@ -611,7 +670,9 @@ pub(crate) fn admits_default_whole_partition(graph: &Graph) -> bool {
                     return false;
                 }
             }
-            "Reshape" | "Expand" | "Tile" | "Split" if !has_static_int64_param(graph, node, 1) => {
+            "Reshape" | "Expand" | "Tile" | "Pad" | "Split"
+                if !has_static_int64_param(graph, node, 1) =>
+            {
                 return false;
             }
             _ => {}
@@ -2334,9 +2395,19 @@ fn compile_graph(
         .nodes()
         .values()
         .any(|node| node.is_default_domain() && node.op_type == "CastLike");
+    let retained_projection = graph
+        .outputs()
+        .first()
+        .and_then(|&id| graph.value(id).producer())
+        .and_then(|id| retained_grouped_replacement(graph, graph.node(id), &OnceCell::new()));
     let gguf_rewrites: Vec<(NodeId, Node)> = graph
         .nodes()
         .iter()
+        .filter(|(id, _)| {
+            retained_projection
+                .as_ref()
+                .is_none_or(|(producer, _)| id != producer)
+        })
         .filter_map(|(node_id, node)| specialize_gguf_for_graph(node).map(|n| (node_id, n)))
         .collect();
     let fuse_packed = graph.nodes().values().any(|node| {
@@ -2346,10 +2417,6 @@ fn compile_graph(
                 "DequantizePacked" | "Cast" | "CastLike"
             )
     });
-    let fuse_packed_grouped = fuse_packed
-        || gguf_rewrites
-            .iter()
-            .any(|(_, node)| crate::packed_codecs::is_dequantize(node, 29));
     let fuse_writeback = graph
         .nodes()
         .values()
@@ -2363,6 +2430,7 @@ fn compile_graph(
     let rewritten;
     let graph = if fold_shapes
         || normalize_cast_like
+        || retained_projection.is_some()
         || !gguf_rewrites.is_empty()
         || fuse_packed
         || fuse_writeback
@@ -2371,6 +2439,11 @@ fn compile_graph(
     {
         let mut candidate = graph.clone();
         let context = PassContext::new();
+        if let Some((producer, replacement)) = retained_projection {
+            candidate.replace_node(replacement.id(), replacement);
+            candidate.remove_nodes(&[producer]);
+            candidate.ensure_opset_import(nxrt_ir::RUNTIME_DOMAIN, 1);
+        }
         for (node_id, specialized) in gguf_rewrites {
             candidate.replace_node(node_id, specialized);
         }
@@ -2410,9 +2483,7 @@ fn compile_graph(
             PackedMatMulFusion::selecting(crate::packed_matmul::accepts_graph)
                 .run(&mut candidate, &context)
                 .map_err(|error| invalid(format!("rewriting packed Drift projections: {error}")))?;
-        }
-        if fuse_packed_grouped {
-            QuantizedGroupedFusion::selecting(crate::packed_grouped::accepts_graph)
+            QuantizedGroupedFusion::selecting(crate::packed_grouped::accepts)
                 .run(&mut candidate, &context)
                 .map_err(|error| {
                     invalid(format!(
@@ -6566,33 +6637,60 @@ MAIN_FUNCTION($0) {{
             && node.overload.is_empty()
             && !node.has_runtime_artifact()
         {
-            let GraphTopKPlan {
-                spec,
-                scores,
-                selected,
-                indices,
-                input_k,
-            } = GraphTopKPlan::parse(graph, node, opset)?;
-            let shape = logical_shape(graph, scores)?;
-            let expected = logical_shape(graph, selected)?;
-            let constant_tail_start = constant_pad_tail(graph, scores, &shape);
-            let scores = bind_value(graph, &mut builder, &mut values, scores)?;
+            let [Some(scores), ..] = node.inputs() else {
+                return Err(unsupported(node, "TopK requires scores"));
+            };
+            let [Some(selected), Some(indices)] = node.outputs() else {
+                return Err(unsupported(
+                    node,
+                    "TopK requires values and indices outputs",
+                ));
+            };
+            let shape = logical_shape(graph, *scores)?;
+            let spec = crate::top_k::TopK::parse(
+                node,
+                graph.effective_opset(node).unwrap_or(0),
+                shape.len(),
+            )
+            .ok_or_else(|| unsupported(node, "invalid TopK signature"))?;
+            let expected = logical_shape(graph, *selected)?;
+            if logical_shape(graph, *indices)? != expected
+                || graph.value(*scores).dtype() != DataType::Float32
+                || graph.value(*selected).dtype() != DataType::Float32
+                || graph.value(*indices).dtype() != DataType::Int64
+            {
+                return Err(unsupported(
+                    node,
+                    "whole-graph TopK requires FP32 scores, FP32 values and matched INT64 indices",
+                ));
+            }
+            let k = if node.inputs().len() == 2 {
+                let [k] = constant_i64(graph, node, 1)?
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| unsupported(node, "TopK K must contain one element"))?;
+                Some(k)
+            } else {
+                None
+            };
+            let constant_tail_start = constant_pad_tail(graph, *scores, &shape);
+            let scores = bind_value(graph, &mut builder, &mut values, *scores)?;
             let (selected_value, index_value) = spec
                 .emit_graph(
                     &mut builder,
                     &scores,
                     &shape,
-                    input_k,
+                    k,
                     &expected,
                     constant_tail_start,
                     subgroup,
                 )
                 .map_err(|error| unsupported(node, error))?;
-            values.insert(selected, selected_value);
-            values.insert(indices, index_value);
+            values.insert(*selected, selected_value);
+            values.insert(*indices, index_value);
             // Record the actual compiled domain of locally produced indices.
             if constant_tail_start.is_none() {
-                topk_index_limits.insert(indices, scores.shape()[3] as usize);
+                topk_index_limits.insert(*indices, scores.shape()[3] as usize);
             }
             continue;
         }
@@ -7728,92 +7826,6 @@ fn graph_reduction(graph: &Graph, node: &Node) -> Option<crate::reduction::Reduc
     (spec.graph_primitive().is_some() || spec.graph_int64_scan() || spec.graph_l2()).then_some(spec)
 }
 
-struct GraphTopKPlan {
-    spec: crate::top_k::TopK,
-    scores: ValueId,
-    selected: ValueId,
-    indices: ValueId,
-    input_k: Option<i64>,
-}
-
-impl GraphTopKPlan {
-    fn parse(graph: &Graph, node: &Node, opset: u64) -> Result<Self> {
-        let ([Some(scores), ..], [Some(selected), Some(indices)]) = (node.inputs(), node.outputs())
-        else {
-            return Err(unsupported(
-                node,
-                "TopK requires scores, values and indices",
-            ));
-        };
-        let [scores_info, selected_info, indices_info] =
-            [scores, selected, indices].map(|&id| graph.value(id));
-        if scores_info.dtype() != DataType::Float32
-            || selected_info.dtype() != DataType::Float32
-            || indices_info.dtype() != DataType::Int64
-        {
-            return Err(unsupported(
-                node,
-                "whole-graph TopK requires FP32 scores and values with INT64 indices",
-            ));
-        }
-        let [
-            Some(scores_shape),
-            Some(selected_shape),
-            Some(indices_shape),
-        ] = [scores_info, selected_info, indices_info].map(|value| value.tensor_shape())
-        else {
-            return Err(unsupported(
-                node,
-                "whole-graph TopK requires ranked tensors",
-            ));
-        };
-        let rank = scores_shape.len();
-        let spec = crate::top_k::TopK::parse(node, opset, rank)
-            .ok_or_else(|| unsupported(node, "invalid TopK signature"))?;
-        let input_k = if node.inputs().len() == 2 {
-            let [k] = graph_parameter_i64(graph, node, 1)?
-                .try_into()
-                .map_err(|_| unsupported(node, "TopK K must contain one element"))?;
-            Some(k)
-        } else {
-            None
-        };
-        let k = spec
-            .graph_k(input_k, scores_shape.last().and_then(|dim| dim.as_static()))
-            .map_err(|error| unsupported(node, error))?;
-        let matching = scores_shape
-            .iter()
-            .zip(selected_shape.iter().zip(indices_shape))
-            .enumerate()
-            .all(|(axis, (&scores, (&values, &indices)))| {
-                let expected = if axis + 1 == rank {
-                    Some(k)
-                } else {
-                    scores.as_static()
-                };
-                let mut known = [expected, values.as_static(), indices.as_static()]
-                    .into_iter()
-                    .flatten();
-                known
-                    .next()
-                    .is_none_or(|first| known.all(|dim| dim == first))
-            });
-        if selected_shape.len() != rank || indices_shape.len() != rank || !matching {
-            return Err(unsupported(
-                node,
-                "whole-graph TopK requires matching output shapes with last extent K",
-            ));
-        }
-        Ok(Self {
-            spec,
-            scores: *scores,
-            selected: *selected,
-            indices: *indices,
-            input_k,
-        })
-    }
-}
-
 pub(super) fn constant_i64(graph: &Graph, node: &Node, slot: usize) -> Result<Vec<i64>> {
     constant_i64_tensor(graph, node, slot, 1)
 }
@@ -8256,224 +8268,6 @@ fn constant_pad_tail(graph: &Graph, value: ValueId, shape: &[usize]) -> Option<u
     extent.checked_sub(tail)
 }
 
-fn graph_pad_fill(graph: &Graph, node: &Node, opset: u64) -> Result<u32> {
-    use nxrt_ir::Attribute;
-    if !matches!((node.inputs(), node.outputs()), ([Some(input), Some(_), ..], [Some(output)])
-        if [input, output].into_iter().all(|&id| graph.value(id).dtype() == DataType::Float32))
-        || opset < 11
-        || !(2..=if opset >= 18 { 4 } else { 3 }).contains(&node.inputs().len())
-        || !node.attributes.iter().all(|(key, attr)| {
-            key == "mode" && matches!(attr, Attribute::String(mode) if mode == b"constant")
-        })
-    {
-        return Err(unsupported(node, "Pad requires constant FP32 padding"));
-    }
-    let Some(Some(id)) = node.inputs().get(2) else {
-        return Ok(0);
-    };
-    let Some(WeightRef::Inline(value)) = graph
-        .initializers()
-        .get(id)
-        .filter(|_| graph.is_constant_initializer(*id))
-    else {
-        return Err(unsupported(
-            node,
-            "Pad requires an immutable FP32 fill scalar",
-        ));
-    };
-    if value.dtype != DataType::Float32 || !value.dims.is_empty() {
-        return Err(unsupported(node, "Pad fill must be FP32 with scalar shape"));
-    }
-    value
-        .data
-        .as_ref()
-        .try_into()
-        .map(u32::from_le_bytes)
-        .map_err(|_| unsupported(node, "invalid Pad fill storage"))
-}
-
-fn graph_parameter_i64(graph: &Graph, node: &Node, slot: usize) -> Result<Vec<i64>> {
-    let literal_error = match constant_i64(graph, node, slot) {
-        Ok(values) => return Ok(values),
-        Err(error) => error,
-    };
-    let Some(value) = node.inputs().get(slot).copied().flatten() else {
-        return Err(literal_error);
-    };
-    // Prove only the bounded shape-parameter cone. Shape reads its operand's
-    // metadata, so its operand is a boundary, not a foldable weight program.
-    const MAX_NODES: usize = 128;
-    let mut pending = vec![value];
-    let mut nodes = BTreeSet::new();
-    let mut boundary = BTreeSet::new();
-    let mut uses_shape = false;
-    while let Some(value) = pending.pop() {
-        use nxrt_ir::Dim;
-        let info = graph.value(value);
-        let small = match info.tensor_shape().map(Vec::as_slice) {
-            Some([]) => true,
-            Some([Dim::Static(n)]) => *n <= nxrt_shape_inference::MAX_SHAPE_DATA_ELEMS,
-            _ => false,
-        };
-        if !small || info.dtype() != DataType::Int64 {
-            return Err(literal_error);
-        }
-        if graph.is_constant_initializer(value) {
-            if !matches!(graph.initializer(value), Some(WeightRef::Inline(tensor))
-                if tensor.data.len() <= 8 * nxrt_shape_inference::MAX_SHAPE_DATA_ELEMS)
-            {
-                return Err(literal_error);
-            }
-            boundary.insert(value);
-            continue;
-        }
-        let Some(id) = info.producer() else {
-            return Err(literal_error);
-        };
-        if !nodes.insert(id) {
-            continue;
-        }
-        let producer = graph.node(id);
-        if nodes.len() > MAX_NODES
-            || producer.inputs().len() > MAX_NODES
-            || !producer.is_default_domain()
-            || !producer.overload.is_empty()
-            || producer.has_runtime_artifact()
-            || producer.outputs() != [Some(value)]
-        {
-            return Err(literal_error);
-        }
-        if producer.op_type == "Shape" {
-            let [Some(data)] = producer.inputs() else {
-                return Err(literal_error);
-            };
-            boundary.insert(*data);
-            uses_shape = true;
-        } else {
-            pending.extend(producer.input_values());
-        }
-    }
-    // The whole-graph compiler already runs ConstantFolding for Shape cones.
-    if !uses_shape {
-        return Err(literal_error);
-    }
-    let boundary: Vec<_> = boundary
-        .into_iter()
-        .filter(|&id| {
-            graph
-                .value(id)
-                .producer()
-                .is_none_or(|id| !nodes.contains(&id))
-        })
-        .collect();
-    let mut proof = graph
-        .isolate_region(&nodes.into_iter().collect::<Vec<_>>(), &boundary, &[value])
-        .map_err(|error| unsupported(node, error))?;
-    proof.set_inputs(
-        boundary
-            .into_iter()
-            .filter(|&id| !graph.is_constant_initializer(id))
-            .collect(),
-    );
-    ConstantFolding
-        .run(&mut proof, &PassContext::new())
-        .map_err(|error| unsupported(node, error))?;
-    constant_i64(&proof, node, slot)
-}
-
-struct GraphPadPlan {
-    fill: u32,
-    wire: Option<([i32; 4], [i32; 4])>,
-}
-
-impl GraphPadPlan {
-    fn parse(graph: &Graph, node: &Node, opset: u64) -> Result<Self> {
-        use nxrt_ir::Dim;
-        let fill = graph_pad_fill(graph, node, opset)?;
-        let input = graph.value(node.inputs()[0].expect("validated Pad input"));
-        let output = graph.value(node.outputs()[0].expect("validated Pad output"));
-        let (Some(input), Some(output)) = (input.tensor_shape(), output.tensor_shape()) else {
-            return Err(unsupported(node, "Pad requires ranked input and output"));
-        };
-        let rank = input.len();
-        if output.len() != rank {
-            return Err(unsupported(node, "Pad must preserve rank"));
-        }
-        let pads = graph_parameter_i64(graph, node, 1)?;
-        let axes = if node.inputs().get(3).is_some_and(Option::is_some) {
-            let axes = graph_parameter_i64(graph, node, 3)?;
-            nxrt_ir::squeeze::normalize_axes(&axes, rank)
-                .map_err(|error| unsupported(node, error))?
-        } else {
-            (0..rank).collect()
-        };
-        if pads.len() != axes.len() * 2 {
-            return Err(unsupported(
-                node,
-                "Pad needs one before/after extent per axis",
-            ));
-        }
-        let mut per_axis = vec![(0, 0); rank];
-        let extent = |pad| {
-            i32::try_from(pad)
-                .ok()
-                .filter(|&n| n >= 0)
-                .ok_or_else(|| unsupported(node, "Pad requires nonnegative i32 extents"))
-        };
-        for (index, axis) in axes.iter().copied().enumerate() {
-            per_axis[axis] = (extent(pads[index])?, extent(pads[axes.len() + index])?);
-        }
-        for (axis, (&(lo, hi), (&input, &output))) in
-            per_axis.iter().zip(input.iter().zip(output)).enumerate()
-        {
-            let extra = (lo as usize) + (hi as usize);
-            let minimum = input.as_static().unwrap_or(0).saturating_add(extra);
-            if minimum > i32::MAX as usize
-                || output
-                    .as_static()
-                    .is_some_and(|size| size > i32::MAX as usize)
-            {
-                return Err(unsupported(
-                    node,
-                    format!("padded extent on axis {axis} exceeds i32"),
-                ));
-            }
-            if let Dim::Static(size) = output
-                && (size < minimum || (input.is_static() && size != minimum))
-            {
-                return Err(unsupported(
-                    node,
-                    "Pad output shape differs from the declaration",
-                ));
-            }
-        }
-        let wire = if input.contains(&Dim::Static(0)) || per_axis.iter().all(|&p| p == (0, 0)) {
-            None
-        } else {
-            let kept = output
-                .iter()
-                .filter(|&&dim| rank <= 4 || dim != Dim::Static(1))
-                .count();
-            if kept > 4 {
-                return Err(unsupported(node, "Pad output exceeds four non-unit axes"));
-            }
-            let (mut before, mut after) = ([0; 4], [0; 4]);
-            let mut slot = 4 - kept;
-            for (&dim, (lo, hi)) in output.iter().zip(per_axis) {
-                if rank <= 4 || dim != Dim::Static(1) {
-                    before[slot] = lo;
-                    after[slot] = hi;
-                    slot += 1;
-                } else if lo != 0 || hi != 0 {
-                    return Err(unsupported(node, "Pad cannot pad a dropped unit axis"));
-                }
-            }
-            Some((before, after))
-        };
-        Ok(Self { fill, wire })
-    }
-}
-
 fn emit_pad(
     graph: &Graph,
     builder: &mut Builder,
@@ -8483,12 +8277,91 @@ fn emit_pad(
     output: ValueId,
     opset: u64,
 ) -> Result<Value> {
-    let GraphPadPlan { fill, wire } = GraphPadPlan::parse(graph, node, opset)?;
-    match (input, wire) {
-        (Some(input), None) => Ok(input.clone()),
-        (Some(input), Some((before, after))) => {
+    use nxrt_ir::Attribute;
+    if graph.value(output).dtype() != DataType::Float32
+        || opset < 11
+        || !(2..=if opset >= 18 { 4 } else { 3 }).contains(&node.inputs().len())
+        || !node.attributes.iter().all(|(key, attr)| {
+            key == "mode" && matches!(attr, Attribute::String(mode) if mode == b"constant")
+        })
+    {
+        return Err(unsupported(node, "Pad requires constant FP32 padding"));
+    }
+    let pads = constant_i64(graph, node, 1)?;
+    let axes = if node.inputs().get(3).is_some_and(Option::is_some) {
+        let axes = constant_i64(graph, node, 3)?;
+        nxrt_ir::squeeze::normalize_axes(&axes, shape.len())
+            .map_err(|error| unsupported(node, error))?
+    } else {
+        (0..shape.len()).collect()
+    };
+    if pads.len() != axes.len() * 2 {
+        return Err(unsupported(
+            node,
+            "Pad needs one before/after extent per axis",
+        ));
+    }
+    let mut result = shape.to_vec();
+    let mut per_axis = vec![(0i32, 0i32); shape.len()];
+    for (slot, axis) in axes.iter().copied().enumerate() {
+        let extent = |pad| {
+            i32::try_from(pad)
+                .ok()
+                .filter(|&n| n >= 0)
+                .ok_or_else(|| unsupported(node, "Pad requires nonnegative i32 extents"))
+        };
+        let lo = extent(pads[slot])?;
+        let hi = extent(pads[axes.len() + slot])?;
+        per_axis[axis] = (lo, hi);
+        result[axis] += lo as usize + hi as usize;
+    }
+    if result != logical_shape(graph, output)? {
+        return Err(unsupported(
+            node,
+            "Pad output shape differs from the declaration",
+        ));
+    }
+    let fill = if let Some(Some(id)) = node.inputs().get(2) {
+        let Some(WeightRef::Inline(value)) = graph
+            .initializers()
+            .get(id)
+            .filter(|_| graph.is_constant_initializer(*id))
+        else {
+            return Err(unsupported(
+                node,
+                "Pad requires an immutable FP32 fill scalar",
+            ));
+        };
+        if value.dtype != DataType::Float32 || !value.dims.is_empty() {
+            return Err(unsupported(node, "Pad fill must be FP32 with scalar shape"));
+        }
+        let bits = value
+            .data
+            .as_ref()
+            .try_into()
+            .map_err(|_| unsupported(node, "invalid Pad fill storage"))?;
+        u32::from_le_bytes(bits)
+    } else {
+        0
+    };
+    match input {
+        Some(input) if result == shape => Ok(input.clone()),
+        Some(input) => {
+            let kept = retained_axes(&result);
+            if kept.len() > 4 {
+                return Err(unsupported(node, "Pad output exceeds four non-unit axes"));
+            }
+            let (mut before, mut after) = ([0; 4], [0; 4]);
+            for (axis, &(lo, hi)) in per_axis.iter().enumerate() {
+                if let Some(slot) = kept.iter().position(|&k| k == axis) {
+                    let wire = 4 - kept.len() + slot;
+                    before[wire] = lo;
+                    after[wire] = hi;
+                } else if lo != 0 || hi != 0 {
+                    return Err(unsupported(node, "Pad cannot pad a dropped unit axis"));
+                }
+            }
             let aligned = if shape.len() > 4 {
-                let result = logical_shape(graph, output)?;
                 let wire = aligned_wire(shape, &result)
                     .ok_or_else(|| unsupported(node, "Pad input alignment exceeds BHWC limits"))?;
                 if input.shape() == wire {
@@ -8507,7 +8380,7 @@ fn emit_pad(
                 builder.reshape(&padded, target)
             }
         }
-        (None, _) => {
+        None => {
             let target = tensor(graph, output)?;
             let scalar =
                 builder.constant(Tensor::new([1; 4], Scalar::F32)?, &fill.to_le_bytes())?;
@@ -14008,166 +13881,6 @@ fn scatter_can_read_an_index_view_with_an_observable_expand() {
         Some((scalar, expanded, false))
     );
     assert!(reads_scatter_index(&graph, graph.node(NodeId(1)), expanded));
-}
-
-#[cfg(test)]
-#[test]
-fn graph_pad_plan_proves_shape_derived_extents_and_axes() {
-    use nxrt_ir::{Attribute, Dim, static_shape};
-
-    let mut graph = Graph::new();
-    graph.set_opset_import("", 29);
-    let rows = Dim::Symbolic(graph.intern_symbol("rows"));
-    let x = graph.create_value(DataType::Float32, vec![rows, Dim::Static(2)]);
-    let witness = graph.create_value(DataType::Float32, static_shape([1]));
-    let y = graph.create_value(DataType::Float32, vec![rows, Dim::Static(3)]);
-    graph.set_inputs(vec![x, witness]);
-    graph.set_outputs(vec![y]);
-    let zero = graph.create_value(DataType::Int64, static_shape([1]));
-    graph.set_initializer(
-        zero,
-        WeightRef::Inline(
-            nxrt_ir::TensorData::from_raw(DataType::Int64, vec![1], 0_i64.to_le_bytes().to_vec())
-                .into(),
-        ),
-    );
-    let axes = graph.create_value(DataType::Int64, static_shape([1]));
-    graph.insert_node(Node::new(
-        NodeId(0),
-        "Shape",
-        vec![Some(witness)],
-        vec![axes],
-    ));
-    let pads = graph.create_value(DataType::Int64, static_shape([2]));
-    let mut concat = Node::new(
-        NodeId(0),
-        "Concat",
-        vec![Some(zero), Some(axes)],
-        vec![pads],
-    );
-    concat.attributes.insert("axis".into(), Attribute::Int(0));
-    let concat = graph.insert_node(concat);
-    let pad = graph.insert_node(Node::new(
-        NodeId(0),
-        "Pad",
-        vec![Some(x), Some(pads), None, Some(axes)],
-        vec![y],
-    ));
-    let plan = GraphPadPlan::parse(&graph, graph.node(pad), 29).unwrap();
-    assert_eq!(plan.wire, Some(([0; 4], [0, 0, 0, 1])));
-    assert!(admits_source(&graph));
-
-    let negative = graph.create_value(DataType::Int64, static_shape([1]));
-    graph.insert_node(Node::new(
-        NodeId(0),
-        "Sub",
-        vec![Some(zero), Some(axes)],
-        vec![negative],
-    ));
-    graph.replace_input(concat, 0, Some(negative));
-    graph.value_mut(y).set_dim(1, Dim::Static(2));
-    assert!(
-        !admits_source(&graph),
-        "folded negative Pad must use standalone"
-    );
-
-    graph.replace_input(concat, 0, Some(zero));
-    graph.value_mut(witness).set_dim(0, Dim::Static(2));
-    graph.value_mut(y).set_dim(1, Dim::Static(4));
-    assert!(!admits_source(&graph), "folded axis must be in range");
-}
-
-#[cfg(test)]
-fn rank_five_pad_with_sliced_shape() -> Graph {
-    use nxrt_ir::{Attribute, Dim, static_shape};
-
-    let mut graph = Graph::new();
-    graph.set_opset_import("", 29);
-    let n = Dim::Symbolic(graph.intern_symbol("n"));
-    let padded_n = Dim::Symbolic(graph.intern_symbol("padded_n"));
-    let shape = |width| {
-        vec![
-            Dim::Static(1),
-            width,
-            Dim::Static(1),
-            Dim::Static(2),
-            Dim::Static(1),
-        ]
-    };
-    let input = graph.create_value(DataType::Float32, shape(n));
-    let output = graph.create_value(DataType::Float32, shape(padded_n));
-    graph.set_inputs(vec![input]);
-    graph.set_outputs(vec![output]);
-    let axes = graph.create_value(DataType::Int64, static_shape([1]));
-    let mut shape = Node::new(NodeId(0), "Shape", vec![Some(input)], vec![axes]);
-    shape.attributes.insert("end".into(), Attribute::Int(1));
-    graph.insert_node(shape);
-    let pads = graph.create_value(DataType::Int64, static_shape([2]));
-    graph.set_initializer(
-        pads,
-        WeightRef::Inline(
-            nxrt_ir::TensorData::from_raw(
-                DataType::Int64,
-                vec![2],
-                [0_i64, 1].into_iter().flat_map(i64::to_le_bytes).collect(),
-            )
-            .into(),
-        ),
-    );
-    graph.insert_node(Node::new(
-        NodeId(0),
-        "Pad",
-        vec![Some(input), Some(pads), None, Some(axes)],
-        vec![output],
-    ));
-    graph
-}
-
-#[cfg(test)]
-#[test]
-fn graph_pad_plan_proves_sliced_shape_with_unselected_symbol() {
-    let graph = rank_five_pad_with_sliced_shape();
-    assert!(
-        admits_source(&graph),
-        "{}",
-        diagnose_source_rejection(&graph)
-    );
-}
-
-#[cfg(test)]
-#[test]
-#[ignore = "requires the primitive Drift Metal backend"]
-fn metal_v5_rank_five_pad_with_sliced_shape() -> anyhow::Result<()> {
-    use nxrt_ep_api::{DevicePtr, DevicePtrMut};
-    use nxrt_ir::DeviceId;
-
-    let path = std::env::var_os(crate::BACKEND_PATH)
-        .ok_or_else(|| anyhow::anyhow!("set {} to the Drift Metal backend", crate::BACKEND_PATH))?;
-    let backend = crate::Backend::load(std::path::Path::new(&path))?;
-    let kernel = prepare(
-        backend.primitive_api.clone(),
-        &rank_five_pad_with_sliced_shape(),
-    )?;
-    let input = [1_f32, 2., 3., 4., 5., 6.];
-    let mut output = [f32::NAN; 8];
-    kernel.execute(
-        &[TensorView::new(
-            DevicePtr(input.as_ptr().cast()),
-            DataType::Float32,
-            &[1, 3, 1, 2, 1],
-            &[6, 2, 2, 1, 1],
-            DeviceId::cpu(),
-        )],
-        &mut [TensorMut::new(
-            DevicePtrMut(output.as_mut_ptr().cast()),
-            DataType::Float32,
-            &[1, 4, 1, 2, 1],
-            &[8, 2, 2, 1, 1],
-            DeviceId::cpu(),
-        )],
-    )?;
-    assert_eq!(output, [1., 2., 3., 4., 5., 6., 0., 0.]);
-    Ok(())
 }
 
 #[cfg(test)]

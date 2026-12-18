@@ -33,17 +33,10 @@ export ONNX_GENAI_ORT_SESSION_OPTIONS='session.disable_cpu_ep_fallback=1'
 Use `HostPluginPlacement::Exclusive` in `NativePluginSpec::host` for the same strict
 placement policy in Rust.
 
-Whole-graph Drift can fuse `GroupedMatMul` with a supported `DequantizePacked`
-producer or an equivalent verified model-local call. The decoded bank must
-stay inside the fused region. The packed bank's byte length must be divisible
-by four and at most `i32::MAX - 3` for signed shader indexing. The route table
-must be nonempty whenever the partition has an output to compute. Projections
-with the `-1` skip contract, dense banks, or decoded banks with outside uses
-go through ordinary partitioning instead. Whole-graph constant `Pad` requires
-an immutable FP32 fill scalar (or no fill), known axes, and provably nonnegative
-extents. Cropping and unproved parameters use ordinary partitioning.
-Whole-graph `TopK` selects the last axis with a positive constant `K`; other
-axes or runtime `K` use the standalone operator.
+Drift's whole-graph compiler can fuse a retained, verified dequantization
+call into `GroupedMatMul` when that closed projection is the entire partition
+and its packed bank and routes fit the GPU layout. A larger source graph does
+not become a whole-graph candidate just because it contains this pair.
 
 ## Verify on Metal
 

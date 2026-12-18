@@ -49,8 +49,8 @@ use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 
 use nxrt_ir::{
-    Attribute, DataType, Dim, Graph, NodeId, TensorData, ValueId, WeightRef, as_static_shape,
-    broadcast_shapes, checked_numel, read_vec_le, static_shape,
+    Attribute, DataType, Graph, NodeId, TensorData, ValueId, WeightRef, as_static_shape,
+    broadcast_shapes, checked_numel, is_fully_static, read_vec_le, static_shape,
 };
 
 use nxrt_ir::graph_rewrite::Result;
@@ -226,13 +226,14 @@ fn unresolved_inputs(graph: &Graph, node: &nxrt_ir::Node) -> Option<Vec<ValueId>
     match node.op_type.as_str() {
         "Constant" => Some(Vec::new()),
         "Shape" => {
-            let [Some(input)] = node.inputs() else {
-                return None;
+            let input = node.inputs().first().copied().flatten()?;
+            let Some(shape) = graph.try_value(input)?.tensor_shape() else {
+                return Some(vec![input]);
             };
-            if static_shape_window(graph, node).is_some() {
-                Some(vec![])
+            if shape.len() <= MAX_FOLD_ELEMS && is_fully_static(shape) {
+                Some(Vec::new())
             } else {
-                Some(vec![*input])
+                Some(vec![input])
             }
         }
         "Add" | "Sub" | "Mul" | "Div" | "Min" | "Max" | "Equal" | "Greater" | "GreaterOrEqual"
@@ -553,45 +554,35 @@ fn eval_constant(node: &nxrt_ir::Node) -> Option<TensorData> {
     None
 }
 
-/// Only the dimensions selected by Shape's slice need to be concrete.
-fn static_shape_window<'g>(graph: &'g Graph, node: &nxrt_ir::Node) -> Option<&'g [Dim]> {
-    if !node.overload.is_empty() || node.has_runtime_artifact() {
-        return None;
-    }
-    let [Some(input)] = node.inputs() else {
-        return None;
-    };
-    let shape = graph.try_value(*input)?.tensor_shape()?;
-    let rank = i64::try_from(shape.len()).ok()?;
-    let opset = graph.effective_opset(node)?;
-    let (mut start, mut end) = (0, rank);
-    for (name, value) in &node.attributes {
-        let value = value.as_int()?;
-        match name.as_str() {
-            "start" if opset >= 15 => start = value,
-            "end" if opset >= 15 => end = value,
-            _ => return None,
-        }
-    }
-    let clamp = |index: i64| (if index < 0 { index + rank } else { index }).clamp(0, rank) as usize;
-    let start = clamp(start);
-    let dims = &shape[start..clamp(end).max(start)];
-    (dims.len() <= MAX_FOLD_ELEMS
-        && dims
-            .iter()
-            .all(|d| d.as_static().is_some_and(|n| i64::try_from(n).is_ok())))
-    .then_some(dims)
-}
-
+/// Fold `Shape(x)` when `x` has a fully-static shape into an `int64` vector,
+/// honoring the optional `start`/`end` slice attributes (Python-style
+/// slicing semantics: negative indices count from the end, out-of-range
+/// values clamp).
 fn fold_shape(graph: &Graph, node: &nxrt_ir::Node) -> Option<TensorData> {
-    let dims = static_shape_window(graph, node)?;
-    let mut data = Vec::with_capacity(dims.len() * 8);
-    for dim in dims {
-        data.extend_from_slice(&i64::try_from(dim.as_static()?).ok()?.to_le_bytes());
+    let input = node.inputs().first().copied().flatten()?;
+    let shape = graph.try_value(input)?.tensor_shape()?;
+    let dims = as_static_shape(shape)?;
+    if dims.len() > MAX_FOLD_ELEMS {
+        return None;
+    }
+    let rank = dims.len() as i64;
+    let clamp = |v: i64| -> usize { v.clamp(0, rank) as usize };
+    let start = node
+        .attr("start")
+        .and_then(Attribute::as_int)
+        .map_or(0, |v| clamp(if v < 0 { v + rank } else { v }));
+    let end = node
+        .attr("end")
+        .and_then(Attribute::as_int)
+        .map_or(dims.len(), |v| clamp(if v < 0 { v + rank } else { v }));
+    let sliced = if start < end { &dims[start..end] } else { &[] };
+    let mut data = Vec::with_capacity(sliced.len() * 8);
+    for &d in sliced {
+        data.extend_from_slice(&(d as i64).to_le_bytes());
     }
     Some(TensorData::from_raw(
         DataType::Int64,
-        vec![dims.len()],
+        vec![sliced.len()],
         data,
     ))
 }
@@ -1547,43 +1538,6 @@ mod tests {
         let v = graph.create_named_value(name, DataType::Int64, shape);
         graph.set_initializer(v, WeightRef::Inline(int64_tensor(dims, vals).into()));
         v
-    }
-
-    #[test]
-    fn folds_only_the_selected_shape_window() {
-        use nxrt_ir::Dim;
-
-        for (start, end, expected) in [
-            (None, Some(1), Some(&[7][..])),
-            (Some(-1), None, Some(&[11][..])),
-            (Some(2), Some(-2), Some(&[][..])),
-            (None, None, None),
-        ] {
-            let mut graph = Graph::new();
-            graph.set_opset_import("", 15);
-            let n = Dim::Symbolic(graph.intern_symbol("n"));
-            let x = graph.create_value(DataType::Float32, vec![Dim::Static(7), n, Dim::Static(11)]);
-            let out = graph.create_value(
-                DataType::Int64,
-                static_shape([expected.map_or(3, <[i64]>::len)]),
-            );
-            graph.set_inputs(vec![x]);
-            graph.set_outputs(vec![out]);
-            let mut node = Node::new(NodeId(0), "Shape", vec![Some(x)], vec![out]);
-            for (name, bound) in [("start", start), ("end", end)] {
-                if let Some(bound) = bound {
-                    node.attributes.insert(name.into(), Attribute::Int(bound));
-                }
-            }
-            graph.insert_node(node);
-            ConstantFolding
-                .run(&mut graph, &PassContext::new())
-                .unwrap();
-
-            let folded = inline_const(&graph, out).and_then(read_i64);
-            assert_eq!(folded.as_deref(), expected, "Shape [{start:?}:{end:?}]");
-            assert!(graph.validate().is_ok());
-        }
     }
 
     #[test]

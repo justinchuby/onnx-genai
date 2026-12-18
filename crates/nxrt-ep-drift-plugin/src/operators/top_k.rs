@@ -114,25 +114,6 @@ impl TopK {
         })
     }
 
-    pub(crate) fn graph_k(&self, k: Option<i64>, channels: Option<usize>) -> Result<usize> {
-        let requested = match self.k {
-            KSource::Attribute(k) => Some(k),
-            KSource::Input => k.and_then(|k| usize::try_from(k).ok()),
-        };
-        requested
-            .filter(|&k| {
-                self.axis + 1 == self.rank
-                    && (1..=i32::MAX as usize / 2).contains(&k)
-                    && channels.is_none_or(|channels| k <= channels)
-            })
-            .ok_or_else(|| {
-                EpError::KernelFailed(
-                    "whole-graph TopK requires the last axis and positive constant K within its channel and paired-index limits"
-                        .into(),
-                )
-            })
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn emit_graph(
         &self,
@@ -145,19 +126,25 @@ impl TopK {
         subgroup: bool,
     ) -> Result<(crate::drift::builder::Value, crate::drift::builder::Value)> {
         use crate::drift::builder::{Scalar, Tensor};
+        let invalid = || {
+            EpError::KernelFailed("whole-graph TopK requires a positive constant K, last axis, and matching output shapes".into())
+        };
+        let requested = match self.k {
+            KSource::Attribute(k) => Some(k),
+            KSource::Input => k.and_then(|k| usize::try_from(k).ok()),
+        }
+        .ok_or_else(invalid)?;
         let [b, h, w, channels] = input.shape();
-        let requested = self.graph_k(k, Some(channels as usize))?;
-        if shape.len() != self.rank {
-            return Err(EpError::KernelFailed(
-                "whole-graph TopK input rank differs from its parsed rank".into(),
-            ));
+        if self.axis + 1 != shape.len()
+            || !(1..=channels as usize).contains(&requested)
+            || requested > i32::MAX as usize / 2
+        {
+            return Err(invalid());
         }
         let mut result_shape = shape.to_vec();
         result_shape[self.axis] = requested;
         if result_shape != expected {
-            return Err(EpError::KernelFailed(
-                "whole-graph TopK output must match the input shape with the last extent replaced by K".into(),
-            ));
+            return Err(invalid());
         }
         let k = requested as i32;
         let values = Tensor::new([b, h, w, k], Scalar::F32)?;
