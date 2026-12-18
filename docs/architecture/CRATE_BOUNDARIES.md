@@ -23,6 +23,8 @@ refactors tracked in [#3684](https://github.com/justinchuby/nxrt/issues/3684).
 - EP contracts describe inputs, supported graph regions, resource ownership and
   completion. They do not own ONNX parsing or graph optimization algorithms.
   Compile requests retain the complete original graph for control-flow matching.
+  Allocation owners validate fixed-width view bounds through `nxrt-ep-api`,
+  independently of the concrete provider executing the kernel.
 - Peer providers share portable operator contracts and reference implementations
   through `nxrt-ep-ops`; device dispatch stays in the implementing provider.
   CPU and Drift plugin factories still supply the native graph compiler for
