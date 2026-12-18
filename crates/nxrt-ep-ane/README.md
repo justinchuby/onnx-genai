@@ -693,11 +693,14 @@ first prediction and any handoff are complete. They do not wait for
 decode to finish. Their latency clocks start at release. This simulates
 external arrivals and installs no scheduling barrier in the HTTP server.
 
-The optional per-model limits apply to warm medians over `runs`.
+`max_first_token_ms` and `max_decode_gap_ms` limit warm medians over `runs`.
 First-token time includes queueing, prefill and handoff. For decode, each
 request contributes its longest interval between consecutive predictions.
-These are engine times. SSE buffering and network overhead can change
-the gaps clients observe. These limits filter calibration candidates
+Set `large["max_observed_decode_gap_ms"] = 10` to reject even one measured
+interval above 10 ms in any tested arrival schedule. The peak limit can
+stand alone or accompany a tighter median limit. Both gap limits require
+positive `decode_steps`. These are engine times. SSE buffering and network
+overhead can change the gaps clients observe. These limits filter calibration candidates
 before ranking by round time and optional setup cost. The probe checks
 the limits again over `runs` validation rounds and emits no plan if
 validation fails. A median limit does not bound every individual request.
@@ -1180,6 +1183,37 @@ Both launches staged zero input bytes and used the alternate only for
 the 30 overlapping requests. The lower dispatch count did not produce
 a clear HTTP latency win. Maximum gaps in the final isolated group
 reached 11.03 and 17.19 ms despite passing the median constraint.
+
+#### Streaming checks and observed gaps
+
+Repeat the preceding search with only the 128-row width and replace
+the large model's median gap limit with `max_observed_decode_gap_ms`
+set to 10. Across three trials per schedule, whole Drift peaked at
+13.35 ms during peer decode and 13.30 ms for simultaneous arrivals.
+The immediate guard reached 13.45 ms for simultaneous arrivals.
+Two placements changed prediction 34. The 1500 µs guard scored
+617.57 weighted ms versus 692.86 ms for static mixed placement.
+Reopening the guard gave peaks of 6.93, 6.99 and 6.80 ms in isolated,
+during-decode and simultaneous trials. Its exported plan was identical
+to the previous width search result.
+
+Streaming token verification now borrows the declared aggregate or row
+and compares the entire Int64 prefix to the committed IDs in place.
+Appends borrow both inputs but still allocate the combined snapshot.
+Replaying the same 50 pairs at 128 rows matched all 100 whole-Drift
+texts, with 2232 ANE calls and zero staged input bytes. Simultaneous
+small-first pairs took 562.15 ms versus 559.15 ms before the change.
+This removes copies without a measured throughput win.
+
+For a separate replay with `timings_per_token=true`, increase each
+group to 18 pairs. Record the monotonic arrival of each text event
+and the preceding timing event's cumulative `predicted_ms`. All 180
+texts matched the previous build. Across the 90 large responses the
+median request maximum changed from 6.86 to 6.87 ms. The largest
+wall interval rose from 11.67 to 15.90 ms between events 64 and 65,
+while the generation clock advanced 5.62 ms in that latter interval.
+The source of the remaining delay is unresolved. Keep the HTTP replay
+as a separate check on any calibrated plan.
 
 #### Guard startup cost
 

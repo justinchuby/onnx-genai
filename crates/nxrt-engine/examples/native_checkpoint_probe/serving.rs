@@ -165,8 +165,9 @@ impl Config {
                 );
             }
             ensure!(
-                m.max_decode_gap_ms.is_none() || m.decode_steps > 0,
-                "model {i} needs positive decode_steps to measure max_decode_gap_ms"
+                (m.max_decode_gap_ms.is_none() && m.max_observed_decode_gap_ms.is_none())
+                    || m.decode_steps > 0,
+                "model {i} needs positive decode_steps to measure decode gap limits"
             );
         }
         let mut plans = vec![Placement::default()];
@@ -376,6 +377,7 @@ struct Model {
     expected_requests: NonZeroU64,
     max_first_token_ms: Option<NonZeroU64>,
     max_decode_gap_ms: Option<NonZeroU64>,
+    max_observed_decode_gap_ms: Option<NonZeroU64>,
     setup_us_per_region: Option<u64>,
     #[serde(default)]
     ane_blockwise: bool,
@@ -902,17 +904,23 @@ impl LatencySamples {
     fn meets(&mut self, model: &Model, index: usize, schedule: Schedule, phase: &str) -> bool {
         let first = median(&mut self.first);
         let gap = median(&mut self.gaps);
+        // median sorts the trials. Check the slowest one independently.
+        let peak = self.gaps[self.gaps.len() - 1];
         let pass = model
             .max_first_token_ms
             .is_none_or(|limit| first <= limit.get() as f64)
             && model
                 .max_decode_gap_ms
-                .is_none_or(|limit| gap <= limit.get() as f64);
+                .is_none_or(|limit| gap <= limit.get() as f64)
+            && model
+                .max_observed_decode_gap_ms
+                .is_none_or(|limit| peak <= limit.get() as f64);
         println!(
             "{}",
             json!({
                 "latency_check":phase,"model":index,"schedule":schedule,
                 "median_first_token_ms":first,"median_worst_gap_ms":gap,
+                "observed_decode_gap_ms":peak,"max_observed_decode_gap_ms":model.max_observed_decode_gap_ms,
                 "max_first_token_ms":model.max_first_token_ms,"max_decode_gap_ms":model.max_decode_gap_ms,
                 "eligible":pass
             })
@@ -1054,10 +1062,11 @@ fn validate_latency(
     schedule: Schedule,
     reference: &mut Vec<Vec<u32>>,
 ) -> anyhow::Result<()> {
-    let constrained = config
-        .models
-        .iter()
-        .any(|m| m.max_first_token_ms.is_some() || m.max_decode_gap_ms.is_some());
+    let constrained = config.models.iter().any(|m| {
+        m.max_first_token_ms.is_some()
+            || m.max_decode_gap_ms.is_some()
+            || m.max_observed_decode_gap_ms.is_some()
+    });
     let mut samples = vec![LatencySamples::default(); workers.len()];
     let rounds = if constrained { config.runs.get() } else { 1 };
     for round in 0..rounds {
@@ -1463,6 +1472,7 @@ mod tests {
             expected_requests: NonZeroU64::new(expected_requests).unwrap(),
             max_first_token_ms: None,
             max_decode_gap_ms: None,
+            max_observed_decode_gap_ms: None,
             setup_us_per_region: None,
             ane_blockwise: false,
             ane_direct_input: false,
@@ -1889,6 +1899,9 @@ mod tests {
         config.models[0].max_decode_gap_ms = NonZeroU64::new(10);
         assert!(config.placements().is_err());
         config.models[0].max_decode_gap_ms = None;
+        config.models[0].max_observed_decode_gap_ms = NonZeroU64::new(10);
+        assert!(config.placements().is_err());
+        config.models[0].max_observed_decode_gap_ms = None;
         assert_eq!(config.placements().unwrap().len(), 6);
         for bad in [vec![], vec![0, 0], vec![3]] {
             config.drift_search = search(bad, 2, 4);
@@ -2005,6 +2018,10 @@ mod tests {
         let meets = |samples: &mut LatencySamples, m: &Model| {
             samples.meets(m, 0, Schedule::Concurrent, "test")
         };
+        assert!(meets(&mut samples, &model));
+        model.max_observed_decode_gap_ms = NonZeroU64::new(19);
+        assert!(!meets(&mut samples, &model));
+        model.max_observed_decode_gap_ms = NonZeroU64::new(20);
         assert!(meets(&mut samples, &model));
         model.max_first_token_ms = NonZeroU64::new(16);
         assert!(!meets(&mut samples, &model));
