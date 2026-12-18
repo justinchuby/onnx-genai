@@ -32,7 +32,9 @@ CUDA quantizes each activation row once into GPU-private code, scale and
 (for `q8_k`) 16-code-sum planes in the kernel's declared workspace
 (`SessionPersistent` up to 64 rows, `StepScoped` above), computes each weight
 block's integer dot with `dp4a`, and folds block results in K order from +0
-without FMA contraction, so outputs equal the CPU EP's bit for bit. Eager
+without FMA contraction, so outputs equal the CPU EP's bit for bit (except
+that a NaN produced by overflow in a block's scale product may differ in its
+payload bits, which neither backend canonicalizes). Eager
 runs report non-finite activations, unrepresentable `q8_0` activation
 scales and non-finite `q8_0` weight scales synchronously; captured and
 sync-deferred runs latch `Q8_CAPTURE_ERROR_ARITHMETIC` for the request-level

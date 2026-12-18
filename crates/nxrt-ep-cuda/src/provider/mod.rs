@@ -1393,12 +1393,22 @@ impl CudaExecutionProvider {
         ordinal: u32,
         offload_policy: Option<DeviceOffloadPolicy>,
     ) -> Result<Self> {
-        Self::new_with_offload_policy_and_contract(
+        let provider = Self::new_with_offload_policy_and_contract(
             ordinal,
             offload_policy.unwrap_or_else(DeviceOffloadPolicy::from_env),
             ConvTransposeContract::OrtPlugin,
             false,
-        )
+        )?;
+        provider.require_synchronous_eager_validation();
+        Ok(provider)
+    }
+
+    /// ORT plugin `Compute` returns after each kernel without a request-level
+    /// read of the device validation latch, so eager kernels must report
+    /// index, position and arithmetic violations synchronously rather than
+    /// deferring them to a check that never runs.
+    fn require_synchronous_eager_validation(&self) {
+        self.runtime.set_defer_eager_sync(false);
     }
 
     /// Construct a stateless Native plugin with only authority-managed VMM.
@@ -1439,6 +1449,7 @@ impl CudaExecutionProvider {
                 "CUDA device {ordinal} cannot expose governed plugin allocation without authority-managed VMM; use a device and driver that support CUDA VMM"
             )));
         }
+        provider.require_synchronous_eager_validation();
         Ok(provider)
     }
 

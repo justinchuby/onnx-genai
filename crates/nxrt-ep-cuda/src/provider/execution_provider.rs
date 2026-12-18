@@ -619,6 +619,12 @@ impl ExecutionProvider for CudaExecutionProvider {
         if op.op_type == nxrt_ir::quantized_grouped::PACKED_OP
             && op.domain() == nxrt_ir::RUNTIME_DOMAIN
         {
+            // Claim and kernel creation share one arithmetic gate, so an
+            // integer grouped projection is declined at placement instead of
+            // failing after assignment.
+            if let Err(error) = crate::kernels::validate_packed_arithmetic(op) {
+                return KernelMatch::unsupported(error.to_string());
+            }
             if nxrt_ir::quantized_grouped::skips_negative_one(op) {
                 return KernelMatch::unsupported(
                     "CUDA PackedGroupedMatMul does not implement negative-one skipped routes; use the opset-29 model-local lowering",
@@ -2139,6 +2145,10 @@ impl ExecutionProvider for CudaExecutionProvider {
         // boundary, not a trailing per-op eager sync that may be deferred.
         self.runtime.drain_for_unmap()?;
         self.runtime.sync_copy_stream()
+    }
+
+    fn describe_device_validation_flags(&self, flags: u32) -> Option<String> {
+        crate::kernels::describe_capture_error(flags)
     }
 }
 

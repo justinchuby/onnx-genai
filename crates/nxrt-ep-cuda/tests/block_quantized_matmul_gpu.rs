@@ -425,6 +425,38 @@ fn block_quantized_gemm_prefill_matches_cpu_for_partial_and_grid_stride_tiles() 
     ignore = "requires CUDA device; enable the gpu-tests feature on a CUDA runner"
 )]
 #[test]
+fn integer_arithmetic_grouped_projection_is_declined_at_claim() {
+    let ep = require_cuda();
+    let mut node = Node::new(NodeId(0), "PackedGroupedMatMul", vec![], vec![]);
+    node.set_domain(DOMAIN);
+    for (name, value) in [
+        ("format", Attribute::String(b"gguf:q4_k".to_vec())),
+        ("shape", Attribute::Ints(vec![4, 32, 256])),
+        ("activation_arithmetic", Attribute::String(b"q8_k".to_vec())),
+        ("block_layout_version", Attribute::Int(3)),
+    ] {
+        node.attributes.insert(name.into(), value);
+    }
+    let claim = ep.supports_op(
+        &node,
+        1,
+        &[],
+        &[DataType::Float32, DataType::Uint8, DataType::Int32],
+        &[],
+    );
+    assert!(!claim.is_supported());
+    let reason = claim.reason().unwrap_or_default();
+    assert!(
+        reason.contains("PackedGroupedMatMul") && reason.contains("activation_arithmetic"),
+        "{reason}"
+    );
+}
+
+#[cfg_attr(
+    not(feature = "gpu-tests"),
+    ignore = "requires CUDA device; enable the gpu-tests feature on a CUDA runner"
+)]
+#[test]
 fn block_quantized_integer_arithmetic_matches_cpu_bit_for_bit() {
     let ep = require_cuda();
     let run_gpu_with_workspace = |graph: &Graph,

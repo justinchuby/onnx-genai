@@ -64,6 +64,16 @@ impl Q8Format {
         }
     }
 
+    /// Byte alignment the kernels' weight loads need at the packed origin:
+    /// Q4_K/Q5_K blocks are read with 16-byte vector loads, every other
+    /// format with 2-byte loads (its block size is even).
+    pub(super) fn weight_alignment(self) -> usize {
+        match self {
+            Self::Q4K | Self::Q5K => 16,
+            Self::Q6K | Self::Q8_0 | Self::Q4_0 | Self::Q5_0 => 2,
+        }
+    }
+
     /// Activation values per quantized block.
     fn block_values(self) -> usize {
         match self.arithmetic() {

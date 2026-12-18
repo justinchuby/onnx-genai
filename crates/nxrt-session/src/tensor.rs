@@ -1280,8 +1280,13 @@ impl DeviceIoBinding {
             .allocator
             .consume_device_validation_error(self.validation_registration(), token)?;
         if flags != 0 {
+            let detail = self
+                .allocator
+                .describe_device_validation_flags(flags)
+                .map(|detail| format!(": {detail}"))
+                .unwrap_or_default();
             return Err(nxrt_ep_api::EpError::KernelFailed(format!(
-                "{}: device validation failed (flags=0x{flags:x})",
+                "{}: device validation failed (flags=0x{flags:x}){detail}",
                 self.allocator.name()
             ))
             .into());

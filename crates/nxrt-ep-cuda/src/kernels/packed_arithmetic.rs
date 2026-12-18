@@ -1,7 +1,7 @@
 //! Host-only packed arithmetic admission shared by claim and direct factories.
 use nxrt_ep_api::{EpError, Result};
 use nxrt_ir::{Node, packed_arithmetic::ActivationArithmetic};
-pub(super) fn validate(node: &Node) -> Result<()> {
+pub(crate) fn validate(node: &Node) -> Result<()> {
     let arithmetic = ActivationArithmetic::from_node(node).map_err(EpError::KernelFailed)?;
     if arithmetic == ActivationArithmetic::Float32 {
         return Ok(());
