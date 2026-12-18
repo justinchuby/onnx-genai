@@ -217,6 +217,11 @@ mod error {
             expected: String,
         },
 
+        #[error(
+            "standard ONNX opset conversion failed: {diagnostics}; correct the listed nodes or set opset_conversion=none to retain their source revisions"
+        )]
+        OpsetConversion { diagnostics: String },
+
         #[error("no model source: set a path or bytes on the builder")]
         NoModelSource,
 
@@ -764,6 +769,25 @@ pub enum OptimizationLevel {
     All,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum OpsetConversionPolicy {
+    #[default]
+    Auto,
+    Strict,
+    None,
+}
+
+impl OpsetConversionPolicy {
+    fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "strict" => Some(Self::Strict),
+            "none" | "off" | "0" => Some(Self::None),
+            _ => None,
+        }
+    }
+}
+
 impl OptimizationLevel {
     /// Parse the `"optimization"` option value. Accepts `"none"`, `"basic"`,
     /// and `"all"` (case-insensitive).
@@ -1210,6 +1234,7 @@ impl SessionBuilder {
     /// | Key                     | Values                       | Default  | Effect |
     /// |-------------------------|------------------------------|----------|--------|
     /// | `"optimization"`        | `"none"`, `"basic"`, `"all"` | `"all"`  | Graph optimization level (see [`OptimizationLevel`]). |
+    /// | `"opset_conversion"`    | `"auto"`, `"strict"`, `"none"` | `"auto"` | Upgrade standard ONNX to opset 29 when proven compatible. |
     /// | `"ep.context_enable"`   | `"0"`/`"1"`/`"false"`/`"true"` | `"0"`  | Dump a `*_ctx.onnx` EPContext model after compile (§21.4 / §55.4). |
     /// | `"ep.context_file_path"`| any path                     | `<orig>_ctx.onnx` | Output path for the generated context model. |
     /// | `"ep.context_embed_mode"`| `"0"` (external) / `"1"` (embed) | `"1"` | How the compiled blob is stored in each EPContext node. |
@@ -1221,6 +1246,9 @@ impl SessionBuilder {
     /// as a strict no-op escape hatch. When any pass runs, the session re-runs
     /// shape inference on the rewritten graph before compiling so
     /// fused/introduced nodes get inferred shapes.
+    /// `"opset_conversion" = "strict"` requires a complete conversion; `"none"`
+    /// retains the source versions. `"auto"` retains them with a diagnostic when
+    /// conversion is unproven, and does not upgrade EPContext export models.
     pub fn option(mut self, key: &str, value: &str) -> Self {
         self.options.insert(key.to_string(), value.to_string());
         self
@@ -1243,9 +1271,14 @@ impl SessionBuilder {
     ///   (`0` external file / `1` embed; any other value is rejected).
     fn parse_options(
         options: &HashMap<String, String>,
-    ) -> Result<(OptimizationLevel, EpContextDumpConfig)> {
+    ) -> Result<(
+        OptimizationLevel,
+        EpContextDumpConfig,
+        OpsetConversionPolicy,
+    )> {
         let mut level = OptimizationLevel::All;
         let mut ctx = EpContextDumpConfig::default();
+        let mut conversion = OpsetConversionPolicy::Auto;
         for (key, value) in options {
             match key.as_str() {
                 "optimization" => {
@@ -1254,6 +1287,15 @@ impl SessionBuilder {
                             key: key.clone(),
                             value: value.clone(),
                             expected: "none, basic, all".to_string(),
+                        }
+                    })?;
+                }
+                "opset_conversion" => {
+                    conversion = OpsetConversionPolicy::parse(value).ok_or_else(|| {
+                        SessionError::InvalidOption {
+                            key: key.clone(),
+                            value: value.clone(),
+                            expected: "auto, strict, none".to_string(),
                         }
                     })?;
                 }
@@ -1276,7 +1318,7 @@ impl SessionBuilder {
                 _ => return Err(SessionError::UnknownOption { key: key.clone() }),
             }
         }
-        Ok((level, ctx))
+        Ok((level, ctx, conversion))
     }
 
     /// Build the session: load → detect device → optimize → compile → allocate.
@@ -1466,7 +1508,7 @@ impl SessionBuilder {
         InferenceSession,
         Vec<nxrt_ir::parameter_overlay::ParameterInputLayout>,
     )> {
-        let (level, ep_context_config) = Self::parse_options(&self.options)?;
+        let (level, ep_context_config, opset_conversion) = Self::parse_options(&self.options)?;
 
         let target_is_gpu = match &self.execution_policy {
             ExecutionPolicy::Auto(device) => device_preference_is_gpu(device),
@@ -1525,7 +1567,14 @@ impl SessionBuilder {
         // Optimize stage (defaults to OptimizationLevel::All; "none" is a no-op).
         // When EPContext export is enabled, keep the graph at one serializable
         // opset per domain so export_ep_context never sees mixed Node.version values.
-        optimize_graph(&mut graph, &weights, level, !ep_context_config.enable)?;
+        optimize_graph(
+            &mut graph,
+            &weights,
+            level,
+            !ep_context_config.enable,
+            opset_conversion,
+            Some(&providers),
+        )?;
 
         let mut providers = providers;
         let shared_weight_guard: Option<std::sync::Arc<SharedWeightSessionGuard>> =
@@ -1828,12 +1877,51 @@ fn select_execution_provider(
             device_type: DeviceType::Cuda,
             index,
         } => cuda_execution_provider(*index),
+        #[cfg(target_os = "linux")]
+        DevicePreference::Explicit {
+            device_type: DeviceType::Rocm,
+            index,
+        } => amdgpu_plugin_provider(*index),
         DevicePreference::Explicit { device_type, index } => {
             Err(SessionError::ExecutionProviderUnavailable(format!(
                 "{device_type:?}:{index} is not implemented by nxrt-session"
             )))
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+fn amdgpu_plugin_provider(
+    index: u32,
+) -> Result<std::sync::Arc<dyn nxrt_ep_api::ExecutionProvider>> {
+    use nxrt_ep_api::abi::amdgpu_plugin::{
+        AMDGPU_ORDINAL_OPTION, AMDGPU_PROVIDER_NAME, discover_amdgpu_plugin_library,
+    };
+    use nxrt_ep_api::abi::{
+        PluginDeviceEnumeration, PluginDeviceFactory, PluginDeviceGeometry, PluginSessionOptions,
+        StrictDevicePluginSpec,
+    };
+
+    let library = discover_amdgpu_plugin_library()?;
+    let options = PluginSessionOptions::new([(
+        format!("nxrt.pre_factory.{AMDGPU_ORDINAL_OPTION}"),
+        index.to_string(),
+    )])?;
+    // SAFETY: Explicit ROCm selection loads the trusted first-party image from
+    // the installation, whose HIP transfers and kernels complete synchronously.
+    let spec = unsafe {
+        StrictDevicePluginSpec::new(
+            library,
+            None,
+            AMDGPU_PROVIDER_NAME,
+            DeviceType::Rocm,
+            options,
+            PluginDeviceFactory::Standard(PluginDeviceEnumeration::Plugin),
+            PluginDeviceGeometry::Static,
+        )
+    }?;
+    let provider = PluginExecutionProvider::new(spec, session_build::auto_detect_cpu_ep()?)?;
+    Ok(std::sync::Arc::new(provider))
 }
 
 /// Dynamically discover and wrap `nxrt-ep-cuda-plugin` as an
@@ -1973,7 +2061,76 @@ fn optimize_graph(
     weights: &std::sync::Arc<nxrt_loader::WeightStore>,
     level: OptimizationLevel,
     allow_opset_bump: bool,
+    conversion: OpsetConversionPolicy,
+    providers: Option<&ExecutionProviderOrder>,
 ) -> Result<()> {
+    if conversion == OpsetConversionPolicy::Strict && level != OptimizationLevel::All {
+        return Err(SessionError::OpsetConversion {
+            diagnostics: "strict conversion requires optimization=all; enable full optimization or select opset_conversion=none".into(),
+        });
+    }
+    if level == OptimizationLevel::All
+        && (conversion == OpsetConversionPolicy::Strict
+            || (conversion == OpsetConversionPolicy::Auto && allow_opset_bump))
+        && has_standard_nodes(graph)
+    {
+        match onnx_std::VersionConverter::new()
+            .convert_graph_candidate(graph, onnx_std::TARGET_OPSET)
+        {
+            Ok((candidate, report)) if report.is_success() => {
+                let decline = candidate.as_ref().and_then(|candidate| {
+                    providers.and_then(|providers| {
+                        changed_provider_decline(
+                            candidate,
+                            Some(graph),
+                            weights,
+                            &report,
+                            providers,
+                        )
+                    })
+                });
+                if let Some(decline) = decline {
+                    if conversion == OpsetConversionPolicy::Strict {
+                        return Err(SessionError::OpsetConversion {
+                            diagnostics: decline,
+                        });
+                    }
+                    tracing::warn!(diagnostics = %decline, "retaining source ONNX opset because a changed node is unsupported by the selected providers");
+                } else {
+                    if let Some(candidate) = candidate {
+                        *graph = candidate;
+                    }
+                    if report.messages.is_empty() {
+                        tracing::debug!(
+                            source = report.source_opset,
+                            target = report.target_opset,
+                            converted = report.ops_converted,
+                            decomposed = report.ops_decomposed,
+                            "standard ONNX opset conversion"
+                        );
+                    } else {
+                        tracing::warn!(source = report.source_opset, target = report.target_opset, diagnostics = %report.diagnostics(), "standard ONNX opset conversion succeeded with diagnostics");
+                    }
+                }
+            }
+            Ok((_, report)) if conversion == OpsetConversionPolicy::Strict => {
+                return Err(SessionError::OpsetConversion {
+                    diagnostics: report.diagnostics(),
+                });
+            }
+            Ok((_, report)) => {
+                tracing::warn!(source = report.source_opset, target = report.target_opset, diagnostics = %report.diagnostics(), "retaining source ONNX opset; set opset_conversion=none to suppress this diagnostic");
+            }
+            Err(error) if conversion == OpsetConversionPolicy::Strict => {
+                return Err(SessionError::OpsetConversion {
+                    diagnostics: error.to_string(),
+                });
+            }
+            Err(error) => {
+                tracing::warn!(%error, "retaining source ONNX opset; set opset_conversion=none to suppress this diagnostic");
+            }
+        }
+    }
     let passes = level.passes_for(allow_opset_bump);
     if passes.is_empty() {
         return Ok(());
@@ -2063,6 +2220,148 @@ fn optimize_graph(
     }
 
     Ok(())
+}
+
+fn has_standard_nodes(graph: &nxrt_ir::Graph) -> bool {
+    graph.nodes().values().any(|node| node.is_default_domain())
+        || graph.nodes().values().any(|node| {
+            node.attributes
+                .iter()
+                .any(|(name, attribute)| match attribute {
+                    nxrt_ir::Attribute::Graph(body) => {
+                        graph
+                            .subgraph(node.id(), &nxrt_ir::GraphAttribute::single(name))
+                            .is_none()
+                            && has_standard_nodes(body)
+                    }
+                    nxrt_ir::Attribute::Graphs(bodies) => {
+                        bodies.iter().enumerate().any(|(index, body)| {
+                            graph
+                                .subgraph(node.id(), &nxrt_ir::GraphAttribute::element(name, index))
+                                .is_none()
+                                && has_standard_nodes(body)
+                        })
+                    }
+                    _ => false,
+                })
+        })
+        || graph.subgraphs().values().any(has_standard_nodes)
+        || graph
+            .model_functions
+            .values()
+            .any(|function| has_standard_nodes(&function.body))
+}
+
+fn changed_provider_decline(
+    graph: &nxrt_ir::Graph,
+    original: Option<&nxrt_ir::Graph>,
+    weights: &std::sync::Arc<nxrt_loader::WeightStore>,
+    report: &onnx_std::ConvertReport,
+    providers: &ExecutionProviderOrder,
+) -> Option<String> {
+    let initializers =
+        nxrt_executor::WeightStoreInitializerResolver(std::sync::Arc::clone(weights));
+    let mut plugin_claims = HashMap::new();
+    let mut admits = |index: usize,
+                      provider: &dyn nxrt_ep_api::ExecutionProvider,
+                      scope: &nxrt_ir::Graph,
+                      node: &nxrt_ir::Node,
+                      opset|
+     -> std::result::Result<(), String> {
+        let leaf = nxrt_executor::node_capability_at_opset(scope, node, opset, provider);
+        if leaf.is_supported() {
+            return Ok(());
+        }
+        if let Some(plugin) = provider
+            .as_any()
+            .and_then(|provider| provider.downcast_ref::<PluginExecutionProvider>())
+        {
+            // Leaf support sees only compiled plugin nodes. Preflight needs
+            // the plugin's source-graph claim, once per provider and scope.
+            let claimed = plugin_claims
+                .entry((index, std::ptr::from_ref(scope)))
+                .or_insert_with(|| {
+                    plugin
+                        .uncompiled_claims(scope, &initializers)
+                        .map_err(|error| error.to_string())
+                });
+            match claimed {
+                Ok(nodes) if nodes.contains(&node.id()) => return Ok(()),
+                Err(error) => return Err(format!("could not query plugin graph claims: {error}")),
+                Ok(_) => {}
+            }
+        }
+        Err(leaf.reason().unwrap_or("no actionable claim reason").into())
+    };
+    for changed in &report.changed_nodes {
+        let Some((scope, node)) = changed
+            .resolve_scope(graph)
+            .and_then(|scope| scope.try_node(changed.node_id).map(|node| (scope, node)))
+        else {
+            return Some(format!(
+                "{}/node #{} ({}) could not be located for provider validation; retain the source opset",
+                changed.scope, changed.node_id.0, changed.op_type
+            ));
+        };
+        if !node.is_default_domain()
+            || (providers.additional.is_empty() && executor::executor_owns_node(node))
+        {
+            continue;
+        }
+        let opset = scope
+            .effective_opset(node)
+            .unwrap_or(u64::from(onnx_std::TARGET_OPSET));
+        let mut reasons = Vec::new();
+        let mut supported = false;
+        for (index, provider) in std::iter::once(&providers.primary)
+            .chain(&providers.additional)
+            .enumerate()
+        {
+            if let Err(reason) = admits(index, provider.as_ref(), scope, node, opset) {
+                reasons.push(format!("{}: {reason}", provider.name()));
+            } else {
+                supported = true;
+                if !reasons.is_empty()
+                    && let (Some(original), Some(source)) = (original, changed.source_version)
+                    && let Some(old_scope) = changed.resolve_scope(original)
+                    && let Some(old_node) = old_scope.try_node(changed.node_id)
+                    && admits(
+                        0,
+                        providers.primary.as_ref(),
+                        old_scope,
+                        old_node,
+                        u64::from(source),
+                    )
+                    .is_ok()
+                {
+                    tracing::warn!(
+                        scope = %changed.scope,
+                        node = %if node.name.is_empty() { node.op_type.clone() } else { node.name.clone() },
+                        source,
+                        target = opset,
+                        primary = %providers.primary.name(),
+                        selected = %provider.name(),
+                        "standard ONNX conversion moved node support from the primary to an additional provider"
+                    );
+                }
+                break;
+            }
+        }
+        if !supported {
+            return Some(format!(
+                "{}/{} ({} opset {opset}) is unsupported after conversion: {}; retain the source opset or select a provider that implements the changed operator at the target opset",
+                changed.scope,
+                if node.name.is_empty() {
+                    format!("#{} ({})", node.id().0, node.op_type)
+                } else {
+                    node.name.clone()
+                },
+                node.op_type,
+                reasons.join("; ")
+            ));
+        }
+    }
+    None
 }
 
 /// Coarse traffic phase selected by a BlockQuantizedMoE observer.
@@ -2357,7 +2656,15 @@ impl InferenceSession {
     /// constructed graphs and tests.
     pub fn from_graph(mut graph: nxrt_ir::Graph) -> Result<Self> {
         let weights = std::sync::Arc::new(nxrt_loader::WeightStore::new());
-        optimize_graph(&mut graph, &weights, OptimizationLevel::All, true)?;
+        let providers = ExecutionProviderOrder::new(session_build::auto_detect_cpu_ep()?);
+        optimize_graph(
+            &mut graph,
+            &weights,
+            OptimizationLevel::All,
+            true,
+            OpsetConversionPolicy::Auto,
+            Some(&providers),
+        )?;
         // No on-disk model: `embed_mode=0` external EPContext blobs resolve
         // relative to the current directory (consistent with the loader's
         // in-memory `base_dir` default).
@@ -2371,7 +2678,7 @@ impl InferenceSession {
                 load_limits: nxrt_loader::OnnxLoadLimits::default(),
                 runtime_policy: SessionRuntimePolicy::default(),
                 sibling_storage: None,
-                providers: ExecutionProviderOrder::new(session_build::auto_detect_cpu_ep()?),
+                providers,
                 fallback_provider: None,
                 execution_resources: None,
                 shared_weights: None,
@@ -2418,7 +2725,14 @@ impl InferenceSession {
         providers: ExecutionProviderOrder,
         fallback: Option<Provider>,
     ) -> Result<Self> {
-        optimize_graph(&mut graph, &weights, OptimizationLevel::All, true)?;
+        optimize_graph(
+            &mut graph,
+            &weights,
+            OptimizationLevel::All,
+            true,
+            OpsetConversionPolicy::Auto,
+            Some(&providers),
+        )?;
         Self::from_parts(
             graph,
             weights,
@@ -4147,11 +4461,11 @@ mod option_tests {
     }
 
     fn level_of(pairs: &[(&str, &str)]) -> Result<OptimizationLevel> {
-        SessionBuilder::parse_options(&opts(pairs)).map(|(level, _)| level)
+        SessionBuilder::parse_options(&opts(pairs)).map(|(level, _, _)| level)
     }
 
     fn ctx_of(pairs: &[(&str, &str)]) -> Result<EpContextDumpConfig> {
-        SessionBuilder::parse_options(&opts(pairs)).map(|(_, ctx)| ctx)
+        SessionBuilder::parse_options(&opts(pairs)).map(|(_, ctx, _)| ctx)
     }
 
     #[test]
@@ -4190,7 +4504,15 @@ mod option_tests {
         ));
 
         let weights = std::sync::Arc::new(nxrt_loader::WeightStore::new());
-        optimize_graph(&mut graph, &weights, OptimizationLevel::Basic, true).unwrap();
+        optimize_graph(
+            &mut graph,
+            &weights,
+            OptimizationLevel::Basic,
+            true,
+            OpsetConversionPolicy::Auto,
+            None,
+        )
+        .unwrap();
 
         let WeightRef::Inline(output_data) = &graph.initializers()[&output] else {
             panic!("expected an inline output for Shape(Slice(...))");
@@ -4293,6 +4615,100 @@ mod option_tests {
                 "value {v:?}"
             );
         }
+    }
+
+    #[test]
+    fn opset_conversion_policies_are_explicit_and_auto_is_proven_only() {
+        use nxrt_ir::{DataType, Graph, Node, NodeId, static_shape};
+        fn model(op: &str) -> Graph {
+            let mut graph = Graph::new();
+            graph.set_opset_import("", 11);
+            let x = graph.create_named_value("x", DataType::Float32, static_shape([2]));
+            let y = graph.create_named_value("y", DataType::Float32, static_shape([2]));
+            graph.add_input(x);
+            graph.add_output(y);
+            graph.insert_node(Node::new(NodeId(0), op, vec![Some(x)], vec![y]));
+            graph
+        }
+        let weights = std::sync::Arc::new(nxrt_loader::WeightStore::new());
+        let mut graph = model("Relu");
+        optimize_graph(
+            &mut graph,
+            &weights,
+            OptimizationLevel::All,
+            true,
+            OpsetConversionPolicy::Auto,
+            None,
+        )
+        .unwrap();
+        assert_eq!(graph.opset_import(""), Some(29));
+        let mut graph = model("Relu");
+        optimize_graph(
+            &mut graph,
+            &weights,
+            OptimizationLevel::All,
+            true,
+            OpsetConversionPolicy::None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(graph.opset_import(""), Some(11));
+        let mut graph = model("Relu");
+        optimize_graph(
+            &mut graph,
+            &weights,
+            OptimizationLevel::All,
+            false,
+            OpsetConversionPolicy::Auto,
+            None,
+        )
+        .unwrap();
+        assert_eq!(graph.opset_import(""), Some(11));
+        let mut graph = model("Relu");
+        optimize_graph(
+            &mut graph,
+            &weights,
+            OptimizationLevel::All,
+            false,
+            OpsetConversionPolicy::Strict,
+            None,
+        )
+        .unwrap();
+        assert_eq!(graph.opset_import(""), Some(29));
+        let mut graph = model("FutureOp");
+        optimize_graph(
+            &mut graph,
+            &weights,
+            OptimizationLevel::All,
+            true,
+            OpsetConversionPolicy::Auto,
+            None,
+        )
+        .unwrap();
+        assert_eq!(graph.opset_import(""), Some(11));
+        let error = optimize_graph(
+            &mut graph,
+            &weights,
+            OptimizationLevel::All,
+            true,
+            OpsetConversionPolicy::Strict,
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(error, SessionError::OpsetConversion { diagnostics } if diagnostics.contains("FutureOp"))
+        );
+        assert!(matches!(
+            optimize_graph(
+                &mut graph,
+                &weights,
+                OptimizationLevel::None,
+                true,
+                OpsetConversionPolicy::Strict,
+                None,
+            ),
+            Err(SessionError::OpsetConversion { .. })
+        ));
     }
 
     #[test]
@@ -4405,14 +4821,16 @@ mod option_tests {
 
     #[test]
     fn ep_context_options_combine_with_optimization() {
-        let (level, ctx) = SessionBuilder::parse_options(&opts(&[
+        let (level, ctx, conversion) = SessionBuilder::parse_options(&opts(&[
             ("optimization", "all"),
             ("ep.context_enable", "1"),
             ("ep.context_file_path", "/tmp/out_ctx.onnx"),
             ("ep.context_embed_mode", "0"),
+            ("opset_conversion", "strict"),
         ]))
         .unwrap();
         assert_eq!(level, OptimizationLevel::All);
+        assert_eq!(conversion, OpsetConversionPolicy::Strict);
         assert!(ctx.enable);
         assert_eq!(ctx.file_path, Some(PathBuf::from("/tmp/out_ctx.onnx")));
         assert_eq!(ctx.embed_mode, 0);

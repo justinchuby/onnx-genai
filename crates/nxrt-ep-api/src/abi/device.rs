@@ -12,8 +12,8 @@ use nxrt_ort_sys as ort;
 
 use super::{
     host::{
-        HostKernelContext, HostOrtValue, HostOrtValueStorage, HostTensorTypeAndShapeInfo,
-        check_compute_status, status_error,
+        HostKernelContext, HostKeyValuePairs, HostOrtValue, HostOrtValueStorage,
+        HostTensorTypeAndShapeInfo, check_compute_status, status_error,
     },
     memory_info,
     runtime::{PluginKernelShared, PluginRuntime},
@@ -175,9 +175,14 @@ pub(super) unsafe extern "C" fn create_ep_device(
         return status_error("CreateEpDevice: pass a writable output pointer");
     }
     unsafe { *out = ptr::null_mut() };
-    if !metadata.is_null() || !options.is_null() {
+    // The portable outbound adapter supplies empty ORT dictionaries. They
+    // carry no discovery configuration and are equivalent to null here.
+    // SAFETY: CreateEpDevice's dictionaries come from this host's OrtApi.
+    if !unsafe { HostKeyValuePairs::is_empty_ort(metadata) }
+        || !unsafe { HostKeyValuePairs::is_empty_ort(options) }
+    {
         return status_error(
-            "CreateEpDevice: this Native device profile does not support discovery metadata or options; pass null for both",
+            "CreateEpDevice: this Native device profile does not support discovery metadata or options; pass null or empty dictionaries",
         );
     }
     DISCOVERY.with_borrow_mut(|slot| {
@@ -2917,6 +2922,49 @@ mod tests {
         assert!(memory_info::identity(copies[1]).is_none());
         assert!(memory_info::identity(info).is_some());
         unsafe { memory_info::release(info) };
+    }
+
+    #[test]
+    fn device_discovery_accepts_empty_ort_dictionaries_but_not_configuration() {
+        let hardware = cpu_hardware_device();
+        let mut factory = ort::OrtEpFactory::default();
+        let factory = ptr::from_mut(&mut factory);
+        DISCOVERY.with_borrow_mut(|slot| {
+            *slot = Some(Discovery {
+                factory,
+                hardware,
+                virtual_hardware: None,
+                devices: HashMap::new(),
+            });
+        });
+        let empty = HostKeyValuePairs::new();
+        let mut nonempty = HostKeyValuePairs::new();
+        nonempty.insert(c"mode".into(), c"unsupported".into());
+        let mut live = ptr::null_mut();
+        // SAFETY: All dictionaries and the registered hardware outlive CreateEpDevice.
+        unsafe {
+            assert!(
+                create_ep_device(factory, hardware, empty.as_ort(), empty.as_ort(), &mut live)
+                    .is_null()
+            );
+            for (metadata, options) in [
+                (empty.as_ort(), nonempty.as_ort()),
+                (nonempty.as_ort(), empty.as_ort()),
+            ] {
+                let mut rejected = live;
+                let status = create_ep_device(factory, hardware, metadata, options, &mut rejected);
+                assert!(!status.is_null());
+                assert!(rejected.is_null());
+                host::release_status(status);
+            }
+        }
+        assert!(
+            DISCOVERY
+                .with_borrow_mut(Option::take)
+                .unwrap()
+                .adopt(live)
+                .is_some()
+        );
     }
 
     #[test]

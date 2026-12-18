@@ -24,6 +24,7 @@ use nxrt_ort_sys as ort;
 use crate::error::{EpError, Result};
 use crate::kernel::{Kernel, KernelMatch};
 use crate::provider::{DeviceBuffer, EpConfig, EpId, ExecutionProvider, Fence};
+pub mod amdgpu_plugin;
 mod code;
 pub mod cuda_plugin;
 mod device;
@@ -39,7 +40,7 @@ mod native_spec;
 mod output_allocation;
 pub mod resources;
 mod runtime;
-mod semantic_state;
+pub mod semantic_state;
 mod session_options;
 pub use governed::{ForeignDeviceGovernor, GovernedDeviceMemory, GovernedDeviceV1};
 pub use native_spec::{

@@ -1,9 +1,9 @@
 //! Python bindings for `onnx-std` model serialization.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use ::onnx_std as onnx;
-use nxrt_loader::{LoaderError, ModelMetadata, load_model_bytes_with_weights};
+use nxrt_loader::LoaderError;
 use onnx::{Error as OnnxError, Model as OnnxModel};
 use pyo3::exceptions::{
     PyAttributeError, PyFileNotFoundError, PyIsADirectoryError, PyOSError, PyPermissionError,
@@ -81,6 +81,29 @@ fn save_model(model: PyRef<'_, Model>, path: &Bound<'_, PyAny>) -> PyResult<()> 
              available.",
         )
     })
+}
+
+/// Return a converted copy of a model; incompatible nodes fail with diagnostics.
+#[pyfunction]
+#[pyo3(signature = (model, target_opset = 29))]
+fn convert_version(model: PyRef<'_, Model>, target_opset: i64) -> PyResult<Model> {
+    let target = u32::try_from(target_opset)
+        .ok()
+        .filter(|target| (1..=onnx::TARGET_OPSET).contains(target))
+        .ok_or_else(|| {
+            PyValueError::new_err(format!(
+                "target_opset must be between 1 and {}; got {target_opset}",
+                onnx::TARGET_OPSET
+            ))
+        })?;
+    let converted = onnx::VersionConverter::new()
+        .convert_copy(&model.inner, target)
+        .map_err(|error| {
+            PyValueError::new_err(format!(
+                "could not convert ONNX model to opset {target}: {error}"
+            ))
+        })?;
+    Ok(Model { inner: converted })
 }
 
 /// Serialize a model using the human-readable onnx-std text DSL.
@@ -208,32 +231,10 @@ fn path_arg(
 fn load_model_bytes(bytes: &[u8]) -> Result<OnnxModel, LoaderError> {
     let limits = nxrt_loader::OnnxLoadLimits::default();
     let proto = nxrt_loader::proto::decode_model(bytes, &limits)?;
-    let metadata = metadata_from_proto(&proto);
-    let (graph, weights) = load_model_bytes_with_weights(bytes, Path::new("."), &limits)?;
-    let mut model = OnnxModel::with_metadata(graph, metadata);
-    model.set_weights(weights);
-    Ok(model)
-}
-
-fn metadata_from_proto(proto: &nxrt_loader::proto::ModelProto) -> ModelMetadata {
-    ModelMetadata {
-        ir_version: proto.ir_version,
-        producer_name: proto.producer_name.clone(),
-        producer_version: proto.producer_version.clone(),
-        domain: proto.domain.clone(),
-        model_version: proto.model_version,
-        doc_string: (!proto.doc_string.is_empty()).then(|| proto.doc_string.clone()),
-        graph_name: proto
-            .graph
-            .as_ref()
-            .map(|graph| graph.name.clone())
-            .unwrap_or_default(),
-        metadata_props: proto
-            .metadata_props
-            .iter()
-            .map(|entry| (entry.key.clone(), entry.value.clone()))
-            .collect(),
-    }
+    OnnxModel::from_proto(proto).map_err(|error| match error {
+        OnnxError::Loader(error) => error,
+        other => LoaderError::GraphBuild(other.to_string()),
+    })
 }
 
 fn map_onnx_error(operation: &str, source: &str, error: OnnxError, fix: &str) -> PyErr {
@@ -299,6 +300,7 @@ fn codec_error(operation: &str, format: &str, error: OnnxError, fix: &str) -> Py
 #[pymodule]
 fn onnx_std(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", VERSION)?;
+    m.add("TARGET_OPSET", onnx::TARGET_OPSET)?;
     m.add(
         "__doc__",
         PyString::new(
@@ -309,6 +311,7 @@ fn onnx_std(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Model>()?;
     m.add_function(wrap_pyfunction!(load_model, m)?)?;
     m.add_function(wrap_pyfunction!(save_model, m)?)?;
+    m.add_function(wrap_pyfunction!(convert_version, m)?)?;
     m.add_function(wrap_pyfunction!(to_text, m)?)?;
     m.add_function(wrap_pyfunction!(from_text, m)?)?;
     m.add_function(wrap_pyfunction!(to_json, m)?)?;
