@@ -50,6 +50,24 @@ profile: unsupported graphs fail to load instead of running on the CPU.
 boundaries explicitly; compatible resident plugin invocations can feed a
 device result directly into a later invocation.
 
+### Closed rewrites with strict Device initializers
+
+A Native strict Device factory that already owns immutable initializers can
+set `ExportedFactory::device_initializer_rewrites`. The adapter replays the
+provider's deterministic `custom_passes().closed_replacements()` in
+GetCapability and Compile on the original flat, complete partition. Providers
+must prove the replacement's operator semantics and implement its plugin
+kernel; the adapter checks region closure, the committed input/output
+boundary, and executable routing.
+
+Only immutable, Host-held values in recognized shape operand slots (such as
+`Unsqueeze` axes) are copied for matching, with a 512-byte limit per tensor.
+Only those shape dependencies may be consumed by the rewrite without a runtime
+operand. All Device weight binding still uses the original source initializers
+and their provider's existing upload and release contract. Arbitrary graph
+passes, new initializer backing, staged Device claims, and CPU fallback are not
+part of this opt-in. The ORT and nxrt C ABIs do not change.
+
 ## 2. Shape Specialization & One-Model-For-All-EPs Rule
 
 **Portable ONNX graphs and inference metadata remain symbolic and EP-agnostic; static-shape specialization is an EP compile-time responsibility, never a universal model constraint.**
