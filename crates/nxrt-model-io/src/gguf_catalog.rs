@@ -445,6 +445,18 @@ mod tests {
             BTreeSet::from([SidecarKind::Mmproj, SidecarKind::Dflash])
         );
         selected.validate_companion_shrink(&previous).unwrap();
+        let mut partial = previous.clone();
+        assert_eq!(
+            partial.sidecars[0].files.pop().as_deref(),
+            Some("mtp-00002.gguf")
+        );
+        assert!(
+            partial
+                .validate_companion_shrink(&previous)
+                .unwrap_err()
+                .to_string()
+                .contains("complete sidecar roles")
+        );
         let mut restored = selected.clone();
         restored
             .retain_previous_companions(&previous, "test-model")
