@@ -1055,11 +1055,11 @@ struct DecaySoftplusFold {
 }
 
 impl CudaLinearAttentionGatingFusion {
-    /// A `LinearAttention` node in the `com.microsoft` domain with at least the
-    /// `q, k, v, past, decay, beta` slots.
+    /// A `LinearAttention` node (standard or `com.microsoft` domain) with at
+    /// least the `q, k, v, past, decay, beta` slots and no trajectory output.
     fn is_gated_delta_la(node: &Node) -> bool {
         node.op_type == "LinearAttention"
-            && node.domain() == MICROSOFT_DOMAIN
+            && matches!(node.domain(), MICROSOFT_DOMAIN | "" | "ai.onnx")
             && node.inputs().len() >= 6
             && node.outputs().len() == 2
     }
@@ -9277,6 +9277,42 @@ mod tests {
             assert_eq!(la.inputs()[6], Some(dt_bias));
             assert_eq!(la.inputs()[7], Some(neg_exp_a));
         }
+    }
+
+    #[test]
+    fn folds_gates_into_standard_domain_linear_attention() {
+        // GGUF imports and opset-29 exports emit the standard-domain op.
+        let _env = EnvVarGuard::without_var(LINEAR_ATTENTION_GATING_DISABLE_ENV);
+        let mut graph = gated_delta_la_graph(4, false);
+        let (la_id, la) = graph
+            .nodes()
+            .iter()
+            .find(|(_, n)| n.op_type == "LinearAttention")
+            .map(|(id, n)| (id, n.clone()))
+            .unwrap();
+        let mut standard = la;
+        standard.set_domain("");
+        standard.version = Some(29);
+        graph.replace_node(la_id, standard);
+
+        CudaLinearAttentionGatingFusion
+            .run(&mut graph, &PassContext::new())
+            .unwrap();
+
+        for op in ["Sigmoid", "Softplus", "Add", "Mul"] {
+            assert!(graph.nodes().values().all(|n| n.op_type != op), "{op}");
+        }
+        let la = graph
+            .nodes()
+            .values()
+            .find(|n| n.op_type == "LinearAttention")
+            .unwrap();
+        assert_eq!(la.domain(), "");
+        assert_eq!(la.inputs().len(), 8);
+        assert_eq!(
+            la.attr(FUSE_BETA_SIGMOID_ATTR).and_then(Attribute::as_int),
+            Some(1)
+        );
     }
 
     #[test]

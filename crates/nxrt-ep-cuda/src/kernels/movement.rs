@@ -1464,6 +1464,62 @@ impl Kernel for TransposeKernel {
     fn supports_strided_input(&self, _: usize) -> bool {
         false
     }
+    /// A permutation that keeps every non-unit axis in order moves only unit
+    /// axes, so each element keeps its contiguous offset and the output can
+    /// alias the input (decode-time `[1, 1, C] -> [1, C, 1]` transposes).
+    fn view_outputs(
+        &self,
+        inputs: &[TensorView],
+        output_shapes: &[Vec<usize>],
+        num_outputs: usize,
+    ) -> Option<Vec<ViewOutput>> {
+        if num_outputs != 1 || output_shapes.len() != 1 {
+            return None;
+        }
+        let data = inputs.first()?;
+        if data.dtype.byte_size() == 0 || !data.is_contiguous() {
+            return None;
+        }
+        let rank = data.shape.len();
+        let perm = self
+            .perm
+            .clone()
+            .unwrap_or_else(|| (0..rank as i64).rev().collect());
+        if perm.len() != rank {
+            return None;
+        }
+        let mut seen = vec![false; rank];
+        let mut kept = Vec::with_capacity(rank);
+        let mut shape = Vec::with_capacity(rank);
+        for &axis in &perm {
+            let axis = usize::try_from(axis).ok().filter(|&axis| axis < rank)?;
+            if std::mem::replace(&mut seen[axis], true) {
+                return None;
+            }
+            shape.push(data.shape[axis]);
+            if data.shape[axis] != 1 {
+                kept.push(axis);
+            }
+        }
+        if output_shapes[0] != shape || !kept.is_sorted() {
+            return None;
+        }
+        let strides = compute_contiguous_strides(&shape).ok()?;
+        if let Ok(mut warmed) = self.warmed_signature.lock() {
+            *warmed = Some(TransposeCaptureSignature {
+                dtype: data.dtype,
+                input_shape: data.shape.to_vec(),
+                output_shape: shape.clone(),
+                perm,
+            });
+        }
+        Some(vec![ViewOutput {
+            input_index: 0,
+            strides,
+            shape,
+            byte_offset: data.byte_offset,
+        }])
+    }
     fn device_graph_resources(&self) -> Vec<DeviceGraphResource> {
         self.metadata
             .lock()
