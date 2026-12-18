@@ -322,12 +322,46 @@ fn admits_source_port(graph: &Graph, id: ValueId) -> bool {
         )
 }
 
+fn packed_half_boundary_is_word_aligned(graph: &Graph) -> bool {
+    graph.inputs().iter().chain(graph.outputs()).all(|&id| {
+        let value = graph.value(id);
+        !matches!(value.dtype(), DataType::Float16 | DataType::BFloat16)
+            || value.tensor_shape().is_some_and(|shape| {
+                shape
+                    .iter()
+                    .any(|dim| dim.as_static().is_some_and(|extent| extent % 2 == 0))
+            })
+    })
+}
+
 fn is_graph_float_matmul(graph: &Graph, node: &Node) -> bool {
     matches!(
         (node.inputs(), node.outputs()),
         ([Some(a), Some(b)], [Some(y)])
             if [a, b, y].into_iter().all(|&id| graph.value(id).dtype() == DataType::Float32)
     )
+}
+
+fn matmul_result_is_shape_only(graph: &Graph, node: &Node) -> bool {
+    let [Some(output)] = node.outputs() else {
+        return false;
+    };
+    if graph.outputs().contains(output) || !graph.subgraphs().is_empty() {
+        return false;
+    }
+    let uses = graph.uses(*output);
+    !uses.is_empty()
+        && uses.into_iter().all(|(consumer, slot)| {
+            let consumer = graph.node(consumer);
+            slot == 0
+                && consumer.is_default_domain()
+                && consumer.op_type == "Shape"
+                && graph
+                    .effective_opset(consumer)
+                    .is_some_and(|version| version >= 1)
+                && consumer.overload.is_empty()
+                && !consumer.has_runtime_artifact()
+        })
 }
 
 fn admits_source_node<'g>(
@@ -359,7 +393,8 @@ fn admits_source_node<'g>(
             || crate::packed_grouped::accepts_graph(effective);
     }
     if effective.op_type == "MatMul" {
-        return is_graph_float_matmul(graph, effective);
+        return is_graph_float_matmul(graph, effective)
+            || matmul_result_is_shape_only(graph, effective);
     }
     admits_grouped_projection(graph, effective, grouped_matcher)
         || is_static_view(effective)
@@ -10526,6 +10561,11 @@ pub(crate) fn prepare_partition(
             infer_shapes(&mut concrete)?;
             return prepare_concrete(api, &concrete, chunk_limit, row_compiler.as_ref());
         }
+        if !packed_half_boundary_is_word_aligned(graph) {
+            return Err(invalid(
+                "symbolic whole graph cannot guarantee full words at its FP16/BF16 boundary; use the typed kernels for shapes that may have an odd element count",
+            ));
+        }
         let host_alias_pairs = if api.borrow_host_buffer.is_some() {
             discover_host_alias_pairs(graph)
         } else {
@@ -13741,4 +13781,40 @@ fn whole_partition_admits_shape_derived_reshape_cast_like_and_prunes_empty_branc
         vec![empty_out],
     ));
     assert!(prune_empty_branches(&checked, &[16, 0]).is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn whole_graph_only_admits_narrow_matmul_when_its_result_is_shape_metadata() {
+    use nxrt_ir::{Dim, static_shape};
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 18);
+    let batch = Dim::Symbolic(graph.intern_symbol("batch"));
+    let left = graph.create_value(
+        DataType::Float16,
+        vec![batch, Dim::Static(4), Dim::Static(6)],
+    );
+    let right = graph.create_value(DataType::Float16, static_shape([6, 8]));
+    let product = graph.create_value(
+        DataType::Float16,
+        vec![batch, Dim::Static(4), Dim::Static(8)],
+    );
+    let shape = graph.create_value(DataType::Int64, static_shape([3]));
+    graph.set_inputs(vec![left, right]);
+    graph.set_outputs(vec![shape]);
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "MatMul",
+        vec![Some(left), Some(right)],
+        vec![product],
+    ));
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "Shape",
+        vec![Some(product)],
+        vec![shape],
+    ));
+    assert!(admits_source(&graph));
+    graph.add_output(product);
+    assert!(!admits_source(&graph));
 }

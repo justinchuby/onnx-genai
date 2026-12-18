@@ -1826,19 +1826,13 @@ fn lower_fused_matmul(
         // Scale the accumulator before narrowing the result: the unscaled
         // product may overflow FP16. Keep the original storage-typed alpha.
         let compute_dtype = if widen { DataType::Float32 } else { y_dtype };
-        let Some(alpha_val) = create_scalar_float_initializer(graph, y_dtype, alpha) else {
-            return false;
+        let alpha = match y_dtype {
+            DataType::Float16 => crate::standard_fusion::f16_to_f32(f32_to_f16_bits(alpha)),
+            DataType::BFloat16 => crate::standard_fusion::bf16_to_f32(f32_to_bf16_bits(alpha)),
+            _ => alpha,
         };
-        let alpha_val = if widen {
-            emit_cast(
-                graph,
-                alpha_val,
-                compute_dtype,
-                helper_name(&name, "alpha_f32"),
-                emitted,
-            )
-        } else {
-            alpha_val
+        let Some(alpha_val) = create_scalar_float_initializer(graph, compute_dtype, alpha) else {
+            return false;
         };
         let [a_eff, b_eff] = if widen {
             [(a_eff, "a_f32"), (b_eff, "b_f32")].map(|(operand, suffix)| {
@@ -2509,7 +2503,7 @@ mod tests {
                 [(); 4].map(|()| graph.create_value(dtype, static_shape([1, 1])));
             graph.set_inputs(vec![a, b]);
             graph.set_outputs(vec![y, unscaled]);
-            for (output, alpha) in [(y, 0.75), (unscaled, 1.0)] {
+            for (output, alpha) in [(y, 0.50024), (unscaled, 1.0)] {
                 graph.insert_node(contrib_node(
                     "FusedMatMul",
                     vec![Some(a), Some(b)],
@@ -2528,14 +2522,12 @@ mod tests {
             );
             let scale = producer(result.inputs()[0].unwrap());
             assert_eq!(scale.op_type, "Mul");
-            let alpha = scale.inputs()[1].unwrap();
-            assert_eq!(graph.value(alpha).dtype(), DataType::Float32);
-            let alpha_cast = producer(alpha);
-            assert_eq!(alpha_cast.op_type, "Cast");
-            assert_eq!(
-                graph.initializers()[&alpha_cast.inputs()[0].unwrap()].dtype(),
-                dtype
-            );
+            let alpha = &graph.initializers()[&scale.inputs()[1].unwrap()];
+            let WeightRef::Inline(alpha) = alpha else {
+                panic!("scaled MatMul must bind an FP32 scalar initializer");
+            };
+            assert_eq!(alpha.dtype, DataType::Float32);
+            assert_eq!(nxrt_ir::read_scalar_le::<f32>(&alpha.data).unwrap(), 0.5);
             let product = producer(scale.inputs()[0].unwrap());
             assert_eq!(product.op_type, "MatMul");
             for (operand, source) in product.input_values().zip([a, b]) {

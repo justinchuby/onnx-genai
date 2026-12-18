@@ -1,6 +1,6 @@
 use std::sync::{Arc, Mutex};
 
-use nxrt_ep_api::{EpError, Kernel, Result, TensorMut, TensorView};
+use nxrt_ep_api::{EpError, Kernel, Result, TensorMetadata, TensorMut, TensorView};
 use nxrt_ir::{
     Attribute, DataType, Graph, Node, Shape,
     matmul::{Geometry, fused_operand_axes},
@@ -16,6 +16,7 @@ use super::{
 };
 
 const MAX_ELEMENTS: usize = (i32::MAX - 3) as usize;
+const MAX_BROADCAST_STAGING_BYTES: usize = 64 << 20;
 
 fn failure(detail: impl std::fmt::Display) -> EpError {
     EpError::KernelFailed(format!("ML Drift matrix product: {detail}"))
@@ -173,6 +174,7 @@ struct Plan {
     input_elements: [i32; 2],
     output_elements: i32,
     matrix: [i32; 4],
+    right_batch: i32,
     storage: i32,
     alpha: f32,
     left: Mapping,
@@ -202,6 +204,7 @@ impl Plan {
             input_elements: [0; 2],
             output_elements: 0,
             matrix: [0; 4],
+            right_batch: 0,
             storage: storage(dtype)?,
             alpha: match dtype {
                 DataType::Float16 => half::f16::from_f32(spec.alpha).to_f32(),
@@ -228,12 +231,28 @@ impl Plan {
         for (index, raw) in raw.into_iter().enumerate() {
             plan.input_elements[index] = bounded_product(raw)? as i32;
         }
-        // The GPU materializes broadcast batches before using its batched matrix kernel.
-        bounded_product(&[batch, g.rows, g.inner])?;
-        bounded_product(&[batch, g.inner, g.columns])?;
+        // The backend can reuse a singleton RHS across all batches. Other
+        // broadcasts require remapping; bound only their extra staging.
+        let right_shape = if g.right_batch.iter().all(|&n| n == 1) {
+            g.right_batch
+        } else {
+            &g.batch
+        };
+        let right_batch = bounded_product(right_shape)?;
+        let expanded_left = bounded_product(&[batch, g.rows, g.inner])?;
+        let expanded_right = bounded_product(&[right_batch, g.inner, g.columns])?;
+        let extra_elements = expanded_left.saturating_sub(plan.input_elements[0] as usize)
+            + expanded_right.saturating_sub(plan.input_elements[1] as usize);
+        if extra_elements > MAX_BROADCAST_STAGING_BYTES / size_of::<f32>() {
+            return Err(failure(format!(
+                "broadcast would replicate {extra_elements} FP32 elements (limit {}); use shared RHS weights, matching batches or a smaller batch",
+                MAX_BROADCAST_STAGING_BYTES / size_of::<f32>(),
+            )));
+        }
         plan.matrix = [batch, g.rows, g.inner, g.columns].map(|extent| extent as i32);
+        plan.right_batch = right_batch as i32;
         plan.left = mapping(raw[0], &axes[0], &g.batch, [g.rows, g.inner], true);
-        plan.right = mapping(raw[1], &axes[1], &g.batch, [g.inner, g.columns], false);
+        plan.right = mapping(raw[1], &axes[1], right_shape, [g.inner, g.columns], false);
         Ok(plan)
     }
 
@@ -298,7 +317,7 @@ impl Plan {
         let right = builder.flat_float_input(self.input_elements[1], format)?;
         let right = self
             .right
-            .remap(&mut builder, right, [1, batch, inner, columns])?;
+            .remap(&mut builder, right, [1, self.right_batch, inner, columns])?;
         let product = builder.batched_matmul(left, right, [1, batch, rows, columns])?;
         let mut result = builder.reshape(product, flat)?;
         if self.alpha != 1.0 {
@@ -339,6 +358,25 @@ struct MatrixProduct {
 }
 
 impl Kernel for MatrixProduct {
+    fn supports_metadata_output_shapes(&self) -> bool {
+        true
+    }
+
+    fn resolve_output_shapes(
+        &self,
+        inputs: &[TensorMetadata<'_>],
+    ) -> Result<Option<Vec<Vec<usize>>>> {
+        match inputs {
+            [a, b] if a.present && b.present && a.dtype == b.dtype => {
+                let plan = Plan::new(&self.spec, [a.shape, b.shape], a.dtype)?;
+                Ok(Some(vec![plan.shape]))
+            }
+            _ => Err(failure(
+                "bind two present matrix operands with the same dtype",
+            )),
+        }
+    }
+
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         let ([a, b], [y]) = (inputs, outputs) else {
             return Err(failure("expected two inputs and one output"));
@@ -447,3 +485,28 @@ const FILL: &str = r#"
   args.output.Write(args.dummy.Read(0, 0, 0), 0, 0, slice);
 }
 "#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn matrix_plan_keeps_shared_weights_and_bounds_materialized_broadcast() {
+        let dtype = DataType::Float16;
+        let plan = Plan::new(&Spec::ONNX, [&[512, 1, 1024], &[1, 1024, 2048]], dtype).unwrap();
+        assert_eq!(plan.right_batch, 1);
+        assert_eq!(plan.right.dimensions, [1, 1024, 2048]);
+        assert_eq!(plan.shape, [512, 1, 2048]);
+        let error = Plan::new(
+            &Spec::ONNX,
+            [&[128, 1, 1, 1024], &[1, 2, 1024, 2048]],
+            dtype,
+        )
+        .err()
+        .expect("staged broadcast must be bounded");
+        assert!(
+            error.to_string().contains("broadcast would replicate"),
+            "{error}"
+        );
+    }
+}

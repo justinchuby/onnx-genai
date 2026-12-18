@@ -3578,6 +3578,71 @@ fn check_fused_matmul(
     Ok(())
 }
 
+fn check_symbolic_narrow_fused_matmul(
+    build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
+) -> anyhow::Result<()> {
+    use nxrt_ir::Dim::{Static, Symbolic};
+    for dtype in [DataType::Float16, DataType::BFloat16] {
+        let encode = |data: &[f32]| {
+            data.iter()
+                .flat_map(|&x| {
+                    if dtype == DataType::Float16 {
+                        half::f16::from_f32(x).to_le_bytes()
+                    } else {
+                        half::bf16::from_f32(x).to_le_bytes()
+                    }
+                })
+                .collect::<Vec<_>>()
+        };
+        for (alpha, rows, columns) in [(1.0, 2, 4), (0.50024, 2, 4), (0.50024, 1, 1)] {
+            let (rhs, expected): (&[f32], &[f32]) = if columns == 4 {
+                (
+                    &[1., 0., 0., 1., 0., 1., 0., 1., 0., 0., 1., 1.],
+                    &[1., 2., 3., 6., 4., 5., 6., 15.],
+                )
+            } else {
+                (&[1., 1., 1.], &[6.])
+            };
+            let rhs = Tensor::from_raw(dtype, vec![3, columns], &encode(rhs))?;
+            let mut graph = Graph::new();
+            graph.set_opset_import("com.microsoft", 1);
+            let batch = Symbolic(graph.intern_symbol("batch"));
+            let a = graph.create_named_value("a", dtype, vec![batch, Static(rows), Static(3)]);
+            let b = graph.create_named_value("b", dtype, static_shape([3, columns]));
+            let y =
+                graph.create_named_value("y", dtype, vec![batch, Static(rows), Static(columns)]);
+            graph.set_inputs(vec![a, b]);
+            graph.set_outputs(vec![y]);
+            let mut node = Node::new(NodeId(0), "FusedMatMul", vec![Some(a), Some(b)], vec![y]);
+            node.set_domain("com.microsoft");
+            node.attributes
+                .insert("alpha".into(), Attribute::Float(alpha));
+            graph.insert_node(node);
+            let mut session = build(graph)?;
+            let rounded_scale = if alpha == 1.0 { 1.0 } else { 0.5 };
+            let expected = encode(
+                &expected
+                    .iter()
+                    .map(|x| x * rounded_scale)
+                    .collect::<Vec<_>>(),
+            );
+            let input = encode(&[1., 2., 3., 4., 5., 6.][..rows * 3]);
+            for batch in [1, 0, 2, 1] {
+                let a = Tensor::from_raw(dtype, vec![batch, rows, 3], &input.repeat(batch))?;
+                let output = session.run(&[("a", &a), ("b", &rhs)]).with_context(|| {
+                    format!(
+                        "symbolic {dtype:?} MatMul, alpha={alpha}, [{batch}, {rows}, {columns}]"
+                    )
+                })?;
+                assert_eq!(output[0].shape, [batch, rows, columns]);
+                assert_eq!(output[0].dtype, dtype);
+                assert_eq!(output[0].as_bytes(), expected.repeat(batch));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn check_gemm(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> anyhow::Result<()> {
     let a = Tensor::from_f32(&[3, 2], &[1., 2., 3., 4., 5., 6.])?;
     let b = Tensor::from_f32(&[4, 3], &[1., 0., 0., 0., 1., 0., 0., 0., 1., 1., 1., 1.])?;
@@ -18654,7 +18719,8 @@ fn strict_matrix_admission() -> anyhow::Result<()> {
         assert_eq!(actual[0].shape, [0, 3]);
         assert!(actual[0].as_bytes().is_empty());
     }
-    check_fused_matmul(build)
+    check_fused_matmul(build)?;
+    check_symbolic_narrow_fused_matmul(build)
 }
 
 fn strict_provider(
