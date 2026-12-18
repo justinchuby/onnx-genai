@@ -33,6 +33,11 @@ export ONNX_GENAI_ORT_SESSION_OPTIONS='session.disable_cpu_ep_fallback=1'
 Use `HostPluginPlacement::Exclusive` in `NativePluginSpec::host` for the same strict
 placement policy in Rust.
 
+Whole-graph Drift can fuse `GroupedMatMul` with a supported `DequantizePacked`
+producer or an equivalent verified model-local call. The decoded bank must
+stay inside the fused region. Dense banks and banks with outside uses go
+through ordinary partitioning instead.
+
 ## Verify on Metal
 
 Run the [strict Session integration test](tests/strict_session.rs) with CPU

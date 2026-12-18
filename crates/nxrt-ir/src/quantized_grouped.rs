@@ -58,6 +58,17 @@ pub fn recognize_packed(
     g: &Graph,
     root: &Node,
 ) -> Result<(Vec<crate::NodeId>, Node), &'static str> {
+    recognize_packed_with_producer(g, root, |_| None)
+}
+
+/// Recognize a direct packed producer after optionally resolving it to an
+/// equivalent canonical node. The resolver must preserve the producer's
+/// semantics; the matcher still uses the original edges and node identity.
+pub fn recognize_packed_with_producer(
+    g: &Graph,
+    root: &Node,
+    resolve: impl FnOnce(&Node) -> Option<Node>,
+) -> Result<(Vec<crate::NodeId>, Node), &'static str> {
     let [Some(a), Some(w), Some(idx)] = root.inputs.as_slice() else {
         return Err("expected unbiased grouped projection");
     };
@@ -76,11 +87,16 @@ pub fn recognize_packed(
     {
         return Err("expected transposed FLOAT GroupedMatMul with integer routes and no bias");
     }
-    let dq = g
+    let producer = g
         .value(*w)
         .producer
         .map(|id| g.node(id))
         .ok_or("missing packed producer")?;
+    let resolved = resolve(producer);
+    let dq = resolved.as_ref().unwrap_or(producer);
+    if resolved.is_some() && (dq.inputs != producer.inputs || dq.outputs != producer.outputs) {
+        return Err("resolving the packed producer must preserve its inputs and outputs");
+    }
     if dq.op_type != "DequantizePacked"
         || !is_default_domain(&dq.domain)
         || !dq.overload.is_empty()
@@ -158,5 +174,5 @@ pub fn recognize_packed(
     replacement.version = Some(1);
     replacement.inputs = vec![Some(*a), Some(*packed), Some(*idx)];
     replacement.attributes = dq.attributes.clone();
-    Ok((vec![dq.id], replacement))
+    Ok((vec![producer.id], replacement))
 }

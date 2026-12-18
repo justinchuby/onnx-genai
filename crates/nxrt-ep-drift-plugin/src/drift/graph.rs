@@ -16,7 +16,9 @@ use nxrt_optimizer::recognition::{capture_node, capture_value};
 use nxrt_optimizer::{
     ConstantFolding, DeadNodeElimination,
     packed_matmul::PackedMatMulFusion,
-    quantized_grouped::{PackedGroupedSwiGluFusion, QuantizedGroupedFusion},
+    quantized_grouped::{
+        PackedGroupedSwiGluFusion, QuantizedGroupedFusion, closed_packed_replacement,
+    },
 };
 
 use crate::scatter::TensorScatterBounds;
@@ -287,25 +289,13 @@ fn admits_grouped_projection<'g>(
     }
     // The whole-graph emitter only lowers the packed replacement. Unfused
     // dense banks belong to Drift's standalone GroupedMatMul kernel.
-    let Ok((mut folded, replacement)) = nxrt_ir::quantized_grouped::recognize_packed(graph, node)
-    else {
-        return false;
-    };
-    if !crate::packed_grouped::accepts_graph(&replacement)
-        || folded
-            .iter()
-            .any(|id| graph.node(*id).has_runtime_artifact())
-    {
-        return false;
-    }
-    folded.push(node.id());
     matcher
         .get_or_init(|| MatchSession::new(graph).ok())
         .as_ref()
-        .is_some_and(|session| {
-            let outputs: Vec<_> = node.output_values().collect();
-            session.first_escaping_use(&folded, &outputs).is_none()
+        .and_then(|session| {
+            closed_packed_replacement(graph, session, node, specialize_gguf_for_graph)
         })
+        .is_some_and(|replacement| crate::packed_grouped::accepts_graph(&replacement))
 }
 
 fn admits_source_port(graph: &Graph, id: ValueId) -> bool {
@@ -2355,6 +2345,10 @@ fn compile_graph(
                 "DequantizePacked" | "Cast" | "CastLike"
             )
     });
+    let fuse_packed_grouped = fuse_packed
+        || gguf_rewrites
+            .iter()
+            .any(|(_, node)| crate::packed_codecs::is_dequantize(node, 29));
     let fuse_writeback = graph
         .nodes()
         .values()
@@ -2415,7 +2409,9 @@ fn compile_graph(
             PackedMatMulFusion::selecting(crate::packed_matmul::accepts_graph)
                 .run(&mut candidate, &context)
                 .map_err(|error| invalid(format!("rewriting packed Drift projections: {error}")))?;
-            QuantizedGroupedFusion::selecting(crate::packed_grouped::accepts)
+        }
+        if fuse_packed_grouped {
+            QuantizedGroupedFusion::selecting(crate::packed_grouped::accepts_graph)
                 .run(&mut candidate, &context)
                 .map_err(|error| {
                     invalid(format!(
