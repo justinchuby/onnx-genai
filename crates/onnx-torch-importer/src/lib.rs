@@ -1,9 +1,9 @@
 //! # `onnx-torch-importer`
 //!
 //! Pure, safe Rust importer for PyTorch 2.15 PT2 archives (`.pt2`) directly into
-//! [`nxrt_ir::Graph`], [`nxrt_session::InferenceSession`], and
-//! [`nxrt_metadata::InferenceMetadata`] — with zero Python or `libtorch` runtime
-//! dependencies.
+//! [`nxrt_ir::Graph`], [`nxrt_loader::WeightStore`], and optional
+//! [`nxrt_metadata::InferenceMetadata`], without depending on an execution
+//! runtime, Python, or `libtorch`.
 //!
 //! ## Pipeline
 //!
@@ -144,13 +144,6 @@ pub struct ImportedProgram {
 }
 
 impl ImportedProgram {
-    /// Build an [`nxrt_session::SessionBuilder`] bound directly to the imported graph
-    /// and weights without writing an intermediate `.onnx` file.
-    #[cfg(feature = "session")]
-    pub fn into_session_builder(self) -> nxrt_session::SessionBuilder {
-        nxrt_session::InferenceSession::builder().model_graph(self.graph, self.weights)
-    }
-
     /// Borrow this imported program as an [`nxrt_loader::Model`] ready for serialization.
     pub fn to_onnx_model(&self) -> Model<'_> {
         let mut meta = ModelMetadata {

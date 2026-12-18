@@ -3,18 +3,19 @@
 //! All `.pt2` fixtures are synthesized in-memory using `zip::ZipWriter` so `cargo test`
 //! requires zero Python or PyTorch runtime dependencies.
 
+mod common;
+
 use std::collections::BTreeMap;
 use std::io::{Cursor, Write};
 
+use common::native_cpu_session;
 use nxrt_ir::DataType;
-#[cfg(feature = "session")]
 use nxrt_loader::{OnnxLoadLimits, load_model_ir};
 use nxrt_metadata::{
     LiteralValue, ScalarValue, ShapeRecurrence, StateAliasing, StateKind, StateManagement,
     StateReleaseBoundary, WorkflowStateScope, parse_metadata,
 };
-#[cfg(feature = "session")]
-use nxrt_session::{DevicePreference, Tensor};
+use nxrt_session::Tensor;
 use onnx_torch_importer::promotion::{
     PromotionKind, PromotionOperand, ScalarCategory, promote_operands,
 };
@@ -44,7 +45,6 @@ impl Pt2FixtureBuilder {
         }
     }
 
-    #[cfg(feature = "session")]
     fn byteorder(mut self, bo: &str) -> Self {
         self.byteorder = bo.to_string();
         self
@@ -109,7 +109,6 @@ fn f32_bytes_le(vals: &[f32]) -> Vec<u8> {
     vals.iter().flat_map(|v| v.to_le_bytes()).collect()
 }
 
-#[cfg(feature = "session")]
 fn f32_bytes_be(vals: &[f32]) -> Vec<u8> {
     vals.iter().flat_map(|v| v.to_be_bytes()).collect()
 }
@@ -169,7 +168,6 @@ fn wrap_ep(graph: Value, signature: Value, forward_arg_names: Option<Vec<&str>>)
     })
 }
 
-#[cfg(feature = "session")]
 fn assert_close(actual: &[f32], expected: &[f32], atol: f32) {
     assert_eq!(
         actual.len(),
@@ -270,7 +268,6 @@ fn archive_prefix_multi_model_and_selection_errors() {
     );
 }
 
-#[cfg(feature = "session")]
 #[test]
 fn big_endian_strided_and_offset_weights_execute_accurately() {
     // Raw storage has 2 padding f32s (storage_offset = 2), followed by column-major 2x3 matrix
@@ -336,11 +333,7 @@ fn big_endian_strided_and_offset_weights_execute_accurately() {
     let bytes = b.build();
 
     let imported = import_pt2_bytes(&bytes, &ImportOptions::default()).unwrap();
-    let mut session = imported
-        .into_session_builder()
-        .device(DevicePreference::Cpu)
-        .build()
-        .unwrap();
+    let mut session = native_cpu_session(imported);
 
     // x = [10, 100, 1000]
     // y = x @ w^T = [1*10 + 2*100 + 3*1000, 4*10 + 5*100 + 6*1000] = [3210, 6540]
@@ -469,7 +462,6 @@ fn aggregates_all_unsupported_ops_across_graph() {
     assert!(msg.contains("run_decompositions"));
 }
 
-#[cfg(feature = "session")]
 #[test]
 fn stateless_mlp_conv_and_transformer_sdpa_execute_with_ir14_opset29_roundtrip() {
     // 1. Stateless MLP: Linear -> Gelu -> LayerNorm
@@ -581,11 +573,7 @@ fn stateless_mlp_conv_and_transformer_sdpa_execute_with_ir14_opset29_roundtrip()
     assert_eq!(loaded_graph.ir_version, Some(14));
     assert_eq!(loaded_graph.opset_imports().get(""), Some(&29));
 
-    let mut session = imported
-        .into_session_builder()
-        .device(DevicePreference::Cpu)
-        .build()
-        .unwrap();
+    let mut session = native_cpu_session(imported);
     let x = Tensor::from_f32(&[1, 2], &[1.0, 2.0]).unwrap();
     let outs = session.run(&[("x", &x)]).unwrap();
     let y = outs[0].to_vec_f32();
@@ -672,11 +660,7 @@ fn stateless_mlp_conv_and_transformer_sdpa_execute_with_ir14_opset29_roundtrip()
         &json!({"config": {}}),
     );
     let conv_imp = import_pt2_bytes(&cb.build(), &ImportOptions::default()).unwrap();
-    let mut conv_sess = conv_imp
-        .into_session_builder()
-        .device(DevicePreference::Cpu)
-        .build()
-        .unwrap();
+    let mut conv_sess = native_cpu_session(conv_imp);
     // 3x3 input [1..=9], diagonal 2x2 kernel [[1,0],[0,1]] + bias 1:
     // (1+5+1)=7, (2+6+1)=9, (4+8+1)=13, (5+9+1)=15
     let img = Tensor::from_f32(&[1, 1, 3, 3], &[1., 2., 3., 4., 5., 6., 7., 8., 9.]).unwrap();
@@ -793,11 +777,7 @@ fn stateless_mlp_conv_and_transformer_sdpa_execute_with_ir14_opset29_roundtrip()
         &json!({"config": {}}),
     );
     let attn_imp = import_pt2_bytes(&tb.build(), &ImportOptions::default()).unwrap();
-    let mut attn_sess = attn_imp
-        .into_session_builder()
-        .device(DevicePreference::Cpu)
-        .build()
-        .unwrap();
+    let mut attn_sess = native_cpu_session(attn_imp);
     let ids = Tensor::from_i64(&[1, 2], &[0, 2]).unwrap();
     let attn_out = attn_sess.run(&[("ids", &ids)]).unwrap();
     assert_eq!(attn_out[0].shape, vec![1, 2, 2, 2]);
@@ -959,17 +939,12 @@ fn stateful_mutated_buffer_overridable_initializer_and_metadata() {
     );
     assert!(meta.pipeline.is_some());
 
-    // 3. Verify multi-step execution via InferenceSession (when `session` feature is enabled):
+    // 3. Verify multi-step execution via InferenceSession:
     //    Step 0 omits `state_in_acc` -> uses ONNX IR >= 4 initializer default [10, 20, 30].
     //    Step 1 overrides `state_in_acc` with step 0's mutated `state_out_acc`.
     //    Step 2 omits `state_in_acc` again -> restores immutable default [10, 20, 30].
-    #[cfg(feature = "session")]
     {
-        let mut session = imported
-            .into_session_builder()
-            .device(DevicePreference::Cpu)
-            .build()
-            .unwrap();
+        let mut session = native_cpu_session(imported);
 
         let x0 = Tensor::from_f32(&[1, 3], &[1.0, 2.0, 3.0]).unwrap();
         let outs0 = session.run(&[("x", &x0)]).unwrap();
@@ -1082,7 +1057,6 @@ fn pytorch_dtype_promotion_rules_match_semantics() {
     assert_eq!(p.result, DataType::Float32);
 }
 
-#[cfg(feature = "session")]
 #[test]
 fn handles_omitted_optional_positional_args_before_trailing_kwargs() {
     // Mirrors PyTorch 2.15 ExportedProgram JSON where `aten.arange.start_step` omits default `step=1`
@@ -1118,11 +1092,7 @@ fn handles_omitted_optional_positional_args_before_trailing_kwargs() {
     let mut b = Pt2FixtureBuilder::new("package/");
     b.add_model("model", &ep, &json!({"config": {}}), &json!({"config": {}}));
     let imported = import_pt2_bytes(&b.build(), &ImportOptions::default()).unwrap();
-    let mut session = imported
-        .into_session_builder()
-        .device(DevicePreference::Cpu)
-        .build()
-        .unwrap();
+    let mut session = native_cpu_session(imported);
     let outs = session.run(&[]).unwrap();
     assert_eq!(outs[0].to_vec_i64(), vec![0, 1, 2, 3]);
 }
@@ -1334,7 +1304,6 @@ fn handles_non_tensor_user_outputs_and_rejects_unsupported_variants() {
     assert!(err.to_string().contains("#0"), "{err}");
 }
 
-#[cfg(feature = "session")]
 #[test]
 fn emits_and_executes_native_opset29_ops_and_4d_gqa_attention() {
     // 1. Native Log1p, Expm1, Swish (from silu), CumProd (plus rank-0 cumprod/cumsum bypass).
@@ -1449,11 +1418,7 @@ fn emits_and_executes_native_opset29_ops_and_4d_gqa_attention() {
         "expected native CumProd in {ops:?}"
     );
 
-    let mut session = imported
-        .into_session_builder()
-        .device(DevicePreference::Cpu)
-        .build()
-        .unwrap();
+    let mut session = native_cpu_session(imported);
     let x = Tensor::from_f32(&[3], &[1e-5, 2.0, 3.0]).unwrap();
     let s = Tensor::from_f32(&[], &[7.5]).unwrap();
     let outs = session.run(&[("x", &x), ("s", &s)]).unwrap();
@@ -1539,11 +1504,7 @@ fn emits_and_executes_native_opset29_ops_and_4d_gqa_attention() {
         vec!["Attention"],
         "4-D GQA must emit single native Attention node"
     );
-    let mut gqa_sess = gqa_imp
-        .into_session_builder()
-        .device(DevicePreference::Cpu)
-        .build()
-        .unwrap();
+    let mut gqa_sess = native_cpu_session(gqa_imp);
     let q = Tensor::from_f32(&[1, 4, 2, 2], &[1.0; 16]).unwrap();
     let k = Tensor::from_f32(&[1, 2, 2, 2], &[1.0; 8]).unwrap();
     let v = Tensor::from_f32(&[1, 2, 2, 2], &[2.0; 8]).unwrap();
@@ -1551,7 +1512,6 @@ fn emits_and_executes_native_opset29_ops_and_4d_gqa_attention() {
     assert_close(&gqa_out[0].to_vec_f32(), &[2.0; 16], 1e-4);
 }
 
-#[cfg(feature = "session")]
 #[test]
 fn exact_int64_floor_div_float_rem_complex_mul_and_bool_ops() {
     let big_i64: i64 = (1i64 << 53) + 1;
@@ -1729,11 +1689,7 @@ fn exact_int64_floor_div_float_rem_complex_mul_and_bool_ops() {
     let mut b = Pt2FixtureBuilder::new("package/");
     b.add_model("model", &ep, &json!({"config": {}}), &json!({"config": {}}));
     let imported = import_pt2_bytes(&b.build(), &ImportOptions::default()).unwrap();
-    let mut session = imported
-        .into_session_builder()
-        .device(DevicePreference::Cpu)
-        .build()
-        .unwrap();
+    let mut session = native_cpu_session(imported);
 
     let a_i64 = Tensor::from_i64(&[2], &[-7, 0]).unwrap();
     let f_a = Tensor::from_f32(&[2], &[-3.5, 5.5]).unwrap();
@@ -1772,7 +1728,6 @@ fn exact_int64_floor_div_float_rem_complex_mul_and_bool_ops() {
     assert_eq!(outs[9].as_bytes(), &[0]); // any([]) == False
 }
 
-#[cfg(feature = "session")]
 #[test]
 fn views_negative_indices_scatter_reduce_index_put_and_uint8_mask() {
     let ep = wrap_ep(
@@ -1972,11 +1927,7 @@ fn views_negative_indices_scatter_reduce_index_put_and_uint8_mask() {
     let mut b = Pt2FixtureBuilder::new("package/");
     b.add_model("model", &ep, &json!({"config": {}}), &json!({"config": {}}));
     let imported = import_pt2_bytes(&b.build(), &ImportOptions::default()).unwrap();
-    let mut session = imported
-        .into_session_builder()
-        .device(DevicePreference::Cpu)
-        .build()
-        .unwrap();
+    let mut session = native_cpu_session(imported);
 
     let empty3d = Tensor::from_f32(&[0, 2, 3], &[]).unwrap();
     let vec4 = Tensor::from_f32(&[4], &[10.0, 20.0, 30.0, 40.0]).unwrap();
@@ -2016,7 +1967,6 @@ fn views_negative_indices_scatter_reduce_index_put_and_uint8_mask() {
     assert_close(&outs[7].to_vec_f32(), &[20.0, 40.0], 1e-5);
 }
 
-#[cfg(feature = "session")]
 #[test]
 fn sdpa_signed_scale_fully_masked_rows_and_live_aux_outputs() {
     // 1. 3-D SDPA fallback with negative scale + fully masked row + live native_group_norm stats.
@@ -2107,11 +2057,7 @@ fn sdpa_signed_scale_fully_masked_rows_and_live_aux_outputs() {
     let mut b = Pt2FixtureBuilder::new("package/");
     b.add_model("model", &ep, &json!({"config": {}}), &json!({"config": {}}));
     let imported = import_pt2_bytes(&b.build(), &ImportOptions::default()).unwrap();
-    let mut session = imported
-        .into_session_builder()
-        .device(DevicePreference::Cpu)
-        .build()
-        .unwrap();
+    let mut session = native_cpu_session(imported);
 
     let q = Tensor::from_f32(&[1, 2, 2], &[1.0, 0.0, 1.0, 0.0]).unwrap();
     let k = Tensor::from_f32(&[1, 2, 2], &[1.0, 0.0, 0.0, 1.0]).unwrap();
@@ -2140,7 +2086,6 @@ fn sdpa_signed_scale_fully_masked_rows_and_live_aux_outputs() {
     assert_close(&outs[3].to_vec_f32(), &[1.0 / 5.0_f32.sqrt()], 1e-4);
 }
 
-#[cfg(feature = "session")]
 #[test]
 fn flash_dead_slots_efficient_attn_negative_scale_and_cpu_flash_lse() {
     // 1. Flash attention with serialized named-tuple dead slots 1..=8 uses native Attention
@@ -2324,11 +2269,7 @@ fn flash_dead_slots_efficient_attn_negative_scale_and_cpu_flash_lse() {
         &json!({"config": {}}),
     );
     let imp2 = import_pt2_bytes(&b2.build(), &ImportOptions::default()).unwrap();
-    let mut sess = imp2
-        .into_session_builder()
-        .device(DevicePreference::Cpu)
-        .build()
-        .unwrap();
+    let mut sess = native_cpu_session(imp2);
 
     let q = Tensor::from_f32(&[1, 1, 2, 2], &[1.0, 0.0, 0.0, 1.0]).unwrap();
     let k = Tensor::from_f32(&[1, 1, 2, 2], &[1.0, 0.0, 0.0, 1.0]).unwrap();
@@ -2408,11 +2349,7 @@ fn flash_dead_slots_efficient_attn_negative_scale_and_cpu_flash_lse() {
         &json!({"config": {}}),
     );
     let imp3 = import_pt2_bytes(&b3.build(), &ImportOptions::default()).unwrap();
-    let mut sess3 = imp3
-        .into_session_builder()
-        .device(DevicePreference::Cpu)
-        .build()
-        .unwrap();
+    let mut sess3 = native_cpu_session(imp3);
     let f16_bits_to_f32 = |h: u16| -> f32 {
         let s = ((h >> 15) as u32) << 31;
         let e = ((h >> 10) & 0x1F) as u32;
@@ -2466,7 +2403,6 @@ fn flash_dead_slots_efficient_attn_negative_scale_and_cpu_flash_lse() {
     assert_close(&vals16, &[10.0, 20.0], 0.1);
 }
 
-#[cfg(feature = "session")]
 #[test]
 fn math_alpha_empty_dims_int8_scatter_gn_and_complex_copy() {
     let big_alpha: i64 = 9_007_199_254_740_993; // 2^53 + 1
@@ -2710,11 +2646,7 @@ fn math_alpha_empty_dims_int8_scatter_gn_and_complex_copy() {
     let imported = import_pt2_bytes(&b.build(), &ImportOptions::default()).unwrap();
     assert_eq!(imported.signature.user_outputs[13].dtype, DataType::Float64);
 
-    let mut session = imported
-        .into_session_builder()
-        .device(DevicePreference::Cpu)
-        .build()
-        .unwrap();
+    let mut session = native_cpu_session(imported);
 
     let f_special = Tensor::from_f32(&[2], &[f32::INFINITY, -0.0]).unwrap();
     let f_two = Tensor::from_f32(&[2], &[2.0, 2.0]).unwrap();
@@ -2841,7 +2773,6 @@ fn math_alpha_empty_dims_int8_scatter_gn_and_complex_copy() {
     );
 }
 
-#[cfg(feature = "session")]
 #[test]
 fn sdpa_zero_scale_split_scale_causal_plus_mask_and_efficient_lse_rejection() {
     // 1. Explicit scale == 0.0 on 4D SDPA routes through fallback (not native Attention) and
@@ -2904,11 +2835,7 @@ fn sdpa_zero_scale_split_scale_causal_plus_mask_and_efficient_lse_rejection() {
             .any(|n| n.op_type == "Attention"),
         "scale == 0.0 must not use native Attention"
     );
-    let mut sess0 = imp0
-        .into_session_builder()
-        .device(DevicePreference::Cpu)
-        .build()
-        .unwrap();
+    let mut sess0 = native_cpu_session(imp0);
     let q0 = Tensor::from_f32(&[1, 1, 1, 2], &[100.0, 0.0]).unwrap();
     let k0 = Tensor::from_f32(&[1, 1, 2, 2], &[100.0, 0.0, -100.0, 0.0]).unwrap();
     let v0 = Tensor::from_f32(&[1, 1, 2, 2], &[10.0, 20.0, 30.0, 40.0]).unwrap();
@@ -3013,11 +2940,7 @@ fn sdpa_zero_scale_split_scale_causal_plus_mask_and_efficient_lse_rejection() {
         &json!({"config": {}}),
     );
     let imp1 = import_pt2_bytes(&b1.build(), &ImportOptions::default()).unwrap();
-    let mut sess1 = imp1
-        .into_session_builder()
-        .device(DevicePreference::Cpu)
-        .build()
-        .unwrap();
+    let mut sess1 = native_cpu_session(imp1);
     let q3 = Tensor::from_f32(&[1, 2, 2], &[1e25, 0.0, 1e25, 0.0]).unwrap();
     let k3 = Tensor::from_f32(&[1, 2, 2], &[1e-25, 0.0, 0.0, 0.0]).unwrap();
     let v3 = Tensor::from_f32(&[1, 2, 2], &[10.0, 20.0, 30.0, 40.0]).unwrap();
