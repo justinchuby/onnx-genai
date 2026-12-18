@@ -894,6 +894,33 @@ fn poisoned_or_cleanup_failed_build_cannot_commit_artifact_owner() {
 }
 
 #[test]
+fn failed_buffer_cleanup_drain_quarantines_candidate_at_handoff_without_retry() {
+    let ep = Arc::new(DeferredValidationEp::new());
+    let (mut transaction, artifacts) = test_artifact_owner(ep.clone());
+    ep.fail_artifact_drain.store(true, Ordering::Relaxed);
+    assert!(!transaction.abort_for_buffer_cleanup());
+
+    let mut quarantined = false;
+    let result: nxrt_executor::RuntimeResult<_> = Ok(artifacts);
+    let failure = match transaction.finish(
+        result,
+        |artifacts| artifacts,
+        |_| {
+            quarantined = true;
+        },
+    ) {
+        Ok(_) => panic!("a previously failed drain must reject handoff"),
+        Err(failure) => failure,
+    };
+    assert!(matches!(
+        failure.build,
+        nxrt_executor::RuntimeError::ArtifactCommitCleanupFailed { .. }
+    ));
+    assert!(quarantined);
+    assert_eq!(ep.artifact_drains.load(Ordering::Relaxed), 1);
+}
+
+#[test]
 fn route_residency_finalization_rejects_foreign_capability() {
     let ep = Arc::new(DeferredValidationEp::new());
     ep.route_boundary_required.store(true, Ordering::Relaxed);

@@ -501,6 +501,8 @@ pub struct ArtifactBuildTransaction {
     authority: Arc<ArtifactAuthority>,
     active: bool,
     issued_compiled_owner: bool,
+    // The failed drain remains authoritative after its saved error is consumed.
+    rollback_failed: bool,
     deferred_buffer_cleanup_error: Option<EpError>,
 }
 
@@ -510,6 +512,7 @@ impl ArtifactBuildTransaction {
             authority: Arc::new(ArtifactAuthority::issue(ep, issue_executor_instance_id()?)?),
             active: true,
             issued_compiled_owner: false,
+            rollback_failed: false,
             deferred_buffer_cleanup_error: None,
         })
     }
@@ -552,7 +555,9 @@ impl ArtifactBuildTransaction {
         if !std::mem::replace(&mut self.active, false) {
             return Ok(());
         }
-        self.authority.drain()
+        let result = self.authority.drain();
+        self.rollback_failed = result.is_err();
+        result
     }
 
     pub fn record_buffer_cleanup_error(&mut self, error: EpError) {
@@ -584,7 +589,7 @@ impl ArtifactBuildTransaction {
                     Err(error) => error.into(),
                 };
                 let rollback = self.abort().err();
-                if rollback.is_some() {
+                if self.rollback_failed || rollback.is_some() {
                     quarantine(&mut selected);
                 }
                 drop(selected);
