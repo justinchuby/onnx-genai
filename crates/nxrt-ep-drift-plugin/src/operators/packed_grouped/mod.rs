@@ -17,7 +17,7 @@ use nxrt_ep_api::{
     packed_routed::{packed_group_metadata_layout, packed_group_slot_metadata_layout},
 };
 use nxrt_ir::{
-    DataType, Node, RUNTIME_DOMAIN, Shape,
+    DataType, Dim, Graph, Node, RUNTIME_DOMAIN, Shape, ValueId,
     dequantize_packed::{Format, Metadata},
     packed_routed::Op,
     quantized_grouped::{PACKED_EXPERT_MLP_OP, PACKED_OP, PACKED_SWIGLU_OP},
@@ -222,6 +222,90 @@ pub(crate) fn accepts_graph(node: &Node) -> bool {
         })
 }
 
+pub(crate) fn admits_graph(graph: &Graph, node: &Node) -> bool {
+    if !accepts_graph(node) {
+        return false;
+    }
+    let [Some(activation), _, Some(indices), ..] = node.inputs() else {
+        return false;
+    };
+    let shape = |id| graph.value(id).tensor_shape().map(Vec::as_slice);
+    // The emitter's layout requires activation rows to match route rows.
+    matches!(
+        (shape(*activation), shape(*indices)),
+        (Some([_, _]), Some([_, _]))
+    ) && graph_route_words(minimum_compiled_routes(graph, *indices)).is_ok()
+}
+
+fn minimum_compiled_routes(graph: &Graph, mut routes: ValueId) -> usize {
+    let shape = |id| graph.value(id).tensor_shape().map(Vec::as_slice);
+    let minimum = |&dim| match dim {
+        Dim::Static(count) => count,
+        Dim::Symbolic(symbol) => {
+            let has_dim = |id| shape(id).is_some_and(|shape| shape.contains(&dim));
+            if !graph.inputs().iter().copied().any(has_dim) {
+                return 0;
+            }
+            if let Some(min) = graph.symbol_constraints.get(&symbol).and_then(|c| c.min)
+                && min > 0
+            {
+                return min;
+            }
+            // An input symbol shared by every output can be zero only on
+            // runs where SymbolicGraph skips compilation altogether.
+            usize::from(
+                !graph.outputs().is_empty()
+                    && graph.outputs().iter().copied().all(|id| {
+                        has_dim(id) || shape(id).is_some_and(|s| s.contains(&Dim::Static(0)))
+                    }),
+            )
+        }
+    };
+    loop {
+        if let Some(dims) = shape(routes) {
+            if dims.contains(&Dim::Static(0)) {
+                return 0;
+            }
+            let count = dims.iter().map(minimum).fold(1, usize::saturating_mul);
+            if count > 0 {
+                return count;
+            }
+        }
+        // A Reshape preserves the number of routes even when the new row
+        // axis has a fresh symbol that is not bound by a graph input.
+        let Some(reshape) = graph.value(routes).producer().map(|id| graph.node(id)) else {
+            return 0;
+        };
+        let [Some(data), Some(_)] = reshape.inputs() else {
+            return 0;
+        };
+        if !reshape.is_default_domain()
+            || reshape.op_type != "Reshape"
+            || !reshape.overload.is_empty()
+            || reshape.has_runtime_artifact()
+            || reshape.outputs() != [Some(routes)]
+        {
+            return 0;
+        }
+        routes = *data;
+    }
+}
+
+fn graph_extent(count: usize) -> Result<i32> {
+    i32::try_from(count)
+        .ok()
+        .filter(|&n| n > 0 && n <= MAX_GRAPH_EXTENT)
+        .ok_or_else(|| {
+            invalid(format!(
+                "packed projection extent {count} must be in 1..={MAX_GRAPH_EXTENT}; use standalone expert staging for empty geometry"
+            ))
+        })
+}
+
+fn graph_route_words(routes: usize) -> Result<i32> {
+    graph_extent(routes.saturating_mul(2))
+}
+
 fn graph_bank_shape(bytes: usize) -> Result<[i32; 4]> {
     if bytes == 0 || bytes > MAX_GRAPH_EXTENT as usize || !bytes.is_multiple_of(4) {
         return Err(invalid(format!(
@@ -351,16 +435,7 @@ pub(crate) fn emit_graph(
         DataType::Int64 => 2,
         _ => return Err(invalid("packed routes must be INT32 or INT64")),
     };
-    let extent = |count: usize| {
-        i32::try_from(count)
-            .ok()
-            .filter(|&n| n > 0 && n <= MAX_GRAPH_EXTENT)
-            .ok_or_else(|| {
-                invalid(format!(
-                    "packed projection extent {count} exceeds Metal indexing limits"
-                ))
-            })
-    };
+    let extent = graph_extent;
     let (up, extra, extra_facts) = match (up, extra, extra_facts) {
         (None, [], []) => (None, &[][..], &[][..]),
         (Some(up), [value, rest @ ..], [facts, rest_facts @ ..]) => {
@@ -415,8 +490,8 @@ pub(crate) fn emit_graph(
             ));
         }
     }
-    let words = extent(layout.routes.saturating_mul(2))?;
-    let rows = extent(layout.routes)?;
+    let words = graph_route_words(layout.routes)?;
+    let rows = words / 2;
     let columns = extent(layout.n)?;
     let activation = graph.reshape(
         activation,

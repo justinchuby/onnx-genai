@@ -295,7 +295,7 @@ fn admits_grouped_projection<'g>(
         .and_then(|session| {
             closed_packed_replacement(graph, session, node, specialize_gguf_for_graph)
         })
-        .is_some_and(|replacement| crate::packed_grouped::accepts_graph(&replacement))
+        .is_some_and(|replacement| crate::packed_grouped::admits_graph(graph, &replacement))
 }
 
 fn admits_source_port(graph: &Graph, id: ValueId) -> bool {
@@ -474,7 +474,7 @@ fn admits_source_node<'g>(
     if !effective.is_default_domain() {
         return crate::packed_codecs::is_dequantize_gather(effective, version)
             || crate::packed_matmul::accepts_graph(effective)
-            || crate::packed_grouped::accepts_graph(effective);
+            || crate::packed_grouped::admits_graph(graph, effective);
     }
     if effective.op_type == "MatMul" {
         return graph_float_matmul_fits_primitive(graph, effective)

@@ -3122,6 +3122,69 @@ fn whole_graph_packed_grouped_requires_bindable_bank() -> anyhow::Result<()> {
 }
 
 #[test]
+fn whole_graph_packed_grouped_requires_routes_if_any_output_is_live() -> anyhow::Result<()> {
+    use crate::drift::graph::{admits_source, diagnose_source_rejection};
+    use nxrt_ir::{DataType, Dim, Node, NodeId, TensorData, WeightRef, static_shape};
+
+    let mut graph = packed_expert_routes_graph(2, false, false);
+    retain_expert_dequantize(&mut graph)?;
+    let activation = graph.inputs()[0];
+    let routes = graph.inputs()[2];
+    let projection = graph.outputs()[0];
+    let rows = graph.intern_symbol("rows");
+    for port in [activation, routes, projection] {
+        graph.value_mut(port).set_dim(0, Dim::Symbolic(rows));
+    }
+    assert!(admits_source(&graph), "zero routes empty every output");
+
+    let shape = graph.create_value(DataType::Int64, static_shape([2]));
+    graph.set_initializer(
+        shape,
+        WeightRef::Inline(
+            TensorData::from_raw(
+                DataType::Int64,
+                vec![2],
+                [-1_i64, 2].into_iter().flat_map(i64::to_le_bytes).collect(),
+            )
+            .into(),
+        ),
+    );
+    let route_rows = graph.intern_symbol("route_rows");
+    let reshaped = graph.create_value(
+        DataType::Int64,
+        vec![Dim::Symbolic(route_rows), Dim::Static(2)],
+    );
+    graph.insert_node(Node::new(
+        NodeId(2),
+        "Reshape",
+        vec![Some(routes), Some(shape)],
+        vec![reshaped],
+    ));
+    graph.replace_input(NodeId(1), 2, Some(reshaped));
+    assert!(admits_source(&graph), "reshape preserves the route count");
+
+    let other = graph.create_value(DataType::Float32, static_shape([2, 256]));
+    let live = graph.create_value(DataType::Float32, static_shape([2, 256]));
+    graph.add_input(other);
+    graph.insert_node(Node::new(NodeId(3), "Neg", vec![Some(other)], vec![live]));
+    graph.add_output(live);
+    assert!(!admits_source(&graph));
+    assert!(diagnose_source_rejection(&graph).contains("GroupedMatMul"));
+
+    graph.symbol_constraints.get_mut(&rows).unwrap().min = Some(1);
+    assert!(
+        admits_source(&graph),
+        "a positive bound protects both outputs"
+    );
+    for port in [activation, routes, reshaped, projection] {
+        graph.value_mut(port).set_dim(0, Dim::Static(0));
+    }
+    assert!(!admits_source(&graph));
+    assert!(diagnose_source_rejection(&graph).contains("GroupedMatMul"));
+    Ok(())
+}
+
+#[test]
 fn whole_graph_does_not_claim_a_dense_grouped_projection() {
     use nxrt_ir::{DataType, Node, NodeId, static_shape};
 
