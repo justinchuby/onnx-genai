@@ -75,6 +75,7 @@ mod governor;
 mod ids;
 mod import_policy;
 mod load;
+pub(crate) use import_policy::WorkflowPackageConfig;
 pub use import_policy::{GgufImportPolicy, ImportedKvStorage};
 #[cfg(feature = "native-backend")]
 mod gguf_adapters;
