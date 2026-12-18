@@ -128,6 +128,10 @@ impl NativeDecodeSession {
         if token_ids.len() != 1 || !self.captured_step_input_greedy_supported() {
             return Ok(None);
         }
+        let rows = self.invocation_sequence_rows(token_ids, step_inputs)?;
+        if !self.cuda_routed_step_capture_eligible(rows, step_inputs) {
+            return Ok(None);
+        }
         if past_len != self.current_len {
             bail!(
                 "native decode past length mismatch: caller supplied {past_len}, adapter holds {}",
