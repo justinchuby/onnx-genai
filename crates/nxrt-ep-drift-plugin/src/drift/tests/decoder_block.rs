@@ -2960,6 +2960,21 @@ fn check_shared_attention_mask_bound(keys: i32) -> anyhow::Result<()> {
     host_run(&executable, &mut values, &[0, 1, 2, 3, 4], &[5, 6])?;
     assert_eq!(values[5], [9.; 4]);
     assert_eq!(values[6], [9.; 4]);
+    if keys % 4 == 0 {
+        // Split-K visits both ends of the cache. Positive infinity ties
+        // share mass across splits, while negative infinity has no mass.
+        values[3][0] = 1.;
+        values[1][0] = f32::INFINITY;
+        values[1][last * 4] = f32::INFINITY;
+        host_run(&executable, &mut values, &[0, 1, 2, 3, 4], &[5, 6])?;
+        assert_eq!(values[5], [5.5; 4]);
+        assert_eq!(values[6], [5.5; 4]);
+        values[1][0] = f32::NEG_INFINITY;
+        values[1][last * 4] = f32::NEG_INFINITY;
+        host_run(&executable, &mut values, &[0, 1, 2, 3, 4], &[5, 6])?;
+        assert_eq!(values[5], [0.; 4]);
+        assert_eq!(values[6], [0.; 4]);
+    }
     Ok(())
 }
 
@@ -9301,10 +9316,19 @@ fn metal_v5_swish_followed_by_mul_compiles_and_matches() -> anyhow::Result<()> {
 #[test]
 #[ignore = "requires the primitive Drift Metal backend"]
 fn metal_v5_split_k_flash_decode_matches_reference() -> anyhow::Result<()> {
+    // Four, two and one value groups per workgroup. Non-tile-aligned
+    // splits exercise short final tiles and inactive value lanes.
+    for (keys, dim) in [(512, 64), (516, 132), (524, 260)] {
+        check_split_k_flash_decode(keys, dim)?;
+    }
+    Ok(())
+}
+
+fn check_split_k_flash_decode(keys: usize, dim: usize) -> anyhow::Result<()> {
     use nxrt_ir::{DataType, Node, NodeId, static_shape};
 
     let device = metal_device()?;
-    let (heads, kv_heads, keys, dim) = (4usize, 2usize, 512usize, 64usize);
+    let (heads, kv_heads) = (4usize, 2usize);
     let mut graph = ir();
     graph.set_opset_import(String::new(), 23);
     let q = graph.create_value(DataType::Float32, static_shape([1, heads, 1, dim]));
@@ -9418,7 +9442,7 @@ fn metal_v5_split_k_flash_decode_matches_reference() -> anyhow::Result<()> {
     }])?;
     assert!(
         max_abs_difference(bo.host_bytes()?, &expected) < 1e-4,
-        "Split-K FlashDecoding output mismatch"
+        "Split-K FlashDecoding output mismatch for {keys} keys and head width {dim}"
     );
     Ok(())
 }
