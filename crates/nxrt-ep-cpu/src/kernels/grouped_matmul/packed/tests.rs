@@ -1219,6 +1219,7 @@ fn integer_selected_banks_quantize_once_and_match_shared_row_dots_and_float32() 
     for (format, arithmetic, version) in [
         (Format::Q8_0, "q8_0", 2),
         (Format::Q4_0, "q8_0", 2),
+        (Format::Q2K, "q8_k", 3),
         (Format::Q4K, "q8_k", 3),
         (Format::Q6K, "q8_k", 3),
     ] {
@@ -1255,7 +1256,7 @@ fn integer_selected_banks_quantize_once_and_match_shared_row_dots_and_float32() 
             let x = Repacked::new(&f[0], mode);
             let route_view = Repacked::new(&f[2], mode);
             let inputs = [x.view(), f[1].view(), route_view.view()];
-            let mut output = Owned::zeros_f32(&[2, 2, 2]);
+            let mut output = Owned::f32(&[2, 2, 2], &[f32::NAN; 8]);
             let req = requirement(&k, &inputs, &output.view_mut());
             assert_eq!(req.capacity.minimum(), req.capacity.preferred());
             k.execute_prepared(&inputs, &mut [output.view_mut()])
@@ -1288,6 +1289,7 @@ fn integer_flattened_banks_cross_chunk_boundaries_and_keep_publication_atomic() 
     for (format, arithmetic, version) in [
         (Format::Q8_0, "q8_0", 2),
         (Format::Q4_0, "q8_0", 2),
+        (Format::Q2K, "q8_k", 3),
         (Format::Q4K, "q8_k", 3),
         (Format::Q6K, "q8_k", 3),
     ] {
@@ -1338,7 +1340,8 @@ fn integer_flattened_banks_cross_chunk_boundaries_and_keep_publication_atomic() 
                 let x = Repacked::new(&x, mode);
                 let indices = Repacked::new(&indices, mode);
                 let inputs = [x.view(), weights.view(), indices.view()];
-                let mut output = Owned::zeros_f32(&[tokens, selections, n]);
+                let mut output =
+                    Owned::f32(&[tokens, selections, n], &vec![f32::NAN; expected.len()]);
                 kernel
                     .execute_prepared(&inputs, &mut [output.view_mut()])
                     .unwrap();
@@ -1386,6 +1389,7 @@ fn integer_per_route_rows_preserve_slots_and_skip_unused_nonfinite_activations()
     for (format, arithmetic, version) in [
         (Format::Q8_0, "q8_0", 2),
         (Format::Q4_0, "q8_0", 2),
+        (Format::Q2K, "q8_k", 3),
         (Format::Q4K, "q8_k", 3),
         (Format::Q6K, "q8_k", 3),
     ] {
@@ -1435,7 +1439,7 @@ fn integer_per_route_rows_preserve_slots_and_skip_unused_nonfinite_activations()
             let x = Repacked::new(&x, mode);
             let indices = Repacked::new(&indices, mode);
             let inputs = [x.view(), fixture[1].view(), indices.view()];
-            let mut output = Owned::f32(&[2, 4, 2], &[123.; 16]);
+            let mut output = Owned::f32(&[2, 4, 2], &[f32::NAN; 16]);
             kernel
                 .execute_prepared(&inputs, &mut [output.view_mut()])
                 .unwrap();
