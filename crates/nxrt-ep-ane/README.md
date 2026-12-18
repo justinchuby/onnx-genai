@@ -850,6 +850,38 @@ experimental client gap target during generation. The engine measured
 6.94 ms for that candidate in calibration. The client and engine limits
 are not interchangeable.
 
+### Removing contention at the first token
+
+In the preceding experiment, macOS sampling showed holder unregistration
+sorting all allocation snapshots under the process registration gate while
+the other model waited to reserve token payload capacity. Checking immutable
+holder IDs directly keeps live and quarantined ownership checks in place.
+Neither the sort nor that wait appeared in a repeat eight-second sample.
+
+Repeat the SSE experiment with ten serial pairs before the two arrival
+modes, small request first. Use the same 20 workers and reset the prompt
+sequence for each mode. Discard the first two pairs per mode for timing.
+The last column is the median of each request's longest gap between
+nonempty large-model text chunks.
+
+| Arrival | 0.5B route | Pair ms | Small first text ms | Large worst text gap ms |
+|---|---|---:|---:|---:|
+| During decode | Drift | 595.44 | 69.97 | 15.07 |
+| During decode | ANE + CPU staged | 566.01 | 189.50 | 6.86 |
+| During decode | ANE + CPU direct | 562.59 | 190.22 | 6.88 |
+| Simultaneous | Drift | 612.58 | 111.40 | 12.24 |
+| Simultaneous | ANE + CPU staged | 563.28 | 190.02 | 6.92 |
+| Simultaneous | ANE + CPU direct | 573.61 | 192.70 | 6.93 |
+
+With this same serial warmup before the change, direct input measured
+10.31 and 10.69 ms respectively in the last column. All 120 mixed
+responses matched the corresponding Drift text and the pre-change
+responses. Each mixed launch made 5040 ANE calls over 30 small prompts.
+Direct input avoided 988,323,840 bytes of explicit input staging.
+Whole Drift still served serial pairs fastest (637.41 vs 808.78 ms
+direct) and favored small-model first text. Use a gap budget when
+protecting an active stream matters more than small-model latency.
+
 ### Accounting for first use and weight encoding
 
 For a deployment with a known request horizon, update the search JSON
