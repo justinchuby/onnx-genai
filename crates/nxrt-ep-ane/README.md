@@ -240,8 +240,39 @@ across both-phase runs. First decode took 16–18 ms. A traced Drift run
 reported one mapped weight, zero weight upload, zero repack and 607744 direct
 output bytes on each of 100 projections. ANE reads packed weights from the
 retained mapping, converts to FP16 with tiled F32 scratch, and reuses its
-IOSurfaces. Host activations still cross the surface boundary in both
-directions. The probe counts their logical bytes in `ane_staged_bytes`.
+IOSurfaces. These measurements predate the residual fusion below.
+
+### Consuming SwiGLU results from unified memory
+
+The mixed provider folds a single-consumer `Add(skip, BlockQuantizedSwiGLU(...))`
+with a down projection and matching F32 shapes. The residual stays on CPU.
+While the bank lock protects the synchronous output surface, the CPU reads
+each valid tile from that surface and writes the sum to its final destination.
+This avoids the intermediate output copy and a separate Add dispatch.
+The input is still staged. The output surface is still read. The counter
+`ane_staged_bytes` counts explicit activation copies and excludes padding,
+direct arithmetic reads, final sum writes and internal driver traffic.
+
+Graph outputs, multiple consumers, broadcasting and graphs with subgraphs
+keep the separate operations. The replacement keeps the projection's node
+ID for weight admission. An unfunded or below-crossover projection runs
+on the supplied host provider and adds the residual to the completed
+output. The cost estimate still charges both directions conservatively.
+
+Compare against commit `d724f00e8` with Qwen2.5-0.5B Q4_0, the same release
+probe and `RAYON_NUM_THREADS=8`. Use `--ane-fp16 --ane-timing --benchmark
+1 5 16 --prompt-len 182 --last-logits`, a 512-token context and IDs
+100 200 300. Count the warmup when comparing staging and saved vectors.
+All 24 FFNs fused. The two runs each executed 2592 ANE calls. Explicit
+activation copies fell from 204,374,016 to 102,187,008 bytes. All 102
+last-logit vectors matched byte for byte. Warm medians were 77.48 and
+76.18 ms for prefill and 83.36 and 85.05 tokens/s for reciprocal median
+decode step time. This small timing difference may reflect run variation.
+
+For host fallback use `--ane-prefill-fp16 --benchmark 1 2 5 --prompt-lens
+1,182` with the same context, IDs and last-logit setting. All 18 vectors
+from the short case matched `--host-reference --prompt-len 1`. The long
+case executed 144 ANE calls across the three prefills.
 
 ### Reusing one session across request lengths
 
@@ -412,8 +443,8 @@ The first binding of a different address verifies the original packed bytes
 before reuse. A per-bank lock protects both IOSurfaces and the ANE request.
 Different layers can run concurrently. Each worker owns its own KV and
 Drift bindings. Shutdown logs report per-worker compilations, calls and
-logical activation bytes staged. The ANE boundary still copies valid F32
-rows into and out of reusable IOSurfaces.
+logical activation bytes staged. The ANE boundary copies valid F32 input
+rows and only copies output rows when the residual is separate.
 
 ### Local HTTP measurements
 
@@ -720,10 +751,17 @@ Repeat the SSE experiment above with the exported plan, an explicit
 
 All 80 mixed responses matched the corresponding control texts. Each
 mixed deployment recorded 3360 ANE executions and 1,317,765,120 bytes
-of activation staging across 20 small requests. Shared IOSurfaces still
-require copying to and from ordinary CPU tensors. The higher budget
+of activation staging across 20 small requests before residual fusion.
+The higher budget
 improved first text while pair times were similar. These warm medians
 exclude startup and do not bound individual requests.
+
+Replaying the same exported 20-worker plan after residual fusion kept
+3360 ANE executions and 183840 rows. Explicit staged bytes fell to
+658,882,560. All 40 responses matched the whole Drift control. With
+arrivals during generation the median pair completed in 564.41 ms,
+small first text took 190.35 ms and the large worst gap was 5.80 ms.
+Simultaneous starts measured 564.53, 191.97 and 6.31 ms respectively.
 
 ### Accounting for first use and weight encoding
 

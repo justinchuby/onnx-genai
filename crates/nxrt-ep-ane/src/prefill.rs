@@ -4,6 +4,7 @@ mod admission;
 mod calibration;
 pub use calibration::ProjectionDecision;
 mod packed;
+mod residual;
 use super::{error, probe};
 pub use admission::{Admission, RegionEstimate};
 use half::f16;
@@ -139,7 +140,8 @@ impl Counters {
             .map(|t| t.each_ref().map(DispatchTiming::snapshot))
     }
 
-    /// Logical F32 traffic into and out of IOSurfaces for completed calls.
+    /// Logical F32 bytes copied between tensors and IOSurfaces. Excludes padding
+    /// and surface reads consumed directly by the fused residual addition.
     pub fn staged_bytes(&self) -> usize {
         self.staged_bytes.load(Ordering::Relaxed)
     }
@@ -246,6 +248,9 @@ impl Region {
         self.hidden * (2 * self.k + self.n)
     }
     fn parse(node: &Node, shapes: &[Vec<usize>]) -> Option<Self> {
+        if node.op_type == residual::OP && node.inputs().len() == 5 {
+            return Self::parse(&residual::plain(node), shapes);
+        }
         if node.domain() != nxrt_ir::RUNTIME_DOMAIN
             || node.op_type != "BlockQuantizedSwiGLU"
             || !(4..=7).contains(&node.inputs().len())
@@ -685,6 +690,7 @@ struct SharedProgram {
     blockwise: bool,
 }
 struct Projection {
+    residual: bool,
     region: Region,
     shared: Arc<SharedProgram>,
     immutable: bool,
@@ -692,12 +698,23 @@ struct Projection {
 }
 impl Kernel for Projection {
     fn can_run_in_place(&self, input_index: usize) -> bool {
-        input_index == 0 && self.region.k == self.region.n && self.region.rows <= self.shared.tile
+        !self.residual
+            && input_index == 0
+            && self.region.k == self.region.n
+            && self.region.rows <= self.shared.tile
     }
     fn set_constant_inputs(&mut self, flags: &[bool]) {
         self.immutable = matches!(flags, [_, true, true, true, ..]);
     }
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
+        let (inputs, skip) = if self.residual {
+            let ([_, _, _, _, skip], [out]) = (inputs, &*outputs) else {
+                return Err(error("SwiGLU residual expects five inputs and one output"));
+            };
+            (&inputs[..4], Some(residual::skip(skip, out)?))
+        } else {
+            (inputs, None)
+        };
         let ([x, weights @ ..], [y]) = (inputs, outputs) else {
             return Err(error(
                 "SwiGLU requires an activation, three weights and one output",
@@ -770,7 +787,9 @@ impl Kernel for Projection {
             let output_begin = timing.map(|_| std::time::Instant::now());
             let result = p.output.as_f32_slice().map_err(error)?;
             let valid = &result[..count * r.n];
-            if count == r.rows {
+            if let Some(skip) = skip {
+                residual::add(y, skip, Some((start * r.n, valid)))?;
+            } else if count == r.rows {
                 host::write_dense_f32(y, valid)?;
             } else {
                 let shape = [valid.len()];
@@ -794,9 +813,10 @@ impl Kernel for Projection {
                 t.output_ns.fetch_add(output_ns, Ordering::Relaxed);
                 t.calls.fetch_add(1, Ordering::Relaxed);
             }
-            self.counters
-                .staged_bytes
-                .fetch_add((values + count * r.n) * 4, Ordering::Relaxed);
+            self.counters.staged_bytes.fetch_add(
+                (values + if skip.is_some() { 0 } else { count * r.n }) * 4,
+                Ordering::Relaxed,
+            );
             self.counters.calls.fetch_add(1, Ordering::Relaxed);
             start += count;
         }
@@ -831,7 +851,7 @@ impl ExecutionProvider for MixedPrecisionProvider {
         self.host.workspace_preparation_context()
     }
     fn weight_delivery(&self, n: &Node, v: u64) -> ep::NodeWeightDelivery {
-        self.host.weight_delivery(n, v)
+        self.host.weight_delivery(&residual::host_node(n), v)
     }
     fn prepare_static_constants(
         &self,
@@ -840,10 +860,20 @@ impl ExecutionProvider for MixedPrecisionProvider {
         flags: &[bool],
         values: &[Option<ep::KernelConstantInput<'_>>],
     ) -> Result<Option<Arc<dyn std::any::Any + Send + Sync>>> {
-        self.host.prepare_static_constants(n, v, flags, values)
+        match residual::host_node(n) {
+            std::borrow::Cow::Borrowed(n) => {
+                self.host.prepare_static_constants(n, v, flags, values)
+            }
+            std::borrow::Cow::Owned(node) => self.host.prepare_static_constants(
+                &node,
+                v,
+                &flags[..flags.len().min(4)],
+                &values[..values.len().min(4)],
+            ),
+        }
     }
     fn create_node_run_state(&self, n: &Node, v: u64) -> Result<Option<Box<dyn ep::NodeRunState>>> {
-        self.host.create_node_run_state(n, v)
+        self.host.create_node_run_state(&residual::host_node(n), v)
     }
     fn supports_op(
         &self,
@@ -853,6 +883,18 @@ impl ExecutionProvider for MixedPrecisionProvider {
         d: &[DataType],
         l: &[TensorLayout],
     ) -> KernelMatch {
+        if n.domain() == nxrt_ir::RUNTIME_DOMAIN && n.op_type == residual::OP {
+            if n.inputs().len() != 5 || d.get(4) != Some(&DataType::Float32) {
+                return KernelMatch::unsupported("expected F32 SwiGLU residual at slot 4");
+            }
+            return self.host.supports_op(
+                &residual::plain(n),
+                v,
+                &s[..s.len().min(4)],
+                &d[..4],
+                &l[..l.len().min(4)],
+            );
+        }
         self.host.supports_op(n, v, s, d, l)
     }
     fn retains_model_function(
@@ -869,7 +911,9 @@ impl ExecutionProvider for MixedPrecisionProvider {
         self.host.partition_preparation_passes()
     }
     fn custom_passes(&self) -> Vec<Box<dyn OptimizationPass>> {
-        self.host.custom_passes()
+        let mut passes = self.host.custom_passes();
+        passes.push(Box::new(residual::Fuse));
+        passes
     }
     fn claim_graph(&self, g: &Graph) -> Result<Vec<nxrt_ir::NodeId>> {
         let mut ids = self.host.claim_graph(g)?;
@@ -914,6 +958,21 @@ impl ExecutionProvider for MixedPrecisionProvider {
             return self.host.get_kernel(req.node, shapes, v);
         }
         if candidate(req.graph, req.node) && req.inputs == req.node.inputs() {
+            let residual = req.node.op_type == residual::OP;
+            let host = || -> Result<Box<dyn Kernel>> {
+                if residual {
+                    let shapes = shapes
+                        .get(..4)
+                        .ok_or_else(|| error("missing residual projection weight shapes"))?;
+                    Ok(Box::new(residual::Host(self.host.get_kernel(
+                        &residual::plain(req.node),
+                        shapes,
+                        v,
+                    )?)))
+                } else {
+                    self.host.get_kernel(req.node, shapes, v)
+                }
+            };
             if let Some(region) = Region::parse(req.node, shapes)
                 && self.profile.select(&region)
             {
@@ -922,7 +981,7 @@ impl ExecutionProvider for MixedPrecisionProvider {
                 if let Some(plan) = &self.admission
                     && !plan.permits(req.node.id(), region.parameters() * 2, &key)?
                 {
-                    return self.host.get_kernel(req.node, shapes, v);
+                    return host();
                 }
                 let mut cache = self
                     .programs
@@ -952,13 +1011,14 @@ impl ExecutionProvider for MixedPrecisionProvider {
                     program
                 };
                 return Ok(Box::new(Projection {
+                    residual,
                     region,
                     shared,
                     immutable: true,
                     counters: self.counters.clone(),
                 }));
             }
-            return self.host.get_kernel(req.node, shapes, v);
+            return host();
         }
         self.host.get_graph_kernel(req, shapes, v)
     }
@@ -1010,6 +1070,10 @@ impl ExecutionProvider for MixedPrecisionProvider {
     }
 }
 fn candidate(g: &Graph, n: &Node) -> bool {
+    if n.op_type == residual::OP {
+        return matches!(n.inputs(),[_,_,_,_,Some(skip)] if g.value(*skip).dtype()==DataType::Float32)
+            && candidate(g, &residual::plain(n));
+    }
     let [Some(x), Some(gate), Some(up), Some(down), biases @ ..] = n.inputs() else {
         return false;
     };
@@ -1209,7 +1273,8 @@ mod tests {
                 n: K,
                 formats: [Format::Q4_0; 3],
             };
-            let projection = Projection {
+            let mut projection = Projection {
+                residual: false,
                 region,
                 shared: shared.clone(),
                 immutable: true,
@@ -1244,6 +1309,22 @@ mod tests {
             )
             .with_byte_offset(4);
             projection.execute(&[x, w, w, w], &mut [y])?;
+            let mut fused = vec![f32::NAN; rows * K + 2];
+            let y = TensorMut::new(
+                ep::DevicePtrMut(fused.as_mut_ptr().cast()),
+                DataType::Float32,
+                &shape,
+                &strides,
+                DeviceId::cpu(),
+            )
+            .with_byte_offset(4);
+            projection.residual = true;
+            assert!(!projection.can_run_in_place(0));
+            projection.execute(&[x, w, w, w, x], &mut [y])?;
+            assert!(fused[0].is_nan() && fused[rows * K + 1].is_nan());
+            for ((v, a), b) in data.iter().zip(&out[1..]).zip(&fused[1..]) {
+                assert_eq!(v + a, *b);
+            }
             assert!(out[0].is_nan() && out[rows * K + 1].is_nan());
             for (value, result) in data.iter().zip(&out[1..]) {
                 let expected = value * value / (1. + (-value).exp());
@@ -1261,10 +1342,10 @@ mod tests {
             assert_eq!(p.output.base_address(), programs[0].output.base_address());
             assert_ne!(p.input.base_address(), p.output.base_address());
         }
-        assert_eq!(counters.snapshot(), (1, 15, 893));
-        assert_eq!(counters.staged_bytes(), 893 * K * 8);
+        assert_eq!(counters.snapshot(), (1, 30, 1786));
+        assert_eq!(counters.staged_bytes(), 893 * K * (8 + 4));
         let [prefill, decode] = counters.timings().unwrap();
-        assert_eq!((prefill[0], decode[0]), (13, 2));
+        assert_eq!((prefill[0], decode[0]), (26, 4));
         assert!(prefill[2] > 0 && decode[2] > 0);
         Ok(())
     }
@@ -1296,10 +1377,8 @@ mod tests {
         assert_eq!(executed_rows(182, 128, false), 192);
     }
 
-    #[test]
-    fn crossover_accounts_for_dispatch_staging_and_weight_storage() {
-        let (op, mut shapes) = fixture();
-        let p = Profile {
+    fn profile() -> Profile {
+        Profile {
             tile_rows: std::num::NonZeroUsize::new(128).unwrap(),
             min_rows: std::num::NonZeroUsize::MIN,
             host_gflops: 500.,
@@ -1309,7 +1388,24 @@ mod tests {
             dispatch_us: 160.,
             staging_gb_s: 20.,
             max_program_bytes: 64 << 20,
-        };
+        }
+    }
+
+    #[test]
+    #[ignore = "constructing the mixed provider probes the Neural Engine"]
+    fn residual_state_inventory_uses_the_registered_host_projection() {
+        let host = Arc::new(nxrt_ep_cpu::CpuExecutionProvider::new().unwrap());
+        let provider = MixedPrecisionProvider::new(host, profile()).unwrap();
+        let (mut op, _) = fixture();
+        op.op_type = residual::OP.into();
+        op.extend_inputs([Some(ValueId(5))]);
+        assert!(provider.create_node_run_state(&op, 1).unwrap().is_none());
+    }
+
+    #[test]
+    fn crossover_accounts_for_dispatch_staging_and_weight_storage() {
+        let (op, mut shapes) = fixture();
+        let p = profile();
         let long = Region::parse(&op, &shapes).unwrap();
         assert!(p.select(&long));
         assert!(

@@ -854,6 +854,7 @@ fn run_probe() -> anyhow::Result<()> {
                 | "PackedGroupedMatMul"
                 | "BlockQuantizedMatMul"
                 | "BlockQuantizedSwiGLU"
+                | "BlockQuantizedSwiGLUResidual"
                 | "SoftmaxFirstRoutedMoE"
         ) {
             let attributes = node
