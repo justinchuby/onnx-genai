@@ -576,12 +576,20 @@ jobs:
         if: ${{ !cancelled() }}
         run: python3 scripts/check_documented_commands.py
 
-      # A documented environment variable that nothing parses produces no error
-      # and no effect, so the mistake survives indefinitely. `device_policy`
-      # went months that way (#678). This makes the gap a CI failure.
-      - name: Check documented environment variables are implemented
+      # Check both directions: documented knobs must exist, and new runtime
+      # readers must declare what they do instead of growing the legacy list.
+      - name: Check environment variable documentation and reader registry
         if: ${{ !cancelled() }}
-        run: python3 .github/scripts/verify_documented_env_vars.py
+        env:
+          ENV_REGISTRY_BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          python3 -m unittest discover -s .github/scripts -p test_env_var_registry.py
+          if [ -n "$ENV_REGISTRY_BASE" ]; then
+            git fetch --no-tags --depth=1 origin "$ENV_REGISTRY_BASE"
+            python3 .github/scripts/verify_documented_env_vars.py --base "$ENV_REGISTRY_BASE"
+          else
+            python3 .github/scripts/verify_documented_env_vars.py
+          fi
 
       # A `#[test]` added to a CUDA target without an ignore runs on every
       # machine that has no GPU. The authoritative check for this is

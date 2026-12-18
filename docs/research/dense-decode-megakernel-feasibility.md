@@ -600,7 +600,7 @@ The **kernel is kept** (proven byte-exact, portability-gated) because it is the 
 prologue/epilogue (the bf16 analogue of `CudaSkipRmsNormMatMulFusion`, which keeps the reduction
 distributed across the GEMV's CTAs instead of a standalone single-CTA launch) — a larger GEMV-kernel
 job, not this fold. The fold itself is **retained behind `ONNX_GENAI_CUDA_ENABLE_SKIP_RMSNORM_FUSION`
-(default OFF)** purely for A/B and for a future bandwidth-bound device where the multi-CTA-Add-vs-single-CTA-skip
+(default OFF, requires a `bench-tuning` build today)** purely for A/B and for a future bandwidth-bound device where the multi-CTA-Add-vs-single-CTA-skip
 trade may flip. **No production regression: the default binary is unchanged (47.77 tok/s == baseline).**
 
 ---

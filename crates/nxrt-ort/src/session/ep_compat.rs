@@ -117,7 +117,7 @@ impl EpCapabilities {
 
 /// How an EP is appended to ORT session options. Variants carry only opaque
 /// data; the append FFI lives in `session.rs`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum AppendStrategy {
     /// CPU / no-op (the host provider is implicit in ORT).
     HostDefault,
@@ -161,6 +161,10 @@ pub struct ResolvedEp {
 }
 
 impl ResolvedEp {
+    pub(super) fn same_configuration_as(&self, other: &Self) -> bool {
+        self.selection == other.selection && self.strategy == other.strategy
+    }
+
     /// A strict provider must NOT silently fall back to CPU on load failure.
     /// Explicit CUDA and self-registering plugin EPs are strict.
     #[cfg(test)]
@@ -246,11 +250,7 @@ pub fn selectable_execution_providers() -> Vec<&'static str> {
     {
         names.push("metal");
     }
-    if runtime_config()
-        .qnn_ep_lib
-        .as_ref()
-        .is_some_and(|library| library.is_file())
-    {
+    if std::path::Path::new(qnn_plugin_library_name()).is_file() {
         names.push("qnn");
     }
     names
@@ -385,15 +385,10 @@ pub fn resolve_execution_provider(selection: &EpSelection) -> ResolvedEp {
                 &[],
             ),
             strategy: AppendStrategy::PluginLibrary {
-                lib: qnn_plugin_library_path(),
+                lib: PathBuf::from(qnn_plugin_library_name()),
                 registration_name: "onnxruntime_qnn_ep".to_string(),
                 options: qnn_provider_options(selection),
-                device: Some(
-                    runtime_config()
-                        .qnn_device
-                        .clone()
-                        .unwrap_or_else(|| "NPU".to_string()),
-                ),
+                device: Some("NPU".to_string()),
             },
             graph_capture_env: false,
             transitional_webgpu: false,
@@ -408,13 +403,6 @@ pub fn resolve_execution_provider(selection: &EpSelection) -> ResolvedEp {
             transitional_webgpu: false,
         },
     }
-}
-
-fn qnn_plugin_library_path() -> PathBuf {
-    runtime_config()
-        .qnn_ep_lib
-        .clone()
-        .unwrap_or_else(|| PathBuf::from(qnn_plugin_library_name()))
 }
 
 fn qnn_plugin_library_name() -> &'static str {
@@ -437,66 +425,20 @@ fn qnn_htp_backend_library_name() -> &'static str {
     }
 }
 
-fn qnn_default_backend_path() -> PathBuf {
-    if let Some(path) = runtime_config().qnn_backend_path.clone() {
-        return path;
-    }
-    if let Some(parent) = runtime_config()
-        .qnn_ep_lib
-        .as_ref()
-        .and_then(|path| path.parent())
-    {
-        return parent.join(qnn_htp_backend_library_name());
-    }
-    PathBuf::from(qnn_htp_backend_library_name())
-}
-
 fn qnn_provider_options(selection: &EpSelection) -> Vec<(String, String)> {
-    let config = runtime_config();
     let mut options = selection
         .options
         .iter()
         .map(|(key, value)| (key.clone(), value.clone()))
         .collect::<Vec<_>>();
 
-    let has_backend_path = provider_option_exists(&options, "backend_path");
-    let has_backend_type = provider_option_exists(&options, "backend_type");
-    if !has_backend_path && !has_backend_type {
-        if let Some(backend_type) = &config.qnn_backend_type {
-            options.push(("backend_type".to_string(), backend_type.clone()));
-        } else {
-            options.push((
-                "backend_path".to_string(),
-                qnn_default_backend_path().display().to_string(),
-            ));
-        }
+    if !options.iter().any(|(key, _)| {
+        key.eq_ignore_ascii_case("backend_path") || key.eq_ignore_ascii_case("backend_type")
+    }) {
+        options.push((
+            "backend_path".to_string(),
+            qnn_htp_backend_library_name().to_owned(),
+        ));
     }
-    push_qnn_option_if_absent(
-        &mut options,
-        "htp_performance_mode",
-        &config.qnn_performance_mode,
-    );
-    push_qnn_option_if_absent(&mut options, "vtcm_mb", &config.qnn_vtcm_mb);
-    push_qnn_option_if_absent(&mut options, "htp_arch", &config.qnn_htp_arch);
-    push_qnn_option_if_absent(&mut options, "soc_model", &config.qnn_soc_model);
-    push_qnn_option_if_absent(&mut options, "device_id", &config.qnn_device_id);
     options
-}
-
-fn push_qnn_option_if_absent(
-    options: &mut Vec<(String, String)>,
-    key: &str,
-    value: &Option<String>,
-) {
-    if let Some(value) = value
-        && !provider_option_exists(options, key)
-    {
-        options.push((key.to_string(), value.clone()));
-    }
-}
-
-fn provider_option_exists(options: &[(String, String)], key: &str) -> bool {
-    options
-        .iter()
-        .any(|(existing, _)| existing.eq_ignore_ascii_case(key))
 }

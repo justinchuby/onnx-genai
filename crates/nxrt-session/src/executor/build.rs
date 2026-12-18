@@ -4313,40 +4313,35 @@ impl Executor {
         padded
     }
 
-    /// Emit the attribution for a padded-capacity decline. Gated behind
-    /// `ONNX_GENAI_CUDA_DEBUG_MASK_CAPACITY` so the default path stays silent,
-    /// matching the RMSNorm-fold attribution added in #1671.
+    /// Attribute a padded-capacity decline without walking the cone on the hot path
+    /// unless debug logging is enabled.
     fn report_padded_capacity_decline(&self, input: ValueId) {
-        if !std::env::var("ONNX_GENAI_CUDA_DEBUG_MASK_CAPACITY").is_ok_and(|v| v != "0") {
+        if !tracing::enabled!(tracing::Level::DEBUG) {
             return;
         }
         let offenders = self.padded_capacity_offenders(input);
         if offenders.is_empty() {
             return;
         }
-        eprintln!(
-            "mask_capacity_decline: non-capacity-aware consumer(s) {}",
-            offenders.join(", ")
-        );
         // The direct-consumer list only explains the fast path. When the
         // topology-gated fallbacks also declined, name the reason each gave.
         // `Disqualify` drives static freezing; `Allow` is the weaker
         // decode-freeze-safe classification that actually decides whether a
         // single-token decode step may still capture, so report both.
         let mask_index = MaskConeIndex::new(&self.graph);
-        if let Err(reason) =
-            mask_index.mask_cone_walk(&self.graph, input, ShapeConsumptionPolicy::Disqualify)
-        {
-            eprintln!("mask_capacity_decline: static freeze rejected: {reason}");
-        }
-        match mask_index.mask_cone_walk(&self.graph, input, ShapeConsumptionPolicy::Allow) {
-            Err(reason) => {
-                eprintln!("mask_capacity_decline: decode-freeze-safe rejected: {reason}")
-            }
-            Ok(_) => eprintln!(
-                "mask_capacity_decline: decode-freeze-safe HOLDS (capture may still proceed)"
-            ),
-        }
+        let static_rejection = mask_index
+            .mask_cone_walk(&self.graph, input, ShapeConsumptionPolicy::Disqualify)
+            .err();
+        let decode_rejection = mask_index
+            .mask_cone_walk(&self.graph, input, ShapeConsumptionPolicy::Allow)
+            .err();
+        tracing::debug!(
+            input = ?input,
+            ?offenders,
+            static_rejection = ?static_rejection,
+            decode_rejection = ?decode_rejection,
+            "padded-capacity binding declined"
+        );
     }
 
     #[cfg(test)]

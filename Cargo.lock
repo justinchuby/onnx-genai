@@ -2778,6 +2778,7 @@ dependencies = [
  "nxrt-shape-inference",
  "nxrt-virtual-memory",
  "thiserror 2.0.21",
+ "tracing",
 ]
 
 [[package]]
@@ -3390,6 +3391,7 @@ dependencies = [
  "sha2",
  "smallvec",
  "thiserror 2.0.21",
+ "tracing",
 ]
 
 [[package]]
