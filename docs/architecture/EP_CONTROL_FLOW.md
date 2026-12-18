@@ -49,6 +49,10 @@ new body specialization, including mixed placement where supported.
 Configure the allocator before sharing the execution context; `with_memory`
 returns an error rather than splitting an already-shared resource family.
 
+Provider passes, post-pass EPContext handling, and local function legalization
+run during graph preparation. Plan assembly takes the prepared graph and its
+selected provider under the same artifact transaction.
+
 `NestedGraphPolicy::PreserveForOwner` prevents ORT's innermost-first partitioning
 from replacing body operators before the owner can match them. The plugin
 leaves nested callbacks intact and queries the complete outer graph. An
