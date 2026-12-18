@@ -1018,6 +1018,320 @@ fn run_audio_case_for(
 }
 
 #[test]
+fn qwen2a_fixed_mel_projector_matches_scalar_oracle_and_counts() {
+    let mut b = MmprojBuilder::new();
+    b.bool("clip.has_vision_encoder", true);
+    b.bool("clip.has_audio_encoder", true);
+    b.str("clip.projector_type", "qwen2.5o");
+    for (field, value) in [
+        ("num_mel_bins", 1),
+        ("embedding_length", 2),
+        ("attention.head_count", 1),
+        ("block_count", 1),
+        ("projection_dim", 1),
+    ] {
+        b.u32(&format!("clip.audio.{field}"), value);
+    }
+    let conv1 = [0.2, 0.6, -0.3, -0.5, 0.1, 0.4];
+    let conv2 = [
+        0.1, 0.4, -0.2, 0.0, -0.5, 0.2, -0.3, 0.1, 0.6, 0.2, 0.3, -0.4,
+    ];
+    let bias1 = [0.09, -0.04];
+    let bias2 = [-0.08, 0.12];
+    let pos = [[0.10, -0.07], [-0.13, 0.04], [0.05, 0.06], [0.02, -0.09]];
+    let mut add = |name, shape: &[usize], values: &[f64]| {
+        let bytes = values
+            .iter()
+            .flat_map(|x| (*x as f32).to_le_bytes())
+            .collect();
+        b.tensors
+            .push((name, 0, shape.iter().map(|&x| x as u64).collect(), bytes));
+    };
+    add("a.conv1d.1.weight".into(), &[2, 1, 3], &conv1);
+    add("a.conv1d.2.weight".into(), &[2, 2, 3], &conv2);
+    add("a.conv1d.1.bias".into(), &[2, 1], &bias1);
+    add("a.conv1d.2.bias".into(), &[2, 1], &bias2);
+    add("a.position_embd.weight".into(), &[4, 2], &pos.concat());
+    add(
+        "a.blk.0.attn_q.weight".into(),
+        &[2, 2],
+        &[0.2, -0.3, 0.4, 0.5],
+    );
+    add(
+        "a.blk.0.attn_k.weight".into(),
+        &[2, 2],
+        &[-0.3, 0.7, 0.8, -0.2],
+    );
+    add(
+        "a.blk.0.attn_v.weight".into(),
+        &[2, 2],
+        &[0.4, -0.5, 0.6, 0.3],
+    );
+    add(
+        "a.blk.0.attn_out.weight".into(),
+        &[2, 2],
+        &[0.5, 0.2, -0.3, 0.4],
+    );
+    add("mm.a.fc.weight".into(), &[1, 2], &[0.3, -0.4]);
+    add("mm.a.fc.bias".into(), &[1], &[0.2]);
+    for stem in ["a.blk.0.ln1", "a.blk.0.ln2", "a.post_ln"] {
+        b.add_ones(&format!("{stem}.weight"), &[2]);
+        b.add_zeros(&format!("{stem}.bias"), &[2]);
+    }
+    for stem in ["attn_q", "attn_v", "attn_out", "ffn_up", "ffn_down"] {
+        b.add_zeros(&format!("a.blk.0.{stem}.bias"), &[2]);
+    }
+    for stem in ["ffn_up", "ffn_down"] {
+        b.add_zeros(&format!("a.blk.0.{stem}.weight"), &[2, 2]);
+    }
+    b.add_ones("mm.0.weight", &[2, 2]);
+    b.add_ones("mm.2.weight", &[1, 2]);
+
+    fn gelu(x: f64) -> f64 {
+        let z = x / std::f64::consts::SQRT_2;
+        let mut term = z;
+        let mut sum = term;
+        for n in 1..16 {
+            term *= -z * z / n as f64;
+            sum += term / (2 * n + 1) as f64;
+        }
+        x * 0.5 * (1.0 + 2.0 * sum / std::f64::consts::PI.sqrt())
+    }
+    fn norm([a, b]: [f64; 2]) -> [f64; 2] {
+        let half_difference = (a - b) / 2.0;
+        let scaled = half_difference / (half_difference * half_difference + 1e-5).sqrt();
+        [scaled, -scaled]
+    }
+    fn linear(x: [f64; 2], w: [[f64; 2]; 2]) -> [f64; 2] {
+        w.map(|[a, b]| a * x[0] + b * x[1])
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let (policy, opened) = b.build_source(dir.path(), "qwen2a-fixed-mel.gguf");
+    let source = opened.admit_and_map(policy.clone(), || Ok(())).unwrap();
+    let index = source.gguf_index().unwrap();
+    let Err(error) = audio_mmproj::build(&index, opts()) else {
+        panic!("a successful projector build must not enable ordinary GGUF serving admission");
+    };
+    assert!(
+        error.to_string().contains("exact feature counts"),
+        "{error}"
+    );
+    for (file, key, shape) in [
+        ("extra-norm.gguf", "a.blk.0.norm_out.weight", &[2][..]),
+        ("extra-conv.gguf", "a.blk.0.conv_dw.weight", &[2, 1, 3][..]),
+    ] {
+        let mut malformed = MmprojBuilder {
+            facts: b.facts.clone(),
+            tensors: b.tensors.clone(),
+        };
+        malformed.add_ones(key, shape);
+        let (policy, opened) = malformed.build_source(dir.path(), file);
+        let source = opened.admit_and_map(policy, || Ok(())).unwrap();
+        let index = source.gguf_index().unwrap();
+        let Err(error) = audio_mmproj::build_qwen2a_for_mel_frames(&index, opts(), 6) else {
+            panic!("Qwen2A must refuse nonreference block tensor {key}");
+        };
+        let message = error.to_string();
+        assert!(
+            message.contains(key) && message.contains("Qwen2A transformer"),
+            "{message}"
+        );
+    }
+    for frames in [0, 2, 9] {
+        let Err(error) = audio_mmproj::build_qwen2a_for_mel_frames(&index, opts(), frames) else {
+            panic!("frame count {frames} is outside the position or pooling bounds");
+        };
+        assert!(
+            error.to_string().contains("a.position_embd.weight"),
+            "{error}"
+        );
+    }
+    for frames in 3..=8 {
+        let mel: Vec<_> = (0..frames)
+            .map(|t| ((t as f64 + 0.2) * 1.31).sin() * 0.8)
+            .collect();
+        let pad = |i: usize, k: usize| (i + k).checked_sub(1);
+        let stem1: Vec<[f64; 2]> = (0..frames)
+            .map(|t| {
+                std::array::from_fn(|c| {
+                    gelu(
+                        bias1[c]
+                            + (0..3)
+                                .map(|k| {
+                                    conv1[c * 3 + k]
+                                        * pad(t, k).and_then(|p| mel.get(p)).copied().unwrap_or(0.0)
+                                })
+                                .sum::<f64>(),
+                    )
+                })
+            })
+            .collect();
+        let hidden: Vec<[f64; 2]> = (0..frames.div_ceil(2))
+            .map(|t| {
+                std::array::from_fn(|c| {
+                    let mut z = bias2[c];
+                    for ch in 0..2 {
+                        for k in 0..3 {
+                            if let Some(row) = pad(2 * t, k).and_then(|p| stem1.get(p)) {
+                                z += conv2[(c * 2 + ch) * 3 + k] * row[ch];
+                            }
+                        }
+                    }
+                    gelu(z) + pos[t][c]
+                })
+            })
+            .collect();
+        let normalized: Vec<_> = hidden.iter().copied().map(norm).collect();
+        let encoded: Vec<_> = hidden
+            .iter()
+            .zip(&normalized)
+            .map(|(h, &x)| {
+                let q = linear(x, [[0.2, -0.3], [0.4, 0.5]]);
+                let (mut value, mut total) = ([0.0; 2], 0.0);
+                for &y in &normalized {
+                    let k = linear(y, [[-0.3, 0.7], [0.8, -0.2]]);
+                    let v = linear(y, [[0.4, -0.5], [0.6, 0.3]]);
+                    let score = ((q[0] * k[0] + q[1] * k[1]) / 2.0_f64.sqrt()).exp();
+                    total += score;
+                    for c in 0..2 {
+                        value[c] += score * v[c];
+                    }
+                }
+                let attention = linear(value.map(|x| x / total), [[0.5, 0.2], [-0.3, 0.4]]);
+                [h[0] + attention[0], h[1] + attention[1]]
+            })
+            .collect();
+        let expected: Vec<_> = encoded
+            .chunks_exact(2)
+            .map(|pair| {
+                let [a, b] = norm([
+                    (pair[0][0] + pair[1][0]) / 2.0,
+                    (pair[0][1] + pair[1][1]) / 2.0,
+                ]);
+                0.3 * a - 0.4 * b + 0.2
+            })
+            .collect();
+
+        let built = audio_mmproj::build_qwen2a_for_mel_frames(&index, opts(), frames).unwrap();
+        assert_eq!(built.projected_frames, expected.len());
+        let mut session = InferenceSession::builder()
+            .model_graph_with_keyed_weights(
+                built.model.artifact.graph,
+                vec![KeyedWeightFile::gguf_source(source.clone())],
+            )
+            .external_weight_mapping_admission(policy.clone())
+            .device(DevicePreference::Cpu)
+            .build()
+            .unwrap();
+        let input = Tensor::from_f32(
+            &[1, 1, frames],
+            &mel.iter().map(|&x| x as f32).collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let output = session.run(&[("input_features", &input)]).unwrap();
+        assert_eq!(output[0].shape, [expected.len(), 1], "frames={frames}");
+        for (actual, expected) in output[0].to_vec_f32().into_iter().zip(expected) {
+            assert!(
+                (f64::from(actual) - expected).abs() < 2e-5,
+                "frames={frames}: {actual} vs {expected}"
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires the original Qwen2.5-Omni F16 projector header in QWEN2A_OMNI_MMPROJ"]
+fn original_qwen2a_header_builds_the_fixed_mel_graph() {
+    use std::io::Read;
+
+    // ggml-org/Qwen2.5-Omni-3B-GGUF revision 75f1b73b657a50f5092502799457ccb4a4a1f9df.
+    let path = std::env::var_os("QWEN2A_OMNI_MMPROJ").expect("set the original projector path");
+    let mut header = Vec::new();
+    std::fs::File::open(path)
+        .unwrap()
+        .take(256 * 1024)
+        .read_to_end(&mut header)
+        .unwrap();
+    let index = nxrt_loader::gguf_index(&header, 2_623_983_328).unwrap();
+    let built =
+        audio_mmproj::build_qwen2a_for_mel_frames(&index, original_qwen2a_opts(), 2990).unwrap();
+    assert_eq!(built.model.n_mel, 128);
+    assert_eq!(built.model.executed_layers, 32);
+    assert_eq!(built.model.projected_width, 2048);
+    assert_eq!(built.projected_frames, 747);
+    // Both counts fit the learned 1,500-position capacity; only the first
+    // stays within the batch-one FP32 score feasibility budget.
+    let Err(error) =
+        audio_mmproj::build_qwen2a_for_mel_frames(&index, original_qwen2a_opts(), 2991)
+    else {
+        panic!("one more attention row must exceed the dense runtime budget");
+    };
+    let message = error.to_string();
+    assert!(
+        message.contains("1496 attention rows with 20 heads")
+            && message.contains("feasibility limit"),
+        "{message}"
+    );
+}
+
+fn original_qwen2a_opts() -> BuildOptions {
+    BuildOptions {
+        max_layers: 64,
+        max_tensors: 2048,
+        max_nodes: 8192,
+        max_inline_bytes: 2 * 1024 * 1024,
+    }
+}
+
+#[test]
+#[ignore = "requires the original full Qwen2.5-Omni F16 projector in QWEN2A_OMNI_MMPROJ"]
+fn original_qwen2a_weights_project_fixed_mel_frames_on_native_cpu() {
+    let path = std::env::var_os("QWEN2A_OMNI_MMPROJ").expect("set the original projector path");
+    let path = Path::new(&path);
+    let policy = Arc::new(Mapping);
+    let source = OpenedWeightSource::open_confined(
+        path.parent().unwrap(),
+        path.file_name().unwrap(),
+        "original-qwen2a.gguf",
+    )
+    .unwrap()
+    .admit_and_map(policy.clone(), || Ok(()))
+    .unwrap();
+    let index = source.gguf_index().unwrap();
+    for (frames, expected) in [(6, 1), (7, 2)] {
+        let built =
+            audio_mmproj::build_qwen2a_for_mel_frames(&index, original_qwen2a_opts(), frames)
+                .unwrap();
+        let mut session = InferenceSession::builder()
+            .model_graph_with_keyed_weights(
+                built.model.artifact.graph,
+                vec![KeyedWeightFile::gguf_source(source.clone())],
+            )
+            .external_weight_mapping_admission(policy.clone())
+            .device(DevicePreference::Cpu)
+            .build()
+            .unwrap();
+        let values = (0..128 * frames)
+            .map(|i| (i as f32 * 0.11).sin() * 0.4)
+            .collect::<Vec<_>>();
+        let input = Tensor::from_f32(&[1, 128, frames], &values).unwrap();
+        let zero = Tensor::from_f32(&[1, 128, frames], &vec![0.0; values.len()]).unwrap();
+        let actual = session.run(&[("input_features", &input)]).unwrap();
+        let control = session.run(&[("input_features", &zero)]).unwrap();
+        assert_eq!(actual[0].shape, [expected, 2048]);
+        let values = actual[0].to_vec_f32();
+        assert!(values.iter().all(|v| v.is_finite()));
+        assert!(
+            values
+                .iter()
+                .zip(control[0].to_vec_f32())
+                .any(|(x, y)| (x - y).abs() > 1e-4)
+        );
+    }
+}
+
+#[test]
 fn audio_mmproj_families_execute_on_native_cpu() {
     let (h, ff, proj, n_mel) = (8usize, 16usize, 12usize, 8usize);
 
@@ -1054,6 +1368,21 @@ fn audio_mmproj_families_execute_on_native_cpu() {
         b.add_ones("mm.a.norm_mid.weight", &[proj]);
         b.add_f32("mm.a.2.weight", &[proj, proj], 11, 0.05);
         run_audio_case("ultravox", &b, n_mel, 10, proj);
+
+        b.tensors.retain(|(name, ..)| name != "a.conv1d.1.bias");
+        b.add_zeros("a.conv1d.1.bias", &[h, 1]);
+        let dir = tempfile::tempdir().unwrap();
+        let (policy, opened) = b.build_source(dir.path(), "ultravox-column-bias.gguf");
+        let source = opened.admit_and_map(policy, || Ok(())).unwrap();
+        let index = source.gguf_index().unwrap();
+        let Err(error) = audio_mmproj::build(&index, opts()) else {
+            panic!("the Qwen2A column bias layout must not change Ultravox admission");
+        };
+        let message = error.to_string();
+        assert!(
+            message.contains("a.conv1d.1.bias") && message.contains("must be [hidden]"),
+            "{message}"
+        );
     }
 
     // 2. Qwen3-Audio (3-layer Conv2D stem + conv_out + 2-layer GELU MLP)
