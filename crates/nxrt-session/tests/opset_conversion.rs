@@ -364,10 +364,17 @@ fn compatible_opset_bumps_check_primary_and_additional_provider_claims() {
     assert!(
         matches!(strict, Err(SessionError::OpsetConversion { diagnostics }) if diagnostics.contains("relu") && diagnostics.contains("opset 29") && diagnostics.contains("through opset 28"))
     );
+    let order = nxrt_session::ExecutionProviderOrder::new(primary).then(cpu);
+    let auto = InferenceSession::builder()
+        .model_graph(graph.clone(), weights.clone())
+        .execution_providers(order.clone())
+        .build()
+        .unwrap();
+    assert_eq!(auto.graph().opset_import(""), Some(11));
     seen.lock().unwrap().clear();
     let mut ordered = InferenceSession::builder()
         .model_graph(graph, weights)
-        .execution_providers(nxrt_session::ExecutionProviderOrder::new(primary).then(cpu))
+        .execution_providers(order)
         .option("opset_conversion", "strict")
         .build()
         .unwrap();
@@ -383,6 +390,38 @@ fn compatible_opset_bumps_check_primary_and_additional_provider_claims() {
         ordered.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
         &[0.0, 2.0]
     );
+}
+
+#[test]
+fn configured_cpu_fallback_participates_in_opset_checks() {
+    let cpu = Arc::new(nxrt_ep_cpu::CpuExecutionProvider::new().unwrap());
+    let limited = |max_opset| {
+        Arc::new(ReluVersionProvider {
+            cpu: cpu.clone(),
+            seen: Default::default(),
+            compiled: Default::default(),
+            max_opset,
+        })
+    };
+    for (additional_limit, policy, want_opset) in
+        [(0, "strict", 29), (0, "auto", 29), (28, "auto", 11)]
+    {
+        let order =
+            nxrt_session::ExecutionProviderOrder::new(limited(0)).then(limited(additional_limit));
+        let mut session = InferenceSession::builder()
+            .model_graph(relu_graph(), Arc::new(nxrt_loader::WeightStore::new()))
+            .execution_providers(order)
+            .cpu_fallback_provider(cpu.clone())
+            .option("opset_conversion", policy)
+            .build()
+            .unwrap();
+        assert_eq!(session.graph().opset_import(""), Some(want_opset));
+        let x = Tensor::from_f32(&[2], &[-1.0, 2.0]).unwrap();
+        assert_eq!(
+            session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
+            &[0.0, 2.0]
+        );
+    }
 }
 
 #[test]

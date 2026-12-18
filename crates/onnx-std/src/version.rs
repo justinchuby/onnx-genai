@@ -466,7 +466,7 @@ impl VersionConverter {
         let mut converted = graph.clone();
         index_inline_subgraphs(&mut converted);
         validate_graph(&converted, "model")?;
-        infer_scope(&mut converted, "model", &mut report);
+        infer_scope(&mut converted, graph, "model", &mut report);
         self.convert_scope(
             &mut converted,
             Some(source),
@@ -838,14 +838,12 @@ impl VersionConverter {
                 AdaptResult::Compatible => {}
                 AdaptResult::Rewritten => {
                     rewritten = true;
-                    record_changed(graph, node_id, scope, report);
                     let inserted = graph
                         .nodes()
                         .keys()
                         .filter(|id| !before.contains(id))
                         .collect::<Vec<_>>();
                     for id in inserted {
-                        record_changed(graph, id, scope, report);
                         if is_default_domain(graph.node(id).domain()) {
                             self.convert_node(
                                 graph,
@@ -858,6 +856,8 @@ impl VersionConverter {
                                 report,
                                 false,
                             )?;
+                        } else {
+                            record_changed(graph, id, scope, None, report);
                         }
                     }
                 }
@@ -882,7 +882,6 @@ impl VersionConverter {
                         }
                         if index == primary {
                             graph.replace_node(node_id, replacement);
-                            record_changed(graph, node_id, scope, report);
                         } else {
                             let helper_source = if is_default_domain(replacement.domain()) {
                                 let Some(source) = replacement
@@ -908,7 +907,6 @@ impl VersionConverter {
                                 None
                             };
                             let inserted = graph.insert_node(replacement);
-                            record_changed(graph, inserted, scope, report);
                             if let Some(source) = helper_source {
                                 self.convert_node(
                                     graph,
@@ -921,6 +919,8 @@ impl VersionConverter {
                                     report,
                                     false,
                                 )?;
+                            } else {
+                                record_changed(graph, inserted, scope, None, report);
                             }
                         }
                     }
@@ -937,8 +937,9 @@ impl VersionConverter {
         if is_default_domain(node.domain()) && node.version.is_some() {
             graph.node_mut(node_id).set_version(None);
         }
-        if count && source_opset != target_opset {
-            record_effective_change(graph, node_id, scope, source_opset, report);
+        // Record the final node once; a recursive invocation owns each standard helper.
+        if !count || source_opset != target_opset {
+            record_changed(graph, node_id, scope, count.then_some(source_opset), report);
         }
         if count {
             if decomposed {
@@ -1027,41 +1028,18 @@ fn record_changed(
     graph: &Graph,
     node_id: NodeId,
     scope: &ConversionScope,
+    source_version: Option<u32>,
     report: &mut ConvertReport,
 ) {
     let node = graph.node(node_id);
-    let changed = ChangedNode {
+    report.changed_nodes.push(ChangedNode {
         scope: scope.label.clone(),
         node_id,
         domain: node.domain().into(),
         op_type: node.op_type.clone(),
-        source_version: None,
+        source_version,
         scope_steps: scope.steps.clone(),
-    };
-    if !report
-        .changed_nodes
-        .iter()
-        .any(|entry| entry.scope_steps == changed.scope_steps && entry.node_id == changed.node_id)
-    {
-        report.changed_nodes.push(changed);
-    }
-}
-
-fn record_effective_change(
-    graph: &Graph,
-    node_id: NodeId,
-    scope: &ConversionScope,
-    source: u32,
-    report: &mut ConvertReport,
-) {
-    record_changed(graph, node_id, scope, report);
-    if let Some(entry) = report
-        .changed_nodes
-        .iter_mut()
-        .find(|entry| entry.scope_steps == scope.steps && entry.node_id == node_id)
-    {
-        entry.source_version = Some(source);
-    }
+    });
 }
 
 fn needs_conversion(graph: &Graph, target: u32) -> bool {
@@ -1148,16 +1126,22 @@ fn index_inline_subgraphs(graph: &mut Graph) {
     }
 }
 
-fn infer_scope(graph: &mut Graph, scope: &str, report: &mut ConvertReport) {
+fn infer_scope(graph: &mut Graph, source: &Graph, scope: &str, report: &mut ConvertReport) {
     let registry = nxrt_shape_inference::InferenceRegistry::default_registry();
-    let mut inferred = graph.clone();
-    match registry.infer_graph(&mut inferred, &graph.opset_imports().clone(), nxrt_shape_inference::MergePolicy::Permissive) {
-        Ok(_) => *graph = inferred,
-        Err(error) => report.messages.push(format!("{scope}: shape inference was skipped before conversion: {error}; annotate the affected types and shapes if an adapter needs them")),
+    if let Err(error) = registry.infer_graph(
+        graph,
+        &graph.opset_imports().clone(),
+        nxrt_shape_inference::MergePolicy::Permissive,
+    ) {
+        // Inference can write partial facts before failing. Rebuild only on error.
+        *graph = source.clone();
+        index_inline_subgraphs(graph);
+        report.messages.push(format!("{scope}: shape inference was skipped before conversion: {error}; annotate the affected types and shapes if an adapter needs them"));
     }
     for (key, function) in &mut graph.model_functions {
         infer_scope(
             &mut function.body,
+            &source.model_functions[key].body,
             &format!(
                 "{scope}/function {}::{} [{}]",
                 key.domain, key.name, key.overload
