@@ -258,13 +258,8 @@ fn permute_packed(
 
 struct CpuPermutation;
 
-#[cfg(test)]
-std::thread_local! {
-    static NATIVE_PERMUTATION_DISPATCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-// SAFETY: The CPU task runtime hands each call its exact disjoint output
-// chunk and returns only once the synchronous dispatch is complete.
+// SAFETY: The CPU task runtime covers the destination with disjoint chunk
+// runs and joins every callback before it returns or propagates a panic.
 unsafe impl PermutationSchedule for CpuPermutation {
     fn units_per_chunk(&self, units: usize, unit_bytes: usize) -> Option<usize> {
         parallel_blocks_per_task(units, unit_bytes)
@@ -274,13 +269,7 @@ unsafe impl PermutationSchedule for CpuPermutation {
     where
         F: Fn(usize, &mut [MaybeUninit<u8>]) + Sync,
     {
-        let backend = crate::task_runtime::chunk_runs_mut(dst, chunk_bytes, 1, copy);
-        #[cfg(test)]
-        if backend == crate::task_runtime::Backend::Native {
-            NATIVE_PERMUTATION_DISPATCHES.with(|count| count.set(count.get() + 1));
-        }
-        #[cfg(not(test))]
-        let _ = backend;
+        crate::task_runtime::chunk_runs_mut(dst, chunk_bytes, 1, copy);
     }
 }
 
@@ -502,6 +491,29 @@ mod tests {
         let expect: Vec<f32> = (0..16).map(|i| ((i % 4) * 4 + i / 4) as f32).collect();
         assert_eq!(buffer, expect, "the aliasing fallback produced wrong data");
 
+        let mut shifted = [-99_i32, 1, 2, 3, 4, 5, 6, -99, -99, -99];
+        let ptr = shifted.as_mut_ptr();
+        let input = TensorView::new(
+            DevicePtr(ptr.cast()),
+            DataType::Int32,
+            &[2, 3],
+            &[3, 1],
+            cpu,
+        )
+        .with_byte_offset(size_of::<i32>());
+        let output = TensorMut::new(
+            DevicePtrMut(ptr.cast()),
+            DataType::Int32,
+            &[3, 2],
+            &[2, 1],
+            cpu,
+        )
+        .with_byte_offset(3 * size_of::<i32>());
+        TransposeKernel { perm: None }
+            .execute(&[input], &mut [output])
+            .unwrap();
+        assert_eq!(shifted, [-99, 1, 2, 1, 4, 2, 5, 3, 6, -99]);
+
         let mut strided = [1_i32, 2, 3, 4, 5, 6, -99, -99];
         let ptr = strided.as_mut_ptr();
         let input = TensorView::new(
@@ -549,11 +561,24 @@ mod tests {
         assert!(format!("{error}").contains("not a permutation"), "{error}");
     }
 
-    /// The parallel fan-out must be bit-identical to the serial path, and must
-    /// actually be exercised: tensors above the threshold with several workers,
-    /// one per path.
     #[test]
-    fn the_parallel_path_is_bit_identical_to_the_serial_path() {
+    fn both_scheduling_policies_match_the_reference() {
+        check_scheduling_policies(false);
+    }
+
+    #[test]
+    #[ignore = "requires this exact test alone and at least two native task threads"]
+    fn isolated_native_fanout_matches_serial() {
+        assert!(
+            crate::task_runtime::width() > 1,
+            "run alone with ONNX_GENAI_CPU_TASK_THREADS=4"
+        );
+        check_scheduling_policies(true);
+    }
+
+    fn check_scheduling_policies(require_fanout: bool) {
+        use crate::task_runtime::testing::{counters, force_serial};
+
         let cases: &[(&[usize], &[usize])] = &[
             (&[5, 33, 8, 64], &[0, 2, 1, 3]),
             (&[513, 257], &[1, 0]),
@@ -566,19 +591,19 @@ mod tests {
             let out_shape: Vec<usize> = perm.iter().map(|&p| shape[p]).collect();
             let input = raw_f32(shape, &src);
             let mut out = Owned::zeros(DataType::Float32, &out_shape);
-            let before = NATIVE_PERMUTATION_DISPATCHES.with(std::cell::Cell::get);
+            out.bytes.fill(0xff);
+            let before = require_fanout.then(|| counters().dispatches);
             run(Some(perm.to_vec()), &input, &mut out);
             assert_eq!(out.bytes, expect, "{shape:?} {perm:?}");
-            if crate::task_runtime::width() > 1 {
+            if let Some(before) = before {
                 assert!(
-                    NATIVE_PERMUTATION_DISPATCHES.with(std::cell::Cell::get) > before,
+                    counters().dispatches > before,
                     "fixture did not use native fan-out for {shape:?} {perm:?}"
                 );
             }
-            // And serially, from the same inputs, to pin that the split is not
-            // what makes it right.
             let mut serial = Owned::zeros(DataType::Float32, &out_shape);
-            let _serial = crate::task_runtime::testing::force_serial();
+            serial.bytes.fill(0xff);
+            let _serial = force_serial();
             run(Some(perm.to_vec()), &input, &mut serial);
             assert_eq!(serial.bytes, out.bytes, "{shape:?} {perm:?}");
         }

@@ -112,7 +112,8 @@ pub unsafe fn copy_permuted(
     }
     if bytes > isize::MAX as usize {
         return Err(EpError::KernelFailed(format!(
-            "Transpose: {bytes} output bytes exceed the addressable limit; reduce dimensions"
+            "Transpose: output shape {:?} needs {bytes} bytes, exceeding the addressable limit; reduce dimensions",
+            output.shape
         )));
     }
     let contiguous = output.is_contiguous();
@@ -317,16 +318,26 @@ fn blocked_2d_band(
     const TILE: usize = 64;
     let row_bytes = rows * width;
     let end_col = first_col + dst.len() / row_bytes;
-    for c0 in (first_col..end_col).step_by(TILE) {
-        for r0 in (0..rows).step_by(TILE) {
-            for c in c0..(c0 + TILE).min(end_col) {
-                for r in r0..(r0 + TILE).min(rows) {
-                    let to = (c - first_col) * row_bytes + r * width;
-                    let from = (r * cols + c) * width;
-                    copy_bytes(&mut dst[to..to + width], &src[from..from + width]);
+    let mut c0 = first_col;
+    while c0 < end_col {
+        let cn = TILE.min(end_col - c0);
+        let mut r0 = 0;
+        while r0 < rows {
+            let rn = TILE.min(rows - r0);
+            for c in c0..c0 + cn {
+                let base = (c - first_col) * row_bytes + r0 * width;
+                let run = &mut dst[base..base + rn * width];
+                for r in 0..rn {
+                    let from = ((r0 + r) * cols + c) * width;
+                    copy_bytes(
+                        &mut run[r * width..(r + 1) * width],
+                        &src[from..from + width],
+                    );
                 }
             }
+            r0 += TILE;
         }
+        c0 += cn;
     }
 }
 
