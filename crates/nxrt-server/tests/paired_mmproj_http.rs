@@ -90,7 +90,7 @@ async fn native_paired_image_http_uses_real_chunks_without_vocab_marker_and_stre
         assert_eq!(preview["media_spans"][0]["feature_positions"], 4);
         let prompt = preview["prompt"].as_str().unwrap();
         assert!(prompt.contains("<__media__>"));
-        assert!(!prompt.contains("NXRT_MEDIA_"));
+        assert!(!prompt.contains("<__media_nxrt_"));
         let offset = preview["media_spans"][0]["byte_offset"].as_u64().unwrap() as usize;
         assert!(prompt[offset..].starts_with("<__media__>"));
         let (status, wire) = post(router.clone(), body(wide, false)).await;

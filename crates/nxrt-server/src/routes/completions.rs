@@ -5437,8 +5437,9 @@ mod measured_tool_delivery_tests {
 fn fresh_media_boundary() -> anyhow::Result<String> {
     let mut bytes = [0u8; 16];
     getrandom::fill(&mut bytes).map_err(|e|anyhow::anyhow!("cannot obtain unpredictable media-boundary entropy: {e}; restore OS randomness before rendering media"))?;
+    // Let templates recognize media while still proving the span's origin.
     Ok(format!(
-        "NXRT_MEDIA_{}",
+        "<__media_nxrt_{}__>",
         bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()
     ))
 }
@@ -5507,6 +5508,37 @@ mod structured_media_span_tests {
         assert!(
             verified_media_chunks(&a, &first, &format!("changed{probe}suffix"), &probe).is_err()
         );
+    }
+
+    #[test]
+    fn structured_media_probe_uses_the_template_visible_marker_syntax() {
+        let request: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model":"paired",
+            "messages":[{"role":"user","content":[
+                {"type":"text","text":"caption"},
+                {"type":"image_url","image_url":{"url":"data:image/png;base64,AA=="}}
+            ]}]
+        }))
+        .unwrap();
+        let template = ChatTemplate::builtin_default().with_source_override(
+            "{% set parts = messages[0].content.split('<__media_') %}\
+             {% if parts|length == 2 and parts[1].endswith('__>') %}\
+             [INST]<__media_{{ parts[1] }}{{ parts[0] }}[/INST]\
+             {% else %}{{ messages[0].content }}{% endif %}",
+        );
+        let context = PromptContext {
+            processor_validation: ProcessorValidation::Standalone,
+            reasoning_defaults: None,
+            chat_template: Some(&template),
+            response_template: None,
+            tool_protocol: None,
+            image_placeholder: None,
+            generation_defaults: None,
+            default_reasoning_effort: None,
+        };
+        let (before, after) = render_verified_image_chunks(&request, &context).unwrap();
+        assert_eq!(before, "[INST]");
+        assert_eq!(after, "caption[/INST]");
     }
 }
 
