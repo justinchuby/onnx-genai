@@ -2895,6 +2895,7 @@ version = "0.1.0-dev.8"
 dependencies = [
  "half",
  "libloading 0.8.9",
+ "memmap2",
  "nxrt-cost-model",
  "nxrt-ep-api",
  "nxrt-ep-cpu",
@@ -2906,6 +2907,7 @@ dependencies = [
  "nxrt-session",
  "nxrt-shape-inference",
  "sha2",
+ "tempfile",
  "thiserror 2.0.21",
  "tracing",
  "windows-sys 0.61.2",

@@ -199,6 +199,90 @@ fn f16_bytes_to_f32_vec(bytes: &[u8]) -> Vec<f32> {
         .collect()
 }
 
+#[cfg(all(windows, target_arch = "aarch64"))]
+#[test]
+#[ignore = "requires signed Qualcomm QAIRT HTP and FastRPC read-only DMA imports"]
+fn htp_real_hardware_mapped_context_holds_file_until_last_graph() {
+    const ROWS: usize = 32;
+    const K: usize = 512;
+    const N: usize = 2048;
+    let runtime = QnnRuntime::new(
+        QnnConfig::htp()
+            .with_library_dir(qnn_lib_dir())
+            .with_htp(|h| {
+                h.precision = HtpPrecision::Float16;
+                h.performance_mode = HtpPerformanceMode::Balanced;
+            }),
+    )
+    .expect("initialize the signed HTP provider");
+    let mut g = Graph::new();
+    g.ensure_opset_import("", 29);
+    let x = add_val(&mut g, "x", DataType::Float16, &[1, ROWS, K]);
+    let weights: Vec<f32> = (0..K * N)
+        .map(|i| ((i * 19 + (i / N) * 11) as i32 % 251 - 125) as f32 / 1024.)
+        .collect();
+    let w = add_f16_init(&mut g, "w", &[K, N], &weights);
+    let y = add_val(&mut g, "y", DataType::Float16, &[1, ROWS, N]);
+    g.insert_node(Node::new(
+        NodeId(0),
+        "MatMul",
+        vec![Some(x), Some(w)],
+        vec![y],
+    ));
+    g.set_inputs(vec![x]);
+    g.set_outputs(vec![y]);
+    g.validate().expect("valid standard ONNX projection");
+
+    let context = QnnSharedContext::new(Arc::clone(&runtime)).unwrap();
+    let partitions = partition_graph(&context, &g, None, false).unwrap();
+    let [partition] = partitions.as_slice() else {
+        panic!("expected one HTP partition");
+    };
+    let name = "mapped_context_projection".to_owned();
+    let compiled = compile_partition(&context, &g, None, partition, name.clone()).unwrap();
+    let inputs = compiled.input_specs().to_vec();
+    let outputs = compiled.output_specs().to_vec();
+    let folder = tempfile::tempdir().expect("create isolated context directory");
+    let path = folder.path().join("projection.bin");
+    std::fs::write(&path, context.serialize_binary().unwrap()).expect("write native HTP context");
+    drop(compiled);
+    drop(context);
+
+    let copied = QnnSharedContext::from_binary_file(Arc::clone(&runtime), &path).unwrap();
+    let copied =
+        QnnCompiledGraphKernel::new(copied, name.clone(), inputs.clone(), outputs.clone()).unwrap();
+    let mapped = QnnSharedContext::from_mapped_binary_file(runtime, &path)
+        .expect("load the native context with real read-only DMA imports");
+    let mapped_kernel =
+        QnnCompiledGraphKernel::new(Arc::clone(&mapped), name, inputs, outputs).unwrap();
+    drop(mapped);
+    let open_for_write = || std::fs::OpenOptions::new().write(true).open(&path);
+    assert_eq!(
+        open_for_write().unwrap_err().raw_os_error(),
+        Some(windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION as i32),
+        "the live graph must retain the Windows file-sharing lease",
+    );
+    for seed in [11, 37] {
+        let x: Vec<_> = (0..ROWS * K)
+            .flat_map(|i| {
+                half::f16::from_f32(((i * seed % 251) as f32 - 125.) / 256.).to_le_bytes()
+            })
+            .collect();
+        let (mut reference, mut actual) = (vec![0xff; ROWS * N * 2], vec![0xff; ROWS * N * 2]);
+        copied.execute_raw(&[&x], &mut [&mut reference]).unwrap();
+        mapped_kernel
+            .execute_raw(&[&x], &mut [&mut actual])
+            .unwrap();
+        assert!(f16_bytes_to_f32_vec(&actual).iter().all(|v| v.is_finite()));
+        assert!(
+            actual == reference,
+            "mapped projection changed device outputs for seed {seed}"
+        );
+    }
+    drop(mapped_kernel);
+    open_for_write().expect("the last graph did not release its mapped context and file lease");
+}
+
 #[test]
 #[ignore = "requires Qualcomm QAIRT QnnHtp.dll + Hexagon NPU hardware"]
 fn htp_real_hardware_broadcasts_a_rank_zero_constant() {

@@ -427,6 +427,10 @@ impl<'g> MatchSession<'g> {
         self.match_at_where(pattern, root, options, |_| Ok(true))
     }
 
+    pub(crate) fn has_lexical_capture(&self, value: ValueId) -> bool {
+        self.scopes[0].capture_owners.contains_key(&value)
+    }
+
     /// Check the exact region of a proposed rewrite in this session's root
     /// graph. Use this when one rewrite combines multiple structural matches.
     /// `retained` lists outputs still produced by the replacement.

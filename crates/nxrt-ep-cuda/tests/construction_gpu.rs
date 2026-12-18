@@ -562,6 +562,44 @@ fn transpose_tiled_strided_and_generic_plans_match_reference() {
     ignore = "requires CUDA device; enable the gpu-tests feature on a CUDA runner"
 )]
 #[test]
+fn transpose_moving_only_unit_axes_is_a_zero_copy_view() {
+    let ep = require_cuda();
+    let view_of = |shape: &[usize], perm: &[i64]| {
+        let out_shape = perm
+            .iter()
+            .map(|&axis| shape[axis as usize])
+            .collect::<Vec<_>>();
+        let kernel = build_movement_kernel(
+            &ep,
+            "Transpose",
+            &[shape.to_vec()],
+            std::slice::from_ref(&out_shape),
+            &[("perm", Attribute::Ints(perm.to_vec()))],
+        );
+        let strides = nxrt_ir::compute_contiguous_strides(shape).unwrap();
+        let input = TensorView::new(
+            nxrt_ep_api::DevicePtr(0x1000 as *const std::ffi::c_void),
+            DataType::Float32,
+            shape,
+            &strides,
+            ep.device_id(),
+        );
+        kernel.view_outputs(std::slice::from_ref(&input), &[out_shape], 1)
+    };
+    // Decode-time [1, 1, C] -> [1, C, 1]: same bytes, contiguous output.
+    let views = view_of(&[1, 1, 6], &[0, 2, 1]).expect("unit-axis transpose aliases");
+    assert_eq!(views[0].shape, vec![1, 6, 1]);
+    assert_eq!(views[0].strides, vec![6, 1, 1]);
+    assert_eq!(views[0].byte_offset, 0);
+    // Reordering two non-unit axes moves data.
+    assert!(view_of(&[1, 2, 3], &[0, 2, 1]).is_none());
+}
+
+#[cfg_attr(
+    not(feature = "gpu-tests"),
+    ignore = "requires CUDA device; enable the gpu-tests feature on a CUDA runner"
+)]
+#[test]
 fn slice_widened_scalar_and_reversed_plans_match_reference() {
     let ep = require_cuda();
     let (rows, cols) = (5usize, 96usize);

@@ -8,7 +8,7 @@ use nxrt_ir::{
     gguf_functions::{self, VerifiedGgufOp},
 };
 
-use crate::hip::HipKernel;
+use crate::hip::{HipKernel, overlaps, ptr_arg};
 
 const TILE_LANES: u32 = 32;
 const THREADS: u32 = 256;
@@ -194,8 +194,7 @@ impl Kernel for Projection {
         let mut w_ptr = w.data_ptr::<c_void>();
         let mut y_ptr = y.data_ptr_mut::<c_void>();
         for (src_ptr, bytes) in [(x_ptr, x.byte_size()), (w_ptr, w.byte_size())] {
-            let (src, dst) = (src_ptr.addr(), y_ptr.addr());
-            if (src <= dst && dst - src < bytes) || (dst < src && src - dst < y.byte_size()) {
+            if overlaps(src_ptr.addr(), bytes, y_ptr.addr(), y.byte_size()) {
                 return Err(EpError::KernelFailed(
                     "AMD GPU Q8_0 projection output overlaps an input; bind disjoint device storage".into(),
                 ));
@@ -218,10 +217,6 @@ impl Kernel for Projection {
         // resident tensor buffers remain borrowed through launch completion.
         unsafe { self.module.launch(blocks, THREADS, &mut args) }
     }
-}
-
-fn ptr_arg<T>(arg: &mut T) -> *mut c_void {
-    std::ptr::from_mut(arg).cast()
 }
 
 #[cfg(test)]
