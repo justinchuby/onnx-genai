@@ -1725,9 +1725,8 @@ pub(crate) fn build_cpu_registry_with_resources(
         nxrt_ep_api::WorkspacePlanning::Metadata,
         Box::new(attention::StorageAttentionFactory),
     );
-    // The optimizer's exact-GELU fusion emits `com.microsoft::Gelu`; bind its
-    // CPU kernel in the same contrib domain (there is no standard-domain `Gelu`
-    // op, so it is registered only under `com.microsoft`).
+    // Keep an exact-only entry for contrib graphs with lowering disabled or
+    // opset-pinned; both domains execute the same CPU implementation.
     rec.register(
         OpKey::new("Gelu", "com.microsoft", 1),
         nxrt_ep_api::WorkspacePlanning::None,
@@ -1788,8 +1787,7 @@ pub(crate) fn build_cpu_registry_with_resources(
     // model opset.
     //
     // `ai.onnx::Gelu` was added at opset 20 with the `approximate` attribute
-    // ("none" = exact erf, "tanh" = tanh approximation). Distinct from the
-    // com.microsoft::Gelu contrib op above.
+    // ("none" = exact erf, "tanh" = tanh approximation).
     rec.register(
         OpKey::new("Gelu", "", 20),
         nxrt_ep_api::WorkspacePlanning::None,
