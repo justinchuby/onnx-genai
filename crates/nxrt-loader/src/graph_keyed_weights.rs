@@ -12,6 +12,8 @@ use crate::{ExternalMappingAdmission, KeyedWeightFile, LoaderError, OnnxLoadLimi
 /// dtype and physical shape. Such references retain the same original byte
 /// window; graph-local ValueIds are never inserted into the root store table.
 /// Explicit external windows must already belong to one supplied container.
+/// Call nodes receive only the specializations verified against their
+/// effective model-local function catalog.
 /// This function owns its candidates: failure never publishes a partial graph
 /// or mutates the caller's admitted sources. It does not compile/execute IR.
 /// Limits bound graph traversal and inline bytes, not retroactive allocation.
@@ -33,6 +35,7 @@ pub fn bind_graph_keyed_weights(
     };
     binding.bind_body(&mut graph, 0, true)?;
     binding.keyed.finish()?;
+    graph.refresh_model_function_specializations();
     Ok((graph, Arc::new(binding.store)))
 }
 

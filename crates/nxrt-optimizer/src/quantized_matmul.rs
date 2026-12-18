@@ -862,7 +862,7 @@ mod ownership_tests {
                 body: canonical_packed_mul_mat_body(format, 2, 32),
             },
         );
-        nxrt_ir::gguf_functions::stamp_verified_in_graph(&mut graph);
+        graph.refresh_model_function_specializations();
 
         // Tampered declaration must NOT be fused into BlockQuantizedMatMul.
         let mut tampered_decl = graph.clone();
@@ -905,7 +905,7 @@ mod ownership_tests {
         call2.overload = func.overload.clone();
         call2.version = Some(nxrt_ir::gguf_functions::VERSION);
         let call2_id = shared.insert_node(call2);
-        nxrt_ir::gguf_functions::stamp_verified_in_graph(&mut shared);
+        shared.refresh_model_function_specializations();
         lower(&mut shared, None);
         assert_eq!(shared.node(call_id).op_type, "BlockQuantizedMatMul");
         assert_eq!(shared.node(call2_id).op_type, "BlockQuantizedMatMul");
