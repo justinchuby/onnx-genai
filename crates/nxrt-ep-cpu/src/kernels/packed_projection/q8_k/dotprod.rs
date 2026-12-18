@@ -5,11 +5,17 @@ use super::{
 use nxrt_quantization::q8_k::SUMS_OFFSET;
 use std::arch::aarch64::*;
 
+mod q4;
+
 type RowDot = fn(&[u8], &[u8]) -> f32;
 
 pub(super) fn for_format(format: KFormat) -> Option<(RowDot, TileDot)> {
-    (format == KFormat::Q2K && std::arch::is_aarch64_feature_detected!("dotprod"))
-        .then_some((row_dot, tile_dot))
+    let kernels: (RowDot, TileDot) = match format {
+        KFormat::Q2K => (row_dot, tile_dot),
+        KFormat::Q4K => (q4::row_dot, q4::tile_dot),
+        _ => return None,
+    };
+    std::arch::is_aarch64_feature_detected!("dotprod").then_some(kernels)
 }
 
 /// Feed scaled Q2 codes in [0,45] directly to SDOT. One block's integer
