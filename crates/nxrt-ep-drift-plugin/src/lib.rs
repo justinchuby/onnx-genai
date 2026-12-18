@@ -9,7 +9,6 @@ use nxrt_ep_api::{
     GraphKernelScope, Kernel, KernelMatch, Result, TensorMut, TensorView, WorkspacePlanning,
     resources::ExecutionResources,
 };
-use nxrt_ep_cpu::CpuExecutionProvider;
 use nxrt_ep_ops::tensor_metadata::TensorMetadataQuery;
 use nxrt_ir::{DataType, DeviceId, DeviceType, Node, Shape, TensorLayout, as_static_shape};
 use nxrt_memory_api::DeviceAllocator;
@@ -945,9 +944,10 @@ fn is_control_flow(node: &Node) -> bool {
 
 impl DriftProvider {
     fn new(backend: Backend, graph_compiler: Option<Arc<dyn GraphKernelCompiler>>) -> Result<Self> {
-        let host_backing: Arc<dyn DeviceAllocator> =
-            Arc::new(nxrt_memory_governor::LargeAllocCache::default());
-        let row_host = CpuExecutionProvider::new()?.with_memory(Arc::clone(&host_backing))?;
+        let host_backing = Arc::new(nxrt_memory_governor::LargeAllocCache::default());
+        let row_host = drift::row_host::RowHost::new(nxrt_tensor::host_allocator_with_cache(
+            Arc::clone(&host_backing),
+        ));
         Ok(Self {
             backend: Arc::new(backend),
             host_backing,

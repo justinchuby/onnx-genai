@@ -62,6 +62,25 @@ pub(crate) fn auto_detect_cpu_ep() -> Result<Arc<dyn ExecutionProvider>> {
     Ok(new_cpu_provider()?)
 }
 
+/// Shared standalone CPU execution context for callers that also need a
+/// concrete CPU fallback or a provider for borrowed Host memory.
+pub fn cpu_allocator() -> Arc<dyn ExecutionProvider> {
+    static CPU: std::sync::OnceLock<Arc<dyn ExecutionProvider>> = std::sync::OnceLock::new();
+    CPU.get_or_init(|| {
+        let mut ep = nxrt_ep_cpu::CpuExecutionProvider::with_resources_and_backend(
+            Default::default(),
+            nxrt_ep_cpu::CpuBackend::detect(),
+        );
+        if let Err(error) = ep.initialize(&Default::default()) {
+            eprintln!(
+                "could not initialize the shared CPU execution context: {error}; check the configured CPU thread budget or supply an explicitly initialized provider"
+            );
+        }
+        Arc::new(ep)
+    })
+    .clone()
+}
+
 fn resolve_cpu_fallback(
     configured: Option<&Arc<dyn ExecutionProvider>>,
 ) -> Result<Arc<dyn ExecutionProvider>> {

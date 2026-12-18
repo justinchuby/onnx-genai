@@ -543,15 +543,11 @@ INGRESS_LAYER_PACKAGES = frozenset(
 CONCRETE_EP_PACKAGES = frozenset(
     {"nxrt-ep-cpu", "nxrt-ep-cuda", "nxrt-ep-drift-plugin", "nxrt-ep-qnn"}
 )
+BACKEND_NEUTRAL_RUNTIME_PACKAGES = frozenset({"nxrt-tensor", "nxrt-executor"})
 
 # Explicit, shrinking exceptions for legacy boundary violations. A removed edge
 # must be retired here too; new production uses must keep the same boundary.
-ALLOWED_LAYER_DEP_EXCEPTIONS = frozenset(
-    {
-        # Drift still uses the CPU provider for computed compact-row bodies.
-        ("nxrt-ep-drift-plugin", "dependencies", "nxrt-ep-cpu"),
-    }
-)
+ALLOWED_LAYER_DEP_EXCEPTIONS: frozenset[tuple[str, str, str]] = frozenset()
 
 
 def violates_layer_boundary(package: str, section: str, dep: str) -> bool:
@@ -562,6 +558,11 @@ def violates_layer_boundary(package: str, section: str, dep: str) -> bool:
         ):
             return True
         if package in CONCRETE_EP_PACKAGES and dep in CONCRETE_EP_PACKAGES:
+            return True
+        if package in BACKEND_NEUTRAL_RUNTIME_PACKAGES and (
+            dep in CONCRETE_EP_PACKAGES
+            or (dep.startswith("nxrt-ep-") and dep.endswith("-plugin") and dep != "nxrt-ep-plugin")
+        ):
             return True
         if package == "nxrt-server" and dep in {"nxrt-loader", "nxrt-cuda-memory", "cudarc"}:
             return True
@@ -3315,6 +3316,27 @@ def _self_test_arms() -> tuple[int, int]:
             "verify allows independent CPU test oracles in CUDA",
             verify,
             {"simulate_inverted_dep": ("nxrt-ep-cuda", "dev-dependencies", "nxrt-ep-cpu")},
+            0,
+            [],
+        ),
+        (
+            "verify rejects concrete CPU execution below the tensor layer",
+            verify,
+            {"simulate_inverted_dep": ("nxrt-tensor", "dependencies", "nxrt-ep-cpu")},
+            1,
+            ["nxrt-tensor", "nxrt-ep-cpu", "use dev-dependencies for independent test fixtures"],
+        ),
+        (
+            "verify rejects concrete providers as executor build dependencies",
+            verify,
+            {"simulate_inverted_dep": ("nxrt-executor", "build-dependencies", "nxrt-ep-cuda")},
+            1,
+            ["nxrt-executor", "nxrt-ep-cuda", "use dev-dependencies for independent test fixtures"],
+        ),
+        (
+            "verify permits concrete CPU test oracles below Session",
+            verify,
+            {"simulate_inverted_dep": ("nxrt-tensor", "dev-dependencies", "nxrt-ep-cpu")},
             0,
             [],
         ),

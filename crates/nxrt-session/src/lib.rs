@@ -107,8 +107,9 @@ pub mod plugin_interop {
 }
 pub use nxrt_tensor::{
     DeviceBindingTransferStats, DeviceIoBinding, ExternalMemorySpec, HostTensorAllocator,
-    PendingHostTensor, PersistentInputBacking, Tensor, TensorError, cpu_allocator,
+    PendingHostTensor, PersistentInputBacking, Tensor, TensorError,
 };
+pub use session_build::cpu_allocator;
 mod epcontext;
 pub mod epcontext_cache;
 use nxrt_executor::selected as executor;

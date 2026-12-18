@@ -24,6 +24,7 @@ mod rank_lookup;
 pub(crate) mod rewrite;
 mod rotary_layout;
 mod row_binding;
+pub(crate) mod row_host;
 pub(crate) use row_binding::RowIndexCompiler;
 pub(crate) mod session_graph;
 mod share_indices;

@@ -1,6 +1,6 @@
 use super::*;
 use nxrt_ep_api::{EpConfig, EpError, Fence, Kernel, KernelMatch, StableInputBacking};
-use nxrt_ep_cpu::{CpuBufferMemory, CpuMemoryResources};
+use nxrt_ep_cpu::{CpuBufferMemory, CpuExecutionProvider, CpuMemoryResources};
 use nxrt_ir::{DeviceType, Node, Shape};
 use nxrt_memory_api::{DeviceKey, Tier};
 use nxrt_memory_governor::{LeaseLedger, LedgerGovernor, MemoryGovernor, ProcessMemoryManager};

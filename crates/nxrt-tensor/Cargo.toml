@@ -8,11 +8,13 @@ repository.workspace = true
 
 [dependencies]
 nxrt-ep-api = { path = "../nxrt-ep-api", version = "=0.1.0-dev.8", default-features = false }
-nxrt-ep-cpu.workspace = true
 nxrt-ir.workspace = true
 nxrt-memory-api.workspace = true
 nxrt-memory-governor.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+nxrt-ep-cpu.workspace = true
 
 [lints]
 workspace = true

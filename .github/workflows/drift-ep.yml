@@ -19,6 +19,7 @@ on:
       - "crates/nxrt-loader/**"
       - "crates/nxrt-session/**"
       - "crates/nxrt-shape-inference/**"
+      - "crates/nxrt-tensor/**"
   workflow_dispatch:
 
 permissions:

@@ -460,7 +460,7 @@ mod tests {
 
     #[test]
     fn graph_rebind_requires_the_same_owned_source_node_and_generation() {
-        let provider = nxrt_tensor::cpu_allocator();
+        let provider = nxrt_tensor::host_allocator();
         let mut transaction = ArtifactBuildTransaction::begin(Arc::clone(&provider)).unwrap();
         let first = transaction.scope();
         transaction.rebind(provider).unwrap();
