@@ -1890,6 +1890,35 @@ mod tests {
     }
 
     #[test]
+    fn graph_local_weights_survive_without_a_host_context_copy() {
+        let (rt, tel) = mock_runtime(QnnConfig::htp(), false, false, true);
+        let shared = QnnSharedContext::new(rt).unwrap();
+        let compile = |rows, name: &str| {
+            let graph = build_linear_graph(rows, 2, 2, &[1.0, 2.0, 3.0, 4.0], &[10.0, 20.0]);
+            let parts = partition_graph(&shared, &graph, None, false).unwrap();
+            compile_partition(&shared, &graph, None, &parts[0], name.into()).unwrap()
+        };
+        let decode = compile(1, "local_decode");
+        let prefill = compile(2, "local_prefill");
+        assert_eq!(tel.lock().unwrap().context_tensors_created, 0);
+        assert_eq!(shared.stats().unique_weights, 2);
+        assert_eq!(shared.stats().deduplicated_weight_hits, 2);
+        assert_eq!(shared.unique_weight_bytes(), 6 * size_of::<f32>());
+
+        for (kernel, rows) in [(decode, 1), (prefill, 2)] {
+            let x = [2.0f32, 3.0].repeat(rows);
+            let input: Vec<_> = x.iter().flat_map(|x| x.to_le_bytes()).collect();
+            let mut output = vec![0xFF; input.len()];
+            kernel.execute_raw(&[&input], &mut [&mut output]).unwrap();
+            let result: Vec<_> = output
+                .chunks_exact(4)
+                .map(|bytes| f32::from_le_bytes(bytes.try_into().unwrap()))
+                .collect();
+            assert_eq!(result, [21.0, 36.0].repeat(rows));
+        }
+    }
+
+    #[test]
     fn cross_session_shared_context_deduplicates_weights_and_round_trips_single_bin() {
         let (rt, tel) = mock_runtime(QnnConfig::htp(), false, false, false);
         let shared = QnnSharedContext::new(Arc::clone(&rt)).unwrap();
