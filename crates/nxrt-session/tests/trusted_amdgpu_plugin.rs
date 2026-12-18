@@ -5,7 +5,7 @@ use nxrt_ep_api::abi::{
     PluginPartitionArtifact,
 };
 use nxrt_ir::{DataType, DeviceType, Graph, Node, NodeId, static_shape};
-use nxrt_session::{DevicePreference, InferenceSession, SessionError, Tensor};
+use nxrt_session::{DevicePreference, InferenceSession, SessionBuilder, SessionError, Tensor};
 
 fn matmul_graph(dtype: DataType, opset: u64) -> Graph {
     let mut graph = Graph::new();
@@ -25,14 +25,19 @@ fn matmul_graph(dtype: DataType, opset: u64) -> Graph {
     graph
 }
 
-fn build(index: u32, dtype: DataType, opset: u64) -> Result<InferenceSession, Box<SessionError>> {
+fn builder(index: u32, dtype: DataType, opset: u64) -> SessionBuilder {
     InferenceSession::builder()
         .model_graph(matmul_graph(dtype, opset), Default::default())
         .device(DevicePreference::Explicit {
             device_type: DeviceType::Rocm,
             index,
         })
+}
+
+fn build(index: u32, dtype: DataType, opset: u64) -> Result<InferenceSession, Box<SessionError>> {
+    builder(index, dtype, opset)
         .option("optimization", "none")
+        .option("opset_conversion", "none")
         .build()
         .map_err(Box::new)
 }
@@ -99,4 +104,26 @@ fn rocm_plugin_rejects_bad_ordinal_and_unclaimed_matmul() {
         build(0, DataType::Float32, 28).is_err(),
         "strict ROCm must reject pre-29 graphs"
     );
+}
+
+#[test]
+#[ignore = "requires ROCm and the AMD GPU plugin cdylib built in the same Cargo profile"]
+fn standard_opset_conversion_routes_legacy_matmul_to_the_rocm_plugin()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut session = builder(0, DataType::Float32, 13)
+        .option("opset_conversion", "strict")
+        .build()?;
+    assert_eq!(session.graph().opset_import(""), Some(29));
+    assert!(session.execution_provider_fallback_report().is_none());
+    let node = session.graph().nodes().values().next().unwrap();
+    assert_eq!(node.op_type, PLUGIN_FUSED_OP);
+    let artifact = node.runtime_artifact::<PluginPartitionArtifact>().unwrap();
+    assert_eq!(artifact.kernel().registered_device_ordinal(), Some(0));
+    let a = Tensor::from_f32(&[2, 2], &[1., 2., 3., 4.])?;
+    let b = Tensor::from_f32(&[2, 2], &[5., 6., 7., 8.])?;
+    assert_eq!(
+        session.run(&[("a", &a), ("b", &b)])?[0].to_vec_f32(),
+        [19., 22., 43., 50.]
+    );
+    Ok(())
 }

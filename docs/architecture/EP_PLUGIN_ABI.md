@@ -43,8 +43,10 @@ ROCm must be installed under `/opt/rocm`; the runtime does not link the AMD
 provider or ROCm libraries.
 
 The initial AMD GPU plugin accepts contiguous, rank-2 FP32 `MatMul` at ONNX
-opset 29 only. It uses the strict Device profile: unsupported graphs fail to
-load instead of running on the CPU. `Session::run` stages host
+opset 29 only. Older graphs can use the Session's standard opset conversion
+policy; the plugin itself does not convert them. It uses the strict Device
+profile: unsupported graphs fail to load instead of running on the CPU.
+`Session::run` stages host
 boundaries explicitly; compatible resident plugin invocations can feed a
 device result directly into a later invocation.
 
