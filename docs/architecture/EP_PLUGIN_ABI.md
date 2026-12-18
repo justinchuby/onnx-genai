@@ -50,6 +50,13 @@ profile: unsupported graphs fail to load instead of running on the CPU.
 boundaries explicitly; compatible resident plugin invocations can feed a
 device result directly into a later invocation.
 
+For a complete strict Device claim, the Native host verifies that the node
+membership and full source boundary match exactly, with no duplicates. The
+Compile projection and invocation then use the model's declared port order,
+not the order in which the claimed nodes encounter their inputs and outputs.
+Provider-owned initializers stay in the Compile projection, not in the
+invocation input list. The plugin still routes its internal kernel slots.
+
 ### Closed rewrites with strict Device initializers
 
 A Native strict Device factory that already owns immutable initializers can

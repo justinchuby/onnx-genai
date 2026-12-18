@@ -11,6 +11,7 @@ use nxrt_ir::{DataType, DeviceId, Dim, Graph, SymbolId, ValueId, checked_expecte
 use nxrt_ort_sys as ort;
 
 use super::{
+    SubgraphClaim,
     host::{
         HostKernelContext, HostKeyValuePairs, HostOrtValue, HostOrtValueStorage,
         HostTensorTypeAndShapeInfo, check_compute_status, status_error,
@@ -576,6 +577,59 @@ impl Drop for DeviceAllocator {
 
 pub(super) fn kernel_error(reason: impl std::fmt::Display) -> EpError {
     EpError::KernelFailed(format!("Native plugin device execution: {reason}"))
+}
+
+/// GetCapability reports node membership, not a positional port ABI. Only an
+/// exact complete Strict Device claim can use the model's declared I/O order.
+pub(super) fn canonicalize_complete_claim(
+    graph: &Graph,
+    claims: &mut [SubgraphClaim],
+) -> Result<()> {
+    let node_error = || {
+        kernel_error(
+            "the plugin did not claim the complete graph; strict Device requires one complete claim covering every graph node exactly once without CPU fallback",
+        )
+    };
+    let [claim] = claims else {
+        return Err(node_error());
+    };
+    if !same_unique_members(&claim.node_ids, graph.nodes().keys()) {
+        return Err(node_error());
+    }
+
+    // The Device contract already requires immutable, non-overridable
+    // initializers. Prove the full source boundary before removing the
+    // plugin-owned initializers from the invocation ports.
+    if !same_unique_members(
+        &claim.input_values,
+        graph
+            .inputs()
+            .iter()
+            .chain(graph.initializers().keys())
+            .copied(),
+    ) {
+        return Err(kernel_error(
+            "strict Device claim inputs do not match the declared inputs and immutable initializers exactly once; check the plugin's complete-graph claim",
+        ));
+    }
+    if !same_unique_members(&claim.output_values, graph.outputs().iter().copied()) {
+        return Err(kernel_error(
+            "strict Device claim outputs do not match the declared graph outputs exactly once; check the plugin's complete-graph claim",
+        ));
+    }
+    claim.input_values = graph.inputs().to_vec();
+    claim.output_values = graph.outputs().to_vec();
+    Ok(())
+}
+
+fn same_unique_members<T: Copy + Eq + std::hash::Hash>(
+    reported: &[T],
+    expected: impl IntoIterator<Item = T>,
+) -> bool {
+    let mut remaining: HashSet<_> = reported.iter().copied().collect();
+    remaining.len() == reported.len()
+        && expected.into_iter().all(|id| remaining.remove(&id))
+        && remaining.is_empty()
 }
 
 #[derive(Clone)]
