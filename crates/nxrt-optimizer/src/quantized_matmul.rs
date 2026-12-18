@@ -183,12 +183,12 @@ impl OptimizationPass for PackedGroupedArithmeticStamp {
             {
                 continue;
             }
-            let Some(Attribute::String(format)) = node.attributes.get("format") else {
+            // Grouped banks name their format through packed metadata, which
+            // accepts only canonical names; a dense-only alias is never stamped.
+            let Ok(metadata) = nxrt_ir::dequantize_packed::Metadata::from_node(&node) else {
                 continue;
             };
-            let Ok(format) = String::from_utf8(format.clone()) else {
-                continue;
-            };
+            let format = metadata.format().name().to_owned();
             self.policy.stamp_attributes(node.attributes_mut(), &format);
         }
         Ok(())
@@ -747,7 +747,7 @@ mod ownership_tests {
     fn grouped_stamp_applies_policy_only_to_undeclared_packed_grouped_nodes() {
         let implements = |arithmetic, format: &str| match arithmetic {
             ActivationArithmetic::Q8K => format == "gguf:q4_k",
-            ActivationArithmetic::Q8_0 => format == "gguf:q8_0",
+            ActivationArithmetic::Q8_0 => format == "gguf:q8_0" || format == "q8_0",
             ActivationArithmetic::Float32 => true,
         };
         let mut graph = Graph::new();
@@ -757,6 +757,8 @@ mod ownership_tests {
             ("gguf:q4_k", None),
             ("gguf:q5_k", None),
             ("gguf:q8_0", Some("float32")),
+            // Dense-only alias: not a grouped bank format, so never stamped.
+            ("q8_0", None),
         ] {
             let mut node = Node::new(
                 NodeId(0),
@@ -767,6 +769,8 @@ mod ownership_tests {
             node.set_domain(nxrt_ir::RUNTIME_DOMAIN);
             node.attributes
                 .insert("format".into(), Attribute::String(format.into()));
+            node.attributes
+                .insert("shape".into(), Attribute::Ints(vec![4, 8, 256]));
             if let Some(declared) = declared {
                 node.attributes.insert(
                     nxrt_ir::packed_arithmetic::ATTRIBUTE.into(),
@@ -803,6 +807,7 @@ mod ownership_tests {
                 (Some("q8_k".to_owned()), Some(3)),
                 (None, None),
                 (Some("float32".to_owned()), None),
+                (None, None),
             ]
         );
     }

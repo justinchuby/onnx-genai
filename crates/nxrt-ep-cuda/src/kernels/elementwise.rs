@@ -38,7 +38,9 @@ use crate::runtime::{CudaRuntime, cuptr};
 /// Threads per block for the 1-D pointwise grids (a full warp-multiple block).
 const BLOCK: u32 = 256;
 
-const POINTWISE_SRC: &str = concat!(include_str!("exp_cr.cuh"), r#"
+const POINTWISE_SRC: &str = concat!(
+    include_str!("exp_cr.cuh"),
+    r#"
 #if __has_include(<cuda_fp16.h>) && __has_include(<cuda_bf16.h>)
 #define NXRT_HAS_CUDA_HALF_HEADERS 1
 #include <cuda_fp16.h>
@@ -311,7 +313,8 @@ extern "C" __global__ void decomposed_silu_bf16(
     }
 }
 #endif
-"#);
+"#
+);
 
 /// NVRTC module names (one module holds all unary / all binary entries so a
 /// runtime compiles each source string at most once — see

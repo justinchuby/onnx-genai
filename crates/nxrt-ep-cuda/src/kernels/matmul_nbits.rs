@@ -1544,7 +1544,9 @@ extern "C" __global__ void matmul_nbits_accuracy4(
 // activations directly. The common fp16-scale path uses half2 accumulation,
 // matching the storage precision before an fp32 warp reduction; f32 scales use
 // fp32 block accumulation. Both paths round once more to fp16 on write.
-const GEMV_F16_SRC: &str = concat!(include_str!("exp_cr.cuh"), r#"
+const GEMV_F16_SRC: &str = concat!(
+    include_str!("exp_cr.cuh"),
+    r#"
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
 
@@ -6270,7 +6272,8 @@ extern "C" __global__ void matmul_nbits_gemm_f16_general_bs(
             fold_bias_f16(value, row_bias, column, bias_post_round);
     }
 }
-"#);
+"#
+);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum F16GemvVariant {

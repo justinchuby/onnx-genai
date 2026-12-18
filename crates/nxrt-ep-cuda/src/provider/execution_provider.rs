@@ -34,7 +34,19 @@ fn specialize_cuda_gguf_op(
         }
         return lowered;
     }
-    nxrt_ep_ops::gguf::specialize_op(op, spec)
+    let mut lowered = nxrt_ep_ops::gguf::specialize_op(op, spec);
+    if let Some(policy) = packed_arithmetic
+        && lowered.domain() == nxrt_ir::RUNTIME_DOMAIN
+        && lowered.op_type == nxrt_ir::quantized_grouped::PACKED_OP
+        && !lowered
+            .attributes
+            .contains_key(nxrt_ir::packed_arithmetic::ATTRIBUTE)
+        && let Ok(metadata) = nxrt_ir::dequantize_packed::Metadata::from_node(&lowered)
+    {
+        let format = metadata.format().name().to_owned();
+        policy.stamp_attributes(&mut lowered.attributes, &format);
+    }
+    lowered
 }
 
 impl CudaExecutionProvider {
@@ -630,12 +642,24 @@ impl ExecutionProvider for CudaExecutionProvider {
                     "CUDA PackedGroupedMatMul does not implement negative-one skipped routes; use the opset-29 model-local lowering",
                 );
             }
-            if let Ok(meta) = nxrt_ir::dequantize_packed::Metadata::from_node(op)
-                && meta.dtype() != DataType::Float32
+            match nxrt_ir::dequantize_packed::Metadata::from_node(op) {
+                Err(detail) => {
+                    return KernelMatch::unsupported(format!("CUDA PackedGroupedMatMul: {detail}"));
+                }
+                Ok(meta) if meta.dtype() != DataType::Float32 => {
+                    return KernelMatch::unsupported(format!(
+                        "CUDA PackedGroupedMatMul requires FLOAT output_dtype, got {:?}; use the opset-29 model-local lowering",
+                        meta.dtype()
+                    ));
+                }
+                Ok(_) => {}
+            }
+            if let Some(rank) = shapes.first().map(|shape| shape.len())
+                && rank != 0
+                && rank != 2
             {
                 return KernelMatch::unsupported(format!(
-                    "CUDA PackedGroupedMatMul requires FLOAT output_dtype, got {:?}; use the opset-29 model-local lowering",
-                    meta.dtype()
+                    "CUDA PackedGroupedMatMul requires a rank-2 [M, K] activation, got rank {rank}; per-slot activations use the opset-29 model-local lowering"
                 ));
             }
             if input_dtypes

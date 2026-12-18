@@ -126,6 +126,24 @@ impl Q8Format {
             Self::Q5_0 => "q8_0_mma_q5_0",
         }
     }
+
+    /// Expert-indexed row entry for int32 or int64 group indices.
+    fn routed_entry(self, indices_i64: bool) -> &'static str {
+        match (self, indices_i64) {
+            (Self::Q4K, false) => "q8k_routed_q4_k_i32",
+            (Self::Q5K, false) => "q8k_routed_q5_k_i32",
+            (Self::Q6K, false) => "q8k_routed_q6_k_i32",
+            (Self::Q8_0, false) => "q8_0_routed_q8_0_i32",
+            (Self::Q4_0, false) => "q8_0_routed_q4_0_i32",
+            (Self::Q5_0, false) => "q8_0_routed_q5_0_i32",
+            (Self::Q4K, true) => "q8k_routed_q4_k_i64",
+            (Self::Q5K, true) => "q8k_routed_q5_k_i64",
+            (Self::Q6K, true) => "q8k_routed_q6_k_i64",
+            (Self::Q8_0, true) => "q8_0_routed_q8_0_i64",
+            (Self::Q4_0, true) => "q8_0_routed_q4_0_i64",
+            (Self::Q5_0, true) => "q8_0_routed_q5_0_i64",
+        }
+    }
 }
 
 /// Rows at which the shared-memory tile kernel (each weight byte read once per
@@ -261,6 +279,173 @@ fn as_i32(name: &str, value: usize) -> Result<i32> {
     })
 }
 
+/// Device addresses of the quantized activation planes.
+struct Q8Planes {
+    codes: CUdeviceptr,
+    scales: CUdeviceptr,
+    bsums: CUdeviceptr,
+}
+
+/// Quantize `rows` activation rows of depth `k` into the workspace planes.
+#[allow(clippy::too_many_arguments)]
+fn launch_quantize(
+    runtime: &CudaRuntime,
+    format: Q8Format,
+    activation: CUdeviceptr,
+    workspace: CUdeviceptr,
+    layout: &Q8Layout,
+    status: CUdeviceptr,
+    status_override: u32,
+    rows: usize,
+    k: usize,
+) -> Result<Q8Planes> {
+    let blocks = k.div_ceil(format.block_values());
+    let (k_i32, blocks_i32) = (as_i32("K", k)?, as_i32("blocks", blocks)?);
+    let rows = rows as u64;
+    let planes = Q8Planes {
+        codes: workspace + layout.codes as u64,
+        scales: workspace + layout.scales as u64,
+        bsums: workspace + layout.bsums as u64,
+    };
+    let quantize = runtime.nvrtc_function(MODULE, SOURCE, format.quantize_entry())?;
+    let warps = rows.checked_mul(blocks as u64).ok_or_else(|| {
+        EpError::KernelFailed("integer activation block count overflows u64".into())
+    })?;
+    let threads = 256u32;
+    let grid = u32::try_from(warps.div_ceil(u64::from(threads / 32))).map_err(|_| {
+        EpError::KernelFailed(format!(
+            "integer activation quantization needs {warps} warps, beyond one CUDA grid; split the batch"
+        ))
+    })?;
+    let mut builder = runtime.stream().launch_builder(&quantize);
+    builder
+        .arg(&activation)
+        .arg(&planes.codes)
+        .arg(&planes.scales);
+    if format.arithmetic() == ActivationArithmetic::Q8K {
+        builder.arg(&planes.bsums);
+    }
+    builder
+        .arg(&status)
+        .arg(&status_override)
+        .arg(&rows)
+        .arg(&k_i32)
+        .arg(&blocks_i32);
+    // SAFETY: the activation covers rows*K floats and the workspace layout
+    // covers every plane for rows*blocks blocks.
+    unsafe {
+        builder.launch(LaunchConfig {
+            grid_dim: (grid.max(1), 1, 1),
+            block_dim: (threads, 1, 1),
+            shared_mem_bytes: 0,
+        })
+    }
+    .map_err(|error| driver_err(&format!("launch {}", format.quantize_entry()), error))?;
+    Ok(planes)
+}
+
+/// Device pointers and geometry for one expert-indexed projection
+/// `y[r, :] = W[indices[r]] @ x[r / selections, :]` with integer activations.
+pub(super) struct Q8RoutedProjection {
+    pub format: Q8Format,
+    pub activation: CUdeviceptr,
+    pub packed: CUdeviceptr,
+    pub indices: CUdeviceptr,
+    pub indices_i64: bool,
+    pub output: CUdeviceptr,
+    pub workspace: CUdeviceptr,
+    /// Planes for `rows` activation rows.
+    pub layout: Q8Layout,
+    /// Arithmetic violations, as in [`Q8Projection`].
+    pub status: CUdeviceptr,
+    pub status_override: u32,
+    /// Receives `route_bit` for an out-of-range expert id.
+    pub route_status: CUdeviceptr,
+    pub route_bit: u32,
+    pub rows: usize,
+    pub routes: usize,
+    pub groups: usize,
+    pub selections: usize,
+    pub k: usize,
+    pub n: usize,
+}
+
+/// Quantize the activation rows once, then project every route through its
+/// expert with the row kernels' arithmetic.
+pub(super) fn launch_routed(runtime: &CudaRuntime, p: &Q8RoutedProjection) -> Result<()> {
+    if p.routes == 0 || p.n == 0 {
+        return Ok(());
+    }
+    let f32_align = std::mem::align_of::<f32>();
+    let index_align = if p.indices_i64 { 8 } else { 4 };
+    let misaligned = [
+        ("packed_B", p.packed, p.format.weight_alignment(false)),
+        ("A", p.activation, f32_align),
+        ("group_indices", p.indices, index_align),
+        ("Y", p.output, f32_align),
+    ]
+    .into_iter()
+    .find(|&(_, pointer, alignment)| pointer % alignment as u64 != 0);
+    if let Some((name, pointer, alignment)) = misaligned {
+        return Err(EpError::KernelFailed(format!(
+            "PackedGroupedMatMul integer activation_arithmetic {:?} needs {name} to start on a {alignment}-byte boundary, but its device origin 0x{pointer:x} does not; materialize {name} into its own allocation",
+            p.format
+        )));
+    }
+    let planes = launch_quantize(
+        runtime,
+        p.format,
+        p.activation,
+        p.workspace,
+        &p.layout,
+        p.status,
+        p.status_override,
+        p.rows,
+        p.k,
+    )?;
+    let blocks = p.k.div_ceil(p.format.block_values());
+    let entry = p.format.routed_entry(p.indices_i64);
+    let project = runtime.nvrtc_function(MODULE, SOURCE, entry)?;
+    let grid_x = u32::try_from(p.n.div_ceil(WARPS_PER_CTA as usize)).map_err(|_| {
+        EpError::KernelFailed(format!(
+            "integer activation routed projection N={} exceeds CUDA gridDim.x; split the projection",
+            p.n
+        ))
+    })?;
+    let grid_y = u32::try_from(p.routes.min(MAX_GRID_Y)).expect("clamped grid_y fits u32");
+    let (routes, groups, selections) =
+        (p.routes as u64, p.groups as u64, p.selections.max(1) as u64);
+    let (n, blocks_i32) = (as_i32("N", p.n)?, as_i32("blocks", blocks)?);
+    let mut builder = runtime.stream().launch_builder(&project);
+    builder
+        .arg(&p.packed)
+        .arg(&planes.codes)
+        .arg(&planes.scales)
+        .arg(&planes.bsums)
+        .arg(&p.indices)
+        .arg(&p.output)
+        .arg(&p.status)
+        .arg(&p.status_override)
+        .arg(&p.route_status)
+        .arg(&p.route_bit)
+        .arg(&routes)
+        .arg(&groups)
+        .arg(&selections)
+        .arg(&n)
+        .arg(&blocks_i32);
+    // SAFETY: the bank holds `groups` experts of N weight rows, indices and
+    // output cover every route, and the scalar ABI matches the routed entries.
+    unsafe {
+        builder.launch(LaunchConfig {
+            grid_dim: (grid_x, grid_y, 1),
+            block_dim: (WARPS_PER_CTA * 32, 1, 1),
+            shared_mem_bytes: 0,
+        })
+    }
+    .map_err(|error| driver_err(&format!("launch {entry}"), error))?;
+    Ok(())
+}
+
 /// Quantize every activation row, then project. Both launches are
 /// stream-ordered and capture-safe.
 pub(super) fn launch(runtime: &CudaRuntime, p: &Q8Projection) -> Result<()> {
@@ -284,47 +469,20 @@ pub(super) fn launch(runtime: &CudaRuntime, p: &Q8Projection) -> Result<()> {
         )));
     }
     let blocks = p.k.div_ceil(p.format.block_values());
-    let (k, n, blocks_i32) = (
-        as_i32("K", p.k)?,
-        as_i32("N", p.n)?,
-        as_i32("blocks", blocks)?,
-    );
+    let (n, blocks_i32) = (as_i32("N", p.n)?, as_i32("blocks", blocks)?);
     let rows = p.rows as u64;
-    let codes = p.workspace + p.layout.codes as u64;
-    let scales = p.workspace + p.layout.scales as u64;
-    let bsums = p.workspace + p.layout.bsums as u64;
-
-    let quantize = runtime.nvrtc_function(MODULE, SOURCE, p.format.quantize_entry())?;
-    let warps = rows.checked_mul(blocks as u64).ok_or_else(|| {
-        EpError::KernelFailed("integer activation block count overflows u64".into())
-    })?;
-    let threads = 256u32;
-    let grid = u32::try_from(warps.div_ceil(u64::from(threads / 32))).map_err(|_| {
-        EpError::KernelFailed(format!(
-            "integer activation quantization needs {warps} warps, beyond one CUDA grid; split the batch"
-        ))
-    })?;
-    let mut builder = runtime.stream().launch_builder(&quantize);
-    builder.arg(&p.activation).arg(&codes).arg(&scales);
-    if p.format.arithmetic() == ActivationArithmetic::Q8K {
-        builder.arg(&bsums);
-    }
-    builder
-        .arg(&p.status)
-        .arg(&p.status_override)
-        .arg(&rows)
-        .arg(&k)
-        .arg(&blocks_i32);
-    // SAFETY: the activation covers rows*K floats and the workspace layout
-    // covers every plane for rows*blocks blocks.
-    unsafe {
-        builder.launch(LaunchConfig {
-            grid_dim: (grid.max(1), 1, 1),
-            block_dim: (threads, 1, 1),
-            shared_mem_bytes: 0,
-        })
-    }
-    .map_err(|error| driver_err(&format!("launch {}", p.format.quantize_entry()), error))?;
+    let planes = launch_quantize(
+        runtime,
+        p.format,
+        p.activation,
+        p.workspace,
+        &p.layout,
+        p.status,
+        p.status_override,
+        p.rows,
+        p.k,
+    )?;
+    let (codes, scales, bsums) = (planes.codes, planes.scales, planes.bsums);
 
     let entry = match (tiled, p.tensor_cores) {
         (true, true) => p.format.mma_entry(),

@@ -177,7 +177,9 @@ const MAIN4_COMPRESSION_ENTRY: &str = "csa_ratio4_main_compress";
 /// B4 stage-3/4/5 ratio-4 index scoring + deterministic top-k selection.
 const INDEX_SELECT_MODULE: &str = "csa_ratio4_index_select";
 const INDEX_SELECT_ENTRY: &str = "csa_ratio4_index_select";
-const COMPRESSION_SOURCE: &str = concat!(include_str!("exp_cr.cuh"), r#"
+const COMPRESSION_SOURCE: &str = concat!(
+    include_str!("exp_cr.cuh"),
+    r#"
 __device__ __forceinline__ unsigned short csa_bf16_bits(float x) {
     unsigned int bits = __float_as_uint(x);
     return (unsigned short)((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
@@ -287,8 +289,11 @@ extern "C" __global__ void csa_ratio128_compress(
             }
     }
 }
-"#);
-const INDEX_COMPRESSION_SOURCE: &str = concat!(include_str!("exp_cr.cuh"), r#"
+"#
+);
+const INDEX_COMPRESSION_SOURCE: &str = concat!(
+    include_str!("exp_cr.cuh"),
+    r#"
 __device__ __forceinline__ unsigned short csa_index_bf16_bits(float x) {
     unsigned int bits = __float_as_uint(x);
     return (unsigned short)((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
@@ -396,8 +401,11 @@ extern "C" __global__ void csa_ratio4_index_compress(
                 }
     }
 }
-"#);
-const MAIN4_COMPRESSION_SOURCE: &str = concat!(include_str!("exp_cr.cuh"), r#"
+"#
+);
+const MAIN4_COMPRESSION_SOURCE: &str = concat!(
+    include_str!("exp_cr.cuh"),
+    r#"
 __device__ __forceinline__ unsigned short csa_main4_bf16_bits(float x) {
     unsigned int bits = __float_as_uint(x);
     return (unsigned short)((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
@@ -508,7 +516,8 @@ extern "C" __global__ void csa_ratio4_main_compress(
                 }
     }
 }
-"#);
+"#
+);
 /// B4 stages 3–5 for ratio-4: index-query finalize (RoPE → Hadamard `1/√ID` →
 /// FP4 E2M1 round-trip), `dot → relu → weighted-head-sum` scoring with causal +
 /// valid-length masking, and a deterministic top-k selection reproducing the CPU
@@ -695,7 +704,9 @@ extern "C" __global__ void csa_ratio4_index_replicate(
     selected[i] = shared[((long long)b * sequence + s) * topk_width + slot];
 }
 "#;
-const ATTENTION_SOURCE: &str = concat!(include_str!("exp_cr.cuh"), r#"
+const ATTENTION_SOURCE: &str = concat!(
+    include_str!("exp_cr.cuh"),
+    r#"
 extern "C" __global__ void csa_ratio128_sink_attention(
     const float* query,        // [batch, sequence, heads, dim]
     const float* current_kv,   // [batch, current_kv_len, dim]
@@ -865,8 +876,11 @@ extern "C" __global__ void csa_ratio128_sink_attention(
         output[q_base + d] = result;
     }
 }
-"#);
-const RATIO4_ATTENTION_SOURCE: &str = concat!(include_str!("exp_cr.cuh"), r#"
+"#
+);
+const RATIO4_ATTENTION_SOURCE: &str = concat!(
+    include_str!("exp_cr.cuh"),
+    r#"
 extern "C" __global__ void csa_ratio4_sink_attention(
     const float* query, const float* current_kv, const unsigned char* compressed,
     const int* selected, const float* sink, const float* bias, float* output, float* scores,
@@ -996,7 +1010,8 @@ extern "C" __global__ void csa_ratio4_sink_attention(
         output[q_base + d] = result;
     }
 }
-"#);
+"#
+);
 
 /// Factory for CUDA CSA device paths plus the portable host-staged oracle.
 pub struct CompressedSparseAttentionFactory {

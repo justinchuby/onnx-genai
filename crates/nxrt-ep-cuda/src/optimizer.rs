@@ -290,7 +290,7 @@ pub(crate) fn cuda_optimization_passes(
     device: Option<CudaDeviceCapabilities>,
     packed_arithmetic: Option<nxrt_optimizer::quantized_matmul::PackedArithmeticPolicy>,
 ) -> Vec<Box<dyn OptimizationPass>> {
-    vec![
+    let mut passes: Vec<Box<dyn OptimizationPass>> = vec![
         Box::new(nxrt_optimizer::quantized_grouped::QuantizedGroupedFusion),
         Box::new(nxrt_optimizer::affine_gather::AffineGatherFusion),
         Box::new(nxrt_optimizer::dequantize_packed_gather::DequantizePackedGatherFusion),
@@ -345,7 +345,14 @@ pub(crate) fn cuda_optimization_passes(
         // (including graphs lowered by pre-EP `MicrosoftDomainLowering`).
         Box::new(CudaFusedGemmFusion),
         Box::new(CudaBiasGeluFusion),
-        Box::new(nxrt_optimizer::quantized_matmul::AffineMatMulFusion {
+    ];
+    if let Some(policy) = packed_arithmetic.clone() {
+        passes.push(Box::new(
+            nxrt_optimizer::quantized_matmul::PackedGroupedArithmeticStamp { policy },
+        ));
+    }
+    passes.push(Box::new(
+        nxrt_optimizer::quantized_matmul::AffineMatMulFusion {
             single_row_only: true,
             max_columns: device
                 .filter(|caps| {
@@ -354,8 +361,9 @@ pub(crate) fn cuda_optimization_passes(
                 .map_or(0, |caps| caps.max_grid_dim_x() as usize),
             gguf_layout: crate::kernels::block_quantized_matmul::packed_matmul_layout,
             packed_arithmetic,
-        }),
-    ]
+        },
+    ));
+    passes
 }
 
 impl OptimizationPass for CudaSiluFusion {

@@ -15,7 +15,9 @@ use crate::runtime::{CudaRuntime, cuptr};
 const BLOCK: u32 = 256;
 const MODULE: &str = "wave4_activations_float_v5";
 
-const SRC: &str = concat!(include_str!("exp_cr.cuh"), r#"
+const SRC: &str = concat!(
+    include_str!("exp_cr.cuh"),
+    r#"
 #if __has_include(<cuda_fp16.h>) && __has_include(<cuda_bf16.h>)
 #define NXRT_HAS_CUDA_HALF_HEADERS 1
 #include <cuda_fp16.h>
@@ -122,7 +124,8 @@ extern "C" __global__ void celu28_f64(
         y[i] = a * elu;
     }
 }
-"#);
+"#
+);
 
 // Integer Clip (opset-11 min/max arrive as inputs). Kept in a separate module
 // from the float activation kernels because the clamp is exact in the integer

@@ -82,7 +82,9 @@ fn linattn_warp_coop_disabled() -> bool {
     )
 }
 
-const SOURCE: &str = concat!(include_str!("exp_cr.cuh"), r#"
+const SOURCE: &str = concat!(
+    include_str!("exp_cr.cuh"),
+    r#"
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
 
@@ -596,7 +598,8 @@ extern "C" __global__ void linear_attention_bf16_coop(
       decay_per_key_dim, needs_delta, beta_per_head, fuse_beta_sigmoid,
       fuse_decay_softplus, fuse_neg_exp, state_dtype, states);
 }
-"#);
+"#
+);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum UpdateRule {

@@ -267,8 +267,59 @@ __device__ __forceinline__ float q8k_block_combine(
         __fmul_rn(__fmul_rn(activation_scale, dmin), (float)minimum));
 }
 
+// One warp folds one output row's super-blocks: four super-blocks per step,
+// lane 0 folds their results in K order. Returns the sum in lane 0.
+template<int FMT, int BLOCK_BYTES>
+__device__ __forceinline__ float q8k_row_sum(
+    const unsigned char* __restrict__ weights,
+    const signed char* __restrict__ codes,
+    const float* __restrict__ scales,
+    const short* __restrict__ bsums,
+    const unsigned long long first,
+    const int blocks,
+    const int lane)
+{
+    const int group = lane >> 3;
+    const int l = lane & 7;
+    float sum = 0.0f;
+    for (int base = 0; base < blocks; base += 4) {
+        const int block = base + group;
+        int scaled = 0;
+        int minimum = 0;
+        if (block < blocks) {
+            q8k_block_partial<FMT>(
+                weights + (unsigned long long)block * BLOCK_BYTES,
+                codes + (first + block) * Q8K_QK,
+                bsums + (first + block) * 16,
+                l,
+                &scaled,
+                &minimum);
+        }
+#pragma unroll
+        for (int offset = 4; offset > 0; offset >>= 1) {
+            scaled += __shfl_xor_sync(Q8K_FULL, scaled, offset);
+            minimum += __shfl_xor_sync(Q8K_FULL, minimum, offset);
+        }
+        float result = 0.0f;
+        if (l == 0 && block < blocks) {
+            result = q8k_block_combine<FMT>(
+                weights + (unsigned long long)block * BLOCK_BYTES,
+                scales[first + block],
+                scaled,
+                minimum);
+        }
+#pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            const float value = __shfl_sync(Q8K_FULL, result, 8 * g);
+            if (lane == 0 && base + g < blocks) {
+                sum = __fadd_rn(sum, value);
+            }
+        }
+    }
+    return sum;
+}
+
 // One warp per (row, output feature), Q8K_WARPS warps per CTA over features.
-// Four super-blocks per warp step; lane 0 folds their results in K order.
 template<int FMT, int BLOCK_BYTES>
 __device__ __forceinline__ void q8k_project(
     const unsigned char* __restrict__ packed,
@@ -286,47 +337,11 @@ __device__ __forceinline__ void q8k_project(
     if (feature >= n) {
         return;
     }
-    const int group = lane >> 3;
-    const int l = lane & 7;
     const unsigned char* __restrict__ weights =
         packed + (unsigned long long)feature * (unsigned long long)blocks * BLOCK_BYTES;
     for (unsigned long long row = blockIdx.y; row < rows; row += gridDim.y) {
-        const unsigned long long first = row * (unsigned long long)blocks;
-        float sum = 0.0f;
-        for (int base = 0; base < blocks; base += 4) {
-            const int block = base + group;
-            int scaled = 0;
-            int minimum = 0;
-            if (block < blocks) {
-                q8k_block_partial<FMT>(
-                    weights + (unsigned long long)block * BLOCK_BYTES,
-                    codes + (first + block) * Q8K_QK,
-                    bsums + (first + block) * 16,
-                    l,
-                    &scaled,
-                    &minimum);
-            }
-#pragma unroll
-            for (int offset = 4; offset > 0; offset >>= 1) {
-                scaled += __shfl_xor_sync(Q8K_FULL, scaled, offset);
-                minimum += __shfl_xor_sync(Q8K_FULL, minimum, offset);
-            }
-            float result = 0.0f;
-            if (l == 0 && block < blocks) {
-                result = q8k_block_combine<FMT>(
-                    weights + (unsigned long long)block * BLOCK_BYTES,
-                    scales[first + block],
-                    scaled,
-                    minimum);
-            }
-#pragma unroll
-            for (int g = 0; g < 4; ++g) {
-                const float value = __shfl_sync(Q8K_FULL, result, 8 * g);
-                if (lane == 0 && base + g < blocks) {
-                    sum = __fadd_rn(sum, value);
-                }
-            }
-        }
+        const float sum = q8k_row_sum<FMT, BLOCK_BYTES>(
+            weights, codes, scales, bsums, row * (unsigned long long)blocks, blocks, lane);
         if (lane == 0) {
             output[row * (unsigned long long)n + feature] =
                 __fadd_rn(sum, bias ? bias[feature] : 0.0f);
@@ -452,8 +467,54 @@ __device__ __forceinline__ int q8_0_block_partial(
     return q8k_dot4((int)hi, a_hi, q8k_dot4((int)lo, a_lo, 0)) - offset * codes;
 }
 
-// One warp per (row, output feature); eight blocks per warp step (four lanes
-// each); lane 0 folds their results in K order.
+// One warp folds one output row's blocks: eight blocks per step (four lanes
+// each), lane 0 folds their results in K order. Returns the sum in lane 0.
+template<int FMT, int BLOCK_BYTES>
+__device__ __forceinline__ float q8_0_row_sum(
+    const unsigned char* __restrict__ weights,
+    const signed char* __restrict__ codes,
+    const float* __restrict__ scales,
+    const unsigned long long first,
+    const int blocks,
+    const int lane,
+    unsigned int* __restrict__ status,
+    const unsigned int status_override)
+{
+    const int group = lane >> 2;
+    const int j = lane & 3;
+    float sum = 0.0f;
+    for (int base = 0; base < blocks; base += 8) {
+        const int block = base + group;
+        int dot = 0;
+        if (block < blocks) {
+            dot = q8_0_block_partial<FMT>(
+                weights + (unsigned long long)block * BLOCK_BYTES,
+                codes + (first + block) * Q8_0_QK,
+                j);
+        }
+        dot += __shfl_xor_sync(Q8K_FULL, dot, 2);
+        dot += __shfl_xor_sync(Q8K_FULL, dot, 1);
+        float result = 0.0f;
+        if (j == 0 && block < blocks) {
+            const unsigned char* w = weights + (unsigned long long)block * BLOCK_BYTES;
+            const float weight_scale = q8k_half(*reinterpret_cast<const unsigned short*>(w));
+            if (!isfinite(weight_scale)) {
+                q8_report(status, status_override, Q8_NONFINITE_WEIGHT_SCALE);
+            }
+            result = __fmul_rn((float)dot, __fmul_rn(weight_scale, scales[first + block]));
+        }
+#pragma unroll
+        for (int g = 0; g < 8; ++g) {
+            const float value = __shfl_sync(Q8K_FULL, result, 4 * g);
+            if (lane == 0 && base + g < blocks) {
+                sum = __fadd_rn(sum, value);
+            }
+        }
+    }
+    return sum;
+}
+
+// One warp per (row, output feature).
 template<int FMT, int BLOCK_BYTES>
 __device__ __forceinline__ void q8_0_project(
     const unsigned char* __restrict__ packed,
@@ -472,42 +533,12 @@ __device__ __forceinline__ void q8_0_project(
     if (feature >= n) {
         return;
     }
-    const int group = lane >> 2;
-    const int j = lane & 3;
     const unsigned char* __restrict__ weights =
         packed + (unsigned long long)feature * (unsigned long long)blocks * BLOCK_BYTES;
     for (unsigned long long row = blockIdx.y; row < rows; row += gridDim.y) {
-        const unsigned long long first = row * (unsigned long long)blocks;
-        float sum = 0.0f;
-        for (int base = 0; base < blocks; base += 8) {
-            const int block = base + group;
-            int dot = 0;
-            if (block < blocks) {
-                dot = q8_0_block_partial<FMT>(
-                    weights + (unsigned long long)block * BLOCK_BYTES,
-                    codes + (first + block) * Q8_0_QK,
-                    j);
-            }
-            dot += __shfl_xor_sync(Q8K_FULL, dot, 2);
-            dot += __shfl_xor_sync(Q8K_FULL, dot, 1);
-            float result = 0.0f;
-            if (j == 0 && block < blocks) {
-                const unsigned char* w = weights + (unsigned long long)block * BLOCK_BYTES;
-                const float weight_scale =
-                    q8k_half(*reinterpret_cast<const unsigned short*>(w));
-                if (!isfinite(weight_scale)) {
-                    q8_report(status, status_override, Q8_NONFINITE_WEIGHT_SCALE);
-                }
-                result = __fmul_rn((float)dot, __fmul_rn(weight_scale, scales[first + block]));
-            }
-#pragma unroll
-            for (int g = 0; g < 8; ++g) {
-                const float value = __shfl_sync(Q8K_FULL, result, 4 * g);
-                if (lane == 0 && base + g < blocks) {
-                    sum = __fadd_rn(sum, value);
-                }
-            }
-        }
+        const float sum = q8_0_row_sum<FMT, BLOCK_BYTES>(
+            weights, codes, scales, row * (unsigned long long)blocks, blocks, lane, status,
+            status_override);
         if (lane == 0) {
             output[row * (unsigned long long)n + feature] =
                 __fadd_rn(sum, bias ? bias[feature] : 0.0f);
@@ -535,6 +566,180 @@ extern "C" __global__ void NAME( \
 Q8_0_PROJECT_ENTRY(q8_0_project_q8_0, Q8_0_FMT_Q8_0, 34)
 Q8_0_PROJECT_ENTRY(q8_0_project_q4_0, Q8_0_FMT_Q4_0, 18)
 Q8_0_PROJECT_ENTRY(q8_0_project_q5_0, Q8_0_FMT_Q5_0, 22)
+
+// ---------------------------------------------------------------------------
+// Routed (expert-indexed, `PackedGroupedMatMul`) projections
+// ---------------------------------------------------------------------------
+// Route r projects activation row r / selections through expert indices[r]'s
+// weight rows (bank [groups, n, blocks * BYTES]) with exactly the row
+// kernels' arithmetic. An out-of-range expert writes a zero row and ORs
+// `route_bit` into `route_status`; arithmetic violations use `status`. Both
+// words are the shared capture-error latch when captured or sync-deferred, so
+// neither pointer is `__restrict__`.
+template<typename I>
+__device__ __forceinline__ bool q8_route_expert(
+    const I* __restrict__ indices,
+    unsigned long long route,
+    unsigned long long groups,
+    unsigned long long* expert)
+{
+    const I value = indices[route];
+    if (value < 0 || (unsigned long long)value >= groups) {
+        return false;
+    }
+    *expert = (unsigned long long)value;
+    return true;
+}
+
+template<int FMT, int BLOCK_BYTES, typename I>
+__device__ __forceinline__ void q8k_project_routed(
+    const unsigned char* __restrict__ packed,
+    const signed char* __restrict__ codes,
+    const float* __restrict__ scales,
+    const short* __restrict__ bsums,
+    const I* __restrict__ indices,
+    float* __restrict__ output,
+    unsigned int* route_status,
+    const unsigned int route_bit,
+    const unsigned long long routes,
+    const unsigned long long groups,
+    const unsigned long long selections,
+    const int n,
+    const int blocks)
+{
+    const int lane = (int)(threadIdx.x & 31u);
+    const int feature = (int)blockIdx.x * (int)(blockDim.x >> 5) + (int)(threadIdx.x >> 5);
+    if (feature >= n) {
+        return;
+    }
+    const unsigned long long row_bytes = (unsigned long long)blocks * BLOCK_BYTES;
+    for (unsigned long long route = blockIdx.y; route < routes; route += gridDim.y) {
+        float* out = output + route * (unsigned long long)n;
+        unsigned long long expert;
+        if (!q8_route_expert(indices, route, groups, &expert)) {
+            if (lane == 0) {
+                out[feature] = 0.0f;
+            }
+            if (route_status && blockIdx.x == 0 && threadIdx.x == 0) {
+                atomicOr(route_status, route_bit);
+            }
+            continue;
+        }
+        const float sum = q8k_row_sum<FMT, BLOCK_BYTES>(
+            packed + (expert * (unsigned long long)n + feature) * row_bytes,
+            codes, scales, bsums, route / selections * (unsigned long long)blocks, blocks, lane);
+        if (lane == 0) {
+            out[feature] = __fadd_rn(sum, 0.0f);
+        }
+    }
+}
+
+template<int FMT, int BLOCK_BYTES, typename I>
+__device__ __forceinline__ void q8_0_project_routed(
+    const unsigned char* __restrict__ packed,
+    const signed char* __restrict__ codes,
+    const float* __restrict__ scales,
+    const I* __restrict__ indices,
+    float* __restrict__ output,
+    unsigned int* status,
+    const unsigned int status_override,
+    unsigned int* route_status,
+    const unsigned int route_bit,
+    const unsigned long long routes,
+    const unsigned long long groups,
+    const unsigned long long selections,
+    const int n,
+    const int blocks)
+{
+    const int lane = (int)(threadIdx.x & 31u);
+    const int feature = (int)blockIdx.x * (int)(blockDim.x >> 5) + (int)(threadIdx.x >> 5);
+    if (feature >= n) {
+        return;
+    }
+    const unsigned long long row_bytes = (unsigned long long)blocks * BLOCK_BYTES;
+    for (unsigned long long route = blockIdx.y; route < routes; route += gridDim.y) {
+        float* out = output + route * (unsigned long long)n;
+        unsigned long long expert;
+        if (!q8_route_expert(indices, route, groups, &expert)) {
+            if (lane == 0) {
+                out[feature] = 0.0f;
+            }
+            if (route_status && blockIdx.x == 0 && threadIdx.x == 0) {
+                atomicOr(route_status, route_bit);
+            }
+            continue;
+        }
+        const float sum = q8_0_row_sum<FMT, BLOCK_BYTES>(
+            packed + (expert * (unsigned long long)n + feature) * row_bytes,
+            codes, scales, route / selections * (unsigned long long)blocks, blocks, lane,
+            status, status_override);
+        if (lane == 0) {
+            out[feature] = __fadd_rn(sum, 0.0f);
+        }
+    }
+}
+
+#define Q8K_ROUTED_ENTRY(NAME, FMT, BYTES, I) \
+extern "C" __global__ void NAME( \
+    const unsigned char* __restrict__ packed, \
+    const signed char* __restrict__ codes, \
+    const float* __restrict__ scales, \
+    const short* __restrict__ bsums, \
+    const I* __restrict__ indices, \
+    float* __restrict__ output, \
+    unsigned int* status, \
+    const unsigned int status_override, \
+    unsigned int* route_status, \
+    const unsigned int route_bit, \
+    const unsigned long long routes, \
+    const unsigned long long groups, \
+    const unsigned long long selections, \
+    const int n, \
+    const int blocks) \
+{ \
+    (void)status; \
+    (void)status_override; \
+    q8k_project_routed<FMT, BYTES, I>(packed, codes, scales, bsums, indices, output, \
+                                      route_status, route_bit, routes, groups, \
+                                      selections, n, blocks); \
+}
+
+#define Q8_0_ROUTED_ENTRY(NAME, FMT, BYTES, I) \
+extern "C" __global__ void NAME( \
+    const unsigned char* __restrict__ packed, \
+    const signed char* __restrict__ codes, \
+    const float* __restrict__ scales, \
+    const short* __restrict__ bsums, \
+    const I* __restrict__ indices, \
+    float* __restrict__ output, \
+    unsigned int* status, \
+    const unsigned int status_override, \
+    unsigned int* route_status, \
+    const unsigned int route_bit, \
+    const unsigned long long routes, \
+    const unsigned long long groups, \
+    const unsigned long long selections, \
+    const int n, \
+    const int blocks) \
+{ \
+    (void)bsums; \
+    q8_0_project_routed<FMT, BYTES, I>(packed, codes, scales, indices, output, status, \
+                                       status_override, route_status, route_bit, routes, \
+                                       groups, selections, n, blocks); \
+}
+
+Q8K_ROUTED_ENTRY(q8k_routed_q4_k_i32, Q8K_FMT_Q4_K, 144, int)
+Q8K_ROUTED_ENTRY(q8k_routed_q5_k_i32, Q8K_FMT_Q5_K, 176, int)
+Q8K_ROUTED_ENTRY(q8k_routed_q6_k_i32, Q8K_FMT_Q6_K, 210, int)
+Q8K_ROUTED_ENTRY(q8k_routed_q4_k_i64, Q8K_FMT_Q4_K, 144, long long)
+Q8K_ROUTED_ENTRY(q8k_routed_q5_k_i64, Q8K_FMT_Q5_K, 176, long long)
+Q8K_ROUTED_ENTRY(q8k_routed_q6_k_i64, Q8K_FMT_Q6_K, 210, long long)
+Q8_0_ROUTED_ENTRY(q8_0_routed_q8_0_i32, Q8_0_FMT_Q8_0, 34, int)
+Q8_0_ROUTED_ENTRY(q8_0_routed_q4_0_i32, Q8_0_FMT_Q4_0, 18, int)
+Q8_0_ROUTED_ENTRY(q8_0_routed_q5_0_i32, Q8_0_FMT_Q5_0, 22, int)
+Q8_0_ROUTED_ENTRY(q8_0_routed_q8_0_i64, Q8_0_FMT_Q8_0, 34, long long)
+Q8_0_ROUTED_ENTRY(q8_0_routed_q4_0_i64, Q8_0_FMT_Q4_0, 18, long long)
+Q8_0_ROUTED_ENTRY(q8_0_routed_q5_0_i64, Q8_0_FMT_Q5_0, 22, long long)
 
 // ---------------------------------------------------------------------------
 // Tiled multi-row projection (prefill)

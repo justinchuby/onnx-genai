@@ -8,8 +8,8 @@ refused or when a dense weight cache becomes available.
 | Arithmetic | ABI tag (`block_layout_version`) | CPU weights | CUDA |
 | --- | --- | --- | --- |
 | `float32` (default) | 1; omission means 1 | Existing supported formats | Existing supported formats |
-| `q8_0` | Explicit integer 2 required | Q8_0 (`q8_0` or `gguf:q8_0`), `gguf:q4_0`, `gguf:q5_0` | BlockQuantizedMatMul: Q8_0, `gguf:q4_0`, `gguf:q5_0`; BlockQuantizedMoE and PackedGroupedMatMul decline before device initialization |
-| `q8_k` | Explicit integer 3 required | `gguf:q4_k`, `gguf:q5_k`, `gguf:q6_k` | BlockQuantizedMatMul: `gguf:q4_k`, `gguf:q5_k`, `gguf:q6_k`; BlockQuantizedMoE and PackedGroupedMatMul decline before device initialization |
+| `q8_0` | Explicit integer 2 required | Q8_0 (`q8_0` or `gguf:q8_0`), `gguf:q4_0`, `gguf:q5_0` | BlockQuantizedMatMul and PackedGroupedMatMul: Q8_0, `gguf:q4_0`, `gguf:q5_0`; BlockQuantizedMoE declines before device initialization |
+| `q8_k` | Explicit integer 3 required | `gguf:q4_k`, `gguf:q5_k`, `gguf:q6_k` | BlockQuantizedMatMul and PackedGroupedMatMul: `gguf:q4_k`, `gguf:q5_k`, `gguf:q6_k`; BlockQuantizedMoE declines before device initialization |
 
 The explicit version-2 tag makes version-1 factories reject these graphs even
 if they ignore unknown attributes. Version 2 with `float32`, version 1 with
@@ -38,7 +38,10 @@ may differ in payload and sign bits; neither backend canonicalizes them). Eager
 runs report non-finite activations, unrepresentable `q8_0` activation
 scales and non-finite `q8_0` weight scales synchronously; captured and
 sync-deferred runs latch `Q8_CAPTURE_ERROR_ARITHMETIC` for the request-level
-check.
+check. `PackedGroupedMatMul` quantizes each token row once and projects every
+route through its selected expert with the same row arithmetic; an
+out-of-range expert id writes a zero row and is reported like the float path
+(`PACKED_GROUPED_CAPTURE_ERROR_ROUTE` when captured or sync-deferred).
 
 For example, a CPU packed MatMul with Q4_0 weights uses:
 
