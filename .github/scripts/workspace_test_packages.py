@@ -524,7 +524,6 @@ GENAI_LAYER_PACKAGES = frozenset(
         "nxrt-symphonia-isomp4",
         "nxrt-symphonia-mkv",
         "nxrt-symphonia-ogg",
-        "nxrt-tokenizers",
         "nxrt-toktrie-hf-tokenizers",
     }
 )

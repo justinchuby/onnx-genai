@@ -1300,17 +1300,137 @@ fn bare_gguf_primary_and_factory_worker_share_original_mapping_until_last_backin
 }
 
 #[test]
-fn bare_gguf_compiler_identity_normalizes_only_source_line_endings() {
+fn bare_gguf_identity_binds_graph_and_tokenizer_without_source_paths() -> anyhow::Result<()> {
     use sha2::{Digest, Sha256};
-    let digest = |source: &[u8]| {
-        let mut hash = Sha256::new();
-        super::hash_compiler_source(&mut hash, "builder.rs", source);
-        <[u8; 32]>::from(hash.finalize())
+    let root = tempfile::tempdir()?;
+    let bytes = oracle::Fixture::new(4, vec![4, 4]).bare_container();
+    let prepare = |name: &str| {
+        let path = root.path().join(name);
+        std::fs::write(&path, &bytes)?;
+        Engine::prepare_model_source(&path, &config(), None, ModelLoadControl::uncancelled())
     };
-    assert_eq!(digest(b"one\ntwo\n"), digest(b"one\r\ntwo\r\n"));
-    assert_eq!(digest(b"\n\n"), digest(b"\r\n\r\n"));
-    assert_ne!(digest(b"one\rtwo"), digest(b"one\ntwo"));
-    assert_ne!(digest(b"one\ntwo"), digest(b"one\nthree"));
+    let first = prepare("first")?;
+    let second = prepare("second")?;
+    let imported = first.import().unwrap();
+    assert_eq!(imported.identity, second.import().unwrap().identity);
+
+    let digest = |graph: &nxrt_ir::Graph, tokenizer: &Tokenizer| -> anyhow::Result<[u8; 32]> {
+        let mut hash = Sha256::new();
+        super::hash_gguf_program(&mut hash, graph, tokenizer)?;
+        Ok(hash.finalize().into())
+    };
+    let original = digest(&imported.graph, &imported.tokenizer)?;
+    let mut changed = imported.graph.clone();
+    let node = changed.topological_order()?[0];
+    changed
+        .node_mut(node)
+        .attributes_mut()
+        .insert("axis".into(), nxrt_ir::Attribute::Int(123));
+    assert_ne!(original, digest(&changed, &imported.tokenizer)?);
+    let other = Tokenizer::from_json_bytes(
+        br#"{"version":"1.0","model":{"type":"WordLevel","vocab":{"?":0},"unk_token":"?"}}"#,
+        "alternate vocabulary",
+    )?;
+    assert_ne!(original, digest(&imported.graph, &other)?);
+    Ok(())
+}
+
+#[test]
+fn bare_gguf_portable_state_survives_relocation_and_rejects_changed_kv() -> anyhow::Result<()> {
+    use crate::{GeneratePrompt, GenerateRequest, NativeStateFileLimits, NativeStateFilePolicy};
+    let root = tempfile::tempdir()?;
+    let path = root.path().join("decoder.gguf");
+    let moved = root.path().join("moved.gguf");
+    std::fs::write(
+        &path,
+        oracle::Fixture::new(12, vec![2, 4, 6]).bare_container(),
+    )?;
+    let mut policy = config();
+    policy.native_state_files = NativeStateFilePolicy::Required;
+    policy.gguf_import.kv_storage = ImportedKvStorage::Float32;
+    let mut request = GenerateRequest::new(GeneratePrompt::TokenIds(vec![1, 3]));
+    request.options.greedy = true;
+    request.options.stop_on_eos = false;
+    request.options.max_new_tokens = 1;
+    let mut saved = Vec::new();
+    let expected = {
+        let mut source = Engine::from_dir(&path, policy.clone())?;
+        let session = source.create_session()?;
+        source.generate_in_session(session, request.clone())?;
+        source.write_native_session_state(session, &mut saved, NativeStateFileLimits::default())?;
+        source
+            .generate_in_session(session, request.clone())?
+            .token_ids
+    };
+    std::fs::rename(path, &moved)?;
+    let restore = |policy| -> anyhow::Result<_> {
+        let mut engine = Engine::from_dir(&moved, policy)?;
+        let session = engine.create_session()?;
+        let result = engine.restore_native_session_state(
+            session,
+            &mut std::io::Cursor::new(&saved),
+            NativeStateFileLimits::default(),
+        );
+        Ok((engine, session, result))
+    };
+    let (mut engine, session, result) = restore(policy.clone())?;
+    result?;
+    assert_eq!(
+        engine.generate_in_session(session, request)?.token_ids,
+        expected
+    );
+    policy.gguf_import.kv_storage = ImportedKvStorage::Float16;
+    let (_, _, result) = restore(policy)?;
+    assert!(
+        result.is_err(),
+        "changed KV storage must refuse the saved state"
+    );
+    Ok(())
+}
+
+#[test]
+fn paired_gguf_identity_binds_each_components_admitted_weights() -> anyhow::Result<()> {
+    use crate::pipeline::NativeComponentGraph;
+    use sha2::{Digest, Sha256};
+
+    let root = tempfile::tempdir()?;
+    let path = root.path().join("decoder");
+    let clip = root.path().join("vision");
+    std::fs::write(&path, oracle::Fixture::new(4, vec![4, 4]).bare_container())?;
+    std::fs::write(
+        &clip,
+        include_bytes!("../../../nxrt-mobius/tests/fixtures/clip_mlp_legacy_f32.gguf"),
+    )?;
+    let mut policy = config();
+    policy.mmproj = Some(crate::GgufSourceSelection::Discover(clip));
+    let prepared =
+        Engine::prepare_model_source(&path, &policy, None, ModelLoadControl::uncancelled())?;
+    let graphs = &prepared
+        .import()
+        .unwrap()
+        .paired_workflow
+        .as_ref()
+        .unwrap()
+        .graphs;
+    let digest = |weights| -> anyhow::Result<[u8; 32]> {
+        let component = NativeComponentGraph {
+            graph: graphs["vision"].graph.clone(),
+            weights,
+        };
+        let mut hash = Sha256::new();
+        super::hash_gguf_components(
+            &mut hash,
+            &std::collections::BTreeMap::from([("vision".into(), component)]),
+        )?;
+        Ok(hash.finalize().into())
+    };
+    assert_ne!(
+        digest(graphs["vision"].weights.clone())?,
+        digest(graphs["decoder"].weights.clone())?
+    );
+    let error = digest(vec![nxrt_session::KeyedWeightFile::gguf(path)]).unwrap_err();
+    assert!(error.to_string().contains("path-only weight binding"));
+    Ok(())
 }
 
 #[test]

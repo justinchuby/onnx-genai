@@ -1,7 +1,7 @@
 //! Bare GGUF decision-model preparation (`ggml-org/Kev-4B-GGUF`, `OpenJev`,
 //! `vllm-d3`, `granite-switch`, `pplx-decider`, `lev`) into a sealed single-component
 //! non-generative `PreparedWorkflow` compatible with `Engine::decide` and `/v1/systemone`.
-use super::prepared_import::{hash_compiler_source, hash_gguf_shared_compiler_sources};
+use super::prepared_import::hash_gguf_program;
 use crate::pipeline::{NativeComponentGraph, PreparedWorkflow};
 use anyhow::{Context, ensure};
 use nxrt_metadata::schema::{DecisionBoolean, DecisionLevels, DecisionPayload};
@@ -451,13 +451,8 @@ pub(super) fn build_decision_workflow(
     );
 
     let mut hash = Sha256::new();
-    hash_gguf_shared_compiler_sources(&mut hash);
-    hash_compiler_source(
-        &mut hash,
-        "engine/prepared_decision.rs",
-        include_bytes!("prepared_decision.rs"),
-    );
-    crate::state_identity::part(&mut hash, b"nxrt.direct-gguf-decision.v2");
+    crate::state_identity::part(&mut hash, b"nxrt.direct-gguf-decision.v3");
+    hash_gguf_program(&mut hash, &built.graph, tokenizer)?;
     crate::state_identity::part(&mut hash, options_fingerprint.as_bytes());
     for digest in base_hash_inputs {
         crate::state_identity::part(&mut hash, digest);

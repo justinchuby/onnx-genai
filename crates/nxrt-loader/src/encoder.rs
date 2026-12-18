@@ -703,6 +703,25 @@ pub fn write_model(model: &Model, path: impl AsRef<Path>) -> Result<(), LoaderEr
 /// caller wants to mutate the proto before encoding, e.g. the §55.4 writer
 /// splicing in `EPContext` nodes).
 pub fn encode_model_proto(model: &Model) -> Result<ModelProto, LoaderError> {
+    project_model(model, Initializers::Export(model.weights))
+}
+
+/// Digest the generated graph before keyed weight binding. The caller must
+/// separately bind the admitted containers and key mapping. Only this digest
+/// can leave the projection: unresolved declarations are never exported.
+pub fn keyed_graph_digest(graph: &Graph) -> Result<[u8; 32], LoaderError> {
+    use sha2::{Digest, Sha256};
+    let model = project_model(&Model::new(graph), Initializers::KeyedIdentity)?;
+    Ok(Sha256::digest(model.encode_to_vec()).into())
+}
+
+#[derive(Clone, Copy)]
+enum Initializers<'a> {
+    Export(Option<&'a WeightStore>),
+    KeyedIdentity,
+}
+
+fn project_model(model: &Model, weights: Initializers<'_>) -> Result<ModelProto, LoaderError> {
     let meta = &model.metadata;
     let mut names = ExportNames::new(model.graph)?;
 
@@ -731,7 +750,7 @@ pub fn encode_model_proto(model: &Model) -> Result<ModelProto, LoaderError> {
     let imports = crate::graph_builder::import_opsets(&opset_import, "model export")?;
     let graph = encode_graph_proto(
         model.graph,
-        model.weights,
+        weights,
         &meta.graph_name,
         &mut names,
         None,
@@ -753,7 +772,7 @@ pub fn encode_model_proto(model: &Model) -> Result<ModelProto, LoaderError> {
     function_entries.sort_by_key(|(key, _)| *key);
     let functions = function_entries
         .into_iter()
-        .map(|(_, function)| encode_function_proto(function, model.weights, &mut names))
+        .map(|(_, function)| encode_function_proto(function, weights, &mut names))
         .collect::<Result<Vec<_>, _>>()?;
 
     Ok(ModelProto {
@@ -787,12 +806,12 @@ pub fn encode_model_function(
         ));
     }
     let mut names = ExportNames::new(&function.body)?;
-    encode_function_proto(function, None, &mut names)
+    encode_function_proto(function, Initializers::Export(None), &mut names)
 }
 
 fn encode_function_proto<'a>(
     function: &'a nxrt_ir::ModelFunction,
-    weights: Option<&WeightStore>,
+    weights: Initializers<'_>,
     names: &mut ExportNames<'a>,
 ) -> Result<FunctionProto, LoaderError> {
     let scope = format!(
@@ -826,7 +845,7 @@ struct ExportScope<'a> {
 /// Encode one lexical graph scope, keeping its live edges distinct from holes.
 fn encode_graph_proto<'a>(
     graph: &'a Graph,
-    weights: Option<&WeightStore>,
+    weights: Initializers<'_>,
     name: &str,
     allocator: &mut ExportNames<'a>,
     formal: Option<&'a FunctionProto>,
@@ -934,7 +953,7 @@ fn encode_graph_proto<'a>(
 /// Encode a single node into a `NodeProto`.
 fn encode_node<'a>(
     node: &'a Node,
-    weights: Option<&WeightStore>,
+    weights: Initializers<'_>,
     names: &GraphNames<'a>,
     allocator: &mut ExportNames<'a>,
     attributes: &ExportAttributes<'a>,
@@ -982,7 +1001,7 @@ fn encode_node<'a>(
 fn encode_attribute<'a>(
     name: &str,
     attr: ExportAttribute<'a>,
-    weights: Option<&WeightStore>,
+    weights: Initializers<'_>,
     allocator: &mut ExportNames<'a>,
     scope: &ExportScope,
     node: &Node,
@@ -1133,9 +1152,19 @@ fn encode_sparse_tensor(tensor: &nxrt_ir::SparseTensorData) -> onnx::SparseTenso
 fn encode_weight(
     name: String,
     weight: &WeightRef,
-    weights: Option<&WeightStore>,
+    weights: Initializers<'_>,
 ) -> Result<TensorProto, LoaderError> {
     match weight {
+        WeightRef::Unresolved { dtype, dims } if matches!(weights, Initializers::KeyedIdentity) => {
+            Ok(TensorProto {
+                name,
+                data_type: dtype.to_onnx(),
+                dims: dims.iter().map(|&d| d as i64).collect(),
+                // Keep an unresolved key distinct from an empty inline tensor.
+                data_location: onnx::tensor_proto::DataLocation::External as i32,
+                ..Default::default()
+            })
+        }
         WeightRef::Unresolved { dtype, dims } => Err(LoaderError::GraphBuild(format!(
             "initializer {name:?} has unresolved {dtype:?} storage for shape {dims:?}; bind inline or external storage before encoding the model"
         ))),
@@ -1150,7 +1179,12 @@ fn encode_weight(
                     "external initializer {name:?}: STRING external data is unsupported"
                 )));
             }
-            let bytes = weights.and_then(|s| s.bytes(weight)).ok_or_else(|| {
+            let Initializers::Export(store) = weights else {
+                return Err(LoaderError::GraphBuild(format!(
+                    "external initializer {name:?} requires bound storage; compute the keyed graph digest before binding"
+                )));
+            };
+            let bytes = store.and_then(|s| s.bytes(weight)).ok_or_else(|| {
                 LoaderError::GraphBuild(format!(
                     "external initializer {name:?}: weight bytes unavailable \
                      (attach a WeightStore via Model::with_weights)"
@@ -1246,6 +1280,36 @@ mod node_version_tests {
         node.name = "swish".to_string();
         graph.insert_node(node);
         graph
+    }
+
+    #[test]
+    fn keyed_digest_scopes_unresolved_declarations_to_identity() {
+        let mut graph = graph_with_node_version(None);
+        let id = graph.inputs()[0];
+        let keyed = |n| WeightRef::Unresolved {
+            dtype: DataType::Float32,
+            dims: vec![n],
+        };
+        graph.set_initializer(id, keyed(2));
+        let digest = keyed_graph_digest(&graph).unwrap();
+        assert_eq!(digest, keyed_graph_digest(&graph.clone()).unwrap());
+        let error = encode_model(&Model::new(&graph)).unwrap_err();
+        assert!(error.to_string().contains("unresolved"));
+
+        graph.set_initializer(id, keyed(3));
+        assert_ne!(digest, keyed_graph_digest(&graph).unwrap());
+        graph.set_initializer(
+            id,
+            WeightRef::External {
+                path: "weights.bin".into(),
+                offset: 0,
+                length: 8,
+                dtype: DataType::Float32,
+                dims: vec![2],
+            },
+        );
+        let error = keyed_graph_digest(&graph).unwrap_err();
+        assert!(error.to_string().contains("before binding"));
     }
 
     #[test]

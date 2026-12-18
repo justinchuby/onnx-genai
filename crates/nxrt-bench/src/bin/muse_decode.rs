@@ -17,11 +17,11 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use hf_tokenizers::Tokenizer;
 use nxrt_ir::DataType;
 use nxrt_session::{
     DevicePreference, InferenceSession, SessionBuilder, SessionRuntimePolicy, Tensor,
 };
+use tokenizers::Tokenizer;
 
 struct Args {
     model: PathBuf,
@@ -295,7 +295,7 @@ fn generate(
     }
 
     let text = tokenizer
-        .decode(&generated, &hf_tokenizers::DecodeOptions::default())
+        .decode(&generated, &tokenizers::DecodeOptions::default())
         .map_err(|e| anyhow::anyhow!("detokenize: {e}"))?;
     Ok(RunResult {
         token_ids: generated,
@@ -332,7 +332,7 @@ fn main() -> Result<()> {
         .context("muse_decode requires package.tokenizer in native inference metadata")?;
     let (vocab, eos, bos) = decode_token_contract(tokenizer_facts)?;
 
-    let tokenizer = hf_tokenizers::from_file(model_dir.join("tokenizer.json"))
+    let tokenizer = tokenizers::from_file(model_dir.join("tokenizer.json"))
         .map_err(|e| anyhow::anyhow!("load tokenizer: {e}"))?;
 
     let device = DevicePreference::Gpu {

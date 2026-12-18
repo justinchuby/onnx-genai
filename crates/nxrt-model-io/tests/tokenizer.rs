@@ -112,7 +112,7 @@ fn canonical_decoder_sequence_round_trips_without_legacy_fields() {
         "../../../tests/fixtures/tiny-llm/tokenizer.json"
     ))
     .unwrap();
-    hf_tokenizers::canonicalize_value(&mut doc).unwrap();
+    tokenizers::canonicalize_value(&mut doc).unwrap();
     doc["decoder"] = serde_json::json!({"type":"Sequence","decoders":[
         {"type":"ByteLevel"},
         {"type":"Replace","pattern":{"Regex":{"pattern":"h+","syntax":"fancy_regex"}},"content":"H"}
@@ -140,7 +140,7 @@ fn raw_grammar_clears_canonical_prefixes_only_for_its_own_encoder() {
             "version":"1.0", "model":{"type":"BPE","vocab":{(space):0,"a":1},"merges":[]},
             "decoder":{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false}
         });
-        hf_tokenizers::canonicalize_value(&mut doc).unwrap();
+        tokenizers::canonicalize_value(&mut doc).unwrap();
         doc["model"]["byte_level"] = json!(space == "Ġ");
         doc["piece_normalizer"] = stage;
         let program =
@@ -171,7 +171,7 @@ fn pair_template_never_wraps_wide_segment_ids() {
     let model = load(&doc).unwrap();
     let pair = model.inner().encode_pair("hello", "world", true).unwrap();
     assert_eq!(pair.type_ids(), [0, 0, 0, 257, 1]);
-    hf_tokenizers::canonicalize_value(&mut doc).unwrap();
+    tokenizers::canonicalize_value(&mut doc).unwrap();
     let error = load(&doc).err().expect("reject lossy canonical type_id");
     assert!(error.to_string().contains("type_id"), "{error}");
 }
@@ -195,4 +195,139 @@ fn legacy_empty_patterns_and_nested_splits_preserve_token_ids() {
     assert_eq!(encode(&doc, "ab"), [1, 3]);
     doc["pre_tokenizer"] = json!({"type":"Sequence","pretokenizers":[{"type":"Sequence","pretokenizers":[{"type":"WhitespaceSplit"}]}]});
     assert_eq!(encode(&doc, "a b"), [1, 3]);
+}
+
+#[test]
+fn partial_bpe_byte_rows_apply_to_whole_scalars_only() {
+    let doc = serde_json::json!({"version":"1.0","model":{"type":"BPE","unk_token":"<unk>","byte_fallback":true,
+        "vocab":{"a":0,"aa":1,"<unk>":2,"<0xC3>":7,"<0xA9>":9},"merges":[["a","a"]]}});
+    let tok = Tokenizer::from_json_bytes(&serde_json::to_vec(&doc).unwrap(), "partial byte rows")
+        .unwrap();
+    assert_eq!(tok.encode("aaéèaa").unwrap(), [1, 7, 9, 2, 1]);
+    assert_eq!(tok.token_id_inventory().len(), 5);
+}
+
+#[test]
+fn partial_bpe_fallback_participates_in_word_merges_and_affixes() {
+    let load = |model| {
+        let doc = serde_json::json!({"version":"1.0","model":model});
+        Tokenizer::from_json_bytes(&serde_json::to_vec(&doc).unwrap(), "partial BPE").unwrap()
+    };
+    let tok = load(serde_json::json!({"type":"BPE","byte_fallback":true,
+        "vocab":{"<0xC3>":0,"<0xA9>":1,"<0xC3><0xA9>":2,"a":3,"a<0xC3><0xA9>":4},
+        "merges":[["<0xC3>","<0xA9>"],["a","<0xC3><0xA9>"]]}));
+    assert_eq!(tok.encode("é").unwrap(), [2]);
+    assert_eq!(tok.encode("aé").unwrap(), [4]);
+    assert_eq!(tok.token_id_inventory().len(), 5);
+    assert_eq!(tok.token_id("<0x00>"), None);
+    let tok = load(
+        serde_json::json!({"type":"BPE","byte_fallback":true,"end_of_word_suffix":"!",
+        "vocab":{"a":0,"a!":1,"<0xC3>":2,"<0xA9>":3,"é!":4},"merges":[]}),
+    );
+    assert_eq!(tok.encode("aé").unwrap(), [0, 4]);
+    assert_eq!(tok.encode("éa").unwrap(), [2, 3, 1]);
+    assert!(
+        tok.encode("èa")
+            .unwrap_err()
+            .to_string()
+            .contains("affixed word")
+    );
+}
+
+#[test]
+fn sparse_added_tokens_preserve_declared_ids_and_unicode_word_boundaries() {
+    let mut doc = serde_json::json!({"version":"1.0","model":{"type":"WordLevel","unk_token":"?","vocab":{"?":0,"x":2}},
+        "added_tokens":[{"id":2,"content":"x","single_word":true,"normalized":false},
+            {"id":3,"content":"<s>","special":true}]});
+    let tok =
+        Tokenizer::from_json_bytes(&serde_json::to_vec(&doc).unwrap(), "sparse additions").unwrap();
+    assert_eq!(tok.token_id("<s>"), Some(3));
+    assert_eq!(tok.decode(&[2]).unwrap(), "x");
+    assert_eq!(tok.encode("x\u{301}").unwrap(), [0]);
+    doc["added_tokens"][1]["id"] = 2.into();
+    let error = Tokenizer::from_json_bytes(&serde_json::to_vec(&doc).unwrap(), "collision")
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("reuses id 2"));
+}
+
+#[test]
+fn sparse_canonical_piece_normalization_precedes_splitting() {
+    let mut doc = serde_json::json!({"version":"2.0","piece_normalizer":{"type":"Metaspace",
+        "replacement":"▁","prepend":"always","whitespace_match":"only_space"},
+        "model":{"type":"BPE","vocab":{"▁":0,"a":3},"merges":[]}});
+    let load = |doc: &serde_json::Value| {
+        Tokenizer::from_json_bytes(&serde_json::to_vec(doc).unwrap(), "canonical sparse")
+    };
+    assert_eq!(load(&doc).unwrap().encode("a").unwrap(), [0, 3]);
+    doc["piece_normalizer"]["type"] = "Unknown".into();
+    assert!(
+        load(&doc)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("piece_normalizer")
+    );
+    doc["version"] = "3.0".into();
+    assert!(load(&doc).err().unwrap().to_string().contains("version"));
+}
+
+#[test]
+fn legacy_segment_ids_survive_padding_and_pair_truncation() {
+    let mut doc: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../tests/fixtures/tiny-llm/tokenizer.json"
+    ))
+    .unwrap();
+    doc["post_processor"]["pair"][3]["Sequence"]["type_id"] = 257.into();
+    doc["padding"] = serde_json::json!({"strategy":{"Fixed":7},"direction":"Left","pad_to_multiple_of":null,"pad_id":0,"pad_type_id":513,"pad_token":"<pad>"});
+    doc["truncation"] = serde_json::json!({"max_length":5,"strategy":"LongestFirst","stride":0,"direction":"Right"});
+    let tok =
+        Tokenizer::from_json_bytes(&serde_json::to_vec(&doc).unwrap(), "legacy segments").unwrap();
+    let pair = tok
+        .inner()
+        .encode_pair("hello hello", "world", true)
+        .unwrap();
+    assert_eq!(pair.type_ids(), [513, 513, 0, 0, 0, 257, 1]);
+    assert_eq!(pair.attention_mask(), [0, 0, 1, 1, 1, 1, 1]);
+}
+
+#[test]
+fn gguf_added_token_strip_preserves_work_errors_cancellation_and_unicode_boundaries() {
+    use fancy_regex::budget::ExecutionBudget;
+    use std::sync::{Arc, atomic::AtomicBool};
+    let doc = serde_json::json!({"version":"1.0","model":{"type":"WordLevel","unk_token":"?","vocab":{"?":0,"<mask>":1,"\u{00a0}":2}},
+        "added_tokens":[{"id":1,"content":"<mask>","lstrip":true,"rstrip":true,"normalized":false,"special":true,"strip_whitespace":"ascii"}]});
+    let tok = Tokenizer::from_json_bytes(&serde_json::to_vec(&doc).unwrap(), "GGUF strip policy")
+        .unwrap();
+    for (text, side) in [
+        (format!("{}<mask>", " ".repeat(129)), "lstrip"),
+        (format!("<mask>{}", " ".repeat(129)), "rstrip"),
+    ] {
+        for cancelled in [false, true] {
+            let budget =
+                ExecutionBudget::accounting(64, 1024 * 1024, Arc::new(AtomicBool::new(cancelled)));
+            let _guard = budget.enter();
+            let error = tok
+                .inner()
+                .encode(&text, false)
+                .err()
+                .expect("the strip must debit the entered budget");
+            assert!(
+                error
+                    .to_string()
+                    .contains(&format!("added token ID 1 ASCII {side}")),
+                "{error}"
+            );
+            assert!(error.source().is_some());
+            assert_eq!(
+                budget.snapshot().charged_work,
+                if cancelled { 0 } else { 64 }
+            );
+        }
+        assert_eq!(tok.encode(&text).unwrap(), [1]);
+    }
+    assert_eq!(
+        tok.encode("\u{00a0} \x0b<mask>\x0c \u{00a0}").unwrap(),
+        [2, 1, 2]
+    );
 }
