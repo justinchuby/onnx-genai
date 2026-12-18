@@ -2886,6 +2886,9 @@ fn metal_v5_single_query_attention_reuses_reads_without_touching_masked_keys() -
 #[test]
 #[ignore = "requires the primitive Drift Metal backend"]
 fn metal_v5_shared_attention_mask_bounds_handle_holes_and_empty_rows() -> anyhow::Result<()> {
+    // Smallest block-aligned split-K cache. Even with the last key
+    // visible, ceil-dividing 65 blocks leaves trailing splits empty.
+    check_shared_attention_mask_bound(260)?;
     check_shared_attention_mask_bound(1024)?;
     check_shared_attention_mask_bound(1025)?;
     check_shared_attention_mask_bound(4096)
@@ -9318,7 +9321,7 @@ fn metal_v5_swish_followed_by_mul_compiles_and_matches() -> anyhow::Result<()> {
 fn metal_v5_split_k_flash_decode_matches_reference() -> anyhow::Result<()> {
     // Four, two and one value groups per workgroup. Non-tile-aligned
     // splits exercise short final tiles and inactive value lanes.
-    for (keys, dim) in [(512, 64), (516, 132), (524, 260)] {
+    for (keys, dim) in [(260, 64), (512, 64), (516, 132), (524, 260)] {
         check_split_k_flash_decode(keys, dim)?;
     }
     Ok(())
