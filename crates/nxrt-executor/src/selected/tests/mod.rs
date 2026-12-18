@@ -4200,6 +4200,89 @@ fn fixed_offset_append_is_not_treated_as_opaque_named_growth() {
     assert!(!compute_capture_growing_symbols(&graph).contains(&capacity));
 }
 
+#[test]
+fn fixed_append_total_does_not_hide_an_opaque_variable_prefix() {
+    let mut graph = Graph::new();
+    graph.set_opset_import(String::new(), 17);
+    let prefix = graph.intern_symbol("prefix");
+    let suffix = graph.intern_symbol("suffix");
+    let shape = |extent| vec![Dim::Static(1), Dim::Static(1), extent, Dim::Static(4)];
+    let past = graph.create_named_value(
+        "past.0.key",
+        DataType::Float32,
+        shape(Dim::Symbolic(prefix)),
+    );
+    let frame = graph.create_named_value("frame", DataType::Float32, shape(Dim::Symbolic(suffix)));
+    let present =
+        graph.create_named_value("present.0.key", DataType::Float32, shape(Dim::Static(16)));
+    graph.add_input(past);
+    graph.add_input(frame);
+    graph.add_output(present);
+    let mut append = Node::new(
+        NodeId(0),
+        "Concat",
+        vec![Some(past), Some(frame)],
+        vec![present],
+    );
+    append.attributes.insert("axis".into(), Attribute::Int(2));
+    graph.insert_node(append);
+
+    assert!(compute_capture_growing_symbols(&graph).contains(&prefix));
+}
+
+#[test]
+fn classified_append_does_not_hide_the_opaque_use_of_a_shared_state_input() {
+    let mut graph = Graph::new();
+    graph.set_opset_import(String::new(), 17);
+    graph.set_opset_import("test.state", 1);
+    let sequence = graph.intern_symbol("sequence");
+    let width = graph.intern_symbol("width");
+    let next_width = graph.intern_symbol("next_width");
+    let opaque_sequence = graph.intern_symbol("opaque_sequence");
+    let shape = |sequence, width| vec![Dim::Static(1), Dim::Static(1), sequence, width];
+    let past = graph.create_named_value(
+        "past.0.key",
+        DataType::Float32,
+        shape(Dim::Symbolic(sequence), Dim::Symbolic(width)),
+    );
+    let frame = graph.create_named_value(
+        "frame",
+        DataType::Float32,
+        shape(Dim::Symbolic(sequence), Dim::Static(1)),
+    );
+    let expanded = graph.create_named_value(
+        "wider",
+        DataType::Float32,
+        shape(Dim::Symbolic(sequence), Dim::Symbolic(next_width)),
+    );
+    let present = graph.create_named_value(
+        "present.0.key",
+        DataType::Float32,
+        shape(Dim::Symbolic(opaque_sequence), Dim::Symbolic(width)),
+    );
+    graph.add_input(past);
+    graph.add_input(frame);
+    graph.add_output(expanded);
+    graph.add_output(present);
+    let mut append = Node::new(
+        NodeId(0),
+        "Concat",
+        vec![Some(past), Some(frame)],
+        vec![expanded],
+    );
+    append.attributes.insert("axis".into(), Attribute::Int(-1));
+    graph.insert_node(append);
+    let mut opaque = Node::new(NodeId(0), "StateUpdate", vec![Some(past)], vec![present]);
+    opaque.set_domain("test.state");
+    graph.insert_node(opaque);
+
+    let growing = compute_capture_growing_symbols(&graph);
+    assert_eq!(
+        growing,
+        HashSet::from([sequence, width, next_width, opaque_sequence])
+    );
+}
+
 // Design tradeoff of the growing DENYLIST (the accepted fallback): a benign
 // FRESH symbol — one warm-decode-seeded from a data-dependent extent, neither
 // batch/query-seq nor on a KV sequence axis — is NOT in the growing set, so an op

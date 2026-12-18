@@ -176,10 +176,12 @@ fn collect_structural_growing_symbols_excluding(
     pinned: &HashSet<SymbolId>,
 ) -> HashSet<SymbolId> {
     let mut growing = HashSet::new();
-    let mut classified_appends = HashSet::new();
+    let mut classified_outputs = HashSet::new();
+    let mut classified_input_uses = FastMap::<ValueId, usize>::default();
     for node in graph.nodes().values() {
         if let Some((input, output, symbols)) = boundary_append_capture_axes(graph, node) {
-            classified_appends.extend([input, output]);
+            classified_outputs.insert(output);
+            *classified_input_uses.entry(input).or_default() += 1;
             growing.extend(symbols.into_iter().flatten());
         }
         let Some(slots) = attention_kv_cache_slots(node) else {
@@ -220,10 +222,16 @@ fn collect_structural_growing_symbols_excluding(
     // Opaque boundaries may not expose an append in the graph. Names are a
     // fallback, not an additional axis on an already classified append.
     let boundary_is_growing_kv = |vid: ValueId| -> Option<SymbolId> {
-        if classified_appends.contains(&vid) {
+        let value = graph.try_value(vid)?;
+        // A producer accounts for its result, but each append only explains
+        // its own first input slot. Keep the fallback for other uses.
+        if classified_outputs.contains(&vid)
+            || classified_input_uses
+                .get(&vid)
+                .is_some_and(|&uses| uses == value.consumers().len())
+        {
             return None;
         }
-        let value = graph.try_value(vid)?;
         let name = value.name.as_deref()?;
         let is_kv_boundary = name.starts_with("past") || name.starts_with("present");
         if is_kv_boundary && value.shape().len() == 4 {
@@ -267,14 +275,21 @@ fn boundary_append_capture_axes(
         return None;
     }
     let mut can_extend = false;
+    let mut variable_suffix = false;
     for operand in &node.inputs()[1..] {
         let appended = graph.try_value((*operand)?)?.shape();
         if appended.len() != shape.len() {
             return None;
         }
         can_extend |= appended[axis] != Dim::Static(0);
+        variable_suffix |= matches!(appended[axis], Dim::Symbolic(_));
     }
     let Dim::Symbolic(present_symbol) = present.shape()[axis] else {
+        // A fixed total does not prove a fixed prefix if the suffix can
+        // trade extent with it. Keep the opaque-boundary guard in that case.
+        if variable_suffix && matches!(shape[axis], Dim::Symbolic(_)) {
+            return None;
+        }
         return Some((input, output, [None, None]));
     };
     if !can_extend {
