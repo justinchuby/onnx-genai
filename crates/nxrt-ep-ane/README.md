@@ -1035,6 +1035,31 @@ isolated prompts. Including startup, 2232 ANE calls staged zero input
 bytes. One final isolated request had a 10.65 ms gap despite the group
 median passing the target.
 
+#### Host projections during ANE prefill
+
+The fused CPU projection can use the AArch64 8×4 NEON kernel when
+four decoded weight rows fit the existing 4096-float scratch buffer.
+The worker borrows up to 64 tokens at a time, reuses the decoded rows
+and writes into its assigned columns. A single decode row keeps the
+original path.
+
+For Qwen2.5-0.5B on the same M5 Ultra, run the GGUF probe with
+`--ane-fp16 --ane-timing --benchmark 1 6 4 --prompt-len 379 --last-logits`
+and a fresh output prefix per build. Median warm prefill fell from
+158.03 to 111.45 ms. Median decode step time was 12.82 and 12.97 ms.
+All 35 last-logit vectors including warmup matched byte for byte.
+Both builds reported 1176 ANE calls and zero staged input bytes.
+
+Replaying the 50 HTTP pairs above with the same saved window plan,
+median small-model time to first text fell to 160.21 ms during decode,
+160.76 ms for simultaneous small-first and 161.25 ms for large-first.
+The simultaneous groups took 560.44 and 562.99 ms for both requests,
+with a 6.82 ms median worst large-stream gap in each. The largest gap
+in the final isolated group reached 11.32 ms. All 100 texts matched
+the Drift control. The guard used mixed prefill on 30 overlapping
+prompts and zero isolated prompts. Recalibrate before deploying since
+the saved plan uses costs measured before this kernel change.
+
 #### Guard startup cost
 
 The server now exercises the selected alternate at its calibrated row
