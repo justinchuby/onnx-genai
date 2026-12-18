@@ -12,6 +12,7 @@ use nxrt_ep_api::{
 use nxrt_ep_cpu::CpuExecutionProvider;
 use nxrt_ep_ops::tensor_metadata::TensorMetadataQuery;
 use nxrt_ir::{DataType, DeviceId, DeviceType, Node, Shape, TensorLayout, as_static_shape};
+use nxrt_memory_api::DeviceAllocator;
 
 #[path = "operators/affine_grid.rs"]
 mod affine_grid;
@@ -933,7 +934,8 @@ fn matmul_shape(shapes: &[Vec<usize>]) -> Option<MatMulShape> {
 /// internal tensors are owned by the selected ML Drift library.
 struct DriftProvider {
     backend: Arc<Backend>,
-    host: Arc<CpuExecutionProvider>,
+    host_backing: Arc<dyn DeviceAllocator>,
+    row_host: Arc<dyn ExecutionProvider>,
     graph_compiler: Option<Arc<dyn GraphKernelCompiler>>,
 }
 
@@ -942,6 +944,18 @@ fn is_control_flow(node: &Node) -> bool {
 }
 
 impl DriftProvider {
+    fn new(backend: Backend, graph_compiler: Option<Arc<dyn GraphKernelCompiler>>) -> Result<Self> {
+        let host_backing: Arc<dyn DeviceAllocator> =
+            Arc::new(nxrt_memory_governor::LargeAllocCache::default());
+        let row_host = CpuExecutionProvider::new()?.with_memory(Arc::clone(&host_backing))?;
+        Ok(Self {
+            backend: Arc::new(backend),
+            host_backing,
+            row_host: Arc::new(row_host),
+            graph_compiler,
+        })
+    }
+
     fn prepare_graph(
         &self,
         graph: &nxrt_ir::Graph,
@@ -953,7 +967,7 @@ impl DriftProvider {
             .as_ref()
             .map(|compiler| drift::RowIndexCompiler {
                 compiler: Arc::clone(compiler),
-                host: self.host.clone(),
+                host: Arc::clone(&self.row_host),
                 execution_resources: execution_resources.cloned(),
                 scope,
             });
@@ -972,7 +986,8 @@ impl DriftProvider {
         // itself while its graph kernel is still being built.
         Self {
             backend: Arc::clone(&self.backend),
-            host: Arc::clone(&self.host),
+            host_backing: Arc::clone(&self.host_backing),
+            row_host: Arc::clone(&self.row_host),
             graph_compiler: None,
         }
     }
@@ -3049,11 +3064,11 @@ impl ExecutionProvider for DriftProvider {
     }
 
     fn allocate(&self, size: usize, alignment: usize) -> Result<DeviceBuffer> {
-        // SAFETY: The Host leaf shares this exact CPU context, which also
-        // receives raw buffers back through deallocate with their layouts.
+        // SAFETY: Both Drift instances and the row leaf share this backing.
+        // Raw handles return to it with their original allocation layout.
         unsafe {
             nxrt_ep_api::host_buffer::allocate(
-                self.host.raw_host_allocator().as_ref(),
+                self.host_backing.as_ref(),
                 self.device_id(),
                 size,
                 alignment,
@@ -3061,17 +3076,20 @@ impl ExecutionProvider for DriftProvider {
         }
     }
     fn deallocate(&self, buffer: DeviceBuffer) -> Result<()> {
-        if buffer.is_bound() {
-            return self.host.deallocate(buffer);
+        if buffer.is_bound() && buffer.device() != self.device_id() {
+            return Err(EpError::KernelFailed(format!(
+                "cannot release bound {:?} storage through the Drift Host allocator; return it to its owning provider",
+                buffer.device()
+            )));
         }
+        let buffer = match buffer.into_bound_ownership() {
+            Ok(ownership) => return nxrt_ep_api::host_buffer::release_bound(ownership),
+            Err(buffer) => buffer,
+        };
         // SAFETY: the Host leaf shares the allocating context, and Drift
         // completes execution synchronously before a buffer is retired.
         unsafe {
-            nxrt_ep_api::host_buffer::release_raw(
-                self.host.raw_host_allocator(),
-                self.device_id(),
-                buffer,
-            )
+            nxrt_ep_api::host_buffer::release_raw(&self.host_backing, self.device_id(), buffer)
         }
     }
     fn copy(&self, src: &DeviceBuffer, dst: &mut DeviceBuffer, size: usize) -> Result<()> {
@@ -3297,12 +3315,11 @@ pub unsafe extern "C" fn CreateEpFactories(
         // SAFETY: the ABI caller supplies a null registration or a live C string.
         let registration = unsafe { registration.as_ref().map(|_| CStr::from_ptr(registration)) };
         let provider = selected_backend(registration).and_then(|(_, backend)| {
-            let host = CpuExecutionProvider::new().map_err(|error| error.to_string())?;
-            Ok(DriftProvider {
-                backend: Arc::new(backend),
-                host: Arc::new(host),
-                graph_compiler: Some(Arc::new(nxrt_session::NativeGraphCompiler::default())),
-            })
+            DriftProvider::new(
+                backend,
+                Some(Arc::new(nxrt_session::NativeGraphCompiler::default())),
+            )
+            .map_err(|error| error.to_string())
         });
         match provider {
             Ok(provider) => unsafe {

@@ -350,14 +350,9 @@ fn metal_v5_decoder_block_graph_boundary() -> anyhow::Result<()> {
         TensorBodyRequest, TensorMut, TensorView,
     };
     use nxrt_ir::{DataType, DeviceId};
-    use std::sync::Arc;
-
     let path = std::env::var_os(crate::BACKEND_PATH).unwrap();
-    let provider = crate::DriftProvider {
-        backend: Arc::new(crate::Backend::load(std::path::Path::new(&path))?),
-        host: Arc::new(crate::CpuExecutionProvider::new()?),
-        graph_compiler: None,
-    };
+    let provider =
+        crate::DriftProvider::new(crate::Backend::load(std::path::Path::new(&path))?, None)?;
     let body_nodes = graph.topological_order()?;
     let kernel = provider.get_tensor_body_kernel(TensorBodyRequest {
         initializer_resolver: None,
@@ -13773,17 +13768,18 @@ fn metal_whole_graph_rotary_gelu_layernorm_and_grouped_conv_match_cpu_reference(
 #[ignore = "requires the native Drift Metal backend"]
 fn metal_v5_host_copy_async_completes_before_returning_its_fence() -> anyhow::Result<()> {
     use nxrt_ep_api::{DeviceBuffer, ExecutionProvider};
+    use nxrt_ep_cpu::{CpuBufferMemory, CpuMemoryResources};
+    use nxrt_memory_api::{DeviceKey, Tier};
+    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor, MemoryGovernor, ProcessMemoryManager};
     use std::sync::Arc;
 
     let path = std::env::var_os(crate::BACKEND_PATH)
         .ok_or_else(|| anyhow::anyhow!("select the native Drift Metal backend"))?;
-    let provider = crate::DriftProvider {
-        backend: Arc::new(crate::Backend::load(std::path::Path::new(&path))?),
-        host: Arc::new(crate::CpuExecutionProvider::new()?),
-        graph_compiler: None,
-    };
+    let provider =
+        crate::DriftProvider::new(crate::Backend::load(std::path::Path::new(&path))?, None)?;
     let leaf = provider.control_flow_leaf();
-    assert!(Arc::ptr_eq(&provider.host, &leaf.host));
+    assert!(Arc::ptr_eq(&provider.host_backing, &leaf.host_backing));
+    assert!(Arc::ptr_eq(&provider.row_host, &leaf.row_host));
     let mut raw = provider.allocate(7, 64)?;
     assert_eq!(raw.len(), 7);
     assert_eq!(raw.as_ptr().addr() % 64, 0);
@@ -13793,6 +13789,23 @@ fn metal_v5_host_copy_async_completes_before_returning_its_fence() -> anyhow::Re
     raw.require_backing_release();
     leaf.deallocate(raw)?;
     assert_eq!(readback, [1; 7]);
+
+    let manager = ProcessMemoryManager::new()?;
+    let governor = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+        DeviceKey::HOST,
+        0,
+        1024,
+        0,
+    )));
+    let memory = CpuBufferMemory::governed(&manager, governor.clone())?;
+    let cpu = crate::CpuExecutionProvider::initialized_with_resources(
+        CpuMemoryResources::default().with_buffer_memory(memory)?,
+    )?;
+    let managed = cpu.allocate(17, 64)?;
+    assert!(managed.is_bound());
+    assert_eq!(governor.used(Tier::Host), 17);
+    leaf.deallocate(managed)?;
+    assert_eq!(governor.used(Tier::Host), 0);
 
     let data = [0x01_u8, 0x02, 0x03];
     let mut output = [0xff_u8; 4];

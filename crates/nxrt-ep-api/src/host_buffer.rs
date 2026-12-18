@@ -5,7 +5,7 @@ use std::{ptr::NonNull, sync::Arc};
 use nxrt_ir::DeviceId;
 use nxrt_memory_api::{DeviceAllocator, DeviceKey};
 
-use crate::{DeviceBuffer, EpError, Result};
+use crate::{BoundBufferOwnership, DeviceBuffer, EpError, Result};
 
 /// Allocate a raw buffer using the provider's existing Host backing.
 ///
@@ -91,6 +91,31 @@ pub unsafe fn release_raw(
     } else {
         Err(EpError::KernelFailed(format!(
             "raw Host allocation at {ptr:p} retained {bytes} bytes after release: {outcome:?}; allocator remains pinned because physical release was not proven"
+        )))
+    }
+}
+
+/// Settle a completed ordinary Host owner without retaining it in a cache.
+///
+/// The provider must finish device uses before handing off the owner. An
+/// incomplete release retains the charge; a bare binding is quarantined
+/// rather than being treated as a manager-issued allocation.
+pub fn release_bound(ownership: BoundBufferOwnership) -> Result<()> {
+    let BoundBufferOwnership::Managed(owner) = ownership else {
+        drop(ownership);
+        return Err(EpError::KernelFailed(
+            "ordinary Host payload lacks a managed allocation token; return the complete owner issued by the provider".into(),
+        ));
+    };
+    let outcome = owner.release_now().map_err(|source| EpError::Backend {
+        operation: "release completed managed Host payload",
+        source: Box::new(source),
+    })?;
+    if outcome.is_complete() {
+        Ok(())
+    } else {
+        Err(EpError::KernelFailed(format!(
+            "ordinary Host payload release retained funded ownership: {outcome:?}; inspect the process memory quarantine and resolve the backing release failure"
         )))
     }
 }

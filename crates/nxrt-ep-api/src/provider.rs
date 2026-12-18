@@ -3871,7 +3871,7 @@ mod tests {
             assert_eq!(governor.used(Tier::Host), 128);
             owner = returned;
         }
-        assert!((*owner).release_now().unwrap().is_complete());
+        crate::host_buffer::release_bound(BoundBufferOwnership::Managed(owner)).unwrap();
         assert_eq!(governor.used(Tier::Host), 0);
     }
 

@@ -255,8 +255,7 @@ impl CpuExecutionProvider {
         Ok(self)
     }
 
-    /// Share the backing used by ordinary raw Host buffers, not managed pools.
-    pub fn raw_host_allocator(&self) -> &std::sync::Arc<dyn nxrt_memory_api::DeviceAllocator> {
+    fn raw_host_allocator(&self) -> &std::sync::Arc<dyn nxrt_memory_api::DeviceAllocator> {
         &self.context.memory
     }
 
@@ -1408,24 +1407,11 @@ impl ExecutionProvider for CpuExecutionProvider {
                 {
                     return memory.recycle_completed(owner);
                 }
-                let outcome = owner.release_now().map_err(|source| EpError::Backend {
-                    operation: "release CPU ordinary managed Host payload",
-                    source: Box::new(source),
-                })?;
-                return if outcome.is_complete() {
-                    Ok(())
-                } else {
-                    Err(EpError::KernelFailed(format!(
-                        "CPU ordinary Host payload release retained funded ownership: {outcome:?}; inspect the process memory quarantine and resolve the backing release failure"
-                    )))
-                };
+                return nxrt_ep_api::host_buffer::release_bound(
+                    nxrt_ep_api::BoundBufferOwnership::Managed(owner),
+                );
             }
-            Ok(nxrt_ep_api::BoundBufferOwnership::Binding(owner)) => {
-                // This provider never issues bare bound ordinary allocations.
-                // Dropping preserves the binding's unresolved ownership record.
-                drop(owner);
-                return Err(EpError::KernelFailed("CPU ordinary Host payload lacks a managed allocation token; return the complete owner issued by this provider".into()));
-            }
+            Ok(ownership) => return nxrt_ep_api::host_buffer::release_bound(ownership),
             Err(buffer) => buffer,
         };
         // SAFETY: CPU execution completes before retirement and its raw lane
