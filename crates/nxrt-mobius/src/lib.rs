@@ -26,14 +26,3 @@ pub enum MobiusError {
     Graph(#[from] nxrt_ir::GraphError),
 }
 pub type Result<T> = std::result::Result<T, MobiusError>;
-
-/// Immutable compiler-contract inputs for the caller's framed identity digest.
-/// These bytes contain code only: no tensor or original source payload is read.
-/// Chain with the selected frontend/builder's own compiler_source_inputs.
-pub fn compiler_source_inputs() -> [(&'static str, &'static [u8]); 3] {
-    [
-        ("mobius/lib.rs", include_bytes!("lib.rs")),
-        ("mobius/io.rs", include_bytes!("io.rs")),
-        ("mobius/metadata.rs", include_bytes!("metadata.rs")),
-    ]
-}

@@ -4,67 +4,56 @@ use crate::{ModelLoadControl, ModelLoadPhase};
 use anyhow::ensure;
 use std::{path::Path, sync::Arc};
 
-// Rust normalizes CRLF source lines. Hash that same text representation so
-// identical compiler sources remain portable across Git checkout policies.
+/// Source digests bind GGUF weights by key. Also bind the executable graph and
+/// resolved tokenizer. Bump the shared tag when execution or tokenization
+/// semantics change without changing either representation.
 #[cfg(feature = "native-backend")]
-pub(super) fn hash_compiler_source(hash: &mut sha2::Sha256, label: &str, bytes: &[u8]) {
-    use sha2::Digest;
-    crate::state_identity::part(hash, label.as_bytes());
-    let crlf = bytes.windows(2).filter(|pair| *pair == b"\r\n").count();
-    hash.update(((bytes.len() - crlf) as u64).to_le_bytes());
-    let mut start = 0;
-    for (offset, pair) in bytes.windows(2).enumerate() {
-        if pair == b"\r\n" {
-            hash.update(&bytes[start..offset]);
-            start = offset + 1;
-        }
-    }
-    hash.update(&bytes[start..]);
+pub(super) fn hash_gguf_program(
+    hash: &mut sha2::Sha256,
+    graph: &nxrt_ir::Graph,
+    tokenizer: &Tokenizer,
+) -> anyhow::Result<()> {
+    use crate::state_identity::{canonical, part};
+    part(hash, b"nxrt.gguf-program.v1");
+    part(
+        hash,
+        &nxrt_loader::encoder::keyed_graph_digest(graph)
+            .context("identify generated GGUF graph before weight binding")?,
+    );
+    let program = serde_json::to_value(tokenizer.inner())
+        .context("serialize GGUF tokenizer for prepared model identity")?;
+    canonical(hash, &program)?;
+    canonical(
+        hash,
+        &serde_json::to_value(tokenizer.legacy_eos_token_ids())?,
+    )
 }
 
-/// Hash every Mobius compiler, `pkg.gguf` IR function, and GGUF vocabulary /
-/// tokenizer source shared across all direct GGUF preparation paths (decoder,
-/// decision, and embedding) so no prepared workflow identity can drift.
 #[cfg(feature = "native-backend")]
-pub(super) fn hash_gguf_shared_compiler_sources(hash: &mut sha2::Sha256) {
-    for (label, bytes) in nxrt_mobius::gguf::compiler_source_inputs()
-        .into_iter()
-        .chain(nxrt_mobius::compiler_source_inputs())
-    {
-        hash_compiler_source(hash, label, bytes);
+pub(super) fn hash_gguf_components(
+    hash: &mut sha2::Sha256,
+    graphs: &std::collections::BTreeMap<String, crate::pipeline::NativeComponentGraph>,
+) -> anyhow::Result<()> {
+    use crate::state_identity::part;
+    part(hash, &(graphs.len() as u64).to_le_bytes());
+    for (name, component) in graphs {
+        part(hash, name.as_bytes());
+        // Bind each graph to the actual ordered group it reads. The same
+        // initializer name may occur in both decoder and companion files.
+        part(hash, &(component.weights.len() as u64).to_le_bytes());
+        for file in &component.weights {
+            let source = file.admitted_source().with_context(|| format!(
+                "GGUF component {name:?} has a path-only weight binding; prepare it with the admitted source group"
+            ))?;
+            part(hash, &source.digest());
+        }
+        part(
+            hash,
+            &nxrt_loader::encoder::keyed_graph_digest(&component.graph)
+                .with_context(|| format!("identify prepared GGUF component {name:?}"))?,
+        );
     }
-    for (label, bytes) in [
-        (
-            "ir/gguf_functions.rs",
-            include_bytes!("../../../nxrt-ir/src/gguf_functions.rs").as_slice(),
-        ),
-        (
-            "model-io/gguf_vocabulary.rs",
-            include_bytes!("../../../nxrt-model-io/src/gguf_vocabulary.rs"),
-        ),
-        (
-            "model-io/gguf_byte_bpe.rs",
-            include_bytes!("../../../nxrt-model-io/src/gguf_byte_bpe.rs"),
-        ),
-        (
-            "model-io/gguf_token_attributes.rs",
-            include_bytes!("../../../nxrt-model-io/src/gguf_token_attributes.rs"),
-        ),
-        (
-            "model-io/gguf_sentencepiece_asset.rs",
-            include_bytes!("../../../nxrt-model-io/src/gguf_sentencepiece_asset.rs"),
-        ),
-        (
-            "model-io/gguf_sentencepiece.rs",
-            include_bytes!("../../../nxrt-model-io/src/gguf_sentencepiece.rs"),
-        ),
-        (
-            "model-io/tokenizer_model.rs",
-            include_bytes!("../../../nxrt-model-io/src/tokenizer_model.rs"),
-        ),
-    ] {
-        hash_compiler_source(hash, label, bytes);
-    }
+    Ok(())
 }
 
 #[cfg(feature = "native-backend")]
@@ -1017,13 +1006,8 @@ impl PreparedImport {
                 anyhow::bail!("GGUF tokenizer.chat_template.tool_use must be STRING, got {value:?}")
             }
         };
-        let byte_level = matches!(
-            tokenizer.inner().extended_model(),
-            Some(nxrt_model_io::RuntimeModel::GgufByteBpe(_))
-        ) || tokenizer
-            .inner()
-            .get_decoder()
-            .is_some_and(crate::tokenization::has_byte_decoder);
+        let codec = tokenizer.inner().byte_decoder_info();
+        let byte_level = codec.byte_level || codec.byte_fallback;
         ensure!(
             config.kv_cache_dtype == KvDType::F32,
             "bare GGUF import requires the F32 logical paged KV codec; select kv_cache_dtype=F32 and use gguf_import.kv_storage for explicit F32/F16/BF16/FP8 graph storage"
@@ -1421,16 +1405,11 @@ impl PreparedImport {
             Some(product)
         };
         let mut hash = Sha256::new();
-        hash_gguf_shared_compiler_sources(&mut hash);
+        crate::state_identity::part(&mut hash, b"nxrt.direct-gguf.v5");
+        hash_gguf_program(&mut hash, &product.graph, &tokenizer)?;
         if let Some(product) = &adapter_product {
             crate::state_identity::part(&mut hash, product.identity());
-            hash_compiler_source(
-                &mut hash,
-                "engine/gguf_adapters.rs",
-                include_bytes!("gguf_adapters.rs"),
-            );
         }
-        crate::state_identity::part(&mut hash, b"nxrt.direct-gguf.v4");
         crate::state_identity::part(&mut hash, &(config_sources.len() as u64).to_le_bytes());
         for (role, config) in &config_sources {
             crate::state_identity::part(&mut hash, role.as_bytes());

@@ -69,7 +69,6 @@
       "ONNX_GENAI_CPU_DECODE_THREADS",
       "ONNX_GENAI_CPU_DECODE_WORKER_PROFILE",
       "ONNX_GENAI_CPU_DENSE_WEIGHT_CACHE_BYTES",
-      "ONNX_GENAI_CPU_PACKED_ACTIVATION_ARITHMETIC",
       "ONNX_GENAI_CPU_TASK_THREADS",
       "ONNX_GENAI_CPU_WORKER_QOS",
       "ONNX_GENAI_GQA_GROUP_FUSED",
@@ -416,6 +415,13 @@
       "purpose": "Compare wide non-split-K GEMV with single-column and multicolumn entries.",
       "default": "Unset; use multicolumn when the wide path is selected.",
       "retirement": "Remove after bit parity and the latency crossover are verified across admitted widths and CUDA GPU tiers."
+    },
+    {
+      "name": "NXRT_PACKED_ACTIVATION_ARITHMETIC",
+      "owner": "nxrt-optimizer",
+      "scope": "runtime",
+      "purpose": "Select integer activation arithmetic (q8_k, q8_0, or an ordered list) for packed GGUF projections on every EP that implements it; unimplemented formats stay float32 and malformed values fail graph optimization.",
+      "default": "Unset or float32; keep float32 activations."
     }
   ]
 }

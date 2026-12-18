@@ -32,7 +32,9 @@ use super::gqa_decode;
 use super::gqa_decode_bf16;
 use super::gqa_decode_fp16;
 
-const PREP_SRC: &str = r#"
+const PREP_SRC: &str = concat!(
+    include_str!("exp_cr.cuh"),
+    r#"
 // Default (head-major BNSH) KV-cache index. A non-default layout prepends its
 // own descriptor-generated definition before this source.
 #ifndef GQA_KV_INDEX
@@ -336,12 +338,12 @@ extern "C" __global__ void gqa_attention_reference_f32(
         }
         for (int key_pos = 0; key_pos < total; ++key_pos) {
             float probability = isfinite(row_scores[key_pos])
-                ? (float)exp((double)(row_scores[key_pos] - maximum))
+                ? nxrt_exp_cr((row_scores[key_pos] - maximum))
                 : 0.0f;
             row_scores[key_pos] = probability;
         }
         sink_contrib = (head_sink != nullptr)
-            ? (float)exp((double)(head_sink[query_head] - maximum))
+            ? nxrt_exp_cr((head_sink[query_head] - maximum))
             : 0.0f;
     }
     __syncthreads();
@@ -459,7 +461,8 @@ extern "C" __global__ void gqa_fuse_decode_prep(
         present_v[dst + d1] = v_src[src + d1];
     }
 }
-"#;
+"#
+);
 
 const PREP_HALF_SRC: &str = r#"
 #include <cuda_fp16.h>

@@ -2,17 +2,9 @@
 use crate::tokenization::{SpecialTokenHandling, has_byte_decoder};
 use anyhow::{Context, ensure};
 use nxrt_model_io::Tokenizer;
-use std::{
-    borrow::Cow,
-    collections::{HashMap, VecDeque},
-    num::NonZeroUsize,
-    sync::Arc,
-};
-use tokenizers::{
-    Decoder as _,
-    decoders::DecoderWrapper,
-    normalizers::replace::{Replace, ReplacePattern},
-};
+use nxrt_model_io::decoder::{DecodeStage, Replace, ReplacePattern};
+use std::{borrow::Cow, collections::VecDeque, num::NonZeroUsize, sync::Arc};
+use tokenizers::decoders::Decode as _;
 
 /// Explicit decoder boundaries establish how token units become a stream.
 /// Fuse joins already valid UTF8 strings; it never assigns byte-fallback meaning
@@ -28,11 +20,11 @@ impl StreamBoundary {
         !matches!(self, Self::ByteFallback)
     }
 }
-fn stream_boundary(stage: &DecoderWrapper) -> Option<StreamBoundary> {
+fn stream_boundary(stage: &DecodeStage) -> Option<StreamBoundary> {
     match stage {
-        DecoderWrapper::ByteFallback(_) => Some(StreamBoundary::ByteFallback),
-        DecoderWrapper::ByteLevel(_) => Some(StreamBoundary::ByteLevel),
-        DecoderWrapper::Fuse(_) => Some(StreamBoundary::FusedText),
+        DecodeStage::ByteFallback(_) => Some(StreamBoundary::ByteFallback),
+        DecodeStage::ByteLevel(_) => Some(StreamBoundary::ByteLevel),
+        DecodeStage::Fuse(_) => Some(StreamBoundary::FusedText),
         _ => None,
     }
 }
@@ -43,10 +35,10 @@ struct StreamCapability {
     supported: bool,
 }
 impl StreamCapability {
-    fn resolve(decoder: &DecoderWrapper) -> Self {
-        fn visit(stage: &DecoderWrapper, facts: &mut StreamCapability) {
-            if let DecoderWrapper::Sequence(sequence) = stage {
-                for stage in sequence.get_decoders() {
+    fn resolve(decoder: &DecodeStage) -> Self {
+        fn visit(stage: &DecodeStage, facts: &mut StreamCapability) {
+            if let DecodeStage::Sequence(sequence) = stage {
+                for stage in sequence {
                     visit(stage, facts);
                 }
                 return;
@@ -63,11 +55,10 @@ impl StreamCapability {
                 return;
             }
             match stage {
-                DecoderWrapper::Replace(_) | DecoderWrapper::Strip(_)
-                    if facts.boundary.is_none() => {}
-                DecoderWrapper::Strip(strip)
+                DecodeStage::Replace(_) | DecodeStage::Strip(_) if facts.boundary.is_none() => {}
+                DecodeStage::Strip(strip)
                     if facts.fused || (strip.start == 0 && strip.stop == 0) => {}
-                DecoderWrapper::Replace(replace) if facts.fused => {
+                DecodeStage::Replace(replace) if facts.fused => {
                     if !replace_is_regex(replace) {
                         facts.literal = true;
                     } else {
@@ -445,17 +436,17 @@ fn validate_literal_sizes(tokenizer: &Tokenizer) -> anyhow::Result<()> {
         path
     }
     fn visit(
-        stage: &DecoderWrapper,
+        stage: &DecodeStage,
         state: &mut Sizes,
         depth: usize,
         path_bytes: usize,
     ) -> anyhow::Result<()> {
-        if let DecoderWrapper::Sequence(sequence) = stage {
+        if let DecodeStage::Sequence(sequence) = stage {
             ensure!(
                 depth < state.indices.len(),
                 "literal decoder sequence nesting exceeds 128 stages; simplify tokenizer.decoder"
             );
-            for (index, stage) in sequence.get_decoders().iter().enumerate() {
+            for (index, stage) in sequence.iter().enumerate() {
                 state.indices[depth] = index;
                 let digits = if index == 0 {
                     1
@@ -474,7 +465,7 @@ fn validate_literal_sizes(tokenizer: &Tokenizer) -> anyhow::Result<()> {
             return Ok(());
         }
         let bytes = match stage {
-            DecoderWrapper::Replace(replace) => {
+            DecodeStage::Replace(replace) => {
                 // Regex programs are budgeted separately by the contextual plan.
                 let literal = match replace.pattern() {
                     ReplacePattern::String(text) => text.as_str(),
@@ -482,7 +473,7 @@ fn validate_literal_sizes(tokenizer: &Tokenizer) -> anyhow::Result<()> {
                 };
                 literal_spec_bytes(literal, &replace.content, path_bytes)?
             }
-            DecoderWrapper::Strip(strip) => (usize::from(strip.start > 0)
+            DecodeStage::Strip(strip) => (usize::from(strip.start > 0)
                 + usize::from(strip.stop > 0))
             .checked_mul(size_of::<StreamTransformSpec>() + size_of::<StreamTransformState>())
             .context("Strip specification size overflow")?,
@@ -668,49 +659,17 @@ pub(crate) struct ByteStreamBufferExceeded {
 }
 
 fn flatten<'a>(
-    decoder: &'a DecoderWrapper,
+    decoder: &'a DecodeStage,
     path: String,
-    stages: &mut Vec<(String, &'a DecoderWrapper)>,
+    stages: &mut Vec<(String, &'a DecodeStage)>,
 ) {
-    if let DecoderWrapper::Sequence(sequence) = decoder {
-        for (index, child) in sequence.get_decoders().iter().enumerate() {
+    if let DecodeStage::Sequence(sequence) = decoder {
+        for (index, child) in sequence.iter().enumerate() {
             flatten(child, format!("{path}.decoders[{index}]"), stages);
         }
     } else {
         stages.push((path, decoder));
     }
-}
-
-fn byte_level_alphabet() -> anyhow::Result<HashMap<char, u8>> {
-    // Ask the dependency's public byte adapter for its protocol mapping rather
-    // than infer byte values from glyph code points or a model identity.
-    let alphabet = tokenizers::pre_tokenizers::byte_level::ByteLevel::alphabet()
-        .into_iter()
-        .collect::<Vec<_>>();
-    let vocab = alphabet
-        .iter()
-        .enumerate()
-        .map(|(id, character)| (character.to_string(), serde_json::json!(id)))
-        .collect::<serde_json::Map<_, _>>();
-    let config = serde_json::json!({"version":"1.0","added_tokens":[],
-        "decoder":{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false},
-        "model":{"type":"BPE","vocab":vocab,"merges":[],"unk_token":null,"byte_fallback":false}});
-    let bytes = serde_json::to_vec(&config)?;
-    let pieces = nxrt_llguidance::panic_utils::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        toktrie_hf_tokenizers::ByteTokenizer::from_json_bytes(&bytes)
-    }))
-    .context("resolve the ByteLevel protocol alphabet from the tokenizer adapter")?
-    .decoded_rows()
-    .map(|(_, bytes)| bytes.to_vec())
-    .collect::<Vec<_>>();
-    ensure!(
-        pieces.len() == alphabet.len(),
-        "ByteLevel adapter returned a different alphabet size; use matching tokenizer and byte-adapter dependencies"
-    );
-    alphabet.into_iter().zip(pieces).map(|(character,piece)| {
-        ensure!(piece.len()==1,"ByteLevel glyph {character:?} did not resolve to one byte; use matching tokenizer and byte-adapter dependencies");
-        Ok((character,piece[0]))
-    }).collect()
 }
 
 pub(crate) fn prepare_literal_output(
@@ -1193,7 +1152,7 @@ impl ByteStreamContract {
             .context("streaming decoder contract contains neither a byte boundary nor explicit Fuse; repair tokenizer.decoder")?;
         for (path, stage) in &stages[..boundary_index] {
             ensure!(
-                matches!(stage, DecoderWrapper::Replace(_) | DecoderWrapper::Strip(_)),
+                matches!(stage, DecodeStage::Replace(_) | DecodeStage::Strip(_)),
                 "{path} changes token context before the stream boundary; use token-local transforms before one byte stage or explicit Fuse"
             );
         }
@@ -1204,10 +1163,10 @@ impl ByteStreamContract {
         let mut proven_fused = boundary_kind.fused();
         for (path, stage) in stages[boundary_index + 1..].iter().filter(|_| !raw) {
             match stage {
-                DecoderWrapper::Fuse(_) => proven_fused = true,
-                DecoderWrapper::Strip(strip)
+                DecodeStage::Fuse(_) => proven_fused = true,
+                DecodeStage::Strip(strip)
                     if proven_fused || (strip.start == 0 && strip.stop == 0) => {}
-                DecoderWrapper::Replace(replace) if proven_fused => match replace.pattern() {
+                DecodeStage::Replace(replace) if proven_fused => match replace.pattern() {
                     ReplacePattern::String(_) => {}
                     ReplacePattern::Regex(_)
                         if contextual
@@ -1229,9 +1188,9 @@ impl ByteStreamContract {
             4 * 1024 * 1024 - size_of::<StreamTransformSpec>() - size_of::<StreamTransformState>();
         for (path, stage) in stages[boundary_index + 1..].iter().filter(|_| !raw) {
             match stage {
-                DecoderWrapper::Fuse(_) => fused = true,
-                DecoderWrapper::Strip(strip) if strip.start == 0 && strip.stop == 0 => {}
-                DecoderWrapper::Strip(strip) if fused => {
+                DecodeStage::Fuse(_) => fused = true,
+                DecodeStage::Strip(strip) if strip.start == 0 && strip.stop == 0 => {}
+                DecodeStage::Strip(strip) if fused => {
                     if strip.stop > 0
                         && let Some(plan) = contextual
                     {
@@ -1279,7 +1238,7 @@ impl ByteStreamContract {
                         "{path} requires {retention} retained bytes, exceeding the 4 MiB streaming decoder budget; reduce Strip stop counts"
                     );
                 }
-                DecoderWrapper::Replace(replace) if fused => {
+                DecodeStage::Replace(replace) if fused => {
                     let ReplacePattern::String(pattern) = replace.pattern() else {
                         let specification = contextual
                             .and_then(|plan| plan.regex_specification(path))
@@ -1350,7 +1309,6 @@ impl ByteStreamContract {
         let catalogue_budget = contextual
             .map(|plan| Ok::<_, anyhow::Error>(plan.catalogue_budget()))
             .transpose()?;
-        let mapping = byte_level.then(byte_level_alphabet).transpose()?;
         let size = tokenizer.token_id_inventory().len();
         ensure!(
             size > 0,
@@ -1389,7 +1347,7 @@ impl ByteStreamContract {
                 }
                 if let Some(limit) = catalog_limit {
                     let bound = match stage {
-                        DecoderWrapper::Replace(replace) => token
+                        DecodeStage::Replace(replace) => token
                             .len()
                             .checked_add(1)
                             .and_then(|n| n.checked_mul(replace.content.len()))
@@ -1443,10 +1401,10 @@ impl ByteStreamContract {
             } else {
                 BytePieceKind::Text
             });
-            let piece = if let Some(mapping) = &mapping {
+            let piece = if byte_level {
                 token
                     .chars()
-                    .map(|character| mapping.get(&character).copied())
+                    .map(nxrt_model_io::tokenizer::alphabet_byte)
                     .collect::<Option<Vec<_>>>()
                     .unwrap_or_else(|| token.as_bytes().to_vec())
             } else if fallback_byte {

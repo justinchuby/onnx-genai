@@ -13,7 +13,7 @@ fn upstream_matches_runtime_on_pinned_hugging_face_tokenizers() -> anyhow::Resul
         "tokenizer-wiki.json",
     ] {
         let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../nxrt-tokenizers/data")
+            .join("../../.cache/tokenizer-test-fixtures")
             .join(file);
         let runtime = nxrt_model_io::Tokenizer::from_file(&path)?;
         let reference =
@@ -26,8 +26,8 @@ fn upstream_matches_runtime_on_pinned_hugging_face_tokenizers() -> anyhow::Resul
             runtime.token_id_inventory(),
             "{file}"
         );
-        let upstream = hf_tokenizers::from_file(&path).map_err(|e| anyhow::anyhow!("{e}"))?;
-        let canonical = hf_tokenizers::to_json(&upstream).map_err(|e| anyhow::anyhow!("{e}"))?;
+        let upstream = tokenizers::from_file(&path).map_err(|e| anyhow::anyhow!("{e}"))?;
+        let canonical = tokenizers::to_json(&upstream).map_err(|e| anyhow::anyhow!("{e}"))?;
         let current = nxrt_model_io::Tokenizer::from_json_bytes(canonical.as_bytes(), file)?;
         assert!(current.inner().uses_upstream_encoder(), "{file} canonical");
         let inventory = TokenIdInventory::from_ids(upstream.get_vocab(true).map(|(_, id)| id));
@@ -101,14 +101,14 @@ fn upstream_matches_runtime_on_pinned_hugging_face_tokenizers() -> anyhow::Resul
             );
             assert_eq!(
                 upstream
-                    .decode(&ids, &hf_tokenizers::DecodeOptions::keep_specials())
+                    .decode(&ids, &tokenizers::DecodeOptions::keep_specials())
                     .unwrap(),
                 runtime.decode_with_special_tokens(&ids)?,
                 "{file} {text:?}"
             );
             assert_eq!(
                 upstream
-                    .decode(&ids, &hf_tokenizers::DecodeOptions::default())
+                    .decode(&ids, &tokenizers::DecodeOptions::default())
                     .unwrap(),
                 runtime.decode(&ids)?,
                 "{file} {text:?}"

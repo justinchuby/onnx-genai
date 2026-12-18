@@ -55,6 +55,22 @@ impl HostTensor {
             bytes: values.to_vec(),
         }
     }
+
+    fn i32(shape: &[usize], values: &[i32]) -> Self {
+        Self {
+            dtype: DataType::Int32,
+            shape: shape.to_vec(),
+            bytes: values.iter().flat_map(|v| v.to_ne_bytes()).collect(),
+        }
+    }
+
+    fn i64(shape: &[usize], values: &[i64]) -> Self {
+        Self {
+            dtype: DataType::Int64,
+            shape: shape.to_vec(),
+            bytes: values.iter().flat_map(|v| v.to_ne_bytes()).collect(),
+        }
+    }
 }
 
 fn require_cuda() -> CudaExecutionProvider {
@@ -417,6 +433,527 @@ fn block_quantized_gemm_prefill_matches_cpu_for_partial_and_grid_stride_tiles() 
         let expected = run_cpu(&graph, node, &inputs, &output_shape);
         let actual = run_gpu(&ep, &graph, node, &inputs, &output_shape).unwrap();
         assert_close(&actual, &expected);
+    }
+}
+
+#[cfg_attr(
+    not(feature = "gpu-tests"),
+    ignore = "requires CUDA device; enable the gpu-tests feature on a CUDA runner"
+)]
+#[test]
+fn unimplemented_grouped_arithmetic_is_declined_at_claim() {
+    let ep = require_cuda();
+    let mut node = Node::new(NodeId(0), "PackedGroupedMatMul", vec![], vec![]);
+    node.set_domain(DOMAIN);
+    for (name, value) in [
+        ("format", Attribute::String(b"gguf:q4_k".to_vec())),
+        ("shape", Attribute::Ints(vec![4, 32, 256])),
+        ("activation_arithmetic", Attribute::String(b"q8_0".to_vec())),
+        ("block_layout_version", Attribute::Int(2)),
+    ] {
+        node.attributes.insert(name.into(), value);
+    }
+    let claim = ep.supports_op(
+        &node,
+        1,
+        &[],
+        &[DataType::Float32, DataType::Uint8, DataType::Int32],
+        &[],
+    );
+    assert!(!claim.is_supported());
+    let reason = claim.reason().unwrap_or_default();
+    assert!(
+        reason.contains("PackedGroupedMatMul") && reason.contains("activation_arithmetic"),
+        "{reason}"
+    );
+
+    // An implemented format is claimed for [M, K] activations only, and a
+    // dense-only format alias never reaches the grouped kernel.
+    let dtypes = [DataType::Float32, DataType::Uint8, DataType::Int32];
+    let packed_bytes = 4 * 32 * 144;
+    let mut node = node.clone();
+    for (name, value) in [
+        ("activation_arithmetic", Attribute::String(b"q8_k".to_vec())),
+        ("block_layout_version", Attribute::Int(3)),
+    ] {
+        node.attributes.insert(name.into(), value);
+    }
+    let claim = |node: &Node, activation: &[usize]| {
+        ep.supports_op(
+            node,
+            1,
+            &[
+                static_shape(activation.iter().copied()),
+                static_shape([packed_bytes]),
+                static_shape([activation[0], 2]),
+            ],
+            &dtypes,
+            &[],
+        )
+    };
+    assert!(claim(&node, &[3, 256]).is_supported());
+    let slots = claim(&node, &[3, 2, 256]);
+    assert!(!slots.is_supported());
+    assert!(
+        slots.reason().unwrap_or_default().contains("rank-2"),
+        "{:?}",
+        slots.reason()
+    );
+    node.attributes
+        .insert("format".into(), Attribute::String(b"q8_0".to_vec()));
+    node.attributes.insert(
+        "activation_arithmetic".into(),
+        Attribute::String(b"q8_0".to_vec()),
+    );
+    node.attributes
+        .insert("block_layout_version".into(), Attribute::Int(2));
+    assert!(!claim(&node, &[3, 256]).is_supported());
+}
+
+#[cfg_attr(
+    not(feature = "gpu-tests"),
+    ignore = "requires CUDA device; enable the gpu-tests feature on a CUDA runner"
+)]
+#[test]
+fn block_quantized_integer_arithmetic_matches_cpu_bit_for_bit() {
+    let ep = require_cuda();
+    let run_gpu_with_workspace = |graph: &Graph,
+                                  node: NodeId,
+                                  inputs: &[HostTensor],
+                                  output_shape: &[usize]|
+     -> nxrt_ep_api::Result<Vec<f32>> {
+        let model = Model::new(graph);
+        let shapes: Vec<Vec<usize>> = inputs.iter().map(|input| input.shape.clone()).collect();
+        let kernel = ep.get_kernel(model.graph.node(node), &shapes, 1)?;
+        let runtime = ep.runtime();
+        let mut buffers = Vec::<DeviceBuffer>::new();
+        for input in inputs {
+            let buffer = ep.allocate(input.bytes.len().max(1), 256)?;
+            // SAFETY: each allocation covers its source tensor.
+            unsafe { runtime.htod(&input.bytes, cuptr(buffer.as_ptr()))? };
+            buffers.push(buffer);
+        }
+        let strides: Vec<_> = inputs
+            .iter()
+            .map(|input| compute_contiguous_strides(&input.shape).unwrap())
+            .collect();
+        let views: Vec<_> = inputs
+            .iter()
+            .zip(&buffers)
+            .zip(&strides)
+            .map(|((input, buffer), strides)| {
+                TensorView::new(
+                    DevicePtr(buffer.as_ptr()),
+                    input.dtype,
+                    &input.shape,
+                    strides,
+                    ep.device_id(),
+                )
+            })
+            .collect();
+        let output_len = output_shape.iter().product::<usize>();
+        let mut output_buffer = ep.allocate(output_len * 4, 256)?;
+        let output_strides = compute_contiguous_strides(output_shape).unwrap();
+        let mut outputs = [TensorMut::new(
+            DevicePtrMut(output_buffer.as_mut_ptr()),
+            DataType::Float32,
+            output_shape,
+            &output_strides,
+            ep.device_id(),
+        )];
+        let requirement = common::runtime_workspace_requirement(
+            kernel.as_ref(),
+            &views,
+            &[nxrt_ep_api::OutputMetadata::tensor(
+                DataType::Float32,
+                output_shape,
+            )],
+            &outputs,
+        )?;
+        assert!(
+            requirement.capacity.minimum() > 0,
+            "integer arithmetic must declare its activation workspace"
+        );
+        let mut workspace = None;
+        let view = common::prepare_workspace(&ep, requirement, &mut workspace)?;
+        kernel.execute_in_context(
+            &views,
+            &mut outputs,
+            nxrt_ep_api::resources::KernelExecutionContext::new(view, None),
+        )?;
+        let mut output = vec![0u8; output_len * 4];
+        // SAFETY: the destination exactly covers the f32 output allocation.
+        unsafe { runtime.dtoh(&mut output, cuptr(output_buffer.as_ptr()))? };
+        drop(views);
+        for buffer in buffers {
+            ep.deallocate(buffer)?;
+        }
+        ep.deallocate(output_buffer)?;
+        Ok(output
+            .chunks_exact(4)
+            .map(|bytes| f32::from_ne_bytes(bytes.try_into().unwrap()))
+            .collect())
+    };
+
+    // Rows cover decode and the warp-per-output kernel (1, 3), the tiled kernel
+    // just above its threshold (9) and across two row tiles past the
+    // persistent workspace bound (70); K=1000 ends in a partial block.
+    for (arithmetic, version, format) in [
+        ("q8_k", 3, "gguf:q4_k"),
+        ("q8_k", 3, "gguf:q5_k"),
+        ("q8_k", 3, "gguf:q6_k"),
+        ("q8_0", 2, "gguf:q8_0"),
+        ("q8_0", 2, "gguf:q4_0"),
+        ("q8_0", 2, "gguf:q5_0"),
+    ] {
+        for (m, k, n, with_bias) in [
+            (1usize, 768usize, 37usize, false),
+            (3, 1000, 37, true),
+            (9, 1000, 37, true),
+            (70, 512, 9, false),
+        ] {
+            let (qk, block_bytes) = format_info(format);
+            let packed_shape = [n, k.div_ceil(qk), block_bytes];
+            let (mut activations, packed, bias) = random_gemm_case(format, m, k, n);
+            // An all-zero super-block must quantize to the all-zero block.
+            for value in &mut activations[..k.min(256)] {
+                *value = 0.0;
+            }
+            let mut inputs = vec![
+                HostTensor::f32(&[m, k], &activations),
+                HostTensor::u8(&packed_shape, &packed),
+            ];
+            if with_bias {
+                inputs.push(HostTensor::f32(&[n], &bias));
+            }
+            let (mut graph, node) =
+                model_node(format, &[m, k], &packed_shape, &[m, n], k, n, with_bias);
+            for mut node in graph.nodes_mut() {
+                node.attributes_mut().insert(
+                    "activation_arithmetic".into(),
+                    Attribute::String(arithmetic.as_bytes().to_vec()),
+                );
+                node.attributes_mut()
+                    .insert("block_layout_version".into(), Attribute::Int(version));
+            }
+            let expected = run_cpu(&graph, node, &inputs, &[m, n]);
+            let actual = run_gpu_with_workspace(&graph, node, &inputs, &[m, n]).unwrap();
+            for (index, (actual, expected)) in actual.iter().zip(&expected).enumerate() {
+                assert_eq!(
+                    actual.to_bits(),
+                    expected.to_bits(),
+                    "{arithmetic} {format} m={m} k={k} n={n} bias={with_bias} [{index}]: cuda={actual} cpu={expected}"
+                );
+            }
+
+            // Non-finite activations are rejected, never silently quantized.
+            if m == 3 {
+                let mut poisoned = inputs.clone();
+                let mut values = activations.clone();
+                values[k + 5] = f32::NAN;
+                poisoned[0] = HostTensor::f32(&[m, k], &values);
+                let prior_deferral = ep.runtime().eager_sync_deferred();
+                ep.runtime().set_defer_eager_sync(false);
+                let error = run_gpu_with_workspace(&graph, node, &poisoned, &[m, n])
+                    .unwrap_err()
+                    .to_string();
+                ep.runtime().set_defer_eager_sync(prior_deferral);
+                assert!(error.contains("non-finite"), "{error}");
+            }
+        }
+    }
+}
+
+/// Routed `PackedGroupedMatMul` with integer activation arithmetic matches the
+/// CPU EP bit for bit: every route is the dense q8 projection of its token's
+/// activation row through the selected expert's weight rows.
+#[cfg_attr(
+    not(feature = "gpu-tests"),
+    ignore = "requires CUDA device; enable the gpu-tests feature on a CUDA runner"
+)]
+#[test]
+fn packed_grouped_integer_arithmetic_matches_cpu_bit_for_bit() {
+    let ep = require_cuda();
+    let grouped_node = |format: &str,
+                        arithmetic: &str,
+                        version: i64,
+                        (m, k, n, groups, selections): (usize, usize, usize, usize, usize),
+                        index_dtype: DataType,
+                        packed_len: usize| {
+        let mut graph = Graph::new();
+        graph.set_opset_import(DOMAIN, 1);
+        let a = graph.create_named_value("A", DataType::Float32, static_shape([m, k]));
+        let packed =
+            graph.create_named_value("packed", DataType::Uint8, static_shape([packed_len]));
+        let indices = graph.create_named_value("I", index_dtype, static_shape([m, selections]));
+        for value in [a, packed, indices] {
+            graph.add_input(value);
+        }
+        let output =
+            graph.create_named_value("Y", DataType::Float32, static_shape([m, selections, n]));
+        let mut node = Node::new(
+            NodeId(0),
+            "PackedGroupedMatMul",
+            vec![Some(a), Some(packed), Some(indices)],
+            vec![output],
+        );
+        node.set_domain(DOMAIN);
+        for (name, value) in [
+            ("format", Attribute::String(format.as_bytes().to_vec())),
+            (
+                "shape",
+                Attribute::Ints(vec![groups as i64, n as i64, k as i64]),
+            ),
+            (
+                "activation_arithmetic",
+                Attribute::String(arithmetic.as_bytes().to_vec()),
+            ),
+            ("block_layout_version", Attribute::Int(version)),
+        ] {
+            node.attributes.insert(name.into(), value);
+        }
+        let node = graph.insert_node(node);
+        graph.add_output(output);
+        (graph, node)
+    };
+    for (arithmetic, version, format) in [
+        ("q8_k", 3, "gguf:q4_k"),
+        ("q8_k", 3, "gguf:q5_k"),
+        ("q8_k", 3, "gguf:q6_k"),
+        ("q8_0", 2, "gguf:q8_0"),
+        ("q8_0", 2, "gguf:q4_0"),
+        ("q8_0", 2, "gguf:q5_0"),
+    ] {
+        for index_dtype in [DataType::Int32, DataType::Int64] {
+            // 400 routes over 5 experts take the expert-grouped tensor-core tiles on
+            // sm_80+ (several full and partial tiles per expert, partial columns).
+            for (m, n, selections) in [(1usize, 37usize, 4usize), (3, 70, 2), (200, 70, 2)] {
+                let (qk, block_bytes) = format_info(format);
+                let (groups, k) = (5usize, 2 * qk);
+                let (activations, packed, _) = random_gemm_case(format, m, k, groups * n);
+                assert_eq!(packed.len(), groups * n * (k / qk) * block_bytes);
+                let ids: Vec<i64> = (0..m * selections)
+                    .map(|i| ((i * 3 + 1) % groups) as i64)
+                    .collect();
+                let index_tensor = |ids: &[i64]| {
+                    if index_dtype == DataType::Int32 {
+                        HostTensor::i32(
+                            &[m, selections],
+                            &ids.iter().map(|&id| id as i32).collect::<Vec<_>>(),
+                        )
+                    } else {
+                        HostTensor::i64(&[m, selections], ids)
+                    }
+                };
+                let inputs = [
+                    HostTensor::f32(&[m, k], &activations),
+                    HostTensor::u8(&[packed.len()], &packed),
+                    index_tensor(&ids),
+                ];
+                let (graph, node) = grouped_node(
+                    format,
+                    arithmetic,
+                    version,
+                    (m, k, n, groups, selections),
+                    index_dtype,
+                    packed.len(),
+                );
+                let output_shape = [m, selections, n];
+                let expected = run_cpu(&graph, node, &inputs, &output_shape);
+                let actual =
+                    run_gpu_with_workspace(&ep, &graph, node, &inputs, &output_shape).unwrap();
+                for (index, (actual, expected)) in actual.iter().zip(&expected).enumerate() {
+                    assert_eq!(
+                        actual.to_bits(),
+                        expected.to_bits(),
+                        "{arithmetic} {format} {index_dtype:?} m={m} n={n} [{index}]: cuda={actual} cpu={expected}"
+                    );
+                }
+                if m != 3 {
+                    let mut bad = ids.clone();
+                    bad[1] = groups as i64;
+                    let mut nan = activations.clone();
+                    nan[k / 2] = f32::INFINITY;
+                    let prior_deferral = ep.runtime().eager_sync_deferred();
+                    ep.runtime().set_defer_eager_sync(false);
+                    let route_error = run_gpu_with_workspace(
+                        &ep,
+                        &graph,
+                        node,
+                        &[inputs[0].clone(), inputs[1].clone(), index_tensor(&bad)],
+                        &output_shape,
+                    );
+                    let arithmetic_error = run_gpu_with_workspace(
+                        &ep,
+                        &graph,
+                        node,
+                        &[
+                            HostTensor::f32(&[m, k], &nan),
+                            inputs[1].clone(),
+                            inputs[2].clone(),
+                        ],
+                        &output_shape,
+                    );
+                    ep.runtime().set_defer_eager_sync(prior_deferral);
+                    let route_error = route_error.unwrap_err().to_string();
+                    assert!(route_error.contains("outside [0, 5)"), "{route_error}");
+                    let arithmetic_error = arithmetic_error.unwrap_err().to_string();
+                    assert!(
+                        arithmetic_error.contains("non-finite"),
+                        "{arithmetic_error}"
+                    );
+
+                    // Sync-deferred runs report both violations into the one
+                    // shared latch instead of reading status back.
+                    let runtime = ep.runtime();
+                    common::reset_capture_error_for_isolated_test(runtime).unwrap();
+                    runtime.set_defer_eager_sync(true);
+                    run_gpu_with_workspace(
+                        &ep,
+                        &graph,
+                        node,
+                        &[
+                            HostTensor::f32(&[m, k], &nan),
+                            inputs[1].clone(),
+                            index_tensor(&bad),
+                        ],
+                        &output_shape,
+                    )
+                    .unwrap();
+                    let latched = runtime.check_capture_error().unwrap();
+                    runtime.set_defer_eager_sync(prior_deferral);
+                    common::reset_capture_error_for_isolated_test(runtime).unwrap();
+                    let expected = nxrt_ep_cuda::PACKED_GROUPED_CAPTURE_ERROR_ROUTE
+                        | nxrt_ep_cuda::Q8_CAPTURE_ERROR_ARITHMETIC;
+                    assert_eq!(latched & expected, expected, "latch {latched:#x}");
+                }
+            }
+        }
+    }
+}
+
+#[cfg_attr(
+    not(feature = "gpu-tests"),
+    ignore = "requires CUDA device; enable the gpu-tests feature on a CUDA runner"
+)]
+#[test]
+fn plugin_owned_graph_replay_reports_integer_arithmetic_violations() {
+    let ep = CudaExecutionProvider::new_for_ort_plugin()
+        .expect("CUDA device for the ORT plugin provider");
+    let runtime = ep.runtime();
+    let (m, k, n) = (1usize, 512usize, 37usize);
+    let format = "gguf:q4_k";
+    let (qk, block_bytes) = format_info(format);
+    let packed_shape = [n, k.div_ceil(qk), block_bytes];
+    let (activations, packed, _) = random_gemm_case(format, m, k, n);
+    let (mut graph, node) = model_node(format, &[m, k], &packed_shape, &[m, n], k, n, false);
+    for mut node in graph.nodes_mut() {
+        node.attributes_mut().insert(
+            "activation_arithmetic".into(),
+            Attribute::String(b"q8_k".to_vec()),
+        );
+        node.attributes_mut()
+            .insert("block_layout_version".into(), Attribute::Int(3));
+    }
+    let model = Model::new(&graph);
+    let kernel = ep
+        .get_kernel(
+            model.graph.node(node),
+            &[vec![m, k], packed_shape.to_vec()],
+            1,
+        )
+        .unwrap();
+    let to_bytes = |values: &[f32]| -> Vec<u8> {
+        values
+            .iter()
+            .flat_map(|value| value.to_ne_bytes())
+            .collect()
+    };
+    let activation = ep.allocate(m * k * 4, 256).unwrap();
+    let weights = ep.allocate(packed.len(), 256).unwrap();
+    let mut output = ep.allocate(m * n * 4, 256).unwrap();
+    // SAFETY: each allocation covers the bytes written to it.
+    unsafe {
+        runtime
+            .htod(&to_bytes(&activations), cuptr(activation.as_ptr()))
+            .unwrap();
+        runtime.htod(&packed, cuptr(weights.as_ptr())).unwrap();
+    }
+    let (a_shape, a_strides) = ([m, k], compute_contiguous_strides(&[m, k]).unwrap());
+    let w_strides = compute_contiguous_strides(&packed_shape).unwrap();
+    let views = [
+        TensorView::new(
+            DevicePtr(activation.as_ptr()),
+            DataType::Float32,
+            &a_shape,
+            &a_strides,
+            ep.device_id(),
+        ),
+        TensorView::new(
+            DevicePtr(weights.as_ptr()),
+            DataType::Uint8,
+            &packed_shape,
+            &w_strides,
+            ep.device_id(),
+        ),
+    ];
+    let y_shape = [m, n];
+    let y_strides = compute_contiguous_strides(&y_shape).unwrap();
+    let mut outputs = [TensorMut::new(
+        DevicePtrMut(output.as_mut_ptr()),
+        DataType::Float32,
+        &y_shape,
+        &y_strides,
+        ep.device_id(),
+    )];
+    let mut workspace = None;
+    common::execute_kernel(&ep, kernel.as_ref(), &views, &mut outputs, &mut workspace).unwrap();
+
+    let owner = nxrt_ep_api::DeviceGraphOwner::new();
+    let token = ep
+        .begin_owned_device_graph_capture(
+            owner,
+            nxrt_ep_api::DeviceGraphSlot::Primary,
+            None,
+            &[kernel.as_ref()],
+            Vec::new(),
+        )
+        .unwrap();
+    common::execute_kernel(&ep, kernel.as_ref(), &views, &mut outputs, &mut workspace).unwrap();
+    ep.end_owned_device_graph_capture(token).unwrap();
+
+    ep.replay_owned_device_graph(token).unwrap();
+    let mut poisoned = activations.clone();
+    poisoned[7] = f32::NAN;
+    // SAFETY: the activation allocation covers m*k floats.
+    unsafe {
+        runtime
+            .htod(&to_bytes(&poisoned), cuptr(activation.as_ptr()))
+            .unwrap();
+    }
+    let error = ep.replay_owned_device_graph(token).unwrap_err().to_string();
+    assert!(
+        error.contains("flags=0x10000") && error.contains("activation_arithmetic"),
+        "{error}"
+    );
+    // The failed generation was consumed and cleared: valid input replays cleanly.
+    // SAFETY: as above.
+    unsafe {
+        runtime
+            .htod(&to_bytes(&activations), cuptr(activation.as_ptr()))
+            .unwrap();
+    }
+    ep.replay_owned_device_graph(token).unwrap();
+
+    assert!(ep.reset_owned_device_graph(token).unwrap());
+    let error = ep.replay_owned_device_graph(token).unwrap_err().to_string();
+    assert!(error.contains("not installed"), "{error}");
+    ep.retire_owned_device_graphs(owner).unwrap();
+    ep.deallocate(activation).unwrap();
+    ep.deallocate(weights).unwrap();
+    ep.deallocate(output).unwrap();
+    if let Some(workspace) = workspace {
+        ep.deallocate_workspace(workspace).unwrap();
     }
 }
 

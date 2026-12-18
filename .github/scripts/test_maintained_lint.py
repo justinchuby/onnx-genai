@@ -779,7 +779,7 @@ class MiniJinjaTypedPairPolicy(unittest.TestCase):
                 elif change=='hidden-alias':ort['dependencies'].append({'name':'minijinja','rename':'sneaky','kind':None,'source':'registry+https://example.invalid'})
                 else:graph['packages'].remove(core)
                 with self.assertRaises(ProvenanceError):validate_minijinja_pair(graph,root)
-    def test_only_six_explicit_packages_have_source_authority_and_new_code_is_not_inherited(self):
+    def test_only_explicit_packages_have_source_authority_and_new_code_is_not_inherited(self):
         with self.assertRaisesRegex(ProvenanceError,'unlisted'):
             Comparison(Path('/current'),Path('/original'),{'seventh-fork':{'original_files':{}}},Path('/unused'))
         with self.assertRaisesRegex(ProvenanceError,'new or modified'):

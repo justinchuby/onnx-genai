@@ -8,8 +8,8 @@ refused or when a dense weight cache becomes available.
 | Arithmetic | ABI tag (`block_layout_version`) | CPU weights | CUDA |
 | --- | --- | --- | --- |
 | `float32` (default) | 1; omission means 1 | Existing supported formats | Existing supported formats |
-| `q8_0` | Explicit integer 2 required | Q8_0 (`q8_0` or `gguf:q8_0`), `gguf:q4_0` | Declined before device initialization |
-| `q8_k` | Explicit integer 3 required | `gguf:q4_k`, `gguf:q6_k` | Declined before device initialization |
+| `q8_0` | Explicit integer 2 required | Q8_0 (`q8_0` or `gguf:q8_0`), `gguf:q4_0`, `gguf:q5_0` | BlockQuantizedMatMul and PackedGroupedMatMul: Q8_0, `gguf:q4_0`, `gguf:q5_0`; BlockQuantizedMoE declines before device initialization |
+| `q8_k` | Explicit integer 3 required | `gguf:q4_k`, `gguf:q5_k`, `gguf:q6_k` | BlockQuantizedMatMul and PackedGroupedMatMul: `gguf:q4_k`, `gguf:q5_k`, `gguf:q6_k`; BlockQuantizedMoE declines before device initialization |
 
 The explicit version-2 tag makes version-1 factories reject these graphs even
 if they ignore unknown attributes. Version 2 with `float32`, version 1 with
@@ -18,12 +18,33 @@ used by CPU, CUDA and shape inference. For MoE, every effective FC1/FC2/FC3
 format must implement the selected arithmetic; projections may mix Q4_0 and
 Q8_0. No exporter enables the new arithmetic automatically.
 
-The CPU provider can opt lowered GGUF projections into `q8_k` with
-`ONNX_GENAI_CPU_PACKED_ACTIVATION_ARITHMETIC=q8_k`, read when its pass list is
-built. Only lowered BlockQuantizedMatMul nodes whose weight format implements
-`q8_k` (Q4_K, Q6_K) receive `activation_arithmetic="q8_k"` and
-`block_layout_version=3`; other formats keep `float32`. Unset or `float32`
-keeps the default; any other value fails graph optimization.
+Providers opt lowered GGUF projections into integer arithmetic with the
+provider-agnostic `NXRT_PACKED_ACTIVATION_ARITHMETIC` policy (for example
+`q8_k` or the ordered composite `q8_k,q8_0`), read when each provider's pass
+list is built. Every lowered BlockQuantizedMatMul node receives the first
+listed arithmetic its claiming provider implements for its weight format (with
+the matching `block_layout_version`); other formats keep `float32`. Unset or
+`float32` keeps the default; any other value fails graph optimization. The
+policy parser and fail-closed pass live in `nxrt_optimizer::quantized_matmul`;
+each provider supplies only its `implements(arithmetic, format)` predicate.
+
+CUDA quantizes each activation row once into GPU-private code, scale and
+(for `q8_k`) 16-code-sum planes in the kernel's declared workspace
+(`SessionPersistent` up to 64 rows, `StepScoped` above), computes each weight
+block's integer dot with `dp4a`, and folds block results in K order from +0
+without FMA contraction, so every non-NaN output equals the CPU EP's bit for
+bit (NaN outputs, for example from a NaN bias or overflowing intermediates,
+may differ in payload and sign bits; neither backend canonicalizes them). Eager
+runs report non-finite activations, unrepresentable `q8_0` activation
+scales and non-finite `q8_0` weight scales synchronously; captured and
+sync-deferred runs latch `Q8_CAPTURE_ERROR_ARITHMETIC` for the request-level
+check. `PackedGroupedMatMul` quantizes each token row once and projects every
+route through its selected expert with the same row arithmetic; an
+out-of-range expert id writes a zero row and is reported like the float path
+(`PACKED_GROUPED_CAPTURE_ERROR_ROUTE` when captured or sync-deferred). On
+sm_80+ batches of at least `max(64, groups)` routes are bucketed by expert on
+the device and projected as expert-grouped tensor-core tiles with the same
+per-element arithmetic.
 
 For example, a CPU packed MatMul with Q4_0 weights uses:
 

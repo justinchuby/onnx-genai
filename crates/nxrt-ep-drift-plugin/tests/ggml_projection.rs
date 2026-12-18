@@ -10312,6 +10312,215 @@ fn gguf_local_grouped_projection_metal() -> anyhow::Result<()> {
     check_gguf_local_grouped_projection(strict_metal(Arc::new(CpuExecutionProvider::new()?))?, true)
 }
 
+fn retained_grouped_projection_graph(tokens: usize, selections: usize) -> anyhow::Result<Graph> {
+    let bank = [1, 2]
+        .into_iter()
+        .flat_map(|code| [0, 60].into_iter().chain([code; 32]))
+        .collect();
+    let mut graph = graph(bank, false, [2, 1, 32], selections, "gguf:q8_0");
+    let ids = graph.inputs()[1];
+    graph.value_mut(ids).set_dtype(DataType::Int64);
+    for port in [graph.inputs()[0], ids, graph.outputs()[0]] {
+        graph
+            .value_mut(port)
+            .set_dim(0, nxrt_ir::Dim::Static(tokens));
+    }
+    let mut decode = graph
+        .nodes()
+        .values()
+        .find(|node| node.op_type == "DequantizePacked")
+        .context("find the grouped projection's packed decode")?
+        .clone();
+    graph.set_opset_import(ai_ggml::DOMAIN, ai_ggml::VERSION);
+    decode.set_domain(ai_ggml::DOMAIN);
+    decode.op_type = ai_ggml::DEQUANTIZE.into();
+    graph.replace_node(decode.id(), decode);
+    Ok(graph)
+}
+
+fn retained_projection_metal(graph: &Graph) -> anyhow::Result<InferenceSession> {
+    use nxrt_ir::gguf_functions;
+    use nxrt_session::plugin_interop::is_plugin_fused_node;
+
+    let (bytes, model) = encode_checked_gguf(graph)?;
+    assert!(
+        model
+            .functions
+            .iter()
+            .any(gguf_functions::verifies_packed_dequantize)
+    );
+    let session = InferenceSession::builder()
+        .model_bytes(bytes)
+        .execution_provider(strict_metal(Arc::new(CpuExecutionProvider::new()?))?)
+        .option("optimization", "none")
+        .build()?;
+    assert!(session.graph().nodes().values().all(is_plugin_fused_node));
+    assert!(
+        claimed_gguf_call(&session, gguf_functions::PACKED_DEQUANTIZE),
+        "Drift must claim the retained call, not its expanded body"
+    );
+    Ok(session)
+}
+
+fn claimed_gguf_call(session: &InferenceSession, op: &str) -> bool {
+    session
+        .graph()
+        .nodes()
+        .values()
+        .filter_map(nxrt_session::plugin_interop::plugin_shape_graph)
+        .flat_map(|source| source.nodes().values())
+        .any(|node| node.domain() == nxrt_ir::gguf_functions::DOMAIN && node.op_type == op)
+}
+
+#[test]
+#[ignore = "requires the Drift Metal plugin"]
+fn retained_dequantize_with_nonlast_topk_metal() -> anyhow::Result<()> {
+    use nxrt_ir::Dim;
+
+    let mut graph = retained_grouped_projection_graph(1, 2)?;
+    let x = Tensor::from_f32(&[1, 32], &[1.; 32])?;
+    let ids = Tensor::from_i64(&[1, 2], &[1, 0])?;
+    let direct = retained_projection_metal(&graph)?.run(&[("x", &x), ("ids", &ids)])?;
+    assert_eq!(direct[0].to_vec_f32(), [64., 32.]);
+
+    let width = Dim::Symbolic(graph.intern_symbol("score_width"));
+    let scores = graph.create_named_value("scores", DataType::Float32, vec![Dim::Static(2), width]);
+    let values =
+        graph.create_named_value("top_values", DataType::Float32, vec![Dim::Static(1), width]);
+    let indices =
+        graph.create_named_value("top_indices", DataType::Int64, vec![Dim::Static(1), width]);
+    let k = graph.create_named_value("k", DataType::Int64, static_shape([1]));
+    graph.set_initializer(
+        k,
+        WeightRef::Inline(Arc::new(TensorData::from_raw(
+            DataType::Int64,
+            vec![1],
+            1_i64.to_le_bytes().to_vec(),
+        ))),
+    );
+    graph.add_input(scores);
+    graph.add_output(values);
+    graph.add_output(indices);
+    let mut topk = Node::new(
+        NodeId(0),
+        "TopK",
+        vec![Some(scores), Some(k)],
+        vec![values, indices],
+    );
+    topk.attributes.insert("axis".into(), Attribute::Int(-2));
+    graph.insert_node(topk);
+
+    let mut session = retained_projection_metal(&graph)?;
+    let scores = Tensor::from_f32(&[2, 3], &[1., 5., 3., 6., 2., 4.])?;
+    let outputs = session.run(&[("x", &x), ("ids", &ids), ("scores", &scores)])?;
+    assert_eq!(outputs[0].to_vec_f32(), direct[0].to_vec_f32());
+    assert_eq!(outputs[1].shape, [1, 3]);
+    assert_eq!(outputs[1].to_vec_f32(), [6., 5., 4.]);
+    assert_eq!(outputs[2].to_vec_i64(), [1, 0, 1]);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the Drift Metal plugin"]
+fn retained_dequantize_empty_routes_with_live_pad_metal() -> anyhow::Result<()> {
+    use nxrt_ir::Dim;
+
+    let mut activation = [0.; 64];
+    activation[0] = 2.;
+    activation[32] = 3.;
+    let x = Tensor::from_f32(&[2, 32], &activation)?;
+    let mut graph = retained_grouped_projection_graph(2, 0)?;
+    pad_retained_projection(&mut graph, 1, static_shape([2, 1, 1]));
+    let ids = Tensor::from_i64(&[2, 0], &[])?;
+    let output = retained_projection_metal(&graph)?.run(&[("x", &x), ("ids", &ids)])?;
+    assert_eq!(output[0].shape, [2, 1, 1]);
+    assert_eq!(output[0].to_vec_f32(), [7., 7.]);
+
+    let mut graph = retained_grouped_projection_graph(1, 1)?;
+    let rows = Dim::Symbolic(graph.intern_symbol("rows"));
+    for port in [graph.inputs()[0], graph.inputs()[1], graph.outputs()[0]] {
+        graph.value_mut(port).set_dim(0, rows);
+    }
+    let padded = Dim::Symbolic(graph.intern_symbol("padded_rows"));
+    pad_retained_projection(&mut graph, 0, vec![padded, Dim::Static(1), Dim::Static(1)]);
+    let mut session = retained_projection_metal(&graph)?;
+    for (rows, routes, expected) in [(0, &[][..], &[7.][..]), (2, &[1, 0][..], &[4., 3., 7.][..])] {
+        let x = Tensor::from_f32(&[rows, 32], &activation[..rows * 32])?;
+        let ids = Tensor::from_i64(&[rows, 1], routes)?;
+        let outputs = session.run(&[("x", &x), ("ids", &ids)])?;
+        assert_eq!(outputs[0].shape, [rows + 1, 1, 1]);
+        assert_eq!(outputs[0].to_vec_f32(), expected);
+    }
+    Ok(())
+}
+
+fn pad_retained_projection(graph: &mut Graph, axis: usize, shape: nxrt_ir::Shape) {
+    let projection = graph.outputs()[0];
+    let pads = graph.create_named_value("pads", DataType::Int64, static_shape([6]));
+    let fill_port = graph.create_named_value("fill", DataType::Float32, static_shape([]));
+    let mut pad_extents = [0_i64; 6];
+    pad_extents[3 + axis] = 1;
+    graph.set_initializer(
+        pads,
+        WeightRef::Inline(Arc::new(TensorData::from_raw(
+            DataType::Int64,
+            vec![6],
+            pad_extents.into_iter().flat_map(i64::to_le_bytes).collect(),
+        ))),
+    );
+    graph.set_initializer(
+        fill_port,
+        WeightRef::Inline(Arc::new(TensorData::from_raw(
+            DataType::Float32,
+            vec![],
+            7_f32.to_le_bytes().to_vec(),
+        ))),
+    );
+    let output = graph.create_named_value("padded", DataType::Float32, shape);
+    graph.set_outputs(vec![output]);
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "Pad",
+        vec![Some(projection), Some(pads), Some(fill_port)],
+        vec![output],
+    ));
+}
+
+#[test]
+#[ignore = "requires the Drift Metal plugin"]
+fn retained_dequantize_with_skipped_expert_neighbor_metal() -> anyhow::Result<()> {
+    let mut graph = retained_grouped_projection_graph(1, 2)?;
+    let x = graph.inputs()[0];
+    let skipped_ids =
+        graph.create_named_value("skipped_ids", DataType::Int64, static_shape([1, 2]));
+    let skipped_y =
+        graph.create_named_value("skipped_y", DataType::Float32, static_shape([1, 2, 1]));
+    graph.add_input(skipped_ids);
+    graph.add_output(skipped_y);
+    let bank = [3, 4]
+        .into_iter()
+        .flat_map(|code| [0, 60].into_iter().chain([code; 32]))
+        .collect();
+    add_projection(
+        &mut graph,
+        bank,
+        true,
+        [2, 1, 32],
+        "gguf:q8_0",
+        [x, skipped_ids, skipped_y],
+    );
+
+    let mut session = retained_projection_metal(&graph)?;
+    assert!(claimed_gguf_call(&session, ai_ggml::MUL_MAT_ID));
+    let x = Tensor::from_f32(&[1, 32], &[1.; 32])?;
+    let ids = Tensor::from_i64(&[1, 2], &[1, 0])?;
+    let skipped_ids = Tensor::from_i64(&[1, 2], &[-1, 1])?;
+    let outputs = session.run(&[("x", &x), ("ids", &ids), ("skipped_ids", &skipped_ids)])?;
+    assert_eq!(outputs[0].to_vec_f32(), [64., 32.]);
+    assert_eq!(outputs[1].to_vec_f32(), [0., 128.]);
+    Ok(())
+}
+
 fn check_gguf_local_grouped_projection(
     provider: Arc<dyn nxrt_ep_api::ExecutionProvider>,
     direct: bool,

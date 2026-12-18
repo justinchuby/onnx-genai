@@ -27,7 +27,9 @@ const KIND_BIAS: i32 = 0;
 const KIND_FAST: i32 = 1;
 const KIND_QUICK: i32 = 2;
 
-const SRC: &str = r#"
+const SRC: &str = concat!(
+    include_str!("exp_cr.cuh"),
+    r#"
 #if __has_include(<cuda_fp16.h>) && __has_include(<cuda_bf16.h>)
 #define NXRT_HAS_CUDA_HALF_HEADERS 1
 #include <cuda_fp16.h>
@@ -67,9 +69,9 @@ __device__ float quick_gelu_scalar(float x, float alpha) {
     const float z = alpha * x;
     float s;
     if (z >= 0.0f) {
-        s = 1.0f / (1.0f + (float)exp((double)-z));
+        s = 1.0f / (1.0f + nxrt_exp_cr(-z));
     } else {
-        const float e = (float)exp((double)z);
+        const float e = nxrt_exp_cr(z);
         s = e / (1.0f + e);
     }
     return x * s;
@@ -99,7 +101,8 @@ DEFINE_FUSED_GELU(float, f32)
 DEFINE_FUSED_GELU(__half, f16)
 DEFINE_FUSED_GELU(__nv_bfloat16, bf16)
 #endif
-"#;
+"#
+);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FusedGeluOp {

@@ -3002,12 +3002,171 @@ fn metal_v5_whole_graph_clip_upper_bound_only() -> anyhow::Result<()> {
 #[test]
 #[ignore = "requires the primitive Drift Metal backend"]
 fn metal_v5_whole_graph_packed_expert_routes() -> anyhow::Result<()> {
-    for tokens in [1, 2] {
-        check_whole_graph_packed_expert_routes(tokens, false, false)?;
-        check_whole_graph_packed_expert_routes(tokens, true, false)?;
+    for (tokens, local_topk) in [(1, false), (2, false), (2, true)] {
+        for swiglu in [false, true] {
+            let graph = packed_expert_routes_graph(tokens, swiglu, local_topk);
+            check_whole_graph_packed_expert_routes(&graph, tokens, swiglu, local_topk)?;
+        }
     }
-    check_whole_graph_packed_expert_routes(2, false, true)?;
-    check_whole_graph_packed_expert_routes(2, true, true)?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the primitive Drift Metal backend"]
+fn metal_v5_whole_graph_retained_packed_expert_routes() -> anyhow::Result<()> {
+    let mut graph = packed_expert_routes_graph(2, false, false);
+    retain_expert_dequantize(&mut graph)?;
+    check_whole_graph_packed_expert_routes(&graph, 2, false, false)
+}
+
+#[test]
+fn whole_graph_packed_grouped_projection_admission() -> anyhow::Result<()> {
+    use crate::drift::graph::{admits_source, diagnose_source_rejection};
+    use nxrt_ir::{Node, NodeId};
+
+    let canonical = packed_expert_routes_graph(2, false, false);
+    let decoded = canonical.node(NodeId(0)).outputs()[0].unwrap();
+    let mut retained = canonical.clone();
+    retain_expert_dequantize(&mut retained)?;
+
+    let mut unverified = retained.clone();
+    let key = nxrt_ir::ModelFunctionKey::from_node(unverified.node(NodeId(0)));
+    unverified
+        .model_functions
+        .get_mut(&key)
+        .unwrap()
+        .declaration
+        .node[0]
+        .op_type = "Identity".into();
+    assert!(!admits_source(&unverified));
+    assert!(diagnose_source_rejection(&unverified).contains("unspecialized model_functions"));
+
+    for mut graph in [canonical, retained] {
+        assert!(
+            admits_source(&graph),
+            "{}",
+            diagnose_source_rejection(&graph)
+        );
+
+        let mut exposed = graph.clone();
+        exposed.add_output(decoded);
+        assert!(!admits_source(&exposed));
+        assert!(diagnose_source_rejection(&exposed).contains("GroupedMatMul"));
+
+        let outside = graph.create_value(
+            graph.value(decoded).dtype(),
+            graph.value(decoded).shape().to_vec(),
+        );
+        graph.insert_node(Node::new(
+            NodeId(2),
+            "Neg",
+            vec![Some(decoded)],
+            vec![outside],
+        ));
+        graph.add_output(outside);
+        assert!(!admits_source(&graph));
+        assert!(diagnose_source_rejection(&graph).contains("GroupedMatMul"));
+    }
+    Ok(())
+}
+
+#[test]
+fn whole_graph_retained_grouped_requires_transferable_host_buffers() -> anyhow::Result<()> {
+    use crate::drift::graph::{admits_source_on_backend, whole_graph_capable};
+    use mldrift_sys::v5::{NXRT_DRIFT_FFI_HOST_VISIBLE, NXRT_DRIFT_FFI_THREAD_TRANSFER};
+
+    let canonical = packed_expert_routes_graph(2, false, false);
+    let mut retained = canonical.clone();
+    retain_expert_dequantize(&mut retained)?;
+
+    for (capabilities, expected) in [
+        (NXRT_DRIFT_FFI_HOST_VISIBLE, false),
+        (NXRT_DRIFT_FFI_THREAD_TRANSFER, false),
+        (
+            NXRT_DRIFT_FFI_HOST_VISIBLE | NXRT_DRIFT_FFI_THREAD_TRANSFER,
+            true,
+        ),
+    ] {
+        assert_eq!(
+            admits_source_on_backend(&retained, || whole_graph_capable(u64::from(capabilities))),
+            expected,
+            "retained projection with capabilities {capabilities:#x}"
+        );
+    }
+    assert!(admits_source_on_backend(&canonical, || {
+        panic!("canonical source admission must not probe the backend")
+    }));
+    Ok(())
+}
+
+#[test]
+fn whole_graph_retained_grouped_requires_bindable_bank() -> anyhow::Result<()> {
+    use crate::{drift::graph::admits_source, packed_grouped};
+    use nxrt_ir::{
+        NodeId,
+        dequantize_packed::Format,
+        graph_rewrite::{OptimizationPass, PassContext},
+        quantized_grouped::PACKED_OP,
+    };
+    use nxrt_optimizer::quantized_grouped::QuantizedGroupedFusion;
+
+    let cases = [(2, true), (3, false)];
+    // Even expert counts immediately below and above the signed byte limit.
+    #[cfg(target_pointer_width = "64")]
+    let cases = cases
+        .into_iter()
+        .chain([(119_304_646, true), (119_304_648, false)]);
+    for (groups, bindable) in cases {
+        let mut canonical = packed_grouped_graph(2, false, false, Format::Q4_0, [groups, 1, 32]);
+        let mut retained = canonical.clone();
+        retain_expert_dequantize(&mut retained)?;
+        assert_eq!(
+            admits_source(&retained),
+            bindable,
+            "retained Q4_0: {groups} experts"
+        );
+        QuantizedGroupedFusion::selecting(packed_grouped::accepts)
+            .run(&mut canonical, &PassContext::new())?;
+        assert_eq!(
+            canonical.node(NodeId(1)).op_type,
+            PACKED_OP,
+            "standalone Q4_0: {groups} experts"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn whole_graph_retained_grouped_does_not_claim_consumers() -> anyhow::Result<()> {
+    use crate::drift::graph::admits_source;
+    use nxrt_ir::{DataType, Dim, Node, NodeId, static_shape};
+
+    let mut retained = packed_expert_routes_graph(2, false, false);
+    retain_expert_dequantize(&mut retained)?;
+    let projection = retained.outputs()[0];
+    let consumer = retained.create_value(DataType::Float32, static_shape([2, 2, 2]));
+    retained.insert_node(Node::new(
+        NodeId(2),
+        "Neg",
+        vec![Some(projection)],
+        vec![consumer],
+    ));
+    retained.set_outputs(vec![consumer]);
+    assert!(
+        !admits_source(&retained),
+        "a supported consumer is still outside the retained proof"
+    );
+
+    let mut empty = packed_expert_routes_graph(2, false, false);
+    retain_expert_dequantize(&mut empty)?;
+    let routes = empty.inputs()[2];
+    let projection = empty.outputs()[0];
+    empty.value_mut(routes).set_dim(1, Dim::Static(0));
+    empty.value_mut(projection).set_dim(1, Dim::Static(0));
+    assert!(
+        !admits_source(&empty),
+        "empty routes stay on standalone dispatch"
+    );
     Ok(())
 }
 
@@ -3033,32 +3192,42 @@ fn whole_graph_does_not_claim_a_dense_grouped_projection() {
     assert!(crate::drift::graph::diagnose_source_rejection(&graph).contains("GroupedMatMul"));
 }
 
-fn check_whole_graph_packed_expert_routes(
+fn packed_expert_routes_graph(tokens: usize, swiglu: bool, local_topk: bool) -> nxrt_ir::Graph {
+    packed_grouped_graph(
+        tokens,
+        swiglu,
+        local_topk,
+        nxrt_ir::dequantize_packed::Format::Q4K,
+        [2, 2, 256],
+    )
+}
+
+fn packed_grouped_graph(
     tokens: usize,
     swiglu: bool,
     local_topk: bool,
-) -> anyhow::Result<()> {
-    use nxrt_ep_api::{DevicePtr, DevicePtrMut, TensorMut, TensorView};
-    use nxrt_ir::{
-        Attribute, DataType, DeviceId, Node, NodeId, TensorData, WeightRef, static_shape,
-    };
-
-    let path = std::env::var_os(crate::BACKEND_PATH).unwrap();
-    let backend = crate::Backend::load(std::path::Path::new(&path))?;
+    format: nxrt_ir::dequantize_packed::Format,
+    [groups, columns, depth]: [usize; 3],
+) -> nxrt_ir::Graph {
+    use nxrt_ir::{Attribute, DataType, Node, NodeId, TensorData, WeightRef, static_shape};
     let mut graph = ir();
     graph.set_opset_import(String::new(), 29);
     let selections = 4 / tokens;
-    let x = graph.create_value(DataType::Float32, static_shape([tokens, 256]));
-    let bank = graph.create_value(DataType::Uint8, static_shape([576]));
+    let (block, bytes) = format.block();
+    let packed_shape = [groups * columns * (depth / block) * bytes];
+    let bank_shape = [groups, columns, depth];
+    let output_shape = [tokens, selections, columns];
+    let x = graph.create_value(DataType::Float32, static_shape([tokens, depth]));
+    let bank = graph.create_value(DataType::Uint8, static_shape(packed_shape));
     let routes = graph.create_value(DataType::Int64, static_shape([tokens, selections]));
-    let decoded = graph.create_value(DataType::Float32, static_shape([2, 2, 256]));
-    let output = graph.create_value(DataType::Float32, static_shape([tokens, selections, 2]));
+    let decoded = graph.create_value(DataType::Float32, static_shape(bank_shape));
+    let output = graph.create_value(DataType::Float32, static_shape(output_shape));
     for id in [x, bank] {
         graph.add_input(id);
     }
     let route_input = if local_topk {
         assert_eq!((tokens, selections), (2, 2));
-        let scores = graph.create_value(DataType::Float32, static_shape([tokens, 2]));
+        let scores = graph.create_value(DataType::Float32, static_shape([tokens, groups]));
         let selected = graph.create_value(DataType::Float32, static_shape([tokens, selections]));
         let k = graph.create_value(DataType::Int64, static_shape([1]));
         graph.set_initializer(
@@ -3085,7 +3254,7 @@ fn check_whole_graph_packed_expert_routes(
     graph.add_input(route_input);
     graph.add_output(output);
     let gate = if swiglu {
-        graph.create_value(DataType::Float32, static_shape([tokens, selections, 2]))
+        graph.create_value(DataType::Float32, static_shape(output_shape))
     } else {
         output
     };
@@ -3095,13 +3264,13 @@ fn check_whole_graph_packed_expert_routes(
         vec![Some(bank)],
         vec![decoded],
     );
-    decode.attributes.insert(
-        "format".into(),
-        Attribute::String(nxrt_ir::dequantize_packed::Format::Q4K.name().into()),
-    );
     decode
         .attributes
-        .insert("shape".into(), Attribute::Ints(vec![2, 2, 256]));
+        .insert("format".into(), Attribute::String(format.name().into()));
+    decode.attributes.insert(
+        "shape".into(),
+        Attribute::Ints(bank_shape.map(|dim| dim as i64).to_vec()),
+    );
     graph.insert_node(decode.clone());
     let mut project = Node::new(
         NodeId(1),
@@ -3114,11 +3283,10 @@ fn check_whole_graph_packed_expert_routes(
         .insert("transB".into(), Attribute::Int(1));
     graph.insert_node(project.clone());
     if swiglu {
-        let up_bank = graph.create_value(DataType::Uint8, static_shape([576]));
-        let up_decoded = graph.create_value(DataType::Float32, static_shape([2, 2, 256]));
-        let up = graph.create_value(DataType::Float32, static_shape([tokens, selections, 2]));
-        let activated =
-            graph.create_value(DataType::Float32, static_shape([tokens, selections, 2]));
+        let up_bank = graph.create_value(DataType::Uint8, static_shape(packed_shape));
+        let up_decoded = graph.create_value(DataType::Float32, static_shape(bank_shape));
+        let up = graph.create_value(DataType::Float32, static_shape(output_shape));
+        let activated = graph.create_value(DataType::Float32, static_shape(output_shape));
         graph.add_input(up_bank);
         decode.set_id(NodeId(2));
         decode.set_inputs(vec![Some(up_bank)]);
@@ -3141,13 +3309,59 @@ fn check_whole_graph_packed_expert_routes(
             vec![output],
         ));
     }
-    let kernel = crate::drift::graph::prepare(backend.primitive_api.clone(), &graph)?;
+    graph
+}
+
+fn retain_expert_dequantize(graph: &mut nxrt_ir::Graph) -> anyhow::Result<()> {
+    use anyhow::Context;
+    use nxrt_ir::{NodeId, dequantize_packed::Metadata, gguf_functions::PackedDequantize};
+
+    let mut call = graph.node(NodeId(0)).clone();
+    let metadata = Metadata::from_node(&call).map_err(anyhow::Error::msg)?;
+    let declaration = PackedDequantize {
+        format: metadata.format(),
+        shape: call.attr("shape").unwrap().as_ints().unwrap().to_vec(),
+        output_dtype: metadata.dtype(),
+    }
+    .function()
+    .context("build the canonical retained expert dequantization")?;
+    let function = nxrt_loader::build_model_function(&declaration, None, Default::default())?;
+    call.set_domain(&declaration.domain);
+    call.op_type = declaration.name;
+    call.overload = declaration.overload;
+    call.attributes.clear();
+    graph.set_opset_import(call.domain(), 1);
+    graph.replace_node(call.id(), call);
+    graph.model_functions.insert(function.key(), function);
+    graph.refresh_model_function_specializations();
+    assert!(
+        graph
+            .node(NodeId(0))
+            .verified_function_specialization()
+            .is_some()
+    );
+    Ok(())
+}
+
+fn check_whole_graph_packed_expert_routes(
+    graph: &nxrt_ir::Graph,
+    tokens: usize,
+    swiglu: bool,
+    local_topk: bool,
+) -> anyhow::Result<()> {
+    use nxrt_ep_api::{DevicePtr, DevicePtrMut, TensorMut, TensorView};
+    use nxrt_ir::{DataType, DeviceId};
+
+    let path = std::env::var_os(crate::BACKEND_PATH).unwrap();
+    let backend = crate::Backend::load(std::path::Path::new(&path))?;
+    let kernel = crate::drift::graph::prepare(backend.primitive_api.clone(), graph)?;
 
     assert!(
-        crate::drift::graph::admits_source(&graph),
+        crate::drift::graph::admits_source(graph),
         "{}",
-        crate::drift::graph::diagnose_source_rejection(&graph)
+        crate::drift::graph::diagnose_source_rejection(graph)
     );
+    let selections = 4 / tokens;
     let mut packed = [0u8; 576];
     for (block, first_code) in packed.chunks_exact_mut(144).zip([2, 3, 5, 7]) {
         block[..2].copy_from_slice(&[0, 0x3c]); // FP16 delta = 1.

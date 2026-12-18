@@ -137,7 +137,7 @@ impl StripDomainState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokenizers::Decoder;
+    use tokenizers::decoders::Decode;
     #[test]
     fn every_utf8_partition_matches_original_strip_defined_and_panicking_domains() {
         let scope = crate::ProcessorAllocationScope::standalone(1024 * 1024);
@@ -157,7 +157,7 @@ mod tests {
             strings.push(std::iter::repeat_n(character, 6).collect());
             for start in 0..=3 {
                 for stop in 0..=3 {
-                    let original = tokenizers::decoders::strip::Strip::new(character, start, stop);
+                    let original = tokenizers::decoders::Strip::new(character, start, stop);
                     let path: Arc<str> = Arc::from("tokenizer.decoder.Strip");
                     let funding = scope
                         .reserve_external(

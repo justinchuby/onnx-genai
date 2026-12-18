@@ -665,14 +665,3 @@ pub fn build(i: &GgufIndex<'_>, options: BuildOptions) -> Result<BuiltAudio> {
         audio: resolved.audio,
     })
 }
-
-/// Framed compiler identity inputs for audio `mmproj` preparation.
-pub fn compiler_source_inputs() -> [(&'static str, &'static [u8]); 2] {
-    [
-        ("gguf/audio_mmproj.rs", include_bytes!("audio_mmproj.rs")),
-        (
-            "models/audio_mmproj.rs",
-            include_bytes!("../models/audio_mmproj.rs"),
-        ),
-    ]
-}

@@ -1143,7 +1143,7 @@ impl ExecutionProvider for DriftProvider {
         if !whole_partition_enabled() {
             return false;
         }
-        if !drift::graph::admits_source(graph) {
+        if !drift::graph::admits_source_on_backend(graph, || self.backend.supports_whole_graph()) {
             if trace && graph.nodes().len() > 20 {
                 eprintln!(
                     "drift-admits-whole-rejected stage=admits_source nodes={} detail={}",

@@ -30,7 +30,7 @@ flowchart TB
     VAL --> BUILD["ResolvedDecoder::build_with_hybrid_extras<br/>生成 BuiltModel (opset 29 IR · DecoderAbi · Vec&lt;TensorBinding&gt;)"]
     BUILD --> PKG["package_gguf_functions<br/>将打包/半精度消费链就地重写为 pkg.gguf model-local FunctionProto"]
     PKG --> META["nxrt-engine::prepared_import<br/>合成统一 v1 InferenceMetadata + 产物/状态 SHA-256 身份指纹"]
-    GGUF --> VOCAB["nxrt-model-io::gguf_vocabulary<br/>显式算法契约 (byte-BPE / SPM-BPE / SentencePiece / WordPiece / Unigram)"]
+    GGUF --> VOCAB["nxrt-model-io::tokenizer::gguf<br/>显式算法契约 (byte-BPE / SPM-BPE / SentencePiece / WordPiece / Unigram)"]
     META --> EXEC["直接导入执行: 原生 CPU / Native CUDA / HybridExperts / Plugin EP<br/>(导出图另可由支持 opset 29 FunctionProto 的运行时展开)"]
     VOCAB --> EXEC
 ```
@@ -72,27 +72,27 @@ Mobius 构造模型时严格使用标准 ONNX opset 29 算子（`DequantizePacke
 
 ## 四、准备产物与可移植状态身份指纹
 
-引擎在内存中完成直接 GGUF 导入后，由 `prepared_import.rs`、`prepared_decision.rs` 与 `prepared_embedding.rs` 共用 `hash_gguf_shared_compiler_sources` 计算 32 字节 SHA-256 身份摘要（`imported.identity`，用于准备产物识别与可移植状态一致性校验，而非磁盘图缓存查表键），将以下输入全部纳入 framed digest：
+直接导入 GGUF 时，引擎用 SHA-256 计算准备产物的身份摘要（`imported.identity`）。Native 用它校验已保存的推理状态和配对工作流的兼容性。摘要只在准备阶段计算，生成每个 token 时无需重算。
 
-1. **Mobius 编译器与 `pkg.gguf` 函数目录源码**：`gguf::compiler_source_inputs()`、`nxrt_mobius::compiler_source_inputs()` 以及 `nxrt-ir/src/gguf_functions.rs`（`include_bytes!` 覆盖全部 text-decoder 前端、`nn/` 积木与打包逻辑，并由单元测试 `compiler_source_inputs_covers_all_gguf_decoder_sources` 逐字节校验嵌入内容与磁盘源码一致、无新增文件遗漏）。
-2. **GGUF 分词器源码**：无论采用原始 GGUF 词表还是嵌入式 Hugging Face JSON，均哈希 `gguf_vocabulary.rs`、`gguf_byte_bpe.rs`、`gguf_token_attributes.rs`、`gguf_sentencepiece_asset.rs`、`gguf_sentencepiece.rs` 与 `tokenizer_model.rs`（因各路径均依赖其中的 Byte-BPE、token 属性与 SentencePiece 解析/切分逻辑）。
-3. **源分片、伴随配置、Adapter 声明与规范化元数据**：按 `source_order` 哈希全部 GGUF 分片摘要、伴随配置（如 `gemma2` companion config）、启动期 LoRA adapter 的服务声明与合格源角色摘要（`product.identity()` + `engine/gguf_adapters.rs`，非 adapter 权重因子字节）以及规范化 `InferenceMetadata` 文档。
+- 源文件按 `source_order` 纳入已验证的分片摘要，同时保留伴随配置、启动期 LoRA 声明与合格源角色、构建选项和规范化元数据。
+- `nxrt_loader::encoder::keyed_graph_digest` 复用 ONNX 编码器，记录实际生成的图、常量和模型局部函数。待绑定权重按名称、类型与形状记录，权重内容由分片摘要覆盖，无需重新读取。图像和实时音频工作流还按组件名记录最终各子图及其实际绑定的权重分片摘要。
+- `hash_gguf_program` 纳入分词配置和 EOS 信息。对象键按序处理，数组保留原顺序。如果执行或分词语义改变而生成图和配置没有变化，需更新共享版本 `nxrt.gguf-program.v1`。仅影响特定工作流的变化可更新该工作流的版本。
 
-只要上述任意源码、分片或元数据契约发生变化，准备产物与可移植状态的身份指纹即同步变更，防止跨版本状态误复用。
+从源码摘要迁移后，旧的 GGUF 推理状态需要重新生成一次。以后仅修改 Rust 注释、换行或文件布局不会改变摘要。
 
-## 五、GGUF 分词器导入（`gguf_vocabulary.rs`）
+## 五、GGUF 分词器导入（`tokenizer/gguf/vocabulary.rs`）
 
-`crates/nxrt-model-io/src/gguf_vocabulary.rs` 依据显式 `tokenizer.ggml.model` 与 `tokenizer.ggml.pre` 元数据契约构建原生分词器（遵循 `llama.cpp` `llama-vocab.cpp` 正则与标志语义，绝不靠文件名或模型名猜测）：
+`crates/nxrt-model-io/src/tokenizer/gguf/vocabulary.rs` 依据显式 `tokenizer.ggml.model` 与 `tokenizer.ggml.pre` 元数据契约构建原生分词器（遵循 `llama.cpp` `llama-vocab.cpp` 正则与标志语义，绝不靠文件名或模型名猜测）：
 
 - **Byte-BPE 体系**：覆盖数十种 `tokenizer.ggml.pre` 配置文件（`gpt-2`、`llama3`/`llama4`、`qwen2`、`gpt-4o`/`o200k_base`、`tekken`/`tekken-num3`/`pixtral`、`deepseek-v3`/`deepseek-llm`、`glm4`/`glm5`/`chatglm-bpe`、`bailingmoe`/`bailingmoe2`、`minimax-m2`、`cohere2moe`/`tiny_aya`、`spark2_5`、`domyn-edge` 等），显式区分 `ignore_merges`、`add_bos`、`clean_spaces` 与 `clear_default_bos`（避免 `glm4`/`glm5`/`chatglm-bpe`/`inkling2` 在缺省 BOS 元数据时错误补入 token）。
-- **Raw-UTF-8 SPM-BPE 与 SentencePiece**：对 `gemma4`、`sarvam-moe`、`domyn-small`、`mmbert` 启用 `spm_metaspace`（`byte_encode = false`）并结合 `<0x00>` byte-fallback 与 `gguf_token_attributes.rs` 的逐 token 属性解析；原生 SentencePiece 词表则经 `gguf_sentencepiece_asset.rs` 装配。
+- **Raw-UTF-8 SPM-BPE 与 SentencePiece**：对 `gemma4`、`sarvam-moe`、`domyn-small`、`mmbert` 启用 `spm_metaspace`（`byte_encode = false`）并结合 `<0x00>` byte-fallback 与 `tokenizer/gguf/vocabulary/attributes.rs` 的逐 token 属性解析；原生 SentencePiece 词表则经 `tokenizer/gguf/vocabulary/sentencepiece.rs` 装配。
 - **WordPiece（`bert`）与 Unigram（`t5`）**：针对非因果编码器与 T5 系列支持 GGUF `▁`/续词前缀映射、`[CLS]`/`[SEP]` 与 EOS 后处理以及预编译 charsmap / 空白归一化。
 
 ## 形式化来源
 
-- `crates/nxrt-mobius/src/gguf/mod.rs` — 架构分派、`ResolvedDecoder`、侧车入口与 `compiler_source_inputs()` 完整性测试
+- `crates/nxrt-mobius/src/gguf/mod.rs` — 架构分派、`ResolvedDecoder`、侧车入口
 - `crates/nxrt-mobius/src/gguf/package_functions.rs` — `pkg.gguf` model-local `FunctionProto` 就地打包
 - `crates/nxrt-mobius/src/gguf/{modern_dense,modern_moe,modern_hybrid,deepseek2,gemma4}.rs` — 各类 GGUF 架构前端定义
 - `crates/nxrt-engine/src/engine/prepared_import.rs` — GGUF 直接导入与编译器身份指纹计算
-- `crates/nxrt-model-io/src/{gguf_vocabulary,gguf_token_attributes,gguf_sentencepiece_asset}.rs` — GGUF 分词器导入契约
+- `crates/nxrt-model-io/src/tokenizer/gguf/vocabulary.rs` — GGUF 分词器导入契约
 - 相关笔记：[[architecture/Quantization and Packed Formats]] · [[architecture/PyTorch PT2 Pure-Rust Importer]] · [[architecture/Graph IR and Pattern Rewriter]] · [[prompting/Tool-Call Protocols and Dialects]] · [[execution/CPU Execution Provider]]

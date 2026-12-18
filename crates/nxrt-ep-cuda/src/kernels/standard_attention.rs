@@ -297,6 +297,78 @@ __device__ __forceinline__ void store_float(void* data, unsigned long long index
   }
 }
 
+// `load_float` with the dtype resolved at compile time, so the per-key loops
+// below carry no branches and can keep several independent loads in flight.
+template <int DT>
+__device__ __forceinline__ float load_typed(const void* data, unsigned long long index) {
+  if (DT == 0) {
+    return ((const float*)data)[index];
+  }
+  if (DT == 1) {
+    return __half2float(((const __half*)data)[index]);
+  }
+  return __bfloat162float(((const __nv_bfloat16*)data)[index]);
+}
+
+// Stage 1 of `attention_row`: one thread per key, each dot product summed over
+// the head dimension in ascending order.
+template <int DT>
+__device__ __forceinline__ void attention_row_scores(
+    const void* q, const void* key, float* scores, void* qk_out,
+    unsigned long long qoff, unsigned long long kbase, unsigned long long srow,
+    unsigned long long score_begin, unsigned long long score_end,
+    unsigned long long head_size, float sqrt_scale, bool emit_qk, int dtype,
+    int tid, int nthreads) {
+  for (unsigned long long j = score_begin + tid; j < score_end; j += nthreads) {
+    const unsigned long long koff = kbase + j * head_size;
+    float acc = 0.0f;
+    for (unsigned long long p = 0; p < head_size; ++p) {
+      acc += (load_typed<DT>(q, qoff + p) * sqrt_scale)
+          * (load_typed<DT>(key, koff + p) * sqrt_scale);
+    }
+    scores[srow + j] = acc;
+    if (emit_qk) {
+      store_float(qk_out, srow + j, acc, dtype);
+    }
+  }
+}
+
+// Stage 5 of `attention_row`: each thread owns whole output channels and sums
+// probs * V over keys in ascending order, keeping eight loads in flight.
+// `probs[j - probs_begin]` is key j's probability.
+template <int DT>
+__device__ __forceinline__ void attention_row_pv(
+    const float* probs, unsigned long long probs_begin, const void* value, void* y,
+    unsigned long long vbase, unsigned long long ybase,
+    unsigned long long begin, unsigned long long end,
+    unsigned long long v_head_size, int dtype, int tid, int nthreads) {
+  for (unsigned long long c = tid; c < v_head_size; c += nthreads) {
+    float acc = 0.0f;
+    unsigned long long j = begin;
+    for (; j + 8 <= end; j += 8) {
+      float pr[8];
+      float vv[8];
+#pragma unroll
+      for (int u = 0; u < 8; ++u) {
+        pr[u] = probs[j + u - probs_begin];
+        vv[u] = load_typed<DT>(value, vbase + (j + u) * v_head_size + c);
+      }
+#pragma unroll
+      for (int u = 0; u < 8; ++u) {
+        acc += pr[u] * vv[u];
+      }
+    }
+    for (; j < end; ++j) {
+      acc += probs[j - probs_begin] * load_typed<DT>(value, vbase + j * v_head_size + c);
+    }
+    store_float(y, ybase + c, acc, dtype);
+  }
+}
+
+// Rows of at most this many keys keep their probabilities in shared memory for
+// the serial softmax sum and the P·V stage.
+#define ROW_SHARED_KEYS 2048
+
 // Gather a K/V input into a contiguous [batch, heads, total_seq, dim] present
 // Derive the valid attended length on-device by scanning ONE row of the additive
 // attention mask bias for its first masked (large-negative) entry. The scanned
@@ -551,16 +623,18 @@ extern "C" __global__ void attention_row(
   const unsigned long long score_end = dense_qk ? total_seq : end;
 
   // Stage 1: scaled Q·Kᵀ scores (sqrt(scale) folded into each operand).
-  for (unsigned long long j = score_begin + tid; j < score_end; j += nthreads) {
-    const unsigned long long koff = ((b * kv_heads + kvh) * cap + j) * head_size;
-    float acc = 0.0f;
-    for (unsigned long long p = 0; p < head_size; ++p) {
-      acc += (load_float(q, qoff + p, dtype) * sqrt_scale)
-          * (load_float(key, koff + p, dtype) * sqrt_scale);
-    }
-    scores[srow + j] = acc;
-    if (want_qk && qk_mode == 0) {
-      store_float(qk_out, srow + j, acc, dtype);
+  {
+    const unsigned long long kbase = (b * kv_heads + kvh) * cap * head_size;
+    const bool emit_qk = want_qk && qk_mode == 0;
+    if (dtype == 0) {
+      attention_row_scores<0>(q, key, scores, qk_out, qoff, kbase, srow, score_begin,
+                              score_end, head_size, sqrt_scale, emit_qk, dtype, tid, nthreads);
+    } else if (dtype == 1) {
+      attention_row_scores<1>(q, key, scores, qk_out, qoff, kbase, srow, score_begin,
+                              score_end, head_size, sqrt_scale, emit_qk, dtype, tid, nthreads);
+    } else {
+      attention_row_scores<2>(q, key, scores, qk_out, qoff, kbase, srow, score_begin,
+                              score_end, head_size, sqrt_scale, emit_qk, dtype, tid, nthreads);
     }
   }
   __syncthreads();
@@ -607,39 +681,89 @@ extern "C" __global__ void attention_row(
     __syncthreads();
   }
 
-  // Stage 4: numerically-stable softmax. The lead thread performs the max,
-  // exp, and sum in a fixed ascending order to match the CPU reference and be
-  // reproducible; the final normalize is embarrassingly parallel.
+  // Stage 4: numerically-stable softmax. The maximum is order independent and
+  // each exponential is elementwise, so both run in parallel; the lead thread
+  // then sums the exponentials in fixed ascending order to match the CPU
+  // reference. The final normalize is embarrassingly parallel.
   __shared__ float inv_sum_sh;
-  __shared__ int all_masked_sh;
-  if (tid == 0) {
+  __shared__ float max_sh;
+  __shared__ float warp_max_sh[32];
+  __shared__ float probs_sh[ROW_SHARED_KEYS];
+  const bool row_shared = end - begin <= ROW_SHARED_KEYS;
+  {
     float m = NEG_INF;
-    for (unsigned long long j = begin; j < end; ++j) {
+    for (unsigned long long j = begin + tid; j < end; j += nthreads) {
       m = fmaxf(m, scores[srow + j]);
     }
-    if (m == NEG_INF) {
-      all_masked_sh = 1;
-      inv_sum_sh = 0.0f;
-    } else {
-      all_masked_sh = 0;
+    for (int lane_offset = 16; lane_offset > 0; lane_offset >>= 1) {
+      m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, lane_offset));
+    }
+    if ((tid & 31) == 0) {
+      warp_max_sh[tid >> 5] = m;
+    }
+    __syncthreads();
+    if (tid == 0) {
+      float block_max = NEG_INF;
+      for (int w = 0; w < (nthreads + 31) / 32; ++w) {
+        block_max = fmaxf(block_max, warp_max_sh[w]);
+      }
+      max_sh = block_max;
+    }
+    __syncthreads();
+  }
+  const float row_max = max_sh;
+  const bool all_masked = row_max == NEG_INF;
+  if (!all_masked) {
+    for (unsigned long long j = begin + tid; j < end; j += nthreads) {
+      const float e = expf(scores[srow + j] - row_max);
+      scores[srow + j] = e;
+      if (row_shared) {
+        probs_sh[j - begin] = e;
+      }
+    }
+    __syncthreads();
+    if (tid == 0) {
       float sum = 0.0f;
-      for (unsigned long long j = begin; j < end; ++j) {
-        const float e = expf(scores[srow + j] - m);
-        scores[srow + j] = e;
-        sum += e;
+      if (row_shared) {
+        for (unsigned long long j = 0; j < end - begin; ++j) {
+          sum += probs_sh[j];
+        }
+      } else {
+        unsigned long long j = begin;
+        for (; j + 8 <= end; j += 8) {
+          float e[8];
+#pragma unroll
+          for (int u = 0; u < 8; ++u) {
+            e[u] = scores[srow + j + u];
+          }
+#pragma unroll
+          for (int u = 0; u < 8; ++u) {
+            sum += e[u];
+          }
+        }
+        for (; j < end; ++j) {
+          sum += scores[srow + j];
+        }
       }
       inv_sum_sh = 1.0f / sum;
     }
   }
   __syncthreads();
-  if (all_masked_sh) {
+  if (all_masked) {
     for (unsigned long long j = begin + tid; j < end; j += nthreads) {
       scores[srow + j] = 0.0f;
+      if (row_shared) {
+        probs_sh[j - begin] = 0.0f;
+      }
     }
   } else {
     const float inv = inv_sum_sh;
     for (unsigned long long j = begin + tid; j < end; j += nthreads) {
-      scores[srow + j] *= inv;
+      const float p = scores[srow + j] * inv;
+      scores[srow + j] = p;
+      if (row_shared) {
+        probs_sh[j - begin] = p;
+      }
     }
   }
   __syncthreads();
@@ -655,13 +779,20 @@ extern "C" __global__ void attention_row(
   const unsigned long long ybase = out_is_3d
       ? (b * q_seq + i) * (q_heads * v_head_size) + qh * v_head_size
       : ((b * q_heads + qh) * q_seq + i) * v_head_size;
-  for (unsigned long long c = tid; c < v_head_size; c += nthreads) {
-    float acc = 0.0f;
-    for (unsigned long long j = begin; j < end; ++j) {
-      const unsigned long long voff = ((b * kv_heads + kvh) * cap + j) * v_head_size;
-      acc += scores[srow + j] * load_float(value, voff + c, dtype);
+  {
+    const unsigned long long vbase = (b * kv_heads + kvh) * cap * v_head_size;
+    const float* probs = row_shared ? probs_sh : scores + srow;
+    const unsigned long long probs_begin = row_shared ? begin : 0;
+    if (dtype == 0) {
+      attention_row_pv<0>(probs, probs_begin, value, y, vbase, ybase, begin, end,
+                          v_head_size, dtype, tid, nthreads);
+    } else if (dtype == 1) {
+      attention_row_pv<1>(probs, probs_begin, value, y, vbase, ybase, begin, end,
+                          v_head_size, dtype, tid, nthreads);
+    } else {
+      attention_row_pv<2>(probs, probs_begin, value, y, vbase, ybase, begin, end,
+                          v_head_size, dtype, tid, nthreads);
     }
-    store_float(y, ybase + c, acc, dtype);
   }
 }
 

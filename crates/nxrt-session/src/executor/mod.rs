@@ -38,7 +38,7 @@
 //! A [`TensorView`] carries no backing length, so it cannot self-check storage
 //! bounds. This executor owns every buffer, so it is the layer that *can*: for
 //! **every** input and output view of **every** node it calls
-//! [`strided::view_in_bounds`] (or, for sub-byte dtypes, the bit-range
+//! [`view_in_bounds`] (or, for sub-byte dtypes, the bit-range
 //! equivalent in [`view_bounds`]) against the **run-scoped resolved** buffer and
 //! refuses to dispatch on failure. That check is the sole thing that makes
 //! ep-cpu's unchecked pointer derefs sound.
@@ -61,6 +61,7 @@ use nxrt_ep_api::{
     executor_artifacts::ExecutorArtifactPolicy, executor_artifacts::ExecutorArtifactReadinessEpoch,
     executor_artifacts::ExecutorArtifactState, executor_artifacts::ExecutorInstanceId,
     executor_artifacts::ExecutorRouteResidencyConfig, expert_weight_groups, lazy_weight_candidates,
+    tensor::view_in_bounds,
 };
 use smallvec::SmallVec;
 
@@ -113,7 +114,6 @@ impl std::hash::BuildHasher for FxBuildHasher {
 pub(super) type FastMap<K, V> = std::collections::HashMap<K, V, FxBuildHasher>;
 pub(super) type FastSet<K> = std::collections::HashSet<K, FxBuildHasher>;
 use nxrt_ep_cpu::CpuExecutionProvider;
-use nxrt_ep_cpu::strided::view_in_bounds;
 use nxrt_ir::Attribute;
 use nxrt_ir::graph_rewrite::InitializerResolver;
 use nxrt_ir::{
@@ -400,7 +400,10 @@ fn profile_ops_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
         std::env::var("ONNX_GENAI_PROFILE_OPS").is_ok_and(|value| {
-            value == "1" || value.eq_ignore_ascii_case("true") || value.eq_ignore_ascii_case("sync")
+            value == "1"
+                || value.eq_ignore_ascii_case("true")
+                || value.eq_ignore_ascii_case("sync")
+                || value.eq_ignore_ascii_case("shapes")
         })
     })
 }
@@ -408,11 +411,22 @@ fn profile_ops_enabled() -> bool {
 /// `ONNX_GENAI_PROFILE_OPS=sync` drains the execution provider after every
 /// node, so each op's time covers its device execution rather than only its
 /// host dispatch. Use with graph capture disabled; it serializes the device.
+/// `ONNX_GENAI_PROFILE_OPS=shapes` also drains and additionally keys each
+/// entry by the node's first output shape.
 fn profile_ops_sync() -> bool {
     static SYNC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *SYNC.get_or_init(|| {
+        std::env::var("ONNX_GENAI_PROFILE_OPS").is_ok_and(|value| {
+            value.eq_ignore_ascii_case("sync") || value.eq_ignore_ascii_case("shapes")
+        })
+    })
+}
+
+fn profile_ops_by_shape() -> bool {
+    static SHAPES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SHAPES.get_or_init(|| {
         std::env::var("ONNX_GENAI_PROFILE_OPS")
-            .is_ok_and(|value| value.eq_ignore_ascii_case("sync"))
+            .is_ok_and(|value| value.eq_ignore_ascii_case("shapes"))
     })
 }
 

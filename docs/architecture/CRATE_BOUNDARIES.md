@@ -23,6 +23,8 @@ refactors tracked in [#3684](https://github.com/justinchuby/nxrt/issues/3684).
 - EP contracts describe inputs, supported graph regions, resource ownership and
   completion. They do not own ONNX parsing or graph optimization algorithms.
   Compile requests retain the complete original graph for control-flow matching.
+  Allocation owners validate fixed-width view bounds through `nxrt-ep-api`,
+  independently of the concrete provider executing the kernel.
 - Peer providers share portable operator contracts and reference implementations
   through `nxrt-ep-ops`; device dispatch stays in the implementing provider.
   CPU and Drift plugin factories still supply the native graph compiler for
@@ -158,7 +160,6 @@ operator, ABI or platform support. Integration limits above still apply.
 | [`nxrt-symphonia-isomp4`](../../crates/nxrt-symphonia-isomp4/Cargo.toml) | Maintained Symphonia ISO MP4 reader with bounded sample-exact Opus presentation |
 | [`nxrt-symphonia-mkv`](../../crates/nxrt-symphonia-mkv/Cargo.toml) | Maintained Symphonia Matroska reader with explicit bounded Opus presentation |
 | [`nxrt-symphonia-ogg`](../../crates/nxrt-symphonia-ogg/Cargo.toml) | Maintained Symphonia Ogg reader with exact Opus packet and initial granule clocks |
-| [`nxrt-tokenizers`](../../crates/nxrt-tokenizers/Cargo.toml) | Provides an implementation of today's most used tokenizers, with a focus on performances and versatility. |
 | [`nxrt-toktrie-hf-tokenizers`](../../crates/nxrt-toktrie-hf-tokenizers/Cargo.toml) | HuggingFace tokenizers library support for toktrie and llguidance |
 | [`onnx-model-package`](../../crates/onnx-model-package/Cargo.toml) | Pure-Rust parsing, selection, resolution, and validation for ORT model-package directories |
 | [`nxrt-capi`](../../crates/nxrt-capi/Cargo.toml) | C ABI for the ORT 2.0 runtime: a libonnxruntime.so drop-in surface (skeleton) |

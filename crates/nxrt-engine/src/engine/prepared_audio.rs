@@ -1,5 +1,5 @@
 //! Assemble an executable realtime workflow from the admitted audio source roles.
-use super::prepared_import::{HF_CONFIG, PreparedImport, hash_compiler_source};
+use super::prepared_import::{HF_CONFIG, PreparedImport};
 use crate::pipeline::{NativeComponentGraph, PreparedWorkflow};
 use anyhow::{Context, ensure};
 use nxrt_loader::AdmittedGgufGroup;
@@ -503,75 +503,9 @@ pub(super) fn attach(
     .collect();
     use sha2::{Digest, Sha256};
     let mut hash = Sha256::new();
-    crate::state_identity::part(&mut hash, b"nxrt.paired-gguf.realtime.v1");
+    crate::state_identity::part(&mut hash, b"nxrt.paired-gguf.realtime.v2");
     crate::state_identity::part(&mut hash, &imported.identity);
-    for source in &imported.companion_sources {
-        crate::state_identity::part(&mut hash, &source.digest());
-    }
-    for (label, bytes) in [
-        (
-            "gguf/omni.rs",
-            include_bytes!("../../../nxrt-mobius/src/gguf/omni.rs").as_slice(),
-        ),
-        (
-            "gguf/causal_audio.rs",
-            include_bytes!("../../../nxrt-mobius/src/gguf/causal_audio.rs"),
-        ),
-        (
-            "gguf/audio_codec.rs",
-            include_bytes!("../../../nxrt-mobius/src/gguf/audio_codec.rs"),
-        ),
-        (
-            "gguf/depthformer.rs",
-            include_bytes!("../../../nxrt-mobius/src/gguf/depthformer.rs"),
-        ),
-        (
-            "models/causal_audio.rs",
-            include_bytes!("../../../nxrt-mobius/src/models/causal_audio.rs"),
-        ),
-        (
-            "models/causal_stack.rs",
-            include_bytes!("../../../nxrt-mobius/src/models/causal_stack.rs"),
-        ),
-        (
-            "models/audio_codec.rs",
-            include_bytes!("../../../nxrt-mobius/src/models/audio_codec.rs"),
-        ),
-        (
-            "models/depthformer.rs",
-            include_bytes!("../../../nxrt-mobius/src/models/depthformer.rs"),
-        ),
-        (
-            "models/embedding.rs",
-            include_bytes!("../../../nxrt-mobius/src/models/embedding.rs"),
-        ),
-        (
-            "engine/prepared_audio.rs",
-            include_bytes!("prepared_audio.rs"),
-        ),
-        (
-            "engine/prepared_audio_workflow.rs",
-            include_bytes!("prepared_audio_workflow.rs"),
-        ),
-        (
-            "engine/prepared_image.rs",
-            include_bytes!("prepared_image.rs"),
-        ),
-        (
-            "engine/prepared_import.rs",
-            include_bytes!("prepared_import.rs"),
-        ),
-        (
-            "pipeline/streaming_audio.rs",
-            include_bytes!("../pipeline/streaming_audio.rs"),
-        ),
-        (
-            "preprocess/audio/streaming.rs",
-            include_bytes!("../../../nxrt-preprocess/src/audio/streaming.rs"),
-        ),
-    ] {
-        hash_compiler_source(&mut hash, label, bytes);
-    }
+    super::prepared_import::hash_gguf_components(&mut hash, &graphs)?;
     crate::state_identity::canonical(&mut hash, &document)?;
     imported.identity = hash.finalize().into();
     imported.graph = decoder.graph;
