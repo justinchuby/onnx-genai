@@ -1,0 +1,1000 @@
+{
+  "schema_version": "v1",
+  "pipeline": {
+    "workflow": {
+      "components": {
+        "prompt_encoder": {
+          "implementation": {
+            "kind": "onnx",
+            "artifact": "prompt_encoder.onnx.textproto"
+          },
+          "ports": {
+            "inputs": {
+              "input_ids": {
+                "dtype": "int64",
+                "shape": [
+                  1,
+                  "prompt_seq"
+                ]
+              }
+            },
+            "outputs": {
+              "hidden": {
+                "dtype": "float32",
+                "shape": [
+                  1,
+                  "prompt_seq",
+                  1024
+                ]
+              }
+            }
+          }
+        },
+        "lyrics_encoder": {
+          "implementation": {
+            "kind": "onnx",
+            "artifact": "lyrics_encoder.onnx.textproto"
+          },
+          "ports": {
+            "inputs": {
+              "input_ids": {
+                "dtype": "int64",
+                "shape": [
+                  1,
+                  "lyric_seq"
+                ]
+              }
+            },
+            "outputs": {
+              "hidden": {
+                "dtype": "float32",
+                "shape": [
+                  1,
+                  "lyric_seq",
+                  1024
+                ]
+              }
+            }
+          }
+        },
+        "dit_prepare": {
+          "implementation": {
+            "kind": "onnx",
+            "artifact": "dit_prepare.onnx.textproto"
+          },
+          "ports": {
+            "inputs": {
+              "prompt_h": {
+                "dtype": "float32",
+                "shape": [
+                  1,
+                  "prompt_seq",
+                  1024
+                ]
+              },
+              "lyric_h": {
+                "dtype": "float32",
+                "shape": [
+                  1,
+                  "lyric_seq",
+                  1024
+                ]
+              },
+              "music_tokens": {
+                "dtype": "int64",
+                "shape": [
+                  "frames"
+                ]
+              }
+            },
+            "outputs": {
+              "prefix_h": {
+                "dtype": "float32",
+                "shape": [
+                  1,
+                  "prefix_len",
+                  2048
+                ]
+              },
+              "static_tail": {
+                "dtype": "float32",
+                "shape": [
+                  "frames",
+                  6144
+                ]
+              },
+              "music_h": {
+                "dtype": "float32",
+                "shape": [
+                  "frames",
+                  2048
+                ]
+              }
+            }
+          }
+        },
+        "dit_step": {
+          "implementation": {
+            "kind": "onnx",
+            "artifact": "dit_step.onnx.textproto"
+          },
+          "ports": {
+            "inputs": {
+              "value": {
+                "dtype": "float32",
+                "shape": [
+                  "frames",
+                  128
+                ]
+              },
+              "time": {
+                "dtype": "float32",
+                "shape": [
+                  1
+                ]
+              },
+              "prefix_h": {
+                "dtype": "float32",
+                "shape": [
+                  1,
+                  "prefix_len",
+                  2048
+                ]
+              },
+              "static_tail": {
+                "dtype": "float32",
+                "shape": [
+                  "frames",
+                  6144
+                ]
+              },
+              "music_h": {
+                "dtype": "float32",
+                "shape": [
+                  "frames",
+                  2048
+                ]
+              }
+            },
+            "outputs": {
+              "velocity": {
+                "dtype": "float32",
+                "shape": [
+                  "frames",
+                  128
+                ]
+              }
+            }
+          }
+        },
+        "audio_decoder": {
+          "implementation": {
+            "kind": "onnx",
+            "artifact": "audio_decoder.onnx.textproto"
+          },
+          "ports": {
+            "inputs": {
+              "latent": {
+                "dtype": "float32",
+                "shape": [
+                  1,
+                  "frames",
+                  128
+                ]
+              }
+            },
+            "outputs": {
+              "pcm": {
+                "dtype": "float32",
+                "shape": [
+                  1,
+                  2,
+                  "samples"
+                ]
+              }
+            }
+          }
+        },
+        "audio_plan": {
+          "implementation": {
+            "kind": "onnx",
+            "artifact": "audio_plan.onnx.textproto"
+          },
+          "ports": {
+            "inputs": {
+              "noise": {
+                "dtype": "float32",
+                "shape": [
+                  "frames",
+                  128
+                ]
+              }
+            },
+            "outputs": {
+              "initial": {
+                "dtype": "float32",
+                "shape": [
+                  "frames",
+                  128
+                ]
+              },
+              "windows": {
+                "dtype": "int64",
+                "shape": [
+                  1
+                ]
+              },
+              "chunks": {
+                "dtype": "int64",
+                "shape": [
+                  1
+                ]
+              }
+            }
+          }
+        },
+        "open_denoise_window": {
+          "implementation": {
+            "kind": "onnx",
+            "artifact": "open_denoise_window.onnx.textproto"
+          },
+          "ports": {
+            "inputs": {
+              "codes": {
+                "dtype": "int64",
+                "shape": [
+                  "frames"
+                ]
+              },
+              "noise": {
+                "dtype": "float32",
+                "shape": [
+                  "frames",
+                  128
+                ]
+              },
+              "song": {
+                "dtype": "float32",
+                "shape": [
+                  "frames",
+                  128
+                ]
+              },
+              "index": {
+                "dtype": "int64",
+                "shape": [
+                  1
+                ]
+              }
+            },
+            "outputs": {
+              "codes_window": {
+                "dtype": "int64",
+                "shape": [
+                  "window_frames"
+                ]
+              },
+              "noise_window": {
+                "dtype": "float32",
+                "shape": [
+                  "window_frames",
+                  128
+                ]
+              },
+              "reference": {
+                "dtype": "float32",
+                "shape": [
+                  "window_frames",
+                  128
+                ]
+              },
+              "rows": {
+                "dtype": "int64",
+                "shape": [
+                  "window_frames"
+                ]
+              },
+              "mask": {
+                "dtype": "bool",
+                "shape": [
+                  "window_frames",
+                  1
+                ]
+              },
+              "seed": {
+                "dtype": "float32",
+                "shape": [
+                  3,
+                  "window_frames",
+                  128
+                ]
+              }
+            }
+          }
+        },
+        "flow_input": {
+          "implementation": {
+            "kind": "onnx",
+            "artifact": "flow_input.onnx.textproto"
+          },
+          "ports": {
+            "inputs": {
+              "state": {
+                "dtype": "float32",
+                "shape": [
+                  3,
+                  "window_frames",
+                  128
+                ]
+              },
+              "reference": {
+                "dtype": "float32",
+                "shape": [
+                  "window_frames",
+                  128
+                ]
+              },
+              "noise": {
+                "dtype": "float32",
+                "shape": [
+                  "window_frames",
+                  128
+                ]
+              },
+              "mask": {
+                "dtype": "bool",
+                "shape": [
+                  "window_frames",
+                  1
+                ]
+              },
+              "index": {
+                "dtype": "int64",
+                "shape": [
+                  1
+                ]
+              }
+            },
+            "outputs": {
+              "value": {
+                "dtype": "float32",
+                "shape": [
+                  "window_frames",
+                  128
+                ]
+              },
+              "time": {
+                "dtype": "float32",
+                "shape": [
+                  1
+                ]
+              },
+              "weights": {
+                "dtype": "float32",
+                "shape": [
+                  3
+                ]
+              },
+              "advance": {
+                "dtype": "bool",
+                "shape": []
+              }
+            }
+          }
+        },
+        "flow_update": {
+          "implementation": {
+            "kind": "onnx",
+            "artifact": "flow_update.onnx.textproto"
+          },
+          "ports": {
+            "inputs": {
+              "state": {
+                "dtype": "float32",
+                "shape": [
+                  3,
+                  "window_frames",
+                  128
+                ]
+              },
+              "velocity": {
+                "dtype": "float32",
+                "shape": [
+                  "window_frames",
+                  128
+                ]
+              },
+              "weights": {
+                "dtype": "float32",
+                "shape": [
+                  3
+                ]
+              },
+              "advance": {
+                "dtype": "bool",
+                "shape": []
+              }
+            },
+            "outputs": {
+              "next_state": {
+                "dtype": "float32",
+                "shape": [
+                  3,
+                  "window_frames",
+                  128
+                ]
+              }
+            }
+          }
+        },
+        "commit_denoise_window": {
+          "implementation": {
+            "kind": "onnx",
+            "artifact": "commit_denoise_window.onnx.textproto"
+          },
+          "ports": {
+            "inputs": {
+              "song": {
+                "dtype": "float32",
+                "shape": [
+                  "frames",
+                  128
+                ]
+              },
+              "state": {
+                "dtype": "float32",
+                "shape": [
+                  3,
+                  "window_frames",
+                  128
+                ]
+              },
+              "reference": {
+                "dtype": "float32",
+                "shape": [
+                  "window_frames",
+                  128
+                ]
+              },
+              "rows": {
+                "dtype": "int64",
+                "shape": [
+                  "window_frames"
+                ]
+              },
+              "mask": {
+                "dtype": "bool",
+                "shape": [
+                  "window_frames",
+                  1
+                ]
+              }
+            },
+            "outputs": {
+              "next_song": {
+                "dtype": "float32",
+                "shape": [
+                  "frames",
+                  128
+                ]
+              }
+            }
+          }
+        },
+        "open_codec_window": {
+          "implementation": {
+            "kind": "onnx",
+            "artifact": "open_codec_window.onnx.textproto"
+          },
+          "ports": {
+            "inputs": {
+              "song": {
+                "dtype": "float32",
+                "shape": [
+                  "frames",
+                  128
+                ]
+              },
+              "index": {
+                "dtype": "int64",
+                "shape": [
+                  1
+                ]
+              }
+            },
+            "outputs": {
+              "latent": {
+                "dtype": "float32",
+                "shape": [
+                  1,
+                  "codec_frames",
+                  128
+                ]
+              },
+              "start": {
+                "dtype": "int64",
+                "shape": [
+                  1
+                ]
+              },
+              "end": {
+                "dtype": "int64",
+                "shape": [
+                  1
+                ]
+              }
+            }
+          }
+        },
+        "trim_codec_output": {
+          "implementation": {
+            "kind": "onnx",
+            "artifact": "trim_codec_output.onnx.textproto"
+          },
+          "ports": {
+            "inputs": {
+              "pcm": {
+                "dtype": "float32",
+                "shape": [
+                  1,
+                  2,
+                  "samples"
+                ]
+              },
+              "start": {
+                "dtype": "int64",
+                "shape": [
+                  1
+                ]
+              },
+              "end": {
+                "dtype": "int64",
+                "shape": [
+                  1
+                ]
+              }
+            },
+            "outputs": {
+              "chunk": {
+                "dtype": "float32",
+                "shape": [
+                  1,
+                  2,
+                  "chunk_samples"
+                ]
+              }
+            }
+          }
+        }
+      },
+      "inputs": {
+        "prompt_ids": {
+          "role": {
+            "kind": "opaque"
+          },
+          "source": {
+            "kind": "application",
+            "name": "prompt_ids"
+          },
+          "contract": {
+            "dtype": "int64",
+            "shape": [
+              1,
+              "prompt_seq"
+            ]
+          }
+        }
+      },
+      "outputs": {
+        "text": {
+          "contract": {
+            "dtype": "float32",
+            "shape": [
+              1,
+              "prompt_seq",
+              1024
+            ]
+          },
+          "role": "tensor",
+          "stage": "pre_adapter"
+        }
+      },
+      "steps": [
+        {
+          "kind": "invoke",
+          "component": "prompt_encoder",
+          "inputs": {
+            "input_ids": "prompt_ids"
+          },
+          "outputs": {
+            "hidden": "encoded"
+          }
+        },
+        {
+          "kind": "emit",
+          "value": "encoded",
+          "output": "text",
+          "mode": "replace"
+        }
+      ]
+    },
+    "additional_workflows": {
+      "render_audio": {
+        "inputs": {
+          "prompt_ids": {
+            "role": {
+              "kind": "opaque"
+            },
+            "source": {
+              "kind": "application",
+              "name": "prompt_ids"
+            },
+            "contract": {
+              "dtype": "int64",
+              "shape": [
+                1,
+                "prompt_seq"
+              ]
+            }
+          },
+          "lyric_ids": {
+            "role": {
+              "kind": "opaque"
+            },
+            "source": {
+              "kind": "application",
+              "name": "lyric_ids"
+            },
+            "contract": {
+              "dtype": "int64",
+              "shape": [
+                1,
+                "lyric_seq"
+              ]
+            }
+          },
+          "music_codes": {
+            "role": {
+              "kind": "opaque"
+            },
+            "source": {
+              "kind": "application",
+              "name": "music_codes"
+            },
+            "contract": {
+              "dtype": "int64",
+              "shape": [
+                "frames"
+              ]
+            }
+          },
+          "noise": {
+            "role": {
+              "kind": "opaque"
+            },
+            "source": {
+              "kind": "application",
+              "name": "noise"
+            },
+            "contract": {
+              "dtype": "float32",
+              "shape": [
+                "frames",
+                128
+              ]
+            }
+          },
+          "package.run": {
+            "role": {
+              "kind": "opaque"
+            },
+            "source": {
+              "kind": "literal"
+            },
+            "contract": {
+              "dtype": "bool",
+              "shape": []
+            },
+            "required": false,
+            "default": true
+          },
+          "package.solver_evaluations": {
+            "role": {
+              "kind": "opaque"
+            },
+            "source": {
+              "kind": "literal"
+            },
+            "contract": {
+              "dtype": "int64",
+              "shape": [
+                1
+              ]
+            },
+            "required": false,
+            "default": 16
+          }
+        },
+        "outputs": {
+          "audio": {
+            "contract": {
+              "dtype": "float32",
+              "shape": [
+                1,
+                2,
+                "samples"
+              ]
+            },
+            "role": "audio",
+            "stage": "pre_adapter",
+            "media": {
+              "container": "raw",
+              "encoding": "pcm_f32_le",
+              "sample_rate_hz": 48000,
+              "channels": 2,
+              "delivery": "buffered"
+            }
+          }
+        },
+        "state": {
+          "song": {
+            "contract": {
+              "dtype": "float32",
+              "shape": [
+                "frames",
+                128
+              ]
+            },
+            "scope": "invocation",
+            "initializer": "plan.initial",
+            "recurrence": {
+              "kind": "invariant"
+            }
+          },
+          "solver": {
+            "contract": {
+              "dtype": "float32",
+              "shape": [
+                3,
+                "Any",
+                128
+              ]
+            },
+            "scope": "invocation",
+            "initializer": "window.seed",
+            "recurrence": {
+              "kind": "invariant"
+            }
+          }
+        },
+        "steps": [
+          {
+            "kind": "invoke",
+            "component": "prompt_encoder",
+            "inputs": {
+              "input_ids": "prompt_ids"
+            },
+            "outputs": {
+              "hidden": "text.prompt"
+            }
+          },
+          {
+            "kind": "invoke",
+            "component": "lyrics_encoder",
+            "inputs": {
+              "input_ids": "lyric_ids"
+            },
+            "outputs": {
+              "hidden": "text.lyrics"
+            }
+          },
+          {
+            "kind": "invoke",
+            "component": "audio_plan",
+            "inputs": {
+              "noise": "noise"
+            },
+            "outputs": {
+              "initial": "plan.initial",
+              "windows": "plan.windows",
+              "chunks": "plan.chunks"
+            }
+          },
+          {
+            "kind": "loop",
+            "continue_when": "package.run",
+            "max_iterations": "plan.windows",
+            "iteration": {
+              "value": "window.index",
+              "contract": {
+                "dtype": "int64",
+                "shape": [
+                  1
+                ]
+              }
+            },
+            "carried": [
+              {
+                "cell": "song",
+                "next": "window.next"
+              }
+            ],
+            "steps": [
+              {
+                "kind": "invoke",
+                "component": "open_denoise_window",
+                "inputs": {
+                  "codes": "music_codes",
+                  "noise": "noise",
+                  "song": "song",
+                  "index": "window.index"
+                },
+                "outputs": {
+                  "codes_window": "window.codes",
+                  "noise_window": "window.noise",
+                  "reference": "window.reference",
+                  "rows": "window.rows",
+                  "mask": "window.mask",
+                  "seed": "window.seed"
+                }
+              },
+              {
+                "kind": "invoke",
+                "component": "dit_prepare",
+                "inputs": {
+                  "prompt_h": "text.prompt",
+                  "lyric_h": "text.lyrics",
+                  "music_tokens": "window.codes"
+                },
+                "outputs": {
+                  "prefix_h": "condition.prefix",
+                  "static_tail": "condition.tail",
+                  "music_h": "condition.music"
+                }
+              },
+              {
+                "kind": "loop",
+                "continue_when": "package.run",
+                "max_iterations": "package.solver_evaluations",
+                "iteration": {
+                  "value": "flow.index",
+                  "contract": {
+                    "dtype": "int64",
+                    "shape": [
+                      1
+                    ]
+                  }
+                },
+                "carried": [
+                  {
+                    "cell": "solver",
+                    "next": "flow.next"
+                  }
+                ],
+                "steps": [
+                  {
+                    "kind": "invoke",
+                    "component": "flow_input",
+                    "inputs": {
+                      "state": "solver",
+                      "reference": "window.reference",
+                      "noise": "window.noise",
+                      "mask": "window.mask",
+                      "index": "flow.index"
+                    },
+                    "outputs": {
+                      "value": "flow.value",
+                      "time": "flow.time",
+                      "weights": "flow.weights",
+                      "advance": "flow.advance"
+                    }
+                  },
+                  {
+                    "kind": "invoke",
+                    "component": "dit_step",
+                    "inputs": {
+                      "value": "flow.value",
+                      "time": "flow.time",
+                      "prefix_h": "condition.prefix",
+                      "static_tail": "condition.tail",
+                      "music_h": "condition.music"
+                    },
+                    "outputs": {
+                      "velocity": "flow.velocity"
+                    }
+                  },
+                  {
+                    "kind": "invoke",
+                    "component": "flow_update",
+                    "inputs": {
+                      "state": "solver",
+                      "velocity": "flow.velocity",
+                      "weights": "flow.weights",
+                      "advance": "flow.advance"
+                    },
+                    "outputs": {
+                      "next_state": "flow.next"
+                    }
+                  }
+                ]
+              },
+              {
+                "kind": "invoke",
+                "component": "commit_denoise_window",
+                "inputs": {
+                  "song": "song",
+                  "state": "solver",
+                  "reference": "window.reference",
+                  "rows": "window.rows",
+                  "mask": "window.mask"
+                },
+                "outputs": {
+                  "next_song": "window.next"
+                }
+              }
+            ]
+          },
+          {
+            "kind": "loop",
+            "continue_when": "package.run",
+            "max_iterations": "plan.chunks",
+            "iteration": {
+              "value": "codec.index",
+              "contract": {
+                "dtype": "int64",
+                "shape": [
+                  1
+                ]
+              }
+            },
+            "carried": [],
+            "steps": [
+              {
+                "kind": "invoke",
+                "component": "open_codec_window",
+                "inputs": {
+                  "song": "song",
+                  "index": "codec.index"
+                },
+                "outputs": {
+                  "latent": "codec.latent",
+                  "start": "codec.start",
+                  "end": "codec.end"
+                }
+              },
+              {
+                "kind": "invoke",
+                "component": "audio_decoder",
+                "inputs": {
+                  "latent": "codec.latent"
+                },
+                "outputs": {
+                  "pcm": "codec.pcm"
+                }
+              },
+              {
+                "kind": "invoke",
+                "component": "trim_codec_output",
+                "inputs": {
+                  "pcm": "codec.pcm",
+                  "start": "codec.start",
+                  "end": "codec.end"
+                },
+                "outputs": {
+                  "chunk": "codec.chunk"
+                }
+              },
+              {
+                "kind": "emit",
+                "value": "codec.chunk",
+                "output": "audio",
+                "mode": "append",
+                "axis": 2
+              }
+            ]
+          }
+        ]
+      }
+    }
+  }
+}
