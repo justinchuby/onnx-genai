@@ -725,6 +725,26 @@ fn converted_protobuf_keeps_external_initializer_descriptors() {
     )
     .unwrap();
     let mut model = crate::load_model(&model_path).unwrap();
+    let copy = VersionConverter::new().convert_copy(&model, 29).unwrap();
+    assert_eq!(model.graph.opset_import(""), Some(11));
+    assert_eq!(copy.graph.opset_import(""), Some(29));
+    let copied_weight = copy
+        .graph
+        .values()
+        .iter()
+        .find(|(_, value)| value.name.as_deref() == Some("w"))
+        .unwrap()
+        .0;
+    assert!(matches!(
+        copy.graph.initializer(copied_weight),
+        Some(WeightRef::External { .. })
+    ));
+    assert_eq!(
+        copy.to_proto().unwrap().graph.unwrap().initializer[0]
+            .external_data
+            .len(),
+        3
+    );
     let report = VersionConverter::new().convert(&mut model, 29).unwrap();
     assert!(report.is_success(), "{}", report.diagnostics());
     crate::save_model(&model, &converted_path).unwrap();
@@ -743,6 +763,41 @@ fn converted_protobuf_keeps_external_initializer_descriptors() {
     std::fs::remove_file(converted_path).unwrap();
     std::fs::remove_file(weights_path).unwrap();
     std::fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+fn graph_candidates_share_ownership_only_when_conversion_is_needed() {
+    let mut source = graph(11);
+    let x = input(&mut source, "x", DataType::Float32, &[2]);
+    let y = output(&mut source, "y", DataType::Float32, &[2]);
+    let id = node(&mut source, "relu", "Relu", &[Some(x)], &[y]);
+    let converter = VersionConverter::new();
+    let (candidate, report) = converter.convert_graph_candidate(&source, 29).unwrap();
+    assert!(report.is_success());
+    let candidate = candidate.unwrap();
+    assert_eq!(source.opset_import(""), Some(11));
+    assert_eq!(candidate.opset_import(""), Some(29));
+    assert_eq!(source.node(id).op_type, candidate.node(id).op_type);
+    assert!(
+        converter
+            .convert_graph_candidate(&candidate, 29)
+            .unwrap()
+            .0
+            .is_none()
+    );
+    let mut invalid = graph(11);
+    let x = input(&mut invalid, "x", DataType::Float32, &[2]);
+    let y = output(&mut invalid, "y", DataType::Float32, &[2]);
+    node(&mut invalid, "future", "FutureOp", &[Some(x)], &[y]);
+    let (candidate, report) = converter.convert_graph_candidate(&invalid, 29).unwrap();
+    assert!(candidate.is_none());
+    assert!(!report.is_success());
+    assert_eq!(invalid.opset_import(""), Some(11));
+    let model = Model::new(invalid);
+    assert!(
+        matches!(converter.convert_copy(&model, 29), Err(ConvertError::Rejected { diagnostics }) if diagnostics.contains("FutureOp"))
+    );
+    assert_eq!(model.graph.opset_import(""), Some(11));
 }
 
 #[test]

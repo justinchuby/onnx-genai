@@ -923,6 +923,13 @@ impl VersionConverter {
         // Nonstandard domains are preserved; the default domain is upgraded.
     }
 
+    /// Borrow the source and return an independent candidate only when conversion is needed.
+    pub fn convert_graph_candidate(&self, graph: &Graph, target_opset: u32)
+        -> Result<(Option<Graph>, ConvertReport), ConvertError>;
+
+    /// Return an independent model; rejected operators return actionable diagnostics.
+    pub fn convert_copy(&self, model: &Model, target_opset: u32) -> Result<Model, ConvertError>;
+
     /// Register or replace an adapter for `(domain, op_type, source)`.
     pub fn register<A: OpAdapter + 'static>(&mut self, adapter: A);
 
@@ -966,7 +973,10 @@ external initializers keep their original descriptors instead of being
 materialized. Training algorithm and initialization graphs are converted under
 the model import; sharding annotations that reference ports removed by a
 rewrite reject conversion instead of becoming dangling. `convert_graph` is the
-runtime entry point and does not require a protobuf wrapper.
+transactional in-place graph entry point; `convert_graph_candidate` borrows the
+source and returns an independent candidate only when conversion is needed, so
+session EP checks can keep the original graph without cloning it a second time.
+`convert_copy` returns an independent model without cloning its graph twice.
 
 Users can register adapters for schema revisions not covered by the standard
 history:

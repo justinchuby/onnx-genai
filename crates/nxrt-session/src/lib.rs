@@ -2035,40 +2035,45 @@ fn optimize_graph(
             || (conversion == OpsetConversionPolicy::Auto && allow_opset_bump))
         && has_standard_nodes(graph)
     {
-        let original = providers.map(|_| graph.clone());
-        match onnx_std::VersionConverter::new().convert_graph(graph, onnx_std::TARGET_OPSET) {
-            Ok(report) if report.is_success() => {
-                let decline = providers.and_then(|providers| {
-                    changed_provider_decline(graph, original.as_ref(), &report, providers)
+        match onnx_std::VersionConverter::new()
+            .convert_graph_candidate(graph, onnx_std::TARGET_OPSET)
+        {
+            Ok((candidate, report)) if report.is_success() => {
+                let decline = candidate.as_ref().and_then(|candidate| {
+                    providers.and_then(|providers| {
+                        changed_provider_decline(candidate, Some(graph), &report, providers)
+                    })
                 });
                 if let Some(decline) = decline {
-                    if let Some(original) = original {
-                        *graph = original;
-                    }
                     if conversion == OpsetConversionPolicy::Strict {
                         return Err(SessionError::OpsetConversion {
                             diagnostics: decline,
                         });
                     }
                     tracing::warn!(diagnostics = %decline, "retaining source ONNX opset because a changed node is unsupported by the selected providers");
-                } else if report.messages.is_empty() {
-                    tracing::debug!(
-                        source = report.source_opset,
-                        target = report.target_opset,
-                        converted = report.ops_converted,
-                        decomposed = report.ops_decomposed,
-                        "standard ONNX opset conversion"
-                    );
                 } else {
-                    tracing::warn!(source = report.source_opset, target = report.target_opset, diagnostics = %report.diagnostics(), "standard ONNX opset conversion succeeded with diagnostics");
+                    if let Some(candidate) = candidate {
+                        *graph = candidate;
+                    }
+                    if report.messages.is_empty() {
+                        tracing::debug!(
+                            source = report.source_opset,
+                            target = report.target_opset,
+                            converted = report.ops_converted,
+                            decomposed = report.ops_decomposed,
+                            "standard ONNX opset conversion"
+                        );
+                    } else {
+                        tracing::warn!(source = report.source_opset, target = report.target_opset, diagnostics = %report.diagnostics(), "standard ONNX opset conversion succeeded with diagnostics");
+                    }
                 }
             }
-            Ok(report) if conversion == OpsetConversionPolicy::Strict => {
+            Ok((_, report)) if conversion == OpsetConversionPolicy::Strict => {
                 return Err(SessionError::OpsetConversion {
                     diagnostics: report.diagnostics(),
                 });
             }
-            Ok(report) => {
+            Ok((_, report)) => {
                 tracing::warn!(source = report.source_opset, target = report.target_opset, diagnostics = %report.diagnostics(), "retaining source ONNX opset; set opset_conversion=none to suppress this diagnostic");
             }
             Err(error) if conversion == OpsetConversionPolicy::Strict => {

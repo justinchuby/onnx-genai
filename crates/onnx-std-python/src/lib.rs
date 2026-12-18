@@ -96,20 +96,13 @@ fn convert_version(model: PyRef<'_, Model>, target_opset: i64) -> PyResult<Model
                 onnx::TARGET_OPSET
             ))
         })?;
-    let mut converted = model.inner.clone();
-    let report = onnx::VersionConverter::new()
-        .convert(&mut converted, target)
+    let converted = onnx::VersionConverter::new()
+        .convert_copy(&model.inner, target)
         .map_err(|error| {
             PyValueError::new_err(format!(
                 "could not convert ONNX model to opset {target}: {error}"
             ))
         })?;
-    if !report.is_success() {
-        return Err(PyValueError::new_err(format!(
-            "could not convert ONNX model to opset {target}: {}",
-            report.diagnostics()
-        )));
-    }
     Ok(Model { inner: converted })
 }
 

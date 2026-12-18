@@ -12,6 +12,11 @@ mod production_tests;
 mod revisions;
 
 type AdapterKey = (String, String, u32);
+type ModelCandidate = (
+    Option<Graph>,
+    Option<Vec<nxrt_ir::onnx::TrainingInfoProto>>,
+    ConvertReport,
+);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ScopeKind {
@@ -159,6 +164,8 @@ pub enum ConvertError {
         "converted model could not be serialized: {0}; correct the incompatible node or scope before exporting"
     )]
     Serialization(#[from] nxrt_loader::LoaderError),
+    #[error("{diagnostics}")]
+    Rejected { diagnostics: String },
 }
 
 /// Registry and executor for opset conversion adapters.
@@ -225,8 +232,48 @@ impl VersionConverter {
         model: &mut Model,
         target_opset: u32,
     ) -> Result<ConvertReport, ConvertError> {
-        let mut graph = model.graph.clone();
-        let mut report = self.convert_graph(&mut graph, target_opset)?;
+        let (graph, training, report) = self.convert_model_graph(model, target_opset)?;
+        if report.is_success() {
+            if let Some(graph) = graph {
+                model.replace_converted_graph(graph)?;
+            }
+            if let Some(training) = training {
+                model.replace_training_info(training);
+            }
+        }
+        Ok(report)
+    }
+
+    /// Return an independent converted model, cloning the graph only once.
+    ///
+    /// The input is never mutated. Rejected operators return their actionable
+    /// diagnostics as an error instead of producing a partially converted copy.
+    pub fn convert_copy(&self, model: &Model, target_opset: u32) -> Result<Model, ConvertError> {
+        let (graph, training, report) = self.convert_model_graph(model, target_opset)?;
+        if !report.is_success() {
+            return Err(ConvertError::Rejected {
+                diagnostics: report.diagnostics(),
+            });
+        }
+        let mut copy = if let Some(graph) = graph {
+            let mut copy = model.clone_without_graph();
+            copy.replace_converted_graph_from(&model.graph, graph)?;
+            copy
+        } else {
+            model.clone()
+        };
+        if let Some(training) = training {
+            copy.replace_training_info(training);
+        }
+        Ok(copy)
+    }
+
+    fn convert_model_graph(
+        &self,
+        model: &Model,
+        target_opset: u32,
+    ) -> Result<ModelCandidate, ConvertError> {
+        let (graph, mut report) = self.convert_graph_candidate(&model.graph, target_opset)?;
         let training = if let Some(source) = model.retained_proto() {
             self.convert_training(source, target_opset, &mut report)?
         } else {
@@ -240,19 +287,7 @@ impl VersionConverter {
         {
             report.messages.push(format!("conversion was not applied because {} node(s) were rejected; retain the source opset or correct the listed nodes", report.ops_rejected));
         }
-        if report.is_success()
-            && (report.source_opset != target_opset
-                || report.ops_converted > 0
-                || report.ops_decomposed > 0
-                || report.ops_unchanged > 0
-                || report.scopes_upgraded > 0)
-        {
-            model.replace_converted_graph(graph)?;
-            if let Some(training) = training {
-                model.replace_training_info(training);
-            }
-        }
-        Ok(report)
+        Ok((graph, training, report))
     }
 
     fn convert_training(
@@ -285,7 +320,7 @@ impl VersionConverter {
                     scope: scope.clone(),
                     message: format!("could not load training graph for conversion: {error}"),
                 })?;
-                let nested = self.convert_graph(&mut temp.graph, target)?;
+                let (converted, nested) = self.convert_graph_candidate(&temp.graph, target)?;
                 if !nested.is_success() {
                     for mut rejected in nested.ops_incompatible {
                         rejected.scope = format!("{scope}/{}", rejected.scope);
@@ -298,12 +333,7 @@ impl VersionConverter {
                     report.ops_rejected += nested.ops_rejected;
                     continue;
                 }
-                if nested.source_opset != nested.target_opset
-                    || nested.ops_converted > 0
-                    || nested.ops_decomposed > 0
-                    || nested.ops_unchanged > 0
-                {
-                    let converted = temp.graph.clone();
+                if let Some(converted) = converted {
                     temp.replace_converted_graph(converted)?;
                     *graph = temp
                         .to_proto()
@@ -343,6 +373,23 @@ impl VersionConverter {
         graph: &mut Graph,
         target_opset: u32,
     ) -> Result<ConvertReport, ConvertError> {
+        let (converted, report) = self.convert_graph_candidate(graph, target_opset)?;
+        if let Some(converted) = converted {
+            *graph = converted;
+        }
+        Ok(report)
+    }
+
+    /// Convert into an independent candidate, leaving `graph` untouched.
+    ///
+    /// Returns `None` when conversion is unnecessary or rejected; rejected
+    /// operators are described in the report. The caller owns the original
+    /// graph and can use it as the fallback while checking the candidate.
+    pub fn convert_graph_candidate(
+        &self,
+        graph: &Graph,
+        target_opset: u32,
+    ) -> Result<(Option<Graph>, ConvertReport), ConvertError> {
         if !(1..=TARGET_OPSET).contains(&target_opset) {
             return Err(ConvertError::InvalidTargetOpset {
                 target: target_opset,
@@ -362,7 +409,7 @@ impl VersionConverter {
             ..ConvertReport::default()
         };
         if source == target_opset && !needs_conversion(graph, target_opset) {
-            return Ok(report);
+            return Ok((None, report));
         }
         let mut converted = graph.clone();
         index_inline_subgraphs(&mut converted);
@@ -378,12 +425,11 @@ impl VersionConverter {
         )?;
         if !report.is_success() {
             report.messages.push(format!("conversion was not applied because {} node(s) were rejected; retain the source opset or correct the listed nodes", report.ops_rejected));
-            return Ok(report);
+            return Ok((None, report));
         }
         set_default_opset(&mut converted, target_opset);
         validate_graph(&converted, "model")?;
-        *graph = converted;
-        Ok(report)
+        Ok((Some(converted), report))
     }
 
     fn convert_scope(

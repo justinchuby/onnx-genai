@@ -154,13 +154,35 @@ impl Model {
         &mut self,
         graph: Graph,
     ) -> std::result::Result<(), nxrt_loader::LoaderError> {
+        let original = std::mem::take(&mut self.graph);
+        if let Err(error) = self.replace_converted_graph_from(&original, graph) {
+            self.graph = original;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn clone_without_graph(&self) -> Self {
+        Self {
+            graph: Graph::default(),
+            metadata: self.metadata.clone(),
+            weights: self.weights.clone(),
+            source_proto: self.source_proto.clone(),
+        }
+    }
+
+    pub(crate) fn replace_converted_graph_from(
+        &mut self,
+        original_graph: &Graph,
+        mut graph: Graph,
+    ) -> std::result::Result<(), nxrt_loader::LoaderError> {
         if self.source_proto.is_none() {
             self.graph = graph;
             return Ok(());
         }
         let mut changed = std::collections::HashSet::new();
-        Self::initializer_changes(&self.graph, &graph, &mut changed);
-        let mut serialization_graph = None;
+        Self::initializer_changes(original_graph, &graph, &mut changed);
+        let mut retained = Vec::new();
         if let Some(source) = &self.source_proto
             && let Some(raw_graph) = &source.graph
         {
@@ -169,23 +191,29 @@ impl Model {
                     == nxrt_ir::onnx::tensor_proto::DataLocation::External as i32
                     || !tensor.external_data.is_empty())
                     && !changed.contains(&tensor.name)
-                    && let Some((id, _)) = graph
+                {
+                    let id = graph
                         .values()
                         .iter()
                         .find(|(_, value)| value.name.as_deref() == Some(tensor.name.as_str()))
-                {
-                    serialization_graph
-                        .get_or_insert_with(|| graph.clone())
-                        .remove_initializer(id);
+                        .map(|(id, _)| id);
+                    if let Some(id) = id
+                        && let Some(weight) = graph.remove_initializer(id)
+                    {
+                        retained.push((id, weight));
+                    }
                 }
             }
         }
-        let mut encoder = EncoderModel::new(serialization_graph.as_ref().unwrap_or(&graph))
-            .with_metadata(self.metadata.clone());
+        let mut encoder = EncoderModel::new(&graph).with_metadata(self.metadata.clone());
         if let Some(weights) = &self.weights {
             encoder = encoder.with_weights(weights);
         }
-        let mut encoded = encode_model_proto(&encoder)?;
+        let encoded = encode_model_proto(&encoder);
+        for (id, weight) in retained {
+            graph.set_initializer(id, weight);
+        }
+        let mut encoded = encoded?;
         if let Some(source) = &mut self.source_proto {
             if let (Some(original), Some(converted)) = (&source.graph, &encoded.graph) {
                 Self::validate_sharding_graph(original, converted)?;

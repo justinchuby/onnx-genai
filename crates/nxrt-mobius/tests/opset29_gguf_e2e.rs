@@ -226,12 +226,12 @@ fn build(
     }
 
     if matches!(mode, Mode::Converted | Mode::Legacy) {
-        let mut proof = model.graph.clone();
-        let report = onnx_std::VersionConverter::new()
-            .convert_graph(&mut proof, 29)
+        let (proof, report) = onnx_std::VersionConverter::new()
+            .convert_graph_candidate(&model.graph, 29)
             .unwrap();
         assert!(report.is_success(), "{}", report.diagnostics());
         if matches!(mode, Mode::Legacy) {
+            let proof = proof.unwrap();
             assert!(
                 report.ops_decomposed > 0,
                 "legacy Softmax must actually be rewritten"
