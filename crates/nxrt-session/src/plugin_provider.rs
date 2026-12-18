@@ -261,6 +261,30 @@ impl PluginExecutionProvider {
         self.identity.library()
     }
 
+    /// Ask the actual plugin to claim source IR without compiling a partition.
+    pub(crate) fn uncompiled_claims(
+        &self,
+        graph: &Graph,
+        initializers: &dyn nxrt_ir::graph_rewrite::InitializerResolver,
+    ) -> nxrt_ep_api::Result<HashSet<NodeId>> {
+        let cache = nxrt_ir::GraphViewCache::build(graph).map_err(|error| {
+            EpError::KernelFailed(format!(
+                "cannot query '{}' plugin capabilities for this graph: {error}; provide a valid graph",
+                self.name()
+            ))
+        })?;
+        let view = nxrt_ir::GraphView::new(graph, &cache);
+        let claims = nxrt_ep_api::abi::OrtGraphView::new(&view).query_plugin_capabilities(
+            self.library()?,
+            self.identity.spec.registration(),
+            Some(initializers),
+        )?;
+        Ok(claims
+            .into_iter()
+            .flat_map(|claim| claim.node_ids)
+            .collect())
+    }
+
     /// Clone this provider configured to dump an `EPContext` model to `ctx_path`
     /// while preserving the exact `Arc<PluginIdentity>` for resident invocation.
     pub fn with_ep_context_cache_target(

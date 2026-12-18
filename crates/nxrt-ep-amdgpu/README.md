@@ -11,10 +11,11 @@ Like the upstream MIGraphX path, it disables automatic host transfers, binds
 device inputs and the caller's device output, and executes on an explicit
 HIP stream. Calls currently synchronize before returning.
 
-The admitted surface is contiguous, concrete, rank-2 FP32 ONNX `MatMul`.
+The admitted surface is contiguous, concrete, rank-2 FP32 ONNX opset-29 `MatMul`.
 This is not a general GGUF, multimodal, or serving backend. Use
 `AmdGpuExecutionProvider::load` with the trusted ROCm `lib` directory and a
 visible GPU ordinal; neither ROCm nor a GPU is needed to compile this crate.
+Applications load it via the [AMD GPU plugin](../../docs/architecture/EP_PLUGIN_ABI.md#runtime-discovery-for-the-amd-gpu-plugin).
 
 On a Linux host with HIP and MIGraphX under `/opt/rocm`, run the explicit
 hardware test under the shared host queue:

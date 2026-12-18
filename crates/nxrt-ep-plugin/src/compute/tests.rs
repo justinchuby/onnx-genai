@@ -263,6 +263,7 @@ fn kernel_sized_materializes_one_copy_per_present_output() {
         dtype: DataType::Float32,
         shape: vec![2].into(),
         strides: vec![1].into(),
+        device: DeviceId::cpu(),
         mem_info: std::ptr::null(),
     };
     materialize_kernel_sized(&mut output, &value, 0).unwrap();
@@ -472,6 +473,7 @@ fn routed_output_descriptor(ptr: *mut c_void) -> crate::kernel_ctx::OwnedOutput 
         dtype: DataType::Float32,
         shape: crate::dim_vec::DimVec::from_slice(&[2]),
         strides: crate::dim_vec::DimVec::from_slice(&[1]),
+        device: DeviceId::cpu(),
         mem_info: std::ptr::null(),
     }
 }
@@ -486,8 +488,7 @@ fn published_ort_outputs_borrow_exact_payload_and_reject_invalid_publication() {
     let mut outputs = vec![routed_output_descriptor(ptr), routed_output_descriptor(ptr)];
     // ORT output 1 is not read; the second descriptor belongs to output 3.
     let sinks = [NodeOutputSink::Ort(1), NodeOutputSink::Ort(3)];
-    let api = unsafe { std::mem::zeroed::<ort::OrtApi>() };
-    published.publish(&api, true, &sinks, &mut outputs).unwrap();
+    published.publish(&sinks, &mut outputs).unwrap();
     let view = published.view(3).unwrap();
     assert_eq!(view.data.0, ptr.cast_const());
     assert_eq!(view.shape, [2]);
@@ -498,8 +499,6 @@ fn published_ort_outputs_borrow_exact_payload_and_reject_invalid_publication() {
     );
     let error = published
         .publish(
-            &api,
-            true,
             &[NodeOutputSink::Ort(3)],
             &mut vec![routed_output_descriptor(ptr)],
         )
@@ -509,55 +508,16 @@ fn published_ort_outputs_borrow_exact_payload_and_reject_invalid_publication() {
 
 #[test]
 fn published_device_outputs_preserve_ort_memory_location_without_reading_payload() {
-    unsafe extern "C" fn device_type(
-        _: *const ort::OrtMemoryInfo,
-        out: *mut ort::OrtMemoryInfoDeviceType,
-    ) {
-        unsafe {
-            *out = ort::OrtMemoryInfoDeviceType_GPU;
-        }
-    }
-    unsafe extern "C" fn name(
-        _: *const ort::OrtMemoryInfo,
-        out: *mut *const std::ffi::c_char,
-    ) -> ort::OrtStatusPtr {
-        unsafe {
-            *out = c"Cuda".as_ptr();
-        }
-        std::ptr::null_mut()
-    }
-    unsafe extern "C" fn id(_: *const ort::OrtMemoryInfo, out: *mut i32) -> ort::OrtStatusPtr {
-        unsafe {
-            *out = 3;
-        }
-        std::ptr::null_mut()
-    }
-    let mut api = unsafe { std::mem::zeroed::<ort::OrtApi>() };
-    api.MemoryInfoGetDeviceType = Some(device_type);
-    api.MemoryInfoGetName = Some(name);
-    api.MemoryInfoGetId = Some(id);
     let slots = [(0, 0)].into();
     let mut published = PublishedOrtOutputs::new(&slots);
     let mut output = routed_output_descriptor(std::ptr::without_provenance_mut(1));
-    output.mem_info = std::ptr::dangling();
+    output.device = DeviceId::cuda(3);
     published
-        .publish(&api, false, &[NodeOutputSink::Ort(0)], &mut vec![output])
+        .publish(&[NodeOutputSink::Ort(0)], &mut vec![output])
         .unwrap();
     let view = published.view(0).unwrap();
     assert_eq!(view.device, DeviceId::cuda(3));
     assert_eq!(view.data.0.addr(), 1);
-    let mut missing = PublishedOrtOutputs::new(&slots);
-    let error = missing
-        .publish(
-            &api,
-            false,
-            &[NodeOutputSink::Ort(0)],
-            &mut vec![routed_output_descriptor(std::ptr::without_provenance_mut(
-                1,
-            ))],
-        )
-        .unwrap_err();
-    assert!(error.contains("null OrtMemoryInfo"), "{error}");
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────
@@ -3854,6 +3814,7 @@ fn dummy_owned_output() -> crate::kernel_ctx::OwnedOutput {
         dtype: DataType::Float32,
         shape: crate::dim_vec::DimVec::zeroed(1),
         strides: crate::dim_vec::DimVec::zeroed(1),
+        device: DeviceId::cpu(),
         mem_info: std::ptr::null(),
     }
 }

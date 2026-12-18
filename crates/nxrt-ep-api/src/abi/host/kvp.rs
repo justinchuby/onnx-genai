@@ -49,6 +49,11 @@ impl HostKeyValuePairs {
         ptr::from_ref(self).cast()
     }
 
+    /// `pairs` must be null or a live `OrtKeyValuePairs` created by this host.
+    pub(in crate::abi) unsafe fn is_empty_ort(pairs: *const ort::OrtKeyValuePairs) -> bool {
+        pairs.is_null() || unsafe { (*pairs.cast::<Self>()).entries.is_empty() }
+    }
+
     fn rebuild_ptrs(&mut self) {
         self.key_ptrs.clear();
         self.val_ptrs.clear();

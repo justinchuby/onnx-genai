@@ -173,7 +173,7 @@ impl SubgraphRouting {
 /// Dense slots are resolved once by set_routing, outside the inference hot path.
 struct PublishedOrtOutputs<'a> {
     slots: &'a std::collections::HashMap<usize, usize>,
-    values: Vec<Option<(crate::kernel_ctx::OwnedOutput, DeviceId)>>,
+    values: Vec<Option<crate::kernel_ctx::OwnedOutput>>,
 }
 impl<'a> PublishedOrtOutputs<'a> {
     fn new(slots: &'a std::collections::HashMap<usize, usize>) -> Self {
@@ -182,18 +182,13 @@ impl<'a> PublishedOrtOutputs<'a> {
             values: (0..slots.len()).map(|_| None).collect(),
         }
     }
-    fn needs(&self, index: usize) -> bool {
-        self.slots.contains_key(&index)
-    }
     fn view(&self, index: usize) -> Result<TensorView<'_>, String> {
         let value = self.slots.get(&index).and_then(|&slot| self.values.get(slot)).and_then(Option::as_ref)
             .ok_or_else(|| format!("Compute: routed ORT output {index} has not been written; repair the subgraph's topological routing"))?;
-        Ok(value.0.view(value.1))
+        Ok(value.view())
     }
     fn publish(
         &mut self,
-        api: &ort::OrtApi,
-        host_accessible: bool,
         sinks: &[NodeOutputSink],
         outputs: &mut Vec<crate::kernel_ctx::OwnedOutput>,
     ) -> Result<(), String> {
@@ -217,19 +212,7 @@ impl<'a> PublishedOrtOutputs<'a> {
                     "Compute: routed ORT output {index} was published twice; use one producer per subgraph output"
                 ));
             }
-            let device = if host_accessible {
-                DeviceId::cpu()
-            } else {
-                // SAFETY: allocation supplied this live output's memory info.
-                unsafe {
-                    crate::kernel_ctx::device_from_memory_info(
-                        api,
-                        output.mem_info,
-                        "routed ORT output",
-                    )
-                }?
-            };
-            self.values[slot] = Some((output, device));
+            self.values[slot] = Some(output);
         }
         if indices.next().is_some() {
             return Err("Compute: routed ORT output slots exceed written descriptors".into());
@@ -2341,12 +2324,7 @@ unsafe extern "C" fn compute_execute(
                             );
                             EXECUTED_NODE_COUNT.fetch_add(1, Ordering::Relaxed);
                             drop(kernel_inputs);
-                            if let Err(error) = published_outputs.publish(
-                                api_ref,
-                                exported.host_accessible,
-                                sinks,
-                                &mut ort_outputs,
-                            ) {
+                            if let Err(error) = published_outputs.publish(sinks, &mut ort_outputs) {
                                 return fail_status(&error);
                             }
                             for (buffer_index, buffer) in new_bufs.drain(..) {
@@ -2461,8 +2439,7 @@ unsafe extern "C" fn compute_execute(
                                             *ort_idx,
                                             &output.shape,
                                             output.dtype,
-                                            !exported.host_accessible
-                                                && published_outputs.needs(*ort_idx),
+                                            !exported.host_accessible,
                                         )
                                     } {
                                         Ok(output) => output,
@@ -2515,12 +2492,7 @@ unsafe extern "C" fn compute_execute(
                         crate::dispatch_probe::count(crate::dispatch_probe::Event::NodeExecuted);
                         EXECUTED_NODE_COUNT.fetch_add(1, Ordering::Relaxed);
                         drop(kernel_inputs);
-                        if let Err(error) = published_outputs.publish(
-                            api_ref,
-                            exported.host_accessible,
-                            sinks,
-                            &mut ort_outputs,
-                        ) {
+                        if let Err(error) = published_outputs.publish(sinks, &mut ort_outputs) {
                             return fail_status(&error);
                         }
                         for (buf_idx, buf) in new_bufs.drain(..) {
@@ -2673,9 +2645,8 @@ unsafe extern "C" fn compute_execute(
                                         *ort_idx,
                                         shape,
                                         out_dtype,
-                                        exported.device_staging.is_some()
-                                            || (!exported.host_accessible
-                                                && published_outputs.needs(*ort_idx)),
+                                        !exported.host_accessible
+                                            || exported.device_staging.is_some(),
                                     )
                                 } {
                                     Ok(out) => ort_outputs.push(out),
@@ -2963,12 +2934,7 @@ unsafe extern "C" fn compute_execute(
                     EXECUTED_NODE_COUNT.fetch_add(1, Ordering::Relaxed);
 
                     drop(kernel_inputs);
-                    if let Err(error) = published_outputs.publish(
-                        api_ref,
-                        exported.host_accessible,
-                        sinks,
-                        &mut ort_outputs,
-                    ) {
+                    if let Err(error) = published_outputs.publish(sinks, &mut ort_outputs) {
                         return fail_status(&error);
                     }
 
@@ -3328,7 +3294,7 @@ unsafe extern "C" fn compute_execute(
                             ort_out_idx,
                             shape,
                             out_dtype,
-                            exported.device_staging.is_some(),
+                            !exported.host_accessible || exported.device_staging.is_some(),
                         )
                     } {
                         Ok(out) => {

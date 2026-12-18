@@ -17,14 +17,14 @@ pub(crate) fn check_operator(node: &Node, opset: u64) -> Result<()> {
         && node.op_type == "MatMul"
         && node.overload.is_empty()
         && node.attributes.is_empty()
-        && opset >= 1
+        && opset == crate::ONNX_OPSET
         && matches!(node.inputs(), [Some(_), Some(_)])
         && matches!(node.outputs(), [Some(_)])
     {
         return Ok(());
     }
     Err(EpError::KernelFailed(format!(
-        "AMD GPU does not support '{}' ({}::{} at opset {opset}); this MIGraphX path accepts standard MatMul with two present inputs, one output, and no attributes",
+        "AMD GPU does not support '{}' ({}::{} at opset {opset}); this MIGraphX path accepts opset-29 MatMul with two present inputs, one output, and no attributes",
         node.name,
         node.domain(),
         node.op_type
@@ -82,7 +82,7 @@ fn onnx_model(shapes: [[usize; 2]; 3]) -> Vec<u8> {
         ir_version: 8,
         opset_import: vec![OperatorSetIdProto {
             domain: String::new(),
-            version: 13,
+            version: crate::ONNX_OPSET as i64,
         }],
         graph: Some(GraphProto {
             name: "nxrt-amdgpu-matmul".into(),
