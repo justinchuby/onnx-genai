@@ -189,6 +189,7 @@ impl ChildExecutor {
         Ok(Self {
             load_limits: *limits,
             runtime_policy: crate::SessionRuntimePolicy::default(),
+            placement: ChildPlacement::Session,
             execution_resources: None,
             name,
             template: body,
@@ -289,16 +290,27 @@ impl ChildExecutor {
 
         Ok(CompiledChildPlan {
             exec: {
-                let mut exec = Executor::build_with_node_state_scope(
-                    graph,
-                    self.weights.clone(),
-                    self.ep.clone(),
-                    self.fallback_ep.clone(),
-                    Arc::clone(&self.node_state_scope),
-                    self.execution_resources.clone(),
-                    self.runtime_policy,
-                    &self.load_limits,
-                )?;
+                let mut exec = match self.placement {
+                    ChildPlacement::Session => Executor::build_session_child(
+                        graph,
+                        self.weights.clone(),
+                        self.ep.clone(),
+                        self.fallback_ep.clone(),
+                        Arc::clone(&self.node_state_scope),
+                        self.execution_resources.clone(),
+                        self.runtime_policy,
+                        hetero_placement_env_enabled(),
+                        &self.load_limits,
+                    ),
+                    ChildPlacement::FixedHost => Executor::build_fixed_host_graph(
+                        graph,
+                        self.weights.clone(),
+                        self.ep.clone(),
+                        self.execution_resources.clone(),
+                        Some(Arc::clone(&self.node_state_scope)),
+                        &self.load_limits,
+                    ),
+                }?;
                 exec.set_trace_context(self.trace.clone());
                 exec.set_release_dead_values(self.release_dead_values);
                 exec
@@ -991,6 +1003,7 @@ impl Executor {
                 Some(self.node_state_scope.child(key)?),
                 &self.load_limits,
             )?;
+            child.placement = self.child_placement;
             child.execution_resources = self.execution_resources.clone();
             child.runtime_policy = self.runtime_policy;
             child.set_trace_context(self.trace.clone());
