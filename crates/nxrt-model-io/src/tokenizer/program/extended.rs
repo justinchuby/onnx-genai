@@ -514,12 +514,17 @@ fn truncate(
     }
     let left = match params.strategy {
         _ if limit == 0 => 0,
-        OnlyFirst => limit
-            .checked_sub(y)
-            .ok_or("tokenizer truncation cannot shorten only the first sequence")?,
-        OnlySecond if x <= limit && b.is_some() => x,
-        LongestFirst => x.min((limit / 2).max(limit.saturating_sub(y))),
-        _ => return Err("tokenizer truncation cannot shorten the requested sequence".into()),
+        OnlyFirst if y < limit => limit - y,
+        OnlySecond if x < limit && b.is_some() => x,
+        // The shorter sequence gets at most half the budget. On a tie,
+        // upstream gives the odd token to the second sequence.
+        LongestFirst if x > y => limit - y.min(limit / 2),
+        LongestFirst => x.min(limit / 2),
+        OnlySecond if b.is_none() => return Err("OnlySecond truncation requires a second sequence; supply a pair or use LongestFirst".into()),
+        _ => return Err(format!(
+            "tokenizer {:?} truncation would remove the entire selected sequence or more (lengths {x}, {y}, budget {limit}); increase max_length or use LongestFirst",
+            params.strategy,
+        ).into()),
     };
     let trim = |ids: &mut Vec<u32>, keep: usize| {
         if matches!(params.direction, tokenizers::TruncationDirection::Left) {
