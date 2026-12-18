@@ -153,7 +153,7 @@ fn resolve_activation(
         };
         if let Some(id) = token {
             ensure!(
-                tokenizer.inner().id_to_token(id).is_some(),
+                tokenizer.token_id_inventory().contains(id),
                 "grammar_triggers[{index}] token {id} is absent from the model vocabulary; choose an existing token ID"
             );
             tokens.insert(id);

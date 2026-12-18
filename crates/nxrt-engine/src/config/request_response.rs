@@ -545,7 +545,7 @@ impl GenerateOptions {
     pub fn validate_logit_bias(&self, tokenizer: &nxrt_model_io::Tokenizer) -> anyhow::Result<()> {
         for id in self.logit_bias.keys() {
             anyhow::ensure!(
-                tokenizer.inner().id_to_token(*id).is_some(),
+                tokenizer.token_id_inventory().contains(*id),
                 "logit_bias token id {id} is absent from the model vocabulary"
             );
         }
@@ -554,7 +554,7 @@ impl GenerateOptions {
                 .values()
                 .filter(|bias| matches!(bias, LogitBias::Ban))
                 .count()
-                < tokenizer.inner().get_vocab_size(true),
+                < tokenizer.token_id_inventory().len(),
             "logit_bias bans the entire model vocabulary; leave at least one token available"
         );
         Ok(())
@@ -948,7 +948,7 @@ impl GenerateOptions {
         }
         for id in self.effective_preserved_tokens() {
             anyhow::ensure!(
-                tokenizer.inner().id_to_token(id).is_some(),
+                tokenizer.token_id_inventory().contains(id),
                 "preserved_tokens contains absent token ID {id}; choose IDs from the model tokenizer vocabulary"
             );
         }

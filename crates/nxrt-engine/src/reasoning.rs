@@ -9,7 +9,7 @@ use crate::{
 use anyhow::{Context, ensure};
 use nxrt_model_io::Tokenizer;
 use std::{
-    collections::{BTreeMap, HashSet, VecDeque},
+    collections::{BTreeMap, VecDeque},
     fmt,
     num::NonZeroUsize,
     sync::{
@@ -122,11 +122,7 @@ impl ReasoningBudget {
                 .any(|sequence| spec.forced_tokens.ends_with(sequence)),
             "reasoning forced_tokens must end with a declared end sequence; append the closer after the budget message"
         );
-        let vocabulary = tokenizer
-            .inner()
-            .get_vocab(true)
-            .into_values()
-            .collect::<HashSet<_>>();
+        let vocabulary = tokenizer.token_id_inventory();
         for (name, sequences) in [
             ("start", &spec.start_sequences),
             ("end", &spec.end_sequences),
@@ -134,7 +130,7 @@ impl ReasoningBudget {
             for (index, sequence) in sequences.iter().enumerate() {
                 for &id in sequence {
                     ensure!(
-                        vocabulary.contains(&id),
+                        vocabulary.contains(id),
                         "reasoning {name} sequence {index} contains absent token ID {id}; repair the tokenizer protocol"
                     );
                 }
@@ -147,7 +143,7 @@ impl ReasoningBudget {
             .chain(spec.prefix_tokens.iter().map(|id| (id, "prefix_tokens")))
         {
             ensure!(
-                vocabulary.contains(&id),
+                vocabulary.contains(id),
                 "reasoning {name} contains absent token ID {id}; repair the tokenizer protocol"
             );
         }

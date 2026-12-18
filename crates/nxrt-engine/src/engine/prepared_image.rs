@@ -1180,7 +1180,7 @@ impl PreparedModel {
         };
         anyhow::ensure!(
             ids.iter()
-                .all(|&id| tokenizer.inner().id_to_token(id).is_some()),
+                .all(|&id| tokenizer.token_id_inventory().contains(id)),
             "paired media prompt contains IDs absent from its actual decoder tokenizer; never send a virtual media sentinel to the token-table Gather"
         );
         if has_image {

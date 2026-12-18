@@ -1563,6 +1563,36 @@ pub(crate) mod sparse_inventory_tests {
         .unwrap()
     }
     #[test]
+    fn logit_bias_checks_actual_ids_and_bans_only_occupied_rows() -> anyhow::Result<()> {
+        use crate::logits::LogitBias;
+        let tokenizer = fixture(false);
+        let mut options = crate::GenerateOptions::default();
+        options.logit_bias.insert(5, LogitBias::Ban);
+        assert!(
+            options
+                .validate_logit_bias(&tokenizer)
+                .unwrap_err()
+                .to_string()
+                .contains("absent")
+        );
+        options.logit_bias = [0, 1, 2, 3, 12, 40]
+            .into_iter()
+            .map(|id| (id, LogitBias::Ban))
+            .collect();
+        options.validate_logit_bias(&tokenizer)?;
+        // The empty spelling at ID 4 is the only remaining occupied row.
+        options.logit_bias.insert(4, LogitBias::Ban);
+        assert!(
+            options
+                .validate_logit_bias(&tokenizer)
+                .unwrap_err()
+                .to_string()
+                .contains("entire")
+        );
+        Ok(())
+    }
+
+    #[test]
     fn sparse_byte_level_and_fallback_queries_preserve_original_ids_empty_tokens_and_fragments()
     -> anyhow::Result<()> {
         for fallback in [false, true] {

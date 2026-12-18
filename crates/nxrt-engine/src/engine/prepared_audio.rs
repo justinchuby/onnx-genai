@@ -349,7 +349,7 @@ pub(super) fn attach(
         "<|vision_start|>",
         "<|vision_end|>",
     ] {
-        let id = imported.tokenizer.inner().token_to_id(piece)
+        let id = imported.tokenizer.token_id(piece)
             .with_context(|| format!("trained realtime turn boundary {piece:?} is absent from the GGUF tokenizer; select the original matching decoder"))?;
         ensure!(
             token_ids(piece)? == [i64::from(id)],
