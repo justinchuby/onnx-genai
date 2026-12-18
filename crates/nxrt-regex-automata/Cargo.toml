@@ -181,12 +181,8 @@ default-features = false
 version = "0.3.3"
 
 [dev-dependencies.env_logger]
-version = "0.9.3"
-features = [
-    "atty",
-    "humantime",
-    "termcolor",
-]
+version = "0.11"
+features = ["auto-color", "humantime"]
 default-features = false
 
 [dev-dependencies.quickcheck]
