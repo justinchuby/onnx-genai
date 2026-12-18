@@ -4,7 +4,7 @@ use std::{
 };
 
 use nxrt_ep_api::{EpError, Kernel, Result, TensorMut, TensorView};
-use nxrt_ep_ops::arithmetic::Int64Binary;
+use nxrt_ep_ops::arithmetic::SignedBinary;
 use nxrt_ir::{DataType, Node, Shape};
 
 use super::{
@@ -17,7 +17,7 @@ use super::{
 pub(super) struct WordArithmetic {
     pub(super) integer: u32,
     pub(super) float: u32,
-    host: Int64Binary,
+    host: SignedBinary,
 }
 
 /// Arithmetic and ordering on signed 64-bit index tensors carried as paired words.
@@ -31,12 +31,12 @@ pub(super) fn integer_arithmetic(node: &Node, opset: u64) -> Option<WordArithmet
         return None;
     }
     let (integer, float, host) = match node.op_type.as_str() {
-        "Add" if opset >= 7 => (25, super::ADD_CODE, Int64Binary::Add),
-        "Sub" if opset >= 7 => (26, super::SUB_CODE, Int64Binary::Sub),
-        "Mul" if opset >= 7 => (27, 1, Int64Binary::Mul),
-        "Min" if opset >= 13 => (28, 41, Int64Binary::Min),
-        "Max" if opset >= 13 => (29, 40, Int64Binary::Max),
-        "Div" if opset >= 7 => (30, 2, Int64Binary::Div),
+        "Add" if opset >= 7 => (25, super::ADD_CODE, SignedBinary::Add),
+        "Sub" if opset >= 7 => (26, super::SUB_CODE, SignedBinary::Sub),
+        "Mul" if opset >= 7 => (27, 1, SignedBinary::Mul),
+        "Min" if opset >= 13 => (28, 41, SignedBinary::Min),
+        "Max" if opset >= 13 => (29, 40, SignedBinary::Max),
+        "Div" if opset >= 7 => (30, 2, SignedBinary::Div),
         _ => return None,
     };
     Some(WordArithmetic {
@@ -61,7 +61,7 @@ pub(super) fn prepare_arithmetic(
 struct IntegerArithmetic {
     code: u32,
     backend: Arc<Backend>,
-    host: Int64Binary,
+    host: SignedBinary,
     compiled: Mutex<Option<BitwiseKernel>>,
 }
 
@@ -75,9 +75,10 @@ impl Kernel for IntegerArithmetic {
         // Metadata results already reside on Host. Use the portable scalar
         // contract rather than sending small results through a shader.
         const MAX_HOST_INT64_ELEMENTS: usize = 64;
-        if output
-            .checked_numel()
-            .is_some_and(|elements| (1..=MAX_HOST_INT64_ELEMENTS).contains(&elements))
+        if output.dtype == DataType::Int64
+            && output
+                .checked_numel()
+                .is_some_and(|elements| (1..=MAX_HOST_INT64_ELEMENTS).contains(&elements))
         {
             return self.host.execute_host(left, right, output);
         }
