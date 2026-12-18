@@ -43,6 +43,8 @@ Standard ONNX `Add` accepts FP16 and BF16 operands with matching dtypes
 and checked broadcasting. Arithmetic is performed in FP32, then rounded to
 the original dtype at each `Add` output in both partition and per-node
 execution. This preserves intermediate rounding for ingress-lowered `BiasAdd`.
+Whole-graph execution requires a statically verified, nonempty broadcast;
+the per-node path checks dynamic broadcast geometry before sizing unresolved outputs.
 
 ## Verify on Metal
 

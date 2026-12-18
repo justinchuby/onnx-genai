@@ -21,7 +21,7 @@ use nxrt_optimizer::{
     },
 };
 
-use crate::scatter::TensorScatterBounds;
+use crate::{elementwise::NarrowAddGeometry, scatter::TensorScatterBounds};
 
 use super::{
     Api, Buffer, Device, Dispatch, Result,
@@ -580,22 +580,27 @@ fn admits_source_node<'g>(
                 });
     }
     if effective.op_type == "Add"
-        && let ([Some(left), Some(right)], [Some(output)]) =
-            (effective.inputs(), effective.outputs())
+        && effective
+            .input_values()
+            .chain(effective.output_values())
+            .any(|id| crate::elementwise::narrow_add_format(graph.value(id).dtype()).is_some())
     {
-        let [left, right, output] = [*left, *right, *output].map(|id| graph.value(id));
-        if [left, right, output]
-            .iter()
-            .any(|value| crate::elementwise::narrow_add_format(value.dtype()).is_some())
-        {
-            return crate::elementwise::is_narrow_add(effective, version)
-                && left.dtype() == output.dtype()
-                && right.dtype() == output.dtype()
-                && matches!(
-                    (left.tensor_shape(), right.tensor_shape()),
-                    (Some(left), Some(right)) if crate::elementwise::supports_narrow_add(left, right)
-                );
-        }
+        let Some(ports) = crate::elementwise::narrow_add_ports(effective, graph, version) else {
+            return false;
+        };
+        // Whole-graph output binding can skip specialization for empty runs.
+        // Leave unresolved narrow broadcasts to the checked per-node path.
+        let [Some(a), Some(b), Some(y)] = ports.map(|value| {
+            value
+                .tensor_shape()
+                .and_then(|shape| as_static_shape(shape))
+        }) else {
+            return false;
+        };
+        return matches!(
+            NarrowAddGeometry::checked(&a, &b),
+            Ok(NarrowAddGeometry::Dense(geometry)) if geometry.output == y
+        );
     }
     if crate::linear_attention::matches(effective, version) {
         // A standalone recurrence can handle an empty update without a GPU
@@ -10322,28 +10327,19 @@ fn emit(
         return Ok(result[0].clone());
     }
     let dtype = graph.value(output).dtype();
-    if crate::elementwise::is_narrow_add(node, version)
-        && crate::elementwise::narrow_add_format(dtype).is_some()
-    {
+    if crate::elementwise::narrow_add_ports(node, graph, version).is_some() {
         let ([left, right], [Some(a), Some(b)]) = (inputs, node.inputs()) else {
             return Err(unsupported(node, "narrow Add requires two inputs"));
         };
-        if [*a, *b]
-            .into_iter()
-            .any(|id| graph.value(id).dtype() != dtype)
-        {
+        let geometry =
+            NarrowAddGeometry::checked(&logical_shape(graph, *a)?, &logical_shape(graph, *b)?)
+                .map_err(|error| unsupported(node, error))?;
+        let NarrowAddGeometry::Dense(geometry) = geometry else {
             return Err(unsupported(
                 node,
-                "narrow Add requires matching operand and output dtypes",
+                "empty narrow Add requires per-node dispatch",
             ));
-        }
-        let shapes = [logical_shape(graph, *a)?, logical_shape(graph, *b)?];
-        let geometry = crate::broadcast_shape(&shapes).ok_or_else(|| {
-            unsupported(
-                node,
-                format!("cannot broadcast narrow Add inputs {shapes:?}"),
-            )
-        })?;
+        };
         if geometry.output != logical_shape(graph, output)? {
             return Err(unsupported(
                 node,
@@ -14259,6 +14255,41 @@ fn whole_graph_rms_admission_proves_scale_broadcast_and_storage() {
             accepted,
             "{dtype:?} scale [{channels}]"
         );
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn narrow_add_uses_whole_graph_only_for_a_proven_nonempty_broadcast() {
+    use nxrt_ir::{Dim, static_shape};
+
+    for (symbolic, whole) in [(false, true), (true, false)] {
+        let mut graph = Graph::new();
+        graph.set_opset_import("", 13);
+        let width = if symbolic {
+            Dim::Symbolic(graph.intern_symbol("width"))
+        } else {
+            Dim::Static(1)
+        };
+        let dtype = DataType::Float16;
+        let left = graph.create_named_value("left", dtype, vec![Dim::Static(2), width]);
+        let right = graph.create_named_value("right", dtype, static_shape([1, 3]));
+        let output = graph.create_named_value("output", dtype, static_shape([2, 3]));
+        graph.set_inputs(vec![left, right]);
+        graph.set_outputs(vec![output]);
+        let id = NodeId(0);
+        graph.insert_node(Node::new(
+            id,
+            "Add",
+            vec![Some(left), Some(right)],
+            vec![output],
+        ));
+        assert!(crate::elementwise::claims_narrow_add(
+            graph.node(id),
+            &graph,
+            13
+        ));
+        assert_eq!(admits_source(&graph), whole);
     }
 }
 

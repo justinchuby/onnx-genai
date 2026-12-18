@@ -14765,11 +14765,9 @@ fn check_narrow_add(
         graph.set_opset_import("", 13);
         let rows = Dim::Symbolic(graph.intern_symbol("rows"));
         let left_width = Dim::Symbolic(graph.intern_symbol("left_width"));
-        let right_width = Dim::Symbolic(graph.intern_symbol("right_width"));
-        let width = Dim::Symbolic(graph.intern_symbol("output_width"));
         let left = graph.create_named_value("left", dtype, vec![rows, left_width]);
-        let right = graph.create_named_value("right", dtype, vec![Dim::Static(1), right_width]);
-        let output = graph.create_named_value("output", dtype, vec![rows, width]);
+        let right = graph.create_named_value("right", dtype, static_shape([1, 3]));
+        let output = graph.create_named_value("output", dtype, vec![rows, Dim::Static(3)]);
         graph.set_inputs(vec![left, right]);
         graph.set_outputs(vec![output]);
         graph.insert_node(Node::new(
@@ -14778,7 +14776,7 @@ fn check_narrow_add(
             vec![Some(left), Some(right)],
             vec![output],
         ));
-        let mut session = build(graph)?;
+        let mut session = build(graph.clone())?;
         let rhs = [midpoint, 1., -1.];
         let right = tensor(dtype, &[1, 3], &rhs)?;
         for rows in [1, 0, 3, 1] {
@@ -14797,11 +14795,13 @@ fn check_narrow_add(
                 "{dtype:?} Add output with {rows} rows"
             );
         }
-        let incompatible = tensor(dtype, &[1, 2], &[0., 0.])?;
-        let error = session
-            .run(&[("left", &incompatible), ("right", &right)])
-            .expect_err("incompatible narrow Add operands must fail");
-        assert!(format!("{error:#}").contains("broadcast"), "{error:#}");
+        for (rows, values) in [(0, &[][..]), (1, &[0., 0.][..])] {
+            let incompatible = tensor(dtype, &[rows, 2], values)?;
+            let error = build(graph.clone())?
+                .run(&[("left", &incompatible), ("right", &right)])
+                .expect_err("incompatible narrow Add operands must fail even with an empty axis");
+            assert!(format!("{error:#}").contains("broadcast"), "{error:#}");
+        }
     }
     Ok(())
 }

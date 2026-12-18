@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::sync::{Arc, LazyLock, Mutex};
 
-use nxrt_ep_api::{EpError, Kernel, Result, TensorMut, TensorView};
+use nxrt_ep_api::{EpError, Kernel, Result, TensorMetadata, TensorMut, TensorView};
 use nxrt_ir::graph_rewrite::{OptimizationPass, PassContext};
 use nxrt_ir::pattern::MatchSession;
 use nxrt_ir::{Attribute, DataType, Dim, Graph, Node, Shape};
@@ -14,7 +14,8 @@ use super::lowering_binary::{ElementwiseOperation, Operation};
 use super::region::builder::{Builder, WordFormat};
 use super::word_buffer::{WordInput, with_word_output};
 use super::{
-    Backend, DeviceGraph, DriftKernel, broadcast_shape, drift_shape, region, unary_shader,
+    Backend, BroadcastShape, DeviceGraph, DriftKernel, broadcast_shape, drift_shape, region,
+    unary_shader,
 };
 
 pub(super) fn supports(arity: usize, shapes: &[Shape], dtypes: &[DataType]) -> bool {
@@ -49,31 +50,88 @@ pub(super) fn narrow_add_format(dtype: DataType) -> Option<WordFormat> {
     }
 }
 
-pub(super) fn is_narrow_add(node: &Node, opset: u64) -> bool {
-    node.overload.is_empty()
-        && !node.has_runtime_artifact()
-        && matches!(node.outputs(), [Some(_)])
-        && matches!(
+pub(super) fn narrow_add_ports<'g>(
+    node: &Node,
+    graph: &'g Graph,
+    opset: u64,
+) -> Option<[&'g nxrt_ir::Value; 3]> {
+    if node.has_runtime_artifact()
+        || !node.overload.is_empty()
+        || !matches!(
             super::opcode(node, opset),
             Some(super::Lowering::Elementwise {
                 code: super::ADD_CODE,
                 ..
             })
         )
+    {
+        return None;
+    }
+    let ([Some(left), Some(right)], [Some(output)]) = (node.inputs(), node.outputs()) else {
+        return None;
+    };
+    let [left, right, output] = [*left, *right, *output].map(|id| graph.value(id));
+    let dtype = output.dtype();
+    narrow_add_format(dtype)?;
+    (left.dtype() == dtype && right.dtype() == dtype).then_some([left, right, output])
 }
 
-pub(super) fn supports_narrow_add(left: &[Dim], right: &[Dim]) -> bool {
-    if !compatible_broadcast(left, right) {
+pub(super) fn claims_narrow_add(node: &Node, graph: &Graph, opset: u64) -> bool {
+    let Some([left, right, output]) = narrow_add_ports(node, graph, opset) else {
+        return false;
+    };
+    let (Some(left), Some(right)) = (left.tensor_shape(), right.tensor_shape()) else {
+        return false;
+    };
+    if let Some(output) = output
+        .tensor_shape()
+        .and_then(|shape| nxrt_ir::as_static_shape(shape))
+        && !output.contains(&0)
+        && super::checked_dims(&output).is_none()
+    {
         return false;
     }
+    supports_narrow_add(left, right)
+}
+
+fn supports_narrow_add(left: &[Dim], right: &[Dim]) -> bool {
     match (
         nxrt_ir::as_static_shape(left),
         nxrt_ir::as_static_shape(right),
     ) {
-        (Some(left), Some(right)) if !left.contains(&0) && !right.contains(&0) => {
-            broadcast_shape(&[left, right]).is_some()
+        (Some(left), Some(right)) => NarrowAddGeometry::checked(&left, &right).is_ok(),
+        _ => compatible_broadcast(left, right),
+    }
+}
+
+pub(super) enum NarrowAddGeometry {
+    Empty(Vec<usize>),
+    Dense(BroadcastShape),
+}
+
+impl NarrowAddGeometry {
+    pub(super) fn checked(left: &[usize], right: &[usize]) -> Result<Self> {
+        if (left.len().max(right.len()) <= 4 || left == right)
+            && (left.contains(&0) || right.contains(&0))
+        {
+            return nxrt_ir::broadcast_shapes(left, right)
+                .map(Self::Empty)
+                .map_err(|error| EpError::KernelFailed(format!("ML Drift narrow Add: {error}")));
         }
-        _ => true,
+        broadcast_shape(&[left, right])
+            .map(Self::Dense)
+            .ok_or_else(|| {
+                EpError::KernelFailed(format!(
+                    "ML Drift narrow Add cannot broadcast inputs {left:?} and {right:?}; use compatible shapes within GPU indexing limits (rank at most four for unequal shapes)"
+                ))
+            })
+    }
+
+    fn output(&self) -> &[usize] {
+        match self {
+            Self::Empty(shape) => shape,
+            Self::Dense(geometry) => &geometry.output,
+        }
     }
 }
 
@@ -321,6 +379,45 @@ enum Program {
     Softmax,
 }
 
+impl Program {
+    fn narrow_format(&self, dtype: DataType) -> Option<WordFormat> {
+        match self {
+            Self::Pointwise(super::ADD_CODE) => narrow_add_format(dtype),
+            _ => None,
+        }
+    }
+
+    fn resolve_output_shape(
+        &self,
+        name: &str,
+        inputs: &[TensorMetadata<'_>],
+    ) -> Result<Vec<usize>> {
+        match inputs {
+            [input] => Ok(input.shape.to_vec()),
+            [left, right]
+                if self.narrow_format(left.dtype).is_some()
+                    || self.narrow_format(right.dtype).is_some() =>
+            {
+                if left.dtype != right.dtype {
+                    return Err(EpError::KernelFailed(format!(
+                        "ML Drift narrow Add requires matching operand dtypes, got {:?} and {:?}",
+                        left.dtype, right.dtype
+                    )));
+                }
+                Ok(match NarrowAddGeometry::checked(left.shape, right.shape)? {
+                    NarrowAddGeometry::Empty(shape) => shape,
+                    NarrowAddGeometry::Dense(geometry) => geometry.output,
+                })
+            }
+            [left, right] => nxrt_ir::broadcast_shapes(left.shape, right.shape)
+                .map_err(|error| EpError::KernelFailed(format!("ML Drift {name}: {error}"))),
+            _ => Err(EpError::KernelFailed(format!(
+                "ML Drift {name} has invalid arity"
+            ))),
+        }
+    }
+}
+
 fn from_parts(
     backend: Arc<Backend>,
     name: String,
@@ -363,12 +460,8 @@ impl NarrowAdd {
         backend: &Arc<Backend>,
         input_shapes: [Vec<usize>; 2],
         format: WordFormat,
+        geometry: BroadcastShape,
     ) -> Result<Self> {
-        let geometry = broadcast_shape(&input_shapes).ok_or_else(|| {
-            EpError::KernelFailed(format!(
-                "ML Drift narrow Add inputs {input_shapes:?} exceed supported GPU broadcast geometry"
-            ))
-        })?;
         let mut builder = Builder::new(&backend.builder_api)?;
         let left = builder.flat_float_input(geometry.left.iter().product(), Some(format))?;
         let left = builder.reshape(left, geometry.left)?;
@@ -402,7 +495,7 @@ impl Kernel for Elementwise {
 
     fn resolve_output_shapes(
         &self,
-        inputs: &[nxrt_ep_api::TensorMetadata<'_>],
+        inputs: &[TensorMetadata<'_>],
     ) -> Result<Option<Vec<Vec<usize>>>> {
         if inputs.len() != self.arity || inputs.iter().any(|input| !input.present) {
             return Err(EpError::KernelFailed(format!(
@@ -410,21 +503,9 @@ impl Kernel for Elementwise {
                 self.name, self.arity
             )));
         }
-        let shape = match inputs {
-            [input] => input.shape.to_vec(),
-            [left, right] => {
-                nxrt_ir::broadcast_shapes(left.shape, right.shape).map_err(|error| {
-                    EpError::KernelFailed(format!("ML Drift {}: {error}", self.name))
-                })?
-            }
-            _ => {
-                return Err(EpError::KernelFailed(format!(
-                    "ML Drift {} has invalid arity",
-                    self.name
-                )));
-            }
-        };
-        Ok(Some(vec![shape]))
+        Ok(Some(vec![
+            self.program.resolve_output_shape(&self.name, inputs)?,
+        ]))
     }
 
     fn execute(&self, inputs: &[TensorView<'_>], outputs: &mut [TensorMut<'_>]) -> Result<()> {
@@ -449,12 +530,11 @@ impl Kernel for Elementwise {
                 self.name
             )));
         };
-        let narrow = match (&self.program, inputs.first()) {
-            (Program::Pointwise(super::ADD_CODE), Some(input)) => {
-                narrow_add_format(input.dtype).map(|format| (input.dtype, format))
-            }
-            _ => None,
-        };
+        let narrow = inputs.first().and_then(|input| {
+            self.program
+                .narrow_format(input.dtype)
+                .map(|format| (input.dtype, format))
+        });
         let dtype = narrow.map_or(DataType::Float32, |(dtype, _)| dtype);
         if inputs.len() != self.arity
             || inputs
@@ -473,6 +553,9 @@ impl Kernel for Elementwise {
                 "ML Drift {} requires dense {expected} operands",
                 self.name
             )));
+        }
+        if let Some((_, format)) = narrow {
+            return self.execute_narrow_add(inputs, output, format);
         }
         let expected = match inputs {
             [input] => input.shape.to_vec(),
@@ -493,9 +576,6 @@ impl Kernel for Elementwise {
                 "ML Drift {} expected output shape {expected:?}, got {:?}",
                 self.name, output.shape
             )));
-        }
-        if let Some((_, format)) = narrow {
-            return self.execute_narrow_add(inputs, output, format);
         }
         if expected.contains(&0) {
             return Ok(());
@@ -605,9 +685,10 @@ MAIN_FUNCTION($0) {{
                 }
             }
         };
-        let result = kernel.execute(inputs, outputs);
-        *compiled = Some(Compiled::Float(kernel));
-        result
+        let Compiled::Float(kernel) = compiled.insert(Compiled::Float(kernel)) else {
+            unreachable!("just installed the FP32 executable")
+        };
+        kernel.execute(inputs, outputs)
     }
 }
 
@@ -624,6 +705,14 @@ impl Elementwise {
             ));
         };
         let inputs = [left, right];
+        let geometry = NarrowAddGeometry::checked(left.shape, right.shape)?;
+        if output.shape != geometry.output() {
+            return Err(EpError::KernelFailed(format!(
+                "ML Drift narrow Add expected output shape {:?}, got {:?}",
+                geometry.output(),
+                output.shape
+            )));
+        }
         if !output.device.is_host_accessible()
             || inputs
                 .iter()
@@ -636,9 +725,10 @@ impl Elementwise {
         for input in inputs {
             input.validate()?;
         }
-        if output.validate()? == 0 {
+        output.validate()?;
+        let NarrowAddGeometry::Dense(geometry) = geometry else {
             return Ok(());
-        }
+        };
         let mut cache = self.compiled.lock().map_err(|_| {
             EpError::KernelFailed(
                 "ML Drift narrow Add graph cache is poisoned; recreate the Session".into(),
@@ -654,10 +744,12 @@ impl Elementwise {
             &self.backend,
             inputs.map(|input| input.shape.to_vec()),
             format,
+            geometry,
         )?;
-        let result = kernel.run(inputs, output);
-        *cache = Some(Compiled::Narrow(kernel));
-        result
+        let Compiled::Narrow(kernel) = cache.insert(Compiled::Narrow(kernel)) else {
+            unreachable!("just installed the narrow Add executable")
+        };
+        kernel.run(inputs, output)
     }
 }
 
@@ -702,6 +794,14 @@ mod tests {
             &static_shape([65_536, 1]),
             &static_shape([1, 65_536])
         ));
+        let inputs = [
+            TensorMetadata::new(DataType::Float16, &[65_536, 1], true),
+            TensorMetadata::new(DataType::Float16, &[1, 65_536], true),
+        ];
+        let error = Program::Pointwise(super::super::ADD_CODE)
+            .resolve_output_shape("Add", &inputs)
+            .expect_err("oversized broadcast must fail before output allocation");
+        assert!(error.to_string().contains("GPU indexing limits"), "{error}");
     }
 
     #[test]
