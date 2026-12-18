@@ -32,6 +32,22 @@ struct HipApi {
     stream_destroy: unsafe extern "C" fn(Handle) -> c_int,
     stream_synchronize: unsafe extern "C" fn(Handle) -> c_int,
     memcpy_async: unsafe extern "C" fn(Handle, *const c_void, usize, CopyKind, Handle) -> c_int,
+    module_load_data: unsafe extern "C" fn(*mut Handle, *const c_void) -> c_int,
+    module_unload: unsafe extern "C" fn(Handle) -> c_int,
+    module_get_function: unsafe extern "C" fn(*mut Handle, Handle, *const c_char) -> c_int,
+    module_launch_kernel: unsafe extern "C" fn(
+        Handle,
+        c_uint,
+        c_uint,
+        c_uint,
+        c_uint,
+        c_uint,
+        c_uint,
+        c_uint,
+        Handle,
+        *mut Handle,
+        *mut Handle,
+    ) -> c_int,
 }
 
 impl HipApi {
@@ -50,6 +66,10 @@ impl HipApi {
                 stream_destroy: symbol(&library, c"hipStreamDestroy")?,
                 stream_synchronize: symbol(&library, c"hipStreamSynchronize")?,
                 memcpy_async: symbol(&library, c"hipMemcpyAsync")?,
+                module_load_data: symbol(&library, c"hipModuleLoadData")?,
+                module_unload: symbol(&library, c"hipModuleUnload")?,
+                module_get_function: symbol(&library, c"hipModuleGetFunction")?,
+                module_launch_kernel: symbol(&library, c"hipModuleLaunchKernel")?,
                 _library: library,
             })
         }
@@ -217,6 +237,113 @@ impl HipDevice {
             "hipStreamSynchronize",
             self.ordinal,
         )
+    }
+}
+
+pub(crate) struct HipKernel {
+    device: Arc<HipDevice>,
+    module: NonNull<c_void>,
+    function: NonNull<c_void>,
+}
+
+// SAFETY: A loaded module and its function are immutable until the final owner
+// drops. Each invocation pins the module, selects its device, and synchronizes.
+unsafe impl Send for HipKernel {}
+// SAFETY: HIP permits concurrent host enqueues through a live loaded function.
+unsafe impl Sync for HipKernel {}
+
+impl HipKernel {
+    pub(crate) fn load(device: Arc<HipDevice>, code: &[u8], name: &CStr) -> Result<Self> {
+        let guard = device.select()?;
+        let mut module = ptr::null_mut();
+        let mut function = ptr::null_mut();
+        // SAFETY: Code is a live HIPRTC image. Both out pointers are writable.
+        let status = unsafe { (device.api.module_load_data)(&mut module, code.as_ptr().cast()) };
+        device
+            .api
+            .check(status, "hipModuleLoadData", device.ordinal)?;
+        let module = NonNull::new(module).ok_or_else(|| {
+            EpError::KernelFailed(
+                "HIP loaded a null module; check the ROCm runtime installation".into(),
+            )
+        })?;
+        // SAFETY: The module and NUL-terminated function name remain live.
+        let status = unsafe {
+            (device.api.module_get_function)(&mut function, module.as_ptr(), name.as_ptr())
+        };
+        let function = device
+            .api
+            .check(status, "hipModuleGetFunction", device.ordinal)
+            .and_then(|()| {
+                NonNull::new(function).ok_or_else(|| EpError::KernelFailed(format!(
+                "HIP resolved a null function for {name:?}; check the ROCm runtime installation"
+            )))
+            });
+        let function = match function {
+            Ok(function) => function,
+            Err(error) => {
+                // SAFETY: The module has not escaped and the correct device is selected.
+                let status = unsafe { (device.api.module_unload)(module.as_ptr()) };
+                if let Err(cleanup) = device.api.check(status, "hipModuleUnload", device.ordinal) {
+                    tracing::error!(%cleanup);
+                }
+                return Err(error);
+            }
+        };
+        drop(guard);
+        Ok(Self {
+            device,
+            module,
+            function,
+        })
+    }
+
+    /// Arguments must match the loaded function ABI; GPU buffers must live
+    /// through launch completion and output ranges must be exclusively writable.
+    pub(crate) unsafe fn launch(
+        &self,
+        blocks: u32,
+        threads: u32,
+        args: &mut [Handle],
+    ) -> Result<()> {
+        let _guard = self.device.select()?;
+        let status = unsafe {
+            (self.device.api.module_launch_kernel)(
+                self.function.as_ptr(),
+                blocks,
+                1,
+                1,
+                threads,
+                1,
+                1,
+                0,
+                self.device.stream(),
+                args.as_mut_ptr(),
+                ptr::null_mut(),
+            )
+        };
+        let launch = self
+            .device
+            .api
+            .check(status, "hipModuleLaunchKernel", self.device.ordinal);
+        let completion = self.device.synchronize_selected();
+        launch.and(completion)
+    }
+}
+
+impl Drop for HipKernel {
+    fn drop(&mut self) {
+        let result = self.device.select().and_then(|_guard| {
+            // SAFETY: This is the last owner, with no in-flight invocation.
+            self.device.api.check(
+                unsafe { (self.device.api.module_unload)(self.module.as_ptr()) },
+                "hipModuleUnload",
+                self.device.ordinal,
+            )
+        });
+        if let Err(error) = result {
+            tracing::error!(%error);
+        }
     }
 }
 

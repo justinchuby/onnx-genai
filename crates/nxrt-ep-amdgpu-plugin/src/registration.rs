@@ -8,7 +8,8 @@ use nxrt_ep_api::ExecutionProvider;
 use nxrt_ep_api::abi::GovernedDeviceV1;
 use nxrt_ep_api::abi::amdgpu_plugin::{AMDGPU_ORDINAL_OPTION, AMDGPU_PROVIDER_NAME};
 use nxrt_ep_api::abi::extensions::{
-    CAP_CREATE_CONFIGURED_FACTORY_V1, NxrtEpExtensionsV1, respond_extensions_v1,
+    CAP_CREATE_CONFIGURED_FACTORY_V1, CAP_RETAIN_MODEL_FUNCTION_V1, NxrtEpExtensionsV1,
+    respond_extensions_v1,
 };
 use nxrt_ep_plugin::device::DeviceSupport;
 use nxrt_ep_plugin::factory::{self, ExportedFactory};
@@ -201,6 +202,18 @@ unsafe extern "C" fn create_configured(
     })
 }
 
+unsafe extern "C" fn retain_model_function(function: *const u8, len: usize, opset: u64) -> u8 {
+    if function.is_null() || len == 0 || len > 16 * 1024 {
+        return 0;
+    }
+    std::panic::catch_unwind(|| {
+        // SAFETY: Host supplies exactly `len` readable bytes for this call.
+        let bytes = unsafe { std::slice::from_raw_parts(function, len) };
+        nxrt_ep_amdgpu::classify_packed_function(bytes, opset)
+    })
+    .unwrap_or(0)
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nxrt_ep_query_extensions_v1(
     out: *mut NxrtEpExtensionsV1,
@@ -214,8 +227,9 @@ pub unsafe extern "C" fn nxrt_ep_query_extensions_v1(
             error,
             capacity,
             NxrtEpExtensionsV1 {
-                capabilities: CAP_CREATE_CONFIGURED_FACTORY_V1,
+                capabilities: CAP_CREATE_CONFIGURED_FACTORY_V1 | CAP_RETAIN_MODEL_FUNCTION_V1,
                 create_configured_factory: Some(create_configured),
+                retain_model_function: Some(retain_model_function),
                 ..NxrtEpExtensionsV1::default()
             },
         )
