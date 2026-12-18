@@ -7,6 +7,11 @@ use nxrt_metadata::{
 
 pub(super) struct NativeStateBindings(HashMap<String, NativeStateBinding>);
 pub(super) struct NativeStateBinding {
+    // Resolve the inverse port map once. The append journal can retain an
+    // input key without allocating a String per head or borrowing the session.
+    pub(super) input: Arc<str>,
+    pub(super) output: String,
+    pub(super) output_slot: usize,
     pub update: StateUpdate,
     pub sequence_axis: Option<usize>,
     pub exact_cpu_update: Option<ExactCpuUpdate>,
@@ -773,7 +778,20 @@ impl NativeStateBindings {
                 }
                 None => VerifyState::Unsupported,
             };
+            let (output_slot, out) = session
+                .outputs()
+                .iter()
+                .enumerate()
+                .find(|(_, meta)| &meta.name == output)
+                .with_context(|| format!("state '{input}' present output '{output}' is absent"))?;
+            anyhow::ensure!(
+                out.dtype == meta.dtype && out.shape.len() == meta.shape.len(),
+                "state '{input}' past/present dtype or rank differs"
+            );
             let binding = NativeStateBinding {
+                input: Arc::from(input.as_str()),
+                output: output.clone(),
+                output_slot,
                 update,
                 sequence_axis,
                 exact_cpu_update,
@@ -799,15 +817,6 @@ impl NativeStateBindings {
                     "state '{input}' initializer elements do not fill the declared initial shape"
                 );
             }
-            let out = session
-                .outputs()
-                .iter()
-                .find(|meta| &meta.name == output)
-                .with_context(|| format!("state '{input}' present output '{output}' is absent"))?;
-            anyhow::ensure!(
-                out.dtype == meta.dtype && out.shape.len() == meta.shape.len(),
-                "state '{input}' past/present dtype or rank differs"
-            );
             bindings.insert(input.clone(), binding);
         }
         Ok(Self(bindings))
@@ -912,12 +921,25 @@ impl NativeStateBinding {
         }
         Ok(())
     }
+    pub(super) fn input_rank(&self) -> usize {
+        self.shape.len()
+    }
+
     pub(super) fn seed_shape(&self) -> &[usize] {
         &self.seed_shape
     }
 
     pub(super) fn dtype(&self) -> DataType {
         self.dtype
+    }
+
+    /// The dirty-row cursor only describes fixed, zero-seeded attention
+    /// states. Never scan a full element initializer on each token.
+    pub(super) fn has_zero_tail(&self, tensor: &Tensor) -> bool {
+        self.single_slot_alias
+            && tensor.dtype == self.dtype
+            && tensor.shape == self.seed_shape
+            && matches!(&self.seed, SeedBytes::Scalar(pattern) if pattern.iter().all(|&byte| byte == 0))
     }
 
     pub(super) fn is_zero_seed(&self) -> bool {

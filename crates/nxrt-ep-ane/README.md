@@ -2003,8 +2003,54 @@ In separate 0.5B traces the shared output pool removed 607744 bytes of
 logits and 3584 bytes of hidden state from each decode step's host
 downloads. All 145 cut and 141 whole Drift graph invocations reported
 `host_download_bytes=0`. Dynamic KV aliases require a proven contiguous
-write and exclusive storage. The append journal, input mapping fallback
-and tiled ANE transfers still move data.
+write and exclusive storage. Input mapping fallback and tiled ANE staging
+can still move data.
+
+#### Fixed KV append rollback
+
+The decoder records one undo entry per aliased tensor. An append beyond
+the dirty high-water mark of a fixed attention cache with a scalar zero
+seed needs no backup payload. On failure, restore only those provisional
+rows to zero in every head. Unknown history, dirty rows and other seeds
+retain exact pre-write bytes. The state table and its allocation credit
+stay with the decoder when every state is bound exclusively and there
+are no snapshot or weak version observers. Mixed ownership or unbound
+outputs still use a separate publication table.
+
+Use `RUST_LOG=nxrt_engine::native_decode::cpu=trace` to inspect
+`fixed KV append journal`. The `saved_bytes` field counts rollback payload
+only. For Qwen2.5-0.5B each full append previously copied 48 tensors ×
+2 heads × 64 F32 values per token (24 KiB), or 4,472,832 bytes for a
+182-token prefill. This accounting excludes driver traffic and attention
+reads. Disable tracing for timing.
+
+With exact prompt lengths, three requests of 182 prompt and 25 generated
+tokens per placement, 77 traced forwards each (including startup) reported
+`reuse_past=true` and `saved_bytes=0` on 0.5B whole Drift, 0.5B cut 3 and
+1.5B cut 1. Enabling the prefill ladder on 0.5B whole Drift gave the same
+result across 92 forwards. This covers fixed, unshared state. The rollback
+tests separately exercise nonzero seeds, multiple heads, a dirty tail and
+unknown history.
+
+A separate M5 Ultra SSE comparison used one worker, eight CPU threads,
+context 512, 182 input tokens, 64 greedy predictions and exact prompt
+lengths. For each placement start four servers sequentially in old,
+new, new, old order. Send the same seven prompts per launch and discard
+the first two for timing. Median decode rates over ten samples per
+version exclude prefill. The baseline is commit `88837b7dc`.
+
+| Qwen2.5 Q4_0 | Placement | Baseline tok/s | Reusing KV table tok/s |
+|---|---|---:|---:|
+| 0.5B | Whole Drift | 257.65 | 257.26 |
+| 0.5B | Cut 3 | 180.29 | 178.54 |
+| 1.5B | Whole Drift | 183.77 | 184.92 |
+| 1.5B | Cut 1 | 147.60 | 148.67 |
+
+Across 112 completions all texts matched their placement's original
+binary. Rate changes were within 1% in either direction. The reduction
+in backup traffic did not produce a consistent speedup.
+
+#### HTTP replay
 
 Run this client once per placement with the two prompts in `pipeline.json`
 above. Save the printed texts from the whole decoder for comparison.
