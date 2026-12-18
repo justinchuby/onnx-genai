@@ -626,9 +626,183 @@ impl FastBlockFormat {
         )
     }
 
+    /// Decode family for the arch tiling table. MXFP4 shares the half-warp
+    /// traversal but measured like the wide-block formats, so it is grouped
+    /// by measured behavior rather than block width.
+    const fn decode_family(self) -> crate::arch::DecodeBlockFamily {
+        use crate::arch::DecodeBlockFamily;
+        match self {
+            Self::Q8_0 => DecodeBlockFamily::ByteCode,
+            Self::Q4_0 | Self::Q4_1 | Self::Q5_0 | Self::Q5_1 | Self::Iq4Nl => {
+                DecodeBlockFamily::HalfWarpNibble
+            }
+            Self::Q4K
+            | Self::Q6K
+            | Self::Q5K
+            | Self::Q3K
+            | Self::Q2K
+            | Self::Iq4Xs
+            | Self::Mxfp4
+            | Self::OnnxMxfp4 => DecodeBlockFamily::WideBlock,
+        }
+    }
+
     fn source(self) -> String {
         format!("#define FAST_FMT {}\n{FAST_KERNEL_SOURCE}", self.id())
     }
+}
+
+/// Warps per CTA baked into the `bqmm_fast_routed_*` entries in
+/// `block_quantized_matmul_fast.cu`; the launch must use the same value.
+const ROUTED_WARPS_PER_CTA: u32 = 4;
+
+#[cfg(test)]
+type M1Entry = (&'static str, u32, u32, u32);
+
+#[cfg(test)]
+thread_local! {
+    /// Probe-only override of the `M == 1` fast entry:
+    /// `(entry, tile_m, warps_per_col, cols_per_warp)`.
+    static M1_VARIANT_OVERRIDE: std::cell::Cell<Option<M1Entry>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Device pointers and geometry for one expert-indexed (`MulMatId`-style)
+/// projection `y[r, :] = W[indices[r]] @ x[r / selections, :]`.
+pub(super) struct RoutedProjection {
+    pub activation: cudarc::driver::sys::CUdeviceptr,
+    pub packed: cudarc::driver::sys::CUdeviceptr,
+    pub indices: cudarc::driver::sys::CUdeviceptr,
+    pub indices_i64: bool,
+    pub output: cudarc::driver::sys::CUdeviceptr,
+    /// Device word that receives `status_bit` for an out-of-range expert id.
+    pub status: cudarc::driver::sys::CUdeviceptr,
+    pub status_bit: u32,
+    pub routes: usize,
+    pub groups: usize,
+    pub selections: usize,
+    pub k: usize,
+    pub n: usize,
+}
+
+/// Whether [`launch_routed_projection`] has a fast decode kernel for this
+/// packed weight format and geometry (block-aligned depth and dimensions the
+/// kernel's 32-bit column/depth arithmetic can address).
+pub(super) fn routed_projection_supported(format_name: &str, k: usize, n: usize) -> bool {
+    BlockFormat::parse_projection(format_name)
+        .ok()
+        .filter(|format| FastBlockFormat::from_block_format(*format).is_some())
+        .is_some_and(|format| {
+            k > 0
+                && k.is_multiple_of(format.qk())
+                && i32::try_from(k).is_ok()
+                && i32::try_from(n).is_ok()
+                && n.checked_mul(k / format.qk())
+                    .and_then(|units| units.checked_mul(format.block_bytes()))
+                    .is_some()
+        })
+}
+
+/// Byte alignment the routed fast kernel requires of the activation base
+/// (vectorized `float4` loads) and of the packed bank base (row-aligned
+/// block loads, matching the dense path's allocator-aligned weights).
+pub(super) const ROUTED_ACTIVATION_ALIGN: usize = 16;
+pub(super) const ROUTED_PACKED_ALIGN: usize = 16;
+
+/// Launch the routed projection through the same per-format fast decode body
+/// as dense `BlockQuantizedMatMul`, so routed experts read packed weights at
+/// the dense GEMV's bandwidth. Column tiling follows the device's wave and L2
+/// policy for the combined `routes * n` output width.
+pub(super) fn launch_routed_projection(
+    runtime: &CudaRuntime,
+    format_name: &str,
+    p: &RoutedProjection,
+) -> Result<()> {
+    let format = BlockFormat::parse_projection(format_name)?;
+    let fast = FastBlockFormat::from_block_format(format).ok_or_else(|| {
+        error(format!(
+            "routed projection has no fast decode kernel for format {format_name}"
+        ))
+    })?;
+    if p.k == 0 || !p.k.is_multiple_of(format.qk()) {
+        return Err(error(format!(
+            "routed projection depth K={} must be a positive multiple of the {format_name} block width {}",
+            p.k,
+            format.qk()
+        )));
+    }
+    if p.routes == 0 || p.n == 0 {
+        return Ok(());
+    }
+    let blocks = p.k / format.qk();
+    let row_bytes = blocks.saturating_mul(format.block_bytes());
+    let arch = BlockMatmulArchConfig::for_capabilities(runtime.capabilities());
+    // Routed entries are column-tiled only; a split-K preference maps to one
+    // column per warp, which keeps every route's warps independent.
+    let cols_per_warp = match arch.decode_m1_tiling(
+        fast.decode_family(),
+        p.routes.saturating_mul(p.n),
+        blocks,
+        row_bytes,
+    ) {
+        crate::arch::DecodeM1Tiling::ColumnsPerWarp(cols) => cols,
+        crate::arch::DecodeM1Tiling::WarpsPerColumn(_) => 1,
+    };
+    let entry = match (cols_per_warp, p.indices_i64) {
+        (4, false) => "bqmm_fast_routed_c4_i32",
+        (2, false) => "bqmm_fast_routed_c2_i32",
+        (_, false) => "bqmm_fast_routed_c1_i32",
+        (4, true) => "bqmm_fast_routed_c4_i64",
+        (2, true) => "bqmm_fast_routed_c2_i64",
+        (_, true) => "bqmm_fast_routed_c1_i64",
+    };
+    let cols_per_warp = match cols_per_warp {
+        4 | 2 => cols_per_warp as usize,
+        _ => 1,
+    };
+    let cols_per_cta = ROUTED_WARPS_PER_CTA as usize * cols_per_warp;
+    let grid_x = u32::try_from(p.n.div_ceil(cols_per_cta))
+        .map_err(|_| error(format!("N={} exceeds CUDA gridDim.x limits", p.n)))?;
+    let grid_y =
+        u32::try_from(p.routes.min(CUDA_MAX_GRID_DIM_Y as usize)).expect("clamped grid_y fits u32");
+    let source = fast.source();
+    let function = runtime.nvrtc_function(fast.module_key(), &source, entry)?;
+    let (routes, groups, selections) = (
+        as_u64("routes", p.routes)?,
+        as_u64("groups", p.groups)?,
+        as_u64("selections", p.selections.max(1))?,
+    );
+    let (k, n, blocks) = (
+        as_i32("K", p.k)?,
+        as_i32("N", p.n)?,
+        as_i32("blocks", blocks)?,
+    );
+    let mut builder = runtime.stream().launch_builder(&function);
+    builder
+        .arg(&p.activation)
+        .arg(&p.packed)
+        .arg(&p.indices)
+        .arg(&p.output)
+        .arg(&p.status)
+        .arg(&p.status_bit)
+        .arg(&routes)
+        .arg(&groups)
+        .arg(&selections)
+        .arg(&k)
+        .arg(&n)
+        .arg(&blocks);
+    // SAFETY: callers pass dense, shape-checked tensors covering every route,
+    // expert bank, and output row, and the scalar ABI matches
+    // `bqmm_fast_routed_*`.
+    unsafe {
+        builder.launch(LaunchConfig {
+            grid_dim: (grid_x, grid_y, 1),
+            block_dim: (ROUTED_WARPS_PER_CTA * 32, 1, 1),
+            shared_mem_bytes: 0,
+        })
+    }
+    .map_err(|err| driver_err(&format!("launch {entry}"), err))?;
+    Ok(())
 }
 
 fn dequant_generic_module(onnx: bool) -> (&'static str, &'static str) {
@@ -1045,15 +1219,27 @@ impl BlockQuantizedMatMulKernel {
     ) -> Result<()> {
         let blocks_usize = blocks as usize;
         let row_bytes = blocks_usize.saturating_mul(self.format.block_bytes());
-        let (entry, tile_m, warps_per_col, cols_per_warp) = if m == 1 {
-            match self.arch.decode_warps_per_col(self.n, blocks_usize) {
-                4 => ("bqmm_fast_m1_w4", 1u32, 4u32, 1u32),
-                2 => ("bqmm_fast_m1_w2", 1u32, 2u32, 1u32),
-                _ => match self.arch.decode_cols_per_warp(self.n, row_bytes) {
-                    4 => ("bqmm_fast_m1_c4", 1u32, 1u32, 4u32),
-                    2 => ("bqmm_fast_m1_c2", 1u32, 1u32, 2u32),
-                    _ => ("bqmm_fast_m1_w1", 1u32, 1u32, 1u32),
-                },
+        #[cfg(test)]
+        let forced = M1_VARIANT_OVERRIDE
+            .with(std::cell::Cell::get)
+            .filter(|_| m == 1);
+        #[cfg(not(test))]
+        let forced: Option<(&'static str, u32, u32, u32)> = None;
+        let (entry, tile_m, warps_per_col, cols_per_warp) = if let Some(forced) = forced {
+            forced
+        } else if m == 1 {
+            use crate::arch::DecodeM1Tiling;
+            match self.arch.decode_m1_tiling(
+                fast_fmt.decode_family(),
+                self.n,
+                blocks_usize,
+                row_bytes,
+            ) {
+                DecodeM1Tiling::WarpsPerColumn(4) => ("bqmm_fast_m1_w4", 1u32, 4u32, 1u32),
+                DecodeM1Tiling::WarpsPerColumn(_) => ("bqmm_fast_m1_w2", 1u32, 2u32, 1u32),
+                DecodeM1Tiling::ColumnsPerWarp(4) => ("bqmm_fast_m1_c4", 1u32, 1u32, 4u32),
+                DecodeM1Tiling::ColumnsPerWarp(2) => ("bqmm_fast_m1_c2", 1u32, 1u32, 2u32),
+                DecodeM1Tiling::ColumnsPerWarp(_) => ("bqmm_fast_m1_w1", 1u32, 1u32, 1u32),
             }
         } else if m <= 4 {
             ("bqmm_fast_m4_w1", 4u32, 1u32, 1u32)
@@ -1837,22 +2023,71 @@ mod tests {
 
         let device = nxrt_ep_api::DeviceId::cuda(0);
         use nxrt_ir::dequantize_packed::Format;
-        let formats: &[(&str, BlockFormat)] = &[
-            ("q4_k", BlockFormat::Onnx(Format::Q4K)),
-            ("q6_k", BlockFormat::Onnx(Format::Q6K)),
-            ("q8_0", BlockFormat::Onnx(Format::Q8_0)),
-            ("iq4_xs", BlockFormat::Onnx(Format::Iq4Xs)),
-            ("q5_k", BlockFormat::Onnx(Format::Q5K)),
-            ("q4_0", BlockFormat::Onnx(Format::Q4_0)),
-            ("mxfp4", BlockFormat::Mxfp4),
-        ];
-        // Qwen3-1.7B projection shapes: (K, N, calls_per_token, label)
-        let shapes: &[(usize, usize, usize, &str)] = &[
-            (2048, 1024, 56, "k/v"),
-            (2048, 2048, 56, "q/o"),
-            (2048, 6144, 56, "gate/up"),
-            (6144, 2048, 28, "down"),
-            (2048, 151936, 1, "lm_head"),
+        let (q4k, q5k, q6k, q8_0, q5_0) = (
+            BlockFormat::Onnx(Format::Q4K),
+            BlockFormat::Onnx(Format::Q5K),
+            BlockFormat::Onnx(Format::Q6K),
+            BlockFormat::Onnx(Format::Q8_0),
+            BlockFormat::Onnx(Format::Q5_0),
+        );
+        // Real per-token projection mixes of Q4_K_M GGUF checkpoints:
+        // (format, K, N, calls_per_token). Decode reads every weight cold from
+        // DRAM, so each item rotates over enough distinct copies of its bank
+        // to exceed twice the L2 capacity.
+        type ProjectionMix = Vec<(BlockFormat, usize, usize, usize)>;
+        let shape_sets: Vec<(&str, ProjectionMix)> = vec![
+            (
+                "Qwen3-1.7B",
+                vec![
+                    (q4k, 2048, 6144, 56),
+                    (q4k, 2048, 2048, 56),
+                    (q4k, 2048, 1024, 42),
+                    (q6k, 2048, 1024, 14),
+                    (q4k, 6144, 2048, 14),
+                    (q6k, 6144, 2048, 14),
+                    (q6k, 2048, 151_936, 1),
+                ],
+            ),
+            (
+                "Llama-3.2-3B",
+                vec![
+                    (q4k, 3072, 8192, 56),
+                    (q4k, 3072, 3072, 56),
+                    (q4k, 3072, 1024, 42),
+                    (q6k, 3072, 1024, 14),
+                    (q4k, 8192, 3072, 14),
+                    (q6k, 8192, 3072, 14),
+                    (q6k, 3072, 128_256, 1),
+                ],
+            ),
+            (
+                "gemma-3-1b",
+                vec![
+                    (q5_0, 1152, 6912, 52),
+                    (q5_0, 1152, 256, 39),
+                    (q5_0, 1152, 1024, 26),
+                    (q4k, 1024, 1152, 26),
+                    (q8_0, 1152, 256, 13),
+                    (q4k, 6912, 1152, 13),
+                    (q6k, 6912, 1152, 13),
+                    (q8_0, 1152, 262_144, 1),
+                ],
+            ),
+            (
+                "Qwen3.5-2B",
+                vec![
+                    (q4k, 2048, 6144, 48),
+                    (q4k, 2048, 2048, 24),
+                    (q5k, 2048, 6144, 18),
+                    (q5k, 2048, 2048, 18),
+                    (q4k, 6144, 2048, 12),
+                    (q6k, 6144, 2048, 12),
+                    (q4k, 2048, 512, 8),
+                    (q4k, 2048, 4096, 6),
+                    (q6k, 2048, 512, 4),
+                    (q6k, 2048, 248_320, 1),
+                ],
+            ),
         ];
 
         struct BenchItem {
@@ -1862,13 +2097,13 @@ mod tests {
             blocks: usize,
             block_bytes: usize,
             act_dev: CUdeviceptr,
-            packed_dev: CUdeviceptr,
+            packed_devs: Vec<CUdeviceptr>,
             out_dev: CUdeviceptr,
             weight_bytes: f64,
         }
 
         impl BenchItem {
-            fn launch(&self, device: nxrt_ep_api::DeviceId) {
+            fn launch(&self, device: nxrt_ep_api::DeviceId, copy: usize) {
                 let a_shape = [1usize, self.k];
                 let a_strides = [self.k as i64, 1];
                 let b_shape = [self.n, self.blocks, self.block_bytes];
@@ -1888,7 +2123,10 @@ mod tests {
                         device,
                     ),
                     TensorView::new(
-                        DevicePtr(self.packed_dev as usize as *const c_void),
+                        DevicePtr(
+                            self.packed_devs[copy % self.packed_devs.len()] as usize
+                                as *const c_void,
+                        ),
                         DataType::Uint8,
                         &b_shape,
                         &b_strides,
@@ -1906,16 +2144,19 @@ mod tests {
             }
 
             fn measure_captured_us(&self, device: nxrt_ep_api::DeviceId, reps: usize) -> f64 {
-                const BATCH: usize = 32;
+                // An integral number of rotations of at least 32 launches, so a
+                // replay never re-reads a copy the previous replay just touched.
+                let copies = self.packed_devs.len();
+                let batch = copies * 32usize.div_ceil(copies);
                 let runtime = &self.kernel.runtime;
                 // Warm NVRTC compilation before graph capture.
-                self.launch(device);
+                self.launch(device, 0);
                 runtime.synchronize().unwrap();
 
                 runtime.reset_graph().unwrap();
                 runtime.begin_graph_capture(&[&self.kernel]).unwrap();
-                for _ in 0..BATCH {
-                    self.launch(device);
+                for copy in 0..batch {
+                    self.launch(device, copy);
                 }
                 runtime.end_graph_capture().unwrap();
 
@@ -1930,7 +2171,7 @@ mod tests {
                         event::record(end, runtime.stream_ptr()).unwrap();
                         event::synchronize(end).unwrap();
                         samples
-                            .push(event::elapsed(start, end).unwrap() as f64 * 1e3 / BATCH as f64);
+                            .push(event::elapsed(start, end).unwrap() as f64 * 1e3 / batch as f64);
                         event::destroy(start).ok();
                         event::destroy(end).ok();
                     }
@@ -1941,14 +2182,19 @@ mod tests {
             }
         }
 
+        let l2_bytes = runtime.capabilities().l2_cache_size() as usize;
         let make_item = |fmt: BlockFormat, k: usize, n: usize| -> BenchItem {
             let blocks = k.div_ceil(fmt.qk());
             let block_bytes = fmt.block_bytes();
             let packed_bytes = n * blocks * block_bytes;
+            // Enough distinct copies that one rotation exceeds twice the L2.
+            let copies = (2 * l2_bytes).div_ceil(packed_bytes).max(1);
             let act_bytes = k * 4;
             let out_bytes = n * 4;
             let act_dev = runtime.alloc_raw(act_bytes).unwrap();
-            let packed_dev = runtime.alloc_raw(packed_bytes).unwrap();
+            let packed_devs: Vec<_> = (0..copies)
+                .map(|_| runtime.alloc_raw(packed_bytes).unwrap())
+                .collect();
             let out_dev = runtime.alloc_raw(out_bytes).unwrap();
             // SAFETY: pointers are valid allocations from `alloc_raw` above.
             unsafe {
@@ -1959,13 +2205,15 @@ mod tests {
                     runtime.stream_ptr(),
                 )
                 .unwrap();
-                cudarc::driver::result::memset_d8_async(
-                    packed_dev,
-                    0,
-                    packed_bytes,
-                    runtime.stream_ptr(),
-                )
-                .unwrap();
+                for &packed_dev in &packed_devs {
+                    cudarc::driver::result::memset_d8_async(
+                        packed_dev,
+                        0,
+                        packed_bytes,
+                        runtime.stream_ptr(),
+                    )
+                    .unwrap();
+                }
                 cudarc::driver::result::memset_d8_async(
                     out_dev,
                     0,
@@ -1990,7 +2238,7 @@ mod tests {
                 blocks,
                 block_bytes,
                 act_dev,
-                packed_dev,
+                packed_devs,
                 out_dev,
                 weight_bytes: packed_bytes as f64,
             }
@@ -2000,7 +2248,9 @@ mod tests {
             // SAFETY: each pointer came from `alloc_raw` above and is freed once.
             unsafe {
                 runtime.free_raw(item.act_dev).ok();
-                runtime.free_raw(item.packed_dev).ok();
+                for packed_dev in item.packed_devs {
+                    runtime.free_raw(packed_dev).ok();
+                }
                 runtime.free_raw(item.out_dev).ok();
             }
         };
@@ -2017,34 +2267,86 @@ mod tests {
             runtime.capabilities().multiprocessor_count(),
             runtime.capabilities().l2_cache_size() / 1024,
         );
+        // `table` is the production policy; `generic` reproduces the tier-agnostic
+        // occupancy/L2 policy; the rest force one M == 1 entry.
+        let entry_for = |tiling: crate::arch::DecodeM1Tiling| -> super::M1Entry {
+            use crate::arch::DecodeM1Tiling;
+            match tiling {
+                DecodeM1Tiling::WarpsPerColumn(4) => ("bqmm_fast_m1_w4", 1, 4, 1),
+                DecodeM1Tiling::WarpsPerColumn(_) => ("bqmm_fast_m1_w2", 1, 2, 1),
+                DecodeM1Tiling::ColumnsPerWarp(4) => ("bqmm_fast_m1_c4", 1, 1, 4),
+                DecodeM1Tiling::ColumnsPerWarp(2) => ("bqmm_fast_m1_c2", 1, 1, 2),
+                DecodeM1Tiling::ColumnsPerWarp(_) => ("bqmm_fast_m1_w1", 1, 1, 1),
+            }
+        };
+        let arch = crate::arch::BlockMatmulArchConfig::for_capabilities(runtime.capabilities());
+        let generic_for = |n: usize, blocks: usize, row_bytes: usize| {
+            entry_for(match arch.decode_warps_per_col(n, blocks) {
+                1 => crate::arch::DecodeM1Tiling::ColumnsPerWarp(
+                    arch.decode_cols_per_warp(n, row_bytes),
+                ),
+                warps => crate::arch::DecodeM1Tiling::WarpsPerColumn(warps),
+            })
+        };
+        let forced: &[(&str, super::M1Entry)] = &[
+            ("w1", ("bqmm_fast_m1_w1", 1, 1, 1)),
+            ("c2", ("bqmm_fast_m1_c2", 1, 1, 2)),
+            ("c4", ("bqmm_fast_m1_c4", 1, 1, 4)),
+            ("w2", ("bqmm_fast_m1_w2", 1, 2, 1)),
+            ("w4", ("bqmm_fast_m1_w4", 1, 4, 1)),
+        ];
         eprintln!(
-            "{:<8} {:<10} {:>6} {:>7} {:>9} {:>9} {:>9}",
-            "format", "shape", "K", "N", "MiB", "med_us", "GB/s"
+            "{:<6} {:>6} {:>7} {:>4} {:>8}  GB/s:   table generic{}",
+            "format",
+            "K",
+            "N",
+            "x",
+            "MiB",
+            forced
+                .iter()
+                .map(|(name, _)| format!("{name:>7}"))
+                .collect::<String>()
         );
 
-        for &(fmt_name, fmt) in formats {
-            let mut total_token_us = 0.0f64;
-            for &(k, n, calls, label) in shapes {
+        for (model, shapes) in &shape_sets {
+            let (mut table_us, mut generic_us, mut best_us) = (0.0f64, 0.0f64, 0.0f64);
+            for &(fmt, k, n, calls) in shapes {
                 let item = make_item(fmt, k, n);
-                let med_us = item.measure_captured_us(device, 15);
-                let gbps = item.weight_bytes / (med_us * 1e3);
+                let row_bytes = item.blocks * item.block_bytes;
+                let measure = |variant: Option<super::M1Entry>| {
+                    M1_VARIANT_OVERRIDE.with(|cell| cell.set(variant));
+                    let med_us = item.measure_captured_us(device, 15);
+                    M1_VARIANT_OVERRIDE.with(|cell| cell.set(None));
+                    med_us
+                };
+                let table = measure(None);
+                let generic = measure(Some(generic_for(n, item.blocks, row_bytes)));
+                let mut shape_best = table.min(generic);
+                let gbps = |us: f64| item.weight_bytes / (us * 1e3);
+                let mut row = format!("{:>7.1}{:>8.1}", gbps(table), gbps(generic));
+                for &(_, entry) in forced {
+                    let us = measure(Some(entry));
+                    shape_best = shape_best.min(us);
+                    row.push_str(&format!("{:>7.1}", gbps(us)));
+                }
+                table_us += table * calls as f64;
+                generic_us += generic * calls as f64;
+                best_us += shape_best * calls as f64;
                 eprintln!(
-                    "{:<8} {:<10} {:>6} {:>7} {:>9.2} {:>9.2} {:>9.1}",
-                    fmt_name,
-                    label,
+                    "{:<6} {:>6} {:>7} {:>4} {:>8.2}  {row}",
+                    block_format_label(fmt),
                     k,
                     n,
+                    calls,
                     item.weight_bytes / (1024.0 * 1024.0),
-                    med_us,
-                    gbps,
                 );
-                total_token_us += med_us * calls as f64;
                 free_item(item);
             }
             eprintln!(
-                "  -> {fmt_name} implied Qwen3-1.7B GEMV-only time: {:.2} ms/tok ({:.1} tok/s ceiling)",
-                total_token_us / 1e3,
-                1e6 / total_token_us,
+                "  -> {model} GEMV-only ms/tok: table {:.2}, generic {:.2}, best-per-shape {:.2}",
+                table_us / 1e3,
+                generic_us / 1e3,
+                best_us / 1e3,
             );
         }
 
@@ -2054,6 +2356,13 @@ mod tests {
             "Clock drift check (q4_k gate/up): start={first_q4k_us:.2} us, end={end_q4k_us:.2} us ({drift_pct:+.1}%)\n"
         );
         free_item(ramp);
+
+        fn block_format_label(format: BlockFormat) -> &'static str {
+            match format {
+                BlockFormat::Onnx(format) => format.name().trim_start_matches("gguf:"),
+                _ => "other",
+            }
+        }
     }
 }
 

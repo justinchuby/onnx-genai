@@ -52,7 +52,9 @@ pub use error::{QnnError, Result};
 pub use kernel::QnnCompiledGraphKernel;
 pub use loader::{QnnLibrary, QnnSystemLibrary};
 pub use partition::{QnnPartition, compile_partition, partition_graph};
-pub use provider::{QNN_FUSED_DOMAIN, QNN_FUSED_OP, QnnExecutionProvider, is_qnn_fused_node};
+pub use provider::{
+    QNN_FUSED_DOMAIN, QNN_FUSED_OP, QnnExecutionProvider, compiled_qnn_backend, is_qnn_fused_node,
+};
 pub use rpcmem::{HtpSharedBufferSlice, RegisteredQnnMem, RpcMemBuffer, RpcMemLoader};
 pub use runtime::{ContextBinaryMetadata, QnnRuntime};
 pub use shared_context::{

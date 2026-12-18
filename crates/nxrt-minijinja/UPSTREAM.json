@@ -86,7 +86,7 @@
   },
   "maintained_package": {
     "name": "nxrt-minijinja",
-    "version": "0.1.0-dev.6",
+    "version": "0.1.0-dev.8",
     "rust_lib": "minijinja",
     "features_preserved": true,
     "edition_preserved": "2021",

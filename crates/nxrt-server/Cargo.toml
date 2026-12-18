@@ -60,14 +60,14 @@ nxrt-model-io = { workspace = true }
 nxrt-loader = { workspace = true }
 cap-std = "4.0.3"
 nxrt-memory-api = { workspace = true }
-nxrt-engine = { path = "../nxrt-engine", version = "=0.1.0-dev.6", default-features = false }
+nxrt-engine = { path = "../nxrt-engine", version = "=0.1.0-dev.8", default-features = false }
 nxrt-metadata = { workspace = true }
 nxrt-scheduler = { workspace = true }
 onnx-model-package = { workspace = true }
 # default-features = false so callers overriding the default CUDA 13.0 selector
 # with `--no-default-features` do not accidentally unify in a second cudarc CUDA
 # binding version from this inter-crate dependency.
-nxrt-ort = { path = "../nxrt-ort", version = "=0.1.0-dev.6", default-features = false }
+nxrt-ort = { path = "../nxrt-ort", version = "=0.1.0-dev.8", default-features = false }
 nxrt-cuda-memory = { workspace = true, optional = true, default-features = false }
 nxrt-preprocess = { workspace = true }
 tokio = { workspace = true }
@@ -106,11 +106,11 @@ windows-sys = { version = "0.61", features = [
 ] }
 
 [dev-dependencies]
-fancy-regex = { package = "nxrt-fancy-regex", path = "../nxrt-fancy-regex", version = "=0.1.0-dev.6" }
+fancy-regex = { package = "nxrt-fancy-regex", path = "../nxrt-fancy-regex", version = "=0.1.0-dev.8" }
 half = { workspace = true }
 upstream-tokenizers = { package = "tokenizers", version = "=0.23.2", default-features = false, features = ["fancy-regex"] }
 prost = { workspace = true }
-nxrt-engine = { path = "../nxrt-engine", version = "=0.1.0-dev.6", default-features = false, features = ["test-output-staging", "workflow-test-support"] }
+nxrt-engine = { path = "../nxrt-engine", version = "=0.1.0-dev.8", default-features = false, features = ["test-output-staging", "workflow-test-support"] }
 nxrt-memory-governor = { workspace = true }
 nxrt-virtual-memory = { workspace = true }
 tower = { workspace = true }

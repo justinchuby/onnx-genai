@@ -1336,6 +1336,14 @@ fn create_graph_with_backend_config(
             if htp.precision == HtpPrecision::Float16 {
                 customs.push(htp_graph_precision(QNN_PRECISION_FLOAT16));
             }
+            if htp.enable_high_precision_sigmoid {
+                customs.push(QnnHtpGraph_CustomConfig_t {
+                    option: crate::ffi::QNN_HTP_GRAPH_CONFIG_OPTION_HIGH_PRECISION_SIGMOID,
+                    __bindgen_anon_1: crate::ffi::QnnHtpGraph_CustomConfig_t__bindgen_ty_1 {
+                        highPrecisionSigmoid: true,
+                    },
+                });
+            }
             if let Some(vtcm) = htp.vtcm_size_mb {
                 customs.push(htp_graph_vtcm_size_mb(vtcm));
             }

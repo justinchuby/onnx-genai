@@ -379,6 +379,7 @@ impl Executor {
     ) -> Result<()> {
         let elided = elided.filter(|set| !set.is_empty());
         if profile_ops_enabled() {
+            let sync = profile_ops_sync();
             let run_start = Instant::now();
             let mut timings: HashMap<String, (Duration, usize)> = HashMap::new();
             for pi in 0..self.plan.len() {
@@ -386,10 +387,18 @@ impl Executor {
                     continue;
                 }
                 self.prefetch_lazy_weights_after(pi)?;
+                if sync {
+                    // Drain look-ahead transfers queued for later nodes before
+                    // timing, so they are not charged to this node.
+                    self.ep.sync()?;
+                }
                 let op_type = self.graph.node(self.plan[pi].node_id).op_type.clone();
                 let start = Instant::now();
-                let result =
+                let mut result =
                     self.exec_plan_node(pi, resolved, outer_scope, external, OpCaptureTrace::Eager);
+                if sync && result.is_ok() {
+                    result = self.ep.sync().map_err(Into::into);
+                }
                 let elapsed = start.elapsed();
                 let entry = timings.entry(op_type).or_insert((Duration::ZERO, 0));
                 entry.0 += elapsed;
@@ -1258,10 +1267,11 @@ impl Executor {
         }
 
         // --- Compute path ----------------------------------------------------
-        // Size (allocate or reuse) each output's contiguous buffer, JIT-sizing
-        // data-dependent ones.
+        // A replayed view can already pin the output's backing before this node
+        // runs. Moving a dead input into the output would replace that backing.
         let inplace_input = if self.compute_in_place_enabled
             && outputs.len() == 1
+            && !ctx.pinned.contains(&outputs[0])
             && !has_lazy_inputs
             && (external.outputs.is_empty() || !external.outputs.contains_key(&outputs[0]))
         {

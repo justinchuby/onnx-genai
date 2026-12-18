@@ -97,11 +97,16 @@ pub enum HtpPerformanceMode {
 /// HTP graph precision mode (`QNN_HTP_GRAPH_CONFIG_OPTION_PRECISION`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum HtpPrecision {
-    /// Use native tensor dtypes (required for quantized INT4/INT8/UINT16 graphs).
+    /// Leave precision selection to QAIRT. Some HTP releases compute with
+    /// float16 arithmetic even when graph inputs and outputs are float32.
     #[default]
     Default,
     /// Relax float32 compute/tensors to float16 on HTP (`QNN_PRECISION_FLOAT16`).
     Float16,
+    /// Keep float32 tensor operands off HTP, even if the driver accepts them.
+    /// Use CPU fallback for these regions; this is a placement policy, not a
+    /// request for the driver to execute float32 arithmetic.
+    PreserveFloat32,
 }
 
 /// Hexagon NPU (`QnnHtp`) specific tuning options.
@@ -111,7 +116,7 @@ pub struct HtpConfig {
     pub performance_mode: HtpPerformanceMode,
     /// HTP graph finalization optimization level (`1.0`..=`3.0`, defaults to `3` = `opt_mode=3`).
     pub optimization_level: u8,
-    /// Graph float precision hint (`Default` or `Float16`).
+    /// Graph precision hint or float32 placement policy.
     pub precision: HtpPrecision,
     /// Optional VTCM budget in MiB (`None` uses device default; `Some(0)` requests max available).
     pub vtcm_size_mb: Option<u32>,
@@ -133,6 +138,9 @@ pub struct HtpConfig {
     pub weights_packing: bool,
     /// Enable HTP advanced activation fusion (`QNN_HTP_GRAPH_CONFIG_OPTION_ADVANCED_ACTIVATION_FUSION`).
     pub advanced_activation_fusion: bool,
+    /// Request the more accurate HTP sigmoid implementation, including in
+    /// decomposed Swish and other sigmoid-based gates. Off by default.
+    pub enable_high_precision_sigmoid: bool,
     /// Enable HTP System-Level Cache (SLC) allocator (`QNN_HTP_GRAPH_OPTIMIZATION_TYPE_ENABLE_SLC_ALLOCATOR`).
     pub enable_slc_allocator: bool,
     /// Retain VTCM allocations across graph executions (`QNN_HTP_GRAPH_OPTIMIZATION_TYPE_ENABLE_VTCM_RETENTION`).
@@ -168,6 +176,7 @@ impl Default for HtpConfig {
             enable_dlbc_weights: false,
             weights_packing: false,
             advanced_activation_fusion: false,
+            enable_high_precision_sigmoid: false,
             enable_slc_allocator: false,
             enable_vtcm_retention: false,
             enable_cached_weights: false,

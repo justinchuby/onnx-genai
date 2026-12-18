@@ -75,6 +75,7 @@ mod grid_sample_ort;
 pub mod group_normalization;
 pub mod group_query_attention;
 mod grouped_matmul;
+pub use grouped_matmul::PACKED_GROUPED_CAPTURE_ERROR_ROUTE;
 pub mod hardmax;
 pub mod index_share;
 pub mod index_transform;

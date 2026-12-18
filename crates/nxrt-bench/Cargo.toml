@@ -89,17 +89,17 @@ cudarc = { version = "0.19", default-features = false, features = [
     "driver",
     "dynamic-loading",
 ], optional = true }
-nxrt-engine = { path = "../nxrt-engine", version = "=0.1.0-dev.6", default-features = false }
+nxrt-engine = { path = "../nxrt-engine", version = "=0.1.0-dev.8", default-features = false }
 nxrt-kv = { workspace = true }
 nxrt-metadata = { workspace = true }
-nxrt-ort = { path = "../nxrt-ort", version = "=0.1.0-dev.6", default-features = false, optional = true }
+nxrt-ort = { path = "../nxrt-ort", version = "=0.1.0-dev.8", default-features = false, optional = true }
 nxrt-runtime-config = { workspace = true }
 nxrt-ep-cpu = { workspace = true, optional = true }
 nxrt-ep-api = { workspace = true, optional = true }
 nxrt-ir = { workspace = true, optional = true }
 nxrt-loader = { workspace = true }
 prost = { workspace = true }
-nxrt-session = { path = "../nxrt-session", version = "=0.1.0-dev.6", optional = true, default-features = false }
+nxrt-session = { path = "../nxrt-session", version = "=0.1.0-dev.8", optional = true, default-features = false }
 nxrt-tracer = { workspace = true, optional = true }
 serde_json = { workspace = true }
 tokenizers = { workspace = true }

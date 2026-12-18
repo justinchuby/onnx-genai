@@ -2043,7 +2043,7 @@ impl Executor {
         // and constant Snake/activation parameters) once on CPU before EP
         // partitioning so they never allocate transient accelerator buffers or
         // recompute constant weights on every call.
-        if ep.device_type() != DeviceType::Cpu {
+        if ep.device_type() != DeviceType::Cpu && ep.allows_weight_subgraph_precomputation() {
             fold_constant_weight_subgraphs(
                 &mut graph,
                 &weights,

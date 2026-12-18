@@ -1618,6 +1618,13 @@ pub trait ExecutionProvider: Send + Sync {
     fn device_type(&self) -> DeviceType;
     fn device_id(&self) -> DeviceId;
 
+    /// Permit the extra constant-weight evaluation pass used before accelerator
+    /// placement. A provider can veto it to preserve the original weight program
+    /// and its fallback kernel selection. Ordinary graph optimization still runs.
+    fn allows_weight_subgraph_precomputation(&self) -> bool {
+        true
+    }
+
     /// Return this only when ordinary Host allocations retain the reported
     /// authority and process-manager owners through their physical release.
     fn host_payload_funding(&self) -> Option<HostPayloadFunding> {
