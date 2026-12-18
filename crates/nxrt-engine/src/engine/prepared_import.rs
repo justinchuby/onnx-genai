@@ -431,6 +431,13 @@ impl PreparedModel {
         }
         Ok(())
     }
+    /// Identity of the prepared program, tokenizer, metadata and original
+    /// sources. Reuse the digest computed during import for placement checks.
+    #[cfg(feature = "native-backend")]
+    pub fn import_identity(&self) -> Option<[u8; 32]> {
+        self.import().map(|source| source.identity)
+    }
+
     pub fn is_imported(&self) -> bool {
         #[cfg(feature = "native-backend")]
         {

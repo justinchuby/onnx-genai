@@ -372,8 +372,8 @@ staged 176332800 logical activation bytes per worker across five requests.
 
 In a separate `generate` run, `--ane both --ane-weight-bytes 104857600`
 admitted and compiled four regions (104595456 bytes). A one-byte cap
-rejected placement at load. The global multi-model scheduler above is still
-a benchmark path. The HTTP policy applies to one model and its workers.
+rejected placement at load. For a multi-model catalog, use the validated
+placement export below to configure each model independently.
 
 ### Single-sequence bandwidth estimate
 
@@ -448,6 +448,119 @@ for Drift, with the 0.5B model on ANE and CPU. Staggered execution took
 196 ms in validation. Concurrent and staggered calibration medians for
 this mixed pair differed by about 1 ms. Recalibrate for the deployment
 load before choosing a schedule.
+
+### Serve the measured multi-model placement
+
+Build the CLI and the probe with `--features ane` on Apple silicon. Use the
+same trusted plugin for search, optional packed projections and serving.
+Use the two-model `serving.json` example above. Set a unique HTTP model ID
+on **every** entry to request deployment output. This restricts scoring to
+simultaneous arrivals. HTTP requests run independently, so the server
+cannot enforce the probe's serial or staggered start order.
+
+```sh
+cargo build --release --locked -p nxrt-engine --no-default-features \
+  --features ane --example native_checkpoint_probe
+python3 - <<'PY'
+import json
+with open("serving.json") as source:
+    plan = json.load(source)
+for model, name in zip(plan["models"], ["small", "large"], strict=True):
+    model["id"] = name
+plan["drift_search"] = dict(
+    library="target/release/libnxrt_ep_drift_plugin.dylib",
+    eligible=[0, 1], max_sessions=1, max_candidates=3)
+with open("search.json", "w") as dest:
+    json.dump(plan, dest)
+with open("catalog.json", "w") as dest:
+    json.dump(dict(models=[dict(id=m["id"], path=m["path"])
+                           for m in plan["models"]]), dest)
+PY
+export RAYON_NUM_THREADS=8 ONNX_GENAI_PREFILL_LADDER=0
+# Use the same NXRT_ML_DRIFT_BACKEND_LIBRARY as for the single-model test.
+target/release/examples/native_checkpoint_probe --serve-plan search.json \
+  > measurements.jsonl && tail -1 measurements.jsonl > placement.json
+```
+
+After a successful run the final line is the validated plan. The server
+reads its trusted library path only from the command line. Start it with
+
+```sh
+RUST_LOG=nxrt_engine=info,nxrt_server=info target/release/nxrt serve \
+  --models-config catalog.json --apple-plan placement.json \
+  --drift-metal "$PWD/target/release/libnxrt_ep_drift_plugin.dylib" \
+  --addr 127.0.0.1:8080 --cpu-cores 8 --parallel 1 --host-ram-limit 16GiB
+```
+
+Requests select `small` or `large` in the usual `model` field. The plan
+sets context and attention per model. Do not pass global attention or
+ANE overrides. Use a local catalog without package variants or managed
+downloads. Set `eager` to false for lazy loading. Each load checks the
+canonical path and the import digest covering the graph, original sources,
+tokenizer and metadata. Restore the calibrated inputs or regenerate the
+plan after changing them. The plan does not authenticate a plugin binary.
+
+The search assigns whole Drift, mixed Host execution or split prefill
+when `include_split` is enabled. On mixed routes, each worker reuses the
+selected optimized node IDs and checks FP16 sizes before admission.
+Unselected offers remain on the fallback even when another model is idle.
+The shared ANE weight budget counts immutable FP16 regions. It excludes
+KV, executable storage and scratch. Size the server Host allowance for
+the concurrent set. Placements are fixed for the lifetime of the server.
+Restart with a new plan when traffic or hardware changes.
+
+For a second run set `max_sessions=2` and `max_candidates=4`, regenerate
+the placement and restart. This client sends one SSE request per model.
+The first prediction is produced by prefill, so 13 completions correspond
+to the example's 12 decode steps.
+
+```python
+import concurrent.futures, json, statistics, time, urllib.request
+
+with open("search.json") as source:
+    models = json.load(source)["models"]
+
+def complete(model):
+    data = dict(model=model["id"], prompt=model["prompt"], temperature=0,
+                stream=True, return_progress=True, max_tokens=model["decode_steps"]+1)
+    request = urllib.request.Request("http://127.0.0.1:8080/v1/completions",
+        data=json.dumps(data).encode(), headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(request, timeout=90) as response:
+        chunks = [json.loads(line[6:]) for line in response
+                  if line.startswith(b"data: ") and line.strip() != b"data: [DONE]"]
+    timings = next(c["timings"] for c in reversed(chunks) if c.get("timings"))
+    assert timings["predicted_n"] == data["max_tokens"]
+    return "".join(v["text"] for c in chunks for v in c.get("choices", []) if "text" in v)
+
+samples = []
+with concurrent.futures.ThreadPoolExecutor(len(models)) as clients:
+    for i in range(12):
+        start = time.monotonic()
+        answers = list(clients.map(complete, models))
+        samples.append(time.monotonic() - start)
+        print(json.dumps(answers))
+tokens = sum(m["decode_steps"] + 1 for m in models)
+print("pair ms", 1000 * statistics.median(samples[6:]),
+      "aggregate tok/s", statistics.median(tokens / t for t in samples[6:]))
+```
+
+M5 Ultra, Qwen2.5 Instruct Q4_0, 84 prompt tokens and 13 completions
+per model, one worker each, medians over the final six of twelve pairs.
+The 1.5B decoder used whole Drift in all four runs.
+
+| Policy | 0.5B placement | Pair ms | Aggregate E2E tok/s |
+|---|---|---:|---:|
+| Global fixed Drift control | Drift | 124.28 | 209.21 |
+| Search with two slots | Drift | 124.29 | 209.19 |
+| Search with one slot | ANE + CPU | 196.47 | 132.34 |
+| Forced phase diagnostic, two slots | ANE + CPU prefill, Drift decode | 142.13 | 182.93 |
+
+Both search results and the forced split matched all control texts on
+these prompts. The forced split handed off shared state in 12–16 µs.
+Separate checks reversed catalog order, lazily loaded the mixed model,
+and restricted the mixed route to 12 of its 24 regions. The latter
+compiled 12 programs and admitted 313786368 bytes. These diagnostics
+exercise the deployed routes independently of the search winner.
 
 ### Split prefill and decode in the placement search
 

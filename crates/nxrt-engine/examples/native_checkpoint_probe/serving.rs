@@ -44,6 +44,20 @@ struct Placement {
 }
 
 impl Config {
+    fn schedules(&self) -> &[Schedule] {
+        // The HTTP router releases requests independently. Never optimize
+        // deployment against a serial or staggered gate it cannot enforce.
+        #[cfg(feature = "ane")]
+        if self.models.iter().any(|m| m.id.is_some()) {
+            return &[Schedule::Concurrent];
+        }
+        if self.models.len() == 1 {
+            &[Schedule::Serial]
+        } else {
+            &[Schedule::Serial, Schedule::Concurrent, Schedule::Staggered]
+        }
+    }
+
     fn placements(&self) -> anyhow::Result<Vec<Placement>> {
         let mut plans = vec![Placement::default()];
         let Some(search) = &self.drift_search else {
@@ -87,6 +101,8 @@ impl Config {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Model {
+    #[cfg(feature = "ane")]
+    id: Option<String>,
     path: PathBuf,
     host_bytes: NonZeroU64,
     context: NonZeroUsize,
@@ -98,6 +114,8 @@ struct Model {
 }
 
 struct Ready {
+    #[cfg(feature = "ane")]
+    identity: Option<[u8; 32]>,
     offers: Vec<RegionEstimate>,
     admission: Arc<Admission>,
     counters: Arc<Counters>,
@@ -149,9 +167,9 @@ fn serve(
         config
     };
     let admission = Arc::new(Admission::default());
-    let mut engine = if let Some(library) = drift {
-        let mut config = config();
-        config.native_device = Some(NativeDecodeDevice::Plugin {
+    let mut target = config();
+    if let Some(library) = drift {
+        target.native_device = Some(NativeDecodeDevice::Plugin {
             library: library.to_owned(),
             registration_name: None,
             session_options: Default::default(),
@@ -160,7 +178,10 @@ fn serve(
             dimension_overrides: Vec::new(),
             plugin_host_resources: Some(nxrt_engine::NativePluginHostResources::MappedWeights),
         });
-        Some(Engine::from_dir(&model.path, config)?)
+    }
+    let source = Engine::prepare_model_source(&model.path, &target, None, Default::default())?;
+    let mut engine = if drift.is_some() {
+        Some(Engine::from_prepared(source.clone(), target)?)
     } else {
         None
     };
@@ -174,8 +195,11 @@ fn serve(
                 .context("missing Drift decoder")?;
             (native, prompt, Arc::default(), None)
         } else {
-            let prepared =
-                Engine::prepare_model_source(&model.path, &config(), None, Default::default())?;
+            let prepared = if split {
+                Engine::prepare_model_source(&model.path, &config(), None, Default::default())?
+            } else {
+                source.clone()
+            };
             let prompt = prepared
                 .tokenizer()?
                 .encode(&model.prompt)
@@ -226,6 +250,8 @@ fn serve(
     };
     if ready
         .send(Ok(Ready {
+            #[cfg(feature = "ane")]
+            identity: source.import_identity(),
             offers,
             admission,
             counters,
@@ -310,7 +336,8 @@ fn serve(
     Ok(())
 }
 
-fn assign(config: &Config, ready: &[Ready]) -> anyhow::Result<()> {
+type Assigned = Vec<Vec<(u32, NonZeroUsize)>>;
+fn assign(config: &Config, ready: &[Ready]) -> anyhow::Result<Assigned> {
     let mut offers = vec![];
     let mut regions = vec![];
     for (i, (entry, model)) in ready.iter().zip(&config.models).enumerate() {
@@ -335,9 +362,11 @@ fn assign(config: &Config, ready: &[Ready]) -> anyhow::Result<()> {
         let (i, r) = regions[idx];
         selected[i].push(r);
     }
+    let mut assigned = Vec::new();
     for (i, (entry, chosen)) in ready.iter().zip(selected).enumerate() {
         entry.admission.commit(chosen.iter().copied())?;
         let weight_bytes: usize = chosen.iter().map(|r| r.weight_bytes.get()).sum();
+        assigned.push(chosen.iter().map(|r| (r.node.0, r.weight_bytes)).collect());
         let nodes: Vec<_> = chosen.iter().map(|r| r.node.0).collect();
         println!(
             "{}",
@@ -348,7 +377,7 @@ fn assign(config: &Config, ready: &[Ready]) -> anyhow::Result<()> {
         "{}",
         json!({"budget":config.ane_weight_bytes,"assigned":plan.bytes,"estimated_savings_ms":plan.savings_ns as f64/1e6})
     );
-    Ok(())
+    Ok(assigned)
 }
 
 #[derive(Clone, Copy, Debug, serde::Serialize, PartialEq, Eq)]
@@ -423,12 +452,7 @@ fn measure(
     reference: &mut Vec<Vec<u32>>,
 ) -> anyhow::Result<(Schedule, f64)> {
     trial(workers, Schedule::Serial, "warmup", 0, reference)?;
-    let schedules = [Schedule::Serial, Schedule::Concurrent, Schedule::Staggered];
-    let schedules = if workers.len() == 1 {
-        &schedules[..1]
-    } else {
-        &schedules[..]
-    };
+    let schedules = config.schedules();
     let mut samples = vec![Vec::new(); schedules.len()];
     // Rotate the first candidate so one policy does not always follow warmup.
     for round in 0..config.runs.get() {
@@ -489,17 +513,29 @@ pub fn run(path: &Path) -> anyhow::Result<()> {
         !config.models.is_empty(),
         "--serve-plan requires at least one model"
     );
+    #[cfg(feature = "ane")]
+    if config.models.iter().any(|m| m.id.is_some()) {
+        let mut ids = std::collections::HashSet::new();
+        for (i, m) in config.models.iter().enumerate() {
+            ensure!(
+                m.id.as_ref()
+                    .is_some_and(|id| !id.trim().is_empty() && ids.insert(id)),
+                "model {i} needs a unique nonempty id to export an HTTP placement"
+            );
+        }
+    }
     let mut reference = vec![];
     let mut scores = Vec::new();
     for drift in config.placements()? {
         println!("{}", json!({"calibrating_drift":drift}));
-        let (schedule, ms) = with_workers(&config, &drift, |workers| {
-            let score = measure(&config, workers, &mut reference)?;
-            if config.drift_search.is_none() {
-                trial(workers, score.0, "validation", 0, &mut reference)?;
-            }
-            Ok(score)
-        })?;
+        let (schedule, ms) =
+            with_workers(&config, &drift, config.drift_search.is_none(), |workers| {
+                let score = measure(&config, workers, &mut reference)?;
+                if config.drift_search.is_none() {
+                    trial(workers, score.0, "validation", 0, &mut reference)?;
+                }
+                Ok(score)
+            })?;
         scores.push((drift, schedule, ms));
     }
     if config.drift_search.is_some() {
@@ -513,7 +549,7 @@ pub fn run(path: &Path) -> anyhow::Result<()> {
         );
         // Reopen only the chosen sessions. No candidate KV or program pool
         // may leak into the validation workload.
-        with_workers(&config, &drift, |workers| {
+        with_workers(&config, &drift, true, |workers| {
             trial(workers, schedule, "validation_warmup", 0, &mut reference)?;
             trial(workers, schedule, "validation", 0, &mut reference)?;
             Ok(())
@@ -525,6 +561,7 @@ pub fn run(path: &Path) -> anyhow::Result<()> {
 fn with_workers<T>(
     config: &Config,
     drift: &Placement,
+    _validated: bool,
     run: impl FnOnce(&[Worker]) -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
     std::thread::scope(|scope| {
@@ -565,9 +602,51 @@ fn with_workers<T>(
             .iter()
             .map(|w| w.ready.recv()?)
             .collect::<anyhow::Result<Vec<_>>>()?;
-        assign(config, &ready)?;
+        let _assigned = assign(config, &ready)?;
         let result = run(&workers)?;
         verify(config, &ready, drift)?;
+        #[cfg(feature = "ane")]
+        if _validated && config.models.iter().any(|m| m.id.is_some()) {
+            use nxrt_engine::apple::fleet::{Assignment, FleetPlan, Regions, Route};
+            let mut models = vec![];
+            for (i, slots) in _assigned.into_iter().enumerate() {
+                let m = &config.models[i];
+                let regions = Regions(slots);
+                let route = if drift.whole.contains(&i) {
+                    Route::Drift
+                } else if drift.decode_only.contains(&i) {
+                    Route::Split { regions }
+                } else {
+                    Route::Host {
+                        regions,
+                        decode: m.ane_decode,
+                        drift_projection: m.drift_projection.is_some(),
+                    }
+                };
+                models.push(Assignment {
+                    identity: ready[i]
+                        .identity
+                        .context("Apple plan export requires an imported checkpoint")?,
+                    id: m.id.clone().with_context(|| {
+                        format!("supply an id for model {i} to export the validated placement")
+                    })?,
+                    path: m
+                        .path
+                        .canonicalize()
+                        .with_context(|| format!("resolve {}", m.path.display()))?,
+                    context: m.context,
+                    prompt_rows: NonZeroUsize::new(ready[i].tokens)
+                        .context("empty validation prompt")?,
+                    route,
+                });
+            }
+            let plan = FleetPlan {
+                ane_weight_bytes: config.ane_weight_bytes,
+                models,
+            };
+            plan.validate()?;
+            println!("{}", serde_json::to_string(&plan)?);
+        }
         Ok(result)
     })
 }
@@ -578,6 +657,8 @@ mod tests {
 
     fn model(expected_requests: u64) -> Model {
         Model {
+            #[cfg(feature = "ane")]
+            id: None,
             path: PathBuf::new(),
             host_bytes: NonZeroU64::MIN,
             context: NonZeroUsize::MIN,
@@ -591,6 +672,8 @@ mod tests {
 
     fn ready() -> Ready {
         Ready {
+            #[cfg(feature = "ane")]
+            identity: None,
             offers: vec![RegionEstimate {
                 node: nxrt_ir::NodeId(42),
                 weight_bytes: NonZeroUsize::new(100).unwrap(),
@@ -602,6 +685,23 @@ mod tests {
             tokens: 8,
         }
     }
+    #[cfg(feature = "ane")]
+    #[test]
+    fn fleet_export_compares_only_independently_released_requests() {
+        let mut config = Config {
+            ane_weight_bytes: 100,
+            setup_us_per_region: 0,
+            runs: NonZeroUsize::MIN,
+            models: vec![model(1), model(1)],
+            drift_search: None,
+        };
+        assert_eq!(config.schedules().len(), 3);
+        for (i, m) in config.models.iter_mut().enumerate() {
+            m.id = Some(i.to_string());
+        }
+        assert_eq!(config.schedules(), [Schedule::Concurrent]);
+    }
+
     #[test]
     fn shared_budget_is_committed_per_model_after_setup_and_traffic() {
         let config = Config {
@@ -612,7 +712,9 @@ mod tests {
             drift_search: None,
         };
         let sessions = [ready(), ready()];
-        assign(&config, &sessions).unwrap();
+        let slots = assign(&config, &sessions).unwrap();
+        assert!(slots[0].is_empty());
+        assert_eq!(slots[1], [(42, NonZeroUsize::new(100).unwrap())]);
         // Only the second worker has a region left to bind.
         assert!(sessions[0].admission.verify_bindings().is_ok());
         assert!(sessions[1].admission.verify_bindings().is_err());

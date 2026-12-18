@@ -1,4 +1,5 @@
 //! Opt-in host-owned mixed execution on Apple silicon.
+pub mod fleet;
 mod provider;
 use crate::native_decode::{HostPlacement, HostPlacementRun};
 
@@ -24,6 +25,7 @@ pub struct ApplePlacement {
     /// Compare streamed host and device projections on real single-row calls.
     pub calibrate_projection: bool,
     pub drift_projection: Option<PathBuf>,
+    assigned: Option<Arc<fleet::Regions>>,
     siblings: Option<Arc<Model>>,
 }
 
@@ -50,6 +52,7 @@ impl ApplePlacement {
             decode_steps: 32,
             calibrate_projection: false,
             drift_projection: None,
+            assigned: None,
             siblings: None,
         }
     }
@@ -109,30 +112,45 @@ impl HostPlacementRun for PlacementRun {
         let policy = &self.worker_policy;
         let regions =
             provider::profile(policy.decode).estimate_regions(graph, policy.prompt_rows)?;
-        let offers = regions
-            .iter()
-            .map(|r| ResidencyOffer {
-                bytes: NonZeroU64::new(r.weight_bytes.get() as u64)
-                    .expect("nonzero Apple weight size"),
-                prefill_savings_ns: (r.prefill_saved_us * 1000.) as u64,
-                decode_savings_ns: (r.decode_saved_us * policy.decode_steps as f64 * 1000.) as u64,
-                // Rank steady-state service after warmup.
-                setup_ns: 0,
-            })
-            .collect::<Vec<_>>();
-        let plan = plan_residency(&offers, policy.weight_bytes.get());
-        ensure!(
-            !plan.selected.is_empty(),
-            "no profitable immutable ANE regions fit {} bytes for the expected workload. Increase the ANE weight budget, adjust the prompt estimate or disable ANE",
-            policy.weight_bytes
-        );
+        let (selected, bytes) = if let Some(assigned) = &policy.assigned {
+            let indices = assigned.resolve(&regions)?;
+            if indices.is_empty() {
+                // The global optimizer can leave all regions on the fallback.
+                self.admission.commit(std::iter::empty())?;
+                return Ok(());
+            }
+            let bytes = indices
+                .iter()
+                .map(|&i| regions[i].weight_bytes.get() as u64)
+                .sum();
+            (indices, bytes)
+        } else {
+            let offers = regions
+                .iter()
+                .map(|r| ResidencyOffer {
+                    bytes: NonZeroU64::new(r.weight_bytes.get() as u64)
+                        .expect("nonzero Apple weight size"),
+                    prefill_savings_ns: (r.prefill_saved_us * 1000.) as u64,
+                    decode_savings_ns: (r.decode_saved_us * policy.decode_steps as f64 * 1000.)
+                        as u64,
+                    // Rank steady-state service after warmup.
+                    setup_ns: 0,
+                })
+                .collect::<Vec<_>>();
+            let plan = plan_residency(&offers, policy.weight_bytes.get());
+            ensure!(
+                !plan.selected.is_empty(),
+                "no profitable immutable ANE regions fit {} bytes for the expected workload. Increase the ANE weight budget, adjust the prompt estimate or disable ANE",
+                policy.weight_bytes
+            );
+            (plan.selected, plan.bytes)
+        };
         let model = self
             .worker_policy
             .siblings
             .as_ref()
             .expect("attached placement");
-        let slots = plan
-            .selected
+        let slots = selected
             .iter()
             .map(|&i| (regions[i].node.0, regions[i].weight_bytes.get()))
             .collect::<Vec<_>>();
@@ -142,8 +160,8 @@ impl HostPlacementRun for PlacementRun {
                 "ANE worker placement differs from the primary owner. Reload the original model with the same placement"
             );
         } else {
-            let grant = scope
-                .reserve_external(plan.bytes, crate::ProcessorAllocationRole::DerivedWeights)?;
+            let grant =
+                scope.reserve_external(bytes, crate::ProcessorAllocationRole::DerivedWeights)?;
             model.funding.set((slots, grant)).map_err(|_| {
                 anyhow::anyhow!(
                     "concurrent ANE primary admission. Start the primary before its workers"
@@ -151,10 +169,10 @@ impl HostPlacementRun for PlacementRun {
             })?;
         }
         self.admission
-            .commit(plan.selected.iter().map(|&i| &regions[i]))?;
+            .commit(selected.iter().map(|&i| &regions[i]))?;
         tracing::info!(
-            regions = plan.selected.len(),
-            weight_bytes = plan.bytes,
+            regions = selected.len(),
+            weight_bytes = bytes,
             decode = policy.decode,
             drift = policy.drift_projection.is_some(),
             "admitted ANE placement"

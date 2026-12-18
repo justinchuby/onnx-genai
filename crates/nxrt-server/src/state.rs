@@ -470,6 +470,8 @@ pub struct ServerConfig {
     pub eviction_policy: EvictionPolicy,
     /// Engine configuration, including KV cache storage dtype.
     pub engine_config: EngineConfig,
+    #[cfg(all(feature = "ane", target_os = "macos", target_arch = "aarch64"))]
+    pub apple_plan: Option<Arc<nxrt_engine::apple::fleet::FleetPlan>>,
 }
 
 impl Default for ServerConfig {
@@ -557,6 +559,8 @@ impl Default for ServerConfig {
             reload_source: None,
             eviction_policy: EvictionPolicy::Lru,
             engine_config: EngineConfig::default(),
+            #[cfg(all(feature = "ane", target_os = "macos", target_arch = "aarch64"))]
+            apple_plan: None,
         }
     }
 }
@@ -671,6 +675,17 @@ impl AppState {
             "at least one model spec or --model-cache-dir is required; configure a model or start a managed download catalog"
         );
         let config = config.validate()?;
+        #[cfg(all(feature = "ane", target_os = "macos", target_arch = "aarch64"))]
+        if let Some(plan) = &config.apple_plan {
+            anyhow::ensure!(
+                config.model_cache_dir.is_none() && plan.models.len() == specs.len(),
+                "Apple plan must cover exactly the configured local catalog. Omit --model-cache-dir and rerun --serve-plan"
+            );
+            // Validate lazy entries too, before opening any eager decoder.
+            for spec in &specs {
+                selected_model_config(spec, &config)?;
+            }
+        }
         let slot_storage = config
             .slot_save_path
             .as_ref()
@@ -1067,6 +1082,18 @@ fn selected_model_config(spec: &ModelSpec, config: &ServerConfig) -> anyhow::Res
             selected_config.engine_config.native_device = selection.native_device;
         }
     }
+    #[cfg(all(feature = "ane", target_os = "macos", target_arch = "aarch64"))]
+    if let Some(plan) = &config.apple_plan {
+        anyhow::ensure!(
+            spec.preset
+                .as_ref()
+                .is_none_or(|p| p.source_primary.is_none() && p.device.is_none())
+                && spec.package_variant.is_none(),
+            "Apple plan model '{}' requires the original local source. Omit source overrides, device overrides and package variants",
+            spec.id
+        );
+        plan.configure(&spec.id, &spec.path, &mut selected_config.engine_config)?;
+    }
     Ok(selected_config)
 }
 
@@ -1136,6 +1163,13 @@ fn build_selected_handle(
     } else {
         None
     };
+    #[cfg(all(feature = "ane", target_os = "macos", target_arch = "aarch64"))]
+    if let Some(plan) = &config.apple_plan {
+        plan.check_identity(
+            &spec.id,
+            prepared.as_ref().and_then(|p| p.import_identity()),
+        )?;
+    }
     let package = if let Some(prepared) = &prepared {
         Some(prepared.model_directory().clone())
     } else if nxrt_ort::is_model_package_directory(model_dir) {

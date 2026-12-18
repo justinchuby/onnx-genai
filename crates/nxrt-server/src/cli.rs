@@ -428,6 +428,11 @@ pub struct ServeArgs {
     )]
     pub kv_cache_dtype: KvDType,
 
+    #[cfg(all(feature = "ane", target_os = "macos", target_arch = "aarch64"))]
+    /// Validated per-model assignments from the Native serving probe.
+    #[arg(long,requires_all=["models_config","drift_metal"],conflicts_with_all=["ane","fixed_attention","model_cache_dir","models_preset"])]
+    pub apple_plan: Option<PathBuf>,
+
     #[command(flatten)]
     pub engine: EngineArgs,
 
@@ -611,6 +616,25 @@ fn server_config_from_args(args: &ServeArgs) -> anyhow::Result<ServerConfig> {
         max_loaded_memory_bytes,
         reload_source,
         eviction_policy: Default::default(),
+        #[cfg(all(feature = "ane", target_os = "macos", target_arch = "aarch64"))]
+        apple_plan: args
+            .apple_plan
+            .as_ref()
+            .map(|path| -> anyhow::Result<_> {
+                use anyhow::Context;
+                let file = std::fs::File::open(path)
+                    .with_context(|| format!("open --apple-plan {}", path.display()))?;
+                let plan: nxrt_engine::apple::fleet::FleetPlan =
+                    serde_json::from_reader(std::io::BufReader::new(file)).with_context(|| {
+                        format!(
+                            "parse --apple-plan {}. Supply only the final validated JSON object",
+                            path.display()
+                        )
+                    })?;
+                plan.validate()?;
+                Ok(std::sync::Arc::new(plan))
+            })
+            .transpose()?,
         engine_config,
     })
 }
@@ -704,6 +728,41 @@ mod tests {
     struct TestCli {
         #[command(flatten)]
         serve: ServeArgs,
+    }
+
+    #[cfg(all(feature = "ane", target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn apple_plan_requires_explicit_catalog_and_trusted_plugin() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("plan.json");
+        let args = [
+            "nxrt",
+            "--models-config",
+            "catalog.json",
+            "--apple-plan",
+            file.to_str().unwrap(),
+            "--drift-metal",
+            "trusted.dylib",
+        ];
+        assert!(TestCli::try_parse_from(&args[..5]).is_err());
+        assert!(TestCli::try_parse_from(args.into_iter().chain(["--fixed-attention"])).is_err());
+        let cli = TestCli::try_parse_from(args)?;
+        std::fs::write(&file, "{}")?;
+        assert!(
+            server_config_from_args(&cli.serve)
+                .unwrap_err()
+                .to_string()
+                .contains("--apple-plan")
+        );
+        std::fs::write(
+            &file,
+            serde_json::to_vec(&serde_json::json!({
+                "ane_weight_bytes":0,"models":[{"id":"test","identity":vec![0;32],"path":dir.path(),"context":64,"prompt_rows":8,"route":"drift"}]
+            }))?,
+        )?;
+        let config = server_config_from_args(&cli.serve)?;
+        assert_eq!(config.apple_plan.unwrap().models[0].id, "test");
+        Ok(())
     }
 
     #[test]

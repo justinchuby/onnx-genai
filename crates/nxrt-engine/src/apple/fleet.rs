@@ -1,0 +1,292 @@
+//! Reapply a validated multi-model assignment without spending the global
+//! weight budget a second time on each model's independent local ranking.
+use super::ApplePlacement;
+use crate::{EngineConfig, NativeDecodeDevice, NativePluginHostResources};
+use anyhow::{Context, Result, ensure};
+use nxrt_ep_ane::prefill::RegionEstimate;
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::HashSet,
+    num::NonZeroUsize,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct FleetPlan {
+    pub ane_weight_bytes: u64,
+    pub models: Vec<Assignment>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Assignment {
+    pub id: String,
+    pub identity: [u8; 32],
+    pub path: PathBuf,
+    pub context: NonZeroUsize,
+    pub prompt_rows: NonZeroUsize,
+    pub route: Route,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum Route {
+    Drift,
+    Split {
+        regions: Regions,
+    },
+    Host {
+        regions: Regions,
+        decode: bool,
+        drift_projection: bool,
+    },
+}
+
+/// Original optimized node id and immutable FP16 bytes, in admission order.
+#[derive(Debug, Deserialize, Serialize)]
+pub struct Regions(pub Vec<(u32, NonZeroUsize)>);
+
+impl Regions {
+    pub(super) fn resolve(&self, offers: &[RegionEstimate]) -> Result<Vec<usize>> {
+        self.0.iter().map(|&(node, bytes)| {
+            offers.iter().position(|r| r.node.0 == node && r.weight_bytes == bytes)
+                .with_context(|| format!("planned ANE node {node} ({bytes} bytes) missing from this optimized graph. Re-run --serve-plan with the deployed model and build"))
+        }).collect()
+    }
+}
+
+impl FleetPlan {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            !self.models.is_empty(),
+            "empty Apple plan. Supply at least one validated assignment"
+        );
+        let mut remaining = self.ane_weight_bytes;
+        let mut ids = HashSet::new();
+        for m in &self.models {
+            ensure!(
+                !m.id.trim().is_empty() && ids.insert(&m.id),
+                "expected unique nonempty Apple plan model id, got {:?}",
+                m.id
+            );
+            ensure!(
+                m.path.is_absolute() && m.prompt_rows <= m.context,
+                "model '{}' needs an absolute path and prompt_rows within context. Re-run --serve-plan",
+                m.id
+            );
+            let (Route::Host { regions, .. } | Route::Split { regions }) = &m.route else {
+                continue;
+            };
+            let mut seen = HashSet::new();
+            for &(node, bytes) in &regions.0 {
+                ensure!(
+                    seen.insert(node),
+                    "duplicate ANE node {node} for model '{}'. Re-run --serve-plan",
+                    m.id
+                );
+                remaining = remaining.checked_sub(bytes.get() as u64)
+                    .with_context(||format!("model '{}' node {node} exceeds shared ANE budget of {} bytes. Re-run --serve-plan",m.id,self.ane_weight_bytes))?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn check_identity(&self, id: &str, identity: Option<[u8; 32]>) -> Result<()> {
+        ensure!(
+            self.models
+                .iter()
+                .any(|m| m.id == id && Some(m.identity) == identity),
+            "Apple plan identity mismatch for '{id}'. Restore the calibrated source, tokenizer and import settings or re-run --serve-plan"
+        );
+        Ok(())
+    }
+
+    /// Select before importing the source. A path change must not inherit
+    /// another model's assignment on lazy load or catalog reload.
+    pub fn configure(&self, id: &str, path: &Path, config: &mut EngineConfig) -> Result<()> {
+        self.validate()?;
+        let m = self.models.iter().find(|m| m.id == id).with_context(|| {
+            format!("model '{id}' absent from Apple plan. Re-run --serve-plan with this catalog")
+        })?;
+        let canonical = path
+            .canonicalize()
+            .with_context(|| format!("resolve model '{id}' at {}", path.display()))?;
+        ensure!(
+            canonical == m.path,
+            "Apple plan for '{id}' expects {}, found {}. Recalibrate the catalog",
+            m.path.display(),
+            canonical.display()
+        );
+        ensure!(
+            config.context_limit.is_none_or(|v| v == m.context),
+            "Apple plan for '{id}' requires context {}. Omit --ctx-size or recalibrate",
+            m.context
+        );
+        let Some(NativeDecodeDevice::Plugin {
+            library,
+            provider_name,
+            require_full_graph: true,
+            plugin_host_resources: Some(NativePluginHostResources::MappedWeights),
+            ..
+        }) = &config.native_device
+        else {
+            anyhow::bail!("Apple plan for '{id}' requires a trusted --drift-metal DYLIB");
+        };
+        ensure!(
+            provider_name == "ml_drift:metal"
+                && config.host_placement.is_none()
+                && config.host_prefill.is_none()
+                && config.fixed_pipeline.is_none(),
+            "model '{id}' needs an unmodified Drift Metal target. Omit other placement flags"
+        );
+        let library = library.clone();
+        config.context_limit = Some(m.context);
+        config.gguf_import.fixed_attention = !matches!(m.route, Route::Host { .. });
+        let policy = |regions: &Regions, decode, projection: bool| {
+            let mut p = ApplePlacement::new(decode);
+            p.prompt_rows = m.prompt_rows;
+            p.drift_projection = projection.then(|| library.clone());
+            p.assigned = Some(Arc::new(Regions(regions.0.clone())));
+            Arc::new(p)
+        };
+        let route = match &m.route {
+            Route::Drift => "drift",
+            Route::Host {
+                regions,
+                decode,
+                drift_projection,
+            } => {
+                config.native_device = Some(NativeDecodeDevice::Cpu);
+                config.host_placement = Some(policy(regions, *decode, *drift_projection));
+                "host"
+            }
+            Route::Split { regions } => {
+                config.host_prefill = Some(crate::native_decode::HostPrefill {
+                    placement: policy(regions, false, false),
+                    calibrate: false,
+                    min_tokens: NonZeroUsize::new(2).unwrap(),
+                });
+                "split"
+            }
+        };
+        tracing::info!(
+            model = id,
+            route,
+            context = m.context.get(),
+            "applied Apple fleet placement"
+        );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assignment(id: &str) -> Assignment {
+        Assignment {
+            id: id.into(),
+            identity: [1; 32],
+            path: std::env::current_dir().unwrap().canonicalize().unwrap(),
+            context: NonZeroUsize::new(16).unwrap(),
+            prompt_rows: NonZeroUsize::MIN,
+            route: Route::Host {
+                regions: Regions(vec![(1, NonZeroUsize::new(10).unwrap())]),
+                decode: true,
+                drift_projection: false,
+            },
+        }
+    }
+
+    #[test]
+    fn fleet_budget_is_global_and_node_identity_is_local() {
+        let mut plan = FleetPlan {
+            ane_weight_bytes: 19,
+            models: vec![assignment("a"), assignment("b")],
+        };
+        assert!(
+            plan.validate()
+                .unwrap_err()
+                .to_string()
+                .contains("shared ANE budget")
+        );
+        plan.ane_weight_bytes = 20;
+        plan.validate().unwrap();
+        plan.models[1].id = "a".into();
+        assert!(plan.validate().is_err());
+        plan.models.pop();
+        plan.models[0].route = Route::Split {
+            regions: Regions(vec![(1, NonZeroUsize::MIN); 2]),
+        };
+        assert!(
+            plan.validate()
+                .unwrap_err()
+                .to_string()
+                .contains("duplicate ANE node")
+        );
+    }
+
+    #[test]
+    fn fleet_replays_exact_slots_and_rejects_stale_graphs() {
+        let offers = [1, 2].map(|id| RegionEstimate {
+            node: nxrt_ir::NodeId(id),
+            weight_bytes: NonZeroUsize::MIN,
+            prefill_saved_us: 1.,
+            decode_saved_us: 0.,
+        });
+        let mut regions = Regions(vec![(2, NonZeroUsize::MIN)]);
+        assert_eq!(regions.resolve(&offers).unwrap(), [1]);
+        assert!(regions.resolve(&offers[..1]).is_err());
+        regions.0[0].1 = NonZeroUsize::new(2).unwrap();
+        assert!(
+            regions
+                .resolve(&offers)
+                .unwrap_err()
+                .to_string()
+                .contains("node 2")
+        );
+    }
+
+    #[test]
+    fn fleet_matches_id_path_context_and_route() -> Result<()> {
+        let mut plan = FleetPlan {
+            ane_weight_bytes: 10,
+            models: vec![assignment("local")],
+        };
+        let mut base = EngineConfig::default();
+        base.native_device = Some(NativeDecodeDevice::Plugin {
+            library: "trusted".into(),
+            registration_name: None,
+            session_options: Default::default(),
+            provider_name: "ml_drift:metal".into(),
+            require_full_graph: true,
+            dimension_overrides: vec![],
+            plugin_host_resources: Some(NativePluginHostResources::MappedWeights),
+        });
+        plan.check_identity("local", Some([1; 32]))?;
+        assert!(plan.check_identity("local", Some([2; 32])).is_err());
+        assert!(plan.check_identity("local", None).is_err());
+        let path = Path::new(".");
+        assert!(plan.configure("other", path, &mut base).is_err());
+        assert!(plan.configure("local", Path::new(".."), &mut base).is_err());
+        let mut host = base.clone();
+        plan.configure("local", path, &mut host)?;
+        assert!(host.host_placement.is_some() && !host.gguf_import.fixed_attention);
+        assert_eq!(host.native_device, Some(NativeDecodeDevice::Cpu));
+        plan.models[0].route = Route::Drift;
+        let mut whole = base.clone();
+        plan.configure("local", path, &mut whole)?;
+        assert!(whole.gguf_import.fixed_attention && whole.host_prefill.is_none());
+        plan.models[0].route = Route::Split {
+            regions: Regions(vec![]),
+        };
+        let mut split = base.clone();
+        plan.configure("local", path, &mut split)?;
+        assert!(split.host_prefill.is_some() && split.gguf_import.fixed_attention);
+        base.context_limit = Some(NonZeroUsize::MIN);
+        assert!(plan.configure("local", path, &mut base).is_err());
+        Ok(())
+    }
+}
