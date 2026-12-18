@@ -585,19 +585,9 @@ fn execute_range(
             let start = i64::from(to_dense::<i16>(&inputs[0])?[0]);
             let limit = i64::from(to_dense::<i16>(&inputs[1])?[0]);
             let delta = i64::from(to_dense::<i16>(&inputs[2])?[0]);
-            if delta == 0 {
-                return Err(EpError::KernelFailed(
-                    "Range: delta must not be zero".into(),
-                ));
-            }
-            let count = int_range_count(start, limit, delta)?;
-            if count > 0 {
-                let last = start as i128 + (count - 1) as i128 * delta as i128;
-                i16::try_from(last)
-                    .map_err(|_| EpError::KernelFailed("Range: value overflow".into()))?;
-            }
-            write_range_values::<i16>(&mut outputs[0], count, |i| {
-                (start as i128 + i as i128 * delta as i128) as i16
+            let mut values = integer_range_values(start, limit, delta)?;
+            write_range_values::<i16>(&mut outputs[0], values.len(), |_| {
+                values.next().expect("one output per Range value") as i16
             })
         }
         DataType::Int64 => {
@@ -606,19 +596,9 @@ fn execute_range(
                 to_dense_i64(&inputs[1])?[0],
                 to_dense_i64(&inputs[2])?[0],
             );
-            if delta == 0 {
-                return Err(EpError::KernelFailed(
-                    "Range: delta must not be zero".into(),
-                ));
-            }
-            let count = int_range_count(start, limit, delta)?;
-            if count > 0 {
-                let last = start as i128 + (count - 1) as i128 * delta as i128;
-                i64::try_from(last)
-                    .map_err(|_| EpError::KernelFailed("Range: value overflow".into()))?;
-            }
-            write_range_values::<i64>(&mut outputs[0], count, |i| {
-                (start as i128 + i as i128 * delta as i128) as i64
+            let mut values = integer_range_values(start, limit, delta)?;
+            write_range_values::<i64>(&mut outputs[0], values.len(), |_| {
+                values.next().expect("one output per Range value")
             })
         }
         DataType::Int32 => {
@@ -627,19 +607,9 @@ fn execute_range(
                 to_dense_i64(&inputs[1])?[0],
                 to_dense_i64(&inputs[2])?[0],
             );
-            if delta == 0 {
-                return Err(EpError::KernelFailed(
-                    "Range: delta must not be zero".into(),
-                ));
-            }
-            let count = int_range_count(start, limit, delta)?;
-            if count > 0 {
-                let last = start as i128 + (count - 1) as i128 * delta as i128;
-                i32::try_from(last)
-                    .map_err(|_| EpError::KernelFailed("Range: value overflow".into()))?;
-            }
-            write_range_values::<i32>(&mut outputs[0], count, |i| {
-                (start as i128 + i as i128 * delta as i128) as i32
+            let mut values = integer_range_values(start, limit, delta)?;
+            write_range_values::<i32>(&mut outputs[0], values.len(), |_| {
+                values.next().expect("one output per Range value") as i32
             })
         }
         dtype => Err(EpError::KernelFailed(format!(
@@ -1304,8 +1274,12 @@ fn double_range_count(start: f64, limit: f64, delta: f64) -> Result<usize> {
     }
     Ok(count.max(0.0) as usize)
 }
-fn int_range_count(start: i64, limit: i64, delta: i64) -> Result<usize> {
-    nxrt_ir::range::integer_len(start, limit, delta)
+fn integer_range_values(
+    start: i64,
+    limit: i64,
+    delta: i64,
+) -> Result<impl ExactSizeIterator<Item = i64>> {
+    nxrt_ep_ops::range::integer_values(start, limit, delta)
         .map_err(|reason| EpError::KernelFailed(reason.into()))
 }
 

@@ -12010,6 +12010,14 @@ fn check_space_depth(
     Ok(())
 }
 
+#[test]
+#[ignore = "requires built Drift plugin and native backend libraries"]
+fn strict_range() -> anyhow::Result<()> {
+    let build = strict_test_builder()?;
+    check_range(&build)?;
+    check_float_range(build)
+}
+
 fn check_range(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> anyhow::Result<()> {
     for (dtype, opset, cases) in [
         (
