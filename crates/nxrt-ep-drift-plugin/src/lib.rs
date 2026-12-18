@@ -2903,7 +2903,7 @@ impl ExecutionProvider for DriftProvider {
             }));
         }
         if let Some(permutation) = transpose::FlatTranspose::space_depth(node, opset, shapes) {
-            return Ok(permutation.prepare(Arc::clone(&self.backend), None));
+            return Ok(permutation.prepare(Arc::clone(&self.backend)));
         }
         if gather_elements::is_gather_elements(node, opset) {
             return gather_elements::prepare(node, shapes, Arc::clone(&self.backend));
@@ -2987,7 +2987,6 @@ impl ExecutionProvider for DriftProvider {
         }
         if node.is_default_domain() && node.op_type == "Transpose" {
             let backend = Arc::clone(&self.backend);
-            let host = self.host.clone();
             let node = node.clone();
             return Ok(runtime_geometry::prepare("Transpose", move |shapes| {
                 let transpose =
@@ -2996,10 +2995,7 @@ impl ExecutionProvider for DriftProvider {
                             "ML Drift Transpose cannot bind permutation to shapes {shapes:?}"
                         ))
                     })?;
-                Ok(transpose.prepare(
-                    Arc::clone(&backend),
-                    Some(host.get_kernel(&node, shapes, opset)?),
-                ))
+                Ok(transpose.prepare(Arc::clone(&backend)))
             }));
         }
         if matches!(lowering, Lowering::Layout(LayoutOp::Softmax)) {
