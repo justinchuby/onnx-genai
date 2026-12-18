@@ -517,45 +517,53 @@ fn c(value: i64) -> DimExpr {
     DimExpr::constant(value)
 }
 
-/// Contrib `CausalConvWithState` with its legacy inference behavior.
-pub fn causal_conv_with_state(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
+fn causal_conv_with_state(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
+    let standard = ctx.node.is_default_domain();
+    let present = ctx.node.outputs().get(1).is_some_and(Option::is_some);
+    let state_input = if !standard && ctx.has_input(3) { 3 } else { 0 };
+    let concrete_dtype = |slot| {
+        ctx.input_dtype(slot)
+            .filter(|&dtype| dtype != DataType::Undefined)
+    };
+    let state_dtype = concrete_dtype(state_input);
     if let Some(input) = ctx.input_type(0).cloned() {
         ctx.set_output_type(0, input);
+    } else if let Some(dtype) = concrete_dtype(0) {
+        ctx.set_output_dtype(0, dtype);
     }
-    if ctx.num_outputs() >= 2 {
-        // `present_state` is a required output and is produced on every step,
-        // so its type must not depend on `past_state` being supplied — prefill
-        // omits the past state but still emits a carry. Prefer the past state's
-        // type when it is there (it already carries the exact cache shape) and
-        // fall back to the activation's element type otherwise, rather than
-        // leaving output 1 untyped for downstream consumers.
-        let state_type = ctx
-            .has_input(3)
-            .then(|| ctx.input_type(3).cloned())
-            .flatten()
-            .or_else(|| ctx.input_type(0).cloned());
-        if let Some(state) = state_type {
-            ctx.set_output_type(1, state);
+    if !standard && !present {
+        // An explicitly empty slot may still need typed scratch at the ORT ABI.
+        // There is no graph state output whose geometry needs inference.
+        if ctx.num_outputs() > 1
+            && let Some(dtype) = state_dtype
+        {
+            ctx.set_output_dtype(1, dtype);
         }
+        return Ok(());
     }
-    Ok(())
-}
 
-fn causal_conv_with_state_standard(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
-    require_outputs(ctx, 2)?;
     let invalid = |detail: String| ShapeInferError::Invalid {
-        op: "CausalConvWithState".into(),
+        op: ctx.op().into(),
         detail,
     };
-    let dilation = nxrt_ir::causal_conv_with_state::Dilation::parse(ctx.node, ctx.opset(""))
-        .map_err(invalid)?;
-    if let Some(activation) = ctx.node.attr("activation")
+    if standard {
+        require_outputs(ctx, 2)?;
+        if !present || ctx.node.outputs()[0].is_none() {
+            return Err(invalid(
+                "ai.onnx requires both outputs; bind output and present_state".into(),
+            ));
+        }
+    }
+    let dilation =
+        nxrt_ir::causal_conv_with_state::Dilation::parse(ctx.node, ctx.opset(ctx.node.domain()))
+            .map_err(invalid)?;
+    if standard
+        && let Some(activation) = ctx.node.attr("activation")
         && !matches!(activation.as_str(), Some("none" | "silu" | "swish"))
     {
-        return Err(ShapeInferError::Invalid {
-            op: ctx.op().into(),
-            detail: format!("activation must be none, silu, or swish, got {activation:?}"),
-        });
+        return Err(invalid(format!(
+            "activation must be none, silu, or swish, got {activation:?}"
+        )));
     }
     let input_shape = rank_shape(ctx, 0, 3)?;
     let weight_shape = rank_shape(ctx, 1, 3)?;
@@ -571,26 +579,26 @@ fn causal_conv_with_state_standard(ctx: &mut InferenceContext) -> Result<(), Sha
     let kernel = weight_shape.as_ref().map(|w| &w[2]);
     let past_history = past_shape.as_ref().map(|past| &past[2]);
     let history = if let Some(kernel) = kernel.and_then(DimExpr::as_const) {
-        c(dilation.history(kernel).map_err(invalid)?)
-    } else if let Some(history) = past_history.and_then(DimExpr::as_const) {
-        if history == i64::MAX {
-            return Err(invalid(format!(
-                "past_state history {history} plus one exceeds int64; reduce kernel width or dilation"
-            )));
-        }
-        if history < 0 || history % dilation.value() != 0 {
-            return Err(invalid(format!(
-                "past_state history must be a nonnegative multiple of dilation {}, got {history}",
-                dilation.value()
-            )));
-        }
-        c(history)
-    } else if let Some(kernel) = kernel {
-        kernel.sub(&c(1)).mul(&c(dilation.value()))
+        Some(c(dilation.history(kernel).map_err(invalid)?))
     } else if let Some(history) = past_history {
-        history.clone()
+        if let Some(extent) = history.as_const() {
+            if extent == i64::MAX {
+                return Err(invalid(format!(
+                    "past_state history {extent} plus one exceeds int64; reduce kernel width or dilation"
+                )));
+            }
+            if extent < 0 || extent % dilation.value() != 0 {
+                return Err(invalid(format!(
+                    "past_state history must be a nonnegative multiple of dilation {}, got {extent}",
+                    dilation.value()
+                )));
+            }
+        }
+        // The past axis can be bound at runtime; a symbolic kernel expression
+        // would lower to a new unbound symbol.
+        Some(history.clone())
     } else {
-        ctx.fresh_dim()
+        kernel.map(|k| k.sub(&c(1)).mul(&c(dilation.value())))
     };
     let matches = |expected: &DimExpr, actual: &DimExpr, name: &str| {
         if let (Some(a), Some(b)) = (expected.as_const(), actual.as_const())
@@ -600,24 +608,34 @@ fn causal_conv_with_state_standard(ctx: &mut InferenceContext) -> Result<(), Sha
         }
         Ok(())
     };
-    let Some(input) = ctx.input_type(0).cloned() else {
-        return Ok(());
-    };
-    if let Some(x) = input_shape {
+    if let Some(x) = &input_shape {
         if let Some(w) = weight_shape {
             matches(&x[1], &w[0], "weight channels")?;
         }
         if let Some(bias) = bias_shape {
             matches(&x[1], &bias[0], "bias channels")?;
         }
-        if let Some(past) = past_shape {
+        if let Some(past) = &past_shape {
             matches(&x[0], &past[0], "past_state batch")?;
             matches(&x[1], &past[1], "past_state channels")?;
-            matches(&history, &past[2], "past_state history")?;
         }
-        ctx.set_output(1, input.dtype, vec![x[0].clone(), x[1].clone(), history]);
     }
-    ctx.set_output_type(0, input);
+    if let (Some(history), Some(past)) = (&history, past_history) {
+        matches(history, past, "past_state history")?;
+    }
+    if let Some(dtype) = state_dtype {
+        let geometry = if state_input == 3 {
+            past_shape.or(input_shape)
+        } else {
+            input_shape
+        };
+        if let Some(shape) = geometry {
+            let history = history.unwrap_or_else(|| ctx.fresh_dim());
+            ctx.set_output(1, dtype, vec![shape[0].clone(), shape[1].clone(), history]);
+        } else {
+            ctx.set_output_dtype(1, dtype);
+        }
+    }
     Ok(())
 }
 
@@ -1111,19 +1129,8 @@ pub fn register(reg: &mut InferenceRegistry) {
         1,
         linear_attention_v29,
     );
-    reg.register_through(
-        "",
-        "CausalConvWithState",
-        27,
-        28,
-        causal_conv_with_state_standard,
-    );
-    reg.register(
-        "",
-        "CausalConvWithState",
-        29,
-        causal_conv_with_state_standard,
-    );
+    reg.register_through("", "CausalConvWithState", 27, 28, causal_conv_with_state);
+    reg.register("", "CausalConvWithState", 29, causal_conv_with_state);
     reg.register(
         "com.microsoft",
         "GatherBlockQuantized",
