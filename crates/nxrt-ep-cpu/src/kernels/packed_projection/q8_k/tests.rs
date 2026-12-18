@@ -61,12 +61,7 @@ fn decoded(format: KFormat, weights: &[u8]) -> Vec<f32> {
 fn quantized(values: &[f32]) -> Vec<u8> {
     let blocks = values.len().div_ceil(QK_K);
     let mut bytes = vec![0xa5; blocks * ACTIVATION_BYTES];
-    for (chunk, target) in values
-        .chunks(QK_K)
-        .zip(bytes.chunks_exact_mut(ACTIVATION_BYTES))
-    {
-        quantize_block(chunk, target);
-    }
+    quantize_row(0, values, &mut bytes).unwrap();
     bytes
 }
 
@@ -142,6 +137,7 @@ fn encode_q6_k(d: f32, scales: [i8; 16], q: &[u8]) -> Vec<u8> {
 /// ggml dot semantics computed per element in exact integers, combined
 /// with the documented f32 order (row sums start from +0).
 fn oracle(format: KFormat, weight: &[u8], q: &[u8], params: &[i32], activation: &[u8]) -> f32 {
+    let activation: &ActivationBlock = activation.try_into().unwrap();
     let codes = |i: usize| i64::from(activation[4 + i] as i8);
     match format {
         KFormat::Q2K => {
@@ -285,50 +281,75 @@ fn q2_k_accumulates_weight_blocks_in_k_order() {
 #[test]
 fn activation_scale_follows_first_signed_maximum_and_extremes() {
     let first_negative = quantized(&[-2., 2., 1.]);
-    assert_eq!(activation_scale(&first_negative), 1. / (-127f32 / -2.));
+    let scale = |bytes: &[u8]| Q8KBlock::from_bytes(bytes).unwrap().scale();
+    assert_eq!(scale(&first_negative), 1. / (-127f32 / -2.));
     assert_eq!(first_negative[4] as i8, -127);
     assert_eq!(first_negative[5] as i8, 127);
     let first_positive = quantized(&[2., -2., 1.]);
-    assert_eq!(activation_scale(&first_positive), 1. / (-127. / 2.));
+    assert_eq!(scale(&first_positive), 1. / (-127. / 2.));
     assert_eq!(first_positive[4] as i8, -127);
     assert_eq!(first_positive[5] as i8, 127);
-    assert_eq!(first_positive[6] as i8, nearest_int(-63.5) as i8);
+    assert_eq!(first_positive[6] as i8, -64);
     let huge = quantized(&[f32::MAX, -f32::MAX / 2.]);
-    assert!(activation_scale(&huge).is_finite());
+    assert!(scale(&huge).is_finite());
     assert_eq!(huge[4] as i8, -127);
-    assert_eq!(huge[5] as i8, nearest_int(63.5) as i8);
+    assert_eq!(huge[5] as i8, 64);
     // Outside ggml's nearest_int range: a maximum below 127/f32::MAX
     // overflows iscale, and q8_k explicitly stores the all-zero block.
     let tiny = quantized(&[f32::MIN_POSITIVE, -f32::MIN_POSITIVE, 0.]);
-    assert_eq!(activation_scale(&tiny), 0.);
-    assert!(tiny[4..4 + QK_K + 32].iter().all(|&b| b == 0));
+    assert_eq!(tiny, [0; ACTIVATION_BYTES]);
 }
 
 #[test]
 fn quantization_matches_ggml_q8_k_reference() {
-    let mut values = vec![0f32; QK_K];
-    values[3] = -2.;
-    values[7] = 2.;
-    values[8] = 1.;
-    values[9] = 0.5 * 2. / 127.;
-    values[10] = 1.5 * 2. / 127.;
-    values[20] = -1.;
-    let block = quantized(&values);
-    let d = f32::from_le_bytes(block[..4].try_into().unwrap());
-    assert_eq!(d, 1. / (-127f32 / -2.));
-    let codes: Vec<i8> = block[4..4 + QK_K].iter().map(|&b| b as i8).collect();
-    assert_eq!(codes[3], -127);
-    assert_eq!(codes[7], 127);
-    assert_eq!(codes[8], nearest_int(63.5f32) as i8);
-    assert_eq!(nearest_int(63.5), 64);
-    assert_eq!(nearest_int(62.5), 62);
-    assert_eq!(nearest_int(-0.5), 0);
-    assert_eq!(codes[20], nearest_int(-63.5) as i8);
-    let first_sum: i32 = codes[..16].iter().map(|&c| i32::from(c)).sum();
-    assert_eq!(activation_sum(&block, 0), first_sum);
-    assert_eq!(activation_sum(&block, 1), i32::from(codes[20]));
-    let zero = quantized(&[0.; 40]);
-    assert!(zero.iter().all(|&b| b == 0), "zero and padded lanes clear");
+    let mut values = vec![0f32; 2 * QK_K + 21];
+    values[3] = -127.;
+    values[7..12].copy_from_slice(&[127., 63.5, 62.5, -0.5, 1.5]);
+    values[20] = -63.5;
+    values[2 * QK_K + 20] = 127.;
+    let bytes = quantized(&values);
+    let mut scalar = vec![0x5a; bytes.len()];
+    codec::encode_row(&values, &mut scalar).unwrap();
+    assert_eq!(bytes, scalar, "dispatch must preserve the scalar wire bits");
+
+    let blocks = activation_blocks(&bytes);
+    let block = Q8KBlock::from_array(&blocks[0]);
+    assert_eq!(block.scale().to_bits(), 1f32.to_bits());
+    assert_eq!(block.codes()[3], -127);
+    assert_eq!(&block.codes()[7..12], &[127, 64, 62, 0, 2]);
+    assert_eq!(block.codes()[20], -64);
+    assert_eq!((block.group_sum(0), block.group_sum(1)), (128, -64));
+    assert_eq!(blocks[1], [0; ACTIVATION_BYTES]);
+    let tail = Q8KBlock::from_array(&blocks[2]);
+    assert_eq!(tail.codes()[20], -127);
+    assert!(tail.codes()[21..].iter().all(|&code| code == 0));
+}
+
+#[test]
+fn parallel_activation_preparation_matches_scalar_rows_and_reports_bad_column() {
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(2)
+        .build()
+        .unwrap()
+        .install(|| {
+            assert!(crate::task_runtime::caller_has_standard_fp_mode());
+            let (rows, k) = (8, 4097usize);
+            let stride = k.div_ceil(QK_K) * ACTIVATION_BYTES;
+            let mut input: Vec<f32> = (0..rows * k).map(|i| (i % 511) as f32 - 255.).collect();
+            let mut actual = vec![0xa5; rows * stride];
+            let mut expected = vec![0x5a; rows * stride];
+            for (values, target) in input.chunks_exact(k).zip(expected.chunks_exact_mut(stride)) {
+                codec::encode_row(values, target).unwrap();
+            }
+            assert_eq!(
+                prepare_activations(&input, rows, k, &mut actual).unwrap(),
+                expected
+            );
+
+            input[6 * k + 257] = f32::NEG_INFINITY;
+            let error = prepare_activations(&input, rows, k, &mut actual).unwrap_err();
+            assert!(error.to_string().contains("row 6 column 257 is non-finite"));
+        });
 }
 
 #[test]
@@ -349,7 +370,7 @@ fn integer_dots_match_decoded_reference_and_avx2_is_bit_identical() {
             let mut expected = 0f64;
             let mut magnitude = 0f64;
             for (index, &w) in weight.iter().enumerate() {
-                let block = &activations[index / QK_K * ACTIVATION_BYTES..];
+                let block = &activation_blocks(&activations)[index / QK_K];
                 let a =
                     f64::from(activation_scale(block)) * f64::from(block[4 + index % QK_K] as i8);
                 expected += f64::from(w) * a;
