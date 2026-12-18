@@ -451,6 +451,22 @@ const MATRIX: &[Row] = &[
         None,
     ),
     row(
+        "tests/fixtures/onnx_genai_workflows/ace_music_audio/inference_metadata.json",
+        12,
+        Composite,
+        None,
+        false,
+        None,
+    ),
+    row(
+        "tests/fixtures/onnx_genai_workflows/ace_music_streaming/inference_metadata.yaml",
+        8,
+        Composite,
+        Some("lm_prelude"),
+        false,
+        None,
+    ),
+    row(
         "tests/fixtures/onnx_genai_workflows/adapter/inference_metadata.yaml",
         2,
         Composite,

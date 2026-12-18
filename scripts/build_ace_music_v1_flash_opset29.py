@@ -2,7 +2,7 @@
 """Build a runnable ONNX IR 14 / opset 29 ACE-Music-V1-Flash test package.
 
 Uses `onnx_ir` and `onnxscript` (with `onnxruntime/mobius` conventions) to emit
-valid opset-29 ONNX models for every architectural component of
+opset-29 ONNX TextFormat models (`*.onnx.textproto`) for components of
 ACE-Music/ACE-Music-V1-Flash at compact dimensions so it runs end-to-end on the
 pure-Rust Native CPU backend in milliseconds:
 
@@ -17,7 +17,7 @@ pure-Rust Native CPU backend in milliseconds:
 - dit_step.onnx           : Flow-matching DiT step conditioned on music tokens + text_cond + step
 - audio_decoder.onnx      : EAR-VAE2 SnakeBeta + ConvTranspose 48 kHz stereo PCM decoder
 - inference_metadata.yaml : Unified v1 metadata with compact port_templates, state_groups,
-                            carried_groups, depth_1 additional_workflow, and DSpark extension
+                            carried_groups, and an advisory DSpark extension
 """
 
 from __future__ import annotations
@@ -61,7 +61,7 @@ def _finalize_opset29(proto: onnx.ModelProto, path: Path) -> None:
     imp.domain = ""
     imp.version = OPSET
     onnx.checker.check_model(proto, full_check=True)
-    onnx.save(proto, str(path))
+    onnx.save(proto, str(path), format="textproto")
 
 
 def build_text_tower(rng: np.random.Generator, out_dir: Path) -> None:
@@ -83,7 +83,7 @@ def build_text_tower(rng: np.random.Generator, out_dir: Path) -> None:
         input_types=[INT64["batch", "text_seq"]],
         output_types=[FLOAT["batch", "text_seq", TEXT_HIDDEN]],
     )
-    _finalize_opset29(proto, out_dir / "text_tower.onnx")
+    _finalize_opset29(proto, out_dir / "text_tower.onnx.textproto")
 
 
 def build_lm_prelude(rng: np.random.Generator, out_dir: Path) -> None:
@@ -173,7 +173,7 @@ def build_lm_prelude(rng: np.random.Generator, out_dir: Path) -> None:
     in_names = ["input_ids", "past_key.0", "past_value.0", "ssm_in.0", "conv_in.0"]
     out_names = ["hidden", "init_state", "present_key.0", "present_value.0", "ssm_out.0", "conv_out.0"]
     _rename_graph_io(proto, in_names, out_names)
-    _finalize_opset29(proto, out_dir / "lm_prelude.onnx")
+    _finalize_opset29(proto, out_dir / "lm_prelude.onnx.textproto")
 
 
 def build_lm_recurrent_block(rng: np.random.Generator, out_dir: Path) -> None:
@@ -276,7 +276,7 @@ def build_lm_recurrent_block(rng: np.random.Generator, out_dir: Path) -> None:
         ["state_in", "prelude_write", "past_key.0", "past_value.0", "ssm_in.0", "conv_in.0"],
         ["hidden", "present_key.0", "present_value.0", "ssm_out.0", "conv_out.0"],
     )
-    _finalize_opset29(proto, out_dir / "lm_recurrent_block.onnx")
+    _finalize_opset29(proto, out_dir / "lm_recurrent_block.onnx.textproto")
 
 
 def build_lm_coda(rng: np.random.Generator, out_dir: Path) -> None:
@@ -353,7 +353,7 @@ def build_lm_coda(rng: np.random.Generator, out_dir: Path) -> None:
         ["hidden", "past_key.0", "past_value.0", "ssm_in.0", "conv_in.0"],
         ["logits", "present_key.0", "present_value.0", "ssm_out.0", "conv_out.0"],
     )
-    _finalize_opset29(proto, out_dir / "lm_coda.onnx")
+    _finalize_opset29(proto, out_dir / "lm_coda.onnx.textproto")
 
 
 def build_window_gate(out_dir: Path) -> None:
@@ -394,7 +394,7 @@ def build_window_gate(out_dir: Path) -> None:
             BOOL[()],
         ],
     )
-    _finalize_opset29(proto, out_dir / "window_gate.onnx")
+    _finalize_opset29(proto, out_dir / "window_gate.onnx.textproto")
 
 
 def build_dit_step(rng: np.random.Generator, out_dir: Path) -> None:
@@ -436,7 +436,7 @@ def build_dit_step(rng: np.random.Generator, out_dir: Path) -> None:
             FLOAT["batch", LATENT_CH, WINDOW_FRAMES],
         ],
     )
-    _finalize_opset29(proto, out_dir / "dit_step.onnx")
+    _finalize_opset29(proto, out_dir / "dit_step.onnx.textproto")
 
 
 def build_audio_decoder(rng: np.random.Generator, out_dir: Path) -> None:
@@ -468,7 +468,7 @@ def build_audio_decoder(rng: np.random.Generator, out_dir: Path) -> None:
             FLOAT["batch", 2, WINDOW_FRAMES * SAMPLES_PER_FRAME],
         ],
     )
-    _finalize_opset29(proto, out_dir / "audio_decoder.onnx")
+    _finalize_opset29(proto, out_dir / "audio_decoder.onnx.textproto")
 
 
 def build_greedy_policy(out_dir: Path) -> None:
@@ -497,7 +497,7 @@ def build_greedy_policy(out_dir: Path) -> None:
             INT64["batch"],
         ],
     )
-    _finalize_opset29(proto, out_dir / "token_policy.onnx")
+    _finalize_opset29(proto, out_dir / "token_policy.onnx.textproto")
 
 
 def _rename_graph_io(proto: onnx.ModelProto, in_names: list[str], out_names: list[str]) -> None:
@@ -636,14 +636,14 @@ pipeline:
           delivery: streaming
     components:
       text_tower:
-        implementation: {{ kind: onnx, artifact: text_tower.onnx }}
+        implementation: {{ kind: onnx, artifact: text_tower.onnx.textproto }}
         ports:
           inputs:
             text_ids: {{ dtype: int64, shape: [batch, text_seq], batch_layout: {{ kind: request_aligned, axis: 0 }} }}
           outputs:
             text_cond: {{ dtype: float32, shape: [batch, text_seq, {TEXT_HIDDEN}], batch_layout: {{ kind: request_aligned, axis: 0 }} }}
       lm_prelude:
-        implementation: {{ kind: onnx, artifact: lm_prelude.onnx }}
+        implementation: {{ kind: onnx, artifact: lm_prelude.onnx.textproto }}
         ports:
           inputs:
             input_ids: {{ dtype: int64, shape: [batch, sequence], batch_layout: {{ kind: request_aligned, axis: 0 }} }}
@@ -652,7 +652,7 @@ pipeline:
             init_state: {{ dtype: float32, shape: [batch, sequence, {HIDDEN}], batch_layout: {{ kind: request_aligned, axis: 0 }} }}
           roles: {{ input_ids: token_ids }}
       lm_recurrent_block:
-        implementation: {{ kind: onnx, artifact: lm_recurrent_block.onnx }}
+        implementation: {{ kind: onnx, artifact: lm_recurrent_block.onnx.textproto }}
         ports:
           inputs:
             state_in: {{ dtype: float32, shape: [batch, sequence, {HIDDEN}], batch_layout: {{ kind: request_aligned, axis: 0 }} }}
@@ -660,7 +660,7 @@ pipeline:
           outputs:
             hidden: {{ dtype: float32, shape: [batch, sequence, {HIDDEN}], batch_layout: {{ kind: request_aligned, axis: 0 }} }}
       lm_coda:
-        implementation: {{ kind: onnx, artifact: lm_coda.onnx }}
+        implementation: {{ kind: onnx, artifact: lm_coda.onnx.textproto }}
         ports:
           inputs:
             hidden: {{ dtype: float32, shape: [batch, sequence, {HIDDEN}], batch_layout: {{ kind: request_aligned, axis: 0 }} }}
@@ -668,7 +668,7 @@ pipeline:
             logits: {{ dtype: float32, shape: [batch, sequence, {VOCAB}], batch_layout: {{ kind: request_aligned, axis: 0 }} }}
           roles: {{ logits: logits }}
       token_policy:
-        implementation: {{ kind: onnx, artifact: token_policy.onnx }}
+        implementation: {{ kind: onnx, artifact: token_policy.onnx.textproto }}
         ports:
           inputs:
             logits: {{ dtype: float32, shape: [batch, sequence, {VOCAB}], batch_layout: {{ kind: request_aligned, axis: 0 }} }}
@@ -678,7 +678,7 @@ pipeline:
             done: {{ dtype: bool, shape: [batch], batch_layout: {{ kind: request_aligned, axis: 0 }} }}
             accepted_len: {{ dtype: int64, shape: [batch], batch_layout: {{ kind: request_aligned, axis: 0 }} }}
       window_gate:
-        implementation: {{ kind: onnx, artifact: window_gate.onnx }}
+        implementation: {{ kind: onnx, artifact: window_gate.onnx.textproto }}
         ports:
           inputs:
             token: {{ dtype: int64, shape: [batch, 1], batch_layout: {{ kind: request_aligned, axis: 0 }} }}
@@ -689,7 +689,7 @@ pipeline:
             cursor_out: {{ dtype: int64, shape: [batch], batch_layout: {{ kind: request_aligned, axis: 0 }} }}
             window_ready: {{ dtype: bool, shape: [] }}
       dit_step:
-        implementation: {{ kind: onnx, artifact: dit_step.onnx }}
+        implementation: {{ kind: onnx, artifact: dit_step.onnx.textproto }}
         ports:
           inputs:
             latent_in: {{ dtype: float32, shape: [batch, {LATENT_CH}, {WINDOW_FRAMES}], batch_layout: {{ kind: request_aligned, axis: 0 }} }}
@@ -699,7 +699,7 @@ pipeline:
           outputs:
             latent_out: {{ dtype: float32, shape: [batch, {LATENT_CH}, {WINDOW_FRAMES}], batch_layout: {{ kind: request_aligned, axis: 0 }} }}
       audio_decoder:
-        implementation: {{ kind: onnx, artifact: audio_decoder.onnx }}
+        implementation: {{ kind: onnx, artifact: audio_decoder.onnx.textproto }}
         ports:
           inputs:
             latent: {{ dtype: float32, shape: [batch, {LATENT_CH}, {WINDOW_FRAMES}], batch_layout: {{ kind: request_aligned, axis: 0 }} }}
@@ -1018,20 +1018,19 @@ def build_package(out_dir: Path, seed: int = 42) -> None:
 def evaluate_reference(out_dir: Path, max_tokens: int = 8) -> dict:
     """Run the generated opset-29 package with ONNX's ReferenceEvaluator to verify
     numerical parity, non-collinear pass-0 orthoinj, and cross-pass state sensitivity."""
-    import json
     from onnx.reference import ReferenceEvaluator
 
     def load_eval(name: str) -> ReferenceEvaluator:
-        return ReferenceEvaluator(onnx.load(out_dir / name))
+        return ReferenceEvaluator(onnx.load(out_dir / f"{name}.onnx.textproto", format="textproto"))
 
-    ev_text = load_eval("text_tower.onnx")
-    ev_pre = load_eval("lm_prelude.onnx")
-    ev_rec = load_eval("lm_recurrent_block.onnx")
-    ev_coda = load_eval("lm_coda.onnx")
-    ev_pol = load_eval("token_policy.onnx")
-    ev_gate = load_eval("window_gate.onnx")
-    ev_dit = load_eval("dit_step.onnx")
-    ev_dec = load_eval("audio_decoder.onnx")
+    ev_text = load_eval("text_tower")
+    ev_pre = load_eval("lm_prelude")
+    ev_rec = load_eval("lm_recurrent_block")
+    ev_coda = load_eval("lm_coda")
+    ev_pol = load_eval("token_policy")
+    ev_gate = load_eval("window_gate")
+    ev_dit = load_eval("dit_step")
+    ev_dec = load_eval("audio_decoder")
 
     def run_once(swap_passes: bool = False):
         text_cond = ev_text.run(None, {"text_ids": np.array([[2, 4, 6, 8]], dtype=np.int64)})[0]
@@ -1160,7 +1159,9 @@ def main() -> None:
     build_package(args.output_dir, args.seed)
     if args.reference_json is not None:
         ref = evaluate_reference(args.output_dir, max_tokens=8)
-        args.reference_json.write_text(json.dumps(ref), encoding="utf-8")
+        if not (ref["pass0_ortho_residual_l2"] > 1e-2 and ref["cross_pass_swap_logit_max_diff"] > 1e-3):
+            raise ValueError(f"Fixture seed {args.seed} must exercise orthogonal injection and per-pass state")
+        args.reference_json.write_text(json.dumps(ref, indent=2, allow_nan=False) + "\n", encoding="utf-8")
     print(f"Built ACE-Music-V1-Flash opset-{OPSET} package in {args.output_dir}")
 
 
