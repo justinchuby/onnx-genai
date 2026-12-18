@@ -2076,25 +2076,28 @@ fn projects_graph_and_records_fused_claim_boundaries() {
     assert_eq!(claims[0].output_values, vec![z]);
 }
 
-fn strict_device_port_order_fixture() -> (Graph, SubgraphClaim, nxrt_ir::ValueId) {
+fn strict_device_port_order_fixture() -> (Graph, SubgraphClaim, [nxrt_ir::ValueId; 2]) {
     let mut graph = Graph::new();
     graph.set_opset_import("", 21);
     let x = graph.create_named_value("x", DataType::Float32, static_shape([2]));
     let y = graph.create_named_value("y", DataType::Float32, static_shape([4]));
     let w = graph.create_named_value("weight", DataType::Float32, static_shape([2]));
+    let spare = graph.create_named_value("unused_weight", DataType::Float32, static_shape([2]));
     let a = graph.create_named_value("a", DataType::Float32, static_shape([2]));
     let b = graph.create_named_value("b", DataType::Float32, static_shape([2]));
     let c = graph.create_named_value("c", DataType::Float32, static_shape([2]));
     graph.set_inputs(vec![y, x]);
     graph.set_outputs(vec![c, a, b]);
-    graph.set_initializer(
-        w,
-        nxrt_ir::WeightRef::Inline(Arc::new(nxrt_ir::TensorData::from_raw(
-            DataType::Float32,
-            vec![2],
-            vec![0; 8],
-        ))),
-    );
+    for (id, fill) in [(w, 0), (spare, 42)] {
+        graph.set_initializer(
+            id,
+            nxrt_ir::WeightRef::Inline(Arc::new(nxrt_ir::TensorData::from_raw(
+                DataType::Float32,
+                vec![2],
+                vec![fill; 8],
+            ))),
+        );
+    }
     let add = graph.insert_node(Node::new(NodeId(0), "Add", vec![Some(x), Some(w)], vec![a]));
     let mut split = Node::new(NodeId(0), "Split", vec![Some(y)], vec![b, c]);
     split
@@ -2112,12 +2115,12 @@ fn strict_device_port_order_fixture() -> (Graph, SubgraphClaim, nxrt_ir::ValueId
     assert!(owns_initializers);
     assert_eq!(claim.input_values, [x, w, y]);
     assert_eq!(claim.output_values, [a, b, c]);
-    (graph, claim, w)
+    (graph, claim, [w, spare])
 }
 
 #[test]
 fn strict_device_ports_project_declared_order_without_reordering_kernel_slots() {
-    let (graph, mut claim, weight) = strict_device_port_order_fixture();
+    let (graph, mut claim, [weight, spare]) = strict_device_port_order_fixture();
     let nodes = claim.node_ids.clone();
     let [c, a, b] = graph.outputs() else {
         panic!("fixture declares three outputs");
@@ -2135,6 +2138,7 @@ fn strict_device_ports_project_declared_order_without_reordering_kernel_slots() 
     };
     assert_eq!(projected.inputs, [value(*y), value(*x)]);
     assert_eq!(projected.initializers, [value(weight)]);
+    assert!(projected.values[&spare].initializer().unwrap().is_none());
     assert_eq!(projected.outputs, [value(*c), value(*a), value(*b)]);
     let split = &projected.nodes[projected.node_index[&nodes[1]]];
     assert_eq!(split.outputs, [value(*b), value(*c)]);
@@ -2149,8 +2153,30 @@ fn strict_device_ports_project_declared_order_without_reordering_kernel_slots() 
 }
 
 #[test]
+fn strict_device_ports_allow_only_unused_initializers_not_unused_runtime_inputs() {
+    let (mut graph, claim, _) = strict_device_port_order_fixture();
+    let x = claim.input_values[0];
+    graph.set_node_inputs(claim.node_ids[0], vec![Some(x), Some(x)]);
+    crate::abi::device::Partition::new(&graph).expect("unused weights do not require bindings");
+    assert!(crate::abi::device::referenced_initializers(&graph).is_empty());
+    let mut claims = HostSupportInfo {
+        fused_groups: vec![(claim.node_ids, false)],
+    }
+    .into_claims(&graph, EpId(0));
+    crate::abi::device::canonicalize_complete_claim(&graph, &mut claims).unwrap();
+    let projected = HostGraph::new_for_claim(&graph, &claims[0], None, None).unwrap();
+    assert!(projected.initializers.is_empty());
+
+    let unused_input =
+        graph.create_named_value("unused_input", DataType::Float32, static_shape([2]));
+    graph.add_input(unused_input);
+    let error = crate::abi::device::Partition::new(&graph).err().unwrap();
+    assert!(error.to_string().contains("every node and explicit input"));
+}
+
+#[test]
 fn strict_device_ports_reject_incomplete_extra_or_duplicate_claims() {
-    let (graph, claim, weight) = strict_device_port_order_fixture();
+    let (graph, claim, [weight, spare]) = strict_device_port_order_fixture();
     let checked = |bad: &mut [SubgraphClaim], expected: &str| {
         let error = crate::abi::device::canonicalize_complete_claim(&graph, bad).unwrap_err();
         assert!(error.to_string().contains(expected), "{error}");
@@ -2182,6 +2208,11 @@ fn strict_device_ports_reject_incomplete_extra_or_duplicate_claims() {
         ),
         (
             [claim.input_values.as_slice(), &[graph.outputs()[0]]].concat(),
+            claim.output_values.clone(),
+            "claim inputs",
+        ),
+        (
+            [claim.input_values.as_slice(), &[spare]].concat(),
             claim.output_values.clone(),
             "claim inputs",
         ),

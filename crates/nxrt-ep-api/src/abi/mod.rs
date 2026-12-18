@@ -1104,7 +1104,7 @@ impl PluginExecutionPlan {
         check_status(library_path, "OrtEp.GetCapability", status)?;
         support.exclude_runtime_artifacts(graph)?;
         if device_contract.is_some()
-            && !graph.initializers().is_empty()
+            && !device::referenced_initializers(graph).is_empty()
             && !support.owns_initializers_for_complete_claim()
         {
             return Err(device::kernel_error(

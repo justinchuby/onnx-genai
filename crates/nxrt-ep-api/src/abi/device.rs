@@ -579,6 +579,16 @@ pub(super) fn kernel_error(reason: impl std::fmt::Display) -> EpError {
     EpError::KernelFailed(format!("Native plugin device execution: {reason}"))
 }
 
+/// Strict Device contracts are flat; only node operands can reference an initializer.
+pub(super) fn referenced_initializers(graph: &Graph) -> HashSet<ValueId> {
+    graph
+        .nodes()
+        .values()
+        .flat_map(|node| node.input_values())
+        .filter(|id| graph.initializers().contains_key(id))
+        .collect()
+}
+
 /// GetCapability reports node membership, not a positional port ABI. Only an
 /// exact complete Strict Device claim can use the model's declared I/O order.
 pub(super) fn canonicalize_complete_claim(
@@ -605,11 +615,11 @@ pub(super) fn canonicalize_complete_claim(
         graph
             .inputs()
             .iter()
-            .chain(graph.initializers().keys())
-            .copied(),
+            .copied()
+            .chain(referenced_initializers(graph)),
     ) {
         return Err(kernel_error(
-            "strict Device claim inputs do not match the declared inputs and immutable initializers exactly once; check the plugin's complete-graph claim",
+            "strict Device claim inputs do not match the declared inputs and referenced immutable initializers exactly once; check the plugin's complete-graph claim",
         ));
     }
     if !same_unique_members(&claim.output_values, graph.outputs().iter().copied()) {
@@ -910,16 +920,16 @@ impl PartitionTemplate {
                 if reached.insert(id) {
                     pending.extend(graph.node(id).inputs().iter().flatten().copied());
                 }
-            } else {
+            } else if !constants.contains(&value) {
                 used_inputs.insert(value);
             }
         }
         if reached.len() != graph.nodes().len()
-            || used_inputs != inputs.union(&constants).copied().collect()
+            || used_inputs != inputs
             || inputs.iter().any(|&id| !graph.values().contains(id))
         {
             return Err(kernel_error(
-                "the Device outputs must depend on every node, explicit input and initializer; use one closed region or the Host profile",
+                "the Device outputs must depend on every node and explicit input and have no undeclared dependencies; use one closed region or the Host profile",
             ));
         }
         Ok(Self {

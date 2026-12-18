@@ -54,8 +54,9 @@ For a complete strict Device claim, the Native host verifies that the node
 membership and full source boundary match exactly, with no duplicates. The
 Compile projection and invocation then use the model's declared port order,
 not the order in which the claimed nodes encounter their inputs and outputs.
-Provider-owned initializers stay in the Compile projection, not in the
-invocation input list. The plugin still routes its internal kernel slots.
+Referenced provider-owned initializers stay in the Compile projection, not in
+the invocation input list. Unused initializers are not projected or uploaded.
+The plugin still routes its internal kernel slots.
 
 ### Closed rewrites with strict Device initializers
 
