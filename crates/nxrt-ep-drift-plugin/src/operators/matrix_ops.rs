@@ -1,84 +1,87 @@
 use std::sync::{Arc, Mutex};
 
 use nxrt_ep_api::{EpError, Kernel, Result, TensorMut, TensorView};
+use nxrt_ir::linalg_ops::{self, LinalgOp};
+use nxrt_ir::matrix_ops::MatrixOp;
 use nxrt_ir::{DataType, Node, Shape};
 
 use super::{Backend, DeviceGraph, diagnostic, packed_codecs::flat_program, region::builder};
 
 #[derive(Clone, Copy)]
-pub(super) enum Kind {
-    CDist,
-    Inverse,
+pub(super) struct Spec {
+    operation: MatrixOp,
+    name: &'static str,
 }
 
-impl Kind {
-    pub(super) fn of(node: &Node, opset: u64) -> Option<Self> {
-        if node.domain() != "com.microsoft" || opset != 1 {
-            return None;
-        }
-        match node.op_type.as_str() {
-            "CDist" => Some(Self::CDist),
-            "Inverse" => Some(Self::Inverse),
-            _ => None,
-        }
-    }
+fn error(name: &str, reason: impl std::fmt::Display) -> EpError {
+    EpError::KernelFailed(format!("ML Drift {name}: {reason}"))
+}
 
-    fn name(self) -> &'static str {
-        match self {
-            Self::CDist => "CDist",
-            Self::Inverse => "Inverse",
-        }
+impl Spec {
+    pub(super) fn resolve(node: &Node, opset: u64) -> Result<Option<Self>> {
+        let (operation, name) = match (node.domain(), node.op_type.as_str(), opset) {
+            ("com.microsoft", "CDist" | "Inverse", 1) => {
+                let operation =
+                    MatrixOp::from_node(node).map_err(|why| error(&node.op_type, why))?;
+                (operation, operation.name())
+            }
+            (linalg_ops::TORCH_ATEN_DOMAIN, "linalg_inv", linalg_ops::OPSET) => {
+                const NAME: &str = "pkg.torch.aten::linalg_inv";
+                let op = LinalgOp::from_node(node).map_err(|why| error(NAME, why))?;
+                if op != (LinalgOp::Inv { complex: false }) {
+                    return Err(error(
+                        NAME,
+                        "packed complex inputs are unsupported; select an EP that supports complex inverse",
+                    ));
+                }
+                (MatrixOp::Inverse, NAME)
+            }
+            _ => return Ok(None),
+        };
+        Ok(Some(Self { operation, name }))
     }
 
     fn error(self, reason: impl std::fmt::Display) -> EpError {
-        EpError::KernelFailed(format!("ML Drift {}: {reason}", self.name()))
+        error(self.name, reason)
     }
 
-    fn metric(self, node: &Node) -> Result<bool> {
-        match nxrt_ir::matrix_ops::MatrixOp::from_node(node).map_err(|reason| self.error(reason))? {
-            nxrt_ir::matrix_ops::MatrixOp::CDist { euclidean } => Ok(euclidean),
-            nxrt_ir::matrix_ops::MatrixOp::Inverse => Ok(false),
-        }
-    }
-
-    pub(super) fn admit(self, node: &Node, shapes: &[Shape], types: &[DataType]) -> Result<()> {
-        self.metric(node)?;
+    pub(super) fn admit(self, shapes: &[Shape], types: &[DataType]) -> Result<()> {
         let equal = |a: &nxrt_ir::Dim, b: &nxrt_ir::Dim| match (a.as_static(), b.as_static()) {
             (Some(a), Some(b)) => a == b,
             _ => true,
         };
-        match (self, shapes, types) {
-            (Self::CDist, [a, b], [DataType::Float32, DataType::Float32]) if matches!((a.as_slice(), b.as_slice()), ([_, x], [_, y]) if equal(x, y)) => {
+        match (self.operation, shapes, types) {
+            (MatrixOp::CDist { .. }, [a, b], [DataType::Float32, DataType::Float32]) if matches!((a.as_slice(), b.as_slice()), ([_, x], [_, y]) if equal(x, y)) => {
                 Ok(())
             }
-            (Self::Inverse, [x], [DataType::Float32]) if matches!(x.as_slice(), [.., m, n] if equal(m, n)) => {
+            (MatrixOp::Inverse, [x], [DataType::Float32]) if matches!(x.as_slice(), [.., m, n] if equal(m, n)) => {
                 Ok(())
             }
-            (Self::CDist, _, _) => {
+            (MatrixOp::CDist { .. }, _, _) => {
                 Err(self
                     .error("expected FP32 matrices [M,N] and [K,N] with matching feature width"))
             }
-            (Self::Inverse, _, _) => {
-                Err(self.error("expected FP32 input [...,N,N] with square trailing dimensions"))
+            (MatrixOp::Inverse, _, _) => {
+                Err(self.error(format_args!(
+                    "expected FP32 input [...,N,N] with square trailing dimensions, got {types:?} and {shapes:?}"
+                )))
             }
         }
     }
 
-    pub(super) fn prepare(self, node: &Node, backend: Arc<Backend>) -> Result<Box<dyn Kernel>> {
-        Ok(Box::new(MatrixKernel {
-            kind: self,
-            euclidean: self.metric(node)?,
+    pub(super) fn prepare(self, backend: Arc<Backend>) -> Box<dyn Kernel> {
+        Box::new(MatrixKernel {
+            spec: self,
             backend,
             compiled: Mutex::new(None),
-        }))
+        })
     }
 }
 
 struct MatrixKernel {
-    kind: Kind,
-    euclidean: bool,
+    spec: Spec,
     backend: Arc<Backend>,
-    compiled: Mutex<Option<([i32; 4], DeviceGraph)>>,
+    compiled: Mutex<Option<([i32; 3], DeviceGraph)>>,
 }
 
 fn product(shape: &[usize]) -> Option<usize> {
@@ -93,7 +96,8 @@ fn product(shape: &[usize]) -> Option<usize> {
 
 impl Kernel for MatrixKernel {
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
-        let fail = |reason| self.kind.error(reason);
+        let operation = self.spec.operation;
+        let fail = |reason| self.spec.error(reason);
         let [output] = outputs else {
             return Err(fail("expected a single output"));
         };
@@ -115,8 +119,8 @@ impl Kernel for MatrixKernel {
             return Err(fail("expected a dense host-visible FP32 output"));
         }
         output.validate()?;
-        let [first, second, width] = match (self.kind, inputs) {
-            (Kind::CDist, [a, b]) => match (a.shape, b.shape) {
+        let [first, second, width] = match (operation, inputs) {
+            (MatrixOp::CDist { .. }, [a, b]) => match (a.shape, b.shape) {
                 ([m, n], [k, other]) if n == other && output.shape == [*m, *k] => [*m, *k, *n],
                 _ => {
                     return Err(fail(
@@ -124,7 +128,7 @@ impl Kernel for MatrixKernel {
                     ));
                 }
             },
-            (Kind::Inverse, [x]) => match x.shape {
+            (MatrixOp::Inverse, [x]) => match x.shape {
                 [prefix @ .., m, n] if m == n && output.shape == x.shape => [
                     product(prefix).ok_or_else(|| fail("batch count overflows"))?,
                     *n,
@@ -143,30 +147,27 @@ impl Kernel for MatrixKernel {
         }
         let addressable =
             |shape: &[usize]| product(shape).is_some_and(|n| n <= (i32::MAX - 3) as usize);
-        let fits = match self.kind {
-            Kind::CDist => {
+        let fits = match operation {
+            MatrixOp::CDist { .. } => {
                 addressable(&[first, width])
                     && addressable(&[second, width])
                     && addressable(&[first, second])
             }
-            Kind::Inverse => addressable(&[first, second, second, 2]) && addressable(&[first, 4]),
+            MatrixOp::Inverse => {
+                addressable(&[first, second, second, 2]) && addressable(&[first, 4])
+            }
         };
         if !fits {
             return Err(fail(
                 "matrix geometry exceeds GPU addressing limits; reduce matrix size or batch",
             ));
         }
-        if matches!(self.kind, Kind::CDist) && width == 0 {
+        if matches!(operation, MatrixOp::CDist { .. }) && width == 0 {
             // SAFETY: output validation established a writable dense span.
             unsafe { std::ptr::write_bytes(output.data_ptr_mut::<u8>(), 0, output.byte_size()) };
             return Ok(());
         }
-        let key = [
-            first as i32,
-            second as i32,
-            width as i32,
-            i32::from(self.euclidean),
-        ];
+        let key = [first as i32, second as i32, width as i32];
         let mut compiled = self
             .compiled
             .lock()
@@ -175,15 +176,17 @@ impl Kernel for MatrixKernel {
         let graph = match compiled.as_ref() {
             Some((cached, graph)) if cached == &key => graph,
             _ => {
-                let handle = match self.kind {
-                    Kind::CDist => builder::pairwise_distance(
+                let handle = match operation {
+                    MatrixOp::CDist { euclidean } => builder::pairwise_distance(
                         &self.backend.builder_api,
                         key[0],
                         key[1],
                         key[2],
-                        &distance_shader(key[1], key[2], self.euclidean),
+                        &distance_shader(key[1], key[2], euclidean),
                     )?,
-                    Kind::Inverse => compile_inverse(&self.backend.builder_api, key[0], key[1])?,
+                    MatrixOp::Inverse => {
+                        compile_inverse(&self.backend.builder_api, key[0], key[1])?
+                    }
                 };
                 &compiled
                     .insert((
@@ -205,9 +208,9 @@ impl Kernel for MatrixKernel {
             *source = ptr.cast();
         }
         let mut batch_status = Vec::<i32>::new();
-        if matches!(self.kind, Kind::Inverse) {
+        if matches!(operation, MatrixOp::Inverse) {
             batch_status.try_reserve_exact(first).map_err(|e| {
-                self.kind
+                self.spec
                     .error(format_args!("cannot allocate inverse status: {e}"))
             })?;
             batch_status.resize(first, 0);
@@ -217,14 +220,14 @@ impl Kernel for MatrixKernel {
             return Err(fail("FP32 output storage is not aligned"));
         }
         let destinations = [destination.cast(), batch_status.as_mut_ptr().cast()];
-        let (sources, destinations) = match self.kind {
-            Kind::CDist => (&sources[..], &destinations[..1]),
-            Kind::Inverse => (&sources[..1], &destinations[..]),
+        let (sources, destinations) = match operation {
+            MatrixOp::CDist { .. } => (&sources[..], &destinations[..1]),
+            MatrixOp::Inverse => (&sources[..1], &destinations[..]),
         };
         // SAFETY: all pointers span the corresponding ports and the device call is synchronous.
         let result = unsafe { graph.handle.run(sources, destinations, &mut error) };
         if result != 0 {
-            return Err(diagnostic(self.kind.name(), &error));
+            return Err(diagnostic(self.spec.name, &error));
         }
         if let Some((matrix, reason)) = batch_status
             .into_iter()
@@ -237,7 +240,7 @@ impl Kernel for MatrixKernel {
                 _ => "elimination exceeded finite FP32 range",
             };
             return Err(self
-                .kind
+                .spec
                 .error(format_args!("batch matrix {matrix}: {reason}")));
         }
         Ok(())
@@ -502,7 +505,7 @@ fn compile_inverse(
         )?;
         previous = Some(pivot);
     }
-    let previous = previous.ok_or_else(|| Kind::Inverse.error("matrix order must be positive"))?;
+    let previous = previous.ok_or_else(|| error("Inverse", "matrix order must be positive"))?;
     let output = builder.named_shader_grid(
         [(c"tableau", tableau)],
         matrix,
@@ -516,4 +519,37 @@ fn compile_inverse(
         &program(status_grid, &[GATHER_STATUS], 0),
     )?;
     builder.finish(&[output, status])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nxrt_ir::{Attribute, NodeId, ValueId, static_shape};
+
+    #[test]
+    fn aten_inverse_claims_only_implemented_real_fp32_contract() {
+        let mut node = Node::new(
+            NodeId(0),
+            "linalg_inv",
+            vec![Some(ValueId(0))],
+            vec![ValueId(1)],
+        );
+        node.set_domain(linalg_ops::TORCH_ATEN_DOMAIN);
+        assert!(
+            Spec::resolve(&node, linalg_ops::OPSET + 1)
+                .unwrap()
+                .is_none()
+        );
+        node.attributes.insert("complex".into(), Attribute::Int(0));
+        let spec = Spec::resolve(&node, linalg_ops::OPSET).unwrap().unwrap();
+        let shape = [static_shape([2, 2, 2])];
+        spec.admit(&shape, &[DataType::Float32]).unwrap();
+        let error = spec.admit(&shape, &[DataType::Float64]).unwrap_err();
+        assert!(error.to_string().contains("expected FP32"));
+        node.attributes.insert("complex".into(), Attribute::Int(1));
+        let result = Spec::resolve(&node, linalg_ops::OPSET);
+        assert!(
+            matches!(result, Err(error) if error.to_string().contains("packed complex inputs"))
+        );
+    }
 }

@@ -1810,16 +1810,23 @@ impl ExecutionProvider for DriftProvider {
                 output_layouts: vec![TensorLayout::contiguous()],
             };
         }
-        if let Some(kind) = matrix_ops::Kind::of(node, opset) {
-            if let Err(error) = kind.admit(node, shapes, dtypes) {
-                return KernelMatch::unsupported(error.to_string());
+        match matrix_ops::Spec::resolve(node, opset) {
+            Ok(Some(spec)) => {
+                if let Err(error) = spec.admit(shapes, dtypes) {
+                    return KernelMatch::unsupported(error.to_string());
+                }
+                return KernelMatch::Supported {
+                    workspace_planning: WorkspacePlanning::Metadata,
+                    cost: nxrt_ep_api::Cost::ZERO,
+                    required_input_layouts: Some(vec![
+                        TensorLayout::contiguous();
+                        node.inputs().len()
+                    ]),
+                    output_layouts: vec![TensorLayout::contiguous()],
+                };
             }
-            return KernelMatch::Supported {
-                workspace_planning: WorkspacePlanning::Metadata,
-                cost: nxrt_ep_api::Cost::ZERO,
-                required_input_layouts: Some(vec![TensorLayout::contiguous(); node.inputs().len()]),
-                output_layouts: vec![TensorLayout::contiguous()],
-            };
+            Ok(None) => {}
+            Err(error) => return KernelMatch::unsupported(error.to_string()),
         }
         if let Some(config) = attention_vjp::config(node, opset) {
             if let Err(error) = attention_vjp::admit(&config, node, shapes, dtypes) {
@@ -2579,8 +2586,8 @@ impl ExecutionProvider for DriftProvider {
         if node.is_default_domain() && node.op_type == tfidf::OP && opset >= 9 {
             return tfidf::prepare(node, Arc::clone(&self.backend));
         }
-        if let Some(kind) = matrix_ops::Kind::of(node, opset) {
-            return kind.prepare(node, Arc::clone(&self.backend));
+        if let Some(spec) = matrix_ops::Spec::resolve(node, opset)? {
+            return Ok(spec.prepare(Arc::clone(&self.backend)));
         }
         if let Some(config) = attention_vjp::config(node, opset) {
             return Ok(attention_vjp::prepare(

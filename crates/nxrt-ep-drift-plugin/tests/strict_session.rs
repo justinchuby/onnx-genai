@@ -8347,7 +8347,8 @@ fn check_cdist_and_inverse(
                 .insert("metric".into(), Attribute::String(metric.into()));
         }
         graph.insert_node(op);
-        let mut session = build(graph)?;
+        let mut session = build(graph)
+            .with_context(|| format!("build strict CDist session for metric {metric:?}"))?;
         let assert_case = |session: &mut InferenceSession,
                            a: Tensor,
                            b: Tensor,
@@ -8425,7 +8426,7 @@ fn check_cdist_and_inverse(
         graph.insert_node(op);
         graph
     };
-    let mut session = build(inverse_graph())?;
+    let mut session = build(inverse_graph()).context("build strict Inverse session")?;
     for (batch, order, x) in [
         (2, 2, vec![0., 2., 1., 3., 4., 7., 2., 6.]),
         (1, 3, vec![0., 2., 1., 0., 1., 3., 2., 4., 5.]),
@@ -8467,9 +8468,10 @@ fn check_cdist_and_inverse(
         )?;
         let error = session.run(&[("x", &x)]).unwrap_err();
         let expected = format!("batch matrix 1: {reason}");
+        let message = error.to_string();
         anyhow::ensure!(
-            error.to_string().contains(&expected),
-            "Inverse must report the failing matrix: {error}"
+            message.contains("pkg.torch.aten::linalg_inv") && message.contains(&expected),
+            "Lowered Inverse must report the failing matrix: {error}"
         );
     }
     println!(
@@ -19271,6 +19273,12 @@ fn strict_projection_accounting() -> anyhow::Result<()> {
 #[ignore = "requires built Drift plugin and native backend libraries"]
 fn strict_rms_admission() -> anyhow::Result<()> {
     check_packed_rms_normalization(strict_test_builder()?)
+}
+
+#[test]
+#[ignore = "requires built Drift plugin and native backend libraries"]
+fn strict_cdist_and_inverse() -> anyhow::Result<()> {
+    check_cdist_and_inverse(strict_test_builder()?)
 }
 
 #[test]
