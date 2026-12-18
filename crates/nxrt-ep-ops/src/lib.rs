@@ -23,6 +23,7 @@
 pub mod arithmetic;
 pub mod block_dequant;
 pub mod compressed_sparse_attention;
+pub mod constant;
 pub mod dsa_index_select;
 pub mod gather;
 pub mod host_predicates;

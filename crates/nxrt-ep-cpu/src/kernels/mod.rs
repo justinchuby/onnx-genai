@@ -792,7 +792,8 @@ pub mod cast;
 pub mod causal_conv;
 pub mod compress;
 pub mod concat;
-pub mod constant;
+#[cfg(test)]
+mod constant;
 pub mod constant_of_shape;
 pub mod contrib_fused;
 pub mod dense_elementwise;
@@ -2063,7 +2064,7 @@ pub(crate) fn build_cpu_registry_with_resources(
     rec.register(
         OpKey::new("Constant", "", 1),
         nxrt_ep_api::WorkspacePlanning::None,
-        Box::new(constant::ConstantFactory),
+        Box::new(nxrt_ep_ops::constant::ConstantFactory),
     );
     // GEMM.
     rec.register(
