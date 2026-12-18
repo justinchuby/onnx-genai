@@ -479,9 +479,7 @@ fn admits_source_node<'g>(
             || matmul_result_is_shape_only(graph, effective);
     }
     if effective.op_type == "Pad" {
-        return graph_pad_fill(graph, effective, version).is_ok()
-            && has_static_int64_param(graph, effective, 1)
-            && has_static_int64_param(graph, effective, 3);
+        return GraphPadPlan::parse(graph, effective, version).is_ok();
     }
     if effective.op_type == "Transpose"
         && effective
@@ -8233,6 +8231,188 @@ fn graph_pad_fill(graph: &Graph, node: &Node, opset: u64) -> Result<u32> {
         .map_err(|_| unsupported(node, "invalid Pad fill storage"))
 }
 
+fn graph_pad_ints(graph: &Graph, node: &Node, slot: usize) -> Result<Vec<i64>> {
+    let literal_error = match constant_i64(graph, node, slot) {
+        Ok(values) => return Ok(values),
+        Err(error) => error,
+    };
+    let Some(value) = node.inputs().get(slot).copied().flatten() else {
+        return Err(literal_error);
+    };
+    // Prove only the bounded shape-parameter cone. Shape reads its operand's
+    // metadata, so its operand is a boundary, not a foldable weight program.
+    const MAX_NODES: usize = 128;
+    let mut pending = vec![value];
+    let mut nodes = BTreeSet::new();
+    let mut boundary = BTreeSet::new();
+    let mut uses_shape = false;
+    while let Some(value) = pending.pop() {
+        use nxrt_ir::Dim;
+        let info = graph.value(value);
+        let small = match info.tensor_shape().map(Vec::as_slice) {
+            Some([]) => true,
+            Some([Dim::Static(n)]) => *n <= nxrt_shape_inference::MAX_SHAPE_DATA_ELEMS,
+            _ => false,
+        };
+        if !small || info.dtype() != DataType::Int64 {
+            return Err(literal_error);
+        }
+        if graph.is_constant_initializer(value) {
+            if !matches!(graph.initializer(value), Some(WeightRef::Inline(tensor))
+                if tensor.data.len() <= 8 * nxrt_shape_inference::MAX_SHAPE_DATA_ELEMS)
+            {
+                return Err(literal_error);
+            }
+            boundary.insert(value);
+            continue;
+        }
+        let Some(id) = info.producer() else {
+            return Err(literal_error);
+        };
+        if !nodes.insert(id) {
+            continue;
+        }
+        let producer = graph.node(id);
+        if nodes.len() > MAX_NODES
+            || producer.inputs().len() > MAX_NODES
+            || !producer.is_default_domain()
+            || !producer.overload.is_empty()
+            || producer.has_runtime_artifact()
+            || producer.outputs() != [Some(value)]
+        {
+            return Err(literal_error);
+        }
+        if producer.op_type == "Shape" {
+            let [Some(data)] = producer.inputs() else {
+                return Err(literal_error);
+            };
+            boundary.insert(*data);
+            uses_shape = true;
+        } else {
+            pending.extend(producer.input_values());
+        }
+    }
+    // The whole-graph compiler already runs ConstantFolding for Shape cones.
+    if !uses_shape {
+        return Err(literal_error);
+    }
+    let boundary: Vec<_> = boundary
+        .into_iter()
+        .filter(|&id| {
+            graph
+                .value(id)
+                .producer()
+                .is_none_or(|id| !nodes.contains(&id))
+        })
+        .collect();
+    let mut proof = graph
+        .isolate_region(&nodes.into_iter().collect::<Vec<_>>(), &boundary, &[value])
+        .map_err(|error| unsupported(node, error))?;
+    proof.set_inputs(
+        boundary
+            .into_iter()
+            .filter(|&id| !graph.is_constant_initializer(id))
+            .collect(),
+    );
+    ConstantFolding
+        .run(&mut proof, &PassContext::new())
+        .map_err(|error| unsupported(node, error))?;
+    constant_i64(&proof, node, slot)
+}
+
+struct GraphPadPlan {
+    fill: u32,
+    wire: Option<([i32; 4], [i32; 4])>,
+}
+
+impl GraphPadPlan {
+    fn parse(graph: &Graph, node: &Node, opset: u64) -> Result<Self> {
+        use nxrt_ir::Dim;
+        let fill = graph_pad_fill(graph, node, opset)?;
+        let input = graph.value(node.inputs()[0].expect("validated Pad input"));
+        let output = graph.value(node.outputs()[0].expect("validated Pad output"));
+        let (Some(input), Some(output)) = (input.tensor_shape(), output.tensor_shape()) else {
+            return Err(unsupported(node, "Pad requires ranked input and output"));
+        };
+        let rank = input.len();
+        if output.len() != rank {
+            return Err(unsupported(node, "Pad must preserve rank"));
+        }
+        let pads = graph_pad_ints(graph, node, 1)?;
+        let axes = if node.inputs().get(3).is_some_and(Option::is_some) {
+            let axes = graph_pad_ints(graph, node, 3)?;
+            nxrt_ir::squeeze::normalize_axes(&axes, rank)
+                .map_err(|error| unsupported(node, error))?
+        } else {
+            (0..rank).collect()
+        };
+        if pads.len() != axes.len() * 2 {
+            return Err(unsupported(
+                node,
+                "Pad needs one before/after extent per axis",
+            ));
+        }
+        let mut per_axis = vec![(0, 0); rank];
+        let extent = |pad| {
+            i32::try_from(pad)
+                .ok()
+                .filter(|&n| n >= 0)
+                .ok_or_else(|| unsupported(node, "Pad requires nonnegative i32 extents"))
+        };
+        for (index, axis) in axes.iter().copied().enumerate() {
+            per_axis[axis] = (extent(pads[index])?, extent(pads[axes.len() + index])?);
+        }
+        for (axis, (&(lo, hi), (&input, &output))) in
+            per_axis.iter().zip(input.iter().zip(output)).enumerate()
+        {
+            let extra = (lo as usize) + (hi as usize);
+            let minimum = input.as_static().unwrap_or(0).saturating_add(extra);
+            if minimum > i32::MAX as usize
+                || output
+                    .as_static()
+                    .is_some_and(|size| size > i32::MAX as usize)
+            {
+                return Err(unsupported(
+                    node,
+                    format!("padded extent on axis {axis} exceeds i32"),
+                ));
+            }
+            if let Dim::Static(size) = output
+                && (size < minimum || (input.is_static() && size != minimum))
+            {
+                return Err(unsupported(
+                    node,
+                    "Pad output shape differs from the declaration",
+                ));
+            }
+        }
+        let wire = if input.contains(&Dim::Static(0)) || per_axis.iter().all(|&p| p == (0, 0)) {
+            None
+        } else {
+            let kept = output
+                .iter()
+                .filter(|&&dim| rank <= 4 || dim != Dim::Static(1))
+                .count();
+            if kept > 4 {
+                return Err(unsupported(node, "Pad output exceeds four non-unit axes"));
+            }
+            let (mut before, mut after) = ([0; 4], [0; 4]);
+            let mut slot = 4 - kept;
+            for (&dim, (lo, hi)) in output.iter().zip(per_axis) {
+                if rank <= 4 || dim != Dim::Static(1) {
+                    before[slot] = lo;
+                    after[slot] = hi;
+                    slot += 1;
+                } else if lo != 0 || hi != 0 {
+                    return Err(unsupported(node, "Pad cannot pad a dropped unit axis"));
+                }
+            }
+            Some((before, after))
+        };
+        Ok(Self { fill, wire })
+    }
+}
+
 fn emit_pad(
     graph: &Graph,
     builder: &mut Builder,
@@ -8242,59 +8422,12 @@ fn emit_pad(
     output: ValueId,
     opset: u64,
 ) -> Result<Value> {
-    let fill = graph_pad_fill(graph, node, opset)?;
-    let pads = constant_i64(graph, node, 1)?;
-    let axes = if node.inputs().get(3).is_some_and(Option::is_some) {
-        let axes = constant_i64(graph, node, 3)?;
-        nxrt_ir::squeeze::normalize_axes(&axes, shape.len())
-            .map_err(|error| unsupported(node, error))?
-    } else {
-        (0..shape.len()).collect()
-    };
-    if pads.len() != axes.len() * 2 {
-        return Err(unsupported(
-            node,
-            "Pad needs one before/after extent per axis",
-        ));
-    }
-    let mut result = shape.to_vec();
-    let mut per_axis = vec![(0i32, 0i32); shape.len()];
-    for (slot, axis) in axes.iter().copied().enumerate() {
-        let extent = |pad| {
-            i32::try_from(pad)
-                .ok()
-                .filter(|&n| n >= 0)
-                .ok_or_else(|| unsupported(node, "Pad requires nonnegative i32 extents"))
-        };
-        let lo = extent(pads[slot])?;
-        let hi = extent(pads[axes.len() + slot])?;
-        per_axis[axis] = (lo, hi);
-        result[axis] += lo as usize + hi as usize;
-    }
-    if result != logical_shape(graph, output)? {
-        return Err(unsupported(
-            node,
-            "Pad output shape differs from the declaration",
-        ));
-    }
-    match input {
-        Some(input) if result == shape => Ok(input.clone()),
-        Some(input) => {
-            let kept = retained_axes(&result);
-            if kept.len() > 4 {
-                return Err(unsupported(node, "Pad output exceeds four non-unit axes"));
-            }
-            let (mut before, mut after) = ([0; 4], [0; 4]);
-            for (axis, &(lo, hi)) in per_axis.iter().enumerate() {
-                if let Some(slot) = kept.iter().position(|&k| k == axis) {
-                    let wire = 4 - kept.len() + slot;
-                    before[wire] = lo;
-                    after[wire] = hi;
-                } else if lo != 0 || hi != 0 {
-                    return Err(unsupported(node, "Pad cannot pad a dropped unit axis"));
-                }
-            }
+    let GraphPadPlan { fill, wire } = GraphPadPlan::parse(graph, node, opset)?;
+    match (input, wire) {
+        (Some(input), None) => Ok(input.clone()),
+        (Some(input), Some((before, after))) => {
             let aligned = if shape.len() > 4 {
+                let result = logical_shape(graph, output)?;
                 let wire = aligned_wire(shape, &result)
                     .ok_or_else(|| unsupported(node, "Pad input alignment exceeds BHWC limits"))?;
                 if input.shape() == wire {
@@ -8313,7 +8446,7 @@ fn emit_pad(
                 builder.reshape(&padded, target)
             }
         }
-        None => {
+        (None, _) => {
             let target = tensor(graph, output)?;
             let scalar =
                 builder.constant(Tensor::new([1; 4], Scalar::F32)?, &fill.to_le_bytes())?;
@@ -13814,6 +13947,73 @@ fn scatter_can_read_an_index_view_with_an_observable_expand() {
         Some((scalar, expanded, false))
     );
     assert!(reads_scatter_index(&graph, graph.node(NodeId(1)), expanded));
+}
+
+#[cfg(test)]
+#[test]
+fn graph_pad_plan_proves_shape_derived_extents_and_axes() {
+    use nxrt_ir::{Attribute, Dim, static_shape};
+
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    let rows = Dim::Symbolic(graph.intern_symbol("rows"));
+    let x = graph.create_value(DataType::Float32, vec![rows, Dim::Static(2)]);
+    let witness = graph.create_value(DataType::Float32, static_shape([1]));
+    let y = graph.create_value(DataType::Float32, vec![rows, Dim::Static(3)]);
+    graph.set_inputs(vec![x, witness]);
+    graph.set_outputs(vec![y]);
+    let zero = graph.create_value(DataType::Int64, static_shape([1]));
+    graph.set_initializer(
+        zero,
+        WeightRef::Inline(
+            nxrt_ir::TensorData::from_raw(DataType::Int64, vec![1], 0_i64.to_le_bytes().to_vec())
+                .into(),
+        ),
+    );
+    let axes = graph.create_value(DataType::Int64, static_shape([1]));
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "Shape",
+        vec![Some(witness)],
+        vec![axes],
+    ));
+    let pads = graph.create_value(DataType::Int64, static_shape([2]));
+    let mut concat = Node::new(
+        NodeId(0),
+        "Concat",
+        vec![Some(zero), Some(axes)],
+        vec![pads],
+    );
+    concat.attributes.insert("axis".into(), Attribute::Int(0));
+    let concat = graph.insert_node(concat);
+    let pad = graph.insert_node(Node::new(
+        NodeId(0),
+        "Pad",
+        vec![Some(x), Some(pads), None, Some(axes)],
+        vec![y],
+    ));
+    let plan = GraphPadPlan::parse(&graph, graph.node(pad), 29).unwrap();
+    assert_eq!(plan.wire, Some(([0; 4], [0, 0, 0, 1])));
+    assert!(admits_source(&graph));
+
+    let negative = graph.create_value(DataType::Int64, static_shape([1]));
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "Sub",
+        vec![Some(zero), Some(axes)],
+        vec![negative],
+    ));
+    graph.replace_input(concat, 0, Some(negative));
+    graph.value_mut(y).set_dim(1, Dim::Static(2));
+    assert!(
+        !admits_source(&graph),
+        "folded negative Pad must use standalone"
+    );
+
+    graph.replace_input(concat, 0, Some(zero));
+    graph.value_mut(witness).set_dim(0, Dim::Static(2));
+    graph.value_mut(y).set_dim(1, Dim::Static(4));
+    assert!(!admits_source(&graph), "folded axis must be in range");
 }
 
 #[cfg(test)]

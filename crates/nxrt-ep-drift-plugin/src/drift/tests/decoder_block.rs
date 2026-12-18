@@ -2084,12 +2084,16 @@ fn metal_v5_whole_graph_casts_internal_bool_mask() -> anyhow::Result<()> {
 #[test]
 #[ignore = "requires the primitive Drift Metal backend"]
 fn metal_v5_whole_graph_constant_pad() -> anyhow::Result<()> {
-    check_whole_graph_constant_pad(2)?;
-    check_whole_graph_constant_pad(0)
+    for width in [2, 0] {
+        for shape_derived in [false, true] {
+            check_whole_graph_constant_pad(width, shape_derived)?;
+        }
+    }
+    Ok(())
 }
 
-fn check_whole_graph_constant_pad(width: usize) -> anyhow::Result<()> {
-    use nxrt_ir::{DataType, Node, NodeId, TensorData, WeightRef, static_shape};
+fn check_whole_graph_constant_pad(width: usize, shape_derived: bool) -> anyhow::Result<()> {
+    use nxrt_ir::{Attribute, DataType, Node, NodeId, TensorData, WeightRef, static_shape};
     use std::sync::Arc;
     let device = metal_device()?;
     let mut graph = ir();
@@ -2098,17 +2102,34 @@ fn check_whole_graph_constant_pad(width: usize) -> anyhow::Result<()> {
     let output = graph.create_value(DataType::Float32, static_shape([2, width + 3]));
     let pads = graph.create_value(DataType::Int64, static_shape([4]));
     let fill = graph.create_value(DataType::Float32, static_shape([]));
-    graph.set_initializer(
-        pads,
-        WeightRef::Inline(Arc::new(TensorData::from_raw(
-            DataType::Int64,
-            vec![4],
-            [0_i64, 1, 0, 2]
-                .into_iter()
-                .flat_map(i64::to_le_bytes)
-                .collect(),
-        ))),
-    );
+    let ints = |graph: &mut nxrt_ir::Graph, id, values: &[i64]| {
+        graph.set_initializer(
+            id,
+            WeightRef::Inline(Arc::new(TensorData::from_raw(
+                DataType::Int64,
+                vec![values.len()],
+                values.iter().flat_map(|&v| v.to_le_bytes()).collect(),
+            ))),
+        );
+    };
+    if shape_derived {
+        let prefix = graph.create_value(DataType::Int64, static_shape([3]));
+        ints(&mut graph, prefix, &[0, 1, 0]);
+        let rows = graph.create_value(DataType::Int64, static_shape([1]));
+        let mut shape = Node::new(NodeId(0), "Shape", vec![Some(input)], vec![rows]);
+        shape.attributes.insert("end".into(), Attribute::Int(1));
+        graph.insert_node(shape);
+        let mut concat = Node::new(
+            NodeId(0),
+            "Concat",
+            vec![Some(prefix), Some(rows)],
+            vec![pads],
+        );
+        concat.attributes.insert("axis".into(), Attribute::Int(0));
+        graph.insert_node(concat);
+    } else {
+        ints(&mut graph, pads, &[0, 1, 0, 2]);
+    }
     graph.set_initializer(
         fill,
         WeightRef::Inline(Arc::new(TensorData::from_raw(
@@ -2131,6 +2152,11 @@ fn check_whole_graph_constant_pad(width: usize) -> anyhow::Result<()> {
         vec![Some(padded)],
         vec![output],
     ));
+    assert!(
+        crate::drift::graph::admits_source(&graph),
+        "{}",
+        crate::drift::graph::diagnose_source_rejection(&graph)
+    );
     let executable = crate::drift::graph::compile(&device, &graph)?;
     let mut values = vec![vec![1., 2., 3., 4.], vec![0.; 2 * (width + 3)]];
     let inputs = if width == 0 { &[][..] } else { &[0][..] };

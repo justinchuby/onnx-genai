@@ -39,8 +39,9 @@ stay inside the fused region. The packed bank's byte length must be divisible
 by four and at most `i32::MAX - 3` for signed shader indexing. The route table
 must be nonempty whenever the partition has an output to compute. Projections
 with the `-1` skip contract, dense banks, or decoded banks with outside uses
-go through ordinary partitioning instead. So does `Pad` with a runtime fill:
-whole-graph constant `Pad` requires an immutable FP32 fill scalar or no fill input.
+go through ordinary partitioning instead. Whole-graph constant `Pad` requires
+an immutable FP32 fill scalar (or no fill), known axes, and provably nonnegative
+extents. Cropping and unproved parameters use ordinary partitioning.
 
 ## Verify on Metal
 
