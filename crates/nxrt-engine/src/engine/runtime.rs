@@ -474,14 +474,40 @@ impl Engine {
             options: request.request.options.clone(),
         };
         self.with_native_parameter_bindings(bindings, |engine| {
-            engine.generate_native_cold_with_callback_with_bound_adapters(
+            let media = engine
+                ._prepared_model
+                .as_ref()
+                .and_then(|model| model.image_input_contract())
+                .is_some_and(|contract| request.inputs.contains_key(contract.encoded_input));
+            let invocation_owner = if media {
+                anyhow::ensure!(
+                    !engine.native_active_session.is_some_and(|id| {
+                        engine.native_default_session != Some(id)
+                            && engine.native_session.as_ref().is_some_and(|native| {
+                                native.current_len() != 0 && !native.supports_past_snapshots()
+                            })
+                    }),
+                    "paired media generation cannot replace the active named Native device state; close the conversation or use a separate worker for stateless media"
+                );
+                Some(engine.create_native_session_state()?)
+            } else {
+                None
+            };
+            let result = engine.generate_native_cold_with_callback_with_bound_adapters(
                 generation,
                 policy,
                 control.as_ref(),
                 admission_callback,
                 callback,
-                Some(request),
-            )
+                Some((request, invocation_owner)),
+            );
+            if let Some(id) = invocation_owner {
+                engine.native_sessions.remove(&id);
+                if engine.native_active_session == Some(id) {
+                    engine.native_active_session = None;
+                }
+            }
+            result
         })
     }
 
@@ -493,8 +519,10 @@ impl Engine {
         control: Option<&crate::pipeline::GenerationControl>,
         mut admission_callback: Option<&mut dyn FnMut()>,
         callback: Option<&mut GenerateTokenCallback<'_>>,
-        mut pipeline_request: Option<PipelineGenerateRequest>,
+        pipeline: Option<(PipelineGenerateRequest, Option<SessionId>)>,
     ) -> anyhow::Result<GenerateResult> {
+        let (mut pipeline_request, invocation_owner) =
+            pipeline.map_or((None, None), |(request, owner)| (Some(request), owner));
         self.workflow.discard_committed_output_publications();
         self.resolve_native_speculation_options(&mut request.options);
         reject_native_request_speculation(&request.options)?;
@@ -558,7 +586,10 @@ impl Engine {
             "workflow producer inputs require ordinary per-step Native decode; disable speculative token blocks for this request"
         );
         // Cold describes input reuse, not retirement of newly evaluated state.
-        let retained = self.default_native_session()?;
+        let retained = match invocation_owner {
+            Some(owner) => owner,
+            None => self.default_native_session()?,
+        };
         let next_version = self.next_native_commit_version(retained)?;
         let scheduler_session_id = retained;
         // Admit isolated proposer storage before reset/workspace preparation.
@@ -895,11 +926,15 @@ impl Engine {
             if let Some(control) = control {
                 control.require_commit()?;
             }
-            let history = self.admit_native_token_history(
-                chain.allocation_scope().clone(),
-                &prompt_tokens,
-                &result.token_ids,
-            )?;
+            let history = if invocation_owner.is_some() {
+                TokenIds::default()
+            } else {
+                self.admit_native_token_history(
+                    chain.allocation_scope().clone(),
+                    &prompt_tokens,
+                    &result.token_ids,
+                )?
+            };
             result.prepare_history(history)
         });
         super::turn_lifecycle::resolve_turn(
@@ -910,12 +945,20 @@ impl Engine {
             result,
             |engine, turn, prepared| {
                 let committed = turn.commit()?;
-                engine
-                    .native_sessions
-                    .get_mut(&retained)
-                    .expect("exclusive Native commit retains its logical owner")
-                    .commit_version = next_version;
+                if invocation_owner.is_none() {
+                    engine
+                        .native_sessions
+                        .get_mut(&retained)
+                        .expect("exclusive Native commit retains its logical owner")
+                        .commit_version = next_version;
+                }
                 let (mut result, history, map) = prepared.complete(committed)?;
+                if invocation_owner.is_some() {
+                    // This decoder boundary contains media rows, not a
+                    // token-only prefix. Never publish it to the request cache.
+                    result.retained_cache_tokens = 0;
+                    return Ok((result, ()));
+                }
                 let stamp = engine.touch_native_session();
                 let state = engine
                     .native_sessions
