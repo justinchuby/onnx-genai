@@ -54,10 +54,12 @@ static SIBLING_PROJECTION: LazyLock<RecognitionRule> = LazyLock::new(|| {
 const PROJECTION_FUSION_ENV: &str = "ONNX_GENAI_PROJECTION_FUSION";
 const MICROSOFT_DOMAIN: &str = "com.microsoft";
 
-/// The CPU's packed arithmetic policy from the shared
+/// The CPU's packed arithmetic policy for an explicit
 /// [`nxrt_optimizer::quantized_matmul::PACKED_ACTIVATION_ARITHMETIC_ENV`]
-/// opt-in: q8_k lowers Q4_K/Q5_K/Q6_K to ggml Q8_K integer activation dots and
+/// value: q8_k lowers Q4_K/Q5_K/Q6_K to ggml Q8_K integer activation dots and
 /// q8_0 lowers Q4_0/Q5_0/Q8_0 to per-32 f16-scale Q8_0 activation dots.
+/// Sessions read the variable once through `PackedArithmeticPolicy::from_env`.
+#[cfg(test)]
 fn packed_arithmetic_policy(
     value: Option<std::ffi::OsString>,
 ) -> Result<Option<nxrt_optimizer::quantized_matmul::PackedArithmeticPolicy>, String> {
@@ -132,9 +134,9 @@ pub(crate) fn cpu_compute_optimization_passes() -> Vec<Box<dyn OptimizationPass>
     // Preserve immutable quantized RHS topology before generic MatMul+Add
     // becomes FusedMatMulBias. Packed bases keep two inputs and the original
     // Add, including its broadcasting and overlay/base-output identity.
-    let packed_arithmetic = match packed_arithmetic_policy(std::env::var_os(
-        nxrt_optimizer::quantized_matmul::PACKED_ACTIVATION_ARITHMETIC_ENV,
-    )) {
+    let packed_arithmetic = match nxrt_optimizer::quantized_matmul::PackedArithmeticPolicy::from_env(
+        crate::kernels::block_quantized_matmul::implements_packed_arithmetic,
+    ) {
         Ok(policy) => policy,
         Err(message) => {
             passes.push(Box::new(
