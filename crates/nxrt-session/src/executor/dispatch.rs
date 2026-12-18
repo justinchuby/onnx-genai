@@ -1630,7 +1630,7 @@ impl Executor {
         }
         // Fixed-capacity KV for the default-domain Attention op, and for a
         // decomposed attention's plain-`Concat` KV-cache append (see
-        // `geometry::is_kv_cache_growth_concat`). Both present outputs are
+        // `geometry::is_boundary_state_append`). Both present outputs are
         // consumer-less graph outputs bound to a growing device cache; the two
         // branches below correct for that binding, but via different targets
         // (`output_shapes` for `Attention`, `resolved` for the `Concat` case —
@@ -1662,12 +1662,12 @@ impl Executor {
                         output_shapes[oi].extend_from_slice(physical);
                     }
                 }
-            } else if is_kv_cache_growth_concat(&self.graph, node)
+            } else if is_boundary_state_append(&self.graph, node)
                 && let Some(axis) = node.attr("axis").and_then(Attribute::as_int)
             {
                 // Decomposed attention grows its KV cache with a plain `Concat`
                 // (`present.* = Concat(past.*, current, axis)`) instead of an
-                // in-op cache. `is_kv_cache_growth_concat` recognizes this by
+                // in-op cache. `is_boundary_state_append` recognizes this by
                 // input/output role alone (see its doc comment) — the same
                 // predicate `geometry::classify_mask_consumer` uses to decide
                 // whether a mask combined with a value derived from this append

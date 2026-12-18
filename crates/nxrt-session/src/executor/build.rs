@@ -183,7 +183,7 @@ pub(super) fn rewrite_kv_capacity_appends(graph: &mut Graph, ep: &dyn ExecutionP
     let mut rewritten = false;
     for node_id in eligible {
         let node = graph.node(node_id);
-        // The classifier's `is_kv_cache_growth_concat` also matches an
+        // The classifier's `is_boundary_state_append` also matches an
         // *already*-rewritten node (so the mask-cone walk keeps recognizing
         // its own output across re-placement); skip those here; there is
         // nothing left for this pass to do to them.

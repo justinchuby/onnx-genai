@@ -504,7 +504,7 @@ pub(super) fn kernel_input_uses_physical_capacity(node: &Node, input_index: usiz
         || (
             // `pkg.nxrt._private::KvCacheCapacityAppend` (the CUDA-only rewritten form of a
             // decomposed-attention KV-cache growth `Concat`, see
-            // `is_kv_cache_growth_concat`) writes `current` into a fixed-capacity
+            // `is_boundary_state_append`) writes `current` into a fixed-capacity
             // `past` in place at the offset(s) carried by its third operand
             // (`position_ids`), rather than growing a logical concatenation. Its
             // own kernel is therefore *designed* to receive `past` at physical
@@ -621,25 +621,7 @@ impl MaskConeIndex {
             .is_ok()
     }
 
-    fn is_kv_cache_growth_concat(&self, node: &Node) -> bool {
-        ((node.is_default_domain() && node.op_type == "Concat")
-            || (node.domain() == KV_CAPACITY_APPEND_DOMAIN
-                && node.op_type == KV_CAPACITY_APPEND_OP))
-            && node
-                .inputs()
-                .first()
-                .copied()
-                .flatten()
-                .is_some_and(|input| self.graph_inputs.contains(&input))
-            && node
-                .outputs()
-                .first()
-                .copied()
-                .flatten()
-                .is_some_and(|output| self.graph_outputs.contains(&output))
-    }
-
-    fn kv_cache_growth_concat_source(&self, graph: &Graph, value: ValueId) -> Option<NodeId> {
+    fn state_append_source(&self, graph: &Graph, value: ValueId) -> Option<NodeId> {
         use std::collections::VecDeque;
 
         let mut seen: FastSet<ValueId> = FastSet::default();
@@ -653,7 +635,11 @@ impl MaskConeIndex {
                 continue;
             };
             let node = graph.node(node_id);
-            if self.is_kv_cache_growth_concat(node) {
+            if matches_state_append_boundary(
+                node,
+                |input| self.graph_inputs.contains(&input),
+                |output| self.graph_outputs.contains(&output),
+            ) {
                 return Some(node_id);
             }
             if node.is_default_domain() && node.op_type == "MatMul" {
@@ -671,8 +657,8 @@ impl MaskConeIndex {
         None
     }
 
-    fn derives_from_kv_cache_growth(&self, graph: &Graph, value: ValueId) -> bool {
-        self.kv_cache_growth_concat_source(graph, value).is_some()
+    fn derives_from_state_append(&self, graph: &Graph, value: ValueId) -> bool {
+        self.state_append_source(graph, value).is_some()
     }
 
     fn forward_shape_preserving_matmul_consumers(
@@ -773,7 +759,7 @@ impl MaskConeIndex {
         }
         if node.is_default_domain() && node.op_type == "Add" && node.inputs().len() == 2 {
             let other = node.inputs()[1 - slot];
-            return if other.is_some_and(|value| self.derives_from_kv_cache_growth(graph, value)) {
+            return if other.is_some_and(|value| self.derives_from_state_append(graph, value)) {
                 ConsumerRole::Propagate
             } else {
                 ConsumerRole::Mixes(format!(
@@ -786,8 +772,7 @@ impl MaskConeIndex {
         }
         if node.is_default_domain() && node.op_type == "Concat" {
             let independent = node.inputs().iter().enumerate().all(|(i, input)| {
-                i == slot
-                    || input.is_none_or(|value| !self.derives_from_kv_cache_growth(graph, value))
+                i == slot || input.is_none_or(|value| !self.derives_from_state_append(graph, value))
             });
             return if independent {
                 ConsumerRole::Propagate
@@ -866,8 +851,8 @@ impl MaskConeIndex {
                             && node.inputs().len() == 2
                         {
                             let other = node.inputs()[1 - slot];
-                            if let Some(concat_id) = other
-                                .and_then(|value| self.kv_cache_growth_concat_source(graph, value))
+                            if let Some(concat_id) =
+                                other.and_then(|value| self.state_append_source(graph, value))
                             {
                                 score_role_concats.insert(concat_id);
                             }
@@ -895,7 +880,7 @@ impl MaskConeIndex {
                 let Some(other) = matmul.inputs()[1 - probs_slot] else {
                     continue;
                 };
-                if let Some(concat_id) = self.kv_cache_growth_concat_source(graph, other) {
+                if let Some(concat_id) = self.state_append_source(graph, other) {
                     eligible.insert(concat_id);
                 }
             }
@@ -930,7 +915,7 @@ pub(super) fn describe_non_padded_consumer(node: &Node, input_index: usize) -> O
 /// **absent** from this unconditional set: whether they are safe depends on
 /// where their *other* operand's length axis comes from, which
 /// [`MaskConeIndex::classify_mask_consumer`] decides case-by-case via
-/// [`MaskConeIndex::derives_from_kv_cache_growth`] rather than blessing every `Add`/`Concat`
+/// [`MaskConeIndex::derives_from_state_append`] rather than blessing every `Add`/`Concat`
 /// here. GLM-5.2's indexer `Add` mixes the mask with a logical-width score
 /// sourced from neither the mask nor a KV-cache append, so it is still
 /// disqualified by that per-case check (freezing must never leak `max_len`
@@ -973,7 +958,7 @@ pub(super) fn is_capacity_form_attention_mask_input(node: &Node, input_index: us
 }
 
 /// Domain of the native-only S3 capacity-write append (see
-/// [`is_kv_cache_growth_concat`]'s second arm and
+/// [`is_boundary_state_append`] and
 /// `kv_capacity_write_eligible_concats`). A CUDA-only load-time rewrite
 /// replaces an eligible growth `Concat` with this op so the KV cache is
 /// updated as an in-place capacity write instead of a growing concatenation,
@@ -987,31 +972,24 @@ pub(super) const KV_CAPACITY_APPEND_DOMAIN: &str = nxrt_ir::RUNTIME_DOMAIN;
 /// [`KV_CAPACITY_APPEND_DOMAIN`].
 pub(super) const KV_CAPACITY_APPEND_OP: &str = "KvCacheCapacityAppend";
 
-/// Structural signature of a *decomposed*-attention KV-cache append: a
-/// default-domain `Concat` whose growing operand is a graph **input** (the
-/// persisted past cache) and whose result is a graph **output** (the
-/// persisted present cache) — **or** the rewritten
-/// [`KV_CAPACITY_APPEND_DOMAIN`]`::`[`KV_CAPACITY_APPEND_OP`] form of the same
-/// node (same input/output role, plus a third `position_ids` operand; see
-/// `kv_capacity_write_eligible_concats`). This recognizes the append node by
-/// input/output *role* alone — not by name, axis, or tensor shape — so it
-/// matches any decomposed self-attention export that grows its cache with a
-/// plain `Concat` rather than an in-op cache (`Attention` /
-/// `GroupQueryAttention` / `pkg.nxrt._private::IndexShare`), and continues to match
-/// after the CUDA-only rewrite swaps the node for its capacity-write form —
-/// otherwise the mask-cone walk's `Add`-rule provenance check
-/// ([`MaskConeIndex::derives_from_kv_cache_growth`]) would stop recognizing its own
-/// rewritten output on the very graph the rewrite was proven safe for.
-///
-/// The KV-cache manager binds *both* ends of this edge — the past input and
-/// the present output — at a fixed physical capacity regardless of node type
-/// (see `dispatch.rs`'s "Fixed-capacity KV widening", which recognizes this
-/// same predicate to keep the tracked present shape consistent with that
-/// binding). A value whose length axis structurally derives from this node's
-/// output (see [`MaskConeIndex::derives_from_kv_cache_growth`]) is therefore exactly as
-/// capacity-consistent as `present.*` itself, which is what lets a mask that
-/// combines with such a value stay sound once frozen to physical width.
-pub(super) fn is_kv_cache_growth_concat(graph: &Graph, node: &Node) -> bool {
+/// An append that takes its first operand from the graph input boundary and
+/// returns its first result at the graph output boundary. This recognizes an
+/// ordinary `Concat` before and after capacity lowering, without relying on
+/// names, ranks, or axes. Callers separately prove capacity and binding safety.
+pub(super) fn is_boundary_state_append(graph: &Graph, node: &Node) -> bool {
+    matches_state_append_boundary(
+        node,
+        |input| graph.inputs().contains(&input),
+        |output| graph.outputs().contains(&output),
+    )
+}
+
+#[inline]
+fn matches_state_append_boundary(
+    node: &Node,
+    is_graph_input: impl Fn(ValueId) -> bool,
+    is_graph_output: impl Fn(ValueId) -> bool,
+) -> bool {
     ((node.is_default_domain() && node.op_type == "Concat")
         || (node.domain() == KV_CAPACITY_APPEND_DOMAIN && node.op_type == KV_CAPACITY_APPEND_OP))
         && node
@@ -1019,18 +997,18 @@ pub(super) fn is_kv_cache_growth_concat(graph: &Graph, node: &Node) -> bool {
             .first()
             .copied()
             .flatten()
-            .is_some_and(|input| graph.inputs().contains(&input))
+            .is_some_and(is_graph_input)
         && node
             .outputs()
             .first()
             .copied()
             .flatten()
-            .is_some_and(|output| graph.outputs().contains(&output))
+            .is_some_and(is_graph_output)
 }
 
 /// The shape-relabelling/scaling op set that carries an operand's length axis
 /// through unchanged, shared by both the backward provenance walk
-/// ([`MaskConeIndex::kv_cache_growth_concat_source`]) and the forward value-role walk
+/// ([`MaskConeIndex::state_append_source`]) and the forward value-role walk
 /// ([`MaskConeIndex::forward_shape_preserving_matmul_consumers`]): `Transpose`, `Reshape`,
 /// `Unsqueeze`, `Squeeze`, `Cast`, `Mul`, `Div`, `Slice`, `Expand`. One list,
 /// walked in whichever direction the question needs, rather than a second
@@ -1085,7 +1063,7 @@ pub(super) fn mask_binding_feeds_additive_causal_builder(graph: &Graph, mask: Va
         .is_ok()
 }
 
-/// Every [`is_kv_cache_growth_concat`] node in `graph` structurally proven
+/// Every [`is_boundary_state_append`] node in `graph` structurally proven
 /// safe to rewrite from a growing concatenation into an in-place
 /// [`KV_CAPACITY_APPEND_OP`] capacity write.
 ///
