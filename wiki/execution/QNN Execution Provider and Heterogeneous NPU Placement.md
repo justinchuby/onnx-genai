@@ -101,7 +101,7 @@ flowchart TB
 - **DCVS v3 功耗投票（`HtpPerformanceMode`）**:支持 `Burst`（默认，配置激进 RPC 轮询 `rpc_polling_time_us = 9999` 与低控制延迟 `rpc_control_latency_us = 100`）、`SustainedHighPerformance`、`Balanced`、`PowerSaver` 与 `Disabled`（离线 prepare）。`native_checkpoint_probe` 先检查所选后端能否初始化，等 Host 侧完成模型准入后再应用所请求的功耗投票。
 - **图优化与片上资源**:支持 `optimization_level`（默认 `opt_mode=3`）、`vtcm_size_mb`、`num_hvx_threads`、`enable_dlbc` / `enable_dlbc_weights`（DDR 带宽压缩）、`weights_packing`、`advanced_activation_fusion`、`enable_slc_allocator`、`enable_vtcm_retention`、`enable_cached_weights` 与 `hmx_timeout_interval_us`。
 - **精度控制**:`HtpPrecision::Default` 不保证实际执行 FP32 运算；部分 QAIRT 版本会在 HTP 上使用 FP16。`HtpPrecision::PreserveFloat32` 不让 HTP 认领含 FP32 张量的算子；显式 FP16、量化与非浮点算子仍可参与放置。配置 Host 回退时，该策略也跳过额外的全图权重预计算，避免改变回退路径的权重表示和内核选择。可选的 `enable_high_precision_sigmoid` 请求驱动使用更高精度的 sigmoid；它不等于全图 FP32。
-- **注册 HTP 共享暂存缓冲（`rpcmem.rs`、`kernel.rs`）**:开启 `enable_rpcmem_zero_copy` 时通过 `RpcMemLoader` 分配 ION/DMA-BUF 共享暂存缓冲并调用 `QnnMem_register` 注册给 HTP，减少 HTP 驱动侧的二次搬运；但每次图执行仍会把调用方输入拷贝进该暂存缓冲并在执行后把输出拷回调用方缓冲。Windows 优先从当前 MCDM 驱动包定位 `libcdsprpc.dll`，不需要修改 `PATH`。遇到量化张量、空张量、缺少 `rpcmem` 支持或注册失败时，自动回退到 `QNN_TENSORMEMTYPE_RAW`。
+- **注册 HTP 共享暂存缓冲（`rpcmem.rs`、`kernel.rs`）**:开启 `enable_rpcmem_zero_copy` 时通过 `RpcMemLoader` 分配 ION/DMA-BUF 共享暂存缓冲并调用 `QnnMem_register` 注册给 HTP，减少 HTP 驱动侧的二次搬运；但每次图执行仍会把调用方输入拷贝进该暂存缓冲并在执行后把输出拷回调用方缓冲。Windows 优先从当前 MCDM 驱动包定位 `libcdsprpc.dll`，不需要修改 `PATH`。未量化以及逐张量仿射量化（`ScaleOffset`）的非空图输入和输出可使用 `QNN_TENSORMEMTYPE_MEMHANDLE`，描述符保留原始 scale 和 offset。任一图输入或输出使用其他量化编码、为空或无法注册，或 `rpcmem` 不可用时，整张图回退到 `QNN_TENSORMEMTYPE_RAW`。
 
 ### 3. `QnnSharedContext` 跨会话权重去重与二进制保存/恢复
 

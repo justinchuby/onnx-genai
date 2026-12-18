@@ -9,12 +9,11 @@ use nxrt_ep_api::{EpError, Kernel, TensorMut, TensorView};
 use crate::error::{QnnError, Result};
 use crate::ffi::{
     QNN_SUCCESS, QNN_TENSOR_DATA_FORMAT_DENSE, QNN_TENSOR_TYPE_APP_READ, QNN_TENSOR_TYPE_APP_WRITE,
-    QNN_TENSOR_VERSION_1, QNN_TENSORMEMTYPE_MEMHANDLE, Qnn_ClientBuffer_t, Qnn_GraphHandle_t,
-    Qnn_Tensor_t, Qnn_Tensor_t__bindgen_ty_1, Qnn_TensorV1_t, Qnn_TensorV1_t__bindgen_ty_1,
-    qnn_quantize_params_undefined,
+    QNN_TENSORMEMTYPE_MEMHANDLE, Qnn_ClientBuffer_t, Qnn_GraphHandle_t, Qnn_Tensor_t,
+    Qnn_TensorV1_t, Qnn_TensorV1_t__bindgen_ty_1, qnn_tensor_from_v1,
 };
-use crate::rpcmem::{RegisteredQnnMem, RpcMemBuffer};
-use crate::shared_context::{IoTensorSpec, OwnedQnnTensor, QnnSharedContext};
+use crate::rpcmem::RegisteredQnnMem;
+use crate::shared_context::{InlineIoQuant, IoTensorSpec, OwnedQnnTensor, QnnSharedContext};
 
 /// Optional pre-registered `rpcmem` zero-copy staging slot for a graph I/O tensor.
 struct ZeroCopySlot {
@@ -22,6 +21,7 @@ struct ZeroCopySlot {
     /// Host pointer to the `rpcmem` allocation (valid while `mem` keeps `_backing` alive).
     host_ptr: *mut u8,
     byte_len: usize,
+    quant: InlineIoQuant,
 }
 
 // SAFETY: `ZeroCopySlot` owns an exclusive `rpcmem` allocation synchronized by `QnnCompiledGraphKernel`.
@@ -221,8 +221,8 @@ impl QnnCompiledGraphKernel {
             .into_boxed_slice();
 
         let prepared_raw = PreparedRawIo::new(&inputs, &outputs)?;
-        let zero_copy = match try_setup_rpcmem_slots(&shared_context, &inputs, &outputs) {
-            (Some(in_slots), Some(out_slots)) => {
+        let zero_copy = try_setup_rpcmem_slots(&shared_context, &inputs, &outputs).map(
+            |(in_slots, out_slots)| {
                 let in_dims = inputs
                     .iter()
                     .map(|s| s.dims.clone().into_boxed_slice())
@@ -233,7 +233,7 @@ impl QnnCompiledGraphKernel {
                     .map(|s| s.dims.clone().into_boxed_slice())
                     .collect::<Vec<_>>()
                     .into_boxed_slice();
-                Some(std::sync::Mutex::new(ZeroCopyState {
+                std::sync::Mutex::new(ZeroCopyState {
                     raw_inputs: Vec::with_capacity(inputs.len()),
                     raw_outputs: Vec::with_capacity(outputs.len()),
                     initialized: false,
@@ -241,10 +241,9 @@ impl QnnCompiledGraphKernel {
                     out_slots: out_slots.into_boxed_slice(),
                     _in_dims: in_dims,
                     _out_dims: out_dims,
-                }))
-            }
-            _ => None,
-        };
+                })
+            },
+        );
 
         Ok(Self {
             inner: Arc::new(CompiledGraphInner {
@@ -352,24 +351,22 @@ impl QnnCompiledGraphKernel {
             if !*initialized {
                 raw_inputs.clear();
                 for i in 0..self.inner.inputs.len() {
-                    let mem_h = in_slots[i].mem.raw_handle();
                     raw_inputs.push(build_memhandle_tensor(
                         &self.inner.inputs[i],
                         &self.inner.input_names[i],
                         QNN_TENSOR_TYPE_APP_WRITE,
                         &mut _in_dims[i],
-                        mem_h,
+                        &in_slots[i],
                     ));
                 }
                 raw_outputs.clear();
                 for i in 0..self.inner.outputs.len() {
-                    let mem_h = out_slots[i].mem.raw_handle();
                     raw_outputs.push(build_memhandle_tensor(
                         &self.inner.outputs[i],
                         &self.inner.output_names[i],
                         QNN_TENSOR_TYPE_APP_READ,
                         &mut _out_dims[i],
-                        mem_h,
+                        &out_slots[i],
                     ));
                 }
                 *initialized = true;
@@ -626,78 +623,285 @@ fn build_memhandle_tensor(
     spec: &IoTensorSpec,
     cname: &CString,
     tensor_type: u32,
-    dims: &mut Box<[u32]>,
-    mem_handle: crate::ffi::Qnn_MemHandle_t,
+    dims: &mut [u32],
+    slot: &ZeroCopySlot,
 ) -> Qnn_Tensor_t {
-    Qnn_Tensor_t {
-        version: QNN_TENSOR_VERSION_1,
-        __bindgen_anon_1: Qnn_Tensor_t__bindgen_ty_1 {
-            v1: Qnn_TensorV1_t {
-                id: spec.qnn_id,
-                name: cname.as_ptr(),
-                type_: tensor_type,
-                dataFormat: QNN_TENSOR_DATA_FORMAT_DENSE,
-                dataType: spec.data_type,
-                quantizeParams: qnn_quantize_params_undefined(),
-                rank: dims.len() as u32,
-                dimensions: if dims.is_empty() {
-                    std::ptr::null_mut()
-                } else {
-                    dims.as_mut_ptr()
-                },
-                memType: QNN_TENSORMEMTYPE_MEMHANDLE,
-                __bindgen_anon_1: Qnn_TensorV1_t__bindgen_ty_1 {
-                    memHandle: mem_handle,
-                },
-            },
+    qnn_tensor_from_v1(Qnn_TensorV1_t {
+        id: spec.qnn_id,
+        name: cname.as_ptr(),
+        type_: tensor_type,
+        dataFormat: QNN_TENSOR_DATA_FORMAT_DENSE,
+        dataType: spec.data_type,
+        quantizeParams: slot.quant.to_qnn(),
+        rank: dims.len() as u32,
+        dimensions: if dims.is_empty() {
+            std::ptr::null_mut()
+        } else {
+            dims.as_mut_ptr()
         },
-    }
+        memType: QNN_TENSORMEMTYPE_MEMHANDLE,
+        __bindgen_anon_1: Qnn_TensorV1_t__bindgen_ty_1 {
+            memHandle: slot.mem.raw_handle(),
+        },
+    })
 }
 
 fn try_setup_rpcmem_slots(
-    shared_context: &Arc<QnnSharedContext>,
+    shared_context: &QnnSharedContext,
     inputs: &[IoTensorSpec],
     outputs: &[IoTensorSpec],
-) -> (Option<Vec<ZeroCopySlot>>, Option<Vec<ZeroCopySlot>>) {
+) -> Option<(Vec<ZeroCopySlot>, Vec<ZeroCopySlot>)> {
     let runtime = shared_context.runtime();
-    let Some(rpcmem) = runtime.rpcmem() else {
-        return (None, None);
-    };
-    if runtime.vtable().memRegister.is_none() {
-        return (None, None);
-    }
+    let rpcmem = runtime.rpcmem()?;
+    runtime.vtable().memRegister?;
     let ctx_handle = shared_context.raw_context_handle();
-    let allocate_slots = |specs: &[IoTensorSpec]| -> Option<Vec<ZeroCopySlot>> {
-        let mut slots = Vec::with_capacity(specs.len());
-        for spec in specs {
-            if spec.byte_len == 0 || spec.quant.is_quantized() {
-                return None;
+    try_register_io_slots(inputs, outputs, |spec| {
+        let Some(mut buf) = rpcmem.allocate(spec.byte_len) else {
+            tracing::debug!(tensor = %spec.onnx_name, bytes = spec.byte_len, "rpcmem allocation failed; using RAW I/O");
+            return None;
+        };
+        let host_ptr = buf.as_mut_ptr();
+        let fd = buf.fd();
+        // SAFETY: `ctx_handle` belongs to live `shared_context` and `fd` was returned by `rpcmem`.
+        let registration = unsafe {
+            RegisteredQnnMem::register_ion(
+                Arc::clone(runtime),
+                ctx_handle,
+                spec.dims.clone(),
+                spec.data_type,
+                fd,
+                Some(buf),
+            )
+        };
+        match registration {
+            Ok(mem) => Some((mem, host_ptr)),
+            Err(error) => {
+                tracing::debug!(tensor = %spec.onnx_name, %error, "rpcmem registration failed; using RAW I/O");
+                None
             }
-            let mut buf: RpcMemBuffer = rpcmem.allocate(spec.byte_len)?;
-            let host_ptr = buf.as_mut_ptr();
-            let fd = buf.fd();
-            // SAFETY: `ctx_handle` belongs to live `shared_context` and `fd` was returned by `rpcmem`.
-            let mem = unsafe {
-                RegisteredQnnMem::register_ion(
-                    Arc::clone(runtime),
-                    ctx_handle,
-                    spec.dims.clone(),
-                    spec.data_type,
-                    fd,
-                    Some(buf),
-                )
-            }
-            .ok()?;
-            slots.push(ZeroCopySlot {
-                mem,
-                host_ptr,
-                byte_len: spec.byte_len,
-            });
         }
-        Some(slots)
+    })
+}
+
+fn try_register_io_slots(
+    inputs: &[IoTensorSpec],
+    outputs: &[IoTensorSpec],
+    mut register: impl FnMut(&IoTensorSpec) -> Option<(RegisteredQnnMem, *mut u8)>,
+) -> Option<(Vec<ZeroCopySlot>, Vec<ZeroCopySlot>)> {
+    let mut register_all = |specs: &[IoTensorSpec]| {
+        specs
+            .iter()
+            .map(|spec| {
+                if spec.byte_len == 0 {
+                    tracing::debug!(tensor = %spec.onnx_name, "Empty tensor cannot use rpcmem; using RAW I/O");
+                    return None;
+                }
+                let Some(quant) = InlineIoQuant::for_registered_io(&spec.quant) else {
+                    tracing::debug!(tensor = %spec.onnx_name, "Registered I/O requires an unquantized or per-tensor ScaleOffset tensor; using RAW I/O");
+                    return None;
+                };
+                let (mem, host_ptr) = register(spec)?;
+                Some(ZeroCopySlot {
+                    mem,
+                    host_ptr,
+                    byte_len: spec.byte_len,
+                    quant,
+                })
+            })
+            .collect::<Option<Vec<_>>>()
     };
-    match (allocate_slots(inputs), allocate_slots(outputs)) {
-        (Some(in_slots), Some(out_slots)) => (Some(in_slots), Some(out_slots)),
-        _ => (None, None),
+    Some((register_all(inputs)?, register_all(outputs)?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::QnnConfig;
+    use crate::ffi::{
+        QNN_DATATYPE_FLOAT_16, QNN_DATATYPE_SFIXED_POINT_16, QNN_DEFINITION_DEFINED,
+        QNN_DEFINITION_UNDEFINED, QNN_QUANTIZATION_ENCODING_SCALE_OFFSET,
+        QNN_QUANTIZATION_ENCODING_UNDEFINED, QNN_TENSOR_VERSION_1, QNN_TENSORMEMTYPE_RAW,
+    };
+    use crate::mock::mock_runtime;
+    use crate::shared_context::QuantEncoding;
+
+    fn io_spec(name: &str, len: u32, quant: QuantEncoding) -> IoTensorSpec {
+        let dtype = if quant.is_quantized() {
+            QNN_DATATYPE_SFIXED_POINT_16
+        } else {
+            QNN_DATATYPE_FLOAT_16
+        };
+        IoTensorSpec::new(1, name.into(), name.into(), dtype, vec![len], quant).unwrap()
+    }
+
+    fn register_mock_slot(
+        context: &QnnSharedContext,
+        spec: &IoTensorSpec,
+        staging: &mut [u8],
+    ) -> (RegisteredQnnMem, *mut u8) {
+        assert_eq!(staging.len(), spec.byte_len);
+        // SAFETY: the mock does not access the fd, and the context outlives the registration.
+        let mem = unsafe {
+            RegisteredQnnMem::register_ion(
+                Arc::clone(context.runtime()),
+                context.raw_context_handle(),
+                spec.dims.clone(),
+                spec.data_type,
+                7,
+                None,
+            )
+        }
+        .unwrap();
+        (mem, staging.as_mut_ptr())
+    }
+
+    #[test]
+    fn registered_io_preserves_affine_input_and_output_metadata() {
+        let (runtime, _) = mock_runtime(QnnConfig::htp(), false, false, false);
+        let context = QnnSharedContext::new(runtime).unwrap();
+        let inputs = [
+            io_spec(
+                "x",
+                2,
+                QuantEncoding::ScaleOffset {
+                    scale: 1.0 / 256.0,
+                    offset: -7,
+                },
+            ),
+            io_spec("bias", 2, QuantEncoding::None),
+        ];
+        let outputs = [io_spec(
+            "y",
+            2,
+            QuantEncoding::ScaleOffset {
+                scale: 0.125,
+                offset: 3,
+            },
+        )];
+        let mut staging = [[0u8; 4]; 3];
+        let mut buffers = staging.iter_mut();
+        let (in_slots, out_slots) = try_register_io_slots(&inputs, &outputs, |spec| {
+            Some(register_mock_slot(&context, spec, buffers.next().unwrap()))
+        })
+        .expect("inline affine and unquantized tensors can share registered I/O");
+        assert_eq!(in_slots.len(), inputs.len());
+        assert_eq!(out_slots.len(), outputs.len());
+
+        let mut raw = PreparedRawIo::new(&inputs, &outputs).unwrap();
+        raw.ensure_initialized();
+        for (specs, slots, raw_tensors, tensor_type) in [
+            (
+                &inputs[..],
+                &in_slots[..],
+                &raw.raw_inputs[..],
+                QNN_TENSOR_TYPE_APP_WRITE,
+            ),
+            (
+                &outputs[..],
+                &out_slots[..],
+                &raw.raw_outputs[..],
+                QNN_TENSOR_TYPE_APP_READ,
+            ),
+        ] {
+            for ((spec, slot), raw_tensor) in specs.iter().zip(slots).zip(raw_tensors) {
+                let name = CString::new(spec.qnn_name.as_str()).unwrap();
+                let mut dims = spec.dims.clone();
+                let registered = build_memhandle_tensor(spec, &name, tensor_type, &mut dims, slot);
+                assert_eq!(raw_tensor.version, QNN_TENSOR_VERSION_1);
+                assert_eq!(registered.version, QNN_TENSOR_VERSION_1);
+                // SAFETY: both descriptors initialize V1.
+                let (raw_v1, mem_v1) = unsafe {
+                    (
+                        raw_tensor.__bindgen_anon_1.v1,
+                        registered.__bindgen_anon_1.v1,
+                    )
+                };
+                assert_eq!(raw_v1.memType, QNN_TENSORMEMTYPE_RAW);
+                assert_eq!(mem_v1.memType, QNN_TENSORMEMTYPE_MEMHANDLE);
+                // SAFETY: a MEMHANDLE descriptor stores a QNN memory handle.
+                assert_eq!(
+                    unsafe { mem_v1.__bindgen_anon_1.memHandle },
+                    slot.mem.raw_handle()
+                );
+                for params in [raw_v1.quantizeParams, mem_v1.quantizeParams] {
+                    if let QuantEncoding::ScaleOffset { scale, offset } = spec.quant {
+                        assert_eq!(params.encodingDefinition, QNN_DEFINITION_DEFINED);
+                        assert_eq!(
+                            params.quantizationEncoding,
+                            QNN_QUANTIZATION_ENCODING_SCALE_OFFSET
+                        );
+                        // SAFETY: SCALE_OFFSET is the active quantization union member.
+                        let affine = unsafe { params.__bindgen_anon_1.scaleOffsetEncoding };
+                        assert_eq!(affine.scale.to_bits(), scale.to_bits());
+                        assert_eq!(affine.offset, offset);
+                    } else {
+                        assert_eq!(params.encodingDefinition, QNN_DEFINITION_UNDEFINED);
+                        assert_eq!(
+                            params.quantizationEncoding,
+                            QNN_QUANTIZATION_ENCODING_UNDEFINED
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn registered_io_declines_unsupported_or_empty_boundaries() {
+        for (len, quant) in [
+            (
+                2,
+                QuantEncoding::AxisScaleOffset {
+                    axis: 0,
+                    scale_offsets: vec![(0.25, 0), (0.5, 0)],
+                },
+            ),
+            (
+                2,
+                QuantEncoding::BwScaleOffset {
+                    bitwidth: 8,
+                    scale: 0.25,
+                    offset: 0,
+                },
+            ),
+            (0, QuantEncoding::None),
+        ] {
+            let specs = [io_spec("ineligible", len, quant)];
+            for (inputs, outputs) in [(&specs[..], &[][..]), (&[][..], &specs[..])] {
+                assert!(
+                    try_register_io_slots(inputs, outputs, |_| panic!(
+                        "ineligible tensor registered"
+                    ))
+                    .is_none()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn registered_io_releases_slots_if_a_later_registration_fails() {
+        let (runtime, telemetry) = mock_runtime(QnnConfig::htp(), false, false, false);
+        let context = QnnSharedContext::new(runtime).unwrap();
+        let quant = QuantEncoding::ScaleOffset {
+            scale: 0.5,
+            offset: -1,
+        };
+        let inputs = [io_spec("x", 2, quant.clone())];
+        let outputs = [io_spec("y", 2, quant)];
+        let mut staging = [0; 4];
+        let mut output_attempted = false;
+        let slots = try_register_io_slots(&inputs, &outputs, |spec| {
+            if spec.qnn_name == "y" {
+                output_attempted = true;
+                None
+            } else {
+                Some(register_mock_slot(&context, spec, &mut staging))
+            }
+        });
+        assert!(output_attempted);
+        assert!(slots.is_none(), "partial registration must select RAW I/O");
+        let telemetry = telemetry.lock().unwrap();
+        assert_eq!(telemetry.mem_registered, 1);
+        assert_eq!(telemetry.mem_deregistered, 1);
     }
 }
