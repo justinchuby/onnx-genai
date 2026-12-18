@@ -2176,7 +2176,7 @@ __device__ __forceinline__ void q8g_k_store(
     }
 }
 
-template<int FMT, int BLOCK_BYTES, int MI>
+template<int FMT, int BLOCK_BYTES, int MI, bool GROUPED>
 __device__ __forceinline__ void q8g_k(
     const unsigned char* __restrict__ packed,
     const signed char* __restrict__ codes,
@@ -2186,13 +2186,17 @@ __device__ __forceinline__ void q8g_k(
     float* __restrict__ output,
     const unsigned long long rows,
     const int n,
-    const int blocks)
+    const int blocks,
+    const Q8mRoutes routes)
 {
 #if __CUDA_ARCH__ >= 800
     constexpr int TM = 32 * MI;
+    // Grouped grid rows follow `q8_route_scan`'s Q8M_TM-route tiles.
+    static_assert(!GROUPED || TM == Q8M_TM, "grouped pipelined tiles are Q8M_TM rows");
     extern __shared__ __align__(16) signed char q8g_dynamic[];
     signed char* w_s = q8g_dynamic + 2 * TM * Q8G_PITCH;
     __shared__ long long act_s[TM];
+    __shared__ long long out_s[GROUPED ? TM : 1];
     __shared__ signed char sc_s[Q8G_TN][16];
     // The Q4_K/Q5_K minimum term as exact int8 MMAs; see `q8k_mma`.
     __shared__ __align__(16) signed char mn8_s[Q8G_TN][8];
@@ -2212,7 +2216,14 @@ __device__ __forceinline__ void q8g_k(
     const unsigned long long row0 = (unsigned long long)blockIdx.y * TM;
     const unsigned long long row_bytes = (unsigned long long)blocks * BLOCK_BYTES;
     const unsigned long long row_codes = (unsigned long long)blocks * Q8K_QK;
-    if (tid < TM) {
+    const unsigned char* bank = packed;
+    if (GROUPED) {
+        bool first_tile;
+        if (!q8m_tile_rows(act_s, out_s, routes, 0ull, (unsigned long long)n * row_bytes, &bank,
+                           &first_tile)) {
+            return;
+        }
+    } else if (tid < TM) {
         const unsigned long long row = row0 + tid;
         act_s[tid] = row < rows ? (long long)row : -1;
     }
@@ -2233,7 +2244,7 @@ __device__ __forceinline__ void q8g_k(
     const int steps = 2 * blocks;
     Q8gKRaw raw;
     q8g_stage_codes<TM>(q8g_dynamic, codes, row_codes, 0ull, Q8G_STEP, act_s);
-    q8g_k_fetch<FMT, BLOCK_BYTES, TM>(raw, packed, row_bytes, scales, bsums, act_s, 0, blocks,
+    q8g_k_fetch<FMT, BLOCK_BYTES, TM>(raw, bank, row_bytes, scales, bsums, act_s, 0, blocks,
                                       col0, n);
     q8g_k_store<FMT, TM>(raw, w_s, sc_s, mn8_s, bp8_s, d_s, dmin_s, as_s, 0);
     q8g_cp_async_wait_all();
@@ -2246,7 +2257,7 @@ __device__ __forceinline__ void q8g_k(
             q8g_stage_codes<TM>(q8g_dynamic + ((step + 1) & 1) * TM * Q8G_PITCH, codes,
                                 row_codes, (unsigned long long)(step + 1) * Q8G_STEP, Q8G_STEP,
                                 act_s);
-            q8g_k_fetch<FMT, BLOCK_BYTES, TM>(raw, packed, row_bytes, scales, bsums, act_s,
+            q8g_k_fetch<FMT, BLOCK_BYTES, TM>(raw, bank, row_bytes, scales, bsums, act_s,
                                               step + 1, blocks, col0, n);
         }
         if (hlf == 0) {
@@ -2381,10 +2392,12 @@ __device__ __forceinline__ void q8g_k(
         for (int ni = 0; ni < 4; ++ni)
 #pragma unroll
             for (int r = 0; r < 4; ++r) {
-                const unsigned long long row = row0 + wm + 16 * mi + g + 8 * (r >> 1);
+                const int local = wm + 16 * mi + g + 8 * (r >> 1);
                 const int feature = col0 + wn + 8 * ni + 2 * t + (r & 1);
-                if (row < rows && feature < n) {
-                    output[row * (unsigned long long)n + feature] =
+                const unsigned long long row = row0 + local;
+                const long long out = GROUPED ? out_s[local] : (row < rows ? (long long)row : -1);
+                if (out >= 0 && feature < n) {
+                    output[(unsigned long long)out * n + feature] =
                         __fadd_rn(sum[mi][ni][r], bias ? bias[feature] : 0.0f);
                 }
             }
@@ -2403,7 +2416,8 @@ extern "C" __global__ void __launch_bounds__(Q8G_THREADS, MIN_BLOCKS) NAME( \
     const int n, \
     const int blocks) \
 { \
-    q8g_k<FMT, BYTES, MI>(packed, codes, scales, bsums, bias, output, rows, n, blocks); \
+    q8g_k<FMT, BYTES, MI, false>(packed, codes, scales, bsums, bias, output, rows, n, blocks, \
+                                 Q8mRoutes{nullptr, nullptr, nullptr, 0, 1}); \
 }
 
 Q8G_K_ENTRY(q8g_q4_k_m4, Q8K_FMT_Q4_K, 144, 4, 1)
@@ -2843,6 +2857,35 @@ extern "C" __global__ void __launch_bounds__(Q8M_THREADS) NAME( \
 Q8K_GROUPED_ENTRY(q8k_grouped_q4_k, Q8K_FMT_Q4_K, 144)
 Q8K_GROUPED_ENTRY(q8k_grouped_q5_k, Q8K_FMT_Q5_K, 176)
 Q8K_GROUPED_ENTRY(q8k_grouped_q6_k, Q8K_FMT_Q6_K, 210)
+
+// Pipelined expert-grouped tiles: `q8g_k` with 64-row tiles over the
+// expert-sorted routes, the argument list of `Q8K_GROUPED_ENTRY`.
+#define Q8G_K_GROUPED_ENTRY(NAME, FMT, BYTES) \
+extern "C" __global__ void __launch_bounds__(Q8G_THREADS, 2) NAME( \
+    const unsigned char* __restrict__ packed, \
+    const signed char* __restrict__ codes, \
+    const float* __restrict__ scales, \
+    const short* __restrict__ bsums, \
+    float* __restrict__ output, \
+    unsigned int* status, \
+    const unsigned int status_override, \
+    const int* __restrict__ sorted, \
+    const int* __restrict__ route_offsets, \
+    const int* __restrict__ tile_offsets, \
+    const int groups, \
+    const int selections, \
+    const int n, \
+    const int blocks) \
+{ \
+    (void)status; \
+    (void)status_override; \
+    q8g_k<FMT, BYTES, 2, true>(packed, codes, scales, bsums, nullptr, output, 0ull, n, blocks, \
+                               Q8mRoutes{sorted, route_offsets, tile_offsets, groups, selections}); \
+}
+
+Q8G_K_GROUPED_ENTRY(q8g_grouped_q4_k, Q8K_FMT_Q4_K, 144)
+Q8G_K_GROUPED_ENTRY(q8g_grouped_q5_k, Q8K_FMT_Q5_K, 176)
+Q8G_K_GROUPED_ENTRY(q8g_grouped_q6_k, Q8K_FMT_Q6_K, 210)
 Q8_0_GROUPED_ENTRY(q8_0_grouped_q8_0, Q8_0_FMT_Q8_0, 34)
 Q8_0_GROUPED_ENTRY(q8_0_grouped_q4_0, Q8_0_FMT_Q4_0, 18)
 Q8_0_GROUPED_ENTRY(q8_0_grouped_q5_0, Q8_0_FMT_Q5_0, 22)
