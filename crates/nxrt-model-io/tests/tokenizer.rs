@@ -363,3 +363,59 @@ fn partial_byte_fallback_only_folds_declared_whole_words() {
     assert_eq!(tok.encode("00").unwrap(), [5]);
     assert_eq!(tok.encode("00è").unwrap(), [1, 1, 6]);
 }
+
+#[test]
+fn sparse_pair_truncation_matches_upstream() -> tokenizers::Result<()> {
+    use nxrt_model_io::{TokenizerProgram, tokenizer::Encoding};
+
+    let mut doc: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../tests/fixtures/tiny-llm/tokenizer.json"
+    ))?;
+    let words = [
+        "",
+        "hello",
+        "hello world",
+        "the quick brown",
+        "the quick brown fox",
+        "hello world the quick brown",
+    ];
+    let features = |e: Encoding| (e.get_ids().to_vec(), e.type_ids(), e.attention_mask());
+    for strategy in ["LongestFirst", "OnlyFirst", "OnlySecond"] {
+        for direction in ["Left", "Right"] {
+            for limit in 0..=8 {
+                doc["truncation"] = serde_json::json!({
+                    "max_length":limit, "strategy":strategy, "stride":0, "direction":direction
+                });
+                doc["padding"] = serde_json::json!({
+                    "strategy":{"Fixed":9}, "direction":direction, "pad_to_multiple_of":null,
+                    "pad_id":0, "pad_type_id":0, "pad_token":"<pad>"
+                });
+                let reference = TokenizerProgram::from_bytes(serde_json::to_vec(&doc)?)?;
+                assert!(reference.uses_upstream_encoder());
+                // Move an unused token to select the sparse adapter without
+                // changing any input word or post-processor token.
+                let mut sparse = doc.clone();
+                sparse["model"]["vocab"]["tok31"] = 99.into();
+                let tok = TokenizerProgram::from_bytes(serde_json::to_vec(&sparse)?)?;
+                assert!(!tok.uses_upstream_encoder());
+                for special in [false, true] {
+                    for a in words {
+                        for b in words {
+                            let expected = reference.encode_pair(a, b, special);
+                            let actual = tok.encode_pair(a, b, special);
+                            if let Err(error) = &actual {
+                                assert!(error.to_string().contains(strategy), "{error}");
+                            }
+                            assert_eq!(
+                                actual.ok().map(features),
+                                expected.ok().map(features),
+                                "{strategy} {direction} limit={limit} special={special} {a:?} {b:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}

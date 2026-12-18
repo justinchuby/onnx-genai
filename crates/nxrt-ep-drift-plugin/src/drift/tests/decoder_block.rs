@@ -12723,12 +12723,53 @@ fn metal_v5_tensor_scatter_whole_graph_linear_circular_and_in_place_kv() -> anyh
             "TensorScatter mismatch (circular={circular})"
         );
 
-        // Negative or linear-OOB write_indices must fail cleanly.
-        let bad_idx: [i64; 2] = if circular { [0, -1] } else { [0, 6] };
-        let err = kernel.execute(
-            &[
-                TensorView::new(
-                    DevicePtr(past_data.as_ptr().cast()),
+        // A failed checked graph must recover the full-width index diagnostic
+        // from the original host input without publishing staged output.
+        let invalid_linear = [(capacity - seq + 1) as i64, i64::MAX];
+        let invalid_indices: &[i64] = if circular {
+            &[i64::MIN]
+        } else {
+            &invalid_linear
+        };
+        let committed = out_data.clone();
+        for &invalid in invalid_indices {
+            let bad_idx = [0_i64, invalid];
+            let err = kernel.execute(
+                &[
+                    TensorView::new(
+                        DevicePtr(past_data.as_ptr().cast()),
+                        DataType::Float32,
+                        &[batch, heads, capacity, width],
+                        &[
+                            (heads * capacity * width) as i64,
+                            (capacity * width) as i64,
+                            width as i64,
+                            1,
+                        ],
+                        cpu,
+                    ),
+                    TensorView::new(
+                        DevicePtr(upd_data.as_ptr().cast()),
+                        DataType::Float32,
+                        &[batch, heads, seq, width],
+                        &[
+                            (heads * seq * width) as i64,
+                            (seq * width) as i64,
+                            width as i64,
+                            1,
+                        ],
+                        cpu,
+                    ),
+                    TensorView::new(
+                        DevicePtr(bad_idx.as_ptr().cast()),
+                        DataType::Int64,
+                        &[batch],
+                        &[1],
+                        cpu,
+                    ),
+                ],
+                &mut [TensorMut::new(
+                    DevicePtrMut(out_data.as_mut_ptr().cast()),
                     DataType::Float32,
                     &[batch, heads, capacity, width],
                     &[
@@ -12738,41 +12779,20 @@ fn metal_v5_tensor_scatter_whole_graph_linear_circular_and_in_place_kv() -> anyh
                         1,
                     ],
                     cpu,
-                ),
-                TensorView::new(
-                    DevicePtr(upd_data.as_ptr().cast()),
-                    DataType::Float32,
-                    &[batch, heads, seq, width],
-                    &[
-                        (heads * seq * width) as i64,
-                        (seq * width) as i64,
-                        width as i64,
-                        1,
-                    ],
-                    cpu,
-                ),
-                TensorView::new(
-                    DevicePtr(bad_idx.as_ptr().cast()),
-                    DataType::Int64,
-                    &[batch],
-                    &[1],
-                    cpu,
-                ),
-            ],
-            &mut [TensorMut::new(
-                DevicePtrMut(out_data.as_mut_ptr().cast()),
-                DataType::Float32,
-                &[batch, heads, capacity, width],
-                &[
-                    (heads * capacity * width) as i64,
-                    (capacity * width) as i64,
-                    width as i64,
-                    1,
-                ],
-                cpu,
-            )],
-        );
-        assert!(err.is_err(), "expected OOB error for circular={circular}");
+                )],
+            );
+            let error = err.expect_err("invalid TensorScatter index must fail");
+            assert!(
+                error
+                    .to_string()
+                    .contains(&format!("write_indices[1]={invalid}")),
+                "expected the full write index {invalid} for circular={circular}: {error}"
+            );
+            assert_eq!(
+                out_data, committed,
+                "invalid write index {invalid} published output (circular={circular})"
+            );
+        }
     }
 
     // 2. Symbolic paired FP16 K+V TensorScatter with Cast(FP32->FP16) fusion

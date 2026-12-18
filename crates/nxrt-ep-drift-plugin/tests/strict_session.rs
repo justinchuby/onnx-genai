@@ -6690,7 +6690,12 @@ fn check_linear_attention(
             .device(DevicePreference::Cpu)
             .model_graph(graph.clone(), Arc::new(Default::default()))
             .build()?;
-        let mut gpu = build(graph)?;
+        let mut gpu = build(graph).with_context(|| {
+            format!(
+                "build strict LinearAttention {} opset {} ({:?} activations, {:?} state)",
+                case.rule, case.opset, case.dtype, case.state_type
+            )
+        })?;
         let mut past = tensor(case.state_type, &state_shape, 4)?;
         let mut cpu_past = past.clone();
         for (step, seq) in [3, 1, 0].into_iter().enumerate() {
@@ -6706,7 +6711,12 @@ fn check_linear_attention(
             let mut data = vec![("q", &q), ("k", &k), ("v", &v), ("past", &past)];
             data.extend(decay.as_ref().map(|t| ("decay", t)));
             data.extend(beta.as_ref().map(|t| ("beta", t)));
-            let result = gpu.run(&data)?;
+            let result = gpu.run(&data).with_context(|| {
+                format!(
+                    "run strict LinearAttention {} opset {} at sequence length {seq}",
+                    case.rule, case.opset
+                )
+            })?;
             data[3].1 = &cpu_past;
             let expected = cpu.run(&data)?;
             anyhow::ensure!(
@@ -6748,6 +6758,9 @@ fn check_linear_attention(
                     case.rule,
                     case.opset
                 );
+            }
+            if seq == 0 {
+                assert_eq!(result[1].as_bytes(), past.as_bytes(), "zero-token carry");
             }
             past = result[1].clone();
             cpu_past = expected[1].clone();
@@ -18907,6 +18920,78 @@ fn strict_rotary_position_lowering() -> anyhow::Result<()> {
     check_rotary(strict_test_builder()?)
 }
 
+fn resident_projection_graph() -> Graph {
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 14);
+    let x = graph.create_named_value("x", DataType::Float32, static_shape([1, 2]));
+    let w = graph.create_named_value("w", DataType::Float32, static_shape([2, 2]));
+    let product = graph.create_named_value("product", DataType::Float32, static_shape([1, 2]));
+    let output = graph.create_named_value("output", DataType::Float32, static_shape([1, 2]));
+    graph.set_inputs(vec![x]);
+    graph.set_outputs(vec![output]);
+    let data = [1_f32, 0., 0., 2.]
+        .into_iter()
+        .flat_map(f32::to_le_bytes)
+        .collect();
+    graph.set_initializer(
+        w,
+        WeightRef::Inline(TensorData::from_raw(DataType::Float32, vec![2, 2], data).into()),
+    );
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "MatMul",
+        vec![Some(x), Some(w)],
+        vec![product],
+    ));
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "Neg",
+        vec![Some(product)],
+        vec![output],
+    ));
+    graph
+}
+
+fn check_resident_projection_accounting(
+    build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
+    counters: impl Fn() -> (usize, usize, usize),
+) -> anyhow::Result<()> {
+    let before = counters();
+    let mut session = build(resident_projection_graph())?;
+    for value in [2.0, 5.0] {
+        let feed = Tensor::from_f32(&[1, 2], &[value, 3.0])?;
+        let outputs = session.run(&[("x", &feed)])?;
+        assert_eq!(outputs[0].to_vec_f32(), [-value, -6.0]);
+    }
+    let after = counters();
+    anyhow::ensure!(
+        after == (before.0 + 1, before.1 + 2, before.2 + 1),
+        "MatMul and Neg should compile once together and bind their immutable matrix once; \
+         (compiled regions, operations, resident initializers) changed from {before:?} to {after:?}"
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires built Drift plugin and native backend libraries"]
+fn strict_projection_accounting() -> anyhow::Result<()> {
+    let path = PathBuf::from(
+        std::env::var_os("NXRT_ML_DRIFT_TEST_PLUGIN").context("select the built Drift plugin")?,
+    );
+    // SAFETY: the three symbols are part of the plugin's published diagnostics ABI.
+    let library = unsafe { libloading::Library::new(path)? };
+    let [regions, ops, weights] = unsafe {
+        [
+            library.get::<unsafe extern "C" fn() -> usize>(b"nxrt_drift_compiled_regions")?,
+            library.get::<unsafe extern "C" fn() -> usize>(b"nxrt_drift_region_operations")?,
+            library.get::<unsafe extern "C" fn() -> usize>(b"nxrt_drift_resident_initializers")?,
+        ]
+    };
+    check_resident_projection_accounting(strict_test_builder()?, || {
+        // SAFETY: all diagnostics remain backed by the live library above.
+        unsafe { (regions(), ops(), weights()) }
+    })
+}
 #[test]
 #[ignore = "requires built Drift plugin and native backend libraries"]
 fn strict_rms_admission() -> anyhow::Result<()> {
@@ -18973,6 +19058,12 @@ fn strict_causal_conv_with_empty_output_slot() -> anyhow::Result<()> {
     assert_eq!(claims[0].output_values, [y]);
     assert!(plan.kernel(0).is_some());
     Ok(())
+}
+
+#[test]
+#[ignore = "requires built Drift plugin and native backend libraries"]
+fn strict_recurrent_admission() -> anyhow::Result<()> {
+    check_linear_attention(strict_test_builder()?)
 }
 
 #[test]
@@ -19229,56 +19320,18 @@ fn strict_session() -> anyhow::Result<()> {
     );
     println!("PASS: strict internal dependency with two ordered graph outputs");
 
-    let mut projection = Graph::new();
-    projection.set_opset_import(String::new(), 14);
-    let x = projection.create_named_value("x", DataType::Float32, static_shape([1, 2]));
-    let w = projection.create_named_value("w", DataType::Float32, static_shape([2, 2]));
-    let product = projection.create_named_value("product", DataType::Float32, static_shape([1, 2]));
-    let output = projection.create_named_value("output", DataType::Float32, static_shape([1, 2]));
-    projection.add_input(x);
-    projection.add_output(output);
-    let data: Vec<_> = [1.0f32, 0.0, 0.0, 2.0]
-        .into_iter()
-        .flat_map(f32::to_le_bytes)
-        .collect();
-    projection.set_initializer(
-        w,
-        nxrt_ir::WeightRef::Inline(
-            nxrt_ir::TensorData::from_raw(DataType::Float32, vec![2, 2], data).into(),
-        ),
-    );
-    projection.insert_node(Node::new(
-        NodeId(0),
-        "MatMul",
-        vec![Some(x), Some(w)],
-        vec![product],
-    ));
-    projection.insert_node(Node::new(
-        NodeId(1),
-        "Neg",
-        vec![Some(product)],
-        vec![output],
-    ));
-    // SAFETY: diagnostic symbols remain backed by the live library.
-    let before = unsafe { (region_count(), regions(), weights()) };
-    let mut session = build(projection.clone())?;
-    for value in [2.0, 5.0] {
-        let feed = Tensor::from_f32(&[1, 2], &[value, 3.0])?;
-        let outputs = session.run(&[("x", &feed)])?;
-        anyhow::ensure!(outputs[0].to_vec_f32() == [-value, -6.0]);
-    }
-    // SAFETY: diagnostic symbols remain backed by the live library.
-    let after = unsafe { (region_count(), regions(), weights()) };
-    anyhow::ensure!(
-        after == (before.0 + 1, before.1 + 2, before.2 + 1),
-        "MatMul and Neg should compile once together and bind their immutable matrix once; \
-         (compiled regions, operations, resident initializers) changed from {before:?} to {after:?}"
-    );
+    check_resident_projection_accounting(build, || {
+        // SAFETY: diagnostic symbols remain backed by the live library.
+        unsafe { (region_count(), regions(), weights()) }
+    })?;
     println!("PASS: strict MatMul region reuses one resident weight with changing inputs");
     println!("PASS: strict batched MatMul with shared right matrix");
 
     // A projection initializer used by a separate tensor operation still needs
     // its ordinary buffer, even when the MatMul packs its own copy.
+    let mut projection = resident_projection_graph();
+    let w = projection.node(NodeId(0)).inputs()[1].unwrap();
+    let product = projection.node(NodeId(0)).outputs()[0].unwrap();
     let shared = projection.create_named_value("shared", DataType::Float32, static_shape([2, 2]));
     projection.add_output(shared);
     projection.insert_node(Node::new(
