@@ -14,6 +14,8 @@ nxrt-ir = { workspace = true }
 nxrt-loader = { workspace = true }
 nxrt-optimizer = { workspace = true }
 nxrt-shape-inference = { workspace = true }
+nxrt-tensor = { workspace = true }
+smallvec = { workspace = true }
 thiserror = { workspace = true }
 
 [lints]

@@ -1,8 +1,9 @@
-use super::native_graph::{NativeGraphCompiler, NativeGraphKernel};
+use super::native_graph::NativeGraphCompiler;
 use super::*;
 use nxrt_ep_api::{
     EpConfig, GraphKernelRequest, GraphKernelScope, KernelSizedOutput, TensorBodyRequest,
 };
+use nxrt_executor::NativeGraphKernel;
 use nxrt_ir::{TensorData, static_shape};
 
 fn provider(weights: Arc<WeightStore>) -> Arc<CpuExecutionProvider> {
@@ -189,9 +190,9 @@ fn native_compiler_executes_arbitrary_if_bodies_and_rebinds_dynamic_inputs() {
     let native = kernel
         .as_ref()
         .as_any()
-        .downcast_ref::<NativeGraphKernel>()
+        .downcast_ref::<NativeGraphKernel<Executor>>()
         .unwrap();
-    let executor = native.executor.lock().unwrap();
+    let executor = native.inspect_execution().unwrap();
     assert_eq!(
         executor.graph.nodes().len(),
         1,
@@ -315,9 +316,9 @@ fn native_compiler_executes_loop_and_scan_with_the_same_leaf_and_weight_store() 
         let native = kernel
             .as_ref()
             .as_any()
-            .downcast_ref::<NativeGraphKernel>()
+            .downcast_ref::<NativeGraphKernel<Executor>>()
             .unwrap();
-        let executor = native.executor.lock().unwrap();
+        let executor = native.inspect_execution().unwrap();
         assert_eq!(executor.control_flow_stats().subgraph_runs, 6);
         for child in executor.subgraph_execs.values() {
             assert!(Arc::ptr_eq(&executor.ep, &child.ep));
@@ -449,9 +450,9 @@ fn scoped_capture_bank_needs_no_cold_or_warm_staging_and_forgets_addresses() {
         let native = kernel
             .as_ref()
             .as_any()
-            .downcast_ref::<NativeGraphKernel>()
+            .downcast_ref::<NativeGraphKernel<Executor>>()
             .unwrap();
-        let executor = native.executor.lock().unwrap();
+        let executor = native.inspect_execution().unwrap();
         fn cleared(executor: &Executor) {
             assert!(executor.decode_view_plan.is_none());
             assert!(executor.cap().capture_warm_signature.is_none());
@@ -850,9 +851,9 @@ fn native_control_flow_fuses_standard_grouped_matmul_moe_inside_selected_bodies(
         let native = kernel
             .as_ref()
             .as_any()
-            .downcast_ref::<NativeGraphKernel>()
+            .downcast_ref::<NativeGraphKernel<Executor>>()
             .unwrap();
-        let executor = native.executor.lock().unwrap();
+        let executor = native.inspect_execution().unwrap();
         assert_eq!(executor.control_flow_stats().subgraph_runs, 3);
         assert_eq!(
             executor.control_flow_stats().subgraph_builds,
@@ -996,9 +997,9 @@ fn extracted_complete_expert_region_executes_with_original_weights_and_math() {
         let native = expert
             .as_ref()
             .as_any()
-            .downcast_ref::<NativeGraphKernel>()
+            .downcast_ref::<NativeGraphKernel<Executor>>()
             .unwrap();
-        let executor = native.executor.lock().unwrap();
+        let executor = native.inspect_execution().unwrap();
         assert!(executor.graph.initializers().is_empty());
         assert!(
             !executor

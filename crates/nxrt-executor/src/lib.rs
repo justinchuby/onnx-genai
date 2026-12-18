@@ -3,6 +3,7 @@
 mod artifacts;
 mod epcontext;
 mod functions;
+mod host_graph;
 mod initializers;
 mod kernel;
 mod maps;
@@ -22,6 +23,7 @@ pub use functions::{
     expand_model_function_nodes, legalize_declined_model_functions, legalize_for_placement,
     node_capability, uses_managed_strings,
 };
+pub use host_graph::{NativeGraphKernel, ScopedHostGraph};
 pub use initializers::PendingInitializerBuffers;
 pub use kernel::{
     CompiledKernel, ConstantState, GraphRebindContext, KernelCompilation, NodeConstantStates,

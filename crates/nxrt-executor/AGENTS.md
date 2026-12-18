@@ -7,9 +7,10 @@ Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separatio
 - Compiled-runtime state ownership and its typed failures: logical node-state inventories, semantic addresses shared by shape plans, and the private provider artifact transaction, readiness, and captured use leases.
 - Concrete selected-provider kernel compilation, retained initializer bytes, and exact graph-rebind evidence. Session decides placement, cache eviction, capture retirement, and workspace loans.
 - Transactional staging and failure cleanup of provider-owned or read-only Host initializer buffers.
+- Synchronous Host graph kernel calls and tensor-backed output ownership, without a second graph interpreter.
 
 ## Does not own
 - Session construction, provider ordering or fallback policy, mixed execution scheduling, model file parsing, or EP implementations.
 
 ## Dependency boundary
-- Depends downward on the IR, loader, shape inference and EP contracts. Never depends on `nxrt-session` or a plugin factory.
+- Depends downward on the IR, loader, shape inference, canonical tensor storage, and EP contracts. Never depends on `nxrt-session` or a plugin factory.

@@ -2910,6 +2910,8 @@ dependencies = [
  "nxrt-loader",
  "nxrt-optimizer",
  "nxrt-shape-inference",
+ "nxrt-tensor",
+ "smallvec",
  "thiserror 2.0.21",
 ]
 
