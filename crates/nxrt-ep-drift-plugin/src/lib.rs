@@ -3066,10 +3066,13 @@ impl ExecutionProvider for DriftProvider {
         self.host.deallocate(buffer)
     }
     fn copy(&self, src: &DeviceBuffer, dst: &mut DeviceBuffer, size: usize) -> Result<()> {
-        self.host.copy(src, dst, size)
+        // SAFETY: Drift's public buffers are Host storage and its kernels
+        // complete before returning. Device-private buffers do not enter here.
+        unsafe { dst.copy_from_host_buffer(self.device_id(), src, size) }
     }
     fn copy_async(&self, src: &DeviceBuffer, dst: &mut DeviceBuffer, size: usize) -> Result<Fence> {
-        self.host.copy_async(src, dst, size)
+        self.copy(src, dst, size)?;
+        Ok(Fence::default())
     }
     fn sync(&self) -> Result<()> {
         Ok(())

@@ -987,6 +987,53 @@ impl DeviceBuffer {
         self.ptr.as_ptr()
     }
 
+    /// Copy a prefix between buffers on the same host-visible device, allowing overlap.
+    ///
+    /// # Safety
+    /// The provider must have made both ranges accessible from the current
+    /// host context and ordered pending work before this call. The source
+    /// must be readable and the destination must be exclusively writable for
+    /// the duration of the copy.
+    pub unsafe fn copy_from_host_buffer(
+        &mut self,
+        device: DeviceId,
+        source: &Self,
+        bytes: usize,
+    ) -> Result<()> {
+        if !device.is_host_accessible() || source.device() != device || self.device() != device {
+            return Err(EpError::KernelFailed(format!(
+                "host buffer copy on {device:?} cannot access {:?} -> {:?}; use the owning provider's device transfer",
+                source.device(),
+                self.device()
+            )));
+        }
+        if bytes > source.len() || bytes > self.len() {
+            return Err(EpError::KernelFailed(format!(
+                "host buffer copy of {bytes} bytes exceeds src {} or dst {}; use a prefix within both buffers",
+                source.len(),
+                self.len()
+            )));
+        }
+        if bytes == 0 {
+            return Ok(());
+        }
+        if matches!(self.owner, BufferOwner::Borrowed) {
+            return Err(EpError::KernelFailed(
+                "host buffer copy destination is read-only; bind a writable buffer instead".into(),
+            ));
+        }
+        // SAFETY: The caller supplies ordered, accessible storage; the length
+        // and destination owner were checked above. Raw ranges may overlap.
+        unsafe {
+            std::ptr::copy(
+                source.as_ptr().cast::<u8>(),
+                self.as_mut_ptr().cast(),
+                bytes,
+            )
+        };
+        Ok(())
+    }
+
     /// Consume the handle, returning the raw pointer *without* freeing it. For
     /// an owned buffer the caller assumes the single-free obligation from
     /// [`DeviceBuffer::from_raw_parts`]. For a **borrowed** buffer (see
@@ -4067,4 +4114,27 @@ mod tests {
             .is_none()
         );
     }
+}
+#[test]
+fn host_buffer_copy_rejects_read_only_destination_without_writing() {
+    let bytes = [0x12_u8, 0x34];
+    let mut output = [0x56_u8, 0x78];
+    let device = DeviceId::cpu();
+    // SAFETY: Both arrays stay live and all accesses are synchronous.
+    let (source, mut target) = unsafe {
+        (
+            DeviceBuffer::from_borrowed_parts(
+                bytes.as_ptr().cast_mut().cast(),
+                device,
+                bytes.len(),
+                1,
+            ),
+            DeviceBuffer::from_borrowed_parts(output.as_mut_ptr().cast(), device, output.len(), 1),
+        )
+    };
+    // SAFETY: Both ranges are accessible with no other writer. The
+    // destination handle itself is read-only and must be rejected.
+    let error = unsafe { target.copy_from_host_buffer(device, &source, bytes.len()) }.unwrap_err();
+    assert!(error.to_string().contains("read-only"));
+    assert_eq!(output, [0x56, 0x78]);
 }

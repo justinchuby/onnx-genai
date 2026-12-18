@@ -1517,38 +1517,9 @@ impl ExecutionProvider for CpuExecutionProvider {
     }
 
     fn copy(&self, src: &DeviceBuffer, dst: &mut DeviceBuffer, size: usize) -> Result<()> {
-        // Invariant #3: both endpoints must belong to this EP.
-        assert_eq!(
-            src.device(),
-            self.device,
-            "cpu_ep::copy: foreign src buffer"
-        );
-        assert_eq!(
-            dst.device(),
-            self.device,
-            "cpu_ep::copy: foreign dst buffer"
-        );
-        // Invariant #4: never read/write past either endpoint.
-        if size > src.len() || size > dst.len() {
-            return Err(EpError::KernelFailed(format!(
-                "cpu_ep::copy: size {size} exceeds src {} or dst {}",
-                src.len(),
-                dst.len()
-            )));
-        }
-        if size == 0 {
-            return Ok(());
-        }
-        let src_ptr = src.as_ptr() as *const u8;
-        let dst_ptr = dst.as_mut_ptr() as *mut u8;
-        // SAFETY: both pointers are valid host allocations of at least `size`
-        // bytes (checked above). Borrowed buffer descriptors may name the same
-        // backing or shifted ranges; their Rust borrows do not prove raw-range
-        // disjointness. memmove semantics preserve the source under overlap.
-        unsafe {
-            std::ptr::copy(src_ptr, dst_ptr, size);
-        }
-        Ok(())
+        // SAFETY: CPU copies run synchronously against the provider's Host
+        // buffers. The helper checks device, bounds and write permission.
+        unsafe { dst.copy_from_host_buffer(self.device, src, size) }
     }
 
     fn copy_async(&self, src: &DeviceBuffer, dst: &mut DeviceBuffer, size: usize) -> Result<Fence> {
