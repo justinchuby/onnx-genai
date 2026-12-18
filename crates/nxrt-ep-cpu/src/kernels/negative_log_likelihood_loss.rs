@@ -8,9 +8,10 @@ use nxrt_ir::{DataType, Node};
 
 use crate::dispatch_float;
 use crate::dtype::{
-    ComputeDomain, NumericElem, output_direct_write_eligible_typed, slice_byte_range,
-    to_dense_borrowed, validate_host_output, write_dense,
+    NumericElem, output_direct_write_eligible_typed, slice_byte_range, to_dense_borrowed,
+    validate_host_output, write_dense,
 };
+use nxrt_ep_ops::arithmetic::ComputeDomain;
 
 pub struct Factory(pub u64);
 

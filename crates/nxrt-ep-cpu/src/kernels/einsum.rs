@@ -31,10 +31,9 @@ use super::{
 #[cfg(test)]
 use crate::CpuCacheRetention;
 use crate::CpuMemoryResources;
-use crate::dtype::{
-    ComputeDomain, NumericElem, to_dense_f32_widen, write_dense, write_dense_f32_narrow,
-};
+use crate::dtype::{NumericElem, to_dense_f32_widen, write_dense, write_dense_f32_narrow};
 use crate::strided::{elem_offset, next_index};
+use nxrt_ep_ops::arithmetic::ComputeDomain;
 
 /// Diagnostic execution switch used by `benches/einsum.rs` and conformance.
 ///

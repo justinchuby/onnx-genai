@@ -8,6 +8,7 @@ on:
       - .github/workflows/miri.yml
       - crates/nxrt-ep-api/**
       - crates/nxrt-ep-cpu/**
+      - crates/nxrt-ep-ops/**
       - crates/nxrt-ep-plugin/**
       - crates/nxrt-session/**
       - crates/nxrt-tensor/**
@@ -27,6 +28,7 @@ on:
       - .github/workflows/miri.yml
       - crates/nxrt-ep-api/**
       - crates/nxrt-ep-cpu/**
+      - crates/nxrt-ep-ops/**
       - crates/nxrt-ep-plugin/**
       - crates/nxrt-session/**
       - crates/nxrt-tensor/**
@@ -276,6 +278,9 @@ jobs:
           run_miri "nxrt-ep-ops Unique host views and axis validation" \
             env MIRIFLAGS="-Zmiri-strict-provenance" cargo +nightly miri test --locked -p nxrt-ep-ops --lib -- \
               unique::tests::unique_zero_copy_slices_axis_overflow_and_host_output_miri --exact
+          run_miri "nxrt-ep-ops Host INT64 broadcast aliases and strides" \
+            env MIRIFLAGS="-Zmiri-strict-provenance" cargo +nightly miri test --locked -p nxrt-ep-ops --lib -- \
+              arithmetic::tests::int64_broadcast
           # The lib step above covers the pool's own unsafe. It does not cover
           # `tests/`, and that is the gap #1377 actually escaped through: every
           # other step in this lane is `--lib`, so an integration test could

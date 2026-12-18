@@ -20,6 +20,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod arithmetic;
 pub mod block_dequant;
 pub mod compressed_sparse_attention;
 pub mod dsa_index_select;

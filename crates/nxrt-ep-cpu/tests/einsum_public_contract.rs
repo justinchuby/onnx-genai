@@ -2,8 +2,9 @@
 
 use std::{marker::PhantomData, rc::Rc};
 
-use nxrt_ep_cpu::dtype::{ComputeDomain, NumericElem};
+use nxrt_ep_cpu::dtype::NumericElem;
 use nxrt_ep_cpu::kernels::einsum::unsupported_reason_for_opset;
+use nxrt_ep_ops::arithmetic::ComputeDomain;
 use nxrt_ir::{Attribute, DataType, Node, NodeId, static_shape};
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
