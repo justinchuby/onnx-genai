@@ -214,25 +214,6 @@ impl Kernel for GetRows {
             )?;
         }
 
-        #[cfg(test)]
-        mod tests {
-            use super::*;
-
-            #[test]
-            fn get_rows_admits_only_verified_implemented_format_geometry() {
-                let spec = |format, width| PackedGetRows {
-                    format,
-                    shape: vec![7, width],
-                    batch_dims: 0,
-                    output_dtype: DataType::Float32,
-                };
-                assert!(Geometry::from_spec(spec(Format::Q8_0, 576)).is_ok());
-                assert!(Geometry::from_spec(spec(Format::Q5_0, 896)).is_ok());
-                assert!(Geometry::from_spec(spec(Format::Q5_0, 897)).is_err());
-                assert!(Geometry::from_spec(spec(Format::Q4K, 1024)).is_err());
-                assert!(Geometry::from_spec(spec(Format::Q5_1, 896)).is_err());
-            }
-        }
         if failed != 0 {
             return Err(EpError::InvalidTensorData {
                 reason: format!(
@@ -244,5 +225,25 @@ impl Kernel for GetRows {
             });
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn get_rows_admits_only_implemented_format_geometry() {
+        let spec = |format, width| PackedGetRows {
+            format,
+            shape: vec![7, width],
+            batch_dims: 0,
+            output_dtype: DataType::Float32,
+        };
+        assert!(Geometry::from_spec(spec(Format::Q8_0, 576)).is_ok());
+        assert!(Geometry::from_spec(spec(Format::Q5_0, 896)).is_ok());
+        assert!(Geometry::from_spec(spec(Format::Q5_0, 897)).is_err());
+        assert!(Geometry::from_spec(spec(Format::Q4K, 1024)).is_err());
+        assert!(Geometry::from_spec(spec(Format::Q5_1, 896)).is_err());
     }
 }
