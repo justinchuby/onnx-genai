@@ -196,7 +196,9 @@ fn run_vision_case(
 fn check_windowed_vision(b: &MmprojBuilder, patch: usize, projection: usize) {
     use nxrt_mobius::builder::{GraphBuilder, Module};
     use nxrt_mobius::models::clip::VisionTask;
-    use nxrt_preprocess::image::ImageGridPlan;
+    use nxrt_preprocess::image::{
+        ImageGridPlan, Interpolation, Normalization, PlannedEncodedImage,
+    };
     use std::num::NonZeroUsize;
 
     let mut two_layers = MmprojBuilder {
@@ -226,6 +228,8 @@ fn check_windowed_vision(b: &MmprojBuilder, patch: usize, projection: usize) {
     let clip = clip::resolve(&index, opts()).unwrap();
 
     two_layers.u32("clip.vision.n_wa_pattern", 2);
+    two_layers.u32("clip.vision.window_size", 8);
+    two_layers.u32("clip.vision.image_min_pixels", 32);
     let (_, declared) = two_layers.build_source(dir.path(), "declared-window.gguf");
     let declared = declared.admit_and_map(policy.clone(), || Ok(())).unwrap();
     let declared_index = declared.gguf_index().unwrap();
@@ -233,6 +237,61 @@ fn check_windowed_vision(b: &MmprojBuilder, patch: usize, projection: usize) {
         panic!("source admission must still refuse windows without a resolved request grid");
     };
     assert!(error.to_string().contains("clip.vision.n_wa_pattern"));
+    let task = clip::build_windowed(&declared_index, opts()).unwrap();
+    let geometry = task.model.geometry;
+    let error = geometry.feature_rows((256, 512)).unwrap_err().to_string();
+    assert!(
+        error.contains("256x512") && error.contains("byte limit"),
+        "{error}"
+    );
+    assert!(geometry.feature_rows((8, 10)).is_err());
+    let mut symbolic = InferenceSession::builder()
+        .model_graph_with_keyed_weights(
+            task.model.artifact.graph,
+            vec![KeyedWeightFile::gguf_source(declared.clone())],
+        )
+        .external_weight_mapping_admission(policy.clone())
+        .device(DevicePreference::Cpu)
+        .build()
+        .unwrap();
+
+    let encoded_cases: [(&[u8], (usize, usize)); 2] = [
+        (
+            include_bytes!("../../nxrt-preprocess/tests/fixtures/clip_pillow/downsample.png"),
+            (12, 8),
+        ),
+        (
+            include_bytes!("../../nxrt-preprocess/tests/fixtures/clip_pillow/narrow.png"),
+            (4, 20),
+        ),
+    ];
+    for (bytes, (width, height)) in encoded_cases {
+        let image = PlannedEncodedImage::for_pixel_area_resize(
+            bytes,
+            geometry.patch_size(),
+            geometry.spatial_merge(),
+            task.pixel_area.0,
+            task.pixel_area.1,
+        )
+        .unwrap();
+        let grid = image.grid();
+        assert_eq!(grid.pixel_dimensions(), (width as u32, height as u32));
+        let rows = geometry.feature_rows((width, height)).unwrap();
+        assert_eq!(rows, grid.merged_feature_count());
+        let (shape, pixels) = image
+            .into_nchw(
+                Interpolation::PillowBicubic,
+                &Normalization::MeanStd {
+                    mean: task.mean,
+                    std: task.std,
+                },
+            )
+            .unwrap();
+        let input = Tensor::from_f32(&shape, &pixels).unwrap();
+        let output = symbolic.run(&[("pixel_values", &input)]).unwrap();
+        assert_eq!(output[0].shape, [rows, projection]);
+        assert!(output[0].to_vec_f32().iter().all(|v| v.is_finite()));
+    }
 
     assert!(
         clip.module
@@ -278,7 +337,7 @@ fn check_windowed_vision(b: &MmprojBuilder, patch: usize, projection: usize) {
     }
 
     let window_edge = 8;
-    for (width, height) in [(12, 8), (8, 12)] {
+    for (width, height) in [(12, 8), (8, 12), (16, 12)] {
         let grid = ImageGridPlan::from_resized_dimensions((width, height), patch, 2).unwrap();
         let width = width as usize;
         let height = height as usize;
@@ -295,6 +354,11 @@ fn check_windowed_vision(b: &MmprojBuilder, patch: usize, projection: usize) {
             plane[edge * width + edge] += 4.0;
         }
         let a = Tensor::from_f32(&[1, 3, height, width], &pixels).unwrap();
+        let rows = geometry.feature_rows((width, height)).unwrap();
+        assert_eq!(rows, grid.merged_feature_count());
+        let output = symbolic.run(&[("pixel_values", &a)]).unwrap();
+        assert_eq!(output[0].shape, [rows, projection]);
+        let symbolic_values = output[0].to_vec_f32();
         let b = Tensor::from_f32(&[1, 3, height, width], &changed).unwrap();
         let within_window = Tensor::from_f32(&[1, 3, height, width], &within_window).unwrap();
         for full_every in [1, 2, 3] {
@@ -333,6 +397,14 @@ fn check_windowed_vision(b: &MmprojBuilder, patch: usize, projection: usize) {
             let a = a[0].to_vec_f32();
             let b = b[0].to_vec_f32();
             assert!(a.iter().chain(&b).all(|value| value.is_finite()));
+            if full_every == 2 {
+                for (i, (&x, &y)) in a.iter().zip(&symbolic_values).enumerate() {
+                    assert!(
+                        (x - y).abs() <= 5e-5,
+                        "{width}x{height} feature {i}: symbolic {y}, fixed {x}"
+                    );
+                }
+            }
             let first_difference = a[..projection]
                 .iter()
                 .zip(&b[..projection])
@@ -369,9 +441,6 @@ fn check_windowed_vision(b: &MmprojBuilder, patch: usize, projection: usize) {
 
 #[test]
 fn windowed_vision_matches_an_asymmetric_scalar_oracle() {
-    use nxrt_mobius::models::clip::VisionTask;
-    use std::num::NonZeroUsize;
-
     const H: usize = 8;
     const WIDTH: usize = 6;
     const HEIGHT: usize = 4;
@@ -519,41 +588,183 @@ fn windowed_vision_matches_an_asymmetric_scalar_oracle() {
         );
     }
     let dir = tempfile::tempdir().unwrap();
-    let (policy, opened) = source.build_source(dir.path(), "window-oracle.gguf");
-    let mapped = opened.admit_and_map(policy.clone(), || Ok(())).unwrap();
-    let index = mapped.gguf_index().unwrap();
-    let model = clip::resolve(&index, opts())
+    let (fixed_policy, fixed_opened) = source.build_source(dir.path(), "fixed-window-oracle.gguf");
+    let fixed_source = fixed_opened
+        .admit_and_map(fixed_policy.clone(), || Ok(()))
+        .unwrap();
+    let fixed = clip::resolve(&fixed_source.gguf_index().unwrap(), opts())
         .unwrap()
         .module
-        .with_windowed_geometry((WIDTH, HEIGHT), 4, NonZeroUsize::new(2).unwrap())
+        .with_windowed_geometry((WIDTH, HEIGHT), 4, std::num::NonZeroUsize::new(2).unwrap())
         .unwrap();
-    let built = VisionTask::default()
+    let fixed = nxrt_mobius::models::clip::VisionTask::default()
         .build(
-            &model,
+            &fixed,
             Limits {
                 max_nodes: opts().max_nodes,
                 max_inline_bytes: opts().max_inline_bytes,
             },
         )
         .unwrap();
+    source.u32("clip.vision.n_wa_pattern", 2);
+    source.u32("clip.vision.window_size", 4);
+    let (policy, opened) = source.build_source(dir.path(), "window-oracle.gguf");
+    let mapped = opened.admit_and_map(policy.clone(), || Ok(())).unwrap();
+    let index = mapped.gguf_index().unwrap();
+    let built = clip::build_windowed(&index, opts()).unwrap();
+    assert_eq!(
+        built.model.geometry.feature_rows((WIDTH, HEIGHT)).unwrap(),
+        N / 4
+    );
+    let image = Tensor::from_f32(&[1, 3, HEIGHT, WIDTH], &pixels).unwrap();
+    for (variant, graph, source, policy) in [
+        ("fixed", fixed.artifact.graph, fixed_source, fixed_policy),
+        ("symbolic", built.model.artifact.graph, mapped, policy),
+    ] {
+        let mut session = InferenceSession::builder()
+            .model_graph_with_keyed_weights(graph, vec![KeyedWeightFile::gguf_source(source)])
+            .external_weight_mapping_admission(policy)
+            .device(DevicePreference::Cpu)
+            .build()
+            .unwrap();
+        let output = session.run(&[("pixel_values", &image)]).unwrap();
+        assert_eq!(output[0].shape, [N / 4, MERGED]);
+        for (i, (actual, expected)) in output[0]
+            .to_vec_f32()
+            .into_iter()
+            .zip(&expected)
+            .enumerate()
+        {
+            assert!(
+                (actual - expected).abs() <= 5e-5,
+                "{variant} element {i}: got {actual}, expected {expected}"
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires the original Qwen2.5-Omni F16 projector header in QWEN_OMNI_MMPROJ"]
+fn original_omni_header_builds_symbolic_windowed_vision() {
+    use std::io::Read;
+
+    // ggml-org/Qwen2.5-Omni-3B-GGUF revision 75f1b73b657a50f5092502799457ccb4a4a1f9df.
+    let path = std::env::var_os("QWEN_OMNI_MMPROJ").expect("set the original projector path");
+    let mut header = Vec::new();
+    std::fs::File::open(path)
+        .unwrap()
+        .take(256 * 1024)
+        .read_to_end(&mut header)
+        .unwrap();
+    let index = nxrt_loader::gguf_index(&header, 2_623_983_328).unwrap();
+    let built = clip::build_windowed(&index, original_omni_vision_options()).unwrap();
+    assert_eq!(built.model.projected_width, 2048);
+    assert_eq!(built.pixel_area, (8 * 784, 46 * 46 * 784));
+    let geometry = built.model.geometry;
+    for (width, height) in [(112, 112), (112, 168), (168, 112), (140, 196)] {
+        let rows = geometry.feature_rows((width, height)).unwrap();
+        assert_eq!(rows, width * height / 784);
+    }
+    let error = geometry.feature_rows((588, 588)).unwrap_err().to_string();
+    assert!(
+        error.contains("588x588") && error.contains("byte limit"),
+        "{error}"
+    );
+}
+
+fn original_omni_vision_options() -> BuildOptions {
+    BuildOptions {
+        max_layers: 128,
+        max_tensors: 8192,
+        max_nodes: 24_000,
+        max_inline_bytes: 64 * 1024 * 1024,
+    }
+}
+
+#[test]
+#[ignore = "requires the original full Qwen2.5-Omni F16 projector in QWEN_OMNI_MMPROJ"]
+fn original_omni_weights_project_encoded_rectangles_on_native_cpu() {
+    use nxrt_preprocess::image::{Interpolation, Normalization, PlannedEncodedImage};
+
+    let path = std::env::var_os("QWEN_OMNI_MMPROJ").expect("set the original projector path");
+    let path = Path::new(&path);
+    let policy = Arc::new(Mapping);
+    let mapped = OpenedWeightSource::open_confined(
+        path.parent().unwrap(),
+        path.file_name().unwrap(),
+        "original-omni-vision.gguf",
+    )
+    .unwrap()
+    .admit_and_map(policy.clone(), || Ok(()))
+    .unwrap();
+    let index = mapped.gguf_index().unwrap();
+    let built = clip::build_windowed(&index, original_omni_vision_options()).unwrap();
+    let geometry = built.model.geometry;
     let mut session = InferenceSession::builder()
         .model_graph_with_keyed_weights(
-            built.artifact.graph,
-            vec![KeyedWeightFile::gguf_source(mapped.clone())],
+            built.model.artifact.graph,
+            vec![KeyedWeightFile::gguf_source(mapped)],
         )
         .external_weight_mapping_admission(policy)
         .device(DevicePreference::Cpu)
         .build()
         .unwrap();
-    let image = Tensor::from_f32(&[1, 3, HEIGHT, WIDTH], &pixels).unwrap();
-    let output = session.run(&[("pixel_values", &image)]).unwrap();
-    assert_eq!(output[0].shape, [N / 4, MERGED]);
-    for (i, (actual, expected)) in output[0].to_vec_f32().into_iter().zip(expected).enumerate() {
-        assert!(
-            (actual - expected).abs() <= 5e-5,
-            "element {i}: got {actual}, expected {expected}"
+    let inputs: [(&[u8], (u32, u32)); 3] = [
+        (
+            include_bytes!("../../nxrt-preprocess/tests/fixtures/clip_pillow/downsample.png"),
+            (112, 84),
+        ),
+        (
+            include_bytes!("../../nxrt-preprocess/tests/fixtures/clip_pillow/tall_odd.png"),
+            (56, 140),
+        ),
+        (
+            include_bytes!("../../nxrt-preprocess/tests/fixtures/clip_pillow/wide_odd.png"),
+            (140, 56),
+        ),
+    ];
+    let mut outputs = Vec::new();
+    for (bytes, expected) in inputs {
+        let planned = PlannedEncodedImage::for_pixel_area_resize(
+            bytes,
+            geometry.patch_size(),
+            geometry.spatial_merge(),
+            built.pixel_area.0,
+            built.pixel_area.1,
+        )
+        .unwrap();
+        let grid = planned.grid();
+        assert_eq!(grid.pixel_dimensions(), expected);
+        let rows = geometry
+            .feature_rows((expected.0 as usize, expected.1 as usize))
+            .unwrap();
+        assert_eq!(rows, grid.merged_feature_count());
+        let (shape, pixels) = planned
+            .into_nchw(
+                Interpolation::PillowBicubic,
+                &Normalization::MeanStd {
+                    mean: built.mean,
+                    std: built.std,
+                },
+            )
+            .unwrap();
+        let tensor = Tensor::from_f32(&shape, &pixels).unwrap();
+        let output = session.run(&[("pixel_values", &tensor)]).unwrap();
+        assert_eq!(output[0].shape, [rows, 2048]);
+        let values = output[0].to_vec_f32();
+        assert!(values.iter().all(|v| v.is_finite()));
+        outputs.push(values);
+        eprintln!(
+            "windowed vision {}x{} projected {rows} rows",
+            expected.0, expected.1
         );
     }
+    assert!(
+        outputs[1]
+            .iter()
+            .zip(&outputs[2])
+            .any(|(a, b)| (a - b).abs() > 1e-4)
+    );
 }
 
 #[test]

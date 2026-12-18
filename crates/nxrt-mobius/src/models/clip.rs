@@ -235,6 +235,14 @@ pub struct BuiltClip {
     pub executed_layers: usize,
 }
 
+/// A batch-one projector graph with symbolic pixel height and width. Admit the
+/// actual rectangle with `geometry` before decoding pixels or running the graph.
+pub struct BuiltWindowedClip {
+    pub artifact: GraphArtifact,
+    pub geometry: WindowedVisionGeometry,
+    pub projected_width: usize,
+}
+
 fn bad(field: &str, message: &str) -> MobiusError {
     MobiusError::InvalidArgument(format!("CLIP {field}: {message}"))
 }
@@ -912,9 +920,7 @@ fn build_2d_rope_tables(
     let half = head_dim / 2;
     let mut cos = vec![1.0f32; total * half];
     let mut sin = vec![0.0f32; total * half];
-    let inv_freq: Vec<f32> = (0..quarter)
-        .map(|i| 1.0f32 / theta.powf((2 * i) as f32 / (half as f32)))
-        .collect();
+    let inv_freq = vision_inverse_frequencies(head_dim, theta);
     for p in 0..n_patches {
         let row = (p / grid.width) as f32;
         let col = (p % grid.width) as f32;
@@ -930,6 +936,12 @@ fn build_2d_rope_tables(
         }
     }
     (cos, sin)
+}
+
+fn vision_inverse_frequencies(head_dim: usize, theta: f32) -> Vec<f32> {
+    (0..head_dim / 4)
+        .map(|i| 1.0f32 / theta.powf((2 * i) as f32 / (head_dim / 2) as f32))
+        .collect()
 }
 
 #[derive(Clone, Copy)]
@@ -1360,6 +1372,165 @@ struct WindowAttention {
 // Coarse feasibility bound for this dense lowering, not a whole-graph budget.
 const MAX_WINDOW_ATTENTION_BYTES: usize = 512 * 1024 * 1024;
 
+/// Spatial and resource constraints for a batch-one Float32 windowed projector.
+#[derive(Clone, Copy)]
+pub struct WindowedVisionGeometry {
+    patch: usize,
+    merge: usize,
+    window: WindowAttention,
+    heads: usize,
+}
+
+impl WindowedVisionGeometry {
+    pub fn patch_size(self) -> usize {
+        self.patch
+    }
+
+    pub fn spatial_merge(self) -> usize {
+        self.merge
+    }
+
+    /// Validate the planned rectangle and return its exact projected row count.
+    pub fn feature_rows(self, pixels: (usize, usize)) -> Result<usize> {
+        let grid = self.admit_grid(pixels)?;
+        Ok(grid.count() / self.merge / self.merge)
+    }
+
+    fn admit_grid(self, (width, height): (usize, usize)) -> Result<PatchGrid> {
+        let alignment = self.patch * self.merge;
+        require(
+            "window attention",
+            [width, height]
+                .into_iter()
+                .all(|extent| extent > 0 && extent.is_multiple_of(alignment)),
+            &format!(
+                "image {width}x{height} and window edge {} must be positive multiples of the {alignment}-pixel patch/merge alignment",
+                self.window.patch_edge * self.patch,
+            ),
+        )?;
+        let grid = PatchGrid {
+            height: height / self.patch,
+            width: width / self.patch,
+        };
+        require(
+            "window attention",
+            width <= i64::MAX as usize
+                && height <= i64::MAX as usize
+                && grid
+                    .height
+                    .checked_mul(grid.width)
+                    .is_some_and(|n| n <= i64::MAX as usize),
+            "image grid exceeds the ONNX dimension range",
+        )?;
+        let visibility_bytes = if self.window.full_every.get() > 1 {
+            size_of::<bool>()
+        } else {
+            0
+        };
+        // Scaled/masked scores and probabilities, plus one shared visibility plane.
+        let bytes = grid.count().checked_mul(grid.count()).and_then(|cells| {
+            self.heads
+                .checked_mul(3 * size_of::<f32>())
+                .and_then(|n| n.checked_add(visibility_bytes))
+                .and_then(|bytes_per_cell| cells.checked_mul(bytes_per_cell))
+        });
+        if bytes.is_none_or(|n| n > MAX_WINDOW_ATTENTION_BYTES) {
+            return Err(bad(
+                "window attention",
+                &format!(
+                    "{width}x{height} pixels ({}x{} patches) with {} heads requires {} for dense FP32 scores and visibility at batch 1, exceeding the {MAX_WINDOW_ATTENTION_BYTES}-byte limit; reduce the resolved grid or use a bounded attention lowering",
+                    grid.width,
+                    grid.height,
+                    self.heads,
+                    bytes.map_or_else(
+                        || "more bytes than the platform can address".to_owned(),
+                        |n| format!("{n} bytes")
+                    ),
+                ),
+            ));
+        }
+        Ok(grid)
+    }
+}
+
+struct SymbolicPatchGrid {
+    width: Value,
+    index: Value,
+    rows: Value,
+    columns: Value,
+}
+
+impl SymbolicPatchGrid {
+    fn from_conv(op: &mut OpBuilder<'_>, patches: &Value) -> Result<Self> {
+        let shape = op.shape(patches)?;
+        let height = op.onnx("Gather", &[(&shape).into(), Input::I64(2)], &[])?;
+        let width = op.onnx("Gather", &[(&shape).into(), Input::I64(3)], &[])?;
+        let count = op.mul(&height, &width)?;
+        let index = op.onnx(
+            "Range",
+            &[Input::I64(0), (&count).into(), Input::I64(1)],
+            &[],
+        )?;
+        let rows = op.onnx("Div", &[(&index).into(), (&width).into()], &[])?;
+        let columns = op.onnx("Mod", &[(&index).into(), (&width).into()], &[])?;
+        Ok(Self {
+            width,
+            index,
+            rows,
+            columns,
+        })
+    }
+
+    fn rotary(
+        &self,
+        op: &mut OpBuilder<'_>,
+        head_dim: usize,
+        theta: f32,
+    ) -> Result<(Value, Value)> {
+        let freq = op.constant(&TensorData::from_raw(
+            DataType::Float32,
+            vec![head_dim / 4],
+            vision_inverse_frequencies(head_dim, theta)
+                .into_iter()
+                .flat_map(f32::to_le_bytes)
+                .collect(),
+        ))?;
+        let mut angles = |position: &Value| {
+            let position = op.cast(position, DataType::Float32)?;
+            let position = op.reshape_to(&position, &[-1, 1])?;
+            op.mul(&position, &freq)
+        };
+        let row = angles(&self.rows)?;
+        let column = angles(&self.columns)?;
+        let angles = op.onnx(
+            "Concat",
+            &[(&row).into(), (&column).into()],
+            &[("axis", Attribute::Int(1))],
+        )?;
+        let angles = op.reshape_to(&angles, &[1, 1, -1, (head_dim / 2) as i64])?;
+        Ok((op.unary("Cos", &angles)?, op.unary("Sin", &angles)?))
+    }
+
+    fn merger_order(&self, op: &mut OpBuilder<'_>, merge: i64) -> Result<Value> {
+        // Decompose a merged-order offset into (group_y, group_x, dy, dx),
+        // then address the corresponding patch in the original raster.
+        let m = Input::I64(merge);
+        let groups_wide = op.onnx("Div", &[(&self.width).into(), m], &[])?;
+        let strip = op.onnx("Div", &[(&self.index).into(), m], &[])?;
+        let group = op.onnx("Div", &[(&strip).into(), m], &[])?;
+        let y = op.onnx("Div", &[(&group).into(), (&groups_wide).into()], &[])?;
+        let x = op.onnx("Mod", &[(&group).into(), (&groups_wide).into()], &[])?;
+        let dy = op.onnx("Mod", &[(&strip).into(), m], &[])?;
+        let dx = op.onnx("Mod", &[(&self.index).into(), m], &[])?;
+        let y = op.onnx("Mul", &[(&y).into(), m], &[])?;
+        let x = op.onnx("Mul", &[(&x).into(), m], &[])?;
+        let y = op.add(&y, &dy)?;
+        let x = op.add(&x, &dx)?;
+        let row = op.mul(&y, &self.width)?;
+        op.add(&row, &x)
+    }
+}
+
 impl WindowAttention {
     fn visibility(self, op: &mut OpBuilder<'_>, grid: PatchGrid) -> Result<Value> {
         let columns = grid.width.div_ceil(self.patch_edge);
@@ -1381,6 +1552,23 @@ impl WindowAttention {
         let keys = op.constant(&TensorData::from_raw(DataType::Int64, vec![count], ids))?;
         let queries = op.reshape_to(&keys, &[count as i64, 1])?;
         op.onnx("Equal", &[Input::Value(&queries), Input::Value(&keys)], &[])
+    }
+
+    fn symbolic_visibility(
+        self,
+        op: &mut OpBuilder<'_>,
+        grid: &SymbolicPatchGrid,
+    ) -> Result<Value> {
+        let edge = Input::I64(self.patch_edge as i64);
+        let last = op.onnx("Sub", &[(&grid.width).into(), Input::I64(1)], &[])?;
+        let last_window = op.onnx("Div", &[(&last).into(), edge], &[])?;
+        let window_columns = op.onnx("Add", &[(&last_window).into(), Input::I64(1)], &[])?;
+        let row = op.onnx("Div", &[(&grid.rows).into(), edge], &[])?;
+        let column = op.onnx("Div", &[(&grid.columns).into(), edge], &[])?;
+        let row_base = op.mul(&row, &window_columns)?;
+        let ids = op.add(&row_base, &column)?;
+        let queries = op.reshape_to(&ids, &[-1, 1])?;
+        op.onnx("Equal", &[(&queries).into(), (&ids).into()], &[])
     }
 }
 
@@ -1409,7 +1597,18 @@ pub struct ClipEncoder {
 impl Module for ClipEncoder {
     type Inputs = Value;
     type Outputs = ClipFeatures;
-    fn forward(&self, op: &mut OpBuilder<'_>, mut input: Value) -> Result<ClipFeatures> {
+    fn forward(&self, op: &mut OpBuilder<'_>, input: Value) -> Result<ClipFeatures> {
+        Ok(self.encode(op, input, None)?.0)
+    }
+}
+
+impl ClipEncoder {
+    fn encode(
+        &self,
+        op: &mut OpBuilder<'_>,
+        mut input: Value,
+        symbolic_window: Option<WindowAttention>,
+    ) -> Result<(ClipFeatures, Option<SymbolicPatchGrid>)> {
         let input_type = op.type_info(&input)?;
         if self.window_attention.is_some() {
             let height = self.grid.height as i64 * self.patch_size;
@@ -1462,6 +1661,9 @@ impl Module for ClipEncoder {
                 Attribute::Ints(vec![self.patch_size, self.patch_size]),
             )],
         )?;
+        let symbolic_grid = symbolic_window
+            .map(|_| SymbolicPatchGrid::from_conv(op, &patches))
+            .transpose()?;
         let patches = op.reshape_to(&patches, &[0, self.hidden, -1])?;
         let patches = op.transpose(&patches, &[0, 2, 1])?;
 
@@ -1611,6 +1813,11 @@ impl Module for ClipEncoder {
 
         let rope_tensors = match self.rotary {
             VisionRotary::None => None,
+            VisionRotary::GgmlVision { theta } if symbolic_grid.is_some() => {
+                let grid = symbolic_grid.as_ref().expect("checked symbolic grid");
+                let (cos, sin) = grid.rotary(op, self.head_dim, theta)?;
+                Some((cos, sin, RopeMode::GgmlVision))
+            }
             VisionRotary::GgmlVision { theta } => {
                 let cls_prefix = matches!(self.class_token, ClsModule::Prefix(_));
                 let cls_suffix = matches!(self.class_token, ClsModule::Suffix(_));
@@ -1689,8 +1896,15 @@ impl Module for ClipEncoder {
         let mut tapped = Vec::new();
         let window_visibility = self
             .window_attention
+            .or(symbolic_window)
             .filter(|window| window.full_every.get() > 1)
-            .map(|window| -> Result<_> { Ok((window, window.visibility(op, self.grid)?)) })
+            .map(|window| -> Result<_> {
+                let visibility = match &symbolic_grid {
+                    Some(grid) => window.symbolic_visibility(op, grid)?,
+                    None => window.visibility(op, self.grid)?,
+                };
+                Ok((window, visibility))
+            })
             .transpose()?;
         for (idx, block) in self.blocks.iter().enumerate() {
             if self.feature_layers.contains(&idx) {
@@ -1737,31 +1951,53 @@ impl Module for ClipEncoder {
                 &[],
             )?,
         };
-        Ok(ClipFeatures {
-            encoder_input,
-            encoder_features: hidden,
-            patch_features,
-        })
+        Ok((
+            ClipFeatures {
+                encoder_input,
+                encoder_features: hidden,
+                patch_features,
+            },
+            symbolic_grid,
+        ))
     }
+}
+
+#[derive(Clone, Copy)]
+enum ProjectionGrid<'a> {
+    Fixed(PatchGrid),
+    Symbolic(&'a SymbolicPatchGrid),
 }
 
 fn spatial_merge_2d(
     op: &mut OpBuilder<'_>,
     x: Value,
-    grid: PatchGrid,
+    grid: ProjectionGrid<'_>,
     merge: usize,
     channels: usize,
 ) -> Result<Value> {
     if merge <= 1 {
         return Ok(x);
     }
-    let gh = (grid.height / merge) as i64;
-    let gw = (grid.width / merge) as i64;
     let m = merge as i64;
     let c = channels as i64;
-    let reshaped = op.reshape_to(&x, &[0, gh, m, gw, m, c])?;
-    let permuted = op.transpose(&reshaped, &[0, 1, 3, 2, 4, 5])?;
-    op.reshape_to(&permuted, &[0, gh * gw, m * m * c])
+    let (ordered, rows) = match grid {
+        ProjectionGrid::Fixed(grid) => {
+            let gh = (grid.height / merge) as i64;
+            let gw = (grid.width / merge) as i64;
+            let reshaped = op.reshape_to(&x, &[0, gh, m, gw, m, c])?;
+            (op.transpose(&reshaped, &[0, 1, 3, 2, 4, 5])?, gh * gw)
+        }
+        ProjectionGrid::Symbolic(grid) => {
+            let order = grid.merger_order(op, m)?;
+            let gathered = op.onnx(
+                "Gather",
+                &[(&x).into(), (&order).into()],
+                &[("axis", Attribute::Int(1))],
+            )?;
+            (gathered, -1)
+        }
+    };
+    op.reshape_to(&ordered, &[0, rows, m * m * c])
 }
 
 fn spatial_unfold_nchw_2d(
@@ -1893,7 +2129,7 @@ impl ProjectorModule {
         &self,
         op: &mut OpBuilder<'_>,
         mut x: Value,
-        patch_grid: PatchGrid,
+        patch_grid: ProjectionGrid<'_>,
     ) -> Result<Value> {
         match self {
             Self::Mlp {
@@ -1964,7 +2200,7 @@ impl ProjectorModule {
                 x = spatial_merge_2d(
                     op,
                     x,
-                    PatchGrid::square(*grid),
+                    ProjectionGrid::Fixed(PatchGrid::square(*grid)),
                     *spatial_merge,
                     *in_channels,
                 )?;
@@ -1986,7 +2222,7 @@ impl ProjectorModule {
                 x = spatial_merge_2d(
                     op,
                     x,
-                    PatchGrid::square(*grid),
+                    ProjectionGrid::Fixed(PatchGrid::square(*grid)),
                     *spatial_merge,
                     *in_channels,
                 )?;
@@ -2512,6 +2748,19 @@ impl ClipModel {
         window_pixels: usize,
         full_every: std::num::NonZeroUsize,
     ) -> Result<Self> {
+        let geometry = self.windowed_geometry(window_pixels, full_every)?;
+        let grid = geometry.admit_grid(pixel_dimensions)?;
+        self.patch_rows = grid.count() / geometry.merge / geometry.merge;
+        self.encoder.grid = grid;
+        self.encoder.window_attention = Some(geometry.window);
+        Ok(self)
+    }
+
+    fn windowed_geometry(
+        &self,
+        window_pixels: usize,
+        full_every: std::num::NonZeroUsize,
+    ) -> Result<WindowedVisionGeometry> {
         let ProjectorModule::Mlp { spatial_merge, .. } = &self.projector else {
             return Err(bad(
                 "window attention",
@@ -2534,67 +2783,30 @@ impl ClipModel {
                     "pixel alignment exceeds the platform range",
                 )
             })?;
-        let (width, height) = pixel_dimensions;
         require(
             "window attention",
-            [width, height, window_pixels]
-                .into_iter()
-                .all(|extent| extent > 0 && extent.is_multiple_of(merge_pixels)),
+            window_pixels > 0
+                && window_pixels.is_multiple_of(merge_pixels)
+                && i64::try_from(window_pixels).is_ok(),
             &format!(
-                "image {width}x{height} and window edge {window_pixels} must be positive multiples of the {merge_pixels}-pixel patch/merge alignment"
+                "window edge {window_pixels} must be a positive INT64 multiple of the {merge_pixels}-pixel patch/merge alignment"
             ),
         )?;
-        let grid = PatchGrid {
-            height: height / self.patch_size,
-            width: width / self.patch_size,
-        };
-        require(
-            "window attention",
-            width <= i64::MAX as usize
-                && height <= i64::MAX as usize
-                && grid
-                    .height
-                    .checked_mul(grid.width)
-                    .is_some_and(|n| n <= i64::MAX as usize),
-            "image grid exceeds the ONNX dimension range",
-        )?;
-        if let Some(first) = self.encoder.blocks.first() {
-            let heads = first.attention.heads as usize;
-            let visibility_bytes = if full_every.get() > 1 {
-                size_of::<bool>()
-            } else {
-                0
-            };
-            // Conservatively cover scaled/masked scores and probabilities
-            // plus one shared visibility plane. The forward requires batch 1.
-            let bytes = grid.count().checked_mul(grid.count()).and_then(|cells| {
-                heads
-                    .checked_mul(3 * size_of::<f32>())
-                    .and_then(|n| n.checked_add(visibility_bytes))
-                    .and_then(|bytes_per_cell| cells.checked_mul(bytes_per_cell))
-            });
-            if bytes.is_none_or(|n| n > MAX_WINDOW_ATTENTION_BYTES) {
-                return Err(bad(
-                    "window attention",
-                    &format!(
-                        "{width}x{height} pixels ({}x{} patches) with {heads} heads requires {} for dense FP32 scores and visibility at batch 1, exceeding the {MAX_WINDOW_ATTENTION_BYTES}-byte limit; reduce the resolved grid or use a bounded attention lowering",
-                        grid.width,
-                        grid.height,
-                        bytes.map_or_else(
-                            || "more bytes than the platform can address".to_owned(),
-                            |n| format!("{n} bytes")
-                        ),
-                    ),
-                ));
-            }
-        }
-        self.patch_rows = (height / merge_pixels) * (width / merge_pixels);
-        self.encoder.grid = grid;
-        self.encoder.window_attention = Some(WindowAttention {
-            patch_edge: window_pixels / self.patch_size,
-            full_every,
-        });
-        Ok(self)
+        let first = self.encoder.blocks.first().ok_or_else(|| {
+            bad(
+                "window attention",
+                "windowed vision requires at least one attention block",
+            )
+        })?;
+        Ok(WindowedVisionGeometry {
+            patch: self.patch_size,
+            merge: *spatial_merge,
+            window: WindowAttention {
+                patch_edge: window_pixels / self.patch_size,
+                full_every,
+            },
+            heads: first.attention.heads as usize,
+        })
     }
 }
 
@@ -2604,9 +2816,20 @@ impl Module for ClipModel {
     fn forward(&self, op: &mut OpBuilder<'_>, input: Value) -> Result<VisionFeatures> {
         op.type_info(&input)?;
         let features = self.encoder.forward(op, input)?;
-        let projected =
-            self.projector
-                .forward(op, features.patch_features.clone(), self.encoder.grid)?;
+        self.project(op, features, ProjectionGrid::Fixed(self.encoder.grid))
+    }
+}
+
+impl ClipModel {
+    fn project(
+        &self,
+        op: &mut OpBuilder<'_>,
+        features: ClipFeatures,
+        grid: ProjectionGrid<'_>,
+    ) -> Result<VisionFeatures> {
+        let projected = self
+            .projector
+            .forward(op, features.patch_features.clone(), grid)?;
         Ok(VisionFeatures {
             encoder_input: features.encoder_input,
             encoder_features: features.encoder_features,
@@ -2624,6 +2847,49 @@ pub struct VisionTask {
 impl VisionTask {
     pub fn build(self, model: &ClipModel, limits: Limits) -> Result<BuiltClip> {
         self.build_with_batch(model, limits, false)
+    }
+
+    /// Build one reusable rectangular windowed projector. Pixel dimensions
+    /// are symbolic, but callers must admit their exact grid with the returned
+    /// shape budget before running this task.
+    pub fn build_windowed(
+        self,
+        model: &ClipModel,
+        limits: Limits,
+        window_pixels: usize,
+        full_every: std::num::NonZeroUsize,
+    ) -> Result<BuiltWindowedClip> {
+        require(
+            "window attention",
+            model.encoder.window_attention.is_none(),
+            "symbolic task needs the unspecialized model; do not bind a fixed windowed grid first",
+        )?;
+        let geometry = model.windowed_geometry(window_pixels, full_every)?;
+        let mut graph = GraphBuilder::new(limits);
+        let height = graph.symbol("pixel_height")?;
+        let width = graph.symbol("pixel_width")?;
+        let input = graph.input(
+            "pixel_values",
+            DataType::Float32,
+            vec![1.into(), 3.into(), height, width],
+        )?;
+        let (features, grid) =
+            model
+                .encoder
+                .encode(&mut graph.ops(), input, Some(geometry.window))?;
+        let grid =
+            grid.ok_or_else(|| bad("window attention", "symbolic patch grid was not emitted"))?;
+        let projected =
+            model.project(&mut graph.ops(), features, ProjectionGrid::Symbolic(&grid))?;
+        self.emit_outputs(&mut graph, projected, model.projected)?;
+        Ok(BuiltWindowedClip {
+            artifact: GraphArtifact {
+                graph: graph.finish()?,
+                source_bindings: model.source_bindings.clone(),
+            },
+            geometry,
+            projected_width: model.projected,
+        })
     }
 
     /// Build the vision graph with either fixed batch=1 or dynamic multi-image batching.
@@ -2659,15 +2925,7 @@ impl VisionTask {
             ],
         )?;
         let features = model.forward(&mut graph.ops(), input)?;
-        let projected = graph
-            .ops()
-            .reshape_to(&features.image_features, &[-1, model.projected as i64])?;
-        graph.output("image_features", &projected)?;
-        if self.observations {
-            graph.output("encoder_input", &features.encoder_input)?;
-            graph.output("encoder_features", &features.encoder_features)?;
-            graph.output("patch_features", &features.patch_features)?;
-        }
+        self.emit_outputs(&mut graph, features, model.projected)?;
         Ok(BuiltClip {
             artifact: GraphArtifact {
                 graph: graph.finish()?,
@@ -2679,5 +2937,23 @@ impl VisionTask {
             projected_width: model.projected,
             executed_layers: model.encoder.blocks.len(),
         })
+    }
+
+    fn emit_outputs(
+        self,
+        graph: &mut GraphBuilder,
+        features: VisionFeatures,
+        projected_width: usize,
+    ) -> Result<()> {
+        let projected = graph
+            .ops()
+            .reshape_to(&features.image_features, &[-1, projected_width as i64])?;
+        graph.output("image_features", &projected)?;
+        if self.observations {
+            graph.output("encoder_input", &features.encoder_input)?;
+            graph.output("encoder_features", &features.encoder_features)?;
+            graph.output("patch_features", &features.patch_features)?;
+        }
+        Ok(())
     }
 }

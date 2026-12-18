@@ -18,7 +18,7 @@ use crate::{
     nn::Activation,
 };
 use nxrt_loader::{GgufIndex, GgufMetadataValue as M};
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, num::NonZeroUsize};
 
 #[derive(Clone, Copy, Debug)]
 pub struct BuildOptions {
@@ -73,6 +73,22 @@ pub struct ResolvedVision {
 pub struct BuiltVision {
     pub model: clip::BuiltClip,
     pub image: ImageContract,
+}
+
+/// Opt-in windowed graph and its no-padding pixel-area preprocessing contract.
+///
+/// Resolve one aligned image rectangle from the encoded header using `pixel_area`
+/// (inclusive minimum/maximum), `model.geometry.patch_size()` and
+/// `model.geometry.spatial_merge()`. Admit that rectangle through
+/// `model.geometry.feature_rows()` before decoding and normalizing at the same
+/// dimensions. The expected output is `[feature_rows, model.projected_width]`.
+/// This graph alone is not a serving admission profile.
+pub struct BuiltWindowedVision {
+    pub model: clip::BuiltWindowedClip,
+    pub pixel_area: (usize, usize),
+    pub interpolation: ImageInterpolation,
+    pub mean: [f32; 3],
+    pub std: [f32; 3],
 }
 
 fn bad(field: &str, detail: &str) -> MobiusError {
@@ -499,6 +515,14 @@ fn infer_spatial_merge(declared: usize, trunk_width: usize, proj_in: usize) -> u
 }
 
 pub fn resolve(i: &GgufIndex<'_>, options: BuildOptions) -> Result<ResolvedVision> {
+    resolve_vision(i, options, false)
+}
+
+fn resolve_vision(
+    i: &GgufIndex<'_>,
+    options: BuildOptions,
+    windowed: bool,
+) -> Result<ResolvedVision> {
     if !matches!(
         i.metadata.get("general.architecture"),
         Some(M::String("clip"))
@@ -802,9 +826,9 @@ pub fn resolve(i: &GgufIndex<'_>, options: BuildOptions) -> Result<ResolvedVisio
         None
     };
 
-    // Fail closed when windowed vision attention is declared (e.g. Qwen2.5-VL n_wa_pattern > 0)
-    // rather than silently substituting global attention over unpermuted patches.
-    if let Some(wa) = opt_size(i, "clip.vision.n_wa_pattern")?
+    // The ordinary API never replaces declared window attention with global attention.
+    if !windowed
+        && let Some(wa) = opt_size(i, "clip.vision.n_wa_pattern")?
         && wa > 0
     {
         return Err(bad(
@@ -856,6 +880,80 @@ pub fn resolve(i: &GgufIndex<'_>, options: BuildOptions) -> Result<ResolvedVisio
         )?)?,
         image,
         projector_type: proj_type,
+    })
+}
+
+/// Build the symbolic Qwen2.5 vision projector for caller-planned image grids.
+/// Admitting each exact rectangle with `model.geometry` is required before execution;
+/// the image area policy alone does not bound dense attention scratch.
+pub fn build_windowed(i: &GgufIndex<'_>, options: BuildOptions) -> Result<BuiltWindowedVision> {
+    if ProjectorRole::Vision.require(i)? != "qwen2.5vl_merger" {
+        return Err(bad(
+            "clip.vision.projector_type",
+            "symbolic windowed task requires the Qwen2.5 spatial merger",
+        ));
+    }
+    let full_every = opt_size(i, "clip.vision.n_wa_pattern")?
+        .and_then(NonZeroUsize::new)
+        .ok_or_else(|| {
+            bad(
+                "clip.vision.n_wa_pattern",
+                "periodic window schedule must be positive",
+            )
+        })?;
+    let window = opt_size(i, "clip.vision.window_size")?.unwrap_or(112);
+    let resolved = resolve_vision(i, options, true)?;
+    let mut model = VisionTask::default().build_windowed(
+        &resolved.module,
+        Limits {
+            max_nodes: options.max_nodes,
+            max_inline_bytes: options.max_inline_bytes,
+        },
+        window,
+        full_every,
+    )?;
+    let geometry = model.geometry;
+    if geometry.spatial_merge() != 2 {
+        return Err(bad(
+            "clip.vision.spatial_merge_size",
+            "Qwen2.5 windowed vision requires the source's 2x2 spatial merger",
+        ));
+    }
+    let area = geometry
+        .patch_size()
+        .checked_mul(geometry.spatial_merge())
+        .and_then(|alignment| alignment.checked_mul(alignment))
+        .ok_or_else(|| bad("clip.vision.patch_size", "merged pixel area overflows"))?;
+    let default_area = |rows| {
+        area.checked_mul(rows).ok_or_else(|| {
+            bad(
+                "clip.vision.patch_size",
+                "aligned image area budget overflows",
+            )
+        })
+    };
+    let max_default = default_area(46 * 46)?;
+    let max = opt_size(i, "clip.vision.image_max_pixels")?
+        .unwrap_or(max_default)
+        .min(max_default);
+    let min = opt_size(i, "clip.vision.image_min_pixels")?
+        .unwrap_or(default_area(8)?)
+        .min(max);
+    if min == 0 || max < area {
+        return Err(bad(
+            "clip.vision.image_min_pixels / clip.vision.image_max_pixels",
+            &format!(
+                "pixel area budget {min}..={max} cannot admit aligned images (one spatial group needs {area} pixels)"
+            ),
+        ));
+    }
+    package_functions::package_gguf_functions(&mut model.artifact.graph)?;
+    Ok(BuiltWindowedVision {
+        model,
+        pixel_area: (min, max),
+        interpolation: resolved.image.interpolation,
+        mean: resolved.image.mean,
+        std: resolved.image.std,
     })
 }
 
