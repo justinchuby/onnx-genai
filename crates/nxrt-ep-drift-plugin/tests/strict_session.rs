@@ -6912,6 +6912,7 @@ fn check_causal_conv_with_state(
         };
         let full_output = build(graph_for(length, false, true))?.run(&feeds)?;
         compare(&full_output[0], &expected_tensor);
+        assert_eq!(full_output[1].shape, [batch, channels, history]);
         if contrib {
             let no_state = build(graph_for(length, false, false))?.run(&feeds)?;
             assert_eq!(no_state.len(), 1);
@@ -18898,6 +18899,23 @@ fn strict_tensor_scatter() -> anyhow::Result<()> {
     let device = std::env::var("NXRT_ML_DRIFT_TEST_DEVICE").unwrap_or_else(|_| "metal".into());
     let provider = strict_provider(&path, &device)?;
     check_tensor_scatter(|graph| {
+        InferenceSession::builder()
+            .model_graph(graph, Arc::new(Default::default()))
+            .execution_provider(provider.clone())
+            .build()
+            .map_err(anyhow::Error::from)
+    })
+}
+
+#[test]
+#[ignore = "requires built Drift plugin and native backend libraries"]
+fn strict_causal_conv_with_state() -> anyhow::Result<()> {
+    let path = PathBuf::from(
+        std::env::var_os("NXRT_ML_DRIFT_TEST_PLUGIN").context("select the built Drift plugin")?,
+    );
+    let device = std::env::var("NXRT_ML_DRIFT_TEST_DEVICE").unwrap_or_else(|_| "metal".into());
+    let provider = strict_provider(&path, &device)?;
+    check_causal_conv_with_state(|graph| {
         InferenceSession::builder()
             .model_graph(graph, Arc::new(Default::default()))
             .execution_provider(provider.clone())
