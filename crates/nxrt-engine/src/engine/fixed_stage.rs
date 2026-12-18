@@ -134,6 +134,13 @@ pub struct FixedPipelineStage {
 }
 
 impl PreparedModel {
+    /// Number of importer-recorded residual boundaries, including the final
+    /// block. Only strictly interior cuts can form a two-stage pipeline.
+    /// Stage construction still validates the state ABI and graph slice.
+    pub fn fixed_residual_count(&self) -> usize {
+        self.import().map_or(0, |model| model.residuals.len())
+    }
+
     /// Prepare a Host prefix under this worker's share of the total Host budget.
     pub fn open_fixed_prefix(
         &self,

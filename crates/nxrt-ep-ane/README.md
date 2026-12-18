@@ -878,6 +878,30 @@ search.update(decode_guard=0, max_candidates=4, arrival_mix=[
 ])
 ```
 
+To search without specifying layer numbers, replace the explicit cuts
+in this example and reserve bounded trials on the guarded route only.
+
+```python
+small.pop("prefill_cuts", None)
+search.update(require_drift_decode=True, guard_cut_probes=4, max_candidates=6)
+```
+
+For each full guard variant, the probe uses the importer’s residual
+count and the fraction of offered FP16 weight bytes funded by the
+residency planner. It samples evenly up to the estimated funded depth,
+rounded down and clamped to an interior boundary. For example, funding
+five sixths of a 24-block model gives cuts 5, 10, 15 and 20. The estimate
+assumes uniform weight density only to propose trials. Each prefix gets
+its own optimized graph, residency check and measured score under the
+same traffic mix. A candidate must still pass the token, latency and
+gain checks. No extra sessions are retained during serving.
+
+The `guard_cut_model` trace reports the proposed cuts. Explicit
+`prefill_cuts` are never retried by the sampler. Reserve up to
+`guard_cut_probes` additional candidates for each full guard variant,
+including wait and tile alternatives, even if the graph yields fewer
+cuts. Unfunded guards and graphs with no interior boundary yield none.
+
 A guarded pipeline uses the same fixed KV as the whole decoder. Startup
 warms the calibrated prefix once and clears its synthetic state. With
 no wait configured, the split requires another active single-row forward,
