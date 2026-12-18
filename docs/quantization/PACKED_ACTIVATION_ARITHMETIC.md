@@ -70,6 +70,13 @@ without the load alignment, a q8_0-family bank with an odd number of blocks
 per row, or a device without the shared-memory budget uses the earlier
 tensor-core tiles.
 
+Single-row Q4_0/Q5_0 projections over a 4-byte aligned bank give each CTA 16
+consecutive output features and spread their block dots over its threads; one
+thread per feature then folds the block products in K order with the same
+rounded multiply and add as the warp-per-feature row kernel. Other formats,
+unaligned banks and rows too long for the shared result buffer use the
+warp-per-feature row kernel.
+
 On Windows Arm64, the CPU `PackedGroupedMatMul` integer path can dispatch rows
 in expert order for parallel prefill of at least 128 tokens and 64 output
 channels. This requires repeated experts and enough live routes to split across

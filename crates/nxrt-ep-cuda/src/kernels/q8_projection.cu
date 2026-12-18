@@ -571,6 +571,134 @@ Q8_0_PROJECT_ENTRY(q8_0_project_q8_0, Q8_0_FMT_Q8_0, 34)
 Q8_0_PROJECT_ENTRY(q8_0_project_q4_0, Q8_0_FMT_Q4_0, 18)
 Q8_0_PROJECT_ENTRY(q8_0_project_q5_0, Q8_0_FMT_Q5_0, 22)
 
+// Block-task q8_0-family projections. A CTA owns Q8T_ROWS consecutive output
+// features, whose weights are one contiguous byte range, and spreads their
+// rows * blocks block dots over its threads so consecutive threads read
+// consecutive blocks with aligned 32-bit loads. Each block's
+// dot * (weight scale * activation scale) goes to shared memory, and one
+// thread per feature folds them in K order from +0 exactly as
+// `q8_0_row_sum` does. Requires a 4-byte aligned bank.
+#define Q8T_ROWS 16
+
+template<int FMT, int BYTES>
+__device__ __forceinline__ int q8t_block_dot(
+    const unsigned char* __restrict__ block,
+    const signed char* __restrict__ a,
+    unsigned int* scale_bits)
+{
+    // Every q8_0-family block is 2 (mod 4) bytes, so in a 4-byte aligned bank
+    // a block starts at byte 0 or 2 of a word. Read the words covering it
+    // without touching bytes past its end.
+    constexpr int WORDS = (BYTES + 2) / 4;
+    const unsigned long long address = (unsigned long long)block;
+    const unsigned int* base = reinterpret_cast<const unsigned int*>(address & ~3ull);
+    const int shift = (int)(address & 3ull) * 8;
+    unsigned int raw[WORDS + 1];
+#pragma unroll
+    for (int i = 0; i < WORDS - 1; ++i) raw[i] = __ldg(base + i);
+    raw[WORDS - 1] = shift
+        ? __ldg(base + WORDS - 1)
+        : (unsigned int)__ldg(reinterpret_cast<const unsigned short*>(base + WORDS - 1));
+    raw[WORDS] = 0u;
+    unsigned int w[WORDS];
+#pragma unroll
+    for (int i = 0; i < WORDS; ++i) w[i] = __funnelshift_r(raw[i], raw[i + 1], shift);
+    *scale_bits = w[0] & 0xffffu;
+    const int4 a0 = __ldg(reinterpret_cast<const int4*>(a));
+    const int4 a1 = __ldg(reinterpret_cast<const int4*>(a + 16));
+    const int av[8] = {a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w};
+    // Q4_0 packs 16 bytes at byte 2; Q5_0 has qh at byte 2 and them at byte 6.
+    const int qs = FMT == Q8_0_FMT_Q5_0 ? 1 : 0;
+    const unsigned int qh = FMT == Q8_0_FMT_Q5_0 ? __funnelshift_r(w[0], w[1], 16) : 0u;
+    int lo_dot = 0;
+    int hi_dot = 0;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const unsigned int packed = __funnelshift_r(w[qs + i], w[qs + i + 1], 16);
+        unsigned int lo = packed & 0x0f0f0f0fu;
+        unsigned int hi = (packed >> 4) & 0x0f0f0f0fu;
+        if (FMT == Q8_0_FMT_Q5_0) {
+            lo |= q8_0_spread4((qh >> (4 * i)) & 15u);
+            hi |= q8_0_spread4((qh >> (16 + 4 * i)) & 15u);
+        }
+        lo_dot = q8k_dot4((int)lo, av[i], lo_dot);
+        hi_dot = q8k_dot4((int)hi, av[4 + i], hi_dot);
+    }
+    int codes = 0;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) codes = q8k_dot4(0x01010101, av[i], codes);
+    return lo_dot + hi_dot - (FMT == Q8_0_FMT_Q5_0 ? 16 : 8) * codes;
+}
+
+template<int FMT, int BYTES>
+__device__ __forceinline__ void q8t_project(
+    const unsigned char* __restrict__ packed,
+    const signed char* __restrict__ codes,
+    const float* __restrict__ scales,
+    const float* __restrict__ bias,
+    float* __restrict__ output,
+    unsigned int* status,
+    const unsigned int status_override,
+    const unsigned long long rows,
+    const int n,
+    const int blocks)
+{
+    extern __shared__ float q8t_results[];
+    const int f0 = (int)blockIdx.x * Q8T_ROWS;
+    const int features = min(Q8T_ROWS, n - f0);
+    const int tasks = features * blocks;
+    const unsigned char* bank = packed + (unsigned long long)f0 * blocks * BYTES;
+    const int b_step = (int)blockDim.x % blocks;
+    for (unsigned long long row = blockIdx.y; row < rows; row += gridDim.y) {
+        const signed char* a = codes + row * (unsigned long long)blocks * Q8_0_QK;
+        const float* activation_scales = scales + row * (unsigned long long)blocks;
+        int b = (int)threadIdx.x % blocks;
+        for (int t = (int)threadIdx.x; t < tasks; t += (int)blockDim.x) {
+            unsigned int scale_bits;
+            const int dot = q8t_block_dot<FMT, BYTES>(
+                bank + (unsigned long long)t * BYTES, a + b * Q8_0_QK, &scale_bits);
+            const float weight_scale = q8k_half(scale_bits);
+            if (!isfinite(weight_scale)) {
+                q8_report(status, status_override, Q8_NONFINITE_WEIGHT_SCALE);
+            }
+            q8t_results[t] =
+                __fmul_rn((float)dot, __fmul_rn(weight_scale, activation_scales[b]));
+            b += b_step;
+            if (b >= blocks) b -= blocks;
+        }
+        __syncthreads();
+        if ((int)threadIdx.x < features) {
+            const float* r = q8t_results + threadIdx.x * blocks;
+            float sum = 0.0f;
+            for (int j = 0; j < blocks; ++j) sum = __fadd_rn(sum, r[j]);
+            const int feature = f0 + (int)threadIdx.x;
+            output[row * (unsigned long long)n + feature] =
+                __fadd_rn(sum, bias ? bias[feature] : 0.0f);
+        }
+        __syncthreads();
+    }
+}
+
+#define Q8T_PROJECT_ENTRY(NAME, FMT, BYTES) \
+extern "C" __global__ void __launch_bounds__(256) NAME( \
+    const unsigned char* __restrict__ packed, \
+    const signed char* __restrict__ codes, \
+    const float* __restrict__ scales, \
+    const float* __restrict__ bias, \
+    float* __restrict__ output, \
+    unsigned int* __restrict__ status, \
+    const unsigned int status_override, \
+    const unsigned long long rows, \
+    const int n, \
+    const int blocks) \
+{ \
+    q8t_project<FMT, BYTES>(packed, codes, scales, bias, output, status, \
+                            status_override, rows, n, blocks); \
+}
+
+Q8T_PROJECT_ENTRY(q8t_project_q4_0, Q8_0_FMT_Q4_0, 18)
+Q8T_PROJECT_ENTRY(q8t_project_q5_0, Q8_0_FMT_Q5_0, 22)
+
 // ---------------------------------------------------------------------------
 // Routed (expert-indexed, `PackedGroupedMatMul`) projections
 // ---------------------------------------------------------------------------

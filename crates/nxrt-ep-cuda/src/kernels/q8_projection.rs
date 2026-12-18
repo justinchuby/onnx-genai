@@ -14,7 +14,7 @@ use super::block_quantized_matmul::BlockFormat;
 use crate::error::driver_err;
 use crate::runtime::CudaRuntime;
 
-const MODULE: &str = "q8_projection_v3";
+const MODULE: &str = "q8_projection_v4";
 const SOURCE: &str = include_str!("q8_projection.cu");
 const PLANE_ALIGN: usize = 256;
 const WARPS_PER_CTA: u32 = 4;
@@ -165,6 +165,18 @@ impl Q8Format {
         self.arithmetic() == ActivationArithmetic::Q8K || blocks.is_multiple_of(2)
     }
 
+    /// Block-task row entry (`q8t_project_*`) with the argument list of
+    /// [`Self::project_entry`]; it needs a 4-byte aligned bank. Q8_0 keeps the
+    /// warp-per-feature kernel, which already streams its 34-byte blocks at
+    /// full bandwidth.
+    fn task_entry(self) -> Option<&'static str> {
+        match self {
+            Self::Q4_0 => Some("q8t_project_q4_0"),
+            Self::Q5_0 => Some("q8t_project_q5_0"),
+            _ => None,
+        }
+    }
+
     /// Expert-grouped tensor-core entry; every format shares one argument
     /// list (`bsums` is unused by the q8_0 family).
     fn grouped_entry(self) -> &'static str {
@@ -213,6 +225,11 @@ const MMA_TILE_COLS: usize = 64;
 const PIPELINED_TILE_COLS: usize = 128;
 const PIPELINED_THREADS: u32 = 256;
 const PIPELINED_PITCH: usize = 144;
+/// Block-task row kernels (`Q8T_ROWS` in `q8_projection.cu`): output features
+/// per CTA, threads, and the shared-memory budget for their per-block results.
+const TASK_ROWS: usize = 16;
+const TASK_THREADS: u32 = 256;
+const TASK_SHARED_BYTES: usize = 48 << 10;
 const MAX_GRID_Y: usize = 65_535;
 
 #[cfg(test)]
@@ -788,11 +805,22 @@ pub(super) fn launch(runtime: &CudaRuntime, p: &Q8Projection) -> Result<()> {
     }
     let mut shared_mem_bytes = 0u32;
     let mut pipelined = None;
+    // Single-row Q4_0/Q5_0 projections over a 4-byte aligned bank use the
+    // block-task kernel when its per-CTA results fit shared memory.
+    let task = (!tiled)
+        .then(|| p.format.task_entry())
+        .flatten()
+        .filter(|_| p.packed.is_multiple_of(4) && blocks * TASK_ROWS * 4 <= TASK_SHARED_BYTES);
     let (entry, project) = match chosen {
         Some((mi, entry, function, bytes)) => {
             shared_mem_bytes = bytes;
             pipelined = Some(mi);
             (entry, function)
+        }
+        None if task.is_some() => {
+            let entry = task.expect("checked task entry");
+            shared_mem_bytes = (blocks * TASK_ROWS * 4) as u32;
+            (entry, runtime.nvrtc_function(MODULE, SOURCE, entry)?)
         }
         None => {
             let entry = match (tiled, p.tensor_cores) {
@@ -828,6 +856,15 @@ pub(super) fn launch(runtime: &CudaRuntime, p: &Q8Projection) -> Result<()> {
         let grid_y =
             u32::try_from(p.rows.div_ceil(GEMM_TILE_ROWS)).expect("checked grid_y fits u32");
         ((grid_x, grid_y, 1), GEMM_THREADS)
+    } else if task.is_some() {
+        let grid_x = u32::try_from(p.n.div_ceil(TASK_ROWS)).map_err(|_| {
+            EpError::KernelFailed(format!(
+                "integer activation projection N={} exceeds CUDA gridDim.x; split the projection",
+                p.n
+            ))
+        })?;
+        let grid_y = u32::try_from(p.rows.min(MAX_GRID_Y)).expect("clamped grid_y fits u32");
+        ((grid_x, grid_y, 1), TASK_THREADS)
     } else {
         let grid_x = u32::try_from(p.n.div_ceil(WARPS_PER_CTA as usize)).map_err(|_| {
             EpError::KernelFailed(format!(
@@ -1050,6 +1087,28 @@ mod tests {
             };
             let dp4a_tiles = run(rows, 0, false);
             let rows_kernel: Vec<u8> = (0..rows).flat_map(|row| run(1, row, false)).collect();
+            let row_entry = LAST_ENTRY.with(std::cell::Cell::get);
+            assert_eq!(
+                row_entry,
+                Some(format.task_entry().unwrap_or(format.project_entry())),
+                "{format:?} single-row entry"
+            );
+            // A 2-byte aligned bank keeps the warp-per-feature row kernel
+            // (Q4_K/Q5_K row kernels need 16-byte banks and refuse it).
+            if format.weight_alignment(false) <= 2 {
+                let rows_unaligned: Vec<u8> = (0..rows)
+                    .flat_map(|row| run_with(1, row, false, shifted_ptr + 2))
+                    .collect();
+                assert_eq!(
+                    LAST_ENTRY.with(std::cell::Cell::get),
+                    Some(format.project_entry()),
+                    "{format:?} single-row entry over an unaligned bank"
+                );
+                assert!(
+                    rows_unaligned == rows_kernel,
+                    "{format:?}: row kernels over aligned and unaligned banks differ"
+                );
+            }
             assert!(
                 dp4a_tiles == rows_kernel,
                 "{format:?}: dp4a tiles differ from the row kernel"
