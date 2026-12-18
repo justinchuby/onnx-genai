@@ -256,8 +256,8 @@ impl CpuExecutionProvider {
     }
 
     /// Share the backing used by ordinary raw Host buffers, not managed pools.
-    pub fn raw_host_allocator(&self) -> &dyn nxrt_memory_api::DeviceAllocator {
-        self.context.memory.as_ref()
+    pub fn raw_host_allocator(&self) -> &std::sync::Arc<dyn nxrt_memory_api::DeviceAllocator> {
+        &self.context.memory
     }
 
     fn context_mut(&mut self) -> Result<&mut CpuExecutionContext> {
@@ -1325,7 +1325,7 @@ impl ExecutionProvider for CpuExecutionProvider {
         // deallocation path returns the original pointer and layout to it.
         unsafe {
             nxrt_ep_api::host_buffer::allocate(
-                self.raw_host_allocator(),
+                self.raw_host_allocator().as_ref(),
                 self.device,
                 size,
                 alignment,
@@ -1428,30 +1428,10 @@ impl ExecutionProvider for CpuExecutionProvider {
             }
             Err(buffer) => buffer,
         };
-        let size = buffer.len();
-        let align = buffer.alignment();
-        let ptr = buffer.into_raw() as *mut u8;
-        let Some(ptr) = std::ptr::NonNull::new(ptr) else {
-            return Ok(());
-        };
-        // SAFETY: `ptr`, `size` and `align` are the triple this EP obtained
-        // from `self.context.memory` in `allocate` (invariant #2); `into_raw` consumed
-        // the owning handle so no alias remains, and this is the single free of
-        // that allocation.
-        let outcome = unsafe {
-            if require_backing_release {
-                self.context.memory.release_backing(ptr, size, align)
-            } else {
-                self.context.memory.release(ptr, size, align)
-            }
-        };
-        if outcome.is_complete() {
-            Ok(())
-        } else {
-            std::mem::forget(std::sync::Arc::clone(&self.context.memory));
-            Err(EpError::KernelFailed(format!(
-                "CPU raw Host allocation at {ptr:p} retained {size} bytes after release: {outcome:?}; allocator/context remain pinned because physical release was not proven"
-            )))
+        // SAFETY: CPU execution completes before retirement and its raw lane
+        // allocated this buffer from the same immutable provider backing.
+        unsafe {
+            nxrt_ep_api::host_buffer::release_raw(self.raw_host_allocator(), self.device, buffer)
         }
     }
 

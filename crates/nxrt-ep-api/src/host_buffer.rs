@@ -1,5 +1,7 @@
 //! Raw Host allocation shared by synchronous providers.
 
+use std::{ptr::NonNull, sync::Arc};
+
 use nxrt_ir::DeviceId;
 use nxrt_memory_api::{DeviceAllocator, DeviceKey};
 
@@ -39,11 +41,124 @@ pub unsafe fn allocate(
     Ok(unsafe { DeviceBuffer::from_raw_parts(ptr.as_ptr().cast(), device, bytes, alignment) })
 }
 
+/// Release an ordinary raw Host buffer, or ignore a borrowed handle.
+/// Managed and binding-owned buffers are not handled by this helper.
+///
+/// # Safety
+/// If the buffer is owned, it must have been allocated by this exact backing,
+/// and all work that could access it must have completed.
+pub unsafe fn release_raw(
+    backing: &Arc<dyn DeviceAllocator>,
+    device: DeviceId,
+    buffer: DeviceBuffer,
+) -> Result<()> {
+    if buffer.device() != device || !device.is_host_accessible() {
+        return Err(EpError::KernelFailed(format!(
+            "cannot release {:?} using the {device:?} Host provider; return it to its owner",
+            buffer.device()
+        )));
+    }
+    if buffer.is_borrowed() {
+        return Ok(());
+    }
+    if buffer.is_bound() || backing.device() != DeviceKey::HOST {
+        return Err(EpError::KernelFailed(
+            "raw Host release needs an unbound allocation and its Host backing; return managed buffers through their owning provider"
+                .into(),
+        ));
+    }
+    let bytes = buffer.len();
+    let alignment = buffer.alignment();
+    let require_backing_release = buffer.requires_backing_release();
+    let ptr = NonNull::new(buffer.into_raw().cast::<u8>()).expect("DeviceBuffer is non-null");
+    // Keep the original allocator alive until its release settles.
+    let pin = Arc::into_raw(backing.clone());
+    // SAFETY: the caller supplies exact allocator provenance and completion;
+    // the consumed handle stores the original pointer and layout.
+    let outcome = unsafe {
+        if require_backing_release {
+            backing.release_backing(ptr, bytes, alignment)
+        } else {
+            backing.release(ptr, bytes, alignment)
+        }
+    };
+    if outcome.is_complete() {
+        // SAFETY: reclaim this exact pin only after settlement completed.
+        drop(unsafe { Arc::from_raw(pin) });
+        Ok(())
+    } else {
+        Err(EpError::KernelFailed(format!(
+            "raw Host allocation at {ptr:p} retained {bytes} bytes after release: {outcome:?}; allocator remains pinned because physical release was not proven"
+        )))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nxrt_memory_api::{AllocationReleaseOutcome, MemoryError};
-    use std::ptr::NonNull;
+    use nxrt_memory_api::{AllocationReleaseOutcome, HostAllocator, MemoryError};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn release_raw_preserves_layout_and_backing_release_intent() {
+        #[derive(Debug, Default)]
+        struct RecordingHost {
+            releases: AtomicUsize,
+            backing_releases: AtomicUsize,
+        }
+
+        impl DeviceAllocator for RecordingHost {
+            fn device(&self) -> DeviceKey {
+                DeviceKey::HOST
+            }
+            fn allocate(
+                &self,
+                bytes: usize,
+                alignment: usize,
+            ) -> std::result::Result<NonNull<u8>, MemoryError> {
+                HostAllocator.allocate(bytes, alignment)
+            }
+            unsafe fn release(
+                &self,
+                ptr: NonNull<u8>,
+                bytes: usize,
+                alignment: usize,
+            ) -> AllocationReleaseOutcome {
+                assert_eq!((bytes, alignment), (7, 64));
+                self.releases.fetch_add(1, Ordering::Relaxed);
+                // SAFETY: the original allocation was delegated to HostAllocator.
+                unsafe { HostAllocator.release(ptr, bytes, alignment) }
+            }
+            unsafe fn release_backing(
+                &self,
+                ptr: NonNull<u8>,
+                bytes: usize,
+                alignment: usize,
+            ) -> AllocationReleaseOutcome {
+                assert_eq!((bytes, alignment), (7, 64));
+                self.backing_releases.fetch_add(1, Ordering::Relaxed);
+                // SAFETY: the original allocation was delegated to HostAllocator.
+                unsafe { HostAllocator.release_backing(ptr, bytes, alignment) }
+            }
+        }
+
+        let recorder = Arc::new(RecordingHost::default());
+        let backing: Arc<dyn DeviceAllocator> = recorder.clone();
+        let device = DeviceId::cpu();
+        for require_backing in [false, true] {
+            // SAFETY: the same owning Arc is used for allocation and release,
+            // and no work accesses the buffer.
+            unsafe {
+                let mut buffer = allocate(backing.as_ref(), device, 7, 64).unwrap();
+                if require_backing {
+                    buffer.require_backing_release();
+                }
+                release_raw(&backing, device, buffer).unwrap();
+            }
+        }
+        assert_eq!(recorder.releases.load(Ordering::Relaxed), 1);
+        assert_eq!(recorder.backing_releases.load(Ordering::Relaxed), 1);
+    }
 
     #[test]
     fn allocation_rejects_non_host_backing_before_allocating() {
