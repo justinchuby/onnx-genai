@@ -1094,6 +1094,45 @@ consistent gain. All 200 texts matched whole Drift. Each launch had
 group the maximum large-stream gap reached 10.39 ms despite a median
 below 7 ms. The calibration limit applies to medians.
 
+#### Four-row projections and ANE tile selection
+
+The Host NEON path computes complete four-feature by eight-token tiles
+with the existing eight-row kernel and transposes the result in registers.
+It keeps both input layouts, the original K order and separate multiply
+and add rounding. This also covers a tile with up to three extra feature
+rows, which follow the usual tail path.
+
+On M5 Ultra, bracket the 379-token probe above with builds before and
+after this change. With 128-row ANE procedures, warm prefill medians
+were 110.75 and 112.59 ms on the old build and 109.59 and 107.87 ms
+on the new one. The saved plan gave 133.53, 134.38 and 133.41 ms to
+first small-model text in the three overlap scenarios above. All 100
+HTTP texts matched whole Drift. The final isolated group included a
+15.98 ms large-stream gap. Pair time remained around 560–563 ms.
+
+For a separate sweep, vary `--ane-tile-rows` with the new build. Each
+row below is a fresh process. The ANE column averages synchronous time
+per prefill including warmup, excluding compilation. The prefill column
+is the end-to-end warm median. All 35 vectors per run matched the old
+build byte for byte, including decode. Input staging was zero.
+
+| Tile rows | Calls per prefill | ANE ms | Prefill ms |
+|---:|---:|---:|---:|
+| 128 | 72 | 33.81 | 110.74 |
+| 96 | 96 | 35.81 | 110.17 |
+| 64 | 144 | 47.96 | 121.49 |
+| 256 | 48 | 38.13 | 114.82 |
+| 384 | 24 | 35.71 | 107.46 |
+| 192 | 48 | 33.33 | 105.99 |
+| 128 | 72 | 34.08 | 109.35 |
+
+Repeat with `--benchmark 1 4 1 --prompt-lens 32,84,128,144,182,256,320,379,448`
+in 128/192/192/128 tile order. All four runs produced identical sets of
+90 last-logit vectors. Pooled warm medians for 128 vs 192 were 24.48 vs
+27.65 ms at 84 tokens, 62.04 vs 54.61 ms at 182 and 77.27 vs 80.52 ms at
+256. Keep the default at 128. Fewer launches alone do not predict the
+fastest width for a given prompt mix.
+
 #### Guard startup cost
 
 The server now exercises the selected alternate at its calibrated row
