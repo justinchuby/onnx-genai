@@ -1160,6 +1160,132 @@ mod tests {
         }
     }
 
+    /// The block-task row kernels against the warp-per-feature row kernel over
+    /// 257 blocks (more than one CTA of tasks), 17 features (a partial final
+    /// CTA, whose last block ends the bank on its 16-bit load), signed weight
+    /// scales, and a non-finite weight scale reported with and without the
+    /// capture override.
+    #[test]
+    fn task_row_kernels_match_row_kernels_and_report_weight_scales() {
+        let Some((_provider, runtime)) = crate::test_support::maybe_native_runtime() else {
+            eprintln!("skipping q8 task kernel test: CUDA runtime unavailable");
+            return;
+        };
+        let (blocks, n) = (257usize, 17usize);
+        let k = blocks * 32;
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let alloc = |bytes: &[u8]| {
+            let ptr = runtime.alloc_raw(bytes.len().max(4)).unwrap();
+            // SAFETY: the fresh allocation covers `bytes`.
+            unsafe { runtime.htod(bytes, ptr).unwrap() };
+            ptr
+        };
+        let activation: Vec<u8> = (0..k)
+            .flat_map(|_| ((next() % 20_001) as f32 / 4096.0 - 2.44).to_ne_bytes())
+            .collect();
+        let bias: Vec<u8> = (0..n)
+            .flat_map(|i| (i as f32 * 0.25 - 2.0).to_ne_bytes())
+            .collect();
+        let activation_ptr = alloc(&activation);
+        let bias_ptr = alloc(&bias);
+        for (format, block_bytes) in [(Q8Format::Q4_0, 18usize), (Q8Format::Q5_0, 22)] {
+            let mut packed: Vec<u8> = (0..n * blocks * block_bytes)
+                .map(|_| next() as u8)
+                .collect();
+            for block in packed.chunks_exact_mut(block_bytes) {
+                // Finite f16 scales of either sign with magnitude in [2^-7, 2^2).
+                let sign = ((next() & 1) as u16) << 15;
+                let bits = sign | (((next() % 9) as u16 + 8) << 10) | (next() as u16 & 0x3ff);
+                block[..2].copy_from_slice(&bits.to_ne_bytes());
+            }
+            let layout = Q8Layout::new(format, 1, k).unwrap();
+            let workspace = runtime.alloc_raw(layout.total).unwrap();
+            let run = |packed: &[u8], shift: usize, status_override: u32| {
+                let mut shifted = vec![0u8; shift];
+                shifted.extend_from_slice(packed);
+                let bank = alloc(&shifted);
+                let output = runtime.alloc_raw(n * 4).unwrap();
+                // SAFETY: the workspace covers its four-byte status word.
+                unsafe { runtime.htod(&[0; 4], workspace).unwrap() };
+                launch(
+                    &runtime,
+                    &Q8Projection {
+                        format,
+                        activation: activation_ptr,
+                        packed: bank + shift as u64,
+                        bias: bias_ptr,
+                        output,
+                        workspace,
+                        layout,
+                        status: workspace,
+                        status_override,
+                        rows: 1,
+                        k,
+                        n,
+                        tensor_cores: false,
+                    },
+                )
+                .unwrap();
+                let entry = LAST_ENTRY.with(std::cell::Cell::get);
+                let mut bytes = vec![0u8; n * 4];
+                let mut status = [0u8; 4];
+                // SAFETY: both reads stay inside their live allocations.
+                unsafe {
+                    runtime.dtoh(&mut bytes, output).unwrap();
+                    runtime.dtoh(&mut status, workspace).unwrap();
+                    runtime.free_raw(output).unwrap();
+                    runtime.free_raw(bank).unwrap();
+                }
+                (bytes, u32::from_ne_bytes(status), entry)
+            };
+            let (task, task_status, task_entry) = run(&packed, 0, 0);
+            let (rows, rows_status, rows_entry) = run(&packed, 2, 0);
+            assert_eq!(task_entry, format.task_entry(), "{format:?} aligned entry");
+            assert_eq!(
+                rows_entry,
+                Some(format.project_entry()),
+                "{format:?} shifted entry"
+            );
+            assert_eq!(
+                (task_status, rows_status),
+                (0, 0),
+                "{format:?} finite bank status"
+            );
+            assert!(task == rows, "{format:?}: task and row kernels differ");
+
+            // +inf weight scale in feature 5, block 200.
+            let offset = (5 * blocks + 200) * block_bytes;
+            packed[offset..offset + 2].copy_from_slice(&0x7c00u16.to_ne_bytes());
+            for status_override in [0, Q8_CAPTURE_ERROR_ARITHMETIC] {
+                let (_, task_status, _) = run(&packed, 0, status_override);
+                let (_, rows_status, _) = run(&packed, 2, status_override);
+                let expected = if status_override == 0 {
+                    4
+                } else {
+                    status_override
+                };
+                assert_eq!(
+                    (task_status, rows_status),
+                    (expected, expected),
+                    "{format:?} non-finite weight scale status (override {status_override})"
+                );
+            }
+            // SAFETY: the workspace is live and unused from here on.
+            unsafe { runtime.free_raw(workspace).unwrap() };
+        }
+        // SAFETY: both allocations are live and unused from here on.
+        unsafe {
+            runtime.free_raw(activation_ptr).unwrap();
+            runtime.free_raw(bias_ptr).unwrap();
+        }
+    }
+
     /// Achieved weight bandwidth of a full M-row projection (`launch`:
     /// quantize + row/tile kernel) at `Q8_PROBE_GEMV="m,k,n,format"` with
     /// format one of q4_k, q5_k, q6_k, q8_0, q4_0. Large decode GEMVs (an LM
