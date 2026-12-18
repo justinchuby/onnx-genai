@@ -18845,6 +18845,14 @@ fn strict_test_builder() -> anyhow::Result<impl Fn(Graph) -> anyhow::Result<Infe
 
 #[test]
 #[ignore = "requires built Drift plugin and native backend libraries"]
+fn strict_scalar_shape_replay() -> anyhow::Result<()> {
+    let build = strict_test_builder()?;
+    check_range(&build)?;
+    check_float_range(build)
+}
+
+#[test]
+#[ignore = "requires built Drift plugin and native backend libraries"]
 fn strict_matrix_admission() -> anyhow::Result<()> {
     let build = strict_test_builder()?;
     check_grouped_matmul(&build)?;

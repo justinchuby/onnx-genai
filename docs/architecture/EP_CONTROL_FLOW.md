@@ -141,14 +141,16 @@ parked allocation reports an error, then returns the first cleanup failure.
 The scope adds no allocation, memory-governor request or provider callback to an
 already-clean run.
 
-`HostTensorRef<'a>` and `InferenceSession::run_host_inputs` expose that same run
-boundary to contiguous fixed-width host storage without manufacturing an owning
+`nxrt_ep_api::HostTensorRef<'a>` and `InferenceSession::run_host_inputs` expose that
+same run boundary to contiguous fixed-width host storage without manufacturing an owning
 Tensor or a fake import guard. Shape and backing slices remain borrowed for the
 call. Construction checks addressable storage size and backing capacity; padding
 is excluded from logical data. Existing dtype/shape checks and input alignment,
 read-only, shared-storage and graph-output guards still select direct borrowing
 or the ordinary upload path. Owned Tensor inputs and borrowed views use the same
 run implementation, including managed-string handling on the owned path.
+`Tensor::borrow_host` preserves a certified original backing only when the view
+fits that allocation.
 
 This entry point returns tensor outputs and currently rejects heterogeneous
 plans explicitly. It preserves existing staging allocation policy: direct input
@@ -207,6 +209,12 @@ default; other attribute errors still propagate. Real ORT conformance includes
 zero-valued integer and float attributes so a reader cannot silently decline
 the complete graph at this boundary.
 Large initializer payloads remain lazy; discovery does not copy all weights.
+
+For a fused plugin node, the ABI bridge retains the selected claim's source
+graph and compiled kernel together. The executor replays that graph using
+current shapes and available runtime shape operands. The same artifact queries
+certified retained Host KV tails from the pinned plugin image; model-authored
+attributes grant neither capability.
 
 For native legacy-plugin claims containing nested bodies, Compute may allocate
 owned outputs with their actual runtime geometry. Ordinary plugin tensor-DAG

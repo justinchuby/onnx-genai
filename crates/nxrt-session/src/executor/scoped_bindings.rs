@@ -395,13 +395,13 @@ impl Executor {
                     {
                         return None;
                     }
-                    return crate::plugin_interop::plugin_host_retained_kv_tail_rows(
+                    return nxrt_ep_api::abi::plugin_host_retained_kv_tail_rows(
                         node, past, present, positions,
                     );
                 }
                 #[cfg(feature = "staged-kv-tail-test-probe")]
                 {
-                    crate::plugin_interop::plugin_staged_caller_sized_kv_tail_rows_for_test(
+                    nxrt_ep_api::abi::plugin_staged_caller_sized_kv_tail_rows_for_test(
                         node, past, present, positions,
                     )
                 }

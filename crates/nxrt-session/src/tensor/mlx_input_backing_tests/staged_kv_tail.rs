@@ -815,7 +815,7 @@ fn mlx_staged_kv_tail_through_native() {
         }
         let loans = retained_history
             .each_ref()
-            .map(|t| HostTensorRef::from_tensor(t).unwrap());
+            .map(|t| t.borrow_host().unwrap());
         let lost = !clean && exact.as_deref() == Ok("lost");
         let mut batch_logits = Vec::new();
         for &(base, rows) in if lost {
@@ -867,9 +867,7 @@ fn mlx_staged_kv_tail_through_native() {
                 );
                 assert!(loans.iter().all(|loan| !loan.has_live_retained_backing()));
                 let fresh = make_retained();
-                let loans = fresh
-                    .each_ref()
-                    .map(|t| HostTensorRef::from_tensor(t).unwrap());
+                let loans = fresh.each_ref().map(|t| t.borrow_host().unwrap());
                 let error = run_tail(
                     &mut session,
                     loans,
@@ -975,7 +973,7 @@ fn mlx_staged_kv_tail_through_native() {
         assert_sentinels(&mut buffers);
         let loans = retained_history
             .each_ref()
-            .map(|tensor| HostTensorRef::from_tensor(tensor).unwrap());
+            .map(|tensor| tensor.borrow_host().unwrap());
         let error = run_tail(
             &mut session,
             loans,
@@ -1039,9 +1037,7 @@ fn mlx_staged_kv_tail_through_native() {
                     assert!(loan.try_as_bytes().is_err());
                 }
                 let fresh = make_retained();
-                let loans = fresh
-                    .each_ref()
-                    .map(|tensor| HostTensorRef::from_tensor(tensor).unwrap());
+                let loans = fresh.each_ref().map(|tensor| tensor.borrow_host().unwrap());
                 let error =
                     run_with_loans(&mut session, loans, 2, &[3., 5.], &mut buffers, Some(PAIRS))
                         .unwrap_err();
@@ -1139,7 +1135,7 @@ fn mlx_staged_kv_tail_through_native() {
             run(&mut session, &history, 2, &[3., 5.], &mut buffers)
         } else {
             let loans = retained_history.each_ref().map(|tensor| {
-                let loan = HostTensorRef::from_tensor(tensor).unwrap();
+                let loan = tensor.borrow_host().unwrap();
                 assert_eq!(loan.as_bytes().as_ptr(), tensor.as_bytes().as_ptr());
                 assert!(loan.retained_backing().is_some());
                 loan

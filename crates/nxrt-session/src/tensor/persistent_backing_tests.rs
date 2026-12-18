@@ -502,7 +502,8 @@ fn borrowed_views_follow_permutation_without_cloning_until_native_retain() {
         );
         let host = crate::HostTensorRef::new(DataType::Uint8, &[64], host_bytes(binding.buffer()))
             .unwrap()
-            .with_retained_backing(retained.retained_backing());
+            .with_retained_backing(retained.retained_backing())
+            .unwrap();
         assert_eq!(host.retained_backing().unwrap().identity(), identity);
         // This tests genuine borrowed metadata transport. C export must still
         // validate each current view before granting an owned native lease.
@@ -615,17 +616,12 @@ fn host_tensor_ref_preserves_only_certified_original_backing() {
     let allocator = retained_cache_allocator(&fixture.memory);
     let bytes = [17; 64];
     let source = Tensor::from_raw(DataType::Uint8, vec![64], &bytes).unwrap();
-    assert!(
-        crate::HostTensorRef::from_tensor(&source)
-            .unwrap()
-            .retained_backing()
-            .is_none()
-    );
+    assert!(source.borrow_host().unwrap().retained_backing().is_none());
 
     let state = allocator.prepare_retained_host_cache(source, 64).unwrap();
     let owner = state.retained_host_owner().unwrap();
     let strong = Arc::strong_count(&owner.0);
-    let loan = crate::HostTensorRef::from_tensor(&state).unwrap();
+    let loan = state.borrow_host().unwrap();
     assert_eq!(loan.as_bytes().as_ptr(), state.as_bytes().as_ptr());
     assert_eq!(
         loan.retained_backing().unwrap().identity(),
@@ -634,10 +630,17 @@ fn host_tensor_ref_preserves_only_certified_original_backing() {
     assert_eq!(Arc::strong_count(&owner.0), strong);
     let ordinary = crate::HostTensorRef::new(state.dtype, &state.shape, loan.as_bytes()).unwrap();
     assert!(ordinary.retained_backing().is_none());
+    let unrelated = [3u8; 64];
+    let error = crate::HostTensorRef::new(state.dtype, &state.shape, &unrelated)
+        .unwrap()
+        .with_retained_backing(Some(owner))
+        .unwrap_err();
+    assert!(error.to_string().contains("does not cover"), "{error}");
 
     owner.invalidate_completion();
     assert!(
-        crate::HostTensorRef::from_tensor(&state)
+        state
+            .borrow_host()
             .unwrap_err()
             .to_string()
             .contains("quarantined")

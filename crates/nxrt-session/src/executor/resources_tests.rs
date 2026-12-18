@@ -438,7 +438,7 @@ fn funded_mlx_compiled_quantized_projection_uses_current_runtime_weights() {
                 .graph
                 .nodes()
                 .values()
-                .any(|node| node.op_type == crate::plugin_provider::PLUGIN_FUSED_OP),
+                .any(nxrt_ep_api::abi::is_plugin_fused_node),
             "the projection must actually execute through the plugin"
         );
         let mut previous = None;

@@ -203,7 +203,7 @@ fn a_previously_created_host_loan_cannot_run_again_after_quarantine() {
     let source = Tensor::from_raw(DataType::Uint8, vec![8, 8], &[7; 64]).unwrap();
     let state = allocator.prepare_retained_host_cache(source, 64).unwrap();
     let inputs = [
-        ("state", crate::HostTensorRef::from_tensor(&state).unwrap()),
+        ("state", state.borrow_host().unwrap()),
         (
             "other",
             crate::HostTensorRef::new(DataType::Uint8, &[8, 8], &[1; 64]).unwrap(),
@@ -243,7 +243,8 @@ fn nested_borrowed_capture_preserves_parent_source_and_plain_host_copy_has_none(
         crate::tensor::host_bytes(bindings[0].buffer()),
     )
     .unwrap()
-    .with_retained_backing(Some(owner));
+    .with_retained_backing(Some(owner))
+    .unwrap();
     let inputs = [("state", host)];
     let metadata = ExternalValue {
         backing_source: Some(RunBackingSource::HostInput(0)),

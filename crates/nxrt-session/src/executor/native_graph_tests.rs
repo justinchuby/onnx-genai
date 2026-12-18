@@ -1635,10 +1635,10 @@ fn check_whole_packed_moe(
             .graph()
             .nodes()
             .values()
-            .all(crate::plugin_provider::is_plugin_fused_node)
+            .all(nxrt_ep_api::abi::is_plugin_fused_node)
     );
     let fused = target.graph().nodes().values().next().unwrap();
-    let source = crate::plugin_provider::plugin_shape_graph(fused)
+    let source = nxrt_ep_api::abi::plugin_shape_graph(fused)
         .expect("inspect the actual compiled partition's retained source");
     for (op, count) in [
         ("TopK", 1),
