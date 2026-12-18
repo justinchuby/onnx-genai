@@ -818,9 +818,12 @@ pub struct QnnSharedContext {
     context_id: String,
     runtime: Arc<QnnRuntime>,
     inner: Mutex<SharedContextInner>,
+    #[cfg(all(windows, target_arch = "aarch64"))]
+    mapped_context: Option<crate::mapped_context::MappedContext>,
 }
 
-// SAFETY: `QnnRuntime` is `Send + Sync` and `inner` is protected by a `Mutex`.
+// SAFETY: `QnnRuntime` is `Send + Sync`, `inner` is protected by a `Mutex`,
+// and the mapped context only shares immutable file bytes and a locked DMA registry.
 unsafe impl Send for QnnSharedContext {}
 unsafe impl Sync for QnnSharedContext {}
 
@@ -856,6 +859,8 @@ impl QnnSharedContext {
                 next_graph_ordinal: 0,
                 stats: SharedContextStats::default(),
             }),
+            #[cfg(all(windows, target_arch = "aarch64"))]
+            mapped_context: None,
         }))
     }
 
@@ -920,12 +925,27 @@ impl QnnSharedContext {
             ));
         }
 
+        Ok(Self::adopt_binary(
+            runtime,
+            ctx_handle,
+            #[cfg(all(windows, target_arch = "aarch64"))]
+            None,
+        ))
+    }
+
+    fn adopt_binary(
+        runtime: Arc<QnnRuntime>,
+        ctx_handle: Qnn_ContextHandle_t,
+        #[cfg(all(windows, target_arch = "aarch64"))] mapped_context: Option<
+            crate::mapped_context::MappedContext,
+        >,
+    ) -> Arc<Self> {
         let context_id = format!(
             "{}:dev{}:bin",
             runtime.backend().provider_name(),
             runtime.config().device_ordinal
         );
-        Ok(Arc::new(Self {
+        Arc::new(Self {
             context_id,
             runtime,
             inner: Mutex::new(SharedContextInner {
@@ -937,7 +957,9 @@ impl QnnSharedContext {
                 next_graph_ordinal: 0,
                 stats: SharedContextStats::default(),
             }),
-        }))
+            #[cfg(all(windows, target_arch = "aarch64"))]
+            mapped_context,
+        })
     }
 
     /// Load a shared `.bin` context binary from disk via [`Self::from_binary`].
@@ -947,6 +969,31 @@ impl QnnSharedContext {
             source,
         })?;
         Self::from_binary(runtime, &bytes)
+    }
+
+    /// Load an HTP context using read-only FastRPC DMA imports from its file.
+    ///
+    /// Requires Windows ARM64, the QNN 2.40+ callback table, the read-only
+    /// QnnSystem metadata API, and a FastRPC driver that supports file-backed
+    /// DMA imports. This is opt-in and does not fall back to copying the
+    /// binary. Use [`Self::from_binary_file`] for normal loading.
+    pub fn from_mapped_binary_file(runtime: Arc<QnnRuntime>, path: &Path) -> Result<Arc<Self>> {
+        #[cfg(all(windows, target_arch = "aarch64"))]
+        {
+            let mapped = crate::mapped_context::MappedContext::load(Arc::clone(&runtime), path)?;
+            Ok(Self::adopt_binary(runtime, mapped.handle(), Some(mapped)))
+        }
+        #[cfg(not(all(windows, target_arch = "aarch64")))]
+        {
+            Err(QnnError::InvalidConfig {
+                field: "context_binary",
+                reason: format!(
+                    "read-only DMA mapping of {} context '{}' requires Windows ARM64 HTP; use from_binary_file instead",
+                    runtime.backend(),
+                    path.display()
+                ),
+            })
+        }
     }
 
     pub fn runtime(&self) -> &Arc<QnnRuntime> {
@@ -1348,6 +1395,11 @@ impl nxrt_ep_api::SharedEpContextArtifact for QnnSharedContextArtifact {
 
 impl Drop for QnnSharedContext {
     fn drop(&mut self) {
+        #[cfg(all(windows, target_arch = "aarch64"))]
+        if let Some(mapped) = self.mapped_context.take() {
+            drop(mapped);
+            return;
+        }
         let inner = self
             .inner
             .get_mut()
@@ -1361,6 +1413,18 @@ impl Drop for QnnSharedContext {
             inner.context_handle = std::ptr::null_mut();
         }
     }
+}
+
+#[cfg(all(test, not(all(windows, target_arch = "aarch64"))))]
+#[test]
+fn mapped_context_requires_explicit_platform_support() {
+    let (runtime, _) = crate::mock::mock_runtime(crate::QnnConfig::htp(), false, false, false);
+    let error = QnnSharedContext::from_mapped_binary_file(runtime, Path::new("not-opened.bin"))
+        .expect_err("explicit mapping must not attempt a copied load on unsupported platforms");
+    assert!(
+        matches!(error, QnnError::InvalidConfig { field: "context_binary", reason }
+        if reason.contains("Windows ARM64 HTP") && reason.contains("from_binary_file"))
+    );
 }
 
 fn create_qnn_context(runtime: &QnnRuntime) -> Result<Qnn_ContextHandle_t> {

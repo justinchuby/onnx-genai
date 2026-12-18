@@ -113,6 +113,8 @@ flowchart TB
 2. **单 `.bin` 序列化与恢复**:一个 `QnnSharedContext` 可通过原生二进制 save/load API 把其中所有已编译图和共享权重序列化为单个 `.bin` 文件。恢复时由单个 `QnnSharedContext` 加载该 `.bin`（此时应用 `share_resources` 配置），再按图名取出各会话的子图句柄；若由两个独立的上下文实例各自加载同一 `.bin` 文件，则不会在内存中共享活动上下文。
 3. **测试隔离**:单元测试通过 `mock.rs` 中的纯 Rust QNN C API 模拟实现在无高通硬件的 CI 主机与 Miri 下验证 FFI 布局、指针生命周期与共享上下文契约。
 
+Windows ARM64 上可显式调用 `QnnSharedContext::from_mapped_binary_file(runtime, path)`。它要求 HTP、支持只读 DMA 导入的 FastRPC、QNN 2.40 或更新版本的回调表、QnnSystem 只读元数据 API，以及 3.3.3 或更新版本的 HTP 上下文文件。该入口通过文件页导入权重，避免先把整份二进制拷进堆；它不限制设备总内存。只读文件租约由上下文持有，已加载图仍存活时不能覆盖文件。不支持时返回错误而不静默回退；普通 `from_binary_file` 的行为不变。
+
 ## 三、成本模型与 `PlacementPlanner` 异构放置
 
 ### 1. 诚实的成本模型（`nxrt-cost-model`）
