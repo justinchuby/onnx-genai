@@ -4114,26 +4114,42 @@ fn generic_declared_present_kv_output_is_collected_as_growing() {
 
 #[test]
 fn logical_boundary_append_marks_its_axis_without_cache_names_or_rank_four() {
-    for (appended_extent, expected_growing) in [(1, true), (0, false)] {
+    for (legacy_names, appended_extent) in [(false, 1), (false, 0), (true, 1), (true, 0)] {
         let mut graph = Graph::new();
         graph.set_opset_import(String::new(), 17);
         let channels = graph.intern_symbol("channels");
         let old_extent = graph.intern_symbol("old_extent");
         let new_extent = graph.intern_symbol("new_extent");
+        let shape = |tail| {
+            if legacy_names {
+                vec![
+                    Dim::Static(1),
+                    Dim::Static(1),
+                    Dim::Symbolic(channels),
+                    tail,
+                ]
+            } else {
+                vec![Dim::Symbolic(channels), tail]
+            }
+        };
         let input = graph.create_named_value(
-            "buffer",
+            if legacy_names { "past.0.key" } else { "buffer" },
             DataType::Float32,
-            vec![Dim::Symbolic(channels), Dim::Symbolic(old_extent)],
+            shape(Dim::Symbolic(old_extent)),
         );
         let append = graph.create_named_value(
             "frame",
             DataType::Float32,
-            vec![Dim::Symbolic(channels), Dim::Static(appended_extent)],
+            shape(Dim::Static(appended_extent)),
         );
         let output = graph.create_named_value(
-            "updated",
+            if legacy_names {
+                "present.0.key"
+            } else {
+                "updated"
+            },
             DataType::Float32,
-            vec![Dim::Symbolic(channels), Dim::Symbolic(new_extent)],
+            shape(Dim::Symbolic(new_extent)),
         );
         graph.add_input(input);
         graph.add_input(append);
@@ -4148,10 +4164,40 @@ fn logical_boundary_append_marks_its_axis_without_cache_names_or_rank_four() {
         graph.insert_node(concat);
 
         let growing = compute_capture_growing_symbols(&graph);
-        assert_eq!(growing.contains(&old_extent), expected_growing);
-        assert_eq!(growing.contains(&new_extent), expected_growing);
+        assert_eq!(growing.contains(&old_extent), appended_extent != 0);
+        assert_eq!(growing.contains(&new_extent), appended_extent != 0);
         assert!(!growing.contains(&channels));
     }
+}
+
+#[test]
+fn fixed_offset_append_is_not_treated_as_opaque_named_growth() {
+    let mut graph = Graph::new();
+    graph.set_opset_import(nxrt_ir::RUNTIME_DOMAIN, 1);
+    let capacity = graph.intern_symbol("capacity");
+    let shape = vec![
+        Dim::Static(1),
+        Dim::Static(1),
+        Dim::Symbolic(capacity),
+        Dim::Static(4),
+    ];
+    let input = graph.create_named_value("past.0.key", DataType::Float32, shape.clone());
+    let output = graph.create_named_value("present.0.key", DataType::Float32, shape);
+    let frame = graph.create_named_value("frame", DataType::Float32, static_shape([1, 1, 1, 4]));
+    let position = graph.create_named_value("position", DataType::Int64, static_shape([1, 1]));
+    for value in [input, frame, position] {
+        graph.add_input(value);
+    }
+    graph.add_output(output);
+    let mut append = Node::new(
+        NodeId(0),
+        KV_CAPACITY_APPEND_OP,
+        vec![Some(input), Some(frame), Some(position)],
+        vec![output],
+    );
+    append.set_domain(KV_CAPACITY_APPEND_DOMAIN);
+    graph.insert_node(append);
+    assert!(!compute_capture_growing_symbols(&graph).contains(&capacity));
 }
 
 // Design tradeoff of the growing DENYLIST (the accepted fallback): a benign

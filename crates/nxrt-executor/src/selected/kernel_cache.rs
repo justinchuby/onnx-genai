@@ -123,9 +123,9 @@ fn last_axis_growing_symbol(shape: &[Dim]) -> Option<SymbolId> {
 ///      CSA ratio-4's growing `selections` symbol on the **last** axis of
 ///      output 5 ([`KvCacheSlots::last_axis_outputs`]) — see
 ///      [`collect_structural_growing_symbols_excluding`].
-///   2. The symbolic axis of a boundary `Concat` that extends a state input,
-///      regardless of names or rank. For opaque producers, retain the
-///      conservative fallback for rank-4 `past…` / `present…` boundaries.
+///   2. The symbolic axis of a logical boundary append, regardless of names
+///      or rank. For boundaries not explained by an append, retain the
+///      conservative fallback for rank-4 `past…` / `present…` tensors.
 ///   3. Any OPAQUE unknowable-extent symbol shape inference could not resolve
 ///      (overflow / negative degrade — [`Graph::symbol_opaque`]).
 ///   4. The TRANSITIVE LINEAGE CLOSURE of (1)∪(2)∪(3) over BOTH broadcast
@@ -176,8 +176,10 @@ fn collect_structural_growing_symbols_excluding(
     pinned: &HashSet<SymbolId>,
 ) -> HashSet<SymbolId> {
     let mut growing = HashSet::new();
+    let mut classified_appends = HashSet::new();
     for node in graph.nodes().values() {
-        if let Some(symbols) = boundary_append_growing_symbols(graph, node) {
+        if let Some((input, output, symbols)) = boundary_append_capture_axes(graph, node) {
+            classified_appends.extend([input, output]);
             growing.extend(symbols.into_iter().flatten());
         }
         let Some(slots) = attention_kv_cache_slots(node) else {
@@ -215,9 +217,12 @@ fn collect_structural_growing_symbols_excluding(
         }
     }
 
-    // Opaque producers may not expose an append in the graph. Preserve the
-    // existing conservative guard for the legacy named rank-4 boundaries.
+    // Opaque boundaries may not expose an append in the graph. Names are a
+    // fallback, not an additional axis on an already classified append.
     let boundary_is_growing_kv = |vid: ValueId| -> Option<SymbolId> {
+        if classified_appends.contains(&vid) {
+            return None;
+        }
         let value = graph.try_value(vid)?;
         let name = value.name.as_deref()?;
         let is_kv_boundary = name.starts_with("past") || name.starts_with("present");
@@ -238,33 +243,50 @@ fn collect_structural_growing_symbols_excluding(
     growing
 }
 
-fn boundary_append_growing_symbols(graph: &Graph, node: &Node) -> Option<[Option<SymbolId>; 2]> {
-    // A capacity-write append publishes fixed storage; only a logical
-    // Concat can grow the extent inferred here.
-    if node.op_type != "Concat" || !is_boundary_state_append(graph, node) {
+fn boundary_append_capture_axes(
+    graph: &Graph,
+    node: &Node,
+) -> Option<(ValueId, ValueId, [Option<SymbolId>; 2])> {
+    if !is_boundary_state_append(graph, node) {
         return None;
     }
-    let past = graph.try_value(node.inputs().first().copied().flatten()?)?;
-    let present = graph.try_value(node.outputs().first().copied().flatten()?)?;
+    let input = node.inputs().first().copied().flatten()?;
+    let output = node.outputs().first().copied().flatten()?;
+    if kernel_input_requires_physical_capacity(node, 0) {
+        // A fixed-offset write does not change the allocation extent.
+        return Some((input, output, [None, None]));
+    }
+    if node.op_type != "Concat" {
+        return None;
+    }
+    let past = graph.try_value(input)?;
+    let present = graph.try_value(output)?;
     let shape = past.shape();
     let axis = normalize_axis(node.attr("axis")?.as_int()?, shape.len())?;
-    if present.shape().len() != shape.len()
-        || !node.inputs()[1..].iter().flatten().any(|&value| {
-            graph.try_value(value).is_some_and(|value| {
-                value.shape().len() == shape.len() && value.shape()[axis] != Dim::Static(0)
-            })
-        })
-    {
+    if present.shape().len() != shape.len() || node.inputs().len() < 2 {
         return None;
     }
+    let mut can_extend = false;
+    for operand in &node.inputs()[1..] {
+        let appended = graph.try_value((*operand)?)?.shape();
+        if appended.len() != shape.len() {
+            return None;
+        }
+        can_extend |= appended[axis] != Dim::Static(0);
+    }
     let Dim::Symbolic(present_symbol) = present.shape()[axis] else {
-        return None;
+        return Some((input, output, [None, None]));
     };
+    if !can_extend {
+        return Some((input, output, [None, None]));
+    }
+    // A boundary append is a potential extent change; it need not prove a
+    // feedback loop. Explicit replay pins still override this seed.
     let past_symbol = match shape[axis] {
         Dim::Static(_) => None,
         Dim::Symbolic(symbol) => Some(symbol),
     };
-    Some([past_symbol, Some(present_symbol)])
+    Some((input, output, [past_symbol, Some(present_symbol)]))
 }
 
 /// The KV sequence-axis symbols that a fixed-capacity, device-valid-length
