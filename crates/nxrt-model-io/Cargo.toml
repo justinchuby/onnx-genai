@@ -28,6 +28,9 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokenizers = { workspace = true }
+hf-tokenizers = { workspace = true }
+ahash = "0.8"
+bitcannon = "0.1"
 [dev-dependencies]
 nxrt-memory-api = { workspace = true }
 prost = { workspace = true }

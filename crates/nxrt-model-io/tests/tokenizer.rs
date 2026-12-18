@@ -26,3 +26,66 @@ fn chat_template_bos_is_not_duplicated_by_the_post_processor() {
     // Prompts without a leading BOS still get the post-processor's copy.
     assert_eq!(tokenizer.encode("hello world").unwrap(), vec![4, 2, 3]);
 }
+
+#[test]
+fn upstream_pair_features_preserve_segment_ids_and_left_padding() {
+    let mut doc: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../tests/fixtures/tiny-llm/tokenizer.json"
+    ))
+    .unwrap();
+    doc["padding"] = serde_json::json!({"strategy":{"Fixed":7},"direction":"Left","pad_to_multiple_of":null,"pad_id":0,"pad_type_id":0,"pad_token":"<pad>"});
+    let bytes = serde_json::to_vec(&doc).unwrap();
+    let tokenizer = Tokenizer::from_json_bytes(&bytes, "pair features").unwrap();
+    assert!(tokenizer.inner().uses_upstream_encoder());
+    let encoded = tokenizer
+        .inner()
+        .encode_pair("hello", "world", true)
+        .unwrap();
+    assert_eq!(encoded.get_ids(), [0, 0, 2, 4, 3, 5, 3]);
+    assert_eq!(encoded.type_ids(), [0, 0, 0, 0, 0, 1, 1]);
+    assert_eq!(encoded.attention_mask(), [0, 0, 1, 1, 1, 1, 1]);
+}
+
+#[test]
+fn upstream_encoder_keeps_the_published_decoder_across_serialization() {
+    let mut doc: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/tiny-tokenizer.json")).unwrap();
+    doc["decoder"] = serde_json::json!({"type":"Sequence","decoders":[
+        {"type":"Fuse"}, {"type":"Replace","pattern":{"String":""},"content":"|"}
+    ]});
+    let tokenizer =
+        Tokenizer::from_json_bytes(&serde_json::to_vec(&doc).unwrap(), "literal decoder").unwrap();
+    let restored = Tokenizer::from_json_bytes(
+        &serde_json::to_vec(tokenizer.inner()).unwrap(),
+        "round trip",
+    )
+    .unwrap();
+    for model in [tokenizer, restored] {
+        assert!(model.inner().uses_upstream_encoder());
+        assert_eq!(model.decode(&[2, 1, 3]).unwrap(), "|h|e|l|l|o|w|o|r|l|d|");
+        assert_eq!(
+            model.decode_with_special_tokens(&[1]).unwrap(),
+            "|[|E|O|S|]|"
+        );
+    }
+}
+
+#[test]
+fn sparse_and_incomplete_fallback_programs_retain_their_declared_ids() {
+    for model in [
+        serde_json::json!({"type":"WordLevel","unk_token":"[UNK]","vocab":{"[UNK]":0,"z":4294967295u32}}),
+        serde_json::json!({"type":"BPE","vocab":{"z":0,"<0xFF>":1},"merges":[],"byte_fallback":true}),
+    ] {
+        let z = model["vocab"]["z"].as_u64().unwrap() as u32;
+        let doc = serde_json::json!({"version":"1.0","model":model});
+        let tokenizer = Tokenizer::from_json_bytes(
+            &serde_json::to_vec(&doc).unwrap(),
+            "non-dense or partial byte table",
+        )
+        .unwrap();
+        assert!(!tokenizer.inner().uses_upstream_encoder());
+        assert_eq!(tokenizer.token_id_inventory().len(), 2);
+        assert_eq!(tokenizer.token_id("z"), Some(z));
+        assert_eq!(tokenizer.decode(&[z]).unwrap(), "z");
+    }
+}

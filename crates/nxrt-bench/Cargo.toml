@@ -102,13 +102,11 @@ prost = { workspace = true }
 nxrt-session = { path = "../nxrt-session", version = "=0.1.0-dev.8", optional = true, default-features = false }
 nxrt-tracer = { workspace = true, optional = true }
 serde_json = { workspace = true }
-# Load local Hugging Face JSON without Hub access or a parallel worker pool.
-tokenizers = { version = "1.0.0", default-features = false, features = [
-    "convert", "regex", "normalizers", "bpe", "unigram", "wordpiece", "wordlevel", "unicode-scripts",
-] }
+hf-tokenizers = { workspace = true }
 tokio = { workspace = true }
 
 [dev-dependencies]
+upstream-tokenizers = { package = "tokenizers", version = "=0.23.2", default-features = false, features = ["fancy-regex"] }
 criterion = "0.5"
 
 [[bench]]

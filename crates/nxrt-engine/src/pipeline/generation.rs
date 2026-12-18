@@ -2223,11 +2223,7 @@ mod publication_clock_tests {
         }
         observer.finish(Some(&tokenizer), &options)?;
         let original = upstream_tokenizers::Tokenizer::from_bytes(
-            tokenizer
-                .inner()
-                .to_string(false)
-                .map_err(anyhow::Error::from_boxed)?
-                .as_bytes(),
+            tokenizer.inner().to_string(false)?.as_bytes(),
         )
         .map_err(anyhow::Error::from_boxed)?;
         assert_eq!(

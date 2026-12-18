@@ -12,10 +12,10 @@ use std::{
 
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{Parser, ValueEnum};
+use hf_tokenizers::Tokenizer;
 use nxrt_loader::proto;
 use prost::Message;
 use serde_json::{Value, json};
-use tokenizers::Tokenizer;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     process::Command as TokioCommand,
@@ -367,7 +367,7 @@ async fn main() -> Result<()> {
         return run_direct_compare(&args, model);
     }
 
-    let tokenizer = tokenizers::from_file(&args.tokenizer)
+    let tokenizer = hf_tokenizers::from_file(&args.tokenizer)
         .map_err(|err| anyhow!("failed to load {}: {err}", args.tokenizer.display()))?;
     let prompts = PromptCase::all(&tokenizer)?;
     let runtimes = if args.runtimes.is_empty() {
@@ -494,7 +494,7 @@ fn run_direct_compare(args: &Args, model: &Path) -> Result<()> {
         bail!("at least one direct backend is required");
     }
     let (prompt_mode, rendered_prompt) = resolve_direct_prompt(model_dir, &args.prompt, args.raw)?;
-    let tokenizer = tokenizers::from_file(model_dir.join("tokenizer.json")).map_err(|err| {
+    let tokenizer = hf_tokenizers::from_file(model_dir.join("tokenizer.json")).map_err(|err| {
         anyhow!(
             "failed to load tokenizer beside {}: {err}",
             model_dir.display()

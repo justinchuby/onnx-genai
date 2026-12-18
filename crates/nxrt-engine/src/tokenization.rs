@@ -273,15 +273,9 @@ impl TokenTextDecoder {
             && !self.preserved_tokens.contains(&id)
             && tokenizer
                 .inner()
-                .get_added_vocabulary()
                 .get_added_tokens_decoder()
                 .get(&id)
-                .is_some_and(|token| {
-                    tokenizer
-                        .inner()
-                        .get_added_vocabulary()
-                        .is_special_token(&token.content)
-                })
+                .is_some_and(|token| tokenizer.inner().is_special_token(&token.content))
         {
             return Ok(String::new());
         }
@@ -302,7 +296,6 @@ impl TokenTextDecoder {
                 let preserved = if self.special_tokens == SpecialTokenHandling::Preserve {
                     tokenizer
                         .inner()
-                        .get_added_vocabulary()
                         .get_added_tokens_decoder()
                         .keys()
                         .copied()
@@ -664,7 +657,7 @@ pub(crate) fn declared_token_event_piece(
 
 pub(crate) fn grammar_byte_tokenizer(
     admitted: &nxrt_model_io::Tokenizer,
-) -> anyhow::Result<toktrie_hf_tokenizers::ByteTokenizer<nxrt_model_io::RuntimeModel>> {
+) -> anyhow::Result<toktrie_hf_tokenizers::ByteTokenizer> {
     let tokenizer = admitted.inner();
     if let Some(codec) = tokenizer.token_event_decode_contract() {
         let count = admitted.token_id_inventory().len();
@@ -703,9 +696,9 @@ pub(crate) fn grammar_byte_tokenizer(
             tok_bos: codec.bos_token_id(),
             ..toktrie_hf_tokenizers::DecodedTokenRoles::default()
         };
-        return toktrie_hf_tokenizers::ByteTokenizer::from_tokenizer_with_vocabulary(tokenizer.as_ref().clone(),toktrie_hf_tokenizers::DecodedVocabulary{ids: admitted.token_id_inventory().clone(),token_bytes:pieces,roles}).context("prepare grammar from declared token bytes and explicit roles; restore the actual ID inventory and complete tokenizer metadata");
+        return toktrie_hf_tokenizers::ByteTokenizer::from_tokenizer_with_vocabulary(tokenizer.clone(),toktrie_hf_tokenizers::DecodedVocabulary{ids: admitted.token_id_inventory().clone(),token_bytes:pieces,roles}).context("prepare grammar from declared token bytes and explicit roles; restore the actual ID inventory and complete tokenizer metadata");
     }
-    toktrie_hf_tokenizers::ByteTokenizer::from_tokenizer_with_inventory(tokenizer.as_ref().clone(),admitted.token_id_inventory().clone()).context("prepare grammar byte conversion from the actual loaded tokenizer; check declared decoder/normalizer support and caller resource/cancellation capacity")
+    toktrie_hf_tokenizers::ByteTokenizer::from_tokenizer(tokenizer.clone()).context("prepare grammar byte conversion from the actual loaded tokenizer; check declared decoder/normalizer support and caller resource/cancellation capacity")
 }
 
 /// Return exact per-token byte pieces, retaining incomplete UTF-8 fragments.
@@ -741,10 +734,7 @@ pub fn token_pieces(tokenizer: &Tokenizer, ids: &[u32]) -> anyhow::Result<Vec<Ve
         let decoder = normalized
             .as_ref()
             .or_else(|| tokenizer.inner().get_decoder());
-        let specials = tokenizer
-            .inner()
-            .get_added_vocabulary()
-            .get_added_tokens_decoder();
+        let specials = tokenizer.inner().get_added_tokens_decoder();
         return ids.iter().zip(spellings).map(|(id,spelling)| {
             if specials.get(id).is_some_and(|token|token.special) { return Ok(spelling.into_bytes()); }
             match decoder {

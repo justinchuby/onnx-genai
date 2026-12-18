@@ -17,86 +17,9 @@ type TokenizerPipeline = tokenizers::TokenizerImpl<
     tokenizers::DecoderWrapper,
 >;
 
-/// Model program plus its declared token-event decode semantics.
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
-#[serde(transparent)]
-pub struct TokenizerProgram(TokenizerPipeline);
-impl AsRef<TokenizerPipeline> for TokenizerProgram {
-    fn as_ref(&self) -> &TokenizerPipeline {
-        &self.0
-    }
-}
-impl std::ops::Deref for TokenizerProgram {
-    type Target = TokenizerPipeline;
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-impl std::ops::DerefMut for TokenizerProgram {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.0
-    }
-}
-impl TokenizerProgram {
-    /// Resolve event-level decoding without rebuilding a tokenizer or vocabulary.
-    pub fn token_event_decode_contract(&self) -> Option<crate::TokenEventDecodeContract<'_>> {
-        match self.0.get_model() {
-            crate::RuntimeModel::SentencePiece(model) => {
-                crate::TokenEventDecodeContract::new(model)
-            }
-            crate::RuntimeModel::GgufByteBpe(model) => crate::TokenEventDecodeContract::new(model),
-            _ => None,
-        }
-    }
-
-    pub fn from_bytes(bytes: impl AsRef<[u8]>) -> tokenizers::Result<Self> {
-        TokenizerPipeline::from_bytes(bytes).map(Self)
-    }
-    pub fn decode(&self, ids: &[u32], skip_special: bool) -> tokenizers::Result<String> {
-        self.decode_with_visibility(
-            ids,
-            if skip_special {
-                crate::SpecialTokenVisibility::Skip
-            } else {
-                crate::SpecialTokenVisibility::Preserve
-            },
-        )
-    }
-    pub fn decode_with_visibility(
-        &self,
-        ids: &[u32],
-        visibility: crate::SpecialTokenVisibility<'_>,
-    ) -> tokenizers::Result<String> {
-        if let Some(codec) = self.token_event_decode_contract() {
-            let bytes = codec
-                .decode_bytes(ids, visibility)
-                .map_err(tokenizers::Error::from)?;
-            return Ok(match String::from_utf8(bytes) {
-                Ok(text) => text,
-                Err(error) => String::from_utf8_lossy(error.as_bytes()).into_owned(),
-            });
-        }
-        match visibility {
-            crate::SpecialTokenVisibility::Skip => self.0.decode(ids, true),
-            crate::SpecialTokenVisibility::Preserve => self.0.decode(ids, false),
-            crate::SpecialTokenVisibility::Selected(preserved) => {
-                let added = self.0.get_added_vocabulary();
-                let visible: Vec<_> = ids
-                    .iter()
-                    .copied()
-                    .filter(|id| {
-                        preserved.contains(id)
-                            || !added
-                                .get_added_tokens_decoder()
-                                .get(id)
-                                .is_some_and(|token| added.is_special_token(&token.content))
-                    })
-                    .collect();
-                self.0.decode(&visible, false)
-            }
-        }
-    }
-}
+#[path = "tokenizer_program.rs"]
+mod program;
+pub use program::{ByteDecoderInfo, Encoding, TokenizerProgram};
 
 /// Independent controls for inserted and recognized special tokens.
 #[derive(Debug, Clone, Copy)]
@@ -116,9 +39,8 @@ impl Default for TokenizationOptions {
 }
 
 /// Shared immutable HuggingFace tokenizer and its cached source facts. Wrapper
-/// clones share the physical vocabulary/model; changing a per-request encode
-/// policy still explicitly forks the third-party tokenizer through Cow. This
-/// avoids repeated model copies, not a fully managed tokenizer-load/RSS claim.
+/// clones share the physical vocabulary. Upstream encoders accept per-call
+/// options directly. Only the extended pipeline may require a request-local clone.
 #[derive(Clone)]
 pub struct Tokenizer {
     inner: Arc<TokenizerProgram>,
@@ -126,7 +48,6 @@ pub struct Tokenizer {
     legacy_eos_token_ids: Vec<u32>,
     maximum_stored_string_bytes: usize,
     canonical_serialized_bytes: u64,
-    token_id_inventory: TokenIdInventory,
 }
 
 /// Only invoked at immutable tokenizer construction. A BPE serializer can
@@ -204,9 +125,7 @@ impl Tokenizer {
                 "count exact canonical tokenizer JSON {origin} during load: {error}; repair the tokenizer or reduce its vocabulary/merge table"
             ))
         })?;
-        let token_id_inventory = TokenIdInventory::from_ids(inner.get_vocab(true).into_values());
         Ok(Self {
-            token_id_inventory,
             maximum_stored_string_bytes,
             canonical_serialized_bytes,
             inner: Arc::new(inner),
@@ -231,15 +150,15 @@ impl Tokenizer {
     /// (the existing opaque third-party load boundary); reading it allocates
     /// no vocabulary strings or metadata on a request path.
     pub fn contiguous_token_id_prefix_len(&self) -> usize {
-        self.token_id_inventory.contiguous_prefix_len()
+        self.inner.inventory().contiguous_prefix_len()
     }
 
     /// Actual defined IDs, shared by clones. Count is never an ID upper bound.
     pub fn token_id_inventory(&self) -> &TokenIdInventory {
-        &self.token_id_inventory
+        self.inner.inventory()
     }
     pub fn maximum_token_id(&self) -> Option<u32> {
-        self.token_id_inventory.maximum_id()
+        self.inner.inventory().maximum_id()
     }
 
     /// Upper bound on one raw vocabulary/added-token String clone. Computed
@@ -263,18 +182,8 @@ impl Tokenizer {
         content: &str,
         options: TokenizationOptions,
     ) -> Result<Vec<u32>> {
-        let mut tokenizer = std::borrow::Cow::Borrowed(self.inner.as_ref());
-        let treat_special_as_text = !options.parse_special;
-        // Cow borrows the actual immutable tokenizer, never an Arc which could
-        // be shallow-cloned and then mutated. A differing policy deep-clones
-        // only this request's third-party workspace and leaves shared facts valid.
-        if tokenizer.get_encode_special_tokens() != treat_special_as_text {
-            tokenizer
-                .to_mut()
-                .set_encode_special_tokens(treat_special_as_text);
-        }
-        tokenizer
-            .encode(content, options.add_special)
+        self.inner
+            .encode_options(content, options)
             .map(|encoding| encoding.get_ids().to_vec())
             .map_err(|err| {
                 ModelIoError::Tokenizer(format!(
@@ -477,7 +386,10 @@ mod tokenization_policy_tests {
         let clone = tokenizer.clone();
         assert!(Arc::ptr_eq(&tokenizer.inner, &clone.inner));
         assert!(
-            std::ptr::eq(tokenizer.inner().get_model(), clone.inner().get_model()),
+            std::ptr::eq(
+                tokenizer.inner().upstream().unwrap().get_model(),
+                clone.inner().upstream().unwrap().get_model()
+            ),
             "the actual model/vocabulary must be shared, not just a wrapper identity"
         );
         assert_eq!(clone.canonical_serialized_bytes(), serialized);
@@ -537,7 +449,6 @@ mod tokenization_policy_tests {
         json["added_tokens"] = serde_json::json!([{"id":31,"content":"tok31","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true}]);
         let inner = TokenizerProgram::from_bytes(serde_json::to_vec(&json).unwrap()).unwrap();
         let tokenizer = Tokenizer {
-            token_id_inventory: TokenIdInventory::from_ids(inner.get_vocab(true).into_values()),
             maximum_stored_string_bytes: string_bound::maximum(&serde_json::to_vec(&json).unwrap()),
             canonical_serialized_bytes: canonical_size(&inner).unwrap(),
             inner: Arc::new(inner),
@@ -620,12 +531,12 @@ mod tokenization_policy_tests {
             });
         });
         assert!(Arc::ptr_eq(&tokenizer.inner, &clone.inner));
-        assert!(!clone.inner.get_encode_special_tokens());
+        assert!(clone.inner.upstream().is_some());
         assert_eq!(
             clone.decode(&[4, 31, 5]).unwrap(),
             tokenizer.decode(&[4, 31, 5]).unwrap()
         );
-        assert!(!tokenizer.inner.get_encode_special_tokens());
+        assert!(tokenizer.inner.upstream().is_some());
         assert_eq!(
             tokenizer
                 .encode_with_options(text, TokenizationOptions::default())
@@ -641,6 +552,8 @@ mod tokenization_policy_tests {
         std::fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
         let first = Tokenizer::from_file(&path).unwrap();
         let clone = first.clone();
+        let stored = serde_json::to_value(first.inner()).unwrap();
+        assert_eq!(stored["model"]["vocab"], json["model"]["vocab"]);
         assert_eq!(first.contiguous_token_id_prefix_len(), 2);
         assert_eq!(clone.contiguous_token_id_prefix_len(), 2);
         assert!(Arc::ptr_eq(&first.inner, &clone.inner));

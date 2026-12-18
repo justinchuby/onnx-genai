@@ -1240,7 +1240,7 @@ impl ByteStreamContract {
         let Some(mut contract) = Self::resolve(tokenizer, SpecialTokenHandling::Preserve)? else {
             return Ok(None);
         };
-        let added = tokenizer.inner().get_added_vocabulary();
+        let added = tokenizer.inner();
         for (&id, token) in added.get_added_tokens_decoder() {
             if added.is_special_token(&token.content) && !preserved.contains(&id) {
                 if id as usize >= contract.pieces.len() {
@@ -1275,7 +1275,7 @@ impl ByteStreamContract {
         // The shared plan carries the exact publication policy, including
         // preserved IDs; do not expose EOS bytes to a post-fusion Regex stage.
         if matches!(policy, SpecialTokenHandling::Preserve) && !contract.has_token_events() {
-            let added = tokenizer.inner().get_added_vocabulary();
+            let added = tokenizer.inner();
             for (&id, token) in added.get_added_tokens_decoder() {
                 if added.is_special_token(&token.content) && !plan.preserved().contains(&id) {
                     contract
@@ -3196,7 +3196,6 @@ mod tests {
                 preserved_tokens: if policy == SpecialTokenHandling::Preserve {
                     tokenizer
                         .inner()
-                        .get_added_vocabulary()
                         .get_added_tokens_decoder()
                         .keys()
                         .copied()

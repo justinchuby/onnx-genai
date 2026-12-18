@@ -2636,6 +2636,7 @@ dependencies = [
  "nxrt-tracer",
  "prost",
  "serde_json",
+ "tokenizers 0.23.2",
  "tokenizers 1.0.0",
  "tokio",
 ]
@@ -3242,7 +3243,9 @@ dependencies = [
 name = "nxrt-model-io"
 version = "0.1.0-dev.8"
 dependencies = [
+ "ahash",
  "anyhow",
+ "bitcannon",
  "half",
  "libloading 0.8.9",
  "nxrt-cuda-version-guard",
@@ -3264,6 +3267,7 @@ dependencies = [
  "serde_yaml",
  "tempfile",
  "thiserror 2.0.21",
+ "tokenizers 1.0.0",
  "tracing",
 ]
 
@@ -3616,9 +3620,8 @@ dependencies = [
  "anyhow",
  "log",
  "nxrt-metadata",
- "nxrt-tokenizers",
+ "nxrt-model-io",
  "rstest",
- "serde",
  "serde_json",
  "toktrie",
 ]

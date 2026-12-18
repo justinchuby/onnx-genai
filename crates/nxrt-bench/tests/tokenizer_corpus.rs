@@ -16,7 +16,17 @@ fn upstream_matches_runtime_on_pinned_hugging_face_tokenizers() -> anyhow::Resul
             .join("../nxrt-tokenizers/data")
             .join(file);
         let runtime = nxrt_model_io::Tokenizer::from_file(&path)?;
-        let upstream = tokenizers::from_file(&path).map_err(|e| anyhow::anyhow!("{e}"))?;
+        let reference =
+            upstream_tokenizers::Tokenizer::from_file(&path).map_err(anyhow::Error::from_boxed)?;
+        assert!(runtime.inner().uses_upstream_encoder(), "{file}");
+        let serialized = serde_json::to_vec(runtime.inner())?;
+        let restored = nxrt_model_io::Tokenizer::from_json_bytes(&serialized, file)?;
+        assert_eq!(
+            restored.token_id_inventory(),
+            runtime.token_id_inventory(),
+            "{file}"
+        );
+        let upstream = hf_tokenizers::from_file(&path).map_err(|e| anyhow::anyhow!("{e}"))?;
         let inventory = TokenIdInventory::from_ids(upstream.get_vocab(true).map(|(_, id)| id));
         assert_eq!(&inventory, runtime.token_id_inventory(), "{file}");
         for text in [
@@ -30,20 +40,62 @@ fn upstream_matches_runtime_on_pinned_hugging_face_tokenizers() -> anyhow::Resul
         ] {
             let ids = runtime.encode_with_options(text, Default::default())?;
             assert_eq!(
+                restored.encode_with_options(text, Default::default())?,
+                ids,
+                "{file} {text:?}"
+            );
+            let added = runtime.encode_with_options(
+                text,
+                nxrt_model_io::TokenizationOptions {
+                    add_special: true,
+                    parse_special: true,
+                },
+            )?;
+            assert_eq!(
+                reference
+                    .encode(text, true)
+                    .map_err(anyhow::Error::from_boxed)?
+                    .get_ids(),
+                added,
+                "{file} {text:?} with special tokens"
+            );
+            assert_eq!(
+                reference
+                    .encode(text, false)
+                    .map_err(anyhow::Error::from_boxed)?
+                    .get_ids(),
+                ids,
+                "{file} {text:?}"
+            );
+            assert_eq!(
+                reference
+                    .decode(&ids, false)
+                    .map_err(anyhow::Error::from_boxed)?,
+                runtime.decode_with_special_tokens(&ids)?,
+                "{file} {text:?}"
+            );
+            assert_eq!(
+                reference
+                    .decode(&ids, true)
+                    .map_err(anyhow::Error::from_boxed)?,
+                runtime.decode(&ids)?,
+                "{file} {text:?}"
+            );
+            assert_eq!(
                 encode_prompt(&upstream, text)?.ids(),
                 ids,
                 "{file} {text:?}"
             );
             assert_eq!(
                 upstream
-                    .decode(&ids, &tokenizers::DecodeOptions::keep_specials())
+                    .decode(&ids, &hf_tokenizers::DecodeOptions::keep_specials())
                     .unwrap(),
                 runtime.decode_with_special_tokens(&ids)?,
                 "{file} {text:?}"
             );
             assert_eq!(
                 upstream
-                    .decode(&ids, &tokenizers::DecodeOptions::default())
+                    .decode(&ids, &hf_tokenizers::DecodeOptions::default())
                     .unwrap(),
                 runtime.decode(&ids)?,
                 "{file} {text:?}"

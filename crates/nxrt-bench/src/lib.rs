@@ -1,11 +1,11 @@
 use std::path::PathBuf;
 
+use hf_tokenizers::Tokenizer;
 use nxrt_engine::logits::{
     LlguidanceConstraint, MinPProcessor, PenaltiesProcessor, ProcessorChain, TemperatureProcessor,
     TopKProcessor, TopPProcessor,
 };
 use nxrt_engine::{ProcessorContext, TokenId};
-use tokenizers::Tokenizer;
 
 pub mod decode_gap;
 #[cfg(feature = "bench-native")]
@@ -22,15 +22,18 @@ pub fn fixture_path(name: &str) -> PathBuf {
 }
 
 pub fn tokenizer() -> Tokenizer {
-    tokenizers::from_file(fixture_path("tiny-llm").join("tokenizer.json"))
+    hf_tokenizers::from_file(fixture_path("tiny-llm").join("tokenizer.json"))
         .expect("committed tiny tokenizer must load")
 }
 
 /// Encode one already-rendered prompt. Keep configured padding and truncation,
 /// but don't let the postprocessor add a second set of control tokens.
-pub fn encode_prompt(tokenizer: &Tokenizer, prompt: &str) -> anyhow::Result<tokenizers::Encoding> {
+pub fn encode_prompt(
+    tokenizer: &Tokenizer,
+    prompt: &str,
+) -> anyhow::Result<hf_tokenizers::Encoding> {
     let encodings = tokenizer
-        .encode(prompt, &tokenizers::EncodeOptions::no_specials())
+        .encode(prompt, &hf_tokenizers::EncodeOptions::no_specials())
         .wait()
         .map_err(|err| anyhow::anyhow!("encode benchmark prompt: {err}"))?;
     let count = encodings.len();
@@ -127,7 +130,7 @@ mod tokenizer_tests {
         });
         let bytes = serde_json::to_vec(&document)?;
         let runtime = nxrt_model_io::Tokenizer::from_json_bytes(&bytes, "padded tokenizer")?;
-        let upstream = tokenizers::from_bytes(&bytes).map_err(|e| anyhow::anyhow!("{e}"))?;
+        let upstream = hf_tokenizers::from_bytes(&bytes).map_err(|e| anyhow::anyhow!("{e}"))?;
         for (text, expected) in [
             ("hello world", [0, 0, 4, 5]),
             ("the quick brown fox jumps", [6, 7, 8, 9]),
@@ -155,7 +158,7 @@ mod tokenizer_tests {
             assert_eq!(encoding.ids(), ids, "{text:?}");
             assert_eq!(
                 upstream
-                    .decode(&ids, &tokenizers::DecodeOptions::keep_specials())
+                    .decode(&ids, &hf_tokenizers::DecodeOptions::keep_specials())
                     .unwrap(),
                 runtime.decode_with_special_tokens(&ids).unwrap(),
                 "{text:?}"

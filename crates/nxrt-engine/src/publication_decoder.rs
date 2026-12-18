@@ -434,11 +434,7 @@ mod selected_clock_tests {
         let tokenizer = test_budget_regex_tokenizer()?;
         let ids: Vec<_> = (0..512).map(|index| index % 2).collect();
         let original = upstream_tokenizers::Tokenizer::from_bytes(
-            tokenizer
-                .inner()
-                .to_string(false)
-                .map_err(anyhow::Error::from_boxed)?
-                .as_bytes(),
+            tokenizer.inner().to_string(false)?.as_bytes(),
         )
         .map_err(anyhow::Error::from_boxed)?;
         let expected = original

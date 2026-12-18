@@ -1,18 +1,15 @@
-//! Integration of the HuggingFace [`tokenizers`] library with [`toktrie`],
+//! Integration of the HuggingFace `tokenizers` library with [`toktrie`],
 //! providing byte-level tokenization support. This crate wraps HuggingFace
 //! tokenizers and adapts them for use with the `toktrie` token trie
 //! infrastructure.
 
 use anyhow::{anyhow, bail, Context, Result};
 use nxrt_metadata::TokenIdInventory;
+use nxrt_model_io::TokenizerProgram as Tokenizer;
 use std::{
     collections::{HashMap, HashSet},
     path::Path,
     sync::Arc,
-};
-use tokenizers::{
-    models::ModelWrapper, normalizers, pre_tokenizers, DecoderWrapper, Model, NormalizerWrapper,
-    PostProcessorWrapper, PreTokenizerWrapper, Tokenizer, TokenizerImpl,
 };
 use toktrie::{TokEnv, TokRxInfo, TokTrie, TokenId, TokenizerEnv};
 
@@ -75,29 +72,11 @@ pub struct DecodedProjection {
 /// - Disables input-prefix insertion in the cloned raw grammar pre-tokenizer
 /// - Detects whether the decoder is `ByteLevel` or `ByteFallback`
 /// - Identifies special tokens (EOS, end-of-turn, UNK, PAD) from added tokens
-pub type ModelTokenizer<M> =
-    TokenizerImpl<M, NormalizerWrapper, PreTokenizerWrapper, PostProcessorWrapper, DecoderWrapper>;
-
-/// Consume either the public HF wrapper or an already resolved model program.
-pub trait IntoModelTokenizer<M> {
-    fn into_model_tokenizer(self) -> ModelTokenizer<M>;
-}
-impl<M> IntoModelTokenizer<M> for ModelTokenizer<M> {
-    fn into_model_tokenizer(self) -> Self {
-        self
-    }
-}
-impl IntoModelTokenizer<ModelWrapper> for Tokenizer {
-    fn into_model_tokenizer(self) -> ModelTokenizer<ModelWrapper> {
-        self.into_inner()
-    }
-}
-
-pub struct ByteTokenizer<M = ModelWrapper> {
+pub struct ByteTokenizer {
     /// Name or identifier of the HuggingFace model.
     pub hf_model: String,
     /// The underlying HuggingFace [`Tokenizer`] instance.
-    hf_tokenizer: ModelTokenizer<M>,
+    hf_tokenizer: Tokenizer,
     roles: DecodedTokenRoles,
     token_bytes: Vec<Vec<u8>>,
     inventory: TokenIdInventory,
@@ -125,11 +104,14 @@ fn build_char_map() -> HashMap<char, u8> {
     res
 }
 
-impl ByteTokenizer<ModelWrapper> {
+impl ByteTokenizer {
     /// Loads a tokenizer from a `tokenizer.json` file on disk.
     pub fn from_file(name: impl AsRef<Path>) -> Result<ByteTokenizer> {
         let name_str = name.as_ref().display().to_string();
-        let tok = Tokenizer::from_file(name)
+        let bytes = std::fs::read(name).with_context(|| {
+            format!("read grammar tokenizer {name_str}; verify the file path and permissions")
+        })?;
+        let tok = Tokenizer::from_bytes(bytes)
             .map_err(|e| anyhow!("error loading tokenizer: {}: {}", name_str, e))?;
         ByteTokenizer::from_tokenizer(tok)
     }
@@ -142,75 +124,13 @@ impl ByteTokenizer<ModelWrapper> {
     }
 }
 
-impl<M: Model + Clone + serde::Serialize + Send + Sync + 'static> ByteTokenizer<M> {
-    fn prepare_raw_program(hft: &mut ModelTokenizer<M>) -> Result<()> {
-        // remove the "Prepend space" normalizer if present
-        fn remove_prepend_normalizer(n: NormalizerWrapper) -> Option<NormalizerWrapper> {
-            match n {
-                NormalizerWrapper::Prepend(_) => None,
-                NormalizerWrapper::Sequence(x) => {
-                    let filtered: Vec<_> = x
-                        .as_ref()
-                        .iter()
-                        .filter_map(|n| remove_prepend_normalizer(n.clone()))
-                        .collect();
-                    if filtered.is_empty() {
-                        None
-                    } else {
-                        Some(NormalizerWrapper::Sequence(normalizers::Sequence::new(
-                            filtered,
-                        )))
-                    }
-                }
-                _ => Some(n),
-            }
-        }
-
-        let norm = hft.get_normalizer().cloned();
-        if let Some(n) = norm {
-            hft.with_normalizer(remove_prepend_normalizer(n))
-                .map_err(anyhow::Error::from_boxed)
-                .context("grammar tokenizer cannot refresh normalized added tokens after fixing tokenizer.normalizer Prepend stages; check normalizer/added_tokens metadata and restore request work/cancellation headroom before retrying")?;
-        }
-
-        // fix pre-tokenizers that prepend spaces (e.g., Metaspace with prepend_scheme: First/Always)
-        fn raw_pre_tokenizer(pt: PreTokenizerWrapper) -> PreTokenizerWrapper {
-            match pt {
-                PreTokenizerWrapper::ByteLevel(mut bytes) => {
-                    bytes.add_prefix_space = false;
-                    PreTokenizerWrapper::ByteLevel(bytes)
-                }
-                PreTokenizerWrapper::Metaspace(ms) => {
-                    let mut ms = ms.clone();
-                    ms.prepend_scheme = pre_tokenizers::metaspace::PrependScheme::Never;
-                    PreTokenizerWrapper::Metaspace(ms)
-                }
-                PreTokenizerWrapper::Sequence(x) => {
-                    PreTokenizerWrapper::Sequence(pre_tokenizers::sequence::Sequence::new(
-                        x.as_ref()
-                            .iter()
-                            .map(|pt| raw_pre_tokenizer(pt.clone()))
-                            .collect(),
-                    ))
-                }
-                _ => pt,
-            }
-        }
-
-        let pretok = hft.get_pre_tokenizer().cloned();
-        if let Some(pt) = pretok {
-            hft.with_pre_tokenizer(Some(raw_pre_tokenizer(pt)));
-        }
-
-        Ok(())
-    }
+impl ByteTokenizer {
     /// Construct from authoritative decoded rows instead of spelling heuristics.
     pub fn from_tokenizer_with_vocabulary(
-        hft: impl IntoModelTokenizer<M>,
+        hft: Tokenizer,
         vocabulary: DecodedVocabulary,
     ) -> Result<Self> {
-        let mut hft = hft.into_model_tokenizer();
-        let inventory = TokenIdInventory::from_ids(hft.get_vocab(true).into_values());
+        let inventory = hft.inventory().clone();
         let count = inventory.len();
         anyhow::ensure!(
             vocabulary.token_bytes.len() == count && vocabulary.ids == inventory,
@@ -233,7 +153,7 @@ impl<M: Model + Clone + serde::Serialize + Send + Sync + 'static> ByteTokenizer<
                 "declared grammar {role} ID {id:?} is outside the {count}-entry inventory; restore explicit token-role metadata"
             );
         }
-        Self::prepare_raw_program(&mut hft)?;
+        let hft = hft.into_raw_encoder().map_err(anyhow::Error::from_boxed)?;
         Ok(Self {
             hf_model: "declared-vocabulary".to_owned(),
             hf_tokenizer: hft,
@@ -247,77 +167,18 @@ impl<M: Model + Clone + serde::Serialize + Send + Sync + 'static> ByteTokenizer<
     /// Creates a [`ByteTokenizer`] from an existing HuggingFace [`Tokenizer`],
     /// applying normalizer and pre-tokenizer fixes and extracting byte-level
     /// token representations.
-    pub fn from_tokenizer(hft: impl IntoModelTokenizer<M>) -> Result<Self> {
-        let hft = hft.into_model_tokenizer();
-        let inventory = TokenIdInventory::from_ids(hft.get_vocab(true).into_values());
-        Self::from_tokenizer_with_inventory(hft, inventory)
-    }
-    pub fn from_tokenizer_with_inventory(
-        hft: impl IntoModelTokenizer<M>,
-        inventory: TokenIdInventory,
-    ) -> Result<Self> {
-        let mut hft = hft.into_model_tokenizer();
-        anyhow::ensure!(
-            inventory
-                .ids()
-                .iter()
-                .all(|id| hft.id_to_token(*id).is_some())
-                && hft
-                    .get_vocab(true)
-                    .values()
-                    .all(|id| inventory.contains(*id)),
-            "token byte inventory does not belong to this actual tokenizer program; supply its admitted immutable inventory"
-        );
-        let mut is_byte_level = false;
-        let mut is_byte_fallback = false;
-        let mut space_ch = ' ';
-
-        Self::prepare_raw_program(&mut hft)?;
-
-        fn check_decoder(
-            d: &DecoderWrapper,
-            is_byte_fallback: &mut bool,
-            is_byte_level: &mut bool,
-            space_ch: &mut char,
-        ) -> Result<()> {
-            match d {
-                DecoderWrapper::ByteFallback(_) => *is_byte_fallback = true,
-                DecoderWrapper::ByteLevel(_) => *is_byte_level = true,
-                DecoderWrapper::Replace(r) if r.content == " " => {
-                    // Replace.pattern is private with no accessor, so serialize to extract it
-                    let v = serde_json::to_value(r)?;
-                    if let Some(s) = v["pattern"]["String"].as_str() {
-                        let mut chars = s.chars();
-                        if let (Some(ch), None) = (chars.next(), chars.next()) {
-                            *space_ch = ch;
-                        }
-                    }
-                }
-                DecoderWrapper::Sequence(seq) => {
-                    for d in seq.get_decoders() {
-                        check_decoder(d, is_byte_fallback, is_byte_level, space_ch)?;
-                    }
-                }
-                _ => {}
-            }
-            Ok(())
-        }
-
-        if let Some(d) = hft.get_decoder() {
-            check_decoder(d, &mut is_byte_fallback, &mut is_byte_level, &mut space_ch)?;
-        }
-
+    pub fn from_tokenizer(hft: Tokenizer) -> Result<Self> {
+        let inventory = hft.inventory().clone();
+        let nxrt_model_io::tokenizer::ByteDecoderInfo {
+            byte_level: is_byte_level,
+            byte_fallback: is_byte_fallback,
+            space: space_ch,
+        } = hft.byte_decoder_info();
         if !is_byte_fallback && !is_byte_level {
-            bail!("can't determine decoder type: {:?}", hft.get_decoder());
+            bail!("can't determine decoder type: {:?}; declare ByteFallback or ByteLevel for the grammar tokenizer", hft.get_decoder());
         }
-
+        let hft = hft.into_raw_encoder().map_err(anyhow::Error::from_boxed)?;
         let count = inventory.len();
-        let mut added = hft
-            .get_added_tokens_decoder()
-            .into_iter()
-            .collect::<Vec<_>>();
-        added.sort_by_key(|(id, _)| *id);
-
         let mut res = ByteTokenizer {
             hf_model: "foobar".to_string(),
             roles: DecodedTokenRoles::default(),
@@ -329,7 +190,13 @@ impl<M: Model + Clone + serde::Serialize + Send + Sync + 'static> ByteTokenizer<
 
         let mut specials = HashSet::new();
 
-        for (id, info) in added.iter() {
+        let mut added = res
+            .hf_tokenizer
+            .get_added_tokens_decoder()
+            .iter()
+            .collect::<Vec<_>>();
+        added.sort_unstable_by_key(|(id, _)| **id);
+        for (id, info) in added {
             // we treat all added tokens of the form <...> as special tokens
             if info.special || (info.content.starts_with("<") && info.content.ends_with(">")) {
                 match info.content.as_str() {
@@ -501,19 +368,19 @@ impl<M: Model + Clone + serde::Serialize + Send + Sync + 'static> ByteTokenizer<
 }
 
 /// Combines a [`ByteTokenizer`] with a [`TokTrie`] and implements the [`TokenizerEnv`] trait.
-pub struct ByteTokenizerEnv<M = ModelWrapper> {
+pub struct ByteTokenizerEnv {
     /// The wrapped [`ByteTokenizer`].
-    tokenizer: ByteTokenizer<M>,
+    tokenizer: ByteTokenizer,
     /// The token trie built from the tokenizer's vocabulary.
     tok_trie: TokTrie,
     generated_inventory: TokenIdInventory,
 }
 
-impl<M: Model + Clone + serde::Serialize + Send + Sync + 'static> ByteTokenizerEnv<M> {
+impl ByteTokenizerEnv {
     /// Builds a [`TokTrie`] from the tokenizer's vocabulary and metadata.
     /// `sampled_extent` is the explicit admitted output range, not an entry count.
     /// Real IDs retain identity; there is no implicit prefix or max-ID inference.
-    pub fn new(tokenizer: ByteTokenizer<M>, sampled_extent: usize) -> Result<Self> {
+    pub fn new(tokenizer: ByteTokenizer, sampled_extent: usize) -> Result<Self> {
         let projection = tokenizer.projected_vocabulary(sampled_extent)?;
         let eos_tokens = tokenizer
             .eos_tokens()
@@ -546,9 +413,7 @@ impl<M: Model + Clone + serde::Serialize + Send + Sync + 'static> ByteTokenizerE
     }
 }
 
-impl<M: Model + Clone + serde::Serialize + Send + Sync + 'static> TokenizerEnv
-    for ByteTokenizerEnv<M>
-{
+impl TokenizerEnv for ByteTokenizerEnv {
     fn tok_trie(&self) -> &TokTrie {
         &self.tok_trie
     }
@@ -625,8 +490,6 @@ mod tests {
     }
 
     use super::*;
-    use std::str::FromStr;
-    use tokenizers::Tokenizer;
 
     #[test]
     fn raw_environment_disables_bytelevel_prefix_without_mutating_canonical_encoder() {
@@ -754,7 +617,7 @@ mod tests {
 
     #[test]
     fn tokenize_special_respects_toktrie_specials() {
-        let hf_tokenizer = Tokenizer::from_str(MINIMAL_TOKENIZER_JSON).unwrap();
+        let hf_tokenizer = Tokenizer::from_bytes(MINIMAL_TOKENIZER_JSON.as_bytes()).unwrap();
         let roles = DecodedTokenRoles {
             tok_eos: 0,
             ..DecodedTokenRoles::default()
@@ -766,7 +629,7 @@ mod tests {
         token_bytes.push(special_bytes);
         let tokenizer = ByteTokenizer {
             hf_model: "test".to_string(),
-            hf_tokenizer: hf_tokenizer.into_inner(),
+            hf_tokenizer,
             roles,
             token_bytes,
             inventory: TokenIdInventory::from_ids([0, 1]),
@@ -890,7 +753,7 @@ mod tests {
         }}"#
         );
 
-        let hf_tokenizer = Tokenizer::from_str(&tokenizer_json).unwrap();
+        let hf_tokenizer = Tokenizer::from_bytes(tokenizer_json.as_bytes()).unwrap();
 
         // Before fix: tokenizer would add unwanted ▁ prefix
         let before_encoded = hf_tokenizer.encode("a>", false).unwrap();
@@ -982,7 +845,7 @@ mod tests {
         }}"#
         );
 
-        let hf_tokenizer = Tokenizer::from_str(&tokenizer_json).unwrap();
+        let hf_tokenizer = Tokenizer::from_bytes(tokenizer_json.as_bytes()).unwrap();
         ByteTokenizer::from_tokenizer(hf_tokenizer).expect("decoder type should be detected");
     }
 
@@ -1040,7 +903,7 @@ mod tests {
         }}"#
         );
 
-        let hf_tokenizer = Tokenizer::from_str(&tokenizer_json).unwrap();
+        let hf_tokenizer = Tokenizer::from_bytes(tokenizer_json.as_bytes()).unwrap();
         let bt =
             ByteTokenizer::from_tokenizer(hf_tokenizer).expect("decoder type should be detected");
         assert_eq!(

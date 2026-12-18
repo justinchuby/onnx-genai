@@ -275,6 +275,9 @@ nxrt-ort-testkit = { path = "crates/nxrt-ort-testkit" }
 # External
 # Production tokenizer, grammar adapter and matcher use one private source/type
 # authority. Registry aliases used by tests remain independent canonical oracles.
+hf-tokenizers = { package = "tokenizers", version = "1.0.0", default-features = false, features = [
+    "convert", "serialize", "regex", "normalizers", "bpe", "unigram", "wordpiece", "wordlevel", "unicode-scripts",
+] }
 tokenizers = { package = "nxrt-tokenizers", path = "crates/nxrt-tokenizers", version = "=0.1.0-dev.8", default-features = false, features = ["fancy-regex"] }
 toktrie_hf_tokenizers = { package = "nxrt-toktrie-hf-tokenizers", path = "crates/nxrt-toktrie-hf-tokenizers", version = "=0.1.0-dev.8" }
 regex-automata = { package = "nxrt-regex-automata", path = "crates/nxrt-regex-automata", version = "=0.1.0-dev.8" }
