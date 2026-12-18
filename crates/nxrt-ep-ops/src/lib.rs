@@ -25,6 +25,7 @@ pub mod compressed_sparse_attention;
 pub mod dsa_index_select;
 pub mod index_share;
 pub mod planar_block_quant;
+pub mod resize;
 pub mod sparse_kv_gather;
 #[cfg(test)]
 mod testutil;

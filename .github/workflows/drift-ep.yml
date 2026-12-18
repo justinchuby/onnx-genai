@@ -12,6 +12,7 @@ on:
       - "crates/nxrt-ep-api/**"
       - "crates/nxrt-ep-cpu/**"
       - "crates/nxrt-ep-drift-plugin/**"
+      - "crates/nxrt-ep-ops/**"
       - "crates/nxrt-ep-plugin/**"
       - "crates/nxrt-ir/**"
       - "crates/nxrt-loader/**"
