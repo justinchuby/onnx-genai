@@ -23,12 +23,14 @@ on:
         required: false
         type: boolean
         default: false
-  push:
-    tags:
-      - "v*"
+      publish_nxrt_server_macos:
+        description: Backfill the verified macOS nxrt-server dev7 wheel artifact
+        required: false
+        type: boolean
+        default: false
 
 concurrency:
-  # The original recovery will publish macOS once its runner is available.
+  # The recovery tag dispatches the Linux/Windows upload and the macOS backfill separately.
   group: ${{ github.workflow }}-dev7-server-artifact-upload
   cancel-in-progress: false
 
@@ -37,7 +39,7 @@ permissions:
 
 jobs:
   publish:
-    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_crates)
+    if: inputs.publish_crates
     runs-on: ubuntu-latest
     environment: crates
     env:
@@ -228,7 +230,7 @@ jobs:
 
   publish-pypi-sdist:
     name: Publish nxrt sdist to PyPI
-    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_pypi)
+    if: inputs.publish_pypi
     runs-on: ubuntu-latest
     environment: pypi
     permissions:
@@ -261,7 +263,7 @@ jobs:
 
   build-nxrt-wheels:
     name: Build nxrt (${{ matrix.name }})
-    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_nxrt_wheels)
+    if: inputs.publish_nxrt_wheels
     strategy:
       fail-fast: false
       matrix:
@@ -336,7 +338,7 @@ jobs:
 
   publish-nxrt-wheels:
     name: Publish nxrt CPU wheels to PyPI
-    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_nxrt_wheels)
+    if: inputs.publish_nxrt_wheels
     needs: [build-nxrt-wheels]
     runs-on: ubuntu-latest
     environment: pypi
@@ -359,7 +361,7 @@ jobs:
 
   publish-genai-server-sdist:
     name: Publish nxrt-server sdist to PyPI
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     environment: pypi
     permissions:
@@ -408,7 +410,7 @@ jobs:
   # Native acceptance runs without ORT on every platform.
   build-genai-server-wheels:
     name: Build nxrt-server (${{ matrix.platform.name }})
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push'
     strategy:
       fail-fast: false
       matrix:
@@ -505,7 +507,7 @@ jobs:
 
   publish-genai-server-wheels:
     name: Publish nxrt-server wheels to PyPI
-    if: github.event_name == 'workflow_dispatch' && inputs.publish_nxrt_server
+    if: github.ref == 'refs/tags/v0.1.0-dev.7-wheel-recovery' && (inputs.publish_nxrt_server || inputs.publish_nxrt_server_macos)
     runs-on: ubuntu-latest
     environment: pypi
     permissions:
@@ -515,6 +517,7 @@ jobs:
 
     steps:
       - name: Download the verified dev7 Linux and Windows wheels
+        if: inputs.publish_nxrt_server
         uses: actions/download-artifact@v8
         with:
           github-token: ${{ github.token }}
@@ -524,6 +527,7 @@ jobs:
           merge-multiple: true
 
       - name: Check exact dev7 wheel contents
+        if: inputs.publish_nxrt_server
         working-directory: dist
         shell: bash
         run: |
@@ -536,6 +540,27 @@ jobs:
           2c90bb56c806544708baa7c8b6c8fa1601d98fd4989e2565950b1dbeebfaf3e4  nxrt_server-0.1.0.dev7-cp310-abi3-win_arm64.whl
           25adffb785eaba09409da82a36c47ba4552e17bf7340013066bf99f1b41ccd96  nxrt_server-0.1.0.dev7-cp310-abi3-win_amd64.whl
           EOF
+
+      - name: Download the verified dev7 macOS wheel
+        if: inputs.publish_nxrt_server_macos
+        uses: actions/download-artifact@v8
+        with:
+          github-token: ${{ github.token }}
+          run-id: '50184503910'
+          name: onnx-genai-server-wheels-macos-15-arm64
+          path: macos-wheel
+
+      - name: Check and stage the dev7 macOS wheel
+        if: inputs.publish_nxrt_server_macos
+        shell: bash
+        run: |
+          wheel=macos-wheel/nxrt_server-0.1.0.dev7-cp310-abi3-macosx_11_0_arm64.whl
+          if [[ ! -f "$wheel" || "$(find macos-wheel -mindepth 1 | wc -l)" -ne 1 ]]; then
+            echo "::error::Expected only $wheel. Check the macOS wheel artifact in run 50184503910."
+            exit 1
+          fi
+          mkdir -p dist
+          cp "$wheel" dist/
 
       - name: Publish nxrt-server wheels to PyPI
         uses: pypa/gh-action-pypi-publish@release/v1

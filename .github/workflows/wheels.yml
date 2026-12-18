@@ -10,6 +10,7 @@ on:
   push:
     tags:
       - "v*"
+      - "!v0.1.0-dev.7-wheel-recovery"
 
 concurrency:
   group: ${{ github.workflow }}
