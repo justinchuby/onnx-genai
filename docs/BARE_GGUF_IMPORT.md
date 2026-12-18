@@ -35,6 +35,20 @@ intermediates exceed its 512 MiB feasibility limit. Windowed GGUF admission stil
 refuses this profile: the serving path does not yet bind a request's resolved
 grid to the corresponding graph or use its feature count for admission.
 
+For NemoChonk Nano, point `nxrt generate` at the first decoder shard and keep
+the other shard in the same directory. The importer keeps the original packed
+expert banks and uses Float32 KV and recurrent state. Choose a context budget
+appropriate for the available memory; at or below the checkpoint's indexer
+TopK, the graph omits indexer scoring and state because no causal key is
+excluded. Above TopK, sparse selection is supported by the graph, but the
+append-cache fallback can copy growing KV and indexer state; short-context
+performance does not characterize this path. Do not select the separately
+distributed MTP file as the decoder.
+
+The accompanying Pixtral graph preserves the learned row-break embeddings for
+its fixed square patch grid. This does not provide llama.cpp's unpadded
+rectangular image preprocessing.
+
 ## Resources
 
 ```sh

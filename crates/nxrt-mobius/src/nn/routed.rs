@@ -57,6 +57,10 @@ pub enum ExpertWeightPlacement {
 pub enum ExpertActivation {
     Gated(Activation),
     Plain(Activation),
+    /// `relu(limit * tanh(x / limit))^2`.
+    PlainReluSquaredTanh {
+        limit: f32,
+    },
     /// Clamped SwiGLU (`gpt-oss`): `clip(gate, max=limit) * sigmoid(alpha * clip(gate, max=limit)) * (clip(up, -limit, limit) + up_offset)`.
     ClampedSwiglu {
         alpha: f32,
@@ -320,6 +324,7 @@ pub struct RoutedMlp {
     weight_placement: ExpertWeightPlacement,
     latent_down: Option<Linear>,
     latent_up: Option<Linear>,
+    latent_output_norm: Option<(Parameter, f32)>,
 }
 impl RoutedMlp {
     /// Actual hidden width shared by router input and routed output.
@@ -408,6 +413,13 @@ impl RoutedMlp {
         latent_up: Option<Linear>,
     ) -> Result<Self> {
         let experts = gate_up.experts();
+        if let ExpertActivation::PlainReluSquaredTanh { limit } = activation
+            && (!limit.is_finite() || limit <= 0.0 || !gate_up.is_plain())
+        {
+            return Err(invalid(
+                "tanh-bounded squared ReLU needs a positive finite limit and an ungated expert up projection",
+            ));
+        }
         let latent_in_ok = match &latent_down {
             Some(ld) => {
                 ld.dtype == DataType::Float32
@@ -487,7 +499,26 @@ impl RoutedMlp {
             weight_placement,
             latent_down,
             latent_up,
+            latent_output_norm: None,
         })
+    }
+
+    pub(crate) fn with_latent_output_norm(
+        mut self,
+        scale: Parameter,
+        epsilon: f32,
+    ) -> Result<Self> {
+        scale.validate_geometry()?;
+        if !epsilon.is_finite()
+            || epsilon <= 0.0
+            || scale.binding().logical_shape != [self.down.output_width()]
+        {
+            return Err(invalid(
+                "routed latent output RMS scale must match expert-down width and epsilon must be positive",
+            ));
+        }
+        self.latent_output_norm = Some((scale, epsilon));
+        Ok(self)
     }
 
     fn apply_group_mask(&self, op: &mut OpBuilder<'_>, scores: Value) -> Result<Value> {
@@ -777,6 +808,9 @@ impl RoutedMlp {
                 op.mul(&gate, &pair.up)?
             }
             ExpertActivation::Plain(act) => act.forward(op, pair.up)?,
+            ExpertActivation::PlainReluSquaredTanh { limit } => {
+                super::tanh_bounded_relu_squared(op, pair.up, limit)?
+            }
             ExpertActivation::ClampedSwiglu {
                 alpha,
                 limit,
@@ -850,6 +884,11 @@ impl RoutedMlp {
             &[(&combined).into(), Input::Ints(&[1])],
             &[("keepdims", Attribute::Int(0))],
         )?;
+        let output = if let Some((scale, epsilon)) = &self.latent_output_norm {
+            super::RmsNorm::new(scale.clone(), *epsilon, DataType::Float32)?.forward(op, output)?
+        } else {
+            output
+        };
         let output = if let Some(latent_up) = &self.latent_up {
             latent_up.forward(op, output)?
         } else {

@@ -46,13 +46,16 @@ impl Parameter {
     pub fn binding(&self) -> &TensorBinding {
         &self.0
     }
-    /// Unpacked storage has no decoding transform: its logical dimensions must
-    /// be the actual source dimensions. Packed formats intentionally differ.
+    /// Unpacked storage has no decoding transform. Only redundant leading
+    /// singleton axes may differ from the semantic dimensions.
     pub(crate) fn validate_geometry(&self) -> Result<()> {
         let binding = self.binding();
-        if binding.packed_format.is_none() && binding.storage_shape != binding.logical_shape {
+        if binding.packed_format.is_none()
+            && binding.storage_shape != binding.logical_shape
+            && !binding.has_redundant_storage_axes()
+        {
             return Err(invalid(format!(
-                "unpacked parameter {:?} declares storage shape {:?} but logical shape {:?}; use the actual source dimensions or declare its real packed decoding format",
+                "unpacked parameter {:?} declares storage shape {:?} but logical shape {:?}; use the actual source dimensions or only remove leading singleton axes",
                 binding.name, binding.storage_shape, binding.logical_shape
             )));
         }

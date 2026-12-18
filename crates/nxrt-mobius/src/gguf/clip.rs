@@ -246,6 +246,7 @@ fn default_norm_kind(proj_type: &str, hidden: usize, count: usize) -> NormKind {
 fn resolve_rotary(i: &GgufIndex<'_>, proj_type: &str, head_dim: usize) -> Result<VisionRotary> {
     let theta = opt_number(i, "clip.vision.rope.freq_base")?
         .or(opt_number(i, "clip.vision.rope_theta")?)
+        .or(opt_number(i, "clip.rope.freq_base")?)
         .unwrap_or(10_000.0);
     if !head_dim.is_multiple_of(4) {
         return Ok(VisionRotary::None);
@@ -260,16 +261,19 @@ fn resolve_rotary(i: &GgufIndex<'_>, proj_type: &str, head_dim: usize) -> Result
             theta,
             neox: false,
             swap_hw: false,
+            interleave_freq: true,
         }),
         "llama4" => Ok(VisionRotary::Rope2D {
             theta,
             neox: false,
             swap_hw: true,
+            interleave_freq: false,
         }),
         "gemma4v" | "gemma4uv" => Ok(VisionRotary::Rope2D {
             theta,
             neox: true,
             swap_hw: true,
+            interleave_freq: false,
         }),
         _ => Ok(VisionRotary::None),
     }
@@ -845,6 +849,9 @@ pub fn resolve(i: &GgufIndex<'_>, options: BuildOptions) -> Result<ResolvedVisio
         allowed_extra_prefixes.push("mm.a.".to_string());
     }
 
+    let row_break = tensors
+        .contains_key("v.token_embd.img_break")
+        .then(|| "v.token_embd.img_break".to_string());
     let definition = ClipDefinition {
         image_size: image.image_size,
         patch_size: image.patch_size,
@@ -870,6 +877,7 @@ pub fn resolve(i: &GgufIndex<'_>, options: BuildOptions) -> Result<ResolvedVisio
         declared_projection,
         tensors,
         allowed_extra_prefixes,
+        row_break,
     };
 
     Ok(ResolvedVision {

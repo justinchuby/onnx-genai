@@ -59,11 +59,37 @@ pub fn read_parameter(
                 ("output_dtype", Attribute::Int(i64::from(dtype.to_onnx()))),
             ],
         )
-    } else if binding.storage_dtype != dtype {
-        op.cast(&raw, dtype)
     } else {
-        Ok(raw)
+        let logical = unpacked_parameter_view(op, binding, raw)?;
+        if binding.storage_dtype == dtype {
+            Ok(logical)
+        } else {
+            op.cast(&logical, dtype)
+        }
     }
+}
+
+fn unpacked_parameter_view(
+    op: &mut OpBuilder<'_>,
+    binding: &crate::component::TensorBinding,
+    raw: Value,
+) -> Result<Value> {
+    if !binding.has_redundant_storage_axes() {
+        return Ok(raw);
+    }
+    let dimensions = binding
+        .logical_shape
+        .iter()
+        .map(|&n| {
+            i64::try_from(n).map_err(|_| {
+                invalid(format!(
+                    "parameter {:?} logical dimension {n} exceeds INT64",
+                    binding.name
+                ))
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    op.reshape_to(&raw, &dimensions)
 }
 
 pub(crate) fn read_parameter_rows(
@@ -80,7 +106,8 @@ pub(crate) fn read_parameter_rows(
     let table = if binding.packed_format.is_some() {
         read_parameter(op, parameter, dtype)?
     } else {
-        op.parameter(parameter)?
+        let raw = op.parameter(parameter)?;
+        unpacked_parameter_view(op, binding, raw)?
     };
     let rows = op.onnx(
         "Gather",
@@ -233,6 +260,17 @@ impl Module for Activation {
             ),
         }
     }
+}
+
+pub(crate) fn tanh_bounded_relu_squared(
+    op: &mut OpBuilder<'_>,
+    x: Value,
+    limit: f32,
+) -> Result<Value> {
+    let scaled = op.onnx("Mul", &[(&x).into(), Input::F32(1.0 / limit)], &[])?;
+    let tanh = op.unary("Tanh", &scaled)?;
+    let limited = op.onnx("Mul", &[(&tanh).into(), Input::F32(limit)], &[])?;
+    Activation::ReluSquared.forward(op, limited)
 }
 
 #[derive(Clone)]

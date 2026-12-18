@@ -183,6 +183,10 @@ fn run_vision_case(
     assert_eq!(out1[0].shape, vec![expected_rows, proj_dim], "{name} shape");
     let v1 = out1[0].to_vec_f32();
     let v2 = out2[0].to_vec_f32();
+    if name == "pixtral" {
+        assert_eq!(&v1[2 * proj_dim..3 * proj_dim], &vec![1.0; proj_dim]);
+        assert_eq!(&v2[2 * proj_dim..3 * proj_dim], &vec![1.0; proj_dim]);
+    }
     assert!(v1.iter().all(|v| v.is_finite()), "{name} non-finite");
     let diff = v1
         .iter()
@@ -690,7 +694,8 @@ fn vision_mmproj_families_execute_on_native_cpu() {
         b.add_zeros("mm.1.bias", &[proj]);
         b.add_f32("mm.2.weight", &[proj, proj], 41, 0.05);
         b.add_zeros("mm.2.bias", &[proj]);
-        run_vision_case("pixtral", &b, img, 4, proj);
+        b.add_ones("v.token_embd.img_break", &[proj]);
+        run_vision_case("pixtral", &b, img, 5, proj);
     }
 
     // 5. InternVL (CLS prefix + LayerScale ls1/ls2 + 2x2 pixel-shuffle + mm.0 LN + mm.1/mm.3 MLP)

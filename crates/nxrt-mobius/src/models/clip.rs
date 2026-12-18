@@ -98,6 +98,8 @@ pub enum VisionRotary {
         neox: bool,
         /// When true, first half rotates width (x) and second half rotates height (y).
         swap_hw: bool,
+        /// Pixtral uses even frequencies in the first half and odd in the second.
+        interleave_freq: bool,
     },
 }
 
@@ -214,6 +216,7 @@ pub struct ClipDefinition {
     /// skipped by strict vision tensor validation. Vision tensors (`v.*` / `mm.*`)
     /// are NEVER silently ignored unless explicitly listed.
     pub allowed_extra_prefixes: Vec<String>,
+    pub row_break: Option<String>,
 }
 
 /// Private validated geometry cannot be forged through public field mutation.
@@ -793,6 +796,33 @@ pub fn resolve(d: ClipDefinition, max_layers: usize, max_tensors: usize) -> Resu
         }
     };
 
+    let output_tokens = if let Some(key) = &d.row_break {
+        let row_dim = match &d.projector {
+            VisionProjector::PatchMergerMlp { spatial_merge, .. } => grid / (*spatial_merge).max(1),
+            _ => {
+                return Err(bad(
+                    key,
+                    "row separators require a spatial patch-merger projector",
+                ));
+            }
+        };
+        require(
+            key,
+            row_dim > 0 && output_tokens == row_dim * row_dim,
+            "row separator requires a square projected patch grid",
+        )?;
+        require(
+            key,
+            shape(&d, key)? == [projected],
+            "row separator embedding must match projected width",
+        )?;
+        used.insert(key.clone());
+        output_tokens
+            .checked_add(row_dim - 1)
+            .ok_or_else(|| bad(key, "row separator extent overflow"))?
+    } else {
+        output_tokens
+    };
     require(
         "declared_projection",
         d.declared_projection.is_none_or(|n| n == projected),
@@ -898,38 +928,127 @@ impl PatchGrid {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_2d_rope_tables(
+    op: &mut OpBuilder<'_>,
     grid: PatchGrid,
     head_dim: usize,
     theta: f32,
     swap_hw: bool,
     cls_prefix: bool,
     cls_suffix: bool,
-) -> (Vec<f32>, Vec<f32>) {
+    interleave_freq: bool,
+) -> Result<(Value, Value)> {
     let n_patches = grid.count();
-    let total = n_patches + usize::from(cls_prefix) + usize::from(cls_suffix);
     let quarter = head_dim / 4;
     let half = head_dim / 2;
-    let mut cos = vec![1.0f32; total * half];
-    let mut sin = vec![0.0f32; total * half];
-    let inv_freq: Vec<f32> = (0..quarter)
+    let constant_bytes = half
+        .checked_mul(size_of::<f32>())
+        .and_then(|bytes| bytes.checked_mul(if cls_prefix || cls_suffix { 3 } else { 1 }))
+        .ok_or_else(|| bad("rotary", "2D RoPE frequency table size overflow"))?;
+    op.check_inline_budget(constant_bytes)?;
+    let inv: Vec<f32> = (0..quarter)
         .map(|i| 1.0f32 / theta.powf((2 * i) as f32 / (half as f32)))
         .collect();
-    for p in 0..n_patches {
-        let row = (p / grid.width) as f32;
-        let col = (p % grid.width) as f32;
-        let (a, b) = if swap_hw { (col, row) } else { (row, col) };
-        let dst = (p + usize::from(cls_prefix)) * half;
-        for (i, &freq) in inv_freq.iter().enumerate() {
-            let ang_a = a * freq;
-            cos[dst + i] = ang_a.cos();
-            sin[dst + i] = ang_a.sin();
-            let ang_b = b * freq;
-            cos[dst + quarter + i] = ang_b.cos();
-            sin[dst + quarter + i] = ang_b.sin();
+    let mut inv2 = if interleave_freq {
+        inv.iter()
+            .map(|v| v * theta.powf(-2.0 / head_dim as f32))
+            .collect::<Vec<_>>()
+    } else {
+        inv.clone()
+    };
+    let mut inv_both = inv.clone();
+    inv_both.append(&mut inv2);
+    let freq = op.constant(&TensorData::from_raw(
+        DataType::Float32,
+        vec![1, half],
+        inv_both.iter().flat_map(|v| v.to_le_bytes()).collect(),
+    ))?;
+    let idx = op.onnx(
+        "Range",
+        &[Input::I64(0), Input::I64(n_patches as i64), Input::I64(1)],
+        &[],
+    )?;
+    let row = op.onnx(
+        "Div",
+        &[Input::Value(&idx), Input::I64(grid.width as i64)],
+        &[],
+    )?;
+    let col = op.onnx(
+        "Mod",
+        &[Input::Value(&idx), Input::I64(grid.width as i64)],
+        &[],
+    )?;
+    let (a, b) = if swap_hw { (col, row) } else { (row, col) };
+    let a = op.cast(&a, DataType::Float32)?;
+    let b = op.cast(&b, DataType::Float32)?;
+    let a = op.onnx("Unsqueeze", &[Input::Value(&a), Input::Ints(&[1])], &[])?;
+    let b = op.onnx("Unsqueeze", &[Input::Value(&b), Input::Ints(&[1])], &[])?;
+    let a = op.onnx(
+        "Tile",
+        &[Input::Value(&a), Input::Ints(&[1, quarter as i64])],
+        &[],
+    )?;
+    let b = op.onnx(
+        "Tile",
+        &[Input::Value(&b), Input::Ints(&[1, quarter as i64])],
+        &[],
+    )?;
+    let a = op.onnx(
+        "Concat",
+        &[Input::Value(&a), Input::Value(&b)],
+        &[("axis", Attribute::Int(1))],
+    )?;
+    let angles = op.mul(&a, &freq)?;
+    let mut cos = op.unary("Cos", &angles)?;
+    let mut sin = op.unary("Sin", &angles)?;
+    if cls_prefix || cls_suffix {
+        let z = op.constant(&TensorData::from_raw(
+            DataType::Float32,
+            vec![1, half],
+            vec![0; half * 4],
+        ))?;
+        let o = op.constant(&TensorData::from_raw(
+            DataType::Float32,
+            vec![1, half],
+            1.0f32.to_le_bytes().repeat(half),
+        ))?;
+        if cls_prefix {
+            cos = op.onnx(
+                "Concat",
+                &[Input::Value(&o), Input::Value(&cos)],
+                &[("axis", Attribute::Int(0))],
+            )?;
+            sin = op.onnx(
+                "Concat",
+                &[Input::Value(&z), Input::Value(&sin)],
+                &[("axis", Attribute::Int(0))],
+            )?;
+        }
+        if cls_suffix {
+            cos = op.onnx(
+                "Concat",
+                &[Input::Value(&cos), Input::Value(&o)],
+                &[("axis", Attribute::Int(0))],
+            )?;
+            sin = op.onnx(
+                "Concat",
+                &[Input::Value(&sin), Input::Value(&z)],
+                &[("axis", Attribute::Int(0))],
+            )?;
         }
     }
-    (cos, sin)
+    let cos = op.onnx(
+        "Unsqueeze",
+        &[Input::Value(&cos), Input::Ints(&[0, 1])],
+        &[],
+    )?;
+    let sin = op.onnx(
+        "Unsqueeze",
+        &[Input::Value(&sin), Input::Ints(&[0, 1])],
+        &[],
+    )?;
+    Ok((cos, sin))
 }
 
 #[derive(Clone, Copy)]
@@ -1614,65 +1733,36 @@ impl Module for ClipEncoder {
             VisionRotary::GgmlVision { theta } => {
                 let cls_prefix = matches!(self.class_token, ClsModule::Prefix(_));
                 let cls_suffix = matches!(self.class_token, ClsModule::Suffix(_));
-                let total = n_patches + usize::from(cls_prefix) + usize::from(cls_suffix);
-                let half = self.head_dim / 2;
-                let needed = total
-                    .checked_mul(half)
-                    .and_then(|n| n.checked_mul(8))
-                    .ok_or_else(|| bad("rotary", "2D RoPE constant size overflow"))?;
-                op.check_inline_budget(needed)?;
-                let (cos_v, sin_v) = build_2d_rope_tables(
+                let (cos, sin) = build_2d_rope_tables(
+                    op,
                     self.grid,
                     self.head_dim,
                     theta,
                     false,
                     cls_prefix,
                     cls_suffix,
-                );
-                let cos = op.constant(&TensorData::from_raw(
-                    DataType::Float32,
-                    vec![1, 1, total, half],
-                    cos_v.iter().flat_map(|v| v.to_le_bytes()).collect(),
-                ))?;
-                let sin = op.constant(&TensorData::from_raw(
-                    DataType::Float32,
-                    vec![1, 1, total, half],
-                    sin_v.iter().flat_map(|v| v.to_le_bytes()).collect(),
-                ))?;
+                    false,
+                )?;
                 Some((cos, sin, RopeMode::GgmlVision))
             }
             VisionRotary::Rope2D {
                 theta,
                 neox,
                 swap_hw,
+                interleave_freq,
             } => {
                 let cls_prefix = matches!(self.class_token, ClsModule::Prefix(_));
                 let cls_suffix = matches!(self.class_token, ClsModule::Suffix(_));
-                let total = n_patches + usize::from(cls_prefix) + usize::from(cls_suffix);
-                let half = self.head_dim / 2;
-                let needed = total
-                    .checked_mul(half)
-                    .and_then(|n| n.checked_mul(8))
-                    .ok_or_else(|| bad("rotary", "2D RoPE constant size overflow"))?;
-                op.check_inline_budget(needed)?;
-                let (cos_v, sin_v) = build_2d_rope_tables(
+                let (cos, sin) = build_2d_rope_tables(
+                    op,
                     self.grid,
                     self.head_dim,
                     theta,
                     swap_hw,
                     cls_prefix,
                     cls_suffix,
-                );
-                let cos = op.constant(&TensorData::from_raw(
-                    DataType::Float32,
-                    vec![1, 1, total, half],
-                    cos_v.iter().flat_map(|v| v.to_le_bytes()).collect(),
-                ))?;
-                let sin = op.constant(&TensorData::from_raw(
-                    DataType::Float32,
-                    vec![1, 1, total, half],
-                    sin_v.iter().flat_map(|v| v.to_le_bytes()).collect(),
-                ))?;
+                    interleave_freq,
+                )?;
                 Some((
                     cos,
                     sin,
@@ -2188,6 +2278,7 @@ pub struct ClipModel {
     patch_rows: usize,
     projected: usize,
     source_bindings: Vec<TensorBinding>,
+    row_break: Option<(Parameter, usize)>,
 }
 
 pub struct VisionFeatures {
@@ -2496,6 +2587,19 @@ impl ClipModel {
             patch_rows: c.output_tokens,
             projected: c.projected,
             source_bindings: d.tensors.values().cloned().collect(),
+            row_break: d
+                .row_break
+                .as_ref()
+                .map(|k| {
+                    let merge = match &d.projector {
+                        VisionProjector::PatchMergerMlp { spatial_merge, .. } => {
+                            (*spatial_merge).max(1)
+                        }
+                        _ => 1,
+                    };
+                    Ok::<_, MobiusError>((parameter(d, k)?, grid / merge))
+                })
+                .transpose()?,
         })
     }
 
@@ -2604,9 +2708,44 @@ impl Module for ClipModel {
     fn forward(&self, op: &mut OpBuilder<'_>, input: Value) -> Result<VisionFeatures> {
         op.type_info(&input)?;
         let features = self.encoder.forward(op, input)?;
-        let projected =
+        let mut projected =
             self.projector
                 .forward(op, features.patch_features.clone(), self.encoder.grid)?;
+        if let Some((separator, rows)) = &self.row_break {
+            let g = *rows as i64;
+            let d = self.projected as i64;
+            let grid = op.reshape_to(&projected, &[0, g, g, d])?;
+            let shape = op.shape(&grid)?;
+            let batch = op.onnx(
+                "Slice",
+                &[Input::Value(&shape), Input::Ints(&[0]), Input::Ints(&[1])],
+                &[],
+            )?;
+            let target = op.onnx(
+                "Concat",
+                &[Input::Value(&batch), Input::Ints(&[g, 1, d])],
+                &[("axis", Attribute::Int(0))],
+            )?;
+            let sep = nn::read_parameter(op, separator, DataType::Float32)?;
+            let sep = op.reshape_to(&sep, &[1, 1, 1, d])?;
+            let sep = op.onnx("Expand", &[Input::Value(&sep), Input::Value(&target)], &[])?;
+            let with_sep = op.onnx(
+                "Concat",
+                &[Input::Value(&grid), Input::Value(&sep)],
+                &[("axis", Attribute::Int(2))],
+            )?;
+            let flat = op.reshape_to(&with_sep, &[0, -1, d])?;
+            projected = op.onnx(
+                "Slice",
+                &[
+                    Input::Value(&flat),
+                    Input::Ints(&[0]),
+                    Input::Ints(&[g * (g + 1) - 1]),
+                    Input::Ints(&[1]),
+                ],
+                &[],
+            )?;
+        }
         Ok(VisionFeatures {
             encoder_input: features.encoder_input,
             encoder_features: features.encoder_features,
