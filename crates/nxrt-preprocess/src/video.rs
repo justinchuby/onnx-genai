@@ -12,7 +12,7 @@
 
 use std::io::Cursor;
 
-use anyhow::Context;
+use anyhow::{Context, ensure};
 use image::{DynamicImage, ImageFormat, Rgb, RgbImage};
 use nxrt_metadata::PixelValueRange;
 
@@ -170,17 +170,93 @@ pub fn encode_rgb_image(
     rgb: &[u8],
     format: ImageFormat,
 ) -> anyhow::Result<Vec<u8>> {
-    let mut img = RgbImage::new(width, height);
-    for y in 0..height {
-        for x in 0..width {
-            let base = ((y * width + x) * 3) as usize;
-            img.put_pixel(x, y, Rgb([rgb[base], rgb[base + 1], rgb[base + 2]]));
-        }
+    let expected = rgb_frame_bytes(width, height)?;
+    ensure!(
+        rgb.len() == expected,
+        "RGB frame {width}x{height} has {} bytes, expected {expected}; supply one complete RGB8 frame",
+        rgb.len()
+    );
+    let img = RgbImage::from_raw(width, height, rgb.to_vec())
+        .context("validated RGB8 storage cannot represent the requested frame dimensions")?;
+    write_rgb_image(img, format).with_context(|| format!("failed to encode {format:?} image"))
+}
+
+/// Encode a single RGB tensor as PNG, checking its declared pixel range before
+/// quantization. A small relative tolerance admits numerical overshoot.
+pub fn encode_rgb_tensor_png(
+    values: &[f32],
+    shape: &[i64],
+    value_range: PixelValueRange,
+) -> anyhow::Result<Vec<u8>> {
+    const RANGE_RELATIVE_EPSILON: f32 = 1.0e-5;
+    let (minimum, maximum) = values
+        .iter()
+        .fold((f32::INFINITY, f32::NEG_INFINITY), |(min, max), value| {
+            (min.min(*value), max.max(*value))
+        });
+    let (range_minimum, range_maximum): (f32, f32) = match value_range {
+        PixelValueRange::ZeroToOne => (0.0, 1.0),
+        PixelValueRange::NegativeOneToOne => (-1.0, 1.0),
+        PixelValueRange::ZeroTo255 => (0.0, 255.0),
+    };
+    let tolerance = RANGE_RELATIVE_EPSILON * (range_maximum - range_minimum).abs().max(1.0);
+    ensure!(
+        minimum.is_finite()
+            && maximum.is_finite()
+            && minimum >= range_minimum - tolerance
+            && maximum <= range_maximum + tolerance,
+        "image output violates declared {value_range:?} pixel range: [{minimum}, {maximum}]"
+    );
+    let (height, width, channel_first) = match shape {
+        [1, 3, height, width] | [1, 3, 1, height, width] => (*height, *width, true),
+        [1, height, width, 3] | [1, 1, height, width, 3] => (*height, *width, false),
+        _ => anyhow::bail!(
+            "image output must contain one RGB image in NCHW, NTHWC, or NCTHW layout, got {shape:?}"
+        ),
+    };
+    let width = u32::try_from(width).context("generated image width is outside u32")?;
+    let height = u32::try_from(height).context("generated image height is outside u32")?;
+    let expected = rgb_frame_bytes(width, height)?;
+    ensure!(
+        values.len() == expected,
+        "image output has {} values, expected {expected}; check the declared RGB layout",
+        values.len()
+    );
+    let plane = expected / 3;
+    let mut rgb = RgbImage::new(width, height);
+    for (offset, pixel) in rgb.pixels_mut().enumerate() {
+        let samples = if channel_first {
+            [
+                values[offset],
+                values[plane + offset],
+                values[2 * plane + offset],
+            ]
+        } else {
+            let offset = offset * 3;
+            [values[offset], values[offset + 1], values[offset + 2]]
+        };
+        *pixel = Rgb(samples.map(|value| {
+            let normalized = match value_range {
+                PixelValueRange::ZeroToOne => value,
+                PixelValueRange::NegativeOneToOne => (value + 1.0) * 0.5,
+                PixelValueRange::ZeroTo255 => value / 255.0,
+            };
+            (normalized.clamp(0.0, 1.0) * 255.0).round() as u8
+        }));
     }
+    write_rgb_image(rgb, ImageFormat::Png).context("failed to encode PNG")
+}
+
+fn rgb_frame_bytes(width: u32, height: u32) -> anyhow::Result<usize> {
+    (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|pixels| pixels.checked_mul(3))
+        .with_context(|| format!("RGB frame {width}x{height} exceeds the addressable byte count; reduce the frame dimensions"))
+}
+
+fn write_rgb_image(image: RgbImage, format: ImageFormat) -> image::ImageResult<Vec<u8>> {
     let mut out = Cursor::new(Vec::new());
-    DynamicImage::ImageRgb8(img)
-        .write_to(&mut out, format)
-        .with_context(|| format!("failed to encode {format:?} image"))?;
+    DynamicImage::ImageRgb8(image).write_to(&mut out, format)?;
     Ok(out.into_inner())
 }
 
@@ -931,6 +1007,19 @@ fn build_audio_trak(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rgb_image_encoder_rejects_incomplete_and_unaddressable_frames() {
+        let missing = encode_rgb_image(2, 2, &[0; 11], ImageFormat::Png).unwrap_err();
+        assert!(missing.to_string().contains("expected 12"));
+        let overflow = encode_rgb_tensor_png(
+            &[0.0],
+            &[1, 3, i64::from(u32::MAX), i64::from(u32::MAX)],
+            PixelValueRange::ZeroToOne,
+        )
+        .unwrap_err();
+        assert!(overflow.to_string().contains("addressable byte count"));
+    }
 
     #[test]
     fn audio_track_interleaves_clips_and_silences_nonfinite_samples() {

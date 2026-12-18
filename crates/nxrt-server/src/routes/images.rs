@@ -1,13 +1,12 @@
 use std::collections::BTreeMap;
-use std::io::Cursor;
 
 use axum::{Json, extract::State};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use image::{DynamicImage, ImageFormat, Rgb, RgbImage};
+use image::ImageFormat;
 use nxrt_engine::{GenerateOptions, GeneratePrompt, GenerateRequest};
 use nxrt_metadata::{PixelValueRange, TensorDimension};
 use nxrt_model_io::DataType;
-use nxrt_preprocess::video::{encode_rgb_image, extract_rgb_frames};
+use nxrt_preprocess::video::{encode_rgb_image, encode_rgb_tensor_png, extract_rgb_frames};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value as JsonValue, json};
 
@@ -18,7 +17,6 @@ use crate::image_generation::{
 };
 
 const MAX_IMAGES_PER_REQUEST: usize = 8;
-const IMAGE_RANGE_RELATIVE_EPSILON: f32 = 1.0e-5;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -821,89 +819,8 @@ fn parse_application_dtype(dtype: &str) -> Result<DataType, ApiError> {
 }
 
 fn encode_png(image: ProducedImage, value_range: PixelValueRange) -> Result<Vec<u8>, ApiError> {
-    let (minimum, maximum) = image
-        .values
-        .iter()
-        .fold((f32::INFINITY, f32::NEG_INFINITY), |(min, max), value| {
-            (min.min(*value), max.max(*value))
-        });
-    let (range_minimum, range_maximum): (f32, f32) = match value_range {
-        PixelValueRange::ZeroToOne => (0.0, 1.0),
-        PixelValueRange::NegativeOneToOne => (-1.0, 1.0),
-        PixelValueRange::ZeroTo255 => (0.0, 255.0),
-    };
-    // GPU kernels can overshoot a mathematically bounded activation by a few
-    // ulps. Validate against the declared range with a small scale-relative
-    // tolerance, then clamp only that numerical noise during quantization.
-    let tolerance = IMAGE_RANGE_RELATIVE_EPSILON * (range_maximum - range_minimum).abs().max(1.0);
-    if !minimum.is_finite()
-        || !maximum.is_finite()
-        || minimum < range_minimum - tolerance
-        || maximum > range_maximum + tolerance
-    {
-        return Err(ApiError::internal(format!(
-            "image output violates declared {value_range:?} pixel range: [{minimum}, {maximum}]"
-        )));
-    }
-    let (height, width, channel_first) = match image.shape.as_slice() {
-        [1, 3, height, width] => (*height, *width, true),
-        [1, 3, 1, height, width] => (*height, *width, true),
-        [1, height, width, 3] => (*height, *width, false),
-        [1, 1, height, width, 3] => (*height, *width, false),
-        shape => {
-            return Err(ApiError::internal(format!(
-                "image output must contain one RGB image in NCHW, NTHWC, or NCTHW layout, got {shape:?}"
-            )));
-        }
-    };
-    let width = u32::try_from(width)
-        .map_err(|_| ApiError::internal("generated image width is outside u32"))?;
-    let height = u32::try_from(height)
-        .map_err(|_| ApiError::internal("generated image height is outside u32"))?;
-    let expected = width as usize * height as usize * 3;
-    if image.values.len() != expected {
-        return Err(ApiError::internal(format!(
-            "image output has {} values, expected {expected}",
-            image.values.len()
-        )));
-    }
-    let mut rgb = RgbImage::new(width, height);
-    for y in 0..height as usize {
-        for x in 0..width as usize {
-            let pixel = if channel_first {
-                let plane = width as usize * height as usize;
-                [
-                    image.values[y * width as usize + x],
-                    image.values[plane + y * width as usize + x],
-                    image.values[2 * plane + y * width as usize + x],
-                ]
-            } else {
-                let offset = (y * width as usize + x) * 3;
-                [
-                    image.values[offset],
-                    image.values[offset + 1],
-                    image.values[offset + 2],
-                ]
-            };
-            rgb.put_pixel(
-                x as u32,
-                y as u32,
-                Rgb(pixel.map(|value| {
-                    let normalized = match value_range {
-                        PixelValueRange::ZeroToOne => value,
-                        PixelValueRange::NegativeOneToOne => (value + 1.0) * 0.5,
-                        PixelValueRange::ZeroTo255 => value / 255.0,
-                    };
-                    (normalized.clamp(0.0, 1.0) * 255.0).round() as u8
-                })),
-            );
-        }
-    }
-    let mut bytes = Cursor::new(Vec::new());
-    DynamicImage::ImageRgb8(rgb)
-        .write_to(&mut bytes, ImageFormat::Png)
-        .map_err(|error| ApiError::internal(format!("failed to encode PNG: {error}")))?;
-    Ok(bytes.into_inner())
+    encode_rgb_tensor_png(&image.values, &image.shape, value_range)
+        .map_err(|error| ApiError::internal(format!("{error:#}")))
 }
 
 fn validate_count(count: usize) -> Result<(), ApiError> {
