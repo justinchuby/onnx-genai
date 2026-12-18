@@ -30,6 +30,9 @@ pub use canonical_xml::{CanonicalXmlPrefix, canonical_xml_argument_schema, canon
 mod fragments;
 pub use fragments::ToolCallFragment;
 
+mod grammar_source;
+pub use grammar_source::{function_key_tool_grammar_source, tagged_tool_grammar_source};
+
 /// Maximum complete protocol envelope size accepted from a model.
 pub const MAX_TOOL_PAYLOAD_BYTES: usize = 64 * 1024;
 /// Maximum calls in one completed protocol envelope sequence.
