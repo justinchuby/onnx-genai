@@ -1179,6 +1179,47 @@ MAIN_FUNCTION($0) {{
     Ok((res_a, res_b, status))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct TensorScatterBounds {
+    pub(crate) capacity: usize,
+    pub(crate) sequence: usize,
+    pub(crate) circular: bool,
+}
+
+impl TensorScatterBounds {
+    fn start(self, row: usize, index: i64) -> Result<usize> {
+        let Self {
+            capacity,
+            sequence,
+            circular,
+        } = self;
+        let start = u64::try_from(index).map_err(|_| {
+            EpError::KernelFailed(format!(
+                "ML Drift TensorScatter: write_indices[{row}]={index} must be nonnegative"
+            ))
+        })?;
+        if circular {
+            Ok((start % capacity as u64) as usize)
+        } else if start <= (capacity - sequence) as u64 {
+            Ok(start as usize)
+        } else {
+            Err(EpError::KernelFailed(format!(
+                "ML Drift TensorScatter: write_indices[{row}]={index} with update length {sequence} exceeds linear cache capacity {capacity}; use a smaller index or circular mode"
+            )))
+        }
+    }
+
+    pub(crate) fn validate(self, input: &TensorView<'_>) -> Result<()> {
+        for (row, index) in nxrt_ep_api::tensor::host::to_dense_i64(input)?
+            .into_iter()
+            .enumerate()
+        {
+            self.start(row, index)?;
+        }
+        Ok(())
+    }
+}
+
 struct TensorScatterGeometry {
     batch: i32,
     prefix: i32,
@@ -2318,23 +2359,17 @@ impl Kernel for ScatterKernel {
                 inner,
                 circular,
             } if update_count != 0 => {
+                let bounds = TensorScatterBounds {
+                    capacity: *capacity,
+                    sequence: *sequence,
+                    circular: *circular,
+                };
                 for row in 0..*batch {
                     let start = indices.map_or(0, |view| {
                         // SAFETY: the validated INT64 vector has one entry per batch row.
                         unsafe { view.data_ptr::<i64>().add(row).read_unaligned() }
                     });
-                    let start = u64::try_from(start).map_err(|_| {
-                        failure(&format!("write_indices[{row}]={start} must be nonnegative"))
-                    })?;
-                    let start = if *circular {
-                        (start % *capacity as u64) as usize
-                    } else if start > (*capacity - *sequence) as u64 {
-                        return Err(failure(&format!(
-                            "write_indices[{row}]={start} with update length {sequence} exceeds linear cache capacity {capacity}; use a smaller index or circular mode"
-                        )));
-                    } else {
-                        start as usize
-                    };
+                    let start = bounds.start(row, start)?;
                     for group in row * prefix..(row + 1) * prefix {
                         for step in 0..*sequence {
                             let position = (start + step) % capacity;

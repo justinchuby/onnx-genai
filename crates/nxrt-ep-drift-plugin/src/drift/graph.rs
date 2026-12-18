@@ -2,7 +2,7 @@
 
 use std::{
     cell::OnceCell,
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     sync::{LazyLock, Mutex},
 };
 
@@ -18,6 +18,8 @@ use nxrt_optimizer::{
     packed_matmul::PackedMatMulFusion,
     quantized_grouped::{PackedGroupedSwiGluFusion, QuantizedGroupedFusion},
 };
+
+use crate::scatter::TensorScatterBounds;
 
 use super::{
     Api, Buffer, Device, Dispatch, Result,
@@ -125,14 +127,14 @@ static SPARSE_INDEXED_ATTENTION_PATTERN: LazyLock<Pattern> = LazyLock::new(|| {
 
 #[cfg(test)]
 pub(crate) fn compile(device: &Device, graph: &Graph) -> Result<Executable> {
-    let (executable, checked, _, _) = compile_graph(
+    let (executable, index_status, _, _) = compile_graph(
         device,
         graph,
         crate::packed_codecs::PACKED_ROW_CHUNK_LIMIT,
         &[],
         None,
     )?;
-    if checked {
+    if index_status.checked {
         return Err(invalid(
             "use the checked graph kernel for bounds-checked indexing",
         ));
@@ -531,6 +533,11 @@ fn graph_timer() -> Option<std::time::Instant> {
 }
 
 type InputBinding = (usize, std::ops::Range<usize>);
+
+struct GraphIndexStatus {
+    checked: bool,
+    tensor_scatter_inputs: Vec<(usize, TensorScatterBounds)>,
+}
 
 /// Only immutable, valid indices can narrow the binding. Runtime indices keep
 /// the full-bank path, including its device-side validation behavior.
@@ -2158,7 +2165,12 @@ fn compile_graph(
     chunk_limit: usize,
     aliased_outputs: &[bool],
     row_compiler: Option<&RowIndexCompiler>,
-) -> Result<(Executable, bool, Vec<InputBinding>, Vec<RowBinding>)> {
+) -> Result<(
+    Executable,
+    GraphIndexStatus,
+    Vec<InputBinding>,
+    Vec<RowBinding>,
+)> {
     let started = graph_timer();
     let operations = graph.nodes().len();
     graph
@@ -2835,7 +2847,7 @@ fn compile_graph(
     let mut failed = Vec::new();
     let mut broadcast_indices = HashMap::new();
     let mut checked_scatter_indices = std::collections::HashSet::new();
-    let mut checked_tensor_scatter_indices = std::collections::HashSet::new();
+    let mut checked_tensor_scatter_indices = BTreeSet::new();
     let mut projection_views = HashMap::new();
     let mut recurrent_value_views = HashMap::new();
     let mut shared_mask_bounds = HashMap::new();
@@ -5469,9 +5481,11 @@ MAIN_FUNCTION($0) {{
             let report_invalid = idx_opt.is_some_and(|idx_id| {
                 checked_tensor_scatter_indices.insert((
                     idx_id,
-                    circular,
-                    shape[axis],
-                    upd_shape[axis],
+                    TensorScatterBounds {
+                        capacity: shape[axis],
+                        sequence: upd_shape[axis],
+                        circular,
+                    },
                 ))
             });
             let exp_a = match flat_cache_layouts.get(&out_a) {
@@ -6881,9 +6895,11 @@ MAIN_FUNCTION($0) {{
             let report_invalid = write_indices_id.is_some_and(|idx| {
                 checked_tensor_scatter_indices.insert((
                     idx,
-                    circular,
-                    shape[axis],
-                    update_shape[axis],
+                    TensorScatterBounds {
+                        capacity: shape[axis],
+                        sequence: update_shape[axis],
+                        circular,
+                    },
                 ))
             });
             let (value, status) = if in_place_scatter_outputs.contains(output) {
@@ -6968,7 +6984,19 @@ MAIN_FUNCTION($0) {{
             Ok(value)
         })
         .collect::<Result<Vec<_>>>()?;
-    let checked = !failed.is_empty();
+    let index_status = GraphIndexStatus {
+        checked: !failed.is_empty(),
+        tensor_scatter_inputs: checked_tensor_scatter_indices
+            .into_iter()
+            .filter_map(|(value, bounds)| {
+                graph
+                    .inputs()
+                    .iter()
+                    .position(|&input| input == value)
+                    .map(|slot| (slot, bounds))
+            })
+            .collect(),
+    };
     outputs.extend(combine_index_status(
         &mut builder,
         failed,
@@ -6996,7 +7024,7 @@ MAIN_FUNCTION($0) {{
             compile_started.elapsed().as_secs_f64() * 1000.0,
         );
     }
-    Ok((executable, checked, bindings, row_bindings))
+    Ok((executable, index_status, bindings, row_bindings))
 }
 
 fn bind_value(
@@ -12745,7 +12773,7 @@ fn prepare_graph_kernel(
             active_outputs = (0..output_shapes.len()).collect();
             (graph, aliased_outputs)
         };
-    let (executable, checked, bindings, row_bindings) = compile_graph(
+    let (executable, index_status, bindings, row_bindings) = compile_graph(
         &device,
         compile_target,
         chunk_limit,
@@ -12858,7 +12886,7 @@ fn prepare_graph_kernel(
         bindings,
         weight_inputs,
         state_pairs,
-        checked,
+        index_status,
         execution: Mutex::new(GraphExecution {
             device,
             executable,
@@ -12912,7 +12940,7 @@ struct GraphKernel {
     bindings: Vec<InputBinding>,
     weight_inputs: Vec<bool>,
     state_pairs: Vec<StatePair>,
-    checked: bool,
+    index_status: GraphIndexStatus,
     execution: Mutex<GraphExecution>,
 }
 
@@ -13259,7 +13287,7 @@ impl Kernel for GraphKernel {
         // Ordinary outputs of checked graphs publish only after the device
         // status is valid. Explicit owner scratch is discardable on failure.
         let direct = if device.can_borrow_host() {
-            if !self.checked && self.state_pairs.is_empty() {
+            if !self.index_status.checked && self.state_pairs.is_empty() {
                 vec![true; active_count]
             } else {
                 let all_scratch = crate::shared_tensor::scratch_outputs(outputs);
@@ -13324,12 +13352,17 @@ impl Kernel for GraphKernel {
                 outputs: &output_spans,
             }])?;
         }
-        if self.checked {
+        if self.index_status.checked {
             let status = bound_outputs[active_count]
                 .as_mut()
                 .expect("status staging was allocated")
                 .host_bytes()?;
             if status != 0_f32.to_ne_bytes() {
+                // The GPU status owns rejection and output publication. Only
+                // replay direct host operands on failure to recover diagnostics.
+                for &(slot, bounds) in &self.index_status.tensor_scatter_inputs {
+                    bounds.validate(&inputs[slot])?;
+                }
                 return Err(invalid(
                     "whole graph index is outside the selected axis, packed row table, or packed expert bank, or Range limits disagree with its output shape",
                 ));
