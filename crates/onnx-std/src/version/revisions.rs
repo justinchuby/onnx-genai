@@ -233,7 +233,7 @@ revisions! {
 /// semantic and representation changes must have a separate adapter.
 pub(super) fn compatible_revision(op: &str, target: u32) -> bool {
     let names: &[&str] = match target {
-        6 => &["Cast", "Gemm"],
+        6 => &["Gemm"],
         7 => &["AveragePool", "PRelu"],
         8 => &["Max", "MaxPool", "Mean", "Min", "Sum"],
         9 => &[

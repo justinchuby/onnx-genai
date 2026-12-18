@@ -56,6 +56,39 @@ def test_invalid_conversion_target_is_actionable():
         onnx_std.convert_version(model, 30)
 
 
+def test_conversion_rejects_legacy_training_and_preserves_source():
+    model = onnx_std.from_text("""\
+<
+  ir_version: 10,
+  opset_import: ["" : 6]
+>
+main (float[2] X) => (float[2] Y)
+{
+  Y = Dropout<is_test=0>(X)
+}
+""")
+    with pytest.raises(ValueError, match="is_test=0 selects training"):
+        onnx_std.convert_version(model)
+    assert 'opset_import: ["" : 6]' in onnx_std.to_text(model)
+
+
+def test_conversion_translates_legacy_cast_dtype_name():
+    model = onnx_std.from_text("""\
+<
+  ir_version: 10,
+  opset_import: ["" : 5]
+>
+main (float[2] X) => (int64[2] Y)
+{
+  Y = Cast<to="INT64">(X)
+}
+""")
+    converted = onnx_std.convert_version(model)
+    assert 'opset_import: ["" : 29]' in onnx_std.to_text(converted)
+    assert "to = 7" in onnx_std.to_text(converted)
+    assert 'to = "INT64"' in onnx_std.to_text(model)
+
+
 def test_non_path_argument_has_helpful_type_error():
     with pytest.raises(TypeError) as exc_info:
         onnx_std.load_model(42)

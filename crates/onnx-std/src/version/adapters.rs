@@ -13,6 +13,8 @@ pub(super) enum Action {
     DefaultString(&'static str, &'static str),
     Remove(&'static str),
     RemoveIfInt(&'static str, i64),
+    InferenceTest,
+    Cast6,
     Broadcast,
     Gemm7,
     Tile6,
@@ -84,6 +86,8 @@ impl OpAdapter for Builtin {
                 Action::DefaultString(name, value) => default_string(node, graph, name, value),
                 Action::Remove(name) => graph.node_mut(id).attributes_mut().remove(name).is_some(),
                 Action::RemoveIfInt(name, value) => remove_if_int(node, graph, name, value)?,
+                Action::InferenceTest => inference_test(node, graph)?,
+                Action::Cast6 => cast6(node, graph)?,
                 Action::Broadcast => broadcast(node, graph)?,
                 Action::Gemm7 => gemm7(node, graph)?,
                 Action::Tile6 => tile6(node, graph)?,
@@ -154,6 +158,7 @@ pub(super) fn register(converter: &mut super::VersionConverter) {
     converter.register(Builtin::new("Concat", 3, 4, DefaultInt("axis", 1)));
     converter.register(Builtin::new("GRU", 2, 3, Gru3));
     converter.register(Builtin::new("Reshape", 4, 5, Reshape4));
+    converter.register(Builtin::new("Cast", 5, 6, Cast6));
     converter.register(Builtin::new("Tile", 5, 6, Tile6));
     converter.register(Builtin::new("Reshape", 5, 14, Reshape14));
     converter.register(Builtin::new("Reshape", 13, 14, Reshape14));
@@ -199,7 +204,7 @@ pub(super) fn register(converter: &mut super::VersionConverter) {
         converter.register(Builtin::new(op, 6, 7, Recurrent7));
     }
     for op in ["BatchNormalization", "Dropout"] {
-        converter.register(Builtin::new(op, 6, 7, RemoveIfInt("is_test", 0)));
+        converter.register(Builtin::new(op, 6, 7, InferenceTest));
     }
     converter.register(Builtin::new("Upsample", 6, 7, Upsample7));
     converter.register(Builtin::new(
@@ -338,6 +343,103 @@ fn remove_if_int(
         });
     }
     graph.node_mut(node.id()).attributes_mut().remove(name);
+    Ok(true)
+}
+
+fn inference_test(node: &Node, graph: &mut Graph) -> Result<bool, ConvertError> {
+    let Some(attr) = node.attr("is_test") else {
+        return Err(ConvertError::Adapter {
+            node: node.name.clone(),
+            message: "missing is_test defaults to 0 (training) at opset 6; set is_test=1 for inference or retain opset 6 to preserve training semantics".into(),
+        });
+    };
+    let Some(value) = attr.as_int() else {
+        return Err(ConvertError::Adapter {
+            node: node.name.clone(),
+            message: "is_test must be an integer; set is_test=1 for inference or retain opset 6 for training".into(),
+        });
+    };
+    if value == 0 {
+        return Err(ConvertError::Adapter {
+            node: node.name.clone(),
+            message: "is_test=0 selects training at opset 6; set is_test=1 for inference or retain opset 6 to preserve training semantics".into(),
+        });
+    }
+    graph.node_mut(node.id()).attributes_mut().remove("is_test");
+    Ok(true)
+}
+
+fn cast6(node: &Node, graph: &mut Graph) -> Result<bool, ConvertError> {
+    let Some(attr) = node.attr("to") else {
+        return Err(ConvertError::Adapter {
+            node: node.name.clone(),
+            message: "Cast requires attribute to; supply an ONNX tensor type name such as FLOAT or its integer enum".into(),
+        });
+    };
+    if let Some(value) = attr.as_int() {
+        if i32::try_from(value)
+            .ok()
+            .and_then(DataType::from_onnx)
+            .is_none()
+        {
+            return Err(ConvertError::Adapter {
+                node: node.name.clone(),
+                message: format!(
+                    "Cast to={value} is not an ONNX tensor type enum; use a valid TensorProto.DataType value"
+                ),
+            });
+        }
+        return Ok(false);
+    }
+    let Some(name) = attr.as_str() else {
+        return Err(ConvertError::Adapter {
+            node: node.name.clone(),
+            message: "Cast to must be an ONNX tensor type name such as FLOAT or its integer enum"
+                .into(),
+        });
+    };
+    let dtype = match name {
+        "FLOAT" => DataType::Float32,
+        "UINT8" => DataType::Uint8,
+        "INT8" => DataType::Int8,
+        "UINT16" => DataType::Uint16,
+        "INT16" => DataType::Int16,
+        "INT32" => DataType::Int32,
+        "INT64" => DataType::Int64,
+        "STRING" => DataType::String,
+        "BOOL" => DataType::Bool,
+        "FLOAT16" => DataType::Float16,
+        "DOUBLE" => DataType::Float64,
+        "UINT32" => DataType::Uint32,
+        "UINT64" => DataType::Uint64,
+        "COMPLEX64" => DataType::Complex64,
+        "COMPLEX128" => DataType::Complex128,
+        "BFLOAT16" => DataType::BFloat16,
+        "FLOAT8E4M3FN" => DataType::Float8E4M3FN,
+        "FLOAT8E4M3FNUZ" => DataType::Float8E4M3FNUZ,
+        "FLOAT8E5M2" => DataType::Float8E5M2,
+        "FLOAT8E5M2FNUZ" => DataType::Float8E5M2FNUZ,
+        "UINT4" => DataType::Uint4,
+        "INT4" => DataType::Int4,
+        "FLOAT4E2M1" => DataType::Float4E2M1,
+        "FLOAT8E8M0" => DataType::Float8E8M0,
+        "UINT2" => DataType::Uint2,
+        "INT2" => DataType::Int2,
+        "FLOAT6E2M3" => DataType::Float6E2M3,
+        "FLOAT6E3M2" => DataType::Float6E3M2,
+        _ => {
+            return Err(ConvertError::Adapter {
+                node: node.name.clone(),
+                message: format!(
+                    "Cast to={name:?} is not an ONNX tensor type name; use a TensorProto.DataType name such as FLOAT or DOUBLE"
+                ),
+            });
+        }
+    };
+    graph
+        .node_mut(node.id())
+        .attributes_mut()
+        .insert("to".into(), Attribute::Int(i64::from(dtype.to_onnx())));
     Ok(true)
 }
 
@@ -894,12 +996,21 @@ fn scan9(node: &Node, _graph: &mut Graph) -> Result<bool, ConvertError> {
 
 fn clip11(node: &Node, graph: &mut Graph) -> Result<bool, ConvertError> {
     let dtype = input_type(node, graph, 0).or_else(|| output_type(node, graph));
+    if dtype.is_some_and(|dtype| !dtype.is_float()) {
+        return Err(ConvertError::Adapter {
+            node: node.name.clone(),
+            message: format!("Clip requires floating-point data; got {dtype:?}"),
+        });
+    }
     let mut changed = false;
     for (index, name) in ["min", "max"].into_iter().enumerate() {
         let Some(attr) = node.attr(name) else {
-            if let Some(dtype) =
-                dtype.filter(|dtype| matches!(dtype, DataType::Float16 | DataType::Float64))
-            {
+            if let Some(dtype) = dtype.filter(|dtype| {
+                matches!(
+                    dtype,
+                    DataType::Float16 | DataType::Float32 | DataType::Float64 | DataType::BFloat16
+                )
+            }) {
                 let value = if index == 0 { -f32::MAX } else { f32::MAX };
                 let tensor =
                     scalar_tensor(dtype, value).map_err(|message| ConvertError::Adapter {
@@ -1040,9 +1151,12 @@ fn resize11(node: &Node, graph: &mut Graph) -> Result<bool, ConvertError> {
             ),
         ))
     } else {
-        // ROI is optional in asymmetric mode; omitting it preserves the
-        // legacy 0/1 bounds without treating Shape(data) as a rank vector.
-        None
+        // Resize 11 requires an input, but ignores its bounds outside
+        // tf_crop_and_resize. An empty vector is also valid at later opsets.
+        Some(constant(
+            graph,
+            TensorData::from_raw(DataType::Float32, vec![0], Vec::new()),
+        ))
     };
     set_input(graph, node.id(), 2, Some(scales));
     set_input(graph, node.id(), 1, roi);
@@ -1121,11 +1235,20 @@ fn batch14(node: &Node, graph: &mut Graph) -> Result<bool, ConvertError> {
     if node.outputs().iter().skip(3).any(Option::is_some) {
         return Err(ConvertError::Adapter { node: node.name.clone(), message: "BatchNormalization training outputs 4 and 5 are unavailable at opset 14; omit those outputs or retain opset 13".into() });
     }
+    let mut changed = false;
+    if node.outputs().iter().skip(1).take(2).any(Option::is_some) {
+        let training = constant(
+            graph,
+            TensorData::from_raw(DataType::Bool, Vec::new(), vec![1]),
+        );
+        set_input(graph, node.id(), 5, Some(training));
+        changed = true;
+    }
     if node.outputs().len() > 3 {
         graph.truncate_outputs(node.id(), 3);
-        return Ok(true);
+        changed = true;
     }
-    Ok(false)
+    Ok(changed)
 }
 
 fn grid_sample20(node: &Node, graph: &mut Graph) -> Result<bool, ConvertError> {

@@ -55,6 +55,7 @@ fn options() -> BuildOptions {
 }
 
 fn legacy_output(graph: &mut Graph) {
+    graph.set_opset_import("", 12);
     let logits = graph
         .outputs()
         .iter()
@@ -62,13 +63,22 @@ fn legacy_output(graph: &mut Graph) {
         .find(|&id| graph.value(id).name.as_deref() == Some("logits"))
         .unwrap();
     let shape = graph.value(logits).shape().to_vec();
-    let output = graph.create_named_value("legacy_softmax", DataType::Float32, shape);
+    let output = graph.create_named_value("legacy_softmax", DataType::Float32, shape.clone());
     let mut node = Node::new(NodeId(0), "Softmax", vec![Some(logits)], vec![output]);
     node.name = "legacy_softmax".into();
     node.version = Some(12);
     node.attributes.insert("axis".into(), Attribute::Int(1));
     graph.insert_node(node);
     graph.add_output(output);
+    let reduced =
+        graph.create_named_value("legacy_reduce", DataType::Float32, vec![shape[0], shape[1]]);
+    let mut node = Node::new(NodeId(0), "ReduceSum", vec![Some(logits)], vec![reduced]);
+    node.name = "legacy_reduce".into();
+    node.attributes
+        .insert("axes".into(), Attribute::Ints(vec![2]));
+    node.attributes.insert("keepdims".into(), Attribute::Int(0));
+    graph.insert_node(node);
+    graph.add_output(reduced);
 }
 
 fn legacy_softmax(row: &[f32], tokens: usize) -> Vec<f32> {
@@ -132,6 +142,10 @@ fn execute(
             output.contains_key("legacy_softmax"),
             matches!(mode, Mode::Legacy)
         );
+        assert_eq!(
+            output.contains_key("legacy_reduce"),
+            matches!(mode, Mode::Legacy)
+        );
         let reference = fixture.reference_positions(
             &ids[..end].iter().map(|&id| id as usize).collect::<Vec<_>>(),
             &(0..end).map(|i| i as i64).collect::<Vec<_>>(),
@@ -148,6 +162,14 @@ fn execute(
                 let expected = legacy_softmax(logits, count);
                 near(&tensor.to_vec_f32(), &expected, "legacy_softmax");
                 assert!((tensor.to_vec_f32().iter().sum::<f32>() - 1.0).abs() < 1e-5);
+                continue;
+            } else if name == "legacy_reduce" {
+                let logits = &reference["logits"][start * fixture.vocab..];
+                let sums = logits
+                    .chunks_exact(fixture.vocab)
+                    .map(|row| row.iter().sum())
+                    .collect::<Vec<_>>();
+                near(&tensor.to_vec_f32(), &sums, "legacy_reduce");
                 continue;
             } else {
                 &reference[name]
@@ -190,11 +212,23 @@ fn build(
     );
     if matches!(mode, Mode::Legacy) {
         legacy_output(&mut model.graph);
+        assert_eq!(model.graph.opset_import(""), Some(12));
+        assert_eq!(
+            model
+                .graph
+                .nodes()
+                .values()
+                .find(|node| node.name == "legacy_reduce")
+                .unwrap()
+                .version,
+            None
+        );
     }
 
     if matches!(mode, Mode::Converted | Mode::Legacy) {
+        let mut proof = model.graph.clone();
         let report = onnx_std::VersionConverter::new()
-            .convert_graph(&mut model.graph, 29)
+            .convert_graph(&mut proof, 29)
             .unwrap();
         assert!(report.is_success(), "{}", report.diagnostics());
         if matches!(mode, Mode::Legacy) {
@@ -203,12 +237,12 @@ fn build(
                 "legacy Softmax must actually be rewritten"
             );
             assert!(
-                model
-                    .graph
-                    .nodes()
-                    .values()
-                    .any(|node| node.op_type == "Flatten")
+                report
+                    .changed_nodes
+                    .iter()
+                    .any(|node| node.op_type == "ReduceSum" && node.source_version == Some(12))
             );
+            assert!(proof.nodes().values().any(|node| node.op_type == "Flatten"));
         }
     }
     let mut builder = InferenceSession::builder()
@@ -243,7 +277,39 @@ fn build(
             .dimension_override("input_ids", 0, 1)
             .dimension_override("input_ids", 1, chunk);
     }
-    builder.build().unwrap()
+    let session = builder.build().unwrap();
+    if matches!(mode, Mode::Legacy) {
+        assert_eq!(session.graph().opset_import(""), Some(29));
+        let reduce = find_graph_node(session.graph(), "legacy_reduce").unwrap_or_else(|| {
+            panic!(
+                "missing converted legacy_reduce: {}",
+                session
+                    .graph()
+                    .nodes()
+                    .values()
+                    .map(|node| format!("{}:{} ({:?})", node.id().0, node.name, node.op_type))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        });
+        assert!(reduce.inputs().get(1).is_some_and(Option::is_some));
+        assert!(!reduce.attributes.contains_key("axes"));
+    }
+    session
+}
+
+fn find_graph_node<'a>(graph: &'a Graph, name: &str) -> Option<&'a Node> {
+    graph
+        .nodes()
+        .values()
+        .find(|node| node.name == name)
+        .or_else(|| {
+            graph
+                .nodes()
+                .values()
+                .filter_map(nxrt_session::plugin_interop::plugin_shape_graph)
+                .find_map(|graph| find_graph_node(graph, name))
+        })
 }
 
 fn source(path: &Path) -> (nxrt_loader::AdmittedWeightSource, Arc<Mapping>) {
@@ -363,7 +429,8 @@ fn gguf_opset29_optional_accelerator_end_to_end() {
             || Ok(()),
         )
         .unwrap();
-        let model = gguf::build(&group, options()).unwrap();
+        let mut model = gguf::build(&group, options()).unwrap();
+        legacy_output(&mut model.graph);
         let cuda = nxrt_session::SessionBuilder::new()
             .model_graph_with_keyed_weights(
                 model.graph,
@@ -371,13 +438,14 @@ fn gguf_opset29_optional_accelerator_end_to_end() {
             )
             .external_weight_mapping_admission(policy.clone())
             .device(DevicePreference::Gpu { index: Some(0) })
+            .option("optimization", "all")
             .option("opset_conversion", "strict")
             .build()
             .unwrap();
         assert_eq!(cuda.graph().opset_import(""), Some(29));
         assert_eq!(cuda.device_id(), nxrt_ir::DeviceId::cuda(0));
         let expected = execute(baseline, &fixture.canonical, &chunks, Mode::Baseline);
-        let actual = execute(cuda, &fixture.canonical, &chunks, Mode::Converted);
+        let actual = execute(cuda, &fixture.canonical, &chunks, Mode::Legacy);
         near(&actual, &expected, "CUDA vs scalar CPU");
     }
     if providers.is_empty() {
@@ -401,7 +469,7 @@ fn gguf_opset29_optional_accelerator_end_to_end() {
             let session = build(
                 &source,
                 policy.clone(),
-                Mode::Converted,
+                Mode::Legacy,
                 Some(provider.clone()),
                 chunks[0],
             );
@@ -418,7 +486,23 @@ fn gguf_opset29_optional_accelerator_end_to_end() {
                 claimed > 0,
                 "{name}: selected EP did not claim any graph partition"
             );
-            let actual = execute(session, &fixture.canonical, chunks, Mode::Converted);
+            if name == "Drift/Metal" {
+                let partition = session
+                    .graph()
+                    .nodes()
+                    .values()
+                    .filter_map(nxrt_session::plugin_interop::plugin_shape_graph)
+                    .collect::<Vec<_>>();
+                for output in ["legacy_softmax", "legacy_reduce"] {
+                    assert!(
+                        partition
+                            .iter()
+                            .any(|graph| graph.nodes().values().any(|node| node.name == output)),
+                        "Metal must claim rewritten {output}"
+                    );
+                }
+            }
+            let actual = execute(session, &fixture.canonical, chunks, Mode::Legacy);
             near(&actual, &expected, name);
         }
     }
@@ -446,7 +530,7 @@ fn gguf_opset29_fixed_qsa_metal_decode_and_prefill() {
             builder
                 .device(DevicePreference::Cpu)
                 .option("optimization", "all")
-                .option("opset_conversion", "strict")
+                .option("opset_conversion", "none")
                 .build()
                 .unwrap()
         },

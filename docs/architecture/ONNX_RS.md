@@ -954,7 +954,10 @@ revisions; their helper nodes use the target import and preserve original output
 identities. The converter runs permissive shape inference before adapters so
 rank/type-dependent rewrites can use inferred facts. Scan opset 8 is rejected
 because its batch/time ABI differs from opset 9; retain the source or rewrite
-the body explicitly.
+the body explicitly. Legacy Cast string `to` names are translated to the
+integer tensor enum. BatchNormalization and Dropout at opset 6 require
+explicit inference `is_test=1` (or another nonzero value); omitted means
+training and is rejected rather than silently changing to inference.
 
 An existing `Model` retains its source protobuf for lossless metadata. Successful
 conversion synchronizes the graph, functions and opset imports without discarding
@@ -980,16 +983,18 @@ upgrade is committed, otherwise the source graph is retained with a diagnostic.
 EPContext export retains its existing single-opset policy in automatic mode.
 Rewritten nodes are checked against the selected providers; automatic mode
 retains the source graph if a rewrite is unsupported, while strict mode reports
-the provider decline.
+the provider decline. The check also covers compatible nodes whose effective
+opset changed; moving support from the primary to an additional provider emits
+a warning.
 
 `cargo test -p nxrt-mobius --test opset29_gguf_e2e` runs CPU end-to-end GGUF
 prefill and decode against an independent scalar Qwen decoder, including KV,
-hidden states, logits and a legacy `Softmax@12` rewrite. It also checks the
+hidden states, logits and legacy `Softmax@12` and `ReduceSum@12` rewrites. It also checks the
 selected accelerator when its optional test configuration is present: set
 `NXRT_ML_DRIFT_TEST_PLUGIN` and `NXRT_ML_DRIFT_BACKEND_LIBRARY` for Metal, or
 `QNN_TEST_LIB_DIR` for QNN HTP plus CPU fallback. CUDA uses
 `--features opset-e2e-cuda` and `NXRT_OPSET_E2E_CUDA=1`. The Metal E2E covers
-dense Qwen prefill and fixed-QSA Qwen4 prefill/decode; its whole-graph compiler
+the rewritten outputs in a claimed partition, dense Qwen prefill and fixed-QSA Qwen4 prefill/decode; its whole-graph compiler
 currently refuses a growing dynamic KV cache in the dense Qwen graph.
 
 ---

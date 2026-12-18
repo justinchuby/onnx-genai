@@ -2038,8 +2038,9 @@ fn optimize_graph(
         let original = providers.map(|_| graph.clone());
         match onnx_std::VersionConverter::new().convert_graph(graph, onnx_std::TARGET_OPSET) {
             Ok(report) if report.is_success() => {
-                let decline = providers
-                    .and_then(|providers| changed_provider_decline(graph, &report, providers));
+                let decline = providers.and_then(|providers| {
+                    changed_provider_decline(graph, original.as_ref(), &report, providers)
+                });
                 if let Some(decline) = decline {
                     if let Some(original) = original {
                         *graph = original;
@@ -2049,7 +2050,7 @@ fn optimize_graph(
                             diagnostics: decline,
                         });
                     }
-                    tracing::warn!(diagnostics = %decline, "retaining source ONNX opset because a rewritten node is unsupported by the selected providers");
+                    tracing::warn!(diagnostics = %decline, "retaining source ONNX opset because a changed node is unsupported by the selected providers");
                 } else if report.messages.is_empty() {
                     tracing::debug!(
                         source = report.source_opset,
@@ -2203,6 +2204,7 @@ fn has_standard_nodes(graph: &nxrt_ir::Graph) -> bool {
 
 fn changed_provider_decline(
     graph: &nxrt_ir::Graph,
+    original: Option<&nxrt_ir::Graph>,
     report: &onnx_std::ConvertReport,
     providers: &ExecutionProviderOrder,
 ) -> Option<String> {
@@ -2219,27 +2221,35 @@ fn changed_provider_decline(
         let opset = scope
             .effective_opset(node)
             .unwrap_or(u64::from(onnx_std::TARGET_OPSET));
-        let shapes = node
-            .inputs()
-            .iter()
-            .map(|slot| {
-                slot.and_then(|id| scope.value(id).tensor_shape())
-                    .cloned()
-                    .unwrap_or_default()
-            })
-            .collect::<Vec<_>>();
-        let dtypes = node
-            .inputs()
-            .iter()
-            .map(|slot| {
-                slot.and_then(|id| scope.value(id).tensor_dtype())
-                    .unwrap_or(DataType::Undefined)
-            })
-            .collect::<Vec<_>>();
+        let (shapes, dtypes) = provider_inputs(scope, node);
         let mut reasons = Vec::new();
+        let mut supported = false;
         for provider in std::iter::once(&providers.primary).chain(&providers.additional) {
             let claim = provider.supports_op(node, opset, &shapes, &dtypes, &[]);
             if claim.is_supported() {
+                supported = true;
+                if !reasons.is_empty()
+                    && let (Some(original), Some(source)) = (original, changed.source_version)
+                    && let Some(old_scope) = graph_scope(original, "model", &changed.scope)
+                    && let Some(old_node) = old_scope.try_node(changed.node_id)
+                {
+                    let (old_shapes, old_dtypes) = provider_inputs(old_scope, old_node);
+                    if providers
+                        .primary
+                        .supports_op(old_node, u64::from(source), &old_shapes, &old_dtypes, &[])
+                        .is_supported()
+                    {
+                        tracing::warn!(
+                            scope = %changed.scope,
+                            node = %if node.name.is_empty() { node.op_type.clone() } else { node.name.clone() },
+                            source,
+                            target = opset,
+                            primary = %providers.primary.name(),
+                            selected = %provider.name(),
+                            "standard ONNX conversion moved node support from the primary to an additional provider"
+                        );
+                    }
+                }
                 break;
             }
             reasons.push(format!(
@@ -2248,9 +2258,9 @@ fn changed_provider_decline(
                 claim.reason().unwrap_or("no actionable claim reason")
             ));
         }
-        if reasons.len() == providers.additional.len() + 1 {
+        if !supported {
             return Some(format!(
-                "{}/{} ({} opset {opset}) is unsupported after conversion: {}; retain the source opset or select a provider that implements the rewritten operator",
+                "{}/{} ({} opset {opset}) is unsupported after conversion: {}; retain the source opset or select a provider that implements the changed operator at the target opset",
                 changed.scope,
                 if node.name.is_empty() {
                     format!("#{} ({})", node.id().0, node.op_type)
@@ -2263,6 +2273,30 @@ fn changed_provider_decline(
         }
     }
     None
+}
+
+fn provider_inputs(
+    graph: &nxrt_ir::Graph,
+    node: &nxrt_ir::Node,
+) -> (Vec<nxrt_ir::Shape>, Vec<DataType>) {
+    let shapes = node
+        .inputs()
+        .iter()
+        .map(|slot| {
+            slot.and_then(|id| graph.value(id).tensor_shape())
+                .cloned()
+                .unwrap_or_default()
+        })
+        .collect();
+    let dtypes = node
+        .inputs()
+        .iter()
+        .map(|slot| {
+            slot.and_then(|id| graph.value(id).tensor_dtype())
+                .unwrap_or(DataType::Undefined)
+        })
+        .collect();
+    (shapes, dtypes)
 }
 
 fn graph_scope<'a>(
@@ -2589,7 +2623,7 @@ impl InferenceSession {
     /// constructed graphs and tests.
     pub fn from_graph(mut graph: nxrt_ir::Graph) -> Result<Self> {
         let weights = std::sync::Arc::new(nxrt_loader::WeightStore::new());
-        let providers = ExecutionProviderOrder::new(executor::auto_detect_cpu_ep()?);
+        let providers = ExecutionProviderOrder::new(session_build::auto_detect_cpu_ep()?);
         optimize_graph(
             &mut graph,
             &weights,

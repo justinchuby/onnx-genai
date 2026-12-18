@@ -67,13 +67,16 @@ pub struct IncompatibleOp {
     pub scope: String,
 }
 
-/// A node rewritten or introduced by an adapter in a specific lexical scope.
+/// A node rewritten, introduced, or relabelled in a specific lexical scope.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChangedNode {
     pub scope: String,
     pub node_id: NodeId,
     pub domain: String,
     pub op_type: String,
+    /// Effective standard source version for an existing node; `None` for a
+    /// helper introduced by an adapter.
+    pub source_version: Option<u32>,
 }
 
 /// Summary of a conversion attempt.
@@ -92,7 +95,7 @@ pub struct ConvertReport {
     pub ops_rejected: usize,
     /// Nested scopes whose declared default-domain import was upgraded.
     pub scopes_upgraded: usize,
-    /// Nodes whose capability may need to be checked before native execution.
+    /// Nodes whose effective standard version changed or which an adapter introduced.
     pub changed_nodes: Vec<ChangedNode>,
     /// Details for rejected nodes.
     pub ops_incompatible: Vec<IncompatibleOp>,
@@ -795,6 +798,9 @@ impl VersionConverter {
         if is_default_domain(node.domain()) && node.version.is_some() {
             graph.node_mut(node_id).set_version(None);
         }
+        if count && source_opset != target_opset {
+            record_effective_change(graph, node_id, scope, source_opset, report);
+        }
         if count {
             if decomposed {
                 report.ops_decomposed += 1;
@@ -877,9 +883,31 @@ fn record_changed(graph: &Graph, node_id: NodeId, scope: &str, report: &mut Conv
         node_id,
         domain: node.domain().into(),
         op_type: node.op_type.clone(),
+        source_version: None,
     };
-    if !report.changed_nodes.contains(&changed) {
+    if !report
+        .changed_nodes
+        .iter()
+        .any(|entry| entry.scope == changed.scope && entry.node_id == changed.node_id)
+    {
         report.changed_nodes.push(changed);
+    }
+}
+
+fn record_effective_change(
+    graph: &Graph,
+    node_id: NodeId,
+    scope: &str,
+    source: u32,
+    report: &mut ConvertReport,
+) {
+    record_changed(graph, node_id, scope, report);
+    if let Some(entry) = report
+        .changed_nodes
+        .iter_mut()
+        .find(|entry| entry.scope == scope && entry.node_id == node_id)
+    {
+        entry.source_version = Some(source);
     }
 }
 

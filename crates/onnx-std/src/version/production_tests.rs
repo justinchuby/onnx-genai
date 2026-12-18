@@ -789,30 +789,210 @@ fn scan8_rejects_instead_of_changing_batch_axis() {
 }
 
 #[test]
-fn resize_unknown_rank_omits_optional_roi() {
-    let mut graph = graph(10);
-    let x = input(&mut graph, "x", DataType::Float32, &[2, 3]);
-    graph.mark_value_shape_unknown(x);
-    let scales = input(&mut graph, "scales", DataType::Float32, &[2]);
-    let y = output(&mut graph, "y", DataType::Float32, &[4, 6]);
-    node(
-        &mut graph,
-        "resize",
-        "Resize",
-        &[Some(x), Some(scales)],
-        &[y],
-    );
+fn resize_unknown_rank_supplies_valid_roi_for_all_targets() {
+    for target in [11, 12, 13, 29] {
+        let mut graph = graph(10);
+        let x = input(&mut graph, "x", DataType::Float32, &[2, 3]);
+        graph.mark_value_shape_unknown(x);
+        let scales = input(&mut graph, "scales", DataType::Float32, &[2]);
+        let y = output(&mut graph, "y", DataType::Float32, &[4, 6]);
+        node(
+            &mut graph,
+            "resize",
+            "Resize",
+            &[Some(x), Some(scales)],
+            &[y],
+        );
+        let report = VersionConverter::new()
+            .convert_graph(&mut graph, target)
+            .unwrap();
+        assert!(report.is_success(), "{}", report.diagnostics());
+        let resize = find(&graph, "Resize");
+        let roi = constant(&graph, resize.inputs()[1].unwrap());
+        assert_eq!(roi.dtype, DataType::Float32);
+        assert_eq!(roi.dims, vec![0]);
+        assert!(roi.data.is_empty());
+        assert!(
+            !graph
+                .nodes()
+                .values()
+                .any(|node| node.op_type == "ConstantOfShape")
+        );
+    }
+}
+
+#[test]
+fn legacy_inference_mode_is_explicit_and_training_is_rejected_transactionally() {
+    for op in ["BatchNormalization", "Dropout"] {
+        for (value, success) in [
+            (None, false),
+            (Some(0), false),
+            (Some(1), true),
+            (Some(2), true),
+        ] {
+            let mut graph = graph(6);
+            let x = input(&mut graph, "x", DataType::Float32, &[2]);
+            let y = output(&mut graph, "y", DataType::Float32, &[2]);
+            let id = node(&mut graph, op, op, &[Some(x)], &[y]);
+            if let Some(value) = value {
+                attr(&mut graph, id, "is_test", Attribute::Int(value));
+            }
+            let original = graph.clone();
+            let report = VersionConverter::new()
+                .convert_graph(&mut graph, 7)
+                .unwrap();
+            assert_eq!(
+                report.is_success(),
+                success,
+                "{op} {value:?}: {}",
+                report.diagnostics()
+            );
+            if success {
+                assert!(!find(&graph, op).attributes.contains_key("is_test"));
+            } else {
+                assert_eq!(graph.opset_import(""), Some(6));
+                assert_eq!(
+                    graph.node(id).attr("is_test").and_then(Attribute::as_int),
+                    original
+                        .node(id)
+                        .attr("is_test")
+                        .and_then(Attribute::as_int)
+                );
+                assert!(report.diagnostics().contains(if value.is_none() {
+                    "defaults to 0"
+                } else {
+                    "is_test=0"
+                }));
+            }
+        }
+    }
+}
+
+#[test]
+fn legacy_cast_string_types_become_integer_enums() {
+    for (name, dtype) in [
+        ("FLOAT", DataType::Float32),
+        ("DOUBLE", DataType::Float64),
+        ("INT64", DataType::Int64),
+        ("BOOL", DataType::Bool),
+    ] {
+        let mut graph = graph(1);
+        let x = input(&mut graph, "x", DataType::Float32, &[2]);
+        let y = output(&mut graph, "y", dtype, &[2]);
+        let id = node(&mut graph, "cast", "Cast", &[Some(x)], &[y]);
+        attr(
+            &mut graph,
+            id,
+            "to",
+            Attribute::String(name.as_bytes().to_vec()),
+        );
+        let report = VersionConverter::new()
+            .convert_graph(&mut graph, 29)
+            .unwrap();
+        assert!(report.is_success(), "{}", report.diagnostics());
+        assert_eq!(
+            find(&graph, "Cast").attr("to").unwrap().as_int(),
+            Some(i64::from(dtype.to_onnx()))
+        );
+        assert!(
+            report
+                .changed_nodes
+                .iter()
+                .any(|node| node.op_type == "Cast" && node.source_version == Some(1))
+        );
+    }
+    for bad in [
+        None,
+        Some(Attribute::String(b"UNKNOWN".to_vec())),
+        Some(Attribute::Int(999)),
+    ] {
+        let mut graph = graph(5);
+        let x = input(&mut graph, "x", DataType::Float32, &[2]);
+        let y = output(&mut graph, "y", DataType::Float32, &[2]);
+        let id = node(&mut graph, "cast", "Cast", &[Some(x)], &[y]);
+        if let Some(bad) = bad {
+            attr(&mut graph, id, "to", bad);
+        }
+        let report = VersionConverter::new()
+            .convert_graph(&mut graph, 29)
+            .unwrap();
+        assert!(!report.is_success());
+        assert_eq!(graph.opset_import(""), Some(5));
+        assert!(report.diagnostics().contains("Cast"));
+    }
+}
+
+#[test]
+fn batch14_enables_training_only_for_legacy_training_outputs() {
+    for (present, expected) in [(false, false), (true, true)] {
+        let mut graph = graph(13);
+        let x = input(&mut graph, "x", DataType::Float32, &[2]);
+        let y = output(&mut graph, "y", DataType::Float32, &[2]);
+        let outputs = if present {
+            let mean = output(&mut graph, "mean", DataType::Float32, &[2]);
+            vec![y, mean]
+        } else {
+            vec![y]
+        };
+        let id = node(
+            &mut graph,
+            "batch",
+            "BatchNormalization",
+            &[Some(x)],
+            &outputs,
+        );
+        let report = VersionConverter::new()
+            .convert_graph(&mut graph, 14)
+            .unwrap();
+        assert!(report.is_success(), "{}", report.diagnostics());
+        let batch = graph.node(id);
+        assert_eq!(batch.inputs().get(5).is_some_and(Option::is_some), expected);
+        if expected {
+            let training = constant(&graph, batch.inputs()[5].unwrap());
+            assert_eq!(training.dtype, DataType::Bool);
+            assert!(training.dims.is_empty());
+            assert_eq!(training.data.as_slice(), &[1]);
+        }
+    }
+}
+
+#[test]
+fn compatible_nodes_record_effective_source_and_rewritten_helpers_are_distinct() {
+    let mut graph = graph(11);
+    let x = input(&mut graph, "x", DataType::Float32, &[2]);
+    let y = output(&mut graph, "y", DataType::Float32, &[2]);
+    let id = node(&mut graph, "relu", "Relu", &[Some(x)], &[y]);
     let report = VersionConverter::new()
         .convert_graph(&mut graph, 29)
         .unwrap();
     assert!(report.is_success(), "{}", report.diagnostics());
-    let resize = find(&graph, "Resize");
-    assert_eq!(resize.inputs()[1], None);
     assert!(
-        !graph
-            .nodes()
-            .values()
-            .any(|node| node.op_type == "ConstantOfShape")
+        report
+            .changed_nodes
+            .iter()
+            .any(|node| node.node_id == id && node.source_version == Some(11))
+    );
+
+    let mut graph = self::graph(12);
+    let x = input(&mut graph, "x", DataType::Float32, &[2, 3]);
+    let y = output(&mut graph, "y", DataType::Float32, &[2, 3]);
+    let id = node(&mut graph, "softmax", "Softmax", &[Some(x)], &[y]);
+    attr(&mut graph, id, "axis", Attribute::Int(0));
+    let report = VersionConverter::new()
+        .convert_graph(&mut graph, 29)
+        .unwrap();
+    assert!(report.is_success(), "{}", report.diagnostics());
+    assert!(
+        report
+            .changed_nodes
+            .iter()
+            .any(|node| node.node_id == id && node.source_version == Some(12))
+    );
+    assert!(
+        report
+            .changed_nodes
+            .iter()
+            .any(|node| node.op_type == "Flatten" && node.source_version.is_none())
     );
 }
 
@@ -911,6 +1091,27 @@ fn clip_float64_preserves_legacy_default_bounds() {
     assert_eq!(
         constant(&graph, clip.inputs()[2].unwrap()).data.as_slice(),
         &f64::from(f32::MAX).to_le_bytes()
+    );
+}
+
+#[test]
+fn clip_float32_preserves_legacy_default_bounds() {
+    let mut graph = graph(10);
+    let x = input(&mut graph, "x", DataType::Float32, &[2]);
+    let y = output(&mut graph, "y", DataType::Float32, &[2]);
+    node(&mut graph, "clip", "Clip", &[Some(x)], &[y]);
+    let report = VersionConverter::new()
+        .convert_graph(&mut graph, 29)
+        .unwrap();
+    assert!(report.is_success(), "{}", report.diagnostics());
+    let clip = find(&graph, "Clip");
+    assert_eq!(
+        constant(&graph, clip.inputs()[1].unwrap()).data.as_slice(),
+        &(-f32::MAX).to_le_bytes()
+    );
+    assert_eq!(
+        constant(&graph, clip.inputs()[2].unwrap()).data.as_slice(),
+        &f32::MAX.to_le_bytes()
     );
 }
 

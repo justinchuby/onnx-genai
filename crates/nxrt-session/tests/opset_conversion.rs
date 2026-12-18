@@ -1,5 +1,84 @@
 use nxrt_ir::{Attribute, DataType, Graph, Node, NodeId, static_shape};
 use nxrt_session::{InferenceSession, SessionError, Tensor};
+use std::sync::{Arc, Mutex};
+
+struct ReluVersionProvider {
+    cpu: Arc<nxrt_ep_cpu::CpuExecutionProvider>,
+    seen: Arc<Mutex<Vec<u64>>>,
+}
+
+impl nxrt_ep_api::ExecutionProvider for ReluVersionProvider {
+    fn name(&self) -> &str {
+        "relu-version-test"
+    }
+    fn device_type(&self) -> nxrt_ir::DeviceType {
+        self.cpu.device_type()
+    }
+    fn device_id(&self) -> nxrt_ir::DeviceId {
+        self.cpu.device_id()
+    }
+    fn initialize(&mut self, _: &nxrt_ep_api::EpConfig) -> nxrt_ep_api::Result<()> {
+        Ok(())
+    }
+    fn shutdown(&mut self) -> nxrt_ep_api::Result<()> {
+        Ok(())
+    }
+    fn supports_op(
+        &self,
+        node: &Node,
+        opset: u64,
+        shapes: &[nxrt_ir::Shape],
+        dtypes: &[DataType],
+        layouts: &[nxrt_ir::TensorLayout],
+    ) -> nxrt_ep_api::KernelMatch {
+        if node.op_type == "Relu" {
+            self.seen.lock().unwrap().push(opset);
+            if opset == 29 {
+                return nxrt_ep_api::KernelMatch::unsupported(
+                    "test provider only implements Relu through opset 28; select a provider supporting 29",
+                );
+            }
+        }
+        self.cpu.supports_op(node, opset, shapes, dtypes, layouts)
+    }
+    fn get_kernel(
+        &self,
+        node: &Node,
+        shapes: &[Vec<usize>],
+        opset: u64,
+    ) -> nxrt_ep_api::Result<Box<dyn nxrt_ep_api::Kernel>> {
+        self.cpu.get_kernel(node, shapes, opset)
+    }
+    fn allocate(
+        &self,
+        size: usize,
+        alignment: usize,
+    ) -> nxrt_ep_api::Result<nxrt_ep_api::DeviceBuffer> {
+        self.cpu.allocate(size, alignment)
+    }
+    fn deallocate(&self, buffer: nxrt_ep_api::DeviceBuffer) -> nxrt_ep_api::Result<()> {
+        self.cpu.deallocate(buffer)
+    }
+    fn copy(
+        &self,
+        source: &nxrt_ep_api::DeviceBuffer,
+        target: &mut nxrt_ep_api::DeviceBuffer,
+        size: usize,
+    ) -> nxrt_ep_api::Result<()> {
+        self.cpu.copy(source, target, size)
+    }
+    fn copy_async(
+        &self,
+        source: &nxrt_ep_api::DeviceBuffer,
+        target: &mut nxrt_ep_api::DeviceBuffer,
+        size: usize,
+    ) -> nxrt_ep_api::Result<nxrt_ep_api::Fence> {
+        self.cpu.copy_async(source, target, size)
+    }
+    fn sync(&self) -> nxrt_ep_api::Result<()> {
+        self.cpu.sync()
+    }
+}
 
 fn softmax_graph() -> Graph {
     let mut graph = Graph::new();
@@ -123,6 +202,7 @@ fn auto_retains_fp16_group_norm_when_rewrite_is_not_claimed() {
     for value in [x, scale, bias] {
         graph.add_input(value);
     }
+
     graph.add_output(y);
     let mut node = Node::new(
         NodeId(0),
@@ -151,5 +231,60 @@ fn auto_retains_fp16_group_norm_when_rewrite_is_not_claimed() {
     };
     assert!(
         matches!(strict, SessionError::OpsetConversion { diagnostics } if diagnostics.contains("GroupNormalization") && diagnostics.contains("stash_type=10"))
+    );
+}
+
+#[test]
+fn compatible_opset_bumps_check_primary_and_additional_provider_claims() {
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 11);
+    let x = graph.create_named_value("x", DataType::Float32, static_shape([2]));
+    let y = graph.create_named_value("y", DataType::Float32, static_shape([2]));
+    graph.add_input(x);
+    graph.add_output(y);
+    let mut node = Node::new(NodeId(0), "Relu", vec![Some(x)], vec![y]);
+    node.name = "relu".into();
+    graph.insert_node(node);
+    let weights = Arc::new(nxrt_loader::WeightStore::new());
+    let cpu = Arc::new(nxrt_ep_cpu::CpuExecutionProvider::new().unwrap());
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let primary = Arc::new(ReluVersionProvider {
+        cpu: cpu.clone(),
+        seen: seen.clone(),
+    });
+    let auto = InferenceSession::builder()
+        .model_graph(graph.clone(), weights.clone())
+        .execution_provider(primary.clone())
+        .build()
+        .unwrap();
+    assert_eq!(auto.graph().opset_import(""), Some(11));
+    assert!(seen.lock().unwrap().contains(&29));
+    seen.lock().unwrap().clear();
+    let strict = InferenceSession::builder()
+        .model_graph(graph.clone(), weights.clone())
+        .execution_provider(primary.clone())
+        .option("opset_conversion", "strict")
+        .build();
+    assert!(
+        matches!(strict, Err(SessionError::OpsetConversion { diagnostics }) if diagnostics.contains("relu") && diagnostics.contains("opset 29") && diagnostics.contains("through opset 28"))
+    );
+    seen.lock().unwrap().clear();
+    let mut ordered = InferenceSession::builder()
+        .model_graph(graph, weights)
+        .execution_providers(nxrt_session::ExecutionProviderOrder::new(primary).then(cpu))
+        .option("opset_conversion", "strict")
+        .build()
+        .unwrap();
+    assert_eq!(ordered.graph().opset_import(""), Some(29));
+    let queries = seen.lock().unwrap().clone();
+    assert!(queries.contains(&29));
+    assert!(
+        queries.contains(&11),
+        "baseline primary claim must be queried before reporting provider movement"
+    );
+    let input = Tensor::from_f32(&[2], &[-1.0, 2.0]).unwrap();
+    assert_eq!(
+        ordered.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
+        &[0.0, 2.0]
     );
 }
