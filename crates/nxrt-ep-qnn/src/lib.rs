@@ -23,6 +23,9 @@
 //!   EP-internal QDQ fusion (`DequantizeLinear(INT4/UINT4/INT8, block_size=32) -> MatMul`,
 //!   full-QDQ `uint16` residual preservation, and opset 23 `Attention` decomposition).
 //!   LPBQ re-encoding preserves the declared block scales or falls back to another lowering.
+//!   Explicit [`HtpPrecision::Float16`] also permits `BW_FLOAT_BLOCK` for a graph-declared
+//!   FP16 MatMul with signed INT8 weights, complete blocks along K, and scalar A16 Q/DQ.
+//!   The weight coefficients and per-block affine entries are exact; compute is FP16.
 //! * [`partition`] — Dynamic capability validation via `backendValidateOpConfig` and
 //!   convex (acyclic) subgraph partitioning.
 //! * [`provider`] — Unified [`QnnExecutionProvider`] implementing
