@@ -41,7 +41,10 @@ pub fn verify_cached_files<'a>(
             let path = format!("{prefix}{name}");
             let kind = entry.file_type()?;
             if path == manifest_name {
-                ensure!(kind.is_file(), "cache manifest is not a regular file");
+                ensure!(
+                    kind.is_file(),
+                    "cache manifest {manifest_name:?} for '{source_id}' is not a regular file; restore the original publication record or redownload the model"
+                );
             } else if kind.is_dir() {
                 let nested = format!("{path}/");
                 ensure!(
@@ -149,7 +152,9 @@ mod tests {
             CacheExtent::Complete,
         )
         .unwrap_err();
-        assert!(error.to_string().contains("manifest is not a regular file"));
+        let message = error.to_string();
+        assert!(message.contains("manifest \"manifest\" for 'fixture' is not a regular file"));
+        assert!(message.contains("redownload the model"));
         let error = verify_cached_files(
             &dir,
             "fixture",
@@ -159,5 +164,42 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.to_string().contains("reserves member \"manifest\""));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cached_assets_never_follow_symbolic_links_as_payload_or_manifest() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = Dir::open_ambient_dir(root.path(), cap_std::ambient_authority()).unwrap();
+        std::os::unix::fs::symlink("missing", root.path().join("payload")).unwrap();
+        let error = verify_cached_files(
+            &dir,
+            "fixture",
+            "manifest",
+            [("payload", 2)],
+            CacheExtent::Partial,
+        )
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("cache file \"payload\" is not regular")
+        );
+
+        dir.remove_file("payload").unwrap();
+        std::os::unix::fs::symlink("missing", root.path().join("manifest")).unwrap();
+        let error = verify_cached_files(
+            &dir,
+            "fixture",
+            "manifest",
+            [("payload", 2)],
+            CacheExtent::Partial,
+        )
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("manifest \"manifest\" for 'fixture' is not a regular file")
+        );
     }
 }
