@@ -1,4 +1,4 @@
-//! Shared OCP block-float decoding used by quantized weights and CSA caches.
+//! Portable OCP block-float codecs for EP weight banks and CSA cache records.
 
 use nxrt_ep_api::{EpError, Result};
 
@@ -11,6 +11,7 @@ const E2M1: [f32; 16] = [
     0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
 ];
 
+#[inline]
 pub fn decode_e8m0_scale(exponent: u8) -> f32 {
     match exponent {
         0xff => f32::NAN,
@@ -19,10 +20,12 @@ pub fn decode_e8m0_scale(exponent: u8) -> f32 {
     }
 }
 
+#[inline]
 pub fn decode_e2m1(code: u8) -> f32 {
     E2M1[usize::from(code & 0x0f)]
 }
 
+#[inline]
 pub fn decode_e4m3fn(code: u8) -> f32 {
     let sign = if code & 0x80 == 0 { 1.0 } else { -1.0 };
     let exponent = (code >> 3) & 0x0f;
@@ -160,7 +163,8 @@ fn encode_e2m1(value: f32) -> u8 {
     best_code
 }
 
-pub(super) fn encode_e4m3fn(value: f32) -> u8 {
+#[inline]
+pub fn encode_e4m3fn(value: f32) -> u8 {
     if value.is_nan() {
         return 0x7f;
     }

@@ -3813,7 +3813,7 @@ mod tests {
         let mut execute_dtypes = dtypes.clone();
         execute_dtypes[3] = DataType::Float16;
         assert!(
-            crate::kernels::dsa_index_select::unsupported_reason(&node, &shapes, &execute_dtypes)
+            nxrt_ep_ops::dsa_index_select::unsupported_reason(&node, &shapes, &execute_dtypes)
                 .unwrap()
                 .contains("expected Float32")
         );

@@ -2,8 +2,9 @@
 //! Decoding uses the separately tested canonical f32 decoder, widened to f64.
 
 use super::*;
-use crate::kernels::moe::{Activation, MoeActivationAttributes, numerical_trace::Projection};
+use crate::kernels::moe::numerical_trace::Projection;
 use crate::kernels::testutil::Owned;
+use nxrt_ir::moe::{Activation, MoeActivationAttributes};
 
 const ACTIVATION_ULP_BUDGET: u32 = 8;
 

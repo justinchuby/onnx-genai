@@ -38,18 +38,17 @@
 //! zero to the attention output. The tie rule (equal score ⇒ lower index) mirrors
 //! ONNX Runtime `TopK`, keeping CPU and CUDA bit-identical.
 
-use std::borrow::Cow;
 use std::cmp::Ordering;
 
 use nxrt_ep_api::{EpError, Kernel, KernelFactory, Result, TensorMut, TensorView};
-use nxrt_ir::{DataType, Node, Shape};
+use nxrt_ep_ops::dsa_index_select::{
+    INPUT_NAMES, OP, is_supported_float, parse_attributes, unsupported_reason,
+    validate_attribute_names,
+};
+use nxrt_ir::{DataType, Node};
 
 use super::{check_arity, write_dense_bytes};
 use crate::dtype::to_dense_f32_widen;
-
-const OP: &str = "DsaIndexSelect";
-
-const INPUT_NAMES: [&str; 4] = ["query", "key", "weights", "attention_bias"];
 
 /// Bias values at or below this magnitude are treated as `-inf` causal fill
 /// (`-inf` and `f32::MIN`/`torch.finfo.min` ≈ `-3.4e38` both qualify).
@@ -77,13 +76,6 @@ pub struct DsaIndexSelectKernel {
     weights_scale: f32,
 }
 
-#[derive(Clone, Copy)]
-struct Attributes {
-    top_k: usize,
-    scale: f32,
-    weights_scale: f32,
-}
-
 impl KernelFactory for DsaIndexSelectFactory {
     fn unsupported_reason(
         &self,
@@ -96,26 +88,14 @@ impl KernelFactory for DsaIndexSelectFactory {
     }
 
     fn create(&self, node: &Node, _input_shapes: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
-        let attrs = validate_metadata(node, None)?;
+        validate_attribute_names(node).map_err(error)?;
+        let attrs = parse_attributes(node).map_err(error)?;
         Ok(Box::new(DsaIndexSelectKernel {
             top_k: attrs.top_k,
             scale: attrs.scale,
             weights_scale: attrs.weights_scale,
         }))
     }
-}
-
-/// Claim-time gate shared with the CUDA execution provider so the device kernel
-/// rejects exactly the attr/dtype/rank/shape combinations the CPU oracle does,
-/// keeping the two backends' `supports_op` contracts in lockstep.
-pub fn unsupported_reason(
-    node: &Node,
-    shapes: &[Shape],
-    input_dtypes: &[DataType],
-) -> Option<Cow<'static, str>> {
-    validate_metadata(node, Some((shapes, input_dtypes)))
-        .err()
-        .map(|error| Cow::Owned(error.to_string()))
 }
 
 #[derive(Clone, Copy)]
@@ -311,180 +291,11 @@ fn score_order(a: (f32, usize), b: (f32, usize)) -> Ordering {
     }
 }
 
-fn validate_metadata(
-    node: &Node,
-    claim_metadata: Option<(&[Shape], &[DataType])>,
-) -> Result<Attributes> {
-    for name in node.attributes.keys() {
-        if !matches!(name.as_str(), "top_k" | "scale" | "weights_scale") {
-            return Err(error(format!(
-                "attribute '{name}' is not part of the frozen v1 ABI"
-            )));
-        }
-    }
-    let top_k = required_positive_int(node, "top_k")?;
-    let scale = required_finite_positive_float(node, "scale")?;
-    let weights_scale = match node.attr("weights_scale") {
-        Some(attribute) => {
-            let value = attribute
-                .as_float()
-                .ok_or_else(|| error("attribute 'weights_scale' must be a float"))?;
-            if !value.is_finite() || value <= 0.0 {
-                return Err(error("attribute 'weights_scale' must be finite and > 0"));
-            }
-            value
-        }
-        None => 1.0,
-    };
-    let attrs = Attributes {
-        top_k,
-        scale,
-        weights_scale,
-    };
-    if let Some((shapes, dtypes)) = claim_metadata {
-        validate_claim_metadata(node, shapes, dtypes, attrs).map_err(error)?;
-    }
-    Ok(attrs)
-}
-
-fn validate_claim_metadata(
-    node: &Node,
-    shapes: &[Shape],
-    dtypes: &[DataType],
-    attrs: Attributes,
-) -> std::result::Result<(), String> {
-    if node.inputs().len() != 4 {
-        return Err(format!(
-            "expected 4 positional inputs, got {}",
-            node.inputs().len()
-        ));
-    }
-    if node.outputs().len() != 1 {
-        return Err(format!("expected 1 output, got {}", node.outputs().len()));
-    }
-    if shapes.len() != node.inputs().len() || dtypes.len() != node.inputs().len() {
-        return Err(format!(
-            "claim metadata must cover all {} positional inputs",
-            node.inputs().len()
-        ));
-    }
-    for (index, name) in INPUT_NAMES.iter().enumerate() {
-        if node.inputs()[index].is_none() {
-            return Err(format!("required input {index} ('{name}') is omitted"));
-        }
-        if !is_supported_float(dtypes[index]) {
-            return Err(format!(
-                "input {index} ('{name}') dtype {:?} unsupported; expected Float32, Float16, or BFloat16",
-                dtypes[index]
-            ));
-        }
-    }
-    for index in [1, 2] {
-        if dtypes[index] != dtypes[0] {
-            return Err(format!(
-                "input {index} ('{}') dtype {:?} must match query dtype {:?}",
-                INPUT_NAMES[index], dtypes[index], dtypes[0]
-            ));
-        }
-    }
-    if dtypes[3] != DataType::Float32 {
-        return Err(format!(
-            "input 3 ('attention_bias') dtype {:?} unsupported; expected Float32",
-            dtypes[3]
-        ));
-    }
-    let expected_ranks = [4usize, 3, 3, 4];
-    for (index, &rank) in expected_ranks.iter().enumerate() {
-        if shapes[index].len() != rank {
-            return Err(format!(
-                "input {index} ('{}') rank {} unsupported; expected {rank}",
-                INPUT_NAMES[index],
-                shapes[index].len()
-            ));
-        }
-    }
-    // Static cross-input consistency (dynamic dims defer to run-time checks).
-    require_same_static(&shapes[0], 0, &shapes[1], 0, "query/key batch")?;
-    require_same_static(&shapes[0], 0, &shapes[2], 0, "query/weights batch")?;
-    require_same_static(&shapes[0], 0, &shapes[3], 0, "query/bias batch")?;
-    require_same_static(&shapes[0], 1, &shapes[2], 1, "query/weights seq")?;
-    require_same_static(&shapes[0], 2, &shapes[2], 2, "query/weights heads")?;
-    require_same_static(&shapes[0], 3, &shapes[1], 2, "query/key head_dim")?;
-    require_same_static(&shapes[0], 1, &shapes[3], 2, "query/bias seq")?;
-    require_same_static(&shapes[1], 1, &shapes[3], 3, "key/bias seq")?;
-    check_static_dim(&shapes[3], 1, 1, "attention_bias head-broadcast")?;
-    // Output shape/dtype are not part of claim metadata (inputs only), so the
-    // Int64 + `[B,1,S,top_k]` output contract is enforced at execute time (see
-    // `execute`), matching the sibling `IndexShare` claim gate.
-    let _ = attrs;
-    Ok(())
-}
-
-fn is_supported_float(dtype: DataType) -> bool {
-    matches!(
-        dtype,
-        DataType::Float32 | DataType::Float16 | DataType::BFloat16
-    )
-}
-
-fn required_positive_int(node: &Node, name: &str) -> Result<usize> {
-    let value = node
-        .attr(name)
-        .ok_or_else(|| error(format!("missing required integer attribute '{name}'")))?
-        .as_int()
-        .ok_or_else(|| error(format!("attribute '{name}' must be an integer")))?;
-    usize::try_from(value)
-        .ok()
-        .filter(|&value| value > 0)
-        .ok_or_else(|| error(format!("attribute '{name}' must be > 0")))
-}
-
-fn required_finite_positive_float(node: &Node, name: &str) -> Result<f32> {
-    let value = node
-        .attr(name)
-        .ok_or_else(|| error(format!("missing required float attribute '{name}'")))?
-        .as_float()
-        .ok_or_else(|| error(format!("attribute '{name}' must be a float")))?;
-    if !value.is_finite() || value <= 0.0 {
-        return Err(error(format!("attribute '{name}' must be finite and > 0")));
-    }
-    Ok(value)
-}
-
 fn require_eq(name: &str, left: usize, right: usize) -> Result<()> {
     if left != right {
         return Err(error(format!(
             "{name} dimensions differ: {left} vs {right}"
         )));
-    }
-    Ok(())
-}
-
-fn check_static_dim(
-    shape: &Shape,
-    axis: usize,
-    expected: usize,
-    name: &str,
-) -> std::result::Result<(), String> {
-    if let Some(actual) = shape[axis].as_static()
-        && actual != expected
-    {
-        return Err(format!("{name} must be {expected}, got {actual}"));
-    }
-    Ok(())
-}
-
-fn require_same_static(
-    left: &Shape,
-    left_axis: usize,
-    right: &Shape,
-    right_axis: usize,
-    name: &str,
-) -> std::result::Result<(), String> {
-    if let (Some(left), Some(right)) = (left[left_axis].as_static(), right[right_axis].as_static())
-        && left != right
-    {
-        return Err(format!("{name} dimensions differ: {left} vs {right}"));
     }
     Ok(())
 }
@@ -497,7 +308,7 @@ fn error(message: impl Into<String>) -> EpError {
 mod tests {
     use super::*;
     use crate::kernels::testutil::Owned;
-    use nxrt_ir::{Attribute, Graph, NodeId, static_shape};
+    use nxrt_ir::{Attribute, Graph, NodeId, Shape, static_shape};
 
     const NEG: f32 = f32::NEG_INFINITY;
 

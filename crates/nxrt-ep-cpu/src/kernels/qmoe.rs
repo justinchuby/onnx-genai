@@ -7993,7 +7993,7 @@ mod tests {
     /// are exercised.
     #[test]
     fn qmoe_swiglu_default_clip_attrs_match_reference_formula() {
-        let (got, want) = run_clipped_swiglu(1.0, 0.0, crate::kernels::moe::DEFAULT_SWIGLU_LIMIT);
+        let (got, want) = run_clipped_swiglu(1.0, 0.0, nxrt_ir::moe::DEFAULT_SWIGLU_LIMIT);
         assert_close(&got, &want);
     }
 
@@ -8015,8 +8015,7 @@ mod tests {
     /// catch that by asserting the non-default output differs.
     #[test]
     fn qmoe_swiglu_non_default_clip_attrs_change_output_vs_defaults() {
-        let (default_output, _) =
-            run_clipped_swiglu(1.0, 0.0, crate::kernels::moe::DEFAULT_SWIGLU_LIMIT);
+        let (default_output, _) = run_clipped_swiglu(1.0, 0.0, nxrt_ir::moe::DEFAULT_SWIGLU_LIMIT);
         let (non_default_output, _) = run_clipped_swiglu(1.702, 1.0, 3.5);
         assert_ne!(
             default_output, non_default_output,

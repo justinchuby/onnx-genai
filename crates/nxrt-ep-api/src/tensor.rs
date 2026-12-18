@@ -33,6 +33,8 @@ use std::marker::PhantomData;
 
 use crate::error::{EpError, Result};
 
+pub mod host;
+
 /// An opaque immutable device pointer (a host pointer for CPU tensors).
 #[derive(Clone, Copy, Debug)]
 pub struct DevicePtr(pub *const std::ffi::c_void);

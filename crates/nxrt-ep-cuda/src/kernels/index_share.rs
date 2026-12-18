@@ -55,10 +55,8 @@
 //!
 //! ## Claim-time gating
 //!
-//! [`unsupported_reason`] (in the CUDA provider) delegates to the CPU oracle's
-//! own `unsupported_reason`, so the two backends reject exactly the same
-//! dtype/layout/arity/shape combinations at claim time rather than claiming a
-//! node and falling back inside the kernel.
+//! [`unsupported_reason`] applies the CUDA storage requirements and the
+//! shared [`nxrt_ep_ops::index_share`] contract before claiming the node.
 
 use std::borrow::Cow;
 use std::ffi::c_void;
@@ -71,17 +69,14 @@ use nxrt_ep_api::{
     CaptureSupport, EpError, Kernel, KernelFactory, Result, TensorMetadata, TensorMut, TensorView,
     WorkspaceLifetime, WorkspaceRequirement, WorkspaceView,
 };
+use nxrt_ep_ops::index_share::{self, Attributes, INPUT_NAMES, OP, is_supported_float};
 use nxrt_ir::{DataType, Node};
 
 use crate::error::driver_err;
 use crate::runtime::{CudaRuntime, cuptr};
 
-const OP: &str = "IndexShare";
-
-/// Claim-time validation preserving the CPU oracle's structural ABI checks
-/// while extending its f32-only execution oracle to CUDA's f16/bf16 storage
-/// variants. The CPU validation receives an f32 dtype projection after this
-/// method has enforced CUDA's homogeneous floating dtype contract.
+/// Claim-time validation adds CUDA's homogeneous storage check before the
+/// shared shape and attribute checks.
 pub(crate) fn unsupported_reason(
     node: &Node,
     shapes: &[nxrt_ir::Shape],
@@ -94,10 +89,7 @@ pub(crate) fn unsupported_reason(
             .unwrap_or(DataType::Undefined)
     };
     let dtype = dtype_at(0);
-    if !matches!(
-        dtype,
-        DataType::Float32 | DataType::Float16 | DataType::BFloat16
-    ) {
+    if !is_supported_float(dtype) {
         return Some(Cow::Owned(format!(
             "IndexShare: query dtype {dtype:?} unsupported on CUDA (expected f32, f16, or bf16)"
         )));
@@ -110,20 +102,7 @@ pub(crate) fn unsupported_reason(
             ));
         }
     }
-    let projected: Vec<_> = input_dtypes
-        .iter()
-        .map(|&candidate| {
-            if matches!(
-                candidate,
-                DataType::Float32 | DataType::Float16 | DataType::BFloat16
-            ) {
-                DataType::Float32
-            } else {
-                candidate
-            }
-        })
-        .collect();
-    nxrt_ep_cpu::kernels::index_share::unsupported_reason(node, shapes, &projected)
+    index_share::unsupported_reason(node, shapes, input_dtypes)
 }
 
 /// Capture-error latch bit raised by [`validate_index_rows`] when a captured
@@ -133,16 +112,6 @@ pub(crate) fn unsupported_reason(
 /// per-step logits sync, so a poisoned replay is rejected before its token is
 /// consumed.
 pub const INDEX_SHARE_CAPTURE_ERROR_INDEX: u32 = 512;
-const INPUT_NAMES: [&str; 7] = [
-    "query",
-    "key",
-    "value",
-    "past_key",
-    "past_value",
-    "selected_indices",
-    "attention_bias",
-];
-
 /// Threads per block for the bulk-copy present-cache builder.
 const BLOCK: u32 = 256;
 /// Threads per block for `index_share_row` (one block services one output row).
@@ -649,24 +618,11 @@ pub struct IndexShareFactory {
 
 impl KernelFactory for IndexShareFactory {
     fn create(&self, node: &Node, _input_shapes: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
-        let num_heads = required_positive_int(node, "num_heads")?;
-        let kv_num_heads = optional_positive_int(node, "kv_num_heads")?.unwrap_or(num_heads);
-        if num_heads % kv_num_heads != 0 {
-            return Err(error(format!(
-                "num_heads {num_heads} must be a multiple of kv_num_heads {kv_num_heads}"
-            )));
-        }
-        let scale = node
-            .attr("scale")
-            .map(|attribute| {
-                attribute
-                    .as_float()
-                    .ok_or_else(|| error("attribute 'scale' must be a float"))
-            })
-            .transpose()?;
-        if scale.is_some_and(|scale| !scale.is_finite() || scale <= 0.0) {
-            return Err(error("attribute 'scale' must be finite and > 0"));
-        }
+        let Attributes {
+            num_heads,
+            kv_num_heads,
+            scale,
+        } = index_share::parse_attributes(node).map_err(error)?;
         Ok(Box::new(IndexShareKernel {
             runtime: self.runtime.clone(),
             num_heads,
@@ -1768,38 +1724,58 @@ fn dtype_code(dtype: DataType) -> Result<i32> {
     }
 }
 
-fn required_positive_int(node: &Node, name: &str) -> Result<usize> {
-    let value = node
-        .attr(name)
-        .ok_or_else(|| error(format!("missing required integer attribute '{name}'")))?
-        .as_int()
-        .ok_or_else(|| error(format!("attribute '{name}' must be an integer")))?;
-    usize::try_from(value)
-        .ok()
-        .filter(|&value| value > 0)
-        .ok_or_else(|| error(format!("attribute '{name}' must be > 0")))
-}
-
-fn optional_positive_int(node: &Node, name: &str) -> Result<Option<usize>> {
-    node.attr(name)
-        .map(|attribute| {
-            let value = attribute
-                .as_int()
-                .ok_or_else(|| error(format!("attribute '{name}' must be an integer")))?;
-            usize::try_from(value)
-                .ok()
-                .filter(|&value| value > 0)
-                .ok_or_else(|| error(format!("attribute '{name}' must be > 0")))
-        })
-        .transpose()
-}
-
 fn optional_input<'a>(inputs: &'a [TensorView<'a>], index: usize) -> Option<&'a TensorView<'a>> {
     inputs.get(index).filter(|input| !input.is_absent())
 }
 
 fn error(message: impl Into<String>) -> EpError {
     EpError::KernelFailed(format!("cuda_ep {OP}: {}", message.into()))
+}
+
+#[test]
+fn claim_accepts_homogeneous_half_storage_with_omitted_cache() {
+    use nxrt_ir::{Attribute, NodeId, ValueId, static_shape};
+
+    let mut node = Node::new(
+        NodeId(0),
+        OP,
+        vec![
+            Some(ValueId(0)),
+            Some(ValueId(1)),
+            Some(ValueId(2)),
+            None,
+            None,
+            Some(ValueId(3)),
+        ],
+        vec![ValueId(4)],
+    );
+    node.attributes
+        .insert("num_heads".into(), Attribute::Int(2));
+    let shapes = [
+        static_shape([1, 2, 1, 8]),
+        static_shape([1, 2, 2, 8]),
+        static_shape([1, 2, 2, 8]),
+        vec![],
+        vec![],
+        static_shape([1, 1, 1, 2]),
+    ];
+    for dtype in [DataType::Float16, DataType::BFloat16] {
+        let mut dtypes = [
+            dtype,
+            dtype,
+            dtype,
+            DataType::Undefined,
+            DataType::Undefined,
+            DataType::Int32,
+        ];
+        assert!(unsupported_reason(&node, &shapes, &dtypes).is_none());
+        dtypes[1] = DataType::Float32;
+        let reason = unsupported_reason(&node, &shapes, &dtypes).unwrap();
+        assert!(
+            reason.contains("must use the same floating dtype on CUDA"),
+            "{reason}"
+        );
+    }
 }
 
 #[cfg(test)]

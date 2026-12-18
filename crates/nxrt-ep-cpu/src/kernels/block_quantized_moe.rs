@@ -3065,13 +3065,13 @@ mod tests {
                 [Some(&w1), Some(&w2), w3.as_ref()],
                 [Some(&b1), Some(&b2), b3.as_ref()],
                 [l1, l2, l3],
-                crate::kernels::moe::MoeActivationAttributes {
+                nxrt_ir::moe::MoeActivationAttributes {
                     activation: match activation {
-                        "identity" => crate::kernels::moe::Activation::Identity,
-                        "relu" => crate::kernels::moe::Activation::Relu,
-                        "gelu" => crate::kernels::moe::Activation::Gelu,
-                        "silu" => crate::kernels::moe::Activation::Silu,
-                        "swiglu" => crate::kernels::moe::Activation::Swiglu,
+                        "identity" => nxrt_ir::moe::Activation::Identity,
+                        "relu" => nxrt_ir::moe::Activation::Relu,
+                        "gelu" => nxrt_ir::moe::Activation::Gelu,
+                        "silu" => nxrt_ir::moe::Activation::Silu,
+                        "swiglu" => nxrt_ir::moe::Activation::Swiglu,
                         _ => unreachable!(),
                     },
                     swiglu_fusion: fusion,

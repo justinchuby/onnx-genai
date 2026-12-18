@@ -158,6 +158,7 @@ operator, ABI or platform support. Integration limits above still apply.
 | [`nxrt-ep-cpu-plugin`](../../crates/nxrt-ep-cpu-plugin/Cargo.toml) | CPU execution provider exported as an ORT plugin-EP cdylib |
 | [`nxrt-ep-cuda`](../../crates/nxrt-ep-cuda/Cargo.toml) | CUDA execution provider for the ONNX runtime using dynamically loaded NVIDIA libraries and NVRTC kernels |
 | [`nxrt-ep-cuda-plugin`](../../crates/nxrt-ep-cuda-plugin/Cargo.toml) | CUDA execution provider exported as an ORT plugin-EP cdylib |
+| [`nxrt-ep-ops`](../../crates/nxrt-ep-ops/Cargo.toml) | Shared private-operator contracts and portable implementations, including the host fallback for CUDA `CompressedSparseAttention` |
 | [`nxrt-ep-plugin`](../../crates/nxrt-ep-plugin/Cargo.toml) | Outbound adapter: projects any nxrt ExecutionProvider through the ORT plugin-EP C ABI so upstream ORT can load it as a real EP |
 | [`nxrt-ep-shared-mock-plugin`](../../crates/nxrt-ep-shared-mock-plugin/Cargo.toml) | Test-only CPU-backed shared-EP plugin cdylib used for real-ORT conformance of the shared-EP ownership path |
 | [`nxrt-hostmon`](../../crates/nxrt-hostmon/Cargo.toml) | Foreign-CPU contention on a process's confined core set, for trustworthy benchmarks |

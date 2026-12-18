@@ -2827,6 +2827,7 @@ dependencies = [
 name = "nxrt-ep-ops"
 version = "0.1.0-dev.8"
 dependencies = [
+ "half",
  "nxrt-ep-api",
  "nxrt-ir",
 ]

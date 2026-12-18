@@ -2,7 +2,7 @@
 //! B2 weight formats (`block_fp8`, `fp4_planar`) — the mixed-projection routed
 //! primitive stacked on the planar matmul slice ([`super::planar_block_decode`])
 //! and the CPU planar oracle
-//! ([`nxrt_ep_cpu::kernels::planar_block_quant`]).
+//! ([`nxrt_ep_ops::planar_block_quant`]).
 //!
 //! ## What this slice delivers
 //!
@@ -54,7 +54,7 @@
 //! Mobius #602 / Deckard #593 exporter. Wiring the aux-scale node inputs is the
 //! explicit next slice; immutable bank value admission already reuses the CPU
 //! planar oracle and is required by this primitive's launch API. The
-//! nxrt-ep-cpu `planar_block_quant` oracle owns the op-level routed path
+//! portable `planar_block_quant` oracle covers the op-level routed path
 //! until then. This primitive is the runtime capability the exporter probes
 //! before it may emit a planar MoE node.
 
@@ -65,11 +65,11 @@ use std::sync::{Arc, OnceLock};
 use cudarc::driver::sys::CUdeviceptr;
 use cudarc::driver::{LaunchConfig, PushKernelArg};
 use nxrt_ep_api::{DeviceBuffer, DeviceGraphResource, EpError, ExecutionProvider, Result};
-use nxrt_ep_cpu::kernels::moe::{Activation, validate_moe_activation_attributes};
-use nxrt_ep_cpu::kernels::planar_block_quant::{
-    FP4_MICROSCALE_BLOCK as CPU_FP4_MICROSCALE_BLOCK, PlanarBankIdentity, PlanarBlockFormat,
-    PlanarLayout, validate_planar_expert_bank_values,
+use nxrt_ep_ops::planar_block_quant::{
+    FP4_MICROSCALE_BLOCK, PlanarBankIdentity, PlanarBlockFormat, PlanarLayout,
+    validate_planar_expert_bank_values,
 };
+use nxrt_ir::moe::{Activation, validate_moe_activation_attributes};
 use nxrt_memory_api::ProviderContextIdentity;
 
 use crate::error::driver_err;
@@ -232,7 +232,7 @@ impl PlanarMoeProjection {
                 (PlanarBlockFormat::BlockFp8, self.bs0, self.bs1)
             }
             crate::kernels::planar_block_decode::PLANAR_FORMAT_FP4_PLANAR => {
-                (PlanarBlockFormat::Fp4Planar, 1, CPU_FP4_MICROSCALE_BLOCK)
+                (PlanarBlockFormat::Fp4Planar, 1, FP4_MICROSCALE_BLOCK)
             }
             other => return Err(kernel_err(format!("unknown planar format id {other}"))),
         };

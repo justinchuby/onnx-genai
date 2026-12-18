@@ -1,6 +1,6 @@
 //! Exact-format CUDA **device execution** for the DeepSeek-V4 planar B2 weight
 //! formats (`block_fp8`, `fp4_planar`) — the runtime slice stacked on the CPU
-//! planar ABI (`nxrt_ep_cpu::kernels::planar_block_quant`) and the
+//! planar ABI (`nxrt_ep_ops::planar_block_quant`) and the
 //! host-mirror decode (`#2068`).
 //!
 //! ## What this slice delivers
@@ -16,7 +16,7 @@
 //!
 //! The device arithmetic is kept adjacent to a **bit-identical host Rust mirror**
 //! (`mirror_*`, below). The mirror is proven equal to the CPU oracle
-//! (`nxrt_ep_cpu::kernels::planar_block_quant`) by the unit tests here
+//! (`nxrt_ep_ops::planar_block_quant`) by the unit tests here
 //! *without a GPU*, and the on-device kernel is proven equal to the CPU oracle by
 //! the GPU integration test (`tests/planar_block_decode_gpu.rs`). The mirror
 //! therefore stays as the inspection anchor between the two.
@@ -62,9 +62,9 @@ use std::sync::Arc;
 use cudarc::driver::sys::CUdeviceptr;
 use cudarc::driver::{LaunchConfig, PushKernelArg};
 use nxrt_ep_api::{DeviceBuffer, DeviceGraphResource, EpError, ExecutionProvider, Result};
-use nxrt_ep_cpu::kernels::planar_block_quant::{
-    FP4_MICROSCALE_BLOCK as CPU_FP4_MICROSCALE_BLOCK, PlanarBankIdentity, PlanarBlockFormat,
-    PlanarLayout, validate_planar_values,
+use nxrt_ep_ops::planar_block_quant::{
+    FP4_MICROSCALE_BLOCK, FP4_PACK_FACTOR, PlanarBankIdentity, PlanarBlockFormat, PlanarLayout,
+    validate_planar_values,
 };
 use nxrt_ir::DataType;
 use nxrt_memory_api::ProviderContextIdentity;
@@ -72,12 +72,6 @@ use nxrt_memory_api::ProviderContextIdentity;
 use crate::error::driver_err;
 use crate::provider::{CudaExecutionProvider, CudaSealedAllocation};
 use crate::runtime::{CudaRuntime, cuptr};
-
-/// Logical input elements per UE8M0 micro-scale in `fp4_planar` (MXFP4 block-32).
-pub(crate) const FP4_MICROSCALE_BLOCK: usize = 32;
-
-/// Logical `fp4_planar` weight elements packed per stored `I8` byte (two nibbles).
-pub(crate) const FP4_PACK_FACTOR: usize = 2;
 
 /// `format` selector shared by the device kernel and the host mirror.
 pub const PLANAR_FORMAT_BLOCK_FP8: i32 = 0;
@@ -94,13 +88,13 @@ pub(crate) const PLANAR_BLOCK_DECODE_CUH: &str = r#"
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
 // E2M1 value LUT, sign bit included (index 8 is -0.0). Matches the CPU
-// nxrt_ep_cpu::kernels::block_dequant E2M1 table bit-for-bit.
+// nxrt_ep_ops::block_dequant E2M1 table bit-for-bit.
 __device__ __constant__ float planar_e2m1_lut[16] = {
     0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
     -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f
 };
 // UE8M0 power-of-two scale: 0xff reserved (NaN), 0 -> 2^-127, else 2^(e-127).
-// Matches nxrt_ep_cpu::kernels::block_dequant::decode_e8m0_scale.
+// Matches nxrt_ep_ops::block_dequant::decode_e8m0_scale.
 __device__ __forceinline__ float planar_e8m0_scale(unsigned char e) {
     if (e == 0xffu) return __uint_as_float(0x7fc00000u);
     if (e == 0u)    return __uint_as_float(0x00400000u);
@@ -267,7 +261,7 @@ impl PlanarLinearDims {
     fn cpu_layout(&self) -> Result<PlanarLayout> {
         let (format, block_out, block_in) = match self.format {
             PLANAR_FORMAT_BLOCK_FP8 => (PlanarBlockFormat::BlockFp8, self.bs0, self.bs1),
-            PLANAR_FORMAT_FP4_PLANAR => (PlanarBlockFormat::Fp4Planar, 1, CPU_FP4_MICROSCALE_BLOCK),
+            PLANAR_FORMAT_FP4_PLANAR => (PlanarBlockFormat::Fp4Planar, 1, FP4_MICROSCALE_BLOCK),
             other => return Err(kernel_err(format!("unknown planar format id {other}"))),
         };
         PlanarLayout::new(

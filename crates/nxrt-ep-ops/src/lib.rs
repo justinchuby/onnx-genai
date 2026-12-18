@@ -16,8 +16,18 @@
 //!    [`nxrt_ep_api::OpRegistry`] registration helpers ([`ops`]).
 //! 2. Specialization of verified `pkg.gguf` model-local function calls into
 //!    private EP dispatch nodes at claim/compile time ([`gguf`]).
+//! 3. Shared operator contracts, block codecs and portable host implementations.
 
 #![forbid(unsafe_code)]
+
+pub mod block_dequant;
+pub mod compressed_sparse_attention;
+pub mod dsa_index_select;
+pub mod index_share;
+pub mod planar_block_quant;
+pub mod sparse_kv_gather;
+#[cfg(test)]
+mod testutil;
 
 pub mod ops {
     //! Canonical registry descriptors and registration helpers for common

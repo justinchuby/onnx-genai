@@ -30,9 +30,9 @@ use crate::dtype::write_dense_f32_narrow;
 mod input_workspace;
 use input_workspace::MoeInputs;
 
-pub use nxrt_ir::moe::{
-    Activation, DEFAULT_SWIGLU_LIMIT, MoeActivationAttributes, validate_moe_activation_attributes,
-};
+use nxrt_ir::moe::{Activation, MoeActivationAttributes};
+#[cfg(test)]
+use nxrt_ir::moe::{DEFAULT_SWIGLU_LIMIT, validate_moe_activation_attributes};
 
 /// Factory for the ORT contrib `MoE` operator.
 pub struct MoEFactory;
@@ -116,30 +116,13 @@ impl MoeAttributes {
         if k <= 0 {
             return Err(error(format!("k must be > 0, got {k}")));
         }
-        let activation_name = match node.attr("activation_type") {
-            Some(attr) => attr
-                .as_str()
-                .ok_or_else(|| error("attribute activation_type must be a string"))?,
-            None => "relu",
-        };
         let normalize = bool_attr(node, "normalize_routing_weights", false)?;
         if parse_sparse_mixer && bool_attr(node, "use_sparse_mixer", false)? {
             return Err(error(
                 "use_sparse_mixer=1 is unsupported by the Phase-1 CPU reference kernel",
             ));
         }
-        let swiglu_fusion = int_attr(node, "swiglu_fusion", 0)?;
-        let activation_alpha = float_attr(node, "activation_alpha", 1.0)?;
-        let activation_beta = float_attr(node, "activation_beta", 0.0)?;
-        let swiglu_limit = float_attr(node, "swiglu_limit", DEFAULT_SWIGLU_LIMIT)?;
-        let activation_attributes = validate_moe_activation_attributes(
-            activation_name,
-            swiglu_fusion,
-            activation_alpha,
-            activation_beta,
-            swiglu_limit,
-        )
-        .map_err(error)?;
+        let activation_attributes = MoeActivationAttributes::from_node(node).map_err(error)?;
         Ok(Self {
             k: k as usize,
             activation: activation_attributes.activation,
@@ -1937,15 +1920,6 @@ fn bool_attr(node: &Node, name: &str, default: bool) -> Result<bool> {
         value => Err(error(format!(
             "attribute {name} must be 0 or 1, got {value}"
         ))),
-    }
-}
-
-fn float_attr(node: &Node, name: &str, default: f32) -> Result<f32> {
-    match node.attr(name) {
-        Some(attr) => attr
-            .as_float()
-            .ok_or_else(|| error(format!("attribute {name} must be a float"))),
-        None => Ok(default),
     }
 }
 
