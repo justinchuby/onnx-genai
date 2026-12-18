@@ -34,9 +34,10 @@ Use `HostPluginPlacement::Exclusive` in `NativePluginSpec::host` for the same st
 placement policy in Rust.
 
 Drift's whole-graph compiler can fuse a retained, verified dequantization
-call into `GroupedMatMul` when that closed projection is the entire partition
-and its packed bank and routes fit the GPU layout. A larger source graph does
-not become a whole-graph candidate just because it contains this pair.
+call into `GroupedMatMul` when that closed projection is the entire partition,
+its packed bank and routes fit the GPU layout, and the backend supports
+host-visible buffers and thread transfer. A larger source graph does not
+become a whole-graph candidate just because it contains this pair.
 
 ## Verify on Metal
 

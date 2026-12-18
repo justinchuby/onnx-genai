@@ -283,6 +283,7 @@ fn admits_grouped_projection<'g>(
     graph: &'g Graph,
     node: &Node,
     matcher: &OnceCell<Option<MatchSession<'g>>>,
+    supports_whole_graph: &impl Fn() -> bool,
 ) -> bool {
     if !crate::grouped_matmul::matches(node) {
         return false;
@@ -291,7 +292,10 @@ fn admits_grouped_projection<'g>(
     // dense banks belong to Drift's standalone GroupedMatMul kernel.
     let Ok((mut folded, replacement)) = nxrt_ir::quantized_grouped::recognize_packed(graph, node)
     else {
-        return retained_grouped_replacement(graph, node, matcher).is_some();
+        // A newly admitted retained pair needs the whole-graph device contract
+        // even when the caller forces whole-partition compilation.
+        return retained_grouped_replacement(graph, node, matcher).is_some()
+            && supports_whole_graph();
     };
     if !crate::packed_grouped::accepts_graph(&replacement)
         || folded
@@ -514,6 +518,7 @@ fn admits_source_node<'g>(
     graph: &'g Graph,
     node: &Node,
     grouped_matcher: &OnceCell<Option<MatchSession<'g>>>,
+    supports_whole_graph: &impl Fn() -> bool,
 ) -> bool {
     let specialized = specialize_gguf_for_graph(node);
     let effective = specialized.as_ref().unwrap_or(node);
@@ -552,7 +557,7 @@ fn admits_source_node<'g>(
     if effective.op_type == "RMSNormalization" {
         return crate::layer_normalization::admits_graph_rms_fp32(effective, graph, version);
     }
-    admits_grouped_projection(graph, effective, grouped_matcher)
+    admits_grouped_projection(graph, effective, grouped_matcher, supports_whole_graph)
         || is_static_view(effective)
         || graph_reduction(graph, effective).is_some()
         || crate::cast::cast_target(effective, version).is_some()
@@ -638,7 +643,7 @@ pub(crate) fn diagnose_source_rejection(graph: &Graph) -> String {
     }
     let grouped_matcher = OnceCell::new();
     for node in graph.nodes().values() {
-        if !admits_source_node(graph, node, &grouped_matcher) {
+        if !admits_source_node(graph, node, &grouped_matcher, &|| true) {
             bad.push(format!(
                 "node({}::{} v{} name={})",
                 node.domain(),
@@ -705,15 +710,27 @@ pub(crate) fn has_gpu_compute(graph: &Graph) -> bool {
     })
 }
 
-pub(crate) fn backend_supports_whole_graph(api: &Api) -> bool {
+pub(super) fn whole_graph_capable(capabilities: u64) -> bool {
     let required =
         u64::from(ffi::NXRT_DRIFT_FFI_THREAD_TRANSFER | ffi::NXRT_DRIFT_FFI_HOST_VISIBLE);
-    Device::open_device(api.clone(), 0)
-        .and_then(|device| device.info())
-        .is_ok_and(|info| info.capabilities & required == required)
+    capabilities & required == required
 }
 
+pub(crate) fn backend_supports_whole_graph(api: &Api) -> bool {
+    Device::open_device(api.clone(), 0)
+        .and_then(|device| device.info())
+        .is_ok_and(|info| whole_graph_capable(info.capabilities))
+}
+
+#[cfg(test)]
 pub(crate) fn admits_source(graph: &Graph) -> bool {
+    admits_source_on_backend(graph, || true)
+}
+
+pub(crate) fn admits_source_on_backend(
+    graph: &Graph,
+    supports_whole_graph: impl Fn() -> bool,
+) -> bool {
     let grouped_matcher = OnceCell::new();
     graph.validate().is_ok()
         && !all_outputs_statically_empty(graph)
@@ -726,7 +743,7 @@ pub(crate) fn admits_source(graph: &Graph) -> bool {
         && graph
             .nodes()
             .values()
-            .all(|node| admits_source_node(graph, node, &grouped_matcher))
+            .all(|node| admits_source_node(graph, node, &grouped_matcher, &supports_whole_graph))
 }
 
 fn graph_timer() -> Option<std::time::Instant> {
@@ -12966,9 +12983,8 @@ fn prepare_graph_kernel(
     aliased_outputs: &[bool],
     row_compiler: Option<&RowIndexCompiler>,
 ) -> Result<GraphKernel> {
-    let required = ffi::NXRT_DRIFT_FFI_THREAD_TRANSFER | ffi::NXRT_DRIFT_FFI_HOST_VISIBLE;
     let capabilities = device.info()?.capabilities;
-    if capabilities & u64::from(required) != u64::from(required) {
+    if !whole_graph_capable(capabilities) {
         return Err(invalid(
             "whole graph needs a transferable device with host-visible boundary buffers",
         ));

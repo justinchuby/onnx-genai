@@ -3071,6 +3071,35 @@ fn whole_graph_packed_grouped_projection_admission() -> anyhow::Result<()> {
 }
 
 #[test]
+fn whole_graph_retained_grouped_requires_transferable_host_buffers() -> anyhow::Result<()> {
+    use crate::drift::graph::{admits_source_on_backend, whole_graph_capable};
+    use mldrift_sys::v5::{NXRT_DRIFT_FFI_HOST_VISIBLE, NXRT_DRIFT_FFI_THREAD_TRANSFER};
+
+    let canonical = packed_expert_routes_graph(2, false, false);
+    let mut retained = canonical.clone();
+    retain_expert_dequantize(&mut retained)?;
+
+    for (capabilities, expected) in [
+        (NXRT_DRIFT_FFI_HOST_VISIBLE, false),
+        (NXRT_DRIFT_FFI_THREAD_TRANSFER, false),
+        (
+            NXRT_DRIFT_FFI_HOST_VISIBLE | NXRT_DRIFT_FFI_THREAD_TRANSFER,
+            true,
+        ),
+    ] {
+        assert_eq!(
+            admits_source_on_backend(&retained, || whole_graph_capable(u64::from(capabilities))),
+            expected,
+            "retained projection with capabilities {capabilities:#x}"
+        );
+    }
+    assert!(admits_source_on_backend(&canonical, || {
+        panic!("canonical source admission must not probe the backend")
+    }));
+    Ok(())
+}
+
+#[test]
 fn whole_graph_retained_grouped_requires_bindable_bank() -> anyhow::Result<()> {
     use crate::{drift::graph::admits_source, packed_grouped};
     use nxrt_ir::{
