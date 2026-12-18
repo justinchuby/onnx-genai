@@ -312,10 +312,12 @@ pub(super) fn dynamic_output_shapes(
                 boxes_shape,
                 &scores,
                 scores_shape,
-                max_output_boxes_per_class,
-                iou_threshold,
-                score_threshold,
-                center_point_box,
+                nxrt_ep_ops::non_max_suppression::NmsParameters {
+                    max_output_boxes_per_class,
+                    iou_threshold,
+                    score_threshold,
+                    center_point_box,
+                },
             )
             .ok()?;
             Some(vec![vec![selected.len(), 3]])
