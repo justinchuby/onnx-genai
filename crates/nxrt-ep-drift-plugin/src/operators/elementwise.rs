@@ -1,4 +1,4 @@
-//! Shape-specialized Rust lowering for FP32 elementwise operations.
+//! Shape-specialized Rust lowering for Drift elementwise operations.
 
 use std::collections::HashSet;
 use std::sync::{Arc, LazyLock, Mutex};
@@ -6,37 +6,75 @@ use std::sync::{Arc, LazyLock, Mutex};
 use nxrt_ep_api::{EpError, Kernel, Result, TensorMut, TensorView};
 use nxrt_ir::graph_rewrite::{OptimizationPass, PassContext};
 use nxrt_ir::pattern::MatchSession;
-use nxrt_ir::{Attribute, DataType, Graph, Node, Shape};
+use nxrt_ir::{Attribute, DataType, Dim, Graph, Node, Shape};
 use nxrt_optimizer::RecognitionRule;
 use nxrt_optimizer::recognition::{capture_node, capture_value};
 
-use super::{Backend, DriftKernel, broadcast_shape, drift_shape, region, unary_shader};
+use super::lowering_binary::{ElementwiseOperation, Operation};
+use super::region::builder::{Builder, WordFormat};
+use super::word_buffer::{WordInput, with_word_output};
+use super::{
+    Backend, DeviceGraph, DriftKernel, broadcast_shape, drift_shape, region, unary_shader,
+};
 
 pub(super) fn supports(arity: usize, shapes: &[Shape], dtypes: &[DataType]) -> bool {
-    if shapes.len() != arity
-        || dtypes.len() != arity
-        || dtypes.iter().any(|&dtype| dtype != DataType::Float32)
-    {
+    shapes.len() == arity
+        && dtypes.len() == arity
+        && dtypes.iter().all(|&dtype| dtype == DataType::Float32)
+        && match shapes {
+            [left, right] => compatible_broadcast(left, right),
+            _ => true,
+        }
+}
+
+fn compatible_broadcast(left: &[Dim], right: &[Dim]) -> bool {
+    if left.len().max(right.len()) > 4 {
+        return left == right;
+    }
+    left.iter()
+        .rev()
+        .zip(right.iter().rev())
+        .all(|(left, right)| {
+            left.as_static()
+                .zip(right.as_static())
+                .is_none_or(|(left, right)| left == right || left == 1 || right == 1)
+        })
+}
+
+pub(super) fn narrow_add_format(dtype: DataType) -> Option<WordFormat> {
+    match dtype {
+        DataType::Float16 if cfg!(target_endian = "little") => Some(WordFormat::Float16),
+        DataType::BFloat16 if cfg!(target_endian = "little") => Some(WordFormat::BFloat16),
+        _ => None,
+    }
+}
+
+pub(super) fn is_narrow_add(node: &Node, opset: u64) -> bool {
+    node.overload.is_empty()
+        && !node.has_runtime_artifact()
+        && matches!(node.outputs(), [Some(_)])
+        && matches!(
+            super::opcode(node, opset),
+            Some(super::Lowering::Elementwise {
+                code: super::ADD_CODE,
+                ..
+            })
+        )
+}
+
+pub(super) fn supports_narrow_add(left: &[Dim], right: &[Dim]) -> bool {
+    if !compatible_broadcast(left, right) {
         return false;
     }
-    if let [left, right] = shapes {
-        if left.len().max(right.len()) > 4 {
-            return left == right;
+    match (
+        nxrt_ir::as_static_shape(left),
+        nxrt_ir::as_static_shape(right),
+    ) {
+        (Some(left), Some(right)) if !left.contains(&0) && !right.contains(&0) => {
+            broadcast_shape(&[left, right]).is_some()
         }
-        if left
-            .iter()
-            .rev()
-            .zip(right.iter().rev())
-            .any(|(left, right)| {
-                left.as_static()
-                    .zip(right.as_static())
-                    .is_some_and(|(left, right)| left != right && left != 1 && right != 1)
-            })
-        {
-            return false;
-        }
+        _ => true,
     }
-    true
 }
 
 pub(super) fn compile(
@@ -305,8 +343,56 @@ struct Elementwise {
     name: String,
     program: Program,
     arity: usize,
-    compiled: Mutex<Option<DriftKernel>>,
+    compiled: Mutex<Option<Compiled>>,
     integer: Option<Mutex<Box<dyn Kernel>>>,
+}
+
+enum Compiled {
+    Float(DriftKernel),
+    Narrow(NarrowAdd),
+}
+
+struct NarrowAdd {
+    graph: DeviceGraph,
+    input_shapes: [Vec<usize>; 2],
+    format: WordFormat,
+}
+
+impl NarrowAdd {
+    fn compile(
+        backend: &Arc<Backend>,
+        input_shapes: [Vec<usize>; 2],
+        format: WordFormat,
+    ) -> Result<Self> {
+        let geometry = broadcast_shape(&input_shapes).ok_or_else(|| {
+            EpError::KernelFailed(format!(
+                "ML Drift narrow Add inputs {input_shapes:?} exceed supported GPU broadcast geometry"
+            ))
+        })?;
+        let mut builder = Builder::new(&backend.builder_api)?;
+        let left = builder.flat_float_input(geometry.left.iter().product(), Some(format))?;
+        let left = builder.reshape(left, geometry.left)?;
+        let right = builder.flat_float_input(geometry.right.iter().product(), Some(format))?;
+        let right = builder.reshape(right, geometry.right)?;
+        let result = builder.broadcast_binary(
+            Operation::Elementwise(ElementwiseOperation::Add),
+            left,
+            right,
+            geometry.output_bhwc,
+        )?;
+        let count = geometry.output_bhwc.iter().product();
+        let result = builder.reshape(result, [1, 1, 1, count])?;
+        // Store the rounded result at each ONNX Add boundary.
+        let handle = builder.finish_flat_float(result, count, Some(format))?;
+        Ok(Self {
+            graph: DeviceGraph {
+                handle,
+                backend: Arc::clone(backend),
+            },
+            input_shapes,
+            format,
+        })
+    }
 }
 
 impl Kernel for Elementwise {
@@ -363,16 +449,28 @@ impl Kernel for Elementwise {
                 self.name
             )));
         };
+        let narrow = match (&self.program, inputs.first()) {
+            (Program::Pointwise(super::ADD_CODE), Some(input)) => {
+                narrow_add_format(input.dtype).map(|format| (input.dtype, format))
+            }
+            _ => None,
+        };
+        let dtype = narrow.map_or(DataType::Float32, |(dtype, _)| dtype);
         if inputs.len() != self.arity
-            || inputs.iter().any(|input| {
-                input.is_absent() || input.dtype != DataType::Float32 || !input.is_contiguous()
-            })
+            || inputs
+                .iter()
+                .any(|input| input.is_absent() || input.dtype != dtype || !input.is_contiguous())
             || output.is_absent()
-            || output.dtype != DataType::Float32
+            || output.dtype != dtype
             || !output.is_contiguous()
         {
+            let expected = if narrow.is_some() {
+                format!("{dtype:?}")
+            } else {
+                "FP32".into()
+            };
             return Err(EpError::KernelFailed(format!(
-                "ML Drift {} requires dense FP32 operands",
+                "ML Drift {} requires dense {expected} operands",
                 self.name
             )));
         }
@@ -396,19 +494,22 @@ impl Kernel for Elementwise {
                 self.name, output.shape
             )));
         }
+        if let Some((_, format)) = narrow {
+            return self.execute_narrow_add(inputs, output, format);
+        }
         if expected.contains(&0) {
             return Ok(());
         }
         let mut compiled = self.compiled.lock().map_err(|_| {
             EpError::KernelFailed(format!("ML Drift {} graph cache is poisoned", self.name))
         })?;
-        if let Some(kernel) = compiled.as_ref().filter(|kernel| {
-            kernel
+        if let Some(Compiled::Float(kernel)) = compiled.as_ref()
+            && kernel
                 .input_shapes
                 .iter()
                 .map(Vec::as_slice)
                 .eq(inputs.iter().map(|input| input.shape))
-        }) {
+        {
             return kernel.execute(inputs, outputs);
         }
         let shapes = inputs
@@ -504,14 +605,104 @@ MAIN_FUNCTION($0) {{
                 }
             }
         };
-        compiled.insert(kernel).execute(inputs, outputs)
+        let result = kernel.execute(inputs, outputs);
+        *compiled = Some(Compiled::Float(kernel));
+        result
+    }
+}
+
+impl Elementwise {
+    fn execute_narrow_add(
+        &self,
+        inputs: &[TensorView<'_>],
+        output: &mut TensorMut<'_>,
+        format: WordFormat,
+    ) -> Result<()> {
+        let [left, right] = inputs else {
+            return Err(EpError::KernelFailed(
+                "ML Drift narrow Add requires two inputs".into(),
+            ));
+        };
+        let inputs = [left, right];
+        if !output.device.is_host_accessible()
+            || inputs
+                .iter()
+                .any(|input| !input.device.is_host_accessible())
+        {
+            return Err(EpError::KernelFailed(
+                "ML Drift narrow Add requires host-accessible FP16 or BF16 buffers".into(),
+            ));
+        }
+        for input in inputs {
+            input.validate()?;
+        }
+        if output.validate()? == 0 {
+            return Ok(());
+        }
+        let mut cache = self.compiled.lock().map_err(|_| {
+            EpError::KernelFailed(
+                "ML Drift narrow Add graph cache is poisoned; recreate the Session".into(),
+            )
+        })?;
+        if let Some(Compiled::Narrow(kernel)) = cache.as_ref()
+            && kernel.format == format
+            && kernel.input_shapes.each_ref().map(Vec::as_slice) == inputs.map(|input| input.shape)
+        {
+            return kernel.run(inputs, output);
+        }
+        let kernel = NarrowAdd::compile(
+            &self.backend,
+            inputs.map(|input| input.shape.to_vec()),
+            format,
+        )?;
+        let result = kernel.run(inputs, output);
+        *cache = Some(Compiled::Narrow(kernel));
+        result
+    }
+}
+
+impl NarrowAdd {
+    fn run(&self, inputs: [&TensorView<'_>; 2], output: &mut TensorMut<'_>) -> Result<()> {
+        let sources = inputs.map(|input| {
+            // SAFETY: the validated nonempty input spans its logical dense bytes.
+            WordInput::new(unsafe {
+                std::slice::from_raw_parts(input.data_ptr::<u8>(), input.byte_size())
+            })
+        });
+        let pointers = sources.each_ref().map(|input| input.as_ptr().cast());
+        let mut error = [0; 1024];
+        // SAFETY: the validated dense destination is borrowed until synchronous completion.
+        unsafe {
+            with_word_output(
+                output.data_ptr_mut::<u8>(),
+                output.byte_size(),
+                |destination| {
+                    let status =
+                        self.graph
+                            .handle
+                            .run(&pointers, &[destination.cast()], &mut error);
+                    if status != 0 {
+                        return Err(super::diagnostic("execute narrow Add", &error));
+                    }
+                    Ok(())
+                },
+            )
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nxrt_ir::{Dim, NodeId, static_shape};
+    use nxrt_ir::{NodeId, static_shape};
+
+    #[test]
+    fn narrow_add_rejects_broadcast_output_beyond_gpu_indexing() {
+        assert!(!supports_narrow_add(
+            &static_shape([65_536, 1]),
+            &static_shape([1, 65_536])
+        ));
+    }
 
     #[test]
     fn sigmoid_mul_fusion_keeps_operand_order_and_preserves_observable_sigmoid() {

@@ -2021,6 +2021,15 @@ impl ExecutionProvider for DriftProvider {
                 elementwise::supports(2, shapes, dtypes),
                 "ML Drift FP32 pointwise arithmetic needs compatible broadcast shapes",
             ))
+        } else if elementwise::is_narrow_add(node, opset)
+            && let [dtype, other] = dtypes
+            && dtype == other
+            && elementwise::narrow_add_format(*dtype).is_some()
+        {
+            Some((
+                matches!(shapes, [left, right] if elementwise::supports_narrow_add(left, right)),
+                "ML Drift FP16/BF16 Add needs compatible broadcast shapes within GPU indexing limits",
+            ))
         } else if slice::is_slice(node, opset) {
             Some((
                 slice::supports(node, shapes, dtypes),

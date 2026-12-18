@@ -579,6 +579,24 @@ fn admits_source_node<'g>(
                     )
                 });
     }
+    if effective.op_type == "Add"
+        && let ([Some(left), Some(right)], [Some(output)]) =
+            (effective.inputs(), effective.outputs())
+    {
+        let [left, right, output] = [*left, *right, *output].map(|id| graph.value(id));
+        if [left, right, output]
+            .iter()
+            .any(|value| crate::elementwise::narrow_add_format(value.dtype()).is_some())
+        {
+            return crate::elementwise::is_narrow_add(effective, version)
+                && left.dtype() == output.dtype()
+                && right.dtype() == output.dtype()
+                && matches!(
+                    (left.tensor_shape(), right.tensor_shape()),
+                    (Some(left), Some(right)) if crate::elementwise::supports_narrow_add(left, right)
+                );
+        }
+    }
     if crate::linear_attention::matches(effective, version) {
         // A standalone recurrence can handle an empty update without a GPU
         // graph, while still validating its inputs and copying the carry.
@@ -10302,6 +10320,62 @@ fn emit(
             )
         }?;
         return Ok(result[0].clone());
+    }
+    let dtype = graph.value(output).dtype();
+    if crate::elementwise::is_narrow_add(node, version)
+        && crate::elementwise::narrow_add_format(dtype).is_some()
+    {
+        let ([left, right], [Some(a), Some(b)]) = (inputs, node.inputs()) else {
+            return Err(unsupported(node, "narrow Add requires two inputs"));
+        };
+        if [*a, *b]
+            .into_iter()
+            .any(|id| graph.value(id).dtype() != dtype)
+        {
+            return Err(unsupported(
+                node,
+                "narrow Add requires matching operand and output dtypes",
+            ));
+        }
+        let shapes = [logical_shape(graph, *a)?, logical_shape(graph, *b)?];
+        let geometry = crate::broadcast_shape(&shapes).ok_or_else(|| {
+            unsupported(
+                node,
+                format!("cannot broadcast narrow Add inputs {shapes:?}"),
+            )
+        })?;
+        if geometry.output != logical_shape(graph, output)? {
+            return Err(unsupported(
+                node,
+                "narrow Add broadcast result differs from the declared shape",
+            ));
+        }
+        let mut unpack = |value, shape: [i32; 4]| {
+            crate::cast::emit_graph_packed_float(
+                builder,
+                value,
+                dtype,
+                Tensor::new(shape, Scalar::F32)?,
+                shape.into_iter().map(|n| n as usize).product(),
+                true,
+            )
+        };
+        let left = unpack(left, geometry.left)?;
+        let right = unpack(right, geometry.right)?;
+        let sum = broadcast_binary(builder, node, Binary::Add, &left, &right)?;
+        return crate::cast::emit_graph_packed_float(
+            builder,
+            &sum,
+            dtype,
+            tensor(graph, output)?,
+            geometry
+                .output_bhwc
+                .into_iter()
+                .map(|n| n as usize)
+                .product(),
+            false,
+        )
+        .map_err(|error| unsupported(node, error));
     }
     if node.op_type == "Transpose"
         && node
