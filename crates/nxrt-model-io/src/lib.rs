@@ -3,6 +3,7 @@ mod error;
 pub use error::{ModelIoError, Result};
 pub mod chat_template;
 mod gguf_byte_bpe;
+pub mod gguf_inspection;
 mod gguf_sentencepiece;
 pub mod token_event_decode;
 pub mod tokenizer;
