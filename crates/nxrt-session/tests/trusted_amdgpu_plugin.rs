@@ -188,8 +188,14 @@ fn packed_projection_model(
     let mut function = gguf_functions::packed_mul_mat(format, width as i64, depth as i64)
         .expect("canonical packed function");
     if tamper {
-        // The name and overload still match, but the body is no longer canonical.
-        function.node.last_mut().unwrap().input.swap(0, 1);
+        // Keep the same math and shapes but change the executable body.
+        function.node.last_mut().unwrap().output[0] = "product".into();
+        function.node.push(NodeProto {
+            op_type: "Identity".into(),
+            input: vec!["product".into()],
+            output: vec!["Y".into()],
+            ..Default::default()
+        });
     }
     let call = NodeProto {
         domain: function.domain.clone(),
@@ -359,7 +365,51 @@ fn verified_q8_projection_reuses_packed_device_weights() -> Result<(), Box<dyn s
 #[ignore = "requires ROCm/HIPRTC and the AMD GPU plugin cdylib built in the same Cargo profile"]
 fn strict_rocm_rejects_bad_k_quant_projection_and_unimplemented_embeddings()
 -> Result<(), Box<dyn std::error::Error>> {
-    use nxrt_ir::{dequantize_packed::Format, gguf_functions, onnx::*};
+    use nxrt_ep_api::abi::{
+        OrtGraphView, PluginLibrary, amdgpu_plugin::discover_amdgpu_plugin_library,
+    };
+    use nxrt_ir::{
+        GraphView, GraphViewCache, WeightRef, dequantize_packed::Format, gguf_functions,
+        graph_rewrite::InitializerResolver, onnx::*,
+    };
+
+    struct Weights<'a>(&'a nxrt_loader::WeightStore);
+    impl InitializerResolver for Weights<'_> {
+        fn bytes<'a>(&'a self, weight: &'a WeightRef) -> Option<&'a [u8]> {
+            self.0.bytes(weight)
+        }
+    }
+
+    let path = discover_amdgpu_plugin_library()?;
+    // SAFETY: Load the trusted bundled AMD plugin. This library handle is used
+    // only for function candidacy and capability queries, never compilation.
+    let library = unsafe { PluginLibrary::open(&path)?.with_device_execution() }
+        .with_empty_device_enumeration();
+    let limits = nxrt_loader::OnnxLoadLimits::default();
+    let claim_count = |model: &[u8], expected_tag| -> Result<usize, Box<dyn std::error::Error>> {
+        let (graph, store) = nxrt_loader::load_model_ir_bytes_with_weights(model, ".", &limits)?;
+        assert_eq!(graph.nodes().len(), 1);
+        let node = graph.nodes().values().next().unwrap();
+        assert_eq!(
+            node.verified_function_specialization().map(|tag| tag.get()),
+            expected_tag
+        );
+        let cache = GraphViewCache::build(&graph)?;
+        let view = GraphView::new(&graph, &cache);
+        Ok(OrtGraphView::new(&view)
+            .query_plugin_capabilities(&library, None, Some(&Weights(&store)))?
+            .len())
+    };
+    // SAFETY: The library stays live and each call supplies a readable
+    // serialized FunctionProto for the duration of the callback.
+    let retain = unsafe { library.retain_model_function() }.expect("AMD function candidacy hook");
+    let retained = |model: &[u8]| -> Result<u8, prost::DecodeError> {
+        let function = ModelProto::decode(model)?
+            .functions
+            .remove(0)
+            .encode_to_vec();
+        Ok(unsafe { retain(function.as_ptr(), function.len(), 1) })
+    };
 
     let strict = |model| {
         InferenceSession::builder()
@@ -373,34 +423,67 @@ fn strict_rocm_rejects_bad_k_quant_projection_and_unimplemented_embeddings()
             .build()
             .map_err(Box::new)
     };
+    let cpu = |model| {
+        InferenceSession::builder()
+            .model_bytes(model)
+            .device(DevicePreference::Cpu)
+            .option("optimization", "none")
+            .option("opset_conversion", "none")
+            .build()
+            .map_err(Box::new)
+    };
     for format in [Format::Q4K, Format::Q6K] {
         let (_, block_bytes) = format.block();
         let packed = vec![0; 7 * block_bytes];
         let shape = [1, 7, 256];
         let valid = packed_projection_model(format, shape, false, packed.len(), Some(&packed));
+        let matmul_tag = gguf_functions::PACKED_MUL_MAT_TAG;
+        assert_eq!(retained(&valid)?, matmul_tag, "{format:?}");
+        assert_eq!(claim_count(&valid, Some(matmul_tag))?, 1, "{format:?}");
         assert!(
             strict(valid.clone())?
                 .execution_provider_fallback_report()
                 .is_none()
         );
-        for (case, model) in [
-            (
-                "tampered body",
-                packed_projection_model(format, shape, true, packed.len(), Some(&packed)),
-            ),
-            (
-                "truncated weights",
-                packed_projection_model(
-                    format,
-                    shape,
-                    false,
-                    packed.len() - 1,
-                    Some(&packed[..packed.len() - 1]),
-                ),
-            ),
-        ] {
-            assert!(strict(model).is_err(), "{format:?} accepted {case}");
-        }
+        let tampered = packed_projection_model(format, shape, true, packed.len(), Some(&packed));
+        let activation = Tensor::from_f32(&[1, 256], &[1.; 256])?;
+        assert_eq!(
+            cpu(tampered.clone())?.run(&[("x", &activation)])?[0].to_vec_f32(),
+            vec![0.; 7]
+        );
+        assert_eq!(
+            retained(&tampered)?,
+            0,
+            "{format:?} retained a noncanonical body"
+        );
+        assert_eq!(
+            claim_count(&tampered, None)?,
+            0,
+            "{format:?} claimed a noncanonical body"
+        );
+        assert!(strict(tampered).is_err());
+
+        let shorter = packed.len() - 1;
+        let truncated =
+            packed_projection_model(format, shape, false, shorter, Some(&packed[..shorter]));
+        assert_eq!(
+            retained(&truncated)?,
+            matmul_tag,
+            "the body is still canonical"
+        );
+        assert_eq!(
+            claim_count(&truncated, Some(matmul_tag))?,
+            0,
+            "{format:?} claimed a short packed extent"
+        );
+        let error = nxrt_loader::load_model_bytes(&truncated, &limits).unwrap_err();
+        let reason = format!(
+            "packed input x has {shorter} bytes; expected exactly {} for {}",
+            packed.len(),
+            format.name()
+        );
+        assert!(error.to_string().contains(&reason), "{error}");
+        assert!(strict(truncated).is_err());
 
         let function = gguf_functions::PackedGetRows {
             format,
@@ -445,14 +528,16 @@ fn strict_rocm_rejects_bad_k_quant_projection_and_unimplemented_embeddings()
         };
         model.functions = vec![function];
         let model = model.encode_to_vec();
-        let mut cpu = InferenceSession::builder()
-            .model_bytes(model.clone())
-            .device(DevicePreference::Cpu)
-            .option("optimization", "none")
-            .option("opset_conversion", "none")
-            .build()?;
         let index = Tensor::from_i64(&[1], &[2])?;
-        assert_eq!(cpu.run(&[("ids", &index)])?[0].to_vec_f32(), vec![0.; 256]);
+        assert_eq!(
+            cpu(model.clone())?.run(&[("ids", &index)])?[0].to_vec_f32(),
+            vec![0.; 256]
+        );
+        assert_eq!(
+            claim_count(&model, Some(gguf_functions::PACKED_GET_ROWS_TAG))?,
+            0,
+            "{format:?} GetRows reported a Device claim"
+        );
         assert!(
             strict(model).is_err(),
             "{format:?} GetRows must fail strict ROCm admission rather than run on CPU"
