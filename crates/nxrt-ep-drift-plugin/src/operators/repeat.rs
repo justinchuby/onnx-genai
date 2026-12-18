@@ -73,13 +73,8 @@ pub(super) fn compile(
     builder.finish(&[result])
 }
 
-pub(super) enum Repeat {
-    Expand,
-    Tile(Box<dyn Kernel>),
-}
-
 pub(super) struct RepeatKernel {
-    pub(super) repeat: Repeat,
+    pub(super) tile: bool,
     pub(super) backend: Arc<Backend>,
     pub(super) compiled: Mutex<Option<CompiledRepeat>>,
 }
@@ -93,7 +88,7 @@ pub(super) struct CompiledRepeat {
 
 impl Kernel for RepeatKernel {
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
-        let tile = matches!(self.repeat, Repeat::Tile(_));
+        let tile = self.tile;
         let operator = if tile { "Tile" } else { "Expand" };
         let ([input, target], [output]) = (inputs, &mut *outputs) else {
             return Err(EpError::KernelFailed(format!(
@@ -180,13 +175,14 @@ impl Kernel for RepeatKernel {
                 .checked_byte_size()
                 .is_some_and(|bytes| bytes <= MAX_HOST_LAYOUT_BYTES)
         {
-            return match &self.repeat {
-                // SAFETY: The kernel caller supplies live backing for both
-                // views, with readable input and writable output for this run.
-                Repeat::Expand => unsafe {
+            // SAFETY: The kernel caller supplies live backing for both
+            // views, with readable input and writable output for this run.
+            return unsafe {
+                if tile {
+                    nxrt_ep_api::tensor::host_tile::copy_tiled(input, &target_shape, output)
+                } else {
                     nxrt_ep_api::tensor::host_broadcast::copy_expanded(input, output)
-                },
-                Repeat::Tile(host) => host.execute(inputs, outputs),
+                }
             };
         }
         input.validate()?;
