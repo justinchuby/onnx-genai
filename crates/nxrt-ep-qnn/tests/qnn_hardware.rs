@@ -419,7 +419,7 @@ fn htp_real_hardware_qdq_int4_block32_and_uint16_session() {
 
     // Full-QDQ W4A16: standard ONNX opset 21 `QuantizeLinear(uint16) -> DequantizeLinear ->
     // MatMul(x, DequantizeLinear(INT4, axis=0, block_size=32)) -> QuantizeLinear(uint16) -> DequantizeLinear`!
-    // Our EP collapses the interior QDQ into `FullyConnected(UFIXED_POINT_16, SFIXED_POINT_8 [LPBQ]) -> UFIXED_POINT_16`!
+    // The EP can fuse the interior QDQ with LPBQ weights and fixed-point activation I/O.
     let k = 128usize;
     let n = 64usize;
     let mut g = Graph::new();
@@ -473,8 +473,10 @@ fn htp_real_hardware_qdq_int4_block32_and_uint16_session() {
         ))),
     );
     let blocks = k / 32;
+    // Each block scale must be an exact product of its channel scale and a
+    // 4-bit code. Keep nonuniform blocks without requiring a second quantization.
     let scales: Vec<f32> = (0..blocks * n)
-        .map(|i| 0.05 + (i % 5) as f32 * 0.01)
+        .map(|i| (5 + i % 5) as f32 / 128.0)
         .collect();
     let s = add_f32_init(&mut g, "w_scale", &[blocks, n], &scales);
     let dq_out = add_val(&mut g, "w_fp", DataType::Float32, &[k, n]);
@@ -516,7 +518,25 @@ fn htp_real_hardware_qdq_int4_block32_and_uint16_session() {
     g.set_outputs(vec![y]);
 
     let parts = partition_graph(&shared, &g, None, false).expect("partition full-QDQ W4A16 on HTP");
-    let kernel = compile_partition(&shared, &g, None, &parts[0], "htp_lpbq_w4a16".into())
+    let [partition] = parts.as_slice() else {
+        panic!("full-QDQ fixture should compile as one HTP partition");
+    };
+    let mut inputs = partition
+        .units
+        .iter()
+        .flat_map(|unit| &unit.ops)
+        .flat_map(|op| &op.inputs);
+    assert!(
+        inputs.any(|tensor| matches!(
+            tensor,
+            nxrt_ep_qnn::lowering::LoweredTensor::StaticConstant {
+                quant: nxrt_ep_qnn::shared_context::QuantEncoding::BlockwiseExpansion { .. },
+                ..
+            }
+        )),
+        "the exact block-scale fixture must use LPBQ on HTP"
+    );
+    let kernel = compile_partition(&shared, &g, None, partition, "htp_lpbq_w4a16".into())
         .expect("compile full-QDQ W4A16 LPBQ on HTP");
 
     let x_vals: Vec<f32> = (0..k).map(|i| ((i % 9) as f32 - 4.0) * 0.25).collect();
