@@ -565,3 +565,77 @@ The mixed prefill median during calibration fell to 494.3 ms. Drift
 still won at 130.1 ms. A separate 0.5B test varied prompt lengths across
 ten requests using a 96-token threshold. Exactly the five eligible prompts
 used the shared handoff and all ten completions matched standalone Drift.
+
+### Partition one decoder across two workers
+
+The Apple Silicon checkpoint probe can compare two simultaneous greedy
+requests on a single fixed-attention GGUF. Copy the first model from
+`serving.json` above and generate the two-prompt configuration with
+
+```sh
+python3 - <<'PY'
+import json
+with open("serving.json") as source:
+    model = json.load(source)["models"][0]
+prompt = model["prompt"]
+plan = dict(path=model["path"], context=model["context"],
+            host_bytes=model["host_bytes"], runs=5, decode_steps=24,
+            library="target/release/libnxrt_ep_drift_plugin.dylib",
+            prompts=[prompt, prompt.replace(
+                "A small research team has three laptops and one server.",
+                "I have a Mac.")], cuts=[3, 5, 7], min_gain_percent=3)
+with open("pipeline.json", "w") as dest:
+    json.dump(plan, dest)
+PY
+RAYON_NUM_THREADS=8 target/release/examples/native_checkpoint_probe --pipeline-plan pipeline.json
+```
+
+The whole-graph reference (cut 0) serves the two prompts sequentially on
+one mapped Drift decoder. Each interior cut counts original blocks assigned
+to the mixed CPU/ANE prefix. Drift compiles the remaining blocks and head
+as a single partition. Each worker has half the Host allowance. Both
+workers independently prepare the same source and verify program identity
+at handoff. Only fixed, unpadded, batch-one attention is supported.
+
+Each stream keeps its own in-place KV on each worker. Drift allocates a
+shared FP32 residual for each stream and chunk shape. The Host writes
+directly to this allocation and receives ownership back after consumption.
+Each invocation checks for zero Session upload/download bytes on the KV
+and residual bindings. The reported residual bytes count logical payload,
+including prefill. ANE still stages tiled activations internally. Logits
+and token selection stay local to the suffix.
+
+The probe alternates serial and overlapped execution order after warmup.
+One credit per stream lets the prefix process the next available token while
+the suffix handles the other stream. Round zero includes first-use costs
+and is excluded from medians. Each prompt produces one prediction at
+prefill plus one per decode step. The selector rejects a cut if either
+greedy sequence differs from whole Drift. A mismatch between repeated runs
+of one placement fails the probe. Up to 16 supplied cuts compete on median
+two-request wall time, including prefill and excluding tokenization and
+model loading. By default a split must beat the unsplit median by more than
+3%. This is an offline placement experiment. It does not change HTTP routing.
+
+On the M5 Ultra, using Qwen2.5 Instruct Q4_0 and 84/78 prompt tokens
+with 24 decode steps apiece, the following are medians of five timed
+rounds per schedule. The 1.5B run used the second checkpoint and cuts
+[2, 4]. All five cuts reproduced both whole-model greedy sequences.
+
+| Model | Cut | Two requests, ms | Aggregate decode tokens/s |
+|---|---:|---:|---:|
+| 0.5B | Whole Drift | 233.0 | 267.7 |
+| 0.5B | 3 | 200.7 | 290.7 |
+| 0.5B | 5 | 221.3 | 266.2 |
+| 0.5B | 7 | 301.0 | 202.7 |
+| 1.5B | Whole Drift | 371.6 | 191.7 |
+| 1.5B | 2 | 364.0 | 183.8 |
+| 1.5B | 4 | 340.1 | 198.2 |
+
+For two streams and one worker per stage, the ideal overlap limit at
+fixed service times is 48 steps divided by the slower worker's busy time.
+At cut 3, the 0.5B workers spent 99.0 and 162.7 ms on decode, giving
+about 295 aggregate tokens/s. The 1.5B cut 4 spent 237.4 and 224.7 ms,
+giving about 202. These limits describe the measured stage implementations.
+Faster kernels move the limit. A single stream still pays both stage times.
+Individual sweeps vary with contention. A previous 0.5B run at cut 3
+measured 223.5 ms against 230.8 ms whole Drift, close to the 3% threshold.

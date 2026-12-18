@@ -177,7 +177,7 @@ impl GraphBuilder {
         }
         Ok(Dim::Symbolic(self.graph.intern_symbol(name)))
     }
-    fn check(&self, value: &Value) -> Result<ValueId> {
+    pub(crate) fn check(&self, value: &Value) -> Result<ValueId> {
         if !Arc::ptr_eq(&self.origin, &value.origin) || self.graph.try_value(value.id).is_none() {
             return Err(invalid(
                 "value belongs to a different graph; realize the module parameters in this task graph and pass its own inputs",

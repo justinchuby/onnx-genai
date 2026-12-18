@@ -725,6 +725,17 @@ impl ResolvedDecoder {
         limits: crate::builder::Limits,
         indices: Option<&str>,
     ) -> Result<BuiltModel> {
+        self.build_fixed_attention_with_residuals(limits, indices)
+            .map(|(model, _)| model)
+    }
+
+    /// Return the post-block residual edges in source order, scoped to the returned graph.
+    /// Consumers must select boundaries before optimizing or rewriting the graph.
+    pub fn build_fixed_attention_with_residuals(
+        &self,
+        limits: crate::builder::Limits,
+        indices: Option<&str>,
+    ) -> Result<(BuiltModel, Vec<nxrt_ir::ValueId>)> {
         if self.decision_config().is_some() {
             return Err(MobiusError::InvalidArgument(
                 "fixed attention does not support decision decoders. Use the standard cache profile".into(),
@@ -739,7 +750,8 @@ impl ResolvedDecoder {
                 context_limit: self.context_limit,
             },
         };
-        self.finish_decoder(task.build_profile(module, limits, indices, None, true)?)
+        let (model, edges) = task.build_profile(module, limits, indices, None, true)?;
+        Ok((self.finish_decoder(model)?, edges))
     }
 
     fn finish_decoder(&self, mut built: BuiltModel) -> Result<BuiltModel> {

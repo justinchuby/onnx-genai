@@ -199,11 +199,22 @@ enum AneMode {
 #[path = "../src/apple/provider.rs"]
 mod apple;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[path = "native_checkpoint_probe/pipeline.rs"]
+mod pipeline;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 #[path = "native_checkpoint_probe/serving.rs"]
 mod serving;
 
 fn main() -> anyhow::Result<()> {
     let mut args = std::env::args().skip(1).collect::<Vec<_>>();
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    if args.first().map(String::as_str) == Some("--pipeline-plan") {
+        ensure!(
+            args.len() == 2,
+            "usage: native_checkpoint_probe --pipeline-plan CONFIG.json"
+        );
+        return pipeline::run(std::path::Path::new(&args[1]));
+    }
     if args.first().map(String::as_str) == Some("--serve-plan") {
         ensure!(
             args.len() == 2,

@@ -3336,7 +3336,7 @@ impl DenseForward<'_> {
         input: DenseInputs,
         logits_indices: Option<&Value>,
     ) -> Result<DenseOutputs> {
-        self.forward_with_inputs(op, input, logits_indices, None, None)
+        self.forward_with_inputs(op, input, logits_indices, None, None, &mut Vec::new())
     }
 
     fn forward_with_inputs(
@@ -3346,6 +3346,7 @@ impl DenseForward<'_> {
         logits_indices: Option<&Value>,
         attention_mask: Option<&Value>,
         fixed_capacity: Option<usize>,
+        residuals: &mut Vec<Value>,
     ) -> Result<DenseOutputs> {
         let decoder = self.decoder;
         let embedding_dtype=op.type_info(&input.embeddings)?.ok_or_else(||invalid("embedding dtype","dense computation requires declared Float32 embeddings before graph construction"))?.dtype;
@@ -3483,6 +3484,9 @@ impl DenseForward<'_> {
                     )
                 })?;
                 hidden = result.hidden;
+                if fixed_capacity.is_some() {
+                    residuals.push(hidden.clone());
+                }
                 if let Some(cache) = result.cache {
                     caches.push(cache);
                 }
@@ -3546,6 +3550,7 @@ impl CausalLMTask {
             attention_mask_input,
             false,
         )
+        .map(|(model, _)| model)
     }
     pub(crate) fn build_profile(
         self,
@@ -3554,7 +3559,7 @@ impl CausalLMTask {
         logits_indices_input: Option<&str>,
         attention_mask_input: Option<&str>,
         fixed: bool,
-    ) -> Result<BuiltModel> {
+    ) -> Result<(BuiltModel, Vec<nxrt_ir::ValueId>)> {
         if fixed {
             let supported = module.supports_attention_mask()
                 && module.cache_layers.iter().all(|&i| {
@@ -3733,6 +3738,7 @@ impl CausalLMTask {
                 });
             }
         }
+        let mut residuals = Vec::new();
         let result = lowered.forward_with_inputs(
             &mut graph.ops(),
             DenseInputs {
@@ -3744,7 +3750,12 @@ impl CausalLMTask {
             logits_indices.as_ref(),
             attention_mask.as_ref(),
             fixed.then_some(capacity.get()),
+            &mut residuals,
         )?;
+        let residuals = residuals
+            .iter()
+            .map(|value| graph.check(value))
+            .collect::<Result<Vec<_>>>()?;
         graph.output("logits", &result.logits)?;
         graph.output("last_hidden_state", &result.hidden)?;
         for (ports, cache) in cache_bindings.chunks_exact(2).zip(result.caches) {
@@ -3786,15 +3797,18 @@ impl CausalLMTask {
             }
             decoder.state_groups.push(group);
         }
-        Ok(BuiltModel {
-            input_embedding: module.input_embedding.binding().clone(),
-            decoder,
-            graph: graph.finish()?,
-            source_bindings: module.source_bindings.clone(),
-            input_vocab: module.input_vocab,
-            output_vocab: module.output_vocab,
-            max_sequence_length: capacity.get(),
-        })
+        Ok((
+            BuiltModel {
+                input_embedding: module.input_embedding.binding().clone(),
+                decoder,
+                graph: graph.finish()?,
+                source_bindings: module.source_bindings.clone(),
+                input_vocab: module.input_vocab,
+                output_vocab: module.output_vocab,
+                max_sequence_length: capacity.get(),
+            },
+            residuals,
+        ))
     }
 
     /// Build a prefill-only non-generative decision graph emitting calibrated
@@ -4061,7 +4075,13 @@ mod tests {
                 fixed,
             )
         };
-        let built = build(true, None)?;
+        let (built, edges) = build(true, None)?;
+        assert_eq!(edges.len(), module.blocks.len());
+        assert!(
+            edges
+                .iter()
+                .all(|id| built.graph.value(*id).producer().is_some())
+        );
         let count = |op| {
             built
                 .graph
@@ -4085,6 +4105,7 @@ mod tests {
         assert!(build(true, Some("mask")).is_err());
         assert!(
             !build(false, None)?
+                .0
                 .graph
                 .nodes()
                 .iter()

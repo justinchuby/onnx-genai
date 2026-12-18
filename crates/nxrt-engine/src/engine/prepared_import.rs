@@ -740,13 +740,14 @@ pub(crate) struct PreparedImport {
     pub(super) image_geometry: Option<(usize, usize)>,
     pub(super) audio_geometry: Option<PreparedAudioGeometry>,
     fixed_attention: bool,
+    pub(super) residuals: Vec<nxrt_ir::ValueId>,
     kv_storage: super::ImportedKvStorage,
     pub(super) source_context: usize,
     pub(super) effective_context: usize,
     /// Ordered trunk layer indices actually exported in `hidden_tap_features`.
     pub(crate) exported_tap_layers: Vec<usize>,
     build_options: nxrt_mobius::gguf::BuildOptions,
-    onnx_load_limits: nxrt_loader::OnnxLoadLimits,
+    pub(super) onnx_load_limits: nxrt_loader::OnnxLoadLimits,
     // Placement is resolved once against the actual preparation options. A
     // later worker must not re-probe a changed environment or accelerator.
     pub(super) device: crate::NativeDecodeDevice,
@@ -1132,6 +1133,7 @@ impl PreparedImport {
                 mapping,
                 identity,
                 fixed_attention: policy.fixed_attention,
+                residuals: Vec::new(),
                 kv_storage: policy.kv_storage,
                 source_context,
                 effective_context,
@@ -1208,6 +1210,7 @@ impl PreparedImport {
                 mapping,
                 identity,
                 fixed_attention: policy.fixed_attention,
+                residuals: Vec::new(),
                 kv_storage: policy.kv_storage,
                 source_context,
                 effective_context,
@@ -1319,23 +1322,25 @@ impl PreparedImport {
             max_nodes: options.max_nodes,
             max_inline_bytes: options.max_inline_bytes,
         };
-        let mut product = if policy.fixed_attention {
-            module.build_fixed_attention(limits, logits_indices)
+        let (mut product, residuals) = if policy.fixed_attention {
+            module.build_fixed_attention_with_residuals(limits, logits_indices)
         } else {
-            module.build_with_attention_mask_and_hybrid_extras(
-                sequence_source,
-                limits,
-                logits_indices,
-                attention_mask,
-                valid_tokens,
-                fixed_qsa,
-                fixed_sparse_qsa,
-                gguf::HybridExportExtras {
-                    export_mtp_hidden,
-                    hidden_tap_layers,
-                    export_verify_trajectories,
-                },
-            )
+            module
+                .build_with_attention_mask_and_hybrid_extras(
+                    sequence_source,
+                    limits,
+                    logits_indices,
+                    attention_mask,
+                    valid_tokens,
+                    fixed_qsa,
+                    fixed_sparse_qsa,
+                    gguf::HybridExportExtras {
+                        export_mtp_hidden,
+                        hidden_tap_layers,
+                        export_verify_trajectories,
+                    },
+                )
+                .map(|model| (model, Vec::new()))
         }
         .context("construct the actual Native task graph from the admitted GGUF source")?;
         let effective_context = product.max_sequence_length;
@@ -1496,6 +1501,7 @@ impl PreparedImport {
             planning,
             mapping,
             identity,
+            residuals,
             fixed_attention: policy.fixed_attention,
             kv_storage: policy.kv_storage,
             source_context,
