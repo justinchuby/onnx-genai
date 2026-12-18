@@ -126,7 +126,8 @@ fn last_axis_growing_symbol(shape: &[Dim]) -> Option<SymbolId> {
 ///   2. The symbolic axis of a logical boundary append, regardless of names
 ///      or rank. For boundaries not explained by an append, retain the
 ///      conservative fallback for rank-4 `past…` / `present…` tensors.
-///   3. Any OPAQUE unknowable-extent symbol shape inference could not resolve
+///   3. Explicit caller-declared varying boundary symbols and any OPAQUE
+///      unknowable-extent symbol shape inference could not resolve
 ///      (overflow / negative degrade — [`Graph::symbol_opaque`]).
 ///   4. The TRANSITIVE LINEAGE CLOSURE of (1)∪(2)∪(3) over BOTH broadcast
 ///      unifications ([`Graph::symbol_unifications`]) AND derivation provenance
@@ -175,7 +176,7 @@ fn collect_structural_growing_symbols_excluding(
     graph: &Graph,
     pinned: &HashSet<SymbolId>,
 ) -> HashSet<SymbolId> {
-    let mut growing = HashSet::new();
+    let mut growing: HashSet<_> = graph.varying_extent_symbols().collect();
     let mut classified_outputs = HashSet::new();
     let mut classified_input_uses = FastMap::<ValueId, usize>::default();
     for node in graph.nodes().values() {

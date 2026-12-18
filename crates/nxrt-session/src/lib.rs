@@ -204,6 +204,9 @@ mod error {
         #[error("invalid model dimension overrides: {0}")]
         InvalidDimensionOverrides(String),
 
+        #[error("invalid varying boundary extent: {0}")]
+        InvalidVaryingBoundaryExtent(String),
+
         #[error("unknown session option: {key}")]
         UnknownOption { key: String },
 
@@ -914,6 +917,7 @@ impl Default for ExecutionPolicy {
 #[derive(Default)]
 pub struct SessionBuilder {
     dimension_overrides: Vec<(String, usize, usize)>,
+    varying_boundary_extents: Vec<(String, usize)>,
     load_limits: nxrt_loader::OnnxLoadLimits,
     runtime_policy: SessionRuntimePolicy,
     sibling_storage: Option<SiblingStoragePolicy>,
@@ -946,6 +950,14 @@ impl SessionBuilder {
         extent: usize,
     ) -> Self {
         self.dimension_overrides.push((port.into(), axis, extent));
+        self
+    }
+
+    /// Declare that a named input or output axis can vary across invocations.
+    /// Capture uses the axis's final symbol as a conservative shape dependency;
+    /// it does not change shapes, allocation sizes, or legal input values.
+    pub fn varying_boundary_extent(mut self, port: impl Into<String>, axis: usize) -> Self {
+        self.varying_boundary_extents.push((port.into(), axis));
         self
     }
 
@@ -1470,6 +1482,7 @@ impl SessionBuilder {
         } = self.load_model_source(&providers.primary)?;
         executor::prepare_execution(&mut graph)?;
         shape_specialization::apply(&mut graph, &self.dimension_overrides)?;
+        shape_specialization::declare_varying_extents(&mut graph, &self.varying_boundary_extents)?;
 
         let parameter_inputs = if let Some(sources) = sources.filter(|sources| !sources.is_empty())
         {
