@@ -15,7 +15,7 @@
 //! anchored to hand-computed known values (E2M1 / E4M3 / UE8M0 tables).
 
 use super::*;
-use crate::kernels::block_dequant::{
+use crate::block_dequant::{
     decode_e2m1, decode_e4m3fn, decode_e8m0_scale, dequantize_fp4_e2m1_block,
 };
 

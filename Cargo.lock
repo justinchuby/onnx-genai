@@ -2827,6 +2827,7 @@ dependencies = [
 name = "nxrt-ep-ops"
 version = "0.1.0-dev.8"
 dependencies = [
+ "half",
  "nxrt-ep-api",
  "nxrt-ir",
 ]
@@ -2871,6 +2872,7 @@ dependencies = [
  "sha2",
  "thiserror 2.0.21",
  "tracing",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

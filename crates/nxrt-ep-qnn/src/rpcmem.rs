@@ -18,6 +18,9 @@ use crate::ffi::{
 };
 use crate::runtime::QnnRuntime;
 
+#[cfg(windows)]
+mod windows;
+
 /// `RPCMEM_HEAP_ID_SYSTEM = 25`, `RPCMEM_DEFAULT_FLAGS = 1` (Qualcomm FastRPC ABI).
 const RPCMEM_HEAP_ID_SYSTEM: i32 = 25;
 const RPCMEM_DEFAULT_FLAGS: u32 = 1;
@@ -49,6 +52,10 @@ impl RpcMemLoader {
     /// Probe the platform FastRPC library for `rpcmem_*` symbols. Returns `None`
     /// cleanly when unavailable.
     pub fn try_load() -> Option<Arc<Self>> {
+        #[cfg(windows)]
+        if let Some(loader) = windows::load_driver_rpcmem() {
+            return Some(loader);
+        }
         #[cfg(target_os = "windows")]
         let candidates = ["libcdsprpc.dll", "cdsprpc.dll"];
         #[cfg(not(target_os = "windows"))]
@@ -59,23 +66,29 @@ impl RpcMemLoader {
             let Ok(lib) = (unsafe { libloading::Library::new(name) }) else {
                 continue;
             };
-            // SAFETY: querying standard Qualcomm `rpcmem_*` C API symbols.
-            let syms = unsafe {
-                let alloc = lib.get::<RpcMemAllocFn>(b"rpcmem_alloc\0").ok().map(|s| *s);
-                let free = lib.get::<RpcMemFreeFn>(b"rpcmem_free\0").ok().map(|s| *s);
-                let to_fd = lib.get::<RpcMemToFdFn>(b"rpcmem_to_fd\0").ok().map(|s| *s);
-                (alloc, free, to_fd)
-            };
-            if let (Some(alloc), Some(free), Some(to_fd)) = syms {
-                return Some(Arc::new(Self {
-                    alloc,
-                    free,
-                    to_fd,
-                    _lib: lib,
-                }));
+            if let Ok(loader) = Self::from_library(lib) {
+                return Some(loader);
             }
         }
         None
+    }
+
+    fn from_library(lib: libloading::Library) -> std::result::Result<Arc<Self>, libloading::Error> {
+        // SAFETY: query the allocator's documented C symbols. The handle
+        // stays owned alongside the pointers copied out of it.
+        let (alloc, free, to_fd) = unsafe {
+            (
+                *lib.get::<RpcMemAllocFn>(b"rpcmem_alloc\0")?,
+                *lib.get::<RpcMemFreeFn>(b"rpcmem_free\0")?,
+                *lib.get::<RpcMemToFdFn>(b"rpcmem_to_fd\0")?,
+            )
+        };
+        Ok(Arc::new(Self {
+            alloc,
+            free,
+            to_fd,
+            _lib: lib,
+        }))
     }
 
     /// Allocate a zero-copy `rpcmem` buffer of `bytes` bytes.

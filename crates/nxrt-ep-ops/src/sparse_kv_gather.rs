@@ -5,11 +5,10 @@
 //! negative and out-of-range indices are errors. The fused attention path uses
 //! the same helper with the official `-1` invalid-entry sentinel enabled.
 
+use nxrt_ep_api::kernel::check_arity;
+use nxrt_ep_api::tensor::host::{to_dense_f32, to_dense_i64, write_dense_f32};
 use nxrt_ep_api::{EpError, Kernel, KernelFactory, Result, TensorMut, TensorView};
 use nxrt_ir::{DataType, Node};
-
-use super::{check_arity, write_dense_f32};
-use crate::strided::{elem_offset, next_index};
 
 pub const CSA_WINDOW_SIZE: usize = 128;
 pub const CSA_RATIO_4: usize = 4;
@@ -468,51 +467,16 @@ pub(crate) fn checked_layout(shape: &[usize], element_size: usize, what: &str) -
 
 pub(crate) fn read_dense_f32(view: &TensorView, name: &str) -> Result<Vec<f32>> {
     require_dtype(name, view.dtype, DataType::Float32)?;
-    read_dense(view, name, |pointer, offset| {
-        // SAFETY: `view.validate` plus the caller-owned backing bounds check make
-        // each in-shape strided offset readable as one f32.
-        unsafe { *pointer.cast::<f32>().offset(offset) }
-    })
+    view.validate()?;
+    checked_layout(view.shape, view.dtype.byte_size(), name)?;
+    to_dense_f32(view)
 }
 
 pub(crate) fn read_dense_indices(view: &TensorView, name: &str) -> Result<Vec<i64>> {
     require_index_dtype(name, view.dtype)?;
-    match view.dtype {
-        DataType::Int32 => read_dense(view, name, |pointer, offset| {
-            // SAFETY: same argument as `read_dense_f32`, for i32 storage.
-            unsafe { *pointer.cast::<i32>().offset(offset) as i64 }
-        }),
-        DataType::Int64 => read_dense(view, name, |pointer, offset| {
-            // SAFETY: same argument as `read_dense_f32`, for i64 storage.
-            unsafe { *pointer.cast::<i64>().offset(offset) }
-        }),
-        _ => unreachable!("index dtype was validated"),
-    }
-}
-
-fn read_dense<T>(
-    view: &TensorView,
-    name: &str,
-    read: impl Fn(*const u8, isize) -> T,
-) -> Result<Vec<T>> {
     view.validate()?;
-    let elements = checked_layout(view.shape, view.dtype.byte_size(), name)?;
-    let mut output = Vec::new();
-    output
-        .try_reserve_exact(elements)
-        .map_err(|_| error(format!("failed to allocate {elements} elements for {name}")))?;
-    if elements == 0 {
-        return Ok(output);
-    }
-    let mut index = fallible_filled(view.shape.len(), 0usize, "strided read index")?;
-    let origin = view.data_ptr::<u8>();
-    loop {
-        output.push(read(origin, elem_offset(view.strides, &index)));
-        if !next_index(view.shape, &mut index) {
-            break;
-        }
-    }
-    Ok(output)
+    checked_layout(view.shape, view.dtype.byte_size(), name)?;
+    to_dense_i64(view)
 }
 
 fn read_valid_lengths(view: &TensorView, batch: usize, cache_len: usize) -> Result<Vec<usize>> {
@@ -611,7 +575,9 @@ fn error(message: impl Into<String>) -> EpError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::kernels::testutil::Owned;
+    use crate::testutil::Owned;
+    use nxrt_ep_api::DevicePtr;
+    use nxrt_ir::DeviceId;
 
     #[test]
     fn strict_gather_preserves_order_and_duplicates() {
@@ -642,6 +608,45 @@ mod tests {
             .execute(&[cache.view(), indices.view()], &mut [selected.view_mut()])
             .unwrap();
         assert_eq!(selected.to_f32(), [20.0, 21.0, 0.0, 1.0, 20.0, 21.0]);
+    }
+
+    #[test]
+    fn host_gather_accepts_byte_backed_unaligned_and_reversed_views() {
+        #[repr(align(8))]
+        struct Aligned<const N: usize>([u8; N]);
+
+        let mut cache = Aligned([0; 17]);
+        for (element, value) in cache.0[1..]
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip([1.0f32, 2.0, 3.0, 4.0])
+        {
+            *element = value.to_ne_bytes();
+        }
+        let mut indices = Aligned([0; 9]);
+        indices.0[1..5].copy_from_slice(&0i32.to_ne_bytes());
+        indices.0[5..9].copy_from_slice(&1i32.to_ne_bytes());
+        let cache = TensorView::new(
+            DevicePtr(cache.0[1..].as_ptr().cast()),
+            DataType::Float32,
+            &[1, 1, 2, 2],
+            &[4, 4, -2, 1],
+            DeviceId::cpu(),
+        )
+        .with_byte_offset(8);
+        let indices = TensorView::new(
+            DevicePtr(indices.0[1..].as_ptr().cast()),
+            DataType::Int32,
+            &[1, 1, 1, 2],
+            &[2, 2, 2, 1],
+            DeviceId::cpu(),
+        );
+        let mut selected = Owned::f32(&[1, 1, 1, 2, 2], &[f32::NAN; 4]);
+        SparseKvGatherKernel
+            .execute(&[cache, indices], &mut [selected.view_mut()])
+            .unwrap();
+        assert_eq!(selected.to_f32(), [3.0, 4.0, 1.0, 2.0]);
     }
 
     #[test]

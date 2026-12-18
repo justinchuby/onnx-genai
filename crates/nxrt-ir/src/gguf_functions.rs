@@ -1409,9 +1409,8 @@ pub fn verify_model_function_in_catalog<'a>(
 /// Stamp verified `pkg.gguf` specialization tags on every matching call node
 /// and clear stale tags on non-verified `pkg.gguf` calls across `graph` and its
 /// subgraphs, evaluating each scope against its effective model-function catalog.
-pub fn stamp_verified_in_graph(graph: &mut crate::Graph) {
-    let root_catalog = graph.model_functions.clone();
-    stamp_verified_recursive(graph, &root_catalog);
+pub(crate) fn stamp_verified_in_graph(graph: &mut crate::Graph) {
+    stamp_verified_recursive(graph, &std::collections::HashMap::new());
 }
 
 fn verified_tags_for_catalog(
@@ -1427,14 +1426,11 @@ fn verified_tags_for_catalog(
 
 fn stamp_verified_recursive(
     graph: &mut crate::Graph,
-    inherited: &std::collections::HashMap<crate::ModelFunctionKey, crate::ModelFunction>,
+    inherited: &std::collections::HashMap<crate::ModelFunctionKey, NonZeroU8>,
 ) {
-    let effective = if graph.model_functions.is_empty() {
-        inherited
-    } else {
-        &graph.model_functions
-    };
-    let verified = verified_tags_for_catalog(effective);
+    let local = (!graph.model_functions.is_empty())
+        .then(|| verified_tags_for_catalog(&graph.model_functions));
+    let verified = local.as_ref().unwrap_or(inherited);
     let updates: Vec<(crate::NodeId, Option<NonZeroU8>)> = graph
         .nodes()
         .iter()
@@ -1450,16 +1446,10 @@ fn stamp_verified_recursive(
     for (id, tag) in updates {
         graph.node_mut(id).set_verified_function_specialization(tag);
     }
-    let next_inherited = if graph.model_functions.is_empty() {
-        None
-    } else {
-        Some(graph.model_functions.clone())
-    };
-    let child_catalog = next_inherited.as_ref().unwrap_or(inherited);
     let subgraph_keys: Vec<_> = graph.subgraphs().keys().cloned().collect();
     for (owner, attr) in subgraph_keys {
         if let Some(sub) = graph.subgraph_mut(owner, &attr) {
-            stamp_verified_recursive(sub, child_catalog);
+            stamp_verified_recursive(sub, verified);
         }
     }
 }
@@ -1774,13 +1764,17 @@ mod tests {
         let mut child_call = Node::new(NodeId(0), MUL_MAT, vec![Some(cx), Some(cw)], vec![cy]);
         child_call.set_domain(DOMAIN);
         child_call.overload = decl.overload.clone();
-        child_call.set_verified_function_specialization(NonZeroU8::new(PACKED_MUL_MAT_TAG));
         let child_call_id = child.insert_node(child_call);
+        let inherited_attr = crate::GraphAttribute::from("else_branch");
+        root.set_subgraph(owner, inherited_attr.clone(), child.clone());
+        child
+            .node_mut(child_call_id)
+            .set_verified_function_specialization(NonZeroU8::new(PACKED_MUL_MAT_TAG));
         child.model_functions.insert(key, aliased);
         let attr = crate::GraphAttribute::from("then_branch");
         root.set_subgraph(owner, attr.clone(), child);
 
-        stamp_verified_in_graph(&mut root);
+        root.refresh_model_function_specializations();
         assert_eq!(
             root.node(root_call_id).verified_function_specialization(),
             NonZeroU8::new(PACKED_MUL_MAT_TAG)
@@ -1791,6 +1785,13 @@ mod tests {
                 .node(child_call_id)
                 .verified_function_specialization(),
             None
+        );
+        let inherited_after = root.subgraph(owner, &inherited_attr).unwrap();
+        assert_eq!(
+            inherited_after
+                .node(child_call_id)
+                .verified_function_specialization(),
+            NonZeroU8::new(PACKED_MUL_MAT_TAG)
         );
     }
 

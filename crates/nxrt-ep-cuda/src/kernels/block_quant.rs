@@ -202,9 +202,7 @@ fn error(message: impl Into<String>) -> EpError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nxrt_ep_cpu::kernels::block_dequant::{
-        dequantize_fp4_e2m1_block, dequantize_fp8_e4m3_block,
-    };
+    use nxrt_ep_ops::block_dequant::{dequantize_fp4_e2m1_block, dequantize_fp8_e4m3_block};
 
     #[test]
     fn fp8_quant_round_trip_has_hand_computed_scale_ties_saturation_and_subnormals() {

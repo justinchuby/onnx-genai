@@ -2,7 +2,7 @@
 //! DeepSeek/GLM compressed sparse-attention building block.
 //!
 //! Mirrors the CPU reference in
-//! `crates/nxrt-ep-cpu/src/kernels/sparse_kv_gather.rs`. The public
+//! [`nxrt_ep_ops::sparse_kv_gather`]. The public
 //! operator is strict: negative and out-of-range indices are hard errors
 //! (`out_of_range='error'`, `index_layout_version=1`). Given a key/value cache
 //! `[B, G, C, D]` and a candidate index table `[B, G, Q, K]`, it produces the

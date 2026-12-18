@@ -1251,18 +1251,17 @@ impl SessionBuilder {
                             "model_graph(graph, store) already supplies bound weight owners and cannot also use keyed_weight_file; use model_graph_with_keyed_weights(graph, files) to bind unresolved initializers, or supply only the original bound store".into(),
                         ).into());
                 }
-                nxrt_ir::gguf_functions::stamp_verified_in_graph(&mut model.graph);
+                model.graph.refresh_model_function_specializations();
                 return Ok(model);
             }
             Some(ModelSource::Keyed { graph, mut files }) => {
                 files.append(&mut self.keyed_weight_files);
-                let (mut graph, weights) = nxrt_loader::bind_graph_keyed_weights(
+                let (graph, weights) = nxrt_loader::bind_graph_keyed_weights(
                     graph,
                     &files,
                     self.external_mapping_admission.clone(),
                     &self.load_limits,
                 )?;
-                nxrt_ir::gguf_functions::stamp_verified_in_graph(&mut graph);
                 (
                     graph,
                     weights,

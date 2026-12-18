@@ -1,6 +1,6 @@
 [package]
 name = "nxrt-ep-ops"
-description = "Shared EP-level private pkg.nxrt._private operator registration and pkg.gguf specialization for native execution providers"
+description = "Shared private operator contracts, portable references and pkg.gguf specialization for native execution providers"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -9,6 +9,7 @@ keywords = ["onnx", "execution-provider", "gguf", "quantization", "runtime"]
 categories = ["science", "hardware-support"]
 
 [dependencies]
+half = { workspace = true }
 nxrt-ep-api = { workspace = true, default-features = false }
 nxrt-ir = { workspace = true }
 

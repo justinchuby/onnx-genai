@@ -229,6 +229,13 @@ impl Graph {
         Self::default()
     }
 
+    /// Refresh derived specialization tags against the effective ONNX
+    /// model-function catalog in each graph scope. Unverified functions keep
+    /// their ordinary semantics, regardless of how the graph was produced.
+    pub fn refresh_model_function_specializations(&mut self) {
+        crate::gguf_functions::stamp_verified_in_graph(self);
+    }
+
     // === Query API ===
 
     /// The opset version governing `node`, or `None` if neither the node nor

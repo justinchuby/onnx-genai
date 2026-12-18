@@ -12,9 +12,9 @@ into ordered sub-phases **B0…B7**, each of which:
   device path fully replaces it (switchover in B7);
 - has an explicit **done / pass bar** and a **rollback story**.
 
-The CPU kernel
-`crates/nxrt-ep-cpu/src/kernels/compressed_sparse_attention.rs` is the
-temporary Phase B implementation oracle, exactly as it was for Phase A
+The portable host kernel in
+[`nxrt-ep-ops`](../../crates/nxrt-ep-ops/src/compressed_sparse_attention.rs)
+is the Phase B implementation oracle, exactly as it was for Phase A
 (`crates/nxrt-ep-cuda/tests/compressed_sparse_attention_gpu.rs`). The
 official BF16 reference remains the production numerical contract; B7
 switchover requires official-golden parity or prior reconciliation of the CPU
@@ -54,9 +54,9 @@ needs an explicit yes/no.
   build a self-contained CSA quant/dequant device module?
   **Recommendation:** extract the decode primitives into a shared
   `kernels/cuda/block_quant.cuh`-style NVRTC snippet, add matching quantize
-  primitives there, and unit-test the round-trip against the CPU
-  `block_dequant` module. Do **not** take a dependency on the graph-incompatible
-  matmul kernel path.
+  primitives there, and unit-test the round-trip against the shared
+  [`block_dequant` module](../../crates/nxrt-ep-ops/src/block_dequant.rs).
+  Do **not** take a dependency on the graph-incompatible matmul kernel path.
 
 - **D3 — Device-resident cache: fixed-capacity vs. growing; memory budget.**
   Graph capture requires **stable buffer addresses** (see

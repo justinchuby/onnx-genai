@@ -5,7 +5,7 @@
 //! exact on-disk byte layout of per-expert planar weights (packed bytes + a
 //! *separate* UE8M0 aux-scale bank), routes each token to its top-k experts,
 //! runs `fc1 (+ optional fc3 gate) → activate → fc2 → combine`, and matches a CPU
-//! oracle composed from the vetted `nxrt_ep_cpu` planar oracle
+//! oracle composed from the portable `nxrt_ep_ops` planar reference
 //! (`planar_block_matmul` / `PlanarExpertBank`) plus a faithful transcription of
 //! the routing/activation/combine arithmetic. No host mirror, dequantize copy or
 //! dense-expert fallback runs on the device path.
@@ -32,10 +32,6 @@
 )]
 
 use nxrt_ep_api::{DeviceBuffer, ExecutionProvider};
-use nxrt_ep_cpu::kernels::planar_block_quant::{
-    FP4_MICROSCALE_BLOCK, FP4_PACK_FACTOR, PlanarBlockFormat, PlanarExpertBank, PlanarLayout,
-    planar_block_matmul,
-};
 #[cfg(feature = "gpu-tests")]
 use nxrt_ep_cuda::planar_moe_source_build_count;
 use nxrt_ep_cuda::runtime::cuptr;
@@ -43,6 +39,10 @@ use nxrt_ep_cuda::{
     AdmittedPlanarMoe, CudaExecutionProvider, PLANAR_FORMAT_BLOCK_FP8, PLANAR_FORMAT_FP4_PLANAR,
     PlanarMoeBank, PlanarMoeBufferLengths, PlanarMoeBuffers, PlanarMoeDims, PlanarMoeProjection,
     admit_planar_moe, launch_planar_moe, planar_moe_capable_formats, warm_planar_moe,
+};
+use nxrt_ep_ops::planar_block_quant::{
+    FP4_MICROSCALE_BLOCK, FP4_PACK_FACTOR, PlanarBlockFormat, PlanarExpertBank, PlanarLayout,
+    planar_block_matmul,
 };
 use std::sync::Arc;
 
