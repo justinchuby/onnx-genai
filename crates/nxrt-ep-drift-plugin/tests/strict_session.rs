@@ -15560,7 +15560,7 @@ fn check_control_flow(
 
 fn check_unique(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> anyhow::Result<()> {
     use nxrt_ep_api::{DevicePtr, Kernel, TensorView, resources::KernelExecutionContext};
-    use nxrt_ep_cpu::kernels::unique::UniqueFactory;
+    use nxrt_ep_ops::unique::UniqueFactory;
     for (dtype, shape, axis, sorted, omit_indices, data) in [
         (
             DataType::Float32,

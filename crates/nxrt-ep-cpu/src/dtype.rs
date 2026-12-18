@@ -34,6 +34,7 @@
 
 use std::borrow::Cow;
 
+pub(crate) use nxrt_ep_api::tensor::host::validate_host_output;
 use nxrt_ep_api::{EpError, Result, TensorMut, TensorView};
 use nxrt_ir::DataType;
 
@@ -1278,22 +1279,6 @@ pub(crate) fn to_dense_f32_widen_into(
         }
         Ok(())
     })
-}
-
-/// Validate a CPU output before either typed borrowing or byte-wise stores.
-pub(crate) fn validate_host_output(op: &str, out: &TensorMut) -> Result<()> {
-    out.validate().map_err(|error| {
-        EpError::KernelFailed(format!(
-            "{op}: output view is invalid: {error}; bind valid Host-accessible storage"
-        ))
-    })?;
-    if !out.device.is_host_accessible() {
-        return Err(EpError::KernelFailed(format!(
-            "{op}: output on {:?} is not Host-accessible; explicitly transfer it before CPU execution",
-            out.device
-        )));
-    }
-    Ok(())
 }
 
 /// Narrow a dense f32 result into `out`, rounding to its float storage dtype

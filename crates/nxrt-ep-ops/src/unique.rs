@@ -2,14 +2,14 @@
 
 use std::cmp::Ordering;
 
+use nxrt_ep_api::tensor::host::{
+    elem_size, to_dense_bytes, validate_host_output, write_dense_bytes,
+};
 use nxrt_ep_api::{
     EpError, HostOutputBytes, Kernel, KernelFactory, KernelSizedOutput, Result, TensorMut,
     TensorView,
 };
-use nxrt_ir::{Attribute, DataType, Node};
-
-use super::{elem_size, to_dense_bytes, try_resolve_axis, write_dense_bytes};
-use crate::dtype::{unsupported_dtype, validate_host_output};
+use nxrt_ir::{Attribute, DataType, Node, try_resolve_axis};
 
 #[cfg(test)]
 std::thread_local! {
@@ -599,7 +599,9 @@ fn ensure_supported_dtype(dtype: DataType) -> Result<()> {
         | DataType::BFloat16
         | DataType::Float32
         | DataType::Float64 => Ok(()),
-        _ => Err(unsupported_dtype("Unique", dtype)),
+        _ => Err(EpError::KernelFailed(format!(
+            "Unique: unsupported element type {dtype:?}; cast to a supported fixed-width numeric or boolean dtype, or select a provider that supports {dtype:?}"
+        ))),
     }
 }
 
@@ -645,52 +647,7 @@ fn optional_int_attr(node: &Node, name: &str) -> Result<Option<i64>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::kernels::testutil::Owned;
-    use nxrt_ep_api::ExecutionProvider;
-
-    #[test]
-    fn bfloat16_admission_starts_at_opset_28() {
-        let provider = crate::provider::CpuExecutionProvider::new().unwrap();
-        let node = Node::new(
-            nxrt_ir::NodeId(0),
-            "Unique",
-            vec![Some(nxrt_ir::ValueId(0))],
-            vec![nxrt_ir::ValueId(1)],
-        );
-        let input = Owned::zeros(DataType::BFloat16, &[2]);
-        for opset in [27, 28] {
-            let claim = provider.supports_op(
-                &node,
-                opset,
-                &[nxrt_ir::static_shape([2])],
-                &[DataType::BFloat16],
-                &[nxrt_ir::TensorLayout::contiguous()],
-            );
-            let output = provider
-                .get_kernel(&node, &[vec![2]], opset)
-                .unwrap()
-                .execute_kernel_sized(
-                    &[input.view()],
-                    &[true],
-                    nxrt_ep_api::resources::KernelExecutionContext::new(None, None),
-                );
-            if opset == 27 {
-                assert!(claim.reason().unwrap().contains("requires opset 28"));
-                assert!(
-                    output
-                        .unwrap_err()
-                        .to_string()
-                        .contains("requires opset 28")
-                );
-            } else {
-                assert!(claim.is_supported(), "{claim:?}");
-                let output = output.unwrap();
-                let y = output[0].as_ref().unwrap();
-                assert_eq!(y.dtype, DataType::BFloat16);
-                assert_eq!(y.shape, [1]);
-            }
-        }
-    }
+    use crate::testutil::Owned;
 
     fn output_f32(output: &KernelSizedOutput) -> Vec<f32> {
         output

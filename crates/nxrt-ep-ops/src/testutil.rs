@@ -54,6 +54,20 @@ impl Owned {
         )
     }
 
+    pub fn bf16_bits(shape: &[usize], bits: &[u16]) -> Self {
+        Self::new(
+            DataType::BFloat16,
+            shape,
+            bits.iter().flat_map(|bits| bits.to_le_bytes()).collect(),
+        )
+    }
+
+    pub fn with_view(mut self, shape: &[usize], strides: &[i64]) -> Self {
+        self.shape = shape.to_vec();
+        self.strides = strides.to_vec();
+        self
+    }
+
     pub fn zeros_f32(shape: &[usize]) -> Self {
         Self::zeros(DataType::Float32, shape)
     }

@@ -59,6 +59,18 @@ impl From<SymbolId> for Dim {
 /// [`Dim::Symbolic`].
 pub type Shape = Vec<Dim>;
 
+/// Resolve a signed ONNX axis against a known rank without overflowing.
+#[inline]
+pub fn try_resolve_axis(axis: i64, rank: usize) -> Option<usize> {
+    let rank_i64 = i64::try_from(rank).ok()?;
+    let normalized = if axis < 0 {
+        axis.checked_add(rank_i64)?
+    } else {
+        axis
+    };
+    usize::try_from(normalized).ok().filter(|&axis| axis < rank)
+}
+
 /// Convenience constructor for a fully-static shape.
 pub fn static_shape(dims: impl IntoIterator<Item = usize>) -> Shape {
     dims.into_iter().map(Dim::Static).collect()

@@ -161,6 +161,7 @@ pub use node::{Attribute, Node, NodeId, NodeMut, RUNTIME_DOMAIN};
 pub use scan_inline::inline_single_trip_scan_bodies;
 pub use shape::{
     Dim, Shape, SymbolConstraints, SymbolId, as_static_shape, is_fully_static, static_shape,
+    try_resolve_axis,
 };
 pub use tensor::{
     ExternalMmapRegion, FromLeBytes, RawBytesError, SparseTensorData, TensorByteStorage,

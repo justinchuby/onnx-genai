@@ -6,7 +6,7 @@ use nxrt_ep_api::{
     EpError, HostOutputBytes, Kernel, KernelSizedOutput, Result, TensorMut, TensorView,
     resources::KernelExecutionContext,
 };
-use nxrt_ep_cpu::kernels::unique::{UniqueFactory, UniqueGather, UniqueKernel};
+use nxrt_ep_ops::unique::{UniqueFactory, UniqueGather, UniqueKernel};
 use nxrt_ir::{DataType, Node, checked_numel};
 
 use super::{Backend, word_gather::WordGather};

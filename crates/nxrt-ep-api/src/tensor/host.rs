@@ -5,6 +5,22 @@ use super::{TensorMut, TensorView};
 use crate::{EpError, Result};
 use nxrt_ir::DataType;
 
+/// Validate an output before borrowing or writing it on the host.
+pub fn validate_host_output(op: &str, out: &TensorMut) -> Result<()> {
+    out.validate().map_err(|error| {
+        EpError::KernelFailed(format!(
+            "{op}: output view is invalid: {error}; bind valid Host-accessible storage"
+        ))
+    })?;
+    if !out.device.is_host_accessible() {
+        return Err(EpError::KernelFailed(format!(
+            "{op}: output on {:?} is not Host-accessible; explicitly transfer it before CPU execution",
+            out.device
+        )));
+    }
+    Ok(())
+}
+
 /// Advance a row-major multi-dimensional index in place.
 ///
 /// Returns `true` if `index` now points at the next element, or `false` when
