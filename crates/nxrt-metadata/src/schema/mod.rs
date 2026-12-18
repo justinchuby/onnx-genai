@@ -122,7 +122,8 @@ pub struct InferenceMetadata {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub speculative: Option<SpeculativeContract>,
 
-    /// Reverse-DNS, versioned package extensions (`org.onnx.*`, `com.<vendor>.*`).
+    /// Namespaced, versioned package extensions (`pkg.nxrt.*` for NXRT,
+    /// or an owned namespace such as `com.<vendor>.*`).
     ///
     /// Each entry explicitly declares `requirement: required | ignorable`.
     /// Unknown `required` extensions fail closed before execution; unknown

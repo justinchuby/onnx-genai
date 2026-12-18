@@ -527,7 +527,7 @@ hardware_requirements:
   static_shapes_only: false
   required_dtypes: [float32]
 extensions:
-  org.onnx.genai.dspark-block:
+  pkg.nxrt.dspark-block:
     version: "1"
     requirement: ignorable
     config:

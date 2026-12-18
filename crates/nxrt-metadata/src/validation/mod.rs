@@ -93,9 +93,9 @@ pub fn validate(metadata: &InferenceMetadata) -> Result<(), Vec<String>> {
     validate_metadata(metadata)
 }
 
-/// Return whether `id` is a valid reverse-DNS extension identifier
-/// (at least two dot-separated lowercase ASCII segments such as
-/// `org.onnx.genai.audio-codec` or `com.vendor.feature`).
+/// Return whether `id` is a valid namespaced extension identifier such as
+/// `pkg.nxrt.audio-codec` or `com.vendor.feature`. It must have at least two
+/// dot-separated segments, each starting with a lowercase ASCII letter.
 pub fn is_valid_extension_id(id: &str) -> bool {
     let mut segments = id.split('.');
     let mut count = 0usize;
@@ -120,16 +120,16 @@ pub fn is_valid_extension_id(id: &str) -> bool {
 
 /// Validate document-level invariants independent of runtime capabilities.
 ///
-/// Unknown `requirement: required` reverse-DNS extensions fail closed; unknown
+/// Unknown `requirement: required` extensions fail closed; unknown
 /// `requirement: ignorable` extensions and profiles are safely skipped.
 /// Call [`validate_metadata_with_extensions`] when a runtime implements custom
-/// reverse-DNS `(id, version)` extensions.
+/// extensions identified by `(id, version)`.
 pub fn validate_metadata(metadata: &InferenceMetadata) -> Result<(), Vec<String>> {
     validate_metadata_with_extensions(metadata, &[])
 }
 
 /// Validate document-level invariants and admit the caller's exact set of
-/// supported reverse-DNS `(id, version)` extensions.
+/// supported `(id, version)` extensions.
 pub fn validate_metadata_with_extensions(
     metadata: &InferenceMetadata,
     supported_extensions: &[(&str, &str)],
@@ -245,8 +245,8 @@ fn validate_extension_map(
         let path = format!("{base_path}.{id}");
         if !is_valid_extension_id(id) {
             errors.push(format!(
-                "{path} is not a valid reverse-DNS extension identifier; use at least two \
-                 dot-separated lowercase segments (for example 'org.onnx.genai.feature' or \
+                "{path} is not a valid namespaced extension identifier; use at least two \
+                 dot-separated lowercase segments (for example 'pkg.nxrt.feature' or \
                  'com.vendor.feature')"
             ));
             continue;
@@ -312,7 +312,7 @@ pub(super) fn validate_pipeline_extensions(
                         format!("{prefix}.serving.state_service.groups.{group_name}.properties");
                     if !is_valid_extension_id(identity) {
                         errors.push(format!(
-                            "{path}.identity '{identity}' is not a valid reverse-DNS extension \
+                            "{path}.identity '{identity}' is not a valid namespaced extension \
                              identifier"
                         ));
                     } else if version.trim().is_empty() {
@@ -361,7 +361,7 @@ fn validate_extensions_and_admission(
     {
         if !is_valid_extension_id(identity) {
             errors.push(format!(
-                "speculative.proposal_execution.identity '{identity}' is not a valid reverse-DNS \
+                "speculative.proposal_execution.identity '{identity}' is not a valid namespaced \
                  extension identifier"
             ));
         } else if version.trim().is_empty() {

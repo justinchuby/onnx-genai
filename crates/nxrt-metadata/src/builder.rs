@@ -820,7 +820,7 @@ impl WorkflowBuilder {
         self
     }
 
-    /// Attach a reverse-DNS, versioned extension onto a component. If the
+    /// Attach a namespaced, versioned extension onto a component. If the
     /// component has not been declared yet, the attachment is resolved during
     /// [`WorkflowBuilder::build`] and fails closed if the component does not
     /// exist.
@@ -1073,13 +1073,13 @@ impl MetadataBuilder {
         self
     }
 
-    /// Attach a reverse-DNS, versioned package extension (`required` or `ignorable`).
+    /// Attach a namespaced, versioned package extension (`required` or `ignorable`).
     pub fn extension(mut self, id: impl Into<String>, extension: crate::MetadataExtension) -> Self {
         self.metadata.extensions.insert(id.into(), extension);
         self
     }
 
-    /// Attach a `requirement: required` reverse-DNS package extension.
+    /// Attach a `requirement: required` namespaced package extension.
     pub fn required_extension(
         self,
         id: impl Into<String>,
@@ -1096,7 +1096,7 @@ impl MetadataBuilder {
         )
     }
 
-    /// Attach a `requirement: ignorable` reverse-DNS package extension.
+    /// Attach a `requirement: ignorable` namespaced package extension.
     pub fn ignorable_extension(
         self,
         id: impl Into<String>,
@@ -1163,7 +1163,7 @@ impl MetadataBuilder {
     }
 
     /// Expand templates and validate while admitting the caller's exact set of
-    /// supported reverse-DNS `(id, version)` extensions.
+    /// supported `(id, version)` extensions.
     pub fn build_and_validate_with_extensions(
         self,
         supported_extensions: &[(&str, &str)],

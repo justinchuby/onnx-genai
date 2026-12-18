@@ -404,8 +404,12 @@ itself, even when the map entry says `ignorable`.
 | `profiles.<name>` | A versioned task or modality profile selected by name, with its own `kind`, `version`, and `requirement`. Use a profile for task semantics, not an accelerator hint or a new algorithm variant. |
 | `StateGroupProperties::Extension` or `SpeculativeProposalExecution::Extension` | An implemented algorithm used by that state group or proposal executor. Declare `kind: extension`, `identity`, `version`, and optional `config` at the typed site. These are required contracts, with no `ignorable` variant. Prefer a built-in typed variant when it already describes the algorithm. |
 
-Map entries use a reverse-DNS key (such as `com.example.feature`), a quoted
-`version` string, an explicit `requirement`, and an optional `config` map.
+Map entries use a namespaced key, a quoted `version` string, an explicit
+`requirement`, and an optional `config` map. Use `pkg.nxrt.<feature>` for
+NXRT-owned contracts and a namespace you control (such as `com.example.<feature>`)
+for third-party contracts. The same convention applies to typed extension
+`identity` fields. These names identify metadata contracts, not ONNX operator
+domains or standard ONNX features.
 The requirement controls what happens when the exact contract is unavailable:
 
 - **`ignorable`**: The portable workflow must still work without the entry.
@@ -437,7 +441,7 @@ non-speculative workflow.
 
 ```yaml
 extensions:
-  org.onnx.genai.dspark-block:
+  pkg.nxrt.dspark-block:
     version: "1"
     requirement: ignorable
     config:

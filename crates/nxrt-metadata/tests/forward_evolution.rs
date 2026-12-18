@@ -1,7 +1,7 @@
 //! Forward-evolution contract tests for `onnx-genai-metadata`.
 //!
 //! Proves that:
-//! - Unknown `requirement: ignorable` reverse-DNS extensions (package-level and
+//! - Unknown `requirement: ignorable` namespaced extensions (package-level and
 //!   component-level) and future `ignorable` task profiles with arbitrary domain
 //!   `config` payloads parse, validate, serialize self-contained, and leave
 //!   `semantic_identity` unchanged.
@@ -9,7 +9,7 @@
 //!   actionable diagnostics naming the exact `id@version`, and succeed when
 //!   explicitly admitted via `validate_metadata_with_extensions`.
 //! - Typed `StateGroupProperties::Extension` and
-//!   `SpeculativeProposalExecution::Extension` enforce reverse-DNS identifiers
+//!   `SpeculativeProposalExecution::Extension` enforce namespaced identifiers
 //!   and fail closed unless admitted.
 //! - Future core `schema_version` (`v1.1`, `v2.0`) fails before `serde` with a
 //!   typed `UnsupportedSchemaVersion` refusal rather than a misleading unknown
@@ -57,9 +57,9 @@ pipeline:
 "#;
 
 #[test]
-fn reverse_dns_extension_id_validation_rules() {
+fn namespaced_extension_id_validation_rules() {
     for valid in [
-        "org.onnx.genai.audio-codec",
+        "pkg.nxrt.audio-codec",
         "com.apple.coreml_hint",
         "io.github.org1.ext_v2",
         "a.b",
@@ -74,7 +74,7 @@ fn reverse_dns_extension_id_validation_rules() {
         "trailing.dot.",
         "double..dot",
         "1digit.first",
-        "org.onnx.has space",
+        "pkg.nxrt.has space",
     ] {
         assert!(
             !is_valid_extension_id(invalid),
@@ -111,7 +111,7 @@ fn required_package_extension_fails_closed_unless_explicitly_admitted() {
     let with_required = format!(
         r#"{BASE_ENCODER}
 extensions:
-  org.onnx.genai.custom-codec:
+  pkg.nxrt.custom-codec:
     version: "2.0"
     requirement: required
     config:
@@ -124,18 +124,17 @@ extensions:
         validate_metadata(&parsed).expect_err("unimplemented required extension must fail closed");
     assert!(
         errors.iter().any(|e| {
-            e.contains("extensions.org.onnx.genai.custom-codec")
-                && e.contains("org.onnx.genai.custom-codec@2.0")
+            e.contains("extensions.pkg.nxrt.custom-codec")
+                && e.contains("pkg.nxrt.custom-codec@2.0")
         }),
         "{errors:?}"
     );
 
     // Admitting the exact (id, version) succeeds; wrong version still fails closed.
-    validate_metadata_with_extensions(&parsed, &[("org.onnx.genai.custom-codec", "2.0")])
+    validate_metadata_with_extensions(&parsed, &[("pkg.nxrt.custom-codec", "2.0")])
         .expect("exact extension pair must be admitted");
     assert!(
-        validate_metadata_with_extensions(&parsed, &[("org.onnx.genai.custom-codec", "1.0")])
-            .is_err(),
+        validate_metadata_with_extensions(&parsed, &[("pkg.nxrt.custom-codec", "1.0")]).is_err(),
         "mismatched version must still fail closed"
     );
 
@@ -308,7 +307,7 @@ pipeline:
             kind: full_attention
             properties:
               kind: extension
-              identity: org.onnx.genai.ring-kv
+              identity: pkg.nxrt.ring-kv
               version: "1"
               config: { ring_chunks: 4 }
             sequence_axis: 2
@@ -334,7 +333,7 @@ speculative:
   target: verifier
   proposal_execution:
     kind: extension
-    identity: org.onnx.genai.medusa-heads
+    identity: pkg.nxrt.medusa-heads
     version: "1"
     config: { num_heads: 5 }
   vocabulary: { kind: identical }
@@ -348,24 +347,17 @@ speculative:
     let parsed = parse_metadata(yaml, Some("yaml")).expect("extension variants parse");
     let errors = validate_metadata(&parsed).expect_err("unadmitted extensions must fail closed");
     assert!(
-        errors
-            .iter()
-            .any(|e| e.contains("org.onnx.genai.ring-kv@1")),
+        errors.iter().any(|e| e.contains("pkg.nxrt.ring-kv@1")),
         "{errors:?}"
     );
     assert!(
-        errors
-            .iter()
-            .any(|e| e.contains("org.onnx.genai.medusa-heads@1")),
+        errors.iter().any(|e| e.contains("pkg.nxrt.medusa-heads@1")),
         "{errors:?}"
     );
 
     validate_metadata_with_extensions(
         &parsed,
-        &[
-            ("org.onnx.genai.ring-kv", "1"),
-            ("org.onnx.genai.medusa-heads", "1"),
-        ],
+        &[("pkg.nxrt.ring-kv", "1"), ("pkg.nxrt.medusa-heads", "1")],
     )
     .expect("admitted state-group and speculative extensions validate");
 }
@@ -429,7 +421,7 @@ fn builder_serializes_extensions_self_contained_with_explicit_requirement() {
 
     let yaml = MetadataBuilder::new()
         .ignorable_extension(
-            "org.onnx.genai.package-notes",
+            "pkg.nxrt.package-notes",
             "1",
             BTreeMap::from([("exported_by".into(), serde_json::json!("onnxscript"))]),
         )
@@ -439,7 +431,7 @@ fn builder_serializes_extensions_self_contained_with_explicit_requirement() {
 
     assert!(yaml.contains("requirement: ignorable"), "{yaml}");
     assert!(yaml.contains("com.apple.ane-hint"), "{yaml}");
-    assert!(yaml.contains("org.onnx.genai.package-notes"), "{yaml}");
+    assert!(yaml.contains("pkg.nxrt.package-notes"), "{yaml}");
 
     let reparsed = parse_metadata(&yaml, Some("yaml")).expect("reparses");
     validate_metadata(&reparsed).expect("validates");
@@ -450,10 +442,10 @@ fn duplicate_extension_keys_are_rejected_at_parse_time() {
     let dup = format!(
         r#"{BASE_ENCODER}
 extensions:
-  org.onnx.genai.must-run:
+  pkg.nxrt.must-run:
     version: "1"
     requirement: required
-  org.onnx.genai.must-run:
+  pkg.nxrt.must-run:
     version: "1"
     requirement: ignorable
 "#
@@ -493,7 +485,7 @@ fn required_extension_opaque_config_preserves_empty_arrays_and_nulls_in_semantic
     let omitted = format!(
         r#"{BASE_ENCODER}
 extensions:
-  org.onnx.genai.opt:
+  pkg.nxrt.opt:
     version: "1"
     requirement: required
 "#
@@ -501,7 +493,7 @@ extensions:
     let empty_layers = format!(
         r#"{BASE_ENCODER}
 extensions:
-  org.onnx.genai.opt:
+  pkg.nxrt.opt:
     version: "1"
     requirement: required
     config:
@@ -511,7 +503,7 @@ extensions:
     let null_layers = format!(
         r#"{BASE_ENCODER}
 extensions:
-  org.onnx.genai.opt:
+  pkg.nxrt.opt:
     version: "1"
     requirement: required
     config:

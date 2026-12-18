@@ -3383,7 +3383,7 @@
     },
     "MetadataExtension": {
       "additionalProperties": false,
-      "description": "One reverse-DNS, versioned, requirement-explicit metadata extension.\n\nExtensions allow domain profiles, experimental techniques, and accelerator\nhints to evolve independently of core `v1` without bumping a linear minor\nversion or relaxing `deny_unknown_fields` on core structs.",
+      "description": "One namespaced, versioned, requirement-explicit metadata extension.\n\nExtensions allow domain profiles, experimental techniques, and accelerator\nhints to evolve independently of core `v1` without bumping a linear minor\nversion or relaxing `deny_unknown_fields` on core structs.",
       "properties": {
         "config": {
           "additionalProperties": true,
@@ -5379,7 +5379,7 @@
         },
         {
           "additionalProperties": false,
-          "description": "Forward-compatible reverse-DNS speculative execution contract for future\nproposal schemes without modifying the core `v1` enum. Fails closed\nunless the runtime explicitly admits `(identity, version)`.",
+          "description": "Forward-compatible namespaced speculative execution contract for future\nproposal schemes without modifying the core `v1` enum. Fails closed\nunless the runtime explicitly admits `(identity, version)`.",
           "properties": {
             "config": {
               "additionalProperties": true,
@@ -5387,7 +5387,7 @@
               "type": "object"
             },
             "identity": {
-              "description": "Reverse-DNS extension identifier (e.g. `org.onnx.genai.medusa`).",
+              "description": "Namespaced extension identifier (e.g. `pkg.nxrt.medusa`).",
               "minLength": 3,
               "pattern": "^[a-z][a-z0-9_-]*(\\.[a-z][a-z0-9_-]*)+$",
               "type": "string"
@@ -5816,7 +5816,7 @@
         },
         {
           "additionalProperties": false,
-          "description": "Forward-compatible reverse-DNS state-group properties for future\nattention or recurrent state mechanisms without mutating core `v1`.\nFails closed unless the runtime explicitly admits `(identity, version)`.",
+          "description": "Forward-compatible namespaced state-group properties for future\nattention or recurrent state mechanisms without mutating core `v1`.\nFails closed unless the runtime explicitly admits `(identity, version)`.",
           "properties": {
             "config": {
               "additionalProperties": true,
@@ -5824,7 +5824,7 @@
               "type": "object"
             },
             "identity": {
-              "description": "Reverse-DNS extension identifier (e.g. `org.onnx.genai.ring-kv`).",
+              "description": "Namespaced extension identifier (e.g. `pkg.nxrt.ring-kv`).",
               "minLength": 3,
               "pattern": "^[a-z][a-z0-9_-]*(\\.[a-z][a-z0-9_-]*)+$",
               "type": "string"
@@ -7381,7 +7381,7 @@
           "additionalProperties": {
             "$ref": "#/$defs/MetadataExtension"
           },
-          "description": "Reverse-DNS, versioned per-component extensions (e.g. accelerator hints\nor domain-specific component contracts) with explicit `required` vs.\n`ignorable` admission.",
+          "description": "Namespaced, versioned per-component extensions (e.g. accelerator hints\nor domain-specific component contracts) with explicit `required` vs.\n`ignorable` admission.",
           "propertyNames": {
             "pattern": "^[a-z][a-z0-9_-]*(\\.[a-z][a-z0-9_-]*)+$",
             "type": "string"
@@ -8120,7 +8120,7 @@
       "additionalProperties": {
         "$ref": "#/$defs/MetadataExtension"
       },
-      "description": "Reverse-DNS, versioned package extensions (`org.onnx.*`, `com.<vendor>.*`).\n\nEach entry explicitly declares `requirement: required | ignorable`.\nUnknown `required` extensions fail closed before execution; unknown\n`ignorable` extensions are safely skipped and excluded from\n`semantic_identity`.",
+      "description": "Namespaced, versioned package extensions (`pkg.nxrt.*` for NXRT,\nor an owned namespace such as `com.<vendor>.*`).\n\nEach entry explicitly declares `requirement: required | ignorable`.\nUnknown `required` extensions fail closed before execution; unknown\n`ignorable` extensions are safely skipped and excluded from\n`semantic_identity`.",
       "propertyNames": {
         "pattern": "^[a-z][a-z0-9_-]*(\\.[a-z][a-z0-9_-]*)+$",
         "type": "string"

@@ -1134,7 +1134,7 @@ hardware_requirements:
   static_shapes_only: false
   required_dtypes: [float32]
 extensions:
-  org.onnx.genai.ace-music-v1-flash:
+  pkg.nxrt.ace-music-v1-flash:
     version: "1"
     requirement: ignorable
     config:

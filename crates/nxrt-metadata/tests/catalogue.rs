@@ -156,9 +156,7 @@ fn every_catalogue_example_parses_and_validates() {
             assert_eq!(media.channels, Some(2));
             assert_eq!(media.delivery, nxrt_metadata::MediaDelivery::Streaming);
             assert!(
-                metadata
-                    .extensions
-                    .contains_key("org.onnx.genai.dspark-block"),
+                metadata.extensions.contains_key("pkg.nxrt.dspark-block"),
                 "optional DSpark speculative extension must be declared"
             );
         }
