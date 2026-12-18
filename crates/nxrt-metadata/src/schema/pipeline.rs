@@ -19,7 +19,7 @@ pub struct PositionProgram {
 }
 
 /// Executable package described by the universal typed workflow IR.
-#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct PipelineSpec {
@@ -31,7 +31,7 @@ pub struct PipelineSpec {
 }
 
 /// Declared, architecture-neutral input preprocessing programs.
-#[derive(Debug, Clone, Default, PartialEq, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PreprocessingSpec {
     /// Typed still-image preprocessing program and its named tensor outputs.
