@@ -938,30 +938,29 @@ fn load_wordpiece(facts: &Facts<'_>, origin: &str) -> Result<super::LoadedGgufTo
         k == crate::TokenEventKind::Normal && t.starts_with('▁') && t.len() > '▁'.len_utf8()
     });
     let mut vocab = BTreeMap::<String, usize>::new();
-    let mut has_uppercase_word = false;
     for (id, (token, kind)) in tokens.iter().zip(types.iter().copied()).enumerate() {
-        let piece = if uses_gguf_phantom_space && kind == crate::TokenEventKind::Normal {
-            if let Some(stripped) = token.strip_prefix('▁') {
-                if !stripped.is_empty() {
-                    if stripped.chars().any(|c| c.is_uppercase()) {
-                        has_uppercase_word = true;
+        // A missing token_type table leaves even the declared unknown ID
+        // marked normal. Its literal name must still resolve in WordPiece.
+        let piece =
+            if uses_gguf_phantom_space && id != unk_id && kind == crate::TokenEventKind::Normal {
+                if let Some(stripped) = token.strip_prefix('▁') {
+                    if !stripped.is_empty() {
+                        stripped.to_owned()
+                    } else {
+                        token.as_ref().to_owned()
                     }
-                    stripped.to_owned()
                 } else {
-                    token.as_ref().to_owned()
+                    format!("##{token}")
                 }
             } else {
-                format!("##{token}")
-            }
-        } else {
-            if kind == crate::TokenEventKind::Normal && token.chars().any(|c| c.is_uppercase()) {
-                has_uppercase_word = true;
-            }
-            token.as_ref().to_owned()
-        };
+                token.as_ref().to_owned()
+            };
         vocab.insert(piece, id);
     }
-    let lowercase = !has_uppercase_word;
+    // GGUF WordPiece defaults to lowercasing. Accent stripping follows
+    // that setting unless the file supplies its own explicit policy.
+    let lowercase = flag(facts, "tokenizer.ggml.normalizer.lowercase", true)?;
+    let strip_accents = flag(facts, "tokenizer.ggml.normalizer.strip_accents", lowercase)?;
     let added: Vec<Value> = tokens
         .iter()
         .zip(types.iter().copied())
@@ -1058,7 +1057,7 @@ fn load_wordpiece(facts: &Facts<'_>, origin: &str) -> Result<super::LoadedGgufTo
             "type": "BertNormalizer",
             "clean_text": true,
             "handle_chinese_chars": true,
-            "strip_accents": Value::Null,
+            "strip_accents": strip_accents,
             "lowercase": lowercase
         }),
         pre_tokenizer: json!({"type": "BertPreTokenizer"}),

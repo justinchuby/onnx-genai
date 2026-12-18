@@ -1,3 +1,6 @@
+#[path = "tokenizer_corpus/differential.rs"]
+mod differential;
+
 use nxrt_bench::encode_prompt;
 use nxrt_model_io::TokenIdInventory;
 use std::path::Path;
@@ -27,6 +30,7 @@ fn upstream_matches_runtime_on_pinned_hugging_face_tokenizers() -> anyhow::Resul
             "{file}"
         );
         let upstream = tokenizers::from_file(&path).map_err(|e| anyhow::anyhow!("{e}"))?;
+        differential::compare_vocabulary(file, &path, &upstream, &runtime, &restored)?;
         let canonical = tokenizers::to_json(&upstream).map_err(|e| anyhow::anyhow!("{e}"))?;
         let current = nxrt_model_io::Tokenizer::from_json_bytes(canonical.as_bytes(), file)?;
         assert!(current.inner().uses_upstream_encoder(), "{file} canonical");
@@ -115,6 +119,79 @@ fn upstream_matches_runtime_on_pinned_hugging_face_tokenizers() -> anyhow::Resul
                     .decode(&ids, &tokenizers::DecodeOptions::default())
                     .unwrap(),
                 runtime.decode(&ids)?,
+                "{file} {text:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "prepare pinned fixtures with python3 .github/scripts/prepare_tokenizer_test_fixtures.py"]
+fn gguf_matches_llama_cpp_vocabulary_vectors() -> anyhow::Result<()> {
+    use nxrt_metadata::TokenizerArtifactFormat;
+    use nxrt_model_io::{Tokenizer, TokenizerAsset};
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.cache/tokenizer-test-fixtures");
+    for (name, count) in [
+        ("gpt-2", 46),
+        ("llama-spm", 46),
+        ("bert-bge", 46),
+        ("qwen35", 50),
+    ] {
+        let file = format!("ggml-vocab-{name}.gguf");
+        let source = TokenizerAsset {
+            path: root.join(&file),
+            format: TokenizerArtifactFormat::GgufVocabulary,
+        };
+        let runtime = source.load()?;
+        let restored = Tokenizer::from_json_bytes(&serde_json::to_vec(runtime.inner())?, &file)?;
+        assert_eq!(
+            restored.token_id_inventory(),
+            runtime.token_id_inventory(),
+            "{name}"
+        );
+        let mut rng = fastrand::Rng::with_seed(0x9ef3_ba78);
+        for case in 0..1024 {
+            let text = differential::random_text(
+                &mut rng,
+                &["<s>", "</s>", "<|endoftext|>", "[MASK]", "[UNK]"],
+            );
+            let opts = nxrt_model_io::TokenizationOptions {
+                add_special: case & 1 != 0,
+                parse_special: case & 2 != 0,
+            };
+            let ids = runtime.encode_with_options(&text, opts)?;
+            assert_eq!(
+                restored.encode_with_options(&text, opts)?,
+                ids,
+                "{name} {case} {text:?}"
+            );
+            assert_eq!(
+                restored.decode(&ids)?,
+                runtime.decode(&ids)?,
+                "{name} {case} {text:?}"
+            );
+        }
+        let cases = std::fs::read_to_string(root.join(format!("{file}.inp")))?;
+        let ids = std::fs::read_to_string(root.join(format!("{file}.out")))?;
+        let texts = cases.split_terminator("\n__ggml_vocab_test__\n");
+        assert_eq!(texts.clone().count(), count, "{file} input count");
+        assert_eq!(ids.lines().count(), count, "{file} expected ID count");
+        for (text, line) in texts.zip(ids.lines()) {
+            let expected = line
+                .split_whitespace()
+                .map(str::parse::<u32>)
+                .collect::<Result<Vec<_>, _>>()?;
+            for t in [&runtime, &restored] {
+                assert_eq!(
+                    t.encode_with_options(text, Default::default())?,
+                    expected,
+                    "{file} {text:?}"
+                );
+            }
+            assert_eq!(
+                runtime.decode_with_special_tokens(&expected)?,
+                restored.decode_with_special_tokens(&expected)?,
                 "{file} {text:?}"
             );
         }

@@ -235,6 +235,14 @@ impl Extended {
         })
     }
     pub(super) fn semantics_revision(&self) -> Option<&'static str> {
+        // Older extended encoders rounded long sequences up even when they
+        // already exceeded the rounded fixed padding target.
+        if let Some(pad) = self.processor.get_padding()
+            && matches!(pad.strategy, tokenizers::PaddingStrategy::Fixed(_))
+            && pad.pad_to_multiple_of.is_some_and(|m| m > 1)
+        {
+            return Some("nxrt.extended.fixed-padding.v1");
+        }
         match self.model.as_ref() {
             Model::Packed {
                 fallback: Some(table),
@@ -364,14 +372,17 @@ impl Extended {
         let mut mask = vec![1; ids.len()];
         if let Some(pad) = self.processor.get_padding() {
             let mut length = match pad.strategy {
-                tokenizers::PaddingStrategy::Fixed(n) => n.max(ids.len()),
+                tokenizers::PaddingStrategy::Fixed(n) => n,
                 _ => ids.len(),
             };
-            if let Some(mult) = pad.pad_to_multiple_of {
+            if let Some(mult) = pad.pad_to_multiple_of.filter(|&m| m > 1) {
                 length = length
                     .checked_next_multiple_of(mult)
-                    .ok_or("invalid padding multiple or length")?;
+                    .ok_or("tokenizer padding length overflows after rounding; reduce the padding target or pad_to_multiple_of")?;
             }
+            // Fixed padding only extends shorter encodings. A zero multiple
+            // disables rounding, as it does in tokenizers::pad_encodings.
+            length = length.max(ids.len());
             let extra = length - ids.len();
             ids.try_reserve(extra)?;
             types.try_reserve(extra)?;

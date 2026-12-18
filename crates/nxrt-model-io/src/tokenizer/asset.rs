@@ -479,6 +479,55 @@ mod tests {
         .unwrap()
     }
     #[test]
+    fn wordpiece_normalization_uses_declared_flags_and_gguf_defaults() {
+        let tokens = ["[UNK]", "▁e", "▁É", "▁E", "▁é"];
+        let mut vocab = 8u32.to_le_bytes().to_vec();
+        vocab.extend((tokens.len() as u64).to_le_bytes());
+        for token in tokens {
+            vocab.extend(opened_wire::string(token));
+        }
+        for (lowercase, strip, expected) in [
+            (None, None, 1),
+            (Some(false), None, 2),
+            (Some(false), Some(true), 3),
+            (Some(true), Some(false), 4),
+            (None, Some(false), 4),
+        ] {
+            let mut facts = vec![
+                (
+                    "tokenizer.ggml.model".into(),
+                    8,
+                    opened_wire::string("bert"),
+                ),
+                ("tokenizer.ggml.tokens".into(), 9, vocab.clone()),
+                (
+                    "tokenizer.ggml.unknown_token_id".into(),
+                    4,
+                    0u32.to_le_bytes().to_vec(),
+                ),
+            ];
+            for (key, value) in [("lowercase", lowercase), ("strip_accents", strip)] {
+                if let Some(enabled) = value {
+                    facts.push((
+                        format!("tokenizer.ggml.normalizer.{key}"),
+                        7,
+                        vec![u8::from(enabled)],
+                    ));
+                }
+            }
+            let prepared = prepared_from_bytes(
+                &opened_wire::container(&facts, &[]),
+                TokenizerArtifactFormat::GgufVocabulary,
+            );
+            assert_eq!(prepared.tokenizer.encode("absent").unwrap(), [0]);
+            assert_eq!(
+                prepared.tokenizer.encode("É").unwrap(),
+                [expected],
+                "{lowercase:?} {strip:?}"
+            );
+        }
+    }
+    #[test]
     fn prepared_raw_gguf_exports_all_eog_and_separate_primary_without_kind_changes() {
         let mut tokens: Vec<String> = (0..=u8::MAX)
             .map(|b| crate::tokenizer::alphabet_symbol(b).to_string())

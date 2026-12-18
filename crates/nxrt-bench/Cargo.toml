@@ -106,6 +106,7 @@ tokenizers = { workspace = true }
 tokio = { workspace = true }
 
 [dev-dependencies]
+fastrand = "2.5"
 upstream-tokenizers = { package = "tokenizers", version = "=0.23.2", default-features = false, features = ["fancy-regex"] }
 criterion = "0.5"
 
