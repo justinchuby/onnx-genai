@@ -4,7 +4,7 @@
 //! admits, compiles, and owns one concrete kernel against the selected artifact scope.
 
 use std::any::Any;
-use std::sync::{Arc, MutexGuard};
+use std::sync::Arc;
 
 use nxrt_ep_api::{
     EpError, ExecutionProvider, GraphKernelRequest, Kernel, KernelConstantInput, KernelMatch,
@@ -195,12 +195,14 @@ impl CompiledKernel {
         prepared: &PreparedKernelCompilation<'_>,
         old: &[Vec<usize>],
         new: &[Vec<usize>],
-    ) -> bool {
-        self.graph_rebind
+    ) -> Result<bool> {
+        let _active_build = prepared.artifacts.active_build_guard()?;
+        Ok(self
+            .graph_rebind
             .as_ref()
-            .zip(prepared.rebind_context())
+            .zip(prepared.graph_context.as_ref())
             .is_some_and(|(previous, context)| previous.matches(context))
-            && self.kernel.check_input_shape_rebind(old, new).is_ok()
+            && self.kernel.check_input_shape_rebind(old, new).is_ok())
     }
 }
 
@@ -227,11 +229,13 @@ pub struct SelectedGraphRequest<'a> {
 }
 
 impl<'a> KernelCompilation<'a> {
+    /// Resolve scope and rebind identity without borrowing the live transaction.
+    /// Provider calls must recheck the authority after preparation.
     pub fn prepare(
         mut self,
         artifacts: &'a CompiledProviderArtifacts,
     ) -> Result<PreparedKernelCompilation<'a>> {
-        let active_build = artifacts.active_build_guard()?;
+        drop(artifacts.active_build_guard()?);
         let scope = artifacts.scope();
         let request = self.graph_request.take().map(|request| GraphKernelRequest {
             initializer_resolver: request.initializer_resolver,
@@ -261,7 +265,6 @@ impl<'a> KernelCompilation<'a> {
             artifacts,
             request,
             graph_context,
-            active_build,
         })
     }
 }
@@ -271,12 +274,11 @@ pub struct PreparedKernelCompilation<'a> {
     artifacts: &'a CompiledProviderArtifacts,
     request: Option<GraphKernelRequest<'a>>,
     graph_context: Option<GraphRebindContext>,
-    active_build: Option<MutexGuard<'a, bool>>,
 }
 
 impl PreparedKernelCompilation<'_> {
-    pub fn rebind_context(&self) -> Option<&GraphRebindContext> {
-        self.graph_context.as_ref()
+    pub fn is_graph_kernel(&self) -> bool {
+        self.graph_context.is_some()
     }
 
     /// Admit and prepare an unpublished kernel for the transaction's provider.
@@ -293,8 +295,8 @@ impl PreparedKernelCompilation<'_> {
             artifacts,
             request,
             graph_context,
-            active_build: _active_build,
         } = self;
+        let _active_build = artifacts.active_build_guard()?;
         let KernelCompilation {
             node_id,
             node,

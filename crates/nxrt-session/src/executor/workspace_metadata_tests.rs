@@ -1118,13 +1118,12 @@ fn graph_kernel_rekey_moves_one_instance_and_revokes_old_workspace_collection() 
 }
 
 #[test]
-fn retired_native_artifacts_cannot_prepare_a_graph_kernel() {
+fn native_kernel_preparation_does_not_block_rollback_or_compile_after_it() {
     let provider = Arc::new(RebindProvider::default());
-    let (transaction, artifacts) = test_artifact_owner(provider.clone());
-    drop(transaction);
+    let (mut transaction, artifacts) = test_artifact_owner(provider.clone());
     let graph = Graph::new();
     let node = Node::new(NodeId(0), "Relu", vec![], vec![]);
-    let result = nxrt_executor::KernelCompilation {
+    let spec = || nxrt_executor::KernelCompilation {
         node_id: NodeId(0),
         node: &node,
         input_shapes: &[],
@@ -1140,9 +1139,27 @@ fn retired_native_artifacts_cannot_prepare_a_graph_kernel() {
             node: &node,
             inputs: &[],
         }),
+    };
+    let prepared = spec().prepare(&artifacts).unwrap();
+    let (done, completion) = std::sync::mpsc::channel();
+    let rollback = std::thread::spawn(move || {
+        done.send(transaction.abort_for_buffer_cleanup()).unwrap();
+    });
+    match completion.recv_timeout(std::time::Duration::from_secs(3)) {
+        Ok(completed) => assert!(completed),
+        Err(error) => {
+            drop(prepared);
+            rollback.join().unwrap();
+            panic!("a live preparation blocked artifact rollback: {error}");
+        }
     }
-    .prepare(&artifacts);
-    let error = match result {
+    rollback.join().unwrap();
+    let error = match prepared.compile(&NodeRunStateRegistry::default(), None, None, None) {
+        Ok(_) => panic!("a preparation cannot compile after its scope has retired"),
+        Err(error) => error,
+    };
+    assert!(error.to_string().contains("already retired this scope"));
+    let error = match spec().prepare(&artifacts) {
         Ok(_) => panic!("a retired scope cannot prepare kernels"),
         Err(error) => error,
     };

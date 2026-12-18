@@ -1593,32 +1593,25 @@ impl KernelCache {
                 graph_request,
             }
             .prepare(provider_artifacts)?;
-            let rebind = if prepared.rebind_context().is_some() {
+            let mut rebind = None;
+            if prepared.is_graph_kernel() {
                 self.ensure_node_index();
-                self.node_keys.get(&key.node).and_then(|keys| {
-                    keys.iter()
-                        .filter_map(|old| {
-                            if old.shape_facts != key.shape_facts {
-                                return None;
-                            }
-                            let cached = self.entries.get(old)?;
-                            if cached
-                                .kernel
-                                .can_rebind(&prepared, &old.shapes, input_shapes)
-                            {
-                                Some((old, cached.last_used.get()))
-                            } else {
-                                None
-                            }
-                        })
-                        .max_by_key(|(_, used)| *used)
-                        .map(|(old, _)| old.clone())
-                })
-            } else {
-                None
-            };
-            if let Some(previous) = rebind {
-                drop(prepared);
+                for old in self.node_keys.get(&key.node).into_iter().flatten() {
+                    if old.shape_facts == key.shape_facts
+                        && let Some(cached) = self.entries.get(old)
+                        && cached
+                            .kernel
+                            .can_rebind(&prepared, &old.shapes, input_shapes)?
+                    {
+                        let used = cached.last_used.get();
+                        if rebind.is_none_or(|(_, best)| used >= best) {
+                            rebind = Some((old, used));
+                        }
+                    }
+                }
+            }
+            if let Some((previous, _)) = rebind {
+                let previous = previous.clone();
                 // Retire captures before changing any cache or readiness state.
                 // A reset failure preserves the old binding and workspace memo.
                 for token in graph_tokens.into_iter().flatten() {

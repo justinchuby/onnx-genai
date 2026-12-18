@@ -5,7 +5,7 @@ Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separatio
 ## Owns
 - Provider-facing graph preparation shared by selected and mixed native execution: operator coverage facts, bounded ONNX IR function legalization, and restoration of compiled EP contexts for caller-selected providers.
 - Compiled-runtime state ownership and its typed failures: logical node-state inventories, semantic addresses shared by shape plans, and the private provider artifact transaction, readiness, and captured use leases.
-- Concrete selected-provider kernel compilation, retained initializer bytes, and exact graph-rebind evidence. Session decides placement, cache eviction, capture retirement, and workspace loans.
+- Concrete kernel compilation and exact graph-rebind evidence for the selected artifact owner. Precommit provider calls exclude rollback without transferring a held lock to the caller. Session decides placement, cache eviction, capture retirement, and workspace loans.
 - Transactional staging and failure cleanup of provider-owned or read-only Host initializer buffers.
 - Synchronous Host graph kernel calls and tensor-backed output ownership, without a second graph interpreter.
 

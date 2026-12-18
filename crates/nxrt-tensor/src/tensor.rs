@@ -430,6 +430,9 @@ pub struct Tensor {
     device: DeviceId,
     /// Host strings own UTF-8 values, never a raw memory allocation.
     storage: TensorStorage,
+    /// The constructor-certified readable prefix, not allocation capacity or
+    /// an extent recomputed after public shape/dtype changes.
+    initialized_prefix_bytes: usize,
     /// The EP that allocated [`Tensor::buffer`] and must deallocate it.
     allocator: Arc<dyn ExecutionProvider>,
     /// Optional opaque guard that owns *foreign* memory this tensor merely
@@ -1957,6 +1960,7 @@ impl HostTensorAllocator {
             layout: TensorLayout::contiguous(),
             device: view.device(),
             storage: TensorStorage::Raw(Some(view)),
+            initialized_prefix_bytes: bytes.len(),
             allocator: Arc::clone(&self.allocator),
             import_guard: None,
             writable_guard: false,
@@ -1997,10 +2001,10 @@ impl HostTensorAllocator {
                     source.dtype
                 )));
             }
-            if expected > backing.len() {
+            if expected > source.initialized_prefix_bytes {
                 return Err(TensorError::Internal(format!(
-                    "packed host tensor needs {expected} bytes but source backing has {}; correct the shape or storage span",
-                    backing.len()
+                    "packed host tensor needs {expected} bytes but source backing proves only {} initialized bytes; correct the shape or storage span",
+                    source.initialized_prefix_bytes
                 )));
             }
             // SAFETY: checked contiguous logical range, initialized source
@@ -2016,7 +2020,7 @@ impl HostTensorAllocator {
             &strides,
             0,
             source.dtype,
-            backing.len(),
+            source.initialized_prefix_bytes,
         )?;
         let logical = nxrt_ir::compute_contiguous_strides(&source.shape)?;
         let source_ptr = backing.as_ptr().cast::<u8>();
@@ -2200,8 +2204,9 @@ impl Tensor {
             )));
         }
         let alignment = self.dtype.byte_size().max(1).next_power_of_two();
-        if self.layout.is_contiguous(&self.shape)
-            && (self.as_bytes().as_ptr() as usize).is_multiple_of(alignment)
+        if self
+            .try_as_host_bytes()
+            .is_ok_and(|bytes| (bytes.as_ptr() as usize).is_multiple_of(alignment))
             && self.unique_host_bytes_mut().is_ok()
         {
             return Ok(self);
@@ -2256,10 +2261,11 @@ impl Tensor {
         let buffer = self.storage.raw_mut().ok_or_else(|| {
             TensorError::Internal("mutable numeric host backing requires raw tensor storage".into())
         })?;
-        if buffer.len() < expected {
-            return Err(TensorError::Internal(
-                "mutable host backing cannot exceed owned capacity".into(),
-            ));
+        if expected > self.initialized_prefix_bytes {
+            return Err(TensorError::Internal(format!(
+                "mutable Host backing needs {expected} bytes but only {} bytes were initialized; allocate a tensor for this geometry before borrowing it",
+                self.initialized_prefix_bytes
+            )));
         }
         // SAFETY: exclusive owned host allocation, previously initialized by
         // HostTensorAllocator; only crate-owned arrays call this method.
@@ -2349,22 +2355,25 @@ impl Tensor {
         shape: Vec<usize>,
         buffer: DeviceBuffer,
     ) -> Self {
+        let logical_bytes = checked_expected_bytes(dtype, &shape);
         debug_assert!(
             !buffer.is_borrowed(),
             "from_owned_buffer requires an owned buffer"
         );
         debug_assert_eq!(
-            buffer.len(),
-            dtype.storage_bytes(shape.iter().product::<usize>()).max(1),
+            Some(buffer.len()),
+            logical_bytes.map(|len| len.max(1)),
             "from_owned_buffer size mismatch for shape {shape:?} dtype {dtype:?}",
         );
         let device = buffer.device();
+        let initialized_prefix_bytes = logical_bytes.map_or(0, |logical| logical.min(buffer.len()));
         Self {
             dtype,
             shape,
             layout: TensorLayout::contiguous(),
             device,
             storage: TensorStorage::Raw(Some(buffer)),
+            initialized_prefix_bytes,
             allocator,
             import_guard: None,
             writable_guard: false,
@@ -2419,6 +2428,7 @@ impl Tensor {
             layout: TensorLayout::contiguous(),
             device: allocator.device_id(),
             storage: TensorStorage::Strings(Arc::new(values)),
+            initialized_prefix_bytes: 0,
             allocator,
             import_guard: None,
             writable_guard: false,
@@ -2473,7 +2483,8 @@ impl Tensor {
     /// [`DeviceBuffer::from_borrowed_parts`]) aliasing memory owned by whatever
     /// `guard` boxes up — for a DLPack import, `guard` owns the foreign
     /// `DLManagedTensor` and its `Drop` calls that tensor's `deleter` exactly
-    /// once. Because the buffer is borrowed, the owning EP's `deallocate` is a
+    /// once. A writable binding alias certifies only capacity and supplies no
+    /// initialized bytes. Because the buffer is borrowed, the owning EP's `deallocate` is a
     /// no-op for it, so the *only* thing that frees the aliased memory is the
     /// guard.
     ///
@@ -2501,12 +2512,14 @@ impl Tensor {
             "from_borrowed_parts_with_guard requires a borrowed DeviceBuffer; \
              an owned buffer would be freed twice (EP deallocate + guard)"
         );
+        let initialized_prefix_bytes = buffer.readable_alias_len().unwrap_or(0);
         Self {
             dtype,
             shape,
             layout,
             device: buffer.device(),
             storage: TensorStorage::Raw(Some(buffer)),
+            initialized_prefix_bytes,
             allocator,
             import_guard: Some(guard),
             writable_guard: false,
@@ -2617,6 +2630,7 @@ impl Tensor {
                 layout: self.layout.clone(),
                 device: self.device,
                 storage: TensorStorage::Strings(Arc::clone(values)),
+                initialized_prefix_bytes: 0,
                 allocator: Arc::clone(&self.allocator),
                 import_guard: None,
                 writable_guard: false,
@@ -2653,6 +2667,10 @@ impl Tensor {
     pub fn as_bytes(&self) -> &[u8] {
         let n = self.dtype.storage_bytes(self.numel());
         let buffer = self.buffer();
+        assert!(
+            n <= self.initialized_prefix_bytes,
+            "tensor geometry exceeds the initialized byte extent; use try_as_host_bytes to validate it"
+        );
         // SAFETY: the live Host tensor has initialized logical bytes, not necessarily
         // initialized allocation padding.
         unsafe { host_prefix(buffer, n) }
@@ -2682,12 +2700,10 @@ impl Tensor {
         }
         let expected = checked_expected_bytes(self.dtype, &self.shape).ok_or_else(|| TensorError::Internal(format!(
             "Tensor::try_as_host_bytes: dtype {:?}, shape {:?} logical byte extent overflows; reduce the tensor geometry", self.dtype, self.shape)))?;
-        if expected > buffer.len() {
+        if expected > self.initialized_prefix_bytes {
             return Err(TensorError::Internal(format!(
-                "Tensor::try_as_host_bytes: dtype {:?}, shape {:?} requires {expected} logical bytes, but backing contains {}; supply complete backing or correct the tensor metadata",
-                self.dtype,
-                self.shape,
-                buffer.len()
+                "Tensor::try_as_host_bytes: dtype {:?}, shape {:?} requires {expected} logical bytes, but backing contains {} initialized bytes; supply initialized backing or correct the tensor metadata",
+                self.dtype, self.shape, self.initialized_prefix_bytes
             )));
         }
         // SAFETY: the tensor retains its Host allocation and geometry was checked.
@@ -2701,12 +2717,12 @@ impl Tensor {
                 "kernel output bytes require a known element type; resolve the runtime output dtype before publication".into(),
             ));
         }
-        self.try_as_host_bytes()?;
         if self.retained_host_owner.is_some() {
             return Err(TensorError::Internal(
                 "a retained Host cache can be quarantined after publication; return an independently owned Host tensor as the kernel output".into(),
             ));
         }
+        self.try_as_host_bytes()?;
         struct HostOutputTensor(Tensor);
         impl AsRef<[u8]> for HostOutputTensor {
             fn as_ref(&self) -> &[u8] {
@@ -3193,6 +3209,50 @@ mod persistent_backing_tests;
 #[cfg(test)]
 mod checked_host_byte_tests {
     use super::*;
+
+    #[test]
+    fn checked_host_output_cannot_grow_into_allocation_padding() {
+        let empty = Tensor::from_raw(DataType::Uint8, vec![0], &[]).unwrap();
+        assert!(empty.into_host_output_bytes().unwrap().is_empty());
+
+        let mut reshaped = Tensor::from_raw(DataType::Uint8, vec![0], &[]).unwrap();
+        reshaped.shape[0] = 1;
+        let error = reshaped.into_host_output_bytes().unwrap_err().to_string();
+        assert!(error.contains("requires 1 logical bytes"), "{error}");
+        assert!(error.contains("0 initialized bytes"), "{error}");
+    }
+
+    #[test]
+    fn writable_alias_capacity_does_not_certify_an_initialized_output() {
+        let mut allocation = Box::new(std::mem::MaybeUninit::<u8>::uninit());
+        // SAFETY: the Tensor takes the exclusive allocation owner below. The
+        // alias represents writable capacity only; no bytes have been written.
+        let buffer = unsafe {
+            DeviceBuffer::from_borrowed_mut_parts(
+                allocation.as_mut_ptr().cast(),
+                DeviceId::cpu(),
+                1,
+                1,
+            )
+        }
+        .unwrap();
+        let tensor = Tensor::from_borrowed_parts_with_guard(
+            cpu_allocator(),
+            DataType::Uint8,
+            vec![1],
+            TensorLayout::contiguous(),
+            buffer,
+            allocation,
+        );
+        assert!(
+            tensor
+                .into_host_output_bytes()
+                .unwrap_err()
+                .to_string()
+                .contains("0 initialized bytes")
+        );
+    }
+
     #[test]
     fn checked_host_bytes_reject_malformed_geometry_and_allow_healthy_retry() {
         let mut tensor = Tensor::from_i64(&[1], &[7]).unwrap();
