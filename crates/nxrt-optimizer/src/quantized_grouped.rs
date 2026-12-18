@@ -94,33 +94,57 @@ fn candidate(
         region.extend_from_slice(m.nodes());
         Ok(())
     };
-    let replacement =
-        match eligibility::replacement(g, root, &|v| literal(g, ctx, v), &decode, &mut region) {
-            Ok(node) => node,
-            Err(Rejection::Matcher(error)) => return Err(error.into()),
-            Err(reason) => match nxrt_ir::quantized_grouped::recognize_packed(g, root) {
-                Ok((dead, node)) => {
-                    region = dead;
-                    node
-                }
-                Err(_) => return Ok(Err(reason)),
-            },
-        };
+    match eligibility::replacement(g, root, &|v| literal(g, ctx, v), &decode, &mut region) {
+        Ok(node) => Ok(close_candidate(g, session, root, region, node)),
+        Err(Rejection::Matcher(error)) => Err(error.into()),
+        Err(reason) => Ok(packed_candidate(g, session, root, |_| None).unwrap_or(Err(reason))),
+    }
+}
+
+fn packed_candidate(
+    graph: &Graph,
+    session: &MatchSession<'_>,
+    root: &Node,
+    resolve_producer: impl FnOnce(&Node) -> Option<Node>,
+) -> Option<Candidate> {
+    let (region, replacement) =
+        nxrt_ir::quantized_grouped::recognize_packed_with_producer(graph, root, resolve_producer)
+            .ok()?;
+    Some(close_candidate(graph, session, root, region, replacement))
+}
+
+/// Find the packed replacement that this fusion can apply. A provider can
+/// supply its verified producer specialization without rewriting the graph.
+pub fn closed_packed_replacement(
+    graph: &Graph,
+    session: &MatchSession<'_>,
+    root: &Node,
+    resolve_producer: impl FnOnce(&Node) -> Option<Node>,
+) -> Option<Node> {
+    let (_, replacement) = packed_candidate(graph, session, root, resolve_producer)?.ok()?;
+    Some(replacement)
+}
+
+fn close_candidate(
+    g: &Graph,
+    session: &MatchSession<'_>,
+    root: &Node,
+    mut region: Vec<NodeId>,
+    replacement: Node,
+) -> Candidate {
     if root.has_runtime_artifact()
         || region
             .iter()
             .any(|&node| g.node(node).has_runtime_artifact())
     {
-        return Ok(Err(
-            "runtime-authored nodes cannot be removed by grouped fusion".into(),
-        ));
+        return Err("runtime-authored nodes cannot be removed by grouped fusion".into());
     }
     for v in replacement.inputs().iter().flatten().copied() {
         if g.value(v)
             .producer()
             .is_some_and(|node| region.contains(&node))
         {
-            return Ok(Err(Rejection::ErasedInput(v)));
+            return Err(Rejection::ErasedInput(v));
         }
     }
     // The existing projection output survives in place; every other region
@@ -129,12 +153,12 @@ fn candidate(
     let [Some(output)] = root.outputs() else {
         unreachable!("eligibility checks the exact projection output")
     };
-    region.push(id);
+    region.push(root.id());
     if let Some((value, use_)) = session.first_escaping_use(&region, &[*output]) {
-        return Ok(Err(Rejection::Escapes { value, use_ }));
+        return Err(Rejection::Escapes { value, use_ });
     }
     region.pop();
-    Ok(Ok((region, replacement)))
+    Ok((region, replacement))
 }
 
 /// Explain one projection candidate without mutating the graph or inspecting

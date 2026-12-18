@@ -33,6 +33,12 @@ export ONNX_GENAI_ORT_SESSION_OPTIONS='session.disable_cpu_ep_fallback=1'
 Use `HostPluginPlacement::Exclusive` in `NativePluginSpec::host` for the same strict
 placement policy in Rust.
 
+Drift's whole-graph compiler can fuse a retained, verified dequantization
+call into `GroupedMatMul` when that closed projection is the entire partition,
+its packed bank and routes fit the GPU layout, and the backend supports
+host-visible buffers and thread transfer. A larger source graph does not
+become a whole-graph candidate just because it contains this pair.
+
 ## Verify on Metal
 
 Run the [strict Session integration test](tests/strict_session.rs) with CPU

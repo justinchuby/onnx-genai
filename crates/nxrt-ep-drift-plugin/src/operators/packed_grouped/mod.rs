@@ -215,6 +215,34 @@ pub(crate) fn accepts_graph(node: &Node) -> bool {
     accepts(node)
 }
 
+fn graph_extent(count: usize) -> Result<i32> {
+    i32::try_from(count)
+        .ok()
+        .filter(|&n| n > 0 && n <= i32::MAX - 3)
+        .ok_or_else(|| {
+            invalid(format!(
+                "packed projection extent {count} exceeds Metal indexing limits"
+            ))
+        })
+}
+
+fn graph_bank_shape(bytes: usize) -> Result<[i32; 4]> {
+    if bytes > (i32::MAX - 3) as usize || !bytes.is_multiple_of(4) {
+        return Err(invalid(format!(
+            "packed bank of {bytes} bytes is not word-aligned or exceeds signed byte indexing"
+        )));
+    }
+    Ok([1, 1, 1, graph_extent(bytes / 4)?])
+}
+
+fn graph_route_words(routes: usize) -> Result<i32> {
+    graph_extent(routes.saturating_mul(2))
+}
+
+pub(crate) fn supports_graph_geometry(bank_bytes: usize, routes: usize) -> bool {
+    graph_bank_shape(bank_bytes).is_ok() && graph_route_words(routes).is_ok()
+}
+
 pub(crate) const MIXTURE_SHADER: &str = r#"
 MAIN_FUNCTION($0) {
   int token = ucl::GetGlobalId<0>();
@@ -335,30 +363,13 @@ pub(crate) fn emit_graph(
         DataType::Int64 => 2,
         _ => return Err(invalid("packed routes must be INT32 or INT64")),
     };
-    let extent = |count: usize| {
-        i32::try_from(count)
-            .ok()
-            .filter(|&n| n > 0 && n <= i32::MAX - 3)
-            .ok_or_else(|| {
-                invalid(format!(
-                    "packed projection extent {count} exceeds Metal indexing limits"
-                ))
-            })
-    };
-    let packed_shape = |bytes| {
-        if bytes > (i32::MAX - 3) as usize || bytes % 4 != 0 {
-            return Err(invalid(format!(
-                "packed bank of {bytes} bytes is not word-aligned or exceeds signed byte indexing"
-            )));
-        }
-        Ok([1, 1, 1, extent(bytes / 4)?])
-    };
+    let extent = graph_extent;
     let (up, extra, extra_facts) = match (up, extra, extra_facts) {
         (None, [], []) => (None, &[][..], &[][..]),
         (Some(up), [value, rest @ ..], [facts, rest_facts @ ..]) => {
             up.validate_input(facts.dtype, facts.shape)
                 .map_err(invalid)?;
-            let value = graph.reshape(value, packed_shape(up.packed_bytes())?)?;
+            let value = graph.reshape(value, graph_bank_shape(up.packed_bytes())?)?;
             (Some((up, value)), rest, rest_facts)
         }
         _ => return Err(invalid("packed SwiGLU requires a separate up bank")),
@@ -368,7 +379,7 @@ pub(crate) fn emit_graph(
         (Some(down), [value, rest @ ..], [facts, rest_facts @ ..]) => {
             down.validate_input(facts.dtype, facts.shape)
                 .map_err(invalid)?;
-            let value = graph.reshape(value, packed_shape(down.packed_bytes())?)?;
+            let value = graph.reshape(value, graph_bank_shape(down.packed_bytes())?)?;
             (Some((down, value)), rest, rest_facts)
         }
         _ => return Err(invalid("packed expert MLP requires a separate down bank")),
@@ -407,14 +418,14 @@ pub(crate) fn emit_graph(
             ));
         }
     }
-    let words = extent(layout.routes.saturating_mul(2))?;
+    let words = graph_route_words(layout.routes)?;
     let rows = extent(layout.routes)?;
     let columns = extent(layout.n)?;
     let activation = graph.reshape(
         activation,
         [1, 1, extent(facts[0].shape[0])?, extent(layout.k)?],
     )?;
-    let bank = graph.reshape(bank, packed_shape(metadata.packed_bytes())?)?;
+    let bank = graph.reshape(bank, graph_bank_shape(metadata.packed_bytes())?)?;
     let (mut routes, failed) = if fused_router.is_some() {
         (None, None)
     } else {

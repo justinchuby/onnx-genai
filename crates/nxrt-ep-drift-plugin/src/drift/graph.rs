@@ -16,7 +16,9 @@ use nxrt_optimizer::recognition::{capture_node, capture_value};
 use nxrt_optimizer::{
     ConstantFolding, DeadNodeElimination,
     packed_matmul::PackedMatMulFusion,
-    quantized_grouped::{PackedGroupedSwiGluFusion, QuantizedGroupedFusion},
+    quantized_grouped::{
+        PackedGroupedSwiGluFusion, QuantizedGroupedFusion, closed_packed_replacement,
+    },
 };
 
 use crate::scatter::TensorScatterBounds;
@@ -281,6 +283,7 @@ fn admits_grouped_projection<'g>(
     graph: &'g Graph,
     node: &Node,
     matcher: &OnceCell<Option<MatchSession<'g>>>,
+    supports_whole_graph: &impl Fn() -> bool,
 ) -> bool {
     if !crate::grouped_matmul::matches(node) {
         return false;
@@ -289,7 +292,10 @@ fn admits_grouped_projection<'g>(
     // dense banks belong to Drift's standalone GroupedMatMul kernel.
     let Ok((mut folded, replacement)) = nxrt_ir::quantized_grouped::recognize_packed(graph, node)
     else {
-        return false;
+        // A newly admitted retained pair needs the whole-graph device contract
+        // even when the caller forces whole-partition compilation.
+        return retained_grouped_replacement(graph, node, matcher).is_some()
+            && supports_whole_graph();
     };
     if !crate::packed_grouped::accepts_graph(&replacement)
         || folded
@@ -306,6 +312,56 @@ fn admits_grouped_projection<'g>(
             let outputs: Vec<_> = node.output_values().collect();
             session.first_escaping_use(&folded, &outputs).is_none()
         })
+}
+
+fn retained_grouped_replacement<'g>(
+    graph: &'g Graph,
+    node: &Node,
+    matcher: &OnceCell<Option<MatchSession<'g>>>,
+) -> Option<(NodeId, Node)> {
+    // This proof owns the retained producer and its projection, not any
+    // neighboring kernels. Mixed partitions use ordinary plugin dispatch.
+    let [output] = graph.outputs() else {
+        return None;
+    };
+    if graph.num_nodes() != 2 || node.outputs() != [Some(*output)] {
+        return None;
+    }
+    let [_, Some(decoded), _] = node.inputs() else {
+        return None;
+    };
+    let producer = graph.value(*decoded).producer()?;
+    let specialized = nxrt_ep_ops::gguf::specialize_packed_dequantize(graph.node(producer))?;
+    let session = matcher
+        .get_or_init(|| MatchSession::new(graph).ok())
+        .as_ref()?;
+    let replacement = closed_packed_replacement(graph, session, node, |_| Some(specialized))?;
+    if !crate::packed_grouped::accepts_graph(&replacement) {
+        return None;
+    }
+    let [Some(activation), Some(bank), Some(routes)] = replacement.inputs() else {
+        return None;
+    };
+    if graph.value(*routes).dtype() != DataType::Int64
+        || graph
+            .inputs()
+            .iter()
+            .any(|id| !replacement.inputs().contains(&Some(*id)))
+        || [activation, bank, routes].into_iter().any(|id| {
+            !graph.inputs().contains(id)
+                && !(graph.is_constant_initializer(*id)
+                    && matches!(graph.initializer(*id), Some(WeightRef::Inline(_))))
+        })
+    {
+        return None;
+    }
+    for &id in [activation, bank, routes, output] {
+        tensor(graph, id).ok()?;
+    }
+    let bank_bytes = graph.value(*bank).shape()[0].as_static()?;
+    let [rows, selections]: [usize; 2] = logical_shape(graph, *routes).ok()?.try_into().ok()?;
+    crate::packed_grouped::supports_graph_geometry(bank_bytes, rows.checked_mul(selections)?)
+        .then_some((producer, replacement))
 }
 
 fn admits_source_port(graph: &Graph, id: ValueId) -> bool {
@@ -462,6 +518,7 @@ fn admits_source_node<'g>(
     graph: &'g Graph,
     node: &Node,
     grouped_matcher: &OnceCell<Option<MatchSession<'g>>>,
+    supports_whole_graph: &impl Fn() -> bool,
 ) -> bool {
     let specialized = specialize_gguf_for_graph(node);
     let effective = specialized.as_ref().unwrap_or(node);
@@ -500,7 +557,7 @@ fn admits_source_node<'g>(
     if effective.op_type == "RMSNormalization" {
         return crate::layer_normalization::admits_graph_rms_fp32(effective, graph, version);
     }
-    admits_grouped_projection(graph, effective, grouped_matcher)
+    admits_grouped_projection(graph, effective, grouped_matcher, supports_whole_graph)
         || is_static_view(effective)
         || graph_reduction(graph, effective).is_some()
         || crate::cast::cast_target(effective, version).is_some()
@@ -586,7 +643,7 @@ pub(crate) fn diagnose_source_rejection(graph: &Graph) -> String {
     }
     let grouped_matcher = OnceCell::new();
     for node in graph.nodes().values() {
-        if !admits_source_node(graph, node, &grouped_matcher) {
+        if !admits_source_node(graph, node, &grouped_matcher, &|| true) {
             bad.push(format!(
                 "node({}::{} v{} name={})",
                 node.domain(),
@@ -653,15 +710,27 @@ pub(crate) fn has_gpu_compute(graph: &Graph) -> bool {
     })
 }
 
-pub(crate) fn backend_supports_whole_graph(api: &Api) -> bool {
+pub(super) fn whole_graph_capable(capabilities: u64) -> bool {
     let required =
         u64::from(ffi::NXRT_DRIFT_FFI_THREAD_TRANSFER | ffi::NXRT_DRIFT_FFI_HOST_VISIBLE);
-    Device::open_device(api.clone(), 0)
-        .and_then(|device| device.info())
-        .is_ok_and(|info| info.capabilities & required == required)
+    capabilities & required == required
 }
 
+pub(crate) fn backend_supports_whole_graph(api: &Api) -> bool {
+    Device::open_device(api.clone(), 0)
+        .and_then(|device| device.info())
+        .is_ok_and(|info| whole_graph_capable(info.capabilities))
+}
+
+#[cfg(test)]
 pub(crate) fn admits_source(graph: &Graph) -> bool {
+    admits_source_on_backend(graph, || true)
+}
+
+pub(crate) fn admits_source_on_backend(
+    graph: &Graph,
+    supports_whole_graph: impl Fn() -> bool,
+) -> bool {
     let grouped_matcher = OnceCell::new();
     graph.validate().is_ok()
         && !all_outputs_statically_empty(graph)
@@ -674,7 +743,7 @@ pub(crate) fn admits_source(graph: &Graph) -> bool {
         && graph
             .nodes()
             .values()
-            .all(|node| admits_source_node(graph, node, &grouped_matcher))
+            .all(|node| admits_source_node(graph, node, &grouped_matcher, &supports_whole_graph))
 }
 
 fn graph_timer() -> Option<std::time::Instant> {
@@ -2343,9 +2412,19 @@ fn compile_graph(
         .nodes()
         .values()
         .any(|node| node.is_default_domain() && node.op_type == "CastLike");
+    let retained_projection = graph
+        .outputs()
+        .first()
+        .and_then(|&id| graph.value(id).producer())
+        .and_then(|id| retained_grouped_replacement(graph, graph.node(id), &OnceCell::new()));
     let gguf_rewrites: Vec<(NodeId, Node)> = graph
         .nodes()
         .iter()
+        .filter(|(id, _)| {
+            retained_projection
+                .as_ref()
+                .is_none_or(|(producer, _)| id != producer)
+        })
         .filter_map(|(node_id, node)| specialize_gguf_for_graph(node).map(|n| (node_id, n)))
         .collect();
     let fuse_packed = graph.nodes().values().any(|node| {
@@ -2368,6 +2447,7 @@ fn compile_graph(
     let rewritten;
     let graph = if fold_shapes
         || normalize_cast_like
+        || retained_projection.is_some()
         || !gguf_rewrites.is_empty()
         || fuse_packed
         || fuse_writeback
@@ -2376,6 +2456,11 @@ fn compile_graph(
     {
         let mut candidate = graph.clone();
         let context = PassContext::new();
+        if let Some((producer, replacement)) = retained_projection {
+            candidate.replace_node(replacement.id(), replacement);
+            candidate.remove_nodes(&[producer]);
+            candidate.ensure_opset_import(nxrt_ir::RUNTIME_DOMAIN, 1);
+        }
         for (node_id, specialized) in gguf_rewrites {
             candidate.replace_node(node_id, specialized);
         }
@@ -12898,9 +12983,8 @@ fn prepare_graph_kernel(
     aliased_outputs: &[bool],
     row_compiler: Option<&RowIndexCompiler>,
 ) -> Result<GraphKernel> {
-    let required = ffi::NXRT_DRIFT_FFI_THREAD_TRANSFER | ffi::NXRT_DRIFT_FFI_HOST_VISIBLE;
     let capabilities = device.info()?.capabilities;
-    if capabilities & u64::from(required) != u64::from(required) {
+    if !whole_graph_capable(capabilities) {
         return Err(invalid(
             "whole graph needs a transferable device with host-visible boundary buffers",
         ));
