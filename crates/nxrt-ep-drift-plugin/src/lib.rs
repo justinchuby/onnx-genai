@@ -2950,11 +2950,7 @@ impl ExecutionProvider for DriftProvider {
             // A small integer vector (such as Shape output) already lives in
             // host memory. Copying at most 64 words there avoids a synchronous
             // device round trip for a metadata-sized operation.
-            let host_lookup = if matches!(shapes[0].as_slice(), [0..=64]) && shape.indices <= 64 {
-                Some(self.host.get_kernel(node, shapes, opset)?)
-            } else {
-                None
-            };
+            let host_lookup = matches!(shapes[0].as_slice(), [0..=64]) && shape.indices <= 64;
             return Ok(Box::new(GatherKernel {
                 backend: Arc::clone(&self.backend),
                 compiled: Mutex::new(None),
@@ -2977,7 +2973,7 @@ impl ExecutionProvider for DriftProvider {
                     shape,
                     input_shapes: shapes.to_vec(),
                     immutable_table: false,
-                    host_lookup: None,
+                    host_lookup: false,
                 }))
             }));
         }

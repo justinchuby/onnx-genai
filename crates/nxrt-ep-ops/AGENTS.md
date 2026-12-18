@@ -4,6 +4,7 @@ Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separatio
 
 ## Owns
 - Shared private `pkg.nxrt._private` operator registrations and portable contracts for private and standard ONNX operators such as `Unique`, `Resize`/`Upsample`, and descriptor-only `Shape`/`Size`.
+- Checked `Gather` indexing and host lookups of rank-one integer metadata tables.
 - Portable host implementations used by multiple EPs, including exact integer `Range` sequence generation, and the block-float codecs and planar bank validation for their private operators.
 
 ## Does not own

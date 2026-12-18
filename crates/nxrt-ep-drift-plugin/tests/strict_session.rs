@@ -18433,6 +18433,12 @@ fn check_pow(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> anyho
     Ok(())
 }
 
+#[test]
+#[ignore = "requires built Drift plugin and native backend libraries"]
+fn strict_gather() -> anyhow::Result<()> {
+    check_gather(strict_test_builder()?)
+}
+
 fn check_gather(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> anyhow::Result<()> {
     let mut metadata = Graph::new();
     metadata.set_opset_import(String::new(), 13);
