@@ -205,7 +205,16 @@ mod pipeline;
 #[path = "native_checkpoint_probe/serving.rs"]
 mod serving;
 
-fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<std::process::ExitCode> {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--serve-plan-worker")) {
+        return serving::run_worker();
+    }
+    run_probe()?;
+    Ok(std::process::ExitCode::SUCCESS)
+}
+
+fn run_probe() -> anyhow::Result<()> {
     let mut args = std::env::args().skip(1).collect::<Vec<_>>();
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     if args.first().map(String::as_str) == Some("--pipeline-plan") {

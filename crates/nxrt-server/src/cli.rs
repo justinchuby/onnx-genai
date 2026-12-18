@@ -646,6 +646,19 @@ pub async fn run_serve(invocation: ServeInvocation) -> anyhow::Result<()> {
     serve(addr, state).await
 }
 
+#[cfg(all(feature = "ane", target_os = "macos", target_arch = "aarch64"))]
+fn resolve_apple_cores(
+    explicit: Option<std::num::NonZeroUsize>,
+    calibrated: Option<std::num::NonZeroUsize>,
+) -> Option<std::num::NonZeroUsize> {
+    if let (Some(requested), Some(planned)) = (explicit, calibrated)
+        && requested != planned
+    {
+        tracing::warn!(%requested,%planned,"CPU budget overrides Apple placement calibration. Recheck latency limits under this budget");
+    }
+    explicit.or(calibrated)
+}
+
 pub(crate) async fn prepare_serve(
     invocation: ServeInvocation,
 ) -> anyhow::Result<(SocketAddr, AppState)> {
@@ -657,8 +670,12 @@ pub(crate) async fn prepare_serve(
             || args.source.model_cache_dir.is_some(),
         "--hf-file requires --hf-repo, --models-preset or a managed --model-cache-dir router source; select a repository-backed source instead of applying it to a local path"
     );
-    args.cpu.apply().map_err(anyhow::Error::msg)?;
     let server_config = server_config_from_args(&args)?;
+    #[cfg(all(feature = "ane", target_os = "macos", target_arch = "aarch64"))]
+    if let Some(plan) = &server_config.apple_plan {
+        args.cpu.cpu_cores = resolve_apple_cores(args.cpu.cpu_cores, plan.cpu_cores);
+    }
+    args.cpu.apply().map_err(anyhow::Error::msg)?;
     let output_mode = startup_output_mode(&args);
     let model_path = args.source.model.take();
     let alias = args.model_id.clone();
@@ -761,7 +778,14 @@ mod tests {
             }))?,
         )?;
         let config = server_config_from_args(&cli.serve)?;
-        assert_eq!(config.apple_plan.unwrap().models[0].id, "test");
+        let plan = config.apple_plan.unwrap();
+        assert_eq!(plan.models[0].id, "test");
+        assert_eq!(resolve_apple_cores(None, plan.cpu_cores), None);
+        let one = std::num::NonZeroUsize::new(1);
+        let two = std::num::NonZeroUsize::new(2);
+        assert_eq!(resolve_apple_cores(None, two), two);
+        assert_eq!(resolve_apple_cores(one, two), one);
+        assert_eq!(resolve_apple_cores(one, None), one);
         Ok(())
     }
 

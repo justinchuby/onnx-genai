@@ -669,6 +669,62 @@ server recorded 3360 ANE calls. Its first-text time exceeded the probe's
 actual HTTP worker configuration. These observations apply to this load
 and do not imply the mixed route wins on symmetric prompts.
 
+### Calibrating the CPU budget for a deployment
+
+The native CPU budget affects prefill too. Setting only `RAYON_NUM_THREADS`
+leaves other native worker pools at their own defaults. To match a server
+running with `--cpu-cores 8`, set the top-level `cpu_cores` to 8 in the
+probe input. To search for a budget, use `cpu_core_candidates` instead.
+For example, apply these changes to the long-prompt experiment above.
+
+```python
+plan["runs"] = 3
+plan["cpu_core_candidates"] = [8, 16, 20, 24]
+small["max_first_token_ms"] = 205
+large["max_decode_gap_ms"] = 10
+```
+
+Supply strictly increasing positive worker counts within host parallelism.
+Each budget starts a fresh process to initialize both pools before opening
+sessions. At each width the probe ranks placements by the same latency
+and setup costs as a fixed-width run. It stops at the first budget whose
+winner validates. If the winner fails latency validation the probe moves
+to the next width without reopening runners-up. Model load or execution
+errors stop the search. An exhausted search returns an error and emits
+no deployable plan. Only save the last JSON line on successful exit.
+
+The exported `cpu_cores` applies process-wide on `nxrt serve --apple-plan`.
+Omit `--cpu-cores` from the earlier server command to use it. An explicit
+flag or `ONNX_GENAI_CPU_CORES` takes precedence. A different value logs a warning. Omitting
+both budget fields in the probe retains the existing pool defaults.
+Worker counts do not pin threads to physical cores.
+
+On the same M5 Ultra the mixed route took 324.14 and 224.62 ms to
+produce the small model's first prediction at 8 and 16 workers. Whole
+Drift exceeded the large model's gap limit at both widths. The probe
+stopped at 20 workers, validating at 186.47 ms for the small model and
+7.13 ms for the large model's worst gap. It placed all 24 small FFNs
+on ANE, with CPU for the remaining work and whole Drift for 1.5B.
+
+Repeat the SSE experiment above with the exported plan, an explicit
+8-worker override, and a whole Drift control using 20 workers.
+
+| Arrival | Small model | Workers | Pair ms | Small first text ms | Large worst text gap ms | Small / large decode tokens/s |
+|---|---|---:|---:|---:|---:|---:|
+| During decode | ANE and CPU | 8 | 563.87 | 328.75 | 6.35 | 64.35 / 188.04 |
+| During decode | ANE and CPU | 20 | 569.61 | 191.65 | 6.45 | 73.35 / 185.04 |
+| During decode | Drift | 20 | 591.50 | 69.80 | 16.01 | 235.02 / 175.72 |
+| Simultaneous | ANE and CPU | 8 | 566.40 | 331.31 | 6.69 | 63.72 / 187.02 |
+| Simultaneous | ANE and CPU | 20 | 566.41 | 192.38 | 6.15 | 74.34 / 186.44 |
+| Simultaneous | Drift | 20 | 611.03 | 111.22 | 11.03 | 202.49 / 185.80 |
+
+All 80 mixed responses matched the corresponding control texts. Each
+mixed deployment recorded 3360 ANE executions and 1,317,765,120 bytes
+of activation staging across 20 small requests. Shared IOSurfaces still
+require copying to and from ordinary CPU tensors. The higher budget
+improved first text while pair times were similar. These warm medians
+exclude startup and do not bound individual requests.
+
 ### Accounting for first use and weight encoding
 
 For a deployment with a known request horizon, update the search JSON

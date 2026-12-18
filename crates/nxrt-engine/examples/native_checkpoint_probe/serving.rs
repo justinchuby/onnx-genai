@@ -14,9 +14,12 @@ use std::{
     time::Instant,
 };
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 struct Config {
+    cpu_cores: Option<NonZeroUsize>,
+    #[serde(default)]
+    cpu_core_candidates: Vec<NonZeroUsize>,
     ane_weight_bytes: u64,
     setup_us_per_region: u64,
     runs: NonZeroUsize,
@@ -26,7 +29,7 @@ struct Config {
 
 /// Enumerate all subsets up to the operator's whole-graph session limit.
 /// Reject an oversized search before loading a single checkpoint.
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 struct DriftSearch {
     library: PathBuf,
@@ -81,6 +84,25 @@ impl Placement {
 }
 
 impl Config {
+    fn validate_cores(&self, available: NonZeroUsize) -> anyhow::Result<()> {
+        ensure!(
+            self.cpu_core_candidates.is_empty() || self.cpu_cores.is_none(),
+            "specify cpu_cores or cpu_core_candidates, not both"
+        );
+        ensure!(
+            self.cpu_core_candidates.windows(2).all(|w| w[0] < w[1]),
+            "cpu_core_candidates must increase strictly so the first feasible budget is the smallest"
+        );
+        ensure!(
+            self.cpu_cores
+                .iter()
+                .chain(&self.cpu_core_candidates)
+                .all(|&n| n <= available),
+            "requested more than the available {available} CPU workers. Reduce cpu_cores or cpu_core_candidates"
+        );
+        Ok(())
+    }
+
     fn schedules(&self) -> Vec<Schedule> {
         if let Some(i) = self
             .drift_search
@@ -208,7 +230,7 @@ impl Config {
     }
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 struct Model {
     #[cfg(feature = "ane")]
@@ -768,7 +790,7 @@ fn validate_latency(
     }
     ensure!(
         meets_limits(config, &mut samples, schedule, "validation"),
-        "reopened placement exceeded model latency limits. Inspect latency_check and recalibrate under representative load"
+        NoPlacement("reopened placement exceeded model latency limits")
     );
     Ok(())
 }
@@ -793,8 +815,79 @@ fn verify(config: &Config, ready: &[Ready], drift: &Placement) -> anyhow::Result
     Ok(())
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "{0}. Review latency_check and candidate rejections, then adjust the budgets or eligible placements"
+)]
+struct NoPlacement(&'static str);
+
+const INFEASIBLE: u8 = 3;
+
+// Pools keep the width used at first initialization. Run each candidate
+// in a fresh process, forwarding only a snapshot of the search inputs.
+// All progress and the final validated plan stream directly to the caller.
 pub fn run(path: &Path) -> anyhow::Result<()> {
-    let config: Config = serde_json::from_reader(std::fs::File::open(path)?)?;
+    use std::process::{Command, Stdio};
+    let mut config: Config = serde_json::from_reader(
+        std::fs::File::open(path)
+            .with_context(|| format!("open serving plan {}", path.display()))?,
+    )
+    .with_context(|| format!("parse serving plan {}", path.display()))?;
+    config.validate_cores(std::thread::available_parallelism()?)?;
+    if config.cpu_core_candidates.is_empty() {
+        return run_budget(config);
+    }
+    let exe = std::env::current_exe()?;
+    for cores in std::mem::take(&mut config.cpu_core_candidates) {
+        config.cpu_cores = Some(cores);
+        let mut child = Command::new(&exe)
+            .arg("--serve-plan-worker")
+            .stdin(Stdio::piped())
+            .spawn()
+            .with_context(|| format!("start calibration for {cores} CPU cores"))?;
+        let input = child
+            .stdin
+            .take()
+            .context("missing CPU calibration input pipe")?;
+        let write = serde_json::to_writer(input, &config);
+        let status = child.wait()?;
+        write.context("send serving inputs to CPU calibration worker")?;
+        if status.success() {
+            return Ok(());
+        }
+        ensure!(
+            status.code() == Some(i32::from(INFEASIBLE)),
+            "CPU calibration worker for {cores} cores failed ({status}). Inspect its execution error before retrying"
+        );
+    }
+    Err(NoPlacement("no CPU budget satisfied the serving limits").into())
+}
+
+pub fn run_worker() -> anyhow::Result<std::process::ExitCode> {
+    let config: Config = serde_json::from_reader(std::io::stdin().lock())?;
+    config.validate_cores(std::thread::available_parallelism()?)?;
+    let cores = config
+        .cpu_cores
+        .context("use --serve-plan CONFIG.json to request CPU calibration")?;
+    match run_budget(config) {
+        Ok(()) => Ok(std::process::ExitCode::SUCCESS),
+        Err(e) if e.is::<NoPlacement>() => {
+            println!(
+                "{}",
+                json!({"cpu_cores":cores,"rejected_budget":e.to_string()})
+            );
+            Ok(std::process::ExitCode::from(INFEASIBLE))
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn run_budget(config: Config) -> anyhow::Result<()> {
+    if let Some(cores) = config.cpu_cores {
+        nxrt_engine::interop::set_cpu_decode_thread_budget(Some(cores.get()))
+            .map_err(anyhow::Error::msg)?;
+        println!("{}", json!({"calibrating_cpu_cores":cores}));
+    }
     ensure!(
         !config.models.is_empty(),
         "--serve-plan requires at least one model"
@@ -822,9 +915,8 @@ pub fn run(path: &Path) -> anyhow::Result<()> {
             |workers, assigned, _| {
                 let score = measure(&config, workers, assigned, &mut reference)?;
                 if config.drift_search.is_none() {
-                    let (schedule, _, _) = score.context(
-                        "no schedule met the model latency limits. Review latency_check and adjust limits or add drift_search"
-                    )?;
+                    let (schedule, _, _) =
+                        score.ok_or(NoPlacement("no schedule met the model latency limits"))?;
                     validate_latency(&config, workers, schedule, &mut reference)?;
                 }
                 Ok(score)
@@ -864,7 +956,9 @@ pub fn run(path: &Path) -> anyhow::Result<()> {
         let (drift, schedule, ms, setup_ms) = scores
             .into_iter()
             .min_by(|a, b| (a.2 + a.3).total_cmp(&(b.2 + b.3)))
-            .context("no measured placement passed prediction and latency checks. Review candidate rejections and adjust limits or placement settings")?;
+            .ok_or(NoPlacement(
+                "no measured placement passed prediction and latency checks",
+            ))?;
         println!(
             "{}",
             json!({"selected_drift":drift,"selected_schedule":schedule,"median_ms":ms,"amortized_setup_ms":setup_ms,"score_ms":ms+setup_ms})
@@ -1017,6 +1111,7 @@ fn with_workers<T>(
                 });
             }
             let plan = FleetPlan {
+                cpu_cores: config.cpu_cores,
                 load: Default::default(),
                 ane_weight_bytes: config.ane_weight_bytes,
                 models,
@@ -1070,6 +1165,8 @@ mod tests {
     #[test]
     fn fleet_export_compares_only_independently_released_requests() {
         let mut config = Config {
+            cpu_cores: None,
+            cpu_core_candidates: vec![],
             ane_weight_bytes: 100,
             setup_us_per_region: 0,
             runs: NonZeroUsize::MIN,
@@ -1084,8 +1181,40 @@ mod tests {
     }
 
     #[test]
+    fn cpu_search_is_bounded_and_preserves_model_limits_across_processes() -> anyhow::Result<()> {
+        let cores = |n| NonZeroUsize::new(n).unwrap();
+        let mut config = Config {
+            cpu_cores: None,
+            cpu_core_candidates: vec![cores(2), cores(4)],
+            ane_weight_bytes: 100,
+            setup_us_per_region: 10,
+            runs: cores(1),
+            models: vec![model(2)],
+            drift_search: None,
+        };
+        config.models[0].max_first_token_ms = NonZeroU64::new(100);
+        config.validate_cores(cores(4))?;
+        assert!(config.validate_cores(cores(3)).is_err());
+        config.cpu_core_candidates.reverse();
+        assert!(config.validate_cores(cores(4)).is_err());
+        config.cpu_core_candidates[0] = cores(2);
+        assert!(config.validate_cores(cores(4)).is_err());
+        config.cpu_core_candidates.pop();
+        config.cpu_cores = Some(cores(2));
+        assert!(config.validate_cores(cores(4)).is_err());
+        config.cpu_core_candidates.clear();
+        let worker: Config = serde_json::from_slice(&serde_json::to_vec(&config)?)?;
+        worker.validate_cores(cores(4))?;
+        assert_eq!(worker.cpu_cores, Some(cores(2)));
+        assert_eq!(worker.models[0].max_first_token_ms, NonZeroU64::new(100));
+        Ok(())
+    }
+
+    #[test]
     fn setup_charge_uses_funded_slots_and_excludes_queue_time() {
         let mut config = Config {
+            cpu_cores: None,
+            cpu_core_candidates: vec![],
             ane_weight_bytes: 100,
             setup_us_per_region: 20_000,
             runs: NonZeroUsize::MIN,
@@ -1123,6 +1252,8 @@ mod tests {
     #[test]
     fn shared_budget_is_committed_per_model_after_setup_and_traffic() {
         let config = Config {
+            cpu_cores: None,
+            cpu_core_candidates: vec![],
             ane_weight_bytes: 100,
             setup_us_per_region: 10,
             runs: NonZeroUsize::MIN,
@@ -1147,6 +1278,8 @@ mod tests {
     #[test]
     fn search_enumerates_eligible_subsets_and_enforces_both_limits() {
         let mut config = Config {
+            cpu_cores: None,
+            cpu_core_candidates: vec![],
             ane_weight_bytes: 100,
             setup_us_per_region: 0,
             runs: NonZeroUsize::MIN,

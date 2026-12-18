@@ -15,6 +15,9 @@ use std::{
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct FleetPlan {
+    /// Process-wide native CPU budget used for calibration, when explicit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_cores: Option<NonZeroUsize>,
     pub ane_weight_bytes: u64,
     pub models: Vec<Assignment>,
     /// Fresh counters shared only by owners of this loaded plan.
@@ -73,6 +76,14 @@ impl FleetPlan {
             !self.models.is_empty(),
             "empty Apple plan. Supply at least one validated assignment"
         );
+        if let Some(cores) = self.cpu_cores {
+            let available = std::thread::available_parallelism()
+                .context("query host parallelism for Apple plan")?;
+            ensure!(
+                cores <= available,
+                "Apple plan requests {cores} CPU workers but this host offers {available}. Recalibrate on the serving host"
+            );
+        }
         let mut remaining = self.ane_weight_bytes;
         let mut ids = HashSet::new();
         for m in &self.models {
@@ -237,6 +248,7 @@ mod tests {
     #[test]
     fn fleet_budget_is_global_and_node_identity_is_local() {
         let mut plan = FleetPlan {
+            cpu_cores: None,
             load: Default::default(),
             ane_weight_bytes: 19,
             models: vec![assignment("a"), assignment("b")],
@@ -287,6 +299,7 @@ mod tests {
     #[test]
     fn fleet_matches_id_path_context_and_route() -> Result<()> {
         let mut plan = FleetPlan {
+            cpu_cores: None,
             load: Default::default(),
             ane_weight_bytes: 10,
             models: vec![assignment("local")],
