@@ -28,6 +28,13 @@ fancy-regex = { package = "nxrt-fancy-regex", path = "../nxrt-fancy-regex", vers
 aho-corasick = "1"
 ahash = "0.8"
 bitcannon = "0.1"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+] }
+
 [dev-dependencies]
 nxrt-memory-api = { workspace = true }
 prost = { workspace = true }

@@ -1,7 +1,7 @@
 //! Safe directory-durability boundary for model-cache transactions.
 //!
-//! The server forbids unsafe code; the single Windows handle query is isolated
-//! here, behind an owned `File` and bounded output buffer.
+//! The Windows handle query is isolated behind an owned `File` and bounded
+//! output buffer. This module does not publish or mutate cache entries.
 use anyhow::Context;
 #[cfg(any(windows, test))]
 use anyhow::ensure;
@@ -77,9 +77,10 @@ fn validate_windows_directory_sync(path: &Path, directory: &std::fs::File) -> an
 
 /// Open a directory whose metadata flush is supported on this platform.
 ///
-/// Windows requires an NTFS volume and a writable directory handle. Callers
-/// retain transaction ordering and must still call `File::sync_all` at commit.
-pub(super) fn open_directory_for_durability(path: &Path) -> anyhow::Result<std::fs::File> {
+/// Windows requires an NTFS volume and a writable directory handle. The
+/// caller authorizes the path and orders the transaction, including calling
+/// [`std::fs::File::sync_all`] at commit.
+pub fn open_directory_for_durability(path: &Path) -> anyhow::Result<std::fs::File> {
     let directory = open_directory_for_sync(path).with_context(|| {
         format!(
             "open cache directory '{}' for transaction durability; ensure the cache directory permits metadata updates",
@@ -97,10 +98,11 @@ mod tests {
     #[test]
     fn directory_sync_opens_and_flushes_a_cache_directory() {
         let root = tempfile::tempdir().unwrap();
-        open_directory_for_sync(root.path())
-            .unwrap()
-            .sync_all()
-            .unwrap();
+        #[cfg(not(windows))]
+        let directory = open_directory_for_durability(root.path()).unwrap();
+        #[cfg(windows)]
+        let directory = open_directory_for_sync(root.path()).unwrap();
+        directory.sync_all().unwrap();
     }
 
     #[test]

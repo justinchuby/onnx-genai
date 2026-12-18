@@ -25,8 +25,9 @@ refactors tracked in [#3684](https://github.com/justinchuby/nxrt/issues/3684).
   cached files. Model I/O selects GGUF roles and complete shard groups from
   an admitted catalog, verifies headers when the cache opens its files, and
   validates changes to complete companion roles. The cache owns immutable
-  source identity, file hashes, and durable publication. Model I/O verifies
-  the file inventory and lengths through the cache's directory capability.
+  source identity, file hashes, and publication ordering. Model I/O verifies
+  the inventory and lengths through the cache's directory capability and
+  supplies the platform-specific primitive for durable directory flushes.
   Serving owns eviction and uses a coarse Model I/O byte estimate of the
   selected primary source, not a resident-memory measurement.
 - EP contracts describe inputs, supported graph regions, resource ownership and
@@ -94,7 +95,6 @@ refactors tracked in [#3684](https://github.com/justinchuby/nxrt/issues/3684).
 | ComfyUI importer | Offline conversion of external workflows to canonical native metadata. |
 | Engine, Server, CLI, Router, Rust facade | Execution orchestration and deployment interfaces. Do not split Engine/Server by line count or route directory alone. Router is a standalone service. |
 | C/Python bindings and DLPack | Foreign ownership, ABI and packaging boundaries. |
-| `cache-fs` | Small deliberate platform/unsafe durability boundary used by a server that forbids unsafe code. |
 | Runtime configuration and CUDA version guard | Shared cold runtime policy and build-time feature diagnostics. Manual benchmark configuration belongs to its harness instead. |
 | Tracer, Hostmon, Protocol trace, Bench, xtask | Runtime observability, contention diagnosis, independent protocol replay, measurements and repository automation. |
 | Test plugins, ORT testkit, Einsum and PagedAttention conformance | Independent oracles and real dynamic-library boundaries; do not fold their oracle code into the implementation under test. |
