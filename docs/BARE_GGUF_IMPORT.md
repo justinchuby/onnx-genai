@@ -19,6 +19,11 @@ the prepared capability retains that placement for loading and worker reuse.
 A resolved/explicit accelerator remains outside the current direct-import CPU integration and refuses
 before source admission, without silently selecting CPU.
 
+For legacy GGUF companions declaring `clip.has_llava_projector`, the
+`clip.vision.projection_dim` field describes CLIP's own head. The separate
+media projector gets its output width from its tensors; that width must match
+the decoder's input embedding width.
+
 ## Resources
 
 ```sh
