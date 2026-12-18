@@ -154,8 +154,17 @@ impl Int64Binary {
 
         let left_steps = broadcast_effective_strides(left.shape, &shape)?;
         let right_steps = broadcast_effective_strides(right.shape, &shape)?;
-        let left = to_dense_i64(left)?;
-        let right = to_dense_i64(right)?;
+        let read = |operand, view: &TensorView<'_>| {
+            to_dense_i64(view).map_err(|source| EpError::Backend {
+                operation: op,
+                source: Box::new(EpError::Backend {
+                    operation: operand,
+                    source: Box::new(source),
+                }),
+            })
+        };
+        let left = read("read INT64 left operand", left)?;
+        let right = read("read INT64 right operand", right)?;
         let mut result = Vec::new();
         result.try_reserve_exact(bytes).map_err(|error| {
             EpError::KernelFailed(format!(
@@ -246,13 +255,27 @@ mod tests {
         assert!(error.to_string().contains("output shape [3]"));
         assert_eq!(storage, [-99; 7]);
 
-        let mut out = TensorMut::new(
-            DevicePtrMut(storage.as_mut_ptr().cast()),
-            DataType::Int64,
-            &[3],
-            &[2],
-            DeviceId::cpu(),
-        );
+        let output = |ptr: *mut i64| {
+            TensorMut::new(
+                DevicePtrMut(ptr.cast()),
+                DataType::Int64,
+                &[3],
+                &[2],
+                DeviceId::cpu(),
+            )
+        };
+        let mut device_right = right;
+        device_right.device = DeviceId::cuda(0);
+        let error = Int64Binary::Add
+            .execute_host(&left, &device_right, &mut output(storage.as_mut_ptr()))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("operation Add"), "{error}");
+        assert!(error.contains("read INT64 right operand"), "{error}");
+        assert!(error.contains("Host-accessible"), "{error}");
+        assert_eq!(storage, [-99; 7]);
+
+        let mut out = output(storage.as_mut_ptr());
         Int64Binary::Add
             .execute_host(&left, &right, &mut out)
             .unwrap();
