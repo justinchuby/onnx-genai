@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     CUDA_DOMAIN,
-    optimizer::{CudaRewriteTarget, StandaloneCudaRewrite},
+    optimizer::{CudaRewriteTarget, StandaloneCudaRewrite, set_cuda_packed_projection},
 };
 
 fn specialized_opset(node: &Node) -> u64 {
@@ -19,23 +19,13 @@ fn specialize_cuda_gguf_op(
         && crate::kernels::block_quantized_matmul::packed_matmul_layout(cfg.format.name()).is_some()
     {
         let mut lowered = op.clone();
-        lowered.overload.clear();
-        lowered.set_domain(nxrt_ir::RUNTIME_DOMAIN);
-        lowered.op_type = "BlockQuantizedMatMul".into();
-        lowered.version = Some(1);
-        lowered.attributes.insert(
-            "format".into(),
-            nxrt_ir::Attribute::String(cfg.format.name().into()),
+        set_cuda_packed_projection(
+            &mut lowered,
+            cfg.format.name(),
+            cfg.width,
+            cfg.depth,
+            packed_arithmetic,
         );
-        lowered
-            .attributes
-            .insert("N".into(), nxrt_ir::Attribute::Int(cfg.width));
-        lowered
-            .attributes
-            .insert("K".into(), nxrt_ir::Attribute::Int(cfg.depth));
-        if let Some(policy) = packed_arithmetic {
-            policy.stamp_attributes(&mut lowered.attributes, cfg.format.name());
-        }
         return lowered;
     }
     let mut lowered = nxrt_ep_ops::gguf::specialize_op(op, spec);

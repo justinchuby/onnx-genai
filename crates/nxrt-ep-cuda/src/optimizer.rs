@@ -1,8 +1,10 @@
 use nxrt_ir::pattern::{MatchBudgetScope, MatchOptions, MatchSession, Pattern};
 use nxrt_ir::{
-    Attribute, DataType, Dim, Graph, Node, NodeId, TensorData, ValueId, WeightRef, static_shape,
+    Attribute, DataType, Dim, Graph, ModelFunctionKey, Node, NodeId, TensorData, ValueId,
+    WeightRef, static_shape,
 };
 use nxrt_optimizer::RecognitionRule;
+use nxrt_optimizer::quantized_matmul::PackedArithmeticPolicy;
 use nxrt_optimizer::recognition::{
     MATMUL_NBITS_BIAS, SILU_DECOMPOSITION, capture_node, capture_value,
 };
@@ -23,6 +25,119 @@ static CAST: LazyLock<Pattern> = LazyLock::new(|| {
     Pattern::parse_ort("(x) => { out = Cast(x); return out }")
         .expect("built-in Cast pattern must compile; fix its textual definition")
 });
+
+static PACKED_PROJECTION_BIAS: LazyLock<RecognitionRule> = LazyLock::new(|| {
+    RecognitionRule::parse(
+        "Packed projection bias",
+        "(x, w, bias) => {
+            projection = pkg.gguf::MulMat(x, w)
+            out = Add(projection, bias) | Add(bias, projection)
+            return out
+        }",
+        "out",
+    )
+    .expect("built-in packed projection bias pattern must compile")
+});
+
+pub(crate) fn set_cuda_packed_projection(
+    node: &mut Node,
+    format: &str,
+    n: i64,
+    k: i64,
+    arithmetic: Option<&PackedArithmeticPolicy>,
+) {
+    node.overload.clear();
+    node.set_domain(nxrt_ir::RUNTIME_DOMAIN);
+    node.op_type = "BlockQuantizedMatMul".into();
+    node.version = Some(1);
+    node.attributes.extend([
+        ("format".into(), Attribute::String(format.into())),
+        ("N".into(), Attribute::Int(n)),
+        ("K".into(), Attribute::Int(k)),
+    ]);
+    if let Some(policy) = arithmetic {
+        policy.stamp_attributes(&mut node.attributes, format);
+    }
+}
+
+struct CudaPackedProjectionBiasFusion {
+    arithmetic: Option<PackedArithmeticPolicy>,
+}
+
+impl OptimizationPass for CudaPackedProjectionBiasFusion {
+    fn name(&self) -> &str {
+        "CudaPackedProjectionBiasFusion"
+    }
+
+    fn run(&self, graph: &mut Graph, ctx: &PassContext) -> OptimizerResult<()> {
+        if ctx.requires_serializable_graph() {
+            return Ok(());
+        }
+        let changed = PACKED_PROJECTION_BIAS.rewrite(
+            graph,
+            |graph, matched| {
+                let add_id = capture_node(matched, "out")?;
+                let projection_id = capture_node(matched, "projection")?;
+                let add = graph.node(add_id);
+                let projection = graph.node(projection_id);
+                if graph.effective_opset(add).is_none_or(|version| version < 7)
+                    || !add.attributes.is_empty()
+                    || !add.overload.is_empty()
+                    || add.has_runtime_artifact()
+                    || graph
+                        .model_functions
+                        .contains_key(&ModelFunctionKey::from_node(add))
+                    || projection.has_runtime_artifact()
+                {
+                    return Ok(None);
+                }
+                let Ok(packed) = nxrt_ir::packed_matmul::PackedMatMul::recognize_verified_gguf(
+                    graph,
+                    projection,
+                    crate::kernels::block_quantized_matmul::packed_matmul_layout,
+                ) else {
+                    return Ok(None);
+                };
+                let bias = capture_value(matched, "bias")?;
+                let output = capture_value(matched, "out")?;
+                if !graph.is_constant_initializer(bias)
+                    || graph.value(bias).tensor_dtype() != Some(DataType::Float32)
+                    || graph.value(bias).shape() != [Dim::Static(packed.n)]
+                    || graph.value(output).tensor_dtype() != Some(DataType::Float32)
+                    || graph.value(output).shape() != graph.value(packed.output).shape()
+                {
+                    return Ok(None);
+                }
+                let (Ok(n), Ok(k)) = (i32::try_from(packed.n), i32::try_from(packed.k)) else {
+                    return Ok(None);
+                };
+                let mut fused = add.clone();
+                fused.set_inputs(vec![
+                    Some(packed.activation),
+                    Some(packed.weight),
+                    Some(bias),
+                ]);
+                set_cuda_packed_projection(
+                    &mut fused,
+                    &packed.format,
+                    i64::from(n),
+                    i64::from(k),
+                    self.arithmetic.as_ref(),
+                );
+                Ok(Some((add_id, projection_id, fused)))
+            },
+            |graph, (add_id, projection_id, fused)| {
+                graph.ensure_opset_import(nxrt_ir::RUNTIME_DOMAIN, 1);
+                graph.replace_node(add_id, fused);
+                graph.remove_node(projection_id);
+            },
+        )?;
+        if changed {
+            graph.validate().map_err(OptimizerError::from)?;
+        }
+        Ok(())
+    }
+}
 
 struct CudaStorageAttentionFusion;
 
@@ -509,6 +624,11 @@ pub(crate) fn cuda_optimization_passes(
         Box::new(CudaFusedGemmFusion(target)),
         Box::new(CudaBiasGeluFusion(target)),
     ];
+    if matches!(target, CudaRewriteTarget::Standalone) {
+        passes.push(Box::new(CudaPackedProjectionBiasFusion {
+            arithmetic: packed_arithmetic.clone(),
+        }));
+    }
     if let Some(policy) = packed_arithmetic.clone() {
         passes.push(Box::new(
             nxrt_optimizer::quantized_matmul::PackedGroupedArithmeticStamp { policy },
@@ -4800,6 +4920,92 @@ mod tests {
     use super::*;
     use crate::test_support::EnvVarGuard;
     use nxrt_ir::{Dim, Node, NodeId, ValueId};
+
+    #[test]
+    fn packed_projection_bias_fuses_only_verified_closed_float32_regions() {
+        use nxrt_ir::dequantize_packed::Format;
+
+        const N: usize = 37;
+        for format in [Format::Q4K, Format::Q5_0, Format::Q6K, Format::Q8_0] {
+            let (block, bytes) = format.block();
+            let k = 2 * block;
+            let mut graph = Graph::new();
+            graph.set_opset_import("", 29);
+            graph.set_opset_import(nxrt_ir::gguf_functions::DOMAIN, 1);
+            let seq = graph.intern_symbol("seq");
+            let x = graph.create_named_value(
+                "x",
+                DataType::Float32,
+                vec![Dim::from(seq), Dim::Static(k)],
+            );
+            graph.add_input(x);
+            let raw_bytes = N * 2 * bytes;
+            let w = graph.create_named_value("w", DataType::Uint8, static_shape([raw_bytes]));
+            graph.set_initializer(
+                w,
+                WeightRef::Inline(
+                    TensorData::from_raw(DataType::Uint8, vec![raw_bytes], vec![0; raw_bytes])
+                        .into(),
+                ),
+            );
+            let bias = graph.create_named_value("bias", DataType::Float32, static_shape([N]));
+            graph.set_initializer(
+                bias,
+                WeightRef::Inline(
+                    TensorData::from_raw(DataType::Float32, vec![N], vec![0; 4 * N]).into(),
+                ),
+            );
+            let shape = vec![Dim::from(seq), Dim::Static(N)];
+            let projection = graph.create_value(DataType::Float32, shape.clone());
+            let output = graph.create_named_value("out", DataType::Float32, shape);
+            let function =
+                nxrt_ir::gguf_functions::packed_mul_mat(format, N as i64, k as i64).unwrap();
+            let mut call = Node::new(
+                NodeId(0),
+                &function.name,
+                vec![Some(x), Some(w)],
+                vec![projection],
+            );
+            call.set_domain(&function.domain);
+            call.overload = function.overload.clone();
+            let call_id = graph.insert_node(call);
+            let key = ModelFunctionKey::from_function(&function);
+            graph.model_functions.insert(
+                key.clone(),
+                nxrt_loader::build_model_function(&function, Some(10), Arc::from([])).unwrap(),
+            );
+            let add = graph.insert_node(Node::new(
+                NodeId(0),
+                "Add",
+                vec![Some(bias), Some(projection)],
+                vec![output],
+            ));
+            graph.add_output(output);
+
+            let pass = CudaPackedProjectionBiasFusion { arithmetic: None };
+            let mut observed = graph.clone();
+            observed.add_output(projection);
+            pass.run(&mut observed, &PassContext::default()).unwrap();
+            assert_eq!(observed.node(add).op_type, "Add");
+
+            let mut tampered = graph.clone();
+            tampered.model_functions.get_mut(&key).unwrap().body = Graph::new();
+            pass.run(&mut tampered, &PassContext::default()).unwrap();
+            assert_eq!(tampered.node(add).op_type, "Add");
+
+            let mut legacy_add = graph.clone();
+            legacy_add.set_opset_import("", 6);
+            pass.run(&mut legacy_add, &PassContext::default()).unwrap();
+            assert_eq!(legacy_add.node(add).op_type, "Add");
+
+            pass.run(&mut graph, &PassContext::default()).unwrap();
+            assert_eq!(graph.node(add).op_type, "BlockQuantizedMatMul");
+            assert_eq!(graph.node(add).inputs(), &[Some(x), Some(w), Some(bias)]);
+            assert_eq!(graph.outputs(), &[output]);
+            assert!(graph.try_node(call_id).is_none());
+            graph.validate().unwrap();
+        }
+    }
 
     #[test]
     fn reversed_masked_affine_moe_is_not_admitted_by_cuda_optimizer() {
