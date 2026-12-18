@@ -860,9 +860,18 @@ fn stable_binding_accepts_a_session_input_with_matching_cpu_placement() {
     )
     .unwrap();
     let env = Environment::new("stable-binding-placement").unwrap();
-    let session =
+    let mut session =
         Session::from_model_bytes(&env, "binding-placement", &bytes, SessionOptions::cpu())
             .unwrap();
+    assert!(session.uncaptured_run_options().unwrap().is_none());
+    session.graph_capture = true;
+    let options = session.uncaptured_run_options().unwrap().unwrap();
+    let get_entry = crate::error::api().unwrap().GetRunConfigEntry.unwrap();
+    // SAFETY: `options` owns the run settings and the key is a C string.
+    let graph_id = unsafe { get_entry(options.ptr.as_ptr(), c"gpu_graph_id".as_ptr()) };
+    assert!(!graph_id.is_null());
+    // SAFETY: ORT's config value is borrowed from the live run options.
+    assert_eq!(unsafe { std::ffi::CStr::from_ptr(graph_id) }, c"-1");
     let input = Value::from_slice_i64(&[2], &[1]).unwrap();
     assert!(
         session
@@ -877,6 +886,12 @@ fn stable_binding_accepts_a_session_input_with_matching_cpu_placement() {
         input.write_i64_prefix(&[token]).unwrap();
         session.run_with_binding(&binding).unwrap();
         assert_eq!(output.to_vec_i64().unwrap(), [token]);
+        assert_eq!(
+            session.run(&[("x", &input)]).unwrap()[0]
+                .to_vec_i64()
+                .unwrap(),
+            [token]
+        );
     }
     let error = session
         .inputs_match_binding_placement([("missing", &input)])

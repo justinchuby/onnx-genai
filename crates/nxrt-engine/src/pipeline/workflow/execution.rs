@@ -1799,10 +1799,24 @@ impl WorkflowRuntime {
                 .iter()
                 .map(|(name, value)| (name.as_str(), value.as_ref())),
         )? {
+            let requires_shared_buffers = workflow.serving.as_ref().is_some_and(|serving| {
+                serving.state_service.groups.values().any(|group| {
+                    group.aliasing == StateAliasing::Required
+                        && group.ports.get(component).is_some_and(|aliases| {
+                            aliases.values().any(|alias| {
+                                alias.access == StatePortAccess::ReadWrite
+                                    && alias
+                                        .output
+                                        .as_ref()
+                                        .is_some_and(|output| selected_outputs.contains_key(output))
+                            })
+                        })
+                })
+            });
             anyhow::ensure!(
-                shared.is_empty(),
-                "stable component '{component}' cannot preserve shared state: ORT would stage an \
-                 input; use matching provider input placement or disable the in-place state service"
+                !requires_shared_buffers,
+                "stable component '{component}' cannot preserve required shared state: ORT would \
+                 stage an input; use matching provider placement or relax the aliasing requirement"
             );
             tracing::debug!(
                 component,

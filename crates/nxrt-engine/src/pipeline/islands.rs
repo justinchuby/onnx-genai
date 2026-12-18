@@ -74,6 +74,7 @@ pub(crate) struct ExecutionIsland {
     pub outputs: BTreeMap<String, String>,
     aliasable_output_values: HashSet<String>,
     shared_buffer_inputs: HashMap<String, String>,
+    requires_shared_buffers: bool,
     immutable_inputs: HashSet<String>,
     fallback: WorkflowNode,
     /// The island's ORT session, co-owned with everything derived from it.
@@ -502,7 +503,7 @@ impl ExecutionIsland {
                     .map(|(name, value)| (name.as_str(), value)),
             )? {
                 anyhow::ensure!(
-                    self.shared_buffer_inputs.is_empty(),
+                    !self.requires_shared_buffers,
                     "execution island {} cannot preserve shared state: ORT would stage an input; \
                      use matching provider input placement or disable the in-place state service",
                     self.id
@@ -1514,6 +1515,7 @@ fn build_execution_island(
     let mut options = models.session_options();
     let capture_requested = options.graph_capture;
     let mut shared_buffer_inputs = HashMap::new();
+    let mut requires_shared_buffers = false;
     if let Some(serving) = &workflow.serving {
         // The package declares whether writing `present` into the `past`
         // buffer is legal; the runtime decides whether to actually do it.
@@ -1561,6 +1563,7 @@ fn build_execution_island(
                             )
                         })?;
                     shared_buffer_inputs.insert(input_name, output_name);
+                    requires_shared_buffers |= group.aliasing == StateAliasing::Required;
                 }
             }
         }
@@ -1638,6 +1641,7 @@ fn build_execution_island(
         outputs: linked.outputs,
         aliasable_output_values: aliasable_output_values.clone(),
         shared_buffer_inputs,
+        requires_shared_buffers,
         immutable_inputs,
         fallback: WorkflowNode::Sequence {
             nodes: invocations
