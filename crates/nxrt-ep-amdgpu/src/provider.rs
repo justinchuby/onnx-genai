@@ -13,7 +13,7 @@ use crate::hip::{CopyKind, HipDevice, HipKernel};
 use crate::hiprtc::HipRtc;
 use crate::matmul::{self, MatMul};
 use crate::migraphx::Migraphx;
-use crate::q8_projection::{Projection, Q8Geometry};
+use crate::{PackedGeometry, q8_get_rows::GetRows, q8_projection::Projection};
 
 /// Linux AMD GPU provider using the HIP and MIGraphX C libraries.
 pub struct AmdGpuExecutionProvider {
@@ -22,6 +22,7 @@ pub struct AmdGpuExecutionProvider {
     migraphx: Arc<Migraphx>,
     hiprtc: Result<HipRtc>,
     q8_module: OnceLock<Result<Arc<HipKernel>>>,
+    q8_rows_module: OnceLock<Result<Arc<HipKernel>>>,
 }
 
 impl AmdGpuExecutionProvider {
@@ -42,26 +43,46 @@ impl AmdGpuExecutionProvider {
             migraphx,
             hiprtc,
             q8_module: OnceLock::new(),
+            q8_rows_module: OnceLock::new(),
         })
     }
 
-    fn q8_kernel(&self) -> Result<Arc<HipKernel>> {
-        self.q8_module
+    fn q8_kernel(&self, rows: bool) -> Result<Arc<HipKernel>> {
+        let (module, source, name) = if rows {
+            (
+                &self.q8_rows_module,
+                concat!(
+                    include_str!("q8_block.hip"),
+                    include_str!("q8_get_rows.hip"),
+                    "\0"
+                ),
+                c"q8_get_rows",
+            )
+        } else {
+            (
+                &self.q8_module,
+                concat!(
+                    include_str!("q8_block.hip"),
+                    include_str!("q8_projection.hip"),
+                    "\0"
+                ),
+                c"q8_projection",
+            )
+        };
+        module
             .get_or_init(|| {
                 let compiler = self.hiprtc.as_ref().map_err(|error| {
                     EpError::KernelFailed(format!(
-                        "cannot initialize AMD GPU Q8_0 projection: {error}"
+                        "cannot initialize AMD GPU kernel {name:?}: {error}"
                     ))
                 })?;
-                let source = CStr::from_bytes_with_nul(
-                    concat!(include_str!("q8_projection.hip"), "\0").as_bytes(),
-                )
-                .expect("built-in HIP source contains no NUL");
+                let source = CStr::from_bytes_with_nul(source.as_bytes())
+                    .expect("built-in HIP source contains no NUL");
                 let code = {
                     let _guard = self.hip.select()?;
-                    compiler.compile_for_selected_device(source, c"q8_projection.hip")?
+                    compiler.compile_for_selected_device(source, name)?
                 };
-                HipKernel::load(self.hip.clone(), &code, c"q8_projection").map(Arc::new)
+                HipKernel::load(self.hip.clone(), &code, name).map(Arc::new)
             })
             .as_ref()
             .map(Arc::clone)
@@ -168,11 +189,18 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
         if node.domain() == nxrt_ir::gguf_functions::DOMAIN {
             if let Err(error) = &self.hiprtc {
                 return KernelMatch::unsupported(format!(
-                    "AMD GPU packed projection compiler is unavailable: {error}"
+                    "AMD GPU packed kernel compiler is unavailable: {error}"
                 ));
             }
-            if let Err(error) = Q8Geometry::from_node(node, opset)
-                .and_then(|geometry| geometry.check_inputs(shapes, input_dtypes, layouts))
+            if let Err(error) =
+                PackedGeometry::from_node(node, opset).and_then(|geometry| match geometry {
+                    PackedGeometry::Projection(geometry) => {
+                        geometry.check_inputs(shapes, input_dtypes, layouts)
+                    }
+                    PackedGeometry::GetRows(geometry) => {
+                        geometry.check_inputs(shapes, input_dtypes, layouts)
+                    }
+                })
             {
                 return KernelMatch::unsupported(error.to_string());
             }
@@ -222,12 +250,12 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
             && view.graph().opset_import("") != Some(crate::ONNX_OPSET)
         {
             return KernelMatch::unsupported(
-                "AMD GPU packed projections require an ONNX opset-29 model; use the standard conversion policy",
+                "AMD GPU packed operators require an ONNX opset-29 model; use the standard conversion policy",
             );
         }
         let [Some(a), Some(b)] = view.node_inputs(index) else {
             return KernelMatch::unsupported(
-                "AMD GPU projection requires exactly two present inputs",
+                "AMD GPU operator requires exactly two present inputs",
             );
         };
         let inputs = [view.value(*a), view.value(*b)];
@@ -246,7 +274,7 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
         opset: u64,
     ) -> Result<Option<Box<dyn NodeRunState>>> {
         if node.domain() == nxrt_ir::gguf_functions::DOMAIN {
-            Q8Geometry::from_node(node, opset)?;
+            PackedGeometry::from_node(node, opset)?;
         } else {
             matmul::check_operator(node, opset)?;
         }
@@ -260,13 +288,20 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
         opset: u64,
     ) -> Result<Box<dyn Kernel>> {
         if node.domain() == nxrt_ir::gguf_functions::DOMAIN {
-            let geometry = Q8Geometry::from_node(node, opset)?;
-            return Ok(Box::new(Projection::new(
-                geometry,
-                self.q8_kernel()?,
-                self.device,
-                shapes,
-            )?));
+            return match PackedGeometry::from_node(node, opset)? {
+                PackedGeometry::Projection(geometry) => Ok(Box::new(Projection::new(
+                    geometry,
+                    self.q8_kernel(false)?,
+                    self.device,
+                    shapes,
+                )?)),
+                PackedGeometry::GetRows(geometry) => Ok(Box::new(GetRows::new(
+                    geometry,
+                    self.q8_kernel(true)?,
+                    self.hip.clone(),
+                    self.device,
+                )?)),
+            };
         }
         matmul::check_operator(node, opset)?;
         let [lhs, rhs] = shapes else {
