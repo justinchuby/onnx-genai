@@ -2660,6 +2660,13 @@ impl ClipModel {
         )
     }
 
+    pub(crate) fn mlp_spatial_merge(&self) -> Option<usize> {
+        match &self.projector {
+            ProjectorModule::Mlp { spatial_merge, .. } => Some(*spatial_merge),
+            _ => None,
+        }
+    }
+
     /// Specialize a raster-order MLP projector to one resolved image grid.
     /// `full_every` counts layers starting at one; other layers attend within
     /// non-overlapping, possibly clipped windows on the spatial patch grid.

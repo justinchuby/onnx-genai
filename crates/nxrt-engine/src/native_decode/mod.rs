@@ -2642,40 +2642,17 @@ impl NativeDecodeSession {
     /// Routed coordinates have the same shape contract as generated positions.
     /// Preserve actual values; only a checked integer-width conversion is allowed.
     fn build_routed_positions(&self, source: &Tensor, input_len: usize) -> anyhow::Result<Tensor> {
-        let name = self
-            .step_input_name(NativeStepInputSource::PositionIds)
-            .unwrap_or("<position input>");
-        let expected = if self.position_rank == 1 {
-            vec![1, input_len]
-        } else {
-            vec![self.position_rank, 1, input_len]
-        };
-        anyhow::ensure!(
-            source.shape == expected
-                && source.device().is_host_accessible()
-                && source.layout.is_contiguous(&source.shape)
-                && matches!(source.dtype, DataType::Int32 | DataType::Int64),
-            "Native routed position input '{name}' has dtype {:?}, shape {:?}, device {:?}; require contiguous Host Int32/Int64 coordinates with shape {expected:?}",
-            source.dtype,
-            source.shape,
-            source.device()
-        );
-        let bytes = source.try_as_host_bytes().with_context(||
-            format!("read Native routed position input '{name}' {:?} shape {expected:?}; supply complete Host coordinate backing", source.dtype))?;
-        let required_bytes = nxrt_ir::checked_expected_bytes(source.dtype, &expected)
-            .with_context(|| format!("Native routed position input '{name}' {:?} shape {expected:?} byte extent overflows", source.dtype))?;
-        anyhow::ensure!(
-            bytes.len() == required_bytes,
-            "Native routed position input '{name}' {:?} shape {expected:?} has {} payload bytes, required {required_bytes}; supply complete contiguous coordinate backing",
-            source.dtype,
-            bytes.len()
-        );
+        let bytes = self.validate_routed_positions(source, input_len)?;
         if source.dtype == self.position_dtype {
             return tensor::copy_step_tensor(
                 &tensor::host_tensors_for_session(&self.session)?,
                 source,
             );
         }
+        let name = self
+            .step_input_name(NativeStepInputSource::PositionIds)
+            .unwrap_or("<position input>");
+        let expected = source.shape.clone();
         let coordinate = |index: usize| -> i64 {
             if source.dtype == DataType::Int32 {
                 i64::from(i32::from_le_bytes(
@@ -2716,6 +2693,42 @@ impl NativeDecodeSession {
             upper,
             coordinate,
         )
+    }
+
+    fn validate_routed_positions<'a>(
+        &self,
+        source: &'a Tensor,
+        input_len: usize,
+    ) -> anyhow::Result<&'a [u8]> {
+        let name = self
+            .step_input_name(NativeStepInputSource::PositionIds)
+            .unwrap_or("<position input>");
+        let expected = if self.position_rank == 1 {
+            vec![1, input_len]
+        } else {
+            vec![self.position_rank, 1, input_len]
+        };
+        anyhow::ensure!(
+            source.shape == expected
+                && source.device().is_host_accessible()
+                && source.layout.is_contiguous(&source.shape)
+                && matches!(source.dtype, DataType::Int32 | DataType::Int64),
+            "Native routed position input '{name}' has dtype {:?}, shape {:?}, device {:?}; require contiguous Host Int32/Int64 coordinates with shape {expected:?}",
+            source.dtype,
+            source.shape,
+            source.device()
+        );
+        let bytes = source.try_as_host_bytes().with_context(||
+            format!("read Native routed position input '{name}' {:?} shape {expected:?}; supply complete Host coordinate backing", source.dtype))?;
+        let required_bytes = nxrt_ir::checked_expected_bytes(source.dtype, &expected)
+            .with_context(|| format!("Native routed position input '{name}' {:?} shape {expected:?} byte extent overflows", source.dtype))?;
+        anyhow::ensure!(
+            bytes.len() == required_bytes,
+            "Native routed position input '{name}' {:?} shape {expected:?} has {} payload bytes, required {required_bytes}; supply complete contiguous coordinate backing",
+            source.dtype,
+            bytes.len()
+        );
+        Ok(bytes)
     }
 
     /// Bind exactly the requested graph outputs before the first forward.
@@ -3874,7 +3887,11 @@ impl NativeDecodeSession {
         past_len: usize,
         step_inputs: &[(String, Tensor)],
     ) -> anyhow::Result<nxrt_session::WorkspacePreparationReport> {
-        if tokens.is_empty() {
+        if tokens.is_empty()
+            && self
+                .step_input_name(NativeStepInputSource::InputsEmbeds)
+                .is_none()
+        {
             bail!("native workspace preparation requires at least one input token");
         }
         if self.cuda.is_some() {

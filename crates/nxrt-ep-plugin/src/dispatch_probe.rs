@@ -1122,7 +1122,7 @@ mod ffi_coverage {
             0,
             0,
         ),
-        ("kernel_ctx.rs", include_str!("kernel_ctx.rs"), 16, 16),
+        ("kernel_ctx.rs", include_str!("kernel_ctx.rs"), 17, 17),
         ("status.rs", include_str!("status.rs"), 2, 3),
         ("host_pool.rs", include_str!("host_pool.rs"), 2, 2),
     ];

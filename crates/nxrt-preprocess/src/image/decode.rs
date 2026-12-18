@@ -43,37 +43,12 @@ fn classify_encoded_error(source: image::ImageError, index: usize) -> anyhow::Er
 pub(super) struct ImageDecodeBudget {
     remaining_bytes: usize,
 }
-impl ImageDecodeBudget {
-    pub(super) fn new() -> Self {
-        Self {
-            // A request's retained original images must not grow without bound
-            // before the existing output-element admission can inspect them.
-            remaining_bytes: MAX_TENSOR_ELEMENTS * size_of::<f32>(),
-        }
-    }
 
-    pub(super) fn decode(&mut self, bytes: &[u8], index: usize) -> anyhow::Result<DynamicImage> {
-        let decoder = admitted_decoder(bytes, index)?;
-        let required = usize::try_from(decoder.total_bytes())
-            .context("decoded image byte extent exceeds addressable Host memory")?;
-        ensure!(
-            required <= self.remaining_bytes,
-            "encoded image {index} needs {required} decoded bytes, above the remaining {}-byte batch budget; reduce the image dimensions or count before decoding",
-            self.remaining_bytes
-        );
-        let image = DynamicImage::from_decoder(decoder)
-            .map_err(|error| classify_encoded_error(error, index))
-            .with_context(|| format!("decode admitted image {index}"))?;
-        ensure!(
-            image.as_bytes().len() <= required,
-            "image decoder {index} exceeded its declared output extent; report the codec contract failure"
-        );
-        self.remaining_bytes -= image.as_bytes().len();
-        Ok(image)
-    }
-}
-
-fn admitted_decoder(bytes: &[u8], index: usize) -> anyhow::Result<impl ImageDecoder + '_> {
+fn admitted_decoder(
+    bytes: &[u8],
+    index: usize,
+    remaining_bytes: usize,
+) -> anyhow::Result<(impl ImageDecoder + '_, usize)> {
     let decoder = ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
         .with_context(|| format!("identify encoded image {index}"))?
@@ -86,12 +61,46 @@ fn admitted_decoder(bytes: &[u8], index: usize) -> anyhow::Result<impl ImageDeco
         pixels > 0 && pixels <= MAX_IMAGE_PIXELS as u64,
         "encoded image {index} declares {width}x{height} pixels, outside the nonempty {MAX_IMAGE_PIXELS}-pixel input limit; reduce the image dimensions"
     );
-    Ok(decoder)
+    let required = usize::try_from(decoder.total_bytes())
+        .context("decoded image byte extent exceeds addressable Host memory")?;
+    ensure!(
+        required <= remaining_bytes,
+        "encoded image {index} needs {required} decoded bytes, above the remaining {remaining_bytes}-byte batch budget; reduce the image dimensions or count before decoding"
+    );
+    Ok((decoder, required))
+}
+
+impl ImageDecodeBudget {
+    pub(super) fn new() -> Self {
+        Self {
+            // A request's retained original images must not grow without bound
+            // before the existing output-element admission can inspect them.
+            remaining_bytes: MAX_TENSOR_ELEMENTS * size_of::<f32>(),
+        }
+    }
+
+    pub(super) fn dimensions(&self, bytes: &[u8]) -> anyhow::Result<(u32, u32)> {
+        let (decoder, _) = admitted_decoder(bytes, 0, self.remaining_bytes)?;
+        Ok(decoder.dimensions())
+    }
+
+    pub(super) fn decode(&mut self, bytes: &[u8], index: usize) -> anyhow::Result<DynamicImage> {
+        let (decoder, required) = admitted_decoder(bytes, index, self.remaining_bytes)?;
+        let image = DynamicImage::from_decoder(decoder)
+            .map_err(|error| classify_encoded_error(error, index))
+            .with_context(|| format!("decode admitted image {index}"))?;
+        ensure!(
+            image.as_bytes().len() <= required,
+            "image decoder {index} exceeded its declared output extent; report the codec contract failure"
+        );
+        self.remaining_bytes -= image.as_bytes().len();
+        Ok(image)
+    }
 }
 
 /// Read and bound encoded image dimensions without allocating decoded pixels.
 pub fn encoded_image_dimensions(bytes: &[u8]) -> anyhow::Result<(u32, u32)> {
-    Ok(admitted_decoder(bytes, 0)?.dimensions())
+    ImageDecodeBudget::new().dimensions(bytes)
 }
 
 #[cfg(test)]

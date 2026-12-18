@@ -218,6 +218,18 @@ fn reject_unrepresentable_node_versions(
         }
     }
     for node in graph.nodes().values() {
+        if node.requires_runtime_artifact() {
+            return Err(names::invalid(
+                scope,
+                format!(
+                    "node #{} {:?} ({}::{}) requires a runtime-only artifact that ONNX cannot serialize; export the portable source graph or replace the node with its compiled EPContext partition",
+                    node.id().0,
+                    node.name,
+                    node.domain(),
+                    node.op_type,
+                ),
+            ));
+        }
         let domain = nxrt_ir::normalize_domain(node.domain());
         let graph_version = imports.get(domain).copied().unwrap_or(0);
         if let Some(node_version) = node.version {

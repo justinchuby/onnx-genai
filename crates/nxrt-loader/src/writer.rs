@@ -171,8 +171,9 @@ pub fn dump_ep_context(
     let original_graph_outputs = graph.outputs().to_vec();
 
     let mut replacements = Vec::with_capacity(partitions.len());
+    let mut sidecars = Vec::new();
     for (index, part) in partitions.iter().enumerate() {
-        replacements.push(prepare_partition(
+        let prepared = prepare_partition(
             &graph,
             &graph_outputs,
             &out_dir,
@@ -180,7 +181,9 @@ pub fn dump_ep_context(
             config,
             index,
             part,
-        )?);
+        )?;
+        replacements.push(prepared.replacement);
+        sidecars.extend(prepared.sidecar);
     }
     graph.replace_node_groups(replacements, &graph_outputs);
     #[cfg(debug_assertions)]
@@ -192,6 +195,9 @@ pub fn dump_ep_context(
         weights: model.weights,
     };
     let bytes = encode_model(&out_model)?;
+    for (path, blob) in sidecars {
+        std::fs::write(&path, blob).map_err(|source| LoaderError::Io { path, source })?;
+    }
     std::fs::write(&out_path, bytes).map_err(|source| LoaderError::Io {
         path: out_path.clone(),
         source,
@@ -199,16 +205,21 @@ pub fn dump_ep_context(
     Ok(out_path)
 }
 
+struct PreparedPartition<'a> {
+    replacement: (Vec<NodeId>, Node),
+    sidecar: Option<(PathBuf, &'a [u8])>,
+}
+
 /// Prepare the replacement EPContext node for one partition.
-fn prepare_partition(
+fn prepare_partition<'a>(
     graph: &Graph,
     graph_outputs: &HashSet<ValueId>,
     out_dir: &Path,
     out_path: &Path,
     config: &EpContextDumpConfig,
     index: usize,
-    part: &EpContextPartition,
-) -> Result<(Vec<NodeId>, Node), LoaderError> {
+    part: &EpContextPartition<'a>,
+) -> Result<PreparedPartition<'a>, LoaderError> {
     let covered: HashSet<NodeId> = part.covered_nodes.iter().copied().collect();
     if covered.is_empty() {
         return Err(LoaderError::EpContext(
@@ -217,18 +228,16 @@ fn prepare_partition(
     }
     let (inputs, outputs) = partition_boundary(graph, &covered, graph_outputs);
 
-    // Build the ep_cache_context payload (inline bytes or a relative sidecar
-    // path), writing the external `.bin` next to the output model when needed.
-    let ep_cache_context = if config.is_external() {
+    // Defer sidecar writes until the replacement graph is serializable.
+    let (ep_cache_context, sidecar) = if config.is_external() {
         let rel = sidecar_filename(out_path, index, part.source, part.partition_name);
         let sidecar = out_dir.join(&rel);
-        std::fs::write(&sidecar, part.blob).map_err(|source| LoaderError::Io {
-            path: sidecar,
-            source,
-        })?;
-        Attribute::String(rel.into_bytes())
+        (
+            Attribute::String(rel.into_bytes()),
+            Some((sidecar, part.blob)),
+        )
     } else {
-        Attribute::String(part.blob.to_vec())
+        (Attribute::String(part.blob.to_vec()), None)
     };
 
     let mut node = Node::new(NodeId(0), EP_CONTEXT_OP, inputs, outputs);
@@ -260,7 +269,10 @@ fn prepare_partition(
     }
     attrs.insert(attr::EP_CACHE_CONTEXT.to_string(), ep_cache_context);
 
-    Ok((part.covered_nodes.to_vec(), node))
+    Ok(PreparedPartition {
+        replacement: (part.covered_nodes.to_vec(), node),
+        sidecar,
+    })
 }
 
 /// Compute a partition's boundary tensors (§55.4): the variadic inputs/outputs

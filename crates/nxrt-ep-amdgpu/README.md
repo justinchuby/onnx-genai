@@ -18,6 +18,15 @@ memory. Axis-zero GetRows accepts INT32 or INT64 IDs and writes FP32 rows;
 only its index validation flag needs a host round trip with resident inputs.
 `PreparedDeviceInvocation::upload_input`
 can upload a runtime weight input once for repeated resident invocations.
+The symbolic Device profile also supports causal FP32 Attention with rank-3
+Q/K/V, explicit rank-4 past K/V, no mask, and distinct Y and present K/V
+outputs. Causal masking adds a bias to every computed score; a masked
+positive infinity or NaN is not replaced with negative infinity.
+Each call validates the logical present length against past plus
+current length. Present K/V can be fed back as resident inputs; the kernel
+does not alias or update the cache in place and is not graph-captured.
+Final-axis FP32 `RMSNormalization` accepts a matching vector scale and
+symbolic leading dimensions without staging its intermediate to host memory.
 For a complete strict Device partition, immutable graph initializers are
 uploaded into provider-owned storage at compilation and are not invocation
 inputs. This works for FP32 MatMul and verified Q8_0 projections without

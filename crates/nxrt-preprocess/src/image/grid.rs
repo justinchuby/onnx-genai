@@ -1,8 +1,76 @@
 use anyhow::{Context, ensure};
+use std::num::NonZeroUsize;
 
 use super::{
-    MAX_IMAGE_PIXELS, program::validate_image_dimensions, transform::pixel_area_dimensions,
+    Interpolation, MAX_IMAGE_PIXELS, Normalization,
+    decode::ImageDecodeBudget,
+    program::{ValueOp, validate_image_dimensions},
+    transform::{normalize_tile, pixel_area_dimensions, resize_rgb},
 };
+
+/// One encoded image and its aligned, no-padding resize. The bytes cannot be
+/// replaced after planning; callers can admit the grid before decoding pixels.
+pub struct PlannedEncodedImage<'a> {
+    bytes: &'a [u8],
+    grid: ImageGridPlan,
+}
+
+impl<'a> PlannedEncodedImage<'a> {
+    pub fn for_pixel_area_resize(
+        bytes: &'a [u8],
+        max_encoded_bytes: NonZeroUsize,
+        patch_size: usize,
+        merge_size: usize,
+        min_pixels: usize,
+        max_pixels: usize,
+    ) -> anyhow::Result<Self> {
+        ensure!(
+            !bytes.is_empty() && bytes.len() <= max_encoded_bytes.get(),
+            "encoded image needs {} bytes, outside its nonempty {}-byte input budget; supply a smaller complete file",
+            bytes.len(),
+            max_encoded_bytes.get(),
+        );
+        ensure!(
+            min_pixels > 0 && min_pixels <= max_pixels && max_pixels <= MAX_IMAGE_PIXELS,
+            "planned image pixel area {min_pixels}..={max_pixels} must be nonempty and within 1..={MAX_IMAGE_PIXELS}; use a supported pixel range",
+        );
+        let source = ImageDecodeBudget::new().dimensions(bytes)?;
+        let grid = ImageGridPlan::for_pixel_area_resize(
+            source, patch_size, merge_size, min_pixels, max_pixels,
+        )?;
+        Ok(Self { bytes, grid })
+    }
+
+    pub fn grid(&self) -> ImageGridPlan {
+        self.grid
+    }
+
+    /// Decode this image into a single RGB Float32 NCHW tensor at the plan's
+    /// exact pixel dimensions, with no crop, tiling, padding, or second resize.
+    pub fn into_nchw(
+        self,
+        interpolation: Interpolation,
+        normalization: &Normalization,
+    ) -> anyhow::Result<([usize; 4], Vec<f32>)> {
+        let operations = match *normalization {
+            Normalization::ZeroToOne => vec![ValueOp::Divide(255.0)],
+            Normalization::MeanStd { mean, std } => {
+                ensure!(
+                    mean.into_iter().all(f32::is_finite)
+                        && std.into_iter().all(|n| n.is_finite() && n > 0.0),
+                    "planned image normalization requires finite RGB means and positive finite standard deviations"
+                );
+                vec![ValueOp::Divide(255.0), ValueOp::Normalize { mean, std }]
+            }
+        };
+        let (width, height) = self.grid.pixel_dimensions();
+        let decoded = ImageDecodeBudget::new().decode(self.bytes, 0)?;
+        let resized = resize_rgb(&decoded.to_rgb8(), width, height, interpolation)?;
+        let (width, height) = (width as usize, height as usize);
+        let pixels = normalize_tile(&resized, width, height, &operations)?;
+        Ok(([1, super::CHANNELS, height, width], pixels))
+    }
+}
 
 /// Spatial geometry of one resized image, before any temporal packing or padding.
 ///
