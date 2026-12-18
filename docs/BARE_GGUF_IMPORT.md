@@ -42,12 +42,41 @@ appropriate for the available memory; at or below the checkpoint's indexer
 TopK, the graph omits indexer scoring and state because no causal key is
 excluded. Above TopK, sparse selection is supported by the graph, but the
 append-cache fallback can copy growing KV and indexer state; short-context
-performance does not characterize this path. Do not select the separately
-distributed MTP file as the decoder.
+performance does not characterize this path.
 
-The accompanying Pixtral graph preserves the learned row-break embeddings for
-its fixed square patch grid. This does not provide llama.cpp's unpadded
-rectangular image preprocessing.
+For text speculation, load the matching standalone draft with `--mtp-model`
+(not as the decoder). The draft consumes the target's normalized hidden rows,
+has its own sparse-MQA cache, and proposes tokens that the target verifies.
+Use `--speculative-aliases` to compare `nemo@mtp` and `nemo@plain` without
+reloading the target. `GET /v1/speculative?model=nemo` reports draft activity.
+Partial acceptance on this target can require recurrent-state replay; enabling
+MTP does not guarantee a throughput improvement.
+
+```sh
+nxrt serve NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf \
+  --backend native --device cpu --model-id nemo --ctx-size 512 \
+  --host-ram-limit 96GiB --parallel 1 --no-mmproj \
+  --mtp-model mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf \
+  --spec-type mtp --spec-draft-max 2 --speculative-aliases
+```
+
+In a Native CPU smoke using the published Q4_K_XL target and Q8_0 draft,
+both aliases returned the same greedy completion text for "What is the
+capital of France?"; MTP accepted 6 of 14 proposals across 10 verification
+steps. This checks verification and rollback, not throughput.
+
+For image requests, replace `--no-mmproj` and the speculative options with
+`--mmproj mmproj-F16.gguf`. Send one `image_url` content part (a `data:image/png;base64,...`
+URL also works) and a text part to `POST /v1/chat/completions`. The Pixtral
+companion uses OpenCV-style float bicubic resize, caps the longest edge, and
+aligns both edges to whole patch-merge groups without square padding. One
+symbolic vision graph uses the actual patch rows and columns for rotary
+coordinates and the channel-major merger. A 279×139 image resizes to 280×140
+and has a 10×5 merged grid: 50 patch features and four learned row separators,
+followed by the lexical `[IMG_END]` token. Context admission uses this actual
+feature count. Using the published F16 projector on a red-left, blue-right
+test image of that size, NemoChonk answered: "Red is on the left, and blue is
+on the right."
 
 The legacy shared `clip.projector_type=qwen2.5o` names a combination:
 `qwen2.5vl_merger` for vision and `qwen2a` for audio. It is not a valid

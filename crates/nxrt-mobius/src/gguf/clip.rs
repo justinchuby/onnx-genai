@@ -68,11 +68,23 @@ pub struct ResolvedVision {
     pub module: clip::ClipModel,
     pub image: ImageContract,
     pub projector_type: String,
+    /// Longest-edge, OpenCV float bicubic preprocessing, when declared by the source.
+    pub unpadded: Option<UnpaddedImageContract>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct UnpaddedImageContract {
+    pub max_edge: u32,
+    pub patch_size: usize,
+    pub merge_size: usize,
+    pub row_break: bool,
+    pub end_marker: Option<&'static str>,
 }
 
 pub struct BuiltVision {
     pub model: clip::BuiltClip,
     pub image: ImageContract,
+    pub unpadded: Option<UnpaddedImageContract>,
 }
 
 fn bad(field: &str, detail: &str) -> MobiusError {
@@ -790,6 +802,28 @@ pub fn resolve(i: &GgufIndex<'_>, options: BuildOptions) -> Result<ResolvedVisio
     };
     let trunk_width = hidden * tap_mult;
     let projector = resolve_projector(i, &proj_type, &tensors, trunk_width, default_norm)?;
+    let unpadded = match (i.metadata.get("clip.vision.image_resize_algo"), &projector) {
+        (
+            Some(M::String("bicubic_opencv")),
+            VisionProjector::PatchMergerMlp { spatial_merge, .. },
+        ) => {
+            let max_edge =
+                opt_size(i, "clip.vision.preproc_image_size")?.unwrap_or(image.image_size);
+            Some(UnpaddedImageContract {
+                max_edge: u32::try_from(max_edge).map_err(|_| {
+                    bad(
+                        "clip.vision.preproc_image_size",
+                        "longest edge exceeds uint32",
+                    )
+                })?,
+                patch_size: image.patch_size,
+                merge_size: (*spatial_merge).max(1),
+                row_break: tensors.contains_key("v.token_embd.img_break"),
+                end_marker: (proj_type == "pixtral").then_some("[IMG_END]"),
+            })
+        }
+        _ => None,
+    };
     // The legacy separate-projector container records CLIP's own projection
     // dimension here, not the output width of the decoder-side projector.
     let declared_projection = opt_size(i, "clip.vision.projection_dim")?
@@ -864,6 +898,7 @@ pub fn resolve(i: &GgufIndex<'_>, options: BuildOptions) -> Result<ResolvedVisio
         )?)?,
         image,
         projector_type: proj_type,
+        unpadded,
     })
 }
 
@@ -879,8 +914,39 @@ pub fn build_with_batch(
     dynamic_batch: bool,
 ) -> Result<BuiltVision> {
     let resolved = resolve(i, options)?;
+    let model = if resolved.unpadded.is_some() {
+        if dynamic_batch {
+            return Err(bad(
+                "clip.vision.image_resize_algo",
+                "unpadded image grids require a batch-one input",
+            ));
+        }
+        let mut model = VisionTask::default().build_unpadded(
+            &resolved.module,
+            Limits {
+                max_nodes: options.max_nodes,
+                max_inline_bytes: options.max_inline_bytes,
+            },
+        )?;
+        package_functions::package_gguf_functions(&mut model.artifact.graph)?;
+        model
+    } else {
+        build_task(&resolved.module, options, dynamic_batch)?
+    };
+    Ok(BuiltVision {
+        model,
+        image: resolved.image,
+        unpadded: resolved.unpadded,
+    })
+}
+
+fn build_task(
+    module: &clip::ClipModel,
+    options: BuildOptions,
+    dynamic_batch: bool,
+) -> Result<clip::BuiltClip> {
     let mut model = VisionTask::default().build_with_batch(
-        &resolved.module,
+        module,
         Limits {
             max_nodes: options.max_nodes,
             max_inline_bytes: options.max_inline_bytes,
@@ -888,8 +954,5 @@ pub fn build_with_batch(
         dynamic_batch,
     )?;
     package_functions::package_gguf_functions(&mut model.artifact.graph)?;
-    Ok(BuiltVision {
-        model,
-        image: resolved.image,
-    })
+    Ok(model)
 }

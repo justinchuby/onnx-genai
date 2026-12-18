@@ -53,20 +53,7 @@ impl ImageDecodeBudget {
     }
 
     pub(super) fn decode(&mut self, bytes: &[u8], index: usize) -> anyhow::Result<DynamicImage> {
-        let decoder = ImageReader::new(std::io::Cursor::new(bytes))
-            .with_guessed_format()
-            .with_context(|| format!("identify encoded image {index}"))?
-            .into_decoder()
-            .map_err(|error| classify_encoded_error(error, index))
-            .with_context(|| format!("read encoded image {index} header"))?;
-        let (width, height) = decoder.dimensions();
-        let pixels = u64::from(width)
-            .checked_mul(u64::from(height))
-            .context("encoded image pixel extent overflows")?;
-        ensure!(
-            pixels > 0 && pixels <= MAX_IMAGE_PIXELS as u64,
-            "encoded image {index} declares {width}x{height} pixels, outside the nonempty {MAX_IMAGE_PIXELS}-pixel input limit; reduce the image dimensions"
-        );
+        let decoder = admitted_decoder(bytes, index)?;
         let required = usize::try_from(decoder.total_bytes())
             .context("decoded image byte extent exceeds addressable Host memory")?;
         ensure!(
@@ -84,6 +71,27 @@ impl ImageDecodeBudget {
         self.remaining_bytes -= image.as_bytes().len();
         Ok(image)
     }
+}
+
+fn admitted_decoder(bytes: &[u8], index: usize) -> anyhow::Result<impl ImageDecoder + '_> {
+    let decoder = ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .with_context(|| format!("identify encoded image {index}"))?
+        .into_decoder()
+        .map_err(|error| classify_encoded_error(error, index))
+        .with_context(|| format!("read encoded image {index} header"))?;
+    let (width, height) = decoder.dimensions();
+    let pixels = u64::from(width) * u64::from(height);
+    ensure!(
+        pixels > 0 && pixels <= MAX_IMAGE_PIXELS as u64,
+        "encoded image {index} declares {width}x{height} pixels, outside the nonempty {MAX_IMAGE_PIXELS}-pixel input limit; reduce the image dimensions"
+    );
+    Ok(decoder)
+}
+
+/// Read and bound encoded image dimensions without allocating decoded pixels.
+pub fn encoded_image_dimensions(bytes: &[u8]) -> anyhow::Result<(u32, u32)> {
+    Ok(admitted_decoder(bytes, 0)?.dimensions())
 }
 
 #[cfg(test)]

@@ -1801,7 +1801,8 @@ fn paired_gguf_factory_components_retain_both_original_mappings_until_last_backi
             .unwrap()
             .image_input_contract()
             .unwrap()
-            .feature_positions;
+            .fixed_feature_positions()
+            .unwrap();
         let result = engine.generate_with_pipeline_request(request).unwrap();
         assert_eq!(result.token_ids.len(), 2);
         let physical = engine.native_session.as_ref().unwrap().current_len();
@@ -1952,6 +1953,35 @@ fn bare_gguf_prepared_metadata_declares_real_graph_without_fake_file_weights() {
 }
 
 #[test]
+fn unpadded_image_admission_counts_only_real_features_and_row_separators() {
+    let contract = super::prepared_import::ImageInputContract::paired(
+        19,
+        64,
+        Some(nxrt_mobius::gguf::clip::UnpaddedImageContract {
+            max_edge: 8,
+            patch_size: 2,
+            merge_size: 1,
+            row_break: true,
+            end_marker: Some("[IMG_END]"),
+        }),
+    );
+    let wide = include_bytes!("../../../nxrt-preprocess/tests/fixtures/clip_pillow/wide_odd.png");
+    let tall = include_bytes!("../../../nxrt-preprocess/tests/fixtures/clip_pillow/tall_odd.png");
+    assert_eq!(contract.fixed_feature_positions(), None);
+    assert_eq!(contract.feature_positions_for(wide).unwrap(), 9);
+    assert_eq!(contract.feature_positions_for(tall).unwrap(), 11);
+    assert!(contract.feature_positions_for(b"not an image").is_err());
+    assert_eq!(
+        contract.suffix_with_end_marker("caption"),
+        "[IMG_END]caption"
+    );
+    assert_eq!(
+        contract.suffix_with_end_marker("[IMG_END]caption"),
+        "[IMG_END]caption"
+    );
+}
+
+#[test]
 fn paired_native_context_uses_model_authority_and_real_media_positions_at_length_boundary()
 -> anyhow::Result<()> {
     let image = include_bytes!("../../../nxrt-preprocess/tests/fixtures/clip_pillow/wide_odd.png");
@@ -1974,7 +2004,11 @@ fn paired_native_context_uses_model_authority_and_real_media_positions_at_length
         let prepared =
             Engine::prepare_model_source(&path, &policy, None, ModelLoadControl::uncancelled())?;
         assert_eq!(
-            prepared.image_input_contract().unwrap().feature_positions,
+            prepared
+                .image_input_contract()
+                .unwrap()
+                .fixed_feature_positions()
+                .unwrap(),
             4
         );
         let mut engine = Engine::from_prepared(prepared, policy)?;
@@ -2916,7 +2950,11 @@ fn explicit_context_ceiling_counts_actual_image_features_before_native_forward_a
     let prepared =
         Engine::prepare_model_source(&path, &policy, None, ModelLoadControl::uncancelled())?;
     assert_eq!(
-        prepared.image_input_contract().unwrap().feature_positions,
+        prepared
+            .image_input_contract()
+            .unwrap()
+            .fixed_feature_positions()
+            .unwrap(),
         4
     );
     let mut engine = Engine::from_prepared(prepared, policy)?;

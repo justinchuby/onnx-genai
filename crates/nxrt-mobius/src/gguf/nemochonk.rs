@@ -6,7 +6,8 @@ use super::modern_dense::{invalid, opt_bool, opt_f64, opt_usize, validate_common
 use crate::Result;
 use crate::component::{LinearWeights, TensorBinding};
 use crate::models::nemochonk::{
-    Definition, Ffn, FfnKind, Gdp, Layer, Mixer, MoeFfn, Mqa, NemoChonk, Norm, Stream,
+    Definition, Ffn, FfnKind, Gdp, Layer, Mixer, MoeFfn, Mqa, MtpBlock, NemoChonk, Norm, Stream,
+    Topology,
 };
 use nxrt_ir::DataType;
 use nxrt_loader::{GgufIndex, GgufMetadataValue as M};
@@ -28,7 +29,7 @@ fn role_rank(key: &str) -> usize {
         || role.ends_with("_norm")
         || role.ends_with("_read")
         || role.ends_with("_write")
-        || role == "ssm_a"
+        || matches!(role, "ssm_a" | "enorm" | "hnorm")
     {
         1
     } else if matches!(role, "ffn_up_exps" | "ffn_down_exps") {
@@ -121,6 +122,94 @@ fn expect_shape(t: &BTreeMap<String, TensorBinding>, key: &str, dims: &[usize]) 
 }
 
 pub(super) fn resolve(index: &GgufIndex<'_>, options: BuildOptions) -> Result<NemoChonk> {
+    resolve_for_task(index, options, false)
+}
+
+pub(super) fn resolve_mtp(index: &GgufIndex<'_>, options: BuildOptions) -> Result<NemoChonk> {
+    resolve_for_task(index, options, true)
+}
+
+pub(super) fn validate_mtp_pair(target: &GgufIndex<'_>, draft: &GgufIndex<'_>) -> Result<()> {
+    let incompatible = |key: &str| {
+        invalid(
+            key,
+            "NemoChonk target and MTP sidecar disagree; use the companion trained for the loaded target",
+        )
+    };
+    for index in [target, draft] {
+        if !matches!(
+            index.metadata.get("general.architecture"),
+            Some(M::String(P))
+        ) {
+            return Err(incompatible("general.architecture"));
+        }
+    }
+    for name in ["embedding_length", "context_length"] {
+        let key = field(name);
+        if scalar(target, &key)? != scalar(draft, &key)? {
+            return Err(incompatible(&key));
+        }
+    }
+    let key = field("block_count");
+    if scalar(target, &key)?.checked_add(1) != Some(scalar(draft, &key)?) {
+        return Err(incompatible(&key));
+    }
+    let key = "tokenizer.ggml.tokens";
+    let (Some(M::Array(a)), Some(M::Array(b))) =
+        (target.metadata.get(key), draft.metadata.get(key))
+    else {
+        return Err(incompatible(key));
+    };
+    if a.len() != b.len() {
+        return Err(incompatible(key));
+    }
+    let rows = |index: &GgufIndex<'_>, name: &str| {
+        let tensor = index.tensors.get(name).ok_or_else(|| incompatible(name))?;
+        let shape = tensor
+            .decoded_shape
+            .as_deref()
+            .unwrap_or(&tensor.storage.shape);
+        let hidden = scalar(index, &field("embedding_length"))?;
+        let (leading, &[vocab, width]) = shape
+            .split_last_chunk::<2>()
+            .ok_or_else(|| incompatible(name))?;
+        if leading.iter().all(|&d| d == 1) && width == hidden {
+            Ok(vocab)
+        } else {
+            Err(incompatible(name))
+        }
+    };
+    let target_embeddings = rows(target, "token_embd.weight")?;
+    let draft_embeddings = rows(draft, "token_embd.weight")?;
+    let target_logits = rows(target, "output.weight")?;
+    let draft_logits = rows(draft, "output.weight")?;
+    if draft_embeddings < a.len()
+        || target_embeddings < a.len()
+        || target_logits > draft_embeddings
+        || draft_logits > target_embeddings.min(draft_embeddings)
+        || draft_logits != target_logits
+    {
+        return Err(invalid(
+            "MTP token ranges",
+            format!(
+                "token table has {} IDs; target embedding/logits have {target_embeddings}/{target_logits} rows, draft has {draft_embeddings}/{draft_logits}; use the matching standalone draft with the same output token range",
+                a.len(),
+            ),
+        ));
+    }
+    for (x, y) in a.iter().zip(b.iter()) {
+        if !matches!((x?, y?), (M::String(x), M::String(y)) if x == y) {
+            return Err(incompatible(key));
+        }
+    }
+    Ok(())
+}
+
+fn resolve_for_task(
+    index: &GgufIndex<'_>,
+    options: BuildOptions,
+    draft: bool,
+) -> Result<NemoChonk> {
     let layers = validate_common_header(index, P, options)?;
     if options.cache_dtype != DataType::Float32 {
         return Err(invalid(
@@ -131,10 +220,15 @@ pub(super) fn resolve(index: &GgufIndex<'_>, options: BuildOptions) -> Result<Ne
             ),
         ));
     }
-    if opt_usize(index, &field("nextn_predict_layers"))?.is_some_and(|n| n != 0) {
+    let nextn = opt_usize(index, &field("nextn_predict_layers"))?.unwrap_or(0);
+    if nextn != usize::from(draft) || (draft && layers < 2) {
         return Err(invalid(
             &field("nextn_predict_layers"),
-            "NemoChonk MTP is not supported; load the base decoder shards without the MTP head",
+            if draft {
+                "expected a single trailing MTP block after the trunk inventory; supply the standalone NemoChonk MTP sidecar"
+            } else {
+                "the decoder task does not load MTP weights; pass the base shards as the decoder and load the MTP sidecar separately"
+            },
         ));
     }
     if index.tensors.len() > options.max_tensors {
@@ -201,10 +295,23 @@ pub(super) fn resolve(index: &GgufIndex<'_>, options: BuildOptions) -> Result<Ne
     }
     let lanes = scalar(index, &field("hyper_connection.count"))?;
     positive(&field("hyper_connection.count"), lanes)?;
-    let head = required(&tensors, "hc_head_read.weight")?;
-    expect_shape(&tensors, &head, &[lanes])?;
-    let output_norm = rms_norm(&tensors, "output_norm")?;
-    expect_shape(&tensors, &output_norm.scale, &[hidden])?;
+    let trunk_head = if draft {
+        if tensors.contains_key("blk.0.attn_norm.weight")
+            || tensors.contains_key("output_norm.weight")
+        {
+            return Err(invalid(
+                "MTP inventory",
+                "supply the standalone NemoChonk MTP sidecar, not an inline trunk-and-draft GGUF",
+            ));
+        }
+        None
+    } else {
+        let head = required(&tensors, "hc_head_read.weight")?;
+        expect_shape(&tensors, &head, &[lanes])?;
+        let output_norm = rms_norm(&tensors, "output_norm")?;
+        expect_shape(&tensors, &output_norm.scale, &[hidden])?;
+        Some((head, output_norm))
+    };
 
     let experts = positive(
         &field("expert_count"),
@@ -324,16 +431,12 @@ pub(super) fn resolve(index: &GgufIndex<'_>, options: BuildOptions) -> Result<Ne
     let steps = 3;
     let value = inner / groups;
 
-    let mut resolved = Vec::with_capacity(layers);
-    for i in 0..layers {
+    let mut resolved = Vec::with_capacity(if draft { 0 } else { layers });
+    let mut draft_block = None;
+    for i in (if draft { layers - 1 } else { 0 })..layers {
         let stem = format!("blk.{i}");
         let attn_norm = rms_norm(&tensors, &format!("{stem}.attn_norm"))?;
         expect_shape(&tensors, &attn_norm.scale, &[hidden])?;
-        let attn_stream = streams(&tensors, &format!("{stem}.hc_attn"))?;
-        for key in [&attn_stream.read, &attn_stream.write] {
-            expect_shape(&tensors, key, &[lanes])?;
-        }
-        expect_shape(&tensors, &attn_stream.mix, &[lanes, lanes])?;
 
         let kv = optional_layer_integer(index, &field("attention.head_count_kv"), i, layers)?
             .ok_or_else(|| {
@@ -342,7 +445,7 @@ pub(super) fn resolve(index: &GgufIndex<'_>, options: BuildOptions) -> Result<Ne
                     "NemoChonk requires per-layer mixer inventory",
                 )
             })?;
-        let mixer = if kv == 0 {
+        let mixer = if kv == 0 && !draft {
             let q = linear(&tensors, &format!("{stem}.attn_q"))?;
             let k = linear(&tensors, &format!("{stem}.attn_k"))?;
             let v = linear(&tensors, &format!("{stem}.attn_v"))?;
@@ -465,16 +568,14 @@ pub(super) fn resolve(index: &GgufIndex<'_>, options: BuildOptions) -> Result<Ne
                 "layer declares both dense and routed FFN; retain a single explicit FFN topology",
             ));
         }
+        if draft && (dense_ff != 0 || expert_ff == 0) {
+            return Err(invalid(&stem, "MTP requires one latent routed FFN"));
+        }
         let ffn = if dense_ff == 0 && expert_ff == 0 {
             None
         } else {
             let n = rms_norm(&tensors, &format!("{stem}.ffn_norm"))?;
             expect_shape(&tensors, &n.scale, &[hidden])?;
-            let stream = streams(&tensors, &format!("{stem}.hc_ffn"))?;
-            for key in [&stream.read, &stream.write] {
-                expect_shape(&tensors, key, &[lanes])?;
-            }
-            expect_shape(&tensors, &stream.mix, &[lanes, lanes])?;
             if dense_ff > 0 {
                 let up = linear(&tensors, &format!("{stem}.ffn_up"))?;
                 let down = linear(&tensors, &format!("{stem}.ffn_down"))?;
@@ -482,12 +583,10 @@ pub(super) fn resolve(index: &GgufIndex<'_>, options: BuildOptions) -> Result<Ne
                 expect_shape(&tensors, &down.weight, &[hidden, dense_ff])?;
                 Some(Ffn {
                     norm: n,
-                    stream,
+                    stream: resolved_stream(&tensors, &format!("{stem}.hc_ffn"), lanes)?,
                     kind: FfnKind::Dense { up, down },
                 })
             } else {
-                let shortcut = required(&tensors, &format!("{stem}.hc_moe_read.weight"))?;
-                expect_shape(&tensors, &shortcut, &[lanes])?;
                 let pre = rms_norm(&tensors, &format!("{stem}.ffn_pre_exp_norm"))?;
                 let routed = rms_norm(&tensors, &format!("{stem}.ffn_routed_norm"))?;
                 expect_shape(&tensors, &pre.scale, &[hidden])?;
@@ -508,28 +607,65 @@ pub(super) fn resolve(index: &GgufIndex<'_>, options: BuildOptions) -> Result<Ne
                 expect_shape(&tensors, &down, &[experts, latent, expert_ff])?;
                 expect_shape(&tensors, &shared_up.weight, &[expert_ff, hidden])?;
                 expect_shape(&tensors, &shared_down.weight, &[hidden, expert_ff])?;
+                let moe = MoeFfn {
+                    pre,
+                    routed,
+                    router,
+                    selection_bias,
+                    latent_down,
+                    latent_up,
+                    up,
+                    down,
+                    shared_up,
+                    shared_down,
+                };
+                if draft {
+                    let Mixer::Mqa(mixer) = mixer else {
+                        return Err(invalid(&stem, "MTP requires multi-query attention"));
+                    };
+                    let nextn = format!("{stem}.nextn");
+                    let embed_norm = rms_norm(&tensors, &format!("{nextn}.enorm"))?;
+                    let hidden_norm = rms_norm(&tensors, &format!("{nextn}.hnorm"))?;
+                    let output_norm = rms_norm(&tensors, &format!("{nextn}.shared_head_norm"))?;
+                    for norm in [&embed_norm, &hidden_norm, &output_norm] {
+                        expect_shape(&tensors, &norm.scale, &[hidden])?;
+                    }
+                    let projection = linear(&tensors, &format!("{nextn}.eh_proj"))?;
+                    expect_shape(
+                        &tensors,
+                        &projection.weight,
+                        &[
+                            hidden,
+                            checked_product("MTP concatenated hidden", hidden, 2)?,
+                        ],
+                    )?;
+                    draft_block = Some(Box::new(MtpBlock {
+                        embed_norm,
+                        hidden_norm,
+                        projection,
+                        attn_norm,
+                        mixer,
+                        ffn_norm: n,
+                        moe,
+                        output_norm,
+                    }));
+                    continue;
+                }
+                let shortcut = required(&tensors, &format!("{stem}.hc_moe_read.weight"))?;
+                expect_shape(&tensors, &shortcut, &[lanes])?;
                 Some(Ffn {
                     norm: n,
-                    stream,
-                    kind: FfnKind::Moe(Box::new(MoeFfn {
+                    stream: resolved_stream(&tensors, &format!("{stem}.hc_ffn"), lanes)?,
+                    kind: FfnKind::Moe {
+                        block: Box::new(moe),
                         shortcut,
-                        pre,
-                        routed,
-                        router,
-                        selection_bias,
-                        latent_down,
-                        latent_up,
-                        up,
-                        down,
-                        shared_up,
-                        shared_down,
-                    })),
+                    },
                 })
             }
         };
         resolved.push(Layer {
             attn_norm,
-            attn_stream,
+            attn_stream: resolved_stream(&tensors, &format!("{stem}.hc_attn"), lanes)?,
             mixer,
             ffn,
         });
@@ -558,10 +694,32 @@ pub(super) fn resolve(index: &GgufIndex<'_>, options: BuildOptions) -> Result<Ne
         moe_norm,
         bias_logit: bias_space,
         embedding,
-        output_norm,
         output,
-        head,
-        layers: resolved,
+        topology: if let Some((head, output_norm)) = trunk_head {
+            Topology::Trunk {
+                head,
+                output_norm,
+                layers: resolved,
+            }
+        } else {
+            Topology::Draft(
+                draft_block
+                    .ok_or_else(|| invalid("MTP topology", "missing resolved draft block"))?,
+            )
+        },
         tensors,
     })
+}
+
+fn resolved_stream(
+    tensors: &BTreeMap<String, TensorBinding>,
+    stem: &str,
+    lanes: usize,
+) -> Result<Stream> {
+    let stream = streams(tensors, stem)?;
+    for key in [&stream.read, &stream.write] {
+        expect_shape(tensors, key, &[lanes])?;
+    }
+    expect_shape(tensors, &stream.mix, &[lanes, lanes])?;
+    Ok(stream)
 }

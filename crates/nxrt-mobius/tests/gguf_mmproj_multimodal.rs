@@ -687,6 +687,7 @@ fn vision_mmproj_families_execute_on_native_cpu() {
         let mut b = MmprojBuilder::new();
         b.bool("clip.has_vision_encoder", true);
         b.str("clip.vision.projector_type", "pixtral");
+        b.str("clip.vision.image_resize_algo", "bicubic_opencv");
         b.u32("clip.vision.image_size", img as u32);
         b.u32("clip.vision.patch_size", patch as u32);
         b.u32("clip.vision.embedding_length", h as u32);
@@ -715,6 +716,36 @@ fn vision_mmproj_families_execute_on_native_cpu() {
         b.add_zeros("mm.2.bias", &[proj]);
         b.add_ones("v.token_embd.img_break", &[proj]);
         run_vision_case("pixtral", &b, img, 5, proj);
+
+        let dir = tempfile::tempdir().unwrap();
+        let (policy, opened) = b.build_source(dir.path(), "pixtral-rectangle.gguf");
+        let source = opened.admit_and_map(policy.clone(), || Ok(())).unwrap();
+        let index = source.gguf_index().unwrap();
+        let vision = clip::build(&index, opts()).unwrap();
+        assert!(vision.unpadded.is_some());
+        let mut session = InferenceSession::builder()
+            .model_graph_with_keyed_weights(
+                vision.model.artifact.graph,
+                vec![KeyedWeightFile::gguf_source(source)],
+            )
+            .external_weight_mapping_admission(policy)
+            .device(DevicePreference::Cpu)
+            .build()
+            .unwrap();
+        for (width, height, rows, separator) in
+            [(img, img / 2, 2, None), (img / 2, img, 3, Some(1))]
+        {
+            let pixels: Vec<_> = (0..3 * width * height)
+                .map(|i| (i % 17) as f32 * 0.1)
+                .collect();
+            let input = Tensor::from_f32(&[1, 3, height, width], &pixels).unwrap();
+            let out = session.run(&[("pixel_values", &input)]).unwrap();
+            assert_eq!(out[0].shape, [rows, proj]);
+            for (row, values) in out[0].to_vec_f32().chunks_exact(proj).enumerate() {
+                assert!(values.iter().all(|v| v.is_finite()));
+                assert_eq!(values.iter().all(|&v| v == 1.0), separator == Some(row));
+            }
+        }
     }
 
     // 5. InternVL (CLS prefix + LayerScale ls1/ls2 + 2x2 pixel-shuffle + mm.0 LN + mm.1/mm.3 MLP)

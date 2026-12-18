@@ -158,6 +158,47 @@ pub fn build_qwen4_mtp_sidecar(
     )
 }
 
+/// Lower a standalone NemoChonk MTP sidecar to a draft decoder with
+/// token IDs and normalized target hidden rows as its sequence inputs.
+pub fn build_nemochonk_mtp_sidecar(
+    group: &AdmittedGgufGroup<'_>,
+    options: BuildOptions,
+    logits_indices: Option<&str>,
+) -> Result<BuiltModel> {
+    let index = &group.index().index;
+    if !matches!(
+        index.metadata.get("general.architecture"),
+        Some(nxrt_loader::GgufMetadataValue::String("nemochonk"))
+    ) {
+        return Err(MobiusError::InvalidArgument(
+            "NemoChonk MTP requires a sidecar declaring general.architecture=nemochonk".into(),
+        ));
+    }
+    let module = nemochonk::resolve_mtp(index, options)?;
+    let mut model = module.build_mtp(
+        crate::models::decoder::TaskOptions {
+            sequence_source: nxrt_metadata::SequenceInputKind::TokenIds,
+            context_limit: options.context_limit,
+        },
+        crate::builder::Limits {
+            max_nodes: options.max_nodes,
+            max_inline_bytes: options.max_inline_bytes,
+        },
+        logits_indices,
+    )?;
+    package_gguf_functions(&mut model.graph)?;
+    Ok(model)
+}
+
+/// Validate the token and hidden-row boundary before pairing a NemoChonk
+/// target with a standalone draft. Shape alone cannot identify a token table.
+pub fn validate_nemochonk_mtp_pair(
+    target: &nxrt_loader::GgufIndex<'_>,
+    draft: &nxrt_loader::GgufIndex<'_>,
+) -> Result<()> {
+    nemochonk::validate_mtp_pair(target, draft)
+}
+
 /// Build the actual architecture from one canonically admitted complete source group.
 /// Original payload owners, shared split encoding and scalar-role checks stay
 /// coupled to this group. For no-payload graph tooling use inspect_headers.
@@ -510,6 +551,11 @@ impl ResolvedDecoder {
         }
     }
 
+    /// Whether this task can produce target hidden rows without a padded verify graph.
+    pub fn supports_unpadded_mtp_hidden(&self) -> bool {
+        matches!(&self.model, ResolvedKind::NemoChonk(_))
+    }
+
     /// A declared index port selects query rows before the vocabulary
     /// projection. Supply an INT64 vector of query-relative indices, in
     /// output order. The default build returns every query row.
@@ -692,7 +738,9 @@ impl ResolvedDecoder {
             }
             ResolvedKind::Rwkv(module) => module.build(task, limits, logits_indices_input),
             ResolvedKind::DsaMhc(module) => module.build(task, limits, logits_indices_input),
-            ResolvedKind::NemoChonk(module) => module.build(task, limits, logits_indices_input),
+            ResolvedKind::NemoChonk(module) => {
+                module.build(task, limits, logits_indices_input, extras.export_mtp_hidden)
+            }
             ResolvedKind::Encoder(_) | ResolvedKind::WavTokenizer(_) => {
                 return Err(MobiusError::InvalidArgument(
                     "non-causal encoder / masked diffusion / wavtokenizer GGUF requires build_encoder() or build_wavtokenizer() rather than the causal KV-cached decoder task".into(),

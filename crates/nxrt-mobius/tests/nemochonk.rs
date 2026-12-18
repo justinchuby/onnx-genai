@@ -87,6 +87,14 @@ impl Fixture {
         }
         self.facts.push((k.into(), 9, b));
     }
+    fn token_table(&mut self) {
+        let mut table = 8u32.to_le_bytes().to_vec();
+        table.extend_from_slice(&10u64.to_le_bytes());
+        for id in 0..10 {
+            table.extend(wire::string(&format!("token_{id}")));
+        }
+        self.facts.push(("tokenizer.ggml.tokens".into(), 9, table));
+    }
     fn tensor(&mut self, k: &str, shape: &[usize], values: &[f32]) {
         assert_eq!(values.len(), shape.iter().product::<usize>(), "{k}");
         self.tensors.push((
@@ -212,11 +220,147 @@ impl Fixture {
             }
         }
     }
+
+    fn mtp(&mut self) {
+        self.facts.retain(|(key, ..)| {
+            !matches!(
+                key.as_str(),
+                "nemochonk.block_count"
+                    | "nemochonk.attention.head_count_kv"
+                    | "nemochonk.feed_forward_length"
+                    | "nemochonk.expert_feed_forward_length"
+            )
+        });
+        self.uint("nemochonk.block_count", 4);
+        self.uint("nemochonk.nextn_predict_layers", 1);
+        self.array("nemochonk.attention.head_count_kv", &[0, 1, 0, 1]);
+        self.array("nemochonk.feed_forward_length", &[12, 0, 0, 0]);
+        self.array("nemochonk.expert_feed_forward_length", &[0, 32, 32, 32]);
+        self.data("token_embd.weight", &[10, 8], 1, 0.1);
+        self.data("output.weight", &[10, 8], 2, 0.1);
+        self.mqa(3);
+        self.moe(3);
+        self.tensors.retain(|(key, ..)| !key.contains(".hc_"));
+        self.norm("blk.3.attn_norm", 8, false);
+        self.norm("blk.3.nextn.enorm", 8, false);
+        self.norm("blk.3.nextn.hnorm", 8, false);
+        self.norm("blk.3.nextn.shared_head_norm", 8, false);
+        self.linear("blk.3.nextn.eh_proj", 8, 16, 314);
+        for (_, _, shape, _) in &mut self.tensors {
+            while shape.len() < 4 {
+                shape.insert(0, 1);
+            }
+        }
+    }
     fn write(&self, dir: &Path) -> Vec<u8> {
         let b = wire::container(&self.facts, &self.tensors);
         std::fs::write(dir.join("source.gguf"), &b).unwrap();
         b
     }
+}
+
+#[test]
+fn nemo_mtp_rejects_proposals_outside_the_target_token_table() {
+    let mut target = Fixture::new();
+    target.model();
+    target.token_table();
+    let mut draft = Fixture::new();
+    draft.mtp();
+    draft.token_table();
+    let target_bytes = wire::container(&target.facts, &target.tensors);
+    let target = nxrt_loader::gguf_index(&target_bytes, target_bytes.len() as u64).unwrap();
+    let bytes = wire::container(&draft.facts, &draft.tensors);
+    let compatible = nxrt_loader::gguf_index(&bytes, bytes.len() as u64).unwrap();
+    gguf::validate_nemochonk_mtp_pair(&target, &compatible).unwrap();
+    draft.tensors.retain(|(name, ..)| name != "output.weight");
+    draft.data("output.weight", &[11, 8], 7, 0.1);
+    let bytes = wire::container(&draft.facts, &draft.tensors);
+    let incompatible = nxrt_loader::gguf_index(&bytes, bytes.len() as u64).unwrap();
+    let error = gguf::validate_nemochonk_mtp_pair(&target, &incompatible).unwrap_err();
+    assert!(error.to_string().contains("MTP token ranges"));
+}
+
+#[test]
+fn nemo_mtp_consumes_target_hidden_and_advances_sparse_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut f = Fixture::new();
+    f.mtp();
+    f.write(dir.path());
+    let policy = Arc::new(Mapping);
+    let source = OpenedWeightSource::open_confined(dir.path(), "source.gguf", "source.gguf")
+        .unwrap()
+        .admit_and_map(policy.clone(), || Ok(()))
+        .unwrap();
+    let group =
+        AdmittedGgufGroup::from_sources(std::slice::from_ref(&source), 1, 1024 * 1024, || Ok(()))
+            .unwrap();
+    assert!(gguf::resolve(&group, options(), None).is_err());
+    let model = gguf::build_nemochonk_mtp_sidecar(&group, options(), None).unwrap();
+    let state: Vec<_> = model
+        .decoder_abi()
+        .state_groups
+        .iter()
+        .flat_map(|group| &group.ports)
+        .map(|p| (p.input.clone(), p.output.clone()))
+        .collect();
+    let mut session = InferenceSession::builder()
+        .model_graph_with_keyed_weights(model.graph, vec![KeyedWeightFile::gguf_source(source)])
+        .external_weight_mapping_admission(policy)
+        .device(DevicePreference::Cpu)
+        .build()
+        .unwrap();
+    let empty: BTreeMap<_, _> = session
+        .inputs()
+        .iter()
+        .filter(|p| p.name.starts_with("past_"))
+        .map(|p| {
+            let shape: Vec<_> = p.shape.iter().map(|d| d.as_static().unwrap_or(0)).collect();
+            (p.name.clone(), Tensor::from_f32(&shape, &[]).unwrap())
+        })
+        .collect();
+    let outputs: Vec<_> = session.outputs().iter().map(|p| p.name.clone()).collect();
+    let mut run =
+        |start: usize, tokens: &[i64], hidden: &[f32], past: &BTreeMap<String, Tensor>| {
+            let mut inputs: Vec<_> = past
+                .iter()
+                .map(|(name, tensor)| (name.as_str(), tensor))
+                .collect();
+            let ids = Tensor::from_i64(&[1, tokens.len()], tokens).unwrap();
+            let positions: Vec<_> = (start..start + tokens.len()).map(|i| i as i64).collect();
+            let positions = Tensor::from_i64(&[1, tokens.len()], &positions).unwrap();
+            let hidden = Tensor::from_f32(&[1, tokens.len(), 8], hidden).unwrap();
+            inputs.extend([
+                ("input_ids", &ids),
+                ("position_ids", &positions),
+                ("hidden_states", &hidden),
+            ]);
+            outputs
+                .iter()
+                .cloned()
+                .zip(session.run(&inputs).unwrap())
+                .collect::<BTreeMap<_, _>>()
+        };
+    let h: Vec<_> = (0..32).map(|i| (i as f32 * 0.4).sin()).collect();
+    let prefill = run(0, &[1, 2, 3], &h[..24], &empty);
+    assert_eq!(prefill["mtp_hidden_state"].shape, [1, 3, 8]);
+    let past = state
+        .iter()
+        .map(|(input, output)| (input.clone(), prefill[output].clone()))
+        .collect();
+    let decoded = run(3, &[4], &h[24..], &past);
+    let whole = run(0, &[1, 2, 3, 4], &h, &empty);
+    assert_eq!(decoded["present_state.0.idx_k"].shape, [1, 4, 4]);
+    let next = decoded["logits"].to_vec_f32();
+    for (a, b) in next.iter().zip(&whole["logits"].to_vec_f32()[30..]) {
+        assert!(a.is_finite() && (a - b).abs() < 1e-4, "{a} vs {b}");
+    }
+    let no_hidden = run(3, &[4], &[0.0; 8], &past);
+    assert!(
+        next.iter()
+            .zip(no_hidden["logits"].to_vec_f32())
+            .any(|(a, b)| (a - b).abs() > 1e-4),
+        "draft logits must depend on target hidden rows"
+    );
 }
 
 fn options() -> BuildOptions {
@@ -279,11 +423,20 @@ fn nemo_wide_residual_gdp_sparse_mqa_and_latent_moe_execute_and_carry() {
             .all(|n| n.op_type != ai_ggml::LIGHTNING_INDEXER)
     );
     let built = resolved
-        .build(
+        .build_with_attention_mask_and_hybrid_extras(
             SequenceInputKind::TokenIds,
             Limits {
                 max_nodes: 16384,
                 max_inline_bytes: 1024 * 1024,
+            },
+            None,
+            None,
+            None,
+            false,
+            false,
+            gguf::HybridExportExtras {
+                export_mtp_hidden: true,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -360,6 +513,7 @@ fn nemo_wide_residual_gdp_sparse_mqa_and_latent_moe_execute_and_carry() {
         .map(|(k, v)| (k.as_str(), v))
         .collect::<BTreeMap<_, _>>();
     assert_eq!(map["logits"].shape, vec![1, 3, 10]);
+    assert_eq!(map["mtp_hidden_state"].shape, [1, 3, 8]);
     assert!(map["logits"].to_vec_f32().iter().all(|v| v.is_finite()));
     assert!(
         map["present_state.0.gdp_ssm"]

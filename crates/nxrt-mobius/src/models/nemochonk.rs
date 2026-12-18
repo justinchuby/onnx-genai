@@ -15,8 +15,8 @@ use crate::{
 };
 use nxrt_ir::{Attribute, DataType, TensorData, ai_ggml};
 use nxrt_metadata::{
-    DecoderAbi, KvCacheLayout, KvNamedLayout, SequenceInputKind, StateAliasing, StatePortRole,
-    StateUpdate,
+    DecoderAbi, DecoderStatePort, KvCacheLayout, KvNamedLayout, SequenceInputKind, StateAliasing,
+    StatePortRole, StateUpdate,
 };
 use std::collections::BTreeMap;
 
@@ -73,11 +73,13 @@ pub(crate) enum FfnKind {
         up: LinearWeights,
         down: LinearWeights,
     },
-    Moe(Box<MoeFfn>),
+    Moe {
+        block: Box<MoeFfn>,
+        shortcut: String,
+    },
 }
 #[derive(Clone, Debug)]
 pub(crate) struct MoeFfn {
-    pub shortcut: String,
     pub pre: Norm,
     pub routed: Norm,
     pub router: LinearWeights,
@@ -103,6 +105,28 @@ pub(crate) struct Layer {
     pub ffn: Option<Ffn>,
 }
 #[derive(Clone, Debug)]
+pub(crate) struct MtpBlock {
+    pub embed_norm: Norm,
+    pub hidden_norm: Norm,
+    pub projection: LinearWeights,
+    pub attn_norm: Norm,
+    pub mixer: Mqa,
+    pub ffn_norm: Norm,
+    pub moe: MoeFfn,
+    pub output_norm: Norm,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum Topology {
+    Trunk {
+        output_norm: Norm,
+        head: String,
+        layers: Vec<Layer>,
+    },
+    Draft(Box<MtpBlock>),
+}
+
+#[derive(Clone, Debug)]
 pub(crate) struct Definition {
     pub hidden: usize,
     pub context: usize,
@@ -127,10 +151,8 @@ pub(crate) struct Definition {
     pub moe_norm: bool,
     pub bias_logit: bool,
     pub embedding: String,
-    pub output_norm: Norm,
     pub output: String,
-    pub head: String,
-    pub layers: Vec<Layer>,
+    pub topology: Topology,
     pub tensors: BTreeMap<String, TensorBinding>,
 }
 
@@ -152,7 +174,10 @@ enum LayerPast {
 
 impl NemoChonk {
     pub(crate) fn new(def: Definition) -> Result<Self> {
-        if def.hidden == 0 || def.context == 0 || def.layers.is_empty() {
+        if def.hidden == 0
+            || def.context == 0
+            || matches!(&def.topology, Topology::Trunk { layers, .. } if layers.is_empty())
+        {
             return Err(bad(
                 "requires positive hidden/context and at least one original layer",
             ));
@@ -608,61 +633,117 @@ impl NemoChonk {
                 let x = nn::tanh_bounded_relu_squared(op, x, RELU_TANH_LIMIT)?;
                 self.linear(down)?.forward(op, x)
             }
-            FfnKind::Moe(m) => {
-                let MoeFfn {
-                    pre,
-                    routed,
-                    router,
-                    selection_bias,
-                    latent_down,
-                    latent_up,
-                    up,
-                    down,
-                    shared_up,
-                    shared_down,
-                    ..
-                } = m.as_ref();
-                let shortcut =
-                    shortcut.ok_or_else(|| bad("MoE missing separate wide-residual shortcut"))?;
-                let shortcut = self.norm(op, pre, shortcut, self.def.epsilon)?;
-                let routed_module = RoutedMlp::with_full_options(
-                    self.linear(router)?,
-                    ExpertGateUp::plain(ExpertLinear::new(self.param(up)?)?),
-                    ExpertLinear::new(self.param(down)?)?,
-                    ExpertActivation::PlainReluSquaredTanh {
-                        limit: RELU_TANH_LIMIT,
-                    },
-                    Routing {
-                        selected: self.def.selected,
-                        normalization: if self.def.moe_norm {
-                            SelectedNormalization::Sum {
-                                floor: 6.103_515_6e-5,
-                            }
-                        } else {
-                            SelectedNormalization::None
-                        },
-                        output_scale: self.def.moe_scale,
-                    },
-                    if self.def.bias_logit {
-                        RouterScore::SigmoidLogitBias
-                    } else {
-                        RouterScore::Sigmoid
-                    },
-                    Some(self.param(selection_bias)?),
-                    None,
-                    ExpertWeightPlacement::Output,
-                    Some(self.linear(latent_down)?),
-                    Some(self.linear(latent_up)?),
-                )?
-                .with_latent_output_norm(self.param(&routed.scale)?, self.def.epsilon)?;
-                let routed =
-                    routed_module.forward_with_router_input(op, shortcut.clone(), shortcut)?;
-                let shared = self.linear(shared_up)?.forward(op, x)?;
-                let shared = nn::tanh_bounded_relu_squared(op, shared, RELU_TANH_LIMIT)?;
-                let shared = self.linear(shared_down)?.forward(op, shared)?;
-                op.add(&shared, &routed)
-            }
+            FfnKind::Moe { block, .. } => self.moe(
+                op,
+                block,
+                x,
+                shortcut.ok_or_else(|| bad("MoE missing separate wide-residual shortcut"))?,
+            ),
         }
+    }
+
+    fn moe(
+        &self,
+        op: &mut OpBuilder<'_>,
+        block: &MoeFfn,
+        x: Value,
+        shortcut: Value,
+    ) -> Result<Value> {
+        let MoeFfn {
+            pre,
+            routed,
+            router,
+            selection_bias,
+            latent_down,
+            latent_up,
+            up,
+            down,
+            shared_up,
+            shared_down,
+        } = block;
+        let shortcut = self.norm(op, pre, shortcut, self.def.epsilon)?;
+        let routed_module = RoutedMlp::with_full_options(
+            self.linear(router)?,
+            ExpertGateUp::plain(ExpertLinear::new(self.param(up)?)?),
+            ExpertLinear::new(self.param(down)?)?,
+            ExpertActivation::PlainReluSquaredTanh {
+                limit: RELU_TANH_LIMIT,
+            },
+            Routing {
+                selected: self.def.selected,
+                normalization: if self.def.moe_norm {
+                    SelectedNormalization::Sum {
+                        floor: 6.103_515_6e-5,
+                    }
+                } else {
+                    SelectedNormalization::None
+                },
+                output_scale: self.def.moe_scale,
+            },
+            if self.def.bias_logit {
+                RouterScore::SigmoidLogitBias
+            } else {
+                RouterScore::Sigmoid
+            },
+            Some(self.param(selection_bias)?),
+            None,
+            ExpertWeightPlacement::Output,
+            Some(self.linear(latent_down)?),
+            Some(self.linear(latent_up)?),
+        )?
+        .with_latent_output_norm(self.param(&routed.scale)?, self.def.epsilon)?;
+        let routed = routed_module.forward_with_router_input(op, shortcut.clone(), shortcut)?;
+        let shared = self.linear(shared_up)?.forward(op, x)?;
+        let shared = nn::tanh_bounded_relu_squared(op, shared, RELU_TANH_LIMIT)?;
+        let shared = self.linear(shared_down)?.forward(op, shared)?;
+        op.add(&shared, &routed)
+    }
+
+    fn mqa_ports(
+        &self,
+        graph: &mut GraphBuilder,
+        layer: usize,
+        context: usize,
+        kv: &mut Vec<DecoderStatePort>,
+        indexer: &mut Vec<DecoderStatePort>,
+    ) -> Result<LayerPast> {
+        let append = |graph: &mut GraphBuilder, name, role| {
+            port(
+                graph,
+                layer,
+                name,
+                &[1, 1, 0, self.def.attn_dim as i64],
+                DataType::Float32,
+                PortMode::Append { max: context, role },
+            )
+        };
+        let (key, kp) = append(graph, "key", StatePortRole::Key)?;
+        let (value, vp) = append(graph, "value", StatePortRole::Value)?;
+        kv.extend([kp, vp]);
+        // All causal keys are selected when the context fits in TopK.
+        let indexer = if context > self.def.top_k {
+            let (pi, pip) = port(
+                graph,
+                layer,
+                "idx_k",
+                &[1, 0, self.def.idx_dim as i64],
+                DataType::Float32,
+                PortMode::Bounded {
+                    axis: 1,
+                    name: "past_tokens",
+                    max: context,
+                },
+            )?;
+            indexer.push(pip);
+            Some(pi)
+        } else {
+            None
+        };
+        Ok(LayerPast::Mqa {
+            key,
+            value,
+            indexer,
+        })
     }
 
     pub(crate) fn build(
@@ -670,7 +751,16 @@ impl NemoChonk {
         task: TaskOptions,
         limits: Limits,
         logits_indices: Option<&str>,
+        export_hidden: bool,
     ) -> Result<BuiltModel> {
+        let Topology::Trunk {
+            output_norm,
+            head,
+            layers,
+        } = &self.def.topology
+        else {
+            return Err(bad("use the draft task to bind an MTP head to a target"));
+        };
         let context = task.effective_context(self.def.context);
         let mut graph = GraphBuilder::new(limits);
         let tokens = graph.symbol("tokens")?;
@@ -720,7 +810,7 @@ impl NemoChonk {
         let mut kv = Vec::new();
         let mut indexer = Vec::new();
         let mut recurrent = Vec::new();
-        for (i, layer) in self.def.layers.iter().enumerate() {
+        for (i, layer) in layers.iter().enumerate() {
             let state = match &layer.mixer {
                 Mixer::Gdp(_) => {
                     let channels = self.def.groups
@@ -753,56 +843,7 @@ impl NemoChonk {
                         delta: ps,
                     }
                 }
-                Mixer::Mqa(_) => {
-                    let (pk, pkp) = port(
-                        &mut graph,
-                        i,
-                        "key",
-                        &[1, 1, 0, self.def.attn_dim as i64],
-                        DataType::Float32,
-                        PortMode::Append {
-                            max: context,
-                            role: StatePortRole::Key,
-                        },
-                    )?;
-                    let (pv, pvp) = port(
-                        &mut graph,
-                        i,
-                        "value",
-                        &[1, 1, 0, self.def.attn_dim as i64],
-                        DataType::Float32,
-                        PortMode::Append {
-                            max: context,
-                            role: StatePortRole::Value,
-                        },
-                    )?;
-                    kv.extend([pkp, pvp]);
-                    // If the entire admitted context fits in TopK, every causal
-                    // key is selected. There is no need to project or cache indexer keys.
-                    let idx = if context > self.def.top_k {
-                        let (pi, pip) = port(
-                            &mut graph,
-                            i,
-                            "idx_k",
-                            &[1, 0, self.def.idx_dim as i64],
-                            DataType::Float32,
-                            PortMode::Bounded {
-                                axis: 1,
-                                name: "past_tokens",
-                                max: context,
-                            },
-                        )?;
-                        indexer.push(pip);
-                        Some(pi)
-                    } else {
-                        None
-                    };
-                    LayerPast::Mqa {
-                        key: pk,
-                        value: pv,
-                        indexer: idx,
-                    }
-                }
+                Mixer::Mqa(_) => self.mqa_ports(&mut graph, i, context, &mut kv, &mut indexer)?,
             };
             let attn = graph
                 .ops()
@@ -811,8 +852,7 @@ impl NemoChonk {
                     self.norm(op, &layer.attn_norm, x, self.def.epsilon)
                 })?;
             let shortcut = if let Some(ffn) = &layer.ffn {
-                if let FfnKind::Moe(m) = &ffn.kind {
-                    let shortcut = &m.shortcut;
+                if let FfnKind::Moe { shortcut, .. } = &ffn.kind {
                     Some(
                         graph
                             .ops()
@@ -881,29 +921,150 @@ impl NemoChonk {
             }
         }
         let final_hidden = graph.ops().with_scope("nemochonk/head", |op| {
-            let x = self.read(op, &streams, &self.def.head)?;
-            self.norm(op, &self.def.output_norm, x, self.def.epsilon)
+            let x = self.read(op, &streams, head)?;
+            self.norm(op, output_norm, x, self.def.epsilon)
         })?;
-        let logits = graph.ops().with_scope("nemochonk/logits", |op| {
-            let x = if let Some(idx) = &logits_indices {
+        let logits = self.project_logits(&mut graph, &final_hidden, logits_indices.as_ref())?;
+        graph.output("logits", &logits)?;
+        if export_hidden {
+            graph.output("mtp_hidden_state", &final_hidden)?;
+        }
+        for (name, value) in outputs {
+            graph.output(&name, &value)?;
+        }
+        let decoder = DecoderAbi {
+            sequence_source: Some(task.sequence_source),
+            token_input: (input_name == "input_ids").then(|| input_name.into()),
+            inputs_embeds_input: (input_name == "inputs_embeds").then(|| input_name.into()),
+            position_ids_input: Some("position_ids".into()),
+            logits_indices_input: logits_name,
+            logits_output: Some("logits".into()),
+            hidden_output: export_hidden.then(|| "mtp_hidden_state".into()),
+            ..DecoderAbi::default()
+        };
+        self.finish(graph, decoder, context, kv, indexer, recurrent)
+    }
+
+    fn project_logits(
+        &self,
+        graph: &mut GraphBuilder,
+        hidden: &Value,
+        indices: Option<&Value>,
+    ) -> Result<Value> {
+        graph.ops().with_scope("nemochonk/logits", |op| {
+            let x = if let Some(idx) = indices {
                 op.onnx(
                     "Gather",
-                    &[Input::Value(&final_hidden), Input::Value(idx)],
+                    &[Input::Value(hidden), Input::Value(idx)],
                     &[("axis", Attribute::Int(1))],
                 )?
             } else {
-                final_hidden
+                hidden.clone()
             };
             self.linear(&LinearWeights {
                 weight: self.def.output.clone(),
                 bias: None,
             })?
             .forward(op, x)
+        })
+    }
+
+    pub(crate) fn build_mtp(
+        &self,
+        task: TaskOptions,
+        limits: Limits,
+        logits_indices: Option<&str>,
+    ) -> Result<BuiltModel> {
+        let Topology::Draft(block) = &self.def.topology else {
+            return Err(bad(
+                "supply the standalone MTP sidecar, not the target decoder",
+            ));
+        };
+        let context = task.effective_context(self.def.context);
+        let mut graph = GraphBuilder::new(limits);
+        let tokens = graph.symbol("tokens")?;
+        let ids = graph.input("input_ids", DataType::Int64, vec![1.into(), tokens])?;
+        let hidden = graph.input(
+            "hidden_states",
+            DataType::Float32,
+            vec![1.into(), tokens, self.def.hidden.into()],
+        )?;
+        graph.input("position_ids", DataType::Int64, vec![1.into(), tokens])?;
+        let logits_rows = logits_indices
+            .map(|name| {
+                let rows = graph.symbol("logits_rows")?;
+                graph.input(name, DataType::Int64, vec![rows])
+            })
+            .transpose()?;
+        let mut kv = Vec::new();
+        let mut indexer = Vec::new();
+        let LayerPast::Mqa {
+            key,
+            value,
+            indexer: past_idx,
+        } = self.mqa_ports(&mut graph, 0, context, &mut kv, &mut indexer)?
+        else {
+            return Err(bad("MTP block requires MQA state"));
+        };
+        let (final_hidden, nk, nv, ni) = graph.ops().with_scope("nemochonk/mtp", |op| {
+            let x = nn::read_parameter_rows(
+                op,
+                &self.param(&self.def.embedding)?,
+                &ids,
+                DataType::Float32,
+            )?;
+            let x = self.norm(op, &block.embed_norm, x, self.def.epsilon)?;
+            let h = self.norm(op, &block.hidden_norm, hidden, self.def.epsilon)?;
+            let xh = op.onnx(
+                "Concat",
+                &[Input::Value(&x), Input::Value(&h)],
+                &[("axis", Attribute::Int(-1))],
+            )?;
+            let x = self.linear(&block.projection)?.forward(op, xh)?;
+            let a = self.norm(op, &block.attn_norm, x.clone(), self.def.epsilon)?;
+            let (a, nk, nv, ni) =
+                self.mqa(op, &block.mixer, &a, &key, &value, past_idx.as_ref())?;
+            let residual = op.add(&x, &a)?;
+            let f = self.norm(op, &block.ffn_norm, residual.clone(), self.def.epsilon)?;
+            let f = self.moe(op, &block.moe, f, x)?;
+            let x = op.add(&residual, &f)?;
+            Ok((
+                self.norm(op, &block.output_norm, x, self.def.epsilon)?,
+                nk,
+                nv,
+                ni,
+            ))
         })?;
+        let logits = self.project_logits(&mut graph, &final_hidden, logits_rows.as_ref())?;
         graph.output("logits", &logits)?;
-        for (name, value) in outputs {
-            graph.output(&name, &value)?;
+        graph.output("mtp_hidden_state", &final_hidden)?;
+        graph.output("present.0.key", &nk)?;
+        graph.output("present.0.value", &nv)?;
+        if let Some(ni) = ni {
+            graph.output("present_state.0.idx_k", &ni)?;
         }
+        let decoder = DecoderAbi {
+            sequence_source: Some(SequenceInputKind::TokenIds),
+            token_input: Some("input_ids".into()),
+            inputs_embeds_input: Some("hidden_states".into()),
+            position_ids_input: Some("position_ids".into()),
+            logits_indices_input: logits_indices.map(str::to_owned),
+            logits_output: Some("logits".into()),
+            hidden_output: Some("mtp_hidden_state".into()),
+            ..DecoderAbi::default()
+        };
+        self.finish(graph, decoder, context, kv, indexer, Vec::new())
+    }
+
+    fn finish(
+        &self,
+        graph: GraphBuilder,
+        mut decoder: DecoderAbi,
+        context: usize,
+        kv: Vec<DecoderStatePort>,
+        indexer: Vec<DecoderStatePort>,
+        recurrent: Vec<DecoderStatePort>,
+    ) -> Result<BuiltModel> {
         let mut groups = Vec::new();
         if !kv.is_empty() {
             groups.push(group("kv_cache".into(), kv, true));
@@ -930,22 +1091,13 @@ impl NemoChonk {
                 }
             }
         }
-        let decoder = DecoderAbi {
-            sequence_source: Some(task.sequence_source),
-            token_input: (input_name == "input_ids").then(|| input_name.into()),
-            inputs_embeds_input: (input_name == "inputs_embeds").then(|| input_name.into()),
-            position_ids_input: Some("position_ids".into()),
-            logits_indices_input: logits_name,
-            logits_output: Some("logits".into()),
-            kv_layout: (!kv_inputs.is_empty())
-                .then_some(KvCacheLayout::Named(KvNamedLayout::HeadMajorBnsh)),
-            kv_inputs: (!kv_inputs.is_empty()).then_some(kv_inputs),
-            kv_outputs: (!kv_outputs.is_empty()).then_some(kv_outputs),
-            state_pairs: (!pairs.is_empty()).then_some(pairs),
-            state_groups: groups,
-            aliasing: Some(StateAliasing::Forbidden),
-            ..DecoderAbi::default()
-        };
+        decoder.kv_layout =
+            (!kv_inputs.is_empty()).then_some(KvCacheLayout::Named(KvNamedLayout::HeadMajorBnsh));
+        decoder.kv_inputs = (!kv_inputs.is_empty()).then_some(kv_inputs);
+        decoder.kv_outputs = (!kv_outputs.is_empty()).then_some(kv_outputs);
+        decoder.state_pairs = (!pairs.is_empty()).then_some(pairs);
+        decoder.state_groups = groups;
+        decoder.aliasing = Some(StateAliasing::Forbidden);
         Ok(BuiltModel {
             graph: graph.finish()?,
             decoder,

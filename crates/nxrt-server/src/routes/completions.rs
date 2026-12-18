@@ -832,6 +832,7 @@ async fn prepare_chat_input(
         let (before, after) = render_verified_image_chunks(request, &context).map_err(|e| {
             ApiError::invalid_request(format!("model image template contract: {e:#}"))
         })?;
+        let after = contract.suffix_with_end_marker(&after);
         let mut ids = handle
             .tokenizer
             .encode_with_options(
@@ -859,24 +860,19 @@ async fn prepare_chat_input(
                     ))
                 })?,
         );
-        let positions = ids
-            .len()
-            .checked_add(contract.feature_positions)
-            .ok_or_else(|| {
-                ApiError::invalid_request("image-expanded prompt position count overflow")
-            })?;
         let maximum = nxrt_engine::multimodal::expansion_token_budget(
             handle.model_max_context,
             media_reservation,
         )
         .map_err(|e| ApiError::invalid_request(format!("image context admission: {e:#}")))?;
-        if positions > maximum {
+        if ids.len() > maximum {
             return Err(ApiError::invalid_request(format!(
-                "structured image prompt executes {positions} positions, above its {maximum}-position prompt budget; shorten the text or output budget"
+                "structured image prompt text requires {} positions, above its {maximum}-position prompt budget; shorten the text or output budget",
+                ids.len(),
             )));
         }
         let textual_prefill = format!("{before}{after}");
-        let mut prepared = prepare_generate_request_with_prompt(
+        let prepared = prepare_generate_request_with_prompt(
             request,
             &handle.tokenizer,
             &context,
@@ -888,7 +884,6 @@ async fn prepare_chat_input(
         .map_err(|e| {
             ApiError::invalid_request(format!("prepare actual structured image chunks: {e:#}"))
         })?;
-        prepared.prompt_tokens = positions;
         (prepared, Some(insertion))
     } else {
         (
@@ -1851,7 +1846,7 @@ async fn preprocess_chat_images(
     let images = crate::media_input::fetch_images(image_urls)
         .await
         .map_err(|err| ApiError::invalid_request(format!("invalid image input: {err:#}")))?;
-    if spec.structured_span().is_some() {
+    if let Some(contract) = spec.structured_span() {
         let insertion = insertion.ok_or_else(|| {
             ApiError::invalid_request(
                 "prepared image input lost its verified structured template boundary",
@@ -1866,6 +1861,21 @@ async fn preprocess_chat_images(
                 "structured paired image workflow accepts exactly one image per request",
             ));
         }
+        let features = contract
+            .feature_positions_for(&image)
+            .map_err(|e| ApiError::invalid_request(format!("resolve image feature grid: {e:#}")))?;
+        let positions = prepared
+            .prompt_tokens
+            .checked_add(features)
+            .ok_or_else(|| {
+                ApiError::invalid_request("image-expanded prompt position count overflow")
+            })?;
+        if positions > max_prompt_tokens {
+            return Err(ApiError::invalid_request(format!(
+                "structured image prompt needs {positions} positions including {features} image features, above its {max_prompt_tokens}-position budget; shorten the text or output budget, or use a smaller image"
+            )));
+        }
+        prepared.prompt_tokens = positions;
         return MultimodalInput::from_structured_image(spec, image, insertion)
             .map_err(|e| ApiError::invalid_request(format!("bind structured image span: {e:#}")));
     }
@@ -5567,6 +5577,7 @@ pub(super) fn render_model_media_preview(
         default_reasoning_effort,
     };
     let (before, after) = render_verified_image_chunks(request, &context)?;
+    let after = contract.suffix_with_end_marker(&after);
     let prefix = handle.tokenizer.encode_with_options(
         &before,
         nxrt_model_io::TokenizationOptions {
@@ -5585,8 +5596,11 @@ pub(super) fn render_model_media_preview(
         .len()
         .checked_add(suffix.len())
         .context("preview text token count overflow")?;
+    let feature_positions = contract.fixed_feature_positions().context(
+        "unpadded image preview needs the resolved image dimensions; submit the image to chat completions for exact context admission",
+    )?;
     let prompt_positions = text_tokens
-        .checked_add(contract.feature_positions)
+        .checked_add(feature_positions)
         .context("preview expanded image position count overflow")?;
     Ok(Some(MediaPromptPreview {
         prompt: format!("{before}{MEDIA_PREVIEW_MARKER}{after}"),
@@ -5596,7 +5610,7 @@ pub(super) fn render_model_media_preview(
             byte_offset: before.len(),
             marker_bytes: MEDIA_PREVIEW_MARKER.len(),
             token_boundary: prefix.len(),
-            feature_positions: contract.feature_positions,
+            feature_positions,
         }],
         text_tokens,
         prompt_positions,
