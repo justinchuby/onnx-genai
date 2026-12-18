@@ -1,14 +1,11 @@
 //! Compatibility at the boundary of the packed 1.0 encoder. Keep declared
 //! IDs, request-scoped regex work and split order outside the packed model.
-use super::{DecodeStage, Encoding, TokenizationOptions};
-use crate::{GgufModel, gguf_tokenizer::Whitespace};
+use super::{DecodeStage, Encoding, TokenizationOptions, components, stages::Stages};
+use crate::tokenizer::gguf::{GgufModel, Whitespace};
 use ahash::AHashMap;
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::{collections::HashMap, sync::Arc};
 use tokenizers::{Result, decoders::Decode, vocab::AddedToken};
-#[path = "tokenizer_stages.rs"]
-mod stages;
-use stages::Stages;
 
 #[derive(Clone)]
 pub(super) struct Extended {
@@ -129,12 +126,6 @@ impl Model {
 }
 fn declared(ids: &[u32], id: u32) -> u32 {
     ids.get(id as usize).copied().unwrap_or(id)
-}
-
-// Use upstream conversion for ordinary stages and templates. This tiny
-// pipeline holds no copy of the real vocabulary or merge table.
-fn components() -> Value {
-    json!({"version":"1.0","model":{"type":"WordLevel","vocab":{"?":0},"unk_token":"?"}})
 }
 
 impl Extended {

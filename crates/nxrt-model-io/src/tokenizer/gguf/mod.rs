@@ -1,5 +1,6 @@
-//! Inference-only models declared by GGUF assets.
+//! Vocabulary import and inference-only models declared by GGUF assets.
 mod byte_bpe;
+pub(super) mod vocabulary;
 mod whitespace;
 pub(crate) use whitespace::Whitespace;
 mod sentencepiece;
@@ -7,6 +8,12 @@ pub use byte_bpe::GgufByteBpe;
 pub use sentencepiece::ScoredSentencePiece;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, ser::SerializeStruct};
 use std::collections::HashMap;
+
+pub(super) struct LoadedGgufTokenizer {
+    pub(super) tokenizer: crate::Tokenizer,
+    pub(super) facts: crate::Result<nxrt_metadata::TokenFacts>,
+    pub(super) primary_eos_token_id: Option<u32>,
+}
 
 #[derive(Clone)]
 pub enum GgufModel {

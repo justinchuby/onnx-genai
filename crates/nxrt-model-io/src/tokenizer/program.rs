@@ -1,9 +1,9 @@
 //! One immutable encoding authority per model. Standard programs use upstream
 //! inference. Model I/O owns custom models and grammar prefix policy.
 use super::TokenizationOptions;
-use crate::decoder::{DecodeStage, ReplacePattern};
-#[path = "tokenizer_extended.rs"]
+use super::decoder::{DecodeStage, ReplacePattern};
 mod extended;
+mod stages;
 use extended::Extended;
 use serde::{Serialize, Serializer};
 use serde_json::Value;
@@ -46,6 +46,12 @@ impl Serialize for TokenizerProgram {
             }
         }
     }
+}
+
+// Use upstream conversion for ordinary stages and templates. This tiny
+// pipeline holds no copy of the real vocabulary or merge table.
+fn components() -> Value {
+    serde_json::json!({"version":"1.0","model":{"type":"WordLevel","vocab":{"?":0},"unk_token":"?"}})
 }
 
 // Upstream's packed models index by numeric ID. Reject gaps and aliases

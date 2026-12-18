@@ -4,8 +4,7 @@ use nxrt_loader::{GgufMetadataValue, gguf_index};
 use nxrt_metadata::TokenizerArtifactFormat;
 use std::{fs::File, io, path::PathBuf};
 
-#[path = "gguf_vocabulary.rs"]
-mod vocabulary;
+use super::gguf::{LoadedGgufTokenizer, vocabulary};
 
 /// A resolved package asset; extensions never choose its parser.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -29,12 +28,6 @@ impl std::fmt::Debug for PreparedGgufTokenizer {
             .finish_non_exhaustive()
     }
 }
-struct LoadedGgufTokenizer {
-    tokenizer: Tokenizer,
-    facts: Result<nxrt_metadata::TokenFacts>,
-    primary_eos_token_id: Option<u32>,
-}
-
 impl TokenizerAsset {
     /// Resolve an ordinary standalone JSON file, including its legacy sidecars.
     pub fn json_file(path: impl Into<PathBuf>) -> Self {

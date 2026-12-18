@@ -158,7 +158,7 @@ invariants before editing kernels:
 
 ### Pattern 7: GGUF tokenizer & chat-template onboarding checklist (#3589, #3598, #3604)
 
-- **Byte-BPE profiles (`gguf_vocabulary.rs`):** When a new GGUF fails with
+- **Byte-BPE profiles (`tokenizer/gguf/vocabulary.rs`):** When a new GGUF fails with
   `tokenizer.ggml.pre=... has no implemented byte-BPE profile`, verify all four
   fields against `llama.cpp/src/llama-vocab.cpp` — regex (including Unicode
   combining marks `[\p{L}\p{M}]` for Tekken/Qwen3.5), `ignore_merges`, `add_bos`,

@@ -30,65 +30,15 @@ pub(super) fn hash_gguf_shared_compiler_sources(hash: &mut sha2::Sha256) {
     for (label, bytes) in nxrt_mobius::gguf::compiler_source_inputs()
         .into_iter()
         .chain(nxrt_mobius::compiler_source_inputs())
+        .chain(nxrt_model_io::tokenizer::compiler_source_inputs())
     {
         hash_compiler_source(hash, label, bytes);
     }
-    for (label, bytes) in [
-        (
-            "ir/gguf_functions.rs",
-            include_bytes!("../../../nxrt-ir/src/gguf_functions.rs").as_slice(),
-        ),
-        (
-            "model-io/gguf_vocabulary.rs",
-            include_bytes!("../../../nxrt-model-io/src/gguf_vocabulary.rs"),
-        ),
-        (
-            "model-io/gguf_tokenizer/byte_bpe.rs",
-            include_bytes!("../../../nxrt-model-io/src/gguf_tokenizer/byte_bpe.rs"),
-        ),
-        (
-            "model-io/gguf_token_attributes.rs",
-            include_bytes!("../../../nxrt-model-io/src/gguf_token_attributes.rs"),
-        ),
-        (
-            "model-io/gguf_sentencepiece_asset.rs",
-            include_bytes!("../../../nxrt-model-io/src/gguf_sentencepiece_asset.rs"),
-        ),
-        (
-            "model-io/gguf_tokenizer/sentencepiece.rs",
-            include_bytes!("../../../nxrt-model-io/src/gguf_tokenizer/sentencepiece.rs"),
-        ),
-        (
-            "model-io/gguf_tokenizer/whitespace.rs",
-            include_bytes!("../../../nxrt-model-io/src/gguf_tokenizer/whitespace.rs"),
-        ),
-        (
-            "model-io/gguf_tokenizer/mod.rs",
-            include_bytes!("../../../nxrt-model-io/src/gguf_tokenizer/mod.rs"),
-        ),
-        (
-            "model-io/decoder.rs",
-            include_bytes!("../../../nxrt-model-io/src/decoder.rs"),
-        ),
-        (
-            "model-io/tokenizer.rs",
-            include_bytes!("../../../nxrt-model-io/src/tokenizer.rs"),
-        ),
-        (
-            "model-io/tokenizer_program.rs",
-            include_bytes!("../../../nxrt-model-io/src/tokenizer_program.rs"),
-        ),
-        (
-            "model-io/tokenizer_extended.rs",
-            include_bytes!("../../../nxrt-model-io/src/tokenizer_extended.rs"),
-        ),
-        (
-            "model-io/tokenizer_stages.rs",
-            include_bytes!("../../../nxrt-model-io/src/tokenizer_stages.rs"),
-        ),
-    ] {
-        hash_compiler_source(hash, label, bytes);
-    }
+    hash_compiler_source(
+        hash,
+        "ir/gguf_functions.rs",
+        include_bytes!("../../../nxrt-ir/src/gguf_functions.rs"),
+    );
 }
 
 #[cfg(feature = "native-backend")]

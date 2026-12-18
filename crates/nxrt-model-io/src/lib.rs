@@ -3,14 +3,10 @@ mod error;
 pub use error::{ModelIoError, Result};
 mod adapter_storage;
 pub mod chat_template;
-pub mod decoder;
 pub mod gguf_inspection;
 pub mod gguf_lora;
-pub mod gguf_tokenizer;
 pub mod peft_lora;
-pub mod token_event_decode;
 pub mod tokenizer;
-pub mod tokenizer_asset;
 pub use adapter_storage::{DecodedPair, ScalarFactorStorage};
 pub use chat_template::{
     ChatMessage, ChatRole, ChatTemplate, TemplateAssistantBlock, TemplateContent,
@@ -25,6 +21,9 @@ pub use token_event_decode::{
     TokenEventPrependScheme,
 };
 pub use tokenizer::{TokenIdInventory, TokenizationOptions, Tokenizer, TokenizerProgram};
+pub use tokenizer::{
+    asset as tokenizer_asset, decoder, gguf as gguf_tokenizer, token_event_decode,
+};
 pub use tokenizer_asset::{PreparedGgufTokenizer, TokenizerAsset};
 pub mod dtype;
 pub use dtype::DataType;

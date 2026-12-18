@@ -6,9 +6,7 @@ use nxrt_loader::{GgufMetadataValue as Fact, GgufScalarType, LoaderError};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
-#[path = "gguf_token_attributes.rs"]
 mod attributes;
-#[path = "gguf_sentencepiece_asset.rs"]
 mod sentencepiece;
 
 type Facts<'a> = BTreeMap<&'a str, Fact<'a>>;
@@ -471,7 +469,7 @@ fn bpe_declared_types(
     Ok(declared)
 }
 
-pub(super) fn generation_facts_for_json(
+pub(in crate::tokenizer) fn generation_facts_for_json(
     facts: &Facts<'_>,
     tokenizer: &Tokenizer,
 ) -> (Result<nxrt_metadata::TokenFacts>, Option<u32>) {
@@ -546,7 +544,10 @@ pub(super) fn generation_facts_for_json(
     )
 }
 
-pub(super) fn load(facts: &Facts<'_>, origin: &str) -> Result<super::LoadedGgufTokenizer> {
+pub(in crate::tokenizer) fn load(
+    facts: &Facts<'_>,
+    origin: &str,
+) -> Result<super::LoadedGgufTokenizer> {
     let model = text(facts, "tokenizer.ggml.model")?;
     if model == "llama" {
         return sentencepiece::load(facts, origin);

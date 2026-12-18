@@ -1110,7 +1110,7 @@ plus strict native-engine all-target Clippy.
 use `tokenizers` 1.0 directly from crates.io. The grammar adapter shares
 the model and its declared token IDs. Model I/O handles sparse IDs, wide
 legacy template labels, prefix changes for raw grammars and bounded pattern
-matching. Its `gguf_tokenizer` module owns scored SentencePiece and the
+matching. Its `tokenizer::gguf` module owns scored SentencePiece and the
 byte-BPE token-event contract. Byte-BPE merges run in the 1.0 encoder.
 Whole-output and streaming decode share decoder stages and compiled matchers.
 

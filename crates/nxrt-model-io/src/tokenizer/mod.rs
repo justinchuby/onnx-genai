@@ -1,12 +1,45 @@
-//! Minimal Hugging Face tokenizer adapter.
+//! Tokenizer assets, encoding programs and shared decoding contracts.
+//! GGUF metadata and inference-only models live under `gguf`.
+
+pub mod asset;
+pub mod decoder;
+pub mod gguf;
+mod program;
+mod string_bound;
+pub mod token_event_decode;
 
 pub use nxrt_metadata::TokenIdInventory;
+pub use program::{ByteDecoderInfo, Encoding, TokenizerProgram};
 use std::{path::Path, sync::Arc};
 
 use crate::{ModelIoError, Result};
 use serde_json::Value;
-#[path = "tokenizer_string_bound.rs"]
-mod string_bound;
+
+/// Source inputs for the prepared GGUF identity used by Native state files and workers.
+pub fn compiler_source_inputs() -> impl IntoIterator<Item = (&'static str, &'static [u8])> {
+    macro_rules! sources {
+        ($($file:literal),+ $(,)?) => {
+            [$( (concat!("model-io/tokenizer/", $file), include_bytes!($file).as_slice()), )+]
+        };
+    }
+    sources!(
+        "asset.rs",
+        "decoder.rs",
+        "gguf/byte_bpe.rs",
+        "gguf/mod.rs",
+        "gguf/sentencepiece.rs",
+        "gguf/vocabulary.rs",
+        "gguf/vocabulary/attributes.rs",
+        "gguf/vocabulary/sentencepiece.rs",
+        "gguf/whitespace.rs",
+        "mod.rs",
+        "program.rs",
+        "program/extended.rs",
+        "program/stages.rs",
+        "string_bound.rs",
+        "token_event_decode.rs",
+    )
+}
 
 /// Load a model without adding any normalization, framing or splitting.
 pub(crate) fn model_encoder(model: Value) -> tokenizers::Result<tokenizers::Tokenizer> {
@@ -33,9 +66,6 @@ pub fn alphabet_byte(scalar: char) -> Option<u8> {
         _ => None,
     }
 }
-#[path = "tokenizer_program.rs"]
-mod program;
-pub use program::{ByteDecoderInfo, Encoding, TokenizerProgram};
 
 /// Independent controls for inserted and recognized special tokens.
 #[derive(Debug, Clone, Copy)]

@@ -1,5 +1,5 @@
 //! Ordered split and normalization adapters for legacy tokenizer documents.
-use crate::decoder::{Replace, ReplacePattern, prepend_scheme};
+use crate::tokenizer::decoder::{Replace, ReplacePattern, prepend_scheme};
 use serde_json::Value;
 use std::sync::Arc;
 use tokenizers::{
@@ -161,7 +161,7 @@ fn compile(doc: &Value, normalizer: bool, out: &mut Vec<Stage>) -> Result<()> {
             replace: doc["replace_space"] != false,
             split: doc["split"] != false,
         },
-        (false, Some("Split")) if super::super::extended_stage(doc, true, false) => {
+        (false, Some("Split")) if super::extended_stage(doc, true, false) => {
             let pattern: ReplacePattern = serde_json::from_value(doc["pattern"].clone())?;
             let regex = match pattern {
                 ReplacePattern::Regex(s) => s,
