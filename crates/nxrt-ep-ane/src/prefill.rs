@@ -170,6 +170,7 @@ pub struct MixedPrecisionProvider {
     profile: Profile,
     packed: Option<PackedTarget>,
     calibrate: bool,
+    blockwise: bool,
     admission: Option<Arc<Admission>>,
     pool: Option<Arc<ProgramPool>>,
     programs: Mutex<HashMap<BankKey, LocalProgram>>,
@@ -190,6 +191,7 @@ impl MixedPrecisionProvider {
             profile,
             packed: None,
             calibrate: false,
+            blockwise: false,
             admission: None,
             pool: None,
             programs: Mutex::default(),
@@ -200,6 +202,12 @@ impl MixedPrecisionProvider {
     /// independently owned executors of the same immutable graph.
     pub fn with_program_pool(mut self, pool: Arc<ProgramPool>) -> Self {
         self.pool = Some(pool);
+        self
+    }
+    /// Store Q4_0 banks as signed INT4 MIL constants. Compilation on a cache
+    /// miss can be expensive. Residency reservations remain FP16-sized.
+    pub fn with_blockwise_weights(mut self) -> Self {
+        self.blockwise = true;
         self
     }
     pub fn with_admission(mut self, admission: Arc<Admission>) -> Self {
@@ -322,6 +330,7 @@ impl Region {
         weights: &[nxrt_ir::TensorBytes; 3],
         tile: usize,
         decode: bool,
+        blockwise: bool,
     ) -> Result<Vec<Program>> {
         let g = ane::Graph::new();
         // A wide linear down projection can exceed the ANE compiler's
@@ -334,6 +343,15 @@ impl Region {
                             cols: std::ops::Range<usize>,
                             shape: [usize; 2]| {
                 let dims = [rows.len(), cols.len()];
+                if blockwise && self.formats[i] == Format::Q4_0 {
+                    let (codes, scales) = signed_slice(&weights[i], shape, rows, cols)?;
+                    let config = ane::BlockwiseQuantization::new(
+                        ane::WeightDataType::Int4,
+                        &scales,
+                        [dims[0], dims[1] / 32],
+                    );
+                    return g.blockwise_weights(&codes, dims, &config).map_err(error);
+                }
                 let packed = decode_slice(self.formats[i], &weights[i], shape, rows, cols)
                     .map_err(|e| error(format!("SwiGLU bank {i} {shape:?}: {e}")))?;
                 g.constant_with_bytes(bytemuck::cast_slice(&packed), dims, ane::DataType::Float16)
@@ -353,10 +371,19 @@ impl Region {
             let x = g
                 .placeholder([rows, self.k], ane::DataType::Float32)
                 .map_err(error)?;
+            // The binding's linear operator only accepts literal constants.
+            // A constexpr weight requires an explicit transposed RHS matmul.
+            let project = |x: &ane::Tensor, w: &ane::Tensor, index: usize| {
+                if blockwise && self.formats[index] == Format::Q4_0 {
+                    g.matrix_multiplication(x, w, false, true)
+                } else {
+                    g.linear(x, w, None)
+                }
+            };
             let mut sum = None;
             for (gate, up, down) in &banks {
-                let a = g.linear(&x, gate, None).map_err(error)?;
-                let b = g.linear(&x, up, None).map_err(error)?;
+                let a = project(&x, gate, 0).map_err(error)?;
+                let b = project(&x, up, 1).map_err(error)?;
                 // SiLU(a) = (a / 2) * (1 + tanh(a / 2)). On ANE this avoids
                 // the sigmoid precision loss accumulated over many residual blocks.
                 let z = g.multiplication(&a, &half).map_err(error)?;
@@ -366,7 +393,7 @@ impl Region {
                     .and_then(|v| g.multiplication(&v, &z))
                     .map_err(error)?;
                 let activation = g.multiplication(&activated, &b).map_err(error)?;
-                let partial = g.linear(&activation, down, None).map_err(error)?;
+                let partial = project(&activation, down, 2).map_err(error)?;
                 sum = Some(match sum {
                     None => partial,
                     Some(previous) => g.addition(&previous, &partial).map_err(error)?,
@@ -435,15 +462,13 @@ fn hidden_slices(hidden: usize, down: Format) -> impl Iterator<Item = std::ops::
         .map(move |start| start..hidden.min(start + width))
 }
 
-// Decode only the selected rows and block-aligned columns of the original
-// mapping. No second packed buffer or full-bank F32 materialization.
-fn decode_slice(
+fn checked_stride(
     format: Format,
     src: &[u8],
     [n, k]: [usize; 2],
-    rows: std::ops::Range<usize>,
-    cols: std::ops::Range<usize>,
-) -> Result<Vec<f16>> {
+    rows: &std::ops::Range<usize>,
+    cols: &std::ops::Range<usize>,
+) -> Result<usize> {
     let (block, bytes) = format.block();
     let stride = (k / block)
         .checked_mul(bytes)
@@ -466,6 +491,55 @@ fn decode_slice(
             "packed slice {rows:?} x {cols:?} must fit [{n},{k}] and align to {block} columns"
         )));
     }
+    Ok(stride)
+}
+
+fn signed_slice(
+    src: &[u8],
+    shape: [usize; 2],
+    rows: std::ops::Range<usize>,
+    cols: std::ops::Range<usize>,
+) -> Result<(Vec<u8>, Vec<f32>)> {
+    let stride = checked_stride(Format::Q4_0, src, shape, &rows, &cols)?;
+    let blocks = rows.len() * (cols.len() / 32);
+    let mut codes = Vec::with_capacity(blocks * 16);
+    let mut scales = Vec::with_capacity(blocks);
+    let start = cols.start / 32 * 18;
+    let end = cols.end / 32 * 18;
+    for row in src[rows.start * stride..rows.end * stride].chunks_exact(stride) {
+        for block in row[start..end].as_chunks::<18>().0 {
+            let (d, packed) = nxrt_quantization::q4_0_signed_codes(block);
+            // Preserve the dense path's FP16 overflow check for exceptional scales.
+            if !d.is_finite()
+                || (d.abs() > f16::MAX.to_f32() / 8.
+                    && packed.iter().any(|&b| {
+                        [b as i8 >> 4, (b << 4) as i8 >> 4]
+                            .iter()
+                            .any(|&q| !f16::from_f32(d * f32::from(q)).is_finite())
+                    }))
+            {
+                return Err(error(
+                    "Q4_0 weight exceeds finite FP16 range; disable mixed precision",
+                ));
+            }
+            codes.extend_from_slice(&packed);
+            scales.push(d);
+        }
+    }
+    Ok((codes, scales))
+}
+
+// Decode only the selected rows and block-aligned columns of the original
+// mapping. No second packed buffer or full-bank F32 materialization.
+fn decode_slice(
+    format: Format,
+    src: &[u8],
+    [n, k]: [usize; 2],
+    rows: std::ops::Range<usize>,
+    cols: std::ops::Range<usize>,
+) -> Result<Vec<f16>> {
+    let stride = checked_stride(format, src, [n, k], &rows, &cols)?;
+    let (block, bytes) = format.block();
     let width = cols.len();
     let tile = if width == k {
         (16384 / k).clamp(1, rows.len())
@@ -586,6 +660,7 @@ impl ProgramPool {
             if prior.dimensions != key.dimensions
                 || prior.formats != key.formats
                 || program.tile != candidate.tile
+                || program.blockwise != candidate.blockwise
                 || program.decode != candidate.decode
                 || (prior.banks != key.banks && program.banks != candidate.banks)
             {
@@ -607,6 +682,7 @@ struct SharedProgram {
     programs: Mutex<Option<Vec<Program>>>,
     tile: usize,
     decode: bool,
+    blockwise: bool,
 }
 struct Projection {
     region: Region,
@@ -654,7 +730,8 @@ impl Kernel for Projection {
             .lock()
             .map_err(|_| error("shared ANE program poisoned; recreate the session"))?;
         if guard.is_none() {
-            *guard = Some(r.compile(&shared.banks, shared.tile, shared.decode)?);
+            *guard =
+                Some(r.compile(&shared.banks, shared.tile, shared.decode, shared.blockwise)?);
             self.counters.compiled.fetch_add(1, Ordering::Relaxed);
         }
         let programs = guard
@@ -859,6 +936,7 @@ impl ExecutionProvider for MixedPrecisionProvider {
                         programs: Mutex::default(),
                         tile: self.profile.tile_rows.get(),
                         decode: self.profile.min_rows.get() == 1,
+                        blockwise: self.blockwise,
                     };
                     let program = match &self.pool {
                         Some(pool) => pool.bind(req.node.id(), &key, candidate)?,
@@ -989,6 +1067,10 @@ mod tests {
             block[..2].copy_from_slice(&f16::ONE.to_le_bytes());
             block[2..].fill((i as u8 + 8) * 17);
         }
+        let (codes, scales) = signed_slice(&raw, [3, 64], 1..3, 32..64).unwrap();
+        assert_eq!(scales, [1., 1.]);
+        assert_eq!(&codes[..16], &[0x33; 16]);
+        assert_eq!(&codes[16..], &[0x55; 16]);
         let slice = decode_slice(Format::Q4_0, &raw, [3, 64], 1..3, 32..64).unwrap();
         for (i, value) in slice.iter().enumerate() {
             assert_eq!(value.to_f32(), if i < 32 { 3. } else { 5. });
@@ -997,6 +1079,20 @@ mod tests {
         assert!(decode_slice(Format::Q4_0, &raw, [3, 64], 1..4, 0..32).is_err());
     }
 
+    #[test]
+    fn signed_constants_validate_span_and_actual_fp16_products() {
+        let mut b = [0x99; 18];
+        b[..2].copy_from_slice(&f16::MAX.to_le_bytes());
+        assert!(signed_slice(&b, [1, 32], 0..1, 0..32).is_ok());
+        assert!(signed_slice(&b[1..], [1, 32], 0..1, 0..32).is_err());
+        assert!(signed_slice(&b, [1, 32], 0..1, 1..32).is_err());
+        for byte in [0x9a, 0xa9, 0x09, 0x90] {
+            b[2] = byte;
+            assert!(signed_slice(&b, [1, 32], 0..1, 0..32).is_err());
+        }
+        b[..2].copy_from_slice(&f16::NAN.to_le_bytes());
+        assert!(signed_slice(&b, [1, 32], 0..1, 0..32).is_err());
+    }
     #[test]
     fn mapped_bank_uses_exact_rows_including_a_partial_final_tile() {
         let mut src = vec![0u8; 513 * 18];
@@ -1034,7 +1130,7 @@ mod tests {
         let (op, shapes) = fixture();
         let region = Region::parse(&op, &shapes).unwrap();
         let pool = ProgramPool::default();
-        let bind = |v, tile| {
+        let bind = |v, tile, blockwise| {
             let banks = std::array::from_fn(|_| nxrt_ir::TensorBytes::from(vec![v; 16]));
             let key = BankKey::new(&region, &banks);
             pool.bind(
@@ -1044,14 +1140,16 @@ mod tests {
                     banks,
                     programs: Mutex::default(),
                     tile,
+                    blockwise,
                     decode: true,
                 },
             )
         };
-        let first = bind(1, 128).unwrap();
-        assert!(Arc::ptr_eq(&first, &bind(1, 128).unwrap()));
-        assert!(bind(2, 128).is_err());
-        assert!(bind(1, 64).is_err());
+        let first = bind(1, 128, false).unwrap();
+        assert!(Arc::ptr_eq(&first, &bind(1, 128, false).unwrap()));
+        assert!(bind(2, 128, false).is_err());
+        assert!(bind(1, 64, false).is_err());
+        assert!(bind(1, 128, true).is_err());
     }
 
     #[test]
@@ -1075,6 +1173,12 @@ mod tests {
     #[test]
     #[ignore = "requires Apple Neural Engine and IOSurface access"]
     fn shared_swiglu_handles_partial_tiles_and_decode() -> Result<()> {
+        for blockwise in [false, true] {
+            run_shared_swiglu(blockwise)?;
+        }
+        Ok(())
+    }
+    fn run_shared_swiglu(blockwise: bool) -> Result<()> {
         // Identity matrices in Q4_0. The expected activation at every element
         // is x * SiLU(x), independent of the preceding request's padding.
         const K: usize = 64;
@@ -1091,6 +1195,7 @@ mod tests {
             banks: std::array::from_fn(|_| bank.clone()),
             programs: Mutex::default(),
             tile: 128,
+            blockwise,
             decode: true,
         });
         let counters = Arc::<Counters>::default();

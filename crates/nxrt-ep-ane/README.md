@@ -133,6 +133,47 @@ uses the smallest shape covering its valid rows. The cost model prices
 the same padded tail, including a one-row tail when decode is enabled.
 The extra procedures increase first compilation work on a cache miss.
 
+### Optional blockwise constants
+
+Add `--ane-blockwise` to the probe with `--ane-fp16` or
+`--ane-prefill-fp16`, or to single-model serving with `--ane both` or
+`--ane prefill`. The default still emits literal FP16 constants. Only
+choose blockwise storage when the compilation cost is acceptable.
+
+For each Q4_0 bank the provider separates the original scales and repacks
+the two nibble planes into signed INT4 column order once during graph
+construction. MIL `constexpr_blockwise_shift_scale` and a transposed RHS
+matmul replace literal weights and linear. This avoids a dense FP16
+weight buffer in the provider. It still allocates codes and scales and
+the binding copies constants. Other formats keep the existing FP16 path.
+Execution uses the same IOSurface views. All residency estimates stay at
+the dense size because the compiler may expand the constants internally.
+Neither INT4 arithmetic nor reduced physical device traffic is assumed.
+
+On M5 Ultra with Qwen2.5-0.5B Q4_0, an initial blockwise run took 94.93 s
+for the first forward including compilation. A repeat in a new process
+took 0.59 s, consistent with a compiler cache hit. Literal FP16 took
+0.95 s in a warmed comparison. Process peak RSS was 1.18 vs 1.61 GB.
+No cache eviction was forced. The probe used `--ane-fp16 --ane-timing
+--benchmark 1 3 12 --prompt-lens 84,182 --last-logits`, context 512,
+eight Rayon threads and IDs 100, 200, 300. Median single-step rates were
+83.1 and 82.2 tokens/s respectively. This small difference does not
+establish a decode speedup. All 104 saved F32 logits vectors matched
+byte for byte.
+
+With the server binary, a separate first 0.5B HTTP request took 100.4 s
+despite the earlier probe. Restarting the same server binary brought
+the first request down to 0.98 s. Warm medians were 490 ms blockwise
+and 489 ms literal across four requests after the first, each with 182
+prompt tokens and 24 greedily generated tokens. All five texts matched across
+encodings with 3000 calls per run. Warm the actual serving binary before
+admitting traffic. A probe run alone does not guarantee a cache hit.
+
+For 1.5B, limiting the budget to 90000000 bytes admitted one wide FFN
+with split hidden channels. Both encodings executed 27 ANE calls and
+matched on three HTTP responses with 182 input and eight generated tokens.
+This checks partial placement only. The rest of that model ran on CPU.
+
 ### Measuring ANE dispatch and partial tiles
 
 Add `--ane-timing` in benchmark mode to collect wall nanoseconds for input

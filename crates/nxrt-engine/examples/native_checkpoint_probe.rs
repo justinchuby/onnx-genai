@@ -240,6 +240,7 @@ fn main() -> anyhow::Result<()> {
     let mut host_reference = false;
     let mut ane_mode = None;
     let mut ane_timing = false;
+    let mut ane_blockwise = false;
     let mut ane_tile_rows: Option<NonZeroUsize> = None;
     let mut drift_projection = None;
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -257,6 +258,10 @@ fn main() -> anyhow::Result<()> {
                     "--drift-projection needs one trusted Metal plugin path"
                 );
                 drift_projection = Some(PathBuf::from(args.remove(1)));
+                args.remove(0);
+            }
+            Some("--ane-blockwise") => {
+                ane_blockwise = true;
                 args.remove(0);
             }
             Some("--ane-timing") => {
@@ -522,7 +527,7 @@ fn main() -> anyhow::Result<()> {
     }
     ensure!(
         args.len() >= 4 && (prompt_text.is_some() != (args.len() > 4)),
-        "usage: native_checkpoint_probe [--qnn htp|gpu|htp-gpu QAIRT_LIBRARY_DIRECTORY [--qnn-htp-power MODE] [--qnn-allow-fp16] | --host-reference | (--ane-prefill-fp16 | --ane-fp16) [--drift-projection LIBRARY] [--ane-tile-rows ROWS] [--ane-timing]] [--dimension PORT AXIS EXTENT ...] [--fixed-attention] [--kv-storage float32|float16|bfloat16] [--last-logits] [--greedy-feedback] [--prompt-text TEXT | --prompt-len COUNT | --prompt-lens COUNTS] [--plan-only | --rollback-check | --benchmark WARMUPS RUNS DECODE_STEPS] [--plugin-option KEY VALUE ...] [--plugin LIBRARY PROVIDER (none | WEIGHTS_ARENA_BYTES SESSION_ARENA_BYTES STEP_ARENA_BYTES) | --hybrid-graph --hybrid-experts LIBRARY PROVIDER DEVICE CACHE_BYTES CPU_MISS_SHARE MAX_BATCH_ROWS WEIGHTS_ARENA_BYTES SESSION_ARENA_BYTES STEP_ARENA_BYTES] MODEL OUTPUT_PREFIX HOST_ALLOWANCE_BYTES CONTEXT [TOKEN_ID ...]; cache bytes apply per exporting operation; Host allowance is conservative backing admission, not physical RAM or RSS"
+        "usage: native_checkpoint_probe [--qnn htp|gpu|htp-gpu QAIRT_LIBRARY_DIRECTORY [--qnn-htp-power MODE] [--qnn-allow-fp16] | --host-reference | (--ane-prefill-fp16 | --ane-fp16) [--drift-projection LIBRARY] [--ane-blockwise] [--ane-tile-rows ROWS] [--ane-timing]] [--dimension PORT AXIS EXTENT ...] [--fixed-attention] [--kv-storage float32|float16|bfloat16] [--last-logits] [--greedy-feedback] [--prompt-text TEXT | --prompt-len COUNT | --prompt-lens COUNTS] [--plan-only | --rollback-check | --benchmark WARMUPS RUNS DECODE_STEPS] [--plugin-option KEY VALUE ...] [--plugin LIBRARY PROVIDER (none | WEIGHTS_ARENA_BYTES SESSION_ARENA_BYTES STEP_ARENA_BYTES) | --hybrid-graph --hybrid-experts LIBRARY PROVIDER DEVICE CACHE_BYTES CPU_MISS_SHARE MAX_BATCH_ROWS WEIGHTS_ARENA_BYTES SESSION_ARENA_BYTES STEP_ARENA_BYTES] MODEL OUTPUT_PREFIX HOST_ALLOWANCE_BYTES CONTEXT [TOKEN_ID ...]; cache bytes apply per exporting operation; Host allowance is conservative backing admission, not physical RAM or RSS"
     );
     ensure!(
         !plan_only || benchmark.is_none(),
@@ -551,6 +556,10 @@ fn main() -> anyhow::Result<()> {
     ensure!(
         !ane_timing || (ane_mode.is_some() && benchmark.is_some()),
         "--ane-timing needs --benchmark with an ANE precision policy"
+    );
+    ensure!(
+        !ane_blockwise || ane_mode.is_some(),
+        "--ane-blockwise requires --ane-prefill-fp16 or --ane-fp16"
     );
     let host_staged = host_reference || qnn_target.is_some() || ane_mode.is_some();
     ensure!(
@@ -730,9 +739,14 @@ fn main() -> anyhow::Result<()> {
                     profile.tile_rows = rows;
                 }
                 let ep = apple::provider(fallback, profile, drift_projection.as_deref())?;
+                let ep = if ane_blockwise {
+                    ep.with_blockwise_weights()
+                } else {
+                    ep
+                };
                 println!(
                     "{}",
-                    serde_json::json!({"ane_fp16_profile":format!("{profile:?}")})
+                    serde_json::json!({"ane_fp16_profile":format!("{profile:?}"),"ane_blockwise":ane_blockwise})
                 );
                 if ane_timing {
                     ep.counters().enable_timing();

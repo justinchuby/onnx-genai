@@ -158,6 +158,18 @@ fn f16_le_to_f32(bytes: [u8; 2]) -> f32 {
     }
 }
 
+/// Split one Q4_0 block into its original scale and signed two's-complement
+/// INT4 codes in logical column order, low nibble first. No requantization.
+#[inline]
+pub fn q4_0_signed_codes(block: &[u8; 18]) -> (f32, [u8; 16]) {
+    let mut packed = [0; 16];
+    for (i, pair) in block[2..].chunks_exact(2).enumerate() {
+        packed[i] = ((pair[0] & 15) | (pair[1] << 4)) ^ 0x88;
+        packed[8 + i] = ((pair[0] >> 4) | (pair[1] & 0xf0)) ^ 0x88;
+    }
+    (f16_le_to_f32([block[0], block[1]]), packed)
+}
+
 #[inline]
 fn decode_validated(format: Format, b: &[u8], values: &mut [f32]) {
     if format == Format::Q8_0 {
@@ -535,6 +547,26 @@ mod tests {
         }
     }
 
+    #[test]
+    fn signed_codes_reproduce_every_q4_0_nibble_and_plane() {
+        for scale in [-0.25f32, 0., 0.5] {
+            for seed in 0..=u8::MAX {
+                let mut block = [0; 18];
+                block[..2].copy_from_slice(&half::f16::from_f32(scale).to_le_bytes());
+                for (i, b) in block[2..].iter_mut().enumerate() {
+                    *b = seed.wrapping_add(i as u8 * 13);
+                }
+                let (d, codes) = q4_0_signed_codes(&block);
+                assert_eq!(d, scale);
+                let mut expected = [0.; 32];
+                dequantize_gguf_block(Format::Q4_0, &block, &mut expected).unwrap();
+                for (i, v) in expected.iter().enumerate() {
+                    let q = ((codes[i / 2] << (4 * (1 - i % 2))) as i8) >> 4;
+                    assert_eq!((d * f32::from(q)).to_bits(), v.to_bits());
+                }
+            }
+        }
+    }
     #[test]
     fn independent_q4_q5_planes_affine_minima_and_rows_match_wire_goldens() {
         for (format, header, expected) in [

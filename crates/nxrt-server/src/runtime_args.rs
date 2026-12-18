@@ -76,6 +76,10 @@ pub struct EngineArgs {
     #[arg(long, value_enum)]
     pub ane: Option<AnePhase>,
     #[cfg(all(feature = "ane", target_os = "macos", target_arch = "aarch64"))]
+    /// Store Q4_0 ANE weights as INT4 constants. Cold compilation can take minutes.
+    #[arg(long, requires = "ane")]
+    pub ane_blockwise: bool,
+    #[cfg(all(feature = "ane", target_os = "macos", target_arch = "aarch64"))]
     /// Run this many leading blocks on the mixed Host provider before Drift.
     #[arg(long,requires_all=["ane","drift_metal","fixed_attention"],conflicts_with_all=["calibrate_prefill","ane_prefill_min_tokens","drift_projection","calibrate_projection"])]
     pub ane_cut: Option<std::num::NonZeroUsize>,
@@ -476,6 +480,7 @@ impl EngineArgs {
             }
             let mut policy =
                 nxrt_engine::apple::ApplePlacement::new(matches!(phase, AnePhase::Both));
+            policy.blockwise = self.ane_blockwise;
             policy.weight_bytes = self.ane_weight_bytes.unwrap_or(policy.weight_bytes);
             policy.prompt_rows = self.ane_prompt_rows.unwrap_or(policy.prompt_rows);
             policy.decode_steps = self.ane_decode_steps.unwrap_or(policy.decode_steps);
@@ -712,6 +717,17 @@ mod tests {
         use clap::Parser;
         let parse = |args: &[&str]| NgramCli::try_parse_from(args);
         assert!(parse(&["test", "--ane-weight-bytes", "123"]).is_err());
+        assert!(parse(&["test", "--ane-blockwise"]).is_err());
+        let cli = parse(&[
+            "test",
+            "--device",
+            "cpu",
+            "--ane",
+            "both",
+            "--ane-blockwise",
+        ])?;
+        assert!(cli.engine.ane_blockwise);
+        cli.engine.to_config()?;
         assert!(
             parse(&[
                 "test",

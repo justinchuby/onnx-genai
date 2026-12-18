@@ -19,6 +19,8 @@ use std::{
 #[derive(Clone, Debug)]
 pub struct ApplePlacement {
     pub decode: bool,
+    /// Preserve Q4_0 codes as blockwise constants during MIL lowering.
+    pub blockwise: bool,
     pub weight_bytes: NonZeroU64,
     pub prompt_rows: NonZeroUsize,
     pub decode_steps: usize,
@@ -51,6 +53,7 @@ impl ApplePlacement {
             prompt_rows: NonZeroUsize::new(128).unwrap(),
             decode_steps: 32,
             calibrate_projection: false,
+            blockwise: false,
             drift_projection: None,
             assigned: None,
             siblings: None,
@@ -84,6 +87,11 @@ impl HostPlacement for ApplePlacement {
         )?
         .with_admission(admission.clone())
         .with_program_pool(model.pool.clone());
+        let ep = if self.blockwise {
+            ep.with_blockwise_weights()
+        } else {
+            ep
+        };
         let ep = if self.calibrate_projection {
             ep.with_projection_calibration()?
         } else {
