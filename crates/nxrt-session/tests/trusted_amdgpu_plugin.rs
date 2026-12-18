@@ -371,6 +371,7 @@ fn strict_rocm_rejects_bad_k_quant_projection_and_unimplemented_embeddings()
             .option("optimization", "none")
             .option("opset_conversion", "none")
             .build()
+            .map_err(Box::new)
     };
     for format in [Format::Q4K, Format::Q6K] {
         let (_, block_bytes) = format.block();
