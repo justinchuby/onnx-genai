@@ -39,7 +39,7 @@ pub(super) fn resize_image(
     resize_image_to(image, config, width, height)
 }
 
-fn pixel_area_size(
+pub(super) fn pixel_area_size(
     width: u32,
     height: u32,
     min_pixels: usize,
