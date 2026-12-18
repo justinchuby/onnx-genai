@@ -990,10 +990,11 @@ impl DeviceBuffer {
     /// Copy a prefix between buffers on the same host-visible device, allowing overlap.
     ///
     /// # Safety
-    /// The provider must have made both ranges accessible from the current
-    /// host context and ordered pending work before this call. The source
-    /// must be readable and the destination must be exclusively writable for
-    /// the duration of the copy.
+    /// If a nonzero copy passes validation, both pointers must have provenance
+    /// over the full copied ranges, with pending device work ordered before the
+    /// copy. The source must be readable and the destination writable, without
+    /// conflicting access during the copy. Rejected and zero-byte calls do not
+    /// dereference either pointer.
     pub unsafe fn copy_from_host_buffer(
         &mut self,
         device: DeviceId,
@@ -3265,6 +3266,47 @@ fn is_control_flow_or_sequence(node: &Node) -> bool {
 mod tests {
     use super::*;
 
+    #[test]
+    fn host_buffer_copy_rejects_unwritable_or_foreign_storage_without_writing() {
+        let bytes = [0x12_u8, 0x34];
+        let output = [0x56_u8, 0x78];
+        let device = DeviceId::cpu();
+        // SAFETY: Both CPU arrays stay live and both handles are read-only.
+        let (source, mut target) = unsafe {
+            (
+                DeviceBuffer::from_borrowed_parts(
+                    bytes.as_ptr().cast_mut().cast(),
+                    device,
+                    bytes.len(),
+                    1,
+                ),
+                DeviceBuffer::from_borrowed_parts(
+                    output.as_ptr().cast_mut().cast(),
+                    device,
+                    output.len(),
+                    1,
+                ),
+            )
+        };
+        // SAFETY: None of these calls passes the checks for a nonzero copy.
+        unsafe {
+            target.copy_from_host_buffer(device, &source, 0).unwrap();
+            let error = target
+                .copy_from_host_buffer(device, &source, bytes.len())
+                .unwrap_err();
+            assert!(error.to_string().contains("read-only"));
+            let error = target
+                .copy_from_host_buffer(DeviceId::cuda(0), &source, bytes.len())
+                .unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("owning provider's device transfer")
+            );
+        }
+        assert_eq!(output, [0x56, 0x78]);
+    }
+
     fn _assert_send_sync<T: Send + Sync>() {}
 
     #[test]
@@ -4114,27 +4156,4 @@ mod tests {
             .is_none()
         );
     }
-}
-#[test]
-fn host_buffer_copy_rejects_read_only_destination_without_writing() {
-    let bytes = [0x12_u8, 0x34];
-    let mut output = [0x56_u8, 0x78];
-    let device = DeviceId::cpu();
-    // SAFETY: Both arrays stay live and all accesses are synchronous.
-    let (source, mut target) = unsafe {
-        (
-            DeviceBuffer::from_borrowed_parts(
-                bytes.as_ptr().cast_mut().cast(),
-                device,
-                bytes.len(),
-                1,
-            ),
-            DeviceBuffer::from_borrowed_parts(output.as_mut_ptr().cast(), device, output.len(), 1),
-        )
-    };
-    // SAFETY: Both ranges are accessible with no other writer. The
-    // destination handle itself is read-only and must be rejected.
-    let error = unsafe { target.copy_from_host_buffer(device, &source, bytes.len()) }.unwrap_err();
-    assert!(error.to_string().contains("read-only"));
-    assert_eq!(output, [0x56, 0x78]);
 }

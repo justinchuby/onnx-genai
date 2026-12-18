@@ -13769,3 +13769,45 @@ fn metal_whole_graph_rotary_gelu_layernorm_and_grouped_conv_match_cpu_reference(
     );
     Ok(())
 }
+#[test]
+#[ignore = "requires the native Drift Metal backend"]
+fn metal_v5_host_copy_async_completes_before_returning_its_fence() -> anyhow::Result<()> {
+    use nxrt_ep_api::{DeviceBuffer, ExecutionProvider};
+    use std::sync::Arc;
+
+    let path = std::env::var_os(crate::BACKEND_PATH)
+        .ok_or_else(|| anyhow::anyhow!("select the native Drift Metal backend"))?;
+    let provider = crate::DriftProvider {
+        backend: Arc::new(crate::Backend::load(std::path::Path::new(&path))?),
+        host: Arc::new(crate::CpuExecutionProvider::new()?),
+        graph_compiler: None,
+    };
+    let data = [0x01_u8, 0x02, 0x03];
+    let mut output = [0xff_u8; 4];
+    let device = provider.device_id();
+    // SAFETY: Both arrays outlive the descriptors, no aliases write through
+    // either descriptor, and the destination is writable.
+    let (source, mut target) = unsafe {
+        (
+            DeviceBuffer::from_borrowed_parts(
+                data.as_ptr().cast_mut().cast(),
+                device,
+                data.len(),
+                1,
+            ),
+            DeviceBuffer::from_borrowed_mut_parts(
+                output.as_mut_ptr().cast(),
+                device,
+                output.len(),
+                1,
+            )
+            .unwrap(),
+        )
+    };
+    let fence = provider.copy_async(&source, &mut target, data.len())?;
+    assert!(fence.is_signalled());
+    provider.deallocate(target)?;
+    provider.deallocate(source)?;
+    assert_eq!(output, [0x01, 0x02, 0x03, 0xff]);
+    Ok(())
+}
