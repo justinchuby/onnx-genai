@@ -1138,6 +1138,23 @@ impl CudaLinearAttentionGatingFusion {
                     }
                     let a = capture_value(matched, "a")?;
                     let product = capture_value(matched, "product")?;
+                    // The kernel indexes both constants by the decay's last
+                    // axis, so fold only when the chain keeps `a`'s shape and
+                    // each constant is one value per element of that axis.
+                    let a_shape = graph.value(a).tensor_shape();
+                    let Some(last) = a_shape.and_then(|shape| shape.last().cloned()) else {
+                        return Ok(false);
+                    };
+                    if graph.value(decay).tensor_shape() != a_shape {
+                        return Ok(false);
+                    }
+                    for name in ["bias", "c"] {
+                        let value = capture_value(matched, name)?;
+                        match graph.value(value).tensor_shape().map(Vec::as_slice) {
+                            Some([dim]) if *dim == last => {}
+                            _ => return Ok(false),
+                        }
+                    }
                     Ok(graph.value(a).dtype() == io_dtype
                         && (graph.node(root).op_type != "Cast"
                             || graph.value(product).dtype() == io_dtype))
@@ -1162,8 +1179,10 @@ impl OptimizationPass for CudaLinearAttentionGatingFusion {
         "CudaLinearAttentionGatingFusion"
     }
 
-    fn run(&self, graph: &mut Graph, _ctx: &PassContext) -> OptimizerResult<()> {
-        if linear_attention_gating_disabled() {
+    fn run(&self, graph: &mut Graph, ctx: &PassContext) -> OptimizerResult<()> {
+        // The fold adds kernel-private inputs and attributes that a serialized
+        // graph (EP context export) cannot express on the standard op.
+        if linear_attention_gating_disabled() || ctx.requires_serializable_graph() {
             return Ok(());
         }
         let la_ids: Vec<NodeId> = graph
@@ -1184,6 +1203,17 @@ impl OptimizationPass for CudaLinearAttentionGatingFusion {
             };
             let beta_slot = la.inputs().get(5).copied().flatten();
             let decay_slot = la.inputs().get(4).copied().flatten();
+            // A rewired gate must feed exactly the slot being rewritten; a
+            // value shared with another slot keeps its producer.
+            let single_use = |value: ValueId| {
+                la.inputs()
+                    .iter()
+                    .filter(|&&input| input == Some(value))
+                    .count()
+                    == 1
+            };
+            let beta_slot = beta_slot.filter(|&value| single_use(value));
+            let decay_slot = decay_slot.filter(|&value| single_use(value));
             // Only fold decay when no trailing operands are present yet, so the
             // rewrite owns input slots 6/7.
             let decay_foldable = la.inputs().len() == 6;
@@ -9313,6 +9343,39 @@ mod tests {
             la.attr(FUSE_BETA_SIGMOID_ATTR).and_then(Attribute::as_int),
             Some(1)
         );
+    }
+
+    #[test]
+    fn gate_fold_keeps_shared_gate_values_and_serializable_graphs() {
+        let _env = EnvVarGuard::without_var(LINEAR_ATTENTION_GATING_DISABLE_ENV);
+        let count =
+            |graph: &Graph, op: &str| graph.nodes().values().filter(|n| n.op_type == op).count();
+        // EP context export keeps the exported gate chains.
+        let mut graph = gated_delta_la_graph(4, false);
+        CudaLinearAttentionGatingFusion
+            .run(&mut graph, &PassContext::new().with_serializable_graph())
+            .unwrap();
+        assert_eq!(
+            (count(&graph, "Sigmoid"), count(&graph, "Softplus")),
+            (1, 1)
+        );
+
+        // A Sigmoid that also feeds the decay slot must keep its producer.
+        let mut graph = gated_delta_la_graph(4, false);
+        let (la_id, mut la) = graph
+            .nodes()
+            .iter()
+            .find(|(_, n)| n.op_type == "LinearAttention")
+            .map(|(id, n)| (id, n.clone()))
+            .unwrap();
+        let beta = la.inputs()[5];
+        la.set_input(4, beta);
+        graph.replace_node(la_id, la);
+        CudaLinearAttentionGatingFusion
+            .run(&mut graph, &PassContext::new())
+            .unwrap();
+        assert_eq!(count(&graph, "Sigmoid"), 1);
+        graph.validate().unwrap();
     }
 
     #[test]

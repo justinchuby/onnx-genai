@@ -1505,7 +1505,21 @@ impl Kernel for TransposeKernel {
             return None;
         }
         let strides = compute_contiguous_strides(&shape).ok()?;
-        if let Ok(mut warmed) = self.warmed_signature.lock() {
+        // Outside capture, also stage the materialization metadata: a later
+        // capture that cannot take the view (a bound output) materializes
+        // with whatever this warmup left, so a warmed signature must always
+        // have its metadata.
+        if !self.runtime.is_capturing().ok()? {
+            let in_strides = compute_contiguous_strides(data.shape).ok()?;
+            let metadata = shape
+                .iter()
+                .map(|&dim| dim as u64)
+                .chain(perm.iter().map(|&axis| in_strides[axis as usize] as u64))
+                .collect::<Vec<_>>();
+            let mut warmed = self.warmed_signature.lock().ok()?;
+            let mut persistent = self.metadata.lock().ok()?;
+            let staged = persistent.stage(&metadata, "Transpose metadata").ok()?;
+            *persistent = staged;
             *warmed = Some(TransposeCaptureSignature {
                 dtype: data.dtype,
                 input_shape: data.shape.to_vec(),
