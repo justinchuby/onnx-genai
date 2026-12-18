@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
+use nxrt_ir::onnx::attribute_proto::AttributeType;
 use nxrt_ir::{Attribute, Graph, GraphAttribute, ModelFunctionKey, Node, NodeId};
 
 use crate::{Model, SchemaRegistry};
@@ -584,6 +585,22 @@ impl VersionConverter {
                 continue;
             };
             let source = scope_opset(&function.body, &function_scope.label)?;
+            // These protobuf defaults are bound after conversion, outside the body walk.
+            if let Some(source) = source.filter(|&source| source < target)
+                && let Some(default) = function.declaration.attribute_proto.iter().find(|default| {
+                    matches!(
+                        AttributeType::try_from(default.r#type),
+                        Ok(AttributeType::Graph | AttributeType::Graphs)
+                    )
+                })
+            {
+                return Err(ConvertError::Rejected {
+                    diagnostics: format!(
+                        "{}: graph-valued default attribute {:?} cannot be converted from standard opset {source} to {target}; retain the source opset or rewrite the function so it no longer relies on this graph default",
+                        function_scope.label, default.name
+                    ),
+                });
+            }
             self.convert_scope(
                 &mut function.body,
                 source,

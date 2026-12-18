@@ -533,6 +533,137 @@ fn model_functions_have_independent_imports_and_diagnostics() {
     assert!(report.scopes_upgraded >= 1);
 }
 
+fn model_with_function_graph_default(
+    model_opset: u32,
+    function_opset: u32,
+    kind: AttributeType,
+) -> nxrt_ir::onnx::ModelProto {
+    use nxrt_ir::onnx::{AttributeProto, FunctionProto, NodeProto, OperatorSetIdProto};
+
+    let mut root = graph(model_opset);
+    root.set_opset_import("vendor.test", 1);
+    let cond = input(&mut root, "cond", DataType::Bool, &[]);
+    let x = input(&mut root, "x", DataType::Float32, &[1, 2, 2]);
+    let y = output(&mut root, "y", DataType::Float32, &[1, 2, 2]);
+    node(&mut root, "root_softmax", "Softmax", &[Some(x)], &[y]);
+    let chosen = output(&mut root, "chosen", DataType::Float32, &[1, 2, 2]);
+    let call = node(
+        &mut root,
+        "choose",
+        "Choice",
+        &[Some(cond), Some(x)],
+        &[chosen],
+    );
+    root.node_mut(call).set_domain("vendor.test");
+
+    let mut branch = graph(function_opset);
+    let x = input(&mut branch, "x", DataType::Float32, &[1, 2, 2]);
+    let y = output(&mut branch, "branch_out", DataType::Float32, &[1, 2, 2]);
+    node(&mut branch, "", "Softmax", &[Some(x)], &[y]);
+    let mut then_branch = Model::new(branch).to_proto().unwrap().graph.unwrap();
+    then_branch.input.clear(); // If branches capture x from their enclosing function.
+    let mut else_branch = then_branch.clone();
+    else_branch.node[0].op_type = "Identity".into();
+
+    let mut default = AttributeProto {
+        name: "fallback_body".into(),
+        r#type: kind as i32,
+        ..Default::default()
+    };
+    let mut then_attr = AttributeProto {
+        name: "then_branch".into(),
+        r#type: AttributeType::Graph as i32,
+        ..Default::default()
+    };
+    if kind == AttributeType::Graph {
+        default.g = Some(then_branch);
+        then_attr.ref_attr_name = default.name.clone();
+    } else {
+        default.graphs.push(then_branch.clone());
+        then_attr.g = Some(then_branch);
+    }
+
+    let mut proto = Model::new(root).to_proto().unwrap();
+    proto.functions.push(FunctionProto {
+        domain: "vendor.test".into(),
+        name: "Choice".into(),
+        input: vec!["cond".into(), "x".into()],
+        output: vec!["choice_out".into()],
+        opset_import: vec![OperatorSetIdProto {
+            version: i64::from(function_opset),
+            ..Default::default()
+        }],
+        attribute_proto: vec![default],
+        node: vec![NodeProto {
+            op_type: "If".into(),
+            input: vec!["cond".into()],
+            output: vec!["choice_out".into()],
+            attribute: vec![
+                then_attr,
+                AttributeProto {
+                    name: "else_branch".into(),
+                    r#type: AttributeType::Graph as i32,
+                    g: Some(else_branch),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+    proto
+}
+
+#[test]
+fn graph_function_defaults_decline_import_changes_transactionally() {
+    let converter = VersionConverter::new();
+    for kind in [AttributeType::Graph, AttributeType::Graphs] {
+        let source = model_with_function_graph_default(11, 11, kind);
+        let mut model = Model::from_proto(source.clone()).unwrap();
+
+        for error in [
+            converter.convert(&mut model, 29).unwrap_err(),
+            converter.convert_copy(&model, 29).map(drop).unwrap_err(),
+            converter
+                .convert_graph_candidate(&model.graph, 29)
+                .unwrap_err(),
+        ] {
+            assert!(matches!(error, ConvertError::Rejected { .. }));
+            let diagnostic = error.to_string();
+            assert!(
+                diagnostic.contains("model/function vendor.test::Choice"),
+                "{diagnostic}"
+            );
+            assert!(diagnostic.contains("\"fallback_body\""), "{diagnostic}");
+            assert!(
+                diagnostic.contains("standard opset 11 to 29"),
+                "{diagnostic}"
+            );
+        }
+        assert_eq!(model.to_proto().unwrap(), source);
+        assert_eq!(model.graph.opset_import(""), Some(11));
+        assert!(find(&model.graph, "Softmax").attr("axis").is_none());
+        assert!(converter.convert(&mut model, 11).unwrap().is_success());
+        let (candidate, report) = converter.convert_graph_candidate(&model.graph, 11).unwrap();
+        assert!(candidate.is_none() && report.is_success());
+        assert_eq!(model.to_proto().unwrap(), source);
+    }
+}
+
+#[test]
+fn upgrading_the_model_keeps_defaults_when_the_function_import_is_already_at_target() {
+    let source = model_with_function_graph_default(11, 29, AttributeType::Graph);
+    let mut model = Model::from_proto(source.clone()).unwrap();
+    let report = VersionConverter::new().convert(&mut model, 29).unwrap();
+    assert!(report.is_success(), "{}", report.diagnostics());
+    let converted = model.to_proto().unwrap();
+    assert_eq!(model.graph.opset_import(""), Some(29));
+    assert_eq!(
+        converted.functions[0].attribute_proto,
+        source.functions[0].attribute_proto
+    );
+}
+
 #[test]
 fn protobuf_conversion_preserves_model_and_graph_metadata() {
     let mut graph = graph(12);

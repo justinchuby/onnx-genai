@@ -980,6 +980,9 @@ transactional in-place graph entry point; `convert_graph_candidate` borrows the
 source and returns an independent candidate only when conversion is needed, so
 session EP checks can keep the original graph without cloning it a second time.
 `convert_copy` returns an independent model without cloning its graph twice.
+Conversion also declines if it would change a function's standard import while
+the function has a graph-valued default attribute. Such defaults are bound
+when the function is called, not visited as part of its body during conversion.
 
 Users can register adapters for schema revisions not covered by the standard
 history:
