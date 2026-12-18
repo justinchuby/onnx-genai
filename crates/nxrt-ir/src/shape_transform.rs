@@ -66,7 +66,7 @@ pub fn unsqueeze<T: Clone>(input: &[T], axes: &[i64], one: T) -> Result<Vec<T>, 
         })?;
         if std::mem::replace(&mut inserted[normalized], true) {
             return Err(format!(
-                "axis {normalized} is specified more than once; supply distinct output axes"
+                "axis {normalized} is specified more than once (raw axis {axis}); supply distinct output axes"
             ));
         }
     }
@@ -105,5 +105,6 @@ mod tests {
             error.contains("axis 1 is specified more than once"),
             "{error}"
         );
+        assert!(error.contains("raw axis -3"), "{error}");
     }
 }
