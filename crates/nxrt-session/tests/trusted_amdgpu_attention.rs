@@ -202,11 +202,14 @@ fn symbolic_rocm_attention_reuses_present_kv_across_prefill_and_decode()
         let Err(error) = execution.run(inputs(), Some(&wrong)) else {
             panic!("mismatched logical present extent must not publish outputs");
         };
+        let detail = error.to_string();
+        assert!(detail.contains("requested shape differs"), "{error:#}");
         assert!(
-            error.to_string().contains("requested shape differs"),
+            detail.contains(&format!("requested {:?}", [batch, kh, p + 1, kd]))
+                && detail.contains(&format!("bound {:?}", [batch, kh, p + 2, kd])),
             "{error:#}"
         );
-        assert!(!error.to_string().contains("quarantined"), "{error:#}");
+        assert!(!detail.contains("quarantined"), "{error:#}");
         let right = HashMap::from([(sequence, 1), (past, p), (present, p + 1)]);
         let actual = execution.run(inputs(), Some(&right))?;
         let expected = cpu.run(&[
@@ -277,6 +280,81 @@ fn symbolic_rocm_attention_keeps_large_finite_values_finite()
     assert_eq!(actual.len(), 3);
     for (got, want) in actual.iter().zip(expected) {
         assert!(matches!(got, PluginDeviceOutput::Host(bytes) if bytes == want.as_bytes()));
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires ROCm/HIPRTC and the AMD GPU plugin cdylib built in the same Cargo profile"]
+fn symbolic_rocm_attention_matches_native_cpu_for_nonfinite_scores()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (mut graph, [sequence, past, present]) = graph(1, 1, 1, 1, 1);
+    graph
+        .nodes_mut()
+        .next()
+        .unwrap()
+        .attributes_mut()
+        .insert("scale".into(), Attribute::Float(1.0));
+    let builder = || {
+        InferenceSession::builder()
+            .model_graph(graph.clone(), Default::default())
+            .option("optimization", "none")
+            .option("opset_conversion", "none")
+    };
+    let mut cpu = builder().device(DevicePreference::Cpu).build()?;
+    let provider = Arc::new(PluginExecutionProvider::new(
+        symbolic_rocm_spec()?,
+        Arc::new(nxrt_ep_cpu::CpuExecutionProvider::new()?),
+    )?);
+    let session = builder().execution_provider(provider.clone()).build()?;
+    assert!(session.execution_provider_fallback_report().is_none());
+    let invoke =
+        provider.prepare_resident_invocation(&session, &[PluginOutputDisposition::Host; 3])?;
+    let extents = HashMap::from([(sequence, 1), (past, 1), (present, 2)]);
+    let large = f32::from_bits(0x7180_0000); // 2^100, with an overflowing FP32 product.
+    let q = Tensor::from_f32(&[1, 1, 1], &[large])?;
+    let v = Tensor::from_f32(&[1, 1, 1], &[7.])?;
+    let pv = Tensor::from_f32(&[1, 1, 1, 1], &[-2.])?;
+    let same = |a: f32, b: f32| a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan());
+    for (name, keys, y) in [
+        ("leading -inf", [-large, 0.], 7.),
+        ("trailing -inf", [0., -large], -2.),
+        ("all -inf", [-large, -large], 0.),
+        ("+inf and finite", [large, 0.], f32::NAN),
+        ("NaN and finite", [f32::NAN, 0.], f32::NAN),
+        ("NaN and -inf", [f32::NAN, -large], 0.),
+    ] {
+        let pk = Tensor::from_f32(&[1, 1, 1, 1], &keys[..1])?;
+        let k = Tensor::from_f32(&[1, 1, 1], &keys[1..])?;
+        let expected = cpu.run(&[
+            ("q", &q),
+            ("k", &k),
+            ("v", &v),
+            ("past_k", &pk),
+            ("past_v", &pv),
+        ])?;
+        let cpu_y = expected[0].to_vec_f32();
+        assert_eq!(cpu_y.len(), 1);
+        assert!(same(cpu_y[0], y), "{name}: CPU Y={cpu_y:?}, want {y:?}");
+        let actual = invoke.run(
+            [&q, &k, &v, &pk, &pv]
+                .map(|tensor| PluginDeviceInput::Host(tensor.as_bytes()))
+                .into(),
+            Some(&extents),
+        )?;
+        let [
+            PluginDeviceOutput::Host(actual_y),
+            PluginDeviceOutput::Host(actual_k),
+            PluginDeviceOutput::Host(actual_v),
+        ] = actual.as_slice()
+        else {
+            panic!("{name}: expected Y and both KV readbacks");
+        };
+        assert_eq!(actual_y.len(), 4);
+        let gpu_y = as_f32(actual_y).next().unwrap();
+        assert!(same(gpu_y, y), "{name}: ROCm Y={gpu_y:?}, CPU Y={cpu_y:?}");
+        assert_eq!(actual_k.as_slice(), expected[1].as_bytes(), "{name}: K");
+        assert_eq!(actual_v.as_slice(), expected[2].as_bytes(), "{name}: V");
     }
     Ok(())
 }

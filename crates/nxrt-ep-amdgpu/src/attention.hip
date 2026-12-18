@@ -41,7 +41,8 @@ extern "C" __global__ void causal_attention(
     const U group = batch * kv_heads + kv_head;
     const float* q = query + row * key_width;
     extern __shared__ float sum[];
-    float max_score = -__builtin_inff();
+    const float neg_inf = -__builtin_inff();
+    float max_score = neg_inf;
     double denominator = 0.0;
     // The unnormalized sum may exceed FP32 even when the final mean is finite.
     double result = 0.0;
@@ -62,6 +63,8 @@ extern "C" __global__ void causal_attention(
         const float score = sum[0];
         // All lanes must read this score before the next iteration reuses sum.
         __syncthreads();
+        // A zero-weight score changes neither accumulator; -inf - -inf is NaN.
+        if (score == neg_inf) continue;
         const float next_max = __builtin_fmaxf(max_score, score);
         const float old = __builtin_expf(max_score - next_max);
         const float weight = __builtin_expf(score - next_max);
@@ -72,5 +75,9 @@ extern "C" __global__ void causal_attention(
         }
         max_score = next_max;
     }
-    if (d < value_width) output[row * value_width + d] = static_cast<float>(result / denominator);
+    if (d < value_width) {
+        // Guard fully masked rows by their maximum, not by denominator or NaN.
+        output[row * value_width + d] = max_score == neg_inf
+            ? 0.0f : static_cast<float>(result / denominator);
+    }
 }
