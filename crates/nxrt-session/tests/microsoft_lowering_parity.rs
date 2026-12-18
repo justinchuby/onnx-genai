@@ -188,7 +188,7 @@ fn parity_activations_gelu_fastgelu_biasgelu_quickgelu_silu() {
             vec![Some(y)],
             HashMap::new(),
         ));
-        assert_lowering_parity("Gelu", g, &[("x", &x_t)], true, 1e-6);
+        assert_lowering_parity("Gelu", g, &[("x", &x_t)], true, 0.0);
     }
 
     // 2. com.microsoft::FastGelu (1-input) -> ai.onnx::Gelu(approximate="tanh")
