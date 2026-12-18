@@ -6,7 +6,7 @@ use nxrt_ep_api::{EpError, Kernel, KernelFactory, Result, TensorMut, TensorView}
 use nxrt_ir::standard_math::Math;
 use nxrt_ir::{DataType, Node};
 
-use super::{check_arity, to_dense_f32, to_dense_i64, write_dense_bytes};
+use super::{check_arity, to_dense_f32, to_dense_i64};
 use crate::dtype::{ComputeDomain, NumericElem, byte_ranges_overlap, to_dense, write_dense};
 
 const MIN_PARALLEL_SCAN_ELEMENTS: usize = if cfg!(miri) { 64 } else { 16 * 1024 };
@@ -248,7 +248,7 @@ fn write_range_values<T: RangeLeBytes>(
     for i in 0..count {
         elem(i).push_le_bytes(&mut bytes);
     }
-    write_dense_bytes(output, &bytes)
+    super::write_dense_bytes(output, &bytes)
 }
 
 fn execute_range(
