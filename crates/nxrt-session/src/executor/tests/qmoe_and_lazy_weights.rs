@@ -4514,6 +4514,7 @@ fn configured_cpu_fallback_is_used_and_non_cpu_fallback_is_rejected() {
         Arc::clone(&cuda),
         Some(Arc::clone(&cpu)),
         None,
+        SESSION_CHILD_COMPILER,
         &Default::default(),
     )
     .unwrap();
@@ -6317,6 +6318,7 @@ fn child_executor_binds_formals_captures_and_inline_initializers_in_output_order
         auto_detect_cpu_ep().unwrap(),
         None,
         None,
+        SESSION_CHILD_COMPILER,
         &Default::default(),
     )
     .unwrap();
@@ -6367,6 +6369,7 @@ fn unary_child(name: &str) -> ChildExecutor {
         auto_detect_cpu_ep().unwrap(),
         None,
         None,
+        SESSION_CHILD_COMPILER,
         &Default::default(),
     )
     .unwrap()
@@ -6392,6 +6395,41 @@ fn child_executor_reuses_a_signature_after_an_intervening_signature() {
         vec![0.0]
     );
     assert_eq!(child.stats(), ChildExecutorStats { builds: 2, runs: 3 });
+}
+
+#[test]
+fn child_executor_keeps_cached_plan_after_injected_compiler_declines_new_shape() {
+    let mut child = unary_child("injected-compiler");
+    child.compiler = ChildCompiler {
+        build: |request| {
+            let input = request.graph.value(request.graph.inputs()[0]);
+            if matches!(input.shape(), [Dim::Static(2)]) {
+                return Err(SessionError::UnsupportedModel {
+                    reason: "injected test compiler declines two-element input; use one element"
+                        .into(),
+                });
+            }
+            (SESSION_CHILD_COMPILER.build)(request)
+        },
+    };
+    let scope = HashMap::new();
+    let admitted = Tensor::from_f32(&[1], &[-1.0]).unwrap();
+    let declined = Tensor::from_f32(&[2], &[-2.0, 3.0]).unwrap();
+
+    assert_eq!(
+        child.run(&[&admitted], &scope).unwrap()[0].to_vec_f32(),
+        vec![0.0]
+    );
+    let error = child.run(&[&declined], &scope).unwrap_err();
+    assert!(
+        error.to_string().contains("injected test compiler declines"),
+        "{error}"
+    );
+    assert_eq!(
+        child.run(&[&admitted], &scope).unwrap()[0].to_vec_f32(),
+        vec![0.0]
+    );
+    assert_eq!(child.stats(), ChildExecutorStats { builds: 1, runs: 2 });
 }
 
 #[test]
@@ -6449,6 +6487,7 @@ fn captured_add_child(name: &str) -> ChildExecutor {
         auto_detect_cpu_ep().unwrap(),
         None,
         None,
+        SESSION_CHILD_COMPILER,
         &Default::default(),
     )
     .unwrap()

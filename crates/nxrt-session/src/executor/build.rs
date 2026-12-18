@@ -950,11 +950,22 @@ pub(super) fn plan_residency_with(
     nxrt_ep_api::plan_residency(inputs, policy, None)
 }
 
-#[derive(Clone, Copy)]
-pub(super) enum ChildPlacement {
-    Session,
-    FixedHost,
-}
+pub(super) const SESSION_CHILD_COMPILER: ChildCompiler = ChildCompiler {
+    build: mixed::compile_child,
+};
+
+const FIXED_HOST_CHILD_COMPILER: ChildCompiler = ChildCompiler {
+    build: |request| {
+        Executor::build_fixed_host_graph(
+            request.graph,
+            request.weights,
+            request.ep,
+            request.execution_resources,
+            Some(request.node_state_scope),
+            &request.load_limits,
+        )
+    },
+};
 
 #[derive(Clone, Copy)]
 struct BuildPlacement {
@@ -963,7 +974,7 @@ struct BuildPlacement {
     hetero_enabled: bool,
     ordered_probe: bool,
     preserve_single_opset: bool,
-    children: ChildPlacement,
+    child_compiler: ChildCompiler,
 }
 
 impl BuildPlacement {
@@ -1126,7 +1137,7 @@ struct PreparedProviderGraph {
     load_limits: nxrt_loader::OnnxLoadLimits,
     node_state_scope: Option<Arc<NodeStateScope>>,
     runtime_policy: crate::SessionRuntimePolicy,
-    child_placement: ChildPlacement,
+    child_compiler: ChildCompiler,
     shared_weights: Option<Arc<nxrt_ep_api::SharedWeightSessionGuard>>,
 }
 
@@ -1323,7 +1334,7 @@ impl Executor {
                         hetero_enabled: false,
                         ordered_probe: false,
                         preserve_single_opset,
-                        children: ChildPlacement::Session,
+                        child_compiler: SESSION_CHILD_COMPILER,
                     },
                     fallback_ep,
                     None,
@@ -1368,7 +1379,7 @@ impl Executor {
             )));
         }
         if additional.is_empty() || require_cuda {
-            return Self::build_with_mode_and_state(
+            return mixed::build_with_placement(
                 graph,
                 weights,
                 primary,
@@ -1380,7 +1391,7 @@ impl Executor {
                         hetero_enabled,
                         ordered_probe: false,
                         preserve_single_opset,
-                        children: ChildPlacement::Session,
+                        child_compiler: SESSION_CHILD_COMPILER,
                     },
                     fallback_ep,
                     node_state_scope: None,
@@ -1393,7 +1404,7 @@ impl Executor {
         // Compiled EPContext artifacts are restored specifically on the primary
         // and cannot enter the ordered or heterogeneous placement paths.
         if nxrt_loader::ep_context_nodes(&graph).next().is_some() {
-            return Self::build_with_mode_and_state(
+            return mixed::build_with_placement(
                 graph,
                 weights,
                 primary,
@@ -1405,7 +1416,7 @@ impl Executor {
                         hetero_enabled: false,
                         ordered_probe: false,
                         preserve_single_opset,
-                        children: ChildPlacement::Session,
+                        child_compiler: SESSION_CHILD_COMPILER,
                     },
                     fallback_ep,
                     node_state_scope: None,
@@ -1431,7 +1442,7 @@ impl Executor {
                     hetero_enabled: false,
                     ordered_probe: true,
                     preserve_single_opset,
-                    children: ChildPlacement::Session,
+                    child_compiler: SESSION_CHILD_COMPILER,
                 },
                 fallback_ep.clone(),
                 None,
@@ -1458,7 +1469,7 @@ impl Executor {
             Err(error) => return Err(error),
         };
         if split_eligible && needs_cuda_host_strings(&graph, primary.as_ref()) {
-            return Self::build_with_mode_and_state(
+            return mixed::build_with_placement(
                 graph,
                 weights,
                 primary,
@@ -1470,7 +1481,7 @@ impl Executor {
                         hetero_enabled,
                         ordered_probe: false,
                         preserve_single_opset,
-                        children: ChildPlacement::Session,
+                        child_compiler: SESSION_CHILD_COMPILER,
                     },
                     fallback_ep,
                     node_state_scope: None,
@@ -1537,7 +1548,7 @@ impl Executor {
                     hetero_enabled: false,
                     ordered_probe: false,
                     preserve_single_opset,
-                    children: ChildPlacement::Session,
+                    child_compiler: SESSION_CHILD_COMPILER,
                 },
                 fallback_ep,
                 None,
@@ -1547,7 +1558,7 @@ impl Executor {
                 shared_weights,
             )
         } else if let Some(cpu) = fallback_ep {
-            Self::build_with_mode_and_state(
+            mixed::build_with_placement(
                 graph,
                 weights,
                 cpu,
@@ -1559,7 +1570,7 @@ impl Executor {
                         hetero_enabled: false,
                         ordered_probe: false,
                         preserve_single_opset,
-                        children: ChildPlacement::Session,
+                        child_compiler: SESSION_CHILD_COMPILER,
                     },
                     fallback_ep: None,
                     node_state_scope: None,
@@ -1632,16 +1643,18 @@ impl Executor {
         parent.set_subgraph(owner, "then_branch", graph.clone());
         let parent_scope = NodeStateScope::root(&parent, Arc::clone(&ep));
         let child_scope = parent_scope.child(&key)?;
-        let exec = Self::build_session_child(
-            graph,
-            weights,
-            ep,
-            None,
-            child_scope,
-            None,
-            crate::SessionRuntimePolicy::default(),
+        let exec = mixed::build_child(
+            ChildBuildRequest {
+                graph,
+                weights,
+                ep,
+                fallback_ep: None,
+                node_state_scope: child_scope,
+                execution_resources: None,
+                runtime_policy: crate::SessionRuntimePolicy::default(),
+                load_limits: *limits,
+            },
             true,
-            limits,
         )?;
         Ok((exec, parent_scope.ensure_inventory()))
     }
@@ -1688,7 +1701,7 @@ impl Executor {
         limits: &nxrt_loader::OnnxLoadLimits,
         shared_weights: Option<Arc<nxrt_ep_api::SharedWeightSessionGuard>>,
     ) -> Result<Self> {
-        Self::build_with_mode_and_state(
+        mixed::build_with_placement(
             graph,
             weights,
             ep,
@@ -1700,7 +1713,7 @@ impl Executor {
                     hetero_enabled,
                     ordered_probe: false,
                     preserve_single_opset: false,
-                    children: ChildPlacement::Session,
+                    child_compiler: SESSION_CHILD_COMPILER,
                 },
                 fallback_ep,
                 node_state_scope: None,
@@ -1759,7 +1772,7 @@ impl Executor {
                 hetero_enabled: false,
                 ordered_probe: false,
                 preserve_single_opset: false,
-                children: ChildPlacement::FixedHost,
+                child_compiler: FIXED_HOST_CHILD_COMPILER,
             },
             Some(ep),
             node_state_scope,
@@ -1767,83 +1780,6 @@ impl Executor {
             limits,
             None,
             None,
-        )
-    }
-
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "Cold child compilation inherits immutable load limits, runtime policy, and explicit logical ownership."
-    )]
-    pub(super) fn build_session_child(
-        graph: Graph,
-        weights: Arc<WeightStore>,
-        ep: Arc<dyn ExecutionProvider>,
-        fallback_ep: Option<Arc<dyn ExecutionProvider>>,
-        state: Arc<NodeStateScope>,
-        execution_resources: Option<Arc<nxrt_ep_api::resources::ExecutionResources>>,
-        runtime_policy: crate::SessionRuntimePolicy,
-        hetero_enabled: bool,
-        limits: &nxrt_loader::OnnxLoadLimits,
-    ) -> Result<Self> {
-        Self::build_with_mode_and_state(
-            graph,
-            weights,
-            ep,
-            BuildEnvironment {
-                load_limits: *limits,
-                placement_mode: BuildPlacement {
-                    require_cuda: runtime_policy.require_cuda,
-                    log_growing_symbols: runtime_policy.log_growing_symbols,
-                    hetero_enabled,
-                    ordered_probe: false,
-                    preserve_single_opset: false,
-                    children: ChildPlacement::Session,
-                },
-                fallback_ep,
-                node_state_scope: Some(state),
-                execution_resources,
-                model_path: None,
-                shared_weights: None,
-            },
-        )
-    }
-
-    fn build_with_mode_and_state(
-        mut graph: Graph,
-        weights: Arc<WeightStore>,
-        ep: Arc<dyn ExecutionProvider>,
-        environment: BuildEnvironment,
-    ) -> Result<Self> {
-        if let Some(fallback) = &environment.fallback_ep {
-            validate_cpu_fallback(fallback.as_ref())?;
-        }
-        prepare_execution(&mut graph)?;
-        if let Some(exec) = mixed::try_build(&graph, &weights, &ep, &environment)? {
-            if let Some(scope) = &environment.node_state_scope {
-                scope.mark_mixed_placement()?;
-            }
-            return Ok(exec);
-        }
-        let BuildEnvironment {
-            load_limits,
-            placement_mode,
-            fallback_ep,
-            node_state_scope,
-            execution_resources,
-            model_path,
-            shared_weights,
-        } = environment;
-        Self::build_single(
-            graph,
-            weights,
-            ep,
-            placement_mode,
-            fallback_ep,
-            node_state_scope,
-            execution_resources.clone(),
-            &load_limits,
-            model_path,
-            shared_weights,
         )
     }
 
@@ -1915,7 +1851,7 @@ impl Executor {
             load_limits,
             node_state_scope,
             runtime_policy,
-            child_placement,
+            child_compiler,
             fallback_ep,
             execution_resources,
             shared_weights,
@@ -2088,7 +2024,7 @@ impl Executor {
             weights,
             ep,
             fallback_ep,
-            child_placement,
+            child_compiler,
             heterogeneous: None,
             graph_slot: DeviceGraphSlot::Primary,
             graph_owner: DeviceGraphOwner::new(),
@@ -4452,7 +4388,7 @@ fn fold_constant_weight_subgraphs(
             hetero_enabled: false,
             ordered_probe: false,
             preserve_single_opset: false,
-            children: ChildPlacement::Session,
+            child_compiler: SESSION_CHILD_COMPILER,
         },
         None,
         None,

@@ -4,7 +4,86 @@ use crate::hetero::{
 };
 use nxrt_ep_api::EpId;
 
-pub(super) fn try_build(
+pub(super) fn compile_child(request: ChildBuildRequest) -> Result<Executor> {
+    build_child(request, hetero_placement_env_enabled())
+}
+
+pub(super) fn build_child(
+    ChildBuildRequest {
+        graph,
+        weights,
+        ep,
+        fallback_ep,
+        node_state_scope,
+        execution_resources,
+        runtime_policy,
+        load_limits,
+    }: ChildBuildRequest,
+    hetero_enabled: bool,
+) -> Result<Executor> {
+    build_with_placement(
+        graph,
+        weights,
+        ep,
+        BuildEnvironment {
+            load_limits,
+            placement_mode: BuildPlacement {
+                require_cuda: runtime_policy.require_cuda,
+                log_growing_symbols: runtime_policy.log_growing_symbols,
+                hetero_enabled,
+                ordered_probe: false,
+                preserve_single_opset: false,
+                child_compiler: SESSION_CHILD_COMPILER,
+            },
+            fallback_ep,
+            node_state_scope: Some(node_state_scope),
+            execution_resources,
+            model_path: None,
+            shared_weights: None,
+        },
+    )
+}
+
+pub(super) fn build_with_placement(
+    mut graph: Graph,
+    weights: Arc<WeightStore>,
+    ep: Arc<dyn ExecutionProvider>,
+    environment: BuildEnvironment,
+) -> Result<Executor> {
+    if let Some(fallback) = &environment.fallback_ep {
+        validate_cpu_fallback(fallback.as_ref())?;
+    }
+    prepare_execution(&mut graph)?;
+    if let Some(exec) = try_build(&graph, &weights, &ep, &environment)? {
+        if let Some(scope) = &environment.node_state_scope {
+            scope.mark_mixed_placement()?;
+        }
+        return Ok(exec);
+    }
+    let BuildEnvironment {
+        load_limits,
+        placement_mode,
+        fallback_ep,
+        node_state_scope,
+        execution_resources,
+        model_path,
+        shared_weights,
+    } = environment;
+    Executor::build_single(
+        graph,
+        weights,
+        ep,
+        placement_mode,
+        fallback_ep,
+        node_state_scope,
+        execution_resources.clone(),
+        &load_limits,
+        model_path,
+        shared_weights,
+    )
+}
+
+fn try_build(
     graph: &Graph,
     weights: &Arc<WeightStore>,
     ep: &Arc<dyn ExecutionProvider>,
@@ -97,7 +176,7 @@ pub(super) fn build(
             hetero_enabled: false,
             ordered_probe: false,
             preserve_single_opset: false,
-            children: ChildPlacement::Session,
+            child_compiler: SESSION_CHILD_COMPILER,
         },
         None,
         None,

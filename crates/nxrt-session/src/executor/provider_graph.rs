@@ -60,7 +60,7 @@ pub(super) fn prepare(
         load_limits,
         node_state_scope,
         runtime_policy: placement_mode.runtime_policy(),
-        child_placement: placement_mode.children,
+        child_compiler: placement_mode.child_compiler,
         shared_weights,
     })
 }

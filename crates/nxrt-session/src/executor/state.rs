@@ -482,7 +482,7 @@ pub(crate) struct Executor {
     pub(super) weights: Arc<WeightStore>,
     pub(super) ep: Arc<dyn ExecutionProvider>,
     pub(super) fallback_ep: Option<Arc<dyn ExecutionProvider>>,
-    pub(super) child_placement: ChildPlacement,
+    pub(super) child_compiler: ChildCompiler,
     /// Opt-in mixed-provider coordinator. When present, ordinary tensor runs
     /// dispatch through its per-provider child executors; the legacy fields
     /// remain an inert empty scaffold so default single-EP behavior is unchanged.
@@ -2463,6 +2463,22 @@ pub(super) struct CompiledChildPlan {
     pub(super) signature: Vec<ChildInputSignature>,
 }
 
+pub(super) struct ChildBuildRequest {
+    pub(super) graph: Graph,
+    pub(super) weights: Arc<WeightStore>,
+    pub(super) ep: Arc<dyn ExecutionProvider>,
+    pub(super) fallback_ep: Option<Arc<dyn ExecutionProvider>>,
+    pub(super) node_state_scope: Arc<NodeStateScope>,
+    pub(super) execution_resources: Option<Arc<nxrt_ep_api::resources::ExecutionResources>>,
+    pub(super) runtime_policy: crate::SessionRuntimePolicy,
+    pub(super) load_limits: nxrt_loader::OnnxLoadLimits,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct ChildCompiler {
+    pub(super) build: fn(ChildBuildRequest) -> Result<Executor>,
+}
+
 /// Control-flow bodies commonly alternate among a handful of stable shapes.
 /// Four entries cover those cases without retaining an unbounded set of plans.
 pub(super) const CHILD_EXECUTOR_CACHE_CAPACITY: usize = 4;
@@ -2482,7 +2498,7 @@ pub(super) struct ChildInputSignature {
 pub(crate) struct ChildExecutor {
     pub(super) load_limits: nxrt_loader::OnnxLoadLimits,
     pub(super) runtime_policy: crate::SessionRuntimePolicy,
-    pub(super) placement: ChildPlacement,
+    pub(super) compiler: ChildCompiler,
     pub(super) execution_resources: Option<Arc<nxrt_ep_api::resources::ExecutionResources>>,
     pub(super) name: String,
     pub(super) template: Graph,

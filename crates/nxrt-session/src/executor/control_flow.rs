@@ -160,6 +160,7 @@ impl ChildExecutor {
         ep: Arc<dyn ExecutionProvider>,
         fallback_ep: Option<Arc<dyn ExecutionProvider>>,
         node_state_scope: Option<Arc<NodeStateScope>>,
+        compiler: ChildCompiler,
         limits: &nxrt_loader::OnnxLoadLimits,
     ) -> Result<Self> {
         body.set_opset_imports(inherited_opsets.clone());
@@ -189,7 +190,7 @@ impl ChildExecutor {
         Ok(Self {
             load_limits: *limits,
             runtime_policy: crate::SessionRuntimePolicy::default(),
-            placement: ChildPlacement::Session,
+            compiler,
             execution_resources: None,
             name,
             template: body,
@@ -290,27 +291,16 @@ impl ChildExecutor {
 
         Ok(CompiledChildPlan {
             exec: {
-                let mut exec = match self.placement {
-                    ChildPlacement::Session => Executor::build_session_child(
-                        graph,
-                        self.weights.clone(),
-                        self.ep.clone(),
-                        self.fallback_ep.clone(),
-                        Arc::clone(&self.node_state_scope),
-                        self.execution_resources.clone(),
-                        self.runtime_policy,
-                        hetero_placement_env_enabled(),
-                        &self.load_limits,
-                    ),
-                    ChildPlacement::FixedHost => Executor::build_fixed_host_graph(
-                        graph,
-                        self.weights.clone(),
-                        self.ep.clone(),
-                        self.execution_resources.clone(),
-                        Some(Arc::clone(&self.node_state_scope)),
-                        &self.load_limits,
-                    ),
-                }?;
+                let mut exec = (self.compiler.build)(ChildBuildRequest {
+                    graph,
+                    weights: Arc::clone(&self.weights),
+                    ep: Arc::clone(&self.ep),
+                    fallback_ep: self.fallback_ep.clone(),
+                    node_state_scope: Arc::clone(&self.node_state_scope),
+                    execution_resources: self.execution_resources.clone(),
+                    runtime_policy: self.runtime_policy,
+                    load_limits: self.load_limits,
+                })?;
                 exec.set_trace_context(self.trace.clone());
                 exec.set_release_dead_values(self.release_dead_values);
                 exec
@@ -1001,9 +991,9 @@ impl Executor {
                 self.ep.clone(),
                 self.fallback_ep.clone(),
                 Some(self.node_state_scope.child(key)?),
+                self.child_compiler,
                 &self.load_limits,
             )?;
-            child.placement = self.child_placement;
             child.execution_resources = self.execution_resources.clone();
             child.runtime_policy = self.runtime_policy;
             child.set_trace_context(self.trace.clone());
