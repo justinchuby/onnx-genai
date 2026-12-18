@@ -59,6 +59,15 @@ sm_80+ batches of at least `max(64, groups)` routes are bucketed by expert on
 the device and projected as expert-grouped tensor-core tiles with the same
 per-element arithmetic.
 
+For multi-row `q8_k` projections of Q4_K/Q5_K/Q6_K banks on tensor-core
+devices, CUDA uses pipelined tiles: activation codes are staged into shared
+memory with asynchronous copies while the next half super-block of weights is
+prefetched into registers, and each super-block still folds in K order with the
+same rounded multiplies and adds. Tall 128-row tiles are used when the
+projection fills every SM twice, otherwise 64-row tiles. A bank without the
+vector-load alignment, or a device without the shared-memory budget, uses the
+earlier tensor-core tiles.
+
 On Windows Arm64, the CPU `PackedGroupedMatMul` integer path can dispatch rows
 in expert order for parallel prefill of at least 128 tokens and 64 output
 channels. This requires repeated experts and enough live routes to split across
