@@ -521,10 +521,14 @@ fn causal_conv_with_state(ctx: &mut InferenceContext) -> Result<(), ShapeInferEr
     let standard = ctx.node.is_default_domain();
     let present = ctx.node.outputs().get(1).is_some_and(Option::is_some);
     let state_input = if !standard && ctx.has_input(3) { 3 } else { 0 };
-    let state_dtype = ctx.input_dtype(state_input);
+    let concrete_dtype = |slot| {
+        ctx.input_dtype(slot)
+            .filter(|&dtype| dtype != DataType::Undefined)
+    };
+    let state_dtype = concrete_dtype(state_input);
     if let Some(input) = ctx.input_type(0).cloned() {
         ctx.set_output_type(0, input);
-    } else if let Some(dtype) = ctx.input_dtype(0) {
+    } else if let Some(dtype) = concrete_dtype(0) {
         ctx.set_output_dtype(0, dtype);
     }
     if !standard && !present {

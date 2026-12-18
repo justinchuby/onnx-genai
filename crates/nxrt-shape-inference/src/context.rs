@@ -155,13 +155,12 @@ impl NodeIo {
         }
     }
 
-    /// The known tensor element type, independently of rank.
+    /// Tensor element-type metadata, including `Undefined` on ranked shape-only facts.
     pub fn tensor_dtype(&self) -> Option<DataType> {
         self.type_info
             .as_ref()
             .map(|info| info.dtype)
             .or_else(|| Some(self.value_type.as_ref()?.as_tensor()?.dtype))
-            .filter(|&dtype| dtype != DataType::Undefined)
     }
 
     /// An i/o slot carrying a container [`ValueType`].
@@ -459,7 +458,7 @@ impl<'a> InferenceContext<'a> {
         self.input_type(i).map(|t| t.shape.as_slice())
     }
 
-    /// The inferred dtype of input `i`, if resolved.
+    /// Tensor element-type metadata for input `i`, including `Undefined` for a shape-only fact.
     pub fn input_dtype(&self, i: usize) -> Option<DataType> {
         self.inputs.get(i)?.tensor_dtype()
     }

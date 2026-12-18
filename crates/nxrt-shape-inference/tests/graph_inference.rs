@@ -2633,6 +2633,64 @@ fn rank_mismatched_matmul_does_not_collapse_sequence_onto_batch() {
 }
 
 #[test]
+fn global_pool_keeps_partial_dtype_for_a_float16_consumer() {
+    use nxrt_ir::static_shape;
+
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 22);
+    let mut input = |name, dtype, shape| {
+        let value = graph.create_named_value(name, dtype, static_shape(shape));
+        graph.add_input(value);
+        value
+    };
+    let x = input("x", DataType::Undefined, [1, 3, 5]);
+    let w = input("w", DataType::Float16, [3, 3, 3]);
+    let offset = input("offset", DataType::Float16, [1, 3, 3]);
+    let w_out = input("w_out", DataType::Float16, [3, 3, 1]);
+    let offset_out = input("offset_out", DataType::Float16, [1, 1, 1]);
+
+    let features = graph.create_named_value("features", DataType::Undefined, Shape::new());
+    let pooled = graph.create_named_value("pooled", DataType::Undefined, Shape::new());
+    let output = graph.create_named_value("output", DataType::Undefined, Shape::new());
+    for value in [features, pooled, output] {
+        graph.mark_value_shape_unknown(value);
+    }
+    graph.insert_node(node(
+        0,
+        "DeformConv",
+        vec![Some(x), Some(w), Some(offset)],
+        vec![features],
+    ));
+    graph.insert_node(node(
+        1,
+        "GlobalAveragePool",
+        vec![Some(features)],
+        vec![pooled],
+    ));
+    graph.insert_node(node(
+        2,
+        "DeformConv",
+        vec![Some(pooled), Some(w_out), Some(offset_out)],
+        vec![output],
+    ));
+    graph.add_output(output);
+
+    let imports = graph.opset_imports().clone();
+    InferenceRegistry::default_registry()
+        .infer_graph(&mut graph, &imports, MergePolicy::Strict)
+        .expect("pooling must not turn a shape-only tensor into FP32 before an FP16 consumer");
+    assert_eq!(graph.value(pooled).tensor_dtype(), None);
+    assert_eq!(
+        graph.value(pooled).tensor_shape(),
+        Some(&static_shape([1, 3, 1]))
+    );
+    assert_eq!(
+        graph.value(output).tensor_shape(),
+        Some(&static_shape([1, 3, 1]))
+    );
+}
+
+#[test]
 fn contrib_causal_conv_preserves_declared_state_dtype_with_unranked_past() {
     let mut graph = Graph::new();
     graph.set_opset_import("", 18);

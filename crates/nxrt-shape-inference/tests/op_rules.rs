@@ -3387,6 +3387,10 @@ fn causal_conv_contrib_preserves_past_dtype_and_checks_history() {
         "CausalConvWithState",
         "past_state history must be 2, got 5",
     );
+    let mut unknown_past_dtype = inputs(2);
+    unknown_past_dtype[3] = tin(DataType::Undefined, vec![c(1), c(3), c(2)]);
+    let outputs = run(&causal, unknown_past_dtype, 18);
+    assert!(outputs[1].type_info.is_none() && outputs[1].value_type.is_none());
 }
 
 #[test]

@@ -373,7 +373,14 @@ pub(crate) fn infer_node_output_dtypes(
             &mut interner,
         )
         .map_err(|error| error.to_string())?;
-    Ok(outputs.iter().map(NodeIo::tensor_dtype).collect())
+    Ok(outputs
+        .iter()
+        .map(|output| {
+            output
+                .tensor_dtype()
+                .filter(|&dtype| dtype != DataType::Undefined)
+        })
+        .collect())
 }
 
 fn node_io(input: &TensorView<'_>, read_operand: bool) -> Result<NodeIo, String> {
