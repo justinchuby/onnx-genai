@@ -14,12 +14,16 @@ fn required_node_output(node: &Node, index: usize, op: &str) -> Result<ValueId> 
         })
 }
 
+pub(crate) fn child_workspace_provider_error() -> SessionError {
+    SessionError::Internal(
+        "control-flow workspace loan requires the identical provider instance; do not lend workspace across provider contexts".into(),
+    )
+}
+
 impl<'a> ChildWorkspaceLoan<'a> {
     pub(super) fn new(executor: &'a mut Executor, parent: ParentWorkspaces<'a>) -> Result<Self> {
         if !Arc::ptr_eq(&executor.ep, parent.provider) {
-            return Err(SessionError::Internal(
-                "control-flow workspace loan requires the identical provider instance; do not lend workspace across provider contexts".into()
-            ));
+            return Err(child_workspace_provider_error());
         }
         // Bring an independent child's idle owner back into its own slot before
         // rejecting mixed ownership. A parent loan must never steal a child pool.
@@ -160,6 +164,7 @@ impl ChildExecutor {
         ep: Arc<dyn ExecutionProvider>,
         fallback_ep: Option<Arc<dyn ExecutionProvider>>,
         node_state_scope: Option<Arc<NodeStateScope>>,
+        compiler: ChildCompiler,
         limits: &nxrt_loader::OnnxLoadLimits,
     ) -> Result<Self> {
         body.set_opset_imports(inherited_opsets.clone());
@@ -188,8 +193,7 @@ impl ChildExecutor {
 
         Ok(Self {
             load_limits: *limits,
-            runtime_policy: crate::SessionRuntimePolicy::default(),
-            placement: ChildPlacement::Session,
+            compiler,
             execution_resources: None,
             name,
             template: body,
@@ -290,27 +294,15 @@ impl ChildExecutor {
 
         Ok(CompiledChildPlan {
             exec: {
-                let mut exec = match self.placement {
-                    ChildPlacement::Session => Executor::build_session_child(
-                        graph,
-                        self.weights.clone(),
-                        self.ep.clone(),
-                        self.fallback_ep.clone(),
-                        Arc::clone(&self.node_state_scope),
-                        self.execution_resources.clone(),
-                        self.runtime_policy,
-                        hetero_placement_env_enabled(),
-                        &self.load_limits,
-                    ),
-                    ChildPlacement::FixedHost => Executor::build_fixed_host_graph(
-                        graph,
-                        self.weights.clone(),
-                        self.ep.clone(),
-                        self.execution_resources.clone(),
-                        Some(Arc::clone(&self.node_state_scope)),
-                        &self.load_limits,
-                    ),
-                }?;
+                let mut exec = self.compiler.compile(ChildBuildRequest {
+                    graph,
+                    weights: Arc::clone(&self.weights),
+                    ep: Arc::clone(&self.ep),
+                    fallback_ep: self.fallback_ep.clone(),
+                    node_state_scope: Arc::clone(&self.node_state_scope),
+                    execution_resources: self.execution_resources.clone(),
+                    load_limits: self.load_limits,
+                })?;
                 exec.set_trace_context(self.trace.clone());
                 exec.set_release_dead_values(self.release_dead_values);
                 exec
@@ -559,13 +551,10 @@ impl Executor {
     ) -> Result<Tensor> {
         let allocator = crate::tensor::HostTensorAllocator::new(self.output_host_allocator())?;
         let bytes = nxrt_ir::checked_expected_bytes(dtype, &shape).ok_or_else(|| {
-            SessionError::ShapeOverflow {
-                value: "<external tensor materialization>".into(),
-                dims: shape.clone(),
-            }
+            SessionError::shape_overflow("<external tensor materialization>".into(), shape.clone())
         })?;
         if bytes == 0 {
-            return allocator.zeros(dtype, shape);
+            return allocator.zeros(dtype, shape).map_err(Into::into);
         }
         if let Some(strides) = strides.filter(|strides| !nxrt_ir::is_contiguous(&shape, strides)) {
             let element_bytes = dtype.byte_size();
@@ -578,17 +567,21 @@ impl Executor {
             }
             view_in_bounds(&shape, strides, byte_offset, element_bytes, source.len)?;
             let buffer = source.readable_buffer()?;
-            return allocator.fill(dtype, shape.clone(), |destination| {
-                gather_view_into(
-                    destination,
-                    crate::tensor::host_bytes(&buffer),
-                    &shape,
-                    strides,
-                    byte_offset,
-                    element_bytes,
-                );
-                Ok(())
-            });
+            return allocator
+                .fill(dtype, shape.clone(), |destination| {
+                    // SAFETY: the source is a live Host loan for this invocation.
+                    let source_bytes = unsafe { crate::tensor::host_bytes(&buffer) };
+                    gather_view_into(
+                        destination,
+                        source_bytes,
+                        &shape,
+                        strides,
+                        byte_offset,
+                        element_bytes,
+                    );
+                    Ok(())
+                })
+                .map_err(Into::into);
         }
         if byte_offset
             .checked_add(bytes)
@@ -610,10 +603,12 @@ impl Executor {
                 1,
             )
         };
-        allocator.fill(dtype, shape, |destination| {
-            self.ep.copy_to_host(&buffer, destination)?;
-            Ok(())
-        })
+        allocator
+            .fill(dtype, shape, |destination| {
+                self.ep.copy_to_host(&buffer, destination)?;
+                Ok(())
+            })
+            .map_err(Into::into)
     }
 
     /// The buffer-owning (root) value backing `vid`: `vid` itself if it owns a
@@ -696,12 +691,11 @@ impl Executor {
         // The buffer now belongs to the tensor; force a fresh allocation on the
         // next run instead of the reuse fast path (which assumes it is present).
         self.buffer_shapes.remove(&vid);
-        Ok(Some(Tensor::from_owned_buffer(
-            self.ep.clone(),
-            dtype,
-            shape.to_vec(),
-            buffer,
-        )))
+        // SAFETY: this is the exact owned allocation produced by self.ep with
+        // matching Host storage size, checked above.
+        Ok(Some(unsafe {
+            Tensor::from_owned_buffer(self.ep.clone(), dtype, shape.to_vec(), buffer)
+        }))
     }
 
     /// Contiguous row-major bytes of `vid` for `shape`/`dtype`, materializing a
@@ -1001,11 +995,10 @@ impl Executor {
                 self.ep.clone(),
                 self.fallback_ep.clone(),
                 Some(self.node_state_scope.child(key)?),
+                self.child_compiler.clone(),
                 &self.load_limits,
             )?;
-            child.placement = self.child_placement;
             child.execution_resources = self.execution_resources.clone();
-            child.runtime_policy = self.runtime_policy;
             child.set_trace_context(self.trace.clone());
             child.set_release_dead_values(self.release_dead_values_enabled);
             self.subgraph_execs.insert(key.clone(), child);
@@ -2003,12 +1996,9 @@ fn scan_slice(
     shape.remove(axis);
     let outer = checked_numel(&t.shape[..axis], || format!("Scan input {input_index}"))?;
     let inner = checked_numel(&t.shape[axis + 1..], || format!("Scan input {input_index}"))?;
-    let slice_numel = outer
-        .checked_mul(inner)
-        .ok_or_else(|| SessionError::ShapeOverflow {
-            value: format!("Scan input {input_index} slice"),
-            dims: shape.clone(),
-        })?;
+    let slice_numel = outer.checked_mul(inner).ok_or_else(|| {
+        SessionError::shape_overflow(format!("Scan input {input_index} slice"), shape.clone())
+    })?;
     let total_bytes = checked_storage_bytes(
         t.dtype,
         slice_numel,

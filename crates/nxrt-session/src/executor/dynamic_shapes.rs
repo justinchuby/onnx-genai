@@ -111,9 +111,7 @@ pub(super) fn dynamic_output_shapes(
     // rule can describe its outputs. It carries a subgraph the executor
     // replays instead, which is exact rather than reconstructed -- a wrong KV
     // shape here would corrupt the cache while still producing plausible text.
-    if node.domain() == crate::plugin_provider::PLUGIN_FUSED_DOMAIN
-        && node.op_type == crate::plugin_provider::PLUGIN_FUSED_OP
-    {
+    if nxrt_ep_api::abi::is_plugin_fused_node(node) {
         return plugin_fused_output_shapes(
             node,
             input_shapes,
@@ -632,7 +630,7 @@ pub(super) fn plugin_fused_output_shapes(
     input_values: &[Option<Vec<i64>>],
     input_float_values: &[Option<Vec<f64>>],
 ) -> Option<Vec<Vec<usize>>> {
-    let shape_graph = crate::plugin_provider::plugin_shape_graph(node)?;
+    let shape_graph = nxrt_ep_api::abi::plugin_shape_graph(node)?;
     if shape_graph.inputs().len() != input_shapes.len() {
         return None;
     }

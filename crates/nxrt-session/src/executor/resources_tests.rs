@@ -291,7 +291,9 @@ fn prepared_envelope_reaches_control_flow_shape_cache_native_graph_and_verify_si
                 );
             }
         }
-        let mut sibling = session.exec.build_verify_sibling(None).unwrap();
+        let mut sibling =
+            session_build::build_verify_sibling(&session.exec, session.runtime_policy, None)
+                .unwrap();
         let x = Tensor::from_f32(&[2], &[4., 5.]).unwrap();
         let condition = Tensor::from_raw(DataType::Bool, vec![], &[1]).unwrap();
         let outputs = sibling
@@ -438,7 +440,7 @@ fn funded_mlx_compiled_quantized_projection_uses_current_runtime_weights() {
                 .graph
                 .nodes()
                 .values()
-                .any(|node| node.op_type == crate::plugin_provider::PLUGIN_FUSED_OP),
+                .any(nxrt_ep_api::abi::is_plugin_fused_node),
             "the projection must actually execute through the plugin"
         );
         let mut previous = None;

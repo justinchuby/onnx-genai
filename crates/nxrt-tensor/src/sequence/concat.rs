@@ -8,13 +8,15 @@ use super::{
 };
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(crate) struct ConcatCopyStats {
+#[doc(hidden)]
+pub struct ConcatCopyStats {
     pub destination_writes: usize,
     pub source_materializations: usize,
 }
 
 /// Fully validated geometry for `ConcatFromSequence`.
-pub(crate) struct ConcatPlan {
+#[doc(hidden)]
+pub struct ConcatPlan {
     pub dtype: DataType,
     pub shape: Vec<usize>,
     pub bytes: usize,
@@ -26,7 +28,7 @@ pub(crate) struct ConcatPlan {
 }
 
 impl ConcatPlan {
-    pub(crate) fn new(sequence: &SequenceValue, axis: i64, new_axis: bool) -> SequenceResult<Self> {
+    pub fn new(sequence: &SequenceValue, axis: i64, new_axis: bool) -> SequenceResult<Self> {
         const OP: &str = "ConcatFromSequence";
         let first = sequence.items.first().ok_or(SequenceError::InvalidSplit {
             op: OP,
@@ -177,7 +179,7 @@ impl ConcatPlan {
         }
     }
 
-    pub(crate) fn write<F>(
+    pub fn write<F>(
         &self,
         sequence: &SequenceValue,
         allocator: &crate::HostTensorAllocator,
@@ -335,7 +337,8 @@ pub fn concat_in(
 
 /// Stack successive byte-padded slices along a new axis, without transferring
 /// their per-slice padding into the result.
-pub(crate) fn stack_new_axis(
+#[doc(hidden)]
+pub fn stack_new_axis(
     slices: &[u8],
     slice_count: usize,
     elem_shape: &[usize],

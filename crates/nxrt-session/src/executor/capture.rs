@@ -520,7 +520,7 @@ impl Executor {
         self.capture_growing_symbols = compute_capture_disqualifying_symbols_excluding_with_logging(
             &self.graph,
             &pinned,
-            self.runtime_policy.log_growing_symbols,
+            self.log_growing_symbols,
         );
         let count = pinned.len();
         let classifier = ShapeEvolutionClassifier::new(&self.graph, &pinned);
@@ -538,7 +538,7 @@ impl Executor {
         self.workspace_collection_memo = None;
         self.workspace_refresh.invalidate();
         self.capacity_pinned_kv_symbols = pinned;
-        if self.runtime_policy.log_growing_symbols {
+        if self.log_growing_symbols {
             eprintln!(
                 "[onnx-genai-capture] pinned {} fixed-capacity KV seq / freeze-safe mask symbol(s): {:?}; \
                  disqualifying set now {} symbol(s)",

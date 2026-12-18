@@ -1,5 +1,5 @@
 //! Uniquely owned initialized typed arrays over the host allocation domain.
-use crate::{HostTensorAllocator, SessionError, Tensor};
+use crate::{HostTensorAllocator, Tensor, TensorError};
 use nxrt_ir::DataType;
 use std::marker::PhantomData;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -80,14 +80,14 @@ impl<T: HostElement> Drop for PendingHostArray<T> {
 
 impl HostTensorAllocator {
     pub fn array<T: HostElement>(&self, length: usize) -> crate::Result<OwnedHostArray<T>> {
-        let bytes = length.checked_mul(std::mem::size_of::<T>()).ok_or_else(|| SessionError::Internal(format!(
+        let bytes = length.checked_mul(std::mem::size_of::<T>()).ok_or_else(|| TensorError::Internal(format!(
             "host array length {length} with element width {} overflows; reduce the payload length", std::mem::size_of::<T>()
         )))?;
         let mut pending =
             crate::tensor::PendingHostTensor::new(self.zeros(DataType::Uint8, vec![bytes])?);
         let backing = pending.tensor_mut();
         if !(backing.as_bytes().as_ptr() as usize).is_multiple_of(std::mem::align_of::<T>()) {
-            return Err(SessionError::Internal("host array backing is insufficiently aligned; fix the provider's host allocation alignment contract".into()));
+            return Err(TensorError::Internal("host array backing is insufficiently aligned; fix the provider's host allocation alignment contract".into()));
         }
         Ok(OwnedHostArray {
             backing: pending.publish(),
@@ -105,7 +105,7 @@ impl OwnedHostArray<f32> {
         let mut pending = crate::tensor::PendingHostTensor::new(tensor);
         let tensor = pending.tensor_mut();
         if tensor.dtype != DataType::Float32 || !tensor.layout.is_contiguous(&tensor.shape) {
-            return Err(SessionError::Internal(format!(
+            return Err(TensorError::Internal(format!(
                 "owned F32 array requires contiguous Float32 tensor backing, got {:?} {:?}; explicitly convert/gather the tensor first",
                 tensor.dtype, tensor.layout
             )));
@@ -113,7 +113,7 @@ impl OwnedHostArray<f32> {
         let bytes = tensor.unique_host_bytes_mut()?;
         let length = bytes.len() / std::mem::size_of::<f32>();
         if !(bytes.as_ptr() as usize).is_multiple_of(std::mem::align_of::<f32>()) {
-            return Err(SessionError::Internal("owned F32 array backing is misaligned; fix the Host provider's allocation contract".into()));
+            return Err(TensorError::Internal("owned F32 array backing is misaligned; fix the Host provider's allocation contract".into()));
         }
         let allocator = tensor.host_tensor_allocator()?;
         Ok(Self {
@@ -172,7 +172,7 @@ impl<T: HostElement> OwnedHostArray<T> {
     }
     pub fn try_clone_range(&self, range: std::ops::Range<usize>) -> crate::Result<Self> {
         let source = self.as_slice().get(range.clone()).ok_or_else(|| {
-            SessionError::Internal(format!(
+            TensorError::Internal(format!(
                 "host array range {range:?} exceeds {} elements; select a valid owned row range",
                 self.length
             ))
@@ -546,7 +546,8 @@ mod tests {
             original
         );
         let (owner, dtype, shape, layout) = tensor.into_shared_parts().unwrap();
-        let buffer = owner.read_only_alias();
+        // SAFETY: the tensor guard below retains the original read-only backing.
+        let buffer = unsafe { owner.read_only_alias() };
         let borrowed = Tensor::from_borrowed_parts_with_guard(
             owner.allocator().clone(),
             dtype,

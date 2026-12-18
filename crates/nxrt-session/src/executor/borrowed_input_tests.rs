@@ -73,7 +73,7 @@ fn fixture() -> Fixture {
         vec![Some(a), Some(b)],
         vec![output],
     ));
-    let executor = Executor::build(
+    let executor = crate::session_build::build(
         graph,
         Arc::new(WeightStore::new()),
         provider,
@@ -203,7 +203,7 @@ fn a_previously_created_host_loan_cannot_run_again_after_quarantine() {
     let source = Tensor::from_raw(DataType::Uint8, vec![8, 8], &[7; 64]).unwrap();
     let state = allocator.prepare_retained_host_cache(source, 64).unwrap();
     let inputs = [
-        ("state", crate::HostTensorRef::from_tensor(&state).unwrap()),
+        ("state", state.borrow_host().unwrap()),
         (
             "other",
             crate::HostTensorRef::new(DataType::Uint8, &[8, 8], &[1; 64]).unwrap(),
@@ -240,10 +240,13 @@ fn nested_borrowed_capture_preserves_parent_source_and_plain_host_copy_has_none(
     let host = crate::HostTensorRef::new(
         DataType::Uint8,
         &[8, 8],
-        crate::tensor::host_bytes(bindings[0].buffer()),
+        // SAFETY: the live Host binding's 64 bytes were initialized by the
+        // fixture and are borrowed immutably throughout this test.
+        unsafe { std::slice::from_raw_parts(bindings[0].device_ptr().cast(), 64) },
     )
     .unwrap()
-    .with_retained_backing(Some(owner));
+    .with_retained_backing(owner)
+    .unwrap();
     let inputs = [("state", host)];
     let metadata = ExternalValue {
         backing_source: Some(RunBackingSource::HostInput(0)),
@@ -339,7 +342,10 @@ fn managed_primary_buffer_visitor_reports_exact_value_owners_without_borrowed_in
     let resident_id = resident.managed_owner().unwrap().identity();
     let shared_buffer = fixture.executor.ep.allocate(64, 64).unwrap();
     let shared_id = shared_buffer.managed_owner().unwrap().identity();
-    let shared = crate::tensor::TensorBackingOwner::new(fixture.executor.ep.clone(), shared_buffer);
+    // SAFETY: the fixture's EP allocated shared_buffer and retains its owner.
+    let shared = unsafe {
+        crate::tensor::TensorBackingOwner::new(fixture.executor.ep.clone(), shared_buffer)
+    };
     let output = fixture.executor.graph.outputs()[0];
     if let Some(previous) = fixture.executor.buffers.insert(fixture.values[0], resident) {
         fixture.executor.ep.deallocate(previous).unwrap();
@@ -347,7 +353,7 @@ fn managed_primary_buffer_visitor_reports_exact_value_owners_without_borrowed_in
     if let Some(previous) = fixture
         .executor
         .buffers
-        .insert(output, shared.read_only_alias())
+        .insert(output, unsafe { shared.read_only_alias() })
     {
         fixture.executor.ep.deallocate(previous).unwrap();
     }

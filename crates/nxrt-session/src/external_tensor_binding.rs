@@ -137,12 +137,17 @@ impl InferenceSession {
             if let Access::Alias(_, state) = &binding.access
                 && let Some(owner) = state.retained_host_owner()
             {
-                loan.retain_scoped_input_owner(owner);
+                // SAFETY: this loan was created above from this exact state's
+                // external Host memory specification.
+                unsafe { loan.retain_scoped_input_owner(owner) };
             }
             bindings.push(loan);
         }
+        self.exec
+            .require_persistent("execution with persistent device bindings/state")?;
         let outputs = self
             .exec
+            .core_mut()
             .run_with_scoped_device_bindings(inputs, &mut bindings)?;
         let stats = bindings
             .iter()

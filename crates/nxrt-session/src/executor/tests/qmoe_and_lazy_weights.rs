@@ -202,7 +202,7 @@ fn atomic_qmoe_shared_source_conflict_keeps_complete_bank_resident_and_executes_
         vec![observed],
     ));
     graph.add_output(observed);
-    let mut reference = Executor::build(
+    let mut reference = crate::session_build::build(
         graph.clone(),
         weights.clone(),
         auto_detect_cpu_ep().unwrap(),
@@ -222,7 +222,7 @@ fn atomic_qmoe_shared_source_conflict_keeps_complete_bank_resident_and_executes_
     let mut observer = WeightDeliveryEp::new(true, Arc::new(std::sync::Mutex::new(Vec::new())));
     observer.native_metadata_observer = Some(true);
     let observer = Arc::new(observer);
-    let mut exec = Executor::build(
+    let mut exec = crate::session_build::build(
         graph.clone(),
         weights,
         observer.clone(),
@@ -367,7 +367,7 @@ fn nested_if_captured_external_qmoe_conflict_is_resident_and_preserves_scope() {
             .insert(attribute.into(), Attribute::Graph(Box::new(body.clone())));
         graph.set_subgraph(owner, attribute, body);
     }
-    let mut reference = Executor::build(
+    let mut reference = crate::session_build::build(
         flat,
         weights.clone(),
         auto_detect_cpu_ep().unwrap(),
@@ -379,7 +379,7 @@ fn nested_if_captured_external_qmoe_conflict_is_resident_and_preserves_scope() {
     let mut observer = WeightDeliveryEp::new(true, Arc::new(std::sync::Mutex::new(Vec::new())));
     observer.native_metadata_observer = Some(true);
     let observer = Arc::new(observer);
-    let mut exec = Executor::build(
+    let mut exec = crate::session_build::build(
         graph,
         weights.clone(),
         observer.clone(),
@@ -584,7 +584,7 @@ fn claimed_graph_preserves_host_mapping_without_pager_or_leaf_fallback() {
     let provider = Arc::new(provider);
     let declaration = provider.weight_delivery(graph.node(node), 18);
     assert!(declaration.input(1).borrows_host_mapping());
-    let mut exec = Executor::build(
+    let mut exec = crate::session_build::build(
         graph,
         weights.clone(),
         provider.clone(),
@@ -693,7 +693,7 @@ fn grouped_external_bank_keeps_bias_and_shared_consumer_resident_across_route_ch
     let mut observer = WeightDeliveryEp::new(true, Arc::new(std::sync::Mutex::new(Vec::new())));
     observer.native_metadata_observer = Some(true);
     let observer = Arc::new(observer);
-    let mut exec = Executor::build(
+    let mut exec = crate::session_build::build(
         graph.clone(),
         store.clone(),
         observer.clone(),
@@ -866,7 +866,7 @@ fn routed_factory_catalogs_real_fused_external_banks_without_paging_or_body_comp
                 let mut observer = WeightDeliveryEp::new(false, deliveries.clone());
                 observer.native_metadata_observer = Some(enabled);
                 let observer = Arc::new(observer);
-                let mut exec = Executor::build(
+                let mut exec = crate::session_build::build(
                     graph.clone(),
                     weights.clone(),
                     observer.clone(),
@@ -984,7 +984,7 @@ fn qmoe_expert_region_candidates_partition_expert_major_bank_without_changing_ha
     let bank_count = graph.initializers().len();
     let deliveries = Arc::new(std::sync::Mutex::new(Vec::new()));
     let ep = WeightDeliveryEp::new(true, deliveries);
-    let executor = Executor::build(
+    let executor = crate::session_build::build(
         graph,
         weights,
         Arc::new(ep),
@@ -1048,7 +1048,7 @@ fn qmoe_expert_region_candidates_omit_unknown_geometry_and_keep_atomic_bank_resi
 
     let deliveries = Arc::new(std::sync::Mutex::new(Vec::new()));
     let ep = WeightDeliveryEp::new(true, deliveries);
-    let executor = Executor::build(
+    let executor = crate::session_build::build(
         graph,
         weights,
         Arc::new(ep),
@@ -1084,7 +1084,7 @@ fn qmoe_dispatch_acquires_exactly_one_routed_residency_guard_per_node() {
     let deliveries = Arc::new(std::sync::Mutex::new(Vec::new()));
     let ep = WeightDeliveryEp::new(true, deliveries);
     let calls = Arc::clone(&ep.routed_residency_calls);
-    let mut executor = Executor::build(
+    let mut executor = crate::session_build::build(
         graph,
         weights,
         Arc::new(ep),
@@ -1137,7 +1137,7 @@ fn non_qmoe_dispatch_never_acquires_a_routed_residency_guard() {
     let deliveries = Arc::new(std::sync::Mutex::new(Vec::new()));
     let ep = WeightDeliveryEp::new(true, deliveries);
     let calls = Arc::clone(&ep.routed_residency_calls);
-    let mut executor = Executor::build(
+    let mut executor = crate::session_build::build(
         graph,
         Arc::new(WeightStore::new()),
         Arc::new(ep),
@@ -1176,7 +1176,7 @@ fn claim_time_optional_input_dtype_is_undefined_not_silently_float32() {
     let deliveries = Arc::new(std::sync::Mutex::new(Vec::new()));
     let mut ep = WeightDeliveryEp::new(false, deliveries);
     ep.optional_input_contract = true;
-    let executor = Executor::build(
+    let executor = crate::session_build::build(
         graph,
         Arc::new(WeightStore::new()),
         Arc::new(ep),
@@ -1418,7 +1418,7 @@ fn executor_opens_per_op_span_only_when_tracing_enabled() {
         let ep: Arc<dyn ExecutionProvider> =
             Arc::new(WeightDeliveryEp::new(false, Arc::clone(&deliveries)));
         let mut executor =
-            Executor::build(graph, weights, ep, None, None, &Default::default()).unwrap();
+            crate::session_build::build(graph, weights, ep, None, None, &Default::default()).unwrap();
         let (trace, events) = TraceContext::in_memory();
         trace.set_enabled(false);
         executor.set_trace_context(trace);
@@ -1438,7 +1438,7 @@ fn executor_opens_per_op_span_only_when_tracing_enabled() {
         let ep: Arc<dyn ExecutionProvider> =
             Arc::new(WeightDeliveryEp::new(false, Arc::clone(&deliveries)));
         let mut executor =
-            Executor::build(graph, weights, ep, None, None, &Default::default()).unwrap();
+            crate::session_build::build(graph, weights, ep, None, None, &Default::default()).unwrap();
         let (trace, events) = TraceContext::in_memory();
         executor.set_trace_context(trace);
         let _ = executor.run(&[]).unwrap();
@@ -1696,7 +1696,7 @@ fn unique_28_bfloat16_executes_in_strict_cuda_session() {
     let mut cuda = CudaExecutionProvider::new(0).expect("CUDA device 0");
     cuda.initialize(&nxrt_ep_api::EpConfig::default())
         .expect("initialize CUDA");
-    let mut executor = Executor::build_with_cuda_requirement(
+    let mut executor = crate::session_build::build_with_cuda_requirement(
         graph,
         Arc::new(WeightStore::new()),
         Arc::new(cuda),
@@ -1746,7 +1746,7 @@ fn sealed_bqmoe_executes_through_production_session_path() {
     let input = Tensor::from_f32(&[1, 32], &input_values).unwrap();
     let router = Tensor::from_f32(&[1, 2], &[3.0, 1.0]).unwrap();
 
-    let mut cpu = Executor::build(
+    let mut cpu = crate::session_build::build(
         sealed_bqmoe_session_graph(),
         Arc::new(WeightStore::new()),
         Arc::new(CpuExecutionProvider::new().unwrap()),
@@ -1760,7 +1760,7 @@ fn sealed_bqmoe_executes_through_production_session_path() {
     let cuda = Arc::new(CudaExecutionProvider::new_default().unwrap());
     let runtime = Arc::clone(cuda.runtime());
     let dense_before = BLOCK_QUANT_MOE_DENSE_EXPANSIONS.load(Ordering::Relaxed);
-    let mut executor = Executor::build(
+    let mut executor = crate::session_build::build(
         sealed_bqmoe_session_graph(),
         Arc::new(WeightStore::new()),
         Arc::clone(&cuda) as Arc<dyn ExecutionProvider>,
@@ -1913,7 +1913,7 @@ fn sealed_bqmoe_executes_through_production_session_path() {
     );
 
     let preparation_before = nxrt_ep_cuda::block_quantized_moe_preparation_counts();
-    let mut preparation_control = Executor::build(
+    let mut preparation_control = crate::session_build::build(
         sealed_bqmoe_session_graph(),
         Arc::new(WeightStore::new()),
         Arc::new(CudaExecutionProvider::new_default().unwrap()),
@@ -3442,7 +3442,7 @@ fn executor_selects_lazy_or_resident_weight_delivery_from_ep_capability() {
         let ep: Arc<dyn ExecutionProvider> =
             Arc::new(WeightDeliveryEp::new(lazy, Arc::clone(&deliveries)));
         let mut executor =
-            Executor::build(graph, weights, ep, None, None, &Default::default()).unwrap();
+            crate::session_build::build(graph, weights, ep, None, None, &Default::default()).unwrap();
         let outputs = executor.run(&[]).unwrap();
 
         assert_eq!(outputs[0].as_bytes(), &[1, 2, 3, 4]);
@@ -3461,7 +3461,7 @@ fn lazy_weight_execution_borrows_prepared_workspace_with_logical_geometry() {
         // Four logical weight rows require 64 bytes. The absent device view
         // would incorrectly produce the one-row 16-byte bound.
         ep.workspace_bytes_per_row = 16;
-        let mut executor = Executor::build(
+        let mut executor = crate::session_build::build(
             graph,
             weights,
             Arc::new(ep),
@@ -3516,7 +3516,7 @@ fn lazy_weight_workspace_metadata_follows_execution_slots() {
     let deliveries = Arc::new(std::sync::Mutex::new(Vec::new()));
     let mut ep = WeightDeliveryEp::new(true, Arc::clone(&deliveries));
     ep.workspace_bytes_per_row = 16;
-    let mut executor = Executor::build(
+    let mut executor = crate::session_build::build(
         graph,
         weights,
         Arc::new(ep),
@@ -3560,7 +3560,7 @@ fn lazy_weight_workspace_refusal_precedes_materialization_and_can_retry() {
     ep.workspace_bytes = 64;
     // Only refuse the workspace; output allocation has a different extent.
     ep.fail_allocation_size.store(64, Ordering::Relaxed);
-    let mut executor = Executor::build(
+    let mut executor = crate::session_build::build(
         graph,
         weights,
         Arc::new(ep),
@@ -3603,7 +3603,7 @@ fn executor_prefetches_next_lazy_weight_before_current_node_runs() {
     let ep: Arc<dyn ExecutionProvider> =
         Arc::new(WeightDeliveryEp::new(true, Arc::clone(&deliveries)));
     let mut executor =
-        Executor::build(graph, weights, ep, None, None, &Default::default()).unwrap();
+        crate::session_build::build(graph, weights, ep, None, None, &Default::default()).unwrap();
     let outputs = executor.run(&[]).unwrap();
 
     assert_eq!(outputs[0].as_bytes(), &[5, 6, 7, 8]);
@@ -3629,7 +3629,7 @@ fn host_mapping_delivery_is_per_consumer_and_skips_only_its_lookahead() {
             let deliveries = Arc::new(std::sync::Mutex::new(Vec::new()));
             let mut ep = WeightDeliveryEp::new(true, deliveries.clone());
             ep.host_mapping_slots.push((host_node, 0));
-            let mut executor = Executor::build(
+            let mut executor = crate::session_build::build(
                 graph,
                 weights,
                 Arc::new(ep),
@@ -3675,7 +3675,7 @@ fn non_host_lazy_only_initializer_skips_eager_device_residency() {
             Arc::clone(&host_uploads),
         ));
         let mut executor =
-            Executor::build(graph, weights, ep, None, None, &Default::default()).unwrap();
+            crate::session_build::build(graph, weights, ep, None, None, &Default::default()).unwrap();
 
         assert_eq!(
             allocations.load(Ordering::Relaxed),
@@ -3730,7 +3730,7 @@ fn initializer_shared_with_resident_consumer_uses_one_device_copy() {
         Arc::clone(&host_uploads),
     ));
     let mut executor =
-        Executor::build(graph, weights, ep, None, None, &Default::default()).unwrap();
+        crate::session_build::build(graph, weights, ep, None, None, &Default::default()).unwrap();
 
     assert!(
         !executor.weight_handles.contains_key(&weight),
@@ -3765,17 +3765,14 @@ fn coverage_collector_surfaces_ep_decline_reason() {
         vec![output],
     ));
 
-    let ep = CpuExecutionProvider::new().unwrap();
-    let artifact_config = ExecutorArtifactConfig::issue(
-        ep.executor_artifact_policy().unwrap(),
-        issue_executor_instance_id().unwrap(),
-    )
-    .unwrap();
+    let ep = Arc::new(CpuExecutionProvider::new().unwrap());
+    let transaction = ArtifactBuildTransaction::begin(ep.clone()).unwrap();
+    let artifact_config = transaction.scope();
     let mut issues = Vec::new();
     collect_cuda_coverage_issues(
         &graph,
         &graph,
-        &ep,
+        ep.as_ref(),
         artifact_config,
         "graph",
         &mut issues,
@@ -3836,20 +3833,17 @@ fn cuda_coverage_report_groups_all_distinct_failure_classes_deterministically() 
         ));
     }
 
-    let ep = WeightDeliveryEp::with_device(
+    let ep = Arc::new(WeightDeliveryEp::with_device(
         false,
         Arc::new(std::sync::Mutex::new(Vec::new())),
         nxrt_ir::DeviceId::cuda(0),
         Arc::new(AtomicUsize::new(0)),
         Arc::new(AtomicUsize::new(0)),
-    );
-    let artifact_config = ExecutorArtifactConfig::issue(
-        ep.executor_artifact_policy().unwrap(),
-        issue_executor_instance_id().unwrap(),
-    )
-    .unwrap();
+    ));
+    let transaction = ArtifactBuildTransaction::begin(ep.clone()).unwrap();
+    let artifact_config = transaction.scope();
     let report = || {
-        cuda_fallback_report(&graph, &ep, artifact_config, false, false)
+        cuda_fallback_report(&graph, ep.as_ref(), artifact_config, false, false)
             .unwrap()
             .expect("CUDA declines must produce a fallback report")
             .to_string()
@@ -4145,7 +4139,7 @@ fn static_preparation_reaches_first_kernels_and_keeps_unrecognized_owners_alive(
                 probe: probe.clone(),
                 recognized: matches!(mode, 0 | 2),
             });
-            let mut executor = Executor::build(
+            let mut executor = crate::session_build::build(
                 graph,
                 Arc::new(WeightStore::new()),
                 ep,
@@ -4310,7 +4304,7 @@ fn producer_backed_initializer_defaults_never_freeze_runtime_operands() {
     ));
     let cpu: Arc<dyn ExecutionProvider> =
         Arc::new(CpuExecutionProvider::initialized_with_resources(Default::default()).unwrap());
-    let mut executor = Executor::build(
+    let mut executor = crate::session_build::build(
         graph,
         Arc::new(WeightStore::new()),
         cpu,
@@ -4377,7 +4371,7 @@ fn symbolic_cpu_session_prepares_constants_at_load_with_own_retention_policy() {
                 .with_cache_retention(nxrt_ep_cpu::CpuCacheRetention::new(admitted)),
         )
         .unwrap();
-        let mut executor = Executor::build(
+        let mut executor = crate::session_build::build(
             graph,
             Arc::new(WeightStore::new()),
             Arc::new(cpu),
@@ -4442,7 +4436,7 @@ fn static_constant_preparation_never_caches_producer_backed_initializer_defaults
         vec![Some(x), Some(b)],
         vec![y],
     ));
-    let mut executor = Executor::build(
+    let mut executor = crate::session_build::build(
         graph,
         Arc::new(WeightStore::new()),
         auto_detect_cpu_ep().unwrap(),
@@ -4487,7 +4481,7 @@ fn configured_cpu_fallback_is_used_and_non_cpu_fallback_is_rejected() {
         )
         .unwrap(),
     );
-    let mut exec = Executor::build_with_mode(
+    let mut exec = crate::session_build::build_with_mode(
         make_graph(),
         Arc::new(WeightStore::new()),
         Arc::clone(&cuda),
@@ -4514,6 +4508,7 @@ fn configured_cpu_fallback_is_used_and_non_cpu_fallback_is_rejected() {
         Arc::clone(&cuda),
         Some(Arc::clone(&cpu)),
         None,
+        session_build::child_compiler(Default::default()),
         &Default::default(),
     )
     .unwrap();
@@ -4524,7 +4519,7 @@ fn configured_cpu_fallback_is_used_and_non_cpu_fallback_is_rejected() {
         child.compiled[0].exec.fallback_ep.as_ref().unwrap(),
         &cpu
     ));
-    let error = Executor::build_with_mode(
+    let error = crate::session_build::build_with_mode(
         make_graph(),
         Arc::new(WeightStore::new()),
         Arc::clone(&cuda),
@@ -4574,7 +4569,7 @@ fn cuda_decline_warns_and_falls_back_to_cpu_unless_strict() {
         )) as Arc<dyn ExecutionProvider>
     };
 
-    let exec = Executor::build_with_cuda_requirement(
+    let exec = crate::session_build::build_with_cuda_requirement(
         graph(),
         Arc::new(WeightStore::new()),
         cuda_ep(),
@@ -4593,7 +4588,7 @@ fn cuda_decline_warns_and_falls_back_to_cpu_unless_strict() {
     assert_eq!(report.declines[0].op_type, "Relu");
     assert!(report.declines[0].reason.contains("intentionally declines"));
 
-    let strict = Executor::build_with_cuda_requirement(
+    let strict = crate::session_build::build_with_cuda_requirement(
         graph(),
         Arc::new(WeightStore::new()),
         cuda_ep(),
@@ -4898,7 +4893,7 @@ fn strict_cuda_failed_build_rolls_back_real_qmoe_producer_and_preserves_sibling(
         }
     };
 
-    let sibling = Executor::build_with_cuda_requirement(
+    let sibling = crate::session_build::build_with_cuda_requirement(
         static_qmoe_with_optional_decline_tail(false),
         Arc::new(WeightStore::new()),
         provider.clone(),
@@ -4914,7 +4909,7 @@ fn strict_cuda_failed_build_rolls_back_real_qmoe_producer_and_preserves_sibling(
     let probe = Arc::new(StrictCudaBuildRollbackProbeEp::new(provider.clone()));
     let ep: Arc<dyn ExecutionProvider> = probe.clone();
     let before_claims = provider.executor_artifact_generation_claims();
-    let error = match Executor::build_with_cuda_requirement(
+    let error = match crate::session_build::build_with_cuda_requirement(
         static_qmoe_with_optional_decline_tail(true),
         Arc::new(WeightStore::new()),
         ep.clone(),
@@ -5021,7 +5016,7 @@ fn strict_cuda_failed_build_rolls_back_real_qmoe_producer_and_preserves_sibling(
         sibling_before.producer_nodes
     );
 
-    let retry = Executor::build_with_cuda_requirement(
+    let retry = crate::session_build::build_with_cuda_requirement(
         static_qmoe_with_optional_decline_tail(true),
         Arc::new(WeightStore::new()),
         ep,
@@ -5390,7 +5385,7 @@ fn assert_probe_rolled_back_once(ep: &BuildTransactionProbeEp, producers: usize)
 fn strict_cuda_partial_multinode_admission_rolls_back_once() {
     let ep =
         Arc::new(BuildTransactionProbeEp::new().with_fail_node("decline_after_two_publications"));
-    let error = match Executor::build_with_cuda_requirement(
+    let error = match crate::session_build::build_with_cuda_requirement(
         build_transaction_probe_graph(&[
             "first_publication",
             "second_publication",
@@ -5417,7 +5412,7 @@ fn strict_cuda_partial_multinode_admission_rolls_back_once() {
 #[test]
 fn non_strict_cpu_fallback_rebinds_after_rolling_back_cuda_scope_once() {
     let ep = Arc::new(BuildTransactionProbeEp::new().with_fail_node("decline"));
-    let executor = Executor::build_with_cuda_requirement(
+    let executor = crate::session_build::build_with_cuda_requirement(
         build_transaction_probe_graph(&["producer", "decline"]),
         Arc::new(WeightStore::new()),
         ep.clone(),
@@ -5436,7 +5431,7 @@ fn non_strict_cpu_fallback_rebinds_after_rolling_back_cuda_scope_once() {
 fn build_finalization_failure_rolls_back_before_executor_owns_teardown() {
     let ep =
         Arc::new(BuildTransactionProbeEp::new().with_finalization(BuildProbeFinalization::Fail));
-    let error = match Executor::build_with_cuda_requirement(
+    let error = match crate::session_build::build_with_cuda_requirement(
         build_transaction_probe_graph(&["producer"]),
         Arc::new(WeightStore::new()),
         ep.clone(),
@@ -5460,7 +5455,7 @@ fn foreign_generation_finalization_report_rolls_back_exact_build_scope() {
     let ep = Arc::new(
         BuildTransactionProbeEp::new().with_finalization(BuildProbeFinalization::ForeignGeneration),
     );
-    let error = match Executor::build_with_cuda_requirement(
+    let error = match crate::session_build::build_with_cuda_requirement(
         build_transaction_probe_graph(&["producer"]),
         Arc::new(WeightStore::new()),
         ep.clone(),
@@ -5483,7 +5478,7 @@ fn foreign_generation_finalization_report_rolls_back_exact_build_scope() {
 fn post_preflight_executor_allocation_failure_rolls_back_exact_scope() {
     let ep = Arc::new(BuildTransactionProbeEp::new());
     ep.fail_next_allocation();
-    let error = match Executor::build_with_cuda_requirement(
+    let error = match crate::session_build::build_with_cuda_requirement(
         build_transaction_probe_graph(&["producer"]),
         Arc::new(WeightStore::new()),
         ep.clone(),
@@ -5505,7 +5500,7 @@ fn post_preflight_executor_allocation_failure_rolls_back_exact_scope() {
 fn rollback_failure_preserves_initiating_build_error_and_is_not_retried() {
     let ep = Arc::new(BuildTransactionProbeEp::new().with_fail_node("decline"));
     ep.fail_cleanup();
-    let error = match Executor::build_with_cuda_requirement(
+    let error = match crate::session_build::build_with_cuda_requirement(
         build_transaction_probe_graph(&["producer", "decline"]),
         Arc::new(WeightStore::new()),
         ep.clone(),
@@ -5539,7 +5534,7 @@ fn rollback_panic_is_converted_without_masking_the_build_error() {
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe({
         let ep = ep.clone();
         move || {
-            Executor::build_with_cuda_requirement(
+            crate::session_build::build_with_cuda_requirement(
                 build_transaction_probe_graph(&["producer", "decline"]),
                 Arc::new(WeightStore::new()),
                 ep,
@@ -5565,7 +5560,7 @@ fn panic_after_partial_publication_runs_transaction_drop_once() {
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe({
         let ep = ep.clone();
         move || {
-            let _ = Executor::build_with_cuda_requirement(
+            let _ = crate::session_build::build_with_cuda_requirement(
                 build_transaction_probe_graph(&["producer", "panic_after_publish"]),
                 Arc::new(WeightStore::new()),
                 ep,
@@ -5646,7 +5641,7 @@ fn sequence_executor_preserves_element_arc_identity() {
     ));
     graph.add_output(second_at);
 
-    let mut executor = Executor::build(
+    let mut executor = crate::session_build::build(
         graph,
         Arc::new(WeightStore::new()),
         auto_detect_cpu_ep().unwrap(),
@@ -5718,7 +5713,7 @@ fn sub_byte_view_bounds_rejects_geometry_overflow() {
     );
     assert!(matches!(
         error,
-        Err(SessionError::ShapeOverflow { ref value, ref dims })
+        Err(SessionError::Tensor(crate::TensorError::ShapeOverflow { ref value, ref dims }))
             if value == "sub-byte tensor view element range" && dims == &overflow_shape
     ));
 }
@@ -5754,7 +5749,7 @@ fn sub_byte_view_bounds_respects_signed_element_strides() {
 fn device_binding_validation_rejects_geometry_overflow() {
     let element_count = usize::MAX / 4;
     let error = crate::tensor::required_binding_bytes(DataType::Float64, &[element_count], "huge");
-    assert!(matches!(error, Err(SessionError::ShapeOverflow { .. })));
+    assert!(matches!(error, Err(crate::TensorError::ShapeOverflow { .. })));
 }
 
 /// Symbol substitution: static dims pass through, bound symbols resolve, an
@@ -5782,7 +5777,7 @@ fn checked_numel_detects_overflow() {
     // A product past usize::MAX overflows.
     let huge = [usize::MAX, 2];
     let err = checked_numel(&huge, || "value#9".into());
-    assert!(matches!(err, Err(SessionError::ShapeOverflow { .. })));
+    assert!(matches!(err, Err(SessionError::Tensor(crate::TensorError::ShapeOverflow { .. }))));
 }
 
 #[test]
@@ -5808,7 +5803,7 @@ fn checked_storage_bytes_detects_byte_overflow() {
     // `* 8` bytes for Float64 wraps — this is the exploited under-alloc.
     let numel = usize::MAX / 4;
     let err = checked_storage_bytes(DataType::Float64, numel, || "value#9".into(), &[numel]);
-    assert!(matches!(&err, Err(SessionError::ShapeOverflow { .. })));
+    assert!(matches!(&err, Err(SessionError::Tensor(crate::TensorError::ShapeOverflow { .. }))));
     let message = err.unwrap_err().to_string();
     assert!(
         message.contains("storage geometry") && message.contains("reduce"),
@@ -5926,7 +5921,7 @@ fn compress_runs_with_image_sized_condition_including_empty_and_full() {
         graph.insert_node(node);
         graph.add_output(y);
 
-        let mut executor = Executor::build(
+        let mut executor = crate::session_build::build(
             graph,
             Arc::new(WeightStore::new()),
             auto_detect_cpu_ep().unwrap(),
@@ -6317,6 +6312,7 @@ fn child_executor_binds_formals_captures_and_inline_initializers_in_output_order
         auto_detect_cpu_ep().unwrap(),
         None,
         None,
+        session_build::child_compiler(Default::default()),
         &Default::default(),
     )
     .unwrap();
@@ -6367,6 +6363,7 @@ fn unary_child(name: &str) -> ChildExecutor {
         auto_detect_cpu_ep().unwrap(),
         None,
         None,
+        session_build::child_compiler(Default::default()),
         &Default::default(),
     )
     .unwrap()
@@ -6392,6 +6389,40 @@ fn child_executor_reuses_a_signature_after_an_intervening_signature() {
         vec![0.0]
     );
     assert_eq!(child.stats(), ChildExecutorStats { builds: 2, runs: 3 });
+}
+
+#[test]
+fn child_executor_keeps_cached_plan_after_injected_compiler_declines_new_shape() {
+    let mut child = unary_child("injected-compiler");
+    let compiler = child.compiler.clone();
+    child.compiler = ChildCompiler::new(move |request| {
+            let input = request.graph.value(request.graph.inputs()[0]);
+            if matches!(input.shape(), [Dim::Static(2)]) {
+                return Err(SessionError::UnsupportedModel {
+                    reason: "injected test compiler declines two-element input; use one element"
+                        .into(),
+                });
+            }
+            compiler.compile(request)
+    });
+    let scope = HashMap::new();
+    let admitted = Tensor::from_f32(&[1], &[-1.0]).unwrap();
+    let declined = Tensor::from_f32(&[2], &[-2.0, 3.0]).unwrap();
+
+    assert_eq!(
+        child.run(&[&admitted], &scope).unwrap()[0].to_vec_f32(),
+        vec![0.0]
+    );
+    let error = child.run(&[&declined], &scope).unwrap_err();
+    assert!(
+        error.to_string().contains("injected test compiler declines"),
+        "{error}"
+    );
+    assert_eq!(
+        child.run(&[&admitted], &scope).unwrap()[0].to_vec_f32(),
+        vec![0.0]
+    );
+    assert_eq!(child.stats(), ChildExecutorStats { builds: 1, runs: 2 });
 }
 
 #[test]
@@ -6449,6 +6480,7 @@ fn captured_add_child(name: &str) -> ChildExecutor {
         auto_detect_cpu_ep().unwrap(),
         None,
         None,
+        session_build::child_compiler(Default::default()),
         &Default::default(),
     )
     .unwrap()
@@ -6542,7 +6574,7 @@ fn aligned_external_initializer_is_borrowed_zero_copy() {
     g.add_output(y);
 
     let ep = auto_detect_cpu_ep().unwrap();
-    let exec = Executor::build(g, Arc::new(store), ep, None, None, &Default::default()).unwrap();
+    let exec = crate::session_build::build(g, Arc::new(store), ep, None, None, &Default::default()).unwrap();
 
     let weight = &exec.graph.initializers()[&w];
     let src = exec.weights().bytes(weight).unwrap();
@@ -6602,7 +6634,7 @@ fn device_unaligned_external_initializer_is_borrowed_at_dtype_alignment() {
 
     let ep = auto_detect_cpu_ep().unwrap();
     let mut exec =
-        Executor::build(g, Arc::new(store), ep, None, None, &Default::default()).unwrap();
+        crate::session_build::build(g, Arc::new(store), ep, None, None, &Default::default()).unwrap();
 
     let weight = &exec.graph.initializers()[&w];
     let src = exec.weights().bytes(weight).unwrap();
@@ -6677,7 +6709,7 @@ fn unaligned_external_qmoe_keeps_route_first_enabled_and_matches_legacy() {
         &nxrt_loader::OnnxLoadLimits::default(),
     )
     .unwrap();
-    let mut legacy = Executor::build(
+    let mut legacy = crate::session_build::build(
         legacy_graph,
         legacy_weights,
         auto_detect_cpu_ep().unwrap(),
@@ -6696,7 +6728,7 @@ fn unaligned_external_qmoe_keeps_route_first_enabled_and_matches_legacy() {
         &nxrt_loader::OnnxLoadLimits::default(),
     )
     .unwrap();
-    let mut offload = Executor::build(
+    let mut offload = crate::session_build::build(
         offload_graph,
         offload_weights,
         auto_detect_cpu_ep().unwrap(),
@@ -6777,7 +6809,7 @@ fn producer_backed_initializer_is_not_borrowed() {
     );
 
     let ep = auto_detect_cpu_ep().unwrap();
-    let exec = Executor::build(g, Arc::new(store), ep, None, None, &Default::default()).unwrap();
+    let exec = crate::session_build::build(g, Arc::new(store), ep, None, None, &Default::default()).unwrap();
 
     let weight = &exec.graph.initializers()[&w];
     let src = exec.weights().bytes(weight).unwrap();
@@ -6845,7 +6877,7 @@ fn scoped_shape_operands_follow_live_external_loans() {
             vec![output],
         ));
         graph.add_output(output);
-        let mut exec = Executor::build(
+        let mut exec = crate::session_build::build(
             graph,
             Arc::new(WeightStore::new()),
             auto_detect_cpu_ep().unwrap(),
@@ -6948,7 +6980,7 @@ fn warm_decode_seeding_admits_previously_unresolved_capture_safe_node() {
     graph.insert_node(cast);
     graph.add_output(y);
 
-    let mut exec = Executor::build(
+    let mut exec = crate::session_build::build(
         graph,
         Arc::new(WeightStore::new()),
         auto_detect_cpu_ep().unwrap(),

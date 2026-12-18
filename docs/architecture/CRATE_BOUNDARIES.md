@@ -179,6 +179,7 @@ operator, ABI or platform support. Integration limits above still apply.
 | [`nxrt-ep-cuda-plugin`](../../crates/nxrt-ep-cuda-plugin/Cargo.toml) | CUDA execution provider exported as an ORT plugin-EP cdylib |
 | [`nxrt-ep-ops`](../../crates/nxrt-ep-ops/Cargo.toml) | Shared private-operator contracts and portable implementations, including the host fallback for CUDA `CompressedSparseAttention` |
 | [`nxrt-ep-plugin`](../../crates/nxrt-ep-plugin/Cargo.toml) | Outbound adapter: projects any nxrt ExecutionProvider through the ORT plugin-EP C ABI so upstream ORT can load it as a real EP |
+| [`nxrt-executor`](../../crates/nxrt-executor/Cargo.toml) | Shared provider graph preparation, semantic node state, and compiled provider artifact ownership |
 | [`nxrt-ep-shared-mock-plugin`](../../crates/nxrt-ep-shared-mock-plugin/Cargo.toml) | Test-only CPU-backed shared-EP plugin cdylib used for real-ORT conformance of the shared-EP ownership path |
 | [`nxrt-hostmon`](../../crates/nxrt-hostmon/Cargo.toml) | Foreign-CPU contention on a process's confined core set, for trustworthy benchmarks |
 | [`nxrt-ir`](../../crates/nxrt-ir/Cargo.toml) | Graph IR for the ORT 2.0 runtime: types, symbolic shapes, strided layouts, device placement, and a mutable graph model |
@@ -196,8 +197,9 @@ operator, ABI or platform support. Integration limits above still apply.
 | [`nxrt-protocol-trace`](../../crates/nxrt-protocol-trace/Cargo.toml) | Shared protocol-conformance trace envelope and independent replay-checker harness |
 | [`nxrt-python`](../../crates/nxrt-python/Cargo.toml) | Python (PyO3/abi3) binding for nxrt inference, eager ops, and generation |
 | [`nxrt-quantization`](../../crates/nxrt-quantization/Cargo.toml) | Shared audited quantization tables and scalar codecs for ONNX Runtime |
-| [`nxrt-session`](../../crates/nxrt-session/Cargo.toml) | Session and inference API for the ORT 2.0 runtime: intent-based SessionBuilder and sequential executor (skeleton) |
+| [`nxrt-session`](../../crates/nxrt-session/Cargo.toml) | Native session construction, execution placement, selected graph dispatch and executor orchestration |
 | [`nxrt-shape-inference`](../../crates/nxrt-shape-inference/Cargo.toml) | Symbolic shape inference for the ORT 2.0 runtime: an extensible, opset-aware per-op registry with symbolic dimension arithmetic and shape-data propagation over nxrt-ir graphs |
+| [`nxrt-tensor`](../../crates/nxrt-tensor/Cargo.toml) | Canonical owned tensors, device bindings, sequences, and Host allocation and completion lifetimes |
 | [`nxrt-tracer`](../../crates/nxrt-tracer/Cargo.toml) | Unified, pure-Rust tracing for the ORT 2.0 runtime: a TraceCollector fan-out architecture (Noop/Memory/File/Composite) exporting Chrome Trace JSON, JSONL, and Perfetto protobuf for Perfetto / chrome://tracing |
 | [`nxrt-virtual-memory`](../../crates/nxrt-virtual-memory/Cargo.toml) | Virtually contiguous, physically scattered memory: reserve one address range and map separately-allocated blocks into it, so an operator that requires a flat buffer can read paged storage without a copy |
 | [`onnx-std`](../../crates/onnx-std/Cargo.toml) | Pure-Rust ONNX standard library: model I/O, textual format, and an extensible validator, built on the shared nxrt-ir IR (see docs/architecture/ONNX_RS.md) |

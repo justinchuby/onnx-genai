@@ -1,0 +1,13 @@
+# nxrt-executor
+
+Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
+
+## Owns
+- Provider-facing graph preparation shared by selected and mixed native execution: operator coverage facts, bounded ONNX IR function legalization, and restoration of compiled EP contexts for caller-selected providers.
+- Compiled-runtime state ownership and its typed failures: logical node-state inventories, semantic addresses shared by shape plans, and the private provider artifact transaction, readiness, and captured use leases.
+
+## Does not own
+- Session construction, provider ordering or fallback policy, mixed execution scheduling, model file parsing, or EP implementations.
+
+## Dependency boundary
+- Depends downward on the IR, loader, shape inference and EP contracts. Never depends on `nxrt-session` or a plugin factory.

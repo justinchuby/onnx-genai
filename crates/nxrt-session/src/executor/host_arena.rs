@@ -601,15 +601,18 @@ pub(super) fn observe_arena_owner_drop(observer: ArenaDropObserver) -> impl Drop
 fn private_error(reason: impl Into<String>) -> SessionError {
     SessionError::Internal(reason.into())
 }
+
+pub(crate) fn synchronous_host_arena_error() -> SessionError {
+    SessionError::UnsupportedModel { reason: "private activation arenas require one explicitly synchronous Host provider; use a provider advertising synchronous Host execution and its actual managed funding".into() }
+}
+
 impl Executor {
     pub(super) fn supports_synchronous_host_storage(&self) -> bool {
-        self.ep.device_id().is_host_accessible()
-            && self.heterogeneous.is_none()
-            && self.ep.synchronous_host_workspace().is_some()
+        self.ep.device_id().is_host_accessible() && self.ep.synchronous_host_workspace().is_some()
     }
     pub(super) fn validate_temporary_host_arena(&self) -> Result<()> {
         if !self.supports_synchronous_host_storage() {
-            return Err(SessionError::UnsupportedModel { reason: "private activation arenas require one explicitly synchronous Host provider; use a provider advertising synchronous Host execution and its actual managed funding".into() });
+            return Err(synchronous_host_arena_error());
         }
         if self.temporary_host_arena.is_some() {
             return Err(private_error(

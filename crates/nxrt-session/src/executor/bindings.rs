@@ -730,11 +730,6 @@ impl Executor {
         inputs: &[(&str, &Tensor)],
         bindings: &mut [DeviceIoBinding],
     ) -> Result<WorkspacePreparationReport> {
-        if self.heterogeneous.is_some() {
-            return Err(heterogeneous_api_error(
-                "workspace preparation with persistent device bindings",
-            ));
-        }
         self.resolve_awaiting_validation()?;
         let external = self.prepare_external_bindings_mode(bindings, true)?;
         let symbols = self.bind_symbols(inputs, &external)?;
@@ -917,7 +912,7 @@ impl Executor {
                     && memo.collected.policy == policy
                     && memo.output_bindings.matches(external)
                     && memo.growing_symbols == self.capture_growing_symbols
-                    && memo.artifacts == self.artifact_config
+                    && memo.artifacts == self.provider_artifacts.scope()
                     && memo.collected.validity.is_current()
                     && std::env::var_os("ONNX_GENAI_LOG_WORKSPACE_BOUND").is_none()
             })
@@ -957,7 +952,7 @@ impl Executor {
             context,
             output_bindings: WorkspaceOutputBindings::from_external(external),
             growing_symbols: self.capture_growing_symbols.clone(),
-            artifacts: self.artifact_config,
+            artifacts: self.provider_artifacts.scope(),
             collected,
         }));
     }
@@ -984,7 +979,7 @@ impl Executor {
                 if !Arc::ptr_eq(current, &patch.base)
                     || current.context != context
                     || !current.output_bindings.matches(external)
-                    || current.artifacts != self.artifact_config
+                    || current.artifacts != self.provider_artifacts.scope()
                     || current.growing_symbols != self.capture_growing_symbols
                     || !self.overridable_inputs.is_empty()
                 {
@@ -1198,6 +1193,7 @@ impl Executor {
                     .then_some(capture.device_graph_token)
                     .flatten()
             });
+            let artifact_scope = self.provider_artifacts.scope();
             let (_, key) = self.cache.get_or_create(
                 node_id,
                 node,
@@ -1207,21 +1203,20 @@ impl Executor {
                 &constant_values,
                 opset,
                 shape_facts,
-                self.artifact_config,
-                &mut self.provider_artifact_readiness,
+                &mut self.provider_artifacts,
                 self.ep.as_ref(),
                 graph_tokens,
                 self.plan[pi]
                     .graph_kernel
                     .then_some(nxrt_ep_api::GraphKernelRequest {
-                        initializer_resolver: Some(&super::build::WeightStoreInitializerResolver(
+                        initializer_resolver: Some(&nxrt_executor::WeightStoreInitializerResolver(
                             self.weights.as_ref(),
                         )),
                         execution_resources: self.execution_resources.as_ref(),
                         scope: nxrt_ep_api::GraphKernelScope::Executor {
-                            provider: self.artifact_config.provider(),
-                            executor: self.artifact_config.executor(),
-                            generation: self.artifact_config.generation(),
+                            provider: artifact_scope.provider(),
+                            executor: artifact_scope.executor(),
+                            generation: artifact_scope.generation(),
                         },
 
                         graph: &self.graph,
@@ -1456,14 +1451,14 @@ impl Executor {
             let mut kernel = if graph_kernel {
                 self.ep.get_graph_kernel(
                     nxrt_ep_api::GraphKernelRequest {
-                        initializer_resolver: Some(&super::build::WeightStoreInitializerResolver(
+                        initializer_resolver: Some(&nxrt_executor::WeightStoreInitializerResolver(
                             self.weights.as_ref(),
                         )),
                         execution_resources: self.execution_resources.as_ref(),
                         scope: nxrt_ep_api::GraphKernelScope::Executor {
-                            provider: self.artifact_config.provider(),
-                            executor: self.artifact_config.executor(),
-                            generation: self.artifact_config.generation(),
+                            provider: self.provider_artifacts.scope().provider(),
+                            executor: self.provider_artifacts.scope().executor(),
+                            generation: self.provider_artifacts.scope().generation(),
                         },
                         graph,
                         node,
@@ -1476,9 +1471,9 @@ impl Executor {
                 )?
             } else {
                 self.ep.get_kernel_for_executor(
-                    self.artifact_config.provider(),
-                    self.artifact_config.executor(),
-                    self.artifact_config.generation(),
+                    self.provider_artifacts.scope().provider(),
+                    self.provider_artifacts.scope().executor(),
+                    self.provider_artifacts.scope().generation(),
                     node,
                     &input_shapes,
                     graph
@@ -1779,9 +1774,6 @@ impl Executor {
         &mut self,
         inputs: &[(&str, crate::HostTensorRef<'_>)],
     ) -> Result<Vec<Tensor>> {
-        if self.heterogeneous.is_some() {
-            return Err(SessionError::UnsupportedModel { reason: "run_host_inputs cannot lend host input views to a heterogeneous plan; use run with owned Tensor inputs or build a single-provider session".into() });
-        }
         let result = self.run_scoped_mode(
             inputs,
             &HashMap::new(),
@@ -1802,11 +1794,6 @@ impl Executor {
     }
 
     pub(crate) fn run_outputs(&mut self, inputs: &[(&str, &Tensor)]) -> Result<Vec<SessionOutput>> {
-        if let Some(heterogeneous) = self.heterogeneous.as_mut() {
-            return heterogeneous
-                .run(inputs)
-                .map(|outputs| outputs.into_iter().map(SessionOutput::Tensor).collect());
-        }
         let result = self.run_scoped(inputs, &HashMap::new(), &ExternalBindings::default());
         self.release_workspaces()?;
         result?
@@ -1843,11 +1830,6 @@ impl Executor {
         bindings: &mut [DeviceIoBinding],
         lifetime: RunBindingLifetime,
     ) -> Result<crate::DeviceBindingOutputs> {
-        if self.heterogeneous.is_some() {
-            return Err(heterogeneous_api_error(
-                "execution with persistent device bindings/state",
-            ));
-        }
         let validation_submission =
             self.begin_device_validation_submission_for_bindings(bindings)?;
         let mut external = self.prepare_external_bindings(bindings)?;
@@ -1913,11 +1895,6 @@ impl Executor {
         inputs: &[(&str, &Tensor)],
         bindings: &mut [DeviceIoBinding],
     ) -> Result<DeviceGraphCaptureResult> {
-        if self.heterogeneous.is_some() {
-            return Err(heterogeneous_api_error(
-                "mixed-provider device-graph capture",
-            ));
-        }
         if optional_ops::graph_uses_optional_ops(&self.graph) {
             return Ok(DeviceGraphCaptureResult::NotCapturable(
                 CaptureDeclineReport::one(CaptureDecline::graph(
@@ -1961,11 +1938,23 @@ impl Executor {
                         "device graph capture completed without an installation token".into(),
                     )
                 })?;
+                let requirement = match self.provider_artifacts.captured_requirement() {
+                    Ok(requirement) => requirement,
+                    Err(error) => {
+                        return match self.reset_device_graph() {
+                            Ok(_) => Err(error.into()),
+                            Err(reset) => Err(SessionError::Internal(format!(
+                                "device graph capture could not retain provider artifacts: {error}; resetting the incomplete capture also failed: {reset}"
+                            ))),
+                        };
+                    }
+                };
                 for binding in bindings.iter_mut() {
-                    binding.set_device_graph_token(token);
+                    // SAFETY: this installation token belongs to the graph just
+                    // captured against these bindings.
+                    unsafe { binding.set_device_graph_token(token) };
                 }
-                let requirement = self.provider_artifact_readiness.captured_requirement();
-                self.cap_mut().provider_artifact_requirement = requirement;
+                self.cap_mut().provider_artifact_requirement = Some(requirement);
                 self.cap_mut().device_graph_signature = Some(Self::binding_signature(bindings));
                 Ok(DeviceGraphCaptureResult::Captured(tensors))
             }
@@ -1980,25 +1969,14 @@ impl Executor {
     /// control-flow branch flip retired it mid-step (the token was still produced
     /// correctly via an eager fallback) and the caller must re-warm/re-capture.
     pub(crate) fn replay_device_graph(&mut self, bindings: &mut [DeviceIoBinding]) -> Result<bool> {
-        if self.heterogeneous.is_some() {
-            return Err(heterogeneous_api_error(
-                "mixed-provider device-graph replay",
-            ));
-        }
         // Fast replay bypasses the scoped runner, so it must drive the same
         // executor-local authority that gates eager execution and capture.
         // Complete any transition published by binding preparation before
         // relaunching the installed graph. Pending or failed outcomes remain
         // latched until a later cache miss advances the epoch.
-        self.provider_artifact_readiness.finalize_if_needed(
-            self.ep.as_ref(),
-            self.artifact_config,
-            &self.graph,
-            &self.finalized_expert_banks,
-        )?;
-        let route_residency = self
-            .provider_artifact_readiness
-            .route_residency(self.ep.name(), self.instance_id)?;
+        self.provider_artifacts
+            .finalize_if_needed(&self.graph, &self.finalized_expert_banks)?;
+        let route_residency = self.provider_artifacts.route_residency()?;
         if !self.bindings_match_graph_signature(bindings) {
             self.reset_device_graph()?;
             return Err(SessionError::Internal(
@@ -2039,13 +2017,15 @@ impl Executor {
             self.reset_device_graph()?;
             return Ok(false);
         };
+        let exact_requirement = self.cap().provider_artifact_requirement.as_ref().ok_or_else(
+            || SessionError::Internal(
+                "device graph has no captured provider-artifact requirement; retire and recapture the graph".into(),
+            ),
+        )?;
         if single_graph {
-            let exact_requirement = &self.cap().provider_artifact_requirement;
-            let artifact_use = self.provider_artifact_readiness.acquire_use(
-                self.ep.as_ref(),
-                self.artifact_config,
-                Some(exact_requirement),
-            )?;
+            let artifact_use = self
+                .provider_artifacts
+                .acquire_use(Some(exact_requirement))?;
             let mut validation_submission =
                 self.begin_device_validation_submission_for_bindings(bindings)?;
             if let Err(replay_error) = self.ep.replay_owned_device_graph(token) {
@@ -2074,9 +2054,9 @@ impl Executor {
             validation?;
             return Ok(true);
         }
+        let artifact_requirement = exact_requirement.clone();
         let validation_submission =
             self.begin_device_validation_submission_for_bindings(bindings)?;
-        let artifact_requirement = self.cap().provider_artifact_requirement.clone();
         let external = self.prepare_external_bindings(bindings)?;
         let result = self.run_scoped_mode::<&Tensor>(
             &[],
@@ -2102,9 +2082,6 @@ impl Executor {
     }
 
     pub(crate) fn reset_device_graph(&mut self) -> Result<bool> {
-        if self.heterogeneous.is_some() {
-            return Err(heterogeneous_api_error("mixed-provider device-graph reset"));
-        }
         // Only upgrade a clean completed receipt here. If an earlier output read
         // already observed a failed receipt, leave `AwaitingValidation` intact so
         // `finish_device_validation_boundary()` below consumes and clears the
@@ -2125,7 +2102,7 @@ impl Executor {
         if token.is_some() {
             let cap = self.cap_mut();
             cap.device_graph_token = None;
-            cap.provider_artifact_requirement = CapturedProviderArtifactRequirement::Uncaptured;
+            cap.provider_artifact_requirement = None;
             cap.device_graph_signature = None;
             cap.capture_schedule = None;
             cap.capture_cf_shapes.clear();
@@ -2473,14 +2450,14 @@ impl Executor {
             binding.require_usable()?;
         }
         for (binding_index, binding) in bindings.iter_mut().enumerate() {
-            let ptr = binding.buffer_mut().as_mut_ptr();
+            let ptr = binding.device_ptr_mut();
             let input_name = binding.input_name();
             let bind_input = binding.binds_input();
             let output_name = binding.output_name();
             let dtype = binding.dtype;
-            let len = binding.buffer().len();
-            let alignment = binding.buffer().alignment();
-            let device = binding.buffer().device();
+            let len = binding.allocation_bytes();
+            let alignment = binding.allocation_alignment();
+            let device = binding.device();
             if device != self.ep.device_id() {
                 return Err(SessionError::Internal(format!(
                     "device binding '{input_name}' is on {device:?}, session is on {:?}",
@@ -2895,7 +2872,7 @@ mod workspace_symbol_dependency_tests {
             vec![Some(input)],
             vec![output],
         ));
-        Executor::build(
+        crate::session_build::build(
             graph,
             Arc::new(WeightStore::new()),
             auto_detect_cpu_ep().unwrap(),

@@ -251,9 +251,9 @@ fn upload_failure_after_real_allocation_releases_instead_of_quarantining_bare_to
 fn strided_sequence_view_copies_directly_into_admitted_backing() {
     let (provider, manager, governor, memory) = fixture(32);
     let context = HostTensorAllocator::new(provider).unwrap();
-    let source = context.from_f32(&[2, 2], &[1.0, 2.0, 3.0, 4.0]).unwrap();
-    let mut element = crate::sequence::SeqTensor::new(source).unwrap();
-    element.layout = TensorLayout::strided(vec![1, 2]);
+    let mut source = context.from_f32(&[2, 2], &[1.0, 2.0, 3.0, 4.0]).unwrap();
+    source.layout = TensorLayout::strided(vec![1, 2]);
+    let element = crate::sequence::SeqTensor::new(source).unwrap();
     let copied = context
         .fill(DataType::Float32, vec![2, 2], |bytes| {
             element.copy_host_contiguous_into(bytes)?;

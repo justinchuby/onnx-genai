@@ -995,10 +995,10 @@ impl ExecutionProvider for RebindProvider {
 struct RebindFixture {
     graph: Box<Graph>,
     node: NodeId,
-    provider: Box<RebindProvider>,
+    provider: Arc<RebindProvider>,
     cache: KernelCache,
-    config: ExecutorArtifactConfig,
-    readiness: ProviderArtifactReadiness,
+    _transaction: ArtifactBuildTransaction,
+    artifacts: CompiledProviderArtifacts,
     mask: Vec<bool>,
     dtypes: Vec<DataType>,
     facts: KernelShapeFacts,
@@ -1010,12 +1010,9 @@ struct RebindFixture {
 }
 impl RebindFixture {
     fn new() -> Self {
-        let provider = Box::new(RebindProvider::default());
-        let config = ExecutorArtifactConfig::issue(
-            provider.executor_artifact_policy().unwrap(),
-            issue_executor_instance_id().unwrap(),
-        )
-        .unwrap();
+        let provider = Arc::new(RebindProvider::default());
+        let (transaction, artifacts) = test_artifact_owner(provider.clone());
+        let scope = artifacts.scope();
         let mut graph = Box::new(Graph::new());
         graph.set_opset_import(String::new(), 29);
         let n = graph.intern_symbol("N");
@@ -1034,16 +1031,16 @@ impl RebindFixture {
             node,
             provider,
             cache: KernelCache::default(),
-            config,
-            readiness: ProviderArtifactReadiness::default(),
+            _transaction: transaction,
+            artifacts,
             mask: vec![false, true],
             dtypes: vec![DataType::Float32; 2],
             facts: Default::default(),
             resources: None,
             scope: nxrt_ep_api::GraphKernelScope::Executor {
-                provider: config.provider(),
-                executor: config.executor(),
-                generation: config.generation(),
+                provider: scope.provider(),
+                executor: scope.executor(),
+                generation: scope.generation(),
             },
             graph_request: true,
             constants: vec![0; 16],
@@ -1081,8 +1078,7 @@ impl RebindFixture {
             &constants,
             29,
             self.facts,
-            self.config,
-            &mut self.readiness,
+            &mut self.artifacts,
             self.provider.as_ref(),
             self.tokens,
             request,
@@ -1099,7 +1095,7 @@ fn graph_kernel_rekey_moves_one_instance_and_revokes_old_workspace_collection() 
     let (pointer, old) = fixture.get(1).unwrap();
     let validity = collection_evidence(&fixture.cache.entries[&old]);
     assert!(validity.is_current());
-    let epoch = fixture.readiness.checked_next_epoch().unwrap();
+    let epoch = fixture.artifacts.checked_next_epoch().unwrap();
     let (new_pointer, new) = fixture.get(7).unwrap();
     assert_eq!(pointer, new_pointer);
     assert_ne!(old, new);
@@ -1107,7 +1103,7 @@ fn graph_kernel_rekey_moves_one_instance_and_revokes_old_workspace_collection() 
     assert_eq!(fixture.cache.entries.len(), 1);
     assert!(!validity.is_current());
     assert!(fixture.cache.entries[&new].workspace.borrow().is_none());
-    assert_ne!(fixture.readiness.checked_next_epoch().unwrap(), epoch);
+    assert_ne!(fixture.artifacts.checked_next_epoch().unwrap(), epoch);
     assert_eq!(fixture.cache.misses, 2);
     assert_eq!(fixture.provider.0.compiles.load(Ordering::Relaxed), 1);
     assert_eq!(fixture.provider.0.preparations.load(Ordering::Relaxed), 1);
@@ -1134,11 +1130,9 @@ fn graph_kernel_rekey_refuses_changed_cold_context_facts_and_constant_mask() {
             1 => fixture.facts.capture_eligible = true,
             2 => fixture.scope = nxrt_ep_api::GraphKernelScope::Unscoped,
             3 => {
-                fixture.config = ExecutorArtifactConfig::issue(
-                    fixture.provider.executor_artifact_policy().unwrap(),
-                    fixture.config.executor(),
-                )
-                .unwrap()
+                let (transaction, artifacts) = test_artifact_owner(fixture.provider.clone());
+                fixture._transaction = transaction;
+                fixture.artifacts = artifacts;
             }
             4 => fixture.graph_request = false,
             5 => fixture.constants = vec![1; 16],
@@ -1180,7 +1174,7 @@ fn graph_kernel_rekey_reset_failure_preserves_old_binding_and_readiness() {
     let mut fixture = RebindFixture::new();
     let (pointer, old) = fixture.get(1).unwrap();
     let validity = collection_evidence(&fixture.cache.entries[&old]);
-    let epoch = fixture.readiness.checked_next_epoch().unwrap();
+    let epoch = fixture.artifacts.checked_next_epoch().unwrap();
     let misses = fixture.cache.misses;
     fixture.tokens[0] = Some(DeviceGraphToken::new(
         nxrt_ep_api::DeviceGraphOwner::new(),
@@ -1199,7 +1193,7 @@ fn graph_kernel_rekey_reset_failure_preserves_old_binding_and_readiness() {
     assert_eq!(fixture.cache.entries.len(), 1);
     assert!(validity.is_current());
     assert_eq!(fixture.cache.misses, misses);
-    assert_eq!(fixture.readiness.checked_next_epoch().unwrap(), epoch);
+    assert_eq!(fixture.artifacts.checked_next_epoch().unwrap(), epoch);
     assert_eq!(fixture.provider.0.compiles.load(Ordering::Relaxed), 1);
     assert_eq!(fixture.get(3).unwrap().0, pointer);
     assert!(!validity.is_current());

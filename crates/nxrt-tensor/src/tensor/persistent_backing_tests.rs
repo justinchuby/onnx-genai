@@ -322,7 +322,8 @@ fn final_native_lease_releases_original_backing_and_validation_on_another_thread
     drop(binding);
     assert_eq!(observed.deallocations.load(Ordering::SeqCst), 0);
     assert_eq!(observed.registration_drops.load(Ordering::SeqCst), 0);
-    assert_eq!(host_bytes(native.0.buffer()), &[31; 64]);
+    // SAFETY: the retained Host fixture contains 64 initialized bytes.
+    assert_eq!(unsafe { host_bytes(native.0.buffer()) }, &[31; 64]);
     drop(native);
     assert_eq!(books.used(Tier::Host), 64);
     std::thread::spawn(move || drop(alias)).join().unwrap();
@@ -500,9 +501,13 @@ fn borrowed_views_follow_permutation_without_cloning_until_native_retain() {
             strong,
             "view copies only borrow"
         );
-        let host = crate::HostTensorRef::new(DataType::Uint8, &[64], host_bytes(binding.buffer()))
-            .unwrap()
-            .with_retained_backing(retained.retained_backing());
+        // SAFETY: the Host fixture initialized this entire binding.
+        let host = crate::HostTensorRef::new(DataType::Uint8, &[64], unsafe {
+            host_bytes(binding.buffer())
+        })
+        .unwrap()
+        .with_retained_backing(retained.retained_backing().unwrap())
+        .unwrap();
         assert_eq!(host.retained_backing().unwrap().identity(), identity);
         // This tests genuine borrowed metadata transport. C export must still
         // validate each current view before granting an owned native lease.
@@ -533,11 +538,16 @@ fn completion_invalidation_is_shared_permanent_and_refuses_safe_access() {
     let owner = binding.retain_input_backing().unwrap();
     let clone = owner.clone();
     let identity = owner.identity();
+    let geometry = (
+        binding.allocation_bytes(),
+        binding.allocation_alignment(),
+        binding.device(),
+    );
     assert!(owner.completion_is_valid());
     clone.invalidate_completion();
     assert!(!owner.completion_is_valid());
     assert_eq!(clone.identity(), identity);
-    let assert_quarantined = |error: SessionError| {
+    let assert_quarantined = |error: TensorError| {
         let message = error.to_string();
         assert!(message.contains("quarantined"), "{message}");
         assert!(message.contains("replacement binding"), "{message}");
@@ -546,6 +556,14 @@ fn completion_invalidation_is_shared_permanent_and_refuses_safe_access() {
     assert_quarantined(binding.read_bytes().unwrap_err());
     assert_quarantined(binding.read_bytes_into(&mut [0]).unwrap_err());
     assert_quarantined(binding.retain_input_backing().unwrap_err());
+    assert_eq!(
+        (
+            binding.allocation_bytes(),
+            binding.allocation_alignment(),
+            binding.device(),
+        ),
+        geometry
+    );
     let mut scratch = binding.allocator.allocate(16, 64).unwrap();
     assert_quarantined(binding.snapshot_device_into(&mut scratch, 1).unwrap_err());
     assert_quarantined(binding.restore_device_from(&scratch, 1).unwrap_err());
@@ -615,17 +633,12 @@ fn host_tensor_ref_preserves_only_certified_original_backing() {
     let allocator = retained_cache_allocator(&fixture.memory);
     let bytes = [17; 64];
     let source = Tensor::from_raw(DataType::Uint8, vec![64], &bytes).unwrap();
-    assert!(
-        crate::HostTensorRef::from_tensor(&source)
-            .unwrap()
-            .retained_backing()
-            .is_none()
-    );
+    assert!(source.borrow_host().unwrap().retained_backing().is_none());
 
     let state = allocator.prepare_retained_host_cache(source, 64).unwrap();
     let owner = state.retained_host_owner().unwrap();
     let strong = Arc::strong_count(&owner.0);
-    let loan = crate::HostTensorRef::from_tensor(&state).unwrap();
+    let loan = state.borrow_host().unwrap();
     assert_eq!(loan.as_bytes().as_ptr(), state.as_bytes().as_ptr());
     assert_eq!(
         loan.retained_backing().unwrap().identity(),
@@ -634,10 +647,31 @@ fn host_tensor_ref_preserves_only_certified_original_backing() {
     assert_eq!(Arc::strong_count(&owner.0), strong);
     let ordinary = crate::HostTensorRef::new(state.dtype, &state.shape, loan.as_bytes()).unwrap();
     assert!(ordinary.retained_backing().is_none());
+    let unrelated = [3u8; 64];
+    let error = crate::HostTensorRef::new(state.dtype, &state.shape, &unrelated)
+        .unwrap()
+        .with_retained_backing(owner)
+        .unwrap_err();
+    assert!(error.to_string().contains("does not cover"), "{error}");
 
+    let alternate = owner.clone();
+    let error = loan.with_retained_backing(&alternate).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("already has a retained allocation"),
+        "{error}"
+    );
     owner.invalidate_completion();
     assert!(
-        crate::HostTensorRef::from_tensor(&state)
+        loan.try_as_bytes()
+            .unwrap_err()
+            .to_string()
+            .contains("quarantined")
+    );
+    assert!(
+        state
+            .borrow_host()
             .unwrap_err()
             .to_string()
             .contains("quarantined")
@@ -692,7 +726,7 @@ fn device_producers_reject_quarantined_destination_before_dispatch() {
     producer_spec.logical_shape = vec![16];
     let producer =
         DeviceIoBinding::allocate(Arc::clone(&binding.allocator), producer_spec).unwrap();
-    let assert_quarantined = |error: SessionError| {
+    let assert_quarantined = |error: TensorError| {
         assert!(error.to_string().contains("quarantined"), "{error}");
     };
     assert_quarantined(producer.device_argmax(1, 1, &mut binding).unwrap_err());

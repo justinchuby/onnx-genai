@@ -106,7 +106,7 @@ fn block_weight_state_is_node_scoped_across_shapes_eviction_and_sessions() {
             .unwrap();
             let cpu: Arc<dyn ExecutionProvider> =
                 Arc::new(CpuExecutionProvider::initialized_with_resources(resources).unwrap());
-            let mut executor = Executor::build(
+            let mut executor = crate::session_build::build(
                 graph.clone(),
                 Arc::new(WeightStore::new()),
                 cpu.clone(),
@@ -173,7 +173,7 @@ fn block_weight_state_is_node_scoped_across_shapes_eviction_and_sessions() {
                 expected,
                 "retiring every compiled kernel must not retire node-owned weights"
             );
-            let mut peer = Executor::build(
+            let mut peer = crate::session_build::build(
                 graph,
                 Arc::new(WeightStore::new()),
                 cpu,

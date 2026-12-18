@@ -202,7 +202,7 @@ fn graph(passthrough: bool) -> (Graph, ValueId) {
 fn host_view_reaches_actual_kernel_without_copying_or_retaining_the_source() {
     let ep = ProbeEp::new();
     let (graph, input) = graph(false);
-    let mut executor = Executor::build(
+    let mut executor = crate::session_build::build(
         graph,
         Arc::new(WeightStore::new()),
         ep.clone(),
@@ -238,7 +238,7 @@ fn host_view_reaches_actual_kernel_without_copying_or_retaining_the_source() {
 fn misaligned_host_view_uses_the_existing_copy_guard() {
     let ep = ProbeEp::new();
     let (graph, _) = graph(false);
-    let mut executor = Executor::build(
+    let mut executor = crate::session_build::build(
         graph,
         Arc::new(WeightStore::new()),
         ep.clone(),
@@ -270,7 +270,7 @@ fn misaligned_host_view_uses_the_existing_copy_guard() {
 fn passthrough_output_cannot_take_ownership_of_borrowed_host_storage() {
     let ep = ProbeEp::new();
     let (graph, _) = graph(true);
-    let mut executor = Executor::build(
+    let mut executor = crate::session_build::build(
         graph,
         Arc::new(WeightStore::new()),
         ep.clone(),
@@ -295,7 +295,7 @@ fn passthrough_output_cannot_take_ownership_of_borrowed_host_storage() {
 fn borrowed_host_input_unwind_ends_the_real_loan_before_source_release() {
     let ep = ProbeEp::new();
     let (graph, input) = graph(false);
-    let mut executor = Executor::build(
+    let mut executor = crate::session_build::build(
         graph,
         Arc::new(WeightStore::new()),
         ep.clone(),
@@ -333,7 +333,7 @@ fn pure_view_output_is_owned_before_the_borrowed_source_can_expire() {
     let ep = ProbeEp::new();
     let (mut graph, _) = graph(false);
     graph.node_mut(NodeId(0)).set_op_type("Identity");
-    let mut executor = Executor::build(
+    let mut executor = crate::session_build::build(
         graph,
         Arc::new(WeightStore::new()),
         ep,
@@ -1647,7 +1647,7 @@ fn temporary_host_arena_accounts_reissued_idle_without_retiring_live_original_ow
             },
         )
         .unwrap();
-        let idle = binding.buffer().managed_settlement_wait().unwrap();
+        let idle = binding.managed_settlement_wait().unwrap();
         let idle_id = idle.identity();
         let idle_charge = idle.charged_bytes();
         let source = Tensor::from_f32(&[1], &[7.]).unwrap();
@@ -1658,10 +1658,7 @@ fn temporary_host_arena_accounts_reissued_idle_without_retiring_live_original_ow
         ordinary
             .run_host_inputs_with_device_bindings(&inputs, std::slice::from_mut(&mut binding))
             .unwrap();
-        let mut ordinary_bytes = [0u8; 4];
-        ep.cpu
-            .copy_to_host(binding.buffer(), &mut ordinary_bytes)
-            .unwrap();
+        let ordinary_bytes = binding.read_bytes_range(0, 4).unwrap();
         assert_eq!(ordinary_bytes, 7_f32.to_le_bytes());
         drop(ordinary);
         drop(binding);
@@ -2148,12 +2145,7 @@ fn temporary_host_arena_cold_symbolic_begin_has_no_execution_and_first_run_resto
         funding,
         ..
     } = ManagedArenaFixture::cold_symbolic();
-    assert!(
-        session
-            .exec
-            .provider_artifact_readiness
-            .is_initial_unfinalized()
-    );
+    assert!(session.exec.provider_artifacts.is_initial_unfinalized());
     assert_eq!(ep.observed.load(Ordering::Relaxed), 0);
     let allocator = crate::HostTensorAllocator::new(ep.clone()).unwrap();
     let mut original = allocator.array::<f32>(2).unwrap();
@@ -2187,12 +2179,7 @@ fn temporary_host_arena_cold_symbolic_begin_has_no_execution_and_first_run_resto
         baseline
     );
     let ticket = session.begin_temporary_host_arena(&funding, 1).unwrap();
-    assert!(
-        session
-            .exec
-            .provider_artifact_readiness
-            .is_initial_unfinalized()
-    );
+    assert!(session.exec.provider_artifacts.is_initial_unfinalized());
     assert_eq!(
         ep.observed.load(Ordering::Relaxed),
         0,
@@ -2200,12 +2187,7 @@ fn temporary_host_arena_cold_symbolic_begin_has_no_execution_and_first_run_resto
     );
     run_small_private(&mut session, &ticket);
     assert_ne!(ep.observed.load(Ordering::Relaxed), 0);
-    assert!(
-        !session
-            .exec
-            .provider_artifact_readiness
-            .is_initial_unfinalized()
-    );
+    assert!(!session.exec.provider_artifacts.is_initial_unfinalized());
     session.finish_temporary_host_arena(ticket).unwrap();
     assert_eq!(arena_owner_ids(&manager), old_ids);
     assert_eq!(

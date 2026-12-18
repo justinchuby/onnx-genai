@@ -15,10 +15,10 @@ pub(super) fn view_bounds(
     if dtype.is_sub_byte() {
         let Some(range) =
             nxrt_ir::ViewElementRange::new(shape, strides).map_err(|error| match error {
-                nxrt_ir::ViewElementRangeError::Overflow { .. } => SessionError::ShapeOverflow {
-                    value: "sub-byte tensor view element range".into(),
-                    dims: shape.to_vec(),
-                },
+                nxrt_ir::ViewElementRangeError::Overflow { .. } => SessionError::shape_overflow(
+                    "sub-byte tensor view element range".into(),
+                    shape.to_vec(),
+                ),
                 _ => SessionError::from(nxrt_ep_api::EpError::InvalidTensorView {
                     reason: error.to_string(),
                 }),
@@ -42,10 +42,10 @@ pub(super) fn view_bounds(
         });
         let capacity = (buffer_len as i128).checked_mul(8);
         let (Some(lo), Some(hi), Some(capacity)) = (lo, hi, capacity) else {
-            return Err(SessionError::ShapeOverflow {
-                value: "sub-byte tensor view bit range".to_string(),
-                dims: shape.to_vec(),
-            });
+            return Err(SessionError::shape_overflow(
+                "sub-byte tensor view bit range".into(),
+                shape.to_vec(),
+            ));
         };
         if lo < 0 || hi > capacity {
             return Err(SessionError::from(
@@ -276,18 +276,15 @@ fn gather_collapsed(
 /// Element count of a shape with overflow checking. A malicious or corrupt
 /// shape whose dims multiply past `usize::MAX` would silently wrap under a plain
 /// `iter().product()`, under-sizing the backing buffer. Returns
-/// [`SessionError::ShapeOverflow`] instead so the caller allocates nothing.
+/// [`crate::TensorError::ShapeOverflow`] instead so the caller allocates nothing.
 pub(super) fn checked_numel(dims: &[usize], value: impl FnOnce() -> String) -> Result<usize> {
-    nxrt_ir::checked_numel(dims).ok_or_else(|| SessionError::ShapeOverflow {
-        value: value(),
-        dims: dims.to_vec(),
-    })
+    nxrt_ir::checked_numel(dims).ok_or_else(|| SessionError::shape_overflow(value(), dims.to_vec()))
 }
 
 /// Byte size of `numel` elements of `dtype` with overflow checking. Even when
 /// the element *count* fits in `usize` (guarded by [`checked_numel`]), the
 /// element-count → bytes multiply can still wrap for a fixed-width dtype and
-/// under-size the backing buffer. Returns [`SessionError::ShapeOverflow`] so the
+/// under-size the backing buffer. Returns [`crate::TensorError::ShapeOverflow`] so the
 /// caller allocates nothing rather than a wrapped, undersized buffer. An
 /// Undefined dtype is a distinct [`SessionError::UnresolvedTensorType`] and
 /// cannot be classified as an arithmetic overflow.
@@ -305,10 +302,7 @@ pub(super) fn checked_storage_bytes(
     }
     dtype
         .checked_storage_bytes(numel)
-        .ok_or_else(|| SessionError::ShapeOverflow {
-            value: value(),
-            dims: dims.to_vec(),
-        })
+        .ok_or_else(|| SessionError::shape_overflow(value(), dims.to_vec()))
 }
 
 /// The effective operator-set version governing `node`.

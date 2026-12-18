@@ -64,7 +64,7 @@ fn assert_children_returned_owners(executor: &Executor) -> usize {
 #[test]
 fn nested_workspace_loans_grow_one_root_owner_and_warm_calls_skip_the_issuer() {
     let (base, ep, books, manager) = completed_dynamic_workspace_fixture(true);
-    let mut executor = Executor::build(
+    let mut executor = crate::session_build::build(
         nested_workspace_graph(),
         base.weights.clone(),
         base.ep.clone(),
@@ -113,7 +113,7 @@ fn nested_workspace_loans_grow_one_root_owner_and_warm_calls_skip_the_issuer() {
 #[test]
 fn nested_workspace_growth_obeys_the_root_secondary_capture_slot() {
     let (base, ep, books, _) = completed_dynamic_workspace_fixture(true);
-    let mut executor = Executor::build(
+    let mut executor = crate::session_build::build(
         nested_workspace_graph(),
         base.weights.clone(),
         base.ep.clone(),
@@ -168,7 +168,7 @@ fn nested_workspace_growth_obeys_the_root_secondary_capture_slot() {
 #[test]
 fn nested_workspace_replace_refusal_returns_final_slots_without_a_stale_address() {
     let (base, ep, books, _) = completed_dynamic_workspace_fixture(true);
-    let mut executor = Executor::build(
+    let mut executor = crate::session_build::build(
         nested_workspace_graph(),
         base.weights.clone(),
         base.ep.clone(),
@@ -250,7 +250,7 @@ fn workspace_peak_keeps_bytes_when_alignment_grows_in_prepare_and_dispatch() {
 fn child_workspace_scope_returns_owners_on_planner_kernel_error_and_unwind() {
     for stage in [1, 2, 3, 4] {
         let (mut child, ep, _, _) = run_storage_fixture(stage);
-        let mut parent = Executor::build(
+        let mut parent = crate::session_build::build(
             child.graph.clone(),
             child.weights.clone(),
             child.ep.clone(),
@@ -314,7 +314,7 @@ fn child_workspace_scope_refuses_a_private_idle_owner_and_a_different_provider()
         .run(&[("input", &completed_workspace_input(2))])
         .unwrap();
     assert!(child.workspaces.active().is_none());
-    let mut parent = Executor::build(
+    let mut parent = crate::session_build::build(
         child.graph.clone(),
         child.weights.clone(),
         child.ep.clone(),
@@ -341,7 +341,7 @@ fn child_workspace_scope_refuses_a_private_idle_owner_and_a_different_provider()
     assert!(child.workspaces.active_mut().step.is_some());
     assert!(parent.workspaces.active_mut().step.is_none());
     assert_eq!(books.callbacks(), callbacks);
-    let mut other = Executor::build(
+    let mut other = crate::session_build::build(
         child.graph.clone(),
         child.weights.clone(),
         auto_detect_cpu_ep().unwrap(),

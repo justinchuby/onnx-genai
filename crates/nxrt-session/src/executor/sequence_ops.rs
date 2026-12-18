@@ -344,13 +344,17 @@ impl Executor {
                 self.ep.deallocate(owned)?;
                 return Err(error.into());
             }
-            return SeqTensor::from_shared(
-                TensorBackingOwner::new(Arc::clone(&self.ep), owned),
-                dtype,
-                shape,
-                layout,
-                byte_offset,
-            )
+            // SAFETY: self.ep allocated and filled owned from the live input.
+            // The sequence uses its own immutable copy.
+            return unsafe {
+                SeqTensor::from_shared(
+                    TensorBackingOwner::new(Arc::clone(&self.ep), owned),
+                    dtype,
+                    shape,
+                    layout,
+                    byte_offset,
+                )
+            }
             .map_err(seq_err);
         }
         if !self.shared_buffers.contains_key(&root) {
@@ -404,18 +408,25 @@ impl Executor {
                         reason: format!("tensor value#{} has no live backing buffer", vid.0),
                     })?
             };
-            let storage = TensorBackingOwner::new(Arc::clone(&self.ep), buffer);
-            self.buffers.insert(root, storage.read_only_alias());
+            // SAFETY: this executor's EP allocated the owned root buffer.
+            let storage = unsafe { TensorBackingOwner::new(Arc::clone(&self.ep), buffer) };
+            // SAFETY: shared_buffers retains the owner for the alias's lifetime.
+            self.buffers
+                .insert(root, unsafe { storage.read_only_alias() });
             self.shared_buffers.insert(root, storage);
         }
         self.pinned.insert(root);
-        SeqTensor::from_shared(
-            Arc::clone(&self.shared_buffers[&root]),
-            dtype,
-            shape,
-            layout,
-            byte_offset,
-        )
+        // SAFETY: the initialized value's original owner is now shared and pinned.
+        // Writer dispatch replaces shared backing rather than overwriting it.
+        unsafe {
+            SeqTensor::from_shared(
+                Arc::clone(&self.shared_buffers[&root]),
+                dtype,
+                shape,
+                layout,
+                byte_offset,
+            )
+        }
         .map_err(SessionError::from)
     }
 
@@ -580,8 +591,8 @@ impl Executor {
             });
         }
         if external.outputs.contains_key(&vid) {
-            let dtype = elem.dtype;
-            let shape = elem.shape.clone();
+            let dtype = elem.dtype();
+            let shape = elem.shape().to_vec();
             let bytes = elem.contiguous_bytes().map_err(seq_err)?;
             return self.store_raw_tensor_output(vid, dtype, shape, &bytes, resolved, external);
         }
@@ -592,8 +603,8 @@ impl Executor {
         self.buffer_shapes.remove(&vid);
         self.buffer_logical_lens.remove(&vid);
         self.views.remove(&vid);
-        resolved.insert(vid, elem.shape.clone());
-        self.value_dtypes.insert(vid, elem.dtype);
+        resolved.insert(vid, elem.shape().to_vec());
+        self.value_dtypes.insert(vid, elem.dtype());
         self.seq_elem_values.insert(vid, elem);
         Ok(())
     }

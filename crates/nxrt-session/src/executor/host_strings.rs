@@ -6,16 +6,7 @@ use nxrt_ir::{checked_expected_bytes, compute_contiguous_strides};
 
 use super::geometry::{gather_view, view_bounds};
 
-pub(crate) const MANAGED_STRING_DEVICE_DECLINE: &str =
-    "managed tensor(string) values have no device representation; use a string-aware host provider";
-
-pub(crate) fn uses_managed_strings(graph: &Graph, node: &Node) -> bool {
-    node.inputs()
-        .iter()
-        .chain(node.outputs())
-        .flatten()
-        .any(|&value| graph.value(value).tensor_dtype() == Some(DataType::String))
-}
+pub(crate) use nxrt_executor::{MANAGED_STRING_DEVICE_DECLINE, uses_managed_strings};
 
 pub(crate) fn producerless_string_outputs(graph: &Graph) -> impl Iterator<Item = ValueId> + '_ {
     graph.outputs().iter().copied().filter(|&value_id| {
@@ -52,7 +43,7 @@ pub(crate) fn decode_string_initializer(value: ValueId, weight: &WeightRef) -> R
             })
         })
         .collect::<Result<Vec<_>>>()?;
-    Tensor::from_strings(data.dims.clone(), strings)
+    Tensor::from_strings(data.dims.clone(), strings).map_err(Into::into)
 }
 
 impl Executor {
@@ -168,8 +159,7 @@ impl Executor {
                 &constant_values,
                 effective_opset(&self.graph, node),
                 shape_facts,
-                self.artifact_config,
-                &mut self.provider_artifact_readiness,
+                &mut self.provider_artifacts,
                 self.ep.as_ref(),
                 [None; DeviceGraphSlot::COUNT],
                 None,

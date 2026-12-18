@@ -1,0 +1,20 @@
+[package]
+name = "nxrt-executor"
+description = "Provider-facing graph preparation and compilation contracts for the native nxrt runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords = ["onnx", "inference", "execution-provider", "runtime"]
+categories = ["science", "hardware-support"]
+
+[dependencies]
+nxrt-ep-api = { path = "../nxrt-ep-api", version = "=0.1.0-dev.8", default-features = false }
+nxrt-ir = { workspace = true }
+nxrt-loader = { workspace = true }
+nxrt-optimizer = { workspace = true }
+nxrt-shape-inference = { workspace = true }
+thiserror = { workspace = true }
+
+[lints]
+workspace = true

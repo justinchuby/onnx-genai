@@ -435,7 +435,7 @@ fn whole_graph_claim_executes_if_pattern_with_captures_and_changing_output_shape
         [NodeId(1), NodeId(0), NodeId(2)]
     );
     let ep = Arc::new(PatternGraphEp::new(false));
-    let mut custom = Executor::build(
+    let mut custom = crate::session_build::build(
         graph.clone(),
         Arc::new(WeightStore::new()),
         ep.clone(),
@@ -446,7 +446,7 @@ fn whole_graph_claim_executes_if_pattern_with_captures_and_changing_output_shape
     .unwrap();
     let mut cpu = CpuExecutionProvider::new().unwrap();
     cpu.initialize(&EpConfig::default()).unwrap();
-    let mut reference = Executor::build(
+    let mut reference = crate::session_build::build(
         graph,
         Arc::new(WeightStore::new()),
         Arc::new(cpu),
@@ -487,7 +487,7 @@ fn whole_graph_claim_executes_if_pattern_with_captures_and_changing_output_shape
 #[test]
 fn whole_graph_dynamic_output_payload_is_validated_before_publication() {
     let ep = Arc::new(PatternGraphEp::new(true));
-    let mut executor = Executor::build(
+    let mut executor = crate::session_build::build(
         if_graph(),
         Arc::new(WeightStore::new()),
         ep,
@@ -722,7 +722,7 @@ fn whole_graph_claim_executes_loop_and_scan_without_host_control_flow() {
         for iterations in [0, 1, 3] {
             let graph = accumulating_graph(is_loop, iterations);
             let ep = Arc::new(PatternGraphEp::new(false));
-            let mut custom = Executor::build(
+            let mut custom = crate::session_build::build(
                 graph.clone(),
                 Arc::new(WeightStore::new()),
                 ep.clone(),
@@ -733,7 +733,7 @@ fn whole_graph_claim_executes_loop_and_scan_without_host_control_flow() {
             .unwrap();
             let mut cpu = CpuExecutionProvider::new().unwrap();
             cpu.initialize(&EpConfig::default()).unwrap();
-            let mut reference = Executor::build(
+            let mut reference = crate::session_build::build(
                 graph,
                 Arc::new(WeightStore::new()),
                 Arc::new(cpu),
@@ -790,7 +790,7 @@ fn whole_graph_invalid_claims_and_compile_errors_fail_without_fallback() {
     for ids in [vec![NodeId(0), NodeId(0)], vec![NodeId(u32::MAX)]] {
         let mut ep = PatternGraphEp::new(false);
         ep.claim_override = Some(ids);
-        let error = Executor::build(
+        let error = crate::session_build::build(
             if_graph(),
             Arc::new(WeightStore::new()),
             Arc::new(ep),
@@ -809,7 +809,7 @@ fn whole_graph_invalid_claims_and_compile_errors_fail_without_fallback() {
     let mut ep = PatternGraphEp::new(false);
     ep.compile_failure = true;
     let ep = Arc::new(ep);
-    let mut executor = Executor::build(
+    let mut executor = crate::session_build::build(
         if_graph(),
         Arc::new(WeightStore::new()),
         ep.clone(),
@@ -847,7 +847,7 @@ fn whole_graph_dynamic_outputs_reject_incompatible_external_storage_before_writi
             .unwrap()
             .0;
         let ep = Arc::new(PatternGraphEp::new(false));
-        let mut executor = Executor::build(
+        let mut executor = crate::session_build::build(
             graph,
             Arc::new(WeightStore::new()),
             ep,
@@ -905,7 +905,7 @@ fn whole_graph_unknown_rank_inputs_follow_runtime_rank_changes() {
         graph.mark_value_shape_unknown(value);
     }
     let ep = Arc::new(PatternGraphEp::new(false));
-    let mut custom = Executor::build(
+    let mut custom = crate::session_build::build(
         graph.clone(),
         Arc::new(WeightStore::new()),
         ep.clone(),
@@ -916,7 +916,7 @@ fn whole_graph_unknown_rank_inputs_follow_runtime_rank_changes() {
     .unwrap();
     let mut cpu = CpuExecutionProvider::new().unwrap();
     cpu.initialize(&EpConfig::default()).unwrap();
-    let mut reference = Executor::build(
+    let mut reference = crate::session_build::build(
         graph,
         Arc::new(WeightStore::new()),
         Arc::new(cpu),
@@ -943,7 +943,7 @@ fn claimed_dynamic_outputs_use_prepared_scratch_without_lending_it_to_outputs() 
     let mut provider = PatternGraphEp::new(false);
     provider.scratch_bytes = 64;
     let ep = Arc::new(provider);
-    let mut executor = Executor::build(
+    let mut executor = crate::session_build::build(
         if_graph(),
         Arc::new(WeightStore::new()),
         ep.clone(),
@@ -1021,7 +1021,7 @@ fn claimed_dynamic_outputs_reject_short_frozen_or_misaligned_backing_before_exec
     let mut provider = PatternGraphEp::new(false);
     provider.scratch_bytes = 64;
     let ep = Arc::new(provider);
-    let mut executor = Executor::build(
+    let mut executor = crate::session_build::build(
         if_graph(),
         Arc::new(WeightStore::new()),
         ep.clone(),
@@ -1077,7 +1077,7 @@ fn claimed_dynamic_outputs_reject_short_frozen_or_misaligned_backing_before_exec
 #[test]
 fn exact_collection_keeps_workspace_free_children_known() {
     let cpu = CpuExecutionProvider::initialized_with_resources(Default::default()).unwrap();
-    let mut executor = Executor::build(
+    let mut executor = crate::session_build::build(
         if_graph(),
         Arc::new(WeightStore::new()),
         Arc::new(cpu),

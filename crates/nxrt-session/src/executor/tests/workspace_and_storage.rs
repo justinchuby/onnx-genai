@@ -64,7 +64,7 @@ fn dropping_an_executor_with_a_parked_input_buffer_leaks_nothing() {
         .unwrap();
     ep.initialize(&Default::default()).unwrap();
 
-    let mut executor = Executor::build(
+    let mut executor = crate::session_build::build(
         graph,
         Arc::new(WeightStore::new()),
         Arc::new(ep),
@@ -355,7 +355,7 @@ fn prepare_workspace_resolves_deepseek_additive_mask_query_axis_exactly() {
     );
     graph.insert_node(attention.clone());
 
-    let mut exec = Executor::build(
+    let mut exec = crate::session_build::build(
         graph,
         Arc::new(WeightStore::new()),
         auto_detect_cpu_ep().unwrap(),
@@ -448,7 +448,7 @@ fn qmoe_residency_plan_default_policy_matches_whole_bank_resident_for_pageable_c
     let bank_count = graph.initializers().len();
     let deliveries = Arc::new(std::sync::Mutex::new(Vec::new()));
     let ep = WeightDeliveryEp::new(true, deliveries);
-    let executor = Executor::build(
+    let executor = crate::session_build::build(
         graph,
         weights,
         Arc::new(ep),
@@ -500,7 +500,7 @@ fn qmoe_non_pageable_diagnostic_keeps_complete_bank_resident_without_lazy_handle
 
     let deliveries = Arc::new(std::sync::Mutex::new(Vec::new()));
     let ep = WeightDeliveryEp::new(true, deliveries);
-    let executor = Executor::build(
+    let executor = crate::session_build::build(
         graph,
         weights,
         Arc::new(ep),
@@ -551,7 +551,7 @@ fn qmoe_residency_plan_seam_is_substitutable_with_an_alternate_policy() {
     let bank_count = graph.initializers().len();
     let deliveries = Arc::new(std::sync::Mutex::new(Vec::new()));
     let ep = WeightDeliveryEp::new(true, deliveries);
-    let executor = Executor::build(
+    let executor = crate::session_build::build(
         graph,
         weights,
         Arc::new(ep),
@@ -673,7 +673,7 @@ fn qlinear_native_shape_variants_use_only_governed_operation_workspace() {
         .unwrap();
     let cpu: Arc<dyn ExecutionProvider> =
         Arc::new(CpuExecutionProvider::initialized_with_resources(resources).unwrap());
-    let mut executor = Executor::build(
+    let mut executor = crate::session_build::build(
         graph.clone(),
         Arc::new(WeightStore::new()),
         cpu.clone(),
@@ -702,7 +702,7 @@ fn qlinear_native_shape_variants_use_only_governed_operation_workspace() {
         executor.cache.stats().entries >= 2,
         "the test must create distinct shape-specialized kernels"
     );
-    let mut peer = Executor::build(
+    let mut peer = crate::session_build::build(
         graph,
         Arc::new(WeightStore::new()),
         cpu,
@@ -798,7 +798,7 @@ fn nbits_shape_variants_share_one_native_pack_within_the_session_node() {
         .unwrap();
     let cpu: Arc<dyn ExecutionProvider> =
         Arc::new(CpuExecutionProvider::initialized_with_resources(resources).unwrap());
-    let mut executor = Executor::build(
+    let mut executor = crate::session_build::build(
         graph.clone(),
         Arc::new(WeightStore::new()),
         cpu.clone(),
@@ -831,7 +831,7 @@ fn nbits_shape_variants_share_one_native_pack_within_the_session_node() {
         executor.cache.stats().entries >= 3,
         "the test must construct distinct shape-specialized kernels"
     );
-    let mut peer = Executor::build(
+    let mut peer = crate::session_build::build(
         graph,
         Arc::new(WeightStore::new()),
         cpu,
@@ -1021,7 +1021,7 @@ fn matmul_shape_variants_share_node_weights_without_crossing_nodes_or_sessions()
                     .unwrap();
             let cpu: Arc<dyn ExecutionProvider> =
                 Arc::new(CpuExecutionProvider::initialized_with_resources(resources).unwrap());
-            let mut executor = Executor::build(
+            let mut executor = crate::session_build::build(
                 graph.clone(),
                 Arc::new(WeightStore::new()),
                 cpu.clone(),
@@ -1084,7 +1084,7 @@ fn matmul_shape_variants_share_node_weights_without_crossing_nodes_or_sessions()
                 executor.cache.stats().entries >= 2 * nodes,
                 "the fixture must compile multiple shape variants per node"
             );
-            let mut peer = Executor::build(
+            let mut peer = crate::session_build::build(
                 graph,
                 Arc::new(WeightStore::new()),
                 cpu,
@@ -1187,7 +1187,7 @@ fn nbits_shape_variants_share_one_dense_weight_within_the_session_node() {
         .unwrap();
     let cpu: Arc<dyn ExecutionProvider> =
         Arc::new(CpuExecutionProvider::initialized_with_resources(resources).unwrap());
-    let mut executor = Executor::build(
+    let mut executor = crate::session_build::build(
         graph.clone(),
         Arc::new(WeightStore::new()),
         cpu.clone(),
@@ -1220,7 +1220,7 @@ fn nbits_shape_variants_share_one_dense_weight_within_the_session_node() {
         executor.cache.stats().entries >= 3,
         "distinct resolved activation ranks must build separate kernels"
     );
-    let mut peer = Executor::build(
+    let mut peer = crate::session_build::build(
         graph,
         Arc::new(WeightStore::new()),
         cpu,
@@ -1317,7 +1317,7 @@ fn nbits_native_shape_variants_borrow_wire_weights_without_retained_packs() {
         .unwrap();
     let cpu: Arc<dyn ExecutionProvider> =
         Arc::new(CpuExecutionProvider::initialized_with_resources(resources).unwrap());
-    let mut executor = Executor::build(
+    let mut executor = crate::session_build::build(
         graph.clone(),
         Arc::new(WeightStore::new()),
         cpu.clone(),
@@ -1355,7 +1355,7 @@ fn nbits_native_shape_variants_borrow_wire_weights_without_retained_packs() {
         executor.cache.stats().entries >= 3,
         "distinct resolved activation shapes must build separate kernels"
     );
-    let mut peer = Executor::build(
+    let mut peer = crate::session_build::build(
         graph,
         Arc::new(WeightStore::new()),
         cpu,
@@ -1471,7 +1471,7 @@ fn apple_nbits_prefill_and_decode_share_one_dense_expansion() {
         .unwrap();
     let cpu: Arc<dyn ExecutionProvider> =
         Arc::new(CpuExecutionProvider::initialized_with_resources(resources).unwrap());
-    let mut executor = Executor::build(
+    let mut executor = crate::session_build::build(
         graph.clone(),
         Arc::new(WeightStore::new()),
         cpu.clone(),
@@ -1508,7 +1508,7 @@ fn apple_nbits_prefill_and_decode_share_one_dense_expansion() {
         executor.cache.stats().entries >= 3,
         "distinct prefill/decode rows must build separate kernels"
     );
-    let mut peer = Executor::build(
+    let mut peer = crate::session_build::build(
         graph,
         Arc::new(WeightStore::new()),
         cpu,
@@ -1635,7 +1635,7 @@ fn streamed_projection_deferred_prepare_and_run_use_the_declared_step_workspace(
     .with_workspace_pool(pool.clone())
     .unwrap();
     let cpu = Arc::new(CpuExecutionProvider::initialized_with_resources(resources).unwrap());
-    let mut executor = Executor::build(
+    let mut executor = crate::session_build::build(
         streamed_workspace_graph(),
         Arc::new(WeightStore::new()),
         cpu,
@@ -1776,7 +1776,7 @@ fn streamed_moe_deferred_prepare_and_live_admission_reuse_workspace_across_shape
     .with_workspace_pool(pool.clone())
     .unwrap();
     let cpu = Arc::new(CpuExecutionProvider::initialized_with_resources(resources).unwrap());
-    let mut executor = Executor::build(
+    let mut executor = crate::session_build::build(
         graph,
         Arc::new(WeightStore::new()),
         cpu,
@@ -1940,7 +1940,7 @@ fn symbolic_capability_decline_cannot_become_a_no_workspace_promise() {
         cpu: zero_retention_cpu(),
         declares_none: false,
     });
-    let mut executor = Executor::build(
+    let mut executor = crate::session_build::build(
         streamed_workspace_graph(),
         Arc::new(WeightStore::new()),
         ep.clone(),
@@ -2005,7 +2005,7 @@ fn a_false_no_workspace_declaration_is_rejected_before_late_allocation() {
         cpu: zero_retention_cpu(),
         declares_none: true,
     });
-    let mut executor = Executor::build(
+    let mut executor = crate::session_build::build(
         streamed_workspace_graph(),
         Arc::new(WeightStore::new()),
         ep,
@@ -2258,7 +2258,7 @@ fn completed_workspace_fixture_with_demand(
         vec![Some(input)],
         vec![output],
     ));
-    let executor = Executor::build(
+    let executor = crate::session_build::build(
         graph,
         Arc::new(WeightStore::new()),
         ep.clone(),
@@ -2945,7 +2945,7 @@ fn bound_workspace_session_retries_failures_and_reuses_final_root_capacity() {
     node.attributes
         .insert("bound_workspace".into(), Attribute::Int(1));
     graph.insert_node(node);
-    let mut executor = Executor::build(
+    let mut executor = crate::session_build::build(
         graph,
         Arc::new(WeightStore::new()),
         ep.clone(),
@@ -3144,7 +3144,7 @@ fn deferred_workspace_strict_prepare_keeps_partial_collection_without_poisoning_
         vec![],
         vec![output],
     ));
-    let mut executor = Executor::build(
+    let mut executor = crate::session_build::build(
         graph,
         Arc::new(WeightStore::new()),
         ep.clone(),
@@ -3195,7 +3195,7 @@ fn output_workspace_metadata_tracks_physical_bindings_and_memo() {
         vec![Some(input)],
         vec![y, cache],
     ));
-    let mut executor = Executor::build(
+    let mut executor = crate::session_build::build(
         graph,
         Arc::new(WeightStore::new()),
         ep.clone(),
@@ -3279,7 +3279,7 @@ fn output_workspace_metadata_matches_lowered_trailing_outputs() {
     let mut node = Node::new(NodeId(0), "OutputWorkspaceProbe", vec![], vec![y]);
     node.set_outputs(vec![Some(y), None, None]);
     graph.insert_node(node);
-    let mut executor = Executor::build(
+    let mut executor = crate::session_build::build(
         graph,
         Arc::new(WeightStore::new()),
         ep.clone(),
@@ -3336,7 +3336,7 @@ fn output_workspace_metadata_reaches_nested_control_flow_preparation() {
         .set_subgraph(NodeId(0), "then_branch", child.clone());
     graph
         .set_subgraph(NodeId(0), "else_branch", child);
-    let mut executor = Executor::build(
+    let mut executor = crate::session_build::build(
         graph,
         Arc::new(WeightStore::new()),
         ep.clone(),
@@ -3552,7 +3552,7 @@ fn output_backings_survive_workspace_planning_admission_execution_errors_and_unw
             vec![],
             outputs.to_vec(),
         ));
-        let mut executor = Executor::build(
+        let mut executor = crate::session_build::build(
             graph,
             Arc::new(WeightStore::new()),
             ep.clone(),
@@ -3627,7 +3627,7 @@ fn run_storage_fixture(stage: u8) -> (Executor, Arc<OutputWorkspaceProbeEp>, Val
     // Graph outputs cannot borrow read-only caller storage, so this input must
     // take the upload path after `first` qualified for zero-copy borrowing.
     graph.add_output(second);
-    let executor = Executor::build(
+    let executor = crate::session_build::build(
         graph,
         Arc::new(WeightStore::new()),
         ep.clone(),
@@ -3877,17 +3877,12 @@ fn capacity_pinning_changes_shape_facts_without_changing_concrete_shapes() {
 
 #[test]
 fn kernel_cache_and_prebinding_require_exact_cold_shape_facts() {
-    let ep = CpuExecutionProvider::new().unwrap();
-    let config = ExecutorArtifactConfig::issue(
-        ep.executor_artifact_policy().unwrap(),
-        issue_executor_instance_id().unwrap(),
-    )
-    .unwrap();
-    let mut readiness = ProviderArtifactReadiness::at_epoch_for_test(0);
+    let ep = Arc::new(CpuExecutionProvider::new().unwrap());
+    let (_transaction, mut artifacts) = test_artifact_owner(ep.clone());
     let mut cache = KernelCache::default();
     let node = Node::new(NodeId(0), "Relu", vec![Some(ValueId(0))], vec![ValueId(1)]);
     let shapes = [vec![1]];
-    let compile = |cache: &mut KernelCache, readiness: &mut ProviderArtifactReadiness, facts| {
+    let compile = |cache: &mut KernelCache, artifacts: &mut CompiledProviderArtifacts, facts| {
         cache
             .get_or_create(
                 NodeId(0),
@@ -3898,9 +3893,8 @@ fn kernel_cache_and_prebinding_require_exact_cold_shape_facts() {
                 &[None],
                 17,
                 facts,
-                config,
-                readiness,
-                &ep,
+                artifacts,
+                ep.as_ref(),
                 [None; DeviceGraphSlot::COUNT],
                 None,
             )
@@ -3915,16 +3909,16 @@ fn kernel_cache_and_prebinding_require_exact_cold_shape_facts() {
         evolution: ShapeEvolution::Growing,
         capture_eligible: false,
     };
-    let first = compile(&mut cache, &mut readiness, stable);
+    let first = compile(&mut cache, &mut artifacts, stable);
     assert!(cache.get_prebound(&first, &shapes, stable).is_some());
     assert!(!cache.has_prebound(&first, &shapes, growing));
     assert!(cache.get_prebound(&first, &shapes, growing).is_none());
-    let second = compile(&mut cache, &mut readiness, growing);
+    let second = compile(&mut cache, &mut artifacts, growing);
     assert_ne!(first, second);
     assert!(cache.has_prebound(&second, &shapes, growing));
     let unknown = KernelShapeFacts::default();
     assert!(!cache.has_prebound(&second, &shapes, unknown));
-    let third = compile(&mut cache, &mut readiness, unknown);
+    let third = compile(&mut cache, &mut artifacts, unknown);
     assert_ne!(second, third);
     assert!(cache.get_prebound(&third, &shapes, unknown).is_some());
     let changed_policy = KernelShapeFacts {
@@ -3932,7 +3926,7 @@ fn kernel_cache_and_prebinding_require_exact_cold_shape_facts() {
         ..unknown
     };
     assert!(!cache.has_prebound(&third, &shapes, changed_policy));
-    let fourth = compile(&mut cache, &mut readiness, changed_policy);
+    let fourth = compile(&mut cache, &mut artifacts, changed_policy);
     assert_ne!(third, fourth);
     assert_eq!(cache.stats().misses, 4);
 }
@@ -4010,7 +4004,7 @@ fn stft_frames_share_one_prepared_peak_and_scalar_lengths_refine_before_dispatch
                 graph.insert_node(node);
             }
         }
-        let mut executor = Executor::build(
+        let mut executor = crate::session_build::build(
             graph,
             Arc::new(WeightStore::new()),
             ep,
@@ -4135,7 +4129,7 @@ fn captured_external_initializer_skips_materialization_from_the_first_branch_run
         graph.set_subgraph(node, name, body);
     }
     let ep = auto_detect_cpu_ep().unwrap();
-    let mut executor = Executor::build(
+    let mut executor = crate::session_build::build(
         graph,
         weights.clone(),
         ep.clone(),
@@ -4276,7 +4270,7 @@ fn captured_external_initializer_is_shared_in_loop_and_scan() {
         let node = graph.insert_node(node);
         graph.set_subgraph(node, "body", body);
         let ep = auto_detect_cpu_ep().unwrap();
-        let mut executor = Executor::build(
+        let mut executor = crate::session_build::build(
             graph,
             weights.clone(),
             ep.clone(),
@@ -4421,7 +4415,7 @@ fn nested_kernel_unwind_restores_parent_and_child_input_loans() {
         body.add_output(out);
         graph.set_subgraph(node, name, body);
     }
-    let mut executor = Executor::build(
+    let mut executor = crate::session_build::build(
         graph,
         Arc::new(WeightStore::new()),
         ep,
@@ -4544,7 +4538,7 @@ fn temporary_external_inputs_forget_addresses_after_planning_execution_errors_an
             vec![Some(input)],
             vec![output],
         ));
-        let mut executor = Executor::build(
+        let mut executor = crate::session_build::build(
             graph,
             Arc::new(WeightStore::new()),
             ep,
@@ -4687,7 +4681,7 @@ fn checked_storage_bytes_undefined_is_an_actionable_type_error_not_overflow() {
     let error = checked_storage_bytes(DataType::Undefined, 1, || "portable_condition".into(), &[])
         .unwrap_err();
     assert!(
-        !matches!(error, SessionError::ShapeOverflow { .. }),
+        !matches!(error, SessionError::Tensor(crate::TensorError::ShapeOverflow { .. })),
         "{error}"
     );
     let message = error.to_string();

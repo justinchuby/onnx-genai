@@ -232,12 +232,8 @@ impl Executor {
                 // Collection can compile a bounded specialization and register
                 // another producer. Finalize it before acquiring artifact use;
                 // recompiling actual shapes here would alternate the bindings.
-                self.provider_artifact_readiness.finalize_if_needed(
-                    self.ep.as_ref(),
-                    self.artifact_config,
-                    &self.graph,
-                    &self.finalized_expert_banks,
-                )?;
+                self.provider_artifacts
+                    .finalize_if_needed(&self.graph, &self.finalized_expert_banks)?;
             }
         } else if self.workspace_collection_memo.is_some() {
             // Preserve existing proof classification for captured/pinned lanes.
@@ -247,14 +243,10 @@ impl Executor {
                 self.ep.workspace_preparation_context().read(),
             );
         }
-        let route_residency = self
-            .provider_artifact_readiness
-            .route_residency(self.ep.name(), self.instance_id)?;
-        let artifact_use = self.provider_artifact_readiness.acquire_use(
-            self.ep.as_ref(),
-            self.artifact_config,
-            artifact_requirement.as_ref(),
-        )?;
+        let route_residency = self.provider_artifacts.route_residency()?;
+        let artifact_use = self
+            .provider_artifacts
+            .acquire_use(artifact_requirement.as_ref())?;
         let streaming_transient = self
             .should_stream_transient_buffers(&resolved, external, mode, nested)
             || (self.release_dead_values_enabled
@@ -378,7 +370,7 @@ impl Executor {
 
     pub(crate) fn finish_device_validation_boundary(&mut self) -> Result<()> {
         if self.supports_synchronous_host_storage()
-            && self.provider_artifact_readiness.is_initial_unfinalized()
+            && self.provider_artifacts.is_initial_unfinalized()
             && self.pending_device_validation.is_none()
         {
             // No execution acquired an artifact epoch or validation receipt.
@@ -389,9 +381,7 @@ impl Executor {
             self.workspace_completion = WorkspaceCompletion::Completed;
             return self.release_workspaces();
         }
-        let route_residency = self
-            .provider_artifact_readiness
-            .route_residency(self.ep.name(), self.instance_id)?;
+        let route_residency = self.provider_artifacts.route_residency()?;
         self.finish_device_validation_boundary_with(route_residency)?;
         self.release_workspaces()
     }
@@ -1417,9 +1407,11 @@ impl Executor {
                                     op: "<bound output seed>".into(),
                                 })?;
                         let size = nxrt_ir::checked_expected_bytes(self.value_dtypes[&vid], shape)
-                            .ok_or_else(|| SessionError::ShapeOverflow {
-                                value: format!("output value#{}", vid.0),
-                                dims: shape.clone(),
+                            .ok_or_else(|| {
+                                SessionError::shape_overflow(
+                                    format!("output value#{}", vid.0),
+                                    shape.clone(),
+                                )
                             })?;
                         let mut dst = ext.writable_buffer()?;
                         if size > src.len() || size > dst.len() {

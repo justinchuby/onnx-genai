@@ -483,7 +483,7 @@ fn scoped_capture_bank_needs_no_cold_or_warm_staging_and_forgets_addresses() {
     }
     // Positive control: the public host-input API intentionally reserves owned
     // staging. The allocator must observe that allocation on a fresh executor.
-    let mut owned = Executor::build(
+    let mut owned = crate::session_build::build(
         graph,
         Arc::new(WeightStore::new()),
         Arc::new(ep),
@@ -1014,7 +1014,8 @@ fn extracted_complete_expert_region_executes_with_original_weights_and_math() {
     }
     graph.set_inputs(vec![x, first_weight, down_weight]);
     let leaf = ep.fork_for_native_execution().unwrap();
-    let mut full = Executor::build(graph, weights, leaf, None, None, &Default::default()).unwrap();
+    let mut full =
+        crate::session_build::build(graph, weights, leaf, None, None, &Default::default()).unwrap();
     for (values, first_values, down_values) in [
         (
             [1., 2., -3., 4.],
@@ -1242,7 +1243,7 @@ fn mlx_tensor_body_executes_runtime_experts_without_cpu_fallback() {
         })
         .unwrap();
     let leaf = host.fork_for_native_execution().unwrap();
-    let mut reference = Executor::build(
+    let mut reference = crate::session_build::build(
         graph,
         Arc::new(WeightStore::new()),
         leaf,
@@ -1635,10 +1636,10 @@ fn check_whole_packed_moe(
             .graph()
             .nodes()
             .values()
-            .all(crate::plugin_provider::is_plugin_fused_node)
+            .all(nxrt_ep_api::abi::is_plugin_fused_node)
     );
     let fused = target.graph().nodes().values().next().unwrap();
-    let source = crate::plugin_provider::plugin_shape_graph(fused)
+    let source = nxrt_ep_api::abi::plugin_shape_graph(fused)
         .expect("inspect the actual compiled partition's retained source");
     for (op, count) in [
         ("TopK", 1),

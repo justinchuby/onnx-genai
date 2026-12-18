@@ -875,7 +875,7 @@ impl Executor {
         // paged weights now have concrete views and take the normal compute path.
         let has_lazy_inputs = in_infos.iter().any(|info| info.lazy_unresolved);
 
-        let artifact_config = self.artifact_config;
+        let artifact_config = self.provider_artifacts.scope();
         // Eager seam variants are not baked into the installed executable, so
         // evicting one must not reset an otherwise valid segmented graph.
         let graph_tokens = self.captured_graph_tokens_for_plan_index(pi);
@@ -891,7 +891,7 @@ impl Executor {
         let ep = &self.ep;
         let cache = &mut self.cache;
         let kernel_bindings = &mut self.kernel_bindings;
-        let provider_artifact_readiness = &mut self.provider_artifact_readiness;
+        let provider_artifacts = &mut self.provider_artifacts;
         let finalized_expert_banks = &self.finalized_expert_banks;
         let weights = &self.weights;
         let workspace_owners = self.workspaces.active_mut();
@@ -991,12 +991,11 @@ impl Executor {
                     &constant_values,
                     opset,
                     shape_facts,
-                    artifact_config,
-                    provider_artifact_readiness,
+                    provider_artifacts,
                     ep.as_ref(),
                     graph_tokens,
                     graph_kernel.then_some(nxrt_ep_api::GraphKernelRequest {
-                        initializer_resolver: Some(&super::build::WeightStoreInitializerResolver(
+                        initializer_resolver: Some(&nxrt_executor::WeightStoreInitializerResolver(
                             weights.as_ref(),
                         )),
                         execution_resources: ctx.execution_resources,
@@ -1020,12 +1019,7 @@ impl Executor {
         // during runtime shape resolution. If lookup above created that
         // specialization, the cache publication chokepoint invalidated the
         // authority. Finalize it now, while no kernel work has been enqueued.
-        provider_artifact_readiness.finalize_if_needed(
-            ep.as_ref(),
-            artifact_config,
-            ctx.graph,
-            finalized_expert_banks,
-        )?;
+        provider_artifacts.finalize_if_needed(ctx.graph, finalized_expert_banks)?;
         for (index, (view, info)) in views.iter_mut().zip(in_infos).enumerate() {
             if let Some(sealed) = kernel.constant_input_override(index) {
                 *view = sealed;
@@ -1820,7 +1814,7 @@ impl Executor {
                 && let Some(elem) = self.seq_elem_values.get(&vid)
             {
                 let shape = &input_shapes[i];
-                let strides = elem.layout.resolved_strides(shape)?;
+                let strides = elem.layout().resolved_strides(shape)?;
                 let root_len = elem.root_len();
                 let base_ptr = elem.as_ptr();
                 view_bounds(

@@ -9,7 +9,7 @@ pub(crate) fn auto_detect_cpu_ep() -> Result<Arc<dyn ExecutionProvider>> {
     Ok(Arc::new(ep))
 }
 
-pub(super) fn validate_cpu_fallback(provider: &dyn ExecutionProvider) -> Result<()> {
+pub(crate) fn validate_cpu_fallback(provider: &dyn ExecutionProvider) -> Result<()> {
     if provider.device_type() != DeviceType::Cpu {
         return Err(SessionError::InvalidFallbackProvider {
             provider: provider.name().to_owned(),
@@ -19,7 +19,7 @@ pub(super) fn validate_cpu_fallback(provider: &dyn ExecutionProvider) -> Result<
     Ok(())
 }
 
-pub(super) fn resolve_cpu_fallback(
+pub(crate) fn resolve_cpu_fallback(
     configured: Option<&Arc<dyn ExecutionProvider>>,
 ) -> Result<Arc<dyn ExecutionProvider>> {
     match configured {

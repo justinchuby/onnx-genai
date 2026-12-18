@@ -258,6 +258,9 @@ struct DeferredValidationEp {
     return_foreign_config_device: Arc<AtomicBool>,
     return_foreign_artifact_finalization: Arc<AtomicBool>,
     replay_artifact_finalization: Arc<AtomicBool>,
+    panic_artifact_inspection: AtomicBool,
+    artifact_drains: AtomicUsize,
+    fail_artifact_drain: AtomicBool,
     artifact_finalization_cache: Arc<std::sync::Mutex<Option<ExecutorArtifactReport>>>,
     route_boundary_executors: Arc<std::sync::Mutex<Vec<ExecutorInstanceId>>>,
     route_lifecycle_events: Arc<std::sync::Mutex<Vec<&'static str>>>,
@@ -283,45 +286,6 @@ impl nxrt_ep_api::executor_artifacts::ExecutorArtifactRequirementState for TestA
     {
         Ok(Box::new(TestArtifactUseGuard))
     }
-}
-
-#[test]
-fn baked_requirement_rejects_another_private_session_generation() {
-    let policy = ExecutorArtifactPolicy::new(
-        nxrt_ep_api::executor_artifacts::ExecutorArtifactProviderId::from_raw(17),
-        nxrt_ir::DeviceId::cuda(0),
-        ExecutorRouteResidencyConfig::Enabled,
-    );
-    let executor = issue_executor_instance_id().expect("first executor identity");
-    let first = ExecutorArtifactConfig::issue(policy, executor).expect("first artifact generation");
-    let second =
-        ExecutorArtifactConfig::issue(policy, executor).expect("second artifact generation");
-    let requirement = ProviderArtifactRequirement::new(first, Arc::new(TestArtifactRequirement));
-
-    drop(
-        requirement
-            .acquire_use(first)
-            .expect("exact baked generation acquires"),
-    );
-    let error = match requirement.acquire_use(second) {
-        Ok(_) => panic!("another generation cannot reuse the baked requirement"),
-        Err(error) => error,
-    };
-    assert!(
-        error
-            .to_string()
-            .contains("baked provider-artifact requirement")
-    );
-    assert!(
-        error
-            .to_string()
-            .contains(&first.generation().get().to_string())
-    );
-    assert!(
-        error
-            .to_string()
-            .contains(&second.generation().get().to_string())
-    );
 }
 
 impl DeferredValidationEp {
@@ -364,6 +328,9 @@ impl DeferredValidationEp {
             return_foreign_config_device: Arc::new(AtomicBool::new(false)),
             return_foreign_artifact_finalization: Arc::new(AtomicBool::new(false)),
             replay_artifact_finalization: Arc::new(AtomicBool::new(false)),
+            panic_artifact_inspection: AtomicBool::new(false),
+            artifact_drains: AtomicUsize::new(0),
+            fail_artifact_drain: AtomicBool::new(false),
             artifact_finalization_cache: Arc::new(std::sync::Mutex::new(None)),
             route_boundary_executors: Arc::new(std::sync::Mutex::new(Vec::new())),
             route_lifecycle_events: Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -791,6 +758,10 @@ impl ExecutionProvider for DeferredValidationEp {
         _graph: &Graph,
         _banks: &[nxrt_ep_api::FinalizedExpertBank],
     ) -> nxrt_ep_api::Result<ExecutorArtifactReport> {
+        assert!(
+            !self.panic_artifact_inspection.load(Ordering::Relaxed),
+            "injected panic during artifact inspection"
+        );
         if self
             .return_foreign_artifact_finalization
             .load(Ordering::Relaxed)
@@ -839,25 +810,127 @@ impl ExecutionProvider for DeferredValidationEp {
                     as Arc<dyn nxrt_ep_api::executor_artifacts::ExecutorArtifactRequirementState>
             }))
     }
+
+    fn drain_executor_artifacts(
+        &self,
+        _: nxrt_ep_api::executor_artifacts::ExecutorArtifactProviderId,
+        _: ExecutorInstanceId,
+        _: ExecutorArtifactGeneration,
+    ) -> nxrt_ep_api::Result<()> {
+        self.artifact_drains.fetch_add(1, Ordering::Relaxed);
+        if self.fail_artifact_drain.load(Ordering::Relaxed) {
+            Err(EpError::KernelFailed(
+                "injected artifact drain failure".into(),
+            ))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+#[test]
+fn aborted_transaction_cannot_publish_its_prepared_artifacts() {
+    let ep = Arc::new(DeferredValidationEp::new());
+    let (transaction, mut artifacts) = test_artifact_owner(ep.clone());
+    drop(transaction);
+
+    let error = artifacts
+        .finalize_if_needed(&Graph::new(), &[])
+        .unwrap_err();
+    assert!(error.to_string().contains("already retired this scope"));
+    assert!(ep.artifact_finalization_cache.lock().unwrap().is_none());
+}
+
+#[test]
+fn poisoned_or_cleanup_failed_build_cannot_commit_artifact_owner() {
+    for panic in [true, false] {
+        let ep = Arc::new(DeferredValidationEp::new());
+        let (mut transaction, mut artifacts) = test_artifact_owner(ep.clone());
+        if panic {
+            ep.panic_artifact_inspection.store(true, Ordering::Relaxed);
+            assert!(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    artifacts.finalize_if_needed(&Graph::new(), &[])
+                }))
+                .is_err()
+            );
+        } else {
+            transaction.record_buffer_cleanup_error(EpError::KernelFailed(
+                "injected staged buffer cleanup failure".into(),
+            ));
+            ep.fail_artifact_drain.store(true, Ordering::Relaxed);
+        }
+        let result: nxrt_executor::RuntimeResult<_> = Ok(artifacts);
+        let mut quarantined = false;
+        let failure = match transaction.finish(
+            result,
+            |artifacts| artifacts,
+            |_| {
+                quarantined = true;
+            },
+        ) {
+            Ok(_) => panic!("a failed build must not commit"),
+            Err(failure) => failure,
+        };
+        if panic {
+            assert!(failure.build.to_string().contains("panicked during build"));
+            assert!(failure.rollback.is_none());
+        } else {
+            assert!(matches!(
+                failure.build,
+                nxrt_executor::RuntimeError::ArtifactCommitCleanupFailed { .. }
+            ));
+            assert!(
+                failure
+                    .rollback
+                    .unwrap()
+                    .to_string()
+                    .contains("injected artifact drain failure")
+            );
+        }
+        assert_eq!(quarantined, !panic);
+        assert_eq!(ep.artifact_drains.load(Ordering::Relaxed), 1);
+    }
+}
+
+#[test]
+fn failed_buffer_cleanup_drain_quarantines_candidate_at_handoff_without_retry() {
+    let ep = Arc::new(DeferredValidationEp::new());
+    let (mut transaction, artifacts) = test_artifact_owner(ep.clone());
+    ep.fail_artifact_drain.store(true, Ordering::Relaxed);
+    assert!(!transaction.abort_for_buffer_cleanup());
+
+    let mut quarantined = false;
+    let result: nxrt_executor::RuntimeResult<_> = Ok(artifacts);
+    let failure = match transaction.finish(
+        result,
+        |artifacts| artifacts,
+        |_| {
+            quarantined = true;
+        },
+    ) {
+        Ok(_) => panic!("a previously failed drain must reject handoff"),
+        Err(failure) => failure,
+    };
+    assert!(matches!(
+        failure.build,
+        nxrt_executor::RuntimeError::ArtifactCommitCleanupFailed { .. }
+    ));
+    assert!(quarantined);
+    assert_eq!(ep.artifact_drains.load(Ordering::Relaxed), 1);
 }
 
 #[test]
 fn route_residency_finalization_rejects_foreign_capability() {
-    let ep = DeferredValidationEp::new();
+    let ep = Arc::new(DeferredValidationEp::new());
     ep.route_boundary_required.store(true, Ordering::Relaxed);
     ep.return_foreign_artifact_finalization
         .store(true, Ordering::Relaxed);
-    let executor = issue_executor_instance_id().expect("issue executor identity");
-    let config = ExecutorArtifactConfig::issue(
-        ep.executor_artifact_policy()
-            .expect("resolve executor artifact policy"),
-        executor,
-    )
-    .expect("issue private executor artifact configuration");
-    let mut readiness = ProviderArtifactReadiness::default();
+    let (_transaction, mut artifacts) = test_artifact_owner(ep.clone());
+    let executor = artifacts.scope().executor();
 
-    let error = readiness
-        .finalize_if_needed(&ep, config, &Graph::new(), &[])
+    let error = artifacts
+        .finalize_if_needed(&Graph::new(), &[])
         .expect_err("a provider cannot resolve another executor's route boundary");
     assert!(
         error
@@ -888,7 +961,7 @@ fn executor_build_rejects_foreign_provider_device_before_compilation() {
     ));
     graph.add_output(output);
 
-    let error = match Executor::build(
+    let error = match crate::session_build::build(
         graph,
         Arc::new(WeightStore::new()),
         Arc::clone(&ep) as Arc<dyn ExecutionProvider>,
@@ -910,24 +983,17 @@ fn executor_build_rejects_foreign_provider_device_before_compilation() {
 
 #[test]
 fn disabled_artifact_config_rejects_required_finalization_without_publication() {
-    let ep = DeferredValidationEp::new();
+    let ep = Arc::new(DeferredValidationEp::new());
     ep.return_foreign_artifact_finalization
         .store(true, Ordering::Relaxed);
-    let executor = issue_executor_instance_id().expect("issue executor identity");
-    let config = ExecutorArtifactConfig::issue(
-        ep.executor_artifact_policy()
-            .expect("resolve disabled executor artifact policy"),
-        executor,
-    )
-    .expect("issue private executor artifact configuration");
+    let (_transaction, mut artifacts) = test_artifact_owner(ep.clone());
     assert_eq!(
-        config.route_residency(),
+        artifacts.scope().route_residency(),
         ExecutorRouteResidencyConfig::Disabled
     );
-    let mut readiness = ProviderArtifactReadiness::default();
 
-    let error = readiness
-        .finalize_if_needed(&ep, config, &Graph::new(), &[])
+    let error = artifacts
+        .finalize_if_needed(&Graph::new(), &[])
         .expect_err("Disabled cannot accept a Required finalization");
     assert!(
         error
@@ -941,25 +1007,18 @@ fn disabled_artifact_config_rejects_required_finalization_without_publication() 
 
 #[test]
 fn stale_finalization_epoch_replay_fails_closed() {
-    let ep = DeferredValidationEp::new();
+    let ep = Arc::new(DeferredValidationEp::new());
     ep.route_boundary_required.store(true, Ordering::Relaxed);
-    let executor = issue_executor_instance_id().expect("issue executor identity");
-    let config = ExecutorArtifactConfig::issue(
-        ep.executor_artifact_policy()
-            .expect("resolve enabled executor artifact policy"),
-        executor,
-    )
-    .expect("issue private executor artifact configuration");
-    let mut readiness = ProviderArtifactReadiness::default();
-    readiness
-        .finalize_if_needed(&ep, config, &Graph::new(), &[])
+    let (_transaction, mut artifacts) = test_artifact_owner(ep.clone());
+    artifacts
+        .finalize_if_needed(&Graph::new(), &[])
         .expect("initial exact-generation finalization");
 
-    readiness.advance_to(ExecutorArtifactReadinessEpoch::new(1));
+    artifacts.advance_to(ExecutorArtifactReadinessEpoch::new(1));
     ep.replay_artifact_finalization
         .store(true, Ordering::Relaxed);
-    let error = readiness
-        .finalize_if_needed(&ep, config, &Graph::new(), &[])
+    let error = artifacts
+        .finalize_if_needed(&Graph::new(), &[])
         .expect_err("a finalization from the previous epoch cannot be replayed");
     assert!(
         error
@@ -973,37 +1032,11 @@ fn stale_finalization_epoch_replay_fails_closed() {
 }
 
 #[test]
-fn private_identity_exhaustion_is_checked_sticky_and_non_reusing() {
-    let counter = AtomicU64::new(u64::MAX - 1);
-    assert_eq!(
-        allocate_non_reusable_identity(&counter, "identity exhausted").unwrap(),
-        u64::MAX - 1
-    );
-    assert_eq!(counter.load(Ordering::Relaxed), u64::MAX);
-
-    for _ in 0..2 {
-        let error = allocate_non_reusable_identity(&counter, "identity exhausted")
-            .expect_err("exhausted identity allocation must fail closed");
-        assert!(error.to_string().contains("identity exhausted"));
-        assert_eq!(
-            counter.load(Ordering::Relaxed),
-            u64::MAX,
-            "exhaustion must stay sticky and never wrap"
-        );
-    }
-}
-
-#[test]
 fn readiness_exhaustion_rejects_before_kernel_publication_and_stays_exhausted() {
-    let ep = CpuExecutionProvider::new().unwrap();
-    let config = ExecutorArtifactConfig::issue(
-        ep.executor_artifact_policy()
-            .expect("resolve artifact policy"),
-        issue_executor_instance_id().expect("issue executor identity"),
-    )
-    .expect("issue private executor artifact configuration");
+    let ep = Arc::new(CpuExecutionProvider::new().unwrap());
+    let (_transaction, mut artifacts) = test_artifact_owner(ep.clone());
     let mut cache = KernelCache::default();
-    let mut readiness = ProviderArtifactReadiness::at_epoch_for_test(u64::MAX);
+    artifacts.advance_to(ExecutorArtifactReadinessEpoch::new(u64::MAX));
     let node = Node::new(NodeId(0), "Relu", vec![Some(ValueId(0))], vec![ValueId(1)]);
 
     for _ in 0..2 {
@@ -1016,9 +1049,8 @@ fn readiness_exhaustion_rejects_before_kernel_publication_and_stays_exhausted() 
             &[None],
             17,
             KernelShapeFacts::default(),
-            config,
-            &mut readiness,
-            &ep,
+            &mut artifacts,
+            ep.as_ref(),
             [None; DeviceGraphSlot::COUNT],
             None,
         ) {
@@ -1079,7 +1111,7 @@ fn deferred_validation_bound_fixture_for_provider(
     ));
     graph.add_output(output);
 
-    let executor = Executor::build(
+    let executor = crate::session_build::build(
         graph,
         Arc::new(WeightStore::new()),
         Arc::clone(&ep) as Arc<dyn ExecutionProvider>,
@@ -1134,7 +1166,7 @@ fn deferred_device_validation_is_request_local_and_checked_after_sync() {
     let resets = Arc::clone(&ep.resets);
     let executions = Arc::clone(&ep.executions);
     let synchronized = Arc::clone(&ep.synchronized_executions);
-    let mut executor = Executor::build(
+    let mut executor = crate::session_build::build(
         graph,
         Arc::new(WeightStore::new()),
         ep as Arc<dyn ExecutionProvider>,
@@ -1363,7 +1395,7 @@ fn stale_generation_cannot_consume_or_clear_current_submission() {
         .run_with_device_bindings(&[], &mut bindings)
         .expect("first submission");
     let stale = bindings[1]
-        .device_validation_token_for_test()
+        .device_validation_token()
         .expect("first binding token");
     assert_eq!(executor.check_device_capture_error().unwrap(), 0x40);
 
@@ -1372,7 +1404,7 @@ fn stale_generation_cannot_consume_or_clear_current_submission() {
         .run_with_device_bindings(&[], &mut bindings)
         .expect("second submission");
     let current = bindings[1]
-        .device_validation_token_for_test()
+        .device_validation_token()
         .expect("second binding token");
     assert_ne!(stale.generation(), current.generation());
     let error = ep
@@ -1469,7 +1501,7 @@ fn device_bound_validation_is_deferred_until_a_partial_host_read() {
     graph.add_output(output);
 
     let ep = Arc::new(DeferredValidationEp::new());
-    let mut executor = Executor::build(
+    let mut executor = crate::session_build::build(
         graph,
         Arc::new(WeightStore::new()),
         Arc::clone(&ep) as Arc<dyn ExecutionProvider>,
@@ -1604,7 +1636,7 @@ fn route_residency_boundary_fires_once_per_top_level_run_after_sync() {
     let boundary_calls = Arc::clone(&ep.route_boundary_calls);
     let before_sync = Arc::clone(&ep.route_boundary_before_sync);
     let before_validation = Arc::clone(&ep.route_boundary_before_validation);
-    let mut executor = Executor::build(
+    let mut executor = crate::session_build::build(
         graph,
         Arc::new(WeightStore::new()),
         Arc::clone(&ep) as Arc<dyn ExecutionProvider>,
@@ -1690,7 +1722,7 @@ fn route_residency_boundary_skips_nested_control_flow_runs() {
     let boundary_calls = Arc::clone(&ep.route_boundary_calls);
     let executions = Arc::clone(&ep.executions);
     let before_sync = Arc::clone(&ep.route_boundary_before_sync);
-    let mut executor = Executor::build(
+    let mut executor = crate::session_build::build(
         graph,
         Arc::new(WeightStore::new()),
         Arc::clone(&ep) as Arc<dyn ExecutionProvider>,
@@ -1738,7 +1770,7 @@ fn device_validation_reset_failure_is_not_ignored_after_a_run() {
     let ep = Arc::new(DeferredValidationEp::new());
     ep.fail_next.store(false, Ordering::Relaxed);
     ep.reset_failure_at.store(2, Ordering::Relaxed);
-    let mut executor = Executor::build(
+    let mut executor = crate::session_build::build(
         graph,
         Arc::new(WeightStore::new()),
         Arc::clone(&ep) as Arc<dyn ExecutionProvider>,
@@ -1952,7 +1984,7 @@ fn zero_copy_output_move_reallocates_and_preserves_producer_less_output() {
     graph.add_output(sum);
     graph.add_output(k);
 
-    let mut executor = Executor::build(
+    let mut executor = crate::session_build::build(
         graph,
         Arc::new(WeightStore::new()),
         auto_detect_cpu_ep().unwrap(),
@@ -2026,7 +2058,7 @@ fn compute_in_place_chain_is_byte_identical_and_fires() {
     let values = Tensor::from_f32(&[4], &[-2.0, -0.5, 0.5, 2.0]).unwrap();
     let weights = Arc::new(WeightStore::new());
     let ep = auto_detect_cpu_ep().unwrap();
-    let mut enabled = Executor::build(
+    let mut enabled = crate::session_build::build(
         inplace_chain_graph(false, false),
         Arc::clone(&weights),
         Arc::clone(&ep),
@@ -2047,7 +2079,7 @@ fn compute_in_place_chain_is_byte_identical_and_fires() {
     // `prepare_run_buffers`.
     assert_eq!(enabled.compute_in_place_alias_count, 1);
 
-    let mut disabled = Executor::build(
+    let mut disabled = crate::session_build::build(
         inplace_chain_graph(false, false),
         weights,
         ep,
@@ -2068,7 +2100,7 @@ fn compute_in_place_chain_is_byte_identical_and_fires() {
 fn compute_in_place_refuses_live_and_graph_output_inputs() {
     let values = Tensor::from_f32(&[4], &[-2.0, -0.5, 0.5, 2.0]).unwrap();
     for (keep_input_output, keep_input_live) in [(true, false), (false, true)] {
-        let mut executor = Executor::build(
+        let mut executor = crate::session_build::build(
             inplace_chain_graph(keep_input_output, keep_input_live),
             Arc::new(WeightStore::new()),
             auto_detect_cpu_ep().unwrap(),
@@ -2116,7 +2148,7 @@ fn compute_in_place_preserves_owned_initializers_across_runs() {
         ));
         graph.add_output(out);
 
-        let mut executor = Executor::build(
+        let mut executor = crate::session_build::build(
             graph,
             Arc::new(WeightStore::new()),
             Arc::clone(&ep),
@@ -2167,7 +2199,7 @@ fn compute_in_place_preserves_owned_initializers_across_runs() {
         ));
         graph.add_output(out);
 
-        let mut executor = Executor::build(
+        let mut executor = crate::session_build::build(
             graph,
             Arc::new(WeightStore::new()),
             ep,
@@ -2216,7 +2248,7 @@ fn compute_in_place_validates_external_output_shape() {
     ));
     graph.add_output(out);
 
-    let mut exec = Executor::build(
+    let mut exec = crate::session_build::build(
         graph,
         Arc::new(WeightStore::new()),
         auto_detect_cpu_ep().unwrap(),
@@ -2303,6 +2335,32 @@ fn inplace_capture_if_graph() -> Graph {
     graph
 }
 
+#[test]
+fn session_child_hook_retains_capture_diagnostic_policy() {
+    let mut session = crate::SessionBuilder::new()
+        .model_graph(inplace_capture_if_graph(), Arc::new(WeightStore::new()))
+        .execution_provider(auto_detect_cpu_ep().unwrap())
+        .option("optimization", "none")
+        .runtime_policy(crate::SessionRuntimePolicy::default().with_log_growing_symbols(true))
+        .build()
+        .unwrap();
+    assert!(session.exec.core().log_growing_symbols);
+
+    let inputs = Tensor::from_f32(&[4], &[-2.0, -0.5, 0.5, 2.0]).unwrap();
+    for branch in [1, 0, 1] {
+        let cond = Tensor::from_raw(DataType::Bool, vec![1], &[branch]).unwrap();
+        let outputs = session.run(&[("x", &inputs), ("cond", &cond)]).unwrap();
+        assert_eq!(outputs[0].to_vec_f32(), vec![0.0, 0.0, 0.5, 2.0]);
+    }
+
+    let children = &session.exec.core().subgraph_execs;
+    assert_eq!(children.len(), 2);
+    for child in children.values() {
+        assert_eq!(child.stats().builds, 1);
+        assert!(child.compiled[0].exec.log_growing_symbols);
+    }
+}
+
 /// Regression (issue #85): a value captured by an `If`/`Loop`/`Scan` body must
 /// never be aliased away by an earlier in-place op, even though the capture is
 /// implicit (by name) and absent from every plan node's formal `inputs`. Asserts
@@ -2315,7 +2373,7 @@ fn compute_in_place_preserves_control_flow_captures() {
     let weights = Arc::new(WeightStore::new());
     let ep = auto_detect_cpu_ep().unwrap();
 
-    let mut enabled = Executor::build(
+    let mut enabled = crate::session_build::build(
         inplace_capture_if_graph(),
         Arc::clone(&weights),
         Arc::clone(&ep),
@@ -2328,7 +2386,7 @@ fn compute_in_place_preserves_control_flow_captures() {
         .as_bytes()
         .to_vec();
 
-    let mut disabled = Executor::build(
+    let mut disabled = crate::session_build::build(
         inplace_capture_if_graph(),
         weights,
         ep,
@@ -2494,7 +2552,7 @@ fn compute_in_place_multilayer_decode_residual_is_byte_identical_and_fires() {
     let weights = Arc::new(WeightStore::new());
     let ep = auto_detect_cpu_ep().unwrap();
 
-    let mut enabled = Executor::build(
+    let mut enabled = crate::session_build::build(
         decode_shaped_residual_graph(),
         Arc::clone(&weights),
         Arc::clone(&ep),
@@ -2513,7 +2571,7 @@ fn compute_in_place_multilayer_decode_residual_is_byte_identical_and_fires() {
         enabled.compute_in_place_alias_count,
     );
 
-    let mut disabled = Executor::build(
+    let mut disabled = crate::session_build::build(
         decode_shaped_residual_graph(),
         weights,
         ep,
@@ -2546,7 +2604,7 @@ fn activation_memory_planner_reports_static_decode_graph_savings() {
     let values = Tensor::from_f32(&[4], &[-2.0, -0.5, 0.5, 2.0]).unwrap();
     let weights = Arc::new(WeightStore::new());
     let ep = auto_detect_cpu_ep().unwrap();
-    let mut exec = Executor::build(
+    let mut exec = crate::session_build::build(
         decode_shaped_residual_graph(),
         weights,
         ep,
@@ -2583,7 +2641,7 @@ fn activation_memory_planner_uses_runtime_view_edges() {
     let values = Tensor::from_f32(&[4], &[-2.0, -0.5, 0.5, 2.0]).unwrap();
     let weights = Arc::new(WeightStore::new());
     let ep = auto_detect_cpu_ep().unwrap();
-    let mut exec = Executor::build(
+    let mut exec = crate::session_build::build(
         view_shaped_activation_graph(),
         weights,
         ep,
@@ -2678,7 +2736,7 @@ fn build_identity_capture_fixture() -> (Executor, Vec<KernelKey>, FastMap<ValueI
         ));
     }
 
-    let executor = Executor::build(
+    let executor = crate::session_build::build(
         graph,
         Arc::new(WeightStore::new()),
         auto_detect_cpu_ep().expect("CPU EP"),
@@ -3004,7 +3062,7 @@ fn ep_structural_plan_plus_executor_kernel_checks_matches_legacy_declines() {
         ));
     }
 
-    let mut executor = Executor::build(
+    let mut executor = crate::session_build::build(
         graph,
         Arc::new(WeightStore::new()),
         auto_detect_cpu_ep().expect("CPU EP"),
@@ -6890,7 +6948,7 @@ fn prepare_reserves_static_nested_qmoe_workspace_and_child_reuses_it() {
     let deliveries = Arc::new(std::sync::Mutex::new(Vec::new()));
     let mut ep = WeightDeliveryEp::new(false, deliveries);
     ep.workspace_bytes = 4096;
-    let mut executor = Executor::build(
+    let mut executor = crate::session_build::build(
         graph,
         Arc::new(WeightStore::new()),
         Arc::new(ep),
@@ -6949,7 +7007,7 @@ fn prepare_reserves_static_index_share_workspace() {
     let mut ep = WeightDeliveryEp::new(false, Arc::clone(&deliveries));
     ep.support_index_share_workspace = true;
     ep.workspace_bytes = 768;
-    let mut executor = Executor::build(
+    let mut executor = crate::session_build::build(
         graph,
         Arc::new(WeightStore::new()),
         Arc::new(ep),
@@ -7023,7 +7081,7 @@ fn inference_session_fallback_workspace_grows_retries_and_reuses() {
     let mut ep = WeightDeliveryEp::new(false, deliveries);
     ep.workspace_bytes_per_row = 1024;
     let fail_size = Arc::clone(&ep.fail_allocation_size);
-    let exec = Executor::build(
+    let exec = crate::session_build::build(
         graph,
         Arc::new(WeightStore::new()),
         Arc::new(ep),
@@ -7036,7 +7094,8 @@ fn inference_session_fallback_workspace_grows_retries_and_reuses() {
         inputs,
         outputs,
         model_metadata: crate::ModelMetadata::default(),
-        exec,
+        exec: crate::session_plan::SessionPlan::Selected(exec),
+        runtime_policy: Default::default(),
         decode_inline_exec: None,
         sibling_storage: None,
         verify_exec: None,
@@ -7157,7 +7216,7 @@ fn prepared_session_reprepares_workspace_when_execution_rebuckets() {
     let deliveries = Arc::new(std::sync::Mutex::new(Vec::new()));
     let mut ep = WeightDeliveryEp::new(false, deliveries);
     ep.workspace_bytes_per_row = 1024;
-    let exec = Executor::build(
+    let exec = crate::session_build::build(
         graph,
         Arc::new(WeightStore::new()),
         Arc::new(ep),
@@ -7170,7 +7229,8 @@ fn prepared_session_reprepares_workspace_when_execution_rebuckets() {
         inputs,
         outputs,
         model_metadata: crate::ModelMetadata::default(),
-        exec,
+        exec: crate::session_plan::SessionPlan::Selected(exec),
+        runtime_policy: Default::default(),
         decode_inline_exec: None,
         sibling_storage: None,
         verify_exec: None,

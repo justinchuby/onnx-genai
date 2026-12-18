@@ -459,11 +459,14 @@ impl Kernel for NativeGraphKernel {
             };
             inputs.push((
                 name,
-                crate::HostTensorRef::new(value.dtype, value.shape, bytes)
+                nxrt_ep_api::HostTensorRef::new(value.dtype, value.shape, bytes)
+                    .and_then(|input| match value.retained_backing() {
+                        Some(owner) => input.with_retained_backing(owner),
+                        None => Ok(input),
+                    })
                     .map_err(|error| {
                         EpError::KernelFailed(format!("native graph input '{name}': {error}"))
-                    })?
-                    .with_retained_backing(value.retained_backing()),
+                    })?,
             ));
         }
         let mut executor = self.executor.lock().map_err(|_| EpError::KernelFailed("native graph execution was poisoned by an earlier panic; rebuild the session before executing it again".into()))?;

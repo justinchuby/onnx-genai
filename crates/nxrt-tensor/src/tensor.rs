@@ -1,5 +1,5 @@
 //! The owned, device-aware [`Tensor`] handed to and returned from
-//! [`InferenceSession::run`](crate::InferenceSession::run), plus the isolated
+//! native inference, plus the isolated
 //! host-buffer accessors it and the executor share.
 //!
 //! ## Placement decision (design open question, §20 / plan §2.D)
@@ -33,13 +33,23 @@ use nxrt_ep_api::{
 use nxrt_ep_cpu::CpuExecutionProvider;
 use nxrt_ir::{DataType, DeviceId, TensorLayout, checked_expected_bytes, read_vec_le};
 
-use crate::error::{Result, SessionError};
 use crate::sequence::{SequenceError, SequenceResult, clone_shape};
+use crate::{Result, TensorError};
+
+/// Minimum alignment for native typed Host access to this element type.
+pub fn host_dtype_alignment(dtype: DataType) -> usize {
+    match dtype {
+        DataType::Float16 | DataType::BFloat16 | DataType::Int16 | DataType::Uint16 => 2,
+        DataType::Float32 | DataType::Int32 | DataType::Uint32 | DataType::Complex64 => 4,
+        DataType::Float64 | DataType::Int64 | DataType::Uint64 | DataType::Complex128 => 8,
+        _ => 1,
+    }
+}
 
 /// Copy a validated range of fixed-width elements between contiguous buffers.
 /// Packed elements are low-bit first, and bits outside the destination range
 /// (including its padding) are left intact.
-pub(crate) fn copy_storage_elements(
+pub fn copy_storage_elements(
     dtype: DataType,
     src: &[u8],
     src_start: usize,
@@ -88,7 +98,8 @@ pub(crate) fn copy_storage_elements(
 /// A process-wide, already-initialized CPU execution provider used to back
 /// user-constructed [`Tensor`]s (host `malloc`/`free` is global, so any
 /// `CpuExecutionProvider` can free any other's CPU allocation).
-pub(crate) fn shared_cpu_ep() -> Arc<CpuExecutionProvider> {
+#[doc(hidden)]
+pub fn shared_cpu_ep() -> Arc<CpuExecutionProvider> {
     static EP: OnceLock<Arc<CpuExecutionProvider>> = OnceLock::new();
     EP.get_or_init(|| {
         let mut ep = CpuExecutionProvider::with_resources_and_backend(
@@ -121,7 +132,8 @@ pub fn cpu_allocator() -> Arc<dyn ExecutionProvider> {
 ///
 /// Sequence values currently use read-only aliases. Their copy-on-write policy
 /// belongs to sequence restoration, independently of this backing lifetime.
-pub(crate) struct TensorBackingOwner {
+#[doc(hidden)]
+pub struct TensorBackingOwner {
     buffer: Option<DeviceBuffer>,
     allocator: Arc<dyn ExecutionProvider>,
     import_guard: Option<Box<dyn core::any::Any + Send + Sync>>,
@@ -198,6 +210,19 @@ impl PersistentInputBacking {
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
+
+    /// Count live handles to this owner without cloning it.
+    #[doc(hidden)]
+    pub fn owner_count(&self) -> usize {
+        Arc::strong_count(&self.0)
+    }
+
+    /// Observe the owner's liveness without gaining a handle that can be upgraded.
+    #[doc(hidden)]
+    pub fn owner_count_probe(&self) -> impl Fn() -> usize + use<> {
+        let owner = Arc::downgrade(&self.0);
+        move || owner.strong_count()
+    }
 }
 
 // SAFETY: only retain_input_backing constructs this private-field wrapper,
@@ -228,7 +253,12 @@ unsafe impl nxrt_ep_api::RetainedInputBacking for PersistentInputBacking {
 }
 
 impl TensorBackingOwner {
-    pub(crate) fn new(allocator: Arc<dyn ExecutionProvider>, buffer: DeviceBuffer) -> Arc<Self> {
+    /// Adopt an owned EP allocation.
+    ///
+    /// # Safety
+    /// `allocator` must be the exact owner that can deallocate `buffer`.
+    #[doc(hidden)]
+    pub unsafe fn new(allocator: Arc<dyn ExecutionProvider>, buffer: DeviceBuffer) -> Arc<Self> {
         Arc::new(Self {
             buffer: Some(buffer),
             allocator,
@@ -250,19 +280,25 @@ impl TensorBackingOwner {
         })
     }
 
-    pub(crate) fn buffer(&self) -> &DeviceBuffer {
+    #[doc(hidden)]
+    pub fn buffer(&self) -> &DeviceBuffer {
         self.buffer
             .as_ref()
             .expect("TensorBackingOwner buffer taken only during ownership transfer or final Drop")
     }
 
-    pub(crate) fn allocator(&self) -> &Arc<dyn ExecutionProvider> {
+    #[doc(hidden)]
+    pub fn allocator(&self) -> &Arc<dyn ExecutionProvider> {
         &self.allocator
     }
 
-    /// Create a non-owning alias suitable for the executor's existing
-    /// `DeviceBuffer` dispatch path. The returned handle must not outlive `self`.
-    pub(crate) fn read_only_alias(&self) -> DeviceBuffer {
+    /// Create a non-owning, read-only alias for executor dispatch.
+    ///
+    /// # Safety
+    /// Keep a strong reference to this owner alive until the returned alias and
+    /// all work using it retire. Never use the alias to write to the allocation.
+    #[doc(hidden)]
+    pub unsafe fn read_only_alias(&self) -> DeviceBuffer {
         let buffer = self.buffer();
         // SAFETY: `self` owns the allocation and the executor keeps an Arc<Self>
         // alive for at least as long as this alias. The alias is never freed by
@@ -279,7 +315,8 @@ impl TensorBackingOwner {
 
     /// Transfer an unguarded allocation back to executor ownership.
     /// A foreign import guard must travel with its backing for its whole lifetime.
-    pub(crate) fn try_into_buffer(mut self) -> std::result::Result<DeviceBuffer, Self> {
+    #[doc(hidden)]
+    pub fn try_into_buffer(mut self) -> std::result::Result<DeviceBuffer, Self> {
         if self.import_guard.is_some() || self.binding_retirement.is_some() {
             return Err(self);
         }
@@ -336,24 +373,44 @@ impl Drop for TensorBackingOwner {
 /// # Safety
 ///
 /// `buffer` must live on a host-accessible device (asserted) and own a valid
-/// allocation of `buffer.len()` bytes (the EP contract for
+/// allocation of `buffer.len()` initialized bytes (the EP contract for
 /// [`DeviceBuffer`]). The returned slice borrows `buffer`, so it cannot outlive
 /// it. No concurrent writer may exist for the borrow's duration — enforced by
 /// the `&DeviceBuffer` shared borrow in safe code.
-pub(crate) fn host_bytes(buffer: &DeviceBuffer) -> &[u8] {
+#[doc(hidden)]
+pub unsafe fn host_bytes(buffer: &DeviceBuffer) -> &[u8] {
+    // SAFETY: the caller guarantees the complete Host allocation is readable.
+    unsafe { host_prefix(buffer, buffer.len()) }
+}
+
+/// # Safety
+/// The first `len` bytes must be initialized and must not have a concurrent writer.
+unsafe fn host_prefix(buffer: &DeviceBuffer, len: usize) -> &[u8] {
+    // SAFETY: this is exactly the initialized prefix promised by the caller.
+    unsafe { host_range(buffer, 0..len) }
+}
+
+/// # Safety
+/// The byte range must be initialized and must not have a concurrent writer.
+pub(crate) unsafe fn host_range(buffer: &DeviceBuffer, range: std::ops::Range<usize>) -> &[u8] {
     assert!(
         buffer.device().is_host_accessible(),
         "host_bytes on non-host device {:?}",
         buffer.device()
     );
+    assert!(
+        range.start <= range.end && range.end <= buffer.len(),
+        "Host tensor exceeds its backing allocation"
+    );
     if buffer.is_empty() {
         return &[];
     }
     // SAFETY: host-accessible device (asserted) means `as_ptr` is a real,
-    // readable host address; the EP guarantees `len()` valid bytes behind it.
-    // The lifetime is tied to `&buffer`, so the slice cannot dangle, and the
-    // shared borrow forbids an aliasing writer while it is live.
-    unsafe { std::slice::from_raw_parts(buffer.as_ptr() as *const u8, buffer.len()) }
+    // non-null host address for this nonempty allocation. Range is within the
+    // allocation and the caller guarantees its initialization.
+    unsafe {
+        std::slice::from_raw_parts(buffer.as_ptr().cast::<u8>().add(range.start), range.len())
+    }
 }
 
 /// An owned, host-resident, device-aware tensor (§5, §20.2).
@@ -432,28 +489,29 @@ pub struct DeviceBindingTransferStats {
 
 /// The parameters for [`DeviceIoBinding::allocate`], grouped so the constructor
 /// takes a single spec rather than a long positional argument list.
-pub(crate) struct DeviceBindingSpec {
-    pub(crate) input_name: String,
-    pub(crate) bind_input: bool,
-    pub(crate) output_name: Option<String>,
-    pub(crate) dtype: DataType,
-    pub(crate) physical_shape: Vec<usize>,
-    pub(crate) logical_shape: Vec<usize>,
+#[doc(hidden)]
+pub struct DeviceBindingSpec {
+    pub input_name: String,
+    pub bind_input: bool,
+    pub output_name: Option<String>,
+    pub dtype: DataType,
+    pub physical_shape: Vec<usize>,
+    pub logical_shape: Vec<usize>,
     /// Whether graph inputs see the valid prefix rather than allocation capacity.
-    pub(crate) expose_logical_input_shape: bool,
+    pub expose_logical_input_shape: bool,
     /// Whether an attention-mask binding that exposes its logical length for
     /// multi-token prefill may nonetheless be **frozen to physical capacity for a
     /// single-token decode step** (its causal-window arithmetic saturates at
     /// `q_seq == 1`, so a frozen mask is byte-identical and stays CUDA-graph
     /// capture-eligible). Only meaningful together with a mask input binding.
-    pub(crate) decode_freeze_safe_mask: bool,
-    pub(crate) fixed_physical_strides: bool,
+    pub decode_freeze_safe_mask: bool,
+    pub fixed_physical_strides: bool,
     /// Bytes reserved in the allocation. Defaults to the physical shape's byte
     /// size; larger values let a binding grow its exposed shape without moving.
-    pub(crate) allocation_bytes: Option<usize>,
+    pub allocation_bytes: Option<usize>,
     /// Byte ranges to commit immediately. Eager providers ignore this because
     /// allocation already commits the whole buffer.
-    pub(crate) committed_ranges: Option<Vec<std::ops::Range<usize>>>,
+    pub committed_ranges: Option<Vec<std::ops::Range<usize>>>,
 }
 
 impl DeviceBindingSpec {
@@ -470,7 +528,8 @@ impl DeviceBindingSpec {
 }
 
 /// The graph port used in diagnostics for this binding.
-pub(crate) fn binding_name<'a>(
+#[doc(hidden)]
+pub fn binding_name<'a>(
     bind_input: bool,
     input: &'a str,
     output: Option<&'a str>,
@@ -478,7 +537,7 @@ pub(crate) fn binding_name<'a>(
     if bind_input {
         return Ok(input);
     }
-    output.ok_or_else(|| SessionError::ExternalBuffer {
+    output.ok_or_else(|| TensorError::ExternalBuffer {
         binding: input.to_string(),
         reason:
             "it binds neither an input nor an output; select a graph port for this device binding"
@@ -486,23 +545,25 @@ pub(crate) fn binding_name<'a>(
     })
 }
 
-pub(crate) fn required_binding_bytes(
+#[doc(hidden)]
+pub fn required_binding_bytes(
     dtype: DataType,
     physical_shape: &[usize],
     binding: &str,
 ) -> Result<usize> {
     if dtype == DataType::String {
-        return Err(SessionError::Internal(format!(
+        return Err(TensorError::Internal(format!(
             "device binding '{binding}' cannot represent tensor(string); pass a Tensor::from_strings host input or collect a host output"
         )));
     }
-    checked_expected_bytes(dtype, physical_shape).ok_or_else(|| SessionError::ShapeOverflow {
+    checked_expected_bytes(dtype, physical_shape).ok_or_else(|| TensorError::ShapeOverflow {
         value: format!("device binding '{binding}'"),
         dims: physical_shape.to_vec(),
     })
 }
 
-pub(crate) fn validate_binding_capacity(
+#[doc(hidden)]
+pub fn validate_binding_capacity(
     binding: &str,
     dtype: DataType,
     physical_shape: &[usize],
@@ -510,7 +571,7 @@ pub(crate) fn validate_binding_capacity(
     available: usize,
 ) -> Result<()> {
     if available < required {
-        return Err(SessionError::ExternalBuffer {
+        return Err(TensorError::ExternalBuffer {
             binding: binding.to_string(),
             reason: format!(
                 "{physical_shape:?} of {dtype:?} needs {required} bytes but the allocation has {available}; pass a larger buffer or reduce the physical shape"
@@ -628,6 +689,14 @@ impl ExternalMemorySpec {
     }
 }
 
+/// Persistent tensor storage with checked device I/O and completion.
+///
+/// ```compile_fail
+/// # use nxrt_tensor::DeviceIoBinding;
+/// fn bypass_completion(binding: &DeviceIoBinding) {
+///     let _ = binding.buffer();
+/// }
+/// ```
 pub struct DeviceIoBinding {
     input_name: String,
     bind_input: bool,
@@ -659,11 +728,29 @@ pub struct DeviceIoBinding {
 }
 
 impl DeviceIoBinding {
-    pub(crate) fn allocate(
+    #[doc(hidden)]
+    pub fn allocate(
         allocator: Arc<dyn ExecutionProvider>,
         spec: DeviceBindingSpec,
     ) -> Result<Self> {
+        Self::allocate_aligned(allocator, spec, TensorLayout::contiguous().alignment)
+    }
+
+    /// Allocate the binding directly with a stricter alignment requirement.
+    pub fn allocate_aligned(
+        allocator: Arc<dyn ExecutionProvider>,
+        spec: DeviceBindingSpec,
+        alignment: usize,
+    ) -> Result<Self> {
         let (binding, required) = spec.validate_geometry()?;
+        if !alignment.is_power_of_two() || alignment < TensorLayout::contiguous().alignment {
+            return Err(TensorError::ExternalBuffer {
+                binding: binding.into(),
+                reason: format!(
+                    "allocation alignment {alignment} is invalid; supply a power of two at least as large as the contiguous tensor alignment"
+                ),
+            });
+        }
         let allocation_bytes = spec.allocation_bytes.unwrap_or(required).max(1);
         validate_binding_capacity(
             binding,
@@ -694,18 +781,15 @@ impl DeviceIoBinding {
                 std::slice::from_ref(&default_range)
             }
         };
-        let buffer = allocator_for_buffer.allocate_committed(
-            allocation_bytes,
-            TensorLayout::contiguous().alignment,
-            ranges,
-        )?;
+        let buffer =
+            allocator_for_buffer.allocate_committed(allocation_bytes, alignment, ranges)?;
         let validation_registration = match allocator.register_device_validation_owner() {
             Ok(registration) => registration,
             Err(error) => {
                 let mut buffer = buffer;
                 buffer.require_backing_release();
                 if let Err(cleanup) = allocator.deallocate(buffer) {
-                    return Err(SessionError::DeviceBindingRollbackFailed {
+                    return Err(TensorError::DeviceBindingRollbackFailed {
                         binding: input_name,
                         initialization: Box::new(error),
                         cleanup: Box::new(cleanup),
@@ -758,7 +842,8 @@ impl DeviceIoBinding {
     ///
     /// The byte-length requirement is checked and reported; the lifetime and
     /// aliasing requirements cannot be, which is why this is `unsafe`.
-    pub(crate) unsafe fn from_external_memory(
+    #[doc(hidden)]
+    pub unsafe fn from_external_memory(
         allocator: Arc<dyn ExecutionProvider>,
         spec: DeviceBindingSpec,
         ptr: *mut core::ffi::c_void,
@@ -776,9 +861,9 @@ impl DeviceIoBinding {
         // 64-byte figure is an *allocation* requirement it imposes on memory it
         // hands out, not a precondition for reading memory someone else owns —
         // the same distinction the zero-copy initializer path already makes.
-        let alignment = crate::executor::host_dtype_alignment(spec.dtype);
+        let alignment = host_dtype_alignment(spec.dtype);
         if !ptr.is_null() && !ptr.addr().is_multiple_of(alignment) {
-            return Err(SessionError::ExternalBuffer {
+            return Err(TensorError::ExternalBuffer {
                 binding: binding.to_string(),
                 reason: format!(
                     "it is at address {:#x}, which is not a multiple of the {alignment}-byte \
@@ -793,7 +878,7 @@ impl DeviceIoBinding {
         let buffer = unsafe {
             DeviceBuffer::from_borrowed_mut_parts(ptr, allocator.device_id(), required, alignment)
         }
-        .ok_or_else(|| SessionError::ExternalBuffer {
+        .ok_or_else(|| TensorError::ExternalBuffer {
             binding: binding.to_string(),
             reason: "it is null; pass the address of a real allocation".to_string(),
         })?;
@@ -852,7 +937,7 @@ impl DeviceIoBinding {
             }
         };
         if let Some(reason) = reason {
-            return Err(SessionError::ExternalBuffer {
+            return Err(TensorError::ExternalBuffer {
                 binding: self.input_name.clone(),
                 reason: reason.into(),
             });
@@ -886,27 +971,38 @@ impl DeviceIoBinding {
     }
 
     /// Borrow the already-promoted owner; never promote or clone in dispatch.
-    pub(crate) fn borrowed_input_backing(&self) -> Option<&dyn nxrt_ep_api::RetainedInputBacking> {
+    #[doc(hidden)]
+    pub fn borrowed_input_backing(&self) -> Option<&dyn nxrt_ep_api::RetainedInputBacking> {
         self.retained_owner
             .as_ref()
             .map(|owner| owner as &dyn nxrt_ep_api::RetainedInputBacking)
     }
 
+    /// Inspect the retained input owner without extending its lifetime.
+    #[doc(hidden)]
+    pub fn retained_input_owner(&self) -> Option<&PersistentInputBacking> {
+        self.retained_owner.as_ref()
+    }
+
     /// Carry the original allocation and its retirement state into a scoped
     /// loan of this same buffer. The loan cannot promote its borrowed pointer.
-    pub(crate) fn retain_scoped_input_owner(&mut self, owner: &PersistentInputBacking) {
+    /// # Safety
+    /// This external binding must borrow the original allocation owned by `owner`.
+    #[doc(hidden)]
+    pub unsafe fn retain_scoped_input_owner(&mut self, owner: &PersistentInputBacking) {
         debug_assert_eq!(self.buffer().as_ptr(), owner.0.buffer().as_ptr());
         self.retained_owner = Some(owner.clone());
     }
 
     /// Reject access to an original owner whose last device completion failed.
-    pub(crate) fn require_usable(&self) -> Result<()> {
+    #[doc(hidden)]
+    pub fn require_usable(&self) -> Result<()> {
         if self
             .retained_owner
             .as_ref()
             .is_some_and(|owner| !owner.completion_is_valid())
         {
-            return Err(SessionError::ExternalBuffer {
+            return Err(TensorError::ExternalBuffer {
                 binding: self.input_name.clone(),
                 reason: "original backing is quarantined because device completion could not be proven; allocate a replacement binding and recreate the failed provider before reusing its storage".into(),
             });
@@ -917,7 +1013,7 @@ impl DeviceIoBinding {
     fn require_mutable_mapping(&self) -> Result<()> {
         self.require_usable()?;
         if self.retained_owner.is_some() {
-            return Err(SessionError::ExternalBuffer {
+            return Err(TensorError::ExternalBuffer {
                 binding: self.input_name.clone(),
                 reason: "persistent native backing has been exported; commit/decommit cannot change its mapping. Allocate a replacement binding before changing physical backing".into(),
             });
@@ -929,7 +1025,8 @@ impl DeviceIoBinding {
         &self.input_name
     }
 
-    pub(crate) fn binds_input(&self) -> bool {
+    #[doc(hidden)]
+    pub fn binds_input(&self) -> bool {
         self.bind_input
     }
 
@@ -945,7 +1042,8 @@ impl DeviceIoBinding {
         &self.logical_shape
     }
 
-    pub(crate) fn kernel_input_shape(&self) -> &[usize] {
+    #[doc(hidden)]
+    pub fn kernel_input_shape(&self) -> &[usize] {
         if self.expose_logical_input_shape {
             &self.logical_shape
         } else {
@@ -991,11 +1089,15 @@ impl DeviceIoBinding {
         self.fixed_physical_strides
     }
 
-    pub(crate) fn set_device_graph_token(&mut self, token: DeviceGraphToken) {
+    /// # Safety
+    /// The token must identify the graph that captured this binding's address.
+    #[doc(hidden)]
+    pub unsafe fn set_device_graph_token(&mut self, token: DeviceGraphToken) {
         self.device_graph_token = Some(token);
     }
 
-    pub(crate) fn validation_registration(&self) -> &DeviceValidationRegistration {
+    #[doc(hidden)]
+    pub fn validation_registration(&self) -> &DeviceValidationRegistration {
         self.validation_registration
             .as_ref()
             .or_else(|| {
@@ -1010,12 +1112,15 @@ impl DeviceIoBinding {
             .expect("device binding validation registration exists until final owner release")
     }
 
-    pub(crate) fn set_device_validation(&mut self, token: DeviceValidationToken) {
+    /// # Safety
+    /// This binding must be a registered output recipient of this exact submission.
+    #[doc(hidden)]
+    pub unsafe fn set_device_validation(&mut self, token: DeviceValidationToken) {
         self.device_validation = Some(token);
     }
 
-    #[cfg(test)]
-    pub(crate) fn device_validation_token_for_test(&self) -> Option<DeviceValidationToken> {
+    #[doc(hidden)]
+    pub fn device_validation_token(&self) -> Option<DeviceValidationToken> {
         self.device_validation
     }
 
@@ -1025,7 +1130,7 @@ impl DeviceIoBinding {
             || axis >= self.physical_shape.len()
             || len > self.physical_shape[axis]
         {
-            return Err(SessionError::ExternalBuffer {
+            return Err(TensorError::ExternalBuffer {
                 binding: self.input_name.clone(),
                 reason: format!(
                     "logical axis {axis} length {len} exceeds physical shape {:?}; grow the binding before advancing its logical length",
@@ -1163,6 +1268,28 @@ impl DeviceIoBinding {
         self.buffer().as_ptr()
     }
 
+    /// Byte capacity of the full allocation, independent of the logical shape.
+    pub fn allocation_bytes(&self) -> usize {
+        self.buffer().len()
+    }
+
+    /// Alignment of the original allocation.
+    pub fn allocation_alignment(&self) -> usize {
+        self.buffer().alignment()
+    }
+
+    pub fn device(&self) -> DeviceId {
+        self.buffer().device()
+    }
+
+    /// Observe release settlement without granting access to the backing bytes.
+    #[doc(hidden)]
+    pub fn managed_settlement_wait(
+        &self,
+    ) -> Option<nxrt_memory_governor::AllocationSettlementWait> {
+        self.buffer().managed_settlement_wait()
+    }
+
     /// The execution provider that owns this binding's device allocation.
     /// Callers use it to allocate device scratch compatible with
     /// [`Self::snapshot_device_into`] / [`Self::restore_device_from`].
@@ -1178,7 +1305,7 @@ impl DeviceIoBinding {
         self.require_usable()?;
         let buffer = self.buffer();
         if bytes > buffer.len() {
-            return Err(SessionError::ExternalBuffer {
+            return Err(TensorError::ExternalBuffer {
                 binding: self.input_name.clone(),
                 reason: format!(
                     "device snapshot of {bytes} bytes exceeds allocation of {}",
@@ -1202,7 +1329,7 @@ impl DeviceIoBinding {
             .as_mut()
             .expect("DeviceIoBinding buffer taken only in Drop");
         if bytes > buffer.len() {
-            return Err(SessionError::ExternalBuffer {
+            return Err(TensorError::ExternalBuffer {
                 binding: self.input_name.clone(),
                 reason: format!(
                     "device restore of {bytes} bytes exceeds allocation of {}",
@@ -1264,7 +1391,7 @@ impl DeviceIoBinding {
         self.require_usable()?;
         derived.require_usable()?;
         if !Arc::ptr_eq(&self.allocator, &derived.allocator) {
-            return Err(SessionError::Internal(
+            return Err(TensorError::Internal(
                 "derived device binding read must belong to the same execution provider".into(),
             ));
         }
@@ -1296,18 +1423,15 @@ impl DeviceIoBinding {
 
     fn validate_read_range(&self, byte_offset: usize, byte_len: usize) -> Result<()> {
         self.require_usable()?;
-        let end =
-            byte_offset
-                .checked_add(byte_len)
-                .ok_or_else(|| SessionError::ExternalBuffer {
-                    binding: self.input_name.clone(),
-                    reason: format!(
-                        "read range offset {byte_offset} plus {byte_len} bytes overflows"
-                    ),
-                })?;
+        let end = byte_offset
+            .checked_add(byte_len)
+            .ok_or_else(|| TensorError::ExternalBuffer {
+                binding: self.input_name.clone(),
+                reason: format!("read range offset {byte_offset} plus {byte_len} bytes overflows"),
+            })?;
         let buffer = self.buffer();
         if end > buffer.len() {
-            return Err(SessionError::ExternalBuffer {
+            return Err(TensorError::ExternalBuffer {
                 binding: self.input_name.clone(),
                 reason: format!(
                     "read range {byte_offset}..{end} exceeds allocation of {} bytes",
@@ -1393,13 +1517,13 @@ impl DeviceIoBinding {
             DataType::Float32 | DataType::Float16 | DataType::BFloat16
         ) || result.dtype != DataType::Uint32
         {
-            return Err(SessionError::Internal(format!(
+            return Err(TensorError::Internal(format!(
                 "device argmax requires f32/f16/bf16 logits and u32 result, got {:?} and {:?}",
                 self.dtype, result.dtype
             )));
         }
         if !Arc::ptr_eq(&self.allocator, &result.allocator) {
-            return Err(SessionError::Internal(
+            return Err(TensorError::Internal(
                 "device argmax bindings must belong to the same execution provider".into(),
             ));
         }
@@ -1443,14 +1567,14 @@ impl DeviceIoBinding {
         for binding in [input_ids, position_binding, attention_mask, scratch] {
             binding.require_usable()?;
             if !Arc::ptr_eq(&self.allocator, &binding.allocator) {
-                return Err(SessionError::Internal(
+                return Err(TensorError::Internal(
                     "device token writer bindings must belong to the same execution provider"
                         .into(),
                 ));
             }
         }
         if self.dtype != DataType::Uint32 || scratch.dtype != DataType::Uint32 {
-            return Err(SessionError::Internal(format!(
+            return Err(TensorError::Internal(format!(
                 "device token writer requires u32 result/scratch, got {:?} and {:?}",
                 self.dtype, scratch.dtype
             )));
@@ -1469,7 +1593,7 @@ impl DeviceIoBinding {
         )?)
     }
 
-    pub(crate) fn buffer(&self) -> &DeviceBuffer {
+    fn buffer(&self) -> &DeviceBuffer {
         if let Some(owner) = &self.retained_owner {
             owner.0.buffer()
         } else {
@@ -1479,7 +1603,14 @@ impl DeviceIoBinding {
         }
     }
 
-    pub(crate) fn buffer_mut(&mut self) -> &mut DeviceBuffer {
+    /// The caller must not dereference this pointer without the binding's
+    /// device, geometry, access and completion guarantees.
+    #[doc(hidden)]
+    pub fn device_ptr_mut(&mut self) -> *mut std::ffi::c_void {
+        self.buffer_mut().as_mut_ptr()
+    }
+
+    fn buffer_mut(&mut self) -> &mut DeviceBuffer {
         self.buffer
             .as_mut()
             .expect("DeviceIoBinding buffer taken only in Drop")
@@ -1493,7 +1624,7 @@ fn validate_logical_shape(binding: &str, physical: &[usize], logical: &[usize]) 
             .zip(logical)
             .any(|(&capacity, &valid)| valid > capacity)
     {
-        return Err(SessionError::Internal(format!(
+        return Err(TensorError::Internal(format!(
             "device binding '{binding}' logical shape {logical:?} exceeds physical capacity {physical:?}; supply a logical shape within capacity"
         )));
     }
@@ -1514,7 +1645,7 @@ impl std::fmt::Debug for DeviceIoBinding {
                 &self.expose_logical_input_shape,
             )
             .field("decode_freeze_safe_mask", &self.decode_freeze_safe_mask)
-            .field("device", &self.buffer().device())
+            .field("device", &self.device())
             .field("device_ptr", &self.device_ptr())
             .field("transfer_stats", &self.transfer_stats)
             .finish()
@@ -1636,6 +1767,7 @@ impl PendingHostTensor {
             strides.shrink_to_fit();
         }
     }
+    #[doc(hidden)]
     pub(crate) fn tensor_mut(&mut self) -> &mut Tensor {
         self.0
             .as_mut()
@@ -1669,7 +1801,8 @@ impl Tensor {
 
     // A monotonic retirement request, not completion or ownership of borrowed
     // bytes. The original provider still performs fences/quarantine/release.
-    pub(crate) fn require_backing_release(&mut self) {
+    #[doc(hidden)]
+    pub fn require_backing_release(&mut self) {
         if let Some(buffer) = self.storage.raw_mut() {
             buffer.require_backing_release();
         }
@@ -1692,7 +1825,7 @@ impl HostTensorAllocator {
     /// input owner without pretending that all of its nodes share one EP.
     pub fn new(allocator: Arc<dyn ExecutionProvider>) -> Result<Self> {
         if !allocator.device_id().is_host_accessible() {
-            return Err(SessionError::Internal(format!(
+            return Err(TensorError::Internal(format!(
                 "host tensor construction requires a host-accessible provider, got {:?}; use a CPU session or explicit device transfer",
                 allocator.device_id()
             )));
@@ -1717,7 +1850,7 @@ impl HostTensorAllocator {
         if nxrt_ir::checked_expected_bytes(dtype, &shape) != Some(size)
             || !(address.as_ptr() as usize).is_multiple_of(layout.alignment)
         {
-            return Err(SessionError::Internal(
+            return Err(TensorError::Internal(
                 "invalid shared output geometry or alignment".into(),
             ));
         }
@@ -1763,7 +1896,7 @@ impl HostTensorAllocator {
         }
         let bytes = source.try_as_host_bytes()?;
         if !alignment.is_power_of_two() {
-            return Err(SessionError::Internal(
+            return Err(TensorError::Internal(
                 "retained Host cache requires a power-of-two alignment".into(),
             ));
         }
@@ -1771,7 +1904,7 @@ impl HostTensorAllocator {
             .len()
             .checked_next_multiple_of(alignment)
             .ok_or_else(|| {
-                SessionError::Internal("retained Host cache allocation extent overflows".into())
+                TensorError::Internal("retained Host cache allocation extent overflows".into())
             })?;
         if capacity == 0 {
             return Ok(None);
@@ -1791,7 +1924,7 @@ impl HostTensorAllocator {
             || !(buffer.as_ptr() as usize).is_multiple_of(alignment)
         {
             self.allocator.deallocate(buffer)?;
-            return Err(SessionError::Internal(
+            return Err(TensorError::Internal(
                 "retained Host cache allocator returned the wrong device, capacity or alignment"
                     .into(),
             ));
@@ -1844,13 +1977,13 @@ impl HostTensorAllocator {
         source.require_host_cache_completion()?;
         Tensor::require_raw_dtype(source.dtype)?;
         if !source.device.is_host_accessible() {
-            return Err(SessionError::Internal(format!(
+            return Err(TensorError::Internal(format!(
                 "host tensor copy requires explicit Host transfer from {:?}",
                 source.device
             )));
         }
         let expected = checked_expected_bytes(source.dtype, &source.shape).ok_or_else(|| {
-            SessionError::ShapeOverflow {
+            TensorError::ShapeOverflow {
                 value: "HostTensorAllocator::copy_tensor".into(),
                 dims: source.shape.clone(),
             }
@@ -1859,13 +1992,13 @@ impl HostTensorAllocator {
         let element_bytes = source.dtype.byte_size();
         if element_bytes == 0 {
             if !source.layout.is_contiguous(&source.shape) {
-                return Err(SessionError::Internal(format!(
+                return Err(TensorError::Internal(format!(
                     "packed {:?} tensor copy requires contiguous storage; materialize its declared packed layout explicitly",
                     source.dtype
                 )));
             }
             if expected > backing.len() {
-                return Err(SessionError::Internal(format!(
+                return Err(TensorError::Internal(format!(
                     "packed host tensor needs {expected} bytes but source backing has {}; correct the shape or storage span",
                     backing.len()
                 )));
@@ -1936,12 +2069,12 @@ impl HostTensorAllocator {
         fill: impl FnOnce(&mut [u8]),
     ) -> Result<Tensor> {
         let expected =
-            checked_expected_bytes(dtype, shape).ok_or_else(|| SessionError::ShapeOverflow {
+            checked_expected_bytes(dtype, shape).ok_or_else(|| TensorError::ShapeOverflow {
                 value: "HostTensorAllocator::allocate_values".into(),
                 dims: shape.to_vec(),
             })?;
         if count.checked_mul(dtype.byte_size()) != Some(expected) {
-            return Err(SessionError::Internal(format!(
+            return Err(TensorError::Internal(format!(
                 "host tensor {dtype:?} {shape:?} requires {expected} bytes but got {count} values; match the declared element count"
             )));
         }
@@ -1954,23 +2087,21 @@ impl HostTensorAllocator {
     pub fn zeros(&self, dtype: DataType, shape: Vec<usize>) -> Result<Tensor> {
         Tensor::require_raw_dtype(dtype)?;
         let expected =
-            checked_expected_bytes(dtype, &shape).ok_or_else(|| SessionError::ShapeOverflow {
+            checked_expected_bytes(dtype, &shape).ok_or_else(|| TensorError::ShapeOverflow {
                 value: "HostTensorAllocator::zeros".into(),
                 dims: shape.clone(),
             })?;
         let buffer = self
             .allocator
             .allocate(expected.max(1), TensorLayout::contiguous().alignment)?;
-        // Install RAII ownership before host validation or any user fill/copy.
-        let mut pending = PendingHostTensor::new(Tensor::from_owned_buffer(
-            Arc::clone(&self.allocator),
-            dtype,
-            shape,
-            buffer,
-        ));
+        // SAFETY: this allocator produced the owned allocation for this shape.
+        // The pending tensor is not readable before its bytes are initialized.
+        let mut pending = PendingHostTensor::new(unsafe {
+            Tensor::from_owned_buffer(Arc::clone(&self.allocator), dtype, shape, buffer)
+        });
         let tensor = pending.tensor_mut();
         if !tensor.device.is_host_accessible() {
-            return Err(SessionError::Internal("host tensor allocator returned non-host backing; fix the provider's device/allocation contract".into()));
+            return Err(TensorError::Internal("host tensor allocator returned non-host backing; fix the provider's device/allocation contract".into()));
         }
         let buffer = tensor
             .storage
@@ -2003,7 +2134,7 @@ impl HostTensorAllocator {
         // SAFETY: zeros initialized the whole uniquely borrowed logical range.
         let bytes =
             unsafe { std::slice::from_raw_parts_mut(buffer.as_mut_ptr().cast::<u8>(), expected) };
-        fill(bytes).map_err(|source| SessionError::HostTensorInitialization {
+        fill(bytes).map_err(|source| TensorError::HostTensorInitialization {
             dtype,
             shape: tensor.shape.clone(),
             source,
@@ -2013,7 +2144,13 @@ impl HostTensorAllocator {
 }
 
 impl Tensor {
-    pub(crate) fn copy_from_device_buffer(
+    /// Copy an initialized device result to a new Host tensor.
+    ///
+    /// # Safety
+    /// `source_allocator` must own the live source allocation, with its device
+    /// writes ordered before readback.
+    #[doc(hidden)]
+    pub unsafe fn copy_from_device_buffer(
         source_allocator: &Arc<dyn ExecutionProvider>,
         source: &DeviceBuffer,
         dtype: DataType,
@@ -2022,10 +2159,10 @@ impl Tensor {
         let mut pending = PendingHostTensor::new(Self::allocate_cpu(dtype, shape)?);
         let tensor = pending.tensor_mut();
         let destination = tensor.storage.raw_mut().ok_or_else(|| {
-            SessionError::Internal("new host output tensor has no backing buffer".into())
+            TensorError::Internal("new host output tensor has no backing buffer".into())
         })?;
         if source.len() != destination.len() {
-            return Err(SessionError::Internal(format!(
+            return Err(TensorError::Internal(format!(
                 "device output has {} bytes but its host tensor allocation has {}",
                 source.len(),
                 destination.len()
@@ -2057,7 +2194,7 @@ impl Tensor {
         self.require_host_cache_completion()?;
         Self::require_raw_dtype(self.dtype)?;
         if !self.device.is_host_accessible() {
-            return Err(SessionError::Internal(format!(
+            return Err(TensorError::Internal(format!(
                 "owned Host tensor materialization requires explicit Host transfer from {:?}",
                 self.device
             )));
@@ -2078,41 +2215,50 @@ impl Tensor {
             .as_ref()
             .is_some_and(|owner| !owner.completion_is_valid())
         {
-            return Err(SessionError::Internal(
+            return Err(TensorError::Internal(
                 "Host KV cache original allocation is quarantined after unproven device completion; restart the request with a fresh provider and cache".into(),
             ));
         }
         Ok(())
     }
 
-    pub(crate) fn retained_host_owner(&self) -> Option<&PersistentInputBacking> {
+    #[doc(hidden)]
+    pub fn retained_host_owner(&self) -> Option<&PersistentInputBacking> {
         self.retained_host_owner.as_ref()
+    }
+
+    fn require_writable_storage(&self) -> Result<()> {
+        self.require_host_cache_completion()?;
+        if (self.import_guard.is_some() && !self.writable_guard)
+            || (self.storage.raw().is_some_and(DeviceBuffer::is_borrowed)
+                && self.retained_host_owner.is_none()
+                && !self.writable_guard)
+        {
+            return Err(TensorError::Internal(
+                "cannot write to read-only borrowed tensor backing; copy it to owned writable storage first".into(),
+            ));
+        }
+        Ok(())
     }
 
     /// Borrow the bytes of an exclusively owned numeric Host allocation.
     pub fn unique_host_bytes_mut(&mut self) -> Result<&mut [u8]> {
-        self.require_host_cache_completion()?;
-        if !self.device.is_host_accessible()
-            || (self.import_guard.is_some() && !self.writable_guard)
-        {
-            return Err(SessionError::Internal("mutable host backing requires a uniquely owned host allocation without foreign import guards".into()));
+        self.require_writable_storage()?;
+        if !self.device.is_host_accessible() {
+            return Err(TensorError::Internal("mutable host backing requires a host-accessible allocation; transfer the tensor to Host first".into()));
         }
         let expected = checked_expected_bytes(self.dtype, &self.shape).ok_or_else(|| {
-            SessionError::ShapeOverflow {
+            TensorError::ShapeOverflow {
                 value: "unique host backing".into(),
                 dims: self.shape.clone(),
             }
         })?;
         let buffer = self.storage.raw_mut().ok_or_else(|| {
-            SessionError::Internal(
-                "mutable numeric host backing requires raw tensor storage".into(),
-            )
+            TensorError::Internal("mutable numeric host backing requires raw tensor storage".into())
         })?;
-        if (buffer.is_borrowed() && self.retained_host_owner.is_none() && !self.writable_guard)
-            || buffer.len() < expected
-        {
-            return Err(SessionError::Internal(
-                "mutable host backing cannot borrow foreign memory or exceed owned capacity".into(),
+        if buffer.len() < expected {
+            return Err(TensorError::Internal(
+                "mutable host backing cannot exceed owned capacity".into(),
             ));
         }
         // SAFETY: exclusive owned host allocation, previously initialized by
@@ -2120,10 +2266,11 @@ impl Tensor {
         Ok(unsafe { std::slice::from_raw_parts_mut(buffer.as_mut_ptr().cast::<u8>(), expected) })
     }
 
-    pub(crate) fn copy_from_host_at(&mut self, offset: usize, bytes: &[u8]) -> Result<()> {
-        self.require_host_cache_completion()?;
+    #[doc(hidden)]
+    pub fn copy_from_host_at(&mut self, offset: usize, bytes: &[u8]) -> Result<()> {
+        self.require_writable_storage()?;
         let buffer = self.storage.raw_mut().ok_or_else(|| {
-            SessionError::Internal("Tensor buffer is unavailable for writing".to_string())
+            TensorError::Internal("Tensor buffer is unavailable for writing".to_string())
         })?;
         self.allocator.copy_from_host_at(bytes, buffer, offset)?;
         Ok(())
@@ -2133,7 +2280,7 @@ impl Tensor {
     ///
     /// `bytes` must hold exactly `storage_bytes(numel)` bytes for `dtype` and
     /// `shape`.
-    pub(crate) fn from_raw_in(
+    pub fn from_raw_in(
         allocator: Arc<dyn ExecutionProvider>,
         dtype: DataType,
         shape: Vec<usize>,
@@ -2141,23 +2288,22 @@ impl Tensor {
     ) -> Result<Self> {
         Self::require_raw_dtype(dtype)?;
         let expected =
-            checked_expected_bytes(dtype, &shape).ok_or_else(|| SessionError::ShapeOverflow {
+            checked_expected_bytes(dtype, &shape).ok_or_else(|| TensorError::ShapeOverflow {
                 value: "Tensor::from_raw_in".to_string(),
                 dims: shape.clone(),
             })?;
         if bytes.len() != expected {
-            return Err(SessionError::Internal(format!(
+            return Err(TensorError::Internal(format!(
                 "Tensor::from_raw_in: {} bytes for shape {shape:?} dtype {dtype:?}, expected {expected}",
                 bytes.len()
             )));
         }
         let buffer = allocator.allocate(expected.max(1), TensorLayout::contiguous().alignment)?;
-        let mut pending = PendingHostTensor::new(Self::from_owned_buffer(
-            Arc::clone(&allocator),
-            dtype,
-            shape,
-            buffer,
-        ));
+        // SAFETY: allocator produced this owned allocation and it is not read
+        // before copy_from_host initializes the logical bytes.
+        let mut pending = PendingHostTensor::new(unsafe {
+            Self::from_owned_buffer(Arc::clone(&allocator), dtype, shape, buffer)
+        });
         let tensor = pending.tensor_mut();
         allocator.copy_from_host(
             bytes,
@@ -2191,10 +2337,13 @@ impl Tensor {
     /// allocate+copy in [`from_raw`]. The bytes are the exact same memory the
     /// kernel wrote, so this is numerically identical to the copy path.
     ///
+    /// # Safety
     /// `buffer` must hold exactly `storage_bytes(numel)` bytes for `dtype` and
     /// `shape`, must be host-resident, and must be owned (not borrowed) so the
-    /// tensor can free it exactly once on drop.
-    pub(crate) fn from_owned_buffer(
+    /// tensor can free it exactly once on drop. Do not read or publish an
+    /// uninitialized allocation before initializing its logical bytes.
+    #[doc(hidden)]
+    pub unsafe fn from_owned_buffer(
         allocator: Arc<dyn ExecutionProvider>,
         dtype: DataType,
         shape: Vec<usize>,
@@ -2243,7 +2392,7 @@ impl Tensor {
 
     fn require_raw_dtype(dtype: DataType) -> Result<()> {
         if dtype == DataType::String {
-            return Err(SessionError::Internal(
+            return Err(TensorError::Internal(
                 "tensor(string) has no raw layout; use Tensor::from_strings and Tensor::as_strings"
                     .into(),
             ));
@@ -2253,12 +2402,12 @@ impl Tensor {
 
     /// Build a host string tensor, taking ownership of its UTF-8 elements.
     pub fn from_strings(shape: Vec<usize>, values: Vec<String>) -> Result<Self> {
-        let count = nxrt_ir::checked_numel(&shape).ok_or_else(|| SessionError::ShapeOverflow {
+        let count = nxrt_ir::checked_numel(&shape).ok_or_else(|| TensorError::ShapeOverflow {
             value: "Tensor::from_strings".into(),
             dims: shape.clone(),
         })?;
         if count != values.len() {
-            return Err(SessionError::Internal(format!(
+            return Err(TensorError::Internal(format!(
                 "Tensor::from_strings: shape {shape:?} requires {count} elements, got {}",
                 values.len()
             )));
@@ -2290,14 +2439,16 @@ impl Tensor {
     ) -> Result<(Arc<TensorBackingOwner>, DataType, Vec<usize>, TensorLayout)> {
         self.require_host_cache_completion()?;
         if self.retained_host_owner.is_some() {
-            return Err(SessionError::Internal(
+            return Err(TensorError::Internal(
                 "cannot transfer a retained Host KV cache as shared tensor storage: its raw buffer is only a view of the original allocation; copy it first with HostTensorAllocator::copy_tensor".into(),
             ));
         }
         let buffer = self
             .storage
             .take_raw()
-            .expect("Tensor buffer taken only by into_shared_parts or Drop");
+            .ok_or_else(|| TensorError::Internal(
+                "cannot transfer a tensor without raw allocation as shared storage; keep string tensors in their managed representation".into(),
+            ))?;
         let storage = TensorBackingOwner::with_guard(
             Arc::clone(&self.allocator),
             buffer,
@@ -2372,19 +2523,19 @@ impl Tensor {
         let bytes = source.try_as_host_bytes()?;
         let src_buf = source.buffer();
         if src_buf.is_borrowed() || source.retained_host_owner.is_some() {
-            return Err(SessionError::Internal(
+            return Err(TensorError::Internal(
                 "Tensor::borrowed_prefix_view requires an owned, non-retained Host tensor; materialize an owned copy before borrowing a prefix view"
                     .into(),
             ));
         }
         let expected = checked_expected_bytes(source.dtype, &shape).ok_or_else(|| {
-            SessionError::ShapeOverflow {
+            TensorError::ShapeOverflow {
                 value: "borrowed prefix view".into(),
                 dims: shape.clone(),
             }
         })?;
         if expected > bytes.len() {
-            return Err(SessionError::Internal(format!(
+            return Err(TensorError::Internal(format!(
                 "Tensor::borrowed_prefix_view: requested shape {shape:?} ({expected} bytes) exceeds source backing ({} bytes); supply a larger backing tensor",
                 bytes.len()
             )));
@@ -2501,7 +2652,10 @@ impl Tensor {
     /// For `tensor(string)`, use [`Self::as_strings`] instead.
     pub fn as_bytes(&self) -> &[u8] {
         let n = self.dtype.storage_bytes(self.numel());
-        &host_bytes(self.buffer())[..n]
+        let buffer = self.buffer();
+        // SAFETY: the live Host tensor has initialized logical bytes, not necessarily
+        // initialized allocation padding.
+        unsafe { host_prefix(buffer, n) }
     }
 
     /// Borrow checked logical bytes from fixed-width Host tensor backing.
@@ -2509,45 +2663,52 @@ impl Tensor {
     /// out-of-bounds slice. Spare allocation capacity is not logical payload.
     pub fn try_as_host_bytes(&self) -> Result<&[u8]> {
         self.require_host_cache_completion()?;
-        let buffer = self.storage.raw().ok_or_else(|| SessionError::Internal(format!(
+        let buffer = self.storage.raw().ok_or_else(|| TensorError::Internal(format!(
             "Tensor::try_as_host_bytes: dtype {:?}, shape {:?} has string storage; use as_strings instead of raw bytes", self.dtype, self.shape)))?;
         if self.dtype == DataType::String
             || !self.device.is_host_accessible()
             || !buffer.device().is_host_accessible()
         {
-            return Err(SessionError::Internal(format!(
+            return Err(TensorError::Internal(format!(
                 "Tensor::try_as_host_bytes: dtype {:?}, shape {:?}, device {:?} cannot expose fixed-width Host bytes; use string access or explicitly transfer to Host",
                 self.dtype, self.shape, self.device
             )));
         }
         if !self.layout.is_contiguous(&self.shape) {
-            return Err(SessionError::Internal(format!(
+            return Err(TensorError::Internal(format!(
                 "Tensor::try_as_host_bytes: dtype {:?}, shape {:?}, layout {:?} is not contiguous; gather into a contiguous Host tensor before borrowing logical bytes",
                 self.dtype, self.shape, self.layout
             )));
         }
-        let expected = checked_expected_bytes(self.dtype, &self.shape).ok_or_else(|| SessionError::Internal(format!(
+        let expected = checked_expected_bytes(self.dtype, &self.shape).ok_or_else(|| TensorError::Internal(format!(
             "Tensor::try_as_host_bytes: dtype {:?}, shape {:?} logical byte extent overflows; reduce the tensor geometry", self.dtype, self.shape)))?;
         if expected > buffer.len() {
-            return Err(SessionError::Internal(format!(
+            return Err(TensorError::Internal(format!(
                 "Tensor::try_as_host_bytes: dtype {:?}, shape {:?} requires {expected} logical bytes, but backing contains {}; supply complete backing or correct the tensor metadata",
                 self.dtype,
                 self.shape,
                 buffer.len()
             )));
         }
-        Ok(&host_bytes(buffer)[..expected])
+        // SAFETY: the tensor retains its Host allocation and geometry was checked.
+        Ok(unsafe { host_prefix(buffer, expected) })
     }
 
     /// Replace this tensor's logical bytes without reallocating its backing
     /// buffer. Used by control-flow iteration inputs whose dtype/shape stay
     /// constant while their values change.
-    pub(crate) fn overwrite_bytes(&mut self, bytes: &[u8]) -> Result<()> {
-        self.require_host_cache_completion()?;
+    #[doc(hidden)]
+    pub fn overwrite_bytes(&mut self, bytes: &[u8]) -> Result<()> {
+        self.require_writable_storage()?;
         Self::require_raw_dtype(self.dtype)?;
-        let expected = self.dtype.storage_bytes(self.numel());
+        let expected = checked_expected_bytes(self.dtype, &self.shape).ok_or_else(|| {
+            TensorError::ShapeOverflow {
+                value: "Tensor::overwrite_bytes".into(),
+                dims: self.shape.clone(),
+            }
+        })?;
         if bytes.len() != expected {
-            return Err(SessionError::Internal(format!(
+            return Err(TensorError::Internal(format!(
                 "Tensor::overwrite_bytes: got {} bytes for shape {:?} dtype {:?}, expected {expected}",
                 bytes.len(),
                 self.shape,
@@ -2671,6 +2832,26 @@ impl Drop for Tensor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tensor_writes_reject_borrowed_aliases_without_touching_the_owner() {
+        let owner = Arc::new(Tensor::from_raw(DataType::Uint8, vec![2], &[3, 5]).unwrap());
+        let mut alias = Tensor::borrowed_prefix_view(&owner, vec![2]).unwrap();
+        let overwrite = alias.overwrite_bytes(&[7, 7]).unwrap_err();
+        let copy = alias.copy_from_host_at(1, &[7]).unwrap_err();
+        for error in [overwrite, copy] {
+            assert!(
+                error.to_string().contains("read-only borrowed tensor"),
+                "{error}"
+            );
+        }
+        assert_eq!(owner.as_bytes(), &[3, 5]);
+
+        let mut owned = Tensor::from_raw(DataType::Uint8, vec![2], &[3, 5]).unwrap();
+        owned.overwrite_bytes(&[7, 7]).unwrap();
+        owned.copy_from_host_at(1, &[9]).unwrap();
+        assert_eq!(owned.as_bytes(), &[7, 9]);
+    }
     use std::os::raw::c_void;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -2706,7 +2887,8 @@ mod tests {
             .expect_err("foreign guard must not be detached");
         assert_eq!(drops.load(Ordering::SeqCst), 0);
         assert_eq!(owner.buffer().as_ptr() as usize, pointer as usize);
-        assert_eq!(host_bytes(owner.buffer()), &[7; 16]);
+        // SAFETY: the fixture initialized all bytes of this Host owner.
+        assert_eq!(unsafe { host_bytes(owner.buffer()) }, &[7; 16]);
         drop(owner);
         assert_eq!(drops.load(Ordering::SeqCst), 1);
     }
@@ -2716,7 +2898,8 @@ mod tests {
         let allocator = cpu_allocator();
         let buffer = allocator.allocate(16, 16).unwrap();
         let pointer = buffer.as_ptr();
-        let shared = TensorBackingOwner::new(allocator.clone(), buffer);
+        // SAFETY: allocator produced this buffer.
+        let shared = unsafe { TensorBackingOwner::new(allocator.clone(), buffer) };
         let owner = Arc::try_unwrap(shared).unwrap();
         let buffer = owner
             .try_into_buffer()
@@ -2738,7 +2921,7 @@ mod tests {
     fn from_raw_rejects_geometry_overflow() {
         let error = Tensor::from_raw(DataType::Float32, vec![usize::MAX, 2], &[])
             .expect_err("overflowing tensor geometry must be rejected");
-        assert!(matches!(error, SessionError::ShapeOverflow { .. }));
+        assert!(matches!(error, TensorError::ShapeOverflow { .. }));
     }
 
     #[test]
@@ -2773,7 +2956,7 @@ mod tests {
             },
         )
         .expect_err("overflowing device binding byte count must be rejected");
-        assert!(matches!(error, SessionError::ShapeOverflow { .. }));
+        assert!(matches!(error, TensorError::ShapeOverflow { .. }));
     }
 
     #[test]
@@ -2981,10 +3164,6 @@ mod tests {
 #[cfg(test)]
 #[path = "tensor/persistent_backing_tests.rs"]
 mod persistent_backing_tests;
-
-#[cfg(all(test, target_os = "macos"))]
-#[path = "tensor/mlx_input_backing_tests.rs"]
-mod mlx_input_backing_tests;
 
 #[cfg(test)]
 mod checked_host_byte_tests {

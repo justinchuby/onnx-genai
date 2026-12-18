@@ -912,7 +912,7 @@ struct GraphRebindContext {
     resolver_present: bool,
     scope: nxrt_ep_api::GraphKernelScope,
     resources: Option<Arc<nxrt_ep_api::resources::ExecutionResources>>,
-    artifacts: ExecutorArtifactConfig,
+    artifacts: ArtifactScope,
     provider: usize,
     opset: u64,
     constant_inputs: Vec<bool>,
@@ -921,7 +921,7 @@ struct GraphRebindContext {
 impl GraphRebindContext {
     fn new(
         request: &nxrt_ep_api::GraphKernelRequest<'_>,
-        artifacts: ExecutorArtifactConfig,
+        artifacts: ArtifactScope,
         provider: &dyn ExecutionProvider,
         opset: u64,
         input_dtypes: &[DataType],
@@ -969,6 +969,35 @@ impl GraphRebindContext {
                 _ => false,
             }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn graph_rebind_context_rejects_a_new_generation_of_the_same_executor() {
+    let provider = auto_detect_cpu_ep().unwrap();
+    let mut transaction = ArtifactBuildTransaction::begin(provider.clone()).unwrap();
+    let first = transaction.scope();
+    transaction.rebind(provider.clone()).unwrap();
+    let second = transaction.scope();
+    assert_eq!(first.executor(), second.executor());
+    assert_eq!(first.provider(), second.provider());
+    assert_ne!(first.generation(), second.generation());
+
+    let graph = Graph::new();
+    let node = Node::new(NodeId(0), "Relu", vec![], vec![]);
+    let request = nxrt_ep_api::GraphKernelRequest {
+        initializer_resolver: None,
+        execution_resources: None,
+        scope: nxrt_ep_api::GraphKernelScope::Unscoped,
+        graph: &graph,
+        node: &node,
+        inputs: &[],
+    };
+    let context =
+        |scope| GraphRebindContext::new(&request, scope, provider.as_ref(), 17, &[], &[], &[]);
+    let old = context(first);
+    assert!(old.matches(&context(first)));
+    assert!(!old.matches(&context(second)));
 }
 
 pub(super) struct CachedKernel {
@@ -1665,8 +1694,7 @@ impl KernelCache {
         constant_values: &[Option<KernelConstantInput<'_>>],
         opset: u64,
         shape_facts: KernelShapeFacts,
-        artifact_config: ExecutorArtifactConfig,
-        artifact_readiness: &mut ProviderArtifactReadiness,
+        provider_artifacts: &mut CompiledProviderArtifacts,
         ep: &dyn ExecutionProvider,
         graph_tokens: [Option<DeviceGraphToken>; DeviceGraphSlot::COUNT],
         graph_request: Option<nxrt_ep_api::GraphKernelRequest<'_>>,
@@ -1682,11 +1710,11 @@ impl KernelCache {
                         .to_string(),
                 )
             })?;
-            let next_readiness = artifact_readiness.checked_next_epoch()?;
+            let next_readiness = provider_artifacts.checked_next_epoch()?;
             let graph_context = graph_request.as_ref().map(|request| {
                 GraphRebindContext::new(
                     request,
-                    artifact_config,
+                    provider_artifacts.scope(),
                     ep,
                     opset,
                     input_dtypes,
@@ -1738,7 +1766,7 @@ impl KernelCache {
                 self.touch_entry(&cached);
                 self.insert_entry(key.clone(), cached);
                 self.misses = next_misses;
-                artifact_readiness.advance_to(next_readiness);
+                provider_artifacts.advance_to(next_readiness);
             } else {
                 let shared_constant_state = self
                     .constant_states
@@ -1768,9 +1796,9 @@ impl KernelCache {
                 let compiled = match graph_request {
                     Some(request) => ep.get_graph_kernel(request, input_shapes, opset),
                     None => ep.get_kernel_for_executor(
-                        artifact_config.provider(),
-                        artifact_config.executor(),
-                        artifact_config.generation(),
+                        provider_artifacts.scope().provider(),
+                        provider_artifacts.scope().executor(),
+                        provider_artifacts.scope().generation(),
                         node,
                         input_shapes,
                         opset,
@@ -1870,7 +1898,7 @@ impl KernelCache {
                 // executor-scoped provider artifacts. Invalidate permission here,
                 // not in selected callers, so build preflight, binding preparation,
                 // and runtime dispatch cannot disagree about readiness.
-                artifact_readiness.advance_to(next_readiness);
+                provider_artifacts.advance_to(next_readiness);
                 self.evict_surplus_variants(key.node, ep, graph_tokens)?;
                 if let Some(shared) = shared {
                     // Publishing this owner never replaces an unrecognized

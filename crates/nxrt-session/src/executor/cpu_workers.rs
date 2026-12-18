@@ -8,7 +8,7 @@ impl Executor {
     }
 
     pub(crate) fn validate_cpu_worker_ownership(&self) -> Result<()> {
-        if self.heterogeneous.is_some() || self.ep.device_type() != DeviceType::Cpu {
+        if self.ep.device_type() != DeviceType::Cpu {
             return Err(SessionError::UnsupportedCpuWorkerPlan {
                 reason: "the loaded executor is heterogeneous or is not CPU; GPU/provider state cannot be shared by this CPU-only plan".into(),
             });
@@ -247,7 +247,7 @@ mod mapped_range_tests {
         ));
         let provider =
             Arc::new(CpuExecutionProvider::initialized_with_resources(Default::default()).unwrap());
-        let mut executor = Executor::build(
+        let mut executor = crate::session_build::build(
             graph,
             Arc::new(weights),
             provider,
