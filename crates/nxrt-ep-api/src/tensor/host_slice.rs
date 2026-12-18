@@ -64,44 +64,6 @@ pub unsafe fn copy_slice(inputs: &[TensorView<'_>], outputs: &mut [TensorMut<'_>
         )));
     }
 
-    #[cfg(test)]
-    mod tests {
-        use super::*;
-        use crate::{DeviceId, DevicePtr, DevicePtrMut};
-        use nxrt_ir::DataType;
-
-        #[test]
-        fn reverse_slice_stages_overlapping_inputs_and_leaves_output_gaps_untouched() {
-            let cpu = DeviceId::cpu();
-            let mut storage = [1_i32, 2, 3, 4, 5, -99];
-            let base = storage.as_mut_ptr();
-            let starts = [4_i64];
-            let ends = [i64::MIN];
-            let steps = [-2_i64];
-            let parameter = |values: &[i64; 1]| {
-                TensorView::new(
-                    DevicePtr(values.as_ptr().cast()),
-                    DataType::Int64,
-                    &[1],
-                    &[1],
-                    cpu,
-                )
-            };
-            let inputs = [
-                TensorView::new(DevicePtr(base.cast()), DataType::Int32, &[5], &[1], cpu),
-                parameter(&starts),
-                parameter(&ends),
-                TensorView::absent(DataType::Int64),
-                parameter(&steps),
-            ];
-            let output =
-                TensorMut::new(DevicePtrMut(base.cast()), DataType::Int32, &[3], &[2], cpu);
-            // SAFETY: all nonempty views have initialized input or writable
-            // output backing for every element; only this call uses the storage.
-            unsafe { copy_slice(&inputs, &mut [output]) }.unwrap();
-            assert_eq!(storage, [5, 2, 3, 4, 1, -99]);
-        }
-    }
     let (_, out_bytes) = checked_dense_byte_len(&out_shape, width)?;
     if out_bytes == 0 {
         return Ok(());
@@ -191,5 +153,43 @@ pub unsafe fn copy_slice(inputs: &[TensorView<'_>], outputs: &mut [TensorMut<'_>
         scratch.resize(out_bytes, 0);
         fill(scratch.as_mut_ptr());
         write_dense_bytes(output, &scratch)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{DeviceId, DevicePtr, DevicePtrMut};
+    use nxrt_ir::DataType;
+
+    #[test]
+    fn reverse_slice_stages_overlapping_inputs_and_leaves_output_gaps_untouched() {
+        let cpu = DeviceId::cpu();
+        let mut storage = [1_i32, 2, 3, 4, 5, -99];
+        let base = storage.as_mut_ptr();
+        let starts = [4_i64];
+        let ends = [i64::MIN];
+        let steps = [-2_i64];
+        let parameter = |values: &[i64; 1]| {
+            TensorView::new(
+                DevicePtr(values.as_ptr().cast()),
+                DataType::Int64,
+                &[1],
+                &[1],
+                cpu,
+            )
+        };
+        let inputs = [
+            TensorView::new(DevicePtr(base.cast()), DataType::Int32, &[5], &[1], cpu),
+            parameter(&starts),
+            parameter(&ends),
+            TensorView::absent(DataType::Int64),
+            parameter(&steps),
+        ];
+        let output = TensorMut::new(DevicePtrMut(base.cast()), DataType::Int32, &[3], &[2], cpu);
+        // SAFETY: all nonempty views have initialized input or writable
+        // output backing for every element; only this call uses the storage.
+        unsafe { copy_slice(&inputs, &mut [output]) }.unwrap();
+        assert_eq!(storage, [5, 2, 3, 4, 1, -99]);
     }
 }
