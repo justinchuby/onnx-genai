@@ -240,11 +240,12 @@ fn nested_borrowed_capture_preserves_parent_source_and_plain_host_copy_has_none(
     let host = crate::HostTensorRef::new(
         DataType::Uint8,
         &[8, 8],
-        // SAFETY: the fixture initialized this Host buffer above.
-        unsafe { crate::tensor::host_bytes(bindings[0].buffer()) },
+        // SAFETY: the live Host binding's 64 bytes were initialized by the
+        // fixture and are borrowed immutably throughout this test.
+        unsafe { std::slice::from_raw_parts(bindings[0].device_ptr().cast(), 64) },
     )
     .unwrap()
-    .with_retained_backing(Some(owner))
+    .with_retained_backing(owner)
     .unwrap();
     let inputs = [("state", host)];
     let metadata = ExternalValue {

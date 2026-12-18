@@ -252,7 +252,7 @@ fn check(compiled: bool) {
     // A known nxrt host with no registered input must evict the old owner and
     // must not convert this invocation-only input into a Mach-pinned cache.
     let mut plain = binding(cpu.clone(), &memory, page, false);
-    let plain_identity = plain.buffer().managed_owner().unwrap().identity();
+    let plain_identity = plain.managed_settlement_wait().unwrap().identity();
     for value in [29., 31., 37.] {
         run(&mut session, &mut plain, value);
     }

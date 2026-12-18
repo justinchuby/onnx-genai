@@ -506,7 +506,7 @@ fn borrowed_views_follow_permutation_without_cloning_until_native_retain() {
             host_bytes(binding.buffer())
         })
         .unwrap()
-        .with_retained_backing(retained.retained_backing())
+        .with_retained_backing(retained.retained_backing().unwrap())
         .unwrap();
         assert_eq!(host.retained_backing().unwrap().identity(), identity);
         // This tests genuine borrowed metadata transport. C export must still
@@ -538,6 +538,11 @@ fn completion_invalidation_is_shared_permanent_and_refuses_safe_access() {
     let owner = binding.retain_input_backing().unwrap();
     let clone = owner.clone();
     let identity = owner.identity();
+    let geometry = (
+        binding.allocation_bytes(),
+        binding.allocation_alignment(),
+        binding.device(),
+    );
     assert!(owner.completion_is_valid());
     clone.invalidate_completion();
     assert!(!owner.completion_is_valid());
@@ -551,6 +556,14 @@ fn completion_invalidation_is_shared_permanent_and_refuses_safe_access() {
     assert_quarantined(binding.read_bytes().unwrap_err());
     assert_quarantined(binding.read_bytes_into(&mut [0]).unwrap_err());
     assert_quarantined(binding.retain_input_backing().unwrap_err());
+    assert_eq!(
+        (
+            binding.allocation_bytes(),
+            binding.allocation_alignment(),
+            binding.device(),
+        ),
+        geometry
+    );
     let mut scratch = binding.allocator.allocate(16, 64).unwrap();
     assert_quarantined(binding.snapshot_device_into(&mut scratch, 1).unwrap_err());
     assert_quarantined(binding.restore_device_from(&scratch, 1).unwrap_err());
@@ -637,11 +650,25 @@ fn host_tensor_ref_preserves_only_certified_original_backing() {
     let unrelated = [3u8; 64];
     let error = crate::HostTensorRef::new(state.dtype, &state.shape, &unrelated)
         .unwrap()
-        .with_retained_backing(Some(owner))
+        .with_retained_backing(owner)
         .unwrap_err();
     assert!(error.to_string().contains("does not cover"), "{error}");
 
+    let alternate = owner.clone();
+    let error = loan.with_retained_backing(&alternate).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("already has a retained allocation"),
+        "{error}"
+    );
     owner.invalidate_completion();
+    assert!(
+        loan.try_as_bytes()
+            .unwrap_err()
+            .to_string()
+            .contains("quarantined")
+    );
     assert!(
         state
             .borrow_host()

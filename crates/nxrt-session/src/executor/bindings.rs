@@ -2455,9 +2455,9 @@ impl Executor {
             let bind_input = binding.binds_input();
             let output_name = binding.output_name();
             let dtype = binding.dtype;
-            let len = binding.buffer().len();
-            let alignment = binding.buffer().alignment();
-            let device = binding.buffer().device();
+            let len = binding.allocation_bytes();
+            let alignment = binding.allocation_alignment();
+            let device = binding.device();
             if device != self.ep.device_id() {
                 return Err(SessionError::Internal(format!(
                     "device binding '{input_name}' is on {device:?}, session is on {:?}",

@@ -1647,7 +1647,7 @@ fn temporary_host_arena_accounts_reissued_idle_without_retiring_live_original_ow
             },
         )
         .unwrap();
-        let idle = binding.buffer().managed_settlement_wait().unwrap();
+        let idle = binding.managed_settlement_wait().unwrap();
         let idle_id = idle.identity();
         let idle_charge = idle.charged_bytes();
         let source = Tensor::from_f32(&[1], &[7.]).unwrap();
@@ -1658,10 +1658,7 @@ fn temporary_host_arena_accounts_reissued_idle_without_retiring_live_original_ow
         ordinary
             .run_host_inputs_with_device_bindings(&inputs, std::slice::from_mut(&mut binding))
             .unwrap();
-        let mut ordinary_bytes = [0u8; 4];
-        ep.cpu
-            .copy_to_host(binding.buffer(), &mut ordinary_bytes)
-            .unwrap();
+        let ordinary_bytes = binding.read_bytes_range(0, 4).unwrap();
         assert_eq!(ordinary_bytes, 7_f32.to_le_bytes());
         drop(ordinary);
         drop(binding);

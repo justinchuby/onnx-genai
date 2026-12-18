@@ -9,13 +9,11 @@ impl Tensor {
     /// If its backing was already certified for native retention, the view
     /// carries that certificate. This neither promotes nor owns the allocation.
     pub fn borrow_host(&self) -> Result<HostTensorRef<'_>> {
-        Ok(
-            HostTensorRef::new(self.dtype, &self.shape, self.try_as_host_bytes()?)?
-                .with_retained_backing(
-                    self.retained_host_owner()
-                        .map(|owner| owner as &dyn nxrt_ep_api::RetainedInputBacking),
-                )?,
-        )
+        let view = HostTensorRef::new(self.dtype, &self.shape, self.try_as_host_bytes()?)?;
+        match self.retained_host_owner() {
+            Some(owner) => Ok(view.with_retained_backing(owner)?),
+            None => Ok(view),
+        }
     }
 }
 

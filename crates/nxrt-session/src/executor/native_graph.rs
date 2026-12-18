@@ -460,7 +460,10 @@ impl Kernel for NativeGraphKernel {
             inputs.push((
                 name,
                 nxrt_ep_api::HostTensorRef::new(value.dtype, value.shape, bytes)
-                    .and_then(|input| input.with_retained_backing(value.retained_backing()))
+                    .and_then(|input| match value.retained_backing() {
+                        Some(owner) => input.with_retained_backing(owner),
+                        None => Ok(input),
+                    })
                     .map_err(|error| {
                         EpError::KernelFailed(format!("native graph input '{name}': {error}"))
                     })?,

@@ -48,33 +48,40 @@ impl<'a> HostTensorRef<'a> {
         })
     }
 
-    /// Attach the original allocation's borrowed lifetime certificate without
-    /// promoting the view to ownership. Copies must start with `new`.
-    pub fn with_retained_backing(
-        mut self,
-        backing: Option<&'a dyn RetainedInputBacking>,
-    ) -> Result<Self> {
-        if let Some(owner) = backing {
-            let base = owner.base().0 as usize;
-            let len = owner.len();
-            let covered = self.logical_bytes == 0
-                || (base != 0
-                    && base.checked_add(len).is_some()
-                    && (self.backing.as_ptr() as usize)
-                        .checked_sub(base)
-                        .and_then(|offset| offset.checked_add(self.logical_bytes))
-                        .is_some_and(|end| end <= len));
-            if !owner.device().is_host_accessible() || !covered {
-                return Err(EpError::InvalidTensorView {
-                    reason: format!(
-                        "retained allocation on {:?} does not cover this Host tensor's {} logical bytes; attach the actual original allocation owner",
-                        owner.device(),
-                        self.logical_bytes
-                    ),
-                });
-            }
+    /// Attach the original allocation's borrowed certificate once. A view
+    /// carrying a certificate cannot replace or drop its completion check.
+    ///
+    /// ```compile_fail
+    /// # use nxrt_ep_api::HostTensorRef;
+    /// fn remove_certificate(view: HostTensorRef<'_>) {
+    ///     let _ = view.with_retained_backing(None);
+    /// }
+    /// ```
+    pub fn with_retained_backing(mut self, owner: &'a dyn RetainedInputBacking) -> Result<Self> {
+        if self.retained_backing.is_some() {
+            return Err(EpError::InvalidTensorView {
+                reason: "this Host tensor view already has a retained allocation certificate; keep using the completion check from the original owner".into(),
+            });
         }
-        self.retained_backing = backing;
+        let base = owner.base().0 as usize;
+        let len = owner.len();
+        let covered = self.logical_bytes == 0
+            || (base != 0
+                && base.checked_add(len).is_some()
+                && (self.backing.as_ptr() as usize)
+                    .checked_sub(base)
+                    .and_then(|offset| offset.checked_add(self.logical_bytes))
+                    .is_some_and(|end| end <= len));
+        if !owner.device().is_host_accessible() || !covered {
+            return Err(EpError::InvalidTensorView {
+                reason: format!(
+                    "retained allocation on {:?} does not cover this Host tensor's {} logical bytes; attach the actual original allocation owner",
+                    owner.device(),
+                    self.logical_bytes
+                ),
+            });
+        }
+        self.retained_backing = Some(owner);
         Ok(self)
     }
 

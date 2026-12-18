@@ -689,6 +689,14 @@ impl ExternalMemorySpec {
     }
 }
 
+/// Persistent tensor storage with checked device I/O and completion.
+///
+/// ```compile_fail
+/// # use nxrt_tensor::DeviceIoBinding;
+/// fn bypass_completion(binding: &DeviceIoBinding) {
+///     let _ = binding.buffer();
+/// }
+/// ```
 pub struct DeviceIoBinding {
     input_name: String,
     bind_input: bool,
@@ -1260,6 +1268,28 @@ impl DeviceIoBinding {
         self.buffer().as_ptr()
     }
 
+    /// Byte capacity of the full allocation, independent of the logical shape.
+    pub fn allocation_bytes(&self) -> usize {
+        self.buffer().len()
+    }
+
+    /// Alignment of the original allocation.
+    pub fn allocation_alignment(&self) -> usize {
+        self.buffer().alignment()
+    }
+
+    pub fn device(&self) -> DeviceId {
+        self.buffer().device()
+    }
+
+    /// Observe release settlement without granting access to the backing bytes.
+    #[doc(hidden)]
+    pub fn managed_settlement_wait(
+        &self,
+    ) -> Option<nxrt_memory_governor::AllocationSettlementWait> {
+        self.buffer().managed_settlement_wait()
+    }
+
     /// The execution provider that owns this binding's device allocation.
     /// Callers use it to allocate device scratch compatible with
     /// [`Self::snapshot_device_into`] / [`Self::restore_device_from`].
@@ -1563,8 +1593,7 @@ impl DeviceIoBinding {
         )?)
     }
 
-    #[doc(hidden)]
-    pub fn buffer(&self) -> &DeviceBuffer {
+    fn buffer(&self) -> &DeviceBuffer {
         if let Some(owner) = &self.retained_owner {
             owner.0.buffer()
         } else {
@@ -1616,7 +1645,7 @@ impl std::fmt::Debug for DeviceIoBinding {
                 &self.expose_logical_input_shape,
             )
             .field("decode_freeze_safe_mask", &self.decode_freeze_safe_mask)
-            .field("device", &self.buffer().device())
+            .field("device", &self.device())
             .field("device_ptr", &self.device_ptr())
             .field("transfer_stats", &self.transfer_stats)
             .finish()
