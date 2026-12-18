@@ -16,6 +16,10 @@ and verified portable `pkg.gguf::MulMat` Q8_0 projections with FP32 activations
 and outputs. The packed projection uses HIPRTC and consumes the original GGUF
 blocks directly from device memory. `PreparedDeviceInvocation::upload_input`
 can upload a runtime weight input once for repeated resident invocations.
+For a complete strict Device partition, immutable graph initializers are
+uploaded into provider-owned storage at compilation and are not invocation
+inputs. This works for FP32 MatMul and verified Q8_0 projections without
+requantizing or expanding the packed weights.
 This is not a general GGUF, multimodal, or serving backend. Use
 `AmdGpuExecutionProvider::load` with the trusted ROCm `lib` directory and a
 visible GPU ordinal; neither ROCm nor a GPU is needed to compile this crate.

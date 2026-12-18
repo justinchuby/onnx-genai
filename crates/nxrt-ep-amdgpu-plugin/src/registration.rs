@@ -95,7 +95,11 @@ unsafe fn create_factory(
     };
     if result.is_null() && count == 1 {
         // SAFETY: The shared adapter returned this exact ExportedFactory in slot zero.
-        unsafe { (*(*out).cast::<ExportedFactory>()).bound_hardware_vendor = Some(c"AMD") };
+        unsafe {
+            let factory = &mut *(*out).cast::<ExportedFactory>();
+            factory.bound_hardware_vendor = Some(c"AMD");
+            factory.device_initializer_ownership = factory::DeviceInitializerOwnership::Provider;
+        }
         *bound = Some(api.addr());
     }
     result
