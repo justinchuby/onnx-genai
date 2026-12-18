@@ -72,12 +72,26 @@ pub struct SidecarArtifact {
 }
 
 impl GgufArtifacts {
-    pub fn names(&self) -> BTreeSet<&str> {
+    fn role_names(&self) -> impl Iterator<Item = &str> {
         self.primary
             .iter()
             .chain(self.sidecars.iter().flat_map(|sidecar| &sidecar.files))
             .map(String::as_str)
-            .collect()
+    }
+
+    pub fn names(&self) -> BTreeSet<&str> {
+        self.role_names().collect()
+    }
+
+    fn distinct_role_names(&self) -> anyhow::Result<BTreeSet<&str>> {
+        let mut names = BTreeSet::new();
+        for name in self.role_names() {
+            ensure!(
+                names.insert(name),
+                "GGUF artifact roles repeat or overlap file {name:?}; use a catalog with a distinct file set for each primary or sidecar role"
+            );
+        }
+        Ok(names)
     }
 
     pub fn validate(&self, names: &BTreeSet<String>) -> anyhow::Result<()> {
@@ -93,14 +107,7 @@ impl GgufArtifacts {
                 .all(|s| !s.files.is_empty() && kinds.insert(s.kind)),
             "cached GGUF sidecar roles are empty or duplicated; restore the original artifact manifest"
         );
-        let mut roles = BTreeSet::new();
-        ensure!(
-            self.primary
-                .iter()
-                .chain(self.sidecars.iter().flat_map(|s| &s.files))
-                .all(|name| roles.insert(name.as_str())),
-            "cached GGUF artifact roles repeat or overlap a file; restore a manifest where each file has exactly one primary/sidecar role"
-        );
+        let roles = self.distinct_role_names()?;
         ensure!(
             self.sidecars
                 .iter()
@@ -225,6 +232,7 @@ fn shards(names: &[&str], selected: &str) -> anyhow::Result<Vec<String>> {
 /// order, which breaks ranking ties. `explicit_index` selects a resolved exact
 /// member instead of inferring a primary from quantization tags. This can
 /// include a non-GGUF member, whose contents must be qualified separately.
+/// A member matched to more than one selected role is rejected.
 pub fn select_gguf_artifacts(
     names: &[&str],
     tag: Option<&str>,
@@ -316,6 +324,7 @@ pub fn select_gguf_artifacts(
         !result.primary.is_empty() || result.sidecars.iter().any(|s| s.kind.is_draft()),
         "no primary GGUF artifact matches quant {tag:?} and no requested draft resolved; choose a published quant, request a published draft sidecar, or use an explicit nxrt manifest variant"
     );
+    result.distinct_role_names()?;
     Ok(result)
 }
 
@@ -337,5 +346,21 @@ mod tests {
 
         let error = select_gguf_artifacts(&names, None, Some(3), &[]).unwrap_err();
         assert!(error.to_string().contains("index 3"));
+    }
+
+    #[test]
+    fn one_file_cannot_supply_two_selected_draft_roles() {
+        let ambiguous = "mtp-dflash-Q4_K_M.gguf";
+        let error = select_gguf_artifacts(
+            &["model-Q4_K_M.gguf", ambiguous],
+            None,
+            None,
+            &[SidecarKind::Mtp, SidecarKind::Dflash],
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains(ambiguous),
+            "expected the ambiguous member in the diagnostic: {error:#}"
+        );
     }
 }
