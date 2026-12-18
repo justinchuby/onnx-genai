@@ -27,35 +27,22 @@ pub(super) fn declare_varying_extents(
     }
     let ports = boundary_ports(graph);
     let invalid = SessionError::InvalidVaryingBoundaryExtent;
-    let mut symbols = Vec::new();
     for (port, axis) in extents {
         let value = ports.get(port.as_str()).ok_or_else(|| {
             invalid(format!(
                 "{port:?} is not a named input or output; use a model port name"
             ))
         })?;
-        let Some(shape) = value.tensor_shape() else {
-            tracing::debug!(
-                port,
-                axis,
-                "varying extent has no declared tensor rank; keeping conservative capture classification"
-            );
-            continue;
-        };
-        match shape.get(*axis) {
-            Some(Dim::Symbolic(symbol)) => symbols.push(*symbol),
-            // A dimension override or a concrete contract already fixes it.
-            Some(Dim::Static(_)) => {}
-            None => {
-                return Err(invalid(format!(
-                    "{port:?} axis {axis} is out of bounds for rank {}; use an axis below the rank",
-                    shape.len()
-                )));
-            }
+        if let Some(rank) = value.rank()
+            && *axis >= rank
+        {
+            return Err(invalid(format!(
+                "{port:?} axis {axis} is out of bounds for rank {rank}; use an axis below the rank"
+            )));
         }
     }
-    for symbol in symbols {
-        graph.declare_varying_extent(symbol);
+    for (port, axis) in extents {
+        graph.declare_varying_boundary_extent(port.as_str(), *axis);
     }
     Ok(())
 }
@@ -160,18 +147,22 @@ mod tests {
     }
 
     #[test]
-    fn session_builder_carries_declared_extent_into_the_selected_graph() {
+    fn session_builder_carries_output_extent_through_shape_inference() {
         let mut graph = Graph::new();
         graph.set_opset_import("", 17);
-        let extent = graph.intern_symbol("changing_width");
-        let shape = vec![Dim::Static(2), Dim::Symbolic(extent)];
-        let input = graph.create_named_value("buffer", DataType::Float32, shape.clone());
-        let output = graph.create_named_value("result", DataType::Float32, shape);
+        let extent = graph.intern_symbol("width");
+        let input = graph.create_named_value(
+            "buffer",
+            DataType::Float32,
+            vec![Dim::Static(2), Dim::Symbolic(extent), Dim::Static(3)],
+        );
+        let output = graph.create_named_value("result", DataType::Float32, vec![]);
+        graph.value_mut(output).clear_shape();
         graph.add_input(input);
         graph.add_output(output);
         graph.insert_node(nxrt_ir::Node::new(
             nxrt_ir::NodeId(0),
-            "Relu",
+            "Flatten",
             vec![Some(input)],
             vec![output],
         ));
@@ -179,12 +170,18 @@ mod tests {
         let session = crate::InferenceSession::builder()
             .model_graph(graph, std::sync::Arc::new(nxrt_loader::WeightStore::new()))
             .device(crate::DevicePreference::Cpu)
-            .varying_boundary_extent("buffer", 1)
+            .varying_boundary_extent("result", 1)
             .build()
             .unwrap();
+        let graph = session.graph();
+        let [Dim::Static(2), Dim::Symbolic(derived)] = graph.value(graph.outputs()[0]).shape()
+        else {
+            panic!("Flatten must infer [2, width * 3]");
+        };
+        assert_ne!(*derived, extent);
         assert_eq!(
-            session.graph().varying_extent_symbols().collect::<Vec<_>>(),
-            [extent]
+            graph.varying_extent_symbols().collect::<Vec<_>>(),
+            [*derived]
         );
     }
 

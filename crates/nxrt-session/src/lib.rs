@@ -953,8 +953,8 @@ impl SessionBuilder {
         self
     }
 
-    /// Declare that a symbolic input or output axis can vary across
-    /// invocations. Capture uses this as a conservative shape dependency;
+    /// Declare that a named input or output axis can vary across invocations.
+    /// Capture uses the axis's final symbol as a conservative shape dependency;
     /// it does not change shapes, allocation sizes, or legal input values.
     pub fn varying_boundary_extent(mut self, port: impl Into<String>, axis: usize) -> Self {
         self.varying_boundary_extents.push((port.into(), axis));
