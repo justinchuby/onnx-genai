@@ -652,7 +652,16 @@ pub(crate) unsafe fn allocate_output(
     crate::dispatch_probe::ort_call();
     let status = unsafe { get_output(ctx, index, dims.as_ptr(), dims.len(), &mut value) };
     if !status.is_null() {
-        return Err(format!("KernelContext_GetOutput({index}) failed"));
+        let detail = api.ReleaseStatus.and_then(|release| {
+            // SAFETY: The failure returned an owned status from this host.
+            unsafe { crate::status::take_status_message(api, status, release) }
+        });
+        return Err(format!(
+            "KernelContext_GetOutput({index}) failed: {}",
+            detail
+                .as_deref()
+                .unwrap_or("host supplied no readable diagnostic; check the bound output shape"),
+        ));
     }
     if value.is_null() {
         return Err(format!("KernelContext_GetOutput({index}) returned null"));
@@ -846,7 +855,7 @@ mod tests {
     }
 
     #[test]
-    fn device_output_preserves_and_releases_memory_info_error() {
+    fn output_callbacks_preserve_and_release_host_errors() {
         static RELEASED: AtomicUsize = AtomicUsize::new(0);
 
         unsafe extern "C" fn get_memory_info_error(
@@ -915,6 +924,28 @@ mod tests {
             "MemoryInfoGetId failed for output 2: GPU ordinal missing"
         );
         assert_eq!(RELEASED.load(Ordering::Relaxed), 3);
+
+        unsafe extern "C" fn bad_output(
+            _: *mut ort::OrtKernelContext,
+            _: usize,
+            _: *const i64,
+            _: usize,
+            _: *mut *mut ort::OrtValue,
+        ) -> ort::OrtStatusPtr {
+            Box::into_raw(Box::new(
+                c"requested shape differs from the output binding".to_owned(),
+            ))
+            .cast()
+        }
+        api.KernelContext_GetOutput = Some(bad_output);
+        let error = unsafe { allocate_output(&api, ctx, 2, &[2, 2], DataType::Float32, false) }
+            .err()
+            .expect("an output shape error must fail before exposing storage");
+        assert_eq!(
+            error,
+            "KernelContext_GetOutput(2) failed: requested shape differs from the output binding"
+        );
+        assert_eq!(RELEASED.load(Ordering::Relaxed), 4);
     }
 
     unsafe extern "C" fn unused_release_status(_: ort::OrtStatusPtr) {}
