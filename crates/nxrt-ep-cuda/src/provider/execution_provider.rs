@@ -1,4 +1,8 @@
 use super::*;
+use crate::{
+    CUDA_DOMAIN,
+    optimizer::{CudaRewriteTarget, StandaloneCudaRewrite},
+};
 
 fn specialized_opset(node: &Node) -> u64 {
     if node.domain().is_empty() { 29 } else { 1 }
@@ -496,10 +500,17 @@ impl ExecutionProvider for CudaExecutionProvider {
             return KernelMatch::unsupported(reason);
         }
         if matches!(op.op_type.as_str(), "FusedMatMulBias" | "FusedGemm")
-            && op.domain() == "com.microsoft"
-            && let Some(reason) = crate::kernels::fused_gemm::unsupported_reason(op, shapes)
+            && matches!(op.domain(), "com.microsoft" | CUDA_DOMAIN)
         {
-            return KernelMatch::unsupported(reason);
+            if op.domain() == CUDA_DOMAIN && input_dtypes != [DataType::Float32; 3] {
+                deny!(
+                    "{}: recovered CUDA GEMM epilogues require three Float32 inputs, got {input_dtypes:?}; keep narrow inputs on standard ONNX MatMul and Add",
+                    op.op_type
+                );
+            }
+            if let Some(reason) = crate::kernels::fused_gemm::unsupported_reason(op, shapes) {
+                return KernelMatch::unsupported(reason);
+            }
         }
         if op.op_type == "Einsum"
             && (op.domain().is_empty() || op.domain() == "ai.onnx")
@@ -523,7 +534,7 @@ impl ExecutionProvider for CudaExecutionProvider {
         {
             return KernelMatch::unsupported(reason);
         }
-        if let Err(error) = self.validate_execution_surface(op) {
+        if let Err(error) = self.validate_execution_surface(op, opset) {
             return KernelMatch::unsupported(error.to_string());
         }
         if op.op_type == "DFT"
@@ -828,6 +839,20 @@ impl ExecutionProvider for CudaExecutionProvider {
         }
     }
 
+    fn create_node_run_state(
+        &self,
+        op: &Node,
+        opset: u64,
+    ) -> Result<Option<Box<dyn nxrt_ep_api::NodeRunState>>> {
+        let specialized = self.specialized_gguf_node(op);
+        let (op, opset) = specialized
+            .as_ref()
+            .map_or((op, opset), |(node, version)| (node, *version));
+        self.with_registered_factory(op, opset, |factory, node| {
+            factory.create_node_run_state(node)
+        })
+    }
+
     fn weight_delivery(&self, node: &Node, opset: u64) -> nxrt_ep_api::NodeWeightDelivery {
         if let Some((specialized, spec_opset)) = self.specialized_gguf_node(node) {
             return self.weight_delivery(&specialized, spec_opset);
@@ -882,6 +907,74 @@ impl ExecutionProvider for CudaExecutionProvider {
         self.create_registered_kernel(op, shapes, opset)
     }
 
+    fn claim_graph(&self, graph: &Graph) -> Result<Vec<NodeId>> {
+        if matches!(
+            self.conv_transpose_contract,
+            ConvTransposeContract::OrtPlugin
+        ) {
+            return Ok(Vec::new());
+        }
+        // Private rewrites have no shared shape rules. Dispatch unresolved
+        // outputs through the kernel's metadata sizing hook.
+        Ok(graph
+            .nodes()
+            .iter()
+            .filter_map(|(id, node)| {
+                if !StandaloneCudaRewrite::matches(node)
+                    || node.output_values().all(|value| {
+                        graph
+                            .value(value)
+                            .tensor_shape()
+                            .is_some_and(|shape| shape.iter().all(|dim| dim.is_static()))
+                    })
+                {
+                    return None;
+                }
+                let opset = graph.effective_opset(node)?;
+                let (shapes, dtypes): (Vec<_>, Vec<_>) = node
+                    .input_values()
+                    .map(|id| {
+                        let value = graph.value(id);
+                        (value.shape().to_vec(), value.dtype())
+                    })
+                    .unzip();
+                self.supports_op(node, opset, &shapes, &dtypes, &[])
+                    .is_supported()
+                    .then_some(id)
+            })
+            .collect())
+    }
+
+    fn get_graph_kernel(
+        &self,
+        request: nxrt_ep_api::GraphKernelRequest<'_>,
+        shapes: &[Vec<usize>],
+        opset: u64,
+    ) -> Result<Box<dyn Kernel>> {
+        StandaloneCudaRewrite::validate(request.node)?;
+        if !StandaloneCudaRewrite::matches(request.node) {
+            return Err(EpError::NoEpForOp {
+                domain: request.node.domain().to_owned(),
+                op_type: request.node.op_type.clone(),
+                opset,
+            });
+        }
+        if !request
+            .graph
+            .try_node(request.node.id())
+            .is_some_and(|node| std::ptr::eq(node, request.node))
+            || request.inputs != request.node.inputs()
+            || request.graph.effective_opset(request.node) != Some(opset)
+        {
+            return Err(EpError::KernelFailed(format!(
+                "cuda_ep: {}::{} graph kernel must use the exact rewritten node, ordered inputs and opset from its preparation graph; rebuild the kernel from that graph",
+                request.node.domain(),
+                request.node.op_type,
+            )));
+        }
+        self.get_kernel(request.node, shapes, opset)
+    }
+
     fn get_kernel_for_executor(
         &self,
         provider: ExecutorArtifactProviderId,
@@ -922,8 +1015,12 @@ impl ExecutionProvider for CudaExecutionProvider {
 
     fn custom_passes(&self) -> Vec<Box<dyn nxrt_ir::graph_rewrite::OptimizationPass>> {
         let caps = self.runtime.capabilities();
+        let target = match self.conv_transpose_contract {
+            ConvTransposeContract::Standalone => CudaRewriteTarget::Standalone,
+            ConvTransposeContract::OrtPlugin => CudaRewriteTarget::OrtPlugin,
+        };
         let mut passes =
-            cuda_optimization_passes(Some(caps), self.packed_arithmetic_policy().cloned());
+            cuda_optimization_passes(Some(caps), self.packed_arithmetic_policy().cloned(), target);
         if let Err(message) = &self.packed_arithmetic {
             passes.insert(
                 0,

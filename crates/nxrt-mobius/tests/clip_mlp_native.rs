@@ -183,6 +183,37 @@ fn clip_frontend_rejects_geometry_and_resource_limits_then_healthy_retry() {
 }
 
 #[test]
+fn legacy_clip_projection_dim_is_not_the_decoder_projector_width() {
+    use nxrt_loader::GgufMetadataValue;
+
+    let bytes = include_bytes!("fixtures/clip_mlp_legacy_f32.gguf");
+    let mut index = nxrt_loader::gguf_index(bytes, bytes.len().try_into().unwrap()).unwrap();
+    assert!(matches!(
+        index.metadata.get("clip.has_llava_projector"),
+        Some(GgufMetadataValue::Bool(true))
+    ));
+    index
+        .metadata
+        .insert("clip.vision.projection_dim", GgufMetadataValue::Uint32(3));
+    let options = BuildOptions {
+        max_layers: 8,
+        max_tensors: 128,
+        max_nodes: 1024,
+        max_inline_bytes: 65536,
+    };
+    assert_eq!(
+        clip::build(&index, options).unwrap().model.projected_width,
+        4
+    );
+
+    index.metadata.remove("clip.has_llava_projector");
+    let Err(error) = clip::build(&index, options) else {
+        panic!("without the legacy role, the declared decoder projector width must match");
+    };
+    assert!(error.to_string().contains("declared_projection"));
+}
+
+#[test]
 fn clip_modules_reuse_parameters_within_a_graph_and_across_graphs() {
     use nxrt_mobius::builder::{GraphBuilder, Limits, Module};
     let golden: serde_json::Value =

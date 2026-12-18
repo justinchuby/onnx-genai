@@ -1219,6 +1219,7 @@ fn integer_selected_banks_quantize_once_and_match_shared_row_dots_and_float32() 
     for (format, arithmetic, version) in [
         (Format::Q8_0, "q8_0", 2),
         (Format::Q4_0, "q8_0", 2),
+        (Format::Q2K, "q8_k", 3),
         (Format::Q4K, "q8_k", 3),
         (Format::Q6K, "q8_k", 3),
     ] {
@@ -1255,7 +1256,7 @@ fn integer_selected_banks_quantize_once_and_match_shared_row_dots_and_float32() 
             let x = Repacked::new(&f[0], mode);
             let route_view = Repacked::new(&f[2], mode);
             let inputs = [x.view(), f[1].view(), route_view.view()];
-            let mut output = Owned::zeros_f32(&[2, 2, 2]);
+            let mut output = Owned::f32(&[2, 2, 2], &[f32::NAN; 8]);
             let req = requirement(&k, &inputs, &output.view_mut());
             assert_eq!(req.capacity.minimum(), req.capacity.preferred());
             k.execute_prepared(&inputs, &mut [output.view_mut()])
@@ -1288,6 +1289,7 @@ fn integer_flattened_banks_cross_chunk_boundaries_and_keep_publication_atomic() 
     for (format, arithmetic, version) in [
         (Format::Q8_0, "q8_0", 2),
         (Format::Q4_0, "q8_0", 2),
+        (Format::Q2K, "q8_k", 3),
         (Format::Q4K, "q8_k", 3),
         (Format::Q6K, "q8_k", 3),
     ] {
@@ -1338,7 +1340,8 @@ fn integer_flattened_banks_cross_chunk_boundaries_and_keep_publication_atomic() 
                 let x = Repacked::new(&x, mode);
                 let indices = Repacked::new(&indices, mode);
                 let inputs = [x.view(), weights.view(), indices.view()];
-                let mut output = Owned::zeros_f32(&[tokens, selections, n]);
+                let mut output =
+                    Owned::f32(&[tokens, selections, n], &vec![f32::NAN; expected.len()]);
                 kernel
                     .execute_prepared(&inputs, &mut [output.view_mut()])
                     .unwrap();
@@ -1386,6 +1389,7 @@ fn integer_per_route_rows_preserve_slots_and_skip_unused_nonfinite_activations()
     for (format, arithmetic, version) in [
         (Format::Q8_0, "q8_0", 2),
         (Format::Q4_0, "q8_0", 2),
+        (Format::Q2K, "q8_k", 3),
         (Format::Q4K, "q8_k", 3),
         (Format::Q6K, "q8_k", 3),
     ] {
@@ -1435,7 +1439,7 @@ fn integer_per_route_rows_preserve_slots_and_skip_unused_nonfinite_activations()
             let x = Repacked::new(&x, mode);
             let indices = Repacked::new(&indices, mode);
             let inputs = [x.view(), fixture[1].view(), indices.view()];
-            let mut output = Owned::f32(&[2, 4, 2], &[123.; 16]);
+            let mut output = Owned::f32(&[2, 4, 2], &[f32::NAN; 16]);
             kernel
                 .execute_prepared(&inputs, &mut [output.view_mut()])
                 .unwrap();
@@ -1446,6 +1450,163 @@ fn integer_per_route_rows_preserve_slots_and_skip_unused_nonfinite_activations()
             );
         }
     }
+}
+
+#[test]
+fn integer_expert_order_is_stable_without_moving_output_rows() {
+    let routes = [2, usize::MAX, 0, 2, 1, 0, usize::MAX, 1, 0, 1, 2];
+    let mut output = [0.; 33];
+    let visited = std::sync::Mutex::new(Vec::new());
+    let _serial = crate::task_runtime::testing::force_serial();
+    assert!(
+        Packed::try_project_expert_ordered(&routes, 3, &mut output, 2, |slot, col, dst| {
+            assert_eq!(col, 0);
+            assert_eq!(dst.len(), 3);
+            visited.lock().unwrap().push(slot);
+            dst.fill((slot + 1) as f32);
+            Ok(())
+        })
+        .unwrap()
+    );
+    assert_eq!(visited.into_inner().unwrap(), [2, 5, 8, 4, 7, 9, 0, 3, 10]);
+    for (slot, (row, &expert)) in output.chunks_exact(3).zip(&routes).enumerate() {
+        let value = if expert == usize::MAX {
+            0.
+        } else {
+            (slot + 1) as f32
+        };
+        assert_eq!(row, [value; 3]);
+    }
+    for routes in [[0, 1, 2, 3], [0, usize::MAX, usize::MAX, 0]] {
+        assert!(
+            !Packed::try_project_expert_ordered(&routes, 3, &mut output[..12], 2, |_, _, _| {
+                panic!("unique or sparse routes should retain column dispatch")
+            })
+            .unwrap()
+        );
+    }
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "long multi-worker prefill")]
+fn integer_expert_order_matches_flat_chunks_for_per_route_activations() {
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(2)
+        .build()
+        .unwrap()
+        .install(|| {
+            let (groups, n, depth, selections, slots) = (3, 67, 512, 4, 2);
+            for (format, arithmetic, version) in [
+                (Format::Q2K, "q8_k", 3),
+                (Format::Q4K, "q8_k", 3),
+                (Format::Q8_0, "q8_0", 2),
+            ] {
+                let mut kernel =
+                    integer_kernel(format, [groups, n, depth], arithmetic, version).unwrap();
+                kernel.skip_minus_one = true;
+                let integer = kernel.integer.unwrap();
+                let (block, bytes) = format.block();
+                let packed: Vec<_> = (0..groups * n * (depth / block) * bytes)
+                    .map(|i| ((i * 17 + 93) % 117) as u8)
+                    .collect();
+                let weights = Owned::u8(&[packed.len()], &packed);
+                let weight_view = weights.view();
+                let bank = crate::kernels::packed_bank::Prepared::new(
+                    PACKED_OP,
+                    "packed weights",
+                    &weight_view,
+                    &kernel.metadata,
+                )
+                .unwrap()
+                .read();
+                for tokens in [1, 131] {
+                    let ids: Vec<_> = (0..tokens)
+                        .flat_map(|token| match token % 5 {
+                            0 => [2, 2, 0, 1],
+                            1 => [1, -1, 2, -1],
+                            2 => [2, 0, 1, 2],
+                            3 => [0, 1, 1, -1],
+                            _ => [-1; 4],
+                        })
+                        .collect();
+                    let indices = Owned::i64(&[tokens, selections], &ids);
+                    let mut activations: Vec<_> = (0..tokens * slots * depth)
+                        .map(|i| ((i * 13 % 29) as f32 - 14.) * 0.125)
+                        .collect();
+                    for (token, rows) in activations.chunks_exact_mut(slots * depth).enumerate() {
+                        match token % 5 {
+                            1 => rows[depth..].fill(f32::NAN),
+                            4 => rows.fill(f32::NAN),
+                            _ => {}
+                        }
+                    }
+                    let x = Owned::f32(&[tokens, slots, depth], &activations);
+                    let inputs = [x.view(), weight_view, indices.view()];
+                    let mut y =
+                        Owned::f32(&[tokens, selections, n], &vec![f32::NAN; ids.len() * n]);
+                    let layout =
+                        packed_group_slot_layout(&kernel.metadata, &inputs, &[y.view_mut()])
+                            .unwrap();
+                    assert!(layout.lanes * layout.k >= 64 * 1024);
+                    let mut routes = vec![0; layout.routes];
+                    RouteSource::new(Op::GroupedMatMul { transposed: true }, &inputs[2])
+                        .unwrap()
+                        .copy_with_skip(groups, &mut routes, true)
+                        .unwrap();
+                    let rows = Rows::new(PACKED_OP, "X", &inputs[0]).unwrap();
+                    let mut snapshot = vec![0.; rows.scratch_len()];
+                    let mut quantized =
+                        vec![0; tokens * slots * integer.activation_bytes(depth).unwrap()];
+                    let mut flat = vec![f32::NAN; layout.lanes];
+                    for (dst, &expert) in flat.chunks_exact_mut(n).zip(&routes) {
+                        if expert == usize::MAX {
+                            dst.fill(0.);
+                        }
+                    }
+                    let mut ordered = flat.clone();
+                    assert!(
+                        !Packed::compute_integer::<false>(
+                            layout,
+                            integer,
+                            &bank,
+                            &rows,
+                            &mut snapshot,
+                            &mut quantized,
+                            &routes,
+                            slots,
+                            &mut flat,
+                        )
+                        .unwrap()
+                    );
+                    assert_eq!(
+                        Packed::compute_integer::<true>(
+                            layout,
+                            integer,
+                            &bank,
+                            &rows,
+                            &mut snapshot,
+                            &mut quantized,
+                            &routes,
+                            slots,
+                            &mut ordered,
+                        )
+                        .unwrap(),
+                        tokens > 1
+                    );
+                    assert!(flat.iter().all(|v| v.is_finite()));
+                    assert_ne!(flat[..n], flat[n..2 * n], "same expert, different slots");
+                    assert_eq!(
+                        bits(ordered),
+                        bits(flat.clone()),
+                        "{format:?}, tokens={tokens}"
+                    );
+                    kernel
+                        .execute_prepared(&inputs, &mut [y.view_mut()])
+                        .unwrap();
+                    assert_eq!(bits(y.to_f32()), bits(flat), "{format:?}, tokens={tokens}");
+                }
+            }
+        });
 }
 
 #[test]

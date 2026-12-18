@@ -1,15 +1,14 @@
 //! Sequence construction and scans: `Tile`, `Range`, `CumSum`, and `CumProd`.
 
 use nxrt_ep_api::standard_math::{Scan, validate};
+use nxrt_ep_api::tensor::host_tile::copy_tiled;
 use nxrt_ep_api::{EpError, Kernel, KernelFactory, Result, TensorMut, TensorView};
 use nxrt_ir::standard_math::Math;
 use nxrt_ir::{DataType, Node};
 
-use super::{
-    check_arity, elem_size, to_dense_bytes, to_dense_f32, to_dense_i64, view_may_overlap_output,
-    write_dense_bytes,
-};
-use crate::dtype::{ComputeDomain, NumericElem, byte_ranges_overlap, to_dense, write_dense};
+use super::{check_arity, to_dense_f32, to_dense_i64};
+use crate::dtype::{NumericElem, byte_ranges_overlap, to_dense, write_dense};
+use nxrt_ep_ops::arithmetic::ComputeDomain;
 
 const MIN_PARALLEL_SCAN_ELEMENTS: usize = if cfg!(miri) { 64 } else { 16 * 1024 };
 const SCAN_TILE_BYTES: usize = if cfg!(miri) { 128 } else { 32 * 1024 };
@@ -34,98 +33,6 @@ pub struct TileFactory;
 impl KernelFactory for TileFactory {
     fn create(&self, _: &Node, _: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
         Ok(Box::new(TileKernel))
-    }
-}
-
-/// Replicate an already-initialized `[dst, dst + tile_bytes)` slab `rep - 1`
-/// additional times in place via doubling `copy_nonoverlapping`.
-///
-/// # Safety
-/// `[dst, dst + tile_bytes)` must be initialized and `[dst, dst + tile_bytes * rep)`
-/// must be writable.
-#[inline]
-unsafe fn replicate_in_place(dst: *mut u8, tile_bytes: usize, rep: usize) {
-    let full_bytes = tile_bytes * rep;
-    let mut copied = tile_bytes;
-    while copied < full_bytes {
-        let chunk = copied.min(full_bytes - copied);
-        // SAFETY: `[dst, dst + chunk)` was already initialized in earlier
-        // iterations and is disjoint from `[dst + copied, dst + copied + chunk)`
-        // because `chunk <= copied`.
-        unsafe { std::ptr::copy_nonoverlapping(dst, dst.add(copied), chunk) };
-        copied += chunk;
-    }
-}
-
-/// Iteratively tile a dense row-major byte source into a disjoint dense
-/// row-major byte destination without intermediate allocations, recursion, or
-/// per-element divisions.
-///
-/// # Safety
-/// - `src` must be readable for the input byte length.
-/// - `dst` must be writable for the output byte length (need not be initialized)
-///   and disjoint from `src`.
-/// - `in_shape`, `repeats`, `in_stride_bytes`, and `out_stride_bytes` must all
-///   have length `active_rank` and accurately match the non-empty collapsed shapes.
-unsafe fn tile_dense_into_raw(
-    src: *const u8,
-    dst: *mut u8,
-    in_shape: &[usize],
-    repeats: &[usize],
-    in_stride_bytes: &[usize],
-    out_stride_bytes: &[usize],
-    unit_bytes: usize,
-) {
-    let active_rank = in_shape.len();
-    if active_rank == 0 {
-        // SAFETY: caller guarantees `src` and `dst` cover `unit_bytes` disjointly.
-        unsafe { std::ptr::copy_nonoverlapping(src, dst, unit_bytes) };
-        return;
-    }
-
-    let mut coords = vec![0usize; active_rank];
-    let mut src_ptrs = vec![src; active_rank];
-    let mut dst_ptrs = vec![dst; active_rank];
-    let mut depth = 0usize;
-
-    loop {
-        let cur_src = src_ptrs[depth];
-        let cur_dst = dst_ptrs[depth];
-        if depth + 1 == active_rank {
-            let tile_bytes = in_shape[depth] * out_stride_bytes[depth];
-            // SAFETY: innermost active axis's trailing suffix is contiguous in
-            // both `src` and the first tile of `dst`.
-            unsafe {
-                std::ptr::copy_nonoverlapping(cur_src, cur_dst, tile_bytes);
-                replicate_in_place(cur_dst, tile_bytes, repeats[depth]);
-            }
-            loop {
-                if depth == 0 {
-                    return;
-                }
-                depth -= 1;
-                coords[depth] += 1;
-                if coords[depth] < in_shape[depth] {
-                    // SAFETY: `coords[depth] < in_shape[depth]` stays within the
-                    // validated source and destination slabs.
-                    src_ptrs[depth + 1] =
-                        unsafe { src_ptrs[depth].add(coords[depth] * in_stride_bytes[depth]) };
-                    dst_ptrs[depth + 1] =
-                        unsafe { dst_ptrs[depth].add(coords[depth] * out_stride_bytes[depth]) };
-                    depth += 1;
-                    break;
-                }
-                let finished_tile = in_shape[depth] * out_stride_bytes[depth];
-                // SAFETY: all `in_shape[depth]` sub-slabs of the first tile at
-                // `depth` are now materialized.
-                unsafe { replicate_in_place(dst_ptrs[depth], finished_tile, repeats[depth]) };
-            }
-        } else {
-            coords[depth] = 0;
-            src_ptrs[depth + 1] = cur_src;
-            dst_ptrs[depth + 1] = cur_dst;
-            depth += 1;
-        }
     }
 }
 
@@ -173,148 +80,8 @@ impl Kernel for TileKernel {
             })?;
             repeats.push(rep);
         }
-        if output.dtype != x.dtype {
-            return Err(EpError::KernelFailed(format!(
-                "Tile: output dtype {:?} must match input dtype {:?}",
-                output.dtype, x.dtype
-            )));
-        }
-        let esize = elem_size(x.dtype)?;
-        let out_shape = output.shape;
-        if out_shape.len() != x.shape.len() {
-            return Err(EpError::KernelFailed(format!(
-                "Tile: output shape {out_shape:?} rank does not match input shape {:?}",
-                x.shape
-            )));
-        }
-        for (axis, ((&o, &d), &r)) in out_shape.iter().zip(x.shape).zip(&repeats).enumerate() {
-            let expected = d.checked_mul(r).ok_or_else(|| {
-                EpError::KernelFailed(format!(
-                    "Tile: output dimension overflow on axis {axis} ({d} * {r}); reduce repeats or input shape"
-                ))
-            })?;
-            if o != expected {
-                return Err(EpError::KernelFailed(format!(
-                    "Tile: output shape {out_shape:?} does not match expected extent {expected} on axis {axis} (input {d} * repeat {r})"
-                )));
-            }
-        }
-        if out_shape.contains(&0) {
-            return Ok(());
-        }
-
-        // Verify byte counts fit in addressable memory before pointer math.
-        let out_elems = out_shape.iter().try_fold(1usize, |acc, &d| {
-            acc.checked_mul(d).ok_or_else(|| {
-                EpError::KernelFailed(format!(
-                    "Tile: output shape {out_shape:?} overflows element count; reduce dimensions"
-                ))
-            })
-        })?;
-        let out_bytes = out_elems.checked_mul(esize).ok_or_else(|| {
-            EpError::KernelFailed(format!(
-                "Tile: output byte count overflow ({out_elems} * {esize}); reduce dimensions"
-            ))
-        })?;
-        let _in_bytes = x
-            .shape
-            .iter()
-            .try_fold(1usize, |acc, &d| acc.checked_mul(d))
-            .and_then(|n| n.checked_mul(esize))
-            .ok_or_else(|| {
-                EpError::KernelFailed(format!(
-                    "Tile: input shape {:?} byte count overflows; reduce dimensions",
-                    x.shape
-                ))
-            })?;
-
-        // Drop no-op singleton axes (`dim == 1 && rep == 1`) and coalesce
-        // trailing `rep == 1` axes into one contiguous `unit_bytes` block.
-        let mut eff_in = Vec::with_capacity(x.shape.len());
-        let mut eff_rep = Vec::with_capacity(repeats.len());
-        let mut eff_out = Vec::with_capacity(out_shape.len());
-        for ((&d, &r), &o) in x.shape.iter().zip(&repeats).zip(out_shape) {
-            if d == 1 && r == 1 {
-                continue;
-            }
-            eff_in.push(d);
-            eff_rep.push(r);
-            eff_out.push(o);
-        }
-        let trailing_ones = eff_rep.iter().rev().take_while(|&&r| r == 1).count();
-        let active_rank = eff_in.len() - trailing_ones;
-        let unit_elems: usize = eff_in[active_rank..].iter().product();
-        let unit_bytes = unit_elems * esize;
-
-        let mut in_stride_bytes = vec![0usize; active_rank];
-        let mut out_stride_bytes = vec![0usize; active_rank];
-        if active_rank > 0 {
-            in_stride_bytes[active_rank - 1] = unit_bytes;
-            out_stride_bytes[active_rank - 1] = unit_bytes;
-            for d in (0..active_rank - 1).rev() {
-                in_stride_bytes[d] = in_stride_bytes[d + 1] * eff_in[d + 1];
-                out_stride_bytes[d] = out_stride_bytes[d + 1] * eff_out[d + 1];
-            }
-        }
-
-        // Borrow `x` zero-copy when contiguous and disjoint from a contiguous
-        // `output`; otherwise materialize a single dense source snapshot.
-        let direct_output = output.is_contiguous();
-        let owned_src =
-            if x.is_contiguous() && (!direct_output || !view_may_overlap_output(x, output)) {
-                None
-            } else {
-                Some(to_dense_bytes(x)?)
-            };
-        let src_ptr = match &owned_src {
-            Some(buf) => buf.as_ptr(),
-            None => x.data_ptr::<u8>(),
-        };
-
-        if direct_output {
-            // SAFETY: `src_ptr` covers the validated dense input and is disjoint
-            // from `output` (either snapshot-owned or proven by `view_may_overlap_output`);
-            // `output` is validated, host-accessible, contiguous, and covers `out_bytes`.
-            unsafe {
-                tile_dense_into_raw(
-                    src_ptr,
-                    output.data_ptr_mut::<u8>(),
-                    &eff_in[..active_rank],
-                    &eff_rep[..active_rank],
-                    &in_stride_bytes,
-                    &out_stride_bytes,
-                    unit_bytes,
-                );
-            }
-            Ok(())
-        } else {
-            if out_bytes > isize::MAX as usize {
-                return Err(EpError::KernelFailed(format!(
-                    "Tile: strided output staging buffer ({out_bytes} bytes) exceeds allocation limit"
-                )));
-            }
-            let mut dense_out = Vec::new();
-            dense_out.try_reserve_exact(out_bytes).map_err(|_| {
-                EpError::KernelFailed(format!(
-                    "Tile: failed to allocate {out_bytes} bytes for strided output"
-                ))
-            })?;
-            dense_out.resize(out_bytes, 0u8);
-            // SAFETY: `dense_out` is a fresh uniquely-owned buffer of `out_bytes`
-            // disjoint from `src_ptr`.
-            unsafe {
-                tile_dense_into_raw(
-                    src_ptr,
-                    dense_out.as_mut_ptr(),
-                    &eff_in[..active_rank],
-                    &eff_rep[..active_rank],
-                    &in_stride_bytes,
-                    &out_stride_bytes,
-                    unit_bytes,
-                );
-            }
-            write_dense_bytes(output, &dense_out)
-        }
+        // SAFETY: The kernel caller supplies live backing for both views.
+        unsafe { copy_tiled(x, &repeats, output) }
     }
     fn supports_strided_input(&self, _: usize) -> bool {
         true
@@ -482,7 +249,7 @@ fn write_range_values<T: RangeLeBytes>(
     for i in 0..count {
         elem(i).push_le_bytes(&mut bytes);
     }
-    write_dense_bytes(output, &bytes)
+    super::write_dense_bytes(output, &bytes)
 }
 
 fn execute_range(
@@ -585,19 +352,9 @@ fn execute_range(
             let start = i64::from(to_dense::<i16>(&inputs[0])?[0]);
             let limit = i64::from(to_dense::<i16>(&inputs[1])?[0]);
             let delta = i64::from(to_dense::<i16>(&inputs[2])?[0]);
-            if delta == 0 {
-                return Err(EpError::KernelFailed(
-                    "Range: delta must not be zero".into(),
-                ));
-            }
-            let count = int_range_count(start, limit, delta)?;
-            if count > 0 {
-                let last = start as i128 + (count - 1) as i128 * delta as i128;
-                i16::try_from(last)
-                    .map_err(|_| EpError::KernelFailed("Range: value overflow".into()))?;
-            }
-            write_range_values::<i16>(&mut outputs[0], count, |i| {
-                (start as i128 + i as i128 * delta as i128) as i16
+            let mut values = integer_range_values(start, limit, delta)?;
+            write_range_values::<i16>(&mut outputs[0], values.len(), |_| {
+                values.next().expect("one output per Range value") as i16
             })
         }
         DataType::Int64 => {
@@ -606,19 +363,9 @@ fn execute_range(
                 to_dense_i64(&inputs[1])?[0],
                 to_dense_i64(&inputs[2])?[0],
             );
-            if delta == 0 {
-                return Err(EpError::KernelFailed(
-                    "Range: delta must not be zero".into(),
-                ));
-            }
-            let count = int_range_count(start, limit, delta)?;
-            if count > 0 {
-                let last = start as i128 + (count - 1) as i128 * delta as i128;
-                i64::try_from(last)
-                    .map_err(|_| EpError::KernelFailed("Range: value overflow".into()))?;
-            }
-            write_range_values::<i64>(&mut outputs[0], count, |i| {
-                (start as i128 + i as i128 * delta as i128) as i64
+            let mut values = integer_range_values(start, limit, delta)?;
+            write_range_values::<i64>(&mut outputs[0], values.len(), |_| {
+                values.next().expect("one output per Range value")
             })
         }
         DataType::Int32 => {
@@ -627,19 +374,9 @@ fn execute_range(
                 to_dense_i64(&inputs[1])?[0],
                 to_dense_i64(&inputs[2])?[0],
             );
-            if delta == 0 {
-                return Err(EpError::KernelFailed(
-                    "Range: delta must not be zero".into(),
-                ));
-            }
-            let count = int_range_count(start, limit, delta)?;
-            if count > 0 {
-                let last = start as i128 + (count - 1) as i128 * delta as i128;
-                i32::try_from(last)
-                    .map_err(|_| EpError::KernelFailed("Range: value overflow".into()))?;
-            }
-            write_range_values::<i32>(&mut outputs[0], count, |i| {
-                (start as i128 + i as i128 * delta as i128) as i32
+            let mut values = integer_range_values(start, limit, delta)?;
+            write_range_values::<i32>(&mut outputs[0], values.len(), |_| {
+                values.next().expect("one output per Range value") as i32
             })
         }
         dtype => Err(EpError::KernelFailed(format!(
@@ -1304,8 +1041,12 @@ fn double_range_count(start: f64, limit: f64, delta: f64) -> Result<usize> {
     }
     Ok(count.max(0.0) as usize)
 }
-fn int_range_count(start: i64, limit: i64, delta: i64) -> Result<usize> {
-    nxrt_ir::range::integer_len(start, limit, delta)
+fn integer_range_values(
+    start: i64,
+    limit: i64,
+    delta: i64,
+) -> Result<impl ExactSizeIterator<Item = i64>> {
+    nxrt_ep_ops::range::integer_values(start, limit, delta)
         .map_err(|reason| EpError::KernelFailed(reason.into()))
 }
 

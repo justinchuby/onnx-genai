@@ -107,7 +107,7 @@ native-cuda = [
 # nxrt-native CUDA kernel crate (`nxrt-ep-cuda`) or the native backend.
 # This is what the ONNX Runtime-backed `nxrt` wheel builds with; GPU comes
 # from the `onnxruntime-gpu` runtime wheel (installed via the `[cuda]` extra).
-ort-cuda = ["nxrt-ort/cuda"]
+ort-cuda = ["nxrt-ort/cuda", "nxrt-cuda-memory/cudart"]
 # CUDA API version passthroughs. Use `--no-default-features` and enable exactly
 # one of these when overriding the default CUDA 13.0 binding set.
 cuda-12060 = [

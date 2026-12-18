@@ -26,6 +26,10 @@ fn weight_blocks(format: KFormat, blocks: usize, seed: u64) -> Vec<u8> {
             block[at..at + 2].copy_from_slice(&half::f16::from_f32(value).to_le_bytes())
         };
         match format {
+            KFormat::Q2K => {
+                put(80, 0.003 + 0.01 * rng.unit().abs());
+                put(82, 0.002 + 0.01 * rng.unit().abs());
+            }
             KFormat::Q4K | KFormat::Q5K => {
                 put(0, 0.003 + 0.01 * rng.unit().abs());
                 put(2, 0.002 + 0.01 * rng.unit().abs());
@@ -38,6 +42,7 @@ fn weight_blocks(format: KFormat, blocks: usize, seed: u64) -> Vec<u8> {
 
 fn decoded(format: KFormat, weights: &[u8]) -> Vec<f32> {
     let block_format = match format {
+        KFormat::Q2K => BlockFormat::Onnx(Format::Q2K),
         KFormat::Q4K => BlockFormat::Onnx(Format::Q4K),
         KFormat::Q5K => BlockFormat::Q5K,
         KFormat::Q6K => BlockFormat::Q6K,
@@ -56,12 +61,7 @@ fn decoded(format: KFormat, weights: &[u8]) -> Vec<f32> {
 fn quantized(values: &[f32]) -> Vec<u8> {
     let blocks = values.len().div_ceil(QK_K);
     let mut bytes = vec![0xa5; blocks * ACTIVATION_BYTES];
-    for (chunk, target) in values
-        .chunks(QK_K)
-        .zip(bytes.chunks_exact_mut(ACTIVATION_BYTES))
-    {
-        quantize_block(chunk, target);
-    }
+    quantize_row(0, values, &mut bytes).unwrap();
     bytes
 }
 
@@ -89,6 +89,20 @@ fn packed_scale_unpack_matches_per_index_reference() {
 
 /// Independent ggml-layout encoders: quant values, scales and minimums are
 /// chosen directly, so the oracle never consults the kernel's decoders.
+fn encode_q2_k(d: f32, dmin: f32, scales: [u8; 16], mins: [u8; 16], q: &[u8]) -> Vec<u8> {
+    let mut block = vec![0u8; Q2_K_BYTES];
+    for (i, (&s, &m)) in scales.iter().zip(&mins).enumerate() {
+        block[i] = s | (m << 4);
+    }
+    for (index, &value) in q.iter().enumerate() {
+        let (half, quarter, lane) = (index / 128, index % 128 / 32, index % 32);
+        block[16 + half * 32 + lane] |= value << (2 * quarter);
+    }
+    block[80..82].copy_from_slice(&half::f16::from_f32(d).to_le_bytes());
+    block[82..84].copy_from_slice(&half::f16::from_f32(dmin).to_le_bytes());
+    block
+}
+
 fn encode_q4_k(d: f32, dmin: f32, scales: [u8; 8], mins: [u8; 8], q: &[u8]) -> Vec<u8> {
     let mut block = vec![0u8; Q4_K_BYTES];
     block[0..2].copy_from_slice(&half::f16::from_f32(d).to_le_bytes());
@@ -123,8 +137,19 @@ fn encode_q6_k(d: f32, scales: [i8; 16], q: &[u8]) -> Vec<u8> {
 /// ggml dot semantics computed per element in exact integers, combined
 /// with the documented f32 order (row sums start from +0).
 fn oracle(format: KFormat, weight: &[u8], q: &[u8], params: &[i32], activation: &[u8]) -> f32 {
+    let activation: &ActivationBlock = activation.try_into().unwrap();
     let codes = |i: usize| i64::from(activation[4 + i] as i8);
     match format {
+        KFormat::Q2K => {
+            let scaled: i64 = (0..QK_K)
+                .map(|i| i64::from(params[i / 16]) * i64::from(q[i]) * codes(i))
+                .sum();
+            let minimum: i64 = (0..QK_K)
+                .map(|i| i64::from(params[16 + i / 16]) * codes(i))
+                .sum();
+            let d = activation_scale(activation);
+            0. + ((d * f16(weight, 80)) * scaled as f32 - (d * f16(weight, 82)) * minimum as f32)
+        }
         KFormat::Q4K | KFormat::Q5K => {
             let (scales, mins) = (&params[..8], &params[8..]);
             let scaled: i64 = (0..QK_K)
@@ -167,6 +192,15 @@ fn extreme_blocks_match_independent_integer_oracle_on_every_dispatch() {
             [63, 0, 9, 40, 63, 1, 22, 33],
         ),
     ];
+    let q2_cases: [(Vec<u8>, [u8; 16], [u8; 16]); 3] = [
+        (vec![3; QK_K], [15; 16], [0; 16]),
+        (vec![0; QK_K], [0; 16], [15; 16]),
+        (
+            (0..QK_K).map(|_| (rng.next() % 4) as u8).collect(),
+            core::array::from_fn(|i| i as u8),
+            core::array::from_fn(|i| 15 - i as u8),
+        ),
+    ];
     let q6_cases: [(Vec<u8>, [i8; 16]); 3] = [
         (vec![63; QK_K], [127; 16]),
         (vec![0; QK_K], [-128; 16]),
@@ -191,6 +225,15 @@ fn extreme_blocks_match_independent_integer_oracle_on_every_dispatch() {
                 "{format:?} dispatch vs oracle"
             );
         };
+        for (q, scales, mins) in &q2_cases {
+            let weight = encode_q2_k(0.75, 0.375, *scales, *mins, q);
+            let params: Vec<i32> = scales.iter().chain(mins).map(|&v| i32::from(v)).collect();
+            check(
+                KFormat::Q2K,
+                &weight,
+                oracle(KFormat::Q2K, &weight, q, &params, &activation),
+            );
+        }
         for (q, scales, mins) in &q4_cases {
             let weight = encode_q4_k(0.75, 0.375, *scales, *mins, q);
             let params: Vec<i32> = scales.iter().chain(mins).map(|&v| i32::from(v)).collect();
@@ -213,57 +256,105 @@ fn extreme_blocks_match_independent_integer_oracle_on_every_dispatch() {
 }
 
 #[test]
+fn q2_k_accumulates_weight_blocks_in_k_order() {
+    let (codes, scales, minimums) = ([3; QK_K], [15; 16], [0; 16]);
+    let weight = encode_q2_k(0.75, 0.375, scales, minimums, &codes);
+    let params: [i32; 32] = core::array::from_fn(|i| if i < 16 { 15 } else { 0 });
+    let values = [1e20, 1., -1e20].map(|value| [value; QK_K]).concat();
+    let activation = quantized(&values);
+    let block = |i: usize| {
+        oracle(
+            KFormat::Q2K,
+            &weight,
+            &codes,
+            &params,
+            &activation[i * ACTIVATION_BYTES..][..ACTIVATION_BYTES],
+        )
+    };
+    let (a, b, c) = (block(0), block(1), block(2));
+    let expected = a + b + c;
+    assert_ne!(expected, (a + c) + b, "fixture must detect reordering");
+    let actual = KFormat::Q2K.row_dot()(&weight.repeat(3), &activation);
+    assert_eq!(actual.to_bits(), expected.to_bits());
+}
+
+#[test]
 fn activation_scale_follows_first_signed_maximum_and_extremes() {
     let first_negative = quantized(&[-2., 2., 1.]);
-    assert_eq!(activation_scale(&first_negative), 1. / (-127f32 / -2.));
+    let scale = |bytes: &[u8]| Q8KBlock::from_bytes(bytes).unwrap().scale();
+    assert_eq!(scale(&first_negative), 1. / (-127f32 / -2.));
     assert_eq!(first_negative[4] as i8, -127);
     assert_eq!(first_negative[5] as i8, 127);
     let first_positive = quantized(&[2., -2., 1.]);
-    assert_eq!(activation_scale(&first_positive), 1. / (-127. / 2.));
+    assert_eq!(scale(&first_positive), 1. / (-127. / 2.));
     assert_eq!(first_positive[4] as i8, -127);
     assert_eq!(first_positive[5] as i8, 127);
-    assert_eq!(first_positive[6] as i8, nearest_int(-63.5) as i8);
+    assert_eq!(first_positive[6] as i8, -64);
     let huge = quantized(&[f32::MAX, -f32::MAX / 2.]);
-    assert!(activation_scale(&huge).is_finite());
+    assert!(scale(&huge).is_finite());
     assert_eq!(huge[4] as i8, -127);
-    assert_eq!(huge[5] as i8, nearest_int(63.5) as i8);
+    assert_eq!(huge[5] as i8, 64);
     // Outside ggml's nearest_int range: a maximum below 127/f32::MAX
     // overflows iscale, and q8_k explicitly stores the all-zero block.
     let tiny = quantized(&[f32::MIN_POSITIVE, -f32::MIN_POSITIVE, 0.]);
-    assert_eq!(activation_scale(&tiny), 0.);
-    assert!(tiny[4..4 + QK_K + 32].iter().all(|&b| b == 0));
+    assert_eq!(tiny, [0; ACTIVATION_BYTES]);
 }
 
 #[test]
 fn quantization_matches_ggml_q8_k_reference() {
-    let mut values = vec![0f32; QK_K];
-    values[3] = -2.;
-    values[7] = 2.;
-    values[8] = 1.;
-    values[9] = 0.5 * 2. / 127.;
-    values[10] = 1.5 * 2. / 127.;
-    values[20] = -1.;
-    let block = quantized(&values);
-    let d = f32::from_le_bytes(block[..4].try_into().unwrap());
-    assert_eq!(d, 1. / (-127f32 / -2.));
-    let codes: Vec<i8> = block[4..4 + QK_K].iter().map(|&b| b as i8).collect();
-    assert_eq!(codes[3], -127);
-    assert_eq!(codes[7], 127);
-    assert_eq!(codes[8], nearest_int(63.5f32) as i8);
-    assert_eq!(nearest_int(63.5), 64);
-    assert_eq!(nearest_int(62.5), 62);
-    assert_eq!(nearest_int(-0.5), 0);
-    assert_eq!(codes[20], nearest_int(-63.5) as i8);
-    let first_sum: i32 = codes[..16].iter().map(|&c| i32::from(c)).sum();
-    assert_eq!(activation_sum(&block, 0), first_sum);
-    assert_eq!(activation_sum(&block, 1), i32::from(codes[20]));
-    let zero = quantized(&[0.; 40]);
-    assert!(zero.iter().all(|&b| b == 0), "zero and padded lanes clear");
+    let mut values = vec![0f32; 2 * QK_K + 21];
+    values[3] = -127.;
+    values[7..12].copy_from_slice(&[127., 63.5, 62.5, -0.5, 1.5]);
+    values[20] = -63.5;
+    values[2 * QK_K + 20] = 127.;
+    let bytes = quantized(&values);
+    let mut scalar = vec![0x5a; bytes.len()];
+    codec::encode_row(&values, &mut scalar).unwrap();
+    assert_eq!(bytes, scalar, "dispatch must preserve the scalar wire bits");
+
+    let blocks = activation_blocks(&bytes);
+    let block = Q8KBlock::from_array(&blocks[0]);
+    assert_eq!(block.scale().to_bits(), 1f32.to_bits());
+    assert_eq!(block.codes()[3], -127);
+    assert_eq!(&block.codes()[7..12], &[127, 64, 62, 0, 2]);
+    assert_eq!(block.codes()[20], -64);
+    assert_eq!((block.group_sum(0), block.group_sum(1)), (128, -64));
+    assert_eq!(blocks[1], [0; ACTIVATION_BYTES]);
+    let tail = Q8KBlock::from_array(&blocks[2]);
+    assert_eq!(tail.codes()[20], -127);
+    assert!(tail.codes()[21..].iter().all(|&code| code == 0));
+}
+
+#[test]
+fn parallel_activation_preparation_matches_scalar_rows_and_reports_bad_column() {
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(2)
+        .build()
+        .unwrap()
+        .install(|| {
+            assert!(crate::task_runtime::caller_has_standard_fp_mode());
+            let (rows, k) = (8, 4097usize);
+            let stride = k.div_ceil(QK_K) * ACTIVATION_BYTES;
+            let mut input: Vec<f32> = (0..rows * k).map(|i| (i % 511) as f32 - 255.).collect();
+            let mut actual = vec![0xa5; rows * stride];
+            let mut expected = vec![0x5a; rows * stride];
+            for (values, target) in input.chunks_exact(k).zip(expected.chunks_exact_mut(stride)) {
+                codec::encode_row(values, target).unwrap();
+            }
+            assert_eq!(
+                prepare_activations(&input, rows, k, &mut actual).unwrap(),
+                expected
+            );
+
+            input[6 * k + 257] = f32::NEG_INFINITY;
+            let error = prepare_activations(&input, rows, k, &mut actual).unwrap_err();
+            assert!(error.to_string().contains("row 6 column 257 is non-finite"));
+        });
 }
 
 #[test]
 fn integer_dots_match_decoded_reference_and_avx2_is_bit_identical() {
-    for format in [KFormat::Q4K, KFormat::Q5K, KFormat::Q6K] {
+    for format in [KFormat::Q2K, KFormat::Q4K, KFormat::Q5K, KFormat::Q6K] {
         for (seed, blocks) in [(1, 1), (2, 3), (3, 8)] {
             let weights = weight_blocks(format, blocks, seed);
             let mut rng = Lcg(seed + 100);
@@ -279,7 +370,7 @@ fn integer_dots_match_decoded_reference_and_avx2_is_bit_identical() {
             let mut expected = 0f64;
             let mut magnitude = 0f64;
             for (index, &w) in weight.iter().enumerate() {
-                let block = &activations[index / QK_K * ACTIVATION_BYTES..];
+                let block = &activation_blocks(&activations)[index / QK_K];
                 let a =
                     f64::from(activation_scale(block)) * f64::from(block[4 + index % QK_K] as i8);
                 expected += f64::from(w) * a;
@@ -296,18 +387,22 @@ fn integer_dots_match_decoded_reference_and_avx2_is_bit_identical() {
 
 #[test]
 fn projection_handles_rows_bias_partial_k_and_rejects_non_finite() {
-    // Two shards of N=11 features: tiled features plus per-row tails at
-    // both a zero and a non-zero shard offset.
+    // N=11 uses one shard; N=23 uses 16 + 7, with a tile and a row tail
+    // in the second shard.
     rayon::ThreadPoolBuilder::new()
         .num_threads(2)
         .build()
         .unwrap()
-        .install(projection_handles_rows_bias_partial_k_and_rejects_non_finite_body);
+        .install(|| {
+            for n in [11, 23] {
+                projection_handles_rows_bias_partial_k_and_rejects_non_finite_body(n);
+            }
+        });
 }
 
 #[test]
 fn tiled_dots_are_bit_identical_to_single_row_dots() {
-    for format in [KFormat::Q4K, KFormat::Q6K] {
+    for format in [KFormat::Q2K, KFormat::Q4K, KFormat::Q6K] {
         for (seed, blocks) in [(11, 1), (12, 3), (13, 8)] {
             let stride = blocks * format.bytes();
             let weights = weight_blocks(format, TILE * blocks, seed);
@@ -332,12 +427,76 @@ fn tiled_dots_are_bit_identical_to_single_row_dots() {
     }
 }
 
-fn projection_handles_rows_bias_partial_k_and_rejects_non_finite_body() {
+#[test]
+fn q2_k_dots_preserve_signed_wire_codes_and_per_row_truncation() {
+    let format = KFormat::Q2K;
+    let codes = [
+        [0; QK_K],
+        [i8::MIN; QK_K],
+        std::array::from_fn(|i| if i % 2 == 0 { i8::MIN } else { i8::MAX }),
+        std::array::from_fn(|i| (i * 73 + i / codec::GROUP_ELEMENTS * 11) as i8),
+    ];
+    for blocks in [1, 2, 9] {
+        let mut weights: [Vec<u8>; TILE] =
+            std::array::from_fn(|lane| weight_blocks(format, blocks, 17 + lane as u64));
+        for block in weights[0].chunks_exact_mut(Q2_K_BYTES) {
+            block[..80].fill(0xff);
+        }
+        for row in &mut weights {
+            row.insert(0, 0xa5);
+            row.push(0xa5);
+        }
+        let rows = weights.each_ref().map(|row| &row[1..]);
+        let unequal_rows = [
+            &rows[0][..(blocks - 1) * Q2_K_BYTES + 1],
+            rows[1],
+            &[],
+            rows[3],
+        ];
+        for (pattern, codes) in codes.iter().enumerate() {
+            let mut activation = vec![0xa5];
+            for block in 0..blocks {
+                let d = [0.125f32, -0.035, 0.0025][block % 3];
+                activation.extend_from_slice(&d.to_le_bytes());
+                activation.extend(codes.iter().map(|&code| code as u8));
+                for group in codes.chunks_exact(codec::GROUP_ELEMENTS) {
+                    let sum: i16 = group.iter().map(|&code| i16::from(code)).sum();
+                    activation.extend_from_slice(&sum.to_le_bytes());
+                }
+            }
+            activation.push(0xa5);
+            let activation = &activation[1..];
+            let short_activation = &activation[..(blocks - 1) * ACTIVATION_BYTES + 1];
+            for (case, rows, activation) in [
+                ("matched", rows, activation),
+                ("short activation", rows, short_activation),
+                ("unequal weights", unequal_rows, activation),
+            ] {
+                let expected = rows.map(|row| q2_k_row_scalar(row, activation).to_bits());
+                assert_eq!(
+                    format.tile_dot()(rows, activation).map(f32::to_bits),
+                    expected,
+                    "{case}: tile blocks={blocks}, pattern={pattern}"
+                );
+                for (lane, row) in rows.into_iter().enumerate() {
+                    assert_eq!(
+                        format.row_dot()(row, activation).to_bits(),
+                        expected[lane],
+                        "{case}: row blocks={blocks}, pattern={pattern}, lane={lane}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn projection_handles_rows_bias_partial_k_and_rejects_non_finite_body(n: usize) {
     use super::super::{ActivationArithmetic, PackedProjectionPlan};
-    let (rows, k, n) = (3usize, 300usize, 11usize);
+    let (rows, k) = (3usize, 300usize);
     let blocks = k.div_ceil(QK_K);
-    for format in [KFormat::Q4K, KFormat::Q5K, KFormat::Q6K] {
+    for format in [KFormat::Q2K, KFormat::Q4K, KFormat::Q5K, KFormat::Q6K] {
         let block_format = match format {
+            KFormat::Q2K => BlockFormat::parse_projection(Format::Q2K.name()).unwrap(),
             KFormat::Q4K => BlockFormat::Onnx(Format::Q4K),
             KFormat::Q5K => BlockFormat::Q5K,
             KFormat::Q6K => BlockFormat::Q6K,
@@ -350,7 +509,7 @@ fn projection_handles_rows_bias_partial_k_and_rejects_non_finite_body() {
         let plan = PackedProjectionPlan::for_current_pool(ActivationArithmetic::Q8K);
         let layout = plan.layout(rows, k, n).unwrap();
         let mut backing = vec![91f32; layout.bytes() / 4];
-        let mut actual = vec![37f32; rows * n];
+        let mut actual = vec![f32::NAN; rows * n];
         let mut scratch =
             super::super::super::decoded_projection::ProjectionScratch::test_binding(&mut backing);
         plan.project(

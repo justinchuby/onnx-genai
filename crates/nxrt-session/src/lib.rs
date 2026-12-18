@@ -36,7 +36,7 @@ pub use error::SessionError;
 pub use executor::{
     ActivationMemoryPlanStats, CacheStats, CaptureDecline, CaptureDeclineReport, CapturePathKind,
     ControlFlowStats, DeviceAllocationCounts, DeviceGraphCaptureResult, ExecutionProviderDecline,
-    ExecutionProviderFallbackReport, HostArenaTicket, NativeGraphCompiler, SeamReason,
+    ExecutionProviderFallbackReport, HostArenaTicket, SeamReason,
 };
 pub use nxrt_cost_model::{
     DynamicShapeSupport, EpHardwareProfile, ExecutionPhase, MemoryTopology, PhaseKind,
@@ -66,77 +66,64 @@ pub mod diagnostics {
 pub use nxrt_ep_api::DeviceBuffer;
 pub use nxrt_ep_api::DeviceGraphSlot;
 pub use nxrt_ep_api::WorkspaceRequirement;
+pub use nxrt_executor::{
+    DeviceBindingOutputs, SessionBufferAllocation, SessionBufferStorage, SessionOutput,
+    WorkspaceBounds, WorkspacePreparationReport,
+};
 pub use nxrt_loader::OnnxLoadLimits;
-pub use workspace::{WorkspaceBounds, WorkspacePreparationReport};
+#[cfg(test)]
+mod selected_sibling_tests;
+mod session_build;
+mod session_plan;
 mod shape_specialization;
 mod sibling_storage;
 pub use sibling_storage::{HostExecutorFunding, SiblingStoragePolicy};
 mod cpu_workers;
 #[cfg(test)]
 mod load_limit_tests;
-mod node_execution_state;
-pub use node_execution_state::{NodeExecutionStateGraphStep, NodeExecutionStatePath};
-mod workspace;
 pub use cpu_workers::CpuWorkerPlan;
 pub use external_tensor_binding::ExternalTensorBinding;
+pub use nxrt_executor::{
+    NodeExecutionStateGraphStep, NodeExecutionStatePath, NodeStateVisitResult,
+};
 pub use nxrt_loader::{
     EpContextDumpConfig, EpContextPartition, Model as EncoderModel, ModelMetadata,
 };
 pub use plugin_provider::PluginExecutionProvider;
 pub mod plugin_interop {
     //! Low-level native execution-provider plugin ABI and host-staging interop.
-    pub use crate::plugin_provider::{
-        ExternalDeviceInvocation, is_plugin_fused_node, plugin_host_kv_tail_rows,
-        plugin_host_retained_kv_tail_rows, plugin_shape_graph, plugin_supports_host_alias,
-    };
-    #[cfg(feature = "staged-kv-tail-test-probe")]
-    pub use crate::plugin_provider::{
-        plugin_staged_caller_sized_kv_tail_rows_for_test, plugin_uses_kernel_sized_outputs_for_test,
-    };
+    pub use crate::plugin_provider::ExternalDeviceInvocation;
     pub use nxrt_ep_api::abi::{
         HostPluginPlacement, NativePluginProfile, NativePluginSpec, PluginDeviceEnumeration,
         PluginDeviceFactory, PluginDeviceGeometry, PluginDeviceInput, PluginDeviceOutput,
         PluginDeviceTensor, PluginOutputDisposition, PreparedDeviceInvocation,
-        StrictDevicePluginSpec,
+        StrictDevicePluginSpec, is_plugin_fused_node, plugin_host_kv_tail_rows,
+        plugin_host_retained_kv_tail_rows, plugin_shape_graph, plugin_supports_host_alias,
+    };
+    #[cfg(feature = "staged-kv-tail-test-probe")]
+    pub use nxrt_ep_api::abi::{
+        plugin_staged_caller_sized_kv_tail_rows_for_test, plugin_uses_kernel_sized_outputs_for_test,
     };
 }
-pub use tensor::{
+pub use nxrt_tensor::{
     DeviceBindingTransferStats, DeviceIoBinding, ExternalMemorySpec, HostTensorAllocator,
-    PendingHostTensor, PersistentInputBacking, Tensor, cpu_allocator,
+    PendingHostTensor, PersistentInputBacking, Tensor, TensorError,
 };
-/// Device-bound graph outputs, stored inline for the common fixed-output case.
-pub type DeviceBindingOutputs = smallvec::SmallVec<[Option<Tensor>; 16]>;
-
-/// Which primary-executor container currently retains a managed buffer.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum SessionBufferStorage {
-    Resident,
-    Shared,
-}
-/// A partial, borrowed observation of one primary-executor buffer handle.
-/// Aliases may report the same identity. Buffer bytes are capacity, not a quota
-/// charge; only the process manager can report actual accounting/lifecycle.
-#[derive(Clone, Copy, Debug)]
-pub struct SessionBufferAllocation<'a> {
-    pub value: nxrt_ir::ValueId,
-    pub name: Option<&'a str>,
-    pub allocation: nxrt_memory_api::AllocationIdentity,
-    pub buffer_bytes: usize,
-    pub storage: SessionBufferStorage,
-}
-
+pub use session_build::cpu_allocator;
 mod epcontext;
 pub mod epcontext_cache;
-mod executor;
+use nxrt_executor::selected as executor;
 mod external_tensor_binding;
 mod fp16_decode;
 pub mod hetero;
-mod input;
 pub mod placement;
 mod plugin_provider;
-pub mod sequence;
-mod tensor;
-pub use input::HostTensorRef;
+pub use nxrt_ep_api::HostTensorRef;
+pub use nxrt_tensor::sequence;
+pub(crate) use nxrt_tensor::tensor;
+#[cfg(all(test, target_os = "macos"))]
+#[path = "tensor/mlx_input_backing_tests.rs"]
+mod mlx_input_backing_tests;
 
 fn trace_span(name: &'static str, cat: &'static str) -> Option<SpanGuard> {
     nxrt_tracer::global_context()
@@ -144,70 +131,7 @@ fn trace_span(name: &'static str, cat: &'static str) -> Option<SpanGuard> {
         .map(|trace| trace.span(name, cat))
 }
 
-/// A graph output produced by the runtime.
-#[derive(Debug)]
-pub enum SessionOutput {
-    Tensor(Tensor),
-    Sequence(sequence::SequenceValue),
-}
-
-impl SessionOutput {
-    pub fn as_tensor(&self) -> Option<&Tensor> {
-        match self {
-            Self::Tensor(tensor) => Some(tensor),
-            Self::Sequence(_) => None,
-        }
-    }
-
-    pub fn as_sequence(&self) -> Option<&sequence::SequenceValue> {
-        match self {
-            Self::Tensor(_) => None,
-            Self::Sequence(sequence) => Some(sequence),
-        }
-    }
-
-    pub fn into_tensor(self) -> Option<Tensor> {
-        match self {
-            Self::Tensor(tensor) => Some(tensor),
-            Self::Sequence(_) => None,
-        }
-    }
-
-    pub fn into_sequence(self) -> Option<sequence::SequenceValue> {
-        match self {
-            Self::Tensor(_) => None,
-            Self::Sequence(sequence) => Some(sequence),
-        }
-    }
-}
-
-/// Operator-set version associated with an operator dispatch failure.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum OpsetVersion {
-    /// The model declares this version for the operator's domain.
-    Known(u64),
-    /// The model has no opset import for the operator's domain.
-    Undeclared,
-}
-
-impl From<u64> for OpsetVersion {
-    fn from(version: u64) -> Self {
-        if version == u64::MAX {
-            Self::Undeclared
-        } else {
-            Self::Known(version)
-        }
-    }
-}
-
-impl std::fmt::Display for OpsetVersion {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Known(version) => version.fmt(f),
-            Self::Undeclared => f.write_str("<undeclared>"),
-        }
-    }
-}
+pub use nxrt_executor::OpsetVersion;
 
 mod error {
     use super::OpsetVersion;
@@ -280,6 +204,9 @@ mod error {
         #[error("invalid model dimension overrides: {0}")]
         InvalidDimensionOverrides(String),
 
+        #[error("invalid varying boundary extent: {0}")]
+        InvalidVaryingBoundaryExtent(String),
+
         #[error("unknown session option: {key}")]
         UnknownOption { key: String },
 
@@ -289,6 +216,11 @@ mod error {
             value: String,
             expected: String,
         },
+
+        #[error(
+            "standard ONNX opset conversion failed: {diagnostics}; correct the listed nodes or set opset_conversion=none to retain their source revisions"
+        )]
+        OpsetConversion { diagnostics: String },
 
         #[error("no model source: set a path or bytes on the builder")]
         NoModelSource,
@@ -324,6 +256,9 @@ mod error {
 
         #[error("the ordered provider cannot cover the whole graph: {reason}")]
         OrderedProviderDeclined { reason: String },
+
+        #[error(transparent)]
+        ExecutionPolicy(Box<dyn std::error::Error + Send + Sync>),
 
         #[error(
             "the heterogeneous executor cannot run this graph or API safely: \
@@ -396,6 +331,11 @@ mod error {
             readiness_epoch: u64,
             reason: String,
         },
+        #[error("cannot commit provider artifacts after staged buffer cleanup failed: {source}")]
+        ArtifactCommitCleanupFailed {
+            #[source]
+            source: nxrt_ep_api::EpError,
+        },
 
         #[error(
             "session build failed: {build}; exact provider-artifact rollback also failed: \
@@ -412,25 +352,8 @@ mod error {
         )]
         UnresolvedTensorType { value: String, dims: Vec<usize> },
 
-        #[error(
-            "tensor dimensions or storage geometry cannot be represented for value {value} (dims {dims:?}); reduce tensor dimensions or the requested storage extent"
-        )]
-        ShapeOverflow { value: String, dims: Vec<usize> },
-
-        /// A caller-supplied buffer cannot back the device binding it was
-        /// offered for.
-        #[error("external buffer for device binding '{binding}' cannot be used: {reason}")]
-        ExternalBuffer { binding: String, reason: String },
-
-        #[error(
-            "device binding '{binding}' validation registration failed: {initialization}; releasing its unpublished backing also failed: {cleanup}; original ownership remains retained or quarantined, so inspect the provider's release diagnostics before recreating its context"
-        )]
-        DeviceBindingRollbackFailed {
-            binding: String,
-            #[source]
-            initialization: Box<nxrt_ep_api::EpError>,
-            cleanup: Box<nxrt_ep_api::EpError>,
-        },
+        #[error(transparent)]
+        Tensor(nxrt_tensor::TensorError),
 
         #[error(
             "op {op} produced {got} data-dependent output shape(s) but has {expected} output(s)"
@@ -470,16 +393,6 @@ mod error {
 
         #[error("internal executor error: {0}")]
         Internal(String),
-
-        #[error(
-            "initialize Host tensor {dtype:?} {shape:?} payload: {source}; repair the initializer or release memory before retrying"
-        )]
-        HostTensorInitialization {
-            dtype: nxrt_ir::DataType,
-            shape: Vec<usize>,
-            #[source]
-            source: Box<dyn std::error::Error + Send + Sync>,
-        },
 
         #[error("Sequence op {op}: {reason}")]
         SequenceOp { op: String, reason: String },
@@ -534,6 +447,10 @@ mod error {
     }
 
     impl SessionError {
+        pub(crate) fn shape_overflow(value: String, dims: Vec<usize>) -> Self {
+            nxrt_tensor::TensorError::ShapeOverflow { value, dims }.into()
+        }
+
         pub(crate) fn unsupported_op(
             node: &nxrt_ir::Node,
             node_id: nxrt_ir::NodeId,
@@ -541,25 +458,216 @@ mod error {
             execution_providers: impl Into<String>,
             reason: impl Into<String>,
         ) -> Self {
-            let domain = if node.domain().is_empty() {
-                "ai.onnx".to_string()
-            } else {
-                node.domain().to_owned()
-            };
-            let node_display = if node.name.is_empty() {
-                format!("<unnamed node #{}>", node_id.0)
-            } else {
-                format!("{:?}", node.name)
-            };
-            let opset = OpsetVersion::from(opset);
-            Self::UnsupportedOp {
-                op_type: node.op_type.clone(),
-                domain,
-                node: node_display,
+            nxrt_executor::UnsupportedOperator::new(
+                node,
+                node_id,
                 opset,
-                reason: reason.into(),
-                execution_providers: execution_providers.into(),
+                execution_providers,
+                reason,
+            )
+            .into()
+        }
+    }
+
+    impl From<nxrt_executor::UnsupportedOperator> for SessionError {
+        fn from(error: nxrt_executor::UnsupportedOperator) -> Self {
+            Self::UnsupportedOp {
+                op_type: error.op_type,
+                domain: error.domain,
+                node: error.node,
+                opset: error.opset,
+                reason: error.reason,
+                execution_providers: error.execution_providers,
             }
+        }
+    }
+
+    impl From<nxrt_executor::PreparationError> for SessionError {
+        fn from(error: nxrt_executor::PreparationError) -> Self {
+            use nxrt_executor::PreparationError as E;
+            match error {
+                E::Load(source) => Self::Load(source),
+                E::Ep(source) => Self::Ep(source),
+                E::ShapeInfer(source) => Self::ShapeInfer(source),
+                E::Optimize(source) => Self::Optimize(source),
+                E::Internal(reason) => Self::Internal(reason),
+                E::DanglingEpContext {
+                    source_key,
+                    partition_name,
+                } => Self::DanglingEpContext {
+                    source_key,
+                    partition_name,
+                },
+                E::EpContextMixedNodeVersion {
+                    op_type,
+                    node,
+                    domain,
+                    node_version,
+                    graph_version,
+                } => Self::EpContextMixedNodeVersion {
+                    op_type,
+                    node,
+                    domain,
+                    node_version,
+                    graph_version,
+                },
+                E::UnsupportedOp(source) => (*source).into(),
+            }
+        }
+    }
+
+    impl From<nxrt_executor::RuntimeError> for SessionError {
+        fn from(error: nxrt_executor::RuntimeError) -> Self {
+            use nxrt_executor::RuntimeError as E;
+            match error {
+                E::NodeExecutionStateInventory { node, source } => {
+                    Self::NodeExecutionStateInventory { node, source }
+                }
+                E::ExecutionStateVisitor { node, source } => {
+                    Self::ExecutionStateVisitor { node, source }
+                }
+                E::UnsupportedExecutionState { reason } => {
+                    Self::UnsupportedExecutionState { reason }
+                }
+                E::ExecutionProviderArtifactsPending {
+                    provider,
+                    executor,
+                    readiness_epoch,
+                    reason,
+                } => Self::ExecutionProviderArtifactsPending {
+                    provider,
+                    executor,
+                    readiness_epoch,
+                    reason,
+                },
+                E::ExecutionProviderArtifactFinalizationFailed {
+                    provider,
+                    executor,
+                    readiness_epoch,
+                    reason,
+                } => Self::ExecutionProviderArtifactFinalizationFailed {
+                    provider,
+                    executor,
+                    readiness_epoch,
+                    reason,
+                },
+                E::ArtifactCommitCleanupFailed { source } => {
+                    Self::ArtifactCommitCleanupFailed { source }
+                }
+                E::CudaKernelCreationFailed {
+                    node,
+                    op_type,
+                    opset,
+                    source,
+                } => Self::CudaKernelCreationFailed {
+                    node,
+                    op_type,
+                    opset,
+                    source,
+                },
+                E::UnsupportedOp(source) => (*source).into(),
+                E::Internal(reason) => Self::Internal(reason),
+                E::Ep(source) => Self::Ep(source),
+                E::Preparation(source) => source.into(),
+                E::Load(source) => Self::Load(source),
+                E::Graph(source) => Self::Graph(source),
+                E::Ir(source) => Self::Ir(source),
+                E::ShapeInfer(source) => Self::ShapeInfer(source),
+                E::Tensor(source) => source.into(),
+                E::InputNotFound { name } => Self::InputNotFound { name },
+                E::SymbolConflict {
+                    symbol,
+                    first,
+                    second,
+                } => Self::SymbolConflict {
+                    symbol,
+                    first,
+                    second,
+                },
+                E::RankMismatch {
+                    name,
+                    expected,
+                    got,
+                } => Self::RankMismatch {
+                    name,
+                    expected,
+                    got,
+                },
+                E::DtypeMismatch {
+                    name,
+                    expected,
+                    got,
+                } => Self::DtypeMismatch {
+                    name,
+                    expected,
+                    got,
+                },
+                E::ShapeMismatch {
+                    name,
+                    expected,
+                    got,
+                } => Self::ShapeMismatch {
+                    name,
+                    expected,
+                    got,
+                },
+                E::UnresolvedShape { value, op } => Self::UnresolvedShape { value, op },
+                E::UnresolvedTensorType { value, dims } => {
+                    Self::UnresolvedTensorType { value, dims }
+                }
+                E::OutputShapeCountMismatch { op, expected, got } => {
+                    Self::OutputShapeCountMismatch { op, expected, got }
+                }
+                E::RuntimeBroadcastIncompatible {
+                    node,
+                    domain,
+                    op_type,
+                    input_shapes,
+                } => Self::RuntimeBroadcastIncompatible {
+                    node,
+                    domain,
+                    op_type,
+                    input_shapes,
+                },
+                E::SequenceOp { op, reason } => Self::SequenceOp { op, reason },
+                E::OptionalOp { op, reason } => Self::OptionalOp { op, reason },
+                E::ControlFlow { op, reason } => Self::ControlFlow { op, reason },
+                E::UnsupportedModel { reason } => Self::UnsupportedModel { reason },
+                E::UnsupportedCpuWorkerPlan { reason } => Self::UnsupportedCpuWorkerPlan { reason },
+                E::InvalidFallbackProvider { provider, device } => {
+                    Self::InvalidFallbackProvider { provider, device }
+                }
+                E::OrderedProviderDeclined { reason } => Self::OrderedProviderDeclined { reason },
+                E::ExecutionProviderArtifactRollbackFailed { build, rollback } => {
+                    Self::ExecutionProviderArtifactRollbackFailed {
+                        build: Box::new((*build).into()),
+                        rollback,
+                    }
+                }
+                E::Composition(error) => match error.downcast::<Self>() {
+                    Ok(session) => *session,
+                    Err(source) => Self::ExecutionPolicy(source),
+                },
+            }
+        }
+    }
+
+    impl From<nxrt_tensor::TensorError> for SessionError {
+        fn from(error: nxrt_tensor::TensorError) -> Self {
+            match error {
+                nxrt_tensor::TensorError::Ep(source) => Self::Ep(source),
+                nxrt_tensor::TensorError::Ir(source) => Self::Ir(source),
+                nxrt_tensor::TensorError::SequenceOp { op, reason } => {
+                    Self::SequenceOp { op, reason }
+                }
+                other => Self::Tensor(other),
+            }
+        }
+    }
+
+    impl From<nxrt_tensor::sequence::SequenceError> for SessionError {
+        fn from(error: nxrt_tensor::sequence::SequenceError) -> Self {
+            nxrt_tensor::TensorError::from(error).into()
         }
     }
 
@@ -659,6 +767,25 @@ pub enum OptimizationLevel {
     /// [`nxrt_ep_api::ExecutionProvider::custom_passes`].
     #[default]
     All,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum OpsetConversionPolicy {
+    #[default]
+    Auto,
+    Strict,
+    None,
+}
+
+impl OpsetConversionPolicy {
+    fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "strict" => Some(Self::Strict),
+            "none" | "off" | "0" => Some(Self::None),
+            _ => None,
+        }
+    }
 }
 
 impl OptimizationLevel {
@@ -814,6 +941,7 @@ impl Default for ExecutionPolicy {
 #[derive(Default)]
 pub struct SessionBuilder {
     dimension_overrides: Vec<(String, usize, usize)>,
+    varying_boundary_extents: Vec<(String, usize)>,
     load_limits: nxrt_loader::OnnxLoadLimits,
     runtime_policy: SessionRuntimePolicy,
     sibling_storage: Option<SiblingStoragePolicy>,
@@ -846,6 +974,14 @@ impl SessionBuilder {
         extent: usize,
     ) -> Self {
         self.dimension_overrides.push((port.into(), axis, extent));
+        self
+    }
+
+    /// Declare that a named input or output axis can vary across invocations.
+    /// Capture uses the axis's final symbol as a conservative shape dependency;
+    /// it does not change shapes, allocation sizes, or legal input values.
+    pub fn varying_boundary_extent(mut self, port: impl Into<String>, axis: usize) -> Self {
+        self.varying_boundary_extents.push((port.into(), axis));
         self
     }
 
@@ -1098,6 +1234,7 @@ impl SessionBuilder {
     /// | Key                     | Values                       | Default  | Effect |
     /// |-------------------------|------------------------------|----------|--------|
     /// | `"optimization"`        | `"none"`, `"basic"`, `"all"` | `"all"`  | Graph optimization level (see [`OptimizationLevel`]). |
+    /// | `"opset_conversion"`    | `"auto"`, `"strict"`, `"none"` | `"auto"` | Upgrade standard ONNX to opset 29 when proven compatible. |
     /// | `"ep.context_enable"`   | `"0"`/`"1"`/`"false"`/`"true"` | `"0"`  | Dump a `*_ctx.onnx` EPContext model after compile (§21.4 / §55.4). |
     /// | `"ep.context_file_path"`| any path                     | `<orig>_ctx.onnx` | Output path for the generated context model. |
     /// | `"ep.context_embed_mode"`| `"0"` (external) / `"1"` (embed) | `"1"` | How the compiled blob is stored in each EPContext node. |
@@ -1109,6 +1246,9 @@ impl SessionBuilder {
     /// as a strict no-op escape hatch. When any pass runs, the session re-runs
     /// shape inference on the rewritten graph before compiling so
     /// fused/introduced nodes get inferred shapes.
+    /// `"opset_conversion" = "strict"` requires a complete conversion; `"none"`
+    /// retains the source versions. `"auto"` retains them with a diagnostic when
+    /// conversion is unproven, and does not upgrade EPContext export models.
     pub fn option(mut self, key: &str, value: &str) -> Self {
         self.options.insert(key.to_string(), value.to_string());
         self
@@ -1131,9 +1271,14 @@ impl SessionBuilder {
     ///   (`0` external file / `1` embed; any other value is rejected).
     fn parse_options(
         options: &HashMap<String, String>,
-    ) -> Result<(OptimizationLevel, EpContextDumpConfig)> {
+    ) -> Result<(
+        OptimizationLevel,
+        EpContextDumpConfig,
+        OpsetConversionPolicy,
+    )> {
         let mut level = OptimizationLevel::All;
         let mut ctx = EpContextDumpConfig::default();
+        let mut conversion = OpsetConversionPolicy::Auto;
         for (key, value) in options {
             match key.as_str() {
                 "optimization" => {
@@ -1142,6 +1287,15 @@ impl SessionBuilder {
                             key: key.clone(),
                             value: value.clone(),
                             expected: "none, basic, all".to_string(),
+                        }
+                    })?;
+                }
+                "opset_conversion" => {
+                    conversion = OpsetConversionPolicy::parse(value).ok_or_else(|| {
+                        SessionError::InvalidOption {
+                            key: key.clone(),
+                            value: value.clone(),
+                            expected: "auto, strict, none".to_string(),
                         }
                     })?;
                 }
@@ -1164,7 +1318,7 @@ impl SessionBuilder {
                 _ => return Err(SessionError::UnknownOption { key: key.clone() }),
             }
         }
-        Ok((level, ctx))
+        Ok((level, ctx, conversion))
     }
 
     /// Build the session: load → detect device → optimize → compile → allocate.
@@ -1354,7 +1508,7 @@ impl SessionBuilder {
         InferenceSession,
         Vec<nxrt_ir::parameter_overlay::ParameterInputLayout>,
     )> {
-        let (level, ep_context_config) = Self::parse_options(&self.options)?;
+        let (level, ep_context_config, opset_conversion) = Self::parse_options(&self.options)?;
 
         let target_is_gpu = match &self.execution_policy {
             ExecutionPolicy::Auto(device) => device_preference_is_gpu(device),
@@ -1370,6 +1524,7 @@ impl SessionBuilder {
         } = self.load_model_source(&providers.primary)?;
         executor::prepare_execution(&mut graph)?;
         shape_specialization::apply(&mut graph, &self.dimension_overrides)?;
+        shape_specialization::declare_varying_extents(&mut graph, &self.varying_boundary_extents)?;
 
         let parameter_inputs = if let Some(sources) = sources.filter(|sources| !sources.is_empty())
         {
@@ -1412,7 +1567,14 @@ impl SessionBuilder {
         // Optimize stage (defaults to OptimizationLevel::All; "none" is a no-op).
         // When EPContext export is enabled, keep the graph at one serializable
         // opset per domain so export_ep_context never sees mixed Node.version values.
-        optimize_graph(&mut graph, &weights, level, !ep_context_config.enable)?;
+        optimize_graph(
+            &mut graph,
+            &weights,
+            level,
+            !ep_context_config.enable,
+            opset_conversion,
+            Some(&providers),
+        )?;
 
         let mut providers = providers;
         let shared_weight_guard: Option<std::sync::Arc<SharedWeightSessionGuard>> =
@@ -1671,7 +1833,7 @@ impl SessionBuilder {
         for ports in &parameter_inputs {
             for (original, compiled) in ports.compiled_packed_sources(session.graph())? {
                 original_weights
-                    .validate_shared_backing(original, session.exec.weights(), compiled)
+                    .validate_shared_backing(original, session.exec.core().weights(), compiled)
                     .map_err(|source| SessionError::ParameterBaseOwner {
                         parameter: ports.parameter().name().to_owned(),
                         source,
@@ -1705,22 +1867,61 @@ fn select_execution_provider(
     match preference {
         // Keep the zero-config/default behavior CPU-only. CUDA is an explicit
         // opt-in until heterogeneous placement and fallback exist.
-        DevicePreference::Auto | DevicePreference::Cpu => executor::auto_detect_cpu_ep(),
+        DevicePreference::Auto | DevicePreference::Cpu => session_build::auto_detect_cpu_ep(),
         DevicePreference::Explicit {
             device_type: DeviceType::Cpu,
             index: 0,
-        } => executor::auto_detect_cpu_ep(),
+        } => session_build::auto_detect_cpu_ep(),
         DevicePreference::Gpu { index } => cuda_execution_provider(index.unwrap_or(0)),
         DevicePreference::Explicit {
             device_type: DeviceType::Cuda,
             index,
         } => cuda_execution_provider(*index),
+        #[cfg(target_os = "linux")]
+        DevicePreference::Explicit {
+            device_type: DeviceType::Rocm,
+            index,
+        } => amdgpu_plugin_provider(*index),
         DevicePreference::Explicit { device_type, index } => {
             Err(SessionError::ExecutionProviderUnavailable(format!(
                 "{device_type:?}:{index} is not implemented by nxrt-session"
             )))
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+fn amdgpu_plugin_provider(
+    index: u32,
+) -> Result<std::sync::Arc<dyn nxrt_ep_api::ExecutionProvider>> {
+    use nxrt_ep_api::abi::amdgpu_plugin::{
+        AMDGPU_ORDINAL_OPTION, AMDGPU_PROVIDER_NAME, discover_amdgpu_plugin_library,
+    };
+    use nxrt_ep_api::abi::{
+        PluginDeviceEnumeration, PluginDeviceFactory, PluginDeviceGeometry, PluginSessionOptions,
+        StrictDevicePluginSpec,
+    };
+
+    let library = discover_amdgpu_plugin_library()?;
+    let options = PluginSessionOptions::new([(
+        format!("nxrt.pre_factory.{AMDGPU_ORDINAL_OPTION}"),
+        index.to_string(),
+    )])?;
+    // SAFETY: Explicit ROCm selection loads the trusted first-party image from
+    // the installation, whose HIP transfers and kernels complete synchronously.
+    let spec = unsafe {
+        StrictDevicePluginSpec::new(
+            library,
+            None,
+            AMDGPU_PROVIDER_NAME,
+            DeviceType::Rocm,
+            options,
+            PluginDeviceFactory::Standard(PluginDeviceEnumeration::Plugin),
+            PluginDeviceGeometry::Static,
+        )
+    }?;
+    let provider = PluginExecutionProvider::new(spec, session_build::auto_detect_cpu_ep()?)?;
+    Ok(std::sync::Arc::new(provider))
 }
 
 /// Dynamically discover and wrap `nxrt-ep-cuda-plugin` as an
@@ -1850,18 +2051,6 @@ fn parse_embed_mode(key: &str, value: &str) -> Result<u8> {
     }
 }
 
-struct SessionWeightResolver(std::sync::Arc<nxrt_loader::WeightStore>);
-
-impl nxrt_ir::graph_rewrite::InitializerResolver for SessionWeightResolver {
-    fn retained_bytes(&self, weight: &nxrt_ir::WeightRef) -> Option<nxrt_ir::TensorBytes> {
-        self.0.retained_bytes(weight)
-    }
-
-    fn bytes<'a>(&'a self, weight: &'a nxrt_ir::WeightRef) -> Option<&'a [u8]> {
-        self.0.bytes(weight)
-    }
-}
-
 /// Run the optimizer passes selected by `level`, then re-run shape inference so
 /// any rewritten values get a fully inferred shape/dtype before compile.
 ///
@@ -1872,7 +2061,76 @@ fn optimize_graph(
     weights: &std::sync::Arc<nxrt_loader::WeightStore>,
     level: OptimizationLevel,
     allow_opset_bump: bool,
+    conversion: OpsetConversionPolicy,
+    providers: Option<&ExecutionProviderOrder>,
 ) -> Result<()> {
+    if conversion == OpsetConversionPolicy::Strict && level != OptimizationLevel::All {
+        return Err(SessionError::OpsetConversion {
+            diagnostics: "strict conversion requires optimization=all; enable full optimization or select opset_conversion=none".into(),
+        });
+    }
+    if level == OptimizationLevel::All
+        && (conversion == OpsetConversionPolicy::Strict
+            || (conversion == OpsetConversionPolicy::Auto && allow_opset_bump))
+        && has_standard_nodes(graph)
+    {
+        match onnx_std::VersionConverter::new()
+            .convert_graph_candidate(graph, onnx_std::TARGET_OPSET)
+        {
+            Ok((candidate, report)) if report.is_success() => {
+                let decline = candidate.as_ref().and_then(|candidate| {
+                    providers.and_then(|providers| {
+                        changed_provider_decline(
+                            candidate,
+                            Some(graph),
+                            weights,
+                            &report,
+                            providers,
+                        )
+                    })
+                });
+                if let Some(decline) = decline {
+                    if conversion == OpsetConversionPolicy::Strict {
+                        return Err(SessionError::OpsetConversion {
+                            diagnostics: decline,
+                        });
+                    }
+                    tracing::warn!(diagnostics = %decline, "retaining source ONNX opset because a changed node is unsupported by the selected providers");
+                } else {
+                    if let Some(candidate) = candidate {
+                        *graph = candidate;
+                    }
+                    if report.messages.is_empty() {
+                        tracing::debug!(
+                            source = report.source_opset,
+                            target = report.target_opset,
+                            converted = report.ops_converted,
+                            decomposed = report.ops_decomposed,
+                            "standard ONNX opset conversion"
+                        );
+                    } else {
+                        tracing::warn!(source = report.source_opset, target = report.target_opset, diagnostics = %report.diagnostics(), "standard ONNX opset conversion succeeded with diagnostics");
+                    }
+                }
+            }
+            Ok((_, report)) if conversion == OpsetConversionPolicy::Strict => {
+                return Err(SessionError::OpsetConversion {
+                    diagnostics: report.diagnostics(),
+                });
+            }
+            Ok((_, report)) => {
+                tracing::warn!(source = report.source_opset, target = report.target_opset, diagnostics = %report.diagnostics(), "retaining source ONNX opset; set opset_conversion=none to suppress this diagnostic");
+            }
+            Err(error) if conversion == OpsetConversionPolicy::Strict => {
+                return Err(SessionError::OpsetConversion {
+                    diagnostics: error.to_string(),
+                });
+            }
+            Err(error) => {
+                tracing::warn!(%error, "retaining source ONNX opset; set opset_conversion=none to suppress this diagnostic");
+            }
+        }
+    }
     let passes = level.passes_for(allow_opset_bump);
     if passes.is_empty() {
         return Ok(());
@@ -1885,19 +2143,20 @@ fn optimize_graph(
     }
 
     let registry = nxrt_shape_inference::InferenceRegistry::native_runtime_registry();
-    let pass_ctx = nxrt_ir::graph_rewrite::PassContext::new().with_initializer_resolver(
-        std::sync::Arc::new(SessionWeightResolver(std::sync::Arc::clone(weights))),
-    );
+    let pass_ctx =
+        nxrt_ir::graph_rewrite::PassContext::new().with_initializer_resolver(std::sync::Arc::new(
+            nxrt_executor::WeightStoreInitializerResolver(std::sync::Arc::clone(weights)),
+        ));
     let preserve_single_opset = !allow_opset_bump;
     loop {
         let nodes_before = graph.num_nodes();
         {
             let mut span = trace_span("session.optimize_graph", "session");
-            if preserve_single_opset && reject_mixed_versions_for_ep_context_export(graph).is_ok() {
+            if preserve_single_opset && nxrt_executor::validate_ep_context_opsets(graph).is_ok() {
                 for pass in &passes {
                     let snapshot = graph.clone();
                     nxrt_optimizer::run_passes(graph, std::slice::from_ref(pass), &pass_ctx)?;
-                    if reject_mixed_versions_for_ep_context_export(graph).is_err() {
+                    if nxrt_executor::validate_ep_context_opsets(graph).is_err() {
                         *graph = snapshot;
                     }
                 }
@@ -1963,6 +2222,148 @@ fn optimize_graph(
     Ok(())
 }
 
+fn has_standard_nodes(graph: &nxrt_ir::Graph) -> bool {
+    graph.nodes().values().any(|node| node.is_default_domain())
+        || graph.nodes().values().any(|node| {
+            node.attributes
+                .iter()
+                .any(|(name, attribute)| match attribute {
+                    nxrt_ir::Attribute::Graph(body) => {
+                        graph
+                            .subgraph(node.id(), &nxrt_ir::GraphAttribute::single(name))
+                            .is_none()
+                            && has_standard_nodes(body)
+                    }
+                    nxrt_ir::Attribute::Graphs(bodies) => {
+                        bodies.iter().enumerate().any(|(index, body)| {
+                            graph
+                                .subgraph(node.id(), &nxrt_ir::GraphAttribute::element(name, index))
+                                .is_none()
+                                && has_standard_nodes(body)
+                        })
+                    }
+                    _ => false,
+                })
+        })
+        || graph.subgraphs().values().any(has_standard_nodes)
+        || graph
+            .model_functions
+            .values()
+            .any(|function| has_standard_nodes(&function.body))
+}
+
+fn changed_provider_decline(
+    graph: &nxrt_ir::Graph,
+    original: Option<&nxrt_ir::Graph>,
+    weights: &std::sync::Arc<nxrt_loader::WeightStore>,
+    report: &onnx_std::ConvertReport,
+    providers: &ExecutionProviderOrder,
+) -> Option<String> {
+    let initializers =
+        nxrt_executor::WeightStoreInitializerResolver(std::sync::Arc::clone(weights));
+    let mut plugin_claims = HashMap::new();
+    let mut admits = |index: usize,
+                      provider: &dyn nxrt_ep_api::ExecutionProvider,
+                      scope: &nxrt_ir::Graph,
+                      node: &nxrt_ir::Node,
+                      opset|
+     -> std::result::Result<(), String> {
+        let leaf = nxrt_executor::node_capability_at_opset(scope, node, opset, provider);
+        if leaf.is_supported() {
+            return Ok(());
+        }
+        if let Some(plugin) = provider
+            .as_any()
+            .and_then(|provider| provider.downcast_ref::<PluginExecutionProvider>())
+        {
+            // Leaf support sees only compiled plugin nodes. Preflight needs
+            // the plugin's source-graph claim, once per provider and scope.
+            let claimed = plugin_claims
+                .entry((index, std::ptr::from_ref(scope)))
+                .or_insert_with(|| {
+                    plugin
+                        .uncompiled_claims(scope, &initializers)
+                        .map_err(|error| error.to_string())
+                });
+            match claimed {
+                Ok(nodes) if nodes.contains(&node.id()) => return Ok(()),
+                Err(error) => return Err(format!("could not query plugin graph claims: {error}")),
+                Ok(_) => {}
+            }
+        }
+        Err(leaf.reason().unwrap_or("no actionable claim reason").into())
+    };
+    for changed in &report.changed_nodes {
+        let Some((scope, node)) = changed
+            .resolve_scope(graph)
+            .and_then(|scope| scope.try_node(changed.node_id).map(|node| (scope, node)))
+        else {
+            return Some(format!(
+                "{}/node #{} ({}) could not be located for provider validation; retain the source opset",
+                changed.scope, changed.node_id.0, changed.op_type
+            ));
+        };
+        if !node.is_default_domain()
+            || (providers.additional.is_empty() && executor::executor_owns_node(node))
+        {
+            continue;
+        }
+        let opset = scope
+            .effective_opset(node)
+            .unwrap_or(u64::from(onnx_std::TARGET_OPSET));
+        let mut reasons = Vec::new();
+        let mut supported = false;
+        for (index, provider) in std::iter::once(&providers.primary)
+            .chain(&providers.additional)
+            .enumerate()
+        {
+            if let Err(reason) = admits(index, provider.as_ref(), scope, node, opset) {
+                reasons.push(format!("{}: {reason}", provider.name()));
+            } else {
+                supported = true;
+                if !reasons.is_empty()
+                    && let (Some(original), Some(source)) = (original, changed.source_version)
+                    && let Some(old_scope) = changed.resolve_scope(original)
+                    && let Some(old_node) = old_scope.try_node(changed.node_id)
+                    && admits(
+                        0,
+                        providers.primary.as_ref(),
+                        old_scope,
+                        old_node,
+                        u64::from(source),
+                    )
+                    .is_ok()
+                {
+                    tracing::warn!(
+                        scope = %changed.scope,
+                        node = %if node.name.is_empty() { node.op_type.clone() } else { node.name.clone() },
+                        source,
+                        target = opset,
+                        primary = %providers.primary.name(),
+                        selected = %provider.name(),
+                        "standard ONNX conversion moved node support from the primary to an additional provider"
+                    );
+                }
+                break;
+            }
+        }
+        if !supported {
+            return Some(format!(
+                "{}/{} ({} opset {opset}) is unsupported after conversion: {}; retain the source opset or select a provider that implements the changed operator at the target opset",
+                changed.scope,
+                if node.name.is_empty() {
+                    format!("#{} ({})", node.id().0, node.op_type)
+                } else {
+                    node.name.clone()
+                },
+                node.op_type,
+                reasons.join("; ")
+            ));
+        }
+    }
+    None
+}
+
 /// Coarse traffic phase selected by a BlockQuantizedMoE observer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BlockQuantizedMoeTrafficPhase {
@@ -2013,29 +2414,32 @@ pub struct BlockQuantizedMoeTrafficObserver<'a> {
 
 impl BlockQuantizedMoeTrafficObserver<'_> {
     pub fn reset_phase(&mut self, phase: BlockQuantizedMoeTrafficPhase) -> Result<()> {
-        self.session.exec.finish_device_validation_boundary()?;
-        self.session.exec.reset_block_quantized_moe_traffic()?;
+        self.session
+            .exec
+            .core_mut()
+            .finish_device_validation_boundary()?;
+        self.session
+            .exec
+            .core_mut()
+            .reset_block_quantized_moe_traffic()?;
         self.phase = phase;
         Ok(())
     }
 
     pub fn snapshot(&mut self) -> Result<BlockQuantizedMoeTrafficSnapshot> {
-        self.session.exec.finish_device_validation_boundary()?;
+        self.session
+            .exec
+            .core_mut()
+            .finish_device_validation_boundary()?;
         Ok(BlockQuantizedMoeTrafficSnapshot {
             phase: self.phase,
             request_id: self.request_id,
-            traffic: self.session.exec.snapshot_block_quantized_moe_traffic()?,
+            traffic: self
+                .session
+                .exec
+                .core()
+                .snapshot_block_quantized_moe_traffic()?,
         })
-    }
-
-    #[cfg(all(test, feature = "gpu-tests"))]
-    pub(crate) fn inject_fault_for_test(
-        &self,
-        fault: nxrt_ep_cuda::kernels::block_quantized_moe::BlockQuantizedMoeTrafficFaultForTest,
-    ) -> Result<()> {
-        self.session
-            .exec
-            .inject_block_quantized_moe_traffic_fault_for_test(fault)
     }
 
     pub fn prepare_with_device_bindings(
@@ -2043,9 +2447,7 @@ impl BlockQuantizedMoeTrafficObserver<'_> {
         inputs: &[(&str, &Tensor)],
         bindings: &mut [DeviceIoBinding],
     ) -> Result<WorkspacePreparationReport> {
-        self.session
-            .exec
-            .prepare_with_device_bindings(inputs, bindings)
+        self.session.prepare_with_device_bindings(inputs, bindings)
     }
 
     pub fn warmup(&mut self, shapes: &[WarmupShape]) -> Result<()> {
@@ -2083,14 +2485,22 @@ impl BlockQuantizedMoeTrafficObserver<'_> {
     }
 
     fn cleanup(&mut self) -> Result<()> {
-        let validation = self.session.exec.finish_device_validation_boundary();
-        let disarm = self.session.exec.disarm_block_quantized_moe_traffic();
+        let validation = self
+            .session
+            .exec
+            .core_mut()
+            .finish_device_validation_boundary();
+        let disarm = self
+            .session
+            .exec
+            .core_mut()
+            .disarm_block_quantized_moe_traffic();
         if disarm.is_ok() {
             self.active = false;
         }
         match (validation, disarm) {
             (Ok(()), Ok(())) => Ok(()),
-            (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
+            (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error.into()),
             (Err(validation), Err(disarm)) => Err(SessionError::Internal(format!(
                 "BlockQuantizedMoE observer validation failed: {validation}; cleanup also failed: \
                  {disarm}"
@@ -2115,8 +2525,8 @@ impl Drop for BlockQuantizedMoeTrafficObserver<'_> {
 /// A loaded model ready to run inference (§20.2).
 /// Loaded, executable inference session.
 ///
-/// Executor artifact authority is deliberately owned by a private session
-/// module and cannot be named by path/git consumers:
+/// Executor artifact authority is private to the native runtime and cannot be
+/// named through the session API:
 ///
 /// ```compile_fail
 /// use nxrt_session::executor::ExecutorArtifactConfig;
@@ -2125,7 +2535,8 @@ pub struct InferenceSession {
     inputs: Vec<IoMeta>,
     outputs: Vec<IoMeta>,
     model_metadata: ModelMetadata,
-    exec: executor::Executor,
+    exec: session_plan::SessionPlan,
+    runtime_policy: SessionRuntimePolicy,
     /// Decode-specialized sibling executor whose single-trip recurrent `Scan`
     /// bodies are inlined into the parent graph (Inc-1b PR-2). Built lazily and
     /// only when [`InferenceSession::enable_decode_inline`] is called on a model
@@ -2174,10 +2585,6 @@ fn io_meta(graph: &nxrt_ir::Graph, values: &[nxrt_ir::ValueId]) -> Vec<IoMeta> {
         .collect()
 }
 
-/// Visitor errors retain their original source chain without placing the large
-/// Session error enum in every callback's return value.
-pub type NodeStateVisitResult = std::result::Result<(), Box<dyn std::error::Error + Send + Sync>>;
-
 impl InferenceSession {
     /// Borrow declared initial codecs without mutating live kernel progression.
     /// This is a reset/cold-owner boundary, not an implicit per-request reseed.
@@ -2193,7 +2600,13 @@ impl InferenceSession {
                 reason: "initial node state requires explicit sibling provenance; implement a complete logical-node inventory before resetting this session".into(),
             });
         }
-        self.exec.visit_initial_node_execution_states(&mut visitor)
+        self.exec.require_selected(|| SessionError::UnsupportedExecutionState {
+            reason: "initial heterogeneous state requires explicit provider-state transfer participants before capture or restore".into(),
+        })?;
+        Ok(self
+            .exec
+            .core()
+            .visit_initial_node_execution_states(&mut visitor)?)
     }
     /// Borrow every semantic node-state codec under exclusive session access.
     /// The visitor admits and supplies its own payload/undo storage; this method
@@ -2211,13 +2624,19 @@ impl InferenceSession {
                 reason: "node execution-state access requires explicit sibling provenance; disable inline/verify executors or supply a complete shared logical-node inventory before capture or restore".into(),
             });
         }
-        self.exec.visit_node_execution_states(&mut visitor)
+        self.exec.require_selected(|| SessionError::UnsupportedExecutionState {
+            reason: "heterogeneous state requires explicit provider-state transfer participants before capture or restore".into(),
+        })?;
+        Ok(self
+            .exec
+            .core_mut()
+            .visit_node_execution_states(&mut visitor)?)
     }
     /// Original canonical initializer owners, independent of optimized graph
     /// liveness. Sharing this store retains existing mapping grants and inline
     /// payloads; it does not admit additional payload allocations.
     pub fn initializer_store(&self) -> &std::sync::Arc<nxrt_loader::WeightStore> {
-        self.exec.weights()
+        self.exec.core().weights()
     }
 
     /// Primary entry point: load a model with auto device detection.
@@ -2237,7 +2656,15 @@ impl InferenceSession {
     /// constructed graphs and tests.
     pub fn from_graph(mut graph: nxrt_ir::Graph) -> Result<Self> {
         let weights = std::sync::Arc::new(nxrt_loader::WeightStore::new());
-        optimize_graph(&mut graph, &weights, OptimizationLevel::All, true)?;
+        let providers = ExecutionProviderOrder::new(session_build::auto_detect_cpu_ep()?);
+        optimize_graph(
+            &mut graph,
+            &weights,
+            OptimizationLevel::All,
+            true,
+            OpsetConversionPolicy::Auto,
+            Some(&providers),
+        )?;
         // No on-disk model: `embed_mode=0` external EPContext blobs resolve
         // relative to the current directory (consistent with the loader's
         // in-memory `base_dir` default).
@@ -2251,7 +2678,7 @@ impl InferenceSession {
                 load_limits: nxrt_loader::OnnxLoadLimits::default(),
                 runtime_policy: SessionRuntimePolicy::default(),
                 sibling_storage: None,
-                providers: ExecutionProviderOrder::new(executor::auto_detect_cpu_ep()?),
+                providers,
                 fallback_provider: None,
                 execution_resources: None,
                 shared_weights: None,
@@ -2298,7 +2725,14 @@ impl InferenceSession {
         providers: ExecutionProviderOrder,
         fallback: Option<Provider>,
     ) -> Result<Self> {
-        optimize_graph(&mut graph, &weights, OptimizationLevel::All, true)?;
+        optimize_graph(
+            &mut graph,
+            &weights,
+            OptimizationLevel::All,
+            true,
+            OpsetConversionPolicy::Auto,
+            Some(&providers),
+        )?;
         Self::from_parts(
             graph,
             weights,
@@ -2414,7 +2848,7 @@ impl InferenceSession {
 
         let exec = {
             let mut span = trace_span("session.executor_build", "session");
-            let exec = executor::Executor::build_ordered(
+            let exec = crate::session_build::build_ordered(
                 graph,
                 weights,
                 providers,
@@ -2428,7 +2862,9 @@ impl InferenceSession {
                 placement_plan.as_ref().map(|p| p.heterogeneous.clone()),
             )?;
             if let Some(span) = span.as_mut() {
-                span.set_args(Args::new().with("cache_entries", exec.cache_stats().entries as u64));
+                span.set_args(
+                    Args::new().with("cache_entries", exec.core().cache_stats().entries as u64),
+                );
             }
             exec
         };
@@ -2436,6 +2872,9 @@ impl InferenceSession {
             inputs,
             outputs,
             model_metadata,
+            // A mixed result uses a Host scaffold, not a CUDA-only executor.
+            runtime_policy: runtime_policy
+                .with_require_cuda(runtime_policy.require_cuda && !exec.is_mixed()),
             exec,
             decode_inline_exec: None,
             sibling_storage,
@@ -2472,7 +2911,7 @@ impl InferenceSession {
         &'a self,
         mut visitor: impl FnMut(SessionBufferAllocation<'a>),
     ) {
-        self.exec.visit_primary_managed_buffers(&mut visitor);
+        self.exec.core().visit_primary_managed_buffers(&mut visitor);
     }
 
     /// Run inference with named inputs, returning the graph outputs in order.
@@ -2510,7 +2949,12 @@ impl InferenceSession {
         &self,
         funding: &nxrt_ep_api::resources::ResourceFunding,
     ) -> Result<()> {
-        self.exec.validate_temporary_host_arena_funding(funding)
+        self.exec
+            .require_selected(|| executor::synchronous_host_arena_error().into())?;
+        Ok(self
+            .exec
+            .core()
+            .validate_temporary_host_arena_funding(funding)?)
     }
     /// Prepare a bounded synchronous Host storage transaction. Unlike scoped
     /// input loans, this preserves the original activation containers by move.
@@ -2520,20 +2964,28 @@ impl InferenceSession {
         funding: &nxrt_ep_api::resources::ResourceFunding,
         maximum_runs: usize,
     ) -> Result<HostArenaTicket> {
-        self.exec.begin_temporary_host_arena(funding, maximum_runs)
+        self.exec
+            .require_selected(|| executor::synchronous_host_arena_error().into())?;
+        Ok(self
+            .exec
+            .core_mut()
+            .begin_temporary_host_arena(funding, maximum_runs)?)
     }
     /// Retire transaction-issued backing and restore original live storage.
     /// Unborrowed idle blocks may be reissued and physically released. A failed
     /// provider cleanup permanently invalidates reuse and retains real ownership.
     pub fn finish_temporary_host_arena(&mut self, ticket: HostArenaTicket) -> Result<()> {
-        self.exec.finish_temporary_host_arena(ticket)
+        Ok(self.exec.core_mut().finish_temporary_host_arena(ticket)?)
     }
     pub fn run_in_temporary_host_arena(
         &mut self,
         ticket: &HostArenaTicket,
         inputs: &[(&str, HostTensorRef<'_>)],
     ) -> Result<Vec<Tensor>> {
-        self.exec.run_in_temporary_host_arena(ticket, inputs)
+        Ok(self
+            .exec
+            .core_mut()
+            .run_in_temporary_host_arena(ticket, inputs)?)
     }
     pub fn run_in_temporary_host_arena_with_device_bindings(
         &mut self,
@@ -2541,12 +2993,14 @@ impl InferenceSession {
         inputs: &[(&str, HostTensorRef<'_>)],
         bindings: &mut [DeviceIoBinding],
     ) -> Result<DeviceBindingOutputs> {
-        self.exec
-            .run_in_temporary_host_arena_with_bindings(ticket, inputs, bindings)
+        Ok(self
+            .exec
+            .core_mut()
+            .run_in_temporary_host_arena_with_bindings(ticket, inputs, bindings)?)
     }
     /// Reject semantic writes while storage retirement is unresolved.
     pub fn ensure_original_host_arena(&self) -> Result<()> {
-        self.exec.ensure_original_host_arena()
+        Ok(self.exec.core().ensure_original_host_arena()?)
     }
 
     /// Attach the shared runtime trace context. When enabled, the executor opens
@@ -2567,7 +3021,7 @@ impl InferenceSession {
     /// run proves the memo actually engaged on the real (persistent-KV-binding)
     /// path; the coordinator's on-model A/B reads this to reject a vacuous pass.
     pub fn decode_memo_counts(&self) -> (u64, u64, u64, u64) {
-        self.exec.decode_memo_counts()
+        self.exec.core().decode_memo_counts()
     }
 
     /// F5 Stage 2 view-plan activity counters `(views_reused, dispatch_elided)`
@@ -2576,7 +3030,7 @@ impl InferenceSession {
     /// fired on the real path (not a vacuous pass); an on-model A/B reads this
     /// alongside [`Self::decode_memo_counts`].
     pub fn decode_view_plan_counts(&self) -> (u64, u64) {
-        self.exec.decode_view_plan_counts()
+        self.exec.core().decode_view_plan_counts()
     }
 
     /// Most recent activation-memory planner measurement.
@@ -2588,7 +3042,7 @@ impl InferenceSession {
     /// executor's exact current allocation behavior (in-place aliases and
     /// sequences can allocate less).
     pub fn activation_memory_plan_stats(&self) -> Option<ActivationMemoryPlanStats> {
-        self.exec.activation_memory_plan_stats()
+        self.exec.core().activation_memory_plan_stats()
     }
 
     /// How many times the single-trip `Scan` inline dual-path
@@ -2598,7 +3052,7 @@ impl InferenceSession {
     /// flag-on/flag-off A/B reads this alongside the token stream to prove the
     /// dual-path is both engaged and byte-exact.
     pub fn scan_inline_single_trip_count(&self) -> u64 {
-        self.exec.scan_inline_single_trip_count()
+        self.exec.core().scan_inline_single_trip_count()
     }
 
     /// Run with persistent device allocations supplying graph inputs and,
@@ -2663,6 +3117,7 @@ impl InferenceSession {
     ) -> Result<BlockQuantizedMoeTrafficObserver<'_>> {
         let armed = self
             .exec
+            .core_mut()
             .arm_block_quantized_moe_traffic(config.request_id)?;
         if armed == 0 {
             return Err(SessionError::Internal(
@@ -2685,7 +3140,12 @@ impl InferenceSession {
         inputs: &[(&str, &Tensor)],
         bindings: &mut [DeviceIoBinding],
     ) -> Result<WorkspacePreparationReport> {
-        self.exec.prepare_with_device_bindings(inputs, bindings)
+        self.exec
+            .require_persistent("workspace preparation with persistent device bindings")?;
+        Ok(self
+            .exec
+            .core_mut()
+            .prepare_with_device_bindings(inputs, bindings)?)
     }
 
     pub fn prepare_mapped_growth(
@@ -2693,16 +3153,16 @@ impl InferenceSession {
         bytes: u64,
         role: nxrt_memory_api::MemoryRole,
     ) -> Result<Option<nxrt_memory_governor::MappedGrowthGrant>> {
-        self.exec.prepare_mapped_growth(bytes, role)
+        Ok(self.exec.core().prepare_mapped_growth(bytes, role)?)
     }
 
     pub fn release_mapped_growth(&self, bytes: u64, role: nxrt_memory_api::MemoryRole) {
-        self.exec.release_mapped_growth(bytes, role);
+        self.exec.core().release_mapped_growth(bytes, role);
     }
 
     /// Locations of graph nodes that declare owned kernel workspace.
     pub fn workspace_node_locations(&self) -> &[String] {
-        self.exec.workspace_node_locations()
+        self.exec.core().workspace_node_locations()
     }
 
     /// Lazily build the decode-specialized inlined-body sibling executor
@@ -2718,9 +3178,11 @@ impl InferenceSession {
     /// (an inlineable single-trip recurrent `Scan`) is the only gate.
     pub fn enable_decode_inline(&mut self) -> Result<bool> {
         if self.decode_inline_exec.is_none() {
-            self.decode_inline_exec = self
-                .exec
-                .build_decode_inline_sibling(self.sibling_storage.as_ref())?;
+            self.decode_inline_exec = session_build::build_decode_inline_sibling(
+                &self.exec,
+                self.runtime_policy,
+                self.sibling_storage.as_ref(),
+            )?;
         }
         Ok(self.decode_inline_exec.is_some())
     }
@@ -2832,7 +3294,7 @@ impl InferenceSession {
     pub fn decode_inline_captured_graph_segment_count(&self) -> usize {
         self.decode_inline_exec
             .as_deref()
-            .map(executor::Executor::captured_segment_count)
+            .map(|plan| plan.core().captured_segment_count())
             .unwrap_or(0)
     }
 
@@ -2843,7 +3305,7 @@ impl InferenceSession {
     pub fn decode_inline_capture_segmentation(&self) -> &[CaptureDecline] {
         self.decode_inline_exec
             .as_deref()
-            .map(executor::Executor::capture_segmentation)
+            .map(|plan| plan.core().capture_segmentation())
             .unwrap_or(&[])
     }
 
@@ -2858,9 +3320,11 @@ impl InferenceSession {
     /// executor is left byte-identical.
     pub fn enable_verify_sibling(&mut self) -> Result<bool> {
         if self.verify_exec.is_none() {
-            let mut sibling = self
-                .exec
-                .build_verify_sibling(self.sibling_storage.as_ref())?;
+            let mut sibling = session_build::build_verify_sibling(
+                &self.exec,
+                self.runtime_policy,
+                self.sibling_storage.as_ref(),
+            )?;
             sibling.pin_fixed_capacity_kv_capture_symbols();
             self.verify_exec = Some(sibling);
         }
@@ -2939,7 +3403,7 @@ impl InferenceSession {
     pub fn verify_sibling_captured_graph_segment_count(&self) -> usize {
         self.verify_exec
             .as_deref()
-            .map(executor::Executor::captured_segment_count)
+            .map(|plan| plan.core().captured_segment_count())
             .unwrap_or(0)
     }
 
@@ -2952,13 +3416,15 @@ impl InferenceSession {
         physical_shape: Vec<usize>,
         logical_shape: Vec<usize>,
     ) -> Result<DeviceIoBinding> {
-        self.exec.allocate_device_binding(
+        self.exec
+            .require_persistent("persistent device-binding allocation")?;
+        Ok(self.exec.core().allocate_device_binding(
             input_name.into(),
             output_name.map(Into::into),
             dtype,
             physical_shape,
             logical_shape,
-        )
+        )?)
     }
 
     /// Allocate a fixed-stride persistent binding. An empty `input_name`
@@ -2972,13 +3438,13 @@ impl InferenceSession {
         physical_shape: Vec<usize>,
         logical_shape: Vec<usize>,
     ) -> Result<DeviceIoBinding> {
-        self.exec.allocate_device_binding_fixed_strides(
+        Ok(self.exec.core().allocate_device_binding_fixed_strides(
             input_name.into(),
             output_name.into(),
             dtype,
             physical_shape,
             logical_shape,
-        )
+        )?)
     }
 
     /// Allocate a persistent binding whose virtual allocation is larger than
@@ -2999,7 +3465,9 @@ impl InferenceSession {
         allocation_bytes: usize,
         committed_ranges: Vec<std::ops::Range<usize>>,
     ) -> Result<DeviceIoBinding> {
-        self.exec.allocate_device_binding_committed(
+        self.exec
+            .require_persistent("persistent committed device-binding allocation")?;
+        Ok(self.exec.core().allocate_device_binding_committed(
             input_name.into(),
             output_name.map(Into::into),
             dtype,
@@ -3007,7 +3475,7 @@ impl InferenceSession {
             logical_shape,
             allocation_bytes,
             committed_ranges,
-        )
+        )?)
     }
 
     /// Bind a persistent buffer the **caller** allocated on this session's
@@ -3034,8 +3502,10 @@ impl InferenceSession {
         &self,
         spec: crate::tensor::ExternalMemorySpec,
     ) -> Result<DeviceIoBinding> {
+        self.exec
+            .require_persistent("persistent external-memory device binding")?;
         // SAFETY: delegated to this function's contract.
-        unsafe { self.exec.device_binding_from_external_memory(spec) }
+        unsafe { Ok(self.exec.core().device_binding_from_external_memory(spec)?) }
     }
 
     /// Allocate a persistent buffer for a graph output without also binding it
@@ -3047,12 +3517,14 @@ impl InferenceSession {
         physical_shape: Vec<usize>,
         logical_shape: Vec<usize>,
     ) -> Result<DeviceIoBinding> {
-        self.exec.allocate_device_output_binding(
+        self.exec
+            .require_persistent("persistent output device-binding allocation")?;
+        Ok(self.exec.core().allocate_device_output_binding(
             output_name.into(),
             dtype,
             physical_shape,
             logical_shape,
-        )
+        )?)
     }
 
     /// Execute once while recording the kernel launches into a device graph.
@@ -3084,7 +3556,7 @@ impl InferenceSession {
 
     /// Which captured-graph slot the main executor currently drives.
     pub fn main_exec_graph_slot(&self) -> DeviceGraphSlot {
-        self.exec.graph_slot()
+        self.exec.core().graph_slot()
     }
 
     /// Route the **main** executor's CUDA-graph capture/replay/reset to the given
@@ -3101,12 +3573,12 @@ impl InferenceSession {
     /// greedy byte-identical: all main-exec graph calls then route to the same
     /// single slot they always did.
     pub fn set_main_exec_graph_slot(&mut self, slot: DeviceGraphSlot) -> Result<()> {
-        self.exec.set_graph_slot(slot)
+        Ok(self.exec.core_mut().set_graph_slot(slot)?)
     }
 
     /// Whether the main executor's workspace lane is pinned across runs.
     pub fn main_exec_workspace_lane_pinned(&self) -> bool {
-        self.exec.workspace_lane_pinned()
+        self.exec.core().workspace_lane_pinned()
     }
 
     /// Pin (or unpin) both **main** executor workspace lifetime peaks across runs.
@@ -3116,7 +3588,7 @@ impl InferenceSession {
     /// Inert by default; leaving it unpinned keeps every non-verify path
     /// byte-identical.
     pub fn set_main_exec_pin_workspace_lane(&mut self, pin: bool) {
-        self.exec.set_pin_workspace_lane(pin);
+        self.exec.core_mut().set_pin_workspace_lane(pin);
     }
 
     /// Pin the fixed-capacity KV sequence-axis symbols CONSTANT so CUDA-graph
@@ -3146,7 +3618,7 @@ impl InferenceSession {
     /// `1` for a whole-subgraph capture; `>= 2` when the CUDA EP claimed the
     /// subgraph but split it into segments around non-capturable seam nodes.
     pub fn captured_graph_segment_count(&self) -> usize {
-        self.exec.captured_segment_count()
+        self.exec.core().captured_segment_count()
     }
 
     /// Structured, transparent segment boundaries from the most recent capture:
@@ -3154,7 +3626,7 @@ impl InferenceSession {
     /// segments (with its structural seam kind and `CaptureSupport` decline reason).
     /// Empty for a whole-subgraph capture.
     pub fn capture_segmentation(&self) -> &[CaptureDecline] {
-        self.exec.capture_segmentation()
+        self.exec.core().capture_segmentation()
     }
 
     /// Read (without clearing) any latching device capture-safety error recorded
@@ -3162,17 +3634,17 @@ impl InferenceSession {
     /// poll this at the per-step logits sync to fail before consuming a token
     /// produced from an out-of-range captured replay.
     pub fn check_device_capture_error(&self) -> Result<u32> {
-        self.exec.check_device_capture_error()
+        Ok(self.exec.core().check_device_capture_error()?)
     }
 
     pub fn device_allocation_counts(&self) -> Option<DeviceAllocationCounts> {
-        self.exec.device_allocation_counts()
+        self.exec.core().device_allocation_counts()
     }
 
     pub fn raw_device_allocation_site_stats(
         &self,
     ) -> Vec<nxrt_ep_api::RawDeviceAllocationSiteStats> {
-        self.exec.raw_device_allocation_site_stats()
+        self.exec.core().raw_device_allocation_site_stats()
     }
 
     /// Place any long-lived device memory this session's provider holds under
@@ -3188,7 +3660,7 @@ impl InferenceSession {
     /// not need to know whether it is holding a native session or an ONNX
     /// Runtime one -- both reach the same `DeviceAllocator` seam.
     pub fn commits_on_demand(&self) -> bool {
-        self.exec.commits_on_demand()
+        self.exec.core().commits_on_demand()
     }
 
     pub fn adopt_memory_governor(
@@ -3197,7 +3669,10 @@ impl InferenceSession {
         tier: nxrt_memory_api::Tier,
         holder: nxrt_memory_governor::HolderId,
     ) -> Result<u64> {
-        Ok(self.exec.adopt_memory_governor(governor, tier, holder)?)
+        Ok(self
+            .exec
+            .core()
+            .adopt_memory_governor(governor, tier, holder)?)
     }
 
     /// Release each intermediate value's buffer once its last consumer has run.
@@ -3208,22 +3683,23 @@ impl InferenceSession {
     /// never capture -- a prompt-phase vision encoder is the motivating case,
     /// where holding all 2545 intermediates at once cost ~20x the live set.
     pub fn set_release_dead_values(&mut self, enabled: bool) {
-        self.exec.set_release_dead_values(enabled);
+        self.exec.core_mut().set_release_dead_values(enabled);
     }
 
     pub fn set_weight_residency_budget(&self, budget_bytes: u64) -> Result<Option<u64>> {
-        Ok(self.exec.set_weight_residency_budget(budget_bytes)?)
+        Ok(self.exec.core().set_weight_residency_budget(budget_bytes)?)
     }
 
     pub fn max_lazy_weight_working_set_bytes(&self) -> u64 {
-        self.exec.max_lazy_weight_working_set_bytes()
+        self.exec.core().max_lazy_weight_working_set_bytes()
     }
 
     /// Construct owned host tensors through this session's allocation domain.
     /// Returned tensors retain their provider and allocation owners independently
     /// of the session lifetime. No implicit cross-device transfer is performed.
     pub fn host_tensor_allocator(&self) -> Result<HostTensorAllocator> {
-        self.exec.host_tensor_allocator()
+        self.exec.require_selected(|| SessionError::Internal("host tensor allocation requires an explicit single host provider; mixed-provider sessions must select their host allocation owner explicitly".into()))?;
+        Ok(self.exec.core().host_tensor_allocator()?)
     }
 
     pub fn device_id(&self) -> nxrt_ir::DeviceId {
@@ -3233,7 +3709,7 @@ impl InferenceSession {
     /// Report why an explicitly requested accelerator session was assigned to
     /// CPU instead. `None` means the requested EP serves the whole graph.
     pub fn execution_provider_fallback_report(&self) -> Option<&ExecutionProviderFallbackReport> {
-        self.exec.execution_provider_fallback_report()
+        self.exec.core().execution_provider_fallback_report()
     }
 
     /// Per-provider node counts and cross-provider transfer count for an
@@ -3246,7 +3722,7 @@ impl InferenceSession {
     /// rather than through an EP kernel, if any. Host-side tensor transfers
     /// are not graph operations.
     pub fn host_graph_op(&self) -> Option<&nxrt_ir::Node> {
-        self.exec.host_graph_op()
+        self.exec.core().host_graph_op()
     }
 
     /// Input metadata.
@@ -3266,13 +3742,13 @@ impl InferenceSession {
 
     /// Kernel-cache statistics (§11.1); useful to observe warmup/run reuse.
     pub fn cache_stats(&self) -> CacheStats {
-        self.exec.cache_stats()
+        self.exec.core().cache_stats()
     }
 
     /// Control-flow subgraph build/run statistics. A Loop or Scan body with a
     /// stable input-shape signature should build once and run many times.
     pub fn control_flow_stats(&self) -> ControlFlowStats {
-        self.exec.control_flow_stats()
+        self.exec.core().control_flow_stats()
     }
 
     /// Pre-compile kernels for common shapes to avoid first-inference latency
@@ -3287,7 +3763,7 @@ impl InferenceSession {
                 });
             }
         }
-        self.exec.warmup()
+        Ok(self.exec.core_mut().warmup()?)
     }
 
     /// The EPContext dump configuration parsed from the `ep.context_*` session
@@ -3312,7 +3788,7 @@ impl InferenceSession {
     /// Executor ownership identity used by provider lifecycle diagnostics.
     #[doc(hidden)]
     pub fn executor_instance_id(&self) -> nxrt_ep_api::executor_artifacts::ExecutorInstanceId {
-        self.exec.instance_id()
+        self.exec.core().instance_id()
     }
 
     /// Export a `com.microsoft::EPContext` context-cache model for this session
@@ -3347,41 +3823,12 @@ impl InferenceSession {
         partitions: &[CompiledPartition],
     ) -> Result<PathBuf> {
         if self.ep_context_config.enable {
-            reject_mixed_versions_for_ep_context_export(self.exec.graph())?;
+            nxrt_executor::validate_ep_context_opsets(self.exec.graph())?;
         }
-        let model = EncoderModel::new(self.exec.graph()).with_weights(self.exec.weights().as_ref());
+        let model =
+            EncoderModel::new(self.exec.graph()).with_weights(self.exec.core().weights().as_ref());
         dump_session_ep_context(&model, orig_path, partitions, &self.ep_context_config)
     }
-}
-
-pub(crate) fn reject_mixed_versions_for_ep_context_export(graph: &nxrt_ir::Graph) -> Result<()> {
-    for node in graph.nodes().values() {
-        // A version no reader honours is not lost by an export that drops it,
-        // so judge representability with the same rule everything else uses.
-        let Some(node_version) = node.local_opset() else {
-            continue;
-        };
-        let graph_version = graph.opset_imports().get(node.domain()).copied();
-        if graph_version == Some(node_version) {
-            continue;
-        }
-        return Err(SessionError::EpContextMixedNodeVersion {
-            op_type: node.op_type.clone(),
-            node: if node.name.is_empty() {
-                format!("#{}", node.id().0)
-            } else {
-                node.name.clone()
-            },
-            domain: if node.domain().is_empty() {
-                "ai.onnx".to_string()
-            } else {
-                node.domain().to_owned()
-            },
-            node_version,
-            graph_version: graph_version.map_or_else(|| "missing".to_string(), |v| v.to_string()),
-        });
-    }
-    Ok(())
 }
 
 /// Load a model. Auto-detects the best available hardware (§20.2).
@@ -4014,37 +4461,11 @@ mod option_tests {
     }
 
     fn level_of(pairs: &[(&str, &str)]) -> Result<OptimizationLevel> {
-        SessionBuilder::parse_options(&opts(pairs)).map(|(level, _)| level)
+        SessionBuilder::parse_options(&opts(pairs)).map(|(level, _, _)| level)
     }
 
     fn ctx_of(pairs: &[(&str, &str)]) -> Result<EpContextDumpConfig> {
-        SessionBuilder::parse_options(&opts(pairs)).map(|(_, ctx)| ctx)
-    }
-
-    #[test]
-    fn ep_context_export_rejects_mixed_node_version() {
-        let mut graph = nxrt_ir::Graph::new();
-        graph.set_opset_import(String::new(), 21);
-        let x =
-            graph.create_named_value("x", nxrt_ir::DataType::Float32, nxrt_ir::static_shape([2]));
-        let y =
-            graph.create_named_value("y", nxrt_ir::DataType::Float32, nxrt_ir::static_shape([2]));
-        graph.add_input(x);
-        graph.add_output(y);
-        let mut node = nxrt_ir::Node::new(nxrt_ir::NodeId(0), "Swish", vec![Some(x)], vec![y]);
-        node.version = Some(24);
-        graph.insert_node(node);
-
-        let err = reject_mixed_versions_for_ep_context_export(&graph).unwrap_err();
-        assert!(matches!(
-            err,
-            SessionError::EpContextMixedNodeVersion {
-                op_type,
-                node_version: 24,
-                graph_version,
-                ..
-            } if op_type == "Swish" && graph_version == "21"
-        ));
+        SessionBuilder::parse_options(&opts(pairs)).map(|(_, ctx, _)| ctx)
     }
 
     #[test]
@@ -4083,7 +4504,15 @@ mod option_tests {
         ));
 
         let weights = std::sync::Arc::new(nxrt_loader::WeightStore::new());
-        optimize_graph(&mut graph, &weights, OptimizationLevel::Basic, true).unwrap();
+        optimize_graph(
+            &mut graph,
+            &weights,
+            OptimizationLevel::Basic,
+            true,
+            OpsetConversionPolicy::Auto,
+            None,
+        )
+        .unwrap();
 
         let WeightRef::Inline(output_data) = &graph.initializers()[&output] else {
             panic!("expected an inline output for Shape(Slice(...))");
@@ -4113,7 +4542,7 @@ mod option_tests {
             vec![output],
         ));
 
-        let cpu = executor::auto_detect_cpu_ep().unwrap();
+        let cpu = session_build::auto_detect_cpu_ep().unwrap();
         let policy = SessionRuntimePolicy::default().with_log_growing_symbols(true);
         let session = SessionBuilder::new()
             .model_graph(
@@ -4124,7 +4553,7 @@ mod option_tests {
             .runtime_policy(policy)
             .build()
             .unwrap();
-        assert_eq!(session.exec.runtime_policy(), policy);
+        assert_eq!(session.runtime_policy, policy);
 
         let err = match SessionBuilder::new()
             .model_graph(graph, std::sync::Arc::new(nxrt_loader::WeightStore::new()))
@@ -4141,7 +4570,7 @@ mod option_tests {
     #[test]
     fn explicit_execution_provider_is_retained_by_builder() {
         let builder =
-            SessionBuilder::new().execution_provider(executor::auto_detect_cpu_ep().unwrap());
+            SessionBuilder::new().execution_provider(session_build::auto_detect_cpu_ep().unwrap());
         assert!(matches!(
             builder.execution_policy,
             ExecutionPolicy::Explicit(_)
@@ -4186,6 +4615,100 @@ mod option_tests {
                 "value {v:?}"
             );
         }
+    }
+
+    #[test]
+    fn opset_conversion_policies_are_explicit_and_auto_is_proven_only() {
+        use nxrt_ir::{DataType, Graph, Node, NodeId, static_shape};
+        fn model(op: &str) -> Graph {
+            let mut graph = Graph::new();
+            graph.set_opset_import("", 11);
+            let x = graph.create_named_value("x", DataType::Float32, static_shape([2]));
+            let y = graph.create_named_value("y", DataType::Float32, static_shape([2]));
+            graph.add_input(x);
+            graph.add_output(y);
+            graph.insert_node(Node::new(NodeId(0), op, vec![Some(x)], vec![y]));
+            graph
+        }
+        let weights = std::sync::Arc::new(nxrt_loader::WeightStore::new());
+        let mut graph = model("Relu");
+        optimize_graph(
+            &mut graph,
+            &weights,
+            OptimizationLevel::All,
+            true,
+            OpsetConversionPolicy::Auto,
+            None,
+        )
+        .unwrap();
+        assert_eq!(graph.opset_import(""), Some(29));
+        let mut graph = model("Relu");
+        optimize_graph(
+            &mut graph,
+            &weights,
+            OptimizationLevel::All,
+            true,
+            OpsetConversionPolicy::None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(graph.opset_import(""), Some(11));
+        let mut graph = model("Relu");
+        optimize_graph(
+            &mut graph,
+            &weights,
+            OptimizationLevel::All,
+            false,
+            OpsetConversionPolicy::Auto,
+            None,
+        )
+        .unwrap();
+        assert_eq!(graph.opset_import(""), Some(11));
+        let mut graph = model("Relu");
+        optimize_graph(
+            &mut graph,
+            &weights,
+            OptimizationLevel::All,
+            false,
+            OpsetConversionPolicy::Strict,
+            None,
+        )
+        .unwrap();
+        assert_eq!(graph.opset_import(""), Some(29));
+        let mut graph = model("FutureOp");
+        optimize_graph(
+            &mut graph,
+            &weights,
+            OptimizationLevel::All,
+            true,
+            OpsetConversionPolicy::Auto,
+            None,
+        )
+        .unwrap();
+        assert_eq!(graph.opset_import(""), Some(11));
+        let error = optimize_graph(
+            &mut graph,
+            &weights,
+            OptimizationLevel::All,
+            true,
+            OpsetConversionPolicy::Strict,
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(error, SessionError::OpsetConversion { diagnostics } if diagnostics.contains("FutureOp"))
+        );
+        assert!(matches!(
+            optimize_graph(
+                &mut graph,
+                &weights,
+                OptimizationLevel::None,
+                true,
+                OpsetConversionPolicy::Strict,
+                None,
+            ),
+            Err(SessionError::OpsetConversion { .. })
+        ));
     }
 
     #[test]
@@ -4298,14 +4821,16 @@ mod option_tests {
 
     #[test]
     fn ep_context_options_combine_with_optimization() {
-        let (level, ctx) = SessionBuilder::parse_options(&opts(&[
+        let (level, ctx, conversion) = SessionBuilder::parse_options(&opts(&[
             ("optimization", "all"),
             ("ep.context_enable", "1"),
             ("ep.context_file_path", "/tmp/out_ctx.onnx"),
             ("ep.context_embed_mode", "0"),
+            ("opset_conversion", "strict"),
         ]))
         .unwrap();
         assert_eq!(level, OptimizationLevel::All);
+        assert_eq!(conversion, OpsetConversionPolicy::Strict);
         assert!(ctx.enable);
         assert_eq!(ctx.file_path, Some(PathBuf::from("/tmp/out_ctx.onnx")));
         assert_eq!(ctx.embed_mode, 0);
@@ -4315,8 +4840,7 @@ mod option_tests {
 #[cfg(test)]
 mod host_tensor_tests;
 
-mod owned_host_array;
-pub use owned_host_array::{HostElement, OwnedHostArray, PendingHostArray};
+pub use nxrt_tensor::{HostElement, OwnedHostArray, PendingHostArray};
 
 #[cfg(all(test, target_os = "macos"))]
 mod mlx_controlflow_semantic_tests;

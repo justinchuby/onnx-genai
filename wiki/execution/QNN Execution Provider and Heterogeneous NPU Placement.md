@@ -89,6 +89,7 @@ flowchart TB
 `crates/nxrt-ep-qnn/src/lowering/` 明确拒绝依赖 `com.microsoft::MatMulNBits` 或 `com.microsoft::GroupQueryAttention`，完全以标准 ONNX opset 21–29 算子作为输入契约，在 EP 内部降级至 `qti.aisw` 算子包:
 
 - **QDQ 与 LPBQ 融合（`lowering/qdq_fusion.rs`）**:识别标准 `DequantizeLinear(INT4/UINT4/INT8, block_size=32) -> MatMul` 及其全 QDQ `uint16` 残差路径。在符合条件的 HTP 配置下会尝试映射为 QNN 低比特块量化（LPBQ，`QNN_QUANTIZATION_ENCODING_BLOCKWISE_EXPANSION`）并通过 `backendValidateOpConfig` 校验；当后端或配置不支持 LPBQ 时，会回退到其他支持的量化编码或显式反量化路径。
+- **HTP 的有符号分块权重与 FP16 运算**:仅在显式选择 `HtpPrecision::Float16` 时，对图中已声明为 FP16 的静态 MatMul 尝试 `BW_FLOAT_BLOCK`。输入和输出须已有逐张量 INT16/UINT16 QDQ、FP16 scale 和有限的 FP16 反量化范围。权重必须沿收缩轴 K 整块量化，保留每个 INT8 或 INT4 系数、分块 scale 和 `offset = -zero_point`。INT4 优先使用通过验证的精确 LPBQ；否则按 ONNX 的低半字节优先顺序解包到有符号字节，不重新量化。HTP 将激活反量化后执行 FP16 MatMul，再按图中原有编码量化输出；不是 W4A16 或 W8A16 整数运算。只有 QAIRT 校验通过才使用该路径；默认精度、Adreno 和未通过验证时的回退路径不变。
 - **Attention 与多模态降级（`lowering/attention.rs`、`lowering/multimodal.rs`）**:将标准 opset 23–29 `Attention` 与多模态视觉/音频子图分解为 QNN HTP/GPU 原生算子微计划（`LoweredTensor::OnnxValue` / `Internal` / `StaticConstant`）。
 - **标量广播**:对于输出不是标量的逐元素运算，QNN 可将不可覆盖的标量常量绑定为单元素向量。ONNX 图中的原始形状和其他消费者不变。
 - **子图发现与凸分区（`partition.rs`、`provider.rs`）**:原生 QNN EP 在自己的图编译 pass 中通过 `backendValidateOpConfig` 验证候选算子并执行无环凸（convex）子图切分（把整个子图折叠为 `QNN_FUSED_OP`）；在单节点 `supports_op` 查询中仅识别已折叠的 QNN 融合节点，其余节点交由 CPU 回退或拒绝。
@@ -111,6 +112,8 @@ flowchart TB
    `QnnExecutionProvider::with_shared_context(context, Some("ar1"))` 继承上下文的后端和调优配置，只为调用方覆盖图名前缀。
 2. **单 `.bin` 序列化与恢复**:一个 `QnnSharedContext` 可通过原生二进制 save/load API 把其中所有已编译图和共享权重序列化为单个 `.bin` 文件。恢复时由单个 `QnnSharedContext` 加载该 `.bin`（此时应用 `share_resources` 配置），再按图名取出各会话的子图句柄；若由两个独立的上下文实例各自加载同一 `.bin` 文件，则不会在内存中共享活动上下文。
 3. **测试隔离**:单元测试通过 `mock.rs` 中的纯 Rust QNN C API 模拟实现在无高通硬件的 CI 主机与 Miri 下验证 FFI 布局、指针生命周期与共享上下文契约。
+
+Windows ARM64 上可显式调用 `QnnSharedContext::from_mapped_binary_file(runtime, path)`。它要求 HTP、支持只读 DMA 导入的 FastRPC、QNN 2.40 或更新版本的回调表、QnnSystem 只读元数据 API，以及 3.3.3 或更新版本的 HTP 上下文文件。该入口通过文件页导入权重，避免先把整份二进制拷进堆；它不限制设备总内存。只读文件租约由上下文持有，已加载图仍存活时不能覆盖文件。不支持时返回错误而不静默回退；普通 `from_binary_file` 的行为不变。
 
 ## 三、成本模型与 `PlacementPlanner` 异构放置
 

@@ -13,9 +13,11 @@ import tarfile
 import tomllib
 from types import MappingProxyType
 
+# Only forks whose original sources compile against the current dependency graph
+# can inherit diagnostics. The toktrie adapter now uses nxrt-model-io and goes
+# through strict Clippy like other workspace code.
 PACKAGES = (
     "nxrt-regex-automata", "nxrt-fancy-regex",
-    "nxrt-toktrie-hf-tokenizers",
     "nxrt-minijinja", "nxrt-minijinja-contrib",
 )
 

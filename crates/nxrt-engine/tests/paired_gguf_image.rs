@@ -5,6 +5,7 @@ use nxrt_engine::{
     NativeDecodeDevice,
     pipeline::{GenerationBoundary, GenerationControl},
 };
+use nxrt_model_io::gguf_source::GgufSourceSelection;
 use nxrt_scheduler::{ResourceLimit, ResourceLimits};
 use std::sync::Arc;
 // Shared source writer includes scalar helpers unused by this media test.
@@ -83,9 +84,7 @@ fn paired_original_gguf_image_executes_full_chain_changes_scores_and_cancel_retr
     std::fs::write(&decoder, &source)?;
     std::fs::write(&projector, clip)?;
     let config = EngineConfig {
-        mmproj: Some(nxrt_engine::GgufSourceSelection::Discover(
-            projector.clone(),
-        )),
+        mmproj: Some(GgufSourceSelection::Discover(projector.clone())),
         decode_backend: EngineDecodeBackend::Native,
         native_device: Some(NativeDecodeDevice::Cpu),
         limits: ResourceLimits {
@@ -101,6 +100,7 @@ fn paired_original_gguf_image_executes_full_chain_changes_scores_and_cancel_retr
     let mut engine = Engine::from_prepared(Arc::clone(&prepared), config.clone())?;
     let mut base_config = config.clone();
     base_config.mmproj = None;
+    let mut fresh_text = Engine::from_prepared(Arc::clone(&prepared), config.clone())?;
     let mut sibling = Engine::from_prepared(Arc::clone(&prepared), config)?;
     drop(prepared);
     let a = include_bytes!("../../nxrt-preprocess/tests/fixtures/clip_pillow/wide_odd.png");
@@ -108,6 +108,7 @@ fn paired_original_gguf_image_executes_full_chain_changes_scores_and_cancel_retr
     let first =
         engine.generate_with_pipeline_request(engine.image_request("a ", "b", a, options())?)?;
     assert_eq!(first.token_ids.len(), 3);
+    assert_eq!(first.retained_cache_tokens, 0);
     assert_eq!(engine.component_invocations().get("vision"), Some(&1));
     assert_eq!(engine.component_invocations().get("embedding"), Some(&3));
     assert!(
@@ -131,6 +132,11 @@ fn paired_original_gguf_image_executes_full_chain_changes_scores_and_cancel_retr
         probabilities(&other),
         "genuine different encoded images must change actual model logits/probabilities, not merely token counts"
     );
+    let second =
+        engine.generate_with_pipeline_request(engine.image_request("a ", "b", b, options())?)?;
+    assert_eq!(second.retained_cache_tokens, 0);
+    assert_eq!(second.token_ids, other.token_ids);
+    assert_eq!(probabilities(&second), probabilities(&other));
     let control = GenerationControl::new();
     let cancel = control.clone();
     let control = control.with_checkpoint(move |boundary| {
@@ -159,6 +165,13 @@ fn paired_original_gguf_image_executes_full_chain_changes_scores_and_cancel_retr
         callbacks, 0,
         "cancel before semantic commit cannot publish provisional tokens"
     );
+    let plain = nxrt_engine::GenerateRequest {
+        prompt: nxrt_engine::GeneratePrompt::TokenIds(vec![1, 2]),
+        options: options(),
+    };
+    let after_failed_image = engine
+        .generate_with_pipeline_request(nxrt_engine::PipelineGenerateRequest::new(plain.clone()))?;
+    assert_eq!(after_failed_image.prefix_cache_hit_len, 0);
     let healthy =
         engine.generate_with_pipeline_request(engine.image_request("a ", "b", a, options())?)?;
     assert_eq!(healthy.token_ids, first.token_ids);
@@ -181,34 +194,40 @@ fn paired_original_gguf_image_executes_full_chain_changes_scores_and_cancel_retr
     let final_result =
         engine.generate_with_pipeline_request(engine.image_request("a ", "b", a, options())?)?;
     assert_eq!(probabilities(&final_result), probabilities(&first));
-    let plain = nxrt_engine::GenerateRequest {
-        prompt: nxrt_engine::GeneratePrompt::TokenIds(vec![1, 2]),
-        options: options(),
-    };
     let text = engine
         .generate_with_pipeline_request(nxrt_engine::PipelineGenerateRequest::new(plain.clone()))?;
+    let fresh = fresh_text
+        .generate_with_pipeline_request(nxrt_engine::PipelineGenerateRequest::new(plain.clone()))?;
+    assert_eq!(text.token_ids, fresh.token_ids);
+    assert_eq!(after_failed_image.token_ids, fresh.token_ids);
     let mut base = Engine::from_dir(&decoder, base_config)?;
     let original = base.generate(plain)?;
     assert_eq!(text.token_ids, original.token_ids);
-    let actual = probabilities(&text);
-    let expected = probabilities(&original);
-    assert_eq!(actual.len(), expected.len());
-    for ((actual_token, actual_score), (expected_token, expected_score)) in
-        actual.iter().zip(&expected)
-    {
-        assert_eq!(
-            actual_token, expected_token,
-            "top-logprob ordering is preserved"
-        );
-        // Raw token lookup and the embedded-input path can use different CPU
-        // projection tiles. Preserve token identity and a tight f32 score bound.
-        assert!(
-            actual_score.is_finite()
-                && expected_score.is_finite()
-                && (actual_score - expected_score).abs()
-                    <= 4.0 * f32::EPSILON * expected_score.abs().max(1.0),
-            "no-media score differs for token {actual_token}: {actual_score} vs {expected_score}"
-        );
+    for (result, reference) in [
+        (&text, &original),
+        (&text, &fresh),
+        (&after_failed_image, &fresh),
+    ] {
+        let actual = probabilities(result);
+        let expected = probabilities(reference);
+        assert_eq!(actual.len(), expected.len());
+        for ((actual_token, actual_score), (expected_token, expected_score)) in
+            actual.iter().zip(&expected)
+        {
+            assert_eq!(
+                actual_token, expected_token,
+                "top-logprob ordering is preserved"
+            );
+            // Warm and fresh executors may select different CPU projection
+            // tiles. Preserve token identity and a tight f32 score bound.
+            assert!(
+                actual_score.is_finite()
+                    && expected_score.is_finite()
+                    && (actual_score - expected_score).abs()
+                        <= 4.0 * f32::EPSILON * expected_score.abs().max(1.0),
+                "no-media score differs for token {actual_token}: {actual_score} vs {expected_score}"
+            );
+        }
     }
     assert_eq!(std::fs::read(&decoder)?, source);
     assert_eq!(std::fs::read(&projector)?, clip);
@@ -237,7 +256,7 @@ fn paired_public_image_request_rejects_a_full_physical_context_before_forward() 
     let engine = Engine::from_dir(
         &decoder,
         EngineConfig {
-            mmproj: Some(nxrt_engine::GgufSourceSelection::Discover(projector)),
+            mmproj: Some(GgufSourceSelection::Discover(projector)),
             decode_backend: EngineDecodeBackend::Native,
             native_device: Some(NativeDecodeDevice::Cpu),
             ..Default::default()

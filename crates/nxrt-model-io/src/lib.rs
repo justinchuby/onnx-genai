@@ -2,9 +2,12 @@
 mod error;
 pub use error::{ModelIoError, Result};
 mod adapter_storage;
+pub mod cached_assets;
 pub mod chat_template;
+pub mod gguf_catalog;
 pub mod gguf_inspection;
 pub mod gguf_lora;
+pub mod gguf_source;
 pub mod peft_lora;
 pub mod tokenizer;
 pub use adapter_storage::{DecodedPair, ScalarFactorStorage};

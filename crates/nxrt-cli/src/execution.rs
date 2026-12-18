@@ -316,9 +316,8 @@ impl Backend {
 
     /// The package's declared generation defaults, when it declared any.
     ///
-    /// A package states its sampling regime (a reasoning model shipping
-    /// `do_sample: true`, or a legacy `search` block imported into
-    /// `generation.defaults`) as part of what the model *is*. Discarding it
+    /// A package states its sampling regime in `generation.defaults`, for
+    /// example with `do_sample: true`. Discarding it
     /// silently reinterprets every such package as greedy, which is not a
     /// neutral default: a model tuned to sample can degenerate into repetition
     /// under argmax. Explicit CLI flags still win — this only supplies the

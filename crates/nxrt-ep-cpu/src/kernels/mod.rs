@@ -792,7 +792,8 @@ pub mod cast;
 pub mod causal_conv;
 pub mod compress;
 pub mod concat;
-pub mod constant;
+#[cfg(test)]
+mod constant;
 pub mod constant_of_shape;
 pub mod contrib_fused;
 pub mod dense_elementwise;
@@ -876,7 +877,8 @@ pub mod rotary_embedding;
 pub mod sdpa;
 pub mod selection;
 pub mod sequence;
-pub mod shape;
+#[cfg(test)]
+mod shape;
 pub mod simd_activations;
 pub mod simd_normalize;
 pub mod simd_quant;
@@ -1723,9 +1725,8 @@ pub(crate) fn build_cpu_registry_with_resources(
         nxrt_ep_api::WorkspacePlanning::Metadata,
         Box::new(attention::StorageAttentionFactory),
     );
-    // The optimizer's exact-GELU fusion emits `com.microsoft::Gelu`; bind its
-    // CPU kernel in the same contrib domain (there is no standard-domain `Gelu`
-    // op, so it is registered only under `com.microsoft`).
+    // Keep an exact-only entry for contrib graphs with lowering disabled or
+    // opset-pinned; both domains execute the same CPU implementation.
     rec.register(
         OpKey::new("Gelu", "com.microsoft", 1),
         nxrt_ep_api::WorkspacePlanning::None,
@@ -1786,8 +1787,7 @@ pub(crate) fn build_cpu_registry_with_resources(
     // model opset.
     //
     // `ai.onnx::Gelu` was added at opset 20 with the `approximate` attribute
-    // ("none" = exact erf, "tanh" = tanh approximation). Distinct from the
-    // com.microsoft::Gelu contrib op above.
+    // ("none" = exact erf, "tanh" = tanh approximation).
     rec.register(
         OpKey::new("Gelu", "", 20),
         nxrt_ep_api::WorkspacePlanning::None,
@@ -1986,7 +1986,7 @@ pub(crate) fn build_cpu_registry_with_resources(
     rec.register(
         OpKey::new("Shape", "", 1),
         nxrt_ep_api::WorkspacePlanning::None,
-        Box::new(shape::ShapeFactory),
+        Box::new(nxrt_ep_ops::tensor_metadata::ShapeFactory),
     );
     rec.register(
         OpKey::new("Unsqueeze", "", 1),
@@ -2062,7 +2062,7 @@ pub(crate) fn build_cpu_registry_with_resources(
     rec.register(
         OpKey::new("Constant", "", 1),
         nxrt_ep_api::WorkspacePlanning::None,
-        Box::new(constant::ConstantFactory),
+        Box::new(nxrt_ep_ops::constant::ConstantFactory),
     );
     // GEMM.
     rec.register(
@@ -2465,7 +2465,7 @@ pub(crate) fn build_cpu_registry_with_resources(
     rec.register(
         OpKey::new("Size", "", 1),
         nxrt_ep_api::WorkspacePlanning::None,
-        Box::new(movement_ops::SizeFactory),
+        Box::new(nxrt_ep_ops::tensor_metadata::SizeFactory),
     );
     rec.register(
         OpKey::new("Trilu", "", 14),

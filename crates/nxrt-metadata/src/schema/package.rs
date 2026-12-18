@@ -8,6 +8,76 @@
 use super::*;
 use std::collections::BTreeSet;
 
+/// Namespaced extension identifier regex pattern matching `is_valid_extension_id`.
+pub(super) const EXTENSION_ID_PATTERN: &str = r"^[a-z][a-z0-9_-]*(\.[a-z][a-z0-9_-]*)+$";
+
+/// Deserialize a namespaced extension map while rejecting duplicate keys so a
+/// later `ignorable` entry can never silently overwrite an earlier `required` entry.
+pub(super) fn deserialize_extension_map<'de, D>(
+    deserializer: D,
+) -> Result<BTreeMap<String, MetadataExtension>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct ExtensionMapVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for ExtensionMapVisitor {
+        type Value = BTreeMap<String, MetadataExtension>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a map of unique namespaced extension identifiers")
+        }
+
+        fn visit_map<A>(self, mut access: A) -> Result<Self::Value, A::Error>
+        where
+            A: serde::de::MapAccess<'de>,
+        {
+            let mut map = BTreeMap::new();
+            while let Some((key, value)) = access.next_entry::<String, MetadataExtension>()? {
+                if map.contains_key(&key) {
+                    return Err(serde::de::Error::custom(format!(
+                        "duplicate extension identifier '{key}'; declare each namespaced \
+                         extension at most once"
+                    )));
+                }
+                map.insert(key, value);
+            }
+            Ok(map)
+        }
+    }
+
+    deserializer.deserialize_map(ExtensionMapVisitor)
+}
+
+/// Whether a reader that does not implement an extension must fail closed or skip it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ExtensionRequirement {
+    /// A reader that does not implement this exact `(id, version)` pair must refuse the package.
+    Required,
+    /// A reader that does not implement this exact `(id, version)` pair must skip it safely.
+    Ignorable,
+}
+
+/// One namespaced, versioned, requirement-explicit metadata extension.
+///
+/// Extensions allow domain profiles, experimental techniques, and accelerator
+/// hints to evolve independently of core `v1` without bumping a linear minor
+/// version or relaxing `deny_unknown_fields` on core structs.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MetadataExtension {
+    /// Exact version of this extension's own contract (e.g. `"1"`, `"1.0"`).
+    #[schemars(length(min = 1), regex(pattern = r".*\S.*"))]
+    pub version: String,
+    /// Explicit admission rule (`required` or `ignorable`), always serialized
+    /// so every package document remains self-contained.
+    pub requirement: ExtensionRequirement,
+    /// Extension-owned structured payload validated by the extension's consumer.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub config: BTreeMap<String, serde_json::Value>,
+}
+
 /// Exact package facts required to interpret request data correctly.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -120,10 +190,7 @@ pub struct TokenizerArtifact {
     pub location: String,
 
     /// Explicit representation; a filename never selects a tokenizer parser.
-    #[serde(
-        default,
-        skip_serializing_if = "TokenizerArtifactFormat::is_standalone_json"
-    )]
+    #[serde(default)]
     pub format: TokenizerArtifactFormat,
 }
 
@@ -166,7 +233,7 @@ pub struct TokenFacts {
     /// Every token id that terminates package-default autoregressive generation.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub eos_token_id: Vec<u32>,
-    /// Preferred end-of-turn token (schema v1.9+); must belong to eos_token_id.
+    /// Preferred end-of-turn token; must belong to eos_token_id.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub eot_token_id: Option<u32>,
     /// Separator token used by sequence-pair models.
@@ -294,6 +361,14 @@ pub struct TaskProfile {
     /// in cache correctness dependencies.
     #[serde(default)]
     pub generation_affecting: bool,
+
+    /// Forward-compatible structured configuration payload for custom or future
+    /// profile kinds/versions. Built-in profiles at supported versions reject
+    /// unexpected keys here so typos still fail closed, while unknown or
+    /// future-version `ignorable` profiles can carry arbitrary domain config
+    /// without failing deserialization on older readers.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub config: BTreeMap<String, serde_json::Value>,
 }
 
 /// Model-authored query/document image positions. Each name references an
@@ -420,7 +495,7 @@ pub struct DecisionSpec {
     /// Jinja context: state, instructions, type, options (key/description), variant.
     #[serde(default)]
     pub prompt_template: String,
-    /// Request semantics authored explicitly in schema v1.11 and newer.
+    /// Request semantics authored explicitly for decision profiles.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_policy: Option<DecisionInputPolicy>,
     pub max_options: std::num::NonZeroUsize,
@@ -1059,6 +1134,23 @@ pub enum SpeculativeProposalExecution {
         /// Parent-pointer or ancestor-mask topology over `candidate_tokens`.
         topology: CandidateTreeTopology,
     },
+    /// Forward-compatible namespaced speculative execution contract for future
+    /// proposal schemes without modifying the core `v1` enum. Fails closed
+    /// unless the runtime explicitly admits `(identity, version)`.
+    Extension {
+        /// Namespaced extension identifier (e.g. `pkg.nxrt.medusa`).
+        #[schemars(
+            length(min = 3),
+            regex(pattern = r"^[a-z][a-z0-9_-]*(\.[a-z][a-z0-9_-]*)+$")
+        )]
+        identity: String,
+        /// Exact extension version (e.g. `"1"`).
+        #[schemars(length(min = 1), regex(pattern = r".*\S.*"))]
+        version: String,
+        /// Extension-owned structured configuration payload.
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        config: BTreeMap<String, serde_json::Value>,
+    },
 }
 
 fn one() -> usize {
@@ -1098,7 +1190,7 @@ pub enum MtpProposalState {
     AcceptedPrefix {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         recurrent: Vec<SpeculativeRecurrenceBinding>,
-        /// Schema v1.24+. Required exactly when a recurrent cell owns target_hidden_input.
+        /// Required exactly when a recurrent cell owns target_hidden_input.
         /// Its explicit cold/reset event replaces the workflow literal seed;
         /// aligned subsequent steps use this one cell's actual carried output.
         #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -23,7 +23,6 @@
       "ONNX_GENAI_KV_CACHE_DIR",
       "ONNX_GENAI_KV_CACHE_DISK_BYTES",
       "ONNX_GENAI_KV_CACHE_RAM_BYTES",
-      "ONNX_GENAI_LEGACY_ALLOCATOR",
       "ONNX_GENAI_LINKED_MODEL_CACHE",
       "ONNX_GENAI_MANAGED_WEIGHT_STREAMING",
       "ONNX_GENAI_NATIVE_DECODER_CAPTURE_STEP_INPUTS",
@@ -232,23 +231,83 @@
       "ONNX_GENAI_VRAM_LIMIT"
     ],
     "nxrt-session": [
-      "NXRT_ACTIVATION_MEMORY_PLAN",
-      "NXRT_EXEC_PHASE_PROFILE",
-      "ONNX_GENAI_CAPTURE_CLASSIFIER",
-      "ONNX_GENAI_DECODE_MEMO_STATS",
-      "ONNX_GENAI_DECODE_MEMO_VERIFY",
-      "ONNX_GENAI_HETERO",
-      "ONNX_GENAI_LOG_CAPTURE_SEGMENTS",
-      "ONNX_GENAI_LOG_WORKSPACE_BOUND",
-      "ONNX_GENAI_PROFILE_OPS",
-      "ONNX_GENAI_SCAN_INLINE_SINGLE_TRIP",
-      "ONNX_GENAI_WEIGHT_OFFLOAD_PREFETCH_LOOKAHEAD_NODES"
+      "ONNX_GENAI_HETERO"
     ],
     "nxrt-tracer": [
       "NXRT_PYTHON_SITE_PACKAGES"
     ]
   },
   "registered": [
+    {
+      "name": "NXRT_ACTIVATION_MEMORY_PLAN",
+      "owner": "nxrt-executor",
+      "scope": "runtime",
+      "purpose": "Enable selected-executor activation memory planning.",
+      "default": "Off unless enabled explicitly or through NXRT_EXEC_PHASE_PROFILE."
+    },
+    {
+      "name": "NXRT_EXEC_PHASE_PROFILE",
+      "owner": "nxrt-executor",
+      "scope": "runtime",
+      "purpose": "Collect selected execution phase timings and enable activation memory planning.",
+      "default": "Off when unset."
+    },
+    {
+      "name": "ONNX_GENAI_CAPTURE_CLASSIFIER",
+      "owner": "nxrt-executor",
+      "scope": "runtime",
+      "purpose": "Select the capture shape-lineage classifier.",
+      "default": "Fail-safe; capture only with positive shape evidence."
+    },
+    {
+      "name": "ONNX_GENAI_DECODE_MEMO_STATS",
+      "owner": "nxrt-executor",
+      "scope": "runtime",
+      "purpose": "Print decode memo and dispatch reuse counters at executor teardown.",
+      "default": "Off when unset."
+    },
+    {
+      "name": "ONNX_GENAI_DECODE_MEMO_VERIFY",
+      "owner": "nxrt-executor",
+      "scope": "runtime",
+      "purpose": "Check memoized decode shapes against the full resolver.",
+      "default": "Always on in debug builds; off by default otherwise."
+    },
+    {
+      "name": "ONNX_GENAI_LOG_CAPTURE_SEGMENTS",
+      "owner": "nxrt-executor",
+      "scope": "runtime",
+      "purpose": "Print captured segments and their eager seam diagnostics.",
+      "default": "Off when unset."
+    },
+    {
+      "name": "ONNX_GENAI_LOG_WORKSPACE_BOUND",
+      "owner": "nxrt-executor",
+      "scope": "runtime",
+      "purpose": "Print workspace geometry bounds and planning diagnostics.",
+      "default": "Off when unset."
+    },
+    {
+      "name": "ONNX_GENAI_PROFILE_OPS",
+      "owner": "nxrt-executor",
+      "scope": "runtime",
+      "purpose": "Collect per-op timings, optionally synchronizing the device and grouping by output shape.",
+      "default": "Off when unset."
+    },
+    {
+      "name": "ONNX_GENAI_SCAN_INLINE_SINGLE_TRIP",
+      "owner": "nxrt-executor",
+      "scope": "runtime",
+      "purpose": "Select inline execution of eligible single-trip ONNX Scan bodies.",
+      "default": "Off; execute the ordinary Scan loop."
+    },
+    {
+      "name": "ONNX_GENAI_WEIGHT_OFFLOAD_PREFETCH_LOOKAHEAD_NODES",
+      "owner": "nxrt-executor",
+      "scope": "runtime",
+      "purpose": "Set dense lazy-weight prefetch lookahead in execution nodes.",
+      "default": "1 node."
+    },
     {
       "name": "NXRT_DRIFT_METAL_DISPATCHES_PER_RANGE",
       "owner": "nxrt-ep-drift-plugin",

@@ -217,6 +217,9 @@ pub(crate) unsafe fn device_from_memory_info(
     let get_id = api
         .MemoryInfoGetId
         .ok_or("OrtApi.MemoryInfoGetId is null")?;
+    let release = api
+        .ReleaseStatus
+        .ok_or("OrtApi.ReleaseStatus is unavailable for memory info; use a compatible host")?;
     if memory_info.is_null() {
         return Err(format!("{context} has null OrtMemoryInfo"));
     }
@@ -227,17 +230,29 @@ pub(crate) unsafe fn device_from_memory_info(
     let mut name_ptr = std::ptr::null();
     crate::dispatch_probe::ort_call();
     let status = unsafe { get_name(memory_info, &mut name_ptr) };
-    if !status.is_null() || name_ptr.is_null() {
-        return Err(format!("MemoryInfoGetName failed for {context}"));
+    if !status.is_null() {
+        let message = unsafe { crate::status::take_status_message(api, status, release) }
+            .unwrap_or_else(|| "host returned no diagnostic; check the memory descriptor".into());
+        return Err(format!("MemoryInfoGetName failed for {context}: {message}"));
+    }
+    if name_ptr.is_null() {
+        return Err(format!(
+            "MemoryInfoGetName returned no allocator name for {context}; check the memory descriptor"
+        ));
     }
     let name = unsafe { CStr::from_ptr(name_ptr) }.to_string_lossy();
 
     let mut raw_id = 0i32;
     crate::dispatch_probe::ort_call();
     let status = unsafe { get_id(memory_info, &mut raw_id) };
-    if !status.is_null() || raw_id < 0 {
+    if !status.is_null() {
+        let message = unsafe { crate::status::take_status_message(api, status, release) }
+            .unwrap_or_else(|| "host returned no diagnostic; check the memory descriptor".into());
+        return Err(format!("MemoryInfoGetId failed for {context}: {message}"));
+    }
+    if raw_id < 0 {
         return Err(format!(
-            "MemoryInfoGetId failed for {context} or returned invalid id {raw_id}"
+            "MemoryInfoGetId returned invalid id {raw_id} for {context}; check the memory descriptor"
         ));
     }
     let index = raw_id as u32;
@@ -264,22 +279,23 @@ pub(crate) struct OwnedOutput {
     pub dtype: DataType,
     pub shape: DimVec<usize>,
     pub strides: DimVec<i64>,
+    pub device: DeviceId,
     /// Memory info ORT placed this output on. For a boundary GPU node ORT
     /// places the output on the device, so this is a *valid device*
     /// `OrtMemoryInfo` the executor can reuse to allocate staging scratch for
-    /// host-resident inputs (#982). Null if it could not be read.
+    /// host-resident inputs (#982). Null for known Host-only allocations.
     pub mem_info: *const ort::OrtMemoryInfo,
 }
 
 impl OwnedOutput {
     /// Borrow an already-written ORT output without copying its payload.
-    pub fn view(&self, device: DeviceId) -> TensorView<'_> {
+    pub fn view(&self) -> TensorView<'_> {
         TensorView::new(
             DevicePtr(self.data_ptr.cast_const()),
             self.dtype,
             &self.shape,
             &self.strides,
-            device,
+            self.device,
         )
     }
 
@@ -290,7 +306,7 @@ impl OwnedOutput {
             self.dtype,
             &self.shape,
             &self.strides,
-            DeviceId::cpu(),
+            self.device,
         )
     }
 }
@@ -580,6 +596,33 @@ pub(crate) unsafe fn read_inputs(
     Ok(inputs)
 }
 
+#[derive(Debug)]
+pub(crate) struct OutputAllocationError {
+    pub(crate) message: String,
+    pub(crate) invalid_argument: bool,
+}
+
+impl From<String> for OutputAllocationError {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            invalid_argument: false,
+        }
+    }
+}
+
+impl From<&str> for OutputAllocationError {
+    fn from(message: &str) -> Self {
+        message.to_owned().into()
+    }
+}
+
+impl std::fmt::Display for OutputAllocationError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.message.fmt(formatter)
+    }
+}
+
 /// Allocate an output tensor in the `OrtKernelContext` with the given shape.
 ///
 /// # Safety
@@ -592,12 +635,12 @@ pub(crate) unsafe fn allocate_output(
     shape: &[usize],
     dtype: DataType,
     want_mem_info: bool,
-) -> Result<OwnedOutput, String> {
+) -> Result<OwnedOutput, OutputAllocationError> {
     let _probe = crate::dispatch_probe::Phase::Allocate.enter();
     if matches!(dtype, DataType::Undefined | DataType::String) {
         return Err(format!(
             "output {index} dtype {dtype:?} has no raw numeric storage; bind a concrete raw tensor dtype"
-        ));
+        ).into());
     }
     nxrt_ir::checked_expected_bytes(dtype,shape).ok_or_else(||format!("output {index} dtype {dtype:?} shape {shape:?} has unrepresentable storage bytes; reduce output dimensions"))?;
     let strides = contiguous_strides(shape).map_err(|e| format!("output {index} strides: {e}"))?;
@@ -636,17 +679,35 @@ pub(crate) unsafe fn allocate_output(
     crate::dispatch_probe::ort_call();
     let status = unsafe { get_output(ctx, index, dims.as_ptr(), dims.len(), &mut value) };
     if !status.is_null() {
-        return Err(format!("KernelContext_GetOutput({index}) failed"));
+        let invalid_argument = api.ReleaseStatus.is_some()
+            && api.GetErrorCode.is_some_and(|get_code| {
+                crate::dispatch_probe::ort_call();
+                // SAFETY: Status is still live and belongs to this API.
+                unsafe { get_code(status) == ort::ORT_INVALID_ARGUMENT }
+            });
+        let detail = api.ReleaseStatus.and_then(|release| {
+            // SAFETY: The failure returned an owned status from this host.
+            unsafe { crate::status::take_status_message(api, status, release) }
+        });
+        return Err(OutputAllocationError {
+            message: format!(
+                "KernelContext_GetOutput({index}) failed: {}",
+                detail.as_deref().unwrap_or(
+                    "host supplied no readable diagnostic; check the bound output shape"
+                ),
+            ),
+            invalid_argument,
+        });
     }
     if value.is_null() {
-        return Err(format!("KernelContext_GetOutput({index}) returned null"));
+        return Err(format!("KernelContext_GetOutput({index}) returned null").into());
     }
 
     let mut data: *mut c_void = std::ptr::null_mut();
     crate::dispatch_probe::ort_call();
     let status = unsafe { get_mutable_data(value, &mut data) };
     if !status.is_null() {
-        return Err(format!("GetTensorMutableData failed for output {index}"));
+        return Err(format!("GetTensorMutableData failed for output {index}").into());
     }
     let data = present_tensor_data(
         data.cast_const(),
@@ -655,26 +716,32 @@ pub(crate) unsafe fn allocate_output(
     )?
     .cast_mut();
 
-    // Best-effort read of the output's memory info. Used to source a valid
-    // device `OrtMemoryInfo` for staging scratch (#982); a null result simply
-    // means this output cannot be used as that source.
-    //
-    // Skipped entirely when the caller has no device staging configured. The
-    // only consumer of this field is `stage_host_boundary_inputs`, which a host
-    // EP never reaches, so on the CPU path this was one ORT FFI call per output
-    // per `Run` whose result was dropped unread.
-    let mem_info = match api.GetTensorMemoryInfo.filter(|_| want_mem_info) {
-        Some(get_mem_info) => {
-            let mut mi: *const ort::OrtMemoryInfo = std::ptr::null();
-            crate::dispatch_probe::ort_call();
-            let status = unsafe { get_mem_info(value, &mut mi) };
-            if status.is_null() {
-                mi
-            } else {
-                std::ptr::null()
-            }
+    // Host-only providers already have a placement proof and pay no ORT
+    // calls. A Device provider must classify the *actual* output, even when
+    // every input is already resident and staging is unnecessary.
+    let (mem_info, device) = if want_mem_info {
+        let get_mem_info = api.GetTensorMemoryInfo.ok_or(
+            "OrtApi.GetTensorMemoryInfo is unavailable for Device output; use a compatible host",
+        )?;
+        let release_status = api.ReleaseStatus.ok_or(
+            "OrtApi.ReleaseStatus is unavailable for Device output; use a compatible host",
+        )?;
+        let mut info = std::ptr::null();
+        crate::dispatch_probe::ort_call();
+        let status = unsafe { get_mem_info(value, &mut info) };
+        if !status.is_null() {
+            // SAFETY: This non-null error was returned by the same host API.
+            let message =
+                unsafe { crate::status::take_status_message(api, status, release_status) }
+                    .unwrap_or_else(|| {
+                        "host returned no diagnostic; check the device allocator".into()
+                    });
+            return Err(format!("GetTensorMemoryInfo failed for output {index}: {message}").into());
         }
-        None => std::ptr::null(),
+        let device = unsafe { device_from_memory_info(api, info, format_args!("output {index}")) }?;
+        (info, device)
+    } else {
+        (std::ptr::null(), DeviceId::cpu())
     };
 
     // An ordinary rank keeps both of these inline, so the common output costs
@@ -689,6 +756,7 @@ pub(crate) unsafe fn allocate_output(
         dtype,
         shape,
         strides,
+        device,
         mem_info,
     })
 }
@@ -770,12 +838,12 @@ mod tests {
         mem_info: *mut *const ort::OrtMemoryInfo,
     ) -> ort::OrtStatusPtr {
         MEM_INFO_CALLS.fetch_add(1, Ordering::Relaxed);
-        unsafe { *mem_info = std::ptr::null() };
+        unsafe { *mem_info = std::ptr::dangling() };
         std::ptr::null_mut()
     }
 
-    /// `GetTensorMemoryInfo` is one ORT call per output per `Run`, and its only
-    /// consumer is device staging. A host EP must not pay for it.
+    /// The device tag comes from the actual allocation, without adding any
+    /// device metadata callbacks to the Host-only path.
     ///
     /// Falsifier: make `allocate_output` ignore `want_mem_info` and the first
     /// assertion fails with 1 call instead of 0 (verified).
@@ -785,6 +853,10 @@ mod tests {
         api.KernelContext_GetOutput = Some(fake_get_output);
         api.GetTensorMutableData = Some(fake_get_mutable_data);
         api.GetTensorMemoryInfo = Some(counting_get_mem_info);
+        api.ReleaseStatus = Some(unused_release_status);
+        api.MemoryInfoGetDeviceType = Some(fake_gpu_memory_device_type);
+        api.MemoryInfoGetName = Some(fake_rocm_memory_name);
+        api.MemoryInfoGetId = Some(fake_cuda_memory_id);
         let ctx = std::ptr::dangling_mut::<ort::OrtKernelContext>();
 
         MEM_INFO_CALLS.store(0, Ordering::Relaxed);
@@ -796,17 +868,126 @@ mod tests {
             "a caller with no device staging must not query output placement"
         );
         assert!(out.mem_info.is_null());
+        assert_eq!(out.device, DeviceId::cpu());
         assert_eq!(out.shape, vec![2, 2]);
         assert_eq!(out.strides, vec![2, 1]);
 
-        let _ = unsafe { allocate_output(&api, ctx, 0, &[2, 2], DataType::Float32, true) }
+        let mut out = unsafe { allocate_output(&api, ctx, 0, &[2, 2], DataType::Float32, true) }
             .expect("the fake ORT allocates successfully");
+        let rocm = DeviceId::new(DeviceType::Rocm, 3);
+        assert_eq!(out.view().device, rocm);
+        assert_eq!(out.view_mut().device, rocm);
         assert_eq!(
             MEM_INFO_CALLS.load(Ordering::Relaxed),
             1,
-            "a staging caller still gets the output's memory info"
+            "a device caller resolves the output's actual placement once"
+        );
+        api.GetTensorMemoryInfo = None;
+        assert!(
+            unsafe { allocate_output(&api, ctx, 0, &[2, 2], DataType::Float32, true) }.is_err()
         );
     }
+
+    #[test]
+    fn output_callbacks_preserve_and_release_host_errors() {
+        static RELEASED: AtomicUsize = AtomicUsize::new(0);
+
+        unsafe extern "C" fn get_memory_info_error(
+            _: *const ort::OrtValue,
+            _: *mut *const ort::OrtMemoryInfo,
+        ) -> ort::OrtStatusPtr {
+            Box::into_raw(Box::new(
+                c"GPU allocation descriptor disappeared".to_owned(),
+            ))
+            .cast()
+        }
+
+        unsafe extern "C" fn error_message(
+            status: *const ort::OrtStatus,
+        ) -> *const std::ffi::c_char {
+            // SAFETY: The failing callback returns a boxed CString.
+            unsafe { (*status.cast::<std::ffi::CString>()).as_ptr() }
+        }
+
+        unsafe extern "C" fn release_status(status: ort::OrtStatusPtr) {
+            RELEASED.fetch_add(1, Ordering::Relaxed);
+            // SAFETY: Consumes the single owner returned by the failing callback.
+            drop(unsafe { Box::from_raw(status.cast::<std::ffi::CString>()) });
+        }
+
+        let mut api: ort::OrtApi = unsafe { std::mem::zeroed() };
+        api.KernelContext_GetOutput = Some(fake_get_output);
+        api.GetTensorMutableData = Some(fake_get_mutable_data);
+        api.GetTensorMemoryInfo = Some(get_memory_info_error);
+        api.GetErrorMessage = Some(error_message);
+        api.ReleaseStatus = Some(release_status);
+        let ctx = std::ptr::dangling_mut::<ort::OrtKernelContext>();
+        let error = unsafe { allocate_output(&api, ctx, 2, &[2, 2], DataType::Float32, true) }
+            .err()
+            .expect("device placement must fail closed");
+        assert_eq!(
+            error.message,
+            "GetTensorMemoryInfo failed for output 2: GPU allocation descriptor disappeared"
+        );
+        assert_eq!(RELEASED.load(Ordering::Relaxed), 1);
+        unsafe extern "C" fn bad_name(
+            _: *const ort::OrtMemoryInfo,
+            _: *mut *const std::ffi::c_char,
+        ) -> ort::OrtStatusPtr {
+            Box::into_raw(Box::new(c"allocator name missing".to_owned())).cast()
+        }
+        unsafe extern "C" fn bad_id(
+            _: *const ort::OrtMemoryInfo,
+            _: *mut i32,
+        ) -> ort::OrtStatusPtr {
+            Box::into_raw(Box::new(c"GPU ordinal missing".to_owned())).cast()
+        }
+        api.MemoryInfoGetDeviceType = Some(fake_gpu_memory_device_type);
+        api.MemoryInfoGetId = Some(bad_id);
+        api.MemoryInfoGetName = Some(bad_name);
+        let info = std::ptr::dangling();
+        let error = unsafe { device_from_memory_info(&api, info, "output 2") }.unwrap_err();
+        assert_eq!(
+            error,
+            "MemoryInfoGetName failed for output 2: allocator name missing"
+        );
+        api.MemoryInfoGetName = Some(fake_rocm_memory_name);
+        let error = unsafe { device_from_memory_info(&api, info, "output 2") }.unwrap_err();
+        assert_eq!(
+            error,
+            "MemoryInfoGetId failed for output 2: GPU ordinal missing"
+        );
+        assert_eq!(RELEASED.load(Ordering::Relaxed), 3);
+
+        unsafe extern "C" fn bad_output(
+            _: *mut ort::OrtKernelContext,
+            _: usize,
+            _: *const i64,
+            _: usize,
+            _: *mut *mut ort::OrtValue,
+        ) -> ort::OrtStatusPtr {
+            Box::into_raw(Box::new(
+                c"requested shape differs from the output binding".to_owned(),
+            ))
+            .cast()
+        }
+        api.KernelContext_GetOutput = Some(bad_output);
+        unsafe extern "C" fn bad_output_code(_: *const ort::OrtStatus) -> ort::OrtErrorCode {
+            ort::ORT_INVALID_ARGUMENT
+        }
+        api.GetErrorCode = Some(bad_output_code);
+        let error = unsafe { allocate_output(&api, ctx, 2, &[2, 2], DataType::Float32, false) }
+            .err()
+            .expect("an output shape error must fail before exposing storage");
+        assert_eq!(
+            error.message,
+            "KernelContext_GetOutput(2) failed: requested shape differs from the output binding"
+        );
+        assert!(error.invalid_argument);
+        assert_eq!(RELEASED.load(Ordering::Relaxed), 4);
+    }
+
+    unsafe extern "C" fn unused_release_status(_: ort::OrtStatusPtr) {}
 
     /// How many times the fake ORT below was asked for a shape *reference*.
     static SHAPE_REF_CALLS: AtomicUsize = AtomicUsize::new(0);
@@ -911,6 +1092,14 @@ mod tests {
         out: *mut *const std::ffi::c_char,
     ) -> ort::OrtStatusPtr {
         unsafe { *out = c"Cuda".as_ptr() };
+        std::ptr::null_mut()
+    }
+
+    unsafe extern "C" fn fake_rocm_memory_name(
+        _memory_info: *const ort::OrtMemoryInfo,
+        out: *mut *const std::ffi::c_char,
+    ) -> ort::OrtStatusPtr {
+        unsafe { *out = c"Rocm".as_ptr() };
         std::ptr::null_mut()
     }
 
@@ -1037,6 +1226,7 @@ mod tests {
         api.MemoryInfoGetDeviceType = Some(fake_memory_device_type);
         api.MemoryInfoGetName = Some(fake_memory_name);
         api.MemoryInfoGetId = Some(fake_memory_id);
+        api.ReleaseStatus = Some(unused_release_status);
         api.GetTensorElementTypeAndShapeDataReference = Some(counting_shape_reference);
         api.GetTensorTypeAndShape = Some(counting_get_type_shape);
         api.GetTensorElementType = Some(legacy_get_elem_type);
@@ -1114,6 +1304,7 @@ mod tests {
                 if cuda {
                     api.MemoryInfoGetName = Some(fake_cuda_memory_name);
                     api.MemoryInfoGetId = Some(fake_cuda_memory_id);
+                    api.ReleaseStatus = Some(unused_release_status);
                 }
                 let inputs = unsafe { read_inputs(&api, std::ptr::null_mut()) }.unwrap();
                 let view = inputs[0].view();
@@ -1199,8 +1390,8 @@ mod tests {
                     unsafe { allocate_output(&api, ctx, 7, shape, dtype, false) }.unwrap();
                 assert!(!output.data_ptr.is_null());
                 assert_eq!((output.data_ptr as usize) % std::mem::align_of::<u128>(), 0);
-                assert_eq!(output.view(DeviceId::cpu()).shape, shape);
-                assert!(!output.view(DeviceId::cpu()).is_absent());
+                assert_eq!(output.view().shape, shape);
+                assert!(!output.view().is_absent());
                 output.view_mut().validate().unwrap();
             }
             for shape in [&[][..], &[1usize][..], &[2, 3][..]] {
@@ -1208,10 +1399,10 @@ mod tests {
                     .err()
                     .expect("nonempty null output must fail");
                 assert!(
-                    error.contains("output 7 dtype")
-                        && error.contains("shape")
-                        && error.contains("nonempty")
-                        && error.contains("bind accessible tensor storage"),
+                    error.message.contains("output 7 dtype")
+                        && error.message.contains("shape")
+                        && error.message.contains("nonempty")
+                        && error.message.contains("bind accessible tensor storage"),
                     "{error}"
                 );
             }
@@ -1625,6 +1816,7 @@ mod tests {
             dtype: DataType::Float32,
             shape: DimVec::from_slice(&[2, 3]),
             strides: DimVec::from_slice(&[3, 1]),
+            device: DeviceId::cpu(),
             mem_info: std::ptr::null(),
         };
         let view = output.view_mut();
@@ -1656,6 +1848,7 @@ mod tests {
             dtype: DataType::Float32,
             shape: DimVec::from_slice(&shape),
             strides,
+            device: DeviceId::cpu(),
             mem_info: std::ptr::null(),
         };
         let view = output.view_mut();
@@ -2123,9 +2316,9 @@ mod tests {
             .err()
             .expect("bad suffix must fail");
             assert!(
-                error.contains("output 2")
-                    && error.contains("axis 0")
-                    && error.contains("suffix product"),
+                error.message.contains("output 2")
+                    && error.message.contains("axis 0")
+                    && error.message.contains("suffix product"),
                 "{error}"
             );
             let error =
@@ -2133,7 +2326,7 @@ mod tests {
                     .err()
                     .expect("ORT dimension must not wrap");
             assert!(
-                error.contains("output 3") && error.contains("dimension range"),
+                error.message.contains("output 3") && error.message.contains("dimension range"),
                 "{error}"
             );
             assert_eq!(
@@ -2168,6 +2361,8 @@ mod tests {
 #[cfg(all(test, feature = "dispatch_probe"))]
 mod dispatch_cost {
     use super::*;
+
+    unsafe extern "C" fn unused_release_status(_: ort::OrtStatusPtr) {}
     use crate::dispatch_probe::{self, Event};
 
     const NDIM: usize = 2;
@@ -2284,6 +2479,7 @@ mod dispatch_cost {
         api.MemoryInfoGetDeviceType = Some(fake_memory_device_type);
         api.MemoryInfoGetName = Some(fake_memory_name);
         api.MemoryInfoGetId = Some(fake_memory_id);
+        api.ReleaseStatus = Some(unused_release_status);
         api
     }
 

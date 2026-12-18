@@ -5,6 +5,7 @@ use std::borrow::Cow;
 use std::mem::MaybeUninit;
 
 use nxrt_ep_api::{EpError, Kernel, KernelFactory, Result, TensorMut, TensorView};
+use nxrt_ep_ops::arithmetic::BitwiseOp;
 use nxrt_ir::{DataType, Node};
 
 use super::add::{broadcast_apply, require_same_dtype};
@@ -37,35 +38,6 @@ pub struct BitwiseNotFactory;
 impl KernelFactory for BitwiseNotFactory {
     fn create(&self, _node: &Node, _shapes: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
         Ok(Box::new(BitwiseNotKernel))
-    }
-}
-
-#[derive(Clone, Copy)]
-enum BitwiseOp {
-    And,
-    Or,
-    Xor,
-}
-
-impl BitwiseOp {
-    fn name(self) -> &'static str {
-        match self {
-            Self::And => "BitwiseAnd",
-            Self::Or => "BitwiseOr",
-            Self::Xor => "BitwiseXor",
-        }
-    }
-
-    fn apply<T: BitAnd<Output = T> + BitOr<Output = T> + BitXor<Output = T>>(
-        self,
-        lhs: T,
-        rhs: T,
-    ) -> T {
-        match self {
-            Self::And => lhs & rhs,
-            Self::Or => lhs | rhs,
-            Self::Xor => lhs ^ rhs,
-        }
     }
 }
 

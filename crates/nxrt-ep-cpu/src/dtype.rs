@@ -36,6 +36,7 @@ use std::borrow::Cow;
 
 pub(crate) use nxrt_ep_api::tensor::host::validate_host_output;
 use nxrt_ep_api::{EpError, Result, TensorMut, TensorView};
+use nxrt_ep_ops::arithmetic::ComputeDomain;
 use nxrt_ir::DataType;
 
 use crate::strided::{elem_offset, next_index};
@@ -74,72 +75,6 @@ pub(crate) fn scalar_i64(op: &str, name: &str, input: &TensorView<'_>) -> Result
         }
     }
 }
-
-/// The numeric domain a kernel evaluates arithmetic in.
-///
-/// Kept separate from the storage element type so several storage widths can
-/// share a single arithmetic implementation (all of `f16`/`bf16`/`f32` fold in
-/// `f32`) and so the delicate semantics — NaN-propagating `min`/`max`, integer
-/// wrapping, integer divide-by-zero → 0 — are written exactly once.
-pub trait ComputeDomain: Copy + Default {
-    fn c_add(self, o: Self) -> Self;
-    fn c_sub(self, o: Self) -> Self;
-    fn c_mul(self, o: Self) -> Self;
-    fn c_div(self, o: Self) -> Self;
-    fn c_pow(self, o: Self) -> Self;
-    fn c_div_usize(self, divisor: usize) -> Self;
-    /// ONNX/numpy `Min`: NaN-propagating for floats, `Ord::min` for integers.
-    fn c_min(self, o: Self) -> Self;
-    /// ONNX/numpy `Max`: NaN-propagating for floats, `Ord::max` for integers.
-    fn c_max(self, o: Self) -> Self;
-}
-
-macro_rules! impl_float_compute {
-    ($($t:ty),*) => {$(
-        impl ComputeDomain for $t {
-            #[inline] fn c_add(self, o: Self) -> Self { self + o }
-            #[inline] fn c_sub(self, o: Self) -> Self { self - o }
-            #[inline] fn c_mul(self, o: Self) -> Self { self * o }
-            #[inline] fn c_div(self, o: Self) -> Self { self / o }
-            #[inline] fn c_pow(self, o: Self) -> Self { self.powf(o) }
-            #[inline] fn c_div_usize(self, divisor: usize) -> Self { self / divisor as $t }
-            // Rust's `min`/`max` SUPPRESS NaN (return the non-NaN operand); ONNX
-            // `Min`/`Max` PROPAGATE it (numpy semantics), so guard explicitly.
-            #[inline] fn c_min(self, o: Self) -> Self {
-                if self.is_nan() || o.is_nan() { <$t>::NAN } else { self.min(o) }
-            }
-            #[inline] fn c_max(self, o: Self) -> Self {
-                if self.is_nan() || o.is_nan() { <$t>::NAN } else { self.max(o) }
-            }
-        }
-    )*};
-}
-impl_float_compute!(f32, f64);
-
-macro_rules! impl_int_compute {
-    ($($t:ty),*) => {$(
-        impl ComputeDomain for $t {
-            // C-style wrapping arithmetic, matching ONNX Runtime's integer ops.
-            #[inline] fn c_add(self, o: Self) -> Self { self.wrapping_add(o) }
-            #[inline] fn c_sub(self, o: Self) -> Self { self.wrapping_sub(o) }
-            #[inline] fn c_mul(self, o: Self) -> Self { self.wrapping_mul(o) }
-            // Integer divide-by-zero is UB in ONNX; return 0 (numpy's result)
-            // rather than panicking. `wrapping_div` also absorbs INT_MIN / -1.
-            #[inline] fn c_div(self, o: Self) -> Self {
-                if o == 0 { 0 } else { self.wrapping_div(o) }
-            }
-            // Integer Pow via f64 (exact for the magnitudes ONNX exercises);
-            // negative exponents (fractional result) truncate toward zero.
-            #[inline] fn c_pow(self, o: Self) -> Self { (self as f64).powf(o as f64) as $t }
-            #[inline] fn c_div_usize(self, divisor: usize) -> Self {
-                ((self as i128) / divisor as i128) as $t
-            }
-            #[inline] fn c_min(self, o: Self) -> Self { core::cmp::min(self, o) }
-            #[inline] fn c_max(self, o: Self) -> Self { core::cmp::max(self, o) }
-        }
-    )*};
-}
-impl_int_compute!(i8, i16, i32, i64, u8, u16, u32, u64);
 
 /// A tensor *storage* element type plus its widen/narrow to a [`ComputeDomain`].
 ///

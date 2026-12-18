@@ -482,6 +482,163 @@ fn transpose_explicit_three_axis_permutation() {
     assert_eq!(f32s(&out[0]), vec![1., 4., 2., 5., 3., 6.]);
 }
 
+fn transpose_reference<T: Copy>(data: &[T], shape: &[usize], perm: &[usize]) -> Vec<T> {
+    let rank = shape.len();
+    let mut strides = vec![1usize; rank];
+    for axis in (0..rank.saturating_sub(1)).rev() {
+        strides[axis] = strides[axis + 1] * shape[axis + 1];
+    }
+    let out_shape = perm.iter().map(|&axis| shape[axis]).collect::<Vec<_>>();
+    (0..data.len())
+        .map(|out| {
+            let (mut rem, mut src) = (out, 0);
+            for axis in (0..rank).rev() {
+                src += (rem % out_shape[axis]) * strides[perm[axis]];
+                rem /= out_shape[axis];
+            }
+            data[src]
+        })
+        .collect()
+}
+
+#[cfg_attr(
+    not(feature = "gpu-tests"),
+    ignore = "requires CUDA device; enable the gpu-tests feature on a CUDA runner"
+)]
+#[test]
+fn transpose_tiled_strided_and_generic_plans_match_reference() {
+    let ep = require_cuda();
+    fn check<T: Copy + PartialEq + std::fmt::Debug>(
+        ep: &CudaExecutionProvider,
+        dtype: DataType,
+        shape: &[usize],
+        perm: &[usize],
+        make: impl Fn(usize) -> T,
+    ) {
+        let data = (0..shape.iter().product::<usize>())
+            .map(&make)
+            .collect::<Vec<_>>();
+        let out_shape = perm.iter().map(|&axis| shape[axis]).collect::<Vec<_>>();
+        let perm_attr = perm.iter().map(|&axis| axis as i64).collect();
+        let out = run(
+            ep,
+            "Transpose",
+            13,
+            &[tensor(dtype, shape, &data)],
+            &[(dtype, out_shape)],
+            &[("perm", Attribute::Ints(perm_attr))],
+        );
+        assert_eq!(
+            out[0],
+            raw(&transpose_reference(&data, shape, perm)),
+            "{dtype:?} {shape:?} perm {perm:?}"
+        );
+    }
+    // Batched and plain 2D transposes with partial 32x32 tiles, per width.
+    check(&ep, DataType::Float32, &[3, 37, 70], &[0, 2, 1], |i| {
+        i as u32
+    });
+    check(&ep, DataType::Float16, &[70, 37], &[1, 0], |i| i as u16);
+    check(&ep, DataType::Uint8, &[2, 33, 65], &[0, 2, 1], |i| i as u8);
+    check(&ep, DataType::Int64, &[33, 40], &[1, 0], |i| i as u64 * 3);
+    // A rank-3 permutation without a contiguous second axis, a rank-5
+    // reversal (metadata-table fallback) and a permutation that is a
+    // contiguous copy once unit axes are dropped.
+    check(&ep, DataType::Float32, &[4, 5, 6], &[2, 0, 1], |i| i as u32);
+    check(
+        &ep,
+        DataType::Float32,
+        &[2, 3, 2, 3, 2],
+        &[4, 3, 2, 1, 0],
+        |i| i as u32,
+    );
+    check(&ep, DataType::Float32, &[8, 1, 64], &[1, 0, 2], |i| {
+        i as u32
+    });
+}
+
+#[cfg_attr(
+    not(feature = "gpu-tests"),
+    ignore = "requires CUDA device; enable the gpu-tests feature on a CUDA runner"
+)]
+#[test]
+fn transpose_moving_only_unit_axes_is_a_zero_copy_view() {
+    let ep = require_cuda();
+    let view_of = |shape: &[usize], perm: &[i64]| {
+        let out_shape = perm
+            .iter()
+            .map(|&axis| shape[axis as usize])
+            .collect::<Vec<_>>();
+        let kernel = build_movement_kernel(
+            &ep,
+            "Transpose",
+            &[shape.to_vec()],
+            std::slice::from_ref(&out_shape),
+            &[("perm", Attribute::Ints(perm.to_vec()))],
+        );
+        let strides = nxrt_ir::compute_contiguous_strides(shape).unwrap();
+        let input = TensorView::new(
+            nxrt_ep_api::DevicePtr(0x1000 as *const std::ffi::c_void),
+            DataType::Float32,
+            shape,
+            &strides,
+            ep.device_id(),
+        );
+        kernel.view_outputs(std::slice::from_ref(&input), &[out_shape], 1)
+    };
+    // Decode-time [1, 1, C] -> [1, C, 1]: same bytes, contiguous output.
+    let views = view_of(&[1, 1, 6], &[0, 2, 1]).expect("unit-axis transpose aliases");
+    assert_eq!(views[0].shape, vec![1, 6, 1]);
+    assert_eq!(views[0].strides, vec![6, 1, 1]);
+    assert_eq!(views[0].byte_offset, 0);
+    // Reordering two non-unit axes moves data.
+    assert!(view_of(&[1, 2, 3], &[0, 2, 1]).is_none());
+}
+
+#[cfg_attr(
+    not(feature = "gpu-tests"),
+    ignore = "requires CUDA device; enable the gpu-tests feature on a CUDA runner"
+)]
+#[test]
+fn slice_widened_scalar_and_reversed_plans_match_reference() {
+    let ep = require_cuda();
+    let (rows, cols) = (5usize, 96usize);
+    let data = (0..rows * cols).map(|i| i as u32).collect::<Vec<_>>();
+    // (start, end, step) on the last axis: 16-byte units, 4-byte units and a
+    // reversed run.
+    for (start, end, step) in [(32i64, 64i64, 1i64), (1, 66, 1), (90, 3, -3)] {
+        let picked = if step > 0 {
+            (start..end).step_by(step as usize).collect::<Vec<_>>()
+        } else {
+            let mut v = Vec::new();
+            let mut i = start;
+            while i > end {
+                v.push(i);
+                i += step;
+            }
+            v
+        };
+        let expected = (0..rows)
+            .flat_map(|r| picked.iter().map(move |&c| (r * cols) as u32 + c as u32))
+            .collect::<Vec<_>>();
+        let out = run(
+            &ep,
+            "Slice",
+            13,
+            &[
+                tensor(DataType::Float32, &[rows, cols], &data),
+                tensor(DataType::Int64, &[1], &[start]),
+                tensor(DataType::Int64, &[1], &[end]),
+                tensor(DataType::Int64, &[1], &[1_i64]),
+                tensor(DataType::Int64, &[1], &[step]),
+            ],
+            &[(DataType::Float32, vec![rows, picked.len()])],
+            &[],
+        );
+        assert_eq!(out[0], raw(&expected), "slice {start}..{end} step {step}");
+    }
+}
+
 #[cfg_attr(
     not(feature = "gpu-tests"),
     ignore = "requires CUDA device; enable the gpu-tests feature on a CUDA runner"

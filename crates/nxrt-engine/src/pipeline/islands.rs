@@ -74,6 +74,7 @@ pub(crate) struct ExecutionIsland {
     pub outputs: BTreeMap<String, String>,
     aliasable_output_values: HashSet<String>,
     shared_buffer_inputs: HashMap<String, String>,
+    requires_shared_buffers: bool,
     immutable_inputs: HashSet<String>,
     fallback: WorkflowNode,
     /// The island's ORT session, co-owned with everything derived from it.
@@ -140,6 +141,9 @@ struct StableIslandBinding {
     /// have to be the same decision or the state silently stops advancing.
     aliased_service_inputs: HashSet<String>,
 }
+fn retain_shared_island_input(bound_in_place: bool, reset_services: bool) -> bool {
+    bound_in_place && !reset_services
+}
 
 impl ExecutionIsland {
     pub(crate) fn begin_execution(&self, pass: PassId) {
@@ -180,7 +184,8 @@ impl ExecutionIsland {
         })?;
         let host = Value::empty(value.shape(), value.dtype())?;
         self.record_copy(value, &host)?;
-        host.copy_from_cuda(value, device_id)?;
+        // SAFETY: the island's completed binding stays alive for the download.
+        unsafe { super::device_transfer::copy_cuda(&host, value, device_id)? };
         Ok(host)
     }
 
@@ -194,63 +199,59 @@ impl ExecutionIsland {
         &self.fallback
     }
 
-    fn clone_output_for_store(&self, value_ref: &str, output: &Value) -> anyhow::Result<Value> {
-        // Stable binding outputs own their allocation for the lifetime of the
-        // island. Workflow SSA values only need a view until the next island
-        // invocation, so retain that allocation instead of allocating and
-        // copying every boundary tensor.
-        if self.session.cuda_device_id().is_some()
-            && self.aliasable_output_values.contains(value_ref)
-            && let Some(aliased) = output.try_alias_clone()
-        {
-            return aliased.map_err(|error| {
-                anyhow::anyhow!(
-                    "execution island {} could not alias a stable output: {error}",
-                    self.id
-                )
-            });
-        }
-        let Some(device_id) = self.session.cuda_device_id() else {
-            self.record_host_copy(output);
-            return Value::from_raw_bytes(output.to_raw_bytes()?, output.shape(), output.dtype())
-                .map_err(Into::into);
-        };
-        let allocator = self.device_allocator.as_ref().with_context(|| {
-            format!(
-                "execution island {} has a CUDA output but no device allocator",
-                self.id
-            )
-        })?;
-        let stored = Value::empty_in(output.shape(), output.dtype(), allocator)?;
-        self.record_copy(output, &stored)?;
-        stored.copy_from_cuda(output, device_id)?;
-        Ok(stored)
-    }
-
-    fn clone_output_for_store_async(
+    fn publish_stable_outputs(
         &self,
-        value_ref: &str,
-        output: &Value,
-    ) -> anyhow::Result<(Value, bool)> {
-        if self.session.cuda_device_id().is_none()
-            || self.aliasable_output_values.contains(value_ref)
-        {
-            return Ok((self.clone_output_for_store(value_ref, output)?, false));
+        values: &mut PipelineTensors,
+        outputs: &[(String, Value)],
+    ) -> anyhow::Result<()> {
+        let device_id = self.session.cuda_device_id();
+        let mut prepared = Vec::with_capacity(outputs.len());
+        for (port, output) in outputs {
+            let value_ref = &self.outputs[port];
+            let (stored, copy_source) = if let Some(device_id) = device_id {
+                if self.aliasable_output_values.contains(value_ref)
+                    && output.cuda_device_id()? == Some(device_id)
+                    && let Some(alias) = output.try_alias_clone()
+                {
+                    (alias?, None)
+                } else {
+                    let allocator = self.device_allocator.as_ref().with_context(|| {
+                        format!("execution island {} has no CUDA output allocator", self.id)
+                    })?;
+                    let stored = Value::empty_in(output.shape(), output.dtype(), allocator)?;
+                    self.record_copy(output, &stored)?;
+                    (stored, Some(output))
+                }
+            } else {
+                self.record_host_copy(output);
+                (
+                    Value::from_raw_bytes(output.to_raw_bytes()?, output.shape(), output.dtype())?,
+                    None,
+                )
+            };
+            prepared.push((value_ref, stored, copy_source));
         }
-        let device_id = self
-            .session
-            .cuda_device_id()
-            .context("CUDA island output has no CUDA device")?;
-        let allocator = self.device_allocator.as_ref().with_context(|| {
-            format!(
-                "execution island {} has a CUDA output but no device allocator",
-                self.id
-            )
-        })?;
-        let stored = Value::empty_in(output.shape(), output.dtype(), allocator)?;
-        self.record_copy(output, &stored)?;
-        stored.copy_from_cuda_async(output, device_id)?;
-        Ok((stored, true))
+        if let Some(device_id) = device_id
+            && prepared.iter().any(|(_, _, source)| source.is_some())
+        {
+            self.record_device_synchronization();
+            // SAFETY: sources are completed island outputs. Every destination
+            // remains owned by `prepared` through the batch's completion.
+            unsafe {
+                super::device_transfer::copy_cuda_batch(
+                    prepared
+                        .iter()
+                        .filter_map(|(_, stored, source)| source.map(|source| (stored, source))),
+                    device_id,
+                    true,
+                )
+            }
+            .with_context(|| format!("execution island {} could not retain outputs", self.id))?;
+        }
+        for (value_ref, stored, _) in prepared {
+            values.insert(value_ref.clone(), stored);
+        }
+        Ok(())
     }
 
     fn diagnostic(&self) -> ExecutionIslandDiagnostic {
@@ -346,6 +347,7 @@ impl ExecutionIsland {
             self.stable_binding_runs
                 .set(self.stable_binding_runs.get() + 1);
             let reset_services = stable.service_generation != self.execution_generation.get();
+            let mut refresh = Vec::new();
             for (index, ((name, source), (_, destination))) in
                 resolved.iter().zip(&stable.inputs).enumerate()
             {
@@ -354,19 +356,27 @@ impl ExecutionIsland {
                     continue;
                 }
                 let shared_service = stable.aliased_service_inputs.contains(*name);
-                let aliases_destination = source_ptr
-                    == destination.data_ptr_addr().with_context(|| {
-                        format!(
-                            "execution island {} stable input '{name}' lost its tensor data",
-                            self.id
-                        )
-                    })?;
+                if retain_shared_island_input(shared_service, reset_services) {
+                    continue;
+                }
+                let same_placement = if let Some(device_id) = self.session.cuda_device_id() {
+                    source.cuda_device_id()? == Some(device_id)
+                } else {
+                    source.is_host_resident()?
+                };
+                let aliases_destination = same_placement
+                    && source_ptr
+                        == destination.data_ptr_addr().with_context(|| {
+                            format!(
+                                "execution island {} stable input '{name}' lost its tensor data",
+                                self.id
+                            )
+                        })?;
                 let unchanged_immutable = !reset_services
                     && self.immutable_inputs.contains(*name)
-                    && source_ptr == stable.source_ptrs[index];
-                if (shared_service && !reset_services)
-                    || (!shared_service && (aliases_destination || unchanged_immutable))
-                {
+                    && source_ptr == stable.source_ptrs[index]
+                    && (same_placement || source.is_host_resident()?);
+                if !shared_service && (aliases_destination || unchanged_immutable) {
                     continue;
                 }
                 self.record_copy(source, destination).with_context(|| {
@@ -375,19 +385,34 @@ impl ExecutionIsland {
                         self.id
                     )
                 })?;
-                if let Some(device_id) = self.session.cuda_device_id() {
-                    destination
-                        .copy_from_cuda(source, device_id)
-                        .with_context(|| {
-                            format!(
-                                "execution island {} could not refresh input '{name}'",
-                                self.id
-                            )
-                        })?;
+                if self.session.cuda_device_id().is_some() {
+                    refresh.push((index, destination, *source));
                 } else {
                     destination.copy_from_host(source)?;
+                    stable.source_ptrs[index] = source_ptr;
                 }
-                stable.source_ptrs[index] = source_ptr;
+            }
+            if let Some(device_id) = self.session.cuda_device_id()
+                && !refresh.is_empty()
+            {
+                self.record_device_synchronization();
+                // SAFETY: both sides of each transfer remain live through the
+                // batch fence before the provider reads the bindings.
+                unsafe {
+                    super::device_transfer::copy_cuda_batch(
+                        refresh
+                            .iter()
+                            .map(|(_, destination, source)| (*destination, *source)),
+                        device_id,
+                        false,
+                    )
+                }
+                .with_context(|| {
+                    format!("execution island {} could not refresh inputs", self.id)
+                })?;
+                for (index, _, _) in &refresh {
+                    stable.source_ptrs[*index] = source_ptrs[*index];
+                }
             }
             stable.service_generation = self.execution_generation.get();
             let replay = stable.captured;
@@ -395,7 +420,7 @@ impl ExecutionIsland {
                 && self.session.graph_capture()
                 && !self.capture_disabled.get();
             let mut result = if capture_enabled {
-                if !replay {
+                if !replay && refresh.is_empty() {
                     self.record_device_synchronization();
                     self.session.synchronize_device()?;
                 }
@@ -435,24 +460,7 @@ impl ExecutionIsland {
                     stable.captured = true;
                 }
             }
-            let mut pending_copies = false;
-            for (port, output) in &stable.outputs {
-                let value_ref = &self.outputs[port];
-                let (stored, pending) = self
-                    .clone_output_for_store_async(value_ref, output)
-                    .with_context(|| {
-                        format!(
-                            "execution island {} could not retain output '{port}'",
-                            self.id
-                        )
-                    })?;
-                pending_copies |= pending;
-                values.insert(value_ref.clone(), stored);
-            }
-            if pending_copies {
-                self.record_device_synchronization();
-                self.session.synchronize_device()?;
-            }
+            self.publish_stable_outputs(values, &stable.outputs)?;
             self.record_elapsed(started);
             return Ok(());
         }
@@ -474,24 +482,42 @@ impl ExecutionIsland {
             })?;
             let mut binding = IoBinding::for_shared_session(Arc::clone(&self.session))?;
             let mut stable_inputs = Vec::new();
-            for (name, source) in &resolved {
+            let mut refresh = Vec::new();
+            for (index, (name, source)) in resolved.iter().enumerate() {
                 let stable = if source.numel() == 0 {
                     Value::empty_in(source.shape(), source.dtype(), allocator)?
-                } else if !source.is_host_resident()?
-                    && source.device_id()? == device_id
+                } else if source.cuda_device_id()? == Some(device_id)
                     && let Some(alias) = source.try_alias_clone()
                 {
                     alias?
                 } else {
                     let stable = Value::empty_in(source.shape(), source.dtype(), allocator)?;
-                    self.record_copy(source, &stable)?;
-                    if source.numel() != 0 {
-                        stable.copy_from_cuda(source, device_id)?;
-                    }
+                    refresh.push(index);
                     stable
                 };
-                binding.bind_input(name, &stable)?;
                 stable_inputs.push(((*name).to_string(), stable));
+            }
+            if !self.session.inputs_match_binding_placement(
+                stable_inputs
+                    .iter()
+                    .map(|(name, value)| (name.as_str(), value)),
+            )? {
+                anyhow::ensure!(
+                    !self.requires_shared_buffers,
+                    "execution island {} cannot preserve shared state: ORT would stage an input; \
+                     use matching provider input placement or disable the in-place state service",
+                    self.id
+                );
+                *self.fallback_reason.borrow_mut() = Some(
+                    "ORT input placement requires staging; using eager execution instead of a stable binding"
+                        .into(),
+                );
+                self.eager_runs.set(self.eager_runs.get() + 1);
+                self.session_runs.set(self.session_runs.get() + 1);
+                let produced = self.session.run(&resolved)?;
+                self.store_outputs(values, produced)?;
+                self.record_elapsed(started);
+                return Ok(());
             }
             for name in self.session.output_names() {
                 if !self
@@ -505,7 +531,27 @@ impl ExecutionIsland {
                 }
             }
             self.record_device_synchronization();
-            self.session.synchronize_device()?;
+            if refresh.is_empty() {
+                self.session.synchronize_device()?;
+            } else {
+                for &index in &refresh {
+                    self.record_copy(resolved[index].1, &stable_inputs[index].1)?;
+                }
+                // SAFETY: all buffers are retained and bound before any writes,
+                // and the batch fences before the discovery run consumes them.
+                unsafe {
+                    super::device_transfer::copy_cuda_batch(
+                        refresh
+                            .into_iter()
+                            .map(|i| (&stable_inputs[i].1, resolved[i].1)),
+                        device_id,
+                        false,
+                    )?
+                };
+            }
+            for (name, stable) in &stable_inputs {
+                binding.bind_input(name, stable)?;
+            }
             self.eager_runs.set(self.eager_runs.get() + 1);
             self.session_runs.set(self.session_runs.get() + 1);
             if self.session.graph_capture() {
@@ -580,17 +626,7 @@ impl ExecutionIsland {
                 self.session.run_with_binding(&binding)?;
             }
             let graph_id = self.graph_capture_ids.mint()?;
-            let mut pending_copies = false;
-            for (port, output) in &stable_outputs {
-                let value_ref = &self.outputs[port];
-                let (stored, pending) = self.clone_output_for_store_async(value_ref, output)?;
-                pending_copies |= pending;
-                values.insert(value_ref.clone(), stored);
-            }
-            if pending_copies {
-                self.record_device_synchronization();
-                self.session.synchronize_device()?;
-            }
+            self.publish_stable_outputs(values, &stable_outputs)?;
             self.record_stable_binding_bytes(&stable_inputs, &stable_outputs);
             bindings.insert(
                 signature,
@@ -675,7 +711,7 @@ impl ExecutionIsland {
             let Some(device_id) = self.session.cuda_device_id() else {
                 return;
             };
-            let Ok(memory) = nxrt_model_io::interop::cuda::device_memory_info(device_id) else {
+            let Ok(memory) = nxrt_cuda_memory::cudart::device_memory_info(device_id) else {
                 return;
             };
             let free = memory.free_bytes as u64;
@@ -1479,6 +1515,7 @@ fn build_execution_island(
     let mut options = models.session_options();
     let capture_requested = options.graph_capture;
     let mut shared_buffer_inputs = HashMap::new();
+    let mut requires_shared_buffers = false;
     if let Some(serving) = &workflow.serving {
         // The package declares whether writing `present` into the `past`
         // buffer is legal; the runtime decides whether to actually do it.
@@ -1526,6 +1563,7 @@ fn build_execution_island(
                             )
                         })?;
                     shared_buffer_inputs.insert(input_name, output_name);
+                    requires_shared_buffers |= group.aliasing == StateAliasing::Required;
                 }
             }
         }
@@ -1603,6 +1641,7 @@ fn build_execution_island(
         outputs: linked.outputs,
         aliasable_output_values: aliasable_output_values.clone(),
         shared_buffer_inputs,
+        requires_shared_buffers,
         immutable_inputs,
         fallback: WorkflowNode::Sequence {
             nodes: invocations
@@ -2350,6 +2389,21 @@ mod tests {
     use nxrt_metadata::ComponentPorts;
 
     #[test]
+    fn shared_island_input_keeps_in_place_updates_until_the_next_pass() {
+        let host_seed = Value::from_slice_i64(&[5], &[1]).unwrap();
+        let binding = Value::empty(&[1], nxrt_model_io::DataType::Int64).unwrap();
+        for (new_pass, expected) in [(true, 6), (false, 7), (true, 6)] {
+            if !retain_shared_island_input(true, new_pass) {
+                binding.copy_from_host(&host_seed).unwrap();
+            }
+            let updated = binding.to_vec_i64().unwrap()[0] + 1;
+            binding.write_i64_prefix(&[updated]).unwrap();
+            assert_eq!(binding.to_vec_i64().unwrap(), [expected]);
+        }
+        assert_eq!(host_seed.to_vec_i64().unwrap(), [5]);
+    }
+
+    #[test]
     fn cuda_runtime_capability_selects_direct_wide_argmax() {
         assert_eq!(
             wide_arg_reduce_lowering(true, true),
@@ -2425,6 +2479,7 @@ mod tests {
             row_scope: None,
             cache_affects_state: Default::default(),
             batch_capacity: None,
+            extensions: Default::default(),
         }
     }
 

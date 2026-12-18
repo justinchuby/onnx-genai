@@ -2638,6 +2638,8 @@ name = "nxrt-cuda-memory"
 version = "0.1.0-dev.8"
 dependencies = [
  "cudarc",
+ "libloading 0.8.9",
+ "nxrt-cuda-version-guard",
  "nxrt-memory-api",
  "nxrt-memory-governor",
  "nxrt-virtual-memory",
@@ -2733,6 +2735,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "nxrt-ep-amdgpu"
+version = "0.1.0-dev.8"
+dependencies = [
+ "libc",
+ "libloading 0.8.9",
+ "nxrt-ep-api",
+ "nxrt-ir",
+ "prost",
+ "tracing",
+]
+
+[[package]]
+name = "nxrt-ep-amdgpu-plugin"
+version = "0.1.0-dev.8"
+dependencies = [
+ "nxrt-ep-amdgpu",
+ "nxrt-ep-api",
+ "nxrt-ep-plugin",
+]
+
+[[package]]
 name = "nxrt-ep-ane"
 version = "0.1.0-dev.8"
 dependencies = [
@@ -2803,6 +2826,7 @@ dependencies = [
  "nxrt-ep-api",
  "nxrt-ep-cpu",
  "nxrt-ep-plugin",
+ "nxrt-executor",
  "nxrt-ir",
  "nxrt-loader",
  "nxrt-ort-sys",
@@ -2869,6 +2893,7 @@ dependencies = [
  "nxrt-ep-cpu",
  "nxrt-ep-ops",
  "nxrt-ep-plugin",
+ "nxrt-executor",
  "nxrt-ir",
  "nxrt-loader",
  "nxrt-memory-api",
@@ -2878,6 +2903,7 @@ dependencies = [
  "nxrt-quantization",
  "nxrt-session",
  "nxrt-shape-inference",
+ "nxrt-tensor",
  "nxrt-tracer",
  "prost",
  "rustfft",
@@ -2920,6 +2946,7 @@ version = "0.1.0-dev.8"
 dependencies = [
  "half",
  "libloading 0.8.9",
+ "memmap2",
  "nxrt-cost-model",
  "nxrt-ep-api",
  "nxrt-ep-cpu",
@@ -2931,6 +2958,7 @@ dependencies = [
  "nxrt-session",
  "nxrt-shape-inference",
  "sha2",
+ "tempfile",
  "thiserror 2.0.21",
  "tracing",
  "windows-sys 0.61.2",
@@ -2950,6 +2978,36 @@ dependencies = [
  "nxrt-ort-testkit",
  "nxrt-session",
  "onnx-std",
+]
+
+[[package]]
+name = "nxrt-executor"
+version = "0.1.0-dev.8"
+dependencies = [
+ "half",
+ "libc",
+ "nxrt-ep-api",
+ "nxrt-ep-cpu",
+ "nxrt-ep-cuda",
+ "nxrt-ep-ops",
+ "nxrt-hostmon",
+ "nxrt-ir",
+ "nxrt-loader",
+ "nxrt-memory",
+ "nxrt-memory-api",
+ "nxrt-memory-governor",
+ "nxrt-optimizer",
+ "nxrt-ort-testkit",
+ "nxrt-session",
+ "nxrt-shape-inference",
+ "nxrt-tensor",
+ "nxrt-tracer",
+ "prost",
+ "rayon",
+ "serde_json",
+ "smallvec",
+ "thiserror 2.0.21",
+ "tracing",
 ]
 
 [[package]]
@@ -3147,6 +3205,7 @@ name = "nxrt-mobius"
 version = "0.1.0-dev.8"
 dependencies = [
  "half",
+ "nxrt-ep-api",
  "nxrt-ep-cpu",
  "nxrt-ep-qnn",
  "nxrt-ir",
@@ -3160,6 +3219,7 @@ dependencies = [
  "nxrt-preprocess",
  "nxrt-session",
  "nxrt-shape-inference",
+ "onnx-std",
  "serde",
  "serde_json",
  "tempfile",
@@ -3174,9 +3234,8 @@ dependencies = [
  "aho-corasick",
  "anyhow",
  "bitcannon",
+ "cap-std",
  "half",
- "libloading 0.8.9",
- "nxrt-cuda-version-guard",
  "nxrt-fancy-regex",
  "nxrt-ir",
  "nxrt-loader",
@@ -3197,6 +3256,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokenizers 1.0.0",
  "tracing",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3425,7 +3485,6 @@ dependencies = [
  "tower",
  "tracing",
  "tracing-subscriber",
- "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3441,6 +3500,7 @@ dependencies = [
  "nxrt-ep-api",
  "nxrt-ep-cpu",
  "nxrt-ep-cuda",
+ "nxrt-executor",
  "nxrt-hostmon",
  "nxrt-ir",
  "nxrt-loader",
@@ -3450,7 +3510,9 @@ dependencies = [
  "nxrt-optimizer",
  "nxrt-ort-testkit",
  "nxrt-shape-inference",
+ "nxrt-tensor",
  "nxrt-tracer",
+ "onnx-std",
  "prost",
  "rayon",
  "serde",
@@ -3500,6 +3562,18 @@ dependencies = [
  "symphonia-common",
  "symphonia-core",
  "symphonia-metadata",
+]
+
+[[package]]
+name = "nxrt-tensor"
+version = "0.1.0-dev.8"
+dependencies = [
+ "nxrt-ep-api",
+ "nxrt-ep-cpu",
+ "nxrt-ir",
+ "nxrt-memory-api",
+ "nxrt-memory-governor",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -3643,6 +3717,7 @@ dependencies = [
 name = "onnx-std"
 version = "0.1.0-dev.8"
 dependencies = [
+ "half",
  "nxrt-ir",
  "nxrt-loader",
  "nxrt-shape-inference",
@@ -3661,6 +3736,7 @@ dependencies = [
  "nxrt-loader",
  "onnx-std",
  "pyo3",
+ "pyo3-build-config",
 ]
 
 [[package]]

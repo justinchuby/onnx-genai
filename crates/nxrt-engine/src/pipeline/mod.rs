@@ -44,6 +44,7 @@ mod audio;
 mod batching;
 mod committed_state;
 mod device_ops;
+pub mod device_transfer;
 mod execution_admission;
 mod execution_observation;
 pub(crate) mod generation;
@@ -2537,7 +2538,6 @@ impl WorkflowRuntime {
                     cursor: state.cursor,
                     lineage: state.lineage,
                     closed: state.closed,
-                    legacy_event_sequence: state.legacy_event_sequence,
                     payload: state
                         .payload
                         .as_ref()
@@ -3461,7 +3461,7 @@ opset_import { domain: "" version: 13 }
 
         impl FixedAuthorityProvider {
             fn new(device_id: u32) -> Self {
-                let capacity = nxrt_model_io::interop::cuda::device_memory_info(device_id as i32)
+                let capacity = nxrt_cuda_memory::cudart::device_memory_info(device_id as i32)
                     .map(|memory| memory.total_bytes)
                     .unwrap_or(1 << 33);
                 Self::with_capacity(device_id, capacity as u64)
@@ -3530,7 +3530,7 @@ opset_import { domain: "" version: 13 }
                         .iter()
                         .any(|provider| provider.eq_ignore_ascii_case("CUDAExecutionProvider"))
                 })
-                && nxrt_model_io::interop::cuda::device_memory_info(0).is_ok()
+                && nxrt_cuda_memory::cudart::device_memory_info(0).is_ok()
         }
 
         fn package_root(name: &str) -> anyhow::Result<PathBuf> {

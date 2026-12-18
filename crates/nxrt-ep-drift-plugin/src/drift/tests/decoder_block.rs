@@ -350,14 +350,9 @@ fn metal_v5_decoder_block_graph_boundary() -> anyhow::Result<()> {
         TensorBodyRequest, TensorMut, TensorView,
     };
     use nxrt_ir::{DataType, DeviceId};
-    use std::sync::Arc;
-
     let path = std::env::var_os(crate::BACKEND_PATH).unwrap();
-    let provider = crate::DriftProvider {
-        backend: Arc::new(crate::Backend::load(std::path::Path::new(&path))?),
-        host: Arc::new(crate::CpuExecutionProvider::new()?),
-        graph_compiler: None,
-    };
+    let provider =
+        crate::DriftProvider::new(crate::Backend::load(std::path::Path::new(&path))?, None)?;
     let body_nodes = graph.topological_order()?;
     let kernel = provider.get_tensor_body_kernel(TensorBodyRequest {
         initializer_resolver: None,
@@ -3472,12 +3467,15 @@ fn check_whole_graph_packed_expert_routes(
 fn metal_v5_whole_graph_packed_row_gather() -> anyhow::Result<()> {
     use std::sync::Arc;
 
+    use crate::drift::row_host::{RowHost, test_storage::GovernedHost};
     use nxrt_ep_api::{
         DevicePtr, DevicePtrMut, ExecutionProvider, GraphKernelScope, Kernel, TensorMut,
         TensorView,
-        resources::{ExecutionResources, KernelExecutionContext},
+        resources::{
+            ExecutionResources, KernelExecutionContext, NativeResourceLease, ResourceBinding,
+            ResourceClass, ResourceGrant, ResourceScope,
+        },
     };
-    use nxrt_ep_cpu::{CpuBufferMemory, CpuExecutionProvider, CpuMemoryResources};
     use nxrt_ir::{
         Attribute, DataType, DeviceId, Dim, Node, NodeId, RUNTIME_DOMAIN, TensorData, WeightRef,
         static_shape,
@@ -3640,21 +3638,60 @@ fn metal_v5_whole_graph_packed_row_gather() -> anyhow::Result<()> {
         1 << 20,
         0,
     )));
-    let memory = CpuBufferMemory::governed(&manager, books)?;
-    let host = Arc::new(CpuExecutionProvider::initialized_with_resources(
-        CpuMemoryResources::default().with_buffer_memory(memory)?,
-    )?);
-    let resources = Arc::new(ExecutionResources::new(
-        host.resource_domain().expect("governed host").clone(),
-        vec![],
-    )?);
+    let host = Arc::new(RowHost::new(Arc::new(GovernedHost::new(&manager, books)?)));
+    let domain = host.resource_domain().expect("governed host");
+    struct ReadOnlyRowScope {
+        marker: Box<u8>,
+        grant: ResourceGrant,
+    }
+    // SAFETY: this test binding only reads its immutable marker, whose
+    // allocation is owned by the lease and drops before its exact grant.
+    unsafe impl NativeResourceLease for ReadOnlyRowScope {
+        fn binding(&self) -> ResourceBinding {
+            ResourceBinding([89; 16])
+        }
+        fn target_device(&self) -> DeviceId {
+            DeviceId::cpu()
+        }
+        fn funding(&self) -> &ResourceGrant {
+            &self.grant
+        }
+        fn native_handle(&self) -> std::ptr::NonNull<std::ffi::c_void> {
+            std::ptr::NonNull::from(self.marker.as_ref()).cast()
+        }
+    }
+    let scope = ResourceScope::new(Box::new(ReadOnlyRowScope {
+        marker: Box::new(19),
+        grant: domain
+            .funding(DeviceKey::HOST)?
+            .reserve(ResourceClass::StepWorkspace, 1)?,
+    }))?;
+    let binding = scope.slot();
+    let identity = scope.identity();
+    let resources = Arc::new(ExecutionResources::new(domain.clone(), vec![scope])?);
     let make_compiler = || crate::drift::RowIndexCompiler {
-        compiler: Arc::new(nxrt_session::NativeGraphCompiler::default()),
+        compiler: Arc::new(nxrt_executor::NativeGraphCompiler::default()),
         host: host.clone(),
         execution_resources: Some(resources.clone()),
         scope: GraphKernelScope::Unscoped,
     };
     let concrete = prepare(&derived, Some(make_compiler()))?;
+    let another_envelope = resources
+        .with_initializer_sources(nxrt_loader::WeightStore::new().retained_external_mappings())?;
+    assert_eq!(another_envelope.require(binding)?.identity(), identity);
+    let mut untouched = [f32::NAN; 128];
+    let error = run(
+        concrete.as_ref(),
+        Some(&[-2, -1]),
+        &mut untouched,
+        Some(&another_envelope),
+    )
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("resource envelope differs"),
+        "{error}"
+    );
+    assert!(untouched.iter().all(|value| value.is_nan()));
     check(concrete.as_ref(), 1, Some(&resources))?;
     let route_count = derived.intern_symbol("route_count");
     derived
@@ -3662,6 +3699,11 @@ fn metal_v5_whole_graph_packed_row_gather() -> anyhow::Result<()> {
         .set_shape(vec![Dim::Symbolic(route_count)]);
     let symbolic = prepare(&derived, Some(make_compiler()))?;
     check(symbolic.as_ref(), 1, Some(&resources))?;
+    assert_eq!(resources.require(binding)?.identity(), identity);
+    assert_eq!(manager.snapshot()?.external_capacities.len(), 1);
+    drop(symbolic);
+    drop(concrete);
+    assert!(manager.snapshot()?.allocations.is_empty());
 
     graph.remove_input(1);
     for (constant, window) in [([-1_i64, 14], Some((144..288, 8))), ([-1, 0], None)] {
@@ -12723,12 +12765,53 @@ fn metal_v5_tensor_scatter_whole_graph_linear_circular_and_in_place_kv() -> anyh
             "TensorScatter mismatch (circular={circular})"
         );
 
-        // Negative or linear-OOB write_indices must fail cleanly.
-        let bad_idx: [i64; 2] = if circular { [0, -1] } else { [0, 6] };
-        let err = kernel.execute(
-            &[
-                TensorView::new(
-                    DevicePtr(past_data.as_ptr().cast()),
+        // A failed checked graph must recover the full-width index diagnostic
+        // from the original host input without publishing staged output.
+        let invalid_linear = [(capacity - seq + 1) as i64, i64::MAX];
+        let invalid_indices: &[i64] = if circular {
+            &[i64::MIN]
+        } else {
+            &invalid_linear
+        };
+        let committed = out_data.clone();
+        for &invalid in invalid_indices {
+            let bad_idx = [0_i64, invalid];
+            let err = kernel.execute(
+                &[
+                    TensorView::new(
+                        DevicePtr(past_data.as_ptr().cast()),
+                        DataType::Float32,
+                        &[batch, heads, capacity, width],
+                        &[
+                            (heads * capacity * width) as i64,
+                            (capacity * width) as i64,
+                            width as i64,
+                            1,
+                        ],
+                        cpu,
+                    ),
+                    TensorView::new(
+                        DevicePtr(upd_data.as_ptr().cast()),
+                        DataType::Float32,
+                        &[batch, heads, seq, width],
+                        &[
+                            (heads * seq * width) as i64,
+                            (seq * width) as i64,
+                            width as i64,
+                            1,
+                        ],
+                        cpu,
+                    ),
+                    TensorView::new(
+                        DevicePtr(bad_idx.as_ptr().cast()),
+                        DataType::Int64,
+                        &[batch],
+                        &[1],
+                        cpu,
+                    ),
+                ],
+                &mut [TensorMut::new(
+                    DevicePtrMut(out_data.as_mut_ptr().cast()),
                     DataType::Float32,
                     &[batch, heads, capacity, width],
                     &[
@@ -12738,41 +12821,20 @@ fn metal_v5_tensor_scatter_whole_graph_linear_circular_and_in_place_kv() -> anyh
                         1,
                     ],
                     cpu,
-                ),
-                TensorView::new(
-                    DevicePtr(upd_data.as_ptr().cast()),
-                    DataType::Float32,
-                    &[batch, heads, seq, width],
-                    &[
-                        (heads * seq * width) as i64,
-                        (seq * width) as i64,
-                        width as i64,
-                        1,
-                    ],
-                    cpu,
-                ),
-                TensorView::new(
-                    DevicePtr(bad_idx.as_ptr().cast()),
-                    DataType::Int64,
-                    &[batch],
-                    &[1],
-                    cpu,
-                ),
-            ],
-            &mut [TensorMut::new(
-                DevicePtrMut(out_data.as_mut_ptr().cast()),
-                DataType::Float32,
-                &[batch, heads, capacity, width],
-                &[
-                    (heads * capacity * width) as i64,
-                    (capacity * width) as i64,
-                    width as i64,
-                    1,
-                ],
-                cpu,
-            )],
-        );
-        assert!(err.is_err(), "expected OOB error for circular={circular}");
+                )],
+            );
+            let error = err.expect_err("invalid TensorScatter index must fail");
+            assert!(
+                error
+                    .to_string()
+                    .contains(&format!("write_indices[1]={invalid}")),
+                "expected the full write index {invalid} for circular={circular}: {error}"
+            );
+            assert_eq!(
+                out_data, committed,
+                "invalid write index {invalid} published output (circular={circular})"
+            );
+        }
     }
 
     // 2. Symbolic paired FP16 K+V TensorScatter with Cast(FP32->FP16) fusion
@@ -13747,5 +13809,74 @@ fn metal_whole_graph_rotary_gelu_layernorm_and_grouped_conv_match_cpu_reference(
         "padded border tap with Inf weight must skip 0*Inf and yield 7.0, got {}",
         py_inf[0]
     );
+    Ok(())
+}
+#[test]
+#[ignore = "requires the native Drift Metal backend"]
+fn metal_v5_host_copy_async_completes_before_returning_its_fence() -> anyhow::Result<()> {
+    use crate::drift::row_host::test_storage::GovernedHost;
+    use nxrt_ep_api::{DeviceBuffer, ExecutionProvider};
+    use nxrt_memory_api::{DeviceKey, Tier};
+    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor, MemoryGovernor, ProcessMemoryManager};
+    use std::sync::Arc;
+
+    let path = std::env::var_os(crate::BACKEND_PATH)
+        .ok_or_else(|| anyhow::anyhow!("select the native Drift Metal backend"))?;
+    let provider =
+        crate::DriftProvider::new(crate::Backend::load(std::path::Path::new(&path))?, None)?;
+    let leaf = provider.control_flow_leaf();
+    assert!(Arc::ptr_eq(&provider.host_backing, &leaf.host_backing));
+    assert!(Arc::ptr_eq(&provider.row_host, &leaf.row_host));
+    let mut raw = provider.row_host.allocate(7, 64)?;
+    assert_eq!(raw.len(), 7);
+    assert_eq!(raw.as_ptr().addr() % 64, 0);
+    provider.copy_from_host(&[1; 7], &mut raw)?;
+    let mut readback = [0; 7];
+    leaf.copy_to_host(&raw, &mut readback)?;
+    raw.require_backing_release();
+    leaf.deallocate(raw)?;
+    assert_eq!(readback, [1; 7]);
+
+    let manager = ProcessMemoryManager::new()?;
+    let governor = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+        DeviceKey::HOST,
+        0,
+        1024,
+        0,
+    )));
+    let memory = GovernedHost::new(&manager, governor.clone())?;
+    let managed = memory.allocate(17, 64)?;
+    assert!(managed.is_bound());
+    assert_eq!(governor.used(Tier::Host), 17);
+    leaf.deallocate(managed)?;
+    assert_eq!(governor.used(Tier::Host), 0);
+
+    let data = [0x01_u8, 0x02, 0x03];
+    let mut output = [0xff_u8; 4];
+    let device = provider.device_id();
+    // SAFETY: Both arrays outlive the descriptors, no aliases write through
+    // either descriptor, and the destination is writable.
+    let (source, mut target) = unsafe {
+        (
+            DeviceBuffer::from_borrowed_parts(
+                data.as_ptr().cast_mut().cast(),
+                device,
+                data.len(),
+                1,
+            ),
+            DeviceBuffer::from_borrowed_mut_parts(
+                output.as_mut_ptr().cast(),
+                device,
+                output.len(),
+                1,
+            )
+            .unwrap(),
+        )
+    };
+    let fence = provider.copy_async(&source, &mut target, data.len())?;
+    assert!(fence.is_signalled());
+    provider.deallocate(target)?;
+    provider.deallocate(source)?;
+    assert_eq!(output, [0x01, 0x02, 0x03, 0xff]);
     Ok(())
 }

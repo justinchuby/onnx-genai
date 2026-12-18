@@ -1,5 +1,6 @@
-//! Explicit semantic source selection and coarse guards for bare GGUF preparation.
+//! Model construction policy and coarse guards for bare GGUF preparation.
 use crate::EngineConfig;
+use nxrt_model_io::gguf_inspection::{DEFAULT_GGUF_HEADER_BYTES, DEFAULT_GGUF_MAX_SHARDS};
 use std::{num::NonZeroUsize, path::Path};
 
 /// Actual authored ONNX cache storage, separate from the paged logical KV codec.
@@ -37,8 +38,8 @@ impl Default for GgufImportPolicy {
             fixed_attention: false,
             kv_storage: ImportedKvStorage::Float32,
             graph_bytes: NonZeroUsize::new(1024 * 1024).unwrap(),
-            header_bytes: NonZeroUsize::new(64 * 1024 * 1024).unwrap(),
-            max_shards: NonZeroUsize::new(256).unwrap(),
+            header_bytes: DEFAULT_GGUF_HEADER_BYTES,
+            max_shards: DEFAULT_GGUF_MAX_SHARDS,
             metadata_bytes: NonZeroUsize::new(1024 * 1024).unwrap(),
             max_fact_values: NonZeroUsize::new(1024 * 1024).unwrap(),
         }

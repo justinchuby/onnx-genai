@@ -86,7 +86,7 @@ pub(crate) struct MemoryStrategyPlanInput<'a> {
     pub(crate) inferred_policy_enabled: bool,
     /// True when the managed no-spill VMM path is the selected allocator for
     /// this load. Since #755 this is the default on the native CUDA path and is
-    /// only cleared by the explicit legacy opt-out. It governs `managed_no_spill`
+    /// disabled by opting out of dynamic lending. It governs `managed_no_spill`
     /// (physical-handle pool + committed-granule admission, no WDDM spill) and
     /// the resolved-budget cap reported as `managed_limit_bytes`.
     pub(crate) managed_vmm: bool,
@@ -350,7 +350,7 @@ pub(crate) fn build_memory_strategy_plan(input: MemoryStrategyPlanInput<'_>) -> 
         (
             MemoryStrategy::Compatibility,
             DecisionSource::CompatibilityDefault,
-            "inference runs, but the managed VMM default is disabled (legacy allocator opt-out) \
+            "inference runs, but the managed VMM default is disabled \
              and no explicit --vram-limit is set, so paging stays off",
         )
     } else {
@@ -1559,8 +1559,8 @@ mod tests {
     }
 
     #[test]
-    fn legacy_opt_out_no_flag_keeps_compatibility_gate() {
-        // With the managed VMM default disabled (legacy allocator opt-out) and no
+    fn non_lending_without_explicit_vram_limit_keeps_compatibility_gate() {
+        // With the managed VMM default disabled and no
         // explicit --vram-limit, inference still runs but paging stays off. `input`
         // models managed_vmm=false because the default config carries no byte limit.
         let config = EngineConfig::default();

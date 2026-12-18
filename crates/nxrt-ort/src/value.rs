@@ -1,5 +1,7 @@
 //! Explicit ORT reference views over backend-neutral workflow storage.
 use crate::{MemoryInfo, OrtError, Result};
+#[cfg(feature = "cuda")]
+use nxrt_cuda_memory::cudart;
 #[cfg(test)]
 use nxrt_model_io::value::tensor_elements;
 use nxrt_model_io::{DataType, ForeignTensorStorage, ModelIoError, Value};
@@ -47,7 +49,120 @@ impl ForeignTensorStorage for OrtValueHandle {
     fn device_id(&self) -> nxrt_model_io::Result<i32> {
         ort_device_id(self.ptr.as_ptr()).map_err(neutral_error)
     }
+    fn cuda_device_id(&self) -> nxrt_model_io::Result<Option<i32>> {
+        ort_cuda_device_id(self.ptr.as_ptr()).map_err(neutral_error)
+    }
 }
+
+#[cfg(feature = "cuda")]
+pub(crate) trait CaptureValueExt {
+    fn write_i64_prefix_device(&self, data: &[i64], device_id: i32) -> Result<()>;
+    fn fill_i64_range_device(
+        &self,
+        start: usize,
+        count: usize,
+        value: i64,
+        device_id: i32,
+    ) -> Result<()>;
+}
+
+#[cfg(feature = "cuda")]
+impl CaptureValueExt for Value {
+    fn write_i64_prefix_device(&self, data: &[i64], device_id: i32) -> Result<()> {
+        let dst =
+            capture_i64_destination(self, 0, data.len(), device_id, "write_i64_prefix_device")?;
+        if let Some(dst) = dst {
+            write_captured_i64(dst, data, device_id)?;
+        }
+        Ok(())
+    }
+
+    fn fill_i64_range_device(
+        &self,
+        start: usize,
+        count: usize,
+        value: i64,
+        device_id: i32,
+    ) -> Result<()> {
+        let dst = capture_i64_destination(self, start, count, device_id, "fill_i64_range_device")?;
+        if let Some(dst) = dst {
+            write_captured_i64(dst, &vec![value; count], device_id)?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(feature = "cuda")]
+fn capture_i64_destination(
+    tensor: &Value,
+    start: usize,
+    count: usize,
+    device_id: i32,
+    operation: &str,
+) -> Result<Option<usize>> {
+    if tensor.dtype() != DataType::Int64 {
+        return Err(OrtError::InvalidArgument(format!(
+            "{operation} requires an Int64 tensor, got {:?}",
+            tensor.dtype()
+        )));
+    }
+    let end = start
+        .checked_add(count)
+        .ok_or_else(|| OrtError::InvalidArgument(format!("{operation} range overflows usize")))?;
+    if end > tensor.numel() {
+        return Err(OrtError::InvalidArgument(format!(
+            "{operation} end {end} exceeds tensor capacity {}",
+            tensor.numel()
+        )));
+    }
+    if count == 0 {
+        return Ok(None);
+    }
+    if tensor.cuda_device_id()? != Some(device_id) {
+        return Err(OrtError::InvalidArgument(format!(
+            "{operation} requires a device-resident tensor on CUDA device {device_id}; \
+             use the captured session's device input"
+        )));
+    }
+    let base = tensor.data_ptr_addr()?;
+    let dst = start
+        .checked_mul(std::mem::size_of::<i64>())
+        .and_then(|offset| base.checked_add(offset))
+        .ok_or_else(|| {
+            OrtError::InvalidArgument(format!("{operation} byte offset overflows usize"))
+        })?;
+    Ok(Some(dst))
+}
+
+#[cfg(feature = "cuda")]
+fn write_captured_i64(dst: usize, data: &[i64], device_id: i32) -> Result<()> {
+    // SAFETY: this borrows the initialized bytes of `data` for the copy.
+    let src = unsafe {
+        std::slice::from_raw_parts(data.as_ptr().cast::<u8>(), std::mem::size_of_val(data))
+    };
+    let _guard = cudart::DeviceGuard::set(device_id)?;
+    // SAFETY: `capture_i64_destination` checked dtype, residency, and extent.
+    // CaptureState retains the destination and fences before ORT replays.
+    unsafe { cudart::memcpy_host_to_device(dst, src)? };
+    Ok(())
+}
+
+#[cfg(all(test, feature = "cuda"))]
+mod capture_input_tests {
+    use super::*;
+
+    #[test]
+    fn capture_i64_update_rejects_host_and_out_of_bounds_writes_before_cuda() {
+        let value = Value::from_slice_i64(&[10, 20], &[2]).unwrap();
+        let wrong_device = value.write_i64_prefix_device(&[1], 0).unwrap_err();
+        assert!(wrong_device.to_string().contains("device-resident tensor"));
+        let outside = value.fill_i64_range_device(1, 2, 1, 0).unwrap_err();
+        assert!(outside.to_string().contains("exceeds tensor capacity"));
+        value.fill_i64_range_device(2, 0, 1, 0).unwrap();
+        assert_eq!(value.to_vec_i64().unwrap(), [10, 20]);
+    }
+}
+
 pub trait OrtValueExt: Sized {
     fn as_ptr(&self) -> Result<*const nxrt_ort_sys::OrtValue>;
     fn raw_ptr_addr(&self) -> Result<usize> {
@@ -204,6 +319,27 @@ fn ort_device_id(value: *const nxrt_ort_sys::OrtValue) -> Result<i32> {
     crate::error::check_status(unsafe { get_device_id(memory_info, &mut device_id) })?;
     Ok(device_id)
 }
+
+fn ort_cuda_device_id(value: *const nxrt_ort_sys::OrtValue) -> Result<Option<i32>> {
+    let memory_info = tensor_memory_info(value)?;
+    let api = crate::error::api()?;
+    let get_name = api
+        .MemoryInfoGetName
+        .ok_or(OrtError::ApiUnavailable("MemoryInfoGetName"))?;
+    let mut name = std::ptr::null();
+    // SAFETY: ORT's memory descriptor is owned by the live tensor and `name`
+    // is a writable out-parameter.
+    crate::error::check_status(unsafe { get_name(memory_info, &mut name) })?;
+    if name.is_null() {
+        return Err(OrtError::NullPointer);
+    }
+    // SAFETY: ORT owns the string for the lifetime of the memory descriptor.
+    if unsafe { std::ffi::CStr::from_ptr(name) }.to_bytes() == b"Cuda" {
+        ort_device_id(value).map(Some)
+    } else {
+        Ok(None)
+    }
+}
 fn create_tensor_with_data(
     data: *mut std::ffi::c_void,
     bytes: usize,
@@ -253,7 +389,7 @@ fn create_tensor_with_data_at(
     NonNull::new(ptr).ok_or(OrtError::NullPointer)
 }
 
-fn tensor_memory_info(
+pub(crate) fn tensor_memory_info(
     value: *const nxrt_ort_sys::OrtValue,
 ) -> Result<*const nxrt_ort_sys::OrtMemoryInfo> {
     let api = crate::error::api()?;
@@ -470,10 +606,9 @@ mod clone_owned_tests {
 /// $env:PATH = "$((Resolve-Path "$ort\lib"));$env:PATH"
 /// cargo test -p nxrt-ort --features cuda --lib -- --ignored --nocapture cuda_device_write
 /// ```
-
 #[cfg(all(test, feature = "cuda"))]
 mod cuda_device_write_tests {
-    use super::{DataType, OrtValueExt, Value};
+    use super::{CaptureValueExt, DataType, OrtValueExt, Value, cudart};
     use crate::{Allocator, Environment, Session, SessionOptions, ep_selection};
     use std::path::Path;
     use std::sync::Arc;
@@ -529,8 +664,10 @@ mod cuda_device_write_tests {
     fn read_device_i64(value: &Value, count: usize) -> Vec<i64> {
         let source = value.data_ptr_addr().expect("device pointer");
         let mut bytes = vec![0u8; count * std::mem::size_of::<i64>()];
-        nxrt_model_io::interop::cuda::memcpy_device_to_host(&mut bytes, source)
-            .expect("device-to-host copy");
+        assert!(count <= value.numel());
+        let _guard = cudart::DeviceGuard::set(value.device_id().unwrap()).unwrap();
+        // SAFETY: the live device value covers this read on its own device.
+        unsafe { cudart::memcpy_device_to_host(&mut bytes, source) }.expect("device-to-host copy");
         bytes
             .chunks_exact(std::mem::size_of::<i64>())
             .map(|chunk| i64::from_ne_bytes(chunk.try_into().expect("i64 chunk")))
@@ -593,7 +730,9 @@ mod cuda_device_write_tests {
             .into_iter()
             .flat_map(i64::to_ne_bytes)
             .collect::<Vec<_>>();
-        nxrt_model_io::interop::cuda::memcpy_host_to_device(owner.data_ptr_addr().unwrap(), &bytes)
+        let _guard = cudart::DeviceGuard::set(device_id).unwrap();
+        // SAFETY: the live owner covers four Int64 elements on this device.
+        unsafe { cudart::memcpy_host_to_device(owner.data_ptr_addr().unwrap(), &bytes) }
             .expect("host-to-device copy");
         let owner_ptr = owner.data_ptr_addr().unwrap();
         let alias = Value::into_alias_with_shape(owner, &[2]).expect("device alias");

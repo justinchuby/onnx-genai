@@ -1,4 +1,4 @@
-//! Pure metadata data-movement ops: `Flatten`, `Squeeze`, `Size`, and `Trilu`
+//! Data-movement ops: `Flatten`, `Squeeze`, and `Trilu`
 //! (`docs/architecture/ORT2.md` §4.4).
 //!
 //! `Flatten` and `Squeeze` only change a tensor's *shape*, never its row-major
@@ -7,9 +7,6 @@
 //! bytes, including packed elements. `Squeeze` also validates its actual axes
 //! and unit extents before copying: equal element counts alone are insufficient
 //! when a retained dimension is zero.
-//!
-//! `Size` reports the input's total element count as a rank-0 `int64` scalar; it
-//! reads only shape metadata and is dtype-agnostic on its input.
 
 use std::mem::MaybeUninit;
 #[cfg(test)]
@@ -21,10 +18,10 @@ use nxrt_ir::{
 };
 
 use super::{
-    check_arity, checked_dense_byte_len, elem_size, to_dense_bytes, to_dense_i64,
-    view_may_overlap_output, write_dense_bytes,
+    check_arity, checked_dense_byte_len, to_dense_bytes, to_dense_i64, view_may_overlap_output,
+    write_dense_bytes,
 };
-use crate::dtype::{output_direct_write_eligible_typed, validate_host_output, write_dense};
+use crate::dtype::validate_host_output;
 
 #[cfg(not(miri))]
 const MIN_PARALLEL_TRILU_BYTES: usize = 64 * 1024;
@@ -51,136 +48,8 @@ fn record_parallel_trilu_dispatch(backend: crate::task_runtime::Backend) {
 
 /// Copy a shape-only result in logical row-major order without changing its dtype.
 pub(super) fn copy_shape_only(op: &str, input: &TensorView, output: &mut TensorMut) -> Result<()> {
-    if input.dtype != output.dtype {
-        return Err(EpError::KernelFailed(format!(
-            "{op}: output dtype {:?} must match input dtype {:?}",
-            output.dtype, input.dtype
-        )));
-    }
-    input.validate()?;
-    output.validate()?;
-    if !input.device.is_host_accessible() {
-        return Err(EpError::InvalidTensorView {
-            reason: format!(
-                "{op}: input tensor is on non-host device {:?}; transfer it to CPU first",
-                input.device
-            ),
-        });
-    }
-    if !output.device.is_host_accessible() {
-        return Err(EpError::InvalidTensorView {
-            reason: format!(
-                "{op}: output tensor is on non-host device {:?}; allocate the output on CPU",
-                output.device
-            ),
-        });
-    }
-    let elements = |shape: &[usize]| {
-        if shape.contains(&0) {
-            return Ok(0);
-        }
-        checked_numel(shape).ok_or_else(|| {
-            EpError::KernelFailed(format!("{op}: element count overflows for shape {shape:?}"))
-        })
-    };
-    let len = elements(input.shape)?;
-    if len != elements(output.shape)? {
-        return Err(EpError::KernelFailed(format!(
-            "{op}: input shape {:?} and output shape {:?} must have the same element count",
-            input.shape, output.shape
-        )));
-    }
-    if !input.dtype.is_sub_byte() {
-        let elem_bytes = elem_size(input.dtype)?;
-        let (_, total_bytes) = checked_dense_byte_len(input.shape, elem_bytes)?;
-        if total_bytes == 0 {
-            return Ok(());
-        }
-        // Exact same-origin contiguous alias is a zero-copy no-op.
-        if input.is_contiguous()
-            && output.is_contiguous()
-            && std::ptr::eq(input.data_ptr::<u8>(), output.data_ptr_mut::<u8>())
-        {
-            return Ok(());
-        }
-        // Fast zero-allocation copy when output is contiguous and disjoint from input:
-        // handles both contiguous input (single memcpy) and trailing-contiguous strided
-        // inputs (e.g. Transpose -> Reshape) via inner-row memcpy without a heap buffer.
-        if output.is_contiguous() && !view_may_overlap_output(input, output) {
-            if input.is_contiguous() {
-                // SAFETY: validated disjoint contiguous host buffers of `total_bytes`.
-                unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        input.data_ptr::<u8>(),
-                        output.data_ptr_mut::<u8>(),
-                        total_bytes,
-                    );
-                }
-                return Ok(());
-            } else if let Some(&last_dim) = input.shape.last()
-                && input.strides.last() == Some(&1)
-                && last_dim > 0
-                && input.strides.iter().all(|&s| s >= 0)
-            {
-                let rank = input.shape.len();
-                let inner_bytes = last_dim * elem_bytes;
-                let outer_rows = len / last_dim;
-                let mut idx = [0usize; 16];
-                if rank <= 16 {
-                    let src_base = input.data_ptr::<u8>();
-                    let dst_base = output.data_ptr_mut::<u8>();
-                    for r in 0..outer_rows {
-                        let mut elem_off = 0usize;
-                        for d in 0..rank - 1 {
-                            elem_off += idx[d] * input.strides[d] as usize;
-                        }
-                        // SAFETY: disjoint validated host buffers; trailing axis has stride 1.
-                        unsafe {
-                            std::ptr::copy_nonoverlapping(
-                                src_base.add(elem_off * elem_bytes),
-                                dst_base.add(r * inner_bytes),
-                                inner_bytes,
-                            );
-                        }
-                        for d in (0..rank - 1).rev() {
-                            idx[d] += 1;
-                            if idx[d] < input.shape[d] {
-                                break;
-                            }
-                            idx[d] = 0;
-                        }
-                    }
-                    return Ok(());
-                }
-            }
-        }
-        let bytes = to_dense_bytes(input)?;
-        return write_dense_bytes(output, &bytes);
-    }
-
-    if len == 0 {
-        return Ok(());
-    }
-    if !input.is_contiguous() || !output.is_contiguous() {
-        return Err(EpError::KernelFailed(format!(
-            "{op}: packed {:?} storage requires contiguous input and output",
-            input.dtype
-        )));
-    }
-    let bytes = input.dtype.checked_storage_bytes(len).ok_or_else(|| {
-        EpError::KernelFailed(format!(
-            "{op}: packed {:?} storage size overflows for {len} elements",
-            input.dtype
-        ))
-    })?;
-    if bytes != 0 && !std::ptr::eq(input.data_ptr::<u8>(), output.data_ptr_mut::<u8>()) {
-        // SAFETY: validated host-accessible contiguous views cover `bytes`;
-        // `ptr::copy` (`memmove`) remains sound even if input and output alias.
-        unsafe {
-            std::ptr::copy(input.data_ptr::<u8>(), output.data_ptr_mut::<u8>(), bytes);
-        }
-    }
-    Ok(())
+    // SAFETY: the kernel caller owns valid backing for the tensor views.
+    unsafe { nxrt_ep_api::tensor::host_reshape::copy_shape_only(op, input, output) }
 }
 
 /// Stateless `Flatten` kernel (row-major byte copy into the pre-shaped output).
@@ -421,71 +290,6 @@ impl Kernel for SqueezeKernel {
             shape: out_shape.clone(),
             byte_offset: data.byte_offset,
         }])
-    }
-}
-
-/// Stateless `Size` kernel: input element count as a rank-0 `int64` scalar.
-pub struct SizeKernel;
-
-/// Factory for [`SizeKernel`] (no attributes).
-pub struct SizeFactory;
-
-impl KernelFactory for SizeFactory {
-    fn create(&self, _node: &Node, _shapes: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
-        Ok(Box::new(SizeKernel))
-    }
-}
-
-impl Kernel for SizeKernel {
-    fn uses_workspace(&self) -> bool {
-        false
-    }
-
-    fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
-        check_arity("Size", inputs, outputs, 1, 1, 1)?;
-        // `Size` reads only `inputs[0].shape` metadata, so `inputs[0]` may live on
-        // any device while `outputs[0]` must be valid host-accessible scalar Int64 storage.
-        inputs[0].validate()?;
-        validate_host_output("Size", &outputs[0])?;
-        if outputs[0].dtype != DataType::Int64 {
-            return Err(EpError::KernelFailed(format!(
-                "Size: output must be Int64, got {:?}. WHY: ONNX Size yields an int64 scalar. \
-                 HOW: allocate the output as Int64.",
-                outputs[0].dtype
-            )));
-        }
-        if !outputs[0].shape.is_empty() {
-            return Err(EpError::KernelFailed(format!(
-                "Size: output must be a rank-0 scalar, got shape {:?}",
-                outputs[0].shape
-            )));
-        }
-        let count = checked_numel(inputs[0].shape).ok_or_else(|| {
-            EpError::KernelFailed(format!(
-                "Size: element count overflows usize for shape {:?}",
-                inputs[0].shape
-            ))
-        })?;
-        let n = i64::try_from(count).map_err(|_| {
-            EpError::KernelFailed(format!(
-                "Size: element count {count} exceeds i64::MAX for shape {:?}",
-                inputs[0].shape
-            ))
-        })?;
-        if output_direct_write_eligible_typed::<i64>(&outputs[0], 1, &[]) {
-            // SAFETY: validated aligned contiguous host Int64 scalar slot.
-            unsafe {
-                outputs[0]
-                    .data_ptr_mut::<MaybeUninit<i64>>()
-                    .write(MaybeUninit::new(n.to_le()))
-            };
-            return Ok(());
-        }
-        write_dense::<i64>(&mut outputs[0], &[n.to_le()])
-    }
-
-    fn supports_strided_input(&self, _input_idx: usize) -> bool {
-        true
     }
 }
 
@@ -759,6 +563,7 @@ impl Kernel for TriluKernel {
 mod tests {
     use super::*;
     use crate::kernels::testutil::Owned;
+    use nxrt_ep_ops::tensor_metadata::TensorMetadataQuery;
     use nxrt_ir::{DataType, Graph, Node, NodeId, TensorData, WeightRef, static_shape};
 
     #[test]
@@ -996,7 +801,7 @@ mod tests {
     fn size_reports_element_count() {
         let a = Owned::f32(&[2, 3, 4], &[0.0; 24]);
         let mut out = Owned::zeros(DataType::Int64, &[]);
-        SizeKernel
+        TensorMetadataQuery::Size
             .execute(&[a.view()], &mut [out.view_mut()])
             .unwrap();
         assert_eq!(out.to_i64(), vec![24]);
@@ -1006,7 +811,7 @@ mod tests {
     fn size_of_scalar_is_one() {
         let a = Owned::f32(&[], &[5.0]);
         let mut out = Owned::zeros(DataType::Int64, &[]);
-        SizeKernel
+        TensorMetadataQuery::Size
             .execute(&[a.view()], &mut [out.view_mut()])
             .unwrap();
         assert_eq!(out.to_i64(), vec![1]);
@@ -1276,7 +1081,7 @@ mod tests {
             &[],
             DeviceId::cpu(),
         );
-        SizeKernel
+        TensorMetadataQuery::Size
             .execute(&[gpu_in], std::slice::from_mut(&mut size_ov))
             .unwrap();
         let raw_le = unsafe {
@@ -1289,7 +1094,7 @@ mod tests {
 
         let mut bad_size_out = Owned::zeros(DataType::Int64, &[1]);
         assert!(
-            SizeKernel
+            TensorMetadataQuery::Size
                 .execute(&[small.view()], &mut [bad_size_out.view_mut()])
                 .is_err()
         );

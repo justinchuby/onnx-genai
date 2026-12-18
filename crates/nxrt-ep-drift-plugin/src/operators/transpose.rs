@@ -1,5 +1,6 @@
 use std::sync::{Arc, Mutex};
 
+use nxrt_ep_api::tensor::host_permutation::{Serial, copy_permuted};
 use nxrt_ep_api::{EpError, Kernel, Result, TensorMut, TensorView};
 use nxrt_ir::{
     DataType, Node,
@@ -14,6 +15,7 @@ pub(super) struct FlatTranspose {
     extents: Vec<i32>,
     steps: Vec<i32>,
     elements: i32,
+    host_perm: Option<Vec<usize>>,
 }
 
 impl FlatTranspose {
@@ -44,7 +46,9 @@ impl FlatTranspose {
             .iter()
             .map(|&axis| input.get(axis).copied())
             .collect::<Option<Vec<_>>>()?;
-        Self::permutation(input, output, input, &perm)
+        let mut spec = Self::permutation(input, output, input, &perm)?;
+        spec.host_perm = Some(perm);
+        Some(spec)
     }
 
     pub(super) fn space_depth(node: &Node, opset: u64, shapes: &[Vec<usize>]) -> Option<Self> {
@@ -102,6 +106,7 @@ impl FlatTranspose {
                 extents: Vec::new(),
                 steps: Vec::new(),
                 elements: 0,
+                host_perm: None,
             });
         }
         let expanded = super::checked_dims(expanded)?;
@@ -126,6 +131,7 @@ impl FlatTranspose {
             extents,
             steps,
             elements,
+            host_perm: None,
         })
     }
 
@@ -143,15 +149,10 @@ impl FlatTranspose {
         self.storage_bytes(*dtype).is_some()
     }
 
-    pub(super) fn prepare(
-        self,
-        backend: Arc<Backend>,
-        host: Option<Box<dyn Kernel>>,
-    ) -> Box<dyn Kernel> {
+    pub(super) fn prepare(self, backend: Arc<Backend>) -> Box<dyn Kernel> {
         Box::new(WordPermutation {
             spec: self,
             backend,
-            host,
             graph: Mutex::new(None),
         })
     }
@@ -233,7 +234,6 @@ impl FlatTranspose {
 struct WordPermutation {
     spec: FlatTranspose,
     backend: Arc<Backend>,
-    host: Option<Box<dyn Kernel>>,
     graph: Mutex<Option<(i32, DeviceGraph)>>,
 }
 
@@ -271,9 +271,11 @@ impl Kernel for WordPermutation {
             return Ok(());
         }
         if bytes <= super::MAX_HOST_LAYOUT_BYTES
-            && let Some(host) = &self.host
+            && let Some(perm) = &self.spec.host_perm
         {
-            return host.execute(inputs, std::slice::from_mut(output));
+            // SAFETY: The kernel caller supplies live backing for both
+            // Host views, with readable input and writable output.
+            return unsafe { copy_permuted(input, output, perm, &Serial) };
         }
         let width = input.dtype.byte_size() as i32;
         let mut cache = self.graph.lock().map_err(|_| {

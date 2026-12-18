@@ -10,6 +10,9 @@ use std::{
 };
 
 use nxrt_engine::{GenerateConstraint, ToolCallPolicy};
+use nxrt_metadata::tool_protocol::{
+    canonical_xml_argument_schema, object_argument_schema, tagged_tool_grammar_source,
+};
 use nxrt_metadata::{
     MAX_TOOL_CALL_ID_BYTES, MAX_TOOL_CALLS, MAX_TOOL_NAME_BYTES, MAX_TOOL_PAYLOAD_BYTES,
     ToolProtocol as ParsedToolProtocol, ToolProtocolDeclaration, resolve_tool_protocol,
@@ -131,58 +134,10 @@ impl ToolProtocol {
                         .map(|(tool, _)| tool.function.name.clone())
                         .collect(),
                 );
-                let ordinals = parameters
-                    .keys()
-                    .enumerate()
-                    .map(|(index, name)| (name.as_str(), index))
-                    .collect::<BTreeMap<_, _>>();
-                let names = (0..schemas.len())
-                    .map(|index| format!("tool_{index}"))
-                    .collect::<Vec<_>>();
-                let mut grammar = format!(
-                    "start: \"<tool_call>\\n\" ws tool ws \"\\n</tool_call>\"\ntool: {}\n",
-                    names.join(" | ")
-                );
-                grammar.push_str(concat!(
-                    "ws: /[ \\t\\r\\n]+/?\n",
-                    "name_key: %json {\"const\":\"name\"}\n",
-                    "arguments_key: %json {\"const\":\"arguments\"}\n",
-                    "id_key: %json {\"const\":\"id\"}\n",
-                    "id_field: id_key ws \":\" ws call_id\n",
-                ));
-                grammar.push_str(&format!(
-                    "call_id: %json {}\n",
-                    serde_json::json!({"type":"string","minLength":1,"maxLength":nxrt_metadata::MAX_TOOL_CALL_ID_BYTES})
-                ));
-                for (rule, (tool, _schema)) in names.iter().zip(schemas) {
-                    let fields = [
-                        format!("{rule}_name"),
-                        "id_field".into(),
-                        format!("{rule}_arguments"),
-                    ];
-                    let mut alternatives = vec![
-                        format!("{} ws \",\" ws {}", fields[0], fields[2]),
-                        format!("{} ws \",\" ws {}", fields[2], fields[0]),
-                    ];
-                    for first in 0..fields.len() {
-                        for second in 0..fields.len() {
-                            for third in 0..fields.len() {
-                                if first != second && first != third && second != third {
-                                    alternatives.push(format!(
-                                        "{} ws \",\" ws {} ws \",\" ws {}",
-                                        fields[first], fields[second], fields[third]
-                                    ));
-                                }
-                            }
-                        }
-                    }
-                    let root_index = ordinals.get(tool.function.name.as_str()).ok_or_else(||
-                        ToolProtocolError(format!("selected function {:?} has no declared parameter root; repair tools/tool_choice", tool.function.name)))?;
-                    grammar.push_str(&format!(
-                        "{rule}: \"{{\" ws ({}) ws \"}}\"\n{rule}_name: name_key ws \":\" ws {rule}_name_value\n{rule}_arguments: arguments_key ws \":\" ws {rule}_arguments_value\n{rule}_name_value: %json {}\n{rule}_arguments_value: @parameter_{root_index}\n",
-                        alternatives.join(" | "), serde_json::json!({"enum":[tool.function.name]})
-                    ));
-                }
+                let grammar = tagged_tool_grammar_source(
+                    &parameters,
+                    schemas.iter().map(|(tool, _)| tool.function.name.as_str()),
+                )?;
                 let constraint = GenerateConstraint::LarkCatalog {
                     grammar,
                     parameters,
@@ -657,30 +612,6 @@ fn render_request(
     })
 }
 
-/// Both registered model protocols require object arguments. Constrain that
-/// domain without relocating the supplied schema or its root definitions/refs.
-pub(crate) fn object_argument_schema(
-    schema: Option<&serde_json::Value>,
-) -> Result<serde_json::Value, ToolProtocolError> {
-    use serde_json::{Value, json};
-    let domain = json!({"type":"object"});
-    match schema {
-        None | Some(Value::Null | Value::Bool(true)) => Ok(domain),
-        Some(Value::Bool(false)) => Ok(Value::Bool(false)),
-        Some(Value::Object(original)) => {
-            let mut object = original.clone();
-            let needs_domain = !matches!(object.get("type"), Some(Value::String(kind)) if kind == "object");
-            match object.get_mut("allOf") {
-                Some(Value::Array(terms)) => { if needs_domain { terms.push(domain); } }
-                Some(_) => return Err(ToolProtocolError("tool parameters.allOf must be an array of schemas; supply a valid JSON Schema object or boolean".into())),
-                None => { if needs_domain { object.insert("allOf".into(), json!([domain])); } }
-            }
-            Ok(Value::Object(object))
-        }
-        Some(_) => Err(ToolProtocolError("tool parameters must be a JSON Schema object or boolean; omit it (or use null) for unconstrained object arguments".into())),
-    }
-}
-
 fn forced_tool_choice_schemas(
     request: &ChatCompletionRequest,
 ) -> Result<Option<Vec<(&ChatTool, serde_json::Value)>>, ToolProtocolError> {
@@ -756,88 +687,13 @@ fn parameter_documents(
                 Some(ToolChoice::Mode(ToolChoiceMode::Required)) | Some(ToolChoice::Specific(_))
             );
             let schema = if protocol == ParsedToolProtocol::AtemXmlV1 && forced {
-                xml_argument_document(tool, schema)?
+                canonical_xml_argument_schema(&tool.function.name, schema)?
             } else {
                 schema
             };
             Ok((tool.function.name.clone(), schema))
         })
         .collect()
-}
-fn xml_argument_document(
-    tool: &ChatTool,
-    mut schema: serde_json::Value,
-) -> Result<serde_json::Value, ToolProtocolError> {
-    if tool.function.name.is_empty()
-        || tool.function.name.len() > nxrt_metadata::MAX_TOOL_NAME_BYTES
-    {
-        return Err(ToolProtocolError(
-            "canonical XML generation requires nonempty function names within the UTF-8 byte limit"
-                .into(),
-        ));
-    }
-    // Preserve the actual standalone root, including its
-    // URI/dialect and existing compiler options. This owned
-    // option only restricts root keys to the inbound XML
-    // attribute encoding capability; nested JSON is intact.
-    if schema == serde_json::Value::Bool(false) {
-        return Ok(schema);
-    }
-    let root = schema
-        .as_object_mut()
-        .ok_or_else(|| ToolProtocolError("XML argument schema must have an object root".into()))?;
-    let options = root
-        .entry("x-guidance")
-        .or_insert_with(|| serde_json::json!({}));
-    let options = options.as_object_mut().ok_or_else(|| {
-        ToolProtocolError("XML argument schema x-guidance must be an options object".into())
-    })?;
-    for (key, standard) in [("item_separator", ","), ("key_separator", ":")] {
-        if options
-            .get(key)
-            .is_some_and(|value| value.as_str() != Some(standard))
-        {
-            return Err(ToolProtocolError(format!(
-                "canonical XML generation requires standard JSON {key}; remove its x-guidance lexical override"
-            )));
-        }
-    }
-    if options
-        .get("whitespace_pattern")
-        .is_some_and(|value| !value.is_null())
-    {
-        return Err(ToolProtocolError("canonical XML generation requires the default JSON whitespace language; remove x-guidance.whitespace_pattern".into()));
-    }
-    let (minimum, maximum) = match options.get("root_object_key_policy") {
-        None | Some(serde_json::Value::Null) => (1, nxrt_metadata::MAX_TOOL_NAME_BYTES),
-        Some(authored) => {
-            let bounds = authored.as_object().ok_or_else(|| ToolProtocolError(
-                                    "XML argument x-guidance.root_object_key_policy must be an object with integer min/max; repair the authored policy instead of replacing it".into()))?;
-            if bounds.len() != 2 || !bounds.contains_key("min") || !bounds.contains_key("max") {
-                return Err(ToolProtocolError("XML argument root_object_key_policy requires exactly min and max; remove unknown fields or supply both bounds".into()));
-            }
-            let read = |name: &str| {
-                bounds[name].as_u64().and_then(|value| usize::try_from(value).ok())
-                                    .ok_or_else(|| ToolProtocolError(format!("XML argument root_object_key_policy.{name} must be a nonnegative addressable integer; repair the authored policy")))
-            };
-            let lo = read("min")?;
-            let hi = read("max")?;
-            if lo > hi {
-                return Err(ToolProtocolError("XML argument root_object_key_policy.min exceeds max; repair the authored bounds".into()));
-            }
-            let intersection = (lo.max(1), hi.min(nxrt_metadata::MAX_TOOL_NAME_BYTES));
-            if intersection.0 > intersection.1 {
-                return Err(ToolProtocolError("XML generation cannot compose disjoint authored root-name bounds with its nonempty UTF-8 name capability; remove the root_object_key_policy override or supply compatible bounds (this is a capability refusal, not schema unsatisfiability)".into()));
-            }
-            intersection
-        }
-    };
-    options.insert(
-        "root_object_key_policy".into(),
-        serde_json::json!({"min":minimum,"max":maximum}),
-    );
-
-    Ok(schema)
 }
 
 #[cfg(test)]

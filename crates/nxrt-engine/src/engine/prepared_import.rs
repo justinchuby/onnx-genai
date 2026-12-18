@@ -2,6 +2,7 @@
 use super::*;
 use crate::{ModelLoadControl, ModelLoadPhase};
 use anyhow::ensure;
+use nxrt_model_io::gguf_source::GgufSourceSelection;
 use std::{path::Path, sync::Arc};
 
 /// Source digests bind GGUF weights by key. Also bind the executable graph and
@@ -13,7 +14,7 @@ pub(super) fn hash_gguf_program(
     graph: &nxrt_ir::Graph,
     tokenizer: &Tokenizer,
 ) -> anyhow::Result<()> {
-    use crate::state_identity::{canonical, part};
+    use crate::state_identity::{hash_tokenizer_program, part};
     part(hash, b"nxrt.gguf-program.v1");
     part(
         hash,
@@ -22,11 +23,7 @@ pub(super) fn hash_gguf_program(
     );
     let program = serde_json::to_value(tokenizer.inner())
         .context("serialize GGUF tokenizer for prepared model identity")?;
-    canonical(hash, &program)?;
-    canonical(
-        hash,
-        &serde_json::to_value(tokenizer.legacy_eos_token_ids())?,
-    )
+    hash_tokenizer_program(hash, tokenizer, &program)
 }
 
 #[cfg(feature = "native-backend")]
@@ -503,13 +500,13 @@ impl PreparedModel {
                 let requested = config
                     .mmproj
                     .as_ref()
-                    .map(crate::GgufSourceSelection::absolute)
+                    .map(GgufSourceSelection::absolute)
                     .transpose()?;
                 let known = &imported.companion_selection;
                 let canonical = if imported.companion_sources.is_empty() {
                     None
                 } else {
-                    Some(crate::GgufSourceSelection::exact(
+                    Some(GgufSourceSelection::exact(
                         imported
                             .companion_sources
                             .iter()
@@ -520,7 +517,7 @@ impl PreparedModel {
                 let canonical_entry = imported
                     .companion_sources
                     .first()
-                    .map(|s| crate::GgufSourceSelection::Discover(s.source().path().to_path_buf()));
+                    .map(|s| GgufSourceSelection::Discover(s.source().path().to_path_buf()));
                 ensure!(
                     requested == *known || requested == canonical || requested == canonical_entry,
                     "prepared model companion source selection changed; prepare a fresh capability instead of adding/removing/replacing its admitted member role"
@@ -617,7 +614,7 @@ impl PreparedModel {
             #[cfg(feature = "native-backend")]
             {
                 return Self::resolve_gguf(
-                    &crate::GgufSourceSelection::Discover(path.to_path_buf()),
+                    &GgufSourceSelection::Discover(path.to_path_buf()),
                     config,
                     session_options,
                     provider,
@@ -656,7 +653,7 @@ impl PreparedModel {
         }))
     }
     pub(super) fn resolve_gguf(
-        selection: &crate::GgufSourceSelection,
+        selection: &GgufSourceSelection,
         config: &EngineConfig,
         session_options: &SessionOptions,
         provider: Option<&crate::memory_authority::SharedMemoryAuthorityProvider>,
@@ -743,7 +740,7 @@ pub(crate) struct PreparedImport {
     config_sources: std::collections::BTreeMap<String, AdmittedConfig>,
     // Preserve the admitted request spelling alongside the canonical source.
     // Later workers compare known paths without reopening a replaced/unlinked file.
-    pub(super) companion_selection: Option<crate::GgufSourceSelection>,
+    pub(super) companion_selection: Option<GgufSourceSelection>,
     pub(super) image_geometry: Option<(usize, usize)>,
     pub(super) audio_geometry: Option<PreparedAudioGeometry>,
     fixed_attention: bool,
@@ -782,7 +779,7 @@ impl PreparedImport {
     }
 
     fn prepare(
-        selection: &crate::GgufSourceSelection,
+        selection: &GgufSourceSelection,
         config: &EngineConfig,
         session_options: &SessionOptions,
         provider: Option<&crate::memory_authority::SharedMemoryAuthorityProvider>,
@@ -1492,7 +1489,7 @@ impl PreparedImport {
                 .unwrap_or_default(),
             config_sources,
             companion_selection: selection_mmproj
-                .map(crate::GgufSourceSelection::absolute)
+                .map(GgufSourceSelection::absolute)
                 .transpose()?,
             image_geometry: None,
             audio_geometry: None,

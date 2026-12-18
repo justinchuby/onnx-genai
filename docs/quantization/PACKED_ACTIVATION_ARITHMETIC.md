@@ -9,7 +9,7 @@ refused or when a dense weight cache becomes available.
 | --- | --- | --- | --- |
 | `float32` (default) | 1; omission means 1 | Existing supported formats | Existing supported formats |
 | `q8_0` | Explicit integer 2 required | Q8_0 (`q8_0` or `gguf:q8_0`), `gguf:q4_0`, `gguf:q5_0` | BlockQuantizedMatMul and PackedGroupedMatMul: Q8_0, `gguf:q4_0`, `gguf:q5_0`; BlockQuantizedMoE declines before device initialization |
-| `q8_k` | Explicit integer 3 required | `gguf:q4_k`, `gguf:q5_k`, `gguf:q6_k` | BlockQuantizedMatMul and PackedGroupedMatMul: `gguf:q4_k`, `gguf:q5_k`, `gguf:q6_k`; BlockQuantizedMoE declines before device initialization |
+| `q8_k` | Explicit integer 3 required | `gguf:q2_k`, `gguf:q4_k`, `gguf:q5_k`, `gguf:q6_k` | BlockQuantizedMatMul and PackedGroupedMatMul: `gguf:q4_k`, `gguf:q5_k`, `gguf:q6_k`; BlockQuantizedMoE declines before device initialization |
 
 The explicit version-2 tag makes version-1 factories reject these graphs even
 if they ignore unknown attributes. Version 2 with `float32`, version 1 with
@@ -24,12 +24,25 @@ provider-agnostic `NXRT_PACKED_ACTIVATION_ARITHMETIC` policy (for example
 list is built. Every lowered BlockQuantizedMatMul node receives the first
 listed arithmetic its claiming provider implements for its weight format (with
 the matching `block_layout_version`); other formats keep `float32`. Unset or
-`float32` keeps the default; any other value fails graph optimization. The
-policy parser and fail-closed pass live in `nxrt_optimizer::quantized_matmul`;
-each provider supplies only its `implements(arithmetic, format)` predicate.
+`float32` keeps the default; invalid or duplicate choices fail graph
+optimization. The policy parser and fail-closed pass live in
+`nxrt_optimizer::quantized_matmul`; each provider supplies only its
+`implements(arithmetic, format)` predicate.
 
-CUDA quantizes each activation row once into GPU-private code, scale and
-(for `q8_k`) 16-code-sum planes in the kernel's declared workspace
+For `float32` Q2_K packed expert projections, the Arm CPU kernel decodes
+coefficients in NEON registers and keeps the scalar kernel's sequential,
+non-FMA FP32 reduction. It does not requantize activations or repack weights.
+
+For streamed `float32` Q8_0 projections on Arm64 with FP16 and dot-product
+instructions, prefill reuses each register-decoded group of four packed
+features across four existing split15 activation rows. It retains the
+single-row kernel's separate even/odd FP32 FMA chains, without changing the
+packed layout, allocating additional weight storage, or changing the
+single-row and partial-tile paths.
+
+For the integer formats it supports, CUDA quantizes each activation row once
+into GPU-private code, scale and (for `q8_k`) 16-code-sum planes in the
+kernel's declared workspace
 (`SessionPersistent` up to 64 rows, `StepScoped` above), computes each weight
 block's integer dot with `dp4a`, and folds block results in K order from +0
 without FMA contraction, so every non-NaN output equals the CPU EP's bit for
@@ -45,6 +58,25 @@ out-of-range expert id writes a zero row and is reported like the float path
 sm_80+ batches of at least `max(64, groups)` routes are bucketed by expert on
 the device and projected as expert-grouped tensor-core tiles with the same
 per-element arithmetic.
+
+For multi-row projections on tensor-core devices, CUDA uses pipelined tiles:
+activation codes are staged into shared memory with asynchronous copies while
+the next K step of weights is prefetched into registers. Q4_K/Q5_K/Q6_K tiles
+step half a super-block and fold each super-block in K order; Q8_0/Q4_0/Q5_0
+tiles step four blocks and fold each block in K order, both with the same
+rounded multiplies and adds as the row kernels. Tall 128-row tiles are used
+when the projection fills every SM twice, otherwise 64-row tiles. A bank
+without the load alignment, a q8_0-family bank with an odd number of blocks
+per row, or a device without the shared-memory budget uses the earlier
+tensor-core tiles.
+
+On Windows Arm64, the CPU `PackedGroupedMatMul` integer path can dispatch rows
+in expert order for parallel prefill of at least 128 tokens and 64 output
+channels. This requires repeated experts and enough live routes to split across
+workers. Only row descriptors are reordered: the packed bank and quantized
+activations are borrowed, and each result is written to its original route
+slot without changing its dot arithmetic. Skipped routes stay zero. Short
+batches, other platforms and the default `float32` arithmetic are unchanged.
 
 For example, a CPU packed MatMul with Q4_0 weights uses:
 
@@ -149,16 +181,27 @@ claimed. CUDA execution and model-quality evaluation require separate evidence.
 blocks (partial blocks are zero padded). The first value with the largest
 magnitude supplies the signed `max`; `iscale = -127 / max`, codes are
 `min(127, nearest_int(iscale * x))` with ties to even, `d = 1 / iscale` is
-stored as f32, and 16 per-16-code sums are kept. All-zero blocks have zero
-scale and codes. A block whose nonzero maximum is below `127 / f32::MAX`
-overflows `iscale`; ggml asserts that input out of `nearest_int`'s range, so
-`q8_k` defines it as the all-zero block (its exact contribution is below any
-representable product). Non-finite activations produce actionable errors.
+stored as little-endian f32, followed by 256 signed byte codes and 16
+little-endian i16 sums of consecutive 16-code groups. All-zero blocks and
+blocks whose reciprocal calculation overflows are all-zero on the wire.
+Non-finite activations produce actionable errors.
 
-Per weight super-block, Q4_K computes exact i32
-`S = sum_j scale_j * dot_j` over its eight 6-bit sub-block scales and
-`M = sum_j min_j * (bsum_2j + bsum_2j+1)`, then adds
-`(a.d * w.d) * S - (a.d * w.dmin) * M` in f32. Q6_K adds `(a.d * w.d) * S`
+`nxrt_quantization::q8_k::Q8KBlock` borrows one exact 292-byte block to read
+its scale, signed codes and group sums. `nxrt_quantization::q8_k::encode_row`
+writes the same wire layout into caller-supplied storage; native CPU uses the
+shared encoder with AVX2 specialization for full blocks when available.
+
+Per weight super-block, Q2_K computes exact i32 `S = sum_g scale_g * dot_g`
+and `M = sum_g min_g * bsum_g` over its sixteen 16-value groups. Each group's
+scale is stored in the low nibble and its minimum in the high nibble. Q4_K
+and Q5_K instead use eight 6-bit sub-block scales and minimums, with
+`M = sum_j min_j * (bsum_2j + bsum_2j+1)`. These formats add
+`(a.d * w.d) * S - (a.d * w.dmin) * M` in f32. For explicit `q8_k` on
+little-endian AArch64 with dot-product support, CPU Q2_K and Q4_K unpack
+the original weights in registers and use SDOT for single outputs and
+four-output tiles. Both keep the scalar f32 operation order and need no
+weight repack. AArch64 without dot-product support retains the scalar path.
+Q6_K adds `(a.d * w.d) * S`
 with `S = sum_g scale_g * (dot_g - 32 * bsum_g)` over its sixteen signed
 16-value groups. Blocks accumulate in K order from +0, then bias is added.
 Scalar and AVX2 implementations produce bit-identical results. Activation

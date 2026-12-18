@@ -1,20 +1,9 @@
 //! Immutable package identity for portable workflow participants.
 use super::NativeComponentSet;
+use crate::state_identity::hash_loaded_tokenizer;
 use anyhow::Context;
-use nxrt_model_io::Tokenizer;
 use nxrt_ort::PipelineModels;
 use sha2::{Digest, Sha256};
-
-fn tokenizer(hash: &mut Sha256, tokenizer: &Tokenizer) -> anyhow::Result<()> {
-    let encoded = tokenizer.inner().to_string(false).map_err(|error| {
-        anyhow::anyhow!("serialize loaded workflow tokenizer identity: {error}")
-    })?;
-    crate::state_identity::canonical(hash, &serde_json::from_str(&encoded)?)?;
-    crate::state_identity::canonical(
-        hash,
-        &serde_json::to_value(tokenizer.legacy_eos_token_ids())?,
-    )
-}
 
 impl NativeComponentSet {
     /// Call once during package construction, while all mapped artifacts are
@@ -65,14 +54,14 @@ impl NativeComponentSet {
         crate::state_identity::part(&mut hash, b"shared-tokenizer");
         if let Some(shared) = &models.shared_tokenizer {
             hash.update([1]);
-            tokenizer(&mut hash, shared)?;
+            hash_loaded_tokenizer(&mut hash, shared)?;
         } else {
             hash.update([0]);
         }
         hash.update((models.tokenizers.len() as u64).to_le_bytes());
         for (name, loaded) in &models.tokenizers {
             crate::state_identity::part(&mut hash, name.as_bytes());
-            tokenizer(&mut hash, loaded)?;
+            hash_loaded_tokenizer(&mut hash, loaded)?;
         }
         // This component loader currently uses Model precision. A future
         // configurable precision must bind its resolved value here too.

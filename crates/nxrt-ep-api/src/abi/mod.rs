@@ -24,6 +24,7 @@ use nxrt_ort_sys as ort;
 use crate::error::{EpError, Result};
 use crate::kernel::{Kernel, KernelMatch};
 use crate::provider::{DeviceBuffer, EpConfig, EpId, ExecutionProvider, Fence};
+pub mod amdgpu_plugin;
 mod code;
 pub mod cuda_plugin;
 mod device;
@@ -39,7 +40,7 @@ mod native_spec;
 mod output_allocation;
 pub mod resources;
 mod runtime;
-mod semantic_state;
+pub mod semantic_state;
 mod session_options;
 pub use governed::{ForeignDeviceGovernor, GovernedDeviceMemory, GovernedDeviceV1};
 pub use native_spec::{
@@ -68,6 +69,7 @@ pub type CreateGovernedFactoryV1 = unsafe extern "C" fn(
     *const nxrt_ort_sys::OrtApiBase,
     *mut *mut nxrt_ort_sys::OrtEpFactory,
 ) -> *mut nxrt_ort_sys::OrtStatus;
+mod partition_artifact;
 pub mod shared_tensor;
 mod weights;
 
@@ -75,6 +77,15 @@ pub use device::{
     PluginDeviceInput, PluginDeviceOutput, PluginDeviceTensor, PluginOutputDisposition,
 };
 use host::{HostGraph, HostNode, HostSupportInfo, check_status};
+pub use partition_artifact::{
+    PLUGIN_FUSED_DOMAIN, PLUGIN_FUSED_OP, PluginGraphCompilation, PluginPartitionArtifact,
+    is_plugin_fused_node, plugin_host_kv_tail_rows, plugin_host_retained_kv_tail_rows,
+    plugin_shape_graph, plugin_supports_host_alias,
+};
+#[cfg(feature = "staged-kv-tail-test-probe")]
+pub use partition_artifact::{
+    plugin_staged_caller_sized_kv_tail_rows_for_test, plugin_uses_kernel_sized_outputs_for_test,
+};
 pub use runtime::{PluginCompiledKernel, PreparedDeviceInvocation};
 use runtime::{PluginKernelShared, PluginRuntime};
 
@@ -542,6 +553,8 @@ impl PluginLibrary {
     /// upload needed initializer data into its own storage during Compile.
     /// A stream-aware plugin must submit invocation work to the supplied stream
     /// (or order it before that stream's `Flush` completes).
+    /// An `ORT_INVALID_ARGUMENT` Compute error is recoverable only after this
+    /// same stream's `Flush` proves that every use of invocation buffers ended.
     /// A single-output plugin without stream support must order its synchronous
     /// readback after the output's producer on the calling thread. Multiple
     /// outputs require a stream completion proof. For an admitted partition it
@@ -871,14 +884,16 @@ impl PluginExecutionPlan {
             requirement,
             None,
         )
+        .map(PluginGraphCompilation::into_parts)
     }
 
     /// Like [`Self::compile_with_device_label`], also threading `model_path` to
     /// `OrtApi::Graph_GetModelPath` so plugin EPs can resolve relative external
     /// artifacts (such as `embed_mode=0` EPContext binaries).
+    /// The compilation borrows the source for retaining ordered partition artifacts.
     #[allow(clippy::too_many_arguments)]
-    pub fn compile_with_device_label_and_model_path(
-        graph: &Graph,
+    pub fn compile_with_device_label_and_model_path<'graph>(
+        graph: &'graph Graph,
         initializer_resolver: Option<&dyn nxrt_ir::graph_rewrite::InitializerResolver>,
         library: &PluginLibrary,
         registration_name: Option<&CStr>,
@@ -886,8 +901,8 @@ impl PluginExecutionPlan {
         host_provider: Arc<dyn ExecutionProvider>,
         requirement: PluginClaimRequirement,
         model_path: Option<&Path>,
-    ) -> Result<(Vec<SubgraphClaim>, Self)> {
-        Self::compile_checked(
+    ) -> Result<PluginGraphCompilation<'graph>> {
+        let (claims, plan) = Self::compile_checked(
             graph,
             initializer_resolver,
             library,
@@ -897,7 +912,12 @@ impl PluginExecutionPlan {
             requirement,
             false,
             model_path,
-        )
+        )?;
+        Ok(PluginGraphCompilation {
+            source: graph,
+            claims,
+            plan,
+        })
     }
 
     /// Compile one complete trusted Device partition whose ranked boundary
@@ -959,13 +979,14 @@ impl PluginExecutionPlan {
                 PluginClaimRequirement::AtLeastOneNode,
                 None,
             )
+            .map(PluginGraphCompilation::into_parts)
         }
     }
 
     #[doc(hidden)]
     #[allow(clippy::too_many_arguments)]
-    pub unsafe fn compile_plan_with_explicit_device_extents_with_requirement(
-        graph: &Graph,
+    pub unsafe fn compile_plan_with_explicit_device_extents_with_requirement<'graph>(
+        graph: &'graph Graph,
         initializer_resolver: Option<&dyn nxrt_ir::graph_rewrite::InitializerResolver>,
         library: &PluginLibrary,
         registration_name: Option<&CStr>,
@@ -973,8 +994,8 @@ impl PluginExecutionPlan {
         host_provider: Arc<dyn ExecutionProvider>,
         requirement: PluginClaimRequirement,
         model_path: Option<&Path>,
-    ) -> Result<(Vec<SubgraphClaim>, Self)> {
-        Self::compile_checked(
+    ) -> Result<PluginGraphCompilation<'graph>> {
+        let (claims, plan) = Self::compile_checked(
             graph,
             initializer_resolver,
             library,
@@ -984,7 +1005,12 @@ impl PluginExecutionPlan {
             requirement,
             true,
             model_path,
-        )
+        )?;
+        Ok(PluginGraphCompilation {
+            source: graph,
+            claims,
+            plan,
+        })
     }
 
     /// Compile one complete tensor body without CPU fallback or splitting the

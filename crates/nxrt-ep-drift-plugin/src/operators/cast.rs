@@ -98,7 +98,7 @@ pub(super) fn cast_supported(source: DataType, target: DataType) -> bool {
         ) | (
             DataType::Float32,
             DataType::Float16 | DataType::BFloat16 | DataType::Float8E4M3FN
-        ) | (DataType::Bool, DataType::Int64)
+        ) | (DataType::Bool | DataType::Int32, DataType::Int64)
     )
 }
 
@@ -268,9 +268,20 @@ impl NumericCastKernel {
         source: DataType,
         target: DataType,
     ) -> Result<Box<dyn Kernel>> {
-        if (source, target) == (DataType::Bool, DataType::Int64) {
+        if target == DataType::Int64 && matches!(source, DataType::Bool | DataType::Int32) {
             let words = count * 2;
             let grid = region::builder::word_grid(words as usize);
+            let (source_words, read) = if source == DataType::Int32 {
+                (
+                    count,
+                    "int low = args.src.Read(0, 0, element / 4)[element % 4];",
+                )
+            } else {
+                (
+                    (count + 3) / 4,
+                    "int word = element / 4;\n    uint packed_word = ucl::Reinterpret<int, uint>(args.src.Read(0, 0, word / 4)[word % 4]);\n    int low = ((packed_word >> (8 * (element % 4))) & 255u) != 0u ? 1 : 0;",
+                )
+            };
             let shader = format!(
                 r#"
 MAIN_FUNCTION($0) {{
@@ -281,9 +292,9 @@ MAIN_FUNCTION($0) {{
   for (int pair = 0; pair < 2; ++pair) {{
     int element = slice * 2 + pair;
     if (element >= {count}) break;
-    int word = element / 4;
-    uint packed_word = ucl::Reinterpret<int, uint>(args.src.Read(0, 0, word / 4)[word % 4]);
-    result[2 * pair] = ((packed_word >> (8 * (element % 4))) & 255u) != 0u ? 1 : 0;
+    {read}
+    result[2 * pair] = low;
+    result[2 * pair + 1] = low < 0 ? -1 : 0;
   }}
   args.output.Write(result, 0, 0, slice);
 }}
@@ -293,7 +304,7 @@ MAIN_FUNCTION($0) {{
             );
             let handle = region::builder::word_shader_grid(
                 &backend.builder_api,
-                [(c"src", [1, 1, 1, (count + 3) / 4])],
+                [(c"src", [1, 1, 1, source_words])],
                 [1, 1, 1, words],
                 Some(grid),
                 &shader,

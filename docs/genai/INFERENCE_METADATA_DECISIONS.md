@@ -103,7 +103,7 @@ The runtime decides **how to execute it here**:
 
 - memory budget, placement, execution provider, transfers;
 - state allocator, paging, storage layout, compaction algorithm;
-- execution islands, graph capture, memory plans;
+- execution islands, graph capture, static shape specialization/bucketing for static-only EPs (NPUs/ANE), memory plans;
 - request and sequence tables, row identity, slot reuse, epochs;
 - cache key construction, hashing, salting, tenant namespacing;
 - adapter lifecycle, caching, budgeting, eviction;
@@ -259,24 +259,63 @@ Two rules prevent ambiguity:
 Comments are unrestricted review prose and have no parsed semantics. Adding a
 comment never creates an extension point or changes the canonical YAML object.
 
-### 4.3 Versioning and evolution
+### 4.3 Versioning and forward evolution
 
 The core schema uses a single unified `v1` (`schema_version: v1` or `1.0`)
 contract without linear minor-version feature floors. Every core schema struct
 enforces `deny_unknown_fields`, so an unrecognized core field or unsupported
-major/minor version fails closed at parse time.
+major/minor version fails closed before execution.
 
-Each entry in `profiles` additionally carries its own `version` and a
-`requirement`:
+Forward evolution follows a strict **4-tier model** so new model architectures,
+modalities, speculative schemes, and edge-accelerator hints can ship without
+mutating core `v1` or recreating a linear minor-version staircase:
 
-| `requirement` | Reader behavior |
-| --- | --- |
-| `required` | A reader that does not understand the profile **MUST** fail. |
-| `ignorable` | A reader that does not understand the profile **MUST** skip it and **MUST NOT** fail. |
+1. **Core schema version (`schema_version`)**:
+   - Bump **major** (`v1` → `v2`) only for breaking core structural or semantic
+     changes. A `v1` reader refuses `v2` before `serde` with a typed
+     `UnsupportedSchemaVersion` refusal.
+   - Bump **minor** (`v1.0` → `v1.1`) only if a new *core* field is ever added.
+     An older reader refuses a higher minor version before `serde` rather than
+     failing with a misleading `unknown field` error.
+   - Prefer Tiers 2–4 below so new capabilities require **no core version bump**.
+2. **Namespaced `extensions` (`InferenceMetadata.extensions` & `WorkflowComponent.extensions`)**:
+   - Use `pkg.nxrt.<feature>` for NXRT-owned contracts and an owned namespace
+     such as `com.<vendor>.<feature>` for third-party contracts. Identifiers
+     have at least two dot-separated segments. Each starts with a lowercase
+     ASCII letter and may also contain digits, hyphens, and underscores.
+   - Name a capability, not a model. Do not copy graph imports, algorithm
+     constants, workflow control, or typed output metadata into extensions.
+   - Every entry explicitly declares `version`, `requirement: required | ignorable`,
+     and an optional `config` map.
+   - `requirement: required` fails closed unless the reader explicitly admits
+     that exact `(id, version)` pair (`validate_metadata_with_extensions`).
+     Admission does not validate opaque `config` or implement the extension;
+     the consumer does both.
+   - Extension-aware readers safely skip unsupported `requirement: ignorable`
+     entries, which are excluded from `semantic_identity`. Implementations
+     that predate `extensions` may reject the field itself.
+3. **Versioned `profiles` (`profiles.<name>`)**:
+   - Each profile carries `kind`, `version`, `requirement: required | ignorable`,
+     and an optional forward-compatible `config` map so future `ignorable`
+     profiles can carry arbitrary domain payloads without failing `serde` on
+     readers that recognize the profile mechanism. Built-in profiles at
+     supported versions reject unexpected `config` keys so typos still fail
+     closed.
+4. **Typed extension variants on algorithmic geometry enums**:
+   - `StateGroupProperties::Extension { identity, version, config }` and
+     `SpeculativeProposalExecution::Extension { identity, version, config }`
+     let future state mechanisms or speculative proposal schemes evolve under
+     the same namespace convention while keeping built-in variants strictly
+     typed and failing closed unless admitted.
 
-This is the only ignorable surface. Unknown *core* fields still fail. A strict
-reader can therefore load a package that carries a newer optional profile
-without either guessing or refusing.
+| `requirement` | Reader behavior when `(id, version)` or profile is unknown | Included in `semantic_identity`? |
+| --- | --- | --- |
+| `required` | Reader **MUST** fail closed before execution. | Yes |
+| `ignorable` | Reader **MUST** skip it safely and **MUST NOT** fail. | No |
+
+Unknown *core* fields always fail via `deny_unknown_fields`. Serialized
+documents emit semantic fields explicitly rather than eliding defaults, so
+every package remains self-contained across future runtime versions.
 
 ### 4.3a Core conformance and extension admission
 
@@ -316,17 +355,21 @@ runtime may decline them and use a generic or isolated path.
 over the *normalized* document:
 
 - keys sorted;
-- `null` values dropped;
-- containers that normalize to empty treated as absent;
-- `requirement: ignorable` profiles dropped.
+- outside opaque configuration, `null` values dropped and containers that
+  normalize to empty treated as absent;
+- `requirement: ignorable` profiles and package/component map entries dropped;
+- retained opaque `config` maps normalized by sorting object keys while
+  preserving values, including nested `null` and empty containers. An empty
+  top-level `config: {}` is equivalent to omitted `config`.
 
 The scheme is `onnx-genai-metadata-identity-v1:sha256`.
 
 Two documents with the same identity mean the same thing to a conforming
 reader, so a disposable artifact bound to one — an execution-island plan, a
 memory plan, a captured graph, a state checkpoint — remains valid for the other.
-Skipping an ignorable profile does not change the identity, which is exactly why
-a strict and a permissive reader can share a plan.
+Skipping an ignorable profile or extension does not change the identity.
+Ignorable settings must not change semantics or become prerequisites for using
+an artifact keyed only by this identity.
 
 This hash is **identity, not integrity**. It says two documents are semantically
 the same. It says nothing about who produced either one. Trust belongs to the
@@ -1633,6 +1676,11 @@ wins over pinned model `config.json`;
 `tokenizer_config.json` is only a fallback, and a string there is resolved
 through the pinned tokenizer asset. The producer records provenance rather than
 leaving the runtime to repeat this precedence.
+
+An empty `eos_token_id` list (or absent special-token facts) means there is no
+package default stop token. The runtime does not read generation sidecars or
+guess EOS ids from vocabulary spellings. A tokenizer contract used by a
+`generation_eos` loop must declare a non-empty stop set.
 
 `request.eos_ids`/`request.eos_lengths` are optional request overrides. Their
 runtime roles receive the effective request set: the explicit request set when

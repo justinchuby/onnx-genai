@@ -23,7 +23,7 @@ use nxrt_ir::{
 };
 use nxrt_loader::{Model, encode_model};
 use nxrt_optimizer::{run_passes, standard_fusion_passes};
-use nxrt_session::{InferenceSession, Tensor};
+use nxrt_session::{DevicePreference, InferenceSession, Tensor};
 
 const MICROSOFT_DOMAIN: &str = "com.microsoft";
 
@@ -58,6 +58,54 @@ fn tensor_f16(shape: &[usize], vals: &[f32]) -> Tensor {
 fn tensor_f64(shape: &[usize], vals: &[f64]) -> Tensor {
     let bytes: Vec<u8> = vals.iter().flat_map(|&v| v.to_le_bytes()).collect();
     Tensor::from_raw(DataType::Float64, shape.to_vec(), &bytes).expect("build f64 tensor")
+}
+
+#[test]
+fn symbolic_fp64_gelu_bias_checks_its_runtime_width() {
+    let dtype = DataType::Float64;
+    for (op, negative, positive) in [
+        ("BiasGelu", -0.15865525393145707, 0.8413447460685429),
+        ("FastGelu", -0.15880800939172324, 0.8411919906082768),
+    ] {
+        let mut graph = Graph::new();
+        graph.set_opset_import("", 20);
+        graph.set_opset_import(MICROSOFT_DOMAIN, 1);
+        let batch = graph.intern_symbol("B");
+        let hidden = graph.intern_symbol("H");
+        let width = graph.intern_symbol("W");
+        let x = graph.create_named_value("x", dtype, vec![batch.into(), hidden.into()]);
+        let b = graph.create_named_value("b", dtype, vec![width.into()]);
+        let y = graph.create_named_value("y", dtype, vec![batch.into(), hidden.into()]);
+        graph.add_input(x);
+        graph.add_input(b);
+        graph.add_output(y);
+        graph.insert_node(contrib_node(
+            op,
+            vec![Some(x), Some(b)],
+            vec![Some(y)],
+            HashMap::new(),
+        ));
+        let mut session = InferenceSession::builder()
+            .model_graph(graph, std::sync::Arc::new(nxrt_loader::WeightStore::new()))
+            .device(DevicePreference::Cpu)
+            .build()
+            .unwrap_or_else(|err| panic!("lower {op} with symbolic FP64 bias: {err}"));
+        assert_eq!(count_msft(session.graph()), 0);
+
+        let x = tensor_f64(&[2, 3], &[-1.5, 0.25, 2.0, 0.5, 0.25, 0.0]);
+        let b = tensor_f64(&[3], &[0.5, -0.25, -1.0]);
+        let got = session.run(&[("x", &x), ("b", &b)]).unwrap();
+        let want = tensor_f64(&[2, 3], &[negative, 0.0, positive, positive, 0.0, negative]);
+        assert_close(op, &got, &[want], 1e-14);
+
+        let broadcastable_but_wrong = tensor_f64(&[1], &[0.5]);
+        assert!(
+            session
+                .run(&[("x", &x), ("b", &broadcastable_but_wrong)])
+                .is_err(),
+            "{op} must reject a length-1 bias rather than broadcasting it"
+        );
+    }
 }
 
 fn to_f64_vec(t: &Tensor) -> Vec<f64> {
@@ -188,7 +236,7 @@ fn parity_activations_gelu_fastgelu_biasgelu_quickgelu_silu() {
             vec![Some(y)],
             HashMap::new(),
         ));
-        assert_lowering_parity("Gelu", g, &[("x", &x_t)], true, 1e-6);
+        assert_lowering_parity("Gelu", g, &[("x", &x_t)], true, 0.0);
     }
 
     // 2. com.microsoft::FastGelu (1-input) -> ai.onnx::Gelu(approximate="tanh")

@@ -1,4 +1,7 @@
 //! Token-protocol reasoning budgets shared by all host sampling paths.
+mod text_protocol;
+pub use text_protocol::{BudgetContext, ReasoningTextControls};
+
 #[cfg(test)]
 use crate::logits::ProcessorTestApply as _;
 use crate::{

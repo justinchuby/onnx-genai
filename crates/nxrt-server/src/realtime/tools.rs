@@ -1,6 +1,7 @@
 //! Compiled parameter admission for calls handed to an external harness.
 use anyhow::{Context, ensure};
 use nxrt_engine::byte_grammar::{GrammarByteCursor, GrammarCandidate};
+use nxrt_metadata::tool_protocol::object_argument_schema;
 use nxrt_metadata::{ToolCall, ToolCallFragment};
 use serde_json::Value;
 use std::{collections::BTreeMap, sync::Arc};
@@ -35,10 +36,9 @@ impl ToolArguments {
                 .get("name")
                 .and_then(Value::as_str)
                 .context("realtime function tool requires a name string")?;
-            let schema = crate::tool_protocol::object_argument_schema(tool.get("parameters"))
-                .with_context(|| {
-                    format!("resolve realtime tool {name:?} parameters object domain")
-                })?;
+            let schema = object_argument_schema(tool.get("parameters")).with_context(|| {
+                format!("resolve realtime tool {name:?} parameters object domain")
+            })?;
             let cursor = GrammarByteCursor::json_schema(&schema, max_bytes)
                 .with_context(|| format!("compile realtime tool {name:?} parameters; use a schema supported by the constraint backend"))?;
             ensure!(

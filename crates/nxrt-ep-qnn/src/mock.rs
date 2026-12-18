@@ -32,6 +32,8 @@ pub struct MockTelemetry {
     pub htp_opt_level_seen: Option<f32>,
     pub context_tensors_created: usize,
     pub graph_tensors_created: usize,
+    unsupported_context_weight_buffer: Option<usize>,
+    first_graph_weight_buffer: Option<usize>,
     pub ops_validated: usize,
     pub ops_added: Vec<String>,
     pub graphs_finalized: usize,
@@ -43,10 +45,11 @@ pub struct MockTelemetry {
     pub mem_deregistered: usize,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 struct MockPolicy {
     backend_id: u32,
     reject_direct_quant_weight_matmul: bool,
+    reject_lpbq_matmul: bool,
     reject_relu: bool,
     reject_context_tensors: bool,
 }
@@ -225,9 +228,7 @@ unsafe extern "C" fn mock_backend_create(
                 Arc::new(Mutex::new(MockTelemetry::default())),
                 MockPolicy {
                     backend_id: QNN_BACKEND_ID_HTP,
-                    reject_direct_quant_weight_matmul: false,
-                    reject_relu: false,
-                    reject_context_tensors: false,
+                    ..Default::default()
                 },
             )
         })
@@ -323,20 +324,25 @@ unsafe extern "C" fn mock_backend_validate_op_config(
     if b.policy.reject_relu && op_type == "Relu" {
         return 3001; // Validation failure
     }
-    if b.policy.reject_direct_quant_weight_matmul
+    if (b.policy.reject_direct_quant_weight_matmul || b.policy.reject_lpbq_matmul)
         && op_type == "MatMul"
         && v1.numOfInputs >= 2
         && !v1.inputTensors.is_null()
     {
         let rhs = unsafe { *v1.inputTensors.add(1) };
-        let rhs_dt = unsafe { rhs.__bindgen_anon_1.v1.dataType };
-        if matches!(
-            rhs_dt,
-            QNN_DATATYPE_SFIXED_POINT_4
-                | QNN_DATATYPE_UFIXED_POINT_4
-                | QNN_DATATYPE_SFIXED_POINT_8
-                | QNN_DATATYPE_UFIXED_POINT_8
-        ) {
+        let rhs = unsafe { rhs.__bindgen_anon_1.v1 };
+        if (b.policy.reject_lpbq_matmul
+            && rhs.quantizeParams.quantizationEncoding
+                == QNN_QUANTIZATION_ENCODING_BLOCKWISE_EXPANSION)
+            || (b.policy.reject_direct_quant_weight_matmul
+                && matches!(
+                    rhs.dataType,
+                    QNN_DATATYPE_SFIXED_POINT_4
+                        | QNN_DATATYPE_UFIXED_POINT_4
+                        | QNN_DATATYPE_SFIXED_POINT_8
+                        | QNN_DATATYPE_UFIXED_POINT_8
+                ))
+        {
             return 3001;
         }
     }
@@ -534,6 +540,13 @@ unsafe extern "C" fn mock_tensor_create_context_tensor(
     let ctx = unsafe { &mut *context.cast::<MockContext>() };
     let b = unsafe { &*ctx.backend_ptr };
     if b.policy.reject_context_tensors {
+        // SAFETY: The caller supplied a live V1 static context tensor.
+        let v1 = unsafe { (*tensor).__bindgen_anon_1.v1 };
+        let buf = unsafe { v1.__bindgen_anon_1.clientBuf };
+        ctx.telemetry
+            .lock()
+            .unwrap()
+            .unsupported_context_weight_buffer = Some(buf.data.addr());
         return MOCK_ERR_NOT_SUPPORTED;
     }
     let id = ctx.next_tensor_id;
@@ -554,6 +567,16 @@ unsafe extern "C" fn mock_tensor_create_graph_tensor(
     }
     let g = unsafe { &mut *graph.cast::<MockGraph>() };
     let ctx = unsafe { &*g.context_ptr };
+    // SAFETY: The caller supplied a live V1 graph tensor.
+    let v1 = unsafe { (*tensor).__bindgen_anon_1.v1 };
+    if v1.type_ == QNN_TENSOR_TYPE_STATIC && v1.memType == QNN_TENSORMEMTYPE_RAW {
+        let buf = unsafe { v1.__bindgen_anon_1.clientBuf };
+        ctx.telemetry
+            .lock()
+            .unwrap()
+            .first_graph_weight_buffer
+            .get_or_insert(buf.data.addr());
+    }
     let id = g.next_tensor_id;
     g.next_tensor_id += 1;
     unsafe { (*tensor).__bindgen_anon_1.v1.id = id };
@@ -1542,14 +1565,30 @@ pub fn mock_runtime(
     reject_relu: bool,
     reject_context_tensors: bool,
 ) -> (Arc<QnnRuntime>, Arc<Mutex<MockTelemetry>>) {
-    let telemetry = Arc::new(Mutex::new(MockTelemetry::default()));
-    let backend_id = config.backend.expected_backend_id();
     let policy = MockPolicy {
-        backend_id,
+        backend_id: config.backend.expected_backend_id(),
         reject_direct_quant_weight_matmul,
         reject_relu,
         reject_context_tensors,
+        ..Default::default()
     };
+    mock_runtime_with_policy(config, policy)
+}
+
+pub fn mock_runtime_reject_lpbq_matmul(config: QnnConfig) -> Arc<QnnRuntime> {
+    let policy = MockPolicy {
+        backend_id: config.backend.expected_backend_id(),
+        reject_lpbq_matmul: true,
+        ..Default::default()
+    };
+    mock_runtime_with_policy(config, policy).0
+}
+
+fn mock_runtime_with_policy(
+    config: QnnConfig,
+    policy: MockPolicy,
+) -> (Arc<QnnRuntime>, Arc<Mutex<MockTelemetry>>) {
+    let telemetry = Arc::new(Mutex::new(MockTelemetry::default()));
     let name_ptr = match config.backend {
         QnnBackendKind::Htp => c"HTP_QTI_AISW_MOCK".as_ptr(),
         QnnBackendKind::Gpu => c"GPU_QTI_AISW_MOCK".as_ptr(),
@@ -1557,7 +1596,10 @@ pub fn mock_runtime(
     NEXT_MOCK_HOOK.with(|h| *h.borrow_mut() = Some((Arc::clone(&telemetry), policy)));
     // SAFETY: mock C vtable uses static function pointers that remain valid for process life.
     let lib = unsafe {
-        QnnLibrary::from_raw_interface(config.backend, build_mock_interface(backend_id, name_ptr))
+        QnnLibrary::from_raw_interface(
+            config.backend,
+            build_mock_interface(policy.backend_id, name_ptr),
+        )
     }
     .expect("valid mock QnnInterface_t");
     let sys = unsafe { QnnSystemLibrary::from_raw_interface(build_mock_system_interface()) };
@@ -1574,7 +1616,7 @@ mod tests {
     use crate::partition::{compile_partition, partition_graph};
     use crate::provider::QnnExecutionProvider;
     use crate::rpcmem::RegisteredQnnMem;
-    use crate::shared_context::QnnSharedContext;
+    use crate::shared_context::{QnnSharedContext, QuantEncoding};
     use nxrt_ep_api::ExecutionProvider;
     use nxrt_ir::{
         Attribute, DataType, Graph, Node, NodeId, TensorData, ValueId, WeightRef, static_shape,
@@ -1890,7 +1932,58 @@ mod tests {
     }
 
     #[test]
-    fn graph_local_weights_survive_without_a_host_context_copy() {
+    fn unsupported_context_weight_returns_backing_once() {
+        let (rt, tel) = mock_runtime(QnnConfig::htp(), false, false, true);
+        let shared = QnnSharedContext::new(rt).unwrap();
+        let register = |weight: f32| {
+            shared
+                .register_weight(
+                    QNN_DATATYPE_FLOAT_32,
+                    &[1],
+                    &QuantEncoding::None,
+                    &weight.to_le_bytes(),
+                )
+                .unwrap()
+        };
+
+        let (first, backing) = register(1.0);
+        assert!(
+            tel.lock()
+                .unwrap()
+                .unsupported_context_weight_buffer
+                .take()
+                .is_some(),
+            "expected the mock QNN call to reject the first weight"
+        );
+        assert!(!first.is_context_tensor);
+        assert_eq!(
+            backing
+                .expect("rejection must return the prepared backing, regardless of allocator reuse")
+                .id(),
+            0
+        );
+
+        let (next, backing) = register(2.0);
+        assert_ne!(next.weight_id, first.weight_id);
+        assert!(!next.is_context_tensor);
+        assert!(
+            backing.is_none(),
+            "a disabled probe must not return backing"
+        );
+
+        let (hit, backing) = register(1.0);
+        assert_eq!(hit.weight_id, first.weight_id);
+        assert!(backing.is_none(), "a cache hit must not return backing");
+        assert!(
+            tel.lock()
+                .unwrap()
+                .unsupported_context_weight_buffer
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn unsupported_context_weight_reuses_backing_in_graph() {
         let (rt, tel) = mock_runtime(QnnConfig::htp(), false, false, true);
         let shared = QnnSharedContext::new(rt).unwrap();
         let compile = |rows, name: &str| {
@@ -1900,7 +1993,15 @@ mod tests {
         };
         let decode = compile(1, "local_decode");
         let prefill = compile(2, "local_prefill");
-        assert_eq!(tel.lock().unwrap().context_tensors_created, 0);
+        {
+            let telemetry = tel.lock().unwrap();
+            assert_eq!(telemetry.context_tensors_created, 0);
+            let rejected = telemetry
+                .unsupported_context_weight_buffer
+                .expect("expected a real rejected context-tensor registration");
+            assert_ne!(rejected, 0);
+            assert_eq!(telemetry.first_graph_weight_buffer, Some(rejected));
+        }
         assert_eq!(shared.stats().unique_weights, 2);
         assert_eq!(shared.stats().deduplicated_weight_hits, 2);
         assert_eq!(shared.unique_weight_bytes(), 6 * size_of::<f32>());
@@ -2264,7 +2365,7 @@ mod tests {
 
     #[test]
     fn provider_save_and_load_ep_context_round_trip() {
-        let (rt, _) = mock_runtime(
+        let (rt, telemetry) = mock_runtime(
             QnnConfig::htp().with_htp(|h| h.performance_mode = HtpPerformanceMode::Disabled),
             false,
             false,
@@ -2275,7 +2376,7 @@ mod tests {
         let parts = partition_graph(&shared, &g, None, false).unwrap();
         let _k = compile_partition(&shared, &g, None, &parts[0], "ctx_g".into()).unwrap();
 
-        let ep = QnnExecutionProvider::with_shared_context(shared, None);
+        let mut ep = QnnExecutionProvider::with_shared_context(shared, None);
         assert_eq!(ep.name(), "qnn_htp_ep");
         assert!(ep.context_source_keys().contains(&"QnnHtp".to_string()));
         let saved = ep.save_context().unwrap();
@@ -2285,6 +2386,45 @@ mod tests {
         ep.load_context(&saved).unwrap();
         let reloaded = ep.shared_context().unwrap();
         assert!(reloaded.retrieve_graph("ctx_g").is_ok());
+
+        let group = nxrt_ep_api::SharedWeightGroup::new("restored-qnn");
+        ep.attach_shared_weight_group(&group).unwrap();
+        let sibling = QnnExecutionProvider::new(QnnConfig::htp());
+        sibling.attach_shared_weight_group(&group).unwrap();
+        assert!(Arc::ptr_eq(&sibling.shared_context().unwrap(), &reloaded));
+
+        let err = ep.load_context(&saved).unwrap_err().to_string();
+        assert!(err.contains("restore the context before joining"), "{err}");
+        assert_eq!(telemetry.lock().unwrap().contexts_from_binary, 1);
+        ep.shutdown().unwrap();
+        assert!(Arc::ptr_eq(&ep.shared_context().unwrap(), &reloaded));
+    }
+
+    #[test]
+    fn shared_weight_group_rejects_a_different_qnn_context() {
+        let (rt, _) = mock_runtime(QnnConfig::htp(), false, false, false);
+        let canonical = QnnSharedContext::new(Arc::clone(&rt)).unwrap();
+        let other = QnnSharedContext::new(rt).unwrap();
+        let first = QnnExecutionProvider::with_shared_context(canonical, Some("ar64"));
+        let conflicting =
+            QnnExecutionProvider::with_shared_context(Arc::clone(&other), Some("ar1"));
+        let group = nxrt_ep_api::SharedWeightGroup::new("qnn-conflict");
+
+        first.attach_shared_weight_group(&group).unwrap();
+        let err = conflicting
+            .attach_shared_weight_group(&group)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("qnn-conflict"), "{err}");
+        assert!(err.contains("already owns a different context"), "{err}");
+        assert!(Arc::ptr_eq(&conflicting.shared_context().unwrap(), &other));
+        assert_eq!(group.active_session_count(), 1);
+        assert_eq!(
+            group.ep_context_profiles(&first.shared_weight_namespace(), "qnn_shared_context"),
+            ["ar64"]
+        );
+        drop(first);
+        assert_eq!(group.stats().ep_shared_contexts, 0);
     }
 
     #[test]
@@ -2292,7 +2432,7 @@ mod tests {
     fn session_builder_runs_qnn_execution_provider_end_to_end() {
         // Verify full `nxrt_session::SessionBuilder` integration using two
         // sessions sharing ONE `QnnSharedContext`!
-        let (rt, _) = mock_runtime(QnnConfig::htp(), false, false, false);
+        let (rt, telemetry) = mock_runtime(QnnConfig::htp(), false, false, false);
         let shared = QnnSharedContext::new(rt).unwrap();
 
         let w = vec![1.0f32, 2.0, 3.0, 4.0];
@@ -2305,23 +2445,27 @@ mod tests {
             Arc::clone(&shared),
             Some("prefill"),
         ));
-        let ep_decode = Arc::new(QnnExecutionProvider::with_shared_context(
-            Arc::clone(&shared),
-            Some("decode"),
+        let ep_decode = Arc::new(QnnExecutionProvider::new(
+            QnnConfig::htp().with_graph_name_prefix("decode"),
         ));
+        let group = nxrt_ep_api::SharedWeightGroup::new("qnn-profiles");
 
         let weights = Arc::new(nxrt_loader::WeightStore::default());
         let mut sess_prefill = nxrt_session::SessionBuilder::new()
             .execution_provider(ep_prefill)
+            .weight_sharing_group(&group)
             .model_graph(g_prefill, Arc::clone(&weights))
             .build()
             .unwrap();
         let mut sess_decode = nxrt_session::SessionBuilder::new()
             .execution_provider(ep_decode)
+            .weight_sharing_group(&group)
             .model_graph(g_decode, weights)
             .build()
             .unwrap();
 
+        assert_eq!(telemetry.lock().unwrap().context_created, 1);
+        assert_eq!(group.stats().ep_shared_contexts, 1);
         assert_eq!(shared.stats().unique_weights, 2);
         assert_eq!(shared.stats().deduplicated_weight_hits, 2);
 
@@ -2335,6 +2479,10 @@ mod tests {
             nxrt_session::Tensor::from_f32(&[1, 2, 2], &[1.0, 0.0, 0.0, 1.0]).unwrap();
         let out_prefill = sess_prefill.run(&[("x", &inp_prefill)]).unwrap();
         assert_eq!(out_prefill[0].to_vec_f32(), vec![11.0, 22.0, 13.0, 24.0]);
+        drop((out_prefill, sess_prefill));
+        assert_eq!(group.stats().ep_shared_contexts, 1);
+        drop((out_decode, sess_decode));
+        assert_eq!(group.stats().ep_shared_contexts, 0);
     }
 
     #[test]

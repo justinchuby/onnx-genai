@@ -1278,7 +1278,7 @@ fn build_selected_handle(
             spec.id
         );
         return build_pipeline_handle(
-            Arc::clone(&spec.path),
+            spec,
             model_id,
             config,
             model_max_context,
@@ -1421,6 +1421,7 @@ fn build_selected_handle(
     let mut handle = ModelHandle::new(ModelHandleParts {
         id: model_id,
         model_path: Arc::clone(&spec.path),
+        estimated_source_bytes: spec.estimated_source_bytes(),
         engine: engine_driver,
         tokenizer: Arc::new(tokenizer),
         chat_template: prompt_contracts.chat_template.map(Arc::new),
@@ -1443,7 +1444,7 @@ fn build_selected_handle(
 }
 
 fn build_pipeline_handle(
-    model_source: Arc<Path>,
+    spec: &ModelSpec,
     model_id: String,
     config: &ServerConfig,
     model_max_context: Option<usize>,
@@ -1451,7 +1452,7 @@ fn build_pipeline_handle(
     directory: PipelineModelDirectory,
     authorities: Arc<ServerMemoryAuthorities>,
 ) -> anyhow::Result<ModelHandle> {
-    let model_dir = model_source.as_ref();
+    let model_dir = spec.path.as_ref();
     // The ORT reference factory explicitly excludes interpreted composite
     // workflows. Reject that declared mismatch before unrelated asset I/O;
     // Native CPU workflows still consume the actual loaded-executor proof.
@@ -1564,7 +1565,8 @@ fn build_pipeline_handle(
     }
     Ok(ModelHandle::new(ModelHandleParts {
         id: model_id,
-        model_path: model_source,
+        estimated_source_bytes: spec.estimated_source_bytes(),
+        model_path: Arc::clone(&spec.path),
         engine: engine_driver,
         tokenizer: Arc::new(tokenizer),
         chat_template: prompt_contracts.chat_template.map(Arc::new),

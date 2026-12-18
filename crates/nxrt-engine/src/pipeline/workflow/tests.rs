@@ -2324,7 +2324,6 @@ graph {
                 sequence: 0,
                 lineage: 0,
                 closed: false,
-                legacy_event_sequence: None,
             }]
         );
         Ok(())
@@ -3028,6 +3027,7 @@ ports:
             &mut values,
             &mut HashMap::new(),
             &std::collections::HashSet::new(),
+            None,
             1,
         )
         .expect_err("the packed terminal extent must be validated before publication");
@@ -3056,6 +3056,7 @@ ports:
             &mut values,
             &mut HashMap::new(),
             &std::collections::HashSet::new(),
+            None,
             1,
         )
         .expect_err("two output owners cannot be published for one input request");
@@ -3080,6 +3081,7 @@ ports:
                 ("owner_rows".to_string(), 2),
             ]),
             &std::collections::HashSet::new(),
+            None,
             None,
         );
 

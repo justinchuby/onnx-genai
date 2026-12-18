@@ -852,6 +852,13 @@ impl DeviceBuffer {
         matches!(self.owner, BufferOwner::Borrowed | BufferOwner::BorrowedMut)
     }
 
+    /// The span certified readable by [`Self::from_borrowed_parts`]. Writable
+    /// external bindings certify capacity, not that any bytes were written.
+    #[doc(hidden)]
+    pub fn readable_alias_len(&self) -> Option<usize> {
+        matches!(self.owner, BufferOwner::Borrowed).then_some(self.size)
+    }
+
     /// Wrap a **binding-issued owning allocation** in a `DeviceBuffer`.
     ///
     /// The buffer's address, size, and alignment are taken from `owner`, so a
@@ -985,6 +992,54 @@ impl DeviceBuffer {
     /// pointer through safe code).
     pub fn as_mut_ptr(&mut self) -> *mut c_void {
         self.ptr.as_ptr()
+    }
+
+    /// Copy a prefix between buffers on the same host-visible device, allowing overlap.
+    ///
+    /// # Safety
+    /// If a nonzero copy passes validation, both pointers must have provenance
+    /// over the full copied ranges, with pending device work ordered before the
+    /// copy. The source must be readable and the destination writable, without
+    /// conflicting access during the copy. Rejected and zero-byte calls do not
+    /// dereference either pointer.
+    pub unsafe fn copy_from_host_buffer(
+        &mut self,
+        device: DeviceId,
+        source: &Self,
+        bytes: usize,
+    ) -> Result<()> {
+        if !device.is_host_accessible() || source.device() != device || self.device() != device {
+            return Err(EpError::KernelFailed(format!(
+                "host buffer copy on {device:?} cannot access {:?} -> {:?}; use the owning provider's device transfer",
+                source.device(),
+                self.device()
+            )));
+        }
+        if bytes > source.len() || bytes > self.len() {
+            return Err(EpError::KernelFailed(format!(
+                "host buffer copy of {bytes} bytes exceeds src {} or dst {}; use a prefix within both buffers",
+                source.len(),
+                self.len()
+            )));
+        }
+        if bytes == 0 {
+            return Ok(());
+        }
+        if matches!(self.owner, BufferOwner::Borrowed) {
+            return Err(EpError::KernelFailed(
+                "host buffer copy destination is read-only; bind a writable buffer instead".into(),
+            ));
+        }
+        // SAFETY: The caller supplies ordered, accessible storage; the length
+        // and destination owner were checked above. Raw ranges may overlap.
+        unsafe {
+            std::ptr::copy(
+                source.as_ptr().cast::<u8>(),
+                self.as_mut_ptr().cast(),
+                bytes,
+            )
+        };
+        Ok(())
     }
 
     /// Consume the handle, returning the raw pointer *without* freeing it. For
@@ -3218,6 +3273,85 @@ fn is_control_flow_or_sequence(node: &Node) -> bool {
 mod tests {
     use super::*;
 
+    #[test]
+    fn host_buffer_copy_rejects_unwritable_or_foreign_storage_without_writing() {
+        let bytes = [0x12_u8, 0x34];
+        let output = [0x56_u8, 0x78];
+        let device = DeviceId::cpu();
+        // SAFETY: Both CPU arrays stay live and both handles are read-only.
+        let (source, mut target) = unsafe {
+            (
+                DeviceBuffer::from_borrowed_parts(
+                    bytes.as_ptr().cast_mut().cast(),
+                    device,
+                    bytes.len(),
+                    1,
+                ),
+                DeviceBuffer::from_borrowed_parts(
+                    output.as_ptr().cast_mut().cast(),
+                    device,
+                    output.len(),
+                    1,
+                ),
+            )
+        };
+        // SAFETY: None of these calls passes the checks for a nonzero copy.
+        unsafe {
+            target.copy_from_host_buffer(device, &source, 0).unwrap();
+            let error = target
+                .copy_from_host_buffer(device, &source, bytes.len())
+                .unwrap_err();
+            assert!(error.to_string().contains("read-only"));
+            let error = target
+                .copy_from_host_buffer(DeviceId::cuda(0), &source, bytes.len())
+                .unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("owning provider's device transfer")
+            );
+        }
+        assert_eq!(output, [0x56, 0x78]);
+    }
+
+    #[test]
+    fn host_buffer_copy_checks_both_device_ids_before_writing() {
+        let device = DeviceId::cpu();
+        let foreign = DeviceId::new(DeviceType::Cpu, 1);
+        for (source_id, target_id) in [(foreign, device), (device, foreign)] {
+            let bytes = [0x12_u8, 0x34];
+            let mut output = [0x56_u8, 0x78];
+            // SAFETY: Both logical CPU IDs use accessible Host test storage.
+            // The arrays stay live and the destination is exclusively writable.
+            let (source, mut target) = unsafe {
+                (
+                    DeviceBuffer::from_borrowed_parts(
+                        bytes.as_ptr().cast_mut().cast(),
+                        source_id,
+                        bytes.len(),
+                        1,
+                    ),
+                    DeviceBuffer::from_borrowed_mut_parts(
+                        output.as_mut_ptr().cast(),
+                        target_id,
+                        output.len(),
+                        1,
+                    )
+                    .unwrap(),
+                )
+            };
+            // SAFETY: The live arrays have valid provenance and do not alias.
+            let error =
+                unsafe { target.copy_from_host_buffer(device, &source, bytes.len()) }.unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("owning provider's device transfer")
+            );
+            assert_eq!(output, [0x56, 0x78]);
+        }
+    }
+
     fn _assert_send_sync<T: Send + Sync>() {}
 
     #[test]
@@ -3737,7 +3871,7 @@ mod tests {
             assert_eq!(governor.used(Tier::Host), 128);
             owner = returned;
         }
-        assert!((*owner).release_now().unwrap().is_complete());
+        crate::host_buffer::release_bound(BoundBufferOwnership::Managed(owner)).unwrap();
         assert_eq!(governor.used(Tier::Host), 0);
     }
 

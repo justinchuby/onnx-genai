@@ -1,4 +1,4 @@
-//! Audited llama.cpp IQ quantization grids shared by CPU and GPU decoders.
+//! Shared quantization block layouts, scalar codecs, and audited lookup tables.
 
 #[cfg(feature = "test-conformance")]
 #[doc(hidden)]
@@ -1293,6 +1293,7 @@ pub const IQ3S_GRID: [u32; 512] = [
 mod q8_0;
 pub use q8_0::{Q8_0_BLOCK_BYTES, Q8_0_BLOCK_ELEMENTS, dequantize_q8_0_block};
 mod gguf_blocks;
+pub mod q8_k;
 pub use gguf_blocks::{
     GgufDecodeError, dequantize_gguf_block, dequantize_gguf_rows, q4_0_signed_codes,
     validate_gguf_format,

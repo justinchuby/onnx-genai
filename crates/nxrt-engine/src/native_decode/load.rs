@@ -3,6 +3,24 @@ use std::path::PathBuf;
 
 static NATIVE_CUDA_PROVIDER_CONSTRUCTION_ATTEMPTS: AtomicU64 = AtomicU64::new(0);
 
+fn with_declared_state_extents(
+    mut builder: nxrt_session::SessionBuilder,
+    io: Option<&DecoderAbi>,
+) -> nxrt_session::SessionBuilder {
+    if let Some(io) = io {
+        for port in io.state_groups.iter().flat_map(|group| &group.ports) {
+            if let nxrt_metadata::ShapeRecurrence::Growing { axis, .. }
+            | nxrt_metadata::ShapeRecurrence::Bounded { axis, .. } = &port.recurrence
+            {
+                builder = builder
+                    .varying_boundary_extent(&port.input, *axis)
+                    .varying_boundary_extent(&port.output, *axis);
+            }
+        }
+    }
+    builder
+}
+
 /// Typed refusal returned when an adjacent model package declares metadata that
 /// native decode cannot safely admit.
 #[derive(Debug)]
@@ -472,6 +490,9 @@ impl NativeDecodeSession {
             // `MAX_WEIGHT_FOLD_ELEMS` in
             // `nxrt-optimizer::constant_folding` for the tradeoff.
             .option("optimization", optimization);
+        if matches!(&device, NativeDecodeDevice::Cuda { .. }) {
+            builder = with_declared_state_extents(builder, options.io);
+        }
         let header_funding = options
             .state_scope
             .host_resource_funding()
@@ -855,6 +876,9 @@ impl NativeDecodeSession {
             // See the identical `.option("optimization", "basic")` rationale
             // in `load_with_resources` above.
             .option("optimization", "basic");
+        if requested_cuda {
+            builder = with_declared_state_extents(builder, io);
+        }
         for file in native_decoder_weight_files(path)? {
             builder = builder.keyed_weight_file(file);
         }

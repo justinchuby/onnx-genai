@@ -1,8 +1,9 @@
 //! Full graph claim/dispatch -> native input cache -> original CPU allocation.
 //! These explicit Metal tests run in separate processes with fresh trace paths.
 use super::*;
-use nxrt_ep_api::{abi::native_arena::NativeArenaFactory, resources::*};
-use nxrt_ep_cpu::{CpuBufferMemory, CpuMemoryResources};
+use crate::tensor::DeviceBindingSpec;
+use nxrt_ep_api::{ExecutionProvider, abi::native_arena::NativeArenaFactory, resources::*};
+use nxrt_ep_cpu::{CpuBufferMemory, CpuExecutionProvider, CpuMemoryResources};
 use nxrt_ir::{Dim, Graph, Node, NodeId};
 use nxrt_loader::WeightStore;
 use nxrt_memory_api::{AllocationIdentity, DeviceKey, MemoryError, MemoryRole, Tier};
@@ -10,7 +11,10 @@ use nxrt_memory_governor::{
     HolderId, LeaseLedger, LedgerGovernor, MemoryAuthorityId, MemoryGovernor, MemoryLease,
     ProcessMemoryManager,
 };
-use std::sync::atomic::AtomicUsize;
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
 
 #[cfg(feature = "staged-kv-tail-test-probe")]
 #[path = "mlx_input_backing_tests/staged_kv_tail.rs"]
@@ -74,8 +78,10 @@ fn binding(
     registered: bool,
 ) -> DeviceIoBinding {
     let bytes = page * 2;
-    let mut binding = DeviceIoBinding::allocate(
-        cpu.clone(),
+    // Request page-aligned backing from the same governed allocator used
+    // by the cache fixture, without replacing an already registered buffer.
+    let mut binding = DeviceIoBinding::allocate_aligned(
+        cpu,
         DeviceBindingSpec {
             input_name: "x".into(),
             bind_input: true,
@@ -89,13 +95,9 @@ fn binding(
             allocation_bytes: None,
             committed_ranges: None,
         },
+        page,
     )
     .unwrap();
-    // Cold fixture control: request actual page-aligned backing from the same
-    // governed CPU allocator. Never manufacture an owning alias or quota pin.
-    let aligned = cpu.allocate(bytes, page).unwrap();
-    let original = binding.buffer.replace(aligned).unwrap();
-    cpu.deallocate(original).unwrap();
     memory.trim_idle(u64::MAX).unwrap();
     if registered {
         drop(binding.retain_input_backing().unwrap());
@@ -221,17 +223,14 @@ fn check(compiled: bool) {
         run(&mut session, &mut input, value);
     }
     assert_eq!(
-        Arc::strong_count(&input.retained_owner.as_ref().unwrap().0),
+        input.retained_input_owner().unwrap().owner_count(),
         2,
         "one native cold owner plus the caller, not one retain per token"
     );
     let requests = books.requests.load(Ordering::SeqCst);
     for value in 5..13 {
         run(&mut session, &mut input, value as f32);
-        assert_eq!(
-            Arc::strong_count(&input.retained_owner.as_ref().unwrap().0),
-            2
-        );
+        assert_eq!(input.retained_input_owner().unwrap().owner_count(), 2);
         assert_eq!(
             books.requests.load(Ordering::SeqCst),
             requests,
@@ -243,10 +242,7 @@ fn check(compiled: bool) {
     for value in [17., 19., 23.] {
         run(&mut session, &mut input, value);
     }
-    assert_eq!(
-        Arc::strong_count(&input.retained_owner.as_ref().unwrap().0),
-        2
-    );
+    assert_eq!(input.retained_input_owner().unwrap().owner_count(), 2);
     drop(input);
     memory.trim_idle(u64::MAX).unwrap();
     assert!(
@@ -256,7 +252,7 @@ fn check(compiled: bool) {
     // A known nxrt host with no registered input must evict the old owner and
     // must not convert this invocation-only input into a Mach-pinned cache.
     let mut plain = binding(cpu.clone(), &memory, page, false);
-    let plain_identity = plain.buffer().managed_owner().unwrap().identity();
+    let plain_identity = plain.managed_settlement_wait().unwrap().identity();
     for value in [29., 31., 37.] {
         run(&mut session, &mut plain, value);
     }
@@ -273,7 +269,7 @@ fn check(compiled: bool) {
     memory.trim_idle(u64::MAX).unwrap();
     assert!(contains(&manager, final_identity));
     assert_eq!(
-        Arc::strong_count(&final_input.retained_owner.as_ref().unwrap().0),
+        final_input.retained_input_owner().unwrap().owner_count(),
         1,
         "native Plan and cache must retire independently of the CPU owner"
     );
@@ -520,8 +516,11 @@ fn mlx_fixed_scatter_copies_only_one_aliased_row() {
         );
         let failed_publication = run_registered(&mut session, &mut registered);
         let was_in_flight = probe.encoded() && probe.value().is_none();
-        let rejected_write = registered.unique_host_bytes_mut().err();
-        let rejected_read = registered.try_as_host_bytes().err();
+        let rejected_write = registered
+            .unique_host_bytes_mut()
+            .err()
+            .map(SessionError::from);
+        let rejected_read = registered.try_as_host_bytes().err().map(SessionError::from);
         let rejected_retry = run_registered(&mut session, &mut registered).err();
         probe.open();
         assert!(
@@ -856,7 +855,7 @@ fn completion_gate(mode: u32, scoped: bool) {
                 books.clone(),
                 identity,
                 page * 2,
-                Arc::downgrade(&input.retained_owner.as_ref().unwrap().0),
+                input.retained_input_owner().unwrap().owner_count_probe(),
             ))
             .unwrap_or_else(|_| panic!("completion controller closed before the worker was ready"));
         go_rx.recv().unwrap();
@@ -911,7 +910,7 @@ fn completion_gate(mode: u32, scoped: bool) {
     };
     let output_donatable = probe.output_donatable();
     let donation_reused = probe.donation_reused();
-    let original_owner_count = original_owner.strong_count();
+    let original_owner_count = original_owner();
     let before = manager.snapshot().unwrap();
     let original_charge = before
         .allocations
@@ -930,10 +929,10 @@ fn completion_gate(mode: u32, scoped: bool) {
     }
     let read_value = probe.value();
     let deadline = Instant::now() + Duration::from_secs(5);
-    while original_owner.strong_count() != 0 && Instant::now() < deadline {
+    while original_owner() != 0 && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(1));
     }
-    let final_owner_count = original_owner.strong_count();
+    let final_owner_count = original_owner();
     drop(probe);
     assert!(
         encoded,

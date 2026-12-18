@@ -60,15 +60,26 @@ pub struct ExportedFactory {
     /// `DeviceSyncStream::GetHandle`. For CUDA, this would be `cudaStream_t`.
     pub stream_handle: *mut std::os::raw::c_void,
     workspace_execution: Option<crate::workspace::OrderedWorkspace>,
-    /// Enable the Native governed initializer profile. Only set this on a
-    /// factory whose sealed constant uploads use the host's Device governor.
-    pub governed_initializer_ownership: bool,
+    /// Opt in only when the factory's Device provider can own compiled
+    /// initializer storage, with synchronous uploads and ordered release.
+    pub device_initializer_ownership: DeviceInitializerOwnership,
     /// Custom operator domains contributed by this factory. ORT borrows these
     /// pointers until the factory is released.
     pub custom_op_domains: Vec<*mut ort::OrtCustomOpDomain>,
     /// Per-domain `ReleaseCustomOpDomain` captured from the creating host API so
     /// teardown never invokes a different host's destructor.
     custom_op_domain_releasers: Vec<Option<unsafe extern "C" fn(*mut ort::OrtCustomOpDomain)>>,
+}
+
+/// How a Device factory retains immutable partition initializers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DeviceInitializerOwnership {
+    #[default]
+    None,
+    /// Strict Device execution with provider-owned allocations.
+    Provider,
+    /// Strict or staged Device execution with sealed, authority-funded allocations.
+    Governed,
 }
 
 // SAFETY: The raw stream_handle pointer is only accessed from ORT callbacks
@@ -208,7 +219,7 @@ fn build_factory(
         shared_ep: None,
         stream_handle: ptr::null_mut(),
         workspace_execution: None,
-        governed_initializer_ownership: false,
+        device_initializer_ownership: DeviceInitializerOwnership::None,
         custom_op_domains: Vec::new(),
         custom_op_domain_releasers: Vec::new(),
     })
@@ -1106,8 +1117,10 @@ unsafe extern "C" fn factory_create_ep(
         let mut exported_ep = exported_ep;
         exported_ep.host_accessible = exported.device_support.host_accessible;
         exported_ep.workspace_execution = exported.workspace_execution.clone();
-        exported_ep.governed_initializer_ownership = exported.governed_initializer_ownership;
-        if exported.governed_initializer_ownership && !session_options.is_null() {
+        exported_ep.device_initializer_ownership = exported.device_initializer_ownership;
+        if exported.device_initializer_ownership == DeviceInitializerOwnership::Governed
+            && !session_options.is_null()
+        {
             let api = crate::status::host_api();
             let Some(has_entry) = (unsafe { (*api).HasSessionConfigEntry }) else {
                 return fail_status(

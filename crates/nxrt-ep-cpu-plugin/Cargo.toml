@@ -30,11 +30,12 @@ einsum_concurrency_probe = ["nxrt-ep-cpu/einsum_concurrency_probe"]
 
 [dependencies]
 nxrt-ep-api = { workspace = true }
-nxrt-session = { workspace = true }
+nxrt-executor = { workspace = true }
 nxrt-ep-cpu = { workspace = true }
 nxrt-ep-plugin = { path = "../nxrt-ep-plugin", version = "=0.1.0-dev.8" }
 
 [dev-dependencies]
+nxrt-session = { workspace = true }
 nxrt-loader = { workspace = true }
 nxrt-shape-inference = { workspace = true }
 nxrt-ort-testkit = { workspace = true }

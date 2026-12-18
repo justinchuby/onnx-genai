@@ -438,6 +438,13 @@ pub struct PipelineValidationError {
 /// document must say is scoped to the version that introduced it, so a package
 /// on the shelf keeps loading: see [`validate_emit_axis`].
 pub fn validate_pipeline_spec(spec: &PipelineSpec) -> Result<(), PipelineValidationError> {
+    validate_pipeline_spec_with_extensions(spec, &[])
+}
+
+pub(crate) fn validate_pipeline_spec_with_extensions(
+    spec: &PipelineSpec,
+    supported_extensions: &[(&str, &str)],
+) -> Result<(), PipelineValidationError> {
     let mut errors = Vec::new();
     validate_workflow(&spec.workflow, &mut errors);
     if !spec.additional_workflows.is_empty() {
@@ -458,6 +465,7 @@ pub fn validate_pipeline_spec(spec: &PipelineSpec) -> Result<(), PipelineValidat
             }
         }
     }
+    super::validate_pipeline_extensions(spec, supported_extensions, &mut errors);
     if errors.is_empty() {
         Ok(())
     } else {

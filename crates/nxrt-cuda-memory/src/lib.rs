@@ -25,8 +25,8 @@
 //!
 //! # What is here
 //!
-//! [`vmm_allocator::CudaVmmAllocator`] is the **sole built-in CUDA memory
-//! mechanism**. It separates virtual from physical memory, reserving one
+//! [`vmm_allocator::CudaVmmAllocator`] is the **sole built-in native EP CUDA
+//! allocator**. It separates virtual from physical memory, reserving one
 //! address range and mapping granules under it on demand. That is the mechanism
 //! vAttention ([arXiv 2405.04437](https://arxiv.org/abs/2405.04437)) is built
 //! on, and it is also what makes charging *every* physical byte to the ledger
@@ -41,7 +41,7 @@
 //!
 //! # What is deliberately *not* here
 //!
-//! There is no built-in eager `cuMemAlloc` allocator. It was removed once the
+//! There is no built-in eager `cuMemAlloc` EP allocator. It was removed once the
 //! VMM arena covered every path that used it, because a second built-in
 //! mechanism is a second thing every accounting, capture and teardown invariant
 //! has to hold for, and a fallback that is never measured is a fallback nobody
@@ -53,7 +53,8 @@
 //! construction input `CudaProviderConfig::memory`. The selected allocator is
 //! registered once; no spare built-in arena is created and the completed
 //! provider cannot replace it. CPU and ONNX Runtime allocators also use the
-//! same `DeviceAllocator` contract.
+//! same `DeviceAllocator` contract. The opt-in `cudart` module supplies
+//! explicit runtime memory interop for callers outside this allocator path.
 //!
 //! [`DeviceAllocator`]: nxrt_memory_api::DeviceAllocator
 //!
@@ -67,6 +68,8 @@
 
 pub mod capability;
 pub mod capture_gate;
+#[cfg(feature = "cudart")]
+pub mod cudart;
 pub mod deferred_release;
 pub mod release;
 pub mod virtual_memory;

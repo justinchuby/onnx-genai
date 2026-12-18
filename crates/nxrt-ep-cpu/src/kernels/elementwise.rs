@@ -23,11 +23,10 @@ use std::mem::MaybeUninit;
 use super::add::{broadcast_apply, require_same_dtype};
 use super::check_arity;
 use super::simd_activations;
-use crate::dtype::{
-    ComputeDomain, NumericElem, to_dense, to_dense_f32_widen, unsupported_dtype, write_dense,
-};
+use crate::dtype::{NumericElem, to_dense, to_dense_f32_widen, unsupported_dtype, write_dense};
 use crate::strided::numel;
 use crate::{dispatch_arith, dispatch_float};
+use nxrt_ep_ops::arithmetic::{ComputeDomain, ModDomain};
 
 /// The combining operation for a binary elementwise kernel.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -188,67 +187,6 @@ impl Kernel for ModKernel {
         true
     }
 }
-
-trait ModDomain: ComputeDomain {
-    fn remainder<const FLOOR: bool>(self, divisor: Self) -> Self;
-}
-
-macro_rules! impl_float_mod {
-    ($($t:ty),*) => {$(
-        impl ModDomain for $t {
-            #[inline]
-            fn remainder<const FLOOR: bool>(self, divisor: Self) -> Self {
-                let remainder = self % divisor;
-                if !FLOOR || remainder.is_nan() {
-                    remainder
-                } else if remainder == 0.0 {
-                    (0.0 as $t).copysign(divisor)
-                } else if remainder.is_sign_negative() != divisor.is_sign_negative() {
-                    remainder + divisor
-                } else {
-                    remainder
-                }
-            }
-        }
-    )*};
-}
-
-macro_rules! impl_signed_mod {
-    ($($t:ty),*) => {$(
-        impl ModDomain for $t {
-            #[inline]
-            fn remainder<const FLOOR: bool>(self, divisor: Self) -> Self {
-                if divisor == 0 {
-                    return 0;
-                }
-                let remainder = self.wrapping_rem(divisor);
-                if FLOOR
-                    && remainder != 0
-                    && (remainder < 0) != (divisor < 0)
-                {
-                    remainder.wrapping_add(divisor)
-                } else {
-                    remainder
-                }
-            }
-        }
-    )*};
-}
-
-macro_rules! impl_unsigned_mod {
-    ($($t:ty),*) => {$(
-        impl ModDomain for $t {
-            #[inline]
-            fn remainder<const FLOOR: bool>(self, divisor: Self) -> Self {
-                if divisor == 0 { 0 } else { self % divisor }
-            }
-        }
-    )*};
-}
-
-impl_float_mod!(f32, f64);
-impl_signed_mod!(i8, i16, i32, i64);
-impl_unsigned_mod!(u8, u16, u32, u64);
 
 fn mod_typed<T: NumericElem, const FLOOR: bool>(
     inputs: &[TensorView],

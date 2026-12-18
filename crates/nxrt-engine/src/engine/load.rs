@@ -925,7 +925,7 @@ impl Engine {
 
     /// Prepare an explicit complete GGUF role. No alternate model path is accepted.
     pub fn prepare_gguf_source(
-        source: &crate::GgufSourceSelection,
+        source: &nxrt_model_io::gguf_source::GgufSourceSelection,
         config: &EngineConfig,
         provider: Option<SharedMemoryAuthorityProvider>,
         control: crate::ModelLoadControl,
@@ -2040,13 +2040,11 @@ impl Engine {
         // backing before final SessionBuilder opens its own admitted store.
         drop(cpu_planning);
         let explicit_vram_bytes = matches!(config.limits.vram_limit, ResourceLimit::Bytes(_));
-        // #755: managed no-spill VMM is the default on the native CUDA path
-        // (unless the legacy allocator opt-out is set). On other backends the
-        // managed path is unavailable, so it stays keyed on an explicit byte
-        // limit as before.
+        // Native CUDA enables the managed no-spill default with dynamic lending.
+        // Other backends keep the explicit byte-limit policy.
         #[cfg(feature = "native-cuda")]
         let managed_vmm = if native_cuda_load {
-            managed_vmm_default_enabled()
+            dynamic_lending_enabled()
         } else {
             explicit_vram_bytes
         };
@@ -3753,13 +3751,6 @@ fn dynamic_lending_enabled() -> bool {
     nxrt_runtime_config::runtime_config().dynamic_kv_weight_lending
 }
 
-/// Whether the managed no-spill VMM allocator is the default for this process.
-///
-/// Since #755 managed VMM is on without a flag on the native CUDA path. The
-/// legacy ungoverned allocator remains reachable for one release through an
-/// explicit opt-out: `ONNX_GENAI_LEGACY_ALLOCATOR=1` (the documented #755 knob),
-/// or the pre-#755 `ONNX_GENAI_DYNAMIC_KV_WEIGHT_LENDING=0`, which also restored
-/// the compatibility fallback and is honored for back-compat.
 /// Whether `ONNX_GENAI_MANAGED_WEIGHT_STREAMING` forces the managed
 /// weight-streaming path even where the WDDM shared-memory fallback would
 /// otherwise be auto-preferred (#864). Unconditional: read on every native load
@@ -3768,18 +3759,6 @@ pub(crate) fn force_managed_weight_streaming_enabled() -> bool {
     force_managed_weight_streaming_from_env_value(
         std::env::var(MANAGED_WEIGHT_STREAMING_ENV).ok().as_deref(),
     )
-}
-
-#[cfg(feature = "native-cuda")]
-pub(crate) fn managed_vmm_default_enabled() -> bool {
-    let legacy_allocator_opt_out =
-        std::env::var("ONNX_GENAI_LEGACY_ALLOCATOR").is_ok_and(|value| {
-            matches!(
-                value.trim().to_ascii_lowercase().as_str(),
-                "1" | "true" | "yes" | "on"
-            )
-        });
-    !legacy_allocator_opt_out && dynamic_lending_enabled()
 }
 
 #[cfg(feature = "native-cuda")]

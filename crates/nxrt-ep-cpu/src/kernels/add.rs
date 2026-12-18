@@ -3,11 +3,12 @@
 //! §4.4).
 
 use nxrt_ep_api::{EpError, Kernel, KernelFactory, Result, TensorMut, TensorView};
-use nxrt_ir::{DataType, Node, compute_contiguous_strides};
+use nxrt_ep_ops::arithmetic::{ComputeDomain, broadcast_effective_strides};
+use nxrt_ir::{DataType, Node};
 
 use super::check_arity;
 use crate::dispatch_arith;
-use crate::dtype::{ComputeDomain, NumericElem, to_dense, write_dense};
+use crate::dtype::{NumericElem, to_dense, write_dense};
 use crate::strided::{next_index, numel};
 
 /// Stateless broadcasting Add kernel (dtype-generic).
@@ -20,38 +21,6 @@ impl KernelFactory for AddFactory {
     fn create(&self, _node: &Node, _input_shapes: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
         Ok(Box::new(AddKernel))
     }
-}
-
-/// Effective stride of each `out_shape` axis into a dense row-major `src_shape`
-/// buffer, with 0 on every broadcast axis.
-///
-/// Factored out of [`broadcast_apply`] so kernels that fuse a broadcast into a
-/// larger parallel pass — rather than walking the output element by element —
-/// share exactly the same numpy right-alignment and compatibility checks.
-pub fn broadcast_effective_strides(src_shape: &[usize], out_shape: &[usize]) -> Result<Vec<i64>> {
-    let out_rank = out_shape.len();
-    let src_strides = compute_contiguous_strides(src_shape)?;
-    let mut eff = vec![0i64; out_rank];
-    for axis in 0..out_rank {
-        // Corresponding axis in src (right-aligned); absent => broadcast.
-        let src_axis = axis as isize - (out_rank as isize - src_shape.len() as isize);
-        if src_axis < 0 {
-            continue;
-        }
-        let src_axis = src_axis as usize;
-        let src_dim = src_shape[src_axis];
-        if src_dim == out_shape[axis] {
-            eff[axis] = src_strides[src_axis];
-        } else if src_dim == 1 {
-            eff[axis] = 0;
-        } else {
-            return Err(EpError::Ir(nxrt_ir::IrError::BroadcastIncompatible {
-                a: src_shape.to_vec(),
-                b: out_shape.to_vec(),
-            }));
-        }
-    }
-    Ok(eff)
 }
 
 /// Broadcast a dense row-major `src` of `src_shape` onto `out_shape`, calling

@@ -8,16 +8,17 @@
 use std::mem::MaybeUninit;
 
 use nxrt_ep_api::{EpError, Kernel, KernelFactory, Result, TensorMut, TensorView};
-use nxrt_ir::{DataType, Node};
+use nxrt_ir::{DataType, Node, Shape};
 
 use super::add::{broadcast_apply, require_same_dtype};
 use super::check_arity;
 use super::layernorm::simd_row;
 use crate::dispatch_float;
 use crate::dtype::{
-    ComputeDomain, NumericElem, output_direct_write_eligible, slice_byte_range, to_dense,
+    NumericElem, output_direct_write_eligible, slice_byte_range, to_dense,
     to_dense_f32_widen, validate_host_output, write_dense, write_dense_f32_narrow,
 };
+use nxrt_ep_ops::arithmetic::ComputeDomain;
 
 #[cfg(not(miri))]
 const MIN_PARALLEL_NORM_ELEMENTS: usize = 16 * 1024;
@@ -503,15 +504,19 @@ pub struct GroupNormFactory {
 }
 
 impl KernelFactory for GroupNormFactory {
+    fn unsupported_reason(
+        &self,
+        node: &Node,
+        opset: u64,
+        _shapes: &[Shape],
+        _dtypes: &[DataType],
+    ) -> Option<String> {
+        nxrt_ep_ops::group_normalization::unsupported_stash(node, opset)
+    }
+
     fn create(&self, node: &Node, _input_shapes: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
-        let stash_type = node
-            .attr("stash_type")
-            .and_then(|a| a.as_int())
-            .unwrap_or(1);
-        if self.since_version >= 21 && stash_type != 1 {
-            return Err(EpError::KernelFailed(format!(
-                "GroupNormalization: stash_type {stash_type} unsupported (only 1 = float)"
-            )));
+        if let Some(reason) = nxrt_ep_ops::group_normalization::unsupported_stash(node, self.since_version) {
+            return Err(EpError::KernelFailed(reason));
         }
         let num_groups = node
             .attr("num_groups")
@@ -1068,9 +1073,10 @@ where
 
 #[cfg(test)]
 mod tests {
+    use super::GroupNormFactory;
     use crate::CpuExecutionProvider;
     use crate::kernels::testutil::{Owned, PreparedTestKernel};
-    use nxrt_ep_api::ExecutionProvider;
+    use nxrt_ep_api::{ExecutionProvider, KernelFactory};
     use nxrt_ir::{Attribute, DataType, Graph, Node, NodeId, static_shape};
     use nxrt_loader::Model;
 
@@ -1391,6 +1397,16 @@ mod tests {
             .execute_prepared(&[x.view(), scale.view(), bias.view()], &mut [y.view_mut()])
             .unwrap();
         assert_close(&y.to_f32(), &[-1.0, 3.0, -1.5, -0.5]);
+    }
+
+    #[test]
+    fn group_normalization_claim_rejects_non_float_stash_at_21() {
+        let mut node = Node::new(NodeId(0), "GroupNormalization", vec![], vec![]);
+        node.attributes.insert("num_groups".into(), Attribute::Int(2));
+        node.attributes.insert("stash_type".into(), Attribute::Int(10));
+        let factory = GroupNormFactory { since_version: 21 };
+        assert!(factory.unsupported_reason(&node, 21, &[], &[]).unwrap().contains("stash_type=10"));
+        assert!(GroupNormFactory { since_version: 18 }.unsupported_reason(&node, 18, &[], &[]).is_none());
     }
 
     #[test]

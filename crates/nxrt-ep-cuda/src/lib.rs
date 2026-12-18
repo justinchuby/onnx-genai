@@ -108,6 +108,8 @@ pub mod prefill_double_buffer;
 pub mod route_residency;
 pub mod weight_paging;
 
+pub(crate) const CUDA_DOMAIN: &str = "pkg.nxrt._private.cuda";
+
 pub use capture::{require_subgraph_graph_capturable, subgraph_graph_capturable};
 pub use cufft::{CufftPlanCacheStats, cufft_plan_cache_stats};
 pub use dynamic_library::set_wheel_search_paths;

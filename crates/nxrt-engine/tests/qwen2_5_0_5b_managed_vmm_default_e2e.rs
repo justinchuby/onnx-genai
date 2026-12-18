@@ -1,6 +1,6 @@
 //! Live GPU lock for the #755 managed no-spill VMM default.
 //!
-//! Interleaved, same-process comparison on the native-loadable Qwen2.5-0.5B int4
+//! Comparison on the native-loadable Qwen2.5-0.5B int4
 //! (mobius) export, exercising the four load-time decisions the default changes:
 //!
 //!   A. fitting model, managed default (no flag) -> FullResident, offload OFF,
@@ -8,8 +8,7 @@
 //!   B. synthesized over-budget (small explicit `--vram-limit`) -> automatic
 //!      weight streaming (DynamicWeightResidency, offload ON) with managed
 //!      no-spill still ON, and real page-ins;
-//!   C. legacy allocator opt-out (`ONNX_GENAI_LEGACY_ALLOCATOR=1`) -> managed
-//!      no-spill OFF, i.e. the legacy allocator is reachable and observable;
+//!   C. dynamic lending disabled in a separate process -> managed no-spill OFF;
 //!   D. an explicit `--vram-limit` overrides the inferred budget.
 //!
 //! Deterministic counters lead (committed device bytes, page-ins/hits/evictions,
@@ -25,6 +24,7 @@
 #![cfg(feature = "native-cuda")]
 
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use nxrt_engine::{
     Engine, EngineConfig, EngineDecodeBackend, GenerateRequest, MemoryStrategy, NativeDecodeDevice,
@@ -33,6 +33,7 @@ use nxrt_engine::{
 
 const DEFAULT_MODEL_DIR: &str = r"C:\Users\justinchu\dev\models\qwen2.5-0.5b-q4_0-mobius";
 const PROMPT: &str = "The capital of France is";
+const NON_LENDING_CHILD: &str = "MANAGED_VMM_TEST_NON_LENDING";
 /// Deliberately small device budget so the int4 MatMulNBits weights cannot all
 /// stay resident, synthesizing the over-budget condition without a model that
 /// genuinely exceeds VRAM (the #384 gap blocks a large native run). The fully
@@ -103,19 +104,30 @@ fn decode_one(engine: &mut Engine) -> anyhow::Result<()> {
 #[test]
 #[ignore = "requires the deployed Qwen2.5-0.5B int4 mobius export and a CUDA device"]
 fn managed_vmm_is_the_default_and_streams_over_budget() -> anyhow::Result<()> {
+    if std::env::var_os(NON_LENDING_CHILD).is_some() {
+        let dir = model_dir().expect("non-lending child needs the parent's model");
+        let plan = Engine::from_dir(&dir, config_for(ResourceLimit::Auto))?
+            .memory_strategy_plan()
+            .clone();
+        assert!(
+            !plan.runtime_application().managed_no_spill,
+            "disabling dynamic lending must disable the managed no-spill default: {plan:?}"
+        );
+        return Ok(());
+    }
+
     let Some(dir) = model_dir() else {
         return Ok(());
     };
-    if let Err(error) = nxrt_ep_cuda::CudaExecutionProvider::new(0) {
-        eprintln!("skipping managed VMM default e2e: CUDA unavailable: {error}");
-        return Ok(());
-    }
     unsafe {
         std::env::set_var("ONNX_GENAI_EP", "cuda");
         std::env::remove_var(nxrt_ep_api::offload::WEIGHT_OFFLOAD_ENV);
         std::env::remove_var(nxrt_ep_api::offload::WEIGHT_OFFLOAD_DEVICE_BYTES_ENV);
-        std::env::remove_var("ONNX_GENAI_LEGACY_ALLOCATOR");
         std::env::remove_var("ONNX_GENAI_DYNAMIC_KV_WEIGHT_LENDING");
+    }
+    if let Err(error) = nxrt_ep_cuda::CudaExecutionProvider::new(0) {
+        eprintln!("skipping managed VMM default e2e: CUDA unavailable: {error}");
+        return Ok(());
     }
 
     // ---- A. Fitting model, managed default (no flag): FullResident, no paging.
@@ -228,19 +240,21 @@ fn managed_vmm_is_the_default_and_streams_over_budget() -> anyhow::Result<()> {
         }
     };
 
-    // ---- C. Legacy allocator opt-out: managed no-spill OFF, observable.
-    unsafe {
-        std::env::set_var("ONNX_GENAI_LEGACY_ALLOCATOR", "1");
-    }
-    let plan_c = Engine::from_dir(&dir, config_for(ResourceLimit::Auto))?
-        .memory_strategy_plan()
-        .clone();
-    unsafe {
-        std::env::remove_var("ONNX_GENAI_LEGACY_ALLOCATOR");
-    }
-    assert!(
-        !plan_c.runtime_application().managed_no_spill,
-        "the legacy allocator opt-out must disable managed no-spill: {plan_c:?}"
+    // The lending setting is frozen on first use; change it before process start.
+    let child = Command::new(std::env::current_exe()?)
+        .args([
+            "--ignored",
+            "--exact",
+            "managed_vmm_is_the_default_and_streams_over_budget",
+        ])
+        .env(NON_LENDING_CHILD, "1")
+        .env("ONNX_GENAI_DYNAMIC_KV_WEIGHT_LENDING", "0")
+        .output()?;
+    let stdout = String::from_utf8_lossy(&child.stdout);
+    anyhow::ensure!(
+        child.status.success() && stdout.contains("1 passed; 0 failed"),
+        "non-lending CUDA phase did not pass: {stdout}\n{}",
+        String::from_utf8_lossy(&child.stderr)
     );
 
     // ---- D. Explicit --vram-limit overrides the inferred default budget.
@@ -264,7 +278,6 @@ fn managed_vmm_is_the_default_and_streams_over_budget() -> anyhow::Result<()> {
         committed_b,
         &stats_b,
         &decode_note,
-        &plan_c,
         &plan_d,
     );
     Ok(())
@@ -279,7 +292,6 @@ fn report(
     committed_b: u64,
     stats_b: &nxrt_ep_api::offload::GlobalOffloadStats,
     decode_note: &str,
-    plan_c: &nxrt_engine::MemoryStrategyPlan,
     plan_d: &nxrt_engine::MemoryStrategyPlan,
 ) {
     eprintln!(
@@ -311,11 +323,7 @@ fn report(
         ),
         None => eprintln!("B over-budget/streaming  : {decode_note}"),
     }
-    eprintln!(
-        "C legacy opt-out         : strategy={:?} managed_no_spill={} (legacy allocator reachable)",
-        plan_c.strategy,
-        plan_c.runtime_application().managed_no_spill,
-    );
+    eprintln!("C non-lending child     : managed_no_spill=false (asserted)",);
     eprintln!(
         "D explicit-limit override: resolved_budget={:?} (overrides the inferred default budget)",
         plan_d.resolved_device_budget_bytes,

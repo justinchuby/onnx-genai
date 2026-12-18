@@ -70,7 +70,7 @@ Recent decode and tensor paths illustrate the rule:
   [`crates/nxrt-engine/src/native_decode/cuda.rs`](../../crates/nxrt-engine/src/native_decode/cuda.rs).
 - `Tensor::try_clone` reports shape, allocation, and tensor-creation failures;
   callers in fallible control flow should choose it over `Clone`. See
-  [`crates/nxrt-session/src/tensor.rs`](../../crates/nxrt-session/src/tensor.rs).
+  [`crates/nxrt-tensor/src/tensor.rs`](../../crates/nxrt-tensor/src/tensor.rs).
 
 ### Panics are for proven invariants only
 
@@ -81,7 +81,7 @@ contract, and its messages say why. For example,
 `TensorBackingOwner::buffer()` documents that its buffer is taken only during
 ownership transfer or final `Drop`, and `Tensor::clone()` explicitly delegates to the fallible clone before
 asserting re-allocation of identical bytes in
-[`crates/nxrt-session/src/tensor.rs`](../../crates/nxrt-session/src/tensor.rs).
+[`crates/nxrt-tensor/src/tensor.rs`](../../crates/nxrt-tensor/src/tensor.rs).
 
 Before adding `expect()`, be able to explain both the invariant and why external
 model data, configuration, allocation, or device state cannot violate it. If

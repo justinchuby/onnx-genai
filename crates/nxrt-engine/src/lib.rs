@@ -358,6 +358,3 @@ mod strip_domain;
 
 mod regex_program;
 mod regex_replace;
-
-mod gguf_source;
-pub use gguf_source::{GgufSourceFiles, GgufSourceSelection};

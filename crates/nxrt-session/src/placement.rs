@@ -32,16 +32,15 @@ use nxrt_cost_model::{
     analyze_graph, tensor_storage_bytes,
 };
 use nxrt_ep_api::{EpId, ExecutionProvider, SharedWeightGroup, WeightId};
+use nxrt_executor::{legalize_for_placement, node_capability};
 use nxrt_ir::{DeviceId, Graph, NodeId, ValueId};
 use nxrt_loader::{OnnxLoadLimits, WeightStore};
 use nxrt_memory_api::Tier;
 use nxrt_memory_governor::MemoryGovernor;
 
 use crate::error::{Result, SessionError};
-use crate::hetero::{
-    HeterogeneousPlan, ProviderPlacement, executor_owns_node, legalize_for_placement,
-    node_capability, plan_assigned,
-};
+use crate::executor::executor_owns_node;
+use crate::hetero::{HeterogeneousPlan, ProviderPlacement, plan_assigned};
 
 /// One execution provider candidate participating in placement planning.
 #[derive(Clone)]
@@ -790,7 +789,8 @@ impl PlacementPlanner {
             .collect();
 
         // Legalize model-local function fallbacks via the shared hetero path.
-        let (planned_graph, legalized) = legalize_for_placement(graph, &provider_slots, limits)?;
+        let (planned_graph, legalized) =
+            legalize_for_placement(graph, &provider_slots, limits, executor_owns_node)?;
         for (selector, _) in &active_pins {
             selector.validate_against_graph(&planned_graph)?;
         }

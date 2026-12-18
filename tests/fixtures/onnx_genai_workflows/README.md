@@ -9,6 +9,24 @@ adapter package includes portable JSON and PEFT/safetensors artifacts. The TTS
 fixture uses the real tiny Qwen3-TTS producer graphs with deterministic
 synthetic weights. No downloaded model weights are included.
 
+## ACE-Music fixtures
+
+`ace_music_streaming/` is a compact synthetic-weight package that exercises
+shared-component recurrence, conditional audio emission, and token/PCM parity
+against the checked-in ONNX ReferenceEvaluator output. `ace_music_audio/`
+uses the same authored `render_audio` workflow as the full-weight converter,
+with small ONNX stand-ins for the audio graphs. It checks denoising overlap,
+end-aligned codec chunks, and exact stereo sample coverage.
+
+Both use `.onnx.textproto` (IR 14, opset 29). The Rust tests load them directly.
+To regenerate them from the repository root, use Python with `numpy`, `onnx`
+with opset 29 support, `onnx-ir`, and `onnxscript`:
+
+```shell
+python scripts/build_ace_music_v1_flash_opset29.py tests/fixtures/onnx_genai_workflows/ace_music_streaming --reference-json tests/fixtures/onnx_genai_workflows/ace_music_streaming/reference_parity.json
+python scripts/build_ace_music_audio_workflow_fixture.py tests/fixtures/onnx_genai_workflows/ace_music_audio
+```
+
 ## Video diffusion fixture
 
 `video/` is the only fixture whose latent state is rank-5

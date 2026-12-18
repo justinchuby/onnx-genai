@@ -1,6 +1,8 @@
 use std::path::{Path, PathBuf};
 
-use onnx_model_package::{HostTrust, ModelPackage, PackageError, SelectionRequest};
+use onnx_model_package::{
+    HostTrust, ModelPackage, PackageError, SelectionRequest, recognize_model_package_manifest,
+};
 
 fn fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -10,6 +12,19 @@ fn fixture(name: &str) -> PathBuf {
 
 fn fixture_canonical(name: &str) -> PathBuf {
     fixture(name).canonicalize().unwrap()
+}
+
+#[test]
+fn manifest_probe_keeps_malformed_json_distinct_from_an_unrelated_document() {
+    assert!(
+        recognize_model_package_manifest(br#"{"schema_version":"1.0","components":{}}"#).unwrap()
+    );
+    assert!(
+        !recognize_model_package_manifest(br#"{"schema_version":"1.0","features":{}}"#).unwrap()
+    );
+    assert!(
+        recognize_model_package_manifest(br#"{"schema_version":"1.0","components":{}};"#).is_err()
+    );
 }
 
 #[test]

@@ -313,7 +313,7 @@ pub struct ExportedEp {
     /// built by a path that does not set it keeps the full memory-info scan.
     pub host_accessible: bool,
     pub(crate) workspace_execution: Option<crate::workspace::OrderedWorkspace>,
-    pub(crate) governed_initializer_ownership: bool,
+    pub(crate) device_initializer_ownership: crate::factory::DeviceInitializerOwnership,
     pub(crate) staged_device_partitions: bool,
 }
 
@@ -456,7 +456,7 @@ impl ExportedEp {
             operator_exclusions: &[],
             host_accessible: false,
             workspace_execution: None,
-            governed_initializer_ownership: false,
+            device_initializer_ownership: crate::factory::DeviceInitializerOwnership::None,
             staged_device_partitions: false,
         }
     }
@@ -531,7 +531,8 @@ fn ep_get_capability_inner(
 
     // Read ORT's graph into our IR-compatible structures.
     let reader = match unsafe {
-        if exported.governed_initializer_ownership {
+        if exported.device_initializer_ownership != crate::factory::DeviceInitializerOwnership::None
+        {
             OutboundGraphReader::from_ort_graph_without_initializer_payloads(graph)
         } else {
             OutboundGraphReader::from_ort_graph(graph)
@@ -553,8 +554,9 @@ fn ep_get_capability_inner(
         }
     };
     let view = nxrt_ir::GraphView::new(ir_graph, &cache);
-    let owns_initializers =
-        exported.governed_initializer_ownership && !reader.constant_initializer_names().is_empty();
+    let owns_initializers = exported.device_initializer_ownership
+        != crate::factory::DeviceInitializerOwnership::None
+        && !reader.constant_initializer_names().is_empty();
     if owns_initializers
         && !exported.staged_device_partitions
         && reader.ownable_partition_initializers().is_none()
@@ -1250,7 +1252,9 @@ fn ep_compile_inner(
         }
 
         let reader = match unsafe {
-            if exported.governed_initializer_ownership {
+            if exported.device_initializer_ownership
+                != crate::factory::DeviceInitializerOwnership::None
+            {
                 OutboundGraphReader::from_ort_graph_without_initializer_payloads(graph_ptr)
             } else {
                 OutboundGraphReader::from_ort_graph(graph_ptr)
@@ -1270,7 +1274,8 @@ fn ep_compile_inner(
         };
 
         let source = reader.to_ir_graph();
-        let owned_initializers = if exported.governed_initializer_ownership
+        let owned_initializers = if exported.device_initializer_ownership
+            != crate::factory::DeviceInitializerOwnership::None
             && !reader.constant_initializer_names().is_empty()
         {
             let Some(initializers) = reader
@@ -1279,7 +1284,7 @@ fn ep_compile_inner(
             else {
                 cleanup_partial_infos(out_infos, i);
                 return fail_status(
-                    "Compile: governed initializer ownership requires a closed partition without nested graphs and with immutable numeric host initializers; select the staged Device profile for mixed graphs",
+                    "Compile: Device initializer ownership requires a closed partition without nested graphs and with immutable numeric host initializers; use a compatible Device profile for mixed graphs",
                 );
             };
             initializers
@@ -1716,15 +1721,16 @@ fn ep_compile_inner(
         // Resolve every partition from the same authoritative ORT boundary.
         // A single kernel can keep its fast path when only its inputs are
         // permuted/repeated; reordered outputs require the routed path too.
-        let mut sealed = crate::weights::BoundWeights::default();
-        let mut sealed_slots = std::collections::HashMap::new();
+        let mut bound_initializers = crate::weights::BoundWeights::default();
+        let mut initializer_slots = std::collections::HashMap::new();
         if owns_initializers {
             let result = unsafe {
                 reader.with_weight_bytes(graph_ptr, &owned_initializers, |weights| {
-                    sealed = crate::weights::BoundWeights::bind_sealed(
+                    bound_initializers = crate::weights::BoundWeights::bind_partition_initializers(
                         &exported.ep,
                         weights,
-                        &mut sealed_slots,
+                        &mut initializer_slots,
+                        exported.device_initializer_ownership,
                     )?;
                     Ok(())
                 })
@@ -1732,13 +1738,13 @@ fn ep_compile_inner(
             if let Err(reason) = result {
                 cleanup_partial_infos(out_infos, i);
                 return fail_status(&format!(
-                    "Compile: subgraph {i} governed weight binding: {reason}"
+                    "Compile: subgraph {i} Device initializer binding: {reason}"
                 ));
             }
         }
         let slots = weight_plan
             .as_ref()
-            .map_or(&sealed_slots, |plan| &plan.slots);
+            .map_or(&initializer_slots, |plan| &plan.slots);
         let Some(routing) = build_subgraph_routing(&view, ir_graph, slots) else {
             cleanup_partial_infos(out_infos, i);
             return fail_status(&format!(
@@ -1767,7 +1773,7 @@ fn ep_compile_inner(
 
         let weights = match weight_plan {
             Some(plan) => plan.bind(&exported.ep),
-            None => Ok(sealed),
+            None => Ok(bound_initializers),
         };
         info.weights = match weights {
             Ok(weights) => weights,

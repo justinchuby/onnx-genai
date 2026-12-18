@@ -25,10 +25,13 @@ mod gguf_dialects;
 mod tagged_function_xml;
 
 mod canonical_xml;
-pub use canonical_xml::{CanonicalXmlPrefix, canonical_xml_prefix};
+pub use canonical_xml::{CanonicalXmlPrefix, canonical_xml_argument_schema, canonical_xml_prefix};
 
 mod fragments;
 pub use fragments::ToolCallFragment;
+
+mod grammar_source;
+pub use grammar_source::{function_key_tool_grammar_source, tagged_tool_grammar_source};
 
 /// Maximum complete protocol envelope size accepted from a model.
 pub const MAX_TOOL_PAYLOAD_BYTES: usize = 64 * 1024;
@@ -437,7 +440,7 @@ impl ToolCallStream {
     }
 }
 
-/// Failure to resolve an exact protocol declaration or consume its output.
+/// Invalid protocol declaration, tool argument schema, or generated output.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolProtocolError(pub String);
 
@@ -448,6 +451,38 @@ impl fmt::Display for ToolProtocolError {
 }
 
 impl std::error::Error for ToolProtocolError {}
+
+/// Constrain tool arguments to objects without moving schema-root definitions
+/// or references. A missing or unrestricted schema permits any object.
+pub fn object_argument_schema(
+    schema: Option<&serde_json::Value>,
+) -> Result<serde_json::Value, ToolProtocolError> {
+    use serde_json::{Value, json};
+    let domain = json!({"type":"object"});
+    match schema {
+        None | Some(Value::Null | Value::Bool(true)) => Ok(domain),
+        Some(Value::Bool(false)) => Ok(Value::Bool(false)),
+        Some(Value::Object(original)) => {
+            let mut object = original.clone();
+            let needs_domain = !matches!(object.get("type"), Some(Value::String(kind)) if kind == "object");
+            match object.get_mut("allOf") {
+                Some(Value::Array(terms)) => {
+                    if needs_domain {
+                        terms.push(domain);
+                    }
+                }
+                Some(_) => return Err(ToolProtocolError("tool parameters.allOf must be an array of schemas; supply a valid JSON Schema object or boolean".into())),
+                None => {
+                    if needs_domain {
+                        object.insert("allOf".into(), json!([domain]));
+                    }
+                }
+            }
+            Ok(Value::Object(object))
+        }
+        Some(_) => Err(ToolProtocolError("tool parameters must be a JSON Schema object or boolean; omit it (or use null) for unconstrained object arguments".into())),
+    }
+}
 
 /// Resolve the exact declaration supplied by metadata, without fallback or
 /// parser probing.

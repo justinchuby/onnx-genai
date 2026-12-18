@@ -133,7 +133,7 @@ fn map_session_error(err: &SessionError) -> OrtErrorCode {
         // The caller handed us a buffer that cannot back the binding they
         // asked for — wrong size, null, or misaligned. That is their argument,
         // not a runtime fault.
-        | E::ExternalBuffer { .. } => OrtErrorCode::InvalidArgument,
+        | E::Tensor(nxrt_session::TensorError::ExternalBuffer { .. }) => OrtErrorCode::InvalidArgument,
         E::NoModelSource => OrtErrorCode::NoModel,
         E::UnsupportedExecutionState { .. }
         | E::UnsupportedCpuWorkerPlan { .. }
@@ -146,8 +146,9 @@ fn map_session_error(err: &SessionError) -> OrtErrorCode {
         | E::OrderedProviderDeclined { .. }
         | E::ExecutionProviderArtifactsPending { .. }
         | E::ExecutionProviderArtifactFinalizationFailed { .. }
+        | E::ArtifactCommitCleanupFailed { .. }
         | E::ExecutionProviderArtifactRollbackFailed { .. }
-        | E::DeviceBindingRollbackFailed { .. } => OrtErrorCode::EpFail,
+        | E::Tensor(nxrt_session::TensorError::DeviceBindingRollbackFailed { .. }) => OrtErrorCode::EpFail,
         // The graph carries a per-node opset the ONNX format cannot represent,
         // so it cannot be written out. That is a property of the graph, like
         // the other members of this arm, rather than a runtime failure.
@@ -166,10 +167,9 @@ fn map_session_error(err: &SessionError) -> OrtErrorCode {
         E::ExecutionStateVisitor { .. }
         | E::NotInitialized
         | E::Internal(_)
-        | E::HostTensorInitialization { .. }
+        | E::Tensor(_)
         | E::UnresolvedShape { .. }
         | E::UnresolvedTensorType { .. }
-        | E::ShapeOverflow { .. }
         | E::OutputShapeCountMismatch { .. }
         | E::SequenceOp { .. }
         | E::OptionalOp { .. }
@@ -583,7 +583,8 @@ pub unsafe extern "C" fn nxrt_create_tensor(
         };
 
         let shape_usize: Vec<usize> = dims.iter().map(|&d| d as usize).collect();
-        let tensor = Tensor::from_raw(dtype, shape_usize, bytes).map_err(session_err)?;
+        let tensor = Tensor::from_raw(dtype, shape_usize, bytes)
+            .map_err(|error| session_err(error.into()))?;
         let handle = Box::into_raw(Box::new(OrtValue { inner: tensor }));
         // SAFETY: `out` validated non-null and writable above.
         unsafe { *out = handle };
@@ -1008,13 +1009,13 @@ mod tests {
         let initialization =
             "CPU validation-owner registration refused: provider context is unavailable";
         let cleanup = "CPU unpublished backing release failed: completion is unresolved";
-        let error = SessionError::DeviceBindingRollbackFailed {
+        let error = nxrt_session::TensorError::DeviceBindingRollbackFailed {
             binding: binding.into(),
             initialization: Box::new(nxrt_ep_api::EpError::KernelFailed(initialization.into())),
             cleanup: Box::new(nxrt_ep_api::EpError::KernelFailed(cleanup.into())),
         };
         let expected = error.to_string();
-        let (code, message) = ffi_session_error(error);
+        let (code, message) = ffi_session_error(error.into());
 
         assert_eq!(code, OrtErrorCode::EpFail);
         assert_eq!(
@@ -1033,6 +1034,22 @@ mod tests {
                 "missing {context:?} from {message:?}"
             );
         }
+    }
+
+    #[test]
+    fn invalid_external_binding_geometry_remains_an_argument_error() {
+        let (code, message) = ffi_session_error(
+            nxrt_session::TensorError::ExternalBuffer {
+                binding: "cache".into(),
+                reason: "capacity is smaller than the declared tensor".into(),
+            }
+            .into(),
+        );
+        assert_eq!(code, OrtErrorCode::InvalidArgument);
+        assert!(
+            message.contains("cache") && message.contains("capacity"),
+            "{message}"
+        );
     }
 
     #[test]
@@ -1204,10 +1221,10 @@ mod tests {
             OrtErrorCode::Fail
         );
         assert_eq!(
-            map_session_error(&E::ShapeOverflow {
+            map_session_error(&E::Tensor(nxrt_session::TensorError::ShapeOverflow {
                 value: "y".into(),
                 dims: vec![usize::MAX, 2],
-            }),
+            })),
             OrtErrorCode::Fail
         );
         assert_eq!(
@@ -1219,11 +1236,13 @@ mod tests {
             OrtErrorCode::Fail
         );
         assert_eq!(
-            map_session_error(&E::HostTensorInitialization {
-                dtype: nxrt_ir::DataType::Float32,
-                shape: vec![2],
-                source: Box::new(std::io::Error::other("allocation failed")),
-            }),
+            map_session_error(&E::Tensor(
+                nxrt_session::TensorError::HostTensorInitialization {
+                    dtype: nxrt_ir::DataType::Float32,
+                    shape: vec![2],
+                    source: Box::new(std::io::Error::other("allocation failed")),
+                }
+            )),
             OrtErrorCode::Fail
         );
 
@@ -1244,6 +1263,12 @@ mod tests {
                 executor: 7,
                 readiness_epoch: 2,
                 reason: "injected failure".into(),
+            }),
+            OrtErrorCode::EpFail
+        );
+        assert_eq!(
+            map_session_error(&E::ArtifactCommitCleanupFailed {
+                source: nxrt_ep_api::EpError::KernelFailed("staged buffer cleanup failed".into()),
             }),
             OrtErrorCode::EpFail
         );

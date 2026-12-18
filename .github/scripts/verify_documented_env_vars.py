@@ -94,6 +94,8 @@ KNOWN_UNIMPLEMENTED: dict[str, str] = {
     "A/B knob (#3443); retained only in dated 2026-08-15-cpu-ep-vs-ort-attention-moe.md",
     "ONNX_GENAI_DEVICE_KV": "removed legacy alias for ONNX_GENAI_WEBGPU_DEVICE_KV; "
     "retained only in dated 2026-07 benchmark logs and runbook history",
+    "ONNX_GENAI_LEGACY_ALLOCATOR": "removed allocator opt-out; retained only "
+    "as a historical measurement setting, not a supported runtime variable",
 }
 
 # Uppercase only: the lowercase `onnx_genai_*` names in the docs are Prometheus

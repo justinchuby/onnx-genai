@@ -125,6 +125,7 @@ pub(crate) enum WorkflowExecutionAdmission {
     CandidateTree(Box<CandidateTreeExecutionPlan>),
     CandidateTreeUnavailable { version: String, reason: String },
     DFlashUnavailable { version: String },
+    SpeculativeExtensionUnavailable { identity: String, version: String },
 }
 
 impl WorkflowExecutionAdmission {
@@ -185,7 +186,15 @@ impl WorkflowExecutionAdmission {
                     version: version.clone(),
                 }
             }
-            _ => Self::Admitted,
+            SpeculativeProposalExecution::Extension {
+                identity, version, ..
+            } => Self::SpeculativeExtensionUnavailable {
+                identity: identity.clone(),
+                version: version.clone(),
+            },
+            SpeculativeProposalExecution::Block
+            | SpeculativeProposalExecution::Chained { .. }
+            | SpeculativeProposalExecution::Mtp { .. } => Self::Admitted,
         }
     }
 
@@ -200,6 +209,12 @@ impl WorkflowExecutionAdmission {
             }
             Self::DFlashUnavailable { version } => {
                 Err(PackageExecutionError::DFlashExecutionUnavailable {
+                    version: version.clone(),
+                })
+            }
+            Self::SpeculativeExtensionUnavailable { identity, version } => {
+                Err(PackageExecutionError::SpeculativeExtensionUnavailable {
+                    identity: identity.clone(),
                     version: version.clone(),
                 })
             }

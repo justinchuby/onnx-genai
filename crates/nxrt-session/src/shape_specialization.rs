@@ -2,16 +2,12 @@
 
 use std::collections::HashMap;
 
-use nxrt_ir::{Dim, Graph};
+use nxrt_ir::{Dim, Graph, Value};
 
 use crate::{Result, SessionError};
 
-pub(super) fn apply(graph: &mut Graph, overrides: &[(String, usize, usize)]) -> Result<()> {
-    if overrides.is_empty() {
-        return Ok(());
-    }
-    let invalid = SessionError::InvalidDimensionOverrides;
-    let ports: HashMap<_, _> = graph
+fn boundary_ports(graph: &Graph) -> HashMap<&str, &Value> {
+    graph
         .inputs()
         .iter()
         .chain(graph.outputs())
@@ -19,7 +15,44 @@ pub(super) fn apply(graph: &mut Graph, overrides: &[(String, usize, usize)]) -> 
             let value = graph.value(id);
             Some((value.name.as_deref()?, value))
         })
-        .collect();
+        .collect()
+}
+
+pub(super) fn declare_varying_extents(
+    graph: &mut Graph,
+    extents: &[(String, usize)],
+) -> Result<()> {
+    if extents.is_empty() {
+        return Ok(());
+    }
+    let ports = boundary_ports(graph);
+    let invalid = SessionError::InvalidVaryingBoundaryExtent;
+    for (port, axis) in extents {
+        let value = ports.get(port.as_str()).ok_or_else(|| {
+            invalid(format!(
+                "{port:?} is not a named input or output; use a model port name"
+            ))
+        })?;
+        if let Some(rank) = value.rank()
+            && *axis >= rank
+        {
+            return Err(invalid(format!(
+                "{port:?} axis {axis} is out of bounds for rank {rank}; use an axis below the rank"
+            )));
+        }
+    }
+    for (port, axis) in extents {
+        graph.declare_varying_boundary_extent(port.as_str(), *axis);
+    }
+    Ok(())
+}
+
+pub(super) fn apply(graph: &mut Graph, overrides: &[(String, usize, usize)]) -> Result<()> {
+    if overrides.is_empty() {
+        return Ok(());
+    }
+    let invalid = SessionError::InvalidDimensionOverrides;
+    let ports = boundary_ports(graph);
     let mut bindings = HashMap::new();
     for (port, axis, extent) in overrides {
         let value = ports.get(port.as_str()).ok_or_else(|| {
@@ -85,6 +118,72 @@ pub(super) fn apply(graph: &mut Graph, overrides: &[(String, usize, usize)]) -> 
 mod tests {
     use super::*;
     use nxrt_ir::{DataType, SymbolId};
+
+    #[test]
+    fn varying_extent_declarations_resolve_boundary_symbols_without_changing_shapes() {
+        let mut graph = Graph::new();
+        let width = graph.intern_symbol("changing_width");
+        let input = graph.create_named_value(
+            "buffer",
+            DataType::Float32,
+            vec![Dim::Static(2), Dim::Symbolic(width)],
+        );
+        graph.add_input(input);
+
+        assert!(
+            declare_varying_extents(&mut graph, &[("buffer".into(), 1), ("buffer".into(), 2)])
+                .unwrap_err()
+                .to_string()
+                .contains("out of bounds for rank 2")
+        );
+        assert_eq!(graph.varying_extent_symbols().count(), 0);
+
+        declare_varying_extents(&mut graph, &[("buffer".into(), 0), ("buffer".into(), 1)]).unwrap();
+        assert_eq!(graph.varying_extent_symbols().collect::<Vec<_>>(), [width]);
+        assert_eq!(
+            graph.value(input).shape(),
+            [Dim::Static(2), Dim::Symbolic(width)]
+        );
+    }
+
+    #[test]
+    fn session_builder_carries_output_extent_through_shape_inference() {
+        let mut graph = Graph::new();
+        graph.set_opset_import("", 17);
+        let extent = graph.intern_symbol("width");
+        let input = graph.create_named_value(
+            "buffer",
+            DataType::Float32,
+            vec![Dim::Static(2), Dim::Symbolic(extent), Dim::Static(3)],
+        );
+        let output = graph.create_named_value("result", DataType::Float32, vec![]);
+        graph.value_mut(output).clear_shape();
+        graph.add_input(input);
+        graph.add_output(output);
+        graph.insert_node(nxrt_ir::Node::new(
+            nxrt_ir::NodeId(0),
+            "Flatten",
+            vec![Some(input)],
+            vec![output],
+        ));
+
+        let session = crate::InferenceSession::builder()
+            .model_graph(graph, std::sync::Arc::new(nxrt_loader::WeightStore::new()))
+            .device(crate::DevicePreference::Cpu)
+            .varying_boundary_extent("result", 1)
+            .build()
+            .unwrap();
+        let graph = session.graph();
+        let [Dim::Static(2), Dim::Symbolic(derived)] = graph.value(graph.outputs()[0]).shape()
+        else {
+            panic!("Flatten must infer [2, width * 3]");
+        };
+        assert_ne!(*derived, extent);
+        assert_eq!(
+            graph.varying_extent_symbols().collect::<Vec<_>>(),
+            [*derived]
+        );
+    }
 
     #[test]
     fn specialization_is_consistent_and_atomic() {

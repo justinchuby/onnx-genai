@@ -9904,11 +9904,11 @@
     },
     "native_unresolved_dtype_error": {
       "kind": "rust",
-      "package": "nxrt-session",
-      "package_manifest": "crates/nxrt-session/Cargo.toml",
-      "source": "crates/nxrt-session/src/executor/tests/workspace_and_storage.rs",
+      "package": "nxrt-executor",
+      "package_manifest": "crates/nxrt-executor/Cargo.toml",
+      "source": "crates/nxrt-executor/src/selected/tests/workspace_and_storage.rs",
       "target": "lib",
-      "test": "executor::tests::ensure_buffer_names_unresolved_dtype_without_claiming_shape_overflow",
+      "test": "selected::tests::ensure_buffer_names_unresolved_dtype_without_claiming_shape_overflow",
       "execution_contract": "Source definition requiring positive discovery and exact revision-bound outcomes. Ordinary Native CPU serialized ONNX fixtures; not all-model/device or server-slot acceptance.",
       "assertions": "Actual Native buffer sizing identifies the graph value and Undefined dtype with an actionable type-inference error, rather than claiming an arithmetic shape overflow.",
       "source_markers": []
@@ -11076,14 +11076,14 @@
     },
     "gguf_sibling_fault": {
       "kind": "rust",
-      "source": "crates/nxrt-session/src/executor/initializer_build_tests.rs",
+      "source": "crates/nxrt-executor/src/selected/initializer_build_tests.rs",
       "target": "lib",
-      "test": "executor::initializer_build_tests::sibling_header_error_and_unwind_release_real_candidate_payload_and_retry_without_double_admission",
+      "test": "selected::initializer_build_tests::sibling_header_error_and_unwind_release_real_candidate_payload_and_retry_without_double_admission",
       "execution_contract": "Focused real Native candidate fault/ownership test, not bare-import numerical or HTTP proof.",
       "assertions": "Injected validation error and unwind retain exact original allocation identities and baseline Host usage; candidate cleanup and retry do not double-admit.",
       "source_markers": [],
-      "package": "nxrt-session",
-      "package_manifest": "crates/nxrt-session/Cargo.toml"
+      "package": "nxrt-executor",
+      "package_manifest": "crates/nxrt-executor/Cargo.toml"
     },
     "gguf_sibling_actual_allocator": {
       "kind": "rust",
@@ -11826,25 +11826,25 @@
     },
     "native_cold_host_arena_first_run": {
       "kind": "rust",
-      "source": "crates/nxrt-session/src/executor/host_input_tests.rs",
+      "source": "crates/nxrt-executor/src/selected/host_input_tests.rs",
       "target": "lib",
-      "test": "executor::host_input_tests::temporary_host_arena_cold_symbolic_begin_has_no_execution_and_first_run_restores_owners",
+      "test": "selected::host_input_tests::temporary_host_arena_cold_symbolic_begin_has_no_execution_and_first_run_restores_owners",
       "execution_contract": "Managed symbolic Host session with actual old LIVE storage; source-defined regression, runtime receipts remain separate.",
       "assertions": "Cold begin executes no model; missing input issues no default validation receipt and preserves its original cause; same Session first private run is correct and restores original LIVE IDs/pointer/data and both ledgers.",
       "source_markers": [],
-      "package": "nxrt-session",
-      "package_manifest": "crates/nxrt-session/Cargo.toml"
+      "package": "nxrt-executor",
+      "package_manifest": "crates/nxrt-executor/Cargo.toml"
     },
     "native_initial_host_artifact_boundary": {
       "kind": "rust",
-      "source": "crates/nxrt-session/src/executor/state.rs",
+      "source": "crates/nxrt-executor/src/artifacts.rs",
       "target": "lib",
-      "test": "executor::state::initial_artifact_boundary_tests::initial_host_storage_boundary_never_accepts_pending_failed_or_later_epochs",
+      "test": "artifacts::initial_artifact_boundary_tests::initial_host_storage_boundary_never_accepts_pending_failed_or_later_epochs",
       "execution_contract": "Sealed initial-epoch readiness classification; source-defined regression, not permission to execute pending artifacts.",
       "assertions": "Only initial Unfinalized state qualifies for cold synchronous Host cleanup; Pending, Failed, completed and later epochs keep the ordinary readiness path.",
       "source_markers": [],
-      "package": "nxrt-session",
-      "package_manifest": "crates/nxrt-session/Cargo.toml"
+      "package": "nxrt-executor",
+      "package_manifest": "crates/nxrt-executor/Cargo.toml"
     },
     "native_managed_proposer_without_snapshot_service": {
       "kind": "rust",

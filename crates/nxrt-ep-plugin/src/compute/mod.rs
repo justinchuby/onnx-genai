@@ -31,7 +31,9 @@ use nxrt_ep_api::{HostToDeviceCopier, WorkspaceContextKey, WorkspaceContextReade
 use nxrt_ir::{DataType, DeviceId};
 use nxrt_ort_sys as ort;
 
-use crate::kernel_ctx::{CachedConstantInput, allocate_output, read_inputs_into_with_cache};
+use crate::kernel_ctx::{
+    CachedConstantInput, OutputAllocationError, allocate_output, read_inputs_into_with_cache,
+};
 use crate::status::{fail_status, ok_status};
 
 mod shape_inference;
@@ -173,7 +175,7 @@ impl SubgraphRouting {
 /// Dense slots are resolved once by set_routing, outside the inference hot path.
 struct PublishedOrtOutputs<'a> {
     slots: &'a std::collections::HashMap<usize, usize>,
-    values: Vec<Option<(crate::kernel_ctx::OwnedOutput, DeviceId)>>,
+    values: Vec<Option<crate::kernel_ctx::OwnedOutput>>,
 }
 impl<'a> PublishedOrtOutputs<'a> {
     fn new(slots: &'a std::collections::HashMap<usize, usize>) -> Self {
@@ -182,18 +184,13 @@ impl<'a> PublishedOrtOutputs<'a> {
             values: (0..slots.len()).map(|_| None).collect(),
         }
     }
-    fn needs(&self, index: usize) -> bool {
-        self.slots.contains_key(&index)
-    }
     fn view(&self, index: usize) -> Result<TensorView<'_>, String> {
         let value = self.slots.get(&index).and_then(|&slot| self.values.get(slot)).and_then(Option::as_ref)
             .ok_or_else(|| format!("Compute: routed ORT output {index} has not been written; repair the subgraph's topological routing"))?;
-        Ok(value.0.view(value.1))
+        Ok(value.view())
     }
     fn publish(
         &mut self,
-        api: &ort::OrtApi,
-        host_accessible: bool,
         sinks: &[NodeOutputSink],
         outputs: &mut Vec<crate::kernel_ctx::OwnedOutput>,
     ) -> Result<(), String> {
@@ -217,19 +214,7 @@ impl<'a> PublishedOrtOutputs<'a> {
                     "Compute: routed ORT output {index} was published twice; use one producer per subgraph output"
                 ));
             }
-            let device = if host_accessible {
-                DeviceId::cpu()
-            } else {
-                // SAFETY: allocation supplied this live output's memory info.
-                unsafe {
-                    crate::kernel_ctx::device_from_memory_info(
-                        api,
-                        output.mem_info,
-                        "routed ORT output",
-                    )
-                }?
-            };
-            self.values[slot] = Some((output, device));
+            self.values[slot] = Some(output);
         }
         if indices.next().is_some() {
             return Err("Compute: routed ORT output slots exceed written descriptors".into());
@@ -1812,6 +1797,7 @@ unsafe extern "C" fn compute_execute(
         // *borrowed* for its duration rather than moved out and put back. The
         // recycle is the guard's `Drop`, so it happens on every exit -- the
         // early `return`s below included, and an unwinding kernel too.
+        let mut input_rejected = false;
         let status = with_run_scratch(|scratch| {
             let wide_guard = WideScratchGuard {
                 scratch: &mut state_cache.wide_scratch,
@@ -2341,12 +2327,7 @@ unsafe extern "C" fn compute_execute(
                             );
                             EXECUTED_NODE_COUNT.fetch_add(1, Ordering::Relaxed);
                             drop(kernel_inputs);
-                            if let Err(error) = published_outputs.publish(
-                                api_ref,
-                                exported.host_accessible,
-                                sinks,
-                                &mut ort_outputs,
-                            ) {
+                            if let Err(error) = published_outputs.publish(sinks, &mut ort_outputs) {
                                 return fail_status(&error);
                             }
                             for (buffer_index, buffer) in new_bufs.drain(..) {
@@ -2461,8 +2442,7 @@ unsafe extern "C" fn compute_execute(
                                             *ort_idx,
                                             &output.shape,
                                             output.dtype,
-                                            !exported.host_accessible
-                                                && published_outputs.needs(*ort_idx),
+                                            !exported.host_accessible,
                                         )
                                     } {
                                         Ok(output) => output,
@@ -2515,12 +2495,7 @@ unsafe extern "C" fn compute_execute(
                         crate::dispatch_probe::count(crate::dispatch_probe::Event::NodeExecuted);
                         EXECUTED_NODE_COUNT.fetch_add(1, Ordering::Relaxed);
                         drop(kernel_inputs);
-                        if let Err(error) = published_outputs.publish(
-                            api_ref,
-                            exported.host_accessible,
-                            sinks,
-                            &mut ort_outputs,
-                        ) {
+                        if let Err(error) = published_outputs.publish(sinks, &mut ort_outputs) {
                             return fail_status(&error);
                         }
                         for (buf_idx, buf) in new_bufs.drain(..) {
@@ -2673,15 +2648,12 @@ unsafe extern "C" fn compute_execute(
                                         *ort_idx,
                                         shape,
                                         out_dtype,
-                                        exported.device_staging.is_some()
-                                            || (!exported.host_accessible
-                                                && published_outputs.needs(*ort_idx)),
+                                        !exported.host_accessible
+                                            || exported.device_staging.is_some(),
                                     )
                                 } {
                                     Ok(out) => ort_outputs.push(out),
-                                    Err(e) => {
-                                        return fail_status(&format!("Compute: {e}"));
-                                    }
+                                    Err(e) => return output_failure_status(e, &mut input_rejected),
                                 }
                                 slot_kinds.push(RoutedSlotKind::Ort);
                             }
@@ -2956,19 +2928,14 @@ unsafe extern "C" fn compute_execute(
                         all_output_views,
                         nxrt_ep_api::resources::KernelExecutionContext::new(workspace.view(), None),
                     ) {
-                        return fail_status(&format!("Compute: kernel execution failed: {e}"));
+                        return kernel_failure_status(e, &mut input_rejected);
                     }
                     kernel_probe.end();
                     crate::dispatch_probe::count(crate::dispatch_probe::Event::NodeExecuted);
                     EXECUTED_NODE_COUNT.fetch_add(1, Ordering::Relaxed);
 
                     drop(kernel_inputs);
-                    if let Err(error) = published_outputs.publish(
-                        api_ref,
-                        exported.host_accessible,
-                        sinks,
-                        &mut ort_outputs,
-                    ) {
+                    if let Err(error) = published_outputs.publish(sinks, &mut ort_outputs) {
                         return fail_status(&error);
                     }
 
@@ -3328,14 +3295,14 @@ unsafe extern "C" fn compute_execute(
                             ort_out_idx,
                             shape,
                             out_dtype,
-                            exported.device_staging.is_some(),
+                            !exported.host_accessible || exported.device_staging.is_some(),
                         )
                     } {
                         Ok(out) => {
                             owned_outputs.push(out);
                             slot_map.push(SlotKind::Ort);
                         }
-                        Err(e) => return fail_status(&format!("Compute: {e}")),
+                        Err(e) => return output_failure_status(e, &mut input_rejected),
                     }
                     ort_out_idx += 1;
                 }
@@ -3506,7 +3473,7 @@ unsafe extern "C" fn compute_execute(
                     *reused = reuse_empty_vec(heap_inputs);
                 }
                 if let Err(e) = exec_result {
-                    return fail_status(&format!("Compute: kernel execution failed: {e}"));
+                    return kernel_failure_status(e, &mut input_rejected);
                 }
                 kernel_probe.end();
                 EXECUTED_NODE_COUNT.fetch_add(1, Ordering::Relaxed);
@@ -3530,6 +3497,7 @@ unsafe extern "C" fn compute_execute(
             ok_status()
         });
         if let Err(error) = workspace_lane.finish() {
+            input_rejected = false;
             if status.is_null() {
                 return fail_status(&error);
             }
@@ -3547,12 +3515,37 @@ unsafe extern "C" fn compute_execute(
             }
             eprintln!("nxrt ep plugin: {error}; original Compute status is preserved");
         }
-        if !status.is_null() {
+        if !status.is_null() && !input_rejected {
             workspace_lane.retire("a previous Compute reported an execution, upload or validation error; inspect the original ORT diagnostic");
         }
         status
     }));
     result.unwrap_or_else(|_| fail_status("Compute: internal panic"))
+}
+
+fn output_failure_status(
+    error: OutputAllocationError,
+    input_rejected: &mut bool,
+) -> ort::OrtStatusPtr {
+    if error.invalid_argument {
+        *input_rejected = true;
+        crate::status::invalid_arg_status(&format!("Compute: {error}"))
+    } else {
+        fail_status(&format!("Compute: {error}"))
+    }
+}
+
+fn kernel_failure_status(
+    error: nxrt_ep_api::EpError,
+    input_rejected: &mut bool,
+) -> ort::OrtStatusPtr {
+    *input_rejected = matches!(error, nxrt_ep_api::EpError::InvalidTensorData { .. });
+    let message = format!("Compute: kernel execution failed: {error}");
+    if *input_rejected {
+        crate::status::invalid_arg_status(&message)
+    } else {
+        fail_status(&message)
+    }
 }
 
 fn run_kernel_sized(

@@ -464,6 +464,7 @@ pub(crate) fn load_resident_fixture(
             }),
             reuse: Default::default(),
             capabilities: Default::default(),
+            quantization: None,
             ports: vec![DecoderStatePort {
                 contract: contract.clone(),
                 recurrence: if growing {

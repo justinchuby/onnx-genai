@@ -9,7 +9,7 @@ use crate::dtype::DataType;
 use crate::error::GraphError;
 use crate::node::{Node, NodeId, NodeMut};
 use crate::onnx::FunctionProto;
-use crate::shape::{Shape, SymbolConstraints, SymbolId};
+use crate::shape::{Dim, Shape, SymbolConstraints, SymbolId};
 use crate::tensor::WeightRef;
 use crate::value::{Value, ValueId, ValueMut};
 
@@ -29,6 +29,9 @@ pub struct Graph {
     /// compilers retain these through extraction; nested ABI scopes inherit them.
     pub model_metadata_props: Arc<[crate::onnx::StringStringEntryProto]>,
     nodes: Arena<NodeId, Node>,
+    /// Allocated on the first required artifact. Graph clones retain the same
+    /// issuer; an independently assembled graph cannot adopt an existing one.
+    runtime_artifact_issuer: Option<Arc<()>>,
     values: Arena<ValueId, Value>,
     /// Graph inputs, in order. These have no producer.
     inputs: Vec<ValueId>,
@@ -72,6 +75,9 @@ pub struct Graph {
     /// conservative consumer (the capture classifier) treats these as
     /// disqualifying (eager), never as constant/pinned.
     pub symbol_opaque: Vec<SymbolId>,
+    /// Boundary axes the caller declares can vary across invocations.
+    /// Runtime-only shape facts, not serialized ONNX semantics.
+    varying_boundary_extents: HashMap<String, HashSet<usize>>,
     /// The floor id at/above which every symbol was minted by shape inference
     /// (an anonymous/derived/data-dependent symbol); ids below it are
     /// graph-declared roots (`batch`, `seq`, KV length, heads, …). Set by
@@ -224,6 +230,36 @@ impl ModelFunction {
 /// means every consumer agrees on which versions are usable, rather than each
 /// discovering its own limit when converting to a narrower integer.
 impl Graph {
+    /// Record a named boundary axis that can vary between invocations.
+    /// Keep the port and axis rather than its current symbol: inference can
+    /// replace a symbolic dimension or discover a previously unknown rank.
+    pub fn declare_varying_boundary_extent(&mut self, port: impl Into<String>, axis: usize) {
+        self.varying_boundary_extents
+            .entry(port.into())
+            .or_default()
+            .insert(axis);
+    }
+
+    /// Resolve declared axes against the current graph boundary. Fixed and
+    /// unresolved axes contribute no symbol.
+    pub fn varying_extent_symbols(&self) -> impl Iterator<Item = SymbolId> + '_ {
+        (!self.varying_boundary_extents.is_empty())
+            .then(|| self.inputs.iter().chain(&self.outputs))
+            .into_iter()
+            .flatten()
+            .filter_map(|&id| {
+                let value = self.value(id);
+                let axes = self.varying_boundary_extents.get(value.name.as_deref()?)?;
+                Some((value.tensor_shape()?, axes))
+            })
+            .flat_map(|(shape, axes)| {
+                axes.iter().filter_map(|&axis| match shape.get(axis) {
+                    Some(Dim::Symbolic(symbol)) => Some(*symbol),
+                    _ => None,
+                })
+            })
+    }
+
     /// An empty graph.
     pub fn new() -> Self {
         Self::default()
@@ -1117,7 +1153,8 @@ impl Graph {
 
     /// Insert a node, wiring its producer/consumer edges. The node's `id`
     /// field is overwritten with the freshly allocated [`NodeId`].
-    pub fn insert_node(&mut self, node: Node) -> NodeId {
+    pub fn insert_node(&mut self, mut node: Node) -> NodeId {
+        self.bind_required_artifact(&mut node);
         let id = self.nodes.insert_with(|nid| {
             let mut node = node;
             node.id = nid;
@@ -1125,6 +1162,15 @@ impl Graph {
         });
         self.connect_edges(id);
         id
+    }
+
+    fn bind_required_artifact(&mut self, node: &mut Node) {
+        if node.requires_runtime_artifact() {
+            node.bind_required_artifact(
+                self.runtime_artifact_issuer
+                    .get_or_insert_with(Default::default),
+            );
+        }
     }
 
     /// Remove a node, disconnecting its edges. Output values left with no
@@ -1207,12 +1253,12 @@ impl Graph {
     /// The old node's edges are disconnected and the new node's edges are
     /// connected. Values that were outputs of `old` but not of `new` are left
     /// in place (producer cleared); the caller may prune them.
-    pub fn replace_node(&mut self, old: NodeId, new: Node) -> NodeId {
+    pub fn replace_node(&mut self, old: NodeId, mut new: Node) -> NodeId {
         assert!(self.nodes.contains(old), "replace_node: old id not live");
+        self.bind_required_artifact(&mut new);
         self.disconnect_edges(old);
         {
             let slot = self.nodes.get_mut(old).expect("old live");
-            let mut new = new;
             new.id = old;
             *slot = new;
         }

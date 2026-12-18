@@ -48,11 +48,15 @@ impl InferenceSession {
                 reason: "decode-inline or speculative verify siblings have separate mutable execution state; disable those modes for this initial profile".into(),
             });
         }
-        let (graph, weights) = self.exec.cpu_worker_parts()?;
+        self.exec.require_selected(|| SessionError::UnsupportedCpuWorkerPlan {
+            reason: "the loaded executor is heterogeneous or is not CPU; GPU/provider state cannot be shared by this CPU-only plan".into(),
+        })?;
+        let exec = self.exec.core();
+        let (graph, weights) = exec.cpu_worker_parts()?;
         Ok(CpuWorkerPlan {
-            load_limits: self.exec.load_limits(),
-            runtime_policy: self.exec.runtime_policy(),
-            execution_resources: self.exec.execution_resources().cloned(),
+            load_limits: exec.load_limits(),
+            runtime_policy: self.runtime_policy,
+            execution_resources: exec.execution_resources().cloned(),
             graph: Arc::new(graph),
             weights,
             model_metadata: self.model_metadata.clone(),
@@ -99,7 +103,7 @@ impl CpuWorkerPlan {
         // Fresh placement must not silently introduce an inline constant or
         // initializer upload. Failure drops the newly constructed executor and
         // its caches; the source executor and the immutable plan are untouched.
-        worker.exec.validate_cpu_worker_ownership()?;
+        worker.exec.core().validate_cpu_worker_ownership()?;
         Ok(worker)
     }
 }

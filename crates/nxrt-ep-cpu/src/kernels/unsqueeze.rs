@@ -12,39 +12,13 @@
 //! change.
 
 use nxrt_ep_api::{EpError, Kernel, KernelFactory, Result, TensorMut, TensorView, ViewOutput};
-use nxrt_ir::{Node, compute_contiguous_strides, is_contiguous};
+use nxrt_ir::{Node, compute_contiguous_strides, is_contiguous, shape_transform};
 
-use super::{check_arity, movement_ops::copy_shape_only, to_dense_i64, try_resolve_axis};
+use super::{check_arity, movement_ops::copy_shape_only, to_dense_i64};
 
 fn resolve_unsqueeze_shape(in_shape: &[usize], raw_axes: &[i64]) -> Result<Vec<usize>> {
-    let out_rank = in_shape
-        .len()
-        .checked_add(raw_axes.len())
-        .ok_or_else(|| EpError::KernelFailed("Unsqueeze: output rank overflows usize".into()))?;
-    let mut inserted = vec![false; out_rank];
-    for &raw in raw_axes {
-        let axis = try_resolve_axis(raw, out_rank).ok_or_else(|| {
-            EpError::KernelFailed(format!(
-                "Unsqueeze: axis {raw} is out of range for output rank {out_rank}"
-            ))
-        })?;
-        if inserted[axis] {
-            return Err(EpError::KernelFailed(format!(
-                "Unsqueeze: duplicate axis {axis} (from raw axis {raw})"
-            )));
-        }
-        inserted[axis] = true;
-    }
-    let mut out_shape = Vec::with_capacity(out_rank);
-    let mut in_iter = in_shape.iter().copied();
-    for is_new in inserted {
-        out_shape.push(if is_new {
-            1
-        } else {
-            in_iter.next().expect("remaining input dim")
-        });
-    }
-    Ok(out_shape)
+    shape_transform::unsqueeze(in_shape, raw_axes, 1)
+        .map_err(|reason| EpError::KernelFailed(format!("Unsqueeze: {reason}")))
 }
 
 fn read_axes_input(view: &TensorView) -> Result<Vec<i64>> {

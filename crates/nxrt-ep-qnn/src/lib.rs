@@ -22,6 +22,11 @@
 //!   `com.microsoft::MatMulNBits`, zero `com.microsoft::GroupQueryAttention`) with
 //!   EP-internal QDQ fusion (`DequantizeLinear(INT4/UINT4/INT8, block_size=32) -> MatMul`,
 //!   full-QDQ `uint16` residual preservation, and opset 23 `Attention` decomposition).
+//!   LPBQ re-encoding preserves the declared block scales or falls back to another lowering.
+//!   Explicit [`HtpPrecision::Float16`] also permits `BW_FLOAT_BLOCK` for a graph-declared
+//!   FP16 MatMul with signed INT8 or INT4 weights, complete blocks along K, and scalar A16
+//!   Q/DQ. INT4 prefers a validated, exact LPBQ lowering. `BW_FLOAT_BLOCK` preserves
+//!   the original coefficients and per-block affine entries and computes in FP16.
 //! * [`partition`] — Dynamic capability validation via `backendValidateOpConfig` and
 //!   convex (acyclic) subgraph partitioning.
 //! * [`provider`] — Unified [`QnnExecutionProvider`] implementing
@@ -35,6 +40,8 @@ pub mod ffi;
 pub mod kernel;
 pub mod loader;
 pub mod lowering;
+#[cfg(all(windows, target_arch = "aarch64"))]
+mod mapped_context;
 pub mod partition;
 pub mod provider;
 pub mod rpcmem;
@@ -58,6 +65,6 @@ pub use provider::{
 pub use rpcmem::{HtpSharedBufferSlice, RegisteredQnnMem, RpcMemBuffer, RpcMemLoader};
 pub use runtime::{ContextBinaryMetadata, QnnRuntime};
 pub use shared_context::{
-    IoTensorSpec, OwnedQnnTensor, QnnSharedContext, QnnSharedContextArtifact, QuantEncoding,
-    RegisteredContextWeight, SharedContextStats, WeightId,
+    BwFloatBlockBitwidth, IoTensorSpec, OwnedQnnTensor, QnnSharedContext, QnnSharedContextArtifact,
+    QuantEncoding, RegisteredContextWeight, SharedContextStats, WeightId,
 };

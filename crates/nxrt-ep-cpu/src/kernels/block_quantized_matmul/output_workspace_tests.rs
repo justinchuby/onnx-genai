@@ -134,6 +134,52 @@ fn q8_0_neon_staged_half_keeps_fused_epilogue() {
 }
 
 #[test]
+#[cfg(target_arch = "aarch64")]
+fn q8_0_neon_prefill_tiles_match_single_rows_bitwise() {
+    if !std::arch::is_aarch64_feature_detected!("neon")
+        || !std::arch::is_aarch64_feature_detected!("fp16")
+        || !std::arch::is_aarch64_feature_detected!("dotprod")
+    {
+        return;
+    }
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(2)
+        .build()
+        .unwrap()
+        .install(|| {
+            for (rows, blocks, n, use_bias) in [(7, 11, 245, true), (8, 14, 263, false)] {
+                let k = blocks * Q8_0_QK;
+                let mut packed = vec![0u8; 1 + n * blocks * Q8_0_BLOCK_BYTES];
+                for (i, block) in packed[1..].chunks_exact_mut(Q8_0_BLOCK_BYTES).enumerate() {
+                    let scale = half::f16::from_f32(((i % 43) as f32 - 21.0) / 512.0);
+                    block[..2].copy_from_slice(&scale.to_le_bytes());
+                    for (j, weight) in block[2..].iter_mut().enumerate() {
+                        *weight = (i.wrapping_mul(73).wrapping_add(j * 29)) as u8;
+                    }
+                }
+                let x: Vec<_> = (0..rows * k)
+                    .map(|i| ((i * 43 % 251) as f32 - 125.0) / 67.0)
+                    .collect();
+                let bias: Vec<_> = (0..n).map(|i| ((i % 17) as f32 - 8.0) / 32.0).collect();
+                let bias = use_bias.then_some(bias.as_slice());
+                let mut actual = vec![f32::NAN; rows * n];
+                // SAFETY: The features and complete packed/input/output spans are established.
+                unsafe { project_q8_0_f32_neon(&packed[1..], &x, rows, k, n, bias, &mut actual) };
+                let mut expected = vec![f32::NAN; n];
+                for (r, (x, y)) in x.chunks_exact(k).zip(actual.chunks_exact(n)).enumerate() {
+                    expected.fill(f32::NAN);
+                    // SAFETY: Same features, with one complete activation and output row.
+                    unsafe { project_q8_0_f32_neon(&packed[1..], x, 1, k, n, bias, &mut expected) };
+                    for (col, (&a, &b)) in y.iter().zip(&expected).enumerate() {
+                        assert!(a.is_finite() && b.is_finite(), "row {r}, column {col}");
+                        assert_eq!(a.to_bits(), b.to_bits(), "row {r}, column {col}");
+                    }
+                }
+            }
+        });
+}
+
+#[test]
 fn dense_hit_preserves_streamed_scratch_outside_operation_prefix() {
     let k = kernel(ActivationArithmetic::Float32, true);
     let f = fixture();

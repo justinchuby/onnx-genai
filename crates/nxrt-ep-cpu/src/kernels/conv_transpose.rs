@@ -2,13 +2,15 @@
 
 use nxrt_ep_api::{EpError, Kernel, KernelFactory, Result, TensorMut, TensorView};
 use nxrt_ir::{Attribute, DataType, Node};
+use rayon::prelude::*;
 
 use crate::dispatch_float;
 use crate::dtype::{
-    ComputeDomain, NumericElem, to_dense, to_dense_f32_widen, write_dense, write_dense_f32_narrow,
+    NumericElem, to_dense, to_dense_f32_widen, write_dense, write_dense_f32_narrow,
 };
 use crate::kernels::matmul::operation::OperationPlan;
 use crate::strided::numel;
+use nxrt_ep_ops::arithmetic::ComputeDomain;
 
 use super::check_arity;
 
@@ -244,11 +246,7 @@ impl ConvTransposeKernel {
         Ok((output, pads))
     }
 
-    fn execute_1d_gemm(
-        &self,
-        inputs: &[TensorView],
-        outputs: &mut [TensorMut],
-    ) -> Result<()> {
+    fn execute_1d_gemm(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         let x_shape = inputs[0].shape;
         let w_shape = inputs[1].shape;
         let input_len = x_shape[2];
@@ -417,6 +415,216 @@ impl ConvTransposeKernel {
         write_dense_f32_narrow("ConvTranspose", &mut outputs[0], &output)
     }
 
+    /// 2D GEMM + col2im fast path: reshapes the input spatial grid `(in_h, in_w)` into
+    /// `n = in_h * in_w` columns, multiplies `W^T [oc_g * kh * kw, ic_g] @ X [ic_g, tile_n]`
+    /// through the multi-threaded AVX2/NEON GEMM backend, and scatters back with 2D col2im.
+    fn execute_2d_gemm(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
+        let x_shape = inputs[0].shape;
+        let w_shape = inputs[1].shape;
+        let (in_h, in_w) = (x_shape[2], x_shape[3]);
+        let (output_spatial, pads) = self.output_geometry(&[in_h, in_w])?;
+        let (out_h, out_w) = (output_spatial[0], output_spatial[1]);
+        let output_channels = w_shape[1]
+            .checked_mul(self.group)
+            .ok_or_else(|| EpError::KernelFailed("ConvTranspose: channel count overflow".into()))?;
+        let expected = [x_shape[0], output_channels, out_h, out_w];
+        if outputs[0].shape != expected {
+            return Err(EpError::KernelFailed(format!(
+                "ConvTranspose: output shape {:?}, expected {expected:?}",
+                outputs[0].shape
+            )));
+        }
+        if inputs[0].dtype != inputs[1].dtype || outputs[0].dtype != inputs[0].dtype {
+            return Err(EpError::KernelFailed(
+                "ConvTranspose: X, W, and Y must have the same dtype".into(),
+            ));
+        }
+        let bias = inputs
+            .get(2)
+            .filter(|view| view.dtype != DataType::Undefined);
+        if bias.is_some_and(|bias| bias.dtype != inputs[0].dtype || bias.shape != [output_channels])
+        {
+            return Err(EpError::KernelFailed(format!(
+                "ConvTranspose: B must have shape [{output_channels}] and match X dtype"
+            )));
+        }
+
+        let x = to_dense_f32_widen("ConvTranspose", &inputs[0])?;
+        let w = to_dense_f32_widen("ConvTranspose", &inputs[1])?;
+        let bias = bias
+            .map(|view| to_dense_f32_widen("ConvTranspose", view))
+            .transpose()?;
+
+        let batch = x_shape[0];
+        let total_output = numel(&expected);
+        if total_output == 0 {
+            return write_dense_f32_narrow("ConvTranspose", &mut outputs[0], &[]);
+        }
+
+        let ic = x_shape[1];
+        let ic_g = ic / self.group;
+        let oc_g = w_shape[1];
+        let (kh, kw) = (self.kernel_shape[0], self.kernel_shape[1]);
+        let (sh, sw) = (self.strides[0], self.strides[1]);
+        let (dh, dw) = (self.dilations[0], self.dilations[1]);
+        let (pad_h, pad_w) = (pads[0], pads[1]);
+        let m = oc_g * kh * kw;
+        let k = ic_g;
+        let n = in_h * in_w;
+        let out_hw = out_h * out_w;
+
+        let mut output = vec![0.0f32; total_output];
+        if let Some(bias) = &bias {
+            for b in 0..batch {
+                for (oc_idx, &bv) in bias.iter().enumerate() {
+                    let start = (b * output_channels + oc_idx) * out_hw;
+                    output[start..start + out_hw].fill(bv);
+                }
+            }
+        }
+
+        if n > 0 && k > 0 && m > 0 {
+            const MAX_COL_BYTES: usize = 64 * 1024 * 1024;
+            let bytes_per_col = m.saturating_mul(std::mem::size_of::<f32>());
+            if bytes_per_col == 0 || bytes_per_col > MAX_COL_BYTES {
+                return dispatch_float!(inputs[0].dtype, "ConvTranspose", T => {
+                    self.execute_typed::<T>(inputs, outputs)
+                });
+            }
+            let tile_n = (MAX_COL_BYTES / bytes_per_col).clamp(1, n);
+            let backend = crate::backend::CpuBackend::detect();
+            let mut w_t = vec![0.0f32; m * k];
+            let mut col = vec![0.0f32; m * tile_n];
+            let mut x_tile = if tile_n < n {
+                vec![0.0f32; k * tile_n]
+            } else {
+                Vec::new()
+            };
+            let out_h_i64 = out_h as i64;
+            let out_w_i64 = out_w as i64;
+            let full_plan = OperationPlan::f32_shapes(&[m, k], &[k, tile_n], backend)?;
+            let mut full_bound = unsafe { full_plan.bind(None) }?;
+            let rem_n = n % tile_n;
+            let mut tail_plan_holder = if rem_n > 0 {
+                Some(OperationPlan::f32_shapes(&[m, k], &[k, rem_n], backend)?)
+            } else {
+                None
+            };
+
+            for g in 0..self.group {
+                let w_base = g * ic_g * m;
+                let w_group = &w[w_base..w_base + k * m];
+                // Transpose [ic_g, oc_g * kh * kw] -> [oc_g * kh * kw, ic_g] in parallel across rows.
+                w_t.par_chunks_mut(k)
+                    .enumerate()
+                    .for_each(|(row, dst_row)| {
+                        for c in 0..k {
+                            dst_row[c] = w_group[c * m + row];
+                        }
+                    });
+                for b in 0..batch {
+                    let x_base = (b * ic + g * ic_g) * n;
+                    let x_group = &x[x_base..x_base + k * n];
+                    let out_group_start = (b * output_channels + g * oc_g) * out_hw;
+                    let out_group = &mut output[out_group_start..out_group_start + oc_g * out_hw];
+                    let mut n0 = 0usize;
+                    while n0 < n {
+                        let cur_n = (n - n0).min(tile_n);
+                        let col_slice = &mut col[..m * cur_n];
+                        let x_src: &[f32] = if cur_n == n {
+                            x_group
+                        } else {
+                            x_tile[..k * cur_n]
+                                .par_chunks_mut(cur_n)
+                                .enumerate()
+                                .for_each(|(c, dst)| {
+                                    dst.copy_from_slice(&x_group[c * n + n0..c * n + n0 + cur_n]);
+                                });
+                            &x_tile[..k * cur_n]
+                        };
+                        if cur_n == tile_n {
+                            full_bound.run_f32(&w_t, x_src, col_slice)?;
+                        } else {
+                            let plan = tail_plan_holder
+                                .as_mut()
+                                .expect("tail plan prepared for remainder tile");
+                            let mut tail_bound = unsafe { plan.bind(None) }?;
+                            tail_bound.run_f32(&w_t, x_src, col_slice)?;
+                        }
+
+                        // Parallel 2D col2im scatter-add across output channels without per-pixel division.
+                        let col_ref: &[f32] = col_slice;
+                        let start_ih = n0 / in_w;
+                        let start_iw = n0 % in_w;
+                        let scatter_channel = |(o, out_slice): (usize, &mut [f32])| {
+                            for khi in 0..kh {
+                                let kh_off = (khi * dh) as i64 - pad_h;
+                                for kwi in 0..kw {
+                                    let kw_off = (kwi * dw) as i64 - pad_w;
+                                    let col_row =
+                                        &col_ref[((o * kh + khi) * kw + kwi) * cur_n..][..cur_n];
+                                    let mut idx = 0usize;
+                                    let mut ih = start_ih;
+                                    let mut iw_begin = start_iw;
+                                    while idx < cur_n {
+                                        let row_rem = (in_w - iw_begin).min(cur_n - idx);
+                                        let oh = (ih * sh) as i64 + kh_off;
+                                        if oh >= 0 && oh < out_h_i64 {
+                                            let out_row =
+                                                &mut out_slice[oh as usize * out_w..][..out_w];
+                                            let src = &col_row[idx..idx + row_rem];
+                                            if sw == 1 {
+                                                let ow0 = iw_begin as i64 + kw_off;
+                                                let skip_l = (-ow0).max(0) as usize;
+                                                if skip_l < row_rem {
+                                                    let dst_l = (ow0 + skip_l as i64) as usize;
+                                                    if dst_l < out_w {
+                                                        let count =
+                                                            (row_rem - skip_l).min(out_w - dst_l);
+                                                        let d = &mut out_row[dst_l..dst_l + count];
+                                                        let s = &src[skip_l..skip_l + count];
+                                                        for (dv, &sv) in d.iter_mut().zip(s) {
+                                                            *dv += sv;
+                                                        }
+                                                    }
+                                                }
+                                            } else {
+                                                for (k_i, &val) in src.iter().enumerate() {
+                                                    let ow =
+                                                        ((iw_begin + k_i) * sw) as i64 + kw_off;
+                                                    if ow >= 0 && ow < out_w_i64 {
+                                                        out_row[ow as usize] += val;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        idx += row_rem;
+                                        ih += 1;
+                                        iw_begin = 0;
+                                    }
+                                }
+                            }
+                        };
+                        if oc_g >= 4 && cur_n * kh * kw >= 2048 {
+                            out_group
+                                .par_chunks_mut(out_hw)
+                                .enumerate()
+                                .for_each(scatter_channel);
+                        } else {
+                            out_group
+                                .chunks_mut(out_hw)
+                                .enumerate()
+                                .for_each(scatter_channel);
+                        }
+                        n0 += cur_n;
+                    }
+                }
+            }
+        }
+
+        write_dense_f32_narrow("ConvTranspose", &mut outputs[0], &output)
+    }
+
     fn execute_typed<T: NumericElem>(
         &self,
         inputs: &[TensorView],
@@ -551,6 +759,14 @@ impl Kernel for ConvTransposeKernel {
         {
             return self.execute_1d_gemm(inputs, outputs);
         }
+        if x_shape.len() == 4
+            && matches!(
+                inputs[0].dtype,
+                DataType::Float32 | DataType::Float16 | DataType::BFloat16
+            )
+        {
+            return self.execute_2d_gemm(inputs, outputs);
+        }
         dispatch_float!(inputs[0].dtype, "ConvTranspose", T => {
             self.execute_typed::<T>(inputs, outputs)
         })
@@ -671,7 +887,9 @@ mod tests {
         // Exercises audio decoder ConvTranspose1d geometry: stride=5 with output_padding=1,
         // padding=ceil(stride/2)=3, kernel=2*stride=10, plus grouped dilated case.
         for (batch, ic, oc_g, group, in_len, stride, dilation, pad, out_pad, kernel_w) in [
-            (2usize, 8usize, 4usize, 1usize, 7usize, 5usize, 1usize, 3i64, 1usize, 10usize),
+            (
+                2usize, 8usize, 4usize, 1usize, 7usize, 5usize, 1usize, 3i64, 1usize, 10usize,
+            ),
             (1, 6, 3, 2, 9, 4, 2, 2, 0, 8),
             (1, 4, 6, 1, 5, 8, 1, 4, 0, 16),
         ] {
@@ -703,13 +921,126 @@ mod tests {
                 .unwrap();
             k.execute_typed::<f32>(&[x.view(), w.view(), b.view()], &mut [reference.view_mut()])
                 .unwrap();
-            for (idx, (&a, &e)) in fast.to_f32().iter().zip(reference.to_f32().iter()).enumerate() {
+            for (idx, (&a, &e)) in fast
+                .to_f32()
+                .iter()
+                .zip(reference.to_f32().iter())
+                .enumerate()
+            {
                 assert!(
                     (a - e).abs() < 1e-4,
                     "stride={stride} group={group} idx={idx}: fast={a}, ref={e}"
                 );
             }
         }
+    }
+
+    #[test]
+    fn conv_transpose_2d_gemm_col2im_matches_typed_reference_for_spectral_decoder_geometries() {
+        // Exercises EAR-VAE2 2D ConvTranspose geometries (stride=(2,2), (1,4), grouped dilated)
+        // with NaN-poisoned outputs so any unwritten element fails deterministically.
+        for (batch, ic, oc_g, group, in_h, in_w, sh, sw, kh, kw, ph, pw, dh, dw) in [
+            (
+                2usize, 8usize, 6usize, 1usize, 4usize, 5usize, 2usize, 2usize, 4usize, 4usize,
+                1i64, 1i64, 1usize, 1usize,
+            ),
+            (1, 6, 4, 1, 3, 4, 1, 4, 3, 8, 1, 2, 1, 1),
+            (1, 6, 3, 2, 4, 3, 2, 1, 3, 3, 1, 1, 2, 1),
+        ] {
+            let k = ConvTransposeKernel {
+                auto_pad: AutoPad::NotSet,
+                dilations: vec![dh, dw],
+                group,
+                kernel_shape: vec![kh, kw],
+                output_padding: vec![0, 0],
+                output_shape: None,
+                pads: vec![ph, pw, ph, pw],
+                strides: vec![sh, sw],
+            };
+            let (out_spatial, _) = k.output_geometry(&[in_h, in_w]).unwrap();
+            let oc = oc_g * group;
+            let x_vals: Vec<f32> = (0..batch * ic * in_h * in_w)
+                .map(|i| ((i * 17 + 5) % 31) as f32 * 0.08 - 1.2)
+                .collect();
+            let w_vals: Vec<f32> = (0..ic * oc_g * kh * kw)
+                .map(|i| ((i * 13 + 7) % 23) as f32 * 0.06 - 0.7)
+                .collect();
+            let b_vals: Vec<f32> = (0..oc).map(|i| i as f32 * 0.11 - 0.25).collect();
+            let out_shape = [batch, oc, out_spatial[0], out_spatial[1]];
+            let out_len: usize = out_shape.iter().product();
+            let x = Owned::f32(&[batch, ic, in_h, in_w], &x_vals);
+            let w = Owned::f32(&[ic, oc_g, kh, kw], &w_vals);
+            let b = Owned::f32(&[oc], &b_vals);
+            let mut fast = Owned::f32(&out_shape, &vec![f32::NAN; out_len]);
+            let mut reference = Owned::f32(&out_shape, &vec![f32::NAN; out_len]);
+            k.execute_2d_gemm(&[x.view(), w.view(), b.view()], &mut [fast.view_mut()])
+                .unwrap();
+            k.execute_typed::<f32>(&[x.view(), w.view(), b.view()], &mut [reference.view_mut()])
+                .unwrap();
+            for (idx, (&a, &e)) in fast
+                .to_f32()
+                .iter()
+                .zip(reference.to_f32().iter())
+                .enumerate()
+            {
+                assert!(a.is_finite(), "fast 2D output left NaN at idx={idx}");
+                assert!(
+                    (a - e).abs() < 1e-4,
+                    "2D stride=({sh},{sw}) group={group} idx={idx}: fast={a}, ref={e}"
+                );
+            }
+        }
+
+        // Exercise the parallel Rayon col2im branch (`oc_g >= 4 && cur_n * kh * kw >= 2048`)
+        // under an explicit 2-thread pool so it runs even when `RAYON_NUM_THREADS=1`.
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        pool.install(|| {
+            let k = ConvTransposeKernel {
+                auto_pad: AutoPad::NotSet,
+                dilations: vec![1, 1],
+                group: 1,
+                kernel_shape: vec![4, 4],
+                output_padding: vec![0, 0],
+                output_shape: None,
+                pads: vec![1, 1, 1, 1],
+                strides: vec![2, 2],
+            };
+            let (batch, ic, oc, in_h, in_w) = (1usize, 4usize, 8usize, 16usize, 16usize);
+            let (out_spatial, _) = k.output_geometry(&[in_h, in_w]).unwrap();
+            let x_vals: Vec<f32> = (0..batch * ic * in_h * in_w)
+                .map(|i| ((i * 23 + 11) % 37) as f32 * 0.05 - 0.9)
+                .collect();
+            let w_vals: Vec<f32> = (0..ic * oc * 16)
+                .map(|i| ((i * 19 + 3) % 29) as f32 * 0.04 - 0.5)
+                .collect();
+            let b_vals: Vec<f32> = (0..oc).map(|i| i as f32 * 0.1 - 0.3).collect();
+            let out_shape = [batch, oc, out_spatial[0], out_spatial[1]];
+            let out_len: usize = out_shape.iter().product();
+            let x = Owned::f32(&[batch, ic, in_h, in_w], &x_vals);
+            let w = Owned::f32(&[ic, oc, 4, 4], &w_vals);
+            let b = Owned::f32(&[oc], &b_vals);
+            let mut fast = Owned::f32(&out_shape, &vec![f32::NAN; out_len]);
+            let mut reference = Owned::f32(&out_shape, &vec![f32::NAN; out_len]);
+            k.execute_2d_gemm(&[x.view(), w.view(), b.view()], &mut [fast.view_mut()])
+                .unwrap();
+            k.execute_typed::<f32>(&[x.view(), w.view(), b.view()], &mut [reference.view_mut()])
+                .unwrap();
+            for (idx, (&a, &e)) in fast
+                .to_f32()
+                .iter()
+                .zip(reference.to_f32().iter())
+                .enumerate()
+            {
+                assert!(a.is_finite(), "parallel 2D output left NaN at idx={idx}");
+                assert!(
+                    (a - e).abs() < 1e-4,
+                    "parallel 2D idx={idx}: fast={a}, ref={e}"
+                );
+            }
+        });
     }
 
     #[test]

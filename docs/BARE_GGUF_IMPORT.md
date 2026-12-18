@@ -19,6 +19,40 @@ the prepared capability retains that placement for loading and worker reuse.
 A resolved/explicit accelerator remains outside the current direct-import CPU integration and refuses
 before source admission, without silently selecting CPU.
 
+For legacy GGUF companions declaring `clip.has_llava_projector`, the
+`clip.vision.projection_dim` field describes CLIP's own head. The separate
+media projector gets its output width from its tensors; that width must match
+the decoder's input embedding width.
+
+`nxrt_preprocess::image::ImageGridPlan` resolves rectangular pixel-area resize
+and spatial merging together so preprocessing, graph construction, and token
+accounting can use the same dimensions. Mobius can specialize a patch-only
+windowed MLP projector to one resolved rectangle. Rotary coordinates, clipped
+window visibility, and merger groups use the same grid. The graph exposes its
+pixel dimensions and projected feature count. The dense lowering requires a
+matching batch-one Float32 NCHW input and rejects grids whose score and mask
+intermediates exceed its 512 MiB feasibility limit. Windowed GGUF admission still
+refuses this profile: the serving path does not yet bind a request's resolved
+grid to the corresponding graph or use its feature count for admission.
+
+The legacy shared `clip.projector_type=qwen2.5o` names a combination:
+`qwen2.5vl_merger` for vision and `qwen2a` for audio. It is not a valid
+per-modality selector. Explicit modality selectors take precedence.
+Automatic Qwen2A audio admission remains disabled. The Mobius fixed-mel
+projector task accepts caller-preprocessed Float32 mel features for a fixed
+frame count: its numbered stem uses strides 1 and 2, and non-overlapping
+stride-2 average pooling before the final normalization drops an incomplete
+pair. The task reports the exact projected frame count without admitting
+encoded audio. It rejects nonreference block topology and bounds batch-one
+Float32 dense score intermediates to 512 MiB before graph construction.
+This per-shape runtime feasibility check is independent of learned position
+capacity and the importer node, tensor, and inline byte limits; it does not
+guarantee the whole model fits in memory. The vision selection does not bypass
+windowed-projector admission checks. Combined companions must bind
+audio projector weights through `mm.a.*`; unscoped `mm.*` belongs to vision.
+Audio-only companions may use scoped and legacy unscoped names for distinct
+projector slots, but duplicate aliases for the same slot are rejected.
+
 ## Resources
 
 ```sh
@@ -32,9 +66,14 @@ Bare GGUF loading succeeds with the default absent Disk-spill allowance. Disk
 capacity remains available for actual runtime offload features, independently of
 this in-memory graph path. No conversion-cache flag, environment variable or policy alias remains.
 
-`GgufImportPolicy` bounds header/metadata construction, major inline numeric graph
-constants and logical expansion inventory. These are coarse safeguards, not
-per-node or ordinary-header quota accounting. `ImportedKvStorage` declares
+`nxrt_model_io::gguf_source::GgufSourceSelection` identifies either a discoverable
+entry or an exact, complete member role. Header split numbering, not caller
+order, determines metadata authority. Engine import and server cache inspection
+share Model I/O's default bounds: 256 members per role and 64 MiB per header.
+`GgufImportPolicy` lets Engine callers configure these bounds and limits metadata
+construction, major inline numeric graph constants and logical expansion
+inventory. These are coarse safeguards, not per-node or ordinary-header quota
+accounting. `ImportedKvStorage` declares
 Float32/Float16/Bfloat16 graph KV storage separately from the paged logical F32
 codec. Input embedding capacity, output logits width and tokenizer inventory
 remain independent; input-only IDs are legal when their real embedding row exists.
@@ -57,9 +96,11 @@ canonical graph casts. Half-sized retained state alone is not a speedup claim.
 Native packed projections default to Float32 activation arithmetic.
 Set `NXRT_PACKED_ACTIVATION_ARITHMETIC=q8_k,q8_0` before starting the
 process to opt into integer activation dots: Q8_K for supported K-quant
-weights, then Q8_0 for supported Q4_0/Q5_0/Q8_0 weights. Each projection selects
-the first choice its execution provider implements; other weight formats retain
-Float32 arithmetic. Invalid or duplicate choices fail admission. This policy is independent of
+weights (including Q2_K on CPU, but not on CUDA), then Q8_0 for supported
+Q4_0/Q5_0/Q8_0 weights. Each projection selects the first choice its execution
+provider implements; other weight formats retain Float32 arithmetic. See the
+[provider capability table](quantization/PACKED_ACTIVATION_ARITHMETIC.md).
+Invalid or duplicate choices fail admission. This policy is independent of
 `--gguf-kv-storage f16`; both choices can change generated output and must be
 included in correctness and performance comparisons.
 

@@ -44,9 +44,11 @@ pub mod expert_banks;
 pub use expert_banks::ExpertBankMetadata;
 pub mod float8_cast;
 pub mod gemm;
+pub mod host_buffer;
 mod host_output;
 pub mod host_parallel;
 pub use host_output::HostOutputBytes;
+mod host_tensor_ref;
 pub mod kernel;
 pub mod mean_variance_normalization;
 pub mod negative_log_likelihood_loss;
@@ -67,6 +69,7 @@ pub mod sources;
 pub mod standard_activation;
 pub mod standard_math;
 pub mod tensor;
+pub use host_tensor_ref::HostTensorRef;
 pub mod weight;
 pub mod window;
 pub mod workspace;
@@ -201,6 +204,11 @@ mod error {
 
         #[error("invalid tensor view: {reason}")]
         InvalidTensorView { reason: String },
+
+        /// A bad input value, reported after the kernel's validation has
+        /// completed. This does not replace the invocation stream fence.
+        #[error("invalid tensor data: {reason}")]
+        InvalidTensorData { reason: String },
 
         #[error("EP not initialized")]
         NotInitialized,

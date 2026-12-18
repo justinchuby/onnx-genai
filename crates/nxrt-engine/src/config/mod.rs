@@ -13,6 +13,7 @@ use crate::logits::{LogitBias, StopSequence, TokenId};
 use anyhow::Context as _;
 use nxrt_kv::{CachePriority, DEFAULT_CHUNK_SIZE, KvDType, LocalTieredConfig, SequenceId};
 use nxrt_metadata::{GenerationContract, GenerationDefaults};
+use nxrt_model_io::gguf_source::GgufSourceSelection;
 use nxrt_ort::{Eagle3DraftKvMode, MtpDraftKvMode};
 use nxrt_scheduler::{Priority, ResourceLimit, ResourceLimits, SchedulerConfig};
 use serde::Deserialize;
@@ -806,7 +807,7 @@ pub struct EngineConfig {
     /// Explicit cache/scratch policy for regular-file GGUF import. Disk authority remains in limits.
     pub gguf_import: crate::GgufImportPolicy,
     /// Explicit original vision GGUF companion. No model/marker name is inferred.
-    pub mmproj: Option<crate::GgufSourceSelection>,
+    pub mmproj: Option<GgufSourceSelection>,
     /// Ordered explicit startup LoRA files; source admission precedes publication.
     pub startup_lora: Vec<crate::StartupLoraAdapter>,
     /// Register and load startup files while initially selecting only base weights.

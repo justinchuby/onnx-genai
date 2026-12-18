@@ -3,14 +3,62 @@ use super::code::NativeCodeImage;
 use nxrt_ort_sys::OrtNodeComputeInfo;
 use std::{ffi::c_char, mem::size_of, sync::Arc};
 
-type Query = unsafe extern "C" fn(*const OrtNodeComputeInfo, *mut u32, *mut c_char, usize) -> i32;
+pub const STATE_UNKNOWN: u32 = 0;
+pub const STATELESS: u32 = 1;
+const VERSION: u32 = 1;
+
+pub type SemanticStateQueryV1 =
+    unsafe extern "C" fn(*const OrtNodeComputeInfo, *mut u32, *mut c_char, usize) -> i32;
+type Query = SemanticStateQueryV1;
+
+/// Versioned ABI table defined by `nxrt_semantic_state.h`.
 #[repr(C)]
-struct Api {
+pub struct SemanticStateApiV1 {
     struct_size: u32,
     version: u32,
     query: Option<Query>,
 }
+type Api = SemanticStateApiV1;
 type GetApi = unsafe extern "C" fn(u32, *mut *const Api, *mut c_char, usize) -> i32;
+
+impl SemanticStateApiV1 {
+    pub const fn new(query: SemanticStateQueryV1) -> Self {
+        Self {
+            struct_size: size_of::<Self>() as u32,
+            version: VERSION,
+            query: Some(query),
+        }
+    }
+
+    /// Publish this image's static semantic-state v1 ABI table.
+    ///
+    /// # Safety
+    /// Non-null output pointers must be writable for the pointer slot and for
+    /// `capacity` bytes of error storage, respectively.
+    pub unsafe fn respond(
+        &'static self,
+        version: u32,
+        out: *mut *const Self,
+        error: *mut c_char,
+        capacity: usize,
+    ) -> i32 {
+        if out.is_null() || version != VERSION {
+            if !out.is_null() {
+                unsafe { out.write(std::ptr::null()) };
+            }
+            unsafe {
+                super::extensions::write_c_error(
+                    error,
+                    capacity,
+                    "semantic-state API requires a writable output slot and ABI version 1",
+                )
+            };
+            return -1;
+        }
+        unsafe { out.write(self) };
+        0
+    }
+}
 
 #[derive(Clone, Debug)]
 pub(super) enum Declaration {
@@ -49,7 +97,7 @@ pub(super) fn load(image: &NativeCodeImage) -> Result<Query, Arc<str>> {
     let mut table = std::ptr::null();
     let mut error = [0u8; 512];
     // SAFETY: initialized bounded outputs; image pins the getter and its table.
-    let status = unsafe { getter(1, &mut table, error.as_mut_ptr().cast(), error.len()) };
+    let status = unsafe { getter(VERSION, &mut table, error.as_mut_ptr().cast(), error.len()) };
     if status != 0 {
         return Err(format!(
             "semantic-state API lookup failed ({status}): {}",
@@ -70,7 +118,7 @@ unsafe fn validate(table: *const Api) -> Result<Query, Arc<str>> {
         return Err("semantic-state API table is smaller than v1".into());
     }
     let api = unsafe { std::ptr::read_unaligned(table) };
-    if api.version != 1 {
+    if api.version != VERSION {
         return Err(format!(
             "semantic-state API version {} is unsupported; require v1",
             api.version
@@ -90,7 +138,7 @@ pub(super) unsafe fn query(
         Ok(callback) => callback,
         Err(cause) => return Declaration::Unknown(cause.clone()),
     };
-    let mut kind = 0;
+    let mut kind = STATE_UNKNOWN;
     let mut error = [0u8; 512];
     // SAFETY: caller supplies this same image's live Compile result; callback
     // is resolved once cold while the owning runtime and code are retained.
@@ -105,8 +153,8 @@ pub(super) unsafe fn query(
         );
     }
     match kind {
-        1 => Declaration::Stateless,
-        0 => Declaration::Unknown(
+        STATELESS => Declaration::Stateless,
+        STATE_UNKNOWN => Declaration::Unknown(
             message(
                 &error,
                 "plugin declares this actual compiled plan's semantic state unknown",
