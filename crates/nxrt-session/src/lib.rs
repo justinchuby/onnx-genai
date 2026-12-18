@@ -2325,8 +2325,7 @@ fn changed_provider_decline(
                     && let (Some(original), Some(source)) = (original, changed.source_version)
                     && let Some(old_scope) = changed.resolve_scope(original)
                     && let Some(old_node) = old_scope.try_node(changed.node_id)
-                {
-                    if admits(
+                    && admits(
                         0,
                         providers.primary.as_ref(),
                         old_scope,
@@ -2334,17 +2333,16 @@ fn changed_provider_decline(
                         u64::from(source),
                     )
                     .is_ok()
-                    {
-                        tracing::warn!(
-                            scope = %changed.scope,
-                            node = %if node.name.is_empty() { node.op_type.clone() } else { node.name.clone() },
-                            source,
-                            target = opset,
-                            primary = %providers.primary.name(),
-                            selected = %provider.name(),
-                            "standard ONNX conversion moved node support from the primary to an additional provider"
-                        );
-                    }
+                {
+                    tracing::warn!(
+                        scope = %changed.scope,
+                        node = %if node.name.is_empty() { node.op_type.clone() } else { node.name.clone() },
+                        source,
+                        target = opset,
+                        primary = %providers.primary.name(),
+                        selected = %provider.name(),
+                        "standard ONNX conversion moved node support from the primary to an additional provider"
+                    );
                 }
                 break;
             }
