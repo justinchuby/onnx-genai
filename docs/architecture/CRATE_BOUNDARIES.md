@@ -35,6 +35,9 @@ refactors tracked in [#3684](https://github.com/justinchuby/nxrt/issues/3684).
   Compile requests retain the complete original graph for control-flow matching.
   Allocation owners validate fixed-width view bounds through `nxrt-ep-api`,
   independently of the concrete provider executing the kernel.
+- Keep operator semantics separate from provider admission. For example, IR
+  owns Gemm axes and affine-gather scalar encoding; EP APIs add supported
+  dtypes or validate concrete tensor bindings using those shared contracts.
 - Peer providers share portable operator contracts and reference implementations
   through `nxrt-ep-ops`; device dispatch stays in the implementing provider.
   CPU and Drift use the same host `Shape` and `Size` kernels, which read tensor
