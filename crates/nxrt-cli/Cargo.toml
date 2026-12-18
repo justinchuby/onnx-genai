@@ -61,11 +61,11 @@ cuda-13000 = ["nxrt-server/cuda-13000"]
 nxrt-model-io = { workspace = true }
 nxrt-kv = { workspace = true }
 nxrt-metadata = { workspace = true }
-nxrt-ort = { path = "../nxrt-ort", version = "=0.1.0-dev.6", default-features = false }
+nxrt-ort = { path = "../nxrt-ort", version = "=0.1.0-dev.8", default-features = false }
 nxrt-preprocess = { workspace = true }
 serde_json = { workspace = true }
-nxrt-engine = { path = "../nxrt-engine", version = "=0.1.0-dev.6", default-features = false }
-nxrt-server = { path = "../nxrt-server", version = "=0.1.0-dev.6", default-features = false }
+nxrt-engine = { path = "../nxrt-engine", version = "=0.1.0-dev.8", default-features = false }
+nxrt-server = { path = "../nxrt-server", version = "=0.1.0-dev.8", default-features = false }
 clap = { workspace = true }
 ctrlc = { workspace = true }
 anyhow = { workspace = true }

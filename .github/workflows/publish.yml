@@ -437,6 +437,7 @@ jobs:
       CIBW_ARCHS: ${{ matrix.platform.archs }}
       CIBW_BUILD: "cp312-*"
       CIBW_SKIP: "*-musllinux_*"
+      CIBW_MANYLINUX_X86_64_IMAGE: quay.io/pypa/manylinux_2_28_x86_64:2026.07.25-1
       # ORT is loaded only for explicit reference execution; the server wheel does not link it.
       CIBW_REPAIR_WHEEL_COMMAND_WINDOWS: ""
       CIBW_REPAIR_WHEEL_COMMAND_MACOS: ""

@@ -51,7 +51,7 @@ without uploading it:
 CARGO_TARGET_DIR=/tmp/nxrt-grammar-package cargo package \
   -p nxrt-llguidance --locked --no-verify
 python3 scripts/verify_llguidance_registry.py \
-  --archive /tmp/nxrt-grammar-package/package/nxrt-llguidance-0.1.0-dev.6.crate \
+  --archive /tmp/nxrt-grammar-package/package/nxrt-llguidance-0.1.0-dev.8.crate \
   --output-dir /tmp/nxrt-grammar-registry-proof \
   --cargo-config /path/to/local-cargo-config.toml
 ```
