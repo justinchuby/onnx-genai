@@ -953,15 +953,22 @@ fn run_audio_case(
     frames: usize,
     proj_dim: usize,
 ) -> Vec<f32> {
+    run_audio_case_for(name, b, n_mel, frames, proj_dim, MmprojFrontend::Audio)
+}
+
+fn run_audio_case_for(
+    name: &str,
+    b: &MmprojBuilder,
+    n_mel: usize,
+    frames: usize,
+    proj_dim: usize,
+    frontend: MmprojFrontend,
+) -> Vec<f32> {
     let dir = tempfile::tempdir().unwrap();
     let (policy, opened) = b.build_source(dir.path(), &format!("{name}.gguf"));
     let source = opened.admit_and_map(policy.clone(), || Ok(())).unwrap();
     let idx = source.gguf_index().unwrap();
-    assert_eq!(
-        mmproj_frontend(&idx).unwrap(),
-        MmprojFrontend::Audio,
-        "{name}"
-    );
+    assert_eq!(mmproj_frontend(&idx).unwrap(), frontend, "{name}");
     let built = audio_mmproj::build(&idx, opts())
         .unwrap_or_else(|e| panic!("build audio {name} failed: {e}"));
     assert_eq!(built.model.projected_width, proj_dim, "{name} proj dim");
@@ -1172,19 +1179,57 @@ fn audio_mmproj_families_execute_on_native_cpu() {
         b.add_f32("a.blk.0.ffn_down.weight", &[h, ff], 66, 0.05);
         b.add_ones("a.post_ln.weight", &[h]);
         b.add_f32("mm.a.fc.weight", &[proj, h], 67, 0.06);
-        run_audio_case("gemma4a", &b, n_mel, 7, proj);
-        b.facts
-            .retain(|(key, _, _)| key != "clip.audio.projector_type");
-        b.str("clip.audio.projector_type", "qwen2a");
-        let explicit = run_audio_case("qwen2a-linear", &b, n_mel, 7, proj);
-        b.facts
-            .retain(|(key, _, _)| key != "clip.audio.projector_type");
-        b.str("clip.projector_type", "qwen2.5o");
-        let legacy = run_audio_case("legacy-omni-audio", &b, n_mel, 7, proj);
+        let explicit = run_audio_case("gemma4a", &b, n_mel, 7, proj);
+        let projector_key = |builder: &mut MmprojBuilder, from: &str, to: &str| {
+            builder
+                .tensors
+                .iter_mut()
+                .find(|(key, _, _, _)| key == from)
+                .unwrap()
+                .0 = to.into();
+        };
+        projector_key(&mut b, "mm.a.fc.weight", "mm.fc.weight");
+        let legacy = run_audio_case("audio-only-unscoped", &b, n_mel, 7, proj);
         assert_eq!(
             legacy, explicit,
-            "legacy audio must execute the same projector as the explicit selector"
+            "an unambiguous single audio role may use unscoped weights"
         );
+        projector_key(&mut b, "mm.fc.weight", "mm.a.fc.weight");
+        b.bool("clip.has_vision_encoder", true);
+        b.str("clip.vision.projector_type", "mlp");
+        // These would also fit the audio MLP geometrically and must not be used by it.
+        b.add_f32("mm.0.weight", &[h, h], 68, 0.06);
+        b.add_f32("mm.2.weight", &[proj, h], 69, 0.06);
+        let combined = run_audio_case_for(
+            "combined-scoped-audio",
+            &b,
+            n_mel,
+            7,
+            proj,
+            MmprojFrontend::VisionAndAudio,
+        );
+        assert_eq!(
+            combined, explicit,
+            "unscoped vision weights must not change the audio output"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        b.tensors.retain(|(key, _, _, _)| key != "mm.a.fc.weight");
+        for (name, field, malformed) in [
+            ("missing-audio", "audio-scoped", false),
+            ("malformed-audio", "mm.a.fc.weight", true),
+        ] {
+            if malformed {
+                b.add_ones("mm.a.fc.weight", &[proj]);
+            }
+            let (policy, opened) = b.build_source(dir.path(), &format!("{name}.gguf"));
+            let source = opened.admit_and_map(policy, || Ok(())).unwrap();
+            let idx = source.gguf_index().unwrap();
+            let Err(error) = audio_mmproj::build(&idx, opts()) else {
+                panic!("{name} must not fall through to unscoped vision weights");
+            };
+            assert!(error.to_string().contains(field), "{name}: {error}");
+        }
     }
 
     // 5. Higgs-Audio (Whisper Conv1D + depthwise Conv1D downsample + ReLU MLP)

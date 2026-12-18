@@ -35,10 +35,13 @@ intermediates exceed its 512 MiB feasibility limit. Windowed GGUF admission stil
 refuses this profile: the serving path does not yet bind a request's resolved
 grid to the corresponding graph or use its feature count for admission.
 
-The legacy shared `clip.projector_type=qwen2.5o` selector resolves to
-`qwen2.5vl_merger` for the declared vision role and `qwen2a` for the declared
-audio role. An explicit modality selector takes precedence. Selecting the
-vision role does not bypass the windowed-projector admission checks.
+The legacy shared `clip.projector_type=qwen2.5o` names a combination:
+`qwen2.5vl_merger` for vision and `qwen2a` for audio. It is not a valid
+per-modality selector. Explicit modality selectors take precedence.
+Qwen2A audio remains unsupported because its stem, stride-2 average pooling,
+and matching feature counts are not lowered. The vision selection does not
+bypass windowed-projector admission checks. Combined companions must bind
+audio projector weights through `mm.a.*`; unscoped `mm.*` belongs to vision.
 
 ## Resources
 

@@ -76,7 +76,6 @@ const SUPPORTED_VISION_PROJECTORS: &[&str] = &[
 const SUPPORTED_AUDIO_PROJECTORS: &[&str] = &[
     "whisper",
     "ultravox",
-    "qwen2a",
     "qwen3a",
     "gemma3na",
     "gemma4a",
@@ -137,13 +136,21 @@ impl ProjectorRole {
             Self::Vision => (SUPPORTED_VISION_PROJECTORS, "qwen2.5vl_merger"),
             Self::Audio => (SUPPORTED_AUDIO_PROJECTORS, "qwen2a"),
         };
-        // The legacy container selector names the combination, not a third
-        // projector implementation. Dispatch each declared role independently.
-        let resolved = if *name == "qwen2.5o" {
-            omni_role
-        } else {
-            *name
+        // Only the shared legacy selector names the combination.
+        let resolved = match (*name, field) {
+            ("qwen2.5o", SHARED) => omni_role,
+            ("qwen2.5o", _) => {
+                return Err(MobiusError::InvalidArgument(format!(
+                    "mmproj {field} cannot use shared-only selector qwen2.5o; use clip.projector_type for the legacy combination or declare the actual modality projector"
+                )));
+            }
+            (name, _) => name,
         };
+        if matches!(self, Self::Audio) && resolved == "qwen2a" {
+            return Err(MobiusError::InvalidArgument(format!(
+                "mmproj {field}={name:?} selects Qwen2A audio, which requires the a.conv1d.1/2 stem, stride-2 average pooling and matching feature counts; this importer does not lower that contract. Use a runtime supporting Qwen2A audio or select a supported companion"
+            )));
+        }
         if !supported.contains(&resolved) {
             return Err(MobiusError::InvalidArgument(format!(
                 "mmproj {field} declares unsupported projector {name:?} for {key}; select a companion with a supported projector for that role"
@@ -293,7 +300,7 @@ mod tests {
     }
 
     #[test]
-    fn legacy_omni_uses_one_projector_per_declared_role() {
+    fn legacy_omni_resolves_vision_but_refuses_unsupported_audio() {
         let mut index = GgufIndex {
             tensors: BTreeMap::new(),
             metadata: BTreeMap::from([
@@ -304,20 +311,49 @@ mod tests {
             ]),
         };
         assert_eq!(
-            mmproj_frontend(&index).unwrap(),
-            MmprojFrontend::VisionAndAudio
-        );
-        assert_eq!(
             ProjectorRole::Vision.require(&index).unwrap(),
             "qwen2.5vl_merger"
         );
-        assert_eq!(ProjectorRole::Audio.require(&index).unwrap(), "qwen2a");
+        let error = mmproj_frontend(&index).unwrap_err().to_string();
+        assert!(
+            error.contains("clip.projector_type")
+                && error.contains("Qwen2A")
+                && error.contains("stride-2 average pooling"),
+            "{error}"
+        );
+        index
+            .metadata
+            .insert("clip.audio.projector_type", M::String("qwen2a"));
+        let error = ProjectorRole::Audio
+            .require(&index)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("clip.audio.projector_type") && error.contains("a.conv1d.1/2"),
+            "{error}"
+        );
+
+        index
+            .metadata
+            .insert("clip.vision.projector_type", M::String("qwen2.5o"));
+        let error = mmproj_frontend(&index).unwrap_err().to_string();
+        assert!(
+            error.contains("clip.vision.projector_type") && error.contains("shared-only"),
+            "{error}"
+        );
 
         index
             .metadata
             .insert("clip.vision.projector_type", M::String("mlp"));
+        index
+            .metadata
+            .insert("clip.audio.projector_type", M::String("whisper"));
+        assert_eq!(
+            mmproj_frontend(&index).unwrap(),
+            MmprojFrontend::VisionAndAudio
+        );
         assert_eq!(ProjectorRole::Vision.require(&index).unwrap(), "mlp");
-        assert_eq!(ProjectorRole::Audio.require(&index).unwrap(), "qwen2a");
+        assert_eq!(ProjectorRole::Audio.require(&index).unwrap(), "whisper");
         index
             .metadata
             .insert("clip.audio.projector_type", M::Bool(true));
