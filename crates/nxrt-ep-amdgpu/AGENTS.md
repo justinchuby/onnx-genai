@@ -5,6 +5,8 @@ Follow the repository [`RULES.md`](../../RULES.md).
 ## Owns
 - The native Linux AMD GPU EP: provider admission, HIP/HIPRTC kernel modules, HIP device memory/stream ownership, and MIGraphX compilation of admitted ONNX operators.
 - Direct bindings for compatible device buffers. Keep transfers explicit when layouts, residency, or ownership require them.
+- The EP may select graph regions and rewrite, fuse, lower, or compile them in its claim/compile path rather than interpret them op by op. Reuse shared IR/optimizer mechanisms for common patterns; keep provider-specific optimizations out of the generic runtime.
+- Where applicable, the EP chooses physical KV layout and storage and schedules updates internally. Preserve observable ONNX semantics and declared state, device, and ABI contracts: physical capacity must not change logical KV extents or token visibility under masking.
 
 ## Does not own
 - Dynamic factory/ABI registration, CPU fallback, DirectML, model/container import, session orchestration, or serving policies.
