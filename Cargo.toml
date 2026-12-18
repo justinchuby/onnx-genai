@@ -51,6 +51,7 @@ members = [
     "crates/nxrt-operator-selection",
     "crates/nxrt-cuda-version-guard",
     "crates/nxrt-ep-cuda",
+    "crates/nxrt-ep-amdgpu",
     "crates/nxrt-qnn-sys",
     "crates/nxrt-ep-qnn",
     "crates/nxrt-cost-model",
@@ -133,6 +134,7 @@ default-members = [
     "crates/nxrt-ep-ops",
     "crates/nxrt-ep-cpu",
     "crates/nxrt-ep-cuda",
+    "crates/nxrt-ep-amdgpu",
     "crates/nxrt-qnn-sys",
     "crates/nxrt-ep-qnn",
     "crates/nxrt-cost-model",
@@ -249,6 +251,7 @@ nxrt-ep-ops = { path = "crates/nxrt-ep-ops", version = "=0.1.0-dev.8" }
 nxrt-ep-cpu = { path = "crates/nxrt-ep-cpu", version = "=0.1.0-dev.8" }
 nxrt-operator-selection = { path = "crates/nxrt-operator-selection", version = "=0.1.0-dev.8" }
 nxrt-ep-cuda = { path = "crates/nxrt-ep-cuda", version = "=0.1.0-dev.8" }
+nxrt-ep-amdgpu = { path = "crates/nxrt-ep-amdgpu", version = "=0.1.0-dev.8" }
 nxrt-qnn-sys = { path = "crates/nxrt-qnn-sys", version = "=0.1.0-dev.8" }
 nxrt-ep-qnn = { path = "crates/nxrt-ep-qnn", version = "=0.1.0-dev.8" }
 nxrt-cost-model = { path = "crates/nxrt-cost-model", version = "=0.1.0-dev.8" }
