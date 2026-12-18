@@ -19,8 +19,11 @@ mod common;
 use common::{
     assert_close as assert_typed_close, decode_floats, float_input, require_cuda, run_cuda,
 };
-use nxrt_ep_api::{DevicePtr, DevicePtrMut, ExecutionProvider, TensorMut, TensorView};
+use nxrt_ep_api::{
+    DevicePtr, DevicePtrMut, ExecutionProvider, TensorMetadata, TensorMut, TensorView,
+};
 use nxrt_ep_cuda::CudaExecutionProvider;
+use nxrt_ep_cuda::kernels::build_cuda_registry_descriptors;
 use nxrt_ep_cuda::runtime::cuptr;
 use nxrt_ir::{Attribute, DataType, DeviceId, Node, NodeId, compute_contiguous_strides};
 
@@ -181,6 +184,100 @@ fn wave4_activations_match_cpu_references() {
             }
         }),
     );
+}
+
+#[cfg_attr(
+    not(feature = "gpu-tests"),
+    ignore = "requires CUDA device; enable the gpu-tests feature on a CUDA runner"
+)]
+#[test]
+fn private_decomposed_silu_dispatch_matches_unfused_narrow_kernels() {
+    let ep = require_cuda();
+    const DOMAIN: &str = "pkg.nxrt._private.cuda";
+    const OP: &str = "DecomposedSilu";
+    let descriptors = build_cuda_registry_descriptors(ep.registry());
+    assert!(descriptors.iter().all(|entry| entry.domain != DOMAIN));
+    assert!(descriptors.iter().any(|entry| {
+        entry.domain == "com.microsoft" && entry.op_type == "Silu" && entry.since_version == 1
+    }));
+
+    let values = [-9.0, -1.5, -0.25, -0.0, 0.0, 0.125, 1.0, 3.0, 9.0];
+    let shape = [1, values.len()];
+    for (dtype, distinguishing_index, expected, contrib_expected) in [
+        (DataType::Float16, 1, 0xb460, 0xb461),
+        (DataType::BFloat16, 0, 0xba91, 0xba92),
+    ] {
+        let output = [(dtype, shape.to_vec())];
+        let x = float_input(dtype, &shape, &values);
+        let mut sigmoid = x.clone();
+        sigmoid.bytes = run_cuda(
+            &ep,
+            "Sigmoid",
+            "",
+            22,
+            std::slice::from_ref(&x),
+            &output,
+            &[],
+        )
+        .pop()
+        .unwrap();
+        let unfused = run_cuda(&ep, "Mul", "", 22, &[x.clone(), sigmoid], &output, &[]);
+        let private = run_cuda(&ep, OP, DOMAIN, 1, std::slice::from_ref(&x), &output, &[]);
+        assert_eq!(private, unfused, "{dtype:?} must round at both ONNX stores");
+        let contrib = run_cuda(
+            &ep,
+            "Silu",
+            "com.microsoft",
+            1,
+            std::slice::from_ref(&x),
+            &output,
+            &[],
+        );
+        let bits = |bytes: &[u8]| {
+            u16::from_ne_bytes(
+                bytes[2 * distinguishing_index..2 * distinguishing_index + 2]
+                    .try_into()
+                    .unwrap(),
+            )
+        };
+        assert_eq!(bits(&private[0]), expected);
+        assert_eq!(bits(&contrib[0]), contrib_expected);
+
+        let up = float_input(
+            dtype,
+            &shape,
+            &[1.0, -0.5, 3.0, 2.0, 0.25, -4.0, 1.5, -1.0, 2.0],
+        );
+        let mut activated = x.clone();
+        activated.bytes.clone_from(&private[0]);
+        let unfused = run_cuda(&ep, "Mul", "", 22, &[activated, up.clone()], &output, &[]);
+        let fused = run_cuda(
+            &ep,
+            "Mul",
+            "",
+            22,
+            &[x, up],
+            &output,
+            &[
+                ("_cuda_silu_mul", Attribute::Int(1)),
+                ("_cuda_decomposed_silu", Attribute::Int(1)),
+            ],
+        );
+        assert_eq!(
+            fused, unfused,
+            "{dtype:?} SwiGLU must retain the SiLU store"
+        );
+
+        let node = Node::new(NodeId(0), OP, vec![], vec![]).with_domain(DOMAIN);
+        let kernel = ep.get_kernel(&node, &[], 1).unwrap();
+        assert!(kernel.supports_metadata_output_shapes());
+        assert_eq!(
+            kernel
+                .resolve_output_shapes(&[TensorMetadata::new(dtype, &shape, true)])
+                .unwrap(),
+            Some(vec![shape.to_vec()])
+        );
+    }
 }
 
 #[cfg_attr(

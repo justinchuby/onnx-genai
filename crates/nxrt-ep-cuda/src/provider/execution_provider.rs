@@ -936,8 +936,15 @@ impl ExecutionProvider for CudaExecutionProvider {
 
     fn custom_passes(&self) -> Vec<Box<dyn nxrt_ir::graph_rewrite::OptimizationPass>> {
         let caps = self.runtime.capabilities();
-        let mut passes =
-            cuda_optimization_passes(Some(caps), self.packed_arithmetic_policy().cloned());
+        let silu_fusion = match self.conv_transpose_contract {
+            ConvTransposeContract::Standalone => crate::optimizer::CudaSiluFusion::Standalone,
+            ConvTransposeContract::OrtPlugin => crate::optimizer::CudaSiluFusion::OrtPlugin,
+        };
+        let mut passes = cuda_optimization_passes(
+            Some(caps),
+            self.packed_arithmetic_policy().cloned(),
+            silu_fusion,
+        );
         if let Err(message) = &self.packed_arithmetic {
             passes.insert(
                 0,

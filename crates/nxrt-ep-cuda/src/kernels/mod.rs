@@ -852,6 +852,14 @@ pub fn build_cuda_registry(runtime: Arc<CudaRuntime>) -> OpRegistry {
 
 // Internal standalone rewrite targets must not enter the ORT registry descriptor projection.
 pub(crate) fn register_standalone_kernels(reg: &mut OpRegistry, runtime: Arc<CudaRuntime>) {
+    reg.register_native_only(
+        OpKey::new(elementwise::DECOMPOSED_SILU_OP, crate::CUDA_DOMAIN, 1),
+        nxrt_ep_api::WorkspacePlanning::None,
+        Box::new(elementwise::UnaryFactory {
+            op: elementwise::UnaryOp::DecomposedSilu,
+            runtime: runtime.clone(),
+        }),
+    );
     reg.register(
         OpKey::new(
             nxrt_ir::routed_moe::softmax_first::OP,

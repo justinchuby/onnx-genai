@@ -8,6 +8,7 @@
 //!
 //! * **dtype:** f32/f16/bf16. Half inputs are widened to f32 for arithmetic and
 //!   narrowed once on store, matching the CPU EP's compute-domain convention.
+//!   Decomposed SiLU also rounds the Sigmoid result before multiplying.
 //! * **Unary** (`Relu`, `Sqrt`, `Erf`, `Tanh`, `Sigmoid`, `Gelu`): one input,
 //!   one output, identical shape; strided views are rejected with a
 //!   "materialise first" error.
@@ -24,15 +25,15 @@ use cudarc::driver::{LaunchConfig, PushKernelArg, sys::CUdeviceptr};
 
 use nxrt_ep_api::standard_math::{Scan, validate};
 use nxrt_ep_api::{
-    CaptureSupport, DeviceGraphResource, EpError, Kernel, KernelFactory, Result, TensorMut,
-    TensorView,
+    CaptureSupport, DeviceGraphResource, EpError, Kernel, KernelFactory, Result, TensorMetadata,
+    TensorMut, TensorView,
 };
 use nxrt_ir::standard_math::Math;
-use nxrt_ir::{Attribute, DataType, Node};
+use nxrt_ir::{Attribute, DataType, Node, Shape};
 
 use crate::device_metadata::{DeviceMetadataCache, WarmMetadata, publish_metadata_candidate};
 use crate::error::{driver_err, not_implemented};
-use crate::optimizer::SILU_MUL_FUSION_ATTR;
+use crate::optimizer::{OrtDecomposedSilu, SILU_MUL_FUSION_ATTR};
 use crate::runtime::{CudaRuntime, cuptr};
 
 /// Threads per block for the 1-D pointwise grids (a full warp-multiple block).
@@ -360,12 +361,24 @@ pub enum UnaryOp {
     Tanh,
     Sigmoid,
     Silu,
+    DecomposedSilu,
     Gelu,
     StandardGeluExact,
     StandardGeluTanh,
 }
 
+pub(crate) const DECOMPOSED_SILU_OP: &str = "DecomposedSilu";
+pub(crate) const DECOMPOSED_SILU_DTYPES: [DataType; 2] = [DataType::Float16, DataType::BFloat16];
+
 impl UnaryOp {
+    fn for_node(self, node: &Node) -> Self {
+        if self == Self::Silu && node.runtime_artifact::<OrtDecomposedSilu>().is_some() {
+            Self::DecomposedSilu
+        } else {
+            self
+        }
+    }
+
     fn stem(self) -> &'static str {
         match self {
             UnaryOp::Relu => "relu",
@@ -374,6 +387,7 @@ impl UnaryOp {
             UnaryOp::Tanh => "tanh",
             UnaryOp::Sigmoid => "sigmoid",
             UnaryOp::Silu => "silu",
+            UnaryOp::DecomposedSilu => "decomposed_silu",
             UnaryOp::Gelu | UnaryOp::StandardGeluExact => "gelu",
             UnaryOp::StandardGeluTanh => "gelu_tanh",
         }
@@ -384,6 +398,11 @@ impl UnaryOp {
     }
 
     fn dtype(self, dtype: DataType) -> Result<FloatDtype> {
+        if self == Self::DecomposedSilu && !DECOMPOSED_SILU_DTYPES.contains(&dtype) {
+            return Err(not_implemented(format!(
+                "{DECOMPOSED_SILU_OP} with input dtype {dtype:?}; use Float16 or BFloat16 to preserve the decomposed SiLU rounding"
+            )));
+        }
         if matches!(self, Self::StandardGeluExact | Self::StandardGeluTanh) {
             return match dtype {
                 DataType::Float64 => Ok(FloatDtype::F64),
@@ -406,6 +425,7 @@ impl UnaryOp {
             UnaryOp::Tanh => "Tanh",
             UnaryOp::Sigmoid => "Sigmoid",
             UnaryOp::Silu => "Silu",
+            UnaryOp::DecomposedSilu => DECOMPOSED_SILU_OP,
             UnaryOp::Gelu | UnaryOp::StandardGeluExact | UnaryOp::StandardGeluTanh => "Gelu",
         }
     }
@@ -512,15 +532,27 @@ pub struct UnaryFactory {
 }
 
 impl KernelFactory for UnaryFactory {
+    fn unsupported_reason(
+        &self,
+        node: &Node,
+        _opset: u64,
+        _input_shapes: &[Shape],
+        input_dtypes: &[DataType],
+    ) -> Option<String> {
+        let op = self.op.for_node(node);
+        if op != UnaryOp::DecomposedSilu {
+            return None;
+        }
+        input_dtypes
+            .first()
+            .and_then(|&dtype| op.dtype(dtype).err())
+            .map(|error| error.to_string())
+    }
+
     fn create(&self, node: &Node, _input_shapes: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
         Ok(Box::new(UnaryKernel {
-            op: self.op,
+            op: self.op.for_node(node),
             runtime: self.runtime.clone(),
-            decomposed_silu: self.op == UnaryOp::Silu
-                && node
-                    .attr(crate::optimizer::DECOMPOSED_SILU_ATTR)
-                    .and_then(Attribute::as_int)
-                    == Some(1),
             last_capture_safe_signature: Mutex::new(None),
             capture_seq_independent: false,
         }))
@@ -557,7 +589,6 @@ impl KernelFactory for StandardGeluFactory {
         Ok(Box::new(UnaryKernel {
             op: Self::op(node)?,
             runtime: self.runtime.clone(),
-            decomposed_silu: false,
             last_capture_safe_signature: Mutex::new(None),
             capture_seq_independent: false,
         }))
@@ -569,7 +600,6 @@ impl KernelFactory for StandardGeluFactory {
 pub struct UnaryKernel {
     op: UnaryOp,
     runtime: Arc<CudaRuntime>,
-    decomposed_silu: bool,
     last_capture_safe_signature: Mutex<Option<UnaryCaptureSignature>>,
     capture_seq_independent: bool,
 }
@@ -623,18 +653,8 @@ impl UnaryKernel {
             .map_err(|_| EpError::KernelFailed(format!("cuda_ep {op}: {n} elements exceed u64")))?;
         let x_ptr = cuptr(x.data_ptr::<u8>() as *const c_void);
         let y_ptr = cuptr(outputs[0].data_ptr_mut::<u8>() as *const c_void);
-        if self.decomposed_silu && !matches!(dtype, FloatDtype::F16 | FloatDtype::Bf16) {
-            return Err(EpError::KernelFailed(format!(
-                "cuda_ep {op}: decomposed SiLU rounding requires float16 or bfloat16, got {:?}",
-                x.dtype
-            )));
-        }
-        let entry = if self.decomposed_silu {
-            format!("decomposed_silu_{}", dtype.suffix())
-        } else {
-            self.op.entry(dtype)
-        };
-        if self.op == UnaryOp::Silu {
+        let entry = self.op.entry(dtype);
+        if matches!(self.op, UnaryOp::Silu | UnaryOp::DecomposedSilu) {
             nxrt_ep_api::record_kernel_variant!(
                 "silu_separate",
                 "CUDA SwiGLU fusion was not selected because this Silu does not feed one eligible equal-shape Mul exclusively"
@@ -666,7 +686,7 @@ impl UnaryKernel {
             let per_element = match self.op {
                 UnaryOp::Relu => 1,
                 UnaryOp::Sqrt | UnaryOp::Erf | UnaryOp::Tanh => 1,
-                UnaryOp::Sigmoid | UnaryOp::Silu => 4,
+                UnaryOp::Sigmoid | UnaryOp::Silu | UnaryOp::DecomposedSilu => 4,
                 UnaryOp::Gelu | UnaryOp::StandardGeluExact => 6,
                 UnaryOp::StandardGeluTanh => 9,
             };
@@ -684,6 +704,25 @@ impl UnaryKernel {
 }
 
 impl Kernel for UnaryKernel {
+    fn supports_metadata_output_shapes(&self) -> bool {
+        self.op == UnaryOp::DecomposedSilu
+    }
+
+    fn resolve_output_shapes(
+        &self,
+        inputs: &[TensorMetadata<'_>],
+    ) -> Result<Option<Vec<Vec<usize>>>> {
+        if !self.supports_metadata_output_shapes() {
+            return Ok(None);
+        }
+        match inputs {
+            [input] if input.present => Ok(Some(vec![input.shape.to_vec()])),
+            _ => Err(EpError::KernelFailed(format!(
+                "cuda_ep {DECOMPOSED_SILU_OP}: expected one present input to determine the output shape"
+            ))),
+        }
+    }
+
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         self.run(inputs, outputs)
     }
@@ -1253,6 +1292,51 @@ mod tests {
     }
 
     #[test]
+    fn decomposed_silu_dispatch_and_narrow_rounding_oracle() {
+        let sigmoid = |x: f32| (1.0 / (1.0 + (-f64::from(x)).exp())) as f32;
+        let x = -1.5;
+        let s = sigmoid(x);
+        assert_eq!(
+            f16::from_f32(x * f16::from_f32(s).to_f32()).to_bits(),
+            0xb460
+        );
+        assert_eq!(f16::from_f32(x * s).to_bits(), 0xb461);
+        let x = -9.0;
+        let s = sigmoid(x);
+        assert_eq!(
+            bf16::from_f32(x * bf16::from_f32(s).to_f32()).to_bits(),
+            0xba91
+        );
+        assert_eq!(bf16::from_f32(x * s).to_bits(), 0xba92);
+
+        for (dtype, narrow) in [(DataType::Float16, "f16"), (DataType::BFloat16, "bf16")] {
+            let op = UnaryOp::DecomposedSilu;
+            let entry = op.entry(op.dtype(dtype).unwrap());
+            assert_eq!(entry, format!("decomposed_silu_{narrow}"));
+            assert!(POINTWISE_SRC.contains(&format!("void {entry}(")));
+            assert_eq!(
+                UnaryOp::Silu.entry(op.dtype(dtype).unwrap()),
+                format!("silu_{narrow}")
+            );
+        }
+        assert!(UnaryOp::DecomposedSilu.dtype(DataType::Float32).is_err());
+    }
+
+    #[test]
+    fn decomposed_silu_ort_dispatch_requires_the_internal_artifact() {
+        let mut contrib =
+            Node::new(nxrt_ir::NodeId(0), "Silu", vec![], vec![]).with_domain("com.microsoft");
+        contrib.attributes.insert(
+            crate::optimizer::DECOMPOSED_SILU_ATTR.into(),
+            Attribute::Int(1),
+        );
+        assert_eq!(UnaryOp::Silu.for_node(&contrib), UnaryOp::Silu);
+        contrib.attributes.clear();
+        contrib.set_runtime_artifact(Arc::new(OrtDecomposedSilu));
+        assert_eq!(UnaryOp::Silu.for_node(&contrib), UnaryOp::DecomposedSilu);
+    }
+
+    #[test]
     fn binary_entry_points_are_present_in_source() {
         let ops = [
             BinaryOp::Add,
@@ -1600,98 +1684,6 @@ mod tests {
             runtime.free_raw(up_dev).unwrap();
             runtime.free_raw(output_dev).unwrap();
         }
-    }
-
-    #[test]
-    fn marked_standalone_silu_matches_decomposed_fused_path_bit_exactly() {
-        let Ok(runtime) = CudaRuntime::new(0).map(Arc::new) else {
-            eprintln!("skipping decomposed Silu parity test: CUDA runtime unavailable");
-            return;
-        };
-        if runtime.require_nvrtc_half_headers("Silu").is_err() {
-            eprintln!("skipping decomposed Silu parity test: fp16 headers unavailable");
-            return;
-        }
-
-        let input = [-9.0f32, -2.0, -0.25, -0.0, 0.0, 0.125, 1.0, 3.0, 9.0].map(f16::from_f32);
-        let ones = [f16::ONE; 9];
-        let bytes = std::mem::size_of_val(&input);
-        let input_device = runtime.alloc_raw(bytes).unwrap();
-        let ones_device = runtime.alloc_raw(bytes).unwrap();
-        let standalone_device = runtime.alloc_raw(bytes).unwrap();
-        let fused_device = runtime.alloc_raw(bytes).unwrap();
-        let as_bytes = |values: &[f16]| unsafe {
-            std::slice::from_raw_parts(values.as_ptr().cast::<u8>(), std::mem::size_of_val(values))
-        };
-        unsafe {
-            runtime.htod(as_bytes(&input), input_device).unwrap();
-            runtime.htod(as_bytes(&ones), ones_device).unwrap();
-        }
-
-        let shape = [1usize, input.len()];
-        let strides = [input.len() as i64, 1];
-        let device = DeviceId::cuda(0);
-        let standalone_input = [TensorView::new(
-            DevicePtr(input_device as usize as *const c_void),
-            DataType::Float16,
-            &shape,
-            &strides,
-            device,
-        )];
-        let mut standalone_output = [TensorMut::new(
-            DevicePtrMut(standalone_device as usize as *mut c_void),
-            DataType::Float16,
-            &shape,
-            &strides,
-            device,
-        )];
-        UnaryKernel {
-            op: UnaryOp::Silu,
-            runtime: runtime.clone(),
-            decomposed_silu: true,
-            last_capture_safe_signature: Mutex::new(None),
-            capture_seq_independent: false,
-        }
-        .execute(&standalone_input, &mut standalone_output)
-        .unwrap();
-        launch_silu_mul_f16_raw(
-            &runtime,
-            input_device,
-            ones_device,
-            fused_device,
-            input.len(),
-            true,
-        )
-        .unwrap();
-        runtime.synchronize().unwrap();
-
-        let mut standalone = [f16::ZERO; 9];
-        let mut fused = [f16::ZERO; 9];
-        unsafe {
-            runtime
-                .dtoh(
-                    std::slice::from_raw_parts_mut(
-                        standalone.as_mut_ptr().cast::<u8>(),
-                        std::mem::size_of_val(&standalone),
-                    ),
-                    standalone_device,
-                )
-                .unwrap();
-            runtime
-                .dtoh(
-                    std::slice::from_raw_parts_mut(
-                        fused.as_mut_ptr().cast::<u8>(),
-                        std::mem::size_of_val(&fused),
-                    ),
-                    fused_device,
-                )
-                .unwrap();
-            runtime.free_raw(input_device).unwrap();
-            runtime.free_raw(ones_device).unwrap();
-            runtime.free_raw(standalone_device).unwrap();
-            runtime.free_raw(fused_device).unwrap();
-        }
-        assert_eq!(standalone, fused);
     }
 }
 
