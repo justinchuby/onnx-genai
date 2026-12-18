@@ -1,5 +1,5 @@
 use crate::{EpError, Result, TensorMut, TensorView};
-use nxrt_ir::DataType;
+use nxrt_ir::affine_gather::validate_encoding;
 
 pub struct Layout {
     pub outer: usize,
@@ -22,18 +22,14 @@ pub fn layout(axis: i64, x: &[TensorView], y: &[TensorMut]) -> Result<Layout> {
     let [out] = y else {
         return Err(fail("expected one output"));
     };
-    if !matches!(data.dtype, DataType::Int8 | DataType::Uint8)
-        || !matches!(indices.dtype, DataType::Int32 | DataType::Int64)
-        || scale.dtype != DataType::Float32
-        || !scale.shape.is_empty()
-        || out.dtype != DataType::Float32
-        || x.get(3)
-            .is_some_and(|z| z.dtype != data.dtype || !z.shape.is_empty())
-    {
-        return Err(fail(
-            "requires INT8/UINT8 data with matching scalar zero point, integer indices, and scalar FLOAT scale",
-        ));
-    }
+    validate_encoding(
+        data.dtype,
+        indices.dtype,
+        (scale.dtype, Some(scale.shape.len())),
+        x.get(3).map(|zero| (zero.dtype, Some(zero.shape.len()))),
+        out.dtype,
+    )
+    .map_err(fail)?;
     let rank = data.shape.len() as i64;
     if !(-rank..rank).contains(&axis) {
         return Err(fail(&format!(

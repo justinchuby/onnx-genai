@@ -4,6 +4,36 @@ use crate::{DataType, Graph, Node, NodeId, RUNTIME_DOMAIN, ValueId, is_default_d
 
 pub const OP: &str = "AffineQuantizedGather";
 
+/// Per-tensor encoding used by both graph recognition and the fused kernel.
+/// A scale or zero point with unknown rank is not proven scalar.
+#[inline]
+pub fn validate_encoding(
+    codes: DataType,
+    indices: DataType,
+    scale: (DataType, Option<usize>),
+    zero_point: Option<(DataType, Option<usize>)>,
+    decoded: DataType,
+) -> Result<(), &'static str> {
+    if !matches!(codes, DataType::Int8 | DataType::Uint8) {
+        return Err("requires INT8 or UINT8 codes; select a supported quantized input");
+    }
+    if !matches!(indices, DataType::Int32 | DataType::Int64) {
+        return Err("requires INT32 or INT64 indices; cast the gather indices");
+    }
+    if scale != (DataType::Float32, Some(0)) {
+        return Err("requires a scalar FLOAT scale; use per-tensor dequantization");
+    }
+    if zero_point.is_some_and(|zero| zero != (codes, Some(0))) {
+        return Err(
+            "requires a scalar zero point matching the codes dtype; use a scalar of the input dtype or omit it",
+        );
+    }
+    if decoded != DataType::Float32 {
+        return Err("requires FLOAT decoded data; use the standard FLOAT dequantization output");
+    }
+    Ok(())
+}
+
 /// Restrict this path to the common native DQ contract: scalar FLOAT scale,
 /// scalar optional zero point, and INT8/UINT8 input. Moving per-tensor DQ
 /// across Gather does not change the scale/zero-point coordinate.
@@ -56,24 +86,19 @@ pub fn recognize(
     };
     let codes_value = graph.value(codes);
     let scale_value = graph.value(scale);
-    if !matches!(codes_value.dtype(), DataType::Int8 | DataType::Uint8)
-        || codes_value.tensor_shape() != data_value.tensor_shape()
-        || scale_value.dtype() != DataType::Float32
-        || scale_value.rank() != Some(0)
-        || data_value.dtype() != DataType::Float32
-        || !matches!(
-            graph.value(*indices).dtype(),
-            DataType::Int32 | DataType::Int64
-        )
-        || zero.is_some_and(|id| {
-            let z = graph.value(id);
-            z.dtype() != codes_value.dtype() || z.rank() != Some(0)
-        })
-    {
-        return Err(
-            "requires matching INT8/UINT8 codes and zero point, scalar FLOAT scale, and integer indices",
-        );
+    if codes_value.tensor_shape() != data_value.tensor_shape() {
+        return Err("DequantizeLinear does not preserve the codes shape");
     }
+    validate_encoding(
+        codes_value.dtype(),
+        graph.value(*indices).dtype(),
+        (scale_value.dtype(), scale_value.rank()),
+        zero.map(|id| {
+            let zero = graph.value(id);
+            (zero.dtype(), zero.rank())
+        }),
+        data_value.dtype(),
+    )?;
     let mut fused = gather.clone();
     fused.domain = RUNTIME_DOMAIN.into();
     fused.op_type = OP.into();
@@ -89,6 +114,27 @@ pub fn recognize(
 mod tests {
     use super::*;
     use crate::static_shape;
+
+    #[test]
+    fn affine_encoding_requires_proven_scalars_and_a_matching_zero_point() {
+        use DataType::{Float32, Int8, Int32, Uint8};
+        let validate =
+            |scale, zero_point| validate_encoding(Int8, Int32, scale, zero_point, Float32);
+        assert!(validate((Float32, Some(0)), None).is_ok());
+        assert!(validate((Float32, Some(0)), Some((Int8, Some(0)))).is_ok());
+        for rank in [None, Some(1)] {
+            assert!(
+                validate((Float32, rank), None)
+                    .unwrap_err()
+                    .contains("scalar FLOAT scale")
+            );
+        }
+        assert!(
+            validate((Float32, Some(0)), Some((Uint8, Some(0))))
+                .unwrap_err()
+                .contains("zero point matching the codes dtype")
+        );
+    }
 
     #[test]
     fn declines_captured_and_shared_decode_and_non_scalar_scale() {
