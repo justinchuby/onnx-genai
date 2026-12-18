@@ -283,34 +283,69 @@ fn packed_q8_format(
 }
 
 /// Integer-arithmetic workspace: the route status word, then the quantized
-/// activation planes (each region 256-byte aligned).
+/// activation planes, then (for expert-grouped tiles) the bucketing tables,
+/// each region 256-byte aligned.
 const Q8_ROUTE_STATUS_BYTES: usize = 256;
 /// Decode-sized activation planes stay resident like other captured scratch.
 const Q8_PERSISTENT_MAX_ROWS: usize = 64;
 
-fn q8_workspace_requirement(
-    format: super::q8_projection::Q8Format,
-    rows: usize,
-    k: usize,
-) -> Result<nxrt_ep_api::WorkspaceRequirement> {
-    let layout = super::q8_projection::Q8Layout::new(format, rows, k)?;
-    let bytes = Q8_ROUTE_STATUS_BYTES
-        .checked_add(layout.total)
-        .and_then(|bytes| u64::try_from(bytes).ok())
-        .ok_or_else(|| {
+/// One plan for both workspace preparation and execution, so they cannot
+/// disagree about which regions exist.
+struct Q8RoutedWorkspace {
+    layout: super::q8_projection::Q8Layout,
+    grouping: Option<super::q8_projection::Q8Grouping>,
+    /// Byte offset of the activation planes.
+    planes: usize,
+    /// Byte offset of the grouping tables.
+    tables: usize,
+    total: usize,
+}
+
+impl Q8RoutedWorkspace {
+    fn new(
+        format: super::q8_projection::Q8Format,
+        rows: usize,
+        k: usize,
+        routes: usize,
+        groups: usize,
+        tensor_cores: bool,
+    ) -> Result<Self> {
+        let layout = super::q8_projection::Q8Layout::new(format, rows, k)?;
+        let grouping = super::q8_projection::Q8Grouping::plan(tensor_cores, routes, groups);
+        let planes = Q8_ROUTE_STATUS_BYTES;
+        let tables = planes.checked_add(layout.total);
+        let total = tables
+            .and_then(|tables| tables.checked_add(grouping.map_or(0, |grouping| grouping.total)));
+        let (Some(tables), Some(total)) = (tables, total) else {
+            return Err(EpError::KernelFailed(format!(
+                "cuda_ep PackedGroupedMatMul integer activation workspace for {rows} rows, K={k}, {routes} routes overflows usize; reduce the batch"
+            )));
+        };
+        Ok(Self {
+            layout,
+            grouping,
+            planes,
+            tables,
+            total,
+        })
+    }
+
+    fn requirement(&self, rows: usize) -> Result<nxrt_ep_api::WorkspaceRequirement> {
+        let bytes = u64::try_from(self.total).map_err(|_| {
             EpError::KernelFailed(
                 "cuda_ep PackedGroupedMatMul integer activation workspace overflows u64; reduce the batch".into(),
             )
         })?;
-    Ok(nxrt_ep_api::WorkspaceRequirement {
-        capacity: nxrt_ep_api::CapacityRange::exact(bytes),
-        alignment: Q8_ROUTE_STATUS_BYTES,
-        lifetime: if rows <= Q8_PERSISTENT_MAX_ROWS {
-            nxrt_ep_api::WorkspaceLifetime::SessionPersistent
-        } else {
-            nxrt_ep_api::WorkspaceLifetime::StepScoped
-        },
-    })
+        Ok(nxrt_ep_api::WorkspaceRequirement {
+            capacity: nxrt_ep_api::CapacityRange::exact(bytes),
+            alignment: Q8_ROUTE_STATUS_BYTES,
+            lifetime: if rows <= Q8_PERSISTENT_MAX_ROWS {
+                nxrt_ep_api::WorkspaceLifetime::SessionPersistent
+            } else {
+                nxrt_ep_api::WorkspaceLifetime::StepScoped
+            },
+        })
+    }
 }
 
 /// Latch code for an out-of-range expert id in a captured or sync-deferred
@@ -337,6 +372,18 @@ struct Packed {
 }
 
 impl Packed {
+    fn q8_workspace(
+        &self,
+        format: super::q8_projection::Q8Format,
+        rows: usize,
+        k: usize,
+        routes: usize,
+    ) -> Result<Q8RoutedWorkspace> {
+        let groups = self.metadata.shape().first().copied().unwrap_or(0);
+        let tensor_cores = self.runtime.capabilities().arch_tier().has_tensor_cores();
+        Q8RoutedWorkspace::new(format, rows, k, routes, groups, tensor_cores)
+    }
+
     fn execute_q8(
         &self,
         format: super::q8_projection::Q8Format,
@@ -347,8 +394,9 @@ impl Packed {
         capturing: bool,
     ) -> Result<()> {
         let rows = x[0].shape[0];
-        let layout = super::q8_projection::Q8Layout::new(format, rows, l.k)?;
-        let needed = Q8_ROUTE_STATUS_BYTES + layout.total;
+        let plan = self.q8_workspace(format, rows, l.k, l.routes)?;
+        let layout = plan.layout;
+        let needed = plan.total;
         let region = std::alloc::Layout::from_size_align(needed, Q8_ROUTE_STATUS_BYTES)
             .map_err(|error| {
                 EpError::KernelFailed(format!(
@@ -370,7 +418,7 @@ impl Packed {
             ));
         }
         let base = cuptr(ws.ptr().as_ptr() as *const c_void);
-        let planes = base + Q8_ROUTE_STATUS_BYTES as u64;
+        let planes = base + plan.planes as u64;
         let arithmetic_status = planes + layout.status as u64;
         let deferred = latch != 0 && (capturing || self.runtime.eager_sync_deferred());
         let (route_status, route_bit, status, status_override) = if deferred {
@@ -425,6 +473,9 @@ impl Packed {
                 selections: l.selections,
                 k: l.k,
                 n: l.n,
+                grouping: plan
+                    .grouping
+                    .map(|grouping| (base + plan.tables as u64, grouping)),
             },
         )?;
         if !deferred {
@@ -584,7 +635,7 @@ impl Kernel for Packed {
     fn workspace_requirement(
         &self,
         inputs: &[TensorMetadata<'_>],
-        _outputs: &[nxrt_ep_api::OutputMetadata<'_>],
+        outputs: &[nxrt_ep_api::OutputMetadata<'_>],
     ) -> Result<WorkspacePreparation> {
         let routing =
             super::packed_validation::routing_needed(inputs.get(2).map(|input| input.shape), None);
@@ -595,9 +646,16 @@ impl Kernel for Packed {
             && projects
             && let Some([rows, k]) = inputs.first().map(|input| input.shape)
         {
-            return Ok(WorkspacePreparation::Ready(q8_workspace_requirement(
-                format, *rows, *k,
-            )?));
+            // The checked geometry execution uses; never multiply raw shapes.
+            let l = nxrt_ep_api::packed_routed::packed_group_metadata_layout(
+                &self.metadata,
+                inputs,
+                outputs,
+            )?;
+            return Ok(WorkspacePreparation::Ready(
+                self.q8_workspace(format, *rows, *k, l.routes)?
+                    .requirement(*rows)?,
+            ));
         }
         Ok(WorkspacePreparation::Ready(
             super::packed_validation::requirement(routing),

@@ -725,7 +725,9 @@ fn packed_grouped_integer_arithmetic_matches_cpu_bit_for_bit() {
         ("q8_0", 2, "gguf:q5_0"),
     ] {
         for index_dtype in [DataType::Int32, DataType::Int64] {
-            for (m, n, selections) in [(1usize, 37usize, 4usize), (3, 70, 2)] {
+            // 400 routes over 5 experts take the expert-grouped tensor-core tiles on
+            // sm_80+ (several full and partial tiles per expert, partial columns).
+            for (m, n, selections) in [(1usize, 37usize, 4usize), (3, 70, 2), (200, 70, 2)] {
                 let (qk, block_bytes) = format_info(format);
                 let (groups, k) = (5usize, 2 * qk);
                 let (activations, packed, _) = random_gemm_case(format, m, k, groups * n);
@@ -767,7 +769,7 @@ fn packed_grouped_integer_arithmetic_matches_cpu_bit_for_bit() {
                         "{arithmetic} {format} {index_dtype:?} m={m} n={n} [{index}]: cuda={actual} cpu={expected}"
                     );
                 }
-                if m == 1 {
+                if m != 3 {
                     let mut bad = ids.clone();
                     bad[1] = groups as i64;
                     let mut nan = activations.clone();

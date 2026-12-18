@@ -1214,25 +1214,90 @@ __device__ __forceinline__ unsigned int q8m_0_word(const unsigned char* __restri
     return __vsub4(value, 0x08080808u);
 }
 
-// Stage Q8M_TM rows x `count` codes (a multiple of 16) from `offset`.
+// Stage Q8M_TM rows x `count` codes (a multiple of 16) from `offset`; tile row
+// r reads activation row act_s[r] (negative rows stage zeros).
 __device__ __forceinline__ void q8m_stage_codes(
     signed char* __restrict__ a_s,
     const signed char* __restrict__ codes,
     unsigned long long row_codes,
     unsigned long long offset,
     int count,
-    unsigned long long rows)
+    const long long* act_s)
 {
     for (int i = (int)threadIdx.x; i < Q8M_TM * 16; i += Q8M_THREADS) {
         const int r = i >> 4;
         const int q = i & 15;
-        const unsigned long long row = (unsigned long long)blockIdx.y * Q8M_TM + r;
+        const long long row = act_s[r];
         int4 value = make_int4(0, 0, 0, 0);
-        if (row < rows && q * 16 < count) {
-            value = *reinterpret_cast<const int4*>(codes + row * row_codes + offset + q * 16);
+        if (row >= 0 && q * 16 < count) {
+            value = *reinterpret_cast<const int4*>(
+                codes + (unsigned long long)row * row_codes + offset + q * 16);
         }
         *reinterpret_cast<int4*>(a_s + r * Q8M_PITCH + q * 16) = value;
     }
+}
+
+// Expert-sorted routes for grouped tiles; `sorted == nullptr` selects dense
+// tiles. Expert e owns routes sorted[route_offsets[e] .. route_offsets[e + 1])
+// and grid rows tile_offsets[e] .. tile_offsets[e + 1).
+struct Q8mRoutes {
+    const int* sorted;
+    const int* route_offsets;
+    const int* tile_offsets;
+    int groups;
+    int selections;
+};
+
+// Resolve the rows and weight bank of this CTA's tile: tile row r reads
+// activation row act_s[r] and writes output row out_s[r] (-1 pads). Returns
+// false for a grouped grid row past the last expert tile. `first_tile` marks
+// the CTA that reports bank-wide weight violations.
+__device__ __forceinline__ bool q8m_tile_rows(
+    long long* act_s,
+    long long* out_s,
+    const Q8mRoutes& routes,
+    const unsigned long long rows,
+    const unsigned long long bank_bytes,
+    const unsigned char** packed,
+    bool* first_tile)
+{
+    const int tile = (int)blockIdx.y;
+    if (routes.sorted == nullptr) {
+        if (threadIdx.x < Q8M_TM) {
+            const unsigned long long row = (unsigned long long)tile * Q8M_TM + threadIdx.x;
+            const long long value = row < rows ? (long long)row : -1;
+            act_s[threadIdx.x] = value;
+            out_s[threadIdx.x] = value;
+        }
+        *first_tile = tile == 0;
+        return true;
+    }
+    if (tile >= routes.tile_offsets[routes.groups]) {
+        return false;
+    }
+    // tile_offsets[lo] <= tile < tile_offsets[hi]; empty experts repeat offsets.
+    int lo = 0;
+    int hi = routes.groups;
+    while (hi - lo > 1) {
+        const int mid = (lo + hi) >> 1;
+        if (routes.tile_offsets[mid] <= tile) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    const int local = tile - routes.tile_offsets[lo];
+    const int start = routes.route_offsets[lo] + local * Q8M_TM;
+    const int count = min(Q8M_TM, routes.route_offsets[lo + 1] - start);
+    if (threadIdx.x < Q8M_TM) {
+        const int r = (int)threadIdx.x;
+        const long long route = r < count ? (long long)routes.sorted[start + r] : -1;
+        act_s[r] = route >= 0 ? route / routes.selections : -1;
+        out_s[r] = route;
+    }
+    *packed += (unsigned long long)lo * bank_bytes;
+    *first_tile = local == 0;
+    return true;
 }
 
 // m16n8k32 A fragment: rows rb..rb+15, codes kb..kb+31.
@@ -1256,9 +1321,12 @@ __device__ __forceinline__ void q8k_mma(
     float* __restrict__ output,
     const unsigned long long rows,
     const int n,
-    const int blocks)
+    const int blocks,
+    const Q8mRoutes routes)
 {
 #if __CUDA_ARCH__ >= 800
+    __shared__ long long act_s[Q8M_TM];
+    __shared__ long long out_s[Q8M_TM];
     __shared__ __align__(16) signed char a_s[Q8M_TM * Q8M_PITCH];
     __shared__ __align__(16) signed char w_s[Q8M_TN * Q8M_PITCH];
     // Q4_K/Q5_K: eight 6-bit scales and minimums; Q6_K: sixteen signed scales.
@@ -1275,8 +1343,14 @@ __device__ __forceinline__ void q8k_mma(
     const int wm = 32 * (int)(threadIdx.x >> 6);
     const int wn = 32 * (int)((threadIdx.x >> 5) & 1u);
     const int col0 = (int)blockIdx.x * Q8M_TN;
-    const unsigned long long row0 = (unsigned long long)blockIdx.y * Q8M_TM;
     const unsigned long long row_bytes = (unsigned long long)blocks * BLOCK_BYTES;
+    const unsigned char* bank = packed;
+    bool first_tile;
+    if (!q8m_tile_rows(act_s, out_s, routes, rows, (unsigned long long)n * row_bytes, &bank,
+                       &first_tile)) {
+        return;
+    }
+    __syncthreads();
     float sum[2][4][4];
 #pragma unroll
     for (int mi = 0; mi < 2; ++mi)
@@ -1289,7 +1363,7 @@ __device__ __forceinline__ void q8k_mma(
         __syncthreads();
         q8m_stage_codes(
             a_s, codes, (unsigned long long)blocks * Q8K_QK, (unsigned long long)b * Q8K_QK,
-            Q8K_QK, rows);
+            Q8K_QK, act_s);
         for (int i = (int)threadIdx.x; i < Q8M_TN * 64; i += Q8M_THREADS) {
             const int c = i >> 6;
             const int word = i & 63;
@@ -1297,7 +1371,7 @@ __device__ __forceinline__ void q8k_mma(
             unsigned int value = 0u;
             if (feature < n) {
                 value = q8m_k_word<FMT>(
-                    packed + (unsigned long long)feature * row_bytes
+                    bank + (unsigned long long)feature * row_bytes
                         + (unsigned long long)b * BLOCK_BYTES,
                     4 * word);
             }
@@ -1309,7 +1383,7 @@ __device__ __forceinline__ void q8k_mma(
             float d = 0.0f;
             float dmin = 0.0f;
             if (feature < n) {
-                const unsigned char* w = packed + (unsigned long long)feature * row_bytes
+                const unsigned char* w = bank + (unsigned long long)feature * row_bytes
                     + (unsigned long long)b * BLOCK_BYTES;
                 if (FMT == Q8K_FMT_Q6_K) {
                     for (int j = 0; j < 16; ++j) {
@@ -1336,10 +1410,11 @@ __device__ __forceinline__ void q8k_mma(
             dmin_s[c] = dmin;
         } else {
             const int r = (int)threadIdx.x - Q8M_TN;
-            const unsigned long long row = row0 + r;
-            as_s[r] = row < rows ? scales[row * blocks + b] : 0.0f;
+            const long long act = act_s[r];
+            const unsigned long long row = act >= 0 ? (unsigned long long)act : 0ull;
+            as_s[r] = act >= 0 ? scales[row * blocks + b] : 0.0f;
             for (int s = 0; s < 8; ++s) {
-                bp_s[r][s] = row < rows
+                bp_s[r][s] = act >= 0
                     ? (int)bsums[(row * blocks + b) * 16 + 2 * s]
                         + (int)bsums[(row * blocks + b) * 16 + 2 * s + 1]
                     : 0;
@@ -1444,10 +1519,10 @@ __device__ __forceinline__ void q8k_mma(
         for (int ni = 0; ni < 4; ++ni)
 #pragma unroll
             for (int r = 0; r < 4; ++r) {
-                const unsigned long long row = row0 + wm + 16 * mi + g + 8 * (r >> 1);
+                const long long row = out_s[wm + 16 * mi + g + 8 * (r >> 1)];
                 const int feature = col0 + wn + 8 * ni + 2 * t + (r & 1);
-                if (row < rows && feature < n) {
-                    output[row * (unsigned long long)n + feature] =
+                if (row >= 0 && feature < n) {
+                    output[(unsigned long long)row * (unsigned long long)n + feature] =
                         __fadd_rn(sum[mi][ni][r], bias ? bias[feature] : 0.0f);
                 }
             }
@@ -1466,7 +1541,8 @@ extern "C" __global__ void __launch_bounds__(Q8M_THREADS) NAME( \
     const int n, \
     const int blocks) \
 { \
-    q8k_mma<FMT, BYTES>(packed, codes, scales, bsums, bias, output, rows, n, blocks); \
+    q8k_mma<FMT, BYTES>(packed, codes, scales, bsums, bias, output, rows, n, blocks, \
+                        Q8mRoutes{nullptr, nullptr, nullptr, 0, 1}); \
 }
 
 Q8K_MMA_ENTRY(q8k_mma_q4_k, Q8K_FMT_Q4_K, 144)
@@ -1481,14 +1557,17 @@ __device__ __forceinline__ void q8_0_mma(
     const float* __restrict__ scales,
     const float* __restrict__ bias,
     float* __restrict__ output,
-    unsigned int* __restrict__ status,
+    unsigned int* status,
     const unsigned int status_override,
     const unsigned long long rows,
     const int n,
-    const int blocks)
+    const int blocks,
+    const Q8mRoutes routes)
 {
 #if __CUDA_ARCH__ >= 800
     constexpr int STEP_BLOCKS = Q8_STEP_VALUES / Q8_0_QK;
+    __shared__ long long act_s[Q8M_TM];
+    __shared__ long long out_s[Q8M_TM];
     __shared__ __align__(16) signed char a_s[Q8M_TM * Q8M_PITCH];
     __shared__ __align__(16) signed char w_s[Q8M_TN * Q8M_PITCH];
     __shared__ float ws_s[Q8M_TN][STEP_BLOCKS];
@@ -1500,9 +1579,15 @@ __device__ __forceinline__ void q8_0_mma(
     const int wm = 32 * (int)(threadIdx.x >> 6);
     const int wn = 32 * (int)((threadIdx.x >> 5) & 1u);
     const int col0 = (int)blockIdx.x * Q8M_TN;
-    const unsigned long long row0 = (unsigned long long)blockIdx.y * Q8M_TM;
     const unsigned long long row_bytes = (unsigned long long)blocks * BLOCK_BYTES;
     const unsigned long long row_codes = (unsigned long long)blocks * Q8_0_QK;
+    const unsigned char* bank = packed;
+    bool first_tile;
+    if (!q8m_tile_rows(act_s, out_s, routes, rows, (unsigned long long)n * row_bytes, &bank,
+                       &first_tile)) {
+        return;
+    }
+    __syncthreads();
     const int steps = (blocks + STEP_BLOCKS - 1) / STEP_BLOCKS;
     float sum[2][4][4];
 #pragma unroll
@@ -1517,7 +1602,7 @@ __device__ __forceinline__ void q8_0_mma(
         const int count = min(STEP_BLOCKS, blocks - first);
         __syncthreads();
         q8m_stage_codes(
-            a_s, codes, row_codes, (unsigned long long)first * Q8_0_QK, count * Q8_0_QK, rows);
+            a_s, codes, row_codes, (unsigned long long)first * Q8_0_QK, count * Q8_0_QK, act_s);
         for (int i = (int)threadIdx.x; i < Q8M_TN * 64; i += Q8M_THREADS) {
             const int c = i >> 6;
             const int word = i & 63;
@@ -1526,7 +1611,7 @@ __device__ __forceinline__ void q8_0_mma(
             unsigned int value = 0u;
             if (feature < n && j < count) {
                 value = q8m_0_word<FMT>(
-                    packed + (unsigned long long)feature * row_bytes
+                    bank + (unsigned long long)feature * row_bytes
                         + (unsigned long long)(first + j) * BLOCK_BYTES,
                     4 * (word & 7));
             }
@@ -1539,9 +1624,9 @@ __device__ __forceinline__ void q8_0_mma(
             float weight_scale = 0.0f;
             if (feature < n && j < count) {
                 weight_scale = q8k_half(*reinterpret_cast<const unsigned short*>(
-                    packed + (unsigned long long)feature * row_bytes
+                    bank + (unsigned long long)feature * row_bytes
                         + (unsigned long long)(first + j) * BLOCK_BYTES));
-                if (!isfinite(weight_scale) && blockIdx.y == 0) {
+                if (!isfinite(weight_scale) && first_tile) {
                     q8_report(status, status_override, Q8_NONFINITE_WEIGHT_SCALE);
                 }
             }
@@ -1550,8 +1635,10 @@ __device__ __forceinline__ void q8_0_mma(
         for (int i = (int)threadIdx.x; i < Q8M_TM * STEP_BLOCKS; i += Q8M_THREADS) {
             const int r = i / STEP_BLOCKS;
             const int j = i % STEP_BLOCKS;
-            const unsigned long long row = row0 + r;
-            as_s[r][j] = row < rows && j < count ? scales[row * blocks + first + j] : 0.0f;
+            const long long row = act_s[r];
+            as_s[r][j] = row >= 0 && j < count
+                ? scales[(unsigned long long)row * blocks + first + j]
+                : 0.0f;
         }
         __syncthreads();
 
@@ -1590,10 +1677,10 @@ __device__ __forceinline__ void q8_0_mma(
         for (int ni = 0; ni < 4; ++ni)
 #pragma unroll
             for (int r = 0; r < 4; ++r) {
-                const unsigned long long row = row0 + wm + 16 * mi + g + 8 * (r >> 1);
+                const long long row = out_s[wm + 16 * mi + g + 8 * (r >> 1)];
                 const int feature = col0 + wn + 8 * ni + 2 * t + (r & 1);
-                if (row < rows && feature < n) {
-                    output[row * (unsigned long long)n + feature] =
+                if (row >= 0 && feature < n) {
+                    output[(unsigned long long)row * (unsigned long long)n + feature] =
                         __fadd_rn(sum[mi][ni][r], bias ? bias[feature] : 0.0f);
                 }
             }
@@ -1614,9 +1701,165 @@ extern "C" __global__ void __launch_bounds__(Q8M_THREADS) NAME( \
     const int blocks) \
 { \
     q8_0_mma<FMT, BYTES>(packed, codes, scales, bias, output, status, \
-                         status_override, rows, n, blocks); \
+                         status_override, rows, n, blocks, \
+                         Q8mRoutes{nullptr, nullptr, nullptr, 0, 1}); \
 }
 
 Q8_0_MMA_ENTRY(q8_0_mma_q8_0, Q8_0_FMT_Q8_0, 34)
 Q8_0_MMA_ENTRY(q8_0_mma_q4_0, Q8_0_FMT_Q4_0, 18)
 Q8_0_MMA_ENTRY(q8_0_mma_q5_0, Q8_0_FMT_Q5_0, 22)
+
+// ---------------------------------------------------------------------------
+// Expert-grouped routed projections (tensor cores). Routes are bucketed by
+// expert on the device: a histogram, a single-CTA scan into route and tile
+// offsets, and a scatter into an expert-sorted route list. Each grid row then
+// projects up to Q8M_TM routes of one expert with the dense tile arithmetic,
+// so every output equals the per-route row kernel bit for bit whatever order
+// the scatter produced. Out-of-range expert ids write zero rows and report
+// `route_bit` into `route_status`.
+
+template<typename I>
+__device__ __forceinline__ void q8_route_histogram(
+    const I* __restrict__ indices,
+    const unsigned long long routes,
+    const int groups,
+    int* __restrict__ counts,
+    float* __restrict__ output,
+    const int n,
+    unsigned int* route_status,
+    const unsigned int route_bit)
+{
+    const unsigned long long stride = (unsigned long long)gridDim.x * blockDim.x;
+    for (unsigned long long r = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+         r < routes; r += stride) {
+        const I value = indices[r];
+        if (value < 0 || (unsigned long long)value >= (unsigned long long)groups) {
+            if (route_status) {
+                atomicOr(route_status, route_bit);
+            }
+            for (int f = 0; f < n; ++f) {
+                output[r * (unsigned long long)n + f] = 0.0f;
+            }
+            continue;
+        }
+        atomicAdd(&counts[(int)value], 1);
+    }
+}
+
+template<typename I>
+__device__ __forceinline__ void q8_route_scatter(
+    const I* __restrict__ indices,
+    const unsigned long long routes,
+    const int groups,
+    const int* __restrict__ route_offsets,
+    int* __restrict__ cursor,
+    int* __restrict__ sorted)
+{
+    const unsigned long long stride = (unsigned long long)gridDim.x * blockDim.x;
+    for (unsigned long long r = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+         r < routes; r += stride) {
+        const I value = indices[r];
+        if (value < 0 || (unsigned long long)value >= (unsigned long long)groups) {
+            continue;
+        }
+        const int e = (int)value;
+        sorted[route_offsets[e] + atomicAdd(&cursor[e], 1)] = (int)r;
+    }
+}
+
+#define Q8_ROUTE_BUCKET_ENTRIES(SUFFIX, I) \
+extern "C" __global__ void q8_route_histogram_##SUFFIX( \
+    const I* __restrict__ indices, const unsigned long long routes, const int groups, \
+    int* __restrict__ counts, float* __restrict__ output, const int n, \
+    unsigned int* route_status, const unsigned int route_bit) \
+{ \
+    q8_route_histogram<I>(indices, routes, groups, counts, output, n, route_status, route_bit); \
+} \
+extern "C" __global__ void q8_route_scatter_##SUFFIX( \
+    const I* __restrict__ indices, const unsigned long long routes, const int groups, \
+    const int* __restrict__ route_offsets, int* __restrict__ cursor, int* __restrict__ sorted) \
+{ \
+    q8_route_scatter<I>(indices, routes, groups, route_offsets, cursor, sorted); \
+}
+
+Q8_ROUTE_BUCKET_ENTRIES(i32, int)
+Q8_ROUTE_BUCKET_ENTRIES(i64, long long)
+
+// Exclusive route and tile offsets per expert; resets `counts` to zero so the
+// scatter can reuse it as its cursor. Expert counts are few, so one thread
+// scans them in order.
+extern "C" __global__ void q8_route_scan(
+    int* __restrict__ counts,
+    int* __restrict__ route_offsets,
+    int* __restrict__ tile_offsets,
+    const int groups)
+{
+    if (blockIdx.x != 0 || threadIdx.x != 0) {
+        return;
+    }
+    int routes = 0;
+    int tiles = 0;
+    for (int e = 0; e < groups; ++e) {
+        route_offsets[e] = routes;
+        tile_offsets[e] = tiles;
+        const int count = counts[e];
+        routes += count;
+        tiles += (count + Q8M_TM - 1) / Q8M_TM;
+        counts[e] = 0;
+    }
+    route_offsets[groups] = routes;
+    tile_offsets[groups] = tiles;
+}
+
+#define Q8K_GROUPED_ENTRY(NAME, FMT, BYTES) \
+extern "C" __global__ void __launch_bounds__(Q8M_THREADS) NAME( \
+    const unsigned char* __restrict__ packed, \
+    const signed char* __restrict__ codes, \
+    const float* __restrict__ scales, \
+    const short* __restrict__ bsums, \
+    float* __restrict__ output, \
+    unsigned int* status, \
+    const unsigned int status_override, \
+    const int* __restrict__ sorted, \
+    const int* __restrict__ route_offsets, \
+    const int* __restrict__ tile_offsets, \
+    const int groups, \
+    const int selections, \
+    const int n, \
+    const int blocks) \
+{ \
+    (void)status; \
+    (void)status_override; \
+    q8k_mma<FMT, BYTES>(packed, codes, scales, bsums, nullptr, output, 0ull, n, blocks, \
+                        Q8mRoutes{sorted, route_offsets, tile_offsets, groups, selections}); \
+}
+
+#define Q8_0_GROUPED_ENTRY(NAME, FMT, BYTES) \
+extern "C" __global__ void __launch_bounds__(Q8M_THREADS) NAME( \
+    const unsigned char* __restrict__ packed, \
+    const signed char* __restrict__ codes, \
+    const float* __restrict__ scales, \
+    const short* __restrict__ bsums, \
+    float* __restrict__ output, \
+    unsigned int* status, \
+    const unsigned int status_override, \
+    const int* __restrict__ sorted, \
+    const int* __restrict__ route_offsets, \
+    const int* __restrict__ tile_offsets, \
+    const int groups, \
+    const int selections, \
+    const int n, \
+    const int blocks) \
+{ \
+    (void)bsums; \
+    q8_0_mma<FMT, BYTES>(packed, codes, scales, nullptr, output, status, status_override, \
+                         0ull, n, blocks, \
+                         Q8mRoutes{sorted, route_offsets, tile_offsets, groups, selections}); \
+}
+
+Q8K_GROUPED_ENTRY(q8k_grouped_q4_k, Q8K_FMT_Q4_K, 144)
+Q8K_GROUPED_ENTRY(q8k_grouped_q5_k, Q8K_FMT_Q5_K, 176)
+Q8K_GROUPED_ENTRY(q8k_grouped_q6_k, Q8K_FMT_Q6_K, 210)
+Q8_0_GROUPED_ENTRY(q8_0_grouped_q8_0, Q8_0_FMT_Q8_0, 34)
+Q8_0_GROUPED_ENTRY(q8_0_grouped_q4_0, Q8_0_FMT_Q4_0, 18)
+Q8_0_GROUPED_ENTRY(q8_0_grouped_q5_0, Q8_0_FMT_Q5_0, 22)

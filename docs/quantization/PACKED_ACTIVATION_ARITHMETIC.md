@@ -41,7 +41,10 @@ sync-deferred runs latch `Q8_CAPTURE_ERROR_ARITHMETIC` for the request-level
 check. `PackedGroupedMatMul` quantizes each token row once and projects every
 route through its selected expert with the same row arithmetic; an
 out-of-range expert id writes a zero row and is reported like the float path
-(`PACKED_GROUPED_CAPTURE_ERROR_ROUTE` when captured or sync-deferred).
+(`PACKED_GROUPED_CAPTURE_ERROR_ROUTE` when captured or sync-deferred). On
+sm_80+ batches of at least `max(64, groups)` routes are bucketed by expert on
+the device and projected as expert-grouped tensor-core tiles with the same
+per-element arithmetic.
 
 For example, a CPU packed MatMul with Q4_0 weights uses:
 

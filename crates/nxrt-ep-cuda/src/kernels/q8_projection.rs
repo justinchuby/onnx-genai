@@ -14,7 +14,7 @@ use super::block_quantized_matmul::BlockFormat;
 use crate::error::driver_err;
 use crate::runtime::CudaRuntime;
 
-const MODULE: &str = "q8_projection_v1";
+const MODULE: &str = "q8_projection_v2";
 const SOURCE: &str = include_str!("q8_projection.cu");
 const PLANE_ALIGN: usize = 256;
 const WARPS_PER_CTA: u32 = 4;
@@ -124,6 +124,19 @@ impl Q8Format {
             Self::Q8_0 => "q8_0_mma_q8_0",
             Self::Q4_0 => "q8_0_mma_q4_0",
             Self::Q5_0 => "q8_0_mma_q5_0",
+        }
+    }
+
+    /// Expert-grouped tensor-core entry; every format shares one argument
+    /// list (`bsums` is unused by the q8_0 family).
+    fn grouped_entry(self) -> &'static str {
+        match self {
+            Self::Q4K => "q8k_grouped_q4_k",
+            Self::Q5K => "q8k_grouped_q5_k",
+            Self::Q6K => "q8k_grouped_q6_k",
+            Self::Q8_0 => "q8_0_grouped_q8_0",
+            Self::Q4_0 => "q8_0_grouped_q4_0",
+            Self::Q5_0 => "q8_0_grouped_q5_0",
         }
     }
 
@@ -368,10 +381,68 @@ pub(super) struct Q8RoutedProjection {
     pub selections: usize,
     pub k: usize,
     pub n: usize,
+    /// Expert-bucketing tables at this device address select the grouped
+    /// tensor-core tiles (see [`Q8Grouping`]); `None` runs the per-route rows.
+    pub grouping: Option<(CUdeviceptr, Q8Grouping)>,
+}
+
+/// Fewest routes that use expert-grouped tiles. Below it (decode-sized
+/// batches) the warp-per-output route kernel already reads each selected
+/// expert row once, and tile staging would dominate.
+const GROUPED_MIN_ROUTES: usize = 64;
+const ROUTE_THREADS: u32 = 256;
+const ROUTE_MAX_GRID: u64 = 4096;
+
+/// Byte offsets of the device tables that bucket routes by expert for the
+/// grouped tensor-core tiles: per-expert counts (reused as the scatter
+/// cursor), exclusive route and tile offsets, and the expert-sorted routes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Q8Grouping {
+    counts: usize,
+    route_offsets: usize,
+    tile_offsets: usize,
+    sorted: usize,
+    pub total: usize,
+}
+
+impl Q8Grouping {
+    /// The grouping tables when a routed projection of `routes` routes over
+    /// `groups` experts runs as expert-grouped tensor-core tiles: int8 MMA is
+    /// available, the batch is large enough that each expert's weights are
+    /// better read once per tile than once per route, and the worst-case tile
+    /// count (`ceil(routes / 64)` plus one partial tile per expert) fits the
+    /// grid and the kernel's 32-bit route ids.
+    pub(super) fn plan(tensor_cores: bool, routes: usize, groups: usize) -> Option<Self> {
+        let tiles = routes
+            .div_ceil(GEMM_TILE_ROWS)
+            .checked_add(groups.min(routes))?;
+        if !tensor_cores
+            || routes < GROUPED_MIN_ROUTES.max(groups)
+            || tiles > MAX_GRID_Y
+            || i32::try_from(routes).is_err()
+            || i32::try_from(groups.checked_add(1)?).is_err()
+        {
+            return None;
+        }
+        let table = |entries: usize| align(entries.checked_mul(4)?);
+        let counts = 0;
+        let route_offsets = counts + table(groups)?;
+        let tile_offsets = route_offsets + table(groups + 1)?;
+        let sorted = tile_offsets + table(groups + 1)?;
+        let total = sorted.checked_add(table(routes)?)?;
+        Some(Self {
+            counts,
+            route_offsets,
+            tile_offsets,
+            sorted,
+            total,
+        })
+    }
 }
 
 /// Quantize the activation rows once, then project every route through its
-/// expert with the row kernels' arithmetic.
+/// expert with the row kernels' arithmetic, either per route or as
+/// expert-grouped tensor-core tiles.
 pub(super) fn launch_routed(runtime: &CudaRuntime, p: &Q8RoutedProjection) -> Result<()> {
     if p.routes == 0 || p.n == 0 {
         return Ok(());
@@ -379,7 +450,11 @@ pub(super) fn launch_routed(runtime: &CudaRuntime, p: &Q8RoutedProjection) -> Re
     let f32_align = std::mem::align_of::<f32>();
     let index_align = if p.indices_i64 { 8 } else { 4 };
     let misaligned = [
-        ("packed_B", p.packed, p.format.weight_alignment(false)),
+        (
+            "packed_B",
+            p.packed,
+            p.format.weight_alignment(p.grouping.is_some()),
+        ),
         ("A", p.activation, f32_align),
         ("group_indices", p.indices, index_align),
         ("Y", p.output, f32_align),
@@ -404,6 +479,9 @@ pub(super) fn launch_routed(runtime: &CudaRuntime, p: &Q8RoutedProjection) -> Re
         p.k,
     )?;
     let blocks = p.k.div_ceil(p.format.block_values());
+    if let Some((base, grouping)) = p.grouping {
+        return launch_grouped(runtime, p, &planes, blocks, base, grouping);
+    }
     let entry = p.format.routed_entry(p.indices_i64);
     let project = runtime.nvrtc_function(MODULE, SOURCE, entry)?;
     let grid_x = u32::try_from(p.n.div_ceil(WARPS_PER_CTA as usize)).map_err(|_| {
@@ -439,6 +517,131 @@ pub(super) fn launch_routed(runtime: &CudaRuntime, p: &Q8RoutedProjection) -> Re
         builder.launch(LaunchConfig {
             grid_dim: (grid_x, grid_y, 1),
             block_dim: (WARPS_PER_CTA * 32, 1, 1),
+            shared_mem_bytes: 0,
+        })
+    }
+    .map_err(|error| driver_err(&format!("launch {entry}"), error))?;
+    Ok(())
+}
+
+/// Bucket routes by expert on the device, then run one tensor-core tile per
+/// (expert, up to 64 routes) grid row. Grid rows past the last expert tile
+/// exit immediately.
+fn launch_grouped(
+    runtime: &CudaRuntime,
+    p: &Q8RoutedProjection,
+    planes: &Q8Planes,
+    blocks: usize,
+    base: CUdeviceptr,
+    grouping: Q8Grouping,
+) -> Result<()> {
+    let at = |offset: usize| base + offset as u64;
+    let (counts, route_offsets, tile_offsets, sorted) = (
+        at(grouping.counts),
+        at(grouping.route_offsets),
+        at(grouping.tile_offsets),
+        at(grouping.sorted),
+    );
+    let routes = p.routes as u64;
+    let (groups, selections) = (
+        as_i32("groups", p.groups)?,
+        as_i32("selections", p.selections.max(1))?,
+    );
+    let (n, blocks_i32) = (as_i32("N", p.n)?, as_i32("blocks", blocks)?);
+    let suffix = if p.indices_i64 { "i64" } else { "i32" };
+    let route_grid = routes
+        .div_ceil(u64::from(ROUTE_THREADS))
+        .clamp(1, ROUTE_MAX_GRID) as u32;
+    let route_config = LaunchConfig {
+        grid_dim: (route_grid, 1, 1),
+        block_dim: (ROUTE_THREADS, 1, 1),
+        shared_mem_bytes: 0,
+    };
+    runtime.bind()?;
+    // SAFETY: the grouping tables lie inside the caller workspace, which stays
+    // owned through completion (including graph replay); the stream orders the
+    // clear before the histogram.
+    unsafe {
+        cudarc::driver::result::memset_d8_async(counts, 0, p.groups * 4, runtime.stream_ptr())
+    }
+    .map_err(|error| driver_err("clear grouped route counts", error))?;
+    let histogram_entry = format!("q8_route_histogram_{suffix}");
+    let histogram = runtime.nvrtc_function(MODULE, SOURCE, &histogram_entry)?;
+    let mut builder = runtime.stream().launch_builder(&histogram);
+    builder
+        .arg(&p.indices)
+        .arg(&routes)
+        .arg(&groups)
+        .arg(&counts)
+        .arg(&p.output)
+        .arg(&n)
+        .arg(&p.route_status)
+        .arg(&p.route_bit);
+    // SAFETY: indices and output cover every route; counts covers `groups`.
+    unsafe { builder.launch(route_config) }
+        .map_err(|error| driver_err(&format!("launch {histogram_entry}"), error))?;
+    let scan = runtime.nvrtc_function(MODULE, SOURCE, "q8_route_scan")?;
+    let mut builder = runtime.stream().launch_builder(&scan);
+    builder
+        .arg(&counts)
+        .arg(&route_offsets)
+        .arg(&tile_offsets)
+        .arg(&groups);
+    // SAFETY: the offset tables cover `groups + 1` entries.
+    unsafe {
+        builder.launch(LaunchConfig {
+            grid_dim: (1, 1, 1),
+            block_dim: (32, 1, 1),
+            shared_mem_bytes: 0,
+        })
+    }
+    .map_err(|error| driver_err("launch q8_route_scan", error))?;
+    let scatter_entry = format!("q8_route_scatter_{suffix}");
+    let scatter = runtime.nvrtc_function(MODULE, SOURCE, &scatter_entry)?;
+    let mut builder = runtime.stream().launch_builder(&scatter);
+    builder
+        .arg(&p.indices)
+        .arg(&routes)
+        .arg(&groups)
+        .arg(&route_offsets)
+        .arg(&counts)
+        .arg(&sorted);
+    // SAFETY: the sorted table covers every valid route.
+    unsafe { builder.launch(route_config) }
+        .map_err(|error| driver_err(&format!("launch {scatter_entry}"), error))?;
+
+    let entry = p.format.grouped_entry();
+    let project = runtime.nvrtc_function(MODULE, SOURCE, entry)?;
+    let grid_x = u32::try_from(p.n.div_ceil(MMA_TILE_COLS)).map_err(|_| {
+        EpError::KernelFailed(format!(
+            "integer activation grouped projection N={} exceeds CUDA gridDim.x; split the projection",
+            p.n
+        ))
+    })?;
+    let grid_y = (p.routes.div_ceil(GEMM_TILE_ROWS) + p.groups.min(p.routes)) as u32;
+    let mut builder = runtime.stream().launch_builder(&project);
+    builder
+        .arg(&p.packed)
+        .arg(&planes.codes)
+        .arg(&planes.scales)
+        .arg(&planes.bsums)
+        .arg(&p.output)
+        .arg(&p.status)
+        .arg(&p.status_override)
+        .arg(&sorted)
+        .arg(&route_offsets)
+        .arg(&tile_offsets)
+        .arg(&groups)
+        .arg(&selections)
+        .arg(&n)
+        .arg(&blocks_i32);
+    // SAFETY: the bank holds `groups` experts of N weight rows; the bucketing
+    // tables were produced above on this stream; `Q8Grouping::plan` bounded
+    // the worst-case tile count by the grid limit.
+    unsafe {
+        builder.launch(LaunchConfig {
+            grid_dim: (grid_x, grid_y, 1),
+            block_dim: (GEMM_THREADS, 1, 1),
             shared_mem_bytes: 0,
         })
     }
@@ -732,6 +935,112 @@ mod tests {
         unsafe {
             runtime.free_raw(activation_ptr).unwrap();
             runtime.free_raw(bias_ptr).unwrap();
+        }
+    }
+
+    /// Tensor-core tile throughput at a MoE prefill projection shape
+    /// (M=2048, K=2048, N=1792, Q4_K). `Q8_PROBE_DEFINES` (comma-separated)
+    /// prepends `#define`s to compile an experiment variant.
+    #[test]
+    #[ignore = "timing probe; run on an idle sm_80+ GPU with --ignored --nocapture"]
+    fn q8_mma_tile_throughput_probe() {
+        let Some((_provider, runtime)) = crate::test_support::maybe_native_runtime() else {
+            return;
+        };
+        let (rows, k, n) = (2048usize, 2048usize, 1792usize);
+        let format = Q8Format::Q4K;
+        let blocks = k / 256;
+        let mut state = 0x1234_5678_9abc_def1u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let activation: Vec<u8> = (0..rows * k)
+            .flat_map(|_| ((next() % 2001) as f32 / 500.0 - 2.0).to_ne_bytes())
+            .collect();
+        let mut packed = vec![0u8; n * blocks * 144];
+        for (i, byte) in packed.iter_mut().enumerate() {
+            *byte = if i % 144 < 4 { 0x30 } else { next() as u8 };
+        }
+        let alloc = |bytes: &[u8]| {
+            let ptr = runtime.alloc_raw(bytes.len()).unwrap();
+            // SAFETY: the fresh allocation covers `bytes`.
+            unsafe { runtime.htod(bytes, ptr).unwrap() };
+            ptr
+        };
+        let (activation_ptr, packed_ptr) = (alloc(&activation), alloc(&packed));
+        let layout = Q8Layout::new(format, rows, k).unwrap();
+        let workspace = runtime.alloc_raw(layout.total).unwrap();
+        let output = runtime.alloc_raw(rows * n * 4).unwrap();
+        let planes = launch_quantize(
+            &runtime,
+            format,
+            activation_ptr,
+            workspace,
+            &layout,
+            workspace,
+            0,
+            rows,
+            k,
+        )
+        .unwrap();
+        let defines = std::env::var("Q8_PROBE_DEFINES").unwrap_or_default();
+        let source: String = defines
+            .split(',')
+            .filter(|d| !d.is_empty())
+            .map(|d| format!("#define {d} 1\n"))
+            .chain(std::iter::once(SOURCE.to_owned()))
+            .collect();
+        let module = format!("q8_probe_{}", defines.replace(',', "_"));
+        let source: &'static str = Box::leak(source.into_boxed_str());
+        let module: &'static str = Box::leak(module.into_boxed_str());
+        let function = runtime
+            .nvrtc_function(module, source, format.mma_entry())
+            .unwrap();
+        let (null, rows_u64, n_i32, blocks_i32) = (0u64, rows as u64, n as i32, blocks as i32);
+        let run = |iterations: usize| {
+            for _ in 0..iterations {
+                let mut builder = runtime.stream().launch_builder(&function);
+                builder
+                    .arg(&packed_ptr)
+                    .arg(&planes.codes)
+                    .arg(&planes.scales)
+                    .arg(&planes.bsums)
+                    .arg(&null)
+                    .arg(&output)
+                    .arg(&rows_u64)
+                    .arg(&n_i32)
+                    .arg(&blocks_i32);
+                // SAFETY: arguments match the dense tensor-core entry.
+                unsafe {
+                    builder.launch(LaunchConfig {
+                        grid_dim: (
+                            n.div_ceil(MMA_TILE_COLS) as u32,
+                            rows.div_ceil(GEMM_TILE_ROWS) as u32,
+                            1,
+                        ),
+                        block_dim: (GEMM_THREADS, 1, 1),
+                        shared_mem_bytes: 0,
+                    })
+                }
+                .unwrap();
+            }
+            runtime.drain_for_unmap().unwrap();
+        };
+        run(20);
+        let iterations = 100;
+        let start = std::time::Instant::now();
+        run(iterations);
+        let ms = start.elapsed().as_secs_f64() * 1e3 / iterations as f64;
+        let tops = 2.0 * (rows * k * n) as f64 / (ms * 1e-3) / 1e12;
+        eprintln!("q8 mma Q4_K M={rows} K={k} N={n} [{defines}]: {ms:.3} ms/call, {tops:.1} TOPS");
+        // SAFETY: every allocation is live and unused from here on.
+        unsafe {
+            for ptr in [activation_ptr, packed_ptr, workspace, output] {
+                runtime.free_raw(ptr).unwrap();
+            }
         }
     }
 }
