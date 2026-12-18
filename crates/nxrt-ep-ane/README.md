@@ -770,14 +770,23 @@ external arrivals and installs no scheduling barrier in the HTTP server.
 `max_first_token_ms` and `max_decode_gap_ms` limit warm medians over `runs`.
 First-token time includes queueing, prefill and handoff. For decode, each
 request contributes its longest interval between consecutive predictions.
-Set `large["max_observed_decode_gap_ms"] = 10` to reject even one measured
-interval above 10 ms in any tested arrival schedule. The peak limit can
-stand alone or accompany a tighter median limit. Both gap limits require
-positive `decode_steps`. These are engine times. SSE buffering and network
-overhead can change the gaps clients observe. These limits filter calibration candidates
-before ranking by round time and optional setup cost. The probe checks
-the limits again over `runs` validation rounds and emits no plan if
-validation fails. A median limit does not bound every individual request.
+Set `small["max_observed_first_token_ms"] = 180` to reject a route if
+even one measured first token takes longer than 180 ms in any tested
+arrival schedule. Use `large["max_observed_decode_gap_ms"] = 10` for the
+same check on decode intervals. Each peak limit can stand alone or
+accompany a tighter median limit. Both gap limits require positive
+`decode_steps`. The `latency_check` records include medians and observed
+peaks. Leave room for HTTP overhead when choosing an engine budget.
+The maximum over a few warm rounds cannot guarantee future client latency.
+
+The probe checks these limits before ranking by round time and optional
+setup cost, then again over `runs` rounds with fresh sessions. By default
+it reopens only the winner. Set `plan["drift_search"]["max_validation_candidates"] = 3`
+to try up to three distinct placements in cost order if validation misses
+a latency limit. Only placements that cleared calibration and the original
+pipeline margin qualify. A rejection logs `validation_rank` and
+`rejected_placement`. Execution errors and prediction mismatches during
+validation still stop the search. No plan is emitted if none passes.
 
 `whole_reference` requires all models to be eligible for simultaneous
 whole Drift sessions within the search limits. It runs that candidate
@@ -979,8 +988,11 @@ latency measurements. A guard must dispatch ANE and clear the same gain
 and latency checks for that length. Otherwise its score uses the whole
 Drift cost there. If neither route meets the limits, the candidate fails.
 The probe ranks placements by the weighted mean of those costs plus any
-amortized setup charge counted once. A pipeline cut must also clear the
-gain threshold across the mix.
+amortized setup charge counted once. A full guarded prefill must beat the
+best feasible unguarded placement without cuts by the configured margin
+across the mix. A pipeline cut must then clear the same margin against
+the best remaining alternative without cuts. These checks keep a win on
+one rare length from funding a second executor for the whole workload.
 
 The probe reopens the winner and validates all inputs, including those
 that stay on Drift. The longest approved guard length becomes
@@ -1008,8 +1020,8 @@ Supply strictly increasing positive worker counts within host parallelism.
 Each budget starts a fresh process to initialize both pools before opening
 sessions. At each width the probe ranks placements by the same latency
 and setup costs as a fixed-width run. It stops at the first budget whose
-winner validates. If the winner fails latency validation the probe moves
-to the next width without reopening runners-up. Model load or execution
+placement validates. Each width has its own `max_validation_candidates`
+budget. Once it is exhausted the probe moves to the next width. Model load or execution
 errors stop the search. An exhausted search returns an error and emits
 no deployable plan. Only save the last JSON line on successful exit.
 

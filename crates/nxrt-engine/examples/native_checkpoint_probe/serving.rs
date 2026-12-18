@@ -48,6 +48,8 @@ struct DriftSearch {
     eligible: Vec<usize>,
     max_sessions: NonZeroUsize,
     max_candidates: NonZeroUsize,
+    /// Bound the number of distinct calibrated placements reopened per CPU budget.
+    max_validation_candidates: Option<NonZeroUsize>,
     #[serde(default)]
     include_split: bool,
     /// Omit Host-only routes when every eligible model needs a plugin decoder.
@@ -538,6 +540,7 @@ struct Model {
     decode_steps: usize,
     expected_requests: NonZeroU64,
     max_first_token_ms: Option<NonZeroU64>,
+    max_observed_first_token_ms: Option<NonZeroU64>,
     max_decode_gap_ms: Option<NonZeroU64>,
     max_observed_decode_gap_ms: Option<NonZeroU64>,
     setup_us_per_region: Option<u64>,
@@ -1296,22 +1299,27 @@ impl LatencySamples {
         let first = median(&mut self.first);
         let gap = median(&mut self.gaps);
         // median sorts the trials. Check the slowest one independently.
-        let peak = self.gaps[self.gaps.len() - 1];
+        let peak_first = self.first[self.first.len() - 1];
+        let peak_gap = self.gaps[self.gaps.len() - 1];
         let pass = model
             .max_first_token_ms
             .is_none_or(|limit| first <= limit.get() as f64)
+            && model
+                .max_observed_first_token_ms
+                .is_none_or(|limit| peak_first <= limit.get() as f64)
             && model
                 .max_decode_gap_ms
                 .is_none_or(|limit| gap <= limit.get() as f64)
             && model
                 .max_observed_decode_gap_ms
-                .is_none_or(|limit| peak <= limit.get() as f64);
+                .is_none_or(|limit| peak_gap <= limit.get() as f64);
         println!(
             "{}",
             json!({
                 "latency_check":phase,"model":index,"schedule":schedule,
                 "median_first_token_ms":first,"median_worst_gap_ms":gap,
-                "observed_decode_gap_ms":peak,"max_observed_decode_gap_ms":model.max_observed_decode_gap_ms,
+                "observed_first_token_ms":peak_first,"max_observed_first_token_ms":model.max_observed_first_token_ms,
+                "observed_decode_gap_ms":peak_gap,"max_observed_decode_gap_ms":model.max_observed_decode_gap_ms,
                 "max_first_token_ms":model.max_first_token_ms,"max_decode_gap_ms":model.max_decode_gap_ms,
                 "eligible":pass
             })
@@ -1341,18 +1349,54 @@ struct Score {
 
 // Compare cuts once against the best feasible alternative. Latency or
 // correctness failures have already removed infeasible baselines.
-fn choose_placement(scores: Vec<(Placement, Score)>, margin: f64) -> Option<(Placement, Score)> {
-    let baseline = scores
-        .iter()
-        .filter(|(p, _)| p.cuts.is_empty())
-        .map(|(_, score)| score.total())
-        .min_by(f64::total_cmp);
-    scores
-        .into_iter()
-        .filter(|(p, score)| {
-            p.cuts.is_empty() || baseline.is_none_or(|ms| score.total() < ms * (1. - margin / 100.))
-        })
-        .min_by(|a, b| a.1.total().total_cmp(&b.1.total()))
+fn ranked_placements(
+    mut scores: Vec<(Placement, Score)>,
+    margin: f64,
+) -> impl Iterator<Item = (Placement, Score)> {
+    // Compare each more expensive execution strategy with the best
+    // surviving alternative. Reopening a runner-up never relaxes a gate.
+    let mut require_gain = |baseline: fn(&Placement) -> bool, candidate: fn(&Placement) -> bool| {
+        let best = scores
+            .iter()
+            .filter(|(p, _)| baseline(p))
+            .map(|(_, score)| score.total())
+            .min_by(f64::total_cmp);
+        if let Some(ms) = best {
+            scores.retain(|(p, score)| !candidate(p) || score.total() < ms * (1. - margin / 100.));
+        }
+    };
+    // A full guarded prefill also retains an alternate executor. A gain
+    // on one rare length need not justify it across the prompt mix.
+    #[cfg(feature = "ane")]
+    require_gain(
+        |p| p.cuts.is_empty() && p.decode_guard.is_none(),
+        |p| p.cuts.is_empty() && !p.guarded_rows.is_empty(),
+    );
+    require_gain(|p| p.cuts.is_empty(), |p| !p.cuts.is_empty());
+    scores.sort_by(|a, b| a.1.total().total_cmp(&b.1.total()));
+    scores.into_iter()
+}
+
+fn validate_ranked(
+    ranked: impl Iterator<Item = (Placement, Score)>,
+    limit: NonZeroUsize,
+    mut validate: impl FnMut(&Placement, &Score) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    let mut last = NoPlacement("no measured placement passed prediction and latency checks").into();
+    for (index, (placement, score)) in ranked.take(limit.get()).enumerate() {
+        match validate(&placement, &score) {
+            Err(error) if error.is::<NoPlacement>() => {
+                println!(
+                    "{}",
+                    json!({"validation_rank": index+1, "rejected_placement":placement,
+                                      "reason":error.to_string()})
+                );
+                last = error;
+            }
+            result => return result,
+        }
+    }
+    Err(last)
 }
 
 impl Score {
@@ -1481,6 +1525,7 @@ fn validate_latency(
 ) -> anyhow::Result<()> {
     let constrained = config.models.iter().any(|m| {
         m.max_first_token_ms.is_some()
+            || m.max_observed_first_token_ms.is_some()
             || m.max_decode_gap_ms.is_some()
             || m.max_observed_decode_gap_ms.is_some()
     });
@@ -1726,11 +1771,15 @@ fn run_budget(config: Config) -> anyhow::Result<()> {
         );
         scores.push((drift, score));
     }
-    if let Some(_search) = &config.drift_search {
-        let margin = _search.min_pipeline_gain_percent.unwrap_or(3.);
-        let (drift, selected) = choose_placement(scores, margin).ok_or(NoPlacement(
-            "no measured placement passed prediction and latency checks",
-        ))?;
+    let Some(search) = &config.drift_search else {
+        return Ok(());
+    };
+    let margin = search.min_pipeline_gain_percent.unwrap_or(3.);
+    let ranked = ranked_placements(scores, margin);
+    let limit = search
+        .max_validation_candidates
+        .unwrap_or(NonZeroUsize::MIN);
+    let reopen = |drift: &Placement, selected: &Score| {
         println!(
             "{}",
             selected.report(
@@ -1738,17 +1787,17 @@ fn run_budget(config: Config) -> anyhow::Result<()> {
                 config.arrival_mix()
             )
         );
-        let config = config.for_candidate(&drift);
+        let config = config.for_candidate(drift);
         // Reopen only the chosen sessions. No candidate KV or program pool
         // may leak into the validation workload.
         #[cfg(feature = "ane")]
-        let deployed = drift.with_adaptive(&_search.adaptive_prefill);
+        let deployed = drift.with_adaptive(&search.adaptive_prefill);
         #[cfg(not(feature = "ane"))]
         let deployed = drift.clone();
-        if deployed != drift {
+        if &deployed != drift {
             // Validate the winning primary before opening the additional
             // Host executors and ranking their regions under the same cap.
-            with_workers(&config, &drift, false, |workers, _, _, _| {
+            with_workers(&config, drift, false, |workers, _, _, _| {
                 for &schedule in &selected.schedules {
                     trial(workers, schedule, "primary_validation", 0, &mut reference)?;
                 }
@@ -1791,7 +1840,7 @@ fn run_budget(config: Config) -> anyhow::Result<()> {
                 if deployed
                     .decode_only
                     .iter()
-                    .any(|i| _search.adaptive_prefill.contains(i))
+                    .any(|i| search.adaptive_prefill.contains(i))
                 {
                     // Simultaneous starts measure throughput. Compare live
                     // primary latency against a warm, uncontended alternate.
@@ -1815,9 +1864,9 @@ fn run_budget(config: Config) -> anyhow::Result<()> {
                 }
                 Ok(())
             },
-        )?;
-    }
-    Ok(())
+        )
+    };
+    validate_ranked(ranked, limit, reopen)
 }
 
 fn with_workers<T>(
@@ -1991,6 +2040,7 @@ mod tests {
             decode_steps: 4,
             expected_requests: NonZeroU64::new(expected_requests).unwrap(),
             max_first_token_ms: None,
+            max_observed_first_token_ms: None,
             max_decode_gap_ms: None,
             max_observed_decode_gap_ms: None,
             setup_us_per_region: None,
@@ -2111,6 +2161,7 @@ mod tests {
             drift_search: None,
         };
         config.models[0].max_first_token_ms = NonZeroU64::new(100);
+        config.models[0].max_observed_first_token_ms = NonZeroU64::new(125);
         config.validate_cores(cores(4))?;
         assert!(config.validate_cores(cores(3)).is_err());
         config.cpu_core_candidates.reverse();
@@ -2125,6 +2176,10 @@ mod tests {
         worker.validate_cores(cores(4))?;
         assert_eq!(worker.cpu_cores, Some(cores(2)));
         assert_eq!(worker.models[0].max_first_token_ms, NonZeroU64::new(100));
+        assert_eq!(
+            worker.models[0].max_observed_first_token_ms,
+            NonZeroU64::new(125)
+        );
         Ok(())
     }
 
@@ -2194,38 +2249,108 @@ mod tests {
         assert!(slots[1].is_empty());
     }
 
+    fn scored_cut(cut: usize, workload_ms: f64, setup_ms: f64) -> (Placement, Score) {
+        let mut plan = Placement::default();
+        if let Some(layer) = NonZeroUsize::new(cut) {
+            plan.cuts.push((0, layer));
+        }
+        (
+            plan,
+            Score {
+                schedules: vec![Schedule::Concurrent],
+                workload_ms,
+                setup_ms,
+            },
+        )
+    }
+
     #[test]
     fn pipeline_margin_uses_the_best_feasible_alternative_with_setup() {
-        let trial = |cut: usize, workload_ms, setup_ms| {
-            let mut plan = Placement::default();
-            if let Some(layer) = NonZeroUsize::new(cut) {
-                plan.cuts.push((0, layer));
-            }
-            (
-                plan,
-                Score {
-                    schedules: vec![Schedule::Concurrent],
-                    workload_ms,
-                    setup_ms,
-                },
-            )
-        };
         let measure = |ms| {
-            choose_placement(
+            ranked_placements(
                 vec![
-                    trial(0, 120., 0.),
-                    trial(0, 100., 0.),
-                    trial(1, ms, 2.),
-                    trial(2, ms, 1.),
+                    scored_cut(0, 120., 0.),
+                    scored_cut(0, 100., 0.),
+                    scored_cut(1, ms, 2.),
+                    scored_cut(2, ms, 1.),
                 ],
                 3.,
             )
+            .next()
             .unwrap()
             .0
         };
         assert!(measure(96.).cuts.is_empty());
         assert_eq!(measure(95.).cut(0).unwrap().get(), 2);
-        assert!(choose_placement(vec![trial(1, 120., 0.)], 3.).is_some());
+        assert!(
+            ranked_placements(vec![scored_cut(1, 120., 0.)], 3.)
+                .next()
+                .is_some()
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "ane")]
+    fn full_guard_must_pay_for_itself_across_weighted_prompts() {
+        let guard = |cost| {
+            let (mut p, score) = scored_cut(0, cost, 1.);
+            p.decode_guard = Some(0);
+            p.guarded_rows.push(NonZeroUsize::new(84).unwrap());
+            (p, score)
+        };
+        let ranked = ranked_placements(
+            vec![
+                guard(96.),
+                guard(94.),
+                scored_cut(0, 100., 0.),
+                scored_cut(2, 94., 0.),
+            ],
+            3.,
+        );
+        // The 97 ms guard misses the strict margin. The 94 ms cut
+        // cannot beat the admitted 95 ms full guard by 3%.
+        assert_eq!(
+            ranked.map(|(_, score)| score.total()).collect::<Vec<_>>(),
+            [95., 100.]
+        );
+    }
+
+    #[test]
+    fn reopen_in_cost_order_only_after_latency_rejection() {
+        let ranked = || {
+            ranked_placements(
+                vec![
+                    scored_cut(0, 100., 0.),
+                    scored_cut(2, 98., 0.),
+                    scored_cut(1, 80., 0.),
+                ],
+                3.,
+            )
+        };
+        let mut attempts = vec![];
+        let mut validate = |p: &Placement, _: &Score| {
+            attempts.push(p.cut(0));
+            if p.cuts.is_empty() {
+                Ok(())
+            } else {
+                Err(NoPlacement("latency").into())
+            }
+        };
+        assert!(
+            validate_ranked(ranked(), NonZeroUsize::MIN, &mut validate)
+                .unwrap_err()
+                .is::<NoPlacement>()
+        );
+        validate_ranked(ranked(), NonZeroUsize::new(2).unwrap(), validate).unwrap();
+        assert_eq!(attempts, [NonZeroUsize::new(1), NonZeroUsize::new(1), None]);
+        let mut count = 0;
+        let error = validate_ranked(ranked(), NonZeroUsize::new(2).unwrap(), |_, _| {
+            count += 1;
+            anyhow::bail!("device failure")
+        })
+        .unwrap_err();
+        assert_eq!(count, 1);
+        assert_eq!(error.to_string(), "device failure");
     }
 
     #[test]
@@ -2375,6 +2500,7 @@ mod tests {
                 eligible,
                 max_sessions: NonZeroUsize::new(limit).unwrap(),
                 max_candidates: NonZeroUsize::new(candidates).unwrap(),
+                max_validation_candidates: None,
                 include_split: false,
                 require_drift_decode: false,
                 min_pipeline_gain_percent: None,
@@ -2829,6 +2955,33 @@ mod tests {
         assert_eq!((first, second), (0, 1));
         assert!(arrival >= finish);
         Ok(())
+    }
+
+    #[test]
+    fn peak_first_token_is_independent_of_the_median_and_decode_steps() {
+        let mut m = model(1);
+        m.decode_steps = 0;
+        let mut samples = LatencySamples::default();
+        for prefill_ms in [12., 25., 11.] {
+            samples.record(&Measure {
+                guard_alternate: None,
+                queue_ms: 2.,
+                prefill_ms,
+                handoff_ms: 3.,
+                decode_ms: 0.,
+                worst_gap_ms: 0.,
+                predicted: vec![1],
+            });
+        }
+        let mut meets = |m: &Model| samples.meets(m, 0, Schedule::Concurrent, "test");
+        m.max_first_token_ms = NonZeroU64::new(17);
+        assert!(meets(&m));
+        m.max_observed_first_token_ms = NonZeroU64::new(29);
+        assert!(!meets(&m));
+        m.max_first_token_ms = None;
+        assert!(!meets(&m));
+        m.max_observed_first_token_ms = NonZeroU64::new(30);
+        assert!(meets(&m));
     }
 
     #[test]
