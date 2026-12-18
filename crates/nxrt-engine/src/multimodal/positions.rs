@@ -13,7 +13,9 @@ const AXES: usize = 3;
 pub enum MropeSpan {
     /// Text tokens, including the model's actual media start/end tokens.
     Text(NonZeroUsize),
-    /// One projected still image, in raster order of its merged grid.
+    /// One complete projected still image, in raster order of its merged grid.
+    /// To split execution inside the image, plan the full span once and slice
+    /// each axis of its position IDs. Never replan the remaining image rows.
     StillImage(ImageGridPlan),
     /// Standalone audio with an already resolved, exact projector row count.
     ProjectedAudio(NonZeroUsize),
@@ -65,32 +67,43 @@ impl MropeCursor {
             !spans.is_empty(),
             "MRoPE position planning needs at least one nonempty decoder span"
         );
-        let continuation = spans.iter().try_fold(self, |cursor, &span| {
+        let continuation = spans.iter().enumerate().try_fold(self, |cursor, (index, &span)| {
             let (rows, steps) = span.extents();
-            let kv_rows = cursor
-                .kv_rows
-                .checked_add(rows)
-                .context("MRoPE physical decoder row count overflows; reduce the media or text")?;
+            let span_shape = [AXES, 1, rows];
+            let kv_rows = cursor.kv_rows.checked_add(rows).with_context(|| {
+                format!(
+                    "MRoPE span {index} {span:?} with position shape {span_shape:?} overflows the physical decoder row count after {} KV rows; reduce the media or text",
+                    cursor.kv_rows,
+                )
+            })?;
             ensure!(
                 kv_rows <= max_kv_rows.get(),
-                "MRoPE requires {kv_rows} physical decoder rows, above the {}-row KV budget; reduce the media or text",
+                "MRoPE span {index} {span:?} with position shape {span_shape:?} requires {kv_rows} physical decoder rows, above the {}-row KV budget; reduce the media or text",
                 max_kv_rows.get()
             );
+            i64::try_from(kv_rows).with_context(|| {
+                format!(
+                    "MRoPE span {index} {span:?} with position shape {span_shape:?} would exceed INT64 at {kv_rows} physical decoder rows; reduce the media or text",
+                )
+            })?;
             Ok(MropeCursor {
                 kv_rows,
                 // Every span advances at most as many rotary positions as KV rows.
                 next_rotary: cursor.next_rotary + steps,
             })
         })?;
-        i64::try_from(continuation.kv_rows)
-            .context("MRoPE physical decoder row count exceeds INT64; reduce the media or text")?;
         let rows = continuation.kv_rows - self.kv_rows;
-        let elements = rows.checked_mul(AXES).context(
-            "MRoPE coordinate tensor extent exceeds addressable memory; reduce the media or text",
-        )?;
+        let shape = [AXES, 1, rows];
+        let elements = rows.checked_mul(AXES).with_context(|| {
+            format!("MRoPE position tensor shape {shape:?} for {} spans exceeds addressable memory; reduce the media or text", spans.len())
+        })?;
         let mut ids = Vec::new();
-        ids.try_reserve_exact(elements)
-            .context("allocate MRoPE coordinates; reduce the media or text")?;
+        ids.try_reserve_exact(elements).with_context(|| {
+            format!(
+                "allocate MRoPE position tensor shape {shape:?} ({elements} INT64 coordinates across {} spans); reduce the media or text or free Host memory",
+                spans.len(),
+            )
+        })?;
         ids.resize(elements, 0);
         let (temporal, spatial) = ids.split_at_mut(rows);
         let (height, width) = spatial.split_at_mut(rows);
@@ -117,7 +130,7 @@ impl MropeCursor {
 
         Ok(MropePositions {
             ids,
-            shape: [AXES, 1, rows],
+            shape,
             continuation,
         })
     }
@@ -246,6 +259,43 @@ mod tests {
     }
 
     #[test]
+    fn mrope_span_boundary_append_matches_one_shot_with_two_images() {
+        let spans = [
+            MropeSpan::Text(count(3)),
+            image((112, 84)),
+            MropeSpan::Text(count(2)),
+            MropeSpan::ProjectedAudio(count(2)),
+            MropeSpan::Text(count(2)),
+            MropeSpan::Text(count(1)),
+            image((56, 140)),
+            MropeSpan::Text(count(2)),
+        ];
+        let budget = count(34);
+        let start = MropeCursor::default();
+        let whole = start.append(&spans, budget).unwrap();
+        let prefix = start.append(&spans[..5], budget).unwrap();
+        assert_eq!(prefix.continuation().kv_rows(), 21);
+        assert_eq!(prefix.continuation().next_rotary_position(), 13);
+        let suffix = prefix.continuation().append(&spans[5..], budget).unwrap();
+        assert_eq!(suffix.shape(), [3, 1, 13]);
+        assert_eq!(
+            suffix.ids()[1],
+            14,
+            "second image starts after its BOS at the rotary cursor"
+        );
+        let stitched: Vec<_> = prefix
+            .ids()
+            .chunks_exact(21)
+            .zip(suffix.ids().chunks_exact(13))
+            .flat_map(|(before, after)| before.iter().chain(after).copied())
+            .collect();
+        assert_eq!(whole.ids(), stitched);
+        assert_eq!(whole.continuation(), suffix.continuation());
+        assert_eq!(whole.continuation().kv_rows(), 34);
+        assert_eq!(whole.continuation().next_rotary_position(), 21);
+    }
+
+    #[test]
     fn mrope_continuation_admits_physical_rows_not_rotary_positions() {
         let prefix = MropeCursor::default()
             .append(&[image((112, 84))], count(12))
@@ -260,10 +310,13 @@ mod tests {
             error.to_string().contains("13 physical decoder rows"),
             "{error}"
         );
+        let Err(error) = cursor.append(&[MropeSpan::Text(count(usize::MAX))], count(13)) else {
+            panic!("physical row overflow must fail before building position IDs");
+        };
+        let detail = error.to_string();
         assert!(
-            cursor
-                .append(&[MropeSpan::Text(count(usize::MAX))], count(13))
-                .is_err()
+            detail.contains("span 0 Text") && detail.contains(&format!("[3, 1, {}]", usize::MAX)),
+            "{error:#}"
         );
         assert!(cursor.append(&[], count(13)).is_err());
         let recovered = cursor
