@@ -2264,7 +2264,7 @@ mod tests {
 
     #[test]
     fn provider_save_and_load_ep_context_round_trip() {
-        let (rt, _) = mock_runtime(
+        let (rt, telemetry) = mock_runtime(
             QnnConfig::htp().with_htp(|h| h.performance_mode = HtpPerformanceMode::Disabled),
             false,
             false,
@@ -2275,7 +2275,7 @@ mod tests {
         let parts = partition_graph(&shared, &g, None, false).unwrap();
         let _k = compile_partition(&shared, &g, None, &parts[0], "ctx_g".into()).unwrap();
 
-        let ep = QnnExecutionProvider::with_shared_context(shared, None);
+        let mut ep = QnnExecutionProvider::with_shared_context(shared, None);
         assert_eq!(ep.name(), "qnn_htp_ep");
         assert!(ep.context_source_keys().contains(&"QnnHtp".to_string()));
         let saved = ep.save_context().unwrap();
@@ -2285,6 +2285,45 @@ mod tests {
         ep.load_context(&saved).unwrap();
         let reloaded = ep.shared_context().unwrap();
         assert!(reloaded.retrieve_graph("ctx_g").is_ok());
+
+        let group = nxrt_ep_api::SharedWeightGroup::new("restored-qnn");
+        ep.attach_shared_weight_group(&group).unwrap();
+        let sibling = QnnExecutionProvider::new(QnnConfig::htp());
+        sibling.attach_shared_weight_group(&group).unwrap();
+        assert!(Arc::ptr_eq(&sibling.shared_context().unwrap(), &reloaded));
+
+        let err = ep.load_context(&saved).unwrap_err().to_string();
+        assert!(err.contains("restore the context before joining"), "{err}");
+        assert_eq!(telemetry.lock().unwrap().contexts_from_binary, 1);
+        ep.shutdown().unwrap();
+        assert!(Arc::ptr_eq(&ep.shared_context().unwrap(), &reloaded));
+    }
+
+    #[test]
+    fn shared_weight_group_rejects_a_different_qnn_context() {
+        let (rt, _) = mock_runtime(QnnConfig::htp(), false, false, false);
+        let canonical = QnnSharedContext::new(Arc::clone(&rt)).unwrap();
+        let other = QnnSharedContext::new(rt).unwrap();
+        let first = QnnExecutionProvider::with_shared_context(canonical, Some("ar64"));
+        let conflicting =
+            QnnExecutionProvider::with_shared_context(Arc::clone(&other), Some("ar1"));
+        let group = nxrt_ep_api::SharedWeightGroup::new("qnn-conflict");
+
+        first.attach_shared_weight_group(&group).unwrap();
+        let err = conflicting
+            .attach_shared_weight_group(&group)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("qnn-conflict"), "{err}");
+        assert!(err.contains("already owns a different context"), "{err}");
+        assert!(Arc::ptr_eq(&conflicting.shared_context().unwrap(), &other));
+        assert_eq!(group.active_session_count(), 1);
+        assert_eq!(
+            group.ep_context_profiles(&first.shared_weight_namespace(), "qnn_shared_context"),
+            ["ar64"]
+        );
+        drop(first);
+        assert_eq!(group.stats().ep_shared_contexts, 0);
     }
 
     #[test]
@@ -2292,7 +2331,7 @@ mod tests {
     fn session_builder_runs_qnn_execution_provider_end_to_end() {
         // Verify full `nxrt_session::SessionBuilder` integration using two
         // sessions sharing ONE `QnnSharedContext`!
-        let (rt, _) = mock_runtime(QnnConfig::htp(), false, false, false);
+        let (rt, telemetry) = mock_runtime(QnnConfig::htp(), false, false, false);
         let shared = QnnSharedContext::new(rt).unwrap();
 
         let w = vec![1.0f32, 2.0, 3.0, 4.0];
@@ -2305,23 +2344,27 @@ mod tests {
             Arc::clone(&shared),
             Some("prefill"),
         ));
-        let ep_decode = Arc::new(QnnExecutionProvider::with_shared_context(
-            Arc::clone(&shared),
-            Some("decode"),
+        let ep_decode = Arc::new(QnnExecutionProvider::new(
+            QnnConfig::htp().with_graph_name_prefix("decode"),
         ));
+        let group = nxrt_ep_api::SharedWeightGroup::new("qnn-profiles");
 
         let weights = Arc::new(nxrt_loader::WeightStore::default());
         let mut sess_prefill = nxrt_session::SessionBuilder::new()
             .execution_provider(ep_prefill)
+            .weight_sharing_group(&group)
             .model_graph(g_prefill, Arc::clone(&weights))
             .build()
             .unwrap();
         let mut sess_decode = nxrt_session::SessionBuilder::new()
             .execution_provider(ep_decode)
+            .weight_sharing_group(&group)
             .model_graph(g_decode, weights)
             .build()
             .unwrap();
 
+        assert_eq!(telemetry.lock().unwrap().context_created, 1);
+        assert_eq!(group.stats().ep_shared_contexts, 1);
         assert_eq!(shared.stats().unique_weights, 2);
         assert_eq!(shared.stats().deduplicated_weight_hits, 2);
 
@@ -2335,6 +2378,10 @@ mod tests {
             nxrt_session::Tensor::from_f32(&[1, 2, 2], &[1.0, 0.0, 0.0, 1.0]).unwrap();
         let out_prefill = sess_prefill.run(&[("x", &inp_prefill)]).unwrap();
         assert_eq!(out_prefill[0].to_vec_f32(), vec![11.0, 22.0, 13.0, 24.0]);
+        drop((out_prefill, sess_prefill));
+        assert_eq!(group.stats().ep_shared_contexts, 1);
+        drop((out_decode, sess_decode));
+        assert_eq!(group.stats().ep_shared_contexts, 0);
     }
 
     #[test]

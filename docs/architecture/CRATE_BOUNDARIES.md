@@ -19,7 +19,8 @@ refactors tracked in [#3684](https://github.com/justinchuby/nxrt/issues/3684).
 - `nxrt-loader` reads physical containers; `nxrt-model-io` interprets GGUF and
   PEFT adapter factors. The pipeline binds those normalized factors to graph
   targets and retains their memory leases. HTTP cache code owns access to
-  cached files, not their wire headers or shard verification.
+  cached files. Model I/O selects GGUF roles and complete shard groups from
+  an admitted catalog, and verifies headers when the cache opens its files.
 - EP contracts describe inputs, supported graph regions, resource ownership and
   completion. They do not own ONNX parsing or graph optimization algorithms.
   Compile requests retain the complete original graph for control-flow matching.

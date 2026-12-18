@@ -3,6 +3,7 @@ mod error;
 pub use error::{ModelIoError, Result};
 mod adapter_storage;
 pub mod chat_template;
+pub mod gguf_catalog;
 pub mod gguf_inspection;
 pub mod gguf_lora;
 pub mod gguf_source;

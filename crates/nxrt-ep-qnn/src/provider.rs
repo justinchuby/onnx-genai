@@ -4,7 +4,7 @@
 use std::alloc::{Layout, alloc, dealloc};
 use std::collections::HashSet;
 use std::ffi::c_void;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 
 use nxrt_cost_model::{DynamicShapeSupport, EpHardwareProfile, MemoryTopology, QuantizationFormat};
 use nxrt_ep_api::{
@@ -18,7 +18,7 @@ use nxrt_ir::{
 };
 
 use crate::config::{HtpPrecision, QnnBackendKind, QnnConfig};
-use crate::error::Result;
+use crate::error::{QnnError, Result};
 use crate::kernel::QnnCompiledGraphKernel;
 use crate::partition::{compile_partition, partition_graph};
 use crate::runtime::QnnRuntime;
@@ -31,35 +31,55 @@ pub const QNN_FUSED_OP: &str = "QnnCompiledGraph";
 pub const QNN_FUSED_DOMAIN: &str = nxrt_ir::RUNTIME_DOMAIN;
 
 const QNN_GRAPH_NAME_ATTR: &str = "qnn_graph_name";
+const QNN_SHARED_CONTEXT_KEY: &str = "qnn_shared_context";
+
+enum QnnContextBinding {
+    Standalone {
+        base: Option<Arc<QnnSharedContext>>,
+        restored: Option<Arc<QnnSharedContext>>,
+    },
+    Grouped {
+        context: Arc<QnnSharedContext>,
+        guards: Vec<SharedWeightSessionGuard>,
+    },
+}
+
+impl QnnContextBinding {
+    fn standalone(base: Option<Arc<QnnSharedContext>>) -> Self {
+        Self::Standalone {
+            base,
+            restored: None,
+        }
+    }
+
+    fn active(&self) -> Option<&Arc<QnnSharedContext>> {
+        match self {
+            Self::Standalone { base, restored } => restored.as_ref().or(base.as_ref()),
+            Self::Grouped { context, .. } => Some(context),
+        }
+    }
+}
 
 /// Unique provider identity preventing forged model-authored fused nodes from executing
 /// or cross-provider artifact substitution.
 struct QnnProviderIdentity {
     config: QnnConfig,
-    /// Shared QNN context (lazily initialized on first compile if not injected explicitly).
-    shared_context: OnceLock<Arc<QnnSharedContext>>,
-    /// Optional context restored via `load_context`.
-    restored_context: Mutex<Option<Arc<QnnSharedContext>>>,
-    /// Session guards keeping any [`SharedWeightGroup`]-owned `QnnSharedContext` alive.
-    group_guards: Mutex<Vec<SharedWeightSessionGuard>>,
+    context: Mutex<QnnContextBinding>,
 }
 
 impl QnnProviderIdentity {
+    fn create_context(&self) -> Result<Arc<QnnSharedContext>> {
+        QnnSharedContext::new(QnnRuntime::new(self.config.clone())?)
+    }
+
     fn get_or_init_context(&self) -> Result<Arc<QnnSharedContext>> {
-        if let Some(ctx) = self
-            .restored_context
-            .lock()
-            .expect("restored_context mutex poisoned")
-            .as_ref()
-        {
+        let mut binding = self.context.lock().expect("QNN context mutex poisoned");
+        if let Some(ctx) = binding.active() {
             return Ok(Arc::clone(ctx));
         }
-        if let Some(ctx) = self.shared_context.get() {
-            return Ok(Arc::clone(ctx));
-        }
-        let runtime = QnnRuntime::new(self.config.clone())?;
-        let ctx = QnnSharedContext::new(runtime)?;
-        Ok(Arc::clone(self.shared_context.get_or_init(|| ctx)))
+        let ctx = self.create_context()?;
+        *binding = QnnContextBinding::standalone(Some(Arc::clone(&ctx)));
+        Ok(ctx)
     }
 }
 
@@ -89,6 +109,10 @@ pub fn compiled_qnn_backend(node: &Node) -> Option<QnnBackendKind> {
 /// [`QnnExecutionProvider::with_shared_context`] so identical constant weights are
 /// deduplicated by content-addressed [`crate::WeightId`] and serialized into one shared
 /// `.bin` context file.
+/// A [`SharedWeightGroup`] can also bind providers to its canonical context before
+/// compilation. An already initialized provider can join only if its active context
+/// is canonical (or the group has no context yet). Restore before joining; a grouped
+/// provider cannot replace its active context.
 pub struct QnnExecutionProvider {
     identity: Arc<QnnProviderIdentity>,
     host_fallback: Option<Arc<dyn ExecutionProvider>>,
@@ -113,9 +137,7 @@ impl QnnExecutionProvider {
         Self {
             identity: Arc::new(QnnProviderIdentity {
                 config,
-                shared_context: OnceLock::new(),
-                restored_context: Mutex::new(None),
-                group_guards: Mutex::new(Vec::new()),
+                context: Mutex::new(QnnContextBinding::standalone(None)),
             }),
             host_fallback: None,
         }
@@ -138,9 +160,7 @@ impl QnnExecutionProvider {
         Self {
             identity: Arc::new(QnnProviderIdentity {
                 config,
-                shared_context: OnceLock::from(shared_context),
-                restored_context: Mutex::new(None),
-                group_guards: Mutex::new(Vec::new()),
+                context: Mutex::new(QnnContextBinding::standalone(Some(shared_context))),
             }),
             host_fallback: None,
         }
@@ -198,16 +218,14 @@ impl QnnExecutionProvider {
 
     /// Snapshot weight-sharing and compiled-graph statistics if a context is active.
     pub fn shared_context_stats(&self) -> Option<SharedContextStats> {
-        if let Some(ctx) = self
+        let ctx = self
             .identity
-            .restored_context
+            .context
             .lock()
-            .expect("restored_context mutex poisoned")
-            .as_ref()
-        {
-            return Some(ctx.stats());
-        }
-        self.identity.shared_context.get().map(|c| c.stats())
+            .expect("QNN context mutex poisoned")
+            .active()
+            .cloned()?;
+        Some(ctx.stats())
     }
 }
 
@@ -337,11 +355,14 @@ impl ExecutionProvider for QnnExecutionProvider {
     }
 
     fn shutdown(&mut self) -> nxrt_ep_api::Result<()> {
-        *self
+        if let QnnContextBinding::Standalone { restored, .. } = &mut *self
             .identity
-            .restored_context
+            .context
             .lock()
-            .expect("restored_context mutex poisoned") = None;
+            .expect("QNN context mutex poisoned")
+        {
+            *restored = None;
+        }
         Ok(())
     }
 
@@ -626,17 +647,26 @@ impl ExecutionProvider for QnnExecutionProvider {
     }
 
     fn load_context(&self, ctx: &EpContext) -> nxrt_ep_api::Result<()> {
-        let runtime = if let Some(existing) = self.identity.shared_context.get() {
+        let mut binding = self
+            .identity
+            .context
+            .lock()
+            .expect("QNN context mutex poisoned");
+        let QnnContextBinding::Standalone { base, restored } = &mut *binding else {
+            return Err(QnnError::SharedContext {
+                resource: self.shared_weight_namespace().to_string(),
+                reason: "cannot replace a grouped context; restore the context before joining \
+                         a compatible weight-sharing group or use an ungrouped provider"
+                    .into(),
+            }
+            .into());
+        };
+        let runtime = if let Some(existing) = base {
             Arc::clone(existing.runtime())
         } else {
             QnnRuntime::new(self.identity.config.clone())?
         };
-        let restored = QnnSharedContext::from_binary(runtime, &ctx.data)?;
-        *self
-            .identity
-            .restored_context
-            .lock()
-            .expect("restored_context mutex poisoned") = Some(restored);
+        *restored = Some(QnnSharedContext::from_binary(runtime, &ctx.data)?);
         Ok(())
     }
 
@@ -717,29 +747,60 @@ impl ExecutionProvider for QnnExecutionProvider {
             .graph_name_prefix
             .as_deref()
             .unwrap_or("qnn_session");
+        let mut binding = self
+            .identity
+            .context
+            .lock()
+            .expect("QNN context mutex poisoned");
         let guard = group.attach_session(profile_label);
         let (artifact, _hit) = group.get_or_create_ep_context(
             &guard,
             &ns,
-            "qnn_shared_context",
+            QNN_SHARED_CONTEXT_KEY,
             profile_label,
             std::iter::empty(),
             || -> nxrt_ep_api::Result<Arc<dyn SharedEpContextArtifact>> {
-                let ctx = self.identity.get_or_init_context()?;
+                let ctx = match binding.active() {
+                    Some(ctx) => Arc::clone(ctx),
+                    None => self.identity.create_context()?,
+                };
                 Ok(Arc::new(QnnSharedContextArtifact::new(ctx)))
             },
         )?;
-        if let Some(qnn_art) = artifact.as_any().downcast_ref::<QnnSharedContextArtifact>() {
-            let _ = self
-                .identity
-                .shared_context
-                .set(Arc::clone(qnn_art.context()));
+        let conflict = |reason: &str| QnnError::SharedContext {
+            resource: format!(
+                "{ns}/{QNN_SHARED_CONTEXT_KEY} in group '{}'",
+                group.group_id()
+            ),
+            reason: reason.into(),
+        };
+        let canonical = artifact
+            .as_any()
+            .downcast_ref::<QnnSharedContextArtifact>()
+            .ok_or_else(|| {
+                conflict(
+                    "the group contains a non-QNN artifact for this key; use a different group",
+                )
+            })?
+            .context();
+        if let Some(active) = binding.active()
+            && !Arc::ptr_eq(active, canonical)
+        {
+            return Err(conflict(
+                "provider already owns a different context; attach a fresh provider before \
+                 initialization or inject the group's QNN context",
+            )
+            .into());
         }
-        self.identity
-            .group_guards
-            .lock()
-            .expect("group_guards mutex poisoned")
-            .push(guard);
+        match &mut *binding {
+            QnnContextBinding::Grouped { guards, .. } => guards.push(guard),
+            QnnContextBinding::Standalone { .. } => {
+                *binding = QnnContextBinding::Grouped {
+                    context: Arc::clone(canonical),
+                    guards: vec![guard],
+                };
+            }
+        }
         Ok(())
     }
 }

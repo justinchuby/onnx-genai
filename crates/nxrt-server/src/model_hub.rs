@@ -2,7 +2,7 @@
 pub(crate) mod gguf;
 mod package;
 use anyhow::{Context, ensure};
-pub(crate) use gguf::{GgufArtifacts, SidecarKind};
+pub(crate) use nxrt_model_io::gguf_catalog::{GgufArtifacts, SidecarKind};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeSet, sync::Arc, time::Duration};

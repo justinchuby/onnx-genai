@@ -1,213 +1,9 @@
-//! Filename-based artifact selection, independent of executable graph import.
+//! Bind shared artifact selection to an admitted immutable Hub listing.
 use super::{RepositoryInfo, valid_file};
 use anyhow::{Context, ensure};
-use serde::{Deserialize, Serialize};
-use std::{collections::BTreeSet, sync::LazyLock};
+use nxrt_model_io::gguf_catalog::{GgufArtifacts, SidecarKind, select_gguf_artifacts};
+use std::collections::BTreeSet;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub(crate) enum SidecarKind {
-    Mmproj,
-    Mtp,
-    Dflash,
-    Eagle3,
-    Dspark,
-}
-impl SidecarKind {
-    const ALL: [Self; 5] = [
-        Self::Mmproj,
-        Self::Mtp,
-        Self::Dflash,
-        Self::Eagle3,
-        Self::Dspark,
-    ];
-    pub(crate) fn parse(value: &str) -> anyhow::Result<Self> {
-        match value {
-            "mmproj" => Ok(Self::Mmproj),
-            "mtp" => Ok(Self::Mtp),
-            "dflash" => Ok(Self::Dflash),
-            "eagle3" => Ok(Self::Eagle3),
-            "dspark" => Ok(Self::Dspark),
-            _ => anyhow::bail!(
-                "unknown sidecar {value:?}; choose mmproj, mtp, dflash, eagle3 or dspark"
-            ),
-        }
-    }
-    pub(crate) fn is_draft(self) -> bool {
-        self != Self::Mmproj
-    }
-    fn keyword(self) -> &'static str {
-        match self {
-            Self::Mmproj => "mmproj",
-            Self::Mtp => "mtp-",
-            Self::Dflash => "dflash-",
-            Self::Eagle3 => "eagle3-",
-            Self::Dspark => "dspark-",
-        }
-    }
-}
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct GgufArtifacts {
-    pub(crate) primary: Vec<String>,
-    pub(crate) sidecars: Vec<SidecarArtifact>,
-    /// Kinds satisfied by cached roles or proven absent by the bounded listing
-    /// at this immutable commit. Present but unrequested files are not covered.
-    pub(crate) resolved_sidecars: BTreeSet<SidecarKind>,
-}
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct SidecarArtifact {
-    pub(crate) kind: SidecarKind,
-    pub(crate) files: Vec<String>,
-}
-impl GgufArtifacts {
-    pub(crate) fn names(&self) -> BTreeSet<&str> {
-        self.primary
-            .iter()
-            .chain(self.sidecars.iter().flat_map(|s| s.files.iter()))
-            .map(String::as_str)
-            .collect()
-    }
-    pub(crate) fn validate(&self, names: &BTreeSet<String>) -> anyhow::Result<()> {
-        ensure!(
-            !self.primary.is_empty()
-                || (!self.sidecars.is_empty() && self.sidecars.iter().all(|s| s.kind.is_draft())),
-            "cached GGUF artifact set has neither primary nor draft files; restore a primary or draft-only artifact manifest (projectors require a primary)"
-        );
-        let mut kinds = BTreeSet::new();
-        ensure!(
-            self.sidecars
-                .iter()
-                .all(|s| !s.files.is_empty() && kinds.insert(s.kind)),
-            "cached GGUF sidecar roles are empty or duplicated; restore the original artifact manifest"
-        );
-        let mut roles = BTreeSet::new();
-        ensure!(
-            self.primary
-                .iter()
-                .chain(self.sidecars.iter().flat_map(|s| s.files.iter()))
-                .all(|name| roles.insert(name.as_str())),
-            "cached GGUF artifact roles repeat or overlap a file; restore a manifest where each file has exactly one primary/sidecar role"
-        );
-        ensure!(
-            self.sidecars
-                .iter()
-                .all(|s| self.resolved_sidecars.contains(&s.kind)),
-            "cached GGUF sidecar roles lack resolved-kind coverage; restore the complete immutable selection manifest"
-        );
-        ensure!(
-            self.names() == names.iter().map(String::as_str).collect(),
-            "cached GGUF artifact roles do not cover the selected files; restore the original artifact manifest"
-        );
-        Ok(())
-    }
-}
-struct Filename<'a> {
-    prefix: &'a str,
-    tag: String,
-    index: usize,
-    count: usize,
-}
-fn filename(path: &str) -> Option<Filename<'_>> {
-    static SPLIT: LazyLock<regex::Regex> = LazyLock::new(|| {
-        regex::Regex::new(r"(?i)^(.+)-([0-9]{5})-of-([0-9]{5})$")
-            .expect("constant split expression")
-    });
-    static TAG: LazyLock<regex::Regex> = LazyLock::new(|| {
-        regex::Regex::new(r"(?i)[-.]([A-Z0-9_]+)$").expect("constant quant expression")
-    });
-    let stem = path.strip_suffix(".gguf")?;
-    let (prefix, index, count) = if let Some(c) = SPLIT.captures(stem) {
-        (c.get(1)?.as_str(), c[2].parse().ok()?, c[3].parse().ok()?)
-    } else {
-        (stem, 1, 1)
-    };
-    let tag = TAG
-        .captures(prefix)
-        .map(|c| c[1].to_ascii_uppercase())
-        .unwrap_or_default();
-    Some(Filename {
-        prefix,
-        tag,
-        index,
-        count,
-    })
-}
-fn bits(tag: &str) -> i64 {
-    tag.find(|c: char| c.is_ascii_digit())
-        .and_then(|i| {
-            tag[i..]
-                .split(|c: char| !c.is_ascii_digit())
-                .next()?
-                .parse()
-                .ok()
-        })
-        .unwrap_or(0)
-}
-fn tag_matches(path: &str, tag: &str) -> bool {
-    let upper = path.to_ascii_uppercase();
-    let tag = tag.to_ascii_uppercase();
-    upper.match_indices(&tag).any(|(start, _)| {
-        (start == 0 || matches!(upper.as_bytes()[start - 1], b'-' | b'.' | b'/'))
-            && upper
-                .as_bytes()
-                .get(start + tag.len())
-                .is_some_and(|b| matches!(b, b'.' | b'-'))
-    })
-}
-fn primary(path: &str) -> bool {
-    let basename = path.rsplit('/').next().unwrap_or(path);
-    filename(path).is_some_and(|f| f.index == 1 && f.count > 0)
-        && !basename.contains("imatrix")
-        && ![
-            SidecarKind::Mmproj,
-            SidecarKind::Mtp,
-            SidecarKind::Dflash,
-            SidecarKind::Eagle3,
-            SidecarKind::Dspark,
-        ]
-        .iter()
-        .any(|k| basename.contains(k.keyword()))
-}
-fn shards(info: &RepositoryInfo, selected: &str) -> anyhow::Result<Vec<String>> {
-    let Some(f) = filename(selected) else {
-        return Ok(vec![selected.to_owned()]);
-    };
-    ensure!(
-        (1..=f.count).contains(&f.index) && f.count <= info.siblings.len(),
-        "GGUF shard {selected:?} has invalid shard index/count; publish complete 00001-of-NNNNN shards"
-    );
-    if f.count == 1 {
-        return Ok(vec![selected.into()]);
-    }
-    let mut result = vec![None; f.count];
-    for file in &info.siblings {
-        if let Some(s) = filename(&file.rfilename)
-            && s.prefix == f.prefix
-            && s.count == f.count
-        {
-            ensure!(
-                (1..=f.count).contains(&s.index) && result[s.index - 1].is_none(),
-                "GGUF shard {:?} has a duplicate or out-of-range index; repair the repository",
-                file.rfilename
-            );
-            result[s.index - 1] = Some(file.rfilename.clone());
-        }
-    }
-    result
-        .into_iter()
-        .enumerate()
-        .map(|(i, name)| {
-            name.with_context(|| {
-                format!(
-                    "GGUF artifact {selected:?} is missing shard {}; publish every declared shard",
-                    i + 1
-                )
-            })
-        })
-        .collect()
-}
 pub(super) fn select(
     info: &mut RepositoryInfo,
     tag: Option<&str>,
@@ -221,99 +17,23 @@ pub(super) fn select(
         info.siblings.len()
     );
     let mut seen = BTreeSet::new();
-    for file in &info.siblings {
+    let mut names = Vec::with_capacity(info.siblings.len());
+    let mut explicit_index = None;
+    for (index, file) in info.siblings.iter().enumerate() {
+        let name = file.rfilename.as_str();
         ensure!(
-            valid_file(&file.rfilename) && seen.insert(file.rfilename.as_str()),
-            "Hub file {:?} has an unsafe or duplicate path; repair the repository",
-            file.rfilename
+            valid_file(name) && seen.insert(name),
+            "Hub file {name:?} has an unsafe or duplicate path; repair the repository"
         );
+        if explicit_file == Some(name) {
+            explicit_index = Some(index);
+        }
+        names.push(name);
     }
-    let find = |tag: &str| {
-        info.siblings
-            .iter()
-            .find(|f| primary(&f.rfilename) && tag_matches(&f.rfilename, tag))
-    };
-    let model = if let Some(path) = explicit_file {
-        Some(info.siblings.iter().find(|file| file.rfilename == path).with_context(|| format!("hf-file {path:?} does not exist at commit {}; copy an exact case-sensitive repository path; quant fallback is disabled for explicit files", info.sha))?)
-    } else {
-        match tag {
-            Some(t) => find(t),
-            None => find("Q4_K_M")
-                .or_else(|| find("Q8_0"))
-                .or_else(|| info.siblings.iter().find(|f| primary(&f.rfilename))),
-        }
-    };
-    let path = model
-        .map(|model| model.rfilename.clone())
-        .unwrap_or_default();
-    let model_parts = path.split('/').collect::<Vec<_>>();
-    let model_quant = filename(&path).map(|file| file.tag).unwrap_or_default();
-    let mut sidecars = Vec::new();
-    let mut resolved_sidecars = BTreeSet::new();
-    // There are exactly five protocol kinds. Resolve absence for all of them
-    // from the same listing; unrequested existing files remain unaffordable
-    // until requested, and never gain positive cache coverage here.
-    for kind in SidecarKind::ALL {
-        let wanted = requested.contains(&kind);
-        if model.is_none() && !kind.is_draft() {
-            resolved_sidecars.insert(kind);
-            continue;
-        }
-        let desired = if kind == SidecarKind::Mmproj {
-            ""
-        } else {
-            tag.unwrap_or("")
-        };
-        let desired = desired.to_ascii_uppercase();
-        let target_bits = bits(if desired.is_empty() {
-            &model_quant
-        } else {
-            &desired
-        });
-        let mut best = None;
-        for file in &info.siblings {
-            let name = &file.rfilename;
-            let Some(f) = filename(name) else { continue };
-            if !name.contains(kind.keyword()) || f.index != 1 {
-                continue;
-            }
-            let parts = name.split('/').collect::<Vec<_>>();
-            let depth = parts.len() - 1;
-            if depth >= model_parts.len() || parts[..depth] != model_parts[..depth] {
-                continue;
-            }
-            let exact =
-                !desired.is_empty() && name.to_ascii_uppercase().contains(&format!("-{desired}."));
-            let key = (depth, exact, -(bits(&f.tag) - target_bits).abs());
-            if best.as_ref().is_none_or(|(old, _)| key > *old) {
-                best = Some((key, name));
-            }
-        }
-        if let Some((_, name)) = best {
-            if wanted {
-                sidecars.push(SidecarArtifact {
-                    kind,
-                    files: shards(info, name)?,
-                });
-                resolved_sidecars.insert(kind);
-            }
-        } else {
-            resolved_sidecars.insert(kind);
-        }
+    if let Some(path) = explicit_file {
+        explicit_index.with_context(|| format!("hf-file {path:?} does not exist at commit {}; copy an exact case-sensitive repository path; quant fallback is disabled for explicit files", info.sha))?;
     }
-    let result = GgufArtifacts {
-        resolved_sidecars,
-        primary: if model.is_some() {
-            shards(info, &path)?
-        } else {
-            Vec::new()
-        },
-        sidecars,
-    };
-    ensure!(
-        !result.primary.is_empty() || result.sidecars.iter().any(|s| s.kind.is_draft()),
-        "no primary GGUF artifact matches quant {tag:?} and no requested draft resolved; choose a published quant, request a published draft sidecar, or use an explicit nxrt manifest variant"
-    );
+    let result = select_gguf_artifacts(&names, tag, explicit_index, requested)?;
     let selected = result.names();
     info.siblings
         .retain(|f| selected.contains(f.rfilename.as_str()));
@@ -540,6 +260,7 @@ pub(crate) async fn fixture_for_cleanup_capacity() -> (
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nxrt_model_io::gguf_catalog::SidecarArtifact;
     fn info(names: &[&str]) -> RepositoryInfo {
         RepositoryInfo {
             sha: "a".repeat(40),
