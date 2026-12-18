@@ -18827,22 +18827,26 @@ fn check_fused_binary_broadcast(
     Ok(())
 }
 
-#[test]
-#[ignore = "requires built Drift plugin and native backend libraries"]
-fn strict_matrix_admission() -> anyhow::Result<()> {
+fn strict_test_builder() -> anyhow::Result<impl Fn(Graph) -> anyhow::Result<InferenceSession>> {
     let path = PathBuf::from(
         std::env::var_os("NXRT_ML_DRIFT_TEST_PLUGIN").context("select the built Drift plugin")?,
     );
     let device = std::env::var("NXRT_ML_DRIFT_TEST_DEVICE").unwrap_or_else(|_| "metal".into());
     let provider = strict_provider(&path, &device)?;
-    let build = |graph| {
+    Ok(move |graph| {
         InferenceSession::builder()
             .model_graph(graph, Arc::new(Default::default()))
             .execution_provider(provider.clone())
             .build()
             .map_err(anyhow::Error::from)
-    };
-    check_grouped_matmul(build)?;
+    })
+}
+
+#[test]
+#[ignore = "requires built Drift plugin and native backend libraries"]
+fn strict_matrix_admission() -> anyhow::Result<()> {
+    let build = strict_test_builder()?;
+    check_grouped_matmul(&build)?;
 
     for dtype in [DataType::Float32, DataType::Float16, DataType::BFloat16] {
         let mut graph = Graph::new();
@@ -18893,18 +18897,13 @@ fn strict_provider(
 #[test]
 #[ignore = "requires built Drift plugin and native backend libraries"]
 fn strict_tensor_scatter() -> anyhow::Result<()> {
-    let path = PathBuf::from(
-        std::env::var_os("NXRT_ML_DRIFT_TEST_PLUGIN").context("select the built Drift plugin")?,
-    );
-    let device = std::env::var("NXRT_ML_DRIFT_TEST_DEVICE").unwrap_or_else(|_| "metal".into());
-    let provider = strict_provider(&path, &device)?;
-    check_tensor_scatter(|graph| {
-        InferenceSession::builder()
-            .model_graph(graph, Arc::new(Default::default()))
-            .execution_provider(provider.clone())
-            .build()
-            .map_err(anyhow::Error::from)
-    })
+    check_tensor_scatter(strict_test_builder()?)
+}
+
+#[test]
+#[ignore = "requires built Drift plugin and native backend libraries"]
+fn strict_rms_admission() -> anyhow::Result<()> {
+    check_packed_rms_normalization(strict_test_builder()?)
 }
 
 #[test]

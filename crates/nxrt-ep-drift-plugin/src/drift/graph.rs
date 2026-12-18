@@ -497,6 +497,9 @@ fn admits_source_node<'g>(
     {
         return packed_transpose_keeps_element_order(graph, effective);
     }
+    if effective.op_type == "RMSNormalization" {
+        return crate::layer_normalization::graph_rms_fp32(effective, graph, version).is_some();
+    }
     admits_grouped_projection(graph, effective, grouped_matcher)
         || is_static_view(effective)
         || graph_reduction(graph, effective).is_some()
@@ -545,7 +548,6 @@ fn admits_source_node<'g>(
                 | "Mul"
                 | "Neg"
                 | "Relu"
-                | "RMSNormalization"
                 | "Sigmoid"
                 | "Sign"
                 | "Sin"
@@ -10506,17 +10508,9 @@ MAIN_FUNCTION($0) {{
             }
         }
         ("RMSNormalization", [x, scale]) => {
-            let spec = crate::layer_normalization::Spec::rms(node, version, rank)
-                .ok_or_else(|| unsupported(node, "invalid RMSNormalization attributes or rank"))?;
+            let spec = crate::layer_normalization::graph_rms_fp32(node, graph, version)
+                .ok_or_else(|| unsupported(node, "RMSNormalization needs an FP32 input and broadcastable FP32 scale with a valid suffix axis and stash type"))?;
             let scale_shape = logical_shape(graph, node.input_values().nth(1).unwrap())?;
-            let shape = nxrt_ir::broadcast_shapes(&first, &scale_shape)
-                .map_err(|error| unsupported(node, error))?;
-            if shape != first {
-                return Err(unsupported(
-                    node,
-                    "RMSNormalization scale must broadcast to its input",
-                ));
-            }
             let scale_wire = aligned_wire(&scale_shape, &first)
                 .ok_or_else(|| unsupported(node, "RMSNormalization scale exceeds BHWC limits"))?;
             let scale = builder.reshape(scale, scale_wire)?;
@@ -14044,4 +14038,35 @@ fn metal_symbolic_graph_stages_half_word_tails_without_writing_past_output() -> 
         assert!(output[len..].iter().all(|&lane| lane == 0xdead));
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn whole_graph_rms_admission_proves_scale_broadcast_and_storage() {
+    for (dtype, channels, accepted) in [
+        (DataType::Float32, 3, true),
+        (DataType::Float32, 4, false),
+        (DataType::Float16, 3, false),
+    ] {
+        let mut graph = Graph::new();
+        graph.set_opset_import("", 23);
+        let batch = graph.intern_symbol("batch");
+        let shape = vec![nxrt_ir::Dim::Symbolic(batch), nxrt_ir::Dim::Static(3)];
+        let x = graph.create_value(dtype, shape.clone());
+        let scale = graph.create_value(dtype, nxrt_ir::static_shape([channels]));
+        let y = graph.create_value(dtype, shape);
+        graph.set_inputs(vec![x, scale]);
+        graph.set_outputs(vec![y]);
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "RMSNormalization",
+            vec![Some(x), Some(scale)],
+            vec![y],
+        ));
+        assert_eq!(
+            admits_source(&graph),
+            accepted,
+            "{dtype:?} scale [{channels}]"
+        );
+    }
 }

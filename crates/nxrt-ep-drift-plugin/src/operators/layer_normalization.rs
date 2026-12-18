@@ -689,6 +689,32 @@ MAIN_FUNCTION($0) {{
     }
 }
 
+fn rms_fp32(node: &Node, opset: u64, x: &Shape, scale: &Shape) -> Option<Spec> {
+    let spec = Spec::rms(node, opset, x.len())?;
+    (matches!(
+        spec.kind,
+        Kind::Rms {
+            simplified: false,
+            stash: 0
+        }
+    ) && bias_broadcasts(scale, x, |dim| dim.as_static()))
+    .then_some(spec)
+}
+
+pub(super) fn graph_rms_fp32(node: &Node, graph: &Graph, opset: u64) -> Option<Spec> {
+    let ([Some(x), Some(scale)], [Some(y)]) = (node.inputs(), node.outputs()) else {
+        return None;
+    };
+    let [x, scale, y] = [x, scale, y].map(|&id| graph.value(id));
+    if [x, scale, y]
+        .iter()
+        .any(|value| value.dtype() != DataType::Float32)
+    {
+        return None;
+    }
+    rms_fp32(node, opset, x.tensor_shape()?, scale.tensor_shape()?)
+}
+
 pub(super) fn supports_rms_fp32(
     node: &Node,
     opset: u64,
@@ -699,17 +725,8 @@ pub(super) fn supports_rms_fp32(
         return false;
     };
     dtypes == [DataType::Float32; 2]
-        && Spec::rms(node, opset, x.len()).is_some_and(|spec| {
-            spec.rms_layout_supported(x, scale, |dim| dim.as_static())
-                && matches!(
-                    spec.kind,
-                    Kind::Rms {
-                        simplified: false,
-                        stash: 0
-                    }
-                )
-        })
-        && bias_broadcasts(scale, x, |dim| dim.as_static())
+        && rms_fp32(node, opset, x, scale)
+            .is_some_and(|spec| spec.rms_layout_supported(x, scale, |dim| dim.as_static()))
 }
 
 pub(super) fn admit(node: &Node, opset: u64, shapes: &[Shape], dtypes: &[DataType]) -> Result<()> {
