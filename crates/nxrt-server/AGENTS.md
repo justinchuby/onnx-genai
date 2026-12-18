@@ -6,7 +6,7 @@ Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separatio
 - OpenAI/NIM/vLLM-compatible HTTP/SSE/WebSocket server: routing, auth, CORS, request/response envelopes, streaming, metrics, and job/lease orchestration.
 
 ## Does not own
-- Source-container parsing or shard validation. The cache opens published members through its directory capability and delegates GGUF inspection to `nxrt-model-io`.
+- Source-container parsing, GGUF role ranking, or shard validation. The Hub adapter admits paths and bounds its listing; the cache opens published members through its directory capability. Both delegate GGUF selection or inspection to `nxrt-model-io`.
 - Media encoding/muxing codecs, tool/reasoning protocol dialects, or direct CUDA memory management (keep in shared core crates so CLI/Python/C ABI share identical behavior).
 
 ## Dependency boundary

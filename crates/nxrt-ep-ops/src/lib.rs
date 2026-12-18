@@ -20,13 +20,20 @@
 
 #![forbid(unsafe_code)]
 
+pub mod arithmetic;
 pub mod block_dequant;
 pub mod compressed_sparse_attention;
+pub mod constant;
 pub mod dsa_index_select;
+pub mod gather;
+pub mod host_predicates;
 pub mod index_share;
+pub mod non_max_suppression;
 pub mod planar_block_quant;
+pub mod range;
 pub mod resize;
 pub mod sparse_kv_gather;
+pub mod tensor_metadata;
 #[cfg(test)]
 mod testutil;
 pub mod unique;

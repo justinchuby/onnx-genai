@@ -4,10 +4,11 @@ use super::{norm_ops::NormAcc, typed_workspace::TypedWorkspace};
 use crate::{
     dispatch_float,
     dtype::{
-        ComputeDomain, NumericElem, byte_ranges_overlap, to_dense_into, validate_f32_widen_input,
+        NumericElem, byte_ranges_overlap, to_dense_into, validate_f32_widen_input,
         validate_host_output, write_dense,
     },
 };
+use nxrt_ep_ops::arithmetic::ComputeDomain;
 use nxrt_ep_api::{
     EpError, Kernel, KernelFactory, OutputMetadata, Result, TensorMetadata, TensorMut, TensorView,
     WorkspaceExecutionPreparation, WorkspacePreparation, WorkspaceRequirement, WorkspaceView,

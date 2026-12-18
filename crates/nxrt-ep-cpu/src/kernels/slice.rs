@@ -7,11 +7,10 @@
 //! element bytes and is dtype-agnostic.
 
 use nxrt_ep_api::slice::{slice_axes_steps, slice_plan};
-use nxrt_ep_api::{EpError, Kernel, KernelFactory, Result, TensorMut, TensorView, ViewOutput};
-use nxrt_ir::{Node, compute_contiguous_strides};
+use nxrt_ep_api::{Kernel, KernelFactory, Result, TensorMut, TensorView, ViewOutput};
+use nxrt_ir::Node;
 
-use super::{check_arity, elem_size, to_dense_bytes, to_dense_i64};
-use crate::strided::{next_index, numel};
+use super::to_dense_i64;
 
 /// Stateless Slice kernel.
 pub struct SliceKernel;
@@ -35,169 +34,8 @@ impl Kernel for SliceKernel {
     }
 
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
-        check_arity("Slice", inputs, outputs, 3, 5, 1)?;
-        for (slot, input) in inputs.iter().enumerate() {
-            if !input.is_absent() && !input.device.is_host_accessible() {
-                return Err(EpError::KernelFailed(format!(
-                    "Slice: input {slot} is on non-host-accessible device {:?}; transfer to host before running CPU Slice",
-                    input.device
-                )));
-            }
-        }
-        if !outputs[0].device.is_host_accessible() {
-            return Err(EpError::KernelFailed(format!(
-                "Slice: output 0 is on non-host-accessible device {:?}; transfer to host before running CPU Slice",
-                outputs[0].device
-            )));
-        }
-        let data_view = &inputs[0];
-        let esize = elem_size(data_view.dtype)?;
-        let in_shape = data_view.shape;
-        let rank = in_shape.len();
-
-        let starts = to_dense_i64(&inputs[1])?;
-        let ends = to_dense_i64(&inputs[2])?;
-        // `axes` and `steps` are optional. An omitted optional input arrives as
-        // an absent placeholder (ONNX empty-string input name), which preserves
-        // positional arity — so `Slice(data, starts, ends, "", steps)` correctly
-        // reads `steps` from slot 4 rather than misreading it as `axes`.
-        let axes_in = if inputs.len() >= 4 && !inputs[3].is_absent() {
-            Some(to_dense_i64(&inputs[3])?)
-        } else {
-            None
-        };
-        let steps_in = if inputs.len() >= 5 && !inputs[4].is_absent() {
-            Some(to_dense_i64(&inputs[4])?)
-        } else {
-            None
-        };
-        let (axes, steps) = slice_axes_steps(starts.len(), axes_in.as_deref(), steps_in.as_deref());
-
-        // Per-axis (start, step, count) — the single shared geometry helper.
-        let plan = slice_plan(in_shape, &starts, &ends, &axes, &steps)?;
-        let out_shape: Vec<_> = plan.iter().map(|p| p.count).collect();
-        data_view.validate()?;
-        outputs[0].validate()?;
-        if outputs[0].dtype != data_view.dtype {
-            return Err(EpError::KernelFailed(format!(
-                "Slice: output dtype {:?} must match input dtype {:?}",
-                outputs[0].dtype, data_view.dtype
-            )));
-        }
-        if outputs[0].shape != out_shape.as_slice() {
-            return Err(EpError::KernelFailed(format!(
-                "Slice: output shape {:?} does not match planned slice shape {out_shape:?}",
-                outputs[0].shape
-            )));
-        }
-        // Zero-aware empty check before multiplying non-zero dimensions so valid
-        // empty shapes like `[2^32, 2^32, 0]` do not trigger spurious overflow.
-        if out_shape.contains(&0) {
-            return Ok(());
-        }
-
-        let n = out_shape.iter().try_fold(1usize, |acc, &d| {
-            acc.checked_mul(d).ok_or_else(|| {
-                EpError::KernelFailed("Slice: output element count overflowed".into())
-            })
-        })?;
-        let out_bytes = n
-            .checked_mul(esize)
-            .ok_or_else(|| EpError::KernelFailed("Slice: output byte count overflowed".into()))?;
-        let in_elems = in_shape.iter().try_fold(1usize, |acc, &d| {
-            acc.checked_mul(d).ok_or_else(|| {
-                EpError::KernelFailed("Slice: input element count overflowed".into())
-            })
-        })?;
-        let in_bytes = in_elems
-            .checked_mul(esize)
-            .ok_or_else(|| EpError::KernelFailed("Slice: input byte count overflowed".into()))?;
-
-        // Borrow contiguous host input directly when non-overlapping with the
-        // destination (e.g. slicing a short window out of a large KV cache).
-        let can_borrow_src = data_view.is_contiguous() && outputs[0].is_contiguous() && {
-            let src_start = data_view.data_ptr::<u8>() as usize;
-            let dst_start = outputs[0].data_ptr_mut::<u8>() as usize;
-            src_start
-                .checked_add(in_bytes)
-                .zip(dst_start.checked_add(out_bytes))
-                .is_some_and(|(s_end, d_end)| s_end <= dst_start || d_end <= src_start)
-        };
-        let owned_src;
-        let src: &[u8] = if can_borrow_src {
-            // SAFETY: `data_view` is validated host-accessible contiguous memory
-            // covering `in_bytes` and proved disjoint from `outputs[0]`.
-            unsafe { std::slice::from_raw_parts(data_view.data_ptr::<u8>(), in_bytes) }
-        } else {
-            owned_src = to_dense_bytes(data_view)?;
-            &owned_src
-        };
-
-        // A full, unit-stride suffix remains contiguous in the dense source,
-        // AND if the immediately preceding sliced axis also has `step == 1`,
-        // all `plan[d].count` consecutive slices along that axis form one single
-        // contiguous byte run (e.g. slicing `[:, :, 0:1024, :]` in KV attention).
-        let mut contiguous_suffix = rank;
-        while contiguous_suffix > 0 {
-            let p = plan[contiguous_suffix - 1];
-            if p.start != 0 || p.step != 1 || p.count != in_shape[contiguous_suffix - 1] {
-                break;
-            }
-            contiguous_suffix -= 1;
-        }
-        let in_strides = compute_contiguous_strides(in_shape)?;
-        let (outer_dims, run_elems, run_base_elem) =
-            if contiguous_suffix > 0 && plan[contiguous_suffix - 1].step == 1 {
-                let d = contiguous_suffix - 1;
-                let suffix_elems = numel(&in_shape[contiguous_suffix..]);
-                let run_elems = plan[d].count * suffix_elems;
-                let run_base_elem = in_strides[d] * plan[d].start;
-                (d, run_elems, run_base_elem)
-            } else {
-                let suffix_elems = numel(&in_shape[contiguous_suffix..]);
-                (contiguous_suffix, suffix_elems, 0i64)
-            };
-        let run_bytes = run_elems * esize;
-        let outer_shape = &out_shape[..outer_dims];
-
-        // Copy directly via raw pointer into contiguous outputs so uninitialized
-        // `HostAllocator` outputs never require constructing `&mut [u8]`.
-        let fill_raw = |dst_ptr: *mut u8| {
-            let src_ptr = src.as_ptr();
-            if outer_dims == 0 {
-                let s = run_base_elem as usize * esize;
-                // SAFETY: `src` is either an owned snapshot or proved disjoint
-                // from `outputs[0]`, and `s + run_bytes <= src.len()`, `run_bytes == out_bytes`.
-                unsafe { std::ptr::copy_nonoverlapping(src_ptr.add(s), dst_ptr, run_bytes) };
-                return;
-            }
-            let mut idx = vec![0usize; outer_dims];
-            let mut w = 0usize;
-            loop {
-                let mut in_off = run_base_elem;
-                for d in 0..outer_dims {
-                    in_off += in_strides[d] * (plan[d].start + plan[d].step * idx[d] as i64);
-                }
-                let s = in_off as usize * esize;
-                // SAFETY: as above; `s + run_bytes <= src.len()` and `w + run_bytes <= out_bytes`.
-                unsafe {
-                    std::ptr::copy_nonoverlapping(src_ptr.add(s), dst_ptr.add(w), run_bytes);
-                }
-                w += run_bytes;
-                if !next_index(outer_shape, &mut idx) {
-                    break;
-                }
-            }
-        };
-
-        if outputs[0].is_contiguous() {
-            fill_raw(outputs[0].data_ptr_mut::<u8>());
-            Ok(())
-        } else {
-            let mut out = vec![0u8; out_bytes];
-            fill_raw(out.as_mut_ptr());
-            super::write_dense_bytes(&mut outputs[0], &out)
-        }
+        // SAFETY: the CPU kernel caller owns the live input and output backing.
+        unsafe { nxrt_ep_api::tensor::host_slice::copy_slice(inputs, outputs) }
     }
 
     fn supports_strided_input(&self, _input_idx: usize) -> bool {

@@ -1,0 +1,44 @@
+[package]
+name = "nxrt-executor"
+description = "Provider-facing graph preparation and compilation contracts for the native nxrt runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords = ["onnx", "inference", "execution-provider", "runtime"]
+categories = ["science", "hardware-support"]
+
+[features]
+staged-kv-tail-test-probe = ["nxrt-ep-api/staged-kv-tail-test-probe"]
+gpu-tests = ["nxrt-session/gpu-tests", "nxrt-ep-cuda/cuda", "nxrt-ep-cuda/gpu-tests"]
+
+[dependencies]
+nxrt-ep-api = { path = "../nxrt-ep-api", version = "=0.1.0-dev.8", default-features = false }
+nxrt-ep-ops = { workspace = true }
+nxrt-ir = { workspace = true }
+nxrt-loader = { workspace = true }
+nxrt-memory = { workspace = true }
+nxrt-memory-api = { workspace = true }
+nxrt-memory-governor = { workspace = true }
+nxrt-optimizer = { workspace = true }
+nxrt-shape-inference = { workspace = true }
+nxrt-tensor = { workspace = true }
+nxrt-tracer = { workspace = true }
+half = { workspace = true }
+rayon = "1"
+smallvec = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+nxrt-ep-cpu = { workspace = true }
+nxrt-ep-cuda = { path = "../nxrt-ep-cuda", version = "=0.1.0-dev.8" }
+nxrt-hostmon = { workspace = true }
+nxrt-ort-testkit = { workspace = true }
+nxrt-session = { workspace = true }
+libc = "0.2"
+prost = { workspace = true }
+serde_json = { workspace = true }
+
+[lints]
+workspace = true

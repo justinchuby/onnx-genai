@@ -1,15 +1,12 @@
-//! Wire reasoning controls lowered through explicit tokenizer/channel contracts.
+//! Wire aliases and operator defaults for reasoning controls.
 use crate::types::ChatCompletionRequest;
 use anyhow::{Context, ensure};
 use nxrt_engine::{
     GenerateOptions,
-    config::GenerateConstraint,
-    reasoning::{ReasoningBudget, ReasoningBudgetSpec},
-    response_template::{ReasoningBoundary, ResponseTemplate},
+    reasoning::{BudgetContext, ReasoningTextControls},
 };
-use nxrt_model_io::{TokenizationOptions, Tokenizer};
+use nxrt_model_io::Tokenizer;
 use serde::Deserialize;
-use std::sync::Arc;
 
 const FIELDS: &[&str] = &[
     "reasoning_budget_tokens",
@@ -43,13 +40,6 @@ pub(crate) enum DefaultsContext {
     Raw,
 }
 
-pub(crate) enum BudgetContext<'a> {
-    Raw,
-    Chat {
-        template: Option<&'a Arc<ResponseTemplate>>,
-        prompt: &'a str,
-    },
-}
 impl ReasoningRequest {
     pub(crate) fn is_field(name: &str) -> bool {
         FIELDS.contains(&name)
@@ -100,74 +90,12 @@ impl ReasoningRequest {
             .filter(|value| *value >= 0)
             .map(|value| value as usize)
     }
-    fn end_override(&self) -> Option<Vec<String>> {
-        self.reasoning_budget_end_tags.clone().or_else(|| {
+    fn end_override(&self) -> Option<&[String]> {
+        self.reasoning_budget_end_tags.as_deref().or_else(|| {
             self.reasoning_budget_end_tag
                 .as_ref()
-                .map(|tag| vec![tag.clone()])
+                .map(std::slice::from_ref)
         })
-    }
-    fn apply_generation_prompt(
-        &self,
-        options: &mut GenerateOptions,
-        context: &BudgetContext<'_>,
-        tokenizer: &Tokenizer,
-    ) -> anyhow::Result<()> {
-        let Some(explicit) = self.generation_prompt.as_deref() else {
-            return Ok(());
-        };
-        match context {
-            BudgetContext::Chat {
-                template: Some(template),
-                prompt,
-            } => {
-                ensure!(
-                    template.generation_prefix(prompt)? == explicit,
-                    "generation_prompt conflicts with the final assistant prefill from response_template; omit it or supply that exact suffix"
-                );
-            }
-            BudgetContext::Chat { prompt, .. } => ensure!(
-                prompt.ends_with(explicit),
-                "generation_prompt is not a suffix of the rendered chat prompt; supply the actual assistant prefill"
-            ),
-            BudgetContext::Raw => {}
-        }
-        // A resolved projection already owns the complete declared prefix.
-        if let Some(projection) = options.response_projection.as_ref() {
-            if matches!(context, BudgetContext::Raw) {
-                options.response_projection =
-                    Some(nxrt_engine::response_template::ResponseProjection::resolve(
-                        projection.template().clone(),
-                        explicit.to_owned(),
-                        projection.max_bytes(),
-                        Some(tokenizer),
-                    )?);
-            }
-            return Ok(());
-        }
-        if let Some(
-            GenerateConstraint::Json { prefix }
-            | GenerateConstraint::JsonSchema { prefix, .. }
-            | GenerateConstraint::Regex { prefix, .. }
-            | GenerateConstraint::Lark { prefix, .. }
-            | GenerateConstraint::LarkCatalog { prefix, .. },
-        ) = options.constraint.as_mut()
-        {
-            if matches!(context, BudgetContext::Chat { .. }) && !prefix.is_empty() {
-                ensure!(
-                    prefix == explicit,
-                    "generation_prompt conflicts with the prepared constrained-content prefix; preserve the existing assistant continuation"
-                );
-            }
-            *prefix = explicit.to_owned();
-        }
-        Ok(())
-    }
-
-    fn has_explicit_protocol(&self) -> bool {
-        self.reasoning_budget_start_tag.is_some()
-            || self.reasoning_budget_end_tags.is_some()
-            || self.reasoning_budget_end_tag.is_some()
     }
 
     pub(crate) fn apply(
@@ -176,199 +104,22 @@ impl ReasoningRequest {
         tokenizer: &Tokenizer,
         context: BudgetContext<'_>,
     ) -> anyhow::Result<()> {
-        let hint_only = self.reasoning_control
-            && self.limit().is_none()
-            && !self.has_explicit_protocol()
-            && self.generation_prompt.is_none()
-            && self
-                .reasoning_budget_message
-                .as_deref()
-                .unwrap_or_default()
-                .is_empty();
-        match self.apply_protocol(options, tokenizer, context) {
-            Err(error) if hint_only => {
-                tracing::debug!(reason=%format!("{error:#}"),"optional reasoning control is unavailable for this tokenizer/template contract");
-                options.reasoning_budget = None;
-                Ok(())
-            }
-            result => result,
+        ReasoningTextControls {
+            max_tokens: self.limit(),
+            start: self.reasoning_budget_start_tag.as_deref(),
+            ends: self.end_override(),
+            message: self.reasoning_budget_message.as_deref(),
+            control: self.reasoning_control,
+            generation_prompt: self.generation_prompt.as_deref(),
         }
+        .apply(options, tokenizer, context)
     }
-
-    fn apply_protocol(
-        &self,
-        options: &mut GenerateOptions,
-        tokenizer: &Tokenizer,
-        context: BudgetContext<'_>,
-    ) -> anyhow::Result<()> {
-        self.apply_generation_prompt(options, &context, tokenizer)?;
-        if self.limit().is_none() && !self.reasoning_control {
-            return Ok(());
-        }
-        // The upstream frontend requests optional control on every model. A
-        // model with no declared/explicit reasoning protocol has no applicable
-        // block to count or arm; do not infer delimiters from template text.
-        let explicit_protocol = self.has_explicit_protocol();
-        if !explicit_protocol {
-            match &context {
-                BudgetContext::Raw => return Ok(()),
-                BudgetContext::Chat { template, .. }
-                    if template.is_none_or(|template| !template.has_reasoning_channel()) =>
-                {
-                    return Ok(());
-                }
-                _ => {}
-            }
-        }
-        let (starts, ends, prefix, initially_active) = match context {
-            BudgetContext::Chat {
-                template: Some(template),
-                prompt,
-            } => {
-                let boundaries = template.reasoning_boundaries()?;
-                let prefix = template.generation_prefix(prompt)?;
-                ensure!(
-                    self.generation_prompt
-                        .as_deref()
-                        .is_none_or(|explicit| explicit == prefix),
-                    "generation_prompt conflicts with the final assistant prefix derived from response_template; omit it for chat requests or provide that exact prefix"
-                );
-                let starts = if let Some(start) = boundaries.start.as_ref() {
-                    marker_alternatives(
-                        start,
-                        self.reasoning_budget_start_tag
-                            .as_ref()
-                            .map(|tag| vec![tag.clone()]),
-                        "reasoning_budget_start_tag",
-                    )?
-                } else {
-                    ensure!(
-                        self.reasoning_budget_start_tag.is_none(),
-                        "response_template declares an implicit reasoning channel; omit reasoning_budget_start_tag instead of inventing an opener"
-                    );
-                    Vec::new()
-                };
-                let ends = marker_alternatives(
-                    &boundaries.end,
-                    self.end_override(),
-                    "reasoning_budget_end_tags",
-                )?;
-                (starts, ends, prefix.to_owned(), boundaries.start.is_none())
-            }
-            context => {
-                let start=self.reasoning_budget_start_tag.clone().context("reasoning budget needs a declared response_template or explicit reasoning_budget_start_tag; supply the model's actual reasoning protocol")?;
-                let ends=self.end_override().context("reasoning budget needs a declared response_template or explicit reasoning_budget_end_tags; supply a nonempty closer list")?;
-                let prefix = match context {
-                    BudgetContext::Raw => self.generation_prompt.clone().unwrap_or_default(),
-                    BudgetContext::Chat { prompt, .. } => {
-                        let prefix=self.generation_prompt.clone().context("chat reasoning controls without a response_template require explicit generation_prompt matching the actual assistant prefill; declare response_template or supply that suffix")?;
-                        ensure!(
-                            prompt.ends_with(&prefix),
-                            "generation_prompt must be a suffix of the rendered chat prompt; use its actual final assistant prefill"
-                        );
-                        prefix
-                    }
-                };
-                (vec![start], ends, prefix, false)
-            }
-        };
-        let start_sequences = starts
-            .iter()
-            .map(|tag| encode_delimiter(tokenizer, tag, "reasoning_budget_start_tag"))
-            .collect::<anyhow::Result<_>>()?;
-        let end_sequences = ends
-            .iter()
-            .map(|tag| encode_delimiter(tokenizer, tag, "reasoning_budget_end_tags"))
-            .collect::<anyhow::Result<Vec<_>>>()?;
-        ensure!(
-            !end_sequences.is_empty(),
-            "reasoning_budget_end_tags must contain a nonempty closer; provide the declared end-of-reasoning token sequence"
-        );
-        let mut forced_tokens = tokenizer
-            .encode_with_options(
-                self.reasoning_budget_message.as_deref().unwrap_or_default(),
-                TokenizationOptions {
-                    add_special: false,
-                    parse_special: true,
-                },
-            )
-            .context("tokenize reasoning_budget_message")?;
-        forced_tokens.extend_from_slice(&end_sequences[0]);
-        let prefix_tokens = tokenizer
-            .encode_with_options(
-                &prefix,
-                TokenizationOptions {
-                    add_special: false,
-                    parse_special: true,
-                },
-            )
-            .context("tokenize existing reasoning generation_prompt")?;
-        options.reasoning_budget = Some(
-            ReasoningBudget::resolve(
-                tokenizer,
-                ReasoningBudgetSpec {
-                    start_sequences,
-                    end_sequences,
-                    forced_tokens,
-                    prefix_tokens,
-                    max_tokens: self.limit(),
-                    initially_active,
-                },
-            )
-            .context("resolve request reasoning budget against the declared tokenizer protocol")?,
-        );
-        Ok(())
-    }
-}
-fn marker_alternatives(
-    boundary: &ReasoningBoundary<'_>,
-    explicit: Option<Vec<String>>,
-    field: &str,
-) -> anyhow::Result<Vec<String>> {
-    let alternatives=explicit.or_else(||boundary.literal_alternatives().map(<[String]>::to_vec))
-        .with_context(||format!("{field} uses a patterned response_template boundary; supply an explicit matching delimiter instead of guessing one"))?;
-    ensure!(
-        !alternatives.is_empty(),
-        "{field} requires a nonempty delimiter list"
-    );
-    for literal in &alternatives {
-        boundary
-            .validate_literal(literal)
-            .with_context(|| format!("validate {field} against response_template"))?;
-    }
-    Ok(alternatives)
-}
-fn encode_delimiter(tokenizer: &Tokenizer, text: &str, field: &str) -> anyhow::Result<Vec<u32>> {
-    ensure!(
-        !text.is_empty(),
-        "{field} must not contain an empty delimiter"
-    );
-    let tokens = tokenizer
-        .encode_with_options(
-            text,
-            TokenizationOptions {
-                add_special: false,
-                parse_special: true,
-            },
-        )
-        .with_context(|| format!("tokenize {field}"))?;
-    ensure!(
-        !tokens.is_empty(),
-        "{field} encodes to no tokens; repair the tokenizer protocol"
-    );
-    let decoded = tokenizer
-        .decode_with_special_tokens(&tokens)
-        .with_context(|| format!("validate {field} tokenizer round-trip"))?;
-    ensure!(
-        decoded == text,
-        "{field} encodes as {decoded:?}, not the declared {text:?}; provide a lossless delimiter or repair the tokenizer vocabulary/decoder"
-    );
-    Ok(tokens)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nxrt_engine::{config::GenerateConstraint, response_template::ResponseTemplate};
     use serde_json::{Value, json};
     fn request(fields: Value) -> ChatCompletionRequest {
         let mut body = json!({"messages":[{"role":"user","content":"hello"}]});
@@ -602,7 +353,7 @@ mod tests {
                     &mut options,
                     &tokenizer,
                     BudgetContext::Chat {
-                        template: declared,
+                        template: declared.map(AsRef::as_ref),
                         prompt: "anchor hello",
                     },
                 )
@@ -1233,7 +984,7 @@ mod tests {
                 &mut options,
                 &handle.tokenizer,
                 BudgetContext::Chat {
-                    template: handle.response_template.as_ref(),
+                    template: handle.response_template.as_deref(),
                     prompt: "anchor tok22",
                 },
             )

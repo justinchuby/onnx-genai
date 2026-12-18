@@ -8,11 +8,18 @@
 //! pass (`rows16`) with 512-bit `vpdpbusd` and zero horizontal reductions,
 //! producing bit-identical (0 ULP) outputs to [`super::q8_k::q6_k_row_scalar`].
 use super::error;
-use super::q8_k::{ACTIVATION_BYTES, QK_K, ROWS8};
+#[cfg(test)]
+use super::q8_k::ACTIVATION_BYTES;
+use super::q8_k::{
+    QK_K, ROWS8, activation_blocks, activation_scale as act_scale, activation_sum as act_bsum,
+};
 #[cfg(target_arch = "x86_64")]
 use super::rows8_common::{self, GEMM_ROWS4, GEMM_ROWS8};
 use super::rows8_common::{Rows8Kernels, f16_le, f32_le, parallel_repack_groups, strip_q8_k_rows8};
 use nxrt_ep_api::Result;
+#[cfg(target_arch = "x86_64")]
+use nxrt_quantization::q8_k::CODES_OFFSET;
+use nxrt_quantization::q8_k::Q8KBlock;
 
 const Q6_K_BYTES: usize = 210;
 const QL_OFFSET: usize = 160;
@@ -99,27 +106,16 @@ pub(super) fn repack_q6_k_rows8(
     Ok(())
 }
 
-#[inline(always)]
-fn act_scale(activation: &[u8]) -> f32 {
-    f32_le(activation, 0)
-}
-
-#[inline(always)]
-fn act_bsum(activation: &[u8], sb: usize) -> i32 {
-    let off = 4 + QK_K + 2 * sb;
-    i32::from(i16::from_le_bytes([activation[off], activation[off + 1]]))
-}
-
 /// Scalar reference over one repacked `Q6_K rows8` group, bit-identical to
 /// [`super::q8_k::q6_k_row_scalar`].
 pub(super) fn q6_k_rows8_scalar(group: &[u8], activations: &[u8]) -> [f32; ROWS8] {
     let mut sums = [0.0f32; ROWS8];
     for (block, activation) in group
         .chunks_exact(Q6_K_ROWS8_BYTES)
-        .zip(activations.chunks_exact(ACTIVATION_BYTES))
+        .zip(activation_blocks(activations))
     {
         let a_d = act_scale(activation);
-        let codes = &activation[4..4 + QK_K];
+        let codes = Q8KBlock::from_array(activation).codes();
         let mut scaled = [0i32; ROWS8];
         for half in 0..2 {
             for g in 0..2 {
@@ -145,10 +141,10 @@ pub(super) fn q6_k_rows8_scalar(group: &[u8], activations: &[u8]) -> [f32; ROWS8
                             let q1 = i32::from((l1[j] & 15) | (((h[j] >> 2) & 3) << 4));
                             let q2 = i32::from((l0[j] >> 4) | (((h[j] >> 4) & 3) << 4));
                             let q3 = i32::from((l1[j] >> 4) | (((h[j] >> 6) & 3) << 4));
-                            d0[lane] += q0 * i32::from(a0[j] as i8);
-                            d1[lane] += q1 * i32::from(a1[j] as i8);
-                            d2[lane] += q2 * i32::from(a2[j] as i8);
-                            d3[lane] += q3 * i32::from(a3[j] as i8);
+                            d0[lane] += q0 * i32::from(a0[j]);
+                            d1[lane] += q1 * i32::from(a1[j]);
+                            d2[lane] += q2 * i32::from(a2[j]);
+                            d3[lane] += q3 * i32::from(a3[j]);
                         }
                     }
                 }
@@ -219,21 +215,18 @@ mod simd {
         let zero256 = _mm256_setzero_si256();
         let m0f = _mm512_set1_epi8(0x0f);
         let m03 = _mm512_set1_epi8(0x03);
-        let blocks = activations.len() / ACTIVATION_BYTES;
+        let activations = activation_blocks(activations);
+        let blocks = activations.len();
         let g_ptr = group.as_ptr();
-        let act_base = activations.as_ptr();
-        for b in 0..blocks {
+        for (b, act) in activations.iter().enumerate() {
             let bp = unsafe { g_ptr.add(b * Q6_K_ROWS8_BYTES) };
-            let act = unsafe {
-                std::slice::from_raw_parts(act_base.add(b * ACTIVATION_BYTES), ACTIVATION_BYTES)
-            };
             if b + 1 < blocks {
                 unsafe {
                     _mm_prefetch::<_MM_HINT_T0>(bp.add(Q6_K_ROWS8_BYTES).cast());
                     _mm_prefetch::<_MM_HINT_T0>(bp.add(Q6_K_ROWS8_BYTES + 256).cast());
                 }
             }
-            let codes_ptr = unsafe { act.as_ptr().add(4) };
+            let codes_ptr = unsafe { act.as_ptr().add(CODES_OFFSET) };
             let scales_ptr = unsafe { bp.add(32) };
             let mut scaled = zero256;
             for half in 0..2 {
@@ -328,23 +321,20 @@ mod simd {
         let zero256 = _mm256_setzero_si256();
         let m0f = _mm512_set1_epi8(0x0f);
         let m03 = _mm512_set1_epi8(0x03);
-        let blocks = activations.len() / ACTIVATION_BYTES;
+        let activations = activation_blocks(activations);
+        let blocks = activations.len();
         let p0 = g0.as_ptr();
         let p1 = g1.as_ptr();
-        let act_base = activations.as_ptr();
-        for b in 0..blocks {
+        for (b, act) in activations.iter().enumerate() {
             let bp0 = unsafe { p0.add(b * Q6_K_ROWS8_BYTES) };
             let bp1 = unsafe { p1.add(b * Q6_K_ROWS8_BYTES) };
-            let act = unsafe {
-                std::slice::from_raw_parts(act_base.add(b * ACTIVATION_BYTES), ACTIVATION_BYTES)
-            };
             if b + 1 < blocks {
                 unsafe {
                     _mm_prefetch::<_MM_HINT_T0>(bp0.add(Q6_K_ROWS8_BYTES).cast());
                     _mm_prefetch::<_MM_HINT_T0>(bp1.add(Q6_K_ROWS8_BYTES).cast());
                 }
             }
-            let codes_ptr = unsafe { act.as_ptr().add(4) };
+            let codes_ptr = unsafe { act.as_ptr().add(CODES_OFFSET) };
             let sc0_ptr = unsafe { bp0.add(32) };
             let sc1_ptr = unsafe { bp1.add(32) };
             let mut scaled0 = zero256;
@@ -487,18 +477,18 @@ mod simd {
         group: &[u8],
         activations: [&[u8]; M],
     ) -> [[f32; ROWS8]; M] {
-        let blocks = activations[0].len() / ACTIVATION_BYTES;
+        let activations = activations.map(activation_blocks);
         let mut sums = [_mm256_setzero_ps(); M];
         let zero512 = _mm512_setzero_si512();
         let zero256 = _mm256_setzero_si256();
         let m0f = _mm512_set1_epi8(0x0f);
         let m03 = _mm512_set1_epi8(0x03);
         let g_ptr = group.as_ptr();
-        for b in 0..blocks {
+        for (b, _) in activations[0].iter().enumerate() {
             let bp = unsafe { g_ptr.add(b * Q6_K_ROWS8_BYTES) };
             let scales_ptr = unsafe { bp.add(32) };
             let w_d = unsafe { _mm256_loadu_ps(bp.cast()) };
-            let a_off_block = b * ACTIVATION_BYTES;
+            let act_rows: [_; M] = std::array::from_fn(|r| &activations[r][b]);
             let mut scaled = [zero256; M];
             for half in 0..2 {
                 for g in 0..2 {
@@ -546,7 +536,7 @@ mod simd {
                         );
                         let a_off = 128 * half + 4 * t;
                         for r in 0..M {
-                            let codes_ptr = unsafe { activations[r].as_ptr().add(a_off_block + 4) };
+                            let codes_ptr = unsafe { act_rows[r].as_ptr().add(CODES_OFFSET) };
                             d0[r] = _mm512_dpbusd_epi32(d0[r], q0, unsafe {
                                 broadcast_a_pair(codes_ptr, a_off)
                             });
@@ -566,7 +556,7 @@ mod simd {
                     let sb2 = 8 * half + 4 + g;
                     let sb3 = 8 * half + 6 + g;
                     for r in 0..M {
-                        let act = &activations[r][a_off_block..a_off_block + ACTIVATION_BYTES];
+                        let act = act_rows[r];
                         let s0 = unsafe {
                             fold_subblock_scaled(d0[r], scales_ptr, sb0, act_bsum(act, sb0))
                         };
@@ -587,7 +577,7 @@ mod simd {
                 }
             }
             for r in 0..M {
-                let act = &activations[r][a_off_block..a_off_block + ACTIVATION_BYTES];
+                let act = act_rows[r];
                 let d = _mm256_mul_ps(_mm256_set1_ps(act_scale(act)), w_d);
                 sums[r] = _mm256_add_ps(sums[r], _mm256_mul_ps(d, _mm256_cvtepi32_ps(scaled[r])));
             }
@@ -608,10 +598,10 @@ mod simd {
         let m03 = _mm256_set1_epi8(0x03);
         for (block, act) in group
             .chunks_exact(Q6_K_ROWS8_BYTES)
-            .zip(activations.chunks_exact(ACTIVATION_BYTES))
+            .zip(activation_blocks(activations))
         {
             let bp = block.as_ptr();
-            let codes_ptr = unsafe { act.as_ptr().add(4) };
+            let codes_ptr = unsafe { act.as_ptr().add(CODES_OFFSET) };
             let scales_ptr = unsafe { bp.add(32) };
             let mut scaled = zero;
             for half in 0..2 {
@@ -743,17 +733,17 @@ mod simd {
                 group: &[u8],
                 activations: [&[u8]; M],
             ) -> [[f32; ROWS8]; M] {
-                let blocks = activations[0].len() / ACTIVATION_BYTES;
+                let activations = activations.map(activation_blocks);
                 let mut sums = [_mm256_setzero_ps(); M];
                 let zero = _mm256_setzero_si256();
                 let m0f = _mm256_set1_epi8(0x0f);
                 let m03 = _mm256_set1_epi8(0x03);
                 let g_ptr = group.as_ptr();
-                for b in 0..blocks {
+                for (b, _) in activations[0].iter().enumerate() {
                     let bp = unsafe { g_ptr.add(b * Q6_K_ROWS8_BYTES) };
                     let scales_ptr = unsafe { bp.add(32) };
                     let w_d = unsafe { _mm256_loadu_ps(bp.cast()) };
-                    let a_off_block = b * ACTIVATION_BYTES;
+                    let act_rows: [_; M] = std::array::from_fn(|r| &activations[r][b]);
                     let mut scaled = [zero; M];
                     for half in 0..2 {
                         for g in 0..2 {
@@ -806,7 +796,7 @@ mod simd {
                                 let a_off = 128 * half + 4 * t;
                                 for r in 0..M {
                                     let codes_ptr =
-                                        unsafe { activations[r].as_ptr().add(a_off_block + 4) };
+                                        unsafe { act_rows[r].as_ptr().add(CODES_OFFSET) };
                                     let a0 = _mm256_set1_epi32(unsafe {
                                         std::ptr::read_unaligned(codes_ptr.add(a_off).cast::<i32>())
                                     });
@@ -848,8 +838,7 @@ mod simd {
                                 _mm_loadl_epi64(scales_ptr.add(8 * sb3).cast())
                             });
                             for r in 0..M {
-                                let act =
-                                    &activations[r][a_off_block..a_off_block + ACTIVATION_BYTES];
+                                let act = act_rows[r];
                                 let s0 = _mm256_mullo_epi32(
                                     _mm256_sub_epi32(
                                         d0[r],
@@ -889,7 +878,7 @@ mod simd {
                         }
                     }
                     for r in 0..M {
-                        let act = &activations[r][a_off_block..a_off_block + ACTIVATION_BYTES];
+                        let act = act_rows[r];
                         let d = _mm256_mul_ps(_mm256_set1_ps(act_scale(act)), w_d);
                         sums[r] =
                             _mm256_add_ps(sums[r], _mm256_mul_ps(d, _mm256_cvtepi32_ps(scaled[r])));

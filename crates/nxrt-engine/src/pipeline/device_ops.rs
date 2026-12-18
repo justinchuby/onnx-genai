@@ -45,6 +45,7 @@
 //! whatever owns the buffer*: host bytes for a host tensor, device-to-device
 //! copies for a device tensor. Neither case crosses the bus.
 
+use super::device_transfer;
 use anyhow::Context as _;
 use nxrt_model_io::DataType;
 use nxrt_model_io::Value;
@@ -98,7 +99,9 @@ pub(crate) fn residency_of(value: &Value) -> anyhow::Result<Residency> {
     if value.is_host_resident()? {
         return Ok(Residency::Host);
     }
-    Ok(Residency::Cuda(value.device_id()?))
+    value.cuda_device_id()?.map(Residency::Cuda).context(
+        "workflow tensor has unsupported non-Host backing; use a device adapter before CUDA operations",
+    )
 }
 
 /// Tensor operations that never change a value's residency.
@@ -378,7 +381,12 @@ impl ResidentTensorOps for HostTensorOps {
     fn adopt(&self, value: &Value) -> anyhow::Result<Value> {
         match residency_of(value)? {
             Residency::Host => clone_resident(value),
-            Residency::Cuda(device) => value.to_host_from_cuda(device).map_err(|error| {
+            // SAFETY: this seam consumes component outputs published after
+            // completion, and the value reports its owning CUDA device.
+            Residency::Cuda(device) => unsafe {
+                device_transfer::materialize_cuda_on_host(value, device)
+            }
+            .map_err(|error| {
                 anyhow::anyhow!(
                     "failed to adopt a {:?} {:?} tensor from CUDA device {device} onto the host: \
                      {error}",
@@ -519,9 +527,13 @@ impl CudaTensorOps {
         if count == 0 {
             return Ok(());
         }
-        let _guard = nxrt_model_io::interop::cuda::DeviceGuard::set(self.device)?;
-        nxrt_model_io::interop::cuda::memcpy_device_to_device(destination, source, count)
-            .map_err(Into::into)
+        let _guard = nxrt_cuda_memory::cudart::DeviceGuard::set(self.device)?;
+        // SAFETY: the operations below derive disjoint source/destination
+        // ranges from live tensors on this device and fence before publication.
+        unsafe {
+            nxrt_cuda_memory::cudart::memcpy_device_to_device(destination, source, count)?;
+        }
+        Ok(())
     }
 
     /// Make every device write this operation issued visible to the execution
@@ -538,7 +550,7 @@ impl CudaTensorOps {
     /// 128-byte fixture, megabytes on a real cache.
     ///
     /// The same barrier, for the same reason, brackets the shared-KV grow copy;
-    /// see `nxrt_model_io::interop::cuda::device_synchronize`.
+    /// see `nxrt_cuda_memory::cudart::device_synchronize`.
     ///
     /// The other direction needs nothing here: every device value that *enters*
     /// this seam was published by the component boundary, which drains the
@@ -559,8 +571,8 @@ impl CudaTensorOps {
     /// without any barrier; that needs the provider's stream handle at this
     /// seam, which it does not have today.
     fn fence(&self) -> anyhow::Result<()> {
-        let _guard = nxrt_model_io::interop::cuda::DeviceGuard::set(self.device)?;
-        nxrt_model_io::interop::cuda::device_synchronize().map_err(Into::into)
+        let _guard = nxrt_cuda_memory::cudart::DeviceGuard::set(self.device)?;
+        nxrt_cuda_memory::cudart::device_synchronize().map_err(Into::into)
     }
 
     /// A zeroed device tensor, without the fence.
@@ -568,13 +580,15 @@ impl CudaTensorOps {
     /// Used as the destination of a copy batch the caller fences at the end, so
     /// allocating a destination costs no extra barrier.
     fn zeroed_unfenced(&self, shape: &[i64], dtype: DataType) -> anyhow::Result<Value> {
-        let value = Value::empty_cuda(shape, dtype, self.device).with_context(|| {
-            format!(
-                "failed to allocate a {shape:?} {dtype:?} tensor on CUDA device {}",
-                self.device
-            )
-        })?;
-        value.fill_zero_device(self.device)?;
+        let value =
+            device_transfer::allocate_cuda(shape, dtype, self.device).with_context(|| {
+                format!(
+                    "failed to allocate a {shape:?} {dtype:?} tensor on CUDA device {}",
+                    self.device
+                )
+            })?;
+        // SAFETY: this new allocation is on `self.device` and has no users yet.
+        unsafe { device_transfer::zero_cuda(&value, self.device)? };
         Ok(value)
     }
 }
@@ -586,11 +600,16 @@ impl ResidentTensorOps for CudaTensorOps {
     }
 
     fn adopt(&self, value: &Value) -> anyhow::Result<Value> {
-        if residency_of(value)? == Residency::Cuda(self.device) {
-            return clone_resident(value);
+        match residency_of(value)? {
+            Residency::Cuda(device) if device == self.device => return clone_resident(value),
+            Residency::Cuda(device) => anyhow::bail!(
+                "cannot adopt a tensor from CUDA device {device} onto device {}; use an explicit cross-device transfer",
+                self.device
+            ),
+            Residency::Host => {}
         }
-        let adopted =
-            Value::empty_cuda(value.shape(), value.dtype(), self.device).with_context(|| {
+        let adopted = device_transfer::allocate_cuda(value.shape(), value.dtype(), self.device)
+            .with_context(|| {
                 format!(
                     "failed to allocate a {:?} {:?} tensor on CUDA device {}",
                     value.shape(),
@@ -598,19 +617,19 @@ impl ResidentTensorOps for CudaTensorOps {
                     self.device
                 )
             })?;
-        adopted
-            .copy_from_cuda(value, self.device)
-            .map_err(|error| {
-                anyhow::anyhow!(
-                    "failed to adopt a {:?} {:?} tensor from {} onto CUDA device {}: {error}",
-                    value.shape(),
-                    value.dtype(),
-                    residency_of(value)
-                        .map(|residency| residency.to_string())
-                        .unwrap_or_else(|_| "an unreadable residency".to_string()),
-                    self.device
-                )
-            })?;
+        // SAFETY: the source is a published component value and the destination
+        // is the new allocation retained through the fence below.
+        unsafe { device_transfer::copy_cuda(&adopted, value, self.device) }.map_err(|error| {
+            anyhow::anyhow!(
+                "failed to adopt a {:?} {:?} tensor from {} onto CUDA device {}: {error}",
+                value.shape(),
+                value.dtype(),
+                residency_of(value)
+                    .map(|residency| residency.to_string())
+                    .unwrap_or_else(|_| "an unreadable residency".to_string()),
+                self.device
+            )
+        })?;
         self.fence()?;
         Ok(adopted)
     }
@@ -946,15 +965,16 @@ mod cuda_tests {
     /// gating `empty_cuda`'s own tests on `empty_cuda` succeeding would turn a
     /// regression in it into seven silently green tests.
     fn device() -> Option<i32> {
-        nxrt_model_io::interop::cuda::device_memory_info(0)
+        nxrt_cuda_memory::cudart::device_memory_info(0)
             .ok()
             .map(|_| 0)
     }
 
     /// A host value copied onto the device, for use as a device operand.
     fn upload(host: &Value, device: i32) -> anyhow::Result<Value> {
-        let resident = Value::empty_cuda(host.shape(), host.dtype(), device)?;
-        resident.copy_from_cuda(host, device)?;
+        let resident = device_transfer::allocate_cuda(host.shape(), host.dtype(), device)?;
+        // SAFETY: `resident` is a new allocation on the selected CUDA device.
+        unsafe { device_transfer::copy_cuda(&resident, host, device)? };
         Ok(resident)
     }
 
@@ -968,7 +988,11 @@ mod cuda_tests {
         }
         match value.is_host_resident()? {
             true => Ok(value.to_vec_f32()?),
-            false => Ok(value.to_host_from_cuda(device)?.to_vec_f32()?),
+            // SAFETY: the test hands this completed value back to its device.
+            false => Ok(
+                unsafe { device_transfer::materialize_cuda_on_host(value, device)? }
+                    .to_vec_f32()?,
+            ),
         }
     }
 

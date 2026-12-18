@@ -11,6 +11,7 @@ categories = ["memory-management", "hardware-support"]
 [features]
 default = ["cuda-13000"]
 cuda = []
+cudart = ["dep:libloading", "dep:nxrt-cuda-version-guard"]
 cuda-12060 = ["cudarc/cuda-12060"]
 cuda-12080 = ["cudarc/cuda-12080"]
 cuda-12090 = ["cudarc/cuda-12090"]
@@ -27,6 +28,8 @@ nxrt-memory-api = { workspace = true }
 nxrt-memory-governor = { workspace = true }
 nxrt-virtual-memory = { workspace = true }
 thiserror = { workspace = true }
+libloading = { workspace = true, optional = true }
+nxrt-cuda-version-guard = { path = "../nxrt-cuda-version-guard", version = "=0.1.0-dev.8", optional = true }
 # Off by default: an arena commit is on the allocation path, and a caller that
 # does not subscribe should pay nothing for an event nobody reads. `--profile`
 # reads the counters instead, which are always on.

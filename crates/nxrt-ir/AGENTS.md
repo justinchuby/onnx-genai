@@ -4,6 +4,7 @@ Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separatio
 
 ## Owns
 - Core typed ONNX graph IR (`Graph`, `Node`, `Value`, symbolic shapes, strided layouts, device annotations), invariant-preserving graph mutations, and declarative pattern rewriter.
+- Pure shape-only transforms shared by concrete providers and symbolic inference.
 
 ## Does not own
 - Execution, EP kernels, file/protobuf I/O, or production workspace dependencies.

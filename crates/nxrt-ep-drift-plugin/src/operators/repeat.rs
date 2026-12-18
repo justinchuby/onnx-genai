@@ -76,7 +76,6 @@ pub(super) fn compile(
 pub(super) struct RepeatKernel {
     pub(super) tile: bool,
     pub(super) backend: Arc<Backend>,
-    pub(super) host: Box<dyn Kernel>,
     pub(super) compiled: Mutex<Option<CompiledRepeat>>,
 }
 
@@ -89,7 +88,8 @@ pub(super) struct CompiledRepeat {
 
 impl Kernel for RepeatKernel {
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
-        let operator = if self.tile { "Tile" } else { "Expand" };
+        let tile = self.tile;
+        let operator = if tile { "Tile" } else { "Expand" };
         let ([input, target], [output]) = (inputs, &mut *outputs) else {
             return Err(EpError::KernelFailed(format!(
                 "ML Drift {operator} requires data, shape and output"
@@ -139,7 +139,7 @@ impl Kernel for RepeatKernel {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-        let expected = if self.tile {
+        let expected = if tile {
             if rank != input.shape.len() {
                 return Err(EpError::KernelFailed(
                     "ML Drift Tile repeat count must match input rank".into(),
@@ -175,7 +175,15 @@ impl Kernel for RepeatKernel {
                 .checked_byte_size()
                 .is_some_and(|bytes| bytes <= MAX_HOST_LAYOUT_BYTES)
         {
-            return self.host.execute(inputs, outputs);
+            // SAFETY: The kernel caller supplies live backing for both
+            // views, with readable input and writable output for this run.
+            return unsafe {
+                if tile {
+                    nxrt_ep_api::tensor::host_tile::copy_tiled(input, &target_shape, output)
+                } else {
+                    nxrt_ep_api::tensor::host_broadcast::copy_expanded(input, output)
+                }
+            };
         }
         input.validate()?;
         output.validate()?;

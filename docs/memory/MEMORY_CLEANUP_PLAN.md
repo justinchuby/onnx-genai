@@ -1249,7 +1249,7 @@ suballocator.
 returns Ready or Bind; only Bind uses the optional host-only
 `workspace_requirement_for_bound_execution` hook. The shared resolver uses the
 same caller owner for prefix and final admission, and permits no planning loop.
-`nxrt-session/src/executor/bindings.rs` collects workspace peaks and
+`nxrt-executor/src/selected/bindings.rs` collects workspace peaks and
 `executor/dispatch.rs` passes `WorkspaceView`. Keep this single execution seam.
 An EP describes checked size/alignment/layout and consumes borrowed regions;
 the common resource layer owns admission, pooling, concurrency and release.

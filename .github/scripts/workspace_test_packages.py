@@ -496,8 +496,8 @@ def linted_packages() -> set[str]:
     return linted
 
 
-# Explicit GenAI-layer package set used to enforce the one-way
-# `runtime -> genai` prohibition after all runtime crates unified on `nxrt-*`.
+# GenAI policy and product surfaces. General runtime crates must not depend
+# on this layer, even when a surface also exposes general runtime APIs.
 GENAI_LAYER_PACKAGES = frozenset(
     {
         "nxrt",
@@ -512,6 +512,7 @@ GENAI_LAYER_PACKAGES = frozenset(
         "nxrt-model-io",
         "nxrt-ort",
         "nxrt-preprocess",
+        "nxrt-python",
         "nxrt-router",
         "nxrt-runtime-config",
         "nxrt-scheduler",
@@ -542,30 +543,32 @@ INGRESS_LAYER_PACKAGES = frozenset(
 CONCRETE_EP_PACKAGES = frozenset(
     {"nxrt-ep-cpu", "nxrt-ep-cuda", "nxrt-ep-drift-plugin", "nxrt-ep-qnn"}
 )
+BACKEND_NEUTRAL_RUNTIME_PACKAGES = frozenset({"nxrt-tensor", "nxrt-executor"})
 
 # Explicit, shrinking exceptions for legacy boundary violations. A removed edge
 # must be retired here too; new production uses must keep the same boundary.
-ALLOWED_LAYER_DEP_EXCEPTIONS = frozenset(
-    {
-        ("nxrt-python", "dependencies", "nxrt-engine"),
-        # The shipped plugins still use the host's native subgraph compiler.
-        ("nxrt-ep-cpu-plugin", "dependencies", "nxrt-session"),
-        ("nxrt-ep-drift-plugin", "dependencies", "nxrt-session"),
-        # Drift still uses the CPU provider for host-side graph execution.
-        ("nxrt-ep-drift-plugin", "dependencies", "nxrt-ep-cpu"),
-    }
-)
+ALLOWED_LAYER_DEP_EXCEPTIONS: frozenset[tuple[str, str, str]] = frozenset()
 
 
 def violates_layer_boundary(package: str, section: str, dep: str) -> bool:
     if section != "dev-dependencies":
         if dep == "nxrt-session" and (
-            package in INGRESS_LAYER_PACKAGES or package.startswith("nxrt-ep-")
+            package in INGRESS_LAYER_PACKAGES or package == "nxrt-executor"
+            or package.startswith("nxrt-ep-")
         ):
             return True
         if package in CONCRETE_EP_PACKAGES and dep in CONCRETE_EP_PACKAGES:
             return True
+        if package in BACKEND_NEUTRAL_RUNTIME_PACKAGES and (
+            dep in CONCRETE_EP_PACKAGES
+            or (dep.startswith("nxrt-ep-") and dep.endswith("-plugin") and dep != "nxrt-ep-plugin")
+        ):
+            return True
         if package == "nxrt-server" and dep in {"nxrt-loader", "nxrt-cuda-memory", "cudarc"}:
+            return True
+        if package == "nxrt-model-io" and dep in {
+            "nxrt-cuda-memory", "nxrt-cuda-version-guard", "cudarc"
+        }:
             return True
     return (
         package.startswith("nxrt-")
@@ -690,12 +693,17 @@ def verify(
         if unexpected_edges:
             print("Disallowed dependency edge(s):", file=sys.stderr)
             for pkg, section, dep in unexpected_edges:
-                print(f"  - {pkg} ({section}) -> {dep}", file=sys.stderr)
+                fixture_hint = (
+                    "; use dev-dependencies for independent test fixtures"
+                    if not violates_layer_boundary(pkg, "dev-dependencies", dep)
+                    else ""
+                )
+                print(f"  - {pkg} ({section}) -> {dep}{fixture_hint}", file=sys.stderr)
             print(
                 "Keep Session orchestration in the host, share provider contracts below "
                 "concrete providers, access model sources through model I/O, "
                 "and manage device memory through the engine. "
-                "Use dev-dependencies for independent test fixtures.",
+                "Keep general runtime independent of GenAI policy and product surfaces.",
                 file=sys.stderr,
             )
         if stale_exceptions:
@@ -3280,6 +3288,17 @@ def _self_test_arms() -> tuple[int, int]:
             ["nxrt-ep-qnn", "nxrt-session"],
         ),
         (
+            "verify rejects a runtime dependency on the Python product surface",
+            verify,
+            {"simulate_inverted_dep": ("nxrt-session", "dependencies", "nxrt-python")},
+            1,
+            [
+                "nxrt-session",
+                "nxrt-python",
+                "Keep general runtime independent of GenAI policy and product surfaces",
+            ],
+        ),
+        (
             "verify keeps importer Session execution fixtures test-only",
             verify,
             {"simulate_inverted_dep": ("onnx-torch-importer", "dev-dependencies", "nxrt-session")},
@@ -3291,12 +3310,37 @@ def _self_test_arms() -> tuple[int, int]:
             verify,
             {"simulate_inverted_dep": ("nxrt-ep-cuda", "dependencies", "nxrt-ep-cpu")},
             1,
-            ["nxrt-ep-cuda", "nxrt-ep-cpu"],
+            [
+                "nxrt-ep-cuda",
+                "nxrt-ep-cpu",
+                "use dev-dependencies for independent test fixtures",
+            ],
         ),
         (
             "verify allows independent CPU test oracles in CUDA",
             verify,
             {"simulate_inverted_dep": ("nxrt-ep-cuda", "dev-dependencies", "nxrt-ep-cpu")},
+            0,
+            [],
+        ),
+        (
+            "verify rejects concrete CPU execution below the tensor layer",
+            verify,
+            {"simulate_inverted_dep": ("nxrt-tensor", "dependencies", "nxrt-ep-cpu")},
+            1,
+            ["nxrt-tensor", "nxrt-ep-cpu", "use dev-dependencies for independent test fixtures"],
+        ),
+        (
+            "verify rejects concrete providers as executor build dependencies",
+            verify,
+            {"simulate_inverted_dep": ("nxrt-executor", "build-dependencies", "nxrt-ep-cuda")},
+            1,
+            ["nxrt-executor", "nxrt-ep-cuda", "use dev-dependencies for independent test fixtures"],
+        ),
+        (
+            "verify permits concrete CPU test oracles below Session",
+            verify,
+            {"simulate_inverted_dep": ("nxrt-tensor", "dev-dependencies", "nxrt-ep-cpu")},
             0,
             [],
         ),
@@ -3313,6 +3357,20 @@ def _self_test_arms() -> tuple[int, int]:
             {"simulate_inverted_dep": ("nxrt-server", "dependencies", "nxrt-cuda-memory")},
             1,
             ["nxrt-server", "nxrt-cuda-memory"],
+        ),
+        (
+            "verify rejects CUDA runtime discovery in Model I/O",
+            verify,
+            {"simulate_inverted_dep": ("nxrt-model-io", "dependencies", "nxrt-cuda-version-guard")},
+            1,
+            ["nxrt-model-io", "nxrt-cuda-version-guard"],
+        ),
+        (
+            "verify rejects lower CUDA memory mechanisms as Model I/O build dependencies",
+            verify,
+            {"simulate_inverted_dep": ("nxrt-model-io", "build-dependencies", "nxrt-cuda-memory")},
+            1,
+            ["nxrt-model-io", "nxrt-cuda-memory"],
         ),
         ("verify-required-tier (control)", verify_required_tier, {}, 0, []),
         # Driven through the real entry point, not the helper: the defect this

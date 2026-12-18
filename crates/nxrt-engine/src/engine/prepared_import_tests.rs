@@ -1,6 +1,7 @@
 use super::*;
 use crate::ImportedKvStorage;
 use nxrt_ir::DataType;
+use nxrt_model_io::gguf_source::GgufSourceSelection;
 use nxrt_scheduler::{ResourceLimit, ResourceLimits};
 use serde_json::Value;
 mod oracle {
@@ -1402,7 +1403,7 @@ fn paired_gguf_identity_binds_each_components_admitted_weights() -> anyhow::Resu
         include_bytes!("../../../nxrt-mobius/tests/fixtures/clip_mlp_legacy_f32.gguf"),
     )?;
     let mut policy = config();
-    policy.mmproj = Some(crate::GgufSourceSelection::Discover(clip));
+    policy.mmproj = Some(GgufSourceSelection::Discover(clip));
     let prepared =
         Engine::prepare_model_source(&path, &policy, None, ModelLoadControl::uncancelled())?;
     let graphs = &prepared
@@ -1449,7 +1450,7 @@ fn paired_gguf_interpreted_worker_admits_without_portable_files() -> anyhow::Res
     )?;
     let provider: Arc<dyn crate::MemoryAuthorityProvider> = SharedImportAuthority::new();
     let mut policy = config();
-    policy.mmproj = Some(crate::GgufSourceSelection::Discover(clip));
+    policy.mmproj = Some(GgufSourceSelection::Discover(clip));
     policy.native_state_files = crate::NativeStateFilePolicy::Disabled;
     let mut prepared = Engine::prepare_model_source(
         &path,
@@ -1613,7 +1614,7 @@ fn paired_gguf_factory_components_retain_both_original_mappings_until_last_backi
     .unwrap();
     let provider: Arc<dyn crate::MemoryAuthorityProvider> = SharedImportAuthority::new();
     let mut policy = config();
-    policy.mmproj = Some(crate::GgufSourceSelection::Discover(clip.clone()));
+    policy.mmproj = Some(GgufSourceSelection::Discover(clip.clone()));
     let prepared = Engine::prepare_model_source(
         &path,
         &policy,
@@ -1969,7 +1970,7 @@ fn paired_native_context_uses_model_authority_and_real_media_positions_at_length
             include_bytes!("../../../nxrt-mobius/tests/fixtures/clip_mlp_legacy_f32.gguf"),
         )?;
         let mut policy = config();
-        policy.mmproj = Some(crate::GgufSourceSelection::Discover(clip));
+        policy.mmproj = Some(GgufSourceSelection::Discover(clip));
         let prepared =
             Engine::prepare_model_source(&path, &policy, None, ModelLoadControl::uncancelled())?;
         assert_eq!(
@@ -2064,7 +2065,7 @@ fn paired_host_admits_full_preprocessing_but_bare_core_still_refuses_its_extensi
     )
     .unwrap();
     let mut policy = config();
-    policy.mmproj = Some(crate::GgufSourceSelection::Discover(vision));
+    policy.mmproj = Some(GgufSourceSelection::Discover(vision));
     let prepared =
         Engine::prepare_model_source(&decoder, &policy, None, ModelLoadControl::uncancelled())
             .unwrap();
@@ -2166,7 +2167,7 @@ fn paired_native_auxiliary_graphs_execute_generically_without_extra_logical_deco
     )
     .unwrap();
     let mut policy = config();
-    policy.mmproj = Some(crate::GgufSourceSelection::Discover(vision));
+    policy.mmproj = Some(GgufSourceSelection::Discover(vision));
     let mut engine = Engine::from_dir(&decoder, policy).unwrap();
     let before = engine.workflow.native_component_run_count().unwrap();
     let image = include_bytes!("../../../nxrt-preprocess/tests/fixtures/clip_pillow/wide_odd.png");
@@ -2318,12 +2319,9 @@ fn split_gguf_metadata_only_zero_exact_and_discovered_engine_worker_use_original
     }
     let expected = fixture.reference(&[1, 3, 2], 1., 1);
     let policy = config();
-    let exact = crate::GgufSourceSelection::exact(vec![
-        paths[2].clone(),
-        paths[0].clone(),
-        paths[1].clone(),
-    ])
-    .unwrap();
+    let exact =
+        GgufSourceSelection::exact(vec![paths[2].clone(), paths[0].clone(), paths[1].clone()])
+            .unwrap();
     let prepared =
         Engine::prepare_gguf_source(&exact, &policy, None, ModelLoadControl::uncancelled())
             .unwrap();
@@ -2411,12 +2409,9 @@ fn quantized_split_nonzero_discovery_native_workers_bind_original_64byte_payload
     let expected = fixture.reference(&[1, 3, 2], 1., 1);
     let mut policy = config();
     policy.limits.disk_spill_limit = Some(ResourceLimit::Bytes(0));
-    let exact = crate::GgufSourceSelection::exact(vec![
-        paths[2].clone(),
-        paths[0].clone(),
-        paths[1].clone(),
-    ])
-    .unwrap();
+    let exact =
+        GgufSourceSelection::exact(vec![paths[2].clone(), paths[0].clone(), paths[1].clone()])
+            .unwrap();
     let prepared =
         Engine::prepare_gguf_source(&exact, &policy, None, ModelLoadControl::uncancelled())
             .unwrap();
@@ -2528,7 +2523,7 @@ fn split_gguf_discovery_missing_mismatch_cancel_and_exact_renamed_healthy_retry(
         )
         .is_err()
     );
-    let selection = crate::GgufSourceSelection::exact(renamed).unwrap();
+    let selection = GgufSourceSelection::exact(renamed).unwrap();
     let prepared =
         Engine::prepare_gguf_source(&selection, &config(), None, ModelLoadControl::uncancelled())
             .unwrap();
@@ -2668,7 +2663,7 @@ fn paired_split_decoder_and_companion_are_separate_original_groups_and_image_pat
     std::fs::write(&decoder_file, &decoder).unwrap();
     std::fs::write(&vision_file, vision).unwrap();
     let mut plain_config = config();
-    plain_config.mmproj = Some(crate::GgufSourceSelection::Discover(vision_file));
+    plain_config.mmproj = Some(GgufSourceSelection::Discover(vision_file));
     let mut plain = Engine::from_dir(&decoder_file, plain_config).unwrap();
     let mut roles = Vec::new();
     for (label, original) in [
@@ -2688,8 +2683,8 @@ fn paired_split_decoder_and_companion_are_separate_original_groups_and_image_pat
         roles.push(paths)
     }
     let mut policy = config();
-    policy.mmproj = Some(crate::GgufSourceSelection::exact(roles[1].clone()).unwrap());
-    let selected = crate::GgufSourceSelection::exact(roles[0].clone()).unwrap();
+    policy.mmproj = Some(GgufSourceSelection::exact(roles[1].clone()).unwrap());
+    let selected = GgufSourceSelection::exact(roles[0].clone()).unwrap();
     let prepared =
         Engine::prepare_gguf_source(&selected, &policy, None, ModelLoadControl::uncancelled())
             .unwrap();
@@ -2917,7 +2912,7 @@ fn explicit_context_ceiling_counts_actual_image_features_before_native_forward_a
     )?;
     let mut policy = config();
     policy.context_limit = std::num::NonZeroUsize::new(7);
-    policy.mmproj = Some(crate::GgufSourceSelection::Discover(clip));
+    policy.mmproj = Some(GgufSourceSelection::Discover(clip));
     let prepared =
         Engine::prepare_model_source(&path, &policy, None, ModelLoadControl::uncancelled())?;
     assert_eq!(
@@ -3582,7 +3577,7 @@ fn paired_omni_vision_and_audio_mmproj_orchestrates_all_four_modality_combinatio
     )?;
     std::fs::write(&omni_path, build_mmproj(true, true))?;
     let mut policy = config();
-    policy.mmproj = Some(crate::GgufSourceSelection::Discover(omni_path));
+    policy.mmproj = Some(GgufSourceSelection::Discover(omni_path));
     let prepared =
         Engine::prepare_model_source(&dec_path, &policy, None, ModelLoadControl::uncancelled())?;
     let mut engine = Engine::from_prepared(prepared, policy)?;
@@ -3614,7 +3609,7 @@ fn paired_omni_vision_and_audio_mmproj_orchestrates_all_four_modality_combinatio
     let aud_only_path = root.path().join("audio_mmproj.gguf");
     std::fs::write(&aud_only_path, build_mmproj(false, true))?;
     let mut aud_policy = config();
-    aud_policy.mmproj = Some(crate::GgufSourceSelection::Discover(aud_only_path));
+    aud_policy.mmproj = Some(GgufSourceSelection::Discover(aud_only_path));
     let aud_prepared = Engine::prepare_model_source(
         &dec_path,
         &aud_policy,

@@ -29,7 +29,31 @@ pub enum DecodeStage {
 #[derive(Clone, Debug, Deserialize)]
 pub enum ReplacePattern {
     String(String),
-    Regex(String),
+    Regex(#[serde(deserialize_with = "deserialize_regex")] String),
+}
+
+// Split and Replace share the same bounded matcher in every pipeline stage.
+// A legacy string uses that matcher implicitly. A canonical pattern names its
+// dialect, which must not silently change when loading the tokenizer.
+fn deserialize_regex<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<String, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(
+        untagged,
+        expecting = "a tokenizer Regex string or an object with string fields pattern and syntax (fancy_regex)"
+    )]
+    enum Regex {
+        Legacy(String),
+        Canonical { pattern: String, syntax: String },
+    }
+    match Regex::deserialize(d)? {
+        Regex::Legacy(pattern) => Ok(pattern),
+        Regex::Canonical { pattern, syntax } if syntax == "fancy_regex" => Ok(pattern),
+        Regex::Canonical { syntax, .. } => Err(serde::de::Error::custom(format!(
+            "unsupported tokenizer regex syntax {syntax:?} for bounded matching; export a fancy_regex pattern or use a literal String"
+        ))),
+    }
 }
 
 #[derive(Clone, Debug)]

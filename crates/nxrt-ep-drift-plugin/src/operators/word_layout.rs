@@ -114,22 +114,7 @@ impl WordLayout {
 
     pub(super) fn output_shape(self, input: &[usize], params: &[i64]) -> Option<Vec<usize>> {
         match self {
-            Self::Unsqueeze => {
-                let rank = input.len() + params.len();
-                let mut inserted = vec![false; rank];
-                for &axis in params {
-                    let axis = if axis < 0 { axis + rank as i64 } else { axis };
-                    let slot = inserted.get_mut(usize::try_from(axis).ok()?)?;
-                    if std::mem::replace(slot, true) {
-                        return None;
-                    }
-                }
-                let mut dims = input.iter().copied();
-                inserted
-                    .into_iter()
-                    .map(|insert| if insert { Some(1) } else { dims.next() })
-                    .collect()
-            }
+            Self::Unsqueeze => nxrt_ir::shape_transform::unsqueeze(input, params, 1).ok(),
             Self::Identity => Some(input.to_vec()),
             Self::SqueezeAll => Some(
                 input
@@ -164,25 +149,7 @@ impl WordLayout {
                 )
             }
             Self::Reshape { allow_zero } => {
-                let elements = nxrt_ir::checked_numel(input)?;
-                let mut inferred = None;
-                let mut output = Vec::with_capacity(params.len());
-                for (axis, &dim) in params.iter().enumerate() {
-                    let resolved = match dim {
-                        -1 if inferred.is_none() => {
-                            inferred = Some(axis);
-                            1
-                        }
-                        0 if !allow_zero => *input.get(axis)?,
-                        _ => usize::try_from(dim).ok()?,
-                    };
-                    output.push(resolved);
-                }
-                let known = output.iter().try_fold(1usize, |a, &b| a.checked_mul(b))?;
-                if let Some(axis) = inferred {
-                    output[axis] = elements.checked_div(known)?;
-                }
-                (nxrt_ir::checked_numel(&output)? == elements).then_some(output)
+                nxrt_ir::shape_transform::reshape(input, params, allow_zero).ok()
             }
         }
     }

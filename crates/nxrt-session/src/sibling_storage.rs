@@ -1,5 +1,5 @@
 //! Explicit cold storage policy for lazily created sibling executor headers.
-use crate::{Result, executor::Executor};
+use crate::{Result, session_plan::SessionPlan};
 use nxrt_ep_api::resources::{ResourceClass, ResourceFunding, ResourceGrant};
 
 /// A validated capability for actual Host/process capacity. Kernel execution
@@ -123,7 +123,7 @@ impl SiblingStoragePolicy {
                         .0
                         .reserve(
                             ResourceClass::SessionWorkspace,
-                            std::mem::size_of::<Executor>() as u64,
+                            std::mem::size_of::<SessionPlan>() as u64,
                         )
                         .map_err(|source| nxrt_ep_api::EpError::Backend {
                             operation: "admit Host sibling executor header backing",
@@ -139,14 +139,14 @@ pub(crate) struct SiblingHeaderCredit {
     _grant: Option<ResourceGrant>,
 }
 
-/// Grant is outside the Box: its capacity remains owned through Executor::drop
+/// Grant is outside the Box: its capacity remains owned through plan teardown
 /// AND deallocation of the Box itself. This is never a shared mutable executor.
 pub(crate) struct OwnedSibling {
-    backing: Box<Executor>,
+    backing: Box<SessionPlan>,
     _header_credit: SiblingHeaderCredit,
 }
 impl OwnedSibling {
-    pub(crate) fn new(executor: Executor, credit: SiblingHeaderCredit) -> Self {
+    pub(crate) fn new(executor: SessionPlan, credit: SiblingHeaderCredit) -> Self {
         Self {
             backing: Box::new(executor),
             _header_credit: credit,
@@ -154,13 +154,13 @@ impl OwnedSibling {
     }
 }
 impl std::ops::Deref for OwnedSibling {
-    type Target = Executor;
-    fn deref(&self) -> &Executor {
+    type Target = SessionPlan;
+    fn deref(&self) -> &SessionPlan {
         &self.backing
     }
 }
 impl std::ops::DerefMut for OwnedSibling {
-    fn deref_mut(&mut self) -> &mut Executor {
+    fn deref_mut(&mut self) -> &mut SessionPlan {
         &mut self.backing
     }
 }
@@ -216,7 +216,7 @@ mod tests {
     }
     #[test]
     fn optional_sibling_headers_are_compact_and_none_never_spends_host_capacity() {
-        assert!(std::mem::size_of::<Option<OwnedSibling>>() < std::mem::size_of::<Executor>());
+        assert!(std::mem::size_of::<Option<OwnedSibling>>() < std::mem::size_of::<SessionPlan>());
         let (policy, manager, books) = policy(0);
         let mut session = session(policy);
         assert!(!session.enable_decode_inline().unwrap());
@@ -229,7 +229,7 @@ mod tests {
     }
     #[test]
     fn exact_header_quota_refuses_before_box_then_retries_and_releases_once() {
-        let bytes = std::mem::size_of::<Executor>() as u64;
+        let bytes = std::mem::size_of::<SessionPlan>() as u64;
         let (too_small, rejected_manager, rejected_books) = policy(bytes - 1);
         let mut rejected = session(too_small);
         let error = rejected.enable_verify_sibling().unwrap_err();
@@ -246,11 +246,11 @@ mod tests {
         assert!(session.enable_verify_sibling().unwrap());
         assert_eq!(manager.process_used(Tier::Host), bytes);
         assert_eq!(books.used(Tier::Host), bytes);
-        let original = session.verify_exec.as_deref().unwrap() as *const Executor;
+        let original = session.verify_exec.as_deref().unwrap() as *const SessionPlan;
         assert!(session.enable_verify_sibling().unwrap());
         assert_eq!(
             original,
-            session.verify_exec.as_deref().unwrap() as *const Executor
+            session.verify_exec.as_deref().unwrap() as *const SessionPlan
         );
         assert_eq!(manager.process_used(Tier::Host), bytes);
         drop(session);
@@ -415,7 +415,7 @@ mod managed_entry_tests {
     }
     #[test]
     fn automatic_domain_host_must_match_the_actual_ordinary_allocator() {
-        let bytes = std::mem::size_of::<Executor>() as u64;
+        let bytes = std::mem::size_of::<SessionPlan>() as u64;
         let a = host_fixture(bytes + 64);
         let b = host_fixture(bytes + 64);
         let buffer = b.cpu.allocate(16, 64).unwrap();
@@ -464,7 +464,7 @@ mod managed_entry_tests {
     }
     #[test]
     fn automatic_header_funding_uses_the_selected_fallback_allocator_not_primary_domain() {
-        let bytes = std::mem::size_of::<Executor>() as u64;
+        let bytes = std::mem::size_of::<SessionPlan>() as u64;
         let a = host_fixture(bytes + 64);
         let b = host_fixture(bytes + 64);
         let buffer = b.cpu.allocate(16, 64).unwrap();
@@ -503,7 +503,7 @@ mod managed_entry_tests {
     #[test]
     fn direct_managed_entry_resolves_real_host_and_refuses_system_or_foreign_bypass() {
         let manager = ProcessMemoryManager::new().unwrap();
-        let bytes = std::mem::size_of::<Executor>() as u64;
+        let bytes = std::mem::size_of::<SessionPlan>() as u64;
         let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
             DeviceKey::HOST,
             0,

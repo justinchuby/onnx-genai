@@ -4,6 +4,7 @@ Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separatio
 
 ## Owns
 - Safe Rust adapter over ONNX Runtime (`nxrt-ort-sys`) for ORT-backed inference, I/O binding, and ORT allocator integration.
+- Captured ORT input updates and transfer ordering; raw CUDA operations come from `nxrt-cuda-memory`.
 
 ## Does not own
 - New GenAI product logic that duplicates `nxrt-engine` (sampling, speculative policies, memory governance should converge in shared crates rather than forking here).

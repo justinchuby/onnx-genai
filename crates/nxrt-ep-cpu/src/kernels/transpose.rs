@@ -52,24 +52,12 @@
 
 use std::mem::MaybeUninit;
 
+use nxrt_ep_api::tensor::host_permutation::{PermutationSchedule, copy_permuted};
 use nxrt_ep_api::{EpError, Kernel, KernelFactory, Result, TensorMut, TensorView, ViewOutput};
 use nxrt_ir::transpose::packed_lane_bits;
 use nxrt_ir::{DataType, Node, compute_contiguous_strides};
 
-use super::{
-    check_arity, checked_dense_byte_len, elem_size, to_dense_bytes, view_may_overlap_output,
-    write_dense_bytes,
-};
-use crate::strided::{next_index, numel};
-
-/// Tile edge, in elements, for the blocked 2-D scatter.
-///
-/// A 64x64 tile of 4-byte elements is 16 KiB on each side, so a source tile, a
-/// destination tile and their TLB entries all sit in a 32 KiB L1 without
-/// evicting each other. The point of the tile is that a column walk of the
-/// source touches 64 rows and then reuses all of them, instead of touching 64
-/// rows once each and returning to the first after the row pitch has evicted it.
-const TILE: usize = 64;
+use super::check_arity;
 
 /// Minimum output bytes before the parallel fan-out is worth its latency.
 ///
@@ -110,77 +98,6 @@ impl KernelFactory for TransposeFactory {
     }
 }
 
-/// A permutation reduced to the axes that actually interleave.
-///
-/// `shape` and `perm` describe the same element mapping as the originals, with
-/// size-1 axes dropped and mergeable neighbours fused.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct Collapsed {
-    /// Input shape after collapsing.
-    shape: Vec<usize>,
-    /// Permutation over the collapsed axes: output axis `i` is input axis
-    /// `perm[i]`.
-    perm: Vec<usize>,
-}
-
-/// Drop size-1 axes and fuse adjacent axes that stay adjacent.
-///
-/// Returns a rank-0 result for an empty or single-element tensor, which the
-/// callers treat as "one contiguous block".
-fn collapse(in_shape: &[usize], perm: &[usize]) -> Collapsed {
-    // Output-order view of the walk: `out_axes[i]` is the input axis that
-    // supplies output axis `i`, with its extent.
-    let mut out_axes: Vec<(usize, usize)> = perm
-        .iter()
-        .map(|&p| (p, in_shape[p]))
-        .filter(|&(_, dim)| dim != 1)
-        .collect();
-
-    // Renumber the surviving input axes densely, preserving their relative
-    // order, so "adjacent in the input" stays a `+1` test after size-1 axes have
-    // been removed. Without this, dropping axis 1 from `perm=[0,2]` would leave
-    // `2` looking non-adjacent to `0` when in fact nothing separates them any
-    // more.
-    let mut surviving: Vec<usize> = out_axes.iter().map(|&(axis, _)| axis).collect();
-    surviving.sort_unstable();
-    for (axis, _) in out_axes.iter_mut() {
-        *axis = surviving.binary_search(axis).expect("axis is in the set");
-    }
-
-    // Fuse: output axes `i`, `i+1` whose input axes are consecutive address one
-    // contiguous run in both tensors.
-    let mut fused: Vec<(usize, usize)> = Vec::with_capacity(out_axes.len());
-    for (axis, dim) in out_axes {
-        match fused.last_mut() {
-            Some((prev_axis, prev_dim)) if *prev_axis + 1 == axis => {
-                *prev_dim *= dim;
-                // The fused pair keeps the *lower* input axis as its identity so
-                // later neighbours can fuse onto it in turn; its extent now
-                // covers both, so a following axis is adjacent iff it equals
-                // `axis + 1`.
-                *prev_axis = axis;
-            }
-            _ => fused.push((axis, dim)),
-        }
-    }
-
-    // Renumber again: fusion removed axes, so the identities are sparse.
-    let mut kept: Vec<usize> = fused.iter().map(|&(axis, _)| axis).collect();
-    kept.sort_unstable();
-    let rank = kept.len();
-    let mut shape = vec![0usize; rank];
-    let mut collapsed_perm = Vec::with_capacity(rank);
-    for (axis, dim) in fused {
-        let dense = kept.binary_search(&axis).expect("axis is in the set");
-        shape[dense] = dim;
-        collapsed_perm.push(dense);
-    }
-    Collapsed {
-        shape,
-        perm: collapsed_perm,
-    }
-}
-
 impl Kernel for TransposeKernel {
     fn uses_workspace(&self) -> bool {
         false
@@ -208,6 +125,11 @@ impl Kernel for TransposeKernel {
             }
             None => (0..rank).rev().collect(),
         };
+        let Some(bits) = packed_lane_bits(inputs[0].dtype) else {
+            // SAFETY: The kernel caller supplies live readable input and
+            // writable output for all validated addresses.
+            return unsafe { copy_permuted(&inputs[0], &mut outputs[0], &perm, &CpuPermutation) };
+        };
         if perm.iter().any(|&axis| axis >= rank) || {
             let mut sorted = perm.clone();
             sorted.sort_unstable();
@@ -231,85 +153,7 @@ impl Kernel for TransposeKernel {
                 outputs[0].shape
             )));
         }
-        if let Some(bits) = packed_lane_bits(inputs[0].dtype) {
-            return permute_packed(&inputs[0], &mut outputs[0], &perm, bits);
-        }
-        let esize = elem_size(inputs[0].dtype)?;
-        inputs[0].validate()?;
-        outputs[0].validate()?;
-        if !inputs[0].device.is_host_accessible() {
-            return Err(EpError::InvalidTensorView {
-                reason: format!(
-                    "Transpose: input tensor is on non-host device {:?}; transfer it to CPU first",
-                    inputs[0].device
-                ),
-            });
-        }
-        if !outputs[0].device.is_host_accessible() {
-            return Err(EpError::InvalidTensorView {
-                reason: format!(
-                    "Transpose: output tensor is on non-host device {:?}; allocate the output on CPU",
-                    outputs[0].device
-                ),
-            });
-        }
-        let (total, bytes) = checked_dense_byte_len(&out_shape, esize)?;
-        if total == 0 {
-            return Ok(());
-        }
-        if bytes > isize::MAX as usize {
-            return Err(EpError::KernelFailed(format!(
-                "Transpose: output shape {out_shape:?} ({bytes} bytes) exceeds addressable slice limit; reduce dimensions"
-            )));
-        }
-
-        // Fast path: read the input in place and write straight into the
-        // contiguous output using `&mut [MaybeUninit<u8>]` so uninitialized
-        // `HostAllocator` outputs remain sound.
-        if inputs[0].is_contiguous()
-            && outputs[0].is_contiguous()
-            && !view_may_overlap_output(&inputs[0], &outputs[0])
-        {
-            // SAFETY: `inputs[0]` and `outputs[0]` are validated, contiguous,
-            // host-accessible views of `bytes <= isize::MAX` proven disjoint by
-            // `view_may_overlap_output`. `MaybeUninit<u8>` allows uninitialized
-            // output bytes without UB.
-            let (src, dst) = unsafe {
-                (
-                    std::slice::from_raw_parts(inputs[0].data_ptr::<u8>(), bytes),
-                    std::slice::from_raw_parts_mut(
-                        outputs[0].data_ptr_mut::<MaybeUninit<u8>>(),
-                        bytes,
-                    ),
-                )
-            };
-            permute_bytes(src, dst, &in_shape, &perm, esize)?;
-            return Ok(());
-        }
-
-        // Strided or aliased input: materialize one dense source snapshot.
-        let din = to_dense_bytes(&inputs[0])?;
-        if outputs[0].is_contiguous() {
-            // SAFETY: `din` is a fresh owned buffer disjoint from the validated,
-            // contiguous, host-accessible output of `bytes <= isize::MAX`.
-            let dst = unsafe {
-                std::slice::from_raw_parts_mut(outputs[0].data_ptr_mut::<MaybeUninit<u8>>(), bytes)
-            };
-            permute_bytes(&din, dst, &in_shape, &perm, esize)?;
-            return Ok(());
-        }
-
-        let mut out = Vec::<MaybeUninit<u8>>::new();
-        out.try_reserve_exact(bytes).map_err(|_| {
-            EpError::KernelFailed(format!(
-                "Transpose: failed to allocate {bytes} bytes for strided output shape {out_shape:?}"
-            ))
-        })?;
-        out.resize_with(bytes, MaybeUninit::uninit);
-        permute_bytes(&din, &mut out, &in_shape, &perm, esize)?;
-        // SAFETY: `permute_bytes` initializes every byte of `out`.
-        let init = unsafe { std::slice::from_raw_parts(out.as_ptr().cast::<u8>(), bytes) };
-        write_dense_bytes(&mut outputs[0], init)
+        permute_packed(&inputs[0], &mut outputs[0], &perm, bits)
     }
 
     fn supports_strided_input(&self, _input_idx: usize) -> bool {
@@ -412,264 +256,21 @@ fn permute_packed(
     Ok(())
 }
 
-#[inline]
-fn copy_to_uninit(dst: &mut [MaybeUninit<u8>], src: &[u8]) {
-    assert_eq!(dst.len(), src.len());
-    // SAFETY: `dst` and `src` are valid non-overlapping Rust slices of equal
-    // byte length; `MaybeUninit<u8>` has identical layout to `u8`.
-    unsafe {
-        std::ptr::copy_nonoverlapping(src.as_ptr(), dst.as_mut_ptr().cast::<u8>(), src.len());
-    }
-}
+struct CpuPermutation;
 
-/// Permute `src` into `dst`, both dense row-major, choosing the cheapest path.
-fn permute_bytes(
-    src: &[u8],
-    dst: &mut [MaybeUninit<u8>],
-    in_shape: &[usize],
-    perm: &[usize],
-    esize: usize,
-) -> Result<()> {
-    debug_assert_eq!(src.len(), dst.len());
-    let collapsed = collapse(in_shape, perm);
-    let rank = collapsed.shape.len();
-
-    // Paths 1 and 2: nothing interleaves, so the tensors are byte-identical.
-    if rank <= 1 || collapsed.perm.iter().copied().eq(0..rank) {
-        copy_to_uninit(dst, src);
-        return Ok(());
+// SAFETY: The CPU task runtime covers the destination with disjoint chunk
+// runs and joins every callback before it returns or propagates a panic.
+unsafe impl PermutationSchedule for CpuPermutation {
+    fn units_per_chunk(&self, units: usize, unit_bytes: usize) -> Option<usize> {
+        parallel_blocks_per_task(units, unit_bytes)
     }
 
-    // Path 3: the permutation fixes a trailing run of axes, so whole blocks of
-    // `inner` elements move together.
-    let fixed_suffix = collapsed
-        .perm
-        .iter()
-        .enumerate()
-        .rev()
-        .take_while(|&(i, &p)| i == p)
-        .count();
-    if fixed_suffix > 0 {
-        let split = rank - fixed_suffix;
-        let inner: usize = collapsed.shape[split..].iter().product();
-        block_move(
-            src,
-            dst,
-            &collapsed.shape[..split],
-            &collapsed.perm[..split],
-            inner * esize,
-        )?;
-        return Ok(());
-    }
-
-    // Path 4: the last axis moves. Reduce to batched 2-D transposes when the
-    // permutation is a pure swap of the two innermost axes under any batch
-    // prefix, which is what every real attention and matmul layout collapses to.
-    if rank == 2 {
-        blocked_2d(src, dst, collapsed.shape[0], collapsed.shape[1], esize);
-        return Ok(());
-    }
-    if collapsed.perm[..rank - 2].iter().copied().eq(0..rank - 2)
-        && collapsed.perm[rank - 2] == rank - 1
-        && collapsed.perm[rank - 1] == rank - 2
+    fn for_chunks<F>(&self, dst: &mut [MaybeUninit<u8>], chunk_bytes: usize, copy: F)
+    where
+        F: Fn(usize, &mut [MaybeUninit<u8>]) + Sync,
     {
-        let batch: usize = collapsed.shape[..rank - 2].iter().product();
-        let rows = collapsed.shape[rank - 2];
-        let cols = collapsed.shape[rank - 1];
-        let plane = rows * cols * esize;
-        batched_blocked_2d(src, dst, batch, rows, cols, esize, plane);
-        return Ok(());
+        crate::task_runtime::chunk_runs_mut(dst, chunk_bytes, 1, copy);
     }
-
-    // General fallback: an odometer, but over the collapsed axes only, and
-    // writing straight into `dst`.
-    scatter_general(src, dst, &collapsed.shape, &collapsed.perm, esize)?;
-    Ok(())
-}
-
-/// Move `block` contiguous bytes per output position, permuting the positions.
-///
-/// `shape`/`perm` describe the outer axes only; the trailing axes the
-/// permutation fixed have already been folded into `block`.
-fn block_move(
-    src: &[u8],
-    dst: &mut [MaybeUninit<u8>],
-    shape: &[usize],
-    perm: &[usize],
-    block: usize,
-) -> Result<()> {
-    let out_shape: Vec<usize> = perm.iter().map(|&p| shape[p]).collect();
-    let in_strides = compute_contiguous_strides(shape)?;
-    let blocks = numel(&out_shape);
-    debug_assert_eq!(blocks * block, dst.len());
-
-    // Strides of the *output* walk expressed in input blocks, so the source
-    // offset for output block `n` is a dot product with `n`'s mixed-radix
-    // digits — no odometer state to carry between tasks, which is what lets the
-    // parallel split below hand each task an arbitrary block range.
-    let src_block_strides: Vec<usize> = perm.iter().map(|&p| in_strides[p] as usize).collect();
-
-    let body = |dst_chunk: &mut [MaybeUninit<u8>], first_block: usize| {
-        let mut idx = unflatten(first_block, &out_shape);
-        let mut written = 0usize;
-        loop {
-            let src_block: usize = idx
-                .iter()
-                .zip(&src_block_strides)
-                .map(|(&i, &s)| i * s)
-                .sum();
-            let src_at = src_block * block;
-            copy_to_uninit(
-                &mut dst_chunk[written..written + block],
-                &src[src_at..src_at + block],
-            );
-            written += block;
-            if written == dst_chunk.len() || !next_index(&out_shape, &mut idx) {
-                break;
-            }
-        }
-    };
-
-    match parallel_blocks_per_task(blocks, block) {
-        Some(per_chunk) => {
-            crate::task_runtime::chunk_runs_mut(dst, per_chunk * block, 1, |first, run| {
-                body(run, first * per_chunk);
-            });
-        }
-        None => body(dst, 0),
-    }
-    Ok(())
-}
-
-/// Cache-blocked 2-D transpose of a `rows x cols` matrix of `esize`-byte
-/// elements, split across workers by destination row bands.
-fn blocked_2d(src: &[u8], dst: &mut [MaybeUninit<u8>], rows: usize, cols: usize, esize: usize) {
-    // The destination is `cols x rows`, so a band of destination rows is a
-    // contiguous, disjoint range — which is what lets `chunk_runs_mut` hand each
-    // worker a `&mut [MaybeUninit<u8>]` without any unsafe pointer splitting.
-    let dst_row = rows * esize;
-    match parallel_blocks_per_task(cols, dst_row) {
-        Some(per_chunk) => {
-            crate::task_runtime::chunk_runs_mut(dst, per_chunk * dst_row, 1, |first, run| {
-                blocked_2d_band(src, run, rows, cols, esize, first * per_chunk);
-            });
-        }
-        None => blocked_2d_band(src, dst, rows, cols, esize, 0),
-    }
-}
-
-/// One band of destination rows `[first_dst_row, first_dst_row + band)`.
-///
-/// `band` is inferred from `dst.len()`, so the final chunk's short tail needs no
-/// special case.
-fn blocked_2d_band(
-    src: &[u8],
-    dst: &mut [MaybeUninit<u8>],
-    rows: usize,
-    cols: usize,
-    esize: usize,
-    first_dst_row: usize,
-) {
-    let dst_row = rows * esize;
-    let band = dst.len() / dst_row;
-    let mut c0 = first_dst_row;
-    while c0 < first_dst_row + band {
-        let cn = TILE.min(first_dst_row + band - c0);
-        let mut r0 = 0;
-        while r0 < rows {
-            let rn = TILE.min(rows - r0);
-            for c in c0..c0 + cn {
-                let base = (c - first_dst_row) * dst_row + r0 * esize;
-                let out_run = &mut dst[base..base + rn * esize];
-                for r in 0..rn {
-                    let src_at = ((r0 + r) * cols + c) * esize;
-                    copy_to_uninit(
-                        &mut out_run[r * esize..(r + 1) * esize],
-                        &src[src_at..src_at + esize],
-                    );
-                }
-            }
-            r0 += TILE;
-        }
-        c0 += cn;
-    }
-}
-
-/// `batch` independent `rows x cols` transposes laid out back to back.
-///
-/// Splitting at the batch level when there are enough planes keeps each worker
-/// on whole planes; `blocked_2d_band` rather than `blocked_2d` is called inside
-/// so the two levels cannot both fan out for the same bytes.
-fn batched_blocked_2d(
-    src: &[u8],
-    dst: &mut [MaybeUninit<u8>],
-    batch: usize,
-    rows: usize,
-    cols: usize,
-    esize: usize,
-    plane: usize,
-) {
-    match parallel_blocks_per_task(batch, plane) {
-        Some(per_chunk) => {
-            crate::task_runtime::chunk_runs_mut(dst, per_chunk * plane, 1, |first, run| {
-                for (n, dst_plane) in run.chunks_mut(plane).enumerate() {
-                    let base = (first * per_chunk + n) * plane;
-                    blocked_2d_band(&src[base..base + plane], dst_plane, rows, cols, esize, 0);
-                }
-            });
-        }
-        None => {
-            // Too few planes to split, so let each plane decide for itself
-            // whether it is large enough to fan out.
-            for (n, dst_plane) in dst.chunks_mut(plane).enumerate() {
-                let base = n * plane;
-                blocked_2d(&src[base..base + plane], dst_plane, rows, cols, esize);
-            }
-        }
-    }
-}
-
-/// Element-wise odometer over collapsed axes, writing straight into `dst`.
-///
-/// Reached only by permutations that move the last axis and are not a swap of
-/// the innermost pair — rank >= 3 after collapsing with a rotation, which real
-/// models produce rarely. It is still strictly better than the original: the
-/// odometer runs over the collapsed rank, and there is no intermediate buffer.
-fn scatter_general(
-    src: &[u8],
-    dst: &mut [MaybeUninit<u8>],
-    shape: &[usize],
-    perm: &[usize],
-    esize: usize,
-) -> Result<()> {
-    let out_shape: Vec<usize> = perm.iter().map(|&p| shape[p]).collect();
-    let in_strides = compute_contiguous_strides(shape)?;
-    let src_strides: Vec<usize> = perm.iter().map(|&p| in_strides[p] as usize).collect();
-    let mut idx = vec![0usize; shape.len()];
-    let mut written = 0usize;
-    loop {
-        let src_elem: usize = idx.iter().zip(&src_strides).map(|(&i, &s)| i * s).sum();
-        let src_at = src_elem * esize;
-        copy_to_uninit(
-            &mut dst[written..written + esize],
-            &src[src_at..src_at + esize],
-        );
-        written += esize;
-        if !next_index(&out_shape, &mut idx) {
-            break;
-        }
-    }
-    Ok(())
-}
-
-/// Mixed-radix digits of `flat` under `shape`.
-fn unflatten(mut flat: usize, shape: &[usize]) -> Vec<usize> {
-    let mut idx = vec![0usize; shape.len()];
-    for axis in (0..shape.len()).rev() {
-        idx[axis] = flat % shape[axis];
-        flat /= shape[axis];
-    }
-    idx
 }
 
 /// `Some(units_per_chunk)` when splitting `units` of `unit_bytes` each pays off.
@@ -703,6 +304,7 @@ fn parallel_blocks_per_task(units: usize, unit_bytes: usize) -> Option<usize> {
 mod tests {
     use super::*;
     use crate::kernels::testutil::Owned;
+    use crate::strided::{next_index, numel};
     use nxrt_ir::{DataType, DeviceId};
 
     fn run(perm: Option<Vec<usize>>, input: &Owned, out: &mut Owned) {
@@ -857,56 +459,6 @@ mod tests {
         }
     }
 
-    /// Collapsing is the step every fast path depends on, so check it against
-    /// the element walk directly rather than only through the kernel.
-    #[test]
-    fn collapse_matches_the_element_walk() {
-        let shapes: &[&[usize]] = &[&[4], &[3, 5], &[1, 4, 1], &[2, 3, 4], &[2, 1, 3, 4]];
-        for shape in shapes {
-            let n = numel(shape);
-            let src: Vec<u8> = (0..n).map(|i| (i % 253) as u8).collect();
-            for perm in permutations(shape.len()) {
-                let collapsed = collapse(shape, &perm);
-                assert_eq!(
-                    numel(&collapsed.shape),
-                    n,
-                    "collapse changed the element count for {shape:?} {perm:?}"
-                );
-                assert_eq!(
-                    reference(&src, &collapsed.shape, &collapsed.perm, 1),
-                    reference(&src, shape, &perm, 1),
-                    "shape {shape:?} perm {perm:?}"
-                );
-            }
-        }
-    }
-
-    /// A permutation that only moves size-1 axes, or that is written out as the
-    /// identity, must reach the single-`memcpy` path rather than the scatter.
-    #[test]
-    fn identity_shaped_permutations_collapse_to_a_single_block() {
-        assert_eq!(collapse(&[2, 3, 4], &[0, 1, 2]).shape, vec![24]);
-        assert_eq!(collapse(&[1, 6, 1], &[2, 1, 0]).shape, vec![6]);
-        assert_eq!(collapse(&[4, 1, 5], &[1, 0, 2]).shape, vec![20]);
-        // A genuine interleave must survive collapsing.
-        assert_eq!(
-            collapse(&[2, 3, 4], &[1, 0, 2]),
-            Collapsed {
-                shape: vec![2, 3, 4],
-                perm: vec![1, 0, 2]
-            }
-        );
-        // The attention layout: (B,S,H,D) -> (B,H,S,D) keeps D innermost, so it
-        // stays a block move over three axes rather than becoming a scatter.
-        assert_eq!(
-            collapse(&[2, 8, 4, 64], &[0, 2, 1, 3]),
-            Collapsed {
-                shape: vec![2, 8, 4, 64],
-                perm: vec![0, 2, 1, 3]
-            }
-        );
-    }
-
     /// The direct-write path must not be taken when the output aliases the
     /// input, and the fallback it takes instead must still be correct. Without
     /// the guard this is a silent wrong-answer bug, not a crash.
@@ -933,15 +485,55 @@ mod tests {
             &strides,
             cpu,
         );
-        assert!(
-            view_may_overlap_output(&view, &out),
-            "an exactly-aliasing output must be rejected"
-        );
         TransposeKernel { perm: None }
             .execute(&[view], &mut [out])
             .unwrap();
         let expect: Vec<f32> = (0..16).map(|i| ((i % 4) * 4 + i / 4) as f32).collect();
         assert_eq!(buffer, expect, "the aliasing fallback produced wrong data");
+
+        let mut shifted = [-99_i32, 1, 2, 3, 4, 5, 6, -99, -99, -99];
+        let ptr = shifted.as_mut_ptr();
+        let input = TensorView::new(
+            DevicePtr(ptr.cast()),
+            DataType::Int32,
+            &[2, 3],
+            &[3, 1],
+            cpu,
+        )
+        .with_byte_offset(size_of::<i32>());
+        let output = TensorMut::new(
+            DevicePtrMut(ptr.cast()),
+            DataType::Int32,
+            &[3, 2],
+            &[2, 1],
+            cpu,
+        )
+        .with_byte_offset(3 * size_of::<i32>());
+        TransposeKernel { perm: None }
+            .execute(&[input], &mut [output])
+            .unwrap();
+        assert_eq!(shifted, [-99, 1, 2, 1, 4, 2, 5, 3, 6, -99]);
+
+        let mut strided = [1_i32, 2, 3, 4, 5, 6, -99, -99];
+        let ptr = strided.as_mut_ptr();
+        let input = TensorView::new(
+            DevicePtr(ptr.cast()),
+            DataType::Int32,
+            &[2, 3],
+            &[3, 1],
+            cpu,
+        );
+        let output = TensorMut::new(
+            DevicePtrMut(ptr.cast()),
+            DataType::Int32,
+            &[3, 2],
+            &[3, 1],
+            cpu,
+        );
+        TransposeKernel { perm: None }
+            .execute(&[input], &mut [output])
+            .unwrap();
+        assert_eq!(strided, [1, 4, 3, 2, 5, 6, 3, 6]);
     }
 
     /// A zero-element tensor must not touch memory or fail; the odometer in the
@@ -969,19 +561,28 @@ mod tests {
         assert!(format!("{error}").contains("not a permutation"), "{error}");
     }
 
-    /// The parallel fan-out must be bit-identical to the serial path, and must
-    /// actually be exercised: tensors above the threshold with several workers,
-    /// one per path.
     #[test]
-    fn the_parallel_path_is_bit_identical_to_the_serial_path() {
-        let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(4)
-            .build()
-            .unwrap();
+    fn both_scheduling_policies_match_the_reference() {
+        check_scheduling_policies(false);
+    }
+
+    #[test]
+    #[ignore = "requires this exact test alone and at least two native task threads"]
+    fn isolated_native_fanout_matches_serial() {
+        assert!(
+            crate::task_runtime::width() > 1,
+            "run alone with ONNX_GENAI_CPU_TASK_THREADS=4"
+        );
+        check_scheduling_policies(true);
+    }
+
+    fn check_scheduling_policies(require_fanout: bool) {
+        use crate::task_runtime::testing::{counters, force_serial};
+
         let cases: &[(&[usize], &[usize])] = &[
-            (&[4, 32, 8, 64], &[0, 2, 1, 3]),
-            (&[512, 256], &[1, 0]),
-            (&[8, 128, 96], &[0, 2, 1]),
+            (&[5, 33, 8, 64], &[0, 2, 1, 3]),
+            (&[513, 257], &[1, 0]),
+            (&[9, 128, 96], &[0, 2, 1]),
         ];
         for (shape, perm) in cases {
             let n = numel(shape);
@@ -990,16 +591,20 @@ mod tests {
             let out_shape: Vec<usize> = perm.iter().map(|&p| shape[p]).collect();
             let input = raw_f32(shape, &src);
             let mut out = Owned::zeros(DataType::Float32, &out_shape);
-            pool.install(|| run(Some(perm.to_vec()), &input, &mut out));
+            out.bytes.fill(0xff);
+            let before = require_fanout.then(|| counters().dispatches);
+            run(Some(perm.to_vec()), &input, &mut out);
             assert_eq!(out.bytes, expect, "{shape:?} {perm:?}");
-            // And serially, from the same inputs, to pin that the split is not
-            // what makes it right.
+            if let Some(before) = before {
+                assert!(
+                    counters().dispatches > before,
+                    "fixture did not use native fan-out for {shape:?} {perm:?}"
+                );
+            }
             let mut serial = Owned::zeros(DataType::Float32, &out_shape);
-            rayon::ThreadPoolBuilder::new()
-                .num_threads(1)
-                .build()
-                .unwrap()
-                .install(|| run(Some(perm.to_vec()), &input, &mut serial));
+            serial.bytes.fill(0xff);
+            let _serial = force_serial();
+            run(Some(perm.to_vec()), &input, &mut serial);
             assert_eq!(serial.bytes, out.bytes, "{shape:?} {perm:?}");
         }
     }

@@ -8,7 +8,8 @@ use nxrt_ir::Node;
 
 use super::typed_workspace::TypedWorkspace;
 use crate::dispatch_float;
-use crate::dtype::{ComputeDomain, NumericElem, to_dense_into, write_dense};
+use crate::dtype::{NumericElem, to_dense_into, write_dense};
+use nxrt_ep_ops::arithmetic::ComputeDomain;
 
 #[cfg(not(miri))]
 const MIN_PARALLEL_LPNORM_ELEMENTS: usize = 16 * 1024;

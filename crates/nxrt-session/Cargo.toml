@@ -11,7 +11,7 @@ categories = ["science", "api-bindings"]
 [features]
 # Standalone calibration enables complete CPU/target fragment trace qualification.
 expert-cost-calibration = ["nxrt-ep-cpu/tracing"]
-staged-kv-tail-test-probe = ["nxrt-ep-api/staged-kv-tail-test-probe"]
+staged-kv-tail-test-probe = ["nxrt-executor/staged-kv-tail-test-probe"]
 default = ["cuda-13000"]
 cuda = ["dep:nxrt-ep-cuda", "nxrt-ep-cuda/cuda"]
 gpu-tests = ["cuda", "nxrt-ep-cuda/gpu-tests"]
@@ -32,6 +32,8 @@ nxrt-optimizer = { workspace = true }
 onnx-std = { workspace = true }
 nxrt-ep-api = { workspace = true }
 nxrt-ep-cpu = { workspace = true }
+nxrt-tensor = { workspace = true }
+nxrt-executor = { workspace = true }
 nxrt-ep-cuda = { path = "../nxrt-ep-cuda", version = "=0.1.0-dev.8", optional = true, default-features = false }
 nxrt-tracer = { workspace = true }
 tracing = { workspace = true }

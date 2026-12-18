@@ -21,7 +21,7 @@ use nxrt_optimizer::{
     },
 };
 
-use crate::scatter::TensorScatterBounds;
+use crate::{elementwise::NarrowAddGeometry, scatter::TensorScatterBounds};
 
 use super::{
     Api, Buffer, Device, Dispatch, Result,
@@ -524,6 +524,26 @@ fn recurrence_ports_have_dtype(
         .all(|id| admits(graph.value(id).dtype()))
 }
 
+fn range_needs_value_sized_standalone(graph: &Graph, node: &Node) -> bool {
+    graph.nodes().len() == 1
+        && node
+            .input_values()
+            .any(|id| graph.inputs().contains(&id) && !graph.is_constant_initializer(id))
+        && node.output_values().any(|id| {
+            graph.value(id).tensor_shape().is_none_or(|shape| {
+                shape.iter().any(|extent| {
+                    !extent.is_static()
+                        && !graph.inputs().iter().any(|&id| {
+                            graph
+                                .value(id)
+                                .tensor_shape()
+                                .is_some_and(|shape| shape.contains(extent))
+                        })
+                })
+            })
+        })
+}
+
 fn admits_source_node<'g>(
     graph: &'g Graph,
     node: &Node,
@@ -566,6 +586,46 @@ fn admits_source_node<'g>(
     }
     if effective.op_type == "RMSNormalization" {
         return crate::layer_normalization::admits_graph_rms_fp32(effective, graph, version);
+    }
+    if effective.op_type == "Range" && range_needs_value_sized_standalone(graph, effective) {
+        // Unlike a shape-derived Range in a larger graph, an isolated Range
+        // with an unbound extent needs the per-node runtime scalar sizing path.
+        return false;
+    }
+    if effective.op_type == "Swish" {
+        return crate::elementwise::swish_alpha(effective, version).is_some()
+            && effective
+                .input_values()
+                .chain(effective.output_values())
+                .all(|id| {
+                    matches!(
+                        graph.value(id).dtype(),
+                        DataType::Float32 | DataType::Undefined
+                    )
+                });
+    }
+    if effective.op_type == "Add"
+        && effective
+            .input_values()
+            .chain(effective.output_values())
+            .any(|id| crate::elementwise::narrow_add_format(graph.value(id).dtype()).is_some())
+    {
+        let Some(ports) = crate::elementwise::narrow_add_ports(effective, graph, version) else {
+            return false;
+        };
+        // Whole-graph output binding can skip specialization for empty runs.
+        // Leave unresolved narrow broadcasts to the checked per-node path.
+        let [Some(a), Some(b), Some(y)] = ports.map(|value| {
+            value
+                .tensor_shape()
+                .and_then(|shape| as_static_shape(shape))
+        }) else {
+            return false;
+        };
+        return matches!(
+            NarrowAddGeometry::checked(&a, &b),
+            Ok(NarrowAddGeometry::Dense(geometry)) if geometry.output == y
+        );
     }
     if crate::linear_attention::matches(effective, version) {
         // A standalone recurrence can handle an empty update without a GPU
@@ -639,7 +699,6 @@ fn admits_source_node<'g>(
                 | "Split"
                 | "Sqrt"
                 | "Sub"
-                | "Swish"
                 | "TopK"
                 | "Transpose"
         )
@@ -10250,7 +10309,7 @@ fn emit(
     }
     if graph.value(output).dtype() == DataType::Int64
         && let Some(code) = crate::bitwise::integer_arithmetic(node, version)
-            .map(|(code, _)| code)
+            .map(|op| op.integer)
             .or_else(|| {
                 matches!(node.op_type.as_str(), "BitwiseXor" | "Mod")
                     .then(|| crate::bitwise::Bitwise::opcode(node, version))
@@ -10291,6 +10350,53 @@ fn emit(
             )
         }?;
         return Ok(result[0].clone());
+    }
+    let dtype = graph.value(output).dtype();
+    if crate::elementwise::narrow_add_ports(node, graph, version).is_some() {
+        let ([left, right], [Some(a), Some(b)]) = (inputs, node.inputs()) else {
+            return Err(unsupported(node, "narrow Add requires two inputs"));
+        };
+        let geometry =
+            NarrowAddGeometry::checked(&logical_shape(graph, *a)?, &logical_shape(graph, *b)?)
+                .map_err(|error| unsupported(node, error))?;
+        let NarrowAddGeometry::Dense(geometry) = geometry else {
+            return Err(unsupported(
+                node,
+                "empty narrow Add requires per-node dispatch",
+            ));
+        };
+        if geometry.output != logical_shape(graph, output)? {
+            return Err(unsupported(
+                node,
+                "narrow Add broadcast result differs from the declared shape",
+            ));
+        }
+        let mut unpack = |value, shape: [i32; 4]| {
+            crate::cast::emit_graph_packed_float(
+                builder,
+                value,
+                dtype,
+                Tensor::new(shape, Scalar::F32)?,
+                shape.into_iter().map(|n| n as usize).product(),
+                true,
+            )
+        };
+        let left = unpack(left, geometry.left)?;
+        let right = unpack(right, geometry.right)?;
+        let sum = broadcast_binary(builder, node, Binary::Add, &left, &right)?;
+        return crate::cast::emit_graph_packed_float(
+            builder,
+            &sum,
+            dtype,
+            tensor(graph, output)?,
+            geometry
+                .output_bhwc
+                .into_iter()
+                .map(|n| n as usize)
+                .product(),
+            false,
+        )
+        .map_err(|error| unsupported(node, error));
     }
     if node.op_type == "Transpose"
         && node
@@ -14174,6 +14280,114 @@ fn whole_graph_rms_admission_proves_scale_broadcast_and_storage() {
             accepted,
             "{dtype:?} scale [{channels}]"
         );
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn narrow_add_uses_whole_graph_only_for_a_proven_nonempty_broadcast() {
+    use nxrt_ir::{Dim, static_shape};
+
+    for (symbolic, whole) in [(false, true), (true, false)] {
+        let mut graph = Graph::new();
+        graph.set_opset_import("", 13);
+        let width = if symbolic {
+            Dim::Symbolic(graph.intern_symbol("width"))
+        } else {
+            Dim::Static(1)
+        };
+        let dtype = DataType::Float16;
+        let left = graph.create_named_value("left", dtype, vec![Dim::Static(2), width]);
+        let right = graph.create_named_value("right", dtype, static_shape([1, 3]));
+        let output = graph.create_named_value("output", dtype, static_shape([2, 3]));
+        graph.set_inputs(vec![left, right]);
+        graph.set_outputs(vec![output]);
+        let id = NodeId(0);
+        graph.insert_node(Node::new(
+            id,
+            "Add",
+            vec![Some(left), Some(right)],
+            vec![output],
+        ));
+        assert!(crate::elementwise::claims_narrow_add(
+            graph.node(id),
+            &graph,
+            13
+        ));
+        assert_eq!(admits_source(&graph), whole);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn standalone_value_sized_range_does_not_take_shape_specialization() {
+    use nxrt_ir::{Dim, TensorData, static_shape};
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 13);
+    let start = graph.create_named_value("start", DataType::Int64, vec![]);
+    let limit = graph.create_named_value("limit", DataType::Int64, vec![]);
+    let delta = graph.create_named_value("delta", DataType::Int64, vec![]);
+    let length = Dim::Symbolic(graph.intern_symbol("length"));
+    let output = graph.create_named_value("output", DataType::Int64, vec![length]);
+    graph.set_inputs(vec![start, limit, delta]);
+    graph.add_output(output);
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "Range",
+        vec![Some(start), Some(limit), Some(delta)],
+        vec![output],
+    ));
+    assert!(!admits_source(&graph));
+
+    for (id, value) in [(start, 0_i64), (delta, 2)] {
+        graph.set_initializer(
+            id,
+            WeightRef::Inline(
+                TensorData::from_raw(DataType::Int64, vec![], value.to_le_bytes().to_vec()).into(),
+            ),
+        );
+    }
+    let source_length = Dim::Symbolic(graph.intern_symbol("source_length"));
+    let input = graph.create_named_value("x", DataType::Float32, vec![source_length]);
+    let shape = graph.create_value(DataType::Int64, static_shape([1]));
+    graph.set_inputs(vec![input]);
+    graph.insert_node(Node::new(
+        NodeId(1),
+        "Shape",
+        vec![Some(input)],
+        vec![shape],
+    ));
+    let mut reduction = Node::new(NodeId(2), "ReduceMax", vec![Some(shape)], vec![limit]);
+    reduction
+        .attributes
+        .insert("keepdims".into(), nxrt_ir::Attribute::Int(0));
+    graph.insert_node(reduction);
+    graph.validate().unwrap();
+    assert!(admits_source(&graph), "retain shape-derived specialization");
+}
+
+#[cfg(test)]
+#[test]
+fn whole_graph_swish_admission_preserves_the_typed_execution_boundary() {
+    for (dtype, accepted) in [
+        (DataType::Float32, true),
+        (DataType::Float16, false),
+        (DataType::BFloat16, false),
+    ] {
+        let mut graph = Graph::new();
+        graph.set_opset_import("", 24);
+        let input = graph.create_named_value("x", dtype, nxrt_ir::static_shape([5]));
+        let output = graph.create_named_value("y", dtype, nxrt_ir::static_shape([5]));
+        graph.add_input(input);
+        graph.add_output(output);
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "Swish",
+            vec![Some(input)],
+            vec![output],
+        ));
+        graph.validate().unwrap();
+        assert_eq!(admits_source(&graph), accepted, "{dtype:?} Swish");
     }
 }
 

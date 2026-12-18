@@ -1,4 +1,5 @@
 use super::*;
+use nxrt_ep_ops::host_predicates::{BoolBinOp, CmpOp, HostPredicate};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
@@ -126,6 +127,38 @@ impl SelectOp {
             _ => DataType::Bool,
         }
     }
+
+    fn host_operation(self) -> HostPredicate {
+        match self {
+            Self::Equal => HostPredicate::Compare(CmpOp::Eq),
+            Self::Where => HostPredicate::Where,
+            Self::Less => HostPredicate::Compare(CmpOp::Lt),
+            Self::LessOrEqual => HostPredicate::Compare(CmpOp::Le),
+            Self::Greater => HostPredicate::Compare(CmpOp::Gt),
+            Self::GreaterOrEqual => HostPredicate::Compare(CmpOp::Ge),
+            Self::And => HostPredicate::Bool(BoolBinOp::And),
+            Self::Or => HostPredicate::Bool(BoolBinOp::Or),
+            Self::Xor => HostPredicate::Bool(BoolBinOp::Xor),
+            Self::Not => HostPredicate::Not,
+            Self::IsNaN => HostPredicate::IsNan,
+            Self::IsInf => HostPredicate::IsInf {
+                positive: true,
+                negative: true,
+            },
+            Self::IsPositiveInf => HostPredicate::IsInf {
+                positive: true,
+                negative: false,
+            },
+            Self::IsNegativeInf => HostPredicate::IsInf {
+                positive: false,
+                negative: true,
+            },
+            Self::IsNeitherInf => HostPredicate::IsInf {
+                positive: false,
+                negative: false,
+            },
+        }
+    }
 }
 
 type SelectShape = (Vec<usize>, Vec<[i32; 4]>, [i32; 4]);
@@ -242,15 +275,10 @@ impl Kernel for SelectKernel {
     }
 }
 
-pub(super) fn prepare(
-    select: SelectOp,
-    backend: Arc<Backend>,
-    host: Option<Box<dyn Kernel>>,
-) -> Box<dyn Kernel> {
+pub(super) fn prepare(select: SelectOp, backend: Arc<Backend>) -> Box<dyn Kernel> {
     Box::new(DynamicSelect {
         select,
         backend,
-        host,
         compiled: Mutex::new(None),
     })
 }
@@ -258,7 +286,6 @@ pub(super) fn prepare(
 struct DynamicSelect {
     select: SelectOp,
     backend: Arc<Backend>,
-    host: Option<Box<dyn Kernel>>,
     compiled: Mutex<Option<SelectKernel>>,
 }
 
@@ -270,6 +297,20 @@ impl Kernel for DynamicSelect {
             ));
         };
         let types: Vec<_> = inputs.iter().map(|input| input.dtype).collect();
+        if !self.select.supports_types(&types) {
+            return Err(EpError::KernelFailed(format!(
+                "ML Drift comparison or Where received unsupported input dtypes {types:?}; bind operands supported by this provider"
+            )));
+        }
+        // Metadata results already reside on Host. Avoid a shader for a
+        // small nonempty result while keeping zero-size and GPU routes intact.
+        const MAX_HOST_SCALAR_ELEMENTS: usize = 64;
+        if output
+            .checked_numel()
+            .is_some_and(|elements| (1..=MAX_HOST_SCALAR_ELEMENTS).contains(&elements))
+        {
+            return self.select.host_operation().execute(inputs, output);
+        }
         let dtype = if self.select == SelectOp::Where {
             types.get(1).copied().unwrap_or(DataType::Undefined)
         } else {
@@ -283,8 +324,7 @@ impl Kernel for DynamicSelect {
             .map_err(|error| {
                 EpError::KernelFailed(format!("ML Drift comparison or Where: {error}"))
             })?;
-        if !self.select.supports_types(&types)
-            || output.dtype != dtype
+        if output.dtype != dtype
             || output.shape != shape
             || output.is_absent()
             || inputs.iter().any(TensorView::is_absent)
@@ -295,15 +335,6 @@ impl Kernel for DynamicSelect {
         }
         if shape.contains(&0) {
             return Ok(());
-        }
-        // Standalone scalar/metadata comparisons and boolean ops (e.g. loop
-        // predicates) already live in host memory; avoid a ~0.4 ms GPU round
-        // trip for <= 64 elements.
-        const MAX_HOST_SCALAR_ELEMENTS: usize = 64;
-        if let Some(host) = &self.host
-            && shape.iter().product::<usize>() <= MAX_HOST_SCALAR_ELEMENTS
-        {
-            return host.execute(inputs, outputs);
         }
         let mut compiled = self.compiled.lock().map_err(|_| {
             EpError::KernelFailed(

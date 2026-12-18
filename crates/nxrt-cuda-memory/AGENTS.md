@@ -3,7 +3,7 @@
 Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
-- CUDA device allocators, CUDA VMM backing/handle pools, capture-gated deferred release, and GPU device capability probing.
+- CUDA device allocators, CUDA VMM backing/handle pools, capture-gated deferred release, GPU device capability probing, and dynamically loaded CUDA runtime memory interop.
 
 ## Does not own
 - CUDA operator kernels, graph compilation, session execution, or HTTP server logic.

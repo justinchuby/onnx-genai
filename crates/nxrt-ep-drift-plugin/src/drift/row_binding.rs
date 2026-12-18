@@ -139,25 +139,10 @@ impl IndexEvaluator {
             || nodes.len() > 128
             || nodes.iter().any(|&id| {
                 let node = graph.node(id);
-                !node.is_default_domain()
-                    || node.has_runtime_artifact()
-                    || !matches!(
-                        node.op_type.as_str(),
-                        "Add"
-                            | "And"
-                            | "BitwiseXor"
-                            | "Concat"
-                            | "Constant"
-                            | "Equal"
-                            | "Mod"
-                            | "Mul"
-                            | "Not"
-                            | "Reshape"
-                            | "Shape"
-                            | "Slice"
-                            | "Unsqueeze"
-                            | "Where"
-                    )
+                node.has_runtime_artifact()
+                    || graph
+                        .effective_opset(node)
+                        .is_none_or(|opset| !super::row_host::admits_node(node, opset))
             })
         {
             return Ok(None);
@@ -402,11 +387,21 @@ mod tests {
             vec![indices],
         ));
         let compiler = RowIndexCompiler {
-            compiler: Arc::new(nxrt_session::NativeGraphCompiler::default()),
-            host: Arc::new(crate::CpuExecutionProvider::new()?),
+            compiler: Arc::new(nxrt_executor::NativeGraphCompiler::default()),
+            host: Arc::new(super::super::row_host::RowHost::new(
+                nxrt_tensor::host_allocator(),
+            )),
             execution_resources: None,
             scope: GraphKernelScope::Unscoped,
         };
+        assert!(RowBinding::plan(&graph, 0, indices, 0, 3, 3, None)?.is_none());
+        let mut unsupported = graph.clone();
+        let id = unsupported.value(indices).producer().unwrap();
+        unsupported.replace_node(
+            id,
+            Node::new(id, "Identity", vec![Some(input)], vec![indices]),
+        );
+        assert!(RowBinding::plan(&unsupported, 0, indices, 0, 3, 3, Some(&compiler))?.is_none());
         let mut plan = RowBinding::plan(&graph, 0, indices, 0, 3, 3, Some(&compiler))?
             .expect("small integer index cone should bind compact rows");
         let packed = [1_u8, 2, 3, 4, 5, 6, 7, 8, 9];
@@ -434,6 +429,205 @@ mod tests {
         let [bytes, ids] = prepare([0, 1])?;
         assert_eq!(bytes, [4, 5, 6, 7, 8, 9, 0, 0]);
         assert_eq!(nxrt_ir::read_vec_le::<i32>(&ids)?, [1, 2]);
+        Ok(())
+    }
+
+    #[test]
+    fn compact_row_primitives_execute_as_one_selected_host_graph() -> anyhow::Result<()> {
+        fn node(
+            graph: &mut Graph,
+            op: &str,
+            inputs: Vec<Option<ValueId>>,
+            dtype: DataType,
+            dims: &[usize],
+            attr: Option<(&str, nxrt_ir::Attribute)>,
+        ) -> ValueId {
+            let result = graph.create_value(dtype, static_shape(dims.iter().copied()));
+            let mut node = Node::new(NodeId(0), op, inputs, vec![result]);
+            if let Some((name, value)) = attr {
+                node.attributes.insert(name.into(), value);
+            }
+            graph.insert_node(node);
+            result
+        }
+
+        fn ints(graph: &mut Graph, values: &[i64]) -> ValueId {
+            let shape = [values.len()];
+            let result = graph.create_value(DataType::Int64, static_shape(shape));
+            graph.set_initializer(
+                result,
+                WeightRef::Inline(
+                    TensorData::from_raw(
+                        DataType::Int64,
+                        shape.to_vec(),
+                        values
+                            .iter()
+                            .flat_map(|value| value.to_le_bytes())
+                            .collect(),
+                    )
+                    .into(),
+                ),
+            );
+            result
+        }
+
+        use nxrt_ir::Attribute;
+        let mut graph = Graph::new();
+        graph.set_opset_import(String::new(), 18);
+        let bank = graph.create_value(DataType::Uint8, static_shape([9]));
+        let input = graph.create_value(DataType::Int64, static_shape([2]));
+        graph.set_inputs(vec![bank, input]);
+        let [zero, one, two] = [
+            ints(&mut graph, &[0]),
+            ints(&mut graph, &[1]),
+            ints(&mut graph, &[2]),
+        ];
+        let shape = node(
+            &mut graph,
+            "Shape",
+            vec![Some(input)],
+            DataType::Int64,
+            &[1],
+            None,
+        );
+        let factor = node(
+            &mut graph,
+            "Constant",
+            vec![],
+            DataType::Int64,
+            &[],
+            Some(("value_int", Attribute::Int(2))),
+        );
+        let mut binary = |op, left, right, dtype, dims: &[usize]| {
+            node(
+                &mut graph,
+                op,
+                vec![Some(left), Some(right)],
+                dtype,
+                dims,
+                None,
+            )
+        };
+        let modulus = binary("Add", shape, one, DataType::Int64, &[1]);
+        let scaled = binary("Mul", input, factor, DataType::Int64, &[2]);
+        let mixed = binary("BitwiseXor", scaled, one, DataType::Int64, &[2]);
+        let modded = binary("Mod", mixed, modulus, DataType::Int64, &[2]);
+        let equal = binary("Equal", modded, one, DataType::Bool, &[2]);
+        let is_zero = binary("Equal", modded, zero, DataType::Bool, &[2]);
+        let same = binary("Equal", equal, is_zero, DataType::Bool, &[2]);
+        let not = node(
+            &mut graph,
+            "Not",
+            vec![Some(equal)],
+            DataType::Bool,
+            &[2],
+            None,
+        );
+        let predicate = node(
+            &mut graph,
+            "And",
+            vec![Some(not), Some(same)],
+            DataType::Bool,
+            &[2],
+            None,
+        );
+        let selected = node(
+            &mut graph,
+            "Where",
+            vec![Some(predicate), Some(modded), Some(zero)],
+            DataType::Int64,
+            &[2],
+            None,
+        );
+        let mut slice = |start, end| {
+            node(
+                &mut graph,
+                "Slice",
+                vec![Some(selected), Some(start), Some(end), None, Some(one)],
+                DataType::Int64,
+                &[1],
+                None,
+            )
+        };
+        let head = slice(zero, one);
+        let tail = slice(one, two);
+        let mut unsqueeze = |value| {
+            node(
+                &mut graph,
+                "Unsqueeze",
+                vec![Some(value), Some(zero)],
+                DataType::Int64,
+                &[1, 1],
+                None,
+            )
+        };
+        let head = unsqueeze(head);
+        let tail = unsqueeze(tail);
+        let merged = node(
+            &mut graph,
+            "Concat",
+            vec![Some(head), Some(tail)],
+            DataType::Int64,
+            &[2, 1],
+            Some(("axis", Attribute::Int(0))),
+        );
+        let indices = node(
+            &mut graph,
+            "Reshape",
+            vec![Some(merged), Some(shape)],
+            DataType::Int64,
+            &[2],
+            None,
+        );
+        graph.set_outputs(vec![indices]);
+
+        let compiler = RowIndexCompiler {
+            compiler: Arc::new(nxrt_executor::NativeGraphCompiler::default()),
+            host: Arc::new(super::super::row_host::RowHost::new(
+                nxrt_tensor::host_allocator(),
+            )),
+            execution_resources: None,
+            scope: GraphKernelScope::Unscoped,
+        };
+        let mut plan = RowBinding::plan(&graph, 0, indices, 0, 3, 3, Some(&compiler))?
+            .expect("the compact Host leaf must compile the full portable primitive body");
+        assert!(matches!(plan.evaluator, IndexEvaluator::Body { .. }));
+        let oracle = RowIndexCompiler {
+            host: Arc::new(nxrt_ep_cpu::CpuExecutionProvider::new()?),
+            ..compiler
+        };
+        let mut reference = RowBinding::plan(&graph, 0, indices, 0, 3, 3, Some(&oracle))?
+            .expect("the previous CPU provider must execute this compact body too");
+        let packed = [1_u8, 2, 3, 4, 5, 6, 7, 8, 9];
+        let cpu = DeviceId::cpu();
+        for (raw, expected) in [([-1_i64, 0], [2, 0]), ([2, -1], [2, 2])] {
+            let inputs = [
+                TensorView::new(
+                    DevicePtr(packed.as_ptr().cast()),
+                    DataType::Uint8,
+                    &[9],
+                    &[1],
+                    cpu,
+                ),
+                TensorView::new(
+                    DevicePtr(raw.as_ptr().cast()),
+                    DataType::Int64,
+                    &[2],
+                    &[1],
+                    cpu,
+                ),
+            ];
+            let context = KernelExecutionContext::new(None, None);
+            let [rows, ids] = plan.prepare(&inputs, context)?;
+            let [expected_rows, expected_ids] = reference.prepare(&inputs, context)?;
+            assert_eq!(rows, expected_rows);
+            assert_eq!(ids, expected_ids);
+            assert_eq!(nxrt_ir::read_vec_le::<i32>(&ids)?, expected);
+            for (row, index) in rows[..6].chunks_exact(3).zip(expected) {
+                let offset = index as usize * 3;
+                assert_eq!(row, &packed[offset..offset + 3]);
+            }
+        }
         Ok(())
     }
 }

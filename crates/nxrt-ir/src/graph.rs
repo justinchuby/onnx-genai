@@ -9,7 +9,7 @@ use crate::dtype::DataType;
 use crate::error::GraphError;
 use crate::node::{Node, NodeId, NodeMut};
 use crate::onnx::FunctionProto;
-use crate::shape::{Shape, SymbolConstraints, SymbolId};
+use crate::shape::{Dim, Shape, SymbolConstraints, SymbolId};
 use crate::tensor::WeightRef;
 use crate::value::{Value, ValueId, ValueMut};
 
@@ -72,6 +72,9 @@ pub struct Graph {
     /// conservative consumer (the capture classifier) treats these as
     /// disqualifying (eager), never as constant/pinned.
     pub symbol_opaque: Vec<SymbolId>,
+    /// Boundary axes the caller declares can vary across invocations.
+    /// Runtime-only shape facts, not serialized ONNX semantics.
+    varying_boundary_extents: HashMap<String, HashSet<usize>>,
     /// The floor id at/above which every symbol was minted by shape inference
     /// (an anonymous/derived/data-dependent symbol); ids below it are
     /// graph-declared roots (`batch`, `seq`, KV length, heads, …). Set by
@@ -224,6 +227,36 @@ impl ModelFunction {
 /// means every consumer agrees on which versions are usable, rather than each
 /// discovering its own limit when converting to a narrower integer.
 impl Graph {
+    /// Record a named boundary axis that can vary between invocations.
+    /// Keep the port and axis rather than its current symbol: inference can
+    /// replace a symbolic dimension or discover a previously unknown rank.
+    pub fn declare_varying_boundary_extent(&mut self, port: impl Into<String>, axis: usize) {
+        self.varying_boundary_extents
+            .entry(port.into())
+            .or_default()
+            .insert(axis);
+    }
+
+    /// Resolve declared axes against the current graph boundary. Fixed and
+    /// unresolved axes contribute no symbol.
+    pub fn varying_extent_symbols(&self) -> impl Iterator<Item = SymbolId> + '_ {
+        (!self.varying_boundary_extents.is_empty())
+            .then(|| self.inputs.iter().chain(&self.outputs))
+            .into_iter()
+            .flatten()
+            .filter_map(|&id| {
+                let value = self.value(id);
+                let axes = self.varying_boundary_extents.get(value.name.as_deref()?)?;
+                Some((value.tensor_shape()?, axes))
+            })
+            .flat_map(|(shape, axes)| {
+                axes.iter().filter_map(|&axis| match shape.get(axis) {
+                    Some(Dim::Symbolic(symbol)) => Some(*symbol),
+                    _ => None,
+                })
+            })
+    }
+
     /// An empty graph.
     pub fn new() -> Self {
         Self::default()

@@ -26,6 +26,7 @@ use clap::Args;
 use nxrt_engine::{
     EngineConfig, EngineDecodeBackend, ImportedKvStorage, ResourceLimit, parse_resource_limit,
 };
+use nxrt_model_io::gguf_source::GgufSourceSelection;
 
 #[cfg(feature = "native-backend")]
 use nxrt_engine::NativeDecodeDevice;
@@ -334,10 +335,7 @@ impl EngineArgs {
     pub fn to_config(&self) -> anyhow::Result<EngineConfig> {
         let mut config = EngineConfig {
             decode_backend: self.backend,
-            mmproj: self
-                .mmproj
-                .clone()
-                .map(nxrt_engine::GgufSourceSelection::Discover),
+            mmproj: self.mmproj.clone().map(GgufSourceSelection::Discover),
             ..EngineConfig::default()
         };
         config.gguf_import.hf_config = self.hf_config.clone();
@@ -899,7 +897,7 @@ mod mmproj_cli_tests {
                 .unwrap()
                 .mmproj
                 .as_ref()
-                .map(nxrt_engine::GgufSourceSelection::anchor),
+                .map(GgufSourceSelection::anchor),
             Some(std::path::Path::new("weights folder/mmproj-F16.gguf"))
         );
         assert!(EngineArgs::default().to_config().unwrap().mmproj.is_none());
