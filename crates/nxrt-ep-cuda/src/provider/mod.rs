@@ -43,8 +43,8 @@ use std::sync::{Arc, Mutex, Weak};
 use nxrt_ep_api::{
     BoundBufferOwnership, Cost, DeviceBuffer, DeviceGraphOwner, DeviceGraphSlot, DeviceGraphToken,
     DevicePtr, EpConfig, EpError, ExecutionProvider, ExecutionProviderCapabilities,
-    ExpertWeightGroup, Fence, HostToDeviceCopier, Kernel, KernelMatch, LazyWeight, OpRegistry,
-    PagedWeight, Result, SealedDeviceAllocation, WorkspaceAllocation, deny,
+    ExpertWeightGroup, Fence, HostToDeviceCopier, Kernel, KernelFactory, KernelMatch, LazyWeight,
+    OpRegistry, PagedWeight, Result, SealedDeviceAllocation, WorkspaceAllocation, deny,
     executor_artifacts::ExecutorArtifactGeneration, executor_artifacts::ExecutorArtifactPending,
     executor_artifacts::ExecutorArtifactPolicy, executor_artifacts::ExecutorArtifactProviderId,
     executor_artifacts::ExecutorArtifactReadinessEpoch, executor_artifacts::ExecutorArtifactReport,
@@ -1575,6 +1575,15 @@ impl CudaExecutionProvider {
         shapes: &[Vec<usize>],
         opset: u64,
     ) -> Result<Box<dyn Kernel>> {
+        self.with_registered_factory(op, opset, |factory, node| factory.create(node, shapes))
+    }
+
+    fn with_registered_factory<T>(
+        &self,
+        op: &Node,
+        opset: u64,
+        use_factory: impl FnOnce(&dyn KernelFactory, &Node) -> Result<T>,
+    ) -> Result<T> {
         self.validate_execution_surface(op)?;
         let factory = self
             .registry
@@ -1588,11 +1597,12 @@ impl CudaExecutionProvider {
                 op_type: op.op_type.clone(),
                 opset,
             })?;
-        let mut versioned = op.clone();
-        if versioned.version.is_none() {
-            versioned.version = i64::try_from(opset).ok();
+        if op.version.is_some() {
+            return use_factory(factory, op);
         }
-        factory.create(&versioned, shapes)
+        let mut versioned = op.clone();
+        versioned.version = i64::try_from(opset).ok();
+        use_factory(factory, &versioned)
     }
 
     /// Borrow the shared CSA observability surface (§8). Every CSA kernel this

@@ -59,6 +59,12 @@ the environment variable is just the explicit form.
 
 ### M5: parked Native CUDA checkpoint acceptance
 
+For an all-CUDA graph, each node's registered factory declares whether it owns
+portable semantic state. Verified GGUF calls use the same specialization as
+kernel creation. Stateless kernels need no state payload, while CUDA random
+kernels preserve their node-local RNG counters without a device transfer.
+Unregistered nodes and mixed-provider scopes do not certify portable state.
+
 On a Linux NVIDIA host, use the CUDA 13 configuration above. Check out the
 integrated candidate (`33e242db7` for the initial M5 acceptance) and run these
 untimed production-path assertions on an idle GPU. Each selector must report
