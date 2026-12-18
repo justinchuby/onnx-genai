@@ -36,6 +36,9 @@ pub struct Assignment {
     /// Use signed blockwise MIL constants for funded Q4_0 projections.
     #[serde(default)]
     pub ane_blockwise: bool,
+    /// Enable direct normalization only when included in calibration.
+    #[serde(default)]
+    pub ane_direct_input: bool,
     pub route: Route,
 }
 
@@ -172,6 +175,7 @@ impl FleetPlan {
             let mut p = ApplePlacement::new(decode);
             p.prompt_rows = m.prompt_rows;
             p.blockwise = m.ane_blockwise;
+            p.direct_input = m.ane_direct_input;
             p.drift_projection = projection.then(|| library.clone());
             p.assigned = Some(Arc::new(Regions(regions.0.clone())));
             Arc::new(p)
@@ -218,6 +222,7 @@ impl FleetPlan {
             model = id,
             route,
             ane_blockwise = m.ane_blockwise,
+            ane_direct_input = m.ane_direct_input,
             context = m.context.get(),
             "applied Apple fleet placement"
         );
@@ -233,6 +238,7 @@ mod tests {
         Assignment {
             id: id.into(),
             ane_blockwise: false,
+            ane_direct_input: false,
             identity: [1; 32],
             path: std::env::current_dir().unwrap().canonicalize().unwrap(),
             context: NonZeroUsize::new(16).unwrap(),
@@ -321,9 +327,10 @@ mod tests {
         assert!(plan.configure("other", path, &mut base).is_err());
         assert!(plan.configure("local", Path::new(".."), &mut base).is_err());
         plan.models[0].ane_blockwise = true;
+        plan.models[0].ane_direct_input = true;
         let plan_json = serde_json::to_string(&plan)?;
         plan = serde_json::from_str(&plan_json)?;
-        assert!(plan.models[0].ane_blockwise);
+        assert!(plan.models[0].ane_blockwise && plan.models[0].ane_direct_input);
         let mut host = base.clone();
         plan.configure("local", path, &mut host)?;
         assert!(host.host_placement.is_some() && !host.gguf_import.fixed_attention);

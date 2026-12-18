@@ -44,6 +44,9 @@ struct DriftSearch {
     /// Also measure literal FP16 alternatives for blockwise models.
     #[serde(default)]
     compare_literal: bool,
+    /// Also try staged input for models opting into direct normalization.
+    #[serde(default)]
+    compare_staged: bool,
     /// Replay an external arrival pattern. Other clients start when this
     /// model publishes its first token. The server never gates live traffic.
     arrival_after_prefill: Option<usize>,
@@ -63,6 +66,8 @@ struct Placement {
     decode_only: Vec<usize>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     literal: Vec<usize>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    staged: Vec<usize>,
 }
 
 #[cfg(feature = "ane")]
@@ -185,26 +190,43 @@ impl Config {
                 }
             }
         }
-        if search.compare_literal {
+        // Independent alternatives form a bounded Cartesian product. A
+        // whole Drift session uses neither ANE constants nor input surfaces.
+        for (enabled, option, eligible, push) in [
+            (
+                search.compare_literal,
+                "compare_literal / ane_blockwise",
+                (|m: &Model| m.ane_blockwise) as fn(&Model) -> bool,
+                (|p: &mut Placement, i| p.literal.push(i)) as fn(&mut Placement, usize),
+            ),
+            (
+                search.compare_staged,
+                "compare_staged / ane_direct_input",
+                |m: &Model| m.ane_direct_input,
+                |p: &mut Placement, i| p.staged.push(i),
+            ),
+        ] {
+            if !enabled {
+                continue;
+            }
             ensure!(
-                self.models.iter().any(|m| m.ane_blockwise),
-                "compare_literal needs at least one model with ane_blockwise enabled"
+                self.models.iter().any(eligible),
+                "{option} requires at least one participating model. Enable the model field or disable the comparison"
             );
             for (index, model) in self.models.iter().enumerate() {
-                if !model.ane_blockwise {
+                if !eligible(model) {
                     continue;
                 }
                 for i in 0..plans.len() {
-                    // A whole Drift session has no ANE constants to encode.
                     if plans[i].whole.contains(&index) {
                         continue;
                     }
                     ensure!(
                         plans.len() < search.max_candidates.get(),
-                        "literal alternatives exceed max_candidates. Reduce blockwise models or raise max_candidates"
+                        "{option} alternatives exceed max_candidates. Reduce participating models or raise max_candidates"
                     );
                     let mut next = plans[i].clone();
-                    next.literal.push(index);
+                    push(&mut next, index);
                     plans.push(next);
                 }
             }
@@ -220,6 +242,9 @@ impl Config {
 
     fn for_candidate(&self, placement: &Placement) -> std::borrow::Cow<'_, Self> {
         let mut config = std::borrow::Cow::Borrowed(self);
+        for &i in &placement.staged {
+            config.to_mut().models[i].ane_direct_input = false;
+        }
         for &i in &placement.literal {
             let model = &mut config.to_mut().models[i];
             model.ane_blockwise = false;
@@ -246,6 +271,8 @@ struct Model {
     setup_us_per_region: Option<u64>,
     #[serde(default)]
     ane_blockwise: bool,
+    #[serde(default)]
+    ane_direct_input: bool,
     ane_decode: bool,
     drift_projection: Option<PathBuf>,
 }
@@ -356,6 +383,7 @@ fn serve(
                     profile,
                     model.drift_projection.as_deref().filter(|_| !split),
                 )?
+                .with_direct_normalization(model.ane_direct_input)
                 .with_admission(admission.clone());
                 let provider = if model.ane_blockwise {
                     provider.with_blockwise_weights()
@@ -1096,6 +1124,7 @@ fn with_workers<T>(
                     identity: ready[i]
                         .identity
                         .context("Apple plan export requires an imported checkpoint")?,
+                    ane_direct_input: m.ane_direct_input && !drift.whole.contains(&i),
                     ane_blockwise: m.ane_blockwise && !drift.whole.contains(&i),
                     id: m.id.clone().with_context(|| {
                         format!("supply an id for model {i} to export the validated placement")
@@ -1141,6 +1170,7 @@ mod tests {
             max_decode_gap_ms: None,
             setup_us_per_region: None,
             ane_blockwise: false,
+            ane_direct_input: false,
             ane_decode: true,
             drift_projection: None,
         }
@@ -1296,6 +1326,7 @@ mod tests {
                 include_split: false,
                 amortize_setup: false,
                 compare_literal: false,
+                compare_staged: false,
                 arrival_after_prefill: None,
                 whole_reference: false,
                 #[cfg(feature = "ane")]
@@ -1341,6 +1372,7 @@ mod tests {
                 whole: vec![0],
                 decode_only: vec![2],
                 literal: vec![],
+                staged: vec![],
             };
             let adapted = selected.with_adaptive(&[0, 1, 2]);
             assert_eq!(adapted.decode_only, [2, 0]);
@@ -1376,6 +1408,27 @@ mod tests {
         assert!(!trial.models[0].ane_blockwise);
         assert_eq!(trial.models[0].setup_us(&trial), config.setup_us_per_region);
         assert_eq!(config.models[0].setup_us(&config), 500);
+        config.drift_search.as_mut().unwrap().compare_staged = true;
+        assert!(config.placements().is_err());
+        config.models[0].ane_direct_input = true;
+        assert!(config.placements().is_err());
+        config.drift_search.as_mut().unwrap().max_candidates = NonZeroUsize::new(27).unwrap();
+        let variants = config.placements().unwrap();
+        assert_eq!(variants.len(), 27);
+        assert!(
+            variants
+                .iter()
+                .filter(|p| p.whole.contains(&0))
+                .all(|p| p.staged.is_empty())
+        );
+        let both = variants
+            .iter()
+            .find(|p| p.staged == [0] && p.literal == [0])
+            .unwrap();
+        let m = &config.for_candidate(both).models[0];
+        assert!(!m.ane_blockwise && !m.ane_direct_input);
+        assert!(config.models[0].ane_direct_input);
+        config.drift_search.as_mut().unwrap().compare_staged = false;
         config.drift_search.as_mut().unwrap().compare_literal = false;
         config.drift_search.as_mut().unwrap().arrival_after_prefill = Some(0);
         assert_eq!(config.schedules(), [Schedule::DuringDecode(0)]);

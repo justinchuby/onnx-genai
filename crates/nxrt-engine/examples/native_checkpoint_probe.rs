@@ -249,6 +249,7 @@ fn run_probe() -> anyhow::Result<()> {
     let mut host_reference = false;
     let mut ane_mode = None;
     let mut ane_timing = false;
+    let mut ane_stage_input = false;
     let mut ane_blockwise = false;
     let mut ane_tile_rows: Option<NonZeroUsize> = None;
     let mut drift_projection = None;
@@ -271,6 +272,10 @@ fn run_probe() -> anyhow::Result<()> {
             }
             Some("--ane-blockwise") => {
                 ane_blockwise = true;
+                args.remove(0);
+            }
+            Some("--ane-stage-input") => {
+                ane_stage_input = true;
                 args.remove(0);
             }
             Some("--ane-timing") => {
@@ -536,7 +541,7 @@ fn run_probe() -> anyhow::Result<()> {
     }
     ensure!(
         args.len() >= 4 && (prompt_text.is_some() != (args.len() > 4)),
-        "usage: native_checkpoint_probe [--qnn htp|gpu|htp-gpu QAIRT_LIBRARY_DIRECTORY [--qnn-htp-power MODE] [--qnn-allow-fp16] | --host-reference | (--ane-prefill-fp16 | --ane-fp16) [--drift-projection LIBRARY] [--ane-blockwise] [--ane-tile-rows ROWS] [--ane-timing]] [--dimension PORT AXIS EXTENT ...] [--fixed-attention] [--kv-storage float32|float16|bfloat16] [--last-logits] [--greedy-feedback] [--prompt-text TEXT | --prompt-len COUNT | --prompt-lens COUNTS] [--plan-only | --rollback-check | --benchmark WARMUPS RUNS DECODE_STEPS] [--plugin-option KEY VALUE ...] [--plugin LIBRARY PROVIDER (none | WEIGHTS_ARENA_BYTES SESSION_ARENA_BYTES STEP_ARENA_BYTES) | --hybrid-graph --hybrid-experts LIBRARY PROVIDER DEVICE CACHE_BYTES CPU_MISS_SHARE MAX_BATCH_ROWS WEIGHTS_ARENA_BYTES SESSION_ARENA_BYTES STEP_ARENA_BYTES] MODEL OUTPUT_PREFIX HOST_ALLOWANCE_BYTES CONTEXT [TOKEN_ID ...]; cache bytes apply per exporting operation; Host allowance is conservative backing admission, not physical RAM or RSS"
+        "usage: native_checkpoint_probe [--qnn htp|gpu|htp-gpu QAIRT_LIBRARY_DIRECTORY [--qnn-htp-power MODE] [--qnn-allow-fp16] | --host-reference | (--ane-prefill-fp16 | --ane-fp16) [--drift-projection LIBRARY] [--ane-blockwise] [--ane-tile-rows ROWS] [--ane-timing] [--ane-stage-input]] [--dimension PORT AXIS EXTENT ...] [--fixed-attention] [--kv-storage float32|float16|bfloat16] [--last-logits] [--greedy-feedback] [--prompt-text TEXT | --prompt-len COUNT | --prompt-lens COUNTS] [--plan-only | --rollback-check | --benchmark WARMUPS RUNS DECODE_STEPS] [--plugin-option KEY VALUE ...] [--plugin LIBRARY PROVIDER (none | WEIGHTS_ARENA_BYTES SESSION_ARENA_BYTES STEP_ARENA_BYTES) | --hybrid-graph --hybrid-experts LIBRARY PROVIDER DEVICE CACHE_BYTES CPU_MISS_SHARE MAX_BATCH_ROWS WEIGHTS_ARENA_BYTES SESSION_ARENA_BYTES STEP_ARENA_BYTES] MODEL OUTPUT_PREFIX HOST_ALLOWANCE_BYTES CONTEXT [TOKEN_ID ...]; cache bytes apply per exporting operation; Host allowance is conservative backing admission, not physical RAM or RSS"
     );
     ensure!(
         !plan_only || benchmark.is_none(),
@@ -561,6 +566,10 @@ fn run_probe() -> anyhow::Result<()> {
     ensure!(
         ane_tile_rows.is_none() || ane_mode.is_some(),
         "--ane-tile-rows requires --ane-prefill-fp16 or --ane-fp16"
+    );
+    ensure!(
+        !ane_stage_input || ane_mode.is_some(),
+        "--ane-stage-input requires --ane-prefill-fp16 or --ane-fp16"
     );
     ensure!(
         !ane_timing || (ane_mode.is_some() && benchmark.is_some()),
@@ -747,7 +756,7 @@ fn run_probe() -> anyhow::Result<()> {
                 if let Some(rows) = ane_tile_rows {
                     profile.tile_rows = rows;
                 }
-                let ep = apple::provider(fallback, profile, drift_projection.as_deref())?;
+                let ep = apple::provider(fallback, profile, drift_projection.as_deref())?.with_direct_normalization(!ane_stage_input);
                 let ep = if ane_blockwise {
                     ep.with_blockwise_weights()
                 } else {
@@ -755,7 +764,7 @@ fn run_probe() -> anyhow::Result<()> {
                 };
                 println!(
                     "{}",
-                    serde_json::json!({"ane_fp16_profile":format!("{profile:?}"),"ane_blockwise":ane_blockwise})
+                    serde_json::json!({"ane_fp16_profile":format!("{profile:?}"),"ane_blockwise":ane_blockwise,"ane_stage_input":ane_stage_input})
                 );
                 if ane_timing {
                     ep.counters().enable_timing();
@@ -855,6 +864,7 @@ fn run_probe() -> anyhow::Result<()> {
                 | "BlockQuantizedMatMul"
                 | "BlockQuantizedSwiGLU"
                 | "BlockQuantizedSwiGLUResidual"
+                | "RmsNormalizedBlockQuantizedSwiGLUResidual"
                 | "SoftmaxFirstRoutedMoE"
         ) {
             let attributes = node

@@ -95,7 +95,8 @@ One multi-function model shares constants and a single input/output
 IOSurface pair across prefill widths and optional single-row decode.
 The default prefill widths are 32, 64, 96 and 128. The host writes directly
 into the selected view, clears its unused tail and publishes only valid rows.
-Host activation transfers still occur at both boundaries.
+Direct normalization and residual addition can eliminate both explicit
+activation copies for matching regions.
 The cache retains the original byte owners for the provider lifetime and
 serializes access to the same bank. Use a separate provider per loaded model.
 Internal FP16 rounding
@@ -249,7 +250,8 @@ with a down projection and matching F32 shapes. The residual stays on CPU.
 While the bank lock protects the synchronous output surface, the CPU reads
 each valid tile from that surface and writes the sum to its final destination.
 This avoids the intermediate output copy and a separate Add dispatch.
-The input is still staged. The output surface is still read. The counter
+With input staging enabled, the host copies the input and reads the
+output surface. The counter
 `ane_staged_bytes` counts explicit activation copies and excludes padding,
 direct arithmetic reads, final sum writes and internal driver traffic.
 
@@ -259,7 +261,7 @@ ID for weight admission. An unfunded or below-crossover projection runs
 on the supplied host provider and adds the residual to the completed
 output. The cost estimate still charges both directions conservatively.
 
-Compare against commit `d724f00e8` with Qwen2.5-0.5B Q4_0, the same release
+Compare commit `764519362` against `d724f00e8` with Qwen2.5-0.5B Q4_0, the same release
 probe and `RAYON_NUM_THREADS=8`. Use `--ane-fp16 --ane-timing --benchmark
 1 5 16 --prompt-len 182 --last-logits`, a 512-token context and IDs
 100 200 300. Count the warmup when comparing staging and saved vectors.
@@ -273,6 +275,47 @@ For host fallback use `--ane-prefill-fp16 --benchmark 1 2 5 --prompt-lens
 1,182` with the same context, IDs and last-logit setting. All 18 vectors
 from the short case matched `--host-reference --prompt-len 1`. The long
 case executed 144 ANE calls across the three prefills.
+
+### Writing normalized inputs directly
+
+When the activation is a private last-axis F32 RMSNormalization of the
+same skip tensor, the mixed provider also folds that producer. It requires
+an immutable rank-one F32 scale, matching static widths and F32 stash.
+The existing host kernel writes directly to the locked ANE input surface.
+The provider limits host normalization calls to whole rows covering up to
+48 KiB of output, or one row if wider. This bounds scratch and avoids
+repeated worker pool overhead on these tiles. The ANE procedure width and
+number of dispatches are unchanged. The input timing now includes RMS
+arithmetic. The CPU fallback borrows space for the normalized activation
+and reuses the same executor scratch for both sequential kernels.
+
+For an A/B comparison, set both `ONNX_GENAI_CPU_DECODE_THREADS` and
+`RAYON_NUM_THREADS` to 20 and run the release probe four times using
+`--ane-fp16 --benchmark 1 6 16 --prompt-len 182 --last-logits` with the
+0.5B checkpoint, context and IDs above. Add `--ane-stage-input` on the
+first and last launches. This disables direct normalization only. Compare
+each saved F32 vector with the corresponding step from the first launch.
+
+| Input path | Copied bytes per launch | Prefill ms | Decode tokens/s |
+|---|---:|---:|---:|
+| Staged | 119,218,176 | 87.59 | 82.24 |
+| Direct | 0 | 87.57 | 82.35 |
+
+Each launch ran 3024 FFN calls including warmup. All 119 vectors per
+launch matched. Times use 12 warm runs per path and decode uses 16
+divided by median summed step seconds. An earlier full-tile direct write
+measured 89.25 ms against 87.29 ms staged. With smaller strips the timing
+difference is negligible. Zero explicit activation copies at these
+boundaries still entails reading and writing shared memory. The placement
+estimate retains the conservative staging charge.
+
+With the 1.5B Q4_0 model, use the same worker settings and compare
+`--benchmark 1 3 6 --prompt-len 129` with and without `--ane-stage-input`.
+All 28 regions including their one-row tails used the direct path.
+The two runs matched on all 28 saved vectors. Staged bytes fell from
+92,897,280 to zero across 896 calls. Warm median prefill was 206.45 vs
+206.07 ms. Reciprocal median decode step rates were 28.02 vs 27.97
+tokens/s. Prefer whole Drift for standalone decode on this machine.
 
 ### Reusing one session across request lengths
 
@@ -443,8 +486,7 @@ The first binding of a different address verifies the original packed bytes
 before reuse. A per-bank lock protects both IOSurfaces and the ANE request.
 Different layers can run concurrently. Each worker owns its own KV and
 Drift bindings. Shutdown logs report per-worker compilations, calls and
-logical activation bytes staged. The ANE boundary copies valid F32 input
-rows and only copies output rows when the residual is separate.
+logical activation bytes staged. Unfused boundaries copy valid F32 rows.
 
 ### Local HTTP measurements
 
@@ -762,6 +804,51 @@ Replaying the same exported 20-worker plan after residual fusion kept
 arrivals during generation the median pair completed in 564.41 ms,
 small first text took 190.35 ms and the large worst gap was 5.80 ms.
 Simultaneous starts measured 564.53, 191.97 and 6.31 ms respectively.
+
+### Comparing input paths under concurrent load
+
+The single-model mixed provider enables direct normalization by default.
+Fleet plans opt into it per model. Existing plans without `ane_direct_input`
+keep the staged path they measured. To compare, start from the asymmetric
+experiment with both latency limits, remove `cpu_core_candidates` and set
+
+```python
+plan["cpu_cores"] = 20
+small["ane_direct_input"] = True
+plan["drift_search"].update(compare_staged=True, max_candidates=6)
+```
+
+The comparison includes a staged variant for every opted-in host or
+split placement, including each enabled weight encoding. Whole Drift
+needs no duplicate. Variant indices appear in `staged`. Setting the
+cap to five rejected the search before model loading. The exported
+assignment records the selected input policy. Repeat the same HTTP
+replay after calibration because the probe measures engine token gaps
+and the client measures the time between nonempty text chunks.
+
+On M5 Ultra all three mixed-precision 1.5B candidates diverged at step
+34 and whole Drift exceeded the 10 ms gap limit. With 1.5B on Drift
+and 24 small FFNs on ANE, direct and staged input measured 577.41 and
+576.70 ms respectively. Staged input won by less than a millisecond.
+Reopening it gave 186.32 ms to the small first token and a 6.97 ms
+median worst large decode gap.
+
+Replay that plan with the SSE procedure above and then enable
+`ane_direct_input` on the small assignment to isolate the input path.
+
+| Arrival | 0.5B input | Pair ms | Small first text ms | Large worst text gap ms |
+|---|---|---:|---:|---:|
+| During decode | Staged | 565.02 | 191.18 | 6.87 |
+| During decode | Direct | 577.28 | 196.17 | 11.76 |
+| Simultaneous | Staged | 564.99 | 191.44 | 6.25 |
+| Simultaneous | Direct | 573.84 | 197.24 | 9.67 |
+
+All 80 responses matched the corresponding whole Drift control. Each
+mixed plan executed 3360 ANE calls. Direct input removed 658,882,560
+bytes of explicit staging across 20 small requests but exceeded the
+experimental client gap target during generation. The engine measured
+6.94 ms for that candidate in calibration. The client and engine limits
+are not interchangeable.
 
 ### Accounting for first use and weight encoding
 

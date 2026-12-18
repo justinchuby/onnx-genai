@@ -21,6 +21,7 @@ pub struct ApplePlacement {
     pub decode: bool,
     /// Preserve Q4_0 codes as blockwise constants during MIL lowering.
     pub blockwise: bool,
+    direct_input: bool,
     pub weight_bytes: NonZeroU64,
     pub prompt_rows: NonZeroUsize,
     pub decode_steps: usize,
@@ -54,6 +55,7 @@ impl ApplePlacement {
             decode_steps: 32,
             calibrate_projection: false,
             blockwise: false,
+            direct_input: true,
             drift_projection: None,
             assigned: None,
             siblings: None,
@@ -85,6 +87,7 @@ impl HostPlacement for ApplePlacement {
             provider::profile(self.decode),
             self.drift_projection.as_deref(),
         )?
+        .with_direct_normalization(self.direct_input)
         .with_admission(admission.clone())
         .with_program_pool(model.pool.clone());
         let ep = if self.blockwise {

@@ -4,7 +4,9 @@ use super::*;
 use nxrt_ir::graph_rewrite::{PassContext, Result as PassResult};
 
 pub(super) const OP: &str = "BlockQuantizedSwiGLUResidual";
-pub(super) struct Fuse;
+pub(super) struct Fuse {
+    pub direct_normalization: bool,
+}
 
 impl OptimizationPass for Fuse {
     fn name(&self) -> &str {
@@ -64,7 +66,14 @@ impl OptimizationPass for Fuse {
             // Disconnect the old producer while keeping even dead outputs live.
             g.set_node_outputs(consumer, vec![]);
             g.remove_node(consumer);
-            g.replace_node(id, fused);
+            if self.direct_normalization
+                && let Some((normalized, producer)) = norm::fold(g, &fused)
+            {
+                g.replace_node(id, normalized);
+                g.remove_node(producer);
+            } else {
+                g.replace_node(id, fused);
+            }
             g.gc_value_if_orphan(y);
         }
         g.validate()?;
@@ -75,7 +84,10 @@ impl OptimizationPass for Fuse {
 // The residual addition has no persistent state or constant operands.
 // Ask the host about the projection it will actually compile.
 pub(super) fn host_node(n: &Node) -> std::borrow::Cow<'_, Node> {
-    if n.domain() == nxrt_ir::RUNTIME_DOMAIN && n.op_type == OP && n.inputs().len() == 5 {
+    if n.domain() == nxrt_ir::RUNTIME_DOMAIN
+        && matches!(n.op_type.as_str(), OP | norm::OP)
+        && n.inputs().len() == 5
+    {
         std::borrow::Cow::Owned(plain(n))
     } else {
         std::borrow::Cow::Borrowed(n)
@@ -84,6 +96,9 @@ pub(super) fn host_node(n: &Node) -> std::borrow::Cow<'_, Node> {
 
 pub(super) fn plain(n: &Node) -> Node {
     let mut node = n.clone();
+    if node.op_type == norm::OP {
+        node.attributes.remove(norm::EPS);
+    }
     node.op_type = "BlockQuantizedSwiGLU".into();
     node.set_inputs(n.inputs()[..4].to_vec());
     node
@@ -148,26 +163,33 @@ pub(super) fn add(
     Ok(())
 }
 
-pub(super) struct Host(pub Box<dyn Kernel>);
+pub(super) struct Host {
+    pub projection: Box<dyn Kernel>,
+    pub norm: Option<norm::Norm>,
+}
 impl Kernel for Host {
     fn shareable_constant_state(&self) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
-        self.0.shareable_constant_state()
+        self.projection.shareable_constant_state()
     }
     fn adopt_shareable_constant_state(
         &mut self,
         state: Arc<dyn std::any::Any + Send + Sync>,
     ) -> Result<bool> {
-        self.0.adopt_shareable_constant_state(state)
+        self.projection.adopt_shareable_constant_state(state)
     }
     fn set_constant_inputs(&mut self, flags: &[bool]) {
-        self.0.set_constant_inputs(&flags[..flags.len().min(4)])
+        self.projection
+            .set_constant_inputs(&flags[..flags.len().min(4)])
     }
     fn workspace_requirement(
         &self,
         inputs: &[ep::TensorMetadata<'_>],
         outputs: &[ep::OutputMetadata<'_>],
     ) -> Result<ep::WorkspacePreparation> {
-        self.0
+        if let Some(norm) = &self.norm {
+            return norm.host_workspace(self.projection.as_ref(), inputs, outputs);
+        }
+        self.projection
             .workspace_requirement(&inputs[..inputs.len().min(4)], outputs)
     }
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
@@ -183,11 +205,14 @@ impl Kernel for Host {
         outputs: &mut [TensorMut],
         ctx: ep::resources::KernelExecutionContext<'_>,
     ) -> Result<()> {
+        if let Some(norm) = &self.norm {
+            return norm.run_host(self.projection.as_ref(), inputs, outputs, ctx);
+        }
         let ([_, _, _, _, residual], [out]) = (inputs, outputs) else {
             return Err(error("SwiGLU residual expects five inputs and one output"));
         };
         let vals = skip(residual, out)?;
-        self.0
+        self.projection
             .execute_in_context(&inputs[..4], std::slice::from_mut(out), ctx)?;
         add(out, vals, None)
     }
@@ -247,7 +272,11 @@ mod tests {
                 ));
                 g.add_output(z);
             }
-            Fuse.run(&mut g, &PassContext::new()).unwrap();
+            Fuse {
+                direct_normalization: true,
+            }
+            .run(&mut g, &PassContext::new())
+            .unwrap();
             let fused = !(exposed || extra || broadcast);
             assert_eq!(g.node(id).op_type == OP, fused);
             if fused {
