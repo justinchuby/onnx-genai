@@ -839,6 +839,9 @@ pub struct EngineConfig {
     /// Optional Host prefill sibling for an immutable, fixed-state plugin decoder.
     #[cfg(feature = "native-backend")]
     pub host_prefill: Option<crate::native_decode::HostPrefill>,
+    /// Optional layer partition competing with the whole fixed decoder.
+    #[cfg(feature = "native-backend")]
+    pub fixed_pipeline: Option<crate::engine::FixedPipeline>,
     /// Native decoder device override. `None` follows the execution provider in
     /// [`nxrt_ort::SessionOptions`], including `ONNX_GENAI_EP`.
     pub native_device: Option<crate::native_decode_device::NativeDecodeDevice>,
@@ -1135,6 +1138,8 @@ impl Default for EngineConfig {
             host_placement: None,
             #[cfg(feature = "native-backend")]
             host_prefill: None,
+            #[cfg(feature = "native-backend")]
+            fixed_pipeline: None,
             native_device: None,
             #[cfg(feature = "native-backend")]
             native_shared_kv_axes: None,

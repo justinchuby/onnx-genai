@@ -67,11 +67,13 @@ pub enum OrtSessionWorkerLoadError {
     MissingEnvironment,
 }
 
-/// An independently loaded CPU executor. The plan contains no mutable runtime
-/// state: each engine is constructed, used, and dropped on its owner thread.
+/// An independently loaded Native executor. Each engine is constructed,
+/// used, and dropped on its owner thread. Siblings may share placement
+/// measurements and immutable programs. Each owns its own session and KV.
 /// All allocations use the same server-supplied accounting authority.
 pub struct NativeCpuEngineWorkerFactory {
     profile: NativeCpuWorkerProfile,
+    allow_fixed_plugin: bool,
     prepared: Option<Arc<PreparedModel>>,
     startup_sources: Option<[u8; 32]>,
     path: std::path::PathBuf,
@@ -89,6 +91,8 @@ enum NativeCpuWorkerProfile {
     Decoder,
     #[cfg(feature = "native-backend")]
     PreparedPair([u8; 32]),
+    #[cfg(feature = "native-backend")]
+    FixedPlugin([u8; 32]),
     #[cfg(feature = "native-backend")]
     PortableWorkflow([u8; 32]),
 }
@@ -114,15 +118,15 @@ impl NativeCpuEngineWorkerFactory {
                 Arc::clone(&self.authorities),
             ),
         }
-        .context("load an independently owned Native CPU worker from its shared prepared source")?;
+        .context("load an independently owned Native worker from its shared prepared source")?;
         anyhow::ensure!(
-            engine.native_cpu_worker_profile()? == self.profile,
-            "Native CPU worker loaded a different execution profile, prepared source identity or portable workflow package identity; restore the original immutable model sources before starting parallel serving"
+            engine.native_worker_profile(self.allow_fixed_plugin)? == self.profile,
+            "Native worker loaded a different execution profile, prepared source identity or portable workflow package identity; restore the original immutable model sources before starting parallel serving"
         );
         let actual = engine.startup_source_fingerprint()?;
         anyhow::ensure!(
             actual == self.startup_sources,
-            "Native CPU worker startup LoRA source identity changed after the primary owner loaded {:?}; restore the same immutable adapter files or reload the model before serving requests (expected {:?}, loaded {:?})",
+            "Native worker startup LoRA source identity changed after the primary owner loaded {:?}; restore the same immutable adapter files or reload the model before serving requests (expected {:?}, loaded {:?})",
             self.config.startup_lora,
             self.startup_sources,
             actual
@@ -140,7 +144,10 @@ impl Engine {
         Ok(None)
     }
 
-    fn native_cpu_worker_profile(&self) -> anyhow::Result<NativeCpuWorkerProfile> {
+    fn native_worker_profile(
+        &self,
+        _allow_fixed_plugin: bool,
+    ) -> anyhow::Result<NativeCpuWorkerProfile> {
         #[cfg(feature = "native-backend")]
         if let Some((imported, workflow)) = self
             ._prepared_model
@@ -178,6 +185,20 @@ impl Engine {
             let native = self.native_session.as_ref().context(
                 "parallel Native workers require a loaded Native decoder; use --parallel 1",
             )?;
+            if _allow_fixed_plugin
+                && native.native_decode_batch() == 1
+                && let Some(id) = native.fixed_prefix_identity
+                && let Some(model) = self._prepared_model.as_ref().and_then(|m| m.import())
+                && let crate::NativeDecodeDevice::Plugin {
+                    require_full_graph: true,
+                    dimension_overrides,
+                    plugin_host_resources: Some(crate::NativePluginHostResources::MappedWeights),
+                    ..
+                } = &model.device
+                && dimension_overrides.is_empty()
+            {
+                return Ok(NativeCpuWorkerProfile::FixedPlugin(id));
+            }
             anyhow::ensure!(
                 native.is_cpu_executor() && native.native_decode_batch() == 1,
                 "parallel Native workers require a CPU single-sequence executor; device/plugin multi-worker execution is not admitted; use --parallel 1 or select Native CPU"
@@ -191,10 +212,22 @@ impl Engine {
     pub fn native_cpu_worker_factory(
         &self,
         path: std::path::PathBuf,
-        mut config: EngineConfig,
+        config: EngineConfig,
         authorities: Arc<dyn MemoryAuthorityProvider>,
     ) -> anyhow::Result<NativeCpuEngineWorkerFactory> {
-        let profile = self.native_cpu_worker_profile()?;
+        self.native_worker_factory(path, config, authorities, false)
+    }
+
+    /// Explicit worker counts may admit isolated strict mapped plugin sessions.
+    /// The automatic CPU policy never multiplies plugin memory implicitly.
+    pub fn native_worker_factory(
+        &self,
+        path: std::path::PathBuf,
+        mut config: EngineConfig,
+        authorities: Arc<dyn MemoryAuthorityProvider>,
+        allow_fixed_plugin: bool,
+    ) -> anyhow::Result<NativeCpuEngineWorkerFactory> {
+        let profile = self.native_worker_profile(allow_fixed_plugin)?;
         anyhow::ensure!(
             matches!(config.kv_connector.backend, KvConnectorBackend::Null),
             "parallel Native workers do not admit shared external KV connectors; select the null connector or --parallel 1"
@@ -205,6 +238,26 @@ impl Engine {
         config.native_device = Some(crate::NativeDecodeDevice::Cpu);
         #[cfg(feature = "native-backend")]
         {
+            if matches!(profile, NativeCpuWorkerProfile::FixedPlugin(_)) {
+                config.host_prefill = self
+                    .native_session
+                    .as_ref()
+                    .context("missing fixed plugin decoder")?
+                    .sibling_prefill_policy()?;
+                config.native_device = Some(
+                    self._prepared_model
+                        .as_ref()
+                        .and_then(|p| p.import())
+                        .context("missing fixed plugin import")?
+                        .device
+                        .clone(),
+                );
+                config.fixed_pipeline = self
+                    .native_session
+                    .as_ref()
+                    .and_then(|n| n.fixed_pipeline.as_ref())
+                    .map(|p| p.sibling());
+            }
             config.host_placement = self
                 .native_session
                 .as_ref()
@@ -231,6 +284,7 @@ impl Engine {
         };
         Ok(NativeCpuEngineWorkerFactory {
             profile,
+            allow_fixed_plugin,
             prepared: self._prepared_model.clone(),
             startup_sources: self.startup_source_fingerprint()?,
             path,
@@ -804,7 +858,9 @@ impl Engine {
         );
         #[cfg(feature = "native-backend")]
         anyhow::ensure!(
-            config.host_placement.is_none() && config.host_prefill.is_none(),
+            config.host_placement.is_none()
+                && config.host_prefill.is_none()
+                && config.fixed_pipeline.is_none(),
             "Host placement requires a Native decoder. Disable the placement for interpreted workflows"
         );
         let mut session_options = session_options;
@@ -1201,7 +1257,10 @@ impl Engine {
             decode_backend == EngineDecodeBackend::Native,
         )?;
         #[cfg(feature = "native-backend")]
-        if config.host_placement.is_some() || config.host_prefill.is_some() {
+        if config.host_placement.is_some()
+            || config.host_prefill.is_some()
+            || config.fixed_pipeline.is_some()
+        {
             anyhow::ensure!(
                 decode_backend == EngineDecodeBackend::Native
                     && config.native_state_files == crate::NativeStateFilePolicy::Disabled,
@@ -2153,7 +2212,11 @@ impl Engine {
                 program.storage_policy == nxrt_metadata::WorkflowStoragePolicy::PrivateHost
             })
         });
-        if config.host_prefill.is_some() {
+        if config.host_prefill.is_some() || config.fixed_pipeline.is_some() {
+            anyhow::ensure!(
+                config.host_prefill.is_none() || config.fixed_pipeline.is_none(),
+                "select either phase placement or layer placement"
+            );
             anyhow::ensure!(
                 config.host_placement.is_none()
                     && config.gguf_import.fixed_attention
@@ -2164,7 +2227,7 @@ impl Engine {
                     && native_adapter_plan.is_none()
                     && matches!(config.speculative_mode, SpeculativeMode::None)
                     && crate::config::resolve_native_decode_batch(config.native_decode_batch)? == 1,
-                "split prefill requires a fixed-attention import and a single strict plugin decoder without speculative decoding, dimension overrides, adapters or a second placement"
+                "split execution requires a fixed-attention import and a single strict plugin decoder without speculative decoding, dimension overrides, adapters or a second placement"
             );
         }
         let target_cpu_resources = if config.host_placement.is_some()
@@ -2179,7 +2242,7 @@ impl Engine {
         } else {
             governor.cpu_memory_resources(cache_retention.clone())
         };
-        let (native_session, prefill_session) = {
+        let (native_session, prefill_session, pipeline) = {
             let _span = nxrt_ort::prof_span!("engine.native_session_load");
             let decoder_source = shared_decoder_source.unwrap_or_else(|| prepared.native_source());
             let options = crate::native_decode::NativeDecodeLoadOptions {
@@ -2225,6 +2288,18 @@ impl Engine {
             } else {
                 None
             };
+            let pipeline = config
+                .fixed_pipeline
+                .as_ref()
+                .map(|policy| {
+                    prepared.online_pipeline(
+                        policy,
+                        native_device.clone(),
+                        governor.managed_cpu_memory_resources(cache_retention.clone())?,
+                        options.state_scope.clone(),
+                    )
+                })
+                .transpose()?;
             let target = crate::native_decode::NativeDecodeSession::load_placed(
                 decoder_source,
                 native_device.clone(),
@@ -2232,7 +2307,7 @@ impl Engine {
                 config.host_placement.as_deref(),
             )
             .map_err(|error| anyhow::anyhow!("Failed to load native decoder session: {error:#}"))?;
-            (target, prefill)
+            (target, prefill, pipeline)
         };
         let native_adapters = native_adapter_plan
             .map(|plan| {
@@ -2252,6 +2327,7 @@ impl Engine {
         if config.gguf_import.fixed_attention && native_adapters.is_none() {
             native_session.fixed_prefix_identity = prepared.import().map(|import| import.identity);
         }
+        native_session.fixed_pipeline = pipeline;
         if let Some((mut worker, policy)) = prefill_session {
             worker.fixed_prefix_identity = native_session.fixed_prefix_identity;
             native_session.install_host_prefill(worker, policy)?;

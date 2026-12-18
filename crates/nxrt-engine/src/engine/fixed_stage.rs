@@ -11,6 +11,10 @@ use nxrt_session::ExternalTensorBinding;
 use nxrt_session::{InferenceSession, Tensor};
 use std::{collections::HashSet, sync::Arc};
 
+mod online;
+pub use online::FixedPipeline;
+pub(crate) use online::OnlinePipeline;
+
 const HIDDEN: &str = "stage_hidden";
 
 fn slice(
@@ -19,6 +23,7 @@ fn slice(
     tail: bool,
     state: &[(String, String)],
     indices: Option<&str>,
+    retain_hidden: bool,
 ) -> Result<Graph> {
     ensure!(
         graph.subgraphs().is_empty() && graph.sparse_initializers().is_empty(),
@@ -39,6 +44,9 @@ fn slice(
             .with_context(|| format!("missing stage output {name}"))
     };
     let mut outputs = vec![if tail { output("logits")? } else { edge }];
+    if tail && retain_hidden {
+        outputs.push(output("last_hidden_state")?);
+    }
     for (_, name) in state {
         outputs.push(output(name)?);
     }
@@ -116,6 +124,7 @@ pub struct FixedPipelineStage {
     states: Vec<Option<(usize, Vec<Tensor>)>>,
     names: Vec<(String, String)>,
     shared: Option<Arc<PluginSharedTensorAllocator>>,
+    alias_producers: Vec<nxrt_ir::NodeId>,
     cut: usize,
     tail: bool,
     indices: Option<String>,
@@ -131,7 +140,7 @@ impl PreparedModel {
         cut: usize,
         host: impl FnOnce(Arc<dyn ExecutionProvider>) -> Result<Arc<dyn ExecutionProvider>>,
     ) -> Result<FixedPipelineStage> {
-        self.open_fixed_stage(cut, None, host)
+        self.open_fixed_stage(cut, None, host, None)
     }
 
     /// Compile the suffix with a synchronous plugin supporting shared Host tensors.
@@ -140,7 +149,7 @@ impl PreparedModel {
         cut: usize,
         plugin: crate::NativeDecodeDevice,
     ) -> Result<FixedPipelineStage> {
-        self.open_fixed_stage(cut, Some(plugin), Ok)
+        self.open_fixed_stage(cut, Some(plugin), Ok, None)
     }
 
     fn open_fixed_stage(
@@ -148,12 +157,16 @@ impl PreparedModel {
         cut: usize,
         plugin_suffix: Option<crate::NativeDecodeDevice>,
         host: impl FnOnce(Arc<dyn ExecutionProvider>) -> Result<Arc<dyn ExecutionProvider>>,
+        governed: Option<(
+            nxrt_ep_cpu::CpuMemoryResources,
+            crate::ProcessorAllocationScope,
+        )>,
     ) -> Result<FixedPipelineStage> {
         use crate::native_decode_device as devices;
         self.checkpoint(crate::ModelLoadPhase::BuildGraph)?;
         let model = self.import().context("prepare a fixed attention decoder")?;
         ensure!(
-            model.device == crate::NativeDecodeDevice::Cpu
+            (governed.is_some() || model.device == crate::NativeDecodeDevice::Cpu)
                 && model.adapter_product.is_none()
                 && model.paired_workflow.is_none()
                 && model.companion_sources.is_empty()
@@ -185,8 +198,12 @@ impl PreparedModel {
             tail,
             &state,
             indices.as_deref(),
+            governed.is_some(),
         )?;
-        let (resources, scope) = model.planning.exclusive_cpu_resources()?;
+        let (resources, scope) = match governed {
+            Some(pair) => pair,
+            None => model.planning.exclusive_cpu_resources()?,
+        };
         let cpu: Arc<dyn ExecutionProvider> =
             Arc::new(nxrt_ep_cpu::CpuExecutionProvider::initialized_with_resources(resources)?);
         let funding = scope.host_resource_funding()?;
@@ -258,10 +275,17 @@ impl PreparedModel {
                 .execution_provider(provider);
         }
         let session = builder.build().context("compile fixed pipeline stage")?;
+        let alias_producers = if tail {
+            state.iter().map(|(past,present)|crate::native_decode::fixed_multi_slot_partition(session.graph(),past,present,"position_ids")
+                .with_context(||format!("suffix cannot prove contiguous writes to {past}. Use whole-graph execution"))).collect::<Result<Vec<_>>>()?
+        } else {
+            vec![]
+        };
         self.checkpoint(crate::ModelLoadPhase::PublishModel)?;
         Ok(FixedPipelineStage {
             session,
             states: vec![],
+            alias_producers,
             cut,
             names: state,
             shared,
@@ -294,6 +318,20 @@ impl FixedPipelineStage {
                 && port.shape.len() == 3,
             "expected batch-one Float32 residuals within capacity"
         );
+        let count = u32::try_from(rows)?;
+        for ((past, present), id) in self.names.iter().zip(&self.alias_producers) {
+            ensure!(
+                nxrt_session::plugin_interop::plugin_supports_host_alias(
+                    self.session.graph().node(*id),
+                    past,
+                    present,
+                    "position_ids",
+                    2,
+                    count
+                ),
+                "suffix cannot bind {past} in place for {rows} rows. Use whole-graph execution"
+            );
+        }
         let shape = [
             1,
             rows,
@@ -445,7 +483,24 @@ impl FixedPipelineStage {
                 nxrt_session::ExternalTensorBinding::alias_host(input, output, tensor)
             })
             .collect();
-        aliases.push(if self.tail {
+        let outputs =
+            Self::run_bound(&mut self.session, self.tail, &feeds, &mut aliases, residual)?;
+        let primary = outputs.into_iter().next().context("missing stage output")?;
+        ensure!(
+            primary.is_some() == self.tail,
+            "unexpected residual binding result"
+        );
+        *slot = Some((end, state));
+        Ok(primary)
+    }
+    fn run_bound<'a>(
+        session: &mut InferenceSession,
+        tail: bool,
+        feeds: &[(&str, &Tensor)],
+        aliases: &mut Vec<ExternalTensorBinding<'a>>,
+        residual: &'a mut FixedResidual,
+    ) -> Result<nxrt_session::DeviceBindingOutputs> {
+        aliases.push(if tail {
             ExternalTensorBinding::input(
                 HIDDEN,
                 DataType::Float32,
@@ -465,23 +520,15 @@ impl FixedPipelineStage {
         // SAFETY: the fixed ABI permits aliasing. Each loan is exclusive, allocated
         // by this synchronous Host session or its own shared plugin allocator.
         // On any failure discard the entire stream to avoid reusing partial writes.
-        let (outputs, stats) = unsafe {
-            self.session
-                .run_with_external_tensor_bindings(&feeds, &mut aliases)
-        }?;
+        let (outputs, stats) =
+            unsafe { session.run_with_external_tensor_bindings(feeds, aliases) }?;
         ensure!(
             stats
                 .iter()
                 .all(|s| s.host_upload_bytes == 0 && s.host_download_bytes == 0),
             "pipeline binding required a Host transfer"
         );
-        let primary = outputs.into_iter().next().context("missing stage output")?;
-        ensure!(
-            primary.is_some() == self.tail,
-            "unexpected residual binding result"
-        );
-        *slot = Some((end, state));
-        Ok(primary)
+        Ok(outputs)
     }
 }
 
@@ -522,10 +569,20 @@ mod tests {
             false,
             &[("k0".into(), "out0".into())],
             None,
+            false,
         )?;
         assert_eq!(prefix.inputs(), &[ids, pos, front]);
         assert_eq!(prefix.outputs(), &[edge, a]);
-        let suffix = |graph| slice(graph, edge, true, &[("k1".into(), "out1".into())], None);
+        let suffix = |graph| {
+            slice(
+                graph,
+                edge,
+                true,
+                &[("k1".into(), "out1".into())],
+                None,
+                false,
+            )
+        };
         let tail = suffix(g.clone())?;
         assert_eq!(tail.inputs(), &[pos, back, edge]);
         assert_eq!(tail.outputs(), &[logits, b]);

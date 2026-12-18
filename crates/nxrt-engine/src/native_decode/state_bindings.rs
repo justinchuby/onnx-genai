@@ -67,10 +67,11 @@ fn fixed_slot_partition(graph: &Graph, past: &str, present: &str, positions: &st
 }
 
 // Admit contiguous multi-row host aliasing (e.g. prefill chunks) on a compiled
-// partition whose ScatterElements broadcasts `[B, S]` positions to `[B, 1, S, 1]`
+// partition whose TensorScatter shares its update extent with the position
+// port or whose ScatterElements broadcasts `[B, S]` positions to `[B, 1, S, 1]`
 // along axis 2; returns the compiled partition producer NodeId so callers query
 // `nxrt_query_host_alias_v1` with the exact runtime row count.
-fn fixed_multi_slot_partition(
+pub(crate) fn fixed_multi_slot_partition(
     graph: &Graph,
     past: &str,
     present: &str,
@@ -78,6 +79,23 @@ fn fixed_multi_slot_partition(
 ) -> Option<NodeId> {
     use nxrt_ir::Attribute;
 
+    // A linear TensorScatter writes exactly the position extent when its
+    // update shares the BNSH geometry and token dimension. Unlike the static
+    // single-slot proof, this also verifies the immutable Gather index against
+    // the executable graph (partition shape graphs expose it as a formal).
+    if let Some(producer) = fixed_kv_partition(graph, past, present, positions, false, false) {
+        let body = nxrt_session::plugin_interop::plugin_shape_graph(producer)?;
+        if body.outputs().iter().any(|&id| {
+            body.value(id).name.as_deref() == Some(present)
+                && body
+                    .value(id)
+                    .producer()
+                    .is_some_and(|n| body.node(n).op_type == "TensorScatter")
+        }) {
+            return Some(producer.id());
+        }
+    }
+    fixed_slot_partition(graph, past, present, positions)?;
     let producer = fixed_kv_partition(graph, past, present, positions, true, false)?;
     let body = nxrt_session::plugin_interop::plugin_shape_graph(producer)?;
     let output = body
@@ -681,21 +699,32 @@ impl NativeStateBindings {
                     && matches!(update, StateUpdate::Replace)
             });
             let positions = io.and_then(|io| io.position_ids_input.as_deref());
-            let single_slot_alias = fixed_kv
+            let aliasable = fixed_kv
                 && declared.is_some_and(|(group, _)| {
                     group.layout == "head_major_bnsh"
                         && group.aliasing == nxrt_metadata::StateAliasing::Permitted
-                })
-                && positions.is_some_and(|positions| {
-                    fixed_slot_partition(session.graph(), input, output, positions).is_some()
                 });
-            let multi_slot_alias_producer = if single_slot_alias {
+            let multi_slot_alias_producer = if aliasable {
                 positions.and_then(|positions| {
                     fixed_multi_slot_partition(session.graph(), input, output, positions)
                 })
             } else {
                 None
             };
+            let single_slot_alias = aliasable
+                && positions.is_some_and(|positions| {
+                    fixed_slot_partition(session.graph(), input, output, positions).is_some()
+                        || multi_slot_alias_producer.is_some_and(|id| {
+                            nxrt_session::plugin_interop::plugin_supports_host_alias(
+                                session.graph().node(id),
+                                input,
+                                output,
+                                positions,
+                                2,
+                                1,
+                            )
+                        })
+                });
             let verify_contract = positions
                 .filter(|_| {
                     fixed_kv
@@ -2050,6 +2079,37 @@ pub(super) mod fixed_slot_tests {
                 assert_eq!(host["past"].as_bytes(), before);
             }
         }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fixed_dynamic_tensor_scatter_requires_matching_rows_and_full_heads() -> anyhow::Result<()> {
+        let (_dir, plugin) = fixture_plugin(true, false)?;
+        let session = InferenceSession::builder()
+            .model_graph(
+                verify_fixture_graph(false, 2, false)?,
+                Arc::new(nxrt_loader::WeightStore::default()),
+            )
+            .execution_provider(plugin)
+            .option("optimization", "none")
+            .build()?;
+        assert!(
+            fixed_multi_slot_partition(session.graph(), "past", "present", "positions").is_some()
+        );
+        assert!(fixed_multi_slot_partition(session.graph(), "past", "present", "ids").is_none());
+        let mut graph = verify_fixture_graph(false, 2, false)?;
+        let past = graph.inputs()[2];
+        let positions = graph.inputs()[1];
+        let present = graph.outputs()[0];
+        let valid =
+            |g: &Graph| fixed_kv_body(g, g, past, present, "positions", false, false).is_some();
+        assert!(valid(&graph));
+        graph.value_mut(positions).set_shape(static_shape([1, 2]));
+        assert!(!valid(&graph));
+        let mut graph = verify_fixture_graph(false, 2, false)?;
+        graph.value_mut(past).set_shape(static_shape([1, 1, 8, 1]));
+        assert!(!valid(&graph));
         Ok(())
     }
 

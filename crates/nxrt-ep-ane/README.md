@@ -639,3 +639,121 @@ giving about 202. These limits describe the measured stage implementations.
 Faster kernels move the limit. A single stream still pays both stage times.
 Individual sweeps vary with contention. A previous 0.5B run at cut 3
 measured 223.5 ms against 230.8 ms whole Drift, close to the 3% threshold.
+
+### Online placement with concurrent HTTP requests
+
+Explicit worker counts now admit independent strict mapped plugin sessions
+for fixed, single-sequence decoders. Automatic worker selection keeps the
+existing conservative policy. Each worker owns its decoder, KV, allocator
+loans and residual slots under the server memory authority. Workers share
+the prepared source, immutable ANE programs and their admission reservation.
+The whole-graph decoder remains resident even with a cut, so allow room
+for the additional executors and first-use compilation.
+
+```sh
+# Use the same Metal library and CLI build as above.
+RAYON_NUM_THREADS=8 RUST_LOG=nxrt_engine=info,nxrt_server=info \
+target/release/nxrt serve target/ane-eval/qwen.gguf \
+  --addr 127.0.0.1:8080 --cpu-cores 8 --parallel 2 \
+  --host-ram-limit 8GiB --ctx-size 512 --fixed-attention \
+  --drift-metal "$PWD/target/release/libnxrt_ep_drift_plugin.dylib" \
+  --ane both --ane-cut 3 --calibrate-pipeline
+```
+
+* For whole Drift, omit all three options on the last line. For the
+  separate prefill experiment replace them with
+  `--ane prefill --calibrate-prefill`.
+* Supply the number of leading blocks with `--ane-cut`. Choose candidates
+  with the offline probe, then compare against the same number of whole
+  Drift workers online. The offline reference uses a single decoder.
+* Each worker executes a mixed prefix followed by a mapped suffix.
+  Independent requests can overlap these stages. The original transaction
+  retains the KV append journal, token selection, SSE publication and
+  cancellation. A shared snapshot or an input outside the validated
+  contiguous append contract uses the ordinary whole decoder.
+* Without calibration, every eligible forward uses the supplied cut.
+  With calibration, workers share a bounded table of 16 trials keyed by
+  invocation rows, last-row versus full logits and whether another
+  forward is active at entry. Decisions apply to individual forwards.
+  Each trial alternates whole and split execution, excludes one cold call
+  per path, and requires a median improvement over 5% across the next three
+  samples per path. Concurrent observations of one trial count only once.
+  Interrupted forwards release the measurement reservation. Look for
+  `layer pipeline calibration` and `fixed pipeline forwards` in the logs.
+* This policy optimizes latency and runs mixed-precision work on live
+  requests. Greedy equality is workload-dependent. During a separate
+  phase-split test on 0.5B, the 78-token prompt ended differently from
+  whole Drift. One and two workers reproduced the same mixed result.
+  Keep whole Drift when exact reference behavior is required.
+
+#### Two-worker SSE measurements
+
+M5 Ultra, Qwen2.5 Instruct Q4_0, settings above with
+`ONNX_GENAI_PREFILL_LADDER=0` to keep exact prompt lengths. Send two
+concurrent POST requests to `/v1/completions` per round with 84 and 78
+input tokens, `temperature=0`, `stream=true`, `return_progress=true` and
+`max_tokens=24`. Take medians over the last 10 of 20 rounds. Decode uses
+the server's per-request rate for 23 steps after the first prediction.
+Aggregate throughput counts 48 generated tokens divided by pair wall
+time including both prefills and streaming.
+
+| Model | Placement | Pair ms | Decode tok/s per request | Aggregate tok/s |
+|---|---|---:|---:|---:|
+| 0.5B | Whole Drift | 119.4 | 262.2 | 402.1 |
+| 0.5B | Cut 3 | 192.4 | 158.5 | 249.4 |
+| 0.5B | Calibrate cut 3 | 131.7 | 239.5 | 364.5 |
+| 1.5B | Whole Drift | 217.1 | 181.1 | 221.1 |
+| 1.5B | Cut 4 | 393.1 | 88.0 | 122.1 |
+| 1.5B | Calibrate cut 4 | 235.4 | 167.0 | 203.9 |
+
+All completed trials selected whole Drift. Calibration still costs time,
+especially for infrequent shapes. All 160 forced-cut and calibrated
+responses matched their whole-graph text on this prompt pair. Two early
+SSE disconnects on cut 3 were followed by six matching completions.
+
+In separate 0.5B traces the shared output pool removed 607744 bytes of
+logits and 3584 bytes of hidden state from each decode step's host
+downloads. All 145 cut and 141 whole Drift graph invocations reported
+`host_download_bytes=0`. Dynamic KV aliases require a proven contiguous
+write and exclusive storage. The append journal, input mapping fallback
+and tiled ANE transfers still move data.
+
+Run this client once per placement with the two prompts in `pipeline.json`
+above. Save the printed texts from the whole decoder for comparison.
+
+```python
+import concurrent.futures, json, statistics, time, urllib.request
+
+base = "http://127.0.0.1:8080/v1/"
+with urllib.request.urlopen(base + "models") as response:
+    model = json.load(response)["data"][0]["id"]
+with open("pipeline.json") as source:
+    prompts = json.load(source)["prompts"]
+assert len(prompts) == 2
+
+def complete(prompt):
+    payload = dict(model=model, prompt=prompt, temperature=0, stream=True,
+                   return_progress=True, max_tokens=24)
+    request = urllib.request.Request(base + "completions",
+        data=json.dumps(payload).encode(), headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(request, timeout=60) as response:
+        chunks = [json.loads(line[6:]) for line in response
+                  if line.startswith(b"data: ") and line.strip() != b"data: [DONE]"]
+    timings = next(c["timings"] for c in reversed(chunks) if c.get("timings"))
+    assert timings["predicted_n"] == 24
+    text = "".join(v["text"] for c in chunks for v in c.get("choices", []) if "text" in v)
+    return text, timings["predicted_per_second"]
+
+wall, rates = [], []
+with concurrent.futures.ThreadPoolExecutor(2) as clients:
+    for i in range(20):
+        start = time.monotonic()
+        results = list(clients.map(complete, prompts))
+        elapsed = time.monotonic() - start
+        print(json.dumps([text for text, _ in results]))
+        if i >= 10:
+            wall.append(elapsed)
+            rates.extend(rate for _, rate in results)
+print("pair ms", 1000 * statistics.median(wall), "decode", statistics.median(rates),
+      "aggregate", statistics.median(48 / t for t in wall))
+```

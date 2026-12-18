@@ -2532,11 +2532,13 @@ impl NativeDecodeSession {
         present_to_past: &HashMap<String, String>,
         state_bindings: &state_bindings::NativeStateBindings,
         logits_name: &str,
+        fixed_hidden: Option<&str>,
         logits_rows: usize,
         sequence_rows: usize,
         total_len: usize,
         pool: Option<&shared_state_pool::Pool>,
         states: &mut [(&str, &str, &mut Tensor)],
+        pipeline: Option<&mut crate::engine::fixed_stage::OnlinePipeline>,
     ) -> anyhow::Result<nxrt_session::DeviceBindingOutputs> {
         // Enforce that every previous forward's `StepTransient` pooled outputs
         // (such as `last_verify_traces`) have been dropped back into the pool
@@ -2569,6 +2571,19 @@ impl NativeDecodeSession {
                 let Some(shape) = single_row_logits_shape(&output.shape) else {
                     continue;
                 };
+                (
+                    output.dtype,
+                    shape,
+                    true,
+                    shared_state_pool::SlotLifetime::CallerOwned,
+                    crate::ProcessorAllocationRole::Output,
+                )
+            } else if fixed_hidden == Some(output.name.as_str())
+                && allocator.supports_dtype(output.dtype)
+                && let Some(shape) = fixed_hidden_shape(&output.shape, sequence_rows)
+            {
+                // The fixed decoder exports one post-norm activation per input
+                // row even when only the final vocabulary row was requested.
                 (
                     output.dtype,
                     shape,
@@ -2625,21 +2640,34 @@ impl NativeDecodeSession {
         if scratch.is_empty() && states.is_empty() {
             return Ok(session.run(bindings)?.into_iter().map(Some).collect());
         }
-        let mut external: Vec<_> = scratch
-            .iter_mut()
-            .map(|(_, name, dtype, shape, buffer)| {
-                nxrt_session::ExternalTensorBinding::output(name, *dtype, shape, buffer)
-            })
-            .collect();
-        external.extend(states.iter_mut().map(|(past, present, tensor)| {
-            nxrt_session::ExternalTensorBinding::alias_host(past, present, tensor)
-        }));
-        // SAFETY: the allocator supplies Host-accessible memory to synchronous
-        // CPU kernels or the owning plugin. Scratch is exclusively writable
-        // until the session returns and the allocator retains the plugin.
-        let (mut outputs, _) =
-            unsafe { session.run_with_external_tensor_bindings(bindings, &mut external) }?;
-        drop(external);
+        // The split path borrows the same caller-owned logits buffer as a
+        // whole-graph invocation. Publication and recycling stay in one place.
+        let mut outputs = if let Some(pipeline) = pipeline {
+            pipeline.run(
+                sequence_rows,
+                bindings,
+                states,
+                session.outputs(),
+                &mut scratch,
+            )?
+        } else {
+            let mut external: Vec<_> = scratch
+                .iter_mut()
+                .map(|(_, name, dtype, shape, buffer)| {
+                    nxrt_session::ExternalTensorBinding::output(name, *dtype, shape, buffer)
+                })
+                .collect();
+            external.extend(states.iter_mut().map(|(past, present, tensor)| {
+                nxrt_session::ExternalTensorBinding::alias_host(past, present, tensor)
+            }));
+            // SAFETY: the allocator supplies Host-accessible memory to synchronous
+            // CPU kernels or the owning plugin. Scratch is exclusively writable
+            // until the session returns and the allocator retains the plugin.
+            let (outputs, _) =
+                unsafe { session.run_with_external_tensor_bindings(bindings, &mut external) }?;
+            drop(external);
+            outputs
+        };
         let host = session.host_tensor_allocator()?;
         for (slot, name, dtype, shape, buffer) in scratch {
             let output = outputs
@@ -2956,6 +2984,17 @@ impl NativeDecodeSession {
         let shared_pool =
             (scoped_inputs.is_none() && shared_outputs && self.semantic_payload_scope.is_some())
                 .then(|| &*self.shared_state_pool.get_or_insert_with(Default::default));
+        let invocation = self.fixed_pipeline.as_mut().map(|pipeline| {
+            pipeline.begin(
+                sequence_rows,
+                last_logits,
+                shared_pool.is_some()
+                    && scoped_inputs.is_none()
+                    && supplied_inputs.is_empty()
+                    && !bound.is_empty()
+                    && bound.len() == self.kv_inputs.len(),
+            )
+        });
         let run_result: anyhow::Result<_> = {
             let _run_span = nxrt_ort::prof_span!("native.session_run");
             let mut states = bound
@@ -2989,11 +3028,17 @@ impl NativeDecodeSession {
                                 &self.present_to_past,
                                 &self.state_bindings,
                                 &self.logits,
+                                self.fixed_prefix_identity
+                                    .as_ref()
+                                    .and(self.hidden_output.as_deref()),
                                 logits_rows,
                                 sequence_rows,
                                 total_len,
                                 shared_pool,
                                 &mut states,
+                                self.fixed_pipeline
+                                    .as_deref_mut()
+                                    .filter(|_| invocation.as_ref().is_some_and(|call| call.split)),
                             );
                         }
                         if !states.is_empty() {
@@ -3032,6 +3077,9 @@ impl NativeDecodeSession {
                 bail!("native decoder forward pass failed{diagnosis}: {error}");
             }
         };
+        if let (Some(pipeline), Some(call)) = (&mut self.fixed_pipeline, invocation) {
+            pipeline.observe(call);
+        }
         execution.completed();
         let fetch_span = nxrt_ort::prof_span!("native.logits_fetch");
         if outputs.len() != self.session.outputs().len() {
@@ -3677,6 +3725,15 @@ impl NativeDecodeSession {
     }
 }
 
+fn fixed_hidden_shape(declared: &[nxrt_ir::Dim], rows: usize) -> Option<Vec<usize>> {
+    use nxrt_ir::Dim;
+    let [Dim::Static(1), tokens, Dim::Static(width)] = declared else {
+        return None;
+    };
+    (rows > 0 && *width > 0 && tokens.as_static().is_none_or(|n| n == rows))
+        .then(|| vec![1, rows, *width])
+}
+
 fn single_row_logits_shape(declared: &[nxrt_ir::Dim]) -> Option<Vec<usize>> {
     use nxrt_ir::Dim;
     match declared {
@@ -3757,6 +3814,19 @@ mod fixed_kv_append_tests {
         assert_eq!(decoder.conditioning_output("features"), Some(&[3.][..]));
         assert_eq!(decoder.current_len(), 0);
         Ok(())
+    }
+
+    #[test]
+    fn fixed_hidden_output_tracks_input_rows_independently_of_logits() {
+        use nxrt_ir::Dim::*;
+        let shape = [Static(1), Symbolic(nxrt_ir::SymbolId(0)), Static(64)];
+        assert_eq!(fixed_hidden_shape(&shape, 8), Some(vec![1, 8, 64]));
+        assert_eq!(
+            fixed_hidden_shape(&[Static(1), Static(1), Static(64)], 8),
+            None
+        );
+        assert_eq!(fixed_hidden_shape(&shape[..2], 8), None);
+        assert_eq!(fixed_hidden_shape(&shape, 0), None);
     }
 
     #[test]

@@ -17,21 +17,36 @@ pub(super) struct Worker {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Output {
+pub(crate) enum Output {
     Greedy,
     LastLogits,
     AllLogits,
+    Pipeline { busy: bool, last_logits: bool },
 }
 
 #[derive(Default)]
-struct Calibration {
+pub(crate) struct Calibration {
     // Keep a fixed per-worker footprint even with adversarial prompt lengths.
     entries: [Option<Trial>; 16],
     replace: usize,
 }
 
 impl Calibration {
-    fn trial(&mut self, rows: usize, output: Output) -> &mut Trial {
+    // Several owners can execute the same trial concurrently. Record only
+    // the first reservation, even if another owner finishes sooner. Evicted
+    // trials and aborted invocations cannot advance a replacement trial.
+    pub(crate) fn finish(&mut self, ticket: &Arc<()>, ns: u64) {
+        let weak = Arc::downgrade(ticket);
+        if let Some(trial) = self
+            .entries
+            .iter_mut()
+            .flatten()
+            .find(|t| t.reservation.ptr_eq(&weak))
+        {
+            trial.observe(ns);
+        }
+    }
+    pub(crate) fn trial(&mut self, rows: usize, output: Output) -> &mut Trial {
         let index = self
             .entries
             .iter()
@@ -52,24 +67,34 @@ impl Calibration {
             calls: 0,
             samples: [[0; 3]; 2],
             selected_host: None,
+            reservation: Default::default(),
         })
     }
 }
 
-struct Trial {
+pub(crate) struct Trial {
     rows: usize,
     output: Output,
     calls: usize,
     samples: [[u64; 3]; 2],
     selected_host: Option<bool>,
+    reservation: std::sync::Weak<()>,
 }
 
 impl Trial {
-    fn host(&self) -> bool {
+    pub(crate) fn reserve(&mut self) -> Option<Arc<()>> {
+        if self.selected_host.is_some() || self.reservation.upgrade().is_some() {
+            return None;
+        }
+        let ticket = Arc::new(());
+        self.reservation = Arc::downgrade(&ticket);
+        Some(ticket)
+    }
+    pub(crate) fn host(&self) -> bool {
         self.selected_host.unwrap_or(self.calls % 2 == 1)
     }
 
-    fn observe(&mut self, elapsed_ns: u64) {
+    pub(crate) fn observe(&mut self, elapsed_ns: u64) {
         if self.selected_host.is_some() {
             return;
         }
@@ -86,12 +111,44 @@ impl Trial {
             // Favor the primary session when savings are smaller than jitter.
             let use_host = u128::from(host_ns) * 100 < u128::from(primary_ns) * 95;
             self.selected_host = Some(use_host);
-            tracing::info!(rows=self.rows, output=?self.output, primary_ns,host_ns,use_host,"prefill calibration");
+            if let Output::Pipeline { busy, last_logits } = self.output {
+                tracing::info!(
+                    rows = self.rows,
+                    busy,
+                    last_logits,
+                    primary_ns,
+                    split_ns = host_ns,
+                    split = use_host,
+                    "layer pipeline calibration"
+                );
+            } else {
+                tracing::info!(rows=self.rows, output=?self.output, primary_ns,host_ns,use_host,"prefill calibration");
+            }
         }
     }
 }
 
 impl NativeDecodeSession {
+    /// Freeze the admitted placement for sibling decoders. Mutable KV, the
+    /// allocator loan, and per-worker prefill measurements stay independent.
+    pub(crate) fn sibling_prefill_policy(&self) -> anyhow::Result<Option<HostPrefill>> {
+        self.prefill_worker
+            .as_ref()
+            .map(|worker| {
+                Ok(HostPrefill {
+                    placement: worker
+                        .session
+                        .placement_run
+                        .as_ref()
+                        .context("split prefill has no reusable Host placement")?
+                        .worker_policy(),
+                    min_tokens: worker.min_tokens,
+                    calibrate: worker.calibration.is_some(),
+                })
+            })
+            .transpose()
+    }
+
     pub(crate) fn install_host_prefill(
         &mut self,
         mut session: Self,
@@ -212,6 +269,48 @@ mod tests {
             calibration.trial(rows, Output::Greedy).observe(5);
         }
         assert_eq!(calibration.trial(64, Output::Greedy).calls, 0);
+    }
+
+    #[test]
+    fn fixed_pipeline_separates_contention_and_output_modes() {
+        let mut cal = Calibration::default();
+        for busy in [true, false] {
+            let trial = cal.trial(
+                1,
+                Output::Pipeline {
+                    busy,
+                    last_logits: true,
+                },
+            );
+            for _ in 0..4 {
+                trial.observe(100);
+                trial.observe(if busy { 75 } else { 125 });
+            }
+        }
+        for busy in [true, false] {
+            assert_eq!(
+                cal.trial(
+                    1,
+                    Output::Pipeline {
+                        busy,
+                        last_logits: true
+                    }
+                )
+                .selected_host,
+                Some(busy)
+            );
+            assert_eq!(
+                cal.trial(
+                    1,
+                    Output::Pipeline {
+                        busy,
+                        last_logits: false
+                    }
+                )
+                .calls,
+                0
+            );
+        }
     }
 
     #[test]

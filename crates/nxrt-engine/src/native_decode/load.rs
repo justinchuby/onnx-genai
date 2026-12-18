@@ -1710,6 +1710,7 @@ impl NativeDecodeSession {
             cpu_owner_isolation: false,
             placement_run: None,
             prefill_worker: None,
+            fixed_pipeline: None,
             semantic_payload_scope: state_scope,
             shared_state_allocator,
             shared_state_pool: None,

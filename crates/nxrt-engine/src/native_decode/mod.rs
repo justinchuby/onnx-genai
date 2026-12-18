@@ -66,12 +66,13 @@ pub use external_kv::{NativeDecodeExtent, NativeExternalKvDecoder};
 mod hidden;
 mod io;
 mod shared_state_pool;
-mod split_prefill;
+pub(crate) mod split_prefill;
 pub use split_prefill::HostPrefill;
 mod slot_batch;
 #[cfg(test)]
 mod state_binding_tests;
 mod state_bindings;
+pub(crate) use state_bindings::fixed_multi_slot_partition;
 mod tiered_prefix;
 mod verify_traces;
 use hidden::NativeConditioningOutputs;
@@ -217,6 +218,7 @@ pub struct NativeDecodeSession {
     // Release reservations after the session and its bound programs.
     pub(crate) placement_run: Option<Box<dyn HostPlacementRun>>,
     prefill_worker: Option<Box<split_prefill::Worker>>,
+    pub(crate) fixed_pipeline: Option<Box<crate::engine::fixed_stage::OnlinePipeline>>,
     resident_plan: Option<resident::ResidentPlan>,
     pub(crate) state_identity: Option<[u8; 32]>,
     // Pre-optimization identity, independent of EP-specific graph rewrites.

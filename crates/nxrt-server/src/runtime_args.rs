@@ -76,6 +76,14 @@ pub struct EngineArgs {
     #[arg(long, value_enum)]
     pub ane: Option<AnePhase>,
     #[cfg(all(feature = "ane", target_os = "macos", target_arch = "aarch64"))]
+    /// Run this many leading blocks on the mixed Host provider before Drift.
+    #[arg(long,requires_all=["ane","drift_metal","fixed_attention"],conflicts_with_all=["calibrate_prefill","ane_prefill_min_tokens","drift_projection","calibrate_projection"])]
+    pub ane_cut: Option<std::num::NonZeroUsize>,
+    #[cfg(all(feature = "ane", target_os = "macos", target_arch = "aarch64"))]
+    /// Compare split and whole forwards per shape and concurrent load.
+    #[arg(long, requires = "ane_cut")]
+    pub calibrate_pipeline: bool,
+    #[cfg(all(feature = "ane", target_os = "macos", target_arch = "aarch64"))]
     /// Route fresh prompts of at least this many tokens to ANE prefill (default 2).
     #[arg(long, requires_all = ["ane", "drift_metal"])]
     pub ane_prefill_min_tokens: Option<std::num::NonZeroUsize>,
@@ -445,13 +453,20 @@ impl EngineArgs {
         #[cfg(all(feature = "ane", target_os = "macos", target_arch = "aarch64"))]
         if let Some(phase) = self.ane {
             if self.drift_metal.is_some() {
-                anyhow::ensure!(
-                    matches!(phase, AnePhase::Prefill)
-                        && self.fixed_attention
-                        && self.drift_projection.is_none()
-                        && self.ane_decode_steps.is_none(),
-                    "split execution requires --ane prefill --fixed-attention --drift-metal DYLIB. Omit --drift-projection and --ane-decode-steps"
-                );
+                if self.ane_cut.is_some() {
+                    anyhow::ensure!(
+                        matches!(phase, AnePhase::Both) && self.fixed_attention,
+                        "layer placement requires --ane both --fixed-attention --drift-metal DYLIB"
+                    );
+                } else {
+                    anyhow::ensure!(
+                        matches!(phase, AnePhase::Prefill)
+                            && self.fixed_attention
+                            && self.drift_projection.is_none()
+                            && self.ane_decode_steps.is_none(),
+                        "split execution requires --ane prefill --fixed-attention --drift-metal DYLIB. Omit --drift-projection and --ane-decode-steps"
+                    );
+                }
             } else {
                 anyhow::ensure!(
                     config.decode_backend == EngineDecodeBackend::Native
@@ -466,7 +481,13 @@ impl EngineArgs {
             policy.decode_steps = self.ane_decode_steps.unwrap_or(policy.decode_steps);
             policy.calibrate_projection = self.calibrate_projection;
             policy.drift_projection = self.drift_projection.clone();
-            if self.drift_metal.is_some() {
+            if let Some(cut) = self.ane_cut {
+                config.fixed_pipeline = Some(nxrt_engine::engine::FixedPipeline::new(
+                    cut,
+                    std::sync::Arc::new(policy),
+                    self.calibrate_pipeline,
+                ));
+            } else if self.drift_metal.is_some() {
                 policy.decode_steps = 0;
                 config.host_prefill = Some(nxrt_engine::native_decode::HostPrefill {
                     placement: std::sync::Arc::new(policy),
@@ -745,6 +766,23 @@ mod tests {
         let mut both = split;
         both[4] = "both";
         assert!(parse(&both)?.engine.to_config().is_err());
+        let cut = |args: &[&str]| parse(&[both.as_slice(), args].concat());
+        assert!(cut(&["--calibrate-pipeline"]).is_err());
+        assert!(cut(&["--ane-cut", "0"]).is_err());
+        assert!(cut(&["--ane-cut", "3", "--calibrate-prefill"]).is_err());
+        assert!(
+            parse(&[split.as_slice(), &["--ane-cut", "3"]].concat())?
+                .engine
+                .to_config()
+                .is_err()
+        );
+        let cfg = cut(&["--ane-cut", "3", "--calibrate-pipeline"])?
+            .engine
+            .to_config()?;
+        assert!(cfg.host_placement.is_none() && cfg.host_prefill.is_none());
+        let pipeline = cfg.fixed_pipeline.unwrap();
+        assert!(pipeline.calibrate);
+        assert_eq!(pipeline.cut.get(), 3);
         let with = |flag, value| parse(&[split.as_slice(), &[flag, value]].concat());
         assert!(with("--ane-prefill-min-tokens", "0").is_err());
         assert_eq!(

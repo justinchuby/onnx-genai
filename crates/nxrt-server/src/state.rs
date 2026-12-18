@@ -1347,7 +1347,12 @@ fn build_selected_handle(
                         })
                         .map_err(anyhow::Error::new),
                     _ => engine
-                        .native_cpu_worker_factory(engine_model_dir, engine_config, authorities)
+                        .native_worker_factory(
+                            engine_model_dir,
+                            engine_config,
+                            authorities,
+                            matches!(worker_policy, ParallelWorkerCount::Fixed(_)),
+                        )
                         .map(|factory| {
                             crate::driver::OwnerEngineWorkerFactory::NativeCpu(Box::new(factory))
                         }),
