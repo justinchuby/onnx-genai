@@ -6,7 +6,7 @@ Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separatio
 - Core Execution Provider contract: `ExecutionProvider`, `Kernel`, `KernelFactory`, `TensorView`/`TensorMut`, workspace/resource traits, and inbound ORT EP C ABI bridge.
 - Shared fixed-width host tensor access through `TensorView` and `TensorMut`, including strided views, byte-backed storage, and broadcast, tiling, and permutation copies.
 - Contiguous borrowed-run Host tensor views through `HostTensorRef`.
-- Checked host-visible buffer copying and raw allocation; providers retain their backing owners and retirement policy.
+- Checked host-visible buffer copying, raw allocation, and settled managed Host release; providers retain their backing owners and cache policy.
 - Owned plugin partition artifacts: the exact compiled kernel, its source graph for shape replay, and queries against its pinned ABI capabilities.
 
 ## Does not own
