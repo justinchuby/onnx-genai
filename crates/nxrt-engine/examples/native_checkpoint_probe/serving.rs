@@ -657,17 +657,8 @@ fn serve(
             let logits = replay.forward(step, || active.decode_next_logits(input, past))?;
             past += input.len();
             let row = logits.iter().next_back().context("no logits returned")?;
-            ensure!(
-                row.iter().all(|x| x.is_finite()),
-                "nonfinite logits at step {step}"
-            );
-            token = u32::try_from(
-                row.iter()
-                    .enumerate()
-                    .max_by(|(_, a), (_, b)| a.total_cmp(b))
-                    .context("empty vocabulary")?
-                    .0,
-            )?;
+            token = super::greedy_token(row)
+                .with_context(|| format!("serving logits at step {step}"))?;
             predicted.push(token);
             ensure!(
                 active.current_len() == past,

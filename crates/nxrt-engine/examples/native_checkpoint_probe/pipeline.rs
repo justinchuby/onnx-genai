@@ -26,6 +26,9 @@ struct Config {
     runs: NonZeroUsize,
     cuts: Vec<NonZeroUsize>,
     min_gain_percent: Option<f64>,
+    /// Include two independent mapped decoders under the same total Host cap.
+    #[serde(default)]
+    compare_replicas: bool,
 }
 
 impl Config {
@@ -56,6 +59,7 @@ type Slots = [[Option<FixedResidual>; 2]; 2];
 struct Reply {
     chunk: Chunk,
     token: u32,
+    done: Instant,
     ms: f64,
 }
 
@@ -64,14 +68,19 @@ fn receive(
     slots: &mut Slots,
     stream: usize,
     decode: bool,
-) -> Result<(u32, f64)> {
-    let Reply { chunk, token, ms } = rx.recv()?;
+) -> Result<(u32, f64, Instant)> {
+    let Reply {
+        chunk,
+        token,
+        ms,
+        done,
+    } = rx.recv()?;
     ensure!(
         chunk.stream == stream && chunk.decode == decode,
         "out-of-order pipeline reply"
     );
     slots[stream][usize::from(decode)] = Some(chunk.hidden);
-    Ok((token, ms))
+    Ok((token, ms, done))
 }
 
 fn suffix(
@@ -103,20 +112,18 @@ fn suffix(
         let data = logits
             .try_as_slice_f32()
             .context("expected contiguous f32 logits")?;
-        let row = &data[data.len() - vocab..];
-        ensure!(row.iter().all(|x| x.is_finite()), "nonfinite logits");
-        let token = u32::try_from(
-            row.iter()
-                .enumerate()
-                .max_by(|(_, a), (_, b)| a.total_cmp(b))
-                .context("empty vocabulary")?
-                .0,
-        )?;
+        let offset = data
+            .len()
+            .checked_sub(vocab)
+            .context("suffix logits shorter than the vocabulary; check the output shape")?;
+        let token = super::greedy_token(&data[offset..]).context("pipeline suffix logits")?;
+        let done = Instant::now();
         if tx
             .send(Reply {
                 chunk,
                 token,
-                ms: start.elapsed().as_secs_f64() * 1000.,
+                done,
+                ms: done.duration_since(start).as_secs_f64() * 1000.,
             })
             .is_err()
         {
@@ -168,19 +175,26 @@ fn prefix(
             let mut bytes = 0;
             let mut front_ms = 0.;
             let mut back_ms = 0.;
-            let mut decode = Instant::now();
+            let mut decode = start;
+            let mut first_prefix = None;
             for step in 0..=config.decode_steps.get() {
                 for stream in 0..2 {
                     // Two credits, one per stream. Only wait for the same stream's
                     // previous token, so the other suffix may still be running.
-                    if overlap && step > 1 {
-                        let (token, ms) = receive(&rx, &mut slots, stream, true)?;
+                    if overlap && step > 0 {
+                        let (token, ms, done) = receive(&rx, &mut slots, stream, step > 1)?;
                         predicted[stream].push(token);
-                        back_ms += ms;
+                        if step == 1 {
+                            // FIFO suffix replies put the second prefill before
+                            // any decode result, even if its prefix ran early.
+                            decode = done;
+                        } else {
+                            back_ms += ms;
+                        }
                     }
                     let t = Instant::now();
-                    let decode = step != 0;
-                    let (past, ids) = if decode {
+                    let is_decode = step != 0;
+                    let (past, ids) = if is_decode {
                         (
                             prompts[stream].len() + step - 1,
                             std::slice::from_ref(&predicted[stream][step - 1]),
@@ -188,42 +202,47 @@ fn prefix(
                     } else {
                         (0, prompts[stream].as_slice())
                     };
-                    let mut hidden = slots[stream][usize::from(decode)]
+                    let mut hidden = slots[stream][usize::from(is_decode)]
                         .take()
                         .context("pipeline credit exhausted")?;
                     stage.encode(stream, past, ids, &mut hidden)?;
                     bytes += hidden.byte_len();
-                    front_ms += t.elapsed().as_secs_f64() * 1000.;
+                    if is_decode {
+                        let done = Instant::now();
+                        front_ms += done.duration_since(t).as_secs_f64() * 1000.;
+                        first_prefix.get_or_insert((t, done));
+                    }
                     tx.send(Chunk {
                         stream,
-                        decode,
+                        decode: is_decode,
                         hidden,
                     })
                     .map_err(|_| anyhow::anyhow!("suffix exited"))?;
                     if !overlap {
-                        let (token, ms) = receive(&rx, &mut slots, stream, step != 0)?;
+                        let (token, ms, done) = receive(&rx, &mut slots, stream, is_decode)?;
                         predicted[stream].push(token);
-                        back_ms += ms;
+                        if is_decode {
+                            back_ms += ms;
+                        } else {
+                            decode = done;
+                        }
                     }
-                }
-                if overlap && (step == 0 || step == config.decode_steps.get()) {
-                    for (stream, target) in predicted.iter_mut().enumerate() {
-                        let (token, ms) = receive(&rx, &mut slots, stream, step != 0)?;
-                        target.push(token);
-                        back_ms += ms;
-                    }
-                }
-                if step == 0 {
-                    decode = Instant::now();
-                    front_ms = 0.;
-                    back_ms = 0.;
                 }
             }
+            if overlap {
+                for (stream, target) in predicted.iter_mut().enumerate() {
+                    let (token, ms, _) = receive(&rx, &mut slots, stream, true)?;
+                    target.push(token);
+                    back_ms += ms;
+                }
+            }
+            let (begin, end) = first_prefix.context("missing decode prefix timing")?;
+            let early = decode.min(end).saturating_duration_since(begin);
             let elapsed = decode.elapsed().as_secs_f64();
             let wall = start.elapsed().as_secs_f64();
             println!(
                 "{}",
-                json!({"round":round,"overlap":overlap,"cut":cut,"wall_ms":wall*1000.,"decode_ms":elapsed*1000.,"front_decode_ms":front_ms,"back_decode_ms":back_ms,"aggregate_decode_tps":2.*config.decode_steps.get() as f64/elapsed,"residual_bytes":bytes,"predicted":predicted})
+                json!({"round":round,"overlap":overlap,"cut":cut,"wall_ms":wall*1000.,"decode_ms":elapsed*1000.,"front_decode_ms":front_ms,"early_decode_ms":early.as_secs_f64()*1000.,"back_decode_ms":back_ms,"aggregate_decode_tps":2.*config.decode_steps.get() as f64/elapsed,"residual_bytes":bytes,"predicted":predicted})
             );
             if round > 0 {
                 costs[usize::from(overlap)].push(wall);
@@ -266,16 +285,51 @@ struct Choice {
     seconds: f64,
 }
 
-fn whole(config: &Config) -> Result<(Choice, [Vec<u32>; 2])> {
+fn decoder(config: &Config, host_bytes: u64) -> Result<Engine> {
     let mut settings = EngineConfig {
         decode_backend: EngineDecodeBackend::Native,
         native_device: Some(plugin(config)),
         context_limit: Some(config.context),
         ..Default::default()
     };
-    settings.limits.host_ram_limit = nxrt_scheduler::ResourceLimit::Bytes(config.host_bytes);
+    settings.limits.host_ram_limit = nxrt_scheduler::ResourceLimit::Bytes(host_bytes);
     settings.gguf_import.fixed_attention = true;
-    let mut engine = Engine::from_dir(&config.path, settings)?;
+    Engine::from_dir(&config.path, settings)
+}
+
+fn generate(engine: &mut Engine, prompt: &[u32], steps: usize, out: &mut Vec<u32>) -> Result<f64> {
+    let native = engine
+        .native_decode_session_mut()
+        .context("missing whole-model decoder")?;
+    native.reset()?;
+    let mut past = 0;
+    let mut token = 0;
+    let mut decode = Instant::now();
+    for step in 0..=steps {
+        let ids = if step == 0 {
+            prompt
+        } else {
+            std::slice::from_ref(&token)
+        };
+        let logits = native.decode_next_logits(ids, past)?;
+        past += ids.len();
+        let row = logits
+            .iter()
+            .next_back()
+            .context("missing whole-model logits")?;
+        token = super::greedy_token(row)
+            .with_context(|| format!("whole Drift logits at step {step}"))?;
+        out.push(token);
+        drop(logits);
+        if step == 0 {
+            decode = Instant::now();
+        }
+    }
+    Ok(decode.elapsed().as_secs_f64())
+}
+
+fn whole(config: &Config) -> Result<(Choice, [Vec<u32>; 2])> {
+    let mut engine = decoder(config, config.host_bytes)?;
     let prompts = [
         engine.tokenize(&config.prompts[0])?,
         engine.tokenize(&config.prompts[1])?,
@@ -287,9 +341,6 @@ fn whole(config: &Config) -> Result<(Choice, [Vec<u32>; 2])> {
                 .is_some_and(|n| n <= config.context.get())),
         "prompts and decode steps must fit the context"
     );
-    let native = engine
-        .native_decode_session_mut()
-        .context("missing whole-model decoder")?;
     let mut samples = Vec::new();
     let mut reference = None;
     for round in 0..=config.runs.get() {
@@ -297,40 +348,7 @@ fn whole(config: &Config) -> Result<(Choice, [Vec<u32>; 2])> {
         let mut predicted = [vec![], vec![]];
         let mut elapsed = 0.;
         for (prompt, out) in prompts.iter().zip(&mut predicted) {
-            native.reset()?;
-            let mut past = 0;
-            let mut token = 0;
-            let mut decode = Instant::now();
-            for step in 0..=config.decode_steps.get() {
-                let ids = if step == 0 {
-                    prompt.as_slice()
-                } else {
-                    std::slice::from_ref(&token)
-                };
-                let logits = native.decode_next_logits(ids, past)?;
-                past += ids.len();
-                let row = logits
-                    .iter()
-                    .next_back()
-                    .context("missing whole-model logits")?;
-                ensure!(
-                    row.iter().all(|x| x.is_finite()),
-                    "nonfinite whole-model logits"
-                );
-                token = u32::try_from(
-                    row.iter()
-                        .enumerate()
-                        .max_by(|(_, a), (_, b)| a.total_cmp(b))
-                        .context("empty vocabulary")?
-                        .0,
-                )?;
-                out.push(token);
-                drop(logits);
-                if step == 0 {
-                    decode = Instant::now();
-                }
-            }
-            elapsed += decode.elapsed().as_secs_f64();
+            elapsed += generate(&mut engine, prompt, config.decode_steps.get(), out)?;
         }
         let wall = start.elapsed().as_secs_f64();
         println!(
@@ -355,6 +373,64 @@ fn whole(config: &Config) -> Result<(Choice, [Vec<u32>; 2])> {
     ))
 }
 
+// Both workers keep their own KV and session. Only the start signal and
+// predictions cross threads. Closing either channel releases a blocked peer.
+fn replicas(config: &Config, baseline: &[Vec<u32>; 2]) -> Result<Choice> {
+    let allowance = config.host_bytes / 2;
+    let steps = config.decode_steps.get();
+    let mut local = decoder(config, allowance)?;
+    let prompt = local.tokenize(&config.prompts[0])?;
+    std::thread::scope(|scope| {
+        let (start, requests) = mpsc::sync_channel(0);
+        let (results, replies) = mpsc::sync_channel(0);
+        let worker = scope.spawn(move || -> Result<()> {
+            let mut remote = decoder(config, allowance)?;
+            let prompt = remote.tokenize(&config.prompts[1])?;
+            for () in requests {
+                let mut out = Vec::new();
+                generate(&mut remote, &prompt, steps, &mut out)?;
+                if results.send(out).is_err() {
+                    break;
+                }
+            }
+            Ok(())
+        });
+        let measured = (|| -> Result<Choice> {
+            let mut samples = Vec::new();
+            for round in 0..=config.runs.get() {
+                let begin = Instant::now();
+                start.send(())?;
+                let mut out = Vec::new();
+                generate(&mut local, &prompt, steps, &mut out)?;
+                let predicted = [out, replies.recv()?];
+                let wall = begin.elapsed().as_secs_f64();
+                ensure!(
+                    &predicted == baseline,
+                    "concurrent whole Drift diverged from the serial reference in round {round}; check the mapped checkpoint and plugin"
+                );
+                println!(
+                    "{}",
+                    json!({"round":round,"cut":0,"overlap":true,"wall_ms":wall*1000.,"predicted":predicted})
+                );
+                if round > 0 {
+                    samples.push(wall);
+                }
+            }
+            Ok(Choice {
+                cut: 0,
+                overlap: true,
+                seconds: median(&mut samples),
+            })
+        })();
+        drop(start);
+        drop(replies);
+        worker
+            .join()
+            .map_err(|_| anyhow::anyhow!("whole Drift replica panicked"))??;
+        measured
+    })
+}
+
 pub fn run(path: &Path) -> Result<()> {
     let config: Config = serde_json::from_reader(std::fs::File::open(path)?)?;
     ensure!(
@@ -366,7 +442,17 @@ pub fn run(path: &Path) -> Result<()> {
         (0.0..100.).contains(&margin),
         "min_gain_percent must be in [0,100)"
     );
-    let (direct, baseline) = whole(&config)?;
+    let (serial, baseline) = whole(&config)?;
+    let direct = if config.compare_replicas {
+        let parallel = replicas(&config, &baseline)?;
+        println!(
+            "{}",
+            json!({"serial_whole_seconds":serial.seconds,"replica_seconds":parallel.seconds})
+        );
+        choose(serial, parallel, 0.)
+    } else {
+        serial
+    };
     let mut winner = direct;
     for &candidate in &config.cuts {
         let cut = candidate.get();
@@ -411,6 +497,37 @@ fn compare_against_unsplit_with_a_noise_margin() {
         overlap: false,
         seconds: 1.,
     };
+    let replicas = Choice {
+        cut: 0,
+        overlap: true,
+        seconds: 0.90,
+    };
+    let faster = choose(direct, replicas, 0.);
+    assert!(faster.overlap);
+    assert!(
+        !choose(
+            direct,
+            Choice {
+                seconds: 1.,
+                ..replicas
+            },
+            0.
+        )
+        .overlap
+    );
+    assert_eq!(
+        choose(
+            faster,
+            Choice {
+                cut: 2,
+                overlap: true,
+                seconds: 0.89
+            },
+            3.
+        )
+        .cut,
+        0
+    );
     let split = Choice {
         cut: 4,
         overlap: true,

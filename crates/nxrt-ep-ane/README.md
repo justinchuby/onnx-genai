@@ -1734,7 +1734,8 @@ plan = dict(path=model["path"], context=model["context"],
             library="target/release/libnxrt_ep_drift_plugin.dylib",
             prompts=[prompt, prompt.replace(
                 "A small research team has three laptops and one server.",
-                "I have a Mac.")], cuts=[3, 5, 7], min_gain_percent=3)
+                "I have a Mac.")], cuts=[3, 5, 7], min_gain_percent=3,
+            compare_replicas=True)
 with open("pipeline.json", "w") as dest:
     json.dump(plan, dest)
 PY
@@ -1742,7 +1743,16 @@ RAYON_NUM_THREADS=8 target/release/examples/native_checkpoint_probe --pipeline-p
 ```
 
 The whole-graph reference (cut 0) serves the two prompts sequentially on
-one mapped Drift decoder. Each interior cut counts original blocks assigned
+one mapped Drift decoder. Set `compare_replicas` to also measure two
+independent whole Drift workers concurrently, each under half the Host
+allowance. This is opt-in because each replica needs its own session
+and KV. Both replicas must match the serial predictions. The faster
+unsplit median becomes the baseline for the cut margin. For cut 0,
+`overlap=true` selects two replicas. An exact tie keeps one worker.
+The benchmark, serving and pipeline probes use Native greedy selection,
+including the lowest ID on ties, and reject nonfinite logits.
+
+Each interior cut counts original blocks assigned
 to the mixed CPU/ANE prefix. Drift compiles the remaining blocks and head
 as a single partition. Each worker has half the Host allowance. Both
 workers independently prepare the same source and verify program identity
@@ -1753,12 +1763,18 @@ shared FP32 residual for each stream and chunk shape. The Host writes
 directly to this allocation and receives ownership back after consumption.
 Each invocation checks for zero Session upload/download bytes on the KV
 and residual bindings. The reported residual bytes count logical payload,
-including prefill. ANE still stages tiled activations internally. Logits
+including prefill. Check `staged_bytes` for ANE input copies. Logits
 and token selection stay local to the suffix.
 
 The probe alternates serial and overlapped execution order after warmup.
 One credit per stream lets the prefix process the next available token while
-the suffix handles the other stream. Round zero includes first-use costs
+the suffix handles the other stream. The first stream can now begin its
+decode prefix as soon as its own prefill reply arrives, without waiting
+for the second prefill reply. `early_decode_ms` counts the portion of
+that first decode prefix completed before the suffix finished the second
+prefill. The decode clock starts at that suffix completion. Front busy
+time includes the early work, so use pair wall time to compare schedules.
+Round zero includes first-use costs
 and is excluded from medians. Each prompt produces one prediction at
 prefill plus one per decode step. The selector rejects a cut if either
 greedy sequence differs from whole Drift. A mismatch between repeated runs
@@ -1767,7 +1783,8 @@ two-request wall time, including prefill and excluding tokenization and
 model loading. By default a split must beat the unsplit median by more than
 3%. This is an offline placement experiment. It does not change HTTP routing.
 
-On the M5 Ultra, using Qwen2.5 Instruct Q4_0 and 84/78 prompt tokens
+In the original single-worker baseline experiment on M5 Ultra, using
+Qwen2.5 Instruct Q4_0 and 84/78 prompt tokens
 with 24 decode steps apiece, the following are medians of five timed
 rounds per schedule. The 1.5B run used the second checkpoint and cuts
 [2, 4]. All five cuts reproduced both whole-model greedy sequences.
@@ -1790,6 +1807,31 @@ giving about 202. These limits describe the measured stage implementations.
 Faster kernels move the limit. A single stream still pays both stage times.
 Individual sweeps vary with contention. A previous 0.5B run at cut 3
 measured 223.5 ms against 230.8 ms whole Drift, close to the 3% threshold.
+
+#### Checking the recommendation against two replicas
+
+With the same prompts, 16 GiB total Host allowance, five measured
+rounds and 24 decode steps, all five cuts and both replica pairs matched
+the serial token IDs. The split workers reported zero staged ANE input
+bytes. The updated probe selected cut 0 with overlap for both models.
+
+| Qwen2.5 | Serial whole ms | Two replicas ms | Best split ms | Cut | Early decode ms |
+|---|---:|---:|---:|---:|---:|
+| 0.5B | 205.36 | 113.42 | 187.71 | 3 | 2.40 |
+| 1.5B | 336.33 | 212.17 | 332.09 | 4 | 5.20 |
+
+For 0.5B the split beats the serial reference by 8.6% and would have
+cleared the 3% margin. Two replicas finished 39.6% sooner than the
+split. Early decode measures overlap and cannot by itself establish
+a wall-time gain. The updated probe also changed greedy selection.
+
+Check the ranking with the two-worker HTTP example below, 16 GiB
+Host limit and `max_tokens=25` to include the prefill prediction.
+Take the last six of twelve pairs per launch. Whole Drift versus the
+forced cut measured 122.84 vs 166.31 ms on 0.5B and 216.47 vs 384.42 ms
+on 1.5B. All 96 responses matched the corresponding whole-model text.
+Both forced cuts staged zero ANE input bytes. Online workers each own
+both stages, while the probe uses one worker per stage.
 
 ### Online placement with concurrent HTTP requests
 
@@ -1816,7 +1858,7 @@ target/release/nxrt serve target/ane-eval/qwen.gguf \
   `--ane prefill --calibrate-prefill`.
 * Supply the number of leading blocks with `--ane-cut`. Choose candidates
   with the offline probe, then compare against the same number of whole
-  Drift workers online. The offline reference uses a single decoder.
+  Drift workers online. Include `compare_replicas` for a two-worker baseline.
 * Each worker executes a mixed prefix followed by a mapped suffix.
   Independent requests can overlap these stages. The original transaction
   retains the KV append journal, token selection, SSE publication and

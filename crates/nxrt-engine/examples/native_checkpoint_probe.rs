@@ -205,6 +205,28 @@ mod pipeline;
 #[path = "native_checkpoint_probe/serving.rs"]
 mod serving;
 
+// Compare the same token the Native greedy sampler would publish. A
+// max_by scan selects the last tied ID and can bias placement checks.
+fn greedy_token(row: &[f32]) -> anyhow::Result<u32> {
+    ensure!(
+        !row.is_empty()
+            && u32::try_from(row.len() - 1).is_ok()
+            && row.iter().all(|x| x.is_finite()),
+        "expected a nonempty finite logits row with u32 token IDs; check the decoder output"
+    );
+    Ok(nxrt_engine::sampling::sample_greedy(row))
+}
+
+#[test]
+fn greedy_probe_keeps_the_first_maximum_and_rejects_malformed_logits() {
+    assert_eq!(greedy_token(&[-1., 0., -0., 0.]).unwrap(), 1);
+    assert_eq!(greedy_token(&[2., 4., 3., 4.]).unwrap(), 1);
+    assert!(greedy_token(&[]).is_err());
+    for x in [f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
+        assert!(greedy_token(&[4., x]).is_err());
+    }
+}
+
 fn main() -> anyhow::Result<std::process::ExitCode> {
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--serve-plan-worker")) {
@@ -1366,10 +1388,8 @@ fn benchmark_forward(
                 .iter()
                 .next_back()
                 .context("benchmark returned no logits")?;
-            ensure!(
-                !row.is_empty() && row.iter().all(|x| x.is_finite()),
-                "benchmark returned empty/nonfinite logits at run {run} step {step}"
-            );
+            let greedy = greedy_token(row)
+                .with_context(|| format!("benchmark logits at run {run} step {step}"))?;
             if run == 0 {
                 reference.push(row.to_vec());
             }
@@ -1386,12 +1406,6 @@ fn benchmark_forward(
                     "benchmark repeated logits differ at run {run} step {step}: {a} vs {b}"
                 );
             }
-            let greedy = row
-                .iter()
-                .enumerate()
-                .max_by(|(_, a), (_, b)| a.total_cmp(b))
-                .context("empty logits")?
-                .0;
             let output = PathBuf::from(format!("{}.run{run}.step{step}.f32", prefix.display()));
             let mut file = std::io::BufWriter::new(
                 std::fs::OpenOptions::new()
@@ -1411,7 +1425,7 @@ fn benchmark_forward(
                 serde_json::json!({"phase":if step==0 {"prefill"}else{"decode"},"warmup":run<warmups,"run":run,"step":step,"wall_s":wall_s,"cpu_s":usage.map(|u|u.cpu_seconds),"minor_page_faults":usage.map(|u|u.minor_page_faults),"major_page_faults":usage.map(|u|u.major_page_faults),"peak_rss_bytes":usage.and_then(|u|u.peak_rss_bytes),"past":past,"input_tokens":tokens.len(),"logits_rows":logits.len(),"vocab":row.len(),"greedy":greedy,"input_id":(step != 0).then_some(next),"max_repeat_error":max_error,"logits":output})
             );
             if greedy_feedback {
-                next = u32::try_from(greedy).context("greedy token ID exceeds u32")?;
+                next = greedy;
             }
         }
     }
