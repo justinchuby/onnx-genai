@@ -12,6 +12,7 @@ pub mod dsa_mhc;
 pub mod eagle3;
 pub mod embedding;
 pub mod encoder;
+mod fixed_attention;
 pub mod hybrid;
 
 pub mod decoder;

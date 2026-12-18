@@ -50,6 +50,7 @@ use nxrt_ep_api::{
 };
 use nxrt_ir::storage_attention::Metadata as StorageMetadata;
 use nxrt_ir::{DataType, Node};
+use std::borrow::Cow;
 
 use super::check_arity;
 use super::sdpa::{
@@ -563,22 +564,22 @@ fn concat_cache(past: Option<&Bhsd>, cur: &Bhsd, name: &str) -> Result<Bhsd> {
 
 /// A resolved attention mask, materialized to a broadcastable
 /// `[batch, q_heads, q_seq, total_seq]` bias generator.
-enum Mask {
+enum Mask<'a> {
     None,
     /// Float mask (added to scores). Stored dense over its own shape with the
     /// leading dims to broadcast.
     Float {
-        data: Vec<f32>,
-        shape: Vec<usize>,
+        data: Cow<'a, [f32]>,
+        shape: &'a [usize],
     },
     /// Boolean mask (`true` = keep). `false` positions contribute `-inf`.
     Bool {
-        data: Vec<bool>,
-        shape: Vec<usize>,
+        data: Cow<'a, [u8]>,
+        shape: &'a [usize],
     },
 }
 
-impl Mask {
+impl Mask<'_> {
     /// The additive bias for logical index `(b, h, i, j)`; masked-out positions
     /// (bool `false`, or `j` past a short mask's last dim) yield `-inf`. A
     /// rank-0 (scalar) mask broadcasts to every score position.
@@ -622,8 +623,8 @@ impl Mask {
         data[Self::offset(shape, b, h, i, j)]
     }
 
-    fn lookup_bool(data: &[bool], shape: &[usize], b: usize, h: usize, i: usize, j: usize) -> bool {
-        data[Self::offset(shape, b, h, i, j)]
+    fn lookup_bool(data: &[u8], shape: &[usize], b: usize, h: usize, i: usize, j: usize) -> bool {
+        data[Self::offset(shape, b, h, i, j)] != 0
     }
 
     /// Row-major offset into a mask broadcastable to `[b, h, i, j]`. The mask
@@ -652,7 +653,7 @@ impl Mask {
 /// `attn_mask` bias. This lets the core apply masking additively with
 /// `cfg.causal = false`, reproducing the standalone loop bit-for-bit.
 struct AttnMaskBias<'a> {
-    mask: &'a Mask,
+    mask: &'a Mask<'a>,
     is_causal: bool,
     total_seq: usize,
     /// Per-batch causal offset: query `i` attends key `j` iff `j <= i + offset`.
@@ -675,10 +676,63 @@ impl AttnBias for AttnMaskBias<'_> {
         }
         self.mask.bias(b, head, i, j, self.total_seq)
     }
+
+    #[cfg(any(target_os = "macos", target_os = "ios", test))]
+    fn add_row(&self, b: usize, head: usize, i: usize, row: &mut [f32]) {
+        debug_assert_eq!(row.len(), self.total_seq);
+        let mut end = row.len();
+        if let Some(limit) = self.pad_limits[b] {
+            end = end.min(limit.max(0) as usize);
+        }
+        if self.is_causal {
+            let frontier = self.offsets[b].saturating_add(i as i64).saturating_add(1);
+            end = end.min(frontier.max(0) as usize);
+        }
+        let shape = match self.mask {
+            Mask::None => &[][..],
+            Mask::Float { shape, .. } | Mask::Bool { shape, .. } => *shape,
+        };
+        // Only rank zero broadcasts across all keys. A short final axis
+        // pads the rest with negative infinity, including a length of one.
+        if let Some(&len) = shape.last() {
+            end = end.min(len);
+        }
+        let (active, padded) = row.split_at_mut(end);
+        for score in padded {
+            *score += f32::NEG_INFINITY;
+        }
+        if active.is_empty() {
+            return;
+        }
+        let base = Mask::offset(shape, b, head, i, 0);
+        match self.mask {
+            Mask::None => {
+                for score in active {
+                    *score += 0.0;
+                }
+            }
+            _ if shape.is_empty() => {
+                let offset = self.mask.bias(b, head, i, 0, self.total_seq);
+                for score in active {
+                    *score += offset;
+                }
+            }
+            Mask::Float { data, .. } => {
+                for (score, &offset) in active.iter_mut().zip(&data[base..base + end]) {
+                    *score += offset;
+                }
+            }
+            Mask::Bool { data, .. } => {
+                for (score, &keep) in active.iter_mut().zip(&data[base..base + end]) {
+                    *score += if keep != 0 { 0.0 } else { f32::NEG_INFINITY };
+                }
+            }
+        }
+    }
 }
 
 struct WindowMaskBias<'a> {
-    mask: &'a Mask,
+    mask: &'a Mask<'a>,
     total_seq: usize,
     q_seq: usize,
     bounds: &'a [(usize, usize)],
@@ -958,13 +1012,13 @@ impl AttentionKernel {
             let m = &inputs[3];
             match m.dtype {
                 DataType::Bool => Mask::Bool {
-                    data: super::to_dense_bytes(m)?.iter().map(|&b| b != 0).collect(),
-                    shape: m.shape.to_vec(),
+                    data: crate::dtype::borrow_dense_bool("Attention", m)?,
+                    shape: m.shape,
                 },
                 DataType::Float32 | DataType::Float16 | DataType::BFloat16 | DataType::Float64 => {
                     Mask::Float {
-                        data: to_dense_f32_widen("Attention", m)?.into_owned(),
-                        shape: m.shape.to_vec(),
+                        data: to_dense_f32_widen("Attention", m)?,
+                        shape: m.shape,
                     }
                 }
                 other => {
@@ -1454,6 +1508,64 @@ impl Kernel for AttentionKernel {
 mod tests {
     use super::*;
     use crate::kernels::testutil::Owned;
+
+    #[test]
+    fn dense_bool_mask_borrows_offset_bytes_and_gathers_strides() {
+        let source = Owned::bool_(&[5], &[false, true, false, false, true]);
+        let mut view = source.view();
+        view.byte_offset = 1;
+        view.shape = &[2];
+        let dense = crate::dtype::borrow_dense_bool("Attention", &view).unwrap();
+        assert_eq!(dense.as_ptr(), view.data_ptr::<u8>());
+        assert_eq!(&*dense, &[1, 0]);
+        view.strides = &[3];
+        let strided = crate::dtype::borrow_dense_bool("Attention", &view).unwrap();
+        assert!(matches!(strided, Cow::Owned(_)));
+        assert_eq!(&*strided, &[1, 1]);
+    }
+
+    #[test]
+    fn row_bias_matches_pointwise_broadcast_causal_and_padding() {
+        for shape in [&[][..], &[0], &[1], &[3, 4], &[2, 1, 7], &[2, 1, 3, 6]] {
+            let len = shape.iter().product::<usize>();
+            let floats: Vec<_> = (0..len).map(|v| v as f32 / 7.0 - 1.0).collect();
+            let bytes: Vec<_> = (0..len).map(|v| if v % 3 == 1 { 0 } else { 255 }).collect();
+            for mask in [
+                Mask::None,
+                Mask::Bool {
+                    data: Cow::Borrowed(&bytes),
+                    shape,
+                },
+                Mask::Float {
+                    data: Cow::Borrowed(&floats),
+                    shape,
+                },
+            ] {
+                for is_causal in [false, true] {
+                    let bias = AttnMaskBias {
+                        mask: &mask,
+                        is_causal,
+                        total_seq: 6,
+                        offsets: &[-2, 2],
+                        pad_limits: &[None, Some(4)],
+                    };
+                    for b in 0..2 {
+                        for h in 0..2 {
+                            for i in 0..3 {
+                                let mut row = [-0.0, 1.0, -2.5, 3.0, 0.0, f32::INFINITY];
+                                let mut expected = row;
+                                for (j, score) in expected.iter_mut().enumerate() {
+                                    *score += bias.at(b, h, i, j);
+                                }
+                                bias.add_row(b, h, i, &mut row);
+                                assert_eq!(row.map(f32::to_bits), expected.map(f32::to_bits));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     /// The element-at-a-time scatter `concat_cache` used to be, kept as an
     /// independent oracle. Walks `d` outermost and writes with stride `dim`,

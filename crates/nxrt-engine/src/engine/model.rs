@@ -949,6 +949,7 @@ impl Engine {
             native
                 .reset()
                 .context("reset trunk decoder state after startup plugin warmup")?;
+            native.warmup_decode_guard(diverse_tokens)?;
             if let Some(mtp) = pool_mtp
                 && let Ok(mut guard) = mtp.lock()
             {

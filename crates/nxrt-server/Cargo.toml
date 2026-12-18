@@ -9,6 +9,7 @@ keywords = ["onnx", "llm", "inference", "server"]
 categories = ["web-programming::http-server", "science"]
 
 [features]
+ane = ["native-backend", "nxrt-engine/ane"]
 # Test-only provider-return/selection gate; no HTTP or CLI surface.
 workflow-test-support = ["nxrt-engine/workflow-test-support"]
 default = ["metrics", "cuda-13000", "native-backend"]

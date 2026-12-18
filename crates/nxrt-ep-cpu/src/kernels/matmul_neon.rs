@@ -36,16 +36,12 @@ pub(super) unsafe fn block(a: &[f32], bt: &[f32], c: &mut [f32], rows: usize, k:
     let full_rows = rows / 4 * 4;
     let full_cols = n / 4 * 4;
     let full_k = k / 4 * 4;
-    macro_rules! load_b_columns {
-        ($b0:ident, $b1:ident, $b2:ident, $b3:ident, $p:ident) => {{
-            let bv0 = vld1q_f32($b0.add($p));
-            let bv1 = vld1q_f32($b1.add($p));
-            let bv2 = vld1q_f32($b2.add($p));
-            let bv3 = vld1q_f32($b3.add($p));
-            let t0 = vtrn1q_f32(bv0, bv1);
-            let t1 = vtrn2q_f32(bv0, bv1);
-            let t2 = vtrn1q_f32(bv2, bv3);
-            let t3 = vtrn2q_f32(bv2, bv3);
+    macro_rules! transpose4 {
+        ($v0:ident, $v1:ident, $v2:ident, $v3:ident) => {{
+            let t0 = vtrn1q_f32($v0, $v1);
+            let t1 = vtrn2q_f32($v0, $v1);
+            let t2 = vtrn1q_f32($v2, $v3);
+            let t3 = vtrn2q_f32($v2, $v3);
             [
                 vcombine_f32(vget_low_f32(t0), vget_low_f32(t2)),
                 vcombine_f32(vget_low_f32(t1), vget_low_f32(t3)),
@@ -54,14 +50,32 @@ pub(super) unsafe fn block(a: &[f32], bt: &[f32], c: &mut [f32], rows: usize, k:
             ]
         }};
     }
+    macro_rules! load_b_columns {
+        ($b0:ident, $b1:ident, $b2:ident, $b3:ident, $p:ident) => {{
+            let bv0 = vld1q_f32($b0.add($p));
+            let bv1 = vld1q_f32($b1.add($p));
+            let bv2 = vld1q_f32($b2.add($p));
+            let bv3 = vld1q_f32($b3.add($p));
+            transpose4!(bv0, bv1, bv2, bv3)
+        }};
+    }
     // SAFETY: whole tiles stay inside the exact matrix extents; vector loads
     // require only f32 alignment. Accumulators live in registers and stores
     // address disjoint output tiles. Thin edges below retain the same K order.
     unsafe {
-        // Reuse each B register transpose across eight independent output
-        // rows before handling the remaining four-row tile below.
-        for i in (0..wide_rows).step_by(8) {
-            let a0 = a.as_ptr().add(i * k);
+        // A four-row decoded weight tile has many token columns. Compute
+        // its complete 4x8 tiles as B @ A^T and transpose registers on store.
+        // This reuses the 8x4 kernel without moving either input or changing
+        // the K accumulation order. The remaining rows and columns use the
+        // original orientation below.
+        let flip = full_rows == 4 && n >= 8;
+        let (left, right, height, width) = if flip {
+            (bt, a, n / 8 * 8, full_rows)
+        } else {
+            (a, bt, wide_rows, full_cols)
+        };
+        for i in (0..height).step_by(8) {
+            let a0 = left.as_ptr().add(i * k);
             let a1 = a0.add(k);
             let a2 = a1.add(k);
             let a3 = a2.add(k);
@@ -69,10 +83,10 @@ pub(super) unsafe fn block(a: &[f32], bt: &[f32], c: &mut [f32], rows: usize, k:
             let a5 = a4.add(k);
             let a6 = a5.add(k);
             let a7 = a6.add(k);
-            for j in (0..full_cols).step_by(4) {
+            for j in (0..width).step_by(4) {
                 #[cfg(test)]
                 EIGHT_ROW_TILES.set(EIGHT_ROW_TILES.get() + 1);
-                let b0 = bt.as_ptr().add(j * k);
+                let b0 = right.as_ptr().add(j * k);
                 let b1 = b0.add(k);
                 let b2 = b1.add(k);
                 let b3 = b2.add(k);
@@ -123,23 +137,35 @@ pub(super) unsafe fn block(a: &[f32], bt: &[f32], c: &mut [f32], rows: usize, k:
                     c6 = vaddq_f32(c6, vmulq_n_f32(bv, *a6.add(p)));
                     c7 = vaddq_f32(c7, vmulq_n_f32(bv, *a7.add(p)));
                 }
-                let out = c.as_mut_ptr().add(i * n + j);
-                vst1q_f32(out, c0);
-                vst1q_f32(out.add(n), c1);
-                vst1q_f32(out.add(2 * n), c2);
-                vst1q_f32(out.add(3 * n), c3);
-                vst1q_f32(out.add(4 * n), c4);
-                vst1q_f32(out.add(5 * n), c5);
-                vst1q_f32(out.add(6 * n), c6);
-                vst1q_f32(out.add(7 * n), c7);
+                if flip {
+                    // i..i+8 are complete columns of each of four output rows.
+                    let lo = transpose4!(c0, c1, c2, c3);
+                    let hi = transpose4!(c4, c5, c6, c7);
+                    for r in 0..4 {
+                        let out = c.as_mut_ptr().add((j + r) * n + i);
+                        vst1q_f32(out, lo[r]);
+                        vst1q_f32(out.add(4), hi[r]);
+                    }
+                } else {
+                    let out = c.as_mut_ptr().add(i * n + j);
+                    vst1q_f32(out, c0);
+                    vst1q_f32(out.add(n), c1);
+                    vst1q_f32(out.add(2 * n), c2);
+                    vst1q_f32(out.add(3 * n), c3);
+                    vst1q_f32(out.add(4 * n), c4);
+                    vst1q_f32(out.add(5 * n), c5);
+                    vst1q_f32(out.add(6 * n), c6);
+                    vst1q_f32(out.add(7 * n), c7);
+                }
             }
         }
+        let first_col = if flip { height } else { 0 };
         for i in (wide_rows..full_rows).step_by(4) {
             let a0 = a.as_ptr().add(i * k);
             let a1 = a0.add(k);
             let a2 = a1.add(k);
             let a3 = a2.add(k);
-            for j in (0..full_cols).step_by(4) {
+            for j in (first_col..full_cols).step_by(4) {
                 let b0 = bt.as_ptr().add(j * k);
                 let b1 = b0.add(k);
                 let b2 = b1.add(k);
@@ -285,6 +311,9 @@ mod tests {
             (4, 4),
             (8, 4),
             (12, 4),
+            (4, 8),
+            (4, 19),
+            (7, 15),
         ] {
             let b: Vec<_> = (0..n * 5)
                 .map(|i| values[(i * 3 + 1) % values.len()])
@@ -341,6 +370,9 @@ mod tests {
             (8, 9),
             (9, 4),
             (12, 4),
+            (4, 8),
+            (4, 19),
+            (7, 15),
             (13, 5),
             (15, 7),
             (16, 64),
@@ -356,8 +388,12 @@ mod tests {
                 let mut guarded = vec![29.0; m * n + 2];
                 let actual = &mut guarded[1..1 + m * n];
                 actual.fill(f32::NAN);
+                let before = eight_row_tiles();
                 // SAFETY: runtime NEON check and exact, separate matrix storage.
                 unsafe { block(&a, &b, actual, m, k, n) };
+                if (4..8).contains(&m) {
+                    assert_eq!(eight_row_tiles() - before, n / 8, "M={m} K={k} N={n}");
+                }
                 assert_eq!(
                     actual.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
                     expected.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
@@ -406,6 +442,9 @@ mod tests {
                 (4, 4),
                 (8, 4),
                 (12, 4),
+                (4, 8),
+                (4, 19),
+                (7, 15),
             ] {
                 let a = a.repeat(rows);
                 let b = b.repeat(n);

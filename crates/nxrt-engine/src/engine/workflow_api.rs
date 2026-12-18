@@ -343,6 +343,17 @@ impl Engine {
             .take_committed_output_publications()
     }
 
+    /// Consume the last committed publications once, even if encoding fails.
+    /// Borrowing them during delivery lets the next Native response reuse
+    /// the empty journal without retaining any payloads.
+    pub fn consume_committed_workflow_publications<R>(
+        &mut self,
+        consume: impl FnOnce(&[crate::pipeline::WorkflowOutputPublication]) -> R,
+    ) -> R {
+        self.workflow_runtime_mut()
+            .consume_committed_output_publications(consume)
+    }
+
     pub fn run_pipeline_retained(
         &mut self,
         request: PipelineGenerateRequest,

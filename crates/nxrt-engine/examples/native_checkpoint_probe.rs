@@ -189,19 +189,94 @@ impl QnnTarget {
     }
 }
 
-fn main() -> anyhow::Result<()> {
+#[derive(Clone, Copy, Debug)]
+enum AneMode {
+    AnePrefill,
+    AneMixed,
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[path = "../src/apple/provider.rs"]
+mod apple;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[path = "native_checkpoint_probe/pipeline.rs"]
+mod pipeline;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[path = "native_checkpoint_probe/serving.rs"]
+mod serving;
+
+// Compare the same token the Native greedy sampler would publish. A
+// max_by scan selects the last tied ID and can bias placement checks.
+fn greedy_token(row: &[f32]) -> anyhow::Result<u32> {
+    ensure!(
+        !row.is_empty()
+            && u32::try_from(row.len() - 1).is_ok()
+            && row.iter().all(|x| x.is_finite()),
+        "expected a nonempty finite logits row with u32 token IDs; check the decoder output"
+    );
+    Ok(nxrt_engine::sampling::sample_greedy(row))
+}
+
+#[test]
+fn greedy_probe_keeps_the_first_maximum_and_rejects_malformed_logits() {
+    assert_eq!(greedy_token(&[-1., 0., -0., 0.]).unwrap(), 1);
+    assert_eq!(greedy_token(&[2., 4., 3., 4.]).unwrap(), 1);
+    assert!(greedy_token(&[]).is_err());
+    for x in [f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
+        assert!(greedy_token(&[4., x]).is_err());
+    }
+}
+
+fn main() -> anyhow::Result<std::process::ExitCode> {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--serve-plan-worker")) {
+        return serving::run_worker();
+    }
+    run_probe()?;
+    Ok(std::process::ExitCode::SUCCESS)
+}
+
+fn run_probe() -> anyhow::Result<()> {
     let mut args = std::env::args().skip(1).collect::<Vec<_>>();
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    if args.first().map(String::as_str) == Some("--pipeline-plan") {
+        ensure!(
+            args.len() == 2,
+            "usage: native_checkpoint_probe --pipeline-plan CONFIG.json"
+        );
+        return pipeline::run(std::path::Path::new(&args[1]));
+    }
+    if args.first().map(String::as_str) == Some("--serve-plan") {
+        ensure!(
+            args.len() == 2,
+            "usage: native_checkpoint_probe --serve-plan CONFIG.json"
+        );
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        return serving::run(std::path::Path::new(&args[1]));
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        anyhow::bail!("--serve-plan requires Apple Silicon macOS");
+    }
     let mut plan_only = false;
     let mut rollback_check = false;
+    let mut fixed_attention = false;
     let mut kv_storage = None;
     let mut benchmark = None;
     let mut last_logits = false;
     let mut greedy_feedback = false;
     let mut prompt_text = None;
+    let mut lengths = Vec::<NonZeroUsize>::new();
     let mut prompt_len: Option<NonZeroUsize> = None;
     let mut device = NativeDecodeDevice::Cpu;
     let mut qnn_target = None;
     let mut host_reference = false;
+    let mut ane_mode = None;
+    let mut ane_timing = false;
+    let mut ane_stage_input = false;
+    let mut ane_blockwise = false;
+    let mut ane_tile_rows: Option<NonZeroUsize> = None;
+    let mut drift_projection = None;
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    let mut ane_stats = None;
     let mut qnn_power = None;
     let mut qnn_allow_fp16 = false;
     let mut dimensions = Vec::new();
@@ -209,6 +284,51 @@ fn main() -> anyhow::Result<()> {
     let mut plugin_entries = Vec::new();
     loop {
         match args.first().map(String::as_str) {
+            Some("--drift-projection") => {
+                ensure!(
+                    args.len() >= 2 && drift_projection.is_none(),
+                    "--drift-projection needs one trusted Metal plugin path"
+                );
+                drift_projection = Some(PathBuf::from(args.remove(1)));
+                args.remove(0);
+            }
+            Some("--ane-blockwise") => {
+                ane_blockwise = true;
+                args.remove(0);
+            }
+            Some("--ane-stage-input") => {
+                ane_stage_input = true;
+                args.remove(0);
+            }
+            Some("--ane-timing") => {
+                ane_timing = true;
+                args.remove(0);
+            }
+            Some("--ane-tile-rows") => {
+                ensure!(
+                    args.len() >= 2 && ane_tile_rows.is_none(),
+                    "--ane-tile-rows needs one positive row count"
+                );
+                ane_tile_rows = Some(
+                    args[1]
+                        .parse()
+                        .context("--ane-tile-rows requires a positive integer")?,
+                );
+                args.drain(..2);
+            }
+            Some("--ane-prefill-fp16" | "--ane-fp16") => {
+                ensure!(
+                    cfg!(all(target_os = "macos", target_arch = "aarch64")),
+                    "ANE requires Apple Silicon macOS"
+                );
+                ensure!(ane_mode.is_none(), "choose one ANE precision policy");
+                ane_mode = Some(if args[0] == "--ane-fp16" {
+                    AneMode::AneMixed
+                } else {
+                    AneMode::AnePrefill
+                });
+                args.remove(0);
+            }
             Some("--host-reference") => {
                 host_reference = true;
                 args.remove(0);
@@ -261,6 +381,10 @@ fn main() -> anyhow::Result<()> {
                 plugin_entries.push((args[1].clone(), args[2].clone()));
                 args.drain(..3);
             }
+            Some("--fixed-attention") => {
+                fixed_attention = true;
+                args.remove(0);
+            }
             Some("--kv-storage") => {
                 ensure!(
                     args.len() >= 2 && kv_storage.is_none(),
@@ -288,6 +412,20 @@ fn main() -> anyhow::Result<()> {
                 );
                 prompt_text = Some(args.remove(1));
                 args.remove(0);
+            }
+            Some("--prompt-lens") => {
+                ensure!(
+                    args.len() >= 2 && lengths.is_empty(),
+                    "--prompt-lens requires a comma-separated list of positive lengths"
+                );
+                lengths = args[1]
+                    .split(',')
+                    .map(|v| {
+                        v.parse()
+                            .with_context(|| format!("invalid prompt length {v:?}"))
+                    })
+                    .collect::<anyhow::Result<_>>()?;
+                args.drain(..2);
             }
             Some("--prompt-len") => {
                 ensure!(
@@ -425,7 +563,7 @@ fn main() -> anyhow::Result<()> {
     }
     ensure!(
         args.len() >= 4 && (prompt_text.is_some() != (args.len() > 4)),
-        "usage: native_checkpoint_probe [--qnn htp|gpu|htp-gpu QAIRT_LIBRARY_DIRECTORY [--qnn-htp-power MODE] [--qnn-allow-fp16] | --host-reference] [--dimension PORT AXIS EXTENT ...] [--kv-storage float32|float16|bfloat16] [--last-logits] [--greedy-feedback] [--prompt-text TEXT] [--plan-only | --rollback-check | --benchmark WARMUPS RUNS DECODE_STEPS] [--plugin-option KEY VALUE ...] [--plugin LIBRARY PROVIDER (none | WEIGHTS_ARENA_BYTES SESSION_ARENA_BYTES STEP_ARENA_BYTES) | --hybrid-graph --hybrid-experts LIBRARY PROVIDER DEVICE CACHE_BYTES CPU_MISS_SHARE MAX_BATCH_ROWS WEIGHTS_ARENA_BYTES SESSION_ARENA_BYTES STEP_ARENA_BYTES] MODEL OUTPUT_PREFIX HOST_ALLOWANCE_BYTES CONTEXT [TOKEN_ID ...]; cache bytes apply per exporting operation; Host allowance is conservative backing admission, not physical RAM or RSS"
+        "usage: native_checkpoint_probe [--qnn htp|gpu|htp-gpu QAIRT_LIBRARY_DIRECTORY [--qnn-htp-power MODE] [--qnn-allow-fp16] | --host-reference | (--ane-prefill-fp16 | --ane-fp16) [--drift-projection LIBRARY] [--ane-blockwise] [--ane-tile-rows ROWS] [--ane-timing] [--ane-stage-input]] [--dimension PORT AXIS EXTENT ...] [--fixed-attention] [--kv-storage float32|float16|bfloat16] [--last-logits] [--greedy-feedback] [--prompt-text TEXT | --prompt-len COUNT | --prompt-lens COUNTS] [--plan-only | --rollback-check | --benchmark WARMUPS RUNS DECODE_STEPS] [--plugin-option KEY VALUE ...] [--plugin LIBRARY PROVIDER (none | WEIGHTS_ARENA_BYTES SESSION_ARENA_BYTES STEP_ARENA_BYTES) | --hybrid-graph --hybrid-experts LIBRARY PROVIDER DEVICE CACHE_BYTES CPU_MISS_SHARE MAX_BATCH_ROWS WEIGHTS_ARENA_BYTES SESSION_ARENA_BYTES STEP_ARENA_BYTES] MODEL OUTPUT_PREFIX HOST_ALLOWANCE_BYTES CONTEXT [TOKEN_ID ...]; cache bytes apply per exporting operation; Host allowance is conservative backing admission, not physical RAM or RSS"
     );
     ensure!(
         !plan_only || benchmark.is_none(),
@@ -443,18 +581,39 @@ fn main() -> anyhow::Result<()> {
         };
         *offload_graph = true;
     }
-    let host_staged = host_reference || qnn_target.is_some();
+    ensure!(
+        drift_projection.is_none() || ane_mode.is_some(),
+        "--drift-projection requires --ane-prefill-fp16 or --ane-fp16"
+    );
+    ensure!(
+        ane_tile_rows.is_none() || ane_mode.is_some(),
+        "--ane-tile-rows requires --ane-prefill-fp16 or --ane-fp16"
+    );
+    ensure!(
+        !ane_stage_input || ane_mode.is_some(),
+        "--ane-stage-input requires --ane-prefill-fp16 or --ane-fp16"
+    );
+    ensure!(
+        !ane_timing || (ane_mode.is_some() && benchmark.is_some()),
+        "--ane-timing needs --benchmark with an ANE precision policy"
+    );
+    ensure!(
+        !ane_blockwise || ane_mode.is_some(),
+        "--ane-blockwise requires --ane-prefill-fp16 or --ane-fp16"
+    );
+    let host_staged = host_reference || qnn_target.is_some() || ane_mode.is_some();
+    ensure!(
+        ane_mode.is_none() || (!host_reference && qnn_target.is_none()),
+        "select only one of ANE, host reference, or QNN"
+    );
     ensure!(
         !(host_reference && qnn_target.is_some()),
         "select either --host-reference or --qnn, not both"
     );
     if host_staged {
         ensure!(
-            device == NativeDecodeDevice::Cpu
-                && !has_plugin_options
-                && prompt_text.is_none()
-                && !rollback_check,
-            "Host-staged placement requires explicit token IDs and cannot combine with plugin or rollback options"
+            device == NativeDecodeDevice::Cpu && !has_plugin_options && !rollback_check,
+            "Host-staged placement cannot combine with plugin or rollback options"
         );
     }
     if let Some(target) = &qnn_target {
@@ -471,7 +630,7 @@ fn main() -> anyhow::Result<()> {
     }
     ensure!(
         host_staged || dimensions.is_empty(),
-        "--dimension requires --qnn or --host-reference"
+        "--dimension requires QNN, ANE or --host-reference"
     );
     let prefix = PathBuf::from(&args[1]);
     let host_bytes: u64 = args[2]
@@ -507,6 +666,16 @@ fn main() -> anyhow::Result<()> {
         }
         Ok(())
     };
+    if !lengths.is_empty() {
+        ensure!(
+            benchmark.is_some() && prompt_len.is_none() && prompt_text.is_none(),
+            "--prompt-lens requires --benchmark and explicit seed token IDs alone"
+        );
+        prompt_len = lengths.iter().copied().max();
+        for len in &lengths {
+            validate_prompt_len(len.get())?;
+        }
+    }
     let prompt = if let Some(target_len) = prompt_len {
         ensure!(
             prompt_text.is_none(),
@@ -556,6 +725,7 @@ fn main() -> anyhow::Result<()> {
         ..Default::default()
     };
     config.limits.host_ram_limit = nxrt_scheduler::ResourceLimit::Bytes(host_bytes);
+    config.gguf_import.fixed_attention = fixed_attention;
     if let Some(storage) = kv_storage {
         config.gguf_import.kv_storage = storage;
     }
@@ -576,7 +746,19 @@ fn main() -> anyhow::Result<()> {
             None => Vec::new(),
         };
         let prepared = Engine::prepare_model_source(model, &config, None, Default::default())
-            .context("admit the complete original checkpoint before QNN session construction")?;
+            .context(
+                "admit the complete original checkpoint before host-staged session construction",
+            )?;
+        let prompt = if let Some(text) = prompt_text {
+            let ids = prepared
+                .tokenizer()?
+                .encode(&text)
+                .map_err(|e| anyhow::anyhow!("tokenize host-staged prompt: {e}"))?;
+            validate_prompt(&ids)?;
+            ids
+        } else {
+            prompt
+        };
         // Validate the requested device early, but do not vote HTP clocks
         // during Host-only file verification and model admission.
         let htp_power_vote = contexts
@@ -590,6 +772,28 @@ fn main() -> anyhow::Result<()> {
             })
             .transpose()?;
         host_decoder = prepared.open_host_staged_decoder(&dimensions, |mut fallback| {
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            if let Some(mode) = ane_mode {
+                let mut profile = apple::profile(matches!(mode, AneMode::AneMixed));
+                if let Some(rows) = ane_tile_rows {
+                    profile.tile_rows = rows;
+                }
+                let ep = apple::provider(fallback, profile, drift_projection.as_deref())?.with_direct_normalization(!ane_stage_input);
+                let ep = if ane_blockwise {
+                    ep.with_blockwise_weights()
+                } else {
+                    ep
+                };
+                println!(
+                    "{}",
+                    serde_json::json!({"ane_fp16_profile":format!("{profile:?}"),"ane_blockwise":ane_blockwise,"ane_stage_input":ane_stage_input})
+                );
+                if ane_timing {
+                    ep.counters().enable_timing();
+                }
+                ane_stats = Some(ep.counters());
+                return Ok(Arc::new(ep));
+            }
             for context in contexts.into_iter().rev() {
                 fallback = Arc::new(
                     QnnExecutionProvider::with_shared_context(context, None)
@@ -617,6 +821,17 @@ fn main() -> anyhow::Result<()> {
                 &mut host_decoder,
                 format!("QNN Host-staged {claims:?}"),
                 format!("{:?}", target.backends),
+                prompt,
+            )
+        } else if let Some(mode) = ane_mode {
+            (
+                &mut host_decoder,
+                "ANE FP16 with host fallback".into(),
+                if drift_projection.is_some() {
+                    format!("{mode:?}DriftProjection")
+                } else {
+                    format!("{mode:?}")
+                },
                 prompt,
             )
         } else {
@@ -669,6 +884,9 @@ fn main() -> anyhow::Result<()> {
                 | "DequantizePackedGather"
                 | "PackedGroupedMatMul"
                 | "BlockQuantizedMatMul"
+                | "BlockQuantizedSwiGLU"
+                | "BlockQuantizedSwiGLUResidual"
+                | "RmsNormalizedBlockQuantizedSwiGLUResidual"
                 | "SoftmaxFirstRoutedMoE"
         ) {
             let attributes = node
@@ -681,6 +899,12 @@ fn main() -> anyhow::Result<()> {
                         Attribute::Ints(value) => serde_json::json!(value),
                         Attribute::Float(value) => serde_json::json!(value),
                         Attribute::Floats(value) => serde_json::json!(value),
+                        Attribute::Strings(items) => serde_json::json!(
+                            items
+                                .iter()
+                                .map(|v| String::from_utf8_lossy(v))
+                                .collect::<Vec<_>>()
+                        ),
                         Attribute::String(value) => {
                             serde_json::json!(String::from_utf8_lossy(value.as_slice()))
                         }
@@ -766,16 +990,56 @@ fn main() -> anyhow::Result<()> {
             "{}",
             serde_json::json!({"phase":"load", "wall_s":load_wall_s, "placement":placement, "provider":provider, "context_ceiling":context.get(), "gguf_kv_storage":gguf_kv_storage, "prompt_len":prompt.len(), "warmups":warmups,"runs":runs,"decode_steps":steps,"greedy_feedback":greedy_feedback,"prompt_ids":reported_prompt_ids})
         );
-        return benchmark_forward(
-            native,
-            &prefix,
-            &prompt,
-            warmups,
-            runs,
-            steps,
-            last_logits,
-            greedy_feedback,
-        );
+        let sweep = !lengths.is_empty();
+        if !sweep {
+            lengths.push(NonZeroUsize::new(prompt.len()).context("empty prompt")?);
+        }
+        for (index, len) in lengths.into_iter().enumerate() {
+            let output = if sweep {
+                PathBuf::from(format!("{}.case{index}", prefix.display()))
+            } else {
+                prefix.clone()
+            };
+            if sweep {
+                println!(
+                    "{}",
+                    serde_json::json!({"case":index,"prompt_len":len.get(),"prefix":output})
+                );
+            }
+            benchmark_forward(
+                native,
+                &output,
+                &prompt[..len.get()],
+                warmups,
+                runs,
+                steps,
+                last_logits,
+                greedy_feedback,
+            )?;
+        }
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if let Some(stats) = ane_stats {
+            let (compiled, calls, rows) = stats.snapshot();
+            if let Some([prefill, decode]) = stats.timings() {
+                println!(
+                    "{}",
+                    serde_json::json!({"ane_timing":["calls","input_ns","run_ns","output_ns"],"prefill":prefill,"decode":decode})
+                );
+            }
+            ensure!(
+                drift_projection.is_none() || stats.packed_calls() > 0,
+                "Drift ran no packed projections; check the output geometry and cost profile"
+            );
+            println!(
+                "{}",
+                serde_json::json!({"ane_programs":compiled,"ane_calls":calls,"ane_rows":rows,"ane_staged_bytes":stats.staged_bytes(),"packed_calls":stats.packed_calls()})
+            );
+            ensure!(
+                calls > 0,
+                "ANE ran no projections; inspect packed operators, actual prompt length and crossover profile"
+            );
+        }
+        return Ok(());
     }
     let mut next = prompt.clone();
     let mut past = 0;
@@ -838,7 +1102,7 @@ fn main() -> anyhow::Result<()> {
     }
     println!(
         "{}",
-        serde_json::json!({"scope":if qnn_target.is_some() {"native_qnn_actual_checkpoint_forward"} else if device == NativeDecodeDevice::Cpu {"native_cpu_actual_checkpoint_forward"} else {"native_hybrid_expert_actual_checkpoint_forward"},"placement":placement,"prompt_ids":prompt,"consumed_ids":consumed,"context_lengths":context_lengths,"queried_logit_positions":queried_positions,"teacher_forced_id":teacher,"greedy_ids":predicted,"logits_widths":widths,"dtype":"little_endian_f32","context_ceiling":context.get(),"provider":provider})
+        serde_json::json!({"scope":if ane_mode.is_some() {"native_ane_actual_checkpoint_forward"} else if qnn_target.is_some() {"native_qnn_actual_checkpoint_forward"} else if device == NativeDecodeDevice::Cpu {"native_cpu_actual_checkpoint_forward"} else {"native_hybrid_expert_actual_checkpoint_forward"},"placement":placement,"prompt_ids":prompt,"consumed_ids":consumed,"context_lengths":context_lengths,"queried_logit_positions":queried_positions,"teacher_forced_id":teacher,"greedy_ids":predicted,"logits_widths":widths,"dtype":"little_endian_f32","context_ceiling":context.get(),"provider":provider})
     );
     Ok(())
 }
@@ -1124,10 +1388,8 @@ fn benchmark_forward(
                 .iter()
                 .next_back()
                 .context("benchmark returned no logits")?;
-            ensure!(
-                !row.is_empty() && row.iter().all(|x| x.is_finite()),
-                "benchmark returned empty/nonfinite logits at run {run} step {step}"
-            );
+            let greedy = greedy_token(row)
+                .with_context(|| format!("benchmark logits at run {run} step {step}"))?;
             if run == 0 {
                 reference.push(row.to_vec());
             }
@@ -1144,12 +1406,6 @@ fn benchmark_forward(
                     "benchmark repeated logits differ at run {run} step {step}: {a} vs {b}"
                 );
             }
-            let greedy = row
-                .iter()
-                .enumerate()
-                .max_by(|(_, a), (_, b)| a.total_cmp(b))
-                .context("empty logits")?
-                .0;
             let output = PathBuf::from(format!("{}.run{run}.step{step}.f32", prefix.display()));
             let mut file = std::io::BufWriter::new(
                 std::fs::OpenOptions::new()
@@ -1169,7 +1425,7 @@ fn benchmark_forward(
                 serde_json::json!({"phase":if step==0 {"prefill"}else{"decode"},"warmup":run<warmups,"run":run,"step":step,"wall_s":wall_s,"cpu_s":usage.map(|u|u.cpu_seconds),"minor_page_faults":usage.map(|u|u.minor_page_faults),"major_page_faults":usage.map(|u|u.major_page_faults),"peak_rss_bytes":usage.and_then(|u|u.peak_rss_bytes),"past":past,"input_tokens":tokens.len(),"logits_rows":logits.len(),"vocab":row.len(),"greedy":greedy,"input_id":(step != 0).then_some(next),"max_repeat_error":max_error,"logits":output})
             );
             if greedy_feedback {
-                next = u32::try_from(greedy).context("greedy token ID exceeds u32")?;
+                next = greedy;
             }
         }
     }

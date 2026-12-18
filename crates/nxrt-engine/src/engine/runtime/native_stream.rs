@@ -180,6 +180,14 @@ impl Engine {
             "committed decoder streaming requires an available Native decoder participant; select the Native backend or use the declared workflow publication API"
         );
         NativeGenerationCursor::validate(&self.workflow)?;
+        // Register before prompt preparation so peers can see this request
+        // between forwards as well as during the first prefill.
+        let _primary_request = self
+            .native_session
+            .as_ref()
+            .and_then(|session| session.prefill_load.as_ref())
+            .filter(|p| p.peer_wait_us.is_some() && p.decode_guard_rows.is_empty())
+            .map(|p| p.load.primary_request());
         let mut options = request.options;
         let has_auxiliary_components = self.workflow.native_component_run_count().is_some();
         if has_auxiliary_components {
@@ -985,6 +993,43 @@ mod tests {
             assert_eq!(resumed.token_ids, expected.token_ids);
             same_physical_state(&mut engine, &mut reference)?;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn committed_stream_reuses_empty_publication_storage_after_encoding_error() -> anyhow::Result<()>
+    {
+        let mut engine = engine()?;
+        let generate = |engine: &mut Engine| {
+            engine.generate_committed_stream_with_tool_policy_callbacks(
+                None,
+                request(vec![4], 3, true),
+                ToolCallPolicy::Disabled,
+                StreamingGenerationControl::new(),
+                None,
+                None,
+            )
+        };
+        let first = generate(&mut engine)?;
+        let storage = engine.consume_committed_workflow_publications(|batch| {
+            assert_eq!(batch.len(), first.token_ids.len());
+            batch.as_ptr()
+        });
+        assert!(engine.consume_committed_workflow_publications(<[_]>::is_empty));
+        let second = generate(&mut engine)?;
+        assert_eq!(first.token_ids, second.token_ids);
+        let failed = engine.consume_committed_workflow_publications(|batch| {
+            assert_eq!(batch.len(), second.token_ids.len());
+            assert_eq!(storage, batch.as_ptr());
+            Err::<(), _>("encoding failed")
+        });
+        assert_eq!(failed, Err("encoding failed"));
+        assert!(engine.consume_committed_workflow_publications(<[_]>::is_empty));
+        generate(&mut engine)?;
+        let owned = engine.take_committed_workflow_publications();
+        assert_eq!(storage, owned.as_ptr());
+        assert_eq!(owned.len(), first.token_ids.len());
+        assert!(engine.take_committed_workflow_publications().is_empty());
         Ok(())
     }
 

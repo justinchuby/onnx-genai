@@ -1579,8 +1579,8 @@ pub(super) fn append_workflow_value(
     shape[axis] += next.shape()[axis];
     let dtype = previous.dtype();
     let element_size = dtype.byte_size();
-    let left = previous.to_raw_bytes()?;
-    let right = next.to_raw_bytes()?;
+    let left = previous.as_raw_bytes()?;
+    let right = next.as_raw_bytes()?;
     let mut data = Vec::with_capacity(left.len() + right.len());
     for row in 0..outer {
         data.extend_from_slice(

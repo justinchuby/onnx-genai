@@ -10133,11 +10133,12 @@ fn emit(
             )
             .map_err(|error| unsupported(node, error));
         }
-        if (dtype, target) == (DataType::Int64, DataType::Float32) {
+        if dtype == DataType::Int64 && matches!(target, DataType::Float32 | DataType::Bool) {
             let count = nxrt_ir::checked_numel(&shape)
                 .ok_or_else(|| unsupported(node, "Cast element count overflows"))?;
-            return crate::cast::emit_graph_int64_float(
+            return crate::cast::emit_graph_int64(
                 builder,
+                target,
                 input,
                 tensor(graph, output)?,
                 count,

@@ -647,12 +647,10 @@ pub(crate) fn emit_graph_with_gate(
         }
         let (block, _) = format.block();
         let blocks = depth / block;
-        // Fast 32-lane cooperative SIMD-group GEMV for Q4_K and Q6_K (all 32 lanes
-        // cooperate across each 256-element superblock with 4 columns/simdgroup and
-        // 4 simdgroups/workgroup, reusing activation loads 4x across columns).
-        if rows == 1
-            && subgroup
-            && matches!(format, Format::Q4K | Format::Q6K)
+        // Original Q4_0 blocks also support multiple independent input rows.
+        if subgroup
+            && ((format == Format::Q4_0 && rows <= 65535)
+                || (rows == 1 && matches!(format, Format::Q4K | Format::Q6K)))
             && builder.supports_x_workgroup(32)?
         {
             let slices = columns.div_ceil(4);
@@ -663,19 +661,21 @@ pub(crate) fn emit_graph_with_gate(
             };
             let wg_threads = (sg_per_wg * 32) as u32;
             let groups_z = slices.div_ceil(sg_per_wg) as u32;
-            let source = if format == Format::Q4K {
+            let source = if format == Format::Q4_0 {
+                metal_q4_0_projection(columns, blocks, sg_per_wg)
+            } else if format == Format::Q4K {
                 metal_q4k_gemv_4col(columns, blocks, matrix.row_bytes, sg_per_wg)
             } else {
                 metal_q6k_gemv_4col(columns, blocks, matrix.row_bytes, sg_per_wg)
             };
-            // SAFETY: reads validated `[1, 1, 1, depth]` FP32 activations and exact
-            // block-aligned packed Q4_K/Q6_K weights (`columns * row_bytes`).
+            // SAFETY: reads validated `[1, 1, rows, depth]` FP32 activations and exact
+            // block-aligned packed Q4_0/Q4_K/Q6_K weights (`columns * row_bytes`).
             let result = unsafe {
                 builder.shader(
                     &source,
                     &[(c"x", &activation), (c"weights", weights)],
                     &[(c"output", Tensor::new(output_wire, Scalar::F32)?)],
-                    Some([wg_threads, 1, groups_z]),
+                    Some([wg_threads, rows as u32, groups_z]),
                     Some([wg_threads, 1, 1]),
                 )
             }?;
@@ -1319,6 +1319,48 @@ impl Kernel for PackedMatMul {
         EXECUTIONS.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
+}
+
+// An original Q4_0 block is one half followed by 16 packed bytes.
+// Four lanes split a block. The low nibbles encode elements 0..15,
+// the high nibbles encode 16..31. Reuse both activation vectors across
+// four output columns. packed_ushort2 only requires half alignment.
+fn metal_q4_0_projection(columns: usize, blocks: usize, sg_per_wg: usize) -> String {
+    format!(
+        r#"
+MAIN_FUNCTION($0) {{
+  struct Q4Block {{ half scale; packed_ushort2 values[4]; }};
+  int local = ucl::GetLocalId<0>();
+  int lane = local & 31;
+  int row = ucl::GetGlobalId<1>();
+  int slice = ucl::GetGroupId<2>() * {sg_per_wg} + (local >> 5);
+  int col = slice * 4;
+  if (col >= {columns}) return;
+  device const Q4Block* weights = reinterpret_cast<device const Q4Block*>(args.weights.GetHandle());
+  float4 acc = float4(0.0f);
+  for (int b = lane >> 2; b < {blocks}; b += 8) {{
+    int offset = b * 8 + (lane & 3);
+    float4 lo = args.x.Read(row, 0, offset);
+    float4 hi = args.x.Read(row, 0, offset + 4);
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {{
+      device const Q4Block& block = weights[min(col+i, {columns}-1) * {blocks} + b];
+      uchar4 codes = as_type<uchar4>(ushort2(block.values[lane & 3]));
+      float4 low = float4(codes & uchar4(15)) - 8.0f;
+      float4 high = float4(codes >> 4) - 8.0f;
+      acc[i] = fma(float(block.scale), dot(low, lo) + dot(high, hi), acc[i]);
+    }}
+  }}
+  float4 sum = float4(simd_sum(acc.x),simd_sum(acc.y),simd_sum(acc.z),simd_sum(acc.w));
+  if (lane == 0) {{
+    if (col + 1 >= {columns}) sum.y = 0.0f;
+    if (col + 2 >= {columns}) sum.z = 0.0f;
+    if (col + 3 >= {columns}) sum.w = 0.0f;
+    args.output.Write(sum, row, 0, slice);
+  }}
+}}
+"#
+    )
 }
 
 fn metal_q4k_gemv_4col(

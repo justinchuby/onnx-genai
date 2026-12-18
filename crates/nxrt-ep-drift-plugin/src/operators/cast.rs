@@ -552,8 +552,9 @@ MAIN_FUNCTION($0) {{
 }
 
 /// Convert paired INT64 words without rounding the high and low parts separately.
-pub(crate) fn emit_graph_int64_float(
+pub(crate) fn emit_graph_int64(
     builder: &mut crate::drift::builder::Builder,
+    target: DataType,
     input: &crate::drift::builder::Value,
     output: crate::drift::builder::Tensor,
     count: usize,
@@ -566,9 +567,18 @@ pub(crate) fn emit_graph_int64_float(
         .ok_or_else(|| EpError::KernelFailed("Drift INT64 Cast exceeds word capacity".into()))?;
     let input = builder.reshape(input, [1, 1, 1, 2 * count])?;
     let grid = region::builder::word_grid(count as usize);
+    let (shader, scalar) = match target {
+        DataType::Float32 => (INT64_FLOAT_SHADER, Scalar::F32),
+        DataType::Bool => (INT64_BOOL_SHADER, Scalar::I32),
+        _ => {
+            return Err(EpError::KernelFailed(format!(
+                "Drift INT64 Cast cannot emit {target:?}; select BOOL or FLOAT"
+            )));
+        }
+    };
     let source = crate::packed_codecs::flat_program(
         grid,
-        &[&INT64_FLOAT_SHADER.replace("ELEMENT_COUNT", &count.to_string())],
+        &[&shader.replace("ELEMENT_COUNT", &count.to_string())],
     );
     // SAFETY: each iteration bounds-checks the element before reading its two
     // words, and each thread writes one validated flat output slice.
@@ -576,13 +586,28 @@ pub(crate) fn emit_graph_int64_float(
         builder.shader(
             &source,
             &[(c"src", &input)],
-            &[(c"output", Tensor::new([1, 1, 1, count], Scalar::F32)?)],
+            &[(c"output", Tensor::new([1, 1, 1, count], scalar)?)],
             Some(grid.map(|n| n as u32)),
             None,
         )
     }?;
     builder.reshape(&result[0], output.shape())
 }
+
+// Each logical INT64 occupies two adjacent words, including for negative
+// values and nonzero multiples of 2^32. BOOL uses one canonical 0/1 word.
+const INT64_BOOL_SHADER: &str = r#"
+  int4 result = ucl::Init<int4>(0);
+  for (int lane = 0; lane < 4; ++lane) {
+    int element = slice * 4 + lane;
+    if (element >= ELEMENT_COUNT) break;
+    int4 packed_word = args.src.Read(0, 0, element / 2);
+    int word = 2 * (element % 2);
+    result[lane] = (packed_word[word] | packed_word[word + 1]) != 0 ? 1 : 0;
+  }
+  args.output.Write(result, 0, 0, slice);
+}
+"#;
 
 const INT64_FLOAT_SHADER: &str = r#"
   float4 result = ucl::Init<float4>(0.0f);
