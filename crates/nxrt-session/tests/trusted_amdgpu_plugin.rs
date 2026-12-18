@@ -357,6 +357,144 @@ fn verified_q8_projection_reuses_packed_device_weights() -> Result<(), Box<dyn s
 
 #[test]
 #[ignore = "requires ROCm/HIPRTC and the AMD GPU plugin cdylib built in the same Cargo profile"]
+fn verified_k_quant_projection_matches_decoded_f64_reference()
+-> Result<(), Box<dyn std::error::Error>> {
+    use nxrt_ir::{Attribute, dequantize_packed::Format};
+
+    fn decoded_weights(
+        format: Format,
+        width: usize,
+        depth: usize,
+        packed: &[u8],
+    ) -> Result<Vec<f32>, Box<dyn std::error::Error>> {
+        let mut graph = Graph::new();
+        graph.set_opset_import("", 29);
+        let input =
+            graph.create_named_value("packed", DataType::Uint8, static_shape([packed.len()]));
+        let output =
+            graph.create_named_value("weights", DataType::Float32, static_shape([width, depth]));
+        graph.add_input(input);
+        graph.add_output(output);
+        let mut node = Node::new(
+            NodeId(0),
+            "DequantizePacked",
+            vec![Some(input)],
+            vec![output],
+        );
+        node.attributes.insert(
+            "format".into(),
+            Attribute::String(format.name().as_bytes().to_vec()),
+        );
+        node.attributes.insert(
+            "shape".into(),
+            Attribute::Ints(vec![width as i64, depth as i64]),
+        );
+        graph.insert_node(node);
+        let mut cpu = InferenceSession::builder()
+            .model_graph(graph, Default::default())
+            .device(DevicePreference::Cpu)
+            .option("optimization", "none")
+            .option("opset_conversion", "none")
+            .build()?;
+        let input = Tensor::from_raw(DataType::Uint8, vec![packed.len()], packed)?;
+        Ok(cpu.run(&[("packed", &input)])?[0].to_vec_f32())
+    }
+
+    for format in [Format::Q4K, Format::Q6K] {
+        let (block_width, block_bytes) = format.block();
+        for (rows, depth, width) in [(1, 4864, 896), (5, 768, 67)] {
+            let packed_bytes = width * (depth / block_width) * block_bytes;
+            let mut rng = 0x0135_79bd_u32;
+            let mut packed = Vec::with_capacity(packed_bytes);
+            for block in 0..width * (depth / block_width) {
+                let mut payload = vec![0u8; block_bytes];
+                for byte in &mut payload {
+                    rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+                    *byte = (rng >> 24) as u8;
+                }
+                let d = if block.is_multiple_of(2) {
+                    0x2483_u16
+                } else {
+                    0x9765_u16
+                };
+                if format == Format::Q4K {
+                    payload[..2].copy_from_slice(&d.to_le_bytes());
+                    payload[2..4].copy_from_slice(&0x1957_u16.to_le_bytes());
+                } else {
+                    payload[208..].copy_from_slice(&d.to_le_bytes());
+                }
+                packed.extend(payload);
+            }
+            let decoded = decoded_weights(format, width, depth, &packed)?;
+            assert_eq!(decoded.len(), width * depth);
+            assert_ne!(decoded[..depth], decoded[32 * depth..33 * depth]);
+            let model = packed_projection_model(
+                format,
+                [rows, width, depth],
+                false,
+                packed_bytes,
+                Some(&packed),
+            );
+            let session = InferenceSession::builder()
+                .model_bytes(model)
+                .device(DevicePreference::Explicit {
+                    device_type: DeviceType::Rocm,
+                    index: 0,
+                })
+                .option("optimization", "none")
+                .option("opset_conversion", "none")
+                .build()?;
+            assert!(session.execution_provider_fallback_report().is_none());
+            assert_eq!(session.graph().nodes().len(), 1);
+            let node = session.graph().nodes().values().next().unwrap();
+            assert_eq!(node.op_type, PLUGIN_FUSED_OP);
+            assert_eq!(
+                node.inputs().len(),
+                1,
+                "packed weights must remain initializer-owned"
+            );
+            let artifact = node.runtime_artifact::<PluginPartitionArtifact>().unwrap();
+            let kernel = artifact.kernel();
+            assert_eq!(kernel.registered_device_ordinal(), Some(0));
+            let invoke = kernel.prepare_device_invocation(&[PluginOutputDisposition::Host])?;
+            for shift in [0, 7] {
+                let values: Vec<_> = (0..rows * depth)
+                    .map(|i| (((i * 13 + i / 32 * 3 + shift) % 97) as f32 - 48.) / 113.)
+                    .collect();
+                let x = Tensor::from_f32(&[rows, depth], &values)?;
+                let result = invoke.run(vec![PluginDeviceInput::Host(x.as_bytes())], None)?;
+                let [PluginDeviceOutput::Host(actual)] = result.as_slice() else {
+                    panic!("expected exactly one explicit FP32 readback");
+                };
+                assert_eq!(actual.len(), rows * width * size_of::<f32>());
+                // One FP32 FMA per term in each lane, then five shuffle adds.
+                let error_factor = f64::from(f32::EPSILON) / 2. * (depth / 32 + 5) as f64;
+                let gamma = error_factor / (1. - error_factor);
+                for (i, got) in actual.chunks_exact(4).enumerate() {
+                    let x = &values[i / width * depth..][..depth];
+                    let weights = &decoded[i % width * depth..][..depth];
+                    let (want, magnitude) =
+                        x.iter()
+                            .zip(weights)
+                            .fold((0., 0.), |(sum, abs), (&a, &b)| {
+                                let term = f64::from(a) * f64::from(b);
+                                (sum + term, abs + term.abs())
+                            });
+                    let got = f64::from(f32::from_ne_bytes(got.try_into().unwrap()));
+                    let bound = gamma * magnitude;
+                    assert!(
+                        (got - want).abs() <= bound,
+                        "{format:?} M={rows}, K={depth}, N={width}: output {i} is {got}, f64 reference {want}, bound {bound}"
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires ROCm/HIPRTC and the AMD GPU plugin cdylib built in the same Cargo profile"]
 fn verified_q5_projection_matches_cpu_on_resident_packed_weights()
 -> Result<(), Box<dyn std::error::Error>> {
     use nxrt_ir::dequantize_packed::Format;
