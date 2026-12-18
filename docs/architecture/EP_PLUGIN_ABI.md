@@ -60,6 +60,16 @@ must prove the replacement's operator semantics and implement its plugin
 kernel; the adapter checks region closure, the committed input/output
 boundary, and executable routing.
 
+A replacement that needs a nonserialized proof can attach it with
+`Node::set_required_runtime_artifact` before returning the detached node. The
+adapter rejects artifacts on source nodes, optional replacement artifacts, and
+previously bound replacement artifacts. Only the validated target graph issues
+the fresh proof, and a node carrying it must be claimed as an unscoped graph
+kernel. The provider can check the live node with
+`Graph::owns_required_runtime_artifact` and must verify the proof's
+configuration and ordered bindings. ONNX encoding still rejects nodes with
+required artifacts.
+
 Only immutable, Host-held values in recognized shape operand slots (such as
 `Unsqueeze` axes) are copied for matching, with a 512-byte limit per tensor.
 Only those shape dependencies may be consumed by the rewrite without a runtime

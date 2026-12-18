@@ -194,7 +194,8 @@ pub(super) fn device_initializer_rewrite(
             .closed_replacements(seeded.as_ref())
             .map_err(|error| format!("Device claim rewrite '{}': {error}", pass.name()))?
         {
-            if proposal.replacement.has_runtime_artifact()
+            if (proposal.replacement.has_runtime_artifact()
+                && !proposal.replacement.has_unbound_required_runtime_artifact())
                 || !proposal.replacement.overload.is_empty()
             {
                 continue;
@@ -238,7 +239,20 @@ pub(super) fn device_initializer_rewrite(
     rewritten.validate().map_err(|errors| {
         format!("Device closed replacement produced invalid IR: {errors:?}; fix the EP rewrite")
     })?;
-    let graph_kernels = match admit_routed(&rewritten, &slots, provider, entries, exclusions) {
+    let admission = admit_routed(&rewritten, &slots, provider, entries, exclusions).and_then(|graph_kernels| {
+        for (id, node) in rewritten.nodes().iter() {
+            if node.requires_runtime_artifact()
+                && (!rewritten.owns_required_runtime_artifact(node) || !graph_kernels.contains(&id))
+            {
+                return Err(format!(
+                    "Device rewrite node #{} ('{}::{}') requires a graph-owned proof and an unscoped graph kernel",
+                    id.0, node.domain(), node.op_type,
+                ));
+            }
+        }
+        Ok(graph_kernels)
+    });
+    let graph_kernels = match admission {
         Ok(graph_kernels) => graph_kernels,
         Err(reason) => {
             if let Some(trace) = nxrt_tracer::global_context().filter(|trace| trace.is_enabled()) {
@@ -610,6 +624,26 @@ mod tests {
         ForeignRoot,
         ForeignWeight,
         DropWeight,
+        TransplantedProof,
+        OptionalProof,
+        ChangedProofBindings,
+    }
+
+    struct ProbeProof {
+        node: NodeId,
+        inputs: Vec<Option<ValueId>>,
+        outputs: Vec<Option<ValueId>>,
+    }
+
+    impl ProbeProof {
+        fn matches(graph: &Graph, node: &Node) -> bool {
+            graph.owns_required_runtime_artifact(node)
+                && node.runtime_artifact::<Self>().is_some_and(|proof| {
+                    proof.node == node.id()
+                        && proof.inputs == node.inputs()
+                        && proof.outputs == node.outputs()
+                })
+        }
     }
 
     impl OptimizationPass for Proposal {
@@ -644,11 +678,11 @@ mod tests {
                 WeightRef::Unresolved { .. }
             ));
             let rhs = match *self {
-                Self::Valid | Self::ForeignRoot => Some(weight),
                 Self::ForeignWeight => graph.values().iter().find_map(|(id, info)| {
                     (info.name.as_deref() == Some("other-weight")).then_some(id)
                 }),
                 Self::DropWeight => x,
+                _ => Some(weight),
             };
             let root = match *self {
                 Self::ForeignRoot => NodeId(999),
@@ -662,6 +696,24 @@ mod tests {
             );
             fused.set_domain("pkg.nxrt._private.test");
             fused.version = Some(1);
+            let proof = Arc::new(ProbeProof {
+                node: root,
+                inputs: fused.inputs().into(),
+                outputs: fused.outputs().into(),
+            });
+            if matches!(self, Self::OptionalProof) {
+                fused.set_runtime_artifact(proof);
+            } else {
+                fused.set_required_runtime_artifact(proof);
+            }
+            if matches!(self, Self::TransplantedProof) {
+                let mut issuer = graph.clone();
+                apply_replacement(&mut issuer, fused, &order, 1);
+                assert!(ProbeProof::matches(&issuer, issuer.node(root)));
+                fused = issuer.node(root).clone();
+            } else if matches!(self, Self::ChangedProofBindings) {
+                fused.set_inputs(fused.inputs().iter().rev().copied().collect());
+            }
             Ok(vec![ClosedReplacement {
                 source_nodes: order,
                 replacement: fused,
@@ -756,7 +808,7 @@ mod tests {
             Ok(graph
                 .nodes()
                 .values()
-                .filter(|node| node.op_type == "TwoOutputs")
+                .filter(|node| node.op_type == "TwoOutputs" && ProbeProof::matches(graph, node))
                 .map(Node::id)
                 .collect())
         }
@@ -851,6 +903,17 @@ mod tests {
                 graph_kernels,
             } = plan(&projected);
             assert_eq!(graph_kernels, compiled.nodes().keys().collect());
+            assert!(ProbeProof::matches(
+                &compiled,
+                compiled.nodes().values().next().unwrap()
+            ));
+            let export = nxrt_loader::encode_model_proto(&nxrt_loader::Model::new(&compiled));
+            assert!(
+                export
+                    .unwrap_err()
+                    .to_string()
+                    .contains("requires a runtime-only artifact")
+            );
             assert_eq!(compiled.inputs(), source.inputs());
             assert_eq!(compiled.outputs(), source.outputs());
             assert_eq!(
@@ -939,6 +1002,40 @@ mod tests {
         ] {
             probe.proposal = proposal;
             assert!(admit(&source, &metadata, &probe).is_none());
+        }
+    }
+
+    #[test]
+    fn device_rewrite_declines_source_transplanted_optional_and_rebound_proofs() {
+        let (source, owned, metadata) = device_rewrite_fixture();
+        let mut probe = DeviceRewriteProbe {
+            inner: nxrt_ep_cpu::CpuExecutionProvider::for_ort_plugin().unwrap(),
+            proposal: Proposal::Valid,
+            fail_upload: false,
+            events: Arc::default(),
+        };
+        let admit = |source: &Graph, probe: &DeviceRewriteProbe| {
+            device_initializer_rewrite(source, &metadata, &owned, probe, &[], &[]).unwrap()
+        };
+        for required in [false, true] {
+            let mut source = source.clone();
+            let root = source.topological_order().unwrap()[1];
+            let mut node = source.node(root).clone();
+            if required {
+                node.set_required_runtime_artifact(Arc::new(()));
+            } else {
+                node.set_runtime_artifact(Arc::new(()));
+            }
+            source.replace_node(root, node);
+            assert!(admit(&source, &probe).is_none());
+        }
+        for proposal in [
+            Proposal::TransplantedProof,
+            Proposal::OptionalProof,
+            Proposal::ChangedProofBindings,
+        ] {
+            probe.proposal = proposal;
+            assert!(admit(&source, &probe).is_none());
         }
     }
 
