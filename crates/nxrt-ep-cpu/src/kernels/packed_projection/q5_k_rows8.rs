@@ -11,13 +11,20 @@
 //! horizontal reductions, producing bit-identical (0 ULP) outputs to
 //! [`super::q8_k::q5_k_row_scalar`].
 use super::error;
-use super::q8_k::{ACTIVATION_BYTES, QK_K, ROWS8};
+#[cfg(any(test, target_arch = "x86_64"))]
+use super::q8_k::ACTIVATION_BYTES;
+use super::q8_k::{
+    ActivationBlock, QK_K, ROWS8, activation_blocks, activation_scale, activation_sum,
+};
 #[cfg(target_arch = "x86_64")]
 use super::rows8_common::{self, GEMM_ROWS4, GEMM_ROWS8};
 use super::rows8_common::{
     Rows8Kernels, f16_le, f32_le, parallel_repack_groups, strip_q8_k_rows8, u32_le,
 };
 use nxrt_ep_api::Result;
+use nxrt_quantization::q8_k::Q8KBlock;
+#[cfg(target_arch = "x86_64")]
+use nxrt_quantization::q8_k::{CODES_OFFSET, SUMS_OFFSET};
 
 const Q5_K_BYTES: usize = 176;
 const SCALES_OFFSET: usize = 64;
@@ -130,11 +137,8 @@ pub(super) fn repack_q5_k_rows8(
 }
 
 #[inline]
-fn bsum_sub(activation: &[u8], sub: usize) -> i32 {
-    let off = 4 + QK_K + 4 * sub;
-    let b0 = i16::from_le_bytes([activation[off], activation[off + 1]]);
-    let b1 = i16::from_le_bytes([activation[off + 2], activation[off + 3]]);
-    i32::from(b0) + i32::from(b1)
+fn bsum_sub(activation: &ActivationBlock, sub: usize) -> i32 {
+    activation_sum(activation, 2 * sub) + activation_sum(activation, 2 * sub + 1)
 }
 
 /// Scalar reference for one 8-row repacked `Q5_K` group against one `Q8_K`
@@ -143,10 +147,10 @@ pub(super) fn q5_k_rows8_scalar(group: &[u8], activations: &[u8]) -> [f32; ROWS8
     let mut sums = [0.0f32; ROWS8];
     for (block, activation) in group
         .chunks_exact(Q5_K_ROWS8_BYTES)
-        .zip(activations.chunks_exact(ACTIVATION_BYTES))
+        .zip(activation_blocks(activations))
     {
-        let a_d = f32_le(activation, 0);
-        let codes = &activation[4..4 + QK_K];
+        let a_d = activation_scale(activation);
+        let codes = Q8KBlock::from_array(activation).codes();
         let mut scaled = [0i32; ROWS8];
         let mut min_sum = [0i32; ROWS8];
         for pair in 0..4 {
@@ -168,8 +172,8 @@ pub(super) fn q5_k_rows8_scalar(group: &[u8], activations: &[u8]) -> [f32; ROWS8
                             + if (mask_lo >> bit_pos) & 1 != 0 { 16 } else { 0 };
                         let q_hi = i32::from(packed >> 4)
                             + if (mask_hi >> bit_pos) & 1 != 0 { 16 } else { 0 };
-                        let a_lo = i32::from(codes[64 * pair + 4 * t + k] as i8);
-                        let a_hi = i32::from(codes[64 * pair + 32 + 4 * t + k] as i8);
+                        let a_lo = i32::from(codes[64 * pair + 4 * t + k]);
+                        let a_hi = i32::from(codes[64 * pair + 32 + 4 * t + k]);
                         s_lo += q_lo * a_lo;
                         s_hi += q_hi * a_hi;
                     }
@@ -262,7 +266,7 @@ mod simd {
     #[inline]
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,avx2")]
     unsafe fn bsum_sub_vec(ap: *const u8) -> [__m256i; 8] {
-        let bptr = unsafe { ap.add(4 + QK_K).cast::<i16>() };
+        let bptr = unsafe { ap.add(SUMS_OFFSET).cast::<i16>() };
         let mut out = [_mm256_setzero_si256(); 8];
         for (sub, slot) in out.iter_mut().enumerate() {
             let b0 = unsafe { std::ptr::read_unaligned(bptr.add(2 * sub)) };
@@ -306,7 +310,7 @@ mod simd {
         {
             let bp = block.as_ptr();
             let ap = activation.as_ptr();
-            let codes = unsafe { ap.add(4) };
+            let codes = unsafe { ap.add(CODES_OFFSET) };
             let bsums = unsafe { bsum_sub_vec(ap) };
             let mut scaled = zero256;
             let mut min_sum = zero256;
@@ -359,7 +363,7 @@ mod simd {
             let bp0 = b0.as_ptr();
             let bp1 = b1.as_ptr();
             let ap = activation.as_ptr();
-            let codes = unsafe { ap.add(4) };
+            let codes = unsafe { ap.add(CODES_OFFSET) };
             let bsums = unsafe { bsum_sub_vec(ap) };
             let mut scaled0 = zero256;
             let mut min0 = zero256;
@@ -421,7 +425,7 @@ mod simd {
                 for t in 0..8 {
                     let q5 = unsafe { unpack_q5_pair(bp, pair, t) };
                     for r in 0..MR {
-                        let codes = unsafe { aps[r].add(4) };
+                        let codes = unsafe { aps[r].add(CODES_OFFSET) };
                         let a_lo = _mm256_set1_epi32(unsafe {
                             std::ptr::read_unaligned(codes.add(64 * pair + 4 * t).cast::<i32>())
                         });
@@ -497,8 +501,8 @@ mod simd {
         {
             let bp = block.as_ptr();
             let ap = activation.as_ptr();
-            let codes = unsafe { ap.add(4) };
-            let bptr = unsafe { ap.add(4 + QK_K).cast::<i16>() };
+            let codes = unsafe { ap.add(CODES_OFFSET) };
+            let bptr = unsafe { ap.add(SUMS_OFFSET).cast::<i16>() };
             let mut scaled = zero;
             let mut min_sum = zero;
             for pair in 0..4 {
@@ -664,7 +668,7 @@ mod simd {
                                 hi_hi,
                             );
                             for r in 0..MR {
-                                let codes = unsafe { aps[r].add(4) };
+                                let codes = unsafe { aps[r].add(CODES_OFFSET) };
                                 let a_lo = _mm256_set1_epi32(unsafe {
                                     std::ptr::read_unaligned(
                                         codes.add(64 * pair + 4 * t).cast::<i32>(),
@@ -692,7 +696,7 @@ mod simd {
                             _mm_loadl_epi64(bp.add(MINS_OFFSET + 8 * sub_hi).cast())
                         });
                         for r in 0..MR {
-                            let bptr = unsafe { aps[r].add(4 + QK_K).cast::<i16>() };
+                            let bptr = unsafe { aps[r].add(SUMS_OFFSET).cast::<i16>() };
                             let bs_lo = _mm256_set1_epi32(unsafe {
                                 i32::from(std::ptr::read_unaligned(bptr.add(2 * sub_lo)))
                                     + i32::from(std::ptr::read_unaligned(bptr.add(2 * sub_lo + 1)))
