@@ -14,9 +14,7 @@ pub enum MmprojFrontend {
     RealtimeAudio,
 }
 
-/// All upstream `llama.cpp` `mtmd` vision projector type identifiers supported by
-/// the generalized `gguf::clip` vision frontend.
-pub const SUPPORTED_VISION_PROJECTORS: &[&str] = &[
+const SUPPORTED_VISION_PROJECTORS: &[&str] = &[
     "mlp",
     "mlp_norm",
     "ldp",
@@ -37,7 +35,6 @@ pub const SUPPORTED_VISION_PROJECTORS: &[&str] = &[
     "pixtral",
     "internvl",
     "llama4",
-    "qwen2.5o",
     "lfm2",
     "lfm3vl",
     "d1omni_v",
@@ -76,14 +73,11 @@ pub const SUPPORTED_VISION_PROJECTORS: &[&str] = &[
     "inkling2v",
 ];
 
-/// All upstream `llama.cpp` `mtmd` audio projector type identifiers supported by
-/// the generalized `gguf::audio_mmproj` audio frontend.
-pub const SUPPORTED_AUDIO_PROJECTORS: &[&str] = &[
+const SUPPORTED_AUDIO_PROJECTORS: &[&str] = &[
     "whisper",
     "ultravox",
     "qwen2a",
     "qwen3a",
-    "qwen2.5o",
     "gemma3na",
     "gemma4a",
     "gemma4ua",
@@ -109,25 +103,62 @@ pub const SUPPORTED_AUDIO_PROJECTORS: &[&str] = &[
     "fish_rt_a",
 ];
 
-fn resolved_vision_projector<'a>(index: &GgufIndex<'a>) -> Option<&'a str> {
-    match index
-        .metadata
-        .get("clip.vision.projector_type")
-        .or_else(|| index.metadata.get("clip.projector_type"))
-    {
-        Some(M::String(s)) => Some(*s),
-        _ => None,
-    }
+#[derive(Clone, Copy)]
+pub(super) enum ProjectorRole {
+    Vision,
+    Audio,
 }
 
-fn resolved_audio_projector<'a>(index: &GgufIndex<'a>) -> Option<&'a str> {
-    match index
-        .metadata
-        .get("clip.audio.projector_type")
-        .or_else(|| index.metadata.get("clip.projector_type"))
-    {
-        Some(M::String(s)) => Some(*s),
-        _ => None,
+impl ProjectorRole {
+    fn key(self) -> &'static str {
+        match self {
+            Self::Vision => "clip.vision.projector_type",
+            Self::Audio => "clip.audio.projector_type",
+        }
+    }
+
+    fn resolve<'a>(self, index: &GgufIndex<'a>) -> Result<Option<&'a str>> {
+        const SHARED: &str = "clip.projector_type";
+        let key = self.key();
+        let selected = index
+            .metadata
+            .get(key)
+            .map(|value| (key, value))
+            .or_else(|| index.metadata.get(SHARED).map(|value| (SHARED, value)));
+        let Some((field, value)) = selected else {
+            return Ok(None);
+        };
+        let M::String(name) = value else {
+            return Err(MobiusError::InvalidArgument(format!(
+                "mmproj {field} must be a projector type string, got {value:?}; restore the declared selector"
+            )));
+        };
+        let (supported, omni_role) = match self {
+            Self::Vision => (SUPPORTED_VISION_PROJECTORS, "qwen2.5vl_merger"),
+            Self::Audio => (SUPPORTED_AUDIO_PROJECTORS, "qwen2a"),
+        };
+        // The legacy container selector names the combination, not a third
+        // projector implementation. Dispatch each declared role independently.
+        let resolved = if *name == "qwen2.5o" {
+            omni_role
+        } else {
+            *name
+        };
+        if !supported.contains(&resolved) {
+            return Err(MobiusError::InvalidArgument(format!(
+                "mmproj {field} declares unsupported projector {name:?} for {key}; select a companion with a supported projector for that role"
+            )));
+        }
+        Ok(Some(resolved))
+    }
+
+    pub(super) fn require<'a>(self, index: &GgufIndex<'a>) -> Result<&'a str> {
+        self.resolve(index)?.ok_or_else(|| {
+            MobiusError::InvalidArgument(format!(
+                "mmproj is missing {} and clip.projector_type; restore the declared projector selector",
+                self.key()
+            ))
+        })
     }
 }
 
@@ -165,32 +196,30 @@ pub fn mmproj_frontend(index: &GgufIndex<'_>) -> Result<MmprojFrontend> {
         }
 
         if !text {
-            let vision_ok = !vision
-                || resolved_vision_projector(index)
-                    .is_none_or(|p| SUPPORTED_VISION_PROJECTORS.contains(&p));
-            let audio_ok = !audio
-                || resolved_audio_projector(index)
-                    .is_none_or(|p| SUPPORTED_AUDIO_PROJECTORS.contains(&p));
-            if vision && audio && vision_ok && audio_ok {
-                return Ok(MmprojFrontend::VisionAndAudio);
+            if vision {
+                ProjectorRole::Vision.resolve(index)?;
             }
-            if vision && !audio && vision_ok {
-                return Ok(MmprojFrontend::Vision);
+            if audio {
+                ProjectorRole::Audio.resolve(index)?;
             }
-            if audio && !vision && audio_ok {
-                return Ok(MmprojFrontend::Audio);
+            match (vision, audio) {
+                (true, true) => return Ok(MmprojFrontend::VisionAndAudio),
+                (true, false) => return Ok(MmprojFrontend::Vision),
+                (false, true) => return Ok(MmprojFrontend::Audio),
+                (false, false) => {}
             }
         }
     }
     Err(MobiusError::InvalidArgument(format!(
-        "mmproj has no registered source frontend (architecture={:?}, vision={:?}, audio={:?}, audio generation={:?}, text={:?}, vision projector={:?}, audio projector={:?}, audio generation projector={:?}); select a complete supported vision, audio, vision+audio, or realtime audio companion",
+        "mmproj has no registered source frontend (architecture={:?}, vision={:?}, audio={:?}, audio generation={:?}, text={:?}, vision projector={:?}, audio projector={:?}, shared projector={:?}, audio generation projector={:?}); select a complete supported vision, audio, vision+audio, or realtime audio companion",
         get("general.architecture"),
         get("clip.has_vision_encoder"),
         get("clip.has_audio_encoder"),
         get("clip.has_gen_audio_encoder"),
         get("clip.has_text_encoder"),
-        resolved_vision_projector(index),
-        resolved_audio_projector(index),
+        get("clip.vision.projector_type"),
+        get("clip.audio.projector_type"),
+        get("clip.projector_type"),
         get("clip.gen.audio.projector_type"),
     )))
 }
@@ -260,6 +289,42 @@ mod tests {
         assert_eq!(
             mmproj_frontend(&omni).unwrap(),
             MmprojFrontend::VisionAndAudio
+        );
+    }
+
+    #[test]
+    fn legacy_omni_uses_one_projector_per_declared_role() {
+        let mut index = GgufIndex {
+            tensors: BTreeMap::new(),
+            metadata: BTreeMap::from([
+                ("general.architecture", M::String("clip")),
+                ("clip.has_vision_encoder", M::Bool(true)),
+                ("clip.has_audio_encoder", M::Bool(true)),
+                ("clip.projector_type", M::String("qwen2.5o")),
+            ]),
+        };
+        assert_eq!(
+            mmproj_frontend(&index).unwrap(),
+            MmprojFrontend::VisionAndAudio
+        );
+        assert_eq!(
+            ProjectorRole::Vision.require(&index).unwrap(),
+            "qwen2.5vl_merger"
+        );
+        assert_eq!(ProjectorRole::Audio.require(&index).unwrap(), "qwen2a");
+
+        index
+            .metadata
+            .insert("clip.vision.projector_type", M::String("mlp"));
+        assert_eq!(ProjectorRole::Vision.require(&index).unwrap(), "mlp");
+        assert_eq!(ProjectorRole::Audio.require(&index).unwrap(), "qwen2a");
+        index
+            .metadata
+            .insert("clip.audio.projector_type", M::Bool(true));
+        let error = mmproj_frontend(&index).unwrap_err().to_string();
+        assert!(
+            error.contains("clip.audio.projector_type") && error.contains("string"),
+            "{error}"
         );
     }
 }

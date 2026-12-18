@@ -143,7 +143,7 @@ fn run_vision_case(
     img_size: usize,
     expected_rows: usize,
     proj_dim: usize,
-) {
+) -> Vec<f32> {
     let dir = tempfile::tempdir().unwrap();
     let (policy, opened) = b.build_source(dir.path(), &format!("{name}.gguf"));
     let source = opened.admit_and_map(policy.clone(), || Ok(())).unwrap();
@@ -190,6 +190,7 @@ fn run_vision_case(
         .map(|(a, b)| (a - b).abs())
         .fold(0.0f32, f32::max);
     assert!(diff > 1e-5, "{name} output insensitive to input pixels");
+    v1
 }
 
 fn check_windowed_vision(b: &MmprojBuilder, patch: usize, projection: usize) {
@@ -655,8 +656,26 @@ fn vision_mmproj_families_execute_on_native_cpu() {
         b.add_zeros("mm.0.bias", &[h * 4]);
         b.add_f32("mm.2.weight", &[proj, h * 4], 29, 0.05);
         b.add_zeros("mm.2.bias", &[proj]);
-        run_vision_case("qwen25vl", &b, img, 4, proj);
+        let explicit = run_vision_case("qwen25vl", &b, img, 4, proj);
         check_windowed_vision(&b, patch, proj);
+        b.facts
+            .retain(|(key, _, _)| key != "clip.vision.projector_type");
+        b.str("clip.projector_type", "qwen2.5o");
+        let legacy = run_vision_case("legacy-omni-vision", &b, img, 4, proj);
+        assert_eq!(
+            legacy, explicit,
+            "legacy vision must execute the 2-D rotary RMSNorm projector"
+        );
+
+        b.u32("clip.vision.n_wa_pattern", 8);
+        let dir = tempfile::tempdir().unwrap();
+        let (policy, opened) = b.build_source(dir.path(), "legacy-windowed.gguf");
+        let source = opened.admit_and_map(policy, || Ok(())).unwrap();
+        let idx = source.gguf_index().unwrap();
+        let Err(error) = clip::resolve(&idx, opts()) else {
+            panic!("resolving the legacy projector must not admit an unbound windowed grid");
+        };
+        assert!(error.to_string().contains("clip.vision.n_wa_pattern"));
     }
 
     // 4. Pixtral / Mistral Small 3.1 (pure 2D RoPE + RMSNorm + SwiGLU + PatchMergerMlp)
@@ -927,7 +946,13 @@ fn vision_mmproj_families_execute_on_native_cpu() {
     }
 }
 
-fn run_audio_case(name: &str, b: &MmprojBuilder, n_mel: usize, frames: usize, proj_dim: usize) {
+fn run_audio_case(
+    name: &str,
+    b: &MmprojBuilder,
+    n_mel: usize,
+    frames: usize,
+    proj_dim: usize,
+) -> Vec<f32> {
     let dir = tempfile::tempdir().unwrap();
     let (policy, opened) = b.build_source(dir.path(), &format!("{name}.gguf"));
     let source = opened.admit_and_map(policy.clone(), || Ok(())).unwrap();
@@ -982,6 +1007,7 @@ fn run_audio_case(name: &str, b: &MmprojBuilder, n_mel: usize, frames: usize, pr
         .map(|(a, b)| (a - b).abs())
         .fold(0.0f32, f32::max);
     assert!(diff > 1e-5, "{name} audio output insensitive to input");
+    v1
 }
 
 #[test]
@@ -1147,6 +1173,18 @@ fn audio_mmproj_families_execute_on_native_cpu() {
         b.add_ones("a.post_ln.weight", &[h]);
         b.add_f32("mm.a.fc.weight", &[proj, h], 67, 0.06);
         run_audio_case("gemma4a", &b, n_mel, 7, proj);
+        b.facts
+            .retain(|(key, _, _)| key != "clip.audio.projector_type");
+        b.str("clip.audio.projector_type", "qwen2a");
+        let explicit = run_audio_case("qwen2a-linear", &b, n_mel, 7, proj);
+        b.facts
+            .retain(|(key, _, _)| key != "clip.audio.projector_type");
+        b.str("clip.projector_type", "qwen2.5o");
+        let legacy = run_audio_case("legacy-omni-audio", &b, n_mel, 7, proj);
+        assert_eq!(
+            legacy, explicit,
+            "legacy audio must execute the same projector as the explicit selector"
+        );
     }
 
     // 5. Higgs-Audio (Whisper Conv1D + depthwise Conv1D downsample + ReLU MLP)

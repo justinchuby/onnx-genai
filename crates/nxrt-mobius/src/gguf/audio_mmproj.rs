@@ -11,7 +11,7 @@ use crate::{
     MobiusError, Result,
     builder::Limits,
     component::{LinearWeights, TensorBinding},
-    gguf::{clip::BuildOptions, mmproj::SUPPORTED_AUDIO_PROJECTORS, package_functions},
+    gguf::{clip::BuildOptions, mmproj::ProjectorRole, package_functions},
     models::{
         audio_mmproj::{
             self, AudioLayerWeights, AudioMmprojDefinition, AudioMmprojModel, AudioProjector,
@@ -160,32 +160,6 @@ fn tensor_shape<'a>(t: &'a BTreeMap<String, TensorBinding>, key: &str) -> Result
     t.get(key)
         .map(|v| v.logical_shape.as_slice())
         .ok_or_else(|| bad(key, "required source tensor missing"))
-}
-
-fn resolve_audio_projector_type(i: &GgufIndex<'_>) -> Result<String> {
-    let selected = i
-        .metadata
-        .get("clip.audio.projector_type")
-        .or_else(|| i.metadata.get("clip.projector_type"))
-        .ok_or_else(|| {
-            bad(
-                "clip.audio.projector_type",
-                "required explicit audio projector_type selector missing",
-            )
-        })?;
-    let M::String(name) = selected else {
-        return Err(bad(
-            "clip.audio.projector_type",
-            "expected string projector_type",
-        ));
-    };
-    if !SUPPORTED_AUDIO_PROJECTORS.contains(name) {
-        return Err(bad(
-            "clip.audio.projector_type",
-            &format!("unsupported audio projector_type '{name}'"),
-        ));
-    }
-    Ok((*name).to_string())
 }
 
 fn resolve_stem(tensors: &BTreeMap<String, TensorBinding>, proj_type: &str) -> Result<AudioStem> {
@@ -430,7 +404,7 @@ pub fn resolve(i: &GgufIndex<'_>, options: BuildOptions) -> Result<ResolvedAudio
         ));
     }
     let has_vision = boolean(i, "clip.has_vision_encoder", false)?;
-    let proj_type = resolve_audio_projector_type(i)?;
+    let proj_type = ProjectorRole::Audio.require(i)?.to_owned();
 
     let count = size(i, "clip.audio.block_count")?;
     if count == 0 || count > options.max_layers || i.tensors.len() > options.max_tensors {
