@@ -132,7 +132,7 @@ pub fn to_dense_f32(view: &TensorView) -> Result<Vec<f32>> {
         // an in-shape element offset (each index component is `< shape[d]`), so
         // the address lies within the range the view describes. The owning EP
         // has already checked that range against the backing allocation via
-        // `strided::view_in_bounds` (ep-api safety invariant #1). We never read
+        // `tensor::view_in_bounds` (ep-api safety invariant #1). We never read
         // past the addressed extent, and `f32` has no invalid bit patterns.
         out.push(unsafe { origin.offset(off).read_unaligned() });
         if !next_index(view.shape, &mut idx) {

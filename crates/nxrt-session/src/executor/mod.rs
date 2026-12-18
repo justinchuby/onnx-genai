@@ -38,7 +38,7 @@
 //! A [`TensorView`] carries no backing length, so it cannot self-check storage
 //! bounds. This executor owns every buffer, so it is the layer that *can*: for
 //! **every** input and output view of **every** node it calls
-//! [`strided::view_in_bounds`] (or, for sub-byte dtypes, the bit-range
+//! [`view_in_bounds`] (or, for sub-byte dtypes, the bit-range
 //! equivalent in [`view_bounds`]) against the **run-scoped resolved** buffer and
 //! refuses to dispatch on failure. That check is the sole thing that makes
 //! ep-cpu's unchecked pointer derefs sound.
@@ -61,6 +61,7 @@ use nxrt_ep_api::{
     executor_artifacts::ExecutorArtifactPolicy, executor_artifacts::ExecutorArtifactReadinessEpoch,
     executor_artifacts::ExecutorArtifactState, executor_artifacts::ExecutorInstanceId,
     executor_artifacts::ExecutorRouteResidencyConfig, expert_weight_groups, lazy_weight_candidates,
+    tensor::view_in_bounds,
 };
 use smallvec::SmallVec;
 
@@ -113,7 +114,6 @@ impl std::hash::BuildHasher for FxBuildHasher {
 pub(super) type FastMap<K, V> = std::collections::HashMap<K, V, FxBuildHasher>;
 pub(super) type FastSet<K> = std::collections::HashSet<K, FxBuildHasher>;
 use nxrt_ep_cpu::CpuExecutionProvider;
-use nxrt_ep_cpu::strided::view_in_bounds;
 use nxrt_ir::Attribute;
 use nxrt_ir::graph_rewrite::InitializerResolver;
 use nxrt_ir::{

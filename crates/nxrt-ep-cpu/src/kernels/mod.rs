@@ -3727,7 +3727,8 @@ mod tests {
     }
 
     use super::*;
-    use crate::strided::{elem_offset, next_index, view_in_bounds};
+    use crate::strided::{elem_offset, next_index};
+    use nxrt_ep_api::tensor::view_in_bounds;
     use testutil::Owned;
 
     #[cfg(not(feature = "ops-cnn"))]
