@@ -4,7 +4,7 @@ Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separatio
 
 ## Owns
 - Canonical `InferenceMetadata` schema, parsing, validation, and lowering of model-declared workflow/decoder/adapter/realtime contracts.
-- Transport-neutral tool protocol declarations, argument schema normalization, and output parsing.
+- Transport-neutral tool protocol declarations, argument schema normalization, generation spelling constraints, and output parsing.
 - Actual tokenizer ID membership shared by model loading and grammar projection.
 
 ## Does not own
