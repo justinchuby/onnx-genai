@@ -14,7 +14,7 @@ pub use config::{
     expand_image_placeholders,
 };
 pub use encoded::{EncodedImageBatch, indexed_encoded_images};
-pub use grid::ImageGridPlan;
+pub use grid::{ImageGridPlan, PlannedEncodedImage};
 pub use grouped::{GroupedVisionBundle, GroupedVisionPreprocessor, MediaItem, MediaRequest};
 pub use packed::{
     ImageExpansionSummary, ImageTensorBundle, ImageTensorDType, ImageTensorData, NamedImageTensor,
