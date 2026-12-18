@@ -204,6 +204,7 @@ fn main() -> anyhow::Result<()> {
     let mut last_logits = false;
     let mut greedy_feedback = false;
     let mut prompt_text = None;
+    let mut lengths = Vec::<NonZeroUsize>::new();
     let mut prompt_len: Option<NonZeroUsize> = None;
     let mut device = NativeDecodeDevice::Cpu;
     let mut qnn_target = None;
@@ -319,6 +320,20 @@ fn main() -> anyhow::Result<()> {
                 );
                 prompt_text = Some(args.remove(1));
                 args.remove(0);
+            }
+            Some("--prompt-lens") => {
+                ensure!(
+                    args.len() >= 2 && lengths.is_empty(),
+                    "--prompt-lens requires a comma-separated list of positive lengths"
+                );
+                lengths = args[1]
+                    .split(',')
+                    .map(|v| {
+                        v.parse()
+                            .with_context(|| format!("invalid prompt length {v:?}"))
+                    })
+                    .collect::<anyhow::Result<_>>()?;
+                args.drain(..2);
             }
             Some("--prompt-len") => {
                 ensure!(
@@ -456,7 +471,7 @@ fn main() -> anyhow::Result<()> {
     }
     ensure!(
         args.len() >= 4 && (prompt_text.is_some() != (args.len() > 4)),
-        "usage: native_checkpoint_probe [--qnn htp|gpu|htp-gpu QAIRT_LIBRARY_DIRECTORY [--qnn-htp-power MODE] [--qnn-allow-fp16] | --host-reference | (--ane-prefill-fp16 | --ane-fp16) [--drift-projection LIBRARY]] [--dimension PORT AXIS EXTENT ...] [--kv-storage float32|float16|bfloat16] [--last-logits] [--greedy-feedback] [--prompt-text TEXT] [--plan-only | --rollback-check | --benchmark WARMUPS RUNS DECODE_STEPS] [--plugin-option KEY VALUE ...] [--plugin LIBRARY PROVIDER (none | WEIGHTS_ARENA_BYTES SESSION_ARENA_BYTES STEP_ARENA_BYTES) | --hybrid-graph --hybrid-experts LIBRARY PROVIDER DEVICE CACHE_BYTES CPU_MISS_SHARE MAX_BATCH_ROWS WEIGHTS_ARENA_BYTES SESSION_ARENA_BYTES STEP_ARENA_BYTES] MODEL OUTPUT_PREFIX HOST_ALLOWANCE_BYTES CONTEXT [TOKEN_ID ...]; cache bytes apply per exporting operation; Host allowance is conservative backing admission, not physical RAM or RSS"
+        "usage: native_checkpoint_probe [--qnn htp|gpu|htp-gpu QAIRT_LIBRARY_DIRECTORY [--qnn-htp-power MODE] [--qnn-allow-fp16] | --host-reference | (--ane-prefill-fp16 | --ane-fp16) [--drift-projection LIBRARY]] [--dimension PORT AXIS EXTENT ...] [--kv-storage float32|float16|bfloat16] [--last-logits] [--greedy-feedback] [--prompt-text TEXT | --prompt-len COUNT | --prompt-lens COUNTS] [--plan-only | --rollback-check | --benchmark WARMUPS RUNS DECODE_STEPS] [--plugin-option KEY VALUE ...] [--plugin LIBRARY PROVIDER (none | WEIGHTS_ARENA_BYTES SESSION_ARENA_BYTES STEP_ARENA_BYTES) | --hybrid-graph --hybrid-experts LIBRARY PROVIDER DEVICE CACHE_BYTES CPU_MISS_SHARE MAX_BATCH_ROWS WEIGHTS_ARENA_BYTES SESSION_ARENA_BYTES STEP_ARENA_BYTES] MODEL OUTPUT_PREFIX HOST_ALLOWANCE_BYTES CONTEXT [TOKEN_ID ...]; cache bytes apply per exporting operation; Host allowance is conservative backing admission, not physical RAM or RSS"
     );
     ensure!(
         !plan_only || benchmark.is_none(),
@@ -543,6 +558,16 @@ fn main() -> anyhow::Result<()> {
         }
         Ok(())
     };
+    if !lengths.is_empty() {
+        ensure!(
+            benchmark.is_some() && prompt_len.is_none() && prompt_text.is_none(),
+            "--prompt-lens requires --benchmark and explicit seed token IDs alone"
+        );
+        prompt_len = lengths.iter().copied().max();
+        for len in &lengths {
+            validate_prompt_len(len.get())?;
+        }
+    }
     let prompt = if let Some(target_len) = prompt_len {
         ensure!(
             prompt_text.is_none(),
@@ -642,6 +667,7 @@ fn main() -> anyhow::Result<()> {
             if let Some(mode) = ane_mode {
                 use nxrt_ep_ane::prefill::{MixedPrecisionProvider, Profile};
                 let profile = Profile {
+                    tile_rows: NonZeroUsize::new(128).unwrap(),
                     min_rows: if matches!(mode, AneMode::AneMixed) {
                         NonZeroUsize::MIN
                     } else {
@@ -877,16 +903,33 @@ fn main() -> anyhow::Result<()> {
             "{}",
             serde_json::json!({"phase":"load", "wall_s":load_wall_s, "placement":placement, "provider":provider, "context_ceiling":context.get(), "gguf_kv_storage":gguf_kv_storage, "prompt_len":prompt.len(), "warmups":warmups,"runs":runs,"decode_steps":steps,"greedy_feedback":greedy_feedback,"prompt_ids":reported_prompt_ids})
         );
-        benchmark_forward(
-            native,
-            &prefix,
-            &prompt,
-            warmups,
-            runs,
-            steps,
-            last_logits,
-            greedy_feedback,
-        )?;
+        let sweep = !lengths.is_empty();
+        if !sweep {
+            lengths.push(NonZeroUsize::new(prompt.len()).context("empty prompt")?);
+        }
+        for (index, len) in lengths.into_iter().enumerate() {
+            let output = if sweep {
+                PathBuf::from(format!("{}.case{index}", prefix.display()))
+            } else {
+                prefix.clone()
+            };
+            if sweep {
+                println!(
+                    "{}",
+                    serde_json::json!({"case":index,"prompt_len":len.get(),"prefix":output})
+                );
+            }
+            benchmark_forward(
+                native,
+                &output,
+                &prompt[..len.get()],
+                warmups,
+                runs,
+                steps,
+                last_logits,
+                greedy_feedback,
+            )?;
+        }
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         if let Some(stats) = ane_stats {
             let (compiled, calls, rows) = stats.snapshot();

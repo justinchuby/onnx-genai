@@ -86,11 +86,17 @@ provider and an explicit throughput profile. It reuses the host optimizer,
 allocator and KV state. For each concrete activation shape it compares the
 host compute estimate with ANE dispatch, activation staging and compute time.
 The per-program cap covers FP16 weights only. Budget separately for transient
-conversion, IOSurfaces and every cached shape specialization.
+conversion, IOSurfaces and the complete set of distinct weight banks.
 
 Eligible regions are complete, bias-free `BlockQuantizedSwiGLU` operations
 with three immutable banks and F32 boundaries. First execution decodes the
-banks and compiles one ANE program per selected region. Internal FP16 rounding
+banks and compiles one ANE model per distinct set of weights and geometry.
+One multi-function model shares constants between a fixed prefill tile and
+single-row decode. The probe uses 128 rows per tile. The host writes directly
+into reusable IOSurfaces, clears the unused tail and publishes only valid rows.
+The cache retains the original byte owners for the provider lifetime and
+serializes access to the same bank. Use a separate provider per loaded model.
+Internal FP16 rounding
 can change the greedy token. Small batches and unsupported regions continue
 through the host provider. An admitted device failure propagates to the caller.
 
@@ -130,23 +136,43 @@ It excludes model opening, tokenization, sampling and writing logits.
 
 | 256 prompt tokens, teacher forcing | Prefill ms | Decode tokens/s | 25 forwards ms | Peak RSS GB |
 |---|---:|---:|---:|---:|
-| Host reference | 610 | 47.4 | 1117 | 0.94 |
-| ANE SwiGLU, host projection | 109 | 68.1 | 461 | 2.22 |
-| ANE SwiGLU, Drift projection | 112 | 63.6 | 490 | 2.24 |
+| Host reference | 593 | 49.8 | 1074 | 0.93 |
+| ANE SwiGLU, host projection | 115 | 66.3 | 478 | 1.58 |
+| ANE SwiGLU, Drift projection | 111 | 66.7 | 473 | 1.60 |
+| ANE prefill only, Drift projection | 113 | 45.4 | 639 | 1.59 |
 
-For these ANE rows replace `--ane-prefill-fp16` with `--ane-fp16` to include
-single-row SwiGLU when the estimated cost permits it. Both ANE runs used
-48 programs, 24 per shape. Across all four iterations they executed 2400
-SwiGLU calls. All 25 greedy choices matched the host for that repeated input.
-On a separate 84-token natural-language prompt, greedy generation diverged at
-prediction five with single-row FP16 enabled. Prefill-only ANE with Drift
-matched all 25 choices on that prompt. Evaluate quality on the intended traffic.
+For both-phase execution replace `--ane-prefill-fp16` with `--ane-fp16`.
+Each both-phase run compiled 24 shared programs. Across all four iterations
+the 256-token workload executed 2496 ANE calls, including two tiles per
+prefill block. All 25 predictions matched the host on this repeated input
+and on a separate 84-token prompt with greedy feedback. A test of lengths
+127, 128, 129, 255, 256, 257, 130 and 1 with two decode steps each gave a
+minimum cosine similarity of 0.99987 and 24/24 matching argmax values for
+ANE with Drift against the host. The tanh form of SiLU reduced average
+relative L2 error against the host on these inputs from 3.34% to 0.73%
+with ANE and host projection. Rounding can still affect other prompts.
 
-First-use compilation matters. The mixed run's first prefill and first decode
-took 1112 and 852 ms with system caches intact. Host-only execution can win
-on short-lived sessions. A separate run with `NXRT_DRIFT_METAL_TIMING=1`
+First prefill took 1.11–2.72 s with the system compiler cache left intact
+across both-phase runs. First decode took 16–18 ms. A traced Drift run
 reported one mapped weight, zero weight upload, zero repack and 607744 direct
 output bytes on each of 100 projections. ANE reads packed weights from the
 retained mapping, converts to FP16 with tiled F32 scratch, and reuses its
 IOSurfaces. Host activations still cross the surface boundary in both
 directions. The probe counts their logical bytes in `ane_staged_bytes`.
+
+### Reusing one session across request lengths
+
+```sh
+RAYON_NUM_THREADS=8 target/release/examples/native_checkpoint_probe \
+  --ane-fp16 --benchmark 0 2 4 --prompt-lens 64,84,256,257,64 --last-logits \
+  "$MODEL" /tmp/lengths 8589934592 512 100 200 300
+cargo test --release --locked -p nxrt-ep-ane --lib -- \
+  prefill::tests::shared_swiglu_handles_partial_tiles_and_decode --exact --ignored
+```
+
+Each length resets the KV state and uses a separate output prefix. On the
+same machine this sweep reduced ANE compilations from 144 to 24 and peak RSS
+from 4.62 to 1.98 GB compared with exact-shape compilation. The first forward
+after returning to length 64 took 39 ms, down from 931 ms. The dedicated
+hardware test checks nonzero offsets, guard values, uneven final tiles and
+single-token reuse against a scalar reference.
