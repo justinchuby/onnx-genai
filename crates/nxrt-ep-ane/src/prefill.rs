@@ -1,0 +1,671 @@
+//! Explicit mixed-precision placement of complete packed SwiGLU regions.
+//! The supplied host EP retains ownership of the session and all unselected nodes.
+mod packed;
+use super::{error, probe};
+use half::f16;
+use nxrt_ep_api::{
+    self as ep, ExecutionProvider, Kernel, KernelMatch, Result, TensorMut, TensorView, tensor::host,
+};
+use nxrt_ir::{
+    Attribute, DataType, DeviceId, DeviceType, Graph, Node, Shape, TensorLayout,
+    dequantize_packed::Format, graph_rewrite::OptimizationPass,
+};
+pub use packed::PackedTarget;
+use std::{
+    cell::OnceCell,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
+
+/// All rates describe sustained throughput, including quantization overhead.
+/// The crossover is evaluated with the concrete row count at specialization.
+#[derive(Clone, Copy, Debug)]
+pub struct Profile {
+    /// Restrict mixed precision to large batches or include one-token decode.
+    pub min_rows: std::num::NonZeroUsize,
+    pub host_gflops: f64,
+    /// Effective packed host throughput for a single activation row.
+    pub host_gemv_gflops: f64,
+    pub ane_gemv_gflops: f64,
+    pub ane_gflops: f64,
+    pub dispatch_us: f64,
+    pub staging_gb_s: f64,
+    pub max_program_bytes: usize,
+}
+impl Profile {
+    fn validate(self) -> Result<()> {
+        if [
+            self.host_gflops,
+            self.host_gemv_gflops,
+            self.ane_gemv_gflops,
+            self.ane_gflops,
+            self.dispatch_us,
+            self.staging_gb_s,
+        ]
+        .iter()
+        .all(|x| x.is_finite() && *x > 0.)
+            && self.max_program_bytes > 0
+        {
+            Ok(())
+        } else {
+            Err(error(format!(
+                "invalid mixed precision profile {self:?}; provide positive finite rates, dispatch latency and per-program byte limit"
+            )))
+        }
+    }
+    fn select(self, s: &Region) -> bool {
+        let ops = 2. * s.rows as f64 * s.parameters() as f64;
+        let (cpu_rate, ane_rate) = if s.rows == 1 {
+            (self.host_gemv_gflops, self.ane_gemv_gflops)
+        } else {
+            (self.host_gflops, self.ane_gflops)
+        };
+        let host = ops / (cpu_rate * 1000.);
+        let staging = 4. * s.rows as f64 * (s.k as f64 + s.n as f64) / (self.staging_gb_s * 1000.);
+        let ane = self.dispatch_us + staging + ops / (ane_rate * 1000.);
+        s.rows >= self.min_rows.get() && s.parameters() <= self.max_program_bytes / 2 && ane < host
+    }
+}
+
+#[derive(Default)]
+pub struct Counters {
+    compiled: AtomicUsize,
+    staged_bytes: AtomicUsize,
+    packed_calls: AtomicUsize,
+    calls: AtomicUsize,
+    rows: AtomicUsize,
+}
+impl Counters {
+    /// Logical F32 traffic into and out of IOSurfaces for completed calls.
+    pub fn staged_bytes(&self) -> usize {
+        self.staged_bytes.load(Ordering::Relaxed)
+    }
+    pub fn packed_calls(&self) -> usize {
+        self.packed_calls.load(Ordering::Relaxed)
+    }
+    pub fn snapshot(&self) -> (usize, usize, usize) {
+        (
+            self.compiled.load(Ordering::Relaxed),
+            self.calls.load(Ordering::Relaxed),
+            self.rows.load(Ordering::Relaxed),
+        )
+    }
+}
+pub struct MixedPrecisionProvider {
+    host: Arc<dyn ExecutionProvider>,
+    profile: Profile,
+    packed: Option<PackedTarget>,
+    counters: Arc<Counters>,
+}
+impl MixedPrecisionProvider {
+    /// Opt in to FP16 internal arithmetic with F32 graph boundaries.
+    pub fn new(host: Arc<dyn ExecutionProvider>, profile: Profile) -> Result<Self> {
+        profile.validate()?;
+        if !host.device_id().is_host_accessible() {
+            return Err(error(
+                "prefill requires a host-accessible provider; select host staging",
+            ));
+        }
+        probe()?;
+        Ok(Self {
+            host,
+            profile,
+            packed: None,
+            counters: Arc::default(),
+        })
+    }
+    pub fn with_packed_target(mut self, target: PackedTarget) -> Result<Self> {
+        target.validate()?;
+        self.packed = Some(target);
+        Ok(self)
+    }
+    pub fn counters(&self) -> Arc<Counters> {
+        self.counters.clone()
+    }
+}
+
+struct Region {
+    rows: usize,
+    k: usize,
+    hidden: usize,
+    n: usize,
+    formats: [Format; 3],
+}
+impl Region {
+    fn parameters(&self) -> usize {
+        self.hidden * (2 * self.k + self.n)
+    }
+    fn parse(node: &Node, shapes: &[Vec<usize>]) -> Option<Self> {
+        if node.domain() != nxrt_ir::RUNTIME_DOMAIN
+            || node.op_type != "BlockQuantizedSwiGLU"
+            || !(4..=7).contains(&node.inputs().len())
+            || node.inputs()[4..].iter().any(Option::is_some)
+            || node.outputs().len() != 1
+            || !node.attributes.keys().all(|a| {
+                matches!(
+                    a.as_str(),
+                    "K" | "N"
+                        | "N_ff"
+                        | "formats"
+                        | "has_down"
+                        | "activation_arithmetic"
+                        | "block_layout_version"
+                        | "_nxrt_stream_decoded_rows"
+                )
+            })
+            || node
+                .attr("block_layout_version")
+                .is_some_and(|a| a.as_int() != Some(1))
+            || nxrt_ir::packed_arithmetic::ActivationArithmetic::from_node(node).ok()?
+                != nxrt_ir::packed_arithmetic::ActivationArithmetic::Float32
+        {
+            return None;
+        }
+        if let Some(a) = node.attr("has_down")
+            && a.as_int() != Some(1)
+        {
+            return None;
+        }
+        let dim = |name| {
+            usize::try_from(node.attr(name)?.as_int()?)
+                .ok()
+                .filter(|&x| x > 0)
+        };
+        let (k, hidden, n) = (dim("K")?, dim("N_ff")?, dim("N")?);
+        let [x, gate, up, down, ..] = shapes else {
+            return None;
+        };
+        let (&last, prefix) = x.split_last()?;
+        if last != k {
+            return None;
+        }
+        let rows = prefix.iter().try_fold(1usize, |p, d| p.checked_mul(*d))?;
+        if rows == 0 || rows > i32::MAX as usize {
+            return None;
+        }
+        let Attribute::Strings(names) = node.attr("formats")? else {
+            return None;
+        };
+        let mut formats = Vec::new();
+        for (name, (shape, width, depth)) in
+            names
+                .iter()
+                .zip([(gate, hidden, k), (up, hidden, k), (down, n, hidden)])
+        {
+            let format = Format::parse(std::str::from_utf8(name).ok()?)?;
+            nxrt_quantization::validate_gguf_format(format).ok()?;
+            let (block, bytes) = format.block();
+            if !depth.is_multiple_of(block) || shape.as_slice() != [width, depth / block, bytes] {
+                return None;
+            }
+            formats.push(format);
+        }
+        if names.len() != 3 {
+            return None;
+        }
+        hidden
+            .checked_mul(k.checked_mul(2)?.checked_add(n)?)?
+            .checked_mul(4)?;
+        rows.checked_mul(k.max(n).max(hidden))?.checked_mul(4)?;
+        Some(Self {
+            rows,
+            k,
+            hidden,
+            n,
+            formats: formats.try_into().ok()?,
+        })
+    }
+    fn compile(&self, weights: &[nxrt_ir::TensorBytes; 3]) -> Result<Program> {
+        let g = ane::Graph::new();
+        let x = g
+            .placeholder([self.rows, self.k], ane::DataType::Float32)
+            .map_err(error)?;
+        let project =
+            |index: usize, input: &ane::Tensor, n: usize, k: usize| -> Result<ane::Tensor> {
+                let packed = decode_bank(self.formats[index], &weights[index], n, k)
+                    .map_err(|e| error(format!("SwiGLU bank {index} [{n},{k}]: {e}")))?;
+                let weight = g
+                    .constant_with_bytes(
+                        bytemuck::cast_slice(&packed),
+                        [n, k],
+                        ane::DataType::Float16,
+                    )
+                    .map_err(error)?;
+                g.linear(input, &weight, None).map_err(error)
+            };
+        let gate = project(0, &x, self.hidden, self.k)?;
+        let up = project(1, &x, self.hidden, self.k)?;
+        let activation = g
+            .silu(&gate)
+            .and_then(|a| g.multiplication(&a, &up))
+            .map_err(error)?;
+        let y = project(2, &activation, self.n, self.hidden)?;
+        let executable = g.compile(&[y], &[], None).map_err(|e| {
+            error(format!(
+                "compile SwiGLU M={} K={} hidden={} N={}: {e}; check compiler support or disable mixed precision",
+                self.rows,self.k,self.hidden,self.n
+            ))
+        })?;
+        let input = executable
+            .input(x)
+            .map_err(error)?
+            .allocate()
+            .map_err(error)?;
+        let output = executable
+            .output(y)
+            .map_err(error)?
+            .allocate()
+            .map_err(error)?;
+        Ok(Program {
+            executable,
+            input,
+            output,
+        })
+    }
+}
+// Borrow mapped GGUF bytes. Bound the F32 scratch to a small row tile.
+fn decode_bank(format: Format, src: &[u8], n: usize, k: usize) -> Result<Vec<f16>> {
+    let (block, bytes) = format.block();
+    let stride = (k / block)
+        .checked_mul(bytes)
+        .filter(|v| *v > 0)
+        .ok_or_else(|| error("invalid packed row width"))?;
+    if !k.is_multiple_of(block) || n == 0 || n.checked_mul(stride) != Some(src.len()) {
+        return Err(error(format!(
+            "expected {n} rows of {stride} bytes, got {}",
+            src.len()
+        )));
+    }
+    let tile = (16384 / k).clamp(1, n);
+    let mut scratch = vec![0f32; tile * k];
+    let mut out = Vec::with_capacity(n * k);
+    for chunk in src.chunks(tile * stride) {
+        let rows = chunk.len() / stride;
+        let values = &mut scratch[..rows * k];
+        nxrt_quantization::dequantize_gguf_rows(format, chunk, rows, k, values).map_err(error)?;
+        out.extend(values.iter().copied().map(f16::from_f32));
+    }
+    if out.iter().any(|v| !v.is_finite()) {
+        return Err(error(
+            "weight overflows FP16 or contains nonfinite values; disable mixed precision",
+        ));
+    }
+    Ok(out)
+}
+
+fn retained(req: &ep::GraphKernelRequest<'_>, slot: usize) -> Result<nxrt_ir::TensorBytes> {
+    let weight = req
+        .inputs
+        .get(slot)
+        .copied()
+        .flatten()
+        .and_then(|id| req.graph.initializer(id))
+        .ok_or_else(|| error(format!("input {slot} requires immutable weight storage")))?;
+    match weight {
+        nxrt_ir::WeightRef::Inline(t) => Ok(t.data.clone()),
+        _ => req.initializer_resolver
+            .and_then(|r| r.retained_bytes(weight))
+            .ok_or_else(|| error(format!(
+                "input {slot} needs retained original weights; supply the session initializer resolver"
+            ))),
+    }
+}
+struct Program {
+    executable: ane::Executable,
+    input: ane::TensorData,
+    output: ane::TensorData,
+}
+struct Projection {
+    region: Region,
+    banks: [nxrt_ir::TensorBytes; 3],
+    program: OnceCell<Program>,
+    immutable: bool,
+    counters: Arc<Counters>,
+}
+impl Kernel for Projection {
+    fn can_run_in_place(&self, input_index: usize) -> bool {
+        // The synchronous input upload finishes before publication. The executor
+        // checks the last use and exclusive ownership of the host allocation.
+        input_index == 0 && self.region.k == self.region.n
+    }
+    fn set_constant_inputs(&mut self, flags: &[bool]) {
+        self.immutable = matches!(flags, [_, true, true, true, ..]);
+    }
+    fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
+        let ([x, weights @ ..], [y]) = (inputs, outputs) else {
+            return Err(error(
+                "SwiGLU requires an activation, three weights and one output",
+            ));
+        };
+        let r = &self.region;
+        if weights.len() < 3 || weights[3..].iter().any(|v| !v.is_absent()) || !self.immutable {
+            return Err(error(
+                "ANE prefill needs three immutable SwiGLU weight inputs; keep runtime weights on host",
+            ));
+        }
+        let Some((&depth, prefix)) = x.shape.split_last() else {
+            return Err(error("SwiGLU activation requires a feature axis"));
+        };
+        if depth != r.k
+            || prefix.iter().try_fold(1usize, |n, d| n.checked_mul(*d)) != Some(r.rows)
+            || y.shape.split_last() != Some((&r.n, prefix))
+            || x.dtype != DataType::Float32
+            || y.dtype != DataType::Float32
+        {
+            return Err(error(format!(
+                "expected F32 [{},{}] -> [{},{}], got {:?} {:?} -> {:?} {:?}",
+                r.rows, r.k, r.rows, r.n, x.dtype, x.shape, y.dtype, y.shape
+            )));
+        }
+        host::validate_host_output("ANE SwiGLU", y)?;
+        if self.program.get().is_none() {
+            let program = r.compile(&self.banks)?;
+            self.program.set(program).map_err(|_| {
+                error("duplicate SwiGLU initialization; serialize kernel execution")
+            })?;
+            self.counters.compiled.fetch_add(1, Ordering::Relaxed);
+        }
+        let p = self
+            .program
+            .get()
+            .ok_or_else(|| error("SwiGLU program missing after compilation"))?;
+        let data = host::contiguous_f32_slice(x)?;
+        let input_len = data.len();
+        p.input.copy_from_f32(data).map_err(error)?;
+        p.executable
+            .run(&[&p.input], Some(&[&p.output]), None)
+            .map_err(|e| error(format!("SwiGLU execution on {} rows: {e}", r.rows)))?;
+        let result = p.output.as_f32_slice().map_err(error)?;
+        host::write_dense_f32(y, &result)?;
+        self.counters
+            .staged_bytes
+            .fetch_add((input_len + result.len()) * 4, Ordering::Relaxed);
+        self.counters.calls.fetch_add(1, Ordering::Relaxed);
+        self.counters.rows.fetch_add(r.rows, Ordering::Relaxed);
+        Ok(())
+    }
+}
+
+impl ExecutionProvider for MixedPrecisionProvider {
+    fn name(&self) -> &str {
+        "ane-mixed"
+    }
+    fn device_type(&self) -> DeviceType {
+        self.host.device_type()
+    }
+    fn device_id(&self) -> DeviceId {
+        self.host.device_id()
+    }
+    fn initialize(&mut self, _: &ep::EpConfig) -> Result<()> {
+        probe()
+    }
+    fn shutdown(&mut self) -> Result<()> {
+        Ok(())
+    }
+    fn resource_domain(&self) -> Option<&ep::resources::ResourceDomain> {
+        self.host.resource_domain()
+    }
+    fn host_payload_funding(&self) -> Option<ep::HostPayloadFunding> {
+        self.host.host_payload_funding()
+    }
+    fn workspace_preparation_context(&self) -> ep::WorkspaceContextReader {
+        self.host.workspace_preparation_context()
+    }
+    fn weight_delivery(&self, n: &Node, v: u64) -> ep::NodeWeightDelivery {
+        self.host.weight_delivery(n, v)
+    }
+    fn prepare_static_constants(
+        &self,
+        n: &Node,
+        v: u64,
+        flags: &[bool],
+        values: &[Option<ep::KernelConstantInput<'_>>],
+    ) -> Result<Option<Arc<dyn std::any::Any + Send + Sync>>> {
+        self.host.prepare_static_constants(n, v, flags, values)
+    }
+    fn create_node_run_state(&self, n: &Node, v: u64) -> Result<Option<Box<dyn ep::NodeRunState>>> {
+        self.host.create_node_run_state(n, v)
+    }
+    fn supports_op(
+        &self,
+        n: &Node,
+        v: u64,
+        s: &[Shape],
+        d: &[DataType],
+        l: &[TensorLayout],
+    ) -> KernelMatch {
+        self.host.supports_op(n, v, s, d, l)
+    }
+    fn retains_model_function(
+        &self,
+        n: &Node,
+        v: u64,
+        d: &[DataType],
+        f: &nxrt_ir::onnx::FunctionProto,
+        local: bool,
+    ) -> bool {
+        self.host.retains_model_function(n, v, d, f, local)
+    }
+    fn partition_preparation_passes(&self) -> Vec<Box<dyn OptimizationPass>> {
+        self.host.partition_preparation_passes()
+    }
+    fn custom_passes(&self) -> Vec<Box<dyn OptimizationPass>> {
+        self.host.custom_passes()
+    }
+    fn claim_graph(&self, g: &Graph) -> Result<Vec<nxrt_ir::NodeId>> {
+        let mut ids = self.host.claim_graph(g)?;
+        let claimed: std::collections::HashSet<_> = ids.iter().copied().collect();
+        for (id, node) in g.nodes().iter() {
+            if (candidate(g, node) || (self.packed.is_some() && packed::candidate(g, node)))
+                && !claimed.contains(&id)
+            {
+                ids.push(id);
+            }
+        }
+        Ok(ids)
+    }
+    fn get_graph_kernel(
+        &self,
+        req: ep::GraphKernelRequest<'_>,
+        shapes: &[Vec<usize>],
+        v: u64,
+    ) -> Result<Box<dyn Kernel>> {
+        if let Some(target) = &self.packed
+            && packed::candidate(req.graph, req.node)
+            && req.inputs == req.node.inputs()
+        {
+            if let Some(kernel) = target.compile(&req, shapes, self.counters.clone())? {
+                return Ok(kernel);
+            }
+            return self.host.get_kernel(req.node, shapes, v);
+        }
+        if candidate(req.graph, req.node) && req.inputs == req.node.inputs() {
+            if let Some(region) = Region::parse(req.node, shapes)
+                && self.profile.select(&region)
+            {
+                return Ok(Box::new(Projection {
+                    region,
+                    program: OnceCell::new(),
+                    immutable: true,
+                    banks: [retained(&req, 1)?, retained(&req, 2)?, retained(&req, 3)?],
+                    counters: self.counters.clone(),
+                }));
+            }
+            return self.host.get_kernel(req.node, shapes, v);
+        }
+        self.host.get_graph_kernel(req, shapes, v)
+    }
+    fn get_kernel(&self, n: &Node, s: &[Vec<usize>], v: u64) -> Result<Box<dyn Kernel>> {
+        self.host.get_kernel(n, s, v)
+    }
+    fn allocate(&self, size: usize, alignment: usize) -> Result<ep::DeviceBuffer> {
+        self.host.allocate(size, alignment)
+    }
+    fn deallocate(&self, b: ep::DeviceBuffer) -> Result<()> {
+        self.host.deallocate(b)
+    }
+    fn synchronous_host_workspace(&self) -> Option<&dyn ep::SynchronousHostWorkspace> {
+        self.host.synchronous_host_workspace()
+    }
+    fn allocate_workspace(
+        &self,
+        c: ep::CapacityRange,
+        a: usize,
+        r: nxrt_memory_api::MemoryRole,
+    ) -> Result<ep::WorkspaceAllocation> {
+        self.host.allocate_workspace(c, a, r)
+    }
+    fn deallocate_workspace(&self, w: ep::WorkspaceAllocation) -> Result<()> {
+        self.host.deallocate_workspace(w)
+    }
+    fn replace_workspace(
+        &self,
+        o: &mut Option<ep::WorkspaceAllocation>,
+        c: ep::CapacityRange,
+        a: usize,
+        r: nxrt_memory_api::MemoryRole,
+    ) -> Result<ep::WorkspaceAllocation> {
+        self.host.replace_workspace(o, c, a, r)
+    }
+    fn copy(&self, a: &ep::DeviceBuffer, b: &mut ep::DeviceBuffer, n: usize) -> Result<()> {
+        self.host.copy(a, b, n)
+    }
+    fn copy_async(
+        &self,
+        a: &ep::DeviceBuffer,
+        b: &mut ep::DeviceBuffer,
+        n: usize,
+    ) -> Result<ep::Fence> {
+        self.host.copy_async(a, b, n)
+    }
+    fn sync(&self) -> Result<()> {
+        self.host.sync()
+    }
+}
+fn candidate(g: &Graph, n: &Node) -> bool {
+    let [Some(x), Some(gate), Some(up), Some(down), biases @ ..] = n.inputs() else {
+        return false;
+    };
+    n.domain() == nxrt_ir::RUNTIME_DOMAIN
+        && n.op_type == "BlockQuantizedSwiGLU"
+        && matches!(n.outputs(),[Some(y)] if g.value(*y).dtype()==DataType::Float32)
+        && biases.iter().all(Option::is_none)
+        && g.effective_opset(n) == Some(1)
+        && g.value(*x).dtype() == DataType::Float32
+        && [gate, up, down]
+            .iter()
+            .all(|id| g.is_constant_initializer(**id) && g.value(**id).dtype() == DataType::Uint8)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nxrt_ir::{NodeId, ValueId};
+
+    fn fixture() -> (Node, Vec<Vec<usize>>) {
+        let mut op = Node::new(
+            NodeId(0),
+            "BlockQuantizedSwiGLU",
+            (0..4).map(|i| Some(ValueId(i))).collect(),
+            vec![ValueId(4)],
+        )
+        .with_domain(nxrt_ir::RUNTIME_DOMAIN);
+        for (key, value) in [("K", 512), ("N_ff", 1024), ("N", 512)] {
+            op.attributes.insert(key.into(), Attribute::Int(value));
+        }
+        op.attributes.insert(
+            "formats".into(),
+            Attribute::Strings(vec![b"gguf:q4_0".to_vec(); 3]),
+        );
+        (
+            op,
+            vec![
+                vec![1, 128, 512],
+                vec![1024, 16, 18],
+                vec![1024, 16, 18],
+                vec![512, 32, 18],
+            ],
+        )
+    }
+    #[test]
+    fn mapped_bank_uses_exact_rows_including_a_partial_final_tile() {
+        let mut src = vec![0u8; 513 * 18];
+        for row in src.chunks_exact_mut(18) {
+            row[..2].copy_from_slice(&f16::ONE.to_le_bytes());
+            row[2..].fill(0x99);
+        }
+        let bank = decode_bank(Format::Q4_0, &src, 513, 32).unwrap();
+        assert_eq!(bank.len(), 513 * 32);
+        assert!(bank.iter().all(|&x| x == f16::ONE));
+        assert!(decode_bank(Format::Q4_0, &src[1..], 513, 32).is_err());
+        src[..2].copy_from_slice(&f16::INFINITY.to_le_bytes());
+        assert!(decode_bank(Format::Q4_0, &src, 513, 32).is_err());
+    }
+    #[test]
+    fn arithmetic_and_geometry_are_binding() {
+        let (mut op, mut shapes) = fixture();
+        op.attributes
+            .insert("block_layout_version".into(), Attribute::Int(2));
+        assert!(Region::parse(&op, &shapes).is_none());
+        op.attributes
+            .insert("block_layout_version".into(), Attribute::Int(1));
+        assert!(Region::parse(&op, &shapes).is_some());
+        shapes[3][1] -= 1;
+        assert!(Region::parse(&op, &shapes).is_none());
+        shapes[3][1] += 1;
+        op.attributes.insert(
+            "activation_arithmetic".into(),
+            Attribute::String(b"q8_0".to_vec()),
+        );
+        assert!(Region::parse(&op, &shapes).is_none());
+    }
+    #[test]
+    fn crossover_accounts_for_dispatch_staging_and_weight_storage() {
+        let (op, mut shapes) = fixture();
+        let p = Profile {
+            min_rows: std::num::NonZeroUsize::MIN,
+            host_gflops: 500.,
+            host_gemv_gflops: 60.,
+            ane_gemv_gflops: 250.,
+            ane_gflops: 5000.,
+            dispatch_us: 160.,
+            staging_gb_s: 20.,
+            max_program_bytes: 64 << 20,
+        };
+        let long = Region::parse(&op, &shapes).unwrap();
+        assert!(p.select(&long));
+        assert!(
+            !Profile {
+                min_rows: std::num::NonZeroUsize::new(129).unwrap(),
+                ..p
+            }
+            .select(&long)
+        );
+        shapes[0][1] = 1;
+        assert!(!p.select(&Region::parse(&op, &shapes).unwrap()));
+        assert!(
+            !Profile {
+                staging_gb_s: 0.1,
+                ..p
+            }
+            .select(&long)
+        );
+        assert!(
+            !Profile {
+                max_program_bytes: 1024,
+                ..p
+            }
+            .select(&long)
+        );
+        assert!(
+            Profile {
+                ane_gflops: f64::NAN,
+                ..p
+            }
+            .validate()
+            .is_err()
+        );
+    }
+}

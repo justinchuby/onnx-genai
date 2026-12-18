@@ -61,7 +61,7 @@ impl std::fmt::Display for GgufDecodeError {
 impl std::error::Error for GgufDecodeError {}
 
 #[inline]
-fn supported(format: Format) -> Result<(), GgufDecodeError> {
+pub fn validate_gguf_format(format: Format) -> Result<(), GgufDecodeError> {
     match format {
         Format::Q4_0
         | Format::Q4_1
@@ -84,7 +84,7 @@ pub fn dequantize_gguf_block(
     source: &[u8],
     destination: &mut [f32],
 ) -> Result<(), GgufDecodeError> {
-    supported(format)?;
+    validate_gguf_format(format)?;
     let (elements, bytes) = format.block();
     if source.len() != bytes {
         return Err(GgufDecodeError::PackedBytes {
@@ -110,7 +110,7 @@ pub fn dequantize_gguf_rows(
     columns: usize,
     destination: &mut [f32],
 ) -> Result<(), GgufDecodeError> {
-    supported(format)?;
+    validate_gguf_format(format)?;
     let (block, block_bytes) = format.block();
     if !columns.is_multiple_of(block) {
         return Err(GgufDecodeError::RowWidth {

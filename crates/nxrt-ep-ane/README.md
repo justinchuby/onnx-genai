@@ -78,3 +78,75 @@ of the five p50 latencies in microseconds. Session construction is excluded.
 
 The CPU EP won on the smaller graph. The larger graph ran about 4.5× faster
 on ANE. These numbers apply only to this synthetic encoder on this machine.
+
+## Host-staged GGUF inference
+
+The in-process `prefill::MixedPrecisionProvider` accepts a session's host
+provider and an explicit throughput profile. It reuses the host optimizer,
+allocator and KV state. For each concrete activation shape it compares the
+host compute estimate with ANE dispatch, activation staging and compute time.
+The per-program cap covers FP16 weights only. Budget separately for transient
+conversion, IOSurfaces and every cached shape specialization.
+
+Eligible regions are complete, bias-free `BlockQuantizedSwiGLU` operations
+with three immutable banks and F32 boundaries. First execution decodes the
+banks and compiles one ANE program per selected region. Internal FP16 rounding
+can change the greedy token. Small batches and unsupported regions continue
+through the host provider. An admitted device failure propagates to the caller.
+
+The optional packed target compares estimated single-row weight read time on
+the host and device, including dispatch and F32 boundary transfers. It compiles
+a single `PackedMatMul` through the trusted plugin ABI. Only the activation
+and packed matrix enter this region. The model's dynamic cache stays outside.
+
+```sh
+cargo build --release --locked -p nxrt-engine --no-default-features \
+  --features native-backend --example native_checkpoint_probe
+cargo build --release --locked -p nxrt-ep-drift-plugin
+# Set MODEL to the GGUF and NXRT_ML_DRIFT_BACKEND_LIBRARY to the Metal backend.
+target/release/examples/native_checkpoint_probe --ane-prefill-fp16 \
+  --drift-projection "$PWD/target/release/libnxrt_ep_drift_plugin.dylib" \
+  --benchmark 1 3 24 --prompt-len 256 --last-logits \
+  "$MODEL" /tmp/mixed 8589934592 512 100 200 300
+```
+
+Use a fresh output prefix for each run. Omit `--drift-projection` and its
+path for ANE with host decode. Replace both accelerator options with
+`--host-reference` for the CPU baseline. The probe records all forward
+timings, saves F32 logits and reports completed accelerator calls. Benchmark
+mode requires nonzero calls on each requested accelerator. Use
+`--prompt-text TEXT --greedy-feedback` in place of `--prompt-len 256` and
+omit the trailing IDs for autoregressive generation with the model tokenizer.
+
+### Qwen2.5-0.5B-Instruct Q4_0 on M5 Ultra
+
+The checkpoint was [Qwen's Q4_0 GGUF](https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/blob/main/qwen2.5-0.5b-instruct-q4_0.gguf)
+with SHA256 `7671c0c304e6ce5a7fc577bcb12aba01e2c155cc2efd29b2213c95b18edaf6ed`.
+Release builds used `RAYON_NUM_THREADS=8`, F32 KV, a 512-token context,
+one warmup and three measured runs. The probe's rates are experimental
+estimates for this machine. The table uses median prefill time, 24 divided by
+median total decode seconds, median summed forward time, and process peak RSS.
+It excludes model opening, tokenization, sampling and writing logits.
+
+| 256 prompt tokens, teacher forcing | Prefill ms | Decode tokens/s | 25 forwards ms | Peak RSS GB |
+|---|---:|---:|---:|---:|
+| Host reference | 610 | 47.4 | 1117 | 0.94 |
+| ANE SwiGLU, host projection | 109 | 68.1 | 461 | 2.22 |
+| ANE SwiGLU, Drift projection | 112 | 63.6 | 490 | 2.24 |
+
+For these ANE rows replace `--ane-prefill-fp16` with `--ane-fp16` to include
+single-row SwiGLU when the estimated cost permits it. Both ANE runs used
+48 programs, 24 per shape. Across all four iterations they executed 2400
+SwiGLU calls. All 25 greedy choices matched the host for that repeated input.
+On a separate 84-token natural-language prompt, greedy generation diverged at
+prediction five with single-row FP16 enabled. Prefill-only ANE with Drift
+matched all 25 choices on that prompt. Evaluate quality on the intended traffic.
+
+First-use compilation matters. The mixed run's first prefill and first decode
+took 1112 and 852 ms with system caches intact. Host-only execution can win
+on short-lived sessions. A separate run with `NXRT_DRIFT_METAL_TIMING=1`
+reported one mapped weight, zero weight upload, zero repack and 607744 direct
+output bytes on each of 100 projections. ANE reads packed weights from the
+retained mapping, converts to FP16 with tiled F32 scratch, and reuses its
+IOSurfaces. Host activations still cross the surface boundary in both
+directions. The probe counts their logical bytes in `ane_staged_bytes`.

@@ -189,6 +189,12 @@ impl QnnTarget {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+enum AneMode {
+    AnePrefill,
+    AneMixed,
+}
+
 fn main() -> anyhow::Result<()> {
     let mut args = std::env::args().skip(1).collect::<Vec<_>>();
     let mut plan_only = false;
@@ -202,6 +208,10 @@ fn main() -> anyhow::Result<()> {
     let mut device = NativeDecodeDevice::Cpu;
     let mut qnn_target = None;
     let mut host_reference = false;
+    let mut ane_mode = None;
+    let mut drift_projection = None;
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    let mut ane_stats = None;
     let mut qnn_power = None;
     let mut qnn_allow_fp16 = false;
     let mut dimensions = Vec::new();
@@ -209,6 +219,27 @@ fn main() -> anyhow::Result<()> {
     let mut plugin_entries = Vec::new();
     loop {
         match args.first().map(String::as_str) {
+            Some("--drift-projection") => {
+                ensure!(
+                    args.len() >= 2 && drift_projection.is_none(),
+                    "--drift-projection needs one trusted Metal plugin path"
+                );
+                drift_projection = Some(PathBuf::from(args.remove(1)));
+                args.remove(0);
+            }
+            Some("--ane-prefill-fp16" | "--ane-fp16") => {
+                ensure!(
+                    cfg!(all(target_os = "macos", target_arch = "aarch64")),
+                    "ANE requires Apple Silicon macOS"
+                );
+                ensure!(ane_mode.is_none(), "choose one ANE precision policy");
+                ane_mode = Some(if args[0] == "--ane-fp16" {
+                    AneMode::AneMixed
+                } else {
+                    AneMode::AnePrefill
+                });
+                args.remove(0);
+            }
             Some("--host-reference") => {
                 host_reference = true;
                 args.remove(0);
@@ -425,7 +456,7 @@ fn main() -> anyhow::Result<()> {
     }
     ensure!(
         args.len() >= 4 && (prompt_text.is_some() != (args.len() > 4)),
-        "usage: native_checkpoint_probe [--qnn htp|gpu|htp-gpu QAIRT_LIBRARY_DIRECTORY [--qnn-htp-power MODE] [--qnn-allow-fp16] | --host-reference] [--dimension PORT AXIS EXTENT ...] [--kv-storage float32|float16|bfloat16] [--last-logits] [--greedy-feedback] [--prompt-text TEXT] [--plan-only | --rollback-check | --benchmark WARMUPS RUNS DECODE_STEPS] [--plugin-option KEY VALUE ...] [--plugin LIBRARY PROVIDER (none | WEIGHTS_ARENA_BYTES SESSION_ARENA_BYTES STEP_ARENA_BYTES) | --hybrid-graph --hybrid-experts LIBRARY PROVIDER DEVICE CACHE_BYTES CPU_MISS_SHARE MAX_BATCH_ROWS WEIGHTS_ARENA_BYTES SESSION_ARENA_BYTES STEP_ARENA_BYTES] MODEL OUTPUT_PREFIX HOST_ALLOWANCE_BYTES CONTEXT [TOKEN_ID ...]; cache bytes apply per exporting operation; Host allowance is conservative backing admission, not physical RAM or RSS"
+        "usage: native_checkpoint_probe [--qnn htp|gpu|htp-gpu QAIRT_LIBRARY_DIRECTORY [--qnn-htp-power MODE] [--qnn-allow-fp16] | --host-reference | (--ane-prefill-fp16 | --ane-fp16) [--drift-projection LIBRARY]] [--dimension PORT AXIS EXTENT ...] [--kv-storage float32|float16|bfloat16] [--last-logits] [--greedy-feedback] [--prompt-text TEXT] [--plan-only | --rollback-check | --benchmark WARMUPS RUNS DECODE_STEPS] [--plugin-option KEY VALUE ...] [--plugin LIBRARY PROVIDER (none | WEIGHTS_ARENA_BYTES SESSION_ARENA_BYTES STEP_ARENA_BYTES) | --hybrid-graph --hybrid-experts LIBRARY PROVIDER DEVICE CACHE_BYTES CPU_MISS_SHARE MAX_BATCH_ROWS WEIGHTS_ARENA_BYTES SESSION_ARENA_BYTES STEP_ARENA_BYTES] MODEL OUTPUT_PREFIX HOST_ALLOWANCE_BYTES CONTEXT [TOKEN_ID ...]; cache bytes apply per exporting operation; Host allowance is conservative backing admission, not physical RAM or RSS"
     );
     ensure!(
         !plan_only || benchmark.is_none(),
@@ -443,18 +474,23 @@ fn main() -> anyhow::Result<()> {
         };
         *offload_graph = true;
     }
-    let host_staged = host_reference || qnn_target.is_some();
+    ensure!(
+        drift_projection.is_none() || ane_mode.is_some(),
+        "--drift-projection requires --ane-prefill-fp16 or --ane-fp16"
+    );
+    let host_staged = host_reference || qnn_target.is_some() || ane_mode.is_some();
+    ensure!(
+        ane_mode.is_none() || (!host_reference && qnn_target.is_none()),
+        "select only one of ANE, host reference, or QNN"
+    );
     ensure!(
         !(host_reference && qnn_target.is_some()),
         "select either --host-reference or --qnn, not both"
     );
     if host_staged {
         ensure!(
-            device == NativeDecodeDevice::Cpu
-                && !has_plugin_options
-                && prompt_text.is_none()
-                && !rollback_check,
-            "Host-staged placement requires explicit token IDs and cannot combine with plugin or rollback options"
+            device == NativeDecodeDevice::Cpu && !has_plugin_options && !rollback_check,
+            "Host-staged placement cannot combine with plugin or rollback options"
         );
     }
     if let Some(target) = &qnn_target {
@@ -471,7 +507,7 @@ fn main() -> anyhow::Result<()> {
     }
     ensure!(
         host_staged || dimensions.is_empty(),
-        "--dimension requires --qnn or --host-reference"
+        "--dimension requires QNN, ANE or --host-reference"
     );
     let prefix = PathBuf::from(&args[1]);
     let host_bytes: u64 = args[2]
@@ -576,7 +612,19 @@ fn main() -> anyhow::Result<()> {
             None => Vec::new(),
         };
         let prepared = Engine::prepare_model_source(model, &config, None, Default::default())
-            .context("admit the complete original checkpoint before QNN session construction")?;
+            .context(
+                "admit the complete original checkpoint before host-staged session construction",
+            )?;
+        let prompt = if let Some(text) = prompt_text {
+            let ids = prepared
+                .tokenizer()?
+                .encode(&text)
+                .map_err(|e| anyhow::anyhow!("tokenize host-staged prompt: {e}"))?;
+            validate_prompt(&ids)?;
+            ids
+        } else {
+            prompt
+        };
         // Validate the requested device early, but do not vote HTP clocks
         // during Host-only file verification and model admission.
         let htp_power_vote = contexts
@@ -590,6 +638,51 @@ fn main() -> anyhow::Result<()> {
             })
             .transpose()?;
         host_decoder = prepared.open_host_staged_decoder(&dimensions, |mut fallback| {
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            if let Some(mode) = ane_mode {
+                use nxrt_ep_ane::prefill::{MixedPrecisionProvider, Profile};
+                let profile = Profile {
+                    min_rows: if matches!(mode, AneMode::AneMixed) {
+                        NonZeroUsize::MIN
+                    } else {
+                        NonZeroUsize::new(2).unwrap()
+                    },
+                    host_gflops: 500.,
+                    ane_gflops: 5000.,
+                    dispatch_us: 160.,
+                    host_gemv_gflops: 60.,
+                    ane_gemv_gflops: 250.,
+                    staging_gb_s: 20.,
+                    max_program_bytes: 128 << 20,
+                };
+                let mut ep = MixedPrecisionProvider::new(fallback.clone(), profile)?;
+                if let Some(path) = &drift_projection {
+                    use nxrt_session::plugin_interop::{HostPluginPlacement, NativePluginSpec};
+                    let spec = NativePluginSpec::host(
+                        path.clone(),
+                        Some("ml_drift:metal".into()),
+                        "ml_drift",
+                        "metal",
+                        Default::default(),
+                        HostPluginPlacement::Exclusive,
+                    )?;
+                    let provider =
+                        Arc::new(nxrt_session::PluginExecutionProvider::new(spec, fallback)?);
+                    ep = ep.with_packed_target(nxrt_ep_ane::prefill::PackedTarget {
+                        provider,
+                        host_gb_s: 40.,
+                        device_gb_s: 200.,
+                        dispatch_us: 200.,
+                        staging_gb_s: 20.,
+                    })?;
+                }
+                println!(
+                    "{}",
+                    serde_json::json!({"ane_fp16_profile":format!("{profile:?}")})
+                );
+                ane_stats = Some(ep.counters());
+                return Ok(Arc::new(ep));
+            }
             for context in contexts.into_iter().rev() {
                 fallback = Arc::new(
                     QnnExecutionProvider::with_shared_context(context, None)
@@ -617,6 +710,17 @@ fn main() -> anyhow::Result<()> {
                 &mut host_decoder,
                 format!("QNN Host-staged {claims:?}"),
                 format!("{:?}", target.backends),
+                prompt,
+            )
+        } else if let Some(mode) = ane_mode {
+            (
+                &mut host_decoder,
+                "ANE FP16 with host fallback".into(),
+                if drift_projection.is_some() {
+                    format!("{mode:?}DriftProjection")
+                } else {
+                    format!("{mode:?}")
+                },
                 prompt,
             )
         } else {
@@ -669,6 +773,7 @@ fn main() -> anyhow::Result<()> {
                 | "DequantizePackedGather"
                 | "PackedGroupedMatMul"
                 | "BlockQuantizedMatMul"
+                | "BlockQuantizedSwiGLU"
                 | "SoftmaxFirstRoutedMoE"
         ) {
             let attributes = node
@@ -681,6 +786,12 @@ fn main() -> anyhow::Result<()> {
                         Attribute::Ints(value) => serde_json::json!(value),
                         Attribute::Float(value) => serde_json::json!(value),
                         Attribute::Floats(value) => serde_json::json!(value),
+                        Attribute::Strings(items) => serde_json::json!(
+                            items
+                                .iter()
+                                .map(|v| String::from_utf8_lossy(v))
+                                .collect::<Vec<_>>()
+                        ),
                         Attribute::String(value) => {
                             serde_json::json!(String::from_utf8_lossy(value.as_slice()))
                         }
@@ -766,7 +877,7 @@ fn main() -> anyhow::Result<()> {
             "{}",
             serde_json::json!({"phase":"load", "wall_s":load_wall_s, "placement":placement, "provider":provider, "context_ceiling":context.get(), "gguf_kv_storage":gguf_kv_storage, "prompt_len":prompt.len(), "warmups":warmups,"runs":runs,"decode_steps":steps,"greedy_feedback":greedy_feedback,"prompt_ids":reported_prompt_ids})
         );
-        return benchmark_forward(
+        benchmark_forward(
             native,
             &prefix,
             &prompt,
@@ -775,7 +886,24 @@ fn main() -> anyhow::Result<()> {
             steps,
             last_logits,
             greedy_feedback,
-        );
+        )?;
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if let Some(stats) = ane_stats {
+            let (compiled, calls, rows) = stats.snapshot();
+            ensure!(
+                drift_projection.is_none() || stats.packed_calls() > 0,
+                "Drift ran no packed projections; check the output geometry and cost profile"
+            );
+            println!(
+                "{}",
+                serde_json::json!({"ane_programs":compiled,"ane_calls":calls,"ane_rows":rows,"ane_staged_bytes":stats.staged_bytes(),"packed_calls":stats.packed_calls()})
+            );
+            ensure!(
+                calls > 0,
+                "ANE ran no projections; inspect packed operators, actual prompt length and crossover profile"
+            );
+        }
+        return Ok(());
     }
     let mut next = prompt.clone();
     let mut past = 0;
@@ -838,7 +966,7 @@ fn main() -> anyhow::Result<()> {
     }
     println!(
         "{}",
-        serde_json::json!({"scope":if qnn_target.is_some() {"native_qnn_actual_checkpoint_forward"} else if device == NativeDecodeDevice::Cpu {"native_cpu_actual_checkpoint_forward"} else {"native_hybrid_expert_actual_checkpoint_forward"},"placement":placement,"prompt_ids":prompt,"consumed_ids":consumed,"context_lengths":context_lengths,"queried_logit_positions":queried_positions,"teacher_forced_id":teacher,"greedy_ids":predicted,"logits_widths":widths,"dtype":"little_endian_f32","context_ceiling":context.get(),"provider":provider})
+        serde_json::json!({"scope":if ane_mode.is_some() {"native_ane_actual_checkpoint_forward"} else if qnn_target.is_some() {"native_qnn_actual_checkpoint_forward"} else if device == NativeDecodeDevice::Cpu {"native_cpu_actual_checkpoint_forward"} else {"native_hybrid_expert_actual_checkpoint_forward"},"placement":placement,"prompt_ids":prompt,"consumed_ids":consumed,"context_lengths":context_lengths,"queried_logit_positions":queried_positions,"teacher_forced_id":teacher,"greedy_ids":predicted,"logits_widths":widths,"dtype":"little_endian_f32","context_ceiling":context.get(),"provider":provider})
     );
     Ok(())
 }

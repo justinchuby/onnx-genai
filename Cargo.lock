@@ -2689,6 +2689,7 @@ dependencies = [
  "libc",
  "memmap2",
  "nxrt-cuda-memory",
+ "nxrt-ep-ane",
  "nxrt-ep-api",
  "nxrt-ep-cpu",
  "nxrt-ep-cuda",
@@ -2742,6 +2743,8 @@ dependencies = [
  "nxrt-ep-cpu",
  "nxrt-ep-plugin",
  "nxrt-ir",
+ "nxrt-memory-api",
+ "nxrt-quantization",
  "nxrt-session",
 ]
 
