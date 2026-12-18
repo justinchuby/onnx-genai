@@ -80,18 +80,19 @@ pub(super) fn claims_narrow_add(node: &Node, graph: &Graph, opset: u64) -> bool 
     let Some([left, right, output]) = narrow_add_ports(node, graph, opset) else {
         return false;
     };
-    let (Some(left), Some(right)) = (left.tensor_shape(), right.tensor_shape()) else {
+    let (Some(left), Some(right), Some(output)) = (
+        left.tensor_shape(),
+        right.tensor_shape(),
+        output.tensor_shape(),
+    ) else {
         return false;
     };
-    if let Some(output) = output
-        .tensor_shape()
-        .and_then(|shape| nxrt_ir::as_static_shape(shape))
-        && !output.contains(&0)
-        && super::checked_dims(&output).is_none()
-    {
-        return false;
-    }
-    supports_narrow_add(left, right)
+    // Native can allocate a caller-sized plugin output from bound symbols
+    // before Compute. Without a static bound those symbols prove no GPU limit.
+    let bounded = output.contains(&Dim::Static(0))
+        || nxrt_ir::as_static_shape(output)
+            .is_some_and(|shape| super::checked_dims(&shape).is_some());
+    bounded && supports_narrow_add(left, right)
 }
 
 fn supports_narrow_add(left: &[Dim], right: &[Dim]) -> bool {

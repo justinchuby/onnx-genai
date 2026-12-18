@@ -14761,43 +14761,54 @@ fn check_narrow_add(
         (DataType::Float16, 2f32.powi(-11)),
         (DataType::BFloat16, 2f32.powi(-8)),
     ] {
-        let mut graph = Graph::new();
-        graph.set_opset_import("", 13);
-        let rows = Dim::Symbolic(graph.intern_symbol("rows"));
-        let left_width = Dim::Symbolic(graph.intern_symbol("left_width"));
-        let left = graph.create_named_value("left", dtype, vec![rows, left_width]);
-        let right = graph.create_named_value("right", dtype, static_shape([1, 3]));
-        let output = graph.create_named_value("output", dtype, vec![rows, Dim::Static(3)]);
-        graph.set_inputs(vec![left, right]);
-        graph.set_outputs(vec![output]);
-        graph.insert_node(Node::new(
-            NodeId(0),
-            "Add",
-            vec![Some(left), Some(right)],
-            vec![output],
-        ));
-        let mut session = build(graph.clone())?;
         let rhs = [midpoint, 1., -1.];
         let right = tensor(dtype, &[1, 3], &rhs)?;
-        for rows in [1, 0, 3, 1] {
+        for rows in [1, 0, 3] {
+            let mut graph = Graph::new();
+            graph.set_opset_import("", 13);
+            let left_rows = Dim::Symbolic(graph.intern_symbol("rows"));
+            let left_width = Dim::Symbolic(graph.intern_symbol("left_width"));
+            let width = if rows == 0 {
+                Dim::Symbolic(graph.intern_symbol("right_width"))
+            } else {
+                Dim::Static(3)
+            };
+            let a = graph.create_named_value("left", dtype, vec![left_rows, left_width]);
+            let b = graph.create_named_value("right", dtype, vec![Dim::Static(1), width]);
+            let output = graph.create_named_value("output", dtype, vec![Dim::Static(rows), width]);
+            graph.set_inputs(vec![a, b]);
+            graph.set_outputs(vec![output]);
+            graph.insert_node(Node::new(
+                NodeId(0),
+                "Add",
+                vec![Some(a), Some(b)],
+                vec![output],
+            ));
+
+            let mut session = build(graph)?;
             let lhs = &[1., -2., 4.][..rows];
-            let left = tensor(dtype, &[rows, 1], lhs)?;
-            let out = session.run(&[("left", &left), ("right", &right)])?;
             let expected: Vec<_> = lhs
                 .iter()
                 .flat_map(|&a| rhs.into_iter().map(move |b| a + b))
                 .collect();
-            assert_eq!(out[0].dtype, dtype);
-            assert_eq!(out[0].shape, [rows, 3]);
-            assert_eq!(
-                out[0].as_bytes(),
-                tensor(dtype, &[rows, 3], &expected)?.as_bytes(),
-                "{dtype:?} Add output with {rows} rows"
-            );
-        }
-        for (rows, values) in [(0, &[][..]), (1, &[0., 0.][..])] {
-            let incompatible = tensor(dtype, &[rows, 2], values)?;
-            let error = build(graph.clone())?
+            let expected = tensor(dtype, &[rows, 3], &expected)?;
+            for columns in [1, 3, 1] {
+                let values: Vec<_> = lhs
+                    .iter()
+                    .flat_map(|&value| std::iter::repeat_n(value, columns))
+                    .collect();
+                let left = tensor(dtype, &[rows, columns], &values)?;
+                let out = session.run(&[("left", &left), ("right", &right)])?;
+                assert_eq!(out[0].dtype, dtype);
+                assert_eq!(out[0].shape, [rows, 3]);
+                assert_eq!(
+                    out[0].as_bytes(),
+                    expected.as_bytes(),
+                    "{dtype:?} Add {rows}x{columns}"
+                );
+            }
+            let incompatible = tensor(dtype, &[rows, 2], &vec![0.; rows * 2])?;
+            let error = session
                 .run(&[("left", &incompatible), ("right", &right)])
                 .expect_err("incompatible narrow Add operands must fail even with an empty axis");
             assert!(format!("{error:#}").contains("broadcast"), "{error:#}");
@@ -14816,6 +14827,101 @@ fn strict_bias_add() -> anyhow::Result<()> {
 #[ignore = "requires built Drift plugin and native backend libraries"]
 fn strict_narrow_add() -> anyhow::Result<()> {
     check_narrow_add(strict_test_builder()?)
+}
+
+#[test]
+#[ignore = "requires built Drift plugin and native backend libraries"]
+fn strict_narrow_add_refuses_unbounded_caller_output() -> anyhow::Result<()> {
+    use nxrt_memory_api::{
+        AllocationReleaseOutcome, DeviceAllocator, DeviceKey, HostAllocator, MemoryError,
+    };
+    use std::{
+        ptr::NonNull,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+
+    #[derive(Debug, Default)]
+    struct RejectLarge {
+        rejected: AtomicUsize,
+    }
+
+    impl DeviceAllocator for RejectLarge {
+        fn device(&self) -> DeviceKey {
+            HostAllocator.device()
+        }
+
+        fn allocate(&self, bytes: usize, align: usize) -> Result<NonNull<u8>, MemoryError> {
+            if bytes > 1 << 20 {
+                self.rejected.fetch_max(bytes, Ordering::Relaxed);
+                return Err(MemoryError::AllocationFailed {
+                    tier: "host",
+                    requested: bytes as u64,
+                    reason: "narrow Add test allocator refuses large requests".into(),
+                });
+            }
+            HostAllocator.allocate(bytes, align)
+        }
+
+        unsafe fn release(
+            &self,
+            ptr: NonNull<u8>,
+            bytes: usize,
+            align: usize,
+        ) -> AllocationReleaseOutcome {
+            // SAFETY: every successful allocation came from this host allocator.
+            unsafe { HostAllocator.release(ptr, bytes, align) }
+        }
+    }
+
+    let allocator = Arc::new(RejectLarge::default());
+    let cpu = Arc::new(CpuExecutionProvider::new()?.with_memory(allocator.clone())?);
+    let path = PathBuf::from(
+        std::env::var_os("NXRT_ML_DRIFT_TEST_PLUGIN").context("select the built Drift plugin")?,
+    );
+    let device = std::env::var("NXRT_ML_DRIFT_TEST_DEVICE").unwrap_or_else(|_| "metal".into());
+    let provider = strict_provider_with_cpu(&path, &device, cpu.clone())?;
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 13);
+    let rows = Dim::Symbolic(graph.intern_symbol("rows"));
+    let columns = Dim::Symbolic(graph.intern_symbol("columns"));
+    let dtype = DataType::Float16;
+    let left = graph.create_named_value("left", dtype, vec![rows, Dim::Static(1)]);
+    let right = graph.create_named_value("right", dtype, vec![Dim::Static(1), columns]);
+    let output = graph.create_named_value("output", dtype, vec![rows, columns]);
+    graph.set_inputs(vec![left, right]);
+    graph.set_outputs(vec![output]);
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "Add",
+        vec![Some(left), Some(right)],
+        vec![output],
+    ));
+    let error = match InferenceSession::builder()
+        .model_graph(graph, Arc::new(Default::default()))
+        .execution_provider(provider)
+        .cpu_fallback_provider(cpu)
+        .build()
+    {
+        Ok(mut session) => {
+            let bytes = vec![0; 65_536 * 2];
+            let left = Tensor::from_raw(dtype, vec![65_536, 1], &bytes)?;
+            let right = Tensor::from_raw(dtype, vec![1, 65_536], &bytes)?;
+            session
+                .run(&[("left", &left), ("right", &right)])
+                .expect_err("oversized narrow Add must not run")
+        }
+        Err(error) => error,
+    };
+    assert_eq!(
+        allocator.rejected.load(Ordering::Relaxed),
+        0,
+        "Native Session requested the oversized output before validating Add: {error:#}"
+    );
+    assert!(
+        format!("{error:#}").contains("GetCapability claimed no nodes"),
+        "{error:#}"
+    );
+    Ok(())
 }
 
 fn check_linear_classifier(
@@ -19056,6 +19162,14 @@ fn strict_provider(
     path: &std::path::Path,
     device: &str,
 ) -> anyhow::Result<Arc<PluginExecutionProvider>> {
+    strict_provider_with_cpu(path, device, Arc::new(CpuExecutionProvider::new()?))
+}
+
+fn strict_provider_with_cpu(
+    path: &std::path::Path,
+    device: &str,
+    cpu: Arc<CpuExecutionProvider>,
+) -> anyhow::Result<Arc<PluginExecutionProvider>> {
     Ok(Arc::new(PluginExecutionProvider::new(
         nxrt_session::plugin_interop::NativePluginSpec::host(
             path.to_path_buf(),
@@ -19065,7 +19179,7 @@ fn strict_provider(
             Default::default(),
             nxrt_session::plugin_interop::HostPluginPlacement::Exclusive,
         )?,
-        Arc::new(CpuExecutionProvider::new()?),
+        cpu,
     )?))
 }
 
