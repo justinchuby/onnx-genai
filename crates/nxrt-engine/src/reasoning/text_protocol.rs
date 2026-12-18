@@ -265,7 +265,7 @@ mod tests {
     #[test]
     fn text_controls_bind_raw_prefill_to_the_budget_and_constraint() {
         let tokenizer = Tokenizer::from_file(
-            &std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("../../tests/fixtures/tiny-llm/tokenizer.json"),
         )
         .unwrap();
