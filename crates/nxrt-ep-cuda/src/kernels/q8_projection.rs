@@ -956,6 +956,107 @@ mod tests {
         }
     }
 
+    /// Achieved weight bandwidth of a full M-row projection (`launch`:
+    /// quantize + row/tile kernel) at `Q8_PROBE_GEMV="m,k,n,format"` with
+    /// format one of q4_k, q5_k, q6_k, q8_0, q4_0. Large decode GEMVs (an LM
+    /// head) amortize launch cost; small ones need graph capture instead.
+    #[test]
+    #[ignore = "timing probe; run on an idle GPU with --ignored --nocapture"]
+    fn q8_projection_bandwidth_probe() {
+        let Some((_provider, runtime)) = crate::test_support::maybe_native_runtime() else {
+            return;
+        };
+        let spec = std::env::var("Q8_PROBE_GEMV").unwrap_or_else(|_| "1,1024,248320,q6_k".into());
+        let parts: Vec<&str> = spec.split(',').collect();
+        let (rows, k, n): (usize, usize, usize) = (
+            parts[0].parse().unwrap(),
+            parts[1].parse().unwrap(),
+            parts[2].parse().unwrap(),
+        );
+        let (format, qk, block_bytes) = match parts[3] {
+            "q4_k" => (Q8Format::Q4K, 256, 144),
+            "q5_k" => (Q8Format::Q5K, 256, 176),
+            "q6_k" => (Q8Format::Q6K, 256, 210),
+            "q8_0" => (Q8Format::Q8_0, 32, 34),
+            "q4_0" => (Q8Format::Q4_0, 32, 18),
+            other => panic!("unknown probe format {other}"),
+        };
+        let blocks = k / qk;
+        let mut packed = vec![0u8; n * blocks * block_bytes];
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        for byte in packed.iter_mut() {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            *byte = state as u8;
+        }
+        // Finite, modest f16 scales at every scale offset of each format.
+        let scale_offsets: &[usize] = match format {
+            Q8Format::Q4K | Q8Format::Q5K => &[0, 2],
+            Q8Format::Q6K => &[208],
+            _ => &[0],
+        };
+        for block in packed.chunks_exact_mut(block_bytes) {
+            for &offset in scale_offsets {
+                block[offset..offset + 2].copy_from_slice(&0x2c00u16.to_ne_bytes());
+            }
+        }
+        let activation: Vec<u8> = (0..rows * k)
+            .flat_map(|i| ((i % 97) as f32 / 50.0 - 0.9).to_ne_bytes())
+            .collect();
+        let alloc = |bytes: &[u8]| {
+            let ptr = runtime.alloc_raw(bytes.len()).unwrap();
+            // SAFETY: the fresh allocation covers `bytes`.
+            unsafe { runtime.htod(bytes, ptr).unwrap() };
+            ptr
+        };
+        let (activation_ptr, packed_ptr) = (alloc(&activation), alloc(&packed));
+        let layout = Q8Layout::new(format, rows, k).unwrap();
+        let workspace = runtime.alloc_raw(layout.total).unwrap();
+        let output = runtime.alloc_raw(rows * n * 4).unwrap();
+        let tensor_cores = runtime.capabilities().arch_tier().has_tensor_cores();
+        let run = |iterations: usize| {
+            for _ in 0..iterations {
+                launch(
+                    &runtime,
+                    &Q8Projection {
+                        format,
+                        activation: activation_ptr,
+                        packed: packed_ptr,
+                        bias: 0,
+                        output,
+                        workspace,
+                        layout,
+                        status: workspace,
+                        status_override: 0,
+                        rows,
+                        k,
+                        n,
+                        tensor_cores,
+                    },
+                )
+                .unwrap();
+            }
+            runtime.drain_for_unmap().unwrap();
+        };
+        run(10);
+        let iterations = 50;
+        let start = std::time::Instant::now();
+        run(iterations);
+        let us = start.elapsed().as_secs_f64() * 1e6 / iterations as f64;
+        let gbps = packed.len() as f64 / (us * 1e-6) / 1e9;
+        eprintln!(
+            "q8 projection {format:?} M={rows} K={k} N={n}: {us:.1} us/call, {gbps:.0} GB/s weights ({:.1} MB)",
+            packed.len() as f64 / 1e6
+        );
+        // SAFETY: every allocation is live and unused from here on.
+        unsafe {
+            for ptr in [activation_ptr, packed_ptr, workspace, output] {
+                runtime.free_raw(ptr).unwrap();
+            }
+        }
+    }
+
     /// Tensor-core tile throughput at a MoE prefill projection shape
     /// (M=2048, K=2048, N=1792, Q4_K). `Q8_PROBE_DEFINES` (comma-separated)
     /// prepends `#define`s to compile an experiment variant.
