@@ -1938,13 +1938,23 @@ impl Executor {
                         "device graph capture completed without an installation token".into(),
                     )
                 })?;
+                let requirement = match self.provider_artifacts.captured_requirement() {
+                    Ok(requirement) => requirement,
+                    Err(error) => {
+                        return match self.reset_device_graph() {
+                            Ok(_) => Err(error.into()),
+                            Err(reset) => Err(SessionError::Internal(format!(
+                                "device graph capture could not retain provider artifacts: {error}; resetting the incomplete capture also failed: {reset}"
+                            ))),
+                        };
+                    }
+                };
                 for binding in bindings.iter_mut() {
                     // SAFETY: this installation token belongs to the graph just
                     // captured against these bindings.
                     unsafe { binding.set_device_graph_token(token) };
                 }
-                let requirement = self.provider_artifacts.captured_requirement();
-                self.cap_mut().provider_artifact_requirement = requirement;
+                self.cap_mut().provider_artifact_requirement = Some(requirement);
                 self.cap_mut().device_graph_signature = Some(Self::binding_signature(bindings));
                 Ok(DeviceGraphCaptureResult::Captured(tensors))
             }
@@ -2007,8 +2017,12 @@ impl Executor {
             self.reset_device_graph()?;
             return Ok(false);
         };
+        let exact_requirement = self.cap().provider_artifact_requirement.as_ref().ok_or_else(
+            || SessionError::Internal(
+                "device graph has no captured provider-artifact requirement; retire and recapture the graph".into(),
+            ),
+        )?;
         if single_graph {
-            let exact_requirement = &self.cap().provider_artifact_requirement;
             let artifact_use = self
                 .provider_artifacts
                 .acquire_use(Some(exact_requirement))?;
@@ -2040,9 +2054,9 @@ impl Executor {
             validation?;
             return Ok(true);
         }
+        let artifact_requirement = exact_requirement.clone();
         let validation_submission =
             self.begin_device_validation_submission_for_bindings(bindings)?;
-        let artifact_requirement = self.cap().provider_artifact_requirement.clone();
         let external = self.prepare_external_bindings(bindings)?;
         let result = self.run_scoped_mode::<&Tensor>(
             &[],
@@ -2088,7 +2102,7 @@ impl Executor {
         if token.is_some() {
             let cap = self.cap_mut();
             cap.device_graph_token = None;
-            cap.provider_artifact_requirement = CapturedProviderArtifactRequirement::Uncaptured;
+            cap.provider_artifact_requirement = None;
             cap.device_graph_signature = None;
             cap.capture_schedule = None;
             cap.capture_cf_shapes.clear();

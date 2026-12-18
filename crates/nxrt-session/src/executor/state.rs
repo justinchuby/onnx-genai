@@ -57,7 +57,7 @@ pub(crate) struct SlotCaptureState {
     /// Exact provider installation token for this executor/slot.
     pub(super) device_graph_token: Option<DeviceGraphToken>,
     /// Exact provider-artifact requirement captured with this graph.
-    pub(super) provider_artifact_requirement: CapturedProviderArtifactRequirement,
+    pub(super) provider_artifact_requirement: Option<CapturedProviderArtifactRequirement>,
     /// Binding signature (I/O name + dtype + physical shape + device ptr) the
     /// installed graph for this slot was captured under; a replay whose bindings
     /// differ retires the graph. `None` when no device graph is installed.

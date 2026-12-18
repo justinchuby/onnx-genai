@@ -952,7 +952,7 @@ impl Executor {
                 }
             }
             cap.device_graph_signature = None;
-            cap.provider_artifact_requirement = CapturedProviderArtifactRequirement::Uncaptured;
+            cap.provider_artifact_requirement = None;
         }
         if graphs_reset
             && let Err(error) = cleanup_provider_call(
@@ -1175,14 +1175,12 @@ impl Executor {
         &mut self,
         visitor: &mut StateVisitor<'_>,
     ) -> Result<()> {
-        self.node_state_scope.ensure_inventory()?;
         Ok(self.node_state_scope.visit_live(visitor)?)
     }
     pub(crate) fn visit_initial_node_execution_states(
         &self,
         visitor: &mut StateVisitor<'_>,
     ) -> Result<()> {
-        self.node_state_scope.ensure_inventory()?;
         Ok(self.node_state_scope.visit_initial(&self.graph, visitor)?)
     }
 }

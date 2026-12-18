@@ -100,56 +100,24 @@ pub fn record_cleanup_error(first: &mut Option<EpError>, error: EpError) {
 }
 
 #[derive(Clone)]
-pub struct ProviderArtifactRequirement {
-    config: ExecutorArtifactConfig,
-    state: Arc<dyn nxrt_ep_api::executor_artifacts::ExecutorArtifactRequirementState>,
-}
+struct ProviderArtifactRequirement(
+    Arc<dyn nxrt_ep_api::executor_artifacts::ExecutorArtifactRequirementState>,
+);
 
 impl std::fmt::Debug for ProviderArtifactRequirement {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("ProviderArtifactRequirement")
-            .field("provider", &self.config.provider().get())
-            .field("executor", &self.config.executor().get())
-            .field("generation", &self.config.generation().get())
             .finish_non_exhaustive()
     }
 }
 
-impl ProviderArtifactRequirement {
-    fn new(
-        config: ExecutorArtifactConfig,
-        state: Arc<dyn nxrt_ep_api::executor_artifacts::ExecutorArtifactRequirementState>,
-    ) -> Self {
-        Self { config, state }
-    }
-
-    fn acquire_use(
-        &self,
-        config: ExecutorArtifactConfig,
-    ) -> Result<Box<dyn nxrt_ep_api::executor_artifacts::ExecutorArtifactUseGuard>> {
-        if self.config != config {
-            return Err(RuntimeError::Internal(format!(
-                "baked provider-artifact requirement names provider {} executor {} generation {}, \
-                 but the active private session scope is provider {} executor {} generation {}",
-                self.config.provider().get(),
-                self.config.executor().get(),
-                self.config.generation().get(),
-                config.provider().get(),
-                config.executor().get(),
-                config.generation().get(),
-            )));
-        }
-        self.state.acquire_use().map_err(Into::into)
-    }
-}
-
-#[derive(Clone, Debug, Default)]
-pub enum CapturedProviderArtifactRequirement {
-    #[default]
-    Uncaptured,
-    NeverInstalled,
-    Required(ProviderArtifactRequirement),
+/// The exact requirement, including a certified absence of a lease, baked
+/// into a capture after its provider artifacts completed finalization.
+#[derive(Clone, Debug)]
+pub struct CapturedProviderArtifactRequirement {
+    config: ExecutorArtifactConfig,
+    requirement: Option<ProviderArtifactRequirement>,
 }
 
 #[derive(Clone, Debug)]
@@ -304,9 +272,7 @@ impl ProviderArtifactReadiness {
                                     route_residency: ExecutorRouteResidency::Required {
                                         owner: executor,
                                     },
-                                    requirement: Some(ProviderArtifactRequirement::new(
-                                        config, state,
-                                    )),
+                                    requirement: Some(ProviderArtifactRequirement(state)),
                                 },
                                 Ok(None) => ProviderArtifactOutcome::Failed(format!(
                                     "{} reported required artifacts for executor {} generation {}, \
@@ -340,28 +306,38 @@ impl ProviderArtifactReadiness {
     /// finalization or baked into a captured graph.
     fn acquire_use(
         &self,
-        ep: &dyn ExecutionProvider,
+        provider: &str,
         config: ExecutorArtifactConfig,
         exact_requirement: Option<&CapturedProviderArtifactRequirement>,
     ) -> Result<Option<Box<dyn nxrt_ep_api::executor_artifacts::ExecutorArtifactUseGuard>>> {
-        self.require_complete(ep.name(), config.executor())?;
-        let current = match &self.outcome {
-            ProviderArtifactOutcome::Complete { requirement, .. } => requirement.as_ref(),
-            _ => None,
-        };
-        let requirement = match exact_requirement {
-            None => current,
-            Some(CapturedProviderArtifactRequirement::NeverInstalled) => None,
-            Some(CapturedProviderArtifactRequirement::Required(requirement)) => Some(requirement),
-            Some(CapturedProviderArtifactRequirement::Uncaptured) => {
+        self.require_complete(provider, config.executor())?;
+        let current = self.requirement();
+        let requirement = if let Some(captured) = exact_requirement {
+            if captured.config != config {
+                return Err(RuntimeError::Internal(format!(
+                    "baked provider-artifact requirement names provider {} executor {} generation {}, \
+                     but the active private session scope is provider {} executor {} generation {}",
+                    captured.config.provider().get(),
+                    captured.config.executor().get(),
+                    captured.config.generation().get(),
+                    config.provider().get(),
+                    config.executor().get(),
+                    config.generation().get(),
+                )));
+            }
+            if captured.requirement.is_none() && current.is_some() {
                 return Err(RuntimeError::Internal(
-                    "device graph has no captured provider-artifact requirement".into(),
+                    "device graph was captured without a provider-artifact lease, but the active scope now requires one; retire and recapture the graph".into(),
                 ));
             }
+            captured.requirement.as_ref()
+        } else {
+            current
         };
         requirement
-            .map(|requirement| requirement.acquire_use(config))
+            .map(|requirement| requirement.0.acquire_use())
             .transpose()
+            .map_err(Into::into)
     }
 
     fn requirement(&self) -> Option<&ProviderArtifactRequirement> {
@@ -371,11 +347,16 @@ impl ProviderArtifactReadiness {
         }
     }
 
-    fn captured_requirement(&self) -> CapturedProviderArtifactRequirement {
-        match self.requirement() {
-            Some(requirement) => CapturedProviderArtifactRequirement::Required(requirement.clone()),
-            None => CapturedProviderArtifactRequirement::NeverInstalled,
-        }
+    fn captured_requirement(
+        &self,
+        provider: &str,
+        config: ExecutorArtifactConfig,
+    ) -> Result<CapturedProviderArtifactRequirement> {
+        self.require_complete(provider, config.executor())?;
+        Ok(CapturedProviderArtifactRequirement {
+            config,
+            requirement: self.requirement().cloned(),
+        })
     }
 
     fn require_complete(&self, provider: &str, executor: ExecutorInstanceId) -> Result<()> {
@@ -588,27 +569,24 @@ impl ArtifactBuildTransaction {
         }
     }
 
+    /// Transfer the exact scope or roll it back. If handoff and rollback both
+    /// fail, quarantine the unpublished runtime's buffers before dropping it.
     pub fn finish<T, E: From<RuntimeError>>(
         mut self,
         result: std::result::Result<T, E>,
         artifacts: impl FnOnce(&mut T) -> &mut CompiledProviderArtifacts,
+        quarantine: impl FnOnce(&mut T),
     ) -> std::result::Result<T, ArtifactBuildFailure<E>> {
         let build = match result {
             Ok(mut selected) => {
-                let owner = artifacts(&mut selected);
-                if self.active
-                    && self.issued_compiled_owner
-                    && Arc::ptr_eq(&self.authority, &owner.authority)
-                {
-                    self.active = false;
-                    owner.committed = true;
-                    return Ok(selected);
-                }
-                let build = RuntimeError::Internal(
-                    "selected runtime does not own this build's active artifact scope; discard it and rebuild with the original provider transaction".into(),
-                )
-                .into();
+                let build = match self.commit(artifacts(&mut selected)) {
+                    Ok(()) => return Ok(selected),
+                    Err(error) => error.into(),
+                };
                 let rollback = self.abort().err();
+                if rollback.is_some() {
+                    quarantine(&mut selected);
+                }
                 drop(selected);
                 return Err(ArtifactBuildFailure { build, rollback });
             }
@@ -618,6 +596,24 @@ impl ArtifactBuildTransaction {
             build,
             rollback: self.abort().err(),
         })
+    }
+
+    fn commit(&mut self, owner: &mut CompiledProviderArtifacts) -> Result<()> {
+        if let Some(source) = self.deferred_buffer_cleanup_error.take() {
+            return Err(RuntimeError::ArtifactCommitCleanupFailed { source });
+        }
+        if !self.active
+            || !self.issued_compiled_owner
+            || !Arc::ptr_eq(&self.authority, &owner.authority)
+        {
+            return Err(RuntimeError::Internal(
+                "selected runtime does not own this build's active artifact scope; discard it and rebuild with the original provider transaction".into(),
+            ));
+        }
+        let _active_build = self.authority.active_build()?;
+        self.active = false;
+        owner.committed = true;
+        Ok(())
     }
 }
 
@@ -685,14 +681,18 @@ impl CompiledProviderArtifacts {
             .then(|| self.authority.active_build())
             .transpose()?;
         self.readiness.acquire_use(
-            self.authority.ep.as_ref(),
+            self.authority.ep.name(),
             self.authority.config,
             exact_requirement,
         )
     }
 
-    pub fn captured_requirement(&self) -> CapturedProviderArtifactRequirement {
-        self.readiness.captured_requirement()
+    pub fn captured_requirement(&self) -> Result<CapturedProviderArtifactRequirement> {
+        let _active_build = (!self.committed)
+            .then(|| self.authority.active_build())
+            .transpose()?;
+        self.readiness
+            .captured_requirement(self.authority.ep.name(), self.authority.config)
     }
 
     pub fn route_residency(&self) -> Result<ExecutorRouteResidency> {
@@ -764,14 +764,22 @@ mod initial_artifact_boundary_tests {
             ExecutorArtifactConfig::issue(policy, executor).expect("first artifact generation");
         let second =
             ExecutorArtifactConfig::issue(policy, executor).expect("second artifact generation");
-        let requirement = ProviderArtifactRequirement::new(first, Arc::new(Requirement));
+        let readiness = ProviderArtifactReadiness {
+            outcome: ProviderArtifactOutcome::Complete {
+                route_residency: ExecutorRouteResidency::Required { owner: executor },
+                requirement: Some(ProviderArtifactRequirement(Arc::new(Requirement))),
+            },
+            ..Default::default()
+        };
+        let requirement = readiness.captured_requirement("test", first).unwrap();
 
         drop(
-            requirement
-                .acquire_use(first)
-                .expect("exact baked generation acquires"),
+            readiness
+                .acquire_use("test", first, Some(&requirement))
+                .expect("exact baked generation acquires")
+                .expect("required capture has a lease"),
         );
-        let error = match requirement.acquire_use(second) {
+        let error = match readiness.acquire_use("test", second, Some(&requirement)) {
             Ok(_) => panic!("another generation cannot reuse the baked requirement"),
             Err(error) => error,
         };
@@ -789,6 +797,54 @@ mod initial_artifact_boundary_tests {
             error
                 .to_string()
                 .contains(&second.generation().get().to_string())
+        );
+    }
+
+    #[test]
+    fn lease_free_capture_is_minted_only_for_a_ready_scope_and_cannot_bypass_a_lease() {
+        let policy = ExecutorArtifactPolicy::new(
+            ExecutorArtifactProviderId::from_raw(17),
+            nxrt_ir::DeviceId::cuda(0),
+            ExecutorRouteResidencyConfig::Enabled,
+        );
+        let executor = issue_executor_instance_id().unwrap();
+        let config = ExecutorArtifactConfig::issue(policy, executor).unwrap();
+        let other_generation = ExecutorArtifactConfig::issue(policy, executor).unwrap();
+        let mut readiness = ProviderArtifactReadiness::default();
+        assert!(matches!(
+            readiness.captured_requirement("test", config),
+            Err(RuntimeError::ExecutionProviderArtifactsPending { .. })
+        ));
+        readiness.outcome = ProviderArtifactOutcome::Complete {
+            route_residency: ExecutorRouteResidency::Declined,
+            requirement: None,
+        };
+        let captured = readiness.captured_requirement("test", config).unwrap();
+        assert!(
+            readiness
+                .acquire_use("test", config, Some(&captured))
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            readiness
+                .acquire_use("test", other_generation, Some(&captured))
+                .is_err()
+        );
+        readiness.outcome = ProviderArtifactOutcome::Complete {
+            route_residency: ExecutorRouteResidency::Required { owner: executor },
+            requirement: Some(ProviderArtifactRequirement(Arc::new(Requirement))),
+        };
+        assert!(
+            readiness
+                .acquire_use("test", config, Some(&captured))
+                .is_err()
+        );
+        assert!(
+            readiness
+                .acquire_use("test", config, None)
+                .unwrap()
+                .is_some()
         );
     }
 

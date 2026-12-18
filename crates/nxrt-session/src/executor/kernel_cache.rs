@@ -971,6 +971,35 @@ impl GraphRebindContext {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn graph_rebind_context_rejects_a_new_generation_of_the_same_executor() {
+    let provider = auto_detect_cpu_ep().unwrap();
+    let mut transaction = ArtifactBuildTransaction::begin(provider.clone()).unwrap();
+    let first = transaction.scope();
+    transaction.rebind(provider.clone()).unwrap();
+    let second = transaction.scope();
+    assert_eq!(first.executor(), second.executor());
+    assert_eq!(first.provider(), second.provider());
+    assert_ne!(first.generation(), second.generation());
+
+    let graph = Graph::new();
+    let node = Node::new(NodeId(0), "Relu", vec![], vec![]);
+    let request = nxrt_ep_api::GraphKernelRequest {
+        initializer_resolver: None,
+        execution_resources: None,
+        scope: nxrt_ep_api::GraphKernelScope::Unscoped,
+        graph: &graph,
+        node: &node,
+        inputs: &[],
+    };
+    let context =
+        |scope| GraphRebindContext::new(&request, scope, provider.as_ref(), 17, &[], &[], &[]);
+    let old = context(first);
+    assert!(old.matches(&context(first)));
+    assert!(!old.matches(&context(second)));
+}
+
 pub(super) struct CachedKernel {
     kernel: Box<dyn Kernel>,
     graph_rebind: Option<Box<GraphRebindContext>>,

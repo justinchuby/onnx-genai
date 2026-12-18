@@ -45,6 +45,11 @@ pub enum RuntimeError {
         readiness_epoch: u64,
         reason: String,
     },
+    #[error("cannot commit provider artifacts after staged buffer cleanup failed: {source}")]
+    ArtifactCommitCleanupFailed {
+        #[source]
+        source: EpError,
+    },
     #[error("internal executor error: {0}")]
     Internal(String),
     #[error(transparent)]

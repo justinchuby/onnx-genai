@@ -287,6 +287,11 @@ impl NodeStateScope {
         Ok(())
     }
     pub fn visit_live(&self, visitor: &mut StateVisitor<'_>) -> Result<()> {
+        self.ensure_inventory()?;
+        self.visit_live_admitted(visitor)
+    }
+
+    fn visit_live_admitted(&self, visitor: &mut StateVisitor<'_>) -> Result<()> {
         let states = self.registry.states.lock().map_err(|_| RuntimeError::Internal(
             "logical semantic-state registry is poisoned; reload the session before capture or restore".into()))?;
         for (&node, state) in states.iter() {
@@ -303,11 +308,16 @@ impl NodeStateScope {
         }
         drop(states);
         for child in self.children.values() {
-            child.visit_live(visitor)?;
+            child.visit_live_admitted(visitor)?;
         }
         Ok(())
     }
     pub fn visit_initial(&self, graph: &Graph, visitor: &mut StateVisitor<'_>) -> Result<()> {
+        self.ensure_inventory()?;
+        self.visit_initial_admitted(graph, visitor)
+    }
+
+    fn visit_initial_admitted(&self, graph: &Graph, visitor: &mut StateVisitor<'_>) -> Result<()> {
         let states = self.registry.states.lock().map_err(|_| RuntimeError::Internal(
             "logical semantic-state registry is poisoned; reload the session before initial capture".into()))?;
         for &node in states.keys() {
@@ -347,7 +357,7 @@ impl NodeStateScope {
                     key.0.0, key.1
                 ))
             })?;
-            child.visit_initial(graph, visitor)?;
+            child.visit_initial_admitted(graph, visitor)?;
         }
         Ok(())
     }

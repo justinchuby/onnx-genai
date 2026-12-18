@@ -1179,7 +1179,11 @@ impl Executor {
         .and_then(|prepared| {
             Self::build_prepared_graph(prepared, instance_id, &mut artifact_transaction)
         });
-        match artifact_transaction.finish(build, |exec| &mut exec.provider_artifacts) {
+        match artifact_transaction.finish(
+            build,
+            |exec| &mut exec.provider_artifacts,
+            |exec| exec.resource_ownership = ExecutorResourceOwnership::QuarantinedBuild,
+        ) {
             Ok(mut exec) => {
                 exec.resource_ownership = ExecutorResourceOwnership::Live;
                 Ok(exec)

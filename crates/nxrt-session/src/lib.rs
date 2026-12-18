@@ -373,6 +373,11 @@ mod error {
             readiness_epoch: u64,
             reason: String,
         },
+        #[error("cannot commit provider artifacts after staged buffer cleanup failed: {source}")]
+        ArtifactCommitCleanupFailed {
+            #[source]
+            source: nxrt_ep_api::EpError,
+        },
 
         #[error(
             "session build failed: {build}; exact provider-artifact rollback also failed: \
@@ -588,6 +593,9 @@ mod error {
                     readiness_epoch,
                     reason,
                 },
+                E::ArtifactCommitCleanupFailed { source } => {
+                    Self::ArtifactCommitCleanupFailed { source }
+                }
                 E::Internal(reason) => Self::Internal(reason),
                 E::Ep(source) => Self::Ep(source),
             }

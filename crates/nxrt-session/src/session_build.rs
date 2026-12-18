@@ -571,7 +571,10 @@ pub(crate) fn build_logical_child_with_heterogeneous_enabled(
         crate::SessionRuntimePolicy::default(),
         true,
     )?;
-    Ok((exec, parent_scope.ensure_inventory().map_err(Into::into)))
+    let inventory = parent_scope.visit_live(&mut |_, _| {
+        panic!("a partially admitted provider inventory must not lend a node state");
+    });
+    Ok((exec, inventory.map_err(Into::into)))
 }
 
 #[allow(

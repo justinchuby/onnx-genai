@@ -258,6 +258,9 @@ struct DeferredValidationEp {
     return_foreign_config_device: Arc<AtomicBool>,
     return_foreign_artifact_finalization: Arc<AtomicBool>,
     replay_artifact_finalization: Arc<AtomicBool>,
+    panic_artifact_inspection: AtomicBool,
+    artifact_drains: AtomicUsize,
+    fail_artifact_drain: AtomicBool,
     artifact_finalization_cache: Arc<std::sync::Mutex<Option<ExecutorArtifactReport>>>,
     route_boundary_executors: Arc<std::sync::Mutex<Vec<ExecutorInstanceId>>>,
     route_lifecycle_events: Arc<std::sync::Mutex<Vec<&'static str>>>,
@@ -325,6 +328,9 @@ impl DeferredValidationEp {
             return_foreign_config_device: Arc::new(AtomicBool::new(false)),
             return_foreign_artifact_finalization: Arc::new(AtomicBool::new(false)),
             replay_artifact_finalization: Arc::new(AtomicBool::new(false)),
+            panic_artifact_inspection: AtomicBool::new(false),
+            artifact_drains: AtomicUsize::new(0),
+            fail_artifact_drain: AtomicBool::new(false),
             artifact_finalization_cache: Arc::new(std::sync::Mutex::new(None)),
             route_boundary_executors: Arc::new(std::sync::Mutex::new(Vec::new())),
             route_lifecycle_events: Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -752,6 +758,10 @@ impl ExecutionProvider for DeferredValidationEp {
         _graph: &Graph,
         _banks: &[nxrt_ep_api::FinalizedExpertBank],
     ) -> nxrt_ep_api::Result<ExecutorArtifactReport> {
+        assert!(
+            !self.panic_artifact_inspection.load(Ordering::Relaxed),
+            "injected panic during artifact inspection"
+        );
         if self
             .return_foreign_artifact_finalization
             .load(Ordering::Relaxed)
@@ -800,6 +810,22 @@ impl ExecutionProvider for DeferredValidationEp {
                     as Arc<dyn nxrt_ep_api::executor_artifacts::ExecutorArtifactRequirementState>
             }))
     }
+
+    fn drain_executor_artifacts(
+        &self,
+        _: nxrt_ep_api::executor_artifacts::ExecutorArtifactProviderId,
+        _: ExecutorInstanceId,
+        _: ExecutorArtifactGeneration,
+    ) -> nxrt_ep_api::Result<()> {
+        self.artifact_drains.fetch_add(1, Ordering::Relaxed);
+        if self.fail_artifact_drain.load(Ordering::Relaxed) {
+            Err(EpError::KernelFailed(
+                "injected artifact drain failure".into(),
+            ))
+        } else {
+            Ok(())
+        }
+    }
 }
 
 #[test]
@@ -813,6 +839,58 @@ fn aborted_transaction_cannot_publish_its_prepared_artifacts() {
         .unwrap_err();
     assert!(error.to_string().contains("already retired this scope"));
     assert!(ep.artifact_finalization_cache.lock().unwrap().is_none());
+}
+
+#[test]
+fn poisoned_or_cleanup_failed_build_cannot_commit_artifact_owner() {
+    for panic in [true, false] {
+        let ep = Arc::new(DeferredValidationEp::new());
+        let (mut transaction, mut artifacts) = test_artifact_owner(ep.clone());
+        if panic {
+            ep.panic_artifact_inspection.store(true, Ordering::Relaxed);
+            assert!(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    artifacts.finalize_if_needed(&Graph::new(), &[])
+                }))
+                .is_err()
+            );
+        } else {
+            transaction.record_buffer_cleanup_error(EpError::KernelFailed(
+                "injected staged buffer cleanup failure".into(),
+            ));
+            ep.fail_artifact_drain.store(true, Ordering::Relaxed);
+        }
+        let result: nxrt_executor::RuntimeResult<_> = Ok(artifacts);
+        let mut quarantined = false;
+        let failure = match transaction.finish(
+            result,
+            |artifacts| artifacts,
+            |_| {
+                quarantined = true;
+            },
+        ) {
+            Ok(_) => panic!("a failed build must not commit"),
+            Err(failure) => failure,
+        };
+        if panic {
+            assert!(failure.build.to_string().contains("panicked during build"));
+            assert!(failure.rollback.is_none());
+        } else {
+            assert!(matches!(
+                failure.build,
+                nxrt_executor::RuntimeError::ArtifactCommitCleanupFailed { .. }
+            ));
+            assert!(
+                failure
+                    .rollback
+                    .unwrap()
+                    .to_string()
+                    .contains("injected artifact drain failure")
+            );
+        }
+        assert_eq!(quarantined, !panic);
+        assert_eq!(ep.artifact_drains.load(Ordering::Relaxed), 1);
+    }
 }
 
 #[test]

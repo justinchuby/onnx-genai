@@ -146,6 +146,7 @@ fn map_session_error(err: &SessionError) -> OrtErrorCode {
         | E::OrderedProviderDeclined { .. }
         | E::ExecutionProviderArtifactsPending { .. }
         | E::ExecutionProviderArtifactFinalizationFailed { .. }
+        | E::ArtifactCommitCleanupFailed { .. }
         | E::ExecutionProviderArtifactRollbackFailed { .. }
         | E::Tensor(nxrt_session::TensorError::DeviceBindingRollbackFailed { .. }) => OrtErrorCode::EpFail,
         // The graph carries a per-node opset the ONNX format cannot represent,
@@ -1262,6 +1263,12 @@ mod tests {
                 executor: 7,
                 readiness_epoch: 2,
                 reason: "injected failure".into(),
+            }),
+            OrtErrorCode::EpFail
+        );
+        assert_eq!(
+            map_session_error(&E::ArtifactCommitCleanupFailed {
+                source: nxrt_ep_api::EpError::KernelFailed("staged buffer cleanup failed".into()),
             }),
             OrtErrorCode::EpFail
         );
