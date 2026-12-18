@@ -326,6 +326,16 @@ impl CudaRewriteTarget {
             Self::OrtPlugin => MICROSOFT_DOMAIN,
         }
     }
+
+    fn stamp(self, node: &mut Node, op: &'static str) {
+        match self {
+            Self::Standalone => StandaloneCudaRewrite::stamp(node, op),
+            Self::OrtPlugin => {
+                node.op_type = op.into();
+                node.set_domain(MICROSOFT_DOMAIN);
+            }
+        }
+    }
 }
 
 /// Lower a closed `x * Sigmoid(x)` pair while preserving both narrow stores.
@@ -334,6 +344,8 @@ struct CudaSiluFusion(CudaRewriteTarget);
 /// In-memory marker only for ORT's internal rewrite checkpoint: it requires
 /// an advertised schema and shape plan, so it still uses the contrib spelling.
 pub(crate) struct OrtDecomposedSilu;
+
+pub(crate) struct OrtDecomposedBiasGelu;
 
 /// A CUDA-private node is executable only as the product of a native rewrite.
 pub(crate) struct StandaloneCudaRewrite {
@@ -4463,8 +4475,8 @@ impl OptimizationPass for CudaFusedGemmFusion {
         "CudaFusedGemmFusion"
     }
 
-    fn run(&self, graph: &mut Graph, _ctx: &PassContext) -> OptimizerResult<()> {
-        if !fused_gemm_fusion_enabled() {
+    fn run(&self, graph: &mut Graph, ctx: &PassContext) -> OptimizerResult<()> {
+        if ctx.requires_serializable_graph() || !fused_gemm_fusion_enabled() {
             return Ok(());
         }
         let domain = self.0.domain();
@@ -4495,7 +4507,7 @@ impl OptimizationPass for CudaFusedGemmFusion {
                 let name = graph.node(plan.replace_node).name.clone();
                 let mut replacement = plan.replacement;
                 replacement.name = name;
-                replacement.set_domain(domain);
+                self.0.stamp(&mut replacement, "FusedGemm");
                 graph.replace_node(plan.replace_node, replacement);
                 for id in plan.remove_nodes {
                     graph.remove_node(id);
@@ -4526,7 +4538,7 @@ impl OptimizationPass for CudaFusedGemmFusion {
                 let name = graph.node(plan.replace_node).name.clone();
                 let mut replacement = plan.replacement;
                 replacement.name = name;
-                replacement.set_domain(domain);
+                self.0.stamp(&mut replacement, "FusedMatMulBias");
                 graph.replace_node(plan.replace_node, replacement);
                 for id in plan.remove_nodes {
                     graph.remove_node(id);
@@ -4612,7 +4624,10 @@ impl OptimizationPass for CudaBiasGeluFusion {
         "CudaBiasGeluFusion"
     }
 
-    fn run(&self, graph: &mut Graph, _ctx: &PassContext) -> OptimizerResult<()> {
+    fn run(&self, graph: &mut Graph, ctx: &PassContext) -> OptimizerResult<()> {
+        if ctx.requires_serializable_graph() {
+            return Ok(());
+        }
         let domain = self.0.domain();
         let changed = BIAS_GELU.rewrite(
             graph,
@@ -4632,7 +4647,10 @@ impl OptimizationPass for CudaBiasGeluFusion {
                     vec![Some(plan.x), Some(plan.bias)],
                     vec![plan.out],
                 );
-                fused.set_domain(domain);
+                self.0.stamp(&mut fused, plan.fused_op);
+                if matches!(self.0, CudaRewriteTarget::OrtPlugin) {
+                    fused.set_runtime_artifact(Arc::new(OrtDecomposedBiasGelu));
+                }
                 fused.name = name;
                 graph.replace_node(plan.gelu_id, fused);
                 graph.remove_node(plan.add_id);
@@ -4680,12 +4698,10 @@ fn plan_cuda_bias_gelu(
     }
     let x_shape = graph.value(x).tensor_shape()?;
     let bias_shape = graph.value(bias).tensor_shape()?;
-    let last_dim = *x_shape.last()?;
-    // `BiasGelu` / `FastGelu` broadcast a 1-D `[width]` bias over the last dim
-    // of `X`; require `bias` to be 1-D and strictly match `X`'s last dim.
-    if bias_shape.len() != 1 || bias_shape[0] != last_dim || x_shape.len() < 2 {
+    if x_shape.len() < 2 {
         return None;
     }
+    let last_dim = crate::kernels::fused_gelu::last_axis_bias_width(x_shape, bias_shape)?;
     if matches!(last_dim, Dim::Static(0)) {
         return None;
     }
@@ -9655,6 +9671,16 @@ mod tests {
         assert!(!graph.opset_imports().contains_key(CUDA_DOMAIN));
 
         guard.set(FUSED_GEMM_FUSION_ENABLE_ENV, "1");
+        let mut portable = graph.clone();
+        let export_context = PassContext::new().with_serializable_graph();
+        CudaFusedGemmFusion(CudaRewriteTarget::Standalone)
+            .run(&mut portable, &export_context)
+            .unwrap();
+        CudaBiasGeluFusion(CudaRewriteTarget::Standalone)
+            .run(&mut portable, &export_context)
+            .unwrap();
+        assert_eq!(portable.num_nodes(), 9);
+        assert!(!portable.opset_imports().contains_key(CUDA_DOMAIN));
         for (target, domain, excluded_domain) in [
             (CudaRewriteTarget::Standalone, CUDA_DOMAIN, MICROSOFT_DOMAIN),
             (CudaRewriteTarget::OrtPlugin, MICROSOFT_DOMAIN, CUDA_DOMAIN),
@@ -9679,6 +9705,10 @@ mod tests {
                 assert_eq!(graph.effective_opset(node), Some(1));
                 assert!(node.input_values().eq(inputs));
                 assert!(node.attributes.is_empty());
+                assert_eq!(
+                    StandaloneCudaRewrite::matches(node),
+                    matches!(target, CudaRewriteTarget::Standalone)
+                );
             }
             graph.validate().unwrap();
         }

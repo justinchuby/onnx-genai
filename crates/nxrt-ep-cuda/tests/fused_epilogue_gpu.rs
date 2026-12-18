@@ -290,6 +290,19 @@ fn fused_matmul_bias_matches_matmul_then_bias() {
 )]
 #[test]
 fn private_gemm_epilogues_match_contrib_dispatch_bit_for_bit() {
+    const ENABLE: &str = "ONNX_GENAI_CUDA_ENABLE_FUSED_GEMM_FUSION";
+    if std::env::var(ENABLE).ok().as_deref() != Some("1") {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "private_gemm_epilogues_match_contrib_dispatch_bit_for_bit",
+            ])
+            .env(ENABLE, "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
     let ep = require_cuda();
     let a = [0.5, -1.0, 2.0, 1.5, 0.25, -0.75];
     let b = [1.0, 0.5, -2.0, -1.0, 3.0, 0.25, 2.0, -0.5, 1.25];
@@ -300,11 +313,67 @@ fn private_gemm_epilogues_match_contrib_dispatch_bit_for_bit() {
         assert!(expected.iter().all(|v| v.is_finite()));
         assert!(expected.iter().any(|&v| v != 0.0));
 
-        let mut private = contrib.clone();
-        let mut node = private.node(node_id).clone();
+        let mut node = contrib.node(node_id).clone();
         node.set_domain("pkg.nxrt._private.cuda");
-        private.ensure_opset_import(node.domain(), 1);
-        let private_id = private.replace_node(node_id, node);
+        assert!(
+            !ep.supports_op(
+                &node,
+                1,
+                &[
+                    static_shape([2, 3]),
+                    static_shape([3, 3]),
+                    static_shape([3])
+                ],
+                &[DataType::Float32; 3],
+                &[],
+            )
+            .is_supported()
+        );
+        assert!(
+            ep.get_kernel(&node, &[vec![2, 3], vec![3, 3], vec![3]], 1)
+                .is_err()
+        );
+
+        let mut private = contrib.clone();
+        private.set_opset_import("", 20);
+        let y = private.outputs()[0];
+        let [a_id, b_id, bias_id] = private.node(node_id).inputs() else {
+            panic!("expected inputs A, B and bias");
+        };
+        let (a_id, b_id, bias_id) = (*a_id, *b_id, *bias_id);
+        private.remove_node(node_id);
+        let mm = private.create_value(DataType::Float32, static_shape([2, 3]));
+        private.insert_node(Node::new(NodeId(0), "MatMul", vec![a_id, b_id], vec![mm]));
+        let sum = if op == "FusedGemm" {
+            private.create_value(DataType::Float32, static_shape([2, 3]))
+        } else {
+            y
+        };
+        private.insert_node(Node::new(
+            NodeId(0),
+            "Add",
+            vec![Some(mm), bias_id],
+            vec![sum],
+        ));
+        if sum != y {
+            private.insert_node(Node::new(NodeId(0), "Relu", vec![Some(sum)], vec![y]));
+        }
+        let pass = ep
+            .custom_passes()
+            .into_iter()
+            .find(|pass| pass.name() == "CudaFusedGemmFusion")
+            .unwrap();
+        pass.run(&mut private, &nxrt_ir::graph_rewrite::PassContext::new())
+            .unwrap();
+        assert_eq!(private.num_nodes(), 1);
+        let private_id = private.value(y).producer().unwrap();
+        assert_eq!(
+            (
+                private.node(private_id).domain(),
+                private.node(private_id).op_type.as_str()
+            ),
+            ("pkg.nxrt._private.cuda", op),
+        );
         let inputs = private.node(private_id).input_values();
         let shapes: Vec<_> = inputs
             .map(|id| private.value(id).shape().to_vec())

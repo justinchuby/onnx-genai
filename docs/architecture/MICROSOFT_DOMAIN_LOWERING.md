@@ -40,8 +40,11 @@ Execution Providers (see [`RULES.md`](../../RULES.md) §2 and
    Standalone CUDA recovers biased GELU and GEMM epilogues in
    `pkg.nxrt._private.cuda`. The ORT plugin still uses the corresponding
    `com.microsoft` operators inside its compile rewrite, which requires an
-   advertised descriptor and shape plan. The private operators are not
-   advertised by the plugin.
+   advertised descriptor and shape plan. The private operators require
+   in-memory rewrite provenance, are not advertised by the plugin, and are not
+   emitted for EPContext export. Recovered biased GELU uses the same FP32
+   operations as standalone CUDA `Add` and `Gelu`; directly dispatched contrib
+   GELU retains its existing arithmetic.
 
 4. **Phased retirement of legacy EP-side `com.microsoft` kernels.**
    Existing EP kernels for non-trivial contrib ops (`MatMulNBits`,
@@ -74,7 +77,7 @@ when `allow_opset_bump = false`):
 | Ingress op (`com.microsoft` opset 1) | Lowered target | Required opset | Guards / exactness notes |
 | --- | --- | --- | --- |
 | `Gelu(X)` | `ai.onnx::Gelu(X, approximate="none")` | `""` @ 20 | 1-to-1 |
-| `FastGelu(X[, bias])` | `[Add(X, bias) →] ai.onnx::Gelu(·, approximate="tanh")` | `""` @ 20 | 1-to-1 for all float dtypes when `bias` is absent; the biased form requires matching `Float32`/`Float64` dtypes and a vector whose length is proven equal to the last axis of `X` |
+| `FastGelu(X[, bias])` | `[Add(X, bias) →] ai.onnx::Gelu(·, approximate="tanh")` | `""` @ 20 | 1-to-1 for all float dtypes when `bias` is absent; the biased form requires matching `Float32`/`Float64` dtypes and a last-axis vector. If the widths cannot be proven equal statically, `Shape(X, start=-1)` and `Reshape` enforce equality before `Add`. |
 | `BiasGelu(X, bias)` | `Add(X, bias) → ai.onnx::Gelu(·, approximate="none")` | `""` @ 20 | Same bias geometry and dtype guard as `FastGelu`, preserving narrow FP32 intermediate precision and refusing wider ONNX broadcasting; CUDA recovers a single launch for FP32 via `CudaBiasGeluFusion` |
 | `Silu(X)` | `ai.onnx::Swish(X, alpha=1.0)` | `""` @ 24 | 1-to-1 |
 | `ScaledSiLU(X[, scale], alpha=1.0)` | `[Cast(f32) →] Mul(X, factor) [→ Cast] → Swish(·, alpha=1.0)` | `""` @ 24 | Preserves exact FP32 multiply precision before rounding `z` to `X`'s dtype for narrow FP16/BF16 inputs with FP32 scale or `alpha != 1.0`. Drift's narrow Swish executes the standard function's storage rounding at `CastLike`, `Mul`, and `Sigmoid` before the final multiply. |

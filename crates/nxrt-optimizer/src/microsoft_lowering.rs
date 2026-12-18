@@ -436,19 +436,6 @@ fn is_full_precision_float(dtype: DataType) -> bool {
     matches!(dtype, DataType::Float32 | DataType::Float64)
 }
 
-fn can_lower_gelu_bias(graph: &Graph, x: ValueId, bias: ValueId) -> bool {
-    let (x, bias) = (graph.value(x), graph.value(bias));
-    if !is_full_precision_float(x.dtype()) || bias.dtype() != x.dtype() {
-        return false;
-    }
-    // Contrib bias is a vector over the last axis, not arbitrary ONNX Add
-    // broadcasting. Require proof the Add will compute that same geometry.
-    matches!(
-        (x.tensor_shape().and_then(|shape| shape.last()), bias.tensor_shape().map(|shape| shape.as_slice())),
-        (Some(width), Some([bias_width])) if width == bias_width
-    )
-}
-
 fn is_standard_compute_float(dtype: DataType) -> bool {
     matches!(
         dtype,
@@ -585,6 +572,59 @@ fn trim_trailing_none(mut values: Vec<Option<ValueId>>) -> Vec<Option<ValueId>> 
 
 // ─── Activations ─────────────────────────────────────────────────────────────
 
+fn lower_gelu_bias_add(
+    graph: &mut Graph,
+    x: ValueId,
+    bias: ValueId,
+    name: &str,
+    emitted: &mut HashSet<NodeId>,
+) -> Option<ValueId> {
+    let dtype = graph.value(x).dtype();
+    if !is_full_precision_float(dtype) || graph.value(bias).dtype() != dtype {
+        return None;
+    }
+    let &width = graph.value(x).tensor_shape()?.last()?;
+    let &[bias_width] = graph.value(bias).tensor_shape()?.as_slice() else {
+        return None;
+    };
+    let bias = if width == bias_width {
+        bias
+    } else {
+        if width.is_static() && bias_width.is_static() {
+            return None;
+        }
+        // A contrib bias must match the last axis exactly. Reshaping the
+        // known vector to that width checks element count before Add can
+        // silently broadcast a different runtime width (especially a 1).
+        let last_axis = graph.create_value(DataType::Int64, vec![Dim::Static(1)]);
+        emitted.insert(graph.insert_node(make_default_node(
+            "Shape",
+            vec![Some(x)],
+            vec![Some(last_axis)],
+            HashMap::from([("start".into(), Attribute::Int(-1))]),
+            helper_name(name, "bias_target_shape"),
+        )));
+        let validated = graph.create_value(dtype, vec![width]);
+        emitted.insert(graph.insert_node(make_default_node(
+            "Reshape",
+            vec![Some(bias), Some(last_axis)],
+            vec![Some(validated)],
+            HashMap::from([("allowzero".into(), Attribute::Int(1))]),
+            helper_name(name, "bias_validate_width"),
+        )));
+        validated
+    };
+    let sum = create_value_like(graph, x);
+    emitted.insert(graph.insert_node(make_default_node(
+        "Add",
+        vec![Some(x), Some(bias)],
+        vec![Some(sum)],
+        HashMap::new(),
+        helper_name(name, "bias_add"),
+    )));
+    Some(sum)
+}
+
 fn lower_gelu(
     graph: &mut Graph,
     id: NodeId,
@@ -630,25 +670,12 @@ fn lower_fast_gelu(
         _ => return false,
     };
 
-    if let Some(b) = bias {
-        // Legacy biased FastGelu accumulates `X + bias` in FP32 before GELU;
-        // splitting into `Add(narrow) + Gelu(narrow)` loses precision on FP16/BF16.
-        if !can_lower_gelu_bias(graph, x, b) {
-            return false;
-        }
-    }
-
     let gelu_input = if let Some(b) = bias {
-        let sum = create_value_like(graph, x);
-        let add = make_default_node(
-            "Add",
-            vec![Some(x), Some(b)],
-            vec![Some(sum)],
-            HashMap::new(),
-            helper_name(&name, "bias_add"),
-        );
-        let add_id = graph.insert_node(add);
-        emitted.insert(add_id);
+        // A narrow Add would store a rounded intermediate that biased FastGelu
+        // keeps in FP32. Only a full-precision bias add can lower here.
+        let Some(sum) = lower_gelu_bias_add(graph, x, b, &name, emitted) else {
+            return false;
+        };
         sum
     } else {
         x
@@ -681,20 +708,10 @@ fn lower_bias_gelu(
     let (x, bias, y) = (*x, *bias, *y);
     // Legacy BiasGelu accumulates `X + bias` in FP32 before GELU; only lower
     // full-precision float tensors so FP16/BF16 intermediate precision is preserved.
-    if !can_lower_gelu_bias(graph, x, bias) {
-        return false;
-    }
     let name = node.name.clone();
-    let sum = create_value_like(graph, x);
-    let add = make_default_node(
-        "Add",
-        vec![Some(x), Some(bias)],
-        vec![Some(sum)],
-        HashMap::new(),
-        helper_name(&name, "bias_add"),
-    );
-    let add_id = graph.insert_node(add);
-    emitted.insert(add_id);
+    let Some(sum) = lower_gelu_bias_add(graph, x, bias, &name, emitted) else {
+        return false;
+    };
 
     let gelu = make_default_node("Gelu", vec![Some(sum)], vec![Some(y)], HashMap::new(), name);
     let gelu_id = graph.replace_node(id, gelu);

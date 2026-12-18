@@ -6,8 +6,8 @@
 //! exact (error-function) or tanh approximation respectively; `QuickGelu`
 //! computes `x · sigmoid(alpha · x)`. Like the CPU kernels, half/bfloat inputs
 //! are widened to compute and narrowed back on store, and the exact/tanh GELU
-//! is evaluated in `double` so it is numerically identical to the CPU oracle
-//! (which computes GELU in `f64`).
+//! is evaluated in `double` for public contrib ops. Recovered ONNX `Add +
+//! Gelu` instead uses the same FP32 computation as the standalone CUDA Gelu.
 
 use std::ffi::c_void;
 use std::sync::Arc;
@@ -17,6 +17,7 @@ use nxrt_ep_api::{EpError, Kernel, KernelFactory, Result, TensorMetadata, Tensor
 use nxrt_ir::{DataType, Node};
 
 use crate::error::{driver_err, not_implemented};
+use crate::optimizer::{OrtDecomposedBiasGelu, StandaloneCudaRewrite};
 use crate::runtime::{CudaRuntime, cuptr};
 
 const BLOCK: u32 = 256;
@@ -26,9 +27,12 @@ const MODULE: &str = "fused_gelu_float_v1";
 const KIND_BIAS: i32 = 0;
 const KIND_FAST: i32 = 1;
 const KIND_QUICK: i32 = 2;
+const KIND_STANDARD_EXACT: i32 = 3;
+const KIND_STANDARD_TANH: i32 = 4;
 
 const SRC: &str = concat!(
     include_str!("exp_cr.cuh"),
+    include_str!("standard_gelu.cuh"),
     r#"
 #if __has_include(<cuda_fp16.h>) && __has_include(<cuda_bf16.h>)
 #define NXRT_HAS_CUDA_HALF_HEADERS 1
@@ -90,7 +94,13 @@ extern "C" __global__ void fused_gelu_##SUFFIX( \
             out = quick_gelu_scalar(xv, alpha); \
         } else { \
             const float b = has_bias ? load_float<TYPE>(bias[i % width]) : 0.0f; \
-            out = fused_gelu_scalar(xv + b, kind); \
+            if (kind == 3) { \
+                out = op_gelu(__fadd_rn(xv, b)); \
+            } else if (kind == 4) { \
+                out = op_gelu_tanh(__fadd_rn(xv, b)); \
+            } else { \
+                out = fused_gelu_scalar(xv + b, kind); \
+            } \
         } \
         y[i] = store_float<TYPE>(out); \
     } \
@@ -158,15 +168,18 @@ fn quickgelu_alpha(node: &Node) -> f32 {
 
 impl KernelFactory for FusedGeluFactory {
     fn create(&self, node: &Node, _input_shapes: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
+        StandaloneCudaRewrite::validate(node)?;
         let alpha = if self.op == FusedGeluOp::Quick {
             quickgelu_alpha(node)
         } else {
             0.0
         };
+        let private = node.domain() == crate::CUDA_DOMAIN;
         Ok(Box::new(FusedGeluKernel {
             op: self.op,
             alpha,
-            private: node.domain() == crate::CUDA_DOMAIN,
+            private,
+            decomposed: private || node.runtime_artifact::<OrtDecomposedBiasGelu>().is_some(),
             runtime: self.runtime.clone(),
         }))
     }
@@ -176,10 +189,25 @@ struct FusedGeluKernel {
     op: FusedGeluOp,
     alpha: f32,
     private: bool,
+    decomposed: bool,
     runtime: Arc<CudaRuntime>,
 }
 
+pub(crate) fn last_axis_bias_width<T: Copy + PartialEq>(x: &[T], bias: &[T]) -> Option<T> {
+    let &width = x.last()?;
+    (bias == [width]).then_some(width)
+}
+
 impl FusedGeluKernel {
+    fn decomposed_bias_width(&self, x: &[usize], bias: &[usize]) -> Result<usize> {
+        last_axis_bias_width(x, bias).ok_or_else(|| {
+            EpError::KernelFailed(format!(
+                "cuda_ep {}: bias shape {bias:?} must be a vector matching the last axis of input shape {x:?}",
+                self.op.name()
+            ))
+        })
+    }
+
     fn run(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         let op = self.op.name();
         // Arity: BiasGelu requires (x, bias); FastGelu accepts (x) or (x, bias);
@@ -221,6 +249,12 @@ impl FusedGeluKernel {
         }
 
         let x = &inputs[0];
+        if self.decomposed && (!has_bias_input || x.dtype != DataType::Float32) {
+            return Err(EpError::KernelFailed(format!(
+                "cuda_ep {op}: recovered ONNX Add + Gelu requires a present Float32 bias and input, got input dtype {:?}",
+                x.dtype
+            )));
+        }
         let suffix = dtype_suffix(op, x.dtype)?;
         if x.dtype != DataType::Float32 {
             self.runtime.require_nvrtc_half_headers(op)?;
@@ -250,18 +284,22 @@ impl FusedGeluKernel {
                 )));
             }
             require_contiguous(op, "bias", bias.is_contiguous())?;
-            let Some(&last) = x.shape.last() else {
-                return Err(EpError::KernelFailed(format!(
-                    "cuda_ep {op}: X must have rank at least 1 to add a bias"
-                )));
-            };
-            if bias.numel() != last {
-                return Err(EpError::KernelFailed(format!(
-                    "cuda_ep {op}: bias has {} elements, expected last dimension {last}",
-                    bias.numel()
-                )));
+            if self.decomposed {
+                self.decomposed_bias_width(x.shape, bias.shape)?
+            } else {
+                let Some(&last) = x.shape.last() else {
+                    return Err(EpError::KernelFailed(format!(
+                        "cuda_ep {op}: X must have rank at least 1 to add a bias"
+                    )));
+                };
+                if bias.numel() != last {
+                    return Err(EpError::KernelFailed(format!(
+                        "cuda_ep {op}: bias has {} elements, expected last dimension {last}",
+                        bias.numel()
+                    )));
+                }
+                last
             }
-            last
         } else {
             1
         };
@@ -282,7 +320,11 @@ impl FusedGeluKernel {
         let y_ptr = cuptr(outputs[0].data_ptr_mut::<u8>() as *const c_void);
         let n_u = n as u64;
         let width_u = width as u64;
-        let kind = self.op.kind();
+        let kind = match (self.decomposed, self.op) {
+            (true, FusedGeluOp::Bias) => KIND_STANDARD_EXACT,
+            (true, FusedGeluOp::Fast) => KIND_STANDARD_TANH,
+            _ => self.op.kind(),
+        };
         let has_bias = i32::from(has_bias_input);
         let alpha = self.alpha;
         let cfg = LaunchConfig {
@@ -327,11 +369,8 @@ impl Kernel for FusedGeluKernel {
             return Ok(None);
         }
         match inputs {
-            [x, bias]
-                if x.present
-                    && bias.present
-                    && x.shape.last().is_some_and(|&n| bias.shape == [n]) =>
-            {
+            [x, bias] if x.present && bias.present => {
+                self.decomposed_bias_width(x.shape, bias.shape)?;
                 Ok(Some(vec![x.shape.to_vec()]))
             }
             _ => Err(EpError::KernelFailed(format!(

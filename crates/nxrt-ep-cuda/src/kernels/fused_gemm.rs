@@ -27,6 +27,7 @@ pub struct FusedMatMulBiasFactory {
 
 impl KernelFactory for FusedMatMulBiasFactory {
     fn create(&self, node: &Node, _input_shapes: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
+        crate::optimizer::StandaloneCudaRewrite::validate(node)?;
         Ok(Box::new(FusedEpilogueKernel {
             runtime: self.runtime.clone(),
             op_name: "FusedMatMulBias",
@@ -46,6 +47,7 @@ pub struct FusedGemmFactory {
 
 impl KernelFactory for FusedGemmFactory {
     fn create(&self, node: &Node, _input_shapes: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
+        crate::optimizer::StandaloneCudaRewrite::validate(node)?;
         let activation = match node.attr("activation") {
             Some(attr) => attr.as_str().ok_or_else(|| {
                 EpError::KernelFailed(

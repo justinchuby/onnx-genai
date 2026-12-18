@@ -358,7 +358,7 @@ fn private_decomposed_silu_dispatch_matches_unfused_narrow_kernels() {
     ignore = "requires CUDA device; enable the gpu-tests feature on a CUDA runner"
 )]
 #[test]
-fn private_bias_gelu_epilogues_match_contrib_dispatch_bit_for_bit() {
+fn private_bias_gelu_epilogues_match_unfused_onnx_arithmetic() {
     let ep = require_cuda();
     const DOMAIN: &str = "pkg.nxrt._private.cuda";
     let dtype = DataType::Float32;
@@ -368,13 +368,13 @@ fn private_bias_gelu_epilogues_match_contrib_dispatch_bit_for_bit() {
         float_input(
             dtype,
             &x_shape,
-            &[-3.0, -0.7, 0.0, 0.5, 1.2, 2.5, -1.5, 3.0],
+            &[f32::NEG_INFINITY, -0.7, 0.0, 0.5, 1.2, 2.5, -1.5, 3.0],
         ),
         float_input(dtype, &bias_shape, &[0.1, -0.2, 0.3, -0.4]),
     ];
     let outputs = [(dtype, x_shape.to_vec())];
     let descriptors = build_cuda_registry_descriptors(ep.registry());
-    for op in ["BiasGelu", "FastGelu"] {
+    for (op, approximation) in [("BiasGelu", "none"), ("FastGelu", "tanh")] {
         assert!(descriptors.iter().any(|entry| {
             entry.domain == "com.microsoft" && entry.op_type == op && entry.since_version == 1
         }));
@@ -383,25 +383,75 @@ fn private_bias_gelu_epilogues_match_contrib_dispatch_bit_for_bit() {
                 .iter()
                 .any(|entry| entry.domain == DOMAIN && entry.op_type == op)
         );
-        let expected = run_cuda(&ep, op, "com.microsoft", 1, &inputs, &outputs, &[]);
-        let actual = run_cuda(&ep, op, DOMAIN, 1, &inputs, &outputs, &[]);
+        let public = run_cuda(&ep, op, "com.microsoft", 1, &inputs, &outputs, &[]);
+        assert_eq!(&public[0][..4], &0.0f32.to_ne_bytes());
+
+        let attrs = [("approximate", Attribute::String(approximation.into()))];
+        let mut sum = inputs[0].clone();
+        sum.bytes = run_cuda(&ep, "Add", "", 20, &inputs, &outputs, &[])
+            .pop()
+            .unwrap();
+        let expected = run_cuda(&ep, "Gelu", "", 20, &[sum], &outputs, &attrs);
+
+        let (authored, authored_id) = common::build_graph(op, DOMAIN, 1, &inputs, &outputs, &[]);
         assert!(
-            bytes_to_f32(&expected[0])
-                .iter()
-                .any(|&value| value.abs() > 0.1)
+            !ep.supports_op(
+                authored.node(authored_id),
+                1,
+                &[
+                    nxrt_ir::static_shape(x_shape),
+                    nxrt_ir::static_shape(bias_shape)
+                ],
+                &[dtype, dtype],
+                &[],
+            )
+            .is_supported()
         );
-        assert_eq!(
-            actual, expected,
-            "{op} changed arithmetic across dispatch domains"
+        assert!(
+            ep.get_kernel(
+                authored.node(authored_id),
+                &[x_shape.to_vec(), bias_shape.to_vec()],
+                1
+            )
+            .is_err()
         );
 
-        let (mut graph, node_id) = common::build_graph(op, DOMAIN, 1, &inputs, &outputs, &[]);
-        let y = graph.outputs()[0];
-        graph
-            .value_mut(y)
-            .set_shape(vec![Dim::Symbolic(SymbolId(0)), Dim::Static(4)]);
-        assert_eq!(ep.claim_graph(&graph).unwrap(), [node_id]);
+        let (mut graph, add_id) = common::build_graph("Add", "", 20, &inputs, &outputs, &[]);
+        let x = graph.inputs()[0];
+        let bias = graph.inputs()[1];
+        let sum = graph.node(add_id).outputs()[0].unwrap();
+        let width = Dim::Symbolic(SymbolId(1));
+        let symbolic = vec![Dim::Symbolic(SymbolId(0)), width];
+        let y = graph.create_named_value("y", dtype, symbolic.clone());
+        graph.value_mut(x).set_shape(symbolic.clone());
+        graph.value_mut(sum).set_shape(symbolic);
+        graph.value_mut(bias).set_shape(vec![width]);
+        let mut gelu = Node::new(NodeId(0), "Gelu", vec![Some(sum)], vec![y]);
+        gelu.attributes
+            .extend(attrs.map(|(key, value)| (key.into(), value)));
+        graph.insert_node(gelu);
+        graph.set_outputs(vec![y]);
+        let pass = ep
+            .custom_passes()
+            .into_iter()
+            .find(|pass| pass.name() == "CudaBiasGeluFusion")
+            .unwrap();
+        pass.run(&mut graph, &nxrt_ir::graph_rewrite::PassContext::new())
+            .unwrap();
+        assert_eq!(graph.num_nodes(), 1);
+        let node_id = graph.value(y).producer().unwrap();
         let node = graph.node(node_id);
+        assert_eq!((node.domain(), node.op_type.as_str()), (DOMAIN, op));
+        let actual = common::try_run_cuda_node(&ep, node, 1, &inputs, &outputs, 0).unwrap();
+        assert!(bytes_to_f32(&actual[0])[0].is_nan());
+        assert!(bytes_to_f32(&expected[0])[0].is_nan());
+        assert_eq!(
+            actual[0][4..],
+            expected[0][4..],
+            "{op} changed the arithmetic of Add + Gelu"
+        );
+
+        assert_eq!(ep.claim_graph(&graph).unwrap(), [node_id]);
         let kernel = ep
             .get_graph_kernel(
                 GraphKernelRequest {
@@ -424,6 +474,26 @@ fn private_bias_gelu_epilogues_match_contrib_dispatch_bit_for_bit() {
                 ])
                 .unwrap(),
             Some(vec![x_shape.to_vec()])
+        );
+        let wrong_rank = [1, 4];
+        let mismatch = kernel.resolve_output_shapes(&[
+            TensorMetadata::new(dtype, &x_shape, true),
+            TensorMetadata::new(dtype, &wrong_rank, true),
+        ]);
+        assert!(
+            mismatch
+                .unwrap_err()
+                .to_string()
+                .contains("must be a vector")
+        );
+        let mut wrong_inputs = inputs.clone();
+        wrong_inputs[1].shape = wrong_rank.to_vec();
+        let mismatch = common::try_run_cuda_node(&ep, node, 1, &wrong_inputs, &outputs, 0);
+        assert!(
+            mismatch
+                .unwrap_err()
+                .to_string()
+                .contains("must be a vector")
         );
     }
 }
