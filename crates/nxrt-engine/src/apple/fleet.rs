@@ -17,6 +17,9 @@ use std::{
 pub struct FleetPlan {
     pub ane_weight_bytes: u64,
     pub models: Vec<Assignment>,
+    /// Fresh counters shared only by owners of this loaded plan.
+    #[serde(skip)]
+    pub load: Arc<crate::native_decode::PrefillLoad>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -34,6 +37,10 @@ pub struct Assignment {
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Route {
     Drift,
+    Adaptive {
+        host_ns: std::num::NonZeroU64,
+        regions: Regions,
+    },
     Split {
         regions: Regions,
     },
@@ -76,7 +83,10 @@ impl FleetPlan {
                 "model '{}' needs an absolute path and prompt_rows within context. Re-run --serve-plan",
                 m.id
             );
-            let (Route::Host { regions, .. } | Route::Split { regions }) = &m.route else {
+            let (Route::Host { regions, .. }
+            | Route::Split { regions }
+            | Route::Adaptive { regions, .. }) = &m.route
+            else {
                 continue;
             };
             let mut seen = HashSet::new();
@@ -151,6 +161,23 @@ impl FleetPlan {
             p.assigned = Some(Arc::new(Regions(regions.0.clone())));
             Arc::new(p)
         };
+        if self
+            .models
+            .iter()
+            .any(|m| matches!(m.route, Route::Adaptive { .. }))
+        {
+            config.prefill_load = Some(Arc::new(crate::native_decode::PrefillParticipant {
+                model: m.id.clone(),
+                load: self.load.clone(),
+                estimate: match &m.route {
+                    Route::Adaptive { host_ns, .. } => Some(crate::native_decode::PrefillCost {
+                        rows: m.prompt_rows,
+                        ns: *host_ns,
+                    }),
+                    _ => None,
+                },
+            }));
+        }
         let route = match &m.route {
             Route::Drift => "drift",
             Route::Host {
@@ -162,13 +189,14 @@ impl FleetPlan {
                 config.host_placement = Some(policy(regions, *decode, *drift_projection));
                 "host"
             }
-            Route::Split { regions } => {
+            Route::Split { regions } | Route::Adaptive { regions, .. } => {
+                let adaptive = matches!(m.route, Route::Adaptive { .. });
                 config.host_prefill = Some(crate::native_decode::HostPrefill {
                     placement: policy(regions, false, false),
-                    calibrate: false,
+                    calibrate: adaptive,
                     min_tokens: NonZeroUsize::new(2).unwrap(),
                 });
-                "split"
+                if adaptive { "adaptive" } else { "split" }
             }
         };
         tracing::info!(
@@ -203,6 +231,7 @@ mod tests {
     #[test]
     fn fleet_budget_is_global_and_node_identity_is_local() {
         let mut plan = FleetPlan {
+            load: Default::default(),
             ane_weight_bytes: 19,
             models: vec![assignment("a"), assignment("b")],
         };
@@ -252,6 +281,7 @@ mod tests {
     #[test]
     fn fleet_matches_id_path_context_and_route() -> Result<()> {
         let mut plan = FleetPlan {
+            load: Default::default(),
             ane_weight_bytes: 10,
             models: vec![assignment("local")],
         };
@@ -285,6 +315,25 @@ mod tests {
         let mut split = base.clone();
         plan.configure("local", path, &mut split)?;
         assert!(split.host_prefill.is_some() && split.gguf_import.fixed_attention);
+        assert!(split.prefill_load.is_none());
+        plan.models[0].route = Route::Adaptive {
+            regions: Regions(vec![]),
+            host_ns: std::num::NonZeroU64::MIN,
+        };
+        let mut other = assignment("other");
+        other.route = Route::Drift;
+        plan.models.push(other);
+        let mut adaptive = base.clone();
+        let mut peer = base.clone();
+        plan.configure("local", path, &mut adaptive)?;
+        plan.configure("other", path, &mut peer)?;
+        assert!(adaptive.host_prefill.unwrap().calibrate);
+        assert!(peer.host_prefill.is_none());
+        let (a, b) = (adaptive.prefill_load.unwrap(), peer.prefill_load.unwrap());
+        assert!(a.estimate.is_some() && b.estimate.is_none());
+        assert!(Arc::ptr_eq(&a.load, &b.load));
+        let loaded: FleetPlan = serde_json::from_slice(&serde_json::to_vec(&plan)?)?;
+        assert!(!Arc::ptr_eq(&loaded.load, &a.load));
         base.context_limit = Some(NonZeroUsize::MIN);
         assert!(plan.configure("local", path, &mut base).is_err());
         Ok(())

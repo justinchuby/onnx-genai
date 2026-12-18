@@ -839,6 +839,9 @@ pub struct EngineConfig {
     /// Optional Host prefill sibling for an immutable, fixed-state plugin decoder.
     #[cfg(feature = "native-backend")]
     pub host_prefill: Option<crate::native_decode::HostPrefill>,
+    /// Share forward pressure across owners that compete for the same devices.
+    #[cfg(feature = "native-backend")]
+    pub prefill_load: Option<std::sync::Arc<crate::native_decode::PrefillParticipant>>,
     /// Optional layer partition competing with the whole fixed decoder.
     #[cfg(feature = "native-backend")]
     pub fixed_pipeline: Option<crate::engine::FixedPipeline>,
@@ -1138,6 +1141,8 @@ impl Default for EngineConfig {
             host_placement: None,
             #[cfg(feature = "native-backend")]
             host_prefill: None,
+            #[cfg(feature = "native-backend")]
+            prefill_load: None,
             #[cfg(feature = "native-backend")]
             fixed_pipeline: None,
             native_device: None,

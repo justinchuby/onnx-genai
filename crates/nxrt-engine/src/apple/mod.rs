@@ -101,6 +101,17 @@ impl HostPlacement for ApplePlacement {
     }
 }
 impl HostPlacementRun for PlacementRun {
+    fn has_prefill_work(&self, graph: &nxrt_ir::Graph, rows: NonZeroUsize) -> Result<bool> {
+        let policy = &self.worker_policy;
+        let Some((slots, _)) = policy.siblings.as_ref().and_then(|m| m.funding.get()) else {
+            return Ok(false);
+        };
+        let offers = provider::profile(policy.decode).estimate_regions(graph, rows)?;
+        Ok(offers
+            .iter()
+            .any(|r| r.prefill_saved_us > 0. && slots.contains(&(r.node.0, r.weight_bytes.get()))))
+    }
+
     fn worker_policy(&self) -> Arc<dyn HostPlacement> {
         Arc::new(self.worker_policy.clone())
     }

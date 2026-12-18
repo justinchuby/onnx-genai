@@ -506,8 +506,8 @@ selected optimized node IDs and checks FP16 sizes before admission.
 Unselected offers remain on the fallback even when another model is idle.
 The shared ANE weight budget counts immutable FP16 regions. It excludes
 KV, executable storage and scratch. Size the server Host allowance for
-the concurrent set. Placements are fixed for the lifetime of the server.
-Restart with a new plan when traffic or hardware changes.
+the concurrent set. Resident assignments stay fixed until restart.
+Adaptive plans can change the prefill route per fresh request.
 
 For a second run set `max_sessions=2` and `max_candidates=4`, regenerate
 the placement and restart. This client sends one SSE request per model.
@@ -561,6 +561,141 @@ Separate checks reversed catalog order, lazily loaded the mixed model,
 and restricted the mixed route to 12 of its 24 regions. The latter
 compiled 12 programs and admitted 313786368 bytes. These diagnostics
 exercise the deployed routes independently of the search winner.
+
+### Adaptive prefill under cross-model load
+
+To retain both prefill routes for live selection, replace the
+`drift_search` object in the HTTP example with the following object.
+Regenerate the plan and restart the same server. Keep the model IDs.
+
+```json
+{
+  "library": "target/release/libnxrt_ep_drift_plugin.dylib",
+  "eligible": [0, 1],
+  "max_sessions": 2,
+  "max_candidates": 9,
+  "include_split": true,
+  "adaptive_prefill": [0, 1]
+}
+```
+
+The list uses unique zero-based indices of eligible models with positive
+decode steps. Only models awarded a Drift session can become adaptive.
+The probe verifies the winning assignment, opens the requested alternatives
+with the same Drift slot count, ranks all mixed regions under the shared
+FP16 cap and checks greedy tokens again. Additional Host executors require
+memory even before any ANE program compiles. Compare against ordinary
+whole Drift first. Omit `adaptive_prefill` to keep static routing.
+
+The plan records the median of three warm serial measurements per
+alternative, including state handoff. On eligible fresh prompts the
+server samples other in-flight forwards in the same catalog. Multi-row
+primary work takes precedence over single-row work. Idle, single-row
+and multi-row calls have separate histories per worker, row count and
+output mode. The counters measure overlapping software calls and include
+other workers of the same model. They do not see unrelated applications.
+
+For greedy or final-logits requests, skip the first primary call and
+compare successive groups of three primary calls against the measured
+alternate. Scale its cost in proportion to rows when prompt length changes.
+This rough estimate can miss opportunities on tiled or nonlinear workloads.
+It only decides when to start a live comparison. The primary remains in
+use until the estimate beats the median by more than 5%. Full-logits
+requests start live comparison directly. Before the first Host call,
+the EP checks whether any funded region has positive estimated savings
+for this shape. If none qualify, the decoder stays on Drift for that
+entry. This avoids running the entire alternate prefill on CPU.
+
+The live comparison alternates both routes for eight calls on the exact
+shape and pressure class. Each path discards one cold call and contributes
+three timed calls. A Host win needs more than 5% median savings. The
+result stays until its entry in the 16-entry table is replaced or the
+owner unloads. A busy Host executor forces the primary without charging
+the comparison. Only one adaptive Host prefill can hold the shared slot
+at a time. Cancellation releases it. Fixed Host work can start at any time.
+Each prompt runs once. Continued generation stays on the owning Drift
+decoder. Live trials can incur initial compilation latency and change
+greedy output through mixed precision.
+
+Set `RUST_LOG=nxrt_engine::native_decode::split_prefill=debug,nxrt_engine=info`
+to inspect `shared prefill route` and `prefill cost comparison` by model.
+The policy optimizes individual prefill time. It cannot predict an entire
+queue's completion time or migrate an already populated decode cache.
+
+#### Cross-model replay
+
+For the two-model example, use the client above with 16 pairs per
+phase and a single server process. Keep the same two prompts. Add an
+optional `started=None` argument to `complete` and replace its SSE list
+comprehension with the following loop inside the response context.
+
+```python
+chunks = []
+for line in response:
+    if line.startswith(b"data: ") and line.strip() != b"data: [DONE]":
+        chunk = json.loads(line[6:])
+        chunks.append(chunk)
+        if started and any(v.get("text") for v in chunk.get("choices", [])):
+            started.set()
+```
+
+Replace the pair timing loop with the following. The offset and
+first-token event control the client arrival pattern. Check the server
+logs for actual overlap.
+
+```python
+import threading
+with concurrent.futures.ThreadPoolExecutor(2) as clients:
+    for phase in ["serial", "offset", "first-token", "together", "serial-again"]:
+        times = []
+        for _ in range(16):
+            start = time.monotonic()
+            if phase.startswith("serial"):
+                answers = list(map(complete, models))
+            elif phase == "together":
+                answers = list(clients.map(complete, models))
+            else:
+                ready = threading.Event()
+                large = clients.submit(complete, models[1], ready)
+                if phase == "offset":
+                    time.sleep(0.008)
+                else:
+                    assert ready.wait(10)
+                answers = [complete(models[0]), large.result()]
+            times.append(time.monotonic() - start)
+            print(json.dumps(answers))
+        print(phase, "pair ms", 1000 * statistics.median(times[8:]))
+```
+
+On M5 Ultra with the two 84-token Q4_0 prompts and 13 completions per
+request, the nine-candidate search assigned both models a Drift session.
+Both adaptive alternatives fit the 3 GiB shared FP16 budget. Measured
+warm prefill plus handoff costs were 58.30 ms for 0.5B and 137.73 ms
+for 1.5B. The following pair times include both prefills and SSE delivery.
+
+| Arrival pattern | Whole Drift ms | Adaptive ms |
+|---|---:|---:|
+| Serial | 173.25 | 172.60 |
+| Small starts 8 ms after large | 123.37 | 123.93 |
+| Small starts at first large token | 118.22 | 116.86 |
+| Together | 124.59 | 124.57 |
+| Serial again | 173.97 | 172.26 |
+
+All 160 adaptive texts matched the control. No ANE programs compiled
+during this HTTP replay. These small differences do not establish a
+throughput win. Both simultaneous arrivals can observe an idle primary
+before either begins execution. In the offset and first-token phases
+all 16 small requests per phase observed the intended multi-row and
+single-row work respectively.
+
+As a diagnostic, changing just the small model's estimated Host cost to
+22 ms triggered eight mixed prefills. Both completed comparisons returned
+to Drift. Under multi-row contention the live medians were 27.89 ms on
+Drift and 92.01 ms on Host. The slowest offset pair reached 1071 ms
+with compilation. All 160 texts matched the control again. Separate
+5- and 464-token shape checks matched all 124 control texts. The 5-token
+shape had no profitable admitted regions, so the server skipped the CPU
+fallback trial. Recheck with the actual deployment workload.
 
 ### Split prefill and decode in the placement search
 

@@ -1,5 +1,81 @@
 //! A separately placed prefill executor for a fresh fixed-state request.
 use super::*;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// A named member of a group sharing primary and alternate executors.
+#[derive(Clone, Debug)]
+pub struct PrefillParticipant {
+    pub model: String,
+    pub load: Arc<PrefillLoad>,
+    pub estimate: Option<PrefillCost>,
+}
+
+/// One warm prefill measurement including the state handoff.
+#[derive(Clone, Copy, Debug)]
+pub struct PrefillCost {
+    pub rows: NonZeroUsize,
+    pub ns: std::num::NonZeroU64,
+}
+impl PrefillCost {
+    // Throughput extrapolation is only a filter for starting a live
+    // trial. Keep measurements for different lengths strictly separate.
+    fn estimate_ns(self, rows: usize) -> u64 {
+        let ns = (u128::from(self.ns.get()) * rows as u128).div_ceil(self.rows.get() as u128);
+        ns.min(u128::from(u64::MAX)) as u64
+    }
+}
+
+/// In-flight forwards on shared devices. No tensors cross owner threads.
+#[derive(Default, Debug)]
+pub struct PrefillLoad {
+    prompt: AtomicUsize,
+    token: AtomicUsize,
+    host: AtomicUsize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Pressure {
+    Idle,
+    Decode,
+    Prefill,
+}
+
+pub(super) struct Active<'a>(&'a AtomicUsize);
+impl Drop for Active<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+impl PrefillLoad {
+    fn pressure(&self) -> Pressure {
+        if self.prompt.load(Ordering::Relaxed) > 0 {
+            Pressure::Prefill
+        } else if self.token.load(Ordering::Relaxed) > 0 {
+            Pressure::Decode
+        } else {
+            Pressure::Idle
+        }
+    }
+    pub(super) fn enter(&self, rows: usize, host: bool) -> Active<'_> {
+        let counter = if host {
+            &self.host
+        } else if rows > 1 {
+            &self.prompt
+        } else {
+            &self.token
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+        Active(counter)
+    }
+    // Fixed Host work can still start while an adaptive call is running.
+    fn try_host(&self) -> Option<Active<'_>> {
+        self.host
+            .compare_exchange(0, 1, Ordering::Relaxed, Ordering::Relaxed)
+            .ok()
+            .map(|_| Active(&self.host))
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct HostPrefill {
@@ -47,13 +123,16 @@ impl Calibration {
         }
     }
     pub(crate) fn trial(&mut self, rows: usize, output: Output) -> &mut Trial {
+        self.under_load(rows, output, Pressure::Idle)
+    }
+    fn under_load(&mut self, rows: usize, output: Output, pressure: Pressure) -> &mut Trial {
         let index = self
             .entries
             .iter()
             .position(|entry| {
                 entry
                     .as_ref()
-                    .is_some_and(|t| (t.rows, t.output) == (rows, output))
+                    .is_some_and(|t| (t.rows, t.output, t.pressure) == (rows, output, pressure))
             })
             .unwrap_or_else(|| {
                 let index = self.replace;
@@ -64,6 +143,8 @@ impl Calibration {
         self.entries[index].get_or_insert(Trial {
             rows,
             output,
+            pressure,
+            screen: Screen::default(),
             calls: 0,
             samples: [[0; 3]; 2],
             selected_host: None,
@@ -75,10 +156,44 @@ impl Calibration {
 pub(crate) struct Trial {
     rows: usize,
     output: Output,
+    pressure: Pressure,
+    screen: Screen,
     calls: usize,
     samples: [[u64; 3]; 2],
     selected_host: Option<bool>,
     reservation: std::sync::Weak<()>,
+}
+
+fn wins(primary_ns: u64, host_ns: u64) -> bool {
+    u128::from(host_ns) * 100 < u128::from(primary_ns) * 95
+}
+
+// Ignore first use. Recheck the median of each successive group of three
+// primary calls so a sustained slowdown can release the live A/B trial.
+#[derive(Default)]
+struct Screen {
+    warmed: bool,
+    samples: [u64; 3],
+    count: usize,
+    released: bool,
+}
+impl Screen {
+    fn record(&mut self, ns: u64, expected: u64) -> Option<u64> {
+        if !self.warmed {
+            self.warmed = true;
+            return None;
+        }
+        self.samples[self.count] = ns;
+        self.count += 1;
+        if self.count != 3 {
+            return None;
+        }
+        self.count = 0;
+        self.samples.sort_unstable();
+        let median = self.samples[1];
+        self.released = wins(median, expected);
+        Some(median)
+    }
 }
 
 impl Trial {
@@ -109,7 +224,7 @@ impl Trial {
                 values[1]
             });
             // Favor the primary session when savings are smaller than jitter.
-            let use_host = u128::from(host_ns) * 100 < u128::from(primary_ns) * 95;
+            let use_host = wins(primary_ns, host_ns);
             self.selected_host = Some(use_host);
             if let Output::Pipeline { busy, last_logits } = self.output {
                 tracing::info!(
@@ -122,7 +237,7 @@ impl Trial {
                     "layer pipeline calibration"
                 );
             } else {
-                tracing::info!(rows=self.rows, output=?self.output, primary_ns,host_ns,use_host,"prefill calibration");
+                tracing::info!(rows=self.rows, output=?self.output,pressure=?self.pressure, primary_ns,host_ns,use_host,"prefill calibration");
             }
         }
     }
@@ -208,8 +323,56 @@ impl NativeDecodeSession {
             .worker
             .as_mut()
             .context("missing admitted prefill executor")?;
-        let trial = worker.calibration.as_mut().map(|c| c.trial(rows, mode));
-        let host = trial.as_ref().is_none_or(|trial| trial.host());
+        let participant = loan.target.prefill_load.clone();
+        let pressure = participant
+            .as_ref()
+            .map_or(Pressure::Idle, |p| p.load.pressure());
+        let mut trial = worker
+            .calibration
+            .as_mut()
+            .map(|c| c.under_load(rows, mode, pressure));
+        // Only the first alternate call needs the structural check. A
+        // rejected shape stays primary until this trial is evicted.
+        if let Some(p) = &participant
+            && let Some(t) = trial.as_deref_mut()
+            && t.calls == 1
+            && t.selected_host.is_none()
+            && let Some(run) = worker.session.placement_run.as_ref()
+            && !run.has_prefill_work(
+                worker.session.compiled_graph(),
+                NonZeroUsize::new(rows).context("adaptive prefill needs a nonempty prompt")?,
+            )?
+        {
+            t.selected_host = Some(false);
+            tracing::debug!(model=%p.model,rows,?pressure,"no admitted prefill work for this shape");
+        }
+        let mut host = trial.as_ref().is_none_or(|t| t.host());
+        let _active = if let Some(p) = &participant {
+            let group = &p.load;
+            if trial.is_none() {
+                Some(group.enter(rows, true))
+            } else {
+                let slot = host.then(|| group.try_host()).flatten();
+                if (host && slot.is_none()) || (!host && group.host.load(Ordering::Relaxed) > 0) {
+                    // A forced primary call cannot stand in for either
+                    // half of the paired calibration.
+                    trial = None;
+                    host = false;
+                }
+                tracing::debug!(
+                    rows,
+                    ?mode,
+                    ?pressure,
+                    host,
+                    model=%p.model,
+                    forced = trial.is_none(),
+                    "shared prefill route"
+                );
+                slot
+            }
+        } else {
+            None
+        };
         let start = std::time::Instant::now();
         let output = if host {
             // An interrupted forward can leave a partial prefix only on the
@@ -237,7 +400,23 @@ impl NativeDecodeSession {
             forward(loan.target)?
         };
         if let Some(trial) = trial {
-            trial.observe(start.elapsed().as_nanos().min(u64::MAX as u128) as u64);
+            let elapsed = start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+            if let Some(p) = participant.as_ref()
+                && let Some(cost) = p.estimate
+                && matches!(mode, Output::Greedy | Output::LastLogits)
+                && !trial.screen.released
+            {
+                let estimated_host_ns = cost.estimate_ns(rows);
+                if let Some(primary_ns) = trial.screen.record(elapsed, estimated_host_ns) {
+                    tracing::debug!(
+                        model=%p.model,rows,?pressure,primary_ns,estimated_host_ns,
+                        explore=trial.screen.released,
+                        "prefill cost comparison"
+                    );
+                }
+            } else {
+                trial.observe(elapsed);
+            }
         }
         Ok(output)
     }
@@ -246,6 +425,107 @@ impl NativeDecodeSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn split_prefill_cost_screen_checks_sustained_slowdown() {
+        let mut cost = PrefillCost {
+            rows: NonZeroUsize::new(2).unwrap(),
+            ns: std::num::NonZeroU64::new(95).unwrap(),
+        };
+        assert_eq!(cost.estimate_ns(1), 48);
+        assert_eq!(cost.estimate_ns(2), 95);
+        assert_eq!(cost.estimate_ns(4), 190);
+        cost.ns = std::num::NonZeroU64::MAX;
+        assert_eq!(cost.estimate_ns(usize::MAX), u64::MAX);
+        let mut s = Screen::default();
+        assert_eq!(s.record(u64::MAX, 95), None);
+        for ns in [100, u64::MAX, 100] {
+            s.record(ns, 95);
+        }
+        assert!(!s.released);
+        assert_eq!(s.record(120, 95), None);
+        assert_eq!(s.record(50, 95), None);
+        assert_eq!(s.record(140, 95), Some(120));
+        assert!(s.released);
+    }
+
+    #[test]
+    fn split_prefill_load_separates_prompt_token_and_idle_trials() {
+        let group = PrefillLoad::default();
+        let mut c = Calibration::default();
+        let mode = Output::Greedy;
+        let token = group.enter(1, false);
+        assert_eq!(group.pressure(), Pressure::Decode);
+        let other = group.enter(1, false);
+        drop(token);
+        assert_eq!(group.pressure(), Pressure::Decode);
+        let prompt = group.enter(2, false);
+        assert_eq!(group.pressure(), Pressure::Prefill);
+        for _ in 0..4 {
+            let trial = c.under_load(2, mode, group.pressure());
+            trial.observe(100);
+            trial.observe(70);
+        }
+        assert!(c.under_load(2, mode, group.pressure()).host());
+        drop(prompt);
+        assert!(!c.under_load(2, mode, group.pressure()).host());
+        drop(other);
+        assert_eq!(group.pressure(), Pressure::Idle);
+        assert!(!c.under_load(2, mode, group.pressure()).host());
+    }
+
+    #[test]
+    fn split_prefill_busy_host_and_cancellation_do_not_spend_a_trial() -> anyhow::Result<()> {
+        let mut target = super::super::tests::fixed_test_decoder(8)?;
+        let mut source = super::super::tests::fixed_test_decoder(8)?;
+        target.fixed_prefix_identity = Some([42; 32]);
+        source.fixed_prefix_identity = target.fixed_prefix_identity;
+        let group = Arc::new(PrefillLoad::default());
+        target.prefill_load = Some(Arc::new(PrefillParticipant {
+            model: "test".into(),
+            load: group.clone(),
+            estimate: None,
+        }));
+        let mut c = Calibration::default();
+        let mode = Output::LastLogits;
+        c.trial(2, mode).observe(1);
+        target.prefill_worker = Some(Box::new(Worker {
+            session: source,
+            min_tokens: NonZeroUsize::MIN,
+            calibration: Some(c),
+        }));
+        let competing = group.try_host().unwrap();
+        assert!(group.try_host().is_none());
+        target.run_prefill(2, mode, |decoder| {
+            assert!(decoder.prefill_load.is_some());
+            Ok(())
+        })?;
+        drop(competing);
+        let failed: anyhow::Result<()> = target.run_prefill(2, mode, |decoder| {
+            assert!(decoder.prefill_load.is_none());
+            assert!(group.try_host().is_none());
+            anyhow::bail!("cancelled")
+        });
+        assert!(failed.is_err());
+        assert!(group.try_host().is_some());
+        assert_eq!(
+            target
+                .prefill_worker
+                .as_mut()
+                .unwrap()
+                .calibration
+                .as_mut()
+                .unwrap()
+                .trial(2, mode)
+                .calls,
+            1
+        );
+        let logits = target.decode_next_logits(&[3, 5], 0)?;
+        assert_eq!(logits[0][0], 8.);
+        assert_eq!(target.current_len(), 2);
+        assert!(group.try_host().is_some());
+        Ok(())
+    }
 
     #[test]
     fn split_prefill_excludes_cold_calls_and_separates_shapes() {

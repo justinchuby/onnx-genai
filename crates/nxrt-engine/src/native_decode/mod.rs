@@ -43,6 +43,9 @@ pub trait HostPlacementRun: Send + Sync {
         graph: &nxrt_ir::Graph,
         scope: &crate::ProcessorAllocationScope,
     ) -> anyhow::Result<()>;
+    /// Check the optimized graph before an adaptive trial. A Host route
+    /// with no admitted work at this row count would only run fallback.
+    fn has_prefill_work(&self, graph: &nxrt_ir::Graph, rows: NonZeroUsize) -> anyhow::Result<bool>;
     /// Freeze the primary owner's placement for independently loaded workers.
     fn worker_policy(&self) -> Arc<dyn HostPlacement>;
 }
@@ -67,7 +70,7 @@ mod hidden;
 mod io;
 mod shared_state_pool;
 pub(crate) mod split_prefill;
-pub use split_prefill::HostPrefill;
+pub use split_prefill::{HostPrefill, PrefillCost, PrefillLoad, PrefillParticipant};
 mod slot_batch;
 #[cfg(test)]
 mod state_binding_tests;
@@ -218,6 +221,7 @@ pub struct NativeDecodeSession {
     // Release reservations after the session and its bound programs.
     pub(crate) placement_run: Option<Box<dyn HostPlacementRun>>,
     prefill_worker: Option<Box<split_prefill::Worker>>,
+    pub(crate) prefill_load: Option<Arc<PrefillParticipant>>,
     pub(crate) fixed_pipeline: Option<Box<crate::engine::fixed_stage::OnlinePipeline>>,
     resident_plan: Option<resident::ResidentPlan>,
     pub(crate) state_identity: Option<[u8; 32]>,

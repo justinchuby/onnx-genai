@@ -35,12 +35,34 @@ struct DriftSearch {
     max_candidates: NonZeroUsize,
     #[serde(default)]
     include_split: bool,
+    /// Model indices with both prefill executors retained for online trials.
+    #[cfg(feature = "ane")]
+    #[serde(default)]
+    adaptive_prefill: Vec<usize>,
 }
 
 #[derive(Default, Clone, Debug, PartialEq, Eq, serde::Serialize)]
 struct Placement {
     whole: Vec<usize>,
     decode_only: Vec<usize>,
+}
+
+#[cfg(feature = "ane")]
+impl Placement {
+    fn with_adaptive(&self, indices: &[usize]) -> Self {
+        let mut result = self.clone();
+        // Both routes consume the same primary session. Never promote
+        // a Host-only model or consume another whole-graph slot.
+        result.whole.retain(|i| {
+            if indices.contains(i) {
+                result.decode_only.push(*i);
+                false
+            } else {
+                true
+            }
+        });
+        result
+    }
 }
 
 impl Config {
@@ -67,6 +89,19 @@ impl Config {
             !search.eligible.is_empty(),
             "drift_search needs eligible model indices"
         );
+        #[cfg(feature = "ane")]
+        for (pos, &i) in search.adaptive_prefill.iter().enumerate() {
+            ensure!(
+                search.include_split
+                    && search.eligible.contains(&i)
+                    && !search.adaptive_prefill[..pos].contains(&i)
+                    && self
+                        .models
+                        .get(i)
+                        .is_some_and(|m| m.id.is_some() && m.decode_steps > 0),
+                "adaptive_prefill index {i} requires include_split, a unique eligible model with an HTTP id and positive decode_steps"
+            );
+        }
         for (pos, &model) in search.eligible.iter().enumerate() {
             ensure!(
                 model < self.models.len() && !search.eligible[..pos].contains(&model),
@@ -409,7 +444,7 @@ fn trial(
     phase: &str,
     round: usize,
     reference: &mut Vec<Vec<u32>>,
-) -> anyhow::Result<f64> {
+) -> anyhow::Result<(f64, Vec<Measure>)> {
     let mut measurements = Vec::with_capacity(workers.len());
     let start = Instant::now();
     for worker in workers {
@@ -443,7 +478,7 @@ fn trial(
         "{}",
         json!({"phase":phase,"round":round,"schedule":schedule,"wall_ms":wall_ms,"requests":measurements})
     );
-    Ok(wall_ms)
+    Ok((wall_ms, measurements))
 }
 
 fn measure(
@@ -458,13 +493,7 @@ fn measure(
     for round in 0..config.runs.get() {
         for offset in 0..schedules.len() {
             let i = (round + offset) % schedules.len();
-            samples[i].push(trial(
-                workers,
-                schedules[i],
-                "calibration",
-                round,
-                reference,
-            )?);
+            samples[i].push(trial(workers, schedules[i], "calibration", round, reference)?.0);
         }
     }
     let medians = samples
@@ -528,17 +557,21 @@ pub fn run(path: &Path) -> anyhow::Result<()> {
     let mut scores = Vec::new();
     for drift in config.placements()? {
         println!("{}", json!({"calibrating_drift":drift}));
-        let (schedule, ms) =
-            with_workers(&config, &drift, config.drift_search.is_none(), |workers| {
+        let (schedule, ms) = with_workers(
+            &config,
+            &drift,
+            config.drift_search.is_none(),
+            |workers, _| {
                 let score = measure(&config, workers, &mut reference)?;
                 if config.drift_search.is_none() {
                     trial(workers, score.0, "validation", 0, &mut reference)?;
                 }
                 Ok(score)
-            })?;
+            },
+        )?;
         scores.push((drift, schedule, ms));
     }
-    if config.drift_search.is_some() {
+    if let Some(_search) = &config.drift_search {
         let (drift, schedule, ms) = scores
             .into_iter()
             .min_by(|a, b| a.2.total_cmp(&b.2))
@@ -549,9 +582,48 @@ pub fn run(path: &Path) -> anyhow::Result<()> {
         );
         // Reopen only the chosen sessions. No candidate KV or program pool
         // may leak into the validation workload.
-        with_workers(&config, &drift, true, |workers| {
+        #[cfg(feature = "ane")]
+        let deployed = drift.with_adaptive(&_search.adaptive_prefill);
+        #[cfg(not(feature = "ane"))]
+        let deployed = drift.clone();
+        if deployed != drift {
+            // Validate the winning primary before opening the additional
+            // Host executors and ranking their regions under the same cap.
+            with_workers(&config, &drift, false, |workers, _| {
+                trial(workers, schedule, "primary_validation", 0, &mut reference)?;
+                Ok(())
+            })?;
+            println!("{}", json!({"validating_prefill_alternatives":deployed}));
+        }
+        with_workers(&config, &deployed, true, |workers, _costs| {
             trial(workers, schedule, "validation_warmup", 0, &mut reference)?;
             trial(workers, schedule, "validation", 0, &mut reference)?;
+            #[cfg(feature = "ane")]
+            if deployed
+                .decode_only
+                .iter()
+                .any(|i| _search.adaptive_prefill.contains(i))
+            {
+                // Simultaneous starts measure throughput. Compare live
+                // primary latency against a warm, uncontended alternate.
+                let mut samples = vec![[0u64; 3]; workers.len()];
+                for round in 0..3 {
+                    let (_, results) = trial(
+                        workers,
+                        Schedule::Serial,
+                        "prefill_cost",
+                        round,
+                        &mut reference,
+                    )?;
+                    for (sample, result) in samples.iter_mut().zip(results) {
+                        sample[round] = ((result.prefill_ms + result.handoff_ms) * 1e6) as u64;
+                    }
+                }
+                for (cost, mut sample) in _costs.iter_mut().zip(samples) {
+                    sample.sort_unstable();
+                    *cost = NonZeroU64::new(sample[1]);
+                }
+            }
             Ok(())
         })?;
     }
@@ -562,7 +634,7 @@ fn with_workers<T>(
     config: &Config,
     drift: &Placement,
     _validated: bool,
-    run: impl FnOnce(&[Worker]) -> anyhow::Result<T>,
+    run: impl FnOnce(&[Worker], &mut [Option<NonZeroU64>]) -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
     std::thread::scope(|scope| {
         let mut workers = vec![];
@@ -603,7 +675,8 @@ fn with_workers<T>(
             .map(|w| w.ready.recv()?)
             .collect::<anyhow::Result<Vec<_>>>()?;
         let _assigned = assign(config, &ready)?;
-        let result = run(&workers)?;
+        let mut costs = vec![None; workers.len()];
+        let result = run(&workers, &mut costs)?;
         verify(config, &ready, drift)?;
         #[cfg(feature = "ane")]
         if _validated && config.models.iter().any(|m| m.id.is_some()) {
@@ -615,7 +688,19 @@ fn with_workers<T>(
                 let route = if drift.whole.contains(&i) {
                     Route::Drift
                 } else if drift.decode_only.contains(&i) {
-                    Route::Split { regions }
+                    if config
+                        .drift_search
+                        .as_ref()
+                        .is_some_and(|s| s.adaptive_prefill.contains(&i))
+                    {
+                        Route::Adaptive {
+                            regions,
+                            host_ns: costs[i]
+                                .context("adaptive route needs a positive measured prefill cost")?,
+                        }
+                    } else {
+                        Route::Split { regions }
+                    }
                 } else {
                     Route::Host {
                         regions,
@@ -641,6 +726,7 @@ fn with_workers<T>(
                 });
             }
             let plan = FleetPlan {
+                load: Default::default(),
                 ane_weight_bytes: config.ane_weight_bytes,
                 models,
             };
@@ -737,6 +823,8 @@ mod tests {
                 max_sessions: NonZeroUsize::new(limit).unwrap(),
                 max_candidates: NonZeroUsize::new(candidates).unwrap(),
                 include_split: false,
+                #[cfg(feature = "ane")]
+                adaptive_prefill: vec![],
             })
         };
         let whole = |c: &Config| {
@@ -761,6 +849,28 @@ mod tests {
                 .iter()
                 .all(|p| p.whole.iter().all(|i| !p.decode_only.contains(i)))
         );
+        #[cfg(feature = "ane")]
+        {
+            config.drift_search.as_mut().unwrap().adaptive_prefill = vec![0];
+            assert!(config.placements().is_err());
+            config.models[0].id = Some("first".into());
+            assert_eq!(config.placements().unwrap().len(), 9);
+            let selected = Placement {
+                whole: vec![0],
+                decode_only: vec![2],
+            };
+            let adapted = selected.with_adaptive(&[0, 1, 2]);
+            assert_eq!(adapted.decode_only, [2, 0]);
+            assert!(adapted.whole.is_empty());
+            config.drift_search.as_mut().unwrap().adaptive_prefill = vec![0, 0];
+            assert!(config.placements().is_err());
+            config
+                .drift_search
+                .as_mut()
+                .unwrap()
+                .adaptive_prefill
+                .clear();
+        }
         config.models[0].decode_steps = 0;
         assert_eq!(config.placements().unwrap().len(), 6);
         for bad in [vec![], vec![0, 0], vec![3]] {

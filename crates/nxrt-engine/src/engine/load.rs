@@ -2328,6 +2328,7 @@ impl Engine {
             native_session.fixed_prefix_identity = prepared.import().map(|import| import.identity);
         }
         native_session.fixed_pipeline = pipeline;
+        native_session.prefill_load = config.prefill_load.clone();
         if let Some((mut worker, policy)) = prefill_session {
             worker.fixed_prefix_identity = native_session.fixed_prefix_identity;
             native_session.install_host_prefill(worker, policy)?;

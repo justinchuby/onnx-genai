@@ -2997,6 +2997,11 @@ impl NativeDecodeSession {
         });
         let run_result: anyhow::Result<_> = {
             let _run_span = nxrt_ort::prof_span!("native.session_run");
+            let _active = self.prefill_load.as_deref().map(|group| {
+                group
+                    .load
+                    .enter(sequence_rows, self.placement_run.is_some())
+            });
             let mut states = bound
                 .iter_mut()
                 .map(|(past, present, owner)| {
