@@ -209,26 +209,16 @@ pub fn float_audio_to_interleaved_i16(
     };
     let ch = u16::try_from(channels).context("audio channel count exceeds u16")?;
     let mut pcm = Vec::with_capacity(frames * channels);
+    let quantize =
+        |sample: f32| crate::audio::quantize_pcm16(if sample.is_finite() { sample } else { 0.0 });
     if dims.len() == 1 {
-        for &sample in values.iter().take(frames) {
-            let clamped = if sample.is_finite() {
-                sample.clamp(-1.0, 1.0)
-            } else {
-                0.0
-            };
-            pcm.push((clamped * 32767.0).round() as i16);
-        }
+        pcm.extend(values.iter().copied().take(frames).map(quantize));
     } else {
         // Planar `[C, N]` (taking batch 0 if `[B, C, N]`) -> interleaved `[N, C]`
         for t in 0..frames {
             for c in 0..channels {
                 let sample = values.get(c * frames + t).copied().unwrap_or(0.0);
-                let clamped = if sample.is_finite() {
-                    sample.clamp(-1.0, 1.0)
-                } else {
-                    0.0
-                };
-                pcm.push((clamped * 32767.0).round() as i16);
+                pcm.push(quantize(sample));
             }
         }
     }
@@ -941,6 +931,14 @@ fn build_audio_trak(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn audio_track_interleaves_clips_and_silences_nonfinite_samples() {
+        let (pcm, channels) =
+            float_audio_to_interleaved_i16(&[-2.0, f32::NAN, 1.0, 0.5], &[2, 2], None).unwrap();
+        assert_eq!(channels, 2);
+        assert_eq!(pcm, [-32767, 32767, 0, 16384]);
+    }
 
     #[test]
     fn mux_mp4_produces_valid_isobmff_with_avc1_and_48khz_stereo_audio() {
