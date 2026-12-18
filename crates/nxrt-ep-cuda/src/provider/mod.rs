@@ -412,7 +412,14 @@ pub struct CudaExecutionProvider {
     /// Set for plugin-constructed providers, whose hosts have no request-level
     /// latch read: each owned graph replay then runs inside its own validation
     /// generation and reports violations from the replay call itself.
-    owned_replay_validation: Option<Mutex<nxrt_ep_api::DeviceValidationRegistration>>,
+    owned_replay_validation: Option<Mutex<OwnedReplayValidation>>,
+}
+
+/// The plugin provider's validation owner, plus a generation whose readback
+/// failed and must be consumed before another replay may open one.
+struct OwnedReplayValidation {
+    registration: nxrt_ep_api::DeviceValidationRegistration,
+    unconsumed: Option<nxrt_ep_api::DeviceValidationToken>,
 }
 
 struct RouteFinalizationAdmissionGuard<'a> {
@@ -1414,16 +1421,19 @@ impl CudaExecutionProvider {
     /// each owned graph replay validates its own generation before returning.
     fn require_synchronous_validation(&mut self) -> Result<()> {
         self.runtime.set_defer_eager_sync(false);
-        self.owned_replay_validation =
-            Some(Mutex::new(self.runtime.register_device_validation_owner()?));
+        self.owned_replay_validation = Some(Mutex::new(OwnedReplayValidation {
+            registration: self.runtime.register_device_validation_owner()?,
+            unconsumed: None,
+        }));
         Ok(())
     }
 
     /// Replay one owned graph inside its own validation generation, so a
     /// latched violation fails this call rather than surfacing in no later
-    /// read. The token and capture state are checked before the generation
-    /// clears the latch, so a rejected replay never records work into an
-    /// active capture.
+    /// read. The capture gate's synchronizing section spans the capture
+    /// check, latch clear, replay and readback, so no capture can start in
+    /// between and record the clear. A caller that already owns the open
+    /// generation (a native executor) replays under it unchanged.
     pub(crate) fn replay_owned_with_validation(
         &self,
         token: DeviceGraphToken,
@@ -1432,6 +1442,21 @@ impl CudaExecutionProvider {
         let Some(validation) = self.owned_replay_validation.as_ref() else {
             return replay();
         };
+        let _section = nxrt_cuda_memory::capture_gate::synchronizing_section();
+        let mut state = validation.lock().map_err(|_| {
+            EpError::KernelFailed("cuda_ep: owned replay validation lock is poisoned".into())
+        })?;
+        if let Some(generation) = state.unconsumed {
+            // A previous replay already returned its readback error; finish
+            // that generation before opening another.
+            self.runtime.synchronize()?;
+            self.runtime
+                .consume_device_validation(&state.registration, generation)?;
+            state.unconsumed = None;
+        }
+        if !self.runtime.device_validation_idle() {
+            return replay();
+        }
         if self.runtime.is_capturing()? {
             return Err(EpError::KernelFailed(
                 "cuda_ep: cannot replay an owned CUDA graph while the stream is capturing; end or abort the active capture first".into(),
@@ -1442,19 +1467,20 @@ impl CudaExecutionProvider {
                 "cuda_ep: owned CUDA graph {token:?} is not installed; capture it before replaying"
             )));
         }
-        let registration = validation.lock().map_err(|_| {
-            EpError::KernelFailed("cuda_ep: owned replay validation lock is poisoned".into())
-        })?;
-        let generation = self.runtime.begin_device_validation(&registration)?;
+        let generation = self.runtime.begin_device_validation(&state.registration)?;
         if let Err(error) = self.runtime.activate_device_validation(generation) {
             let _ = self.runtime.abort_device_validation_submission(generation);
             return Err(error);
         }
+        state.unconsumed = Some(generation);
         let replayed = replay();
         let completed = self.runtime.synchronize();
         let flags = self
             .runtime
-            .consume_device_validation(&registration, generation);
+            .consume_device_validation(&state.registration, generation);
+        if flags.is_ok() {
+            state.unconsumed = None;
+        }
         replayed?;
         completed?;
         match flags? {

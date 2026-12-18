@@ -2172,11 +2172,11 @@ impl Drop for CudaExecutionProvider {
         let _ = self.runtime.reset_graph_in(DeviceGraphSlot::Verify);
         self.drain_all_route_residency();
         if let Some(validation) = self.owned_replay_validation.as_mut()
-            && let Ok(registration) = validation.get_mut()
+            && let Ok(state) = validation.get_mut()
         {
             let _ = self
                 .runtime
-                .unregister_device_validation_owner(registration);
+                .unregister_device_validation_owner(&mut state.registration);
         }
         // Residency is retired first so its pages can still enqueue, then the
         // queue is closed: nothing else can reach this provider afterwards.
