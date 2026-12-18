@@ -27,9 +27,13 @@ impl Geometry {
             || spec.output_dtype != DataType::Float32
             || spec.shape.len() != 2
         {
-            return Err(invalid(
-                "requires a rank-2 Q8_0 or Q5_0 table, batch_dims=0, and a Float32 result; use a provider supporting other layouts",
-            ));
+            return Err(invalid(format!(
+                "got format {}, table shape {:?}, batch_dims={} and result {:?}; bind a rank-2 Q8_0 or Q5_0 table with batch_dims=0 and FP32 result, or select a provider supporting this layout",
+                spec.format.name(),
+                spec.shape,
+                spec.batch_dims,
+                spec.output_dtype
+            )));
         }
         let shape = spec
             .shape

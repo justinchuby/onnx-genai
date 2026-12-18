@@ -15,7 +15,7 @@ use crate::hiprtc::HipRtc;
 use crate::matmul::{self, MatMul};
 use crate::migraphx::Migraphx;
 use crate::rms_norm::{self, RmsNorm};
-use crate::{PackedGeometry, packed_get_rows::GetRows, q8_projection::Projection};
+use crate::{PackedGeometry, packed_get_rows::GetRows, packed_projection::Projection};
 
 /// Linux AMD GPU provider using the HIP and MIGraphX C libraries.
 pub struct AmdGpuExecutionProvider {
@@ -24,6 +24,7 @@ pub struct AmdGpuExecutionProvider {
     migraphx: Arc<Migraphx>,
     hiprtc: Result<HipRtc>,
     q8_module: OnceLock<Result<Arc<HipKernel>>>,
+    q5_module: OnceLock<Result<Arc<HipKernel>>>,
     packed_rows_module: OnceLock<Result<Arc<HipKernel>>>,
     attention_module: OnceLock<Result<Arc<HipKernel>>>,
     rms_norm_module: OnceLock<Result<Arc<HipKernel>>>,
@@ -47,6 +48,7 @@ impl AmdGpuExecutionProvider {
             migraphx,
             hiprtc,
             q8_module: OnceLock::new(),
+            q5_module: OnceLock::new(),
             packed_rows_module: OnceLock::new(),
             attention_module: OnceLock::new(),
             rms_norm_module: OnceLock::new(),
@@ -359,26 +361,40 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
         }
         if node.domain() == nxrt_ir::gguf_functions::DOMAIN {
             return match PackedGeometry::from_node(node, opset)? {
-                PackedGeometry::Projection(geometry) => Ok(Box::new(Projection::new(
-                    geometry,
-                    self.hip_kernel(
-                        &self.q8_module,
-                        concat!(
-                            include_str!("packed_half_scale.hip"),
-                            include_str!("q8_projection.hip"),
-                            "\0"
-                        ),
-                        c"q8_projection",
-                    )?,
-                    self.device,
-                    shapes,
-                )?)),
+                PackedGeometry::Projection(geometry) => {
+                    let (module, source) = if geometry.is_q5() {
+                        (
+                            &self.q5_module,
+                            concat!(
+                                "#define NXRT_PACKED_Q5_0\n",
+                                include_str!("packed_block32.hip"),
+                                include_str!("packed_projection.hip"),
+                                "\0"
+                            ),
+                        )
+                    } else {
+                        (
+                            &self.q8_module,
+                            concat!(
+                                include_str!("packed_block32.hip"),
+                                include_str!("packed_projection.hip"),
+                                "\0"
+                            ),
+                        )
+                    };
+                    Ok(Box::new(Projection::new(
+                        geometry,
+                        self.hip_kernel(module, source, c"packed_projection")?,
+                        self.device,
+                        shapes,
+                    )?))
+                }
                 PackedGeometry::GetRows(geometry) => Ok(Box::new(GetRows::new(
                     geometry,
                     self.hip_kernel(
                         &self.packed_rows_module,
                         concat!(
-                            include_str!("packed_half_scale.hip"),
+                            include_str!("packed_block32.hip"),
                             include_str!("packed_get_rows.hip"),
                             "\0"
                         ),

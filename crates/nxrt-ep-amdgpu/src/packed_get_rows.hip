@@ -17,14 +17,7 @@ extern "C" __global__ void packed_get_rows(
         const unsigned long long source = static_cast<unsigned long long>(row) * width + lane % width;
         const unsigned char* block = packed + source / block_width * block_bytes;
         const unsigned int element = source % block_width;
-        int quant;
-        if (table_is_q5) {
-            const unsigned int low = (block[6 + element % 16] >> (4 * (element / 16))) & 15;
-            const unsigned int high = (block[2 + element / 8] >> (element % 8)) & 1;
-            quant = static_cast<int>(low | (high << 4)) - 16;
-        } else {
-            quant = static_cast<signed char>(block[2 + element]);
-        }
-        output[lane] = packed_half_scale(block) * static_cast<float>(quant);
+        output[lane] = table_is_q5 ? packed_block32_value<true>(block, element)
+                                   : packed_block32_value<false>(block, element);
     }
 }

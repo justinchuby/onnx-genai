@@ -14,13 +14,18 @@ const TILE_LANES: u32 = 32;
 const THREADS: u32 = 256;
 
 #[derive(Clone, Copy)]
-pub(crate) struct Q8Geometry {
+pub(crate) struct Geometry {
+    format: Format,
     width: usize,
     depth: usize,
     packed_bytes: usize,
 }
 
-impl Q8Geometry {
+impl Geometry {
+    pub(crate) fn is_q5(self) -> bool {
+        self.format == Format::Q5_0
+    }
+
     pub(crate) fn from_spec(node: &Node, opset: u64, spec: Option<VerifiedGgufOp>) -> Result<Self> {
         let Some(VerifiedGgufOp::PackedMulMat(spec)) = spec else {
             return Err(EpError::KernelFailed(format!(
@@ -29,29 +34,30 @@ impl Q8Geometry {
             )));
         };
         if opset != gguf_functions::VERSION as u64
-            || spec.format != Format::Q8_0
+            || !matches!(spec.format, Format::Q8_0 | Format::Q5_0)
             || spec.activation_dtype != DataType::Float32
             || spec.output_dtype != DataType::Float32
             || !matches!(node.inputs(), [Some(_), Some(_)])
             || !matches!(node.outputs(), [Some(_)])
         {
             return Err(EpError::KernelFailed(format!(
-                "AMD GPU GGUF node '{}' at opset {opset} has {:?} weights and {:?} -> {:?} compute; this GPU kernel requires canonical Q8_0 weights and FP32 input/output",
+                "AMD GPU GGUF node '{}' at opset {opset} has {:?} weights and {:?} -> {:?} compute; this GPU kernel requires canonical Q8_0 or Q5_0 weights and FP32 input/output",
                 node.name, spec.format, spec.activation_dtype, spec.output_dtype
             )));
         }
         let width = usize::try_from(spec.width).unwrap_or(0);
         let depth = usize::try_from(spec.depth).unwrap_or(0);
-        let (elements, bytes) = Format::Q8_0.block();
+        let (elements, bytes) = spec.format.block();
         let packed_bytes = (width > 0 && depth > 0 && depth.is_multiple_of(elements))
             .then(|| (depth / elements).checked_mul(width)?.checked_mul(bytes))
             .flatten()
             .filter(|&bytes| bytes <= isize::MAX as usize)
             .ok_or_else(|| EpError::KernelFailed(format!(
-                "AMD GPU Q8_0 weight geometry [{}, {}] is unrepresentable; use positive [N,K] with complete Q8_0 blocks and an addressable packed size",
-                spec.width, spec.depth,
+                "AMD GPU {} weight geometry [{}, {}] is unrepresentable; use positive [N,K] with complete blocks and an addressable packed size",
+                spec.format.name(), spec.width, spec.depth,
             )))?;
         Ok(Self {
+            format: spec.format,
             width,
             depth,
             packed_bytes,
@@ -66,19 +72,19 @@ impl Q8Geometry {
     ) -> Result<()> {
         if dtypes != [DataType::Float32, DataType::Uint8] {
             return Err(EpError::KernelFailed(format!(
-                "AMD GPU Q8_0 projection requires FP32 activation and UINT8 packed weights, got {dtypes:?}; use the canonical GGUF lowering"
+                "AMD GPU packed projection requires FP32 activation and UINT8 packed weights, got {dtypes:?}; use the canonical GGUF lowering"
             )));
         }
         let ([x, w], [x_layout, w_layout]) = (shapes, layouts) else {
             return Err(EpError::KernelFailed(
-                "AMD GPU Q8_0 projection needs shape and layout metadata for both inputs".into(),
+                "AMD GPU packed projection needs shape and layout metadata for both inputs".into(),
             ));
         };
         if x.last().and_then(|dim| dim.as_static()) != Some(self.depth)
             || !matches!(w.as_slice(), [bytes] if bytes.as_static() == Some(self.packed_bytes))
         {
             return Err(EpError::KernelFailed(format!(
-                "AMD GPU Q8_0 projection expects activation depth {} and packed weight shape [{}], got {x:?} and {w:?}; preserve the original GGUF block bytes",
+                "AMD GPU packed projection expects activation depth {} and packed weight shape [{}], got {x:?} and {w:?}; preserve the original GGUF block bytes",
                 self.depth, self.packed_bytes
             )));
         }
@@ -89,7 +95,7 @@ impl Q8Geometry {
                 .is_some_and(|shape| x_layout.is_contiguous(shape));
         if !x_contiguous || !w_layout.is_contiguous(&[self.packed_bytes]) {
             return Err(EpError::KernelFailed(
-                "AMD GPU Q8_0 projection requires contiguous device tensors; materialize strided operands before binding".into(),
+                "AMD GPU packed projection requires contiguous device tensors; materialize strided operands before binding".into(),
             ));
         }
         if let Some(x) = concrete_x {
@@ -101,7 +107,7 @@ impl Q8Geometry {
     fn validate_geometry(&self, x: &[usize], w: &[usize]) -> Result<(usize, u32)> {
         if x.last() != Some(&self.depth) || w != [self.packed_bytes] {
             return Err(EpError::KernelFailed(format!(
-                "AMD GPU Q8_0 projection expects activation depth {} and packed weight shape [{}], got {x:?} and {w:?}; bind the canonical dense input views",
+                "AMD GPU packed projection expects activation depth {} and packed weight shape [{}], got {x:?} and {w:?}; bind the canonical dense input views",
                 self.depth, self.packed_bytes
             )));
         }
@@ -110,7 +116,7 @@ impl Q8Geometry {
             .and_then(|count| count.checked_mul(self.width))
             .filter(|&count| count <= isize::MAX as usize / size_of::<f32>())
             .ok_or_else(|| EpError::KernelFailed(format!(
-                "AMD GPU Q8_0 projection output with activation {x:?} and width {} is too large; split the activation batch",
+                "AMD GPU packed projection output with activation {x:?} and width {} is too large; split the activation batch",
                 self.width
             )))?;
         let blocks = u32::try_from(outputs.div_ceil((THREADS / TILE_LANES) as usize))
@@ -118,28 +124,28 @@ impl Q8Geometry {
             // HIP requires gridDim.x * blockDim.x < 2^32.
             .filter(|&blocks| blocks.checked_mul(THREADS).is_some())
             .ok_or_else(|| EpError::KernelFailed(format!(
-                "AMD GPU Q8_0 projection needs too many blocks for {outputs} outputs; split the activation batch"
+                "AMD GPU packed projection needs too many blocks for {outputs} outputs; split the activation batch"
             )))?;
         Ok((outputs, blocks))
     }
 }
 
 pub(crate) struct Projection {
-    geometry: Q8Geometry,
+    geometry: Geometry,
     module: Arc<HipKernel>,
     device: DeviceId,
 }
 
 impl Projection {
     pub(crate) fn new(
-        geometry: Q8Geometry,
+        geometry: Geometry,
         module: Arc<HipKernel>,
         device: DeviceId,
         shapes: &[Vec<usize>],
     ) -> Result<Self> {
         let [x, w] = shapes else {
             return Err(EpError::KernelFailed(
-                "AMD GPU Q8_0 projection needs concrete activation and packed weight shapes".into(),
+                "AMD GPU packed projection needs activation and packed weight shapes".into(),
             ));
         };
         geometry.validate_geometry(x, w)?;
@@ -155,7 +161,7 @@ impl Kernel for Projection {
     fn execute(&self, inputs: &[TensorView<'_>], outputs: &mut [TensorMut<'_>]) -> Result<()> {
         let ([x, w], [y]) = (inputs, outputs) else {
             return Err(EpError::KernelFailed(
-                "AMD GPU Q8_0 projection needs two inputs and one output; bind all tensor ports"
+                "AMD GPU packed projection needs two inputs and one output; bind all tensor ports"
                     .into(),
             ));
         };
@@ -163,7 +169,7 @@ impl Kernel for Projection {
         let x_leading = &x.shape[..x.shape.len() - 1];
         if y.shape.split_last() != Some((&self.geometry.width, x_leading)) {
             return Err(EpError::KernelFailed(format!(
-                "AMD GPU Q8_0 projection output shape {:?} does not match activation leading axes {x_leading:?} and width {}; bind the inferred dense output",
+                "AMD GPU packed projection output shape {:?} does not match activation leading axes {x_leading:?} and width {}; bind the inferred dense output",
                 y.shape, self.geometry.width
             )));
         }
@@ -183,7 +189,7 @@ impl Kernel for Projection {
             || (elements != 0 && (x.is_absent() || w.is_absent()))
         {
             return Err(EpError::KernelFailed(format!(
-                "AMD GPU Q8_0 projection requires contiguous FP32/UINT8 inputs and FP32 output on {:?}; received {:?}/{:?} -> {:?}, on {:?}/{:?} -> {:?}",
+                "AMD GPU packed projection requires contiguous FP32/UINT8 inputs and FP32 output on {:?}; received {:?}/{:?} -> {:?}, on {:?}/{:?} -> {:?}",
                 self.device, x.dtype, w.dtype, y.dtype, x.device, w.device, y.device
             )));
         }
@@ -196,7 +202,7 @@ impl Kernel for Projection {
         for (src_ptr, bytes) in [(x_ptr, x.byte_size()), (w_ptr, w.byte_size())] {
             if overlaps(src_ptr.addr(), bytes, y_ptr.addr(), y.byte_size()) {
                 return Err(EpError::KernelFailed(
-                    "AMD GPU Q8_0 projection output overlaps an input; bind disjoint device storage".into(),
+                    "AMD GPU packed projection output overlaps an input; bind disjoint device storage".into(),
                 ));
             }
         }
@@ -213,7 +219,7 @@ impl Kernel for Projection {
             ptr_arg(&mut width),
             ptr_arg(&mut count),
         ];
-        // SAFETY: Parameter pointers match q8_projection.hip's ABI. Validated
+        // SAFETY: Parameter pointers match packed_projection.hip's ABI. Validated
         // resident tensor buffers remain borrowed through launch completion.
         unsafe { self.module.launch(blocks, THREADS, &mut args) }
     }
@@ -226,7 +232,8 @@ mod tests {
     #[test]
     #[cfg(target_pointer_width = "64")]
     fn launch_rejects_a_padded_grid_with_two_to_the_32_threads() {
-        let geometry = Q8Geometry {
+        let geometry = Geometry {
+            format: Format::Q8_0,
             width: 65_536,
             depth: 1_024,
             packed_bytes: 65_536 * (1_024 / 32) * 34,
@@ -241,7 +248,7 @@ mod tests {
                 .validate_geometry(&[2_048, 1_024], &[geometry.packed_bytes])
                 .is_err()
         );
-        let geometry = Q8Geometry {
+        let geometry = Geometry {
             width: 1,
             ..geometry
         };
