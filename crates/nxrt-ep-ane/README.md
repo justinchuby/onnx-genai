@@ -272,3 +272,83 @@ counts matched the selections. Both models produced the same 13 greedy IDs
 as their respective host references in each validation round. This is one
 machine and workload. Compare per-request queue, prefill and decode times
 when optimizing first-token latency instead of pair completion time.
+
+## Native decoder and HTTP serving
+
+Build on Apple silicon with the opt-in `ane` feature. The server and
+`nxrt generate` accept the same placement flags. Start with the Q4_0 file
+and Drift libraries described above. Only load a trusted plugin.
+
+```sh
+cargo build --locked --release -p nxrt-cli --bin nxrt --no-default-features --features ane
+export NXRT_ML_DRIFT_BACKEND_LIBRARY="$PWD/target/ane-eval/libnxrt_drift_metal.dylib"
+export RAYON_NUM_THREADS=8 RUST_LOG=nxrt_engine=info,nxrt_server=info
+target/release/nxrt serve target/ane-eval/qwen.gguf \
+  --addr 127.0.0.1:8080 --device cpu --cpu-cores 8 --parallel 2 \
+  --host-ram-limit 8GiB --ctx-size 512 --ane both \
+  --drift-projection "$PWD/target/release/libnxrt_ep_drift_plugin.dylib"
+```
+
+`--device cpu` keeps the dynamic graph, KV and allocator under Native CPU
+ownership. `--ane both` permits FP16 SwiGLU for prefill and decode.
+`--ane prefill` excludes single-row calls. Omit `--drift-projection` to keep
+the packed output projection on CPU. Remove both flags for the CPU reference.
+Native state files and mutable parameter overlays are excluded.
+
+The engine ranks regions in the optimized graph by estimated warm savings
+with `--ane-prompt-rows` (128) and `--ane-decode-steps` (32). The loader
+reserves selected FP16 bytes against shared Host capacity once per model,
+up to `--ane-weight-bytes` (2147483648). If no profitable bank fits,
+loading fails with guidance. Allow extra headroom for compiler scratch,
+driver allocations and IOSurfaces. Actual dispatch checks each input shape.
+
+Independent workers share the primary model's program pool and reservation.
+The first binding of a different address verifies the original packed bytes
+before reuse. A per-bank lock protects both IOSurfaces and the ANE request.
+Different layers can run concurrently. Each worker owns its own KV and
+Drift bindings. Shutdown logs report per-worker compilations, calls and
+logical activation bytes staged. The ANE boundary still copies valid F32
+rows into and out of reusable IOSurfaces.
+
+### Local HTTP measurements
+
+M5 Ultra, Qwen2.5-0.5B-Instruct Q4_0, settings above. Send non-streaming
+`POST /v1/completions` with model `qwen.gguf`, temperature 0 and max_tokens
+24. Use these prompts in order, five for single requests and ten for pairs.
+
+```python
+prompts = [
+    c + " " + "Describe the world in a few simple words. " * 18
+    + "Count from 1 to 50, separated by commas. 1, 2,"
+    for c in "ABCDEFGHIJ"
+]
+```
+
+Each request processed 182 prompt tokens with zero cached tokens and
+returned 24 generated tokens. Report the median of four rounds after
+one warmup. End-to-end time includes the local HTTP round trip.
+
+| One worker, one request | First request ms | Warm prefill ms | Warm decode tokens/s | Warm end-to-end ms |
+|---|---:|---:|---:|---:|
+| CPU | 2757 | 1407 | 18.9 | 2634 |
+| ANE both phases, CPU projection | 1509 | 159 | 65.7 | 524 |
+| ANE both phases, Drift projection | 1520 | 168 | 56.2 | 605 |
+| ANE prefill, Drift projection | 3759 | 170 | 18.9 | 1403 |
+
+All four configurations returned identical completion text and finish reasons
+for each prompt. The first request includes lazy compilation after server
+startup. Compiler caches were left intact. These small samples favor CPU
+projection for isolated requests on this checkpoint. Retest with the
+deployment's request mix before opting into Drift.
+
+With ANE both phases and Drift projection, submit two simultaneous requests
+per round. The median time to finish both fell from 1083 ms with one worker
+to 649 ms with two. All ten responses matched between runs. Two workers
+completed 3000 ANE calls and 120 Drift calls each. They compiled 24 programs
+in total, retaining one 627572736-byte FP16 weight payload. The ANE path
+staged 176332800 logical activation bytes per worker across five requests.
+
+In a separate `generate` run, `--ane both --ane-weight-bytes 104857600`
+admitted and compiled four regions (104595456 bytes). A one-byte cap
+rejected placement at load. The global multi-model scheduler above is still
+a benchmark path. The HTTP policy applies to one model and its workers.

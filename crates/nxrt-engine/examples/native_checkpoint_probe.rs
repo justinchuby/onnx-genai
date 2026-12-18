@@ -196,7 +196,7 @@ enum AneMode {
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-#[path = "native_checkpoint_probe/apple.rs"]
+#[path = "../src/apple/provider.rs"]
 mod apple;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 #[path = "native_checkpoint_probe/serving.rs"]

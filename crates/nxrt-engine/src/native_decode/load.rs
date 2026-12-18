@@ -373,6 +373,14 @@ impl NativeDecodeSession {
         device: NativeDecodeDevice,
         options: NativeDecodeLoadOptions<'_>,
     ) -> anyhow::Result<Self> {
+        Self::load_placed(source, device, options, None)
+    }
+    pub(crate) fn load_placed(
+        source: NativeModelSource,
+        device: NativeDecodeDevice,
+        options: NativeDecodeLoadOptions<'_>,
+        placement: Option<&dyn HostPlacement>,
+    ) -> anyhow::Result<Self> {
         #[cfg(feature = "native-cuda")]
         let cuda_owner_recipe =
             matches!(&device, NativeDecodeDevice::Cuda { .. }).then(|| CudaOwnerLoadRecipe {
@@ -481,6 +489,26 @@ impl NativeDecodeSession {
         );
         let cpu: Arc<dyn nxrt_ep_api::ExecutionProvider> = host.clone();
         builder = builder.cpu_fallback_provider(Arc::clone(&cpu));
+
+        let (cpu, placement_run) = if let Some(policy) = placement {
+            anyhow::ensure!(
+                device == NativeDecodeDevice::Cpu && options.parameter_overlay_sources.is_empty(),
+                "Host placement requires Native CPU with immutable weights. Disable adapters and select --device cpu"
+            );
+            let (provider, run) = policy.attach(cpu)?;
+            let funding = options.state_scope.host_resource_funding()?;
+            anyhow::ensure!(
+                provider.device_id().is_host_accessible()
+                    && provider
+                        .host_payload_funding()
+                        .is_some_and(|proof| funding.matches_host_payload(&proof)),
+                "provider '{}' must retain the supplied CPU owner and its Host allocation authority",
+                provider.name()
+            );
+            (provider, Some(run))
+        } else {
+            (cpu, None)
+        };
         if device == NativeDecodeDevice::Cpu {
             if let Some(domain) = cpu.resource_domain() {
                 builder = builder.execution_resources(Arc::new(
@@ -578,6 +606,10 @@ impl NativeDecodeSession {
             builder.build_with_parameter_overlays(options.parameter_overlay_sources)
                 .context("resolve and lower ordinary Native decoder parameter overlays before optimizer/provider compilation")?
         };
+
+        if let Some(run) = placement_run.as_ref() {
+            run.commit(session.graph(), &options.state_scope)?;
+        }
         Self::validate_key_sequence_lengths_contract(
             &session,
             options.key_sequence_lengths_policy,
@@ -624,6 +656,7 @@ impl NativeDecodeSession {
         }
         native.parameter_inputs = parameter_inputs;
         native.cpu_owner_isolation = cpu_owner_isolation;
+        native.placement_run = placement_run;
         if let Some((provider, explicit_extents)) = resident_provider {
             native.configure_resident_plan(
                 &provider,
@@ -1673,6 +1706,7 @@ impl NativeDecodeSession {
             state_identity: None,
             physical_output_origin: Arc::new(()),
             cpu_owner_isolation: false,
+            placement_run: None,
             semantic_payload_scope: state_scope,
             shared_state_allocator,
             shared_state_pool: None,

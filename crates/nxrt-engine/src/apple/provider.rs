@@ -1,4 +1,4 @@
-//! Explicit experimental rates used by both single-model and concurrent probes.
+//! Explicit experimental rates shared by the decoder and checkpoint probes.
 use nxrt_ep_ane::prefill::{MixedPrecisionProvider, Profile};
 use nxrt_ep_api::ExecutionProvider;
 use std::{num::NonZeroUsize, path::Path, sync::Arc};

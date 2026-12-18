@@ -50,9 +50,35 @@ pub enum SpeculationType {
     Eagle3,
 }
 
+#[cfg(all(feature = "ane", target_os = "macos", target_arch = "aarch64"))]
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+pub enum AnePhase {
+    Prefill,
+    Both,
+}
 /// Backend, device and memory-ceiling flags.
 #[derive(Debug, Args, Default, Clone)]
 pub struct EngineArgs {
+    #[cfg(all(feature = "ane", target_os = "macos", target_arch = "aarch64"))]
+    /// Opt into mixed FP16 ANE execution for --device cpu. Choose prefill or both.
+    #[arg(long, value_enum)]
+    pub ane: Option<AnePhase>,
+    #[cfg(all(feature = "ane", target_os = "macos", target_arch = "aarch64"))]
+    /// Maximum resident FP16 weight bytes for ANE (default 2 GiB).
+    #[arg(long, requires = "ane")]
+    pub ane_weight_bytes: Option<std::num::NonZeroU64>,
+    #[cfg(all(feature = "ane", target_os = "macos", target_arch = "aarch64"))]
+    /// Expected prompt tokens used to rank regions at load (default 128).
+    #[arg(long, requires = "ane")]
+    pub ane_prompt_rows: Option<std::num::NonZeroUsize>,
+    #[cfg(all(feature = "ane", target_os = "macos", target_arch = "aarch64"))]
+    /// Expected decode steps per prompt for placement (default 32).
+    #[arg(long, requires = "ane")]
+    pub ane_decode_steps: Option<usize>,
+    #[cfg(all(feature = "ane", target_os = "macos", target_arch = "aarch64"))]
+    /// Drift Metal host plugin for eligible packed decode projections.
+    #[arg(long, requires = "ane", value_name = "DYLIB")]
+    pub drift_projection: Option<std::path::PathBuf>,
     /// Explicit original HF config for missing GGUF semantic facts. No automatic discovery or download.
     #[arg(long, value_name = "FILE")]
     pub hf_config: Option<std::path::PathBuf>,
@@ -367,6 +393,21 @@ impl EngineArgs {
             config.limits.disk_spill_limit = Some(limit);
         }
         self.apply_device(&mut config);
+        #[cfg(all(feature = "ane", target_os = "macos", target_arch = "aarch64"))]
+        if let Some(phase) = self.ane {
+            anyhow::ensure!(
+                config.decode_backend == EngineDecodeBackend::Native
+                    && config.native_device == Some(NativeDecodeDevice::Cpu),
+                "--ane requires --device cpu and the native backend"
+            );
+            let mut policy =
+                nxrt_engine::apple::ApplePlacement::new(matches!(phase, AnePhase::Both));
+            policy.weight_bytes = self.ane_weight_bytes.unwrap_or(policy.weight_bytes);
+            policy.prompt_rows = self.ane_prompt_rows.unwrap_or(policy.prompt_rows);
+            policy.decode_steps = self.ane_decode_steps.unwrap_or(policy.decode_steps);
+            policy.drift_projection = self.drift_projection.clone();
+            config.host_placement = Some(std::sync::Arc::new(policy));
+        }
         // Upstream applies each scalar callback even for a currently unselected
         // strategy. Validate and retain all authored flags; only the selected
         // strategy decides execution. Unselected options never enable drafting.
@@ -541,6 +582,67 @@ mod tests {
     struct NgramCli {
         #[command(flatten)]
         engine: EngineArgs,
+    }
+    #[cfg(all(feature = "ane", target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn apple_placement_requires_explicit_host_and_nonzero_budget() -> anyhow::Result<()> {
+        use clap::Parser;
+        let parse = |args: &[&str]| NgramCli::try_parse_from(args);
+        assert!(parse(&["test", "--ane-weight-bytes", "123"]).is_err());
+        assert!(
+            parse(&[
+                "test",
+                "--device",
+                "cpu",
+                "--ane",
+                "both",
+                "--ane-weight-bytes",
+                "0"
+            ])
+            .is_err()
+        );
+        for device in ["cuda:0", "auto"] {
+            assert!(
+                parse(&["test", "--device", device, "--ane", "both"])?
+                    .engine
+                    .to_config()
+                    .is_err()
+            );
+        }
+        let cpu = parse(&["test", "--device", "cpu"])?.engine.to_config()?;
+        assert!(cpu.host_placement.is_none());
+        for (phase, decode) in [("prefill", false), ("both", true)] {
+            let cfg = parse(&[
+                "test",
+                "--device",
+                "cpu",
+                "--ane",
+                phase,
+                "--ane-weight-bytes",
+                "9000",
+                "--ane-prompt-rows",
+                "64",
+                "--ane-decode-steps",
+                "7",
+                "--drift-projection",
+                "plugin.dylib",
+            ])?
+            .engine
+            .to_config()?;
+            let placement = cfg.host_placement.unwrap();
+            let placement = (placement.as_ref() as &dyn std::any::Any)
+                .downcast_ref::<nxrt_engine::apple::ApplePlacement>()
+                .unwrap();
+            assert_eq!(placement.decode, decode);
+            assert_eq!(placement.weight_bytes.get(), 9000);
+            assert_eq!(placement.prompt_rows.get(), 64);
+            assert_eq!(placement.decode_steps, 7);
+            assert_eq!(
+                placement.drift_projection.as_deref(),
+                Some(std::path::Path::new("plugin.dylib"))
+            );
+        }
+        Ok(())
     }
     #[test]
     fn pinned_modulo_flags_keep_zero_inverted_limits_and_last_scalar() -> anyhow::Result<()> {

@@ -833,6 +833,9 @@ pub struct EngineConfig {
     pub decode_backend: EngineDecodeBackend,
     /// Explicit authored model-package variant. Flat directories reject a selector.
     pub package_variant: Option<String>,
+    /// Optional mixed execution policy for an immutable Native host decoder.
+    #[cfg(feature = "native-backend")]
+    pub host_placement: Option<std::sync::Arc<dyn crate::native_decode::HostPlacement>>,
     /// Native decoder device override. `None` follows the execution provider in
     /// [`nxrt_ort::SessionOptions`], including `ONNX_GENAI_EP`.
     pub native_device: Option<crate::native_decode_device::NativeDecodeDevice>,
@@ -1125,6 +1128,8 @@ impl Default for EngineConfig {
             __test_hooks: EngineTestHooks::default(),
             decode_backend: EngineDecodeBackend::Native,
             package_variant: None,
+            #[cfg(feature = "native-backend")]
+            host_placement: None,
             native_device: None,
             #[cfg(feature = "native-backend")]
             native_shared_kv_axes: None,

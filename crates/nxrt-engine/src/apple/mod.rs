@@ -1,0 +1,170 @@
+//! Opt-in host-owned mixed execution on Apple silicon.
+mod provider;
+use crate::native_decode::{HostPlacement, HostPlacementRun};
+
+use anyhow::{Result, ensure};
+use nxrt_ep_ane::prefill::{Admission, Counters};
+use nxrt_ep_api::ExecutionProvider;
+use nxrt_scheduler::residency::{ResidencyOffer, plan_residency};
+use std::sync::OnceLock;
+use std::{
+    num::{NonZeroU64, NonZeroUsize},
+    path::PathBuf,
+    sync::Arc,
+};
+
+/// Expected shape and traffic for ranking immutable regions at load time.
+/// Runtime cost checks still use each actual input shape.
+#[derive(Clone, Debug)]
+pub struct ApplePlacement {
+    pub decode: bool,
+    pub weight_bytes: NonZeroU64,
+    pub prompt_rows: NonZeroUsize,
+    pub decode_steps: usize,
+    pub drift_projection: Option<PathBuf>,
+    siblings: Option<Arc<Model>>,
+}
+
+struct Model {
+    pool: Arc<nxrt_ep_ane::prefill::ProgramPool>,
+    // Destroy programs before releasing the single model-level reservation.
+    funding: OnceLock<(Vec<(u32, usize)>, crate::ProcessorExternalAdmission)>,
+}
+
+impl std::fmt::Debug for Model {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AppleModel")
+            .field("funded", &self.funding.get().is_some())
+            .finish()
+    }
+}
+
+impl ApplePlacement {
+    pub fn new(decode: bool) -> Self {
+        Self {
+            decode,
+            weight_bytes: NonZeroU64::new(2 << 30).unwrap(),
+            prompt_rows: NonZeroUsize::new(128).unwrap(),
+            decode_steps: 32,
+            drift_projection: None,
+            siblings: None,
+        }
+    }
+}
+
+struct PlacementRun {
+    worker_policy: ApplePlacement,
+    admission: Arc<Admission>,
+    counters: Arc<Counters>,
+}
+
+impl HostPlacement for ApplePlacement {
+    fn attach(
+        &self,
+        cpu: Arc<dyn ExecutionProvider>,
+    ) -> Result<(Arc<dyn ExecutionProvider>, Box<dyn HostPlacementRun>)> {
+        let admission = Arc::new(Admission::default());
+        let mut worker_policy = self.clone();
+        let model = worker_policy.siblings.get_or_insert_with(|| {
+            Arc::new(Model {
+                pool: Arc::default(),
+                funding: OnceLock::new(),
+            })
+        });
+        let ep = provider::provider(
+            cpu,
+            provider::profile(self.decode),
+            self.drift_projection.as_deref(),
+        )?
+        .with_admission(admission.clone())
+        .with_program_pool(model.pool.clone());
+        let counters = ep.counters();
+        Ok((
+            Arc::new(ep),
+            Box::new(PlacementRun {
+                worker_policy,
+                admission,
+                counters,
+            }),
+        ))
+    }
+}
+impl HostPlacementRun for PlacementRun {
+    fn worker_policy(&self) -> Arc<dyn HostPlacement> {
+        Arc::new(self.worker_policy.clone())
+    }
+    fn commit(
+        &self,
+        graph: &nxrt_ir::Graph,
+        scope: &crate::ProcessorAllocationScope,
+    ) -> Result<()> {
+        let policy = &self.worker_policy;
+        let regions =
+            provider::profile(policy.decode).estimate_regions(graph, policy.prompt_rows)?;
+        let offers = regions
+            .iter()
+            .map(|r| ResidencyOffer {
+                bytes: NonZeroU64::new(r.weight_bytes.get() as u64)
+                    .expect("nonzero Apple weight size"),
+                prefill_savings_ns: (r.prefill_saved_us * 1000.) as u64,
+                decode_savings_ns: (r.decode_saved_us * policy.decode_steps as f64 * 1000.) as u64,
+                // Rank steady-state service after warmup.
+                setup_ns: 0,
+            })
+            .collect::<Vec<_>>();
+        let plan = plan_residency(&offers, policy.weight_bytes.get());
+        ensure!(
+            !plan.selected.is_empty(),
+            "no profitable immutable ANE regions fit {} bytes for the expected workload. Increase the ANE weight budget, adjust the prompt estimate or disable ANE",
+            policy.weight_bytes
+        );
+        let model = self
+            .worker_policy
+            .siblings
+            .as_ref()
+            .expect("attached placement");
+        let slots = plan
+            .selected
+            .iter()
+            .map(|&i| (regions[i].node.0, regions[i].weight_bytes.get()))
+            .collect::<Vec<_>>();
+        if let Some((prior, _)) = model.funding.get() {
+            ensure!(
+                prior == &slots,
+                "ANE worker placement differs from the primary owner. Reload the original model with the same placement"
+            );
+        } else {
+            let grant = scope
+                .reserve_external(plan.bytes, crate::ProcessorAllocationRole::DerivedWeights)?;
+            model.funding.set((slots, grant)).map_err(|_| {
+                anyhow::anyhow!(
+                    "concurrent ANE primary admission. Start the primary before its workers"
+                )
+            })?;
+        }
+        self.admission
+            .commit(plan.selected.iter().map(|&i| &regions[i]))?;
+        tracing::info!(
+            regions = plan.selected.len(),
+            weight_bytes = plan.bytes,
+            decode = policy.decode,
+            drift = policy.drift_projection.is_some(),
+            "admitted ANE placement"
+        );
+        Ok(())
+    }
+}
+
+impl Drop for PlacementRun {
+    fn drop(&mut self) {
+        let (compiled, calls, rows) = self.counters.snapshot();
+        tracing::info!(
+            compiled,
+            calls,
+            rows,
+            staged_bytes = self.counters.staged_bytes(),
+            drift_calls = self.counters.packed_calls(),
+            "Apple decoder execution"
+        );
+    }
+}

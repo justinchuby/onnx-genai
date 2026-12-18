@@ -23,6 +23,30 @@ use std::num::NonZeroUsize;
 use std::path::Path;
 use std::sync::Arc;
 
+/// Build a per-owner provider around the decoder's funded host executor.
+/// The placement may share immutable programs, never mutable decoder state.
+pub trait HostPlacement: std::any::Any + std::fmt::Debug + Send + Sync {
+    fn attach(
+        &self,
+        cpu: Arc<dyn nxrt_ep_api::ExecutionProvider>,
+    ) -> anyhow::Result<(
+        Arc<dyn nxrt_ep_api::ExecutionProvider>,
+        Box<dyn HostPlacementRun>,
+    )>;
+}
+
+/// A placement whose lifetime includes every execution using its reservations.
+pub trait HostPlacementRun: Send + Sync {
+    /// Admit selected regions after optimization, before the first forward.
+    fn commit(
+        &self,
+        graph: &nxrt_ir::Graph,
+        scope: &crate::ProcessorAllocationScope,
+    ) -> anyhow::Result<()>;
+    /// Freeze the primary owner's placement for independently loaded workers.
+    fn worker_policy(&self) -> Arc<dyn HostPlacement>;
+}
+
 mod backend;
 mod cpu;
 pub(crate) use cpu::NativeCpuVerifyTail;
@@ -187,6 +211,8 @@ pub struct NativeDecodeSession {
     /// `EngineConfig.native_decode_batch`.
     requested_slot_batch: usize,
     session: InferenceSession,
+    // Release reservations after the session and its bound programs.
+    pub(crate) placement_run: Option<Box<dyn HostPlacementRun>>,
     resident_plan: Option<resident::ResidentPlan>,
     pub(crate) state_identity: Option<[u8; 32]>,
     step_inputs: Vec<NativeStepInputBinding>,

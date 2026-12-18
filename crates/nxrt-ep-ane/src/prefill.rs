@@ -123,7 +123,8 @@ pub struct MixedPrecisionProvider {
     profile: Profile,
     packed: Option<PackedTarget>,
     admission: Option<Arc<Admission>>,
-    programs: Mutex<HashMap<BankKey, Arc<SharedProgram>>>,
+    pool: Option<Arc<ProgramPool>>,
+    programs: Mutex<HashMap<BankKey, LocalProgram>>,
     counters: Arc<Counters>,
 }
 impl MixedPrecisionProvider {
@@ -141,9 +142,16 @@ impl MixedPrecisionProvider {
             profile,
             packed: None,
             admission: None,
+            pool: None,
             programs: Mutex::default(),
             counters: Arc::default(),
         })
+    }
+    /// Share compiled weights and serialized IOSurface bindings across
+    /// independently owned executors of the same immutable graph.
+    pub fn with_program_pool(mut self, pool: Arc<ProgramPool>) -> Self {
+        self.pool = Some(pool);
+        self
     }
     pub fn with_admission(mut self, admission: Arc<Admission>) -> Self {
         self.admission = Some(admission);
@@ -457,6 +465,49 @@ impl BankKey {
         }
     }
 }
+struct LocalProgram {
+    // A sibling may have mapped identical bytes at a different address.
+    // Retain this mapping for the full lifetime of the local address key.
+    _owners: [nxrt_ir::TensorBytes; 3],
+    program: Arc<SharedProgram>,
+}
+
+/// Scope to one model and tile policy. No process-global pointers or KV.
+#[derive(Default)]
+pub struct ProgramPool {
+    entries: Mutex<HashMap<nxrt_ir::NodeId, (BankKey, Arc<SharedProgram>)>>,
+}
+
+impl ProgramPool {
+    fn bind(
+        &self,
+        node: nxrt_ir::NodeId,
+        key: &BankKey,
+        candidate: SharedProgram,
+    ) -> Result<Arc<SharedProgram>> {
+        let mut entries = self
+            .entries
+            .lock()
+            .map_err(|_| error("ANE program pool poisoned; reload the model"))?;
+        if let Some((prior, program)) = entries.get(&node) {
+            // Compare bytes at most once per local mapping, never per token.
+            if prior.dimensions != key.dimensions
+                || prior.formats != key.formats
+                || program.tile != candidate.tile
+                || program.decode != candidate.decode
+                || (prior.banks != key.banks && program.banks != candidate.banks)
+            {
+                return Err(error(format!(
+                    "ANE sibling node {node:?} changed weights, geometry or phase policy; use a separate program pool"
+                )));
+            }
+            return Ok(program.clone());
+        }
+        let program = Arc::new(candidate);
+        entries.insert(node, (key.clone(), program.clone()));
+        Ok(program)
+    }
+}
 struct SharedProgram {
     banks: [nxrt_ir::TensorBytes; 3],
     // ANE requests mutate the same input and output surfaces. Serialize each
@@ -666,20 +717,32 @@ impl ExecutionProvider for MixedPrecisionProvider {
                 {
                     return self.host.get_kernel(req.node, shapes, v);
                 }
-                let shared = self
+                let mut cache = self
                     .programs
                     .lock()
-                    .map_err(|_| error("ANE cache poisoned; recreate the provider"))?
-                    .entry(key)
-                    .or_insert_with(|| {
-                        Arc::new(SharedProgram {
-                            banks,
-                            programs: Mutex::default(),
-                            tile: self.profile.tile_rows.get(),
-                            decode: self.profile.min_rows.get() == 1,
-                        })
-                    })
-                    .clone();
+                    .map_err(|_| error("ANE cache poisoned; recreate the provider"))?;
+                let shared = if let Some(local) = cache.get(&key) {
+                    local.program.clone()
+                } else {
+                    let candidate = SharedProgram {
+                        banks: banks.clone(),
+                        programs: Mutex::default(),
+                        tile: self.profile.tile_rows.get(),
+                        decode: self.profile.min_rows.get() == 1,
+                    };
+                    let program = match &self.pool {
+                        Some(pool) => pool.bind(req.node.id(), &key, candidate)?,
+                        None => Arc::new(candidate),
+                    };
+                    cache.insert(
+                        key,
+                        LocalProgram {
+                            _owners: banks,
+                            program: program.clone(),
+                        },
+                    );
+                    program
+                };
                 return Ok(Box::new(Projection {
                     region,
                     shared,
@@ -836,6 +899,31 @@ mod tests {
         );
         assert!(Region::parse(&op, &shapes).is_none());
     }
+    #[test]
+    fn siblings_share_identical_mappings_only() {
+        let (op, shapes) = fixture();
+        let region = Region::parse(&op, &shapes).unwrap();
+        let pool = ProgramPool::default();
+        let bind = |v, tile| {
+            let banks = std::array::from_fn(|_| nxrt_ir::TensorBytes::from(vec![v; 16]));
+            let key = BankKey::new(&region, &banks);
+            pool.bind(
+                nxrt_ir::NodeId(3),
+                &key,
+                SharedProgram {
+                    banks,
+                    programs: Mutex::default(),
+                    tile,
+                    decode: true,
+                },
+            )
+        };
+        let first = bind(1, 128).unwrap();
+        assert!(Arc::ptr_eq(&first, &bind(1, 128).unwrap()));
+        assert!(bind(2, 128).is_err());
+        assert!(bind(1, 64).is_err());
+    }
+
     #[test]
     fn cache_ignores_batch_size_but_separates_weights_and_geometry() {
         let (op, shapes) = fixture();

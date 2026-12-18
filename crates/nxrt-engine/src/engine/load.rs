@@ -203,6 +203,14 @@ impl Engine {
         // because an environment override changed during startup.
         config.decode_backend = EngineDecodeBackend::Native;
         config.native_device = Some(crate::NativeDecodeDevice::Cpu);
+        #[cfg(feature = "native-backend")]
+        {
+            config.host_placement = self
+                .native_session
+                .as_ref()
+                .and_then(|s| s.placement_run.as_ref())
+                .map(|run| run.worker_policy());
+        }
         // Share the already-loaded ordinary ONNX `(graph, Arc<WeightStore>)`
         // across sibling CPU workers when the store carries no domain-bound
         // external mapping grants, so inline-weight workers reuse immutable
@@ -794,6 +802,11 @@ impl Engine {
             config.native_shared_kv_axes.is_none(),
             "shared KV package load requires a workflow with a hosted native decoder step"
         );
+        #[cfg(feature = "native-backend")]
+        anyhow::ensure!(
+            config.host_placement.is_none(),
+            "Host placement requires a Native decoder. Disable the placement for interpreted workflows"
+        );
         let mut session_options = session_options;
         session_options.onnx_load_limits = config.onnx_load_limits;
         admit_stateful_ngram_backend(&config.speculative_mode, false)?;
@@ -1187,6 +1200,14 @@ impl Engine {
             &config.speculative_mode,
             decode_backend == EngineDecodeBackend::Native,
         )?;
+        #[cfg(feature = "native-backend")]
+        if config.host_placement.is_some() {
+            anyhow::ensure!(
+                decode_backend == EngineDecodeBackend::Native
+                    && config.native_state_files == crate::NativeStateFilePolicy::Disabled,
+                "Host placement requires the Native backend with state files disabled to isolate mixed-precision KV"
+            );
+        }
         let requests_gguf_sidecar_pool = matches!(
             config.speculative_mode,
             SpeculativeMode::GgufMtp { .. }
@@ -2132,21 +2153,22 @@ impl Engine {
                 program.storage_policy == nxrt_metadata::WorkflowStoragePolicy::PrivateHost
             })
         });
-        let target_cpu_resources = if requires_history_replay
+        let target_cpu_resources = if config.host_placement.is_some()
+            || requires_history_replay
             || named_private_host
             || matches!(
                 prepared.hosted_workflow(),
                 Some(crate::pipeline::HostedWorkflowSource::Files(_))
             ) {
             governor.managed_cpu_memory_resources(cache_retention.clone())
-                .context("bind original Host payload ownership required by historical replay, a declared private program, or hosted structured execution before loading the target")?
+                .context("bind original Host payload ownership required by host placement, historical replay, a declared private program, or hosted structured execution before loading the target")?
         } else {
             governor.cpu_memory_resources(cache_retention.clone())
         };
         let native_session = {
             let _span = nxrt_ort::prof_span!("engine.native_session_load");
             let decoder_source = shared_decoder_source.unwrap_or_else(|| prepared.native_source());
-            crate::native_decode::NativeDecodeSession::load_with_resources(
+            crate::native_decode::NativeDecodeSession::load_placed(
                 decoder_source,
                 native_device.clone(),
                 crate::native_decode::NativeDecodeLoadOptions {
@@ -2178,6 +2200,7 @@ impl Engine {
                     decode_precision: config.decode_precision,
                     decode_batch: config.native_decode_batch,
                 },
+                config.host_placement.as_deref(),
             )
             .map_err(|error| anyhow::anyhow!("Failed to load native decoder session: {error:#}"))?
         };
