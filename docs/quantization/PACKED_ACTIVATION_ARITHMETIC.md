@@ -155,11 +155,15 @@ claimed. CUDA execution and model-quality evaluation require separate evidence.
 blocks (partial blocks are zero padded). The first value with the largest
 magnitude supplies the signed `max`; `iscale = -127 / max`, codes are
 `min(127, nearest_int(iscale * x))` with ties to even, `d = 1 / iscale` is
-stored as f32, and 16 per-16-code sums are kept. All-zero blocks have zero
-scale and codes. A block whose nonzero maximum is below `127 / f32::MAX`
-overflows `iscale`; ggml asserts that input out of `nearest_int`'s range, so
-`q8_k` defines it as the all-zero block (its exact contribution is below any
-representable product). Non-finite activations produce actionable errors.
+stored as little-endian f32, followed by 256 signed byte codes and 16
+little-endian i16 sums of consecutive 16-code groups. All-zero blocks and
+blocks whose reciprocal calculation overflows are all-zero on the wire.
+Non-finite activations produce actionable errors.
+
+`nxrt_quantization::q8_k::Q8KBlock` borrows one exact 292-byte block to read
+its scale, signed codes and group sums. `nxrt_quantization::q8_k::encode_row`
+writes the same wire layout into caller-supplied storage; native CPU uses the
+shared encoder with AVX2 specialization for full blocks when available.
 
 Per weight super-block, Q2_K computes exact i32 `S = sum_g scale_g * dot_g`
 and `M = sum_g min_g * bsum_g` over its sixteen 16-value groups. Each group's

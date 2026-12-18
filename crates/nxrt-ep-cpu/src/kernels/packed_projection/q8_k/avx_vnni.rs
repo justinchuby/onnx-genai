@@ -26,7 +26,7 @@ macro_rules! define_q4_k_vnni256 {
                 activation: &[u8],
                 ones: __m256i,
             ) -> __m256i {
-                let pair_sums = _mm256_madd_epi16(unsafe { load(activation, 4 + QK_K) }, ones);
+                let pair_sums = _mm256_madd_epi16(unsafe { load(activation, SUMS_OFFSET) }, ones);
                 let mut minimum = _mm256_setzero_si256();
                 for sub in 0..8 {
                     let mins = _mm256_cvtepu8_epi32(unsafe {
@@ -42,7 +42,7 @@ macro_rules! define_q4_k_vnni256 {
             #[target_feature(enable = $features)]
             unsafe fn combine_rows8_block(
                 block: &[u8],
-                activation: &[u8],
+                activation: &ActivationBlock,
                 scaled: __m256i,
                 minimum: __m256i,
                 sums: __m256,
@@ -68,13 +68,13 @@ macro_rules! define_q4_k_vnni256 {
                 let mut sums = _mm256_setzero_ps();
                 for (block, activation) in group
                     .chunks_exact(Q4_K_ROWS8_BYTES)
-                    .zip(activations.chunks_exact(ACTIVATION_BYTES))
+                    .zip(activation_blocks(activations))
                 {
                     let mut scaled = _mm256_setzero_si256();
                     for pair in 0..4 {
                         let mut acc_lo = _mm256_setzero_si256();
                         let mut acc_hi = _mm256_setzero_si256();
-                        let off = 4 + 64 * pair;
+                        let off = CODES_OFFSET + 64 * pair;
                         for t in 0..8 {
                             let packed = unsafe { load(block, ROWS8_QUANTS + (pair * 8 + t) * 32) };
                             let low = _mm256_and_si256(packed, nibbles);
@@ -122,7 +122,7 @@ macro_rules! define_q4_k_vnni256 {
                 for ((b0, b1), activation) in g0
                     .chunks_exact(Q4_K_ROWS8_BYTES)
                     .zip(g1.chunks_exact(Q4_K_ROWS8_BYTES))
-                    .zip(activations.chunks_exact(ACTIVATION_BYTES))
+                    .zip(activation_blocks(activations))
                 {
                     let mut scaled0 = _mm256_setzero_si256();
                     let mut scaled1 = _mm256_setzero_si256();
@@ -131,7 +131,7 @@ macro_rules! define_q4_k_vnni256 {
                         let mut acc0_hi = _mm256_setzero_si256();
                         let mut acc1_lo = _mm256_setzero_si256();
                         let mut acc1_hi = _mm256_setzero_si256();
-                        let off = 4 + 64 * pair;
+                        let off = CODES_OFFSET + 64 * pair;
                         for t in 0..8 {
                             let a_lo = _mm256_set1_epi32(unsafe {
                                 std::ptr::read_unaligned(
@@ -197,15 +197,15 @@ macro_rules! define_q4_k_vnni256 {
                 let nibbles = _mm256_set1_epi8(0x0f);
                 let ones = _mm256_set1_epi16(1);
                 let mut sums = [_mm256_setzero_ps(); GEMM_ROWS];
+                let activations = activations.map(activation_blocks);
                 for (index, block) in group.chunks_exact(Q4_K_ROWS8_BYTES).enumerate() {
-                    let rows: [&[u8]; GEMM_ROWS] = std::array::from_fn(|row| {
-                        &activations[row][index * ACTIVATION_BYTES..][..ACTIVATION_BYTES]
-                    });
+                    let rows: [&ActivationBlock; GEMM_ROWS] =
+                        std::array::from_fn(|row| &activations[row][index]);
                     let mut scaled = [_mm256_setzero_si256(); GEMM_ROWS];
                     for pair in 0..4 {
                         let mut acc_lo = [_mm256_setzero_si256(); GEMM_ROWS];
                         let mut acc_hi = [_mm256_setzero_si256(); GEMM_ROWS];
-                        let off = 4 + 64 * pair;
+                        let off = CODES_OFFSET + 64 * pair;
                         for t in 0..8 {
                             let packed = unsafe { load(block, ROWS8_QUANTS + (pair * 8 + t) * 32) };
                             let low = _mm256_and_si256(packed, nibbles);
