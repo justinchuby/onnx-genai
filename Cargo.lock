@@ -3096,6 +3096,7 @@ name = "nxrt-mobius"
 version = "0.1.0-dev.8"
 dependencies = [
  "half",
+ "nxrt-ep-api",
  "nxrt-ep-cpu",
  "nxrt-ep-qnn",
  "nxrt-ir",
@@ -3109,6 +3110,7 @@ dependencies = [
  "nxrt-preprocess",
  "nxrt-session",
  "nxrt-shape-inference",
+ "onnx-std",
  "serde",
  "serde_json",
  "tempfile",

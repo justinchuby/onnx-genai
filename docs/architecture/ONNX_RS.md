@@ -982,6 +982,16 @@ Rewritten nodes are checked against the selected providers; automatic mode
 retains the source graph if a rewrite is unsupported, while strict mode reports
 the provider decline.
 
+`cargo test -p nxrt-mobius --test opset29_gguf_e2e` runs CPU end-to-end GGUF
+prefill and decode against an independent scalar Qwen decoder, including KV,
+hidden states, logits and a legacy `Softmax@12` rewrite. It also checks the
+selected accelerator when its optional test configuration is present: set
+`NXRT_ML_DRIFT_TEST_PLUGIN` and `NXRT_ML_DRIFT_BACKEND_LIBRARY` for Metal, or
+`QNN_TEST_LIB_DIR` for QNN HTP plus CPU fallback. CUDA uses
+`--features opset-e2e-cuda` and `NXRT_OPSET_E2E_CUDA=1`. The Metal E2E covers
+dense Qwen prefill and fixed-QSA Qwen4 prefill/decode; its whole-graph compiler
+currently refuses a growing dynamic KV cache in the dense Qwen graph.
+
 ---
 
 ## 11. Custom Op Registration
