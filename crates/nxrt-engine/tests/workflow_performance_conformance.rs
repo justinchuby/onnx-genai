@@ -17,6 +17,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::Context;
+use nxrt_engine::pipeline::device_transfer;
 use nxrt_engine::{
     Engine, EngineConfig, GenerateOptions, GeneratePrompt, GenerateRequest,
     PipelineGenerateRequest, pipeline::WorkflowOutputRole,
@@ -259,7 +260,10 @@ impl StableRunner {
             .iter()
             .map(|(_, output)| {
                 if let Some(device) = self.session.cuda_device_id() {
-                    output.to_host_from_cuda(device).map_err(Into::into)
+                    // SAFETY: the test reads its completed ORT binding on the
+                    // session's selected device.
+                    unsafe { device_transfer::materialize_cuda_on_host(output, device) }
+                        .map_err(Into::into)
                 } else {
                     Value::from_raw_bytes(output.to_raw_bytes()?, output.shape(), output.dtype())
                         .map_err(Into::into)
@@ -274,7 +278,8 @@ fn copy_value(source: &Value, destination: &Value, device: Option<i32>) -> anyho
         return Ok(());
     }
     if let Some(device) = device {
-        destination.copy_from_cuda(source, device)?;
+        // SAFETY: these are the test session's live inputs and output buffers.
+        unsafe { device_transfer::copy_cuda(destination, source, device)? };
     } else {
         destination.copy_from_host(source)?;
     }

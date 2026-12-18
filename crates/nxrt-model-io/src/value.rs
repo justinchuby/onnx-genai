@@ -160,6 +160,10 @@ pub trait ForeignTensorStorage: Any {
     fn data_ptr(&self) -> Result<*mut std::ffi::c_void>;
     fn is_host_resident(&self) -> Result<bool>;
     fn device_id(&self) -> Result<i32>;
+    /// Return a CUDA ordinal only when this backend identifies CUDA backing.
+    fn cuda_device_id(&self) -> Result<Option<i32>> {
+        Ok(None)
+    }
     fn as_any(&self) -> &dyn Any;
 }
 /// Tensor storage with an explicitly materialized ORT reference view.
@@ -587,6 +591,11 @@ impl Value {
         self.shape.iter().product::<i64>() as usize
     }
 
+    /// Validate a concrete tensor shape and return its addressable element count.
+    pub fn checked_element_count(shape: &[i64]) -> Result<usize> {
+        validate_shape(shape, None)
+    }
+
     /// Copy the tensor's raw little-endian element bytes out of a CPU tensor.
     ///
     /// Counterpart to [`Value::from_raw_bytes`] used by the backend-neutral
@@ -617,6 +626,21 @@ impl Value {
             TensorBacking::Alias { owner, .. } => owner.device_id(),
             TensorBacking::Foreign(owner) => owner.device_id(),
             _ => Ok(0),
+        }
+    }
+
+    /// CUDA backing reported by the allocation owner, not inferred from an
+    /// ordinal or from the fact that the value is not host-accessible.
+    pub fn cuda_device_id(&self) -> Result<Option<i32>> {
+        match &self.backing {
+            TensorBacking::External {
+                placement,
+                host_accessible: false,
+                ..
+            } if placement.device_name() == "Cuda" => Ok(Some(placement.device_id())),
+            TensorBacking::Alias { owner, .. } => owner.cuda_device_id(),
+            TensorBacking::Foreign(owner) => owner.cuda_device_id(),
+            _ => Ok(None),
         }
     }
 
@@ -921,185 +945,6 @@ impl Value {
         Ok(())
     }
 
-    /// Copy an identically typed/shaped tensor between host and CUDA memory.
-    ///
-    /// CPU-to-CPU copies use ordinary host memory. Any copy involving device
-    /// memory uses the selected CUDA device explicitly so callers can refresh
-    /// stable graph-capture buffers without replacing their addresses.
-    pub fn copy_from_cuda(&self, source: &Value, device_id: i32) -> Result<()> {
-        if self.shape != source.shape || self.dtype != source.dtype {
-            return Err(ModelIoError::InvalidArgument(format!(
-                "CUDA tensor copy requires identical tensors, destination {:?} {:?}, source {:?} {:?}",
-                self.dtype, self.shape, source.dtype, source.shape
-            )));
-        }
-
-        let destination_host = self.is_host_resident()?;
-        let source_host = source.is_host_resident()?;
-        if destination_host && source_host {
-            return self.copy_from_host(source);
-        }
-        #[cfg(feature = "cuda")]
-        {
-            let bytes = self
-                .numel()
-                .checked_mul(self.dtype.byte_size())
-                .ok_or_else(|| {
-                    ModelIoError::InvalidArgument("CUDA tensor copy byte size overflows".into())
-                })?;
-            let destination = self.data_ptr_addr()?;
-            let source_ptr = source.data_ptr_addr()?;
-            let _guard = crate::interop::cuda::DeviceGuard::set(device_id)?;
-            match (destination_host, source_host) {
-                (false, true) => crate::interop::cuda::memcpy_host_to_device(
-                    destination,
-                    source.as_raw_bytes()?,
-                )?,
-                (true, false) => {
-                    // SAFETY: destination is a host tensor with exactly `bytes`
-                    // writable bytes and remains alive for the copy.
-                    let destination_bytes =
-                        unsafe { std::slice::from_raw_parts_mut(destination as *mut u8, bytes) };
-                    crate::interop::cuda::memcpy_device_to_host(destination_bytes, source_ptr)?
-                }
-                (false, false) => {
-                    crate::interop::cuda::memcpy_device_to_device(destination, source_ptr, bytes)?
-                }
-                (true, true) => unreachable!(),
-            }
-            Ok(())
-        }
-        #[cfg(not(feature = "cuda"))]
-        {
-            let _ = device_id;
-            Err(ModelIoError::InvalidArgument(
-                "tensor copy involves CUDA memory but this build has no CUDA support".into(),
-            ))
-        }
-    }
-
-    /// Enqueue a same-device CUDA copy without synchronizing the device.
-    pub fn copy_from_cuda_async(&self, source: &Value, device_id: i32) -> Result<()> {
-        if self.shape != source.shape || self.dtype != source.dtype {
-            return Err(ModelIoError::InvalidArgument(format!(
-                "asynchronous CUDA tensor copy requires identical tensors, destination {:?} {:?}, source {:?} {:?}",
-                self.dtype, self.shape, source.dtype, source.shape
-            )));
-        }
-        if self.is_host_resident()? || source.is_host_resident()? {
-            return Err(ModelIoError::InvalidArgument(
-                "asynchronous CUDA tensor copy requires device-resident tensors".into(),
-            ));
-        }
-        #[cfg(feature = "cuda")]
-        {
-            let bytes = self
-                .numel()
-                .checked_mul(self.dtype.byte_size())
-                .ok_or_else(|| {
-                    ModelIoError::InvalidArgument("CUDA tensor copy byte size overflows".into())
-                })?;
-            let _guard = crate::interop::cuda::DeviceGuard::set(device_id)?;
-            crate::interop::cuda::memcpy_device_to_device_async(
-                self.data_ptr_addr()?,
-                source.data_ptr_addr()?,
-                bytes,
-            )
-        }
-        #[cfg(not(feature = "cuda"))]
-        {
-            let _ = device_id;
-            Err(ModelIoError::InvalidArgument(
-                "asynchronous CUDA copy requires the cuda feature".into(),
-            ))
-        }
-    }
-
-    /// Copy this tensor into a newly allocated CPU tensor.
-    pub fn to_host_from_cuda(&self, device_id: i32) -> Result<Self> {
-        let host = Self::empty(&self.shape, self.dtype)?;
-        host.copy_from_cuda(self, device_id)?;
-        Ok(host)
-    }
-
-    /// Allocate an uninitialized tensor in CUDA device memory on `device_id`.
-    ///
-    /// The returned value *owns* its allocation: the backing
-    /// [`crate::interop::cuda::CudaAllocation`] travels with the value and frees the
-    /// device memory only when the value — and every
-    /// [`alias_with_offset`](Self::alias_with_offset) view derived from it —
-    /// has dropped.
-    ///
-    /// This exists so an interpreter construct can build a tensor *where its
-    /// operands already are*. A destination that has to be allocated on the
-    /// host and uploaded is a host round trip by another name, and the fused
-    /// input of a speculative proposal step is exactly that destination.
-    ///
-    /// The contents are whatever the device last left there; every caller here
-    /// overwrites the whole buffer, and [`fill_zero_device`](Self::fill_zero_device)
-    /// is available for one that cannot.
-    #[cfg(feature = "cuda")]
-    pub fn empty_cuda(shape: &[i64], dtype: DataType, device_id: i32) -> Result<Self> {
-        validate_shape(shape, None)?;
-        let numel = shape.iter().try_fold(1usize, |acc, &dim| {
-            acc.checked_mul(dim as usize).ok_or_else(|| {
-                ModelIoError::InvalidArgument(format!("tensor shape too large: {shape:?}"))
-            })
-        })?;
-        let bytes = numel.checked_mul(dtype.byte_size()).ok_or_else(|| {
-            ModelIoError::InvalidArgument(format!("tensor {shape:?} byte size overflows usize"))
-        })?;
-        if bytes == 0 {
-            return Err(ModelIoError::InvalidArgument(format!(
-                "cannot allocate a device tensor with no elements (shape {shape:?}); an empty \
-                 tensor has no device address to publish, so build it on the host instead"
-            )));
-        }
-        let allocation = crate::interop::cuda::CudaAllocation::new(device_id, bytes)?;
-        let device_ptr = allocation.device_ptr() as *mut std::ffi::c_void;
-        let memory_info = MemoryPlacement::cuda(device_id);
-        // SAFETY: `device_ptr` is this process's own `cudaMalloc` allocation on
-        // `device_id`, valid for exactly `bytes`, and the returned value takes
-        // ownership of the guard that frees it — so the allocation outlives the
-        // value and every ORT use of it.
-        unsafe {
-            Self::from_external_memory_with_owner(
-                device_ptr,
-                bytes,
-                shape,
-                dtype,
-                &memory_info,
-                Box::new(allocation),
-            )
-        }
-    }
-
-    /// Zero every byte of a device-resident tensor.
-    ///
-    /// The companion to [`empty_cuda`](Self::empty_cuda): a buffer a caller
-    /// cannot prove it fully overwrites is zeroed rather than left holding
-    /// whatever the device last wrote there.
-    #[cfg(feature = "cuda")]
-    pub fn fill_zero_device(&self, device_id: i32) -> Result<()> {
-        if self.is_host_resident()? {
-            return Err(ModelIoError::InvalidArgument(
-                "fill_zero_device requires a device-resident tensor; this one is on the host"
-                    .into(),
-            ));
-        }
-        let bytes = self
-            .numel()
-            .checked_mul(self.dtype.byte_size())
-            .ok_or_else(|| {
-                ModelIoError::InvalidArgument("device zero-fill byte size overflows usize".into())
-            })?;
-        if bytes == 0 {
-            return Ok(());
-        }
-        let _guard = crate::interop::cuda::DeviceGuard::set(device_id)?;
-        crate::interop::cuda::memset_zero(self.data_ptr_addr()?, bytes)
-    }
-
     /// Borrow this tensor's elements as `f32`.
     ///
     /// The borrowing counterpart of [`to_vec_f32`](Self::to_vec_f32), for a
@@ -1265,97 +1110,6 @@ impl Value {
             }
         }
         Ok(())
-    }
-
-    /// Overwrite the leading `data.len()` `Int64` elements of a **CUDA
-    /// device-resident** tensor in place via a host->device copy, leaving the
-    /// tensor's OrtValue (and its device buffer address) unchanged.
-    ///
-    /// Device counterpart of [`write_i64_prefix`](Self::write_i64_prefix): the
-    /// captured decode loop keeps `input_ids` / `position_ids` device-resident so
-    /// the captured CUDA graph reads them in place on every replay (no per-step
-    /// clear + re-bind of the IoBinding set — see the note on
-    /// [`DecodeSession::step_captured`](crate::decode) and issue
-    /// microsoft/onnxruntime#29782). `device_id` pins the copy to the tensor's
-    /// CUDA device.
-    #[cfg(feature = "cuda")]
-    pub fn write_i64_prefix_device(&self, data: &[i64], device_id: i32) -> Result<()> {
-        if self.dtype != DataType::Int64 {
-            return Err(ModelIoError::InvalidArgument(format!(
-                "write_i64_prefix_device requires an Int64 tensor, got {:?}",
-                self.dtype
-            )));
-        }
-        if data.len() > self.numel() {
-            return Err(ModelIoError::InvalidArgument(format!(
-                "write_i64_prefix_device length {} exceeds tensor capacity {}",
-                data.len(),
-                self.numel()
-            )));
-        }
-        if data.is_empty() {
-            return Ok(());
-        }
-        let dst = self.data_ptr_addr()?;
-        // SAFETY: `data` is a valid `[i64]`; reinterpreting it as bytes for the
-        // duration of this call yields exactly `size_of_val(data)` initialized
-        // bytes with no aliasing concerns (read-only view).
-        let src = unsafe {
-            std::slice::from_raw_parts(data.as_ptr().cast::<u8>(), std::mem::size_of_val(data))
-        };
-        let _guard = crate::interop::cuda::DeviceGuard::set(device_id)?;
-        crate::interop::cuda::memcpy_host_to_device(dst, src)
-    }
-
-    /// Set `count` consecutive `Int64` elements starting at `start` of a **CUDA
-    /// device-resident** tensor to `value`, in place, via a host->device copy.
-    ///
-    /// Device counterpart of [`fill_i64_range`](Self::fill_i64_range) for the
-    /// captured-decode attention mask (see
-    /// [`write_i64_prefix_device`](Self::write_i64_prefix_device)). Stages the
-    /// `count` values in a host buffer and copies them to the tensor's device
-    /// memory at the element offset `start`.
-    #[cfg(feature = "cuda")]
-    pub fn fill_i64_range_device(
-        &self,
-        start: usize,
-        count: usize,
-        value: i64,
-        device_id: i32,
-    ) -> Result<()> {
-        if self.dtype != DataType::Int64 {
-            return Err(ModelIoError::InvalidArgument(format!(
-                "fill_i64_range_device requires an Int64 tensor, got {:?}",
-                self.dtype
-            )));
-        }
-        let end = start.checked_add(count).ok_or_else(|| {
-            ModelIoError::InvalidArgument("fill_i64_range_device range overflows usize".into())
-        })?;
-        if end > self.numel() {
-            return Err(ModelIoError::InvalidArgument(format!(
-                "fill_i64_range_device end {} exceeds tensor capacity {}",
-                end,
-                self.numel()
-            )));
-        }
-        if count == 0 {
-            return Ok(());
-        }
-        let dst = self
-            .data_ptr_addr()?
-            .checked_add(start * std::mem::size_of::<i64>())
-            .ok_or_else(|| {
-                ModelIoError::InvalidArgument("fill_i64_range_device offset overflows usize".into())
-            })?;
-        let host = vec![value; count];
-        // SAFETY: `host` is a valid `[i64; count]`; the byte view is read-only
-        // and lives for the duration of the copy.
-        let src = unsafe {
-            std::slice::from_raw_parts(host.as_ptr().cast::<u8>(), std::mem::size_of_val(&host[..]))
-        };
-        let _guard = crate::interop::cuda::DeviceGuard::set(device_id)?;
-        crate::interop::cuda::memcpy_host_to_device(dst, src)
     }
 
     /// Deep-copy this tensor into a fresh host-owned [`Value`] with its own

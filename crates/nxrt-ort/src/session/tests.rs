@@ -844,6 +844,62 @@ fn snapshot_non_utf8_paths_fail_without_lossy_resource_redirection() {
 }
 
 #[test]
+fn stable_binding_accepts_a_session_input_with_matching_cpu_placement() {
+    let bytes = nxrt_loader::proto::textproto_to_binary(
+        r#"
+        ir_version: 9
+        opset_import { domain: "" version: 13 }
+        graph {
+            name: "binding_placement"
+            input { name: "x" type { tensor_type { elem_type: 7 shape { dim { dim_value: 1 } } } } }
+            node { op_type: "Identity" input: "x" output: "y" }
+            output { name: "y" type { tensor_type { elem_type: 7 shape { dim { dim_value: 1 } } } } }
+        }
+        "#,
+        &nxrt_loader::OnnxLoadLimits::default(),
+    )
+    .unwrap();
+    let env = Environment::new("stable-binding-placement").unwrap();
+    let mut session =
+        Session::from_model_bytes(&env, "binding-placement", &bytes, SessionOptions::cpu())
+            .unwrap();
+    assert!(session.uncaptured_run_options().unwrap().is_none());
+    session.graph_capture = true;
+    let options = session.uncaptured_run_options().unwrap().unwrap();
+    let get_entry = crate::error::api().unwrap().GetRunConfigEntry.unwrap();
+    // SAFETY: `options` owns the run settings and the key is a C string.
+    let graph_id = unsafe { get_entry(options.ptr.as_ptr(), c"gpu_graph_id".as_ptr()) };
+    assert!(!graph_id.is_null());
+    // SAFETY: ORT's config value is borrowed from the live run options.
+    assert_eq!(unsafe { std::ffi::CStr::from_ptr(graph_id) }, c"-1");
+    let input = Value::from_slice_i64(&[2], &[1]).unwrap();
+    assert!(
+        session
+            .inputs_match_binding_placement([("x", &input)])
+            .unwrap()
+    );
+    let output = Value::empty(&[1], DataType::Int64).unwrap();
+    let mut binding = crate::IoBinding::new(&session).unwrap();
+    binding.bind_input("x", &input).unwrap();
+    binding.bind_output("y", &output).unwrap();
+    for token in [2, 8] {
+        input.write_i64_prefix(&[token]).unwrap();
+        session.run_with_binding(&binding).unwrap();
+        assert_eq!(output.to_vec_i64().unwrap(), [token]);
+        assert_eq!(
+            session.run(&[("x", &input)]).unwrap()[0]
+                .to_vec_i64()
+                .unwrap(),
+            [token]
+        );
+    }
+    let error = session
+        .inputs_match_binding_placement([("missing", &input)])
+        .unwrap_err();
+    assert!(error.to_string().contains("unknown input 'missing'"));
+}
+
+#[test]
 fn admitted_snapshot_loads_relative_external_weights_after_source_replacement() {
     let directory = tempfile::tempdir().unwrap();
     let model_path = directory.path().join("模型.onnx");

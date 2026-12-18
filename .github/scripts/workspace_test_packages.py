@@ -566,6 +566,10 @@ def violates_layer_boundary(package: str, section: str, dep: str) -> bool:
             return True
         if package == "nxrt-server" and dep in {"nxrt-loader", "nxrt-cuda-memory", "cudarc"}:
             return True
+        if package == "nxrt-model-io" and dep in {
+            "nxrt-cuda-memory", "nxrt-cuda-version-guard", "cudarc"
+        }:
+            return True
     return (
         package.startswith("nxrt-")
         and package not in GENAI_LAYER_PACKAGES
@@ -3353,6 +3357,20 @@ def _self_test_arms() -> tuple[int, int]:
             {"simulate_inverted_dep": ("nxrt-server", "dependencies", "nxrt-cuda-memory")},
             1,
             ["nxrt-server", "nxrt-cuda-memory"],
+        ),
+        (
+            "verify rejects CUDA runtime discovery in Model I/O",
+            verify,
+            {"simulate_inverted_dep": ("nxrt-model-io", "dependencies", "nxrt-cuda-version-guard")},
+            1,
+            ["nxrt-model-io", "nxrt-cuda-version-guard"],
+        ),
+        (
+            "verify rejects lower CUDA memory mechanisms as Model I/O build dependencies",
+            verify,
+            {"simulate_inverted_dep": ("nxrt-model-io", "build-dependencies", "nxrt-cuda-memory")},
+            1,
+            ["nxrt-model-io", "nxrt-cuda-memory"],
         ),
         ("verify-required-tier (control)", verify_required_tier, {}, 0, []),
         # Driven through the real entry point, not the helper: the defect this

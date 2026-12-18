@@ -6,6 +6,7 @@ Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separatio
 - Core GenAI orchestration: unified turn transactions, decode/prefill loops, sampling, speculative decoding, pipeline execution, and backend selection.
 - Text-level reasoning control resolution against the authored template and tokenizer; surfaces own wire aliases and request defaults.
 - Shared device memory authority and batch limit changes; surfaces select policy without managing device pools.
+- Explicit workflow value transfers across backend boundaries; device drivers and raw memory operations stay in the device memory layer.
 - Decode hot-path buffer discipline: release `StepTransient` pooled outputs before acquiring the next step's buffers (checked by `.github/scripts/verify_hotpath_invariants.py`), mutate pooled UMA state in place, and preserve fixed-KV `Arc` exclusivity.
 
 ## Does not own

@@ -2604,6 +2604,8 @@ name = "nxrt-cuda-memory"
 version = "0.1.0-dev.8"
 dependencies = [
  "cudarc",
+ "libloading 0.8.9",
+ "nxrt-cuda-version-guard",
  "nxrt-memory-api",
  "nxrt-memory-governor",
  "nxrt-virtual-memory",
@@ -3157,8 +3159,6 @@ dependencies = [
  "anyhow",
  "bitcannon",
  "half",
- "libloading 0.8.9",
- "nxrt-cuda-version-guard",
  "nxrt-fancy-regex",
  "nxrt-ir",
  "nxrt-loader",

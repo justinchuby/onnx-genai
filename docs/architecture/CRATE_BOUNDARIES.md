@@ -16,6 +16,9 @@ refactors tracked in [#3684](https://github.com/justinchuby/nxrt/issues/3684).
   views belong to the ORT adapter; shared contracts must not require loading ORT.
 - Model construction and import frontends consume canonical graph interface
   facts. An external format importer does not own the universal model schema.
+- Model I/O describes tensor geometry and backing without loading hardware
+  drivers. Explicit workflow transfers and ORT capture updates use the CUDA
+  runtime interop owned by `nxrt-cuda-memory`.
 - `nxrt-loader` reads physical containers; `nxrt-model-io` interprets GGUF and
   PEFT adapter factors. The pipeline binds those normalized factors to graph
   targets and retains their memory leases. HTTP cache code owns access to
