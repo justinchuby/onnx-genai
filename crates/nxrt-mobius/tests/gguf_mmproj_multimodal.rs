@@ -1117,6 +1117,27 @@ fn qwen2a_fixed_mel_projector_matches_scalar_oracle_and_counts() {
         error.to_string().contains("exact feature counts"),
         "{error}"
     );
+    for (file, key, shape) in [
+        ("extra-norm.gguf", "a.blk.0.norm_out.weight", &[2][..]),
+        ("extra-conv.gguf", "a.blk.0.conv_dw.weight", &[2, 1, 3][..]),
+    ] {
+        let mut malformed = MmprojBuilder {
+            facts: b.facts.clone(),
+            tensors: b.tensors.clone(),
+        };
+        malformed.add_ones(key, shape);
+        let (policy, opened) = malformed.build_source(dir.path(), file);
+        let source = opened.admit_and_map(policy, || Ok(())).unwrap();
+        let index = source.gguf_index().unwrap();
+        let Err(error) = audio_mmproj::build_qwen2a_for_mel_frames(&index, opts(), 6) else {
+            panic!("Qwen2A must refuse nonreference block tensor {key}");
+        };
+        let message = error.to_string();
+        assert!(
+            message.contains(key) && message.contains("Qwen2A transformer"),
+            "{message}"
+        );
+    }
     for frames in [0, 2, 9] {
         let Err(error) = audio_mmproj::build_qwen2a_for_mel_frames(&index, opts(), frames) else {
             panic!("frame count {frames} is outside the position or pooling bounds");
@@ -1234,11 +1255,24 @@ fn original_qwen2a_header_builds_the_fixed_mel_graph() {
         .unwrap();
     let index = nxrt_loader::gguf_index(&header, 2_623_983_328).unwrap();
     let built =
-        audio_mmproj::build_qwen2a_for_mel_frames(&index, original_qwen2a_opts(), 3000).unwrap();
+        audio_mmproj::build_qwen2a_for_mel_frames(&index, original_qwen2a_opts(), 2990).unwrap();
     assert_eq!(built.model.n_mel, 128);
     assert_eq!(built.model.executed_layers, 32);
     assert_eq!(built.model.projected_width, 2048);
-    assert_eq!(built.projected_frames, 750);
+    assert_eq!(built.projected_frames, 747);
+    // Both counts fit the learned 1,500-position capacity; only the first
+    // stays within the batch-one FP32 score feasibility budget.
+    let Err(error) =
+        audio_mmproj::build_qwen2a_for_mel_frames(&index, original_qwen2a_opts(), 2991)
+    else {
+        panic!("one more attention row must exceed the dense runtime budget");
+    };
+    let message = error.to_string();
+    assert!(
+        message.contains("1496 attention rows with 20 heads")
+            && message.contains("feasibility limit"),
+        "{message}"
+    );
 }
 
 fn original_qwen2a_opts() -> BuildOptions {
@@ -1334,6 +1368,21 @@ fn audio_mmproj_families_execute_on_native_cpu() {
         b.add_ones("mm.a.norm_mid.weight", &[proj]);
         b.add_f32("mm.a.2.weight", &[proj, proj], 11, 0.05);
         run_audio_case("ultravox", &b, n_mel, 10, proj);
+
+        b.tensors.retain(|(name, ..)| name != "a.conv1d.1.bias");
+        b.add_zeros("a.conv1d.1.bias", &[h, 1]);
+        let dir = tempfile::tempdir().unwrap();
+        let (policy, opened) = b.build_source(dir.path(), "ultravox-column-bias.gguf");
+        let source = opened.admit_and_map(policy, || Ok(())).unwrap();
+        let index = source.gguf_index().unwrap();
+        let Err(error) = audio_mmproj::build(&index, opts()) else {
+            panic!("the Qwen2A column bias layout must not change Ultravox admission");
+        };
+        let message = error.to_string();
+        assert!(
+            message.contains("a.conv1d.1.bias") && message.contains("must be [hidden]"),
+            "{message}"
+        );
     }
 
     // 2. Qwen3-Audio (3-layer Conv2D stem + conv_out + 2-layer GELU MLP)

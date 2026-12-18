@@ -43,8 +43,12 @@ projector task accepts caller-preprocessed Float32 mel features for a fixed
 frame count: its numbered stem uses strides 1 and 2, and non-overlapping
 stride-2 average pooling before the final normalization drops an incomplete
 pair. The task reports the exact projected frame count without admitting
-encoded audio. The vision selection does not bypass windowed-projector
-admission checks. Combined companions must bind
+encoded audio. It rejects nonreference block topology and bounds batch-one
+Float32 dense score intermediates to 512 MiB before graph construction.
+This per-shape runtime feasibility check is independent of learned position
+capacity and the importer node, tensor, and inline byte limits; it does not
+guarantee the whole model fits in memory. The vision selection does not bypass
+windowed-projector admission checks. Combined companions must bind
 audio projector weights through `mm.a.*`; unscoped `mm.*` belongs to vision.
 Audio-only companions may use scoped and legacy unscoped names for distinct
 projector slots, but duplicate aliases for the same slot are rejected.

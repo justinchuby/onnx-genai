@@ -23,6 +23,7 @@ pub enum AudioStem {
         conv1_bias: Option<String>,
         conv2_weight: String,
         conv2_bias: Option<String>,
+        column_bias: bool,
     },
     /// Conformer / Parakeet / Qwen3A / Gemma4A Conv2D subsampling stack + output linear.
     Conv2dSubsample {
@@ -272,6 +273,7 @@ pub fn resolve(
             conv1_bias,
             conv2_weight,
             conv2_bias,
+            column_bias,
         } => {
             let s1 = shape(&d, conv1_weight)?;
             let s2 = shape(&d, conv2_weight)?;
@@ -287,21 +289,16 @@ pub fn resolve(
             )?;
             used.insert(conv1_weight.clone());
             used.insert(conv2_weight.clone());
-            if let Some(b) = conv1_bias {
+            for b in [conv1_bias, conv2_bias].into_iter().flatten() {
                 let dims = shape(&d, b)?;
                 require(
                     b,
-                    dims == [d.hidden] || dims == [d.hidden, 1],
-                    "first stem convolution bias must be [hidden] or [hidden, 1]",
-                )?;
-                used.insert(b.clone());
-            }
-            if let Some(b) = conv2_bias {
-                let dims = shape(&d, b)?;
-                require(
-                    b,
-                    dims == [d.hidden] || dims == [d.hidden, 1],
-                    "second stem convolution bias must be [hidden] or [hidden, 1]",
+                    dims == [d.hidden] || (*column_bias && dims == [d.hidden, 1]),
+                    if *column_bias {
+                        "stem convolution bias must be [hidden] or [hidden, 1]"
+                    } else {
+                        "stem convolution bias must be [hidden]"
+                    },
                 )?;
                 used.insert(b.clone());
             }
@@ -867,6 +864,7 @@ impl AudioMmprojModel {
                 conv1_bias,
                 conv2_weight,
                 conv2_bias,
+                ..
             } => {
                 let w1 = nn::read_parameter(op, &param(d, conv1_weight)?, DataType::Float32)?;
                 let b1 = conv1_bias

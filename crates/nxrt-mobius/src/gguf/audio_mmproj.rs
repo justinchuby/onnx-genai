@@ -180,6 +180,7 @@ fn resolve_stem(tensors: &BTreeMap<String, TensorBinding>, proj_type: &str) -> R
                 conv1_bias: tensors.contains_key(&b0).then_some(b0),
                 conv2_weight: "a.conv1d.1.weight".into(),
                 conv2_bias: tensors.contains_key(&b1).then_some(b1),
+                column_bias: false,
             });
         }
     }
@@ -508,6 +509,26 @@ fn resolve_audio(
                 ),
             ));
         }
+        let steps = frames.div_ceil(2);
+        const DENSE_ATTENTION_BYTES: usize = 512 * 1024 * 1024;
+        // Bound raw scores, scaled scores and probabilities for one batch row.
+        let scratch = steps.checked_mul(steps).and_then(|cells| {
+            heads
+                .checked_mul(3 * size_of::<f32>())
+                .and_then(|bytes_per_cell| cells.checked_mul(bytes_per_cell))
+        });
+        if scratch.is_none_or(|bytes| bytes > DENSE_ATTENTION_BYTES) {
+            return Err(bad(
+                "Qwen2A dense attention",
+                &format!(
+                    "mel_frames={frames} produces {steps} attention rows with {heads} heads, requiring {} for batch-one FP32 score intermediates and exceeding the {DENSE_ATTENTION_BYTES}-byte feasibility limit; use fewer mel frames",
+                    scratch.map_or_else(
+                        || "more bytes than the platform can address".to_owned(),
+                        |bytes| format!("{bytes} bytes")
+                    ),
+                ),
+            ));
+        }
         for (conv, channels) in [(1, n_mel), (2, hidden)] {
             let weight = format!("a.conv1d.{conv}.weight");
             let dims = tensor_shape(&tensors, &weight)?;
@@ -529,6 +550,7 @@ fn resolve_audio(
                 conv1_bias: Some("a.conv1d.1.bias".into()),
                 conv2_weight: "a.conv1d.2.weight".into(),
                 conv2_bias: Some("a.conv1d.2.bias".into()),
+                column_bias: true,
             },
             AudioProjector::SingleLinear {
                 stack_factor,
@@ -554,6 +576,9 @@ fn resolve_audio(
         _ => Activation::GeluErf,
     };
 
+    // Leave nonreference block extensions unbound for Qwen2A. The model
+    // resolver rejects any source tensor not used by the selected topology.
+    let extensions = qwen2a_mel_frames.is_none().then_some(&tensors);
     let mut layers = Vec::with_capacity(count);
     for il in 0..count {
         let s = format!("a.blk.{il}");
@@ -585,25 +610,24 @@ fn resolve_audio(
                 activation: ffn_act,
             }
         };
-        let macaron_norm = opt_norm(&tensors, &format!("{s}.ffn_norm_1"), default_norm);
-        let macaron_ffn = if let (Some(u), Some(dn)) = (
-            opt_linear(&tensors, &format!("{s}.ffn_up_1")),
-            opt_linear(&tensors, &format!("{s}.ffn_down_1")),
-        ) {
-            Some(FfnWeights::TwoLayer {
+        let extra_norm = |suffix| {
+            extensions.and_then(|tensors| opt_norm(tensors, &format!("{s}.{suffix}"), default_norm))
+        };
+        let extra_linear =
+            |suffix| extensions.and_then(|tensors| opt_linear(tensors, &format!("{s}.{suffix}")));
+        let macaron_ffn = extra_linear("ffn_up_1")
+            .zip(extra_linear("ffn_down_1"))
+            .map(|(u, dn)| FfnWeights::TwoLayer {
                 up: u,
                 down: dn,
                 activation: ffn_act,
+            });
+        let extra_weight = |suffix| {
+            extensions.and_then(|tensors| {
+                let key = format!("{s}.{suffix}");
+                tensors.contains_key(&key).then_some(key)
             })
-        } else {
-            None
         };
-        let conv_norm = opt_norm(&tensors, &format!("{s}.conv_norm"), default_norm);
-        let conv_pw1 = opt_linear(&tensors, &format!("{s}.conv_pw1"));
-        let conv_dw_key = format!("{s}.conv_dw.weight");
-        let conv_dw_bias_key = format!("{s}.conv_dw.bias");
-        let conv_pw2 = opt_linear(&tensors, &format!("{s}.conv_pw2"));
-        let final_norm = opt_norm(&tensors, &format!("{s}.norm_out"), default_norm);
 
         layers.push(AudioLayerWeights {
             norm1,
@@ -611,16 +635,14 @@ fn resolve_audio(
             attention_output,
             norm2,
             ffn,
-            macaron_norm,
+            macaron_norm: extra_norm("ffn_norm_1"),
             macaron_ffn,
-            conv_norm,
-            conv_pw1,
-            conv_dw_weight: tensors.contains_key(&conv_dw_key).then_some(conv_dw_key),
-            conv_dw_bias: tensors
-                .contains_key(&conv_dw_bias_key)
-                .then_some(conv_dw_bias_key),
-            conv_pw2,
-            final_norm,
+            conv_norm: extra_norm("conv_norm"),
+            conv_pw1: extra_linear("conv_pw1"),
+            conv_dw_weight: extra_weight("conv_dw.weight"),
+            conv_dw_bias: extra_weight("conv_dw.bias"),
+            conv_pw2: extra_linear("conv_pw2"),
+            final_norm: extra_norm("norm_out"),
         });
     }
 
@@ -719,7 +741,15 @@ fn resolve_audio(
         allowed_extra_prefixes: Vec::new(),
     };
 
-    let resolved = audio_mmproj::resolve(def, options.max_layers, options.max_tensors)?;
+    let resolved = audio_mmproj::resolve(def, options.max_layers, options.max_tensors).map_err(
+        |error| match (qwen2a_mel_frames, error) {
+            (Some(_), MobiusError::InvalidArgument(detail)) => bad(
+                "Qwen2A projector",
+                &format!("{detail}; use tensors from the original Qwen2A transformer contract"),
+            ),
+            (_, error) => error,
+        },
+    )?;
     Ok(ResolvedAudio {
         module: AudioMmprojModel::new(resolved),
         audio: AudioContract {
@@ -752,6 +782,8 @@ pub fn build(i: &GgufIndex<'_>, options: BuildOptions) -> Result<BuiltAudio> {
 ///
 /// The caller supplies Float32 `[1, n_mel, mel_frames]` features. This does not
 /// admit encoded-audio requests or validate waveform preprocessing.
+/// The dense attention feasibility limit is independent of learned position
+/// capacity and graph construction limits; it is not a total memory guarantee.
 pub fn build_qwen2a_for_mel_frames(
     i: &GgufIndex<'_>,
     options: BuildOptions,
