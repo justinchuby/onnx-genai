@@ -571,7 +571,7 @@ pub(crate) fn build_logical_child_with_heterogeneous_enabled(
         crate::SessionRuntimePolicy::default(),
         true,
     )?;
-    Ok((exec, parent_scope.ensure_inventory()))
+    Ok((exec, parent_scope.ensure_inventory().map_err(Into::into)))
 }
 
 #[allow(

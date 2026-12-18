@@ -2148,12 +2148,7 @@ fn temporary_host_arena_cold_symbolic_begin_has_no_execution_and_first_run_resto
         funding,
         ..
     } = ManagedArenaFixture::cold_symbolic();
-    assert!(
-        session
-            .exec
-            .provider_artifact_readiness
-            .is_initial_unfinalized()
-    );
+    assert!(session.exec.provider_artifacts.is_initial_unfinalized());
     assert_eq!(ep.observed.load(Ordering::Relaxed), 0);
     let allocator = crate::HostTensorAllocator::new(ep.clone()).unwrap();
     let mut original = allocator.array::<f32>(2).unwrap();
@@ -2187,12 +2182,7 @@ fn temporary_host_arena_cold_symbolic_begin_has_no_execution_and_first_run_resto
         baseline
     );
     let ticket = session.begin_temporary_host_arena(&funding, 1).unwrap();
-    assert!(
-        session
-            .exec
-            .provider_artifact_readiness
-            .is_initial_unfinalized()
-    );
+    assert!(session.exec.provider_artifacts.is_initial_unfinalized());
     assert_eq!(
         ep.observed.load(Ordering::Relaxed),
         0,
@@ -2200,12 +2190,7 @@ fn temporary_host_arena_cold_symbolic_begin_has_no_execution_and_first_run_resto
     );
     run_small_private(&mut session, &ticket);
     assert_ne!(ep.observed.load(Ordering::Relaxed), 0);
-    assert!(
-        !session
-            .exec
-            .provider_artifact_readiness
-            .is_initial_unfinalized()
-    );
+    assert!(!session.exec.provider_artifacts.is_initial_unfinalized());
     session.finish_temporary_host_arena(ticket).unwrap();
     assert_eq!(arena_owner_ids(&manager), old_ids);
     assert_eq!(

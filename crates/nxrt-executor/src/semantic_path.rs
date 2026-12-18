@@ -2,6 +2,9 @@
 use nxrt_ir::{GraphAttribute, NodeId};
 use std::sync::Arc;
 
+/// Visitor errors retain their source without embedding a large runtime error.
+pub type NodeStateVisitResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
+
 /// One lexical graph-valued attribute of an owning operator.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct NodeExecutionStateGraphStep {

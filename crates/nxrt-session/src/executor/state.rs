@@ -42,59 +42,6 @@ impl<T> ParkedViewVec<T> {
     }
 }
 
-#[derive(Clone)]
-pub(super) struct ProviderArtifactRequirement {
-    config: ExecutorArtifactConfig,
-    state: Arc<dyn nxrt_ep_api::executor_artifacts::ExecutorArtifactRequirementState>,
-}
-
-impl std::fmt::Debug for ProviderArtifactRequirement {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("ProviderArtifactRequirement")
-            .field("provider", &self.config.provider().get())
-            .field("executor", &self.config.executor().get())
-            .field("generation", &self.config.generation().get())
-            .finish_non_exhaustive()
-    }
-}
-
-impl ProviderArtifactRequirement {
-    pub(super) fn new(
-        config: ExecutorArtifactConfig,
-        state: Arc<dyn nxrt_ep_api::executor_artifacts::ExecutorArtifactRequirementState>,
-    ) -> Self {
-        Self { config, state }
-    }
-
-    pub(super) fn acquire_use(
-        &self,
-        config: ExecutorArtifactConfig,
-    ) -> Result<Box<dyn nxrt_ep_api::executor_artifacts::ExecutorArtifactUseGuard>> {
-        if self.config != config {
-            return Err(SessionError::Internal(format!(
-                "baked provider-artifact requirement names provider {} executor {} generation {}, \
-                 but the active private session scope is provider {} executor {} generation {}",
-                self.config.provider().get(),
-                self.config.executor().get(),
-                self.config.generation().get(),
-                config.provider().get(),
-                config.executor().get(),
-                config.generation().get(),
-            )));
-        }
-        self.state.acquire_use().map_err(Into::into)
-    }
-}
-
-#[derive(Clone, Debug, Default)]
-pub(super) enum CapturedProviderArtifactRequirement {
-    #[default]
-    Uncaptured,
-    NeverInstalled,
-    Required(ProviderArtifactRequirement),
-}
-
 /// Host-side captured-graph bookkeeping for ONE [`DeviceGraphSlot`]. The
 /// executor holds one of these per slot (see [`Executor::slot_capture`]) so the
 /// M=1 `Primary` decode graph and the M=k+1 `Verify` speculative-verify graph
@@ -159,291 +106,6 @@ pub(crate) struct SlotCaptureState {
     pub(super) capture_quarantine_ops: HashSet<(String, String)>,
 }
 
-#[derive(Clone, Debug)]
-enum ProviderArtifactOutcome {
-    Unfinalized,
-    Pending(ExecutorArtifactPending),
-    Failed(String),
-    Complete {
-        route_residency: ExecutorRouteResidency,
-        requirement: Option<ProviderArtifactRequirement>,
-    },
-}
-
-/// Session-owned resolved route behavior. No provider or external crate can
-/// construct this value or publish a `Complete` lifecycle state.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) enum ExecutorRouteResidency {
-    #[default]
-    Disabled,
-    Declined,
-    Required {
-        owner: ExecutorInstanceId,
-    },
-}
-
-impl ExecutorRouteResidency {
-    pub(super) fn owner(self) -> Option<ExecutorInstanceId> {
-        match self {
-            Self::Required { owner } => Some(owner),
-            Self::Disabled | Self::Declined => None,
-        }
-    }
-
-    pub(super) fn is_required(self) -> bool {
-        self.owner().is_some()
-    }
-}
-
-/// The executor's sole authority for whether provider-owned artifacts may be
-/// used by eager execution, capture, or replay.
-#[derive(Clone, Debug)]
-pub(super) struct ProviderArtifactReadiness {
-    epoch: ExecutorArtifactReadinessEpoch,
-    outcome: ProviderArtifactOutcome,
-}
-
-impl Default for ProviderArtifactReadiness {
-    fn default() -> Self {
-        Self {
-            epoch: ExecutorArtifactReadinessEpoch::INITIAL,
-            outcome: ProviderArtifactOutcome::Unfinalized,
-        }
-    }
-}
-
-impl ProviderArtifactReadiness {
-    /// No execution has acquired an artifact epoch at this initial boundary.
-    /// Typed Pending/Failed and every later epoch must keep the normal gate.
-    pub(super) fn is_initial_unfinalized(&self) -> bool {
-        self.epoch == ExecutorArtifactReadinessEpoch::INITIAL
-            && matches!(self.outcome, ProviderArtifactOutcome::Unfinalized)
-    }
-
-    pub(super) fn checked_next_epoch(&self) -> Result<ExecutorArtifactReadinessEpoch> {
-        self.epoch
-            .get()
-            .checked_add(1)
-            .map(ExecutorArtifactReadinessEpoch::new)
-            .ok_or_else(|| {
-                EpError::KernelFailed(
-                    "executor artifact readiness epoch space exhausted; refusing to wrap and \
-                     authorize an ABA-stale provider artifact"
-                        .to_string(),
-                )
-                .into()
-            })
-    }
-
-    pub(super) fn advance_to(&mut self, epoch: ExecutorArtifactReadinessEpoch) {
-        if epoch > self.epoch {
-            self.epoch = epoch;
-            self.outcome = ProviderArtifactOutcome::Unfinalized;
-        }
-    }
-
-    #[cfg(test)]
-    pub(super) fn at_epoch_for_test(epoch: u64) -> Self {
-        Self {
-            epoch: ExecutorArtifactReadinessEpoch::new(epoch),
-            outcome: ProviderArtifactOutcome::Unfinalized,
-        }
-    }
-
-    pub(super) fn needs_finalization(&self) -> bool {
-        matches!(self.outcome, ProviderArtifactOutcome::Unfinalized)
-    }
-
-    /// Finalize the current specialization exactly once, then require its
-    /// outcome before any eager execution, capture, or replay.
-    pub(super) fn finalize_if_needed(
-        &mut self,
-        ep: &dyn ExecutionProvider,
-        config: ExecutorArtifactConfig,
-        graph: &Graph,
-        finalized_banks: &[FinalizedExpertBank],
-    ) -> Result<()> {
-        let executor = config.executor();
-        if self.needs_finalization() {
-            match ep.inspect_executor_artifacts(
-                config.provider(),
-                config.executor(),
-                config.generation(),
-                self.epoch,
-                graph,
-                finalized_banks,
-            ) {
-                Ok(report) => {
-                    if report.provider() != config.provider()
-                        || report.executor() != config.executor()
-                        || report.generation() != config.generation()
-                        || report.readiness() != self.epoch
-                    {
-                        self.outcome = ProviderArtifactOutcome::Failed(format!(
-                            "provider artifact report mismatch: returned provider {} executor {} \
-                             generation {} epoch {}, expected provider {} executor {} generation {} \
-                             epoch {}",
-                            report.provider().get(),
-                            report.executor().get(),
-                            report.generation().get(),
-                            report.readiness().get(),
-                            config.provider().get(),
-                            config.executor().get(),
-                            config.generation().get(),
-                            self.epoch.get(),
-                        ));
-                    } else {
-                        self.outcome = match (config.route_residency(), report.into_state()) {
-                            (
-                                ExecutorRouteResidencyConfig::Disabled,
-                                ExecutorArtifactState::Disabled,
-                            ) => ProviderArtifactOutcome::Complete {
-                                route_residency: ExecutorRouteResidency::Disabled,
-                                requirement: None,
-                            },
-                            (
-                                ExecutorRouteResidencyConfig::Enabled,
-                                ExecutorArtifactState::Declined,
-                            ) => ProviderArtifactOutcome::Complete {
-                                route_residency: ExecutorRouteResidency::Declined,
-                                requirement: None,
-                            },
-                            (
-                                ExecutorRouteResidencyConfig::Enabled,
-                                ExecutorArtifactState::Required,
-                            ) => match ep.executor_artifact_requirement(
-                                config.provider(),
-                                config.executor(),
-                                config.generation(),
-                            ) {
-                                Ok(Some(state)) => ProviderArtifactOutcome::Complete {
-                                    route_residency: ExecutorRouteResidency::Required {
-                                        owner: executor,
-                                    },
-                                    requirement: Some(ProviderArtifactRequirement::new(
-                                        config, state,
-                                    )),
-                                },
-                                Ok(None) => ProviderArtifactOutcome::Failed(format!(
-                                    "{} reported required artifacts for executor {} generation {}, \
-                                     but retained no exact use requirement",
-                                    ep.name(),
-                                    config.executor().get(),
-                                    config.generation().get(),
-                                )),
-                                Err(error) => ProviderArtifactOutcome::Failed(error.to_string()),
-                            },
-                            (
-                                ExecutorRouteResidencyConfig::Enabled,
-                                ExecutorArtifactState::Pending(pending),
-                            ) => ProviderArtifactOutcome::Pending(pending),
-                            (policy, state) => ProviderArtifactOutcome::Failed(format!(
-                                "provider artifact state {state:?} is incompatible with immutable \
-                                 route-residency policy {policy:?}",
-                            )),
-                        };
-                    }
-                }
-                Err(error) => {
-                    self.outcome = ProviderArtifactOutcome::Failed(error.to_string());
-                }
-            }
-        }
-        self.require_complete(ep.name(), executor)
-    }
-
-    /// Acquire the exact provider-owned use lease selected by private session
-    /// finalization or baked into a captured graph.
-    pub(super) fn acquire_use(
-        &self,
-        ep: &dyn ExecutionProvider,
-        config: ExecutorArtifactConfig,
-        exact_requirement: Option<&CapturedProviderArtifactRequirement>,
-    ) -> Result<Option<Box<dyn nxrt_ep_api::executor_artifacts::ExecutorArtifactUseGuard>>> {
-        self.require_complete(ep.name(), config.executor())?;
-        let current = match &self.outcome {
-            ProviderArtifactOutcome::Complete { requirement, .. } => requirement.as_ref(),
-            _ => None,
-        };
-        let requirement = match exact_requirement {
-            None => current,
-            Some(CapturedProviderArtifactRequirement::NeverInstalled) => None,
-            Some(CapturedProviderArtifactRequirement::Required(requirement)) => Some(requirement),
-            Some(CapturedProviderArtifactRequirement::Uncaptured) => {
-                return Err(SessionError::Internal(
-                    "device graph has no captured provider-artifact requirement".into(),
-                ));
-            }
-        };
-        requirement
-            .map(|requirement| requirement.acquire_use(config))
-            .transpose()
-    }
-
-    fn requirement(&self) -> Option<&ProviderArtifactRequirement> {
-        match &self.outcome {
-            ProviderArtifactOutcome::Complete { requirement, .. } => requirement.as_ref(),
-            _ => None,
-        }
-    }
-
-    pub(super) fn captured_requirement(&self) -> CapturedProviderArtifactRequirement {
-        match self.requirement() {
-            Some(requirement) => CapturedProviderArtifactRequirement::Required(requirement.clone()),
-            None => CapturedProviderArtifactRequirement::NeverInstalled,
-        }
-    }
-
-    pub(super) fn require_complete(
-        &self,
-        provider: &str,
-        executor: ExecutorInstanceId,
-    ) -> Result<()> {
-        match &self.outcome {
-            ProviderArtifactOutcome::Complete { .. } => Ok(()),
-            ProviderArtifactOutcome::Unfinalized => {
-                Err(SessionError::ExecutionProviderArtifactsPending {
-                    provider: provider.to_string(),
-                    executor: executor.get(),
-                    readiness_epoch: self.epoch.get(),
-                    reason: "provider artifact finalization has not reached a terminal outcome"
-                        .to_string(),
-                })
-            }
-            ProviderArtifactOutcome::Pending(pending) => {
-                Err(SessionError::ExecutionProviderArtifactsPending {
-                    provider: provider.to_string(),
-                    executor: executor.get(),
-                    readiness_epoch: self.epoch.get(),
-                    reason: pending.reason(),
-                })
-            }
-            ProviderArtifactOutcome::Failed(reason) => {
-                Err(SessionError::ExecutionProviderArtifactFinalizationFailed {
-                    provider: provider.to_string(),
-                    executor: executor.get(),
-                    readiness_epoch: self.epoch.get(),
-                    reason: reason.clone(),
-                })
-            }
-        }
-    }
-
-    pub(super) fn route_residency(
-        &self,
-        provider: &str,
-        executor: ExecutorInstanceId,
-    ) -> Result<ExecutorRouteResidency> {
-        self.require_complete(provider, executor)?;
-        match self.outcome {
-            ProviderArtifactOutcome::Complete {
-                route_residency, ..
-            } => Ok(route_residency),
-            _ => unreachable!("require_complete accepted only a complete outcome"),
-        }
-    }
-}
-
 /// Precomputed static shape-exposure policy for one graph input binding.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct InputBindingShapePolicy {
@@ -466,9 +128,8 @@ pub(crate) struct Executor {
     /// Immutable session-issued configuration bound once to this provider,
     /// device, executor, and generation and required by every artifact
     /// publication/finalization call.
-    pub(super) artifact_config: ExecutorArtifactConfig,
     /// Unique artifact cleanup authority, including failed-build quarantine.
-    pub(super) artifact_ownership: ExecutorArtifactOwnership,
+    pub(super) resource_ownership: ExecutorResourceOwnership,
     pub(super) graph: Graph,
     /// Kept alive so external-weight memory maps outlive buffer population —
     /// **and**, since the weight-streaming change, so borrowed initializer
@@ -857,7 +518,7 @@ pub(crate) struct Executor {
     /// Single readiness authority for this executor's provider-owned artifacts.
     /// Its epoch advances with concrete kernel specializations; every execute,
     /// capture, and replay path must observe `Complete` before enqueuing work.
-    pub(super) provider_artifact_readiness: ProviderArtifactReadiness,
+    pub(super) provider_artifacts: CompiledProviderArtifacts,
     pub(super) workspaces: WorkspaceLane,
     pub(super) persistent_workspace_upgrades: nxrt_ep_api::WorkspaceUpgradeAttempts,
     pub(super) step_workspace_upgrades: nxrt_ep_api::WorkspaceUpgradeAttempts,
@@ -1789,7 +1450,7 @@ pub(super) struct WorkspaceCollectionMemo {
     pub(super) context: nxrt_ep_api::WorkspaceContextKey,
     pub(super) output_bindings: WorkspaceOutputBindings,
     pub(super) growing_symbols: HashSet<SymbolId>,
-    pub(super) artifacts: ExecutorArtifactConfig,
+    pub(super) artifacts: ArtifactScope,
     pub(super) collected: CollectedWorkspaceRequirements,
 }
 
@@ -2892,31 +2553,5 @@ mod workspace_dependency_patch_tests {
             &[0],
             false,
         );
-    }
-}
-
-#[cfg(test)]
-mod initial_artifact_boundary_tests {
-    use super::*;
-    #[test]
-    fn initial_host_storage_boundary_never_accepts_pending_failed_or_later_epochs() {
-        assert!(ProviderArtifactReadiness::default().is_initial_unfinalized());
-        assert!(!ProviderArtifactReadiness::at_epoch_for_test(1).is_initial_unfinalized());
-        for outcome in [
-            ProviderArtifactOutcome::Pending(ExecutorArtifactPending::ProviderReadiness {
-                reason: "actual provider readiness is pending".into(),
-            }),
-            ProviderArtifactOutcome::Failed("actual provider finalization failed".into()),
-            ProviderArtifactOutcome::Complete {
-                route_residency: ExecutorRouteResidency::Disabled,
-                requirement: None,
-            },
-        ] {
-            let state = ProviderArtifactReadiness {
-                epoch: ExecutorArtifactReadinessEpoch::INITIAL,
-                outcome,
-            };
-            assert!(!state.is_initial_unfinalized());
-        }
     }
 }

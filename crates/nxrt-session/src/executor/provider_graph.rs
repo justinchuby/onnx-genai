@@ -13,7 +13,7 @@ pub(super) fn prepare(
     mut graph: Graph,
     weights: Arc<WeightStore>,
     mut ep: Arc<dyn ExecutionProvider>,
-    artifact_transaction: &mut ExecutorArtifactBuildTransaction,
+    artifact_transaction: &mut ArtifactBuildTransaction,
     environment: BuildEnvironment,
     options: SelectedBuildOptions,
     authorize_fallback: impl FnOnce(FallbackRequest<'_>) -> Result<Arc<dyn ExecutionProvider>>,
@@ -97,7 +97,7 @@ fn place_graph(
     graph: &mut Graph,
     weights: &Arc<WeightStore>,
     ep: &mut Arc<dyn ExecutionProvider>,
-    artifact_transaction: &mut ExecutorArtifactBuildTransaction,
+    artifact_transaction: &mut ArtifactBuildTransaction,
     &SelectedBuildOptions {
         require_cuda,
         ordered_probe,
@@ -155,7 +155,7 @@ fn place_graph(
     let mut execution_provider_fallback_report = cuda_fallback_report(
         graph,
         ep.as_ref(),
-        artifact_transaction.config(),
+        artifact_transaction.scope(),
         ordered_probe,
         require_cuda,
     )?;
@@ -170,11 +170,7 @@ fn place_graph(
             limits,
             report,
         })?;
-        let cpu_artifact_config = Executor::resolve_artifact_config(
-            cpu.as_ref(),
-            artifact_transaction.config().executor(),
-        )?;
-        artifact_transaction.rebind(Arc::clone(&cpu), cpu_artifact_config)?;
+        artifact_transaction.rebind(Arc::clone(&cpu))?;
         *graph = graph_before_ep_passes;
         *ep = cpu;
         nxrt_executor::run_ep_scoped_passes(

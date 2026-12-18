@@ -76,8 +76,9 @@ pub use sibling_storage::{HostExecutorFunding, SiblingStoragePolicy};
 mod cpu_workers;
 #[cfg(test)]
 mod load_limit_tests;
-mod node_execution_state;
-pub use node_execution_state::{NodeExecutionStateGraphStep, NodeExecutionStatePath};
+pub use nxrt_executor::{
+    NodeExecutionStateGraphStep, NodeExecutionStatePath, NodeStateVisitResult,
+};
 mod workspace;
 pub use cpu_workers::CpuWorkerPlan;
 pub use external_tensor_binding::ExternalTensorBinding;
@@ -548,6 +549,47 @@ mod error {
                     graph_version,
                 },
                 E::UnsupportedOp(source) => (*source).into(),
+            }
+        }
+    }
+
+    impl From<nxrt_executor::RuntimeError> for SessionError {
+        fn from(error: nxrt_executor::RuntimeError) -> Self {
+            use nxrt_executor::RuntimeError as E;
+            match error {
+                E::NodeExecutionStateInventory { node, source } => {
+                    Self::NodeExecutionStateInventory { node, source }
+                }
+                E::ExecutionStateVisitor { node, source } => {
+                    Self::ExecutionStateVisitor { node, source }
+                }
+                E::UnsupportedExecutionState { reason } => {
+                    Self::UnsupportedExecutionState { reason }
+                }
+                E::ExecutionProviderArtifactsPending {
+                    provider,
+                    executor,
+                    readiness_epoch,
+                    reason,
+                } => Self::ExecutionProviderArtifactsPending {
+                    provider,
+                    executor,
+                    readiness_epoch,
+                    reason,
+                },
+                E::ExecutionProviderArtifactFinalizationFailed {
+                    provider,
+                    executor,
+                    readiness_epoch,
+                    reason,
+                } => Self::ExecutionProviderArtifactFinalizationFailed {
+                    provider,
+                    executor,
+                    readiness_epoch,
+                    reason,
+                },
+                E::Internal(reason) => Self::Internal(reason),
+                E::Ep(source) => Self::Ep(source),
             }
         }
     }
@@ -2132,8 +2174,8 @@ impl Drop for BlockQuantizedMoeTrafficObserver<'_> {
 /// A loaded model ready to run inference (§20.2).
 /// Loaded, executable inference session.
 ///
-/// Executor artifact authority is deliberately owned by a private session
-/// module and cannot be named by path/git consumers:
+/// Executor artifact authority is private to the native runtime and cannot be
+/// named through the session API:
 ///
 /// ```compile_fail
 /// use nxrt_session::executor::ExecutorArtifactConfig;
@@ -2191,10 +2233,6 @@ fn io_meta(graph: &nxrt_ir::Graph, values: &[nxrt_ir::ValueId]) -> Vec<IoMeta> {
         })
         .collect()
 }
-
-/// Visitor errors retain their original source chain without placing the large
-/// Session error enum in every callback's return value.
-pub type NodeStateVisitResult = std::result::Result<(), Box<dyn std::error::Error + Send + Sync>>;
 
 impl InferenceSession {
     /// Borrow declared initial codecs without mutating live kernel progression.

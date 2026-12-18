@@ -3877,17 +3877,12 @@ fn capacity_pinning_changes_shape_facts_without_changing_concrete_shapes() {
 
 #[test]
 fn kernel_cache_and_prebinding_require_exact_cold_shape_facts() {
-    let ep = CpuExecutionProvider::new().unwrap();
-    let config = ExecutorArtifactConfig::issue(
-        ep.executor_artifact_policy().unwrap(),
-        issue_executor_instance_id().unwrap(),
-    )
-    .unwrap();
-    let mut readiness = ProviderArtifactReadiness::at_epoch_for_test(0);
+    let ep = Arc::new(CpuExecutionProvider::new().unwrap());
+    let (_transaction, mut artifacts) = test_artifact_owner(ep.clone());
     let mut cache = KernelCache::default();
     let node = Node::new(NodeId(0), "Relu", vec![Some(ValueId(0))], vec![ValueId(1)]);
     let shapes = [vec![1]];
-    let compile = |cache: &mut KernelCache, readiness: &mut ProviderArtifactReadiness, facts| {
+    let compile = |cache: &mut KernelCache, artifacts: &mut CompiledProviderArtifacts, facts| {
         cache
             .get_or_create(
                 NodeId(0),
@@ -3898,9 +3893,8 @@ fn kernel_cache_and_prebinding_require_exact_cold_shape_facts() {
                 &[None],
                 17,
                 facts,
-                config,
-                readiness,
-                &ep,
+                artifacts,
+                ep.as_ref(),
                 [None; DeviceGraphSlot::COUNT],
                 None,
             )
@@ -3915,16 +3909,16 @@ fn kernel_cache_and_prebinding_require_exact_cold_shape_facts() {
         evolution: ShapeEvolution::Growing,
         capture_eligible: false,
     };
-    let first = compile(&mut cache, &mut readiness, stable);
+    let first = compile(&mut cache, &mut artifacts, stable);
     assert!(cache.get_prebound(&first, &shapes, stable).is_some());
     assert!(!cache.has_prebound(&first, &shapes, growing));
     assert!(cache.get_prebound(&first, &shapes, growing).is_none());
-    let second = compile(&mut cache, &mut readiness, growing);
+    let second = compile(&mut cache, &mut artifacts, growing);
     assert_ne!(first, second);
     assert!(cache.has_prebound(&second, &shapes, growing));
     let unknown = KernelShapeFacts::default();
     assert!(!cache.has_prebound(&second, &shapes, unknown));
-    let third = compile(&mut cache, &mut readiness, unknown);
+    let third = compile(&mut cache, &mut artifacts, unknown);
     assert_ne!(second, third);
     assert!(cache.get_prebound(&third, &shapes, unknown).is_some());
     let changed_policy = KernelShapeFacts {
@@ -3932,7 +3926,7 @@ fn kernel_cache_and_prebinding_require_exact_cold_shape_facts() {
         ..unknown
     };
     assert!(!cache.has_prebound(&third, &shapes, changed_policy));
-    let fourth = compile(&mut cache, &mut readiness, changed_policy);
+    let fourth = compile(&mut cache, &mut artifacts, changed_policy);
     assert_ne!(third, fourth);
     assert_eq!(cache.stats().misses, 4);
 }

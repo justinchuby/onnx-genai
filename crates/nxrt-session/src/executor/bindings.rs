@@ -912,7 +912,7 @@ impl Executor {
                     && memo.collected.policy == policy
                     && memo.output_bindings.matches(external)
                     && memo.growing_symbols == self.capture_growing_symbols
-                    && memo.artifacts == self.artifact_config
+                    && memo.artifacts == self.provider_artifacts.scope()
                     && memo.collected.validity.is_current()
                     && std::env::var_os("ONNX_GENAI_LOG_WORKSPACE_BOUND").is_none()
             })
@@ -952,7 +952,7 @@ impl Executor {
             context,
             output_bindings: WorkspaceOutputBindings::from_external(external),
             growing_symbols: self.capture_growing_symbols.clone(),
-            artifacts: self.artifact_config,
+            artifacts: self.provider_artifacts.scope(),
             collected,
         }));
     }
@@ -979,7 +979,7 @@ impl Executor {
                 if !Arc::ptr_eq(current, &patch.base)
                     || current.context != context
                     || !current.output_bindings.matches(external)
-                    || current.artifacts != self.artifact_config
+                    || current.artifacts != self.provider_artifacts.scope()
                     || current.growing_symbols != self.capture_growing_symbols
                     || !self.overridable_inputs.is_empty()
                 {
@@ -1193,6 +1193,7 @@ impl Executor {
                     .then_some(capture.device_graph_token)
                     .flatten()
             });
+            let artifact_scope = self.provider_artifacts.scope();
             let (_, key) = self.cache.get_or_create(
                 node_id,
                 node,
@@ -1202,8 +1203,7 @@ impl Executor {
                 &constant_values,
                 opset,
                 shape_facts,
-                self.artifact_config,
-                &mut self.provider_artifact_readiness,
+                &mut self.provider_artifacts,
                 self.ep.as_ref(),
                 graph_tokens,
                 self.plan[pi]
@@ -1214,9 +1214,9 @@ impl Executor {
                         )),
                         execution_resources: self.execution_resources.as_ref(),
                         scope: nxrt_ep_api::GraphKernelScope::Executor {
-                            provider: self.artifact_config.provider(),
-                            executor: self.artifact_config.executor(),
-                            generation: self.artifact_config.generation(),
+                            provider: artifact_scope.provider(),
+                            executor: artifact_scope.executor(),
+                            generation: artifact_scope.generation(),
                         },
 
                         graph: &self.graph,
@@ -1456,9 +1456,9 @@ impl Executor {
                         )),
                         execution_resources: self.execution_resources.as_ref(),
                         scope: nxrt_ep_api::GraphKernelScope::Executor {
-                            provider: self.artifact_config.provider(),
-                            executor: self.artifact_config.executor(),
-                            generation: self.artifact_config.generation(),
+                            provider: self.provider_artifacts.scope().provider(),
+                            executor: self.provider_artifacts.scope().executor(),
+                            generation: self.provider_artifacts.scope().generation(),
                         },
                         graph,
                         node,
@@ -1471,9 +1471,9 @@ impl Executor {
                 )?
             } else {
                 self.ep.get_kernel_for_executor(
-                    self.artifact_config.provider(),
-                    self.artifact_config.executor(),
-                    self.artifact_config.generation(),
+                    self.provider_artifacts.scope().provider(),
+                    self.provider_artifacts.scope().executor(),
+                    self.provider_artifacts.scope().generation(),
                     node,
                     &input_shapes,
                     graph
@@ -1943,7 +1943,7 @@ impl Executor {
                     // captured against these bindings.
                     unsafe { binding.set_device_graph_token(token) };
                 }
-                let requirement = self.provider_artifact_readiness.captured_requirement();
+                let requirement = self.provider_artifacts.captured_requirement();
                 self.cap_mut().provider_artifact_requirement = requirement;
                 self.cap_mut().device_graph_signature = Some(Self::binding_signature(bindings));
                 Ok(DeviceGraphCaptureResult::Captured(tensors))
@@ -1964,15 +1964,9 @@ impl Executor {
         // Complete any transition published by binding preparation before
         // relaunching the installed graph. Pending or failed outcomes remain
         // latched until a later cache miss advances the epoch.
-        self.provider_artifact_readiness.finalize_if_needed(
-            self.ep.as_ref(),
-            self.artifact_config,
-            &self.graph,
-            &self.finalized_expert_banks,
-        )?;
-        let route_residency = self
-            .provider_artifact_readiness
-            .route_residency(self.ep.name(), self.instance_id)?;
+        self.provider_artifacts
+            .finalize_if_needed(&self.graph, &self.finalized_expert_banks)?;
+        let route_residency = self.provider_artifacts.route_residency()?;
         if !self.bindings_match_graph_signature(bindings) {
             self.reset_device_graph()?;
             return Err(SessionError::Internal(
@@ -2015,11 +2009,9 @@ impl Executor {
         };
         if single_graph {
             let exact_requirement = &self.cap().provider_artifact_requirement;
-            let artifact_use = self.provider_artifact_readiness.acquire_use(
-                self.ep.as_ref(),
-                self.artifact_config,
-                Some(exact_requirement),
-            )?;
+            let artifact_use = self
+                .provider_artifacts
+                .acquire_use(Some(exact_requirement))?;
             let mut validation_submission =
                 self.begin_device_validation_submission_for_bindings(bindings)?;
             if let Err(replay_error) = self.ep.replay_owned_device_graph(token) {

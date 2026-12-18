@@ -1,15 +1,20 @@
 //! A logical graph owns semantic state; compiled shape plans only borrow it.
-use super::*;
-use crate::{NodeExecutionStateGraphStep, NodeExecutionStatePath};
-use nxrt_ep_api::NodeRunState;
-use nxrt_ir::GraphAttribute;
-use std::sync::Mutex;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::{Arc, Mutex};
 
-pub(super) type StateVisitor<'a> =
-    dyn FnMut(&NodeExecutionStatePath, &dyn NodeRunState) -> crate::NodeStateVisitResult + 'a;
+use nxrt_ep_api::{EpError, ExecutionProvider, NodeRunState};
+use nxrt_ir::{Graph, GraphAttribute, NodeId};
+
+use crate::{
+    NodeExecutionStateGraphStep, NodeExecutionStatePath, NodeStateVisitResult, RuntimeError,
+    RuntimeResult as Result, is_control_flow_op,
+};
+
+pub type StateVisitor<'a> =
+    dyn FnMut(&NodeExecutionStatePath, &dyn NodeRunState) -> NodeStateVisitResult + 'a;
 
 #[derive(Default)]
-pub(super) struct NodeRunStateRegistry {
+pub struct NodeRunStateRegistry {
     // None is only the standalone KernelCache test/construction seam. Real
     // executors always install declarations from their logical source scope.
     declarations: Option<BTreeMap<NodeId, Option<&'static str>>>,
@@ -17,7 +22,7 @@ pub(super) struct NodeRunStateRegistry {
     states: Mutex<BTreeMap<NodeId, Arc<dyn NodeRunState>>>,
 }
 impl NodeRunStateRegistry {
-    pub(super) fn bind(
+    pub fn bind(
         &self,
         node: NodeId,
         initial: Arc<dyn NodeRunState>,
@@ -79,18 +84,18 @@ struct InventoryFailure {
 
 /// The root owns this complete tree even when no branch or shape plan exists.
 /// ChildExecutor and compiled variants share a scope, never copy its states.
-pub(crate) struct NodeStateScope {
+pub struct NodeStateScope {
     path: Arc<[NodeExecutionStateGraphStep]>,
     provider: Arc<dyn ExecutionProvider>,
     execution_provider: Mutex<Option<Arc<dyn ExecutionProvider>>>,
     imports: HashMap<String, u64>,
-    pub(super) registry: Arc<NodeRunStateRegistry>,
+    registry: Arc<NodeRunStateRegistry>,
     children: BTreeMap<(NodeId, GraphAttribute), Arc<NodeStateScope>>,
     failure: Option<InventoryFailure>,
     mixed_placement: Mutex<bool>,
 }
 impl NodeStateScope {
-    pub(crate) fn root(graph: &Graph, provider: Arc<dyn ExecutionProvider>) -> Arc<Self> {
+    pub fn root(graph: &Graph, provider: Arc<dyn ExecutionProvider>) -> Arc<Self> {
         Self::build(graph, graph.opset_imports(), provider, Arc::from([]))
     }
     fn build(
@@ -178,17 +183,21 @@ impl NodeStateScope {
             mixed_placement: Mutex::new(false),
         })
     }
-    pub(crate) fn child(&self, key: &(NodeId, GraphAttribute)) -> Result<Arc<Self>> {
-        self.children.get(key).map(Arc::clone).ok_or_else(|| SessionError::UnsupportedExecutionState {
+    pub fn registry(&self) -> &Arc<NodeRunStateRegistry> {
+        &self.registry
+    }
+
+    pub fn child(&self, key: &(NodeId, GraphAttribute)) -> Result<Arc<Self>> {
+        self.children.get(key).map(Arc::clone).ok_or_else(|| RuntimeError::UnsupportedExecutionState {
             reason: format!("compiled subgraph node#{}/{} has no logical source scope; preserve graph-attribute provenance in provider rewrites", key.0.0, key.1),
         })
     }
-    pub(super) fn ensure_provider(&self, provider: &Arc<dyn ExecutionProvider>) -> Result<()> {
+    pub fn ensure_provider(&self, provider: &Arc<dyn ExecutionProvider>) -> Result<()> {
         if Arc::ptr_eq(&self.provider, provider) {
             return Ok(());
         }
         let mut selected = self.execution_provider.lock().map_err(|_| {
-            SessionError::Internal(
+            RuntimeError::Internal(
                 "logical provider-state selection is poisoned; reload this session".into(),
             )
         })?;
@@ -203,7 +212,7 @@ impl NodeStateScope {
             .states
             .lock()
             .map_err(|_| {
-                SessionError::Internal(
+                RuntimeError::Internal(
                     "logical semantic-state registry is poisoned; reload this session".into(),
                 )
             })?
@@ -215,7 +224,7 @@ impl NodeStateScope {
             *selected = Some(Arc::clone(provider));
             return Ok(());
         }
-        Err(SessionError::UnsupportedExecutionState {
+        Err(RuntimeError::UnsupportedExecutionState {
             reason: format!(
                 "logical graph state belongs to provider '{}' {:?}, but this shape plan selected '{}' {:?}; implement an explicit provider-state transfer before sharing this scope",
                 self.provider.name(),
@@ -225,21 +234,21 @@ impl NodeStateScope {
             ),
         })
     }
-    pub(crate) fn mark_mixed_placement(&self) -> Result<()> {
+    pub fn mark_mixed_placement(&self) -> Result<()> {
         *self.mixed_placement.lock().map_err(|_| {
-            SessionError::Internal(
+            RuntimeError::Internal(
                 "logical mixed-provider selection is poisoned; reload this session".into(),
             )
         })? = true;
         Ok(())
     }
-    pub(crate) fn ensure_inventory(&self) -> Result<()> {
+    pub fn ensure_inventory(&self) -> Result<()> {
         if *self.mixed_placement.lock().map_err(|_| {
-            SessionError::Internal(
+            RuntimeError::Internal(
                 "logical mixed-provider selection is poisoned; reload this session".into(),
             )
         })? {
-            return Err(SessionError::UnsupportedExecutionState {
+            return Err(RuntimeError::UnsupportedExecutionState {
                 reason: format!(
                     "logical graph scope {:?} executed across multiple providers; supply complete provider-state transfer participants before portable capture or restore",
                     self.path
@@ -250,13 +259,13 @@ impl NodeStateScope {
             .execution_provider
             .lock()
             .map_err(|_| {
-                SessionError::Internal(
+                RuntimeError::Internal(
                     "logical provider-state selection is poisoned; reload this session".into(),
                 )
             })?
             .as_ref()
         {
-            return Err(SessionError::UnsupportedExecutionState {
+            return Err(RuntimeError::UnsupportedExecutionState {
                 reason: format!(
                     "logical template provider '{}' changed to '{}' during shape placement; resolve the new provider's complete inventory before portable capture or restore",
                     self.provider.name(),
@@ -265,20 +274,20 @@ impl NodeStateScope {
             });
         }
         if let Some(failure) = &self.failure {
-            return Err(SessionError::NodeExecutionStateInventory {
+            return Err(RuntimeError::NodeExecutionStateInventory {
                 node: failure.node.clone(),
                 source: Arc::clone(&failure.source),
             });
         }
-        drop(self.registry.states.lock().map_err(|_| SessionError::Internal(
+        drop(self.registry.states.lock().map_err(|_| RuntimeError::Internal(
             "logical semantic-state registry is poisoned; reload the session before capture or restore".into()))?);
         for child in self.children.values() {
             child.ensure_inventory()?;
         }
         Ok(())
     }
-    pub(super) fn visit_live(&self, visitor: &mut StateVisitor<'_>) -> Result<()> {
-        let states = self.registry.states.lock().map_err(|_| SessionError::Internal(
+    pub fn visit_live(&self, visitor: &mut StateVisitor<'_>) -> Result<()> {
+        let states = self.registry.states.lock().map_err(|_| RuntimeError::Internal(
             "logical semantic-state registry is poisoned; reload the session before capture or restore".into()))?;
         for (&node, state) in states.iter() {
             let path = NodeExecutionStatePath {
@@ -286,7 +295,7 @@ impl NodeStateScope {
                 node,
             };
             visitor(&path, state.as_ref()).map_err(|source| {
-                SessionError::ExecutionStateVisitor {
+                RuntimeError::ExecutionStateVisitor {
                     node: path.clone(),
                     source,
                 }
@@ -298,29 +307,25 @@ impl NodeStateScope {
         }
         Ok(())
     }
-    pub(super) fn visit_initial(
-        &self,
-        graph: &Graph,
-        visitor: &mut StateVisitor<'_>,
-    ) -> Result<()> {
-        let states = self.registry.states.lock().map_err(|_| SessionError::Internal(
+    pub fn visit_initial(&self, graph: &Graph, visitor: &mut StateVisitor<'_>) -> Result<()> {
+        let states = self.registry.states.lock().map_err(|_| RuntimeError::Internal(
             "logical semantic-state registry is poisoned; reload the session before initial capture".into()))?;
         for &node in states.keys() {
             let path = NodeExecutionStatePath {
                 graphs: Arc::clone(&self.path),
                 node,
             };
-            let source = graph.nodes().get(node).ok_or_else(|| SessionError::UnsupportedExecutionState {
+            let source = graph.nodes().get(node).ok_or_else(|| RuntimeError::UnsupportedExecutionState {
                 reason: format!("logical state {path} is missing from its original graph; preserve node provenance before initial capture"),
             })?;
             let opset = source.local_opset().or_else(|| self.imports.get(source.domain()).copied())
-                .ok_or_else(|| SessionError::Internal(format!("initial state {path} has no opset after inventory admission; reload the model")))?;
+                .ok_or_else(|| RuntimeError::Internal(format!("initial state {path} has no opset after inventory admission; reload the model")))?;
             let state = self.provider.create_node_run_state(source, opset)
-                .map_err(|source| SessionError::NodeExecutionStateInventory { node: path.clone(), source: Arc::new(source) })?
-                .ok_or_else(|| SessionError::Internal(format!("provider changed mutable {path} to stateless after inventory admission; reload the model")))?;
+                .map_err(|source| RuntimeError::NodeExecutionStateInventory { node: path.clone(), source: Arc::new(source) })?
+                .ok_or_else(|| RuntimeError::Internal(format!("provider changed mutable {path} to stateless after inventory admission; reload the model")))?;
             let expected_schema = states[&node].portable_schema();
             if state.portable_schema() != expected_schema {
-                return Err(SessionError::UnsupportedExecutionState {
+                return Err(RuntimeError::UnsupportedExecutionState {
                     reason: format!(
                         "initial codec for {path} changed from '{expected_schema}' to '{}'; reload with a provider preserving logical codec identity",
                         state.portable_schema()
@@ -328,7 +333,7 @@ impl NodeStateScope {
                 });
             }
             visitor(&path, state.as_ref()).map_err(|source| {
-                SessionError::ExecutionStateVisitor {
+                RuntimeError::ExecutionStateVisitor {
                     node: path.clone(),
                     source,
                 }
@@ -337,7 +342,7 @@ impl NodeStateScope {
         drop(states);
         for (key, child) in &self.children {
             let graph = graph.subgraphs().get(key).ok_or_else(|| {
-                SessionError::Internal(format!(
+                RuntimeError::Internal(format!(
                     "logical subgraph node#{}/{} is missing; preserve source graph provenance",
                     key.0.0, key.1
                 ))

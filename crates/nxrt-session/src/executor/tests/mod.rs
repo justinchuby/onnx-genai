@@ -285,45 +285,6 @@ impl nxrt_ep_api::executor_artifacts::ExecutorArtifactRequirementState for TestA
     }
 }
 
-#[test]
-fn baked_requirement_rejects_another_private_session_generation() {
-    let policy = ExecutorArtifactPolicy::new(
-        nxrt_ep_api::executor_artifacts::ExecutorArtifactProviderId::from_raw(17),
-        nxrt_ir::DeviceId::cuda(0),
-        ExecutorRouteResidencyConfig::Enabled,
-    );
-    let executor = issue_executor_instance_id().expect("first executor identity");
-    let first = ExecutorArtifactConfig::issue(policy, executor).expect("first artifact generation");
-    let second =
-        ExecutorArtifactConfig::issue(policy, executor).expect("second artifact generation");
-    let requirement = ProviderArtifactRequirement::new(first, Arc::new(TestArtifactRequirement));
-
-    drop(
-        requirement
-            .acquire_use(first)
-            .expect("exact baked generation acquires"),
-    );
-    let error = match requirement.acquire_use(second) {
-        Ok(_) => panic!("another generation cannot reuse the baked requirement"),
-        Err(error) => error,
-    };
-    assert!(
-        error
-            .to_string()
-            .contains("baked provider-artifact requirement")
-    );
-    assert!(
-        error
-            .to_string()
-            .contains(&first.generation().get().to_string())
-    );
-    assert!(
-        error
-            .to_string()
-            .contains(&second.generation().get().to_string())
-    );
-}
-
 impl DeferredValidationEp {
     fn new() -> Self {
         let mut cpu = CpuExecutionProvider::new().unwrap();
@@ -842,22 +803,29 @@ impl ExecutionProvider for DeferredValidationEp {
 }
 
 #[test]
+fn aborted_transaction_cannot_publish_its_prepared_artifacts() {
+    let ep = Arc::new(DeferredValidationEp::new());
+    let (transaction, mut artifacts) = test_artifact_owner(ep.clone());
+    drop(transaction);
+
+    let error = artifacts
+        .finalize_if_needed(&Graph::new(), &[])
+        .unwrap_err();
+    assert!(error.to_string().contains("already retired this scope"));
+    assert!(ep.artifact_finalization_cache.lock().unwrap().is_none());
+}
+
+#[test]
 fn route_residency_finalization_rejects_foreign_capability() {
-    let ep = DeferredValidationEp::new();
+    let ep = Arc::new(DeferredValidationEp::new());
     ep.route_boundary_required.store(true, Ordering::Relaxed);
     ep.return_foreign_artifact_finalization
         .store(true, Ordering::Relaxed);
-    let executor = issue_executor_instance_id().expect("issue executor identity");
-    let config = ExecutorArtifactConfig::issue(
-        ep.executor_artifact_policy()
-            .expect("resolve executor artifact policy"),
-        executor,
-    )
-    .expect("issue private executor artifact configuration");
-    let mut readiness = ProviderArtifactReadiness::default();
+    let (_transaction, mut artifacts) = test_artifact_owner(ep.clone());
+    let executor = artifacts.scope().executor();
 
-    let error = readiness
-        .finalize_if_needed(&ep, config, &Graph::new(), &[])
+    let error = artifacts
+        .finalize_if_needed(&Graph::new(), &[])
         .expect_err("a provider cannot resolve another executor's route boundary");
     assert!(
         error
@@ -910,24 +878,17 @@ fn executor_build_rejects_foreign_provider_device_before_compilation() {
 
 #[test]
 fn disabled_artifact_config_rejects_required_finalization_without_publication() {
-    let ep = DeferredValidationEp::new();
+    let ep = Arc::new(DeferredValidationEp::new());
     ep.return_foreign_artifact_finalization
         .store(true, Ordering::Relaxed);
-    let executor = issue_executor_instance_id().expect("issue executor identity");
-    let config = ExecutorArtifactConfig::issue(
-        ep.executor_artifact_policy()
-            .expect("resolve disabled executor artifact policy"),
-        executor,
-    )
-    .expect("issue private executor artifact configuration");
+    let (_transaction, mut artifacts) = test_artifact_owner(ep.clone());
     assert_eq!(
-        config.route_residency(),
+        artifacts.scope().route_residency(),
         ExecutorRouteResidencyConfig::Disabled
     );
-    let mut readiness = ProviderArtifactReadiness::default();
 
-    let error = readiness
-        .finalize_if_needed(&ep, config, &Graph::new(), &[])
+    let error = artifacts
+        .finalize_if_needed(&Graph::new(), &[])
         .expect_err("Disabled cannot accept a Required finalization");
     assert!(
         error
@@ -941,25 +902,18 @@ fn disabled_artifact_config_rejects_required_finalization_without_publication() 
 
 #[test]
 fn stale_finalization_epoch_replay_fails_closed() {
-    let ep = DeferredValidationEp::new();
+    let ep = Arc::new(DeferredValidationEp::new());
     ep.route_boundary_required.store(true, Ordering::Relaxed);
-    let executor = issue_executor_instance_id().expect("issue executor identity");
-    let config = ExecutorArtifactConfig::issue(
-        ep.executor_artifact_policy()
-            .expect("resolve enabled executor artifact policy"),
-        executor,
-    )
-    .expect("issue private executor artifact configuration");
-    let mut readiness = ProviderArtifactReadiness::default();
-    readiness
-        .finalize_if_needed(&ep, config, &Graph::new(), &[])
+    let (_transaction, mut artifacts) = test_artifact_owner(ep.clone());
+    artifacts
+        .finalize_if_needed(&Graph::new(), &[])
         .expect("initial exact-generation finalization");
 
-    readiness.advance_to(ExecutorArtifactReadinessEpoch::new(1));
+    artifacts.advance_to(ExecutorArtifactReadinessEpoch::new(1));
     ep.replay_artifact_finalization
         .store(true, Ordering::Relaxed);
-    let error = readiness
-        .finalize_if_needed(&ep, config, &Graph::new(), &[])
+    let error = artifacts
+        .finalize_if_needed(&Graph::new(), &[])
         .expect_err("a finalization from the previous epoch cannot be replayed");
     assert!(
         error
@@ -973,37 +927,11 @@ fn stale_finalization_epoch_replay_fails_closed() {
 }
 
 #[test]
-fn private_identity_exhaustion_is_checked_sticky_and_non_reusing() {
-    let counter = AtomicU64::new(u64::MAX - 1);
-    assert_eq!(
-        allocate_non_reusable_identity(&counter, "identity exhausted").unwrap(),
-        u64::MAX - 1
-    );
-    assert_eq!(counter.load(Ordering::Relaxed), u64::MAX);
-
-    for _ in 0..2 {
-        let error = allocate_non_reusable_identity(&counter, "identity exhausted")
-            .expect_err("exhausted identity allocation must fail closed");
-        assert!(error.to_string().contains("identity exhausted"));
-        assert_eq!(
-            counter.load(Ordering::Relaxed),
-            u64::MAX,
-            "exhaustion must stay sticky and never wrap"
-        );
-    }
-}
-
-#[test]
 fn readiness_exhaustion_rejects_before_kernel_publication_and_stays_exhausted() {
-    let ep = CpuExecutionProvider::new().unwrap();
-    let config = ExecutorArtifactConfig::issue(
-        ep.executor_artifact_policy()
-            .expect("resolve artifact policy"),
-        issue_executor_instance_id().expect("issue executor identity"),
-    )
-    .expect("issue private executor artifact configuration");
+    let ep = Arc::new(CpuExecutionProvider::new().unwrap());
+    let (_transaction, mut artifacts) = test_artifact_owner(ep.clone());
     let mut cache = KernelCache::default();
-    let mut readiness = ProviderArtifactReadiness::at_epoch_for_test(u64::MAX);
+    artifacts.advance_to(ExecutorArtifactReadinessEpoch::new(u64::MAX));
     let node = Node::new(NodeId(0), "Relu", vec![Some(ValueId(0))], vec![ValueId(1)]);
 
     for _ in 0..2 {
@@ -1016,9 +944,8 @@ fn readiness_exhaustion_rejects_before_kernel_publication_and_stays_exhausted() 
             &[None],
             17,
             KernelShapeFacts::default(),
-            config,
-            &mut readiness,
-            &ep,
+            &mut artifacts,
+            ep.as_ref(),
             [None; DeviceGraphSlot::COUNT],
             None,
         ) {

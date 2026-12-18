@@ -48,6 +48,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+#[cfg(test)]
+use nxrt_ep_api::executor_artifacts::{ExecutorArtifactGeneration, ExecutorArtifactReadinessEpoch};
 use nxrt_ep_api::{
     CaptureRegionShapeStatus, DeviceBuffer, DeviceGraphOwner, DeviceGraphSlot, DeviceGraphToken,
     DevicePtr, DevicePtrMut, DeviceValidationRegistration, DeviceValidationToken, EpError,
@@ -55,12 +57,14 @@ use nxrt_ep_api::{
     KernelConstantInput, KernelInput, KernelMatch, KernelShapeFacts, LazyWeight,
     LazyWeightBoundary, OutputMetadata, ResidentWeight, ShapeEvolution, StructuralCaptureDecline,
     TensorBacking, TensorMetadata, TensorMut, TensorView, WeightHandle, WorkspaceAllocation,
-    WorkspaceLifetime, WorkspaceRequirement, WorkspaceView,
-    executor_artifacts::ExecutorArtifactGeneration, executor_artifacts::ExecutorArtifactPending,
-    executor_artifacts::ExecutorArtifactPolicy, executor_artifacts::ExecutorArtifactReadinessEpoch,
-    executor_artifacts::ExecutorArtifactState, executor_artifacts::ExecutorInstanceId,
+    WorkspaceLifetime, WorkspaceRequirement, WorkspaceView, executor_artifacts::ExecutorInstanceId,
     executor_artifacts::ExecutorRouteResidencyConfig, expert_weight_groups, lazy_weight_candidates,
     tensor::view_in_bounds,
+};
+use nxrt_executor::{
+    ArtifactBuildFailure, ArtifactBuildTransaction, ArtifactScope,
+    CapturedProviderArtifactRequirement, CompiledProviderArtifacts, ExecutorRouteResidency,
+    record_cleanup_error,
 };
 use smallvec::SmallVec;
 
@@ -134,91 +138,10 @@ use nxrt_tensor::sequence::{
 };
 use nxrt_tensor::tensor::{DeviceBindingSpec, DeviceIoBinding, Tensor, TensorBackingOwner};
 
-static NEXT_EXECUTOR_INSTANCE: AtomicU64 = AtomicU64::new(1);
-static NEXT_ARTIFACT_GENERATION: AtomicU64 = AtomicU64::new(1);
-
-fn allocate_non_reusable_identity(counter: &AtomicU64, exhausted: &'static str) -> Result<u64> {
-    counter
-        .try_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
-            next.checked_add(1)
-        })
-        .map_err(|_| EpError::KernelFailed(exhausted.to_string()).into())
-}
-
-fn issue_executor_instance_id() -> Result<ExecutorInstanceId> {
-    allocate_non_reusable_identity(
-        &NEXT_EXECUTOR_INSTANCE,
-        "executor instance id space exhausted; refusing to wrap and create an ABA collision",
-    )
-    .map(ExecutorInstanceId::from_raw)
-}
-
-fn issue_artifact_generation() -> Result<ExecutorArtifactGeneration> {
-    allocate_non_reusable_identity(
-        &NEXT_ARTIFACT_GENERATION,
-        "executor artifact generation space exhausted; refusing to wrap and create an ABA collision",
-    )
-    .map(ExecutorArtifactGeneration::from_raw)
-}
-
-/// The session-private lifecycle value. Public EP crates see only its routing
-/// labels and can return reports; they cannot construct, clone, or finalize
-/// this authority.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct ExecutorArtifactConfig {
-    policy: ExecutorArtifactPolicy,
-    executor: ExecutorInstanceId,
-    generation: ExecutorArtifactGeneration,
-}
-
-impl ExecutorArtifactConfig {
-    fn issue(policy: ExecutorArtifactPolicy, executor: ExecutorInstanceId) -> Result<Self> {
-        Ok(Self {
-            policy,
-            executor,
-            generation: issue_artifact_generation()?,
-        })
-    }
-
-    fn executor(self) -> ExecutorInstanceId {
-        self.executor
-    }
-
-    fn provider(self) -> nxrt_ep_api::executor_artifacts::ExecutorArtifactProviderId {
-        self.policy.provider()
-    }
-
-    fn generation(self) -> ExecutorArtifactGeneration {
-        self.generation
-    }
-
-    fn route_residency(self) -> ExecutorRouteResidencyConfig {
-        self.policy.route_residency()
-    }
-}
-
-fn drain_executor_artifacts_panic_safe(
-    ep: &dyn ExecutionProvider,
-    config: ExecutorArtifactConfig,
-) -> nxrt_ep_api::Result<()> {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        ep.drain_executor_artifacts(config.provider(), config.executor(), config.generation())
-    }))
-    .unwrap_or_else(|_| {
-        Err(EpError::KernelFailed(format!(
-            "{} executor {} generation {} provider-artifact rollback panicked; provider cleanup \
-             must be panic-free",
-            ep.name(),
-            config.executor().get(),
-            config.generation().get(),
-        )))
-    })
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum ExecutorArtifactOwnership {
+enum ExecutorResourceOwnership {
     BuildTransaction,
-    Executor,
+    Live,
     QuarantinedBuild,
     Released,
 }
@@ -235,96 +158,6 @@ fn cleanup_provider_call<T>(
         Err(EpError::KernelFailed(format!("{} panicked while {operation}: {reason}; keep unresolved ownership quarantined and reload this provider", ep.name())))
     })
 }
-fn record_cleanup_error(first: &mut Option<EpError>, error: EpError) {
-    if first.is_some() {
-        eprintln!("[nxrt-session] additional executor cleanup failure: {error}");
-    } else {
-        *first = Some(error);
-    }
-}
-
-/// Owns provider artifacts published before a runnable [`Executor`] exists.
-///
-/// Build/finalization is a transaction: every error explicitly aborts this
-/// exact provider/executor/generation, while unwinding through a panic uses the
-/// same one-shot cleanup from `Drop`. Ownership transfers to `Executor` only
-/// after construction has completed successfully.
-struct ExecutorArtifactBuildTransaction {
-    ep: Arc<dyn ExecutionProvider>,
-    config: ExecutorArtifactConfig,
-    active: bool,
-    deferred_buffer_cleanup_error: Option<EpError>,
-}
-
-impl ExecutorArtifactBuildTransaction {
-    fn new(ep: Arc<dyn ExecutionProvider>, config: ExecutorArtifactConfig) -> Self {
-        Self {
-            ep,
-            config,
-            active: true,
-            deferred_buffer_cleanup_error: None,
-        }
-    }
-
-    fn config(&self) -> ExecutorArtifactConfig {
-        self.config
-    }
-
-    fn rebind(
-        &mut self,
-        ep: Arc<dyn ExecutionProvider>,
-        config: ExecutorArtifactConfig,
-    ) -> nxrt_ep_api::Result<()> {
-        self.abort()?;
-        self.ep = ep;
-        self.config = config;
-        self.active = true;
-        Ok(())
-    }
-
-    fn abort(&mut self) -> nxrt_ep_api::Result<()> {
-        if let Some(error) = self.deferred_buffer_cleanup_error.take() {
-            return Err(error);
-        }
-        if !std::mem::replace(&mut self.active, false) {
-            return Ok(());
-        }
-        drain_executor_artifacts_panic_safe(self.ep.as_ref(), self.config)
-    }
-
-    fn record_buffer_cleanup_error(&mut self, error: EpError) {
-        record_cleanup_error(&mut self.deferred_buffer_cleanup_error, error);
-    }
-    fn abort_for_buffer_cleanup(&mut self) -> bool {
-        match self.abort() {
-            Ok(()) => true,
-            Err(error) => {
-                self.record_buffer_cleanup_error(error);
-                false
-            }
-        }
-    }
-
-    fn commit(&mut self) {
-        self.active = false;
-    }
-}
-
-impl Drop for ExecutorArtifactBuildTransaction {
-    fn drop(&mut self) {
-        if (self.active || self.deferred_buffer_cleanup_error.is_some())
-            && let Err(error) = self.abort()
-        {
-            eprintln!(
-                "[nxrt-session] panic-time provider-artifact rollback failed for executor \
-                 {} generation {}: {error}",
-                self.config.executor().get(),
-                self.config.generation().get(),
-            );
-        }
-    }
-}
-
 pub(super) struct DeviceValidationSubmission {
     ep: Arc<dyn ExecutionProvider>,
     token: DeviceValidationToken,
@@ -959,13 +792,7 @@ fn scan_list_attr(node: &Node, name: &str, count: usize, default: i64) -> Result
     }
 }
 
-/// Whether `(op_type, domain)` is one of the standard subgraph-bearing
-/// control-flow ops the executor handles recursively (default `ai.onnx`
-/// domain). Kept in lock-step with the loader's `validate_no_control_flow`
-/// allow-list.
-pub(crate) fn is_control_flow_op(op_type: &str, domain: &str) -> bool {
-    domain.is_empty() && matches!(op_type, "If" | "Loop" | "Scan")
-}
+pub(crate) use nxrt_executor::is_control_flow_op;
 
 /// Whether `(op_type, domain)` is an ONNX **Sequence** op the executor handles
 /// directly (default `ai.onnx` domain). Like control-flow ops these are handled
@@ -1053,10 +880,10 @@ impl Executor {
     /// post-construction builds. Quarantine remains charged on unsafe release.
     fn release_owned_resources(&mut self) -> nxrt_ep_api::Result<()> {
         let ownership = std::mem::replace(
-            &mut self.artifact_ownership,
-            ExecutorArtifactOwnership::Released,
+            &mut self.resource_ownership,
+            ExecutorResourceOwnership::Released,
         );
-        if ownership == ExecutorArtifactOwnership::Released {
+        if ownership == ExecutorResourceOwnership::Released {
             return Ok(());
         }
         // Observability (F5): a one-line memo activity summary when
@@ -1076,7 +903,7 @@ impl Executor {
             );
         }
         let mut first = None;
-        let mut safe_to_release = ownership != ExecutorArtifactOwnership::QuarantinedBuild
+        let mut safe_to_release = ownership != ExecutorResourceOwnership::QuarantinedBuild
             && self.temporary_host_arena.is_none();
         if let Err(error) =
             cleanup_provider_call(self.ep.as_ref(), "synchronizing executor cleanup", || {
@@ -1137,9 +964,8 @@ impl Executor {
             safe_to_release = false;
             record_cleanup_error(&mut first, error);
         }
-        if ownership == ExecutorArtifactOwnership::Executor
-            && let Err(error) =
-                drain_executor_artifacts_panic_safe(self.ep.as_ref(), self.artifact_config)
+        if ownership == ExecutorResourceOwnership::Live
+            && let Err(error) = self.provider_artifacts.drain()
         {
             safe_to_release = false;
             record_cleanup_error(&mut first, error);
@@ -1148,7 +974,7 @@ impl Executor {
         self.cache.constant_states.clear();
         let ep = Arc::clone(&self.ep);
         for (_, mut buffer) in self.buffers.drain() {
-            if ownership != ExecutorArtifactOwnership::Executor {
+            if ownership != ExecutorResourceOwnership::Live {
                 buffer.require_backing_release();
             }
             if safe_to_release {
@@ -1164,7 +990,7 @@ impl Executor {
             }
         }
         for (_, mut buffer) in self.parked_input_buffers.drain(..) {
-            if ownership != ExecutorArtifactOwnership::Executor {
+            if ownership != ExecutorResourceOwnership::Live {
                 buffer.require_backing_release();
             }
             if safe_to_release {
@@ -1180,7 +1006,7 @@ impl Executor {
             }
         }
         for mut buffer in self.streaming_free_pool.drain(..) {
-            if ownership != ExecutorArtifactOwnership::Executor {
+            if ownership != ExecutorResourceOwnership::Live {
                 buffer.require_backing_release();
             }
             if safe_to_release {
@@ -1196,7 +1022,7 @@ impl Executor {
             }
         }
         for mut buffer in self.capture_deferred_frees.drain(..) {
-            if ownership != ExecutorArtifactOwnership::Executor {
+            if ownership != ExecutorResourceOwnership::Live {
                 buffer.require_backing_release();
             }
             if safe_to_release {
@@ -1304,6 +1130,15 @@ pub use prefetch::{PrefetchStep, drive_double_buffer, plan_double_buffer};
 mod tests;
 
 #[cfg(test)]
+fn test_artifact_owner(
+    ep: Arc<dyn ExecutionProvider>,
+) -> (ArtifactBuildTransaction, CompiledProviderArtifacts) {
+    let mut transaction = ArtifactBuildTransaction::begin(ep).unwrap();
+    let artifacts = transaction.prepare_runtime().unwrap();
+    (transaction, artifacts)
+}
+
+#[cfg(test)]
 mod resize_recovery_tests;
 
 #[cfg(test)]
@@ -1329,27 +1164,26 @@ pub(crate) use scoped_bindings::{
     caller_sized_kv_tail_shapes, scoped_device_binding_error, scoped_host_graph_error,
 };
 
-mod node_state;
 #[cfg(test)]
 use crate::session_build;
-use node_state::NodeRunStateRegistry;
-pub(crate) use node_state::NodeStateScope;
+pub(crate) use nxrt_executor::NodeStateScope;
+use nxrt_executor::{NodeRunStateRegistry, StateVisitor};
 
 impl Executor {
     /// All lexical scopes are inventoried before the first codec is lent.
     pub(crate) fn visit_node_execution_states(
         &mut self,
-        visitor: &mut node_state::StateVisitor<'_>,
+        visitor: &mut StateVisitor<'_>,
     ) -> Result<()> {
         self.node_state_scope.ensure_inventory()?;
-        self.node_state_scope.visit_live(visitor)
+        Ok(self.node_state_scope.visit_live(visitor)?)
     }
     pub(crate) fn visit_initial_node_execution_states(
         &self,
-        visitor: &mut node_state::StateVisitor<'_>,
+        visitor: &mut StateVisitor<'_>,
     ) -> Result<()> {
         self.node_state_scope.ensure_inventory()?;
-        self.node_state_scope.visit_initial(&self.graph, visitor)
+        Ok(self.node_state_scope.visit_initial(&self.graph, visitor)?)
     }
 }
 

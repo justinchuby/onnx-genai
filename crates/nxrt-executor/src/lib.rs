@@ -1,16 +1,35 @@
 //! Graph preparation shared by native executors over caller-selected providers.
 
+mod artifacts;
 mod epcontext;
 mod functions;
+mod node_state;
 mod passes;
+mod runtime_error;
+mod semantic_path;
 
+pub use artifacts::{
+    ArtifactBuildFailure, ArtifactBuildTransaction, ArtifactScope,
+    CapturedProviderArtifactRequirement, CompiledProviderArtifacts, ExecutorRouteResidency,
+    record_cleanup_error,
+};
 pub use epcontext::{EpContextPlacement, restore_ep_context_nodes, validate_ep_context_opsets};
 pub use functions::{
     MANAGED_STRING_DEVICE_DECLINE, ProviderPlacement, assign_nodes, contains_model_function_calls,
     expand_model_function_nodes, legalize_declined_model_functions, legalize_for_placement,
     node_capability, uses_managed_strings,
 };
+pub use node_state::{NodeRunStateRegistry, NodeStateScope, StateVisitor};
 pub use passes::{WeightStoreInitializerResolver, run_ep_scoped_passes};
+pub use runtime_error::{RuntimeError, RuntimeResult};
+pub use semantic_path::{
+    NodeExecutionStateGraphStep, NodeExecutionStatePath, NodeStateVisitResult,
+};
+
+/// Whether the node is a standard ONNX operator with executable graph bodies.
+pub fn is_control_flow_op(op_type: &str, domain: &str) -> bool {
+    domain.is_empty() && matches!(op_type, "If" | "Loop" | "Scan")
+}
 
 pub type Result<T> = std::result::Result<T, PreparationError>;
 

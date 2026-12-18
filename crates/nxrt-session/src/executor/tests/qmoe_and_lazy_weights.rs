@@ -3765,17 +3765,14 @@ fn coverage_collector_surfaces_ep_decline_reason() {
         vec![output],
     ));
 
-    let ep = CpuExecutionProvider::new().unwrap();
-    let artifact_config = ExecutorArtifactConfig::issue(
-        ep.executor_artifact_policy().unwrap(),
-        issue_executor_instance_id().unwrap(),
-    )
-    .unwrap();
+    let ep = Arc::new(CpuExecutionProvider::new().unwrap());
+    let transaction = ArtifactBuildTransaction::begin(ep.clone()).unwrap();
+    let artifact_config = transaction.scope();
     let mut issues = Vec::new();
     collect_cuda_coverage_issues(
         &graph,
         &graph,
-        &ep,
+        ep.as_ref(),
         artifact_config,
         "graph",
         &mut issues,
@@ -3836,20 +3833,17 @@ fn cuda_coverage_report_groups_all_distinct_failure_classes_deterministically() 
         ));
     }
 
-    let ep = WeightDeliveryEp::with_device(
+    let ep = Arc::new(WeightDeliveryEp::with_device(
         false,
         Arc::new(std::sync::Mutex::new(Vec::new())),
         nxrt_ir::DeviceId::cuda(0),
         Arc::new(AtomicUsize::new(0)),
         Arc::new(AtomicUsize::new(0)),
-    );
-    let artifact_config = ExecutorArtifactConfig::issue(
-        ep.executor_artifact_policy().unwrap(),
-        issue_executor_instance_id().unwrap(),
-    )
-    .unwrap();
+    ));
+    let transaction = ArtifactBuildTransaction::begin(ep.clone()).unwrap();
+    let artifact_config = transaction.scope();
     let report = || {
-        cuda_fallback_report(&graph, &ep, artifact_config, false, false)
+        cuda_fallback_report(&graph, ep.as_ref(), artifact_config, false, false)
             .unwrap()
             .expect("CUDA declines must produce a fallback report")
             .to_string()

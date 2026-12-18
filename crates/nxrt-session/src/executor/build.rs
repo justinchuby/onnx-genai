@@ -458,7 +458,7 @@ fn check_operator_coverage(
 pub(super) fn cuda_fallback_report(
     graph: &Graph,
     ep: &dyn ExecutionProvider,
-    artifact_config: ExecutorArtifactConfig,
+    artifact_config: ArtifactScope,
     ordered_probe: bool,
     require_cuda: bool,
 ) -> Result<Option<ExecutionProviderFallbackReport>> {
@@ -541,7 +541,7 @@ pub(super) fn collect_cuda_coverage_issues(
     graph: &Graph,
     opset_graph: &Graph,
     ep: &dyn ExecutionProvider,
-    artifact_config: ExecutorArtifactConfig,
+    artifact_config: ArtifactScope,
     scope: &str,
     issues: &mut Vec<ExecutionProviderDecline>,
     ordered_probe: bool,
@@ -931,13 +931,10 @@ struct PendingInitializerBuffers<'a> {
 struct InitializerBufferState<'a> {
     buffers: FastMap<ValueId, DeviceBuffer>,
     ep: Arc<dyn ExecutionProvider>,
-    transaction: &'a mut ExecutorArtifactBuildTransaction,
+    transaction: &'a mut ArtifactBuildTransaction,
 }
 impl<'a> PendingInitializerBuffers<'a> {
-    fn new(
-        ep: Arc<dyn ExecutionProvider>,
-        transaction: &'a mut ExecutorArtifactBuildTransaction,
-    ) -> Self {
+    fn new(ep: Arc<dyn ExecutionProvider>, transaction: &'a mut ArtifactBuildTransaction) -> Self {
         Self {
             state: Some(InitializerBufferState {
                 buffers: FastMap::default(),
@@ -979,7 +976,7 @@ impl<'a> PendingInitializerBuffers<'a> {
         mut self,
     ) -> (
         FastMap<ValueId, DeviceBuffer>,
-        &'a mut ExecutorArtifactBuildTransaction,
+        &'a mut ArtifactBuildTransaction,
     ) {
         let state = self
             .state
@@ -1031,7 +1028,7 @@ impl Drop for PendingInitializerBuffers<'_> {
 }
 struct PendingExecutorBuild<'a, 'b> {
     executor: &'a mut Executor,
-    transaction: &'b mut ExecutorArtifactBuildTransaction,
+    transaction: &'b mut ArtifactBuildTransaction,
     armed: bool,
 }
 impl PendingExecutorBuild<'_, '_> {
@@ -1045,7 +1042,7 @@ impl Drop for PendingExecutorBuild<'_, '_> {
             return;
         }
         if !self.transaction.abort_for_buffer_cleanup() {
-            self.executor.artifact_ownership = ExecutorArtifactOwnership::QuarantinedBuild;
+            self.executor.resource_ownership = ExecutorResourceOwnership::QuarantinedBuild;
         }
         if let Err(error) = self.executor.release_owned_resources() {
             self.transaction.record_buffer_cleanup_error(error);
@@ -1168,10 +1165,8 @@ impl Executor {
         authorize_fallback: impl FnOnce(FallbackRequest<'_>) -> Result<Arc<dyn ExecutionProvider>>,
     ) -> Result<Self> {
         ensure_provider_supports_initializer_defaults(&graph, ep.as_ref())?;
-        let instance_id = issue_executor_instance_id()?;
-        let artifact_config = Self::resolve_artifact_config(ep.as_ref(), instance_id)?;
-        let mut artifact_transaction =
-            ExecutorArtifactBuildTransaction::new(Arc::clone(&ep), artifact_config);
+        let mut artifact_transaction = ArtifactBuildTransaction::begin(Arc::clone(&ep))?;
+        let instance_id = artifact_transaction.scope().executor();
         let build = provider_graph::prepare(
             graph,
             weights,
@@ -1184,15 +1179,14 @@ impl Executor {
         .and_then(|prepared| {
             Self::build_prepared_graph(prepared, instance_id, &mut artifact_transaction)
         });
-        match build {
+        match artifact_transaction.finish(build, |exec| &mut exec.provider_artifacts) {
             Ok(mut exec) => {
-                artifact_transaction.commit();
-                exec.artifact_ownership = ExecutorArtifactOwnership::Executor;
+                exec.resource_ownership = ExecutorResourceOwnership::Live;
                 Ok(exec)
             }
-            Err(build) => match artifact_transaction.abort() {
-                Ok(()) => Err(build),
-                Err(rollback) => Err(SessionError::ExecutionProviderArtifactRollbackFailed {
+            Err(ArtifactBuildFailure { build, rollback }) => match rollback {
+                None => Err(build),
+                Some(rollback) => Err(SessionError::ExecutionProviderArtifactRollbackFailed {
                     build: Box::new(build),
                     rollback,
                 }),
@@ -1203,7 +1197,7 @@ impl Executor {
     fn build_prepared_graph(
         prepared: PreparedProviderGraph,
         instance_id: ExecutorInstanceId,
-        artifact_transaction: &mut ExecutorArtifactBuildTransaction,
+        artifact_transaction: &mut ArtifactBuildTransaction,
     ) -> Result<Self> {
         let PreparedProviderGraph {
             graph,
@@ -1255,7 +1249,7 @@ impl Executor {
             }
             plan
         };
-        let finalized_expert_banks = if artifact_transaction.config().route_residency()
+        let finalized_expert_banks = if artifact_transaction.scope().route_residency()
             == ExecutorRouteResidencyConfig::Enabled
         {
             finalized_expert_banks(
@@ -1273,7 +1267,7 @@ impl Executor {
             Vec::new()
         };
 
-        let artifact_config = artifact_transaction.config();
+        let provider_artifacts = artifact_transaction.prepare_runtime()?;
         let string_initializers = Self::load_string_initializers(&graph, ep.as_ref())?;
         let (mut value_shapes, mut value_dtypes, pending_buffers, buffer_shapes) =
             Self::materialize_initializers(
@@ -1369,7 +1363,7 @@ impl Executor {
             }
             None => NodeStateScope::root(&graph, Arc::clone(&ep)),
         };
-        let node_run_states = Arc::clone(&node_state_scope.registry);
+        let node_run_states = Arc::clone(node_state_scope.registry());
         let (buffers, artifact_transaction) = pending_buffers.into_parts();
         let mut exec = Self {
             load_limits,
@@ -1377,8 +1371,8 @@ impl Executor {
             temporary_host_arena: None,
             execution_resources,
             instance_id,
-            artifact_config,
-            artifact_ownership: ExecutorArtifactOwnership::BuildTransaction,
+            resource_ownership: ExecutorResourceOwnership::BuildTransaction,
+            provider_artifacts,
             graph,
             weights,
             ep,
@@ -1479,7 +1473,6 @@ impl Executor {
             scan_inline_single_trip_enabled: scan_inline_single_trip_env_enabled(),
             scan_inline_single_trip_count: 0,
             kernel_bindings: vec![None; plan_len],
-            provider_artifact_readiness: ProviderArtifactReadiness::default(),
             workspaces: WorkspaceLane::default(),
             persistent_workspace_upgrades: Default::default(),
             step_workspace_upgrades: Default::default(),
@@ -1624,24 +1617,6 @@ impl Executor {
         Ok(exec)
     }
 
-    fn resolve_artifact_config(
-        ep: &dyn ExecutionProvider,
-        instance_id: ExecutorInstanceId,
-    ) -> Result<ExecutorArtifactConfig> {
-        let artifact_policy = ep.executor_artifact_policy()?;
-        if artifact_policy.device() != ep.device_id() {
-            return Err(EpError::KernelFailed(format!(
-                "{} returned executor artifact configuration for device {:?}, but the provider \
-                 is bound to device {:?}; rebuild the provider with one authoritative device",
-                ep.name(),
-                artifact_policy.device(),
-                ep.device_id(),
-            ))
-            .into());
-        }
-        ExecutorArtifactConfig::issue(artifact_policy, instance_id)
-    }
-
     /// Record initializer metadata and back resident consumers with a device
     /// buffer. A non-host initializer used exclusively at either a lazy-weight
     /// boundary or provider-prepared immutable-constant slots deliberately has
@@ -1656,7 +1631,7 @@ impl Executor {
         weights: &Arc<WeightStore>,
         ep: Arc<dyn ExecutionProvider>,
         weight_handles: &HashMap<ValueId, WeightHandle>,
-        artifact_transaction: &'a mut ExecutorArtifactBuildTransaction,
+        artifact_transaction: &'a mut ArtifactBuildTransaction,
     ) -> Result<(
         HashMap<ValueId, Option<Shape>>,
         HashMap<ValueId, DataType>,
@@ -2690,12 +2665,9 @@ impl Executor {
         resolved: &FastMap<ValueId, Vec<usize>>,
     ) -> Result<()> {
         self.compile_ready_kernels(resolved)?;
-        self.provider_artifact_readiness.finalize_if_needed(
-            self.ep.as_ref(),
-            self.artifact_config,
-            &self.graph,
-            &self.finalized_expert_banks,
-        )
+        self.provider_artifacts
+            .finalize_if_needed(&self.graph, &self.finalized_expert_banks)
+            .map_err(Into::into)
     }
 
     /// Compile every leaf kernel whose inputs are currently resolved.
@@ -2778,6 +2750,7 @@ impl Executor {
             let opset = effective_opset(&self.graph, node);
             let shape_facts = self.kernel_shape_facts[i];
             let graph_tokens = self.captured_graph_tokens_for_plan_index(i);
+            let artifact_scope = self.provider_artifacts.scope();
             let (_, key) = self.cache.get_or_create(
                 node_id,
                 node,
@@ -2787,8 +2760,7 @@ impl Executor {
                 &constant_values,
                 opset,
                 shape_facts,
-                self.artifact_config,
-                &mut self.provider_artifact_readiness,
+                &mut self.provider_artifacts,
                 self.ep.as_ref(),
                 graph_tokens,
                 self.plan[i]
@@ -2799,9 +2771,9 @@ impl Executor {
                         )),
                         execution_resources: self.execution_resources.as_ref(),
                         scope: nxrt_ep_api::GraphKernelScope::Executor {
-                            provider: self.artifact_config.provider(),
-                            executor: self.artifact_config.executor(),
-                            generation: self.artifact_config.generation(),
+                            provider: artifact_scope.provider(),
+                            executor: artifact_scope.executor(),
+                            generation: artifact_scope.generation(),
                         },
 
                         graph: &self.graph,
