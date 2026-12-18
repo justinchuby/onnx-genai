@@ -5222,7 +5222,9 @@ mod tests {
         let export = PassContext::new().with_serializable_graph();
         let normal = PassContext::new();
         let mut graph = decomposed_swiglu_glue_graph(DataType::Float16);
-        CudaSiluFusion::Standalone.run(&mut graph, &normal).unwrap();
+        CudaSiluFusion(CudaRewriteTarget::Standalone)
+            .run(&mut graph, &normal)
+            .unwrap();
         CudaSwiGluFusion.run(&mut graph, &export).unwrap();
         assert_eq!(graph.num_nodes(), 2);
         let encode_error = |graph: &Graph| {
@@ -5255,7 +5257,7 @@ mod tests {
         node.attributes
             .insert("to".into(), Attribute::Int(DataType::Float16 as i64));
         graph.insert_node(node);
-        CudaSiluFusion::Standalone
+        CudaSiluFusion(CudaRewriteTarget::Standalone)
             .run(&mut graph, &PassContext::new())
             .unwrap();
         CudaDropIdentityCast

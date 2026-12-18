@@ -501,9 +501,16 @@ impl ExecutionProvider for CudaExecutionProvider {
         }
         if matches!(op.op_type.as_str(), "FusedMatMulBias" | "FusedGemm")
             && matches!(op.domain(), "com.microsoft" | CUDA_DOMAIN)
-            && let Some(reason) = crate::kernels::fused_gemm::unsupported_reason(op, shapes)
         {
-            return KernelMatch::unsupported(reason);
+            if op.domain() == CUDA_DOMAIN && input_dtypes != [DataType::Float32; 3] {
+                deny!(
+                    "{}: recovered CUDA GEMM epilogues require three Float32 inputs, got {input_dtypes:?}; keep narrow inputs on standard ONNX MatMul and Add",
+                    op.op_type
+                );
+            }
+            if let Some(reason) = crate::kernels::fused_gemm::unsupported_reason(op, shapes) {
+                return KernelMatch::unsupported(reason);
+            }
         }
         if op.op_type == "Einsum"
             && (op.domain().is_empty() || op.domain() == "ai.onnx")

@@ -384,6 +384,25 @@ fn private_gemm_epilogues_match_contrib_dispatch_bit_for_bit() {
             ep.supports_op(private.node(private_id), 1, &shapes, &dtypes, &layouts),
             KernelMatch::Supported { .. }
         ));
+        let rewritten = private.node(private_id);
+        let concrete_shapes = [vec![2, 3], vec![3, 3], vec![3]];
+        let mut reconfigured = rewritten.clone();
+        reconfigured
+            .attributes
+            .insert("activation".into(), Attribute::String("Gelu".into()));
+        let mut rebound = rewritten.clone();
+        rebound.set_input(2, Some(y));
+        for changed in [reconfigured, rebound] {
+            assert!(
+                !ep.supports_op(&changed, 1, &shapes, &dtypes, &layouts)
+                    .is_supported()
+            );
+            assert!(ep.get_kernel(&changed, &concrete_shapes, 1).is_err());
+        }
+        assert!(
+            !ep.supports_op(rewritten, 1, &shapes, &[DataType::Float16; 3], &layouts)
+                .is_supported()
+        );
         let actual = run_model(&ep, &Model::new(&private), private_id, &a, &b, &bias);
         assert_eq!(
             actual.into_iter().map(f32::to_bits).collect::<Vec<_>>(),

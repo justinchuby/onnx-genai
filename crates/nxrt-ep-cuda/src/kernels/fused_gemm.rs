@@ -186,6 +186,12 @@ impl FusedEpilogueKernel {
             )));
         }
         let (a, b, bias) = (&inputs[0], &inputs[1], &inputs[2]);
+        if self.private && a.dtype != DataType::Float32 {
+            return Err(EpError::KernelFailed(format!(
+                "cuda_ep {}: recovered GEMM epilogues require Float32, got {:?}; use standard ONNX MatMul and Add for narrow inputs",
+                self.op_name, a.dtype
+            )));
+        }
         let dtype = gemm_dtype(a.dtype, self.op_name)?;
         if b.dtype != a.dtype || bias.dtype != a.dtype || outputs[0].dtype != a.dtype {
             return Err(EpError::KernelFailed(format!(
