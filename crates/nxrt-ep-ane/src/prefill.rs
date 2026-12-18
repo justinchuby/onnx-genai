@@ -554,14 +554,37 @@ fn decode_slice(
     let stride = checked_stride(format, src, [n, k], &rows, &cols)?;
     let (block, bytes) = format.block();
     let width = cols.len();
+    let offset = cols.start / block * bytes;
+    let mut out = Vec::with_capacity(rows.len() * width);
+    if format == Format::Q4_0 {
+        // Narrow both planes of one block at a time. The shared GGUF decoder
+        // owns the nibble order and scale.
+        use half::slice::HalfFloatSliceExt;
+        let end = cols.end / block * bytes;
+        for row in src[rows.start * stride..rows.end * stride].chunks_exact(stride) {
+            for packed in row[offset..end].as_chunks::<18>().0 {
+                let mut values = [0f32; 32];
+                nxrt_quantization::dequantize_gguf_block(Format::Q4_0, packed, &mut values)
+                    .map_err(error)?;
+                let mut halves = [f16::ZERO; 32];
+                halves.convert_from_f32_slice(&values);
+                // Reduce the whole block so the finite check can vectorize.
+                if halves.iter().fold(false, |bad, x| bad | !x.is_finite()) {
+                    return Err(error(
+                        "weight overflows FP16 or contains nonfinite values; disable mixed precision",
+                    ));
+                }
+                out.extend_from_slice(&halves);
+            }
+        }
+        return Ok(out);
+    }
     let tile = if width == k {
         (16384 / k).clamp(1, rows.len())
     } else {
         1
     };
     let mut scratch = vec![0f32; tile * width];
-    let mut out = Vec::with_capacity(rows.len() * width);
-    let offset = cols.start / block * bytes;
     for chunk in src[rows.start * stride..rows.end * stride].chunks(tile * stride) {
         let count = chunk.len() / stride;
         let values = &mut scratch[..count * width];
@@ -1220,6 +1243,34 @@ mod tests {
         b[..2].copy_from_slice(&f16::NAN.to_le_bytes());
         assert!(signed_slice(&b, [1, 32], 0..1, 0..32).is_err());
     }
+    #[test]
+    fn q4_0_narrowing_matches_scalar_for_every_half_scale() {
+        let mut block = [0u8; 18];
+        for (i, pair) in block[2..].iter_mut().enumerate() {
+            *pair = ((15 - i) << 4 | i) as u8;
+        }
+        for bits in 0..=u16::MAX {
+            block[..2].copy_from_slice(&bits.to_le_bytes());
+            let mut values = [0f32; 32];
+            nxrt_quantization::dequantize_gguf_rows(Format::Q4_0, &block, 1, 32, &mut values)
+                .unwrap();
+            let expected = values.map(f16::from_f32);
+            let bank = decode_slice(Format::Q4_0, &block, [1, 32], 0..1, 0..32);
+            if expected.iter().all(|v| v.is_finite()) {
+                assert_eq!(
+                    bank.unwrap()
+                        .iter()
+                        .map(|v| v.to_bits())
+                        .collect::<Vec<_>>(),
+                    expected.map(f16::to_bits),
+                    "scale bits {bits:#06x}"
+                );
+            } else {
+                assert!(bank.is_err(), "scale bits {bits:#06x}");
+            }
+        }
+    }
+
     #[test]
     fn mapped_bank_uses_exact_rows_including_a_partial_final_tile() {
         let mut src = vec![0u8; 513 * 18];

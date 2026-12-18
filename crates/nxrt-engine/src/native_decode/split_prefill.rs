@@ -284,6 +284,42 @@ impl NativeDecodeSession {
         Ok(())
     }
 
+    /// Exercise the calibrated alternate directly. Startup has no peer
+    /// pressure and must never hand a synthetic prefix to the live decoder.
+    pub(crate) fn warmup_decode_guard(
+        &mut self,
+        make_tokens: impl FnOnce(usize) -> Vec<TokenId>,
+    ) -> anyhow::Result<()> {
+        let Some(rows) = self.prefill_load.as_ref().and_then(|p| p.decode_guard_rows) else {
+            return Ok(());
+        };
+        let rows = rows.get();
+        self.check_fixed_attention_context(0, rows)?;
+        let worker = self.prefill_worker.as_mut().context(
+            "decode guard requires a Host prefill executor. Reload the calibrated placement",
+        )?;
+        let source = &mut worker.session;
+        let started = std::time::Instant::now();
+        source.reset()?;
+        source.prefill_chunk_size = self.prefill_chunk_size;
+        let tokens = make_tokens(rows);
+        let result = source.decode_argmax(&tokens, 0);
+        source
+            .reset()
+            .context("reset Host state after decode guard warmup")?;
+        match result {
+            Ok(_) => tracing::info!(
+                rows,
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "warmed decode guard prefill"
+            ),
+            Err(error) => {
+                tracing::warn!(rows, error = %error, "decode guard warmup failed. Check the Host placement before sending overlapping requests")
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn route_prefill(&self, rows: usize) -> bool {
         self.prefill_worker.as_ref().is_some_and(|worker| {
             self.current_len == 0
@@ -483,6 +519,49 @@ mod tests {
         drop(other);
         assert_eq!(group.pressure(), Pressure::Idle);
         assert!(!c.under_load(2, mode, group.pressure()).host());
+    }
+
+    #[test]
+    fn split_prefill_warmup_keeps_synthetic_state_out_of_both_decoders() -> anyhow::Result<()> {
+        let mut target = super::super::tests::fixed_test_decoder(8)?;
+        let mut source = super::super::tests::fixed_test_decoder(8)?;
+        target.fixed_prefix_identity = Some([42; 32]);
+        source.fixed_prefix_identity = target.fixed_prefix_identity;
+        target.prefill_worker = Some(Box::new(Worker {
+            session: source,
+            min_tokens: NonZeroUsize::new(2).unwrap(),
+            calibration: None,
+        }));
+        target.warmup_decode_guard(|_| panic!("fixed split has no guard"))?;
+        let load = Arc::new(PrefillLoad::default());
+        target.prefill_load = Some(Arc::new(PrefillParticipant {
+            model: "test".into(),
+            load: load.clone(),
+            estimate: None,
+            decode_guard_rows: NonZeroUsize::new(3),
+        }));
+        let mut observed = 0;
+        target.warmup_decode_guard(|rows| {
+            observed = rows;
+            vec![7; rows]
+        })?;
+        assert_eq!(observed, 3);
+        assert_eq!(target.current_len(), 0);
+        assert_eq!(
+            target
+                .prefill_worker
+                .as_ref()
+                .unwrap()
+                .session
+                .current_len(),
+            0
+        );
+        assert_eq!(load.pressure(), Pressure::Idle);
+        let peer = load.enter(1, false);
+        assert_eq!(target.decode_next_logits(&[1, 2, 3], 0)?[0][0], 6.);
+        drop(peer);
+        assert_eq!(target.decode(&[4], 3)?[0][0], 10.);
+        Ok(())
     }
 
     #[test]

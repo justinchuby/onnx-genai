@@ -956,11 +956,13 @@ In the HTTP server the alternate needs the calibrated row count, a fresh
 request, a single-row primary forward in flight and a free shared Host
 slot. Otherwise Drift handles the request. A sample between peer forwards
 can miss activity. A simultaneous start can precede any decode work.
-The first alternate may also incur program compilation. Measure the
-client gaps and cold latency for the intended traffic before deployment.
+The first alternate may incur program compilation if warmup is skipped.
+Measure client gaps and cold latency for the intended traffic before
+deployment.
 
-On M5 Ultra the guarded route won at 632.05 weighted ms against 773.22 ms
-for the static mixed route. Whole Drift missed the gap limit. Reopening
+Before adding startup warmup for the alternate, the guarded route on M5
+Ultra won at 632.05 weighted ms against 773.22 ms for the static mixed
+route. Whole Drift missed the gap limit. Reopening
 the winner measured a 6.81 ms median worst peer gap during decode.
 Using the exported plan in the same HTTP replay gave these warm medians.
 
@@ -975,6 +977,36 @@ All 60 texts matched whole Drift. The 10 shared KV handoffs took
 overlap took 1115 ms to small first text, including cold compilation.
 Even warm, this plan would miss a 205 ms small first-token target.
 Include simultaneous starts in the mix when they matter.
+
+#### Guard startup cost
+
+The server now exercises the selected alternate at its calibrated row
+count during plugin warmup. This allocates its program surfaces before
+readiness. Synthetic tokens never cross the KV handoff. The Host decoder
+resets after the probe, including after a failed forward. A failed reset
+stops startup. `ONNX_GENAI_SKIP_WARMUP=1` skips the entire plugin warmup,
+including this step. A lazy catalog pays startup cost at model load.
+
+For the dense FP16 path, Q4_0 conversion decodes one 32-value block at
+a time using the shared codec and vectorized narrowing. Other formats
+retain the tiled conversion. The signed blockwise MIL option is unchanged.
+
+Using the same exported plan, start a fresh server twice per build.
+Run five isolated pairs, five arrivals during decode, then five isolated
+pairs. Measure from process launch to the first successful models listing
+and sample process RSS with `ps -o rss=` at that point and after the
+overlap phase. Times below are ranges across the two launches.
+
+| Build | Ready s | Ready RSS MiB | Guard warmup ms | First overlap small text ms | After overlap RSS MiB |
+|---|---:|---:|---:|---:|---:|
+| Original | 1.77–1.90 | 2129–2130 | — | 1121–1128 | 3359–3366 |
+| Warmup | 2.86–3.73 | 2797–2801 | 1079–1121 | 219–221 | 3354–3356 |
+| Warmup and block conversion | 2.65–3.60 | 2766–2772 | 876–929 | 217–218 | 3337–3338 |
+
+Readiness includes polling and model load. RSS includes mapped pages
+and does not isolate device allocations. Both final launches matched
+all original response texts and measured 6.83–6.86 ms median worst
+peer gaps during decode.
 
 ### Accounting for first use and weight encoding
 
