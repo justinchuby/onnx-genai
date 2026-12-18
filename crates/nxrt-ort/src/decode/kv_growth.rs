@@ -1,6 +1,8 @@
 use super::*;
 #[cfg(feature = "cuda")]
 use crate::value::OrtValueExt as _;
+#[cfg(feature = "cuda")]
+use nxrt_cuda_memory::cudart;
 pub(super) use nxrt_kv::kv_capacity_bucket;
 
 /// Where a shared-KV buffer lives, selecting the prefix-copy transfer used when
@@ -117,27 +119,29 @@ fn grow_kv_value_cuda(
         // device, but the KV lives on the EP's configured device (which may be
         // non-zero via ONNX_GENAI_CUDA_DEVICE); without this the barriers could
         // target the wrong device. Restored on drop.
-        let _device_guard = nxrt_model_io::interop::cuda::DeviceGuard::set(
-            device_allocator.memory_info().device_id(),
-        )?;
+        let _device_guard = cudart::DeviceGuard::set(device_allocator.memory_info().device_id())?;
         // The prior decode step's KV writes run on the ORT CUDA EP's stream and
         // may still be in flight; block until they land before we read the old
         // buffer, so the copied prefix is complete rather than partially written.
-        nxrt_model_io::interop::cuda::device_synchronize()?;
+        cudart::device_synchronize()?;
         // Define the whole destination first, then overwrite the valid prefix
         // blocks — cheaper to reason about than zeroing only the gaps.
-        nxrt_model_io::interop::cuda::memset_zero(dst_addr, plan.total_bytes)?;
-        for seg in &plan.segments {
-            nxrt_model_io::interop::cuda::memcpy_device_to_device(
-                dst_addr + seg.dst_offset,
-                src_addr + seg.src_offset,
-                seg.len,
-            )?;
+        // SAFETY: `plan` is bounded by the two shapes and both distinct device
+        // allocations stay alive across the pre/post barriers.
+        unsafe {
+            cudart::memset_zero(dst_addr, plan.total_bytes)?;
+            for seg in &plan.segments {
+                cudart::memcpy_device_to_device(
+                    dst_addr + seg.dst_offset,
+                    src_addr + seg.src_offset,
+                    seg.len,
+                )?;
+            }
         }
         // Our memset/memcpy run on the default stream; block until they finish
         // so the next ORT Run (on the EP's stream) reads a fully populated
         // buffer rather than racing our copy.
-        nxrt_model_io::interop::cuda::device_synchronize()?;
+        cudart::device_synchronize()?;
         Ok(dst)
     }
     #[cfg(not(feature = "cuda"))]

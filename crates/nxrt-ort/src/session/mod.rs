@@ -1197,7 +1197,7 @@ impl Session {
         }
         #[cfg(feature = "cuda")]
         {
-            nxrt_model_io::interop::cuda::device_synchronize().map_err(Into::into)
+            nxrt_cuda_memory::cudart::device_synchronize().map_err(Into::into)
         }
         #[cfg(not(feature = "cuda"))]
         {

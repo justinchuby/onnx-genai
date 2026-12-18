@@ -180,7 +180,8 @@ impl ExecutionIsland {
         })?;
         let host = Value::empty(value.shape(), value.dtype())?;
         self.record_copy(value, &host)?;
-        host.copy_from_cuda(value, device_id)?;
+        // SAFETY: the island's completed binding stays alive for the download.
+        unsafe { super::device_transfer::copy_cuda(&host, value, device_id)? };
         Ok(host)
     }
 
@@ -223,7 +224,8 @@ impl ExecutionIsland {
         })?;
         let stored = Value::empty_in(output.shape(), output.dtype(), allocator)?;
         self.record_copy(output, &stored)?;
-        stored.copy_from_cuda(output, device_id)?;
+        // SAFETY: both bindings are owned by this island's CUDA device.
+        unsafe { super::device_transfer::copy_cuda(&stored, output, device_id)? };
         Ok(stored)
     }
 
@@ -249,7 +251,9 @@ impl ExecutionIsland {
         })?;
         let stored = Value::empty_in(output.shape(), output.dtype(), allocator)?;
         self.record_copy(output, &stored)?;
-        stored.copy_from_cuda_async(output, device_id)?;
+        // SAFETY: the island keeps its output binding and queues `stored` until
+        // the batch completion fence before publishing it.
+        unsafe { super::device_transfer::enqueue_cuda_copy(&stored, output, device_id)? };
         Ok((stored, true))
     }
 
@@ -376,8 +380,9 @@ impl ExecutionIsland {
                     )
                 })?;
                 if let Some(device_id) = self.session.cuda_device_id() {
-                    destination
-                        .copy_from_cuda(source, device_id)
+                    // SAFETY: this refresh uses the island's stable bindings;
+                    // the execution path fences before entering the provider.
+                    unsafe { super::device_transfer::copy_cuda(destination, source, device_id) }
                         .with_context(|| {
                             format!(
                                 "execution island {} could not refresh input '{name}'",
@@ -486,7 +491,9 @@ impl ExecutionIsland {
                     let stable = Value::empty_in(source.shape(), source.dtype(), allocator)?;
                     self.record_copy(source, &stable)?;
                     if source.numel() != 0 {
-                        stable.copy_from_cuda(source, device_id)?;
+                        // SAFETY: the island retains this newly allocated
+                        // stable CUDA input through the replay fence.
+                        unsafe { super::device_transfer::copy_cuda(&stable, source, device_id)? };
                     }
                     stable
                 };
@@ -675,7 +682,7 @@ impl ExecutionIsland {
             let Some(device_id) = self.session.cuda_device_id() else {
                 return;
             };
-            let Ok(memory) = nxrt_model_io::interop::cuda::device_memory_info(device_id) else {
+            let Ok(memory) = nxrt_cuda_memory::cudart::device_memory_info(device_id) else {
                 return;
             };
             let free = memory.free_bytes as u64;

@@ -900,8 +900,8 @@ pub(super) fn read_aux_hidden_last_row(
 
 #[cfg(feature = "native-cuda")]
 pub(super) fn native_cuda_device_barrier(session: &InferenceSession) -> anyhow::Result<()> {
-    let _guard = nxrt_model_io::interop::cuda::DeviceGuard::set(session.device_id().index as i32)?;
-    nxrt_model_io::interop::cuda::device_synchronize()?;
+    let _guard = nxrt_cuda_memory::cudart::DeviceGuard::set(session.device_id().index as i32)?;
+    nxrt_cuda_memory::cudart::device_synchronize()?;
     Ok(())
 }
 
@@ -912,7 +912,9 @@ pub(super) fn native_cuda_device_barrier(_session: &InferenceSession) -> anyhow:
 
 #[cfg(feature = "native-cuda")]
 pub(super) fn native_cuda_memset_zero(dst: usize, bytes: usize) -> anyhow::Result<()> {
-    nxrt_model_io::interop::cuda::memset_zero(dst, bytes)?;
+    // SAFETY: native decode passes byte ranges within its retained CUDA
+    // bindings, on the selected device and before replay or state publication.
+    unsafe { nxrt_cuda_memory::cudart::memset_zero(dst, bytes)? };
     Ok(())
 }
 
@@ -1038,11 +1040,15 @@ pub(super) fn copy_kv_prefix_device_to_device(
         let dst_offset = block
             .checked_mul(new_stride)
             .context("CUDA KV grow copy destination offset overflow")?;
-        nxrt_model_io::interop::cuda::memcpy_device_to_device(
-            dst + dst_offset,
-            src + src_offset,
-            segment_bytes,
-        )?;
+        // SAFETY: growth retains separate allocations for both checked
+        // strides and brackets relocation with the device barriers.
+        unsafe {
+            nxrt_cuda_memory::cudart::memcpy_device_to_device(
+                dst + dst_offset,
+                src + src_offset,
+                segment_bytes,
+            )?;
+        }
     }
     Ok(())
 }
@@ -1098,15 +1104,23 @@ pub(super) fn copy_kv_prefix_device_to_device_in_place(
             InPlaceCopyRoute::Scratch => {
                 let src_start = ptr + src_offset;
                 let mut scratch = vec![0u8; segment_bytes];
-                nxrt_model_io::interop::cuda::memcpy_device_to_host(&mut scratch, src_start)?;
-                nxrt_model_io::interop::cuda::memcpy_host_to_device(ptr + dst_offset, &scratch)?;
+                // SAFETY: both ranges belong to the live binding. The scratch
+                // copy isolates overlapping regions within that allocation.
+                unsafe {
+                    nxrt_cuda_memory::cudart::memcpy_device_to_host(&mut scratch, src_start)?;
+                    nxrt_cuda_memory::cudart::memcpy_host_to_device(ptr + dst_offset, &scratch)?;
+                }
             }
             InPlaceCopyRoute::DeviceToDevice => {
-                nxrt_model_io::interop::cuda::memcpy_device_to_device(
-                    ptr + dst_offset,
-                    ptr + src_offset,
-                    segment_bytes,
-                )?;
+                // SAFETY: the route classifier proved these two ranges in the
+                // retained binding do not overlap.
+                unsafe {
+                    nxrt_cuda_memory::cudart::memcpy_device_to_device(
+                        ptr + dst_offset,
+                        ptr + src_offset,
+                        segment_bytes,
+                    )?;
+                }
             }
         }
     }
@@ -1217,7 +1231,7 @@ pub(super) fn copy_kv_prefix_device_to_device(
 pub(crate) fn cuda_device_memory_snapshot(
     device_id: i32,
 ) -> anyhow::Result<CudaDeviceMemorySnapshot> {
-    let memory = nxrt_model_io::interop::cuda::device_memory_info(device_id)
+    let memory = nxrt_cuda_memory::cudart::device_memory_info(device_id)
         .context("query CUDA free device memory for native KV capacity")?;
     Ok(CudaDeviceMemorySnapshot {
         free_bytes: memory.free_bytes,

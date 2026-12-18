@@ -11,7 +11,7 @@ Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separatio
 
 ## Does not own
 - Model execution, decode loops, KV cache management, or HTTP serving.
-- Hardware/driver probing (avoid expanding coupling to CUDA version guards or EPs).
+- Hardware/driver probing, device allocation, or executing transfers. Expose tensor geometry and backing identity; the executing backend consumes them.
 
 ## Dependency boundary
 - GenAI ingress/policy crate; depends downward on `nxrt-metadata`, `onnx-model-package`, `nxrt-loader`, `nxrt-quantization`, and `nxrt-ir`. Must not depend on `nxrt-engine` or `nxrt-session`.

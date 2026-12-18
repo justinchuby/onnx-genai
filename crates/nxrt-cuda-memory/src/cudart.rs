@@ -1,31 +1,18 @@
-//! Minimal dynamically-loaded CUDA runtime (`cudart`) shim.
+//! Dynamically loaded CUDA runtime memory operations for backend interop.
 //!
-//! WHY THIS EXISTS: the shared-KV bucketing fix grows the device-resident KV
-//! buffers as the sequence crosses power-of-two bucket boundaries, which
-//! requires copying the already-valid KV prefix from the old (smaller) device
-//! buffer into the new (larger) one. The obvious ORT primitive for this,
-//! `OrtApi::CopyTensors`, only works when an env-level `IDataTransfer` is
-//! registered by a *plugin* execution provider (`OrtEpDevice`). The built-in
-//! CUDA EP appended via `SessionOptionsAppendExecutionProvider_V2` does NOT
-//! register that transfer, so `CopyTensors` fails at runtime with
-//! "Data transfer implementation between source and destination device was not
-//! found. (code: 9)". We therefore bypass ORT entirely and issue the copy with
-//! a direct `cudaMemcpy(..., cudaMemcpyDeviceToDevice)` on the raw device
-//! pointers backing the KV tensors.
-//!
-//! `cudart` is loaded dynamically (via `libloading`) rather than linked at
-//! build time, so a plain `--features cuda` build does not require the CUDA
-//! toolkit's import libraries — only that `cudart` is discoverable at runtime,
-//! which it already must be for the CUDA EP to function. The loaded library and
-//! resolved symbols are cached in a process-wide `OnceLock` so growth (which
-//! happens only O(log length) times per generation) never reloads it.
+//! The runtime library and entry points are resolved once per process. Callers
+//! own device assignment and stream ordering; this is not a second EP allocator.
 
 use std::os::raw::c_void;
 use std::sync::OnceLock;
 
 use libloading::Library;
 
-use crate::{ModelIoError, Result};
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct CudartError(String);
+
+type Result<T> = std::result::Result<T, CudartError>;
 
 /// `cudaMemcpyKind::cudaMemcpyHostToDevice`.
 const CUDA_MEMCPY_HOST_TO_DEVICE: i32 = 1;
@@ -159,7 +146,7 @@ fn runtime() -> Result<&'static CudaRt> {
     CUDART
         .get_or_init(load)
         .as_ref()
-        .map_err(|err| ModelIoError::InvalidArgument(err.clone()))
+        .map_err(|err| CudartError(err.clone()))
 }
 
 /// Block the host until all outstanding device work (on every stream) has
@@ -176,7 +163,7 @@ pub fn device_synchronize() -> Result<()> {
     // `cudart` ABI.
     let code = unsafe { (rt.device_synchronize)() };
     if code != 0 {
-        return Err(ModelIoError::InvalidArgument(format!(
+        return Err(CudartError(format!(
             "cudaDeviceSynchronize failed with CUDA error code {code}"
         )));
     }
@@ -199,7 +186,7 @@ pub fn device_memory_info(device_id: i32) -> Result<CudaDeviceMemoryInfo> {
     // the cudart ABI and reads the current device selected by `DeviceGuard`.
     let code = unsafe { (rt.mem_get_info)(&mut free_bytes, &mut total_bytes) };
     if code != 0 {
-        return Err(ModelIoError::InvalidArgument(format!(
+        return Err(CudartError(format!(
             "cudaMemGetInfo failed with CUDA error code {code}"
         )));
     }
@@ -223,6 +210,7 @@ pub fn device_memory_info(device_id: i32) -> Result<CudaDeviceMemoryInfo> {
 pub struct DeviceGuard {
     prev: i32,
     restore: bool,
+    _thread: std::marker::PhantomData<std::rc::Rc<()>>,
 }
 
 impl DeviceGuard {
@@ -234,7 +222,7 @@ impl DeviceGuard {
         // `cudart` ABI.
         let code = unsafe { (rt.get_device)(&mut prev) };
         if code != 0 {
-            return Err(ModelIoError::InvalidArgument(format!(
+            return Err(CudartError(format!(
                 "cudaGetDevice failed with CUDA error code {code}"
             )));
         }
@@ -244,18 +232,20 @@ impl DeviceGuard {
             return Ok(Self {
                 prev,
                 restore: false,
+                _thread: std::marker::PhantomData,
             });
         }
         // SAFETY: `cudaSetDevice` matches the `cudart` ABI.
         let code = unsafe { (rt.set_device)(device_id) };
         if code != 0 {
-            return Err(ModelIoError::InvalidArgument(format!(
+            return Err(CudartError(format!(
                 "cudaSetDevice({device_id}) failed with CUDA error code {code}"
             )));
         }
         Ok(Self {
             prev,
             restore: true,
+            _thread: std::marker::PhantomData,
         })
     }
 }
@@ -276,18 +266,8 @@ impl Drop for DeviceGuard {
 
 /// A device allocation this process owns, freed when the guard drops.
 ///
-/// Every field is a plain integer, so `Send + Sync` come from the compiler
-/// rather than from an assertion — which is what
-/// [`crate::Value::from_external_memory_with_owner`]'s `Box<dyn Any + Send +
-/// Sync>` requires, and what a hand-written `unsafe impl` would only serve to
-/// keep true by fiat if a field ever became a raw pointer.
-///
-/// The address is a plain `usize` so it can be handed to
-/// [`crate::Value::from_external_memory_with_owner`] as a raw pointer while the
-/// guard travels with the value that borrows it: the allocation outlives every
-/// view derived from it, which is the property a device-resident slice depends
-/// on. Dropping the guard is the *only* way the memory is released, so there is
-/// no path where a live tensor points at freed device memory.
+/// A caller publishing a view of the address must keep this owner alive until
+/// all views and outstanding device work using the allocation are finished.
 #[derive(Debug)]
 pub struct CudaAllocation {
     device_ptr: usize,
@@ -316,7 +296,7 @@ impl CudaAllocation {
     /// has no address to publish.
     pub fn new(device_id: i32, bytes: usize) -> Result<Self> {
         if bytes == 0 {
-            return Err(ModelIoError::InvalidArgument(
+            return Err(CudartError(
                 "cannot allocate a zero-byte CUDA buffer; a tensor with no elements has no device \
                  address to publish"
                     .to_string(),
@@ -330,13 +310,13 @@ impl CudaAllocation {
         // current.
         let code = unsafe { (rt.malloc)(&mut device_ptr, bytes) };
         if code != 0 {
-            return Err(ModelIoError::InvalidArgument(format!(
+            return Err(CudartError(format!(
                 "cudaMalloc({bytes} bytes) on CUDA device {device_id} failed with CUDA error code \
                  {code}; the device may be out of memory"
             )));
         }
         if device_ptr.is_null() {
-            return Err(ModelIoError::InvalidArgument(format!(
+            return Err(CudartError(format!(
                 "cudaMalloc({bytes} bytes) on CUDA device {device_id} reported success but \
                  returned a null device pointer"
             )));
@@ -384,9 +364,10 @@ impl Drop for CudaAllocation {
 
 /// Zero `bytes` of device memory at device address `dst`.
 ///
-/// Used to define the tail of a freshly allocated (uninitialized) KV bucket so
-/// positions past the valid length are deterministic zeros.
-pub fn memset_zero(dst: usize, bytes: usize) -> Result<()> {
+/// # Safety
+/// `dst` must cover `bytes` writable bytes on the current CUDA device. The
+/// caller must order all competing accesses and keep the allocation alive.
+pub unsafe fn memset_zero(dst: usize, bytes: usize) -> Result<()> {
     if bytes == 0 {
         return Ok(());
     }
@@ -395,7 +376,7 @@ pub fn memset_zero(dst: usize, bytes: usize) -> Result<()> {
     // least `bytes` bytes of capacity; `memset` matches the `cudart` ABI.
     let code = unsafe { (rt.memset)(dst as *mut c_void, 0, bytes) };
     if code != 0 {
-        return Err(ModelIoError::InvalidArgument(format!(
+        return Err(CudartError(format!(
             "cudaMemset failed with CUDA error code {code}"
         )));
     }
@@ -405,25 +386,13 @@ pub fn memset_zero(dst: usize, bytes: usize) -> Result<()> {
 /// Copy `src.len()` bytes from host memory `src` into device address `dst`
 /// (`cudaMemcpyHostToDevice`).
 ///
-/// WHY THIS EXISTS: the static-shape captured decode loop keeps its small
-/// dynamic inputs (`input_ids`, `position_ids`, `attention_mask`) device-resident
-/// at fixed addresses so a captured CUDA graph reads them in place on every
-/// replay (see the ORT IoBinding + CUDA-graph note in `decode.rs`, issue
-/// microsoft/onnxruntime#29782). Each token refreshes those buffers with this
-/// host->device copy instead of clearing and re-binding the whole IoBinding set.
+/// DMA from pageable host memory may still be pending on the default stream
+/// at return. A nonblocking consumer stream needs an explicit dependency.
 ///
-/// This issues `cudaMemcpy` on cudart's default stream. Per the CUDA API
-/// synchronization contract, a copy from *pageable* host memory to device memory
-/// returns once the source has been staged for DMA, but **the DMA to device
-/// memory may not have completed** when the call returns. ORT replays the
-/// captured graph on a stream created with `cudaStreamNonBlocking`, which does
-/// not serialize against the default stream, so the caller MUST synchronize the
-/// device between the input refresh and the replay to make the fresh bytes
-/// globally visible (RAW ordering — done in `CaptureState::write_step_inputs_device`).
-/// Ordering against the *previous* replay's read of these buffers (WAR) is
-/// guaranteed separately: the device sampler fully synchronizes the device at the
-/// end of every captured step before the next step overwrites the inputs.
-pub fn memcpy_host_to_device(dst: usize, src: &[u8]) -> Result<()> {
+/// # Safety
+/// `dst` must cover `src.len()` writable bytes on the current CUDA device.
+/// The caller must order accesses and keep the destination alive through DMA.
+pub unsafe fn memcpy_host_to_device(dst: usize, src: &[u8]) -> Result<()> {
     if src.is_empty() {
         return Ok(());
     }
@@ -441,20 +410,23 @@ pub fn memcpy_host_to_device(dst: usize, src: &[u8]) -> Result<()> {
         )
     };
     if code != 0 {
-        return Err(ModelIoError::InvalidArgument(format!(
+        return Err(CudartError(format!(
             "cudaMemcpy (host-to-device) failed with CUDA error code {code}"
         )));
     }
     Ok(())
 }
 
-/// Copy `src.len()` bytes from device address `src` into host memory `dst`
+/// Copy `dst.len()` bytes from device address `src` into host memory `dst`
 /// (`cudaMemcpyDeviceToHost`).
 ///
 /// The runtime-API `cudaMemcpy` is synchronous for a pageable host destination,
-/// so `dst` holds the copied bytes once this returns. Used by tests to read back
-/// device-resident tensors written through the captured-decode input helpers.
-pub fn memcpy_device_to_host(dst: &mut [u8], src: usize) -> Result<()> {
+/// so `dst` holds the copied bytes once this returns.
+///
+/// # Safety
+/// `src` must cover `dst.len()` readable bytes on the current CUDA device, and
+/// all previous writers must be ordered before this copy.
+pub unsafe fn memcpy_device_to_host(dst: &mut [u8], src: usize) -> Result<()> {
     if dst.is_empty() {
         return Ok(());
     }
@@ -471,7 +443,7 @@ pub fn memcpy_device_to_host(dst: &mut [u8], src: usize) -> Result<()> {
         )
     };
     if code != 0 {
-        return Err(ModelIoError::InvalidArgument(format!(
+        return Err(CudartError(format!(
             "cudaMemcpy (device-to-host) failed with CUDA error code {code}"
         )));
     }
@@ -480,7 +452,12 @@ pub fn memcpy_device_to_host(dst: &mut [u8], src: usize) -> Result<()> {
 
 /// Copy `bytes` from device address `src` to device address `dst`
 /// (`cudaMemcpyDeviceToDevice`).
-pub fn memcpy_device_to_device(dst: usize, src: usize, bytes: usize) -> Result<()> {
+///
+/// # Safety
+/// Both addresses must cover non-overlapping CUDA ranges of `bytes` bytes
+/// accessible to the current device. Keep both ranges alive and order
+/// competing accesses through completion.
+pub unsafe fn memcpy_device_to_device(dst: usize, src: usize, bytes: usize) -> Result<()> {
     if bytes == 0 {
         return Ok(());
     }
@@ -497,7 +474,7 @@ pub fn memcpy_device_to_device(dst: usize, src: usize, bytes: usize) -> Result<(
         )
     };
     if code != 0 {
-        return Err(ModelIoError::InvalidArgument(format!(
+        return Err(CudartError(format!(
             "cudaMemcpy (device-to-device) failed with CUDA error code {code}"
         )));
     }
@@ -508,7 +485,12 @@ pub fn memcpy_device_to_device(dst: usize, src: usize, bytes: usize) -> Result<(
 ///
 /// Callers must synchronize once after enqueueing their complete copy batch
 /// and before another session consumes the destination buffers.
-pub fn memcpy_device_to_device_async(dst: usize, src: usize, bytes: usize) -> Result<()> {
+///
+/// # Safety
+/// Both addresses must cover non-overlapping ranges of `bytes` bytes on the
+/// current CUDA device and remain valid until the enqueued copy completes.
+/// The caller must order all competing accesses.
+pub unsafe fn memcpy_device_to_device_async(dst: usize, src: usize, bytes: usize) -> Result<()> {
     if bytes == 0 {
         return Ok(());
     }
@@ -525,7 +507,7 @@ pub fn memcpy_device_to_device_async(dst: usize, src: usize, bytes: usize) -> Re
         )
     };
     if code != 0 {
-        return Err(ModelIoError::InvalidArgument(format!(
+        return Err(CudartError(format!(
             "cudaMemcpyAsync (device-to-device) failed with CUDA error code {code}"
         )));
     }

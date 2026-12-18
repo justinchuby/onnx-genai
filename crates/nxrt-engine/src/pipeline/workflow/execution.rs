@@ -1697,7 +1697,11 @@ impl WorkflowRuntime {
                         source.device_id()?
                     );
                 }
-                destination.copy_from_cuda(source, device_id)?;
+                // SAFETY: the component owns both bindings through the fence
+                // before replay, and selected this CUDA device.
+                unsafe {
+                    crate::pipeline::device_transfer::copy_cuda(destination, source, device_id)?
+                };
             }
             stable.service_generation = generation;
             if session.graph_capture() {
@@ -1794,7 +1798,11 @@ impl WorkflowRuntime {
                             source.device_id()?
                         );
                     }
-                    stable.copy_from_cuda(source, device_id)?;
+                    // SAFETY: this device's stable input remains owned by the
+                    // workflow through the component's consumption.
+                    unsafe {
+                        crate::pipeline::device_transfer::copy_cuda(&stable, source, device_id)?
+                    };
                 }
                 stable
             };
