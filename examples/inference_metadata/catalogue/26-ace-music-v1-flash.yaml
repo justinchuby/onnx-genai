@@ -29,6 +29,8 @@ package:
     - dialect: regex
       version: "1.0"
       component: token_policy
+# Optional drafter capability settings; the portable workflow below does not
+# dispatch on this declaration or use it to configure its target graph.
 extensions:
   pkg.nxrt.dspark-block:
     version: "1"
@@ -178,25 +180,34 @@ pipeline:
             active: { dtype: bool, shape: [batch], batch_layout: { kind: request_aligned, axis: 0 } }
             done: { dtype: bool, shape: [batch], batch_layout: { kind: request_aligned, axis: 0 } }
             accepted_len: { dtype: int64, shape: [batch], batch_layout: { kind: request_aligned, axis: 0 } }
-      # Accumulates 25 Hz music tokens and triggers streaming synthesis at frame 768
-      # (30.72 s), then every +512 frames with 256-frame overlap.
+      # The graph owns one window schedule per invocation. It accumulates the
+      # accepted 25 Hz music tokens and binds the final partial window at EOS
+      # or the token limit. Output offsets exclude previously published PCM.
       window_gate:
         implementation: { kind: onnx, artifact: ace_music_v1_flash/window_gate.onnx.textproto }
         ports:
           inputs:
             token: { dtype: int64, shape: [batch, sequence], batch_layout: { kind: request_aligned, axis: 0 } }
+            accepted_len: { dtype: int64, shape: [batch], batch_layout: { kind: request_aligned, axis: 0 } }
+            done: { dtype: bool, shape: [batch], batch_layout: { kind: request_aligned, axis: 0 } }
+            iteration: { dtype: int64, shape: [1] }
+            limit: { dtype: int64, shape: [1] }
             buffer_in: { dtype: int64, shape: [batch, 768], batch_layout: { kind: request_aligned, axis: 0 } }
             cursor_in: { dtype: int64, shape: [batch], batch_layout: { kind: request_aligned, axis: 0 } }
           outputs:
             buffer_out: { dtype: int64, shape: [batch, 768], batch_layout: { kind: request_aligned, axis: 0 } }
             cursor_out: { dtype: int64, shape: [batch], batch_layout: { kind: request_aligned, axis: 0 } }
             window_ready: { dtype: bool, shape: [] }
+            valid_frames: { dtype: int64, shape: [1] }
+            publish_start: { dtype: int64, shape: [1] }
+            publish_end: { dtype: int64, shape: [1] }
       dit_step:
         implementation: { kind: onnx, artifact: ace_music_v1_flash/dit_step.onnx.textproto }
         ports:
           inputs:
             latent_in: { dtype: bfloat16, shape: [batch, 128, 768], batch_layout: { kind: request_aligned, axis: 0 } }
             music_tokens: { dtype: int64, shape: [batch, 768], batch_layout: { kind: request_aligned, axis: 0 } }
+            valid_frames: { dtype: int64, shape: [1] }
             text_cond: { dtype: bfloat16, shape: [batch, text_seq, 1024], batch_layout: { kind: request_aligned, axis: 0 } }
             step_index: { dtype: int64, shape: [1] }
           outputs:
@@ -206,6 +217,9 @@ pipeline:
         ports:
           inputs:
             latent: { dtype: bfloat16, shape: [batch, 128, 768], batch_layout: { kind: request_aligned, axis: 0 } }
+            valid_frames: { dtype: int64, shape: [1] }
+            publish_start: { dtype: int64, shape: [1] }
+            publish_end: { dtype: int64, shape: [1] }
           outputs:
             pcm: { dtype: float32, shape: [batch, 2, audio_samples], batch_layout: { kind: request_aligned, axis: 0 } }
     state:
@@ -442,6 +456,9 @@ pipeline:
       - kind: loop
         continue_when: active
         max_iterations: request.max_iterations
+        iteration:
+          value: step.index
+          contract: { dtype: int64, shape: [1] }
         termination: generation_eos
         carried:
           - { cell: sequence, next: step.token }
@@ -497,8 +514,21 @@ pipeline:
             mode: append
           - kind: invoke
             component: window_gate
-            inputs: { token: step.token, buffer_in: window_buffer, cursor_in: window_cursor }
-            outputs: { buffer_out: step.window_buffer, cursor_out: step.window_cursor, window_ready: step.window_ready }
+            inputs:
+              token: step.token
+              accepted_len: body.accepted_len
+              done: body.done
+              iteration: step.index
+              limit: request.max_iterations
+              buffer_in: window_buffer
+              cursor_in: window_cursor
+            outputs:
+              buffer_out: step.window_buffer
+              cursor_out: step.window_cursor
+              window_ready: step.window_ready
+              valid_frames: step.valid_frames
+              publish_start: step.publish_start
+              publish_end: step.publish_end
           - kind: branch
             predicate: step.window_ready
             cases:
@@ -519,13 +549,18 @@ pipeline:
                         inputs:
                           latent_in: dit_latent
                           music_tokens: step.window_buffer
+                          valid_frames: step.valid_frames
                           text_cond: song.text_cond
                           step_index: dit.step_idx
                         outputs:
                           latent_out: dit.next_latent
                   - kind: invoke
                     component: audio_decoder
-                    inputs: { latent: dit_latent }
+                    inputs:
+                      latent: dit_latent
+                      valid_frames: step.valid_frames
+                      publish_start: step.publish_start
+                      publish_end: step.publish_end
                     outputs: { pcm: step.pcm }
                   - kind: emit
                     value: step.pcm

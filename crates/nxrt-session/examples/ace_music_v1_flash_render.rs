@@ -1,5 +1,9 @@
-//! Pure-Rust Native CPU opset-29 runner and `.wav` renderer for real
+//! Model-specific Native CPU opset-29 reference harness and `.wav` renderer for real
 //! `ACE-Music/ACE-Music-V1-Flash` models converted via `onnxruntime/mobius`.
+//!
+//! This harness invokes exported graphs directly; it does not read or execute
+//! `inference_metadata.yaml`. Use the package's named `render_audio` workflow
+//! with the generic workflow engine for metadata-driven execution.
 //!
 //! Subcommands:
 //!   verify-decoder <model_dir> <latent_f32.bin> <frames> <out_pcm_f32.bin>
@@ -570,12 +574,6 @@ fn main() {
             let job: serde_json::Value =
                 serde_json::from_str(&fs::read_to_string(&args[3]).unwrap()).unwrap();
             let out_wav = PathBuf::from(&args[4]);
-
-            // Validate inference_metadata.yaml if present
-            let meta_path = model_dir.join("inference_metadata.yaml");
-            if meta_path.exists() {
-                eprintln!("Found inference_metadata.yaml at {}", meta_path.display());
-            }
 
             let lm_prompt_ids: Vec<i64> = job["lm_prompt_ids"]
                 .as_array()

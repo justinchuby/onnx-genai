@@ -10,7 +10,7 @@ Builds all real components from the downloaded Hugging Face checkpoint:
   - dit_prepare.onnx          (ODE-invariant projections, embeddings, silence tail)
   - dit_step.onnx             (FlowText2Music + 24-layer bidirectional Qwen3.5-2048 + layers 18..23 refiner)
   - audio_decoder.onnx        (EAR-VAE2 SpecDecoder + exact 4096-pt centered Hann iSTFT -> 48kHz stereo PCM)
-  - inference_metadata.yaml   (v1 workflow contract tying the package together)
+  - inference_metadata.yaml   (token workflow and a named windowed audio workflow)
 
 All models use pure standard ONNX domain "" at IR 14 / opset 29 (including standard
 opset-29 LinearAttention, CausalConvWithState, Attention, RotaryEmbedding, RMSNormalization).
@@ -47,6 +47,11 @@ from mobius.components._rotary_embedding import (  # noqa: E402
     get_rotary_pos_emb,
 )
 from mobius.models.qwen35 import Qwen35DecoderLayer
+
+if __package__:
+    from . import ace_music_audio_workflow
+else:
+    import ace_music_audio_workflow
 
 OPSET = 29
 IR_VERSION = 14
@@ -1133,18 +1138,6 @@ hardware_requirements:
   max_activation_memory_mb: 2048.0
   static_shapes_only: false
   required_dtypes: [float32]
-extensions:
-  pkg.nxrt.ace-music-v1-flash:
-    version: "1"
-    requirement: ignorable
-    config:
-      opset: 29
-      music_token_rate_hz: 25
-      sample_rate_hz: 48000
-      channels: 2
-      loop_depth: 2
-      injection: orthoinj
-      ortho_eps: 1.0e-6
 pipeline:
   workflow:
     inputs:
@@ -1152,14 +1145,6 @@ pipeline:
         contract: { dtype: int64, shape: [batch, sequence], batch_layout: { kind: request_aligned, axis: 0 } }
         role: { kind: runtime, version: "1.0", role: prompt_tokens }
         source: { kind: request }
-      request.prompt_ids:
-        contract: { dtype: int64, shape: [batch, prompt_seq], batch_layout: { kind: request_aligned, axis: 0 } }
-        role: { kind: opaque }
-        source: { kind: application, name: prompt_ids }
-      request.lyric_ids:
-        contract: { dtype: int64, shape: [batch, lyric_seq], batch_layout: { kind: request_aligned, axis: 0 } }
-        role: { kind: opaque }
-        source: { kind: application, name: lyric_ids }
       request.max_iterations:
         contract: { dtype: int64, shape: [1] }
         role: { kind: runtime, version: "1.0", role: max_iterations }
@@ -1239,49 +1224,6 @@ pipeline:
             done: { dtype: bool, shape: [batch], batch_layout: { kind: request_aligned, axis: 0 } }
             accepted_len: { dtype: int64, shape: [batch], batch_layout: { kind: request_aligned, axis: 0 } }
           roles: { logits: logits }
-      prompt_encoder:
-        implementation: { kind: onnx, artifact: prompt_encoder.onnx }
-        ports:
-          inputs:
-            input_ids: { dtype: int64, shape: [batch, prompt_seq], batch_layout: { kind: request_aligned, axis: 0 } }
-          outputs:
-            hidden: { dtype: float32, shape: [batch, prompt_seq, 1024], batch_layout: { kind: request_aligned, axis: 0 } }
-      lyrics_encoder:
-        implementation: { kind: onnx, artifact: lyrics_encoder.onnx }
-        ports:
-          inputs:
-            input_ids: { dtype: int64, shape: [batch, lyric_seq], batch_layout: { kind: request_aligned, axis: 0 } }
-          outputs:
-            hidden: { dtype: float32, shape: [batch, lyric_seq, 1024], batch_layout: { kind: request_aligned, axis: 0 } }
-      dit_prepare:
-        implementation: { kind: onnx, artifact: dit_prepare.onnx }
-        ports:
-          inputs:
-            prompt_h: { dtype: float32, shape: [1, prompt_seq, 1024] }
-            lyric_h: { dtype: float32, shape: [1, lyric_seq, 1024] }
-            music_tokens: { dtype: int64, shape: [frames] }
-          outputs:
-            prefix_h: { dtype: float32, shape: [1, prefix_len, 2048] }
-            static_tail: { dtype: float32, shape: [frames, 6144] }
-            music_h: { dtype: float32, shape: [frames, 2048] }
-      dit_step:
-        implementation: { kind: onnx, artifact: dit_step.onnx }
-        ports:
-          inputs:
-            value: { dtype: float32, shape: [frames, 128] }
-            time: { dtype: float32, shape: [1] }
-            prefix_h: { dtype: float32, shape: [1, prefix_len, 2048] }
-            static_tail: { dtype: float32, shape: [frames, 6144] }
-            music_h: { dtype: float32, shape: [frames, 2048] }
-          outputs:
-            velocity: { dtype: float32, shape: [frames, 128] }
-      audio_decoder:
-        implementation: { kind: onnx, artifact: audio_decoder.onnx }
-        ports:
-          inputs:
-            latent: { dtype: float32, shape: [batch, frames, 128], batch_layout: { kind: request_aligned, axis: 0 } }
-          outputs:
-            pcm: { dtype: float32, shape: [batch, 2, audio_samples], batch_layout: { kind: request_aligned, axis: 0 } }
     state:
       sequence:      { contract: { dtype: int64, shape: [batch, sequence], batch_layout: { kind: request_aligned, axis: 0 } }, scope: invocation, initializer: request.input_ids, recurrence: { kind: bounded, axis: 1, max: package.sequence_capacity } }
       active:        { contract: { dtype: bool,  shape: [batch], batch_layout: { kind: request_aligned, axis: 0 } }, scope: invocation, initializer: package.active, recurrence: { kind: invariant } }
@@ -1448,7 +1390,7 @@ pipeline:
             mode: append
 """
     p = out_dir / "inference_metadata.yaml"
-    p.write_text(yaml_text, encoding="utf-8")
+    p.write_text(ace_music_audio_workflow.add_audio_workflow(yaml_text), encoding="utf-8")
     return p
 
 
@@ -1458,6 +1400,13 @@ def convert_all(snapshot: Path, out_dir: Path, *, only: set[str] | None = None) 
 
     if want("decoder"):
         export_audio_decoder(snapshot, out_dir)
+        decoder = json.loads((snapshot / "decoder" / "config.json").read_text())
+        ace_music_audio_workflow.audio_helpers(
+            out_dir,
+            codec_chunk=decoder.get("chunk_frames", 128),
+            codec_overlap=decoder.get("chunk_overlap", 32),
+            samples_per_frame=decoder.get("samples_per_latent", 1920),
+        )
     if want("dit") or want("text"):
         dit_dir = snapshot / "dit"
         dit_cfg = json.loads((dit_dir / "config.json").read_text())
