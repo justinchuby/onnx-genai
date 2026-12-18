@@ -524,6 +524,43 @@ fn recurrence_ports_have_dtype(
         .all(|id| admits(graph.value(id).dtype()))
 }
 
+fn unit_range_extent(graph: &Graph, node: &Node, version: u64) -> Option<nxrt_ir::Dim> {
+    if !node.is_default_domain()
+        || node.op_type != "Range"
+        || version < 11
+        || !node.attributes.is_empty()
+    {
+        return None;
+    }
+    let ([Some(start), Some(limit), Some(delta)], [Some(output)]) = (node.inputs(), node.outputs())
+    else {
+        return None;
+    };
+    if [*start, *limit, *delta, *output]
+        .into_iter()
+        .any(|id| graph.value(id).dtype() != DataType::Int64)
+        || [*start, *limit, *delta].into_iter().any(|id| {
+            !graph
+                .value(id)
+                .tensor_shape()
+                .is_some_and(|shape| shape.is_empty())
+        })
+        || constant_i64_tensor(graph, node, 2, 0).ok()?.as_slice() != [1]
+    {
+        return None;
+    }
+    let [extent] = graph.value(*output).tensor_shape()?.as_slice() else {
+        return None;
+    };
+    Some(*extent)
+}
+
+fn unit_range_gpu_count(count: usize) -> Option<i32> {
+    i32::try_from(count)
+        .ok()
+        .filter(|count| (1..=(i32::MAX - 3) / 2).contains(count))
+}
+
 fn admits_source_node<'g>(
     graph: &'g Graph,
     node: &Node,
@@ -566,6 +603,23 @@ fn admits_source_node<'g>(
     }
     if effective.op_type == "RMSNormalization" {
         return crate::layer_normalization::admits_graph_rms_fp32(effective, graph, version);
+    }
+    if effective.op_type == "Range" {
+        // Runtime scalar values cannot specialize a result allocation.
+        // A shape-derived Range may fold; a unit step can use a result
+        // extent already available from the input shape bindings.
+        return (version >= 11
+            && matches!(effective.inputs(), [Some(_), Some(_), Some(_)])
+            && (0..3).all(|slot| has_static_int64_param(graph, effective, slot)))
+            || unit_range_extent(graph, effective, version).is_some_and(|extent| match extent {
+                nxrt_ir::Dim::Static(count) => unit_range_gpu_count(count).is_some(),
+                nxrt_ir::Dim::Symbolic(_) => graph.inputs().iter().any(|&id| {
+                    graph
+                        .value(id)
+                        .tensor_shape()
+                        .is_some_and(|shape| shape.contains(&extent))
+                }),
+            });
     }
     if effective.op_type == "Swish" {
         return crate::elementwise::swish_alpha(effective, version).is_some()
@@ -650,7 +704,6 @@ fn admits_source_node<'g>(
             effective.op_type.as_str(),
             "Shape"
                 | "Constant"
-                | "Range"
                 | "Abs"
                 | "Add"
                 | "BitwiseXor"
@@ -6676,24 +6729,12 @@ MAIN_FUNCTION($0) {{
             }
             continue;
         }
-        if node.is_default_domain()
-            && node.op_type == "Range"
-            && opset >= 11
-            && node.overload.is_empty()
+        if node.overload.is_empty()
             && !node.has_runtime_artifact()
-            && node.attributes.is_empty()
-            && let ([Some(start), Some(limit), Some(delta)], [Some(output)]) =
-                (node.inputs(), node.outputs())
-            && [*start, *limit, *delta, *output]
-                .into_iter()
-                .all(|value| graph.value(value).dtype() == DataType::Int64)
-            && [*start, *limit, *delta]
-                .into_iter()
-                .all(|value| logical_shape(graph, value).is_ok_and(|shape| shape.is_empty()))
-            && constant_i64_tensor(graph, node, 2, 0).is_ok_and(|delta| delta == [1])
-            && let [count] = logical_shape(graph, *output)?.as_slice()
-            && let Ok(count) = i32::try_from(*count)
-            && (1..=(i32::MAX - 3) / 2).contains(&count)
+            && let Some(count) = unit_range_extent(graph, node, opset)
+                .and_then(|extent| extent.as_static())
+                .and_then(unit_range_gpu_count)
+            && let ([Some(start), Some(limit), _], [Some(output)]) = (node.inputs(), node.outputs())
         {
             let start = bind_value(graph, &mut builder, &mut values, *start)?;
             let limit = bind_value(graph, &mut builder, &mut values, *limit)?;

@@ -41,6 +41,45 @@ struct RangeKernel {
     compiled: Mutex<Option<(Geometry, DeviceGraph)>>,
 }
 
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+#[ignore = "requires the native Drift Metal backend"]
+fn metal_integer_range_keeps_the_host_cutoff() -> anyhow::Result<()> {
+    use nxrt_ep_api::{DeviceId, DevicePtr, DevicePtrMut};
+    let path = std::env::var_os(crate::BACKEND_PATH)
+        .ok_or_else(|| anyhow::anyhow!("select the native Drift Metal backend"))?;
+    let kernel = RangeKernel {
+        backend: Arc::new(Backend::load(std::path::Path::new(&path))?),
+        compiled: Mutex::new(None),
+    };
+    let input = |value: &i64| {
+        TensorView::new(
+            DevicePtr(std::ptr::from_ref(value).cast()),
+            DataType::Int64,
+            &[],
+            &[],
+            DeviceId::cpu(),
+        )
+    };
+    for (limit, compiled) in [(1024_i64, false), (1025, true)] {
+        let count = limit as usize;
+        let mut output = vec![i64::MIN; count];
+        kernel.execute(
+            &[input(&0), input(&limit), input(&1)],
+            &mut [TensorMut::new(
+                DevicePtrMut(output.as_mut_ptr().cast()),
+                DataType::Int64,
+                &[count],
+                &[1],
+                DeviceId::cpu(),
+            )],
+        )?;
+        assert_eq!(kernel.compiled.lock().unwrap().is_some(), compiled);
+        assert!(output.into_iter().eq(0..limit));
+    }
+    Ok(())
+}
+
 impl Kernel for RangeKernel {
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         let failure = |reason: &str| EpError::KernelFailed(format!("ML Drift Range: {reason}"));
