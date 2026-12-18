@@ -1671,6 +1671,7 @@ impl WorkflowRuntime {
         let mut bindings = self.worker.component_bindings.borrow_mut();
         if let Some(stable) = bindings.get_mut(&key) {
             let reset_services = stable.service_generation != generation;
+            let mut refresh = Vec::new();
             for (name, source) in resolved {
                 let (_, destination) = stable
                     .inputs
@@ -1686,26 +1687,25 @@ impl WorkflowRuntime {
                 if source.numel() == 0 {
                     continue;
                 }
-                if source.data_ptr_addr()? == destination.data_ptr_addr()? {
+                let source_on_device = source.cuda_device_id()? == Some(device_id);
+                if source_on_device && source.data_ptr_addr()? == destination.data_ptr_addr()? {
                     continue;
                 }
-                if !source.is_host_resident()? {
-                    anyhow::ensure!(
-                        source.device_id()? == device_id,
-                        "stable component '{component}' input '{name}' is on CUDA device {}, \
-                         expected {device_id}",
-                        source.device_id()?
-                    );
-                }
-                // SAFETY: the component owns both bindings through the fence
-                // before replay, and selected this CUDA device.
-                unsafe {
-                    crate::pipeline::device_transfer::copy_cuda(destination, source, device_id)?
-                };
+                refresh.push((destination.as_ref(), *source));
             }
+            // SAFETY: stable inputs and resolved sources outlive the fence,
+            // and the batch rejects wrong-device backing before copying.
+            unsafe {
+                crate::pipeline::device_transfer::copy_cuda_batch(
+                    refresh.iter().copied(),
+                    device_id,
+                    false,
+                )
+            }
+            .with_context(|| format!("stable component '{component}' could not refresh inputs"))?;
             stable.service_generation = generation;
             if session.graph_capture() {
-                if !stable.captured {
+                if !stable.captured && refresh.is_empty() {
                     session.synchronize_device()?;
                 }
                 let active = super::execution_observation::ProviderObservation::Unknown.start();
@@ -1779,31 +1779,17 @@ impl WorkflowRuntime {
         };
         let mut binding = IoBinding::for_shared_session(Arc::clone(session))?;
         let mut inputs = Vec::with_capacity(resolved.len());
-        for (name, source) in resolved {
+        let mut refresh = Vec::new();
+        for (index, (name, source)) in resolved.iter().enumerate() {
             let stable = if source.numel() == 0 {
                 Arc::new(Value::empty_in(source.shape(), source.dtype(), &allocator)?)
-            } else if !source.is_host_resident()?
-                && source.device_id()? == device_id
+            } else if source.cuda_device_id()? == Some(device_id)
                 && let Some(alias) = source.try_alias_clone()
             {
                 Arc::new(alias?)
             } else {
                 let stable = Arc::new(Value::empty_in(source.shape(), source.dtype(), &allocator)?);
-                if source.numel() != 0 {
-                    if !source.is_host_resident()? {
-                        anyhow::ensure!(
-                            source.device_id()? == device_id,
-                            "stable component '{component}' input '{name}' is on CUDA device {}, \
-                             expected {device_id}",
-                            source.device_id()?
-                        );
-                    }
-                    // SAFETY: this device's stable input remains owned by the
-                    // workflow through the component's consumption.
-                    unsafe {
-                        crate::pipeline::device_transfer::copy_cuda(&stable, source, device_id)?
-                    };
-                }
+                refresh.push(index);
                 stable
             };
             binding.bind_input(name, stable.as_ref())?;
@@ -1889,6 +1875,18 @@ impl WorkflowRuntime {
                 outputs.push((output.clone(), stable));
             }
         }
+        // SAFETY: sources and destinations remain live across the batch and the
+        // provider cannot consume the binding until completion.
+        unsafe {
+            crate::pipeline::device_transfer::copy_cuda_batch(
+                refresh
+                    .into_iter()
+                    .map(|i| (inputs[i].1.as_ref(), resolved[i].1)),
+                device_id,
+                false,
+            )
+        }
+        .with_context(|| format!("stable component '{component}' could not initialize inputs"))?;
         if session.graph_capture() {
             // Warm the final fixed-address binding without capturing. The next
             // equal-shape invocation owns the non-negative graph id.

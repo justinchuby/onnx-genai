@@ -1192,15 +1192,17 @@ impl Session {
 
     /// Synchronize this session's CUDA device before or after external buffer copies.
     pub fn synchronize_device(&self) -> Result<()> {
-        if !self.is_cuda() {
+        let Some(device_id) = self.cuda_device_id() else {
             return Ok(());
-        }
+        };
         #[cfg(feature = "cuda")]
         {
+            let _guard = nxrt_cuda_memory::cudart::DeviceGuard::set(device_id)?;
             nxrt_cuda_memory::cudart::device_synchronize().map_err(Into::into)
         }
         #[cfg(not(feature = "cuda"))]
         {
+            let _ = device_id;
             Err(OrtError::InvalidArgument(
                 "CUDA session synchronization requested from a build without CUDA support".into(),
             ))

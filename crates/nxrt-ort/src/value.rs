@@ -49,6 +49,9 @@ impl ForeignTensorStorage for OrtValueHandle {
     fn device_id(&self) -> nxrt_model_io::Result<i32> {
         ort_device_id(self.ptr.as_ptr()).map_err(neutral_error)
     }
+    fn cuda_device_id(&self) -> nxrt_model_io::Result<Option<i32>> {
+        ort_cuda_device_id(self.ptr.as_ptr()).map_err(neutral_error)
+    }
 }
 
 #[cfg(feature = "cuda")]
@@ -115,7 +118,7 @@ fn capture_i64_destination(
     if count == 0 {
         return Ok(None);
     }
-    if tensor.is_host_resident()? || tensor.device_id()? != device_id {
+    if tensor.cuda_device_id()? != Some(device_id) {
         return Err(OrtError::InvalidArgument(format!(
             "{operation} requires a device-resident tensor on CUDA device {device_id}; \
              use the captured session's device input"
@@ -315,6 +318,27 @@ fn ort_device_id(value: *const nxrt_ort_sys::OrtValue) -> Result<i32> {
     // SAFETY: `memory_info` is valid and `device_id` is a live out-parameter.
     crate::error::check_status(unsafe { get_device_id(memory_info, &mut device_id) })?;
     Ok(device_id)
+}
+
+fn ort_cuda_device_id(value: *const nxrt_ort_sys::OrtValue) -> Result<Option<i32>> {
+    let memory_info = tensor_memory_info(value)?;
+    let api = crate::error::api()?;
+    let get_name = api
+        .MemoryInfoGetName
+        .ok_or(OrtError::ApiUnavailable("MemoryInfoGetName"))?;
+    let mut name = std::ptr::null();
+    // SAFETY: ORT's memory descriptor is owned by the live tensor and `name`
+    // is a writable out-parameter.
+    crate::error::check_status(unsafe { get_name(memory_info, &mut name) })?;
+    if name.is_null() {
+        return Err(OrtError::NullPointer);
+    }
+    // SAFETY: ORT owns the string for the lifetime of the memory descriptor.
+    if unsafe { std::ffi::CStr::from_ptr(name) }.to_bytes() == b"Cuda" {
+        ort_device_id(value).map(Some)
+    } else {
+        Ok(None)
+    }
 }
 fn create_tensor_with_data(
     data: *mut std::ffi::c_void,
@@ -582,7 +606,6 @@ mod clone_owned_tests {
 /// $env:PATH = "$((Resolve-Path "$ort\lib"));$env:PATH"
 /// cargo test -p nxrt-ort --features cuda --lib -- --ignored --nocapture cuda_device_write
 /// ```
-
 #[cfg(all(test, feature = "cuda"))]
 mod cuda_device_write_tests {
     use super::{CaptureValueExt, DataType, OrtValueExt, Value, cudart};

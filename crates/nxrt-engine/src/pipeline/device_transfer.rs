@@ -26,6 +26,17 @@ fn check_copy_geometry(destination: &Value, source: &Value, operation: &str) -> 
     Ok(())
 }
 
+fn check_cuda_value(value: &Value, device_id: i32) -> Result<()> {
+    let actual = value.cuda_device_id()?;
+    if actual != Some(device_id) {
+        return Err(ModelIoError::InvalidArgument(format!(
+            "CUDA transfer needs CUDA backing on device {device_id}, found {actual:?}; \
+             transfer through the owning backend first"
+        )));
+    }
+    Ok(())
+}
+
 #[cfg(feature = "ort-cuda")]
 fn copy_bytes(value: &Value) -> Result<usize> {
     Value::checked_element_count(value.shape())?
@@ -51,15 +62,20 @@ fn has_distinct_cuda_ranges(dst: usize, src: usize, bytes: usize) -> Result<bool
 /// Host or the given CUDA device without replacing either backing allocation.
 ///
 /// # Safety
-/// Any non-host value must be backed by memory accessible to the selected CUDA
-/// device. Host-to-Host copies require non-overlapping ranges. The caller must
-/// retain allocations and order competing accesses until the copy completes.
+/// Host-to-Host copies require non-overlapping ranges. The caller must retain
+/// allocations and order competing accesses until the copy completes.
 pub unsafe fn copy_cuda(destination: &Value, source: &Value, device_id: i32) -> Result<()> {
     check_copy_geometry(destination, source, "CUDA tensor copy")?;
     let destination_host = destination.is_host_resident()?;
     let source_host = source.is_host_resident()?;
     if destination_host && source_host {
         return destination.copy_from_host(source);
+    }
+    if !destination_host {
+        check_cuda_value(destination, device_id)?;
+    }
+    if !source_host {
+        check_cuda_value(source, device_id)?;
     }
     #[cfg(feature = "ort-cuda")]
     {
@@ -109,17 +125,15 @@ pub unsafe fn copy_cuda(destination: &Value, source: &Value, device_id: i32) -> 
 /// # Safety
 /// Both values must be CUDA-accessible, and remain alive and ordered until
 /// the workflow's completion fence.
-pub(super) unsafe fn enqueue_cuda_copy(
-    destination: &Value,
-    source: &Value,
-    device_id: i32,
-) -> Result<()> {
+unsafe fn enqueue_cuda_copy(destination: &Value, source: &Value, device_id: i32) -> Result<()> {
     check_copy_geometry(destination, source, "asynchronous CUDA tensor copy")?;
     if destination.is_host_resident()? || source.is_host_resident()? {
         return Err(ModelIoError::InvalidArgument(
             "asynchronous CUDA tensor copy requires device-resident tensors".into(),
         ));
     }
+    check_cuda_value(destination, device_id)?;
+    check_cuda_value(source, device_id)?;
     #[cfg(feature = "ort-cuda")]
     {
         let bytes = copy_bytes(destination)?;
@@ -141,6 +155,53 @@ pub(super) unsafe fn enqueue_cuda_copy(
         Err(ModelIoError::InvalidArgument(
             "asynchronous CUDA copy requires the ort-cuda feature".into(),
         ))
+    }
+}
+
+/// Run a set of retained transfers and synchronize once, even if a later
+/// transfer fails. No destination is published before this returns.
+///
+/// # Safety
+/// The caller must order the last producer before this batch and retain the
+/// borrowed bindings across it.
+pub(super) unsafe fn copy_cuda_batch<'a>(
+    pairs: impl IntoIterator<Item = (&'a Value, &'a Value)>,
+    device_id: i32,
+    enqueue: bool,
+) -> anyhow::Result<()> {
+    let mut pairs = pairs.into_iter().peekable();
+    if pairs.peek().is_none() {
+        return Ok(());
+    }
+    #[cfg(feature = "ort-cuda")]
+    let _guard = cudart::DeviceGuard::set(device_id)?;
+    let result = pairs.try_for_each(|(destination, source)| {
+        // SAFETY: the pair list borrows both bindings through completion.
+        unsafe {
+            if enqueue && !source.is_host_resident()? {
+                enqueue_cuda_copy(destination, source, device_id)
+            } else {
+                copy_cuda(destination, source, device_id)
+            }
+        }
+    });
+    #[cfg(feature = "ort-cuda")]
+    let completion = || cudart::synchronize_default_stream().map_err(anyhow::Error::from);
+    #[cfg(not(feature = "ort-cuda"))]
+    let completion = || Ok(());
+    complete_cuda_copy_batch(result, completion)
+}
+
+fn complete_cuda_copy_batch(
+    result: Result<()>,
+    completion: impl FnOnce() -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    match (result, completion()) {
+        (Ok(()), completion) => completion,
+        (Err(copy_error), Ok(())) => Err(copy_error.into()),
+        (Err(copy_error), Err(fence_error)) => Err(anyhow::anyhow!(
+            "CUDA transfer batch failed: {copy_error}; CUDA completion also failed: {fence_error:#}"
+        )),
     }
 }
 
@@ -193,11 +254,7 @@ pub(super) fn allocate_cuda(shape: &[i64], dtype: DataType, device_id: i32) -> R
 /// use before the zeroing completes on the default stream.
 #[cfg(feature = "ort-cuda")]
 pub(super) unsafe fn zero_cuda(value: &Value, device_id: i32) -> Result<()> {
-    if value.is_host_resident()? {
-        return Err(ModelIoError::InvalidArgument(
-            "CUDA zero-fill requires a device-resident tensor; this one is on the host".into(),
-        ));
-    }
+    check_cuda_value(value, device_id)?;
     let bytes = Value::checked_element_count(value.shape())?
         .checked_mul(value.dtype().byte_size())
         .ok_or_else(|| {
@@ -214,6 +271,47 @@ pub(super) unsafe fn zero_cuda(value: &Value, device_id: i32) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct OtherDevice([i64; 2]);
+
+    impl nxrt_model_io::ForeignTensorStorage for OtherDevice {
+        fn data_ptr(&self) -> Result<*mut std::ffi::c_void> {
+            Ok(self.0.as_ptr().cast_mut().cast())
+        }
+
+        fn is_host_resident(&self) -> Result<bool> {
+            Ok(false)
+        }
+
+        fn device_id(&self) -> Result<i32> {
+            Ok(0)
+        }
+
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    #[test]
+    fn workflow_copy_refuses_non_cuda_storage_with_matching_ordinal() {
+        // SAFETY: this test storage owns exactly two contiguous Int64s; it
+        // exposes no Host or CUDA capability and must not reach a copy.
+        let source = unsafe {
+            Value::from_foreign_storage(
+                vec![2],
+                nxrt_model_io::DataType::Int64,
+                Box::new(OtherDevice([4, 8])),
+            )
+        }
+        .unwrap();
+        let destination = Value::from_slice_i64(&[-1, -1], &[2]).unwrap();
+        assert_eq!(source.device_id().unwrap(), 0);
+        assert!(super::super::device_ops::residency_of(&source).is_err());
+        // SAFETY: both owners remain live and there are no concurrent accesses.
+        let error = unsafe { copy_cuda(&destination, &source, 0) }.unwrap_err();
+        assert!(error.to_string().contains("needs CUDA backing"));
+        assert_eq!(destination.to_vec_i64().unwrap(), [-1, -1]);
+    }
 
     #[test]
     fn workflow_copy_keeps_host_destination_and_rejects_mismatched_geometry() {
@@ -239,5 +337,21 @@ mod tests {
         assert!(has_distinct_cuda_ranges(80, 64, 16).unwrap());
         let error = has_distinct_cuda_ranges(64, 72, 16).unwrap_err();
         assert!(error.to_string().contains("buffers overlap"));
+    }
+
+    #[test]
+    fn workflow_copy_batch_fences_even_if_a_later_copy_fails() {
+        let mut fenced = false;
+        let err = complete_cuda_copy_batch(
+            Err(ModelIoError::InvalidArgument("second copy failed".into())),
+            || {
+                fenced = true;
+                anyhow::bail!("completion failed");
+            },
+        )
+        .unwrap_err();
+        assert!(fenced);
+        assert!(err.to_string().contains("second copy failed"));
+        assert!(err.to_string().contains("completion failed"));
     }
 }

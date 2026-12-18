@@ -28,6 +28,7 @@ type CudaMemcpyAsyncFn =
     unsafe extern "C" fn(*mut c_void, *const c_void, usize, i32, *mut c_void) -> i32;
 type CudaMemsetFn = unsafe extern "C" fn(*mut c_void, i32, usize) -> i32;
 type CudaDeviceSynchronizeFn = unsafe extern "C" fn() -> i32;
+type CudaStreamSynchronizeFn = unsafe extern "C" fn(*mut c_void) -> i32;
 type CudaSetDeviceFn = unsafe extern "C" fn(i32) -> i32;
 type CudaGetDeviceFn = unsafe extern "C" fn(*mut i32) -> i32;
 type CudaMemGetInfoFn = unsafe extern "C" fn(*mut usize, *mut usize) -> i32;
@@ -42,6 +43,7 @@ struct CudaRt {
     memcpy_async: CudaMemcpyAsyncFn,
     memset: CudaMemsetFn,
     device_synchronize: CudaDeviceSynchronizeFn,
+    stream_synchronize: CudaStreamSynchronizeFn,
     set_device: CudaSetDeviceFn,
     get_device: CudaGetDeviceFn,
     mem_get_info: CudaMemGetInfoFn,
@@ -81,6 +83,8 @@ fn load() -> std::result::Result<CudaRt, String> {
         let memset = unsafe { lib.get::<CudaMemsetFn>(b"cudaMemset\0") };
         let device_synchronize =
             unsafe { lib.get::<CudaDeviceSynchronizeFn>(b"cudaDeviceSynchronize\0") };
+        let stream_synchronize =
+            unsafe { lib.get::<CudaStreamSynchronizeFn>(b"cudaStreamSynchronize\0") };
         let set_device = unsafe { lib.get::<CudaSetDeviceFn>(b"cudaSetDevice\0") };
         let get_device = unsafe { lib.get::<CudaGetDeviceFn>(b"cudaGetDevice\0") };
         let mem_get_info = unsafe { lib.get::<CudaMemGetInfoFn>(b"cudaMemGetInfo\0") };
@@ -91,6 +95,7 @@ fn load() -> std::result::Result<CudaRt, String> {
             memcpy_async,
             memset,
             device_synchronize,
+            stream_synchronize,
             set_device,
             get_device,
             mem_get_info,
@@ -102,6 +107,7 @@ fn load() -> std::result::Result<CudaRt, String> {
                 Ok(memcpy_async),
                 Ok(memset),
                 Ok(device_synchronize),
+                Ok(stream_synchronize),
                 Ok(set_device),
                 Ok(get_device),
                 Ok(mem_get_info),
@@ -114,6 +120,7 @@ fn load() -> std::result::Result<CudaRt, String> {
                 let memcpy_async = *memcpy_async;
                 let memset = *memset;
                 let device_synchronize = *device_synchronize;
+                let stream_synchronize = *stream_synchronize;
                 let set_device = *set_device;
                 let get_device = *get_device;
                 let mem_get_info = *mem_get_info;
@@ -125,6 +132,7 @@ fn load() -> std::result::Result<CudaRt, String> {
                     memcpy_async,
                     memset,
                     device_synchronize,
+                    stream_synchronize,
                     set_device,
                     get_device,
                     mem_get_info,
@@ -134,7 +142,7 @@ fn load() -> std::result::Result<CudaRt, String> {
             }
             _ => {
                 last_err = format!(
-                    "{name}: missing cudaMemcpy/cudaMemcpyAsync/cudaMemset/cudaDeviceSynchronize/cudaSetDevice/cudaGetDevice/cudaMemGetInfo/cudaMalloc/cudaFree symbol"
+                    "{name}: missing required CUDA allocation, copy, device, or stream entry point; install a compatible CUDA runtime"
                 );
             }
         }
@@ -165,6 +173,21 @@ pub fn device_synchronize() -> Result<()> {
     if code != 0 {
         return Err(CudartError(format!(
             "cudaDeviceSynchronize failed with CUDA error code {code}"
+        )));
+    }
+    Ok(())
+}
+
+/// Wait for the default stream on the current device without draining other
+/// sessions' nonblocking streams.
+pub fn synchronize_default_stream() -> Result<()> {
+    let rt = runtime()?;
+    // SAFETY: null denotes the default stream in the CUDA runtime API.
+    let code = unsafe { (rt.stream_synchronize)(std::ptr::null_mut()) };
+    if code != 0 {
+        return Err(CudartError(format!(
+            "cudaStreamSynchronize(default stream) failed with CUDA error code {code}; \
+             stop using the affected bindings"
         )));
     }
     Ok(())

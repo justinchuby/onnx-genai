@@ -99,7 +99,9 @@ pub(crate) fn residency_of(value: &Value) -> anyhow::Result<Residency> {
     if value.is_host_resident()? {
         return Ok(Residency::Host);
     }
-    Ok(Residency::Cuda(value.device_id()?))
+    value.cuda_device_id()?.map(Residency::Cuda).context(
+        "workflow tensor has unsupported non-Host backing; use a device adapter before CUDA operations",
+    )
 }
 
 /// Tensor operations that never change a value's residency.
@@ -598,8 +600,13 @@ impl ResidentTensorOps for CudaTensorOps {
     }
 
     fn adopt(&self, value: &Value) -> anyhow::Result<Value> {
-        if residency_of(value)? == Residency::Cuda(self.device) {
-            return clone_resident(value);
+        match residency_of(value)? {
+            Residency::Cuda(device) if device == self.device => return clone_resident(value),
+            Residency::Cuda(device) => anyhow::bail!(
+                "cannot adopt a tensor from CUDA device {device} onto device {}; use an explicit cross-device transfer",
+                self.device
+            ),
+            Residency::Host => {}
         }
         let adopted = device_transfer::allocate_cuda(value.shape(), value.dtype(), self.device)
             .with_context(|| {

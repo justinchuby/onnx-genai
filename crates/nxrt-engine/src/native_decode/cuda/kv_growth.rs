@@ -309,8 +309,9 @@ impl DecodeCudaState {
                 .commit_bytes(actual_mapped_bytes)
                 .context("commit seq-major native CUDA KV mapped-growth attribution")?;
         }
-        native_cuda_device_barrier(session)?;
-        self.zero_seq_major_committed_tail(old_committed, new_committed)?;
+        with_native_cuda_growth(session.device_id().index as i32, || {
+            self.zero_seq_major_committed_tail(old_committed, new_committed)
+        })?;
 
         // The reported physical shape and device pointers are unchanged by an
         // on-demand commit; verify that before we keep the graph. If anything did
@@ -381,8 +382,9 @@ impl DecodeCudaState {
                     .commit_bytes(actual_mapped_bytes)
                     .context("commit native CUDA KV mapped-growth attribution")?;
             }
-            native_cuda_device_barrier(session)?;
-            self.apply_vmm_growth(new_capacity, valid_len)?;
+            with_native_cuda_growth(session.device_id().index as i32, || {
+                self.apply_vmm_growth(new_capacity, valid_len)
+            })?;
             self.invalidate_graph(session)?;
             self.max_len = new_capacity;
             self.kv_growth_events += 1;
@@ -754,7 +756,6 @@ impl nxrt_kv::KvCapacityGrowthBackend for NativeCudaCapacityBackend<'_> {
         let old_capacity = self.state.max_len;
         let layout = self.state.kv_layout;
         (|| {
-            native_cuda_device_barrier(self.session)?;
             let mut replacements = Vec::with_capacity(self.state.kv_binding_range.len());
             for index in self.state.kv_binding_range.clone() {
                 let old = &self.state.bindings[index];
@@ -769,33 +770,36 @@ impl nxrt_kv::KvCapacityGrowthBackend for NativeCudaCapacityBackend<'_> {
                     physical_shape.clone(),
                     logical_shape,
                 )?;
-                let dst = new_binding.device_ptr() as usize;
-                let src = old.device_ptr() as usize;
-                let total_bytes =
-                    checked_shape_bytes(&physical_shape, old.dtype).with_context(|| {
-                        format!(
-                            "CUDA KV grow allocation size overflow for '{}' shape {:?}",
-                            old.input_name(),
-                            physical_shape
-                        )
-                    })?;
-                native_cuda_memset_zero(dst, total_bytes)?;
-                // Copy the live prefix following the physical byte layout: one
-                // contiguous run for seq-major (grow axis 1), one fragment per
-                // head stripe for head-major (grow axis 2, unchanged).
-                let elem = old.dtype.checked_storage_bytes(1).with_context(|| {
-                    format!(
-                        "CUDA KV grow copy element size overflow for '{}'",
-                        old.input_name()
-                    )
-                })?;
-                let (old_bytes, grow_axis) = kv_growth_byte_layout(old.physical_shape(), layout)?;
-                let (new_bytes, _) = kv_growth_byte_layout(&physical_shape, layout)?;
-                copy_kv_prefix_device_to_device(
-                    dst, src, &old_bytes, &new_bytes, grow_axis, valid_len, elem,
-                )?;
                 replacements.push((index, new_binding));
             }
+            with_native_cuda_growth(self.session.device_id().index as i32, || {
+                for (index, new_binding) in &replacements {
+                    let old = &self.state.bindings[*index];
+                    let shape = new_binding.physical_shape();
+                    let total_bytes = checked_shape_bytes(shape, old.dtype).with_context(|| {
+                        format!(
+                            "CUDA KV grow allocation size overflow for '{}' shape {shape:?}",
+                            old.input_name()
+                        )
+                    })?;
+                    let elem = old.dtype.checked_storage_bytes(1).with_context(|| {
+                        format!(
+                            "CUDA KV grow copy element size overflow for '{}'",
+                            old.input_name()
+                        )
+                    })?;
+                    let (old_bytes, grow_axis) =
+                        kv_growth_byte_layout(old.physical_shape(), layout)?;
+                    let (new_bytes, _) = kv_growth_byte_layout(shape, layout)?;
+                    let dst = new_binding.device_ptr() as usize;
+                    let src = old.device_ptr() as usize;
+                    native_cuda_memset_zero(dst, total_bytes)?;
+                    copy_kv_prefix_device_to_device(
+                        dst, src, &old_bytes, &new_bytes, grow_axis, valid_len, elem,
+                    )?;
+                }
+                Ok(())
+            })?;
             Ok(NativeCudaGrownBuffers { replacements })
         })()
         .map_err(|error| {
@@ -825,18 +829,17 @@ impl nxrt_kv::KvCapacityGrowthBackend for NativeCudaCapacityBackend<'_> {
                 vec![self.state.batch, new_capacity],
                 vec![self.state.batch, valid_len],
             )?;
-            native_cuda_memset_zero(
-                new_mask.device_ptr() as usize,
-                self.state
-                    .batch
-                    .checked_mul(new_capacity)
-                    .and_then(|elements| elements.checked_mul(std::mem::size_of::<i64>()))
-                    .with_context(|| {
-                        format!(
-                            "legacy realloc CUDA mask growth overflows for capacity {new_capacity}"
-                        )
-                    })?,
-            )?;
+            let bytes = self
+                .state
+                .batch
+                .checked_mul(new_capacity)
+                .and_then(|elements| elements.checked_mul(std::mem::size_of::<i64>()))
+                .with_context(|| {
+                    format!("legacy realloc CUDA mask growth overflows for capacity {new_capacity}")
+                })?;
+            with_native_cuda_growth(self.session.device_id().index as i32, || {
+                native_cuda_memset_zero(new_mask.device_ptr() as usize, bytes)
+            })?;
             new_mask.set_logical_shape(vec![self.state.batch, valid_len])?;
             Ok(Some(new_mask))
         })()
@@ -908,6 +911,32 @@ pub(super) fn native_cuda_device_barrier(session: &InferenceSession) -> anyhow::
 #[cfg(not(feature = "native-cuda"))]
 pub(super) fn native_cuda_device_barrier(_session: &InferenceSession) -> anyhow::Result<()> {
     bail!("native CUDA KV growth requires the nxrt-engine `cuda` feature")
+}
+
+fn with_native_cuda_growth<T>(
+    device_id: i32,
+    write: impl FnOnce() -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    #[cfg(feature = "native-cuda")]
+    {
+        let _guard = nxrt_cuda_memory::cudart::DeviceGuard::set(device_id)?;
+        nxrt_cuda_memory::cudart::device_synchronize()?;
+        let result = write();
+        let completion = nxrt_cuda_memory::cudart::device_synchronize();
+        match (result, completion) {
+            (Ok(value), Ok(())) => Ok(value),
+            (Ok(_), Err(error)) => Err(error.into()),
+            (Err(error), Ok(())) => Err(error),
+            (Err(error), Err(fence_error)) => Err(error.context(format!(
+                "pinning CUDA KV growth to device {device_id} did not complete: {fence_error}"
+            ))),
+        }
+    }
+    #[cfg(not(feature = "native-cuda"))]
+    {
+        let _ = (device_id, write);
+        bail!("native CUDA KV growth requires the nxrt-engine `native-cuda` feature")
+    }
 }
 
 #[cfg(feature = "native-cuda")]

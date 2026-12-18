@@ -160,6 +160,10 @@ pub trait ForeignTensorStorage: Any {
     fn data_ptr(&self) -> Result<*mut std::ffi::c_void>;
     fn is_host_resident(&self) -> Result<bool>;
     fn device_id(&self) -> Result<i32>;
+    /// Return a CUDA ordinal only when this backend identifies CUDA backing.
+    fn cuda_device_id(&self) -> Result<Option<i32>> {
+        Ok(None)
+    }
     fn as_any(&self) -> &dyn Any;
 }
 /// Tensor storage with an explicitly materialized ORT reference view.
@@ -622,6 +626,21 @@ impl Value {
             TensorBacking::Alias { owner, .. } => owner.device_id(),
             TensorBacking::Foreign(owner) => owner.device_id(),
             _ => Ok(0),
+        }
+    }
+
+    /// CUDA backing reported by the allocation owner, not inferred from an
+    /// ordinal or from the fact that the value is not host-accessible.
+    pub fn cuda_device_id(&self) -> Result<Option<i32>> {
+        match &self.backing {
+            TensorBacking::External {
+                placement,
+                host_accessible: false,
+                ..
+            } if placement.device_name() == "Cuda" => Ok(Some(placement.device_id())),
+            TensorBacking::Alias { owner, .. } => owner.cuda_device_id(),
+            TensorBacking::Foreign(owner) => owner.cuda_device_id(),
+            _ => Ok(None),
         }
     }
 
