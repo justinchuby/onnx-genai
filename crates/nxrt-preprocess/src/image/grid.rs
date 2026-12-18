@@ -73,7 +73,7 @@ impl ImageGridPlan {
             alignment <= pixel_limit / alignment,
             "image grid alignment {alignment} cannot fit a single merge group within the {pixel_limit}-pixel limit; use a larger pixel budget or smaller patch/merge sizes"
         );
-        let pixels = pixel_area_size(width, height, min_pixels, max_pixels, alignment)?;
+        let pixels = pixel_area_size(width, height, min_pixels, pixel_limit, alignment)?;
         let plan = Self::from_resized_dimensions(pixels, patch_size, merge_size)?;
         let area = u64::from(pixels.0) * u64::from(pixels.1);
         ensure!(
