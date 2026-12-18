@@ -30,6 +30,9 @@ pub struct Assignment {
     pub path: PathBuf,
     pub context: NonZeroUsize,
     pub prompt_rows: NonZeroUsize,
+    /// Use signed blockwise MIL constants for funded Q4_0 projections.
+    #[serde(default)]
+    pub ane_blockwise: bool,
     pub route: Route,
 }
 
@@ -157,6 +160,7 @@ impl FleetPlan {
         let policy = |regions: &Regions, decode, projection: bool| {
             let mut p = ApplePlacement::new(decode);
             p.prompt_rows = m.prompt_rows;
+            p.blockwise = m.ane_blockwise;
             p.drift_projection = projection.then(|| library.clone());
             p.assigned = Some(Arc::new(Regions(regions.0.clone())));
             Arc::new(p)
@@ -202,6 +206,7 @@ impl FleetPlan {
         tracing::info!(
             model = id,
             route,
+            ane_blockwise = m.ane_blockwise,
             context = m.context.get(),
             "applied Apple fleet placement"
         );
@@ -216,6 +221,7 @@ mod tests {
     fn assignment(id: &str) -> Assignment {
         Assignment {
             id: id.into(),
+            ane_blockwise: false,
             identity: [1; 32],
             path: std::env::current_dir().unwrap().canonicalize().unwrap(),
             context: NonZeroUsize::new(16).unwrap(),
@@ -301,6 +307,10 @@ mod tests {
         let path = Path::new(".");
         assert!(plan.configure("other", path, &mut base).is_err());
         assert!(plan.configure("local", Path::new(".."), &mut base).is_err());
+        plan.models[0].ane_blockwise = true;
+        let plan_json = serde_json::to_string(&plan)?;
+        plan = serde_json::from_str(&plan_json)?;
+        assert!(plan.models[0].ane_blockwise);
         let mut host = base.clone();
         plan.configure("local", path, &mut host)?;
         assert!(host.host_placement.is_some() && !host.gguf_import.fixed_attention);

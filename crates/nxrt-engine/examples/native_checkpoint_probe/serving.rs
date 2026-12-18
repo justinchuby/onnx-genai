@@ -14,7 +14,7 @@ use std::{
     time::Instant,
 };
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Config {
     ane_weight_bytes: u64,
@@ -26,7 +26,7 @@ struct Config {
 
 /// Enumerate all subsets up to the operator's whole-graph session limit.
 /// Reject an oversized search before loading a single checkpoint.
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DriftSearch {
     library: PathBuf,
@@ -35,6 +35,12 @@ struct DriftSearch {
     max_candidates: NonZeroUsize,
     #[serde(default)]
     include_split: bool,
+    /// Charge first-use work once per model over its expected requests.
+    #[serde(default)]
+    amortize_setup: bool,
+    /// Also measure literal FP16 alternatives for blockwise models.
+    #[serde(default)]
+    compare_literal: bool,
     /// Model indices with both prefill executors retained for online trials.
     #[cfg(feature = "ane")]
     #[serde(default)]
@@ -45,6 +51,8 @@ struct DriftSearch {
 struct Placement {
     whole: Vec<usize>,
     decode_only: Vec<usize>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    literal: Vec<usize>,
 }
 
 #[cfg(feature = "ane")]
@@ -129,11 +137,46 @@ impl Config {
                 }
             }
         }
+        if search.compare_literal {
+            ensure!(
+                self.models.iter().any(|m| m.ane_blockwise),
+                "compare_literal needs at least one model with ane_blockwise enabled"
+            );
+            for (index, model) in self.models.iter().enumerate() {
+                if !model.ane_blockwise {
+                    continue;
+                }
+                for i in 0..plans.len() {
+                    // A whole Drift session has no ANE constants to encode.
+                    if plans[i].whole.contains(&index) {
+                        continue;
+                    }
+                    ensure!(
+                        plans.len() < search.max_candidates.get(),
+                        "literal alternatives exceed max_candidates. Reduce blockwise models or raise max_candidates"
+                    );
+                    let mut next = plans[i].clone();
+                    next.literal.push(index);
+                    plans.push(next);
+                }
+            }
+        }
         Ok(plans)
+    }
+
+    fn for_candidate(&self, placement: &Placement) -> std::borrow::Cow<'_, Self> {
+        let mut config = std::borrow::Cow::Borrowed(self);
+        for &i in &placement.literal {
+            let model = &mut config.to_mut().models[i];
+            model.ane_blockwise = false;
+            // Literal weights use the fleet's ordinary setup estimate.
+            model.setup_us_per_region = None;
+        }
+        config
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Model {
     #[cfg(feature = "ane")]
@@ -144,8 +187,18 @@ struct Model {
     prompt: String,
     decode_steps: usize,
     expected_requests: NonZeroU64,
+    setup_us_per_region: Option<u64>,
+    #[serde(default)]
+    ane_blockwise: bool,
     ane_decode: bool,
     drift_projection: Option<PathBuf>,
+}
+
+impl Model {
+    fn setup_us(&self, config: &Config) -> u64 {
+        self.setup_us_per_region
+            .unwrap_or(config.setup_us_per_region)
+    }
 }
 
 struct Ready {
@@ -247,6 +300,11 @@ fn serve(
                     model.drift_projection.as_deref().filter(|_| !split),
                 )?
                 .with_admission(admission.clone());
+                let provider = if model.ane_blockwise {
+                    provider.with_blockwise_weights()
+                } else {
+                    provider
+                };
                 counters = Some(provider.counters());
                 Ok(Arc::new(provider))
             })?;
@@ -383,8 +441,8 @@ fn assign(config: &Config, ready: &[Ready]) -> anyhow::Result<Assigned> {
                 prefill_savings_ns: (r.prefill_saved_us * calls * 1000.) as u64,
                 decode_savings_ns: (r.decode_saved_us * calls * model.decode_steps as f64 * 1000.)
                     as u64,
-                setup_ns: config
-                    .setup_us_per_region
+                setup_ns: model
+                    .setup_us(config)
                     .checked_mul(1000)
                     .context("setup time overflow")?,
             });
@@ -481,12 +539,50 @@ fn trial(
     Ok((wall_ms, measurements))
 }
 
+impl Measure {
+    fn service_ms(&self) -> f64 {
+        self.prefill_ms + self.handoff_ms + self.decode_ms
+    }
+}
+
+// Paired serial requests isolate first-use work from both queueing and
+// cross-device contention. The configured minimum protects against a warm
+// compiler cache during search and a cold deployment. Do not add it twice.
+fn setup_charge(config: &Config, assigned: &Assigned, cold: &[Measure], warm: &[Measure]) -> f64 {
+    let mut total = 0.;
+    for (i, model) in config.models.iter().enumerate() {
+        let excess = (cold[i].service_ms() - warm[i].service_ms()).max(0.);
+        let floor = model.setup_us(config) as f64 * assigned[i].len() as f64 / 1000.;
+        let cost = excess.max(floor) / model.expected_requests.get() as f64;
+        println!(
+            "{}",
+            json!({
+                "model": i, "first_use_excess_ms": excess, "setup_floor_ms": floor,
+                "expected_requests": model.expected_requests, "amortized_setup_ms": cost
+            })
+        );
+        total += cost;
+    }
+    total
+}
+
 fn measure(
     config: &Config,
     workers: &[Worker],
+    assigned: &Assigned,
     reference: &mut Vec<Vec<u32>>,
-) -> anyhow::Result<(Schedule, f64)> {
-    trial(workers, Schedule::Serial, "warmup", 0, reference)?;
+) -> anyhow::Result<(Schedule, f64, f64)> {
+    let (_, cold) = trial(workers, Schedule::Serial, "warmup", 0, reference)?;
+    let setup_ms = if config
+        .drift_search
+        .as_ref()
+        .is_some_and(|s| s.amortize_setup)
+    {
+        let (_, warm) = trial(workers, Schedule::Serial, "setup_baseline", 0, reference)?;
+        setup_charge(config, assigned, &cold, &warm)
+    } else {
+        0.
+    };
     let schedules = config.schedules();
     let mut samples = vec![Vec::new(); schedules.len()];
     // Rotate the first candidate so one policy does not always follow warmup.
@@ -513,7 +609,7 @@ fn measure(
         "{}",
         json!({"schedules":schedules,"median_ms":medians,"selected_schedule":schedules[winner]})
     );
-    Ok((schedules[winner], medians[winner]))
+    Ok((schedules[winner], medians[winner], setup_ms))
 }
 
 fn verify(config: &Config, ready: &[Ready], drift: &Placement) -> anyhow::Result<()> {
@@ -556,30 +652,40 @@ pub fn run(path: &Path) -> anyhow::Result<()> {
     let mut reference = vec![];
     let mut scores = Vec::new();
     for drift in config.placements()? {
+        let config = config.for_candidate(&drift);
         println!("{}", json!({"calibrating_drift":drift}));
-        let (schedule, ms) = with_workers(
+        let (schedule, ms, setup_ms) = with_workers(
             &config,
             &drift,
             config.drift_search.is_none(),
-            |workers, _| {
-                let score = measure(&config, workers, &mut reference)?;
+            |workers, assigned, _| {
+                let score = measure(&config, workers, assigned, &mut reference)?;
                 if config.drift_search.is_none() {
                     trial(workers, score.0, "validation", 0, &mut reference)?;
                 }
                 Ok(score)
             },
         )?;
-        scores.push((drift, schedule, ms));
+        if config.drift_search.is_none() {
+            // with_workers already emitted the validated plan as the final line.
+            return Ok(());
+        }
+        println!(
+            "{}",
+            json!({"candidate":drift,"median_ms":ms,"amortized_setup_ms":setup_ms,"score_ms":ms+setup_ms})
+        );
+        scores.push((drift, schedule, ms, setup_ms));
     }
     if let Some(_search) = &config.drift_search {
-        let (drift, schedule, ms) = scores
+        let (drift, schedule, ms, setup_ms) = scores
             .into_iter()
-            .min_by(|a, b| a.2.total_cmp(&b.2))
+            .min_by(|a, b| (a.2 + a.3).total_cmp(&(b.2 + b.3)))
             .context("no measured placement")?;
         println!(
             "{}",
-            json!({"selected_drift":drift,"selected_schedule":schedule,"median_ms":ms})
+            json!({"selected_drift":drift,"selected_schedule":schedule,"median_ms":ms,"amortized_setup_ms":setup_ms,"score_ms":ms+setup_ms})
         );
+        let config = config.for_candidate(&drift);
         // Reopen only the chosen sessions. No candidate KV or program pool
         // may leak into the validation workload.
         #[cfg(feature = "ane")]
@@ -589,13 +695,13 @@ pub fn run(path: &Path) -> anyhow::Result<()> {
         if deployed != drift {
             // Validate the winning primary before opening the additional
             // Host executors and ranking their regions under the same cap.
-            with_workers(&config, &drift, false, |workers, _| {
+            with_workers(&config, &drift, false, |workers, _, _| {
                 trial(workers, schedule, "primary_validation", 0, &mut reference)?;
                 Ok(())
             })?;
             println!("{}", json!({"validating_prefill_alternatives":deployed}));
         }
-        with_workers(&config, &deployed, true, |workers, _costs| {
+        with_workers(&config, &deployed, true, |workers, _, _costs| {
             trial(workers, schedule, "validation_warmup", 0, &mut reference)?;
             trial(workers, schedule, "validation", 0, &mut reference)?;
             #[cfg(feature = "ane")]
@@ -634,7 +740,7 @@ fn with_workers<T>(
     config: &Config,
     drift: &Placement,
     _validated: bool,
-    run: impl FnOnce(&[Worker], &mut [Option<NonZeroU64>]) -> anyhow::Result<T>,
+    run: impl FnOnce(&[Worker], &Assigned, &mut [Option<NonZeroU64>]) -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
     std::thread::scope(|scope| {
         let mut workers = vec![];
@@ -674,15 +780,15 @@ fn with_workers<T>(
             .iter()
             .map(|w| w.ready.recv()?)
             .collect::<anyhow::Result<Vec<_>>>()?;
-        let _assigned = assign(config, &ready)?;
+        let assigned = assign(config, &ready)?;
         let mut costs = vec![None; workers.len()];
-        let result = run(&workers, &mut costs)?;
+        let result = run(&workers, &assigned, &mut costs)?;
         verify(config, &ready, drift)?;
         #[cfg(feature = "ane")]
         if _validated && config.models.iter().any(|m| m.id.is_some()) {
             use nxrt_engine::apple::fleet::{Assignment, FleetPlan, Regions, Route};
             let mut models = vec![];
-            for (i, slots) in _assigned.into_iter().enumerate() {
+            for (i, slots) in assigned.into_iter().enumerate() {
                 let m = &config.models[i];
                 let regions = Regions(slots);
                 let route = if drift.whole.contains(&i) {
@@ -712,6 +818,7 @@ fn with_workers<T>(
                     identity: ready[i]
                         .identity
                         .context("Apple plan export requires an imported checkpoint")?,
+                    ane_blockwise: m.ane_blockwise && !drift.whole.contains(&i),
                     id: m.id.clone().with_context(|| {
                         format!("supply an id for model {i} to export the validated placement")
                     })?,
@@ -751,6 +858,8 @@ mod tests {
             prompt: "test".to_owned(),
             decode_steps: 4,
             expected_requests: NonZeroU64::new(expected_requests).unwrap(),
+            setup_us_per_region: None,
+            ane_blockwise: false,
             ane_decode: true,
             drift_projection: None,
         }
@@ -789,6 +898,42 @@ mod tests {
     }
 
     #[test]
+    fn setup_charge_uses_funded_slots_and_excludes_queue_time() {
+        let mut config = Config {
+            ane_weight_bytes: 100,
+            setup_us_per_region: 20_000,
+            runs: NonZeroUsize::MIN,
+            models: vec![model(2), model(10), model(1)],
+            drift_search: None,
+        };
+        config.models[0].setup_us_per_region = Some(50_000);
+        let slot = (42, NonZeroUsize::MIN);
+        let slots = vec![vec![slot, (43, NonZeroUsize::MIN)], vec![slot], vec![]];
+        let response = |queue_ms, prefill_ms, handoff_ms, decode_ms| Measure {
+            queue_ms,
+            prefill_ms,
+            handoff_ms,
+            decode_ms,
+            predicted: vec![],
+        };
+        let cold = [
+            response(0., 2., 0., 1.),
+            response(999., 31., 10., 21.),
+            response(500., 1., 0., 1.),
+        ];
+        let warm = [
+            response(0., 4., 0., 1.),
+            response(0., 1., 0., 1.),
+            response(0., 1., 0., 1.),
+        ];
+        // Two funded regions priced at 50 ms each over two requests.
+        // The next model shows 60 ms actual excess over ten requests.
+        assert_eq!(setup_charge(&config, &slots, &cold, &warm), 56.);
+        config.models[0].expected_requests = NonZeroU64::new(100).unwrap();
+        assert_eq!(setup_charge(&config, &slots, &cold, &warm), 7.);
+    }
+
+    #[test]
     fn shared_budget_is_committed_per_model_after_setup_and_traffic() {
         let config = Config {
             ane_weight_bytes: 100,
@@ -804,6 +949,12 @@ mod tests {
         // Only the second worker has a region left to bind.
         assert!(sessions[0].admission.verify_bindings().is_ok());
         assert!(sessions[1].admission.verify_bindings().is_err());
+        let mut config = config;
+        config.models[0].setup_us_per_region = Some(0);
+        config.models[1].setup_us_per_region = Some(200);
+        let slots = assign(&config, &[ready(), ready()]).unwrap();
+        assert_eq!(slots[0].len(), 1);
+        assert!(slots[1].is_empty());
     }
 
     #[test]
@@ -823,6 +974,8 @@ mod tests {
                 max_sessions: NonZeroUsize::new(limit).unwrap(),
                 max_candidates: NonZeroUsize::new(candidates).unwrap(),
                 include_split: false,
+                amortize_setup: false,
+                compare_literal: false,
                 #[cfg(feature = "ane")]
                 adaptive_prefill: vec![],
             })
@@ -858,6 +1011,7 @@ mod tests {
             let selected = Placement {
                 whole: vec![0],
                 decode_only: vec![2],
+                literal: vec![],
             };
             let adapted = selected.with_adaptive(&[0, 1, 2]);
             assert_eq!(adapted.decode_only, [2, 0]);
@@ -871,6 +1025,29 @@ mod tests {
                 .adaptive_prefill
                 .clear();
         }
+        config.drift_search.as_mut().unwrap().compare_literal = true;
+        assert!(config.placements().is_err());
+        config.models[0].ane_blockwise = true;
+        config.models[0].setup_us_per_region = Some(500);
+        assert!(config.placements().is_err()); // 9 slots cannot hold the six extra alternatives.
+        config.drift_search.as_mut().unwrap().max_candidates = NonZeroUsize::new(15).unwrap();
+        let plans = config.placements().unwrap();
+        assert_eq!(plans.len(), 15);
+        assert!(
+            plans
+                .iter()
+                .filter(|p| p.whole.contains(&0))
+                .all(|p| p.literal.is_empty())
+        );
+        let literal = plans
+            .iter()
+            .find(|p| p.literal == [0] && p.decode_only.contains(&0))
+            .unwrap();
+        let trial = config.for_candidate(literal);
+        assert!(!trial.models[0].ane_blockwise);
+        assert_eq!(trial.models[0].setup_us(&trial), config.setup_us_per_region);
+        assert_eq!(config.models[0].setup_us(&config), 500);
+        config.drift_search.as_mut().unwrap().compare_literal = false;
         config.models[0].decode_steps = 0;
         assert_eq!(config.placements().unwrap().len(), 6);
         for bad in [vec![], vec![0, 0], vec![3]] {

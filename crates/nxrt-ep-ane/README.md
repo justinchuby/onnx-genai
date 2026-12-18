@@ -510,7 +510,7 @@ remaining workers. The empty subset is the reference and counts toward
 include models that support fixed attention. Any failure to compile or
 match the reference greedy tokens aborts calibration.
 
-The probe ranks warm median pair completion times, then reopens the
+By default the probe ranks warm median pair completion times, then reopens the
 winning placement for another warmup and validation. Setup and warmup
 are excluded. No two candidate fleets remain resident together.
 
@@ -592,7 +592,66 @@ KV, executable storage and scratch. Size the server Host allowance for
 the concurrent set. Resident assignments stay fixed until restart.
 Adaptive plans can change the prefill route per fresh request.
 
-For a second run set `max_sessions=2` and `max_candidates=4`, regenerate
+### Accounting for first use and weight encoding
+
+For a deployment with a known request horizon, update the search JSON
+above before running the probe. This example keeps one whole Drift slot.
+The 4.2 s estimate approximates the 0.5B server's first blockwise request
+divided by 24 regions. Supply estimates from the intended serving binary
+and its cache state. A fresh build or OS update can invalidate them.
+
+```python
+plan["drift_search"].update(amortize_setup=True, compare_literal=True,
+                            max_candidates=5)
+plan["models"][0].update(ane_blockwise=True, setup_us_per_region=4200000,
+                          expected_requests=20)
+```
+
+With `amortize_setup`, each candidate runs two serial requests per model
+before timed calibration. For each model, take the nonnegative difference
+in service time between those requests. Include prefill, handoff and
+decode, excluding time waiting for other models. Use the larger of that
+difference and the configured setup estimate times the number of funded
+regions. Divide by the model's `expected_requests` and sum across models.
+The search minimizes warm median round time plus this sum. Output includes
+`median_ms`, `amortized_setup_ms` and `score_ms`. The score estimates
+amortized work. It excludes model opening and does not predict first-token
+latency or overlap between simultaneous compilations. Without the option,
+warm median alone ranks candidates.
+
+A model's optional `setup_us_per_region` overrides the fleet estimate for
+admission and scoring. `compare_literal` adds independent FP16 alternatives
+for models marked `ane_blockwise`, using the fleet estimate for these
+alternatives. Each variant reruns residency planning. Whole Drift routes
+skip duplicate variants. All combinations count toward `max_candidates`
+before any checkpoint opens. The validated plan carries the chosen storage
+policy through to the HTTP workers. Both encodings reserve FP16 bytes.
+Adaptive alternatives requested after primary selection are validated
+separately and do not contribute to the primary score.
+
+On M5 Ultra, the 84-token two-model example used one Drift slot,
+a 3 GiB ANE budget, 100 expected 1.5B requests and three calibration
+rounds. With 20 expected 0.5B requests and blockwise storage fixed, the
+setup estimate ruled out all 24 small regions. The winning candidate
+kept 0.5B on CPU and 1.5B on Drift. Adding literal alternatives changed
+the winner to 24 literal 0.5B regions and 1.5B on Drift. At 2000 expected
+requests both encodings qualified. Blockwise measured 192.34 ms plus
+51.87 ms amortized setup and literal measured 180.76 plus 1.85 ms.
+Both five-candidate searches exported the same literal plan.
+
+HTTP replay used 12 pairs per plan, two simultaneous SSE clients, 13
+completions per request and the median of the last six pairs. With 1.5B
+on Drift, pair times were 581.94 ms with 0.5B on CPU, 210.21 ms with
+the selected literal plan and 204.10 ms with blockwise forced for the
+long horizon. The two mixed plans each issued 3744 ANE calls. Allowing
+two Drift slots took 124.66 ms. All 96 responses matched a prior control.
+The improvement over CPU applies to the constrained scenario. Warm
+measurements alone do not establish which encoding wins across runs.
+
+### Replay the deployment
+
+For a second run using the original search configuration without encoding
+alternatives, set `max_sessions=2` and `max_candidates=4`, regenerate
 the placement and restart. This client sends one SSE request per model.
 The first prediction is produced by prefill, so 13 completions correspond
 to the example's 12 decode steps.
