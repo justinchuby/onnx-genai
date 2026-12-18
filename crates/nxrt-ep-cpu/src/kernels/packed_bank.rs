@@ -400,6 +400,68 @@ mod tests {
     }
 
     #[test]
+    fn q2_k_projection_preserves_sequential_fp32_across_blocks_and_tiles() {
+        let (width, block_bytes) = Format::Q2K.block();
+        let depth = 2 * width;
+        let first = 3;
+        // Cross the parallel threshold and leave both a SIMD and a scalar tail.
+        let columns = 131;
+        let mut data = vec![0u8; (first + columns) * (depth / width) * block_bytes];
+        let mut seed = 41_u32;
+        let scales = [0, 0x8000, 1, 0x8001, 0x3400, 0xbc00, 0x7bff, 0x2301];
+        for (index, block) in data.chunks_exact_mut(block_bytes).enumerate() {
+            for byte in &mut block[..block_bytes - 4] {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                *byte = (seed >> 24) as u8;
+            }
+            for (dst, bits) in block[block_bytes - 4..]
+                .chunks_exact_mut(2)
+                .zip([scales[index % 8], scales[(index / 8 + 5) % 8]])
+            {
+                dst.copy_from_slice(&u16::to_le_bytes(bits));
+            }
+        }
+        let bank = Bank {
+            data: &data,
+            depth,
+            width,
+            block_bytes,
+            format: Some(Format::Q2K),
+            decode: super::super::dequantize_packed::decoder(Format::Q2K),
+        };
+        let input: Vec<f32> = (0..depth)
+            .map(|k| match k % 5 {
+                0 => 1.0e8,
+                1 => -0.0,
+                2 => -1.0e8,
+                _ => (k as f32 - 200.) / 107.,
+            })
+            .collect();
+        let mut scratch = [0.0f32; 256];
+        let expected: Vec<_> = (first..first + columns)
+            .map(|row| bank.dot(row, &input, &mut scratch).to_bits())
+            .collect();
+        for rows in [3, 5, columns] {
+            let mut out = vec![f32::NAN; rows];
+            bank.project_serial(first, &input, &mut out);
+            assert!(
+                out.iter()
+                    .map(|x| x.to_bits())
+                    .eq(expected[..rows].iter().copied())
+            );
+        }
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap()
+            .install(|| {
+                let mut out = vec![f32::NAN; columns];
+                bank.project(first, &input, &mut out);
+                assert!(out.iter().map(|x| x.to_bits()).eq(expected));
+            });
+    }
+
+    #[test]
     fn mxfp4_simd_projection_matches_scalar_including_subnormal_and_nan_blocks() {
         let depth = 512;
         let (width, block_bytes) = Format::Mxfp4.block();
