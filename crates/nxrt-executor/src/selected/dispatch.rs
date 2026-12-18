@@ -1279,6 +1279,7 @@ impl Executor {
         if !has_lazy_inputs
             && !writes_external_output
             && let Some(specs) = kernel.view_outputs(&views, &output_shapes, outputs.len())
+            && ctx.view_sources_backed(inputs, &specs)
         {
             self.scratch_input_views.park(views);
             ctx.install_view_outputs(node, inputs, outputs, output_dtypes, resolved, specs)?;
@@ -2478,6 +2479,28 @@ impl KernelDispatchContext<'_> {
         self.buffers.insert(output, buffer);
         self.buffer_shapes.insert(output, output_shape.to_vec());
         Ok(())
+    }
+
+    /// Whether every source a view would alias has a buffer the installer can
+    /// pin (an ordinary buffer or an external binding). Sequence elements and
+    /// other separately retained backings take the compute path instead.
+    fn view_sources_backed(
+        &self,
+        inputs: &[Option<ValueId>],
+        specs: &[nxrt_ep_api::ViewOutput],
+    ) -> bool {
+        specs.iter().all(|spec| {
+            let Some(input) = inputs.get(spec.input_index).copied().flatten() else {
+                return false;
+            };
+            let root = self
+                .views_meta
+                .get(&input)
+                .map_or(input, |view| view.source);
+            self.buffers.contains_key(&root)
+                || self.external.inputs.contains_key(&root)
+                || self.external.outputs.contains_key(&root)
+        })
     }
 
     /// Install the kernel's zero-copy view outputs: bounds-gate each composed

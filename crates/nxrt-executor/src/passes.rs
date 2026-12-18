@@ -40,6 +40,9 @@ pub fn run_ep_scoped_passes(
     if let Some(path) = model_path {
         context = context.with_model_path(path);
     }
+    if preserve_single_opset {
+        context = context.with_serializable_graph();
+    }
     if preserve_single_opset && crate::validate_ep_context_opsets(graph).is_ok() {
         for pass in passes {
             let snapshot = graph.clone();

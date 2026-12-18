@@ -27,6 +27,54 @@ fn token_expansion_config() -> TokenExpansionConfig {
 }
 
 #[test]
+fn planned_encoded_image_binds_exact_unpadded_rgb_planes() {
+    use crate::image::PlannedEncodedImage;
+    use std::num::NonZeroUsize;
+
+    for (width, height, expected) in [(13, 9, (12, 8)), (9, 13, (8, 12)), (9, 9, (8, 8))] {
+        let rgb = RgbImage::from_pixel(width, height, Rgb([192, 65, 130]));
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        rgb.write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+        let budget = NonZeroUsize::new(bytes.get_ref().len()).unwrap();
+        let image =
+            PlannedEncodedImage::for_pixel_area_resize(bytes.get_ref(), budget, 2, 2, 16, 200)
+                .unwrap();
+        let grid = image.grid();
+        assert_eq!(grid.pixel_dimensions(), expected);
+        assert_eq!(
+            grid.merged_feature_count(),
+            expected.0 as usize * expected.1 as usize / 16
+        );
+        let (shape, pixels) = image
+            .into_nchw(Interpolation::PillowBicubic, &Normalization::ZeroToOne)
+            .unwrap();
+        assert_eq!(shape, [1, 3, expected.1 as usize, expected.0 as usize]);
+        let plane = expected.0 as usize * expected.1 as usize;
+        assert_eq!(pixels.len(), 3 * plane);
+        for (channel, sample) in pixels.chunks_exact(plane).zip([192u8, 65, 130]) {
+            assert!(channel.iter().all(|&x| x == f32::from(sample) / 255.0));
+        }
+    }
+    let fake_jpeg = b"\xff\xd8\xff\xc0not an image";
+    let tiny_budget = NonZeroUsize::new(8).unwrap();
+    let Err(error) =
+        PlannedEncodedImage::for_pixel_area_resize(fake_jpeg, tiny_budget, 2, 2, 16, 200)
+    else {
+        panic!("oversized file must fail before constructing the JPEG decoder");
+    };
+    assert!(
+        error.to_string().contains("8-byte input budget"),
+        "{error:#}"
+    );
+    let budget = NonZeroUsize::new(fake_jpeg.len()).unwrap();
+    let Err(error) = PlannedEncodedImage::for_pixel_area_resize(fake_jpeg, budget, 2, 2, 16, 200)
+    else {
+        panic!("malformed encoded image must not supply a request grid");
+    };
+    assert!(error.is::<crate::image::InvalidEncodedImage>(), "{error:#}");
+}
+
+#[test]
 fn expands_single_untiled_image_placeholder() {
     let config = token_expansion_config();
     let tiles_per_image = [1];
