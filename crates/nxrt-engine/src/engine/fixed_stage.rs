@@ -299,6 +299,11 @@ impl PreparedModel {
 }
 
 impl FixedPipelineStage {
+    /// Optimized stage graph used to identify placement slots during calibration.
+    pub fn compiled_graph(&self) -> &Graph {
+        self.session.graph()
+    }
+
     /// Allocate once per in-flight shape, then return the buffer after each step.
     pub fn residual(&self, rows: usize) -> Result<FixedResidual> {
         let allocator = self

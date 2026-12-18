@@ -115,6 +115,13 @@ impl PreparedModel {
     }
 }
 
+impl crate::NativeDecodeSession {
+    /// Completed whole, partitioned and ineligible forwards since load.
+    pub fn fixed_pipeline_counts(&self) -> Option<[u64; 3]> {
+        self.fixed_pipeline.as_ref().map(|p| p.counts)
+    }
+}
+
 impl OnlinePipeline {
     pub(crate) fn sibling(&self) -> FixedPipeline {
         FixedPipeline {

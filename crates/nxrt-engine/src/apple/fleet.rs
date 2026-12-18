@@ -42,6 +42,9 @@ pub struct Assignment {
     /// Preserve the procedure width used for costing and execution.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ane_tile_rows: Option<NonZeroUsize>,
+    /// Worker topology measured by the paired checkpoint probe.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workers: Option<NonZeroUsize>,
     pub route: Route,
 }
 
@@ -49,6 +52,10 @@ pub struct Assignment {
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Route {
     Drift,
+    Pipeline {
+        cut: NonZeroUsize,
+        regions: Regions,
+    },
     DecodeGuard {
         regions: Regions,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -133,7 +140,22 @@ impl FleetPlan {
                     m.id
                 );
             }
-            let (Route::Host { regions, .. }
+            if let Some(workers) = m.workers {
+                ensure!(
+                    workers.get() <= 2 && matches!(m.route, Route::Drift | Route::Pipeline { .. }),
+                    "model '{}' requires one or two calibrated Drift or pipeline workers. Re-run --pipeline-plan",
+                    m.id
+                );
+            }
+            if let Route::Pipeline { regions, .. } = &m.route {
+                ensure!(
+                    m.workers.is_some() && !regions.0.is_empty(),
+                    "pipeline '{}' requires calibrated workers and funded prefix regions. Re-run --pipeline-plan",
+                    m.id
+                );
+            }
+            let (Route::Pipeline { regions, .. }
+            | Route::Host { regions, .. }
             | Route::DecodeGuard { regions, .. }
             | Route::Split { regions }
             | Route::Adaptive { regions, .. }) = &m.route
@@ -178,7 +200,12 @@ impl FleetPlan {
 
     /// Select before importing the source. A path change must not inherit
     /// another model's assignment on lazy load or catalog reload.
-    pub fn configure(&self, id: &str, path: &Path, config: &mut EngineConfig) -> Result<()> {
+    pub fn configure(
+        &self,
+        id: &str,
+        path: &Path,
+        config: &mut EngineConfig,
+    ) -> Result<Option<NonZeroUsize>> {
         self.validate()?;
         let m = self.models.iter().find(|m| m.id == id).with_context(|| {
             format!("model '{id}' absent from Apple plan. Re-run --serve-plan with this catalog")
@@ -254,6 +281,14 @@ impl FleetPlan {
         }
         let route = match &m.route {
             Route::Drift => "drift",
+            Route::Pipeline { cut, regions } => {
+                config.fixed_pipeline = Some(crate::engine::FixedPipeline::new(
+                    *cut,
+                    policy(regions, true, false),
+                    false,
+                ));
+                "pipeline"
+            }
             Route::Host {
                 regions,
                 decode,
@@ -284,13 +319,14 @@ impl FleetPlan {
         tracing::info!(
             model = id,
             route,
+            workers = ?m.workers,
             ane_blockwise = m.ane_blockwise,
             ane_direct_input = m.ane_direct_input,
             ane_tile_rows = ?m.ane_tile_rows,
             context = m.context.get(),
             "applied Apple fleet placement"
         );
-        Ok(())
+        Ok(m.workers)
     }
 }
 
@@ -301,6 +337,7 @@ mod tests {
     fn assignment(id: &str) -> Assignment {
         Assignment {
             id: id.into(),
+            workers: None,
             ane_blockwise: false,
             ane_direct_input: false,
             ane_tile_rows: None,
@@ -405,8 +442,30 @@ mod tests {
         plan.models[0].route = Route::Drift;
         assert!(plan.validate().is_err());
         plan.models[0].ane_tile_rows = None;
+        plan.models[0].workers = NonZeroUsize::new(3);
+        assert!(plan.validate().is_err());
+        plan.models[0].workers = NonZeroUsize::new(2);
         let mut whole = base.clone();
-        plan.configure("local", path, &mut whole)?;
+        assert_eq!(
+            plan.configure("local", path, &mut whole)?,
+            NonZeroUsize::new(2)
+        );
+        let cut = NonZeroUsize::new(3).unwrap();
+        plan.models[0].route = Route::Pipeline {
+            cut,
+            regions: Regions(vec![]),
+        };
+        assert!(plan.validate().is_err());
+        plan.models[0].route = Route::Pipeline {
+            cut,
+            regions: Regions(vec![(1, NonZeroUsize::new(10).unwrap())]),
+        };
+        let mut pipeline = base.clone();
+        plan.configure("local", path, &mut pipeline)?;
+        assert!(pipeline.gguf_import.fixed_attention);
+        assert_eq!(pipeline.fixed_pipeline.unwrap().cut, cut);
+        plan.models[0].workers = None;
+        assert!(plan.validate().is_err());
         assert!(whole.gguf_import.fixed_attention && whole.host_prefill.is_none());
         plan.models[0].route = Route::Split {
             regions: Regions(vec![]),

@@ -1092,7 +1092,17 @@ fn selected_model_config(spec: &ModelSpec, config: &ServerConfig) -> anyhow::Res
             "Apple plan model '{}' requires the original local source. Omit source overrides, device overrides and package variants",
             spec.id
         );
-        plan.configure(&spec.id, &spec.path, &mut selected_config.engine_config)?;
+        if let Some(workers) =
+            plan.configure(&spec.id, &spec.path, &mut selected_config.engine_config)?
+        {
+            anyhow::ensure!(
+                matches!(config.parallel, ParallelWorkerCount::Auto)
+                    || config.parallel.get() == workers.get(),
+                "Apple plan for '{}' measured {workers} workers. Omit --parallel or re-run --pipeline-plan",
+                spec.id
+            );
+            selected_config.parallel = ParallelWorkerCount::Fixed(workers);
+        }
     }
     Ok(selected_config)
 }
@@ -1795,6 +1805,49 @@ mod replay_configuration_tests {
         let error = configuration.validate().err().unwrap().to_string();
         assert!(error.contains("max_replay_streams") && error.contains("reduce"));
     }
+}
+
+#[cfg(all(test, feature = "ane", target_os = "macos", target_arch = "aarch64"))]
+#[test]
+fn apple_plan_keeps_calibrated_workers_local_and_rejects_conflicts() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let spec = ModelSpec {
+        id: "paired".into(),
+        path: Arc::from(dir.path()),
+        package_variant: None,
+        eager: false,
+        warmup: false,
+        pinned: false,
+        preset: None,
+    };
+    let mut global = ServerConfig::default();
+    global.engine_config.native_device = Some(NativeDecodeDevice::Plugin {
+        library: "trusted.dylib".into(),
+        registration_name: None,
+        session_options: Default::default(),
+        provider_name: "ml_drift:metal".into(),
+        require_full_graph: true,
+        dimension_overrides: vec![],
+        plugin_host_resources: Some(nxrt_engine::NativePluginHostResources::MappedWeights),
+    });
+    global.apple_plan = Some(Arc::new(serde_json::from_value(serde_json::json!({
+        "ane_weight_bytes":0,
+        "models":[{"id":"paired","path":dir.path().canonicalize()?,"identity":vec![0;32],
+        "context":512,"prompt_rows":84,"route":"drift","workers":2}]
+    }))?));
+    let local = selected_model_config(&spec, &global)?;
+    assert_eq!(local.parallel.get(), 2);
+    assert!(matches!(global.parallel, ParallelWorkerCount::Auto));
+    global.parallel = local.parallel;
+    assert_eq!(selected_model_config(&spec, &global)?.parallel.get(), 2);
+    global.parallel = ParallelWorkerCount::ONE;
+    assert!(
+        selected_model_config(&spec, &global)
+            .unwrap_err()
+            .to_string()
+            .contains("--parallel")
+    );
+    Ok(())
 }
 
 #[cfg(test)]

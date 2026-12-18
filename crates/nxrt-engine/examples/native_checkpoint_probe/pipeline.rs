@@ -3,14 +3,16 @@ use super::apple;
 use anyhow::{Context, Result, ensure};
 use nxrt_engine::engine::FixedResidual;
 use nxrt_engine::{
-    Engine, EngineConfig, EngineDecodeBackend, NativeDecodeDevice, NativePluginHostResources,
+    DeviceCompatibilityDomain, DeviceMemoryAuthority, Engine, EngineConfig, EngineDecodeBackend,
+    HostMemoryAuthority, MemoryAuthorityProvider, NativeDecodeDevice, NativePluginHostResources,
 };
+use nxrt_memory_governor::{ProcessMemoryLimits, ProcessMemoryManager};
 use serde::Deserialize;
 use serde_json::json;
 use std::{
     num::NonZeroUsize,
     path::{Path, PathBuf},
-    sync::{Arc, mpsc},
+    sync::{Arc, OnceLock, mpsc},
     time::Instant,
 };
 
@@ -29,6 +31,9 @@ struct Config {
     /// Include two independent mapped decoders under the same total Host cap.
     #[serde(default)]
     compare_replicas: bool,
+    #[cfg(feature = "ane")]
+    id: Option<String>,
+    cpu_cores: Option<NonZeroUsize>,
 }
 
 impl Config {
@@ -133,14 +138,20 @@ fn suffix(
     Ok(())
 }
 
+struct Candidate {
+    choice: Choice,
+    #[cfg(feature = "ane")]
+    plan: Option<nxrt_engine::apple::fleet::FleetPlan>,
+}
+
 fn prefix(
     config: &Config,
     cut: usize,
-    baseline: &[Vec<u32>; 2],
+    baseline: &Reference,
     tx: mpsc::SyncSender<Chunk>,
     rx: mpsc::Receiver<Reply>,
     ready: mpsc::Receiver<Slots>,
-) -> Result<Option<Choice>> {
+) -> Result<Option<Candidate>> {
     let model = config.prepare()?;
     let tokenizer = model.tokenizer()?;
     let prompts = config
@@ -260,15 +271,48 @@ fn prefix(
     );
     let serial = median(&mut costs[0]);
     let parallel = median(&mut costs[1]);
-    let matches = reference.as_ref() == Some(baseline);
+    let predictions =
+        reference.context("pipeline produced no predictions. Use at least one timed round")?;
+    let matches = predictions == baseline.tokens;
+    if !matches {
+        for (stream, (actual, expected)) in predictions.iter().zip(&baseline.tokens).enumerate() {
+            if let Some(step) = actual.iter().zip(expected).position(|(a, b)| a != b) {
+                println!(
+                    "{}",
+                    json!({"rejected_cut":cut,"stream":stream,"step":step,"expected":expected[step],"actual":actual[step]})
+                );
+            }
+        }
+    }
     println!(
         "{}",
         json!({"cut":cut,"matches_whole":matches,"serial_ms":serial*1000.,"overlap_ms":parallel*1000.})
     );
-    Ok(matches.then_some(Choice {
-        cut,
-        overlap: parallel < serial,
-        seconds: serial.min(parallel),
+    if !matches {
+        return Ok(None);
+    }
+    Ok(Some(Candidate {
+        #[cfg(feature = "ane")]
+        plan: config
+            .id
+            .as_deref()
+            .map(|id| {
+                let offers =
+                    apple::profile(true).estimate_regions(stage.compiled_graph(), baseline.rows)?;
+                assignment(
+                    config,
+                    baseline,
+                    id,
+                    Some((NonZeroUsize::new(cut).context("empty prefix")?, offers)),
+                    true,
+                )
+            })
+            .transpose()?,
+        choice: Choice {
+            cut,
+            overlap: parallel < serial,
+            seconds: serial.min(parallel),
+        },
     }))
 }
 
@@ -285,16 +329,16 @@ struct Choice {
     seconds: f64,
 }
 
-fn decoder(config: &Config, host_bytes: u64) -> Result<Engine> {
+fn settings(config: &Config) -> EngineConfig {
     let mut settings = EngineConfig {
         decode_backend: EngineDecodeBackend::Native,
         native_device: Some(plugin(config)),
         context_limit: Some(config.context),
         ..Default::default()
     };
-    settings.limits.host_ram_limit = nxrt_scheduler::ResourceLimit::Bytes(host_bytes);
+    settings.limits.host_ram_limit = nxrt_scheduler::ResourceLimit::Bytes(config.host_bytes);
     settings.gguf_import.fixed_attention = true;
-    Engine::from_dir(&config.path, settings)
+    settings
 }
 
 fn generate(engine: &mut Engine, prompt: &[u32], steps: usize, out: &mut Vec<u32>) -> Result<f64> {
@@ -328,8 +372,19 @@ fn generate(engine: &mut Engine, prompt: &[u32], steps: usize, out: &mut Vec<u32
     Ok(decode.elapsed().as_secs_f64())
 }
 
-fn whole(config: &Config) -> Result<(Choice, [Vec<u32>; 2])> {
-    let mut engine = decoder(config, config.host_bytes)?;
+struct Reference {
+    serial: Choice,
+    tokens: [Vec<u32>; 2],
+    identity: Option<[u8; 32]>,
+    #[cfg(feature = "ane")]
+    rows: NonZeroUsize,
+}
+
+fn whole(config: &Config) -> Result<Reference> {
+    let target = settings(config);
+    let source = Engine::prepare_model_source(&config.path, &target, None, Default::default())?;
+    let identity = source.import_identity();
+    let mut engine = Engine::from_prepared(source, target)?;
     let prompts = [
         engine.tokenize(&config.prompts[0])?,
         engine.tokenize(&config.prompts[1])?,
@@ -363,37 +418,137 @@ fn whole(config: &Config) -> Result<(Choice, [Vec<u32>; 2])> {
             samples.push(wall);
         }
     }
-    Ok((
-        Choice {
+    Ok(Reference {
+        identity,
+        #[cfg(feature = "ane")]
+        rows: NonZeroUsize::new(prompts[0].len().max(prompts[1].len())).context("empty prompts")?,
+        serial: Choice {
             cut: 0,
             overlap: false,
             seconds: median(&mut samples),
         },
-        reference.unwrap(),
-    ))
+        tokens: reference.unwrap(),
+    })
 }
 
-// Both workers keep their own KV and session. Only the start signal and
-// predictions cross threads. Closing either channel releases a blocked peer.
-fn replicas(config: &Config, baseline: &[Vec<u32>; 2]) -> Result<Choice> {
-    let allowance = config.host_bytes / 2;
+// Both owners share a process budget, immutable source and compiled programs.
+// Mutable KV and residual buffers remain private to each owner.
+struct PairBudget {
+    manager: ProcessMemoryManager,
+    host: OnceLock<HostMemoryAuthority>,
+    device: OnceLock<DeviceMemoryAuthority>,
+}
+
+impl MemoryAuthorityProvider for PairBudget {
+    fn process_memory_manager(&self) -> ProcessMemoryManager {
+        self.manager.clone()
+    }
+    fn host_authority(&self, host: u64, disk: u64) -> Result<HostMemoryAuthority> {
+        let shared = self
+            .host
+            .get_or_init(|| HostMemoryAuthority::new(host, disk));
+        ensure!(
+            (shared.host_limit(), shared.disk_limit()) == (host, disk),
+            "replicas requested different Host or disk limits. Use one shared budget for both workers"
+        );
+        Ok(shared.clone())
+    }
+    fn validate_limit(
+        &self,
+        domain: &DeviceCompatibilityDomain,
+        _: nxrt_engine::ResourceLimit,
+    ) -> Result<()> {
+        ensure!(
+            self.device.get().is_none_or(|v| v.domain() == domain),
+            "replicas requested different devices. Use the same mapped Drift plugin for both workers"
+        );
+        Ok(())
+    }
+    fn authority(
+        &self,
+        domain: &DeviceCompatibilityDomain,
+        bytes: u64,
+    ) -> Result<DeviceMemoryAuthority> {
+        let shared = self
+            .device
+            .get_or_init(|| DeviceMemoryAuthority::new(domain.clone(), bytes));
+        ensure!(
+            shared.domain() == domain && shared.limit_bytes() == bytes,
+            "replica device or budget changed. Use the same mapped Drift plugin and limits for both workers"
+        );
+        Ok(shared.clone())
+    }
+}
+
+fn verify_forwards(engine: &mut Engine, cut: usize, expected: u64) -> Result<()> {
+    let counts = engine
+        .native_decode_session_mut()
+        .context("missing worker")?
+        .fixed_pipeline_counts();
+    let required = (cut != 0).then_some([0, expected, 0]);
+    ensure!(
+        counts == required,
+        "cut {cut} expected whole/split/ineligible counts {required:?}, got {counts:?}. Check fixed attention and the plugin Host bindings before deploying"
+    );
+    Ok(())
+}
+
+fn replicas(
+    config: &Config,
+    reference: &Reference,
+    target: EngineConfig,
+    cut: usize,
+) -> Result<Choice> {
+    let budget: Arc<dyn MemoryAuthorityProvider> = Arc::new(PairBudget {
+        manager: ProcessMemoryManager::with_limits(ProcessMemoryLimits {
+            host_bytes: config.host_bytes,
+            ..ProcessMemoryLimits::UNLIMITED
+        })?,
+        host: OnceLock::new(),
+        device: OnceLock::new(),
+    });
     let steps = config.decode_steps.get();
-    let mut local = decoder(config, allowance)?;
+    let expected = config
+        .runs
+        .get()
+        .checked_add(1)
+        .and_then(|r| r.checked_mul(steps.checked_add(1)?))
+        .context("too many forwards")? as u64;
+    let source = Engine::prepare_model_source(
+        &config.path,
+        &target,
+        Some(budget.clone()),
+        Default::default(),
+    )?;
+    ensure!(
+        source.import_identity() == reference.identity,
+        "checkpoint identity changed during calibration. Restore the original source and tokenizer, then retry"
+    );
+    let mut local = Engine::from_prepared_with_memory_authority_provider(
+        source,
+        target.clone(),
+        budget.clone(),
+    )?;
+    let factory = local.native_worker_factory(config.path.clone(), target, budget, true)?;
     let prompt = local.tokenize(&config.prompts[0])?;
     std::thread::scope(|scope| {
         let (start, requests) = mpsc::sync_channel(0);
         let (results, replies) = mpsc::sync_channel(0);
         let worker = scope.spawn(move || -> Result<()> {
-            let mut remote = decoder(config, allowance)?;
+            let mut remote = factory.build_worker()?;
             let prompt = remote.tokenize(&config.prompts[1])?;
-            for () in requests {
+            for _ in 0..=config.runs.get() {
+                // Let the caller report the original failure on early shutdown.
+                if requests.recv().is_err() {
+                    return Ok(());
+                }
                 let mut out = Vec::new();
                 generate(&mut remote, &prompt, steps, &mut out)?;
                 if results.send(out).is_err() {
-                    break;
+                    return Ok(());
                 }
             }
-            Ok(())
+            verify_forwards(&mut remote, cut, expected)
         });
         let measured = (|| -> Result<Choice> {
             let mut samples = Vec::new();
@@ -405,19 +560,20 @@ fn replicas(config: &Config, baseline: &[Vec<u32>; 2]) -> Result<Choice> {
                 let predicted = [out, replies.recv()?];
                 let wall = begin.elapsed().as_secs_f64();
                 ensure!(
-                    &predicted == baseline,
-                    "concurrent whole Drift diverged from the serial reference in round {round}; check the mapped checkpoint and plugin"
+                    predicted == reference.tokens,
+                    "concurrent cut {cut} diverged from the serial reference in round {round}; check the mapped checkpoint and plugin"
                 );
                 println!(
                     "{}",
-                    json!({"round":round,"cut":0,"overlap":true,"wall_ms":wall*1000.,"predicted":predicted})
+                    json!({"round":round,"cut":cut,"replicas":true,"overlap":true,"wall_ms":wall*1000.,"predicted":predicted})
                 );
                 if round > 0 {
                     samples.push(wall);
                 }
             }
+            verify_forwards(&mut local, cut, expected)?;
             Ok(Choice {
-                cut: 0,
+                cut,
                 overlap: true,
                 seconds: median(&mut samples),
             })
@@ -426,7 +582,8 @@ fn replicas(config: &Config, baseline: &[Vec<u32>; 2]) -> Result<Choice> {
         drop(replies);
         worker
             .join()
-            .map_err(|_| anyhow::anyhow!("whole Drift replica panicked"))??;
+            .map_err(|_| anyhow::anyhow!("replica panicked"))?
+            .context("remote replica failed")?;
         measured
     })
 }
@@ -442,9 +599,21 @@ pub fn run(path: &Path) -> Result<()> {
         (0.0..100.).contains(&margin),
         "min_gain_percent must be in [0,100)"
     );
-    let (serial, baseline) = whole(&config)?;
+    #[cfg(feature = "ane")]
+    if let Some(id) = &config.id {
+        ensure!(
+            !id.trim().is_empty() && config.compare_replicas,
+            "export requires a nonempty catalog id and compare_replicas=true"
+        );
+    }
+    if let Some(cores) = config.cpu_cores {
+        nxrt_engine::interop::set_cpu_decode_thread_budget(Some(cores.get()))
+            .map_err(anyhow::Error::msg)?;
+    }
+    let reference = whole(&config)?;
+    let serial = reference.serial;
     let direct = if config.compare_replicas {
-        let parallel = replicas(&config, &baseline)?;
+        let parallel = replicas(&config, &reference, settings(&config), 0)?;
         println!(
             "{}",
             json!({"serial_whole_seconds":serial.seconds,"replica_seconds":parallel.seconds})
@@ -454,23 +623,38 @@ pub fn run(path: &Path) -> Result<()> {
         serial
     };
     let mut winner = direct;
+    #[cfg(feature = "ane")]
+    let mut deployment = (direct, None);
     for &candidate in &config.cuts {
         let cut = candidate.get();
         let (tx, rx) = mpsc::sync_channel(1);
         let (reply, out) = mpsc::sync_channel(2);
         let (ready, wait) = mpsc::channel();
-        let choice = std::thread::scope(|scope| {
+        let result = std::thread::scope(|scope| {
             let worker = scope.spawn(|| suffix(&config, cut, rx, reply, ready));
-            let result = prefix(&config, cut, &baseline, tx, out, wait);
+            let result = prefix(&config, cut, &reference, tx, out, wait);
             worker
                 .join()
                 .map_err(|_| anyhow::anyhow!("suffix panicked"))??;
             result
         })?;
-        if let Some(choice) = choice
-            && choice.seconds < winner.seconds
-        {
-            winner = choice;
+        let Some(result) = result else { continue };
+        #[cfg(feature = "ane")]
+        if let Some(plan) = result.plan {
+            let id = &plan.models[0].id;
+            let mut target = settings(&config);
+            plan.configure(id, &config.path, &mut target)?;
+            let measured = replicas(&config, &reference, target, cut)?;
+            println!(
+                "{}",
+                json!({"replica_cut":cut,"seconds":measured.seconds,"candidate_plan":plan})
+            );
+            if measured.seconds < deployment.0.seconds {
+                deployment = (measured, Some(plan));
+            }
+        }
+        if result.choice.seconds < winner.seconds {
+            winner = result.choice;
         }
     }
     let selected = choose(direct, winner, margin);
@@ -478,7 +662,67 @@ pub fn run(path: &Path) -> Result<()> {
         "{}",
         json!({"selected":selected,"min_gain_percent":margin,"whole_seconds":direct.seconds})
     );
+    #[cfg(feature = "ane")]
+    if let Some(id) = &config.id {
+        let chosen = choose(direct, deployment.0, margin);
+        let plan = if chosen.cut == 0 {
+            assignment(&config, &reference, id, None, chosen.overlap)?
+        } else {
+            deployment.1.context("missing measured pipeline plan")?
+        };
+        plan.validate()?;
+        println!("{}", json!({"deployment":chosen}));
+        println!("{}", serde_json::to_string(&plan)?);
+    }
     Ok(())
+}
+
+#[cfg(feature = "ane")]
+fn assignment(
+    config: &Config,
+    reference: &Reference,
+    id: &str,
+    prefix: Option<(NonZeroUsize, Vec<nxrt_ep_ane::prefill::RegionEstimate>)>,
+    concurrent: bool,
+) -> Result<nxrt_engine::apple::fleet::FleetPlan> {
+    use nxrt_engine::apple::fleet::{Assignment, FleetPlan, Regions, Route};
+    let profile = apple::profile(true);
+    let mut bytes = 0u64;
+    let split = prefix.is_some();
+    let route = if let Some((cut, offers)) = prefix {
+        let mut regions = Vec::new();
+        for offer in offers {
+            bytes = bytes
+                .checked_add(offer.weight_bytes.get() as u64)
+                .context("prefix budget overflow")?;
+            regions.push((offer.node.0, offer.weight_bytes));
+        }
+        Route::Pipeline {
+            cut,
+            regions: Regions(regions),
+        }
+    } else {
+        Route::Drift
+    };
+    Ok(FleetPlan {
+        cpu_cores: config.cpu_cores,
+        ane_weight_bytes: bytes,
+        load: Default::default(),
+        models: vec![Assignment {
+            id: id.into(),
+            path: config.path.canonicalize()?,
+            identity: reference
+                .identity
+                .context("export requires an imported checkpoint")?,
+            context: config.context,
+            prompt_rows: reference.rows,
+            ane_blockwise: false,
+            ane_direct_input: split,
+            ane_tile_rows: split.then_some(profile.tile_rows),
+            workers: NonZeroUsize::new(if concurrent { 2 } else { 1 }),
+            route,
+        }],
+    })
 }
 
 // Apply the margin once against unsplit execution, never between adjacent cuts.

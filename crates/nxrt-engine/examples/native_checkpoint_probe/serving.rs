@@ -1483,6 +1483,7 @@ fn with_workers<T>(
                     }
                 };
                 models.push(Assignment {
+                    workers: None,
                     identity: ready[i]
                         .identity
                         .context("Apple plan export requires an imported checkpoint")?,

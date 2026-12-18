@@ -1744,9 +1744,9 @@ RAYON_NUM_THREADS=8 target/release/examples/native_checkpoint_probe --pipeline-p
 
 The whole-graph reference (cut 0) serves the two prompts sequentially on
 one mapped Drift decoder. Set `compare_replicas` to also measure two
-independent whole Drift workers concurrently, each under half the Host
-allowance. This is opt-in because each replica needs its own session
-and KV. Both replicas must match the serial predictions. The faster
+whole Drift workers concurrently under one shared Host allowance.
+The Native worker factory shares the prepared model and weight mappings.
+Each replica needs its own session and KV. Both replicas must match the serial predictions. The faster
 unsplit median becomes the baseline for the cut margin. For cut 0,
 `overlap=true` selects two replicas. An exact tie keeps one worker.
 The benchmark, serving and pipeline probes use Native greedy selection,
@@ -1781,7 +1781,62 @@ greedy sequence differs from whole Drift. A mismatch between repeated runs
 of one placement fails the probe. Up to 16 supplied cuts compete on median
 two-request wall time, including prefill and excluding tokenization and
 model loading. By default a split must beat the unsplit median by more than
-3%. This is an offline placement experiment. It does not change HTTP routing.
+3%. Without a model ID this is an offline placement experiment.
+
+#### Deploy a measured worker configuration
+
+With the `ane` feature, add a catalog `id` and set `compare_replicas` to
+`true` to export a plan. The optional `cpu_cores` sets the Native thread
+budget during calibration and is carried into the server plan.
+
+```sh
+python3 - <<'PY'
+import json
+with open("pipeline.json") as source:
+    config = json.load(source)
+config.update(id="small", compare_replicas=True, cpu_cores=8)
+with open("paired.json", "w") as dest:
+    json.dump(config, dest)
+with open("single.json", "w") as dest:
+    json.dump(dict(models=[dict(id="small", path=config["path"], eager=True)]), dest)
+PY
+target/release/examples/native_checkpoint_probe --pipeline-plan paired.json \
+  > paired.jsonl && tail -1 paired.jsonl > placement.json
+target/release/nxrt serve --models-config single.json --apple-plan placement.json \
+  --drift-metal "$PWD/target/release/libnxrt_ep_drift_plugin.dylib" \
+  --host-ram-limit 16GiB --addr 127.0.0.1:8080
+```
+
+The offline `selected` result compares separate stage threads. For HTTP,
+each worker owns both stages and its own KV. The probe replays every
+matching cut through two Native workers with the same funded prefix
+regions and shared program pool. It checks both token sequences and
+requires every forward on both workers to use the cut. A replay failure
+stops export. The `deployment` result compares these pair medians against
+the faster of one and two whole Drift workers using the same gain margin.
+Timing excludes HTTP and queueing. Only the final line after successful
+completion is the selected plan. A conflicting explicit `--parallel`
+is rejected. Older plans without `workers` retain server defaults.
+
+On M5 Ultra, Qwen2.5 Instruct Q4_0 with 84/78 prompt tokens and 25
+generated tokens per request chose two whole Drift workers for both
+models. These are pair wall times in ms with eight CPU threads.
+The probe uses five timed rounds. HTTP uses the last six of twelve
+pairs, including prefill, with the selected plan and the fastest matching
+partitioned candidate replayed separately.
+
+| Model | Cut | Probe whole pair | Probe split pair | HTTP whole pair | HTTP split pair |
+|---|---:|---:|---:|---:|---:|
+| 0.5B | 3 | 120.6 | 175.0 | 122.5 | 174.2 |
+| 1.5B | 1 | 217.7 | 263.2 | 220.7 | 272.5 |
+
+The 0.5B cut after layer one diverged on prediction 22 of the second
+prompt and was excluded. The 1.5B cut after layer four matched but took
+380.1 ms in the worker probe. For each model all 12 HTTP pairs matched
+the selected plan's text and the partitioned replay logged 602 split
+forwards including startup, with zero whole or ineligible calls.
+
+#### Earlier stage-thread measurements
 
 In the original single-worker baseline experiment on M5 Ultra, using
 Qwen2.5 Instruct Q4_0 and 84/78 prompt tokens
