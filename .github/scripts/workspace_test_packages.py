@@ -545,11 +545,6 @@ CONCRETE_EP_PACKAGES = frozenset(
 )
 BACKEND_NEUTRAL_RUNTIME_PACKAGES = frozenset({"nxrt-tensor", "nxrt-executor"})
 
-# Explicit, shrinking exceptions for legacy boundary violations. A removed edge
-# must be retired here too; new production uses must keep the same boundary.
-ALLOWED_LAYER_DEP_EXCEPTIONS: frozenset[tuple[str, str, str]] = frozenset()
-
-
 def violates_layer_boundary(package: str, section: str, dep: str) -> bool:
     if section != "dev-dependencies":
         if dep == "nxrt-session" and (
@@ -685,34 +680,24 @@ def verify(
     disallowed_edges = extract_disallowed_layer_dep_edges(metadata)
     if simulate_inverted_dep is not None and violates_layer_boundary(*simulate_inverted_dep):
         disallowed_edges.add(simulate_inverted_dep)
-    unexpected_edges = sorted(disallowed_edges - ALLOWED_LAYER_DEP_EXCEPTIONS)
-    stale_exceptions = sorted(ALLOWED_LAYER_DEP_EXCEPTIONS - disallowed_edges)
-    if unexpected_edges or stale_exceptions:
+    if disallowed_edges:
         failed = True
         print("Workspace dependency boundary check failed.", file=sys.stderr)
-        if unexpected_edges:
-            print("Disallowed dependency edge(s):", file=sys.stderr)
-            for pkg, section, dep in unexpected_edges:
-                fixture_hint = (
-                    "; use dev-dependencies for independent test fixtures"
-                    if not violates_layer_boundary(pkg, "dev-dependencies", dep)
-                    else ""
-                )
-                print(f"  - {pkg} ({section}) -> {dep}{fixture_hint}", file=sys.stderr)
-            print(
-                "Keep Session orchestration in the host, share provider contracts below "
-                "concrete providers, access model sources through model I/O, "
-                "and manage device memory through the engine. "
-                "Keep general runtime independent of GenAI policy and product surfaces.",
-                file=sys.stderr,
+        print("Disallowed dependency edge(s):", file=sys.stderr)
+        for pkg, section, dep in sorted(disallowed_edges):
+            fixture_hint = (
+                "; use dev-dependencies for independent test fixtures"
+                if not violates_layer_boundary(pkg, "dev-dependencies", dep)
+                else ""
             )
-        if stale_exceptions:
-            print(
-                "Stale ALLOWED_LAYER_DEP_EXCEPTIONS entry(ies) — remove retired edges:",
-                file=sys.stderr,
-            )
-            for pkg, section, dep in stale_exceptions:
-                print(f"  - {pkg} ({section}) -> {dep}", file=sys.stderr)
+            print(f"  - {pkg} ({section}) -> {dep}{fixture_hint}", file=sys.stderr)
+        print(
+            "Keep Session orchestration in the host, share provider contracts below "
+            "concrete providers, access model sources through model I/O, "
+            "and manage device memory through the engine. "
+            "Keep general runtime independent of GenAI policy and product surfaces.",
+            file=sys.stderr,
+        )
     if failed:
         return 1
     print(
@@ -722,9 +707,7 @@ def verify(
         f"workspace lint coverage ok: {len(packages) - len(LINT_EXEMPT)} linted by "
         f"{len(commands)} clippy invocation(s), {len(LINT_EXEMPT)} lint-exempt"
     )
-    print(
-        f"workspace dependency boundaries ok: {len(disallowed_edges)} allowlisted legacy edge(s)"
-    )
+    print("workspace dependency boundaries ok")
     return 0
 
 
