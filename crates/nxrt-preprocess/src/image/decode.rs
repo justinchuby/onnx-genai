@@ -98,6 +98,11 @@ impl ImageDecodeBudget {
     }
 }
 
+/// Read and bound encoded image dimensions without allocating decoded pixels.
+pub fn encoded_image_dimensions(bytes: &[u8]) -> anyhow::Result<(u32, u32)> {
+    ImageDecodeBudget::new().dimensions(bytes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

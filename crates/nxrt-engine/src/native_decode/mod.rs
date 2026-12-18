@@ -23,6 +23,42 @@ use std::num::NonZeroUsize;
 use std::path::Path;
 use std::sync::Arc;
 
+/// Build a per-owner provider around the decoder's funded host executor.
+/// The placement may share immutable programs, never mutable decoder state.
+pub trait HostPlacement: std::any::Any + std::fmt::Debug + Send + Sync {
+    fn attach(
+        &self,
+        cpu: Arc<dyn nxrt_ep_api::ExecutionProvider>,
+    ) -> anyhow::Result<(
+        Arc<dyn nxrt_ep_api::ExecutionProvider>,
+        Box<dyn HostPlacementRun>,
+    )>;
+}
+
+/// A placement whose lifetime includes every execution using its reservations.
+pub trait HostPlacementRun: Send + Sync {
+    /// Optional shared occupancy for placements combining concurrent rows.
+    fn active_decoders(&self) -> Option<&std::sync::atomic::AtomicUsize> {
+        None
+    }
+    /// Successful cross-worker dispatches performed by this owner.
+    fn paired_dispatches(&self) -> usize {
+        0
+    }
+
+    /// Admit selected regions after optimization, before the first forward.
+    fn commit(
+        &self,
+        graph: &nxrt_ir::Graph,
+        scope: &crate::ProcessorAllocationScope,
+    ) -> anyhow::Result<()>;
+    /// Check the optimized graph before an adaptive trial. A Host route
+    /// with no admitted work at this row count would only run fallback.
+    fn has_prefill_work(&self, graph: &nxrt_ir::Graph, rows: NonZeroUsize) -> anyhow::Result<bool>;
+    /// Freeze the primary owner's placement for independently loaded workers.
+    fn worker_policy(&self) -> Arc<dyn HostPlacement>;
+}
+
 mod backend;
 mod cpu;
 pub(crate) use cpu::NativeCpuVerifyTail;
@@ -42,10 +78,13 @@ pub use external_kv::{NativeDecodeExtent, NativeExternalKvDecoder};
 mod hidden;
 mod io;
 mod shared_state_pool;
+pub(crate) mod split_prefill;
+pub use split_prefill::{HostPrefill, PrefillCost, PrefillLoad, PrefillParticipant};
 mod slot_batch;
 #[cfg(test)]
 mod state_binding_tests;
 mod state_bindings;
+pub(crate) use state_bindings::fixed_multi_slot_partition;
 mod tiered_prefix;
 mod verify_traces;
 use hidden::NativeConditioningOutputs;
@@ -179,6 +218,7 @@ pub struct NativeDecodeSession {
     shared_state_allocator:
         Option<Arc<nxrt_ep_api::abi::shared_tensor::PluginSharedTensorAllocator>>,
     shared_state_pool: Option<shared_state_pool::Pool>,
+    shared_prefix_outputs: bool,
     device_sampler: Option<device_sampler::DeviceLogitsSampler>,
     prefill_progress: Option<crate::decode_loop::PrefillProgressScope>,
     kv_dirty_rows: usize,
@@ -187,8 +227,15 @@ pub struct NativeDecodeSession {
     /// `EngineConfig.native_decode_batch`.
     requested_slot_batch: usize,
     session: InferenceSession,
+    // Release reservations after the session and its bound programs.
+    pub(crate) placement_run: Option<Box<dyn HostPlacementRun>>,
+    prefill_worker: Option<Box<split_prefill::Worker>>,
+    pub(crate) prefill_load: Option<Arc<PrefillParticipant>>,
+    pub(crate) fixed_pipeline: Option<Box<crate::engine::fixed_stage::OnlinePipeline>>,
     resident_plan: Option<resident::ResidentPlan>,
     pub(crate) state_identity: Option<[u8; 32]>,
+    // Pre-optimization identity, independent of EP-specific graph rewrites.
+    pub(crate) fixed_prefix_identity: Option<[u8; 32]>,
     step_inputs: Vec<NativeStepInputBinding>,
     request_bindings: Option<NativeRequestBindings>,
     // These ports are factory-created alongside this exact lowered graph.
@@ -233,7 +280,7 @@ pub struct NativeDecodeSession {
     /// Bounded step-state traces captured during the most recent `2 <= S <= 12`
     /// verify forward for zero-replay partial acceptance rollback.
     last_verify_traces: Option<verify_traces::VerifyStepTraces>,
-    /// Last committed row of `mtp_hidden_state` (`[streams * hidden]`) for Qwen4 MTP / DMTP.
+    /// Last committed row of `mtp_hidden_state` (`[streams * hidden]`) for GGUF MTP / DMTP.
     last_mtp_hidden: Option<Vec<f32>>,
     /// All committed rows `(row_count, flat_f32)` of `mtp_hidden_state` from the
     /// most recent prefill or verify forward (used to sync MTP sidecar KV).
@@ -1329,6 +1376,134 @@ impl NativeDecodeSession {
         Ok(snapshot)
     }
 
+    fn uses_shared_outputs(&self) -> bool {
+        (self.has_plugin_fused || self.shared_prefix_outputs)
+            && self.shared_state_allocator.is_some()
+    }
+
+    /// Allocate this Host prefill session's replacement outputs in the
+    /// decoder's CPU-accessible plugin allocator. Ownership stays with the
+    /// prefill session until a successful prefix transfer.
+    pub fn share_fixed_prefix_outputs_with(&mut self, decoder: &Self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.fixed_prefix_identity.is_some()
+                && self.fixed_prefix_identity == decoder.fixed_prefix_identity
+                && self.fixed_attention_context.is_some()
+                && self.fixed_attention_context == decoder.fixed_attention_context
+                && self.session.device_id().device_type == nxrt_ir::DeviceType::Cpu
+                && !self.has_plugin_fused
+                && self.shared_state_allocator.is_none()
+                && self.semantic_payload_scope.is_some()
+                && self.current_len == 0
+                && decoder.current_len == 0,
+            "shared prefix outputs require a fresh Host prefill and matching fixed-attention decoder"
+        );
+        let allocator = decoder
+            .shared_state_allocator
+            .as_ref()
+            .filter(|a| a.is_host_accessible())
+            .context("decode plugin must provide a Host-accessible shared allocator")?;
+        anyhow::ensure!(
+            self.state_bindings.replacements().all(|name| self
+                .state_bindings
+                .get(name)
+                .and_then(|state| state.shared_output_shape(0, allocator))
+                .is_some()),
+            "shared allocator cannot represent all fixed prefix outputs"
+        );
+        self.shared_state_allocator = Some(allocator.clone());
+        self.shared_prefix_outputs = true;
+        Ok(())
+    }
+
+    /// Transfer a committed, unpadded fixed-attention prefix into a reset
+    /// decoder of the same imported program. Both sessions retain their own
+    /// executors. Tensor buffers and allocation credits travel together.
+    pub fn transfer_fixed_prefix_to(&mut self, next: &mut Self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.fixed_prefix_identity.is_some()
+                && self.fixed_prefix_identity == next.fixed_prefix_identity
+                && self.fixed_attention_context.is_some()
+                && self.fixed_attention_context == next.fixed_attention_context
+                && self.present_to_past == next.present_to_past
+                && self.conditioning_outputs == next.conditioning_outputs,
+            "prefix handoff requires identical fixed-attention programs, weights, ports and capacity"
+        );
+        anyhow::ensure!(
+            self.current_len > 0 && next.current_len == 0,
+            "prefix handoff requires a nonempty source and a reset destination"
+        );
+        if self.shared_prefix_outputs {
+            anyhow::ensure!(
+                self.shared_state_allocator
+                    .as_ref()
+                    .zip(next.shared_state_allocator.as_ref())
+                    .is_some_and(|(source, destination)| Arc::ptr_eq(source, destination)),
+                "transfer the prefix to the decoder that supplied its shared allocator"
+            );
+        }
+        for session in [&mut *self, &mut *next] {
+            session.session.ensure_original_host_arena()?;
+            anyhow::ensure!(
+                session.requested_slot_batch <= 1
+                    && session.cuda.is_none()
+                    && !session.has_resident_plan(),
+                "prefix handoff requires single-sequence Host storage"
+            );
+            anyhow::ensure!(
+                session.cpu_kv.is_none()
+                    && session.compact_gqa.is_empty()
+                    && session.prefix_window.is_none()
+                    && session.compressed_state.is_empty(),
+                "prefix handoff cannot move auxiliary KV. Use only invariant replacement ports"
+            );
+            anyhow::ensure!(
+                session.parameter_inputs.is_empty()
+                    && !session.has_request_static_inputs()
+                    && session.conditioning_identity.is_none(),
+                "prefix handoff requires token-only input without adapters or request bindings"
+            );
+            anyhow::ensure!(
+                !session.has_semantic_node_state()?,
+                "prefix handoff cannot transfer private node state. Retain the original decoder"
+            );
+            session.past.require_host_completion()?;
+            anyhow::ensure!(
+                !session.past.is_empty()
+                    && session.past.len() == session.state_bindings.replacements().count()
+                    && session.past.len() == session.present_to_past.len()
+                    && session.past.has_exclusive_entries(),
+                "prefix handoff requires exclusive fixed replacement state. Release snapshots first"
+            );
+            for name in session.state_bindings.replacements() {
+                let binding = session
+                    .state_bindings
+                    .get(name)
+                    .context("missing fixed state binding")?;
+                let tensor = session
+                    .past
+                    .get(name)
+                    .context("missing fixed state payload")?;
+                anyhow::ensure!(
+                    binding.is_zero_seed()
+                        && tensor.dtype == binding.dtype()
+                        && tensor.shape == binding.seed_shape()
+                        && tensor.layout.is_contiguous(&tensor.shape)
+                        && Arc::strong_count(tensor) == 1
+                        && Arc::weak_count(tensor) == 0,
+                    "prefix handoff requires an exclusive contiguous fixed KV tensor for {name}"
+                );
+            }
+        }
+        // No fallible operation after this point. Exchange the destination's
+        // empty seed for the live prefix without retaining a second tensor Arc.
+        std::mem::swap(&mut self.last_conditioning, &mut next.last_conditioning);
+        std::mem::swap(&mut self.past, &mut next.past);
+        std::mem::swap(&mut self.current_len, &mut next.current_len);
+        std::mem::swap(&mut self.kv_dirty_rows, &mut next.kv_dirty_rows);
+        Ok(())
+    }
+
     pub(crate) fn snapshot_past(&mut self) -> anyhow::Result<NativePastSnapshot> {
         self.snapshot_past_with_purpose(NativeSnapshotPurpose::Independent)
     }
@@ -2259,7 +2434,7 @@ impl NativeDecodeSession {
     }
 
     /// Always execute a greedy forward with explicit per-step activation inputs
-    /// (such as `hidden_states` for Qwen4 MTP), returning the last-row argmax
+    /// (such as `hidden_states` for GGUF MTP), returning the last-row argmax
     /// token without copying full vocabulary logits on Host/Plugin backends.
     pub(crate) fn decode_greedy_with_step_inputs(
         &mut self,
@@ -2359,6 +2534,7 @@ impl NativeDecodeSession {
             );
         }
         if !accepted_tokens.is_empty()
+            && self.has_verify_trace_outputs()
             && self.try_commit_verify_traces(snapshot, base_len, accepted_tokens)?
         {
             return Ok(());
@@ -3373,6 +3549,19 @@ impl NativeDecodeSession {
                 self.invocation_sequence_rows(token_ids, step_inputs)?,
             )?;
         }
+        if step_inputs.is_empty()
+            && !matches!(purpose, cpu::NativeCpuForwardPurpose::HistoricalReplay(_))
+            && self.route_prefill(token_ids.len())
+        {
+            let mode = if matches!(purpose, cpu::NativeCpuForwardPurpose::NextToken) {
+                split_prefill::Output::LastLogits
+            } else {
+                split_prefill::Output::AllLogits
+            };
+            return self.run_prefill(token_ids.len(), mode, |worker| {
+                worker.decode_with_cpu_purpose(token_ids, 0, &[], purpose)
+            });
+        }
         // A step input belongs to specific token positions, so it can only be
         // chunked when its leading sequence axis matches this step's tokens
         // (an `inputs_embeds` prefill is exactly that: one row per token). A
@@ -3680,7 +3869,7 @@ impl NativeDecodeSession {
         self.last_mtp_hidden = None;
         self.last_mtp_hidden_rows = None;
         self.last_tap_features = None;
-        if !(self.has_plugin_fused && self.shared_state_allocator.is_some()) {
+        if !self.uses_shared_outputs() {
             self.shared_state_pool = None;
         }
         self.cpu_step_cache.clear();
@@ -3807,7 +3996,7 @@ impl NativeDecodeSession {
             self.last_mtp_hidden = None;
             self.last_mtp_hidden_rows = None;
             self.last_tap_features = None;
-            if !(self.has_plugin_fused && self.shared_state_allocator.is_some()) {
+            if !self.uses_shared_outputs() {
                 self.shared_state_pool = None;
             }
             self.cpu_step_cache.clear();
@@ -4500,6 +4689,12 @@ impl NativeDecodeSession {
             self.target_verification == nxrt_metadata::TargetVerification::PrefixEquivalent
                 && !self.has_semantic_node_state()?,
         )
+    }
+
+    pub(crate) fn gguf_mtp_target_is_admitted(&mut self) -> anyhow::Result<bool> {
+        Ok(self.has_mtp_hidden_output()
+            && (self.has_verify_trajectories() || self.supports_past_snapshots())
+            && self.batch_verification_is_admitted()?)
     }
 }
 

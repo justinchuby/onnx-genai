@@ -313,6 +313,45 @@ fn packed_quantized_swiglu(ctx: &mut InferenceContext) -> Result<(), ShapeInferE
         });
     }
     *last = DimExpr::constant(n);
+    if ctx.node.op_type == "RmsNormalizedBlockQuantizedSwiGLUResidual"
+        && (!has_down
+            || k != n
+            || ctx.node.inputs().len() != 5
+            || ctx.node.inputs()[4].is_none()
+            || ctx
+                .node
+                .attr("rms_epsilon")
+                .and_then(Attribute::as_float)
+                .is_none()
+            || dtype != DataType::Float32
+            || ctx.input_dtype(4).is_some_and(|d| d != dtype)
+            || ctx.input_shape(4).is_some_and(|scale| {
+                scale.len() != 1 || scale[0].as_const().is_some_and(|v| v != k)
+            }))
+    {
+        return Err(ShapeInferError::Invalid {
+            op:ctx.node.op_type.clone(),
+            detail:"expected matching F32 residual width, down projection, rms_epsilon and a rank-one F32 scale".into(),
+        });
+    }
+    if ctx.node.op_type == "BlockQuantizedSwiGLUResidual"
+        && (!has_down
+            || ctx.node.inputs().len() != 5
+            || ctx.node.inputs()[4].is_none()
+            || dtype != DataType::Float32
+            || ctx.input_dtype(4).is_some_and(|d| d != dtype)
+            || ctx.input_shape(4).is_some_and(|skip| {
+                skip.len() != shape.len()
+                    || skip.iter().zip(&shape).any(
+                        |(a, b)| matches!((a.as_const(),b.as_const()),(Some(x),Some(y)) if x!=y),
+                    )
+            }))
+    {
+        return Err(ShapeInferError::Invalid {
+            op: ctx.node.op_type.clone(),
+            detail: "expected a down projection and matching Float32 residual in input 4, without broadcasting".into(),
+        });
+    }
     ctx.set_output(0, dtype, shape);
     Ok(())
 }
@@ -1822,6 +1861,18 @@ pub fn register(reg: &mut InferenceRegistry) {
         "BlockQuantizedMultiMatMul",
         1,
         packed_quantized_multi_matmul,
+    );
+    reg.register(
+        "pkg.nxrt._private",
+        "RmsNormalizedBlockQuantizedSwiGLUResidual",
+        1,
+        packed_quantized_swiglu,
+    );
+    reg.register(
+        "pkg.nxrt._private",
+        "BlockQuantizedSwiGLUResidual",
+        1,
+        packed_quantized_swiglu,
     );
     reg.register(
         "pkg.nxrt._private",

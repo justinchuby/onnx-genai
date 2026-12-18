@@ -644,6 +644,10 @@ impl OutputSelection<'_> {
     }
 }
 
+/// Cap the per-worker idle allocation and cold reservation at 256 KiB.
+/// Only envelope slots are reused. Payload ownership ends with consumption.
+pub(super) const CACHED_PUBLICATIONS: usize = (256 * 1024) / size_of::<WorkflowOutputPublication>();
+
 pub(crate) struct OutputPublicationJournal {
     transaction: TurnTransactionId,
     publication_mode: TurnPublicationMode,
@@ -660,6 +664,23 @@ pub(crate) struct OutputPublicationJournal {
 }
 
 impl OutputPublicationJournal {
+    /// Plan for one envelope per generated token before the first forward.
+    /// Other authored outputs still grow on demand. Aborts drop the journal.
+    #[cfg(feature = "native-backend")]
+    pub(crate) fn prepare_stream_storage(
+        &mut self,
+        storage: &mut Vec<WorkflowOutputPublication>,
+        max_tokens: usize,
+    ) -> Result<()> {
+        ensure!(
+            storage.is_empty() && self.publications.is_empty(),
+            "stream publication storage contains live envelopes; clear the prior response before starting a new journal"
+        );
+        std::mem::swap(&mut self.publications, storage);
+        self.publications.try_reserve_exact(max_tokens.min(CACHED_PUBLICATIONS))
+            .context("reserve streaming publication slots before generation; reduce max_new_tokens or free host memory")
+    }
+
     /// Only the cold-admitted selected PCM participant owns this partition.
     /// Ordinary response journals retain their aggregate materialized outputs.
     pub(crate) fn is_partition_output(&self, output: &str) -> bool {
@@ -1340,6 +1361,29 @@ mod tests {
     use super::*;
     use crate::pipeline::TurnTransaction;
     use proptest::prelude::*;
+
+    #[cfg(feature = "native-backend")]
+    #[test]
+    fn stream_storage_caps_the_hint_and_never_overwrites_live_envelopes() -> Result<()> {
+        let mut workflow = revision_workflow(nxrt_metadata::WorkflowPublicationMode::CommitOnly);
+        workflow.outputs.get_mut("answer").unwrap().family = WorkflowOutputFamily::Materialized;
+        let mut journal = OutputPublicationJournal::new(
+            TurnTransactionId(10),
+            &workflow,
+            BTreeMap::new(),
+            &fixture_scope(),
+        )?;
+        let mut storage = Vec::new();
+        journal.prepare_stream_storage(&mut storage, usize::MAX)?;
+        assert_eq!(journal.publications.capacity(), CACHED_PUBLICATIONS);
+        let ptr = journal.publications.as_ptr();
+        journal.publish("answer", None, &WorkflowEmitMode::Replace, Some(value(7)))?;
+        assert!(journal.prepare_stream_storage(&mut storage, 1).is_err());
+        assert_eq!(journal.publications.as_ptr(), ptr);
+        assert_eq!(journal.publications.len(), 1);
+        assert!(storage.is_empty());
+        Ok(())
+    }
 
     #[test]
     fn selected_output_turns_keep_complement_private_and_continue_committed_event_cursor()

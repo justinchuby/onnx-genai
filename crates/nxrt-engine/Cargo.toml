@@ -63,6 +63,7 @@ name = "native_cuda_default_off_state_capture_gpu"
 required-features = ["native-cuda"]
 
 [features]
+ane = ["native-backend", "dep:nxrt-ep-ane"]
 # Deterministic observation of actual interpreted/speculative selection; no output substitution.
 workflow-test-support = []
 default = ["cuda-13000", "native-backend"]
@@ -183,6 +184,12 @@ tempfile = "3"
 # dependency graph via memmap2/tokio, and its `struct statvfs` is defined
 # per-platform upstream -- hand-declaring it got the macOS field widths wrong.
 libc = "0.2"
+
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
+nxrt-ep-ane = { path = "../nxrt-ep-ane", version = "=0.1.0-dev.8", optional = true }
+
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dev-dependencies]
+nxrt-ep-ane = { path = "../nxrt-ep-ane" }
 
 [dev-dependencies]
 nxrt-ep-qnn = { workspace = true }

@@ -8,6 +8,8 @@
 //! - Logit processors (sampling)
 //! - Speculative decoding (acceleration)
 
+#[cfg(all(feature = "ane", target_os = "macos", target_arch = "aarch64"))]
+pub mod apple;
 mod context_limit;
 pub use context_limit::ContextLimitError;
 pub(crate) mod batched;

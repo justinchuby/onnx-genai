@@ -21,6 +21,8 @@ pub struct GgufImportPolicy {
     /// Explicit original JSON sources consumed by a paired source frontend.
     /// Keys name semantic source roles, never files discovered beside weights.
     pub auxiliary_configs: std::collections::BTreeMap<String, std::path::PathBuf>,
+    /// Request a fixed-capacity unpadded dense attention graph.
+    pub fixed_attention: bool,
     pub kv_storage: ImportedKvStorage,
     pub graph_bytes: NonZeroUsize,
     pub header_bytes: NonZeroUsize,
@@ -33,6 +35,7 @@ impl Default for GgufImportPolicy {
         Self {
             hf_config: None,
             auxiliary_configs: Default::default(),
+            fixed_attention: false,
             kv_storage: ImportedKvStorage::Float32,
             graph_bytes: NonZeroUsize::new(1024 * 1024).unwrap(),
             header_bytes: DEFAULT_GGUF_HEADER_BYTES,

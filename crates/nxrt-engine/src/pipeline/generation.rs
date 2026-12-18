@@ -1742,12 +1742,40 @@ pub(crate) fn verify_emitted_tokens(
     cursor: &super::WorkflowGenerationCursor,
     committed: &[crate::TokenId],
 ) -> anyhow::Result<()> {
-    let emitted = cursor
-        .emitted_tokens(runtime)?
-        .into_iter()
-        .map(|token| u32::try_from(token).context("the workflow emitted a token outside uint32"))
-        .collect::<anyhow::Result<Vec<_>>>()?;
-    assert_streams_agree("tokens", &emitted, committed)
+    let Some(value) = cursor.emitted_token_value(runtime)? else {
+        return assert_streams_agree("tokens", &[], committed);
+    };
+    verify_token_value(value, committed)
+}
+
+fn verify_token_value(value: &Value, committed: &[crate::TokenId]) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        value.dtype() == DataType::Int64,
+        "workflow token output has dtype {:?}; emit Int64 token IDs to match the decoder",
+        value.dtype()
+    );
+    // Raw storage may be unaligned. Compare every position, including the
+    // previously committed prefix, without materializing either token vector.
+    let bytes = value.as_raw_bytes()?;
+    let (tokens, _) = bytes.as_chunks::<8>();
+    anyhow::ensure!(
+        tokens.len() == committed.len(),
+        "workflow emitted {} tokens but the decode core committed {}; emit exactly one token per committed position",
+        tokens.len(),
+        committed.len()
+    );
+    for (i, (word, &expected)) in tokens.iter().zip(committed).enumerate() {
+        let token = u32::try_from(i64::from_ne_bytes(*word)).with_context(|| {
+            format!(
+                "the workflow emitted a token outside uint32 at position {i}; emit a valid token ID"
+            )
+        })?;
+        anyhow::ensure!(
+            token == expected,
+            "workflow emitted token {token} at position {i} while the decode core committed {expected}; emit the selected token at each position"
+        );
+    }
+    Ok(())
 }
 
 pub(super) fn assert_streams_agree(
@@ -2207,6 +2235,22 @@ fn walk_steps(steps: &[WorkflowStep]) -> Vec<&WorkflowStep> {
     let mut collected = Vec::new();
     collect(steps, &mut collected);
     collected
+}
+
+#[cfg(test)]
+#[test]
+fn token_verification_checks_the_full_stream_without_truncating_ids() -> anyhow::Result<()> {
+    let ids = [0, u32::MAX, 9];
+    let value = Value::from_slice_i64(&ids.map(i64::from), &[1, 3])?;
+    verify_token_value(&value, &ids)?;
+    assert!(verify_token_value(&value, &[1, u32::MAX, 9]).is_err());
+    assert!(verify_token_value(&value, &ids[..2]).is_err());
+    for invalid in [-1, i64::from(u32::MAX) + 1] {
+        let value = Value::from_slice_i64(&[invalid], &[1])?;
+        assert!(verify_token_value(&value, &[invalid as u32]).is_err());
+    }
+    assert!(verify_token_value(&Value::from_slice_f32(&[0.0], &[1])?, &[0]).is_err());
+    verify_token_value(&Value::from_slice_i64(&[], &[0])?, &[])
 }
 
 #[cfg(test)]

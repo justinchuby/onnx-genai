@@ -86,6 +86,7 @@ members = [
     "crates/nxrt-ep-shared-mock-plugin",
     "crates/nxrt-ep-amdgpu-plugin",
     "crates/nxrt-ep-drift-plugin",
+    "crates/nxrt-ep-ane",
     "crates/nxrt-mldrift-sys",
     # Test-only helper crate (publish = false): real-ORT + cdylib discovery.
     "crates/nxrt-ort-testkit",

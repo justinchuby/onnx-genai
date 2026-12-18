@@ -66,8 +66,80 @@ pub(super) struct PreparedAudioGeometry {
 pub struct ImageInputContract {
     pub encoded_input: &'static str,
     pub insertion_input: &'static str,
-    pub feature_positions: usize,
     pub context_limit: usize,
+    geometry: ImageFeatureGeometry,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum ImageFeatureGeometry {
+    #[cfg_attr(not(feature = "native-backend"), allow(dead_code))]
+    Fixed(usize),
+    #[cfg(feature = "native-backend")]
+    Unpadded(nxrt_mobius::gguf::clip::UnpaddedImageContract),
+}
+
+impl ImageInputContract {
+    #[cfg(feature = "native-backend")]
+    pub(super) fn paired(
+        feature_positions: usize,
+        context_limit: usize,
+        unpadded: Option<nxrt_mobius::gguf::clip::UnpaddedImageContract>,
+    ) -> Self {
+        Self {
+            encoded_input: "image.encoded",
+            insertion_input: "image.insert_at",
+            context_limit,
+            geometry: unpadded.map_or(
+                ImageFeatureGeometry::Fixed(feature_positions),
+                ImageFeatureGeometry::Unpadded,
+            ),
+        }
+    }
+
+    /// Place the projector's lexical end marker after its last feature row.
+    pub fn suffix_with_end_marker<'a>(&self, suffix: &'a str) -> std::borrow::Cow<'a, str> {
+        #[cfg(feature = "native-backend")]
+        if let ImageFeatureGeometry::Unpadded(profile) = self.geometry
+            && let Some(marker) = profile.end_marker
+            && !suffix.starts_with(marker)
+        {
+            return std::borrow::Cow::Owned(format!("{marker}{suffix}"));
+        }
+        std::borrow::Cow::Borrowed(suffix)
+    }
+
+    /// Returns a count known before retrieving the image, if its grid is fixed.
+    pub fn fixed_feature_positions(&self) -> Option<usize> {
+        match self.geometry {
+            ImageFeatureGeometry::Fixed(positions) => Some(positions),
+            #[cfg(feature = "native-backend")]
+            ImageFeatureGeometry::Unpadded(_) => None,
+        }
+    }
+
+    /// Projected rows for the actual admitted image geometry, including separators.
+    pub fn feature_positions_for(&self, encoded: &[u8]) -> anyhow::Result<usize> {
+        let _ = encoded;
+        match self.geometry {
+            ImageFeatureGeometry::Fixed(positions) => Ok(positions),
+            #[cfg(feature = "native-backend")]
+            ImageFeatureGeometry::Unpadded(profile) => {
+                use nxrt_preprocess::image::{ImageGridPlan, encoded_image_dimensions};
+                let plan = ImageGridPlan::for_longest_edge_resize(
+                    encoded_image_dimensions(encoded)?,
+                    profile.patch_size,
+                    profile.merge_size,
+                    profile.max_edge,
+                )?;
+                Ok(plan.merged_feature_count()
+                    + if profile.row_break {
+                        plan.merged_grid().1 - 1
+                    } else {
+                        0
+                    })
+            }
+        }
+    }
 }
 
 /// A resolved model source. Its private imported product keeps the original
@@ -248,7 +320,7 @@ impl PreparedModel {
         for (port, axis, extent) in dimensions {
             builder = builder.dimension_override(port, *axis, *extent);
         }
-        let decoder =
+        let mut decoder =
             crate::native_decode::NativeDecodeSession::from_session_with_cuda_options_and_io(
                 builder
                     .build()
@@ -260,6 +332,9 @@ impl PreparedModel {
                 Some(io),
                 Some(scope),
             )?;
+        if imported.fixed_attention && dimensions.is_empty() {
+            decoder.fixed_prefix_identity = Some(imported.identity);
+        }
         self.checkpoint(ModelLoadPhase::PublishModel)?;
         Ok(decoder)
     }
@@ -394,17 +469,8 @@ impl PreparedModel {
 
     pub fn image_input_contract(&self) -> Option<ImageInputContract> {
         #[cfg(feature = "native-backend")]
-        if let Some((feature_positions, context_limit)) = self
-            .imported
-            .as_ref()
-            .and_then(|imported| imported.image_geometry)
-        {
-            return Some(ImageInputContract {
-                encoded_input: "image.encoded",
-                insertion_input: "image.insert_at",
-                feature_positions,
-                context_limit,
-            });
+        if let Some(imported) = &self.imported {
+            return imported.image_geometry;
         }
         None
     }
@@ -425,6 +491,13 @@ impl PreparedModel {
         }
         Ok(())
     }
+    /// Identity of the prepared program, tokenizer, metadata and original
+    /// sources. Reuse the digest computed during import for placement checks.
+    #[cfg(feature = "native-backend")]
+    pub fn import_identity(&self) -> Option<[u8; 32]> {
+        self.import().map(|source| source.identity)
+    }
+
     pub fn is_imported(&self) -> bool {
         #[cfg(feature = "native-backend")]
         {
@@ -533,8 +606,9 @@ impl PreparedModel {
                     imported.effective_context
                 );
                 ensure!(
-                    self.imported.as_ref().unwrap().kv_storage == config.gguf_import.kv_storage,
-                    "prepared GGUF KV storage differs from the load policy; prepare a fresh capability for the new graph storage rather than reusing stale generated metadata"
+                    imported.kv_storage == config.gguf_import.kv_storage
+                        && imported.fixed_attention == config.gguf_import.fixed_attention,
+                    "prepared GGUF KV storage or attention layout differs from the load policy; prepare a fresh capability for the new graph storage rather than reusing stale generated metadata"
                 );
             }
             #[cfg(not(feature = "native-backend"))]
@@ -730,15 +804,17 @@ pub(crate) struct PreparedImport {
     // Preserve the admitted request spelling alongside the canonical source.
     // Later workers compare known paths without reopening a replaced/unlinked file.
     pub(super) companion_selection: Option<GgufSourceSelection>,
-    pub(super) image_geometry: Option<(usize, usize)>,
+    pub(super) image_geometry: Option<ImageInputContract>,
     pub(super) audio_geometry: Option<PreparedAudioGeometry>,
+    fixed_attention: bool,
+    pub(super) residuals: Vec<nxrt_ir::ValueId>,
     kv_storage: super::ImportedKvStorage,
     pub(super) source_context: usize,
     pub(super) effective_context: usize,
     /// Ordered trunk layer indices actually exported in `hidden_tap_features`.
     pub(crate) exported_tap_layers: Vec<usize>,
     build_options: nxrt_mobius::gguf::BuildOptions,
-    onnx_load_limits: nxrt_loader::OnnxLoadLimits,
+    pub(super) onnx_load_limits: nxrt_loader::OnnxLoadLimits,
     // Placement is resolved once against the actual preparation options. A
     // later worker must not re-probe a changed environment or accelerator.
     pub(super) device: crate::NativeDecodeDevice,
@@ -1037,6 +1113,17 @@ impl PreparedImport {
         };
         let module = gguf::resolve(&group, options, decoder_config)
             .context("resolve original GGUF semantic roles once")?;
+        if policy.fixed_attention {
+            ensure!(
+                sequence_source == nxrt_metadata::SequenceInputKind::TokenIds
+                    && module.supports_attention_mask()
+                    && module.decision_config().is_none()
+                    && config.mmproj.is_none()
+                    && config.context_limit.is_some()
+                    && config.native_decode_batch.unwrap_or(1) == 1,
+                "fixed attention needs an explicit context limit and a single token-only decoder without a companion. Disable fixed attention or supply a supported input"
+            );
+        }
         let source_context = module.source_context();
         let logits_indices = (sequence_source == nxrt_metadata::SequenceInputKind::TokenIds
             && module.supports_logits_indices())
@@ -1112,6 +1199,8 @@ impl PreparedImport {
                 planning,
                 mapping,
                 identity,
+                fixed_attention: policy.fixed_attention,
+                residuals: Vec::new(),
                 kv_storage: policy.kv_storage,
                 source_context,
                 effective_context,
@@ -1187,6 +1276,8 @@ impl PreparedImport {
                 planning,
                 mapping,
                 identity,
+                fixed_attention: policy.fixed_attention,
+                residuals: Vec::new(),
                 kv_storage: policy.kv_storage,
                 source_context,
                 effective_context,
@@ -1208,7 +1299,7 @@ impl PreparedImport {
                 options.max_inline_bytes,
             ))
         .then_some("valid_tokens");
-        let export_mtp_hidden = valid_tokens.is_some()
+        let export_mtp_hidden = (valid_tokens.is_some() || module.supports_unpadded_mtp_hidden())
             && (config.speculative_pool.needs_mtp_hidden()
                 || matches!(
                     config.speculative_mode,
@@ -1294,25 +1385,31 @@ impl PreparedImport {
             }
         }
         let hidden_tap_layers: &[usize] = &union_taps;
-        let mut product = module
-            .build_with_attention_mask_and_hybrid_extras(
-                sequence_source,
-                nxrt_mobius::builder::Limits {
-                    max_nodes: options.max_nodes,
-                    max_inline_bytes: options.max_inline_bytes,
-                },
-                logits_indices,
-                attention_mask,
-                valid_tokens,
-                fixed_qsa,
-                fixed_sparse_qsa,
-                gguf::HybridExportExtras {
-                    export_mtp_hidden,
-                    hidden_tap_layers,
-                    export_verify_trajectories,
-                },
-            )
-            .context("construct the actual Native task graph from the admitted GGUF source")?;
+        let limits = nxrt_mobius::builder::Limits {
+            max_nodes: options.max_nodes,
+            max_inline_bytes: options.max_inline_bytes,
+        };
+        let (mut product, residuals) = if policy.fixed_attention {
+            module.build_fixed_attention_with_residuals(limits, logits_indices)
+        } else {
+            module
+                .build_with_attention_mask_and_hybrid_extras(
+                    sequence_source,
+                    limits,
+                    logits_indices,
+                    attention_mask,
+                    valid_tokens,
+                    fixed_qsa,
+                    fixed_sparse_qsa,
+                    gguf::HybridExportExtras {
+                        export_mtp_hidden,
+                        hidden_tap_layers,
+                        export_verify_trajectories,
+                    },
+                )
+                .map(|model| (model, Vec::new()))
+        }
+        .context("construct the actual Native task graph from the admitted GGUF source")?;
         let effective_context = product.max_sequence_length;
         drop(module); // The task owns its graph/constants; release construction scratch before companion preparation.
         checkpoint(ModelLoadPhase::BuildGraph)?;
@@ -1471,6 +1568,8 @@ impl PreparedImport {
             planning,
             mapping,
             identity,
+            residuals,
+            fixed_attention: policy.fixed_attention,
             kv_storage: policy.kv_storage,
             source_context,
             effective_context,

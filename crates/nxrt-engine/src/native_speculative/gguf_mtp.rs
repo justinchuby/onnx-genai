@@ -1,10 +1,7 @@
-//! Qwen4Exp Native Multi-Token Prediction (MTP) sidecar runner.
+//! Native Multi-Token Prediction (MTP) sidecar runner.
 //!
-//! Loads a standalone Qwen4Exp MTP sidecar GGUF (such as
-//! `mtp-Qwen4-35B-A3B-Q8_0.gguf`, 32 tensors, 1 non-recurrent QSA + MoE block)
-//! onto the same `NativeDecodeDevice` (Drift Metal / CPU) as the trunk and
-//! executes the exact `qwen4exp.cpp` / `common_speculative_impl_draft_mtp`
-//! protocol:
+//! Loads a GGUF draft onto the same native device as the target and shares
+//! the hidden-state protocol across admitted draft architectures:
 //!   - `prefill(prompt, H_tgt[0..n])`: feeds `(prompt, [0, H_0, ..., H_{n-2}])`
 //!     at positions `0..n-1` and retains `pending_h = H_{n-1}`.
 //!   - `draft(anchor, base_pos, k)`: runs `k` single-token `S=1` forwards
@@ -29,7 +26,7 @@ use crate::engine::{EngineResourceGovernor, GgufImportPolicy, ImportedKvStorage}
 use crate::native_decode::{NativeDecodeLoadOptions, NativeDecodeSession, RecurrentStateSnapshot};
 use crate::native_model_source::NativeModelSource;
 
-pub(crate) struct Qwen4MtpRunner {
+pub(crate) struct GgufMtpRunner {
     path: PathBuf,
     hidden_width: usize,
     session: NativeDecodeSession,
@@ -46,10 +43,11 @@ pub(crate) struct Qwen4MtpRunner {
     _sources: Vec<nxrt_loader::AdmittedWeightSource>,
 }
 
-impl Qwen4MtpRunner {
+impl GgufMtpRunner {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn load_from_gguf(
         path: &Path,
+        target_sources: &[nxrt_loader::AdmittedWeightSource],
         device: crate::NativeDecodeDevice,
         context_limit: Option<NonZeroUsize>,
         kv_storage: ImportedKvStorage,
@@ -68,14 +66,14 @@ impl Qwen4MtpRunner {
             &control,
             "mtp-sidecar.gguf",
         )
-        .with_context(|| format!("admit Qwen4 MTP sidecar GGUF '{}'", path.display()))?;
+        .with_context(|| format!("admit MTP sidecar GGUF '{}'", path.display()))?;
         let group = nxrt_loader::AdmittedGgufGroup::from_sources(
             &sources,
             policy.max_shards.get(),
             policy.header_bytes.get(),
             || Ok(()),
         )
-        .with_context(|| format!("index Qwen4 MTP sidecar GGUF '{}'", path.display()))?;
+        .with_context(|| format!("index MTP sidecar GGUF '{}'", path.display()))?;
 
         let cache_dtype = match kv_storage {
             ImportedKvStorage::Float32 => DataType::Float32,
@@ -92,16 +90,14 @@ impl Qwen4MtpRunner {
             max_nodes: onnx_load_limits.expanded_nodes.get(),
             max_inline_bytes: policy.graph_bytes.get(),
         };
-        let fixed_qsa = matches!(&device, crate::NativeDecodeDevice::Plugin { .. });
-        let fixed_sparse_qsa = fixed_qsa;
-        let product = mobius_gguf::build_qwen4_mtp_sidecar(
+        let product = crate::engine::gguf_sources::build_mtp_sidecar(
             &group,
+            target_sources,
             options,
-            Some("logits_indices"),
-            fixed_qsa,
-            fixed_sparse_qsa,
+            policy,
+            matches!(&device, crate::NativeDecodeDevice::Plugin { .. }),
         )
-        .with_context(|| format!("build Qwen4 MTP sidecar graph from '{}'", path.display()))?;
+        .with_context(|| format!("build MTP sidecar graph from '{}'", path.display()))?;
 
         // Infer `hidden_width` (`streams * hidden`, 8192 for Qwen4-35B-A3B)
         // directly from the graph's `hidden_states` input shape `[1, S, W]`.
@@ -115,7 +111,7 @@ impl Qwen4MtpRunner {
                     .then(|| v.shape().get(2).and_then(|d| d.as_static()))
                     .flatten()
             })
-            .context("Qwen4 MTP sidecar graph missing static hidden_states width")?;
+            .context("MTP sidecar graph missing static hidden_states width")?;
 
         let keyed_files = group.keyed_files();
         let ordered_sources = group
@@ -156,13 +152,13 @@ impl Qwen4MtpRunner {
                 decode_batch: None,
             },
         )
-        .with_context(|| format!("load Qwen4 MTP sidecar session from '{}'", path.display()))?;
+        .with_context(|| format!("load MTP sidecar session from '{}'", path.display()))?;
 
         tracing::info!(
             path = %path.display(),
             hidden_width,
             max_len,
-            "loaded Qwen4 Native MTP sidecar into proposer pool"
+            "loaded Native MTP sidecar into proposer pool"
         );
 
         Ok(Self {
@@ -209,7 +205,7 @@ impl Qwen4MtpRunner {
         }
         if trunk_hidden_rows.len() != n * w {
             bail!(
-                "Qwen4 MTP prefill hidden size mismatch: got {} floats for {n} tokens * {w}",
+                "GGUF MTP prefill hidden size mismatch: got {} floats for {n} tokens * {w}",
                 trunk_hidden_rows.len()
             );
         }
@@ -322,7 +318,7 @@ impl Qwen4MtpRunner {
         let w = self.hidden_width;
         if trunk_hidden_row.len() != w {
             bail!(
-                "Qwen4 MTP observe_plain_step hidden width {} != expected {w}",
+                "GGUF MTP observe_plain_step hidden width {} != expected {w}",
                 trunk_hidden_row.len()
             );
         }
@@ -349,11 +345,11 @@ impl Qwen4MtpRunner {
         let w = self.hidden_width;
         let refresh_len = self.pending_refresh_tokens.len();
         let expected_cursor = base_pos.checked_sub(refresh_len).with_context(|| {
-            format!("Qwen4 MTP refresh_len ({refresh_len}) exceeds target base_pos ({base_pos})")
+            format!("GGUF MTP refresh_len ({refresh_len}) exceeds target base_pos ({base_pos})")
         })?;
         if self.session.current_len() != expected_cursor {
             bail!(
-                "Qwen4 MTP KV cursor {} diverged from expected cursor {expected_cursor} (base_pos={base_pos}, refresh_len={refresh_len})",
+                "GGUF MTP KV cursor {} diverged from expected cursor {expected_cursor} (base_pos={base_pos}, refresh_len={refresh_len})",
                 self.session.current_len()
             );
         }
@@ -384,7 +380,7 @@ impl Qwen4MtpRunner {
         let first_h = self
             .session
             .last_mtp_hidden()
-            .context("Qwen4 MTP draft step 0 omitted mtp_hidden_state output")?
+            .context("GGUF MTP draft step 0 omitted mtp_hidden_state output")?
             .to_vec();
         let first_hidden = first_h.clone();
         draft_tokens.push(first_tok);
@@ -398,7 +394,7 @@ impl Qwen4MtpRunner {
                 let snap = self
                     .session
                     .snapshot_recurrent_state()
-                    .context("snapshot Qwen4 MTP sparse QSA state before speculative draft")?;
+                    .context("snapshot GGUF MTP sparse QSA state before speculative draft")?;
                 self.sparse_snapshot = Some(snap);
             }
             let h_tensor = Tensor::from_f32(&[1, 1, w], &cur_h)?;
@@ -410,7 +406,7 @@ impl Qwen4MtpRunner {
             let next_h = self
                 .session
                 .last_mtp_hidden()
-                .context("Qwen4 MTP draft step omitted mtp_hidden_state output")?
+                .context("GGUF MTP draft step omitted mtp_hidden_state output")?
                 .to_vec();
             draft_tokens.push(next_tok);
             cur_tok = next_tok;
@@ -433,7 +429,7 @@ impl Qwen4MtpRunner {
         let expected_rows = 1 + accepted_draft.len();
         if verify_hidden_rows.len() != expected_rows * w {
             bail!(
-                "Qwen4 MTP accept hidden rows mismatch: got {} floats for {expected_rows} * {w}",
+                "GGUF MTP accept hidden rows mismatch: got {} floats for {expected_rows} * {w}",
                 verify_hidden_rows.len()
             );
         }

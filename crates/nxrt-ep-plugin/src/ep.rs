@@ -1307,7 +1307,7 @@ fn ep_compile_inner(
                 ep.compile_claimed_partition(graph.as_ref())
             });
             match prepared {
-                Ok(Some(kernel)) => {
+                Ok(Some(mut kernel)) => {
                     let output_shapes = source
                         .outputs()
                         .iter()
@@ -1327,6 +1327,9 @@ fn ep_compile_inner(
                             })
                         })
                         .collect();
+                    // Whole-partition kernels have the same immutable input contract
+                    // as individual kernels, in original graph boundary order.
+                    kernel.set_constant_inputs(&constant_input_slots);
                     let mut info =
                         exported.wrap_compiled_kernels(vec![crate::compute::CompiledKernelEntry {
                             kernel,

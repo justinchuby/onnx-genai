@@ -35,6 +35,52 @@ intermediates exceed its 512 MiB feasibility limit. Windowed GGUF admission stil
 refuses this profile: the serving path does not yet bind a request's resolved
 grid to the corresponding graph or use its feature count for admission.
 
+For NemoChonk Nano, point `nxrt generate` at the first decoder shard and keep
+the other shard in the same directory. The importer keeps the original packed
+expert banks and uses Float32 KV and recurrent state. Choose a context budget
+appropriate for the available memory; at or below the checkpoint's indexer
+TopK, the graph omits indexer scoring and state because no causal key is
+excluded. Above TopK, sparse selection is supported by the graph, but the
+append-cache fallback can copy growing KV and indexer state; short-context
+performance does not characterize this path.
+
+For text speculation, load the matching standalone draft with `--mtp-model`
+(not as the decoder). The draft consumes the target's normalized hidden rows,
+has its own sparse-MQA cache, and proposes tokens that the target verifies.
+Use `--speculative-aliases` to compare `nemo@mtp` and `nemo@plain` without
+reloading the target. `GET /v1/speculative?model=nemo` reports draft activity.
+Partial acceptance on this target can require recurrent-state replay; enabling
+MTP does not guarantee a throughput improvement.
+
+```sh
+nxrt serve NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf \
+  --backend native --device cpu --model-id nemo --ctx-size 512 \
+  --host-ram-limit 96GiB --parallel 1 --no-mmproj \
+  --mtp-model mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf \
+  --spec-type mtp --spec-draft-max 2 --speculative-aliases
+```
+
+In a Native CPU smoke using the published Q4_K_XL target and Q8_0 draft,
+both aliases returned the same greedy completion text for "What is the
+capital of France?"; MTP accepted 6 of 14 proposals across 10 verification
+steps. This checks verification and rollback, not throughput.
+
+For image requests, replace `--no-mmproj` and the speculative options with
+`--mmproj mmproj-F16.gguf`. Send one `image_url` content part (a `data:image/png;base64,...`
+URL also works) and a text part to `POST /v1/chat/completions`. The Pixtral
+companion uses OpenCV-style float bicubic resize, caps the longest edge, and
+aligns both edges to whole patch-merge groups without square padding. One
+symbolic vision graph uses the actual patch rows and columns for rotary
+coordinates and the channel-major merger. A 279×139 image resizes to 280×140
+and has a 10×5 merged grid: 50 patch features and four learned row separators,
+followed by the lexical `[IMG_END]` token. Context admission uses this actual
+feature count. The published chat template moves a single trailing image ahead
+of the user text. Using the F16 projector on a red-left, blue-right test image
+of that size, NemoChonk answered: "The left side is red, and the right side is
+blue."
+`/apply-template` does not retrieve the image: it returns the span boundary and
+text token count, with `null` for the two counts that depend on image size.
+
 The legacy shared `clip.projector_type=qwen2.5o` names a combination:
 `qwen2.5vl_merger` for vision and `qwen2a` for audio. It is not a valid
 per-modality selector. Explicit modality selectors take precedence.

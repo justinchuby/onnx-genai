@@ -525,6 +525,10 @@ fn insert_op(
 }
 
 pub(super) fn tiny_decoder(last_token_logits: bool) -> InferenceSession {
+    tiny_decoder_with_exports(last_token_logits, false)
+}
+
+fn tiny_decoder_with_exports(last_token_logits: bool, mtp_hidden: bool) -> InferenceSession {
     let mut graph = Graph::new();
     graph.set_opset_import(String::new(), 11);
     let batch = graph.intern_symbol("batch");
@@ -651,7 +655,32 @@ pub(super) fn tiny_decoder(last_token_logits: bool) -> InferenceSession {
     for output in [logits, present_key, present_value] {
         graph.add_output(output);
     }
+    if mtp_hidden {
+        let hidden = graph.create_named_value(
+            super::verify_traces::MTP_HIDDEN_OUTPUT,
+            DataType::Float32,
+            shape(&[batch.into(), sequence.into(), 1.into()]),
+        );
+        insert_op(&mut graph, "Identity", vec![logits], hidden, &[]);
+        graph.add_output(hidden);
+    }
     InferenceSession::from_graph(graph).expect("build tiny decoder")
+}
+
+#[test]
+fn gguf_mtp_target_requires_prefix_equivalence_in_addition_to_hidden_rows() -> anyhow::Result<()> {
+    let io = DecoderAbi {
+        hidden_output: Some(super::verify_traces::MTP_HIDDEN_OUTPUT.into()),
+        ..tiny_decoder_io()
+    };
+    let mut decoder =
+        NativeDecodeSession::from_session_with_io(tiny_decoder_with_exports(false, true), &io)?;
+    assert!(decoder.has_mtp_hidden_output());
+    assert!(!decoder.gguf_mtp_target_is_admitted()?);
+    decoder.declare_target_verification(nxrt_metadata::TargetVerification::PrefixEquivalent)?;
+    assert!(!decoder.has_verify_trajectories());
+    assert!(decoder.gguf_mtp_target_is_admitted()?);
+    Ok(())
 }
 
 /// A tiny hybrid decoder mirroring `tiny_decoder` but adding a recurrent
@@ -1606,147 +1635,179 @@ fn native_decoder_auto_derives_hybrid_state_io() {
         .expect("hybrid decoder auto-derives its decoder-state io from the graph");
 }
 
-#[test]
-fn fixed_attention_context_refusal_preserves_committed_history() -> anyhow::Result<()> {
+pub(super) fn fixed_test_decoder(capacity: usize) -> anyhow::Result<NativeDecodeSession> {
     use nxrt_metadata::{
         BatchLayout, DecoderStateGroup, DecoderStateInitializer, DecoderStateInitializerOrigin,
         DecoderStatePort, LiteralValue, LoopStatePair, ScalarValue, ShapeRecurrence, StateAliasing,
         StateGroupCapabilities, StateReuse, TensorContract, TensorDimension,
     };
 
-    fn decoder(capacity: usize) -> anyhow::Result<NativeDecodeSession> {
-        let mut graph = Graph::new();
-        graph.set_opset_import(String::new(), 11);
-        let batch = graph.intern_symbol("batch");
-        let rows = graph.intern_symbol("rows");
-        let step_shape = vec![batch.into(), rows.into()];
-        let scatter_shape = vec![batch.into(), rows.into(), 1.into()];
-        let state_shape = vec![batch.into(), capacity.into(), 1.into()];
-        let ids = graph.create_named_value("ids", DataType::Int64, step_shape.clone());
-        let positions = graph.create_named_value("positions", DataType::Int64, step_shape.clone());
-        let past = graph.create_named_value("history", DataType::Float32, state_shape.clone());
-        for input in [ids, positions, past] {
-            graph.add_input(input);
-        }
-        let row = graph.create_named_value("row", DataType::Float32, step_shape);
-        let updates = graph.create_named_value("updates", DataType::Float32, scatter_shape.clone());
-        let indices = graph.create_named_value("indices", DataType::Int64, scatter_shape);
-        let present = graph.create_named_value("updated", DataType::Float32, state_shape);
-        let logits =
-            graph.create_named_value("scores", DataType::Float32, vec![batch.into(), 1.into()]);
-        insert_op(
-            &mut graph,
-            "Cast",
-            vec![ids],
-            row,
-            &[("to", Attribute::Int(1))],
-        );
-        insert_op(
-            &mut graph,
-            "Unsqueeze",
-            vec![row],
-            updates,
-            &[("axes", Attribute::Ints(vec![2]))],
-        );
-        insert_op(
-            &mut graph,
-            "Unsqueeze",
-            vec![positions],
-            indices,
-            &[("axes", Attribute::Ints(vec![2]))],
-        );
-        insert_op(
-            &mut graph,
-            "ScatterElements",
-            vec![past, indices, updates],
-            present,
-            &[("axis", Attribute::Int(1))],
-        );
-        insert_op(
-            &mut graph,
-            "ReduceSum",
-            vec![present],
-            logits,
-            &[
-                ("axes", Attribute::Ints(vec![1])),
-                ("keepdims", Attribute::Int(0)),
-            ],
-        );
-        graph.add_output(logits);
-        graph.add_output(present);
+    let mut graph = Graph::new();
+    graph.set_opset_import(String::new(), 11);
+    let batch = graph.intern_symbol("batch");
+    let rows = graph.intern_symbol("rows");
+    let step_shape = vec![batch.into(), rows.into()];
+    let scatter_shape = vec![batch.into(), rows.into(), 1.into()];
+    let state_shape = vec![batch.into(), capacity.into(), 1.into()];
+    let ids = graph.create_named_value("ids", DataType::Int64, step_shape.clone());
+    let positions = graph.create_named_value("positions", DataType::Int64, step_shape.clone());
+    let past = graph.create_named_value("history", DataType::Float32, state_shape.clone());
+    for input in [ids, positions, past] {
+        graph.add_input(input);
+    }
+    let row = graph.create_named_value("row", DataType::Float32, step_shape);
+    let updates = graph.create_named_value("updates", DataType::Float32, scatter_shape.clone());
+    let indices = graph.create_named_value("indices", DataType::Int64, scatter_shape);
+    let present = graph.create_named_value("updated", DataType::Float32, state_shape);
+    let logits =
+        graph.create_named_value("scores", DataType::Float32, vec![batch.into(), 1.into()]);
+    insert_op(
+        &mut graph,
+        "Cast",
+        vec![ids],
+        row,
+        &[("to", Attribute::Int(1))],
+    );
+    insert_op(
+        &mut graph,
+        "Unsqueeze",
+        vec![row],
+        updates,
+        &[("axes", Attribute::Ints(vec![2]))],
+    );
+    insert_op(
+        &mut graph,
+        "Unsqueeze",
+        vec![positions],
+        indices,
+        &[("axes", Attribute::Ints(vec![2]))],
+    );
+    insert_op(
+        &mut graph,
+        "ScatterElements",
+        vec![past, indices, updates],
+        present,
+        &[("axis", Attribute::Int(1))],
+    );
+    insert_op(
+        &mut graph,
+        "ReduceSum",
+        vec![present],
+        logits,
+        &[
+            ("axes", Attribute::Ints(vec![1])),
+            ("keepdims", Attribute::Int(0)),
+        ],
+    );
+    graph.add_output(logits);
+    graph.add_output(present);
 
-        let contract = TensorContract {
-            dtype: "float32".into(),
-            shape: vec![
-                TensorDimension::Symbol("batch".into()),
-                TensorDimension::Fixed(capacity as i64),
-                TensorDimension::Fixed(1),
-            ],
-            optional: false,
-            batch_layout: BatchLayout::RequestAligned { axis: 0 },
-            padding: Vec::new(),
-        };
-        let io = DecoderAbi {
-            sequence_source: Some(SequenceInputKind::TokenIds),
-            token_input: Some("ids".into()),
-            position_ids_input: Some("positions".into()),
-            logits_output: Some("scores".into()),
-            state_pairs: Some(vec![LoopStatePair {
+    let contract = TensorContract {
+        dtype: "float32".into(),
+        shape: vec![
+            TensorDimension::Symbol("batch".into()),
+            TensorDimension::Fixed(capacity as i64),
+            TensorDimension::Fixed(1),
+        ],
+        optional: false,
+        batch_layout: BatchLayout::RequestAligned { axis: 0 },
+        padding: Vec::new(),
+    };
+    let io = DecoderAbi {
+        sequence_source: Some(SequenceInputKind::TokenIds),
+        token_input: Some("ids".into()),
+        position_ids_input: Some("positions".into()),
+        logits_output: Some("scores".into()),
+        state_pairs: Some(vec![LoopStatePair {
+            input: "history".into(),
+            output: "updated".into(),
+        }]),
+        state_groups: vec![DecoderStateGroup {
+            name: "attention".into(),
+            kind: StateKind::FullAttention,
+            properties: None,
+            sequence_axis: None,
+            layout: "explicit".into(),
+            aliasing: StateAliasing::Forbidden,
+            update: Some(StateUpdate::Replace),
+            reuse: StateReuse {
+                prefix_reusable: false,
+                evictable_prefix: false,
+            },
+            capabilities: StateGroupCapabilities {
+                rollback_positions: None,
+                snapshot: true,
+                fork: true,
+                cascade: Default::default(),
+            },
+            quantization: None,
+            ports: vec![DecoderStatePort {
+                contract: contract.clone(),
+                recurrence: ShapeRecurrence::Invariant,
+                maximum_extent: None,
+                initializer: Some(DecoderStateInitializer {
+                    origin: DecoderStateInitializerOrigin::Literal,
+                    contract,
+                    value: LiteralValue::Scalar(ScalarValue::Float(0.0)),
+                }),
+                role: None,
+                layer: Some(0),
+                batch_axis: Some(0),
                 input: "history".into(),
                 output: "updated".into(),
-            }]),
-            state_groups: vec![DecoderStateGroup {
-                name: "attention".into(),
-                kind: StateKind::FullAttention,
-                properties: None,
-                sequence_axis: None,
-                layout: "explicit".into(),
-                aliasing: StateAliasing::Forbidden,
-                update: Some(StateUpdate::Replace),
-                reuse: StateReuse {
-                    prefix_reusable: false,
-                    evictable_prefix: false,
-                },
-                capabilities: StateGroupCapabilities {
-                    rollback_positions: None,
-                    snapshot: true,
-                    fork: true,
-                    cascade: Default::default(),
-                },
-                quantization: None,
-                ports: vec![DecoderStatePort {
-                    contract: contract.clone(),
-                    recurrence: ShapeRecurrence::Invariant,
-                    maximum_extent: None,
-                    initializer: Some(DecoderStateInitializer {
-                        origin: DecoderStateInitializerOrigin::Literal,
-                        contract,
-                        value: LiteralValue::Scalar(ScalarValue::Float(0.0)),
-                    }),
-                    role: None,
-                    layer: Some(0),
-                    batch_axis: Some(0),
-                    input: "history".into(),
-                    output: "updated".into(),
-                }],
             }],
+        }],
+        ..Default::default()
+    };
+    let mut decoder = NativeDecodeSession::from_session_with_cuda_options_and_io(
+        session_from_graph(graph),
+        NativeDecodeCudaOptions {
+            metadata_max_len: Some(capacity),
             ..Default::default()
-        };
-        let mut decoder = NativeDecodeSession::from_session_with_cuda_options_and_io(
-            session_from_graph(graph),
-            NativeDecodeCudaOptions {
-                metadata_max_len: Some(capacity),
-                ..Default::default()
-            },
-            Some(&io),
-            None,
-        )?;
-        decoder.set_prefill_chunk_size(Some(1));
-        Ok(decoder)
-    }
+        },
+        Some(&io),
+        None,
+    )?;
+    decoder.set_prefill_chunk_size(Some(1));
+    Ok(decoder)
+}
 
-    let mut small = decoder(2)?;
-    let mut large = decoder(4)?;
+#[test]
+fn fixed_prefix_transfer_preserves_ownership_and_refuses_incompatible_state() -> anyhow::Result<()>
+{
+    let mut source = fixed_test_decoder(4)?;
+    let mut target = fixed_test_decoder(4)?;
+    source.decode(&[3, 5], 0)?;
+    let original = source.past.version().unwrap();
+    let seed = target.past.version().unwrap();
+    assert!(source.transfer_fixed_prefix_to(&mut target).is_err());
+    source.fixed_prefix_identity = Some([1; 32]);
+    target.fixed_prefix_identity = Some([2; 32]);
+    assert!(source.transfer_fixed_prefix_to(&mut target).is_err());
+    target.fixed_prefix_identity = source.fixed_prefix_identity;
+    let mut smaller = fixed_test_decoder(2)?;
+    smaller.fixed_prefix_identity = source.fixed_prefix_identity;
+    assert!(source.transfer_fixed_prefix_to(&mut smaller).is_err());
+    let retained = source.past.clone();
+    assert!(source.transfer_fixed_prefix_to(&mut target).is_err());
+    drop(retained);
+    assert!(original.matches(&source.past) && seed.matches(&target.past));
+    drop((original, seed));
+    let ptr = |session: &NativeDecodeSession| Arc::as_ptr(&session.past["history"]);
+    let before = (ptr(&source), ptr(&target));
+    source.transfer_fixed_prefix_to(&mut target)?;
+    assert_eq!((source.current_len(), target.current_len()), (0, 2));
+    assert_eq!((ptr(&target), ptr(&source)), before);
+    assert_eq!(target.decode(&[7], 2)?[0][0], 15.);
+    assert_eq!(source.decode(&[4], 0)?[0][0], 4.);
+    assert!(source.transfer_fixed_prefix_to(&mut target).is_err());
+    Ok(())
+}
+
+#[test]
+fn fixed_attention_context_refusal_preserves_committed_history() -> anyhow::Result<()> {
+    let mut small = fixed_test_decoder(2)?;
+    let mut large = fixed_test_decoder(4)?;
     assert_eq!(
         small.decode(&[3], 0)?[0][0].to_bits(),
         large.decode(&[3], 0)?[0][0].to_bits()

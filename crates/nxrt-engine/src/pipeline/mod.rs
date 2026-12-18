@@ -813,6 +813,19 @@ impl WorkflowRuntime {
         std::mem::take(&mut *self.worker.last_output_publications.borrow_mut())
     }
 
+    pub(crate) fn consume_committed_output_publications<R>(
+        &mut self,
+        consume: impl FnOnce(&[WorkflowOutputPublication]) -> R,
+    ) -> R {
+        let mut batch = self.take_committed_output_publications();
+        let result = consume(&batch);
+        if batch.capacity() <= output::CACHED_PUBLICATIONS {
+            batch.clear();
+            *self.worker.last_output_publications.borrow_mut() = batch;
+        }
+        result
+    }
+
     pub(crate) fn take_dflash_block_traces(&mut self) -> Vec<speculative::DFlashBlockTrace> {
         std::mem::take(&mut *self.worker.last_dflash_block_traces.borrow_mut())
     }
@@ -1247,10 +1260,7 @@ impl PreparedWorkflow {
             {
                 let image=metadata.preprocessing.as_ref().and_then(|spec|spec.image.as_ref()).with_context(||format!("hosted image adapter '{name}' requires its original preprocessing.image program"))?;
                 let pixels=image.outputs.iter().find(|output|output.content=="pixels").and_then(|output|output.contract.as_ref()).with_context(||format!("hosted image adapter '{name}' requires a declared pixels TensorContract"))?;
-                let shape=pixels.shape.iter().map(|dimension|match dimension{
-                    nxrt_metadata::TensorDimension::Fixed(n) => Ok(*n),
-                    other=>anyhow::bail!("hosted prepared image adapter '{name}' requires resolved pixels geometry at admission, got {other:?}; resolve the imported component's actual image dimensions before publishing its graph"),
-                }).collect::<anyhow::Result<Vec<_>>>()?;
+                let shape = workflow_adapter_shape(pixels);
                 nxrt_preprocess::image::GroupedVisionPreprocessor::from_input_and_program(
                     name, &shape, image,
                 )
@@ -1283,6 +1293,18 @@ impl PreparedWorkflow {
     pub(crate) fn hosted_decoder(&self) -> anyhow::Result<&str> {
         resolve_hosted_decoder(&self.directory, |name| self.graphs.contains_key(name))
     }
+}
+
+fn workflow_adapter_shape(contract: &TensorContract) -> Vec<i64> {
+    contract
+        .shape
+        .iter()
+        .map(|dimension| match dimension {
+            TensorDimension::Fixed(value) => *value,
+            // The adapter resolves these axes from its own typed preprocessing plan.
+            TensorDimension::Symbol(_) | TensorDimension::Any => -1,
+        })
+        .collect()
 }
 
 fn validate_workflow_adapter_support(workflow: &WorkflowSpec) -> anyhow::Result<()> {

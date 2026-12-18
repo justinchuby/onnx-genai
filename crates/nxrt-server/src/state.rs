@@ -470,6 +470,8 @@ pub struct ServerConfig {
     pub eviction_policy: EvictionPolicy,
     /// Engine configuration, including KV cache storage dtype.
     pub engine_config: EngineConfig,
+    #[cfg(all(feature = "ane", target_os = "macos", target_arch = "aarch64"))]
+    pub apple_plan: Option<Arc<nxrt_engine::apple::fleet::FleetPlan>>,
 }
 
 impl Default for ServerConfig {
@@ -557,6 +559,8 @@ impl Default for ServerConfig {
             reload_source: None,
             eviction_policy: EvictionPolicy::Lru,
             engine_config: EngineConfig::default(),
+            #[cfg(all(feature = "ane", target_os = "macos", target_arch = "aarch64"))]
+            apple_plan: None,
         }
     }
 }
@@ -671,6 +675,17 @@ impl AppState {
             "at least one model spec or --model-cache-dir is required; configure a model or start a managed download catalog"
         );
         let config = config.validate()?;
+        #[cfg(all(feature = "ane", target_os = "macos", target_arch = "aarch64"))]
+        if let Some(plan) = &config.apple_plan {
+            anyhow::ensure!(
+                config.model_cache_dir.is_none() && plan.models.len() == specs.len(),
+                "Apple plan must cover exactly the configured local catalog. Omit --model-cache-dir and rerun --serve-plan"
+            );
+            // Validate lazy entries too, before opening any eager decoder.
+            for spec in &specs {
+                selected_model_config(spec, &config)?;
+            }
+        }
         let slot_storage = config
             .slot_save_path
             .as_ref()
@@ -1067,6 +1082,28 @@ fn selected_model_config(spec: &ModelSpec, config: &ServerConfig) -> anyhow::Res
             selected_config.engine_config.native_device = selection.native_device;
         }
     }
+    #[cfg(all(feature = "ane", target_os = "macos", target_arch = "aarch64"))]
+    if let Some(plan) = &config.apple_plan {
+        anyhow::ensure!(
+            spec.preset
+                .as_ref()
+                .is_none_or(|p| p.source_primary.is_none() && p.device.is_none())
+                && spec.package_variant.is_none(),
+            "Apple plan model '{}' requires the original local source. Omit source overrides, device overrides and package variants",
+            spec.id
+        );
+        if let Some(workers) =
+            plan.configure(&spec.id, &spec.path, &mut selected_config.engine_config)?
+        {
+            anyhow::ensure!(
+                matches!(config.parallel, ParallelWorkerCount::Auto)
+                    || config.parallel.get() == workers.get(),
+                "Apple plan for '{}' measured {workers} workers. Omit --parallel or re-run --pipeline-plan",
+                spec.id
+            );
+            selected_config.parallel = ParallelWorkerCount::Fixed(workers);
+        }
+    }
     Ok(selected_config)
 }
 
@@ -1136,6 +1173,13 @@ fn build_selected_handle(
     } else {
         None
     };
+    #[cfg(all(feature = "ane", target_os = "macos", target_arch = "aarch64"))]
+    if let Some(plan) = &config.apple_plan {
+        plan.check_identity(
+            &spec.id,
+            prepared.as_ref().and_then(|p| p.import_identity()),
+        )?;
+    }
     let package = if let Some(prepared) = &prepared {
         Some(prepared.model_directory().clone())
     } else if nxrt_ort::is_model_package_directory(model_dir) {
@@ -1347,7 +1391,12 @@ fn build_selected_handle(
                         })
                         .map_err(anyhow::Error::new),
                     _ => engine
-                        .native_cpu_worker_factory(engine_model_dir, engine_config, authorities)
+                        .native_worker_factory(
+                            engine_model_dir,
+                            engine_config,
+                            authorities,
+                            matches!(worker_policy, ParallelWorkerCount::Fixed(_)),
+                        )
                         .map(|factory| {
                             crate::driver::OwnerEngineWorkerFactory::NativeCpu(Box::new(factory))
                         }),
@@ -1758,6 +1807,49 @@ mod replay_configuration_tests {
         let error = configuration.validate().err().unwrap().to_string();
         assert!(error.contains("max_replay_streams") && error.contains("reduce"));
     }
+}
+
+#[cfg(all(test, feature = "ane", target_os = "macos", target_arch = "aarch64"))]
+#[test]
+fn apple_plan_keeps_calibrated_workers_local_and_rejects_conflicts() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let spec = ModelSpec {
+        id: "paired".into(),
+        path: Arc::from(dir.path()),
+        package_variant: None,
+        eager: false,
+        warmup: false,
+        pinned: false,
+        preset: None,
+    };
+    let mut global = ServerConfig::default();
+    global.engine_config.native_device = Some(NativeDecodeDevice::Plugin {
+        library: "trusted.dylib".into(),
+        registration_name: None,
+        session_options: Default::default(),
+        provider_name: "ml_drift:metal".into(),
+        require_full_graph: true,
+        dimension_overrides: vec![],
+        plugin_host_resources: Some(nxrt_engine::NativePluginHostResources::MappedWeights),
+    });
+    global.apple_plan = Some(Arc::new(serde_json::from_value(serde_json::json!({
+        "ane_weight_bytes":0,
+        "models":[{"id":"paired","path":dir.path().canonicalize()?,"identity":vec![0;32],
+        "context":512,"prompt_rows":84,"route":"drift","workers":2}]
+    }))?));
+    let local = selected_model_config(&spec, &global)?;
+    assert_eq!(local.parallel.get(), 2);
+    assert!(matches!(global.parallel, ParallelWorkerCount::Auto));
+    global.parallel = local.parallel;
+    assert_eq!(selected_model_config(&spec, &global)?.parallel.get(), 2);
+    global.parallel = ParallelWorkerCount::ONE;
+    assert!(
+        selected_model_config(&spec, &global)
+            .unwrap_err()
+            .to_string()
+            .contains("--parallel")
+    );
+    Ok(())
 }
 
 #[cfg(test)]

@@ -1715,27 +1715,27 @@ pub(super) fn run_generation(
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .result(result.token_ids.len(), result.prefix_cache_hit_len);
-            let publications = engine.take_committed_workflow_publications();
-            if !publications.is_empty() {
-                let encoded = publications
+            let encoded = engine.consume_committed_workflow_publications(|publications| {
+                publications
                     .iter()
                     .map(crate::sse::buffered_workflow_publication)
-                    .collect::<anyhow::Result<Vec<_>>>();
-                match encoded {
-                    Ok(encoded) => {
-                        let _ = deliver_event(&events, DriverEvent::WorkflowPublications(encoded));
-                    }
-                    Err(error) => {
-                        let _ = deliver_event(
-                            &events,
-                            DriverEvent::Error(DriverFailure::internal(format!(
-                                "committed workflow output serialization failed after semantic \
-                                 commit: {error:#}; the committed turn remains durable and will \
-                                 not be replayed"
-                            ))),
-                        );
-                        return;
-                    }
+                    .collect::<anyhow::Result<Vec<_>>>()
+            });
+            match encoded {
+                Ok(encoded) if encoded.is_empty() => {}
+                Ok(encoded) => {
+                    let _ = deliver_event(&events, DriverEvent::WorkflowPublications(encoded));
+                }
+                Err(error) => {
+                    let _ = deliver_event(
+                        &events,
+                        DriverEvent::Error(DriverFailure::internal(format!(
+                            "committed workflow output serialization failed after semantic \
+                             commit: {error:#}; the committed turn remains durable and will \
+                             not be replayed"
+                        ))),
+                    );
+                    return;
                 }
             }
             let _ = deliver_event(&events, DriverEvent::Finished(result));
