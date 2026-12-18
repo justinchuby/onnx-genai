@@ -289,6 +289,20 @@ fn workflow_file_preserves_real_effect_and_output_protocol_continuations_across_
     })?;
     let other_before = file(&destination, other)?;
     let target_before = file(&destination, target)?;
+    let mut old = saved.clone();
+    old[..8].copy_from_slice(b"NXRTWF01");
+    let mut reader = std::io::Cursor::new(old);
+    let error = destination
+        .restore_workflow_session_state(target, &mut reader, Default::default())
+        .unwrap_err();
+    let message = format!("{error:#}");
+    assert!(message.contains("NXRTWF02"), "{message}");
+    assert_eq!(
+        reader.position(),
+        8,
+        "reject the old format before admission"
+    );
+    assert_eq!(file(&destination, target)?, target_before);
     for mutation in 0..3 {
         let invalid = rewrite_manifest(&saved, |manifest| {
             let output = manifest["outputs"]
@@ -306,7 +320,7 @@ fn workflow_file_preserves_real_effect_and_output_protocol_continuations_across_
             match mutation {
                 0 => stream["cursor"] = serde_json::json!(6),
                 1 => stream["lineage"] = serde_json::json!(0),
-                _ => stream["legacy_event_sequence"] = serde_json::json!(9),
+                _ => stream["lineage"] = serde_json::json!(6),
             }
         })?;
         let manifest_length = u64::from_le_bytes(invalid[40..48].try_into()?);

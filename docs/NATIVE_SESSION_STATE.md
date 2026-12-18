@@ -257,13 +257,15 @@ and `Engine::restore_workflow_session_state(destination, reader, limits)` APIs.
 logical conversation length does not declare a physical cache cursor. This API
 does not enable server slots or change `endpoint_slots`.
 
-The finite `NXRTWF01` format contains every required committed semantic cell,
+The finite `NXRTWF02` format contains every required committed semantic cell,
 all declared effect domains, output stream heads/cursors/lineage/closure and
 payloads, and the complete Native component semantic-node inventory. Lexical
 node paths distinguish nested graph attributes and sibling bodies that reuse
 local node identities; unexecuted branches remain in the inventory. Payloads
 retain their actual Host/process allocation authority. Derived execution plans
 are rebuilt locally rather than serialized as version or ownership authority.
+`NXRTWF01` files are not accepted: start a new session and replay its inputs to
+create a file with the current output cursor contract.
 
 Identity is fixed at package load from every declared component's actual graph
 artifacts and referenced weights/context payloads, semantic metadata, actual
@@ -294,7 +296,7 @@ or dropping the final worker releases its bucket admission.
 Both APIs take streams rather than paths. Callers must stage writes, finish any
 required synchronization, then atomically publish their file. Failed I/O can
 leave partial writer output but does not change the live conversation. Target/proposer
-`NXRTNC01` files and workflow `NXRTWF01` files have distinct participant contracts
+`NXRTNC01` files and workflow `NXRTWF02` files have distinct participant contracts
 and are not interchangeable with each other or llama.cpp binary prompt caches.
 
 This profile requires complete ordinary Native CPU participants on a

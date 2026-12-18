@@ -253,7 +253,6 @@ mod tests {
                     cursor: 11,
                     lineage: 3,
                     closed: true,
-                    legacy_event_sequence: None,
                     payload: Some(scalar(scope, 53)),
                 },
             )],
