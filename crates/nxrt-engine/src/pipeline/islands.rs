@@ -140,6 +140,9 @@ struct StableIslandBinding {
     /// have to be the same decision or the state silently stops advancing.
     aliased_service_inputs: HashSet<String>,
 }
+fn retain_shared_island_input(bound_in_place: bool, reset_services: bool) -> bool {
+    bound_in_place && !reset_services
+}
 
 impl ExecutionIsland {
     pub(crate) fn begin_execution(&self, pass: PassId) {
@@ -352,6 +355,9 @@ impl ExecutionIsland {
                     continue;
                 }
                 let shared_service = stable.aliased_service_inputs.contains(*name);
+                if retain_shared_island_input(shared_service, reset_services) {
+                    continue;
+                }
                 let same_placement = if let Some(device_id) = self.session.cuda_device_id() {
                     source.cuda_device_id()? == Some(device_id)
                 } else {
@@ -366,12 +372,10 @@ impl ExecutionIsland {
                             )
                         })?;
                 let unchanged_immutable = !reset_services
-                    && same_placement
                     && self.immutable_inputs.contains(*name)
-                    && source_ptr == stable.source_ptrs[index];
-                if (shared_service && !reset_services && same_placement)
-                    || (!shared_service && (aliases_destination || unchanged_immutable))
-                {
+                    && source_ptr == stable.source_ptrs[index]
+                    && (same_placement || source.is_host_resident()?);
+                if !shared_service && (aliases_destination || unchanged_immutable) {
                     continue;
                 }
                 self.record_copy(source, destination).with_context(|| {
@@ -487,12 +491,32 @@ impl ExecutionIsland {
                     alias?
                 } else {
                     let stable = Value::empty_in(source.shape(), source.dtype(), allocator)?;
-                    self.record_copy(source, &stable)?;
                     refresh.push(index);
                     stable
                 };
-                binding.bind_input(name, &stable)?;
                 stable_inputs.push(((*name).to_string(), stable));
+            }
+            if !self.session.inputs_match_binding_placement(
+                stable_inputs
+                    .iter()
+                    .map(|(name, value)| (name.as_str(), value)),
+            )? {
+                anyhow::ensure!(
+                    self.shared_buffer_inputs.is_empty(),
+                    "execution island {} cannot preserve shared state: ORT would stage an input; \
+                     use matching provider input placement or disable the in-place state service",
+                    self.id
+                );
+                *self.fallback_reason.borrow_mut() = Some(
+                    "ORT input placement requires staging; using eager execution instead of a stable binding"
+                        .into(),
+                );
+                self.eager_runs.set(self.eager_runs.get() + 1);
+                self.session_runs.set(self.session_runs.get() + 1);
+                let produced = self.session.run(&resolved)?;
+                self.store_outputs(values, produced)?;
+                self.record_elapsed(started);
+                return Ok(());
             }
             for name in self.session.output_names() {
                 if !self
@@ -509,6 +533,9 @@ impl ExecutionIsland {
             if refresh.is_empty() {
                 self.session.synchronize_device()?;
             } else {
+                for &index in &refresh {
+                    self.record_copy(resolved[index].1, &stable_inputs[index].1)?;
+                }
                 // SAFETY: all buffers are retained and bound before any writes,
                 // and the batch fences before the discovery run consumes them.
                 unsafe {
@@ -520,6 +547,9 @@ impl ExecutionIsland {
                         false,
                     )?
                 };
+            }
+            for (name, stable) in &stable_inputs {
+                binding.bind_input(name, stable)?;
             }
             self.eager_runs.set(self.eager_runs.get() + 1);
             self.session_runs.set(self.session_runs.get() + 1);
@@ -2353,6 +2383,21 @@ fn safe_name(value: &str) -> String {
 mod tests {
     use super::*;
     use nxrt_metadata::ComponentPorts;
+
+    #[test]
+    fn shared_island_input_keeps_in_place_updates_until_the_next_pass() {
+        let host_seed = Value::from_slice_i64(&[5], &[1]).unwrap();
+        let binding = Value::empty(&[1], nxrt_model_io::DataType::Int64).unwrap();
+        for (new_pass, expected) in [(true, 6), (false, 7), (true, 6)] {
+            if !retain_shared_island_input(true, new_pass) {
+                binding.copy_from_host(&host_seed).unwrap();
+            }
+            let updated = binding.to_vec_i64().unwrap()[0] + 1;
+            binding.write_i64_prefix(&[updated]).unwrap();
+            assert_eq!(binding.to_vec_i64().unwrap(), [expected]);
+        }
+        assert_eq!(host_seed.to_vec_i64().unwrap(), [5]);
+    }
 
     #[test]
     fn cuda_runtime_capability_selects_direct_wide_argmax() {

@@ -389,7 +389,7 @@ fn create_tensor_with_data_at(
     NonNull::new(ptr).ok_or(OrtError::NullPointer)
 }
 
-fn tensor_memory_info(
+pub(crate) fn tensor_memory_info(
     value: *const nxrt_ort_sys::OrtValue,
 ) -> Result<*const nxrt_ort_sys::OrtMemoryInfo> {
     let api = crate::error::api()?;

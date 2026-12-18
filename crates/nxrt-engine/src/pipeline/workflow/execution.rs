@@ -1605,19 +1605,7 @@ impl WorkflowRuntime {
                 .map(|(name, value)| ((*name).to_string(), value.shape().to_vec()))
                 .collect(),
         );
-        // Shape-changing policy components (for example an append recurrence)
-        // intentionally expose an output symbol that is not bound by their
-        // inputs. Such outputs cannot use a fixed-address CUDA binding: ORT
-        // must allocate the newly discovered shape on each invocation.
-        if selected_outputs.keys().any(|output| {
-            declaration
-                .ports
-                .outputs
-                .get(output)
-                .is_some_and(|contract| {
-                    resolve_workflow_shape(contract, component_symbols).is_err()
-                })
-        }) {
+        let run_eager_outputs = || -> anyhow::Result<Vec<(String, Value)>> {
             let active = super::execution_observation::ProviderObservation::Unknown.start();
             let produced = session.run(resolved)?;
             active.completed();
@@ -1627,7 +1615,7 @@ impl WorkflowRuntime {
                 .cloned()
                 .zip(produced)
                 .collect::<HashMap<_, _>>();
-            return selected_outputs
+            selected_outputs
                 .keys()
                 .map(|output| {
                     values
@@ -1640,7 +1628,19 @@ impl WorkflowRuntime {
                             )
                         })
                 })
-                .collect();
+                .collect()
+        };
+        // Shape-changing outputs cannot be bound to a fixed-size allocation.
+        if selected_outputs.keys().any(|output| {
+            declaration
+                .ports
+                .outputs
+                .get(output)
+                .is_some_and(|contract| {
+                    resolve_workflow_shape(contract, component_symbols).is_err()
+                })
+        }) {
+            return run_eager_outputs();
         }
         let fallback_shared_ports;
         let fallback_shared_inputs;
@@ -1792,8 +1792,23 @@ impl WorkflowRuntime {
                 refresh.push(index);
                 stable
             };
-            binding.bind_input(name, stable.as_ref())?;
             inputs.push(((*name).to_string(), stable));
+        }
+        if !session.inputs_match_binding_placement(
+            inputs
+                .iter()
+                .map(|(name, value)| (name.as_str(), value.as_ref())),
+        )? {
+            anyhow::ensure!(
+                shared.is_empty(),
+                "stable component '{component}' cannot preserve shared state: ORT would stage an \
+                 input; use matching provider input placement or disable the in-place state service"
+            );
+            tracing::debug!(
+                component,
+                "ORT input placement requires staging, using eager component execution"
+            );
+            return run_eager_outputs();
         }
         let mut shared_outputs = Vec::new();
         let mut outputs = Vec::new();
@@ -1887,6 +1902,9 @@ impl WorkflowRuntime {
             )
         }
         .with_context(|| format!("stable component '{component}' could not initialize inputs"))?;
+        for (name, stable) in &inputs {
+            binding.bind_input(name, stable.as_ref())?;
+        }
         if session.graph_capture() {
             // Warm the final fixed-address binding without capturing. The next
             // equal-shape invocation owns the non-negative graph id.

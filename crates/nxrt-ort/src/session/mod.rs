@@ -1190,6 +1190,65 @@ impl Session {
         Ok(false)
     }
 
+    /// Check the initialized session's input placements before using a stable
+    /// binding. ORT can copy a mismatch at BindInput time; refreshing the
+    /// original allocation would then leave the actual bound input stale.
+    pub fn inputs_match_binding_placement<'a>(
+        &self,
+        values: impl IntoIterator<Item = (&'a str, &'a Value)>,
+    ) -> Result<bool> {
+        let _access = self.enter_run("inputs_match_binding_placement")?;
+        let api = crate::error::api()?;
+        let get_required = api
+            .SessionGetMemoryInfoForInputs
+            .ok_or(OrtError::ApiUnavailable("SessionGetMemoryInfoForInputs"))?;
+        let get_device_type = api
+            .MemoryInfoGetDeviceType
+            .ok_or(OrtError::ApiUnavailable("MemoryInfoGetDeviceType"))?;
+        let get_memory_type = api
+            .MemoryInfoGetDeviceMemType
+            .ok_or(OrtError::ApiUnavailable("MemoryInfoGetDeviceMemType"))?;
+        let get_vendor = api
+            .MemoryInfoGetVendorId
+            .ok_or(OrtError::ApiUnavailable("MemoryInfoGetVendorId"))?;
+        let get_id = api
+            .MemoryInfoGetId
+            .ok_or(OrtError::ApiUnavailable("MemoryInfoGetId"))?;
+        let mut required = vec![std::ptr::null(); self.inputs().len()];
+        // SAFETY: the initialized session owns the descriptors, and the array
+        // has exactly one slot per declared input.
+        crate::error::check_status(unsafe {
+            get_required(self.ptr.as_ptr(), required.as_mut_ptr(), required.len())
+        })?;
+        let describe = |info: *const nxrt_ort_sys::OrtMemoryInfo| {
+            let mut device_type = nxrt_ort_sys::OrtMemoryInfoDeviceType_CPU;
+            let mut id = 0;
+            // SAFETY: the caller checked the descriptor is live and non-null
+            // while holding the session or tensor that owns it.
+            unsafe {
+                get_device_type(info, &mut device_type);
+                crate::error::check_status(get_id(info, &mut id))?;
+                Ok::<_, OrtError>((device_type, get_memory_type(info), get_vendor(info), id))
+            }
+        };
+        for (name, value) in values {
+            let index = self.inputs().iter().position(|input| input.name == name).ok_or_else(|| {
+                OrtError::InvalidArgument(format!(
+                    "cannot verify stable binding for unknown input '{name}'; bind a declared session input"
+                ))
+            })?;
+            if required[index].is_null() {
+                return Ok(false);
+            }
+            let actual =
+                crate::value::tensor_memory_info(crate::value::OrtValueExt::as_ptr(value)?)?;
+            if describe(actual)? != describe(required[index])? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     /// Synchronize this session's CUDA device before or after external buffer copies.
     pub fn synchronize_device(&self) -> Result<()> {
         let Some(device_id) = self.cuda_device_id() else {
