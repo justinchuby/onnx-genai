@@ -549,8 +549,8 @@ pub fn compile_partition(
 
                 // Static initializer weight -> deduplicate via `QnnSharedContext`!
                 if let Some(bytes) = read_initializer_bytes(graph, *value_id, resolver) {
-                    let reg =
-                        shared_context.get_or_register_weight(*data_type, dims, quant, bytes)?;
+                    let (reg, graph_local_backing) =
+                        shared_context.register_weight(*data_type, dims, quant, bytes)?;
                     let tref = if reg.is_context_tensor {
                         CreatedTensorRef {
                             id: reg.context_tensor_id,
@@ -563,15 +563,18 @@ pub fn compile_partition(
                     } else if let Some(existing_local) = graph_local_weights.get(&reg.weight_id) {
                         existing_local.clone()
                     } else {
-                        let mut owned_w = Box::new(OwnedQnnTensor::new(
-                            0,
-                            &reg.qnn_name,
-                            QNN_TENSOR_TYPE_STATIC,
-                            reg.data_type,
-                            &reg.dims,
-                            &reg.quant,
-                            Some(bytes),
-                        )?);
+                        let mut owned_w = match graph_local_backing {
+                            Some(owned) => owned,
+                            None => Box::new(OwnedQnnTensor::new(
+                                0,
+                                &reg.qnn_name,
+                                QNN_TENSOR_TYPE_STATIC,
+                                reg.data_type,
+                                &reg.dims,
+                                &reg.quant,
+                                Some(bytes),
+                            )?),
+                        };
                         let mut raw = owned_w.to_raw_tensor();
                         // SAFETY: `owned_w` stays heap-pinned in `pinned_tensors` until `QnnGraph_finalize`.
                         let st = unsafe { create_graph_tensor(graph_handle, &mut raw) };
@@ -714,7 +717,8 @@ pub fn compile_partition(
                 bytes,
                 ..
             } => {
-                let reg = shared_context.get_or_register_weight(*data_type, dims, quant, bytes)?;
+                let (reg, graph_local_backing) =
+                    shared_context.register_weight(*data_type, dims, quant, bytes)?;
                 let tref = if reg.is_context_tensor {
                     CreatedTensorRef {
                         id: reg.context_tensor_id,
@@ -727,15 +731,18 @@ pub fn compile_partition(
                 } else if let Some(existing_local) = graph_local_weights.get(&reg.weight_id) {
                     existing_local.clone()
                 } else {
-                    let mut owned_w = Box::new(OwnedQnnTensor::new(
-                        0,
-                        &reg.qnn_name,
-                        QNN_TENSOR_TYPE_STATIC,
-                        reg.data_type,
-                        &reg.dims,
-                        &reg.quant,
-                        Some(bytes),
-                    )?);
+                    let mut owned_w = match graph_local_backing {
+                        Some(owned) => owned,
+                        None => Box::new(OwnedQnnTensor::new(
+                            0,
+                            &reg.qnn_name,
+                            QNN_TENSOR_TYPE_STATIC,
+                            reg.data_type,
+                            &reg.dims,
+                            &reg.quant,
+                            Some(bytes),
+                        )?),
+                    };
                     let mut raw = owned_w.to_raw_tensor();
                     // SAFETY: `owned_w` stays heap-pinned in `pinned_tensors` until `QnnGraph_finalize`.
                     let st = unsafe { create_graph_tensor(graph_handle, &mut raw) };
