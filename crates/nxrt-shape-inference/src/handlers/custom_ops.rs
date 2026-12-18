@@ -2,7 +2,7 @@
 
 use nxrt_ir::{Attribute, DataType};
 
-use crate::context::{InferenceContext, TensorType, ValueType};
+use crate::context::InferenceContext;
 use crate::dim_expr::DimExpr;
 use crate::error::ShapeInferError;
 use crate::registry::InferenceRegistry;
@@ -521,16 +521,19 @@ fn causal_conv_with_state(ctx: &mut InferenceContext) -> Result<(), ShapeInferEr
     let standard = ctx.node.is_default_domain();
     let present = ctx.node.outputs().get(1).is_some_and(Option::is_some);
     let state_input = if !standard && ctx.has_input(3) { 3 } else { 0 };
+    let state_dtype = ctx.input_dtype(state_input);
     if let Some(input) = ctx.input_type(0).cloned() {
         ctx.set_output_type(0, input);
+    } else if let Some(dtype) = ctx.input_dtype(0) {
+        ctx.set_output_dtype(0, dtype);
     }
     if !standard && !present {
         // An explicitly empty slot may still need typed scratch at the ORT ABI.
         // There is no graph state output whose geometry needs inference.
         if ctx.num_outputs() > 1
-            && let Some(dtype) = ctx.input_dtype(state_input).or_else(|| ctx.input_dtype(0))
+            && let Some(dtype) = state_dtype
         {
-            ctx.set_output_value_type(1, ValueType::Tensor(TensorType::dtype_only(dtype)));
+            ctx.set_output_dtype(1, dtype);
         }
         return Ok(());
     }
@@ -601,7 +604,7 @@ fn causal_conv_with_state(ctx: &mut InferenceContext) -> Result<(), ShapeInferEr
         }
         Ok(())
     };
-    if let Some(x) = input_shape {
+    if let Some(x) = &input_shape {
         if let Some(w) = weight_shape {
             matches(&x[1], &w[0], "weight channels")?;
         }
@@ -616,13 +619,18 @@ fn causal_conv_with_state(ctx: &mut InferenceContext) -> Result<(), ShapeInferEr
     if let (Some(history), Some(past)) = (&history, past_history) {
         matches(history, past, "past_state history")?;
     }
-    // A supplied contrib state can have a different dtype even if unranked.
-    // Leave the output declaration alone when the past type is unresolved.
-    if let Some(state) = ctx.input_type(state_input) {
-        let (dtype, batch, channels) =
-            (state.dtype, state.shape[0].clone(), state.shape[1].clone());
-        let history = history.unwrap_or_else(|| ctx.fresh_dim());
-        ctx.set_output(1, dtype, vec![batch, channels, history]);
+    if let Some(dtype) = state_dtype {
+        let geometry = if state_input == 3 {
+            past_shape.or(input_shape)
+        } else {
+            input_shape
+        };
+        if let Some(shape) = geometry {
+            let history = history.unwrap_or_else(|| ctx.fresh_dim());
+            ctx.set_output(1, dtype, vec![shape[0].clone(), shape[1].clone(), history]);
+        } else {
+            ctx.set_output_dtype(1, dtype);
+        }
     }
     Ok(())
 }

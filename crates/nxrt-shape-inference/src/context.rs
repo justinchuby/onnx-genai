@@ -34,7 +34,7 @@ impl TypeInfo {
     }
 }
 
-/// A tensor leaf inside a [`ValueType`] container element type.
+/// A tensor type fact whose rank may be unknown.
 ///
 /// Unlike the top-level [`TypeInfo`] used by the tensor-only path, the `shape`
 /// is *optional*: a container producer such as `SequenceEmpty` knows only the
@@ -83,12 +83,9 @@ impl From<TypeInfo> for TensorType {
 /// The full type of a value: a tensor, or a container whose element type is
 /// itself a [`ValueType`].
 ///
-/// ONNX values are tensors in the overwhelming majority of graphs; the tensor
-/// path never materialises a `ValueType` at all (a value with no recorded
-/// `ValueType` is, by construction, a plain tensor). The container variants
-/// exist only so `Sequence`/`Optional`/`Map` operators can propagate their
-/// element types. This layer is *additive*: it wraps, and never replaces,
-/// [`TypeInfo`], so the tensor-only path stays byte-identical.
+/// Ordinary ranked tensors use [`TypeInfo`] directly. `ValueType` carries
+/// tensor facts when rank is unknown and represents the element types of
+/// `Sequence`/`Optional`/`Map` values.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ValueType {
     /// A tensor value.
@@ -135,8 +132,8 @@ impl ValueType {
 pub struct NodeIo {
     pub type_info: Option<TypeInfo>,
     pub shape_data: Option<ShapeData>,
-    /// The container type of this slot, or a dtype-only tensor fact for an
-    /// explicitly omitted output. Ordinary tensor values use `type_info`.
+    /// The container type of this slot, or a dtype-only tensor fact.
+    /// Ranked tensor values use `type_info`.
     pub value_type: Option<ValueType>,
 }
 
@@ -148,6 +145,23 @@ impl NodeIo {
             shape_data: None,
             value_type: None,
         }
+    }
+
+    /// A tensor slot with known element type but unknown rank.
+    pub fn unranked_tensor(dtype: DataType) -> Self {
+        Self {
+            value_type: Some(ValueType::Tensor(TensorType::dtype_only(dtype))),
+            ..Self::default()
+        }
+    }
+
+    /// The known tensor element type, independently of rank.
+    pub fn tensor_dtype(&self) -> Option<DataType> {
+        self.type_info
+            .as_ref()
+            .map(|info| info.dtype)
+            .or_else(|| Some(self.value_type.as_ref()?.as_tensor()?.dtype))
+            .filter(|&dtype| dtype != DataType::Undefined)
     }
 
     /// An i/o slot carrying a container [`ValueType`].
@@ -435,7 +449,7 @@ impl<'a> InferenceContext<'a> {
         self.inputs.get(i)?.type_info.as_ref()
     }
 
-    /// The container [`ValueType`] of input `i`, if it is a container value.
+    /// The container or unranked tensor [`ValueType`] of input `i`.
     pub fn input_value_type(&self, i: usize) -> Option<&ValueType> {
         self.inputs.get(i)?.value_type.as_ref()
     }
@@ -447,7 +461,7 @@ impl<'a> InferenceContext<'a> {
 
     /// The inferred dtype of input `i`, if resolved.
     pub fn input_dtype(&self, i: usize) -> Option<DataType> {
-        self.input_type(i).map(|t| t.dtype)
+        self.inputs.get(i)?.tensor_dtype()
     }
 
     /// The inferred rank of input `i`, if resolved.
@@ -466,6 +480,12 @@ impl<'a> InferenceContext<'a> {
     pub fn set_output_type(&mut self, i: usize, type_info: TypeInfo) {
         if let Some(slot) = self.outputs.get_mut(i) {
             slot.type_info = Some(type_info);
+            if matches!(
+                slot.value_type,
+                Some(ValueType::Tensor(TensorType { shape: None, .. }))
+            ) {
+                slot.value_type = None;
+            }
         }
     }
 
@@ -473,6 +493,17 @@ impl<'a> InferenceContext<'a> {
     pub fn set_output_value_type(&mut self, i: usize, value_type: ValueType) {
         if let Some(slot) = self.outputs.get_mut(i) {
             slot.value_type = Some(value_type);
+        }
+    }
+
+    /// Set only the element type of output `i`, without inferring rank.
+    pub fn set_output_dtype(&mut self, i: usize, dtype: DataType) {
+        if let Some(slot) = self.outputs.get_mut(i) {
+            if let Some(info) = &mut slot.type_info {
+                info.dtype = dtype;
+            } else {
+                slot.value_type = Some(ValueType::Tensor(TensorType::dtype_only(dtype)));
+            }
         }
     }
 

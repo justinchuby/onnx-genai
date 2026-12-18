@@ -341,8 +341,11 @@ pub(crate) fn infer_node_output_dtypes(
                 .values()
                 .get(*value_id)
                 .ok_or_else(|| format!("input value {value_id:?} is missing from the graph; reconnect the input to a live value before compiling"))?;
-            let (Some(dtype), Some(shape)) = (value.tensor_dtype(), value.tensor_shape()) else {
+            let Some(dtype) = value.tensor_dtype() else {
                 return Ok(NodeIo::default());
+            };
+            let Some(shape) = value.tensor_shape() else {
+                return Ok(NodeIo::unranked_tensor(dtype));
             };
             let shape = shape
                 .iter()
@@ -370,15 +373,7 @@ pub(crate) fn infer_node_output_dtypes(
             &mut interner,
         )
         .map_err(|error| error.to_string())?;
-    Ok(outputs
-        .into_iter()
-        .map(|output| {
-            output
-                .type_info
-                .map(|info| info.dtype)
-                .or_else(|| Some(output.value_type?.as_tensor()?.dtype))
-        })
-        .collect())
+    Ok(outputs.iter().map(NodeIo::tensor_dtype).collect())
 }
 
 fn node_io(input: &TensorView<'_>, read_operand: bool) -> Result<NodeIo, String> {
@@ -642,6 +637,11 @@ mod tests {
         assert_eq!(
             infer_node_output_dtypes(&graph, &node).unwrap(),
             [Some(DataType::Float16), Some(DataType::Float32)]
+        );
+        graph.mark_value_type_unknown(past);
+        assert_eq!(
+            infer_node_output_dtypes(&graph, &node).unwrap(),
+            [Some(DataType::Float16), None]
         );
     }
 

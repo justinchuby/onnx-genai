@@ -2161,6 +2161,48 @@ fn contrib_causal_conv_uses_runtime_bound_history() {
     );
 }
 
+#[test]
+fn contrib_causal_conv_infers_named_carry_from_unranked_past_dtype() {
+    let mut g = Graph::new();
+    g.set_opset_import("", 18);
+    g.set_opset_import("com.microsoft", 1);
+    let x = input(&mut g, "x", DataType::Float16, &[1, 3, 1]);
+    let weight = input(&mut g, "weight", DataType::Float16, &[3, 1, 3]);
+    let past = input(&mut g, "past", DataType::Float32, &[]);
+    g.mark_value_shape_unknown(past);
+    let y = g.create_named_value("y", DataType::Float16, static_shape([1, 3, 1]));
+    let present = g.create_named_value("present", DataType::Undefined, Shape::new());
+    g.mark_value_shape_unknown(present);
+    let mut conv = Node::new(
+        NodeId(0),
+        "CausalConvWithState",
+        vec![Some(x), Some(weight), None, Some(past)],
+        vec![y, present],
+    );
+    conv.set_domain("com.microsoft");
+    g.insert_node(conv);
+    g.set_outputs(vec![y, present]);
+
+    let mut session = InferenceSession::from_graph(g).expect("build native causal convolution");
+    assert!(session.graph().value(past).tensor_shape().is_none());
+    let fp16 = |values: &[f32]| {
+        values
+            .iter()
+            .flat_map(|&value| half::f16::from_f32(value).to_le_bytes())
+            .collect::<Vec<_>>()
+    };
+    let x = Tensor::from_raw(DataType::Float16, vec![1, 3, 1], &fp16(&[10., 20., 30.])).unwrap();
+    let weight = Tensor::from_raw(DataType::Float16, vec![3, 1, 3], &fp16(&[1.; 9])).unwrap();
+    let past = Tensor::from_f32(&[1, 3, 2], &[1., 2., 4., 8., 16., 32.]).unwrap();
+    let outputs = session
+        .run(&[("x", &x), ("weight", &weight), ("past", &past)])
+        .expect("allocate the named FP32 carry without a declared output type");
+    assert_eq!(outputs[0].as_bytes(), fp16(&[13., 32., 78.]));
+    assert_eq!(outputs[1].dtype, DataType::Float32);
+    assert_eq!(outputs[1].shape, [1, 3, 2]);
+    assert_eq!(outputs[1].to_vec_f32(), [2., 10., 8., 20., 32., 30.]);
+}
+
 /// A registered op whose declared output shape carries an unbound symbol can be
 /// sized from its concrete runtime inputs via the standard shape rule.
 #[test]

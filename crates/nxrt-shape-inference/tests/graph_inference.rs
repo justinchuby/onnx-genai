@@ -2662,12 +2662,33 @@ fn contrib_causal_conv_preserves_declared_state_dtype_with_unranked_past() {
     graph.insert_node(conv);
 
     let imports = graph.opset_imports().clone();
-    InferenceRegistry::default_registry()
-        .infer_graph(&mut graph, &imports, MergePolicy::Permissive)
-        .unwrap();
-    assert_eq!(graph.value(y).tensor_shape(), Some(&x_shape));
-    assert_eq!(graph.value(present).tensor_dtype(), Some(DataType::Float32));
-    assert_eq!(graph.value(present).tensor_shape(), Some(&past_shape));
+    let mut unknown_past_dtype = graph.clone();
+    unknown_past_dtype.mark_value_type_unknown(past);
+    let mut unknown_state_geometry = graph.clone();
+    unknown_state_geometry.mark_value_shape_unknown(x);
+    unknown_state_geometry.mark_value_type_unknown(present);
+    unknown_state_geometry.mark_value_shape_unknown(present);
+
+    for (mut graph, known_geometry) in [
+        (graph, true),
+        (unknown_past_dtype, true),
+        (unknown_state_geometry, false),
+    ] {
+        let report = InferenceRegistry::default_registry()
+            .infer_graph(&mut graph, &imports, MergePolicy::Permissive)
+            .unwrap();
+        assert!(report.containers.is_empty(), "dtype-only facts are tensors");
+        assert!(graph.value(past).tensor_shape().is_none());
+        assert_eq!(
+            graph.value(y).tensor_shape(),
+            known_geometry.then_some(&x_shape)
+        );
+        assert_eq!(graph.value(present).tensor_dtype(), Some(DataType::Float32));
+        assert_eq!(
+            graph.value(present).tensor_shape(),
+            known_geometry.then_some(&past_shape)
+        );
+    }
 }
 
 #[test]

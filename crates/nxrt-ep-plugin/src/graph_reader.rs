@@ -1925,6 +1925,79 @@ mod tests {
     use super::*;
 
     #[test]
+    #[cfg_attr(miri, ignore = "requires upstream ORT's model editor ABI")]
+    fn ort_unranked_past_metadata_types_causal_conv_scratch() {
+        let process = match nxrt_ort_testkit::ort_test_process() {
+            Ok(process) => process,
+            Err(error) => {
+                let _ = nxrt_ort_testkit::require_or_skip::<()>(None, error);
+                return;
+            }
+        };
+        let api = unsafe { &*process.api() };
+        let check = |status: *const ort::OrtStatus| {
+            if !status.is_null() {
+                let message = unsafe { api.GetErrorMessage.unwrap()(status) };
+                let message = unsafe { std::ffi::CStr::from_ptr(message) }
+                    .to_string_lossy()
+                    .into_owned();
+                unsafe { api.ReleaseStatus.unwrap()(status.cast_mut()) };
+                panic!("creating unranked ORT past_state metadata: {message}");
+            }
+        };
+        let mut graph = Graph::new();
+        graph.set_opset_import("com.microsoft", 1);
+        let past = unsafe {
+            let editor = api.GetModelEditorApi.unwrap()();
+            assert!(!editor.is_null(), "use full ORT with the model editor API");
+            let mut tensor = ptr::null_mut();
+            check(api.CreateTensorTypeAndShapeInfo.unwrap()(&mut tensor));
+            check(api.SetTensorElementType.unwrap()(
+                tensor,
+                ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
+            ));
+            let mut tensor_type = ptr::null_mut();
+            check((*editor).CreateTensorTypeInfo.unwrap()(
+                tensor,
+                &mut tensor_type,
+            ));
+            api.ReleaseTensorTypeAndShapeInfo.unwrap()(tensor);
+            let mut info = ptr::null_mut();
+            check((*editor).CreateValueInfo.unwrap()(
+                c"past_state".as_ptr(),
+                tensor_type,
+                &mut info,
+            ));
+            api.ReleaseTypeInfo.unwrap()(tensor_type);
+            let imported = OutboundGraphReader::read_value_info(api, info, &mut graph);
+            api.ReleaseValueInfo.unwrap()(info);
+            let (name, dtype, shape) = imported.unwrap();
+            assert_eq!(dtype, DataType::Float32);
+            assert!(shape.is_none(), "ORT dtype-only metadata is not a scalar");
+            OutboundGraphReader::create_value(&mut graph, &name, dtype, shape)
+        };
+
+        let x = graph.create_named_value("x", DataType::Float16, nxrt_ir::static_shape([1, 3, 5]));
+        let w = graph.create_named_value(
+            "weight",
+            DataType::Float16,
+            nxrt_ir::static_shape([3, 1, 3]),
+        );
+        let y = graph.create_named_value("y", DataType::Float16, nxrt_ir::static_shape([1, 3, 5]));
+        let mut node = Node::new_with_output_slots(
+            NodeId(0),
+            "CausalConvWithState",
+            vec![Some(x), Some(w), None, Some(past)],
+            vec![Some(y), None],
+        );
+        node.set_domain("com.microsoft");
+        assert_eq!(
+            crate::shared_shapes::infer_node_output_dtypes(&graph, &node).unwrap(),
+            [Some(DataType::Float16), Some(DataType::Float32)]
+        );
+    }
+
+    #[test]
     fn governed_partition_routes_shared_constant_and_internal_edge() {
         use nxrt_ir::{TensorData, WeightRef, static_shape};
 
