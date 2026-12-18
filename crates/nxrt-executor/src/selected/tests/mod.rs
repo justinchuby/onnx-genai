@@ -3206,6 +3206,63 @@ fn only_gqa_cache_inputs_use_physical_capacity_as_kernel_geometry() {
     assert!(!kernel_input_uses_physical_capacity(&attention, 4));
 }
 
+#[test]
+fn index_share_binding_and_capture_use_the_same_capacity_contract() {
+    for (has_bias, aliases_present, capacity_safe) in [
+        (true, true, true),
+        (true, false, false),
+        (false, true, false),
+    ] {
+        let mut graph = Graph::new();
+        let seq = graph.intern_symbol("state_extent");
+        let state_shape = vec![
+            Dim::Static(1),
+            Dim::Static(1),
+            Dim::Symbolic(seq),
+            Dim::Static(4),
+        ];
+        let key = graph.create_named_value("key_state", DataType::Float32, state_shape.clone());
+        let value = graph.create_named_value("value_state", DataType::Float32, state_shape.clone());
+        let query =
+            graph.create_named_value("query", DataType::Float32, static_shape([1, 1, 1, 4]));
+        let bias = graph.create_named_value("bias", DataType::Float32, state_shape.clone());
+        let mut outputs = vec![graph.create_named_value(
+            "attended",
+            DataType::Float32,
+            static_shape([1, 1, 1, 4]),
+        )];
+        if aliases_present {
+            outputs.extend([
+                graph.create_named_value("key_result", DataType::Float32, state_shape.clone()),
+                graph.create_named_value("value_result", DataType::Float32, state_shape),
+            ]);
+        }
+        let mut node = Node::new(
+            NodeId(0),
+            "IndexShare",
+            vec![
+                Some(query),
+                None,
+                None,
+                Some(key),
+                Some(value),
+                None,
+                has_bias.then_some(bias),
+            ],
+            outputs,
+        );
+        node.set_domain(nxrt_ir::RUNTIME_DOMAIN);
+        assert_eq!(kernel_input_uses_physical_capacity(&node, 3), capacity_safe);
+        assert_eq!(kernel_input_uses_physical_capacity(&node, 4), capacity_safe);
+        assert!(!kernel_input_uses_physical_capacity(&node, 6));
+        graph.insert_node(node);
+        assert_eq!(
+            collect_capacity_pinned_kv_symbols(&graph).contains(&seq),
+            capacity_safe
+        );
+    }
+}
+
 // C1 (build-time growing-symbol classifier, DENYLIST on BOTH edges): a pointwise
 // op is capture-eligible iff NEITHER any input NOR any output references a symbol
 // in the GROWING set (`compute_capture_growing_symbols`) — the KV/total-sequence

@@ -636,12 +636,8 @@ impl Executor {
             let Some(slots) = attention_kv_cache_slots(node) else {
                 continue;
             };
-            let capacity_form = !slots.past_inputs.is_empty()
-                && slots.past_inputs.len() == slots.present_outputs.len()
-                && slots
-                    .past_inputs
-                    .iter()
-                    .all(|&idx| kernel_input_uses_physical_capacity(node, idx));
+            let capacity_form = slots.past_inputs.len() == slots.present_outputs.len()
+                && slots.past_uses_physical_capacity(node);
             if !capacity_form
                 || !node_capture_seq_independent(&self.graph, node, &self.capture_growing_symbols)
             {

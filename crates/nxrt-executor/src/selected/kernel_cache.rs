@@ -74,81 +74,6 @@ impl KernelKey {
     }
 }
 
-/// The KV-cache I/O **slot indices** of a recognized stateful attention node.
-///
-/// `.past_inputs` are the input tensors whose sequence axis GROWS each decode
-/// step (the KV cache), as opposed to a fixed-capacity recurrent state;
-/// `.present_outputs` are the corresponding grown outputs. The indices mirror
-/// the authoritative structural list in
-/// [`kernel_input_uses_physical_capacity`](super::geometry::kernel_input_uses_physical_capacity):
-/// GQA past_key/value = inputs 3,4; default-domain `Attention` = inputs 4,5;
-/// `pkg.nxrt._private::IndexShare` = inputs 3,4. `present_key`/`present_value` are the
-/// GQA-family `outputs[1]`/`outputs[2]`.
-///
-/// `pkg.nxrt._private`/`com.microsoft`::`CompressedSparseAttention` (CSA) has no separate
-/// past-KV inputs (its cache is stateful device state); instead its
-/// total-sequence-length-derived cache records land on `outputs[1]`/`outputs[3]`
-/// (`[query[0], records, width]`, penultimate = `records`). Dynamic ratio-4 CSA
-/// additionally mints a fresh, growing `selections` symbol on the **last** axis
-/// of `outputs[5]` (`[query[0], index_heads, query_seq, selections]`); that axis
-/// is captured via [`KvCacheSlots::last_axis_outputs`], since it is the trailing
-/// (not penultimate) dim. See
-/// `nxrt-shape-inference/src/handlers/custom_ops.rs::compressed_sparse_attention`.
-///
-/// This op list is one of two complementary growing-symbol sources (see
-/// [`compute_capture_growing_symbols`]); an attention variant not listed here is
-/// still covered by the generic declared-KV-I/O scan (any `past…`/`present…`
-/// rank-4 boundary tensor), so a missing entry degrades gracefully rather than
-/// silently admitting a growing op.
-#[derive(Default)]
-pub(super) struct KvCacheSlots {
-    /// Inputs whose penultimate (sequence) axis grows each decode step.
-    pub(super) past_inputs: &'static [usize],
-    /// Outputs whose penultimate (sequence/record) axis grows each decode step.
-    pub(super) present_outputs: &'static [usize],
-    /// Outputs whose **last** axis is a growing symbol (CSA `selections`).
-    pub(super) last_axis_outputs: &'static [usize],
-}
-
-pub(super) fn attention_kv_cache_slots(node: &Node) -> Option<KvCacheSlots> {
-    if node.domain() == "com.microsoft" && node.op_type == "GroupQueryAttention" {
-        return Some(KvCacheSlots {
-            past_inputs: &[3, 4],
-            present_outputs: &[1, 2],
-            last_axis_outputs: &[],
-        });
-    }
-    if node.is_default_domain() && node.op_type == "Attention" {
-        return Some(KvCacheSlots {
-            past_inputs: &[4, 5],
-            present_outputs: &[1, 2],
-            last_axis_outputs: &[],
-        });
-    }
-    if node.domain() == "pkg.nxrt._private" && node.op_type == "IndexShare" {
-        return Some(KvCacheSlots {
-            past_inputs: &[3, 4],
-            present_outputs: &[1, 2],
-            last_axis_outputs: &[],
-        });
-    }
-    if (node.domain() == "pkg.nxrt._private" || node.domain() == "com.microsoft")
-        && node.op_type == "CompressedSparseAttention"
-    {
-        // CSA cache records (derived from total_sequence_length) live on the
-        // penultimate axis of outputs 1 and 3; it has no past-KV inputs. The
-        // ratio-4 variant additionally mints a growing `selections` symbol on
-        // the LAST axis of output 5 (`[query[0], index_heads, query_seq,
-        // selections]`), which the penultimate scan would miss.
-        return Some(KvCacheSlots {
-            past_inputs: &[],
-            present_outputs: &[1, 3],
-            last_axis_outputs: &[5],
-        });
-    }
-    None
-}
-
 /// If `shape` is a KV-cache tensor, the [`SymbolId`] on its **growing** sequence
 /// axis. The KV layout is `[batch, kv_heads, sequence, head_dim]`, so the
 /// sequence axis is the **penultimate** dim — this is the exact structural
@@ -430,12 +355,7 @@ pub(super) fn collect_capacity_pinned_kv_symbols(graph: &Graph) -> HashSet<Symbo
         // Require that EVERY past-KV input is read as physical capacity (the
         // device-valid-length path). An op with no past inputs (CSA) or any
         // growing-concat input does not qualify.
-        let capacity_form = !slots.past_inputs.is_empty()
-            && slots
-                .past_inputs
-                .iter()
-                .all(|&idx| super::geometry::kernel_input_uses_physical_capacity(node, idx));
-        if !capacity_form {
+        if !slots.past_uses_physical_capacity(node) {
             continue;
         }
         for &idx in slots.past_inputs {

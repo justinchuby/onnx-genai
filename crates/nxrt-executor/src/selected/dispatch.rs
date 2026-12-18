@@ -3147,8 +3147,8 @@ pub(super) fn bound_kernel_output_shape<'a>(
     }
     let bound = external.outputs.get(&value)?;
     let physical = &bound.shape;
-    let capacity_inputs = kernel_input_uses_physical_capacity(node, 4)
-        && kernel_input_uses_physical_capacity(node, 5);
+    let capacity_inputs =
+        attention_kv_cache_slots(node).is_some_and(|slots| slots.past_uses_physical_capacity(node));
     (bound.accepts_subshape
         && physical.len() == logical.len()
         && physical
