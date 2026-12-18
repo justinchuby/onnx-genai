@@ -14092,7 +14092,7 @@ fn metal_rms_accepts_intermediate_rank_resolved_by_shape_specialization() -> any
     let tail = graph.create_value(DataType::Int64, vec![tail_rank]);
     let end = graph.create_value(DataType::Int64, static_shape([1]));
     let compact = graph.create_value(DataType::Float32, Vec::new());
-    let normalized = graph.create_value(DataType::Float32, Vec::new());
+    let normalized = graph.create_value(DataType::Undefined, Vec::new());
     graph.mark_value_shape_unknown(compact);
     graph.mark_value_shape_unknown(normalized);
     let final_shape = graph.create_value(DataType::Int64, static_shape([1]));

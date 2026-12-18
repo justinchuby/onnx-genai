@@ -726,14 +726,18 @@ fn rms_fp32(node: &Node, opset: u64, x: &Shape, scale: &Shape) -> Option<Spec> {
     .then_some(spec)
 }
 
-fn graph_rms_fp32_shapes<'a>(node: &Node, graph: &'a Graph) -> Option<[Option<&'a Shape>; 2]> {
+fn graph_rms_fp32_shapes<'a>(
+    node: &Node,
+    graph: &'a Graph,
+    accepts_dtype: impl Fn(DataType) -> bool,
+) -> Option<[Option<&'a Shape>; 2]> {
     let ([Some(x), Some(scale)], [Some(y)]) = (node.inputs(), node.outputs()) else {
         return None;
     };
     let [x, scale, y] = [x, scale, y].map(|&id| graph.value(id));
     if [x, scale, y]
         .iter()
-        .any(|value| value.dtype() != DataType::Float32)
+        .any(|value| !accepts_dtype(value.dtype()))
     {
         return None;
     }
@@ -741,7 +745,9 @@ fn graph_rms_fp32_shapes<'a>(node: &Node, graph: &'a Graph) -> Option<[Option<&'
 }
 
 pub(super) fn admits_graph_rms_fp32(node: &Node, graph: &Graph, opset: u64) -> bool {
-    match graph_rms_fp32_shapes(node, graph) {
+    match graph_rms_fp32_shapes(node, graph, |dtype| {
+        matches!(dtype, DataType::Float32 | DataType::Undefined)
+    }) {
         Some([Some(x), Some(scale)]) => rms_fp32(node, opset, x, scale).is_some(),
         Some(_) => {
             // Intermediate ranks may require specializing a shape-derived
@@ -760,7 +766,9 @@ pub(super) fn admits_graph_rms_fp32(node: &Node, graph: &Graph, opset: u64) -> b
 }
 
 pub(super) fn graph_rms_fp32(node: &Node, graph: &Graph, opset: u64) -> Option<Spec> {
-    let [Some(x), Some(scale)] = graph_rms_fp32_shapes(node, graph)? else {
+    let [Some(x), Some(scale)] =
+        graph_rms_fp32_shapes(node, graph, |dtype| dtype == DataType::Float32)?
+    else {
         return None;
     };
     rms_fp32(node, opset, x, scale)
