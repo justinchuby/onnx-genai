@@ -14,7 +14,7 @@ use super::block_quantized_matmul::BlockFormat;
 use crate::error::driver_err;
 use crate::runtime::CudaRuntime;
 
-const MODULE: &str = "q8_projection_v2";
+const MODULE: &str = "q8_projection_v3";
 const SOURCE: &str = include_str!("q8_projection.cu");
 const PLANE_ALIGN: usize = 256;
 const WARPS_PER_CTA: u32 = 4;
@@ -127,25 +127,42 @@ impl Q8Format {
         }
     }
 
-    /// Pipelined tensor-core entry (`q8g_k` in `q8_projection.cu`) with the
-    /// same argument list as [`Self::mma_entry`], for `mi` 16-row fragments
-    /// per warp (a CTA covers `32 * mi` rows); q8_k formats only.
+    /// Pipelined tensor-core entry (`q8g_k` / `q8g_0` in `q8_projection.cu`)
+    /// with the same argument list as [`Self::mma_entry`], for `mi` 16-row
+    /// fragments per warp (a CTA covers `32 * mi` rows).
     fn pipelined_entry(self, mi: usize) -> Option<&'static str> {
         Some(match (self, mi) {
             (Self::Q4K, 4) => "q8g_q4_k_m4",
             (Self::Q5K, 4) => "q8g_q5_k_m4",
             (Self::Q6K, 4) => "q8g_q6_k_m4",
+            (Self::Q8_0, 4) => "q8g_q8_0_m4",
+            (Self::Q4_0, 4) => "q8g_q4_0_m4",
+            (Self::Q5_0, 4) => "q8g_q5_0_m4",
             (Self::Q4K, 2) => "q8g_q4_k_m2",
             (Self::Q5K, 2) => "q8g_q5_k_m2",
             (Self::Q6K, 2) => "q8g_q6_k_m2",
+            (Self::Q8_0, 2) => "q8g_q8_0_m2",
+            (Self::Q4_0, 2) => "q8g_q4_0_m2",
+            (Self::Q5_0, 2) => "q8g_q5_0_m2",
             _ => return None,
         })
     }
 
-    /// Byte alignment the pipelined tiles' 16-byte weight loads need; Q6_K
-    /// super-blocks (210 bytes) are read with 2-byte loads.
+    /// Byte alignment the pipelined tiles' weight loads need: Q6_K
+    /// super-blocks (210 bytes) are read with 2-byte loads, q8_0-family block
+    /// pairs with 4-byte loads.
     fn pipelined_alignment(self) -> usize {
-        if self == Self::Q6K { 2 } else { 16 }
+        match self {
+            Self::Q6K => 2,
+            Self::Q8_0 | Self::Q4_0 | Self::Q5_0 => 4,
+            Self::Q4K | Self::Q5K => 16,
+        }
+    }
+
+    /// Whether the pipelined tiles can read every weight row of a bank with
+    /// `blocks` blocks per row: q8_0-family tiles fetch whole block pairs.
+    fn pipelined_admits_blocks(self, blocks: usize) -> bool {
+        self.arithmetic() == ActivationArithmetic::Q8K || blocks.is_multiple_of(2)
     }
 
     /// Expert-grouped tensor-core entry; every format shares one argument
@@ -203,6 +220,8 @@ thread_local! {
     /// Test override of the tile choice: 0 selects the legacy tensor-core
     /// tiles, 2 or 4 the pipelined tiles with that many fragments per warp.
     static FORCE_TILE_MI: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    /// The projection entry `launch` last ran on this thread.
+    static LAST_ENTRY: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
 }
 
 /// Fragments per warp (`MI`) of the pipelined tiles for this projection, or
@@ -213,6 +232,9 @@ fn pipelined_mi(runtime: &CudaRuntime, p: &Q8Projection) -> Option<usize> {
         || !p
             .packed
             .is_multiple_of(p.format.pipelined_alignment() as u64)
+        || !p
+            .format
+            .pipelined_admits_blocks(p.k.div_ceil(p.format.block_values()))
     {
         return None;
     }
@@ -752,7 +774,7 @@ pub(super) fn launch(runtime: &CudaRuntime, p: &Q8Projection) -> Result<()> {
             let entry = p
                 .format
                 .pipelined_entry(mi)
-                .expect("pipelined_mi admits only q8_k formats");
+                .expect("pipelined_mi admits only formats with pipelined tiles");
             let function = runtime.nvrtc_function(MODULE, SOURCE, entry)?;
             let bytes = ((2 * 32 * mi + PIPELINED_TILE_COLS) * PIPELINED_PITCH) as u32;
             if runtime
@@ -838,6 +860,8 @@ pub(super) fn launch(runtime: &CudaRuntime, p: &Q8Projection) -> Result<()> {
         })
     }
     .map_err(|error| driver_err(&format!("launch {entry}"), error))?;
+    #[cfg(test)]
+    LAST_ENTRY.with(|last| last.set(Some(entry)));
     Ok(())
 }
 
@@ -914,7 +938,9 @@ mod tests {
             return;
         };
         let tensor_cores = runtime.capabilities().arch_tier().has_tensor_cores();
-        let (rows, k, n) = (70usize, 1000usize, 70usize);
+        // K = 1080 leaves a partial final block in every format and, for the
+        // q8_0 family, a half-filled final pipelined step (34 blocks).
+        let (rows, k, n) = (70usize, 1080usize, 70usize);
         let mut state = 0x2545_f491_4f6c_dd1du64;
         let mut next = move || {
             state ^= state << 13;
@@ -1029,13 +1055,28 @@ mod tests {
                 "{format:?}: dp4a tiles differ from the row kernel"
             );
             if tensor_cores {
+                let entry = || LAST_ENTRY.with(std::cell::Cell::get);
                 for mi in [0usize, 2, 4] {
                     FORCE_TILE_MI.with(|forced| forced.set(Some(mi)));
                     let mma_tiles = run(rows, 0, true);
-                    // Misaligned Q4_K/Q5_K banks keep the legacy tiles; Q6_K's
-                    // pipelined tiles read 2-byte aligned banks directly.
+                    let aligned_entry = entry();
+                    // Misaligned Q4_K/Q5_K and q8_0-family banks keep the
+                    // legacy tiles; Q6_K's pipelined tiles read 2-byte aligned
+                    // banks directly.
                     let unaligned = run_with(rows, 0, true, shifted_ptr + 2);
+                    let unaligned_entry = entry();
                     FORCE_TILE_MI.with(|forced| forced.set(None));
+                    let tiles = |aligned: bool| match mi {
+                        0 => Some(format.mma_entry()),
+                        _ if aligned || format == Q8Format::Q6K => format.pipelined_entry(mi),
+                        _ => Some(format.mma_entry()),
+                    };
+                    assert_eq!(aligned_entry, tiles(true), "{format:?} mi={mi}");
+                    assert_eq!(
+                        unaligned_entry,
+                        tiles(false),
+                        "{format:?} mi={mi} unaligned"
+                    );
                     assert!(
                         mma_tiles == rows_kernel,
                         "{format:?}: tensor-core tiles (mi={mi}) differ from the row kernel"
