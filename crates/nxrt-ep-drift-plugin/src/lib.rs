@@ -2692,11 +2692,7 @@ impl ExecutionProvider for DriftProvider {
             }));
         }
         if let Some(select) = SelectOp::for_node(node, opset) {
-            return Ok(select::prepare(
-                select,
-                Arc::clone(&self.backend),
-                self.host.get_kernel(node, shapes, opset).ok(),
-            ));
+            return Ok(select::prepare(select, Arc::clone(&self.backend)));
         }
         if let Some(trilu) = Trilu::for_node(node, opset) {
             let [matrices, rows, columns] = trilu.geometry(shapes).ok_or_else(|| {

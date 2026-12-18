@@ -11,6 +11,7 @@ use nxrt_ep_api::{
     EpError, HostKernelData, HostKernelInput, HostKernelOutput, Kernel, KernelFactory, Result,
     TensorMut, TensorView,
 };
+use nxrt_ep_ops::host_predicates::{BoolBinOp, CmpOp};
 use nxrt_ir::{DataType, Node};
 
 use super::add::require_same_dtype;
@@ -163,48 +164,6 @@ fn borrow_or_copy_typed<'a, T: NumericElem>(
         }
     }
     Ok(Cow::Owned(to_dense::<T>(view)?))
-}
-
-#[derive(Clone, Copy)]
-enum BoolBinOp {
-    And,
-    Or,
-    Xor,
-    Eq,
-}
-
-impl BoolBinOp {
-    #[inline]
-    fn apply(self, lhs: bool, rhs: bool) -> bool {
-        match self {
-            Self::And => lhs && rhs,
-            Self::Or => lhs || rhs,
-            Self::Xor => lhs ^ rhs,
-            Self::Eq => lhs == rhs,
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-enum CmpOp {
-    Eq,
-    Gt,
-    Ge,
-    Lt,
-    Le,
-}
-
-impl CmpOp {
-    #[inline]
-    fn apply<T: PartialOrd>(self, lhs: T, rhs: T) -> bool {
-        match self {
-            Self::Eq => lhs == rhs,
-            Self::Gt => lhs > rhs,
-            Self::Ge => lhs >= rhs,
-            Self::Lt => lhs < rhs,
-            Self::Le => lhs <= rhs,
-        }
-    }
 }
 
 #[cfg(all(target_arch = "aarch64", not(miri)))]
