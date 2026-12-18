@@ -144,7 +144,7 @@ path — the same axis our per-op profiling flags as dominant. Available on Hopp
 
 **Linear attention is a current optimization target in this repo, not future work.**
 We already run the Qwen3.5 / Qwen3-Next hybrid family via
-`crates/onnx-runtime-ep-cuda/src/kernels/linear_attention.rs` —
+`crates/nxrt-ep-cuda/src/kernels/linear_attention.rs` —
 `com.microsoft::LinearAttention`, a gated delta-rule (Gated DeltaNet) kernel with a
 per-head recurrent state matrix, a faithful CUDA port of ORT's `linear_attention.cc`
 (design note: `.squad/decisions/inbox/cohaagen-linear-attention-design.md`).
@@ -175,7 +175,7 @@ performance on the table. FLA is the **perf reference** for the upgrade:
 
 **Also a live path, not future work.** The hybrid linear-attention models pair the
 gated delta-rule with a causal depthwise short conv, which we already run via
-`crates/onnx-runtime-ep-cuda/src/kernels/causal_conv_with_state.rs` —
+`crates/nxrt-ep-cuda/src/kernels/causal_conv_with_state.rs` —
 `com.microsoft::CausalConvWithState` (Mamba / linear-attention "short conv"), a
 faithful CUDA port with a rolling `[B, C, K-1]` state cache. Like §4 it is a
 correctness port: **one thread per `(b, c)` row**, f32 accumulation.

@@ -90,7 +90,7 @@ jobs:
             [ -f "$package/inference_metadata.yaml" ] || continue
             validated=$((validated + 1))
             cargo run --quiet \
-              -p onnx-genai-metadata --bin validate_metadata -- "$package" \
+              -p nxrt-metadata --bin validate_metadata -- "$package" \
               || failed="$failed $package"
           done
           if [ "$validated" -eq 0 ]; then
@@ -107,7 +107,7 @@ jobs:
       - name: Validate shared-state pixel-flow semantics
         run: |
           cargo run --quiet \
-            -p onnx-genai-metadata --bin validate_metadata -- \
+            -p nxrt-metadata --bin validate_metadata -- \
             validation/generated/shared_state_pixel_flow
       - name: Execute all workflow packages
         run: |
@@ -115,7 +115,7 @@ jobs:
             'import onnxruntime, pathlib; print(next((pathlib.Path(onnxruntime.__file__).parent / "capi").glob("libonnxruntime.so*")))')"
           MOBIUS_WORKFLOW_CONFORMANCE_DIR="$GITHUB_WORKSPACE/validation/generated" \
             ONNX_GENAI_ORT_LIB="$ORT_LIB" \
-            cargo test -p onnx-genai-engine \
+            cargo test -p nxrt-engine \
               --test onnx_genai_workflow_conformance -- --nocapture
       # This step selects BY NAME, and a name filter is the one selector
       # libtest does not police: a filter matching nothing prints
@@ -145,6 +145,6 @@ jobs:
             MOBIUS_WORKFLOW_CONFORMANCE_REQUIRED=1 \
             ONNX_GENAI_ORT_LIB="$ORT_LIB" \
             run_test_step "shared-state pixel-flow paths" \
-            cargo test -p onnx-genai-engine \
+            cargo test -p nxrt-engine \
               --test onnx_genai_workflow_conformance \
               shared_state_pixel_flow -- --nocapture

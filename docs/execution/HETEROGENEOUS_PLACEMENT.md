@@ -7,7 +7,7 @@
 
 ## What exists today
 
-`onnx-runtime-session::hetero` plans a mixed-provider graph and executes its
+`nxrt-session::hetero` plans a mixed-provider graph and executes its
 topologically ordered convex partitions through one ordinary child `Executor`
 per partition. The existing `HeterogeneousPlan` remains the authority for node
 assignment, partition boundaries, and cross-provider transfers.
@@ -136,7 +136,7 @@ closed issue's old “public wiring is deferred” wording is no longer current.
 The CPU-only planner/executor contract:
 
 ```powershell
-cargo test --locked -p onnx-runtime-session hetero::tests -- --nocapture
+cargo test --locked -p nxrt-session hetero::tests -- --nocapture
 ```
 
 The real CUDA acceptance test on a configured CUDA 13.1 host:
@@ -144,7 +144,7 @@ The real CUDA acceptance test on a configured CUDA 13.1 host:
 ```powershell
 $env:ONNX_GENAI_HETERO = "1"
 $env:NXRT_REQUIRE_CUDA = "1"
-cargo test --locked -p onnx-runtime-session --features gpu-tests `
+cargo test --locked -p nxrt-session --features gpu-tests `
   --test hetero_cuda_gpu -- --test-threads=1 --nocapture
 ```
 

@@ -2,7 +2,7 @@ import os,subprocess,json,shutil,hashlib
 from pathlib import Path
 validation=json.loads(Path('/tmp/nxrt-worker-scratch-focused.json').read_text())
 assert len(validation)==7 and all(item['exit_code']==0 for item in validation), 'runtime regression must finish successfully before timing'
-sdk='/Users/justinc/Documents/GitHub/onnx-genai/target/debug/build/onnx-genai-ort-sys-14a8134a15d047e2/out/ort-prebuilt/lib'
+sdk='/Users/justinc/Documents/GitHub/nxrt/target/debug/build/onnx-genai-ort-sys-14a8134a15d047e2/out/ort-prebuilt/lib'
 os.environ.update(CARGO_TARGET_DIR='/tmp/nxrt-ci-triage-target',CARGO_PROFILE_RELEASE_DEBUG='0',CARGO_PROFILE_BENCH_DEBUG='0',CARGO_INCREMENTAL='0',CARGO_NET_OFFLINE='true',NXRT_ORT_LIB_DIR=sdk,ONNX_GENAI_ORT_LIB=sdk+'/libonnxruntime.1.32.0.dylib',RAYON_NUM_THREADS='1',ONNX_GENAI_CPU_DECODE_THREADS='1',VECLIB_MAXIMUM_THREADS='1',OPENBLAS_NUM_THREADS='1',ONNX_GENAI_HOST_ALLOC_CACHE_FLOOR_BYTES='1048576',NXRT_NBITS_SOURCE_SAMPLES='5')
 os.environ['PATH']='/opt/homebrew/Caskroom/miniconda/base/bin:'+os.environ['PATH']
 for name in ['ONNX_GENAI_PROFILE_MM','ONNX_GENAI_PROFILE_OPS']:

@@ -1,6 +1,6 @@
 """nxrt-ep-cpu — bundled ONNX Runtime plugin-EP (CPU) shared library.
 
-This package vendors the compiled ``onnx-runtime-ep-cpu-plugin`` cdylib and
+This package vendors the compiled ``nxrt-ep-cpu-plugin`` cdylib and
 exposes the absolute path to it, plus a thin helper to register it with an
 installed ``onnxruntime`` via ``register_execution_provider_library``.
 
@@ -32,7 +32,7 @@ REGISTRATION_NAME = "nxrt_ep_cpu"
 # Candidate filenames for the bundled cdylib across platforms. Rust emits
 # ``lib<stem>.so`` (Linux), ``lib<stem>.dylib`` (macOS) and ``<stem>.dll``
 # (Windows, no ``lib`` prefix).
-_LIB_STEM = "onnx_runtime_ep_cpu_plugin"
+_LIB_STEM = "nxrt_ep_cpu_plugin"
 _LIB_NAMES = (
     f"lib{_LIB_STEM}.so",
     f"lib{_LIB_STEM}.dylib",

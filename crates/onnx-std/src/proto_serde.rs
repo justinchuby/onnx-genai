@@ -2,7 +2,7 @@
 
 use std::sync::OnceLock;
 
-use onnx_runtime_loader::proto::{FILE_DESCRIPTOR_SET, ModelProto};
+use nxrt_loader::proto::{FILE_DESCRIPTOR_SET, ModelProto};
 use prost::Message;
 use prost_reflect::{DescriptorPool, DynamicMessage, MessageDescriptor};
 

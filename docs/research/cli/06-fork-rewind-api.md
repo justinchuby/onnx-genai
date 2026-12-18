@@ -119,7 +119,7 @@ slice adds `proptest` as an engine dev-dependency.
 
 Miri was not applied: the touched KV fork/rewind/page-table paths are safe Rust
 and the current changes did not add or modify `unsafe` or raw-pointer code in
-`onnx-genai-kv`.
+`nxrt-kv`.
 
 TLA+ was deliberately skipped for this slice. The repository already has TLA+
 tooling under `specs/tla`, but the local environment has no Java runtime and no

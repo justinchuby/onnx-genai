@@ -141,8 +141,8 @@ Marlin is **SM-version-specific**: `cp.async`/`LOP3` dequant is SM80+, and the t
 ## 8. Sources
 - Settled root cause & decisive numbers: `docs/research/leverb-phase0-capture-probe.md` (Phase-0 + Increment-0); `.squad/decisions.md` "Decode perf REOPENED — RESOLVED" (#928/#932/#933/#935/**#948**/**#949**).
 - Lever A (Marlin) scoping & the dispatch-bound diagnosis this doc must respect: `docs/research/decode-remaining-levers-feasibility.md`.
-- MatMulNBits M>1 = generic 16×16 CUDA-core tiled GEMM, capture flag forced at m>1: `crates/onnx-runtime-ep-cuda/src/kernels/matmul_nbits.rs:4803-4869, 6847-6866`.
-- GQA M>1 flash-prefill / reference-scores workspace + one-token capture signature: `crates/onnx-runtime-ep-cuda/src/kernels/group_query_attention.rs:842-1063, 3099-3110`.
-- SkipSimplifiedLayerNorm structurally capturable, `num_groups==1` policy "left conservative by design": `crates/onnx-runtime-ep-cuda/src/kernels/normalization.rs:2280-2331`.
+- MatMulNBits M>1 = generic 16×16 CUDA-core tiled GEMM, capture flag forced at m>1: `crates/nxrt-ep-cuda/src/kernels/matmul_nbits.rs:4803-4869, 6847-6866`.
+- GQA M>1 flash-prefill / reference-scores workspace + one-token capture signature: `crates/nxrt-ep-cuda/src/kernels/group_query_attention.rs:842-1063, 3099-3110`.
+- SkipSimplifiedLayerNorm structurally capturable, `num_groups==1` policy "left conservative by design": `crates/nxrt-ep-cuda/src/kernels/normalization.rs:2280-2331`.
 - Selective KV-commit / near-tie guard / EAGLE-3-MTP share `decode_verify`: `decode-remaining-levers-feasibility.md` §4; #935.
 - Portability (Rule 11): `RULES.md` §11; `docs/portability/2026-07-25-cuda-consumer-gpu-audit.md`.

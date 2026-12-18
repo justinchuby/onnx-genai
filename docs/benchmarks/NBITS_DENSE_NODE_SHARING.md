@@ -63,15 +63,15 @@ Final commands, source fingerprints and results are preserved in the adjacent
 
 
 ```sh
-cargo test --locked -p onnx-runtime-session --lib \
+cargo test --locked -p nxrt-session --lib \
   executor::tests::nbits_shape_variants_share_one_dense_weight_within_the_session_node \
   -- --exact --list
-cargo test --locked -p onnx-runtime-session --lib \
+cargo test --locked -p nxrt-session --lib \
   executor::tests::nbits_shape_variants_share_one_dense_weight_within_the_session_node \
   -- --exact --nocapture
-cargo test --locked -p onnx-runtime-ep-cpu --lib \
+cargo test --locked -p nxrt-ep-cpu --lib \
   kernels::matmul_nbits::tests::dense_weight_shared_shapes -- --list
-cargo test --locked -p onnx-runtime-ep-cpu --lib \
+cargo test --locked -p nxrt-ep-cpu --lib \
   kernels::matmul_nbits::tests::dense_weight_shared_shapes
 # Complete --lib tests and strict --all-targets Clippy run for both crates,
 # with and without the optional --features mlas reference.

@@ -4,7 +4,7 @@
 
 - Model: `/home/justinchu/qwen2.5-0.5b-int4-onnx`
 - Host: dual-socket Intel Xeon Platinum 8480C, 96 physical cores
-- Build: `cargo build --release -p onnx-genai-bench --features bench-native`
+- Build: `cargo build --release -p nxrt-bench --features bench-native`
 - Runtime: `RAYON_NUM_THREADS=24`, CPU EP, 4 generated tokens
 - Throughput sample: 3 warmups, 10 measured runs, nine interleaved
   baseline/change processes
@@ -291,7 +291,7 @@ kernel. The tiling code was therefore reverted; the simpler one-column direct
 kernel remains.
 
 The three targeted direct-int4 tests passed for both candidates. After the
-revert, `cargo test -p onnx-runtime-ep-cpu` passed all 411 unit tests (plus one
+revert, `cargo test -p nxrt-ep-cpu` passed all 411 unit tests (plus one
 ignored doctest), and the release native benchmark build passed.
 
 ### Ranked remaining levers

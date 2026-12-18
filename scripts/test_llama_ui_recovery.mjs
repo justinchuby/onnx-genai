@@ -22,7 +22,7 @@ assert(
   "Expected PLAYWRIGHT BINARY RECEIPT [VENDOR_ROOT]",
 );
 const vendor = resolve(
-  vendorArg ?? "crates/onnx-genai-server/vendor/llama-chat",
+  vendorArg ?? "crates/nxrt-server/vendor/llama-chat",
 );
 const hash = async (path) =>
   createHash("sha256")

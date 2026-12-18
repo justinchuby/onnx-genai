@@ -20,7 +20,7 @@ Local `cargo test -p <crate>` does not run the repository's policy scripts. When
 | Public API, behavior, or counted fixtures | Update callers, tests, snapshots, expected counts, and docs | Targeted `cargo test` proving >0 tests executed |
 | Maintained upstream crates (`crates/onnx-genai-{tokenizers,toktrie-hf-tokenizers,fancy-regex,regex-automata,minijinja,minijinja-contrib,symphonia-*}`) | Refresh `UPSTREAM.json` (`maintained_files` SHA-256) and `CHANGES.md` on any `src/` or `tests/` edit (#3437 → #3475) | `python3 crates/<crate>/verify_distribution.py --source-root .`, `python3 .github/scripts/test_prepare_tokenizer_test_fixtures.py`, `python3 -m unittest discover -s scripts -p test_minijinja_distribution.py` |
 | `ONNX_GENAI_*` / `NXRT_*` env vars (added, renamed, removed, or mentioned in docs) | Keep docs and `KNOWN_UNIMPLEMENTED` in sync with code (#3475) | `python3 .github/scripts/verify_documented_env_vars.py` |
-| CUDA test targets (`crates/onnx-runtime-ep-cuda/tests/`) | Register `*_gpu` targets in `EXPECTED_CUDA_TARGETS_BY_DIR`; keep CPU-only tests in non-`*_gpu` targets (#1909) | `python3 .github/scripts/verify_cuda_test_honesty.py --source-scan` |
+| CUDA test targets (`crates/nxrt-ep-cuda/tests/`) | Register `*_gpu` targets in `EXPECTED_CUDA_TARGETS_BY_DIR`; keep CPU-only tests in non-`*_gpu` targets (#1909) | `python3 .github/scripts/verify_cuda_test_honesty.py --source-scan` |
 | GitHub PR workflows (`.github/workflows/`) | Register in `WORKFLOW_JOB_INVENTORY` and `PR_TRIGGERED_WORKFLOWS` in `.github/scripts/workspace_test_packages.py` | `python3 .github/scripts/workspace_test_packages.py verify-workflow-integrity` |
 
 **Hidden-failure trap:** In multi-step CI jobs like `Rust quality`, an early failure (such as `cargo fmt --check`) aborts the job before later steps (`test_prepare_tokenizer_test_fixtures.py`, `test_minijinja_distribution.py`, clippy) run. Always run those downstream checks locally when fixing an early failure in the same job.
@@ -41,7 +41,7 @@ Required guards when adding or modifying a multi-path kernel:
 
 `.github/workflows/miri.yml` runs Miri under strict **Stacked Borrows** on `onnx-runtime-{ep-api,ep-cpu,ep-plugin,session,capi,memory,memory-api,dlpack}`.
 
-**Earned incident (#3475 — `ComputeInputSources` in `onnx-runtime-ep-api`):** Storing an opaque zero-sized C FFI handle (`#[repr(C)] struct OrtKernelContext { _private: [u8; 0] }`) as `&'a ort::OrtKernelContext` shrank its Stacked Borrows provenance to **0 bytes**. Native tests passed; Miri flagged UB as soon as `context_has_resources` retagged it back to `&HostKernelContext`.
+**Earned incident (#3475 — `ComputeInputSources` in `nxrt-ep-api`):** Storing an opaque zero-sized C FFI handle (`#[repr(C)] struct OrtKernelContext { _private: [u8; 0] }`) as `&'a ort::OrtKernelContext` shrank its Stacked Borrows provenance to **0 bytes**. Native tests passed; Miri flagged UB as soon as `context_has_resources` retagged it back to `&HostKernelContext`.
 
 - **Never materialize `&T` or `&mut T` for an opaque / ZST FFI type** (`OrtKernelContext`, `OrtApi`, `OrtKernelInfo`, etc.) whose backing allocation is accessed through a larger concrete type.
 - Store `*const T` / `*mut T` paired with `PhantomData<&'a T>` (and document `unsafe impl Send`/`Sync` invariants when the handle is thread-safe).
@@ -51,7 +51,7 @@ Required guards when adding or modifying a multi-path kernel:
 
 Default local builds (`cargo test -p <crate>`) routinely miss CI lanes with stricter flags or different OS semantics:
 
-- **Feature-matrix Clippy (`-D warnings`):** Run `cargo clippy --no-deps --all-targets` with `-D warnings` across the relevant feature flags of every touched crate (e.g., `native-backend`, `cuda` / `native-cuda`, `drift`, `gpu-tests`). This catches `clippy::large_enum_variant` (e.g., unboxed `InferenceSession` in `onnx-runtime-ep-drift-plugin` on `CUDA compile`), `#[cfg]`-gated unused imports, and missing `#[cfg_attr(not(feature = "gpu-tests"), ignore)]` guards (#1909, #1913, #3475).
+- **Feature-matrix Clippy (`-D warnings`):** Run `cargo clippy --no-deps --all-targets` with `-D warnings` across the relevant feature flags of every touched crate (e.g., `native-backend`, `cuda` / `native-cuda`, `drift`, `gpu-tests`). This catches `clippy::large_enum_variant` (e.g., unboxed `InferenceSession` in `nxrt-ep-drift-plugin` on `CUDA compile`), `#[cfg]`-gated unused imports, and missing `#[cfg_attr(not(feature = "gpu-tests"), ignore)]` guards (#1909, #1913, #3475).
 - **Windows mandatory file locks (`ERROR_LOCK_VIOLATION`, `Os { code: 33 }`):** On Linux and macOS, walking or reading files in a temp cache directory while a server/router/feed or lock guard still holds an open handle succeeds; on Windows it fails. In filesystem/server tests (`paired_hub_http_tests.rs`, #3475), explicitly drop live server/router/lock handles before inspecting temp directories and skip `.lock` sidecar files when reading artifact bytes.
 
 ## 5. Pre-merge CI hygiene

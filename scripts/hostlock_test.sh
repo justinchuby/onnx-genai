@@ -2861,7 +2861,7 @@ chk "and attributed to the environment" \
     "$(HOSTLOCK_CONF="$CONF" $HL status --porcelain | sed -n 's/^lock_dir_source=//p')" "env"
 
 # Parsing rules, each one a way for the two implementations to drift apart
-# silently (crates/onnx-runtime-hostmon reads the same file).
+# silently (crates/nxrt-hostmon reads the same file).
 printf '  lock_dir =  %s   # box-wide\n' "$LOCK.box" >"$CONF"
 chk "whitespace around the value and a trailing comment are not part of the path" \
     "$(cf "$CONF" lock_dir)" "$LOCK.box"

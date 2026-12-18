@@ -20,7 +20,7 @@ DSA decomposes cleanly into two halves along one data boundary — the
 2. **sparse attention** — gather the selected KV and attend → `output`.
    The existing `pkg.nxrt._private::IndexShare`.
 
-`onnx-genai-kv` remains the sole page/cache authority: `DsaIndexSelect` allocates
+`nxrt-kv` remains the sole page/cache authority: `DsaIndexSelect` allocates
 no pages, owns no cache, and invents no PagedAttention inputs. It is a pure
 function producing indices that `IndexShare` (which owns the KV I/O) consumes.
 
@@ -161,7 +161,7 @@ run-time index-validation step here — that lives in the consuming `IndexShare`
 ## Native runtime integration handoff (full-size GLM)
 
 - **One-authority invariant.** `DsaIndexSelect` produces indices; `IndexShare`
-  consumes them and owns KV I/O; `onnx-genai-kv` owns page/slot/lifetime. No
+  consumes them and owns KV I/O; `nxrt-kv` owns page/slot/lifetime. No
   second allocator, no op-side page allocation, no new PagedAttention inputs.
 - **Buffers.** All inputs are caller-owned and stable across decode steps; the
   fused op writes a fixed-width `[B,1,S,top_k]` int64 output. This is the shape

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Build a tiny target decoder plus matching Qwen3.5 MTP head with Mobius.
 
-Run from the onnx-genai repository root:
+Run from the nxrt repository root:
 
     PYTHONPATH=/Users/justinc/Documents/GitHub/mobius/src \
       python scripts/build_tiny_mtp_full.py

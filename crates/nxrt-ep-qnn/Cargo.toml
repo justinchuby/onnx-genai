@@ -1,0 +1,31 @@
+[package]
+name = "nxrt-ep-qnn"
+description = "Native pure-Rust Qualcomm QAIRT/QNN execution provider (Hexagon HTP NPU and Adreno GPU) for the ONNX runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords = ["onnx", "qnn", "qairt", "qualcomm", "npu"]
+categories = ["science", "hardware-support"]
+
+[dependencies]
+nxrt-qnn-sys = { workspace = true }
+nxrt-ir = { workspace = true }
+nxrt-ep-api = { path = "../nxrt-ep-api", version = "=0.1.0-dev.6", default-features = false }
+nxrt-cost-model = { workspace = true }
+nxrt-memory-api = { workspace = true }
+nxrt-optimizer = { workspace = true }
+libloading = { workspace = true }
+sha2 = { workspace = true }
+half = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+nxrt-ep-cpu = { workspace = true }
+nxrt-session = { workspace = true }
+nxrt-loader = { workspace = true }
+nxrt-shape-inference = { workspace = true }
+
+[lints]
+workspace = true

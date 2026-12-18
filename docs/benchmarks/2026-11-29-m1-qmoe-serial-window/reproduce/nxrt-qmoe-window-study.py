@@ -3,7 +3,7 @@ from pathlib import Path
 fd=int(os.environ['NXRT_VALIDATION_LOCK_FD']);assert os.fstat(fd).st_ino==344052582
 for key in list(os.environ):
  if (key.startswith(('ONNX_GENAI_','NXRT_')) and key != 'NXRT_VALIDATION_LOCK_FD') or key in ['RUSTFLAGS','RUSTDOCFLAGS','CARGO_ENCODED_RUSTFLAGS','CARGO_BUILD_TARGET']:os.environ.pop(key)
-sdk=Path('/Users/justinc/Documents/GitHub/onnx-genai/target/debug/build/onnx-genai-ort-sys-14a8134a15d047e2/out/ort-prebuilt/lib')
+sdk=Path('/Users/justinc/Documents/GitHub/nxrt/target/debug/build/onnx-genai-ort-sys-14a8134a15d047e2/out/ort-prebuilt/lib')
 os.environ.update(CARGO_TARGET_DIR='/tmp/nxrt-ci-triage-target',CARGO_PROFILE_RELEASE_DEBUG='0',CARGO_PROFILE_BENCH_DEBUG='0',CARGO_INCREMENTAL='0',CARGO_NET_OFFLINE='true',NXRT_ORT_LIB_DIR=str(sdk),ONNX_GENAI_ORT_LIB=str(sdk/'libonnxruntime.1.32.0.dylib'),RAYON_NUM_THREADS='1',ONNX_GENAI_CPU_DECODE_THREADS='1',VECLIB_MAXIMUM_THREADS='1',OPENBLAS_NUM_THREADS='1',ONNX_GENAI_WEIGHT_OFFLOAD='1',ONNX_GENAI_WEIGHT_OFFLOAD_PREFETCH='0',ONNX_GENAI_WEIGHT_OFFLOAD_HOST_BYTES='0')
 os.environ['PATH']='/opt/homebrew/Caskroom/miniconda/base/bin:'+os.environ['PATH']
 roots={'baseline':Path('/tmp/nxrt-qmoe-window-parent'),'candidate':Path('/tmp/nxrt-control-flow-weight-sharing')}
@@ -47,7 +47,7 @@ def snapshot():
   known=any(s in name.lower() for s in ['cargo','rustc','/target/','/nxrt-','/onnx','llama','probe-bin'])
   out.append('\t'.join([pid,ppid,cpu,Path(name).name if known else '<other>']))
  return '\n'.join(out)+'\n'
-packages=['onnx-runtime-ep-api','onnx-runtime-ep-cpu','onnx-runtime-session','onnx-runtime-memory-api','onnx-runtime-memory-governor','onnx-runtime-memory','onnx-runtime-ir','onnx-runtime-loader','onnx-runtime-optimizer','onnx-runtime-shape-inference','onnx-genai-runtime-config','onnx-runtime-tracer','onnx-runtime-hostmon','onnx-genai-ort-sys','onnx-runtime-virtual-memory','onnx-runtime-cuda-memory','onnx-runtime-quantization','onnx-runtime-ort-testkit']
+packages=['onnx-runtime-ep-api','onnx-runtime-ep-cpu','onnx-runtime-session','onnx-runtime-memory-api','onnx-runtime-memory-governor','onnx-runtime-memory','onnx-runtime-ir','onnx-runtime-loader','onnx-runtime-optimizer','onnx-runtime-shape-inference','nxrt-runtime-config','onnx-runtime-tracer','onnx-runtime-hostmon','onnx-genai-ort-sys','onnx-runtime-virtual-memory','onnx-runtime-cuda-memory','onnx-runtime-quantization','onnx-runtime-ort-testkit']
 save();oracles={};case_contracts={}
 for arm,root in roots.items():
  stable();out=report/arm;invalidated=[]

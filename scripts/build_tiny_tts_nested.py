@@ -253,7 +253,7 @@ def build_talker(path: Path) -> None:
         name="tiny_tts_nested_talker",
     )
     save_model(
-        ir.Model(graph, ir_version=8, producer_name="onnx-genai tiny-tts-nested fixture"),
+        ir.Model(graph, ir_version=8, producer_name="nxrt tiny-tts-nested fixture"),
         path,
     )
 
@@ -412,7 +412,7 @@ def build_code_predictor(path: Path) -> None:
         name="tiny_tts_nested_code_predictor",
     )
     save_model(
-        ir.Model(graph, ir_version=8, producer_name="onnx-genai tiny-tts-nested fixture"),
+        ir.Model(graph, ir_version=8, producer_name="nxrt tiny-tts-nested fixture"),
         path,
     )
 
@@ -442,7 +442,7 @@ def build_vocoder(path: Path) -> None:
         name="tiny_tts_nested_vocoder",
     )
     save_model(
-        ir.Model(graph, ir_version=8, producer_name="onnx-genai tiny-tts-nested fixture"),
+        ir.Model(graph, ir_version=8, producer_name="nxrt tiny-tts-nested fixture"),
         path,
     )
 

@@ -1,4 +1,4 @@
-# Foundry Local vs onnx-genai: model-vs-runtime isolation (CPU)
+# Foundry Local vs nxrt: model-vs-runtime isolation (CPU)
 
 **Author:** Sebastian (Performance) · **Date:** 2026-07-13 · **Machine:** Apple M1 Max
 
@@ -29,9 +29,9 @@ our runtime** — shows **decode parity**, not an FL advantage:
 | CPU | 10 cores (8 performance + 2 efficiency) |
 | memory | 32 GB |
 | OS | macOS 26.5.1 (build 25F80); Darwin arm64 |
-| onnx-genai commit | `8370d4781af5618589b7b3895f7abfeb352c971e` (working tree dirty: long-context KV fix in `decode.rs`) |
+| nxrt commit | `8370d4781af5618589b7b3895f7abfeb352c971e` (working tree dirty: long-context KV fix in `decode.rs`) |
 | Foundry Local | SDK 1.2.3; onnxruntime-genai CPU; ORT 1.26 |
-| onnx-genai runtime | CPU EP; ORT 1.27; `optimization_level = ORT_ENABLE_ALL`; ORT-default threads |
+| nxrt runtime | CPU EP; ORT 1.27; `optimization_level = ORT_ENABLE_ALL`; ORT-default threads |
 | protocol (HTTP) | OpenAI streaming, greedy `temperature=0`, `max_tokens=64`; **2 discarded warmups + 5 measured**; median / p90 |
 | protocol (direct) | `profile_decode` engine loop, `temperature=0`, 64 decode tokens, 2 warmups + 5 runs, interleaved |
 
@@ -44,13 +44,13 @@ Both models are Qwen2.5-0.5B-Instruct, int4 block-32 `MatMulNBits`, all `accurac
 | model | source | MatMulNBits | nodes | embedding | Q/K/V |
 |---|---|---:|---:|---|---|
 | **Foundry Local CPU** | `qwen2.5-0.5b-instruct-generic-cpu:4` (822 MB) | **121** | **299** | fp32 `Gather` | **fused `qkv_proj` (N=1152)** |
-| **onnx-genai cpu-recipe** | Mobius from Q4_0 GGUF | 169 | 394 | `GatherBlockQuantized` (int4) | three matmuls (896/128/128) |
+| **nxrt cpu-recipe** | Mobius from Q4_0 GGUF | 169 | 394 | `GatherBlockQuantized` (int4) | three matmuls (896/128/128) |
 
 FL model `model.onnx` SHA-256 `997228203ae563c7871e0d78e45e35f9062009822d5a945cf54091f14098cd21` — byte-identical to the 2026-07-12 benchmark's FL model, so results are directly comparable.
 
 ## TASK A — the decisive experiment: run FL's exact model through OUR runtime
 
-I loaded FL's cached CPU `model.onnx` into onnx-genai (CPU EP) with a hand-written
+I loaded FL's cached CPU `model.onnx` into nxrt (CPU EP) with a hand-written
 `inference_metadata.yaml` (GQA 14/2, head_dim 64, fp32 KV, max_seq 4096). Output
 was coherent ("... capital of France is Paris. It is the largest city in France
 ..."). FL's model has **no `position_ids` input**; our binder skips absent inputs,
@@ -78,7 +78,7 @@ so it ran unmodified.
 
 - **OURS-on-FL-model (~215 direct, ~212 HTTP) ≈ FL-on-FL-model (~200-212) ≈ OURS-on-our-model (~206-212).** Running FL's exact ONNX through our runtime does **not** make us faster — it lands at the same speed as our own model.
 - Therefore FL's **model structure gives no decode advantage that our runtime is failing to exploit**, and the decode **kernel is at parity** (both are ORT `MatMulNBits accuracy_level=4`).
-- On **long context, onnx-genai now leads FL (175.0 vs 159.8 tok/s)** after the fp32-GQA shared-KV-buffer fix (`decode.rs`). The 2026-07-12 gap (our 115.2 long) was that pre-fix growing-KV bug plus thermal-throttled sampling.
+- On **long context, nxrt now leads FL (175.0 vs 159.8 tok/s)** after the fp32-GQA shared-KV-buffer fix (`decode.rs`). The 2026-07-12 gap (our 115.2 long) was that pre-fix growing-KV bug plus thermal-throttled sampling.
 - The residual FL edge is **TTFT/prefill only** (~2-4%), not decode.
 
 ### Why the 2026-07-12 "FL leads 202.7 / 165.8" gap did not reproduce
@@ -94,7 +94,7 @@ Foundry Local was stable at ~200-212 across both days; only our number moved.
 
 Per decoder layer:
 
-| | Foundry Local | onnx-genai cpu-recipe |
+| | Foundry Local | nxrt cpu-recipe |
 |---|---|---|
 | Q/K/V projection | **1** `MatMulNBits` (N=1152, fused) | **3** (N=896,128,128) |
 | other matmuls/layer | o, gate, up, down (4) | o, gate, up, down (4) |
@@ -154,7 +154,7 @@ session option FL sets that we are missing.**
 
 ## Prioritized next steps
 
-1. **Correct the record (highest value, no code).** onnx-genai is at CPU decode
+1. **Correct the record (highest value, no code).** nxrt is at CPU decode
    parity with Foundry Local on FL's own model and **ahead on long context**
    (175 vs 160 tok/s). Stop treating FL as a decode target to catch; the
    2026-07-12 gap was pre-KV-fix + thermal. Re-run the four-way benchmark with
@@ -192,7 +192,7 @@ for M in foundry-cpu qwen2.5-0.5b-cpu-recipe; do
 done
 
 # 4. HTTP parity (start our server + FL service, then compare with >=2 warmups):
-ONNX_GENAI_EP=cpu ./target/release/onnx-genai-server --model models/qwen2.5-0.5b-cpu-recipe --model-id recipe --addr 127.0.0.1:8091
+ONNX_GENAI_EP=cpu ./target/release/nxrt-server --model models/qwen2.5-0.5b-cpu-recipe --model-id recipe --addr 127.0.0.1:8091
 conda run -n onnx python models/.scratch/fl_serve.py   # FL on :5273
 ./target/release/compare --runs 5 --warmups 2 --max-tokens 64 \
   --tokenizer models/qwen2.5-0.5b-cpu-recipe/tokenizer.json \

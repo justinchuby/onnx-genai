@@ -875,7 +875,7 @@ pub(super) fn plan_residency_with(
 /// expert-bank initializer value in `graph`, keyed by the initializer's
 /// [`ValueId`].
 ///
-/// Mirrors `onnx-genai-engine::engine::placement::qmoe_layers`'s input-index
+/// Mirrors `nxrt-engine::engine::placement::qmoe_layers`'s input-index
 /// convention (fc1 packed/scales/zero-points at 2/3/11, fc2 at 5/6/12, and an
 /// optional fc3 triple at 8/9/13) so both call sites derive layouts from the
 /// same node attributes/initializer shapes and cannot silently drift onto
@@ -996,7 +996,7 @@ fn qmoe_push_expert_layout(
 
 /// Resolve `value` to the [`onnx_runtime_ir::WeightRef`] it initializes,
 /// following one `Cast` producer (the same convention
-/// `onnx-genai-engine::engine::placement` uses for QMoE inputs that a graph
+/// `nxrt-engine::engine::placement` uses for QMoE inputs that a graph
 /// rewrite has cast to a wider compute dtype).
 fn qmoe_initializer(graph: &Graph, value: ValueId) -> Option<&onnx_runtime_ir::WeightRef> {
     if let Some(weight) = graph.initializers.get(&value) {
@@ -1064,7 +1064,7 @@ impl Executor {
             graph,
             weights,
             ep,
-            onnx_genai_runtime_config::runtime_config().require_cuda,
+            nxrt_runtime_config::runtime_config().require_cuda,
             hetero_placement_env_enabled(),
             fallback_ep,
         )
@@ -1080,7 +1080,7 @@ impl Executor {
             graph,
             weights,
             providers,
-            onnx_genai_runtime_config::runtime_config().require_cuda,
+            nxrt_runtime_config::runtime_config().require_cuda,
             hetero_placement_env_enabled(),
             fallback_ep,
         )

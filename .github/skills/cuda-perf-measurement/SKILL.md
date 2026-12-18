@@ -34,7 +34,7 @@ to silently produce nonsense.
 ```bash
 # GEMV achieved bandwidth at the real 30B projection shapes.
 CUDA_VISIBLE_DEVICES=<idle gpu> ONNX_GENAI_CUDA_DEVICE=0 \
-  cargo test -p onnx-runtime-ep-cuda --lib --features cuda \
+  cargo test -p nxrt-ep-cuda --lib --features cuda \
   decode_gemv_achieved_bandwidth -- --ignored --nocapture
 ```
 
@@ -196,8 +196,8 @@ backend:
 
 | Feature | What you get |
 | --- | --- |
-| `--features native-cuda` | **this repo's CUDA EP** (`onnx-runtime-ep-cuda`) |
-| `--features ort-cuda` | ORT's CUDA EP; `onnx-runtime-ep-cuda` is **not in the dependency graph at all** |
+| `--features native-cuda` | **this repo's CUDA EP** (`nxrt-ep-cuda`) |
+| `--features ort-cuda` | ORT's CUDA EP; `nxrt-ep-cuda` is **not in the dependency graph at all** |
 
 The features used to both be spelled `cuda` at different levels (the CLI's `cuda`
 meant ORT, the server's `cuda` meant native), which is how this trap was set. See
@@ -205,7 +205,7 @@ meant ORT, the server's `cuda` meant native), which is how this trap was set. Se
 
 Building with the second and editing a kernel produces a `cargo build` that
 finishes in under a second and changes nothing, because the crate you edited is
-not a dependency. `cargo tree -p onnx-genai-cli -i onnx-runtime-ep-cuda` printing
+not a dependency. `cargo tree -p nxrt-cli -i nxrt-ep-cuda` printing
 "nothing to print" is the tell. The measured effect was not subtle -- p50 per-token
 went from 24 ms to 532 ms -- but it reads as "my change caused a 22x regression"
 rather than "I am running a different backend", and the instinct is to go debug
@@ -215,7 +215,7 @@ the change.
 build:**
 
 ```bash
-strings -a target/release/onnx-genai | grep -c '<a string only your new code has>'
+strings -a target/release/nxrt | grep -c '<a string only your new code has>'
 ```
 
 Zero means you measured the old binary or the wrong feature set. This costs one

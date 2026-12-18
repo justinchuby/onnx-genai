@@ -35,40 +35,40 @@ session, eager, and EP API:
 
 | Concern | Current location | Current behavior |
 |---|---|---|
-| ONNX dtype | `crates/onnx-runtime-ir/src/dtype.rs:9-37` | `DataType::String` is represented. |
-| Element/storage sizing | `crates/onnx-runtime-ir/src/dtype.rs:39-67`, `119-149` | `String::byte_size()` is `0`; `checked_storage_bytes` consequently returns `Some(0)` for any string element count. |
-| Constant payload | `crates/onnx-runtime-ir/src/tensor.rs:8-24` | `TensorData` already separates numeric `data: Vec<u8>` from `strings: Vec<String>`. |
-| Session-owned tensor | `crates/onnx-runtime-session/src/tensor.rs:83-113` | Every runtime tensor owns a `DeviceBuffer`; no string variant exists. |
-| Session construction/access | `crates/onnx-runtime-session/src/tensor.rs:279-315`, `388-475` | `from_raw`, `as_bytes`, cloning, and typed access all assume byte storage. |
-| Eager-owned tensor | `crates/onnx-runtime-eager/src/tensor.rs:96-110`, `112-168`, `233-255` | Duplicates the same byte-only design. |
-| Kernel views | `crates/onnx-runtime-ep-api/src/tensor.rs:86-128`, `130-238`, `240-312` | Views are raw device pointers plus byte offsets; `validate` explicitly rejects `String`. |
-| Executor storage | `crates/onnx-runtime-session/src/executor.rs:271-355` | Runtime values are primarily `HashMap<ValueId, DeviceBuffer>` plus special maps for views/sequences. |
-| Initializer materialization | `crates/onnx-runtime-session/src/executor.rs:1040-1100` | All initializers are requested as bytes and placed in `DeviceBuffer`s. |
-| Runtime I/O | `crates/onnx-runtime-session/src/executor.rs:1798-1806`, `1883-1918` | Inputs are copied from `Tensor::as_bytes`; outputs are reconstructed with `Tensor::from_raw`. |
+| ONNX dtype | `crates/nxrt-ir/src/dtype.rs:9-37` | `DataType::String` is represented. |
+| Element/storage sizing | `crates/nxrt-ir/src/dtype.rs:39-67`, `119-149` | `String::byte_size()` is `0`; `checked_storage_bytes` consequently returns `Some(0)` for any string element count. |
+| Constant payload | `crates/nxrt-ir/src/tensor.rs:8-24` | `TensorData` already separates numeric `data: Vec<u8>` from `strings: Vec<String>`. |
+| Session-owned tensor | `crates/nxrt-session/src/tensor.rs:83-113` | Every runtime tensor owns a `DeviceBuffer`; no string variant exists. |
+| Session construction/access | `crates/nxrt-session/src/tensor.rs:279-315`, `388-475` | `from_raw`, `as_bytes`, cloning, and typed access all assume byte storage. |
+| Eager-owned tensor | `crates/nxrt-eager/src/tensor.rs:96-110`, `112-168`, `233-255` | Duplicates the same byte-only design. |
+| Kernel views | `crates/nxrt-ep-api/src/tensor.rs:86-128`, `130-238`, `240-312` | Views are raw device pointers plus byte offsets; `validate` explicitly rejects `String`. |
+| Executor storage | `crates/nxrt-session/src/executor.rs:271-355` | Runtime values are primarily `HashMap<ValueId, DeviceBuffer>` plus special maps for views/sequences. |
+| Initializer materialization | `crates/nxrt-session/src/executor.rs:1040-1100` | All initializers are requested as bytes and placed in `DeviceBuffer`s. |
+| Runtime I/O | `crates/nxrt-session/src/executor.rs:1798-1806`, `1883-1918` | Inputs are copied from `Tensor::as_bytes`; outputs are reconstructed with `Tensor::from_raw`. |
 
 The IR/protobuf layer is ahead of execution:
 
 - ONNX specifies `string_data` elements as UTF-8, without NUL termination or BOM
-  (`crates/onnx-runtime-ir/proto/onnx.proto3:711-716`), and forbids storing strings in
-  `raw_data` (`crates/onnx-runtime-ir/proto/onnx.proto3:728-733`).
+  (`crates/nxrt-ir/proto/onnx.proto3:711-716`), and forbids storing strings in
+  `raw_data` (`crates/nxrt-ir/proto/onnx.proto3:728-733`).
 - Loader import fills `TensorData::strings`, but currently uses lossy UTF-8 conversion
-  (`crates/onnx-runtime-loader/src/weights.rs:715-733`).
+  (`crates/nxrt-loader/src/weights.rs:715-733`).
 - Encoder export correctly selects `string_data` instead of `raw_data`
-  (`crates/onnx-runtime-loader/src/encoder.rs:423-438`).
+  (`crates/nxrt-loader/src/encoder.rs:423-438`).
 - `WeightStore::bytes` returns only `TensorData::data`
-  (`crates/onnx-runtime-loader/src/weights.rs:552-571`), so a string initializer reaches the
+  (`crates/nxrt-loader/src/weights.rs:552-571`), so a string initializer reaches the
   executor as an empty byte slice and its actual payload is not represented there.
 
 The rejection is visible at kernels too:
 
 - The raw EP view validator rejects strings because they have no fixed-width raw layout
-  (`crates/onnx-runtime-ep-api/src/tensor.rs:86-127`).
+  (`crates/nxrt-ep-api/src/tensor.rs:86-127`).
 - CPU byte movers reject any dtype with zero byte width
-  (`crates/onnx-runtime-ep-cpu/src/kernels/mod.rs:1031-1042`).
+  (`crates/nxrt-ep-cpu/src/kernels/mod.rs:1031-1042`).
 - `Identity` explicitly refuses strings to avoid silent data loss
-  (`crates/onnx-runtime-ep-cpu/src/kernels/identity.rs:30-43`).
+  (`crates/nxrt-ep-cpu/src/kernels/identity.rs:30-43`).
 - `Cast` explicitly refuses string sources and targets
-  (`crates/onnx-runtime-ep-cpu/src/kernels/cast.rs:142-157`).
+  (`crates/nxrt-ep-cpu/src/kernels/cast.rs:142-157`).
 
 ## 2. Representation options
 
@@ -90,7 +90,7 @@ Costs:
 - cloning the owned tensor deep-copies strings.
 
 Those costs are acceptable for the first runtime slice. Sequence storage already shares immutable
-whole tensors behind `Arc<Tensor>` (`crates/onnx-runtime-session/src/sequence.rs:163-207`), so
+whole tensors behind `Arc<Tensor>` (`crates/nxrt-session/src/sequence.rs:163-207`), so
 sequence insertion/selection does not require adding another `Arc` inside `TensorStorage`.
 String movement views can likewise borrow the existing owner without copying.
 
@@ -163,7 +163,7 @@ storage enum (or an equivalent exhaustively matched pair of maps). Prefer the en
 dtype from being recorded separately from an incompatible storage class.
 
 Do not combine this slice with a broad crate-hoist. The session and eager tensor implementations
-are currently duplicated (`crates/onnx-runtime-eager/src/tensor.rs:1-10`). First establish the
+are currently duplicated (`crates/nxrt-eager/src/tensor.rs:1-10`). First establish the
 storage/view contract with surgical changes; a later mechanical move to a shared
 `onnx-runtime-tensor` crate can remove duplication.
 
@@ -223,14 +223,14 @@ not need an all-at-once rewrite. A string-aware kernel overrides the new entry p
 only safe `&str`/owned-`String` access.
 
 This should compose with the existing `KernelInput::{Tensor, Weight}` extension seam
-(`crates/onnx-runtime-ep-api/src/kernel.rs:166-227`): broaden its tensor case to the
+(`crates/nxrt-ep-api/src/kernel.rs:166-227`): broaden its tensor case to the
 storage-aware view rather than creating a parallel dispatch stack.
 
 ### 3.3 Zero-copy views
 
 Raw tensors retain DLPack-style byte offsets. String tensors use **element offsets**, never byte
 offsets. Extend view-output metadata with a distinct string form rather than overloading
-`ViewOutput::byte_offset` (`crates/onnx-runtime-ep-api/src/kernel.rs:143-164`).
+`ViewOutput::byte_offset` (`crates/nxrt-ep-api/src/kernel.rs:143-164`).
 
 For a string slice/reshape/transpose:
 
@@ -304,7 +304,7 @@ and corrective accessor.
 - Clone `Raw` using the existing allocation/copy path.
 - Clone `Strings` with ordinary safe Rust cloning.
 - Drop `Raw` through the allocator/foreign guard ordering already documented in
-  `crates/onnx-runtime-session/src/tensor.rs:504-519`.
+  `crates/nxrt-session/src/tensor.rs:504-519`.
 - Drop `Strings` normally; no allocator or device pointer participates.
 - Debug output may report element count and encoded UTF-8 bytes, but must not dump sensitive
   string payloads by default.
@@ -322,7 +322,7 @@ The IR representation is already structurally suitable. Complete the path as fol
 5. Export only through `TensorProto.string_data`, one UTF-8 byte vector per element.
 6. Continue rejecting external string initializer encoding unless a spec-conforming external
    representation is designed; the current encoder already errors clearly
-   (`crates/onnx-runtime-loader/src/encoder.rs:449-483`).
+   (`crates/nxrt-loader/src/encoder.rs:449-483`).
 
 Add round-trip tests containing:
 
@@ -339,7 +339,7 @@ Strings are **not DLPack-representable**. Do not export a pointer to `String`, a
 `uint8` surrogate: each would claim a DLPack tensor contract that consumers cannot interpret.
 
 The Python DLPack exporter already rejects unsupported dtypes through `to_dldatatype`
-(`crates/onnx-runtime-python/src/dlpack.rs:55-87`). Preserve and strengthen this behavior:
+(`crates/nxrt-python/src/dlpack.rs:55-87`). Preserve and strengthen this behavior:
 
 - error text should explicitly say `tensor(string)` has no DLPack dtype;
 - `__dlpack_device__` must not imply that a string tensor is exportable;
@@ -349,12 +349,12 @@ The Python DLPack exporter already rejects unsupported dtypes through `to_dldata
 Other guards required:
 
 - `DeviceIoBinding` creation rejects `String` before allocation
-  (`crates/onnx-runtime-session/src/tensor.rs:139-171` is currently byte-sized).
+  (`crates/nxrt-session/src/tensor.rs:139-171` is currently byte-sized).
 - CUDA/other non-host EP placement rejects string values with an actionable host-only reason.
 - CUDA graph capture rejects any graph region containing string storage.
 - The raw C API `nxrt_create_tensor` rejects `String` and points callers to a future
   length-aware string constructor; it currently derives a zero expected byte count
-  (`crates/onnx-runtime-capi/src/lib.rs:455-527`).
+  (`crates/nxrt-capi/src/lib.rs:455-527`).
 - Python copy input/output paths gain explicit string-list/object-array conversion or return a
   binding-specific error; they must never call `as_bytes`.
 - Eager raw constructors/zero allocation reject `String` until their storage variant is wired.
@@ -374,12 +374,12 @@ possible:
 - `Cast` / `CastLike` string conversions with ONNX-defined formatting/parsing rules.
 
 Register standard kernels in the CPU registry at
-`crates/onnx-runtime-ep-cpu/src/kernels/mod.rs:220-270` and their later registration blocks.
+`crates/nxrt-ep-cpu/src/kernels/mod.rs:220-270` and their later registration blocks.
 Reuse existing shape-inference registrations where dtype-generic:
 
-- data ops: `crates/onnx-runtime-shape-inference/src/handlers/data_ops.rs:233-237`;
-- movement: `crates/onnx-runtime-shape-inference/src/handlers/movement.rs:1726-1733`;
-- `Where`: `crates/onnx-runtime-shape-inference/src/handlers/elementwise.rs:214-216`.
+- data ops: `crates/nxrt-shape-inference/src/handlers/data_ops.rs:233-237`;
+- movement: `crates/nxrt-shape-inference/src/handlers/movement.rs:1726-1733`;
+- `Where`: `crates/nxrt-shape-inference/src/handlers/elementwise.rs:214-216`.
 
 Each kernel still must check its exact ONNX opset/type constraints; storage support alone does not
 broaden an operator schema.
@@ -468,12 +468,12 @@ executor value classification.
 
 Shared/high-conflict files are:
 
-- `crates/onnx-runtime-session/src/tensor.rs`;
-- `crates/onnx-runtime-session/src/executor.rs`;
-- `crates/onnx-runtime-session/src/sequence.rs`;
-- `crates/onnx-runtime-ep-api/src/tensor.rs`;
-- `crates/onnx-runtime-ep-api/src/kernel.rs`;
-- likely `crates/onnx-runtime-eager/src/tensor.rs` if tensor APIs are synchronized.
+- `crates/nxrt-session/src/tensor.rs`;
+- `crates/nxrt-session/src/executor.rs`;
+- `crates/nxrt-session/src/sequence.rs`;
+- `crates/nxrt-ep-api/src/tensor.rs`;
+- `crates/nxrt-ep-api/src/kernel.rs`;
+- likely `crates/nxrt-eager/src/tensor.rs` if tensor APIs are synchronized.
 
 Merge/rebase the Sequence slice first, then adapt its `SeqTensor` and zero-copy element-view paths
 to match exhaustively on `TensorStorage`. Preserve its `Arc<Tensor>` sharing model; do not copy

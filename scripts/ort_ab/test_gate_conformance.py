@@ -23,7 +23,7 @@ Two roots are covered. `scripts/ort_ab/` is read by declaration: every `.py`
 must be listed as a driver, a generator, a library or a test, and a driver
 must call `hostlock_gate.require`.
 
-The second root, `crates/onnx-runtime-ep-cpu/benches/`, is read by behaviour
+The second root, `crates/nxrt-ep-cpu/benches/`, is read by behaviour
 instead of by declaration: it holds twenty-six analysis and harness scripts
 that are not mine, and a per-file role list there would be a claim about
 somebody else's lane that I would then have to keep true. So a file that
@@ -204,13 +204,13 @@ def imports_require_from_gate(tree: ast.Module) -> bool:
 
 
 # ---------------------------------------------------------------------------
-# The second root: crates/onnx-runtime-ep-cpu/benches
+# The second root: crates/nxrt-ep-cpu/benches
 # ---------------------------------------------------------------------------
 #
 # Read by behaviour rather than by declaration -- see the module docstring.
 # A file here that starts a process, imports the runtime or opens a session
 # must hold the lock or appear below.
-EP_BENCHES = ORT_AB.parents[1] / "crates" / "onnx-runtime-ep-cpu" / "benches"
+EP_BENCHES = ORT_AB.parents[1] / "crates" / "nxrt-ep-cpu" / "benches"
 
 # The two recognised reasons, both recording rather than excusing:
 #   known-gap: the file saturates the box and does not hold the lock yet.
@@ -1093,10 +1093,10 @@ def stale_shell_records(
 
 
 # The third language in that directory: Rust `[[bench]]` targets in
-# `crates/onnx-runtime-ep-cpu/`.
+# `crates/nxrt-ep-cpu/`.
 # Deferred to #2129 rather than bodged, because what must hold the lock for a
 # Rust bench is the `cargo bench` *invocation* -- the source has no process
-# boundary to wrap, and `cargo bench -p onnx-runtime-ep-cpu` (the headline
+# boundary to wrap, and `cargo bench -p nxrt-ep-cpu` (the headline
 # line in that directory's README) runs all thirteen back to back.
 #
 # Most existing targets remain pinned as the deferred #2129 inventory. New
@@ -1156,7 +1156,7 @@ def rust_benches(manifest: Path) -> frozenset[str]:
 
 def locked_rust_bench_commands(
     document: str | None = None,
-    package_name: str = "onnx-runtime-ep-cpu",
+    package_name: str = "nxrt-ep-cpu",
 ) -> dict[str, list[str]]:
     """Exact Rust bench selectors whose executable invocation holds the lock."""
     if document is None:
@@ -1562,7 +1562,7 @@ class Vacuity(unittest.TestCase):
         # there that start a benchmark are ungated today.
         pr_block, push_block = self.trigger_blocks()
         for block in (pr_block, push_block):
-            self.assertEqual(block.count('"crates/onnx-runtime-ep-cpu/benches/**"'), 1)
+            self.assertEqual(block.count('"crates/nxrt-ep-cpu/benches/**"'), 1)
 
     def test_the_scanned_roots_and_the_trigger_agree(self):
         # Stated as a relation rather than two literals: the roots this file
@@ -1882,7 +1882,7 @@ class Delegation(unittest.TestCase):
 
 
 class EpBenches(unittest.TestCase):
-    """The second root: crates/onnx-runtime-ep-cpu/benches."""
+    """The second root: crates/nxrt-ep-cpu/benches."""
 
     def test_every_harness_there_holds_the_lock_or_carries_a_recorded_gap(self):
         self.assertEqual(ep_failures(ep_sources()), [])
@@ -1896,7 +1896,7 @@ class EpBenches(unittest.TestCase):
 
     def test_a_harness_one_directory_down_is_still_read(self):
         # The #2079 MUST FIX, transplanted: the workflow filter is
-        # `crates/onnx-runtime-ep-cpu/benches/**`, so a push touching a file
+        # `crates/nxrt-ep-cpu/benches/**`, so a push touching a file
         # in a subdirectory runs this job. A non-recursive glob would run it,
         # read nothing and go green. Planted rather than asserted, because a
         # pure-function assertion passes just as well with `glob` while the
@@ -2405,12 +2405,12 @@ class EpShellHarnesses(unittest.TestCase):
 
 class SessionRustBenches(unittest.TestCase):
     def test_session_benches_have_exact_locked_invocations(self):
-        root = EP_BENCHES.parent.parent / "onnx-runtime-session"
+        root = EP_BENCHES.parent.parent / "nxrt-session"
         found = rust_benches(root / "Cargo.toml")
         self.assertEqual(found, frozenset({"workspace_loan", "expert_cost_calibration"}))
         commands = locked_rust_bench_commands(
             (root / "benches" / "README.md").read_text(encoding="utf-8"),
-            package_name="onnx-runtime-session",
+            package_name="nxrt-session",
         )
         self.assertEqual(set(commands), set(found))
         for name in found:
@@ -2439,7 +2439,7 @@ class EpRustBenches(unittest.TestCase):
         self.assertGreaterEqual(len(found), 14)
         self.assertIn("decode_gap_park_ab", found)
         self.assertIn("einsum", found)
-        self.assertNotIn("onnx-runtime-ep-cpu", found)
+        self.assertNotIn("nxrt-ep-cpu", found)
 
     def test_governed_benches_have_one_exact_locked_invocation(self):
         commands = locked_rust_bench_commands()
@@ -2460,14 +2460,14 @@ class EpRustBenches(unittest.TestCase):
         document = """
 ```bash
 scripts/hostlock.sh run --owner tester --reason "exact" -- \
-  cargo bench -p onnx-runtime-ep-cpu --bench einsum -- --noplot
+  cargo bench -p nxrt-ep-cpu --bench einsum -- --noplot
 ```
 ```bash
 scripts/hostlock.sh run --owner tester --reason "different target" -- \
-  cargo bench -p onnx-runtime-ep-cpu --bench gqa_decode
+  cargo bench -p nxrt-ep-cpu --bench gqa_decode
 ```
 ```bash
-cargo bench -p onnx-runtime-ep-cpu --bench sdpa_simd
+cargo bench -p nxrt-ep-cpu --bench sdpa_simd
 scripts/hostlock.sh provenance
 ```
 """

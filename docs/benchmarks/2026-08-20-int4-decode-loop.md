@@ -1,10 +1,10 @@
 # int4 decode (`m = 1`) through the prefill GEBP — decode-loop A/B
 
-Closes [#1565](https://github.com/justinchuby/onnx-genai/issues/1565).
+Closes [#1565](https://github.com/justinchuby/nxrt/issues/1565).
 
 ## The question
 
-[#1563](https://github.com/justinchuby/onnx-genai/pull/1563) measured GEBP 2.51x/4.62x faster than
+[#1563](https://github.com/justinchuby/nxrt/pull/1563) measured GEBP 2.51x/4.62x faster than
 the incumbent at `m = 1` for 16-element blocks, and then deliberately set
 `INT4_PREFILL_GEBP_MIN_ROWS_UNBLOCKED = 2` anyway — refusing its own measurement. The reason: the
 number came from `int4_prefill_route_ab.rs`, a **single-op prefill** bench. GEBP returns before
@@ -15,7 +15,7 @@ whole machine once per projection per token. A single-op bench cannot see that c
 
 ## Harness
 
-`crates/onnx-runtime-ep-cpu/benches/int4_decode_loop_ab.rs`. A llama3-8B projection chain executed
+`crates/nxrt-ep-cpu/benches/int4_decode_loop_ab.rs`. A llama3-8B projection chain executed
 per token at `m = 1`:
 
 | projection | N x K |
@@ -174,7 +174,7 @@ residual 2.3x-3.0x to ORT is untouched.
 
 ```bash
 # gates forced to 1 -> roy_d_forced; unmodified -> roy_d_clean
-cargo build --release -p onnx-runtime-ep-cpu --bench int4_decode_loop_ab
+cargo build --release -p nxrt-ep-cpu --bench int4_decode_loop_ab
 
 PROBE_BLOCK=16 PROBE_SESSIONS=4 PROBE_TOKENS=48 ./roy_d_forced --bench          # GEBP
 ONNX_GENAI_CPU_MM_INT4_GEBP=0 PROBE_BLOCK=16 PROBE_SESSIONS=4 ./roy_d_forced --bench  # current

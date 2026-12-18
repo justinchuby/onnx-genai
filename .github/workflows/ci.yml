@@ -221,7 +221,7 @@ jobs:
       CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_DEV_DEBUG: "1"
       CARGO_PROFILE_TEST_DEBUG: "1"
-      # This lane runs `onnx-runtime-ep-cpu`'s placement falsifiers, so the
+      # This lane runs `nxrt-ep-cpu`'s placement falsifiers, so the
       # absence of what they need -- two physical cores, and a kernel that
       # accepts `sched_setaffinity` -- is a defect here rather than a fact about
       # somebody's laptop. Same shape as `NXRT_REQUIRE_ORT_TESTS` on `cli-ort`.
@@ -286,16 +286,16 @@ jobs:
         if: ${{ !cancelled() }}
         run: >-
           cc -std=c11 -Wall -Wextra -Werror -fsyntax-only
-          -Icrates/onnx-runtime-ep-api/include
-          -Icrates/onnx-runtime-ort-sys/third_party/onnxruntime/include
+          -Icrates/nxrt-ep-api/include
+          -Icrates/nxrt-ort-sys/third_party/onnxruntime/include
           .github/tests/resources_header.c
 
       - name: Check resource plugin header as C++17
         if: ${{ !cancelled() }}
         run: >-
           c++ -x c++ -std=c++17 -Wall -Wextra -Werror -fsyntax-only
-          -Icrates/onnx-runtime-ep-api/include
-          -Icrates/onnx-runtime-ort-sys/third_party/onnxruntime/include
+          -Icrates/nxrt-ep-api/include
+          -Icrates/nxrt-ort-sys/third_party/onnxruntime/include
           .github/tests/resources_header.c
 
       - name: Check vendored grammar compiler provenance
@@ -304,7 +304,7 @@ jobs:
         run: python scripts/update_llama_chat.py --check
       # This lane builds a subset of the workspace, so only that subset's
       # packages land in the registry cache. The MLAS-free merge gate in
-      # onnx-runtime-ep-cpu-plugin asks `cargo metadata --offline` for the
+      # nxrt-ep-cpu-plugin asks `cargo metadata --offline` for the
       # *whole* workspace resolve, and fails loud rather than skipping when it
       # cannot read one — so a package no built crate happens to need (via
       # tokenizers, say) turns that gate red for a reason unrelated to MLAS.
@@ -314,30 +314,30 @@ jobs:
       - name: Build Linux offline crates
         run: >-
           cargo build --locked
-          -p onnx-genai-comfyui-config
-          -p onnx-genai-metadata
-          -p onnx-genai-kv
-          -p onnx-genai-runtime-config
-          -p onnx-genai-scheduler
-          -p onnx-runtime-protocol-trace
-          -p onnx-runtime-ir
-          -p onnx-runtime-ep-api
-          -p onnx-runtime-ep-cpu
-          -p onnx-runtime-loader
-          -p onnx-runtime-shape-inference
-          -p onnx-runtime-optimizer
-          -p onnx-runtime-quantization
-          -p onnx-runtime-session
-          -p onnx-runtime-tracer
-          -p onnx-genai-preprocess
+          -p nxrt-comfyui-config
+          -p nxrt-metadata
+          -p nxrt-kv
+          -p nxrt-runtime-config
+          -p nxrt-scheduler
+          -p nxrt-protocol-trace
+          -p nxrt-ir
+          -p nxrt-ep-api
+          -p nxrt-ep-cpu
+          -p nxrt-loader
+          -p nxrt-shape-inference
+          -p nxrt-optimizer
+          -p nxrt-quantization
+          -p nxrt-session
+          -p nxrt-tracer
+          -p nxrt-preprocess
           -p onnx-std
-          -p onnx-genai-router
-          -p onnx-runtime-memory -p onnx-runtime-virtual-memory -p onnx-runtime-memory-api -p onnx-runtime-memory-governor -p onnx-runtime-cuda-memory
-          -p onnx-runtime-cpuinfo
-          -p onnx-runtime-eager
-          -p onnx-runtime-capi
-          -p onnx-runtime-dlpack
-          -p onnx-runtime-comm
+          -p nxrt-router
+          -p nxrt-memory -p nxrt-virtual-memory -p nxrt-memory-api -p nxrt-memory-governor -p nxrt-cuda-memory
+          -p nxrt-cpuinfo
+          -p nxrt-eager
+          -p nxrt-capi
+          -p nxrt-dlpack
+          -p nxrt-comm
           -p onnx-std-python
       # `profile_native` is the tool every decode benchmark in docs/benchmarks
       # is produced with, and nothing else in CI compiles it: the `-p` list
@@ -349,7 +349,7 @@ jobs:
       - name: Build the native profiling bin
         run: >-
           cargo build --locked
-          -p onnx-genai-bench --features bench-native --bin profile_native
+          -p nxrt-bench --features bench-native --bin profile_native
       # The broad offline package run below includes this target, but a
       # dedicated guarded step keeps the repository-wide fixture census visible
       # in a required check and refuses a zero-test target. The guard checks a
@@ -362,14 +362,14 @@ jobs:
           . ./scripts/test_step.sh
           run_test_step "checked-in ONNX fixture census" \
             cargo test --locked \
-            -p onnx-genai-metadata \
+            -p nxrt-metadata \
             --test textproto_fixtures
       # The package set is resolved into a variable before use, never
       # substituted inline. As `cargo test $(resolver ...)` a resolver failure
       # expands to nothing and leaves a bare `cargo test`, which exits 0 having
       # tested cargo's `default-members` instead of this lane's set -- for this
       # lane that silently drops 14 crates (the whole plugin/ABI surface) and
-      # pulls in `onnx-runtime-ort-sys`, which the DENYLIST exists to keep out.
+      # pulls in `nxrt-ort-sys`, which the DENYLIST exists to keep out.
       # The assignment makes a non-zero resolver exit fail the step under
       # `set -e`; the `test -n` covers a resolver that succeeds but prints
       # nothing. `verify` cannot catch this: it never reads this file, so a
@@ -624,8 +624,8 @@ jobs:
       # hand-written -p list repeated verbatim in three places, and the
       # instruction above it said to first "confirm its normal+dev dependency
       # tree contains no ort-sys/CUDA dependency". That premise was false, and
-      # measurably so: `onnx-runtime-ep-cpu` and `onnx-runtime-ep-api` were both
-      # on that list and both pull `onnx-runtime-ort-sys`. It does not matter,
+      # measurably so: `nxrt-ep-cpu` and `nxrt-ep-api` were both
+      # on that list and both pull `nxrt-ort-sys`. It does not matter,
       # because `cargo clippy` only ever *checks* -- it never links and never
       # runs a test binary -- so the constraint that splits the test lanes into
       # offline/ort-backed has no force here. The rule cost 21 tested crates
@@ -651,9 +651,9 @@ jobs:
         run: >-
           python .github/scripts/check_maintained_upstream_lints.py -- cargo clippy -j 1
           --locked --all-targets
-          -p onnx-genai-regex-automata -p onnx-genai-fancy-regex
-          -p onnx-genai-tokenizers -p onnx-genai-toktrie-hf-tokenizers
-          -p onnx-genai-minijinja -p onnx-genai-minijinja-contrib
+          -p nxrt-regex-automata -p nxrt-fancy-regex
+          -p nxrt-tokenizers -p nxrt-toktrie-hf-tokenizers
+          -p nxrt-minijinja -p nxrt-minijinja-contrib
           -- -D warnings
       - name: Run clippy on all offline crates
         shell: bash
@@ -677,7 +677,7 @@ jobs:
           # shellcheck source=scripts/test_step.sh
           . ./scripts/test_step.sh
           run_test_step "native callback code lifetime" \
-            cargo test --locked -p onnx-runtime-ep-api --lib \
+            cargo test --locked -p nxrt-ep-api --lib \
             abi::code::tests::callback_can_release_last_export_and_return_to_resident_code \
             -- --ignored --exact
 
@@ -686,17 +686,17 @@ jobs:
         run: |
           . ./scripts/test_step.sh
           run_test_step "native kernel reference" \
-            cargo test --locked -p onnx-runtime-ep-cpu --lib native_kernel_reference::
+            cargo test --locked -p nxrt-ep-cpu --lib native_kernel_reference::
           run_test_step "native Conv reference" \
-            cargo test --locked -p onnx-runtime-ep-cpu --test conv_native_reference
+            cargo test --locked -p nxrt-ep-cpu --test conv_native_reference
           run_test_step "native dispatch observation" \
-            cargo test --locked -p onnx-runtime-ep-cpu --test native_dispatch_observation
+            cargo test --locked -p nxrt-ep-cpu --test native_dispatch_observation
       - name: CPU EP and plugin all-feature validation
         run: |
-          cargo check --locked -p onnx-runtime-ep-cpu --no-default-features --lib
-          cargo check --locked -p onnx-runtime-ep-cpu --no-default-features --features ops-cnn --lib
-          cargo test --locked -p onnx-runtime-ep-cpu --all-features
-          cargo test --locked -p onnx-runtime-ep-cpu-plugin --all-features
+          cargo check --locked -p nxrt-ep-cpu --no-default-features --lib
+          cargo check --locked -p nxrt-ep-cpu --no-default-features --features ops-cnn --lib
+          cargo test --locked -p nxrt-ep-cpu --all-features
+          cargo test --locked -p nxrt-ep-cpu-plugin --all-features
 
       # x86_64-apple-darwin changes target_arch but leaves target_os="macos",
       # so cfg(target_os) errors are invisible.  This step uses a genuine Linux
@@ -707,9 +707,9 @@ jobs:
       # of them and are dead code on ARM64 (#1037 broke both ARM64 lanes that
       # way).  That pass needs a real cross toolchain, not just a rustup
       # target: ort-sys runs bindgen for the target, so clang needs arm64 libc
-      # headers, and onnx-runtime-cpuinfo's cmake build script compiles C for
+      # headers, and nxrt-cpuinfo's cmake build script compiles C for
       # the target.  Without them the script hard-fails on CI rather than
-      # quietly checking a subset that excludes onnx-runtime-ep-cpu.
+      # quietly checking a subset that excludes nxrt-ep-cpu.
       - name: Install the aarch64 cross toolchain for the cross-arch pass
         run: |
           sudo apt-get update
@@ -756,13 +756,13 @@ jobs:
           shellcheck scripts/test_step.sh scripts/test_step_test.sh
           bash scripts/test_step_test.sh
 
-      # onnx-genai-engine's native decode path only compiles when this feature
+      # nxrt-engine's native decode path only compiles when this feature
       # is on. Without this step a refactor can leave it uncompilable while
       # every other job still passes -- which is exactly what happened when
       # native_decode.rs and engine.rs were split into module trees.
       #
-      # onnx-genai-server was added after the same thing happened to it: a
-      # `#[cfg(feature = "native-backend")]` test in `onnx-genai-server/src/tests.rs`
+      # nxrt-server was added after the same thing happened to it: a
+      # `#[cfg(feature = "native-backend")]` test in `nxrt-server/src/tests.rs`
       # called `EngineDriver::generate` with the arity it had before a third
       # parameter was added, and `main` sat uncompilable under this feature while
       # Fast, Rust quality and every coverage lane stayed green (#1944). This
@@ -772,8 +772,8 @@ jobs:
       - name: Check the native backend compiles
         run: >-
           python .github/scripts/check_maintained_upstream_lints.py -- cargo clippy -j 1 --locked --all-targets
-          -p onnx-genai-engine -p onnx-genai-server
-          --features onnx-genai-engine/native-backend,onnx-genai-server/native-backend
+          -p nxrt-engine -p nxrt-server
+          --features nxrt-engine/native-backend,nxrt-server/native-backend
           -- -D warnings
 
       # The mirror image of the step above, and the other half of the same hole.
@@ -802,7 +802,7 @@ jobs:
       - name: Check the default features compile clean
         run: >-
           python .github/scripts/check_maintained_upstream_lints.py -- cargo clippy -j 1 --locked --all-targets
-          -p onnx-genai-engine -p onnx-genai-server
+          -p nxrt-engine -p nxrt-server
           -- -D warnings
 
       # Preserve exact refusal evidence without uploading source staging or
@@ -825,11 +825,11 @@ jobs:
             ${{ runner.temp }}/nxrt-maintained-lint/*/original-units/*.json
             ${{ runner.temp }}/nxrt-maintained-lint/*/original-units/*.stderr
 
-      # onnx-genai, -capi, -cli, -engine, -ort and -server were executed by no
+      # nxrt, -capi, -cli, -engine, -ort and -server were executed by no
       # required status check: `Fast (Linux x86_64)` derives its set as
       # everything *minus* these (their tests require explicit ORT reference
       # execution), the test
-      # steps above are all `-p onnx-runtime-ep-cpu`, and `CLI ORT` -- the only
+      # steps above are all `-p nxrt-ep-cpu`, and `CLI ORT` -- the only
       # lane that ran them -- is advisory. That is how #1982 landed a red
       # `shape_dispatch_gate` on `main` with every required check green, and it
       # left the server admission tests unenforced too. #2015.
@@ -872,7 +872,7 @@ jobs:
         shell: bash
         run: |
           reference_dir="$RUNNER_TEMP/nxrt-ort-reference"
-          cargo run --locked -p onnx-runtime-ort-sys --example provision_runtime -- "$reference_dir"
+          cargo run --locked -p nxrt-ort-sys --example provision_runtime -- "$reference_dir"
           reference_lib="$reference_dir/lib"
           echo "ONNX_GENAI_ORT_LIB_DIR=$reference_lib" >> "$GITHUB_ENV"
           echo "NXRT_ORT_LIB_DIR=$reference_lib" >> "$GITHUB_ENV"
@@ -888,7 +888,7 @@ jobs:
 
       # Validate the native plugin cdylib on this platform.
       - name: Build the native CPU plugin cdylib
-        run: cargo build --locked -p onnx-runtime-ep-cpu-plugin --all-features
+        run: cargo build --locked -p nxrt-ep-cpu-plugin --all-features
 
   rust-coverage:
     name: Rust coverage (${{ matrix.name }})
@@ -983,7 +983,7 @@ jobs:
       - name: Fetch the locked dependency graph
         run: cargo fetch --locked
       # Never replace these explicit packages with bare `cargo test` or
-      # `--workspace`: that selects onnx-runtime-ort-sys, whose reference tests
+      # `--workspace`: that selects nxrt-ort-sys, whose reference tests
       # require a separately provisioned ONNX Runtime distribution. The list is
       # derived from cargo metadata and the commented deny-list in
       # `.github/scripts/workspace_test_packages.py`, so new offline workspace
@@ -991,7 +991,7 @@ jobs:
       # Validate the native plugin cdylib on this platform.
       - name: Build the native CPU plugin cdylib
         if: runner.os != 'Linux'
-        run: cargo build --locked -p onnx-runtime-ep-cpu-plugin --all-features
+        run: cargo build --locked -p nxrt-ep-cpu-plugin --all-features
 
       # NETWORK SETUP: bounded public upstream fixtures, pinned independently
       # of Cargo. The following offline tests never fetch tokenizer data.
@@ -1079,7 +1079,7 @@ jobs:
 
       # Validate the native plugin cdylib on this platform.
       - name: Build the native CPU plugin cdylib
-        run: cargo build --locked --target aarch64-pc-windows-msvc -p onnx-runtime-ep-cpu-plugin --all-features
+        run: cargo build --locked --target aarch64-pc-windows-msvc -p nxrt-ep-cpu-plugin --all-features
       # Platform execution is the signal here; coverage for most of these
       # offline crates is already reported by x64/macOS lanes, and ARM64
       # instrumentation owned the critical path.
@@ -1172,7 +1172,7 @@ jobs:
       - name: Check conformance exit-code self-test
         run: python -m unittest conformance.test_run_onnx_tests
       - name: Build conformance runner
-        run: cargo build --locked -p onnx-runtime-session --example conformance_runner
+        run: cargo build --locked -p nxrt-session --example conformance_runner
       - name: Run EP conformance
         run: >-
           python conformance/run_onnx_tests.py
@@ -1278,19 +1278,19 @@ jobs:
 
       # Build the Native-default CLI without downloading an ORT runtime. This
       # reference test lane provisions its pinned comparison library explicitly.
-      - name: Build onnx-genai-cli
-        run: cargo build --locked -p onnx-genai-cli
+      - name: Build nxrt-cli
+        run: cargo build --locked -p nxrt-cli
       - name: Provision explicit ORT reference runtime
         shell: bash
         run: |
           reference_dir="$RUNNER_TEMP/nxrt-ort-reference"
-          cargo run --locked -p onnx-runtime-ort-sys --example provision_runtime -- "$reference_dir"
+          cargo run --locked -p nxrt-ort-sys --example provision_runtime -- "$reference_dir"
           reference_lib="$reference_dir/lib"
           echo "ONNX_GENAI_ORT_LIB_DIR=$reference_lib" >> "$GITHUB_ENV"
           echo "NXRT_ORT_LIB_DIR=$reference_lib" >> "$GITHUB_ENV"
           echo "$reference_lib" >> "$GITHUB_PATH"
-      - name: Test onnx-genai-cli with coverage
-        run: cargo llvm-cov --locked --no-clean --codecov --output-path codecov-cli-ort.json -p onnx-genai-cli
+      - name: Test nxrt-cli with coverage
+        run: cargo llvm-cov --locked --no-clean --codecov --output-path codecov-cli-ort.json -p nxrt-cli
       # These crates use the explicitly provisioned ONNX Runtime reference above.
       # The set is still derived from the workspace inventory, not hand-copied
       # here; adding a new ORT-backed crate means classifying it in the script.
@@ -1312,16 +1312,16 @@ jobs:
         env:
           MOBIUS_WORKFLOW_CONFORMANCE_DIR: ${{ github.workspace }}/tests/fixtures/onnx_genai_workflows
         run: >-
-          cargo test --locked -p onnx-genai-engine
+          cargo test --locked -p nxrt-engine
           --test onnx_genai_workflow_conformance
       # `native-backend` is CPU-runnable: it selects the native CPU EP/session
       # crates, while CUDA-only engine integration tests are behind
       # required-features = ["native-cuda"] and are not selected here.
       # Serialize these tests because native session selection uses process-wide
       # environment overrides; parallel execution can interfere across tests.
-      - name: Test onnx-genai-engine native backend
+      - name: Test nxrt-engine native backend
         run: >-
-          cargo test --locked -p onnx-genai-engine --features native-backend
+          cargo test --locked -p nxrt-engine --features native-backend
           -- --test-threads=1
       # `!cancelled()` rather than the implicit `success()`: this is the only
       # job that sets `NXRT_REQUIRE_ORT_TESTS=1` with ORT present, so it is the
@@ -1336,15 +1336,15 @@ jobs:
       # provisioning fails, this step now goes red for that
       # reason rather than being skipped. It cannot false-green, so the cost is
       # an extra red on an already-red job.
-      - name: Test onnx-runtime-ep-cpu-plugin (ORT gate)
+      - name: Test nxrt-ep-cpu-plugin (ORT gate)
         if: ${{ !cancelled() && runner.os == 'Linux' }}
-        run: cargo test --locked --no-fail-fast -p onnx-runtime-ep-cpu-plugin
+        run: cargo test --locked --no-fail-fast -p nxrt-ep-cpu-plugin
       # Check the complete native plugin feature set against ORT too.
-      - name: Test onnx-runtime-ep-cpu-plugin all features (ORT gate)
+      - name: Test nxrt-ep-cpu-plugin all features (ORT gate)
         if: ${{ !cancelled() && runner.os == 'Linux' }}
         run: >-
           cargo test --locked --no-fail-fast
-          -p onnx-runtime-ep-cpu-plugin --all-features
+          -p nxrt-ep-cpu-plugin --all-features
       - name: Upload CLI ORT coverage to Codecov
         if: always()
         uses: codecov/codecov-action@v7
@@ -1353,13 +1353,13 @@ jobs:
           flags: ${{ matrix.coverage_flag }}
           fail_ci_if_error: false
           token: ${{ secrets.CODECOV_TOKEN }}
-      - name: Clippy onnx-genai-cli
-        run: python .github/scripts/check_maintained_upstream_lints.py -- cargo clippy -j 1 --locked -p onnx-genai-cli --all-targets -- -D warnings
+      - name: Clippy nxrt-cli
+        run: python .github/scripts/check_maintained_upstream_lints.py -- cargo clippy -j 1 --locked -p nxrt-cli --all-targets -- -D warnings
       # The step above builds these crates with their *default* features, under
       # which every `#[cfg(feature = "native-cuda")]` block evaluates to false
       # and is therefore never parsed as code -- it cannot be type-checked or
       # linted, so a defect there is invisible rather than red. #1632 closed
-      # that hole for `onnx-genai-engine` on the CUDA job; these two crates
+      # that hole for `nxrt-engine` on the CUDA job; these two crates
       # could not go there because both link the downloaded ONNX Runtime, which
       # that job deliberately excludes. This is their home instead.
       #
@@ -1367,14 +1367,14 @@ jobs:
       # default configuration is what ships, so it must keep being checked on
       # its own rather than being replaced by a union of both.
       #
-      # `onnx-genai-cli/native-cuda` pulls in `onnx-genai-server/native-cuda`
+      # `nxrt-cli/native-cuda` pulls in `nxrt-server/native-cuda`
       # transitively, but `-D warnings` is only enforced for packages named
       # with `-p`, so the server is listed explicitly.
-      - name: Clippy onnx-genai-cli and onnx-genai-server with native CUDA
+      - name: Clippy nxrt-cli and nxrt-server with native CUDA
         run: >-
           python .github/scripts/check_maintained_upstream_lints.py -- cargo clippy -j 1 --locked
-          -p onnx-genai-cli -p onnx-genai-server
-          --features onnx-genai-cli/native-cuda,onnx-genai-server/native-cuda
+          -p nxrt-cli -p nxrt-server
+          --features nxrt-cli/native-cuda,nxrt-server/native-cuda
           --all-targets -- -D warnings
 
   cuda-compile-linux:
@@ -1437,24 +1437,24 @@ jobs:
       # CUDA uses dynamic loading, so compile coverage needs no GPU or toolkit.
       # The CUDA integration tests are compiled and reported as ignored unless
       # the `gpu-tests` feature is enabled on a real CUDA runner. ORT-linked
-      # crates stay out of portable execution because onnx-runtime-ort-sys
+      # crates stay out of portable execution because nxrt-ort-sys
       # downloads native ORT; the inventory step below deliberately pays that
       # setup cost to compile (but not execute) the CUDA plugin E2E target.
-      # onnx-runtime-python's feature check here provides compile coverage for
+      # nxrt-python's feature check here provides compile coverage for
       # that integration path.
       - name: Check CUDA execution provider and Python feature
         run: >-
           cargo check --locked
-          -p onnx-runtime-ep-cuda
-          -p onnx-runtime-python
-          --features onnx-runtime-python/cuda
+          -p nxrt-ep-cuda
+          -p nxrt-python
+          --features nxrt-python/cuda
 
       # Every step from here down is guarded with `!cancelled()` rather than the
       # implicit `success()`, because none of them depends on the step above for
       # anything but a warm build cache -- and each is, per its own comment, the
       # *only* place its gate runs. Under the implicit `success()` a compile
       # error in one crate silently switches all seven off: `2d380b722` broke
-      # `onnx-runtime-python` (#2158), which is checked in the step above, and
+      # `nxrt-python` (#2158), which is checked in the step above, and
       # steps 7-13 of this job reported `skipped` for the next 26 hours. The lane
       # is named "CUDA compile", so its red tick reads as one compile failure and
       # gives no hint that seven checks stopped being performed -- there is no
@@ -1465,8 +1465,8 @@ jobs:
       # failure from silencing gates that have nothing to do with it.
       # Besides the broad EP/memory inventory, this compiles and lists the
       # exact production targets that had been absent from CI:
-      # onnx-runtime-ep-cuda-plugin/cuda_unique_ort_e2e with `cuda`, and
-      # onnx-runtime-session/hetero_cuda_gpu and modern_shape_size both without
+      # nxrt-ep-cuda-plugin/cuda_unique_ort_e2e with `cuda`, and
+      # nxrt-session/hetero_cuda_gpu and modern_shape_size both without
       # and with `gpu-tests`.
       # The base hetero inventory is executed only to prove its device test is
       # ignored; both feature-enabled GPU paths are compile/list-only because
@@ -1481,7 +1481,7 @@ jobs:
       # still fails the CPU lane at PR time.
       - name: Audit CUDA kernel capture-sync contract
         if: ${{ !cancelled() }}
-        run: cargo test --locked -p onnx-runtime-ep-cuda --features cuda --test capture_sync_contract
+        run: cargo test --locked -p nxrt-ep-cuda --features cuda --test capture_sync_contract
 
       # The int4 MatMulNBits parity oracle self-checks are pure-CPU (no device):
       # they validate the f64 dequant->GEMM ground truth and the justified
@@ -1490,7 +1490,7 @@ jobs:
       # explicitly here to keep the oracle math exercised on the CPU lane (#1177).
       - name: Verify int4 MatMulNBits numerics oracle
         if: ${{ !cancelled() }}
-        run: cargo test --locked -p onnx-runtime-ep-cuda --features cuda --test matmul_nbits_marlin_oracle
+        run: cargo test --locked -p nxrt-ep-cuda --features cuda --test matmul_nbits_marlin_oracle
 
       # The safe-point rejection rules are pure predicate logic over
       # ResizeSafePoint (no device). Same situation as the two targets above:
@@ -1500,7 +1500,7 @@ jobs:
       # (#1875).
       - name: Verify granule transition safe-point rules
         if: ${{ !cancelled() }}
-        run: cargo test --locked -p onnx-runtime-ep-cuda --features cuda --test content_preserving_transition
+        run: cargo test --locked -p nxrt-ep-cuda --features cuda --test content_preserving_transition
 
       # The shared CPU fixture target is outside the GPU inventory scan and the
       # crate is deny-listed from workspace test lanes. Execute it explicitly so
@@ -1512,7 +1512,7 @@ jobs:
         run: |
           source scripts/test_step.sh
           run_test_step "shared CUDA CPU fixtures" \
-            cargo test --locked -p onnx-runtime-ep-cuda --features cuda --test cpu_fixture_checks
+            cargo test --locked -p nxrt-ep-cuda --features cuda --test cpu_fixture_checks
 
       # Non-`_gpu` targets in this crate run in no other lane: the honesty
       # script skips them and workspace_test_packages.py deny-lists the crate
@@ -1521,7 +1521,7 @@ jobs:
       # out of `_gpu` targets to avoid.
       - name: Verify expert route telemetry CPU oracle
         if: ${{ !cancelled() }}
-        run: cargo test --locked -p onnx-runtime-ep-cuda --features cuda --test expert_route_telemetry_probe
+        run: cargo test --locked -p nxrt-ep-cuda --features cuda --test expert_route_telemetry_probe
 
       # This host-only target is outside the GPU inventory scan. Run it here
       # and reject an empty/all-ignored run so the CPU parity oracle keeps
@@ -1532,7 +1532,7 @@ jobs:
         run: |
           source scripts/test_step.sh
           run_test_step "QMoE CPU oracle workspace" \
-            cargo test --locked -p onnx-runtime-ep-cuda --features cuda --test qmoe_cpu_oracle
+            cargo test --locked -p nxrt-ep-cuda --features cuda --test qmoe_cpu_oracle
 
       # `--all-targets` and `gpu-tests` are both load-bearing. Without them
       # clippy sees only the library's non-test code: every `#[cfg(test)]`
@@ -1551,7 +1551,7 @@ jobs:
       - name: Clippy CUDA execution provider
         if: ${{ !cancelled() }}
         run: >-
-          cargo clippy -p onnx-runtime-ep-cuda
+          cargo clippy -p nxrt-ep-cuda
           --all-targets --features cuda,gpu-tests -- -D warnings
       # Features are additive, so the pass above cannot see this crate's
       # `#[cfg(not(feature = "gpu-tests"))]` arms -- the shim bodies in
@@ -1572,7 +1572,7 @@ jobs:
       - name: Clippy CUDA execution provider without gpu-tests
         if: ${{ !cancelled() }}
         run: >-
-          cargo clippy -p onnx-runtime-ep-cuda
+          cargo clippy -p nxrt-ep-cuda
           --all-targets --features cuda -- -D warnings
       # (it appeared in ci.yml only inside a comment). That left ~167 cfg sites
       # -- native_decode/{mod,load,cuda,tensor}.rs, memory_authority.rs,
@@ -1589,7 +1589,7 @@ jobs:
         if: ${{ !cancelled() }}
         run: >-
           python .github/scripts/check_maintained_upstream_lints.py -- cargo clippy -j 1 --locked
-          -p onnx-genai-engine
+          -p nxrt-engine
           --features native-cuda
           --all-targets
           -- -D warnings
@@ -1673,19 +1673,19 @@ jobs:
       # but ep-cuda tests require a CUDA runtime/GPU and must not join the
       # portable test lane. This lane intentionally excludes macOS, where CUDA
       # is unsupported. ORT-linked crates also stay out of portable tests because
-      # onnx-runtime-ort-sys downloads native ORT; onnx-runtime-python's feature
+      # nxrt-ort-sys downloads native ORT; nxrt-python's feature
       # check here provides compile coverage for that integration path.
       - name: Check CUDA execution provider and Python feature
         run: >-
           cargo check --locked
-          -p onnx-runtime-ep-cuda
-          -p onnx-runtime-python
-          --features onnx-runtime-python/cuda
+          -p nxrt-ep-cuda
+          -p nxrt-python
+          --features nxrt-python/cuda
 
       # Same isolation as the Linux CUDA lane: this lint has no dependency on
-      # the check above beyond a warm cache, so `onnx-runtime-python` failing to
-      # compile (#2158) must not silently stop `onnx-runtime-ep-cuda` being
+      # the check above beyond a warm cache, so `nxrt-python` failing to
+      # compile (#2158) must not silently stop `nxrt-ep-cuda` being
       # linted on Windows as well.
       - name: Clippy CUDA execution provider
         if: ${{ !cancelled() }}
-        run: cargo clippy -p onnx-runtime-ep-cuda --features cuda -- -D warnings
+        run: cargo clippy -p nxrt-ep-cuda --features cuda -- -D warnings

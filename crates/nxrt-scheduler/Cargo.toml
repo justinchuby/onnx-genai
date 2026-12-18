@@ -1,0 +1,26 @@
+[package]
+name = "nxrt-scheduler"
+description = "Continuous batching and preemption scheduler for LLM inference"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords = ["llm", "inference", "scheduler", "batching"]
+categories = ["concurrency", "science"]
+
+[dependencies]
+nxrt-memory-api = { workspace = true }
+nxrt-kv = { workspace = true }
+nxrt-memory-governor = { workspace = true }
+nxrt-protocol-trace = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+# Enables the test-only independent replay-checker harness for the pressure
+# protocol conformance campaigns.
+nxrt-protocol-trace = { workspace = true, features = ["conformance"] }
+serde_json = { workspace = true }
+
+[lints]
+workspace = true

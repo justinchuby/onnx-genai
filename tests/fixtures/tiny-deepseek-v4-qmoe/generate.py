@@ -40,14 +40,14 @@ pre-canonicalization document Mobius commit MOBIUS_COMMIT emits -- not the
 canonical single-``decoder``-component shape actually committed in this
 directory. After running this script, canonicalize with:
 
-    cargo run -p onnx-genai-engine --bin migrate_model_io -- --reemit \\
+    cargo run -p nxrt-engine --bin migrate_model_io -- --reemit \\
         <output-dir>
 
 Skipping this reintroduces the ten hand-authored, never-real auxiliary
 policy components #1883 removed (each referencing a ``policies/*.onnx``
 artifact that was never committed), which fails
 ``decoder_recognizer_agreement.rs``'s classification matrix and package
-loading itself (`crates/onnx-genai-ort/src/loader.rs` eagerly resolves every
+loading itself (`crates/nxrt-ort/src/loader.rs` eagerly resolves every
 declared workflow component's artifact at load time). Verified (2026-08-23):
 ``generate.py`` + ``migrate_model_io --reemit`` reproduces
 ``inference_metadata.yaml`` byte-identically to the committed file.
@@ -151,7 +151,7 @@ def build(*, mobius_root: Path, output_dir: Path) -> dict:
     from mobius._builder import build_from_module
     from mobius._configs import QuantizationConfig
     from mobius._registry import registry
-    from mobius.integrations.onnx_genai import write_onnx_genai_config
+    from mobius.integrations.nxrt import write_onnx_genai_config
     from mobius.integrations.transformers._config_resolver import _default_task_for_model
 
     overrides = dict(

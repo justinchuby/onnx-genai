@@ -1,14 +1,14 @@
 //! Symbolic shape inference over the shared runtime IR (ONNX_RS §9).
 //!
 //! This module is a thin standard-library wrapper around
-//! [`onnx_runtime_shape_inference`]. It does not duplicate operator rules:
+//! [`nxrt_shape_inference`]. It does not duplicate operator rules:
 //! [`infer_shapes`] uses the crate's built-in [`InferenceRegistry`], while
 //! [`infer_shapes_with_registry`] accepts a caller-supplied registry containing
 //! custom rules.
 
 use crate::Model;
 
-pub use onnx_runtime_shape_inference::{
+pub use nxrt_shape_inference::{
     DimExpr, InferenceContext, InferenceFn, InferenceRegistry, MergePolicy, NodeIo, ShapeData,
     ShapeInferError as ShapeError, TypeInfo, TypedShape,
 };

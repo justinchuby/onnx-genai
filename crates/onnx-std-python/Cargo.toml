@@ -13,7 +13,7 @@ crate-type = ["cdylib"]
 
 [dependencies]
 onnx-std = { workspace = true }
-onnx-runtime-loader = { workspace = true }
+nxrt-loader = { workspace = true }
 
 [dependencies.pyo3]
 version = "0.29"

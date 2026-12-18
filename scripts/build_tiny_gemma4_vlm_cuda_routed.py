@@ -102,7 +102,7 @@ def build_embedding_routed(path: Path) -> None:
         name="tiny_gemma4_embedding_routed",
     )
     save_model(
-        ir.Model(graph, ir_version=8, producer_name="onnx-genai tiny-gemma4-vlm-cuda-routed fixture"),
+        ir.Model(graph, ir_version=8, producer_name="nxrt tiny-gemma4-vlm-cuda-routed fixture"),
         path,
     )
 
@@ -275,7 +275,7 @@ def build_decoder_routed(path: Path) -> None:
         name="tiny_gemma4_decoder_routed",
     )
     save_model(
-        ir.Model(graph, ir_version=8, producer_name="onnx-genai tiny-gemma4-vlm-cuda-routed fixture"),
+        ir.Model(graph, ir_version=8, producer_name="nxrt tiny-gemma4-vlm-cuda-routed fixture"),
         path,
     )
 

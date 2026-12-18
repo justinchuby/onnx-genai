@@ -5,7 +5,7 @@ physical CUDA hardware (NVIDIA H200, CUDA 13.0) — it runs the Muse-Glimmer-30B
 (int4) decoder end-to-end with zero CPU fallbacks, and the bundled cdylib
 registers and executes ONNX graphs through ONNX Runtime on-device — but APIs and
 packaging may still change without notice. This package vendors the compiled
-``onnx-runtime-ep-cuda-plugin`` cdylib (built with the ``cuda`` cargo feature,
+``nxrt-ep-cuda-plugin`` cdylib (built with the ``cuda`` cargo feature,
 CUDA 13) and exposes the absolute path to it, plus a thin helper to register it
 with an installed ``onnxruntime`` via ``register_execution_provider_library``.
 
@@ -26,7 +26,7 @@ __version__ = "0.1.0.dev6"
 #: Default registration name passed to ONNX Runtime.
 REGISTRATION_NAME = "nxrt_ep_cuda"
 
-_LIB_STEM = "onnx_runtime_ep_cuda_plugin"
+_LIB_STEM = "nxrt_ep_cuda_plugin"
 _LIB_NAMES = (
     f"lib{_LIB_STEM}.so",
     f"lib{_LIB_STEM}.dylib",

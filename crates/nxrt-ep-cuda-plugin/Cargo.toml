@@ -1,0 +1,38 @@
+[package]
+name = "nxrt-ep-cuda-plugin"
+description = "CUDA execution provider exported as an ORT plugin-EP cdylib"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords = ["onnx", "cuda", "execution-provider", "plugin", "cdylib"]
+categories = ["science", "hardware-support"]
+
+[lib]
+crate-type = ["cdylib", "lib"]
+
+[features]
+# The `cuda` feature gates anything that requires a CUDA toolkit on the build
+# host. Without it the crate compiles (for workspace-check CI) but the cdylib
+# is a no-op stub returning zero factories.
+cuda = ["nxrt-ep-cuda", "nxrt-cuda-memory/cuda"]
+gpu-tests = ["cuda", "nxrt-ep-cuda/gpu-tests"]
+
+[dependencies]
+nxrt-ep-plugin = { path = "../nxrt-ep-plugin", version = "=0.1.0-dev.6" }
+nxrt-ep-api = { workspace = true }
+nxrt-ir = { workspace = true }
+nxrt-ep-cuda = { workspace = true, optional = true }
+nxrt-cuda-memory = { workspace = true, optional = true }
+
+[dev-dependencies]
+nxrt-ort-sys = { workspace = true }
+nxrt-ort-testkit = { workspace = true }
+nxrt-ep-plugin = { path = "../nxrt-ep-plugin", version = "=0.1.0-dev.6" }
+nxrt-ep-api = { workspace = true }
+nxrt-ir = { workspace = true }
+onnx-std = { workspace = true }
+libloading = { workspace = true }
+
+[lints]
+workspace = true

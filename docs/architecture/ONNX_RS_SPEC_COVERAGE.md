@@ -2,7 +2,7 @@
 
 This audit binds `onnx-std` to **ONNX v1.20.0 / IR version 13**. The vendored
 schema declares IR 13 and the `UINT2`/`INT2` additions
-([`onnx.proto3:115-125`](../../crates/onnx-runtime-ir/proto/onnx.proto3#L115-L125)).
+([`onnx.proto3:115-125`](../../crates/nxrt-ir/proto/onnx.proto3#L115-L125)).
 The authoritative comparison inputs are:
 
 - `onnx/onnx.proto` and `onnx/onnx.proto3` at tag `v1.20.0`;
@@ -58,11 +58,11 @@ I/O, and dedicated multi-device paths are exercised in
 
 The field-number source is the vendored v1.20-compatible schema:
 attributes/value/node/multi-device
-([`onnx.proto3:134-320`](../../crates/onnx-runtime-ir/proto/onnx.proto3#L134-L320)),
+([`onnx.proto3:134-320`](../../crates/nxrt-ir/proto/onnx.proto3#L134-L320)),
 model/training/graph
-([`onnx.proto3:341-599`](../../crates/onnx-runtime-ir/proto/onnx.proto3#L341-L599)),
+([`onnx.proto3:341-599`](../../crates/nxrt-ir/proto/onnx.proto3#L341-L599)),
 tensors/types/functions
-([`onnx.proto3:604-996`](../../crates/onnx-runtime-ir/proto/onnx.proto3#L604-L996)).
+([`onnx.proto3:604-996`](../../crates/nxrt-ir/proto/onnx.proto3#L604-L996)).
 
 | Message | Every field (number) | Wire model | Checker | Text DSL | TextProto | JSON |
 |---|---|---:|---:|---:|---:|---:|
@@ -110,8 +110,8 @@ Reserved/deprecated schema members are intentionally not public fields:
 ## `TensorProto.DataType` inventory
 
 The IR enum and ONNX integer conversions cover all standard v1.20/IR-13 values
-([`dtype.rs:9-37`](../../crates/onnx-runtime-ir/src/dtype.rs#L9-L37),
-[`dtype.rs:151-190`](../../crates/onnx-runtime-ir/src/dtype.rs#L151-L190)).
+([`dtype.rs:9-37`](../../crates/nxrt-ir/src/dtype.rs#L9-L37),
+[`dtype.rs:151-190`](../../crates/nxrt-ir/src/dtype.rs#L151-L190)).
 Readable Text has a spelling for every value
 ([`text/ser.rs:345-375`](../../crates/onnx-std/src/text/ser.rs#L345-L375)).
 
@@ -152,7 +152,7 @@ a protobuf `bytes` field.
 ## `AttributeProto.AttributeType` inventory
 
 All concrete attribute kinds are represented in the shared IR
-([`node.rs:81-107`](../../crates/onnx-runtime-ir/src/node.rs#L81-L107)) and matched
+([`node.rs:81-107`](../../crates/nxrt-ir/src/node.rs#L81-L107)) and matched
 by schema checking
 ([`check/rules.rs:1171-1188`](../../crates/onnx-std/src/check/rules.rs#L1171-L1188)).
 The protobuf checker also validates names, discriminators, populated-union
@@ -180,7 +180,7 @@ conflicts, required message payloads, reference attributes, and duplicate names.
 
 The shared IR owns standard `Tensor`, `Sequence`, `Optional`, `Map`, and
 `SparseTensor` variants
-([`tensor.rs:61-70`](../../crates/onnx-runtime-ir/src/tensor.rs#L61-L70)).
+([`tensor.rs:61-70`](../../crates/nxrt-ir/src/tensor.rs#L61-L70)).
 The loader converts all five for attribute values, but graph values remain
 tensor-centric: sequence/map/optional `ValueInfoProto` values become unknown
 execution placeholders while their exact proto remains retained. This is

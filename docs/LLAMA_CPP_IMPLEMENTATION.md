@@ -6,7 +6,7 @@ Self-review and merge tested increments until all acceptance items are complete.
 Tool execution and MCP transport are explicitly excluded by the user's revised
 scope; external harnesses own them. Chat tool-call protocols remain required.
 
-The upstream baseline is pinned in `crates/onnx-genai-server/vendor/llama-chat/UPSTREAM`. A matching route
+The upstream baseline is pinned in `crates/nxrt-server/vendor/llama-chat/UPSTREAM`. A matching route
 name or a successful empty response is not an implemented capability.
 
 ## Reading this historical ledger
@@ -916,7 +916,7 @@ and server all-target Clippy passed. The first HTTP filter selected zero tests;
 it is not counted as coverage and was replaced by the verified 3-case filter.
 
 Shared response-classifier milestone: the declared response template compiler,
-channel state and text projection now live in `onnx-genai-engine::response_template`.
+channel state and text projection now live in `nxrt-engine::response_template`.
 Server loading, continuation validation and buffered/live/logprob output consume
 that public engine implementation directly; the former server module is removed.
 Private boundary internals remain private. Regex dependencies move with their
@@ -2116,7 +2116,7 @@ model in buffered/SSE mode, with and without response projection.
 
 The former external vendored-package identity did not supply these fixes to
 registry-only consumers after Cargo removed local dependency paths. The compiler
-is now the first-class `onnx-genai-llguidance` package, published before the engine
+is now the first-class `nxrt-llguidance` package, published before the engine
 with the same audited source and public typed distinction. See the
 [compiler artifact verification](GRAMMAR_COMPILER.md) for the exact packaged/local
 registry proof; configuring that release graph does not claim an upload occurred.
@@ -2848,7 +2848,7 @@ end-to-end inference, emitted profiling files or packaged launcher behavior.
 
 Validation: all 78 CLI library tests and 29 Python checker/runner regressions
 passed. Strict all-target default CLI/server and explicit ORT-reference CLI
-(`--no-default-features --features onnx-genai-server/metrics,cuda-13000`)
+(`--no-default-features --features nxrt-server/metrics,cuda-13000`)
 Clippy, inventory, Python lint, formatting and diff checks passed. No hardware
 performance claim or broader acceptance completion is implied.
 
@@ -2891,7 +2891,7 @@ cross-product remain open; parser and process evidence are distinct.
 ## Publishable maintained grammar dependency
 
 The single audited compiler tree now has the owned package identity
-`onnx-genai-llguidance`; engine imports use its canonical Rust name. Its exact
+`nxrt-llguidance`; engine imports use its canonical Rust name. Its exact
 versioned release dependency precedes the engine in the publish graph, retaining
 the original MIT source, archive hash and all 71 provenance records. There is no
 registry/path switch or duplicate compiler implementation. Two token-range
@@ -2983,7 +2983,7 @@ so global reader pressure returns actionable HTTP 429 without starting work.
 These limits bound replay reader ownership and its retained conversation data;
 they are not a whole-process RSS or transport allocator budget. Source-linked
 regressions cover completed unread bodies, retained frame clones, evicted slow
-readers, pre-route refusal, disconnect/retry, and offset-error refunds. The replay-reader change was validated in [PR #2937](https://github.com/justinchuby/onnx-genai/pull/2937)
+readers, pre-route refusal, disconnect/retry, and offset-error refunds. The replay-reader change was validated in [PR #2937](https://github.com/justinchuby/nxrt/pull/2937)
 on its own frozen runtime source. Default Native macOS arm64 validation completed
 the full Server unit suite:
 771 passed and two existing external-model cases were ignored. This includes

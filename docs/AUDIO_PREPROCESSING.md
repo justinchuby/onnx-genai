@@ -226,7 +226,7 @@ order is converted to canonical positioned-channel order before arithmetic
 mono averaging. The original recording-rate header does not change the 48 kHz
 decoding clock; authored `resample` still controls subsequent conversion.
 
-Ogg Opus uses the maintained MPL-2.0 `onnx-genai-symphonia-ogg` reader with an
+Ogg Opus uses the maintained MPL-2.0 `nxrt-symphonia-ogg` reader with an
 exact `1/48000` clock and final granule. The code-3 frame count uses all six RFC
 bits, supporting legal 32–48 frame packets within 120 ms. The first page's
 granule and decoded duration establish a non-negative coded origin. This includes
@@ -242,7 +242,7 @@ The maintained source/archive hashes and exact libopus-coded PCM fixtures are
 packaged with the reader. Source tests alone are not fresh runtime acceptance;
 see its README for exact validation commands.
 
-WebM/Matroska Opus uses the maintained MPL-2.0 `onnx-genai-symphonia-mkv` reader,
+WebM/Matroska Opus uses the maintained MPL-2.0 `nxrt-symphonia-mkv` reader,
 registered in one private content probe with unchanged published Symphonia core
 and other format factories. Only the canonical default audio track is normalized;
 other tracks retain upstream metadata/packet behavior. Full-file playback requires
@@ -272,7 +272,7 @@ This is a bounded packet-concatenation capability, not full Matroska A/V playbac
 or browser-producer certification. Existing non-Opus codecs in those containers
 retain their published reader behavior.
 
-MP4 Opus uses the maintained MPL-2.0 `onnx-genai-symphonia-isomp4` reader in the
+MP4 Opus uses the maintained MPL-2.0 `nxrt-symphonia-isomp4` reader in the
 same content probe, followed by explicit construction of its typed packet-budget
 reader. It converts bounded big-endian `dOps` fields into
 canonical little-endian `OpusHead`, with canonical channel routing and 48 kHz

@@ -59,17 +59,17 @@ Operator arity and tensor rank are not assumed unbounded unless stated.
 
 | Stage | Current implementation | Complexity and allocation behavior |
 |---|---|---|
-| IR storage and lookup | `Graph` owns node/value `Arena`s, vector graph I/O, and hash maps for initializers, symbols, opsets, and subgraphs (`crates/onnx-runtime-ir/src/graph.rs:19-39`). `Arena` is `Vec<Option<T>>` plus a free-list (`crates/onnx-runtime-ir/src/arena.rs:19-24`). | Node/value lookup, insert, and remove are O(1) amortized (`arena.rs:55-101`). Iteration scans all arena slots, including tombstones (`arena.rs:104-123`), so repeated scans after many rewrites still cost the high-water slot count. Producer lookup is O(1); consumers are adjacency `Vec<NodeId>`s (`crates/onnx-runtime-ir/src/value.rs:39-43`). |
-| Model validation before executor | `InferenceSession::from_parts` validates, scans I/O metadata, loads EPContext nodes, then builds the executor (`crates/onnx-runtime-session/src/lib.rs:740-764`). Loader checks opsets, control flow, dangling inputs, and initializer producers (`crates/onnx-runtime-loader/src/lib.rs:415-420`). | O(N + E + V) for ordinary graphs. Control-flow attribute names are sorted per node (`loader/src/lib.rs:596-623`). EPContext enumeration is another O(N) scan. |
-| Generic optimization selection | Optimization defaults to `None`; Basic adds constant folding and DCE, All adds fusion (`session/src/lib.rs:287-337`). Passes run sequentially; debug builds perform full `Graph::validate` after every pass (`crates/onnx-runtime-optimizer/src/pass.rs:100-116`). | Release cost is the sum of passes. Debug cost adds one validation/topological sort per pass. |
+| IR storage and lookup | `Graph` owns node/value `Arena`s, vector graph I/O, and hash maps for initializers, symbols, opsets, and subgraphs (`crates/nxrt-ir/src/graph.rs:19-39`). `Arena` is `Vec<Option<T>>` plus a free-list (`crates/nxrt-ir/src/arena.rs:19-24`). | Node/value lookup, insert, and remove are O(1) amortized (`arena.rs:55-101`). Iteration scans all arena slots, including tombstones (`arena.rs:104-123`), so repeated scans after many rewrites still cost the high-water slot count. Producer lookup is O(1); consumers are adjacency `Vec<NodeId>`s (`crates/nxrt-ir/src/value.rs:39-43`). |
+| Model validation before executor | `InferenceSession::from_parts` validates, scans I/O metadata, loads EPContext nodes, then builds the executor (`crates/nxrt-session/src/lib.rs:740-764`). Loader checks opsets, control flow, dangling inputs, and initializer producers (`crates/nxrt-loader/src/lib.rs:415-420`). | O(N + E + V) for ordinary graphs. Control-flow attribute names are sorted per node (`loader/src/lib.rs:596-623`). EPContext enumeration is another O(N) scan. |
+| Generic optimization selection | Optimization defaults to `None`; Basic adds constant folding and DCE, All adds fusion (`session/src/lib.rs:287-337`). Passes run sequentially; debug builds perform full `Graph::validate` after every pass (`crates/nxrt-optimizer/src/pass.rs:100-116`). | Release cost is the sum of passes. Debug cost adds one validation/topological sort per pass. |
 | Constant folding | Repeatedly collects/scans all live node IDs until a pass makes no change (`optimizer/src/constant_folding.rs:43-98`). | O(QN + folded-data work), where `Q` is fixpoint rounds and can be N: **O(N²)**. Reverse dependency order folds only one node per round. Each round allocates a `Vec<NodeId>`; each candidate clones its `Node` (`constant_folding.rs:48-53`). Measured 11.62 s at 20k. |
 | Dead-node elimination | Backward liveness is a hash-set traversal, then dead nodes are removed individually (`optimizer/src/dead_node.rs:23-62`). | Liveness is O(N+E). Removal can be **O(N²)**: disconnecting each node calls `retain` on every input value's consumer vector (`ir/src/graph.rs:496-513`), so deleting N siblings sharing one input repeatedly scans a shrinking N-element vector. Orphan GC also uses linear `inputs.contains` / `outputs.contains` (`graph.rs:515-525`). Measured 57.3 ms at 20k wide dead nodes. |
 | Device-independent fusion | Five default patterns are applied one at a time to fixpoint (`optimizer/src/fusion.rs:1265-1318`). `find_match` scans nodes from the arena start (`fusion.rs:219-239`). | A no-match pass is O(patterns × N) and measured linear. With F matches, restarting from the beginning is O(FN), **O(N²)** when F=Theta(N). Match safety repeatedly uses linear `graph.outputs.contains`; graph mutation inherits consumer-`retain` costs. Match-heavy MatMul+Add measured 364.8 ms at 20k. |
-| Generic post-optimization shape inference | Any non-empty generic optimizer pipeline reruns whole-graph inference (`session/src/lib.rs:644-679`). Inference topologically walks nodes (`crates/onnx-runtime-shape-inference/src/infer.rs:60-121`). | The topological walk should be O(N+E), but each node calls `visible_scope`, which clones imported scope, rebuilds the formal-input set, and scans **every graph value** (`shape-inference/src/infer.rs:427-467`). This is **O(NV)** time, O(V) transient allocation per node, and O(N²) for V=Theta(N). Loader-created interior ONNX values are named (`loader/src/graph_builder.rs:246-255`), causing additional String/type/shape cloning. |
+| Generic post-optimization shape inference | Any non-empty generic optimizer pipeline reruns whole-graph inference (`session/src/lib.rs:644-679`). Inference topologically walks nodes (`crates/nxrt-shape-inference/src/infer.rs:60-121`). | The topological walk should be O(N+E), but each node calls `visible_scope`, which clones imported scope, rebuilds the formal-input set, and scans **every graph value** (`shape-inference/src/infer.rs:427-467`). This is **O(NV)** time, O(V) transient allocation per node, and O(N²) for V=Theta(N). Loader-created interior ONNX values are named (`loader/src/graph_builder.rs:246-255`), causing additional String/type/shape cloning. |
 | Executor SiLU fusion | `Executor::build` first lowers `x * Sigmoid(x)` (`session/src/executor.rs:649-710`, called at `executor.rs:849-858`). | Initial collection is O(N). Normal bounded-fanout matching is O(N), but `graph.outputs.contains` is O(O), consumers are cloned, and mutation can hit repeated `retain`; worst case is O(NO + fanout²). The normal chain benchmark remained linear. |
-| EP-scoped passes | `run_ep_scoped_passes` asks the selected EP for passes, runs them, then always reruns shape inference (`executor.rs:721-739`). CPU optionally supplies `ProjectionFusion`; CUDA supplies none (`crates/onnx-runtime-ep-cpu/src/provider.rs:170-172`). | With no passes: O(1). ProjectionFusion first scans all SiLU nodes (`ep-cpu/src/optimizer.rs:52-81`), then does local matching, but uses linear graph-output membership (`optimizer.rs:219-255`) and copies matched weight/scale bytes (`optimizer.rs:176-196`). If enabled, even a no-change pass triggers the O(NV) shape inference. A changed pass also calls full `graph.validate` (`optimizer.rs:78-80`). |
+| EP-scoped passes | `run_ep_scoped_passes` asks the selected EP for passes, runs them, then always reruns shape inference (`executor.rs:721-739`). CPU optionally supplies `ProjectionFusion`; CUDA supplies none (`crates/nxrt-ep-cpu/src/provider.rs:170-172`). | With no passes: O(1). ProjectionFusion first scans all SiLU nodes (`ep-cpu/src/optimizer.rs:52-81`), then does local matching, but uses linear graph-output membership (`optimizer.rs:219-255`) and copies matched weight/scale bytes (`optimizer.rs:176-196`). If enabled, even a no-change pass triggers the O(NV) shape inference. A changed pass also calls full `graph.validate` (`optimizer.rs:78-80`). |
 | Topological planning | Kahn's algorithm constructs `HashMap` indegrees and adjacency, then uses a deterministic `BinaryHeap` (`ir/src/graph.rs:232-278`). | O(N+E+N log N) worst case because each node enters/leaves the heap. The two HashMaps are not pre-sized; adjacency allocates one Vec per producer. Measured near-linear through 20k: 3.48 ms chain, 1.26 ms independent fan-out. |
-| EP assignment / capability | The builder selects exactly one EP (`session/src/lib.rs:530-544`), passes a one-element EP list to EPContext loading (`session/src/lib.rs:758-764`), and the executor stores one EP. `claim_nodes` is only a default empty trait method (`crates/onnx-runtime-ep-api/src/provider.rs:388-397`); no implementation exists. CUDA scans the whole graph and rejects any unsupported node (`executor.rs:742-830`). | **No graph partition algorithm currently executes.** CUDA coverage is O(NR + E×rank) and allocates shape/layout Vecs per node. For static nodes it also creates a kernel only to validate it, discards it, then `compile_all` creates it again. |
+| EP assignment / capability | The builder selects exactly one EP (`session/src/lib.rs:530-544`), passes a one-element EP list to EPContext loading (`session/src/lib.rs:758-764`), and the executor stores one EP. `claim_nodes` is only a default empty trait method (`crates/nxrt-ep-api/src/provider.rs:388-397`); no implementation exists. CUDA scans the whole graph and rejects any unsupported node (`executor.rs:742-830`). | **No graph partition algorithm currently executes.** CUDA coverage is O(NR + E×rank) and allocates shape/layout Vecs per node. For static nodes it also creates a kernel only to validate it, discards it, then `compile_all` creates it again. |
 | Kernel registry lookup | `OpRegistry::supports` and `lookup` linearly scan all registry entries (`ep-api/src/registry.rs:58-81`). CPU/CUDA call them from `supports_op` and `get_kernel` (`ep-cpu/src/provider.rs:123-167`; `ep-cuda/src/provider.rs:113-168`). | O(R) per support check and O(R) per kernel lookup, hence O(NR). R is fixed today, so asymptotically linear in N, but 10k CPU nodes perform roughly 2.9 million registry-key comparisons during static compile. Index by `(domain, op_type)` to make this expected O(1). |
 | Value metadata and plan construction | Executor creates shape/dtype/buffer maps, scans initializers/inputs/outputs, then builds a topological `NodePlan` per node (`executor.rs:860-989`). It also builds input/name indexes (`executor.rs:991-1011`). | O(V+E+N) expected. The four primary HashMaps and indexes start with no capacity. Every node clones inputs and outputs and allocates dtype Vecs. This is linear but allocation-heavy. |
 | Static buffer materialization and kernel compile | Static graphs resolve all values, allocate buffers, then compile every node (`executor.rs:1036-1045`). `size_buffers` visits every value (`executor.rs:1123-1148`); `compile_all` visits every plan node (`executor.rs:1164-1198`). | O(V×rank + N(R+arity×rank)) plus allocation/copy cost. Critically, `ensure_buffer` calls the EP allocator separately for every non-initializer value (`executor.rs:1049-1065`). There is no liveness/reuse plan, so memory is the sum of all value buffers, not peak live tensors. |
@@ -94,13 +94,13 @@ dominant problem, but the repetitions are unnecessary.
 ## Empirical proof
 
 Benchmark source:
-`crates/onnx-runtime-session/tests/graph_perf_audit.rs:1-396`.
+`crates/nxrt-session/tests/graph_perf_audit.rs:1-396`.
 
 Command:
 
 ```bash
 export CARGO_TARGET_DIR=/home/justinchu/target-wallace
-cargo test -p onnx-runtime-session --release \
+cargo test -p nxrt-session --release \
   --test graph_perf_audit graph_partition_performance_audit \
   -- --ignored --nocapture
 ```
@@ -147,7 +147,7 @@ scans.
 
 ### 1. High — per-node whole-value scan in shape inference
 
-**Location:** `crates/onnx-runtime-shape-inference/src/infer.rs:78-101`,
+**Location:** `crates/nxrt-shape-inference/src/infer.rs:78-101`,
 `427-467`.
 
 `visible_scope` is built for every node even when that node has no subgraph.
@@ -161,7 +161,7 @@ non-control-flow inference should be O(N+E+V).
 
 ### 2. High — constant folding fixpoint rescans the graph
 
-**Location:** `crates/onnx-runtime-optimizer/src/constant_folding.rs:43-98`.
+**Location:** `crates/nxrt-optimizer/src/constant_folding.rs:43-98`.
 
 Legal node IDs need not be topological. Reverse IDs cause one newly foldable
 node per round, yielding N full arena scans and 11.62 s at 20k nodes.
@@ -172,7 +172,7 @@ consumers. Complexity becomes O(N+E+folded bytes).
 
 ### 3. High — EPContext partition boundaries are recomputed per partition
 
-**Location:** `crates/onnx-runtime-loader/src/writer.rs:158-170`,
+**Location:** `crates/nxrt-loader/src/writer.rs:158-170`,
 `187-253`, `279-319`.
 
 Every partition rebuilds the graph-output set, sorts covered nodes, scans
@@ -186,7 +186,7 @@ edge metadata once.
 
 ### 4. High — no liveness-based buffer planner
 
-**Location:** `crates/onnx-runtime-session/src/executor.rs:237-249`,
+**Location:** `crates/nxrt-session/src/executor.rs:237-249`,
 `1036-1065`, `1123-1148`.
 
 The executor owns one allocation for every backed value. The synthetic
@@ -200,7 +200,7 @@ size/alignment class. Peak memory should track simultaneously live values.
 
 ### 5. Medium-High — fusion restarts global matching after every rewrite
 
-**Location:** `crates/onnx-runtime-optimizer/src/fusion.rs:219-239`,
+**Location:** `crates/nxrt-optimizer/src/fusion.rs:219-239`,
 `1265-1318`.
 
 F successful matches trigger F scans from arena slot zero. Tombstones do not
@@ -213,8 +213,8 @@ producers/consumers. Cache graph-output membership in a HashSet.
 
 ### 6. Medium — individual node deletion repeatedly filters consumer Vecs
 
-**Location:** `crates/onnx-runtime-ir/src/graph.rs:496-525`;
-`crates/onnx-runtime-optimizer/src/dead_node.rs:53-62`.
+**Location:** `crates/nxrt-ir/src/graph.rs:496-525`;
+`crates/nxrt-optimizer/src/dead_node.rs:53-62`.
 
 Wide-fanout deletion repeatedly runs `retain` over the same consumer vector.
 
@@ -224,8 +224,8 @@ precomputed input/output membership sets.
 
 ### 7. Medium — duplicate capability/kernel work and linear registry lookup
 
-**Location:** `crates/onnx-runtime-ep-api/src/registry.rs:58-81`;
-`crates/onnx-runtime-session/src/executor.rs:778-825`, `1164-1198`.
+**Location:** `crates/nxrt-ep-api/src/registry.rs:58-81`;
+`crates/nxrt-session/src/executor.rs:778-825`, `1164-1198`.
 
 CUDA coverage creates static kernels for validation and discards them; static
 compile later repeats support and creation. Both CPU and CUDA registry lookups
@@ -237,8 +237,8 @@ combine coverage and `compile_all`.
 
 ### 8. Low-Medium — avoidable map and per-node allocation churn
 
-**Location:** `crates/onnx-runtime-ir/src/graph.rs:237-260`;
-`crates/onnx-runtime-session/src/executor.rs:860-1011`.
+**Location:** `crates/nxrt-ir/src/graph.rs:237-260`;
+`crates/nxrt-session/src/executor.rs:860-1011`.
 
 Topological and executor maps are created without capacities. Each `NodePlan`
 owns four vectors. At run time, those vectors are cloned again per node

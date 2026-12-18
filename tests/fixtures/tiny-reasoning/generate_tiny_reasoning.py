@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Generate the tiny *reasoning* decoder-only fixture.
 
-Run from the onnx-genai repo root with only the Python standard library::
+Run from the nxrt repo root with only the Python standard library::
 
     python tests/fixtures/tiny-reasoning/generate_tiny_reasoning.py
 

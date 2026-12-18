@@ -340,7 +340,7 @@ stratification, not a pool defect to be fixed.
 
 ```bash
 scripts/hostlock.sh run --gate 6 --reason "thp a/a" -- \
-  python3 crates/onnx-runtime-ep-cpu/benches/acc0_w16_page_backing.py \
+  python3 crates/nxrt-ep-cpu/benches/acc0_w16_page_backing.py \
     --binary target/release/deps/int4_decode_loop_ab-<hash> \
     --launches 12 --tokens 192 --reps 2
 ```
@@ -357,7 +357,7 @@ The foreign-load falsifier:
 ```bash
 HOSTLOCK_OWNER=roy scripts/hostlock.sh run --gate 4 --wait \
   --reason "acc0 w16 null: foreign-load falsifier" -- \
-  python3 crates/onnx-runtime-ep-cpu/benches/acc0_w16_foreign_load.py \
+  python3 crates/nxrt-ep-cpu/benches/acc0_w16_foreign_load.py \
     --binary target/release/deps/int4_decode_loop_ab-<hash> \
     --launches 12 --json bb/w16_foreign.json
 ```

@@ -138,7 +138,7 @@ def build_encoder(path: Path) -> None:
         name="tiny_whisper_cross_kv_encoder",
     )
     save_model(
-        ir.Model(graph, ir_version=8, producer_name="onnx-genai tiny-whisper-cross-kv"),
+        ir.Model(graph, ir_version=8, producer_name="nxrt tiny-whisper-cross-kv"),
         path,
     )
 
@@ -302,7 +302,7 @@ def build_decoder(path: Path) -> None:
         name="tiny_whisper_cross_kv_decoder",
     )
     save_model(
-        ir.Model(graph, ir_version=8, producer_name="onnx-genai tiny-whisper-cross-kv"),
+        ir.Model(graph, ir_version=8, producer_name="nxrt tiny-whisper-cross-kv"),
         path,
     )
 

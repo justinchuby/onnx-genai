@@ -1,13 +1,13 @@
 # The width-16 idle half is straggler-bound, not dispatch-bound — a correction, and the instrument defect that produced the wrong answer
 
 **Date:** 2026-08-26
-**Harness:** `crates/onnx-runtime-ep-cpu/benches/acc0_w16_worker_split.py`
+**Harness:** `crates/nxrt-ep-cpu/benches/acc0_w16_worker_split.py`
 (unchanged apparatus; the reporting bug fixed here)
 **Instrument:** `worker …` rows emitted by `benches/int4_decode_loop_ab.rs` under
 `ONNX_GENAI_CPU_DECODE_WORKER_PROFILE=1`
 **Data:** the same two datasets as the original run, replayed. No new host time.
-**Corrects:** [#2071](https://github.com/justinchuby/onnx-genai/issues/2071)
-and [#1801](https://github.com/justinchuby/onnx-genai/issues/1801) comments of
+**Corrects:** [#2071](https://github.com/justinchuby/nxrt/issues/2071)
+and [#1801](https://github.com/justinchuby/nxrt/issues/1801) comments of
 2026-08-26.
 
 ## Verdict first
@@ -122,7 +122,7 @@ essentially all parking during a generation. The part of the comment that is not
 supported is the *stakes*: it says parking on every barrier "would tank
 throughput", and the measured price of parking on essentially every barrier is
 **2.2% of the window** in wake latency. Correcting that comment is
-[#2071](https://github.com/justinchuby/onnx-genai/issues/2071)'s business and is
+[#2071](https://github.com/justinchuby/nxrt/issues/2071)'s business and is
 not done here; this record only supplies the number.
 
 ## The instrument defect, and the fix
@@ -163,7 +163,7 @@ The target I named yesterday does not exist. Priorities on the corrected data:
 
 1. **Straggler wait, 0.064 of the window at w=16**, with
    `straggler_excess = 3.03x` chance and a `work_skew` of 0.078 — this is
-   [#2017](https://github.com/justinchuby/onnx-genai/issues/2017)'s
+   [#2017](https://github.com/justinchuby/nxrt/issues/2017)'s
    lane-versus-chunk question and it is now the *only* term the rule attributes.
    Note the straggler is **not** a fixed worker: the modal holder at w=16 holds
    it in 2 of 7 launches, barely above chance for 15 workers, which argues

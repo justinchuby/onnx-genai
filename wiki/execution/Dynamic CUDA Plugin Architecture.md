@@ -19,12 +19,12 @@ updated: 2026-12-15
 # Dynamic CUDA Plugin Architecture
 
 > [!summary] 回答的问题
-> 为什么将 `onnx-runtime-ep-cuda` 封装为按需加载的动态插件 `onnx-runtime-ep-cuda-plugin`，以及宿主与插件如何在不静态链接 CUDA 的前提下保证配置隔离、显存生命周期与 CUDA Graph 回放安全？
+> 为什么将 `nxrt-ep-cuda` 封装为按需加载的动态插件 `nxrt-ep-cuda-plugin`，以及宿主与插件如何在不静态链接 CUDA 的前提下保证配置隔离、显存生命周期与 CUDA Graph 回放安全？
 
-## 一、为什么要摆脱对 `onnx-runtime-ep-cuda` 的静态链接
+## 一、为什么要摆脱对 `nxrt-ep-cuda` 的静态链接
 
-将 CUDA execution provider(执行提供者,EP) 直接静态链接进上层宿主（如 `onnx-runtime-python`、
-`onnx-runtime-session` 或 `onnx-genai-engine`）会同时带来三类结构性耦合：
+将 CUDA execution provider(执行提供者,EP) 直接静态链接进上层宿主（如 `nxrt-python`、
+`nxrt-session` 或 `nxrt-engine`）会同时带来三类结构性耦合：
 
 1. **构建与分发耦合**：CUDA 工具链版本（`cuda-12060`、`cuda-12080` 等）、NVRTC/cuBLAS/cuDNN
    wheel 搜索根和目标 GPU 架构会渗透进原本可移植的宿主二进制与 Python wheel。
@@ -33,19 +33,19 @@ updated: 2026-12-15
 3. **编译膨胀**：上层产品层每做一次无关改动，都要为数十个 CUDA kernel 目标付出链接与
    feature 透传成本。
 
-解法是把**纯数据策略与契约**留在轻量共享层 `onnx-runtime-ep-api::offload`（零 CUDA 依赖），
-将动态加载路径上的 CUDA 实现封装进单一动态库 `onnx-runtime-ep-cuda-plugin`（`cdylib`），
-由宿主按需 `dlopen` 发现并协商能力（`onnx-runtime-python` 已彻底移除对 `onnx-runtime-ep-cuda`
-的静态依赖；`onnx-runtime-session/cuda` 与 `onnx-genai-engine/native-cuda` 目前在显式开启时仍
-静态链接 `onnx-runtime-ep-cuda`，直至单 factory 设备常驻插件路径完成实机验证）。
+解法是把**纯数据策略与契约**留在轻量共享层 `nxrt-ep-api::offload`（零 CUDA 依赖），
+将动态加载路径上的 CUDA 实现封装进单一动态库 `nxrt-ep-cuda-plugin`（`cdylib`），
+由宿主按需 `dlopen` 发现并协商能力（`nxrt-python` 已彻底移除对 `nxrt-ep-cuda`
+的静态依赖；`nxrt-session/cuda` 与 `nxrt-engine/native-cuda` 目前在显式开启时仍
+静态链接 `nxrt-ep-cuda`，直至单 factory 设备常驻插件路径完成实机验证）。
 
 ```mermaid
 flowchart TB
-    HOST[Host crates<br/>onnx-runtime-python · onnx-runtime-session · onnx-genai-engine]
-    API[onnx-runtime-ep-api<br/>offload 纯数据类型 + abi::extensions + abi::cuda_plugin]
-    PLUGIN[onnx-runtime-ep-cuda-plugin cdylib<br/>CreateEpFactories · ReleaseEpFactory · nxrt_ep_query_extensions_v1]
-    ADAPTER[onnx-runtime-ep-plugin<br/>ORT C ABI 导出与 ExportedFactory 生命周期]
-    CUDA[onnx-runtime-ep-cuda<br/>CudaRuntime · kernels · weight_paging · CudaGraphLifecycle]
+    HOST[Host crates<br/>nxrt-python · nxrt-session · nxrt-engine]
+    API[nxrt-ep-api<br/>offload 纯数据类型 + abi::extensions + abi::cuda_plugin]
+    PLUGIN[nxrt-ep-cuda-plugin cdylib<br/>CreateEpFactories · ReleaseEpFactory · nxrt_ep_query_extensions_v1]
+    ADAPTER[nxrt-ep-plugin<br/>ORT C ABI 导出与 ExportedFactory 生命周期]
+    CUDA[nxrt-ep-cuda<br/>CudaRuntime · kernels · weight_paging · CudaGraphLifecycle]
 
     HOST --> API
     API -. dlopen / C ABI .-> PLUGIN
@@ -55,7 +55,7 @@ flowchart TB
 
 ## 二、发现策略与 Fail-Closed 语义
 
-宿主通过 `onnx_runtime_ep_api::abi::cuda_plugin::discover_cuda_plugin_library` 定位插件，
+宿主通过 `nxrt_ep_api::abi::cuda_plugin::discover_cuda_plugin_library` 定位插件，
 优先级严格固定：
 
 1. **显式绝对路径覆盖（`ONNX_GENAI_CUDA_EP_LIB`）**：一旦设置，它具有唯一裁决权。
@@ -72,7 +72,7 @@ flowchart TB
 
 ## 三、在 ORT Plugin ABI 之上叠加版本化 V1 扩展
 
-`onnx-runtime-ep-cuda-plugin` 并不发明一套平行于 ORT 的基础插件协议，而是继续导出标准
+`nxrt-ep-cuda-plugin` 并不发明一套平行于 ORT 的基础插件协议，而是继续导出标准
 ORT 入口（`CreateEpFactories` / `ReleaseEpFactory`），再以 `nxrt_ep_query_extensions_v1`
 作为权威扩展发现入口返回 `NxrtEpExtensionsV1` 能力表（部分历史或直调符号如
 `nxrt_ep_configure_v1`、`nxrt_ep_create_configured_factory_v1` 也单独导出）。
@@ -195,12 +195,12 @@ C 调用方完全可能把 `malloc` 出来的未初始化内存传给 `rt_copy_t
 
 | 模块 / 路径 | 当前状态 |
 |---|---|
-| `onnx-runtime-ep-api::offload` 纯数据策略与环境变量解析 | 已落地 |
-| `onnx-runtime-ep-api::abi::cuda_plugin` 动态发现、遥测与 `CudaPluginFactoryHandle` / `CudaPluginBuffer` | 已落地 |
-| `onnx-runtime-ep-cuda-plugin` 完整 V1 扩展（见上表） | 已落地 |
-| `onnx-runtime-python`（含 `--features cuda`）移除对 `onnx-runtime-ep-cuda` 的静态链接 | 已落地 |
-| `onnx-runtime-session::load_cuda_plugin_provider`（host-staged 适配路径） | 已落地 |
-| 单 factory 直传 `DeviceId::cuda(ordinal)` 设备指针的 `PluginRuntime` `Compute` 执行模式 + 物理 CUDA 实机 decode/graph/residency 对等验证 | **未实现 / 待实机验证（见 issue #3505）**：在此之前，`onnx-runtime-session/cuda` 与 `onnx-genai-engine/native-cuda` 仍保留显式 opt-in 的静态 `onnx-runtime-ep-cuda` 依赖，绝不用"双 factory + host-staged"的伪设备常驻包装替代 |
+| `nxrt-ep-api::offload` 纯数据策略与环境变量解析 | 已落地 |
+| `nxrt-ep-api::abi::cuda_plugin` 动态发现、遥测与 `CudaPluginFactoryHandle` / `CudaPluginBuffer` | 已落地 |
+| `nxrt-ep-cuda-plugin` 完整 V1 扩展（见上表） | 已落地 |
+| `nxrt-python`（含 `--features cuda`）移除对 `nxrt-ep-cuda` 的静态链接 | 已落地 |
+| `nxrt-session::load_cuda_plugin_provider`（host-staged 适配路径） | 已落地 |
+| 单 factory 直传 `DeviceId::cuda(ordinal)` 设备指针的 `PluginRuntime` `Compute` 执行模式 + 物理 CUDA 实机 decode/graph/residency 对等验证 | **未实现 / 待实机验证（见 issue #3505）**：在此之前，`nxrt-session/cuda` 与 `nxrt-engine/native-cuda` 仍保留显式 opt-in 的静态 `nxrt-ep-cuda` 依赖，绝不用"双 factory + host-staged"的伪设备常驻包装替代 |
 
 为什么不在实机验证前用一个临时 `ExecutionProvider` 包装去拼接 `CudaPluginFactoryHandle`
 与 `PluginExecutionProvider`？因为两者各自拥有独立的 `OrtEpFactory`、`CudaRuntime` stream
@@ -210,10 +210,10 @@ C 调用方完全可能把 `malloc` 出来的未初始化内存传给 `rt_copy_t
 ## 正式来源
 
 - [`EP_PLUGIN_ABI.md`](../../docs/architecture/EP_PLUGIN_ABI.md)
-- [`nxrt_ep_extensions.h`](../../crates/onnx-runtime-ep-api/include/nxrt_ep_extensions.h)
-- [`onnx-runtime-ep-api::abi::extensions`](../../crates/onnx-runtime-ep-api/src/abi/extensions.rs)
-- [`onnx-runtime-ep-api::abi::cuda_plugin`](../../crates/onnx-runtime-ep-api/src/abi/cuda_plugin.rs)
-- [`onnx-runtime-ep-cuda-plugin`](../../crates/onnx-runtime-ep-cuda-plugin/src/lib.rs)
+- [`nxrt_ep_extensions.h`](../../crates/nxrt-ep-api/include/nxrt_ep_extensions.h)
+- [`nxrt-ep-api::abi::extensions`](../../crates/nxrt-ep-api/src/abi/extensions.rs)
+- [`nxrt-ep-api::abi::cuda_plugin`](../../crates/nxrt-ep-api/src/abi/cuda_plugin.rs)
+- [`nxrt-ep-cuda-plugin`](../../crates/nxrt-ep-cuda-plugin/src/lib.rs)
 
 ## 相关笔记
 

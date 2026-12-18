@@ -1,7 +1,7 @@
 # GLM-5.2 / DeepSeek-V4-Flash native-runtime readiness gaps
 
 **Audit point:** `main` at `8d9c958`, 2026-07-18
-**Scope:** native `onnx-runtime-session` using one in-tree CPU or CUDA execution
+**Scope:** native `nxrt-session` using one in-tree CPU or CUDA execution
 provider. This is not an ORT EP-fallback assessment.
 
 ## Executive conclusion
@@ -10,17 +10,17 @@ The CUDA standard-op loading gap identified by the original audit is closed.
 CUDA registers the standard ops needed by the portable GLM-5.2 graph, and its
 standard `Attention` and `RotaryEmbedding` implementations are now
 **GPU-native**, not host-staged
-([Attention GPU-native execution](../../crates/onnx-runtime-ep-cuda/src/kernels/standard_attention.rs#L27-L46),
-[RoPE device kernels](../../crates/onnx-runtime-ep-cuda/src/kernels/rotary_embedding.rs#L43-L127)).
+([Attention GPU-native execution](../../crates/nxrt-ep-cuda/src/kernels/standard_attention.rs#L27-L46),
+[RoPE device kernels](../../crates/nxrt-ep-cuda/src/kernels/rotary_embedding.rs#L43-L127)).
 `SparseKvGather` is also GPU-native
-([CUDA gather](../../crates/onnx-runtime-ep-cuda/src/kernels/sparse_kv_gather.rs#L1-L14)).
+([CUDA gather](../../crates/nxrt-ep-cuda/src/kernels/sparse_kv_gather.rs#L1-L14)).
 
 DeepSeek CSA now has a correct CUDA path, but only as **Phase A**: it stages
 every tensor through the host and delegates computation to the CPU oracle for
 bit parity
-([CUDA CSA header](../../crates/onnx-runtime-ep-cuda/src/kernels/compressed_sparse_attention.rs#L1-L31)).
+([CUDA CSA header](../../crates/nxrt-ep-cuda/src/kernels/compressed_sparse_attention.rs#L1-L31)).
 It deliberately reports `cuda_graph_compatible() == false`
-([CUDA CSA capture contract](../../crates/onnx-runtime-ep-cuda/src/kernels/compressed_sparse_attention.rs#L202-L211)).
+([CUDA CSA capture contract](../../crates/nxrt-ep-cuda/src/kernels/compressed_sparse_attention.rs#L202-L211)).
 The device-resident fused path is Phase B and remains planned, not implemented
 ([Phase B plan](../execution/CUDA_CSA_PHASE_B_PLAN.md)).
 
@@ -37,7 +37,7 @@ production paths, not standard-op registration:
 
 ## 2026-07-19 E2E bring-up update
 
-GLM-5.2 now runs end-to-end through the onnx-genai runtime interface in both
+GLM-5.2 now runs end-to-end through the nxrt runtime interface in both
 fp32 and int4-quantized forms using the tiny synthetic `glm_moe_dsa` harness.
 The fp32 graph completes prefill plus eight decode steps. The quantized graph
 does the same while executing 34 asymmetric block-32
@@ -95,8 +95,8 @@ operator is registered but has a material dtype/layout or capture restriction.
 
 | Required op | CUDA status | Evidence / constraint |
 |---|---:|---|
-| `Attention` (23/24) | ✅ native, constrained | GPU-native NVRTC kernels keep Q/K/V, masks, scores, and outputs on device; f32/f16/bf16 inputs, cache, additive mask, and outputs use fp32 accumulation. It is not capture-compatible because small control arrays/nonpad lengths synchronize with the host ([header](../../crates/onnx-runtime-ep-cuda/src/kernels/standard_attention.rs#L27-L46), [dtype contract](../../crates/onnx-runtime-ep-cuda/src/kernels/standard_attention.rs#L69-L75), [capture](../../crates/onnx-runtime-ep-cuda/src/kernels/standard_attention.rs#L1040-L1047)). |
-| `RotaryEmbedding` (23) | ✅ native, constrained | Device NVRTC rotation plus device-side `position_ids` bounds validation; f32 X/cos/sin and int64 positions ([device source](../../crates/onnx-runtime-ep-cuda/src/kernels/rotary_embedding.rs#L43-L127), [claim gate](../../crates/onnx-runtime-ep-cuda/src/kernels/rotary_embedding.rs#L129-L144)). |
+| `Attention` (23/24) | ✅ native, constrained | GPU-native NVRTC kernels keep Q/K/V, masks, scores, and outputs on device; f32/f16/bf16 inputs, cache, additive mask, and outputs use fp32 accumulation. It is not capture-compatible because small control arrays/nonpad lengths synchronize with the host ([header](../../crates/nxrt-ep-cuda/src/kernels/standard_attention.rs#L27-L46), [dtype contract](../../crates/nxrt-ep-cuda/src/kernels/standard_attention.rs#L69-L75), [capture](../../crates/nxrt-ep-cuda/src/kernels/standard_attention.rs#L1040-L1047)). |
+| `RotaryEmbedding` (23) | ✅ native, constrained | Device NVRTC rotation plus device-side `position_ids` bounds validation; f32 X/cos/sin and int64 positions ([device source](../../crates/nxrt-ep-cuda/src/kernels/rotary_embedding.rs#L43-L127), [claim gate](../../crates/nxrt-ep-cuda/src/kernels/rotary_embedding.rs#L129-L144)). |
 | `RMSNormalization` | ⚠️ constrained | Registered; contiguous f32 X/Scale/Y. |
 | `TopK` | ⚠️ constrained | Registered; f32 values and int64 scalar K. |
 | `CumSum` | ⚠️ constrained | Registered; f32 or int64 data and int64 scalar axis. |
@@ -117,9 +117,9 @@ export dtype of GLM/DeepSeek/Gemma.
 
 The session claim path now preserves omitted optional input slots as
 `DataType::Undefined`, rather than fabricating `DataType::Float32`
-([executor planning](../../crates/onnx-runtime-session/src/executor.rs#L116-L122),
-[static plan](../../crates/onnx-runtime-session/src/executor.rs#L871-L877),
-[dynamic plan](../../crates/onnx-runtime-session/src/executor.rs#L1124-L1130)).
+([executor planning](../../crates/nxrt-session/src/executor.rs#L116-L122),
+[static plan](../../crates/nxrt-session/src/executor.rs#L871-L877),
+[dynamic plan](../../crates/nxrt-session/src/executor.rs#L1124-L1130)).
 This removes the claim-then-fail ambiguity between an absent optional and a
 supplied f32 tensor.
 
@@ -128,7 +128,7 @@ CUDA Attention's claim gate consumes that contract explicitly: absent
 `Undefined`; present masks must be bool/f32/f16/bf16, present cache tensors must be paired
 f32, f16, or bf16 values matching Q/K/V, and present nonpad lengths must be int64 with the opset/cache
 restrictions enforced
-([claim gate](../../crates/onnx-runtime-ep-cuda/src/kernels/standard_attention.rs#L311-L387)).
+([claim gate](../../crates/nxrt-ep-cuda/src/kernels/standard_attention.rs#L311-L387)).
 Valid GLM/Mobius prefill without past KV is therefore claimed correctly without
 weakening wrong-dtype rejection.
 
@@ -147,8 +147,8 @@ weakening wrong-dtype rejection.
 CPU remains the authoritative full CSA numerical implementation. CUDA now
 registers both `SparseKvGather` and `CompressedSparseAttention`; the latter is
 the Phase-A host-staged wrapper
-([CUDA registry](../../crates/onnx-runtime-ep-cuda/src/kernels/mod.rs#L99-L102),
-[registrations](../../crates/onnx-runtime-ep-cuda/src/kernels/mod.rs#L325-L336)).
+([CUDA registry](../../crates/nxrt-ep-cuda/src/kernels/mod.rs#L99-L102),
+[registrations](../../crates/nxrt-ep-cuda/src/kernels/mod.rs#L325-L336)).
 This closes the “no CUDA path” correctness gap, but not the performance gap.
 
 Phase B is blocked on seven decisions covering parity target, shared
@@ -171,7 +171,7 @@ Phase 1 is functionally complete:
 The only remaining Phase-1 item is explicit `mtp_state` for `hc_mult > 1`.
 Current runtime handling correctly rejects a package that omits it rather than
 inventing recurrence
-([ORT MTP output contract](../../crates/onnx-genai-ort/src/mtp.rs#L430-L440)).
+([ORT MTP output contract](../../crates/nxrt-ort/src/mtp.rs#L430-L440)).
 Mobius must export the official recurrent state; correction-token
 `accepted_prefix` cache semantics also remain unfrozen
 ([team decision](../../.squad/decisions.md#L741-L747)).

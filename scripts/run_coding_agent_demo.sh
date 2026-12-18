@@ -17,8 +17,8 @@ if command -v lsof >/dev/null 2>&1 && lsof -nP -iTCP:"$PORT" -sTCP:LISTEN >/dev/
   exit 1
 fi
 
-cargo build -p onnx-genai-server
-./target/debug/onnx-genai-server --model "$MODEL_DIR" --model-id "$MODEL_ID" --addr "127.0.0.1:${PORT}" &
+cargo build -p nxrt-server
+./target/debug/nxrt-server --model "$MODEL_DIR" --model-id "$MODEL_ID" --addr "127.0.0.1:${PORT}" &
 SERVER_PID=$!
 cleanup() {
   kill "$SERVER_PID" 2>/dev/null || true

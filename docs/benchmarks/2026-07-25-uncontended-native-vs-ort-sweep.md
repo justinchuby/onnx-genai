@@ -107,9 +107,9 @@ authority; this section is only the requested generated-text eyeball.
 ## Exact commands
 
 ```bash
-source /home/justinchu/onnx-genai/.cudaenv.sh
+source /home/justinchu/nxrt/.cudaenv.sh
 cd /home/justinchu/wt-deckard-sweep
-cargo build --release -p onnx-genai-bench \
+cargo build --release -p nxrt-bench \
   --features bench-native,bench-ort,cuda --bin profile_native
 
 BIN=./target/release/profile_native

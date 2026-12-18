@@ -20,7 +20,7 @@ updated: 2026-12-16
 > [!summary] 本文回答的问题
 > 一条生成请求的原始 logits 如何经过强制安全/语法约束、可重排采样阶段与设备端快速采样，在保证确定性、通道投影与资源有界的前提下选出下一个 token？
 
-在 `onnx-genai-engine` 中，从模型前向得到的词表维度 logits 到最终提交的 `TokenId`，并不是一段随意的后处理脚本，而是由**强制契约段**、**可配置采样管线**与**有界语法状态机**共同组成的一条严格分层流水线。
+在 `nxrt-engine` 中，从模型前向得到的词表维度 logits 到最终提交的 `TokenId`，并不是一段随意的后处理脚本，而是由**强制契约段**、**可配置采样管线**与**有界语法状态机**共同组成的一条严格分层流水线。
 
 ## 一、处理器链的两段式结构与执行时序
 
@@ -117,19 +117,19 @@ flowchart LR
 
 ## 形式化来源
 
-- [`logits.rs`](../../crates/onnx-genai-engine/src/logits.rs)
-- [`processors.rs`](../../crates/onnx-genai-engine/src/processors.rs)
-- [`decode_loop.rs`](../../crates/onnx-genai-engine/src/decode_loop.rs)
-- [`sampling.rs`](../../crates/onnx-genai-engine/src/sampling.rs)
-- [`byte_grammar.rs`](../../crates/onnx-genai-engine/src/byte_grammar.rs)
-- [`response_constraint.rs`](../../crates/onnx-genai-engine/src/response_constraint.rs)
-- [`gbnf.rs`](../../crates/onnx-genai-engine/src/gbnf.rs)
-- [`gbnf/lazy.rs`](../../crates/onnx-genai-engine/src/gbnf/lazy.rs)
-- [`gbnf/trigger.rs`](../../crates/onnx-genai-engine/src/gbnf/trigger.rs)
-- [`gbnf/trigger_vm.rs`](../../crates/onnx-genai-engine/src/gbnf/trigger_vm.rs)
-- [`native_decode/device_sampler.rs`](../../crates/onnx-genai-engine/src/native_decode/device_sampler.rs)
-- [`native_decode/tensor.rs`](../../crates/onnx-genai-engine/src/native_decode/tensor.rs)
-- [`config/request_response.rs`](../../crates/onnx-genai-engine/src/config/request_response.rs)
+- [`logits.rs`](../../crates/nxrt-engine/src/logits.rs)
+- [`processors.rs`](../../crates/nxrt-engine/src/processors.rs)
+- [`decode_loop.rs`](../../crates/nxrt-engine/src/decode_loop.rs)
+- [`sampling.rs`](../../crates/nxrt-engine/src/sampling.rs)
+- [`byte_grammar.rs`](../../crates/nxrt-engine/src/byte_grammar.rs)
+- [`response_constraint.rs`](../../crates/nxrt-engine/src/response_constraint.rs)
+- [`gbnf.rs`](../../crates/nxrt-engine/src/gbnf.rs)
+- [`gbnf/lazy.rs`](../../crates/nxrt-engine/src/gbnf/lazy.rs)
+- [`gbnf/trigger.rs`](../../crates/nxrt-engine/src/gbnf/trigger.rs)
+- [`gbnf/trigger_vm.rs`](../../crates/nxrt-engine/src/gbnf/trigger_vm.rs)
+- [`native_decode/device_sampler.rs`](../../crates/nxrt-engine/src/native_decode/device_sampler.rs)
+- [`native_decode/tensor.rs`](../../crates/nxrt-engine/src/native_decode/tensor.rs)
+- [`config/request_response.rs`](../../crates/nxrt-engine/src/config/request_response.rs)
 
 ## 相关笔记
 

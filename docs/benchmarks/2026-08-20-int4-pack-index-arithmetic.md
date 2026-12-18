@@ -213,7 +213,7 @@ Paired before/after from the same invocation, 8 threads.
 ## Reproduce
 
 ```bash
-cargo build --release -p onnx-runtime-ep-cpu --bench int4_prefill_route_ab
+cargo build --release -p nxrt-ep-cpu --bench int4_prefill_route_ab
 PROBE_SHAPE=big PROBE_M_LIST=8,16,64 ./target/release/deps/int4_prefill_route_ab-*
 # crossover: rebuild with both gates forced to 1, then
 ONNX_GENAI_CPU_MM_INT4_GEBP=0 PROBE_SHAPE=big PROBE_M_LIST=1,2,3,4,5,6,8,12 ./...

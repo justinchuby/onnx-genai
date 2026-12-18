@@ -7,8 +7,8 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
-use onnx_runtime_ir::{DataType, Dim, Graph};
-use onnx_runtime_session::{DevicePreference, Tensor};
+use nxrt_ir::{DataType, Dim, Graph};
+use nxrt_session::{DevicePreference, Tensor};
 use onnx_torch_importer::{ImportOptions, MetadataPolicy, Pt2Archive, import_pt2};
 
 #[derive(Parser)]

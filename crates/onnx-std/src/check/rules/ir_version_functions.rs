@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use onnx_runtime_loader::proto::onnx::{
+use nxrt_loader::proto::onnx::{
     AttributeProto, FunctionProto, GraphProto, ModelProto, NodeProto, SparseTensorProto,
     TensorProto, TypeProto, ValueInfoProto, attribute_proto, tensor_proto, type_proto,
 };
@@ -526,9 +526,7 @@ fn check_model_functions(
     violations
 }
 
-fn opset_map(
-    imports: &[onnx_runtime_loader::proto::onnx::OperatorSetIdProto],
-) -> HashMap<String, i64> {
+fn opset_map(imports: &[nxrt_loader::proto::onnx::OperatorSetIdProto]) -> HashMap<String, i64> {
     imports
         .iter()
         .map(|import| (normalize_domain(&import.domain).to_string(), import.version))

@@ -6,7 +6,7 @@ with open('/tmp/onnx-genai-hostlock-darwin.flock','a+') as f:
  except BlockingIOError:pass
  else:raise AssertionError('wrapper must own shared host lock')
 protocol={'scope':'same-process warm wall blocks, not per-arm CPU or end-to-end process latency','repetitions':3,'normal_calls':8192,'double_calls':16384,'geometry':[8,128,256],'execution_width':1,'construction_widths':[1,4],'normal_order':'ABBA BAAB, reversed on odd repetitions','physical_bytes':16384,'shared_input_tensors':True,'shared_physical_owner':True,'factory_selection':'thread local, cold only; no process env mutation','cold_build_warm5_drop_and_validation':'outside each wall window, included in whole-process CPU/wall envelope','quality':{'aa':[.95,1.05],'adjusted_double':[1.7,2.3],'work_wall_s_min':.05,'empty_fraction_max':.01,'physical_cpu_wall_factor':11},'attempts':1,'max_cells':2,'no_gpu':True}
-(out/'protocol.json').write_text(json.dumps(protocol,indent=2));ort='/Users/justinc/Documents/GitHub/onnx-genai/target/debug/build/onnx-genai-ort-sys-14a8134a15d047e2/out/ort-prebuilt';env=os.environ|{'ORT_ROOT':ort,'ONNX_GENAI_ORT_LIB':ort+'/lib/libonnxruntime.1.32.0.dylib'}
+(out/'protocol.json').write_text(json.dumps(protocol,indent=2));ort='/Users/justinc/Documents/GitHub/nxrt/target/debug/build/onnx-genai-ort-sys-14a8134a15d047e2/out/ort-prebuilt';env=os.environ|{'ORT_ROOT':ort,'ONNX_GENAI_ORT_LIB':ort+'/lib/libonnxruntime.1.32.0.dylib'}
 for k in ['NXRT_DIAGNOSTIC_FROZEN_PLAN','ONNX_GENAI_CPU_DECODE_THREADS','ONNX_GENAI_MOE_GROUPED_MIN_WORK','ONNX_GENAI_WEIGHT_OFFLOAD','ONNX_GENAI_WEIGHT_OFFLOAD_PREFETCH','ONNX_GENAI_WEIGHT_OFFLOAD_HOST_BYTES']:env.pop(k,None)
 rows=[]
 for rep in range(3):

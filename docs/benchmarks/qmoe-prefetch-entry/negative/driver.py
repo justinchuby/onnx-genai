@@ -6,7 +6,7 @@ needle='''        if !self.prefetch_eligibility().allows_pipeline() {
             return Ok(None);
         }
 ''';text=original.decode();assert text.count(needle)==1;mutant=text.replace(needle,'');(out/'mutant.rs.gz').write_bytes(gzip.compress(mutant.encode(),mtime=0));(out/'original.rs.gz').write_bytes(gzip.compress(original,mtime=0))
-ort='/Users/justinc/Documents/GitHub/onnx-genai/target/debug/build/onnx-genai-ort-sys-14a8134a15d047e2/out/ort-prebuilt';env=os.environ|{'ORT_ROOT':ort,'ONNX_GENAI_ORT_LIB':ort+'/lib/libonnxruntime.1.32.0.dylib','NXRT_ORT_LIB_DIR':ort+'/lib','NXRT_REQUIRE_ORT_TESTS':'1','CARGO_INCREMENTAL':'0','CARGO_BUILD_JOBS':'1','CARGO_PROFILE_DEV_DEBUG':'0','CARGO_PROFILE_TEST_DEBUG':'0','CARGO_TARGET_DIR':'/tmp/nxrt-qmoe-main-target'};env['PATH']='/opt/homebrew/Caskroom/miniconda/base/bin:'+env['PATH']
+ort='/Users/justinc/Documents/GitHub/nxrt/target/debug/build/onnx-genai-ort-sys-14a8134a15d047e2/out/ort-prebuilt';env=os.environ|{'ORT_ROOT':ort,'ONNX_GENAI_ORT_LIB':ort+'/lib/libonnxruntime.1.32.0.dylib','NXRT_ORT_LIB_DIR':ort+'/lib','NXRT_REQUIRE_ORT_TESTS':'1','CARGO_INCREMENTAL':'0','CARGO_BUILD_JOBS':'1','CARGO_PROFILE_DEV_DEBUG':'0','CARGO_PROFILE_TEST_DEBUG':'0','CARGO_TARGET_DIR':'/tmp/nxrt-qmoe-main-target'};env['PATH']='/opt/homebrew/Caskroom/miniconda/base/bin:'+env['PATH']
 name='kernels::qmoe::tests::prefetch_scope_rejects_partial_banks_before_payload_lock_or_expert_inputs';command=['cargo','test','--offline','-p','onnx-runtime-ep-cpu','--lib',name,'--','--exact','--nocapture']
 try:
  (root/p).write_text(mutant);print('RUN guard deletion negative control; expect the direct-scope test to fail',flush=True)

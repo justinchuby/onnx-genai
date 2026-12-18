@@ -114,7 +114,7 @@ Build the benchmark binary first (a `cuda-*` feature is required by the crate's
 feature wiring even for a CPU-only run):
 
 ```bash
-cargo build --release -p onnx-genai-bench \
+cargo build --release -p nxrt-bench \
   --no-default-features --features cuda-13000 --bin bench_generic
 ```
 
@@ -384,7 +384,7 @@ hangs — squatting on the box is the one outcome the lock exists to prevent —
 so each invocation is bounded by `--cell-timeout` (default 3600s, `0`
 disables).
 `ab.py` buffers, so it stamps the label on the rows.
-`crates/onnx-runtime-ep-cpu/benches/acc0_*.py` are mostly not wired up yet —
+`crates/nxrt-ep-cpu/benches/acc0_*.py` are mostly not wired up yet —
 of the 23 files there that start a benchmark, 3 hold the lock, 19 are recorded
 gaps under issue #2043 and 1 is an `exec` wrapper whose caller carries the
 gap. A recorded gap is one somebody can close; an absent one is one nobody can
@@ -408,7 +408,7 @@ limit is written down at the top of the file. A generator that legitimately
 loads the runtime declares `loads-runtime:` and keeps its reason, the same way
 an ungated driver declares `known-gap:`.
 
-The same file reads a second root, `crates/onnx-runtime-ep-cpu/benches/`, and
+The same file reads a second root, `crates/nxrt-ep-cpu/benches/`, and
 reads it **by behaviour instead of by declaration**: those are somebody else's
 harnesses, and a per-file role list there would be a claim about another lane
 that would have to be kept true by hand. A file there that starts a
@@ -452,7 +452,7 @@ The ledger asks nineteen files to gate. If gating meant writing a lock client,
 we would get nineteen subtly different ones — that root already has two. So
 `hostlock_gate.py` is reusable from anywhere: nothing in it reads the working
 directory, `scripts/hostlock.sh` is resolved from the module's own file, and a
-harness in `crates/onnx-runtime-ep-cpu/benches/` needs a path insert and two
+harness in `crates/nxrt-ep-cpu/benches/` needs a path insert and two
 calls:
 
 ```python
@@ -465,7 +465,7 @@ sys.path.insert(0, str(_root / "scripts" / "ort_ab"))
 import hostlock_gate
 
 label, prov = hostlock_gate.require(
-    "python3 crates/onnx-runtime-ep-cpu/benches/<this file> <args>",
+    "python3 crates/nxrt-ep-cpu/benches/<this file> <args>",
     unlocked=args.unlocked,
 )
 ...
@@ -497,7 +497,7 @@ it:
 
 ```
 scripts/hostlock.sh run --owner <you> --reason "<what this measures>" -- \
-    python3 crates/onnx-runtime-ep-cpu/benches/<this file> <args>
+    python3 crates/nxrt-ep-cpu/benches/<this file> <args>
 ```
 
 Three properties of that recipe are pinned by cells rather than by this
@@ -525,7 +525,7 @@ A driver may be ungated *on purpose* — `ort_cuda_decode_bench.py` is, pending
 its owner — but only as a `known-gap:` entry naming the issue. The distinction
 is the point: a gap somebody wrote down can be closed, while a gap that is
 merely absent is one nobody can see. The workflow triggers on
-`scripts/ort_ab/**` and `crates/onnx-runtime-ep-cpu/benches/**` for the same
+`scripts/ort_ab/**` and `crates/nxrt-ep-cpu/benches/**` for the same
 reason: a filter listing today's files would have skipped the job for exactly
 the new harness the check exists to catch.
 
@@ -559,7 +559,7 @@ the box in #1803, the incident this whole check exists to make visible, and it
 is a Rust bench.
 
 Shell is now covered, and the rule there is **categorical** rather than
-behavioural: every `*.sh` under `crates/onnx-runtime-ep-cpu/benches/` holds
+behavioural: every `*.sh` under `crates/nxrt-ep-cpu/benches/` holds
 the lock or carries a recorded reason. The Python side can afford a behaviour
 test because it has an AST; the standard library has no shell parser, so the
 equivalent would be a regex guessing at intent — and a guess that reports
@@ -656,8 +656,8 @@ unwritable, `noexec`, or per-service under systemd `PrivateTmp=`), move it with
 a machine-local config, which every invocation by every agent reads:
 
 ```sh
-mkdir -p ~/.config/onnx-genai
-echo 'lock_dir=/var/lib/onnx-genai/hostlock' > ~/.config/onnx-genai/hostlock.conf
+mkdir -p ~/.config/nxrt
+echo 'lock_dir=/var/lib/nxrt/hostlock' > ~/.config/nxrt/hostlock.conf
 ```
 
 You will be told when you need this rather than having to guess: on a host
@@ -682,7 +682,7 @@ benchmarks on the box. That consult never reaps or writes the old path — it is
 liveness-checked by pid **and** start time, so a crashed holder or a recycled
 pid does not block the migration.
 
-The Rust reader (`onnx_runtime_hostmon::hostlock`) resolves the path by the
+The Rust reader (`nxrt_hostmon::hostlock`) resolves the path by the
 same rule, and `tests/agrees_with_hostlock_sh.rs` holds both sides to it. A
 reader that looked somewhere else would report `free` on a declared host,
 convincingly, forever.

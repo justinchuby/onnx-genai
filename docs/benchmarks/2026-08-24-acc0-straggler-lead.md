@@ -1,7 +1,7 @@
 # The last bimodality candidate was malformed; the straggler is a work-imbalance lead
 
 Date: 2026-08-24 · Owner: Roy · Base: `7bf32c5f4` (+ `squad/roy-clock-state`)
-Probe: `crates/onnx-runtime-ep-cpu/benches/acc0_w16_mode_worker_split.py`
+Probe: `crates/nxrt-ep-cpu/benches/acc0_w16_mode_worker_split.py`
 
 ## 1. "Weight-arena placement across the two L3/CCX domains" cannot exist here
 

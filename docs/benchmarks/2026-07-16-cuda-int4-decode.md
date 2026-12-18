@@ -12,7 +12,7 @@ decode throughput can be reported.
 Command:
 
 ```text
-cargo run --release -p onnx-genai-bench --features bench-native \
+cargo run --release -p nxrt-bench --features bench-native \
   --bin profile_native -- \
   --model /home/justinchu/qwen2.5-0.5b-int4-onnx \
   --tokens 4 --warmups 1 --runs 2 \
@@ -25,14 +25,14 @@ Exact error:
 Error: load native decoder /home/justinchu/qwen2.5-0.5b-int4-onnx/model.onnx
 
 Caused by:
-    native CUDA decode is not available yet: onnx-runtime-session currently accepts GPU preferences but its executor still instantiates only the CPU EP
+    native CUDA decode is not available yet: nxrt-session currently accepts GPU preferences but its executor still instantiates only the CPU EP
 ```
 
 `profile_native` already exposes `--ep cpu|cuda`, with CPU as the default.
-`bench-native` already includes `onnx-runtime-ep-cuda`; there is no separate
+`bench-native` already includes `nxrt-ep-cuda`; there is no separate
 bench `cuda` feature. The blocking integration gap is that
-`onnx-runtime-session` depends on and instantiates only
-`onnx-runtime-ep-cpu`. `NativeDecodeSession::load` therefore rejects CUDA
+`nxrt-session` depends on and instantiates only
+`nxrt-ep-cpu`. `NativeDecodeSession::load` therefore rejects CUDA
 before building a session.
 
 ## CUDA kernel gaps in this graph

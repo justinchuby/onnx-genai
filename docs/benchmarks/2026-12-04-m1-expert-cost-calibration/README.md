@@ -9,7 +9,7 @@ The optional `expert-cost-calibration` Session feature enables Full-trace select
 Build and run under the machine's established shared measurement lock, holding it for the complete interleaved sweep. On this Mac the recorded protocol uses the existing Darwin flock path and inode, rather than the Linux-only `scripts/hostlock.sh`.
 
 ```sh
-cargo build --release -p onnx-runtime-session \
+cargo build --release -p nxrt-session \
   --features expert-cost-calibration --bench expert_cost_calibration \
   --message-format=json
 ```

@@ -33,17 +33,17 @@ Commands use the shared Darwin lock, offline Cargo, two jobs, incremental off,
 dev/test debug information off and an isolated target. Native execution sets
 `ONNX_GENAI_ORT_LIB` to an absent dylib.
 
-- CPU `cargo test -p onnx-runtime-ep-cpu --lib expert_shapes::tests:: --offline -- --test-threads=1`:
+- CPU `cargo test -p nxrt-ep-cpu --lib expert_shapes::tests:: --offline -- --test-threads=1`:
   2 tests cover permitted token/selection changes and reject rank, hidden,
   bank/bias, positional and optional-slot changes. Selected rank3 cases include
   [1,2,H]→[1,5,H] and [2,3,H]↔[3,2,H].
-- Session `cargo test -p onnx-runtime-session --lib workspace_metadata_tests:: --offline -- --test-threads=1`:
+- Session `cargo test -p nxrt-session --lib workspace_metadata_tests:: --offline -- --test-threads=1`:
   21 passed, none ignored, covering metadata/subscription lifetimes and 3 new rekey tests. New tests
   prove identical kernel pointer and one compile/preparation across 1→7→1,
   old full-key removal, collection revocation, cold-context/facts/type/constant
   rejection and reset-failure recovery. The resource negative includes a new
   Arc with equivalent envelope contents: conservative identity is intentional.
-- Session `cargo test -p onnx-runtime-session --lib cache_selection:: --offline -- --include-ignored --test-threads=1`:
+- Session `cargo test -p nxrt-session --lib cache_selection:: --offline -- --include-ignored --test-threads=1`:
   42 passed, none ignored, including 8 real MLX tests. New dense/selected cases
   execute T=1,2,5,3,7,0,9,1,4,1 with changing selection axes, failure retry and
   large-batch bypass, matching source oracles. Compile count stays 3: one
@@ -51,7 +51,7 @@ dev/test debug information off and an isolated target. Native execution sets
   retained programs across changing rows/selections. This exceeds the previous
   four-shape variant bound without duplicating the same source cache.
 - Strict EP API/CPU/session library/test Clippy passed:
-  `cargo clippy -p onnx-runtime-ep-api -p onnx-runtime-ep-cpu -p onnx-runtime-session --lib --tests --offline -- -D warnings`.
+  `cargo clippy -p nxrt-ep-api -p nxrt-ep-cpu -p nxrt-session --lib --tests --offline -- -D warnings`.
 - Rustfmt and `git diff --check` passed.
 
 Hardware: Apple M1 Max, 32 GiB, macOS 27.0.1. Explicit provider/device `mlx`, plugin

@@ -1,5 +1,5 @@
 """Decode-throughput benchmark for onnxruntime-genai (oga), for apples-to-apples
-comparison against onnx-genai's `profile_decode`.
+comparison against nxrt's `profile_decode`.
 
 Usage:
     python oga_bench.py <model_dir> [prompt] [max_new_tokens]

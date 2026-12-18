@@ -144,12 +144,12 @@ generation, so it is deliberately not reported as workflow performance.
 ## Reproducing
 
 The workflow itself is exercised by
-[`crates/onnx-genai-engine/tests/qwen_image_edit_workflow_e2e.rs`](../../../../crates/onnx-genai-engine/tests/qwen_image_edit_workflow_e2e.rs),
+[`crates/nxrt-engine/tests/qwen_image_edit_workflow_e2e.rs`](../../../../crates/nxrt-engine/tests/qwen_image_edit_workflow_e2e.rs),
 which is `#[ignore]`d because it needs a locally exported bf16 package of about
 53 GiB that no CI job carries. With such a package available:
 
 ```text
-ONNX_GENAI_EP=cuda cargo test -p onnx-genai-engine \
+ONNX_GENAI_EP=cuda cargo test -p nxrt-engine \
     --test qwen_image_edit_workflow_e2e -- --ignored --nocapture
 ```
 

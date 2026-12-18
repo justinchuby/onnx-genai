@@ -24,7 +24,7 @@ from audit_llama_server_conformance import cargo_context, run_contained
 from check_llguidance_vendor import DEFAULT_ROOT, digest, verify
 
 CRATES_IO = "https://github.com/rust-lang/crates.io-index"
-PACKAGE = "onnx-genai-llguidance"
+PACKAGE = "nxrt-llguidance"
 
 
 def extract_archive(archive: Path, destination: Path) -> Path:
@@ -161,7 +161,7 @@ def run(args: argparse.Namespace) -> None:
     (consumer / ".cargo").mkdir()
     (consumer / "Cargo.toml").write_text(
         '[package]\nname="nxrt-registry-consumer"\nversion="0.0.0"\nedition="2021"\n'
-        '[dependencies]\nonnx-genai-llguidance={version="=' + version + '", registry="nxrt-audit"}\n'
+        '[dependencies]\nnxrt-llguidance={version="=' + version + '", registry="nxrt-audit"}\n'
         '[dev-dependencies]\nserde_json="1.0.138"\n[workspace]\n'
     )
     (consumer / ".cargo" / "config.toml").write_text('[registries.nxrt-audit]\nindex=' + json.dumps(index) + '\n')

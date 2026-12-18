@@ -1,6 +1,6 @@
 //! Error types for the `onnx-std` public API.
 //!
-//! `onnx-std` wraps the runtime's [`onnx_runtime_loader`] pipeline for the actual
+//! `onnx-std` wraps the runtime's [`nxrt_loader`] pipeline for the actual
 //! protobuf parsing/encoding, so most failures surface as a wrapped
 //! [`LoaderError`]. The extra variants capture the file-system framing that the
 //! ergonomic [`crate::load_model`] / [`crate::save_model`] entry points add on
@@ -8,7 +8,7 @@
 
 use std::path::PathBuf;
 
-use onnx_runtime_loader::LoaderError;
+use nxrt_loader::LoaderError;
 
 /// The result type used throughout the `onnx-std` public API.
 pub type Result<T> = std::result::Result<T, Error>;

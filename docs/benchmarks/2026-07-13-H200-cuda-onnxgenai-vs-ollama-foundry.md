@@ -1,23 +1,23 @@
-# H200 CUDA: onnx-genai vs Ollama vs Foundry Local (Qwen2.5-0.5B)
+# H200 CUDA: nxrt vs Ollama vs Foundry Local (Qwen2.5-0.5B)
 
-First correctness-verified GPU benchmark of the onnx-genai **CUDA** path against
+First correctness-verified GPU benchmark of the nxrt **CUDA** path against
 the two llama.cpp / ONNX-Runtime GPU peers, after the CUDA-graph decode capture
 and vectorized-argmax work landed on `fix/cuda-shared-buffer-kv`.
 
 ## TL;DR
 
-- **onnx-genai wins TTFT decisively** (68 ms vs Ollama 165 ms / Foundry 132 ms)
+- **nxrt wins TTFT decisively** (68 ms vs Ollama 165 ms / Foundry 132 ms)
   and beats Foundry Local on every axis.
 - **End-to-end total latency is a dead heat with Ollama** (2199 vs 2185 ms for
   1024 greedy tokens): our far lower prefill/TTFT cancels Ollama's faster
   steady-state decode.
-- On **steady-state decode tok/s** onnx-genai trails Ollama's hand-tuned Q4_K_M
+- On **steady-state decode tok/s** nxrt trails Ollama's hand-tuned Q4_K_M
   GEMV by ~5% (481 vs 507). The gap is **not** weight-bandwidth in the
   `MatMulNBits` kernel (a from-source ORT 1.28 build with the TRT-LLM `fpA_intB`
   fast path does not help — see the update below); it is dominated by ORT running
   ~366 small kernels/token that underfill the H200 SMs. Closing it needs operator
   fusion, not a faster int4 kernel.
-- This cycle moved onnx-genai HTTP decode **402 → 471 → 481 tok/s**
+- This cycle moved nxrt HTTP decode **402 → 471 → 481 tok/s**
   (CUDA graph, then vectorized greedy argmax).
 
 ## Environment
@@ -25,9 +25,9 @@ and vectorized-argmax work landed on `fix/cuda-shared-buffer-kv`.
 | | |
 |---|---|
 | GPU | NVIDIA H200 (143 GB), driver 580.105.08 |
-| onnx-genai | commit `46dcfe6` (`fix/cuda-shared-buffer-kv`); CUDA EP; ORT 1.27.0 |
+| nxrt | commit `46dcfe6` (`fix/cuda-shared-buffer-kv`); CUDA EP; ORT 1.27.0 |
 | flags | `ONNX_GENAI_EP=cuda ONNX_GENAI_DEVICE_KV=1 ONNX_GENAI_CUDA_GRAPH=1` |
-| onnx-genai model | Foundry `qwen2.5-0.5b-instruct-cuda-gpu-4/v4` (int4 `MatMulNBits`, 24× GQA, fp16 KV) |
+| nxrt model | Foundry `qwen2.5-0.5b-instruct-cuda-gpu-4/v4` (int4 `MatMulNBits`, 24× GQA, fp16 KV) |
 | Foundry Local | `qwen2.5-0.5b-instruct-cuda-gpu` (`cuda-gpu-4` variant); onnxruntime-genai CUDA |
 | Ollama | `qwen05-cuda:latest`, GGUF **Q4_K_M** (491 MB), all layers on GPU (llama.cpp) |
 
@@ -44,15 +44,15 @@ and vectorized-argmax work landed on `fix/cuda-shared-buffer-kv`.
 
 | runtime | TTFT ms | decode tok/s | total ms | out tok |
 |---|--:|--:|--:|--:|
-| **onnx-genai CUDA** | **68.4** | 481.2 | 2199.1 | 1024 |
+| **nxrt CUDA** | **68.4** | 481.2 | 2199.1 | 1024 |
 | Foundry Local | 131.8 | 452.6 | 2392.3 | 1024 |
 | Ollama Q4_K_M | 165.2 | **507.0** | **2184.7** | 1024 |
 
-- onnx-genai vs **Foundry**: +6.3% decode, −48% TTFT, −8.1% total — a clean win.
-- onnx-genai vs **Ollama**: −5.1% decode, **−59% TTFT**, +0.7% total — parity on
+- nxrt vs **Foundry**: +6.3% decode, −48% TTFT, −8.1% total — a clean win.
+- nxrt vs **Ollama**: −5.1% decode, **−59% TTFT**, +0.7% total — parity on
   wall-clock latency; we win prefill, they win steady decode.
 
-## Where the onnx-genai per-token time goes (profiler, graph on, 1024 tok)
+## Where the nxrt per-token time goes (profiler, graph on, 1024 tok)
 
 `ONNX_GENAI_PROFILE=1 profile_decode`, µs/token:
 

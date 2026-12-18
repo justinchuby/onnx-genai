@@ -6,6 +6,6 @@ Actual Native Engine execution prepares each source, validates canonical metadat
 
 HF is not rerun. Historical actual references remain connected by identical original/Native output files and unchanged production/reference code, rather than being presented as fresh HF results. acceptance.json records commands, executable/source hashes, test names, every new case, exact test-only source join and the54 retained file hashes. Full local gate reports remain regenerable using the committed tests.
 
-To execute the Engine cases with an explicit missing ORT path, set NXRT_ORT_LIB_DIR to a nonexistent directory and run cargo test -p onnx-genai-engine --lib prepared_native_engine_ -- --test-threads=1. NXRT_DENSE_FRONTENDS_ENGINE_EXPORT_DIR selects an optional fresh observation directory. The test itself asserts complete logits and lifecycle behavior; no ORT runtime is used.
+To execute the Engine cases with an explicit missing ORT path, set NXRT_ORT_LIB_DIR to a nonexistent directory and run cargo test -p nxrt-engine --lib prepared_native_engine_ -- --test-threads=1. NXRT_DENSE_FRONTENDS_ENGINE_EXPORT_DIR selects an optional fresh observation directory. The test itself asserts complete logits and lifecycle behavior; no ORT runtime is used.
 
 This is authored tiny Native CPU Engine integration evidence with test tokenizer loading, not a real checkpoint, production tokenization/generated text, quantized-family, GPU or performance claim. The documentation corrections concern previously merged support; no production runtime source changes in this PR.

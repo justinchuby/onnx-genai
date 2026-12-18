@@ -1,6 +1,6 @@
 # Supported Operators
 
-This document defines the operators our runtime (`onnx-runtime-ep-cpu`, `onnx-runtime-ep-cuda`) must implement.
+This document defines the operators our runtime (`nxrt-ep-cpu`, `nxrt-ep-cuda`) must implement.
 
 **Scope:**
 - ONNX standard ops: opset 17–26 (latest)
@@ -219,7 +219,7 @@ for older opset versions where behavior differs (e.g. Reshape axis handling, Red
 Each op kernel is a standalone module. Easy to add, replace, or benchmark independently.
 
 ```
-crates/onnx-runtime-ep-cpu/src/kernels/
+crates/nxrt-ep-cpu/src/kernels/
 ├── mod.rs              # KernelRegistry: name → factory
 ├── math/
 │   ├── matmul.rs       # one file = one kernel

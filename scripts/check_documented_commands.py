@@ -127,11 +127,11 @@ def self_test(packages) -> int:
     from a clean tree, and this one matches on a regex over prose.
     """
     cases = [
-        ("cargo build -p onnx-genai-cli --features no-such-feature", "no feature"),
-        ("cargo build -p onnx-genai-bench --bin no_such_bin", "no bin"),
+        ("cargo build -p nxrt-cli --features no-such-feature", "no feature"),
+        ("cargo build -p nxrt-bench --bin no_such_bin", "no bin"),
         ("cargo test -p onnx-genai-nonexistent", "unknown package"),
-        ("cargo bench -p onnx-runtime-ep-cpu --bench no_such_bench", "no bench"),
-        ("cargo test -p onnx-genai-engine --features onnx-genai-ort/no-such", "no feature"),
+        ("cargo bench -p nxrt-ep-cpu --bench no_such_bench", "no bench"),
+        ("cargo test -p nxrt-engine --features nxrt-ort/no-such", "no feature"),
     ]
     failures = 0
     for line, expected in cases:
@@ -140,7 +140,7 @@ def self_test(packages) -> int:
             print(f"self-test FAILED to detect: {line}\n  got: {problems}")
             failures += 1
     # A command that resolves must stay silent, or the check would be noise.
-    clean = "cargo build --release -p onnx-genai-cli --features native-cuda --bin onnx-genai"
+    clean = "cargo build --release -p nxrt-cli --features native-cuda --bin nxrt"
     if check_line("<self-test>", 1, clean, packages):
         print(f"self-test flagged a valid command: {clean}")
         failures += 1

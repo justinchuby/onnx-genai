@@ -25,14 +25,14 @@ Commands ran offline with the shared Darwin lock, two Cargo jobs, incremental
 off, dev/test debug information off and an isolated target directory. Native
 execution tests set `ONNX_GENAI_ORT_LIB` to an absent dylib.
 
-- IR `cargo test -p onnx-runtime-ir --lib tensor_byte_provenance --offline -- --test-threads=1`:
+- IR `cargo test -p nxrt-ir --lib tensor_byte_provenance --offline -- --test-threads=1`:
   1 passed (default none, clone provenance and actual storage-owner lifetime).
-- EP API `cargo test -p onnx-runtime-ep-api --lib --offline -- --test-threads=1`:
+- EP API `cargo test -p nxrt-ep-api --lib --offline -- --test-threads=1`:
   237 passed, 3 environment-dependent tests ignored. Includes immutable access,
   mutable override, source funding/domain checks, failure cleanup and fixed/caller
   Compile ordering. The mapped fixed-slot test also passed with both ordinary
   and kernel-sized-output constructors after the final test strengthening.
-- CPU `cargo test -p onnx-runtime-ep-cpu --lib routed_moe::cache::tests:: --offline -- --test-threads=1`:
+- CPU `cargo test -p nxrt-ep-cpu --lib routed_moe::cache::tests:: --offline -- --test-threads=1`:
   3 passed. Real admitted mmap test composes source base offset 7, view offset 3
   and expert offset 8 into absolute offset 18 without a new mapping grant, then
   proves the original owner survives catalogue/store release.
@@ -48,7 +48,7 @@ execution tests set `ONNX_GENAI_ORT_LIB` to an absent dylib.
   1 passed. Existing inline constants still share one Weights scope without
   crossing funding domains. Together these runs cover 8 actual MLX tests.
 - Strict IR/EP API/CPU/session library/test Clippy passed:
-  `cargo clippy -p onnx-runtime-ir -p onnx-runtime-ep-api -p onnx-runtime-ep-cpu -p onnx-runtime-session --lib --tests --offline -- -D warnings`.
+  `cargo clippy -p nxrt-ir -p nxrt-ep-api -p nxrt-ep-cpu -p nxrt-session --lib --tests --offline -- -D warnings`.
   Final test-only strengthening also passed EP API library/test Clippy.
 - Rustfmt and `git diff --check` passed.
 

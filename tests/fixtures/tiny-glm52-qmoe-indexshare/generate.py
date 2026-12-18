@@ -37,7 +37,7 @@ shape actually committed in this directory (or in
 ``../tiny-glm52-full-attention/``). After running this script, canonicalize
 with:
 
-    cargo run -p onnx-genai-engine --bin migrate_model_io -- --reemit \\
+    cargo run -p nxrt-engine --bin migrate_model_io -- --reemit \\
         <output-dir>
 
 (the same offline step that brought the other converted fixtures forward
@@ -48,7 +48,7 @@ hand-authored, never-real auxiliary policy components #1883 removed from
 ``../tiny-glm52-full-attention/`` (each referencing a ``policies/*.onnx``
 artifact that was never committed), which fails
 ``decoder_recognizer_agreement.rs``'s classification matrix and package
-loading itself (`crates/onnx-genai-ort/src/loader.rs` eagerly resolves every
+loading itself (`crates/nxrt-ort/src/loader.rs` eagerly resolves every
 declared workflow component's artifact at load time). Verified (2026-08-23):
 ``generate.py`` [+ ``--full-attention``] + ``migrate_model_io --reemit``
 reproduces both fixtures' ``inference_metadata.yaml`` byte-identically.
@@ -134,7 +134,7 @@ def build(*, mobius_root: Path, output_dir: Path, full_attention: bool) -> dict:
     from mobius._builder import build_from_module
     from mobius._configs import QuantizationConfig
     from mobius._registry import registry
-    from mobius.integrations.onnx_genai import write_onnx_genai_config
+    from mobius.integrations.nxrt import write_onnx_genai_config
     from mobius.integrations.transformers._config_resolver import _default_task_for_model
 
     overrides = dict(

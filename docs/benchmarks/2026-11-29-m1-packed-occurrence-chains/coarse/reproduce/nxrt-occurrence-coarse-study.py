@@ -3,7 +3,7 @@ from pathlib import Path
 fd=int(os.environ['NXRT_VALIDATION_LOCK_FD']);assert os.fstat(fd).st_ino==344052582
 for key in list(os.environ):
  if (key.startswith(('NXRT_','ONNX_GENAI_')) and key!='NXRT_VALIDATION_LOCK_FD') or key in ['RUSTFLAGS','RUSTDOCFLAGS','CARGO_ENCODED_RUSTFLAGS','CARGO_BUILD_TARGET'] or (key.startswith('CARGO_') and key.endswith('_RUSTFLAGS')):os.environ.pop(key)
-sdk=Path('/Users/justinc/Documents/GitHub/onnx-genai/target/debug/build/onnx-genai-ort-sys-14a8134a15d047e2/out/ort-prebuilt/lib')
+sdk=Path('/Users/justinc/Documents/GitHub/nxrt/target/debug/build/onnx-genai-ort-sys-14a8134a15d047e2/out/ort-prebuilt/lib')
 env=dict(CARGO_TARGET_DIR='/tmp/nxrt-ci-triage-target',CARGO_PROFILE_RELEASE_DEBUG='0',CARGO_PROFILE_RELEASE_OPT_LEVEL='3',CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS='false',CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS='false',CARGO_PROFILE_TEST_DEBUG='0',CARGO_INCREMENTAL='0',CARGO_NET_OFFLINE='true',NXRT_ORT_LIB_DIR=str(sdk),ONNX_GENAI_ORT_LIB=str(sdk/'libonnxruntime.1.32.0.dylib'),RAYON_NUM_THREADS='1',ONNX_GENAI_CPU_DECODE_THREADS='1',VECLIB_MAXIMUM_THREADS='1',OPENBLAS_NUM_THREADS='1');os.environ.update(env);os.environ['PATH']='/opt/homebrew/Caskroom/miniconda/base/bin:'+os.environ['PATH']
 input_path=Path('/tmp/nxrt-occurrence-coarse-inputs.json');inputs=json.loads(input_path.read_text());refs=inputs['refs'];assert refs['baseline']=='f7071d982d7193725066d5002474dd2d790e14e5'
 roots={a:Path(p) for a,p in inputs['roots'].items()};report=Path('/tmp/nxrt-occurrence-coarse-study');report.mkdir(exist_ok=False)

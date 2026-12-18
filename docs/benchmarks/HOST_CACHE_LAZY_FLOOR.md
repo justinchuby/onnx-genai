@@ -47,7 +47,7 @@ large ladder; this change is not a universal 512 MiB runtime memory reduction.
 In each source tree, with the same example source:
 
 ```sh
-cargo build --release -p onnx-runtime-memory-governor --example host_cache_startup
+cargo build --release -p nxrt-memory-governor --example host_cache_startup
 /usr/bin/time -lp target/release/examples/host_cache_startup construct
 /usr/bin/time -lp target/release/examples/host_cache_startup disabled
 /usr/bin/time -lp target/release/examples/host_cache_startup small

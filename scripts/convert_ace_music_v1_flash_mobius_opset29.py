@@ -14,6 +14,7 @@ Builds all real components from the downloaded Hugging Face checkpoint:
 
 All models use pure standard ONNX domain "" at IR 14 / opset 29 (including standard
 opset-29 LinearAttention, CausalConvWithState, Attention, RotaryEmbedding, RMSNormalization).
+Install onnxruntime/mobius in the Python environment before running this script.
 """
 
 from __future__ import annotations
@@ -22,8 +23,6 @@ import argparse
 import gc
 import json
 import math
-import os
-import sys
 import warnings
 from pathlib import Path
 
@@ -35,38 +34,22 @@ from onnx_ir import tensor_adapters
 from onnxscript import GraphBuilder, OpBuilder, nn
 from safetensors import safe_open
 
-# Locate local onnxruntime/mobius checkout if not already installed.
-_MOBIUS_CANDIDATES = [
-    Path(r"C:\Users\justinchu\repos\mobius\src"),
-    Path(__file__).resolve().parents[2] / "mobius" / "src",
-]
-for _cand in _MOBIUS_CANDIDATES:
-    if _cand.is_dir() and str(_cand) not in sys.path:
-        sys.path.insert(0, str(_cand))
-        break
-
-import mobius  # noqa: E402
-from mobius._build_context import build_context  # noqa: E402
-from mobius._configs import ArchitectureConfig  # noqa: E402
-from mobius._execution_providers import EpCapabilities  # noqa: E402
-from mobius._flags import override_flags  # noqa: E402
-from mobius.components._attention import Qwen35Attention, _apply_attention  # noqa: E402
-from mobius.components._common import Linear  # noqa: E402
-from mobius.components._rms_norm import OffsetRMSNorm  # noqa: E402
+from mobius._build_context import build_context
+from mobius._configs import ArchitectureConfig
+from mobius._execution_providers import EpCapabilities
+from mobius._flags import override_flags
+from mobius.components._attention import Qwen35Attention, _apply_attention
+from mobius.components._rms_norm import OffsetRMSNorm
 from mobius.components._rotary_embedding import (  # noqa: E402
     _get_cos_sin_cache,
     _get_default_inv_freq,
     apply_rotary_pos_emb,
     get_rotary_pos_emb,
 )
-from mobius.models.qwen35 import Qwen35DecoderLayer  # noqa: E402
+from mobius.models.qwen35 import Qwen35DecoderLayer
 
 OPSET = 29
 IR_VERSION = 14
-DEFAULT_SNAPSHOT = Path(
-    r"C:\Users\justinchu\.cache\huggingface\hub\models--ACE-Music--ACE-Music-V1-Flash"
-    r"\snapshots\24af681c6be59f85cca8213a898de2e0b854ea04"
-)
 STANDARD_OPSET29_CAPS = EpCapabilities(name="standard_opset29", supports_fused_moe=False)
 
 
@@ -1496,7 +1479,7 @@ def convert_all(snapshot: Path, out_dir: Path, *, only: set[str] | None = None) 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--snapshot", type=Path, default=DEFAULT_SNAPSHOT)
+    parser.add_argument("--snapshot", type=Path, required=True, help="Local Hugging Face model snapshot")
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument(
         "--only",

@@ -49,8 +49,8 @@ sanity check, all measured paths produced readable output:
 - Build:
 
 ```bash
-source /home/justinchu/onnx-genai/.cudaenv.sh
-cargo build --release -p onnx-genai-bench \
+source /home/justinchu/nxrt/.cudaenv.sh
+cargo build --release -p nxrt-bench \
   --features bench-native,bench-ort,cuda --bin profile_native
 ```
 

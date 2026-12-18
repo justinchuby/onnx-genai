@@ -1,0 +1,37 @@
+[package]
+name = "nxrt"
+description = "Rust inference runtime for generative AI models on ONNX Runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords = ["onnx", "llm", "inference", "genai"]
+categories = ["science", "text-processing"]
+
+[features]
+native-backend = ["nxrt-engine/native-backend"]
+default = ["cuda-13000", "native-backend"]
+# Enable the ORT CUDA path. The CUDA API version is selected by exactly one
+# `cuda-*` feature; this crate defaults to CUDA 13.0.
+cuda = ["nxrt-ort/cuda", "nxrt-engine/ort-cuda"]
+# CUDA API version passthroughs, forwarded to all CUDA-capable dependencies.
+# Use `--no-default-features` and enable exactly one when overriding CUDA 13.0.
+cuda-12060 = ["nxrt-ort/cuda-12060", "nxrt-engine/cuda-12060"]
+cuda-12080 = ["nxrt-ort/cuda-12080", "nxrt-engine/cuda-12080"]
+cuda-12090 = ["nxrt-ort/cuda-12090", "nxrt-engine/cuda-12090"]
+cuda-13000 = ["nxrt-ort/cuda-13000", "nxrt-engine/cuda-13000"]
+
+[dependencies]
+nxrt-model-io = { workspace = true }
+nxrt-metadata = { workspace = true }
+nxrt-comfyui-config = { workspace = true }
+nxrt-kv = { workspace = true }
+nxrt-scheduler = { workspace = true }
+nxrt-engine = { path = "../nxrt-engine", version = "=0.1.0-dev.6", default-features = false }
+nxrt-ort = { path = "../nxrt-ort", version = "=0.1.0-dev.6", default-features = false }
+nxrt-preprocess = { workspace = true }
+anyhow = { workspace = true }
+serde_json = { workspace = true }
+
+[lints]
+workspace = true

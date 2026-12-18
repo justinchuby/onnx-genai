@@ -20,11 +20,11 @@ updated: 2026-12-15
 # Multi-Model Serving and Admission
 
 > [!summary] 回答的问题
-> 单台 `onnx-genai-server` 同时服务多个模型时，如何统一声明与发现模型、在不中断在途请求的前提下按数量上限与字节预算原子化准入和 LRU 驱逐、用路由层租约隔离跨模型会话，以及零中断热重载配置？
+> 单台 `nxrt-server` 同时服务多个模型时，如何统一声明与发现模型、在不中断在途请求的前提下按数量上限与字节预算原子化准入和 LRU 驱逐、用路由层租约隔离跨模型会话，以及零中断热重载配置？
 
 ## 一、模型声明来源与配置模型（`models_config.rs`）
 
-`crates/onnx-genai-server/src/models_config.rs` 用 `ModelSpec` 统一描述多模型注册项：
+`crates/nxrt-server/src/models_config.rs` 用 `ModelSpec` 统一描述多模型注册项：
 
 - `id`：API 请求 `"model"` 字段使用的路由键；
 - `path`：模型目录或权重路径（`Arc<Path>`）；
@@ -40,7 +40,7 @@ updated: 2026-12-15
 
 ## 二、`ModelRegistry`、`ModelHandle` 与两层租约边界
 
-`crates/onnx-genai-server/src/registry.rs` 的 `ModelRegistry` 管理“已声明可用（`available`）”与“当前常驻已加载（`models`）”两张视图。每个已加载模型封装为共享的 `Arc<ModelHandle>`，集中持有：
+`crates/nxrt-server/src/registry.rs` 的 `ModelRegistry` 管理“已声明可用（`available`）”与“当前常驻已加载（`models`）”两张视图。每个已加载模型封装为共享的 `Arc<ModelHandle>`，集中持有：
 
 - 推理运行态：`EngineDriver`、`Tokenizer`、`ChatTemplate`、`ResponseTemplate`、`ToolProtocol`、声明的 `GenerationDefaults`、`FimConfig`、多模态/语音/图像/World Model 规格与 `PreparedModel`；
 - 准入与生命周期原子状态：`last_request_at`（LRU 时间戳）、`pinned`、`resident_bytes`（构造期由磁盘体积估算初始化）、`active_requests` 与 `warmed`。
@@ -104,12 +104,12 @@ flowchart TD
 
 ## 正式来源
 
-- [`models_config.rs`](../../crates/onnx-genai-server/src/models_config.rs)
-- [`registry.rs`](../../crates/onnx-genai-server/src/registry.rs)
-- [`lease.rs`](../../crates/onnx-genai-server/src/lease.rs)
-- [`lib.rs`](../../crates/onnx-genai-server/src/lib.rs)
-- [`routes/admin.rs`](../../crates/onnx-genai-server/src/routes/admin.rs)
-- [`routes/mod.rs`](../../crates/onnx-genai-server/src/routes/mod.rs)
+- [`models_config.rs`](../../crates/nxrt-server/src/models_config.rs)
+- [`registry.rs`](../../crates/nxrt-server/src/registry.rs)
+- [`lease.rs`](../../crates/nxrt-server/src/lease.rs)
+- [`lib.rs`](../../crates/nxrt-server/src/lib.rs)
+- [`routes/admin.rs`](../../crates/nxrt-server/src/routes/admin.rs)
+- [`routes/mod.rs`](../../crates/nxrt-server/src/routes/mod.rs)
 
 ## 相关笔记
 

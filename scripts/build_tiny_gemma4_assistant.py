@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Build the tiny Gemma4 ``*-assistant`` shared-KV speculative fixture.
 
-Run from the onnx-genai repository root::
+Run from the nxrt repository root::
 
     python3 scripts/build_tiny_gemma4_assistant.py
 

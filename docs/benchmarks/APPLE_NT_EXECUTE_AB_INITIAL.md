@@ -88,7 +88,7 @@ invalid dimensions/timing values/witnesses and retained clock-specific A/A
 failures. Validation does not rely on Python assertions.
 
 ```sh
-cargo test --locked -p onnx-runtime-ep-cpu --release --lib \
+cargo test --locked -p nxrt-ep-cpu --release --lib \
   kernels::matmul_nbits::tests::bench_apple_dense_execute_kn_nt_ab \
   -- --exact --ignored --list
 # Hold the shared platform host lock, then use --nocapture instead of --list.

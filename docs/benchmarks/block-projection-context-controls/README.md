@@ -78,7 +78,7 @@ contract blocker.
 
 The QMoE-only fix was then isolated, independently validated (native62/1 ignored,
 MLAS62/1, Session374, plugin cache19, host oracle1 and Clippy both), and merged as
-[#2666](https://github.com/justinchuby/onnx-genai/pull/2666) without waiting for CI.
+[#2666](https://github.com/justinchuby/nxrt/pull/2666) without waiting for CI.
 Its merge tree exactly matches the isolated reviewed tree. Standalone logs and
 source/merge receipts are retained under qmoe-standalone-validation/. The block
 execution-context candidate is still unmerged; no inconclusive cell was waived.

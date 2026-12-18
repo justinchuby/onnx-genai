@@ -1,8 +1,8 @@
 # Einsum conformance corpus
 
-`onnx-runtime-einsum-conformance` is the shared correctness boundary for native
+`nxrt-einsum-conformance` is the shared correctness boundary for native
 CPU and CUDA Einsum work. It intentionally does **not** depend on
-`onnx-runtime-ir`, `EinsumPlan`, contraction trees, cost models, or an execution
+`nxrt-ir`, `EinsumPlan`, contraction trees, cost models, or an execution
 provider.
 
 ## Authority
@@ -77,12 +77,12 @@ output tensor. Capture assertions require nonzero captures and replays with zero
 fallbacks. `verify_observation` checks all fields against one oracle evaluation.
 
 The CPU EP supplies a real adapter in
-`crates/onnx-runtime-ep-cpu/tests/einsum_conformance.rs`. It executes every
+`crates/nxrt-ep-cpu/tests/einsum_conformance.rs`. It executes every
 shared legal case through forced GenericNative, exercises every applicable
 exact-DP, deterministic-heuristic, and MatMul probe, reports measured route and
 workspace observations, and compares against this crate's independent oracle.
 It also adds four explicit dtype cases (165 total), plus 128-operand fallback
 and parallel-versus-scalar checks. The CUDA EP supplies its real adapter in
-`crates/onnx-runtime-ep-cuda/tests/einsum_conformance_gpu.rs`; it executes all
+`crates/nxrt-ep-cuda/tests/einsum_conformance_gpu.rs`; it executes all
 161 shared legal cases through GenericNative and every applicable optimized or
 cuBLAS route. No placeholder observation is accepted.

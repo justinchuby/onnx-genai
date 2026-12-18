@@ -101,8 +101,8 @@ No performance or latency conclusion is established by this experiment.
 List and run the four named tests (a listing alone does not prove execution):
 
 ```sh
-cargo test --offline -p onnx-runtime-ep-cpu --lib packed_dot_contract:: -- --list
-cargo test --offline -p onnx-runtime-ep-cpu --lib packed_dot_contract::
+cargo test --offline -p nxrt-ep-cpu --lib packed_dot_contract:: -- --list
+cargo test --offline -p nxrt-ep-cpu --lib packed_dot_contract::
 ```
 
 Use the coordinated host lock for the full CPU test matrix. The four native

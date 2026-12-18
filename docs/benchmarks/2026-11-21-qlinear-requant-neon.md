@@ -58,7 +58,7 @@ build/harness activity and is not an arm-level memory measurement.
 Run after enumerating the exact test and confirming one match:
 
 ```sh
-cargo test --offline --locked -p onnx-runtime-ep-cpu --lib --release \
+cargo test --offline --locked -p nxrt-ep-cpu --lib --release \
   kernels::qlinear_matmul::tests::bench_requantization_neon_ab \
   -- --exact --ignored --nocapture
 ```

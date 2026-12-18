@@ -220,14 +220,14 @@ mutated. `source protein-evidence/env.sh` sets `PY` and `PYTHONPATH`.
 # ESM-2: exported straight from the hub
 $PY -m mobius build facebook/esm2_t6_8M_UR50D \
     --revision c731040fcd8d73dceaa04b0a8e6329b345b0f5df \
-    --output $EV/exports/esm2_t6_8M --runtime onnx-genai
+    --output $EV/exports/esm2_t6_8M --runtime nxrt
 
 # ProtBert: the hub copy ships only pytorch_model.bin and declares no
 # model_type, so it is converted once to a local safetensors directory.
 $PY $EV/scripts/prepare_protbert.py
 $PY -m mobius build $EV/checkpoints/prot_bert \
     --config $EV/checkpoints/prot_bert \
-    --output $EV/exports/prot_bert --runtime onnx-genai
+    --output $EV/exports/prot_bert --runtime nxrt
 
 # Parity + performance for either model
 $PY $EV/scripts/evidence.py --model esm2 --hf facebook/esm2_t6_8M_UR50D \
@@ -242,7 +242,7 @@ Tests added alongside the code:
 
 ```bash
 $PY -m pytest src/mobius/models/esm_test.py \
-    src/mobius/integrations/onnx_genai/encoder_embedding_metadata_test.py \
+    src/mobius/integrations/nxrt/encoder_embedding_metadata_test.py \
     tests/canonical_workflow_contract_test.py -k "not phi4mm" -q
 $PY -m pytest tests/integration_test.py -m integration -k "Encoder" -q
 ```

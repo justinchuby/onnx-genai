@@ -109,12 +109,12 @@
     ".cargo_vcs_info.json": "UPSTREAM-VCS.json"
   },
   "maintained_package": {
-    "name": "onnx-genai-llguidance",
+    "name": "nxrt-llguidance",
     "version": "0.1.0-dev.6",
     "edition": "2021"
   },
   "maintained_file_sha256": {
-    "Cargo.toml": "33ce8f2ff72a64e7f55b2e0501e518514499851799eabef1c948c9cf207dc8a4",
-    "tests/registry_surface.rs": "4ac834b16d86effc842b88ef5196681350a1cd7adce6a2b5b04b2bc3a98b3165"
+    "Cargo.toml": "b63c05744b42f3d062bf51c53f051bb8e0726ec681a2f521a469044c00b8eb24",
+    "tests/registry_surface.rs": "75714f0563839fc4ee7b7d90a073af0f08ad6e797ad2846d11bb2d075e8b60d8"
   }
 }

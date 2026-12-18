@@ -1,6 +1,6 @@
 """Build backend glue for the ``nxrt-ep-cuda`` wheel (EXPERIMENTAL).
 
-Mirrors ``nxrt-ep-cpu`` but builds the ``onnx-runtime-ep-cuda-plugin`` crate
+Mirrors ``nxrt-ep-cpu`` but builds the ``nxrt-ep-cuda-plugin`` crate
 **with the ``cuda`` cargo feature**, producing a cdylib that wires up the real
 CUDA execution provider. Building requires a CUDA 13 toolkit on the host (no GPU
 needed to compile). The resulting library exports the ORT plugin-EP C ABI
@@ -22,8 +22,8 @@ from setuptools.command.build_py import build_py as _build_py
 from setuptools.dist import Distribution
 
 # ── Crate / package wiring ──────────────────────────────────────────────────
-CRATE = "onnx-runtime-ep-cuda-plugin"
-LIB_STEM = "onnx_runtime_ep_cuda_plugin"
+CRATE = "nxrt-ep-cuda-plugin"
+LIB_STEM = "nxrt_ep_cuda_plugin"
 PACKAGE = "nxrt_ep_cuda"
 # The CUDA plugin's real EP lives behind the `cuda` cargo feature (CUDA 13).
 CARGO_FEATURES: list[str] = ["cuda"]

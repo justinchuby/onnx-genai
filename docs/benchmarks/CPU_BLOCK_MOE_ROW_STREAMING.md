@@ -77,7 +77,7 @@ not used for correctness.
 Build each source tree with the same benchmark source and Cargo bench entry:
 
 ```sh
-cargo build --release -p onnx-runtime-ep-cpu --bench bounded_expert_bench
+cargo build --release -p nxrt-ep-cpu --bench bounded_expert_bench
 ```
 
 Select the resulting executable in `target/release/deps/` (not its `.d` file):

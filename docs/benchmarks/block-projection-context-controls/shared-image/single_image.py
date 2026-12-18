@@ -30,7 +30,7 @@ try:
   marker='#[cfg(test)]\nmod tests {';i=s.index(marker);s=s[:i]+frozen+'\n\n'+s[i:]
   (root/p).write_text(s)
   target=out/(kind+'-instrumented.rs.gz');target.write_bytes(gzip.compress(s.encode(),mtime=0))
- ort='/Users/justinc/Documents/GitHub/onnx-genai/target/debug/build/onnx-genai-ort-sys-14a8134a15d047e2/out/ort-prebuilt'
+ ort='/Users/justinc/Documents/GitHub/nxrt/target/debug/build/onnx-genai-ort-sys-14a8134a15d047e2/out/ort-prebuilt'
  env=os.environ|{'ORT_ROOT':ort,'ONNX_GENAI_ORT_LIB':ort+'/lib/libonnxruntime.1.32.0.dylib','CARGO_TARGET_DIR':'/tmp/nxrt-erf-nan-target','CARGO_INCREMENTAL':'0','CARGO_BUILD_JOBS':'1'}
  with (out/'build.jsonl').open('w') as log,(out/'build.log').open('w') as err:
   r=subprocess.run(['cargo','build','--offline','--release','--manifest-path','/tmp/nxrt-block-context-study/probe/Cargo.toml','--message-format=json-render-diagnostics'],cwd=root,env=env,stdout=log,stderr=err)

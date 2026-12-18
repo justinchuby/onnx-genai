@@ -88,7 +88,7 @@ inference are outside this evidence.
 
 ## Reproduce
 
-Use `crates/onnx-runtime-ep-cpu/benches/nbits_prefill_workspace_ab.rs` unchanged
+Use `crates/nxrt-ep-cpu/benches/nbits_prefill_workspace_ab.rs` unchanged
 in both worktrees, with its harness=false Cargo bench entry. [run_probe.py](run_probe.py)
 records exact build commands, environment, process order, capacity and correctness
 guards. Set its owned worktree, report, shared target and ORT SDK paths for the

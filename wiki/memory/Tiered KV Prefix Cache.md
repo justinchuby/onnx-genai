@@ -23,12 +23,12 @@ updated: 2026-12-15
 
 ## 一、内存中两套互补的前缀缓存机制
 
-`onnx-genai-kv` 提供两套定位不同、互不替代的前缀复用原语：
+`nxrt-kv` 提供两套定位不同、互不替代的前缀复用原语：
 
 | 原语 | 源码位置 | 组织方式 | 适用场景 |
 |---|---|---|---|
-| `PrefixCache` | `crates/onnx-genai-kv/src/prefix_cache.rs` | 进程内 radix trie（节点独立保存 `PageTable` 物理 `PageId` 与不透明 snapshot，分别经 `lookup`/`lookup_shared` 与 `lookup_snapshot` 查询；后者选中最深 snapshot 后再尝试 downcast） | 同一进程内在线共享物理页（CoW `ref_count > 1`），或按任意 token 边界挂载与检索状态快照 |
-| `TieredPrefixStore` | `crates/onnx-genai-kv/src/tiered_prefix_store.rs` | 内容寻址 SHA-256 分块链（RAM 热层 + SSD 冷层，附带精确边界 recurrent sidecar） | 大容量两层缓存、跨会话按序列化字节块复用、以及服务重启后的热前缀恢复 |
+| `PrefixCache` | `crates/nxrt-kv/src/prefix_cache.rs` | 进程内 radix trie（节点独立保存 `PageTable` 物理 `PageId` 与不透明 snapshot，分别经 `lookup`/`lookup_shared` 与 `lookup_snapshot` 查询；后者选中最深 snapshot 后再尝试 downcast） | 同一进程内在线共享物理页（CoW `ref_count > 1`），或按任意 token 边界挂载与检索状态快照 |
+| `TieredPrefixStore` | `crates/nxrt-kv/src/tiered_prefix_store.rs` | 内容寻址 SHA-256 分块链（RAM 热层 + SSD 冷层，附带精确边界 recurrent sidecar） | 大容量两层缓存、跨会话按序列化字节块复用、以及服务重启后的热前缀恢复 |
 
 下文重点剖析 `TieredPrefixStore` 的设计、数据布局与落盘约束。
 
@@ -173,8 +173,8 @@ flowchart LR
 
 ## 正式来源
 
-- [`tiered_prefix_store.rs`](../../crates/onnx-genai-kv/src/tiered_prefix_store.rs)
-- [`prefix_cache.rs`](../../crates/onnx-genai-kv/src/prefix_cache.rs)
+- [`tiered_prefix_store.rs`](../../crates/nxrt-kv/src/tiered_prefix_store.rs)
+- [`prefix_cache.rs`](../../crates/nxrt-kv/src/prefix_cache.rs)
 
 ## 相关笔记
 

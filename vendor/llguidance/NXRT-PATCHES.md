@@ -1,7 +1,7 @@
 # Maintained grammar compiler and upstream provenance
 
 This is the single source tree for the workspace-owned
-`onnx-genai-llguidance` package (Rust name `onnx_genai_llguidance`). Its release
+`nxrt-llguidance` package (Rust name `nxrt_llguidance`). Its release
 version follows the workspace, and its implementation derives from the published
 llguidance 1.9.1 crate under the original [MIT license](LICENSE). It is an
 explicit maintained fork, not an unchanged registry copy or an import alias.
@@ -42,7 +42,7 @@ relocations, the exact code-patch footprint and owned source hashes. Its
 manifest to `Cargo.toml.orig`, checks the managed identity and preserves features.
 No original compiler source is duplicated or selected by configuration fallbacks.
 
-The release workflow publishes `onnx-genai-llguidance` before the engine. Engine
+The release workflow publishes `nxrt-llguidance` before the engine. Engine
 packages depend on this versioned package, so Cargo's normalization no longer
 substitutes an unpatched `llguidance` registry package. Registry-only publication
 is validated using the exact packaged archive and a temporary local registry;

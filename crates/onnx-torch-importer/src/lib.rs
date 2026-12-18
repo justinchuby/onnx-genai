@@ -1,8 +1,8 @@
 //! # `onnx-torch-importer`
 //!
 //! Pure, safe Rust importer for PyTorch 2.15 PT2 archives (`.pt2`) directly into
-//! [`onnx_runtime_ir::Graph`], [`onnx_runtime_session::InferenceSession`], and
-//! [`onnx_genai_metadata::InferenceMetadata`] — with zero Python or `libtorch` runtime
+//! [`nxrt_ir::Graph`], [`nxrt_session::InferenceSession`], and
+//! [`nxrt_metadata::InferenceMetadata`] — with zero Python or `libtorch` runtime
 //! dependencies.
 //!
 //! ## Pipeline
@@ -17,15 +17,17 @@
 //!    constants to initializers; promotes mutated buffers and mutated parameters to paired
 //!    `(state_input, state_output)` graph ports where each `state_input` is **both** a graph
 //!    input and an ONNX IR >= 4 overridable initializer (`graph.ir_version = Some(14)`).
-//! 4. **ATen / Prims / SymOps Lowering** ([`ops`], [`builder`], [`promotion`]): Lowers Phase 1
-//!    PyTorch operators directly onto ONNX opset 29 with PyTorch dtype promotion semantics,
-//!    collecting all unsupported ops across the graph in one actionable diagnostic.
-//! 5. **Shape Inference & Optimization**: Runs `onnx-runtime-shape-inference`
+//! 4. **ATen / Prims / SymOps Lowering** ([`ops`], [`builder`], [`promotion`]): Lowers
+//!    PyTorch operators directly onto ONNX opset 29 (and `pkg.torch.aten` opset 1 with portable
+//!    model-local `FunctionProto` fallbacks for matrix decompositions) with PyTorch dtype
+//!    promotion semantics, collecting all unsupported ops across the graph in one actionable
+//!    diagnostic.
+//! 5. **Shape Inference & Optimization**: Runs `nxrt-shape-inference`
 //!    (`native_runtime_registry`, `MergePolicy::Permissive`) and optional `ConstantFolding` +
-//!    `DeadNodeElimination` via `onnx-runtime-optimizer`.
+//!    `DeadNodeElimination` via `nxrt-optimizer`.
 //! 6. **Stateful Metadata Synthesis** ([`metadata`]): For stateful models (or whenever requested),
-//!    emits canonical [`onnx_genai_metadata::InferenceMetadata`] validated through
-//!    [`onnx_genai_metadata::parse_metadata_json`].
+//!    emits canonical [`nxrt_metadata::InferenceMetadata`] validated through
+//!    [`nxrt_metadata::parse_metadata_json`].
 
 #![forbid(unsafe_code)]
 
@@ -43,12 +45,12 @@ use std::io::{Read, Seek};
 use std::path::Path;
 use std::sync::Arc;
 
-use onnx_genai_metadata::InferenceMetadata;
-use onnx_runtime_ir::graph_rewrite::PassContext;
-use onnx_runtime_ir::{Graph, TensorData, WeightRef};
-use onnx_runtime_loader::{Model, ModelMetadata, WeightStore, write_model};
-use onnx_runtime_optimizer::{default_passes, run_passes};
-use onnx_runtime_shape_inference::{InferenceRegistry, MergePolicy};
+use nxrt_ir::graph_rewrite::PassContext;
+use nxrt_ir::{Graph, TensorData, WeightRef};
+use nxrt_loader::{Model, ModelMetadata, WeightStore, write_model};
+use nxrt_metadata::InferenceMetadata;
+use nxrt_optimizer::{default_passes, run_passes, standard_fusion_passes};
+use nxrt_shape_inference::{InferenceRegistry, MergePolicy};
 
 /// Default ONNX IR version emitted by `onnx-torch-importer` (IR version 14).
 pub const DEFAULT_IMPORT_IR_VERSION: i64 = 14;
@@ -81,10 +83,16 @@ pub struct ImportOptions {
     /// Specific model name to import from a multi-model `.pt2` archive (`models/<name>.json`).
     /// When `None`, selects the sole model or `"model"`.
     pub model_name: Option<String>,
-    /// Run `onnx-runtime-shape-inference` after lowering (default: `true`).
+    /// Run `nxrt-shape-inference` after lowering (default: `true`).
     pub run_shape_inference: bool,
-    /// Run `ConstantFolding` + `DeadNodeElimination` after shape inference (default: `true`).
+    /// Run `ConstantFolding` + `DeadNodeElimination` (and [`Self::fuse_standard_ops`] when
+    /// enabled) after shape inference (default: `true`).
     pub optimize: bool,
+    /// When [`Self::optimize`] is `true`, also run `StandardOpFusion` (`RotaryEmbedding`,
+    /// `LinearAttention`, `RMSNormalization`, `LayerNormalization`, `Attention`, `Gelu`, `Swish`)
+    /// so imported graphs and converted `.onnx` files emit fused opset-29 standard operators
+    /// directly (default: `true`).
+    pub fuse_standard_ops: bool,
     /// When to synthesize [`InferenceMetadata`] (default: [`MetadataPolicy::Auto`]).
     pub metadata_policy: MetadataPolicy,
     /// Optional ONNX artifact path recorded inside synthesized `InferenceMetadata`
@@ -92,6 +100,14 @@ pub struct ImportOptions {
     pub artifact_name: Option<String>,
     /// Optional per-state metadata hints keyed by PyTorch FQN or state port name.
     pub state_hints: BTreeMap<String, StateHint>,
+    /// Opt in to zero-copy memory-mapped weight loading for on-disk uncompressed (`STORED`),
+    /// little-endian, contiguous, zero-offset `.pt2` entries (`WeightRef::External`).
+    ///
+    /// Default is `false` so `import_pt2` produces self-contained owned inline weights that remain
+    /// valid even if the `.pt2` file is deleted or modified after import. When `true`, callers
+    /// must keep the backing `.pt2` file unchanged on disk for the lifetime of the imported
+    /// `WeightStore` and any session built from it.
+    pub zero_copy_mmap: bool,
 }
 
 impl Default for ImportOptions {
@@ -100,9 +116,11 @@ impl Default for ImportOptions {
             model_name: None,
             run_shape_inference: true,
             optimize: true,
+            fuse_standard_ops: true,
             metadata_policy: MetadataPolicy::Auto,
             artifact_name: None,
             state_hints: BTreeMap::new(),
+            zero_copy_mmap: false,
         }
     }
 }
@@ -126,14 +144,14 @@ pub struct ImportedProgram {
 }
 
 impl ImportedProgram {
-    /// Build an [`onnx_runtime_session::SessionBuilder`] bound directly to the imported graph
+    /// Build an [`nxrt_session::SessionBuilder`] bound directly to the imported graph
     /// and weights without writing an intermediate `.onnx` file.
     #[cfg(feature = "session")]
-    pub fn into_session_builder(self) -> onnx_runtime_session::SessionBuilder {
-        onnx_runtime_session::InferenceSession::builder().model_graph(self.graph, self.weights)
+    pub fn into_session_builder(self) -> nxrt_session::SessionBuilder {
+        nxrt_session::InferenceSession::builder().model_graph(self.graph, self.weights)
     }
 
-    /// Borrow this imported program as an [`onnx_runtime_loader::Model`] ready for serialization.
+    /// Borrow this imported program as an [`nxrt_loader::Model`] ready for serialization.
     pub fn to_onnx_model(&self) -> Model<'_> {
         let mut meta = ModelMetadata {
             ir_version: self.graph.ir_version.unwrap_or(DEFAULT_IMPORT_IR_VERSION),
@@ -144,7 +162,7 @@ impl ImportedProgram {
         };
         if let Some(json) = &self.metadata_json {
             meta.metadata_props
-                .push(("onnx_genai.inference_metadata".to_string(), json.clone()));
+                .push(("nxrt.inference_metadata".to_string(), json.clone()));
         }
         Model::new(&self.graph)
             .with_metadata(meta)
@@ -190,19 +208,47 @@ pub fn list_pt2_models_bytes(bytes: &[u8]) -> Result<Vec<String>> {
 
 /// Import a `.pt2` archive from disk into ONNX IR (and optional `InferenceMetadata`).
 pub fn import_pt2(path: impl AsRef<Path>, options: &ImportOptions) -> Result<ImportedProgram> {
-    let mut archive = Pt2Archive::open(path)?;
-    import_from_archive(&mut archive, options)
+    let path_ref = path.as_ref();
+    if options.zero_copy_mmap {
+        let mut weights = WeightStore::new();
+        weights
+            .map_external(path_ref)
+            .map_err(|err| ImportError::InvalidArchive {
+                reason: format!(
+                    "failed to memory-map `.pt2` archive '{}' for zero-copy import: {err}",
+                    path_ref.display()
+                ),
+                suggestion: "Ensure the `.pt2` file exists and is readable on disk, or set `ImportOptions::zero_copy_mmap = false`.".to_string(),
+            })?;
+        // Parse the ZIP container directly from the exact immutable mmap backing held by
+        // `WeightStore`, avoiding any second open or pathname TOCTOU race.
+        let retained = weights.retained_external_mappings().next().ok_or_else(|| {
+            ImportError::InvalidArchive {
+                reason: format!(
+                    "WeightStore did not retain an external mapping for '{}'",
+                    path_ref.display()
+                ),
+                suggestion: "Retry with `ImportOptions::zero_copy_mmap = false`.".to_string(),
+            }
+        })?;
+        let mut archive = Pt2Archive::from_mapped_bytes(path_ref, retained.bytes())?;
+        return import_from_archive(&mut archive, options, weights, true);
+    }
+    let mut archive = Pt2Archive::open(path_ref)?;
+    import_from_archive(&mut archive, options, WeightStore::new(), false)
 }
 
 /// Import a `.pt2` archive from in-memory bytes into ONNX IR (and optional `InferenceMetadata`).
 pub fn import_pt2_bytes(bytes: &[u8], options: &ImportOptions) -> Result<ImportedProgram> {
     let mut archive = Pt2Archive::from_bytes(bytes)?;
-    import_from_archive(&mut archive, options)
+    import_from_archive(&mut archive, options, WeightStore::new(), false)
 }
 
 fn import_from_archive<R: Read + Seek>(
     archive: &mut Pt2Archive<R>,
     options: &ImportOptions,
+    weights: WeightStore,
+    zero_copy_mmap: bool,
 ) -> Result<ImportedProgram> {
     let model_name = archive.resolve_model_name(options.model_name.as_deref())?;
     let ep = archive.load_exported_program(&model_name)?;
@@ -212,8 +258,15 @@ fn import_from_archive<R: Read + Seek>(
     let mut graph = Graph::new();
     graph.name = model_name.clone();
 
-    let mut prepared =
-        signature::analyze_and_prepare(&mut graph, &ep, archive, &weights_cfg, &constants_cfg)?;
+    let mut prepared = signature::analyze_and_prepare(
+        &mut graph,
+        &ep,
+        archive,
+        &weights_cfg,
+        &constants_cfg,
+        weights,
+        zero_copy_mmap,
+    )?;
 
     {
         let mut builder = builder::IrBuilder::new(&mut graph);
@@ -224,6 +277,7 @@ fn import_from_archive<R: Read + Seek>(
             &ep.graph_module.graph.tensor_values,
         )?;
     }
+    ops::linalg::reconcile_linalg_functions(&mut graph);
 
     // Stage 5: Shape inference & device-independent optimization.
     if options.run_shape_inference {
@@ -235,8 +289,16 @@ fn import_from_archive<R: Read + Seek>(
     }
 
     if options.optimize {
-        run_passes(&mut graph, &default_passes(), &PassContext::new())
+        let passes = if options.fuse_standard_ops {
+            standard_fusion_passes()
+        } else {
+            default_passes()
+        };
+        run_passes(&mut graph, &passes, &PassContext::new())
             .map_err(|err| ImportError::Optimization(format!("{err}")))?;
+        // Reconcile model-local FunctionProtos after DCE/optimization so a dead complex linalg
+        // call removed by DCE never strips the portable fallback from a surviving real call.
+        ops::linalg::reconcile_linalg_functions(&mut graph);
         if options.run_shape_inference {
             let registry = InferenceRegistry::native_runtime_registry();
             let opsets = graph.opset_imports().clone();

@@ -41,8 +41,8 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-HOSTLOCK = ROOT / "crates/onnx-runtime-hostmon/src/hostlock.rs"
-WINDOW = ROOT / "crates/onnx-runtime-hostmon/src/window.rs"
+HOSTLOCK = ROOT / "crates/nxrt-hostmon/src/hostlock.rs"
+WINDOW = ROOT / "crates/nxrt-hostmon/src/window.rs"
 
 # (file, name, text to replace, replacement). The text must match the source
 # exactly; a mutant whose anchor has drifted is reported rather than skipped,
@@ -197,7 +197,7 @@ def run_tests():
     """Returns (verdict, detail). Verdict is compile-error, wrong-run-count,
     killed, or survived."""
     out = subprocess.run(
-        ["cargo", "test", "-p", "onnx-runtime-hostmon", "--no-fail-fast", "--", "--quiet"],
+        ["cargo", "test", "-p", "nxrt-hostmon", "--no-fail-fast", "--", "--quiet"],
         cwd=ROOT, capture_output=True, text=True,
     )
     text = out.stdout + out.stderr

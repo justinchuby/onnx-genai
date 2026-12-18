@@ -7,7 +7,7 @@ it does not assert that the existing importer already provides it.
 
 `Engine` accepts a GGUF file and executes it with the Native backend without a
 Python installation, an ahead-of-time export, or generated ONNX files. The Rust
-port lives in a separate `onnx-genai-mobius` crate. Input frontends are separate
+port lives in a separate `nxrt-mobius` crate. Input frontends are separate
 from shared structural graph builders, so
 GGUF is one supported input format rather than the definition of the crate.
 The current port prioritizes architectures and companion components represented
@@ -25,7 +25,7 @@ the full architecture and companion-component port remains open.
   admitted weight mappings. Reuse those capabilities rather than reopening the
   filename, copying all weights, or creating another GGUF parser.
 - Mobius resolves architecture declarations into explicit structural parameters
-  and builds the existing `onnx-runtime-ir` graph in memory. Geometry comes from
+  and builds the existing `nxrt-ir` graph in memory. Geometry comes from
   GGUF metadata and tensor contracts. Architecture names belong to the converter
   registry, never to generic kernels, execution providers or session dispatch.
 - The conversion product contains graphs, canonical inference contracts and

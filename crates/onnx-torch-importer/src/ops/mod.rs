@@ -1,16 +1,30 @@
-//! Stage 4: Phase 1 ATen / Prims / SymOps -> ONNX IR lowering.
+//! Stage 4: ATen / Prims / SymOps / HOP / Sequence / Quantized / Vision / Recurrent / Residual /
+//! Complex / FFT / Special / Symbolic / Standard Linalg -> ONNX IR (opset 29) lowering.
 
+pub mod complex;
 pub mod core;
 pub mod embedding;
 pub mod factories;
+pub mod fft;
+pub mod hop;
+pub mod linalg;
+pub mod linalg_functions;
+pub mod linalg_std;
 pub mod nn;
 pub mod normalization;
 pub mod prims;
+pub mod quantized;
+pub mod recurrent;
+pub mod residual;
+pub mod sequences;
+pub mod special;
+pub mod symbolic;
 pub mod symops;
+pub mod vision;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use onnx_runtime_ir::{DataType, ValueId};
+use nxrt_ir::{DataType, ValueId};
 
 use crate::builder::{IrBuilder, ShapeElement};
 use crate::error::{ImportError, Result, UnsupportedOp};
@@ -53,6 +67,7 @@ pub enum ScalarOrTensor {
     Bool(bool),
     Int(i64),
     Float(f64),
+    Complex(f64, f64),
 }
 
 /// Lowering context for one FX node.
@@ -278,6 +293,7 @@ impl<'a, 'g> LoweringCtx<'a, 'g> {
             Argument::AsFloat(f) | Argument::AsSymFloat(SymFloatArgument::AsFloat(f)) => {
                 Ok(ScalarOrTensor::Float(f.0))
             }
+            Argument::AsComplex(c) => Ok(ScalarOrTensor::Complex(c.real.0, c.imag.0)),
             Argument::AsSymInt(SymIntArgument::AsName(sym)) => {
                 if let Some(&v) = self.env.get(sym) {
                     Ok(ScalarOrTensor::Tensor(v))
@@ -470,7 +486,7 @@ impl<'a, 'g> LoweringCtx<'a, 'g> {
         }
     }
 
-    pub fn opt_dtype_arg(&self, name: &str, pos: usize) -> Result<Option<DataType>> {
+    pub fn opt_scalar_type_arg(&self, name: &str, pos: usize) -> Result<Option<ScalarType>> {
         let Some(arg) = self.find_arg(name, pos) else {
             return Ok(None);
         };
@@ -480,8 +496,7 @@ impl<'a, 'g> LoweringCtx<'a, 'g> {
                 if *st == ScalarType::Unknown {
                     Ok(None)
                 } else {
-                    st.to_onnx_storage_dtype(&format!("{} argument '{name}'", self.node.target))
-                        .map(Some)
+                    Ok(Some(*st))
                 }
             }
             Argument::AsInt(raw) => {
@@ -494,13 +509,24 @@ impl<'a, 'g> LoweringCtx<'a, 'g> {
                         scalar_type: *raw as i32,
                     }
                 })?;
-                st.to_onnx_storage_dtype(&format!("{} argument '{name}'", self.node.target))
-                    .map(Some)
+                if st == ScalarType::Unknown {
+                    Ok(None)
+                } else {
+                    Ok(Some(st))
+                }
             }
             other => Err(self.err(format!(
                 "expected ScalarType for argument '{name}', got {other:?}"
             ))),
         }
+    }
+
+    pub fn opt_dtype_arg(&self, name: &str, pos: usize) -> Result<Option<DataType>> {
+        let Some(st) = self.opt_scalar_type_arg(name, pos)? else {
+            return Ok(None);
+        };
+        st.to_onnx_storage_dtype(&format!("{} argument '{name}'", self.node.target))
+            .map(Some)
     }
 
     /// Convert a [`ScalarOrTensor`] into a [`PromotionOperand`].
@@ -514,6 +540,7 @@ impl<'a, 'g> LoweringCtx<'a, 'g> {
             ScalarOrTensor::Bool(_) => PromotionOperand::Scalar(ScalarCategory::Bool),
             ScalarOrTensor::Int(_) => PromotionOperand::Scalar(ScalarCategory::Int),
             ScalarOrTensor::Float(_) => PromotionOperand::Scalar(ScalarCategory::Float),
+            ScalarOrTensor::Complex(_, _) => PromotionOperand::Scalar(ScalarCategory::Complex),
         }
     }
 
@@ -528,6 +555,11 @@ impl<'a, 'g> LoweringCtx<'a, 'g> {
             ScalarOrTensor::Bool(b) => self.builder.const_int_scalar(i64::from(*b), target_dtype),
             ScalarOrTensor::Int(i) => self.builder.const_int_scalar(*i, target_dtype),
             ScalarOrTensor::Float(f) => self.builder.const_scalar(*f, target_dtype),
+            ScalarOrTensor::Complex(r, i) => {
+                let re = self.builder.const_scalar(*r, target_dtype)?;
+                let im = self.builder.const_scalar(*i, target_dtype)?;
+                Ok(crate::ops::complex::pack_parts(self.builder, re, im))
+            }
         }
     }
 
@@ -857,47 +889,64 @@ fn node_has_complex_input(ctx: &LoweringCtx<'_, '_>) -> bool {
             {
                 return true;
             }
+            Argument::AsComplex(_) => return true,
             _ => {}
         }
     }
     false
 }
 
-fn supports_complex_target(target: &str) -> bool {
-    matches!(
-        target,
-        "aten.add.Tensor"
-            | "aten.add.Scalar"
-            | "aten.sub.Tensor"
-            | "aten.sub.Scalar"
-            | "aten.subtract.Tensor"
-            | "aten.subtract.Scalar"
-            | "aten.mul.default"
-            | "aten.mul.Tensor"
-            | "aten.mul.Scalar"
-            | "aten.multiply.Tensor"
-            | "aten.multiply.Scalar"
-            | "aten.neg.default"
-            | "aten.clone.default"
-            | "aten.alias.default"
-            | "aten.detach.default"
-            | "aten.detach_.default"
-            | "aten.contiguous.default"
-            | "aten.copy.default"
-            | "aten.view_as_real.default"
-            | "aten.view_as_real_copy.default"
-            | "aten.view_as_complex.default"
-            | "aten.view_as_complex_copy.default"
-    )
-}
-
-fn dispatch_node(ctx: &mut LoweringCtx<'_, '_>) -> DispatchOutcome {
+pub(crate) fn dispatch_node(ctx: &mut LoweringCtx<'_, '_>) -> DispatchOutcome {
     let target = ctx.canonical_target.clone();
-    if node_has_complex_input(ctx) && !supports_complex_target(&target) {
+    if let Some(out) = symbolic::try_lower(ctx, &target) {
+        return out;
+    }
+    if let Some(out) = hop::try_lower(ctx, &target) {
+        return out;
+    }
+    if let Some(out) = fft::try_lower(ctx, &target) {
+        return out;
+    }
+    if node_has_complex_input(ctx) {
+        if target == "aten.full.default"
+            && let Some(out) = factories::try_lower(ctx, &target)
+        {
+            return out;
+        }
+        if let Some(out) = linalg::try_lower(ctx, &target) {
+            return out;
+        }
+        if matches!(
+            target.as_str(),
+            "aten.linalg_matrix_norm.default" | "aten.linalg_matrix_norm.str_ord"
+        ) && let Some(out) = linalg_std::try_lower(ctx, &target)
+        {
+            return out;
+        }
+        if let Some(out) = complex::try_lower(ctx, &target, true) {
+            return out;
+        }
+        if !is_supported_target(&target) {
+            return DispatchOutcome::Unsupported;
+        }
         return DispatchOutcome::Error(ctx.err(format!(
-            "complex tensor lowering for '{target}' is not implemented in Phase 1; \
+            "complex tensor lowering for '{target}' is not supported; \
              convert complex operands explicitly via `torch.view_as_real` before this op"
         )));
+    }
+    if complex::is_always_complex_target(&target)
+        && let Some(out) = complex::try_lower(ctx, &target, false)
+    {
+        return out;
+    }
+    if let Some(out) = special::try_lower(ctx, &target) {
+        return out;
+    }
+    if let Some(out) = linalg::try_lower(ctx, &target) {
+        return out;
+    }
+    if let Some(out) = linalg_std::try_lower(ctx, &target) {
+        return out;
     }
     if let Some(out) = symops::try_lower(ctx, &target) {
         return out;
@@ -911,10 +960,25 @@ fn dispatch_node(ctx: &mut LoweringCtx<'_, '_>) -> DispatchOutcome {
     if let Some(out) = embedding::try_lower(ctx, &target) {
         return out;
     }
+    if let Some(out) = sequences::try_lower(ctx, &target) {
+        return out;
+    }
+    if let Some(out) = quantized::try_lower(ctx, &target) {
+        return out;
+    }
+    if let Some(out) = vision::try_lower(ctx, &target) {
+        return out;
+    }
+    if let Some(out) = recurrent::try_lower(ctx, &target) {
+        return out;
+    }
     if let Some(out) = normalization::try_lower(ctx, &target) {
         return out;
     }
     if let Some(out) = nn::try_lower(ctx, &target) {
+        return out;
+    }
+    if let Some(out) = residual::try_lower(ctx, &target) {
         return out;
     }
     if let Some(out) = core::try_lower(ctx, &target) {
@@ -924,16 +988,28 @@ fn dispatch_node(ctx: &mut LoweringCtx<'_, '_>) -> DispatchOutcome {
 }
 
 fn is_supported_target(target: &str) -> bool {
-    symops::supports(target)
+    symbolic::supports(target)
+        || hop::supports(target)
+        || fft::supports(target)
+        || complex::is_always_complex_target(target)
+        || special::supports(target)
+        || linalg::supports(target)
+        || linalg_std::supports(target)
+        || symops::supports(target)
         || prims::supports(target)
         || factories::supports(target)
         || embedding::supports(target)
+        || sequences::supports(target)
+        || quantized::supports(target)
+        || vision::supports(target)
+        || recurrent::supports(target)
         || normalization::supports(target)
         || nn::supports(target)
+        || residual::supports(target)
         || core::supports(target)
 }
 
-fn bind_node_outputs(
+pub(crate) fn bind_node_outputs(
     builder: &mut IrBuilder<'_>,
     env: &mut HashMap<String, ValueId>,
     fx_node: &FxNode,
@@ -1037,6 +1113,20 @@ fn is_distinct_keyword_arg(name: &str) -> bool {
             | "momentum"
             | "training"
             | "non_blocking"
+            | "driver"
+            | "hermitian"
+            | "atol"
+            | "rtol"
+            | "rcond"
+            | "check_errors"
+            | "upper"
+            | "left"
+            | "unitriangular"
+            | "adjoint"
+            | "pivot"
+            | "compute_uv"
+            | "compute_v"
+            | "full_matrices"
             | "copy"
     )
 }
@@ -1047,6 +1137,9 @@ fn stamp_fx_meta(
     fx_name: &str,
     fx_tensor_values: &BTreeMap<String, TensorMeta>,
 ) -> Result<()> {
+    if builder.is_sequence(val) {
+        return Ok(());
+    }
     if let Some(meta) = fx_tensor_values.get(fx_name) {
         let (dt, shape, is_complex) =
             tensor_meta_to_ir(builder.graph, meta, &format!("node output '{fx_name}'"))?;

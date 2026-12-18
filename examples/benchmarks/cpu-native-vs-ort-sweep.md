@@ -5,7 +5,7 @@
 These measurements supersede the pre-#154 scoreboard. The earlier
 **1.1–1.5 tok/s** forced-pool results were dispatcher starvation, not useful
 kernel-performance measurements. Commit
-`a6848d4` ([#154](https://github.com/justinchuby/onnx-genai/pull/154))
+`a6848d4` ([#154](https://github.com/justinchuby/nxrt/pull/154))
 reserves dispatcher headroom inside the process cpuset. On the same exact
 32-CPU cpuset that previously collapsed, Qwen2.5-Coder 7B now reaches
 **29.1 tok/s forced** and **29.9 tok/s auto**, versus **30.5 tok/s for ORT
@@ -101,7 +101,7 @@ Qwen3.5 2B:
 
 ```bash
 cd /home/justinchu/onnx-genai-cpu-bench
-cargo build --release -p onnx-genai-bench \
+cargo build --release -p nxrt-bench \
   --features mlas --bin profile_native
 
 export LD_LIBRARY_PATH="$(

@@ -423,7 +423,7 @@ proven feasible by the process-isolation GPU test.
    capability absence. The **seq-major** fused fp16 GQA decode kernel is the
    end-to-end consumer: the test pins a token prefix through the capability,
    maps it into a second sequence, and runs the real kernel. In
-   `crates/onnx-runtime-ep-cuda/tests/gqa_shared_prefix_parity_gpu.rs`, two
+   `crates/nxrt-ep-cuda/tests/gqa_shared_prefix_parity_gpu.rs`, two
    sequences sharing one pinned seq-major prefix (`layers × 2` contiguous ranges)
    produce **byte-identical** output to two independent sequences. Measured
    (KV_HEADS=8, HEAD_DIM=128, f16, 1024-token prefix + 1024-token private tail):
@@ -483,8 +483,8 @@ the **possibility**. The genuine requirements are (a) the KV buffer is
 Neither says "seq-major".
 
 This is now a real, tested function rather than a prose rule:
-`onnx_runtime_memory_governor::shareability::evaluate_prefix_shareability`
-(`crates/onnx-runtime-memory-governor/src/shareability.rs`), over a
+`nxrt_memory_governor::shareability::evaluate_prefix_shareability`
+(`crates/nxrt-memory-governor/src/shareability.rs`), over a
 `ModelKvGeometry` and a `KvFragmentation` descriptor (`head_major_bnsh`,
 `seq_major_bsnh`, `token_major`, or an arbitrary stride arrangement per #783).
 Its `PrefixShareability` result carries `shareable`, `fragments`,
@@ -573,7 +573,7 @@ The question is **not** "can ORT share prefixes" — the `commit_shared_prefix`
 primitive (#803) and the `DeviceAllocator` seam (#809) are layout-agnostic and
 apply to any VMM-backed buffer. The question is **"does ORT's KV allocation route
 through an allocator we can back with the VMM arena?"** Answer, with citations
-into `crates/onnx-genai-ort/`:
+into `crates/nxrt-ort/`:
 
 ### Where ORT KV comes from today — two paths, both bypass a VMM arena
 

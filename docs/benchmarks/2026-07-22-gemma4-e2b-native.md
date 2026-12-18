@@ -18,7 +18,7 @@ Measurement: H200, fp16, 32 generated steps, two warmups, five measured runs,
 first eight emitted tokens excluded from the steady window. Runs were 140.20,
 140.09, 140.04, 140.10, and 139.74 tok/s.
 
-This is a native **onnx-genai package/pipeline** success, but not yet a pure-Rust
+This is a native **nxrt package/pipeline** success, but not yet a pure-Rust
 native-backend success: multi-model `PipelineEngine` still uses ORT sessions and
 explicitly rejects `EngineDecodeBackend::Native`.
 
@@ -90,7 +90,7 @@ export ORT_DISABLE_CUDNN_FLASH_ATTENTION=1
 Build:
 
 ```bash
-cargo build --release -p onnx-genai-bench \
+cargo build --release -p nxrt-bench \
   --features bench-native,cuda --bin profile_native
 ```
 
@@ -111,10 +111,10 @@ target/release/profile_native \
    `src/mobius/tasks/_gemma4.py` should declare the image embedding input optional
    and gate the vision component, mirroring generic audio presence semantics.
    Tests belong in `tests/build_graph_test.py` and
-   `src/mobius/integrations/onnx_genai/inference_metadata_test.py`. Re-export the
+   `src/mobius/integrations/nxrt/inference_metadata_test.py`. Re-export the
    package from `54be48a` or later.
 2. **Pure-Rust multi-model execution:** replace the ORT-only component-session
-   ownership in `crates/onnx-genai-engine/src/pipeline.rs` with a backend-neutral
+   ownership in `crates/nxrt-engine/src/pipeline.rs` with a backend-neutral
    pipeline session interface, then load native sessions for every component.
    This is the blocker at `pipeline.rs:189-208`.
 3. **CUDA Attention correctness (upstream ORT, independent of package/runtime
@@ -122,9 +122,9 @@ target/release/profile_native \
    Attention signature (`q_heads=8`, `kv_heads=1`, head size 256). Keep the five
    disable variables as an explicit workaround until fixed.
 4. **Future VLM image path:** validate real Gemma4 preprocessing and placeholder
-   expansion using `crates/onnx-genai-server/src/image_input.rs` plus typed image
+   expansion using `crates/nxrt-server/src/image_input.rs` plus typed image
    metadata. This is independent of the text-only and native-session work.
 5. **Future audio path:** add typed request construction for fp16 features plus
-   bool masks using `crates/onnx-genai-preprocess/src/audio.rs` and
-   `crates/onnx-genai-server/src/driver.rs`; validate the rank-2 masked feature
+   bool masks using `crates/nxrt-preprocess/src/audio.rs` and
+   `crates/nxrt-server/src/driver.rs`; validate the rank-2 masked feature
    adapter emitted by current Mobius.

@@ -1,7 +1,7 @@
 # The width-16 mode is not a clock/boost state
 
 Date: 2026-08-24 · Owner: Roy · Base: `7bf32c5f4`
-Probe: `crates/onnx-runtime-ep-cpu/benches/acc0_w16_clock_state.py`
+Probe: `crates/nxrt-ep-cpu/benches/acc0_w16_clock_state.py`
 
 ## Question
 

@@ -3,7 +3,7 @@
 **Date:** 2026-08-20
 **Host:** AMD EPYC 9V74, 32 vCPU (16 cores x 2 SMT), L1d 32 KiB/core, L2 1 MiB/core,
 L3 2 x 32 MiB. AVX2 + FMA, **no** AVX-512, **no** VNNI. 75.8 GB/s DRAM. Shared host.
-**Build:** `cargo build --release -p onnx-genai-bench --no-default-features
+**Build:** `cargo build --release -p nxrt-bench --no-default-features
 --features bench-native,cuda-13000 --bin bench_generic`. Bundled ORT 1.28.0.
 **Base:** `134731003` (#1560).
 

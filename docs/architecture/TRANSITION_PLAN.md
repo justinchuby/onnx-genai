@@ -138,7 +138,7 @@ backend (via its C ABI). This is where "too model-specific / not extensible" get
 
 Reimplement the runtime layer one seam at a time — IR → loader → shape inference → optimizer →
 partitioner → memory planner → session — each presenting the ORT C API and gated on ORT conformance.
-The `onnx-runtime-*` crates in the experiment are a running sketch of this (a real `onnx-runtime-ir`
+The `onnx-runtime-*` crates in the experiment are a running sketch of this (a real `nxrt-ir`
 contract, CPU EP with kernels, optimizer, session skeleton).
 
 - **How the porting happens:** agents do the mechanical translation against the C++ reference and the
@@ -243,7 +243,7 @@ code today.
   GQA, GatherND, compiled fusion.
 - A Rust **GenAI layer** with declared-metadata onboarding and trait plugins (`Sampler`,
   `LogitProcessor`, `Constraint`, …).
-- A Rust **runtime layer** sketch behind the ORT C API: `onnx-runtime-ir` (stable contract), a CPU EP
+- A Rust **runtime layer** sketch behind the ORT C API: `nxrt-ir` (stable contract), a CPU EP
   with real kernels, optimizer, shape inference, session.
 - New-era features already prototyped: paged/quantized KV, device-resident KV, zero-copy weight
   streaming, DLPack, CUDA-graph capture.

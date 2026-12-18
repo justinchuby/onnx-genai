@@ -13,9 +13,9 @@ the implementation companion to:
   (`contract_revision = 2`), the Linearization Map, the independent
   replay-checker requirement, and the verification gates.
 
-The crate is `crates/onnx-runtime-comm` (`publish = false`, workspace member). It
+The crate is `crates/nxrt-comm` (`publish = false`, workspace member). It
 **reuses** the slice-1a trace-conformance framework in
-`crates/onnx-runtime-protocol-trace` — the `ProtocolTraceEvent` envelope, the
+`crates/nxrt-protocol-trace` — the `ProtocolTraceEvent` envelope, the
 identity newtypes, and the generic `ReplayChecker` / `AbstractProtocol` harness —
 rather than forking a second trace format.
 
@@ -54,7 +54,7 @@ left empty (reserved) for 1c; only `BufferOwnershipEvent` is filled here.
 
 ## 2. The `Communicator` trait (§3.1)
 
-Defined in `crates/onnx-runtime-comm/src/communicator.rs`. `Send + Sync`, async
+Defined in `crates/nxrt-comm/src/communicator.rs`. `Send + Sync`, async
 via `async-trait`. Method groups:
 
 - **Identity:** `rank`, `group_id`, `members`, `group_size`, `backend_name`.
@@ -72,7 +72,7 @@ cancels a collective. Abort is an explicit communicator-wide operation.
 
 ### `InProcessCommunicator` (§4.6, Phase 1)
 
-Defined in `crates/onnx-runtime-comm/src/inprocess.rs`. All "ranks" live in one
+Defined in `crates/nxrt-comm/src/inprocess.rs`. All "ranks" live in one
 process; each rank holds its own handle over shared state, and is expected to run
 on its own thread (a logical device). It is the reference backend and test oracle
 for real transports (NCCL/Gloo/Thunderbolt) — trait shape and correctness matter,
@@ -101,7 +101,7 @@ immediately ready. The crate ships a minimal `block_on` (using the stable
 
 ## 3. BufferOwnership lease registry
 
-Defined in `crates/onnx-runtime-comm/src/registry.rs`, refined against
+Defined in `crates/nxrt-comm/src/registry.rs`, refined against
 `specs/tla/BufferOwnership.tla`.
 
 ### 3.1 The invariant
@@ -123,7 +123,7 @@ multiple inputs/outputs is expressible. The conflict rule:
 - an in-place op lists its allocation in both `reads` and `writes` → held
   exclusively.
 
-### 3.2 Discipline (mirrors `onnx-genai-scheduler::pressure`)
+### 3.2 Discipline (mirrors `nxrt-scheduler::pressure`)
 
 - A single authoritative `Mutex<RegistryState>` guards all registry state.
 - Every linearization point emits exactly one `ProtocolTraceEvent` at the true
@@ -148,7 +148,7 @@ buffer's generation change — the `ActiveGenerationsMatch` invariant holds.
 
 Every action commits atomically under the registry lock and emits its event in
 the same critical section (`REFINEMENT.md` Linearization Map). All methods are in
-`crates/onnx-runtime-comm/src/registry.rs`.
+`crates/nxrt-comm/src/registry.rs`.
 
 | `BufferOwnership.tla` action | Trace event | Method / linearization point |
 | --- | --- | --- |
@@ -168,7 +168,7 @@ Envelope: every event carries `contract_revision = 2`, the `topology_epoch`, the
 
 ## 5. Conformance (independent replay checker + campaigns)
 
-Defined in `crates/onnx-runtime-comm/tests/buffer_ownership_conformance.rs`. The
+Defined in `crates/nxrt-comm/tests/buffer_ownership_conformance.rs`. The
 checker reuses the generic `ReplayChecker` / `AbstractProtocol` harness from the
 trace crate.
 
@@ -228,9 +228,9 @@ role to the slice-1a pressure conformance.
 
 ## 6. Test results
 
-- `cargo test -p onnx-runtime-comm`: **18 unit + 15 conformance** passing.
-- `cargo test -p onnx-runtime-protocol-trace`: passing.
-- `cargo test -p onnx-genai-scheduler`: **33 unit + 15 conformance** passing
+- `cargo test -p nxrt-comm`: **18 unit + 15 conformance** passing.
+- `cargo test -p nxrt-protocol-trace`: passing.
+- `cargo test -p nxrt-scheduler`: **33 unit + 15 conformance** passing
   (unchanged after the slice-1a `pressure.rs` follow-ups below).
 - 0 warnings and clippy-clean on all touched files.
 
@@ -239,7 +239,7 @@ role to the slice-1a pressure conformance.
 ## 7. Slice-1a `pressure.rs` follow-ups folded in
 
 Two non-blocking review follow-ups on the slice-1a `HostGovernor` pressure
-protocol (`crates/onnx-genai-scheduler/src/pressure.rs`), file-disjoint from the
+protocol (`crates/nxrt-scheduler/src/pressure.rs`), file-disjoint from the
 1b work:
 
 1. **Reap terminal ledger entries on cancel-drop.** `apply_cancel_locked` now

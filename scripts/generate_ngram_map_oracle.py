@@ -6,7 +6,7 @@ root. Run compilation under the shared workload lock. The external work
 directory retains all source shims, logs, executable and proof. --check proves
 byte-for-byte fixture reproduction; this does not run model inference or prove
 Native transaction integration. Upstream algorithm licensing is retained in
-crates/onnx-genai-engine/src/speculative/ngram_map/LICENSE.llama.cpp.
+crates/nxrt-engine/src/speculative/ngram_map/LICENSE.llama.cpp.
 """
 from pathlib import Path
 import argparse

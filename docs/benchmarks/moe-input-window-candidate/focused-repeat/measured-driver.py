@@ -8,7 +8,7 @@ cases=[(1,256,512,1,0),(4,256,512,4,0),(1,32,32,1,1)]
 common={case:next(r['reps'] for r in original if (r['rows'],r['k'],r['n'],r['threads'],int(r['dense']))==case and not r['partial']) for case in cases}
 proof.update(purpose='one independent focused repeat of the three concerning cells',parent_raw=str(raw),common_reps={str(k):v for k,v in common.items()})
 (out/'provenance.json').write_text(json.dumps(proof,indent=2)+'\n')
-env=os.environ.copy();env.update(CARGO_TARGET_DIR='/tmp/nxrt-erf-nan-target',CARGO_INCREMENTAL='0',ORT_ROOT='/Users/justinc/Documents/GitHub/onnx-genai/target/debug/build/onnx-genai-ort-sys-14a8134a15d047e2/out/ort-prebuilt')
+env=os.environ.copy();env.update(CARGO_TARGET_DIR='/tmp/nxrt-erf-nan-target',CARGO_INCREMENTAL='0',ORT_ROOT='/Users/justinc/Documents/GitHub/nxrt/target/debug/build/onnx-genai-ort-sys-14a8134a15d047e2/out/ort-prebuilt')
 env['ONNX_GENAI_ORT_LIB']=env['ORT_ROOT']+'/lib/libonnxruntime.1.32.0.dylib'
 records=[]
 for i,order in enumerate([['baseline','after','null'],['after','null','baseline'],['null','baseline','after']]):

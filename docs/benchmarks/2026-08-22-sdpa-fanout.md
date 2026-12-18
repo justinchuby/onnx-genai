@@ -160,12 +160,12 @@ caught. None of F1–F4 catch it.
 ## 8. Validation
 
 - `cargo test --locked` over the `offline-linux` package set — **4595 passed, 0 failed**
-- `cargo test -p onnx-runtime-ep-cpu --lib` — 1603 passed, 0 failed
+- `cargo test -p nxrt-ep-cpu --lib` — 1603 passed, 0 failed
 - `cargo fmt --all -- --check`
 - `cargo clippy --locked --all-targets` over the offline-linux set, `-D warnings`
-- `cargo clippy --all-targets --target aarch64-unknown-linux-gnu -p onnx-runtime-ep-cpu -- -D warnings`
-- `cargo clippy -p onnx-runtime-ep-cpu --features mlas` and `--no-default-features`
-- `cargo test -p onnx-runtime-ep-cpu --features mlas --lib sdpa` — 27 passed
+- `cargo clippy --all-targets --target aarch64-unknown-linux-gnu -p nxrt-ep-cpu -- -D warnings`
+- `cargo clippy -p nxrt-ep-cpu --features mlas` and `--no-default-features`
+- `cargo test -p nxrt-ep-cpu --features mlas --lib sdpa` — 27 passed
 - Miri: this change adds **no new `unsafe`**. The pointer split lives in `chunk_runs_mut`, which the existing `task_runtime` Miri lane already covers. Running Miri over the new SDPA tests is infeasible (~46 M MACs).
 
 macOS behaviour is **reasoned, not measured** — no Apple hardware was available.

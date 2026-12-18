@@ -76,7 +76,7 @@ import fcntl
 import subprocess
 
 command = [
-    "cargo", "test", "--release", "-p", "onnx-runtime-ep-cpu", "--lib",
+    "cargo", "test", "--release", "-p", "nxrt-ep-cpu", "--lib",
     "profile_routed_tile_capacity_ab", "--", "--ignored", "--nocapture",
     "--test-threads=1",
 ]

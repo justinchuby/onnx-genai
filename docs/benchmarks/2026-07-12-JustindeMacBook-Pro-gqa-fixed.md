@@ -14,12 +14,12 @@
 | working tree | dirty before this run (`.squad/agents/batty/history.md`) |
 | power | AC Power; battery 100%; macOS powermode=0 |
 | run timestamps | 2026-07-12 19:29–19:30 PDT |
-| harness | `onnx-genai-bench compare`; 1 warmup, 5 measured runs, max_tokens=64, greedy |
+| harness | `nxrt-bench compare`; 1 warmup, 5 measured runs, max_tokens=64, greedy |
 | LM Studio runtime | llama.cpp 2.24.0 |
 
 ## Correctness gate and artifact identity
 
-Both onnx-genai models passed the required pre-benchmark prompt:
+Both nxrt models passed the required pre-benchmark prompt:
 `What is the capital of France? Answer in one short sentence.`
 
 ```text
@@ -36,8 +36,8 @@ The capital of France is Paris.
 
 | runtime | model / quantization | execution provider / settings | correctness |
 |---|---|---|---|
-| onnx-genai WebGPU | fp16 ONNX; `com.microsoft::GroupQueryAttention`; fp16 GQA KV | ORT 1.27 WebGPU; 24 GQA / 0 Attention; placement boundary 1 H2D / 0 D2H | verified coherent |
-| onnx-genai CPU | corrected same-source Q4_0 ONNX; 168 `MatMulNBits` projections | ORT 1.27 CPU EP; default threads | verified coherent |
+| nxrt WebGPU | fp16 ONNX; `com.microsoft::GroupQueryAttention`; fp16 GQA KV | ORT 1.27 WebGPU; 24 GQA / 0 Attention; placement boundary 1 H2D / 0 D2H | verified coherent |
+| nxrt CPU | corrected same-source Q4_0 ONNX; 168 `MatMulNBits` projections | ORT 1.27 CPU EP; default threads | verified coherent |
 | LM Studio GPU | exact source GGUF Q4_0 | llama.cpp Metal 2.24.0; `--gpu max`; context=2048; parallel=1; speculation off | known-good coherent GGUF |
 | LM Studio CPU | exact source GGUF Q4_0 | llama.cpp CPU 2.24.0; `--gpu off`; context=2048; parallel=1; speculation off | known-good coherent GGUF |
 
@@ -64,8 +64,8 @@ Each metric cell is `short (59 tokens) · long (858 tokens)`, median / p90.
 
 | runtime | TTFT ms ↓ | decode tok/s ↑ | total ms ↓ | estimated prefill tok/s ↑ |
 |---|---:|---:|---:|---:|
-| onnx-genai WebGPU GQA fp16 | 95.1 / 96.6 · 415.3 / 560.0 | 19.40 / 20.44 · 19.07 / 20.29 | 3344.3 / 3363.7 · 3712.0 / 3922.8 | 620.6 / 649.3 · 2065.9 / 2167.5 |
-| onnx-genai CPU fixed Q4 | 175.3 / 235.9 · 2932.8 / 3173.2 | 40.17 / 41.05 · 31.53 / 39.29 | 1775.1 / 2060.6 · 4925.9 / 5301.8 | 336.5 / 341.1 · 292.6 / 337.4 |
+| nxrt WebGPU GQA fp16 | 95.1 / 96.6 · 415.3 / 560.0 | 19.40 / 20.44 · 19.07 / 20.29 | 3344.3 / 3363.7 · 3712.0 / 3922.8 | 620.6 / 649.3 · 2065.9 / 2167.5 |
+| nxrt CPU fixed Q4 | 175.3 / 235.9 · 2932.8 / 3173.2 | 40.17 / 41.05 · 31.53 / 39.29 | 1775.1 / 2060.6 · 4925.9 / 5301.8 | 336.5 / 341.1 · 292.6 / 337.4 |
 | LM Studio GPU Q4_0 | **63.3 / 90.2 · 65.2 / 74.0** | **236.24 / 244.67 · 235.08 / 237.81** | **331.1 / 357.7 · 335.5 / 344.4** | **931.4 / 1022.1 · 13155.1 / 13278.1** |
 | LM Studio CPU Q4_0 | 72.8 / 134.8 · 81.5 / 119.8 | 140.81 / 162.08 · 100.59 / 157.19 | 511.7 / 813.7 · 714.3 / 847.7 | 809.9 / 884.0 · 10522.8 / 12973.1 |
 
@@ -73,12 +73,12 @@ Each metric cell is `short (59 tokens) · long (858 tokens)`, median / p90.
 
 | prompt | prompt tokens | runtime | TTFT ms ↓ | decode tok/s ↑ | total ms ↓ | estimated prefill tok/s ↑ | output tokens |
 |---|---:|---|---:|---:|---:|---:|---:|
-| short | 59 | onnx-genai WebGPU GQA | 95.1 / 96.6 | 19.40 / 20.44 | 3344.3 / 3363.7 | 620.6 / 649.3 | 64 / 64 |
-| short | 59 | onnx-genai CPU fixed Q4 | 175.3 / 235.9 | 40.17 / 41.05 | 1775.1 / 2060.6 | 336.5 / 341.1 | 64 / 64 |
+| short | 59 | nxrt WebGPU GQA | 95.1 / 96.6 | 19.40 / 20.44 | 3344.3 / 3363.7 | 620.6 / 649.3 | 64 / 64 |
+| short | 59 | nxrt CPU fixed Q4 | 175.3 / 235.9 | 40.17 / 41.05 | 1775.1 / 2060.6 | 336.5 / 341.1 | 64 / 64 |
 | short | 59 | LM Studio GPU | **63.3 / 90.2** | **236.24 / 244.67** | **331.1 / 357.7** | **931.4 / 1022.1** | 64 / 64 |
 | short | 59 | LM Studio CPU | 72.8 / 134.8 | 140.81 / 162.08 | 511.7 / 813.7 | 809.9 / 884.0 | 64 / 64 |
-| long | 858 | onnx-genai WebGPU GQA | 415.3 / 560.0 | 19.07 / 20.29 | 3712.0 / 3922.8 | 2065.9 / 2167.5 | 64 / 64 |
-| long | 858 | onnx-genai CPU fixed Q4 | 2932.8 / 3173.2 | 31.53 / 39.29 | 4925.9 / 5301.8 | 292.6 / 337.4 | 64 / 64 |
+| long | 858 | nxrt WebGPU GQA | 415.3 / 560.0 | 19.07 / 20.29 | 3712.0 / 3922.8 | 2065.9 / 2167.5 | 64 / 64 |
+| long | 858 | nxrt CPU fixed Q4 | 2932.8 / 3173.2 | 31.53 / 39.29 | 4925.9 / 5301.8 | 292.6 / 337.4 | 64 / 64 |
 | long | 858 | LM Studio GPU | **65.2 / 74.0** | **235.08 / 237.81** | **335.5 / 344.4** | **13155.1 / 13278.1** | 64 / 64 |
 | long | 858 | LM Studio CPU | 81.5 / 119.8 | 100.59 / 157.19 | 714.3 / 847.7 | 10522.8 / 12973.1 | 64 / 64 |
 
@@ -119,12 +119,12 @@ median metric to LM Studio GPU.
 | short | 140.8% higher (2.41x) | 71.5% slower (3.51x gap) | 246.9% higher (3.47x) | 58.5% slower |
 | long | 3498.5% higher (35.99x) | 68.7% slower (3.19x gap) | 589.6% higher (6.90x) | 97.2% slower |
 
-This is the first valid CPU-vs-CPU Q4 comparison. On decode, onnx-genai/ORT is
+This is the first valid CPU-vs-CPU Q4 comparison. On decode, nxrt/ORT is
 about 3.5x behind llama.cpp for the short prompt and 3.2x behind for the long
 prompt. Long-prompt prefill is the larger failure: TTFT is 36x higher, making
 total latency 6.9x higher despite the smaller decode ratio.
 
-Within onnx-genai, WebGPU GQA has 45.8% lower short TTFT and 85.8% lower long
+Within nxrt, WebGPU GQA has 45.8% lower short TTFT and 85.8% lower long
 TTFT than fixed-Q4 CPU, but its decode remains 51.7% slower short and 39.5%
 slower long. The better long prefill is enough for WebGPU total latency to beat
 our CPU row by 24.6% on the long prompt, but not on the short prompt.
@@ -151,14 +151,14 @@ our CPU row by 24.6% on the long prompt, but not on the short prompt.
 Build once:
 
 ```bash
-cd /Users/justinc/Documents/GitHub/onnx-genai
-cargo build --release -p onnx-genai-server -p onnx-genai-bench
+cd /Users/justinc/Documents/GitHub/nxrt
+cargo build --release -p nxrt-server -p nxrt-bench
 ```
 
 Start GQA WebGPU and leave it running:
 
 ```bash
-ONNX_GENAI_EP=webgpu cargo run --release -p onnx-genai-server -- \
+ONNX_GENAI_EP=webgpu cargo run --release -p nxrt-server -- \
   --model models/qwen2.5-0.5b-gqa-webgpu \
   --model-id qwen2.5-0.5b-gqa-webgpu \
   --addr 127.0.0.1:8080
@@ -167,20 +167,20 @@ ONNX_GENAI_EP=webgpu cargo run --release -p onnx-genai-server -- \
 In another shell, correctness-check and benchmark it:
 
 ```bash
-cd /Users/justinc/Documents/GitHub/onnx-genai
+cd /Users/justinc/Documents/GitHub/nxrt
 curl -fsS http://127.0.0.1:8080/v1/chat/completions \
   -H 'Content-Type: application/json' \
   -d '{"model":"qwen2.5-0.5b-gqa-webgpu","messages":[{"role":"user","content":"What is the capital of France? Answer in one short sentence."}],"temperature":0,"top_p":1,"seed":0,"max_tokens":32,"stream":false}'
-cargo run --release -p onnx-genai-bench --bin compare -- \
+cargo run --release -p nxrt-bench --bin compare -- \
   --runs 5 --warmups 1 --max-tokens 64 \
   --output models/.scratch/gqa-fixed-bench/ours-webgpu.md \
-  --runtime 'onnx-genai|http://127.0.0.1:8080/v1|qwen2.5-0.5b-gqa-webgpu|ONNX fp16; com.microsoft::GroupQueryAttention; fp16 GQA KV|WebGPU EP; ORT 1.27.0; 24 GQA / 0 Attention; 1 H2D / 0 D2H; coherence verified'
+  --runtime 'nxrt|http://127.0.0.1:8080/v1|qwen2.5-0.5b-gqa-webgpu|ONNX fp16; com.microsoft::GroupQueryAttention; fp16 GQA KV|WebGPU EP; ORT 1.27.0; 24 GQA / 0 Attention; 1 H2D / 0 D2H; coherence verified'
 ```
 
 Stop that server, then start fixed-Q4 CPU and leave it running:
 
 ```bash
-ONNX_GENAI_EP=cpu cargo run --release -p onnx-genai-server -- \
+ONNX_GENAI_EP=cpu cargo run --release -p nxrt-server -- \
   --model models/qwen2.5-0.5b-q4-onnx-fixed \
   --model-id qwen2.5-0.5b-q4-onnx-fixed \
   --addr 127.0.0.1:8080
@@ -189,20 +189,20 @@ ONNX_GENAI_EP=cpu cargo run --release -p onnx-genai-server -- \
 In another shell, correctness-check and benchmark it:
 
 ```bash
-cd /Users/justinc/Documents/GitHub/onnx-genai
+cd /Users/justinc/Documents/GitHub/nxrt
 curl -fsS http://127.0.0.1:8080/v1/chat/completions \
   -H 'Content-Type: application/json' \
   -d '{"model":"qwen2.5-0.5b-q4-onnx-fixed","messages":[{"role":"user","content":"What is the capital of France? Answer in one short sentence."}],"temperature":0,"top_p":1,"seed":0,"max_tokens":32,"stream":false}'
-cargo run --release -p onnx-genai-bench --bin compare -- \
+cargo run --release -p nxrt-bench --bin compare -- \
   --runs 5 --warmups 1 --max-tokens 64 \
   --output models/.scratch/gqa-fixed-bench/ours-cpu.md \
-  --runtime 'onnx-genai|http://127.0.0.1:8080/v1|qwen2.5-0.5b-q4-onnx-fixed|same-source ONNX Q4_0; 168 MatMulNBits projections; corrected Qwen2 bias/permute|CPU EP; ORT 1.27.0; default threads; coherence verified (Paris)'
+  --runtime 'nxrt|http://127.0.0.1:8080/v1|qwen2.5-0.5b-q4-onnx-fixed|same-source ONNX Q4_0; 168 MatMulNBits projections; corrected Qwen2 bias/permute|CPU EP; ORT 1.27.0; default threads; coherence verified (Paris)'
 ```
 
 Back up LM Studio state, hard-link the existing GGUF, and run GPU:
 
 ```bash
-cd /Users/justinc/Documents/GitHub/onnx-genai
+cd /Users/justinc/Documents/GitHub/nxrt
 rm -rf models/.scratch/gqa-fixed-bench/lmstudio-backup
 mkdir -p models/.scratch/gqa-fixed-bench/lmstudio-backup
 cp -pR "$HOME/.cache/lm-studio/.internal" \
@@ -219,7 +219,7 @@ lms load 'qwen2.5-0.5b-instruct@q4_0' \
   --gpu max --context-length 2048 --parallel 1 \
   --no-speculative-draft-mtp --identifier qwen05-q4-gpu-bench -y
 
-cargo run --release -p onnx-genai-bench --bin compare -- \
+cargo run --release -p nxrt-bench --bin compare -- \
   --runs 5 --warmups 1 --max-tokens 64 \
   --output models/.scratch/gqa-fixed-bench/lm-gpu.md \
   --runtime 'LM Studio GPU|http://127.0.0.1:1234/v1|qwen05-q4-gpu-bench|exact source GGUF Q4_0|llama.cpp Metal 2.24.0; GPU=max; context=2048; parallel=1; speculation=off'
@@ -233,7 +233,7 @@ lms load 'qwen2.5-0.5b-instruct@q4_0' \
   --gpu off --context-length 2048 --parallel 1 \
   --no-speculative-draft-mtp --identifier qwen05-q4-cpu-bench -y
 
-cargo run --release -p onnx-genai-bench --bin compare -- \
+cargo run --release -p nxrt-bench --bin compare -- \
   --runs 5 --warmups 1 --max-tokens 64 \
   --output models/.scratch/gqa-fixed-bench/lm-cpu.md \
   --runtime 'LM Studio CPU|http://127.0.0.1:1234/v1|qwen05-q4-cpu-bench|exact source GGUF Q4_0|llama.cpp CPU; GPU=off; context=2048; parallel=1; speculation=off'

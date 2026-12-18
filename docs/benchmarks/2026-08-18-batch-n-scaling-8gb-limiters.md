@@ -62,7 +62,7 @@ streaming-bound large model, on real hardware, today?
 
 ## Root cause (code-level)
 
-`crates/onnx-runtime-ep-cuda/src/kernels/matmul_nbits.rs`:
+`crates/nxrt-ep-cuda/src/kernels/matmul_nbits.rs`:
 - `m == 1` → specialized decode **GEMV** family (lines 6386 / 6657).
 - `m > 1` → **prefill tiled GEMM** (line 6987; header line 2). Batch decode
   (M≥2) takes the prefill path every step.

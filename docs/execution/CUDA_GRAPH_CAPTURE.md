@@ -102,7 +102,7 @@ touch capture.
   A graph instantiated before `cuMemUnmap`/`cuMemCreate`/`cuMemMap` at the same
   VA replays correctly afterwards and writes into the **new** physical pages —
   sentinel-proven in
-  `crates/onnx-runtime-cuda-memory/tests/vmm_graph_remap_gpu.rs`; one physical
+  `crates/nxrt-cuda-memory/tests/vmm_graph_remap_gpu.rs`; one physical
   handle mapped at two VAs is readable through either. **Not proven, treated as
   unsafe:** unmapping while a replay is in flight; and `cuMemMap` *during*
   capture returns `CUDA_SUCCESS` but is not proven replayable, so growth is

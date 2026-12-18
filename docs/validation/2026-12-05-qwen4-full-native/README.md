@@ -18,7 +18,7 @@ This is Native CPU/macOS aarch64 evidence. It is not GPU, all-checkpoint, model-
 Run from the repository root, with a fresh output prefix and your explicit coarse Host backing allowance in bytes:
 
 ```sh
-cargo run -p onnx-genai-engine --example native_checkpoint_probe --features native-backend -- \
+cargo run -p nxrt-engine --example native_checkpoint_probe --features native-backend -- \
   MODEL_DIR OUT_PREFIX HOST_ALLOWANCE_BYTES 16 100 200 300 > native.stdout
 python3 scripts/compare_checkpoint_logits.py \
   --reference-dir docs/validation/2026-12-05-qwen4-full-native/reference \
@@ -69,8 +69,8 @@ The remaining broader compatibility work and the C++ same-input arithmetic inves
 
 | Role | Pinned origin |
 |---|---|
-| frozen | [ab848e6a5111](https://raw.githubusercontent.com/justinchuby/onnx-genai/ab848e6a511106e411e21ad36202d5ab109e4ef8/crates/onnx-genai-mobius/tests/fixtures/qwen4/reference.py) |
-| mixed | [ab848e6a5111](https://raw.githubusercontent.com/justinchuby/onnx-genai/ab848e6a511106e411e21ad36202d5ab109e4ef8/crates/onnx-genai-mobius/tests/fixtures/qwen4_mixed_reference.py) |
+| frozen | [ab848e6a5111](https://raw.githubusercontent.com/justinchuby/onnx-genai/ab848e6a511106e411e21ad36202d5ab109e4ef8/crates/nxrt-mobius/tests/fixtures/qwen4/reference.py) |
+| mixed | [ab848e6a5111](https://raw.githubusercontent.com/justinchuby/onnx-genai/ab848e6a511106e411e21ad36202d5ab109e4ef8/crates/nxrt-mobius/tests/fixtures/qwen4_mixed_reference.py) |
 | primary_hf_model | [08641c5b43af](https://raw.githubusercontent.com/huggingface/transformers/08641c5b43aff7e606734299c606e3a62171bc5f/src/transformers/models/qwen4_moe/modeling_qwen4_moe.py) |
 | primary_hf_config | [849378c8db0d](https://huggingface.co/Qwen/Qwen4-35B-A3B/resolve/849378c8db0d4537b7c6731738147378729d8920/config.json) |
 | primary_cpp_model | [230c2d5d65d0](https://raw.githubusercontent.com/ggml-org/llama.cpp/230c2d5d65d04fcd95dcc2f8b389a2cdd60b137d/src/models/qwen4exp.cpp) |

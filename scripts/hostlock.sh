@@ -37,7 +37,7 @@
 #   MACHINE-LOCAL config, which every invocation by every agent reads:
 #       ~/.config/onnx-genai/hostlock.conf     (or $XDG_CONFIG_HOME, or
 #                                               $HOSTLOCK_CONF)
-#       lock_dir=/var/lib/onnx-genai/hostlock
+#       lock_dir=/var/lib/nxrt/hostlock
 #   Absolute paths only; the file is parsed, never sourced. While a config is
 #   in effect, `acquire`/`run` still consult the old /tmp path READ-ONLY and
 #   refuse (exit 2) while a live holder is there, because a peer who has not

@@ -30,7 +30,7 @@ again as a separately live region.
 
 ## Baseline and historical gate
 
-The older [draft #2451](https://github.com/justinchuby/onnx-genai/pull/2451)
+The older [draft #2451](https://github.com/justinchuby/nxrt/pull/2451)
 used gather/contributions/a separate accumulator while FC results remained
 owned, and kept its single-row acceptance unresolved. Its historical data is
 preserved on that branch; its short-window RUSAGE_SELF tables are not current

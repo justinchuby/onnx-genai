@@ -150,7 +150,7 @@ def build_decoder_cuda_f16(path: Path) -> None:
     )
     save_model(
         ir.Model(
-            graph, ir_version=8, producer_name="onnx-genai tiny-gemma4-vlm-cuda-f16 fixture"
+            graph, ir_version=8, producer_name="nxrt tiny-gemma4-vlm-cuda-f16 fixture"
         ),
         path,
     )

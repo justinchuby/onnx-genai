@@ -1,0 +1,22 @@
+[package]
+name = "nxrt-memory-host"
+description = "Dynamic loader and Rust-trait adapter for nxmem memory plugins"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords = ["onnx", "memory", "allocator", "plugin", "ffi"]
+categories = ["memory-management"]
+
+[dependencies]
+libloading = { workspace = true }
+nxrt-memory-abi = { workspace = true }
+nxrt-memory-api = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+nxrt-memory-governor = { workspace = true }
+nxrt-memory-testplugin = { workspace = true }
+
+[lints]
+workspace = true

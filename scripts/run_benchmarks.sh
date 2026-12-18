@@ -12,9 +12,9 @@ elif [[ -n "${1:-}" ]]; then
   exit 2
 fi
 
-cargo bench -p onnx-genai-bench --bench no_model
+cargo bench -p nxrt-bench --bench no_model
 if [[ "$MODEL" == "1" ]]; then
-  cargo bench -p onnx-genai-bench --features bench-ort --bench model
+  cargo bench -p nxrt-bench --features bench-ort --bench model
 fi
 
 CPU="$(sysctl -n machdep.cpu.brand_string 2>/dev/null || awk -F: '/model name/{print $2; exit}' /proc/cpuinfo 2>/dev/null || echo unknown)"

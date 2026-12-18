@@ -2,7 +2,7 @@
 """Build the tiny deterministic text-to-image (txt2img) pipeline fixture.
 
 This hand-constructs the smallest package that exercises the *full* declarative
-diffusion contract the `onnx-genai generate --output-image` renderer drives:
+diffusion contract the `nxrt generate --output-image` renderer drives:
 
     text_encoder (prompt_only) -> denoiser (iterative) -> vae (final_only)
 
@@ -78,7 +78,7 @@ def typed(value: ir.Value, dtype: ir.DataType, shape: list[int]) -> ir.Value:
 
 
 def make_model(graph: ir.Graph) -> ir.Model:
-    return ir.Model(graph, ir_version=8, producer_name="onnx-genai tiny-txt2img")
+    return ir.Model(graph, ir_version=8, producer_name="nxrt tiny-txt2img")
 
 
 def build_text_encoder(path: Path) -> None:

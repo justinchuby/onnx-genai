@@ -42,13 +42,13 @@ The package checks used Rust 1.100.1, offline locked dependencies, release mode,
 two build jobs, no incremental compilation and release debug info disabled:
 
 ```sh
-cargo +1.100.1 test -p onnx-runtime-memory-governor --lib --release --locked --offline
-cargo +1.100.1 test -p onnx-runtime-ep-api --lib --release --locked --offline
-cargo +1.100.1 test -p onnx-runtime-session --lib --release --locked --offline
-cargo +1.100.1 test -p onnx-genai-engine --lib native_decode_device::tests --release --locked --offline
-cargo +1.100.1 test -p onnx-genai-engine --example native_checkpoint_probe arena_capacity_tests --release --locked --offline
-cargo +1.100.1 check -p onnx-genai-engine -p onnx-runtime-session --tests --examples --benches --release --locked --offline
-cargo +1.100.1 clippy -p onnx-runtime-memory-governor -p onnx-runtime-ep-api -p onnx-runtime-session -p onnx-genai-engine --no-deps --lib --tests --examples --release --locked --offline -- -D warnings
+cargo +1.100.1 test -p nxrt-memory-governor --lib --release --locked --offline
+cargo +1.100.1 test -p nxrt-ep-api --lib --release --locked --offline
+cargo +1.100.1 test -p nxrt-session --lib --release --locked --offline
+cargo +1.100.1 test -p nxrt-engine --lib native_decode_device::tests --release --locked --offline
+cargo +1.100.1 test -p nxrt-engine --example native_checkpoint_probe arena_capacity_tests --release --locked --offline
+cargo +1.100.1 check -p nxrt-engine -p nxrt-session --tests --examples --benches --release --locked --offline
+cargo +1.100.1 clippy -p nxrt-memory-governor -p nxrt-ep-api -p nxrt-session -p nxrt-engine --no-deps --lib --tests --examples --release --locked --offline -- -D warnings
 ```
 
 For the exact

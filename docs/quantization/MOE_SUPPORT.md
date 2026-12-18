@@ -136,7 +136,7 @@ latency must be visible in planning and metrics.
   runtime contracts.
 - Topic-affinity routing is useful research, not a correctness dependency.
 - Speculative expert loading must not reserve or evict uncontrollably.
-- onnx-genai must retain ONNX/Mobius portability and multi-EP execution rather than
+- nxrt must retain ONNX/Mobius portability and multi-EP execution rather than
   becoming a model-specific engine.
 
 ## 4. Historical architecture assessment
@@ -154,15 +154,15 @@ It only mentions MoE as a use for `Concat` and documents ordinary `MatMulNBits`
 Relevant existing seams are:
 
 - CPU `MatMul` already has batched/broadcast semantics and a swappable GEMM backend
-  ([`matmul.rs` lines 1-17](../../crates/onnx-runtime-ep-cpu/src/kernels/matmul.rs#L1-L17)).
+  ([`matmul.rs` lines 1-17](../../crates/nxrt-ep-cpu/src/kernels/matmul.rs#L1-L17)).
   CPU `TopK` and `Gather` provide reference routing primitives
-  ([`selection.rs` lines 181-216](../../crates/onnx-runtime-ep-cpu/src/kernels/selection.rs#L181-L216),
-  [`gather.rs` lines 1-27](../../crates/onnx-runtime-ep-cpu/src/kernels/gather.rs#L1-L27)).
+  ([`selection.rs` lines 181-216](../../crates/nxrt-ep-cpu/src/kernels/selection.rs#L181-L216),
+  [`gather.rs` lines 1-27](../../crates/nxrt-ep-cpu/src/kernels/gather.rs#L1-L27)).
 - CUDA `MatMul` uses cuBLASLt strided batches
-  ([`matmul.rs` lines 1-15](../../crates/onnx-runtime-ep-cuda/src/kernels/matmul.rs#L1-L15));
+  ([`matmul.rs` lines 1-15](../../crates/nxrt-ep-cuda/src/kernels/matmul.rs#L1-L15));
   CUDA attention demonstrates two batched cuBLAS GEMMs around a custom dispatch
   stage on one stream
-  ([`attention.rs` lines 21-49](../../crates/onnx-runtime-ep-cuda/src/kernels/attention.rs#L21-L49)).
+  ([`attention.rs` lines 21-49](../../crates/nxrt-ep-cuda/src/kernels/attention.rs#L21-L49)).
 - The in-tree CPU EP registers `MatMulNBits`, grouped float `MoE`, integer `QMoE`,
   and `BlockQuantizedMoE`. Its quantized MoE paths dequantize only routed experts.
   `BlockQuantizedMoE` then runs dense f32 grouped expert compute; it is not a
@@ -170,26 +170,26 @@ Relevant existing seams are:
   The in-tree CUDA EP does not yet register grouped `MoE`/`QMoE` kernels; this
   document makes no CUDA completion claim.
 - The engine owns generation, KV integration, and the Resource Governor
-  ([`engine.rs` lines 24-34](../../crates/onnx-genai-engine/src/engine.rs#L24-L34),
-  [`engine.rs` lines 56-117](../../crates/onnx-genai-engine/src/engine.rs#L56-L117)).
+  ([`engine.rs` lines 24-34](../../crates/nxrt-engine/src/engine.rs#L24-L34),
+  [`engine.rs` lines 56-117](../../crates/nxrt-engine/src/engine.rs#L56-L117)).
 - Continuous batching already maintains stable physical rows and a FIFO admission
-  queue ([`batched.rs` lines 91-140](../../crates/onnx-genai-engine/src/batched.rs#L91-L140)).
+  queue ([`batched.rs` lines 91-140](../../crates/nxrt-engine/src/batched.rs#L91-L140)).
 - The scheduler owns admission, preemption, priorities, and batch formation
-  ([`scheduler/lib.rs` lines 1-8](../../crates/onnx-genai-scheduler/src/lib.rs#L1-L8),
-  [`scheduler/lib.rs` lines 71-100](../../crates/onnx-genai-scheduler/src/lib.rs#L71-L100)).
+  ([`scheduler/lib.rs` lines 1-8](../../crates/nxrt-scheduler/src/lib.rs#L1-L8),
+  [`scheduler/lib.rs` lines 71-100](../../crates/nxrt-scheduler/src/lib.rs#L71-L100)).
 - The Resource Governor has structures for VRAM, host RAM, optional disk, fixed
   weight/activation/ORT reservations, and an authoritative KV byte budget
-  ([`governor.rs` lines 1-5](../../crates/onnx-genai-scheduler/src/governor.rs#L1-L5),
-  [`governor.rs` lines 73-132](../../crates/onnx-genai-scheduler/src/governor.rs#L73-L132)).
+  ([`governor.rs` lines 1-5](../../crates/nxrt-scheduler/src/governor.rs#L1-L5),
+  [`governor.rs` lines 73-132](../../crates/nxrt-scheduler/src/governor.rs#L73-L132)).
   This accounting is **provisional**: the engine currently passes zero bytes for
   model weights, activations, and ORT overhead, and KV disk spill is configuration
   and health reporting only, not an implemented storage tier
-  ([`engine.rs` lines 78-88](../../crates/onnx-genai-engine/src/engine.rs#L78-L88),
-  [`local_tiered.rs` lines 53-59](../../crates/onnx-genai-kv/src/local_tiered.rs#L53-L59)).
-- `onnx-genai-kv` already has page tables, hot/cold promotion, LRU offload, and
+  ([`engine.rs` lines 78-88](../../crates/nxrt-engine/src/engine.rs#L78-L88),
+  [`local_tiered.rs` lines 53-59](../../crates/nxrt-kv/src/local_tiered.rs#L53-L59)).
+- `nxrt-kv` already has page tables, hot/cold promotion, LRU offload, and
   GPU/CPU/Disk tier concepts
-  ([`kv/lib.rs` lines 1-8](../../crates/onnx-genai-kv/src/lib.rs#L1-L8),
-  [`local_tiered.rs` lines 8-22](../../crates/onnx-genai-kv/src/local_tiered.rs#L8-L22)).
+  ([`kv/lib.rs` lines 1-8](../../crates/nxrt-kv/src/lib.rs#L1-L8),
+  [`local_tiered.rs` lines 8-22](../../crates/nxrt-kv/src/local_tiered.rs#L8-L22)).
   Expert weights are immutable model data, **not KV**, so the concepts should be
   reused but expert storage must not be inserted into the KV APIs.
 
@@ -372,7 +372,7 @@ Empty experts launch no GEMM.
 
 Implemented integration points:
 
-- `crates/onnx-runtime-ep-cpu/src/kernels/selection.rs`: TopK reference behavior.
+- `crates/nxrt-ep-cpu/src/kernels/selection.rs`: TopK reference behavior.
 - `.../gather.rs` and indexing/movement kernels: correctness building blocks.
 - `.../matmul.rs` / `gemm.rs`: dense grouped/batched baseline.
 - `.../moe.rs`: grouped floating-point `MoE` execution.
@@ -399,7 +399,7 @@ domain compute and physical CPU Device/Host quota reconciliation remain open.
 
 Integration points:
 
-- `crates/onnx-runtime-ep-cuda/src/kernels/matmul.rs`: cuBLASLt batch planning.
+- `crates/nxrt-ep-cuda/src/kernels/matmul.rs`: cuBLASLt batch planning.
 - `.../gemm.rs`: shared cuBLASLt mapping and epilogue conventions.
 - `.../attention.rs`: precedent for staged batched GEMM plus a custom NVRTC stage
   on one stream.
@@ -495,11 +495,11 @@ memory concepts, not KV tensor formats or KV connector APIs.
 | Area | Current integration point | Required future work |
 |---|---|---|
 | Mobius export | External exporter; source contract in section 1 | Emit standard GroupedMatMul with explicit routing/decode/reduction; preserve Microsoft interoperability inputs; expert-major external data and reference validation |
-| CPU EP | `crates/onnx-runtime-ep-cpu/src/kernels/{moe,qmoe,block_quantized_moe}.rs`, `mod.rs` | Grouped float and quantized expert execution is implemented; further packing/prepacking optimization remains |
-| CUDA EP | `crates/onnx-runtime-ep-cuda/src/kernels/{matmul,gemm,attention}.rs`, `mod.rs` | Device dispatch/scatter, grouped int4 expert GEMM, async residency |
-| Engine | `crates/onnx-genai-engine/src/{engine,batched}.rs` | Expert store lifecycle, leases, telemetry, batch residency plan |
-| Scheduler | `crates/onnx-genai-scheduler/src/{lib,policy,governor}.rs` | Expert/scratch byte accounting, affinity tie-breaker, imbalance-aware plans |
-| KV concepts | `crates/onnx-genai-kv/src/{page_table,local_tiered,paged_cache}.rs` | Reuse concepts only; do not store experts as KV |
+| CPU EP | `crates/nxrt-ep-cpu/src/kernels/{moe,qmoe,block_quantized_moe}.rs`, `mod.rs` | Grouped float and quantized expert execution is implemented; further packing/prepacking optimization remains |
+| CUDA EP | `crates/nxrt-ep-cuda/src/kernels/{matmul,gemm,attention}.rs`, `mod.rs` | Device dispatch/scatter, grouped int4 expert GEMM, async residency |
+| Engine | `crates/nxrt-engine/src/{engine,batched}.rs` | Expert store lifecycle, leases, telemetry, batch residency plan |
+| Scheduler | `crates/nxrt-scheduler/src/{lib,policy,governor}.rs` | Expert/scratch byte accounting, affinity tie-breaker, imbalance-aware plans |
+| KV concepts | `crates/nxrt-kv/src/{page_table,local_tiered,paged_cache}.rs` | Reuse concepts only; do not store experts as KV |
 | Documentation | `docs/{DESIGN,OPERATORS,MODEL_METADATA}.md` | Add op coverage and finalized metadata when Phase 1 lands |
 
 ## 12. Phased implementation plan

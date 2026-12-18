@@ -31,7 +31,7 @@ a native CUDA token. The exact gaps are listed below.
 - Build:
 
   ```bash
-  cargo build --release -p onnx-genai-bench \
+  cargo build --release -p nxrt-bench \
     --features bench-native,cuda --bin profile_native
   ```
 

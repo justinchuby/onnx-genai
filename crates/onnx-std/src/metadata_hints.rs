@@ -980,10 +980,10 @@ fn model_hint_entries(model: &Model) -> Vec<HintEntry> {
 }
 
 fn collect_graph_hint_entries(
-    root: &onnx_runtime_loader::proto::onnx::GraphProto,
+    root: &nxrt_loader::proto::onnx::GraphProto,
     entries: &mut Vec<HintEntry>,
 ) {
-    use onnx_runtime_loader::proto::onnx::{GraphProto, NodeProto};
+    use nxrt_loader::proto::onnx::{GraphProto, NodeProto};
 
     enum Work<'a> {
         Graph {

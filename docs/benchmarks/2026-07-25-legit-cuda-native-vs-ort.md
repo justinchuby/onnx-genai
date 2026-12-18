@@ -86,9 +86,9 @@ was only the requested output eyeball.
 ## Exact commands
 
 ```bash
-source /home/justinchu/onnx-genai/.cudaenv.sh
+source /home/justinchu/nxrt/.cudaenv.sh
 cd /home/justinchu/wt-ripley-legit
-cargo build --release -p onnx-genai-bench \
+cargo build --release -p nxrt-bench \
   --features bench-native,bench-ort,cuda --bin profile_native
 
 BIN=./target/release/profile_native

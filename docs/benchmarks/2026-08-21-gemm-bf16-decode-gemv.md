@@ -4,7 +4,7 @@
 **Host:** AMD EPYC 9V74, 32 vCPU / 16 physical cores, AVX2 + FMA + F16C. No AVX-512,
 no AVX512-BF16, no VNNI, no AMX. Linux, `--release`, default features (no `mlas`).
 **Kernel:** `Gemm`, `M = 1` (decode), contiguous 2-D `[1, K] x [K, N]`, `bf16` storage.
-**Harness:** `bench_gemm_half_decode_route` in `crates/onnx-runtime-ep-cpu/src/kernels/gemm.rs`,
+**Harness:** `bench_gemm_half_decode_route` in `crates/nxrt-ep-cpu/src/kernels/gemm.rs`,
 driven through `Kernel::execute` so the dispatch decision is part of what is timed.
 
 ## The gap
@@ -118,7 +118,7 @@ make the two tests above pass vacuously.
 ```bash
 for arm in "" ONNX_GENAI_CPU_MM_HALF_GEMV=0; do
   env $arm PROBE_DTYPE=bf16 RAYON_NUM_THREADS=8 \
-    cargo test -p onnx-runtime-ep-cpu --release --lib \
+    cargo test -p nxrt-ep-cpu --release --lib \
     bench_gemm_half_decode_route -- --ignored --nocapture
 done
 ```

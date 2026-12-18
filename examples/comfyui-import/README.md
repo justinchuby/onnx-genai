@@ -1,10 +1,10 @@
 # ComfyUI import: a converted workflow, executed
 
 This is the smallest complete demonstration that a ComfyUI workflow becomes an
-ordinary onnx-genai workflow package.
+ordinary nxrt workflow package.
 
 ```
-workflow.json  ──(onnx-genai-comfyui-config)──▶  inference_metadata.yaml
+workflow.json  ──(nxrt-comfyui-config)──▶  inference_metadata.yaml
                                                           │
                                         generic workflow engine executes it
                                                           │
@@ -32,7 +32,7 @@ python scripts/build_comfyui_workflow_fixture.py
 Regenerate the metadata with:
 
 ```bash
-cargo run -p onnx-genai-comfyui-config --bin comfyui_to_metadata -- --textproto \
+cargo run -p nxrt-comfyui-config --bin comfyui_to_metadata -- --textproto \
   --out tests/fixtures/comfyui_workflows/txt2img_sd15/inference_metadata.yaml \
   tests/fixtures/comfyui_workflows/txt2img_sd15/workflow.json
 ```
@@ -40,7 +40,7 @@ cargo run -p onnx-genai-comfyui-config --bin comfyui_to_metadata -- --textproto 
 ## Convert and run
 
 ```bash
-cargo run -p onnx-genai --bin run_comfyui -- \
+cargo run -p nxrt --bin run_comfyui -- \
   --package tests/fixtures/comfyui_workflows/txt2img_sd15 \
   --textproto --overwrite \
   --prompt-tokens 3,7,11,2 --negative-tokens 0,1,0,1 \

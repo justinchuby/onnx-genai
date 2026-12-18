@@ -9,7 +9,7 @@
 
 ## Scope
 
-`crates/onnx-runtime-ep-cpu/benches/einsum.rs` exercises the canonical CPU
+`crates/nxrt-ep-cpu/benches/einsum.rs` exercises the canonical CPU
 Einsum lowering on synthetic shapes. It is not a model benchmark: the repository
 model census currently contains no real Einsum node.
 
@@ -67,7 +67,7 @@ use the checked-in helper to prove the non-vacuous selector census:
 export ONNX_GENAI_CPU_DECODE_THREADS=16
 EINSUM_TARGET="$PWD/target-einsum-evidence-$(git rev-parse --short=12 HEAD)"
 export CARGO_TARGET_DIR="$EINSUM_TARGET"
-crates/onnx-runtime-ep-cpu/benches/run_einsum.sh \
+crates/nxrt-ep-cpu/benches/run_einsum.sh \
   census cpu-bench 16 "$EINSUM_TARGET"
 ```
 
@@ -77,7 +77,7 @@ After the census reports 12/12, run the one direct governed invocation:
 scripts/hostlock.sh run --owner cpu-bench \
   --reason "CPU Einsum evidence sweep (12 selectors)" \
   --wait --gate 3 --strict-reap -- \
-  cargo bench -p onnx-runtime-ep-cpu --bench einsum -- --noplot
+  cargo bench -p nxrt-ep-cpu --bench einsum -- --noplot
 ```
 
 The census must report `selector census passed: 12/12` before the timed run.

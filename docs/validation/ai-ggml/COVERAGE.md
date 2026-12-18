@@ -6,7 +6,7 @@ The inventory uses llama.cpp commit
 It tracks the upstream operator enum, the unary and GLU subtypes, and
 packed data formats. The `COUNT` values are sentinels. The
 [ai.ggml wire contract](../../architecture/AI_GGML_OPSET.md) describes
-the admitted signatures. The [projection tests](../../../crates/onnx-runtime-ep-drift-plugin/tests/ggml_projection.rs)
+the admitted signatures. The [projection tests](../../../crates/nxrt-ep-drift-plugin/tests/ggml_projection.rs)
 and [validation notes](README.md) identify exercised paths and providers.
 
 A registered operator proves that its documented wire form has a
@@ -70,7 +70,7 @@ not infer model support from a standalone operator fixture.
 ## Packed formats and consumers
 
 The 28 IDs in the
-[packed format registry](../../../crates/onnx-runtime-ir/src/dequantize_packed.rs)
+[packed format registry](../../../crates/nxrt-ir/src/dequantize_packed.rs)
 match the block-encoded IDs in the pinned header. This includes
 F8_E4M3's one-byte encoding. The other eight live IDs describe plain
 scalar layouts. Removed IDs are excluded.

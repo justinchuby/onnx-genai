@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use thiserror::Error;
 
-/// One ATen / PyTorch operator call that Phase 1 lowering does not support yet.
+/// One ATen / PyTorch operator call that the importer does not support yet.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnsupportedOp {
     /// Fully-qualified operator target (for example `torch.ops.aten.fft_rfft.default`).
@@ -126,7 +126,7 @@ pub enum ImportError {
 
 fn format_unsupported_ops(ops: &[UnsupportedOp]) -> String {
     let mut out = format!(
-        "ExportedProgram contains {} unsupported operator(s) in onnx-torch-importer Phase 1:\n",
+        "ExportedProgram contains {} unsupported operator(s) in onnx-torch-importer:\n",
         ops.len()
     );
     for op in ops {

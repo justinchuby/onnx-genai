@@ -19,7 +19,7 @@ import yaml
 from huggingface_hub import HfApi, get_token, hf_hub_download
 
 DEFAULT_COLLECTION = "justinchuby/onnx-genai-inference-metadata-examples"
-DEFAULT_VALIDATOR = "cargo run -q -p onnx-genai-metadata --bin validate_metadata --"
+DEFAULT_VALIDATOR = "cargo run -q -p nxrt-metadata --bin validate_metadata --"
 
 
 def _sha256(path: Path) -> str:

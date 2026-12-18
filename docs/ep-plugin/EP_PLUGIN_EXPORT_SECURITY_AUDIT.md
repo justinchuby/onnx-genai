@@ -7,7 +7,7 @@
 **Milestone 2 audit date:** 2026-08-10T23:09:23Z
 **Branch audited:** `squad/ep-plugin-export` (M1), `squad/ep-plugin-parity-cuda` (M2)
 **Commits reviewed:** `526a883c4` (Nabil's partial remediation), `c92838dba` (Deckard's UAF fix), Leon's N1/N2 fix, Isidore's N3 fix; M2: `2da0c4e7f`, `577047a74`
-**Scope:** `crates/onnx-runtime-ep-plugin/src/{factory,ep,graph_reader,compute,kernel_ctx,status,lib,device}.rs` + `crates/onnx-runtime-ep-cpu-plugin/src/lib.rs` + `crates/onnx-runtime-ep-cpu/src/kernels/mod.rs` + `crates/onnx-runtime-ep-cuda-plugin/`
+**Scope:** `crates/nxrt-ep-plugin/src/{factory,ep,graph_reader,compute,kernel_ctx,status,lib,device}.rs` + `crates/nxrt-ep-cpu-plugin/src/lib.rs` + `crates/nxrt-ep-cpu/src/kernels/mod.rs` + `crates/nxrt-ep-cuda-plugin/`
 
 ---
 
@@ -180,7 +180,7 @@ std::mem::forget(buffer);
 std::mem::forget(buffer);
 ```
 
-**Assessment:** `DeviceBuffer` (from `onnx_runtime_ep_api/src/provider.rs:63`) has **no `Drop` impl** — confirmed by grep. The struct contains only `DeviceId`, `usize`, `usize`, `NonNull<c_void>`, and `BufferOwner` (an enum). Dropping it discards metadata only; it does NOT free the underlying allocation.
+**Assessment:** `DeviceBuffer` (from `nxrt_ep_api/src/provider.rs:63`) has **no `Drop` impl** — confirmed by grep. The struct contains only `DeviceId`, `usize`, `usize`, `NonNull<c_void>`, and `BufferOwner` (an enum). Dropping it discards metadata only; it does NOT free the underlying allocation.
 
 The `mem::forget` calls are therefore **no-ops** — they suppress a drop that would do nothing. Nabil's assessment ("dead code because `DeviceBuffer` has no `Drop`") is **independently verified correct**.
 
@@ -190,7 +190,7 @@ These are in `#[cfg(test)]` mock code only — not production. The real dealloca
 
 ### `RecordingOpRegistry` Divergence Risk — LOW
 
-`crates/onnx-runtime-ep-cpu/src/kernels/mod.rs`:
+`crates/nxrt-ep-cpu/src/kernels/mod.rs`:
 
 The `RecordingOpRegistry` wraps `OpRegistry` and captures `(op_type, domain, since_version)` from the **exact same `register()` calls** that populate the live registry. The wrapper is structurally incapable of divergence from the live registry's key set.
 
@@ -423,7 +423,7 @@ Nabil's remediation commit (`526a883c4`) resolves three of the four original fin
 - `read_inputs(api_ref, kernel_context)` — complex logic including Vec allocations, ORT API calls (which panic internally if malformed), `DataType::from_onnx().ok_or_else(...)` mapped to `?`-via-Err return, but also `vec![0i64; ndim]` which panics on OOM.
 - `inputs[input_offset..input_offset + entry.num_inputs]` (compute.rs:154) — slice range panics if `input_offset + num_inputs > inputs.len()`. No bounds guard.
 - `entry.kernel.execute(&kernel_inputs, &mut output_views)` (compute.rs:198) — trait dispatch; user-provided kernels can panic.
-- `infer_shapes` calls `broadcast_shapes` from `onnx_runtime_ir`; an internal assertion there could panic.
+- `infer_shapes` calls `broadcast_shapes` from `nxrt_ir`; an internal assertion there could panic.
 
 **Any of these panics unwind across `extern "C"` into ORT's process — immediate UB.**
 
@@ -470,7 +470,7 @@ let shape: Vec<usize> = dims.iter().map(|&d| d as usize).collect();
 
 ORT's `KernelContext_GetInput` returns runtime tensor shapes. For models with dynamic batch size the dim value is `-1` (symbolic). Casting `-1i64` to `usize` produces `18_446_744_073_709_551_615` (`usize::MAX`) on 64-bit. This value is then:
 
-1. Passed as a shape element to `infer_shapes` → `broadcast_shapes` from `onnx_runtime_ir`. If that function does `shape.iter().product::<usize>()` to compute element count, it overflows to 0 or wraps; if it panics on internal assertion that is instant UB inside unguarded `compute_execute`.
+1. Passed as a shape element to `infer_shapes` → `broadcast_shapes` from `nxrt_ir`. If that function does `shape.iter().product::<usize>()` to compute element count, it overflows to 0 or wraps; if it panics on internal assertion that is instant UB inside unguarded `compute_execute`.
 2. Passed to `allocate_output` → cast back to `i64` (`usize::MAX as i64 == -1`) → forwarded to `KernelContext_GetOutput`. ORT would reject this with an error status and we return `fail_status(...)`. Survivable if C1 is fixed, but incorrect.
 
 **Scenario with attacker-controlled ONNX model:** Any model with a symbolic batch dim causes `read_inputs` to produce a shape containing `usize::MAX`. Subsequent arithmetic on that shape can panic inside the unguarded `compute_execute`, corrupting ORT's process.

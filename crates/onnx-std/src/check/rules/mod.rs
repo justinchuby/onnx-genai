@@ -35,8 +35,8 @@ pub use schema_types::{
 pub use tensor_sparse_payloads::{SparseTensorValidityRule, TensorPayloadValidityRule};
 
 use super::{Severity, Violation, ViolationLocation};
-use onnx_runtime_ir::ValueId;
-use onnx_runtime_loader::proto::onnx::NodeProto;
+use nxrt_ir::ValueId;
+use nxrt_loader::proto::onnx::NodeProto;
 
 /// Normalise a node/opset domain: the empty string and `"ai.onnx"` both denote
 /// the default ONNX domain.
@@ -77,7 +77,7 @@ fn proto_node_violation(
 fn node_violation(
     rule_id: &str,
     graph_name: &str,
-    node: &onnx_runtime_ir::Node,
+    node: &nxrt_ir::Node,
     message: String,
 ) -> Violation {
     Violation {
@@ -92,7 +92,7 @@ fn node_violation(
 }
 
 /// A stable display label for a node: its name, or `<op_type#id>` if anonymous.
-fn node_label(node: &onnx_runtime_ir::Node) -> String {
+fn node_label(node: &nxrt_ir::Node) -> String {
     if node.name.is_empty() {
         format!("<{}#{}>", node.op_type, node.id().0)
     } else {
@@ -125,10 +125,10 @@ mod tests {
     use crate::check::{ValidationContext, ValidationRule};
     use crate::model::Model;
     use crate::schema::SchemaRegistry;
-    use onnx_runtime_ir::{
+    use nxrt_ir::{
         Attribute, DataType, Dim, Graph, Node, NodeId, TensorData, WeightRef, static_shape,
     };
-    use onnx_runtime_loader::proto::onnx::{
+    use nxrt_loader::proto::onnx::{
         AttributeProto, FunctionProto, GraphProto, ModelProto, NodeProto, OperatorSetIdProto,
         SparseTensorProto, StringStringEntryProto, TensorProto, TypeProto, ValueInfoProto,
         attribute_proto, tensor_proto, type_proto,
@@ -323,7 +323,7 @@ mod tests {
             &AttributeProto {
                 name: "weight".into(),
                 r#type: attribute_proto::AttributeType::Tensor as i32,
-                i: 7,
+                i: Some(7),
                 ..Default::default()
             },
             location.clone(),
@@ -341,19 +341,40 @@ mod tests {
                 r#type: attribute_proto::AttributeType::Float as i32,
                 ..Default::default()
             },
-            location,
+            location.clone(),
             13,
             "test",
             &mut violations,
         );
         assert!(violations.is_empty(), "{violations:?}");
+
+        violations.clear();
+        check_attribute_proto(
+            &AttributeProto {
+                name: "upper".into(),
+                ref_attr_name: "upper".into(),
+                r#type: attribute_proto::AttributeType::Int as i32,
+                i: Some(0),
+                ..Default::default()
+            },
+            location,
+            13,
+            "test",
+            &mut violations,
+        );
+        assert_eq!(violations.len(), 1, "{violations:?}");
+        assert!(
+            violations[0]
+                .message
+                .contains("must not contain a value payload")
+        );
     }
 
     #[test]
     fn attribute_type_is_required_starting_with_ir_v2() {
         let attribute = AttributeProto {
             name: "axis".into(),
-            i: 1,
+            i: Some(1),
             ..Default::default()
         };
         let mut violations = Vec::new();
@@ -1240,7 +1261,7 @@ mod tests {
         callee.attribute_proto = vec![AttributeProto {
             name: "beta".into(),
             r#type: attribute_proto::AttributeType::Float as i32,
-            f: 1.0,
+            f: Some(1.0),
             ..Default::default()
         }];
         let model = local_function_call_model(
@@ -1297,7 +1318,7 @@ mod tests {
         callee.attribute_proto = vec![AttributeProto {
             name: "beta".into(),
             r#type: attribute_proto::AttributeType::Float as i32,
-            f: 1.0,
+            f: Some(1.0),
             ..Default::default()
         }];
         let model = retained_model(ModelProto {

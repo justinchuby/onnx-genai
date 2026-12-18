@@ -5,7 +5,7 @@
 CUDA 13.1). Single process; `profile_native` built
 `--release --features "bench-native,cuda"`. GPU verified idle (0 MiB used)
 before each run via `nvidia-smi`.
-**Backend:** native CUDA decode (`onnx-genai-engine/native-backend` + `cuda`),
+**Backend:** native CUDA decode (`nxrt-engine/native-backend` + `cuda`),
 captured device-argmax fast path armed (`captures>0, fallbacks=0`).
 **Reference baselines:** every A/B is same-binary, paired, byte-identical
 (greedy token streams compared position-by-position; `divergence=0.000%`).
@@ -103,7 +103,7 @@ decode-loop asymmetry: the loop itself is shared through the
 ```powershell
 $nv = "$env:LOCALAPPDATA\anaconda3\Lib\site-packages\nvidia"
 $env:PATH = "$nv\cu13\bin\x86_64;$nv\cudnn\bin;$env:PATH"
-cargo build --release -p onnx-genai-bench --bin profile_native --features "bench-native,cuda"
+cargo build --release -p nxrt-bench --bin profile_native --features "bench-native,cuda"
 
 # Result 1 (batch-1 ceiling)
 .\target\release\profile_native.exe --model <model> --ep cuda --ongpu-argmax-bench `

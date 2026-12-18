@@ -28,23 +28,23 @@ their exact versions, source URLs and checksums are available through the
 
 ## Maintained Matroska reader
 
-`onnx-genai-symphonia-mkv` is a maintained **MPL-2.0** format-only derivative of
+`nxrt-symphonia-mkv` is a maintained **MPL-2.0** format-only derivative of
 `symphonia-format-mkv` 0.6.1, copyright 2019–2026 The Project Symphonia Developers.
-Original file headers and LICENSE remain in `crates/onnx-genai-symphonia-mkv`.
+Original file headers and LICENSE remain in `crates/nxrt-symphonia-mkv`.
 Its exact upstream source archive is included in the package under `upstream/`,
 SHA-256 `d015c5c0558864665894b3f4cbd95e10abb01b9c868e751c72670f326a56360e`;
 `UPSTREAM.json` records copied-file hashes and revision. `CHANGES.md` identifies
 local modifications, and all modified covered source is distributed in the crate.
 
 - Original archive: <https://crates.io/api/v1/crates/symphonia-format-mkv/0.6.1/download>
-- Corresponding maintained source: <https://github.com/justinchuby/onnx-genai/tree/main/crates/onnx-genai-symphonia-mkv>
+- Corresponding maintained source: <https://github.com/justinchuby/onnx-genai/tree/main/crates/nxrt-symphonia-mkv>
 
 Binary redistributors must preserve these notices and make the covered maintained
 source available under MPL-2.0, including their changes to covered source files.
 The repository's MIT license does not replace the reader's MPL-2.0 license.
 
 GenAI Python and CLI wheels carry this notice and the reader's complete maintained
-covered source under `<python-package>/_third_party/onnx-genai-symphonia-mkv-<version>/`.
+covered source under `<python-package>/_third_party/nxrt-symphonia-mkv-<version>/`.
 That versioned snapshot includes the license, original source archive/provenance,
 change notes and build script. Source distributions carry the canonical reader
 crate, including an identical `NOTICE.md`; wheel staging never maintains a second
@@ -53,23 +53,23 @@ source used by that artifact; the repository URL above is additional discovery.
 
 ## Maintained Symphonia Ogg reader
 
-`onnx-genai-symphonia-ogg` is a maintained MPL-2.0 derivative of the published
+`nxrt-symphonia-ogg` is a maintained MPL-2.0 derivative of the published
 `symphonia-format-ogg` 0.6.1 source. It corrects Opus code-3 packet timing and
 RFC 7845 initial granule presentation. Original file notices and license are
 retained, and the exact archive and copied-file hashes accompany the source.
 
 - Original archive: <https://crates.io/api/v1/crates/symphonia-format-ogg/0.6.1/download>
-- Corresponding maintained source: <https://github.com/justinchuby/onnx-genai/tree/main/crates/onnx-genai-symphonia-ogg>
+- Corresponding maintained source: <https://github.com/justinchuby/onnx-genai/tree/main/crates/nxrt-symphonia-ogg>
 
 GenAI Python/CLI wheels carry its full corresponding covered source, original
 archive, license and change notes under
-`<python-package>/_third_party/onnx-genai-symphonia-ogg-<version>/`. Source
+`<python-package>/_third_party/nxrt-symphonia-ogg-<version>/`. Source
 distributions carry the canonical crate. Binary redistributors must preserve
 these notices and make their modified covered files available under MPL-2.0.
 
 ## Maintained Symphonia ISO MP4 reader
 
-`onnx-genai-symphonia-isomp4` is a maintained MPL-2.0 derivative of
+`nxrt-symphonia-isomp4` is a maintained MPL-2.0 derivative of
 `symphonia-format-isomp4` 0.6.1, copyright 2019–2026 The Project Symphonia Developers.
 It canonicalizes dOps identification fields and supplies bounded sample-exact
 finite unit-rate Opus edit presentation. Original headers/license remain intact.
@@ -78,28 +78,28 @@ The exact upstream archive, SHA-256
 copied-file provenance and local change notes accompany the maintained source.
 
 - Original archive: <https://crates.io/api/v1/crates/symphonia-format-isomp4/0.6.1/download>
-- Corresponding maintained source: <https://github.com/justinchuby/onnx-genai/tree/main/crates/onnx-genai-symphonia-isomp4>
+- Corresponding maintained source: <https://github.com/justinchuby/onnx-genai/tree/main/crates/nxrt-symphonia-isomp4>
 
 GenAI Python/CLI wheels carry its full corresponding covered source, original
 archive, license and change notes under
-`<python-package>/_third_party/onnx-genai-symphonia-isomp4-<version>/`. Source
+`<python-package>/_third_party/nxrt-symphonia-isomp4-<version>/`. Source
 distributions carry the canonical crate. Binary redistributors must retain these
 notices and make their modified covered files available under MPL-2.0.
 
 ## Maintained contextual Regex execution
 
-`onnx-genai-fancy-regex` contains modified `fancy-regex` 0.17.0 source,
+`nxrt-fancy-regex` contains modified `fancy-regex` 0.17.0 source,
 Copyright 2016 The Fancy Regex Authors, under MIT. The original copyright
-and permission text is retained in `crates/onnx-genai-fancy-regex/LICENSE`.
+and permission text is retained in `crates/nxrt-fancy-regex/LICENSE`.
 
 - Original archive: <https://crates.io/api/v1/crates/fancy-regex/0.17.0/download>
 - Archive SHA256: `72cf461f865c862bb7dc573f643dd6a2b6842f7c30b07882b56bd148cc2761b8`
-- Maintained source: <https://github.com/justinchuby/onnx-genai/tree/main/crates/onnx-genai-fancy-regex>
+- Maintained source: <https://github.com/justinchuby/onnx-genai/tree/main/crates/nxrt-fancy-regex>
 
 The maintained matcher adds request-owned execution/allocation accounting and
 cancellation checks. Its change ledger and resource boundaries accompany the
 maintained source. Python wheels stage the build-source snapshot, license and
-original archive under `<python-package>/_third_party/onnx-genai-fancy-regex-<version>/`.
+original archive under `<python-package>/_third_party/nxrt-fancy-regex-<version>/`.
 This source staging is a project reproducibility policy; MIT does not impose
 the corresponding-source requirements of the independent MPL audio readers.
 
@@ -114,7 +114,7 @@ the MPL audio reader notices and of any static compiler/RSS coverage claim.
 
 ## Maintained Regex program and tokenizer representation
 
-The private `onnx-genai-regex-automata` package is maintained from
+The private `nxrt-regex-automata` package is maintained from
 `regex-automata` 0.4.16 under MIT/Apache-2.0. Its exact original registry
 archive SHA256 is `8fcfdb36bda0c880c5931cdc7a2bcdc8ba4556847b9d912bca70bc94708711ad`.
 The additional unchanged upstream test fixtures and Unicode data license are
@@ -123,11 +123,11 @@ and their complete hashes accompany the source. The representation changes
 expose actual immutable requested layouts and explicit caller-owned caches.
 They do not establish a static compiler peak or process RSS bound.
 
-The private `onnx-genai-tokenizers` package is maintained from Hugging Face
+The private `nxrt-tokenizers` package is maintained from Hugging Face
 `tokenizers` 0.23.2 under Apache-2.0, original registry archive SHA256
 `7afbf6e88718afcc138bad01d6ccc3051dbbc3b2ce9793d8b8a3aeb610969cfc`.
 Its Replace accessor borrows the actual compiled program; fallible normalization
-preserves original typed matcher failures. `onnx-genai-toktrie-hf-tokenizers`
+preserves original typed matcher failures. `nxrt-toktrie-hf-tokenizers`
 is maintained from `toktrie_hf_tokenizers` 1.9.1 under MIT, original archive
 SHA256 `85f28cf347c69f33cf394747720896be7685e332971e92cabe65f9b5c97f5c20`.
 It uses the same private tokenizer type and propagates normalization failures.

@@ -2,7 +2,7 @@
 """Generate a tiny GroupQueryAttention ONNX fixture that exercises the
 shared-buffer (fixed-capacity in-place KV) decode path.
 
-Default command from the onnx-genai repo root:
+Default command from the nxrt repo root:
 
     PYTHONPATH=/path/to/mobius/src \
       python tests/fixtures/tiny-llm-sharedbuffer/generate_tiny_llm_sharedbuffer.py

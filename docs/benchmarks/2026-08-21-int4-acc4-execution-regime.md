@@ -615,7 +615,7 @@ ordering. It now asserts the **panic message** names the validator.
 
 ### Memory-safety validation, and what Miri did and did not cover
 
-`cargo +nightly miri test -p onnx-runtime-ep-cpu --lib int4_nibble` with
+`cargo +nightly miri test -p nxrt-ep-cpu --lib int4_nibble` with
 `-Zmiri-strict-provenance` passes all 13 tests. That statement is worthless
 without the following scope check, which was run rather than assumed:
 
@@ -692,11 +692,11 @@ survive past 4.
 # real-kernel A/B (arms A0/A1 identical = A/A control; discard if >2% apart)
 PROBE_ACCURACY=4 PROBE_BLOCK=32 PROBE_SESSIONS=1 PROBE_TOKENS=60 PROBE_LAYERS=1 \
   ONNX_GENAI_CPU_DECODE_THREADS=8 \
-  cargo bench -p onnx-runtime-ep-cpu --bench int4_decode_loop_ab
+  cargo bench -p nxrt-ep-cpu --bench int4_decode_loop_ab
 
 # the ORT side of the gap table, same shapes / block size / accuracy_level,
 # one Run == one decode token
-python3 crates/onnx-runtime-ep-cpu/benches/ort_matmulnbits_baseline.py \
+python3 crates/nxrt-ep-cpu/benches/ort_matmulnbits_baseline.py \
   --threads 8 --block 32 --accuracy 4 --tokens 48 --reps 3
 ```
 

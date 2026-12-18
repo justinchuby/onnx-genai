@@ -1,0 +1,20 @@
+[package]
+name = "nxrt-shape-inference"
+description = "Symbolic shape inference for the ORT 2.0 runtime: an extensible, opset-aware per-op registry with symbolic dimension arithmetic and shape-data propagation over nxrt-ir graphs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords = ["onnx", "shape-inference", "symbolic", "inference", "runtime"]
+categories = ["science", "algorithms"]
+
+[dependencies]
+half = { workspace = true }
+nxrt-ir = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+nxrt-einsum-conformance = { workspace = true }
+
+[lints]
+workspace = true

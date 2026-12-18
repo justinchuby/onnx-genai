@@ -4,7 +4,7 @@ Hold the shared host lock across compilation, warmup and measurement:
 
 ```bash
 scripts/hostlock.sh run --owner session-workspace-loan --reason "same-owner workspace checkout and Session run measurement" -- \
-  cargo bench -p onnx-runtime-session --bench workspace_loan
+  cargo bench -p nxrt-session --bench workspace_loan
 ```
 
 The harness compares live refinement plus compute with an owner checked out

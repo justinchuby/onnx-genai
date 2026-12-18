@@ -22,7 +22,7 @@ def select_plugin_artifact(events, manifest, returncode):
         target = event.get("target", {})
         if Path(event.get("manifest_path", "")).resolve() != manifest.resolve():
             continue
-        if target.get("name") != "onnx_runtime_ep_cpu_plugin" or "cdylib" not in target.get("crate_types", []):
+        if target.get("name") != "nxrt_ep_cpu_plugin" or "cdylib" not in target.get("crate_types", []):
             continue
         if not ({"lib", "cdylib"} & set(target.get("kind", []))):
             continue
@@ -31,7 +31,7 @@ def select_plugin_artifact(events, manifest, returncode):
             if path.suffix in {".so", ".dylib", ".dll"}:
                 candidates.add(path.resolve())
     if len(candidates) != 1:
-        raise ValueError(f"expected one current CPU-plugin cdylib from this test scope, found {len(candidates)}; ensure the scope includes onnx-runtime-ep-cpu-plugin and Cargo emits its library artifact")
+        raise ValueError(f"expected one current CPU-plugin cdylib from this test scope, found {len(candidates)}; ensure the scope includes nxrt-ep-cpu-plugin and Cargo emits its library artifact")
     path = candidates.pop()
     if not path.is_file():
         raise ValueError(f"Cargo's CPU-plugin artifact is missing: {path}; preserve the completed build outputs before testing")
@@ -42,7 +42,7 @@ def run(args):
     if not args or any(arg.startswith("--message-format") or arg == "--no-run" or arg == "--" for arg in args):
         raise ValueError("pass the original cargo test arguments, without --no-run, --message-format, or test-binary arguments")
     root = Path(__file__).resolve().parents[2]
-    manifest = root / "crates/onnx-runtime-ep-cpu-plugin/Cargo.toml"
+    manifest = root / "crates/nxrt-ep-cpu-plugin/Cargo.toml"
     command = [os.environ.get("CARGO", "cargo"), "test", *args]
     # Inherit the identical cwd, environment (including RUSTFLAGS), package set,
     # features, target and profile for both commands. No standalone lib build.

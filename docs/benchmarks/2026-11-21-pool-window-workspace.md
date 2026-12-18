@@ -104,13 +104,13 @@ and compressed raw red/green/test/lint logs are retained alongside the
 [release negative-control receipt](2026-11-21-pool-window-workspace/release-red-receipt.json).
 
 ```sh
-cargo test -p onnx-runtime-ep-cpu --test pool_window_allocation -- \
+cargo test -p nxrt-ep-cpu --test pool_window_allocation -- \
   --exact pool_window_allocations_do_not_scale_with_output_or_kernel_elements --nocapture
-cargo test -p onnx-runtime-ep-cpu --release --test pool_window_allocation -- \
+cargo test -p nxrt-ep-cpu --release --test pool_window_allocation -- \
   --exact pool_window_allocations_do_not_scale_with_output_or_kernel_elements --nocapture
-cargo test -p onnx-runtime-ep-cpu --release --features mlas --test pool_window_allocation -- \
+cargo test -p nxrt-ep-cpu --release --features mlas --test pool_window_allocation -- \
   --exact pool_window_allocations_do_not_scale_with_output_or_kernel_elements --nocapture
-cargo test -p onnx-runtime-ep-cpu --lib kernels::pooling::tests::
+cargo test -p nxrt-ep-cpu --lib kernels::pooling::tests::
 ```
 
 To reproduce the negative control in an isolated checkout, retain the new probe

@@ -107,7 +107,7 @@ def build_encoder(path: Path) -> None:
     model = ir.Model(
         graph,
         ir_version=8,
-        producer_name="onnx-genai tiny-vlm fixture",
+        producer_name="nxrt tiny-vlm fixture",
     )
     save_model(model, path)
 
@@ -238,7 +238,7 @@ def build_decoder(path: Path) -> None:
     model = ir.Model(
         graph,
         ir_version=8,
-        producer_name="onnx-genai tiny-vlm fixture",
+        producer_name="nxrt tiny-vlm fixture",
     )
     save_model(model, path)
 

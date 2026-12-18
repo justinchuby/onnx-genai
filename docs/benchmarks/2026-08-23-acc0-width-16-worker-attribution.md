@@ -1,7 +1,7 @@
 # The width-16 idle is a barrier wait, not a wake problem: 22 of 41 points are one slow worker
 
 **Date:** 2026-08-23
-**Harness:** `crates/onnx-runtime-ep-cpu/benches/acc0_w16_worker_split.py`
+**Harness:** `crates/nxrt-ep-cpu/benches/acc0_w16_worker_split.py`
 **Instrument:** `SpmdWorkerProfile` deltas emitted by
 `benches/int4_decode_loop_ab.rs`
 **Answers the follow-up in:** [2026-08-23-acc0-width-16-cpu-attribution.md](2026-08-23-acc0-width-16-cpu-attribution.md)
@@ -210,11 +210,11 @@ would have been reported as such.
 
 ```bash
 scripts/hostlock.sh run --owner <you> --reason "worker split" --wait --gate 6 -- \
-  python3 crates/onnx-runtime-ep-cpu/benches/acc0_w16_worker_split.py \
+  python3 crates/nxrt-ep-cpu/benches/acc0_w16_worker_split.py \
     --binary target/release/deps/int4_decode_loop_ab-<hash> \
     --blocktime 0 --launches 10 --tokens 256 --reps 2 --out split.json
 
-python3 crates/onnx-runtime-ep-cpu/benches/acc0_w16_worker_split.py \
+python3 crates/nxrt-ep-cpu/benches/acc0_w16_worker_split.py \
     --binary x --replay split.json     # re-score, run nothing
 ```
 

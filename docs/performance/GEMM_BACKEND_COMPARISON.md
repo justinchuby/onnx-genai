@@ -65,16 +65,16 @@ MLAS, so it does not explain oneDNN's eight-thread deficit.
 ## Reproduction
 
 ```bash
-RAYON_NUM_THREADS=1 taskset -c 0 cargo bench -p onnx-runtime-ep-cpu \
+RAYON_NUM_THREADS=1 taskset -c 0 cargo bench -p nxrt-ep-cpu \
   --bench kernels -- 'matmul/.*/f32/threads=1' \
   --warm-up-time 2 --measurement-time 5 --sample-size 50
-RAYON_NUM_THREADS=8 taskset -c 0-7 cargo bench -p onnx-runtime-ep-cpu \
+RAYON_NUM_THREADS=8 taskset -c 0-7 cargo bench -p nxrt-ep-cpu \
   --bench kernels -- 'matmul/.*/f32/threads=8' \
   --warm-up-time 2 --measurement-time 5 --sample-size 50
 
-taskset -c 0 python3 crates/onnx-runtime-ep-cpu/benches/ort_baseline.py \
+taskset -c 0 python3 crates/nxrt-ep-cpu/benches/ort_baseline.py \
   --filter matmul --threads 1 --warmup 20 --iterations 1000 --repetitions 9
-taskset -c 0-7 python3 crates/onnx-runtime-ep-cpu/benches/ort_baseline.py \
+taskset -c 0-7 python3 crates/nxrt-ep-cpu/benches/ort_baseline.py \
   --filter matmul --threads 8 --warmup 20 --iterations 1000 --repetitions 9
 ```
 

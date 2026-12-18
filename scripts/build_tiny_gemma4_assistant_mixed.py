@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Build the tiny Gemma4 ``*-assistant`` shared-KV fixture with MIXED per-layer head_dim.
 
-Run from the onnx-genai repository root::
+Run from the nxrt repository root::
 
     python3 scripts/build_tiny_gemma4_assistant_mixed.py
 
@@ -19,7 +19,7 @@ paged-cache geometry). The existing uniform fixture in ``tiny-gemma4-assistant``
 The fixture is written to ``tests/fixtures/tiny-gemma4-assistant-mixed``. The
 associated W5b Rust token-identity test is guarded with
 ``#[ignore = "enable after W3 per-layer paged cache lands"]`` and lives in
-``crates/onnx-genai-engine/tests/gemma4_assistant_full.rs``.
+``crates/nxrt-engine/tests/gemma4_assistant_full.rs``.
 
 Layer → head_dim map (used by W5b assertions)
 ---------------------------------------------

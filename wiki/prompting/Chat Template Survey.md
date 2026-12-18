@@ -396,7 +396,7 @@ Gemma 2 连 system 角色都不支持(*"System role not supported"*)。用 Gemma
 
 ## 八、对本仓库的影响
 
-对照 `crates/onnx-genai-model-io/src/chat_template.rs` 与 `crates/onnx-genai-engine/src/reasoning_spans.rs`:
+对照 `crates/nxrt-model-io/src/chat_template.rs` 与 `crates/nxrt-engine/src/reasoning_spans.rs`:
 
 1. **`pycompat` 是必需的,不是优化。**本次 49 份成功渲染里,大量模板调用了 Python 的
    字符串方法。这印证了现有实现挂 `minijinja_contrib::pycompat` 的决定。
@@ -433,8 +433,8 @@ Gemma 2 连 system 角色都不支持(*"System role not supported"*)。用 Gemma
   `tokenizer_config.json`,抓取日期 2026-08-19。Llama / Gemma 取自 `unsloth/*` 镜像
   (官方仓库 gated)。
 - 本文所有语法片段均为**渲染输出**的逐字摘录,渲染骨架见第一节。
-- 相关实现:`crates/onnx-genai-model-io/src/chat_template.rs`、
-  `crates/onnx-genai-engine/src/reasoning_spans.rs`、`crates/onnx-genai-engine/src/reasoning.rs`
+- 相关实现:`crates/nxrt-model-io/src/chat_template.rs`、
+  `crates/nxrt-engine/src/reasoning_spans.rs`、`crates/nxrt-engine/src/reasoning.rs`
 
 ## 相关笔记
 

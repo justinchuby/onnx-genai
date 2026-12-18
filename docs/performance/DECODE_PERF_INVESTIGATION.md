@@ -40,7 +40,7 @@ decode consists of many short serially ordered operator launches and small
 parallel regions, not a sustained 96-way computation.
 
 `DECODE_POOL` is a process-global, lazily-created optional private Rayon pool
-(`crates/onnx-runtime-ep-cpu/src/kernels/matmul_nbits.rs:24-26,
+(`crates/nxrt-ep-cpu/src/kernels/matmul_nbits.rs:24-26,
 628-659`).  It is disabled by default, so the GEMV's `par_chunks_mut` uses the
 global Rayon pool.  The M=1 kernel fans each projection into chunks
 (`:724-750`); chunk sizing depends on `rayon::current_num_threads`

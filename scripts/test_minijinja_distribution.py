@@ -12,7 +12,7 @@ import zipfile
 import tomllib
 
 ROOT=Path(__file__).resolve().parents[1]
-NAMES=('onnx-genai-minijinja','onnx-genai-minijinja-contrib')
+NAMES=('nxrt-minijinja','nxrt-minijinja-contrib')
 def verifier(name):
     path=ROOT/'crates'/name/'verify_distribution.py'
     spec=importlib.util.spec_from_file_location(name.replace('-','_')+'_distribution',path)
@@ -80,9 +80,9 @@ class MaintainedTemplateDistribution(unittest.TestCase):
         module=self.modules[1];original=self.expected[NAMES[1]]['Cargo.toml']
         # Removing a local path is legitimate registry normalization. Changing
         # package identity/source under the same Rust alias is not.
-        normalized=original.decode().replace('path = "../onnx-genai-minijinja"\n','')
+        normalized=original.decode().replace('path = "../nxrt-minijinja"\n','')
         module.validate_manifest(original,normalized.encode(),self.version)
-        for bad in [normalized.replace('package = "onnx-genai-minijinja"','package = "minijinja"'),normalized.replace('version = "='+self.version+'"','version = "3.1.0"')]:
+        for bad in [normalized.replace('package = "nxrt-minijinja"','package = "minijinja"'),normalized.replace('version = "='+self.version+'"','version = "3.1.0"')]:
             with self.assertRaisesRegex(ValueError,'dependency'):module.validate_manifest(original,bad.encode(),self.version)
     def test_real_cargo_list_regression_requires_all_preserved_test_members(self):
         # Exact stdout from cargo package --list before tests/** was included.

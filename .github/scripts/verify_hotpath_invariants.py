@@ -274,7 +274,7 @@ def check_prefault_pooled_uma(
 
 
 def check_fixed_kv_aliasing_explicit(mobius_text: str, path_label: str) -> list[str]:
-    """Rule 3: Any fixed-capacity `FullAttention` KV group in `onnx-genai-mobius`
+    """Rule 3: Any fixed-capacity `FullAttention` KV group in `nxrt-mobius`
     must explicitly set `StateAliasing::Permitted` or `StateAliasing::Required`
     on that group (in any assignment order), or carry a `// aliasing-forbidden:`
     comment justification."""
@@ -349,14 +349,14 @@ def check_no_swallowed_state_snapshot(spec_text: str, path_label: str) -> list[s
 def run_source_scan(root: Path = REPO_ROOT) -> list[str]:
     errors: list[str] = []
 
-    cpu_rs = root / "crates/onnx-genai-engine/src/native_decode/cpu.rs"
+    cpu_rs = root / "crates/nxrt-engine/src/native_decode/cpu.rs"
     if not cpu_rs.is_file():
         return [f"missing expected hot-path file: {cpu_rs}"]
     cpu_text = cpu_rs.read_text(encoding="utf-8")
     errors.extend(check_transient_pool_release(cpu_text, str(cpu_rs.relative_to(root))))
     errors.extend(check_prefault_pooled_uma(cpu_text, str(cpu_rs.relative_to(root))))
 
-    state_bindings_rs = root / "crates/onnx-genai-engine/src/native_decode/state_bindings.rs"
+    state_bindings_rs = root / "crates/nxrt-engine/src/native_decode/state_bindings.rs"
     if not state_bindings_rs.is_file():
         return [f"missing expected hot-path file: {state_bindings_rs}"]
     sb_text = state_bindings_rs.read_text(encoding="utf-8")
@@ -368,21 +368,21 @@ def run_source_scan(root: Path = REPO_ROOT) -> list[str]:
         )
     )
 
-    mobius_models = root / "crates/onnx-genai-mobius/src/models"
+    mobius_models = root / "crates/nxrt-mobius/src/models"
     if mobius_models.is_dir():
         for rs in sorted(mobius_models.rglob("*.rs")):
             text = rs.read_text(encoding="utf-8")
             errors.extend(check_fixed_kv_aliasing_explicit(text, str(rs.relative_to(root))))
 
     spec_files: list[Path] = []
-    spec_root = root / "crates/onnx-genai-engine/src/native_speculative.rs"
+    spec_root = root / "crates/nxrt-engine/src/native_speculative.rs"
     if spec_root.is_file():
         spec_files.append(spec_root)
-    spec_dir = root / "crates/onnx-genai-engine/src/native_speculative"
+    spec_dir = root / "crates/nxrt-engine/src/native_speculative"
     if spec_dir.is_dir():
         spec_files.extend(sorted(spec_dir.rglob("*.rs")))
     if not spec_files:
-        return ["missing expected speculative sources under crates/onnx-genai-engine/src/"]
+        return ["missing expected speculative sources under crates/nxrt-engine/src/"]
     for rs in spec_files:
         text = rs.read_text(encoding="utf-8")
         errors.extend(check_no_swallowed_state_snapshot(text, str(rs.relative_to(root))))

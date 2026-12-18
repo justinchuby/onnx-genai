@@ -118,8 +118,8 @@ verbosity 让运维者可以选择仅决策、operator 级或完整细节。高�
 
 ## 正式来源
 
-- [`onnx-runtime-tracer`](../../crates/onnx-runtime-tracer/src/lib.rs)
-- [`runtime_trace.rs`](../../crates/onnx-genai-engine/src/runtime_trace.rs)
+- [`nxrt-tracer`](../../crates/nxrt-tracer/src/lib.rs)
+- [`runtime_trace.rs`](../../crates/nxrt-engine/src/runtime_trace.rs)
 - [`ERROR_AND_LOGGING_CONVENTIONS.md`](../../docs/architecture/ERROR_AND_LOGGING_CONVENTIONS.md)
 - [`README.md` profiling section](../../README.md)
 

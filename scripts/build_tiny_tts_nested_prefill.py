@@ -199,7 +199,7 @@ def build_prefill_embedder(path: Path) -> None:
         ir.Model(
             graph,
             ir_version=8,
-            producer_name="onnx-genai tiny-tts-nested-prefill fixture",
+            producer_name="nxrt tiny-tts-nested-prefill fixture",
         ),
         path,
     )
@@ -251,7 +251,7 @@ def build_step_embedder(path: Path) -> None:
         ir.Model(
             graph,
             ir_version=8,
-            producer_name="onnx-genai tiny-tts-nested-prefill fixture",
+            producer_name="nxrt tiny-tts-nested-prefill fixture",
         ),
         path,
     )
@@ -403,7 +403,7 @@ def build_talker(path: Path) -> None:
         ir.Model(
             graph,
             ir_version=8,
-            producer_name="onnx-genai tiny-tts-nested-prefill fixture",
+            producer_name="nxrt tiny-tts-nested-prefill fixture",
         ),
         path,
     )
@@ -554,7 +554,7 @@ def build_code_predictor(path: Path) -> None:
         ir.Model(
             graph,
             ir_version=8,
-            producer_name="onnx-genai tiny-tts-nested-prefill fixture",
+            producer_name="nxrt tiny-tts-nested-prefill fixture",
         ),
         path,
     )
@@ -588,7 +588,7 @@ def build_vocoder(path: Path) -> None:
         ir.Model(
             graph,
             ir_version=8,
-            producer_name="onnx-genai tiny-tts-nested-prefill fixture",
+            producer_name="nxrt tiny-tts-nested-prefill fixture",
         ),
         path,
     )

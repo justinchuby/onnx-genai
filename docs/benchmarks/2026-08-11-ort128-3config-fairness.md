@@ -7,7 +7,7 @@ Branch: `squad/ort128-3config-fairness` at `4dd5119b` (`origin/main`, includes #
 Rust engine runs used the freshly released ORT 1.28 library, not the stale build-baseline copy:
 
 ```text
-onnx-genai: selected ONNX Runtime 1.28.0 (API 28) from /home/tlwu/git/onnxruntime/.venv/lib/python3.14/site-packages/onnxruntime/capi/libonnxruntime.so.1.28.0 (ONNX_GENAI_ORT_LIB)
+nxrt: selected ONNX Runtime 1.28.0 (API 28) from /home/tlwu/git/onnxruntime/.venv/lib/python3.14/site-packages/onnxruntime/capi/libonnxruntime.so.1.28.0 (ONNX_GENAI_ORT_LIB)
 ort_available_execution_providers: ["CUDAExecutionProvider", "CPUExecutionProvider"]
 ```
 

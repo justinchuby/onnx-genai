@@ -1,6 +1,6 @@
 # CLI backlog
 
-**Charter:** `onnx-genai` CLI is a development and maintainer tool, not a consumer local-inference product and not an Ollama competitor. Rank work by whether it shortens a maintainer's debug/iterate loop or exposes engine/server behavior that is currently hard to observe. Competitive parity, remote-client UX, registry workflows, and onboarding polish are out unless they directly accelerate development.
+**Charter:** `nxrt` CLI is a development and maintainer tool, not a consumer local-inference product and not an Ollama competitor. Rank work by whether it shortens a maintainer's debug/iterate loop or exposes engine/server behavior that is currently hard to observe. Competitive parity, remote-client UX, registry workflows, and onboarding polish are out unless they directly accelerate development.
 
 ## P0 — do next
 

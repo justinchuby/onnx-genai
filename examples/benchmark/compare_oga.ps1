@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Matched decode-throughput comparison: onnx-genai (profile_decode) vs
+    Matched decode-throughput comparison: nxrt (profile_decode) vs
     onnxruntime-genai (oga_bench.py), greedy, over one or more model dirs.
 
 .DESCRIPTION
@@ -24,7 +24,7 @@
 
 .NOTES
     Requires:
-      * profile_decode built:  cargo build --release -p onnx-genai-bench --features ort-cuda --bin profile_decode
+      * profile_decode built:  cargo build --release -p nxrt-bench --features ort-cuda --bin profile_decode
       * oga installed:         pip install onnxruntime-genai-cuda
       * $env:ORT_ROOT and the CUDA env set (see repo docs).
 #>

@@ -7,13 +7,13 @@ two-model graph:
   * an ``audio_encoder`` that maps a waveform to discrete/continuous codes, and
   * a ``vocoder`` that reconstructs a waveform from those codes.
 
-onnx-genai runs this as a ``composite`` pipeline strategy (DESIGN.md §20): an
+nxrt runs this as a ``composite`` pipeline strategy (DESIGN.md §20): an
 ordered chain of two ``single_pass`` stages sharing one tensor pool, wired
 encoder-codes -> vocoder-codes through the pipeline ``dataflow``. This script
 builds the smallest possible pair with onnx-ir so the pipeline *contract* (not
 codec quality) can be tested end to end.
 
-Contract exercised by ``crates/onnx-genai-engine/tests/codec_pipeline_e2e.rs``:
+Contract exercised by ``crates/nxrt-engine/tests/codec_pipeline_e2e.rs``:
 
   encoder: waveform[1, 16] -> codes[1, 8]        codes[i] = (w[2i] + w[2i+1]) / 2
   vocoder: codes[1, 8]     -> audio[1, 16]       audio[2i] = audio[2i+1]
@@ -89,7 +89,7 @@ def build_encoder(path: Path) -> None:
         name="tiny_codec_encoder",
     )
     save_model(
-        ir.Model(graph, ir_version=8, producer_name="onnx-genai tiny-codec fixture"),
+        ir.Model(graph, ir_version=8, producer_name="nxrt tiny-codec fixture"),
         path,
     )
 
@@ -117,7 +117,7 @@ def build_vocoder(path: Path) -> None:
         name="tiny_codec_vocoder",
     )
     save_model(
-        ir.Model(graph, ir_version=8, producer_name="onnx-genai tiny-codec fixture"),
+        ir.Model(graph, ir_version=8, producer_name="nxrt tiny-codec fixture"),
         path,
     )
 

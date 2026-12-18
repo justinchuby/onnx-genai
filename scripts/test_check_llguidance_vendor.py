@@ -21,7 +21,7 @@ class ProvenanceTests(unittest.TestCase):
 
     def test_source_and_preserved_original_manifest_are_distinct(self):
         result = audit.verify(self.root)
-        self.assertEqual(result["package"], "onnx-genai-llguidance")
+        self.assertEqual(result["package"], "nxrt-llguidance")
         self.assertEqual(result["upstream"], "llguidance 1.9.1")
         (self.root / "UPSTREAM-Cargo.toml").write_text("tampered original")
         with self.assertRaisesRegex(RuntimeError, "preserved upstream metadata"):
@@ -48,7 +48,7 @@ class ProvenanceTests(unittest.TestCase):
     def package(self):
         original = (self.root / "Cargo.toml").read_text()
         (self.root / "Cargo.toml.orig").write_text(original)
-        (self.root / "Cargo.toml").write_text(original.replace('version.workspace = true', 'version = "0.1.0-dev.6"').replace('repository.workspace = true', 'repository = "https://github.com/justinchuby/onnx-genai"'))
+        (self.root / "Cargo.toml").write_text(original.replace('version.workspace = true', 'version = "0.1.0-dev.6"').replace('repository.workspace = true', 'repository = "https://github.com/justinchuby/nxrt"'))
         (self.root / "Cargo.lock").write_text("version = 4\n")
         (self.root / ".cargo_vcs_info.json").write_text(json.dumps({"git":{"sha1":"a"*40},"path_in_vcs":"vendor/llguidance"}))
 
@@ -56,7 +56,7 @@ class ProvenanceTests(unittest.TestCase):
         self.package()
         self.assertTrue(audit.verify(self.root, packaged=True)["packaged"])
         path = self.root / "Cargo.toml"
-        path.write_text(path.read_text().replace('name = "onnx-genai-llguidance"', 'name = "llguidance"'))
+        path.write_text(path.read_text().replace('name = "nxrt-llguidance"', 'name = "llguidance"'))
         with self.assertRaisesRegex(RuntimeError, "identity/version/edition"):
             audit.verify(self.root, packaged=True)
 

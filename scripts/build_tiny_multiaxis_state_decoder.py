@@ -57,7 +57,7 @@ def build_embedding(path: Path) -> None:
         opset_imports={"": 24},
         name="tiny_position_state_embedding",
     )
-    save(ir.Model(graph, ir_version=11, producer_name="onnx-genai WP4 fixture"), path)
+    save(ir.Model(graph, ir_version=11, producer_name="nxrt WP4 fixture"), path)
 
 
 def build_decoder(path: Path) -> None:
@@ -281,7 +281,7 @@ def build_decoder(path: Path) -> None:
         opset_imports={"": 24},
         name="tiny_multiaxis_state_decoder",
     )
-    save(ir.Model(graph, ir_version=11, producer_name="onnx-genai WP4 fixture"), path)
+    save(ir.Model(graph, ir_version=11, producer_name="nxrt WP4 fixture"), path)
 
 
 def write_tokenizer(path: Path) -> None:

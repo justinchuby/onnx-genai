@@ -24,7 +24,7 @@ else
   MODEL_DIR="${MODEL_DIR:-$ROOT/models/qwen2.5-0.5b}"
 fi
 
-cargo run -p onnx-genai-ort --example long_context_bench -- \
+cargo run -p nxrt-ort --example long_context_bench -- \
   --model "$MODEL_DIR" \
   --mode "$MODE" \
   --max-tokens "$MAX_TOKENS" \

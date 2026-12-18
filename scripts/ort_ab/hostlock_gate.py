@@ -33,7 +33,7 @@ print the label: a console line is worth less than a column, but it is worth
 more than nothing.
 
 Usable from outside this directory, and deliberately so: the #2043 ledger
-records nineteen ungated harnesses in `crates/onnx-runtime-ep-cpu/benches/`,
+records nineteen ungated harnesses in `crates/nxrt-ep-cpu/benches/`,
 and asking their owners to write a lock client each is asking for nineteen
 subtly different ones. Nothing here reads the working directory --
 `hostlock.sh` is resolved from this file -- so a harness in another root
@@ -48,7 +48,7 @@ needs a path insert and the same two calls:
     import hostlock_gate
 
     label, prov = hostlock_gate.require(
-        "python3 crates/onnx-runtime-ep-cpu/benches/<this file> <args>",
+        "python3 crates/nxrt-ep-cpu/benches/<this file> <args>",
         unlocked=args.unlocked,
     )
 

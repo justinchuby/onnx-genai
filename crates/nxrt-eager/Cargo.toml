@@ -1,0 +1,24 @@
+[package]
+name = "nxrt-eager"
+description = "Eager (single-op) execution engine for the ORT 2.0 runtime: dispatch individual ONNX ops to EP kernels without building a graph (docs/execution/EAGER.md)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords = ["onnx", "eager", "dispatch", "inference", "runtime"]
+categories = ["science", "algorithms"]
+
+[dependencies]
+nxrt-memory-api = { workspace = true }
+nxrt-ir = { workspace = true }
+nxrt-ep-api = { path = "../nxrt-ep-api", version = "=0.1.0-dev.6", default-features = false }
+nxrt-ep-cpu = { workspace = true }
+nxrt-shape-inference = { workspace = true }
+thiserror = { workspace = true }
+smallvec = { workspace = true }
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+nxrt-memory-governor = { workspace = true }

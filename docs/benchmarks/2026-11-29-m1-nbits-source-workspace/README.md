@@ -53,14 +53,14 @@ canaries and zero warm issuer calls; this benchmark does not measure those loans
 
 ## Reproduce
 
-Use the repository's `crates/onnx-runtime-ep-cpu/benches/nbits_input_workspace_ab.rs`
+Use the repository's `crates/nxrt-ep-cpu/benches/nbits_input_workspace_ab.rs`
 harness unchanged in both worktrees, adding its harness=false Cargo bench entry
 to the parent. [run_probe.py](run_probe.py) records the exact environment, build
 commands, capacities, correctness guards and process order used here. Set its
 owned worktree, target, ORT SDK and report paths for the new host, then run it
 under the shared lock with the runner's lock-descriptor transport inherited by child processes.
 Do not remove/recreate a shared lock file. Use `cargo build --release -p
-onnx-runtime-ep-cpu --bench nbits_input_workspace_ab --message-format=json` per arm.
+nxrt-ep-cpu --bench nbits_input_workspace_ab --message-format=json` per arm.
 
 When sharing Cargo targets across worktrees, touching watched crate roots in both
 owned worktrees forces recompilation without changing contents. The runner checks

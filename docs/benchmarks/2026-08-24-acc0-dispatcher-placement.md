@@ -1,8 +1,8 @@
 # The decode pool reserves a CPU for its dispatcher and never binds it — an opt-in pin, REJECTED by its own bar
 
 **Date:** 2026-08-24
-**Harness:** `crates/onnx-runtime-ep-cpu/benches/acc0_w16_blocktime_ab.py` (reused
-unchanged), `crates/onnx-runtime-ep-cpu/benches/acc0_w16_dispersion.py` (new)
+**Harness:** `crates/nxrt-ep-cpu/benches/acc0_w16_blocktime_ab.py` (reused
+unchanged), `crates/nxrt-ep-cpu/benches/acc0_w16_dispersion.py` (new)
 **Instrument:** `dispatcher …` row emitted by `benches/int4_decode_loop_ab.rs`
 **Unblocks:** nothing yet — see the verdict.
 **Follows:** [2026-08-23-acc0-width-16-worker-attribution.md](2026-08-23-acc0-width-16-worker-attribution.md)
@@ -258,13 +258,13 @@ launches.
 ## Reproduce
 
 ```bash
-cargo build --release -p onnx-runtime-ep-cpu --benches
+cargo build --release -p nxrt-ep-cpu --benches
 BIN=$(ls target/release/deps/int4_decode_loop_ab-* | grep -v '\.d$' | head -1)
 ./scripts/hostlock.sh run --wait --gate 8 --reason "acc0 dispatcher pin ab" -- \
-  python3 crates/onnx-runtime-ep-cpu/benches/acc0_w16_blocktime_ab.py \
+  python3 crates/nxrt-ep-cpu/benches/acc0_w16_blocktime_ab.py \
     --binary "$BIN" --env-name ONNX_GENAI_CPU_DECODE_DISPATCHER_PIN \
     --control 0 --test 1 --launches 16 --out pin_ab.json
-python3 crates/onnx-runtime-ep-cpu/benches/acc0_w16_dispersion.py --replay pin_ab.json
+python3 crates/nxrt-ep-cpu/benches/acc0_w16_dispersion.py --replay pin_ab.json
 ```
 
 Non-vacuity is checked by the harness itself: the `dispatcher …` row must read

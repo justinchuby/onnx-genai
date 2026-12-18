@@ -320,7 +320,7 @@ Source: `target/debug/build/onnx-genai-ort-sys-3b504ed789bb5e57/out/bindings.rs`
 
 ### Current Compiler Blocker
 
-`crates/onnx-runtime-ep-plugin/src/ep.rs:34` initializes `ort::OrtEp { ... }` but
+`crates/nxrt-ep-plugin/src/ep.rs:34` initializes `ort::OrtEp { ... }` but
 omits fields 17–25 from the table above. Since Rust struct initialization with named
 fields requires all fields to be present, this is a compile error.
 

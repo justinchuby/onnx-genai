@@ -29,7 +29,7 @@ fn json_error(error: impl std::fmt::Display) -> Error {
 
 #[cfg(test)]
 mod tests {
-    use onnx_runtime_ir::{DataType, Graph, Node, NodeId, static_shape};
+    use nxrt_ir::{DataType, Graph, Node, NodeId, static_shape};
 
     use super::*;
 

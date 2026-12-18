@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Build the tiny self-contained text-to-speech WAV workflow fixture.
 
-This fixture lets onnx-genai own its *own* raw ``/v1/audio/speech`` and buffered
+This fixture lets nxrt own its *own* raw ``/v1/audio/speech`` and buffered
 PCM16 WAV audio conformance without depending on any producer-supplied package,
 model-specific ``speech_processor.json``, or Rust copied from another repository.
 
@@ -193,7 +193,7 @@ def _build_vocoder(path: Path, *, dual_output: bool) -> None:
         name="tiny_speech_wav_vocoder",
     )
     save_model(
-        ir.Model(graph, ir_version=11, producer_name="onnx-genai tiny-speech-wav fixture"),
+        ir.Model(graph, ir_version=11, producer_name="nxrt tiny-speech-wav fixture"),
         path,
     )
 
@@ -226,7 +226,7 @@ SPEECH_PROCESSOR = {
 
 # A tiny, generic WordLevel tokenizer. It resolves unknown words to `<unk>` so an
 # arbitrary assembled prompt always tokenizes. This is not a model-specific
-# vocabulary; it is the shared tiny tokenizer used across onnx-genai fixtures.
+# vocabulary; it is the shared tiny tokenizer used across nxrt fixtures.
 TOKENIZER = {
     "version": "1.0",
     "truncation": None,

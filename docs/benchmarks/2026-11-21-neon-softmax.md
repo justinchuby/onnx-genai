@@ -163,7 +163,7 @@ Build the frozen source first and choose the exact lib-test executable from
 Cargo's compiler-artifact record, then use a fresh output directory:
 
 ```sh
-cargo test -p onnx-runtime-ep-cpu --release --features mlas --lib \
+cargo test -p nxrt-ep-cpu --release --features mlas --lib \
   --no-run --message-format=json-render-diagnostics > /tmp/neon-softmax-cargo.jsonl
 python scripts/bench_neon_softmax.py run /tmp/fresh-neon-softmax \
   --binary /absolute/path/to/release/lib-test-executable \

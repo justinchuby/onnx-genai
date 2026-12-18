@@ -231,13 +231,13 @@ The CPU EP already registers the standard operations used by the fallback,
 including `MatMul`, `MatMulNBits`, `Add`, `Mul`, `Div`, `Sqrt`, `Cast`,
 `CastLike`, `Reshape`, `Transpose`, `Split`, `Concat`, `Expand`, `Slice`,
 `Softmax`, `Gather`, `GatherElements`, `TopK`, and `RMSNormalization`
-([registry lines 199-220](../../crates/onnx-runtime-ep-cpu/src/kernels/mod.rs#L199-L220),
-[lines 325-430](../../crates/onnx-runtime-ep-cpu/src/kernels/mod.rs#L325-L430),
-[lines 623-681](../../crates/onnx-runtime-ep-cpu/src/kernels/mod.rs#L623-L681)).
+([registry lines 199-220](../../crates/nxrt-ep-cpu/src/kernels/mod.rs#L199-L220),
+[lines 325-430](../../crates/nxrt-ep-cpu/src/kernels/mod.rs#L325-L430),
+[lines 623-681](../../crates/nxrt-ep-cpu/src/kernels/mod.rs#L623-L681)).
 Native IQ/MXFP4 projections are also available through the private
 `BlockQuantizedMatMul` v1 contract
-([kernel lines 20-22](../../crates/onnx-runtime-ep-cpu/src/kernels/block_quantized_matmul.rs#L20-L22),
-[lines 150-214](../../crates/onnx-runtime-ep-cpu/src/kernels/block_quantized_matmul.rs#L150-L214)).
+([kernel lines 20-22](../../crates/nxrt-ep-cpu/src/kernels/block_quantized_matmul.rs#L20-L22),
+[lines 150-214](../../crates/nxrt-ep-cpu/src/kernels/block_quantized_matmul.rs#L150-L214)).
 
 Therefore the zero-valued compressor/indexer anchors and dense attention
 decomposition are representable on CPU. That is a correctness fallback, not
@@ -255,10 +255,10 @@ softcap. It explicitly rejects:
 - smooth softmax; and
 - QK capture.
 
-([kernel lines 1-6](../../crates/onnx-runtime-ep-cpu/src/kernels/group_query_attention.rs#L1-L6),
-[lines 332-367](../../crates/onnx-runtime-ep-cpu/src/kernels/group_query_attention.rs#L332-L367)).
+([kernel lines 1-6](../../crates/nxrt-ep-cpu/src/kernels/group_query_attention.rs#L1-L6),
+[lines 332-367](../../crates/nxrt-ep-cpu/src/kernels/group_query_attention.rs#L332-L367)).
 Its core allocates dense present K/V and loops over the contiguous key range
-([lines 527-608](../../crates/onnx-runtime-ep-cpu/src/kernels/group_query_attention.rs#L527-L608)).
+([lines 527-608](../../crates/nxrt-ep-cpu/src/kernels/group_query_attention.rs#L527-L608)).
 
 The ordinary `Gather`, `GatherND`, `GatherElements`, `ScatterElements`, and
 `TopK` kernels do not close the gap. They have no persistent compressed-cache
@@ -270,12 +270,12 @@ likewise have no compressed/index-cache input.
 
 The engine's paged KV system already provides page allocation, prefix sharing,
 checkpoint/rewind, and dense sliding-window retention
-([KV overview lines 1-18](../../crates/onnx-genai-kv/src/lib.rs#L1-L18)).
+([KV overview lines 1-18](../../crates/nxrt-kv/src/lib.rs#L1-L18)).
 The decode backend exposes `decode(tokens, past_len)` and `rewind(target_len)`
-([decode lines 43-59](../../crates/onnx-genai-engine/src/decode.rs#L43-L59)).
+([decode lines 43-59](../../crates/nxrt-engine/src/decode.rs#L43-L59)).
 Native CUDA decode also distinguishes logical length from fixed physical
 capacity and can rewind without copying accepted cache prefixes
-([native decode lines 590-620](../../crates/onnx-genai-engine/src/native_decode.rs#L590-L620)).
+([native decode lines 590-620](../../crates/nxrt-engine/src/native_decode.rs#L590-L620)).
 
 CSA needs more state than dense K/V:
 
@@ -292,7 +292,7 @@ current `past_key_values.*` naming convention.
 
 The engine's existing `sink_tokens` feature is unrelated. It retains leading
 token pages for sliding-window attention
-([decode lines 26-40](../../crates/onnx-genai-engine/src/decode.rs#L26-L40));
+([decode lines 26-40](../../crates/nxrt-engine/src/decode.rs#L26-L40));
 DeepSeek's `attn_sink` is an extra learned softmax logit with no value vector.
 
 ### 3.4 Existing MTP infrastructure: useful but incompatible
@@ -308,41 +308,41 @@ The repository already contains the right high-level speculative mechanism:
 
 The loop is explicitly shared by draft-model, MTP, EAGLE-3, shared-KV, and
 prompt-lookup proposers
-([speculative lines 1-5](../../crates/onnx-genai-engine/src/speculative.rs#L1-L5),
-[lines 999-1122](../../crates/onnx-genai-engine/src/speculative.rs#L999-L1122)).
+([speculative lines 1-5](../../crates/nxrt-engine/src/speculative.rs#L1-L5),
+[lines 999-1122](../../crates/nxrt-engine/src/speculative.rs#L999-L1122)).
 Target rollback already truncates tokens, paged KV, and the active decode
 runner
-([KV bridge lines 392-409](../../crates/onnx-genai-engine/src/kv_bridge.rs#L392-L409),
-[lines 449-497](../../crates/onnx-genai-engine/src/kv_bridge.rs#L449-L497)).
+([KV bridge lines 392-409](../../crates/nxrt-engine/src/kv_bridge.rs#L392-L409),
+[lines 449-497](../../crates/nxrt-engine/src/kv_bridge.rs#L449-L497)).
 
 The current MTP adapter nevertheless cannot run the DeepSeek sidecar:
 
 1. `MtpConfig` requires separate raw f32 embedding and LM-head files
-   ([config lines 175-200](../../crates/onnx-genai-engine/src/config.rs#L175-L200)).
+   ([config lines 175-200](../../crates/nxrt-engine/src/config.rs#L175-L200)).
    Mobius shares those weights from the target package.
 2. Metadata discovery marks `proposal_type: mtp` as `NotYetSupported`
-   ([parser lines 70-90](../../crates/onnx-genai-metadata/src/parser.rs#L70-L90)).
+   ([parser lines 70-90](../../crates/nxrt-metadata/src/parser.rs#L70-L90)).
    MTP currently works only when configured programmatically.
 3. `extract_last_hidden` accepts only rank 1, 2, or 3 tensors, so the target's
    `[B,S,hc_mult,H]` output is rejected
-   ([decode lines 1215-1250](../../crates/onnx-genai-engine/src/decode.rs#L1215-L1250)).
+   ([decode lines 1215-1250](../../crates/nxrt-engine/src/decode.rs#L1215-L1250)).
 4. `MtpDecodeSession::step` requires `hidden_states.len() ==
    inputs_embeds.len()` and binds both as `[B,S,H]`
-   ([MTP session lines 211-240](../../crates/onnx-genai-ort/src/mtp.rs#L211-L240)).
+   ([MTP session lines 211-240](../../crates/nxrt-ort/src/mtp.rs#L211-L240)).
    DeepSeek requires `[B,S,hc_mult,H]` for `hidden_states`.
 5. The current proposer threads collapsed `mtp_hidden` as the next
    `hidden_states` value
-   ([speculative lines 344-382](../../crates/onnx-genai-engine/src/speculative.rs#L344-L382)).
+   ([speculative lines 344-382](../../crates/nxrt-engine/src/speculative.rs#L344-L382)).
    The Mobius graph does not define how that rank-3 tensor becomes the next
    rank-4 HC state.
 6. A new `MtpProposer` and `MtpDecodeSession` are constructed for each verify
    iteration
-   ([speculative lines 957-972](../../crates/onnx-genai-engine/src/speculative.rs#L957-L972)).
+   ([speculative lines 957-972](../../crates/nxrt-engine/src/speculative.rs#L957-L972)).
    Only draft-model acceptance is notified to persistent state
-   ([lines 1179-1181](../../crates/onnx-genai-engine/src/speculative.rs#L1179-L1181)).
+   ([lines 1179-1181](../../crates/nxrt-engine/src/speculative.rs#L1179-L1181)).
 7. Hidden-output speculation disables the optimized decode runner because that
    runner does not preserve arbitrary target outputs
-   ([decode lines 534-546](../../crates/onnx-genai-engine/src/decode.rs#L534-L546)).
+   ([decode lines 534-546](../../crates/nxrt-engine/src/decode.rs#L534-L546)).
 
 The correct design is therefore an adapter and state-lifetime extension over
 the existing loop, not a new speculative algorithm.
@@ -753,7 +753,7 @@ proposal width         = 1 + num_speculative_tokens
 ```
 
 This preserves the current engine interpretation
-([speculative lines 765-777](../../crates/onnx-genai-engine/src/speculative.rs#L765-L777)).
+([speculative lines 765-777](../../crates/nxrt-engine/src/speculative.rs#L765-L777)).
 
 At draft iteration `j`:
 
@@ -782,7 +782,7 @@ Target verification remains authoritative:
 
 The MTP path initially remains greedy/temperature-zero only, matching
 `should_use_speculative`
-([speculative lines 724-747](../../crates/onnx-genai-engine/src/speculative.rs#L724-L747)).
+([speculative lines 724-747](../../crates/nxrt-engine/src/speculative.rs#L724-L747)).
 Sampling-speculation acceptance is a separate design.
 
 ### 6.6 KV and auxiliary-state rollback

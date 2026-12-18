@@ -20,7 +20,7 @@ wheel libs on `LD_LIBRARY_PATH` so cuBLAS/cuDNN resolve, and CUDA on `PATH`).
 Build once, then run the steady-state decode loop:
 
 ```bash
-cargo build --release -p onnx-genai-bench --features native-cuda --bin profile_native
+cargo build --release -p nxrt-bench --features native-cuda --bin profile_native
 profile_native --model <model-dir> --ep cuda --steady --warmups 1 --runs 3 --tokens 128
 ```
 
@@ -66,6 +66,9 @@ ONNX_GENAI_PROFILE_OPS=1 profile_native --model <dir> --ep <cpu|cuda> --steady -
 
 `executor.rs` prints per-op-type total_ms/percent/calls per forward pass to
 stderr — a fast way to find which op-type dominates before reaching for Nsight.
+For CPU GGUF bottleneck triage, `rows8` repacking, KV-cache aliasing, and
+Foundry Local / `llama.cpp` benchmarking patterns, see
+[`cpu-gguf-optimization`](../../../.github/skills/cpu-gguf-optimization/SKILL.md).
 
 ## Notes
 

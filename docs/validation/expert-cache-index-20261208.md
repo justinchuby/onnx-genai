@@ -17,19 +17,19 @@ retains its successfully compiled entry. Ordinary source validation still runs.
 
 ## Evidence
 
-- `cargo test -p onnx-runtime-ep-cpu --lib routed_moe::cache::tests:: --offline -- --test-threads=1`:
+- `cargo test -p nxrt-ep-cpu --lib routed_moe::cache::tests:: --offline -- --test-threads=1`:
   2 passed. A 4096-step differential against a VecDeque model checks exact
   forward/reverse LRU order, membership, kernel identity and drop counts,
   including protected-victim search, middle/tail promotion and clear/reuse.
   Empty and single-entry cases cover no-slot allocation and repeated MRU hits.
-- `cargo test -p onnx-runtime-session --lib cache_selection:: --offline -- --include-ignored --test-threads=1`:
+- `cargo test -p nxrt-session --lib cache_selection:: --offline -- --include-ignored --test-threads=1`:
   38 passed, none ignored, including 6 actual MLX tests. Existing dense,
   affine, packed/mixed and Softmax-first cases retain target call/compile
   counts, CPU misses, source invalidation, fractional carry and execute retries.
   The new compile-failure test proves a pinned hit survives while the old
   unselected victim stays evicted, followed by healthy recompilation/reuse.
 - Strict CPU EP/session library/test Clippy passed:
-  `cargo clippy -p onnx-runtime-ep-cpu -p onnx-runtime-session --lib --tests --offline -- -D warnings`.
+  `cargo clippy -p nxrt-ep-cpu -p nxrt-session --lib --tests --offline -- -D warnings`.
 - Rustfmt and `git diff --check` passed.
 
 Execution uses the shared Darwin lock, two Cargo jobs, incremental off,

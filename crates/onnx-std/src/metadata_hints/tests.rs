@@ -2,9 +2,9 @@
 
 use super::*;
 use crate::model::Model;
-use onnx_runtime_ir::{DataType, Graph, Node, NodeId, static_shape};
-use onnx_runtime_loader::ModelMetadata;
-use onnx_runtime_loader::proto::onnx::{AttributeProto, GraphProto, NodeProto, attribute_proto};
+use nxrt_ir::{DataType, Graph, Node, NodeId, static_shape};
+use nxrt_loader::ModelMetadata;
+use nxrt_loader::proto::onnx::{AttributeProto, GraphProto, NodeProto, attribute_proto};
 
 /// Build an `onnx_runtime.*` entry attached to a node by name (external source).
 fn node_entry(node: &str, key: &str, value: &str, source: HintSource) -> HintEntry {
@@ -816,11 +816,8 @@ fn external_named_hint_for_unknown_node_is_kept_without_colliding() {
     );
 }
 
-fn string_entry(
-    key: &str,
-    value: &str,
-) -> onnx_runtime_loader::proto::onnx::StringStringEntryProto {
-    onnx_runtime_loader::proto::onnx::StringStringEntryProto {
+fn string_entry(key: &str, value: &str) -> nxrt_loader::proto::onnx::StringStringEntryProto {
+    nxrt_loader::proto::onnx::StringStringEntryProto {
         key: key.to_string(),
         value: value.to_string(),
     }

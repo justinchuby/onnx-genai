@@ -6,7 +6,7 @@ def git(*args):return subprocess.check_output(['git',*args],cwd=ROOT,text=True).
 paths=['crates/onnx-runtime-ep-cpu/src/kernels/moe.rs','crates/onnx-runtime-ep-cpu/src/kernels/qmoe.rs']
 original={p:(ROOT/p).read_bytes() for p in paths}
 base=git('rev-parse','HEAD')
-env=os.environ|{'CARGO_TARGET_DIR':'/tmp/nxrt-erf-nan-target','CARGO_INCREMENTAL':'0','CARGO_BUILD_JOBS':'1','ORT_ROOT':'/Users/justinc/Documents/GitHub/onnx-genai/target/debug/build/onnx-genai-ort-sys-14a8134a15d047e2/out/ort-prebuilt'}
+env=os.environ|{'CARGO_TARGET_DIR':'/tmp/nxrt-erf-nan-target','CARGO_INCREMENTAL':'0','CARGO_BUILD_JOBS':'1','ORT_ROOT':'/Users/justinc/Documents/GitHub/nxrt/target/debug/build/onnx-genai-ort-sys-14a8134a15d047e2/out/ort-prebuilt'}
 env['ONNX_GENAI_ORT_LIB']=env['ORT_ROOT']+'/lib/libonnxruntime.1.32.0.dylib'
 for name in ['ONNX_GENAI_CPU_DECODE_THREADS','ONNX_GENAI_MOE_GROUPED_MIN_WORK','ONNX_GENAI_WEIGHT_OFFLOAD','ONNX_GENAI_WEIGHT_OFFLOAD_HOST_BYTES','ONNX_GENAI_WEIGHT_OFFLOAD_PREFETCH','ONNX_GENAI_QMOE_ROUTE_DUMP']:env.pop(name,None)
 lock='/tmp/onnx-genai-hostlock-darwin.flock'

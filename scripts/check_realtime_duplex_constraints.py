@@ -65,13 +65,13 @@ def source_identity(
             name: digest(tree / name)
             for name in [
                 "Cargo.toml", "Cargo.lock",
-                "crates/onnx-genai-server/Cargo.toml",
-                "crates/onnx-genai-engine/Cargo.toml",
-                "crates/onnx-genai-server/src/realtime.rs",
-                "crates/onnx-genai-server/src/realtime/tools.rs",
-                "crates/onnx-genai-server/src/realtime/websocket.rs",
-                "crates/onnx-genai-engine/src/realtime.rs",
-                "crates/onnx-genai-engine/src/byte_grammar.rs",
+                "crates/nxrt-server/Cargo.toml",
+                "crates/nxrt-engine/Cargo.toml",
+                "crates/nxrt-server/src/realtime.rs",
+                "crates/nxrt-server/src/realtime/tools.rs",
+                "crates/nxrt-server/src/realtime/websocket.rs",
+                "crates/nxrt-engine/src/realtime.rs",
+                "crates/nxrt-engine/src/byte_grammar.rs",
             ]
         },
         # Includes implicit/explicit config, include chains, absent-file sentinels,
@@ -109,7 +109,7 @@ def main() -> None:
     args.log_dir.mkdir(parents=True, exist_ok=True)
     output = Path(tempfile.mkdtemp(prefix="duplex-", dir=args.log_dir))
     command = [
-        "cargo", "test", "-p", "onnx-genai-server", "--lib", "-j", str(args.jobs),
+        "cargo", "test", "-p", "nxrt-server", "--lib", "-j", str(args.jobs),
         "--no-default-features", "--features", "metrics,native-backend,cuda-13000",
     ]
     if args.offline:

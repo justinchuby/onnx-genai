@@ -125,7 +125,7 @@ To reproduce, check out the measured source in a clean checkout, build before
 measuring, and select the executable from Cargo's exact lib-test artifact:
 
 ```sh
-cargo test -p onnx-runtime-ep-cpu --release --features mlas --lib \
+cargo test -p nxrt-ep-cpu --release --features mlas --lib \
   --no-run --message-format=json-render-diagnostics > /tmp/neon-erf-nan-cargo.jsonl
 python scripts/bench_neon_erf.py run /tmp/fresh-neon-erf-nan \
   --binary /absolute/path/to/release/lib-test-executable \

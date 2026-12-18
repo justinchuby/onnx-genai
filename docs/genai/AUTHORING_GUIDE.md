@@ -458,4 +458,3 @@ parameters under a `required` runtime contract, use
 `StateGroupProperties::Extension` (`kind: extension, identity, version, config`)
 or `SpeculativeProposalExecution::Extension` (`kind: extension, identity,
 version, config`).
-

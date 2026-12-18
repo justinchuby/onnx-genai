@@ -18,7 +18,7 @@
 | `block_dot_u8_i16` | AVX-512 BW, AVX2, scalar | n/a | u8 × i16 | Grouped dot for non-standard quant |
 | MLAS SQNBit sharding | via `mlas-sys` FFI | all MLAS-supported | 4-bit, 2-bit | Prepacks weights, uses MLAS `MlasQNBitGemmBatch` for M>1 |
 
-**Source:** `crates/onnx-runtime-ep-cpu/src/kernels/matmul_nbits.rs`
+**Source:** `crates/nxrt-ep-cpu/src/kernels/matmul_nbits.rs`
 
 ### 1b. `simd_quant.rs` — AVX-512 activation quantizers
 
@@ -34,11 +34,11 @@
 
 **Dependencies:** **Zero** nxrt/IR/EP imports. Pure `std::arch` + `std` only. This is the most portable module in our codebase.
 
-**Source:** `crates/onnx-runtime-ep-cpu/src/kernels/simd_quant.rs`
+**Source:** `crates/nxrt-ep-cpu/src/kernels/simd_quant.rs`
 
 ### 1c. `block_quantized_matmul.rs` — GGUF block formats
 
-GGUF-specific (MXFP4, IQ series). Depends on `onnx_runtime_quantization` crate, our custom `BlockQuantizedMatMul` op domain, GGUF layout constants. **Not upstreamable** — entirely our custom op with our memory format.
+GGUF-specific (MXFP4, IQ series). Depends on `nxrt_quantization` crate, our custom `BlockQuantizedMatMul` op domain, GGUF layout constants. **Not upstreamable** — entirely our custom op with our memory format.
 
 ---
 
@@ -160,7 +160,7 @@ Our `int4_matmul_m1` for block-32 symmetric on VNNI streams packed int4 weights 
 
 | Component | Reason |
 |-----------|--------|
-| `block_quantized_matmul.rs` | GGUF-specific formats, depends on `onnx_runtime_quantization`, our custom op domain. Not ORT-compatible. |
+| `block_quantized_matmul.rs` | GGUF-specific formats, depends on `nxrt_quantization`, our custom op domain. Not ORT-compatible. |
 | `int4_matmul_m1` (full kernel) | Tightly integrated with our Rayon thread pool, decode-pool model, MLAS sharding. Upstream has equivalent M=1 kernels. |
 | `int8_matmul` (full kernel) | Same — our kernel orchestration (sharding, thread pool, crossover logic) is runtime-specific. The inner dots are identical to upstream. |
 | AMX `int8_matmul_amx` | AMX tile management tied to our runtime; upstream would need its own AMX integration. |

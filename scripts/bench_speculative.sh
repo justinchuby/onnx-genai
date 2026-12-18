@@ -57,6 +57,6 @@ export ONNX_GENAI_SPEC_DRAFT="$DRAFT_DIR"
 export ONNX_GENAI_SPEC_K="$SPEC_K"
 export ONNX_GENAI_SPEC_MAX_NEW_TOKENS="$MAX_NEW_TOKENS"
 
-cargo test -p onnx-genai-engine --test speculative_speedup \
+cargo test -p nxrt-engine --test speculative_speedup \
   speculative_decoding_exceeds_required_speedup_when_models_are_present \
   -- --ignored --nocapture

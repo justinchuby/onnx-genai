@@ -10,7 +10,7 @@ the standard denoiser I/O contract:
         -> noise_pred [B, C, H, W]
 
 Weights are seeded random (small), so the fixture is deterministic and runnable
-in ONNX Runtime; outputs are not meaningful — this validates that onnx-genai's
+in ONNX Runtime; outputs are not meaningful — this validates that nxrt's
 iterative/DDIM pipeline drives a *real* denoiser architecture (rank-4 latents +
 int64 timestep + a DDIM scheduler), not a toy Add/Mul graph.
 
@@ -54,10 +54,10 @@ def build(output_dir: Path) -> None:
     output_dir.mkdir(parents=True, exist_ok=True)
     ir.save(model, output_dir / "denoiser.onnx.textproto", format="textproto")
 
-    # Emit the onnx-genai pipeline metadata via the Mobius integration (the
-    # feature added in mobius integrations/onnx_genai) — proving the full chain:
+    # Emit the nxrt pipeline metadata via the Mobius integration (the
+    # feature added in mobius integrations/nxrt) — proving the full chain:
     # Mobius builds the denoiser AND declares the runnable iterative pipeline.
-    from mobius.integrations.onnx_genai import write_diffusion_pipeline_metadata
+    from mobius.integrations.nxrt import write_diffusion_pipeline_metadata
 
     write_diffusion_pipeline_metadata(
         str(output_dir),

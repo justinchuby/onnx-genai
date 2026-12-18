@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use onnx_runtime_loader::proto::onnx::{
+use nxrt_loader::proto::onnx::{
     AttributeProto, GraphProto, NodeProto, SparseTensorProto, TensorProto, tensor_proto,
 };
 
@@ -284,7 +284,7 @@ pub(super) fn check_tensor_payload(
     {
         report("FLOAT6 TensorProto.int32_data requires unsigned six-bit codes (0..63)".into());
     }
-    if onnx_runtime_ir::DataType::from_onnx(dtype as i32)
+    if nxrt_ir::DataType::from_onnx(dtype as i32)
         .is_some_and(|dtype| dtype.has_invalid_float6_padding(count, &tensor.raw_data))
     {
         report(
@@ -351,8 +351,8 @@ fn checked_numel(dims: &[i64]) -> Option<usize> {
 }
 
 fn storage_bytes(dtype: tensor_proto::DataType, count: usize) -> Option<usize> {
-    let dtype = onnx_runtime_ir::DataType::from_onnx(dtype as i32)?;
-    if dtype == onnx_runtime_ir::DataType::String {
+    let dtype = nxrt_ir::DataType::from_onnx(dtype as i32)?;
+    if dtype == nxrt_ir::DataType::String {
         return None;
     }
     dtype.checked_storage_bytes(count)

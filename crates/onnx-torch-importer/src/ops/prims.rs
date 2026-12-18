@@ -1,6 +1,6 @@
 //! Lowering for `torch.ops.prims.*` operators (ported from `torch-onnx/_torchlib/ops/prims.py`).
 
-use onnx_runtime_ir::{Attribute, DataType, ValueId};
+use nxrt_ir::{Attribute, DataType, ValueId};
 
 use super::{DispatchOutcome, LoweringCtx};
 use crate::builder::ShapeElement;

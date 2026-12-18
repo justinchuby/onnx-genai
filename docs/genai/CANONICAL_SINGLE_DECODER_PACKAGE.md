@@ -283,7 +283,7 @@ representation.
 
 ### One classification, two layers
 
-`onnx_genai_metadata::classify_workflow` is the only place that question is
+`nxrt_metadata::classify_workflow` is the only place that question is
 answered, for every caller. It reads the workflow once and reports two nested
 layers:
 
@@ -314,13 +314,13 @@ scan disagreed with the metadata layer.
 
 ```bash
 # Rewrite a retired `model.io` block as the canonical workflow, in place.
-cargo run -p onnx-genai-engine --bin migrate_model_io -- <package-dir>
+cargo run -p nxrt-engine --bin migrate_model_io -- <package-dir>
 
 # Report what would change, write nothing.
-cargo run -p onnx-genai-engine --bin migrate_model_io -- --check <package-dir>
+cargo run -p nxrt-engine --bin migrate_model_io -- --check <package-dir>
 
 # A package whose ports were previously guessed from the graph: state them once.
-cargo run -p onnx-genai-engine --bin migrate_model_io -- --abi ports.yaml <package-dir>
+cargo run -p nxrt-engine --bin migrate_model_io -- --abi ports.yaml <package-dir>
 ```
 
 The tool reads the package's ONNX graph for its real port dtypes and ranks
@@ -337,10 +337,10 @@ is the second authoritative answer this design exists to prevent.
 
 ```bash
 # Full check: the document is valid AND every artifact it names is present.
-cargo run -p onnx-genai-metadata --bin validate_metadata -- <package-dir>
+cargo run -p nxrt-metadata --bin validate_metadata -- <package-dir>
 
 # Document only — for checking metadata without downloading weights.
-cargo run -p onnx-genai-metadata --bin validate_metadata -- \
+cargo run -p nxrt-metadata --bin validate_metadata -- \
     --metadata-only --shape <metadata.yaml>
 ```
 
@@ -389,7 +389,7 @@ the package ships an artifact for — an `onnx` component or an `adapter`; a
 - `tests/fixtures/tiny-llm/inference_metadata.yaml` — the smallest complete
   converted single decoder.
 - `tests/fixtures/tiny-llm-scatter/` — the fixed-capacity variant.
-- `crates/onnx-genai-metadata/tests/decoder_workflow_roundtrip.rs` — the
+- `crates/nxrt-metadata/tests/decoder_workflow_roundtrip.rs` — the
   property every converted package must satisfy.
 
 ## Published-package audit
@@ -403,7 +403,7 @@ curl -sSL "https://huggingface.co/api/models/<repo>" |
 print([s['rfilename'] for s in d['siblings'] if 'inference_metadata' in s['rfilename'] \
 or s['rfilename'].endswith('genai_config.json')])"
 curl -sS "https://huggingface.co/<repo>/raw/<rev>/inference_metadata.yaml" -o meta.yaml
-cargo run -p onnx-genai-metadata --bin validate_metadata -- --metadata-only --shape meta.yaml
+cargo run -p nxrt-metadata --bin validate_metadata -- --metadata-only --shape meta.yaml
 ```
 
 | Repo | Revision audited | Metadata | Status |

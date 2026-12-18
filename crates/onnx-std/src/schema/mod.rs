@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 
-use onnx_runtime_ir::DataType;
+use nxrt_ir::DataType;
 use serde::{Deserialize, Serialize};
 
 /// A complete operator definition for one opset interval.
@@ -506,7 +506,7 @@ const BUILTIN_YAML: &[&str] = &[
 // FOLLOW-UP §7.4: complete the standard and ONNX-ML YAML catalogues.
 
 mod data_types {
-    use onnx_runtime_ir::DataType;
+    use nxrt_ir::DataType;
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
     pub fn serialize<S>(types: &[DataType], serializer: S) -> Result<S::Ok, S::Error>
@@ -930,7 +930,7 @@ type_constraints:
                     .find(|constraint| constraint.type_param == edge)
                     .unwrap()
                     .allowed;
-                let expected: Vec<_> = onnx_runtime_ir::eye_like::DTYPES
+                let expected: Vec<_> = nxrt_ir::eye_like::DTYPES
                     .iter()
                     .copied()
                     .filter(|&dtype| dtype != DataType::BFloat16 || opset >= 22)
@@ -1732,13 +1732,13 @@ type_constraints:
 #[test]
 fn standard_math_schema_versions_and_dtypes() {
     let registry = SchemaRegistry::builtins();
-    for (name, since) in onnx_runtime_ir::standard_math::OPS {
+    for (name, since) in nxrt_ir::standard_math::OPS {
         assert!(registry.lookup(name, "", since - 1).is_none());
         let schema = registry.lookup(name, "", since).unwrap();
         assert_eq!(schema.since_version, since);
         assert_allowed_types(
             &schema.type_constraints[0].allowed,
-            onnx_runtime_ir::standard_math::DTYPES,
+            nxrt_ir::standard_math::DTYPES,
         );
     }
 }
@@ -1765,7 +1765,7 @@ fn packed_routed_schema_versions_and_types() {
         (
             "GroupedMatMul",
             vec![
-                onnx_runtime_ir::standard_math::DTYPES.to_vec(),
+                nxrt_ir::standard_math::DTYPES.to_vec(),
                 vec![DataType::Int32, DataType::Int64],
             ],
         ),

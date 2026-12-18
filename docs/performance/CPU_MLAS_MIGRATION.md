@@ -9,11 +9,11 @@ Independent mathematical oracles cover GEMM, Softmax, SDPA, activations, and Con
 Native dispatch and governed workspace tests exercise actual execution routes.
 
 ```sh
-cargo test --locked -p onnx-runtime-ep-cpu --lib native_kernel_reference::
-cargo test --locked -p onnx-runtime-ep-cpu --test conv_native_reference
-cargo test --locked -p onnx-runtime-ep-cpu --test native_dispatch_observation
-cargo test --locked -p onnx-runtime-ep-cpu --all-features
-cargo test --locked -p onnx-runtime-ep-cpu-plugin --test artifacts_are_mlas_free
+cargo test --locked -p nxrt-ep-cpu --lib native_kernel_reference::
+cargo test --locked -p nxrt-ep-cpu --test conv_native_reference
+cargo test --locked -p nxrt-ep-cpu --test native_dispatch_observation
+cargo test --locked -p nxrt-ep-cpu --all-features
+cargo test --locked -p nxrt-ep-cpu-plugin --test artifacts_are_mlas_free
 ```
 
 The [pre-removal roadmap and measurements](2026-12-03-CPU_MLAS_MIGRATION.md) are historical. Their feature

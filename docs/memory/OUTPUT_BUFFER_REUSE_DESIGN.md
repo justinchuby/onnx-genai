@@ -6,10 +6,10 @@ aliasing, numerical correctness, and non-f32 conversion paths when changing this
 code. Benchmark the current native routes with matched shapes and worker counts.
 
 ```sh
-cargo test --locked -p onnx-runtime-ep-cpu --test kernel_numeric_regression
-cargo test --locked -p onnx-runtime-ep-cpu --test gemm_nn_workspace
-cargo test --locked -p onnx-runtime-ep-cpu --lib native_kernel_reference::
-cargo bench -p onnx-runtime-ep-cpu --bench kernels -- 'matmul/(medium|large)/generic/f32'
+cargo test --locked -p nxrt-ep-cpu --test kernel_numeric_regression
+cargo test --locked -p nxrt-ep-cpu --test gemm_nn_workspace
+cargo test --locked -p nxrt-ep-cpu --lib native_kernel_reference::
+cargo bench -p nxrt-ep-cpu --bench kernels -- 'matmul/(medium|large)/generic/f32'
 ```
 
 The [pre-removal design and measurements](2026-12-03-OUTPUT_BUFFER_REUSE_DESIGN.md) retain the original MLAS

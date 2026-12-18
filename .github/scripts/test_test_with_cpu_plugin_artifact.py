@@ -16,10 +16,10 @@ class ArtifactSelectionTests(unittest.TestCase):
         self.root = Path(self.temp.name)
         self.manifest = self.root / "Cargo.toml"
         self.manifest.write_text("[package]\nname='current'\n")
-        self.dll = self.root / "deps/libonnx_runtime_ep_cpu_plugin.so"
+        self.dll = self.root / "deps/libnxrt_ep_cpu_plugin.so"
         self.dll.parent.mkdir()
         self.dll.write_bytes(b"synthetic cargo artifact, not a loadable DLL")
-        self.artifact = {"reason": "compiler-artifact", "manifest_path": str(self.manifest), "target": {"name": "onnx_runtime_ep_cpu_plugin", "kind": ["lib"], "crate_types": ["lib", "cdylib"]}, "filenames": [str(self.dll), str(self.dll.with_suffix(".rlib"))], "features": ["dispatch_probe"]}
+        self.artifact = {"reason": "compiler-artifact", "manifest_path": str(self.manifest), "target": {"name": "nxrt_ep_cpu_plugin", "kind": ["lib"], "crate_types": ["lib", "cdylib"]}, "filenames": [str(self.dll), str(self.dll.with_suffix(".rlib"))], "features": ["dispatch_probe"]}
         self.finished = {"reason": "build-finished", "success": True}
 
     def select(self, events=None, code=0):
@@ -41,7 +41,7 @@ class ArtifactSelectionTests(unittest.TestCase):
                 self.select(events)
 
     def test_wrong_manifest_and_non_library_do_not_authorize_stale_file(self):
-        for field, value in [("manifest_path", str(self.root / "old/Cargo.toml")), ("target", {"name": "onnx_runtime_ep_cpu_plugin", "kind": ["test"], "crate_types": ["cdylib"]})]:
+        for field, value in [("manifest_path", str(self.root / "old/Cargo.toml")), ("target", {"name": "nxrt_ep_cpu_plugin", "kind": ["test"], "crate_types": ["cdylib"]})]:
             artifact = copy.deepcopy(self.artifact)
             artifact[field] = value
             with self.subTest(field=field), self.assertRaisesRegex(ValueError, "found 0"):
@@ -54,7 +54,7 @@ class ArtifactSelectionTests(unittest.TestCase):
 
     def test_ambiguous_artifacts_rejected_not_first_match(self):
         other = copy.deepcopy(self.artifact)
-        other["filenames"] = [str(self.root / "other/libonnx_runtime_ep_cpu_plugin.so")]
+        other["filenames"] = [str(self.root / "other/libnxrt_ep_cpu_plugin.so")]
         with self.assertRaisesRegex(ValueError, "found 2"):
             self.select([self.artifact, other, self.finished])
 
@@ -71,7 +71,7 @@ class ArtifactSelectionTests(unittest.TestCase):
         context = unittest.mock.MagicMock()
         context.__enter__.return_value = child
         with patch.object(helper.subprocess, "Popen", return_value=context) as build, patch.object(helper, "select_plugin_artifact", return_value=self.dll), patch.dict(helper.os.environ, {"RUSTFLAGS": "--cfg actual_scope"}):
-            args = ["--locked", "-p", "onnx-runtime-ep-cpu-plugin", "--all-features", "--release"]
+            args = ["--locked", "-p", "nxrt-ep-cpu-plugin", "--all-features", "--release"]
             self.assertEqual(helper.run(args), self.dll)
         self.assertEqual(build.call_args.args[0], [helper.os.environ.get("CARGO", "cargo"), "test", *args, "--no-run", "--message-format=json"])
         # No explicit env replaces inheritance: caller's exact RUSTFLAGS and

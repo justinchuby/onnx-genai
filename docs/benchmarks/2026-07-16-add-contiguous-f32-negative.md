@@ -3,7 +3,7 @@
 ## Setup
 
 - Model: `/home/justinchu/qwen2.5-0.5b-int4-onnx`
-- Build: `cargo build --release -p onnx-genai-bench --features bench-native`
+- Build: `cargo build --release -p nxrt-bench --features bench-native`
 - Runtime: CPU EP, `RAYON_NUM_THREADS=24`, 24 generated tokens
 - Measurement: six order-balanced baseline/candidate pairs; each process used one
   warmup and five measured runs

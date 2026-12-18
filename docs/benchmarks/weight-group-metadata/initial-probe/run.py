@@ -4,7 +4,7 @@ root=Path('/tmp/nxrt-qmoe-workspace');out=Path(__file__).parent
 paths=['crates/onnx-runtime-ep-cpu/src/lib.rs','crates/onnx-runtime-ep-cpu/src/kernels/weight_cache.rs','crates/onnx-runtime-ep-cpu/src/kernels/block_quantized_moe.rs']
 original={p:(root/p).read_bytes() for p in paths};base='d42eb1d4aef7cf56148bc87ad91b3571b33060df'
 sha=lambda b:hashlib.sha256(b).hexdigest()
-ort='/Users/justinc/Documents/GitHub/onnx-genai/target/debug/build/onnx-genai-ort-sys-14a8134a15d047e2/out/ort-prebuilt'
+ort='/Users/justinc/Documents/GitHub/nxrt/target/debug/build/onnx-genai-ort-sys-14a8134a15d047e2/out/ort-prebuilt'
 env=os.environ|{'ORT_ROOT':ort,'ONNX_GENAI_ORT_LIB':ort+'/lib/libonnxruntime.1.32.0.dylib','NXRT_ORT_LIB_DIR':ort+'/lib','NXRT_REQUIRE_ORT_TESTS':'1','CARGO_INCREMENTAL':'0','CARGO_BUILD_JOBS':'1','CARGO_PROFILE_DEV_DEBUG':'0','CARGO_PROFILE_TEST_DEBUG':'0','CARGO_TARGET_DIR':'/tmp/nxrt-qmoe-main-target'}
 env['PATH']='/opt/homebrew/Caskroom/miniconda/base/bin:'+env['PATH'];rows=[]
 try:

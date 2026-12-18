@@ -46,14 +46,14 @@ citations below retain the revisions where each implementation was reviewed;
 source-bound browser/runtime receipts establish only their executed cases.
 The patch, build configuration and hashes are recorded with asset provenance.
 
-Start `onnx-genai serve MODEL` and open `http://127.0.0.1:8080/`.
+Start `nxrt serve MODEL` and open `http://127.0.0.1:8080/`.
 Node/npm and network access are not needed to build the Rust server or use its UI.
 The removed `run` REPL has no alias or migration shim. `generate`, `transcribe`,
 model inspection, profiling and command-line streaming remain available.
 
 ## API keys
 
-Authentication is optional. Start with `onnx-genai serve MODEL --api-key-file keys.txt`;
+Authentication is optional. Start with `nxrt serve MODEL --api-key-file keys.txt`;
 the UTF-8 file contains one key per line, with blank lines and lines starting
 with `#` ignored. `--api-key` accepts comma-separated CSV and may be repeated.
 The upstream environment variables `LLAMA_API_KEY` and `LLAMA_ARG_API_KEY_FILE`
@@ -1070,7 +1070,7 @@ parity. These upstream capabilities remain incomplete:
   heads are supported separately; see [SystemOne](SYSTEMONE.md).
 - Device-state/multi-sequence slot persistence; arbitrary GGUF/PEFT LoRA imports and device-fused LoRA.
 - Bare GGUF executable import supports the declared dense causal RMS/full adjacent-pair
-  RoPE/SwiGLU Native CPU profile through `onnx-genai-mobius` shared typed builders.
+  RoPE/SwiGLU Native CPU profile through `nxrt-mobius` shared typed builders.
   See [bare GGUF import](BARE_GGUF_IMPORT.md) for original Host-mapped weights,
   in-memory graph construction without conversion-cache/Disk requirements, and
   cancellation/publication boundaries. Additional architectures/tensor roles, GPU, MoE,
@@ -1201,7 +1201,7 @@ Playwright module path to save an image of the baseline chat. Coordinate this
 inference workload with other sessions using the shared host lock.
 
 For API-key onboarding, run
-`node scripts/test_llama_chat_auth.mjs /absolute/path/to/playwright/index.mjs /absolute/path/to/onnx-genai-server`
+`node scripts/test_llama_chat_auth.mjs /absolute/path/to/playwright/index.mjs /absolute/path/to/nxrt-server`
 under the same lock. This uses real Chrome and Native CPU inference to enter an
 incorrect key, retry a correct key through the UI, chat, reload the persisted
 login, and check private byte-exact replay. A fresh browser context must still

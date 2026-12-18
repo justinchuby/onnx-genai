@@ -1096,9 +1096,9 @@ pub struct PlacementConstraints {
     /// Memory budget per device (bytes). Placement must not exceed.
     pub memory_budgets: HashMap<GlobalDeviceId, u64>,
     /// Nodes that MUST be on the same device (e.g., attention Q/K/V).
-    pub colocate: Vec<Vec<onnx_runtime_ir::NodeId>>,
+    pub colocate: Vec<Vec<nxrt_ir::NodeId>>,
     /// Nodes that MUST be on a specific device (e.g., EP claims).
-    pub pin: Vec<(onnx_runtime_ir::NodeId, GlobalDeviceId)>,
+    pub pin: Vec<(nxrt_ir::NodeId, GlobalDeviceId)>,
     /// Maximum allowed communication volume (bytes) across a boundary
     /// class (e.g., "cross-node" < 1 GB per step).
     pub max_cross_boundary_bytes: Option<u64>,

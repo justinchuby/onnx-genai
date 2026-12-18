@@ -81,7 +81,7 @@ Enumerate the exact test and confirm one match before running, under the host
 lock:
 
 ```sh
-cargo test --offline --locked -p onnx-runtime-ep-cpu --lib --release \
+cargo test --offline --locked -p nxrt-ep-cpu --lib --release \
   kernels::matmul::tests::bench_generic_borrowed_columns_ab \
   -- --exact --ignored --nocapture
 ```

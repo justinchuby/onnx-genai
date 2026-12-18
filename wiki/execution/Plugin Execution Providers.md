@@ -49,8 +49,8 @@ host 在验证之后,把这个 ABI 包装为安全的 Rust 类型。
 > host 与 plugin 必须导入同一份契约定义。重新声明一份私有副本可能照样编译成功,
 > 而符号名、布局或所有权规则却互相不一致。
 
-host 与第一方 plugin 共享 `onnx-runtime-ep-api::abi::extensions`（及 C 头文件
-`crates/onnx-runtime-ep-api/include/nxrt_ep_extensions.h`）定义的 `NxrtEpExtensionsV1`
+host 与第一方 plugin 共享 `nxrt-ep-api::abi::extensions`（及 C 头文件
+`crates/nxrt-ep-api/include/nxrt_ep_extensions.h`）定义的 `NxrtEpExtensionsV1`
 扩展发现表，叠加在标准 ORT Plugin EP C ABI（`CreateEpFactories` / `ReleaseEpFactory`）之上。
 
 ## 版本化扩展表（`nxrt_ep_query_extensions_v1`）
@@ -127,8 +127,8 @@ host/版本/平台约束。
 
 - [`EP_PLUGIN_ABI.md`](../../docs/architecture/EP_PLUGIN_ABI.md)
 - [`EP_PLUGIN_EXPORT_ABI_TRUTH.md`](../../docs/ep-plugin/EP_PLUGIN_EXPORT_ABI_TRUTH.md)
-- [`onnx-runtime-ep-plugin`](../../crates/onnx-runtime-ep-plugin/src/lib.rs)
-- [`onnx-runtime-ep-api::abi::extensions`](../../crates/onnx-runtime-ep-api/src/abi/extensions.rs)
+- [`nxrt-ep-plugin`](../../crates/nxrt-ep-plugin/src/lib.rs)
+- [`nxrt-ep-api::abi::extensions`](../../crates/nxrt-ep-api/src/abi/extensions.rs)
 
 ## 相关笔记
 

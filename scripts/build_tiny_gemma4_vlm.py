@@ -12,7 +12,7 @@ autoregressive decoder ever runs:
   * ``decoder``: ``inputs_embeds -> logits + KV`` — an autoregressive decoder
     whose **prompt** input is ``inputs_embeds`` (not raw ``input_ids``).
 
-onnx-genai runs this as a ``composite`` pipeline (DESIGN.md §20): two
+nxrt runs this as a ``composite`` pipeline (DESIGN.md §20): two
 ``prompt_only`` single-pass stages (vision + fusion) feed an ``autoregressive``
 decode stage that consumes ``inputs_embeds``. The crux this fixture proves,
 that the tiny-vlm 2-model fixture does *not*, is **inputs_embeds fusion**:
@@ -143,7 +143,7 @@ def build_vision_encoder(path: Path) -> None:
         name="tiny_gemma4_vision_encoder",
     )
     save_model(
-        ir.Model(graph, ir_version=8, producer_name="onnx-genai tiny-gemma4-vlm fixture"),
+        ir.Model(graph, ir_version=8, producer_name="nxrt tiny-gemma4-vlm fixture"),
         path,
     )
 
@@ -205,7 +205,7 @@ def build_embedding(path: Path) -> None:
         name="tiny_gemma4_embedding",
     )
     save_model(
-        ir.Model(graph, ir_version=8, producer_name="onnx-genai tiny-gemma4-vlm fixture"),
+        ir.Model(graph, ir_version=8, producer_name="nxrt tiny-gemma4-vlm fixture"),
         path,
     )
 
@@ -273,7 +273,7 @@ def build_decoder(path: Path) -> None:
         name="tiny_gemma4_decoder",
     )
     save_model(
-        ir.Model(graph, ir_version=8, producer_name="onnx-genai tiny-gemma4-vlm fixture"),
+        ir.Model(graph, ir_version=8, producer_name="nxrt tiny-gemma4-vlm fixture"),
         path,
     )
 

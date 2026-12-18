@@ -172,7 +172,7 @@ jobs:
   # plain nvidia/cuda base image does NOT, which is why the earlier cuda build
   # failed with "'/opt/python/cp310-cp310/bin/python' executable doesn't exist").
   #
-  # No CUDA toolkit is installed: onnx-runtime-ep-cuda binds CUDA via cudarc's
+  # No CUDA toolkit is installed: nxrt-ep-cuda binds CUDA via cudarc's
   # `dynamic-loading` feature, so `cargo build --features cuda` needs NO nvcc /
   # toolkit and NO GPU — libcuda / cuBLASLt / nvrtc are dlopen'd at runtime. This
   # was verified by building the plugin inside this exact manylinux image with no

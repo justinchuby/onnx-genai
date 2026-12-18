@@ -139,10 +139,10 @@ not the cliff.
 
 The refusal machinery already exists and does **not** need to be built:
 
-- `CudaVmmAllocator::try_commit_span` (`crates/onnx-runtime-cuda-memory/src/vmm_allocator.rs`)
+- `CudaVmmAllocator::try_commit_span` (`crates/nxrt-cuda-memory/src/vmm_allocator.rs`)
   already enforces `max_additional_mapped_bytes` and returns a refusal `MemoryError`.
 - The memory governor already grants/refuses a `MappedAllowance` per tier (G3 refusal,
-  `crates/onnx-runtime-memory-governor/src/lib.rs`).
+  `crates/nxrt-memory-governor/src/lib.rs`).
 - The device VRAM tier is already measured honestly —
   `engine/governor.rs::device_vram_capacity` → `FixedCapacity::new(total, free)` — so `free` is in
   hand.

@@ -1,6 +1,6 @@
 import os,subprocess,pathlib,json,hashlib,shutil,statistics,math
 root=pathlib.Path('/tmp/nxrt-compact-wire-grants');os.chdir(root);raw=pathlib.Path('/tmp/nxrt-neon-nt-operators');raw.mkdir(exist_ok=True)
-env=os.environ.copy();env.update(CARGO_TARGET_DIR='/tmp/nxrt-erf-nan-target',CARGO_INCREMENTAL='0',ORT_ROOT='/Users/justinc/Documents/GitHub/onnx-genai/target/debug/build/onnx-genai-ort-sys-14a8134a15d047e2/out/ort-prebuilt',RAYON_NUM_THREADS='1',ONNX_GENAI_HOST_ALLOC_CACHE_FLOOR_BYTES='1048576',ONNX_GENAI_MLAS_THREADPOOL_THREADS='1')
+env=os.environ.copy();env.update(CARGO_TARGET_DIR='/tmp/nxrt-erf-nan-target',CARGO_INCREMENTAL='0',ORT_ROOT='/Users/justinc/Documents/GitHub/nxrt/target/debug/build/onnx-genai-ort-sys-14a8134a15d047e2/out/ort-prebuilt',RAYON_NUM_THREADS='1',ONNX_GENAI_HOST_ALLOC_CACHE_FLOOR_BYTES='1048576',ONNX_GENAI_MLAS_THREADPOOL_THREADS='1')
 def git(*a):return subprocess.check_output(['git',*a],text=True).strip()
 def sha(b):return hashlib.sha256(b).hexdigest()
 head=git('rev-parse','HEAD');base='bb1b14cf3f564e7b41ac6b5cc30df19a77b0105c';assert not git('status','--porcelain');saved={p:(root/p).read_bytes() for p in git('diff','--name-only',base,head).splitlines()}

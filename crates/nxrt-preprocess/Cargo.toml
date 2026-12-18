@@ -1,0 +1,29 @@
+[package]
+name = "nxrt-preprocess"
+description = "Native image and audio preprocessing for ONNX generative AI models"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords = ["onnx", "inference", "image", "audio"]
+categories = ["science", "multimedia"]
+
+[dependencies]
+anyhow = { workspace = true }
+hound = { workspace = true }
+symphonia = { workspace = true }
+nxrt-symphonia-ogg = { workspace = true }
+nxrt-symphonia-isomp4 = { workspace = true }
+nxrt-symphonia-mkv = { workspace = true }
+symphonia-opus = { workspace = true }
+image = { workspace = true, features = ["jpeg", "png"] }
+nxrt-metadata = { workspace = true }
+rustfft = { workspace = true }
+serde = { workspace = true }
+serde_yaml = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }
+
+[lints]
+workspace = true

@@ -24,14 +24,14 @@ pointing to an absent file. Commands used the shared Darwin lock, two Cargo
 jobs, incremental off, dev/test debug information off, an isolated target and
 offline Cargo.
 
-- `cargo test -p onnx-runtime-optimizer --lib softmax_first_expand:: --offline -- --test-threads=1`:
+- `cargo test -p nxrt-optimizer --lib softmax_first_expand:: --offline -- --test-threads=1`:
   3 passed. Covers affine/packed/mixed banks with static, zero and symbolic rows,
   exact source/output identity, lexical capture, unsupported geometry/imports
   without mutation, and ONNX encode/load-IR roundtrips.
-- `cargo test -p onnx-runtime-ep-cpu --lib partition_preparation --offline -- --test-threads=1`:
+- `cargo test -p nxrt-ep-cpu --lib partition_preparation --offline -- --test-threads=1`:
   4 passed, including Cached-only expansion before grouped preparation and
   unchanged ordinary pass ordering.
-- `cargo test -p onnx-runtime-session --lib cache_selection:: --offline -- --include-ignored --test-threads=1`:
+- `cargo test -p nxrt-session --lib cache_selection:: --offline -- --include-ignored --test-threads=1`:
   37 passed, none ignored, including 6 actual MLX tests. New authored source
   cases cover warm target execution and CPU misses, dynamic/zero/large rows,
   NaN/zero probabilities, failure/retry, and Q4/Q4, Q4/affine, affine/Q4 and
@@ -39,7 +39,7 @@ offline Cargo.
   is first produced by actual ordinary Native preparation; placement then
   uses its automatic provider passes, not a test-side expansion.
 - Strict Clippy for optimizer, CPU EP and session libraries/tests passed:
-  `cargo clippy -p onnx-runtime-optimizer -p onnx-runtime-ep-cpu -p onnx-runtime-session --lib --tests --offline -- -D warnings`.
+  `cargo clippy -p nxrt-optimizer -p nxrt-ep-cpu -p nxrt-session --lib --tests --offline -- -D warnings`.
   This also fixed a test-only `manual_is_multiple_of` warning left by #3171;
   the parity predicate is unchanged.
 - Rustfmt and `git diff --check` passed.

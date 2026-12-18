@@ -58,10 +58,10 @@
 #    The portable test matrix covers Windows; this script covers "not macOS."
 # 4. The aarch64 pass needs a cross toolchain, not just a rustup target:
 #    ort-sys runs bindgen against onnxruntime_c_api.h for the target (so clang
-#    needs arm64 libc headers) and onnx-runtime-cpuinfo's cmake build script
+#    needs arm64 libc headers) and nxrt-cpuinfo's cmake build script
 #    compiles C for the target.  ubuntu-latest ships neither, so the workflow
 #    installs gcc-aarch64-linux-gnu and libc6-dev-arm64-cross.  Without them
-#    the pass drops to the FFI-free subset — which excludes onnx-runtime-ep-cpu
+#    the pass drops to the FFI-free subset — which excludes nxrt-ep-cpu
 #    and therefore cannot see the bug class this was written for — so the drop
 #    is printed loudly, and on CI ($CI set) it is a hard failure instead.
 #
@@ -81,31 +81,31 @@ ARCH_TARGET="aarch64-unknown-linux-gnu"
 # tree contains no ort-sys/CUDA dependency that needs a native toolchain.
 # Keep this native package list aligned with the offline CI lane.
 CRATES_FULL=(
-    onnx-genai-metadata
-    onnx-genai-kv
-    onnx-genai-runtime-config
-    onnx-genai-scheduler
-    onnx-runtime-protocol-trace
-    onnx-runtime-ep-api
-    onnx-runtime-ep-cpu
-    onnx-runtime-ir
-    onnx-runtime-optimizer
-    onnx-runtime-loader
-    onnx-runtime-shape-inference
-    onnx-runtime-quantization
-    onnx-runtime-tracer
-    onnx-runtime-session
-    onnx-genai-preprocess
+    nxrt-metadata
+    nxrt-kv
+    nxrt-runtime-config
+    nxrt-scheduler
+    nxrt-protocol-trace
+    nxrt-ep-api
+    nxrt-ep-cpu
+    nxrt-ir
+    nxrt-optimizer
+    nxrt-loader
+    nxrt-shape-inference
+    nxrt-quantization
+    nxrt-tracer
+    nxrt-session
+    nxrt-preprocess
     onnx-std
-    onnx-genai-router
-    onnx-runtime-memory
-    onnx-runtime-cpuinfo
-    onnx-runtime-eager
-    onnx-runtime-capi
-    onnx-runtime-dlpack
-    onnx-runtime-comm
+    nxrt-router
+    nxrt-memory
+    nxrt-cpuinfo
+    nxrt-eager
+    nxrt-capi
+    nxrt-dlpack
+    nxrt-comm
     onnx-std-python
-    onnx-runtime-hostmon
+    nxrt-hostmon
 )
 
 # Subset that compiles without ort-sys or cmake-based build scripts.
@@ -114,30 +114,30 @@ CRATES_FULL=(
 # without installing a Linux sysroot.
 #
 # Excluded from the full set:
-#   onnx-runtime-ep-api, onnx-runtime-ep-cpu — depend on onnx-runtime-ort-sys
-#   onnx-runtime-session, onnx-runtime-capi  — depend on onnx-runtime-ort-sys
-#   onnx-runtime-eager                       — depends on onnx-runtime-ort-sys
-#   onnx-runtime-cpuinfo                     — cmake build script needs gcc
+#   nxrt-ep-api, nxrt-ep-cpu — depend on nxrt-ort-sys
+#   nxrt-session, nxrt-capi  — depend on nxrt-ort-sys
+#   nxrt-eager                       — depends on nxrt-ort-sys
+#   nxrt-cpuinfo                     — cmake build script needs gcc
 CRATES_NO_FFI=(
-    onnx-genai-metadata
-    onnx-genai-kv
-    onnx-genai-runtime-config
-    onnx-genai-scheduler
-    onnx-runtime-protocol-trace
-    onnx-runtime-ir
-    onnx-runtime-optimizer
-    onnx-runtime-loader
-    onnx-runtime-shape-inference
-    onnx-runtime-quantization
-    onnx-runtime-tracer
-    onnx-genai-preprocess
+    nxrt-metadata
+    nxrt-kv
+    nxrt-runtime-config
+    nxrt-scheduler
+    nxrt-protocol-trace
+    nxrt-ir
+    nxrt-optimizer
+    nxrt-loader
+    nxrt-shape-inference
+    nxrt-quantization
+    nxrt-tracer
+    nxrt-preprocess
     onnx-std
-    onnx-genai-router
-    onnx-runtime-memory
-    onnx-runtime-dlpack
-    onnx-runtime-comm
+    nxrt-router
+    nxrt-memory
+    nxrt-dlpack
+    nxrt-comm
     onnx-std-python
-    onnx-runtime-hostmon
+    nxrt-hostmon
 )
 
 # ─── Target installation ───────────────────────────────────────────────────
@@ -163,7 +163,7 @@ if [ "$HOST_OS" = "Linux" ]; then
     CRATES=("${CRATES_FULL[@]}")
     SCOPE_NOTE="full offline set (native target)"
     # Same-OS cross, so no foreign sysroot is needed and every pure-Rust crate
-    # still checks.  onnx-runtime-cpuinfo is the exception: its cmake build
+    # still checks.  nxrt-cpuinfo is the exception: its cmake build
     # script compiles C *for the target*, so it needs an aarch64 cross gcc.
     # It has arch-gated Rust of its own (src/lib.rs:129, :144), so include it
     # whenever the toolchain is there and say so plainly when it is not.
@@ -187,7 +187,7 @@ if [ "$HOST_OS" = "Linux" ]; then
         exit 2
     else
         ARCH_CRATES=("${CRATES_NO_FFI[@]}")
-        ARCH_SKIPPED="onnx-runtime-ep-cpu and the other ort-sys/cmake crates"
+        ARCH_SKIPPED="nxrt-ep-cpu and the other ort-sys/cmake crates"
         ARCH_SKIP_HINT="Install gcc-aarch64-linux-gnu and libc6-dev-arm64-cross to check them; CI does. Until then this pass cannot see arch-gating bugs in the CPU kernels, which is the main thing it is for."
         ARCH_SCOPE_NOTE="FFI-free subset (no aarch64 cross toolchain)"
     fi
@@ -200,10 +200,10 @@ else
     SCOPE_NOTE="FFI-free subset (ort-sys/cpuinfo excluded — CI covers the full set)"
     ARCH_CRATES=("${CRATES_NO_FFI[@]}")
     ARCH_SCOPE_NOTE="$SCOPE_NOTE"
-    ARCH_SKIPPED="onnx-runtime-ep-cpu and the other FFI crates"
+    ARCH_SKIPPED="nxrt-ep-cpu and the other FFI crates"
     ARCH_SKIP_HINT="Same limitation as the OS pass above; CI (Linux) checks them."
     echo "⚠  Running on $HOST_OS — scoping to crates without FFI build scripts."
-    echo "   To check onnx-runtime-ep-cpu locally, install a Linux sysroot or"
+    echo "   To check nxrt-ep-cpu locally, install a Linux sysroot or"
     echo "   rely on CI (ubuntu-latest) where this script runs the full set."
     echo ""
 fi
@@ -213,7 +213,7 @@ fi
 # `git worktree add` does not populate submodules, and neither does a clone
 # without `--recurse-submodules`.  Every agent on this repo works from a
 # worktree, so this is on almost everyone's path, repeatedly.
-# onnx-runtime-cpuinfo's build script then hands an empty directory to cmake,
+# nxrt-cpuinfo's build script then hands an empty directory to cmake,
 # which reports a missing CMakeLists.txt inside a third-party vendor tree and
 # never says "submodule" — classifying that as environmental rather than a
 # code or toolchain break has cost a full benchmark validation-matrix re-run
@@ -230,11 +230,11 @@ fi
 #
 # Checked against both crate lists because the two passes select scope
 # independently: on a Linux host without the aarch64 cross toolchain the OS
-# pass includes onnx-runtime-cpuinfo while the arch pass does not.
+# pass includes nxrt-cpuinfo while the arch pass does not.
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-CPUINFO_VENDOR="crates/onnx-runtime-cpuinfo/vendor/cpuinfo"
+CPUINFO_VENDOR="crates/nxrt-cpuinfo/vendor/cpuinfo"
 
-if printf '%s\n' "${CRATES[@]}" "${ARCH_CRATES[@]}" | grep -qx onnx-runtime-cpuinfo; then
+if printf '%s\n' "${CRATES[@]}" "${ARCH_CRATES[@]}" | grep -qx nxrt-cpuinfo; then
     # The same two files the crate's build script requires: cmake opens the
     # first, bindgen parses the second.  A tree with only one of them fails
     # later and just as opaquely, so both are named.
@@ -249,7 +249,7 @@ if printf '%s\n' "${CRATES[@]}" "${ARCH_CRATES[@]}" | grep -qx onnx-runtime-cpui
         echo "  missing:   ${CPUINFO_MISSING[*]}" >&2
         echo "" >&2
         echo "  'git worktree add' does not populate submodules, and neither" >&2
-        echo "  does a clone without --recurse-submodules.  onnx-runtime-cpuinfo" >&2
+        echo "  does a clone without --recurse-submodules.  nxrt-cpuinfo" >&2
         echo "  is in scope for this run, so cmake would fail on a missing" >&2
         echo "  CMakeLists.txt in a third-party directory without ever" >&2
         echo "  mentioning submodules." >&2

@@ -1,5 +1,5 @@
 //! Public APIs required by registry-only nxrt engine consumers.
-use onnx_genai_llguidance::{
+use nxrt_llguidance::{
     api::{ParserLimits, TopLevelGrammar},
     toktrie::{ApproximateTokEnv, InferenceCapabilities, TokEnv, TokRxInfo, TokTrie},
     GrammarBuilder, JsonCompileOptions, Matcher, ParserFactory, RootObjectKeyPolicy,
@@ -133,7 +133,7 @@ fn catalog_factory() -> ParserFactory {
 }
 
 fn parameter_catalog(schemas: &[Value]) -> TopLevelGrammar {
-    use onnx_genai_llguidance::api::GrammarWithLexer;
+    use nxrt_llguidance::api::GrammarWithLexer;
     let alternatives = (0..schemas.len())
         .map(|index| format!("\"selector_{index}:\" @parameter_{index}"))
         .collect::<Vec<_>>()
@@ -163,7 +163,7 @@ fn catalog_accepts(factory: &ParserFactory, catalog: TopLevelGrammar, text: &str
 
 #[test]
 fn named_json_catalog_preserves_false_roots_without_admitting_dummy_text() {
-    use onnx_genai_llguidance::api::GrammarRootStatus::{Compiled, NoInstances};
+    use nxrt_llguidance::api::GrammarRootStatus::{Compiled, NoInstances};
     let schemas = [
         json!(false),
         json!({"type":"object","additionalProperties":false,"minProperties":1}),
@@ -269,7 +269,7 @@ fn named_json_catalog_does_not_hide_invalid_policy_schema_or_resource_errors() {
 
 #[test]
 fn named_json_catalog_uses_one_cumulative_symbol_budget_without_retry() {
-    use onnx_genai_llguidance::api::GrammarInit;
+    use nxrt_llguidance::api::GrammarInit;
     let schema = json!({"type":"object","properties":{"a":{"type":"integer"},"b":{"type":"string"}},"required":["a","b"],"additionalProperties":false});
     let single = parameter_catalog(std::slice::from_ref(&schema));
     let pair = parameter_catalog(&[schema.clone(), schema]);
@@ -296,7 +296,7 @@ fn named_json_catalog_uses_one_cumulative_symbol_budget_without_retry() {
 
 #[test]
 fn named_json_catalog_distinguishes_optional_false_definition_from_required_root() {
-    use onnx_genai_llguidance::api::GrammarRootStatus::{Compiled, NoInstances};
+    use nxrt_llguidance::api::GrammarRootStatus::{Compiled, NoInstances};
     let optional =
         json!({"type":"object","properties":{"x":{"$ref":"#/$defs/N"}},"$defs":{"N":false}});
     let mut required = optional.clone();
@@ -330,7 +330,7 @@ fn named_json_catalog_distinguishes_optional_false_definition_from_required_root
 
 #[test]
 fn named_json_catalog_recursive_definitions_require_a_finite_base() {
-    use onnx_genai_llguidance::api::GrammarRootStatus::{Compiled, NoInstances};
+    use nxrt_llguidance::api::GrammarRootStatus::{Compiled, NoInstances};
     let no_base = json!({"$defs":{"N":{"type":"array","minItems":1,"items":{"$ref":"#/$defs/N"}}},"$ref":"#/$defs/N"});
     let with_base = json!({"$defs":{"N":{"anyOf":[{"const":null},{"type":"array","minItems":1,"items":{"$ref":"#/$defs/N"}}]}},"$ref":"#/$defs/N"});
     let schemas = [no_base, with_base];
@@ -362,7 +362,7 @@ fn named_json_catalog_recursive_definitions_require_a_finite_base() {
 
 #[test]
 fn named_json_catalog_empty_roots_do_not_hide_later_errors_or_refund_spent_symbols() {
-    use onnx_genai_llguidance::api::GrammarInit;
+    use nxrt_llguidance::api::GrammarInit;
     for schemas in [
         vec![json!(false), json!({"$ref":"#/$defs/missing"})],
         vec![json!(false), json!({"type":"invalid-json-type"})],
@@ -402,7 +402,7 @@ fn named_json_catalog_empty_roots_do_not_hide_later_errors_or_refund_spent_symbo
 
 #[test]
 fn root_control_optional_false_reference_preserves_valid_empty_object() {
-    use onnx_genai_llguidance::api::GrammarRootStatus;
+    use nxrt_llguidance::api::GrammarRootStatus;
     let schemas = [
         json!({"type":"object","properties":{"x":{"$ref":"#/$defs/N"}},"additionalProperties":false,"$defs":{"N":false}}),
         json!({"type":"object","properties":{"x":{"$ref":"#/$defs/N"}},"required":["x"],"additionalProperties":false,"$defs":{"N":false}}),
@@ -455,7 +455,7 @@ fn root_control_an_empty_root_does_not_hide_a_later_invalid_schema() {
 
 #[test]
 fn named_json_catalog_preserves_outer_token_limit_like_serialized_creation() {
-    use onnx_genai_llguidance::api::StopReason;
+    use nxrt_llguidance::api::StopReason;
     let factory = catalog_factory();
     for limit in [0, 1, 2] {
         let mut catalog = parameter_catalog(&[json!({"const":42})]);

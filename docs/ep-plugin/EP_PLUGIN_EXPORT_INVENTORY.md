@@ -19,13 +19,13 @@ grep -rn "impl ExecutionProvider" crates/
 Results (non-test, non-mock):
 | Location | Type |
 |---|---|
-| `crates/onnx-runtime-ep-cpu/src/provider.rs:118` | **Production EP** — CpuExecutionProvider |
-| `crates/onnx-runtime-ep-cuda/src/provider.rs:513` | **Production EP** — CudaExecutionProvider |
-| `crates/onnx-runtime-ep-api/src/abi/mod.rs:160` | Inbound adapter — LegacyOrtEp (wraps incoming plugin .so) |
-| `crates/onnx-runtime-session/src/plugin_provider.rs:72` | Inbound bridge — PluginExecutionProvider (legacy ORT subgraph dispatch) |
+| `crates/nxrt-ep-cpu/src/provider.rs:118` | **Production EP** — CpuExecutionProvider |
+| `crates/nxrt-ep-cuda/src/provider.rs:513` | **Production EP** — CudaExecutionProvider |
+| `crates/nxrt-ep-api/src/abi/mod.rs:160` | Inbound adapter — LegacyOrtEp (wraps incoming plugin .so) |
+| `crates/nxrt-session/src/plugin_provider.rs:72` | Inbound bridge — PluginExecutionProvider (legacy ORT subgraph dispatch) |
 
 **Non-EPs excluded from inventory:**
-- `crates/onnx-runtime-eager/` — orchestrator/dispatcher that holds `Vec<Arc<dyn ExecutionProvider>>`; implements no EP itself.
+- `crates/nxrt-eager/` — orchestrator/dispatcher that holds `Vec<Arc<dyn ExecutionProvider>>`; implements no EP itself.
 - `../onnxruntime-mlx` — no such sibling directory exists in this workspace. No Metal/MLX EP reference found.
 
 **Production EPs subject to this inventory: 2** — CPU and CUDA.
@@ -34,28 +34,28 @@ Results (non-test, non-mock):
 
 ## 2. Inventory Table
 
-### 2.1 `onnx-runtime-ep-cpu` — `CpuExecutionProvider`
+### 2.1 `nxrt-ep-cpu` — `CpuExecutionProvider`
 
 | Field | Detail |
 |---|---|
-| **Crate / path** | `crates/onnx-runtime-ep-cpu/src/` |
+| **Crate / path** | `crates/nxrt-ep-cpu/src/` |
 | **`impl ExecutionProvider`?** | Yes — `src/provider.rs:118` |
 | **Trait methods — required** | `name` ✅ (returns `"cpu_ep"`), `device_type` ✅ (Cpu), `device_id` ✅ (CPU:0), `initialize` ✅ (sets Rayon decode budget), `shutdown` ✅, `supports_op` ✅ (registry-keyed, opset-aware, actionable declines), `get_kernel` ✅ (registry lookup → factory.create), `allocate` ✅ (via `DeviceAllocator` seam, power-of-two alignment check), `deallocate` ✅ (cross-device guard, borrowed-buffer no-op), `copy` ✅ (bounds-checked `copy_nonoverlapping`), `copy_async` ✅ (synchronous; returns `Fence::signalled()`), `sync` ✅ (no-op, correct for CPU) |
 | **Trait methods — optional overrides** | `custom_passes` ✅ (`cpu_optimization_passes()`); `with_memory` constructor allows swappable allocator backing |
 | **Methods left to trait default** | `page_lazy_weight`, `prefetch_lazy_weight`, `wait_fence`, `record_compute_fence`, `copy_wait_fence`, `device_argmax_supported` (→`false`), `begin/end/abort_device_graph_capture` (→ err), `replay_device_graph*`, `reset_device_graph`, `check_device_capture_error`, `as_ort_plugin` (→ `None`), `context_source_keys`; `decommit_allocation_range` now returns actionable unsupported because CPU/eager memory has no `VirtualBacking` |
 | **Any `todo!()`/`unimplemented!`/stubs?** | **None found.** Every method either does real work or is an intentionally correct no-op or default decline. |
 | **Op coverage** | **166 entries** registered in `src/kernels/mod.rs` (verified with `grep -c "reg.register"` → 166). Domains: standard ONNX (`""`, opset-versioned: MatMul, Gemm, Softmax, LayerNorm, GatherND, Reshape, Cast, Conv, …), `com.microsoft` (MatMulNBits, QMoE, GatherBlockQuantized, FusedGemm, MultiHeadAttention, GQA, SkipSimplifiedLayerNorm, CausalConvWithState, RotaryEmbedding, …), `pkg.nxrt._private` (BlockQuantizedMatMul, BlockQuantizedMoE, IndexShare, VarlenAttention, PackedVarlenAttention, CompressedSparseAttention, …). |
-| **Device / memory model** | Host-only. Buffers are `malloc`/`free` via `onnx_runtime_memory_api::HostAllocator` (swappable). All pointers are dereferenceable host pointers. No streams, no device context, no fences at runtime. |
+| **Device / memory model** | Host-only. Buffers are `malloc`/`free` via `nxrt_memory_api::HostAllocator` (swappable). All pointers are dereferenceable host pointers. No streams, no device context, no fences at runtime. |
 | **Build deps** | Native CPU kernels; no MLAS dependency or feature. The build still uses `cc` for native C support, so it is not a pure-Rust build. No CUDA toolkit. |
-| **Readiness for outbound ORT plugin export** | ✅ **DONE (M1+M2)** — exported via `export_ep_factories!` macro in `crates/onnx-runtime-ep-cpu-plugin/`. The `as_ort_plugin()` hook in `provider.rs` still returns `None` (not used); the export path goes through the plugin cdylib crate, not through the trait hook. 23 ORT conformance tests pass including f16/bf16; dtype-aware capability claiming wired. |
+| **Readiness for outbound ORT plugin export** | ✅ **DONE (M1+M2)** — exported via `export_ep_factories!` macro in `crates/nxrt-ep-cpu-plugin/`. The `as_ort_plugin()` hook in `provider.rs` still returns `None` (not used); the export path goes through the plugin cdylib crate, not through the trait hook. 23 ORT conformance tests pass including f16/bf16; dtype-aware capability claiming wired. |
 
 ---
 
-### 2.2 `onnx-runtime-ep-cuda` — `CudaExecutionProvider`
+### 2.2 `nxrt-ep-cuda` — `CudaExecutionProvider`
 
 | Field | Detail |
 |---|---|
-| **Crate / path** | `crates/onnx-runtime-ep-cuda/src/` |
+| **Crate / path** | `crates/nxrt-ep-cuda/src/` |
 | **`impl ExecutionProvider`?** | Yes — `src/provider.rs:513` |
 | **Trait methods — required** | `name` ✅ (returns `"cuda_ep"`), `device_type` ✅ (Cuda), `device_id` ✅ (CUDA:ordinal), `initialize` ✅ (binds CUDA context), `shutdown` ✅, `supports_op` ✅ (same registry-keyed pattern as CPU; actionable declines), `get_kernel` ✅ (registry lookup → factory.create), `allocate` ✅ (the built-in VMM arena, or an injected allocator when one was supplied at construction via `CudaProviderConfig::memory`; there is no built-in eager `cuMemAlloc` path since #1186 Phase 7), `deallocate` ✅ (cross-device guard, borrowed no-op), `copy` ✅ (dtod with size check), `copy_async` ✅ (htod/dtod on dedicated transfer stream, returns real `Fence`), `sync` ✅ (`runtime.synchronize()` at `provider.rs:1500`) |
 | **Trait methods — real overrides beyond required** | `capabilities` ✅ (advertises nxrt weight-paging when offload enabled), `page_lazy_weight` ✅ (LRU residency cache page-in), `wait_fence` ✅ (compute stream wait), `record_compute_fence` ✅ (WAR fence), `copy_wait_fence` ✅, `copy_from_host/copy_from_host_at/copy_to_host` ✅, `device_argmax_supported` ✅ (→ `true`), `device_argmax` ✅ (CUDA kernel), `begin/end/abort_device_graph_capture` ✅, `replay_device_graph/replay_device_graph_segment` ✅, `reset_device_graph` ✅, `check_device_capture_error` ✅, `allocate_committed`, `commit_allocation_range/ranges`, `decommit_allocation_range`, `allocation_committed_bytes`, `allocate_with_mapped_growth`, `commit_allocation_ranges_with_mapped_growth`, `mapped_bytes_for_allocation*`, `deallocate_with_unmapped`, `prepare_mapped_growth`, `release_mapped_growth`, `commits_on_demand`, `set_weight_residency_budget`, `adopt_memory_governor`, `custom_passes` |
@@ -64,7 +64,7 @@ Results (non-test, non-mock):
 | **Op coverage** | **109 entries** registered in `src/kernels/mod.rs` (verified with `grep -c "reg.register"` → 109). Covers MatMul, GEMM, custom attention, fused ops, quantized matmul, MoE, activation, norm, element-wise, rotary embedding, etc. — subset of CPU EP coverage. |
 | **Device / memory model** | Device buffers (CUDA device-virtual pointers, not host-dereferenceable). Separate compute stream + transfer stream for async weight paging. CUDA events as `Fence`. Optional VMM arena (physical granule mapping). Memory governor integration. cuBLASLt for GEMM. cuDNN for attention. |
 | **Build deps** | CUDA toolkit ≥ 12.6, cuBLAS, cuDNN, `cudarc`. Does **not** build without CUDA toolkit. Cannot use `--no-default-features` and still compile this crate. |
-| **Readiness for outbound ORT plugin export** | **HARDWARE-VALIDATED (core path)** — PR #832 registered `onnx-runtime-ep-cuda-plugin` with ORT on an NVIDIA H200, discovered 8× `cuda_ep` devices, and executed single- and multi-node graphs on-device with correct results. The four implementation defects (B1–B4) are resolved. It still fails closed by design (zero factories when no GPU is available). Issue #768 now tracks only the residual items in `docs/execution/CUDA_EP_STATUS.md` §7. |
+| **Readiness for outbound ORT plugin export** | **HARDWARE-VALIDATED (core path)** — PR #832 registered `nxrt-ep-cuda-plugin` with ORT on an NVIDIA H200, discovered 8× `cuda_ep` devices, and executed single- and multi-node graphs on-device with correct results. The four implementation defects (B1–B4) are resolved. It still fails closed by design (zero factories when no GPU is available). Issue #768 now tracks only the residual items in `docs/execution/CUDA_EP_STATUS.md` §7. |
 
 ---
 
@@ -72,9 +72,9 @@ Results (non-test, non-mock):
 
 | Crate | Why excluded |
 |---|---|
-| `onnx-runtime-eager` | Orchestrator; holds `Vec<Arc<dyn ExecutionProvider>>` (`lib.rs:67`). Dispatches to EPs, is not one. |
-| `LegacyOrtEp` (`onnx-runtime-ep-api/src/abi/mod.rs:160`) | **Inbound** adapter: loads an existing ORT plugin `.so` via `CreateEpFactories` and wraps it as a Rust `ExecutionProvider`. Direction is wrong for outbound export. |
-| `PluginExecutionProvider` (`onnx-runtime-session/src/plugin_provider.rs:72`) | **Inbound** bridge: claims subgraphs for a loaded plugin EP and delegates unclaimed ops to an embedded CPU EP. Not an in-repo EP to export. |
+| `nxrt-eager` | Orchestrator; holds `Vec<Arc<dyn ExecutionProvider>>` (`lib.rs:67`). Dispatches to EPs, is not one. |
+| `LegacyOrtEp` (`nxrt-ep-api/src/abi/mod.rs:160`) | **Inbound** adapter: loads an existing ORT plugin `.so` via `CreateEpFactories` and wraps it as a Rust `ExecutionProvider`. Direction is wrong for outbound export. |
+| `PluginExecutionProvider` (`nxrt-session/src/plugin_provider.rs:72`) | **Inbound** bridge: claims subgraphs for a loaded plugin EP and delegates unclaimed ops to an embedded CPU EP. Not an in-repo EP to export. |
 | `onnxruntime-mlx` | Does not exist in this workspace. No reference found. |
 
 ### 3.1 Phase-2 decommit contract migration (#1186)
@@ -97,7 +97,7 @@ result. Ordinary whole-allocation release is unchanged and remains on
 
 ### Q1: Best first candidate for end-to-end ORT plugin-EP ABI export
 
-**Answer: `onnx-runtime-ep-cpu` confirms Justin's prior.**
+**Answer: `nxrt-ep-cpu` confirms Justin's prior.**
 
 Evidence:
 - **Trait completeness:** Every required `ExecutionProvider` method is real and tested. No `todo!()`. No stubs. The CUDA EP has one real stub (`prefetch_lazy_weight`) and substantially more per-method complexity.
@@ -112,7 +112,7 @@ Evidence:
 
 | Concern | Evidence |
 |---|---|
-| `CreateEpFactories` export symbol + `OrtEpFactory` struct layout | ABI fixture at `crates/onnx-runtime-ep-api/tests/fixtures/legacy_plugin_stub.c` defines the canonical shape (name, vendor, get_supported_devices, create_ep, release_ep, ort_version_supported) |
+| `CreateEpFactories` export symbol + `OrtEpFactory` struct layout | ABI fixture at `crates/nxrt-ep-api/tests/fixtures/legacy_plugin_stub.c` defines the canonical shape (name, vendor, get_supported_devices, create_ep, release_ep, ort_version_supported) |
 | `EpConfig` → key-value pair serialization | `crate::provider::EpConfig.options: HashMap<String, String>` is already format-agnostic |
 | Error → `OrtStatus` conversion | `EpError` to machine-parseable code + message (existing `abi/mod.rs` already does this for inbound; same logic inverted for outbound) |
 | `KernelMatch` → capability response | Shared accept/decline wire format |
@@ -137,7 +137,7 @@ Evidence:
 
 | Gap | Evidence | Severity | M1+M2 status |
 |---|---|---|---|
-| `as_ort_plugin()` returns `None` by default; no EP overrides it | `provider.rs:942–944` | ~~Blocking~~ | ✅ **Resolved.** Export goes through `export_ep_factories!` macro in `onnx-runtime-ep-cpu-plugin`; the trait hook is not used. |
+| `as_ort_plugin()` returns `None` by default; no EP overrides it | `provider.rs:942–944` | ~~Blocking~~ | ✅ **Resolved.** Export goes through `export_ep_factories!` macro in `nxrt-ep-cpu-plugin`; the trait hook is not used. |
 | `OrtPluginExport` struct carries only `register_symbol: String` | `provider.rs:309–313` | ~~Blocking~~ | ✅ **Resolved.** CPU EP export path does not use `OrtPluginExport`. The plugin cdylib is authoritative. |
 | No method for `GetSupportedDevices` (ORT lifecycle step 1) | Absent from trait | **Gap** | ✅ Resolved — `factory.rs` + `device.rs` implement `GetSupportedDevices` in the plugin adapter. |
 | No method for capability-claim graph walk (ORT lifecycle step 2: `GetCapabilities`) | The inbound direction is handled by `abi/mod.rs`'s subgraph claim code; the outbound direction has no trait method | **Gap** | ✅ Resolved — `ep.rs` implements `GetCapability` by calling `supports_op`/`supports_node` through the `ShapeInference` filter. |
@@ -160,8 +160,8 @@ Evidence:
 | Location | What it looks like | What it really is | Status |
 |---|---|---|---|
 | `provider.rs:309–313` (`OrtPluginExport`) | A named struct suggesting "this EP exports as an ORT plugin" | A marker with only a `register_symbol: String` field. No C function pointers. No factory wiring. | ✅ Not the export path. CPU EP uses `export_ep_factories!` macro in plugin cdylib. CUDA EP still has no working export. |
-| `crates/onnx-runtime-ep-cuda/src/provider.rs:564–573` (`prefetch_lazy_weight`) | A method on the CUDA EP trait impl | Body is `let _ = (self, key, weight, source); Ok(false)`. Returns "no prefetch enqueued" unconditionally. Disables double-buffer prefetch for CUDA weight paging even when offload is enabled. Deckard decision: deferred to post-Phase-2a. | 🔴 Still a stub. No change. |
-| `as_ort_plugin()` default in both real EPs | Trait method exists, EPs appear to have a path to export | Default returns `None`; neither EP overrides it. | ✅ CPU EP export is done via plugin cdylib. CUDA EP export is incomplete — `onnx-runtime-ep-cuda-plugin` exists as scaffold only. |
+| `crates/nxrt-ep-cuda/src/provider.rs:564–573` (`prefetch_lazy_weight`) | A method on the CUDA EP trait impl | Body is `let _ = (self, key, weight, source); Ok(false)`. Returns "no prefetch enqueued" unconditionally. Disables double-buffer prefetch for CUDA weight paging even when offload is enabled. Deckard decision: deferred to post-Phase-2a. | 🔴 Still a stub. No change. |
+| `as_ort_plugin()` default in both real EPs | Trait method exists, EPs appear to have a path to export | Default returns `None`; neither EP overrides it. | ✅ CPU EP export is done via plugin cdylib. CUDA EP export is incomplete — `nxrt-ep-cuda-plugin` exists as scaffold only. |
 
 **Nothing found that claims op support it does not have.** Both `supports_op` implementations guard unsupported paths with actionable `deny!()` calls. The `registry.supports(...)` check in both EPs is the single authoritative gate. No silent fallback, no fake `Supported` return.
 
@@ -171,11 +171,11 @@ Evidence:
 
 | EP | Crate | `impl EP`? | `todo!`/stubs | Op registrations | Memory model | Build deps | ORT export readiness |
 |---|---|---|---|---|---|---|---|
-| **CpuExecutionProvider** | `onnx-runtime-ep-cpu` | Yes (`provider.rs:118`) | None | **166** | Host-only, `malloc`/`free` | Rust + native C support (no MLAS) | ✅ **DONE (M1+M2)** — `onnx-runtime-ep-cpu-plugin` is a working ORT plugin EP; 23 conformance tests pass including f16/bf16; dtype-aware capability claiming via `GetKernelRegistry` |
-| **CudaExecutionProvider** | `onnx-runtime-ep-cuda` | Yes (`provider.rs:513`) | `prefetch_lazy_weight` stub | **109** | Device pointers, streams, VMM | CUDA ≥ 12.6 at runtime (dynamic-loading build, no build-time dep) | 🟢 **H200-VALIDATED (#832)** — `onnx-runtime-ep-cuda-plugin` loads in ORT on an H200 and executes graphs on-device; it still fails closed (zero factories) without a GPU. All four implementation defects (B1–B4) are resolved. #768 tracks the residual items in `docs/execution/CUDA_EP_STATUS.md` §7. |
-| LegacyOrtEp | `onnx-runtime-ep-api` | Yes (inbound only) | — | — | Inbound adapter | — | Not a candidate |
-| PluginExecutionProvider | `onnx-runtime-session` | Yes (inbound bridge) | — | — | Inbound bridge | — | Not a candidate |
-| onnx-runtime-eager | `onnx-runtime-eager` | No (orchestrator) | — | — | — | — | Not a candidate |
+| **CpuExecutionProvider** | `nxrt-ep-cpu` | Yes (`provider.rs:118`) | None | **166** | Host-only, `malloc`/`free` | Rust + native C support (no MLAS) | ✅ **DONE (M1+M2)** — `nxrt-ep-cpu-plugin` is a working ORT plugin EP; 23 conformance tests pass including f16/bf16; dtype-aware capability claiming via `GetKernelRegistry` |
+| **CudaExecutionProvider** | `nxrt-ep-cuda` | Yes (`provider.rs:513`) | `prefetch_lazy_weight` stub | **109** | Device pointers, streams, VMM | CUDA ≥ 12.6 at runtime (dynamic-loading build, no build-time dep) | 🟢 **H200-VALIDATED (#832)** — `nxrt-ep-cuda-plugin` loads in ORT on an H200 and executes graphs on-device; it still fails closed (zero factories) without a GPU. All four implementation defects (B1–B4) are resolved. #768 tracks the residual items in `docs/execution/CUDA_EP_STATUS.md` §7. |
+| LegacyOrtEp | `nxrt-ep-api` | Yes (inbound only) | — | — | Inbound adapter | — | Not a candidate |
+| PluginExecutionProvider | `nxrt-session` | Yes (inbound bridge) | — | — | Inbound bridge | — | Not a candidate |
+| nxrt-eager | `nxrt-eager` | No (orchestrator) | — | — | — | — | Not a candidate |
 
 ---
 

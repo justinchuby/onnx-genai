@@ -1,6 +1,6 @@
 # CUDA Execution Provider — Op Coverage & Library Mapping
 
-**Crate:** `onnx-runtime-ep-cuda` · **Target:** NVIDIA Hopper (SM90, H100/H200) ·
+**Crate:** `nxrt-ep-cuda` · **Target:** NVIDIA Hopper (SM90, H100/H200) ·
 **Backend stack:** `cudarc` plus dynamic-loaded cuBLASLt, cuFFT, cuDNN, and NVRTC.
 
 This is the **roadmap and source of truth** for which ops the CUDA EP covers,
@@ -15,7 +15,7 @@ kernel. It follows the governing directive
 > fast. Coverage must be full.**
 
 The **coverage reference set** is the CPU EP registry
-(`crates/onnx-runtime-ep-cpu/src/kernels/mod.rs::build_cpu_registry`): the CUDA
+(`crates/nxrt-ep-cpu/src/kernels/mod.rs::build_cpu_registry`): the CUDA
 EP should ultimately cover the same ops the runtime emits. This matrix is
 model-agnostic (RULES.md #2) — every op is shape-/dtype-/attribute-driven.
 
@@ -31,7 +31,7 @@ python .github/scripts/verify_cuda_test_honesty.py --source-scan
 ```
 
 The command prints the current number of CUDA test targets. It scans both
-`onnx-runtime-ep-cuda/tests` and `onnx-runtime-cuda-memory/tests`, and fails if
+`nxrt-ep-cuda/tests` and `nxrt-cuda-memory/tests`, and fails if
 either directory contributes no targets. Keeping the enumeration in that guard
 prevents a moved or newly added `*_gpu.rs` file from making a prose count stale.
 
@@ -67,10 +67,10 @@ one passing test, not zero selected or one ignored.
 ```bash
 export CUDA_VISIBLE_DEVICES=0 ONNX_GENAI_CUDA_DEVICE=0 NXRT_REQUIRE_CUDA=1
 scripts/hostlock.sh run --reason "M5 CUDA lifecycle assertions" --wait -- bash -eu -c '
-  cargo test --release -p onnx-genai-engine --features gpu-tests,cuda-13000 \
+  cargo test --release -p nxrt-engine --features gpu-tests,cuda-13000 \
     --test native_cuda_default_off_state_capture_gpu \
     parked_named_cuda_checkpoint_restores_original_capture_bindings -- --exact --nocapture
-  cargo test --release -p onnx-genai-engine --features gpu-tests,cuda-13000 \
+  cargo test --release -p nxrt-engine --features gpu-tests,cuda-13000 \
     --lib engine::native_session_snapshot::tests::parked_cuda_restore_fence_failure_quarantines_only_parked_owner \
     -- --exact --nocapture
 '
@@ -82,7 +82,7 @@ after an injected post-write fence failure. Compilation and source scans do
 not satisfy either assertion.
 
 For the **normal Engine throughput** comparison, build
-`cargo build --release -p onnx-genai-bench --features native-cuda --bin profile_native`
+`cargo build --release -p nxrt-bench --features native-cuda --bin profile_native`
 at both the candidate and its comparison base (`e96c619dcc` for the initial
 acceptance). Retain separate binaries and export their absolute paths as `HEAD_BIN`
 and `BASE_BIN`. Export `MODEL` as the absolute path to the same fully resident,
@@ -92,7 +92,7 @@ context for 8,192 prompt tokens plus generation). Run from the candidate checkou
 ```bash
 scripts/hostlock.sh run --reason "M5 CUDA paired Engine throughput" --wait -- bash -eu -c '
   common=(--pipeline --model "$MODEL" --backend native --ep cuda
-          --prompt-file crates/onnx-genai-bench/testdata/long-prompt.txt)
+          --prompt-file crates/nxrt-bench/testdata/long-prompt.txt)
   for pair in 1 2 3 4; do
     bins=("$BASE_BIN" "$HEAD_BIN")
     if (( pair % 2 == 0 )); then bins=("$HEAD_BIN" "$BASE_BIN"); fi
@@ -294,9 +294,9 @@ not yet wired) · **🔬 custom** (needs a fused NVRTC/CUTLASS kernel).
 | `DequantizePackedGather` | `pkg.nxrt._private` | ✅ | **NVRTC-custom** | Fusion of GGUF `DequantizePacked` into axis-0 Gather with block-aligned slices; only selected slices are decoded. |
 | `GatherElements` | `` | ✅ | **NVRTC-custom** | Dtype-agnostic contiguous element gather with Int64 indices, negative axes/indices, and CPU-matched rank/dimension validation. |
 | `ScatterElements` | `` | ✅ | **NVRTC-custom** | f32/f16/bf16/Int64 values with Int32/Int64 indices. Assignment and opset 16 `add`/`mul` and opset 18 `min`/`max` preserve row-major ordering; opset 29 `mean` uses parallel accumulation and includes the original data. |
-| `TopK` (v10) | `` | ✅ | **NVRTC-custom** | Deterministic f32 per-slice selection with input `K`, arbitrary/negative axis, largest/smallest modes, and CPU tie-breaking by lower source index. |
+| `TopK` (v10) | `` | ✅ | **NVRTC-custom** | Deterministic per-slice selection for Float16/BFloat16/Float32/Float64 and signed/unsigned 8/16/32/64-bit integer inputs with Int64 `K`, arbitrary/negative axis, largest/smallest modes, and CPU tie-breaking by lower source index. |
 | `CumSum` (v11) | `` | ✅ | **NVRTC-custom** | Deterministic per-lane f32/Int64 scan with scalar axis input, negative axes, and all exclusive/reverse combinations. |
-| `RNN` (v14, v22) | `` | ✅ | **NVRTC-custom** | Standalone nxrt only; the ORT CUDA plugin leaves RNN placement unchanged. Native FP16/FP32/FP64/BF16 recurrence for both revisions. BF16 on RNN-14 is an nxrt extension; ONNX first permits it in RNN-22. Explicit sequence lengths are validated on the host before the GPU reads them; CUDA graph capture is not supported. |
+| `RNN`, `GRU`, `LSTM` (v14, v22) | `` | ✅ | **NVRTC-custom** | `RNN` is standalone nxrt only (the ORT CUDA plugin excludes `RNN`); `GRU` and `LSTM` are registered in both standalone nxrt and the ORT plugin. Native FP16/FP32/FP64/BF16 recurrence for both revisions, including GRU `linear_before_reset`, LSTM `input_forget`/peepholes/`initial_c`/`Y_c`, bidirectional/reverse, `layout`, and `clip`. BF16 on opset 14 is an nxrt extension; ONNX first permits it in opset 22. Explicit sequence lengths are validated on the host before the GPU reads them; CUDA graph capture is not supported. |
 | `Shape` | `` | ✅ | **host + H2D** | Computes the metadata-only Int64 shape vector on host, including opset-15 `start`/`end`, then uploads it. |
 | `Size` | `` | ✅ | **host + H2D** | Computes the metadata-only Int64 element count on host and uploads the scalar (`size.rs`). |
 | `Trilu` (v14) | `` | ✅ | **NVRTC-custom** | Dtype-agnostic byte copy that zeroes the elements outside the retained triangle over the trailing two dimensions (`trilu.rs`); `upper` attribute plus optional Int64 `k` diagonal input, matching the CPU EP. |
@@ -323,8 +323,9 @@ not yet wired) · **🔬 custom** (needs a fused NVRTC/CUTLASS kernel).
 | `Pad` | `` | ✅ | **NVRTC-custom** | Constant/reflect/edge/wrap, cropping, and subset/negative axes. Byte-aligned storage (including Pad-24 FLOAT8E8M0); native packed INT4/UINT4 (21+), FLOAT4E2M1 (23+), and INT2/UINT2 (25+) (`pad.rs`). |
 | `Range` | `` | ✅ | **NVRTC-custom** | FP32/FP64, FP16/BF16, and Int16/32/64; opset 27 supports FLOAT and DOUBLE stash precision. CUDA graph capture cannot resolve a scalar-dependent output length. The ORT CUDA plugin declines runtime-valued shape reads rather than claiming them. |
 | `ScatterND` | `` | ✅ | **NVRTC-custom** | f32/f16/bf16/Int64 slice updates with negative index wrapping and ordered assignment/legacy reductions. Opset 29 adds Int32 indices and parallel `mean` including the original data, with exact integer sums and truncation toward zero (`indexing.rs`). |
-| `HannWindow`, `HammingWindow`, `BlackmanWindow` (v17) | `` | ✅ | **NVRTC-custom** | Periodic or symmetric signal windows generated directly on device in f16/bf16/f32/f64, with the scalar size and `output_datatype` contract matched to the CPU EP (`window.rs`). |
+| `HannWindow`, `HammingWindow` (v17/v29), `BlackmanWindow` (v17) | `` | ✅ | **NVRTC-custom** | Periodic or symmetric signal windows (including symmetric `size=1 -> 1.0`) generated directly on device in f16/bf16/f32/f64, with `HammingWindow` opset-17 (`25/46`, `21/46`) and opset-29 (`alpha`/`beta`, default `0.54`/`0.46`) semantics matched to the CPU EP (`window.rs`). |
 | `DFT` (v17/v20) | `` | ✅ | **cuFFT + NVRTC pack/unpack** | Native v17 supports f32 full transforms and RFFT; select CPU for v17 IRFFT. Native v20 adds IRFFT, f64/f16/bf16, Int32 or Int64 `dft_length`, and an optional Int64 axis. f16/bf16 compute in f32. Arbitrary signal axes and truncation/zero padding use governed workspace with cached C2C/Z2Z plans. CUDA-graph capture is unsupported (`dft.rs`, `cufft.rs`). |
+| `Det` (v11/v22) | `` | ✅ | **NVRTC-custom + governed workspace** | Batched square matrix determinant for Float16, Float32, Float64, and (opset 22+) BFloat16 using double-precision partial-pivoting LU over step-scoped governed scratch (`det.rs`, `det.cu`). |
 | `NonMaxSuppression` (v10) | `` | ✅ | **NVRTC bounded sort/suppress + DeviceWorkspace** | Static contiguous f32 boxes `[B,N,4]` and scores `[B,C,N]`, with `N <= 256` and `B*C <= 256`. One block per batch/class filters and bitonic-sorts scores deterministically, then performs bounded sequential suppression; a second metadata launch reduces per-group counts. Only the 8-byte selected count crosses D2H before one device materialization launch writes exact Int64 rows. Optional scalar inputs remain device-resident. |
 | `STFT` (v17) | `` | ✅ | **cuFFT + fused NVRTC frame/window pack + unpack** | Contiguous f32 `[batch, signal, 1|2]`, dynamic Int32/Int64 `frame_step` and optional `frame_length`, optional matching f32 window, complete unpadded frames, full spectrum or real-input onesided output. All frames across the signal batch execute in one PlanMany call through DFT's shared 16-entry plan cache and governed workspace. Runtime scalar reads/plan selection deliberately decline CUDA-graph capture (`stft.rs`, `cufft.rs`). |
 | `CenterCropPad` | `` | ✅ | **NVRTC-custom** | Dtype-agnostic fixed-width centered crop/zero-pad over all or selected axes, including negative axes and CPU-matched odd-difference placement (`index_transform.rs`). |
@@ -341,10 +342,11 @@ not yet wired) · **🔬 custom** (needs a fused NVRTC/CUTLASS kernel).
 | `QLinearMatMul` | `` | ✅ | **NVRTC quantization** | Int8/Uint8 operands and output. Standalone nxrt accepts a common scale dtype of Float32, Float16, or BFloat16 at opset 10+. Half scales before opset 21 are an nxrt extension, not ONNX conformance. The ORT plugin still requires Float32 scales. FP8 storage is not supported. |
 | `DequantizePacked` | `` | ✅ | **NVRTC block decode** | All 27 opset-29 GGUF profiles decode directly from device-resident UINT8 payloads into FLOAT, FLOAT16, BFLOAT16, or DOUBLE. |
 | `Dropout`, `NonZero` | `` | ✅ | **NVRTC-custom** | Inference Dropout and bounded dynamic-output coordinate extraction; dynamic metadata paths decline capture where host materialization is required. |
-| `Resize`, `GridSample` | `` | ✅ | **NVRTC-custom** | Implemented interpolation/sampling subsets; unsupported coordinate modes and sampling policies fail closed. |
+| `Resize`, `GridSample` | `` | ✅ | **NVRTC-custom** | `Resize` supports opset 10–29 nearest/linear/cubic interpolation for Float16/BFloat16/Float32/Float64, all ONNX coordinate transformation modes (`half_pixel`, `pytorch_half_pixel`, `align_corners`, `asymmetric`, `tf_crop_and_resize` with `roi`/`extrapolation_value`, `half_pixel_symmetric`), `antialias`, `exclude_outside`, `cubic_coeff_a`, `axes`, and `keep_aspect_ratio_policy` (`stretch`/`not_larger`/`not_smaller`); `GridSample` supports its implemented sampling subset and fails closed on unsupported policies. |
 | `ConvTranspose` | `` | ✅ | **NVRTC-custom** | Standalone: 1-D/2-D/3-D f16/f32/f64 and opset-22+ bf16; explicit pads, SAME_UPPER/SAME_LOWER, VALID, and explicit output shape. ORT plugin: existing v1 registration and 1-D/2-D f16/f32/bf16 subset. |
 | `DeformConv` | `` | ✅ | **NVRTC-custom** | Opsets 19 and 22; fused N-D interpolation and grouped accumulation, with a specialized 2-D kernel. Supports up to 32 spatial axes on contiguous tensors. |
 | `RoiAlign` | `` | ✅ | **NVRTC-custom** | Standalone nxrt only, opsets 10/16/22. Supports f16/f32/f64 (bf16 from opset 22), Int64 batch indices, average/max pooling, and fixed/adaptive sampling. Device-side index validation requires eager execution; the ORT CUDA plugin does not advertise this op. |
+| `linalg_inv`, `linalg_cholesky_ex`, `linalg_solve_triangular`, `linalg_lu_factor_ex`, `linalg_lu_solve`, `linalg_qr`, `linalg_svd`, `linalg_eigh` | `pkg.torch.aten` | ✅ | **NVRTC-custom** | Opset-1 batched linear-algebra kernels for real Float16/BFloat16/Float32/Float64 (f32 opmath for half storage, f64 for f64) and `complex=1` packed `[..., 2]` complex64/complex128 (`linalg_ops.rs`, `linalg_ops.cu`). |
 
 <!-- CUDA_COVERAGE_MATRIX_END -->
 
@@ -374,7 +376,7 @@ unchanged when a decoded intermediate is shared or the layout cannot be proved.
 ## Source-derived coverage audit
 
 The authoritative statement of coverage is the **gap set below**. Tests in
-`crates/onnx-runtime-ep-cuda/src/kernels/mod.rs` enforce the name and gap
+`crates/nxrt-ep-cuda/src/kernels/mod.rs` enforce the name and gap
 surfaces on every host:
 
 - `every_cpu_only_op_is_named_in_the_coverage_doc` builds the real CPU registry,
@@ -387,7 +389,7 @@ The exact pair comparison needs the real CUDA registry, whose factories hold a
 CUDA runtime. Run its source-derived census on a CUDA host:
 
 ```powershell
-cargo test -p onnx-runtime-ep-cuda --features gpu-tests `
+cargo test -p nxrt-ep-cuda --features gpu-tests `
   kernels::tests::cuda_registry_census_is_bidirectional -- --nocapture
 ```
 
@@ -419,17 +421,65 @@ record what each wave landed and are not a statement about today.
 
 <!-- CUDA_CPU_ONLY_GAPS_START -->
 
-- Deliberately CPU-only: `ai.onnx::RegexFullMatch`, `ai.onnx::StringConcat`,
-  and `ai.onnx::StringSplit`.
-- Open implementation gap: `com.microsoft::FusedAttention`.
-- Deliberate non-gaps: `com.microsoft::MoE` and
-  `com.microsoft::PackedMultiHeadAttention`.
+- Deliberately CPU-only (managed host strings): `ai.onnx::RegexFullMatch`,
+  `ai.onnx::StringConcat`, and `ai.onnx::StringSplit`.
+- Open standard/contrib implementation gaps: `com.microsoft::CDist` and
+  `com.microsoft::FusedAttention`.
+- Deliberate `com.microsoft` non-gaps: `com.microsoft::Inverse`,
+  `com.microsoft::MoE`, and `com.microsoft::PackedMultiHeadAttention`.
+- Standalone-only CUDA rewrite target (registered in
+  `register_standalone_kernels` on the standalone provider rather than the base
+  `build_cuda_registry` / ORT plugin projection, so it appears in the
+  base-registry difference): `pkg.nxrt._private::SoftmaxFirstRoutedMoE`.
+- CPU-EP private fusion ops (deliberately EP-local; CUDA uses its own fusion
+  and kernel suite such as cuBLASLt, `BlockQuantizedMatMul`,
+  `CausalConvWithState`, `SwiGLU`, `QMoE`, `BlockQuantizedMoE`,
+  `PackedGroupedMatMul`, `GroupQueryAttention`, `PagedAttention`, and
+  `PackedVarlenAttention`):
+  `pkg.nxrt._private::BlockQuantizedMultiMatMul`,
+  `pkg.nxrt._private::BlockQuantizedShortConv`,
+  `pkg.nxrt._private::BlockQuantizedSwiGLU`,
+  `pkg.nxrt._private::PackedMatMul`,
+  `pkg.nxrt._private::TransposedHalfMatMul`,
+  `pkg.nxrt._private::PackedGroupedSwiGLU`,
+  `pkg.nxrt._private::PackedExpertMlp`,
+  `pkg.nxrt._private::QuantizedRoutedMoE`,
+  `pkg.nxrt._private::StorageAttention`, and
+  `nxrt.internal::CompactGroupQueryAttention`.
+- CPU-only GGML-derived compatibility and backward-pass ops registered under
+  `pkg.nxrt._private` (not targeted by the CUDA inference path):
+  `pkg.nxrt._private::ArgMax`, `pkg.nxrt._private::ArgSort`,
+  `pkg.nxrt._private::CountEqual`, `pkg.nxrt._private::CumSum`,
+  `pkg.nxrt._private::Elu`, `pkg.nxrt._private::Expm1`,
+  `pkg.nxrt._private::Gelu`, `pkg.nxrt._private::GeluErf`,
+  `pkg.nxrt._private::GeluQuick`, `pkg.nxrt._private::GetRowsBack`,
+  `pkg.nxrt._private::GgmlPackedAdd`, `pkg.nxrt._private::GgmlPackedCpy`,
+  `pkg.nxrt._private::GroupNorm`, `pkg.nxrt._private::HardSigmoid`,
+  `pkg.nxrt._private::HardSwish`, `pkg.nxrt._private::Im2ColBack`,
+  `pkg.nxrt._private::L2Norm`, `pkg.nxrt._private::Mean`,
+  `pkg.nxrt._private::Norm`, `pkg.nxrt._private::Pool2dBack`,
+  `pkg.nxrt._private::Relu`, `pkg.nxrt._private::RepeatBack`,
+  `pkg.nxrt._private::RmsNorm`, `pkg.nxrt._private::RmsNormBack`,
+  `pkg.nxrt._private::RmsNormMul`, `pkg.nxrt._private::Round`,
+  `pkg.nxrt._private::Sgn`, `pkg.nxrt._private::Sigmoid`,
+  `pkg.nxrt._private::Silu`, `pkg.nxrt._private::Softplus`,
+  `pkg.nxrt._private::Step`, `pkg.nxrt._private::Sum`,
+  `pkg.nxrt._private::SumRows`, `pkg.nxrt._private::TopK`,
+  `pkg.nxrt._private::Trunc`, `pkg.nxrt._private::Upscale`, and
+  `pkg.nxrt._private::Xielu`.
 
 <!-- CUDA_CPU_ONLY_GAPS_END -->
 
-Each is either explained as a deliberate non-gap in this file or is open work
-with a tracking entry. `DFT` was found by the re-measurement described above and
-has since been closed with the cuFFT implementation in `kernels/dft.rs`.
+Each entry above is enforced against `cpu_registry - coverage_matrix` on every
+host (`documented_cpu_only_gap_pairs_match_cpu_registry_minus_coverage_matrix`)
+and against `cpu_registry - build_cuda_registry` on CUDA hosts
+(`cuda_registry_census_is_bidirectional`). Note that `com.microsoft::Inverse`
+is conditionally lowered before EP handoff by `MicrosoftDomainLowering` to
+CUDA-covered `pkg.torch.aten::linalg_inv` under `OptimizationLevel::All` when
+`allow_opset_bump = true`, and remains in `com.microsoft` when optimization is
+`none`/`basic` or opset bumping is disabled (such as single-opset `EPContext`
+export). `DFT` was found by the re-measurement described above and has since
+been closed with the cuFFT implementation in `kernels/dft.rs`.
 
 Issue #67 batch (2026-07-30): a data-driven placement audit over the real target
 decode models (Qwen2.5 0.5b/1.5b/7b, Phi-4-mini, Qwen3.6-27B, Qwen3.5-35B-A3B)
@@ -449,10 +499,12 @@ The decode/transformer-oriented priority set from issue #67 is already covered:
 also already registered and GPU-tested; they require no kernel change in this
 batch.
 
-For `com.microsoft`, `FusedAttention` is the only open CPU-only implementation
-gap. `MoE` and `PackedMultiHeadAttention` are deliberate non-gaps explained
-below. `BiasGelu`, `FastGelu`, and `QuickGelu` are covered by `fused_gelu.rs`.
-CUDA additionally exposes `com.microsoft::Attention`.
+For `com.microsoft`, `FusedAttention` and `CDist` are the open CPU-only
+implementation gaps. `Inverse` (conditionally lowered to
+`pkg.torch.aten::linalg_inv` under default optimization), `MoE`, and
+`PackedMultiHeadAttention` are deliberate non-gaps explained above and below.
+`BiasGelu`, `FastGelu`, and `QuickGelu` are covered by `fused_gelu.rs`. CUDA
+additionally exposes `com.microsoft::Attention`.
 
 The three standard-domain text operators listed above consume managed string
 tensors, which stay on the host. There are no CUDA kernels for these operators.
@@ -498,7 +550,7 @@ worth stating precisely:
   `packed_varlen_attention.rs`) — the exact analogue of `MoE`→`QMoE` /
   `BlockQuantizedMoE`. The only producer of `com.microsoft::PackedMultiHeadAttention`
   in the repo is one synthetic CPU-EP e2e fixture
-  (`crates/onnx-runtime-ep-cpu-plugin/tests/fixtures/packed_mha_assignment_f32/`).
+  (`crates/nxrt-ep-cpu-plugin/tests/fixtures/packed_mha_assignment_f32/`).
 
 * **Why the CPU EP still implements it, and why CUDA need not.** ORT has **no CPU
   kernel** for this op (verified upstream and recorded in
@@ -822,7 +874,7 @@ candidate.
 
 ## Runtime / build notes
 
-- **Build is toolkit-free.** `cargo build -p onnx-runtime-ep-cuda` compiles with
+- **Build is toolkit-free.** `cargo build -p nxrt-ep-cuda` compiles with
   no CUDA toolkit because `cudarc` uses `dynamic-loading`; the driver, cuBLASLt,
   and NVRTC are `dlopen`'d at run time. Adding the `cudnn` feature for the ⏳
   norm/softmax/conv rows preserves this (cuDNN is dlopen'd too).
@@ -842,8 +894,8 @@ candidate.
 
 The CUDA EP is validated against the **CPU EP as the reference oracle** through a
 declarative *conformance profile* rather than ad-hoc per-op tests. The profile
-lives in `crates/onnx-runtime-ep-cuda/tests/cuda_conformance_gpu.rs` and its
-shared parity harness in `crates/onnx-runtime-ep-cuda/tests/common/mod.rs`.
+lives in `crates/nxrt-ep-cuda/tests/cuda_conformance_gpu.rs` and its
+shared parity harness in `crates/nxrt-ep-cuda/tests/common/mod.rs`.
 
 ### What the profile is
 
@@ -882,14 +934,14 @@ is present**, so it is safe on CPU-only CI. Run the whole conformance suite on a
 GPU box with:
 
 ```bash
-CUDA_VISIBLE_DEVICES=0 cargo test -p onnx-runtime-ep-cuda --features cuda \
+CUDA_VISIBLE_DEVICES=0 cargo test -p nxrt-ep-cuda --features cuda \
     --test cuda_conformance_gpu -- --nocapture
 ```
 
 The no-GPU audits alone (fast, deterministic, CI-friendly):
 
 ```bash
-cargo test -p onnx-runtime-ep-cuda --features cuda --test cuda_conformance_gpu \
+cargo test -p nxrt-ep-cuda --features cuda --test cuda_conformance_gpu \
     -- --skip conformance_sweep_matches_cpu
 ```
 

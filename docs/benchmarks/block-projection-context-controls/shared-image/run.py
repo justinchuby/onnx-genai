@@ -12,7 +12,7 @@ with open(lock,'a+') as f:
 shapes=[(1,64,128,1,0,1,1,0),(8,128,256,1,0,0,4,1),(8,128,256,4,1,0,4,1)]
 protocol={'scope':'shared executable/code/constant layout causal control; no production change','shapes_rows_hidden_inter_execution_dense_gate_construction_matmul':shapes,'repetitions':3,'work_macs':4294967296,'arms':['baseline','candidate','null-baseline','null-candidate'],'kinds':['setup','work','double'],'double_arms':['baseline','candidate'],'quality':{'aa':[.95,1.05],'setup_fraction_max':.25,'adjusted_double':[1.7,2.3],'work_s_min':.05,'physical_cpu_wall_factor':11},'attempts':1,'selector_scope':'Factory creation only; no selector branch on warm dispatch','binary_sha256':meta['binary_sha256']}
 (out/'protocol.json').write_text(json.dumps(protocol,indent=2));rows=[]
-ort='/Users/justinc/Documents/GitHub/onnx-genai/target/debug/build/onnx-genai-ort-sys-14a8134a15d047e2/out/ort-prebuilt'
+ort='/Users/justinc/Documents/GitHub/nxrt/target/debug/build/onnx-genai-ort-sys-14a8134a15d047e2/out/ort-prebuilt'
 env=os.environ|{'ORT_ROOT':ort,'ONNX_GENAI_ORT_LIB':ort+'/lib/libonnxruntime.1.32.0.dylib'}
 for name in ['ONNX_GENAI_CPU_DECODE_THREADS','ONNX_GENAI_MOE_GROUPED_MIN_WORK','ONNX_GENAI_WEIGHT_OFFLOAD','ONNX_GENAI_WEIGHT_OFFLOAD_HOST_BYTES','ONNX_GENAI_WEIGHT_OFFLOAD_PREFETCH','ONNX_GENAI_QMOE_ROUTE_DUMP','NXRT_DIAGNOSTIC_FROZEN_PLAN']:env.pop(name,None)
 for rep in range(3):

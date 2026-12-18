@@ -99,9 +99,9 @@ At **M=K** the *same* weight stream produces **K** output rows — weight DRAM i
 ## 5. Sources
 - Diagnosis & measured levers: `.squad/decisions.md` (Decode perf REOPENED — dispatch-bound, capture load-bearing, #928/#932/#935/#933/spec-14b).
 - GEMV efficiency (29% DRAM, 40.7% Long-Scoreboard, 64.8% dequant-ALU, fold-scale +2.7%, cp.async −13%, ~61% GEMV fraction): #928, `.squad/decisions.md`.
-- Speculative KILL + verify-abandons-capture (replays 1267→25, 0.47–0.74× @96% accept) + near-tie FP root-cause + EAGLE-3/MTP gate: #932/#935/spec-14b, `crates/onnx-genai-ort/src/native_decode/cuda.rs:1229-1312` (`decode_verify`, "invalidates any captured graph").
-- Capture machinery (frozen-bucket mask, device-input writes, re-capture on growth): `crates/onnx-genai-ort/src/native_decode/cuda.rs:849-980, 912-919, 1054-1079, 2825-2848, 3164-3364`.
-- GEMV entry-point surface (41 `_ENTRY` symbols incl. fused rmsnorm/swiglu/gate_up/down epilogues): `crates/onnx-runtime-ep-cuda/src/kernels/matmul_nbits.rs:21-186`.
+- Speculative KILL + verify-abandons-capture (replays 1267→25, 0.47–0.74× @96% accept) + near-tie FP root-cause + EAGLE-3/MTP gate: #932/#935/spec-14b, `crates/nxrt-ort/src/native_decode/cuda.rs:1229-1312` (`decode_verify`, "invalidates any captured graph").
+- Capture machinery (frozen-bucket mask, device-input writes, re-capture on growth): `crates/nxrt-ort/src/native_decode/cuda.rs:849-980, 912-919, 1054-1079, 2825-2848, 3164-3364`.
+- GEMV entry-point surface (41 `_ENTRY` symbols incl. fused rmsnorm/swiglu/gate_up/down epilogues): `crates/nxrt-ep-cuda/src/kernels/matmul_nbits.rs:21-186`.
 - Byte-fold / roofline (−75% bytes → +2.8%, 15% roofline): `docs/research/lowbit-quant-feasibility.md:7,215`.
 - Latency/dispatch-bound + graph-replay-amortizes-launches + cooperative-capture cleared: `docs/research/dense-decode-megakernel-feasibility.md`.
 - TP NO-GO-for-speed + Phase-0-probe template: `docs/research/tensor-parallelism-feasibility.md`.

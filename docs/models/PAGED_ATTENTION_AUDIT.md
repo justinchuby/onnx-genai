@@ -6,21 +6,21 @@
 > fallback and DeepSeek‑V2/V3) via its `kv_cache_layout="LATENT"` absorbed‑MLA
 > mode. The query‑dependent sparse families (GLM DSA/IndexShare, DeepSeek‑V4
 > CSA/HCA) remain **not expressible** — for a first‑principles reason, not a
-> model‑name reason. One‑authority integration on `onnx-genai-kv` is **possible**
+> model‑name reason. One‑authority integration on `nxrt-kv` is **possible**
 > (additive), not blocked.
 >
 > **Auditor:** Leon (Engine Dev — KV & Buffers). **Date:** 2026‑08‑24.
 > **Supersedes:** the Revision‑1 audit (Sapper), which was **rejected** by
 > reviewer Gaff. This revision was produced independently from ORT v1.29.0
 > source per the reviewer‑protocol lockout; the prior author did not contribute.
-> **Scope authorized:** `onnx-genai` (native runtime) and `mobius` (exporter).
+> **Scope authorized:** `nxrt` (native runtime) and `mobius` (exporter).
 > **Requested by:** Justin Chu.
 
 ## 0. Why Revision 1 was wrong (the correction, up front)
 
 Revision 1 extracted a **stale/incomplete schema** and built its STOP verdict on
 invariants that **do not exist** in ORT v1.29.0. Cross‑checked against the pinned
-source (`ort-sys` links ORT **1.29.0**, `crates/onnx-genai-ort/ort-sys/build.rs`
+source (`ort-sys` links ORT **1.29.0**, `crates/nxrt-ort/ort-sys/build.rs`
 `ORT_VERSION = "1.29.0"`; the tree's `VERSION_NUMBER` is `1.29.0`):
 
 | Revision‑1 claim | ORT v1.29.0 reality | Source |
@@ -188,12 +188,12 @@ the identical attention probabilities and, after the folded `W_O`, the identical
 output. §7's slice‑2 oracle proves this numerically (absorbed‑`LATENT` == decomposed
 dense MLA), which is the direct refutation of Revision 1.
 
-## 4. Exact one‑authority invariant (`onnx-genai-kv` stays the sole manager)
+## 4. Exact one‑authority invariant (`nxrt-kv` stays the sole manager)
 
 **Facts about the two ownership models:**
 
-- `onnx-genai-kv` **owns** page allocation, page tables, sequence→page maps,
-  lengths and lifetimes (`crates/onnx-genai-kv/src/page_table.rs`,
+- `nxrt-kv` **owns** page allocation, page tables, sequence→page maps,
+  lengths and lifetimes (`crates/nxrt-kv/src/page_table.rs`,
   `paged_cache.rs`; `lib.rs:1‑8`). Its physical page slab per `(layer, K|V)`
   component is **head‑major**: `offset = head·(page_size·head_dim) + token·head_dim + dim`
   (`page_table.rs::value_at_slot`), K and V in **separate** component slabs, with a
@@ -206,12 +206,12 @@ dense MLA), which is the direct refutation of Revision 1.
 
 **The op is one‑authority‑compatible.** Because the op is a pure
 consumer/mutator with **no KV‑cache allocator of its own**, the single authority
-remains `onnx-genai-kv`. What integration requires is **additive** on that
+remains `nxrt-kv`. What integration requires is **additive** on that
 existing authority, never a second manager:
 
-> **One‑authority invariant.** `onnx-genai-kv` remains the sole allocator/owner of
+> **One‑authority invariant.** `nxrt-kv` remains the sole allocator/owner of
 > KV pages, block tables, slot mapping, sequence lengths and lifetimes.
-> `PagedAttention` is admitted **iff** `onnx-genai-kv` can present its owned pages
+> `PagedAttention` is admitted **iff** `nxrt-kv` can present its owned pages
 > in the op's exact physical view and emit the op's device‑side index tensors —
 > concretely: (i) a **token‑major page layout** `[block_size, kv_num_heads, head_size]`
 > (and a **`LATENT` single‑cache** variant of width `head_size`), (ii)
@@ -224,7 +224,7 @@ existing authority, never a second manager:
 layout difference and the absence of a `block_table`/`slot_mapping` emitter today
 are *missing additive capabilities on the existing authority*, not an ownership
 conflict. The precise, bounded work is: add a token‑major (and LATENT) page‑store
-layout option and a block‑table/slot‑mapping view to `onnx-genai-kv`. If a future
+layout option and a block‑table/slot‑mapping view to `nxrt-kv`. If a future
 kernel demanded that the op **allocate or resize** the KV cache itself, *that*
 would be a hard blocker (it would create a second authority) — but v1 explicitly
 does not: it aliases the caller's KV buffers and never allocates a cache.
@@ -242,7 +242,7 @@ does not: it aliases the caller's KV buffers and never allocates a cache.
 The rejections are decided by the **query‑dependent‑selection** property in §2, so
 they generalize to any future model with the same shape and do not depend on a
 name allowlist. (The `pkg.nxrt._private::*` custom ops referenced above exist in‑tree:
-`crates/onnx-runtime-ep-cpu/src/kernels/{index_share,compressed_sparse_attention,sparse_kv_gather}.rs`,
+`crates/nxrt-ep-cpu/src/kernels/{index_share,compressed_sparse_attention,sparse_kv_gather}.rs`,
 registered under domain `pkg.nxrt._private` in `provider.rs`.)
 
 ## 6. Providers: who executes it
@@ -264,7 +264,7 @@ registered under domain `pkg.nxrt._private` in `provider.rs`.)
   `cpu_contrib_kernels.cc` registers no `PagedAttention`. A native CPU reference
   is therefore permitted **for tests only**; it must not be claimed as upstream
   CPU support.
-- **Native `onnx-runtime-ep-cuda`** currently claims `GroupQueryAttention`, not
+- **Native `nxrt-ep-cuda`** currently claims `GroupQueryAttention`, not
   `PagedAttention`. The engine's decode classifier already treats `PagedAttention`
   as explicit‑valid‑length attention (`decode/metadata.rs::graph_uses_explicit_kv_length_attention`)
   — classification only; it does not execute the op.
@@ -286,8 +286,8 @@ slice without explicit reviewer approval** (reviewer ≠ Sapper, ≠ Leon).
   partial RoPE); block boundaries (pow2 ≥ 16); `slot_mapping = -1` skip; invalid
   tables/lengths; `head_sink` / q/k‑norm; explicit rejection of unimplemented
   modes. **This slice is implemented and green in this revision.**
-- **Slice 3 — CUDA `LATENT` subset** on `onnx-runtime-ep-cuda`, reusing
-  `onnx-genai-kv` page/block/slot authorities per §4 (token‑major + LATENT page
+- **Slice 3 — CUDA `LATENT` subset** on `nxrt-ep-cuda`, reusing
+  `nxrt-kv` page/block/slot authorities per §4 (token‑major + LATENT page
   layout, block‑table/slot‑mapping emitter). Capture/replay‑safe: stable buffers,
   no host sync or allocation inside capture; `attention_metadata` supplies the
   host bounds so the node is capturable. Schema validation rejects every
@@ -318,7 +318,7 @@ GGUF/safetensors work — no conflict.
 3. Sparse families (DSA/IndexShare, CSA/HCA) remain **not expressible**, but for
    the precise reason (no query‑dependent sparse‑index input), not by name.
 4. "Second cache authority" reframed as an **additive integration** task on
-   `onnx-genai-kv`, with an exact one‑authority invariant and the true hard‑blocker
+   `nxrt-kv`, with an exact one‑authority invariant and the true hard‑blocker
    condition stated (op‑owned allocation/resize — which v1 does not do).
 5. Providers corrected: **CUDA + WebGPU**, no CPU kernel; WebGPU is the typed‑
    rejection precedent for the native subset.

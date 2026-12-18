@@ -17,7 +17,7 @@
 ## 1. Summary
 
 Introduce an immutable, cached `GraphView` as the structural consumption lens
-over a finalized `onnx_runtime_ir::Graph`.
+over a finalized `nxrt_ir::Graph`.
 
 The view compacts live arena entries into dense indices and caches topology and
 edge relationships. It borrows graph payloads; it does not copy nodes, values,
@@ -97,7 +97,7 @@ pub struct SubgraphClaim {
 }
 ```
 
-(`onnx-runtime-ep-api/src/abi.rs:17-25`).
+(`nxrt-ep-api/src/abi.rs:17-25`).
 
 It is therefore incorrect to treat `EpId -> Vec<NodeIndex>` as the partition
 model. One EP can make several disconnected claims, perhaps separated by
@@ -107,12 +107,12 @@ compilation.
 ### 2.4 Build and nested-graph facts
 
 Session validation currently occurs before `Executor::build`
-(`onnx-runtime-session/src/lib.rs:751-767`). The executor then mutates the
+(`nxrt-session/src/lib.rs:751-767`). The executor then mutates the
 graph with fusion and EP-scoped passes and only obtains a topological order
 (`executor.rs:972-983`).
 
 Optimizer postconditions call `Graph::validate()`, but only under
-`debug_assertions` (`onnx-runtime-optimizer/src/pass.rs:100-115`). A final
+`debug_assertions` (`nxrt-optimizer/src/pass.rs:100-115`). A final
 release-mode validation after executor mutations is therefore new work, not an
 existing invariant.
 
@@ -158,7 +158,7 @@ The ordinary borrowed view prevents simultaneous `&mut Graph` access. An API
 that needs to reopen optimization consumes `FrozenGraph`, drops its cache, and
 returns the graph. No lens survives that transition.
 
-`GraphView` belongs in `onnx-runtime-ir`. Its cache is general graph structure;
+`GraphView` belongs in `nxrt-ir`. Its cache is general graph structure;
 the session and EP crates consume it without owning a second topology cache.
 
 ## 4. Freeze boundary and immutable plan state

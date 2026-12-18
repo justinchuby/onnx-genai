@@ -660,8 +660,8 @@ device type, host accessibility, or a default fence, and introduces no per-dispa
 lane and retirement contract can preserve pending ownership without mandatory
 per-operation synchronization.
 
-See [cache.rs](../../crates/onnx-runtime-eager/src/cache.rs) and
-[workspace.rs](../../crates/onnx-runtime-eager/src/workspace.rs) for the implementation.
+See [cache.rs](../../crates/nxrt-eager/src/cache.rs) and
+[workspace.rs](../../crates/nxrt-eager/src/workspace.rs) for the implementation.
 
 ---
 
@@ -751,8 +751,8 @@ Failures at the execution boundary identify the operator, domain, and device and
 preserve the lower-layer cause. Destructor-only release failures report provider
 context; managed providers keep unsettled backing charged through quarantine.
 
-See [dispatch.rs](../../crates/onnx-runtime-eager/src/dispatch.rs),
-[lib.rs](../../crates/onnx-runtime-eager/src/lib.rs), and §8.2 for cache/workspace lifetime.
+See [dispatch.rs](../../crates/nxrt-eager/src/dispatch.rs),
+[lib.rs](../../crates/nxrt-eager/src/lib.rs), and §8.2 for cache/workspace lifetime.
 
 ### 10.2 Global Singleton
 
@@ -916,9 +916,9 @@ fn register_ops(ops: &Bound<'_, PyModule>) -> PyResult<()> {
 ## 12. Crate & Directory Structure
 
 ```
-onnx-genai/
+nxrt/
 ├── crates/
-│   ├── onnx-runtime-eager/              # Eager execution engine
+│   ├── nxrt-eager/              # Eager execution engine
 │   │   ├── Cargo.toml
 │   │   └── src/
 │   │       ├── lib.rs                   # EagerContext, global singleton
@@ -935,8 +935,8 @@ onnx-genai/
 │   │       ├── domain.rs                # Domain registry
 │   │       ├── subgraph.rs              # If/Loop/Scan eager execution
 │   │       └── cache.rs                 # KernelCache (LRU)
-│   ├── onnx-runtime-ir/                 # Graph IR (from ORT2.md §3)
-│   ├── onnx-runtime-ep-api/             # EP trait + kernel trait
+│   ├── nxrt-ir/                 # Graph IR (from ORT2.md §3)
+│   ├── nxrt-ep-api/             # EP trait + kernel trait
 │   └── ...
 ├── bindings/
 │   └── python/

@@ -7,12 +7,12 @@ The package under `tests/fixtures/comfyui_workflows/txt2img_sd15/` is the
 end-to-end proof that a ComfyUI workflow, once imported, executes on the generic
 workflow runtime with no ComfyUI code in the loop:
 
-    workflow.json  --(onnx-genai-comfyui-config)-->  inference_metadata.yaml
+    workflow.json  --(nxrt-comfyui-config)-->  inference_metadata.yaml
                                                             |
                                             generic workflow engine executes it
 
 `inference_metadata.yaml` is NOT written by this script. It is regenerated from
-`workflow.json` by the converter (`cargo run -p onnx-genai-comfyui-config --bin
+`workflow.json` by the converter (`cargo run -p nxrt-comfyui-config --bin
 comfyui_to_metadata -- --textproto --out ... workflow.json`), and a test asserts
 the checked-in document still matches. That is what makes the golden file a
 regression test on the converter rather than a snapshot of this script.

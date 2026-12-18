@@ -11,10 +11,10 @@ source: "earned (Qwen4 Metal speculative verify rollback, #3474 / #3480)"
 ## Context
 
 Load this skill whenever you add or modify:
-- `NativeDecodeSession` output/state fields (`crates/onnx-genai-engine/src/native_decode/`)
+- `NativeDecodeSession` output/state fields (`crates/nxrt-engine/src/native_decode/`)
 - `shared_state_pool` pooled output buffers or UMA / plugin shared allocations
 - Speculative decoding verify traces, rollback, or sidecar KV caches
-- Fixed-capacity KV `StateGroup` declarations in `onnx-genai-mobius`
+- Fixed-capacity KV `StateGroup` declarations in `nxrt-mobius`
 
 None of these bugs fail correctness tests or raise errors. Every one of them
 **silently falls off the fast path**, turning an `11–25 ms` Metal/UMA step into
@@ -76,7 +76,7 @@ inherited `StateAliasing::Forbidden`, disabling `single_slot_alias` and causing
 an **8.75 MiB** KV copy (`shared_inputs = 0`) on every MTP draft step.
 
 **Invariant:** Every fixed-capacity `StateKind::FullAttention` KV group in
-`onnx-genai-mobius` MUST explicitly set `StateAliasing::Permitted` (or
+`nxrt-mobius` MUST explicitly set `StateAliasing::Permitted` (or
 `Required`), or carry a `// aliasing-forbidden: <reason>` comment explaining
 why aliasing is genuinely unsound.
 
@@ -101,7 +101,7 @@ why aliasing is genuinely unsound.
 
 ```sh
 python3 .github/scripts/verify_hotpath_invariants.py --self-test --source-scan
-cargo test --locked --release -p onnx-genai-engine --lib shared_state_pool
+cargo test --locked --release -p nxrt-engine --lib shared_state_pool
 ```
 
 When profiling on Drift Metal (`NXRT_DRIFT_METAL_TIMING=1`), verify the
