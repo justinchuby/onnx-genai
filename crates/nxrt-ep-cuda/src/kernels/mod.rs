@@ -860,6 +860,33 @@ pub(crate) fn register_standalone_kernels(reg: &mut OpRegistry, runtime: Arc<Cud
             runtime: runtime.clone(),
         }),
     );
+    reg.register_native_only(
+        OpKey::new("FusedMatMulBias", crate::CUDA_DOMAIN, 1),
+        nxrt_ep_api::WorkspacePlanning::Metadata,
+        Box::new(fused_gemm::FusedMatMulBiasFactory {
+            runtime: runtime.clone(),
+        }),
+    );
+    reg.register_native_only(
+        OpKey::new("FusedGemm", crate::CUDA_DOMAIN, 1),
+        nxrt_ep_api::WorkspacePlanning::Metadata,
+        Box::new(fused_gemm::FusedGemmFactory {
+            runtime: runtime.clone(),
+        }),
+    );
+    for (name, op) in [
+        ("BiasGelu", fused_gelu::FusedGeluOp::Bias),
+        ("FastGelu", fused_gelu::FusedGeluOp::Fast),
+    ] {
+        reg.register_native_only(
+            OpKey::new(name, crate::CUDA_DOMAIN, 1),
+            nxrt_ep_api::WorkspacePlanning::None,
+            Box::new(fused_gelu::FusedGeluFactory {
+                op,
+                runtime: runtime.clone(),
+            }),
+        );
+    }
     reg.register(
         OpKey::new(
             nxrt_ir::routed_moe::softmax_first::OP,
