@@ -219,16 +219,26 @@ fn collect_structural_growing_symbols_excluding(
         }
     }
 
+    let lexical_uses = if classified_input_uses.is_empty() {
+        HashSet::new()
+    } else {
+        graph
+            .captured_inputs_by_node()
+            .into_values()
+            .flatten()
+            .collect::<HashSet<_>>()
+    };
     // Opaque boundaries may not expose an append in the graph. Names are a
     // fallback, not an additional axis on an already classified append.
     let boundary_is_growing_kv = |vid: ValueId| -> Option<SymbolId> {
         let value = graph.try_value(vid)?;
         // A producer accounts for its result, but each append only explains
-        // its own first input slot. Keep the fallback for other uses.
+        // its own first input slot, not other positional or lexical uses.
         if classified_outputs.contains(&vid)
-            || classified_input_uses
+            || (classified_input_uses
                 .get(&vid)
                 .is_some_and(|&uses| uses == value.consumers().len())
+                && !lexical_uses.contains(&vid))
         {
             return None;
         }

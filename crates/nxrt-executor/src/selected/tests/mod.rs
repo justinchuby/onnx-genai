@@ -4272,15 +4272,47 @@ fn classified_append_does_not_hide_the_opaque_use_of_a_shared_state_input() {
     );
     append.attributes.insert("axis".into(), Attribute::Int(-1));
     graph.insert_node(append);
+    let mut lexical_graph = graph.clone();
     let mut opaque = Node::new(NodeId(0), "StateUpdate", vec![Some(past)], vec![present]);
     opaque.set_domain("test.state");
     graph.insert_node(opaque);
 
-    let growing = compute_capture_growing_symbols(&graph);
-    assert_eq!(
-        growing,
-        HashSet::from([sequence, width, next_width, opaque_sequence])
+    let cond = lexical_graph.create_named_value("condition", DataType::Bool, static_shape([]));
+    lexical_graph.add_input(cond);
+    let owner =
+        lexical_graph.insert_node(Node::new(NodeId(0), "If", vec![Some(cond)], vec![present]));
+    let mut body = Graph::new();
+    body.set_opset_import("test.state", 1);
+    let branch_prefix = Dim::Symbolic(body.intern_symbol("branch_prefix"));
+    let branch_present = Dim::Symbolic(body.intern_symbol("branch_present"));
+    let branch_width = Dim::Symbolic(body.intern_symbol("branch_width"));
+    let branch_input = body.create_named_value(
+        "past.0.key",
+        DataType::Float32,
+        shape(branch_prefix, branch_width),
     );
+    let branch_output = body.create_named_value(
+        "branch_result",
+        DataType::Float32,
+        shape(branch_present, branch_width),
+    );
+    let mut update = Node::new(
+        NodeId(0),
+        "StateUpdate",
+        vec![Some(branch_input)],
+        vec![branch_output],
+    );
+    update.set_domain("test.state");
+    body.insert_node(update);
+    body.add_output(branch_output);
+    lexical_graph.set_subgraph(owner, "then_branch", body.clone());
+    lexical_graph.set_subgraph(owner, "else_branch", body);
+    assert_eq!(lexical_graph.value(past).consumers().len(), 1);
+    assert_eq!(lexical_graph.captured_inputs_by_node()[&owner], [past]);
+
+    let expected = HashSet::from([sequence, width, next_width, opaque_sequence]);
+    assert_eq!(compute_capture_growing_symbols(&graph), expected);
+    assert_eq!(compute_capture_growing_symbols(&lexical_graph), expected);
 }
 
 // Design tradeoff of the growing DENYLIST (the accepted fallback): a benign
