@@ -511,11 +511,11 @@ impl KernelFactory for GroupNormFactory {
         _shapes: &[Shape],
         _dtypes: &[DataType],
     ) -> Option<String> {
-        nxrt_ep_api::group_normalization::unsupported_stash(node, opset)
+        nxrt_ep_ops::group_normalization::unsupported_stash(node, opset)
     }
 
     fn create(&self, node: &Node, _input_shapes: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
-        if let Some(reason) = nxrt_ep_api::group_normalization::unsupported_stash(node, self.since_version) {
+        if let Some(reason) = nxrt_ep_ops::group_normalization::unsupported_stash(node, self.since_version) {
             return Err(EpError::KernelFailed(reason));
         }
         let num_groups = node

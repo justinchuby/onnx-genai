@@ -131,7 +131,7 @@ impl KernelFactory for GroupNormalizationFactory {
         _shapes: &[nxrt_ir::Shape],
         _dtypes: &[nxrt_ir::DataType],
     ) -> Option<String> {
-        nxrt_ep_api::group_normalization::unsupported_stash(node, opset)
+        nxrt_ep_ops::group_normalization::unsupported_stash(node, opset)
     }
 
     fn create(&self, node: &Node, _input_shapes: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
@@ -162,7 +162,7 @@ fn parse_group_attributes(node: &Node, since_version: u64) -> Result<(usize, f32
                 "cuda_ep GroupNormalization: num_groups must be positive, got {groups}"
             ))
         })?;
-    if let Some(reason) = nxrt_ep_api::group_normalization::unsupported_stash(node, since_version) {
+    if let Some(reason) = nxrt_ep_ops::group_normalization::unsupported_stash(node, since_version) {
         return Err(not_implemented(reason));
     }
     Ok((
@@ -337,10 +337,10 @@ mod tests {
         assert!(parse_group_attributes(&node, 21).is_err());
         assert!(parse_group_attributes(&node, 18).is_ok());
         assert!(
-            nxrt_ep_api::group_normalization::unsupported_stash(&node, 21)
+            nxrt_ep_ops::group_normalization::unsupported_stash(&node, 21)
                 .unwrap()
                 .contains("stash_type=10")
         );
-        assert!(nxrt_ep_api::group_normalization::unsupported_stash(&node, 18).is_none());
+        assert!(nxrt_ep_ops::group_normalization::unsupported_stash(&node, 18).is_none());
     }
 }
