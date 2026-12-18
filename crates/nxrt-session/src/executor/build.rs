@@ -2635,7 +2635,7 @@ impl Executor {
             let opset = effective_opset(&self.graph, node);
             let shape_facts = self.kernel_shape_facts[i];
             let graph_tokens = self.captured_graph_tokens_for_plan_index(i);
-            let artifact_scope = self.provider_artifacts.scope();
+
             let (_, key) = self.cache.get_or_create(
                 node_id,
                 node,
@@ -2650,17 +2650,11 @@ impl Executor {
                 graph_tokens,
                 self.plan[i]
                     .graph_kernel
-                    .then_some(nxrt_ep_api::GraphKernelRequest {
+                    .then_some(nxrt_executor::SelectedGraphRequest {
                         initializer_resolver: Some(&nxrt_executor::WeightStoreInitializerResolver(
                             self.weights.as_ref(),
                         )),
                         execution_resources: self.execution_resources.as_ref(),
-                        scope: nxrt_ep_api::GraphKernelScope::Executor {
-                            provider: artifact_scope.provider(),
-                            executor: artifact_scope.executor(),
-                            generation: artifact_scope.generation(),
-                        },
-
                         graph: &self.graph,
                         node,
                         inputs: &self.plan[i].inputs,

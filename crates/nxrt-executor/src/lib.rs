@@ -27,7 +27,8 @@ pub use host_graph::{NativeGraphKernel, ScopedHostGraph};
 pub use initializers::PendingInitializerBuffers;
 pub use kernel::{
     CompiledKernel, ConstantState, GraphRebindContext, KernelCompilation, NodeConstantStates,
-    format_node_identity, is_immutable_initializer, resolve_kernel_constant_inputs,
+    SelectedGraphRequest, format_node_identity, is_immutable_initializer,
+    resolve_kernel_constant_inputs,
 };
 pub use maps::{FastMap, FastSet, FxBuildHasher};
 pub use node_state::{NodeRunStateRegistry, NodeStateScope, StateVisitor};

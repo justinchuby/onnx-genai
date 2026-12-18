@@ -1567,7 +1567,7 @@ impl KernelCache {
         provider_artifacts: &mut CompiledProviderArtifacts,
         ep: &dyn ExecutionProvider,
         graph_tokens: [Option<DeviceGraphToken>; DeviceGraphSlot::COUNT],
-        graph_request: Option<nxrt_ep_api::GraphKernelRequest<'_>>,
+        graph_request: Option<nxrt_executor::SelectedGraphRequest<'_>>,
     ) -> Result<(&CachedKernel, KernelKey)> {
         let key = KernelKey::new(node_id.0, input_shapes.to_vec(), shape_facts);
         if self.entries.contains_key(&key) {
@@ -1592,8 +1592,8 @@ impl KernelCache {
                 shape_facts,
                 graph_request,
             }
-            .prepare(provider_artifacts);
-            let rebind = if let Some(context) = prepared.rebind_context() {
+            .prepare(provider_artifacts)?;
+            let rebind = if prepared.rebind_context().is_some() {
                 self.ensure_node_index();
                 self.node_keys.get(&key.node).and_then(|keys| {
                     keys.iter()
@@ -1602,7 +1602,10 @@ impl KernelCache {
                                 return None;
                             }
                             let cached = self.entries.get(old)?;
-                            if cached.kernel.can_rebind(context, &old.shapes, input_shapes) {
+                            if cached
+                                .kernel
+                                .can_rebind(&prepared, &old.shapes, input_shapes)
+                            {
                                 Some((old, cached.last_used.get()))
                             } else {
                                 None

@@ -672,6 +672,17 @@ impl CompiledProviderArtifacts {
         self.authority.ep.as_ref()
     }
 
+    pub(crate) fn active_build_guard(&self) -> Result<Option<MutexGuard<'_, bool>>> {
+        Self::guard_build(&self.authority, self.committed)
+    }
+
+    fn guard_build(
+        authority: &ArtifactAuthority,
+        committed: bool,
+    ) -> Result<Option<MutexGuard<'_, bool>>> {
+        (!committed).then(|| authority.active_build()).transpose()
+    }
+
     pub fn scope(&self) -> ArtifactScope {
         ArtifactScope(self.authority.config)
     }
@@ -693,9 +704,7 @@ impl CompiledProviderArtifacts {
         graph: &Graph,
         finalized_banks: &[FinalizedExpertBank],
     ) -> Result<()> {
-        let _active_build = (!self.committed)
-            .then(|| self.authority.active_build())
-            .transpose()?;
+        let _active_build = Self::guard_build(&self.authority, self.committed)?;
         self.readiness.finalize_if_needed(
             self.authority.ep.as_ref(),
             self.authority.config,
@@ -708,9 +717,7 @@ impl CompiledProviderArtifacts {
         &self,
         exact_requirement: Option<&CapturedProviderArtifactRequirement>,
     ) -> Result<Option<Box<dyn ExecutorArtifactUseGuard>>> {
-        let _active_build = (!self.committed)
-            .then(|| self.authority.active_build())
-            .transpose()?;
+        let _active_build = self.active_build_guard()?;
         self.readiness.acquire_use(
             self.authority.ep.name(),
             self.authority.config,
@@ -719,17 +726,13 @@ impl CompiledProviderArtifacts {
     }
 
     pub fn captured_requirement(&self) -> Result<CapturedProviderArtifactRequirement> {
-        let _active_build = (!self.committed)
-            .then(|| self.authority.active_build())
-            .transpose()?;
+        let _active_build = self.active_build_guard()?;
         self.readiness
             .captured_requirement(self.authority.ep.name(), self.authority.config)
     }
 
     pub fn route_residency(&self) -> Result<ExecutorRouteResidency> {
-        let _active_build = (!self.committed)
-            .then(|| self.authority.active_build())
-            .transpose()?;
+        let _active_build = self.active_build_guard()?;
         self.readiness
             .route_residency(self.authority.ep.name(), self.scope().executor())
     }

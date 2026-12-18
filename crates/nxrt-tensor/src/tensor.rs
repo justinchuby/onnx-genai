@@ -2694,6 +2694,31 @@ impl Tensor {
         Ok(unsafe { host_prefix(buffer, expected) })
     }
 
+    /// Retain the validated Host bytes as an owned kernel output, without copying.
+    pub fn into_host_output_bytes(self) -> Result<nxrt_ep_api::HostOutputBytes> {
+        if self.dtype == DataType::Undefined {
+            return Err(TensorError::Internal(
+                "kernel output bytes require a known element type; resolve the runtime output dtype before publication".into(),
+            ));
+        }
+        self.try_as_host_bytes()?;
+        if self.retained_host_owner.is_some() {
+            return Err(TensorError::Internal(
+                "a retained Host cache can be quarantined after publication; return an independently owned Host tensor as the kernel output".into(),
+            ));
+        }
+        struct HostOutputTensor(Tensor);
+        impl AsRef<[u8]> for HostOutputTensor {
+            fn as_ref(&self) -> &[u8] {
+                // This wrapper owns the checked tensor and its immutable metadata.
+                self.0
+                    .try_as_host_bytes()
+                    .expect("validated Host output backing")
+            }
+        }
+        Ok(nxrt_ep_api::HostOutputBytes::retain(HostOutputTensor(self)))
+    }
+
     /// Replace this tensor's logical bytes without reallocating its backing
     /// buffer. Used by control-flow iteration inputs whose dtype/shape stay
     /// constant while their values change.

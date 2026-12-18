@@ -4,7 +4,7 @@
 //! admits, compiles, and owns one concrete kernel against the selected artifact scope.
 
 use std::any::Any;
-use std::sync::Arc;
+use std::sync::{Arc, MutexGuard};
 
 use nxrt_ep_api::{
     EpError, ExecutionProvider, GraphKernelRequest, Kernel, KernelConstantInput, KernelMatch,
@@ -192,13 +192,14 @@ impl CompiledKernel {
 
     pub fn can_rebind(
         &self,
-        context: &GraphRebindContext,
+        prepared: &PreparedKernelCompilation<'_>,
         old: &[Vec<usize>],
         new: &[Vec<usize>],
     ) -> bool {
         self.graph_rebind
             .as_ref()
-            .is_some_and(|previous| previous.matches(context))
+            .zip(prepared.rebind_context())
+            .is_some_and(|(previous, context)| previous.matches(context))
             && self.kernel.check_input_shape_rebind(old, new).is_ok()
     }
 }
@@ -212,18 +213,42 @@ pub struct KernelCompilation<'a> {
     pub constant_values: &'a [Option<KernelConstantInput<'a>>],
     pub opset: u64,
     pub shape_facts: KernelShapeFacts,
-    pub graph_request: Option<GraphKernelRequest<'a>>,
+    pub graph_request: Option<SelectedGraphRequest<'a>>,
+}
+
+/// Native graph compilation inputs without a provider artifact scope. The
+/// prepared compilation binds these inputs to its own selected runtime.
+pub struct SelectedGraphRequest<'a> {
+    pub initializer_resolver: Option<&'a dyn nxrt_ir::graph_rewrite::InitializerResolver>,
+    pub execution_resources: Option<&'a Arc<nxrt_ep_api::resources::ExecutionResources>>,
+    pub graph: &'a Graph,
+    pub node: &'a Node,
+    pub inputs: &'a [Option<ValueId>],
 }
 
 impl<'a> KernelCompilation<'a> {
     pub fn prepare(
-        self,
+        mut self,
         artifacts: &'a CompiledProviderArtifacts,
-    ) -> PreparedKernelCompilation<'a> {
-        let graph_context = self.graph_request.as_ref().map(|request| {
+    ) -> Result<PreparedKernelCompilation<'a>> {
+        let active_build = artifacts.active_build_guard()?;
+        let scope = artifacts.scope();
+        let request = self.graph_request.take().map(|request| GraphKernelRequest {
+            initializer_resolver: request.initializer_resolver,
+            execution_resources: request.execution_resources,
+            scope: nxrt_ep_api::GraphKernelScope::Executor {
+                provider: scope.provider(),
+                executor: scope.executor(),
+                generation: scope.generation(),
+            },
+            graph: request.graph,
+            node: request.node,
+            inputs: request.inputs,
+        });
+        let graph_context = request.as_ref().map(|request| {
             GraphRebindContext::new(
                 request,
-                artifacts.scope(),
+                scope,
                 artifacts.execution_provider(),
                 self.opset,
                 self.input_dtypes,
@@ -231,18 +256,22 @@ impl<'a> KernelCompilation<'a> {
                 self.constant_values,
             )
         });
-        PreparedKernelCompilation {
+        Ok(PreparedKernelCompilation {
             spec: self,
             artifacts,
+            request,
             graph_context,
-        }
+            active_build,
+        })
     }
 }
 
 pub struct PreparedKernelCompilation<'a> {
     spec: KernelCompilation<'a>,
     artifacts: &'a CompiledProviderArtifacts,
+    request: Option<GraphKernelRequest<'a>>,
     graph_context: Option<GraphRebindContext>,
+    active_build: Option<MutexGuard<'a, bool>>,
 }
 
 impl PreparedKernelCompilation<'_> {
@@ -262,7 +291,9 @@ impl PreparedKernelCompilation<'_> {
         let Self {
             spec,
             artifacts,
+            request,
             graph_context,
+            active_build: _active_build,
         } = self;
         let KernelCompilation {
             node_id,
@@ -273,7 +304,7 @@ impl PreparedKernelCompilation<'_> {
             constant_values,
             opset,
             shape_facts,
-            graph_request,
+            ..
         } = spec;
         let ep = artifacts.execution_provider();
         // Verify the EP claims this op at these concrete shapes/layouts
@@ -283,13 +314,13 @@ impl PreparedKernelCompilation<'_> {
             .map(|s| s.iter().map(|&d| Dim::Static(d)).collect())
             .collect();
         let layouts = vec![TensorLayout::contiguous(); input_shapes.len()];
-        if graph_request.is_none()
+        if request.is_none()
             && let KernelMatch::Unsupported { reason } =
                 ep.supports_op(node, opset, &shape_dims, input_dtypes, &layouts)
         {
             return Err(unsupported_op(node, node_id, opset, ep.name(), reason));
         }
-        let compiled = match graph_request {
+        let compiled = match request {
             Some(request) => ep.get_graph_kernel(request, input_shapes, opset),
             None => ep.get_kernel_for_executor(
                 artifacts.scope().provider(),

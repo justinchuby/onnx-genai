@@ -869,6 +869,7 @@ struct RebindObservations {
     preparations: AtomicUsize,
     resets: AtomicUsize,
     fail_reset: AtomicBool,
+    graph_scope: std::sync::Mutex<Option<nxrt_ep_api::GraphKernelScope>>,
 }
 #[derive(Debug, Default)]
 struct RebindProvider(Arc<RebindObservations>);
@@ -951,6 +952,7 @@ impl ExecutionProvider for RebindProvider {
         shapes: &[Vec<usize>],
         opset: u64,
     ) -> EpResult<Box<dyn Kernel>> {
+        *self.0.graph_scope.lock().unwrap() = Some(request.scope);
         self.get_kernel(request.node, shapes, opset)
     }
     fn allocate(&self, _: usize, _: usize) -> EpResult<nxrt_ep_api::DeviceBuffer> {
@@ -1003,7 +1005,7 @@ struct RebindFixture {
     dtypes: Vec<DataType>,
     facts: KernelShapeFacts,
     resources: Option<Arc<nxrt_ep_api::resources::ExecutionResources>>,
-    scope: nxrt_ep_api::GraphKernelScope,
+    resolver_present: bool,
     graph_request: bool,
     constants: Vec<u8>,
     tokens: [Option<DeviceGraphToken>; DeviceGraphSlot::COUNT],
@@ -1012,7 +1014,6 @@ impl RebindFixture {
     fn new() -> Self {
         let provider = Arc::new(RebindProvider::default());
         let (transaction, artifacts) = test_artifact_owner(provider.clone());
-        let scope = artifacts.scope();
         let mut graph = Box::new(Graph::new());
         graph.set_opset_import(String::new(), 29);
         let n = graph.intern_symbol("N");
@@ -1037,11 +1038,7 @@ impl RebindFixture {
             dtypes: vec![DataType::Float32; 2],
             facts: Default::default(),
             resources: None,
-            scope: nxrt_ep_api::GraphKernelScope::Executor {
-                provider: scope.provider(),
-                executor: scope.executor(),
-                generation: scope.generation(),
-            },
+            resolver_present: false,
             graph_request: true,
             constants: vec![0; 16],
             tokens: [None; DeviceGraphSlot::COUNT],
@@ -1059,12 +1056,12 @@ impl RebindFixture {
             }),
         ];
         let node = self.graph.node(self.node);
+        let resolver = nxrt_executor::WeightStoreInitializerResolver(WeightStore::new());
         let request = self
             .graph_request
-            .then_some(nxrt_ep_api::GraphKernelRequest {
-                initializer_resolver: None,
+            .then_some(nxrt_executor::SelectedGraphRequest {
+                initializer_resolver: self.resolver_present.then_some(&resolver),
                 execution_resources: self.resources.as_ref(),
-                scope: self.scope,
                 graph: &self.graph,
                 node,
                 inputs: node.inputs(),
@@ -1093,6 +1090,15 @@ impl RebindFixture {
 fn graph_kernel_rekey_moves_one_instance_and_revokes_old_workspace_collection() {
     let mut fixture = RebindFixture::new();
     let (pointer, old) = fixture.get(1).unwrap();
+    let scope = fixture.artifacts.scope();
+    assert_eq!(
+        *fixture.provider.0.graph_scope.lock().unwrap(),
+        Some(nxrt_ep_api::GraphKernelScope::Executor {
+            provider: scope.provider(),
+            executor: scope.executor(),
+            generation: scope.generation(),
+        })
+    );
     let validity = collection_evidence(&fixture.cache.entries[&old]);
     assert!(validity.is_current());
     let epoch = fixture.artifacts.checked_next_epoch().unwrap();
@@ -1109,6 +1115,39 @@ fn graph_kernel_rekey_moves_one_instance_and_revokes_old_workspace_collection() 
     assert_eq!(fixture.provider.0.preparations.load(Ordering::Relaxed), 1);
     assert_eq!(fixture.get(1).unwrap().0, pointer);
     assert!(!fixture.cache.entries.contains_key(&new));
+}
+
+#[test]
+fn retired_native_artifacts_cannot_prepare_a_graph_kernel() {
+    let provider = Arc::new(RebindProvider::default());
+    let (transaction, artifacts) = test_artifact_owner(provider.clone());
+    drop(transaction);
+    let graph = Graph::new();
+    let node = Node::new(NodeId(0), "Relu", vec![], vec![]);
+    let result = nxrt_executor::KernelCompilation {
+        node_id: NodeId(0),
+        node: &node,
+        input_shapes: &[],
+        input_dtypes: &[],
+        constant_inputs: &[],
+        constant_values: &[],
+        opset: 17,
+        shape_facts: KernelShapeFacts::default(),
+        graph_request: Some(nxrt_executor::SelectedGraphRequest {
+            initializer_resolver: None,
+            execution_resources: None,
+            graph: &graph,
+            node: &node,
+            inputs: &[],
+        }),
+    }
+    .prepare(&artifacts);
+    let error = match result {
+        Ok(_) => panic!("a retired scope cannot prepare kernels"),
+        Err(error) => error,
+    };
+    assert!(error.to_string().contains("already retired this scope"));
+    assert_eq!(provider.0.compiles.load(Ordering::Relaxed), 0);
 }
 #[test]
 fn graph_kernel_rekey_refuses_changed_cold_context_facts_and_constant_mask() {
@@ -1128,7 +1167,7 @@ fn graph_kernel_rekey_refuses_changed_cold_context_facts_and_constant_mask() {
         match case {
             0 => fixture.mask[1] = false,
             1 => fixture.facts.capture_eligible = true,
-            2 => fixture.scope = nxrt_ep_api::GraphKernelScope::Unscoped,
+            2 => fixture.resolver_present = true,
             3 => {
                 let (transaction, artifacts) = test_artifact_owner(fixture.provider.clone());
                 fixture._transaction = transaction;

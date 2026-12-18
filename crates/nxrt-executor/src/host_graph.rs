@@ -14,13 +14,6 @@ pub trait ScopedHostGraph: Send + 'static {
     ) -> nxrt_ep_api::Result<Vec<Tensor>>;
 }
 
-struct OwnedHostOutput(Tensor);
-impl AsRef<[u8]> for OwnedHostOutput {
-    fn as_ref(&self) -> &[u8] {
-        self.0.as_bytes()
-    }
-}
-
 pub struct NativeGraphKernel<E> {
     caller_resources: Option<Arc<nxrt_ep_api::resources::ExecutionResources>>,
     execution: Mutex<E>,
@@ -65,6 +58,7 @@ impl<E: ScopedHostGraph> Kernel for NativeGraphKernel<E> {
     fn execute(&self, _: &[TensorView], _: &mut [TensorMut]) -> nxrt_ep_api::Result<()> {
         Err(EpError::KernelFailed("native graph requires kernel-sized output dispatch; invoke execute_kernel_sized with actual host input geometry".into()))
     }
+
     fn has_kernel_sized_outputs(&self) -> bool {
         true
     }
@@ -127,22 +121,79 @@ impl<E: ScopedHostGraph> Kernel for NativeGraphKernel<E> {
             _ => return Err(EpError::KernelFailed("native graph resource envelope differs from its compilation configuration; compile the complete nested graph with the enclosing session's prepared resources".into())),
         }
         let outputs = executor.execute_host_graph(&inputs)?;
+        drop(executor);
         if outputs.len() != requested.len() {
             return Err(EpError::KernelFailed(
                 "native graph output arity changed; preserve graph output slots during compilation"
                     .into(),
             ));
         }
-        Ok(outputs
+        outputs
             .into_iter()
             .zip(requested)
-            .map(|(tensor, &present)| {
-                present.then(|| KernelSizedOutput {
-                    shape: tensor.shape.clone(),
-                    dtype: tensor.dtype,
-                    bytes: nxrt_ep_api::HostOutputBytes::retain(OwnedHostOutput(tensor)),
-                })
+            .enumerate()
+            .map(|(slot, (tensor, &present))| {
+                if !present {
+                    return Ok(None);
+                }
+                let shape = tensor.shape.clone();
+                let dtype = tensor.dtype;
+                let bytes = tensor.into_host_output_bytes().map_err(|error| {
+                    EpError::KernelFailed(format!(
+                        "native graph output slot {slot} ({dtype:?}, shape {shape:?}) cannot retain Host bytes: {error}"
+                    ))
+                })?;
+                Ok(Some(KernelSizedOutput { shape, dtype, bytes }))
             })
-            .collect())
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nxrt_ir::DataType;
+    use std::collections::VecDeque;
+
+    struct Outputs(VecDeque<Tensor>);
+
+    impl ScopedHostGraph for Outputs {
+        fn execute_host_graph(
+            &mut self,
+            _: &[(&str, HostTensorRef<'_>)],
+        ) -> nxrt_ep_api::Result<Vec<Tensor>> {
+            Ok(vec![self.0.pop_front().expect("test output")])
+        }
+    }
+
+    #[test]
+    fn invalid_requested_output_does_not_poison_the_host_graph() {
+        let invalid = || Tensor::from_strings(vec![1], vec!["not Host bytes".into()]).unwrap();
+        let valid = Tensor::from_raw(DataType::Uint8, vec![2], &[3, 5]).unwrap();
+        let original = valid.device_ptr();
+        let graph = NativeGraphKernel::new(
+            Outputs(VecDeque::from([invalid(), valid, invalid()])),
+            None,
+            vec![],
+            0,
+            1,
+        )
+        .unwrap();
+        let execute = |requested| {
+            graph.execute_kernel_sized(
+                &[],
+                &[requested],
+                nxrt_ep_api::resources::KernelExecutionContext::new(None, None),
+            )
+        };
+        let error = execute(true).unwrap_err().to_string();
+        assert!(
+            error.contains("output slot 0") && error.contains("string storage"),
+            "{error}"
+        );
+        let output = execute(true).unwrap().pop().flatten().unwrap();
+        assert_eq!(output.bytes.as_ref(), &[3, 5]);
+        assert_eq!(output.bytes.as_ref().as_ptr().cast(), original);
+        assert!(execute(false).unwrap()[0].is_none());
     }
 }

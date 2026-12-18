@@ -875,7 +875,6 @@ impl Executor {
         // paged weights now have concrete views and take the normal compute path.
         let has_lazy_inputs = in_infos.iter().any(|info| info.lazy_unresolved);
 
-        let artifact_config = self.provider_artifacts.scope();
         // Eager seam variants are not baked into the installed executable, so
         // evicting one must not reset an otherwise valid segmented graph.
         let graph_tokens = self.captured_graph_tokens_for_plan_index(pi);
@@ -994,17 +993,11 @@ impl Executor {
                     provider_artifacts,
                     ep.as_ref(),
                     graph_tokens,
-                    graph_kernel.then_some(nxrt_ep_api::GraphKernelRequest {
+                    graph_kernel.then_some(nxrt_executor::SelectedGraphRequest {
                         initializer_resolver: Some(&nxrt_executor::WeightStoreInitializerResolver(
                             weights.as_ref(),
                         )),
                         execution_resources: ctx.execution_resources,
-                        scope: nxrt_ep_api::GraphKernelScope::Executor {
-                            provider: artifact_config.provider(),
-                            executor: artifact_config.executor(),
-                            generation: artifact_config.generation(),
-                        },
-
                         graph: ctx.graph,
                         node,
                         inputs,
