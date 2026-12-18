@@ -400,7 +400,10 @@ fn profile_ops_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
         std::env::var("ONNX_GENAI_PROFILE_OPS").is_ok_and(|value| {
-            value == "1" || value.eq_ignore_ascii_case("true") || value.eq_ignore_ascii_case("sync")
+            value == "1"
+                || value.eq_ignore_ascii_case("true")
+                || value.eq_ignore_ascii_case("sync")
+                || value.eq_ignore_ascii_case("shapes")
         })
     })
 }
