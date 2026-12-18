@@ -3060,7 +3060,16 @@ impl ExecutionProvider for DriftProvider {
     }
 
     fn allocate(&self, size: usize, alignment: usize) -> Result<DeviceBuffer> {
-        self.host.allocate(size, alignment)
+        // SAFETY: The Host leaf shares this exact CPU context, which also
+        // receives raw buffers back through deallocate with their layouts.
+        unsafe {
+            nxrt_ep_api::host_buffer::allocate(
+                self.host.raw_host_allocator(),
+                self.device_id(),
+                size,
+                alignment,
+            )
+        }
     }
     fn deallocate(&self, buffer: DeviceBuffer) -> Result<()> {
         self.host.deallocate(buffer)

@@ -13782,6 +13782,18 @@ fn metal_v5_host_copy_async_completes_before_returning_its_fence() -> anyhow::Re
         host: Arc::new(crate::CpuExecutionProvider::new()?),
         graph_compiler: None,
     };
+    let leaf = provider.control_flow_leaf();
+    assert!(Arc::ptr_eq(&provider.host, &leaf.host));
+    let mut raw = provider.allocate(7, 64)?;
+    assert_eq!(raw.len(), 7);
+    assert_eq!(raw.as_ptr().addr() % 64, 0);
+    provider.copy_from_host(&[1; 7], &mut raw)?;
+    let mut readback = [0; 7];
+    leaf.copy_to_host(&raw, &mut readback)?;
+    raw.require_backing_release();
+    leaf.deallocate(raw)?;
+    assert_eq!(readback, [1; 7]);
+
     let data = [0x01_u8, 0x02, 0x03];
     let mut output = [0xff_u8; 4];
     let device = provider.device_id();

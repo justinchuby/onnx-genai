@@ -255,6 +255,11 @@ impl CpuExecutionProvider {
         Ok(self)
     }
 
+    /// Share the backing used by ordinary raw Host buffers, not managed pools.
+    pub fn raw_host_allocator(&self) -> &dyn nxrt_memory_api::DeviceAllocator {
+        self.context.memory.as_ref()
+    }
+
     fn context_mut(&mut self) -> Result<&mut CpuExecutionContext> {
         std::sync::Arc::get_mut(&mut self.context).ok_or_else(|| EpError::KernelFailed(
             "CPU execution context is already shared with a native graph; configure its allocator before publishing or forking the provider, rather than splitting its workspace and memory authorities".into()
@@ -1316,34 +1321,16 @@ impl ExecutionProvider for CpuExecutionProvider {
             return memory.allocate(size, alignment, self.device);
         }
 
-        if alignment == 0 || !alignment.is_power_of_two() {
-            return Err(EpError::AlignmentError);
+        // SAFETY: The provider owns this backing across every use; its raw
+        // deallocation path returns the original pointer and layout to it.
+        unsafe {
+            nxrt_ep_api::host_buffer::allocate(
+                self.raw_host_allocator(),
+                self.device,
+                size,
+                alignment,
+            )
         }
-        // One allocator for the whole project: the same `DeviceAllocator` a
-        // caller can install on the ONNX Runtime side backs this one, so an
-        // allocator is written once rather than once per backend. The default
-        // is `HostAllocator`, which is the `std::alloc` code this used to
-        // inline.
-        let ptr = self
-            .context
-            .memory
-            .allocate(size, alignment)
-            .map_err(|error| {
-                // Keep what the allocator said. Reporting every failure as "out of
-                // memory" describes an alignment rejection, or a substituted
-                // allocator refusing for its own reason, as exhausted RAM and sends
-                // the reader looking in the wrong place.
-                EpError::KernelFailed(format!(
-                    "cpu_ep: could not allocate {size} bytes aligned to {alignment}: {error}"
-                ))
-            })?;
-        // SAFETY: `ptr` is a fresh, unique, non-null allocation of at least
-        // `size` bytes aligned to `alignment`, owned by this EP and freed
-        // exactly once in `deallocate` (invariant #2). No other handle aliases
-        // it. We record the caller-requested `size`.
-        Ok(unsafe {
-            DeviceBuffer::from_raw_parts(ptr.as_ptr().cast(), self.device, size, alignment)
-        })
     }
 
     fn stable_input_backing<'a>(
