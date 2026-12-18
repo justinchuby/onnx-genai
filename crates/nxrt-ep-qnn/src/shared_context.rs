@@ -598,8 +598,6 @@ pub struct RegisteredContextWeight {
     pub quant: QuantEncoding,
     /// True when registered once in the `QnnContext` via `QnnTensor_createContextTensor`.
     pub is_context_tensor: bool,
-    /// Single shared host copy of raw bytes (used only when backend falls back to graph-local static tensors).
-    pub raw_bytes: Arc<[u8]>,
 }
 
 /// Observability statistics for a [`QnnSharedContext`].
@@ -611,7 +609,8 @@ pub struct SharedContextStats {
     pub unique_weight_bytes: u64,
     /// Number of times a graph reused an already-registered weight via `WeightId` match.
     pub deduplicated_weight_hits: usize,
-    /// Cumulative raw weight bytes saved by cross-session/cross-graph deduplication.
+    /// Logical size of repeated weight references. The backend may still need
+    /// separate graph-local tensors; this is not a resident-memory estimate.
     pub deduplicated_bytes_saved: u64,
     /// Number of graphs compiled into this context.
     pub graphs_compiled: usize,
@@ -858,19 +857,18 @@ impl QnnSharedContext {
         }
 
         let qnn_name = format!("w_shared_{}", weight_id.short_hex());
-        let mut owned = OwnedQnnTensor::new(
-            0,
-            &qnn_name,
-            QNN_TENSOR_TYPE_STATIC,
-            data_type,
-            dims,
-            quant,
-            Some(raw_bytes),
-        )?;
-
         let (is_context_tensor, context_tensor_id) = if inner.context_tensors_supported
             && let Some(create_ctx_tensor) = self.runtime.vtable().tensorCreateContextTensor
         {
+            let mut owned = OwnedQnnTensor::new(
+                0,
+                &qnn_name,
+                QNN_TENSOR_TYPE_STATIC,
+                data_type,
+                dims,
+                quant,
+                Some(raw_bytes),
+            )?;
             let mut raw_tensor = owned.to_raw_tensor();
             // SAFETY: `owned` remains live and unmoved for the synchronous call.
             let status = unsafe { create_ctx_tensor(inner.context_handle, &mut raw_tensor) };
@@ -906,7 +904,6 @@ impl QnnSharedContext {
             dims: dims.to_vec(),
             quant: quant.clone(),
             is_context_tensor,
-            raw_bytes: Arc::from(raw_bytes),
         };
         inner.weights.insert(weight_id, entry.clone());
         inner.stats.unique_weights = inner.weights.len();
@@ -1134,10 +1131,9 @@ impl QnnSharedContext {
         names
     }
 
-    /// Total raw bytes across unique static weights registered in this context.
+    /// Logical size of the unique registered weights, not a Host allocation.
     pub fn unique_weight_bytes(&self) -> usize {
-        let inner = self.inner.lock().expect("QnnSharedContext mutex poisoned");
-        inner.weights.values().map(|w| w.raw_bytes.len()).sum()
+        usize::try_from(self.stats().unique_weight_bytes).unwrap_or(usize::MAX)
     }
 }
 
