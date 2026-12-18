@@ -99,6 +99,7 @@ pub(super) fn graph_component(
         row_scope: None,
         cache_affects_state: BTreeSet::new(),
         batch_capacity: None,
+        extensions: Default::default(),
     })
 }
 pub(super) fn invoke(
@@ -642,6 +643,7 @@ fn attach_multimodal(
                 row_scope: None,
                 cache_affects_state: BTreeSet::new(),
                 batch_capacity: None,
+                extensions: Default::default(),
             },
         );
         let mut vision_component = component(
@@ -767,6 +769,7 @@ fn attach_multimodal(
                 row_scope: None,
                 cache_affects_state: BTreeSet::new(),
                 batch_capacity: None,
+                extensions: Default::default(),
             },
         );
         let mut audio_component = component(

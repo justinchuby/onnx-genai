@@ -1187,6 +1187,7 @@ mod tests {
                 update: Some(StateUpdate::Append),
                 reuse: Default::default(),
                 capabilities: Default::default(),
+                quantization: None,
                 ports: [("pk", "ck"), ("pv", "cv")]
                     .into_iter()
                     .map(|(input, output)| DecoderStatePort {

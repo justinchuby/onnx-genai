@@ -1764,6 +1764,7 @@ pub(super) mod fixed_slot_tests {
                 aliasing: StateAliasing::Forbidden,
                 reuse: Default::default(),
                 capabilities: Default::default(),
+                quantization: None,
                 ports: vec![DecoderStatePort {
                     input: "past".into(),
                     output: "present".into(),
@@ -1808,6 +1809,7 @@ pub(super) mod fixed_slot_tests {
                 aliasing: StateAliasing::Forbidden,
                 reuse: Default::default(),
                 capabilities: Default::default(),
+                quantization: None,
                 ports: vec![DecoderStatePort {
                     input: "counter".into(),
                     output: "next_counter".into(),

@@ -128,6 +128,13 @@ pub enum PackageExecutionError {
         /// Exact DFlash contract version declared by the package.
         version: String,
     },
+    /// Package declares a namespaced speculative proposal execution extension
+    /// this runtime does not implement.
+    #[error(
+        "package declares speculative proposal execution extension '{identity}@{version}', \
+         which this runtime does not implement; refusing before workflow execution"
+    )]
+    SpeculativeExtensionUnavailable { identity: String, version: String },
     /// DFlash components cannot be executed as an ordinary workflow pass:
     /// doing so would bypass verification and accepted-prefix commit.
     #[error(

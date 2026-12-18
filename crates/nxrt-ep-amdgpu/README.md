@@ -1,0 +1,24 @@
+# Native AMD GPU execution provider
+
+This Linux bring-up ports the HIP device and MIGraphX GPU execution path from
+[AMD's ONNX Runtime plugin](https://github.com/onnxruntime/onnxruntime-ep-amdgpu/tree/b2782b98472dc1c01a68eefd4b61832146239eeb)
+to the native `nxrt_ep_api::ExecutionProvider` contract. The upstream MIT
+notice is in [`LICENSE.upstream`](LICENSE.upstream).
+
+The provider explicitly targets MIGraphX on Linux. It does not import the
+upstream umbrella provider's model-name routing or DirectML default for gfx9.
+Like the upstream MIGraphX path, it disables automatic host transfers, binds
+device inputs and the caller's device output, and executes on an explicit
+HIP stream. Calls currently synchronize before returning.
+
+The admitted surface is contiguous, concrete, rank-2 FP32 ONNX `MatMul`.
+This is not a general GGUF, multimodal, or serving backend. Use
+`AmdGpuExecutionProvider::load` with the trusted ROCm `lib` directory and a
+visible GPU ordinal; neither ROCm nor a GPU is needed to compile this crate.
+
+On a Linux host with HIP and MIGraphX under `/opt/rocm`, run the explicit
+hardware test under the shared host queue:
+
+```sh
+tq run cargo test -p nxrt-ep-amdgpu --test migraphx_gpu -- --ignored
+```

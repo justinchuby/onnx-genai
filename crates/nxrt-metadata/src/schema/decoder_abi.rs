@@ -17,7 +17,7 @@ pub enum TargetVerification {
 }
 
 /// Model properties that are baked into the graph or advertised as configurable.
-#[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ModelCapabilities {
     /// Complete target prefix-equivalence, never inferred from an absent RNG
@@ -26,9 +26,11 @@ pub struct ModelCapabilities {
     pub target_verification: TargetVerification,
 
     /// Attention architecture and dimensions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attention: Option<AttentionConfig>,
 
     /// Maximum total sequence length, in tokens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(range(min = 1))]
     pub max_sequence_length: Option<usize>,
 
@@ -252,6 +254,7 @@ pub struct DecoderStateGroup {
     pub update: Option<StateUpdate>,
     pub reuse: StateReuse,
     pub capabilities: StateGroupCapabilities,
+    pub quantization: Option<StateQuantizationContract>,
     pub ports: Vec<DecoderStatePort>,
 }
 
@@ -706,7 +709,7 @@ pub struct LoopStatePair {
 }
 
 /// Build-time attention architecture and dimensions.
-#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AttentionConfig {
     /// Attention architecture.
@@ -719,18 +722,22 @@ pub struct AttentionConfig {
     pub attention_type: String,
 
     /// Number of key/value heads; required by runtimes that need explicit GQA dimensions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(range(min = 1))]
     pub num_kv_heads: Option<usize>,
 
     /// Number of query/attention heads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(range(min = 1))]
     pub num_attention_heads: Option<usize>,
 
     /// Per-head hidden dimension.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(range(min = 1))]
     pub head_dim: Option<usize>,
 
     /// Sliding-window length in tokens, or null for full-context attention.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(range(min = 1))]
     pub sliding_window: Option<usize>,
 
@@ -738,6 +745,7 @@ pub struct AttentionConfig {
     /// sliding window (StreamingLLM). Only meaningful when `sliding_window` is
     /// set; `null` or `0` disables sink retention. These first tokens stabilize
     /// the attention distribution and are never evicted by the window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(range(min = 0))]
     pub sink_tokens: Option<usize>,
 
@@ -749,12 +757,13 @@ pub struct AttentionConfig {
     pub key_sequence_lengths: Option<KeySequenceLengthsSpec>,
 
     /// Compatible attention behavior for runtimes that do not recognize `type`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<schema_vocabulary::AttentionType>")]
     pub fallback_behavior: Option<String>,
 }
 
 /// Explicit compatibility rules for attention key-sequence-length metadata.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct KeySequenceLengthsSpec {
     /// Optional scalar compatibility. `unit_batch` authorizes a contiguous
@@ -764,7 +773,7 @@ pub struct KeySequenceLengthsSpec {
 }
 
 /// Permitted scalar compatibility for attention key-sequence lengths.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum SequenceLengthScalarBroadcast {
     /// Interpret one rank-0 value as the canonical one-element vector only for
@@ -773,25 +782,29 @@ pub enum SequenceLengthScalarBroadcast {
 }
 
 /// Runtime-independent model-weight quantization intent.
-#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct QuantizationIntent {
     /// Default precision or quantization recipe for model weights.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<schema_vocabulary::Precision>")]
     pub default: Option<String>,
 
     /// Layer- or component-specific precision overrides.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub overrides: Option<Vec<QuantizationOverride>>,
 }
 
 /// Precision override for selected layers or a named graph component.
-#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct QuantizationOverride {
     /// Layer indices to which the override applies; negative indices count from the end.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub layers: Option<Vec<i32>>,
 
     /// Logical component path, for example `attention.qk` or `lm_head`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(length(min = 1))]
     pub component: Option<String>,
 

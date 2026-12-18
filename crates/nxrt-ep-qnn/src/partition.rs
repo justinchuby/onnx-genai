@@ -13,8 +13,8 @@ use crate::ffi::{
 };
 use crate::kernel::QnnCompiledGraphKernel;
 use crate::lowering::{
-    LoweredQnnOp, LoweredTensor, LoweredUnit, OwnedQnnOpConfig, lower_graph_candidates,
-    onnx_to_qnn_dtype, read_initializer_bytes, require_static_dims,
+    LoweredTensor, LoweredUnit, OwnedQnnOpConfig, lower_graph_candidates, onnx_to_qnn_dtype,
+    read_initializer_bytes, require_static_dims,
 };
 use crate::shared_context::{IoTensorSpec, OwnedQnnTensor, QnnSharedContext, QuantEncoding};
 
@@ -549,8 +549,8 @@ pub fn compile_partition(
 
                 // Static initializer weight -> deduplicate via `QnnSharedContext`!
                 if let Some(bytes) = read_initializer_bytes(graph, *value_id, resolver) {
-                    let reg =
-                        shared_context.get_or_register_weight(*data_type, dims, quant, bytes)?;
+                    let (reg, graph_local_backing) =
+                        shared_context.register_weight(*data_type, dims, quant, bytes)?;
                     let tref = if reg.is_context_tensor {
                         CreatedTensorRef {
                             id: reg.context_tensor_id,
@@ -563,15 +563,18 @@ pub fn compile_partition(
                     } else if let Some(existing_local) = graph_local_weights.get(&reg.weight_id) {
                         existing_local.clone()
                     } else {
-                        let mut owned_w = Box::new(OwnedQnnTensor::new(
-                            0,
-                            &reg.qnn_name,
-                            QNN_TENSOR_TYPE_STATIC,
-                            reg.data_type,
-                            &reg.dims,
-                            &reg.quant,
-                            Some(bytes),
-                        )?);
+                        let mut owned_w = match graph_local_backing {
+                            Some(owned) => owned,
+                            None => Box::new(OwnedQnnTensor::new(
+                                0,
+                                &reg.qnn_name,
+                                QNN_TENSOR_TYPE_STATIC,
+                                reg.data_type,
+                                &reg.dims,
+                                &reg.quant,
+                                Some(bytes),
+                            )?),
+                        };
                         let mut raw = owned_w.to_raw_tensor();
                         // SAFETY: `owned_w` stays heap-pinned in `pinned_tensors` until `QnnGraph_finalize`.
                         let st = unsafe { create_graph_tensor(graph_handle, &mut raw) };
@@ -714,7 +717,8 @@ pub fn compile_partition(
                 bytes,
                 ..
             } => {
-                let reg = shared_context.get_or_register_weight(*data_type, dims, quant, bytes)?;
+                let (reg, graph_local_backing) =
+                    shared_context.register_weight(*data_type, dims, quant, bytes)?;
                 let tref = if reg.is_context_tensor {
                     CreatedTensorRef {
                         id: reg.context_tensor_id,
@@ -727,15 +731,18 @@ pub fn compile_partition(
                 } else if let Some(existing_local) = graph_local_weights.get(&reg.weight_id) {
                     existing_local.clone()
                 } else {
-                    let mut owned_w = Box::new(OwnedQnnTensor::new(
-                        0,
-                        &reg.qnn_name,
-                        QNN_TENSOR_TYPE_STATIC,
-                        reg.data_type,
-                        &reg.dims,
-                        &reg.quant,
-                        Some(bytes),
-                    )?);
+                    let mut owned_w = match graph_local_backing {
+                        Some(owned) => owned,
+                        None => Box::new(OwnedQnnTensor::new(
+                            0,
+                            &reg.qnn_name,
+                            QNN_TENSOR_TYPE_STATIC,
+                            reg.data_type,
+                            &reg.dims,
+                            &reg.quant,
+                            Some(bytes),
+                        )?),
+                    };
                     let mut raw = owned_w.to_raw_tensor();
                     // SAFETY: `owned_w` stays heap-pinned in `pinned_tensors` until `QnnGraph_finalize`.
                     let st = unsafe { create_graph_tensor(graph_handle, &mut raw) };
@@ -776,25 +783,20 @@ pub fn compile_partition(
     // 3. Emit every lowered QNN op into `graph_handle` via `QnnGraph_addNode`.
     for unit in &partition.units {
         for op in &unit.ops {
-            let scoped_op = LoweredQnnOp {
-                name: format!("{graph_name}_{}", op.name),
-                qnn_op_type: op.qnn_op_type,
-                params: op.params.clone(),
-                inputs: op.inputs.clone(),
-                outputs: op.outputs.clone(),
-            };
-            let q_inputs = scoped_op
+            let scoped_name = format!("{graph_name}_{}", op.name);
+            let q_inputs = op
                 .inputs
                 .iter()
                 .map(&mut resolve_tensor)
                 .collect::<Result<Vec<_>>>()?;
-            let q_outputs = scoped_op
+            let q_outputs = op
                 .outputs
                 .iter()
                 .map(&mut resolve_tensor)
                 .collect::<Result<Vec<_>>>()?;
 
-            let mut owned_cfg = OwnedQnnOpConfig::build(&scoped_op, q_inputs, q_outputs)?;
+            let mut owned_cfg =
+                OwnedQnnOpConfig::build_named(&scoped_name, op, q_inputs, q_outputs)?;
             // SAFETY: `graph_handle` is a live unfinalized graph created on `runtime`.
             unsafe {
                 owned_cfg.register_param_tensors(backend, graph_handle, create_graph_tensor)?;
@@ -810,8 +812,8 @@ pub fn compile_partition(
                     status,
                     format!(
                         "op '{}' ({}): {}",
-                        scoped_op.name,
-                        scoped_op.qnn_op_type,
+                        scoped_name,
+                        op.qnn_op_type,
                         runtime.format_error_detail(status)
                     ),
                 ));

@@ -774,7 +774,10 @@ mod set_tests {
             crate::WorkflowStoragePolicy::Reusable
         );
         let serialized = serde_json::to_value(&spec.workflow).unwrap();
-        assert!(serialized.get("storage_policy").is_none());
+        assert_eq!(
+            serialized.get("storage_policy"),
+            Some(&serde_json::json!("reusable"))
+        );
         spec.workflow.storage_policy = crate::WorkflowStoragePolicy::PrivateHost;
         crate::validation::validate_pipeline_spec(spec).unwrap();
     }
