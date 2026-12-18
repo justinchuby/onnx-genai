@@ -3256,11 +3256,20 @@ fn check_whole_graph_packed_expert_routes(
 #[test]
 #[ignore = "requires the primitive Drift Metal backend"]
 fn metal_v5_whole_graph_packed_row_gather() -> anyhow::Result<()> {
-    use nxrt_ep_api::{DevicePtr, DevicePtrMut, TensorMut, TensorView};
+    use std::sync::Arc;
+
+    use nxrt_ep_api::{
+        DevicePtr, DevicePtrMut, ExecutionProvider, GraphKernelScope, Kernel, TensorMut,
+        TensorView,
+        resources::{ExecutionResources, KernelExecutionContext},
+    };
+    use nxrt_ep_cpu::{CpuBufferMemory, CpuExecutionProvider, CpuMemoryResources};
     use nxrt_ir::{
-        Attribute, DataType, DeviceId, Node, NodeId, RUNTIME_DOMAIN, TensorData, WeightRef,
+        Attribute, DataType, DeviceId, Dim, Node, NodeId, RUNTIME_DOMAIN, TensorData, WeightRef,
         static_shape,
     };
+    use nxrt_memory_api::DeviceKey;
+    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor, ProcessMemoryManager};
 
     let path = std::env::var_os(crate::BACKEND_PATH).unwrap();
     let backend = crate::Backend::load(std::path::Path::new(&path))?;
@@ -3268,9 +3277,6 @@ fn metal_v5_whole_graph_packed_row_gather() -> anyhow::Result<()> {
     graph.set_opset_import(RUNTIME_DOMAIN, 1);
     let bank = graph.create_value(DataType::Uint8, static_shape([288]));
     let indices = graph.create_value(DataType::Int64, static_shape([2]));
-    graph
-        .value_mut(indices)
-        .set_name(Some("row_indices".into()));
     let rows = graph.create_value(DataType::Float32, static_shape([2, 32]));
     let repeated = graph.create_value(DataType::Float32, static_shape([4, 32]));
     let output = graph.create_value(DataType::Float32, static_shape([4, 32]));
@@ -3301,7 +3307,7 @@ fn metal_v5_whole_graph_packed_row_gather() -> anyhow::Result<()> {
     gather
         .attributes
         .insert("shape".into(), Attribute::Ints(vec![16, 32]));
-    graph.insert_node(gather);
+    let gather = graph.insert_node(gather);
     graph.insert_node(Node::new(
         NodeId(2),
         "Tile",
@@ -3314,11 +3320,10 @@ fn metal_v5_whole_graph_packed_row_gather() -> anyhow::Result<()> {
         vec![Some(repeated)],
         vec![output],
     ));
-    let kernel = crate::drift::graph::prepare_concrete_with_chunk_limit(
-        backend.primitive_api.clone(),
-        &graph,
-        144,
-    )?;
+    let prepare = |graph: &nxrt_ir::Graph, compiler| {
+        crate::drift::graph::prepare_partition(backend.primitive_api.clone(), graph, 144, compiler)
+    };
+    let direct = prepare(&graph, None)?;
 
     let mut packed = [0u8; 288];
     for (row, code) in packed
@@ -3329,24 +3334,28 @@ fn metal_v5_whole_graph_packed_row_gather() -> anyhow::Result<()> {
         row[2..].fill(code);
     }
     let cpu = DeviceId::cpu();
-    let run = |routes: &[i64; 2], result: &mut [f32; 128]| {
-        kernel.execute(
-            &[
-                TensorView::new(
-                    DevicePtr(packed.as_ptr().cast()),
-                    DataType::Uint8,
-                    &[288],
-                    &[1],
-                    cpu,
-                ),
-                TensorView::new(
-                    DevicePtr(routes.as_ptr().cast()),
-                    DataType::Int64,
-                    &[2],
-                    &[1],
-                    cpu,
-                ),
-            ],
+    let run = |kernel: &dyn Kernel,
+               routes: Option<&[i64; 2]>,
+               result: &mut [f32; 128],
+               resources: Option<&ExecutionResources>| {
+        let mut inputs = vec![TensorView::new(
+            DevicePtr(packed.as_ptr().cast()),
+            DataType::Uint8,
+            &[288],
+            &[1],
+            cpu,
+        )];
+        if let Some(routes) = routes {
+            inputs.push(TensorView::new(
+                DevicePtr(routes.as_ptr().cast()),
+                DataType::Int64,
+                &[2],
+                &[1],
+                cpu,
+            ));
+        }
+        kernel.execute_in_context(
+            &inputs,
             &mut [TensorMut::new(
                 DevicePtrMut(result.as_mut_ptr().cast()),
                 DataType::Float32,
@@ -3354,66 +3363,116 @@ fn metal_v5_whole_graph_packed_row_gather() -> anyhow::Result<()> {
                 &[32, 1],
                 cpu,
             )],
+            KernelExecutionContext::new(None, resources),
         )
     };
-    let mut result = [0.; 128];
-    for invalid in [-17, 16, 1_i64 << 32] {
-        let error = run(&[0, invalid], &mut result).unwrap_err();
-        assert!(error.to_string().contains("packed row table"), "{error}");
-        assert_eq!(result, [0.; 128]);
-    }
-    run(&[-1, 0], &mut result)?;
-    assert_eq!(&result[..32], &[-3.; 32]);
-    assert_eq!(&result[32..64], &[-1.; 32]);
-    assert_eq!(&result[..64], &result[64..]);
-    run(&[0, -1], &mut result)?;
-    assert_eq!(&result[..32], &[-1.; 32]);
-    assert_eq!(&result[32..64], &[-3.; 32]);
-    assert_eq!(&result[..64], &result[64..]);
-    graph.remove_input(1);
-    graph.set_initializer(
-        indices,
-        WeightRef::Inline(
-            TensorData::from_raw(
-                DataType::Int64,
-                vec![2],
-                [-1_i64, 14]
-                    .into_iter()
-                    .flat_map(i64::to_le_bytes)
-                    .collect(),
+    let check = |kernel: &dyn Kernel, offset: i64, resources: Option<&ExecutionResources>| {
+        let mut result = [f32::NAN; 128];
+        for invalid in [-17, 16, 1_i64 << 32] {
+            let error = run(
+                kernel,
+                Some(&[-offset, invalid - offset]),
+                &mut result,
+                resources,
             )
-            .into(),
+            .unwrap_err();
+            // Only compact host selection reports the actual offending index.
+            assert!(
+                error
+                    .to_string()
+                    .contains(&format!("index {invalid} is outside the packed row table")),
+                "{error}"
+            );
+            assert!(result.iter().all(|lane| lane.is_nan()));
+        }
+        for (routes, [first, second]) in [([-1, 0], [-3., -1.]), ([0, -1], [-1., -3.])] {
+            run(
+                kernel,
+                Some(&routes.map(|index| index - offset)),
+                &mut result,
+                resources,
+            )?;
+            assert_eq!(&result[..32], &[first; 32]);
+            assert_eq!(&result[32..64], &[second; 32]);
+            assert_eq!(&result[..64], &result[64..]);
+        }
+        Ok::<_, nxrt_ep_api::EpError>(())
+    };
+    check(direct.as_ref(), 0, None)?;
+    let mut derived = graph.clone();
+    let offset = derived.create_value(DataType::Int64, static_shape([]));
+    derived.set_initializer(
+        offset,
+        WeightRef::Inline(
+            TensorData::from_raw(DataType::Int64, vec![], 1_i64.to_le_bytes().to_vec()).into(),
         ),
     );
-    assert_eq!(
-        crate::drift::graph::static_packed_gather_window(&graph, bank, 144),
-        Some((144..288, 8))
-    );
-    let static_kernel = crate::drift::graph::prepare_concrete_with_chunk_limit(
-        backend.primitive_api.clone(),
-        &graph,
-        144,
-    )?;
-    result.fill(0.);
-    static_kernel.execute(
-        &[TensorView::new(
-            DevicePtr(packed.as_ptr().cast()),
-            DataType::Uint8,
-            &[288],
-            &[1],
-            cpu,
-        )],
-        &mut [TensorMut::new(
-            DevicePtrMut(result.as_mut_ptr().cast()),
-            DataType::Float32,
-            &[4, 32],
-            &[32, 1],
-            cpu,
-        )],
-    )?;
-    assert_eq!(&result[..32], &[-3.; 32]);
-    assert_eq!(&result[32..64], &[-1.; 32]);
-    assert_eq!(&result[..64], &result[64..]);
+    let computed = derived.create_value(DataType::Int64, static_shape([2]));
+    derived.insert_node(Node::new(
+        NodeId(0),
+        "Add",
+        vec![Some(indices), Some(offset)],
+        vec![computed],
+    ));
+    let changed = derived
+        .node(gather)
+        .clone()
+        .with_inputs(vec![Some(bank), Some(computed)]);
+    derived.replace_node(gather, changed);
+    let manager = ProcessMemoryManager::new()?;
+    let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+        DeviceKey::HOST,
+        0,
+        1 << 20,
+        0,
+    )));
+    let memory = CpuBufferMemory::governed(&manager, books)?;
+    let host = Arc::new(CpuExecutionProvider::initialized_with_resources(
+        CpuMemoryResources::default().with_buffer_memory(memory)?,
+    )?);
+    let resources = Arc::new(ExecutionResources::new(
+        host.resource_domain().expect("governed host").clone(),
+        vec![],
+    )?);
+    let make_compiler = || crate::drift::RowIndexCompiler {
+        compiler: Arc::new(nxrt_session::NativeGraphCompiler::default()),
+        host: host.clone(),
+        execution_resources: Some(resources.clone()),
+        scope: GraphKernelScope::Unscoped,
+    };
+    let concrete = prepare(&derived, Some(make_compiler()))?;
+    check(concrete.as_ref(), 1, Some(&resources))?;
+    let route_count = derived.intern_symbol("route_count");
+    derived
+        .value_mut(indices)
+        .set_shape(vec![Dim::Symbolic(route_count)]);
+    let symbolic = prepare(&derived, Some(make_compiler()))?;
+    check(symbolic.as_ref(), 1, Some(&resources))?;
+
+    graph.remove_input(1);
+    for (constant, window) in [([-1_i64, 14], Some((144..288, 8))), ([-1, 0], None)] {
+        graph.set_initializer(
+            indices,
+            WeightRef::Inline(
+                TensorData::from_raw(
+                    DataType::Int64,
+                    vec![2],
+                    constant.into_iter().flat_map(i64::to_le_bytes).collect(),
+                )
+                .into(),
+            ),
+        );
+        assert_eq!(
+            crate::drift::graph::static_packed_gather_window(&graph, bank, 144),
+            window
+        );
+        let kernel = prepare(&graph, None)?;
+        let mut result = [f32::NAN; 128];
+        run(kernel.as_ref(), None, &mut result, None)?;
+        assert_eq!(&result[..32], &[-3.; 32]);
+        assert_eq!(&result[32..64], &[-1.; 32]);
+        assert_eq!(&result[..64], &result[64..]);
+    }
     Ok(())
 }
 

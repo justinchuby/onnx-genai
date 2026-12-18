@@ -1541,8 +1541,7 @@ pub(super) fn match_ngram_hash(
 }
 
 /// Match a single-token `NGramLookup` hash graph directly from its output
-/// `indices` value (used by `RowBinding` to evaluate indices on CPU in ~30 ns
-/// instead of spinning up a nested `InferenceSession`).
+/// `indices` value, so compact row selection can bypass the general host body.
 pub(super) fn match_ngram_hash_for_indices(
     graph: &Graph,
     indices: ValueId,
