@@ -43,7 +43,7 @@ def _decode(op, latent):
 
 def build_fixture(out):
     out.mkdir(parents=True, exist_ok=True)
-    components = audio_models()
+    components = audio_models(textproto=True)
     fns = {
         "prompt_encoder": _encode,
         "lyrics_encoder": _encode,
@@ -59,8 +59,6 @@ def build_fixture(out):
         )
         _save_helper(out, name, fn, inputs, outputs, textproto=True)
     components.update(audio_helpers(out, samples_per_frame=2, textproto=True))
-    for component in components.values():
-        component["implementation"]["artifact"] += ".textproto"
 
     render = audio_workflow()
     root = {

@@ -222,9 +222,13 @@ def _contract(spec):
     return {"dtype": dtype, "shape": shape}
 
 
-def _component(name, inputs, outputs):
+def _artifact(name, textproto):
+    return f"{name}.onnx.textproto" if textproto else f"{name}.onnx"
+
+
+def _component(name, inputs, outputs, *, textproto=False):
     return {
-        "implementation": {"kind": "onnx", "artifact": f"{name}.onnx"},
+        "implementation": {"kind": "onnx", "artifact": _artifact(name, textproto)},
         "ports": {
             "inputs": {k: _contract(v) for k, v in inputs.items()},
             "outputs": {k: _contract(v) for k, v in outputs.items()},
@@ -246,10 +250,9 @@ def _save_helper(out_dir, name, build, inputs, outputs, *, textproto=False):
         builder.add_output(value, port)
     proto = ir.serde.serialize_model(ir.Model(g, ir_version=14))
     onnx.checker.check_model(proto, full_check=True)
-    suffix = ".onnx.textproto" if textproto else ".onnx"
     onnx.save(
         proto,
-        out_dir / f"{name}{suffix}",
+        out_dir / _artifact(name, textproto),
         format="textproto" if textproto else "protobuf",
     )
 
@@ -490,12 +493,12 @@ def audio_helpers(
         for name, (build, inputs, outputs) in specs.items():
             _save_helper(out_dir, name, build, inputs, outputs, textproto=textproto)
     return {
-        name: _component(name, inputs, outputs)
+        name: _component(name, inputs, outputs, textproto=textproto)
         for name, (_, inputs, outputs) in specs.items()
     }
 
 
-def audio_models():
+def audio_models(*, textproto=False):
     """Port contracts for the five checkpoint-backed audio components."""
     prompt = (F, [1, "prompt_seq", 1024])
     lyrics = (F, [1, "lyric_seq", 1024])
@@ -506,21 +509,34 @@ def audio_models():
     }
     return {
         "prompt_encoder": _component(
-            "prompt_encoder", {"input_ids": (I, [1, "prompt_seq"])}, {"hidden": prompt}
+            "prompt_encoder",
+            {"input_ids": (I, [1, "prompt_seq"])},
+            {"hidden": prompt},
+            textproto=textproto,
         ),
         "lyrics_encoder": _component(
-            "lyrics_encoder", {"input_ids": (I, [1, "lyric_seq"])}, {"hidden": lyrics}
+            "lyrics_encoder",
+            {"input_ids": (I, [1, "lyric_seq"])},
+            {"hidden": lyrics},
+            textproto=textproto,
         ),
         "dit_prepare": _component(
             "dit_prepare",
             {"prompt_h": prompt, "lyric_h": lyrics, "music_tokens": IDS},
             condition,
+            textproto=textproto,
         ),
         "dit_step": _component(
-            "dit_step", {"value": SONG, "time": TIME, **condition}, {"velocity": SONG}
+            "dit_step",
+            {"value": SONG, "time": TIME, **condition},
+            {"velocity": SONG},
+            textproto=textproto,
         ),
         "audio_decoder": _component(
-            "audio_decoder", {"latent": (F, [1, "frames", LATENT_WIDTH])}, {"pcm": PCM}
+            "audio_decoder",
+            {"latent": (F, [1, "frames", LATENT_WIDTH])},
+            {"pcm": PCM},
+            textproto=textproto,
         ),
     }
 
