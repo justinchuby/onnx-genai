@@ -7098,7 +7098,7 @@ mod tests {
             "fixture must be eligible to fold before SiLU is sealed"
         );
 
-        for pass in cuda_optimization_passes(None, None, CudaSiluFusion::Standalone) {
+        for pass in cuda_optimization_passes(None, None, CudaRewriteTarget::Standalone) {
             pass.run(&mut graph, &ctx).unwrap();
         }
         let silu = node_producing(&graph, y);
