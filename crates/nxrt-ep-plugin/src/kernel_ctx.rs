@@ -217,6 +217,9 @@ pub(crate) unsafe fn device_from_memory_info(
     let get_id = api
         .MemoryInfoGetId
         .ok_or("OrtApi.MemoryInfoGetId is null")?;
+    let release = api
+        .ReleaseStatus
+        .ok_or("OrtApi.ReleaseStatus is unavailable for memory info; use a compatible host")?;
     if memory_info.is_null() {
         return Err(format!("{context} has null OrtMemoryInfo"));
     }
@@ -227,17 +230,29 @@ pub(crate) unsafe fn device_from_memory_info(
     let mut name_ptr = std::ptr::null();
     crate::dispatch_probe::ort_call();
     let status = unsafe { get_name(memory_info, &mut name_ptr) };
-    if !status.is_null() || name_ptr.is_null() {
-        return Err(format!("MemoryInfoGetName failed for {context}"));
+    if !status.is_null() {
+        let message = unsafe { crate::status::take_status_message(api, status, release) }
+            .unwrap_or_else(|| "host returned no diagnostic; check the memory descriptor".into());
+        return Err(format!("MemoryInfoGetName failed for {context}: {message}"));
+    }
+    if name_ptr.is_null() {
+        return Err(format!(
+            "MemoryInfoGetName returned no allocator name for {context}; check the memory descriptor"
+        ));
     }
     let name = unsafe { CStr::from_ptr(name_ptr) }.to_string_lossy();
 
     let mut raw_id = 0i32;
     crate::dispatch_probe::ort_call();
     let status = unsafe { get_id(memory_info, &mut raw_id) };
-    if !status.is_null() || raw_id < 0 {
+    if !status.is_null() {
+        let message = unsafe { crate::status::take_status_message(api, status, release) }
+            .unwrap_or_else(|| "host returned no diagnostic; check the memory descriptor".into());
+        return Err(format!("MemoryInfoGetId failed for {context}: {message}"));
+    }
+    if raw_id < 0 {
         return Err(format!(
-            "MemoryInfoGetId failed for {context} or returned invalid id {raw_id}"
+            "MemoryInfoGetId returned invalid id {raw_id} for {context}; check the memory descriptor"
         ));
     }
     let index = raw_id as u32;
@@ -791,8 +806,6 @@ mod tests {
     /// assertion fails with 1 call instead of 0 (verified).
     #[test]
     fn output_memory_info_is_queried_only_when_the_caller_asked_for_it() {
-        unsafe extern "C" fn unused_release_status(_: ort::OrtStatusPtr) {}
-
         let mut api: ort::OrtApi = unsafe { std::mem::zeroed() };
         api.KernelContext_GetOutput = Some(fake_get_output);
         api.GetTensorMutableData = Some(fake_get_mutable_data);
@@ -874,7 +887,37 @@ mod tests {
             "GetTensorMemoryInfo failed for output 2: GPU allocation descriptor disappeared"
         );
         assert_eq!(RELEASED.load(Ordering::Relaxed), 1);
+        unsafe extern "C" fn bad_name(
+            _: *const ort::OrtMemoryInfo,
+            _: *mut *const std::ffi::c_char,
+        ) -> ort::OrtStatusPtr {
+            Box::into_raw(Box::new(c"allocator name missing".to_owned())).cast()
+        }
+        unsafe extern "C" fn bad_id(
+            _: *const ort::OrtMemoryInfo,
+            _: *mut i32,
+        ) -> ort::OrtStatusPtr {
+            Box::into_raw(Box::new(c"GPU ordinal missing".to_owned())).cast()
+        }
+        api.MemoryInfoGetDeviceType = Some(fake_gpu_memory_device_type);
+        api.MemoryInfoGetId = Some(bad_id);
+        api.MemoryInfoGetName = Some(bad_name);
+        let info = std::ptr::dangling();
+        let error = unsafe { device_from_memory_info(&api, info, "output 2") }.unwrap_err();
+        assert_eq!(
+            error,
+            "MemoryInfoGetName failed for output 2: allocator name missing"
+        );
+        api.MemoryInfoGetName = Some(fake_rocm_memory_name);
+        let error = unsafe { device_from_memory_info(&api, info, "output 2") }.unwrap_err();
+        assert_eq!(
+            error,
+            "MemoryInfoGetId failed for output 2: GPU ordinal missing"
+        );
+        assert_eq!(RELEASED.load(Ordering::Relaxed), 3);
     }
+
+    unsafe extern "C" fn unused_release_status(_: ort::OrtStatusPtr) {}
 
     /// How many times the fake ORT below was asked for a shape *reference*.
     static SHAPE_REF_CALLS: AtomicUsize = AtomicUsize::new(0);
@@ -1113,6 +1156,7 @@ mod tests {
         api.MemoryInfoGetDeviceType = Some(fake_memory_device_type);
         api.MemoryInfoGetName = Some(fake_memory_name);
         api.MemoryInfoGetId = Some(fake_memory_id);
+        api.ReleaseStatus = Some(unused_release_status);
         api.GetTensorElementTypeAndShapeDataReference = Some(counting_shape_reference);
         api.GetTensorTypeAndShape = Some(counting_get_type_shape);
         api.GetTensorElementType = Some(legacy_get_elem_type);
@@ -1190,6 +1234,7 @@ mod tests {
                 if cuda {
                     api.MemoryInfoGetName = Some(fake_cuda_memory_name);
                     api.MemoryInfoGetId = Some(fake_cuda_memory_id);
+                    api.ReleaseStatus = Some(unused_release_status);
                 }
                 let inputs = unsafe { read_inputs(&api, std::ptr::null_mut()) }.unwrap();
                 let view = inputs[0].view();
@@ -2246,6 +2291,8 @@ mod tests {
 #[cfg(all(test, feature = "dispatch_probe"))]
 mod dispatch_cost {
     use super::*;
+
+    unsafe extern "C" fn unused_release_status(_: ort::OrtStatusPtr) {}
     use crate::dispatch_probe::{self, Event};
 
     const NDIM: usize = 2;
@@ -2362,6 +2409,7 @@ mod dispatch_cost {
         api.MemoryInfoGetDeviceType = Some(fake_memory_device_type);
         api.MemoryInfoGetName = Some(fake_memory_name);
         api.MemoryInfoGetId = Some(fake_memory_id);
+        api.ReleaseStatus = Some(unused_release_status);
         api
     }
 
