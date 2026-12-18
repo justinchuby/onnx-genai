@@ -177,33 +177,19 @@ impl Engine {
     /// Numeric package defaults have one authority:
     /// `package.tokenizer.special_tokens`. Tokenizer assets supply spellings
     /// and chat templates, never an additional numeric stop set.
-    pub(crate) fn default_eos_token_ids(&self) -> anyhow::Result<Vec<TokenId>> {
-        if let Some(tokens) = self
+    pub(crate) fn default_end_token_policy(&self) -> anyhow::Result<EndTokenPolicy> {
+        let tokens = self
             .metadata
             .package
             .as_ref()
             .and_then(|package| package.tokenizer.as_ref())
-            .and_then(|tokenizer| tokenizer.special_tokens.as_ref())
-        {
-            return Ok(tokens.eos_token_id.clone());
-        }
-
-        Ok(self
-            .tokenizer
-            .as_deref()
-            .map(|tokenizer| tokenizer.legacy_eos_token_ids().to_vec())
-            .unwrap_or_default())
-    }
-
-    pub(crate) fn default_end_token_policy(&self) -> anyhow::Result<EndTokenPolicy> {
-        let eot = self
-            .metadata
-            .package
-            .as_ref()
-            .and_then(|p| p.tokenizer.as_ref())
-            .and_then(|t| t.special_tokens.as_ref())
-            .and_then(|t| t.eot_token_id);
-        EndTokenPolicy::new(self.default_eos_token_ids()?, eot)
+            .and_then(|tokenizer| tokenizer.special_tokens.as_ref());
+        EndTokenPolicy::new(
+            tokens
+                .map(|tokens| tokens.eos_token_id.clone())
+                .unwrap_or_default(),
+            tokens.and_then(|tokens| tokens.eot_token_id),
+        )
     }
 
     /// Apply the model's stop condition to a request.

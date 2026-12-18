@@ -65,7 +65,6 @@ impl Default for TokenizationOptions {
 pub struct Tokenizer {
     inner: Arc<TokenizerProgram>,
     identity: Arc<()>,
-    legacy_eos_token_ids: Vec<u32>,
     maximum_stored_string_bytes: usize,
     canonical_serialized_bytes: u64,
 }
@@ -100,14 +99,12 @@ impl Tokenizer {
         })?;
         let origin = format!("at {}", path.display());
         let inner = Self::parse_json(&source, &origin)?;
-        let legacy_eos_token_ids = load_legacy_eos_token_ids(path, &inner)?;
-        Self::from_parsed_json(&source, inner, legacy_eos_token_ids, &origin)
+        Self::from_parsed_json(&source, inner, &origin)
     }
 
     /// Construct from admitted in-memory HF tokenizer JSON without filesystem
     /// reads or temporary files. `source_label` identifies the container/key
-    /// in load errors. The model declares numeric special-token facts separately;
-    /// this source has no file-side legacy EOS inference.
+    /// in load errors. The model declares numeric special-token facts separately.
     ///
     /// Parsing owns the resulting model. The borrowed source can be dropped or
     /// changed after construction; clones share the immutable parsed model and
@@ -122,7 +119,7 @@ impl Tokenizer {
         }
         let origin = format!("from {source_label}");
         let inner = Self::parse_json(source, &origin)?;
-        Self::from_parsed_json(source, inner, Vec::new(), &origin)
+        Self::from_parsed_json(source, inner, &origin)
     }
 
     fn parse_json(source: &[u8], origin: &str) -> Result<TokenizerProgram> {
@@ -133,12 +130,7 @@ impl Tokenizer {
         })
     }
 
-    fn from_parsed_json(
-        source: &[u8],
-        inner: TokenizerProgram,
-        legacy_eos_token_ids: Vec<u32>,
-        origin: &str,
-    ) -> Result<Self> {
+    fn from_parsed_json(source: &[u8], inner: TokenizerProgram, origin: &str) -> Result<Self> {
         let maximum_stored_string_bytes = string_bound::maximum(source);
         let canonical_serialized_bytes = canonical_size(&inner).map_err(|error| {
             ModelIoError::Tokenizer(format!(
@@ -150,7 +142,6 @@ impl Tokenizer {
             canonical_serialized_bytes,
             inner: Arc::new(inner),
             identity: Arc::new(()),
-            legacy_eos_token_ids,
         })
     }
 
@@ -299,94 +290,9 @@ impl Tokenizer {
         self.inner.token_to_id(token)
     }
 
-    /// EOS ids inferred for inference-metadata documents predating v1.2.
-    ///
-    /// New packages declare numeric token facts in inference metadata. This
-    /// compatibility value exists only so older packages retain their original
-    /// generation behavior while they are migrated.
-    pub fn legacy_eos_token_ids(&self) -> &[u32] {
-        &self.legacy_eos_token_ids
-    }
-
     /// Access the underlying tokenizer for advanced callers.
     pub fn inner(&self) -> &TokenizerProgram {
         self.inner.as_ref()
-    }
-}
-
-fn load_legacy_eos_token_ids(path: &Path, tokenizer: &TokenizerProgram) -> Result<Vec<u32>> {
-    let mut ids = Vec::new();
-    let model_dir = path.parent().unwrap_or_else(|| Path::new("."));
-
-    let generation_config = model_dir.join("generation_config.json");
-    if generation_config.is_file() {
-        let value = read_json_file(&generation_config)?;
-        collect_generation_eos_ids(value.get("eos_token_id"), &mut ids);
-    }
-
-    let tokenizer_config = model_dir.join("tokenizer_config.json");
-    if tokenizer_config.is_file() {
-        let value = read_json_file(&tokenizer_config)?;
-        if let Some(token) = value.get("eos_token").and_then(eos_token_string) {
-            push_unique_token_id(&mut ids, tokenizer, token);
-        }
-    }
-
-    if ids.is_empty() {
-        for token in ["<|endoftext|>", "</s>", "<eos>", "[EOS]"] {
-            push_unique_token_id(&mut ids, tokenizer, token);
-        }
-    }
-
-    Ok(ids)
-}
-
-fn read_json_file(path: &Path) -> Result<Value> {
-    let text = std::fs::read_to_string(path).map_err(|source| ModelIoError::Context {
-        operation: format!(
-            "read tokenizer metadata JSON at {}; verify the sidecar exists and is readable",
-            path.display()
-        ),
-        source: Box::new(ModelIoError::Io(source)),
-    })?;
-    serde_json::from_str(&text).map_err(|err| {
-        ModelIoError::InvalidArgument(format!("invalid JSON in {}: {err}", path.display()))
-    })
-}
-
-fn collect_generation_eos_ids(value: Option<&Value>, ids: &mut Vec<u32>) {
-    match value {
-        Some(Value::Number(number)) => {
-            if let Some(id) = number.as_u64().and_then(|id| u32::try_from(id).ok()) {
-                push_unique_id(ids, id);
-            }
-        }
-        Some(Value::Array(values)) => {
-            for value in values {
-                collect_generation_eos_ids(Some(value), ids);
-            }
-        }
-        _ => {}
-    }
-}
-
-fn eos_token_string(value: &Value) -> Option<&str> {
-    match value {
-        Value::String(token) => Some(token),
-        Value::Object(map) => map.get("content").and_then(Value::as_str),
-        _ => None,
-    }
-}
-
-fn push_unique_token_id(ids: &mut Vec<u32>, tokenizer: &TokenizerProgram, token: &str) {
-    if let Some(id) = tokenizer.token_to_id(token) {
-        push_unique_id(ids, id);
-    }
-}
-
-fn push_unique_id(ids: &mut Vec<u32>, id: u32) {
-    if !ids.contains(&id) {
-        ids.push(id);
     }
 }
 
@@ -414,10 +320,6 @@ mod tokenization_policy_tests {
         );
         assert_eq!(clone.canonical_serialized_bytes(), serialized);
         assert_eq!(clone.maximum_stored_string_bytes(), maximum);
-        assert_eq!(
-            clone.legacy_eos_token_ids(),
-            tokenizer.legacy_eos_token_ids()
-        );
         drop(tokenizer);
         assert_eq!(clone.decode(&[4, 5])?, expected);
         assert_eq!(clone.canonical_serialized_bytes(), serialized);
@@ -473,7 +375,6 @@ mod tokenization_policy_tests {
             canonical_serialized_bytes: canonical_size(&inner).unwrap(),
             inner: Arc::new(inner),
             identity: Arc::new(()),
-            legacy_eos_token_ids: vec![3],
         };
         let clone = tokenizer.clone();
         assert!(
@@ -606,7 +507,6 @@ mod in_memory_source_tests {
             Tokenizer::from_json_bytes(&source, "model.gguf#tokenizer.huggingface.json").unwrap();
         let clone = tokenizer.clone();
         assert!(Arc::ptr_eq(&tokenizer.inner, &clone.inner));
-        assert!(tokenizer.legacy_eos_token_ids().is_empty());
         assert_eq!(tokenizer.contiguous_token_id_prefix_len(), 32);
         assert_eq!(
             tokenizer.maximum_stored_string_bytes(),
@@ -659,7 +559,7 @@ mod in_memory_source_tests {
     }
 
     #[test]
-    fn in_memory_json_never_uses_file_sidecars_or_legacy_eos_spellings() {
+    fn tokenizer_loading_never_reads_generation_sidecars() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("tokenizer.json");
         let source = include_bytes!(concat!(
@@ -667,15 +567,9 @@ mod in_memory_source_tests {
             "/../../tests/fixtures/tiny-llm/tokenizer.json"
         ));
         std::fs::write(&path, source).unwrap();
-        std::fs::write(
-            root.path().join("generation_config.json"),
-            br#"{"eos_token_id":[31,3]}"#,
-        )
-        .unwrap();
+        std::fs::write(root.path().join("generation_config.json"), b"invalid JSON").unwrap();
         let file = Tokenizer::from_file(&path).unwrap();
-        assert_eq!(file.legacy_eos_token_ids(), [31, 3]);
         let bytes = Tokenizer::from_json_bytes(source, &path.display().to_string()).unwrap();
-        assert!(bytes.legacy_eos_token_ids().is_empty());
         assert_eq!(
             bytes.encode("hello world").unwrap(),
             file.encode("hello world").unwrap()
@@ -686,11 +580,9 @@ mod in_memory_source_tests {
         );
         // A label is diagnostic context, not permission to touch a path.
         std::fs::remove_file(&path).unwrap();
-        std::fs::write(root.path().join("generation_config.json"), b"invalid JSON").unwrap();
         let fresh = Tokenizer::from_json_bytes(source, &path.display().to_string()).unwrap();
         assert_eq!(fresh.encode("hello world").unwrap(), [2, 4, 5, 3]);
         assert!(!path.exists());
-        assert!(fresh.legacy_eos_token_ids().is_empty());
     }
 
     #[test]
@@ -722,21 +614,5 @@ mod in_memory_source_tests {
         }
         let valid = Tokenizer::from_json_bytes(source, label).unwrap();
         assert_eq!(valid.encode("hello world").unwrap(), [2, 4, 5, 3]);
-    }
-
-    #[test]
-    fn tokenizer_sidecar_read_error_retains_path_and_original_io_cause() {
-        let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("missing-generation-config.json");
-        let error = read_json_file(&path).unwrap_err();
-        assert!(error.to_string().contains(&path.display().to_string()));
-        assert!(error.to_string().contains("readable"));
-        let ModelIoError::Context { source, .. } = error else {
-            panic!("path context")
-        };
-        let ModelIoError::Io(source) = *source else {
-            panic!("original IO cause")
-        };
-        assert_eq!(source.kind(), std::io::ErrorKind::NotFound);
     }
 }

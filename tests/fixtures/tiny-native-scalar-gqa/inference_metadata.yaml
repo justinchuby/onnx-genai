@@ -14,6 +14,10 @@ model:
     key_sequence_lengths:
       scalar_broadcast: unit_batch
   max_sequence_length: 32
+package:
+  tokenizer:
+    special_tokens:
+      eos_token_id: [3]
 pipeline:
   workflow:
     manifest:
