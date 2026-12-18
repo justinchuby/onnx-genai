@@ -1259,31 +1259,23 @@ pub(crate) fn score_softmax_value_decode_split_k(
     } else {
         blocks.to_string()
     };
+    // Each secondary group publishes to its own row. Reduce in group order
+    // after one barrier, preserving the addition order of the serial merge.
     let v_merge_decl = if v_groups > 1 {
-        format!("  threadgroup float4 v_merge[{v_slices}];\n")
+        format!(
+            "  threadgroup float4 v_merge[{}];\n",
+            (v_groups - 1) * v_slices
+        )
     } else {
         String::new()
     };
-    let v_merge_code = if v_groups == 2 {
+    let v_merge_code = if v_groups > 1 {
         format!(
             r#"
-  if (vg == 1 && vl < {v_slices}) v_merge[vl] = acc;
+  if (vg > 0 && vl < {v_slices}) v_merge[(vg - 1) * {v_slices} + vl] = acc;
   ucl::SyncThreads<WorkGroup, Local>();
   if (vg == 0 && vl < {v_slices}) {{
-    float4 merged = acc + v_merge[vl];
-    args.partial_out.Write(merged, split_id, y, vl, 0);
-  }}"#
-        )
-    } else if v_groups > 2 {
-        format!(
-            r#"
-  for (int g = 1; g < {v_groups}; ++g) {{
-    if (vg == g && vl < {v_slices}) v_merge[vl] = acc;
-    ucl::SyncThreads<WorkGroup, Local>();
-    if (vg == 0 && vl < {v_slices}) acc += v_merge[vl];
-    ucl::SyncThreads<WorkGroup, Local>();
-  }}
-  if (vg == 0 && vl < {v_slices}) {{
+    for (int g = 1; g < {v_groups}; ++g) acc += v_merge[(g - 1) * {v_slices} + vl];
     args.partial_out.Write(acc, split_id, y, vl, 0);
   }}"#
         )
@@ -1355,46 +1347,32 @@ MAIN_FUNCTION($0) {{
     }}
     ucl::SyncThreads<WorkGroup, Local>();
 
-    float m_tile = {negative_infinity};
-    int tile_any = 0;
-    for (int ti = 0; ti < tile_len; ++ti) {{
-      float sc = tile_scores[ti];
-      uint bits = ucl::Reinterpret<float, uint>(sc);
-      if ((bits & 0x7fffffffu) > 0x7f800000u) {{
-        has_nan = 1;
-        nan_val = sc;
-        break;
-      }}
-      if (bits != 0xff800000u) {{
-        if (!tile_any || sc > m_tile) m_tile = sc;
-        tile_any = 1;
-      }}
+    // Each SIMD group sees the same tile. Load and exponentiate one
+    // score per participating lane, then broadcast in original token order.
+    float sc = lane < tile_len ? tile_scores[lane] : {negative_infinity};
+    uint bits = ucl::Reinterpret<float, uint>(sc);
+    int first_nan = simd_min((bits & 0x7fffffffu) > 0x7f800000u ? lane : 32);
+    if (first_nan < 32) {{
+      has_nan = 1;
+      nan_val = simd_shuffle(sc, ushort(first_nan));
+      break;
     }}
-    if (has_nan != 0) break;
-    if (tile_any != 0) {{
+    float m_tile = simd_max(sc);
+    if (ucl::Reinterpret<float, uint>(m_tile) != 0xff800000u) {{
       float m_new = any_cur != 0 ? max(m_cur, m_tile) : m_tile;
       bool m_new_inf = ucl::Reinterpret<float, uint>(m_new) == 0x7f800000u;
       float scale_old = any_cur == 0 ? 0.0f : (m_new_inf ? (m_cur == m_new ? 1.0f : 0.0f) : exp(m_cur - m_new));
       acc *= scale_old;
+      float weight = bits == 0xff800000u ? 0.0f : (m_new_inf ? (sc == m_new ? 1.0f : 0.0f) : exp(sc - m_new));
       float tile_sum = 0.0f;
       for (int ti = 0; ti < tile_len; ++ti) {{
-        float sc = tile_scores[ti];
-        uint bits = ucl::Reinterpret<float, uint>(sc);
-        if (bits != 0xff800000u) {{
-          tile_sum += m_new_inf ? (sc == m_new ? 1.0f : 0.0f) : exp(sc - m_new);
-        }}
+        tile_sum += simd_shuffle(weight, ushort(ti));
       }}
-      if (vl < {v_slices}) {{
-        for (int ti = vg; ti < tile_len; ti += {v_groups}) {{
-          float sc = tile_scores[ti];
-          uint bits = ucl::Reinterpret<float, uint>(sc);
-          if (bits != 0xff800000u) {{
-            float w = m_new_inf ? (sc == m_new ? 1.0f : 0.0f) : exp(sc - m_new);
-            if (w != 0.0f) {{
-              int token = t0 + ti;
-              acc = fma(float4(w), {read_value}, acc);
-            }}
-          }}
+      for (int ti = vg; ti < tile_len; ti += {v_groups}) {{
+        float w = simd_shuffle(weight, ushort(ti));
+        if (vl < {v_slices} && w != 0.0f) {{
+          int token = t0 + ti;
+          acc = fma(float4(w), {read_value}, acc);
         }}
       }}
       l_cur = l_cur * scale_old + tile_sum;
