@@ -247,7 +247,8 @@ impl Executor {
                 return Err(cause.into());
             }
             return SeqTensor::from_shared(
-                TensorBackingOwner::new(Arc::clone(&self.ep), buffer),
+                // SAFETY: self.ep allocated this owned buffer for the element.
+                unsafe { TensorBackingOwner::new(Arc::clone(&self.ep), buffer) },
                 value.dtype,
                 shape.clone(),
                 TensorLayout::contiguous(),

@@ -191,6 +191,7 @@ jobs:
           publish_crate nxrt-hostmon
           publish_crate nxrt-operator-selection
           publish_crate nxrt-ep-cpu
+          publish_crate nxrt-tensor
           publish_crate nxrt-eager
           publish_crate nxrt-cuda-memory
           publish_crate nxrt-metadata

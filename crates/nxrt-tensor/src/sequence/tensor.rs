@@ -75,7 +75,8 @@ impl SeqTensor {
         Self::new(tensor)
     }
 
-    pub(crate) fn from_shared(
+    #[doc(hidden)]
+    pub fn from_shared(
         storage: Arc<TensorBackingOwner>,
         dtype: DataType,
         shape: Vec<usize>,
@@ -116,7 +117,8 @@ impl SeqTensor {
         Arc::strong_count(&self.storage)
     }
 
-    pub(crate) fn storage(&self) -> &Arc<TensorBackingOwner> {
+    #[doc(hidden)]
+    pub fn storage(&self) -> &Arc<TensorBackingOwner> {
         &self.storage
     }
 
@@ -138,14 +140,16 @@ impl SeqTensor {
         self.shape.iter().product()
     }
 
-    pub(crate) fn root_len(&self) -> usize {
+    #[doc(hidden)]
+    pub fn root_len(&self) -> usize {
         self.storage.buffer().len()
     }
 
     /// Copy a host view directly into already-admitted initialized backing.
-    pub(crate) fn copy_host_contiguous_into(&self, destination: &mut [u8]) -> crate::Result<()> {
+    #[doc(hidden)]
+    pub fn copy_host_contiguous_into(&self, destination: &mut [u8]) -> crate::Result<()> {
         if !self.device().is_host_accessible() {
-            return Err(crate::SessionError::Internal("direct sequence host copy requires host-accessible backing; use an explicit admitted device download".into()));
+            return Err(crate::TensorError::Internal("direct sequence host copy requires host-accessible backing; use an explicit admitted device download".into()));
         }
         let expected = self
             .dtype
@@ -167,8 +171,8 @@ impl SeqTensor {
         }
         let mut stats = ConcatCopyStats::default();
         self.write_contiguous_range(0, expected, 0, &mut [], &mut |offset, source| {
-            let end = offset.checked_add(source.len()).ok_or_else(|| crate::SessionError::Internal("sequence destination byte range overflow; use addressable tensor geometry".into()))?;
-            let target = destination.get_mut(offset..end).ok_or_else(|| crate::SessionError::Internal("sequence copy exceeds admitted destination backing; match the declared logical tensor shape".into()))?;
+            let end = offset.checked_add(source.len()).ok_or_else(|| crate::TensorError::Internal("sequence destination byte range overflow; use addressable tensor geometry".into()))?;
+            let target = destination.get_mut(offset..end).ok_or_else(|| crate::TensorError::Internal("sequence copy exceeds admitted destination backing; match the declared logical tensor shape".into()))?;
             target.copy_from_slice(source);
             Ok(())
         }, &mut stats)
@@ -186,7 +190,8 @@ impl SeqTensor {
         }
         let mut copied;
         let root = if self.device().is_host_accessible() {
-            host_bytes(self.storage.buffer())
+            // SAFETY: validated Host sequence views share initialized tensor backing.
+            unsafe { host_bytes(self.storage.buffer()) }
         } else {
             copied = zeroed_bytes(OP, "device tensor download", self.root_len(), &self.shape)?;
             self.storage
@@ -279,7 +284,8 @@ impl SeqTensor {
         }
 
         let root = if self.device().is_host_accessible() {
-            host_bytes(self.storage.buffer())
+            // SAFETY: validated Host sequence views share initialized tensor backing.
+            unsafe { host_bytes(self.storage.buffer()) }
         } else {
             let destination =
                 scratch
@@ -446,7 +452,8 @@ impl SeqTensor {
             bytes,
             &self.shape,
         )?;
-        host_bytes(self.storage.buffer())
+        // SAFETY: the sequence retains the checked, initialized Host allocation.
+        unsafe { host_bytes(self.storage.buffer()) }
             .get(self.byte_offset..end)
             .ok_or_else(|| overflow(OP, "tensor byte range", &self.shape))
     }

@@ -99,9 +99,9 @@ pub mod plugin_interop {
         plugin_staged_caller_sized_kv_tail_rows_for_test, plugin_uses_kernel_sized_outputs_for_test,
     };
 }
-pub use tensor::{
+pub use nxrt_tensor::{
     DeviceBindingTransferStats, DeviceIoBinding, ExternalMemorySpec, HostTensorAllocator,
-    PendingHostTensor, PersistentInputBacking, Tensor, cpu_allocator,
+    PendingHostTensor, PersistentInputBacking, Tensor, TensorError, cpu_allocator,
 };
 /// Device-bound graph outputs, stored inline for the common fixed-output case.
 pub type DeviceBindingOutputs = smallvec::SmallVec<[Option<Tensor>; 16]>;
@@ -130,12 +130,14 @@ mod executor;
 mod external_tensor_binding;
 mod fp16_decode;
 pub mod hetero;
-mod input;
 pub mod placement;
 mod plugin_provider;
-pub mod sequence;
-mod tensor;
 pub use nxrt_ep_api::HostTensorRef;
+pub use nxrt_tensor::sequence;
+pub(crate) use nxrt_tensor::tensor;
+#[cfg(all(test, target_os = "macos"))]
+#[path = "tensor/mlx_input_backing_tests.rs"]
+mod mlx_input_backing_tests;
 
 fn trace_span(name: &'static str, cat: &'static str) -> Option<SpanGuard> {
     nxrt_tracer::global_context()
@@ -411,25 +413,8 @@ mod error {
         )]
         UnresolvedTensorType { value: String, dims: Vec<usize> },
 
-        #[error(
-            "tensor dimensions or storage geometry cannot be represented for value {value} (dims {dims:?}); reduce tensor dimensions or the requested storage extent"
-        )]
-        ShapeOverflow { value: String, dims: Vec<usize> },
-
-        /// A caller-supplied buffer cannot back the device binding it was
-        /// offered for.
-        #[error("external buffer for device binding '{binding}' cannot be used: {reason}")]
-        ExternalBuffer { binding: String, reason: String },
-
-        #[error(
-            "device binding '{binding}' validation registration failed: {initialization}; releasing its unpublished backing also failed: {cleanup}; original ownership remains retained or quarantined, so inspect the provider's release diagnostics before recreating its context"
-        )]
-        DeviceBindingRollbackFailed {
-            binding: String,
-            #[source]
-            initialization: Box<nxrt_ep_api::EpError>,
-            cleanup: Box<nxrt_ep_api::EpError>,
-        },
+        #[error(transparent)]
+        Tensor(nxrt_tensor::TensorError),
 
         #[error(
             "op {op} produced {got} data-dependent output shape(s) but has {expected} output(s)"
@@ -469,16 +454,6 @@ mod error {
 
         #[error("internal executor error: {0}")]
         Internal(String),
-
-        #[error(
-            "initialize Host tensor {dtype:?} {shape:?} payload: {source}; repair the initializer or release memory before retrying"
-        )]
-        HostTensorInitialization {
-            dtype: nxrt_ir::DataType,
-            shape: Vec<usize>,
-            #[source]
-            source: Box<dyn std::error::Error + Send + Sync>,
-        },
 
         #[error("Sequence op {op}: {reason}")]
         SequenceOp { op: String, reason: String },
@@ -533,6 +508,10 @@ mod error {
     }
 
     impl SessionError {
+        pub(crate) fn shape_overflow(value: String, dims: Vec<usize>) -> Self {
+            nxrt_tensor::TensorError::ShapeOverflow { value, dims }.into()
+        }
+
         pub(crate) fn unsupported_op(
             node: &nxrt_ir::Node,
             node_id: nxrt_ir::NodeId,
@@ -559,6 +538,25 @@ mod error {
                 reason: reason.into(),
                 execution_providers: execution_providers.into(),
             }
+        }
+    }
+
+    impl From<nxrt_tensor::TensorError> for SessionError {
+        fn from(error: nxrt_tensor::TensorError) -> Self {
+            match error {
+                nxrt_tensor::TensorError::Ep(source) => Self::Ep(source),
+                nxrt_tensor::TensorError::Ir(source) => Self::Ir(source),
+                nxrt_tensor::TensorError::SequenceOp { op, reason } => {
+                    Self::SequenceOp { op, reason }
+                }
+                other => Self::Tensor(other),
+            }
+        }
+    }
+
+    impl From<nxrt_tensor::sequence::SequenceError> for SessionError {
+        fn from(error: nxrt_tensor::sequence::SequenceError) -> Self {
+            nxrt_tensor::TensorError::from(error).into()
         }
     }
 
@@ -4377,8 +4375,7 @@ mod option_tests {
 #[cfg(test)]
 mod host_tensor_tests;
 
-mod owned_host_array;
-pub use owned_host_array::{HostElement, OwnedHostArray, PendingHostArray};
+pub use nxrt_tensor::{HostElement, OwnedHostArray, PendingHostArray};
 
 #[cfg(all(test, target_os = "macos"))]
 mod mlx_controlflow_semantic_tests;

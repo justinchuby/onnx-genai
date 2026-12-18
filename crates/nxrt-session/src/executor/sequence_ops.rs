@@ -345,7 +345,8 @@ impl Executor {
                 return Err(error.into());
             }
             return SeqTensor::from_shared(
-                TensorBackingOwner::new(Arc::clone(&self.ep), owned),
+                // SAFETY: self.ep allocated this owned buffer for the element.
+                unsafe { TensorBackingOwner::new(Arc::clone(&self.ep), owned) },
                 dtype,
                 shape,
                 layout,
@@ -404,8 +405,11 @@ impl Executor {
                         reason: format!("tensor value#{} has no live backing buffer", vid.0),
                     })?
             };
-            let storage = TensorBackingOwner::new(Arc::clone(&self.ep), buffer);
-            self.buffers.insert(root, storage.read_only_alias());
+            // SAFETY: this executor's EP allocated the owned root buffer.
+            let storage = unsafe { TensorBackingOwner::new(Arc::clone(&self.ep), buffer) };
+            // SAFETY: shared_buffers retains the owner for the alias's lifetime.
+            self.buffers
+                .insert(root, unsafe { storage.read_only_alias() });
             self.shared_buffers.insert(root, storage);
         }
         self.pinned.insert(root);

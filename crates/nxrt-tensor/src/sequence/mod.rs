@@ -1,6 +1,6 @@
 //! ONNX sequence values and zero-copy split views.
 //!
-//! Sequence elements reuse the session crate's [`Tensor`] representation. A
+//! Sequence elements reuse the canonical [`Tensor`](crate::Tensor) representation. A
 //! [`SeqTensor`] is an immutable view over an `Arc`-owned device allocation, so
 //! constructing, inserting, erasing, indexing, and splitting a sequence only
 //! clone handles and metadata. Tensor storage is never deep-copied by those
@@ -12,7 +12,8 @@ mod split;
 mod tensor;
 mod value;
 
-pub(crate) use concat::{ConcatCopyStats, ConcatPlan, stack_new_axis};
+#[doc(hidden)]
+pub use concat::{ConcatCopyStats, ConcatPlan, stack_new_axis};
 pub use concat::{concat, concat_in};
 pub use error::{SequenceError, SequenceResult};
 pub use split::{SplitSpec, split, split_tensor};

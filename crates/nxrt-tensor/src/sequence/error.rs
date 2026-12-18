@@ -1,6 +1,6 @@
 use nxrt_ir::DataType;
 
-use crate::SessionError;
+use crate::TensorError;
 
 /// Result type for sequence value and byte-helper operations.
 pub type SequenceResult<T> = std::result::Result<T, SequenceError>;
@@ -120,12 +120,12 @@ pub enum SequenceError {
     TensorCreation {
         op: &'static str,
         #[source]
-        source: SessionError,
+        source: TensorError,
     },
 }
 
 impl SequenceError {
-    pub(crate) fn op(&self) -> &'static str {
+    pub fn op(&self) -> &'static str {
         match self {
             Self::EmptyConstruct => "SequenceConstruct",
             Self::DtypeMismatch { op, .. }
@@ -146,16 +146,16 @@ impl SequenceError {
     }
 }
 
-impl From<SequenceError> for SessionError {
+impl From<SequenceError> for TensorError {
     fn from(error: SequenceError) -> Self {
         if let SequenceError::ShapeOverflow { context, shape, .. } = error {
-            return SessionError::ShapeOverflow {
+            return TensorError::ShapeOverflow {
                 value: context.to_string(),
                 dims: shape,
             };
         }
         let op = error.op().to_string();
-        SessionError::SequenceOp {
+        TensorError::SequenceOp {
             op,
             reason: error.to_string(),
         }

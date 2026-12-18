@@ -322,7 +322,8 @@ fn final_native_lease_releases_original_backing_and_validation_on_another_thread
     drop(binding);
     assert_eq!(observed.deallocations.load(Ordering::SeqCst), 0);
     assert_eq!(observed.registration_drops.load(Ordering::SeqCst), 0);
-    assert_eq!(host_bytes(native.0.buffer()), &[31; 64]);
+    // SAFETY: the retained Host fixture contains 64 initialized bytes.
+    assert_eq!(unsafe { host_bytes(native.0.buffer()) }, &[31; 64]);
     drop(native);
     assert_eq!(books.used(Tier::Host), 64);
     std::thread::spawn(move || drop(alias)).join().unwrap();
@@ -500,10 +501,13 @@ fn borrowed_views_follow_permutation_without_cloning_until_native_retain() {
             strong,
             "view copies only borrow"
         );
-        let host = crate::HostTensorRef::new(DataType::Uint8, &[64], host_bytes(binding.buffer()))
-            .unwrap()
-            .with_retained_backing(retained.retained_backing())
-            .unwrap();
+        // SAFETY: the Host fixture initialized this entire binding.
+        let host = crate::HostTensorRef::new(DataType::Uint8, &[64], unsafe {
+            host_bytes(binding.buffer())
+        })
+        .unwrap()
+        .with_retained_backing(retained.retained_backing())
+        .unwrap();
         assert_eq!(host.retained_backing().unwrap().identity(), identity);
         // This tests genuine borrowed metadata transport. C export must still
         // validate each current view before granting an owned native lease.
@@ -538,7 +542,7 @@ fn completion_invalidation_is_shared_permanent_and_refuses_safe_access() {
     clone.invalidate_completion();
     assert!(!owner.completion_is_valid());
     assert_eq!(clone.identity(), identity);
-    let assert_quarantined = |error: SessionError| {
+    let assert_quarantined = |error: TensorError| {
         let message = error.to_string();
         assert!(message.contains("quarantined"), "{message}");
         assert!(message.contains("replacement binding"), "{message}");
@@ -695,7 +699,7 @@ fn device_producers_reject_quarantined_destination_before_dispatch() {
     producer_spec.logical_shape = vec![16];
     let producer =
         DeviceIoBinding::allocate(Arc::clone(&binding.allocator), producer_spec).unwrap();
-    let assert_quarantined = |error: SessionError| {
+    let assert_quarantined = |error: TensorError| {
         assert!(error.to_string().contains("quarantined"), "{error}");
     };
     assert_quarantined(producer.device_argmax(1, 1, &mut binding).unwrap_err());

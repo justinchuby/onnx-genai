@@ -1939,7 +1939,9 @@ impl Executor {
                     )
                 })?;
                 for binding in bindings.iter_mut() {
-                    binding.set_device_graph_token(token);
+                    // SAFETY: this installation token belongs to the graph just
+                    // captured against these bindings.
+                    unsafe { binding.set_device_graph_token(token) };
                 }
                 let requirement = self.provider_artifact_readiness.captured_requirement();
                 self.cap_mut().provider_artifact_requirement = requirement;
@@ -2442,7 +2444,7 @@ impl Executor {
             binding.require_usable()?;
         }
         for (binding_index, binding) in bindings.iter_mut().enumerate() {
-            let ptr = binding.buffer_mut().as_mut_ptr();
+            let ptr = binding.device_ptr_mut();
             let input_name = binding.input_name();
             let bind_input = binding.binds_input();
             let output_name = binding.output_name();

@@ -3399,6 +3399,7 @@ dependencies = [
  "nxrt-optimizer",
  "nxrt-ort-testkit",
  "nxrt-shape-inference",
+ "nxrt-tensor",
  "nxrt-tracer",
  "prost",
  "rayon",
@@ -3449,6 +3450,18 @@ dependencies = [
  "symphonia-common",
  "symphonia-core",
  "symphonia-metadata",
+]
+
+[[package]]
+name = "nxrt-tensor"
+version = "0.1.0-dev.8"
+dependencies = [
+ "nxrt-ep-api",
+ "nxrt-ep-cpu",
+ "nxrt-ir",
+ "nxrt-memory-api",
+ "nxrt-memory-governor",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

@@ -194,7 +194,8 @@ operator, ABI or platform support. Integration limits above still apply.
 | [`nxrt-protocol-trace`](../../crates/nxrt-protocol-trace/Cargo.toml) | Shared protocol-conformance trace envelope and independent replay-checker harness |
 | [`nxrt-python`](../../crates/nxrt-python/Cargo.toml) | Python (PyO3/abi3) binding for nxrt inference, eager ops, and generation |
 | [`nxrt-quantization`](../../crates/nxrt-quantization/Cargo.toml) | Shared audited quantization tables and scalar codecs for ONNX Runtime |
-| [`nxrt-session`](../../crates/nxrt-session/Cargo.toml) | Session and inference API for the ORT 2.0 runtime: intent-based SessionBuilder and sequential executor (skeleton) |
+| [`nxrt-tensor`](../../crates/nxrt-tensor/Cargo.toml) | Canonical owned tensors, device bindings, sequences, and Host allocation and completion lifetimes |
+| [`nxrt-session`](../../crates/nxrt-session/Cargo.toml) | Native session construction, execution placement, graph preparation and executor orchestration |
 | [`nxrt-shape-inference`](../../crates/nxrt-shape-inference/Cargo.toml) | Symbolic shape inference for the ORT 2.0 runtime: an extensible, opset-aware per-op registry with symbolic dimension arithmetic and shape-data propagation over nxrt-ir graphs |
 | [`nxrt-tracer`](../../crates/nxrt-tracer/Cargo.toml) | Unified, pure-Rust tracing for the ORT 2.0 runtime: a TraceCollector fan-out architecture (Noop/Memory/File/Composite) exporting Chrome Trace JSON, JSONL, and Perfetto protobuf for Perfetto / chrome://tracing |
 | [`nxrt-virtual-memory`](../../crates/nxrt-virtual-memory/Cargo.toml) | Virtually contiguous, physically scattered memory: reserve one address range and map separately-allocated blocks into it, so an operator that requires a flat buffer can read paged storage without a copy |

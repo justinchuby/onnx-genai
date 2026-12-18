@@ -48,7 +48,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use crate::input::RunInput;
 use nxrt_ep_api::{
     CaptureRegionShapeStatus, DeviceBuffer, DeviceGraphOwner, DeviceGraphSlot, DeviceGraphToken,
     DevicePtr, DevicePtrMut, DeviceValidationRegistration, DeviceValidationToken, EpError,
@@ -129,11 +128,12 @@ use nxrt_shape_inference::{
 use nxrt_tracer::{Args, SpanGuard, TraceContext, annotate_current_span_with};
 
 use crate::error::{Result, SessionError};
-use crate::sequence::{
+use crate::{SessionOutput, WorkspaceBounds, WorkspacePreparationReport};
+use nxrt_tensor::input::RunInput;
+use nxrt_tensor::sequence::{
     ConcatPlan, SeqTensor, SequenceError, SequenceValue, SplitSpec, split_tensor, stack_new_axis,
 };
-use crate::tensor::{DeviceBindingSpec, DeviceIoBinding, Tensor, TensorBackingOwner};
-use crate::{SessionOutput, WorkspaceBounds, WorkspacePreparationReport};
+use nxrt_tensor::tensor::{DeviceBindingSpec, DeviceIoBinding, Tensor, TensorBackingOwner};
 
 static NEXT_EXECUTOR_INSTANCE: AtomicU64 = AtomicU64::new(1);
 static NEXT_ARTIFACT_GENERATION: AtomicU64 = AtomicU64::new(1);
@@ -356,7 +356,8 @@ impl DeviceValidationSubmission {
         let token = self
             .ep
             .add_device_validation_recipient(self.token, binding.validation_registration())?;
-        binding.set_device_validation(token);
+        // SAFETY: this exact registration was just added to the submission.
+        unsafe { binding.set_device_validation(token) };
         Ok(())
     }
 
@@ -801,14 +802,7 @@ pub struct ActivationMemoryPlanStats {
     pub unknown_sizes: usize,
 }
 
-pub(crate) fn host_dtype_alignment(dtype: DataType) -> usize {
-    match dtype {
-        DataType::Float16 | DataType::BFloat16 | DataType::Int16 | DataType::Uint16 => 2,
-        DataType::Float32 | DataType::Int32 | DataType::Uint32 | DataType::Complex64 => 4,
-        DataType::Float64 | DataType::Int64 | DataType::Uint64 | DataType::Complex128 => 8,
-        _ => 1,
-    }
-}
+pub(crate) use nxrt_tensor::tensor::host_dtype_alignment;
 
 fn print_op_profile(total: Duration, timings: HashMap<String, (Duration, usize)>) {
     let mut timings = timings.into_iter().collect::<Vec<_>>();
@@ -1032,12 +1026,12 @@ fn tensor_scalar_bool(t: &Tensor) -> Option<bool> {
 
 /// Build a length-1 `i64` scalar tensor (Loop's `iter_num` body input).
 fn scalar_i64_tensor(v: i64) -> Result<Tensor> {
-    Tensor::from_raw(DataType::Int64, vec![], &v.to_le_bytes())
+    Tensor::from_raw(DataType::Int64, vec![], &v.to_le_bytes()).map_err(Into::into)
 }
 
 /// Build a scalar `BOOL` tensor (Loop's `cond` body input).
 fn scalar_bool_tensor(v: bool) -> Result<Tensor> {
-    Tensor::from_raw(DataType::Bool, vec![], &[u8::from(v)])
+    Tensor::from_raw(DataType::Bool, vec![], &[u8::from(v)]).map_err(Into::into)
 }
 
 fn missing_capture_error(attr_key: &str, name: &str) -> SessionError {

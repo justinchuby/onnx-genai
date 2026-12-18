@@ -4687,7 +4687,7 @@ fn checked_storage_bytes_undefined_is_an_actionable_type_error_not_overflow() {
     let error = checked_storage_bytes(DataType::Undefined, 1, || "portable_condition".into(), &[])
         .unwrap_err();
     assert!(
-        !matches!(error, SessionError::ShapeOverflow { .. }),
+        !matches!(error, SessionError::Tensor(crate::TensorError::ShapeOverflow { .. })),
         "{error}"
     );
     let message = error.to_string();

@@ -55,6 +55,7 @@ members = [
     "crates/nxrt-ep-qnn",
     "crates/nxrt-cost-model",
     "crates/nxrt-eager",
+    "crates/nxrt-tensor",
     "crates/nxrt-session",
     "crates/nxrt-capi",
     "crates/nxrt-tracer",
@@ -135,6 +136,7 @@ default-members = [
     "crates/nxrt-ep-qnn",
     "crates/nxrt-cost-model",
     "crates/nxrt-eager",
+    "crates/nxrt-tensor",
     "crates/nxrt-session",
     "crates/nxrt-capi",
     "crates/nxrt-tracer",
@@ -250,6 +252,7 @@ nxrt-ep-qnn = { path = "crates/nxrt-ep-qnn", version = "=0.1.0-dev.8" }
 nxrt-cost-model = { path = "crates/nxrt-cost-model", version = "=0.1.0-dev.8" }
 nxrt-eager = { path = "crates/nxrt-eager", version = "=0.1.0-dev.8" }
 nxrt-session = { path = "crates/nxrt-session", version = "=0.1.0-dev.8" }
+nxrt-tensor = { path = "crates/nxrt-tensor", version = "=0.1.0-dev.8" }
 nxrt-capi = { path = "crates/nxrt-capi", version = "=0.1.0-dev.8" }
 nxrt-tracer = { path = "crates/nxrt-tracer", version = "=0.1.0-dev.8" }
 nxrt-dlpack = { path = "crates/nxrt-dlpack", version = "=0.1.0-dev.8" }

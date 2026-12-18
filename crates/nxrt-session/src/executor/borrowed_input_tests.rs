@@ -240,7 +240,8 @@ fn nested_borrowed_capture_preserves_parent_source_and_plain_host_copy_has_none(
     let host = crate::HostTensorRef::new(
         DataType::Uint8,
         &[8, 8],
-        crate::tensor::host_bytes(bindings[0].buffer()),
+        // SAFETY: the fixture initialized this Host buffer above.
+        unsafe { crate::tensor::host_bytes(bindings[0].buffer()) },
     )
     .unwrap()
     .with_retained_backing(Some(owner))
@@ -340,7 +341,10 @@ fn managed_primary_buffer_visitor_reports_exact_value_owners_without_borrowed_in
     let resident_id = resident.managed_owner().unwrap().identity();
     let shared_buffer = fixture.executor.ep.allocate(64, 64).unwrap();
     let shared_id = shared_buffer.managed_owner().unwrap().identity();
-    let shared = crate::tensor::TensorBackingOwner::new(fixture.executor.ep.clone(), shared_buffer);
+    // SAFETY: the fixture's EP allocated shared_buffer and retains its owner.
+    let shared = unsafe {
+        crate::tensor::TensorBackingOwner::new(fixture.executor.ep.clone(), shared_buffer)
+    };
     let output = fixture.executor.graph.outputs()[0];
     if let Some(previous) = fixture.executor.buffers.insert(fixture.values[0], resident) {
         fixture.executor.ep.deallocate(previous).unwrap();
@@ -348,7 +352,7 @@ fn managed_primary_buffer_visitor_reports_exact_value_owners_without_borrowed_in
     if let Some(previous) = fixture
         .executor
         .buffers
-        .insert(output, shared.read_only_alias())
+        .insert(output, unsafe { shared.read_only_alias() })
     {
         fixture.executor.ep.deallocate(previous).unwrap();
     }

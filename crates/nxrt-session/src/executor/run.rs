@@ -1417,9 +1417,11 @@ impl Executor {
                                     op: "<bound output seed>".into(),
                                 })?;
                         let size = nxrt_ir::checked_expected_bytes(self.value_dtypes[&vid], shape)
-                            .ok_or_else(|| SessionError::ShapeOverflow {
-                                value: format!("output value#{}", vid.0),
-                                dims: shape.clone(),
+                            .ok_or_else(|| {
+                                SessionError::shape_overflow(
+                                    format!("output value#{}", vid.0),
+                                    shape.clone(),
+                                )
                             })?;
                         let mut dst = ext.writable_buffer()?;
                         if size > src.len() || size > dst.len() {

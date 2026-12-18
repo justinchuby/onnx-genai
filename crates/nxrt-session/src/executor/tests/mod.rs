@@ -1363,7 +1363,7 @@ fn stale_generation_cannot_consume_or_clear_current_submission() {
         .run_with_device_bindings(&[], &mut bindings)
         .expect("first submission");
     let stale = bindings[1]
-        .device_validation_token_for_test()
+        .device_validation_token()
         .expect("first binding token");
     assert_eq!(executor.check_device_capture_error().unwrap(), 0x40);
 
@@ -1372,7 +1372,7 @@ fn stale_generation_cannot_consume_or_clear_current_submission() {
         .run_with_device_bindings(&[], &mut bindings)
         .expect("second submission");
     let current = bindings[1]
-        .device_validation_token_for_test()
+        .device_validation_token()
         .expect("second binding token");
     assert_ne!(stale.generation(), current.generation());
     let error = ep

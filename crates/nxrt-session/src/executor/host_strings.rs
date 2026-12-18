@@ -52,7 +52,7 @@ pub(crate) fn decode_string_initializer(value: ValueId, weight: &WeightRef) -> R
             })
         })
         .collect::<Result<Vec<_>>>()?;
-    Tensor::from_strings(data.dims.clone(), strings)
+    Tensor::from_strings(data.dims.clone(), strings).map_err(Into::into)
 }
 
 impl Executor {

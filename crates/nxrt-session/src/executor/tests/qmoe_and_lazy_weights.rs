@@ -5719,7 +5719,7 @@ fn sub_byte_view_bounds_rejects_geometry_overflow() {
     );
     assert!(matches!(
         error,
-        Err(SessionError::ShapeOverflow { ref value, ref dims })
+        Err(SessionError::Tensor(crate::TensorError::ShapeOverflow { ref value, ref dims }))
             if value == "sub-byte tensor view element range" && dims == &overflow_shape
     ));
 }
@@ -5755,7 +5755,7 @@ fn sub_byte_view_bounds_respects_signed_element_strides() {
 fn device_binding_validation_rejects_geometry_overflow() {
     let element_count = usize::MAX / 4;
     let error = crate::tensor::required_binding_bytes(DataType::Float64, &[element_count], "huge");
-    assert!(matches!(error, Err(SessionError::ShapeOverflow { .. })));
+    assert!(matches!(error, Err(crate::TensorError::ShapeOverflow { .. })));
 }
 
 /// Symbol substitution: static dims pass through, bound symbols resolve, an
@@ -5783,7 +5783,7 @@ fn checked_numel_detects_overflow() {
     // A product past usize::MAX overflows.
     let huge = [usize::MAX, 2];
     let err = checked_numel(&huge, || "value#9".into());
-    assert!(matches!(err, Err(SessionError::ShapeOverflow { .. })));
+    assert!(matches!(err, Err(SessionError::Tensor(crate::TensorError::ShapeOverflow { .. }))));
 }
 
 #[test]
@@ -5809,7 +5809,7 @@ fn checked_storage_bytes_detects_byte_overflow() {
     // `* 8` bytes for Float64 wraps — this is the exploited under-alloc.
     let numel = usize::MAX / 4;
     let err = checked_storage_bytes(DataType::Float64, numel, || "value#9".into(), &[numel]);
-    assert!(matches!(&err, Err(SessionError::ShapeOverflow { .. })));
+    assert!(matches!(&err, Err(SessionError::Tensor(crate::TensorError::ShapeOverflow { .. }))));
     let message = err.unwrap_err().to_string();
     assert!(
         message.contains("storage geometry") && message.contains("reduce"),

@@ -1165,7 +1165,7 @@ impl Executor {
     }
 
     pub(crate) fn host_tensor_allocator(&self) -> Result<crate::tensor::HostTensorAllocator> {
-        crate::tensor::HostTensorAllocator::new(Arc::clone(&self.ep))
+        crate::tensor::HostTensorAllocator::new(Arc::clone(&self.ep)).map_err(Into::into)
     }
 
     /// Per-expert region candidates recorded for `com.microsoft::QMoE` lazy
@@ -3634,6 +3634,7 @@ impl Executor {
                 committed_ranges: None,
             },
         )
+        .map_err(Into::into)
     }
 
     pub(crate) fn allocate_device_binding_fixed_strides(
@@ -3661,6 +3662,7 @@ impl Executor {
                 committed_ranges: None,
             },
         )
+        .map_err(Into::into)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3692,6 +3694,7 @@ impl Executor {
                 committed_ranges: Some(committed_ranges),
             },
         )
+        .map_err(Into::into)
     }
 
     /// Bind a buffer the **caller** allocated instead of allocating one here.
@@ -3741,6 +3744,7 @@ impl Executor {
                 len_bytes,
             )
         }
+        .map_err(Into::into)
     }
 
     pub(crate) fn allocate_device_output_binding(
@@ -3766,6 +3770,7 @@ impl Executor {
                 committed_ranges: None,
             },
         )
+        .map_err(Into::into)
     }
 
     fn build_input_binding_shape_policies(

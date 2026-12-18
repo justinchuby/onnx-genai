@@ -1438,9 +1438,8 @@ impl ResidentValue {
             .try_fold(1usize, |product, &extent| product.checked_mul(extent));
         let bytes = elements
             .and_then(|elements| dtype.checked_storage_bytes(elements))
-            .ok_or_else(|| SessionError::ShapeOverflow {
-                value: "heterogeneous boundary value".into(),
-                dims: shape.clone(),
+            .ok_or_else(|| {
+                SessionError::shape_overflow("heterogeneous boundary value".into(), shape.clone())
             })?
             .max(1);
         let alignment = TensorLayout::contiguous().alignment;
@@ -1795,9 +1794,11 @@ impl HeterogeneousExecutor {
             .iter()
             .try_fold(1usize, |product, &extent| product.checked_mul(extent))
             .and_then(|elements| source.dtype.checked_storage_bytes(elements))
-            .ok_or_else(|| SessionError::ShapeOverflow {
-                value: format!("heterogeneous boundary value {}", value.0),
-                dims: source.shape.clone(),
+            .ok_or_else(|| {
+                SessionError::shape_overflow(
+                    format!("heterogeneous boundary value {}", value.0),
+                    source.shape.clone(),
+                )
             })?;
         if logical_bytes == 0 {
             // Zero-element tensors allocate a 1-byte backing placeholder; do
@@ -1902,7 +1903,7 @@ impl HeterogeneousExecutor {
         // partition ran on a device (`copy_from_device_buffer` above). Use the
         // same governed CPU output policy here; do not invent a hetero resident
         // for immutable initializer storage.
-        Tensor::from_raw(metadata.dtype(), shape, bytes)
+        Tensor::from_raw(metadata.dtype(), shape, bytes).map_err(Into::into)
     }
 
     pub(crate) fn run(&mut self, inputs: &[(&str, &Tensor)]) -> Result<Vec<Tensor>> {
@@ -2145,12 +2146,15 @@ impl HeterogeneousExecutor {
                     value.0, ep.0
                 ))
             })?;
-            outputs.push(Tensor::copy_from_device_buffer(
-                &resident.owner,
-                resident.buffer(),
-                resident.dtype,
-                resident.shape.clone(),
-            )?);
+            // SAFETY: this completed partition output is still owned by resident.owner.
+            outputs.push(unsafe {
+                Tensor::copy_from_device_buffer(
+                    &resident.owner,
+                    resident.buffer(),
+                    resident.dtype,
+                    resident.shape.clone(),
+                )?
+            });
         }
         let live_values = residents
             .keys()

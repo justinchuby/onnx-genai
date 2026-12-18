@@ -1,8 +1,8 @@
-//! Adapt owning and borrowed inputs to the native executor's run boundary.
+//! Adapt owning and borrowed inputs to a synchronous run boundary.
 use nxrt_ep_api::HostTensorRef;
 use nxrt_ir::DataType;
 
-use crate::{Tensor, error::Result};
+use crate::{Result, Tensor};
 
 impl Tensor {
     /// Borrow the original contiguous Host tensor without copying it.
@@ -21,7 +21,8 @@ impl Tensor {
 
 /// Only the run boundary consumes this abstraction. It carries metadata and
 /// loans, not ownership handles or pointers that a cached executor may retain.
-pub(crate) trait RunInput {
+#[doc(hidden)]
+pub trait RunInput {
     fn dtype(&self) -> DataType;
     fn shape(&self) -> &[usize];
     fn is_contiguous(&self) -> bool;

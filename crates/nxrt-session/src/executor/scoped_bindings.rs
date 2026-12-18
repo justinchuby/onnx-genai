@@ -182,10 +182,7 @@ impl Executor {
         }
         let dtype = self.value_dtypes[&value];
         let bytes = nxrt_ir::checked_expected_bytes(dtype, shape).ok_or_else(|| {
-            SessionError::ShapeOverflow {
-                value: format!("scoped capture value#{}", value.0),
-                dims: shape.clone(),
-            }
+            SessionError::shape_overflow(format!("scoped capture value#{}", value.0), shape.clone())
         })?;
         if view
             .byte_offset

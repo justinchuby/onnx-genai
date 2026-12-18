@@ -31,6 +31,7 @@ nxrt-shape-inference = { workspace = true }
 nxrt-optimizer = { workspace = true }
 nxrt-ep-api = { workspace = true }
 nxrt-ep-cpu = { workspace = true }
+nxrt-tensor = { workspace = true }
 nxrt-ep-cuda = { path = "../nxrt-ep-cuda", version = "=0.1.0-dev.8", optional = true, default-features = false }
 nxrt-tracer = { workspace = true }
 tracing = { workspace = true }
