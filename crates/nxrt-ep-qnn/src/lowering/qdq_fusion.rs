@@ -617,6 +617,9 @@ fn transpose_2d_quant_encoding(quant: &QuantEncoding, d0: usize, d1: usize) -> Q
 /// (`QNN_QUANTIZATION_ENCODING_BLOCKWISE_EXPANSION`) encoding:
 /// - For `[N, K]` weights (`block_size = [1, block_k]`): `channel_axis = 0` (len `N`).
 /// - For `[K, N]` weights (`block_size = [block_k, 1]`): `channel_axis = 1` (len `N`).
+///
+/// The declared ONNX scales must factor exactly. Re-encoding weights for an
+/// accelerator is not permission to requantize the model.
 fn block_2d_to_lpbq(
     dims: &[u32],
     block_size: &[u32],
@@ -643,7 +646,8 @@ fn block_2d_to_lpbq(
             return None;
         };
 
-    if scale_offsets.len() != num_channels * num_blocks {
+    let num_scales = num_channels.checked_mul(num_blocks)?;
+    if num_scales == 0 || scale_offsets.len() != num_scales {
         return None;
     }
     // LPBQ requires symmetric zero-point (offset == 0) and strictly positive finite scales.
@@ -665,20 +669,24 @@ fn block_2d_to_lpbq(
     };
 
     let mut per_channel = Vec::with_capacity(num_channels);
-    let mut block_scales_u8 = Vec::with_capacity(num_channels * num_blocks);
+    let mut block_scales_u8 = Vec::with_capacity(num_scales);
     for ch in 0..num_channels {
-        let mut max_s = 0.0f32;
-        for blk in 0..num_blocks {
-            max_s = max_s.max(get_scale(ch, blk));
-        }
-        let max_s = max_s.max(1e-7);
-        // 4-bit unsigned block scale in QNN LPBQ encodes `1..=15` directly (`eff = C * blocksScale8`).
-        let ch_scale = max_s / 15.0;
+        let max_scale = (0..num_blocks)
+            .map(|blk| get_scale(ch, blk))
+            .fold(0.0f32, f32::max);
+        // The largest source scale must also have one legal code. Trying its
+        // possible codes covers channels whose largest code is less than 15.
+        let ch_scale = (1u8..=15)
+            .rev()
+            .map(|code| max_scale / f32::from(code))
+            .find(|&base| {
+                exact_lpbq_scale_code(max_scale, base).is_some()
+                    && (0..num_blocks)
+                        .all(|blk| exact_lpbq_scale_code(get_scale(ch, blk), base).is_some())
+            })?;
         per_channel.push((ch_scale, 0i32));
         for blk in 0..num_blocks {
-            let s = get_scale(ch, blk);
-            let q = ((s / ch_scale).round() as i32).clamp(1, 15) as u8;
-            block_scales_u8.push(q);
+            block_scales_u8.push(exact_lpbq_scale_code(get_scale(ch, blk), ch_scale)?);
         }
     }
     Some(QuantEncoding::BlockwiseExpansion {
@@ -688,6 +696,19 @@ fn block_2d_to_lpbq(
         block_scale_bitwidth: 4,
         block_scales_u8,
     })
+}
+
+fn exact_lpbq_scale_code(scale: f32, channel_scale: f32) -> Option<u8> {
+    let scale = f64::from(scale);
+    let channel_scale = f64::from(channel_scale);
+    let code = (scale / channel_scale).round();
+    // The widened product is exact for an f32 scale times a 4-bit integer.
+    // A rounded f32 product could conceal an otherwise lossy re-encoding.
+    if (1.0..=15.0).contains(&code) && channel_scale * code == scale {
+        Some(code as u8)
+    } else {
+        None
+    }
 }
 
 /// Candidate 1 for static 2-D quantized weights on HTP: `qti.aisw::FullyConnected` expects
@@ -1773,5 +1794,55 @@ pub fn onnx_to_qnn_scale_offset(scale: f32, zero_point: i32) -> Qnn_ScaleOffset_
     Qnn_ScaleOffset_t {
         scale: scale.max(f32::MIN_POSITIVE),
         offset: -zero_point,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lpbq_preserves_block_scales_in_both_weight_layouts() {
+        let channels = [[0.125, 0.375, 1.0], [0.25, 0.875, 1.25]];
+        let nk_scales: Vec<_> = channels.iter().flatten().map(|&s| (s, 0)).collect();
+        let kn_scales: Vec<_> = (0..3)
+            .flat_map(|b| channels.iter().map(move |channel| (channel[b], 0)))
+            .collect();
+        for (dims, blocks, input, expected_axis) in [
+            ([2, 96], [1, 32], nk_scales, 0),
+            ([96, 2], [32, 1], kn_scales, 1),
+        ] {
+            let Some(QuantEncoding::BlockwiseExpansion {
+                axis,
+                scale_offsets,
+                num_blocks_per_axis,
+                block_scales_u8,
+                ..
+            }) = block_2d_to_lpbq(&dims, &blocks, &input)
+            else {
+                panic!("exactly factorable scales should retain LPBQ admission");
+            };
+            assert_eq!(axis, expected_axis);
+            assert_eq!(num_blocks_per_axis, 3);
+            assert_eq!(scale_offsets.len(), channels.len());
+            assert_eq!(block_scales_u8.len(), 6);
+            for ((expected, &(base, offset)), codes) in channels
+                .iter()
+                .zip(&scale_offsets)
+                .zip(block_scales_u8.chunks_exact(3))
+            {
+                assert_eq!(offset, 0);
+                for (&scale, &code) in expected.iter().zip(codes) {
+                    assert!((1..=15).contains(&code));
+                    assert_eq!(f64::from(base) * f64::from(code), f64::from(scale));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn lpbq_declines_block_scales_that_would_be_rounded() {
+        assert!(block_2d_to_lpbq(&[1, 64], &[1, 32], &[(163.0 / 512.0, 0), (1.0, 0)]).is_none());
+        assert!(block_2d_to_lpbq(&[1, 64], &[1, 32], &[(0.4, 0), (1.0, 0)]).is_none());
     }
 }

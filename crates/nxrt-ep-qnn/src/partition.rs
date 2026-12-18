@@ -13,8 +13,8 @@ use crate::ffi::{
 };
 use crate::kernel::QnnCompiledGraphKernel;
 use crate::lowering::{
-    LoweredQnnOp, LoweredTensor, LoweredUnit, OwnedQnnOpConfig, lower_graph_candidates,
-    onnx_to_qnn_dtype, read_initializer_bytes, require_static_dims,
+    LoweredTensor, LoweredUnit, OwnedQnnOpConfig, lower_graph_candidates, onnx_to_qnn_dtype,
+    read_initializer_bytes, require_static_dims,
 };
 use crate::shared_context::{IoTensorSpec, OwnedQnnTensor, QnnSharedContext, QuantEncoding};
 
@@ -776,25 +776,20 @@ pub fn compile_partition(
     // 3. Emit every lowered QNN op into `graph_handle` via `QnnGraph_addNode`.
     for unit in &partition.units {
         for op in &unit.ops {
-            let scoped_op = LoweredQnnOp {
-                name: format!("{graph_name}_{}", op.name),
-                qnn_op_type: op.qnn_op_type,
-                params: op.params.clone(),
-                inputs: op.inputs.clone(),
-                outputs: op.outputs.clone(),
-            };
-            let q_inputs = scoped_op
+            let scoped_name = format!("{graph_name}_{}", op.name);
+            let q_inputs = op
                 .inputs
                 .iter()
                 .map(&mut resolve_tensor)
                 .collect::<Result<Vec<_>>>()?;
-            let q_outputs = scoped_op
+            let q_outputs = op
                 .outputs
                 .iter()
                 .map(&mut resolve_tensor)
                 .collect::<Result<Vec<_>>>()?;
 
-            let mut owned_cfg = OwnedQnnOpConfig::build(&scoped_op, q_inputs, q_outputs)?;
+            let mut owned_cfg =
+                OwnedQnnOpConfig::build_named(&scoped_name, op, q_inputs, q_outputs)?;
             // SAFETY: `graph_handle` is a live unfinalized graph created on `runtime`.
             unsafe {
                 owned_cfg.register_param_tensors(backend, graph_handle, create_graph_tensor)?;
@@ -810,8 +805,8 @@ pub fn compile_partition(
                     status,
                     format!(
                         "op '{}' ({}): {}",
-                        scoped_op.name,
-                        scoped_op.qnn_op_type,
+                        scoped_name,
+                        op.qnn_op_type,
                         runtime.format_error_detail(status)
                     ),
                 ));
