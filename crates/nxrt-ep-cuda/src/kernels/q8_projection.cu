@@ -171,6 +171,10 @@ __device__ __forceinline__ uint4 q8k_or(uint4 a, uint4 b) {
     return make_uint4(a.x | b.x, a.y | b.y, a.z | b.z, a.w | b.w);
 }
 
+__device__ __forceinline__ uint4 q8k_shl4(uint4 v) {
+    return make_uint4(v.x << 4, v.y << 4, v.z << 4, v.w << 4);
+}
+
 // 2-byte aligned 32-bit load (Q6_K super-blocks are 210 bytes).
 __device__ __forceinline__ unsigned int q8k_load_u32_2(const unsigned char* p) {
     const unsigned short* h = reinterpret_cast<const unsigned short*>(p);
@@ -1214,6 +1218,46 @@ __device__ __forceinline__ unsigned int q8m_0_word(const unsigned char* __restri
     return __vsub4(value, 0x08080808u);
 }
 
+// Decode one Q4_K/Q5_K super-block of Q8M_TN columns into w_s with 16-byte
+// loads: each 16 quant bytes of sub-block pair j yield the low-nibble words
+// of sub-block 2j and the high-nibble words of sub-block 2j + 1 (plus their
+// fifth bits from qh for Q5_K), exactly the words `q8m_k_word` produces.
+// Requires a 16-byte aligned bank (every block size is a multiple of 16).
+template<int FMT, int BLOCK_BYTES>
+__device__ __forceinline__ void q8m_k_stage_weights_vec(
+    signed char* __restrict__ w_s,
+    const unsigned char* __restrict__ bank,
+    const unsigned long long row_bytes,
+    const int b,
+    const int col0,
+    const int n)
+{
+    for (int i = (int)threadIdx.x; i < Q8M_TN * 8; i += Q8M_THREADS) {
+        const int c = i >> 3;
+        const int j = (i >> 1) & 3;
+        const int h = i & 1;
+        const int feature = col0 + c;
+        uint4 low = make_uint4(0u, 0u, 0u, 0u);
+        uint4 high = make_uint4(0u, 0u, 0u, 0u);
+        if (feature < n) {
+            const unsigned char* w = bank + (unsigned long long)feature * row_bytes
+                + (unsigned long long)b * BLOCK_BYTES;
+            const int qs = FMT == Q8K_FMT_Q5_K ? 48 : 16;
+            const uint4 quants = *reinterpret_cast<const uint4*>(w + qs + 32 * j + 16 * h);
+            low = q8k_mask(quants, 0u, 0x0f0f0f0fu);
+            high = q8k_mask(quants, 4u, 0x0f0f0f0fu);
+            if (FMT == Q8K_FMT_Q5_K) {
+                const uint4 qh = *reinterpret_cast<const uint4*>(w + 16 + 16 * h);
+                low = q8k_or(low, q8k_shl4(q8k_mask(qh, 2u * (unsigned int)j, 0x01010101u)));
+                high = q8k_or(
+                    high, q8k_shl4(q8k_mask(qh, 2u * (unsigned int)j + 1u, 0x01010101u)));
+            }
+        }
+        *reinterpret_cast<uint4*>(w_s + c * Q8M_PITCH + 64 * j + 16 * h) = low;
+        *reinterpret_cast<uint4*>(w_s + c * Q8M_PITCH + 64 * j + 32 + 16 * h) = high;
+    }
+}
+
 // Stage Q8M_TM rows x `count` codes (a multiple of 16) from `offset`; tile row
 // r reads activation row act_s[r] (negative rows stage zeros).
 __device__ __forceinline__ void q8m_stage_codes(
@@ -1331,11 +1375,15 @@ __device__ __forceinline__ void q8k_mma(
     __shared__ __align__(16) signed char w_s[Q8M_TN * Q8M_PITCH];
     // Q4_K/Q5_K: eight 6-bit scales and minimums; Q6_K: sixteen signed scales.
     __shared__ int sc_s[Q8M_TN][16];
-    __shared__ int mn_s[Q8M_TN][8];
+    // Q4_K/Q5_K minimum term sum_s mn[c][s] * bp[r][s] as exact int8 MMAs:
+    // minimums are 6-bit, and each 32-code sum bp in [-4096, 4064] splits as
+    // 64 * hi + lo with lo in [0, 63] and hi in [-64, 63]; a row holds
+    // lo[0..8) then hi[0..8).
+    __shared__ __align__(16) signed char mn8_s[Q8M_TN][8];
+    __shared__ __align__(16) signed char bp8_s[Q8M_TM][16];
     __shared__ float d_s[Q8M_TN];
     __shared__ float dmin_s[Q8M_TN];
     __shared__ float as_s[Q8M_TM];
-    __shared__ int bp_s[Q8M_TM][8];
 
     const int lane = (int)(threadIdx.x & 31u);
     const int g = lane >> 2;
@@ -1351,6 +1399,9 @@ __device__ __forceinline__ void q8k_mma(
         return;
     }
     __syncthreads();
+    // Uniform per CTA: Q6_K blocks (210 bytes) are never 16-byte aligned.
+    const bool vector_weights =
+        FMT != Q8K_FMT_Q6_K && ((unsigned long long)bank & 15ull) == 0ull;
     float sum[2][4][4];
 #pragma unroll
     for (int mi = 0; mi < 2; ++mi)
@@ -1364,18 +1415,22 @@ __device__ __forceinline__ void q8k_mma(
         q8m_stage_codes(
             a_s, codes, (unsigned long long)blocks * Q8K_QK, (unsigned long long)b * Q8K_QK,
             Q8K_QK, act_s);
-        for (int i = (int)threadIdx.x; i < Q8M_TN * 64; i += Q8M_THREADS) {
-            const int c = i >> 6;
-            const int word = i & 63;
-            const int feature = col0 + c;
-            unsigned int value = 0u;
-            if (feature < n) {
-                value = q8m_k_word<FMT>(
-                    bank + (unsigned long long)feature * row_bytes
-                        + (unsigned long long)b * BLOCK_BYTES,
-                    4 * word);
+        if (vector_weights) {
+            q8m_k_stage_weights_vec<FMT, BLOCK_BYTES>(w_s, bank, row_bytes, b, col0, n);
+        } else {
+            for (int i = (int)threadIdx.x; i < Q8M_TN * 64; i += Q8M_THREADS) {
+                const int c = i >> 6;
+                const int word = i & 63;
+                const int feature = col0 + c;
+                unsigned int value = 0u;
+                if (feature < n) {
+                    value = q8m_k_word<FMT>(
+                        bank + (unsigned long long)feature * row_bytes
+                            + (unsigned long long)b * BLOCK_BYTES,
+                        4 * word);
+                }
+                *reinterpret_cast<unsigned int*>(w_s + c * Q8M_PITCH + 4 * word) = value;
             }
-            *reinterpret_cast<unsigned int*>(w_s + c * Q8M_PITCH + 4 * word) = value;
         }
         if (threadIdx.x < Q8M_TN) {
             const int c = (int)threadIdx.x;
@@ -1393,7 +1448,9 @@ __device__ __forceinline__ void q8k_mma(
                 } else {
                     const uint4 header = q8k_load_u4_2(w);
                     for (int j = 0; j < 8; ++j) {
-                        q8k_scale_min(header, j, &sc_s[c][j], &mn_s[c][j]);
+                        int minimum;
+                        q8k_scale_min(header, j, &sc_s[c][j], &minimum);
+                        mn8_s[c][j] = (signed char)minimum;
                     }
                     d = q8k_half(header.x);
                     dmin = q8k_half(header.x >> 16);
@@ -1403,7 +1460,7 @@ __device__ __forceinline__ void q8k_mma(
                     sc_s[c][j] = 0;
                 }
                 for (int j = 0; j < 8; ++j) {
-                    mn_s[c][j] = 0;
+                    mn8_s[c][j] = 0;
                 }
             }
             d_s[c] = d;
@@ -1413,11 +1470,15 @@ __device__ __forceinline__ void q8k_mma(
             const long long act = act_s[r];
             const unsigned long long row = act >= 0 ? (unsigned long long)act : 0ull;
             as_s[r] = act >= 0 ? scales[row * blocks + b] : 0.0f;
-            for (int s = 0; s < 8; ++s) {
-                bp_s[r][s] = act >= 0
-                    ? (int)bsums[(row * blocks + b) * 16 + 2 * s]
-                        + (int)bsums[(row * blocks + b) * 16 + 2 * s + 1]
-                    : 0;
+            if (FMT != Q8K_FMT_Q6_K) {
+                for (int s = 0; s < 8; ++s) {
+                    const int bp = act >= 0
+                        ? (int)bsums[(row * blocks + b) * 16 + 2 * s]
+                            + (int)bsums[(row * blocks + b) * 16 + 2 * s + 1]
+                        : 0;
+                    bp8_s[r][s] = (signed char)(bp & 63);
+                    bp8_s[r][8 + s] = (signed char)(bp >> 6);
+                }
             }
         }
         __syncthreads();
@@ -1486,6 +1547,33 @@ __device__ __forceinline__ void q8k_mma(
                 }
             }
         }
+        int minimum[2][4][4];
+        if (FMT != Q8K_FMT_Q6_K) {
+            int am[2][2];
+#pragma unroll
+            for (int mi = 0; mi < 2; ++mi) {
+                am[mi][0] = *reinterpret_cast<const int*>(&bp8_s[wm + 16 * mi + g][4 * t]);
+                am[mi][1] = *reinterpret_cast<const int*>(&bp8_s[wm + 16 * mi + g + 8][4 * t]);
+            }
+#pragma unroll
+            for (int ni = 0; ni < 4; ++ni) {
+                // k < 8 pairs lo with the minimums, k >= 8 pairs hi.
+                const int w = *reinterpret_cast<const int*>(&mn8_s[wn + 8 * ni + g][4 * (t & 1)]);
+                const int b_lo = t < 2 ? w : 0;
+                const int b_hi = t < 2 ? 0 : w;
+#pragma unroll
+                for (int mi = 0; mi < 2; ++mi) {
+                    int lo[4] = {0, 0, 0, 0};
+                    int hi[4] = {0, 0, 0, 0};
+                    q8m_mma_k16(lo, am[mi][0], am[mi][1], b_lo);
+                    q8m_mma_k16(hi, am[mi][0], am[mi][1], b_hi);
+#pragma unroll
+                    for (int r = 0; r < 4; ++r) {
+                        minimum[mi][ni][r] = lo[r] + 64 * hi[r];
+                    }
+                }
+            }
+        }
 #pragma unroll
         for (int mi = 0; mi < 2; ++mi)
 #pragma unroll
@@ -1500,15 +1588,11 @@ __device__ __forceinline__ void q8k_mma(
                         result = __fmul_rn(
                             __fmul_rn(activation_scale, d_s[cc]), (float)scaled[mi][ni][r]);
                     } else {
-                        int minimum = 0;
-#pragma unroll
-                        for (int s = 0; s < 8; ++s) {
-                            minimum += mn_s[cc][s] * bp_s[rr][s];
-                        }
                         result = __fsub_rn(
                             __fmul_rn(__fmul_rn(activation_scale, d_s[cc]),
                                       (float)scaled[mi][ni][r]),
-                            __fmul_rn(__fmul_rn(activation_scale, dmin_s[cc]), (float)minimum));
+                            __fmul_rn(__fmul_rn(activation_scale, dmin_s[cc]),
+                                      (float)minimum[mi][ni][r]));
                     }
                     sum[mi][ni][r] = __fadd_rn(sum[mi][ni][r], result);
                 }

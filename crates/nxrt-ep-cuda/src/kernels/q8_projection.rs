@@ -872,9 +872,18 @@ mod tests {
                 }
             }
             let packed_ptr = alloc(&packed);
+            // The same bank at a 2-byte offset exercises the tiles' unaligned
+            // (scalar) weight decode.
+            let mut shifted = vec![0u8; 2];
+            shifted.extend_from_slice(&packed);
+            let shifted_ptr = alloc(&shifted);
             let layout = Q8Layout::new(format, rows, k).unwrap();
             let workspace = runtime.alloc_raw(layout.total).unwrap();
-            let run = |rows_run: usize, first_row: usize, tensor_cores: bool| -> Vec<u8> {
+            let run_with = |rows_run: usize,
+                            first_row: usize,
+                            tensor_cores: bool,
+                            packed: CUdeviceptr|
+             -> Vec<u8> {
                 let output = runtime.alloc_raw(rows_run * n * 4).unwrap();
                 // SAFETY: the workspace covers its four-byte status word.
                 unsafe { runtime.htod(&[0; 4], workspace).unwrap() };
@@ -883,7 +892,7 @@ mod tests {
                     &Q8Projection {
                         format,
                         activation: activation_ptr + (first_row * k * 4) as u64,
-                        packed: packed_ptr,
+                        packed,
                         bias: bias_ptr,
                         output,
                         workspace,
@@ -912,6 +921,9 @@ mod tests {
                 );
                 bytes
             };
+            let run = |rows_run: usize, first_row: usize, tensor_cores: bool| {
+                run_with(rows_run, first_row, tensor_cores, packed_ptr)
+            };
             let dp4a_tiles = run(rows, 0, false);
             let rows_kernel: Vec<u8> = (0..rows).flat_map(|row| run(1, row, false)).collect();
             assert!(
@@ -924,11 +936,17 @@ mod tests {
                     mma_tiles == rows_kernel,
                     "{format:?}: tensor-core tiles differ from the row kernel"
                 );
+                let unaligned = run_with(rows, 0, true, shifted_ptr + 2);
+                assert!(
+                    unaligned == rows_kernel,
+                    "{format:?}: tensor-core tiles over an unaligned bank differ from the row kernel"
+                );
             }
-            // SAFETY: both allocations are live and unused from here on.
+            // SAFETY: the allocations are live and unused from here on.
             unsafe {
                 runtime.free_raw(workspace).unwrap();
                 runtime.free_raw(packed_ptr).unwrap();
+                runtime.free_raw(shifted_ptr).unwrap();
             }
         }
         // SAFETY: both allocations are live and unused from here on.
@@ -1035,7 +1053,12 @@ mod tests {
         run(iterations);
         let ms = start.elapsed().as_secs_f64() * 1e3 / iterations as f64;
         let tops = 2.0 * (rows * k * n) as f64 / (ms * 1e-3) / 1e12;
-        eprintln!("q8 mma Q4_K M={rows} K={k} N={n} [{defines}]: {ms:.3} ms/call, {tops:.1} TOPS");
+        eprintln!(
+            "q8 mma Q4_K M={rows} K={k} N={n} [{defines}]: {ms:.3} ms/call, {tops:.1} TOPS, {} regs, {} B local, {} B shared",
+            function.num_regs().unwrap(),
+            function.local_size_bytes().unwrap(),
+            function.shared_size_bytes().unwrap()
+        );
         // SAFETY: every allocation is live and unused from here on.
         unsafe {
             for ptr in [activation_ptr, packed_ptr, workspace, output] {
