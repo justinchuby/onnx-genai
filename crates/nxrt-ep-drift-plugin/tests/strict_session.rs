@@ -8501,7 +8501,14 @@ fn check_matrix_fp64_cpu_fallback(
         let bytes: Vec<_> = data.iter().flat_map(|v| v.to_le_bytes()).collect();
         Tensor::from_raw(DataType::Float64, shape.to_vec(), &bytes)
     };
-    for op in ["CDist", "Inverse"] {
+    for (op, domain, lowered_op) in [
+        ("CDist", "com.microsoft", "CDist"),
+        (
+            "Inverse",
+            nxrt_ir::linalg_ops::TORCH_ATEN_DOMAIN,
+            "linalg_inv",
+        ),
+    ] {
         let mut graph = Graph::new();
         graph.set_opset_import("com.microsoft", 1);
         let mut values = Vec::new();
@@ -8555,33 +8562,50 @@ fn check_matrix_fp64_cpu_fallback(
         let error = strict(graph.clone())
             .err()
             .expect("FP64 matrix operator is never claimed as GPU");
+        let message = format!("{error:#}");
         assert!(
-            format!("{error:#}").contains("CPU fallback is disabled"),
-            "{error:#}"
+            message.contains("CPU fallback is disabled")
+                && message.contains(&format!("({lowered_op})")),
+            "strict Drift must reject FP64 {domain}::{lowered_op}: {message}"
         );
         let mut session = InferenceSession::builder()
             .model_graph(graph, Arc::new(Default::default()))
             .execution_provider(fallback.clone())
             .build()?;
-        assert_eq!(session.graph().nodes().len(), 2);
-        assert!(
-            session
-                .graph()
-                .nodes()
-                .values()
-                .any(|node| node.op_type == "NativePluginFused")
+        let graph = session.graph();
+        assert_eq!(graph.nodes().len(), 2);
+        let [matrix_output, gpu_output] = graph.outputs() else {
+            anyhow::bail!("mixed {op} session must retain both graph outputs");
+        };
+        let matrix = graph.node(
+            graph
+                .value(*matrix_output)
+                .producer()
+                .context("find the CPU producer of FP64 output y")?,
         );
-        let original = session
-            .graph()
-            .nodes()
-            .values()
-            .find(|node| node.op_type == op)
-            .unwrap();
-        assert_eq!(original.op_type, op, "CPU work remains unfused by Drift");
+        let gpu = graph.node(
+            graph
+                .value(*gpu_output)
+                .producer()
+                .context("find the Drift producer of FP32 output gpu_y")?,
+        );
+        assert_eq!(gpu.op_type, "NativePluginFused");
+        assert_eq!(
+            (
+                matrix.domain(),
+                matrix.op_type.as_str(),
+                graph.effective_opset(matrix)
+            ),
+            (domain, lowered_op, Some(1)),
+            "the canonical FP64 operator must remain outside the Drift partition"
+        );
+        // The plugin dispatches unfused operators to its CPU provider in this session.
         assert!(
-            original
+            matrix
                 .device
-                .is_none_or(|device| device.device_type == nxrt_ir::DeviceType::Cpu)
+                .is_none_or(|device| device.device_type == nxrt_ir::DeviceType::Cpu),
+            "{domain}::{lowered_op} must remain on CPU, got {:?}",
+            matrix.device
         );
         let inputs: Vec<_> = feeds.iter().map(|(name, tensor)| (*name, tensor)).collect();
         let output = session.run(&inputs)?;
@@ -19279,6 +19303,16 @@ fn strict_rms_admission() -> anyhow::Result<()> {
 #[ignore = "requires built Drift plugin and native backend libraries"]
 fn strict_cdist_and_inverse() -> anyhow::Result<()> {
     check_cdist_and_inverse(strict_test_builder()?)
+}
+
+#[test]
+#[ignore = "requires built Drift plugin and native backend libraries"]
+fn strict_matrix_fp64_cpu_fallback() -> anyhow::Result<()> {
+    let path = PathBuf::from(
+        std::env::var_os("NXRT_ML_DRIFT_TEST_PLUGIN").context("select the built Drift plugin")?,
+    );
+    let device = std::env::var("NXRT_ML_DRIFT_TEST_DEVICE").unwrap_or_else(|_| "metal".into());
+    check_matrix_fp64_cpu_fallback(strict_test_builder()?, &path, &device)
 }
 
 #[test]
