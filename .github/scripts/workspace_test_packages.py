@@ -566,7 +566,7 @@ def violates_layer_boundary(package: str, section: str, dep: str) -> bool:
             return True
         if package in CONCRETE_EP_PACKAGES and dep in CONCRETE_EP_PACKAGES:
             return True
-        if package == "nxrt-server" and dep == "nxrt-loader":
+        if package == "nxrt-server" and dep in {"nxrt-loader", "nxrt-cuda-memory", "cudarc"}:
             return True
     return (
         package.startswith("nxrt-")
@@ -694,7 +694,8 @@ def verify(
                 print(f"  - {pkg} ({section}) -> {dep}", file=sys.stderr)
             print(
                 "Keep Session orchestration in the host, share provider contracts below "
-                "concrete providers, and access model sources through model I/O. "
+                "concrete providers, access model sources through model I/O, "
+                "and manage device memory through the engine. "
                 "Use dev-dependencies for independent test fixtures.",
                 file=sys.stderr,
             )
@@ -3306,6 +3307,13 @@ def _self_test_arms() -> tuple[int, int]:
             {"simulate_inverted_dep": ("nxrt-server", "dependencies", "nxrt-loader")},
             1,
             ["nxrt-server", "nxrt-loader"],
+        ),
+        (
+            "verify rejects a direct production dependency on CUDA pools in the server",
+            verify,
+            {"simulate_inverted_dep": ("nxrt-server", "dependencies", "nxrt-cuda-memory")},
+            1,
+            ["nxrt-server", "nxrt-cuda-memory"],
         ),
         ("verify-required-tier (control)", verify_required_tier, {}, 0, []),
         # Driven through the real entry point, not the helper: the defect this
