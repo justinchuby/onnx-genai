@@ -33,13 +33,17 @@ pub(super) fn random_text(rng: &mut Rng, specials: &[&str]) -> String {
         "\u{fffd}",
         "Ａ",
         "ß",
+        "İ",
+        "\u{b}",
+        "\u{c}",
+        "\u{85}",
     ];
     let mut text = String::new();
-    for _ in 0..rng.usize(0..=16) {
+    for _ in 0..rng.u32(0..=16) {
         match rng.u8(0..10) {
             0 => text.push(rng.char(..)),
-            1 | 2 => text.push_str(rng.choice(specials.iter()).unwrap()),
-            _ => text.push_str(rng.choice(PIECES.iter()).unwrap()),
+            1 | 2 => text.push_str(specials[rng.u32(0..specials.len() as u32) as usize]),
+            _ => text.push_str(PIECES[rng.u32(0..PIECES.len() as u32) as usize]),
         }
     }
     text

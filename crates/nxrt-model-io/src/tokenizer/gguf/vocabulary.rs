@@ -228,9 +228,12 @@ fn profile(name: &str) -> Result<Profile> {
             false,
             false,
         ),
+        // The GGUF reference tables for this split use Unicode 15.1.
+        // Newer assignments (e.g. U+13E80) otherwise change punctuation
+        // attachment and hence the byte pairs presented to the model.
         "qwen35" | "qwen4" => (
             &[
-                r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
+                r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n[\p{L}\p{N}&&\p{Age=15.1}]]?[\p{L}\p{M}&&\p{Age=15.1}]+|[\p{N}&&\p{Age=15.1}]| ?[^\s[\p{L}\p{M}\p{N}&&\p{Age=15.1}]]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
             ],
             name == "qwen4",
             false,
@@ -897,24 +900,35 @@ pub(in crate::tokenizer) fn load(
     })
 }
 
-/// llama.cpp maps each scalar to the first scalar of its canonical
-/// decomposition, then drops marks (scripts/gen-unicode-data.py and
-/// llm_tokenizer_wpm_session::preprocess). Full-string NFD would also
-/// emit the medial and final jamo of a Hangul syllable.
-pub(in crate::tokenizer) fn wordpiece_strip_accents(text: &mut String) {
+/// Match llm_tokenizer_wpm_session::preprocess. llama.cpp uses the first
+/// canonical scalar per character (including Hangul), simple lowercase,
+/// and recognizes whitespace before BERT's control-character cleanup.
+pub(in crate::tokenizer) fn normalize_wordpiece(
+    text: &mut String,
+    lowercase: bool,
+    strip_accents: bool,
+) {
     use unicode_normalization::char::{decompose_canonical, is_combining_mark};
-    if !text.is_ascii() {
-        *text = text
-            .chars()
-            .filter_map(|c| {
+    *text = text
+        .chars()
+        .filter_map(|mut c| {
+            if c.is_whitespace() {
+                return Some(' ');
+            }
+            if strip_accents && !c.is_ascii() {
                 let mut first = None;
                 decompose_canonical(c, |part| {
                     first.get_or_insert(part);
                 });
-                first.filter(|&part| !is_combining_mark(part))
-            })
-            .collect();
-    }
+                c = first.filter(|&part| !is_combining_mark(part))?;
+            }
+            if lowercase {
+                c.to_lowercase().next()
+            } else {
+                Some(c)
+            }
+        })
+        .collect();
 }
 
 fn load_wordpiece(facts: &Facts<'_>, origin: &str) -> Result<super::LoadedGgufTokenizer> {
@@ -1068,15 +1082,11 @@ fn load_wordpiece(facts: &Facts<'_>, origin: &str) -> Result<super::LoadedGgufTo
         decoder: Value,
         model: WordPieceModel<'a>,
     }
-    let bert = json!({
-        "type":"BertNormalizer", "clean_text":true, "handle_chinese_chars":true,
-        "strip_accents":false, "lowercase":lowercase
-    });
-    let normalizer = if strip_accents {
-        json!({"type":"Sequence","normalizers":[{"type":"GgufWordPieceStripAccents"},bert]})
-    } else {
-        bert
-    };
+    let normalizer = json!({"type":"Sequence","normalizers":[
+        {"type":"GgufWordPieceNormalizer", "strip_accents":strip_accents, "lowercase":lowercase},
+        {"type":"BertNormalizer", "clean_text":true, "handle_chinese_chars":true,
+         "strip_accents":false, "lowercase":false}
+    ]});
     let document = WordPieceDocument {
         version: "1.0",
         truncation: (),

@@ -132,11 +132,32 @@ fn gguf_matches_llama_cpp_vocabulary_vectors() -> anyhow::Result<()> {
     use nxrt_metadata::TokenizerArtifactFormat;
     use nxrt_model_io::{Tokenizer, TokenizerAsset};
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.cache/tokenizer-test-fixtures");
-    for (name, count) in [
-        ("gpt-2", 46),
-        ("llama-spm", 46),
-        ("bert-bge", 46),
-        ("qwen35", 50),
+    // Generated independently with the fixture manifest's llama.cpp revision.
+    // Load vocab_only and call llama_tokenize on each UTF-8 byte slice with
+    // the two flags below. SHA-256 covers the u32 LE length followed by u32
+    // LE IDs for each case in order, including empty encodings.
+    use sha2::{Digest, Sha256};
+    for (name, count, reference) in [
+        (
+            "gpt-2",
+            46,
+            "879a58a8e161843893e6a93340935800564ef3048694d4012502fbd09d44aedf",
+        ),
+        (
+            "llama-spm",
+            46,
+            "4588de7fe9b76e4ce715590261f724a31301ac9c09e2eccb674ae88336269105",
+        ),
+        (
+            "bert-bge",
+            46,
+            "3fa677bb59d5be677bd027a98c5029a3b9fa85d4c123c1dc4b93925d2e0ea914",
+        ),
+        (
+            "qwen35",
+            50,
+            "456a71b889471fa900f80ba6b655e2196b657b48eae901b6ef48626ebfe2c355",
+        ),
     ] {
         let file = format!("ggml-vocab-{name}.gguf");
         let source = TokenizerAsset {
@@ -150,6 +171,7 @@ fn gguf_matches_llama_cpp_vocabulary_vectors() -> anyhow::Result<()> {
             runtime.token_id_inventory(),
             "{name}"
         );
+        let mut digest = Sha256::new();
         let mut rng = fastrand::Rng::with_seed(0x9ef3_ba78);
         for case in 0..1024 {
             let text = differential::random_text(
@@ -161,6 +183,10 @@ fn gguf_matches_llama_cpp_vocabulary_vectors() -> anyhow::Result<()> {
                 parse_special: case & 2 != 0,
             };
             let ids = runtime.encode_with_options(&text, opts)?;
+            digest.update(u32::try_from(ids.len())?.to_le_bytes());
+            for id in &ids {
+                digest.update(id.to_le_bytes());
+            }
             assert_eq!(
                 restored.encode_with_options(&text, opts)?,
                 ids,
@@ -172,6 +198,11 @@ fn gguf_matches_llama_cpp_vocabulary_vectors() -> anyhow::Result<()> {
                 "{name} {case} {text:?}"
             );
         }
+        assert_eq!(
+            format!("{:x}", digest.finalize()),
+            reference,
+            "{file} differs from llama_tokenize for seed 0x9ef3_ba78; compare IDs with the pinned reference before updating the digest"
+        );
         let cases = std::fs::read_to_string(root.join(format!("{file}.inp")))?;
         let ids = std::fs::read_to_string(root.join(format!("{file}.out")))?;
         let texts = cases.split_terminator("\n__ggml_vocab_test__\n");

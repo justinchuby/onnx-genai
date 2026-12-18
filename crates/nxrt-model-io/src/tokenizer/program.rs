@@ -81,7 +81,7 @@ fn extended_stage(stage: &Value, legacy: bool, raw_grammar: bool) -> bool {
     // Request-controlled regular expressions also require the loaded program's
     // budget and cancellation hooks. Recompiling a second matcher is unsafe.
     match stage["type"].as_str() {
-        Some("GgufWordPieceStripAccents") => true,
+        Some("GgufWordPieceNormalizer") => true,
         Some("Prepend") => legacy && raw_grammar,
         Some("ByteLevel") => raw_grammar && stage["add_prefix_space"] != false,
         Some("Metaspace") => {

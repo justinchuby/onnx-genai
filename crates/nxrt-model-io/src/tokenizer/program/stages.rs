@@ -13,7 +13,10 @@ pub(super) struct Stages(Arc<[Stage]>);
 enum Stage {
     Native(tokenizers::Tokenizer),
     Replace(Replace),
-    GgufWordPieceStripAccents,
+    GgufWordPiece {
+        lowercase: bool,
+        strip_accents: bool,
+    },
     Prefix(String),
     Split(Arc<fancy_regex::Regex>, String, bool),
     PrefixSpace,
@@ -54,9 +57,14 @@ impl Stages {
         for stage in self.0.iter() {
             match stage {
                 Stage::Native(t) => text = normalize_all(t.get_normalizers(), &text)?.into_owned(),
-                Stage::GgufWordPieceStripAccents => {
-                    crate::tokenizer::gguf::vocabulary::wordpiece_strip_accents(&mut text)
-                }
+                Stage::GgufWordPiece {
+                    lowercase,
+                    strip_accents,
+                } => crate::tokenizer::gguf::vocabulary::normalize_wordpiece(
+                    &mut text,
+                    *lowercase,
+                    *strip_accents,
+                ),
                 Stage::Replace(r) => text = r.apply(text)?,
                 Stage::Prefix(s) if !raw && !text.is_empty() => text.insert_str(0, s),
                 _ => {}
@@ -157,7 +165,14 @@ fn compile(doc: &Value, normalizer: bool, out: &mut Vec<Stage>) -> Result<()> {
             }
             return Ok(());
         }
-        (true, Some("GgufWordPieceStripAccents")) => Stage::GgufWordPieceStripAccents,
+        (true, Some("GgufWordPieceNormalizer")) => Stage::GgufWordPiece {
+            lowercase: doc["lowercase"]
+                .as_bool()
+                .ok_or("GgufWordPieceNormalizer requires a boolean lowercase setting")?,
+            strip_accents: doc["strip_accents"]
+                .as_bool()
+                .ok_or("GgufWordPieceNormalizer requires a boolean strip_accents setting")?,
+        },
         (true, Some("Prepend")) => Stage::Prefix(serde_json::from_value(doc["prepend"].clone())?),
         (true, Some("Replace")) => Stage::Replace(Replace::new(
             serde_json::from_value(doc["pattern"].clone())?,
