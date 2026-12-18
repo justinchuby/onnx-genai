@@ -1085,14 +1085,20 @@ fn load_wordpiece(facts: &Facts<'_>, origin: &str) -> Result<super::LoadedGgufTo
         gguf_wordpiece: Option<crate::TokenEventDecodePolicy>,
         model: WordPieceModel<'a>,
     }
-    let normalizer = json!({"type":"Sequence","normalizers":[
-        {"type":"GgufWordPieceNormalizer", "strip_accents":strip_accents, "lowercase":lowercase},
-        {"type":"BertNormalizer", "clean_text":false, "handle_chinese_chars":true,
-         "strip_accents":false, "lowercase":false}
-    ]});
+    let normalizer = json!({
+        "type":"GgufWordPieceNormalizer", "strip_accents":strip_accents, "lowercase":lowercase
+    });
+    // Isolate the BERT CJK ranges in the split itself. BertNormalizer would
+    // insert spaces that the raw grammar could not distinguish from input.
+    // Match llama.cpp's is_chinese_char, including the gap before U+2B920.
+    const ISOLATED: &str = concat!(
+        r"[[:punct:][\p{P}&&\p{Age=15.1}]",
+        r"\x{3400}-\x{4DBF}\x{4E00}-\x{9FFF}\x{F900}-\x{FAFF}",
+        r"\x{20000}-\x{2A6DF}\x{2A700}-\x{2B81F}\x{2B920}-\x{2CEAF}\x{2F800}-\x{2FA1F}]",
+    );
     let mut splits = vec![
         json!({"type":"WhitespaceSplit"}),
-        json!({"type":"Split", "pattern":{"Regex":r"[[:punct:][\p{P}&&\p{Age=15.1}]]"},
+        json!({"type":"Split", "pattern":{"Regex":ISOLATED},
             "behavior":"Isolated", "invert":false}),
     ];
     let clean_spaces = flag(facts, "tokenizer.ggml.clean_spaces", true)?;

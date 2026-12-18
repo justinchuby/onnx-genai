@@ -90,6 +90,29 @@ impl Stages {
         Ok(text)
     }
     pub fn split(&self, text: &str, first: bool, raw: bool) -> Result<Vec<String>> {
+        if raw && matches!(self.0.last(), Some(Stage::GgufWordStart)) {
+            // The grammar encoder must not invent a prefix. Remember explicit
+            // boundaries before WhitespaceSplit discards them. Only the first
+            // piece of a run follows the space, even when punctuation splits it.
+            let mut parts = Vec::new();
+            for (index, word) in text.split(char::is_whitespace).enumerate() {
+                if word.is_empty() {
+                    continue;
+                }
+                let mut pieces = self.split_stages(word, first && parts.is_empty(), raw)?;
+                if index != 0
+                    && let Some(start) = pieces.first_mut()
+                {
+                    start.insert(0, '▁');
+                }
+                parts.extend(pieces);
+            }
+            return Ok(parts);
+        }
+        self.split_stages(text, first, raw)
+    }
+
+    fn split_stages(&self, text: &str, first: bool, raw: bool) -> Result<Vec<String>> {
         let mut parts = vec![text.to_owned()];
         for stage in self.0.iter() {
             let mut next = Vec::new();

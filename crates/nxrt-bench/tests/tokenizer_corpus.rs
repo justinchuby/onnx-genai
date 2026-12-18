@@ -137,26 +137,30 @@ fn gguf_matches_llama_cpp_vocabulary_vectors() -> anyhow::Result<()> {
     // the two flags below. SHA-256 covers the u32 LE length followed by u32
     // LE IDs for each case in order, including empty encodings.
     use sha2::{Digest, Sha256};
-    for (name, count, reference) in [
+    for (name, count, reference, decode_reference) in [
         (
             "gpt-2",
             46,
             "879a58a8e161843893e6a93340935800564ef3048694d4012502fbd09d44aedf",
+            "56af1f5ca415b58ae20bb73835fc5dca6a5700a797ab9c8bbb4280094f954154",
         ),
         (
             "llama-spm",
             46,
             "4588de7fe9b76e4ce715590261f724a31301ac9c09e2eccb674ae88336269105",
+            "6fad71e90b8007575a9f88506022039b338e14ada703dda86c66dad7afddc400",
         ),
         (
             "bert-bge",
             46,
             "3fa677bb59d5be677bd027a98c5029a3b9fa85d4c123c1dc4b93925d2e0ea914",
+            "c061acdd42986b2057b4d902a3319e6de1e313dc13ff9ad4dfde9ecfcd00a837",
         ),
         (
             "qwen35",
             50,
             "456a71b889471fa900f80ba6b655e2196b657b48eae901b6ef48626ebfe2c355",
+            "7eda63fc1cab19de2e596c8a8eff35b9ca408b498a46cccae264ff825c015a7d",
         ),
     ] {
         let file = format!("ggml-vocab-{name}.gguf");
@@ -178,6 +182,43 @@ fn gguf_matches_llama_cpp_vocabulary_vectors() -> anyhow::Result<()> {
             hash.update(text.as_bytes());
         };
         if name == "bert-bge" {
+            for tokenizer in [&runtime, &restored] {
+                let raw = tokenizer
+                    .inner()
+                    .clone()
+                    .into_raw_encoder()
+                    .map_err(anyhow::Error::from_boxed)?;
+                for text in [
+                    "a",
+                    " a",
+                    "a a",
+                    "hello world",
+                    " hello world",
+                    "[MASK] a",
+                    "[MASK]a",
+                    "a.b",
+                    "a, b",
+                    "一",
+                    " 一",
+                    "一二",
+                    "a中b",
+                ] {
+                    let ids = raw.encode(text, false).map_err(anyhow::Error::from_boxed)?;
+                    assert_eq!(
+                        tokenizer.decode_with_special_tokens(ids.get_ids())?,
+                        text,
+                        "raw WordPiece {text:?}"
+                    );
+                }
+                assert_eq!(
+                    tokenizer
+                        .inner()
+                        .encode("a", false)
+                        .map_err(anyhow::Error::from_boxed)?
+                        .get_ids(),
+                    [1037]
+                );
+            }
             let mut pieces = Sha256::new();
             for id in 0..30_522 {
                 let text = runtime.decode_with_special_tokens(&[id])?;
@@ -224,18 +265,14 @@ fn gguf_matches_llama_cpp_vocabulary_vectors() -> anyhow::Result<()> {
                 kept,
                 "{name} {case} {text:?}"
             );
-            if name == "bert-bge" {
-                add_text(&mut decoded, &skipped);
-                add_text(&mut decoded, &kept);
-            }
+            add_text(&mut decoded, &skipped);
+            add_text(&mut decoded, &kept);
         }
-        if name == "bert-bge" {
-            assert_eq!(
-                format!("{:x}", decoded.finalize()),
-                "c061acdd42986b2057b4d902a3319e6de1e313dc13ff9ad4dfde9ecfcd00a837",
-                "seeded BERT sequence decodes differ from llama_detokenize"
-            );
-        }
+        assert_eq!(
+            format!("{:x}", decoded.finalize()),
+            decode_reference,
+            "{file} sequence decodes differ from llama_detokenize for seed 0x9ef3_ba78"
+        );
         assert_eq!(
             format!("{:x}", digest.finalize()),
             reference,
