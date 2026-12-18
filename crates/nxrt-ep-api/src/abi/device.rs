@@ -1185,14 +1185,54 @@ fn quarantine_submission(
     ))
 }
 
+struct ComputeFailure {
+    error: EpError,
+    completed: bool,
+}
+
+impl From<EpError> for ComputeFailure {
+    fn from(error: EpError) -> Self {
+        Self {
+            error,
+            completed: false,
+        }
+    }
+}
+
 fn compute_and_flush(
     context: &mut HostKernelContext<'_>,
     runtime: &PluginRuntime,
     index: usize,
     compute: impl FnOnce(*mut ort::OrtKernelContext) -> ort::OrtStatusPtr,
-) -> Result<()> {
+) -> std::result::Result<(), ComputeFailure> {
     let status = compute(ptr::from_mut(context).cast());
-    check_compute_status(&runtime.path, index, status)?;
+    if let Err(error) = check_compute_status(&runtime.path, index, status) {
+        #[allow(
+            clippy::unnecessary_cast,
+            reason = "OrtErrorCode is platform-dependent"
+        )]
+        const INVALID_ARGUMENT: u32 = ort::ORT_INVALID_ARGUMENT as u32;
+        if matches!(
+            &error,
+            EpError::PluginExecutionFailed {
+                code: INVALID_ARGUMENT,
+                ..
+            }
+        ) && let Some(stream) = &context.stream
+        {
+            return match stream.flush(index) {
+                Ok(()) => Err(ComputeFailure {
+                    error,
+                    completed: true,
+                }),
+                Err(fence) => Err(kernel_error(format!(
+                    "{error}; fencing rejected Device invocation failed: {fence}"
+                ))
+                .into()),
+            };
+        }
+        return Err(error.into());
+    }
     if let Some(stream) = &context.stream {
         stream.flush(index)?;
     }
@@ -1428,7 +1468,7 @@ fn submit(
             };
         }
     }
-    let submitted = (|| {
+    let submitted = (|| -> std::result::Result<(), ComputeFailure> {
         let stream = context.stream.take();
         let uploaded: Result<()> = (|| {
             for (index, src) in &uploads {
@@ -1481,11 +1521,17 @@ fn submit(
         }
         Ok(())
     })();
-    if let Err(error) = submitted {
+    if let Err(failure) = submitted {
+        if failure.completed {
+            // Return the validation error without readback or output publication.
+            // The successful invocation fence allows all owners to be released.
+            *transaction = DeviceTransaction::Idle;
+            return Err(failure.error);
+        }
         return Err(quarantine_submission(
             &mut transaction,
             (state, context, transfer, uploads, completion, inputs),
-            error,
+            failure.error,
         ));
     }
     *transaction = DeviceTransaction::Idle;
@@ -2739,7 +2785,7 @@ mod tests {
         };
         let runtime = make_runtime();
         let other_runtime = make_runtime();
-        for fail in [false, true] {
+        for (fail, invalid) in [(false, false), (true, false), (false, true), (true, true)] {
             let released = Arc::new(AtomicBool::new(false));
             let raw = Box::into_raw(Box::new(FakeStream {
                 table: ort::OrtSyncStreamImpl {
@@ -2822,16 +2868,31 @@ mod tests {
                 assert_eq!(gpu, raw.cast());
                 assert_eq!(api.SyncStream_GetHandle.unwrap()(sync), gpu);
                 (*raw).seen_by_compute = true;
-                ptr::null_mut()
+                if invalid {
+                    host::host_create_status(ort::ORT_INVALID_ARGUMENT, c"invalid index".as_ptr())
+                } else {
+                    ptr::null_mut()
+                }
             });
             if fail {
                 let mut quarantined = DeviceTransaction::Idle;
-                let error = quarantine_submission(&mut quarantined, context, result.unwrap_err());
+                let failure = result.err().expect("failed fence must reject completion");
+                assert!(!failure.completed);
+                let error = quarantine_submission(&mut quarantined, context, failure.error);
                 assert_eq!(quarantined, DeviceTransaction::Quarantined);
                 assert!(error.to_string().contains("OrtSyncStreamImpl.Flush"));
+                if invalid {
+                    assert!(error.to_string().contains("invalid index"));
+                }
                 assert!(!released.load(Ordering::Acquire));
             } else {
-                result.unwrap();
+                if invalid {
+                    let failure = result.err().expect("bad input must not publish an output");
+                    assert!(failure.completed);
+                    assert!(failure.error.to_string().contains("invalid index"));
+                } else {
+                    assert!(result.is_ok());
+                }
                 drop(context);
                 assert!(released.load(Ordering::Acquire));
             }

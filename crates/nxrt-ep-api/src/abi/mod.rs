@@ -553,6 +553,8 @@ impl PluginLibrary {
     /// upload needed initializer data into its own storage during Compile.
     /// A stream-aware plugin must submit invocation work to the supplied stream
     /// (or order it before that stream's `Flush` completes).
+    /// An `ORT_INVALID_ARGUMENT` Compute error is recoverable only after this
+    /// same stream's `Flush` proves that every use of invocation buffers ended.
     /// A single-output plugin without stream support must order its synchronous
     /// readback after the output's producer on the calling thread. Multiple
     /// outputs require a stream completion proof. For an admitted partition it

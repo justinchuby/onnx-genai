@@ -207,10 +207,12 @@ impl Kernel for GetRows {
             )?;
         }
         if failed != 0 {
-            return Err(invalid(format!(
-                "index outside [{}, {}); supply valid embedding IDs",
-                -rows, rows
-            )));
+            return Err(EpError::InvalidTensorData {
+                reason: format!(
+                    "AMD GPU Q8_0 GetRows: index outside [{}, {}); supply valid embedding IDs",
+                    -rows, rows
+                ),
+            });
         }
         Ok(())
     }

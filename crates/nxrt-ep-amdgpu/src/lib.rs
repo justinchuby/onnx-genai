@@ -45,13 +45,19 @@ impl PackedGeometry {
         opset: u64,
         verified: Option<nxrt_ir::gguf_functions::VerifiedGgufOp>,
     ) -> nxrt_ep_api::Result<Self> {
-        use nxrt_ir::gguf_functions::{VERSION, VerifiedGgufOp};
-        if opset == VERSION as u64
-            && matches!(node.inputs(), [Some(_), Some(_)])
-            && matches!(node.outputs(), [Some(_)])
-            && let Some(VerifiedGgufOp::PackedGetRows(spec)) = verified
-        {
-            return q8_get_rows::Geometry::from_spec(spec).map(Self::GetRows);
+        use nxrt_ir::gguf_functions::{PACKED_GET_ROWS, VERSION, VerifiedGgufOp};
+        if node.op_type == PACKED_GET_ROWS {
+            if opset == VERSION as u64
+                && matches!(node.inputs(), [Some(_), Some(_)])
+                && matches!(node.outputs(), [Some(_)])
+                && let Some(VerifiedGgufOp::PackedGetRows(spec)) = verified
+            {
+                return q8_get_rows::Geometry::from_spec(spec).map(Self::GetRows);
+            }
+            return Err(nxrt_ep_api::EpError::KernelFailed(format!(
+                "AMD GPU node '{}' requires a verified canonical opset-1 pkg.gguf GetRows call with packed table, IDs, and one result on an opset-29 model",
+                node.name,
+            )));
         }
         q8_projection::Q8Geometry::from_spec(node, opset, verified).map(Self::Projection)
     }

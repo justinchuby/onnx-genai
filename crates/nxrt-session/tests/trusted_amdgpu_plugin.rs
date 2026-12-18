@@ -548,6 +548,11 @@ fn verified_q8_get_rows_reuses_initializer_and_checks_indices()
             error.to_string().contains("index outside [-7, 7)"),
             "{error:#}"
         );
+        assert_eq!(
+            session.run(&[("ids", &tensor([1, 2, 3]))])?[0].to_vec_f32(),
+            oracle(&[1, 2, 3])
+        );
+        assert!(session.execution_provider_fallback_report().is_none());
     }
 
     use nxrt_ep_api::abi::{
@@ -585,6 +590,16 @@ fn verified_q8_get_rows_reuses_initializer_and_checks_indices()
     };
     let invocation =
         provider.prepare_resident_invocation(&session, &[PluginOutputDisposition::Host])?;
+    let bad_extents = HashMap::from([(*sequence, 1)]);
+    let bad = invocation.upload_input(0, &7_i64.to_ne_bytes(), Some(&bad_extents))?;
+    let Err(error) = invocation.run(vec![PluginDeviceInput::Resident(&bad)], Some(&bad_extents))
+    else {
+        panic!("out-of-range resident ID must not publish any output");
+    };
+    assert!(
+        error.to_string().contains("index outside [-7, 7)"),
+        "{error:#}"
+    );
     for ids in [&[2_i64][..], &[0, -1, 2, 3][..]] {
         let extents = HashMap::from([(*sequence, ids.len())]);
         let bytes: Vec<u8> = ids.iter().flat_map(|id| id.to_ne_bytes()).collect();
@@ -606,5 +621,6 @@ fn verified_q8_get_rows_reuses_initializer_and_checks_indices()
             .collect();
         assert_eq!(*actual, expected);
     }
+    assert!(session.execution_provider_fallback_report().is_none());
     Ok(())
 }
