@@ -2738,9 +2738,12 @@ impl ExecutionProvider for DriftProvider {
         }
         if is_expand(node, opset) || is_tile(node, opset) {
             return Ok(Box::new(RepeatKernel {
-                tile: is_tile(node, opset),
+                repeat: if is_tile(node, opset) {
+                    repeat::Repeat::Tile(self.host.get_kernel(node, shapes, opset)?)
+                } else {
+                    repeat::Repeat::Expand
+                },
                 backend: Arc::clone(&self.backend),
-                host: self.host.get_kernel(node, shapes, opset)?,
                 compiled: Mutex::new(None),
             }));
         }
