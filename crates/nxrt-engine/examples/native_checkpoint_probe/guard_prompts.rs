@@ -169,18 +169,22 @@ fn compare(
         "{}",
         json!({"guard_prompt_index":index,"whole_ms":whole,"guard_ms":guard,"eligible":eligible,"min_gain_percent":margin})
     );
-    Ok(admit(eligible, whole, guard, margin))
+    Ok(admit(
+        eligible[0].then_some(whole),
+        eligible[1].then_some(guard),
+        margin,
+    ))
 }
 
-fn admit([whole_ok, guard_ok]: [bool; 2], whole: f64, guard: f64, margin: f64) -> bool {
-    guard_ok && (!whole_ok || guard < whole * (1. - margin / 100.))
+pub(super) fn admit(whole: Option<f64>, guard: Option<f64>, margin: f64) -> bool {
+    guard.is_some_and(|cost| whole.is_none_or(|ms| cost < ms * (1. - margin / 100.)))
 }
 
 #[test]
 fn extra_lengths_must_clear_latency_and_cost_gates_independently() {
-    assert!(!admit([true, true], 100., 97., 3.));
-    assert!(admit([true, true], 100., 96., 3.));
-    assert!(!admit([true, false], 100., 90., 3.));
-    assert!(admit([false, true], 100., 110., 3.));
-    assert!(!admit([false, false], 100., 90., 3.));
+    assert!(!admit(Some(100.), Some(97.), 3.));
+    assert!(admit(Some(100.), Some(96.), 3.));
+    assert!(!admit(Some(100.), None, 3.));
+    assert!(admit(None, Some(110.), 3.));
+    assert!(!admit(None, None, 3.));
 }
