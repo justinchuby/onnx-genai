@@ -1,6 +1,9 @@
 use super::platform::{resolve_cpu_fallback, validate_cpu_fallback};
 use super::*;
 
+#[path = "mixed_build.rs"]
+mod mixed;
+
 struct NameIndexes {
     input_index: HashMap<String, ValueId>,
     output_index: HashMap<String, ValueId>,
@@ -998,12 +1001,19 @@ pub(super) fn plan_residency_with(
 }
 
 #[derive(Clone, Copy)]
+pub(super) enum ChildPlacement {
+    Session,
+    FixedHost,
+}
+
+#[derive(Clone, Copy)]
 struct BuildPlacement {
     require_cuda: bool,
     log_growing_symbols: bool,
     hetero_enabled: bool,
     ordered_probe: bool,
     preserve_single_opset: bool,
+    children: ChildPlacement,
 }
 
 impl BuildPlacement {
@@ -1366,6 +1376,7 @@ impl Executor {
                         hetero_enabled: false,
                         ordered_probe: false,
                         preserve_single_opset,
+                        children: ChildPlacement::Session,
                     },
                     fallback_ep,
                     None,
@@ -1384,7 +1395,7 @@ impl Executor {
                 Some(slot) => Arc::clone(&slot.provider),
                 None => resolve_cpu_fallback(fallback_ep.as_ref())?,
             };
-            return Self::build_mixed(
+            return mixed::build(
                 plan,
                 &graph,
                 &weights,
@@ -1422,6 +1433,7 @@ impl Executor {
                         hetero_enabled,
                         ordered_probe: false,
                         preserve_single_opset,
+                        children: ChildPlacement::Session,
                     },
                     fallback_ep,
                     node_state_scope: None,
@@ -1446,6 +1458,7 @@ impl Executor {
                         hetero_enabled: false,
                         ordered_probe: false,
                         preserve_single_opset,
+                        children: ChildPlacement::Session,
                     },
                     fallback_ep,
                     node_state_scope: None,
@@ -1471,6 +1484,7 @@ impl Executor {
                     hetero_enabled: false,
                     ordered_probe: true,
                     preserve_single_opset,
+                    children: ChildPlacement::Session,
                 },
                 fallback_ep.clone(),
                 None,
@@ -1509,6 +1523,7 @@ impl Executor {
                         hetero_enabled,
                         ordered_probe: false,
                         preserve_single_opset,
+                        children: ChildPlacement::Session,
                     },
                     fallback_ep,
                     node_state_scope: None,
@@ -1538,7 +1553,7 @@ impl Executor {
                                 || transfer.to.device_type == DeviceType::Cpu
                         }) =>
                     {
-                        Self::build_mixed(
+                        mixed::build(
                             *plan,
                             &graph,
                             &weights,
@@ -1575,6 +1590,7 @@ impl Executor {
                     hetero_enabled: false,
                     ordered_probe: false,
                     preserve_single_opset,
+                    children: ChildPlacement::Session,
                 },
                 fallback_ep,
                 None,
@@ -1596,6 +1612,7 @@ impl Executor {
                         hetero_enabled: false,
                         ordered_probe: false,
                         preserve_single_opset,
+                        children: ChildPlacement::Session,
                     },
                     fallback_ep: None,
                     node_state_scope: None,
@@ -1668,25 +1685,16 @@ impl Executor {
         parent.set_subgraph(owner, "then_branch", graph.clone());
         let parent_scope = NodeStateScope::root(&parent, Arc::clone(&ep));
         let child_scope = parent_scope.child(&key)?;
-        let exec = Self::build_with_mode_and_state(
+        let exec = Self::build_session_child(
             graph,
             weights,
             ep,
-            BuildEnvironment {
-                load_limits: *limits,
-                placement_mode: BuildPlacement {
-                    require_cuda: false,
-                    log_growing_symbols: false,
-                    hetero_enabled: true,
-                    ordered_probe: false,
-                    preserve_single_opset: false,
-                },
-                fallback_ep: None,
-                node_state_scope: Some(child_scope),
-                execution_resources: None,
-                model_path: None,
-                shared_weights: None,
-            },
+            None,
+            child_scope,
+            None,
+            crate::SessionRuntimePolicy::default(),
+            true,
+            limits,
         )?;
         Ok((exec, parent_scope.ensure_inventory()))
     }
@@ -1745,6 +1753,7 @@ impl Executor {
                     hetero_enabled,
                     ordered_probe: false,
                     preserve_single_opset: false,
+                    children: ChildPlacement::Session,
                 },
                 fallback_ep,
                 node_state_scope: None,
@@ -1759,6 +1768,7 @@ impl Executor {
         clippy::too_many_arguments,
         reason = "Cold construction carries immutable load limits independently of execution resources."
     )]
+    #[cfg(test)]
     pub(crate) fn build_with_mode(
         graph: Graph,
         weights: Arc<WeightStore>,
@@ -1781,11 +1791,43 @@ impl Executor {
         )
     }
 
+    pub(super) fn build_fixed_host_graph(
+        mut graph: Graph,
+        weights: Arc<WeightStore>,
+        ep: Arc<dyn ExecutionProvider>,
+        execution_resources: Option<Arc<nxrt_ep_api::resources::ExecutionResources>>,
+        node_state_scope: Option<Arc<NodeStateScope>>,
+        limits: &nxrt_loader::OnnxLoadLimits,
+    ) -> Result<Self> {
+        // The graph compiler supplies this same host leaf as the fallback context.
+        validate_cpu_fallback(ep.as_ref())?;
+        prepare_execution(&mut graph)?;
+        Self::build_single(
+            graph,
+            weights,
+            Arc::clone(&ep),
+            BuildPlacement {
+                require_cuda: false,
+                log_growing_symbols: false,
+                hetero_enabled: false,
+                ordered_probe: false,
+                preserve_single_opset: false,
+                children: ChildPlacement::FixedHost,
+            },
+            Some(ep),
+            node_state_scope,
+            execution_resources,
+            limits,
+            None,
+            None,
+        )
+    }
+
     #[allow(
         clippy::too_many_arguments,
         reason = "Cold child compilation inherits immutable load limits, runtime policy, and explicit logical ownership."
     )]
-    pub(super) fn build_with_node_state_scope(
+    pub(super) fn build_session_child(
         graph: Graph,
         weights: Arc<WeightStore>,
         ep: Arc<dyn ExecutionProvider>,
@@ -1793,6 +1835,7 @@ impl Executor {
         state: Arc<NodeStateScope>,
         execution_resources: Option<Arc<nxrt_ep_api::resources::ExecutionResources>>,
         runtime_policy: crate::SessionRuntimePolicy,
+        hetero_enabled: bool,
         limits: &nxrt_loader::OnnxLoadLimits,
     ) -> Result<Self> {
         Self::build_with_mode_and_state(
@@ -1804,9 +1847,10 @@ impl Executor {
                 placement_mode: BuildPlacement {
                     require_cuda: runtime_policy.require_cuda,
                     log_growing_symbols: runtime_policy.log_growing_symbols,
-                    hetero_enabled: hetero_placement_env_enabled(),
+                    hetero_enabled,
                     ordered_probe: false,
                     preserve_single_opset: false,
+                    children: ChildPlacement::Session,
                 },
                 fallback_ep,
                 node_state_scope: Some(state),
@@ -1823,6 +1867,16 @@ impl Executor {
         ep: Arc<dyn ExecutionProvider>,
         environment: BuildEnvironment,
     ) -> Result<Self> {
+        if let Some(fallback) = &environment.fallback_ep {
+            validate_cpu_fallback(fallback.as_ref())?;
+        }
+        prepare_execution(&mut graph)?;
+        if let Some(exec) = mixed::try_build(&graph, &weights, &ep, &environment)? {
+            if let Some(scope) = &environment.node_state_scope {
+                scope.mark_mixed_placement()?;
+            }
+            return Ok(exec);
+        }
         let BuildEnvironment {
             load_limits,
             placement_mode,
@@ -1832,68 +1886,11 @@ impl Executor {
             model_path,
             shared_weights,
         } = environment;
-        let BuildPlacement {
-            require_cuda,
-            log_growing_symbols,
-            hetero_enabled,
-            preserve_single_opset,
-            ..
-        } = placement_mode;
-        if let Some(fallback) = &fallback_ep {
-            validate_cpu_fallback(fallback.as_ref())?;
-        }
-        prepare_execution(&mut graph)?;
-        let needs_host_strings = needs_cuda_host_strings(&graph, ep.as_ref());
-        if (hetero_enabled || needs_host_strings)
-            && !ep.requires_exclusive_graph_claim()
-            && !require_cuda
-            && ep.device_type() != DeviceType::Cpu
-        {
-            let cpu = resolve_cpu_fallback(fallback_ep.as_ref())?;
-            let providers = vec![
-                crate::hetero::ProviderPlacement {
-                    ep: nxrt_ep_api::EpId(0),
-                    provider: Arc::clone(&ep),
-                },
-                crate::hetero::ProviderPlacement {
-                    ep: nxrt_ep_api::EpId(1),
-                    provider: Arc::clone(&cpu),
-                },
-            ];
-            if let crate::hetero::PlacementDecision::Heterogeneous(plan) =
-                crate::hetero::classify_placement(&graph, &providers, &load_limits)?
-            {
-                // Preserve ordinary mixed child execution. The logical parent
-                // must not later serialize this untransferred template state.
-                let exec = Self::build_mixed(
-                    *plan,
-                    &graph,
-                    &weights,
-                    &providers,
-                    &cpu,
-                    execution_resources.clone(),
-                    log_growing_symbols,
-                    &load_limits,
-                    shared_weights,
-                )?;
-                if let Some(scope) = &node_state_scope {
-                    scope.mark_mixed_placement()?;
-                }
-                return Ok(exec);
-            }
-        }
-
         Self::build_single(
             graph,
             weights,
             ep,
-            BuildPlacement {
-                require_cuda,
-                log_growing_symbols,
-                hetero_enabled,
-                ordered_probe: false,
-                preserve_single_opset,
-            },
+            placement_mode,
             fallback_ep,
             node_state_scope,
             execution_resources.clone(),
@@ -1954,55 +1951,6 @@ impl Executor {
                 }),
             },
         }
-    }
-
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "Mixed coordinator carries explicit logging policy, immutable load limits, and optional shared-weight session guard."
-    )]
-    fn build_mixed(
-        plan: crate::hetero::HeterogeneousPlan,
-        graph: &Graph,
-        weights: &Arc<WeightStore>,
-        providers: &[crate::hetero::ProviderPlacement],
-        cpu: &Arc<dyn ExecutionProvider>,
-        execution_resources: Option<std::sync::Arc<nxrt_ep_api::resources::ExecutionResources>>,
-        log_growing_symbols: bool,
-        limits: &nxrt_loader::OnnxLoadLimits,
-        shared_weights: Option<Arc<nxrt_ep_api::SharedWeightSessionGuard>>,
-    ) -> Result<Self> {
-        if graph.overridable_initializer_inputs().next().is_some() {
-            return Err(SessionError::UnsupportedModel { reason: "heterogeneous execution does not support overridable initializer inputs; select a single provider declaring mutable parameter-default support or export immutable initializers".into() });
-        }
-        let planned_graph = plan.legalized_graph.as_deref().unwrap_or(graph).clone();
-        let heterogeneous = crate::hetero::HeterogeneousExecutor::build_with_logging(
-            plan,
-            graph,
-            weights,
-            providers,
-            execution_resources.clone(),
-            log_growing_symbols,
-            limits,
-            shared_weights,
-        )?;
-        // No whole-model CPU kernels, weights or activations in the coordinator.
-        let mut coordinator = Self::build_with_policy_and_mode(
-            Graph::new(),
-            Arc::clone(weights),
-            Arc::clone(cpu),
-            crate::SessionRuntimePolicy::default().with_log_growing_symbols(log_growing_symbols),
-            false,
-            None,
-            execution_resources.clone(),
-            limits,
-        )?;
-        eprintln!(
-            "[onnx-genai-info] heterogeneous placement: {}",
-            heterogeneous.placement_report()
-        );
-        coordinator.graph = planned_graph;
-        coordinator.heterogeneous = Some(Box::new(heterogeneous));
-        Ok(coordinator)
     }
 
     #[allow(
@@ -2235,6 +2183,7 @@ impl Executor {
             weights,
             ep,
             fallback_ep,
+            child_placement: placement_mode.children,
             heterogeneous: None,
             graph_slot: DeviceGraphSlot::Primary,
             graph_owner: DeviceGraphOwner::new(),
@@ -2637,10 +2586,10 @@ impl Executor {
         artifact_transaction: &mut ExecutorArtifactBuildTransaction,
         BuildPlacement {
             require_cuda,
-            log_growing_symbols: _,
             hetero_enabled,
             ordered_probe,
             preserve_single_opset,
+            ..
         }: BuildPlacement,
         fallback_ep: Option<&Arc<dyn ExecutionProvider>>,
         limits: &nxrt_loader::OnnxLoadLimits,
@@ -4769,6 +4718,7 @@ fn fold_constant_weight_subgraphs(
             hetero_enabled: false,
             ordered_probe: false,
             preserve_single_opset: false,
+            children: ChildPlacement::Session,
         },
         None,
         None,

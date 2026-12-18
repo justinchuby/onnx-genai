@@ -371,14 +371,12 @@ impl NativeGraphCompiler {
             };
             inputs.push((name, slot));
         }
-        let executor = Executor::build_with_mode(
+        let executor = Executor::build_fixed_host_graph(
             graph,
             self.weights.clone(),
-            leaf_provider.clone(),
-            false,
-            false,
-            Some(leaf_provider),
+            leaf_provider,
             execution_resources.cloned(),
+            None,
             &self.load_limits,
         )
         .map_err(|error| EpError::KernelFailed(format!("compile {context}: {error}")))?;
