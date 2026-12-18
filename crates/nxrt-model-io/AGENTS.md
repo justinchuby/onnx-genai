@@ -5,6 +5,7 @@ Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separatio
 ## Owns
 - GGUF model tokenization, legacy tokenizer layout adapters, and bounded decoder stages shared with the engine. Use the upstream tokenizers crate directly.
 - Backend-neutral model asset discovery, config/tokenizer/chat-template loading, decoder I/O role contracts, and source format inspection. Owns exact/discover GGUF role identity and the default bounds for GGUF header/group inspection; callers own opening members.
+- GGUF catalog primary and sidecar ranking, filename shard grouping, and selected-role validation. Callers admit and bound the catalog and control file access.
 - GGUF and PEFT LoRA configuration, header inspection, and normalization of exact saved factors using the shared loader and quantization codecs. The caller authorizes the source, supplies memory admission, and binds factors to a model.
 
 ## Does not own
