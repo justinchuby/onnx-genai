@@ -20,7 +20,6 @@ members = [
     "crates/nxrt-engine",
     "crates/nxrt-regex-automata",
     "crates/nxrt-fancy-regex",
-    "crates/nxrt-tokenizers",
     "crates/nxrt-toktrie-hf-tokenizers",
     "crates/nxrt-ort",
     "crates/nxrt-model-io",
@@ -273,12 +272,9 @@ nxrt-memory-testplugin = { path = "crates/nxrt-memory-testplugin" }
 nxrt-ort-testkit = { path = "crates/nxrt-ort-testkit" }
 
 # External
-# Keep the direct registry package for independent benchmark comparisons.
-# The runtime uses the source-identical 1.0 package with distribution metadata.
-hf-tokenizers = { package = "tokenizers", version = "1.0.0", default-features = false, features = [
+tokenizers = { version = "1.0.0", default-features = false, features = [
     "convert", "serialize", "regex", "normalizers", "bpe", "unigram", "wordpiece", "wordlevel", "unicode-scripts",
 ] }
-tokenizers = { package = "nxrt-tokenizers", path = "crates/nxrt-tokenizers", version = "=0.1.0-dev.8", default-features = false, features = ["convert", "serialize", "regex", "normalizers", "bpe", "unigram", "wordpiece", "wordlevel", "unicode-scripts"] }
 toktrie_hf_tokenizers = { package = "nxrt-toktrie-hf-tokenizers", path = "crates/nxrt-toktrie-hf-tokenizers", version = "=0.1.0-dev.8" }
 regex-automata = { package = "nxrt-regex-automata", path = "crates/nxrt-regex-automata", version = "=0.1.0-dev.8" }
 

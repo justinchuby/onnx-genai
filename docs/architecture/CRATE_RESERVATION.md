@@ -125,19 +125,18 @@ GenAI wheels. There is no registry/path fallback or legacy alias.
 
 ## Maintained canonical decoder matcher packages
 
-The contextual decoder foundation uses four workspace-owned packages, pinned to
+The contextual decoder foundation uses three workspace-owned packages, pinned to
 the workspace version, in this publication order:
 
 1. `nxrt-regex-automata` (maintained regex-automata 0.4.16).
 2. `nxrt-fancy-regex` (maintained fancy-regex 0.17.0).
-3. `nxrt-tokenizers` (source-identical tokenizers 1.0.0).
-4. `nxrt-toktrie-hf-tokenizers` (maintained adapter 1.9.1).
+3. `nxrt-toktrie-hf-tokenizers` (maintained adapter 1.9.1).
 
-Publish `nxrt-model-io` after `nxrt-tokenizers` and before the adapter, then
+Publish `nxrt-model-io` after `nxrt-fancy-regex` and before the adapter, then
 publish `nxrt-llguidance` and `nxrt-engine`. The adapter consumes the loaded
 model program and its occupied ID inventory.
 
-The runtime uses the maintained tokenizers 1.0 package for inference.
+The runtime uses `tokenizers` 1.0 directly from crates.io for inference.
 `nxrt-model-io` owns GGUF models, legacy layout adapters and the decoder
 that shares bounded regex programs with streaming and grammar consumers.
 The independent registry 0.23.2 tokenizer remains a test oracle.

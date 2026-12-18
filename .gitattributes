@@ -95,7 +95,6 @@ docs/benchmarks/2026-11-29-m1-packed-occurrence-chains/**/optimized-helper.stdou
 # survive checkout unchanged, including original test data and Unicode notices.
 crates/nxrt-regex-automata/** -text
 crates/nxrt-fancy-regex/** -text
-crates/nxrt-tokenizers/** -text
 crates/nxrt-toktrie-hf-tokenizers/** -text
 crates/nxrt-minijinja/** -text
 crates/nxrt-minijinja-contrib/** -text
@@ -105,8 +104,6 @@ crates/nxrt-minijinja-contrib/** -text
 crates/nxrt-regex-automata/testdata/fowler/basic.toml whitespace=-blank-at-eof
 crates/nxrt-regex-automata/testdata/fowler/nullsubexpr.toml whitespace=-blank-at-eof
 crates/nxrt-regex-automata/testdata/fowler/repetition.toml whitespace=-blank-at-eof
-crates/nxrt-tokenizers/CHANGELOG.md whitespace=-blank-at-eol
-crates/nxrt-tokenizers/Cargo.toml whitespace=-blank-at-eof
 
 # Validation archives are exact-byte evidence, including SSE terminal frames.
 docs/validation/** -text

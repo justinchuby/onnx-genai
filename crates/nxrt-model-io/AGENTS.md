@@ -3,7 +3,7 @@
 Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
-- GGUF model tokenization, legacy tokenizer layout adapters, and bounded decoder stages shared with the engine. Keep these outside the upstream tokenizers source tree.
+- GGUF model tokenization, legacy tokenizer layout adapters, and bounded decoder stages shared with the engine. Use the upstream tokenizers crate directly.
 - Backend-neutral model asset discovery, config/tokenizer/chat-template loading, decoder I/O role contracts, and source format inspection, including bounded GGUF group inspection of caller-opened members.
 - GGUF and PEFT LoRA configuration, header inspection, and normalization of exact saved factors using the shared loader and quantization codecs. The caller authorizes the source, supplies memory admission, and binds factors to a model.
 

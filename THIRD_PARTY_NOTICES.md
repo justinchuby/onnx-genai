@@ -123,18 +123,19 @@ and their complete hashes accompany the source. The representation changes
 expose actual immutable requested layouts and explicit caller-owned caches.
 They do not establish a static compiler peak or process RSS bound.
 
-The private `nxrt-tokenizers` package is maintained from Hugging Face
-`tokenizers` 1.0.0 under Apache-2.0, original registry archive SHA256
+Hugging Face `tokenizers` 1.0.0 is used directly from crates.io under
+Apache-2.0. The original registry archive SHA256 is
 `5c2d3f54668c7380de2ef2613fc7a593ddb7bc6bcaef08e97d3c1e652b1c9e87`.
-Its Rust library sources match the registry archive. `nxrt-model-io` owns
-GGUF models and the bounded Replace matcher shared with streaming.
-`nxrt-toktrie-hf-tokenizers`
+`nxrt-model-io` owns GGUF models and the bounded Replace matcher shared
+with streaming.
+
+The private `nxrt-toktrie-hf-tokenizers`
 is maintained from `toktrie_hf_tokenizers` 1.9.1 under MIT, original archive
 SHA256 `85f28cf347c69f33cf394747720896be7685e332971e92cabe65f9b5c97f5c20`.
-It uses the same private tokenizer type and propagates normalization failures.
+It uses the tokenizer program from `nxrt-model-io` and propagates normalization failures.
 Independent registry test oracles are not redirected to these packages.
 
-Each package retains its original archive, license files, maintained source,
+Each maintained package retains its original archive, license files, maintained source,
 provenance ledger and change record under its own crate directory and Python
 wheel `<python-package>/_third_party/<package>-<version>/` source staging.
 This reproducibility policy does not change the independent MPL reader terms.

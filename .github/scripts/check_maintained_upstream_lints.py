@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run existing strict Clippy plus exact-source gates for six explicit maintained forks."""
+"""Run existing strict Clippy plus exact-source gates for explicit maintained forks."""
 from __future__ import annotations
 
 import argparse

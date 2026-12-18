@@ -102,7 +102,7 @@ prost = { workspace = true }
 nxrt-session = { path = "../nxrt-session", version = "=0.1.0-dev.8", optional = true, default-features = false }
 nxrt-tracer = { workspace = true, optional = true }
 serde_json = { workspace = true }
-hf-tokenizers = { workspace = true }
+tokenizers = { workspace = true }
 tokio = { workspace = true }
 
 [dev-dependencies]

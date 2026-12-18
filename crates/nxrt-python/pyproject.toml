@@ -62,7 +62,6 @@ include = [
     { path = "nxrt-symphonia-mkv-*/**/*", from = "out-dir", to = "nxrt/_third_party", crate_name = "nxrt-symphonia-mkv" },
     { path = "nxrt-symphonia-ogg-*/**/*", from = "out-dir", to = "nxrt/_third_party", crate_name = "nxrt-symphonia-ogg" },
     { path = "nxrt-regex-automata-*/**/*", from = "out-dir", to = "nxrt/_third_party", crate_name = "nxrt-regex-automata" },
-    { path = "nxrt-tokenizers-*/**/*", from = "out-dir", to = "nxrt/_third_party", crate_name = "nxrt-tokenizers" },
     { path = "nxrt-toktrie-hf-tokenizers-*/**/*", from = "out-dir", to = "nxrt/_third_party", crate_name = "nxrt-toktrie-hf-tokenizers" },
     { path = "nxrt-fancy-regex-*/**/*", from = "out-dir", to = "nxrt/_third_party", crate_name = "nxrt-fancy-regex" },
     { path = "nxrt-minijinja-*/**/*", from = "out-dir", to = "nxrt/_third_party", crate_name = "nxrt-minijinja" },

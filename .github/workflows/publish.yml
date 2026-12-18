@@ -205,7 +205,6 @@ jobs:
           publish_crate nxrt-scheduler
           publish_crate nxrt-regex-automata
           publish_crate nxrt-fancy-regex
-          publish_crate nxrt-tokenizers
           publish_crate nxrt-minijinja
           publish_crate nxrt-minijinja-contrib
           publish_crate nxrt-model-io
@@ -321,7 +320,6 @@ jobs:
           python crates/nxrt-symphonia-ogg/verify_distribution.py --source-root . --directory wheelhouse
           python crates/nxrt-fancy-regex/verify_distribution.py --source-root . --directory wheelhouse
           python crates/nxrt-regex-automata/verify_distribution.py --source-root . --directory wheelhouse
-          python crates/nxrt-tokenizers/verify_distribution.py --source-root . --directory wheelhouse
           python crates/nxrt-toktrie-hf-tokenizers/verify_distribution.py --source-root . --directory wheelhouse
           python crates/nxrt-minijinja/verify_distribution.py --source-root . --directory wheelhouse
           python crates/nxrt-minijinja-contrib/verify_distribution.py --source-root . --directory wheelhouse
@@ -390,7 +388,6 @@ jobs:
           python crates/nxrt-symphonia-ogg/verify_distribution.py --source-root . --directory dist
           python crates/nxrt-fancy-regex/verify_distribution.py --source-root . --directory dist
           python crates/nxrt-regex-automata/verify_distribution.py --source-root . --directory dist
-          python crates/nxrt-tokenizers/verify_distribution.py --source-root . --directory dist
           python crates/nxrt-toktrie-hf-tokenizers/verify_distribution.py --source-root . --directory dist
           python crates/nxrt-minijinja/verify_distribution.py --source-root . --directory dist
           python crates/nxrt-minijinja-contrib/verify_distribution.py --source-root . --directory dist
@@ -490,7 +487,6 @@ jobs:
           python crates/nxrt-symphonia-ogg/verify_distribution.py --source-root . --directory wheelhouse
           python crates/nxrt-fancy-regex/verify_distribution.py --source-root . --directory wheelhouse
           python crates/nxrt-regex-automata/verify_distribution.py --source-root . --directory wheelhouse
-          python crates/nxrt-tokenizers/verify_distribution.py --source-root . --directory wheelhouse
           python crates/nxrt-toktrie-hf-tokenizers/verify_distribution.py --source-root . --directory wheelhouse
           python crates/nxrt-minijinja/verify_distribution.py --source-root . --directory wheelhouse
           python crates/nxrt-minijinja-contrib/verify_distribution.py --source-root . --directory wheelhouse

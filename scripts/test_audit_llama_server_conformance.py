@@ -68,11 +68,11 @@ class InventoryTests(unittest.TestCase):
 
     def test_renamed_test_and_helper_function_are_not_valid_source_links(self):
         for selector, message in [
-            ("tests::nonexistent_conformance_test", "missing/ambiguous"),
-            ("tests::tiny_state", "not an attributed test"),
+            ("nonexistent_conformance_test", "missing/ambiguous"),
+            ("check", "not an attributed test"),
         ]:
             inventory = copy.deepcopy(self.inventory)
-            inventory["evidence"]["discovery"]["test"] = selector
+            inventory["evidence"]["tokenizer_unicode_lu_ll"]["test"] = selector
             with self.assertRaisesRegex(ValueError, message):
                 audit.validate(audit.ROOT, inventory)
 

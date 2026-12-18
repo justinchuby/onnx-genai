@@ -2675,7 +2675,6 @@ dependencies = [
  "nxrt-runtime-config",
  "nxrt-scheduler",
  "nxrt-session",
- "nxrt-tokenizers",
  "nxrt-toktrie-hf-tokenizers",
  "nxrt-tracer",
  "nxrt-virtual-memory",
@@ -2693,6 +2692,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokenizers 0.23.2",
+ "tokenizers 1.0.0",
  "tokio",
  "tracing",
 ]
@@ -3134,7 +3134,6 @@ dependencies = [
  "nxrt-minijinja",
  "nxrt-minijinja-contrib",
  "nxrt-quantization",
- "nxrt-tokenizers",
  "onnx-model-package",
  "onnx-std",
  "prost",
@@ -3145,6 +3144,7 @@ dependencies = [
  "serde_yaml",
  "tempfile",
  "thiserror 2.0.21",
+ "tokenizers 1.0.0",
  "tracing",
 ]
 
@@ -3449,16 +3449,6 @@ dependencies = [
  "symphonia-common",
  "symphonia-core",
  "symphonia-metadata",
-]
-
-[[package]]
-name = "nxrt-tokenizers"
-version = "0.1.0-dev.8"
-dependencies = [
- "serde_json",
- "tk-convert",
- "tk-encode",
- "tk-serialize",
 ]
 
 [[package]]
@@ -5312,7 +5302,6 @@ dependencies = [
  "memchr",
  "ptr_hash",
  "rand 0.10.4",
- "rayon",
  "spm_precompiled",
  "thiserror 2.0.21",
  "unicode-normalization",

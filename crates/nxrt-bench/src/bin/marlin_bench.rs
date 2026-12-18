@@ -445,7 +445,7 @@ fn main() -> Result<()> {
     );
     gpu_report();
 
-    let tokenizer = hf_tokenizers::from_file(args.model.join("tokenizer.json"))
+    let tokenizer = tokenizers::from_file(args.model.join("tokenizer.json"))
         .map_err(|e| anyhow::anyhow!("load tokenizer: {e}"))?;
     let encoding = nxrt_bench::encode_prompt(&tokenizer, &args.prompt)
         .map_err(|e| anyhow::anyhow!("encode prompt: {e}"))?;

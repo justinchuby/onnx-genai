@@ -1107,7 +1107,7 @@ plus strict native-engine all-target Clippy.
 ### Tokenizer program ownership
 
 `nxrt-model-io` loads one encoder per model. Standard Hugging Face programs
-use the unmodified tokenizers 1.0 library sources. The grammar adapter shares
+use `tokenizers` 1.0 directly from crates.io. The grammar adapter shares
 the model and its declared token IDs. Model I/O handles sparse IDs, wide
 legacy template labels, prefix changes for raw grammars and bounded pattern
 matching. Its `gguf_tokenizer` module owns scored SentencePiece and the

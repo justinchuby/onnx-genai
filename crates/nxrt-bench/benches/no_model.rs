@@ -28,7 +28,7 @@ fn tokenization(c: &mut Criterion) {
             tokenizer
                 .decode(
                     black_box(&token_ids),
-                    &hf_tokenizers::DecodeOptions::keep_specials(),
+                    &tokenizers::DecodeOptions::keep_specials(),
                 )
                 .unwrap()
         })
