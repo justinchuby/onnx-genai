@@ -2,6 +2,7 @@
 mod error;
 pub use error::{ModelIoError, Result};
 mod adapter_storage;
+pub mod cached_assets;
 pub mod chat_template;
 pub mod gguf_catalog;
 pub mod gguf_inspection;
