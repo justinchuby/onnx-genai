@@ -855,8 +855,9 @@ struct BroadcastShape {
     output: Vec<usize>,
 }
 
-fn broadcast_shape(shapes: &[Vec<usize>]) -> Option<BroadcastShape> {
+fn broadcast_shape(shapes: &[impl AsRef<[usize]>]) -> Option<BroadcastShape> {
     let [lhs, rhs] = shapes else { return None };
+    let (lhs, rhs) = (lhs.as_ref(), rhs.as_ref());
     if lhs == rhs {
         // Preserve the original flat layout for equal-shaped binaries, including
         // ONNX ranks beyond the four-dimensional Drift broadcast geometry.
@@ -866,7 +867,7 @@ fn broadcast_shape(shapes: &[Vec<usize>]) -> Option<BroadcastShape> {
             left: flat,
             right: flat,
             output_bhwc: flat,
-            output: lhs.clone(),
+            output: lhs.to_vec(),
         });
     }
     let rank = lhs.len().max(rhs.len());
@@ -1101,6 +1102,11 @@ impl ExecutionProvider for DriftProvider {
                 region::is_region(node)
                     || region::is_cast_view(node)
                     || elementwise::claims_sigmoid_mul(node, graph)
+                    || elementwise::claims_narrow_add(
+                        node,
+                        graph,
+                        graph.effective_opset(node).unwrap_or(0),
+                    )
                     || causal_conv::claims_dilated(node, graph)
                     || fused_matmul::claims_onnx_matrix_product(graph, node)
                     || nonzero::claims(node, graph, graph.effective_opset(node).unwrap_or(0))
@@ -1259,6 +1265,16 @@ impl ExecutionProvider for DriftProvider {
             return Ok(elementwise::prepare_sigmoid_mul(
                 Arc::clone(&self.backend),
                 slot,
+            ));
+        }
+        // Graph-backed dispatch invokes the kernel's checked metadata sizing
+        // instead of the generic ONNX broadcast shape rule.
+        if elementwise::claims_narrow_add(request.node, request.graph, opset) {
+            return Ok(elementwise::prepare(
+                Arc::clone(&self.backend),
+                request.node.op_type.clone(),
+                ADD_CODE,
+                2,
             ));
         }
         if region::is_cast_view(request.node) {

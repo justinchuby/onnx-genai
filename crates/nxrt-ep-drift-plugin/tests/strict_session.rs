@@ -14538,61 +14538,68 @@ fn strict_narrow_swish() -> anyhow::Result<()> {
     Ok(())
 }
 
+fn elementary_contrib_graph(
+    op: &str,
+    inputs: &[(DataType, &[usize])],
+    output: (DataType, &[usize]),
+    attrs: &[(&str, Attribute)],
+    omit_scale: bool,
+) -> Graph {
+    let mut graph = Graph::new();
+    graph.set_opset_import(String::new(), 18);
+    graph.set_opset_import("com.microsoft", 1);
+    let mut ports = Vec::new();
+    for (i, &(dtype, shape)) in inputs.iter().enumerate() {
+        let id =
+            graph.create_named_value(format!("x{i}"), dtype, static_shape(shape.iter().copied()));
+        ports.push(Some(id));
+        graph.add_input(id);
+    }
+    if omit_scale {
+        ports.push(None);
+    }
+    let y = graph.create_named_value("y", output.0, static_shape(output.1.iter().copied()));
+    graph.add_output(y);
+    let mut node = Node::new(NodeId(0), op, ports, vec![y]);
+    node.set_domain("com.microsoft");
+    node.attributes.extend(
+        attrs
+            .iter()
+            .map(|(key, value)| ((*key).to_owned(), value.clone())),
+    );
+    graph.insert_node(node);
+    graph
+}
+
+fn elementary_contrib_tensor(
+    dtype: DataType,
+    shape: &[usize],
+    values: &[f32],
+) -> anyhow::Result<Tensor> {
+    let bytes: Vec<_> = match dtype {
+        DataType::Float16 => values
+            .iter()
+            .flat_map(|&v| half::f16::from_f32(v).to_bits().to_ne_bytes())
+            .collect(),
+        DataType::BFloat16 => values
+            .iter()
+            .flat_map(|&v| half::bf16::from_f32(v).to_bits().to_ne_bytes())
+            .collect(),
+        DataType::Float32 => values.iter().flat_map(|v| v.to_ne_bytes()).collect(),
+        DataType::Float64 => values
+            .iter()
+            .flat_map(|&v| f64::from(v).to_ne_bytes())
+            .collect(),
+        _ => unreachable!("test fixture dtype"),
+    };
+    Ok(Tensor::from_raw(dtype, shape.to_vec(), &bytes)?)
+}
+
 fn check_elementary_contrib(
     build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
 ) -> anyhow::Result<()> {
-    let make = |op: &str,
-                inputs: &[(DataType, &[usize])],
-                output: (DataType, &[usize]),
-                attrs: &[(&str, Attribute)],
-                omit_scale| {
-        let mut graph = Graph::new();
-        graph.set_opset_import(String::new(), 18);
-        graph.set_opset_import("com.microsoft", 1);
-        let mut ports = Vec::new();
-        for (i, &(dtype, shape)) in inputs.iter().enumerate() {
-            let id = graph.create_named_value(
-                format!("x{i}"),
-                dtype,
-                static_shape(shape.iter().copied()),
-            );
-            ports.push(Some(id));
-            graph.add_input(id);
-        }
-        if omit_scale {
-            ports.push(None);
-        }
-        let y = graph.create_named_value("y", output.0, static_shape(output.1.iter().copied()));
-        graph.add_output(y);
-        let mut node = Node::new(NodeId(0), op, ports, vec![y]);
-        node.set_domain("com.microsoft");
-        node.attributes.extend(
-            attrs
-                .iter()
-                .map(|(key, value)| ((*key).to_owned(), value.clone())),
-        );
-        graph.insert_node(node);
-        graph
-    };
-    let tensor = |dtype, shape: &[usize], values: &[f32]| -> anyhow::Result<Tensor> {
-        let bytes: Vec<_> = match dtype {
-            DataType::Float16 => values
-                .iter()
-                .flat_map(|&v| half::f16::from_f32(v).to_bits().to_ne_bytes())
-                .collect(),
-            DataType::BFloat16 => values
-                .iter()
-                .flat_map(|&v| half::bf16::from_f32(v).to_bits().to_ne_bytes())
-                .collect(),
-            DataType::Float32 => values.iter().flat_map(|v| v.to_ne_bytes()).collect(),
-            DataType::Float64 => values
-                .iter()
-                .flat_map(|&v| f64::from(v).to_ne_bytes())
-                .collect(),
-            _ => unreachable!("test fixture dtype"),
-        };
-        Ok(Tensor::from_raw(dtype, shape.to_vec(), &bytes)?)
-    };
+    let make = elementary_contrib_graph;
+    let tensor = elementary_contrib_tensor;
     let sigmoid = |x: f32| {
         let exp = (-x.abs()).exp();
         (if x < 0.0 { exp } else { 1.0 }) / (1.0 + exp)
@@ -14672,25 +14679,7 @@ fn check_elementary_contrib(
         assert_eq!(values[1], f32::INFINITY, "{op}");
         assert_eq!(values[3].to_bits(), (-0.0f32).to_bits(), "{op}");
     }
-    for (dtype, midpoint) in [
-        (DataType::Float32, 2f32.powi(-24)),
-        (DataType::Float16, 2f32.powi(-11)),
-    ] {
-        let mut session = build(make(
-            "BiasAdd",
-            &[(dtype, &[1, 2, 3]), (dtype, &[3]), (dtype, &[1, 2, 3])],
-            (dtype, &[1, 2, 3]),
-            &[],
-            false,
-        ))
-        .with_context(|| format!("build strict BiasAdd with {dtype:?} storage"))?;
-        let x = tensor(dtype, &[1, 2, 3], &[1., 2., 3., 1., 2., 3.])?;
-        let bias = tensor(dtype, &[3], &[midpoint, 1., -1.])?;
-        let skip = tensor(dtype, &[1, 2, 3], &[-1., 1., -2., -1., -1., 2.])?;
-        let y = session.run(&[("x0", &x), ("x1", &bias), ("x2", &skip)])?;
-        let expected = tensor(dtype, &[1, 2, 3], &[0., 4., 0., 0., 2., 4.])?;
-        assert_eq!(y[0].as_bytes(), expected.as_bytes(), "BiasAdd {dtype:?}");
-    }
+    check_bias_add(&build)?;
     for dtype in [
         DataType::Float32,
         DataType::Float16,
@@ -14734,6 +14723,203 @@ fn check_elementary_contrib(
     }
     println!(
         "PASS: strict QuickGelu, ScaledSiLU, BiasAdd and variadic IsAllFinite with reduced-precision rounding"
+    );
+    Ok(())
+}
+
+fn check_bias_add(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> anyhow::Result<()> {
+    let tensor = elementary_contrib_tensor;
+    for (dtype, midpoint) in [
+        (DataType::Float32, 2f32.powi(-24)),
+        (DataType::Float16, 2f32.powi(-11)),
+    ] {
+        let mut session = build(elementary_contrib_graph(
+            "BiasAdd",
+            &[(dtype, &[1, 2, 3]), (dtype, &[3]), (dtype, &[1, 2, 3])],
+            (dtype, &[1, 2, 3]),
+            &[],
+            false,
+        ))
+        .with_context(|| format!("build strict BiasAdd with {dtype:?} storage"))?;
+        let x = tensor(dtype, &[1, 2, 3], &[1., 2., 3., 1., 2., 3.])?;
+        let bias = tensor(dtype, &[3], &[midpoint, 1., -1.])?;
+        let skip = tensor(dtype, &[1, 2, 3], &[-1., 1., -2., -1., -1., 2.])?;
+        let y = session
+            .run(&[("x0", &x), ("x1", &bias), ("x2", &skip)])
+            .with_context(|| format!("run strict BiasAdd {dtype:?}"))?;
+        let expected = tensor(dtype, &[1, 2, 3], &[0., 4., 0., 0., 2., 4.])?;
+        assert_eq!(y[0].as_bytes(), expected.as_bytes(), "BiasAdd {dtype:?}");
+    }
+    Ok(())
+}
+
+fn check_narrow_add(
+    build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
+) -> anyhow::Result<()> {
+    let tensor = elementary_contrib_tensor;
+    for (dtype, midpoint) in [
+        (DataType::Float16, 2f32.powi(-11)),
+        (DataType::BFloat16, 2f32.powi(-8)),
+    ] {
+        let rhs = [midpoint, 1., -1.];
+        let right = tensor(dtype, &[1, 3], &rhs)?;
+        for rows in [1, 0, 3] {
+            let mut graph = Graph::new();
+            graph.set_opset_import("", 13);
+            let left_rows = Dim::Symbolic(graph.intern_symbol("rows"));
+            let left_width = Dim::Symbolic(graph.intern_symbol("left_width"));
+            let width = if rows == 0 {
+                Dim::Symbolic(graph.intern_symbol("right_width"))
+            } else {
+                Dim::Static(3)
+            };
+            let a = graph.create_named_value("left", dtype, vec![left_rows, left_width]);
+            let b = graph.create_named_value("right", dtype, vec![Dim::Static(1), width]);
+            let output = graph.create_named_value("output", dtype, vec![Dim::Static(rows), width]);
+            graph.set_inputs(vec![a, b]);
+            graph.set_outputs(vec![output]);
+            graph.insert_node(Node::new(
+                NodeId(0),
+                "Add",
+                vec![Some(a), Some(b)],
+                vec![output],
+            ));
+
+            let mut session = build(graph)?;
+            let lhs = &[1., -2., 4.][..rows];
+            let expected: Vec<_> = lhs
+                .iter()
+                .flat_map(|&a| rhs.into_iter().map(move |b| a + b))
+                .collect();
+            let expected = tensor(dtype, &[rows, 3], &expected)?;
+            for columns in [1, 3, 1] {
+                let values: Vec<_> = lhs
+                    .iter()
+                    .flat_map(|&value| std::iter::repeat_n(value, columns))
+                    .collect();
+                let left = tensor(dtype, &[rows, columns], &values)?;
+                let out = session.run(&[("left", &left), ("right", &right)])?;
+                assert_eq!(out[0].dtype, dtype);
+                assert_eq!(out[0].shape, [rows, 3]);
+                assert_eq!(
+                    out[0].as_bytes(),
+                    expected.as_bytes(),
+                    "{dtype:?} Add {rows}x{columns}"
+                );
+            }
+            let incompatible = tensor(dtype, &[rows, 2], &vec![0.; rows * 2])?;
+            let error = session
+                .run(&[("left", &incompatible), ("right", &right)])
+                .expect_err("incompatible narrow Add operands must fail even with an empty axis");
+            assert!(format!("{error:#}").contains("broadcast"), "{error:#}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires built Drift plugin and native backend libraries"]
+fn strict_bias_add() -> anyhow::Result<()> {
+    check_bias_add(strict_test_builder()?)
+}
+
+#[test]
+#[ignore = "requires built Drift plugin and native backend libraries"]
+fn strict_narrow_add() -> anyhow::Result<()> {
+    check_narrow_add(strict_test_builder()?)
+}
+
+#[test]
+#[ignore = "requires built Drift plugin and native backend libraries"]
+fn strict_narrow_add_refuses_unbounded_caller_output() -> anyhow::Result<()> {
+    use nxrt_memory_api::{
+        AllocationReleaseOutcome, DeviceAllocator, DeviceKey, HostAllocator, MemoryError,
+    };
+    use std::{
+        ptr::NonNull,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+
+    #[derive(Debug, Default)]
+    struct RejectLarge {
+        rejected: AtomicUsize,
+    }
+
+    impl DeviceAllocator for RejectLarge {
+        fn device(&self) -> DeviceKey {
+            HostAllocator.device()
+        }
+
+        fn allocate(&self, bytes: usize, align: usize) -> Result<NonNull<u8>, MemoryError> {
+            if bytes > 1 << 20 {
+                self.rejected.fetch_max(bytes, Ordering::Relaxed);
+                return Err(MemoryError::AllocationFailed {
+                    tier: "host",
+                    requested: bytes as u64,
+                    reason: "narrow Add test allocator refuses large requests".into(),
+                });
+            }
+            HostAllocator.allocate(bytes, align)
+        }
+
+        unsafe fn release(
+            &self,
+            ptr: NonNull<u8>,
+            bytes: usize,
+            align: usize,
+        ) -> AllocationReleaseOutcome {
+            // SAFETY: every successful allocation came from this host allocator.
+            unsafe { HostAllocator.release(ptr, bytes, align) }
+        }
+    }
+
+    let allocator = Arc::new(RejectLarge::default());
+    let cpu = Arc::new(CpuExecutionProvider::new()?.with_memory(allocator.clone())?);
+    let path = PathBuf::from(
+        std::env::var_os("NXRT_ML_DRIFT_TEST_PLUGIN").context("select the built Drift plugin")?,
+    );
+    let device = std::env::var("NXRT_ML_DRIFT_TEST_DEVICE").unwrap_or_else(|_| "metal".into());
+    let provider = strict_provider_with_cpu(&path, &device, cpu.clone())?;
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 13);
+    let rows = Dim::Symbolic(graph.intern_symbol("rows"));
+    let columns = Dim::Symbolic(graph.intern_symbol("columns"));
+    let dtype = DataType::Float16;
+    let left = graph.create_named_value("left", dtype, vec![rows, Dim::Static(1)]);
+    let right = graph.create_named_value("right", dtype, vec![Dim::Static(1), columns]);
+    let output = graph.create_named_value("output", dtype, vec![rows, columns]);
+    graph.set_inputs(vec![left, right]);
+    graph.set_outputs(vec![output]);
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "Add",
+        vec![Some(left), Some(right)],
+        vec![output],
+    ));
+    let error = match InferenceSession::builder()
+        .model_graph(graph, Arc::new(Default::default()))
+        .execution_provider(provider)
+        .cpu_fallback_provider(cpu)
+        .build()
+    {
+        Ok(mut session) => {
+            let bytes = vec![0; 65_536 * 2];
+            let left = Tensor::from_raw(dtype, vec![65_536, 1], &bytes)?;
+            let right = Tensor::from_raw(dtype, vec![1, 65_536], &bytes)?;
+            session
+                .run(&[("left", &left), ("right", &right)])
+                .expect_err("oversized narrow Add must not run")
+        }
+        Err(error) => error,
+    };
+    assert_eq!(
+        allocator.rejected.load(Ordering::Relaxed),
+        0,
+        "Native Session requested the oversized output before validating Add: {error:#}"
+    );
+    assert!(
+        format!("{error:#}").contains("GetCapability claimed no nodes"),
+        "{error:#}"
     );
     Ok(())
 }
@@ -18976,6 +19162,14 @@ fn strict_provider(
     path: &std::path::Path,
     device: &str,
 ) -> anyhow::Result<Arc<PluginExecutionProvider>> {
+    strict_provider_with_cpu(path, device, Arc::new(CpuExecutionProvider::new()?))
+}
+
+fn strict_provider_with_cpu(
+    path: &std::path::Path,
+    device: &str,
+    cpu: Arc<CpuExecutionProvider>,
+) -> anyhow::Result<Arc<PluginExecutionProvider>> {
     Ok(Arc::new(PluginExecutionProvider::new(
         nxrt_session::plugin_interop::NativePluginSpec::host(
             path.to_path_buf(),
@@ -18985,7 +19179,7 @@ fn strict_provider(
             Default::default(),
             nxrt_session::plugin_interop::HostPluginPlacement::Exclusive,
         )?,
-        Arc::new(CpuExecutionProvider::new()?),
+        cpu,
     )?))
 }
 
@@ -20780,6 +20974,7 @@ fn strict_session() -> anyhow::Result<()> {
     check_linear_regressor(build)?;
     check_linear_classifier(build)?;
     check_elementary_contrib(build)?;
+    check_narrow_add(build)?;
     check_svm_regressor(build)?;
     check_svm_classifier(build)?;
     check_control_flow(build)?;

@@ -39,6 +39,15 @@ its packed bank and routes fit the GPU layout, and the backend supports
 host-visible buffers and thread transfer. A larger source graph does not
 become a whole-graph candidate just because it contains this pair.
 
+Standard ONNX `Add` accepts FP16 and BF16 operands with matching dtypes
+and checked broadcasting. Arithmetic is performed in FP32, then rounded to
+the original dtype at each `Add` output in both partition and per-node
+execution. This preserves intermediate rounding for ingress-lowered `BiasAdd`.
+Whole-graph execution requires a statically verified, nonempty broadcast;
+per-node execution also checks concrete broadcasts but only claims outputs whose
+element count is bounded by the declared shape. A static zero axis proves an
+empty output even when other extents are dynamic.
+
 ## Verify on Metal
 
 Run the [strict Session integration test](tests/strict_session.rs) with CPU
