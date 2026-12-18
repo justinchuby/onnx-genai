@@ -4112,6 +4112,48 @@ fn generic_declared_present_kv_output_is_collected_as_growing() {
     );
 }
 
+#[test]
+fn logical_boundary_append_marks_its_axis_without_cache_names_or_rank_four() {
+    for (appended_extent, expected_growing) in [(1, true), (0, false)] {
+        let mut graph = Graph::new();
+        graph.set_opset_import(String::new(), 17);
+        let channels = graph.intern_symbol("channels");
+        let old_extent = graph.intern_symbol("old_extent");
+        let new_extent = graph.intern_symbol("new_extent");
+        let input = graph.create_named_value(
+            "buffer",
+            DataType::Float32,
+            vec![Dim::Symbolic(channels), Dim::Symbolic(old_extent)],
+        );
+        let append = graph.create_named_value(
+            "frame",
+            DataType::Float32,
+            vec![Dim::Symbolic(channels), Dim::Static(appended_extent)],
+        );
+        let output = graph.create_named_value(
+            "updated",
+            DataType::Float32,
+            vec![Dim::Symbolic(channels), Dim::Symbolic(new_extent)],
+        );
+        graph.add_input(input);
+        graph.add_input(append);
+        graph.add_output(output);
+        let mut concat = Node::new(
+            NodeId(0),
+            "Concat",
+            vec![Some(input), Some(append)],
+            vec![output],
+        );
+        concat.attributes.insert("axis".into(), Attribute::Int(-1));
+        graph.insert_node(concat);
+
+        let growing = compute_capture_growing_symbols(&graph);
+        assert_eq!(growing.contains(&old_extent), expected_growing);
+        assert_eq!(growing.contains(&new_extent), expected_growing);
+        assert!(!growing.contains(&channels));
+    }
+}
+
 // Design tradeoff of the growing DENYLIST (the accepted fallback): a benign
 // FRESH symbol — one warm-decode-seeded from a data-dependent extent, neither
 // batch/query-seq nor on a KV sequence axis — is NOT in the growing set, so an op

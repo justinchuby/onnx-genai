@@ -123,12 +123,9 @@ fn last_axis_growing_symbol(shape: &[Dim]) -> Option<SymbolId> {
 ///      CSA ratio-4's growing `selections` symbol on the **last** axis of
 ///      output 5 ([`KvCacheSlots::last_axis_outputs`]) — see
 ///      [`collect_structural_growing_symbols_excluding`].
-///   2. A GENERIC scan of the model's DECLARED past/present KV I/O — every graph
-///      input named `past…`/output named `present…` with a rank-4 KV layout
-///      `[batch, kv_heads, sequence, head_dim]` whose penultimate (sequence) axis
-///      is symbolic. This catches an unrecognized attention variant's KV boundary
-///      tensor without minting a fresh op entry, while the rank-4 guard excludes
-///      fixed-capacity recurrent/conv states (rank 3, or a static penultimate).
+///   2. The symbolic axis of a boundary `Concat` that extends a state input,
+///      regardless of names or rank. For opaque producers, retain the
+///      conservative fallback for rank-4 `past…` / `present…` boundaries.
 ///   3. Any OPAQUE unknowable-extent symbol shape inference could not resolve
 ///      (overflow / negative degrade — [`Graph::symbol_opaque`]).
 ///   4. The TRANSITIVE LINEAGE CLOSURE of (1)∪(2)∪(3) over BOTH broadcast
@@ -171,7 +168,7 @@ pub(super) fn compute_capture_growing_symbols_excluding(
 
 /// Collect the STRUCTURALLY-growing KV-length symbols from the graph — the raw
 /// seed, before any lineage closure. See [`compute_capture_growing_symbols`] for
-/// the source enumeration (recognized attention ops ∪ generic declared KV I/O).
+/// the source enumeration (attention ops, boundary appends, opaque boundaries).
 /// Any symbol in `pinned` is removed from the seed (a fixed-capacity KV seq axis
 /// pinned to a constant capacity).
 fn collect_structural_growing_symbols_excluding(
@@ -180,6 +177,9 @@ fn collect_structural_growing_symbols_excluding(
 ) -> HashSet<SymbolId> {
     let mut growing = HashSet::new();
     for node in graph.nodes().values() {
+        if let Some(symbols) = boundary_append_growing_symbols(graph, node) {
+            growing.extend(symbols.into_iter().flatten());
+        }
         let Some(slots) = attention_kv_cache_slots(node) else {
             continue;
         };
@@ -215,11 +215,8 @@ fn collect_structural_growing_symbols_excluding(
         }
     }
 
-    // Generic derivation from the DECLARED past/present KV I/O (ONNX GenAI's
-    // standard `past_key_values.*` / `present.*` contract). A rank-4 boundary
-    // tensor with a symbolic penultimate axis is a growable KV cache regardless
-    // of which op produced/consumed it; a rank-3 conv state or a static
-    // penultimate recurrent state is excluded.
+    // Opaque producers may not expose an append in the graph. Preserve the
+    // existing conservative guard for the legacy named rank-4 boundaries.
     let boundary_is_growing_kv = |vid: ValueId| -> Option<SymbolId> {
         let value = graph.try_value(vid)?;
         let name = value.name.as_deref()?;
@@ -239,6 +236,35 @@ fn collect_structural_growing_symbols_excluding(
         growing.retain(|sym| !pinned.contains(sym));
     }
     growing
+}
+
+fn boundary_append_growing_symbols(graph: &Graph, node: &Node) -> Option<[Option<SymbolId>; 2]> {
+    // A capacity-write append publishes fixed storage; only a logical
+    // Concat can grow the extent inferred here.
+    if node.op_type != "Concat" || !is_boundary_state_append(graph, node) {
+        return None;
+    }
+    let past = graph.try_value(node.inputs().first().copied().flatten()?)?;
+    let present = graph.try_value(node.outputs().first().copied().flatten()?)?;
+    let shape = past.shape();
+    let axis = normalize_axis(node.attr("axis")?.as_int()?, shape.len())?;
+    if present.shape().len() != shape.len()
+        || !node.inputs()[1..].iter().flatten().any(|&value| {
+            graph.try_value(value).is_some_and(|value| {
+                value.shape().len() == shape.len() && value.shape()[axis] != Dim::Static(0)
+            })
+        })
+    {
+        return None;
+    }
+    let Dim::Symbolic(present_symbol) = present.shape()[axis] else {
+        return None;
+    };
+    let past_symbol = match shape[axis] {
+        Dim::Static(_) => None,
+        Dim::Symbolic(symbol) => Some(symbol),
+    };
+    Some([past_symbol, Some(present_symbol)])
 }
 
 /// The KV sequence-axis symbols that a fixed-capacity, device-valid-length
