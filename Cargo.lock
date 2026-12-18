@@ -3181,6 +3181,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokenizers 1.0.0",
  "tracing",
+ "unicode-normalization",
  "windows-sys 0.61.2",
 ]
 

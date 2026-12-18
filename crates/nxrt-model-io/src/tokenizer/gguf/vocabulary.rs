@@ -897,6 +897,26 @@ pub(in crate::tokenizer) fn load(
     })
 }
 
+/// llama.cpp maps each scalar to the first scalar of its canonical
+/// decomposition, then drops marks (scripts/gen-unicode-data.py and
+/// llm_tokenizer_wpm_session::preprocess). Full-string NFD would also
+/// emit the medial and final jamo of a Hangul syllable.
+pub(in crate::tokenizer) fn wordpiece_strip_accents(text: &mut String) {
+    use unicode_normalization::char::{decompose_canonical, is_combining_mark};
+    if !text.is_ascii() {
+        *text = text
+            .chars()
+            .filter_map(|c| {
+                let mut first = None;
+                decompose_canonical(c, |part| {
+                    first.get_or_insert(part);
+                });
+                first.filter(|&part| !is_combining_mark(part))
+            })
+            .collect();
+    }
+}
+
 fn load_wordpiece(facts: &Facts<'_>, origin: &str) -> Result<super::LoadedGgufTokenizer> {
     let tokens = vocabulary(facts)?;
     let count = tokens.len();
@@ -1048,18 +1068,21 @@ fn load_wordpiece(facts: &Facts<'_>, origin: &str) -> Result<super::LoadedGgufTo
         decoder: Value,
         model: WordPieceModel<'a>,
     }
+    let bert = json!({
+        "type":"BertNormalizer", "clean_text":true, "handle_chinese_chars":true,
+        "strip_accents":false, "lowercase":lowercase
+    });
+    let normalizer = if strip_accents {
+        json!({"type":"Sequence","normalizers":[{"type":"GgufWordPieceStripAccents"},bert]})
+    } else {
+        bert
+    };
     let document = WordPieceDocument {
         version: "1.0",
         truncation: (),
         padding: (),
         added_tokens: added,
-        normalizer: json!({
-            "type": "BertNormalizer",
-            "clean_text": true,
-            "handle_chinese_chars": true,
-            "strip_accents": strip_accents,
-            "lowercase": lowercase
-        }),
+        normalizer,
         pre_tokenizer: json!({"type": "BertPreTokenizer"}),
         post_processor,
         decoder: json!({"type": "WordPiece", "prefix": "##", "cleanup": true}),

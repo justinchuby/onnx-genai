@@ -480,7 +480,7 @@ mod tests {
     }
     #[test]
     fn wordpiece_normalization_uses_declared_flags_and_gguf_defaults() {
-        let tokens = ["[UNK]", "▁e", "▁É", "▁E", "▁é"];
+        let tokens = ["[UNK]", "▁e", "▁É", "▁E", "▁é", "▁ᄒ", "▁한"];
         let mut vocab = 8u32.to_le_bytes().to_vec();
         vocab.extend((tokens.len() as u64).to_le_bytes());
         for token in tokens {
@@ -520,6 +520,11 @@ mod tests {
                 TokenizerArtifactFormat::GgufVocabulary,
             );
             assert_eq!(prepared.tokenizer.encode("absent").unwrap(), [0]);
+            let strips = strip.unwrap_or(lowercase.unwrap_or(true));
+            assert_eq!(
+                prepared.tokenizer.encode("한").unwrap(),
+                [if strips { 5 } else { 6 }]
+            );
             assert_eq!(
                 prepared.tokenizer.encode("É").unwrap(),
                 [expected],
