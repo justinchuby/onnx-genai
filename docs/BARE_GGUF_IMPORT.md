@@ -26,9 +26,12 @@ the decoder's input embedding width.
 
 `nxrt_preprocess::image::ImageGridPlan` resolves rectangular pixel-area resize
 and spatial merging together so preprocessing, graph construction, and token
-accounting can use the same dimensions. It does not enable windowed GGUF
-vision admission: the projector must still consume the resolved geometry for
-rotary positions, window visibility, and merger ordering.
+accounting can use the same dimensions. Mobius can specialize a patch-only
+windowed MLP projector to one resolved rectangle. Rotary coordinates, clipped
+window visibility, and merger groups use the same grid. The graph exposes its
+pixel dimensions and projected feature count. Windowed GGUF admission still
+refuses this profile: the serving path does not yet bind a request's resolved
+grid to the corresponding graph or use its feature count for admission.
 
 ## Resources
 

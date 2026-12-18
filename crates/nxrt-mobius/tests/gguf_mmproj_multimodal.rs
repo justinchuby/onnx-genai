@@ -186,6 +186,144 @@ fn run_vision_case(
     assert!(diff > 1e-5, "{name} output insensitive to input pixels");
 }
 
+fn check_windowed_vision(b: &MmprojBuilder, patch: usize, projection: usize) {
+    use nxrt_mobius::models::clip::VisionTask;
+    use nxrt_preprocess::image::ImageGridPlan;
+    use std::num::NonZeroUsize;
+
+    let mut two_layers = MmprojBuilder {
+        facts: b.facts.clone(),
+        tensors: b.tensors.clone(),
+    };
+    two_layers
+        .facts
+        .retain(|(key, _, _)| key != "clip.vision.block_count");
+    two_layers.u32("clip.vision.block_count", 2);
+    two_layers
+        .tensors
+        .extend(b.tensors.iter().filter_map(|(name, dtype, shape, data)| {
+            name.strip_prefix("v.blk.0.").map(|suffix| {
+                (
+                    format!("v.blk.1.{suffix}"),
+                    *dtype,
+                    shape.clone(),
+                    data.clone(),
+                )
+            })
+        }));
+    let dir = tempfile::tempdir().unwrap();
+    let (policy, opened) = two_layers.build_source(dir.path(), "windowed.gguf");
+    let source = opened.admit_and_map(policy.clone(), || Ok(())).unwrap();
+    let index = source.gguf_index().unwrap();
+    let clip = clip::resolve(&index, opts()).unwrap();
+
+    two_layers.u32("clip.vision.n_wa_pattern", 2);
+    let (_, declared) = two_layers.build_source(dir.path(), "declared-window.gguf");
+    let declared = declared.admit_and_map(policy.clone(), || Ok(())).unwrap();
+    let declared_index = declared.gguf_index().unwrap();
+    let Err(error) = clip::resolve(&declared_index, opts()) else {
+        panic!("source admission must still refuse windows without a resolved request grid");
+    };
+    assert!(error.to_string().contains("clip.vision.n_wa_pattern"));
+
+    assert!(
+        clip.module
+            .clone()
+            .with_windowed_geometry((12, 8), 6, NonZeroUsize::new(2).unwrap())
+            .is_err(),
+        "window edges cannot split a spatial merge group"
+    );
+
+    let window_edge = 8;
+    for (width, height) in [(12, 8), (8, 12)] {
+        let grid = ImageGridPlan::from_resized_dimensions((width, height), patch, 2).unwrap();
+        let width = width as usize;
+        let height = height as usize;
+        let pixels = (0..3 * width * height)
+            .map(|n| ((n % 23) as f32 - 11.0) * 0.05)
+            .collect::<Vec<_>>();
+        let mut changed = pixels.clone();
+        for plane in changed.chunks_exact_mut(width * height) {
+            plane[width * height - 1] += 4.0;
+        }
+        let mut within_window = pixels.clone();
+        for plane in within_window.chunks_exact_mut(width * height) {
+            let edge = window_edge - 1;
+            plane[edge * width + edge] += 4.0;
+        }
+        let a = Tensor::from_f32(&[1, 3, height, width], &pixels).unwrap();
+        let b = Tensor::from_f32(&[1, 3, height, width], &changed).unwrap();
+        let within_window = Tensor::from_f32(&[1, 3, height, width], &within_window).unwrap();
+        for full_every in [1, 2, 3] {
+            let windowed = clip
+                .module
+                .clone()
+                .with_windowed_geometry(
+                    (width, height),
+                    window_edge,
+                    NonZeroUsize::new(full_every).unwrap(),
+                )
+                .unwrap();
+            let artifact = VisionTask::default()
+                .build(
+                    &windowed,
+                    Limits {
+                        max_nodes: opts().max_nodes,
+                        max_inline_bytes: opts().max_inline_bytes,
+                    },
+                )
+                .unwrap();
+            assert_eq!(artifact.pixel_dimensions, (width, height));
+            assert_eq!(artifact.patch_rows, grid.merged_feature_count());
+            let mut session = InferenceSession::builder()
+                .model_graph_with_keyed_weights(
+                    artifact.artifact.graph,
+                    vec![KeyedWeightFile::gguf_source(source.clone())],
+                )
+                .external_weight_mapping_admission(policy.clone())
+                .device(DevicePreference::Cpu)
+                .build()
+                .unwrap();
+            let a = session.run(&[("pixel_values", &a)]).unwrap();
+            let b = session.run(&[("pixel_values", &b)]).unwrap();
+            assert_eq!(a[0].shape, [grid.merged_feature_count(), projection]);
+            let a = a[0].to_vec_f32();
+            let b = b[0].to_vec_f32();
+            assert!(a.iter().chain(&b).all(|value| value.is_finite()));
+            let first_difference = a[..projection]
+                .iter()
+                .zip(&b[..projection])
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0, f32::max);
+            assert_ne!(
+                &a[a.len() - projection..],
+                &b[b.len() - projection..],
+                "the affected patch must change its own projected row"
+            );
+            if full_every < 3 {
+                assert!(
+                    first_difference > 1e-6,
+                    "the scheduled global layer must see the distant window: period {full_every}"
+                );
+            } else {
+                assert!(
+                    first_difference < 1e-7,
+                    "local attention saw a different window"
+                );
+                let within_window = session.run(&[("pixel_values", &within_window)]).unwrap();
+                let within_window = within_window[0].to_vec_f32();
+                assert!(
+                    a[..projection]
+                        .iter()
+                        .zip(&within_window[..projection])
+                        .any(|(x, y)| (x - y).abs() > 1e-6),
+                    "the first group must see a later group in its own noncausal window"
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn vision_mmproj_families_execute_on_native_cpu() {
     let (h, ff, proj, img, patch) = (8usize, 16usize, 12usize, 8usize, 2usize);
@@ -287,6 +425,7 @@ fn vision_mmproj_families_execute_on_native_cpu() {
         b.add_f32("mm.2.weight", &[proj, h * 4], 29, 0.05);
         b.add_zeros("mm.2.bias", &[proj]);
         run_vision_case("qwen25vl", &b, img, 4, proj);
+        check_windowed_vision(&b, patch, proj);
     }
 
     // 4. Pixtral / Mistral Small 3.1 (pure 2D RoPE + RMSNorm + SwiGLU + PatchMergerMlp)
