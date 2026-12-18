@@ -810,7 +810,10 @@ pub fn resolve(i: &GgufIndex<'_>, options: BuildOptions) -> Result<ResolvedVisio
     };
     let trunk_width = hidden * tap_mult;
     let projector = resolve_projector(i, &proj_type, &tensors, trunk_width, default_norm)?;
-    let declared_projection = opt_size(i, "clip.vision.projection_dim")?;
+    // The legacy separate-projector container records CLIP's own projection
+    // dimension here, not the output width of the decoder-side projector.
+    let declared_projection = opt_size(i, "clip.vision.projection_dim")?
+        .filter(|_| !i.metadata.contains_key("clip.has_llava_projector"));
 
     let input_scale_bias = if matches!(proj_type.as_str(), "gemma4v" | "gemma4uv") {
         Some((2.0, -1.0))
