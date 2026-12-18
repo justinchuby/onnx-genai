@@ -12,6 +12,7 @@ pub mod governor;
 pub mod host_lease;
 pub mod policy;
 pub mod pressure;
+pub mod residency;
 
 pub use batch_admission::{
     AdmittedBatch, BatchAdmissionError, BatchContribution, BatchDimensionAggregation, BatchPolicy,

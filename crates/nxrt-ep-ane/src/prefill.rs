@@ -1,7 +1,9 @@
 //! Explicit mixed-precision placement of complete packed SwiGLU regions.
 //! The supplied host EP retains ownership of the session and all unselected nodes.
+mod admission;
 mod packed;
 use super::{error, probe};
+pub use admission::{Admission, RegionEstimate};
 use half::f16;
 use nxrt_ep_api::{
     self as ep, ExecutionProvider, Kernel, KernelMatch, Result, TensorMut, TensorView, tensor::host,
@@ -60,6 +62,9 @@ impl Profile {
         }
     }
     fn select(self, s: &Region) -> bool {
+        self.savings_us(s) > 0.
+    }
+    fn savings_us(self, s: &Region) -> f64 {
         if self
             .tile_rows
             .get()
@@ -67,7 +72,7 @@ impl Profile {
             .and_then(|v| v.checked_mul(4))
             .is_none()
         {
-            return false;
+            return 0.;
         }
         let ops = 2. * s.rows as f64 * s.parameters() as f64;
         let (cpu_rate, ane_rate) = if s.rows == 1 {
@@ -81,7 +86,11 @@ impl Profile {
         let launches = s.rows.div_ceil(tile) as f64;
         let padded_ops = 2. * launches * tile as f64 * s.parameters() as f64;
         let ane = self.dispatch_us * launches + staging + padded_ops / (ane_rate * 1000.);
-        s.rows >= self.min_rows.get() && s.parameters() <= self.max_program_bytes / 2 && ane < host
+        if s.rows >= self.min_rows.get() && s.parameters() <= self.max_program_bytes / 2 {
+            (host - ane).max(0.)
+        } else {
+            0.
+        }
     }
 }
 
@@ -113,6 +122,7 @@ pub struct MixedPrecisionProvider {
     host: Arc<dyn ExecutionProvider>,
     profile: Profile,
     packed: Option<PackedTarget>,
+    admission: Option<Arc<Admission>>,
     programs: Mutex<HashMap<BankKey, Arc<SharedProgram>>>,
     counters: Arc<Counters>,
 }
@@ -130,9 +140,14 @@ impl MixedPrecisionProvider {
             host,
             profile,
             packed: None,
+            admission: None,
             programs: Mutex::default(),
             counters: Arc::default(),
         })
+    }
+    pub fn with_admission(mut self, admission: Arc<Admission>) -> Self {
+        self.admission = Some(admission);
+        self
     }
     pub fn with_packed_target(mut self, target: PackedTarget) -> Result<Self> {
         target.validate()?;
@@ -242,19 +257,26 @@ impl Region {
         decode: bool,
     ) -> Result<Vec<Program>> {
         let g = ane::Graph::new();
-        let constant = |i: usize, n, k| {
-            let packed = decode_bank(self.formats[i], &weights[i], n, k)
-                .map_err(|e| error(format!("SwiGLU bank {i} [{n},{k}]: {e}")))?;
-            g.constant_with_bytes(
-                bytemuck::cast_slice(&packed),
-                [n, k],
-                ane::DataType::Float16,
-            )
-            .map_err(error)
-        };
-        let gate = constant(0, self.hidden, self.k)?;
-        let up = constant(1, self.hidden, self.k)?;
-        let down = constant(2, self.n, self.hidden)?;
+        // A wide linear down projection can exceed the ANE compiler's
+        // convolution stride range. Split the contraction, keeping each pair
+        // of gate/up rows and its down columns in the same ANE program.
+        let mut banks = Vec::new();
+        for range in hidden_slices(self.hidden, self.formats[2]) {
+            let constant = |i: usize,
+                            rows: std::ops::Range<usize>,
+                            cols: std::ops::Range<usize>,
+                            shape: [usize; 2]| {
+                let dims = [rows.len(), cols.len()];
+                let packed = decode_slice(self.formats[i], &weights[i], shape, rows, cols)
+                    .map_err(|e| error(format!("SwiGLU bank {i} {shape:?}: {e}")))?;
+                g.constant_with_bytes(bytemuck::cast_slice(&packed), dims, ane::DataType::Float16)
+                    .map_err(error)
+            };
+            let gate = constant(0, range.clone(), 0..self.k, [self.hidden, self.k])?;
+            let up = constant(1, range.clone(), 0..self.k, [self.hidden, self.k])?;
+            let down = constant(2, 0..self.n, range, [self.n, self.hidden])?;
+            banks.push((gate, up, down));
+        }
         let half = g.constant(&[0.5], [1, 1]).map_err(error)?;
         let one = g.constant(&[1.], [1, 1]).map_err(error)?;
         let mut widths = vec![tile];
@@ -267,18 +289,26 @@ impl Region {
             let x = g
                 .placeholder([rows, self.k], ane::DataType::Float32)
                 .map_err(error)?;
-            let a = g.linear(&x, &gate, None).map_err(error)?;
-            let b = g.linear(&x, &up, None).map_err(error)?;
-            // SiLU(a) = (a / 2) * (1 + tanh(a / 2)). On ANE this avoids
-            // the sigmoid precision loss accumulated over many residual blocks.
-            let z = g.multiplication(&a, &half).map_err(error)?;
-            let activated = g
-                .tanh(&z)
-                .and_then(|t| g.addition(&t, &one))
-                .and_then(|v| g.multiplication(&v, &z))
-                .map_err(error)?;
-            let activation = g.multiplication(&activated, &b).map_err(error)?;
-            let y = g.linear(&activation, &down, None).map_err(error)?;
+            let mut sum = None;
+            for (gate, up, down) in &banks {
+                let a = g.linear(&x, gate, None).map_err(error)?;
+                let b = g.linear(&x, up, None).map_err(error)?;
+                // SiLU(a) = (a / 2) * (1 + tanh(a / 2)). On ANE this avoids
+                // the sigmoid precision loss accumulated over many residual blocks.
+                let z = g.multiplication(&a, &half).map_err(error)?;
+                let activated = g
+                    .tanh(&z)
+                    .and_then(|t| g.addition(&t, &one))
+                    .and_then(|v| g.multiplication(&v, &z))
+                    .map_err(error)?;
+                let activation = g.multiplication(&activated, &b).map_err(error)?;
+                let partial = g.linear(&activation, down, None).map_err(error)?;
+                sum = Some(match sum {
+                    None => partial,
+                    Some(previous) => g.addition(&previous, &partial).map_err(error)?,
+                });
+            }
+            let y = sum.ok_or_else(|| error("empty SwiGLU contraction"))?;
             feeds.push(x);
             outputs.push([y]);
         }
@@ -323,8 +353,24 @@ impl Region {
             .collect()
     }
 }
-// Borrow mapped GGUF bytes. Bound the F32 scratch to a small row tile.
-fn decode_bank(format: Format, src: &[u8], n: usize, k: usize) -> Result<Vec<f16>> {
+fn hidden_slices(hidden: usize, down: Format) -> impl Iterator<Item = std::ops::Range<usize>> {
+    const MAX_CHANNELS: usize = 8192;
+    let parts = hidden.div_ceil(MAX_CHANNELS);
+    let width = hidden.div_ceil(parts).next_multiple_of(down.block().0);
+    (0..hidden)
+        .step_by(width)
+        .map(move |start| start..hidden.min(start + width))
+}
+
+// Decode only the selected rows and block-aligned columns of the original
+// mapping. No second packed buffer or full-bank F32 materialization.
+fn decode_slice(
+    format: Format,
+    src: &[u8],
+    [n, k]: [usize; 2],
+    rows: std::ops::Range<usize>,
+    cols: std::ops::Range<usize>,
+) -> Result<Vec<f16>> {
     let (block, bytes) = format.block();
     let stride = (k / block)
         .checked_mul(bytes)
@@ -336,13 +382,32 @@ fn decode_bank(format: Format, src: &[u8], n: usize, k: usize) -> Result<Vec<f16
             src.len()
         )));
     }
-    let tile = (16384 / k).clamp(1, n);
-    let mut scratch = vec![0f32; tile * k];
-    let mut out = Vec::with_capacity(n * k);
-    for chunk in src.chunks(tile * stride) {
-        let rows = chunk.len() / stride;
-        let values = &mut scratch[..rows * k];
-        nxrt_quantization::dequantize_gguf_rows(format, chunk, rows, k, values).map_err(error)?;
+    if rows.is_empty()
+        || rows.end > n
+        || cols.is_empty()
+        || cols.end > k
+        || !cols.start.is_multiple_of(block)
+        || !cols.end.is_multiple_of(block)
+    {
+        return Err(error(format!(
+            "packed slice {rows:?} x {cols:?} must fit [{n},{k}] and align to {block} columns"
+        )));
+    }
+    let width = cols.len();
+    let tile = if width == k {
+        (16384 / k).clamp(1, rows.len())
+    } else {
+        1
+    };
+    let mut scratch = vec![0f32; tile * width];
+    let mut out = Vec::with_capacity(rows.len() * width);
+    let offset = cols.start / block * bytes;
+    for chunk in src[rows.start * stride..rows.end * stride].chunks(tile * stride) {
+        let count = chunk.len() / stride;
+        let values = &mut scratch[..count * width];
+        let data = &chunk[offset..offset + count * (width / block) * bytes];
+        nxrt_quantization::dequantize_gguf_rows(format, data, count, width, values)
+            .map_err(error)?;
         out.extend(values.iter().copied().map(f16::from_f32));
     }
     if out.iter().any(|v| !v.is_finite()) {
@@ -377,7 +442,7 @@ struct Program {
 }
 // Address identity is valid only while all original owners are retained.
 // A provider has one tile policy, independent of executor shape-cache eviction.
-#[derive(Hash, Eq, PartialEq)]
+#[derive(Clone, Hash, Eq, PartialEq)]
 struct BankKey {
     banks: [(usize, usize); 3],
     formats: [Format; 3],
@@ -596,6 +661,11 @@ impl ExecutionProvider for MixedPrecisionProvider {
             {
                 let banks = [retained(&req, 1)?, retained(&req, 2)?, retained(&req, 3)?];
                 let key = BankKey::new(&region, &banks);
+                if let Some(plan) = &self.admission
+                    && !plan.permits(req.node.id(), region.parameters() * 2, &key)?
+                {
+                    return self.host.get_kernel(req.node, shapes, v);
+                }
                 let shared = self
                     .programs
                     .lock()
@@ -714,18 +784,39 @@ mod tests {
         )
     }
     #[test]
+    fn split_columns_read_each_original_row_without_repacking() {
+        assert_eq!(
+            hidden_slices(8960, Format::Q4_0).collect::<Vec<_>>(),
+            [0..4480, 4480..8960]
+        );
+        let odd = hidden_slices(8448, Format::Q4K).collect::<Vec<_>>();
+        assert_eq!(odd, [0..4352, 4352..8448]);
+        let mut raw = vec![0u8; 6 * 18];
+        for (i, block) in raw.chunks_exact_mut(18).enumerate() {
+            block[..2].copy_from_slice(&f16::ONE.to_le_bytes());
+            block[2..].fill((i as u8 + 8) * 17);
+        }
+        let slice = decode_slice(Format::Q4_0, &raw, [3, 64], 1..3, 32..64).unwrap();
+        for (i, value) in slice.iter().enumerate() {
+            assert_eq!(value.to_f32(), if i < 32 { 3. } else { 5. });
+        }
+        assert!(decode_slice(Format::Q4_0, &raw, [3, 64], 0..3, 16..48).is_err());
+        assert!(decode_slice(Format::Q4_0, &raw, [3, 64], 1..4, 0..32).is_err());
+    }
+
+    #[test]
     fn mapped_bank_uses_exact_rows_including_a_partial_final_tile() {
         let mut src = vec![0u8; 513 * 18];
         for row in src.chunks_exact_mut(18) {
             row[..2].copy_from_slice(&f16::ONE.to_le_bytes());
             row[2..].fill(0x99);
         }
-        let bank = decode_bank(Format::Q4_0, &src, 513, 32).unwrap();
+        let bank = decode_slice(Format::Q4_0, &src, [513, 32], 0..513, 0..32).unwrap();
         assert_eq!(bank.len(), 513 * 32);
         assert!(bank.iter().all(|&x| x == f16::ONE));
-        assert!(decode_bank(Format::Q4_0, &src[1..], 513, 32).is_err());
+        assert!(decode_slice(Format::Q4_0, &src[1..], [513, 32], 0..513, 0..32).is_err());
         src[..2].copy_from_slice(&f16::INFINITY.to_le_bytes());
-        assert!(decode_bank(Format::Q4_0, &src, 513, 32).is_err());
+        assert!(decode_slice(Format::Q4_0, &src, [513, 32], 0..513, 0..32).is_err());
     }
     #[test]
     fn arithmetic_and_geometry_are_binding() {

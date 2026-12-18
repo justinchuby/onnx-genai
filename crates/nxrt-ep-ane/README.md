@@ -176,3 +176,99 @@ from 4.62 to 1.98 GB compared with exact-shape compilation. The first forward
 after returning to length 64 took 39 ms, down from 931 ms. The dedicated
 hardware test checks nonzero offsets, guard values, uneven final tiles and
 single-token reuse against a scalar reference.
+
+## Shared ANE weight budget for several models
+
+The native checkpoint probe can load independent models into separate sessions
+and run concurrent greedy generation. Each session retains its own KV state and
+mapped weights. Workers exchange control events and token IDs with the coordinator.
+The shared budget covers resident ANE FP16 weights. It excludes KV, mapped files,
+compilation scratch, host allocations, Drift resources and IOSurfaces.
+Set host allowances independently and leave room for those costs.
+
+The ANE provider estimates positive time savings for eligible SwiGLU regions
+in the compiled graph using the actual prompt length and a one-row decode.
+The scheduler multiplies the two estimates by expected traffic over a common
+horizon, subtracts setup time once per region, and ranks by savings per byte.
+It compares the resulting packing with the best single region. This heuristic
+assumes additive gains. It does not predict contention. Admission is frozen
+before specialization and validated against the observed weight bindings.
+Unused regions stay on the host. The caller selects Drift candidates explicitly.
+
+Save the following as `serving.json` with local checkpoint paths. Only use
+trusted configurations because `drift_projection` loads a native plugin.
+Use `null` to leave that projection on the host.
+
+```json
+{
+  "ane_weight_bytes": 3221225472,
+  "setup_us_per_region": 40000,
+  "runs": 3,
+  "models": [
+    {
+      "path": "/path/to/qwen.gguf",
+      "host_bytes": 17179869184,
+      "context": 512,
+      "prompt": "<|im_start|>user\nA small research team has three laptops and one server. They need to run a language model locally without uploading private documents. The laptops have limited memory and slow processors. The server has more memory and can run two requests at a time. Explain how the team should distribute the work, what to cache, and how to measure whether the system is fast enough. Give three short recommendations.<|im_end|>\n<|im_start|>assistant\n",
+      "decode_steps": 12,
+      "expected_requests": 100,
+      "ane_decode": true,
+      "drift_projection": null
+    },
+    {
+      "path": "/path/to/qwen15.gguf",
+      "host_bytes": 17179869184,
+      "context": 512,
+      "prompt": "<|im_start|>user\nA small research team has three laptops and one server. They need to run a language model locally without uploading private documents. The laptops have limited memory and slow processors. The server has more memory and can run two requests at a time. Explain how the team should distribute the work, what to cache, and how to measure whether the system is fast enough. Give three short recommendations.<|im_end|>\n<|im_start|>assistant\n",
+      "decode_steps": 12,
+      "expected_requests": 100,
+      "ane_decode": true,
+      "drift_projection": "target/release/libnxrt_ep_drift_plugin.dylib"
+    }
+  ]
+}
+```
+
+```sh
+# Set NXRT_ML_DRIFT_BACKEND_LIBRARY to the Metal backend before running.
+RAYON_NUM_THREADS=8 target/release/examples/native_checkpoint_probe --serve-plan serving.json
+```
+
+Each round contains one request per model. `expected_requests` weights the
+planning horizon only. Calibration rotates the order of serial execution,
+simultaneous starts, and staggered starts that overlap one model's decode
+with the next model's prefill. The probe selects the lowest median batch
+completion time and runs a fresh validation round. Every request checks its
+greedy output against the session's serial warmup and verifies KV length.
+This probes cross-model scheduling. It does not split one model into pipeline
+stages or migrate live KV between devices.
+
+### Wider projections and two-model measurements
+
+The second checkpoint was Qwen2.5-1.5B-Instruct Q4_0, SHA256
+`dcd819ff094852c38faba6873d8ff0c9d51eadb2844539e52042ae5d647bbfdb`.
+Its 8960-channel SwiGLU projection exceeded a compiler stride constraint.
+The EP now partitions wide contractions on quantization block boundaries and
+sums partial down projections inside the ANE graph. This keeps the expanded
+activation off the host. With a 128-token prompt and eight decode steps, two
+warm runs measured 150–164 ms for prefill using ANE plus Drift versus
+1086–1091 ms on the host. All 18 greedy choices matched.
+
+The table reports median wall time in milliseconds for one pair of requests
+across three calibration rounds. Both prompts had 84 tokens and each worker
+ran 12 decode steps. The validation column is one separate execution of the
+selected schedule. Only the larger model used Drift in the marked rows.
+
+| Weight limit | Expected requests (small / large) | Drift | ANE regions (small / large) | Serial | Concurrent | Staggered | Validation |
+|---|---|---|---|---:|---:|---:|---:|
+| 0 | 100 / 100 | off | 0 / 0 | 2036 | 1929 | 2029 | 1850 |
+| 1 GiB | 150 / 40 | on | 24 / 5 | 1547 | 1362 | 1387 | 1339 |
+| 1 GiB | 40 / 150 | on | 0 / 13 | 1549 | 1249 | 1352 | 1357 |
+| 3 GiB | 100 / 100 | off | 24 / 28 | 745 | 560 | 593 | 555 |
+| 3 GiB | 100 / 100 | on | 24 / 28 | 715 | 498 | 532 | 524 |
+
+All five configurations selected concurrent starts. The measured program
+counts matched the selections. Both models produced the same 13 greedy IDs
+as their respective host references in each validation round. This is one
+machine and workload. Compare per-request queue, prefill and decode times
+when optimizing first-token latency instead of pair completion time.

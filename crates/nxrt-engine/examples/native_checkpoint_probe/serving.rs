@@ -1,0 +1,423 @@
+//! Exercise independent decoder sessions under one resident FP16 weight limit.
+//! Each thread owns its decoder and KV state. Only plans and timings cross threads.
+use super::apple;
+use anyhow::{Context, ensure};
+use nxrt_engine::{Engine, EngineConfig, EngineDecodeBackend, NativeDecodeDevice};
+use nxrt_ep_ane::prefill::{Admission, Counters, RegionEstimate};
+use nxrt_scheduler::residency::{ResidencyOffer, plan_residency};
+use serde::Deserialize;
+use serde_json::json;
+use std::{
+    num::{NonZeroU64, NonZeroUsize},
+    path::{Path, PathBuf},
+    sync::{Arc, mpsc},
+    time::Instant,
+};
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Config {
+    ane_weight_bytes: u64,
+    setup_us_per_region: u64,
+    runs: NonZeroUsize,
+    models: Vec<Model>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Model {
+    path: PathBuf,
+    host_bytes: NonZeroU64,
+    context: NonZeroUsize,
+    prompt: String,
+    decode_steps: usize,
+    expected_requests: NonZeroU64,
+    ane_decode: bool,
+    drift_projection: Option<PathBuf>,
+}
+
+struct Ready {
+    offers: Vec<RegionEstimate>,
+    admission: Arc<Admission>,
+    counters: Arc<Counters>,
+    tokens: usize,
+}
+
+#[derive(serde::Serialize)]
+struct Measure {
+    queue_ms: f64,
+    prefill_ms: f64,
+    decode_ms: f64,
+    predicted: Vec<u32>,
+}
+
+enum Event {
+    Prefilled,
+    Finished(Measure),
+}
+struct Worker {
+    start: mpsc::Sender<Instant>,
+    results: mpsc::Receiver<anyhow::Result<Event>>,
+    ready: mpsc::Receiver<anyhow::Result<Ready>>,
+}
+
+fn serve(
+    model: &Model,
+    ready: &mpsc::Sender<anyhow::Result<Ready>>,
+    start: mpsc::Receiver<Instant>,
+    results: &mpsc::Sender<anyhow::Result<Event>>,
+) -> anyhow::Result<()> {
+    let mut config = EngineConfig {
+        decode_backend: EngineDecodeBackend::Native,
+        native_device: Some(NativeDecodeDevice::Cpu),
+        context_limit: Some(model.context),
+        ..Default::default()
+    };
+    config.limits.host_ram_limit = nxrt_scheduler::ResourceLimit::Bytes(model.host_bytes.get());
+    let prepared = Engine::prepare_model_source(&model.path, &config, None, Default::default())?;
+    let prompt = prepared
+        .tokenizer()?
+        .encode(&model.prompt)
+        .map_err(|e| anyhow::anyhow!("tokenize serving prompt: {e}"))?;
+    let rows = NonZeroUsize::new(prompt.len()).context("provide a nonempty serving prompt")?;
+    ensure!(
+        prompt
+            .len()
+            .checked_add(model.decode_steps)
+            .is_some_and(|n| n <= model.context.get()),
+        "prompt and decode steps exceed {} positions",
+        model.context
+    );
+    let admission = Arc::new(Admission::default());
+    let profile = apple::profile(model.ane_decode);
+    let mut counters = None;
+    let mut native = prepared.open_host_staged_decoder(&[], |fallback| {
+        let provider = apple::provider(fallback, profile, model.drift_projection.as_deref())?
+            .with_admission(admission.clone());
+        counters = Some(provider.counters());
+        Ok(Arc::new(provider))
+    })?;
+    let offers = profile.estimate_regions(native.compiled_graph(), rows)?;
+    let counters = counters.context("missing mixed provider counters")?;
+    if ready
+        .send(Ok(Ready {
+            offers,
+            admission,
+            counters,
+            tokens: prompt.len(),
+        }))
+        .is_err()
+    {
+        return Ok(());
+    }
+    while let Ok(arrival) = start.recv() {
+        native.reset()?;
+        let mut past = 0;
+        let mut token = 0;
+        let mut prefill_ms = 0.;
+        let mut predicted = Vec::new();
+        let before = Instant::now();
+        for step in 0..=model.decode_steps {
+            let input = if step == 0 {
+                prompt.as_slice()
+            } else {
+                std::slice::from_ref(&token)
+            };
+            let logits = native.decode_next_logits(input, past)?;
+            past += input.len();
+            let row = logits.iter().next_back().context("no logits returned")?;
+            ensure!(
+                row.iter().all(|x| x.is_finite()),
+                "nonfinite logits at step {step}"
+            );
+            token = u32::try_from(
+                row.iter()
+                    .enumerate()
+                    .max_by(|(_, a), (_, b)| a.total_cmp(b))
+                    .context("empty vocabulary")?
+                    .0,
+            )?;
+            predicted.push(token);
+            ensure!(
+                native.current_len() == past,
+                "KV length changed unexpectedly at step {step}"
+            );
+            if step == 0 {
+                prefill_ms = before.elapsed().as_secs_f64() * 1000.;
+                if results.send(Ok(Event::Prefilled)).is_err() {
+                    return Ok(());
+                }
+            }
+        }
+        let decode_ms = before.elapsed().as_secs_f64() * 1000. - prefill_ms;
+        if results
+            .send(Ok(Event::Finished(Measure {
+                queue_ms: before.duration_since(arrival).as_secs_f64() * 1000.,
+                prefill_ms,
+                decode_ms,
+                predicted,
+            })))
+            .is_err()
+        {
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn assign(config: &Config, ready: &[Ready]) -> anyhow::Result<()> {
+    let mut offers = vec![];
+    let mut regions = vec![];
+    for (i, (entry, model)) in ready.iter().zip(&config.models).enumerate() {
+        for r in &entry.offers {
+            let calls = model.expected_requests.get() as f64;
+            offers.push(ResidencyOffer {
+                bytes: NonZeroU64::new(r.weight_bytes.get() as u64).context("empty projection")?,
+                prefill_savings_ns: (r.prefill_saved_us * calls * 1000.) as u64,
+                decode_savings_ns: (r.decode_saved_us * calls * model.decode_steps as f64 * 1000.)
+                    as u64,
+                setup_ns: config
+                    .setup_us_per_region
+                    .checked_mul(1000)
+                    .context("setup time overflow")?,
+            });
+            regions.push((i, r));
+        }
+    }
+    let plan = plan_residency(&offers, config.ane_weight_bytes);
+    let mut selected = vec![vec![]; ready.len()];
+    for idx in plan.selected {
+        let (i, r) = regions[idx];
+        selected[i].push(r);
+    }
+    for (i, (entry, chosen)) in ready.iter().zip(selected).enumerate() {
+        entry.admission.commit(chosen.iter().copied())?;
+        let weight_bytes: usize = chosen.iter().map(|r| r.weight_bytes.get()).sum();
+        let nodes: Vec<_> = chosen.iter().map(|r| r.node.0).collect();
+        println!(
+            "{}",
+            json!({"model":i,"tokens":entry.tokens,"regions":entry.offers.len(),"selected":nodes,"fp16_bytes":weight_bytes})
+        );
+    }
+    println!(
+        "{}",
+        json!({"budget":config.ane_weight_bytes,"assigned":plan.bytes,"estimated_savings_ms":plan.savings_ns as f64/1e6})
+    );
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, serde::Serialize, PartialEq, Eq)]
+enum Schedule {
+    Serial,
+    Concurrent,
+    // Keep prefill single-flight while earlier decoders continue autoregressively.
+    Staggered,
+}
+impl Worker {
+    fn prefilled(&self) -> anyhow::Result<()> {
+        ensure!(
+            matches!(self.results.recv()??, Event::Prefilled),
+            "expected a completed prefill before decode"
+        );
+        Ok(())
+    }
+    fn finished(&self) -> anyhow::Result<Measure> {
+        match self.results.recv()?? {
+            Event::Finished(result) => Ok(result),
+            Event::Prefilled => anyhow::bail!("duplicate prefill on one decoder"),
+        }
+    }
+}
+
+fn trial(
+    workers: &[Worker],
+    schedule: Schedule,
+    phase: &str,
+    round: usize,
+    reference: &mut Vec<Vec<u32>>,
+) -> anyhow::Result<f64> {
+    let mut measurements = Vec::with_capacity(workers.len());
+    let start = Instant::now();
+    for worker in workers {
+        worker.start.send(start)?;
+        if schedule != Schedule::Concurrent {
+            worker.prefilled()?
+        }
+        if schedule == Schedule::Serial {
+            measurements.push(worker.finished()?);
+        }
+    }
+    if schedule != Schedule::Serial {
+        for worker in workers {
+            if schedule == Schedule::Concurrent {
+                worker.prefilled()?
+            }
+            measurements.push(worker.finished()?);
+        }
+    }
+    let wall_ms = start.elapsed().as_secs_f64() * 1000.;
+    if reference.is_empty() {
+        reference.extend(measurements.iter().map(|r| r.predicted.clone()));
+    }
+    for (i, result) in measurements.iter().enumerate() {
+        ensure!(
+            reference[i] == result.predicted,
+            "model {i} greedy predictions changed in {schedule:?} round {round}"
+        );
+    }
+    println!(
+        "{}",
+        json!({"phase":phase,"round":round,"schedule":schedule,"wall_ms":wall_ms,"requests":measurements})
+    );
+    Ok(wall_ms)
+}
+
+fn measure(config: &Config, workers: &[Worker], ready: &[Ready]) -> anyhow::Result<()> {
+    let mut reference = vec![];
+    trial(workers, Schedule::Serial, "warmup", 0, &mut reference)?;
+    let schedules = [Schedule::Serial, Schedule::Concurrent, Schedule::Staggered];
+    let mut samples = schedules.map(|_| vec![]);
+    // Rotate the first candidate so one policy does not always follow warmup.
+    for round in 0..config.runs.get() {
+        for offset in 0..schedules.len() {
+            let i = (round + offset) % schedules.len();
+            samples[i].push(trial(
+                workers,
+                schedules[i],
+                "calibration",
+                round,
+                &mut reference,
+            )?);
+        }
+    }
+    let medians = samples.map(|mut values| {
+        values.sort_by(f64::total_cmp);
+        let i = values.len() / 2;
+        (values[i] + values[(values.len() - 1) / 2]) * 0.5
+    });
+    let (winner, _) = medians
+        .iter()
+        .enumerate()
+        .min_by(|a, b| a.1.total_cmp(b.1))
+        .context("empty scheduling candidates")?;
+    println!(
+        "{}",
+        json!({"schedules":schedules,"median_ms":medians,"selected_schedule":schedules[winner]})
+    );
+    trial(workers, schedules[winner], "validation", 0, &mut reference)?;
+    for (i, entry) in ready.iter().enumerate() {
+        let (compiled, calls, rows) = entry.counters.snapshot();
+        entry.admission.verify_bindings()?;
+        let packed = entry.counters.packed_calls();
+        println!(
+            "{}",
+            json!({"model":i,"compiled":compiled,"calls":calls,"rows":rows,"drift_calls":packed,"staged_bytes":entry.counters.staged_bytes()})
+        );
+        ensure!(
+            config.models[i].drift_projection.is_none() || packed > 0,
+            "model {i} did not execute requested Drift projections"
+        );
+    }
+    Ok(())
+}
+
+pub fn run(path: &Path) -> anyhow::Result<()> {
+    let config: Config = serde_json::from_reader(std::fs::File::open(path)?)?;
+    ensure!(
+        !config.models.is_empty(),
+        "--serve-plan requires at least one model"
+    );
+    std::thread::scope(|scope| {
+        let mut workers = vec![];
+        for model in &config.models {
+            let (ready_tx, ready) = mpsc::channel();
+            let (start, rx) = mpsc::channel();
+            let (tx, results) = mpsc::channel();
+            scope.spawn(move || {
+                if let Err(err) = serve(model, &ready_tx, rx, &tx)
+                    .with_context(|| format!("serve {}", model.path.display()))
+                {
+                    // During setup the coordinator waits for Ready. After
+                    // admission it waits for the next forward result.
+                    let _ = ready_tx.send(Err(anyhow::anyhow!("{err:#}")));
+                    let _ = tx.send(Err(err));
+                }
+            });
+            workers.push(Worker {
+                start,
+                results,
+                ready,
+            });
+        }
+        let ready = workers
+            .iter()
+            .map(|w| w.ready.recv()?)
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        assign(&config, &ready)?;
+        measure(&config, &workers, &ready)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn model(expected_requests: u64) -> Model {
+        Model {
+            path: PathBuf::new(),
+            host_bytes: NonZeroU64::MIN,
+            context: NonZeroUsize::MIN,
+            prompt: "test".to_owned(),
+            decode_steps: 4,
+            expected_requests: NonZeroU64::new(expected_requests).unwrap(),
+            ane_decode: true,
+            drift_projection: None,
+        }
+    }
+
+    fn ready() -> Ready {
+        Ready {
+            offers: vec![RegionEstimate {
+                node: nxrt_ir::NodeId(42),
+                weight_bytes: NonZeroUsize::new(100).unwrap(),
+                prefill_saved_us: 5.,
+                decode_saved_us: 1.,
+            }],
+            admission: Arc::default(),
+            counters: Arc::default(),
+            tokens: 8,
+        }
+    }
+    #[test]
+    fn shared_budget_is_committed_per_model_after_setup_and_traffic() {
+        let config = Config {
+            ane_weight_bytes: 100,
+            setup_us_per_region: 10,
+            runs: NonZeroUsize::MIN,
+            models: vec![model(1), model(20)],
+        };
+        let sessions = [ready(), ready()];
+        assign(&config, &sessions).unwrap();
+        // Only the second worker has a region left to bind.
+        assert!(sessions[0].admission.verify_bindings().is_ok());
+        assert!(sessions[1].admission.verify_bindings().is_err());
+    }
+
+    #[test]
+    fn worker_failure_propagates_before_any_decode_event() {
+        let (ready_tx, ready) = mpsc::channel();
+        let (start, rx) = mpsc::channel();
+        let (tx, results) = mpsc::channel();
+        let worker = Worker {
+            ready,
+            start,
+            results,
+        };
+        tx.send(Err(anyhow::anyhow!("prefill failed"))).unwrap();
+        assert_eq!(
+            worker.prefilled().unwrap_err().to_string(),
+            "prefill failed"
+        );
+        drop((ready_tx, rx));
+    }
+}

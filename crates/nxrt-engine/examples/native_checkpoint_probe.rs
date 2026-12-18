@@ -195,8 +195,25 @@ enum AneMode {
     AneMixed,
 }
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[path = "native_checkpoint_probe/apple.rs"]
+mod apple;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[path = "native_checkpoint_probe/serving.rs"]
+mod serving;
+
 fn main() -> anyhow::Result<()> {
     let mut args = std::env::args().skip(1).collect::<Vec<_>>();
+    if args.first().map(String::as_str) == Some("--serve-plan") {
+        ensure!(
+            args.len() == 2,
+            "usage: native_checkpoint_probe --serve-plan CONFIG.json"
+        );
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        return serving::run(std::path::Path::new(&args[1]));
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        anyhow::bail!("--serve-plan requires Apple Silicon macOS");
+    }
     let mut plan_only = false;
     let mut rollback_check = false;
     let mut kv_storage = None;
@@ -665,43 +682,8 @@ fn main() -> anyhow::Result<()> {
         host_decoder = prepared.open_host_staged_decoder(&dimensions, |mut fallback| {
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
             if let Some(mode) = ane_mode {
-                use nxrt_ep_ane::prefill::{MixedPrecisionProvider, Profile};
-                let profile = Profile {
-                    tile_rows: NonZeroUsize::new(128).unwrap(),
-                    min_rows: if matches!(mode, AneMode::AneMixed) {
-                        NonZeroUsize::MIN
-                    } else {
-                        NonZeroUsize::new(2).unwrap()
-                    },
-                    host_gflops: 500.,
-                    ane_gflops: 5000.,
-                    dispatch_us: 160.,
-                    host_gemv_gflops: 60.,
-                    ane_gemv_gflops: 250.,
-                    staging_gb_s: 20.,
-                    max_program_bytes: 128 << 20,
-                };
-                let mut ep = MixedPrecisionProvider::new(fallback.clone(), profile)?;
-                if let Some(path) = &drift_projection {
-                    use nxrt_session::plugin_interop::{HostPluginPlacement, NativePluginSpec};
-                    let spec = NativePluginSpec::host(
-                        path.clone(),
-                        Some("ml_drift:metal".into()),
-                        "ml_drift",
-                        "metal",
-                        Default::default(),
-                        HostPluginPlacement::Exclusive,
-                    )?;
-                    let provider =
-                        Arc::new(nxrt_session::PluginExecutionProvider::new(spec, fallback)?);
-                    ep = ep.with_packed_target(nxrt_ep_ane::prefill::PackedTarget {
-                        provider,
-                        host_gb_s: 40.,
-                        device_gb_s: 200.,
-                        dispatch_us: 200.,
-                        staging_gb_s: 20.,
-                    })?;
-                }
+                let profile = apple::profile(matches!(mode, AneMode::AneMixed));
+                let ep = apple::provider(fallback, profile, drift_projection.as_deref())?;
                 println!(
                     "{}",
                     serde_json::json!({"ane_fp16_profile":format!("{profile:?}")})
