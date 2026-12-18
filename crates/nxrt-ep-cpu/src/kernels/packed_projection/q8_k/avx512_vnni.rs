@@ -80,7 +80,7 @@ unsafe fn rows8_minimum_vnni(
     activation: &[u8],
     ones: __m256i,
 ) -> __m256i {
-    let pair_sums = _mm256_madd_epi16(unsafe { load256(activation, 4 + QK_K) }, ones);
+    let pair_sums = _mm256_madd_epi16(unsafe { load256(activation, SUMS_OFFSET) }, ones);
     let ps16 = _mm_packs_epi32(
         _mm256_castsi256_si128(pair_sums),
         _mm256_extracti128_si256::<1>(pair_sums),
@@ -101,7 +101,7 @@ unsafe fn rows8_minimum_vnni(
 #[target_feature(enable = "avx2")]
 unsafe fn q6_k_offset_avx2(scales: &[u8], activation: &[u8]) -> i32 {
     let s16 = _mm256_cvtepi8_epi16(unsafe { _mm_loadu_si128(scales.as_ptr().cast()) });
-    let bsums = unsafe { load256(activation, 4 + QK_K) };
+    let bsums = unsafe { load256(activation, SUMS_OFFSET) };
     let prod = _mm256_madd_epi16(s16, bsums);
     let lo = _mm256_castsi256_si128(prod);
     let hi = _mm256_extracti128_si256::<1>(prod);
@@ -118,7 +118,7 @@ pub(super) unsafe fn q4_k_row(weights: &[u8], activations: &[u8]) -> f32 {
     let zero = _mm512_setzero_si512();
     for (weight, activation) in weights
         .chunks_exact(Q4_K_BYTES)
-        .zip(activations.chunks_exact(ACTIVATION_BYTES))
+        .zip(activation_blocks(activations))
     {
         let (scales, mins) = q4_k_scales(weight);
         let mut acc = zero;
@@ -127,7 +127,7 @@ pub(super) unsafe fn q4_k_row(weights: &[u8], activations: &[u8]) -> f32 {
             let low = _mm256_and_si256(packed, nibbles);
             let high = _mm256_and_si256(_mm256_srli_epi16::<4>(packed), nibbles);
             let q4_64 = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(low), high);
-            let act_64 = unsafe { load512(activation, 4 + 64 * pair) };
+            let act_64 = unsafe { load512(activation, CODES_OFFSET + 64 * pair) };
             let sv = unsafe { pack_scales_pair_i16(scales[2 * pair], scales[2 * pair + 1]) };
             acc = _mm512_dpwssd_epi32(acc, _mm512_maddubs_epi16(q4_64, act_64), sv);
         }
@@ -167,12 +167,12 @@ pub(super) unsafe fn q4_k_rows8(group: &[u8], activations: &[u8]) -> [f32; ROWS8
     let mut sums = _mm256_setzero_ps();
     for (block, activation) in group
         .chunks_exact(Q4_K_ROWS8_BYTES)
-        .zip(activations.chunks_exact(ACTIVATION_BYTES))
+        .zip(activation_blocks(activations))
     {
         let mut scaled512 = zero;
         for pair in 0..4 {
             let mut acc = zero;
-            let a_raw = unsafe { load512(activation, 4 + 64 * pair) };
+            let a_raw = unsafe { load512(activation, CODES_OFFSET + 64 * pair) };
             for (t, &perm) in idx.iter().enumerate() {
                 let packed = unsafe { load256(block, ROWS8_QUANTS + (pair * 8 + t) * 32) };
                 let low = _mm256_and_si256(packed, nibbles);
@@ -242,14 +242,14 @@ pub(super) unsafe fn q4_k_rows16(
     for ((b0, b1), activation) in g0
         .chunks_exact(Q4_K_ROWS8_BYTES)
         .zip(g1.chunks_exact(Q4_K_ROWS8_BYTES))
-        .zip(activations.chunks_exact(ACTIVATION_BYTES))
+        .zip(activation_blocks(activations))
     {
         let mut scaled0 = zero;
         let mut scaled1 = zero;
         for pair in 0..4 {
             let mut acc0 = zero;
             let mut acc1 = zero;
-            let a_raw = unsafe { load512(activation, 4 + 64 * pair) };
+            let a_raw = unsafe { load512(activation, CODES_OFFSET + 64 * pair) };
             for (t, &perm) in idx.iter().enumerate() {
                 let a = _mm512_permutexvar_epi32(perm, a_raw);
                 let off = ROWS8_QUANTS + (pair * 8 + t) * 32;
@@ -347,21 +347,20 @@ pub(super) unsafe fn q4_k_tile_gemm4(
     let mut sums = [[0f32; TILE]; GEMM_ROWS];
     let nibbles = _mm256_set1_epi8(0x0f);
     let zero = _mm512_setzero_si512();
-    let blocks = activations[0].len() / ACTIVATION_BYTES;
+    let activations = activations.map(activation_blocks);
+    let blocks = activations[0].len();
     for block in 0..blocks {
-        let rows: [&[u8]; GEMM_ROWS] = std::array::from_fn(|r| {
-            &activations[r][block * ACTIVATION_BYTES..(block + 1) * ACTIVATION_BYTES]
-        });
+        let rows: [&ActivationBlock; GEMM_ROWS] = std::array::from_fn(|r| &activations[r][block]);
         let w_blocks: [&[u8]; TILE] =
             std::array::from_fn(|w| &weights[w][block * Q4_K_BYTES..(block + 1) * Q4_K_BYTES]);
         let unpacked: [([u8; 8], [u8; 8]); TILE] =
             std::array::from_fn(|w| q4_k_scales(w_blocks[w]));
         let mut accs = [[zero; TILE]; GEMM_ROWS];
         for pair in 0..4 {
-            let a0 = unsafe { load512(rows[0], 4 + 64 * pair) };
-            let a1 = unsafe { load512(rows[1], 4 + 64 * pair) };
-            let a2 = unsafe { load512(rows[2], 4 + 64 * pair) };
-            let a3 = unsafe { load512(rows[3], 4 + 64 * pair) };
+            let a0 = unsafe { load512(rows[0], CODES_OFFSET + 64 * pair) };
+            let a1 = unsafe { load512(rows[1], CODES_OFFSET + 64 * pair) };
+            let a2 = unsafe { load512(rows[2], CODES_OFFSET + 64 * pair) };
+            let a3 = unsafe { load512(rows[3], CODES_OFFSET + 64 * pair) };
             for w in 0..TILE {
                 let packed = unsafe { load256(w_blocks[w], 16 + 32 * pair) };
                 let low = _mm256_and_si256(packed, nibbles);
@@ -403,19 +402,18 @@ pub(super) unsafe fn q6_k_tile_gemm4(
     let nibbles512 = _mm512_set1_epi8(0x0f);
     let pairs256 = _mm256_set1_epi8(3);
     let zero = _mm512_setzero_si512();
-    let blocks = activations[0].len() / ACTIVATION_BYTES;
+    let activations = activations.map(activation_blocks);
+    let blocks = activations[0].len();
     for block in 0..blocks {
-        let rows: [&[u8]; GEMM_ROWS] = std::array::from_fn(|r| {
-            &activations[r][block * ACTIVATION_BYTES..(block + 1) * ACTIVATION_BYTES]
-        });
+        let rows: [&ActivationBlock; GEMM_ROWS] = std::array::from_fn(|r| &activations[r][block]);
         let w_blocks: [&[u8]; TILE] =
             std::array::from_fn(|w| &weights[w][block * Q6_K_BYTES..(block + 1) * Q6_K_BYTES]);
         let mut accs = [[zero; TILE]; GEMM_ROWS];
         for half in 0..2 {
-            let a0_01 = unsafe { load512(rows[0], 4 + 128 * half) };
-            let a1_01 = unsafe { load512(rows[1], 4 + 128 * half) };
-            let a2_01 = unsafe { load512(rows[2], 4 + 128 * half) };
-            let a3_01 = unsafe { load512(rows[3], 4 + 128 * half) };
+            let a0_01 = unsafe { load512(rows[0], CODES_OFFSET + 128 * half) };
+            let a1_01 = unsafe { load512(rows[1], CODES_OFFSET + 128 * half) };
+            let a2_01 = unsafe { load512(rows[2], CODES_OFFSET + 128 * half) };
+            let a3_01 = unsafe { load512(rows[3], CODES_OFFSET + 128 * half) };
             for w in 0..TILE {
                 let weight = w_blocks[w];
                 let scales = &weight[192..208];
@@ -435,10 +433,10 @@ pub(super) unsafe fn q6_k_tile_gemm4(
                 accs[3][w] = _mm512_dpwssd_epi32(accs[3][w], _mm512_maddubs_epi16(q01, a3_01), s01);
             }
 
-            let a0_23 = unsafe { load512(rows[0], 4 + 128 * half + 64) };
-            let a1_23 = unsafe { load512(rows[1], 4 + 128 * half + 64) };
-            let a2_23 = unsafe { load512(rows[2], 4 + 128 * half + 64) };
-            let a3_23 = unsafe { load512(rows[3], 4 + 128 * half + 64) };
+            let a0_23 = unsafe { load512(rows[0], CODES_OFFSET + 128 * half + 64) };
+            let a1_23 = unsafe { load512(rows[1], CODES_OFFSET + 128 * half + 64) };
+            let a2_23 = unsafe { load512(rows[2], CODES_OFFSET + 128 * half + 64) };
+            let a3_23 = unsafe { load512(rows[3], CODES_OFFSET + 128 * half + 64) };
             for w in 0..TILE {
                 let weight = w_blocks[w];
                 let scales = &weight[192..208];
@@ -511,15 +509,14 @@ pub(super) unsafe fn q4_k_rows8_gemm_m<const M: usize>(
         )
     });
     let mut out = [[0f32; ROWS8]; M];
+    let activations = activations.map(activation_blocks);
     for (index, block) in group.chunks_exact(Q4_K_ROWS8_BYTES).enumerate() {
-        let rows: [&[u8]; M] = std::array::from_fn(|row| {
-            &activations[row][index * ACTIVATION_BYTES..][..ACTIVATION_BYTES]
-        });
+        let rows: [&ActivationBlock; M] = std::array::from_fn(|row| &activations[row][index]);
         let mut scaled512 = [zero; M];
         for pair in 0..4 {
             let mut acc = [zero; M];
             let a_raw: [__m512i; M] =
-                std::array::from_fn(|r| unsafe { load512(rows[r], 4 + 64 * pair) });
+                std::array::from_fn(|r| unsafe { load512(rows[r], CODES_OFFSET + 64 * pair) });
             for (t, &perm) in idx.iter().enumerate() {
                 let packed = unsafe { load256(block, ROWS8_QUANTS + (pair * 8 + t) * 32) };
                 let low = _mm256_and_si256(packed, nibbles);
@@ -574,19 +571,18 @@ pub(super) unsafe fn q4_k_rows16_gemm_m<const M: usize>(
     let ones = _mm256_set1_epi16(1);
     let zero = _mm512_setzero_si512();
     let mut out = [[0f32; 2 * ROWS8]; M];
+    let activations = activations.map(activation_blocks);
     for (index, (block0, block1)) in group0
         .chunks_exact(Q4_K_ROWS8_BYTES)
         .zip(group1.chunks_exact(Q4_K_ROWS8_BYTES))
         .enumerate()
     {
-        let rows: [&[u8]; M] = std::array::from_fn(|row| {
-            &activations[row][index * ACTIVATION_BYTES..][..ACTIVATION_BYTES]
-        });
+        let rows: [&ActivationBlock; M] = std::array::from_fn(|row| &activations[row][index]);
         let mut scaled = [zero; M];
         for pair in 0..4 {
             let mut acc_lo = [zero; M];
             let mut acc_hi = [zero; M];
-            let off = 4 + 64 * pair;
+            let off = CODES_OFFSET + 64 * pair;
             for t in 0..8 {
                 let q_off = ROWS8_QUANTS + (pair * 8 + t) * 32;
                 let p0 = unsafe { load256(block0, q_off) };
@@ -669,11 +665,10 @@ pub(super) unsafe fn q4_k_tile_gemm_m<const M: usize>(
     let mut sums = [[0f32; TILE]; M];
     let nibbles = _mm256_set1_epi8(0x0f);
     let zero = _mm512_setzero_si512();
-    let blocks = activations[0].len() / ACTIVATION_BYTES;
+    let activations = activations.map(activation_blocks);
+    let blocks = activations[0].len();
     for block in 0..blocks {
-        let rows: [&[u8]; M] = std::array::from_fn(|r| {
-            &activations[r][block * ACTIVATION_BYTES..(block + 1) * ACTIVATION_BYTES]
-        });
+        let rows: [&ActivationBlock; M] = std::array::from_fn(|r| &activations[r][block]);
         for row in 0..TILE {
             let w_block = &weights[row][block * Q4_K_BYTES..(block + 1) * Q4_K_BYTES];
             let (scales, mins) = q4_k_scales(w_block);
@@ -685,7 +680,7 @@ pub(super) unsafe fn q4_k_tile_gemm_m<const M: usize>(
                 let q4_64 = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(low), high);
                 let sv = unsafe { pack_scales_pair_i16(scales[2 * pair], scales[2 * pair + 1]) };
                 for (acc, act) in accs.iter_mut().zip(rows) {
-                    let act_64 = unsafe { load512(act, 4 + 64 * pair) };
+                    let act_64 = unsafe { load512(act, CODES_OFFSET + 64 * pair) };
                     *acc = _mm512_dpwssd_epi32(*acc, _mm512_maddubs_epi16(q4_64, act_64), sv);
                 }
             }
@@ -708,11 +703,10 @@ pub(super) unsafe fn q6_k_tile_gemm_m<const M: usize>(
     let nibbles512 = _mm512_set1_epi8(0x0f);
     let pairs256 = _mm256_set1_epi8(3);
     let zero = _mm512_setzero_si512();
-    let blocks = activations[0].len() / ACTIVATION_BYTES;
+    let activations = activations.map(activation_blocks);
+    let blocks = activations[0].len();
     for block in 0..blocks {
-        let rows: [&[u8]; M] = std::array::from_fn(|r| {
-            &activations[r][block * ACTIVATION_BYTES..(block + 1) * ACTIVATION_BYTES]
-        });
+        let rows: [&ActivationBlock; M] = std::array::from_fn(|r| &activations[r][block]);
         for row in 0..TILE {
             let weight = &weights[row][block * Q6_K_BYTES..(block + 1) * Q6_K_BYTES];
             let scales = &weight[192..208];
@@ -743,8 +737,8 @@ pub(super) unsafe fn q6_k_tile_gemm_m<const M: usize>(
                 let s01 = unsafe { pack_q6_scales4_i16(scales, 8 * half) };
                 let s23 = unsafe { pack_q6_scales4_i16(scales, 8 * half + 4) };
                 for (acc, act) in accs.iter_mut().zip(rows) {
-                    let act_01 = unsafe { load512(act, 4 + 128 * half) };
-                    let act_23 = unsafe { load512(act, 4 + 128 * half + 64) };
+                    let act_01 = unsafe { load512(act, CODES_OFFSET + 128 * half) };
+                    let act_23 = unsafe { load512(act, CODES_OFFSET + 128 * half + 64) };
                     let a = _mm512_dpwssd_epi32(*acc, _mm512_maddubs_epi16(q01, act_01), s01);
                     *acc = _mm512_dpwssd_epi32(a, _mm512_maddubs_epi16(q23, act_23), s23);
                 }
@@ -758,10 +752,10 @@ pub(super) unsafe fn q6_k_tile_gemm_m<const M: usize>(
                     unsafe { hsum4_512_to_128(accs[r], accs[r + 1], accs[r + 2], accs[r + 3]) };
                 let offs = _mm_slli_epi32::<5>(unsafe {
                     hsum4_256_to_128(
-                        _mm256_madd_epi16(scales_16, load256(rows[r], 4 + QK_K)),
-                        _mm256_madd_epi16(scales_16, load256(rows[r + 1], 4 + QK_K)),
-                        _mm256_madd_epi16(scales_16, load256(rows[r + 2], 4 + QK_K)),
-                        _mm256_madd_epi16(scales_16, load256(rows[r + 3], 4 + QK_K)),
+                        _mm256_madd_epi16(scales_16, load256(rows[r], SUMS_OFFSET)),
+                        _mm256_madd_epi16(scales_16, load256(rows[r + 1], SUMS_OFFSET)),
+                        _mm256_madd_epi16(scales_16, load256(rows[r + 2], SUMS_OFFSET)),
+                        _mm256_madd_epi16(scales_16, load256(rows[r + 3], SUMS_OFFSET)),
                     )
                 });
                 let mut scaled4 = [0i32; 4];
@@ -787,14 +781,14 @@ pub(super) unsafe fn q4_k_tile(weights: [&[u8]; TILE], activations: &[u8]) -> [f
     let mut sums = [0f32; TILE];
     let nibbles = _mm256_set1_epi8(0x0f);
     let zero = _mm512_setzero_si512();
-    for (block, activation) in activations.chunks_exact(ACTIVATION_BYTES).enumerate() {
+    for (block, activation) in activation_blocks(activations).iter().enumerate() {
         let blocks: [&[u8]; TILE] =
             std::array::from_fn(|row| &weights[row][block * Q4_K_BYTES..(block + 1) * Q4_K_BYTES]);
         let unpacked: [([u8; 8], [u8; 8]); TILE] =
             std::array::from_fn(|row| q4_k_scales(blocks[row]));
         let mut accs = [zero; TILE];
         for pair in 0..4 {
-            let act_64 = unsafe { load512(activation, 4 + 64 * pair) };
+            let act_64 = unsafe { load512(activation, CODES_OFFSET + 64 * pair) };
             for row in 0..TILE {
                 let packed = unsafe { load256(blocks[row], 16 + 32 * pair) };
                 let low = _mm256_and_si256(packed, nibbles);
@@ -820,13 +814,13 @@ pub(super) unsafe fn q6_k_tile(weights: [&[u8]; TILE], activations: &[u8]) -> [f
     let nibbles512 = _mm512_set1_epi8(0x0f);
     let pairs256 = _mm256_set1_epi8(3);
     let zero = _mm512_setzero_si512();
-    for (block, activation) in activations.chunks_exact(ACTIVATION_BYTES).enumerate() {
+    for (block, activation) in activation_blocks(activations).iter().enumerate() {
         let blocks: [&[u8]; TILE] =
             std::array::from_fn(|row| &weights[row][block * Q6_K_BYTES..(block + 1) * Q6_K_BYTES]);
         let mut accs = [zero; TILE];
         for half in 0..2 {
-            let act_01 = unsafe { load512(activation, 4 + 128 * half) };
-            let act_23 = unsafe { load512(activation, 4 + 128 * half + 64) };
+            let act_01 = unsafe { load512(activation, CODES_OFFSET + 128 * half) };
+            let act_23 = unsafe { load512(activation, CODES_OFFSET + 128 * half + 64) };
             for row in 0..TILE {
                 let weight = blocks[row];
                 let scales = &weight[192..208];
@@ -878,13 +872,13 @@ pub(super) unsafe fn q6_k_row(weights: &[u8], activations: &[u8]) -> f32 {
     let zero = _mm512_setzero_si512();
     for (weight, activation) in weights
         .chunks_exact(Q6_K_BYTES)
-        .zip(activations.chunks_exact(ACTIVATION_BYTES))
+        .zip(activation_blocks(activations))
     {
         let scales = &weight[192..208];
         let mut acc = zero;
         for half in 0..2 {
-            let act_01 = unsafe { load512(activation, 4 + 128 * half) };
-            let act_23 = unsafe { load512(activation, 4 + 128 * half + 64) };
+            let act_01 = unsafe { load512(activation, CODES_OFFSET + 128 * half) };
+            let act_23 = unsafe { load512(activation, CODES_OFFSET + 128 * half + 64) };
             let low_64 = unsafe { load512(weight, 64 * half) };
             let high = unsafe { load256(weight, 128 + 32 * half) };
 
