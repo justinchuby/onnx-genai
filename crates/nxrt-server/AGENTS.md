@@ -10,4 +10,4 @@ Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separatio
 - Media encoding/muxing codecs, tool/reasoning protocol dialects, or direct CUDA memory management (keep in shared core crates so CLI/Python/C ABI share identical behavior).
 
 ## Dependency boundary
-- Top-level surface; production dependencies flow downward to `nxrt-engine` and GenAI policy crates. `nxrt-loader` is test-only; retire the existing `nxrt-cuda-memory` edge rather than expanding it.
+- Top-level surface; production dependencies flow downward to `nxrt-engine` and GenAI policy crates. `nxrt-loader` is test-only. Apply device limit policy through the engine's memory authority, not CUDA pools.

@@ -110,17 +110,17 @@ impl DeviceMemoryAuthority {
         self.governor.mapped_growth_metrics().unwrap_or_default()
     }
 
-    pub fn pause_reconfiguration(&self) -> nxrt_memory_governor::LeaseLimitGuard<'_> {
+    fn pause_reconfiguration(&self) -> nxrt_memory_governor::LeaseLimitGuard<'_> {
         self.governor.ledger().pause_claims(Tier::Device)
     }
 
-    pub fn pause_mapped_growth(
+    fn pause_mapped_growth(
         &self,
     ) -> Result<nxrt_memory_governor::MappedGrowthOperationGuard, MemoryError> {
         self.governor.pause_mapped_growth()
     }
 
-    pub fn trim_unmapped_bytes(&self, bytes: u64) -> anyhow::Result<u64> {
+    fn trim_unmapped_bytes(&self, bytes: u64) -> anyhow::Result<u64> {
         #[cfg(feature = "native-cuda")]
         {
             nxrt_cuda_memory::virtual_memory::trim_physical_handle_pools(self.authority_id(), bytes)
@@ -134,7 +134,7 @@ impl DeviceMemoryAuthority {
         }
     }
 
-    pub fn releasable_unmapped_bytes(&self) -> u64 {
+    fn releasable_unmapped_bytes(&self) -> u64 {
         #[cfg(feature = "native-cuda")]
         {
             nxrt_cuda_memory::virtual_memory::pooled_unmapped_bytes_for_authority(
@@ -149,7 +149,7 @@ impl DeviceMemoryAuthority {
     }
 
     #[cfg(feature = "native-cuda")]
-    pub fn physical_pool_operation_gate(&self) -> std::sync::Arc<std::sync::RwLock<()>> {
+    fn physical_pool_operation_gate(&self) -> std::sync::Arc<std::sync::RwLock<()>> {
         nxrt_cuda_memory::virtual_memory::physical_pool_authority_gate(self.authority_id())
     }
 
@@ -175,6 +175,110 @@ impl DeviceMemoryAuthority {
                  {remaining} mapped or otherwise leased bytes",
                 self.domain
             );
+        }
+        Ok(())
+    }
+
+    /// Apply a device limit policy to a set of distinct memory authorities.
+    ///
+    /// Resolve real device capacities and finish preflight on every ledger
+    /// before trimming any pool. Leave unmeasured fractional limits unchanged.
+    pub fn reconfigure_all<'a>(
+        authorities: impl IntoIterator<Item = &'a Self>,
+        limit: ResourceLimit,
+    ) -> anyhow::Result<()> {
+        let mut ordered: Vec<_> = authorities.into_iter().collect();
+        // Use a stable lock order even when independent ledgers share a device.
+        ordered.sort_by_cached_key(|authority| {
+            (
+                authority.domain().to_string(),
+                authority.authority_id().to_string(),
+            )
+        });
+        for pair in ordered.windows(2) {
+            anyhow::ensure!(
+                pair[0].authority_id() != pair[1].authority_id(),
+                "duplicate device memory authority {}; supply each ledger only once before applying a limit",
+                pair[0].authority_id()
+            );
+        }
+        let resolved_limits = ordered
+            .iter()
+            .map(|authority| {
+                let cuda_device_index = match authority.domain() {
+                    DeviceCompatibilityDomain::Cuda(index) => Some(*index),
+                    DeviceCompatibilityDomain::Host
+                    | DeviceCompatibilityDomain::Accelerator { .. } => None,
+                };
+                crate::resolve_device_vram_limit_bytes(limit, cuda_device_index)
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        let _mapped_growth = ordered
+            .iter()
+            .map(|authority| authority.pause_mapped_growth())
+            .collect::<Result<Vec<_>, _>>()?;
+        let guards = ordered
+            .iter()
+            .map(|authority| authority.pause_reconfiguration())
+            .collect::<Vec<_>>();
+        #[cfg(feature = "native-cuda")]
+        let pool_gates = ordered
+            .iter()
+            .map(|authority| authority.physical_pool_operation_gate())
+            .collect::<Vec<_>>();
+        #[cfg(feature = "native-cuda")]
+        let _pool_operations = pool_gates
+            .iter()
+            .map(|gate| {
+                gate.write()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+            })
+            .collect::<Vec<_>>();
+        let mut trim_plan = Vec::with_capacity(ordered.len());
+        for ((authority, guard), resolved) in ordered.iter().zip(&guards).zip(&resolved_limits) {
+            let Some(resolved) = *resolved else {
+                trim_plan.push(None);
+                continue;
+            };
+            let used = guard.used();
+            let required = used.saturating_sub(resolved);
+            let releasable = authority.releasable_unmapped_bytes();
+            anyhow::ensure!(
+                required <= releasable,
+                "cannot satisfy lowered resource limit of {resolved} bytes: {} has {used} \
+                 leased bytes but only {releasable} pooled-unmapped bytes are releasable",
+                authority.domain()
+            );
+            trim_plan.push(Some(required));
+        }
+        for (((authority, guard), required), resolved) in ordered
+            .iter()
+            .zip(&guards)
+            .zip(trim_plan)
+            .zip(&resolved_limits)
+        {
+            let (Some(required), Some(resolved)) = (required, *resolved) else {
+                continue;
+            };
+            let released = authority.trim_unmapped_bytes(required)?;
+            anyhow::ensure!(
+                released >= required && guard.used() <= resolved,
+                "could not complete lowered resource limit of {resolved} bytes for {}: \
+                 planned to release {required} pooled bytes, released {released}, and {} \
+                 bytes remain leased; device limits remain unchanged",
+                authority.domain(),
+                guard.used()
+            );
+        }
+        for ((authority, guard), resolved) in ordered.iter().zip(&guards).zip(resolved_limits) {
+            if let Some(resolved) = resolved {
+                guard.try_set_limit(resolved).map_err(|remaining| {
+                    anyhow::anyhow!(
+                        "cannot apply preflighted limit {resolved} bytes to {}: {remaining} bytes remain leased",
+                        authority.domain()
+                    )
+                })?;
+            }
         }
         Ok(())
     }
@@ -491,6 +595,77 @@ impl MemoryGovernor for EngineMemoryGovernor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reconfigure_all_rejects_duplicate_authorities_before_pausing_claims() {
+        let authority = DeviceMemoryAuthority::new(DeviceCompatibilityDomain::Host, 100);
+        let same_ledger = authority.clone();
+        let error = DeviceMemoryAuthority::reconfigure_all(
+            [&authority, &same_ledger],
+            ResourceLimit::Bytes(50),
+        )
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("duplicate device memory authority")
+        );
+        assert_eq!(authority.limit_bytes(), 100);
+    }
+
+    #[cfg(feature = "native-cuda")]
+    #[test]
+    fn failed_multi_device_preflight_does_not_trim_an_earlier_pool() {
+        use nxrt_cuda_memory::virtual_memory::{CudaVirtualBacking, PhysicalHandlePool};
+        use nxrt_virtual_memory::ReservationBacking;
+
+        let runtime = nxrt_ep_cuda::runtime::CudaRuntime::new(0).expect("CUDA device");
+        let context = runtime.cuda_context();
+        let probe = CudaVirtualBacking::new(Arc::clone(&context), 0);
+        let granule = probe.granularity() as u64;
+        let initial_limit = granule * 4;
+        let first = DeviceMemoryAuthority::new(DeviceCompatibilityDomain::Cuda(0), initial_limit);
+        let second = DeviceMemoryAuthority::new(DeviceCompatibilityDomain::Cuda(1), initial_limit);
+        let pool = PhysicalHandlePool::get_or_create(
+            context,
+            0,
+            (granule * 2) as usize,
+            &first,
+            HolderId::new(10),
+            MemoryRole::Weights,
+        )
+        .expect("first-device pool");
+        let stats = pool.stats();
+        let backing = CudaVirtualBacking::with_physical_pool(pool);
+        let mut reservation = backing
+            .reserve((granule * 2) as usize)
+            .expect("reservation");
+        backing
+            .commit(&mut reservation, 0, (granule * 2) as usize)
+            .expect("commit pooled bytes");
+        backing
+            .release(&mut reservation, 0, (granule * 2) as usize)
+            .expect("return pooled bytes");
+        let _mapped_second = second
+            .reserve(
+                Tier::Device,
+                granule * 2,
+                MemoryRole::Weights,
+                HolderId::new(11),
+            )
+            .expect("non-releasable second-device bytes");
+        let before = stats.snapshot();
+
+        DeviceMemoryAuthority::reconfigure_all([&first, &second], ResourceLimit::Bytes(granule))
+            .expect_err("second device prevents shrink");
+        let after = stats.snapshot();
+        assert_eq!(after.releases, before.releases);
+        assert_eq!(after.creates, before.creates);
+        assert_eq!(after.pooled_unmapped_bytes, before.pooled_unmapped_bytes);
+        assert_eq!(first.used_bytes(), granule * 2);
+        assert_eq!(first.limit_bytes(), initial_limit);
+        assert_eq!(second.limit_bytes(), initial_limit);
+    }
 
     #[test]
     fn host_kv_growth_uses_the_host_pressure_capability_without_touching_device_or_other_engine_books()
