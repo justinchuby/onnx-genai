@@ -1679,8 +1679,8 @@ leaving the runtime to repeat this precedence.
 
 An empty `eos_token_id` list (or absent special-token facts) means there is no
 package default stop token. The runtime does not read generation sidecars or
-guess EOS ids from vocabulary spellings. A `generation_eos` loop still requires
-a non-empty authored stop set; a predicate-terminated workflow does not.
+guess EOS ids from vocabulary spellings. A tokenizer contract used by a
+`generation_eos` loop must declare a non-empty stop set.
 
 `request.eos_ids`/`request.eos_lengths` are optional request overrides. Their
 runtime roles receive the effective request set: the explicit request set when

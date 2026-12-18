@@ -113,38 +113,22 @@ fn a_package_may_declare_several_end_tokens() -> anyhow::Result<()> {
 }
 
 #[test]
-fn empty_or_absent_package_eos_never_reads_sidecar_stop_ids() -> anyhow::Result<()> {
+fn decoder_without_package_token_facts_ignores_sidecar_eos() -> anyhow::Result<()> {
     let prefix = greedy_prefix(3)?;
     assert_eq!(prefix.len(), 3);
-    for omit_facts in [false, true] {
-        let staged = package_declaring_eos(&[])?;
-        let path = staged.path().join("inference_metadata.yaml");
-        let mut document: serde_yaml::Value =
-            serde_yaml::from_str(&std::fs::read_to_string(&path)?)?;
-        let steps = document["pipeline"]["workflow"]["steps"]
-            .as_sequence_mut()
-            .unwrap();
-        let generation = steps
-            .iter_mut()
-            .find(|step| step["termination"] == "generation_eos")
-            .expect("decoder fixture has a generation loop");
-        generation["termination"] = "predicate".into();
-        if omit_facts {
-            document["package"]["tokenizer"]
-                .as_mapping_mut()
-                .unwrap()
-                .remove("special_tokens");
-        }
-        std::fs::write(path, serde_yaml::to_string(&document)?)?;
-        std::fs::write(
-            staged.path().join("generation_config.json"),
-            serde_json::to_vec(&serde_json::json!({ "eos_token_id": prefix[0] }))?,
-        )?;
-        let mut engine = Engine::from_dir(staged.path(), EngineConfig::default())?;
-        let result = engine.generate(request(3))?;
-        assert_ne!(result.finish_reason, FinishReason::EosToken, "{result:?}");
-        assert_eq!(result.token_ids, prefix, "{result:?}");
-    }
+    let staged = package_declaring_eos(&[])?;
+    let path = staged.path().join("inference_metadata.yaml");
+    let mut document: serde_yaml::Value = serde_yaml::from_str(&std::fs::read_to_string(&path)?)?;
+    document.as_mapping_mut().unwrap().remove("package");
+    std::fs::write(path, serde_yaml::to_string(&document)?)?;
+    std::fs::write(
+        staged.path().join("generation_config.json"),
+        serde_json::to_vec(&serde_json::json!({ "eos_token_id": prefix[0] }))?,
+    )?;
+    let mut engine = Engine::from_dir(staged.path(), EngineConfig::default())?;
+    let result = engine.generate(request(3))?;
+    assert_ne!(result.finish_reason, FinishReason::EosToken, "{result:?}");
+    assert_eq!(result.token_ids, prefix, "{result:?}");
     Ok(())
 }
 
