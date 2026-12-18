@@ -368,12 +368,34 @@ fn windowed_image_requests_keep_physical_and_rotary_continuation_separate() {
         },
         load_limits: Default::default(),
         max_encoded_bytes: count(image.len()),
+        // Two layers, two KV heads, 12 Float32 values per key or value per row.
+        max_peak_kv_bytes: count(24 * 192),
     };
     with_source(&decoder_bytes, |decoder, _, _| {
         with_source(&projector_bytes, |projector, _, _| {
             let cpu = Arc::new(
                 CpuExecutionProvider::initialized_with_resources(Default::default()).unwrap(),
             );
+            let mut tight = WindowedImageSession::new(
+                decoder,
+                projector,
+                WindowedImageOptions {
+                    max_peak_kv_bytes: count(10 * 192),
+                    ..options
+                },
+                cpu.clone(),
+            )
+            .unwrap();
+            // The PNG header is intact but the pixels cannot be decoded.
+            let truncated = &image[..image.len() / 2];
+            let Err(error) = tight.prefill_image(&prefix, 3, truncated) else {
+                panic!("the Host KV limit must reject this request before decoding");
+            };
+            let error = error.to_string();
+            assert!(error.contains("requests 2112 bytes"), "{error}");
+            assert!(error.contains("1920-byte Host KV limit"), "{error}");
+            assert_eq!(tight.cursor(), MropeCursor::default());
+
             let mut session =
                 WindowedImageSession::new(decoder, projector, options, cpu.clone()).unwrap();
             assert!(session.append_text(&[1]).is_err());
@@ -405,6 +427,13 @@ fn windowed_image_requests_keep_physical_and_rotary_continuation_separate() {
                 format!("{error:#}").contains("physical context"),
                 "{error:#}"
             );
+            let Err(error) = session.append_text(&[6, 1, 2]) else {
+                panic!("fourteen replacement rows fit the context but overlap eleven live rows");
+            };
+            let error = error.to_string();
+            assert!(error.contains("requests 4800 bytes"), "{error}");
+            assert!(error.contains("11 committed and 14 replacement"), "{error}");
+            assert!(error.contains("4608-byte Host KV limit"), "{error}");
             assert!(session.prefill_image(&prefix, 3, image).is_err());
             assert_eq!(session.cursor(), first.cursor);
             let next = session.append_text(&[6, 1]).unwrap();

@@ -32,6 +32,9 @@ pub struct WindowedImageOptions {
     pub build: BuildOptions,
     pub load_limits: OnnxLoadLimits,
     pub max_encoded_bytes: NonZeroUsize,
+    /// Host payload ceiling for the committed and replacement KV caches together.
+    /// Does not reserve memory or include weights, workspace, or other sessions.
+    pub max_peak_kv_bytes: NonZeroUsize,
 }
 
 /// Last-row logits and the committed physical/rotary cursor for this request.
@@ -50,6 +53,7 @@ pub struct WindowedImageSession {
     embeddings: InferenceSession,
     decoder: InferenceSession,
     cache: Vec<CacheSlot>,
+    kv_bytes_per_row: usize,
     cpu: Arc<CpuExecutionProvider>,
     options: WindowedImageOptions,
     budget: NonZeroUsize,
@@ -103,8 +107,13 @@ impl WindowedImageSession {
         let (Some(kv_inputs), Some(kv_outputs)) = (&abi.kv_inputs, &abi.kv_outputs) else {
             anyhow::bail!("windowed image decoder must declare original append key/value ports");
         };
+        ensure!(
+            !kv_inputs.is_empty() && kv_inputs.len() == kv_outputs.len(),
+            "windowed decoder requires paired original past and present K/V ports"
+        );
         let info = built.graph_info()?;
         let mut cache = Vec::new();
+        let mut kv_bytes_per_row = 0usize;
         for (input, output) in kv_inputs.iter().zip(kv_outputs) {
             let port = info
                 .inputs
@@ -113,7 +122,8 @@ impl WindowedImageSession {
                 .with_context(|| {
                     format!("windowed decoder declares missing past port {input:?}")
                 })?;
-            let [_, Some(heads), _, Some(width)] = port.dimensions.as_slice() else {
+            let [None | Some(1), Some(heads), None, Some(width)] = port.dimensions.as_slice()
+            else {
                 anyhow::bail!(
                     "windowed decoder past {input:?} must have actual [batch, heads, rows, width] dimensions, got {:?}",
                     port.dimensions
@@ -123,12 +133,32 @@ impl WindowedImageSession {
                 *heads > 0 && *width > 0 && port.dtype == "float32",
                 "windowed decoder past {input:?} requires positive Float32 head geometry"
             );
-            let output = info
+            let (output, present) = info
                 .outputs
                 .iter()
-                .position(|port| &port.name == output)
+                .enumerate()
+                .find(|(_, port)| &port.name == output)
                 .with_context(|| {
                     format!("windowed decoder declares missing present port {output:?}")
+                })?;
+            ensure!(
+                matches!(present.dimensions.as_slice(),
+                    [None | Some(1), Some(present_heads), None, Some(present_width)]
+                    if present_heads == heads && present_width == width)
+                    && present.dtype == port.dtype,
+                "windowed decoder present {:?} has {} {:?}; expected Float32 [batch=1, {heads}, dynamic rows, {width}] matching {input:?}",
+                present.name,
+                present.dtype,
+                present.dimensions,
+            );
+            kv_bytes_per_row = heads
+                .checked_mul(*width)
+                .and_then(|elements| elements.checked_mul(options.build.cache_dtype.byte_size()))
+                .and_then(|bytes| kv_bytes_per_row.checked_add(bytes))
+                .with_context(|| {
+                    format!(
+                        "windowed decoder Float32 cache binding {input:?} [{heads} heads, {width} width] makes the total bytes for one KV row exceed addressable memory; use a smaller decoder"
+                    )
                 })?;
             cache.push(CacheSlot {
                 name: input.clone(),
@@ -138,10 +168,6 @@ impl WindowedImageSession {
                 value: Tensor::zeros(DataType::Float32, vec![1, *heads, 0, *width])?,
             });
         }
-        ensure!(
-            !cache.is_empty() && kv_inputs.len() == kv_outputs.len(),
-            "windowed decoder requires paired original past and present K/V ports"
-        );
         let embedding = EmbeddingTask.build(
             &EmbeddingAssembler::new(
                 Parameter::new(built.input_embedding),
@@ -160,6 +186,7 @@ impl WindowedImageSession {
             embeddings,
             decoder,
             cache,
+            kv_bytes_per_row,
             cpu,
             options,
             budget,
@@ -218,6 +245,7 @@ impl WindowedImageSession {
             ],
             self.budget,
         )?;
+        self.admit_kv_peak(positions.continuation())?;
         let (width, height) = grid.pixel_dimensions();
         let projector = self
             .vision
@@ -273,8 +301,30 @@ impl WindowedImageSession {
         let count = NonZeroUsize::new(ids.len())
             .context("text continuation needs at least one lexical token")?;
         let positions = self.cursor.append(&[MropeSpan::Text(count)], self.budget)?;
+        self.admit_kv_peak(positions.continuation())?;
         let empty = Tensor::zeros(DataType::Float32, vec![0, self.width])?;
         self.run_append(ids, 0, &empty, 0, positions)
+    }
+
+    fn admit_kv_peak(&self, next: MropeCursor) -> anyhow::Result<()> {
+        let past_rows = self.cursor.kv_rows();
+        let next_rows = next.kv_rows();
+        let limit = self.options.max_peak_kv_bytes;
+        // The committed cache stays live until all replacement outputs pass validation.
+        let requested = past_rows
+            .checked_add(next_rows)
+            .and_then(|rows| rows.checked_mul(self.kv_bytes_per_row))
+            .with_context(|| {
+                format!(
+                    "windowed CPU cache peak for {past_rows} committed and {next_rows} replacement KV rows at {} bytes per row exceeds addressable memory and the {limit}-byte Host KV limit; shorten the request",
+                    self.kv_bytes_per_row
+                )
+            })?;
+        ensure!(
+            requested <= limit.get(),
+            "windowed CPU cache peak requests {requested} bytes for {past_rows} committed and {next_rows} replacement KV rows, exceeding the {limit}-byte Host KV limit; shorten the text or use a smaller image"
+        );
+        Ok(())
     }
 
     fn validate_ids(&self, ids: &[i64]) -> anyhow::Result<()> {
