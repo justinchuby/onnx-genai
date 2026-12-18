@@ -28,6 +28,7 @@ pub mod planar_block_quant;
 pub mod sparse_kv_gather;
 #[cfg(test)]
 mod testutil;
+pub mod unique;
 
 pub mod ops {
     //! Canonical registry descriptors and registration helpers for common

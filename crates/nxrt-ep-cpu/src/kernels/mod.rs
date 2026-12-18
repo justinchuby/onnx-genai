@@ -27,8 +27,8 @@ use nxrt_ep_api::tensor::host::{
     to_dense_i64, write_dense_bytes, write_dense_f32,
 };
 use nxrt_ep_api::{EpError, OpKey, OpRegistry, Result, TensorMut, TensorView};
-use nxrt_ir::DataType;
 use nxrt_ir::opset26::{BIT_CAST_TYPES, CUM_PROD_TYPES};
+use nxrt_ir::{DataType, try_resolve_axis};
 
 use crate::strided::numel;
 
@@ -892,7 +892,6 @@ pub mod text;
 pub mod transpose;
 mod typed_workspace;
 pub mod unary_math;
-pub mod unique;
 pub mod unsqueeze;
 pub mod varlen_attention;
 pub mod weight_transpose;
@@ -2032,7 +2031,7 @@ pub(crate) fn build_cpu_registry_with_resources(
     rec.register(
         OpKey::new("Unique", "", 11),
         nxrt_ep_api::WorkspacePlanning::None,
-        Box::new(unique::UniqueFactory),
+        Box::new(nxrt_ep_ops::unique::UniqueFactory),
     );
     for version in [13, 22] {
         rec.register(
@@ -2884,18 +2883,6 @@ pub(super) fn outputs_actually_overlap(a: &TensorMut, b: &TensorMut) -> bool {
     false
 }
 
-/// Normalize a signed ONNX axis against `rank` without overflowing on `i64::MIN`.
-#[inline]
-pub(super) fn try_resolve_axis(raw: i64, rank: usize) -> Option<usize> {
-    let rank_i64 = i64::try_from(rank).ok()?;
-    let normalized = if raw < 0 {
-        raw.checked_add(rank_i64)?
-    } else {
-        raw
-    };
-    usize::try_from(normalized).ok().filter(|&a| a < rank)
-}
-
 /// Normalize a signed ONNX axis against `rank`, returning an actionable error
 /// naming `op`, `raw`, and the valid range `[-rank, rank)`.
 #[inline]
@@ -3587,6 +3574,54 @@ pub(crate) mod testutil {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn unique_bfloat16_admission_starts_at_opset_28() {
+        use super::testutil::Owned;
+        use nxrt_ep_api::{ExecutionProvider, resources::KernelExecutionContext};
+        use nxrt_ir::{DataType, Node, NodeId, TensorLayout, ValueId, static_shape};
+
+        let provider = crate::provider::CpuExecutionProvider::new().unwrap();
+        let node = Node::new(
+            NodeId(0),
+            "Unique",
+            vec![Some(ValueId(0))],
+            vec![ValueId(1)],
+        );
+        let input = Owned::zeros(DataType::BFloat16, &[2]);
+        for opset in [27, 28] {
+            let claim = provider.supports_op(
+                &node,
+                opset,
+                &[static_shape([2])],
+                &[DataType::BFloat16],
+                &[TensorLayout::contiguous()],
+            );
+            let output = provider
+                .get_kernel(&node, &[vec![2]], opset)
+                .unwrap()
+                .execute_kernel_sized(
+                    &[input.view()],
+                    &[true],
+                    KernelExecutionContext::new(None, None),
+                );
+            if opset == 27 {
+                assert!(claim.reason().unwrap().contains("requires opset 28"));
+                assert!(
+                    output
+                        .unwrap_err()
+                        .to_string()
+                        .contains("requires opset 28")
+                );
+            } else {
+                assert!(claim.is_supported(), "{claim:?}");
+                let output = output.unwrap();
+                let y = output[0].as_ref().unwrap();
+                assert_eq!(y.dtype, DataType::BFloat16);
+                assert_eq!(y.shape, [1]);
+            }
+        }
+    }
 
     #[test]
     fn dsa_index_select_advertises_exact_mixed_edge_dtypes() {
