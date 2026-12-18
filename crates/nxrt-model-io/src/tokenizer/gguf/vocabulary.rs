@@ -979,39 +979,19 @@ fn load_wordpiece(facts: &Facts<'_>, origin: &str) -> Result<super::LoadedGgufTo
                     .into(),
             )
         })?;
-    // Upstream llama.cpp BERT conversion exports word-start pieces with leading
-    // `▁` (U+2581) and strips `##` from continuation pieces. Detect that layout
-    // and map back into Hugging Face WordPiece spellings while preserving exact
-    // token IDs (retaining the last ID for duplicate spellings per llama.cpp).
+    // Keep GGUF word starts and continuations in their original spelling.
+    // Translating them to HF keys loses the initial space, exposes "##" in
+    // standalone decodes and can map two distinct rows to the same key.
     let uses_gguf_phantom_space = tokens.iter().zip(types.iter().copied()).any(|(t, k)| {
         k == crate::TokenEventKind::Normal && t.starts_with('▁') && t.len() > '▁'.len_utf8()
     });
-    let mut vocab = BTreeMap::<String, usize>::new();
-    let mut unk_token = String::new();
-    for (id, (token, kind)) in tokens.iter().zip(types.iter().copied()).enumerate() {
-        let piece = if uses_gguf_phantom_space && kind == crate::TokenEventKind::Normal {
-            match token.strip_prefix('▁') {
-                Some("") => token.as_ref().to_owned(),
-                Some(word) => word.to_owned(),
-                None => format!("##{token}"),
-            }
-        } else {
-            token.as_ref().to_owned()
-        };
-        // With no token_type table the unknown row may be a continuation.
-        // Resolve the fallback by the same key as the actual trie entry.
-        if id == unk_id {
-            unk_token.clone_from(&piece);
-        }
-        if let Some(previous) = vocab.insert(piece, id)
-            && tokens[previous] != *token
-        {
-            return Err(error(format!(
-                "GGUF WordPiece token IDs {previous} and {id} collide after conversion; provide distinct word-start and continuation spellings"
-            )));
-        }
-    }
-    if vocab.get(&unk_token) != Some(&unk_id) {
+    let unk_token = tokens[unk_id].as_ref();
+    let vocab: BTreeMap<String, usize> = tokens
+        .iter()
+        .enumerate()
+        .map(|(id, token)| (token.as_ref().to_owned(), id))
+        .collect();
+    if vocab.get(unk_token) != Some(&unk_id) {
         return Err(error(format!(
             "GGUF WordPiece unknown_token_id {unk_id} is shadowed by another entry for {unk_token:?}; provide a distinct unknown-token spelling"
         )));
@@ -1112,23 +1092,46 @@ fn load_wordpiece(facts: &Facts<'_>, origin: &str) -> Result<super::LoadedGgufTo
         {"type":"BertNormalizer", "clean_text":false, "handle_chinese_chars":true,
          "strip_accents":false, "lowercase":false}
     ]});
+    let mut splits = vec![
+        json!({"type":"WhitespaceSplit"}),
+        json!({"type":"Split", "pattern":{"Regex":r"[[:punct:][\p{P}&&\p{Age=15.1}]]"},
+            "behavior":"Isolated", "invert":false}),
+    ];
+    let clean_spaces = flag(facts, "tokenizer.ggml.clean_spaces", true)?;
+    let decoder = if uses_gguf_phantom_space {
+        splits.push(json!({"type": "GgufWordStart"}));
+        let mut decoders = vec![
+            json!({"type":"Metaspace","replacement":"▁","prepend_scheme":"never"}),
+            json!({"type":"Fuse"}),
+        ];
+        if flag(facts, "tokenizer.ggml.add_space_prefix", false)? {
+            decoders.push(json!({"type":"Strip","content":" ","start":1,"stop":0}));
+        }
+        if clean_spaces {
+            // llama.cpp cleans punctuation and apostrophes after joining the pieces.
+            decoders.extend([
+                json!({"type":"Replace","pattern":{"Regex":" (?=[?!.,])"},"content":""}),
+                json!({"type":"Replace","pattern":{"String":" ' "},"content":"'"}),
+                json!({"type":"Replace","pattern":{"Regex":" '(?=s|m|re|ve)"},"content":"'"}),
+            ]);
+        }
+        json!({"type":"Sequence","decoders":decoders})
+    } else {
+        json!({"type":"WordPiece","prefix":"##","cleanup":clean_spaces})
+    };
     let document = WordPieceDocument {
         version: "1.0",
         truncation: (),
         padding: (),
         added_tokens: added,
         normalizer,
-        pre_tokenizer: json!({"type":"Sequence","pretokenizers":[
-            {"type":"WhitespaceSplit"},
-            {"type":"Split", "pattern":{"Regex":r"[[:punct:][\p{P}&&\p{Age=15.1}]]"},
-                "behavior":"Isolated", "invert":false}
-        ]}),
+        pre_tokenizer: json!({"type":"Sequence","pretokenizers":splits}),
         post_processor,
-        decoder: json!({"type": "WordPiece", "prefix": "##", "cleanup": true}),
+        decoder,
         model: WordPieceModel {
             kind: "WordPiece",
-            unk_token: &unk_token,
-            continuing_subword_prefix: "##",
+            unk_token,
+            continuing_subword_prefix: if uses_gguf_phantom_space { "" } else { "##" },
             // llama.cpp bounds the candidate piece length, not the word length.
             max_input_chars_per_word: (!uses_gguf_phantom_space).then_some(100),
             vocab,

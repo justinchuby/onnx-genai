@@ -518,6 +518,8 @@ mod tests {
             assert_eq!(tokenizer.encode("a").unwrap(), [1 - unknown]);
             assert_eq!(tokenizer.encode("missing").unwrap(), [unknown]);
             assert_eq!(tokenizer.encode("ba").unwrap(), [2, unknown]);
+            assert_eq!(tokenizer.decode(&[unknown]).unwrap(), "a");
+            assert_eq!(tokenizer.decode(&[2, unknown]).unwrap(), " ba");
             let long = format!("b{}", "a".repeat(100));
             let mut expected = vec![unknown; 101];
             expected[0] = 2;
@@ -526,10 +528,15 @@ mod tests {
     }
 
     #[test]
-    fn wordpiece_normalization_rejects_ambiguous_converted_ids() {
+    fn wordpiece_normalization_preserves_distinct_spellings() {
         for tokens in [["▁##a", "a"], ["a", "▁##a"]] {
-            let err = wordpiece_fixture(&tokens, 0).unwrap_err();
-            assert!(err.to_string().contains("IDs 0 and 1 collide"), "{err}");
+            let prepared = wordpiece_fixture(&tokens, 0).unwrap();
+            for (id, token) in tokens.iter().enumerate() {
+                assert_eq!(
+                    prepared.tokenizer.decode(&[id as u32]).unwrap(),
+                    token.replace('▁', " ")
+                );
+            }
         }
         let err = wordpiece_fixture(&["a", "a", "▁b"], 0).unwrap_err();
         assert!(err.to_string().contains("unknown_token_id 0"), "{err}");

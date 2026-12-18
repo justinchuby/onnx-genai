@@ -171,6 +171,30 @@ fn gguf_matches_llama_cpp_vocabulary_vectors() -> anyhow::Result<()> {
             runtime.token_id_inventory(),
             "{name}"
         );
+        // llama_detokenize, length-prefixed UTF-8 bytes (u32 LE).
+        // Single IDs keep specials. For random sequences, skip then keep.
+        let add_text = |hash: &mut Sha256, text: &str| {
+            hash.update(u32::try_from(text.len()).unwrap().to_le_bytes());
+            hash.update(text.as_bytes());
+        };
+        if name == "bert-bge" {
+            let mut pieces = Sha256::new();
+            for id in 0..30_522 {
+                let text = runtime.decode_with_special_tokens(&[id])?;
+                assert_eq!(
+                    restored.decode_with_special_tokens(&[id])?,
+                    text,
+                    "{name} id={id}"
+                );
+                add_text(&mut pieces, &text);
+            }
+            assert_eq!(
+                format!("{:x}", pieces.finalize()),
+                "8ad0660f6ac0d1a44c226e611105fe3ee117ed72747f4d419fbf7aca67d45886",
+                "single-token BERT pieces differ from llama_detokenize"
+            );
+        }
+        let mut decoded = Sha256::new();
         let mut digest = Sha256::new();
         let mut rng = fastrand::Rng::with_seed(0x9ef3_ba78);
         for case in 0..1024 {
@@ -192,10 +216,24 @@ fn gguf_matches_llama_cpp_vocabulary_vectors() -> anyhow::Result<()> {
                 ids,
                 "{name} {case} {text:?}"
             );
+            let skipped = runtime.decode(&ids)?;
+            let kept = runtime.decode_with_special_tokens(&ids)?;
+            assert_eq!(restored.decode(&ids)?, skipped, "{name} {case} {text:?}");
             assert_eq!(
-                restored.decode(&ids)?,
-                runtime.decode(&ids)?,
+                restored.decode_with_special_tokens(&ids)?,
+                kept,
                 "{name} {case} {text:?}"
+            );
+            if name == "bert-bge" {
+                add_text(&mut decoded, &skipped);
+                add_text(&mut decoded, &kept);
+            }
+        }
+        if name == "bert-bge" {
+            assert_eq!(
+                format!("{:x}", decoded.finalize()),
+                "c061acdd42986b2057b4d902a3319e6de1e313dc13ff9ad4dfde9ecfcd00a837",
+                "seeded BERT sequence decodes differ from llama_detokenize"
             );
         }
         assert_eq!(

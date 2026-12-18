@@ -20,6 +20,7 @@ enum Stage {
     Prefix(String),
     Split(Arc<fancy_regex::Regex>, String, bool),
     PrefixSpace,
+    GgufWordStart,
     ByteLevel,
     Metaspace {
         symbol: char,
@@ -90,6 +91,13 @@ impl Stages {
                                 .into_iter()
                                 .map(|s| part[s.start as usize..s.end as usize].to_owned()),
                         );
+                    }
+                    Stage::GgufWordStart => {
+                        // A literal U+2581 in the input is still part of the word.
+                        if !raw {
+                            part.insert(0, '▁');
+                        }
+                        next.push(part);
                     }
                     Stage::PrefixSpace => {
                         if !raw && !part.starts_with(' ') {
@@ -178,6 +186,7 @@ fn compile(doc: &Value, normalizer: bool, out: &mut Vec<Stage>) -> Result<()> {
             serde_json::from_value(doc["pattern"].clone())?,
             serde_json::from_value(doc["content"].clone())?,
         )?),
+        (false, Some("GgufWordStart")) => Stage::GgufWordStart,
         (false, Some("ByteLevel")) => {
             let prefix = doc["add_prefix_space"] != false;
             if prefix {
