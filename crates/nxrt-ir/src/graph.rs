@@ -1173,6 +1173,15 @@ impl Graph {
         }
     }
 
+    /// Whether this exact live node carries a required artifact from this graph's issuer.
+    pub fn owns_required_runtime_artifact(&self, node: &Node) -> bool {
+        self.runtime_artifact_issuer.as_ref().is_some_and(|issuer| {
+            self.try_node(node.id()).is_some_and(|live| {
+                std::ptr::eq(live, node) && live.required_runtime_artifact_is_bound_to(issuer)
+            })
+        })
+    }
+
     /// Remove a node, disconnecting its edges. Output values left with no
     /// consumers (and not graph I/O or initializers) are deleted.
     pub fn remove_node(&mut self, id: NodeId) {

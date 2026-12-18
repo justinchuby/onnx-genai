@@ -1104,7 +1104,7 @@ impl PluginExecutionPlan {
         check_status(library_path, "OrtEp.GetCapability", status)?;
         support.exclude_runtime_artifacts(graph)?;
         if device_contract.is_some()
-            && !graph.initializers().is_empty()
+            && !device::referenced_initializers(graph).is_empty()
             && !support.owns_initializers_for_complete_claim()
         {
             return Err(device::kernel_error(
@@ -1144,23 +1144,7 @@ impl PluginExecutionPlan {
             Vec::new()
         };
         if device_contract.is_some() {
-            for claim in &mut claims {
-                claim
-                    .input_values
-                    .retain(|id| !graph.initializers().contains_key(id));
-            }
-        }
-        if device_contract.is_some()
-            && (claims.len() != 1
-                || claims[0].node_ids.len() != graph.nodes().len()
-                || claims[0].node_ids.iter().copied().collect::<HashSet<_>>()
-                    != graph.nodes().keys().collect::<HashSet<_>>()
-                || claims[0].input_values != graph.inputs()
-                || claims[0].output_values != graph.outputs())
-        {
-            return Err(device::kernel_error(
-                "the plugin did not claim the complete graph with the same I/O order; select a complete device claim without CPU fallback",
-            ));
+            device::canonicalize_complete_claim(graph, &mut claims)?;
         }
         if claims.is_empty() {
             if requirement == PluginClaimRequirement::AllowNoNodes
