@@ -108,3 +108,118 @@ fn matmul_binds_caller_owned_device_output() {
         .unwrap();
     assert_eq!(readback.as_slice(), bytes(&[58., -8., 83., -54.]));
 }
+
+#[test]
+#[ignore = "requires a visible Linux ROCm GPU and HIPRTC under /opt/rocm"]
+fn attention_writes_every_output_lane_with_resident_past() {
+    use nxrt_ir::{Attribute, compute_contiguous_strides};
+
+    let provider = AmdGpuExecutionProvider::load(Path::new("/opt/rocm/lib"), 0).unwrap();
+    let device = provider.device_id();
+    let mut node = Node::new(
+        NodeId(0),
+        "Attention",
+        vec![
+            Some(ValueId(0)),
+            Some(ValueId(1)),
+            Some(ValueId(2)),
+            None,
+            Some(ValueId(3)),
+            Some(ValueId(4)),
+        ],
+        vec![ValueId(5), ValueId(6), ValueId(7)],
+    );
+    node.attributes.extend([
+        ("is_causal".into(), Attribute::Int(1)),
+        ("q_num_heads".into(), Attribute::Int(2)),
+        ("kv_num_heads".into(), Attribute::Int(1)),
+    ]);
+    let widths = 129;
+    let shapes = [
+        vec![1, 2, 2],
+        vec![1, 2, 1],
+        vec![1, 2, widths],
+        vec![],
+        vec![1, 1, 1, 1],
+        vec![1, 1, 1, widths],
+    ];
+    let target_shapes = [
+        vec![1, 2, 2 * widths],
+        vec![1, 1, 3, 1],
+        vec![1, 1, 3, widths],
+    ];
+    let input_strides = shapes
+        .each_ref()
+        .map(|shape| compute_contiguous_strides(shape).unwrap());
+    let output_strides = target_shapes
+        .each_ref()
+        .map(|shape| compute_contiguous_strides(shape).unwrap());
+    let upload = |values: &[f32]| {
+        let host = bytes(values);
+        let mut buffer = TestBuffer {
+            provider: &provider,
+            buffer: Some(provider.allocate(host.len(), 64).unwrap()),
+        };
+        provider
+            .copy_from_host(&host, buffer.buffer.as_mut().unwrap())
+            .unwrap();
+        buffer
+    };
+    let q = upload(&[0.; 4]);
+    let k = upload(&[11., 13.]);
+    let v = upload(&[vec![3.; widths], vec![7.; widths]].concat());
+    let pk = upload(&[7.]);
+    let pv = upload(&vec![-1.; widths]);
+    let mut storage = target_shapes
+        .each_ref()
+        .map(|shape| upload(&vec![f32::NAN; shape.iter().product()]));
+    let input = |slot: usize, buffer: &TestBuffer<'_>| {
+        TensorView::new(
+            DevicePtr(buffer.buffer.as_ref().unwrap().as_ptr()),
+            DataType::Float32,
+            &shapes[slot],
+            &input_strides[slot],
+            device,
+        )
+    };
+    let kernel = provider.get_kernel(&node, &shapes, ONNX_OPSET).unwrap();
+    let [y, present_k, present_v] = &mut storage;
+    let mut outputs = [y, present_k, present_v]
+        .into_iter()
+        .enumerate()
+        .map(|(slot, buffer)| {
+            TensorMut::new(
+                DevicePtrMut(buffer.buffer.as_mut().unwrap().as_mut_ptr()),
+                DataType::Float32,
+                &target_shapes[slot],
+                &output_strides[slot],
+                device,
+            )
+        })
+        .collect::<Vec<_>>();
+    kernel
+        .execute(
+            &[
+                input(0, &q),
+                input(1, &k),
+                input(2, &v),
+                TensorView::absent(DataType::Float32),
+                input(4, &pk),
+                input(5, &pv),
+            ],
+            &mut outputs,
+        )
+        .unwrap();
+    let expected = [
+        [vec![1.; 2 * widths], vec![3.; 2 * widths]].concat(),
+        vec![7., 11., 13.],
+        [vec![-1.; widths], vec![3.; widths], vec![7.; widths]].concat(),
+    ];
+    for (buffer, want) in storage.iter().zip(expected) {
+        let mut actual = vec![0; want.len() * 4];
+        provider
+            .copy_to_host(buffer.buffer.as_ref().unwrap(), &mut actual)
+            .unwrap();
+        assert_eq!(actual, bytes(&want));
+    }
+}

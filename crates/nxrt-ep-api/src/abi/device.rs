@@ -815,13 +815,13 @@ impl PartitionTemplate {
         let mut producers = HashMap::new();
         for id in order {
             let node = graph.node(id);
+            // Omitted optional slots have no storage or dependency. Keep the
+            // positions in the plugin graph, but only validate actual edges.
             if node.has_runtime_artifact()
-                || node.inputs().iter().any(|input| {
-                    input.is_none_or(|value| {
-                        !inputs.contains(&value)
-                            && !constants.contains(&value)
-                            && !producers.contains_key(&value)
-                    })
+                || node.input_values().any(|value| {
+                    !inputs.contains(&value)
+                        && !constants.contains(&value)
+                        && !producers.contains_key(&value)
                 })
             {
                 return Err(kernel_error(format!(
@@ -2099,6 +2099,9 @@ mod tests {
                 if !status.is_null() {
                     return status;
                 }
+                if info.addr() == 4 {
+                    return status_error("fake Compute failed with unproven completion");
+                }
                 if count == 2 && info.addr() != 2 {
                     let mut second = ptr::null_mut();
                     let extent = [if info.addr() == 3 { 2_i64 } else { 1 }];
@@ -2439,9 +2442,14 @@ mod tests {
                 .load(std::sync::atomic::Ordering::Relaxed),
             0
         );
-        for (mode, expected) in [
-            (2, "did not acquire output 1"),
-            (3, "requested shape differs"),
+        for (mode, expected, transaction) in [
+            (
+                2,
+                "did not acquire output 1",
+                DeviceTransaction::Quarantined,
+            ),
+            (3, "requested shape differs", DeviceTransaction::Idle),
+            (4, "unproven completion", DeviceTransaction::Quarantined),
         ] {
             let runtime = Arc::new(runtime(&mut factory, &mut ep, boundary()));
             let kernel = super::super::PluginCompiledKernel {
@@ -2457,7 +2465,7 @@ mod tests {
             assert!(error.contains(expected), "{error}");
             assert_eq!(
                 *runtime.device.as_ref().unwrap().transaction.lock().unwrap(),
-                DeviceTransaction::Quarantined
+                transaction
             );
             assert_eq!(
                 kernel
@@ -2785,6 +2793,17 @@ mod tests {
         };
         let runtime = make_runtime();
         let other_runtime = make_runtime();
+        let mut no_stream = HostKernelContext::device(vec![], vec![]);
+        let failure = compute_and_flush(&mut no_stream, &runtime, 0, |_| unsafe {
+            host::host_create_status(ort::ORT_INVALID_ARGUMENT, c"invalid index".as_ptr())
+        })
+        .expect_err("an invalid argument without a stream cannot prove completion");
+        assert!(!failure.completed);
+        let mut transaction = DeviceTransaction::Idle;
+        let error = quarantine_submission(&mut transaction, no_stream, failure.error);
+        assert_eq!(transaction, DeviceTransaction::Quarantined);
+        assert!(error.to_string().contains("invalid index"));
+
         for (fail, invalid) in [(false, false), (true, false), (false, true), (true, true)] {
             let released = Arc::new(AtomicBool::new(false));
             let raw = Box::into_raw(Box::new(FakeStream {
@@ -2876,7 +2895,7 @@ mod tests {
             });
             if fail {
                 let mut quarantined = DeviceTransaction::Idle;
-                let failure = result.err().expect("failed fence must reject completion");
+                let failure = result.expect_err("failed fence must reject completion");
                 assert!(!failure.completed);
                 let error = quarantine_submission(&mut quarantined, context, failure.error);
                 assert_eq!(quarantined, DeviceTransaction::Quarantined);
@@ -2887,7 +2906,7 @@ mod tests {
                 assert!(!released.load(Ordering::Acquire));
             } else {
                 if invalid {
-                    let failure = result.err().expect("bad input must not publish an output");
+                    let failure = result.expect_err("bad input must not publish an output");
                     assert!(failure.completed);
                     assert!(failure.error.to_string().contains("invalid index"));
                 } else {
@@ -3238,6 +3257,68 @@ mod tests {
                 Err(error) if error.to_string().contains("empty or oversized")
             ));
         }
+    }
+
+    #[test]
+    fn device_attention_boundary_accepts_absent_mask_for_empty_and_growing_kv() {
+        use nxrt_ir::{Node, NodeId, static_shape};
+        let mut graph = Graph::new();
+        graph.set_opset_import("", 29);
+        let sequence = graph.intern_symbol("sequence");
+        let past = graph.intern_symbol("past");
+        let present = graph.intern_symbol("present");
+        let sequence_shape =
+            |width| vec![Dim::Static(1), Dim::Symbolic(sequence), Dim::Static(width)];
+        let kv_shape = |extent| {
+            vec![
+                Dim::Static(1),
+                Dim::Static(3),
+                Dim::Symbolic(extent),
+                Dim::Static(64),
+            ]
+        };
+        let q = graph.create_named_value("q", DataType::Float32, sequence_shape(576));
+        let k = graph.create_named_value("k", DataType::Float32, sequence_shape(192));
+        let v = graph.create_named_value("v", DataType::Float32, sequence_shape(192));
+        let past_k = graph.create_named_value("past_k", DataType::Float32, kv_shape(past));
+        let past_v = graph.create_named_value("past_v", DataType::Float32, kv_shape(past));
+        let y = graph.create_named_value("y", DataType::Float32, sequence_shape(576));
+        let present_k = graph.create_named_value("present_k", DataType::Float32, kv_shape(present));
+        let present_v = graph.create_named_value("present_v", DataType::Float32, kv_shape(present));
+        let mask =
+            graph.create_named_value("unbound_mask", DataType::Bool, static_shape([1, 1, 1, 1]));
+        graph.set_inputs(vec![q, k, v, past_k, past_v]);
+        graph.set_outputs(vec![y, present_k, present_v]);
+        let node = |mask| {
+            Node::new(
+                NodeId(0),
+                "Attention",
+                vec![Some(q), Some(k), Some(v), mask, Some(past_k), Some(past_v)],
+                vec![y, present_k, present_v],
+            )
+        };
+        graph.insert_node(node(None));
+        let template = PartitionTemplate::new(&graph).unwrap();
+        for (s, p, t) in [(3, 0, 3), (1, 3, 4)] {
+            let resolved = template
+                .resolve(
+                    &HashMap::from([(sequence, s), (past, p), (present, t)]),
+                    true,
+                )
+                .unwrap();
+            assert_eq!(resolved.input_count(), 5);
+            assert_eq!(resolved.output_count(), 3);
+            assert_eq!(resolved.inputs[3].shape, [1, 3, p, 64]);
+            assert_eq!(resolved.inputs[4].shape, [1, 3, p, 64]);
+            assert_eq!(resolved.outputs[0].shape, [1, s, 576]);
+            assert_eq!(resolved.outputs[1].shape, [1, 3, t, 64]);
+            assert_eq!(resolved.outputs[2].shape, [1, 3, t, 64]);
+        }
+        graph.replace_node(NodeId(0), node(Some(mask)));
+        assert!(matches!(
+            PartitionTemplate::new(&graph),
+            Err(error) if error.to_string().contains("outside the explicit Device partition")
+        ));
     }
 
     #[test]

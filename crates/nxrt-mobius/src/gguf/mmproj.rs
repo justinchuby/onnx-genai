@@ -76,6 +76,7 @@ const SUPPORTED_VISION_PROJECTORS: &[&str] = &[
 const SUPPORTED_AUDIO_PROJECTORS: &[&str] = &[
     "whisper",
     "ultravox",
+    "qwen2a",
     "qwen3a",
     "gemma3na",
     "gemma4a",
@@ -117,6 +118,14 @@ impl ProjectorRole {
     }
 
     fn resolve<'a>(self, index: &GgufIndex<'a>) -> Result<Option<&'a str>> {
+        self.resolve_selector(index, false)
+    }
+
+    fn resolve_selector<'a>(
+        self,
+        index: &GgufIndex<'a>,
+        preprocessed_qwen2a: bool,
+    ) -> Result<Option<&'a str>> {
         const SHARED: &str = "clip.projector_type";
         let key = self.key();
         let selected = index
@@ -146,9 +155,9 @@ impl ProjectorRole {
             }
             (name, _) => name,
         };
-        if matches!(self, Self::Audio) && resolved == "qwen2a" {
+        if matches!(self, Self::Audio) && resolved == "qwen2a" && !preprocessed_qwen2a {
             return Err(MobiusError::InvalidArgument(format!(
-                "mmproj {field}={name:?} selects Qwen2A audio, which requires the a.conv1d.1/2 stem, stride-2 average pooling and matching feature counts; this importer does not lower that contract. Use a runtime supporting Qwen2A audio or select a supported companion"
+                "mmproj {field}={name:?} selects Qwen2A audio, which requires the a.conv1d.1/2 stem, stride-2 average pooling and exact feature counts; automatic companion admission does not yet bind that request geometry. Use the fixed-mel projector task or select a supported serving companion"
             )));
         }
         if !supported.contains(&resolved) {
@@ -157,6 +166,16 @@ impl ProjectorRole {
             )));
         }
         Ok(Some(resolved))
+    }
+
+    pub(super) fn require_preprocessed_qwen2a(index: &GgufIndex<'_>) -> Result<()> {
+        let declared = Self::Audio.resolve_selector(index, true)?;
+        if declared != Some("qwen2a") {
+            return Err(MobiusError::InvalidArgument(format!(
+                "fixed-mel Qwen2A projector requires a declared Qwen2A audio role, got {declared:?}; select the matching original companion"
+            )));
+        }
+        Ok(())
     }
 
     pub(super) fn require<'a>(self, index: &GgufIndex<'a>) -> Result<&'a str> {

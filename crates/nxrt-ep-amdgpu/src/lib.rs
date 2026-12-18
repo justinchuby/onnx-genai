@@ -1,6 +1,8 @@
 //! Native AMD GPU execution through HIP and MIGraphX on Linux.
 
 #[cfg(target_os = "linux")]
+mod attention;
+#[cfg(target_os = "linux")]
 mod ffi;
 #[cfg(target_os = "linux")]
 mod hip;
@@ -11,11 +13,13 @@ mod matmul;
 #[cfg(target_os = "linux")]
 mod migraphx;
 #[cfg(target_os = "linux")]
+mod packed_get_rows;
+#[cfg(target_os = "linux")]
 mod provider;
 #[cfg(target_os = "linux")]
-mod q8_get_rows;
-#[cfg(target_os = "linux")]
 mod q8_projection;
+#[cfg(target_os = "linux")]
+mod rms_norm;
 
 #[cfg(target_os = "linux")]
 pub use provider::AmdGpuExecutionProvider;
@@ -29,13 +33,15 @@ pub const ONNX_OPSET: u64 = 29;
 pub fn is_stateless_kernel(kernel: &dyn nxrt_ep_api::Kernel) -> bool {
     kernel.as_any().is::<matmul::MatMul>()
         || kernel.as_any().is::<q8_projection::Projection>()
-        || kernel.as_any().is::<q8_get_rows::GetRows>()
+        || kernel.as_any().is::<packed_get_rows::GetRows>()
+        || kernel.as_any().is::<attention::Attention>()
+        || kernel.as_any().is::<rms_norm::RmsNorm>()
 }
 
 #[cfg(target_os = "linux")]
 enum PackedGeometry {
     Projection(q8_projection::Q8Geometry),
-    GetRows(q8_get_rows::Geometry),
+    GetRows(packed_get_rows::Geometry),
 }
 
 #[cfg(target_os = "linux")]
@@ -52,7 +58,7 @@ impl PackedGeometry {
                 && matches!(node.outputs(), [Some(_)])
                 && let Some(VerifiedGgufOp::PackedGetRows(spec)) = verified
             {
-                return q8_get_rows::Geometry::from_spec(spec).map(Self::GetRows);
+                return packed_get_rows::Geometry::from_spec(spec).map(Self::GetRows);
             }
             return Err(nxrt_ep_api::EpError::KernelFailed(format!(
                 "AMD GPU node '{}' requires a verified canonical opset-1 pkg.gguf GetRows call with packed table, IDs, and one result on an opset-29 model",

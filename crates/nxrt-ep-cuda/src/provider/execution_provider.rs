@@ -1,13 +1,8 @@
 use super::*;
-use crate::{CUDA_DOMAIN, optimizer::CudaRewriteTarget};
-
-fn is_private_epilogue(node: &Node) -> bool {
-    node.domain() == CUDA_DOMAIN
-        && matches!(
-            node.op_type.as_str(),
-            "BiasGelu" | "FastGelu" | "FusedMatMulBias" | "FusedGemm"
-        )
-}
+use crate::{
+    CUDA_DOMAIN,
+    optimizer::{CudaRewriteTarget, StandaloneCudaRewrite},
+};
 
 fn specialized_opset(node: &Node) -> u64 {
     if node.domain().is_empty() { 29 } else { 1 }
@@ -506,9 +501,16 @@ impl ExecutionProvider for CudaExecutionProvider {
         }
         if matches!(op.op_type.as_str(), "FusedMatMulBias" | "FusedGemm")
             && matches!(op.domain(), "com.microsoft" | CUDA_DOMAIN)
-            && let Some(reason) = crate::kernels::fused_gemm::unsupported_reason(op, shapes)
         {
-            return KernelMatch::unsupported(reason);
+            if op.domain() == CUDA_DOMAIN && input_dtypes != [DataType::Float32; 3] {
+                deny!(
+                    "{}: recovered CUDA GEMM epilogues require three Float32 inputs, got {input_dtypes:?}; keep narrow inputs on standard ONNX MatMul and Add",
+                    op.op_type
+                );
+            }
+            if let Some(reason) = crate::kernels::fused_gemm::unsupported_reason(op, shapes) {
+                return KernelMatch::unsupported(reason);
+            }
         }
         if op.op_type == "Einsum"
             && (op.domain().is_empty() || op.domain() == "ai.onnx")
@@ -532,7 +534,7 @@ impl ExecutionProvider for CudaExecutionProvider {
         {
             return KernelMatch::unsupported(reason);
         }
-        if let Err(error) = self.validate_execution_surface(op) {
+        if let Err(error) = self.validate_execution_surface(op, opset) {
             return KernelMatch::unsupported(error.to_string());
         }
         if op.op_type == "DFT"
@@ -912,13 +914,13 @@ impl ExecutionProvider for CudaExecutionProvider {
         ) {
             return Ok(Vec::new());
         }
-        // Only unresolved outputs need the graph-kernel shape hook. Static
-        // outputs keep the ordinary per-op dispatch and workspace policy.
+        // Private rewrites have no shared shape rules. Dispatch unresolved
+        // outputs through the kernel's metadata sizing hook.
         Ok(graph
             .nodes()
             .iter()
             .filter_map(|(id, node)| {
-                if !is_private_epilogue(node)
+                if !StandaloneCudaRewrite::matches(node)
                     || node.output_values().all(|value| {
                         graph
                             .value(value)
@@ -949,12 +951,26 @@ impl ExecutionProvider for CudaExecutionProvider {
         shapes: &[Vec<usize>],
         opset: u64,
     ) -> Result<Box<dyn Kernel>> {
-        if !is_private_epilogue(request.node) {
+        StandaloneCudaRewrite::validate(request.node)?;
+        if !StandaloneCudaRewrite::matches(request.node) {
             return Err(EpError::NoEpForOp {
                 domain: request.node.domain().to_owned(),
                 op_type: request.node.op_type.clone(),
                 opset,
             });
+        }
+        if !request
+            .graph
+            .try_node(request.node.id())
+            .is_some_and(|node| std::ptr::eq(node, request.node))
+            || request.inputs != request.node.inputs()
+            || request.graph.effective_opset(request.node) != Some(opset)
+        {
+            return Err(EpError::KernelFailed(format!(
+                "cuda_ep: {}::{} graph kernel must use the exact rewritten node, ordered inputs and opset from its preparation graph; rebuild the kernel from that graph",
+                request.node.domain(),
+                request.node.op_type,
+            )));
         }
         self.get_kernel(request.node, shapes, opset)
     }

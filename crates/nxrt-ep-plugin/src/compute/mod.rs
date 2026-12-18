@@ -31,7 +31,9 @@ use nxrt_ep_api::{HostToDeviceCopier, WorkspaceContextKey, WorkspaceContextReade
 use nxrt_ir::{DataType, DeviceId};
 use nxrt_ort_sys as ort;
 
-use crate::kernel_ctx::{CachedConstantInput, allocate_output, read_inputs_into_with_cache};
+use crate::kernel_ctx::{
+    CachedConstantInput, OutputAllocationError, allocate_output, read_inputs_into_with_cache,
+};
 use crate::status::{fail_status, ok_status};
 
 mod shape_inference;
@@ -2651,9 +2653,7 @@ unsafe extern "C" fn compute_execute(
                                     )
                                 } {
                                     Ok(out) => ort_outputs.push(out),
-                                    Err(e) => {
-                                        return fail_status(&format!("Compute: {e}"));
-                                    }
+                                    Err(e) => return output_failure_status(e, &mut input_rejected),
                                 }
                                 slot_kinds.push(RoutedSlotKind::Ort);
                             }
@@ -3302,7 +3302,7 @@ unsafe extern "C" fn compute_execute(
                             owned_outputs.push(out);
                             slot_map.push(SlotKind::Ort);
                         }
-                        Err(e) => return fail_status(&format!("Compute: {e}")),
+                        Err(e) => return output_failure_status(e, &mut input_rejected),
                     }
                     ort_out_idx += 1;
                 }
@@ -3521,6 +3521,18 @@ unsafe extern "C" fn compute_execute(
         status
     }));
     result.unwrap_or_else(|_| fail_status("Compute: internal panic"))
+}
+
+fn output_failure_status(
+    error: OutputAllocationError,
+    input_rejected: &mut bool,
+) -> ort::OrtStatusPtr {
+    if error.invalid_argument {
+        *input_rejected = true;
+        crate::status::invalid_arg_status(&format!("Compute: {error}"))
+    } else {
+        fail_status(&format!("Compute: {error}"))
+    }
 }
 
 fn kernel_failure_status(

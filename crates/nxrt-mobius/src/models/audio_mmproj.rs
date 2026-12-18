@@ -23,6 +23,7 @@ pub enum AudioStem {
         conv1_bias: Option<String>,
         conv2_weight: String,
         conv2_bias: Option<String>,
+        column_bias: bool,
     },
     /// Conformer / Parakeet / Qwen3A / Gemma4A Conv2D subsampling stack + output linear.
     Conv2dSubsample {
@@ -108,6 +109,8 @@ pub struct AudioMmprojDefinition {
     pub rope_theta: Option<f32>,
     pub post_norm: Option<NormWeights>,
     pub layers: Vec<AudioLayerWeights>,
+    /// Apply a width-two, stride-two temporal average pool before final norm.
+    pub average_pool_before_post_norm: bool,
     pub projector: AudioProjector,
     pub declared_projection: Option<usize>,
     pub tensors: BTreeMap<String, TensorBinding>,
@@ -270,6 +273,7 @@ pub fn resolve(
             conv1_bias,
             conv2_weight,
             conv2_bias,
+            column_bias,
         } => {
             let s1 = shape(&d, conv1_weight)?;
             let s2 = shape(&d, conv2_weight)?;
@@ -285,12 +289,17 @@ pub fn resolve(
             )?;
             used.insert(conv1_weight.clone());
             used.insert(conv2_weight.clone());
-            if let Some(b) = conv1_bias {
-                require(b, shape(&d, b)? == [d.hidden], "conv1 bias mismatch")?;
-                used.insert(b.clone());
-            }
-            if let Some(b) = conv2_bias {
-                require(b, shape(&d, b)? == [d.hidden], "conv2 bias mismatch")?;
+            for b in [conv1_bias, conv2_bias].into_iter().flatten() {
+                let dims = shape(&d, b)?;
+                require(
+                    b,
+                    dims == [d.hidden] || (*column_bias && dims == [d.hidden, 1]),
+                    if *column_bias {
+                        "stem convolution bias must be [hidden] or [hidden, 1]"
+                    } else {
+                        "stem convolution bias must be [hidden]"
+                    },
+                )?;
                 used.insert(b.clone());
             }
         }
@@ -616,6 +625,19 @@ fn param(d: &AudioMmprojDefinition, key: &str) -> Result<Parameter> {
         .map(Parameter::new)
         .ok_or_else(|| bad(key, "validated audio parameter binding absent"))
 }
+fn whisper_conv_bias(
+    op: &mut OpBuilder<'_>,
+    d: &AudioMmprojDefinition,
+    key: &str,
+) -> Result<Value> {
+    let bias = nn::read_parameter(op, &param(d, key)?, DataType::Float32)?;
+    if shape(d, key)?.len() == 2 {
+        op.reshape_to(&bias, &[d.hidden as i64])
+    } else {
+        Ok(bias)
+    }
+}
+
 fn linear_mod(d: &AudioMmprojDefinition, w: &LinearWeights) -> Result<Linear> {
     Linear::new(
         param(d, &w.weight)?,
@@ -806,6 +828,14 @@ impl AudioMmprojModel {
     }
 
     pub fn build(&self, limits: Limits) -> Result<BuiltAudioMmproj> {
+        self.build_with_frames(limits, None)
+    }
+
+    pub(crate) fn build_with_frames(
+        &self,
+        limits: Limits,
+        mel_frames: Option<usize>,
+    ) -> Result<BuiltAudioMmproj> {
         require(
             "node bound",
             limits.max_nodes > 0,
@@ -818,11 +848,14 @@ impl AudioMmprojModel {
         let kq_scale = 1.0f32 / (head_dim as f32).sqrt();
 
         let mut graph = GraphBuilder::new(limits);
-        let frames_sym = graph.symbol("frames")?;
+        let frames_dim = match mel_frames {
+            Some(frames) => frames.into(),
+            None => graph.symbol("frames")?,
+        };
         let input = graph.input(
             "input_features",
             DataType::Float32,
-            vec![1.into(), d.n_mel.into(), frames_sym],
+            vec![1.into(), d.n_mel.into(), frames_dim],
         )?;
 
         let mut x = graph.ops().with_scope("audio/stem", |op| match &d.stem {
@@ -831,11 +864,12 @@ impl AudioMmprojModel {
                 conv1_bias,
                 conv2_weight,
                 conv2_bias,
+                ..
             } => {
                 let w1 = nn::read_parameter(op, &param(d, conv1_weight)?, DataType::Float32)?;
                 let b1 = conv1_bias
                     .as_ref()
-                    .map(|k| nn::read_parameter(op, &param(d, k)?, DataType::Float32))
+                    .map(|key| whisper_conv_bias(op, d, key))
                     .transpose()?;
                 let k1 = shape(d, conv1_weight)?[2] as i64;
                 let p1 = (k1 - 1) / 2;
@@ -855,7 +889,7 @@ impl AudioMmprojModel {
                 let w2 = nn::read_parameter(op, &param(d, conv2_weight)?, DataType::Float32)?;
                 let b2 = conv2_bias
                     .as_ref()
-                    .map(|k| nn::read_parameter(op, &param(d, k)?, DataType::Float32))
+                    .map(|key| whisper_conv_bias(op, d, key))
                     .transpose()?;
                 let k2 = shape(d, conv2_weight)?[2] as i64;
                 let p2 = (k2 - 1) / 2;
@@ -1238,6 +1272,21 @@ impl AudioMmprojModel {
                     cur = AudioNorm::new(d, fnorm, d.epsilon)?.forward(op, cur)?;
                 }
                 Ok(cur)
+            })?;
+        }
+
+        if d.average_pool_before_post_norm {
+            x = graph.ops().with_scope("audio/pool", |op| {
+                let channels_first = op.transpose(&x, &[0, 2, 1])?;
+                let pooled = op.onnx(
+                    "AveragePool",
+                    &[Input::Value(&channels_first)],
+                    &[
+                        ("kernel_shape", Attribute::Ints(vec![2])),
+                        ("strides", Attribute::Ints(vec![2])),
+                    ],
+                )?;
+                op.transpose(&pooled, &[0, 2, 1])
             })?;
         }
 

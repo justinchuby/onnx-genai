@@ -415,6 +415,40 @@ fn configs() -> Vec<Config> {
             beta_shared: false,
             with_past: true,
         },
+        // Prompts longer than the warp kernel's 32-step scalar chunks, with
+        // four state columns per warp: per-head gates, values and the batch
+        // offset must stay aligned across chunk boundaries. Small d_k keeps
+        // beta·|k|² < 2 so the unnormalized delta rule stays contracting.
+        Config {
+            label: "gated_delta/long-seq-gqa",
+            batch: 2,
+            seq: 70,
+            d_k: 4,
+            d_v: 8,
+            q_num_heads: 4,
+            kv_num_heads: 2,
+            n_k_heads: 2,
+            update_rule: "gated_delta",
+            scale: 0.0,
+            decay_per_key_dim: false,
+            beta_shared: false,
+            with_past: true,
+        },
+        Config {
+            label: "gated/long-seq-per-key-decay",
+            batch: 1,
+            seq: 33,
+            d_k: 160,
+            d_v: 12,
+            q_num_heads: 2,
+            kv_num_heads: 2,
+            n_k_heads: 2,
+            update_rule: "gated",
+            scale: 0.02,
+            decay_per_key_dim: true,
+            beta_shared: false,
+            with_past: false,
+        },
     ]
 }
 

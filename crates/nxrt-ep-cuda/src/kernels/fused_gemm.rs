@@ -27,6 +27,7 @@ pub struct FusedMatMulBiasFactory {
 
 impl KernelFactory for FusedMatMulBiasFactory {
     fn create(&self, node: &Node, _input_shapes: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
+        crate::optimizer::StandaloneCudaRewrite::validate(node)?;
         Ok(Box::new(FusedEpilogueKernel {
             runtime: self.runtime.clone(),
             op_name: "FusedMatMulBias",
@@ -46,6 +47,7 @@ pub struct FusedGemmFactory {
 
 impl KernelFactory for FusedGemmFactory {
     fn create(&self, node: &Node, _input_shapes: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
+        crate::optimizer::StandaloneCudaRewrite::validate(node)?;
         let activation = match node.attr("activation") {
             Some(attr) => attr.as_str().ok_or_else(|| {
                 EpError::KernelFailed(
@@ -184,6 +186,12 @@ impl FusedEpilogueKernel {
             )));
         }
         let (a, b, bias) = (&inputs[0], &inputs[1], &inputs[2]);
+        if self.private && a.dtype != DataType::Float32 {
+            return Err(EpError::KernelFailed(format!(
+                "cuda_ep {}: recovered GEMM epilogues require Float32, got {:?}; use standard ONNX MatMul and Add for narrow inputs",
+                self.op_name, a.dtype
+            )));
+        }
         let dtype = gemm_dtype(a.dtype, self.op_name)?;
         if b.dtype != a.dtype || bias.dtype != a.dtype || outputs[0].dtype != a.dtype {
             return Err(EpError::KernelFailed(format!(

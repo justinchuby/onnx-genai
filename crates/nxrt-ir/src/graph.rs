@@ -29,6 +29,9 @@ pub struct Graph {
     /// compilers retain these through extraction; nested ABI scopes inherit them.
     pub model_metadata_props: Arc<[crate::onnx::StringStringEntryProto]>,
     nodes: Arena<NodeId, Node>,
+    /// Allocated on the first required artifact. Graph clones retain the same
+    /// issuer; an independently assembled graph cannot adopt an existing one.
+    runtime_artifact_issuer: Option<Arc<()>>,
     values: Arena<ValueId, Value>,
     /// Graph inputs, in order. These have no producer.
     inputs: Vec<ValueId>,
@@ -1150,7 +1153,8 @@ impl Graph {
 
     /// Insert a node, wiring its producer/consumer edges. The node's `id`
     /// field is overwritten with the freshly allocated [`NodeId`].
-    pub fn insert_node(&mut self, node: Node) -> NodeId {
+    pub fn insert_node(&mut self, mut node: Node) -> NodeId {
+        self.bind_required_artifact(&mut node);
         let id = self.nodes.insert_with(|nid| {
             let mut node = node;
             node.id = nid;
@@ -1158,6 +1162,15 @@ impl Graph {
         });
         self.connect_edges(id);
         id
+    }
+
+    fn bind_required_artifact(&mut self, node: &mut Node) {
+        if node.requires_runtime_artifact() {
+            node.bind_required_artifact(
+                self.runtime_artifact_issuer
+                    .get_or_insert_with(Default::default),
+            );
+        }
     }
 
     /// Remove a node, disconnecting its edges. Output values left with no
@@ -1240,12 +1253,12 @@ impl Graph {
     /// The old node's edges are disconnected and the new node's edges are
     /// connected. Values that were outputs of `old` but not of `new` are left
     /// in place (producer cleared); the caller may prune them.
-    pub fn replace_node(&mut self, old: NodeId, new: Node) -> NodeId {
+    pub fn replace_node(&mut self, old: NodeId, mut new: Node) -> NodeId {
         assert!(self.nodes.contains(old), "replace_node: old id not live");
+        self.bind_required_artifact(&mut new);
         self.disconnect_edges(old);
         {
             let slot = self.nodes.get_mut(old).expect("old live");
-            let mut new = new;
             new.id = old;
             *slot = new;
         }

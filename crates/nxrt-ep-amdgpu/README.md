@@ -11,13 +11,23 @@ Like the upstream MIGraphX path, it disables automatic host transfers, binds
 device inputs and the caller's device output, and executes on an explicit
 HIP stream. Calls currently synchronize before returning.
 
-The admitted surface is contiguous, concrete, rank-2 FP32 ONNX opset-29 `MatMul`
-and verified portable `pkg.gguf::MulMat` and `pkg.gguf::GetRows` Q8_0 calls.
+The admitted surface includes contiguous, concrete, rank-2 FP32 ONNX opset-29
+`MatMul`, and verified portable `pkg.gguf::MulMat` (Q8_0) and
+`pkg.gguf::GetRows` (Q8_0 or Q5_0) calls.
 The packed kernels use HIPRTC and read original GGUF blocks from device
 memory. Axis-zero GetRows accepts INT32 or INT64 IDs and writes FP32 rows;
 only its index validation flag needs a host round trip with resident inputs.
 `PreparedDeviceInvocation::upload_input`
 can upload a runtime weight input once for repeated resident invocations.
+The symbolic Device profile also supports causal FP32 Attention with rank-3
+Q/K/V, explicit rank-4 past K/V, no mask, and distinct Y and present K/V
+outputs. Causal masking adds a bias to every computed score; a masked
+positive infinity or NaN is not replaced with negative infinity.
+Each call validates the logical present length against past plus
+current length. Present K/V can be fed back as resident inputs; the kernel
+does not alias or update the cache in place and is not graph-captured.
+Final-axis FP32 `RMSNormalization` accepts a matching vector scale and
+symbolic leading dimensions without staging its intermediate to host memory.
 For a complete strict Device partition, immutable graph initializers are
 uploaded into provider-owned storage at compilation and are not invocation
 inputs. This works for FP32 MatMul and verified Q8_0 projections without

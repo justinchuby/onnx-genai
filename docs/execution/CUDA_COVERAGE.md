@@ -359,7 +359,13 @@ not yet wired) · **🔬 custom** (needs a fused NVRTC/CUTLASS kernel).
 Standalone CUDA rewrites a closed `Sigmoid(X)` / `Mul(X, sigmoid)` pair in
 Float16 or BFloat16 to `pkg.nxrt._private.cuda::DecomposedSilu`. It preserves
 both narrow stores and can fuse into SwiGLU. This internal registration is
-not part of the coverage matrix or the ORT plugin registry. Public
+not part of the coverage matrix or the ORT plugin registry. Source models must
+use standard `Sigmoid` and `Mul`; sessions configured for EPContext export
+retain those operators so the exported model remains executable after reload.
+Export rejects already-rewritten nodes not covered by an EPContext partition
+rather than writing a private operator or a derived SwiGLU without its required
+runtime artifact. The native alias is bound to the exact rewritten operands,
+configuration, and issuing graph lineage. Public
 `com.microsoft::Silu` keeps its single-op rounding. ORT's internal optimizer
 still uses the contrib spelling with an in-memory marker because its rewrite
 admission requires an advertised schema.
@@ -441,10 +447,16 @@ record what each wave landed and are not a statement about today.
   `com.microsoft::FusedAttention`.
 - Deliberate `com.microsoft` non-gaps: `com.microsoft::Inverse`,
   `com.microsoft::MoE`, and `com.microsoft::PackedMultiHeadAttention`.
-- Standalone-only CUDA rewrite target (registered in
+- Standalone-only CUDA rewrite targets (registered in
   `register_standalone_kernels` on the standalone provider rather than the base
   `build_cuda_registry` / ORT plugin projection, so it appears in the
-  base-registry difference): `pkg.nxrt._private::SoftmaxFirstRoutedMoE`.
+  base-registry difference): `pkg.nxrt._private::SoftmaxFirstRoutedMoE` and
+  `pkg.nxrt._private::StorageAttention`. `StorageAttention` reads narrow K/V
+  without widening the full cache and preserves Float32 arithmetic. It uses
+  logical sequence extents and treats a mask only as a visibility input.
+  The rewrite retains original ONNX Attention when graph work observes a
+  present cache; a bound output can expose its physical backing extent. It
+  does not opt into CUDA graph capture or mask-derived capacity.
 - CPU-EP private fusion ops (deliberately EP-local; CUDA uses its own fusion
   and kernel suite such as cuBLASLt, `BlockQuantizedMatMul`,
   `CausalConvWithState`, `SwiGLU`, `QMoE`, `BlockQuantizedMoE`,
@@ -458,7 +470,6 @@ record what each wave landed and are not a statement about today.
   `pkg.nxrt._private::PackedGroupedSwiGLU`,
   `pkg.nxrt._private::PackedExpertMlp`,
   `pkg.nxrt._private::QuantizedRoutedMoE`,
-  `pkg.nxrt._private::StorageAttention`, and
   `nxrt.internal::CompactGroupQueryAttention`.
 - CPU-only GGML-derived compatibility and backward-pass ops registered under
   `pkg.nxrt._private` (not targeted by the CUDA inference path):

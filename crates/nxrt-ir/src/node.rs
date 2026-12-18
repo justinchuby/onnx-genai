@@ -38,7 +38,18 @@ impl ArenaKey for NodeId {
 }
 
 #[derive(Clone)]
-struct RuntimeArtifact(Arc<dyn Any + Send + Sync>);
+struct RuntimeArtifact {
+    value: Arc<dyn Any + Send + Sync>,
+    scope: RuntimeArtifactScope,
+}
+
+#[derive(Clone)]
+enum RuntimeArtifactScope {
+    Optional,
+    Unbound,
+    Bound(Arc<()>),
+    Foreign,
+}
 impl std::fmt::Debug for RuntimeArtifact {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("RuntimeArtifact(..)")
@@ -383,7 +394,41 @@ impl Node {
     /// transformations replacing its semantics must replace the artifact too.
     /// ONNX encoding never transports runtime artifacts; Node clones share them.
     pub fn set_runtime_artifact<T: Any + Send + Sync>(&mut self, artifact: Arc<T>) {
-        self.runtime_artifact = Some(RuntimeArtifact(artifact));
+        self.runtime_artifact = Some(RuntimeArtifact {
+            value: artifact,
+            scope: RuntimeArtifactScope::Optional,
+        });
+    }
+
+    /// Attach an artifact without which this runtime node is not executable.
+    /// A serializer must replace the node or reject it instead of dropping
+    /// the artifact and emitting the node as if it were portable.
+    pub fn set_required_runtime_artifact<T: Any + Send + Sync>(&mut self, artifact: Arc<T>) {
+        self.runtime_artifact = Some(RuntimeArtifact {
+            value: artifact,
+            scope: RuntimeArtifactScope::Unbound,
+        });
+    }
+
+    pub fn requires_runtime_artifact(&self) -> bool {
+        self.runtime_artifact
+            .as_ref()
+            .is_some_and(|artifact| !matches!(artifact.scope, RuntimeArtifactScope::Optional))
+    }
+
+    pub(crate) fn bind_required_artifact(&mut self, issuer: &Arc<()>) {
+        let Some(artifact) = self.runtime_artifact.as_mut() else {
+            return;
+        };
+        match &artifact.scope {
+            RuntimeArtifactScope::Unbound => {
+                artifact.scope = RuntimeArtifactScope::Bound(Arc::clone(issuer));
+            }
+            RuntimeArtifactScope::Bound(original) if !Arc::ptr_eq(original, issuer) => {
+                artifact.scope = RuntimeArtifactScope::Foreign;
+            }
+            _ => {}
+        }
     }
     /// Whether this node already owns native runtime compilation state.
     /// Attach a provider-local tag after checking the complete local function.
@@ -402,7 +447,13 @@ impl Node {
     /// Inspect a runtime artifact of the exact expected private implementation
     /// type. Model attributes cannot construct an artifact through serialization.
     pub fn runtime_artifact<T: Any + Send + Sync>(&self) -> Option<&T> {
-        self.runtime_artifact.as_ref()?.0.downcast_ref()
+        let artifact = self.runtime_artifact.as_ref()?;
+        match artifact.scope {
+            RuntimeArtifactScope::Optional | RuntimeArtifactScope::Bound(_) => {
+                artifact.value.downcast_ref()
+            }
+            RuntimeArtifactScope::Unbound | RuntimeArtifactScope::Foreign => None,
+        }
     }
 
     /// Tensor-kernel boundary: original ONNX slots followed by distinct lexical

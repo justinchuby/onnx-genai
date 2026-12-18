@@ -38,9 +38,17 @@ grid to the corresponding graph or use its feature count for admission.
 The legacy shared `clip.projector_type=qwen2.5o` names a combination:
 `qwen2.5vl_merger` for vision and `qwen2a` for audio. It is not a valid
 per-modality selector. Explicit modality selectors take precedence.
-Qwen2A audio remains unsupported because its stem, stride-2 average pooling,
-and matching feature counts are not lowered. The vision selection does not
-bypass windowed-projector admission checks. Combined companions must bind
+Automatic Qwen2A audio admission remains disabled. The Mobius fixed-mel
+projector task accepts caller-preprocessed Float32 mel features for a fixed
+frame count: its numbered stem uses strides 1 and 2, and non-overlapping
+stride-2 average pooling before the final normalization drops an incomplete
+pair. The task reports the exact projected frame count without admitting
+encoded audio. It rejects nonreference block topology and bounds batch-one
+Float32 dense score intermediates to 512 MiB before graph construction.
+This per-shape runtime feasibility check is independent of learned position
+capacity and the importer node, tensor, and inline byte limits; it does not
+guarantee the whole model fits in memory. The vision selection does not bypass
+windowed-projector admission checks. Combined companions must bind
 audio projector weights through `mm.a.*`; unscoped `mm.*` belongs to vision.
 Audio-only companions may use scoped and legacy unscoped names for distinct
 projector slots, but duplicate aliases for the same slot are rejected.

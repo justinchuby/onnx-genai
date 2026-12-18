@@ -45,10 +45,11 @@ pub struct MockTelemetry {
     pub mem_deregistered: usize,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 struct MockPolicy {
     backend_id: u32,
     reject_direct_quant_weight_matmul: bool,
+    reject_lpbq_matmul: bool,
     reject_relu: bool,
     reject_context_tensors: bool,
 }
@@ -227,9 +228,7 @@ unsafe extern "C" fn mock_backend_create(
                 Arc::new(Mutex::new(MockTelemetry::default())),
                 MockPolicy {
                     backend_id: QNN_BACKEND_ID_HTP,
-                    reject_direct_quant_weight_matmul: false,
-                    reject_relu: false,
-                    reject_context_tensors: false,
+                    ..Default::default()
                 },
             )
         })
@@ -325,20 +324,25 @@ unsafe extern "C" fn mock_backend_validate_op_config(
     if b.policy.reject_relu && op_type == "Relu" {
         return 3001; // Validation failure
     }
-    if b.policy.reject_direct_quant_weight_matmul
+    if (b.policy.reject_direct_quant_weight_matmul || b.policy.reject_lpbq_matmul)
         && op_type == "MatMul"
         && v1.numOfInputs >= 2
         && !v1.inputTensors.is_null()
     {
         let rhs = unsafe { *v1.inputTensors.add(1) };
-        let rhs_dt = unsafe { rhs.__bindgen_anon_1.v1.dataType };
-        if matches!(
-            rhs_dt,
-            QNN_DATATYPE_SFIXED_POINT_4
-                | QNN_DATATYPE_UFIXED_POINT_4
-                | QNN_DATATYPE_SFIXED_POINT_8
-                | QNN_DATATYPE_UFIXED_POINT_8
-        ) {
+        let rhs = unsafe { rhs.__bindgen_anon_1.v1 };
+        if (b.policy.reject_lpbq_matmul
+            && rhs.quantizeParams.quantizationEncoding
+                == QNN_QUANTIZATION_ENCODING_BLOCKWISE_EXPANSION)
+            || (b.policy.reject_direct_quant_weight_matmul
+                && matches!(
+                    rhs.dataType,
+                    QNN_DATATYPE_SFIXED_POINT_4
+                        | QNN_DATATYPE_UFIXED_POINT_4
+                        | QNN_DATATYPE_SFIXED_POINT_8
+                        | QNN_DATATYPE_UFIXED_POINT_8
+                ))
+        {
             return 3001;
         }
     }
@@ -1561,14 +1565,30 @@ pub fn mock_runtime(
     reject_relu: bool,
     reject_context_tensors: bool,
 ) -> (Arc<QnnRuntime>, Arc<Mutex<MockTelemetry>>) {
-    let telemetry = Arc::new(Mutex::new(MockTelemetry::default()));
-    let backend_id = config.backend.expected_backend_id();
     let policy = MockPolicy {
-        backend_id,
+        backend_id: config.backend.expected_backend_id(),
         reject_direct_quant_weight_matmul,
         reject_relu,
         reject_context_tensors,
+        ..Default::default()
     };
+    mock_runtime_with_policy(config, policy)
+}
+
+pub fn mock_runtime_reject_lpbq_matmul(config: QnnConfig) -> Arc<QnnRuntime> {
+    let policy = MockPolicy {
+        backend_id: config.backend.expected_backend_id(),
+        reject_lpbq_matmul: true,
+        ..Default::default()
+    };
+    mock_runtime_with_policy(config, policy).0
+}
+
+fn mock_runtime_with_policy(
+    config: QnnConfig,
+    policy: MockPolicy,
+) -> (Arc<QnnRuntime>, Arc<Mutex<MockTelemetry>>) {
+    let telemetry = Arc::new(Mutex::new(MockTelemetry::default()));
     let name_ptr = match config.backend {
         QnnBackendKind::Htp => c"HTP_QTI_AISW_MOCK".as_ptr(),
         QnnBackendKind::Gpu => c"GPU_QTI_AISW_MOCK".as_ptr(),
@@ -1576,7 +1596,10 @@ pub fn mock_runtime(
     NEXT_MOCK_HOOK.with(|h| *h.borrow_mut() = Some((Arc::clone(&telemetry), policy)));
     // SAFETY: mock C vtable uses static function pointers that remain valid for process life.
     let lib = unsafe {
-        QnnLibrary::from_raw_interface(config.backend, build_mock_interface(backend_id, name_ptr))
+        QnnLibrary::from_raw_interface(
+            config.backend,
+            build_mock_interface(policy.backend_id, name_ptr),
+        )
     }
     .expect("valid mock QnnInterface_t");
     let sys = unsafe { QnnSystemLibrary::from_raw_interface(build_mock_system_interface()) };

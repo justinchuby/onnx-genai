@@ -14,7 +14,7 @@ extern "C" __global__ void q8_projection(
     float sum = 0.0f;
     for (unsigned long long block = 0; block < blocks_per_row; ++block) {
         const unsigned char* q = row + block * 34;
-        const float scale = q8_block_scale(q);
+        const float scale = packed_half_scale(q);
         const float value = scale * static_cast<float>(static_cast<signed char>(q[2 + lane]));
         sum = __builtin_fmaf(x[block * 32 + lane], value, sum);
     }

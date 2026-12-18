@@ -516,6 +516,15 @@ impl QnnRuntime {
     /// Inspect a serialized QNN context binary using `QnnSystemContext` (when
     /// `QnnSystem.dll` / `libQnnSystem.so` is loaded).
     pub fn inspect_context_binary(&self, binary: &[u8]) -> Result<ContextBinaryMetadata> {
+        self.inspect_context_binary_details(binary, true)
+            .map(|(metadata, _)| metadata)
+    }
+
+    pub(crate) fn inspect_context_binary_details(
+        &self,
+        binary: &[u8],
+        allow_legacy_metadata: bool,
+    ) -> Result<(ContextBinaryMetadata, Qnn_Version_t)> {
         let Some(sys) = &self.system_library else {
             return Err(QnnError::LibraryNotFound {
                 backend: self.backend(),
@@ -524,7 +533,7 @@ impl QnnRuntime {
                 reason: "QnnSystem library was not loaded; configure QnnConfig::with_system_library or library_dir".into(),
             });
         };
-        inspect_binary_with_system(self.backend(), sys, binary)
+        inspect_binary_with_system(self.backend(), sys, binary, allow_legacy_metadata)
     }
 }
 
@@ -600,7 +609,8 @@ fn inspect_binary_with_system(
     backend: QnnBackendKind,
     sys: &QnnSystemLibrary,
     binary: &[u8],
-) -> Result<ContextBinaryMetadata> {
+    allow_legacy_metadata: bool,
+) -> Result<(ContextBinaryMetadata, Qnn_Version_t)> {
     let vt = sys.vtable();
     let create_fn = vt.systemContextCreate.ok_or(QnnError::MissingVtableEntry {
         backend,
@@ -646,7 +656,7 @@ fn inspect_binary_with_system(
                 &mut info_ptr,
             )
         }
-    } else if let Some(get_info) = vt.systemContextGetBinaryInfo {
+    } else if allow_legacy_metadata && let Some(get_info) = vt.systemContextGetBinaryInfo {
         let mut info_size: u64 = 0;
         // SAFETY: `QnnSystemContext_getBinaryInfo` reads the binary without mutating it.
         unsafe {
@@ -676,61 +686,73 @@ fn inspect_binary_with_system(
 
     // SAFETY: `info_ptr` is non-null and alive until `_guard` drops at function exit.
     let info = unsafe { *info_ptr };
-    let (backend_id, build_ptr, core_v, back_v, soc_ptr, num_ctx_tensors, num_graphs, graphs_ptr) =
-        match info.version {
-            QNN_SYSTEM_CONTEXT_BINARY_INFO_VERSION_1 => {
-                // SAFETY: version tag checked as V1.
-                let v = unsafe { info.__bindgen_anon_1.contextBinaryInfoV1 };
-                (
-                    v.backendId,
-                    v.buildId,
-                    v.coreApiVersion,
-                    v.backendApiVersion,
-                    v.socVersion,
-                    v.numContextTensors,
-                    v.numGraphs,
-                    v.graphs,
-                )
-            }
-            QNN_SYSTEM_CONTEXT_BINARY_INFO_VERSION_2 => {
-                // SAFETY: version tag checked as V2.
-                let v = unsafe { info.__bindgen_anon_1.contextBinaryInfoV2 };
-                (
-                    v.backendId,
-                    v.buildId,
-                    v.coreApiVersion,
-                    v.backendApiVersion,
-                    v.socVersion,
-                    v.numContextTensors,
-                    v.numGraphs,
-                    v.graphs,
-                )
-            }
-            QNN_SYSTEM_CONTEXT_BINARY_INFO_VERSION_3 => {
-                // SAFETY: version tag checked as V3.
-                let v = unsafe { info.__bindgen_anon_1.contextBinaryInfoV3 };
-                (
-                    v.backendId,
-                    v.buildId,
-                    v.coreApiVersion,
-                    v.backendApiVersion,
-                    v.socVersion,
-                    v.numContextTensors,
-                    v.numGraphs,
-                    v.graphs,
-                )
-            }
-            other => {
-                return Err(QnnError::ApiFailed {
-                    backend,
-                    operation: "QnnSystemContext_getMetadata",
-                    raw_handle: 0,
-                    code: 0,
-                    category: "QNN_SYSTEM_ERROR",
-                    detail: format!("unrecognized QnnSystemContext_BinaryInfo version {other}"),
-                });
-            }
-        };
+    let (
+        backend_id,
+        build_ptr,
+        core_v,
+        back_v,
+        blob_v,
+        soc_ptr,
+        num_ctx_tensors,
+        num_graphs,
+        graphs_ptr,
+    ) = match info.version {
+        QNN_SYSTEM_CONTEXT_BINARY_INFO_VERSION_1 => {
+            // SAFETY: version tag checked as V1.
+            let v = unsafe { info.__bindgen_anon_1.contextBinaryInfoV1 };
+            (
+                v.backendId,
+                v.buildId,
+                v.coreApiVersion,
+                v.backendApiVersion,
+                v.contextBlobVersion,
+                v.socVersion,
+                v.numContextTensors,
+                v.numGraphs,
+                v.graphs,
+            )
+        }
+        QNN_SYSTEM_CONTEXT_BINARY_INFO_VERSION_2 => {
+            // SAFETY: version tag checked as V2.
+            let v = unsafe { info.__bindgen_anon_1.contextBinaryInfoV2 };
+            (
+                v.backendId,
+                v.buildId,
+                v.coreApiVersion,
+                v.backendApiVersion,
+                v.contextBlobVersion,
+                v.socVersion,
+                v.numContextTensors,
+                v.numGraphs,
+                v.graphs,
+            )
+        }
+        QNN_SYSTEM_CONTEXT_BINARY_INFO_VERSION_3 => {
+            // SAFETY: version tag checked as V3.
+            let v = unsafe { info.__bindgen_anon_1.contextBinaryInfoV3 };
+            (
+                v.backendId,
+                v.buildId,
+                v.coreApiVersion,
+                v.backendApiVersion,
+                v.contextBlobVersion,
+                v.socVersion,
+                v.numContextTensors,
+                v.numGraphs,
+                v.graphs,
+            )
+        }
+        other => {
+            return Err(QnnError::ApiFailed {
+                backend,
+                operation: "QnnSystemContext_getMetadata",
+                raw_handle: 0,
+                code: 0,
+                category: "QNN_SYSTEM_ERROR",
+                detail: format!("unrecognized QnnSystemContext_BinaryInfo version {other}"),
+            });
+        }
+    };
 
     let cstr_opt = |p: *const std::ffi::c_char| -> Option<String> {
         if p.is_null() {
@@ -935,16 +957,19 @@ fn inspect_binary_with_system(
         }
     }
 
-    Ok(ContextBinaryMetadata {
-        backend_id,
-        build_id: cstr_opt(build_ptr),
-        core_api_version: core_v,
-        backend_api_version: back_v,
-        soc_version: cstr_opt(soc_ptr),
-        num_context_tensors: num_ctx_tensors,
-        graph_names,
-        graphs,
-    })
+    Ok((
+        ContextBinaryMetadata {
+            backend_id,
+            build_id: cstr_opt(build_ptr),
+            core_api_version: core_v,
+            backend_api_version: back_v,
+            soc_version: cstr_opt(soc_ptr),
+            num_context_tensors: num_ctx_tensors,
+            graph_names,
+            graphs,
+        },
+        blob_v,
+    ))
 }
 
 fn create_backend_with_config(

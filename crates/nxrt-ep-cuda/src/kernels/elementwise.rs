@@ -33,7 +33,7 @@ use nxrt_ir::{Attribute, DataType, Node, Shape};
 
 use crate::device_metadata::{DeviceMetadataCache, WarmMetadata, publish_metadata_candidate};
 use crate::error::{driver_err, not_implemented};
-use crate::optimizer::{OrtDecomposedSilu, SILU_MUL_FUSION_ATTR};
+use crate::optimizer::{OrtDecomposedSilu, SILU_MUL_FUSION_ATTR, StandaloneCudaRewrite};
 use crate::runtime::{CudaRuntime, cuptr};
 
 /// Threads per block for the 1-D pointwise grids (a full warp-multiple block).
@@ -41,6 +41,7 @@ const BLOCK: u32 = 256;
 
 const POINTWISE_SRC: &str = concat!(
     include_str!("exp_cr.cuh"),
+    include_str!("standard_gelu.cuh"),
     r#"
 #if __has_include(<cuda_fp16.h>) && __has_include(<cuda_bf16.h>)
 #define NXRT_HAS_CUDA_HALF_HEADERS 1
@@ -83,15 +84,6 @@ __device__ float op_silu(float x) {
     const float numerator = __fmul_rn(x, e);
     return __fdiv_rn(numerator, __fadd_rn(1.0f, e));
 }
-__device__ float op_gelu(float x) {
-    return x * 0.5f * (1.0f + erff(x * 0.7071067811865475f));
-}
-__device__ float op_gelu_tanh(float x) {
-    const float cube = x * x * x;
-    const float inner = 0.7978845608028654f * (x + 0.044715f * cube);
-    return x * 0.5f * (1.0f + tanhf(inner));
-}
-
 #define DEFINE_GELU_F64(NAME, EXPR) \
 extern "C" __global__ void NAME##_f64(const double* x, double* y, const unsigned long long n) { \
     for (unsigned long long i = blockIdx.x * blockDim.x + threadIdx.x; i < n; \
@@ -539,6 +531,9 @@ impl KernelFactory for UnaryFactory {
         _input_shapes: &[Shape],
         input_dtypes: &[DataType],
     ) -> Option<String> {
+        if let Err(error) = StandaloneCudaRewrite::validate(node) {
+            return Some(error.to_string());
+        }
         let op = self.op.for_node(node);
         if op != UnaryOp::DecomposedSilu {
             return None;
@@ -550,6 +545,7 @@ impl KernelFactory for UnaryFactory {
     }
 
     fn create(&self, node: &Node, _input_shapes: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
+        StandaloneCudaRewrite::validate(node)?;
         Ok(Box::new(UnaryKernel {
             op: self.op.for_node(node),
             runtime: self.runtime.clone(),

@@ -10,8 +10,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use nxrt_ep_qnn::{
-    GpuPrecision, HtpPerformanceMode, HtpPrecision, QnnCompiledGraphKernel, QnnConfig, QnnRuntime,
-    QnnSharedContext, compile_partition, partition_graph,
+    BwFloatBlockBitwidth, GpuPrecision, HtpPerformanceMode, HtpPrecision, QnnCompiledGraphKernel,
+    QnnConfig, QnnRuntime, QnnSharedContext, compile_partition, partition_graph,
 };
 use nxrt_ir::{
     Attribute, DataType, Graph, Node, NodeId, TensorData, ValueId, WeightRef, static_shape,
@@ -156,6 +156,90 @@ fn f16_bytes_to_f32_vec(bytes: &[u8]) -> Vec<f32> {
         .chunks_exact(2)
         .map(|c| half::f16::from_le_bytes(c.try_into().unwrap()).to_f32())
         .collect()
+}
+
+#[cfg(all(windows, target_arch = "aarch64"))]
+#[test]
+#[ignore = "requires signed Qualcomm QAIRT HTP and FastRPC read-only DMA imports"]
+fn htp_real_hardware_mapped_context_holds_file_until_last_graph() {
+    const ROWS: usize = 32;
+    const K: usize = 512;
+    const N: usize = 2048;
+    let runtime = QnnRuntime::new(
+        QnnConfig::htp()
+            .with_library_dir(qnn_lib_dir())
+            .with_htp(|h| {
+                h.precision = HtpPrecision::Float16;
+                h.performance_mode = HtpPerformanceMode::Balanced;
+            }),
+    )
+    .expect("initialize the signed HTP provider");
+    let mut g = Graph::new();
+    g.ensure_opset_import("", 29);
+    let x = add_val(&mut g, "x", DataType::Float16, &[1, ROWS, K]);
+    let weights: Vec<f32> = (0..K * N)
+        .map(|i| ((i * 19 + (i / N) * 11) as i32 % 251 - 125) as f32 / 1024.)
+        .collect();
+    let w = add_f16_init(&mut g, "w", &[K, N], &weights);
+    let y = add_val(&mut g, "y", DataType::Float16, &[1, ROWS, N]);
+    g.insert_node(Node::new(
+        NodeId(0),
+        "MatMul",
+        vec![Some(x), Some(w)],
+        vec![y],
+    ));
+    g.set_inputs(vec![x]);
+    g.set_outputs(vec![y]);
+    g.validate().expect("valid standard ONNX projection");
+
+    let context = QnnSharedContext::new(Arc::clone(&runtime)).unwrap();
+    let partitions = partition_graph(&context, &g, None, false).unwrap();
+    let [partition] = partitions.as_slice() else {
+        panic!("expected one HTP partition");
+    };
+    let name = "mapped_context_projection".to_owned();
+    let compiled = compile_partition(&context, &g, None, partition, name.clone()).unwrap();
+    let inputs = compiled.input_specs().to_vec();
+    let outputs = compiled.output_specs().to_vec();
+    let folder = tempfile::tempdir().expect("create isolated context directory");
+    let path = folder.path().join("projection.bin");
+    std::fs::write(&path, context.serialize_binary().unwrap()).expect("write native HTP context");
+    drop(compiled);
+    drop(context);
+
+    let copied = QnnSharedContext::from_binary_file(Arc::clone(&runtime), &path).unwrap();
+    let copied =
+        QnnCompiledGraphKernel::new(copied, name.clone(), inputs.clone(), outputs.clone()).unwrap();
+    let mapped = QnnSharedContext::from_mapped_binary_file(runtime, &path)
+        .expect("load the native context with real read-only DMA imports");
+    let mapped_kernel =
+        QnnCompiledGraphKernel::new(Arc::clone(&mapped), name, inputs, outputs).unwrap();
+    drop(mapped);
+    let open_for_write = || std::fs::OpenOptions::new().write(true).open(&path);
+    assert_eq!(
+        open_for_write().unwrap_err().raw_os_error(),
+        Some(windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION as i32),
+        "the live graph must retain the Windows file-sharing lease",
+    );
+    for seed in [11, 37] {
+        let x: Vec<_> = (0..ROWS * K)
+            .flat_map(|i| {
+                half::f16::from_f32(((i * seed % 251) as f32 - 125.) / 256.).to_le_bytes()
+            })
+            .collect();
+        let (mut reference, mut actual) = (vec![0xff; ROWS * N * 2], vec![0xff; ROWS * N * 2]);
+        copied.execute_raw(&[&x], &mut [&mut reference]).unwrap();
+        mapped_kernel
+            .execute_raw(&[&x], &mut [&mut actual])
+            .unwrap();
+        assert!(f16_bytes_to_f32_vec(&actual).iter().all(|v| v.is_finite()));
+        assert!(
+            actual == reference,
+            "mapped projection changed device outputs for seed {seed}"
+        );
+    }
+    drop(mapped_kernel);
+    open_for_write().expect("the last graph did not release its mapped context and file lease");
 }
 
 #[test]
@@ -595,6 +679,16 @@ fn htp_real_hardware_qdq_int4_block32_and_uint16_session() {
 #[test]
 #[ignore = "requires Qualcomm QAIRT QnnHtp.dll + Hexagon NPU hardware"]
 fn htp_real_hardware_opset29_int8_bw_float_block_a16_context_roundtrip() {
+    htp_opset29_bw_float_block_a16_context_roundtrip(BwFloatBlockBitwidth::Int8);
+}
+
+#[test]
+#[ignore = "requires Qualcomm QAIRT QnnHtp.dll + Hexagon NPU hardware"]
+fn htp_real_hardware_opset29_int4_bw_float_block_a16_context_roundtrip() {
+    htp_opset29_bw_float_block_a16_context_roundtrip(BwFloatBlockBitwidth::Int4);
+}
+
+fn htp_opset29_bw_float_block_a16_context_roundtrip(bitwidth: BwFloatBlockBitwidth) {
     use nxrt_ep_qnn::{QuantEncoding, lowering::LoweredTensor};
 
     const K: usize = 128;
@@ -611,9 +705,23 @@ fn htp_real_hardware_opset29_int8_bw_float_block_a16_context_roundtrip() {
     )
     .expect("initialize the signed QAIRT HTP backend with explicit FP16 precision");
     let blocks = K / BLOCK;
-    let code = |k: usize, n: usize| ((k * 7 + n * 37) % 97) as i8 - 48;
+    let (weight_dtype, code_modulus, code_center) = match bitwidth {
+        BwFloatBlockBitwidth::Int4 => (DataType::Int4, 16, 8),
+        BwFloatBlockBitwidth::Int8 => (DataType::Int8, 97, 48),
+    };
+    let code = |k: usize, n: usize| ((k * 7 + n * 37) % code_modulus) as i8 - code_center;
     let scale = |b: usize, n: usize| [16.0, 17.0, 19.0, 23.0][(b + n) % blocks] / 4096.0;
     let zero = |b: usize, n: usize| ((b * 5 + n * 3) % 15) as i8 - 7;
+    let onnx_codes = |codes: Vec<u8>| {
+        if bitwidth == BwFloatBlockBitwidth::Int4 {
+            codes
+                .chunks(2)
+                .map(|p| (p[0] & 0x0f) | (p.get(1).copied().unwrap_or(0) << 4))
+                .collect()
+        } else {
+            codes
+        }
+    };
 
     for (rows, transposed) in [(1, false), (128, true)] {
         let mut g = Graph::new();
@@ -647,14 +755,20 @@ fn htp_real_hardware_opset29_int8_bw_float_block_a16_context_roundtrip() {
                 (i / N, i % N)
             }
         };
-        let w_q = add_val(&mut g, "w", DataType::Int8, &w_dims);
+        let w_q = add_val(&mut g, "w", weight_dtype, &w_dims);
         let w_bytes = (0..K * N)
             .map(|i| {
                 let (k, n) = coordinates(i, K);
                 code(k, n) as u8
             })
             .collect();
-        set_inline_init(&mut g, w_q, DataType::Int8, w_dims.to_vec(), w_bytes);
+        set_inline_init(
+            &mut g,
+            w_q,
+            weight_dtype,
+            w_dims.to_vec(),
+            onnx_codes(w_bytes),
+        );
         let w_scales: Vec<_> = (0..blocks * N)
             .map(|i| {
                 let (b, n) = coordinates(i, blocks);
@@ -662,14 +776,20 @@ fn htp_real_hardware_opset29_int8_bw_float_block_a16_context_roundtrip() {
             })
             .collect();
         let w_scale = add_f16_init(&mut g, "w_scale", &s_dims, &w_scales);
-        let w_zp = add_val(&mut g, "w_zp", DataType::Int8, &s_dims);
+        let w_zp = add_val(&mut g, "w_zp", weight_dtype, &s_dims);
         let w_zps = (0..blocks * N)
             .map(|i| {
                 let (b, n) = coordinates(i, blocks);
                 zero(b, n) as u8
             })
             .collect();
-        set_inline_init(&mut g, w_zp, DataType::Int8, s_dims.to_vec(), w_zps);
+        set_inline_init(
+            &mut g,
+            w_zp,
+            weight_dtype,
+            s_dims.to_vec(),
+            onnx_codes(w_zps),
+        );
         let w_fp = add_val(&mut g, "w_fp", DataType::Float16, &w_dims);
         let mut dw = Node::new(
             NodeId(0),
@@ -738,14 +858,14 @@ fn htp_real_hardware_opset29_int8_bw_float_block_a16_context_roundtrip() {
                     matches!(
                         t,
                         LoweredTensor::StaticConstant {
-                            quant: QuantEncoding::BwFloatBlock { .. },
+                            quant: QuantEncoding::BwFloatBlock { bitwidth: lowered, .. },
                             ..
-                        }
+                        } if *lowered == bitwidth
                     )
                 }),
             "the signed backend must validate BW_FLOAT_BLOCK, not a legacy fallback"
         );
-        let name = format!("opset29_int8_block_ar{rows}");
+        let name = format!("opset29_int{}_block_ar{rows}", bitwidth as u32);
         let kernel = compile_partition(&shared, &g, None, partition, name.clone())
             .expect("compile BW_FLOAT_BLOCK on the signed HTP device");
 

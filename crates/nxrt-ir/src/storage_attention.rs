@@ -210,6 +210,7 @@ struct Load {
     stored: ValueId,
     cast: Option<NodeId>,
     shape_users: Vec<NodeId>,
+    lexically_captured: bool,
 }
 
 /// A checked replacement for one source Attention and its narrowing stores.
@@ -253,6 +254,7 @@ fn load(
         stored: original,
         cast: None,
         shape_users: vec![],
+        lexically_captured: session.has_lexical_capture(original),
     };
     if graph.value(original).dtype() != DataType::Float32 {
         return Ok(result);
@@ -458,7 +460,7 @@ pub fn recognize(
         if graph.value(value).dtype() == dtype {
             continue;
         }
-        if graph.outputs().contains(&value) {
+        if graph.outputs().contains(&value) || session.has_lexical_capture(value) {
             return Ok(decline(
                 "a Float32 present cache is itself published; retain its explicit precision boundary instead of hiding a whole-cache decode",
             ));
@@ -507,6 +509,26 @@ pub fn recognize(
 }
 
 impl Region {
+    /// Inspect the proposed logical operator before a provider chooses to lower it.
+    pub fn replacement(&self) -> &Node {
+        &self.replacement
+    }
+
+    /// Whether graph work observes a present cache, apart from publishing it
+    /// as an output. A provider whose external outputs expose their physical
+    /// extent must not replace the logical intermediate in that case.
+    pub fn has_present_observers(&self, graph: &Graph, session: &MatchSession<'_>) -> bool {
+        !self.output_shape_users.is_empty()
+            || self
+                .replacement
+                .outputs
+                .iter()
+                .skip(1)
+                .take(2)
+                .flatten()
+                .any(|&value| graph.has_uses(value) || session.has_lexical_capture(value))
+    }
+
     pub fn apply(self, graph: &mut Graph) -> Result<(), PatternError> {
         let Some(current) = graph.try_node(self.source.id) else {
             return Err(PatternError::predicate(
@@ -537,6 +559,7 @@ impl Region {
                 }
             }
             if let Some(cast) = load.cast
+                && !load.lexically_captured
                 && graph.try_node(cast).is_some()
                 && !graph.has_uses(load.original)
                 && !graph.outputs().contains(&load.original)
@@ -682,6 +705,142 @@ mod tests {
         rewrite(&mut f.graph, f.attention);
         assert!(f.graph.try_node(f.past_load).is_some());
         assert_eq!(f.graph.node(f.shape_past).inputs[0], Some(f.past));
+    }
+
+    #[test]
+    fn present_observers_include_direct_and_lexical_use_of_narrow_output() {
+        let mut f = fixture(DataType::Float16);
+        let observed = |graph: &Graph| {
+            let session = MatchSession::new(graph).unwrap();
+            let Recognition::Matched(region) =
+                recognize(graph, &session, f.attention, KvComputePrecision::Storage).unwrap()
+            else {
+                panic!("fixture must match logical StorageAttention");
+            };
+            region.has_present_observers(graph, &session)
+        };
+        assert!(observed(&f.graph));
+        f.graph.replace_input(f.shape_present, 0, Some(f.present));
+        assert!(observed(&f.graph));
+
+        let extent = f.graph.node(f.shape_present).outputs[0].unwrap();
+        f.graph.set_outputs(
+            f.graph
+                .outputs()
+                .iter()
+                .copied()
+                .filter(|&v| v != extent)
+                .collect(),
+        );
+        f.graph.remove_node(f.shape_present);
+        assert!(
+            !observed(&f.graph),
+            "publishing present as an output is not an observation"
+        );
+
+        f.graph
+            .value_mut(f.present)
+            .set_name(Some("captured_present".into()));
+        let condition = f
+            .graph
+            .create_named_value("condition", DataType::Bool, vec![]);
+        f.graph.add_input(condition);
+        let extent = f.graph.create_value(DataType::Int64, static_shape([4]));
+        let owner = f.graph.insert_node(Node::new(
+            NodeId(0),
+            "If",
+            vec![Some(condition)],
+            vec![extent],
+        ));
+        f.graph.add_output(extent);
+        for name in ["then_branch", "else_branch"] {
+            let mut body = Graph::new();
+            let cache = body.create_named_value(
+                "captured_present",
+                DataType::Float16,
+                static_shape([1, 1, 4, 2]),
+            );
+            let shape = body.create_value(DataType::Int64, static_shape([4]));
+            body.insert_node(Node::new(
+                NodeId(0),
+                "Shape",
+                vec![Some(cache)],
+                vec![shape],
+            ));
+            body.add_output(shape);
+            f.graph.set_subgraph(owner, name, body);
+        }
+        assert!(!f.graph.has_uses(f.present));
+        assert!(observed(&f.graph));
+    }
+
+    #[test]
+    fn storage_rewrite_retains_widening_captured_by_if() {
+        for dtype in [DataType::Float16, DataType::BFloat16] {
+            let mut f = fixture(dtype);
+            let observed_shapes =
+                [f.shape_past, f.shape_present].map(|id| f.graph.node(id).outputs[0].unwrap());
+            f.graph.set_outputs(
+                f.graph
+                    .outputs()
+                    .iter()
+                    .copied()
+                    .filter(|value| !observed_shapes.contains(value))
+                    .collect(),
+            );
+            f.graph.remove_node(f.shape_past);
+            f.graph.remove_node(f.shape_present);
+            f.graph
+                .value_mut(f.wide_past)
+                .set_name(Some("captured_wide_past".into()));
+
+            let condition = f
+                .graph
+                .create_named_value("condition", DataType::Bool, vec![]);
+            f.graph.add_input(condition);
+            let branch_shape = f.graph.value(f.wide_past).shape().to_vec();
+            let output = f
+                .graph
+                .create_value(DataType::Float32, branch_shape.clone());
+            let owner = f.graph.insert_node(Node::new(
+                NodeId(0),
+                "If",
+                vec![Some(condition)],
+                vec![output],
+            ));
+            f.graph.add_output(output);
+            for name in ["then_branch", "else_branch"] {
+                let mut body = Graph::new();
+                let wide = body.create_named_value(
+                    "captured_wide_past",
+                    DataType::Float32,
+                    branch_shape.clone(),
+                );
+                let returned = body.create_value(DataType::Float32, branch_shape.clone());
+                body.insert_node(Node::new(
+                    NodeId(0),
+                    "Identity",
+                    vec![Some(wide)],
+                    vec![returned],
+                ));
+                body.add_output(returned);
+                f.graph.set_subgraph(owner, name, body);
+            }
+            assert_eq!(f.graph.consumers(f.wide_past), vec![f.attention]);
+            assert!(
+                MatchSession::new(&f.graph)
+                    .unwrap()
+                    .has_lexical_capture(f.wide_past)
+            );
+            rewrite(&mut f.graph, f.attention);
+            assert_eq!(f.graph.node(f.attention).inputs[4], Some(f.past));
+            assert!(f.graph.try_node(f.past_load).is_some());
+            assert!(
+                MatchSession::new(&f.graph)
+                    .unwrap()
+                    .has_lexical_capture(f.wide_past)
+            );
+        }
     }
 
     #[test]
