@@ -82,6 +82,7 @@ members = [
     # the shared-EP (CUDA-shaped) ownership path on GPU-less hosts.
     "crates/nxrt-ep-shared-mock-plugin",
     "crates/nxrt-ep-drift-plugin",
+    "crates/nxrt-ep-ane",
     "crates/nxrt-mldrift-sys",
     # Test-only helper crate (publish = false): real-ORT + cdylib discovery.
     "crates/nxrt-ort-testkit",
