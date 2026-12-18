@@ -453,7 +453,6 @@ impl ProcessorConfigurationError {
                 cause.is::<crate::GenerationCancelled>()
                     || cause.is::<std::collections::TryReserveError>()
                     || cause.is::<nxrt_memory_api::MemoryError>()
-                    || cause.is::<crate::byte_stream::ProbeError>()
                     || matches!(
                         cause.downcast_ref::<fancy_regex::Error>(),
                         Some(fancy_regex::Error::Budget(_))
