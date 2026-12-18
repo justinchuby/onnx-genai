@@ -57,7 +57,8 @@ impl Qwen4MtpRunner {
         onnx_load_limits: &nxrt_loader::OnnxLoadLimits,
         governor: &Arc<EngineResourceGovernor>,
     ) -> anyhow::Result<Self> {
-        let selection = crate::GgufSourceSelection::Discover(path.to_path_buf());
+        let selection =
+            nxrt_model_io::gguf_source::GgufSourceSelection::Discover(path.to_path_buf());
         let mapping = governor.mapping_admission();
         let control = crate::ModelLoadControl::uncancelled();
         let sources = crate::engine::gguf_sources::admit(

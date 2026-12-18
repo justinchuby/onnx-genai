@@ -2,7 +2,8 @@
 use anyhow::{Context, Result, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use futures_util::{SinkExt, StreamExt};
-use nxrt_engine::{EngineDecodeBackend, GgufSourceSelection, NativeDecodeDevice};
+use nxrt_engine::{EngineDecodeBackend, NativeDecodeDevice};
+use nxrt_model_io::gguf_source::GgufSourceSelection;
 use nxrt_server::{AppState, ServerConfig};
 use serde_json::{Value, json};
 use std::{

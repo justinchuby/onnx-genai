@@ -7,6 +7,7 @@ use axum::{
 use base64::Engine as _;
 use nxrt_engine::{EngineConfig, EngineDecodeBackend, NativeDecodeDevice};
 use nxrt_engine::{ResourceLimit, ResourceLimits};
+use nxrt_model_io::gguf_source::GgufSourceSelection;
 use nxrt_server::{AppState, ParallelWorkerCount, ServerConfig, app};
 use serde_json::{Value, json};
 use tower::ServiceExt;
@@ -64,7 +65,7 @@ async fn native_paired_image_http_uses_real_chunks_without_vocab_marker_and_stre
             ServerConfig {
                 parallel: ParallelWorkerCount::new(workers).unwrap(),
                 engine_config: EngineConfig {
-                    mmproj: Some(nxrt_engine::GgufSourceSelection::Discover(mmproj.clone())),
+                    mmproj: Some(GgufSourceSelection::Discover(mmproj.clone())),
                     decode_backend: EngineDecodeBackend::Native,
                     native_device: Some(NativeDecodeDevice::Cpu),
                     limits: ResourceLimits {

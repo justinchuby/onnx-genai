@@ -541,7 +541,7 @@ fn qualify_real_qwen4(profile: AttentionProfile) -> anyhow::Result<()> {
     let expected = pins["source_files"]
         .as_array()
         .context("missing pinned Qwen4 shard inventory")?;
-    let selection = crate::GgufSourceSelection::exact(
+    let selection = nxrt_model_io::gguf_source::GgufSourceSelection::exact(
         expected
             .iter()
             .map(|entry| {

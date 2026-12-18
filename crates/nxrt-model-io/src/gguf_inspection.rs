@@ -4,7 +4,15 @@ use nxrt_loader::{
     GgufHeaderSource, GgufMemberHeader, gguf_group_index, gguf_split_filename, gguf_split_info,
     read_gguf_signature, scan_gguf_header,
 };
-use std::io::{self, Read};
+use std::{
+    io::{self, Read},
+    num::NonZeroUsize,
+};
+
+/// Default maximum bytes read from each GGUF member's header.
+pub const DEFAULT_GGUF_HEADER_BYTES: NonZeroUsize = NonZeroUsize::new(64 * 1024 * 1024).unwrap();
+/// Default maximum number of members inspected in one GGUF role.
+pub const DEFAULT_GGUF_MAX_SHARDS: NonZeroUsize = NonZeroUsize::new(256).unwrap();
 
 /// Validate a complete GGUF group and return its member names in header split order.
 /// `open_member` supplies a reader at byte zero and its actual opened length;
