@@ -29,7 +29,9 @@ and spatial merging together so preprocessing, graph construction, and token
 accounting can use the same dimensions. Mobius can specialize a patch-only
 windowed MLP projector to one resolved rectangle. Rotary coordinates, clipped
 window visibility, and merger groups use the same grid. The graph exposes its
-pixel dimensions and projected feature count. Windowed GGUF admission still
+pixel dimensions and projected feature count. The dense lowering requires a
+matching batch-one Float32 NCHW input and rejects grids whose score and mask
+intermediates exceed its 512 MiB feasibility limit. Windowed GGUF admission still
 refuses this profile: the serving path does not yet bind a request's resolved
 grid to the corresponding graph or use its feature count for admission.
 

@@ -1357,6 +1357,9 @@ struct WindowAttention {
     full_every: std::num::NonZeroUsize,
 }
 
+// Coarse feasibility bound for this dense lowering, not a whole-graph budget.
+const MAX_WINDOW_ATTENTION_BYTES: usize = 512 * 1024 * 1024;
+
 impl WindowAttention {
     fn visibility(self, op: &mut OpBuilder<'_>, grid: PatchGrid) -> Result<Value> {
         let columns = grid.width.div_ceil(self.patch_edge);
@@ -1407,7 +1410,27 @@ impl Module for ClipEncoder {
     type Inputs = Value;
     type Outputs = ClipFeatures;
     fn forward(&self, op: &mut OpBuilder<'_>, mut input: Value) -> Result<ClipFeatures> {
-        op.type_info(&input)?;
+        let input_type = op.type_info(&input)?;
+        if self.window_attention.is_some() {
+            let height = self.grid.height as i64 * self.patch_size;
+            let width = self.grid.width as i64 * self.patch_size;
+            let expected = [1, 3, height, width];
+            require(
+                "window attention",
+                input_type.is_some_and(|info| {
+                    info.dtype == DataType::Float32
+                        && info.shape.len() == expected.len()
+                        && info
+                            .shape
+                            .iter()
+                            .zip(expected)
+                            .all(|(dim, size)| dim.as_const() == Some(size))
+                }),
+                &format!(
+                    "expected Float32 NCHW {expected:?} for the resolved {width}x{height} pixel grid with batch 1, got {input_type:?}; bind the exact resolved input or build a matching graph"
+                ),
+            )?;
+        }
         if let Some((scale, bias)) = self.input_scale_bias {
             input = op.onnx("Mul", &[Input::Value(&input), Input::F32(scale)], &[])?;
             if bias != 0.0 {
@@ -2517,7 +2540,9 @@ impl ClipModel {
             [width, height, window_pixels]
                 .into_iter()
                 .all(|extent| extent > 0 && extent.is_multiple_of(merge_pixels)),
-            "image dimensions and window edge must align to complete spatial merge groups",
+            &format!(
+                "image {width}x{height} and window edge {window_pixels} must be positive multiples of the {merge_pixels}-pixel patch/merge alignment"
+            ),
         )?;
         let grid = PatchGrid {
             height: height / self.patch_size,
@@ -2533,6 +2558,36 @@ impl ClipModel {
                     .is_some_and(|n| n <= i64::MAX as usize),
             "image grid exceeds the ONNX dimension range",
         )?;
+        if let Some(first) = self.encoder.blocks.first() {
+            let heads = first.attention.heads as usize;
+            let visibility_bytes = if full_every.get() > 1 {
+                size_of::<bool>()
+            } else {
+                0
+            };
+            // Conservatively cover scaled/masked scores and probabilities
+            // plus one shared visibility plane. The forward requires batch 1.
+            let bytes = grid.count().checked_mul(grid.count()).and_then(|cells| {
+                heads
+                    .checked_mul(3 * size_of::<f32>())
+                    .and_then(|n| n.checked_add(visibility_bytes))
+                    .and_then(|bytes_per_cell| cells.checked_mul(bytes_per_cell))
+            });
+            if bytes.is_none_or(|n| n > MAX_WINDOW_ATTENTION_BYTES) {
+                return Err(bad(
+                    "window attention",
+                    &format!(
+                        "{width}x{height} pixels ({}x{} patches) with {heads} heads requires {} for dense FP32 scores and visibility at batch 1, exceeding the {MAX_WINDOW_ATTENTION_BYTES}-byte limit; reduce the resolved grid or use a bounded attention lowering",
+                        grid.width,
+                        grid.height,
+                        bytes.map_or_else(
+                            || "more bytes than the platform can address".to_owned(),
+                            |n| format!("{n} bytes")
+                        ),
+                    ),
+                ));
+            }
+        }
         self.patch_rows = (height / merge_pixels) * (width / merge_pixels);
         self.encoder.grid = grid;
         self.encoder.window_attention = Some(WindowAttention {
