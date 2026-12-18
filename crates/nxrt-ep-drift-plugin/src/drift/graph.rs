@@ -524,41 +524,24 @@ fn recurrence_ports_have_dtype(
         .all(|id| admits(graph.value(id).dtype()))
 }
 
-fn unit_range_extent(graph: &Graph, node: &Node, version: u64) -> Option<nxrt_ir::Dim> {
-    if !node.is_default_domain()
-        || node.op_type != "Range"
-        || version < 11
-        || !node.attributes.is_empty()
-    {
-        return None;
-    }
-    let ([Some(start), Some(limit), Some(delta)], [Some(output)]) = (node.inputs(), node.outputs())
-    else {
-        return None;
-    };
-    if [*start, *limit, *delta, *output]
-        .into_iter()
-        .any(|id| graph.value(id).dtype() != DataType::Int64)
-        || [*start, *limit, *delta].into_iter().any(|id| {
-            !graph
-                .value(id)
-                .tensor_shape()
-                .is_some_and(|shape| shape.is_empty())
+fn range_needs_value_sized_standalone(graph: &Graph, node: &Node) -> bool {
+    graph.nodes().len() == 1
+        && node
+            .input_values()
+            .any(|id| graph.inputs().contains(&id) && !graph.is_constant_initializer(id))
+        && node.output_values().any(|id| {
+            graph.value(id).tensor_shape().is_none_or(|shape| {
+                shape.iter().any(|extent| {
+                    !extent.is_static()
+                        && !graph.inputs().iter().any(|&id| {
+                            graph
+                                .value(id)
+                                .tensor_shape()
+                                .is_some_and(|shape| shape.contains(extent))
+                        })
+                })
+            })
         })
-        || constant_i64_tensor(graph, node, 2, 0).ok()?.as_slice() != [1]
-    {
-        return None;
-    }
-    let [extent] = graph.value(*output).tensor_shape()?.as_slice() else {
-        return None;
-    };
-    Some(*extent)
-}
-
-fn unit_range_gpu_count(count: usize) -> Option<i32> {
-    i32::try_from(count)
-        .ok()
-        .filter(|count| (1..=(i32::MAX - 3) / 2).contains(count))
 }
 
 fn admits_source_node<'g>(
@@ -604,22 +587,10 @@ fn admits_source_node<'g>(
     if effective.op_type == "RMSNormalization" {
         return crate::layer_normalization::admits_graph_rms_fp32(effective, graph, version);
     }
-    if effective.op_type == "Range" {
-        // Runtime scalar values cannot specialize a result allocation.
-        // A shape-derived Range may fold; a unit step can use a result
-        // extent already available from the input shape bindings.
-        return (version >= 11
-            && matches!(effective.inputs(), [Some(_), Some(_), Some(_)])
-            && (0..3).all(|slot| has_static_int64_param(graph, effective, slot)))
-            || unit_range_extent(graph, effective, version).is_some_and(|extent| match extent {
-                nxrt_ir::Dim::Static(count) => unit_range_gpu_count(count).is_some(),
-                nxrt_ir::Dim::Symbolic(_) => graph.inputs().iter().any(|&id| {
-                    graph
-                        .value(id)
-                        .tensor_shape()
-                        .is_some_and(|shape| shape.contains(&extent))
-                }),
-            });
+    if effective.op_type == "Range" && range_needs_value_sized_standalone(graph, effective) {
+        // Unlike a shape-derived Range in a larger graph, an isolated Range
+        // with an unbound extent needs the per-node runtime scalar sizing path.
+        return false;
     }
     if effective.op_type == "Swish" {
         return crate::elementwise::swish_alpha(effective, version).is_some()
@@ -704,6 +675,7 @@ fn admits_source_node<'g>(
             effective.op_type.as_str(),
             "Shape"
                 | "Constant"
+                | "Range"
                 | "Abs"
                 | "Add"
                 | "BitwiseXor"
@@ -6729,12 +6701,24 @@ MAIN_FUNCTION($0) {{
             }
             continue;
         }
-        if node.overload.is_empty()
+        if node.is_default_domain()
+            && node.op_type == "Range"
+            && opset >= 11
+            && node.overload.is_empty()
             && !node.has_runtime_artifact()
-            && let Some(count) = unit_range_extent(graph, node, opset)
-                .and_then(|extent| extent.as_static())
-                .and_then(unit_range_gpu_count)
-            && let ([Some(start), Some(limit), _], [Some(output)]) = (node.inputs(), node.outputs())
+            && node.attributes.is_empty()
+            && let ([Some(start), Some(limit), Some(delta)], [Some(output)]) =
+                (node.inputs(), node.outputs())
+            && [*start, *limit, *delta, *output]
+                .into_iter()
+                .all(|value| graph.value(value).dtype() == DataType::Int64)
+            && [*start, *limit, *delta]
+                .into_iter()
+                .all(|value| logical_shape(graph, value).is_ok_and(|shape| shape.is_empty()))
+            && constant_i64_tensor(graph, node, 2, 0).is_ok_and(|delta| delta == [1])
+            && let [count] = logical_shape(graph, *output)?.as_slice()
+            && let Ok(count) = i32::try_from(*count)
+            && (1..=(i32::MAX - 3) / 2).contains(&count)
         {
             let start = bind_value(graph, &mut builder, &mut values, *start)?;
             let limit = bind_value(graph, &mut builder, &mut values, *limit)?;
@@ -14332,6 +14316,54 @@ fn narrow_add_uses_whole_graph_only_for_a_proven_nonempty_broadcast() {
         ));
         assert_eq!(admits_source(&graph), whole);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn standalone_value_sized_range_does_not_take_shape_specialization() {
+    use nxrt_ir::{Dim, TensorData, static_shape};
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 13);
+    let start = graph.create_named_value("start", DataType::Int64, vec![]);
+    let limit = graph.create_named_value("limit", DataType::Int64, vec![]);
+    let delta = graph.create_named_value("delta", DataType::Int64, vec![]);
+    let length = Dim::Symbolic(graph.intern_symbol("length"));
+    let output = graph.create_named_value("output", DataType::Int64, vec![length]);
+    graph.set_inputs(vec![start, limit, delta]);
+    graph.add_output(output);
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "Range",
+        vec![Some(start), Some(limit), Some(delta)],
+        vec![output],
+    ));
+    assert!(!admits_source(&graph));
+
+    for (id, value) in [(start, 0_i64), (delta, 2)] {
+        graph.set_initializer(
+            id,
+            WeightRef::Inline(
+                TensorData::from_raw(DataType::Int64, vec![], value.to_le_bytes().to_vec()).into(),
+            ),
+        );
+    }
+    let source_length = Dim::Symbolic(graph.intern_symbol("source_length"));
+    let input = graph.create_named_value("x", DataType::Float32, vec![source_length]);
+    let shape = graph.create_value(DataType::Int64, static_shape([1]));
+    graph.set_inputs(vec![input]);
+    graph.insert_node(Node::new(
+        NodeId(1),
+        "Shape",
+        vec![Some(input)],
+        vec![shape],
+    ));
+    let mut reduction = Node::new(NodeId(2), "ReduceMax", vec![Some(shape)], vec![limit]);
+    reduction
+        .attributes
+        .insert("keepdims".into(), nxrt_ir::Attribute::Int(0));
+    graph.insert_node(reduction);
+    graph.validate().unwrap();
+    assert!(admits_source(&graph), "retain shape-derived specialization");
 }
 
 #[cfg(test)]
