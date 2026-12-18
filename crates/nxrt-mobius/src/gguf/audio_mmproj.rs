@@ -59,6 +59,12 @@ pub struct BuiltAudio {
     pub audio: AudioContract,
 }
 
+/// One Qwen2A graph specialized to a preprocessed mel input.
+pub struct BuiltQwen2aAudio {
+    pub model: BuiltAudioMmproj,
+    pub projected_frames: usize,
+}
+
 fn bad(field: &str, detail: &str) -> MobiusError {
     MobiusError::InvalidArgument(format!("GGUF audio {field}: {detail}"))
 }
@@ -385,6 +391,14 @@ fn resolve_audio_projector(
 }
 
 pub fn resolve(i: &GgufIndex<'_>, options: BuildOptions) -> Result<ResolvedAudio> {
+    resolve_audio(i, options, None)
+}
+
+fn resolve_audio(
+    i: &GgufIndex<'_>,
+    options: BuildOptions,
+    qwen2a_mel_frames: Option<usize>,
+) -> Result<ResolvedAudio> {
     if !matches!(
         i.metadata.get("general.architecture"),
         Some(M::String("clip"))
@@ -404,7 +418,12 @@ pub fn resolve(i: &GgufIndex<'_>, options: BuildOptions) -> Result<ResolvedAudio
         ));
     }
     let has_vision = boolean(i, "clip.has_vision_encoder", false)?;
-    let proj_type = ProjectorRole::Audio.require(i)?.to_owned();
+    let proj_type = if qwen2a_mel_frames.is_some() {
+        ProjectorRole::require_preprocessed_qwen2a(i)?;
+        "qwen2a".to_owned()
+    } else {
+        ProjectorRole::Audio.require(i)?.to_owned()
+    };
 
     let count = size(i, "clip.audio.block_count")?;
     if count == 0 || count > options.max_layers || i.tensors.len() > options.max_tensors {
@@ -471,8 +490,58 @@ pub fn resolve(i: &GgufIndex<'_>, options: BuildOptions) -> Result<ResolvedAudio
         "gemma4a" | "gemma4ua" | "voxtral_rt" => NormKind::RmsNorm,
         _ => NormKind::LayerNorm,
     };
-    let stem = resolve_stem(&tensors, &proj_type)?;
-    let projector = resolve_audio_projector(&tensors, &proj_type, stack_factor)?;
+    let (stem, projector) = if let Some(frames) = qwen2a_mel_frames {
+        if stack_factor != 1 {
+            return Err(bad(
+                "clip.audio.projector.stack_factor",
+                "Qwen2A has no frame stacking; use the original projector contract",
+            ));
+        }
+        let positions = tensor_shape(&tensors, "a.position_embd.weight")?;
+        if !matches!(positions, [capacity, width] if *width == hidden && frames >= 3 && frames.div_ceil(2) <= *capacity)
+        {
+            return Err(bad(
+                "a.position_embd.weight",
+                &format!(
+                    "Qwen2A mel_frames={frames} requires at least one pooled row and {} learned position rows of width {hidden}; got {positions:?}. Select a nonempty frame count in the source capacity",
+                    frames.div_ceil(2)
+                ),
+            ));
+        }
+        for (conv, channels) in [(1, n_mel), (2, hidden)] {
+            let weight = format!("a.conv1d.{conv}.weight");
+            let dims = tensor_shape(&tensors, &weight)?;
+            if dims != [hidden, channels, 3] {
+                return Err(bad(
+                    &weight,
+                    &format!(
+                        "Qwen2A expects [{hidden}, {channels}, 3] for padding 1, got {dims:?}; use the original convolution"
+                    ),
+                ));
+            }
+            tensor_shape(&tensors, &format!("a.conv1d.{conv}.bias"))?;
+        }
+        let projection = req_linear(&tensors, "mm.a.fc")?;
+        tensor_shape(&tensors, "mm.a.fc.bias")?;
+        (
+            AudioStem::WhisperConv1d {
+                conv1_weight: "a.conv1d.1.weight".into(),
+                conv1_bias: Some("a.conv1d.1.bias".into()),
+                conv2_weight: "a.conv1d.2.weight".into(),
+                conv2_bias: Some("a.conv1d.2.bias".into()),
+            },
+            AudioProjector::SingleLinear {
+                stack_factor,
+                norm: None,
+                projection,
+            },
+        )
+    } else {
+        (
+            resolve_stem(&tensors, &proj_type)?,
+            resolve_audio_projector(&tensors, &proj_type, stack_factor)?,
+        )
+    };
 
     let ffn_act = match proj_type.as_str() {
         "conformer"
@@ -573,6 +642,32 @@ pub fn resolve(i: &GgufIndex<'_>, options: BuildOptions) -> Result<ResolvedAudio
 
     let post_norm = opt_norm(&tensors, "a.post_ln", default_norm)
         .or_else(|| opt_norm(&tensors, "a.norm", default_norm));
+    if qwen2a_mel_frames.is_some() {
+        if rope_theta.is_some() {
+            return Err(bad(
+                "clip.audio.rope.freq_base",
+                "Qwen2A uses learned positions without rotary; use the original contract",
+            ));
+        }
+        for key in ["a.post_ln.weight", "a.post_ln.bias"] {
+            tensor_shape(&tensors, key)?;
+        }
+        for (il, layer) in layers.iter().enumerate() {
+            if !matches!(&layer.attention, AttentionWeights::Separate { query, key, value }
+                if query.bias.is_some() && key.bias.is_none() && value.bias.is_some())
+                || !matches!(&layer.ffn, FfnWeights::TwoLayer { up, down, .. }
+                    if up.bias.is_some() && down.bias.is_some())
+                || layer.norm1.bias.is_none()
+                || layer.norm2.bias.is_none()
+                || layer.attention_output.bias.is_none()
+            {
+                return Err(bad(
+                    &format!("a.blk.{il}"),
+                    "Qwen2A needs affine LayerNorm, separate biased Q/V and biasless K, biased attention output and a biased two-layer GELU FFN; use the original transformer block",
+                ));
+            }
+        }
+    }
     let declared_projection = opt_size(i, "clip.audio.projection_dim")?;
 
     let stem_stride = match &stem {
@@ -593,7 +688,11 @@ pub fn resolve(i: &GgufIndex<'_>, options: BuildOptions) -> Result<ResolvedAudio
     );
     let total_frame_stride = stem_stride
         .saturating_mul(stack_factor.max(1))
-        .saturating_mul(if proj_ds { 2 } else { 1 })
+        .saturating_mul(if proj_ds || qwen2a_mel_frames.is_some() {
+            2
+        } else {
+            1
+        })
         .max(1);
 
     let preprocess_kind = match proj_type.as_str() {
@@ -613,6 +712,7 @@ pub fn resolve(i: &GgufIndex<'_>, options: BuildOptions) -> Result<ResolvedAudio
         rope_theta,
         post_norm,
         layers,
+        average_pool_before_post_norm: qwen2a_mel_frames.is_some(),
         projector,
         declared_projection,
         tensors,
@@ -645,5 +745,29 @@ pub fn build(i: &GgufIndex<'_>, options: BuildOptions) -> Result<BuiltAudio> {
     Ok(BuiltAudio {
         model,
         audio: resolved.audio,
+    })
+}
+
+/// Build only the Qwen2A projector for a fixed number of preprocessed mel frames.
+///
+/// The caller supplies Float32 `[1, n_mel, mel_frames]` features. This does not
+/// admit encoded-audio requests or validate waveform preprocessing.
+pub fn build_qwen2a_for_mel_frames(
+    i: &GgufIndex<'_>,
+    options: BuildOptions,
+    mel_frames: usize,
+) -> Result<BuiltQwen2aAudio> {
+    let resolved = resolve_audio(i, options, Some(mel_frames))?;
+    let mut model = resolved.module.build_with_frames(
+        Limits {
+            max_nodes: options.max_nodes,
+            max_inline_bytes: options.max_inline_bytes,
+        },
+        Some(mel_frames),
+    )?;
+    package_functions::package_gguf_functions(&mut model.artifact.graph)?;
+    Ok(BuiltQwen2aAudio {
+        model,
+        projected_frames: mel_frames.div_ceil(2) / 2,
     })
 }
