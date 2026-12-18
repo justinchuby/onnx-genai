@@ -86,7 +86,7 @@ fn symbolic_fp64_gelu_bias_checks_its_runtime_width() {
             HashMap::new(),
         ));
         let mut session = InferenceSession::builder()
-            .model_graph(graph)
+            .model_graph(graph, std::sync::Arc::new(nxrt_loader::WeightStore::new()))
             .device(DevicePreference::Cpu)
             .build()
             .unwrap_or_else(|err| panic!("lower {op} with symbolic FP64 bias: {err}"));

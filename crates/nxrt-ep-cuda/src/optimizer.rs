@@ -5204,7 +5204,7 @@ mod tests {
     #[test]
     fn decomposed_silu_keeps_narrow_stores_in_portable_graphs() {
         let mut graph = decomposed_swiglu_glue_graph(DataType::Float16);
-        CudaSiluFusion::Standalone
+        CudaSiluFusion(CudaRewriteTarget::Standalone)
             .run(&mut graph, &PassContext::new().with_serializable_graph())
             .unwrap();
         assert_eq!(graph.num_nodes(), 3);
