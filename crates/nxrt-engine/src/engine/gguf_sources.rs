@@ -28,7 +28,9 @@ pub(crate) fn build_mtp_sidecar(
         .map(|source| source.gguf_index())
         .transpose()
         .context("read target GGUF metadata to pair the MTP sidecar")?;
-    let model = if is_nemo(draft_index) || target_index.as_ref().is_some_and(is_nemo) {
+    let model = if is_nemo(draft_index)
+        || target_index.as_ref().is_some_and(|target| is_nemo(target))
+    {
         drop(target_index);
         let target = nxrt_loader::AdmittedGgufGroup::from_sources(
             target_sources,
