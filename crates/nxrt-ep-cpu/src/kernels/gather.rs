@@ -8,6 +8,7 @@ use std::mem::MaybeUninit;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use nxrt_ep_api::{EpError, Kernel, KernelFactory, Result, TensorMut, TensorView};
+use nxrt_ep_ops::gather::normalize_index;
 use nxrt_ir::{DataType, Node, is_contiguous};
 
 use super::{check_arity, elem_size, to_dense_bytes, to_dense_i64, write_dense_bytes};
@@ -54,20 +55,6 @@ fn checked_product(shape: &[usize], what: &str) -> Result<usize> {
             EpError::KernelFailed(format!("Gather: {what} overflowed for shape {shape:?}"))
         })
     })
-}
-
-fn normalize_index(raw: i64, axis_dim: usize) -> Result<usize> {
-    let normalized = if raw < 0 {
-        raw as i128 + axis_dim as i128
-    } else {
-        raw as i128
-    };
-    if normalized < 0 || normalized >= axis_dim as i128 {
-        return Err(EpError::KernelFailed(format!(
-            "Gather: index {raw} out of range for axis dim {axis_dim}"
-        )));
-    }
-    Ok(normalized as usize)
 }
 
 fn borrow_or_copy_u8_bytes<'a>(view: &'a TensorView<'_>) -> Result<Cow<'a, [u8]>> {
