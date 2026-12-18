@@ -1,5 +1,6 @@
 //! Explicit semantic source selection and coarse guards for bare GGUF preparation.
-use std::num::NonZeroUsize;
+use crate::EngineConfig;
+use std::{num::NonZeroUsize, path::Path};
 
 /// Actual authored ONNX cache storage, separate from the paged logical KV codec.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,5 +46,27 @@ impl GgufImportPolicy {
     /// Whether an explicit JSON source requires a bare GGUF consumer.
     pub fn has_source_configs(&self) -> bool {
         self.hf_config.is_some() || !self.auxiliary_configs.is_empty()
+    }
+}
+
+/// Engine options accepted at the authored workflow package boundary.
+pub(crate) struct WorkflowPackageConfig(EngineConfig);
+
+impl WorkflowPackageConfig {
+    pub(crate) fn admit(directory: &Path, config: EngineConfig) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            !config.gguf_import.has_source_configs(),
+            "workflow package {} has no GGUF source configuration consumer; remove --hf-config/--gguf-source-config or select original GGUF sources",
+            directory.display()
+        );
+        anyhow::ensure!(
+            config.startup_lora.is_empty(),
+            "--lora/--lora-scaled startup files require an ordinary Native CPU contracted decoder and its proved low-rank targets; this composite workflow has no startup file-registration capability"
+        );
+        Ok(Self(config))
+    }
+
+    pub(crate) fn into_inner(self) -> EngineConfig {
+        self.0
     }
 }

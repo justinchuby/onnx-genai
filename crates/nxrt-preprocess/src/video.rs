@@ -18,33 +18,33 @@ use nxrt_metadata::PixelValueRange;
 
 /// Decoded sequence of RGB8 video frames with uniform spatial dimensions.
 #[derive(Debug, Clone)]
-pub(crate) struct RgbFrameSequence {
-    pub(crate) width: u32,
-    pub(crate) height: u32,
+pub struct RgbFrameSequence {
+    pub width: u32,
+    pub height: u32,
     /// Each entry is row-major RGB8 bytes of length `width * height * 3`.
-    pub(crate) frames: Vec<Vec<u8>>,
+    pub frames: Vec<Vec<u8>>,
 }
 
-/// Optional planar or interleaved float32 audio waveform to mux alongside video.
+/// Interleaved PCM audio to mux alongside video.
 #[derive(Debug, Clone)]
-pub(crate) struct AudioTrackInput<'a> {
+pub struct AudioTrackInput<'a> {
     /// Interleaved signed 16-bit PCM samples (`[L0, R0, L1, R1, ...]`).
-    pub(crate) pcm_i16: &'a [i16],
-    pub(crate) sample_rate_hz: u32,
-    pub(crate) channels: u16,
+    pub pcm_i16: &'a [i16],
+    pub sample_rate_hz: u32,
+    pub channels: u16,
 }
 
 /// Convert raw floating-point pixel tensor values into an RGB8 frame sequence.
 ///
 /// Accepts standard visual tensor layouts:
-/// - `[B, 3, T, H, W]` (5D video: Wan2.2 / Cosmos3 / CogVideoX)
+/// - `[B, 3, T, H, W]` (5D video)
 /// - `[B, 3, H, W]` (4D image)
 /// - `[3, T, H, W]` (unbatched 4D video when dim 0 == 3 and dim 1 != 3 or T > 1)
 /// - `[T, 3, H, W]` (4D frame-major video)
 /// - `[3, H, W]` (3D image)
 ///
 /// Only batch index 0 is extracted when `B >= 1`.
-pub(crate) fn extract_rgb_frames(
+pub fn extract_rgb_frames(
     values: &[f32],
     shape: &[i64],
     value_range: PixelValueRange,
@@ -164,7 +164,7 @@ pub(crate) fn extract_rgb_frames(
 }
 
 /// Encode one RGB8 frame to PNG or JPEG bytes.
-pub(crate) fn encode_rgb_image(
+pub fn encode_rgb_image(
     width: u32,
     height: u32,
     rgb: &[u8],
@@ -186,7 +186,7 @@ pub(crate) fn encode_rgb_image(
 
 /// Convert float32 waveform (`[B, C, N]`, `[C, N]`, or `[N]`) in `[-1, 1]` to
 /// interleaved signed 16-bit PCM samples plus resolved channel count.
-pub(crate) fn float_audio_to_interleaved_i16(
+pub fn float_audio_to_interleaved_i16(
     values: &[f32],
     shape: &[i64],
     declared_channels: Option<u16>,
@@ -271,7 +271,7 @@ fn select_h264_level_idc(width: u32, height: u32, fps: f64) -> anyhow::Result<u8
 
 /// Mux an RGB8 frame sequence and optional PCM audio track into a playable
 /// ISO-BMFF `.mp4` container (`avc1` H.264 Baseline `I_PCM` + optional `twos` PCM).
-pub(crate) fn mux_mp4(
+pub fn mux_mp4(
     sequence: &RgbFrameSequence,
     fps: f32,
     audio: Option<AudioTrackInput<'_>>,
