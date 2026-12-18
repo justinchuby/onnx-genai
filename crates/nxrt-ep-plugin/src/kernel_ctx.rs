@@ -663,11 +663,22 @@ pub(crate) unsafe fn allocate_output(
         let get_mem_info = api.GetTensorMemoryInfo.ok_or(
             "OrtApi.GetTensorMemoryInfo is unavailable for Device output; use a compatible host",
         )?;
+        let release_status = api.ReleaseStatus.ok_or(
+            "OrtApi.ReleaseStatus is unavailable for Device output; use a compatible host",
+        )?;
         let mut info = std::ptr::null();
         crate::dispatch_probe::ort_call();
         let status = unsafe { get_mem_info(value, &mut info) };
         if !status.is_null() {
-            return Err(format!("GetTensorMemoryInfo failed for output {index}"));
+            // SAFETY: This non-null error was returned by the same host API.
+            let message =
+                unsafe { crate::status::take_status_message(api, status, release_status) }
+                    .unwrap_or_else(|| {
+                        "host returned no diagnostic; check the device allocator".into()
+                    });
+            return Err(format!(
+                "GetTensorMemoryInfo failed for output {index}: {message}"
+            ));
         }
         let device = unsafe { device_from_memory_info(api, info, format_args!("output {index}")) }?;
         (info, device)
@@ -780,10 +791,13 @@ mod tests {
     /// assertion fails with 1 call instead of 0 (verified).
     #[test]
     fn output_memory_info_is_queried_only_when_the_caller_asked_for_it() {
+        unsafe extern "C" fn unused_release_status(_: ort::OrtStatusPtr) {}
+
         let mut api: ort::OrtApi = unsafe { std::mem::zeroed() };
         api.KernelContext_GetOutput = Some(fake_get_output);
         api.GetTensorMutableData = Some(fake_get_mutable_data);
         api.GetTensorMemoryInfo = Some(counting_get_mem_info);
+        api.ReleaseStatus = Some(unused_release_status);
         api.MemoryInfoGetDeviceType = Some(fake_gpu_memory_device_type);
         api.MemoryInfoGetName = Some(fake_rocm_memory_name);
         api.MemoryInfoGetId = Some(fake_cuda_memory_id);
@@ -816,6 +830,50 @@ mod tests {
         assert!(
             unsafe { allocate_output(&api, ctx, 0, &[2, 2], DataType::Float32, true) }.is_err()
         );
+    }
+
+    #[test]
+    fn device_output_preserves_and_releases_memory_info_error() {
+        static RELEASED: AtomicUsize = AtomicUsize::new(0);
+
+        unsafe extern "C" fn get_memory_info_error(
+            _: *const ort::OrtValue,
+            _: *mut *const ort::OrtMemoryInfo,
+        ) -> ort::OrtStatusPtr {
+            Box::into_raw(Box::new(
+                c"GPU allocation descriptor disappeared".to_owned(),
+            ))
+            .cast()
+        }
+
+        unsafe extern "C" fn error_message(
+            status: *const ort::OrtStatus,
+        ) -> *const std::ffi::c_char {
+            // SAFETY: The failing callback returns a boxed CString.
+            unsafe { (*status.cast::<std::ffi::CString>()).as_ptr() }
+        }
+
+        unsafe extern "C" fn release_status(status: ort::OrtStatusPtr) {
+            RELEASED.fetch_add(1, Ordering::Relaxed);
+            // SAFETY: Consumes the single owner returned by the failing callback.
+            drop(unsafe { Box::from_raw(status.cast::<std::ffi::CString>()) });
+        }
+
+        let mut api: ort::OrtApi = unsafe { std::mem::zeroed() };
+        api.KernelContext_GetOutput = Some(fake_get_output);
+        api.GetTensorMutableData = Some(fake_get_mutable_data);
+        api.GetTensorMemoryInfo = Some(get_memory_info_error);
+        api.GetErrorMessage = Some(error_message);
+        api.ReleaseStatus = Some(release_status);
+        let ctx = std::ptr::dangling_mut::<ort::OrtKernelContext>();
+        let error = unsafe { allocate_output(&api, ctx, 2, &[2, 2], DataType::Float32, true) }
+            .err()
+            .expect("device placement must fail closed");
+        assert_eq!(
+            error,
+            "GetTensorMemoryInfo failed for output 2: GPU allocation descriptor disappeared"
+        );
+        assert_eq!(RELEASED.load(Ordering::Relaxed), 1);
     }
 
     /// How many times the fake ORT below was asked for a shape *reference*.
