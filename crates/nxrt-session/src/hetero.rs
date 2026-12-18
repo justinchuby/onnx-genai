@@ -1242,7 +1242,9 @@ impl HeterogeneousExecutor {
             )));
         }
         if metadata.dtype() == DataType::String {
-            return crate::executor::host_strings::decode_string_initializer(value, weight);
+            return Ok(crate::executor::host_strings::decode_string_initializer(
+                value, weight,
+            )?);
         }
         let bytes = self.weights.bytes(weight).ok_or_else(|| {
             SessionError::Internal(format!(

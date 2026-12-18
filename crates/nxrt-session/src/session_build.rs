@@ -13,8 +13,7 @@ use nxrt_shape_inference::{InferenceRegistry, MergePolicy};
 use crate::executor::NodeStateScope;
 use crate::executor::{
     BuildEnvironment, ChildBuildRequest, ChildCompiler, Executor, FallbackRequest,
-    SelectedBuildOptions, host_strings, prepare_execution, resolve_cpu_fallback,
-    validate_cpu_fallback,
+    SelectedBuildOptions, host_strings, prepare_execution, validate_cpu_fallback,
 };
 use crate::session_plan::SessionPlan;
 use crate::{Result, SessionError};
@@ -46,7 +45,33 @@ struct SessionBuildEnvironment {
 }
 
 pub(crate) fn child_compiler(policy: crate::SessionRuntimePolicy) -> ChildCompiler {
-    ChildCompiler::new(move |request| mixed::compile_child(request, policy))
+    ChildCompiler::new(move |request| mixed::compile_child(request, policy).map_err(policy_error))
+}
+
+fn policy_error(error: SessionError) -> nxrt_executor::RuntimeError {
+    nxrt_executor::RuntimeError::Composition(Box::new(error))
+}
+
+fn new_cpu_provider() -> nxrt_executor::RuntimeResult<Arc<dyn ExecutionProvider>> {
+    let mut ep = nxrt_ep_cpu::CpuExecutionProvider::new()?;
+    ep.initialize(&Default::default())?;
+    Ok(Arc::new(ep))
+}
+
+pub(crate) fn auto_detect_cpu_ep() -> Result<Arc<dyn ExecutionProvider>> {
+    Ok(new_cpu_provider()?)
+}
+
+fn resolve_cpu_fallback(
+    configured: Option<&Arc<dyn ExecutionProvider>>,
+) -> Result<Arc<dyn ExecutionProvider>> {
+    match configured {
+        Some(provider) => {
+            validate_cpu_fallback(provider.as_ref())?;
+            Ok(Arc::clone(provider))
+        }
+        None => auto_detect_cpu_ep(),
+    }
 }
 
 #[cfg(test)]
@@ -503,28 +528,6 @@ fn build_ordered_with_policy(
 }
 
 #[cfg(test)]
-pub(crate) fn build_with_cuda_requirement(
-    graph: Graph,
-    weights: Arc<WeightStore>,
-    ep: Arc<dyn ExecutionProvider>,
-    require_cuda: bool,
-    execution_resources: Option<std::sync::Arc<nxrt_ep_api::resources::ExecutionResources>>,
-    limits: &nxrt_loader::OnnxLoadLimits,
-) -> Result<Executor> {
-    build_with_mode(
-        graph,
-        weights,
-        ep,
-        require_cuda,
-        hetero_placement_env_enabled(),
-        None,
-        execution_resources.clone(),
-        limits,
-    )
-    .and_then(|plan| plan.into_selected(heterogeneous_api_error_for_test))
-}
-
-#[cfg(test)]
 pub(crate) fn build_with_heterogeneous_enabled(
     graph: Graph,
     weights: Arc<WeightStore>,
@@ -677,7 +680,7 @@ fn build_selected_for_session(
     placement: BuildPlacement,
     environment: BuildEnvironment,
 ) -> Result<Executor> {
-    Executor::build_selected(
+    Ok(Executor::build_selected(
         graph,
         weights,
         ep,
@@ -688,9 +691,10 @@ fn build_selected_for_session(
             preserve_single_opset: placement.preserve_single_opset,
             log_growing_symbols: placement.log_growing_symbols,
             child_compiler: child_compiler(placement.runtime_policy()),
+            default_host_provider: Some(new_cpu_provider),
         },
-        |request| mixed::authorize_cuda_fallback(request, placement),
-    )
+        |request| mixed::authorize_cuda_fallback(request, placement).map_err(policy_error),
+    )?)
 }
 
 /// Build the decode-specialized *inlined-body* sibling of this executor

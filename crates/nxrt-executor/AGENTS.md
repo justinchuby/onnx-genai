@@ -9,9 +9,10 @@ Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separatio
 - Concrete kernel compilation and exact graph-rebind evidence for the selected artifact owner. Precommit provider calls exclude rollback without transferring a held lock to the caller. Session decides placement, cache eviction, capture retirement, and workspace loans.
 - Transactional staging and failure cleanup of provider-owned or read-only Host initializer buffers.
 - Synchronous Host graph kernel calls and tensor-backed output ownership, without a second graph interpreter.
+- The selected provider executor: build transactions, live buffers and bindings, shape replay, dispatch, device graph lifetimes, and nested `If`/`Loop`/`Scan` execution. Ordinary child selection is injected; the Host graph compiler fixes its leaf and resource envelope.
 
 ## Does not own
-- Session construction, provider ordering or fallback policy, mixed execution scheduling, model file parsing, or EP implementations.
+- Session construction, provider ordering or fallback policy, sibling funding, mixed execution scheduling, model file parsing, or EP implementations.
 
 ## Dependency boundary
-- Depends downward on the IR, loader, shape inference, canonical tensor storage, and EP contracts. Never depends on `nxrt-session` or a plugin factory.
+- Production depends downward on the IR, loader, shape inference, canonical tensor storage, memory, and EP contracts. Session and concrete providers are test-only.

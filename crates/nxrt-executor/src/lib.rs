@@ -1,4 +1,5 @@
-//! Graph preparation shared by native executors over caller-selected providers.
+//! Graph preparation and native execution over a selected provider. Session
+//! composes selected plans; plugin factories use the fixed Host graph compiler.
 
 mod artifacts;
 mod epcontext;
@@ -10,7 +11,9 @@ mod maps;
 mod node_state;
 mod passes;
 mod runtime_error;
+pub mod selected;
 mod semantic_path;
+mod workspace;
 
 pub use artifacts::{
     ArtifactBuildFailure, ArtifactBuildTransaction, ArtifactScope,
@@ -32,8 +35,75 @@ pub use kernel::{
 };
 pub use maps::{FastMap, FastSet, FxBuildHasher};
 pub use node_state::{NodeRunStateRegistry, NodeStateScope, StateVisitor};
+pub use nxrt_ep_api::HostTensorRef;
+#[cfg(test)]
+use nxrt_session::{InferenceSession, PluginExecutionProvider, plugin_interop};
+#[cfg(test)]
+use nxrt_tensor::PendingHostTensor;
+use nxrt_tensor::tensor;
+pub use nxrt_tensor::{HostTensorAllocator, Tensor, TensorError, sequence};
 pub use passes::{WeightStoreInitializerResolver, run_ep_scoped_passes};
 pub use runtime_error::{RuntimeError, RuntimeResult};
+pub use selected::NativeGraphCompiler;
+#[cfg(test)]
+use selected::{HostArenaTicket, test_build as session_build};
+pub use workspace::{WorkspaceBounds, WorkspacePreparationReport};
+
+pub type DeviceBindingOutputs = smallvec::SmallVec<[Option<Tensor>; 16]>;
+
+/// Which selected-executor container holds the allocation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SessionBufferStorage {
+    Resident,
+    Shared,
+}
+
+/// An observation of a buffer handle, not a memory accounting record.
+#[derive(Clone, Copy, Debug)]
+pub struct SessionBufferAllocation<'a> {
+    pub value: nxrt_ir::ValueId,
+    pub name: Option<&'a str>,
+    pub allocation: nxrt_memory_api::AllocationIdentity,
+    pub buffer_bytes: usize,
+    pub storage: SessionBufferStorage,
+}
+
+/// A graph output produced by the runtime.
+#[derive(Debug)]
+pub enum SessionOutput {
+    Tensor(Tensor),
+    Sequence(sequence::SequenceValue),
+}
+
+impl SessionOutput {
+    pub fn as_tensor(&self) -> Option<&Tensor> {
+        match self {
+            Self::Tensor(tensor) => Some(tensor),
+            Self::Sequence(_) => None,
+        }
+    }
+
+    pub fn as_sequence(&self) -> Option<&sequence::SequenceValue> {
+        match self {
+            Self::Tensor(_) => None,
+            Self::Sequence(sequence) => Some(sequence),
+        }
+    }
+
+    pub fn into_tensor(self) -> Option<Tensor> {
+        match self {
+            Self::Tensor(tensor) => Some(tensor),
+            Self::Sequence(_) => None,
+        }
+    }
+
+    pub fn into_sequence(self) -> Option<sequence::SequenceValue> {
+        match self {
+            Self::Tensor(_) => None,
+            Self::Sequence(sequence) => Some(sequence),
+        }
+    }
+}
 pub use semantic_path::{
     NodeExecutionStateGraphStep, NodeExecutionStatePath, NodeStateVisitResult,
 };

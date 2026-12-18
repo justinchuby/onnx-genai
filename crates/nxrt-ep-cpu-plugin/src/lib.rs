@@ -333,7 +333,7 @@ pub unsafe extern "C" fn CreateEpFactories(
                     Box::new(
                         CpuExecutionProvider::for_ort_plugin_with_backend(backend)
                             .with_graph_compiler(std::sync::Arc::new(
-                                nxrt_session::NativeGraphCompiler::default(),
+                                nxrt_executor::NativeGraphCompiler::default(),
                             )),
                     )
                 },

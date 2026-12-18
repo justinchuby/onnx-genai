@@ -3644,7 +3644,7 @@ fn metal_v5_whole_graph_packed_row_gather() -> anyhow::Result<()> {
         vec![],
     )?);
     let make_compiler = || crate::drift::RowIndexCompiler {
-        compiler: Arc::new(nxrt_session::NativeGraphCompiler::default()),
+        compiler: Arc::new(nxrt_executor::NativeGraphCompiler::default()),
         host: host.clone(),
         execution_resources: Some(resources.clone()),
         scope: GraphKernelScope::Unscoped,

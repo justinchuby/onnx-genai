@@ -650,7 +650,7 @@ mod softmax_first {
     #[derive(Default)]
     struct WholeGraphProbe {
         expected_fused: bool,
-        compiler: nxrt_session::NativeGraphCompiler,
+        compiler: nxrt_executor::NativeGraphCompiler,
         claims: std::sync::Mutex<Vec<bool>>,
         compiled: std::sync::atomic::AtomicUsize,
     }
@@ -956,7 +956,7 @@ mod softmax_first {
         use nxrt_ep_api::{EpConfig, ExecutionProvider, GraphKernelCompiler};
         let mut cpu = nxrt_ep_cpu::CpuExecutionProvider::new().unwrap();
         cpu.initialize(&EpConfig::default()).unwrap();
-        let compiler = nxrt_session::NativeGraphCompiler::default();
+        let compiler = nxrt_executor::NativeGraphCompiler::default();
         for missing in [false, true] {
             let (mut parent, owner) = conditional_moe(
                 dynamic_softmax_fixture(2, [Some(Format::Q4_0), Some(Format::Q8_0)]).graph,
@@ -1958,7 +1958,7 @@ mod softmax_first {
             assert!(
                 reference
                     .graph()
-                    .nodes
+                    .nodes()
                     .values()
                     .any(|n| n.op_type == "TopK")
             );
@@ -1972,13 +1972,13 @@ mod softmax_first {
             .unwrap();
             let target = cuda
                 .graph()
-                .nodes
+                .nodes()
                 .values()
                 .find(|n| n.op_type == OP)
                 .unwrap();
-            assert_eq!(target.domain, nxrt_ir::RUNTIME_DOMAIN);
+            assert_eq!(target.domain(), nxrt_ir::RUNTIME_DOMAIN);
             assert_eq!(cuda.graph().effective_opset(target), Some(1));
-            assert!(!cuda.graph().nodes.values().any(|n| n.op_type == "QMoE"));
+            assert!(!cuda.graph().nodes().values().any(|n| n.op_type == "QMoE"));
             assert!(
                 cuda.execution_provider_fallback_report().is_none(),
                 "{:?}",
@@ -2067,7 +2067,7 @@ mod softmax_first {
                 }
                 let output_name = cuda
                     .graph()
-                    .value(cuda.graph().outputs[0])
+                    .value(cuda.graph().outputs()[0])
                     .name
                     .clone()
                     .expect("softmax-first MoE fixture output must be named");

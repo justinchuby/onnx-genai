@@ -27,9 +27,10 @@ nxrt-shape-inference.workspace = true
 nxrt-optimizer.workspace = true
 nxrt-quantization.workspace = true
 nxrt-ep-plugin = { path = "../nxrt-ep-plugin" }
-nxrt-session.workspace = true
+nxrt-executor.workspace = true
 
 [dev-dependencies]
+nxrt-session.workspace = true
 anyhow.workspace = true
 nxrt-loader.workspace = true
 nxrt-tracer.workspace = true

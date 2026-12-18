@@ -43,7 +43,7 @@ impl SessionPlan {
     }
 
     pub(crate) fn into_control_flow_child(self) -> Result<Executor> {
-        self.into_selected(crate::executor::child_workspace_provider_error)
+        self.into_selected(|| crate::executor::child_workspace_provider_error().into())
     }
 
     pub(crate) fn require_selected(&self, error: impl FnOnce() -> SessionError) -> Result<()> {
@@ -101,14 +101,14 @@ impl SessionPlan {
 
     pub(crate) fn run(&mut self, inputs: &[(&str, &Tensor)]) -> Result<Vec<Tensor>> {
         match self {
-            Self::Selected(exec) => exec.run(inputs),
+            Self::Selected(exec) => Ok(exec.run(inputs)?),
             Self::Mixed { execution, .. } => execution.run(inputs),
         }
     }
 
     pub(crate) fn run_outputs(&mut self, inputs: &[(&str, &Tensor)]) -> Result<Vec<SessionOutput>> {
         match self {
-            Self::Selected(exec) => exec.run_outputs(inputs),
+            Self::Selected(exec) => Ok(exec.run_outputs(inputs)?),
             Self::Mixed { execution, .. } => execution
                 .run(inputs)
                 .map(|outputs| outputs.into_iter().map(SessionOutput::Tensor).collect()),
@@ -122,15 +122,15 @@ impl SessionPlan {
         self.require_selected(|| SessionError::UnsupportedModel {
             reason: "run_host_inputs cannot lend host input views to a heterogeneous plan; use run with owned Tensor inputs or build a single-provider session".into(),
         })?;
-        self.core_mut().run_host_inputs(inputs)
+        Ok(self.core_mut().run_host_inputs(inputs)?)
     }
 
     pub(crate) fn run_scoped_host_inputs(
         &mut self,
         inputs: &[(&str, HostTensorRef<'_>)],
     ) -> Result<Vec<Tensor>> {
-        self.require_selected(scoped_host_graph_error)?;
-        self.core_mut().run_scoped_host_inputs(inputs)
+        self.require_selected(|| scoped_host_graph_error().into())?;
+        Ok(self.core_mut().run_scoped_host_inputs(inputs)?)
     }
 
     pub(crate) fn run_with_device_bindings(
@@ -139,11 +139,11 @@ impl SessionPlan {
         bindings: &mut [DeviceIoBinding],
     ) -> Result<DeviceBindingOutputs> {
         self.require_persistent("execution with persistent device bindings/state")?;
-        self.core_mut().run_with_device_bindings(inputs, bindings)
+        Ok(self.core_mut().run_with_device_bindings(inputs, bindings)?)
     }
 
     pub(crate) fn require_scoped_device_bindings(&self) -> Result<()> {
-        self.require_selected(scoped_device_binding_error)
+        self.require_selected(|| scoped_device_binding_error().into())
     }
 
     pub(crate) fn run_scoped_host_inputs_with_device_bindings(
@@ -152,8 +152,9 @@ impl SessionPlan {
         bindings: &mut [DeviceIoBinding],
     ) -> Result<DeviceBindingOutputs> {
         self.require_scoped_device_bindings()?;
-        self.core_mut()
-            .run_scoped_host_inputs_with_device_bindings(inputs, bindings)
+        Ok(self
+            .core_mut()
+            .run_scoped_host_inputs_with_device_bindings(inputs, bindings)?)
     }
 
     pub(crate) fn run_with_caller_sized_kv_tails(
@@ -165,13 +166,13 @@ impl SessionPlan {
         require_retained: bool,
     ) -> Result<DeviceBindingOutputs> {
         match self {
-            Self::Selected(exec) => exec.run_with_caller_sized_kv_tails(
+            Self::Selected(exec) => Ok(exec.run_with_caller_sized_kv_tails(
                 inputs,
                 bindings,
                 pairs,
                 positions,
                 require_retained,
-            ),
+            )?),
             Self::Mixed { execution, .. } => {
                 caller_sized_kv_tail_shapes(
                     execution.graph(),
@@ -182,7 +183,7 @@ impl SessionPlan {
                     positions,
                     require_retained,
                 )?;
-                Err(scoped_device_binding_error())
+                Err(scoped_device_binding_error().into())
             }
         }
     }
@@ -193,18 +194,19 @@ impl SessionPlan {
         bindings: &mut [DeviceIoBinding],
     ) -> Result<DeviceGraphCaptureResult> {
         self.require_persistent("mixed-provider device-graph capture")?;
-        self.core_mut()
-            .try_capture_with_device_bindings(inputs, bindings)
+        Ok(self
+            .core_mut()
+            .try_capture_with_device_bindings(inputs, bindings)?)
     }
 
     pub(crate) fn replay_device_graph(&mut self, bindings: &mut [DeviceIoBinding]) -> Result<bool> {
         self.require_persistent("mixed-provider device-graph replay")?;
-        self.core_mut().replay_device_graph(bindings)
+        Ok(self.core_mut().replay_device_graph(bindings)?)
     }
 
     pub(crate) fn reset_device_graph(&mut self) -> Result<bool> {
         self.require_persistent("mixed-provider device-graph reset")?;
-        self.core_mut().reset_device_graph()
+        Ok(self.core_mut().reset_device_graph()?)
     }
 }
 

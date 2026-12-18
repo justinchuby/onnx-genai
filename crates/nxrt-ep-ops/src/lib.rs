@@ -27,6 +27,7 @@ pub mod dsa_index_select;
 pub mod gather;
 pub mod host_predicates;
 pub mod index_share;
+pub mod non_max_suppression;
 pub mod planar_block_quant;
 pub mod range;
 pub mod resize;
