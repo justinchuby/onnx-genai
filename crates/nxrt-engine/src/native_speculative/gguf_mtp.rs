@@ -90,46 +90,13 @@ impl GgufMtpRunner {
             max_nodes: onnx_load_limits.expanded_nodes.get(),
             max_inline_bytes: policy.graph_bytes.get(),
         };
-        use nxrt_loader::GgufMetadataValue::String as GgufString;
-        let draft_index = &group.index().index;
-        let draft_is_nemo = matches!(
-            draft_index.metadata.get("general.architecture"),
-            Some(GgufString("nemochonk"))
-        );
-        let target_index = target_sources
-            .first()
-            .map(|source| source.gguf_index())
-            .transpose()
-            .context("read target GGUF metadata to pair the MTP sidecar")?;
-        let target_is_nemo = target_index.as_ref().is_some_and(|index| {
-            matches!(
-                index.metadata.get("general.architecture"),
-                Some(GgufString("nemochonk"))
-            )
-        });
-        let product = if draft_is_nemo || target_is_nemo {
-            let target = nxrt_loader::AdmittedGgufGroup::from_sources(
-                target_sources,
-                policy.max_shards.get(),
-                policy.header_bytes.get(),
-                || Ok(()),
-            )
-            .context(
-                "NemoChonk MTP requires its complete target GGUF group alongside the sidecar",
-            )?;
-            mobius_gguf::validate_nemochonk_mtp_pair(&target.index().index, draft_index)
-                .with_context(|| format!("pair NemoChonk MTP sidecar '{}'", path.display()))?;
-            mobius_gguf::build_nemochonk_mtp_sidecar(&group, options, Some("logits_indices"))
-        } else {
-            let fixed_qsa = matches!(&device, crate::NativeDecodeDevice::Plugin { .. });
-            mobius_gguf::build_qwen4_mtp_sidecar(
-                &group,
-                options,
-                Some("logits_indices"),
-                fixed_qsa,
-                fixed_qsa,
-            )
-        }
+        let product = crate::engine::gguf_sources::build_mtp_sidecar(
+            &group,
+            target_sources,
+            options,
+            policy,
+            matches!(&device, crate::NativeDecodeDevice::Plugin { .. }),
+        )
         .with_context(|| format!("build MTP sidecar graph from '{}'", path.display()))?;
 
         // Infer `hidden_width` (`streams * hidden`, 8192 for Qwen4-35B-A3B)

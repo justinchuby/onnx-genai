@@ -427,8 +427,6 @@ fn resolve_for_task(
             "when present, decay lower bound must be finite and negative",
         ));
     }
-    // The NemoChonk GGUF topology defines three delta updates per token.
-    let steps = 3;
     let value = inner / groups;
 
     let mut resolved = Vec::with_capacity(if draft { 0 } else { layers });
@@ -451,6 +449,21 @@ fn resolve_for_task(
             let v = linear(&tensors, &format!("{stem}.attn_v"))?;
             let gate = linear(&tensors, &format!("{stem}.attn_gate"))?;
             let output = linear(&tensors, &format!("{stem}.attn_output"))?;
+            let beta = linear(&tensors, &format!("{stem}.ssm_beta"))?;
+            let beta_shape = shape(&tensors, &beta.weight)?;
+            let steps = match beta_shape {
+                &[width, input] if width > 0 && width.is_multiple_of(groups) && input == hidden => {
+                    width / groups
+                }
+                _ => {
+                    return Err(invalid(
+                        &beta.weight,
+                        format!(
+                            "GDP beta must be [groups * updates, {hidden}] with groups={groups} and positive updates; got {beta_shape:?}"
+                        ),
+                    ));
+                }
+            };
             expect_shape(
                 &tensors,
                 &q.weight,
@@ -472,16 +485,15 @@ fn resolve_for_task(
             expect_shape(&tensors, &gate.weight, &[inner, hidden])?;
             expect_shape(&tensors, &output.weight, &[hidden, inner])?;
             let conv_key = required(&tensors, &format!("{stem}.ssm_conv1d.weight"))?;
-            let conv_channels = groups * (state + steps * (state + value));
+            let conv_channels = state.checked_add(value)
+                .and_then(|n| n.checked_mul(steps))
+                .and_then(|n| n.checked_add(state))
+                .and_then(|n| n.checked_mul(groups))
+                .filter(|&n| i64::try_from(n).is_ok())
+                .ok_or_else(|| invalid(&conv_key, "GDP convolution channel count exceeds INT64; check group, state and update dimensions"))?;
             expect_shape(&tensors, &conv_key, &[conv_channels, conv])?;
             let alpha = linear(&tensors, &format!("{stem}.ssm_alpha"))?;
-            let beta = linear(&tensors, &format!("{stem}.ssm_beta"))?;
             expect_shape(&tensors, &alpha.weight, &[groups, hidden])?;
-            expect_shape(
-                &tensors,
-                &beta.weight,
-                &[checked_product("GDP beta", groups, steps)?, hidden],
-            )?;
             let dt = required(&tensors, &format!("{stem}.ssm_dt.bias"))?;
             let a = required(&tensors, &format!("{stem}.ssm_a.weight"))?;
             expect_shape(&tensors, &dt, &[groups])?;
@@ -489,6 +501,8 @@ fn resolve_for_task(
             let n = rms_norm(&tensors, &format!("{stem}.ssm_norm"))?;
             expect_shape(&tensors, &n.scale, &[inner])?;
             Mixer::Gdp(Gdp {
+                steps,
+                conv_channels,
                 q,
                 k,
                 v,
@@ -682,7 +696,6 @@ fn resolve_for_task(
         state,
         inner,
         conv,
-        steps,
         decay_min,
         idx_heads,
         idx_dim,

@@ -525,6 +525,10 @@ fn insert_op(
 }
 
 pub(super) fn tiny_decoder(last_token_logits: bool) -> InferenceSession {
+    tiny_decoder_with_exports(last_token_logits, false)
+}
+
+fn tiny_decoder_with_exports(last_token_logits: bool, mtp_hidden: bool) -> InferenceSession {
     let mut graph = Graph::new();
     graph.set_opset_import(String::new(), 11);
     let batch = graph.intern_symbol("batch");
@@ -651,7 +655,27 @@ pub(super) fn tiny_decoder(last_token_logits: bool) -> InferenceSession {
     for output in [logits, present_key, present_value] {
         graph.add_output(output);
     }
+    if mtp_hidden {
+        let hidden = graph.create_named_value(
+            super::verify_traces::MTP_HIDDEN_OUTPUT,
+            DataType::Float32,
+            shape(&[batch.into(), sequence.into(), 1.into()]),
+        );
+        insert_op(&mut graph, "Identity", vec![logits], hidden, &[]);
+        graph.add_output(hidden);
+    }
     InferenceSession::from_graph(graph).expect("build tiny decoder")
+}
+
+#[test]
+fn gguf_mtp_target_requires_prefix_equivalence_in_addition_to_hidden_rows() -> anyhow::Result<()> {
+    let mut decoder = NativeDecodeSession::from_session(tiny_decoder_with_exports(false, true))?;
+    assert!(decoder.has_mtp_hidden_output());
+    assert!(!decoder.gguf_mtp_target_is_admitted()?);
+    decoder.declare_target_verification(nxrt_metadata::TargetVerification::PrefixEquivalent)?;
+    assert!(!decoder.has_verify_trajectories());
+    assert!(decoder.gguf_mtp_target_is_admitted()?);
+    Ok(())
 }
 
 /// A tiny hybrid decoder mirroring `tiny_decoder` but adding a recurrent

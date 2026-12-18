@@ -4502,6 +4502,12 @@ impl NativeDecodeSession {
                 && !self.has_semantic_node_state()?,
         )
     }
+
+    pub(crate) fn gguf_mtp_target_is_admitted(&mut self) -> anyhow::Result<bool> {
+        Ok(self.has_mtp_hidden_output()
+            && (self.has_verify_trajectories() || self.supports_past_snapshots())
+            && self.batch_verification_is_admitted()?)
+    }
 }
 
 enum HostPastCheckpointState {

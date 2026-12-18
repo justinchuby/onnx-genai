@@ -38,6 +38,8 @@ pub(crate) struct Stream {
 }
 #[derive(Clone, Debug)]
 pub(crate) struct Gdp {
+    pub steps: usize,
+    pub conv_channels: usize,
     pub q: LinearWeights,
     pub k: LinearWeights,
     pub v: LinearWeights,
@@ -139,7 +141,6 @@ pub(crate) struct Definition {
     pub state: usize,
     pub inner: usize,
     pub conv: usize,
-    pub steps: usize,
     pub decay_min: Option<f32>,
     pub idx_heads: usize,
     pub idx_dim: usize,
@@ -476,8 +477,8 @@ impl NemoChonk {
         let h = self.def.groups as i64;
         let d = self.def.state as i64;
         let v = (self.def.inner / self.def.groups) as i64;
-        let r = self.def.steps as i64;
-        let channels = h * (d + r * (d + v));
+        let r = m.steps as i64;
+        let channels = m.conv_channels as i64;
         let q = self.linear(&m.q)?.forward(op, x.clone())?;
         let k = self.linear(&m.k)?.forward(op, x.clone())?;
         let val = self.linear(&m.v)?.forward(op, x.clone())?;
@@ -812,15 +813,12 @@ impl NemoChonk {
         let mut recurrent = Vec::new();
         for (i, layer) in layers.iter().enumerate() {
             let state = match &layer.mixer {
-                Mixer::Gdp(_) => {
-                    let channels = self.def.groups
-                        * (self.def.state
-                            + self.def.steps * (self.def.state + self.def.inner / self.def.groups));
+                Mixer::Gdp(mixer) => {
                     let (pc, pcp) = port(
                         &mut graph,
                         i,
                         "gdp_conv",
-                        &[1, channels as i64, (self.def.conv - 1) as i64],
+                        &[1, mixer.conv_channels as i64, (self.def.conv - 1) as i64],
                         DataType::Float32,
                         PortMode::Fixed(0),
                     )?;

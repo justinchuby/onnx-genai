@@ -2075,12 +2075,14 @@ impl<'a> NativeSpeculativeDriver<'a> {
         } else {
             options.temperature > 0.0 && chain.has_static_device_transforms()
         };
-        let can_restore_verified_prefix = self.session.has_verify_trajectories()
-            || (matches!(self.execution.proposer, NativeProposer::GgufMtp(_))
-                && self.session.has_mtp_hidden_output()
-                && self.session.supports_past_snapshots());
+        let can_restore_verified_prefix =
+            if matches!(self.execution.proposer, NativeProposer::GgufMtp(_)) {
+                self.session.gguf_mtp_target_is_admitted()?
+            } else {
+                self.session.has_verify_trajectories()
+                    && self.session.batch_verification_is_admitted()?
+            };
         Ok(can_restore_verified_prefix
-            && self.session.batch_verification_is_admitted()?
             && sampling_ok
             && options.top_logprobs.is_none()
             && matches!(

@@ -1319,6 +1319,7 @@ impl ClipAttention {
         input: Value,
         rope: Option<(&Value, &Value, RopeMode)>,
         visibility: Option<&Value>,
+        symbolic_grid: bool,
     ) -> Result<Value> {
         op.type_info(&input)?;
         let (mut q, mut k, v) = match &self.proj {
@@ -1384,16 +1385,41 @@ impl ClipAttention {
         }
         let v = op.reshape_to(&v, &[0, -1, self.heads, self.width])?;
         let v = op.transpose(&v, &[0, 2, 1, 3])?;
-        let context = op.onnx(
-            "Attention",
-            &[
-                (&q).into(),
-                (&k).into(),
-                (&v).into(),
-                visibility.map_or(Input::Missing, Input::Value),
-            ],
-            &[("scale", Attribute::Float(self.kq_scale))],
-        )?;
+        let context = if symbolic_grid {
+            op.onnx(
+                "Attention",
+                &[
+                    (&q).into(),
+                    (&k).into(),
+                    (&v).into(),
+                    visibility.map_or(Input::Missing, Input::Value),
+                ],
+                &[("scale", Attribute::Float(self.kq_scale))],
+            )?
+        } else {
+            let k_t = op.transpose(&k, &[0, 1, 3, 2])?;
+            let mut scores = op.matmul(&q, &k_t)?;
+            if (self.kq_scale - 1.0).abs() > 1e-7 {
+                scores = op.onnx("Mul", &[(&scores).into(), Input::F32(self.kq_scale)], &[])?;
+            }
+            if let Some(visibility) = visibility {
+                scores = op.onnx(
+                    "Where",
+                    &[
+                        visibility.into(),
+                        (&scores).into(),
+                        Input::F32(f32::NEG_INFINITY),
+                    ],
+                    &[],
+                )?;
+            }
+            let probabilities = op.onnx(
+                "Softmax",
+                &[(&scores).into()],
+                &[("axis", Attribute::Int(-1))],
+            )?;
+            op.matmul(&probabilities, &v)?
+        };
         let context = op.transpose(&context, &[0, 2, 1, 3])?;
         let context = op.reshape_to(&context, &[0, 0, self.hidden])?;
         self.output.forward(op, context)
@@ -1446,10 +1472,13 @@ impl ClipBlock {
         input: Value,
         rope: Option<(&Value, &Value, RopeMode)>,
         visibility: Option<&Value>,
+        symbolic_grid: bool,
     ) -> Result<Value> {
         op.type_info(&input)?;
         let normalized = self.norm1.forward(op, input.clone())?;
-        let mut attended = self.attention.forward(op, normalized, rope, visibility)?;
+        let mut attended =
+            self.attention
+                .forward(op, normalized, rope, visibility, symbolic_grid)?;
         if let Some(ls1) = &self.ls1 {
             let s = nn::read_parameter(op, ls1, DataType::Float32)?;
             attended = op.mul(&attended, &s)?;
@@ -1812,7 +1841,7 @@ impl ClipEncoder {
                 .as_ref()
                 .filter(|(window, _)| !(idx + 1).is_multiple_of(window.full_every.get()))
                 .map(|(_, visibility)| visibility);
-            hidden = block.forward(op, hidden, rope_ref, visibility)?;
+            hidden = block.forward(op, hidden, rope_ref, visibility, runtime_grid.is_some())?;
         }
         if self.feature_layers.contains(&self.blocks.len()) {
             tapped.push(hidden.clone());

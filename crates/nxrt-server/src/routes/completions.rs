@@ -865,10 +865,14 @@ async fn prepare_chat_input(
             media_reservation,
         )
         .map_err(|e| ApiError::invalid_request(format!("image context admission: {e:#}")))?;
-        if ids.len() > maximum {
+        let minimum_positions = ids
+            .len()
+            .checked_add(contract.fixed_feature_positions().unwrap_or(0))
+            .context("image-expanded prompt position count overflow")
+            .map_err(|e| ApiError::invalid_request(e.to_string()))?;
+        if minimum_positions > maximum {
             return Err(ApiError::invalid_request(format!(
-                "structured image prompt text requires {} positions, above its {maximum}-position prompt budget; shorten the text or output budget",
-                ids.len(),
+                "structured image prompt needs at least {minimum_positions} positions, above its {maximum}-position prompt budget; shorten the text or output budget",
             )));
         }
         let textual_prefill = format!("{before}{after}");
@@ -5537,7 +5541,7 @@ pub(super) struct MediaPromptPreview {
     prompt: String,
     media_spans: Vec<MediaPromptSpan>,
     text_tokens: usize,
-    prompt_positions: usize,
+    prompt_positions: Option<usize>,
 }
 #[derive(serde::Serialize)]
 struct MediaPromptSpan {
@@ -5546,7 +5550,7 @@ struct MediaPromptSpan {
     byte_offset: usize,
     marker_bytes: usize,
     token_boundary: usize,
-    feature_positions: usize,
+    feature_positions: Option<usize>,
 }
 pub(super) fn render_model_media_preview(
     request: &ChatCompletionRequest,
@@ -5596,12 +5600,15 @@ pub(super) fn render_model_media_preview(
         .len()
         .checked_add(suffix.len())
         .context("preview text token count overflow")?;
-    let feature_positions = contract.fixed_feature_positions().context(
-        "unpadded image preview needs the resolved image dimensions; submit the image to chat completions for exact context admission",
-    )?;
-    let prompt_positions = text_tokens
-        .checked_add(feature_positions)
-        .context("preview expanded image position count overflow")?;
+    // Template previews never retrieve external media.
+    let feature_positions = contract.fixed_feature_positions();
+    let prompt_positions = feature_positions
+        .map(|count| {
+            text_tokens
+                .checked_add(count)
+                .context("preview expanded image position count overflow")
+        })
+        .transpose()?;
     Ok(Some(MediaPromptPreview {
         prompt: format!("{before}{MEDIA_PREVIEW_MARKER}{after}"),
         media_spans: vec![MediaPromptSpan {

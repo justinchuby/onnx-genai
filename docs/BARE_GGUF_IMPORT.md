@@ -77,6 +77,8 @@ followed by the lexical `[IMG_END]` token. Context admission uses this actual
 feature count. Using the published F16 projector on a red-left, blue-right
 test image of that size, NemoChonk answered: "Red is on the left, and blue is
 on the right."
+`/apply-template` does not retrieve the image: it returns the span boundary and
+text token count, with `null` for the two counts that depend on image size.
 
 The legacy shared `clip.projector_type=qwen2.5o` names a combination:
 `qwen2.5vl_merger` for vision and `qwen2a` for audio. It is not a valid

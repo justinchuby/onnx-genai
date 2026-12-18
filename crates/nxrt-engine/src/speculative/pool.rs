@@ -168,7 +168,7 @@ impl ProposerPool {
                 }
                 if !trunk_supports_mtp {
                     bail!(
-                        "loaded trunk does not export mtp_hidden_state; use a Native target GGUF that supports MTP"
+                        "GGUF MTP requires a Native target that exports mtp_hidden_state and supports prefix-equivalent verification with restorable state"
                     );
                 }
                 #[cfg(feature = "native-backend")]

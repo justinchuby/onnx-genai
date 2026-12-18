@@ -712,6 +712,7 @@ pub(crate) struct Eagle3Model {
 #[cfg(feature = "native-backend")]
 #[derive(Clone)]
 pub(crate) struct SidecarLoadContext {
+    pub(crate) trunk_supports_mtp: bool,
     pub(crate) device: crate::NativeDecodeDevice,
     pub(crate) context_limit: Option<std::num::NonZeroUsize>,
     pub(crate) kv_storage: super::ImportedKvStorage,
@@ -728,9 +729,9 @@ impl Engine {
     pub(crate) fn trunk_supports_gguf_mtp(&self) -> bool {
         #[cfg(feature = "native-backend")]
         {
-            self.native_session
+            self.sidecar_load_context
                 .as_ref()
-                .is_some_and(|s| s.has_mtp_hidden_output())
+                .is_some_and(|ctx| ctx.trunk_supports_mtp)
         }
         #[cfg(not(feature = "native-backend"))]
         {
@@ -760,6 +761,7 @@ impl Engine {
                 self.native_session
                     .as_ref()
                     .is_some_and(|s| s.has_verify_trajectories())
+                    || self.trunk_supports_gguf_mtp()
             }
             #[cfg(not(feature = "native-backend"))]
             {
@@ -1091,7 +1093,7 @@ impl Engine {
                 crate::SpeculativeSidecarKind::Mtp => {
                     if !trunk_supports_mtp {
                         anyhow::bail!(
-                            "cannot attach GGUF MTP sidecar: loaded trunk does not export mtp_hidden_state; load a Native GGUF target that supports MTP"
+                            "cannot attach GGUF MTP sidecar: target must export mtp_hidden_state and support prefix-equivalent verification with restorable state; load a compatible Native target"
                         );
                     }
                     let runner =

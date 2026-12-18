@@ -174,14 +174,20 @@ impl Fixture {
     }
     fn gdp(&mut self, i: usize) {
         let s = format!("blk.{i}");
+        let steps = if i == 0 { 3 } else { 2 };
         self.linear(&format!("{s}.attn_q"), 256, 8, 10);
-        self.linear(&format!("{s}.attn_k"), 768, 8, 11);
-        self.linear(&format!("{s}.attn_v"), 384, 8, 12);
+        self.linear(&format!("{s}.attn_k"), 256 * steps, 8, 11);
+        self.linear(&format!("{s}.attn_v"), 128 * steps, 8, 12);
         self.linear(&format!("{s}.attn_gate"), 128, 8, 13);
         self.linear(&format!("{s}.attn_output"), 8, 128, 14);
-        self.data(&format!("{s}.ssm_conv1d.weight"), &[1408, 4], 15, 0.04);
+        self.data(
+            &format!("{s}.ssm_conv1d.weight"),
+            &[256 + steps * 384, 4],
+            15,
+            0.04,
+        );
         self.linear(&format!("{s}.ssm_alpha"), 2, 8, 16);
-        self.linear(&format!("{s}.ssm_beta"), 6, 8, 17);
+        self.linear(&format!("{s}.ssm_beta"), 2 * steps, 8, 17);
         self.zeros(&format!("{s}.ssm_dt.bias"), &[2]);
         self.tensor(&format!("{s}.ssm_a.weight"), &[2], &[-0.3, -0.5]);
         self.ones(&format!("{s}.ssm_norm.weight"), &[128]);
