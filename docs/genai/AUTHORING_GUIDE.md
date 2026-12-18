@@ -328,14 +328,14 @@ enabled or disabled at runtime (including per request):
 
 ## 6. Generating Metadata Programmatically (Rust Builder API)
 
-Exporters and model-packaging tools should use `onnx_genai_metadata::builder`
+Exporters and model-packaging tools should use `nxrt_metadata::builder`
 instead of assembling untyped YAML/JSON maps by hand. Every document emitted by
 `MetadataBuilder` is self-contained, expands templates, and passes
 `validate_metadata` before serialization:
 
 ```rust
 use std::num::NonZeroUsize;
-use onnx_genai_metadata::{
+use nxrt_metadata::{
     HardwareRequirements, LayerIndices, MetadataBuilder, ShapeRecurrence,
     StateAliasing, StateGroupBuilder, StateQuantizationContract,
     StateQuantizationDType, TensorContract, WorkflowBuilder, dim_fixed, dim_sym,
@@ -388,27 +388,70 @@ let yaml = MetadataBuilder::new()
 
 ## 7. Forward Evolution & Custom Extensions
 
-Core `v1` enforces `deny_unknown_fields` on every core struct so typos fail
-immediately. To introduce new domain features, accelerator hints, or future
-algorithms **without** breaking older readers or bumping a linear core minor
-version, attach reverse-DNS extensions (`org.onnx.*` or `com.<vendor>.*`) with
-explicit `requirement: required | ignorable`:
+Core `v1` rejects unknown fields so typos fail immediately. Extend it through
+declared extension points instead of adding arbitrary core fields. A `v1` reader
+that knows the extension mechanism can handle a new extension ID or version
+according to its admission rule. An older implementation that predates the
+mechanism may reject the `extensions` field or a typed `extension` variant
+itself, even when the map entry says `ignorable`.
 
-- **`requirement: ignorable`**: Advisory hints (for example edge NPU/CoreML
-  compilation hints or future optional task profiles). Older readers safely skip
-  them and compute the exact same `semantic_identity`.
-- **`requirement: required`**: Mandatory semantics. Readers that do not
-  explicitly admit the exact `(id, version)` pair fail closed with an actionable
-  diagnostic before allocating sessions or buffers.
+**Choose the extension point by what the declaration describes:**
+
+| Declaration | Use it for |
+| --- | --- |
+| Top-level `extensions` | Package-wide settings or a contract that spans components. |
+| `extensions` on a workflow component | Settings for that component alone, such as a placement hint. Available in both the root and additional workflows; it is not inherited from the package map. |
+| `profiles.<name>` | A versioned task or modality profile selected by name, with its own `kind`, `version`, and `requirement`. Use a profile for task semantics, not an accelerator hint or a new algorithm variant. |
+| `StateGroupProperties::Extension` or `SpeculativeProposalExecution::Extension` | An implemented algorithm used by that state group or proposal executor. Declare `kind: extension`, `identity`, `version`, and optional `config` at the typed site. These are required contracts, with no `ignorable` variant. Prefer a built-in typed variant when it already describes the algorithm. |
+
+Map entries use a reverse-DNS key (such as `com.example.feature`), a quoted
+`version` string, an explicit `requirement`, and an optional `config` map.
+The requirement controls what happens when the exact contract is unavailable:
+
+- **`ignorable`**: The portable workflow must still work without the entry.
+  An extension-aware reader can skip it and use the same declared workflow
+  semantics. Ignorable map entries and profiles are excluded from
+  `semantic_identity`, even when a consumer recognizes them, so adding or
+  skipping one does not change the hash. Do not mark anything that changes
+  required behavior as ignorable.
+- **`required`**: Unsupported entries fail validation; there is no silent
+  fallback. Required declarations, including typed extension variants, are
+  included in `semantic_identity`. Values inside a non-empty opaque `config`
+  are preserved in the identity, including nested `null` values and empty
+  containers.
+
+`nxrt_metadata::validate_metadata` admits no custom pairs by default. A consumer
+that implements a custom contract passes its supported pairs to
+`nxrt_metadata::validate_metadata_with_extensions`. Matching is exact:
+`("com.example.feature", "1")` does not admit `"1.0"` or `"2"`. This is a
+**validation admission check**, not a plugin loader or execution switch. Core
+validation checks the declaration and its admission, not the contents of
+opaque `config`. The consuming code must validate that payload, implement the
+contract, and apply it only on an execution path that supports it.
+
+**Example: ACE-Music V1 Flash DSpark settings.** The top-level entry below
+shows a subset of the optional settings for a drafter that works with the
+target model. It does not activate speculation or imply that stock `nxrt`
+supports DSpark. Without a consumer, skip the entry and run the authored
+non-speculative workflow.
+
+```yaml
+extensions:
+  org.onnx.genai.dspark-block:
+    version: "1"
+    requirement: ignorable
+    config:
+      drafter_component: drafter
+      block_size: 8
+      mask_token_id: 248077
+      enable_confidence_head: true
+```
+
+Separately, this encoder workflow shows a component-scoped accelerator hint
+and a named task profile:
 
 ```yaml
 schema_version: v1
-extensions:
-  com.example.edge-metadata:
-    version: "1.0"
-    requirement: ignorable
-    config:
-      target_npu: hexagon_v79
 profiles:
   future_task:
     kind: spatial_audio
@@ -452,9 +495,3 @@ pipeline:
         output: embeddings
         mode: replace
 ```
-
-For future state-group or speculative algorithms that need custom structured
-parameters under a `required` runtime contract, use
-`StateGroupProperties::Extension` (`kind: extension, identity, version, config`)
-or `SpeculativeProposalExecution::Extension` (`kind: extension, identity,
-version, config`).

@@ -285,14 +285,18 @@ mutating core `v1` or recreating a linear minor-version staircase:
      and an optional `config` map.
    - `requirement: required` fails closed unless the reader explicitly admits
      that exact `(id, version)` pair (`validate_metadata_with_extensions`).
-   - `requirement: ignorable` is safely skipped by readers that do not implement
-     it and is excluded from `semantic_identity`.
+     Admission does not validate opaque `config` or implement the extension;
+     the consumer does both.
+   - Extension-aware readers safely skip unsupported `requirement: ignorable`
+     entries, which are excluded from `semantic_identity`. Implementations
+     that predate `extensions` may reject the field itself.
 3. **Versioned `profiles` (`profiles.<name>`)**:
    - Each profile carries `kind`, `version`, `requirement: required | ignorable`,
      and an optional forward-compatible `config` map so future `ignorable`
      profiles can carry arbitrary domain payloads without failing `serde` on
-     older readers. Built-in profiles at supported versions reject unexpected
-     `config` keys so typos still fail closed.
+     readers that recognize the profile mechanism. Built-in profiles at
+     supported versions reject unexpected `config` keys so typos still fail
+     closed.
 4. **Typed extension variants on algorithmic geometry enums**:
    - `StateGroupProperties::Extension { identity, version, config }` and
      `SpeculativeProposalExecution::Extension { identity, version, config }`
@@ -347,17 +351,21 @@ runtime may decline them and use a generic or isolated path.
 over the *normalized* document:
 
 - keys sorted;
-- `null` values dropped;
-- containers that normalize to empty treated as absent;
-- `requirement: ignorable` profiles dropped.
+- outside opaque configuration, `null` values dropped and containers that
+  normalize to empty treated as absent;
+- `requirement: ignorable` profiles and package/component map entries dropped;
+- retained opaque `config` maps normalized by sorting object keys while
+  preserving values, including nested `null` and empty containers. An empty
+  top-level `config: {}` is equivalent to omitted `config`.
 
 The scheme is `onnx-genai-metadata-identity-v1:sha256`.
 
 Two documents with the same identity mean the same thing to a conforming
 reader, so a disposable artifact bound to one — an execution-island plan, a
 memory plan, a captured graph, a state checkpoint — remains valid for the other.
-Skipping an ignorable profile does not change the identity, which is exactly why
-a strict and a permissive reader can share a plan.
+Skipping an ignorable profile or extension does not change the identity.
+Ignorable settings must not change semantics or become prerequisites for using
+an artifact keyed only by this identity.
 
 This hash is **identity, not integrity**. It says two documents are semantically
 the same. It says nothing about who produced either one. Trust belongs to the
