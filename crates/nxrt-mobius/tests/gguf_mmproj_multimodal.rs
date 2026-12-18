@@ -103,6 +103,12 @@ impl MmprojBuilder {
         let dims: Vec<u64> = shape.iter().map(|&d| d as u64).collect();
         self.tensors.push((name.into(), 0, dims, bytes));
     }
+    fn add_values(&mut self, name: &str, shape: &[usize], values: impl Iterator<Item = f32>) {
+        let bytes: Vec<_> = values.flat_map(f32::to_le_bytes).collect();
+        assert_eq!(bytes.len() / 4, shape.iter().product::<usize>(), "{name}");
+        let dims = shape.iter().map(|&d| d as u64).collect();
+        self.tensors.push((name.into(), 0, dims, bytes));
+    }
     /// Add a Q8_0 quantized 2D weight `[rows, cols]` (requires `cols % 32 == 0`).
     fn add_q8_0(&mut self, name: &str, rows: usize, cols: usize, seed: u32) {
         assert_eq!(cols % 32, 0);
@@ -184,6 +190,369 @@ fn run_vision_case(
         .map(|(a, b)| (a - b).abs())
         .fold(0.0f32, f32::max);
     assert!(diff > 1e-5, "{name} output insensitive to input pixels");
+}
+
+fn check_windowed_vision(b: &MmprojBuilder, patch: usize, projection: usize) {
+    use nxrt_mobius::builder::{GraphBuilder, Module};
+    use nxrt_mobius::models::clip::VisionTask;
+    use nxrt_preprocess::image::ImageGridPlan;
+    use std::num::NonZeroUsize;
+
+    let mut two_layers = MmprojBuilder {
+        facts: b.facts.clone(),
+        tensors: b.tensors.clone(),
+    };
+    two_layers
+        .facts
+        .retain(|(key, _, _)| key != "clip.vision.block_count");
+    two_layers.u32("clip.vision.block_count", 2);
+    two_layers
+        .tensors
+        .extend(b.tensors.iter().filter_map(|(name, dtype, shape, data)| {
+            name.strip_prefix("v.blk.0.").map(|suffix| {
+                (
+                    format!("v.blk.1.{suffix}"),
+                    *dtype,
+                    shape.clone(),
+                    data.clone(),
+                )
+            })
+        }));
+    let dir = tempfile::tempdir().unwrap();
+    let (policy, opened) = two_layers.build_source(dir.path(), "windowed.gguf");
+    let source = opened.admit_and_map(policy.clone(), || Ok(())).unwrap();
+    let index = source.gguf_index().unwrap();
+    let clip = clip::resolve(&index, opts()).unwrap();
+
+    two_layers.u32("clip.vision.n_wa_pattern", 2);
+    let (_, declared) = two_layers.build_source(dir.path(), "declared-window.gguf");
+    let declared = declared.admit_and_map(policy.clone(), || Ok(())).unwrap();
+    let declared_index = declared.gguf_index().unwrap();
+    let Err(error) = clip::resolve(&declared_index, opts()) else {
+        panic!("source admission must still refuse windows without a resolved request grid");
+    };
+    assert!(error.to_string().contains("clip.vision.n_wa_pattern"));
+
+    assert!(
+        clip.module
+            .clone()
+            .with_windowed_geometry((12, 8), 6, NonZeroUsize::new(2).unwrap())
+            .is_err(),
+        "window edges cannot split a spatial merge group"
+    );
+    let Err(error) =
+        clip.module
+            .clone()
+            .with_windowed_geometry((256, 512), 8, NonZeroUsize::new(2).unwrap())
+    else {
+        panic!("this shape requires gigabytes of dense attention intermediates");
+    };
+    let error = error.to_string();
+    assert!(
+        error.contains("256x512") && error.contains("byte limit"),
+        "{error}"
+    );
+
+    let specialized = clip
+        .module
+        .clone()
+        .with_windowed_geometry((12, 8), 8, NonZeroUsize::new(2).unwrap())
+        .unwrap();
+    for (batch, height, width) in [(1usize, 12usize, 8usize), (2, 8, 12)] {
+        let mut graph = GraphBuilder::new(Limits {
+            max_nodes: opts().max_nodes,
+            max_inline_bytes: opts().max_inline_bytes,
+        });
+        let input = graph
+            .input(
+                "pixels",
+                DataType::Float32,
+                vec![batch.into(), 3.into(), height.into(), width.into()],
+            )
+            .unwrap();
+        let Err(error) = specialized.forward(&mut graph.ops(), input) else {
+            panic!("direct graph composition accepted an incompatible NCHW shape");
+        };
+        assert!(error.to_string().contains("[1, 3, 8, 12]"), "{error}");
+    }
+
+    let window_edge = 8;
+    for (width, height) in [(12, 8), (8, 12)] {
+        let grid = ImageGridPlan::from_resized_dimensions((width, height), patch, 2).unwrap();
+        let width = width as usize;
+        let height = height as usize;
+        let pixels = (0..3 * width * height)
+            .map(|n| ((n % 23) as f32 - 11.0) * 0.05)
+            .collect::<Vec<_>>();
+        let mut changed = pixels.clone();
+        for plane in changed.chunks_exact_mut(width * height) {
+            plane[width * height - 1] += 4.0;
+        }
+        let mut within_window = pixels.clone();
+        for plane in within_window.chunks_exact_mut(width * height) {
+            let edge = window_edge - 1;
+            plane[edge * width + edge] += 4.0;
+        }
+        let a = Tensor::from_f32(&[1, 3, height, width], &pixels).unwrap();
+        let b = Tensor::from_f32(&[1, 3, height, width], &changed).unwrap();
+        let within_window = Tensor::from_f32(&[1, 3, height, width], &within_window).unwrap();
+        for full_every in [1, 2, 3] {
+            let windowed = clip
+                .module
+                .clone()
+                .with_windowed_geometry(
+                    (width, height),
+                    window_edge,
+                    NonZeroUsize::new(full_every).unwrap(),
+                )
+                .unwrap();
+            let artifact = VisionTask::default()
+                .build(
+                    &windowed,
+                    Limits {
+                        max_nodes: opts().max_nodes,
+                        max_inline_bytes: opts().max_inline_bytes,
+                    },
+                )
+                .unwrap();
+            assert_eq!(artifact.pixel_dimensions, (width, height));
+            assert_eq!(artifact.patch_rows, grid.merged_feature_count());
+            let mut session = InferenceSession::builder()
+                .model_graph_with_keyed_weights(
+                    artifact.artifact.graph,
+                    vec![KeyedWeightFile::gguf_source(source.clone())],
+                )
+                .external_weight_mapping_admission(policy.clone())
+                .device(DevicePreference::Cpu)
+                .build()
+                .unwrap();
+            let a = session.run(&[("pixel_values", &a)]).unwrap();
+            let b = session.run(&[("pixel_values", &b)]).unwrap();
+            assert_eq!(a[0].shape, [grid.merged_feature_count(), projection]);
+            let a = a[0].to_vec_f32();
+            let b = b[0].to_vec_f32();
+            assert!(a.iter().chain(&b).all(|value| value.is_finite()));
+            let first_difference = a[..projection]
+                .iter()
+                .zip(&b[..projection])
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0, f32::max);
+            assert_ne!(
+                &a[a.len() - projection..],
+                &b[b.len() - projection..],
+                "the affected patch must change its own projected row"
+            );
+            if full_every < 3 {
+                assert!(
+                    first_difference > 1e-6,
+                    "the scheduled global layer must see the distant window: period {full_every}"
+                );
+            } else {
+                assert!(
+                    first_difference < 1e-7,
+                    "local attention saw a different window"
+                );
+                let within_window = session.run(&[("pixel_values", &within_window)]).unwrap();
+                let within_window = within_window[0].to_vec_f32();
+                assert!(
+                    a[..projection]
+                        .iter()
+                        .zip(&within_window[..projection])
+                        .any(|(x, y)| (x - y).abs() > 1e-6),
+                    "the first group must see a later group in its own noncausal window"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn windowed_vision_matches_an_asymmetric_scalar_oracle() {
+    use nxrt_mobius::models::clip::VisionTask;
+    use std::num::NonZeroUsize;
+
+    const H: usize = 8;
+    const WIDTH: usize = 6;
+    const HEIGHT: usize = 4;
+    const N: usize = WIDTH * HEIGHT;
+    const EPS: f32 = 1e-5;
+    const MERGED: usize = 4 * H;
+    let scale = |layer: usize, projection: usize, lane: usize| {
+        0.51 + 0.09 * ((layer * 5 + projection * 3 + lane * 2) % 11) as f32
+    };
+    let patch = |lane: usize, channel: usize| (((lane * 7 + channel * 3) % 13) as f32 - 6.0) * 0.12;
+    let pixels = (0..3 * N)
+        .map(|index| (0.62 * index as f32).sin())
+        .collect::<Vec<_>>();
+    let mut source = MmprojBuilder::new();
+    source.bool("clip.has_vision_encoder", true);
+    source.str("clip.vision.projector_type", "qwen2.5vl_merger");
+    for (key, value) in [
+        ("image_size", 4),
+        ("patch_size", 1),
+        ("embedding_length", H),
+        ("feed_forward_length", H),
+        ("projection_dim", MERGED),
+        ("attention.head_count", 1),
+        ("block_count", 2),
+        ("spatial_merge_size", 2),
+    ] {
+        source.u32(&format!("clip.vision.{key}"), value as u32);
+    }
+    source.f32("clip.vision.rope.freq_base", 4.0);
+    source.f32("clip.vision.attention.layer_norm_epsilon", EPS);
+    source.add_values(
+        "v.patch_embd.weight",
+        &[H, 3, 1, 1],
+        (0..H * 3).map(|i| patch(i / 3, i % 3)),
+    );
+    for layer in 0..2 {
+        let name = format!("v.blk.{layer}");
+        source.add_ones(&format!("{name}.ln1.weight"), &[H]);
+        source.add_ones(&format!("{name}.ln2.weight"), &[H]);
+        for (projection, suffix) in ["attn_q", "attn_k", "attn_v", "attn_out"]
+            .into_iter()
+            .enumerate()
+        {
+            source.add_values(
+                &format!("{name}.{suffix}.weight"),
+                &[H, H],
+                (0..H * H).map(|i| {
+                    if i / H == i % H {
+                        scale(layer, projection, i % H)
+                    } else {
+                        0.0
+                    }
+                }),
+            );
+        }
+        source.add_zeros(&format!("{name}.ffn_up.weight"), &[H, H]);
+        source.add_zeros(&format!("{name}.ffn_down.weight"), &[H, H]);
+    }
+    for name in ["mm.0.weight", "mm.2.weight"] {
+        source.add_values(
+            name,
+            &[MERGED, MERGED],
+            (0..MERGED * MERGED).map(|i| if i / MERGED == i % MERGED { 1.0 } else { 0.0 }),
+        );
+    }
+    // At this offset the first projector activation is effectively identity.
+    source.add_values("mm.0.bias", &[MERGED], std::iter::repeat_n(12.0, MERGED));
+
+    let scalar_reference = |local_layer: usize, second_frequency: f32| {
+        let mut hidden: [[f32; H]; N] = std::array::from_fn(|p| {
+            std::array::from_fn(|i| (0..3).map(|c| patch(i, c) * pixels[c * N + p]).sum())
+        });
+        for layer in 0..2 {
+            let rms =
+                hidden.map(|row| (row.iter().map(|x| x * x).sum::<f32>() / H as f32 + EPS).sqrt());
+            let rotary = |projection| {
+                std::array::from_fn::<_, N, _>(|p| {
+                    let mut row = std::array::from_fn::<_, H, _>(|i| {
+                        hidden[p][i] / rms[p] * scale(layer, projection, i)
+                    });
+                    for pair in 0..H / 2 {
+                        let coord = if pair < H / 4 { p / WIDTH } else { p % WIDTH };
+                        let freq = if pair.is_multiple_of(2) {
+                            1.0
+                        } else {
+                            second_frequency
+                        };
+                        let (sin, cos) = (coord as f32 * freq).sin_cos();
+                        let other = pair + H / 2;
+                        (row[pair], row[other]) = (
+                            row[pair] * cos - row[other] * sin,
+                            row[other] * cos + row[pair] * sin,
+                        );
+                    }
+                    row
+                })
+            };
+            let q = rotary(0);
+            let k = rotary(1);
+            let window = |p| (p % WIDTH / 4, p / WIDTH / 4);
+            hidden = std::array::from_fn(|p| {
+                let weights: [f32; N] = std::array::from_fn(|j| {
+                    if layer == local_layer && window(p) != window(j) {
+                        0.0
+                    } else {
+                        (q[p].iter().zip(k[j]).map(|(x, y)| x * y).sum::<f32>() / (H as f32).sqrt())
+                            .exp()
+                    }
+                });
+                let total: f32 = weights.iter().sum();
+                std::array::from_fn(|i| {
+                    hidden[p][i]
+                        + scale(layer, 3, i)
+                            * weights
+                                .iter()
+                                .enumerate()
+                                .map(|(j, w)| {
+                                    w / total * hidden[j][i] / rms[j] * scale(layer, 2, i)
+                                })
+                                .sum::<f32>()
+                })
+            });
+        }
+        let mut result = Vec::new();
+        for group_y in (0..HEIGHT).step_by(2) {
+            for group_x in (0..WIDTH).step_by(2) {
+                for dy in 0..2 {
+                    for dx in 0..2 {
+                        result.extend(
+                            hidden[(group_y + dy) * WIDTH + group_x + dx].map(|x| x + 12.0),
+                        );
+                    }
+                }
+            }
+        }
+        result
+    };
+    let expected = scalar_reference(0, 0.5);
+    for wrong in [scalar_reference(1, 0.5), scalar_reference(0, 1.0)] {
+        assert!(
+            expected
+                .iter()
+                .zip(wrong)
+                .any(|(a, b)| (a - b).abs() > 1e-3)
+        );
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (policy, opened) = source.build_source(dir.path(), "window-oracle.gguf");
+    let mapped = opened.admit_and_map(policy.clone(), || Ok(())).unwrap();
+    let index = mapped.gguf_index().unwrap();
+    let model = clip::resolve(&index, opts())
+        .unwrap()
+        .module
+        .with_windowed_geometry((WIDTH, HEIGHT), 4, NonZeroUsize::new(2).unwrap())
+        .unwrap();
+    let built = VisionTask::default()
+        .build(
+            &model,
+            Limits {
+                max_nodes: opts().max_nodes,
+                max_inline_bytes: opts().max_inline_bytes,
+            },
+        )
+        .unwrap();
+    let mut session = InferenceSession::builder()
+        .model_graph_with_keyed_weights(
+            built.artifact.graph,
+            vec![KeyedWeightFile::gguf_source(mapped.clone())],
+        )
+        .external_weight_mapping_admission(policy)
+        .device(DevicePreference::Cpu)
+        .build()
+        .unwrap();
+    let image = Tensor::from_f32(&[1, 3, HEIGHT, WIDTH], &pixels).unwrap();
+    let output = session.run(&[("pixel_values", &image)]).unwrap();
+    assert_eq!(output[0].shape, [N / 4, MERGED]);
+    for (i, (actual, expected)) in output[0].to_vec_f32().into_iter().zip(expected).enumerate() {
+        assert!(
+            (actual - expected).abs() <= 5e-5,
+            "element {i}: got {actual}, expected {expected}"
+        );
+    }
 }
 
 #[test]
@@ -287,6 +656,7 @@ fn vision_mmproj_families_execute_on_native_cpu() {
         b.add_f32("mm.2.weight", &[proj, h * 4], 29, 0.05);
         b.add_zeros("mm.2.bias", &[proj]);
         run_vision_case("qwen25vl", &b, img, 4, proj);
+        check_windowed_vision(&b, patch, proj);
     }
 
     // 4. Pixtral / Mistral Small 3.1 (pure 2D RoPE + RMSNorm + SwiGLU + PatchMergerMlp)
