@@ -860,7 +860,9 @@ fn stable_binding_accepts_a_session_input_with_matching_cpu_placement() {
     )
     .unwrap();
     let env = Environment::new("stable-binding-placement").unwrap();
-    let session = Session::from_model_bytes(&env, &bytes, SessionOptions::cpu()).unwrap();
+    let session =
+        Session::from_model_bytes(&env, "binding-placement", &bytes, SessionOptions::cpu())
+            .unwrap();
     let input = Value::from_slice_i64(&[2], &[1]).unwrap();
     assert!(
         session
