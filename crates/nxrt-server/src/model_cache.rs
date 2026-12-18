@@ -11,6 +11,7 @@ use crate::{
 use anyhow::{Context, ensure};
 pub(crate) use artifact_transaction::ArtifactCommitPending;
 use cap_std::fs::{Dir, OpenOptions};
+use nxrt_model_io::cached_assets::{CacheExtent, verify_cached_files};
 use nxrt_model_io::gguf_inspection::{
     DEFAULT_GGUF_HEADER_BYTES, DEFAULT_GGUF_MAX_SHARDS, inspect_gguf_group, probe_gguf_group,
 };
@@ -1000,59 +1001,12 @@ impl CacheRoot {
     }
 }
 fn verify_files(directory: &Dir, plan: &DownloadPlan, partial: bool) -> anyhow::Result<()> {
-    let expected = plan
-        .files()
-        .map(|(path, bytes)| (path.to_owned(), bytes))
-        .collect::<std::collections::BTreeMap<_, _>>();
-    let mut found = std::collections::BTreeSet::new();
-    let mut stack = vec![(directory.try_clone()?, String::new())];
-    while let Some((dir, prefix)) = stack.pop() {
-        for entry in dir.entries()? {
-            let entry = entry?;
-            let name = entry
-                .file_name()
-                .into_string()
-                .map_err(|_| anyhow::anyhow!("non-UTF-8 cached package path"))?;
-            let path = format!("{prefix}{name}");
-            let kind = entry.file_type()?;
-            if kind.is_dir() {
-                let nested = format!("{path}/");
-                ensure!(
-                    expected.keys().any(|file| file.starts_with(&nested)),
-                    "unexpected cache directory {path:?}; restore the immutable package"
-                );
-                stack.push((dir.open_dir(&name)?, nested));
-            } else if path == MANIFEST {
-                ensure!(kind.is_file(), "cache manifest is not a regular file");
-            } else {
-                let bytes = expected.get(&path).with_context(|| {
-                    format!("unexpected cache file {path:?}; restore the immutable package")
-                })?;
-                ensure!(
-                    kind.is_file(),
-                    "cache file {path:?} is not regular; restore the immutable package"
-                );
-                let actual = entry.metadata()?.len();
-                ensure!(
-                    if partial {
-                        actual <= *bytes
-                    } else {
-                        actual == *bytes
-                    },
-                    "cached model '{}' file {path:?} has invalid length {actual}, expected {}; cancel or redownload this entry",
-                    plan.id(),
-                    bytes
-                );
-                found.insert(path);
-            }
-        }
-    }
-    ensure!(
-        partial || found.len() == expected.len(),
-        "cached model '{}' is missing files; download the package again",
-        plan.id()
-    );
-    Ok(())
+    let extent = if partial {
+        CacheExtent::Partial
+    } else {
+        CacheExtent::Complete
+    };
+    verify_cached_files(directory, plan.id(), MANIFEST, plan.files(), extent)
 }
 impl Stage {
     fn publish(self) -> Result<Arc<PublishedPackage>, TransferFailure> {

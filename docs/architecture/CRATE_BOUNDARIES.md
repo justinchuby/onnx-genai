@@ -25,7 +25,8 @@ refactors tracked in [#3684](https://github.com/justinchuby/nxrt/issues/3684).
   cached files. Model I/O selects GGUF roles and complete shard groups from
   an admitted catalog, verifies headers when the cache opens its files, and
   validates changes to complete companion roles. The cache owns immutable
-  source identity, file byte/hash checks, and durable publication.
+  source identity, file hashes, and durable publication. Model I/O verifies
+  the file inventory and lengths through the cache's directory capability.
   Serving owns eviction and uses a coarse Model I/O byte estimate of the
   selected primary source, not a resident-memory measurement.
 - EP contracts describe inputs, supported graph regions, resource ownership and

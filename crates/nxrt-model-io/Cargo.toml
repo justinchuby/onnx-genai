@@ -7,6 +7,7 @@ license.workspace = true
 repository.workspace = true
 [dependencies]
 anyhow = { workspace = true }
+cap-std = "4.0.3"
 tracing = { workspace = true }
 onnx-model-package = { workspace = true }
 onnx-std = { workspace = true }
