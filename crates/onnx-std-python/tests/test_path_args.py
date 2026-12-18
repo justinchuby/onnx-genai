@@ -38,6 +38,24 @@ def test_serialized_bytes_still_load(tmp_path):
     assert "nodes=1" in repr(loaded)
 
 
+def test_conversion_returns_a_copy_and_preserves_the_source(tmp_path):
+    model = onnx_std.from_text(TINY_MODEL)
+    converted = onnx_std.convert_version(model)
+    assert converted is not model
+    assert onnx_std.TARGET_OPSET == 29
+    assert 'opset_import: ["" : 29]' in onnx_std.to_text(converted)
+    assert 'opset_import: ["" : 21]' in onnx_std.to_text(model)
+    path = tmp_path / "converted.onnx"
+    onnx_std.save_model(converted, path)
+    assert 'opset_import: ["" : 29]' in onnx_std.to_text(onnx_std.load_model(path))
+
+
+def test_invalid_conversion_target_is_actionable():
+    model = onnx_std.from_text(TINY_MODEL)
+    with pytest.raises(ValueError, match="target_opset must be between 1 and 29"):
+        onnx_std.convert_version(model, 30)
+
+
 def test_non_path_argument_has_helpful_type_error():
     with pytest.raises(TypeError) as exc_info:
         onnx_std.load_model(42)

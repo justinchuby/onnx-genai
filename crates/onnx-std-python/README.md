@@ -46,7 +46,15 @@ textproto = onnx_std.to_textproto(model)
 model_from_textproto = onnx_std.from_textproto(textproto)
 
 onnx_std.save_model(model_from_textproto, Path("roundtrip.onnx"))
+
+# Return a converted copy, leaving the input model untouched.
+converted = onnx_std.convert_version(model, target_opset=onnx_std.TARGET_OPSET)
+onnx_std.save_model(converted, "opset29.onnx")
 ```
+
+Conversion is transactional: an operator whose semantics cannot be proven
+compatible raises `ValueError` with its scope, operator and revision. Custom
+domains retain their own opset imports; downgrades are not supported.
 
 The readable text DSL describes graph structure but intentionally replaces
 initializer payloads with typed placeholders. Use JSON, TextProto, or binary

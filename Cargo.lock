@@ -3523,6 +3523,7 @@ dependencies = [
  "nxrt-ort-testkit",
  "nxrt-shape-inference",
  "nxrt-tracer",
+ "onnx-std",
  "prost",
  "rayon",
  "serde",
@@ -3723,6 +3724,7 @@ dependencies = [
 name = "onnx-std"
 version = "0.1.0-dev.8"
 dependencies = [
+ "half",
  "nxrt-ir",
  "nxrt-loader",
  "nxrt-shape-inference",
@@ -3741,6 +3743,7 @@ dependencies = [
  "nxrt-loader",
  "onnx-std",
  "pyo3",
+ "pyo3-build-config",
 ]
 
 [[package]]

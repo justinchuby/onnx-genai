@@ -872,15 +872,18 @@ pub fn register_shape_inference(
 
 ## 10. Version Converter
 
-**Status: ✅ Implemented (initial framework and built-ins).** `onnx-std::version` provides
-transactional recursive conversion, custom adapter registration, Reshape v5/v13→v14
-`allowzero` rewriting, and schema-backed compatible bumps only where an explicit schema
-upper bound proves compatibility. Unsupported downgrades and unproven targets reject without
-mutating the model.
+**Status: ✅ Implemented.** `onnx-std::VersionConverter` upgrades the standard
+`ai.onnx` domain through opset 29. It resolves node-local revisions, graph imports,
+nested graph attributes and model-local function imports independently. Known
+revision boundaries are classified as compatible or adapter-backed; unknown
+operators need explicit schema evidence or a registered adapter. Rejections are
+transactional and identify the lexical scope, node and revision. Downgrades and
+targets above 29 are rejected. Custom domains retain their own imports.
 
 ### 10.1 Extensible Conversion Framework
 
-Converts models between opset versions. Each conversion is a standalone adapter.
+Converts models between opset versions. Each semantic conversion is a standalone
+adapter; compatible schema revisions do not need an adapter.
 
 ```rust
 /// Converts a model from one opset version to another.
@@ -910,24 +913,17 @@ pub enum AdaptResult {
 }
 
 impl VersionConverter {
-    pub fn new() -> Self {
-        let mut converter = Self::empty();
-        // Register built-in adapters
-        converter.register(adapters::resize_v10_to_v11());
-        converter.register(adapters::reshape_v5_to_v14());
-        converter.register(adapters::batch_norm_v9_to_v15());
-        // ... etc
-        converter
-    }
-
     /// Convert model to target opset version transactionally.
     pub fn convert(&self, model: &mut Model, target_opset: u32) -> Result<ConvertReport, ConvertError> {
-        // Conversion operates on a clone, recursively including nested subgraphs.
-        // The default-domain opset import changes only after every node is accepted.
-        /* implementation */
+        // The mutable graph and retained protobuf are synchronized only on success.
     }
 
-    /// Register a custom adapter (e.g., for custom domain ops).
+    /// Convert a runtime graph without a model or protobuf wrapper.
+    pub fn convert_graph(&self, graph: &mut Graph, target_opset: u32) -> Result<ConvertReport, ConvertError> {
+        // Nonstandard domains are preserved; the default domain is upgraded.
+    }
+
+    /// Register or replace an adapter for `(domain, op_type, source)`.
     pub fn register<A: OpAdapter + 'static>(&mut self, adapter: A);
 
     /// List available conversions for an op.
@@ -937,6 +933,9 @@ impl VersionConverter {
 pub struct ConvertReport {
     pub ops_converted: usize,
     pub ops_unchanged: usize,
+    pub ops_decomposed: usize,
+    pub ops_rejected: usize,
+    pub scopes_upgraded: usize,
     pub ops_incompatible: Vec<IncompatibleOp>,
     pub source_opset: u32,
     pub target_opset: u32,
@@ -945,21 +944,43 @@ pub struct ConvertReport {
 
 ### 10.2 Adapter Registration
 
-Adapters are standalone and composable. To go from opset 11 → 21, the converter
-chains: 11→13 → 13→15 → 15→17 → 17→19 → 19→21. Each step is a small adapter.
+Built-in adapters cover legacy attribute-to-input transitions (`Reshape`,
+`Clip`, `Pad`, `Slice`, `TopK`, `Split`, `Squeeze`/`Unsqueeze`, `DFT` and
+reductions), `Softmax`/`LogSoftmax`/`Hardmax` axis semantics, `Resize` and
+deprecated `Upsample`/`Scatter`, recurrent defaults, `GridSample` mode names,
+`GroupNormalization`, `HammingWindow`, `LinearAttention` and
+`MeanVarianceNormalization`. Decompositions remain convertible through later
+revisions; their helper nodes use the target import and preserve original output
+identities. The converter runs permissive shape inference before adapters so
+rank/type-dependent rewrites can use inferred facts. Scan opset 8 is rejected
+because its batch/time ABI differs from opset 9; retain the source or rewrite
+the body explicitly.
 
-**Implemented.** The initial built-in rewrite targets Reshape opset 5/13 → 14,
-materializing `allowzero = 0`. This is a small, semantics-preserving attribute
-rewrite that demonstrates mutable adapters without introducing a parallel IR.
-Operators whose source and target resolve to the same schema `since_version`
-use the registry's data-driven compatible-bump path.
+An existing `Model` retains its source protobuf for lossless metadata. Successful
+conversion synchronizes the graph, functions and opset imports without discarding
+model training/device annotations, graph metadata or node metadata. Unchanged
+external initializers keep their original descriptors instead of being
+materialized. Training algorithm and initialization graphs are converted under
+the model import; sharding annotations that reference ports removed by a
+rewrite reject conversion instead of becoming dangling. `convert_graph` is the
+runtime entry point and does not require a protobuf wrapper.
 
-Users can register adapters for custom domains:
+Users can register adapters for schema revisions not covered by the standard
+history:
 
 ```rust
-// Custom domain version migration
-converter.register(MyDomainResizeV1ToV2 { ... });
+converter.register(MyOperatorAdapter);
+let report = converter.convert(&mut model, onnx_std::TARGET_OPSET)?;
+assert!(report.is_success(), "{}", report.diagnostics());
 ```
+
+Native sessions use `opset_conversion=auto` under full optimization: a proven
+upgrade is committed, otherwise the source graph is retained with a diagnostic.
+`opset_conversion=strict` rejects unproven upgrades; `none` disables conversion.
+EPContext export retains its existing single-opset policy in automatic mode.
+Rewritten nodes are checked against the selected providers; automatic mode
+retains the source graph if a rewrite is unsupported, while strict mode reports
+the provider decline.
 
 ---
 
