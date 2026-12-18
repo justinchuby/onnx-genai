@@ -14,12 +14,16 @@ fn required_node_output(node: &Node, index: usize, op: &str) -> Result<ValueId> 
         })
 }
 
+pub(crate) fn child_workspace_provider_error() -> SessionError {
+    SessionError::Internal(
+        "control-flow workspace loan requires the identical provider instance; do not lend workspace across provider contexts".into(),
+    )
+}
+
 impl<'a> ChildWorkspaceLoan<'a> {
     pub(super) fn new(executor: &'a mut Executor, parent: ParentWorkspaces<'a>) -> Result<Self> {
         if !Arc::ptr_eq(&executor.ep, parent.provider) {
-            return Err(SessionError::Internal(
-                "control-flow workspace loan requires the identical provider instance; do not lend workspace across provider contexts".into()
-            ));
+            return Err(child_workspace_provider_error());
         }
         // Bring an independent child's idle owner back into its own slot before
         // rejecting mixed ownership. A parent loan must never steal a child pool.

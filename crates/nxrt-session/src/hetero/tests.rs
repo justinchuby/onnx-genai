@@ -1790,7 +1790,10 @@ fn default_executor_opt_in_uses_mixed_plan_instead_of_whole_cpu_fallback() {
     )
     .unwrap();
     assert!(
-        executor.execution_provider_fallback_report().is_none(),
+        executor
+            .core()
+            .execution_provider_fallback_report()
+            .is_none(),
         "mixed execution must not retain a whole-session CPU fallback report"
     );
     let report = executor
@@ -2401,6 +2404,14 @@ fn borrowed_host_input_api_rejects_a_mixed_plan_before_running_it() {
         error.contains("heterogeneous plan") && error.contains("owned Tensor"),
         "{error}"
     );
+    let Err(error) = executor.try_capture_with_device_bindings(&[("x", &input)], &mut []) else {
+        panic!("mixed capture must not enter the selected executor");
+    };
+    assert!(matches!(
+        error,
+        SessionError::HeterogeneousExecutionUnsupported { placement_summary }
+            if placement_summary.contains("mixed-provider device-graph capture")
+    ));
     assert_eq!(
         executor.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
         [-0., -2., -0., -4.]
@@ -2426,6 +2437,11 @@ fn logical_child_mixed_execution_preserves_outputs_but_invalidates_parent_portab
     assert_eq!(
         child.run(&inputs).unwrap()[0].as_bytes(),
         expected[0].as_bytes()
+    );
+    let child_error = child.into_control_flow_child().err().unwrap().to_string();
+    assert!(
+        child_error.contains("identical provider instance"),
+        "{child_error}"
     );
     let error = parent_inventory.unwrap_err().to_string();
     assert!(error.contains("then_branch"), "{error}");

@@ -730,11 +730,6 @@ impl Executor {
         inputs: &[(&str, &Tensor)],
         bindings: &mut [DeviceIoBinding],
     ) -> Result<WorkspacePreparationReport> {
-        if self.heterogeneous.is_some() {
-            return Err(heterogeneous_api_error(
-                "workspace preparation with persistent device bindings",
-            ));
-        }
         self.resolve_awaiting_validation()?;
         let external = self.prepare_external_bindings_mode(bindings, true)?;
         let symbols = self.bind_symbols(inputs, &external)?;
@@ -1779,9 +1774,6 @@ impl Executor {
         &mut self,
         inputs: &[(&str, crate::HostTensorRef<'_>)],
     ) -> Result<Vec<Tensor>> {
-        if self.heterogeneous.is_some() {
-            return Err(SessionError::UnsupportedModel { reason: "run_host_inputs cannot lend host input views to a heterogeneous plan; use run with owned Tensor inputs or build a single-provider session".into() });
-        }
         let result = self.run_scoped_mode(
             inputs,
             &HashMap::new(),
@@ -1802,11 +1794,6 @@ impl Executor {
     }
 
     pub(crate) fn run_outputs(&mut self, inputs: &[(&str, &Tensor)]) -> Result<Vec<SessionOutput>> {
-        if let Some(heterogeneous) = self.heterogeneous.as_mut() {
-            return heterogeneous
-                .run(inputs)
-                .map(|outputs| outputs.into_iter().map(SessionOutput::Tensor).collect());
-        }
         let result = self.run_scoped(inputs, &HashMap::new(), &ExternalBindings::default());
         self.release_workspaces()?;
         result?
@@ -1843,11 +1830,6 @@ impl Executor {
         bindings: &mut [DeviceIoBinding],
         lifetime: RunBindingLifetime,
     ) -> Result<crate::DeviceBindingOutputs> {
-        if self.heterogeneous.is_some() {
-            return Err(heterogeneous_api_error(
-                "execution with persistent device bindings/state",
-            ));
-        }
         let validation_submission =
             self.begin_device_validation_submission_for_bindings(bindings)?;
         let mut external = self.prepare_external_bindings(bindings)?;
@@ -1913,11 +1895,6 @@ impl Executor {
         inputs: &[(&str, &Tensor)],
         bindings: &mut [DeviceIoBinding],
     ) -> Result<DeviceGraphCaptureResult> {
-        if self.heterogeneous.is_some() {
-            return Err(heterogeneous_api_error(
-                "mixed-provider device-graph capture",
-            ));
-        }
         if optional_ops::graph_uses_optional_ops(&self.graph) {
             return Ok(DeviceGraphCaptureResult::NotCapturable(
                 CaptureDeclineReport::one(CaptureDecline::graph(
@@ -1980,11 +1957,6 @@ impl Executor {
     /// control-flow branch flip retired it mid-step (the token was still produced
     /// correctly via an eager fallback) and the caller must re-warm/re-capture.
     pub(crate) fn replay_device_graph(&mut self, bindings: &mut [DeviceIoBinding]) -> Result<bool> {
-        if self.heterogeneous.is_some() {
-            return Err(heterogeneous_api_error(
-                "mixed-provider device-graph replay",
-            ));
-        }
         // Fast replay bypasses the scoped runner, so it must drive the same
         // executor-local authority that gates eager execution and capture.
         // Complete any transition published by binding preparation before
@@ -2102,9 +2074,6 @@ impl Executor {
     }
 
     pub(crate) fn reset_device_graph(&mut self) -> Result<bool> {
-        if self.heterogeneous.is_some() {
-            return Err(heterogeneous_api_error("mixed-provider device-graph reset"));
-        }
         // Only upgrade a clean completed receipt here. If an earlier output read
         // already observed a failed receipt, leave `AwaitingValidation` intact so
         // `finish_device_validation_boundary()` below consumes and clears the

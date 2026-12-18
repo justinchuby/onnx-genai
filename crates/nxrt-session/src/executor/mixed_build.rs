@@ -6,6 +6,7 @@ use nxrt_ep_api::EpId;
 
 pub(super) fn compile_child(request: ChildBuildRequest) -> Result<Executor> {
     build_child(request, hetero_placement_env_enabled())
+        .and_then(SessionPlan::into_control_flow_child)
 }
 
 pub(super) fn build_child(
@@ -20,7 +21,7 @@ pub(super) fn build_child(
         load_limits,
     }: ChildBuildRequest,
     hetero_enabled: bool,
-) -> Result<Executor> {
+) -> Result<SessionPlan> {
     build_with_placement(
         graph,
         weights,
@@ -49,7 +50,7 @@ pub(super) fn build_with_placement(
     weights: Arc<WeightStore>,
     ep: Arc<dyn ExecutionProvider>,
     environment: BuildEnvironment,
-) -> Result<Executor> {
+) -> Result<SessionPlan> {
     if let Some(fallback) = &environment.fallback_ep {
         validate_cpu_fallback(fallback.as_ref())?;
     }
@@ -81,6 +82,7 @@ pub(super) fn build_with_placement(
         model_path,
         shared_weights,
     )
+    .map(SessionPlan::Selected)
 }
 
 fn try_build(
@@ -88,7 +90,7 @@ fn try_build(
     weights: &Arc<WeightStore>,
     ep: &Arc<dyn ExecutionProvider>,
     environment: &BuildEnvironment,
-) -> Result<Option<Executor>> {
+) -> Result<Option<SessionPlan>> {
     let BuildPlacement {
         require_cuda,
         log_growing_symbols,
@@ -148,7 +150,7 @@ pub(super) fn build(
     log_growing_symbols: bool,
     limits: &nxrt_loader::OnnxLoadLimits,
     shared_weights: Option<Arc<nxrt_ep_api::SharedWeightSessionGuard>>,
-) -> Result<Executor> {
+) -> Result<SessionPlan> {
     if graph.overridable_initializer_inputs().next().is_some() {
         return Err(SessionError::UnsupportedModel { reason: "heterogeneous execution does not support overridable initializer inputs; select a single provider declaring mutable parameter-default support or export immutable initializers".into() });
     }
@@ -190,6 +192,8 @@ pub(super) fn build(
         heterogeneous.placement_report()
     );
     coordinator.graph = planned_graph;
-    coordinator.heterogeneous = Some(Box::new(heterogeneous));
-    Ok(coordinator)
+    Ok(SessionPlan::Mixed {
+        scaffold: coordinator,
+        execution: Box::new(heterogeneous),
+    })
 }

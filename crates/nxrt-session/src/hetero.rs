@@ -1677,7 +1677,11 @@ impl HeterogeneousExecutor {
                 execution_resources.clone(),
                 limits,
                 shared_weights.clone(),
-            )?;
+            )?
+            .into_selected(|| SessionError::Internal(format!(
+                "partition assigned to provider '{}' required another mixed plan; make its placement explicit before partition compilation",
+                provider.name()
+            )))?;
             partition_executors.push(PartitionExecutor {
                 partition: partition.clone(),
                 input_feeds: extraction.input_feeds,

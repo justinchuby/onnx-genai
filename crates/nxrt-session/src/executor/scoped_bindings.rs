@@ -2,6 +2,14 @@
 //! never enter persistent pointer signatures or survive the synchronous call.
 use super::*;
 
+pub(crate) fn scoped_host_graph_error() -> SessionError {
+    SessionError::UnsupportedModel { reason: "scoped host graph execution requires one host-accessible provider; do not reinterpret temporary host backing as persistent device storage".into() }
+}
+
+pub(crate) fn scoped_device_binding_error() -> SessionError {
+    SessionError::UnsupportedModel { reason:"scoped Host inputs with device bindings require one host-accessible provider; use an explicit Host executor or the owned device-input API".into() }
+}
+
 struct ScopedBindings<'exec, 'input, Source> {
     executor: &'exec mut Executor,
     bindings: ExternalBindings<'input>,
@@ -233,8 +241,8 @@ impl Executor {
         &mut self,
         inputs: &[(&str, crate::HostTensorRef<'_>)],
     ) -> Result<Vec<Tensor>> {
-        if !self.ep.device_id().is_host_accessible() || self.heterogeneous.is_some() {
-            return Err(SessionError::UnsupportedModel { reason: "scoped host graph execution requires one host-accessible provider; do not reinterpret temporary host backing as persistent device storage".into() });
+        if !self.ep.device_id().is_host_accessible() {
+            return Err(scoped_host_graph_error());
         }
         let mut scope = ScopedBindings::new(self, inputs);
         let copied = scope.bind_host_inputs(inputs, HashSet::new())?;
@@ -282,6 +290,24 @@ impl Executor {
         positions: &str,
         require_retained: bool,
     ) -> Result<crate::DeviceBindingOutputs> {
+        let full_shapes = self.prepare_caller_sized_kv_tails(
+            inputs,
+            bindings,
+            pairs,
+            positions,
+            require_retained,
+        )?;
+        self.run_scoped_bound_outputs(inputs, bindings, full_shapes)
+    }
+
+    pub(crate) fn prepare_caller_sized_kv_tails(
+        &self,
+        inputs: &[(&str, crate::HostTensorRef<'_>)],
+        bindings: &[DeviceIoBinding],
+        pairs: &[(&str, &str)],
+        positions: &str,
+        require_retained: bool,
+    ) -> Result<HashMap<ValueId, [usize; 4]>> {
         let invalid = |reason: String| SessionError::UnsupportedModel {
             reason: format!("caller-sized compact KV: {reason}"),
         };
@@ -396,7 +422,7 @@ impl Executor {
                 )));
             }
         }
-        self.run_scoped_bound_outputs(inputs, bindings, full_shapes)
+        Ok(full_shapes)
     }
 
     fn run_scoped_bound_outputs(
@@ -405,8 +431,8 @@ impl Executor {
         bindings: &mut [DeviceIoBinding],
         compact_tail_full_shapes: HashMap<ValueId, [usize; 4]>,
     ) -> Result<crate::DeviceBindingOutputs> {
-        if !self.ep.device_id().is_host_accessible() || self.heterogeneous.is_some() {
-            return Err(SessionError::UnsupportedModel { reason:"scoped Host inputs with device bindings require one host-accessible provider; use an explicit Host executor or the owned device-input API".into() });
+        if !self.ep.device_id().is_host_accessible() {
+            return Err(scoped_device_binding_error());
         }
         let submission = self.begin_device_validation_submission_for_bindings(bindings)?;
         let external = self.prepare_external_bindings(bindings)?;

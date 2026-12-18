@@ -1,10 +1,18 @@
 use super::platform::{resolve_cpu_fallback, validate_cpu_fallback};
 use super::*;
+use crate::session_plan::SessionPlan;
 
 #[path = "mixed_build.rs"]
 mod mixed;
 #[path = "provider_graph.rs"]
 mod provider_graph;
+
+#[cfg(test)]
+fn heterogeneous_api_error_for_test() -> SessionError {
+    SessionError::Internal(
+        "this fixture requires a selected executor; use the session plan fixture for mixed placement".into(),
+    )
+}
 
 struct NameIndexes {
     input_index: HashMap<String, ValueId>,
@@ -1157,9 +1165,6 @@ impl Executor {
     }
 
     pub(crate) fn host_tensor_allocator(&self) -> Result<crate::tensor::HostTensorAllocator> {
-        if self.heterogeneous.is_some() {
-            return Err(SessionError::Internal("host tensor allocation requires an explicit single host provider; mixed-provider sessions must select their host allocation owner explicitly".into()));
-        }
         crate::tensor::HostTensorAllocator::new(Arc::clone(&self.ep))
     }
 
@@ -1203,6 +1208,7 @@ impl Executor {
             execution_resources.clone(),
             limits,
         )
+        .and_then(|plan| plan.into_selected(heterogeneous_api_error_for_test))
     }
 
     #[allow(
@@ -1221,7 +1227,7 @@ impl Executor {
         model_path: Option<std::path::PathBuf>,
         shared_weights: Option<Arc<nxrt_ep_api::SharedWeightSessionGuard>>,
         explicit_plan: Option<crate::hetero::HeterogeneousPlan>,
-    ) -> Result<Self> {
+    ) -> Result<SessionPlan> {
         Self::build_ordered_with_policy(
             graph,
             weights,
@@ -1252,7 +1258,7 @@ impl Executor {
         fallback_ep: Option<Arc<dyn ExecutionProvider>>,
         execution_resources: Option<std::sync::Arc<nxrt_ep_api::resources::ExecutionResources>>,
         limits: &nxrt_loader::OnnxLoadLimits,
-    ) -> Result<Self> {
+    ) -> Result<SessionPlan> {
         Self::build_ordered_with_policy(
             graph,
             weights,
@@ -1286,7 +1292,7 @@ impl Executor {
         model_path: Option<std::path::PathBuf>,
         shared_weights: Option<Arc<nxrt_ep_api::SharedWeightSessionGuard>>,
         explicit_plan: Option<crate::hetero::HeterogeneousPlan>,
-    ) -> Result<Self> {
+    ) -> Result<SessionPlan> {
         use crate::hetero::{PlacementDecision, ProviderPlacement};
         use nxrt_ep_api::EpId;
 
@@ -1342,7 +1348,8 @@ impl Executor {
                     limits,
                     model_path,
                     shared_weights,
-                );
+                )
+                .map(SessionPlan::Selected);
             }
             let effective_graph = plan.legalized_graph.as_deref().unwrap_or(&graph);
             crate::hetero::validate_execution_subset(effective_graph)?;
@@ -1451,7 +1458,7 @@ impl Executor {
                 model_path.clone(),
                 shared_weights.clone(),
             ) {
-                Ok(exec) => return Ok(exec),
+                Ok(exec) => return Ok(SessionPlan::Selected(exec)),
                 Err(error @ SessionError::OrderedProviderDeclined { .. }) => {
                     if index == 0 {
                         primary_decline = Some(error);
@@ -1557,6 +1564,7 @@ impl Executor {
                 model_path,
                 shared_weights,
             )
+            .map(SessionPlan::Selected)
         } else if let Some(cpu) = fallback_ep {
             mixed::build_with_placement(
                 graph,
@@ -1607,6 +1615,7 @@ impl Executor {
             execution_resources.clone(),
             limits,
         )
+        .and_then(|plan| plan.into_selected(heterogeneous_api_error_for_test))
     }
 
     #[cfg(test)]
@@ -1616,7 +1625,7 @@ impl Executor {
         ep: Arc<dyn ExecutionProvider>,
         execution_resources: Option<std::sync::Arc<nxrt_ep_api::resources::ExecutionResources>>,
         limits: &nxrt_loader::OnnxLoadLimits,
-    ) -> Result<Self> {
+    ) -> Result<SessionPlan> {
         Self::build_with_mode(
             graph,
             weights,
@@ -1635,7 +1644,7 @@ impl Executor {
         weights: Arc<WeightStore>,
         ep: Arc<dyn ExecutionProvider>,
         limits: &nxrt_loader::OnnxLoadLimits,
-    ) -> Result<(Self, Result<()>)> {
+    ) -> Result<(SessionPlan, Result<()>)> {
         let mut parent = Graph::new();
         parent.set_opset_imports(graph.opset_imports().clone());
         let owner = parent.insert_node(Node::new(NodeId(0), "If", vec![], vec![]));
@@ -1672,7 +1681,7 @@ impl Executor {
         fallback_ep: Option<Arc<dyn ExecutionProvider>>,
         execution_resources: Option<Arc<nxrt_ep_api::resources::ExecutionResources>>,
         limits: &nxrt_loader::OnnxLoadLimits,
-    ) -> Result<Self> {
+    ) -> Result<SessionPlan> {
         Self::build_with_policy_and_mode_and_shared_weights(
             graph,
             weights,
@@ -1700,7 +1709,7 @@ impl Executor {
         execution_resources: Option<Arc<nxrt_ep_api::resources::ExecutionResources>>,
         limits: &nxrt_loader::OnnxLoadLimits,
         shared_weights: Option<Arc<nxrt_ep_api::SharedWeightSessionGuard>>,
-    ) -> Result<Self> {
+    ) -> Result<SessionPlan> {
         mixed::build_with_placement(
             graph,
             weights,
@@ -1738,7 +1747,7 @@ impl Executor {
         fallback_ep: Option<Arc<dyn ExecutionProvider>>,
         execution_resources: Option<Arc<nxrt_ep_api::resources::ExecutionResources>>,
         limits: &nxrt_loader::OnnxLoadLimits,
-    ) -> Result<Self> {
+    ) -> Result<SessionPlan> {
         Self::build_with_policy_and_mode(
             graph,
             weights,
@@ -2025,7 +2034,6 @@ impl Executor {
             ep,
             fallback_ep,
             child_compiler,
-            heterogeneous: None,
             graph_slot: DeviceGraphSlot::Primary,
             graph_owner: DeviceGraphOwner::new(),
             validation_registration: None,
@@ -2369,7 +2377,7 @@ impl Executor {
             self.execution_resources.clone(),
             &self.load_limits,
         )?;
-        sibling.graph_slot = DeviceGraphSlot::Verify;
+        sibling.core_mut().graph_slot = DeviceGraphSlot::Verify;
         // Pin the sibling's StepScoped workspace. The sibling ONLY ever runs the
         // fixed M=k+1 verify shape, so its workspace is reserved once at that peak
         // and never needs to grow or shrink. Its captured verify graph bakes the
@@ -2380,7 +2388,7 @@ impl Executor {
         // reallocated memory (a nondeterministic illegal access, #1647's stale-ptr
         // hazard). Pinning keeps the sibling's scratch pointer stable for every
         // replay.
-        sibling.pin_workspace_lane = true;
+        sibling.core_mut().pin_workspace_lane = true;
         Ok(crate::sibling_storage::OwnedSibling::new(sibling, header))
     }
 
@@ -3597,10 +3605,7 @@ impl Executor {
     }
 
     pub(crate) fn device_id(&self) -> nxrt_ir::DeviceId {
-        self.heterogeneous.as_deref().map_or_else(
-            || self.ep.device_id(),
-            |heterogeneous| heterogeneous.primary_device(),
-        )
+        self.ep.device_id()
     }
 
     pub(crate) fn allocate_device_binding(
@@ -3611,11 +3616,6 @@ impl Executor {
         physical_shape: Vec<usize>,
         logical_shape: Vec<usize>,
     ) -> Result<DeviceIoBinding> {
-        if self.heterogeneous.is_some() {
-            return Err(heterogeneous_api_error(
-                "persistent device-binding allocation",
-            ));
-        }
         let (expose_logical_input_shape, decode_freeze_safe_mask) =
             self.binding_input_shape_policy(&input_name, output_name.is_some());
         DeviceIoBinding::allocate(
@@ -3674,11 +3674,6 @@ impl Executor {
         allocation_bytes: usize,
         committed_ranges: Vec<std::ops::Range<usize>>,
     ) -> Result<DeviceIoBinding> {
-        if self.heterogeneous.is_some() {
-            return Err(heterogeneous_api_error(
-                "persistent committed device-binding allocation",
-            ));
-        }
         let (expose_logical_input_shape, decode_freeze_safe_mask) =
             self.binding_input_shape_policy(&input_name, output_name.is_some());
         DeviceIoBinding::allocate(
@@ -3710,11 +3705,6 @@ impl Executor {
         &self,
         spec: crate::tensor::ExternalMemorySpec,
     ) -> Result<DeviceIoBinding> {
-        if self.heterogeneous.is_some() {
-            return Err(heterogeneous_api_error(
-                "persistent external-memory device binding",
-            ));
-        }
         let crate::tensor::ExternalMemorySpec {
             input_name,
             bind_input,
@@ -3760,11 +3750,6 @@ impl Executor {
         physical_shape: Vec<usize>,
         logical_shape: Vec<usize>,
     ) -> Result<DeviceIoBinding> {
-        if self.heterogeneous.is_some() {
-            return Err(heterogeneous_api_error(
-                "persistent output device-binding allocation",
-            ));
-        }
         DeviceIoBinding::allocate(
             self.ep.clone(),
             DeviceBindingSpec {
@@ -3993,20 +3978,11 @@ impl Executor {
         self.execution_provider_fallback_report.as_ref()
     }
 
-    pub(crate) fn heterogeneous_placement_report(&self) -> Option<&str> {
-        self.heterogeneous
-            .as_deref()
-            .map(crate::hetero::HeterogeneousExecutor::placement_report)
-    }
-
     /// Attach the shared runtime trace context. When enabled, the executor opens
     /// one span per executed op so kernels can attach kernel-variant and
     /// capture-rejection reasons. Propagated to any already-built child
     /// (control-flow subgraph) executors so nested ops are traced too.
     pub(crate) fn set_trace_context(&mut self, trace: TraceContext) {
-        if let Some(heterogeneous) = self.heterogeneous.as_mut() {
-            heterogeneous.set_trace_context(trace.clone());
-        }
         for child in self.subgraph_execs.values_mut() {
             child.set_trace_context(trace.clone());
         }

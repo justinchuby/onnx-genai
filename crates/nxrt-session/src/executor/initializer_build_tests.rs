@@ -500,7 +500,8 @@ fn sibling_header_error_and_unwind_release_real_candidate_payload_and_retry_with
             "failed candidate must retain the exact original live buffers"
         );
         assert!(session.enable_verify_sibling().unwrap());
-        let expected = baseline * 2 + std::mem::size_of::<Executor>() as u64;
+        let expected =
+            baseline * 2 + std::mem::size_of::<crate::session_plan::SessionPlan>() as u64;
         assert_eq!(manager.process_used(Tier::Host), expected);
         assert_eq!(books.used(Tier::Host), expected);
         let counts = (

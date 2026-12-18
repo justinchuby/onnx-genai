@@ -141,8 +141,11 @@ impl InferenceSession {
             }
             bindings.push(loan);
         }
+        self.exec
+            .require_persistent("execution with persistent device bindings/state")?;
         let outputs = self
             .exec
+            .core_mut()
             .run_with_scoped_device_bindings(inputs, &mut bindings)?;
         let stats = bindings
             .iter()

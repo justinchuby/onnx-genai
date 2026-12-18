@@ -46,8 +46,10 @@ Root and child executors retain the same leaf and canonical `WeightStore`.
 Graph-kernel roots and their children enter the selected host executor directly.
 On a child-plan cache miss, the executor passes the specialized body and its
 owning context to the compiler supplied by its caller. The session compiler
-still consults session placement policy, including mixed placement where
-supported; the graph-kernel compiler uses its original host provider.
+still consults session placement policy; the graph-kernel compiler uses its
+original host provider. Mixed execution is owned by the session plan, not the
+selected executor. A mixed child is rejected before caching: the parent's
+workspace can only be lent to an executor using the identical provider.
 Configure the allocator before sharing the execution context; `with_memory`
 returns an error rather than splitting an already-shared resource family.
 

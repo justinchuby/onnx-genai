@@ -999,15 +999,6 @@ pub(crate) fn is_container_op(op_type: &str, domain: &str) -> bool {
     is_sequence_op(op_type, domain) || optional_ops::is_optional_op(op_type, domain)
 }
 
-fn heterogeneous_api_error(operation: &str) -> SessionError {
-    SessionError::HeterogeneousExecutionUnsupported {
-        placement_summary: format!(
-            "{operation} requires persistent external state or device-graph capture, which the \
-             first heterogeneous execution slice deliberately rejects before execution"
-        ),
-    }
-}
-
 /// Whether a Sequence op yields a *sequence* value (vs. a tensor). Used at build
 /// to mark sequence-typed values so they are excluded from tensor buffer sizing.
 fn produces_sequence_output(op_type: &str, domain: &str) -> bool {
@@ -1295,6 +1286,7 @@ use bindings::{AxisBound, PlannedInputShape};
 mod build;
 mod capture;
 mod control_flow;
+pub(crate) use control_flow::child_workspace_provider_error;
 mod dispatch;
 pub(crate) mod host_strings;
 mod initializer_defaults;
@@ -1331,6 +1323,8 @@ mod routed_program_tests;
 mod host_arena;
 mod scoped_bindings;
 pub use host_arena::HostArenaTicket;
+pub(crate) use host_arena::synchronous_host_arena_error;
+pub(crate) use scoped_bindings::{scoped_device_binding_error, scoped_host_graph_error};
 
 mod node_state;
 use node_state::{NodeRunStateRegistry, NodeStateScope};
@@ -1341,11 +1335,6 @@ impl Executor {
         &mut self,
         visitor: &mut node_state::StateVisitor<'_>,
     ) -> Result<()> {
-        if self.heterogeneous.is_some() {
-            return Err(SessionError::UnsupportedExecutionState {
-                reason: "heterogeneous state requires explicit provider-state transfer participants before capture or restore".into(),
-            });
-        }
         self.node_state_scope.ensure_inventory()?;
         self.node_state_scope.visit_live(visitor)
     }
@@ -1353,11 +1342,6 @@ impl Executor {
         &self,
         visitor: &mut node_state::StateVisitor<'_>,
     ) -> Result<()> {
-        if self.heterogeneous.is_some() {
-            return Err(SessionError::UnsupportedExecutionState {
-                reason: "initial heterogeneous state requires explicit provider-state transfer participants before capture or restore".into(),
-            });
-        }
         self.node_state_scope.ensure_inventory()?;
         self.node_state_scope.visit_initial(&self.graph, visitor)
     }

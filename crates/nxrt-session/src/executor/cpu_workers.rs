@@ -8,7 +8,7 @@ impl Executor {
     }
 
     pub(crate) fn validate_cpu_worker_ownership(&self) -> Result<()> {
-        if self.heterogeneous.is_some() || self.ep.device_type() != DeviceType::Cpu {
+        if self.ep.device_type() != DeviceType::Cpu {
             return Err(SessionError::UnsupportedCpuWorkerPlan {
                 reason: "the loaded executor is heterogeneous or is not CPU; GPU/provider state cannot be shared by this CPU-only plan".into(),
             });
