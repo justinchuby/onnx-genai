@@ -13,6 +13,8 @@ use crate::PipelineGenerateRequest;
 
 mod audio;
 pub mod positions;
+#[cfg(feature = "native-backend")]
+pub mod windowed_image;
 
 pub use audio::{
     AudioInputSpec, AudioTensor, encode_samples_wav, preprocess_audio, preprocess_samples,

@@ -106,6 +106,14 @@ caller supplies the rotary continuation coordinate independently of the
 physical KV length. Ordinary GGUF builds retain the linear position contract;
 this opt-in graph does not enable multimodal serving.
 
+For an explicit Native CPU image request, `WindowedImageSession` pairs
+admitted decoder and projector sources. It accepts one encoded still-image
+prefill with caller-tokenized text and its image delimiters, then text-only
+appends. The same image plan supplies the projected row count and rotary
+coordinates. The session returns last-row logits and keeps physical KV rows
+separate from rotary continuation. This API is not a CLI or HTTP serving route
+and does not admit audio or mixed media.
+
 ## Resources
 
 ```sh
