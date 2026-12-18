@@ -512,6 +512,24 @@ pub struct PreparedDeviceInvocation {
 }
 
 impl PreparedDeviceInvocation {
+    /// Upload one nonempty input once and retain it on this invocation's
+    /// Device allocator. Rebind the returned tensor with
+    /// [`super::PluginDeviceInput::Resident`] to avoid uploading it on each run.
+    pub fn upload_input(
+        &self,
+        slot: usize,
+        bytes: &[u8],
+        extents: Option<&HashMap<nxrt_ir::SymbolId, usize>>,
+    ) -> Result<super::PluginDeviceTensor> {
+        let shared = &self.kernel.shared;
+        let contract = shared
+            .device_contract
+            .as_ref()
+            .expect("prepared Device invocation")
+            .invocation_partition(extents)?;
+        super::device::upload_resident_input(shared, &contract, slot, bytes)
+    }
+
     /// Run with Host seeds or read-only residents in compiled input order.
     ///
     /// For symbolic geometry, supply extents for every boundary symbol from

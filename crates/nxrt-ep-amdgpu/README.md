@@ -11,7 +11,11 @@ Like the upstream MIGraphX path, it disables automatic host transfers, binds
 device inputs and the caller's device output, and executes on an explicit
 HIP stream. Calls currently synchronize before returning.
 
-The admitted surface is contiguous, concrete, rank-2 FP32 ONNX opset-29 `MatMul`.
+The admitted surface is contiguous, concrete, rank-2 FP32 ONNX opset-29 `MatMul`
+and verified portable `pkg.gguf::MulMat` Q8_0 projections with FP32 activations
+and outputs. The packed projection uses HIPRTC and consumes the original GGUF
+blocks directly from device memory. `PreparedDeviceInvocation::upload_input`
+can upload a runtime weight input once for repeated resident invocations.
 This is not a general GGUF, multimodal, or serving backend. Use
 `AmdGpuExecutionProvider::load` with the trusted ROCm `lib` directory and a
 visible GPU ordinal; neither ROCm nor a GPU is needed to compile this crate.
