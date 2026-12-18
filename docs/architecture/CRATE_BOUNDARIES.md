@@ -75,6 +75,9 @@ refactors tracked in [#3684](https://github.com/justinchuby/nxrt/issues/3684).
 - HTTP code maps requests and applies serving policy. Shared media codecs
   belong to `nxrt-preprocess`; device-limit transactions and pool lifetimes
   belong to the engine's memory authority.
+- Metadata owns tool envelope syntax and grammar source. Engine links each
+  standalone argument document and compiles the grammar; HTTP decides when
+  the request calls for a forced tool constraint.
 
 ## Retained boundaries
 

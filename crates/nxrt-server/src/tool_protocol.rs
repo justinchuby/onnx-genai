@@ -10,7 +10,9 @@ use std::{
 };
 
 use nxrt_engine::{GenerateConstraint, ToolCallPolicy};
-use nxrt_metadata::tool_protocol::{canonical_xml_argument_schema, object_argument_schema};
+use nxrt_metadata::tool_protocol::{
+    canonical_xml_argument_schema, object_argument_schema, tagged_tool_grammar_source,
+};
 use nxrt_metadata::{
     MAX_TOOL_CALL_ID_BYTES, MAX_TOOL_CALLS, MAX_TOOL_NAME_BYTES, MAX_TOOL_PAYLOAD_BYTES,
     ToolProtocol as ParsedToolProtocol, ToolProtocolDeclaration, resolve_tool_protocol,
@@ -132,58 +134,10 @@ impl ToolProtocol {
                         .map(|(tool, _)| tool.function.name.clone())
                         .collect(),
                 );
-                let ordinals = parameters
-                    .keys()
-                    .enumerate()
-                    .map(|(index, name)| (name.as_str(), index))
-                    .collect::<BTreeMap<_, _>>();
-                let names = (0..schemas.len())
-                    .map(|index| format!("tool_{index}"))
-                    .collect::<Vec<_>>();
-                let mut grammar = format!(
-                    "start: \"<tool_call>\\n\" ws tool ws \"\\n</tool_call>\"\ntool: {}\n",
-                    names.join(" | ")
-                );
-                grammar.push_str(concat!(
-                    "ws: /[ \\t\\r\\n]+/?\n",
-                    "name_key: %json {\"const\":\"name\"}\n",
-                    "arguments_key: %json {\"const\":\"arguments\"}\n",
-                    "id_key: %json {\"const\":\"id\"}\n",
-                    "id_field: id_key ws \":\" ws call_id\n",
-                ));
-                grammar.push_str(&format!(
-                    "call_id: %json {}\n",
-                    serde_json::json!({"type":"string","minLength":1,"maxLength":nxrt_metadata::MAX_TOOL_CALL_ID_BYTES})
-                ));
-                for (rule, (tool, _schema)) in names.iter().zip(schemas) {
-                    let fields = [
-                        format!("{rule}_name"),
-                        "id_field".into(),
-                        format!("{rule}_arguments"),
-                    ];
-                    let mut alternatives = vec![
-                        format!("{} ws \",\" ws {}", fields[0], fields[2]),
-                        format!("{} ws \",\" ws {}", fields[2], fields[0]),
-                    ];
-                    for first in 0..fields.len() {
-                        for second in 0..fields.len() {
-                            for third in 0..fields.len() {
-                                if first != second && first != third && second != third {
-                                    alternatives.push(format!(
-                                        "{} ws \",\" ws {} ws \",\" ws {}",
-                                        fields[first], fields[second], fields[third]
-                                    ));
-                                }
-                            }
-                        }
-                    }
-                    let root_index = ordinals.get(tool.function.name.as_str()).ok_or_else(||
-                        ToolProtocolError(format!("selected function {:?} has no declared parameter root; repair tools/tool_choice", tool.function.name)))?;
-                    grammar.push_str(&format!(
-                        "{rule}: \"{{\" ws ({}) ws \"}}\"\n{rule}_name: name_key ws \":\" ws {rule}_name_value\n{rule}_arguments: arguments_key ws \":\" ws {rule}_arguments_value\n{rule}_name_value: %json {}\n{rule}_arguments_value: @parameter_{root_index}\n",
-                        alternatives.join(" | "), serde_json::json!({"enum":[tool.function.name]})
-                    ));
-                }
+                let grammar = tagged_tool_grammar_source(
+                    &parameters,
+                    schemas.iter().map(|(tool, _)| tool.function.name.as_str()),
+                )?;
                 let constraint = GenerateConstraint::LarkCatalog {
                     grammar,
                     parameters,
