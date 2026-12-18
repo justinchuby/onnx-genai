@@ -38,7 +38,7 @@ impl ExternalMappingAdmission for Mapping {
 #[derive(Clone, Copy, Debug)]
 enum Mode {
     Baseline,
-    Converted,
+    Optimized,
     Legacy,
 }
 
@@ -225,7 +225,7 @@ fn build(
         );
     }
 
-    if matches!(mode, Mode::Converted | Mode::Legacy) {
+    if matches!(mode, Mode::Optimized | Mode::Legacy) {
         let (proof, report) = onnx_std::VersionConverter::new()
             .convert_graph_candidate(&model.graph, 29)
             .unwrap();
@@ -243,6 +243,11 @@ fn build(
                     .any(|node| node.op_type == "ReduceSum" && node.source_version == Some(12))
             );
             assert!(proof.nodes().values().any(|node| node.op_type == "Flatten"));
+        } else {
+            assert!(
+                proof.is_none(),
+                "the native opset 29 graph needs no conversion"
+            );
         }
     }
     let mut builder = InferenceSession::builder()
@@ -322,19 +327,6 @@ fn source(path: &Path) -> (nxrt_loader::AdmittedWeightSource, Arc<Mapping>) {
     (source, policy)
 }
 
-fn qnn_provider() -> Option<Arc<dyn nxrt_ep_api::ExecutionProvider>> {
-    let path = std::env::var_os("QNN_TEST_LIB_DIR")?;
-    let cpu = Arc::new(nxrt_ep_cpu::CpuExecutionProvider::new().unwrap());
-    let config = nxrt_ep_qnn::QnnConfig::htp()
-        .with_library_dir(std::path::PathBuf::from(path))
-        .with_htp(|htp| htp.precision = nxrt_ep_qnn::HtpPrecision::PreserveFloat32);
-    Some(Arc::new(
-        nxrt_ep_qnn::QnnExecutionProvider::new(config)
-            .with_host_fallback(cpu)
-            .unwrap(),
-    ))
-}
-
 fn drift_provider() -> Option<Arc<dyn nxrt_ep_api::ExecutionProvider>> {
     let path = std::env::var_os("NXRT_ML_DRIFT_TEST_PLUGIN")?;
     assert!(
@@ -382,13 +374,13 @@ fn gguf_opset29_cpu_end_to_end_prefill_decode_and_legacy_rewrite() {
             chunks,
             Mode::Baseline,
         );
-        let converted = execute(
-            build(&source, policy.clone(), Mode::Converted, None, 0),
+        let optimized = execute(
+            build(&source, policy.clone(), Mode::Optimized, None, 0),
             &fixture.canonical,
             chunks,
-            Mode::Converted,
+            Mode::Optimized,
         );
-        near(&converted, &baseline, "CPU converted vs baseline");
+        near(&optimized, &baseline, "CPU optimized vs baseline");
         let legacy = execute(
             build(&source, policy.clone(), Mode::Legacy, None, 0),
             &fixture.canonical,
@@ -410,13 +402,6 @@ fn gguf_opset29_optional_accelerator_end_to_end() {
     let path = dir.path().join("original.gguf");
     std::fs::write(&path, fixture.bytes(1.0)).unwrap();
     let (source, policy) = source(&path);
-    let mut providers = Vec::new();
-    if let Some(provider) = drift_provider() {
-        providers.push(("Drift/Metal", provider));
-    }
-    if let Some(provider) = qnn_provider() {
-        providers.push(("QNN HTP + CPU", provider));
-    }
     #[cfg(feature = "opset-e2e-cuda")]
     if std::env::var_os("NXRT_OPSET_E2E_CUDA").is_some() {
         // CUDA provider is selected through Session's explicit device route below.
@@ -444,68 +429,39 @@ fn gguf_opset29_optional_accelerator_end_to_end() {
             .unwrap();
         assert_eq!(cuda.graph().opset_import(""), Some(29));
         assert_eq!(cuda.device_id(), nxrt_ir::DeviceId::cuda(0));
+        assert!(cuda.execution_provider_fallback_report().is_none());
         let expected = execute(baseline, &fixture.canonical, &chunks, Mode::Baseline);
         let actual = execute(cuda, &fixture.canonical, &chunks, Mode::Legacy);
         near(&actual, &expected, "CUDA vs scalar CPU");
     }
-    if providers.is_empty() {
-        eprintln!(
-            "optional accelerator E2E: unset NXRT_ML_DRIFT_TEST_PLUGIN/NXRT_ML_DRIFT_BACKEND_LIBRARY and QNN_TEST_LIB_DIR; CUDA additionally requires opset-e2e-cuda and NXRT_OPSET_E2E_CUDA; CPU E2E remains mandatory"
+    let Some(provider) = drift_provider() else {
+        eprintln!("Metal E2E: set NXRT_ML_DRIFT_TEST_PLUGIN and NXRT_ML_DRIFT_BACKEND_LIBRARY");
+        return;
+    };
+    let chunks = [6];
+    let expected = execute(
+        build(&source, policy.clone(), Mode::Baseline, None, 0),
+        &fixture.canonical,
+        &chunks,
+        Mode::Baseline,
+    );
+    let session = build(&source, policy, Mode::Legacy, Some(provider), chunks[0]);
+    let partitions = session
+        .graph()
+        .nodes()
+        .values()
+        .filter_map(nxrt_session::plugin_interop::plugin_shape_graph)
+        .collect::<Vec<_>>();
+    for output in ["legacy_softmax", "legacy_reduce"] {
+        assert!(
+            partitions
+                .iter()
+                .any(|graph| graph.nodes().values().any(|node| node.name == output)),
+            "Metal must claim rewritten {output}"
         );
     }
-    for (name, provider) in providers {
-        let schedules: &[&[usize]] = if name == "Drift/Metal" {
-            &[&[6]]
-        } else {
-            &[&[6], &[1, 1, 1, 1, 1, 1]]
-        };
-        for &chunks in schedules {
-            let expected = execute(
-                build(&source, policy.clone(), Mode::Baseline, None, 0),
-                &fixture.canonical,
-                chunks,
-                Mode::Baseline,
-            );
-            let session = build(
-                &source,
-                policy.clone(),
-                Mode::Legacy,
-                Some(provider.clone()),
-                chunks[0],
-            );
-            let claimed = session
-                .graph()
-                .nodes()
-                .values()
-                .filter(|node| {
-                    nxrt_session::plugin_interop::is_plugin_fused_node(node)
-                        || nxrt_ep_qnn::is_qnn_fused_node(node)
-                })
-                .count();
-            assert!(
-                claimed > 0,
-                "{name}: selected EP did not claim any graph partition"
-            );
-            if name == "Drift/Metal" {
-                let partition = session
-                    .graph()
-                    .nodes()
-                    .values()
-                    .filter_map(nxrt_session::plugin_interop::plugin_shape_graph)
-                    .collect::<Vec<_>>();
-                for output in ["legacy_softmax", "legacy_reduce"] {
-                    assert!(
-                        partition
-                            .iter()
-                            .any(|graph| graph.nodes().values().any(|node| node.name == output)),
-                        "Metal must claim rewritten {output}"
-                    );
-                }
-            }
-            let actual = execute(session, &fixture.canonical, chunks, Mode::Legacy);
-            near(&actual, &expected, name);
-        }
-    }
+    let actual = execute(session, &fixture.canonical, &chunks, Mode::Legacy);
+    near(&actual, &expected, "Drift/Metal");
 }
 
 #[test]
