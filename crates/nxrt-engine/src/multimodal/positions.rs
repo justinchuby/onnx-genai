@@ -1,0 +1,275 @@
+//! Position planning for an unpadded, single-row decoder using three-axis MRoPE.
+//! Inputs are already ordered decoder rows, including any media delimiters in
+//! the text spans. This does not tokenize or preprocess media, or admit a model.
+
+use anyhow::{Context, ensure};
+use nxrt_preprocess::image::ImageGridPlan;
+use std::num::NonZeroUsize;
+
+const AXES: usize = 3;
+
+/// One contiguous span in decoder row order.
+#[derive(Clone, Copy, Debug)]
+pub enum MropeSpan {
+    /// Text tokens, including the model's actual media start/end tokens.
+    Text(NonZeroUsize),
+    /// One projected still image, in raster order of its merged grid.
+    StillImage(ImageGridPlan),
+    /// Standalone audio with an already resolved, exact projector row count.
+    ProjectedAudio(NonZeroUsize),
+}
+
+impl MropeSpan {
+    fn extents(self) -> (usize, usize) {
+        match self {
+            Self::Text(count) | Self::ProjectedAudio(count) => (count.get(), count.get()),
+            Self::StillImage(grid) => {
+                let (width, height) = grid.merged_grid();
+                (grid.merged_feature_count(), width.max(height))
+            }
+        }
+    }
+}
+
+/// Continuation after an unpadded sequence. KV rows and rotary positions are
+/// separate: still images consume one KV row per feature but share coordinates.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MropeCursor {
+    kv_rows: usize,
+    next_rotary: usize,
+}
+
+impl MropeCursor {
+    pub fn kv_rows(self) -> usize {
+        self.kv_rows
+    }
+
+    pub fn next_rotary_position(self) -> i64 {
+        self.next_rotary as i64
+    }
+
+    /// Signed offset added to the unpadded physical cache position for text
+    /// continuation. Equivalent to the reference Thinker's RoPE delta.
+    pub fn rope_delta(self) -> i64 {
+        self.next_rotary_position() - self.kv_rows as i64
+    }
+
+    /// Append ordered spans, rejecting the entire append before allocation if
+    /// the absolute KV row budget or the INT64 position range would be exceeded.
+    pub fn append(
+        self,
+        spans: &[MropeSpan],
+        max_kv_rows: NonZeroUsize,
+    ) -> anyhow::Result<MropePositions> {
+        ensure!(
+            !spans.is_empty(),
+            "MRoPE position planning needs at least one nonempty decoder span"
+        );
+        let continuation = spans.iter().try_fold(self, |cursor, &span| {
+            let (rows, steps) = span.extents();
+            let kv_rows = cursor
+                .kv_rows
+                .checked_add(rows)
+                .context("MRoPE physical decoder row count overflows; reduce the media or text")?;
+            ensure!(
+                kv_rows <= max_kv_rows.get(),
+                "MRoPE requires {kv_rows} physical decoder rows, above the {}-row KV budget; reduce the media or text",
+                max_kv_rows.get()
+            );
+            Ok(MropeCursor {
+                kv_rows,
+                // Every span advances at most as many rotary positions as KV rows.
+                next_rotary: cursor.next_rotary + steps,
+            })
+        })?;
+        i64::try_from(continuation.kv_rows)
+            .context("MRoPE physical decoder row count exceeds INT64; reduce the media or text")?;
+        let rows = continuation.kv_rows - self.kv_rows;
+        let elements = rows.checked_mul(AXES).context(
+            "MRoPE coordinate tensor extent exceeds addressable memory; reduce the media or text",
+        )?;
+        let mut ids = Vec::new();
+        ids.try_reserve_exact(elements)
+            .context("allocate MRoPE coordinates; reduce the media or text")?;
+        ids.resize(elements, 0);
+        let (temporal, spatial) = ids.split_at_mut(rows);
+        let (height, width) = spatial.split_at_mut(rows);
+        let mut rotary = self.next_rotary;
+        let mut row = 0;
+        for &span in spans {
+            let (count, steps) = span.extents();
+            let image_width = match span {
+                MropeSpan::StillImage(grid) => Some(grid.merged_grid().0),
+                MropeSpan::Text(_) | MropeSpan::ProjectedAudio(_) => None,
+            };
+            for offset in 0..count {
+                let [t, h, w] = match image_width {
+                    Some(columns) => [rotary, rotary + offset / columns, rotary + offset % columns],
+                    None => [rotary + offset; AXES],
+                };
+                temporal[row] = t as i64;
+                height[row] = h as i64;
+                width[row] = w as i64;
+                row += 1;
+            }
+            rotary += steps;
+        }
+
+        Ok(MropePositions {
+            ids,
+            shape: [AXES, 1, rows],
+            continuation,
+        })
+    }
+}
+
+/// Axis-major INT64 position IDs ordered `[temporal, height, width]`, with
+/// shape `[3, 1, decoder_rows]`. No unused fourth GGML lane is emitted.
+pub struct MropePositions {
+    ids: Vec<i64>,
+    shape: [usize; 3],
+    continuation: MropeCursor,
+}
+
+impl MropePositions {
+    pub fn ids(&self) -> &[i64] {
+        &self.ids
+    }
+
+    pub fn shape(&self) -> [usize; 3] {
+        self.shape
+    }
+
+    pub fn continuation(&self) -> MropeCursor {
+        self.continuation
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn count(n: usize) -> NonZeroUsize {
+        NonZeroUsize::new(n).unwrap()
+    }
+
+    fn image(pixels: (u32, u32)) -> MropeSpan {
+        MropeSpan::StillImage(ImageGridPlan::from_resized_dimensions(pixels, 14, 2).unwrap())
+    }
+
+    fn assert_reference(
+        spans: &[MropeSpan],
+        axes: [&[i64]; 3],
+        delta: i64,
+        continuation: [i64; 3],
+    ) {
+        let rows = axes[0].len();
+        let budget = count(rows + continuation.len());
+        let prefix = MropeCursor::default().append(spans, budget).unwrap();
+        assert_eq!(prefix.shape(), [3, 1, rows]);
+        assert_eq!(prefix.ids(), axes.concat());
+        let cursor = prefix.continuation();
+        assert_eq!(cursor.kv_rows(), rows);
+        assert_eq!(cursor.rope_delta(), delta);
+        assert_eq!(cursor.next_rotary_position(), continuation[0]);
+        let suffix = cursor
+            .append(&[MropeSpan::Text(count(continuation.len()))], budget)
+            .unwrap();
+        assert_eq!(suffix.shape(), [3, 1, 3]);
+        assert_eq!(suffix.ids(), continuation.repeat(3));
+        assert_eq!(suffix.continuation().rope_delta(), delta);
+    }
+
+    // Exact CPU get_rope_index vectors from Transformers 51f94ea06d19 and the
+    // original Qwen2.5-Omni-3B config f75b40e3da20. The standalone audio spans
+    // have two rows at 7 mel frames and one row at 6, after the reference pool.
+    #[test]
+    fn mrope_mixed_media_matches_original_thinker_axes_and_continuation() {
+        assert_reference(
+            &[
+                MropeSpan::Text(count(3)),
+                image((112, 84)),
+                MropeSpan::Text(count(2)),
+                MropeSpan::ProjectedAudio(count(2)),
+                MropeSpan::Text(count(2)),
+            ],
+            [
+                &[
+                    0, 1, 2, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 7, 8, 9, 10, 11, 12,
+                ],
+                &[
+                    0, 1, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 7, 8, 9, 10, 11, 12,
+                ],
+                &[
+                    0, 1, 2, 3, 4, 5, 6, 3, 4, 5, 6, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12,
+                ],
+            ],
+            -8,
+            [13, 14, 15],
+        );
+        assert_reference(
+            &[
+                MropeSpan::Text(count(1)),
+                MropeSpan::ProjectedAudio(count(1)),
+                MropeSpan::Text(count(3)),
+                image((56, 140)),
+                MropeSpan::Text(count(3)),
+            ],
+            [
+                &[0, 1, 2, 3, 4, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 10, 11, 12],
+                &[0, 1, 2, 3, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 11, 12],
+                &[0, 1, 2, 3, 4, 5, 6, 5, 6, 5, 6, 5, 6, 5, 6, 10, 11, 12],
+            ],
+            -5,
+            [13, 14, 15],
+        );
+    }
+
+    #[test]
+    fn mrope_text_and_standalone_audio_match_linear_reference() {
+        assert_reference(
+            &[MropeSpan::Text(count(4))],
+            [&[0, 1, 2, 3]; 3],
+            0,
+            [4, 5, 6],
+        );
+        assert_reference(
+            &[
+                MropeSpan::Text(count(2)),
+                MropeSpan::ProjectedAudio(count(2)),
+                MropeSpan::Text(count(2)),
+            ],
+            [&[0, 1, 2, 3, 4, 5]; 3],
+            0,
+            [6, 7, 8],
+        );
+    }
+
+    #[test]
+    fn mrope_continuation_admits_physical_rows_not_rotary_positions() {
+        let prefix = MropeCursor::default()
+            .append(&[image((112, 84))], count(12))
+            .unwrap();
+        let cursor = prefix.continuation();
+        assert_eq!(cursor.kv_rows(), 12);
+        assert_eq!(cursor.next_rotary_position(), 4);
+        let Err(error) = cursor.append(&[MropeSpan::Text(count(1))], count(12)) else {
+            panic!("rotary position 4 does not make room for a thirteenth KV row");
+        };
+        assert!(
+            error.to_string().contains("13 physical decoder rows"),
+            "{error}"
+        );
+        assert!(
+            cursor
+                .append(&[MropeSpan::Text(count(usize::MAX))], count(13))
+                .is_err()
+        );
+        assert!(cursor.append(&[], count(13)).is_err());
+        let recovered = cursor
+            .append(&[MropeSpan::Text(count(1))], count(13))
+            .unwrap();
+        assert_eq!(recovered.ids(), [4, 4, 4]);
+        assert_eq!(recovered.continuation().kv_rows(), 13);
+    }
+}

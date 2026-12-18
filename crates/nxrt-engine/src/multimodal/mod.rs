@@ -12,6 +12,8 @@ use nxrt_ort::PipelineModels;
 use crate::PipelineGenerateRequest;
 
 mod audio;
+pub mod positions;
+
 pub use audio::{
     AudioInputSpec, AudioTensor, encode_samples_wav, preprocess_audio, preprocess_samples,
 };
