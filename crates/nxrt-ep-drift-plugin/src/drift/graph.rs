@@ -14179,6 +14179,59 @@ fn whole_graph_rms_admission_proves_scale_broadcast_and_storage() {
 
 #[cfg(test)]
 #[test]
+fn whole_graph_recurrence_admission_preserves_typed_singletons_and_fusion() {
+    use nxrt_ir::{Attribute, Dim, static_shape};
+
+    for (tokens, state_type, fused, accepted) in [
+        (None, DataType::Float32, false, false),
+        (Some(0), DataType::Float32, false, false),
+        (Some(2), DataType::BFloat16, false, false),
+        (Some(2), DataType::Float32, false, true),
+        (None, DataType::Float32, true, true),
+    ] {
+        let mut graph = Graph::new();
+        graph.set_opset_import("", 29);
+        let time = match tokens {
+            Some(count) => Dim::Static(count),
+            None => Dim::Symbolic(graph.intern_symbol("time")),
+        };
+        let token_shape = vec![Dim::Static(1), time, Dim::Static(2)];
+        let [q, k, v, y] =
+            [(); 4].map(|()| graph.create_value(DataType::Float32, token_shape.clone()));
+        let [past, present] =
+            [(); 2].map(|()| graph.create_value(state_type, static_shape([1, 1, 2, 2])));
+        graph.set_inputs(vec![q, k, v, past]);
+        let mut node = Node::new(
+            NodeId(0),
+            "LinearAttention",
+            vec![Some(q), Some(k), Some(v), Some(past)],
+            vec![y, present],
+        );
+        for name in ["q_num_heads", "kv_num_heads"] {
+            node.attributes.insert(name.into(), Attribute::Int(1));
+        }
+        node.attributes
+            .insert("update_rule".into(), Attribute::String(b"linear".to_vec()));
+        graph.insert_node(node);
+        let output = if fused {
+            let output = graph.create_value(DataType::Float32, token_shape);
+            graph.insert_node(Node::new(NodeId(1), "Neg", vec![Some(y)], vec![output]));
+            output
+        } else {
+            y
+        };
+        graph.set_outputs(vec![output, present]);
+        graph.validate().unwrap();
+        assert_eq!(
+            admits_source(&graph),
+            accepted,
+            "{tokens:?} tokens, {state_type:?} state, adjacent compute={fused}"
+        );
+    }
+}
+
+#[cfg(test)]
+#[test]
 #[ignore = "requires the native Drift Metal backend"]
 fn metal_rms_accepts_intermediate_rank_resolved_by_shape_specialization() -> anyhow::Result<()> {
     use nxrt_ep_api::{DevicePtr, DevicePtrMut};
