@@ -231,6 +231,38 @@ impl QuantEncoding {
     }
 }
 
+/// Self-contained quantization encodings supported by registered I/O.
+#[derive(Clone, Copy)]
+pub(crate) enum InlineIoQuant {
+    None,
+    ScaleOffset(Qnn_ScaleOffset_t),
+}
+
+impl InlineIoQuant {
+    pub(crate) fn for_registered_io(quant: &QuantEncoding) -> Option<Self> {
+        match *quant {
+            QuantEncoding::None => Some(Self::None),
+            QuantEncoding::ScaleOffset { scale, offset } => {
+                Some(Self::ScaleOffset(Qnn_ScaleOffset_t { scale, offset }))
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn to_qnn(self) -> Qnn_QuantizeParams_t {
+        match self {
+            Self::None => qnn_quantize_params_undefined(),
+            Self::ScaleOffset(scale_offset) => Qnn_QuantizeParams_t {
+                encodingDefinition: QNN_DEFINITION_DEFINED,
+                quantizationEncoding: QNN_QUANTIZATION_ENCODING_SCALE_OFFSET,
+                __bindgen_anon_1: Qnn_QuantizeParams_t__bindgen_ty_1 {
+                    scaleOffsetEncoding: scale_offset,
+                },
+            },
+        }
+    }
+}
+
 /// Owned, Miri-safe backing storage for one `Qnn_Tensor_t` passed across C FFI.
 ///
 /// All pointed-to arrays (`name`, `dims`, quantization scale/offset buffers, and optional
@@ -391,13 +423,7 @@ impl OwnedQnnTensor {
     pub fn to_raw_tensor(&mut self) -> Qnn_Tensor_t {
         let quantize_params = match &mut self.quant_storage {
             OwnedQuantStorage::None => qnn_quantize_params_undefined(),
-            OwnedQuantStorage::ScaleOffset(so) => Qnn_QuantizeParams_t {
-                encodingDefinition: QNN_DEFINITION_DEFINED,
-                quantizationEncoding: QNN_QUANTIZATION_ENCODING_SCALE_OFFSET,
-                __bindgen_anon_1: Qnn_QuantizeParams_t__bindgen_ty_1 {
-                    scaleOffsetEncoding: *so,
-                },
-            },
+            OwnedQuantStorage::ScaleOffset(so) => InlineIoQuant::ScaleOffset(*so).to_qnn(),
             OwnedQuantStorage::AxisScaleOffset { axis, entries } => Qnn_QuantizeParams_t {
                 encodingDefinition: QNN_DEFINITION_DEFINED,
                 quantizationEncoding: QNN_QUANTIZATION_ENCODING_AXIS_SCALE_OFFSET,
