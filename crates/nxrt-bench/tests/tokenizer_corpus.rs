@@ -35,6 +35,10 @@ fn upstream_matches_runtime_on_pinned_hugging_face_tokenizers() -> anyhow::Resul
         for text in [
             "",
             "hello world",
+            "\r\n\t\u{a0}A\u{2003} \n\nB  ",
+            "👩🏽‍💻 e\u{301} ＡＢＣ العربية १२३ ภาษาไทย",
+            "[CLS][MASK] [SEP] <s></s><mask><|end_of_text|>",
+            "don't I'LL we'd … 3.14!?\n\n中日한글",
             "the quick brown fox.",
             "hello, 世界!",
             "a🦀b café e\u{301} 中文 ١٢٣",

@@ -127,6 +127,42 @@ fn canonical_decoder_sequence_round_trips_without_legacy_fields() {
 }
 
 #[test]
+fn canonical_regex_stages_share_bounded_matching_and_preserve_the_wire_format() {
+    use serde_json::{Value, json};
+    let mut doc: Value =
+        serde_json::from_str(include_str!("fixtures/tiny-tokenizer.json")).unwrap();
+    tokenizers::canonicalize_value(&mut doc).unwrap();
+    doc["normalizer"] = json!({"type":"Sequence","normalizers":[
+        {"type":"Replace","pattern":{"Regex":{"pattern":"H+","syntax":"fancy_regex"}},"content":"h"}
+    ]});
+    doc["pre_tokenizer"] = json!({"type":"Split","behavior":"Removed","invert":false,
+        "pattern":{"Regex":{"pattern":"-+","syntax":"fancy_regex"}}});
+    let load = |doc: &Value| {
+        Tokenizer::from_json_bytes(&serde_json::to_vec(doc).unwrap(), "canonical regex")
+    };
+    let tokenizer = load(&doc).unwrap();
+    assert_eq!(tokenizer.encode("HHello---world").unwrap(), [2, 3]);
+    let exported = serde_json::to_value(tokenizer.inner()).unwrap();
+    assert_eq!(exported, doc);
+    assert_eq!(
+        load(&exported).unwrap().encode("HHello---world").unwrap(),
+        [2, 3]
+    );
+
+    doc["decoder"] = json!({"type":"Replace","pattern":{"Regex":{"pattern":"x","syntax":"fancy_regex"}},"content":"y"});
+    for pointer in ["/normalizer/normalizers/0", "/pre_tokenizer", "/decoder"] {
+        let mut unsupported = doc.clone();
+        unsupported.pointer_mut(pointer).unwrap()["pattern"]["Regex"]["syntax"] =
+            "oniguruma".into();
+        let error = load(&unsupported).err().expect("unsupported regex dialect");
+        assert!(error.to_string().contains("fancy_regex"), "{error}");
+    }
+    doc["decoder"]["pattern"]["Regex"] = json!({"syntax":"fancy_regex"});
+    let error = load(&doc).err().expect("missing regex pattern");
+    assert!(error.to_string().contains("pattern and syntax"), "{error}");
+}
+
+#[test]
 fn raw_grammar_clears_canonical_prefixes_only_for_its_own_encoder() {
     use serde_json::json;
     for (stage, space) in [

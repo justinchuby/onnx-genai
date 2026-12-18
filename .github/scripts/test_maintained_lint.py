@@ -785,10 +785,15 @@ class MiniJinjaTypedPairPolicy(unittest.TestCase):
         with self.assertRaisesRegex(ProvenanceError,'new or modified'):
             diagnostic_signature(warning(),lambda _:('nxrt-minijinja','src/value/object.rs'),lambda *_:{},lambda *_:())
     def test_new_pair_routing_keeps_literal_deny_for_every_other_primary(self):
-        command=['cargo','clippy','-p','nxrt-minijinja','-p','nxrt-minijinja-contrib','-p','nxrt-ort','--','-Dwarnings']
-        strict,routed=entry.strict_remaining(command)
-        self.assertEqual(routed,['nxrt-minijinja','nxrt-minijinja-contrib'])
-        self.assertIn('nxrt-ort',strict);self.assertEqual(strict[-1],'-Dwarnings')
+        command = [
+            "cargo", "clippy", "-p", "nxrt-minijinja", "-p", "nxrt-minijinja-contrib",
+            "-p", "nxrt-ort", "-p", "nxrt-toktrie-hf-tokenizers", "--", "-Dwarnings",
+        ]
+        strict, routed = entry.strict_remaining(command)
+        self.assertEqual(routed, ["nxrt-minijinja", "nxrt-minijinja-contrib"])
+        self.assertIn("nxrt-ort", strict)
+        self.assertIn("nxrt-toktrie-hf-tokenizers", strict)
+        self.assertEqual(strict[-1], "-Dwarnings")
 
 
 if __name__ == "__main__":
