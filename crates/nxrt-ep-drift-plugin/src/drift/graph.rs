@@ -68,7 +68,7 @@ static GATED_RMS_PATTERN: LazyLock<Pattern> = LazyLock::new(|| {
     )
 });
 
-static Q8_SWIGLU_PAIR_PATTERN: LazyLock<Pattern> = LazyLock::new(|| {
+static PACKED_SWIGLU_PAIR_PATTERN: LazyLock<Pattern> = LazyLock::new(|| {
     compile_pattern(
         "(x, gw, uw) => {
             gate_proj = pkg.nxrt._private::PackedMatMul(x, gw)
@@ -3359,12 +3359,12 @@ fn compile_graph(
             eprintln!("drift-gated-rms count={}", gated_norms.len());
         }
     }
-    let mut q8_swiglu_pairs = HashMap::new();
+    let mut packed_swiglu_pairs = HashMap::new();
     let mut q8_gated_projs = HashMap::new();
     let mut q8_split_gates = HashMap::new();
     let mut q8_kv_pairs = HashMap::new();
     let mut q8_qkv_gates: HashMap<NodeId, (Q8SplitGate, Q8KvPair, NodeId)> = HashMap::new();
-    let mut q8_swiglu_routers: HashMap<NodeId, (Q8SwiGluPair, [ProjectionPort; 2])> =
+    let mut q8_swiglu_routers: HashMap<NodeId, (PackedSwiGluPair, [ProjectionPort; 2])> =
         HashMap::new();
     let mut fused_grouped_shared_downs: HashMap<NodeId, (Q8ScalarGate, usize)> = HashMap::new();
     let mut fused_router_grouped: HashMap<NodeId, RouterProjection> = HashMap::new();
@@ -3396,15 +3396,15 @@ fn compile_graph(
             if skipped_views.contains(&node.id()) || gated_norms.contains_key(&node.id()) {
                 continue;
             }
-            if let Some(pair) = match_q8_swiglu_pair(graph, &matcher, node, &skipped_views) {
+            if let Some(pair) = match_packed_swiglu_pair(graph, &matcher, node, &skipped_views) {
                 skipped_views.extend([pair.gate_proj, pair.up_proj, pair.swish]);
-                q8_swiglu_pairs.insert(node.id(), pair);
+                packed_swiglu_pairs.insert(node.id(), pair);
             }
         }
         for node in graph.nodes().values() {
             if skipped_views.contains(&node.id())
                 || gated_norms.contains_key(&node.id())
-                || q8_swiglu_pairs.contains_key(&node.id())
+                || packed_swiglu_pairs.contains_key(&node.id())
             {
                 continue;
             }
@@ -3498,7 +3498,7 @@ fn compile_graph(
             }
             if let Some(ig) = match_q8_vector_input_gate(graph, proj, &skipped_views) {
                 if ig.skipped.iter().any(|s| {
-                    q8_swiglu_pairs.contains_key(s)
+                    packed_swiglu_pairs.contains_key(s)
                         || gated_norms.contains_key(s)
                         || q8_gated_projs.contains_key(s)
                 }) {
@@ -3988,13 +3988,14 @@ fn compile_graph(
                 }
             }
         }
-        // Merge Q8SwiGluPair (`shared_expert`) + single-row paired FP32 MatMul
+        // Merge PackedSwiGluPair (`shared_expert`) + single-row paired FP32 MatMul
         // (`MoE router [256, 2048]` + `shared_expert_gate [1, 2048]`) sharing the
         // exact same activation into one 3-output shader (`-40` dispatches).
         if builder.supports_x_workgroup(64)? {
             let mut sw_by_act: HashMap<ValueId, NodeId> = HashMap::new();
-            for (&sw_id, sw) in &q8_swiglu_pairs {
-                if let Ok(in_s) = logical_shape(graph, sw.activation)
+            for (&sw_id, sw) in &packed_swiglu_pairs {
+                if sw.format == nxrt_ir::dequantize_packed::Format::Q8_0
+                    && let Ok(in_s) = logical_shape(graph, sw.activation)
                     && let Ok(out_s) = logical_shape(graph, sw.output)
                     && let Some((&depth, in_p)) = in_s.split_last()
                     && let Some((&cols, out_p)) = out_s.split_last()
@@ -4043,7 +4044,7 @@ fn compile_graph(
             for (pm_id, sw_id) in matched {
                 if let (Some(pair_ports), Some(sw)) = (
                     paired_matmuls.remove(&pm_id),
-                    q8_swiglu_pairs.remove(&sw_id),
+                    packed_swiglu_pairs.remove(&sw_id),
                 ) {
                     let (anchor, other) = if order_pos[&pm_id] < order_pos[&sw_id] {
                         (pm_id, sw_id)
@@ -4299,9 +4300,14 @@ fn compile_graph(
             }
         }
         if graph_timer().is_some() {
+            let q4_pairs = packed_swiglu_pairs
+                .values()
+                .filter(|pair| pair.format == nxrt_ir::dequantize_packed::Format::Q4_0)
+                .count();
+            eprintln!("drift-q4_0-fusions swiglu={q4_pairs}");
             eprintln!(
                 "drift-q8-fusions swiglu={} scalar_gated={} split_gate={} kv_pair={} qkv_gate={} swiglu_router={} rotary_pair={} input_gated={} q8_half_pair={} la_gated_rms={} conv_la={} grouped_shared_down={} router_grouped={}",
-                q8_swiglu_pairs.len(),
+                packed_swiglu_pairs.len() - q4_pairs,
                 q8_gated_projs.len(),
                 q8_split_gates.len(),
                 q8_kv_pairs.len(),
@@ -5843,13 +5849,13 @@ MAIN_FUNCTION($0) {{
             values.insert(out_b, vb);
             continue;
         }
-        if let Some(pair) = q8_swiglu_pairs.remove(&id) {
+        if let Some(pair) = packed_swiglu_pairs.remove(&id) {
             let input_shape = logical_shape(graph, pair.activation)?;
             let output_shape = logical_shape(graph, pair.output)?;
             let activation = bind_value(graph, &mut builder, &mut values, pair.activation)?;
             let gate_weights = bind_value(graph, &mut builder, &mut values, pair.gate_weights)?;
             let up_weights = bind_value(graph, &mut builder, &mut values, pair.up_weights)?;
-            let result = crate::packed_matmul::emit_graph_q8_swiglu(
+            let result = crate::packed_matmul::emit_graph_packed_swiglu(
                 &mut builder,
                 graph.node(pair.gate_proj),
                 graph.node(pair.up_proj),
@@ -8854,10 +8860,9 @@ fn match_gated_rms(graph: &Graph, matcher: &MatchSession<'_>, node: &Node) -> Op
     })
 }
 
-// Recognize a swap of two adjacent head axes followed by a flatten. The
-// packed dot can read each vector from the original head and lane.
-/// Match a private permutation of a sigmoid gate consumed by an elementwise product.
-struct Q8SwiGluPair {
+/// Private gate and up projections sharing an activation and packed layout.
+struct PackedSwiGluPair {
+    format: nxrt_ir::dequantize_packed::Format,
     activation: ValueId,
     gate_weights: ValueId,
     up_weights: ValueId,
@@ -8867,16 +8872,17 @@ struct Q8SwiGluPair {
     swish: NodeId,
 }
 
-fn match_q8_swiglu_pair(
+fn match_packed_swiglu_pair(
     graph: &Graph,
     matcher: &MatchSession<'_>,
     mul: &Node,
     skipped: &std::collections::HashSet<NodeId>,
-) -> Option<Q8SwiGluPair> {
+) -> Option<PackedSwiGluPair> {
     if !mul.is_default_domain() || mul.op_type != "Mul" || !mul.attributes.is_empty() {
         return None;
     }
-    let is_q8_proj = |n: &Node| -> Option<(usize, usize)> {
+    use nxrt_ir::dequantize_packed::Format;
+    let projection = |n: &Node| -> Option<(usize, usize, Format)> {
         if skipped.contains(&n.id()) || n.version != Some(1) {
             return None;
         }
@@ -8884,17 +8890,17 @@ fn match_q8_swiglu_pair(
         let &[columns, depth] = meta.shape() else {
             return None;
         };
-        if meta.format() != nxrt_ir::dequantize_packed::Format::Q8_0
+        if !matches!(meta.format(), Format::Q8_0 | Format::Q4_0)
             || meta.dtype() != DataType::Float32
             || depth / 32 <= crate::packed_matmul::BLOCKS_PER_PARTIAL
         {
             return None;
         }
-        Some((columns, depth))
+        Some((columns, depth, meta.format()))
     };
     let mut found = None;
     let _ = matcher.visit_at(
-        &Q8_SWIGLU_PAIR_PATTERN,
+        &PACKED_SWIGLU_PAIR_PATTERN,
         mul.id(),
         closed_options(),
         |matched| {
@@ -8915,9 +8921,9 @@ fn match_q8_swiglu_pair(
             {
                 return Ok(true);
             }
-            let (Some((gn, gk)), Some((un, uk))) = (
-                is_q8_proj(graph.node(gate_proj_id)),
-                is_q8_proj(graph.node(up_proj_id)),
+            let (Some((gn, gk, format)), Some((un, uk, up_format))) = (
+                projection(graph.node(gate_proj_id)),
+                projection(graph.node(up_proj_id)),
             ) else {
                 return Ok(true);
             };
@@ -8925,7 +8931,8 @@ fn match_q8_swiglu_pair(
             let gw = capture_value(&matched, "gw")?;
             let uw = capture_value(&matched, "uw")?;
             let output = capture_value(&matched, "out")?;
-            if gn != un
+            if format != up_format
+                || gn != un
                 || gk != uk
                 || graph.value(gw).dtype() != DataType::Uint8
                 || graph.value(uw).dtype() != DataType::Uint8
@@ -8948,7 +8955,8 @@ fn match_q8_swiglu_pair(
             if depth != gk || cols != gn || prefix != out_prefix || rows == 0 || rows > 8 {
                 return Ok(true);
             }
-            found = Some(Q8SwiGluPair {
+            found = Some(PackedSwiGluPair {
+                format,
                 activation: gx,
                 gate_weights: gw,
                 up_weights: uw,
