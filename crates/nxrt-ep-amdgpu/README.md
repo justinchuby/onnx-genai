@@ -25,6 +25,8 @@ positive infinity or NaN is not replaced with negative infinity.
 Each call validates the logical present length against past plus
 current length. Present K/V can be fed back as resident inputs; the kernel
 does not alias or update the cache in place and is not graph-captured.
+Final-axis FP32 `RMSNormalization` accepts a matching vector scale and
+symbolic leading dimensions without staging its intermediate to host memory.
 For a complete strict Device partition, immutable graph initializers are
 uploaded into provider-owned storage at compilation and are not invocation
 inputs. This works for FP32 MatMul and verified Q8_0 projections without
