@@ -1,7 +1,5 @@
 //! Explicit startup files authorize a source root, never a model target.
-use super::header_source::HeaderSource;
 use super::*;
-use nxrt_loader::GgufMetadataValue;
 use nxrt_metadata::{
     AdapterSelectionContract, AdapterSourceParameterIdentity, AdapterSourceParameterStorage,
     AdapterTargetRequest,
@@ -125,40 +123,11 @@ pub(crate) fn register(
         )?;
         let file = fs::File::open(&path)
             .with_context(|| format!("open --lora source {}", path.display()))?;
-        let mut header = HeaderSource::new(file, authority)
-            .context("admit --lora GGUF header before source inspection")?;
-        nxrt_loader::scan_gguf_header(&mut header).with_context(|| format!("read --lora GGUF header {}; provide a supported GGUF adapter, not a PEFT directory or JSON file", path.display()))?;
-        let bytes = header
-            .bytes()
-            .len()
-            .checked_mul(16)
-            .context("startup GGUF index admission overflow")?;
-        let _index = authority
-            .reserve(
-                nxrt_memory_api::Tier::Host,
-                u64::try_from(bytes)?,
-                Holder::CpuDerivedWeights.role(),
-                Holder::CpuDerivedWeights.id(),
-            )
-            .context("admit startup GGUF index before parsing metadata/tensor descriptors")?;
-        let index =
-            nxrt_loader::gguf_index(header.bytes(), header.file_len()).with_context(|| {
-                format!(
-                    "validate --lora GGUF header and actual file ranges {}",
-                    path.display()
-                )
-            })?;
-        let alpha = match index.metadata.get("adapter.lora.alpha") {
-            Some(GgufMetadataValue::Float32(value)) if value.is_finite() && *value != 0.0 => {
-                Some(f64::from(*value))
-            }
-            None | Some(GgufMetadataValue::Float32(0.0)) => None,
-            value => anyhow::bail!(
-                "--lora source {} adapter.lora.alpha={value:?} requires a finite FLOAT32 value; repair the saved GGUF metadata",
+        let saved = super::gguf::inspect_header(file, authority, |header| header.startup_facts())
+            .with_context(|| format!(
+                "inspect --lora GGUF header {}; provide a supported GGUF adapter, not a PEFT directory or JSON file",
                 path.display()
-            ),
-        };
-        let rank = index.tensors.iter().find(|(name, _)| name.ends_with(".lora_a")).and_then(|(_, tensor)| tensor.decoded_shape.as_deref().unwrap_or(&tensor.storage.shape).first()).copied().context("--lora GGUF contains no ordinary .lora_a factor; export complete exact named low-rank factor pairs")?;
+            ))?;
         let id = sources
             .service
             .artifacts
@@ -176,24 +145,19 @@ pub(crate) fn register(
             index: id,
             identity: alias.clone(),
             version: "1".into(),
-            rank,
-            alpha: alpha.unwrap_or(1.0),
+            rank: saved.rank,
+            alpha: saved.alpha,
             dtype: "float32".into(),
             weights: vec![AdapterWeightArtifact {
                 location: location.into(),
                 loader_capability: "onnx-genai.adapters.gguf@1".into(),
                 config_location: None,
-                scale_encoding: if alpha.is_some() {
-                    AdapterScaleEncoding::AlphaOverRank
-                } else {
-                    AdapterScaleEncoding::Baked
-                },
+                scale_encoding: saved.scale_encoding,
                 format: AdapterWeightFormat::Gguf,
             }],
             bindings: Vec::new(),
             provenance: None,
         };
-        super::gguf::validate_metadata(&index.metadata, &artifact, &artifact.weights[0])?;
         sources.roots.push((alias.clone(), root.to_owned()));
         sources.aliases.push(alias.clone());
         sources.default_selection.rows[0].push(AdapterActivation::new(
@@ -253,20 +217,16 @@ mod tests {
         );
     }
 
-    #[test]
-    fn startup_registration_real_header_budget_and_late_error_release_owned_catalogue_then_retry() {
-        let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("real.gguf");
-        let bytes = wire::container(
-            &[
-                ("general.type".into(), 8, wire::string("adapter")),
-                ("adapter.type".into(), 8, wire::string("lora")),
-                (
-                    "adapter.lora.alpha".into(),
-                    6,
-                    (-2f32).to_le_bytes().to_vec(),
-                ),
-            ],
+    fn container(alpha: Option<(u32, [u8; 4])>) -> Vec<u8> {
+        let mut metadata = vec![
+            ("general.type".into(), 8, wire::string("adapter")),
+            ("adapter.type".into(), 8, wire::string("lora")),
+        ];
+        if let Some((kind, value)) = alpha {
+            metadata.push(("adapter.lora.alpha".into(), kind, value.to_vec()));
+        }
+        wire::container(
+            &metadata,
             &[
                 (
                     "exact.parameter.lora_a".into(),
@@ -284,8 +244,14 @@ mod tests {
                         .collect(),
                 ),
             ],
-        );
-        fs::write(&path, bytes).unwrap();
+        )
+    }
+
+    #[test]
+    fn startup_registration_real_header_budget_and_late_error_release_owned_catalogue_then_retry() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("real.gguf");
+        fs::write(&path, container(Some((6, (-2f32).to_le_bytes())))).unwrap();
         let adapters = [crate::StartupLoraAdapter { path, scale: -0.5 }];
         let ledger = LeaseLedger::new(0, 1024, 0);
         let books = LedgerGovernor::new(ledger.clone());
@@ -324,5 +290,41 @@ mod tests {
         );
         drop(owned);
         assert_eq!(ledger.used(Tier::Host), 0);
+    }
+
+    #[test]
+    fn startup_uses_unity_for_missing_or_signed_zero_alpha_and_rejects_invalid_alpha() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("alpha.gguf");
+        let adapters = [crate::StartupLoraAdapter {
+            path: path.clone(),
+            scale: 0.5,
+        }];
+        let books = LedgerGovernor::new(LeaseLedger::new(0, 1 << 20, 0));
+        for alpha in [None, Some((6, (-0.0f32).to_le_bytes()))] {
+            fs::write(&path, container(alpha)).unwrap();
+            let sources = register(service(), &adapters, &books, false, 2).unwrap();
+            let artifact = &sources.artifacts["startup-lora-0"];
+            assert_eq!(artifact.alpha, 1.0);
+            assert_eq!(
+                artifact.weights[0].scale_encoding,
+                AdapterScaleEncoding::Baked
+            );
+        }
+        for (alpha, reason) in [
+            ((6, f32::INFINITY.to_le_bytes()), "finite and nonzero"),
+            ((4, 0u32.to_le_bytes()), "FLOAT32 wire type"),
+        ] {
+            fs::write(&path, container(Some(alpha))).unwrap();
+            let error = register(service(), &adapters, &books, false, 2)
+                .err()
+                .expect("invalid GGUF alpha must not register");
+            let message = format!("{error:#}");
+            assert!(
+                message.contains("alpha.gguf") && message.contains(reason),
+                "{message}"
+            );
+            assert_eq!(books.used(Tier::Host), 0);
+        }
     }
 }

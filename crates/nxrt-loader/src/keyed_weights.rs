@@ -168,6 +168,13 @@ pub use gguf::metadata::{GgufMetadataArray, GgufMetadataValue, GgufScalarType};
 pub struct GgufViews<'a> {
     pub tensors: BTreeMap<String, KeyedTensorView<'a>>,
     pub metadata: BTreeMap<&'a str, GgufMetadataValue<'a>>,
+    header_prefix: &'a [u8],
+}
+impl<'a> GgufViews<'a> {
+    /// The exact framing bytes used to index the container, without alignment padding.
+    pub fn header_prefix(&self) -> &'a [u8] {
+        self.header_prefix
+    }
 }
 
 /// Header-only GGUF tensor metadata. Packed storage and logical dimensions
@@ -187,7 +194,7 @@ pub struct GgufIndex<'a> {
 /// Borrowed metadata retains the header owner; offsets describe only this
 /// inspected source snapshot and are not future file-read permission.
 pub fn gguf_index(header: &[u8], file_len: u64) -> Result<GgufIndex<'_>, LoaderError> {
-    let (entries, metadata) = gguf::index_with_metadata(header, file_len).map_err(|detail| {
+    let (entries, metadata, _) = gguf::index_with_metadata(header, file_len).map_err(|detail| {
         LoaderError::GraphBuild(format!(
             "GGUF: {detail}; supply the complete header and actual opened-file length"
         ))
@@ -234,11 +241,12 @@ pub(crate) fn gguf_member_split_info(
 }
 
 pub fn gguf_views(data: &[u8]) -> Result<GgufViews<'_>, LoaderError> {
-    let (entries, metadata) = gguf::parse_with_metadata(data).map_err(|detail| {
-        LoaderError::GraphBuild(format!(
-            "GGUF: {detail}; provide a complete valid tensor container"
-        ))
-    })?;
+    let (entries, metadata, header_bytes) = gguf::index_with_metadata(data, data.len() as u64)
+        .map_err(|detail| {
+            LoaderError::GraphBuild(format!(
+                "GGUF: {detail}; provide a complete valid tensor container"
+            ))
+        })?;
     let tensors = entries
         .into_iter()
         .map(|(name, entry)| {
@@ -254,7 +262,11 @@ pub fn gguf_views(data: &[u8]) -> Result<GgufViews<'_>, LoaderError> {
             )
         })
         .collect();
-    Ok(GgufViews { tensors, metadata })
+    Ok(GgufViews {
+        tensors,
+        metadata,
+        header_prefix: &data[..header_bytes],
+    })
 }
 
 struct Entry {

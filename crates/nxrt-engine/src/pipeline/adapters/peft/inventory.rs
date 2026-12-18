@@ -27,7 +27,7 @@ pub(crate) fn discover(
         artifact.rank,
         artifact.alpha
     );
-    let storage = FactorStorage::declared(artifact)?;
+    let storage = ScalarFactorStorage::declared(artifact)?;
     // Every source name appears in the already admitted header index. Charge
     // the new descriptor Vec and two derived Arc<str> owners before creating
     // either, including the Arc refcount headers and appended weight suffix.

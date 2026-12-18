@@ -9,6 +9,7 @@ repository.workspace = true
 default = []
 cuda = ["dep:libloading", "dep:nxrt-cuda-version-guard"]
 [dependencies]
+anyhow = { workspace = true }
 tracing = { workspace = true }
 onnx-model-package = { workspace = true }
 onnx-std = { workspace = true }
@@ -20,6 +21,7 @@ minijinja = { workspace = true, features = ["json", "preserve_order", "fuel", "s
 minijinja-contrib = { workspace = true, features = ["pycompat"] }
 nxrt-metadata = { workspace = true }
 nxrt-loader = { workspace = true }
+nxrt-quantization = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }

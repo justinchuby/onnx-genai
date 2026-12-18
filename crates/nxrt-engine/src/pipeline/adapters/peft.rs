@@ -1,5 +1,5 @@
 //! Explicit HF PEFT saved linear LoRA factors; graph targets remain manifest-owned.
-use super::{JsonTarget, MemoryGovernor, MemoryLease, factor_storage::FactorStorage};
+use super::{JsonTarget, MemoryGovernor, MemoryLease, ScalarFactorStorage};
 use anyhow::{Context, ensure};
 use nxrt_metadata::{AdapterArtifact, AdapterWeightArtifact};
 use serde_json::Value;
@@ -224,7 +224,7 @@ pub(super) fn load(
         ),
         "HF PEFT ordinary saved factors require scale_encoding alpha_over_rank; baked scales are a different artifact format and cannot be inferred"
     );
-    let storage = FactorStorage::declared(artifact)?;
+    let storage = ScalarFactorStorage::declared(artifact)?;
     let configuration = configuration(root, weight, authority)?;
     let config_bytes = configuration.bytes();
     let config: Value = serde_json::from_slice(config_bytes).with_context(|| {
@@ -307,7 +307,7 @@ pub(super) fn load(
                 .try_reserve_exact(view.data.len() / storage.width())
                 .context("allocate governed normalized PEFT factor")?;
             for value in view.data.chunks_exact(storage.width()) {
-                let value = storage.decode(value);
+                let value = storage.decode(value)?;
                 ensure!(
                     value.is_finite(),
                     "PEFT tensor {name:?} contains nonfinite {:?} factors after F32 normalization; export finite ordinary linear factors",
