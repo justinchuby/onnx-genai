@@ -1,35 +1,56 @@
-//! Forward-only, request-funded GGUF header staging. Physical allocation and
+//! Forward-only, caller-funded GGUF header staging. Physical allocation and
 //! its grant have one owner; geometric replacement funds old + new backing
 //! before copying. No tensor payload or alignment padding is read.
-use super::{Holder, MemoryGovernor, MemoryLease};
-use nxrt_loader::GgufHeaderSource;
+use anyhow::Context;
+use nxrt_loader::{GgufHeaderSource, GgufIndex, gguf_index, scan_gguf_header};
 use std::{
     alloc::{Layout, alloc_zeroed, dealloc},
+    error::Error,
     fs::File,
     io::{self, Read},
     ptr::NonNull,
 };
 
-struct Backing {
+pub(super) fn with_index<L, E, T>(
+    file: File,
+    reserve: impl Fn(u64) -> Result<L, E>,
+    inspect: impl FnOnce(&[u8], GgufIndex<'_>) -> anyhow::Result<T>,
+) -> anyhow::Result<T>
+where
+    E: Error + Send + Sync + 'static,
+{
+    let mut source = HeaderSource::new(file, &reserve).context("open funded GGUF header source")?;
+    scan_gguf_header(&mut source)
+        .context("read only admitted GGUF header; no payload target is authorized yet")?;
+    let bytes = source
+        .bytes()
+        .len()
+        .checked_mul(16)
+        .context("GGUF header index budget overflow")?;
+    let _index_lease = reserve(u64::try_from(bytes)?)
+        .context("admit GGUF metadata index before parsing header descriptors")?;
+    let index = gguf_index(source.bytes(), source.file_len())
+        .context("validate GGUF header and actual opened payload ranges")?;
+    inspect(source.bytes(), index)
+}
+
+struct Backing<L> {
     pointer: NonNull<u8>,
     layout: Layout,
     // Explicit Drop below deallocates storage while its grant is still alive.
-    _lease: MemoryLease,
+    _lease: L,
 }
-impl Backing {
-    fn allocate(capacity: usize, authority: &dyn MemoryGovernor) -> io::Result<Self> {
+impl<L> Backing<L> {
+    fn allocate<E: Error + Send + Sync + 'static>(
+        capacity: usize,
+        reserve: impl FnOnce(u64) -> Result<L, E>,
+    ) -> io::Result<Self> {
         let layout = Layout::array::<u8>(capacity).map_err(|_| {
             io::Error::other(
                 "GGUF header capacity exceeds addressable storage; reduce the container header",
             )
         })?;
-        let lease = authority
-            .reserve(
-                nxrt_memory_api::Tier::Host,
-                u64::try_from(capacity).map_err(io::Error::other)?,
-                Holder::CpuDerivedWeights.role(),
-                Holder::CpuDerivedWeights.id(),
-            )
+        let lease = reserve(u64::try_from(capacity).map_err(io::Error::other)?)
             .map_err(io::Error::other)?;
         // SAFETY: nonzero checked layout. Admission precedes this allocation;
         // an allocator refusal returns an error and drops the grant.
@@ -41,7 +62,7 @@ impl Backing {
         })
     }
 }
-impl Drop for Backing {
+impl<L> Drop for Backing<L> {
     fn drop(&mut self) {
         // SAFETY: unique original allocation with its exact layout; never
         // exposed through a detachable owner. The grant drops after this call.
@@ -51,18 +72,22 @@ impl Drop for Backing {
     }
 }
 
-pub(super) struct HeaderSource<'a> {
-    backing: Option<Backing>,
+struct HeaderSource<R, L> {
+    backing: Option<Backing<L>>,
     file: File,
     length: usize,
     file_len: usize,
-    authority: &'a dyn MemoryGovernor,
+    reserve: R,
     poisoned: bool,
 }
-impl<'a> HeaderSource<'a> {
+impl<R, L, E> HeaderSource<R, L>
+where
+    R: Fn(u64) -> Result<L, E>,
+    E: Error + Send + Sync + 'static,
+{
     /// `file` must be an opened regular file at byte zero. The caller retains
     /// its identity/length; no path reopen, mapping, probe retry or payload read.
-    pub(super) fn new(file: File, authority: &'a dyn MemoryGovernor) -> io::Result<Self> {
+    fn new(file: File, reserve: R) -> io::Result<Self> {
         let metadata = file.metadata()?;
         if !metadata.is_file() {
             return Err(io::Error::other(
@@ -82,11 +107,11 @@ impl<'a> HeaderSource<'a> {
             file,
             length: 0,
             file_len,
-            authority,
+            reserve,
             poisoned: false,
         })
     }
-    pub(super) fn bytes(&self) -> &[u8] {
+    fn bytes(&self) -> &[u8] {
         match &self.backing {
             None => &[],
             Some(backing) => {
@@ -96,7 +121,7 @@ impl<'a> HeaderSource<'a> {
             }
         }
     }
-    pub(super) fn file_len(&self) -> u64 {
+    fn file_len(&self) -> u64 {
         self.file_len as u64
     }
     fn grow(&mut self, end: usize) -> io::Result<()> {
@@ -111,7 +136,7 @@ impl<'a> HeaderSource<'a> {
             .checked_next_power_of_two()
             .unwrap_or(self.file_len)
             .min(self.file_len);
-        let next = Backing::allocate(capacity, self.authority)?;
+        let next = Backing::allocate(capacity, &self.reserve)?;
         if let Some(old) = &self.backing {
             // SAFETY: disjoint live allocations, initialized prefix length is
             // within each backing. Both grants remain live throughout copying.
@@ -127,7 +152,11 @@ impl<'a> HeaderSource<'a> {
         Ok(())
     }
 }
-impl GgufHeaderSource for HeaderSource<'_> {
+impl<R, L, E> GgufHeaderSource for HeaderSource<R, L>
+where
+    R: Fn(u64) -> Result<L, E>,
+    E: Error + Send + Sync + 'static,
+{
     fn read_exact_bytes(&mut self, length: usize) -> io::Result<&[u8]> {
         if self.poisoned {
             return Err(io::Error::other(
@@ -173,44 +202,32 @@ impl GgufHeaderSource for HeaderSource<'_> {
     }
 }
 
-/// Hash the framing prefix of the materializer's own opened bytes. Reusing the
-/// canonical scanner prevents a second interpretation of where payload starts.
-pub(super) fn digest(bytes: &[u8]) -> anyhow::Result<[u8; 32]> {
-    struct Slice<'a> {
-        bytes: &'a [u8],
-        position: usize,
-    }
-    impl GgufHeaderSource for Slice<'_> {
-        fn read_exact_bytes(&mut self, length: usize) -> io::Result<&[u8]> {
-            let end = self
-                .position
-                .checked_add(length)
-                .ok_or_else(|| io::Error::other("GGUF materialized header length overflow"))?;
-            let data = self.bytes.get(self.position..end).ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "GGUF materialized source has a truncated header",
-                )
-            })?;
-            self.position = end;
-            Ok(data)
-        }
-        fn position(&self) -> usize {
-            self.position
-        }
-    }
-    let mut source = Slice { bytes, position: 0 };
-    let length = nxrt_loader::scan_gguf_header(&mut source)?;
-    Ok(super::content_digest(&bytes[..length]))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nxrt_loader::scan_gguf_header;
-    use nxrt_memory_api::Tier;
-    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor};
-    use std::io::{Seek, Write};
+    use std::{
+        cell::Cell,
+        io::{Seek, Write},
+    };
+
+    struct Grant<'a>(&'a Cell<u64>, u64);
+
+    impl Drop for Grant<'_> {
+        fn drop(&mut self) {
+            self.0.set(self.0.get() - self.1);
+        }
+    }
+
+    fn budget<'a>(used: &'a Cell<u64>, limit: u64) -> impl Fn(u64) -> io::Result<Grant<'a>> {
+        move |bytes| {
+            let total = used.get() + bytes;
+            if total > limit {
+                return Err(io::Error::other("test header admission limit"));
+            }
+            used.set(total);
+            Ok(Grant(used, bytes))
+        }
+    }
 
     fn fixture() -> (tempfile::NamedTempFile, usize) {
         let mut file = tempfile::NamedTempFile::new().unwrap();
@@ -237,12 +254,12 @@ mod tests {
     #[test]
     fn gguf_header_staging_reads_no_payload_and_refunds_its_exact_backing() {
         let (file, header_len) = fixture();
-        let books = LedgerGovernor::new(LeaseLedger::new(0, 4096, 0));
-        let mut source = HeaderSource::new(file.reopen().unwrap(), &books).unwrap();
+        let used = Cell::new(0);
+        let mut source = HeaderSource::new(file.reopen().unwrap(), budget(&used, 4096)).unwrap();
         assert_eq!(scan_gguf_header(&mut source).unwrap(), header_len);
         assert_eq!(source.file.stream_position().unwrap(), header_len as u64);
         let capacity = source.backing.as_ref().unwrap().layout.size();
-        assert_eq!(books.used(Tier::Host), capacity as u64);
+        assert_eq!(used.get(), capacity as u64);
         assert!(capacity < 4096 && source.file_len() == 1 << 26);
         let index = nxrt_loader::gguf_index(source.bytes(), source.file_len()).unwrap();
         assert_eq!(
@@ -251,33 +268,32 @@ mod tests {
         );
         drop(index);
         drop(source);
-        assert_eq!(books.used(Tier::Host), 0);
+        assert_eq!(used.get(), 0);
     }
 
     #[test]
     fn gguf_header_staging_admits_replacement_peak_before_read_and_retries_fresh() {
         let (file, header_len) = fixture();
-        let books = LedgerGovernor::new(LeaseLedger::new(0, 8, 0));
-        let mut source = HeaderSource::new(file.reopen().unwrap(), &books).unwrap();
+        let used = Cell::new(0);
+        let mut source = HeaderSource::new(file.reopen().unwrap(), budget(&used, 8)).unwrap();
         assert_eq!(source.read_exact_bytes(4).unwrap(), b"GGUF");
         let error = source.read_exact_bytes(4).unwrap_err();
         assert!(error.get_ref().is_some(), "{error}");
         assert_eq!(source.position(), 4);
         assert_eq!(source.file.stream_position().unwrap(), 4);
         assert_eq!(source.bytes(), b"GGUF");
-        assert_eq!(books.used(Tier::Host), 4);
+        assert_eq!(used.get(), 4);
         drop(source);
-        assert_eq!(books.used(Tier::Host), 0);
-        let books = LedgerGovernor::new(LeaseLedger::new(0, 4096, 0));
-        let mut source = HeaderSource::new(file.reopen().unwrap(), &books).unwrap();
+        assert_eq!(used.get(), 0);
+        let mut source = HeaderSource::new(file.reopen().unwrap(), budget(&used, 4096)).unwrap();
         assert_eq!(scan_gguf_header(&mut source).unwrap(), header_len);
     }
 
     #[test]
     fn gguf_header_partial_io_cannot_resume_as_a_normal_reader() {
         let (file, _) = fixture();
-        let books = LedgerGovernor::new(LeaseLedger::new(0, 4096, 0));
-        let mut source = HeaderSource::new(file.reopen().unwrap(), &books).unwrap();
+        let used = Cell::new(0);
+        let mut source = HeaderSource::new(file.reopen().unwrap(), budget(&used, 4096)).unwrap();
         file.as_file().set_len(2).unwrap();
         assert_eq!(
             source.read_exact_bytes(4).unwrap_err().kind(),
@@ -289,6 +305,6 @@ mod tests {
             "{error}"
         );
         drop(source);
-        assert_eq!(books.used(Tier::Host), 0);
+        assert_eq!(used.get(), 0);
     }
 }

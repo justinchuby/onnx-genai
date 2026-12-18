@@ -36,8 +36,8 @@ For an upstream unity-scale source, `scale_encoding: baked` must be explicitly
 declared: the header alpha must be missing or finite FLOAT32 zero (including
 negative zero). The existing Baked contract applies no static alpha/rank factor;
 finite nonzero manifest alpha/target policies remain validated but do not participate
-in Baked arithmetic. The loader never infers Baked from a header or rewrites
-factors/manifest alpha. Nonzero alpha with Baked, zero/missing alpha with
+in Baked arithmetic. For authored packages the loader never infers Baked from a
+header or rewrites factors/manifest alpha. Nonzero alpha with Baked, zero/missing alpha with
 AlphaOverRank and wrong wire types reject. Negative alpha requires explicit
 schema v1.21 in both raw metadata and typed admission.
 
@@ -65,8 +65,10 @@ The upstream [converter](https://github.com/ggml-org/llama.cpp/blob/master/conve
 provides explicit F32/F16/BF16 output formats. These references describe the format;
 they do not establish parity with every upstream model or its float rounding.
 
-Loading reuses the same GGUF parser as graph initializer binding. File parsing,
-normalized live factors retain governed leases before allocation. Binary
+`nxrt-model-io` uses the same GGUF parser as graph initializer binding for both
+header-only inspection and factor loading. It resolves saved metadata and
+storage, while the pipeline supplies target geometry, binding, and memory
+admission. Header parsing and normalized live factors are funded before allocation. Binary
 factor vectors transfer into the cache without duplicating their backing. The loaded whole-container SHA-256 and byte length participate in
 cache planning. Each cached activation rechecks the actual file with an 8 KiB
 governed streaming scratch buffer; changing embedded alpha or factor bytes

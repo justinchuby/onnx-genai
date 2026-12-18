@@ -8,6 +8,7 @@ Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separatio
 
 ## Does not own
 - New source-container format parsing (maintain existing `pipeline/adapters/` and `engine/prepared_import.rs` ingress paths only until migrated to `nxrt-loader` / `nxrt-model-io` / importers; do not add new format-specific branches to `pipeline/`).
+- GGUF LoRA wire metadata, headers, and factor decoding: consume `nxrt-model-io` source facts and normalized factors. Keep target binding, admission, and cache ownership in the engine.
 - HTTP/CLI transport concerns or EP-internal kernel implementations.
 
 ## Dependency boundary
