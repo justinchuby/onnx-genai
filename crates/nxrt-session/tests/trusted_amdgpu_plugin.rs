@@ -357,6 +357,111 @@ fn verified_q8_projection_reuses_packed_device_weights() -> Result<(), Box<dyn s
 
 #[test]
 #[ignore = "requires ROCm/HIPRTC and the AMD GPU plugin cdylib built in the same Cargo profile"]
+fn strict_rocm_rejects_bad_k_quant_projection_and_unimplemented_embeddings()
+-> Result<(), Box<dyn std::error::Error>> {
+    use nxrt_ir::{dequantize_packed::Format, gguf_functions, onnx::*};
+
+    let strict = |model| {
+        InferenceSession::builder()
+            .model_bytes(model)
+            .device(DevicePreference::Explicit {
+                device_type: DeviceType::Rocm,
+                index: 0,
+            })
+            .option("optimization", "none")
+            .option("opset_conversion", "none")
+            .build()
+    };
+    for format in [Format::Q4K, Format::Q6K] {
+        let (_, block_bytes) = format.block();
+        let packed = vec![0; 7 * block_bytes];
+        let shape = [1, 7, 256];
+        let valid = packed_projection_model(format, shape, false, packed.len(), Some(&packed));
+        assert!(
+            strict(valid.clone())?
+                .execution_provider_fallback_report()
+                .is_none()
+        );
+        for (case, model) in [
+            (
+                "tampered body",
+                packed_projection_model(format, shape, true, packed.len(), Some(&packed)),
+            ),
+            (
+                "truncated weights",
+                packed_projection_model(
+                    format,
+                    shape,
+                    false,
+                    packed.len() - 1,
+                    Some(&packed[..packed.len() - 1]),
+                ),
+            ),
+        ] {
+            assert!(strict(model).is_err(), "{format:?} accepted {case}");
+        }
+
+        let function = gguf_functions::PackedGetRows {
+            format,
+            shape: vec![7, 256],
+            batch_dims: 0,
+            output_dtype: DataType::Float32,
+        }
+        .function()
+        .unwrap();
+        let mut model = ModelProto::decode(valid.as_slice())?;
+        let graph = model.graph.as_mut().unwrap();
+        graph.input[0] = ValueInfoProto {
+            name: "ids".into(),
+            r#type: Some(TypeProto {
+                value: Some(type_proto::Value::TensorType(type_proto::Tensor {
+                    elem_type: DataType::Int64.to_onnx(),
+                    shape: Some(TensorShapeProto {
+                        dim: vec![tensor_shape_proto::Dimension {
+                            value: Some(tensor_shape_proto::dimension::Value::DimValue(1)),
+                            ..Default::default()
+                        }],
+                    }),
+                })),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let Some(type_proto::Value::TensorType(output)) =
+            graph.output[0].r#type.as_mut().unwrap().value.as_mut()
+        else {
+            panic!("test output must be a tensor");
+        };
+        output.shape.as_mut().unwrap().dim[1].value =
+            Some(tensor_shape_proto::dimension::Value::DimValue(256));
+        graph.node[0] = NodeProto {
+            domain: function.domain.clone(),
+            op_type: function.name.clone(),
+            overload: function.overload.clone(),
+            input: vec!["packed_weight".into(), "ids".into()],
+            output: vec!["y".into()],
+            ..Default::default()
+        };
+        model.functions = vec![function];
+        let model = model.encode_to_vec();
+        let mut cpu = InferenceSession::builder()
+            .model_bytes(model.clone())
+            .device(DevicePreference::Cpu)
+            .option("optimization", "none")
+            .option("opset_conversion", "none")
+            .build()?;
+        let index = Tensor::from_i64(&[1], &[2])?;
+        assert_eq!(cpu.run(&[("ids", &index)])?[0].to_vec_f32(), vec![0.; 256]);
+        assert!(
+            strict(model).is_err(),
+            "{format:?} GetRows must fail strict ROCm admission rather than run on CPU"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires ROCm/HIPRTC and the AMD GPU plugin cdylib built in the same Cargo profile"]
 fn verified_k_quant_projection_matches_decoded_f64_reference()
 -> Result<(), Box<dyn std::error::Error>> {
     use nxrt_ir::{Attribute, dequantize_packed::Format};
