@@ -496,8 +496,8 @@ def linted_packages() -> set[str]:
     return linted
 
 
-# Explicit GenAI-layer package set used to enforce the one-way
-# `runtime -> genai` prohibition after all runtime crates unified on `nxrt-*`.
+# GenAI policy and product surfaces. General runtime crates must not depend
+# on this layer, even when a surface also exposes general runtime APIs.
 GENAI_LAYER_PACKAGES = frozenset(
     {
         "nxrt",
@@ -512,6 +512,7 @@ GENAI_LAYER_PACKAGES = frozenset(
         "nxrt-model-io",
         "nxrt-ort",
         "nxrt-preprocess",
+        "nxrt-python",
         "nxrt-router",
         "nxrt-runtime-config",
         "nxrt-scheduler",
@@ -547,7 +548,6 @@ CONCRETE_EP_PACKAGES = frozenset(
 # must be retired here too; new production uses must keep the same boundary.
 ALLOWED_LAYER_DEP_EXCEPTIONS = frozenset(
     {
-        ("nxrt-python", "dependencies", "nxrt-engine"),
         # The shipped plugins still use the host's native subgraph compiler.
         ("nxrt-ep-cpu-plugin", "dependencies", "nxrt-session"),
         ("nxrt-ep-drift-plugin", "dependencies", "nxrt-session"),
@@ -3278,6 +3278,13 @@ def _self_test_arms() -> tuple[int, int]:
             {"simulate_inverted_dep": ("nxrt-ep-qnn", "build-dependencies", "nxrt-session")},
             1,
             ["nxrt-ep-qnn", "nxrt-session"],
+        ),
+        (
+            "verify rejects a runtime dependency on the Python product surface",
+            verify,
+            {"simulate_inverted_dep": ("nxrt-session", "dependencies", "nxrt-python")},
+            1,
+            ["nxrt-session", "nxrt-python"],
         ),
         (
             "verify keeps importer Session execution fixtures test-only",
