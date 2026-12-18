@@ -62,9 +62,11 @@ canonical graph casts. Half-sized retained state alone is not a speedup claim.
 Native packed projections default to Float32 activation arithmetic.
 Set `NXRT_PACKED_ACTIVATION_ARITHMETIC=q8_k,q8_0` before starting the
 process to opt into integer activation dots: Q8_K for supported K-quant
-weights, then Q8_0 for supported Q4_0/Q5_0/Q8_0 weights. Each projection selects
-the first choice its execution provider implements; other weight formats retain
-Float32 arithmetic. Invalid or duplicate choices fail admission. This policy is independent of
+weights (including Q2_K on CPU, but not on CUDA), then Q8_0 for supported
+Q4_0/Q5_0/Q8_0 weights. Each projection selects the first choice its execution
+provider implements; other weight formats retain Float32 arithmetic. See the
+[provider capability table](quantization/PACKED_ACTIVATION_ARITHMETIC.md).
+Invalid or duplicate choices fail admission. This policy is independent of
 `--gguf-kv-storage f16`; both choices can change generated output and must be
 included in correctness and performance comparisons.
 

@@ -1,5 +1,5 @@
 //! Explicit `activation_arithmetic='q8_k'`: ggml Q8_K activations against
-//! Q4_K/Q6_K super-block weights.
+//! Q2_K/Q4_K/Q5_K/Q6_K super-block weights.
 //!
 //! Each 256-value activation block stores `d: f32`, 256 `i8` codes and 16
 //! `i16` sums of consecutive 16-code groups (292 bytes, ggml `block_q8_K`).
@@ -8,8 +8,8 @@
 //! `min(127, nearest_int(iscale * x))` with ties to even, and `d = 1 / iscale`.
 //!
 //! A weight super-block contributes exact `i32` integer sums combined once
-//! with f32 scales: Q4_K adds `(a.d * w.d) * S - (a.d * w.dmin) * M` and Q6_K
-//! adds `(a.d * w.d) * S`, accumulated over super-blocks in K order. Scalar
+//! with f32 scales: affine banks add `(a.d * w.d) * S - (a.d * w.dmin) * M`
+//! and Q6_K adds `(a.d * w.d) * S`, accumulated over super-blocks in K order. Scalar
 //! and AVX2 implementations compute identical integers and identical f32
 //! operation sequences, so they produce bit-identical outputs.
 use super::super::block_quantized_matmul::BlockFormat;
@@ -19,6 +19,7 @@ use nxrt_ep_api::Result;
 
 pub(super) const QK_K: usize = 256;
 pub(super) const ACTIVATION_BYTES: usize = 4 + QK_K + 32;
+const Q2_K_BYTES: usize = 84;
 const Q4_K_BYTES: usize = 144;
 const Q5_K_BYTES: usize = 176;
 const Q6_K_BYTES: usize = 210;
@@ -261,6 +262,7 @@ pub(super) fn rows16_gemm8_dot() -> Option<Rows16Gemm8Dot> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum KFormat {
+    Q2K,
     Q4K,
     Q5K,
     Q6K,
@@ -270,17 +272,19 @@ impl KFormat {
     pub(super) fn from_format(format: BlockFormat) -> Result<Self> {
         use nxrt_ir::dequantize_packed::Format;
         match format {
+            BlockFormat::Q2K | BlockFormat::Onnx(Format::Q2K) => Ok(Self::Q2K),
             BlockFormat::Onnx(Format::Q4K) => Ok(Self::Q4K),
             BlockFormat::Q5K | BlockFormat::Onnx(Format::Q5K) => Ok(Self::Q5K),
             BlockFormat::Q6K | BlockFormat::Onnx(Format::Q6K) => Ok(Self::Q6K),
             _ => Err(error(format!(
-                "activation_arithmetic='q8_k' does not implement weight format {format:?}; use gguf:q4_k, gguf:q5_k, or gguf:q6_k weights, or select activation_arithmetic='float32' with block_layout_version=1"
+                "activation_arithmetic='q8_k' does not implement weight format {format:?}; use gguf:q2_k, gguf:q4_k, gguf:q5_k, or gguf:q6_k weights, or select activation_arithmetic='float32' with block_layout_version=1"
             ))),
         }
     }
 
     fn bytes(self) -> usize {
         match self {
+            Self::Q2K => Q2_K_BYTES,
             Self::Q4K => Q4_K_BYTES,
             Self::Q5K => Q5_K_BYTES,
             Self::Q6K => Q6_K_BYTES,
@@ -292,6 +296,7 @@ impl KFormat {
         {
             if has_avx512_vnni() {
                 return match self {
+                    Self::Q2K => q2_k_row_scalar,
                     Self::Q4K => q4_k_row_avx512_dispatch,
                     Self::Q5K => q5_k_row_scalar,
                     Self::Q6K => q6_k_row_avx512_dispatch,
@@ -299,6 +304,7 @@ impl KFormat {
             }
             if std::arch::is_x86_feature_detected!("avx2") {
                 return match self {
+                    Self::Q2K => q2_k_row_scalar,
                     Self::Q4K => q4_k_row_avx2_dispatch,
                     Self::Q5K => q5_k_row_scalar,
                     Self::Q6K => q6_k_row_avx2_dispatch,
@@ -310,6 +316,7 @@ impl KFormat {
 
     pub(super) fn scalar_row_dot(self) -> fn(&[u8], &[u8]) -> f32 {
         match self {
+            Self::Q2K => q2_k_row_scalar,
             Self::Q4K => q4_k_row_scalar,
             Self::Q5K => q5_k_row_scalar,
             Self::Q6K => q6_k_row_scalar,
@@ -322,14 +329,14 @@ impl KFormat {
             if has_avx512_vnni() {
                 return match self {
                     Self::Q4K => q4_k_tile_avx512_dispatch,
-                    Self::Q5K => self.scalar_tile_dot(),
+                    Self::Q2K | Self::Q5K => self.scalar_tile_dot(),
                     Self::Q6K => q6_k_tile_avx512_dispatch,
                 };
             }
             if std::arch::is_x86_feature_detected!("avx2") {
                 return match self {
                     Self::Q4K => q4_k_tile_avx2_dispatch,
-                    Self::Q5K => self.scalar_tile_dot(),
+                    Self::Q2K | Self::Q5K => self.scalar_tile_dot(),
                     Self::Q6K => q6_k_tile_avx2_dispatch,
                 };
             }
@@ -343,7 +350,7 @@ impl KFormat {
             if has_avx512_vnni() {
                 return match self {
                     Self::Q4K => Some(q4_k_tile_gemm4_avx512_dispatch),
-                    Self::Q5K => None,
+                    Self::Q2K | Self::Q5K => None,
                     Self::Q6K => Some(q6_k_tile_gemm4_avx512_dispatch),
                 };
             }
@@ -359,7 +366,7 @@ impl KFormat {
         if has_avx512_vnni() {
             return match self {
                 Self::Q4K => Some(q4_k_tile_gemm8_avx512_dispatch),
-                Self::Q5K => None,
+                Self::Q2K | Self::Q5K => None,
                 Self::Q6K => Some(q6_k_tile_gemm8_avx512_dispatch),
             };
         }
@@ -371,7 +378,7 @@ impl KFormat {
         if has_avx512_vnni() {
             return match self {
                 Self::Q4K => Some(q4_k_tile_gemm16_avx512_dispatch),
-                Self::Q5K => None,
+                Self::Q2K | Self::Q5K => None,
                 Self::Q6K => Some(q6_k_tile_gemm16_avx512_dispatch),
             };
         }
@@ -380,6 +387,9 @@ impl KFormat {
 
     pub(super) fn scalar_tile_dot(self) -> TileDot {
         match self {
+            Self::Q2K => {
+                |weights, activations| weights.map(|weights| q2_k_row_scalar(weights, activations))
+            }
             Self::Q4K => {
                 |weights, activations| weights.map(|weights| q4_k_row_scalar(weights, activations))
             }
@@ -612,6 +622,30 @@ pub(super) fn q5_k_row_scalar(weights: &[u8], activations: &[u8]) -> f32 {
         .fold(0., |sum, (weight, activation)| {
             let (scaled, minimum) = q5_k_block_scalar(weight, activation);
             sum + q4_k_combine(weight, activation, scaled, minimum)
+        })
+}
+
+fn q2_k_row_scalar(weights: &[u8], activations: &[u8]) -> f32 {
+    weights
+        .chunks_exact(Q2_K_BYTES)
+        .zip(activations.chunks_exact(ACTIVATION_BYTES))
+        .fold(0., |sum, (weight, activation)| {
+            let codes = &activation[4..4 + QK_K];
+            let (mut scaled, mut minimum) = (0i32, 0i32);
+            for (group, &scale_min) in weight[..16].iter().enumerate() {
+                // Each stored 16-byte lane is shared by four 2-bit groups.
+                let at = 16 + (group / 8) * 32 + (group % 2) * 16;
+                let shift = 2 * (group / 2 % 4);
+                let dot: i32 = weight[at..at + 16]
+                    .iter()
+                    .zip(&codes[group * 16..(group + 1) * 16])
+                    .map(|(&w, &a)| i32::from((w >> shift) & 3) * i32::from(a as i8))
+                    .sum();
+                scaled += i32::from(scale_min & 15) * dot;
+                minimum += i32::from(scale_min >> 4) * activation_sum(activation, group);
+            }
+            let d = activation_scale(activation);
+            sum + ((d * f16(weight, 80)) * scaled as f32 - (d * f16(weight, 82)) * minimum as f32)
         })
 }
 
@@ -955,6 +989,7 @@ pub(super) fn project_rows8(
 ) -> Result<()> {
     let k_fmt = KFormat::from_format(format)?;
     let expected_bytes = match k_fmt {
+        KFormat::Q2K => None,
         KFormat::Q4K => q4_k_rows8_bytes(k, n),
         KFormat::Q5K => super::q5_k_rows8::q5_k_rows8_bytes(k, n),
         KFormat::Q6K => super::q6_k_rows8::q6_k_rows8_bytes(k, n),
