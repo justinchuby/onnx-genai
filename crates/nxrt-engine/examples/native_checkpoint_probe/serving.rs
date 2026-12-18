@@ -2,6 +2,9 @@
 //! Each thread owns its decoder and KV state. Only plans and timings cross threads.
 #[path = "fleet_prefix.rs"]
 mod fleet_prefix;
+#[cfg(feature = "ane")]
+#[path = "guard_prompts.rs"]
+mod guard_prompts;
 use super::apple;
 use anyhow::{Context, ensure};
 use nxrt_engine::{Engine, EngineConfig, EngineDecodeBackend, NativeDecodeDevice};
@@ -179,6 +182,12 @@ impl Config {
             ensure!(
                 self.drift_search.is_some() || m.ane_tile_candidates.is_empty(),
                 "model {i} has ane_tile_candidates without drift_search. Configure a bounded search or set one ane_tile_rows width"
+            );
+            #[cfg(feature = "ane")]
+            ensure!(
+                m.guard_prompts.is_empty()
+                    || self.drift_search.as_ref().and_then(|s| s.decode_guard) == Some(i),
+                "model {i} guard_prompts require the same decode_guard index. Configure the guard or remove these prompts"
             );
             if !m.pipeline_cuts.is_empty() || !m.prefill_cuts.is_empty() {
                 ensure!(
@@ -505,6 +514,9 @@ struct Model {
     pipeline_cuts: Vec<NonZeroUsize>,
     #[serde(default)]
     prefill_cuts: Vec<NonZeroUsize>,
+    #[cfg(feature = "ane")]
+    #[serde(default)]
+    guard_prompts: Vec<String>,
     drift_projection: Option<PathBuf>,
 }
 
@@ -527,6 +539,8 @@ struct Ready {
     admission: Arc<Admission>,
     counters: Arc<Counters>,
     tokens: usize,
+    #[cfg(feature = "ane")]
+    extra_rows: Vec<NonZeroUsize>,
 }
 
 #[derive(serde::Serialize)]
@@ -545,7 +559,16 @@ enum Event {
     Prefilled,
     Finished(Measure),
 }
+#[derive(Clone, Copy, Default)]
+struct PromptCase {
+    // Only the guarded model has additional inputs. Its peers replay their
+    // original prompts while we vary its length.
+    extra: Option<usize>,
+    force_whole: bool,
+}
+
 struct Start {
+    case: PromptCase,
     arrival: Instant,
     // Serial warms the alternate before any timed replay.
     alternate: bool,
@@ -641,6 +664,31 @@ fn serve(
         .tokenizer()?
         .encode(&model.prompt)
         .map_err(|e| anyhow::anyhow!("tokenize serving prompt: {e}"))?;
+    #[cfg(feature = "ane")]
+    let extra = if matches!(replay, Replay::Guard(_) | Replay::Wait(..)) {
+        model
+            .guard_prompts
+            .iter()
+            .map(|text| {
+                source
+                    .tokenizer()?
+                    .encode(text)
+                    .map_err(|e| anyhow::anyhow!("tokenize additional guard prompt: {e}"))
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?
+    } else {
+        vec![]
+    };
+    #[cfg(not(feature = "ane"))]
+    let extra: Vec<Vec<nxrt_engine::TokenId>> = vec![];
+    let extra_rows = extra
+        .iter()
+        .map(|v| {
+            NonZeroUsize::new(v.len()).context("empty guard prompt. Supply multi-token prompts")
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    #[cfg(feature = "ane")]
+    guard_prompts::check_lengths(model, prompt.len(), &extra_rows)?;
     let mut guard_load = None;
     if let Some(cut) = cut {
         let rows = prompt.len();
@@ -648,11 +696,16 @@ fn serve(
             // Replay already accounts for arrival waits. Present that decision
             // to the same row and slot checks as the online pipeline.
             let load = Arc::new(nxrt_engine::native_decode::PrefillLoad::default());
+            let mut lengths = extra_rows.clone();
+            lengths.push(
+                NonZeroUsize::new(rows).context("empty guard prompt. Supply multiple tokens")?,
+            );
+            lengths.sort_unstable();
             target.prefill_load = Some(Arc::new(nxrt_engine::native_decode::PrefillParticipant {
                 model: model.path.display().to_string(),
                 load: load.clone(),
                 estimate: None,
-                decode_guard_rows: NonZeroUsize::new(rows),
+                decode_guard_rows: lengths,
                 peer_wait_us: None,
             }));
             guard_load = Some(load);
@@ -758,13 +811,29 @@ fn serve(
             admission,
             counters,
             tokens: prompt.len(),
+            #[cfg(feature = "ane")]
+            extra_rows,
         }))
         .is_err()
     {
         return Ok(());
     }
     let mut forwards = [0u64; 3];
-    while let Ok(Start { arrival, alternate }) = start.recv() {
+    while let Ok(Start {
+        arrival,
+        alternate,
+        case,
+    }) = start.recv()
+    {
+        let prompt = if let Some(index) = case.extra
+            && !extra.is_empty()
+        {
+            extra
+                .get(index)
+                .context("unknown guard prompt index. Reopen the calibration workers")?
+        } else {
+            &prompt
+        };
         let active_peer = match &replay {
             Replay::Peer(load) => Some(load.primary_request()),
             _ => None,
@@ -779,7 +848,8 @@ fn serve(
         let mut prefill_ms = 0.;
         let mut predicted = Vec::new();
         let before = Instant::now();
-        let primary_prefill = replay.primary_prefill(alternate);
+        let primary_prefill =
+            (case.force_whole && !extra.is_empty()) || replay.primary_prefill(alternate);
         let mut last_token = before;
         let mut worst_gap_ms = 0f64;
         for step in 0..=model.decode_steps {
@@ -1005,6 +1075,24 @@ fn trial(
     round: usize,
     reference: &mut Vec<Vec<u32>>,
 ) -> anyhow::Result<(f64, Vec<Measure>)> {
+    trial_case(
+        workers,
+        schedule,
+        phase,
+        round,
+        reference,
+        PromptCase::default(),
+    )
+}
+
+fn trial_case(
+    workers: &[Worker],
+    schedule: Schedule,
+    phase: &str,
+    round: usize,
+    reference: &mut Vec<Vec<u32>>,
+    case: PromptCase,
+) -> anyhow::Result<(f64, Vec<Measure>)> {
     let mut measurements = Vec::with_capacity(workers.len());
     let start = Instant::now();
     let leader = match schedule {
@@ -1017,6 +1105,7 @@ fn trial(
             .get(index)
             .context("missing leading decoder in arrival replay")?;
         first.start.send(Start {
+            case,
             arrival: start,
             alternate: false,
         })?;
@@ -1039,6 +1128,7 @@ fn trial(
             continue;
         }
         worker.start.send(Start {
+            case,
             alternate: after_prefill || schedule == Schedule::Serial,
             arrival: if schedule == Schedule::Isolated {
                 Instant::now()
@@ -1673,6 +1763,7 @@ fn with_workers<T>(
                 } else if drift.decode_guard == Some(i) {
                     Route::DecodeGuard {
                         cut: drift.cut(i),
+                        extra_rows: guard_prompts::calibrate(config, &workers, &ready[i], i)?,
                         regions,
                         peer_wait_us: drift.peer_wait_us,
                     }
@@ -1763,7 +1854,28 @@ mod tests {
             ane_decode: true,
             pipeline_cuts: vec![],
             prefill_cuts: vec![],
+            #[cfg(feature = "ane")]
+            guard_prompts: vec![],
             drift_projection: None,
+        }
+    }
+
+    #[cfg(feature = "ane")]
+    #[test]
+    fn guard_prompts_require_distinct_multi_row_inputs_with_decode_space() {
+        let mut m = model(1);
+        m.context = NonZeroUsize::new(16).unwrap();
+        m.decode_steps = 4;
+        let check = |rows: &[usize]| {
+            let rows = rows
+                .iter()
+                .map(|&r| NonZeroUsize::new(r).unwrap())
+                .collect::<Vec<_>>();
+            guard_prompts::check_lengths(&m, 8, &rows)
+        };
+        assert!(check(&[12, 2, 6]).is_ok());
+        for invalid in [&[1, 2], &[8, 4], &[3, 3], &[12, 13]] {
+            assert!(check(invalid).is_err());
         }
     }
 
@@ -1781,6 +1893,8 @@ mod tests {
             admission: Arc::default(),
             counters: Arc::default(),
             tokens: 8,
+            #[cfg(feature = "ane")]
+            extra_rows: vec![],
         }
     }
     #[cfg(feature = "ane")]

@@ -908,6 +908,38 @@ zero ineligible forwards, 660 ANE calls and zero input staging bytes.
 The guarded cut retains the busy long prompt latency penalty. Set a
 first-token limit reflecting the deployment before calibration.
 
+### Validate more lengths on the selected guard
+
+The optional model field `guard_prompts` supplies extra representative
+inputs for the model named by `decode_guard`. Use the setup above and
+add the following before saving the search JSON.
+
+```python
+unit = "One laptop is busy while another is idle. "
+small["guard_prompts"] = [
+    large["prompt"],
+    small["prompt"].replace(unit * 32, unit * 24),
+    small["prompt"].replace(unit * 32, unit * 38),
+]
+```
+
+The base prompt still selects the placement and funds the regions.
+If a guard wins, its already resident sessions compare whole and guarded
+execution for each additional length. Peers keep their original prompts.
+Each length needs a distinct token count greater than one and enough
+space for decode. The probe checks greedy tokens against the primary,
+warms the alternate and alternates measurement order for each arrival
+schedule. It compares weighted warm medians without charging for the
+same weights again. The guard has to satisfy every latency limit and
+beat a feasible primary by more than `min_pipeline_gain_percent`.
+A mismatch or insufficient gain leaves that length on whole Drift.
+An omitted length has no latency guarantee.
+
+The plan stores only accepted additional lengths in `extra_rows`.
+Startup warms each admitted shape and resets synthetic KV. Lookup is
+exact. Intermediate lengths, including those between two accepted
+lengths, stay on the primary until measured.
+
 ### Calibrating the CPU budget for a deployment
 
 The native CPU budget affects prefill too. Setting only `RAYON_NUM_THREADS`

@@ -3099,7 +3099,7 @@ impl NativeDecodeSession {
             if let Some(call) = &mut invocation
                 && call.split
                 && let Some(peer) = self.prefill_load.as_deref()
-                && peer.decode_guard_rows.is_some()
+                && !peer.decode_guard_rows.is_empty()
             {
                 if past_len == 0 {
                     _prefix_slot = peer.guard_slot(sequence_rows);

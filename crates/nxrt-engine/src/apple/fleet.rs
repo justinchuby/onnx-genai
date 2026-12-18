@@ -64,6 +64,8 @@ pub enum Route {
     DecodeGuard {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cut: Option<NonZeroUsize>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        extra_rows: Vec<NonZeroUsize>,
         regions: Regions,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         peer_wait_us: Option<std::num::NonZeroU16>,
@@ -208,7 +210,15 @@ impl FleetPlan {
                     m.id
                 );
             }
-            if matches!(m.route, Route::DecodeGuard { .. }) {
+            if let Route::DecodeGuard { extra_rows, .. } = &m.route {
+                ensure!(
+                    extra_rows.windows(2).all(|pair| pair[0] < pair[1])
+                        && extra_rows
+                            .iter()
+                            .all(|&r| r.get() > 1 && r <= m.context && r != m.prompt_rows),
+                    "invalid guard lengths for '{}'. Supply sorted distinct multi-row lengths within context excluding prompt_rows",
+                    m.id
+                );
                 ensure!(
                     m.prompt_rows.get() > 1
                         && !regions.0.is_empty()
@@ -315,8 +325,15 @@ impl FleetPlan {
                     _ => None,
                 }),
                 load: self.load.clone(),
-                decode_guard_rows: matches!(m.route, Route::DecodeGuard { .. })
-                    .then_some(m.prompt_rows),
+                decode_guard_rows: match &m.route {
+                    Route::DecodeGuard { extra_rows, .. } => {
+                        let mut rows = extra_rows.clone();
+                        rows.push(m.prompt_rows);
+                        rows.sort_unstable();
+                        rows
+                    }
+                    _ => vec![],
+                },
                 estimate: match &m.route {
                     Route::Adaptive { host_ns, .. } => Some(crate::native_decode::PrefillCost {
                         rows: m.prompt_rows,
@@ -583,6 +600,7 @@ mod tests {
         assert!(!Arc::ptr_eq(&loaded.load, &a.load));
         plan.models[0].route = Route::DecodeGuard {
             cut: None,
+            extra_rows: vec![],
             peer_wait_us: std::num::NonZeroU16::new(1000),
             regions: Regions(vec![]),
         };
@@ -591,6 +609,7 @@ mod tests {
         assert!(plan.validate().is_err());
         plan.models[0].route = Route::DecodeGuard {
             cut: None,
+            extra_rows: vec![],
             peer_wait_us: std::num::NonZeroU16::new(1000),
             regions: Regions(vec![(1, NonZeroUsize::MIN)]),
         };
@@ -598,11 +617,11 @@ mod tests {
         plan.configure("local", path, &mut protected)?;
         assert!(!protected.host_prefill.unwrap().calibrate);
         let protected = protected.prefill_load.unwrap();
-        assert_eq!(protected.decode_guard_rows, NonZeroUsize::new(2));
+        assert_eq!(protected.decode_guard_rows, [NonZeroUsize::new(2).unwrap()]);
         let mut primary = base.clone();
         plan.configure("other", path, &mut primary)?;
         let primary = primary.prefill_load.unwrap();
-        assert!(primary.decode_guard_rows.is_none());
+        assert!(primary.decode_guard_rows.is_empty());
         assert_eq!(protected.peer_wait_us, std::num::NonZeroU16::new(1000));
         assert_eq!(protected.peer_wait_us, primary.peer_wait_us);
         assert!(Arc::ptr_eq(&protected.load, &primary.load));
@@ -611,8 +630,24 @@ mod tests {
         }
         assert!(plan.validate().is_err());
         plan.models[0].workers = Some(NonZeroUsize::MIN);
+        if let Route::DecodeGuard { extra_rows, .. } = &mut plan.models[0].route {
+            extra_rows.push(NonZeroUsize::new(2).unwrap());
+        }
+        assert!(plan.validate().is_err());
+        if let Route::DecodeGuard { extra_rows, .. } = &mut plan.models[0].route {
+            extra_rows[0] = NonZeroUsize::new(3).unwrap();
+        }
         let mut guarded = base.clone();
         plan.configure("local", path, &mut guarded)?;
+        assert_eq!(
+            guarded
+                .prefill_load
+                .as_ref()
+                .unwrap()
+                .decode_guard_rows
+                .len(),
+            2
+        );
         assert!(guarded.host_prefill.is_none());
         assert!(guarded.fixed_pipeline.unwrap().prefill_only);
         assert!(Arc::ptr_eq(

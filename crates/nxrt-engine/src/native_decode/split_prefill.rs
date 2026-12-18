@@ -8,8 +8,8 @@ pub struct PrefillParticipant {
     pub model: String,
     pub load: Arc<PrefillLoad>,
     pub estimate: Option<PrefillCost>,
-    /// Restrict guarded prefill to this measured length and active peer work.
-    pub decode_guard_rows: Option<NonZeroUsize>,
+    /// Sorted, distinct calibrated lengths. Empty for unguarded participants.
+    pub decode_guard_rows: Vec<NonZeroUsize>,
     /// Opt into request-level overlap detection with a bounded arrival window.
     pub peer_wait_us: Option<std::num::NonZeroU16>,
 }
@@ -58,7 +58,10 @@ impl PrefillParticipant {
     // covers both full Host prefill and Host prefixes on the same device.
     pub(super) fn guard_slot(&self, rows: usize) -> Option<Active<'_>> {
         let group = &self.load;
-        let overlap = self.decode_guard_rows?.get() == rows
+        let overlap = self
+            .decode_guard_rows
+            .binary_search_by_key(&rows, |r| r.get())
+            .is_ok()
             && group.host.load(Ordering::Relaxed) == 0
             && self.peer_wait_us.map_or_else(
                 || group.token.load(Ordering::Relaxed) > 0,
@@ -340,12 +343,21 @@ impl NativeDecodeSession {
     /// pressure and must never hand a synthetic prefix to the live decoder.
     pub(crate) fn warmup_decode_guard(
         &mut self,
+        mut make_tokens: impl FnMut(usize) -> Vec<TokenId>,
+    ) -> anyhow::Result<()> {
+        if let Some(peer) = self.prefill_load.clone() {
+            for rows in &peer.decode_guard_rows {
+                self.warmup_guard_shape(rows.get(), &mut make_tokens)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn warmup_guard_shape(
+        &mut self,
+        rows: usize,
         make_tokens: impl FnOnce(usize) -> Vec<TokenId>,
     ) -> anyhow::Result<()> {
-        let Some(rows) = self.prefill_load.as_ref().and_then(|p| p.decode_guard_rows) else {
-            return Ok(());
-        };
-        let rows = rows.get();
         self.check_fixed_attention_context(0, rows)?;
         if self.fixed_pipeline.is_some() {
             // Exercise the measured shape without announcing a synthetic
@@ -461,7 +473,7 @@ impl NativeDecodeSession {
         let mut host = trial.as_ref().is_none_or(|t| t.host());
         let _active = if let Some(p) = &participant {
             let group = &p.load;
-            if p.decode_guard_rows.is_some() {
+            if !p.decode_guard_rows.is_empty() {
                 let slot = p.guard_slot(rows);
                 host = slot.is_some();
                 tracing::debug!(rows, ?mode, ?pressure, host, model=%p.model, peer_wait_us=?p.peer_wait_us, "decode guard prefill");
@@ -609,14 +621,14 @@ mod tests {
             load: load.clone(),
             estimate: None,
             peer_wait_us: None,
-            decode_guard_rows: NonZeroUsize::new(3),
+            decode_guard_rows: vec![NonZeroUsize::new(2).unwrap(), NonZeroUsize::new(3).unwrap()],
         }));
-        let mut observed = 0;
+        let mut observed = vec![];
         target.warmup_decode_guard(|rows| {
-            observed = rows;
+            observed.push(rows);
             vec![7; rows]
         })?;
-        assert_eq!(observed, 3);
+        assert_eq!(observed, [2, 3]);
         assert_eq!(target.current_len(), 0);
         assert_eq!(
             target
@@ -668,7 +680,7 @@ mod tests {
             load: group.clone(),
             estimate: None,
             peer_wait_us: None,
-            decode_guard_rows: NonZeroUsize::new(2),
+            decode_guard_rows: vec![NonZeroUsize::new(2).unwrap()],
         }));
         target.prefill_worker = Some(Box::new(Worker {
             session: source,
@@ -727,7 +739,7 @@ mod tests {
             load: group.clone(),
             estimate: None,
             peer_wait_us: None,
-            decode_guard_rows: None,
+            decode_guard_rows: vec![],
         }));
         let mut c = Calibration::default();
         let mode = Output::LastLogits;
