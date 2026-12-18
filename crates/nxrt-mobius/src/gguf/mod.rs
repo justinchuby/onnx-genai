@@ -218,6 +218,24 @@ pub fn build(group: &AdmittedGgufGroup<'_>, options: BuildOptions) -> Result<Bui
 /// continuation positions must come from the caller's rotary cursor, not the
 /// number of cached rows. The ordinary GGUF serving build does not use this API.
 pub fn build_mrope(group: &AdmittedGgufGroup<'_>, options: BuildOptions) -> Result<BuiltModel> {
+    build_mrope_task(group, options, None)
+}
+
+/// Build the same opt-in decoder, projecting only the query rows selected by
+/// the named INT64 logits-indices input. K/V still includes every input row.
+pub fn build_mrope_with_logits_indices(
+    group: &AdmittedGgufGroup<'_>,
+    options: BuildOptions,
+    logits_indices_input: &str,
+) -> Result<BuiltModel> {
+    build_mrope_task(group, options, Some(logits_indices_input))
+}
+
+fn build_mrope_task(
+    group: &AdmittedGgufGroup<'_>,
+    options: BuildOptions,
+    logits_indices_input: Option<&str>,
+) -> Result<BuiltModel> {
     let sections = modern_dense::mrope_sections(&group.index().index)?;
     let mut model = resolve(group, options, None)?;
     let ResolvedKind::Dense(dense) = &mut model.model else {
@@ -226,12 +244,13 @@ pub fn build_mrope(group: &AdmittedGgufGroup<'_>, options: BuildOptions) -> Resu
         ));
     };
     dense.set_rotary_sections(sections)?;
-    model.build(
+    model.build_with_logits_indices(
         options.sequence_source,
         crate::builder::Limits {
             max_nodes: options.max_nodes,
             max_inline_bytes: options.max_inline_bytes,
         },
+        logits_indices_input,
     )
 }
 /// Structural graph inspection only, not executable source-value admission.
