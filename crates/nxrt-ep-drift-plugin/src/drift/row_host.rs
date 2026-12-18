@@ -87,6 +87,16 @@ enum Primitive {
     Unsqueeze(Option<Vec<i64>>),
 }
 
+fn equality(dtype: DataType) -> Option<HostPredicate> {
+    match dtype {
+        DataType::Bool => Some(HostPredicate::Bool(BoolBinOp::Eq)),
+        DataType::Int32 | DataType::Int64 | DataType::Float32 => {
+            Some(HostPredicate::Compare(CmpOp::Eq))
+        }
+        _ => None,
+    }
+}
+
 impl Primitive {
     fn parse(node: &Node, opset: u64) -> Option<Self> {
         if !node.is_default_domain() || !matches!(node.outputs(), [Some(_)]) {
@@ -156,10 +166,7 @@ impl Primitive {
             (Self::Binary(op, version), [left, right]) => {
                 left == right && op.supports(*version, *left)
             }
-            (Self::Compare, [left, right]) => {
-                left == right
-                    && matches!(left, DataType::Int32 | DataType::Int64 | DataType::Float32)
-            }
+            (Self::Compare, [left, right]) => left == right && equality(*left).is_some(),
             (Self::And, [DataType::Bool, DataType::Bool]) | (Self::Not, [DataType::Bool]) => true,
             (Self::Where, [DataType::Bool, yes, no]) => yes == no && fixed_width(*yes),
             (Self::Concat(_), [first, rest @ ..]) => {
@@ -293,7 +300,14 @@ impl Kernel for RowKernel {
             (Primitive::Binary(op, opset), [left, right]) => {
                 execute_binary(name, *op, *opset, left, right, output)
             }
-            (Primitive::Compare, _) => HostPredicate::Compare(CmpOp::Eq).execute(inputs, output),
+            (Primitive::Compare, [left, _]) => equality(left.dtype)
+                .ok_or_else(|| {
+                    super::invalid(format!(
+                        "{name}: unsupported compact-row equality dtype {:?}; bind matching Bool, Int32, Int64, or Float32 operands",
+                        left.dtype
+                    ))
+                })?
+                .execute(inputs, output),
             (Primitive::And, _) => HostPredicate::Bool(BoolBinOp::And).execute(inputs, output),
             (Primitive::Not, _) => HostPredicate::Not.execute(inputs, output),
             (Primitive::Where, _) => HostPredicate::Where.execute(inputs, output),

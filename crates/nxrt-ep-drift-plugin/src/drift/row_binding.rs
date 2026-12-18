@@ -482,11 +482,6 @@ mod tests {
             ints(&mut graph, &[1]),
             ints(&mut graph, &[2]),
         ];
-        let always = graph.create_value(DataType::Bool, static_shape([]));
-        graph.set_initializer(
-            always,
-            WeightRef::Inline(TensorData::from_raw(DataType::Bool, vec![], vec![1]).into()),
-        );
         let shape = node(
             &mut graph,
             "Shape",
@@ -518,6 +513,8 @@ mod tests {
         let mixed = binary("BitwiseXor", scaled, one, DataType::Int64, &[2]);
         let modded = binary("Mod", mixed, modulus, DataType::Int64, &[2]);
         let equal = binary("Equal", modded, one, DataType::Bool, &[2]);
+        let is_zero = binary("Equal", modded, zero, DataType::Bool, &[2]);
+        let same = binary("Equal", equal, is_zero, DataType::Bool, &[2]);
         let not = node(
             &mut graph,
             "Not",
@@ -529,7 +526,7 @@ mod tests {
         let predicate = node(
             &mut graph,
             "And",
-            vec![Some(not), Some(always)],
+            vec![Some(not), Some(same)],
             DataType::Bool,
             &[2],
             None,
@@ -594,6 +591,7 @@ mod tests {
         };
         let mut plan = RowBinding::plan(&graph, 0, indices, 0, 3, 3, Some(&compiler))?
             .expect("the compact Host leaf must compile the full portable primitive body");
+        assert!(matches!(plan.evaluator, IndexEvaluator::Body { .. }));
         let oracle = RowIndexCompiler {
             host: Arc::new(nxrt_ep_cpu::CpuExecutionProvider::new()?),
             ..compiler
