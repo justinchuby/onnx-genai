@@ -130,17 +130,9 @@ pub(crate) struct Executor {
     /// publication/finalization call.
     /// Unique artifact cleanup authority, including failed-build quarantine.
     pub(super) resource_ownership: ExecutorResourceOwnership,
-    pub(super) graph: Graph,
-    /// Kept alive so external-weight memory maps outlive buffer population —
-    /// **and**, since the weight-streaming change, so borrowed initializer
-    /// buffers that alias this store's mmap bytes stay valid for the executor's
-    /// whole lifetime. `weights` MUST outlive every live use of `buffers`: a
-    /// borrowed `DeviceBuffer` in `buffers` points into `weights`' mmap/inline
-    /// storage. Teardown is safe because `Executor::drop` **drains and
-    /// deallocates `buffers` first** (a borrowed deallocate is a no-op free), so
-    /// no buffer still aliases `weights` when the `Arc<WeightStore>` field is
-    /// dropped afterwards — no use-after-free regardless of field drop order.
-    pub(super) weights: Arc<WeightStore>,
+    /// Buffers can borrow inline or mapped initializers from this source.
+    /// Retire those buffers and their provider uses before releasing the source.
+    pub(super) graph: nxrt_executor::SelectedGraph,
     pub(super) ep: Arc<dyn ExecutionProvider>,
     pub(super) fallback_ep: Option<Arc<dyn ExecutionProvider>>,
     pub(super) child_compiler: ChildCompiler,

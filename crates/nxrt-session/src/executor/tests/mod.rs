@@ -2705,38 +2705,76 @@ impl Kernel for UnconditionalCaptureKernel {
     }
 }
 
-// Build a minimal two-node static `Identity` executor whose kernels are warmed,
-// then return it alongside the per-node kernel keys and the fully-resolved
-// concrete shape map. Callers rewrite one node's IR output shape and cached
-// kernel to stage a capture-admission scenario for `node_capture_reason`.
 #[cfg(test)]
-fn build_identity_capture_fixture() -> (Executor, Vec<KernelKey>, FastMap<ValueId, Vec<usize>>) {
+fn capture_admission_graph(nodes: usize, first_is_if: bool, first_grows: bool) -> Graph {
     use nxrt_ir::static_shape;
 
     let mut graph = Graph::new();
     graph.set_opset_import(String::new(), 17);
-    for index in 0..2 {
+    for index in 0..nodes {
+        let is_if = index == 0 && first_is_if;
+        let dims = if index == 0 && first_grows {
+            vec![Dim::Symbolic(graph.intern_symbol("growing_extent"))]
+        } else {
+            static_shape([1])
+        };
         let input = graph.create_named_value(
             format!("input_{index}"),
-            DataType::Float32,
-            static_shape([1]),
+            if is_if {
+                DataType::Bool
+            } else {
+                DataType::Float32
+            },
+            if is_if {
+                static_shape([])
+            } else {
+                dims.clone()
+            },
         );
-        let output = graph.create_named_value(
-            format!("output_{index}"),
-            DataType::Float32,
-            static_shape([1]),
-        );
+        let output =
+            graph.create_named_value(format!("output_{index}"), DataType::Float32, dims.clone());
         graph.add_input(input);
         graph.add_output(output);
-        graph.insert_node(Node::new(
+        let node = graph.insert_node(Node::new(
             NodeId(0),
-            "Identity",
+            if is_if { "If" } else { "Identity" },
             vec![Some(input)],
             vec![output],
         ));
+        if is_if {
+            let captured = graph.create_named_value("branch_input", DataType::Float32, dims);
+            graph.add_input(captured);
+            for name in ["then_branch", "else_branch"] {
+                let mut body = Graph::new();
+                let dims = if first_grows {
+                    vec![Dim::Symbolic(body.intern_symbol("growing_extent"))]
+                } else {
+                    static_shape([1])
+                };
+                let captured =
+                    body.create_named_value("branch_input", DataType::Float32, dims.clone());
+                let result = body.create_value(DataType::Float32, dims);
+                body.insert_node(Node::new(
+                    NodeId(0),
+                    "Identity",
+                    vec![Some(captured)],
+                    vec![result],
+                ));
+                body.add_output(result);
+                graph.set_subgraph(node, name, body);
+            }
+        }
     }
+    graph
+}
 
-    let executor = crate::session_build::build(
+#[cfg(test)]
+fn build_capture_admission_fixture(
+    first_is_if: bool,
+    first_grows: bool,
+) -> (Executor, Vec<KernelKey>, FastMap<ValueId, Vec<usize>>) {
+    let graph = capture_admission_graph(2, first_is_if, first_grows);
+    let mut executor = crate::session_build::build(
         graph,
         Arc::new(WeightStore::new()),
         auto_detect_cpu_ep().expect("CPU EP"),
@@ -2745,7 +2783,7 @@ fn build_identity_capture_fixture() -> (Executor, Vec<KernelKey>, FastMap<ValueI
         &Default::default(),
     )
     .expect("representative static graph");
-    let resolved = executor
+    let mut resolved = executor
         .value_shapes
         .iter()
         .filter_map(|(&value, shape)| {
@@ -2755,6 +2793,20 @@ fn build_identity_capture_fixture() -> (Executor, Vec<KernelKey>, FastMap<ValueI
                 .map(|shape| (value, shape))
         })
         .collect::<FastMap<_, _>>();
+    if first_grows {
+        let output = executor.plan[0].outputs[0];
+        let [Dim::Symbolic(growing)] = executor.graph.value(output).shape() else {
+            panic!("first capture candidate must retain a growing output axis");
+        };
+        executor.capture_growing_symbols.insert(*growing);
+        for (&value, shape) in &executor.value_shapes {
+            if let Some(shape) = shape {
+                resolved
+                    .entry(value)
+                    .or_insert_with(|| vec![1; shape.len()]);
+            }
+        }
+    }
     let keys = executor
         .plan
         .iter()
@@ -2787,18 +2839,7 @@ fn build_identity_capture_fixture() -> (Executor, Vec<KernelKey>, FastMap<ValueI
 // says Supported — silent decode corruption. Pass-post: `ClassifierDisqualified`.
 #[test]
 fn classifier_disqualified_node_is_vetoed_despite_supported_kernel() {
-    let (mut executor, keys, resolved) = build_identity_capture_fixture();
-
-    // Mint a GROWING KV-length symbol and mark node 0's OUTPUT shape as carrying
-    // it, so the build-time classifier disqualifies the node — independent of the
-    // concrete warmed extent still present in `resolved`.
-    let growing = executor.graph.create_symbol(None);
-    executor.capture_growing_symbols.insert(growing);
-    let disqualified_output = executor.plan[0].outputs[0];
-    executor
-        .graph
-        .value_mut(disqualified_output)
-        .set_shape(vec![Dim::Symbolic(growing), Dim::Static(1)]);
+    let (mut executor, keys, resolved) = build_capture_admission_fixture(false, true);
 
     // The kernel alone would admit capture (unconditional Supported, no flag
     // override) — exactly the bypass path Harry called out.
@@ -2823,7 +2864,7 @@ fn classifier_disqualified_node_is_vetoed_despite_supported_kernel() {
 // suppresses a legitimately capturable one.
 #[test]
 fn classifier_qualified_node_with_supported_kernel_is_admitted() {
-    let (mut executor, keys, resolved) = build_identity_capture_fixture();
+    let (mut executor, keys, resolved) = build_capture_admission_fixture(false, false);
 
     // No growing symbol touches this node's edges; the classifier qualifies it.
     executor.cache.entries.insert(
@@ -2848,14 +2889,7 @@ fn classifier_qualified_node_with_supported_kernel_is_admitted() {
 // `path_kind()` is `HostSeam`.
 #[test]
 fn disqualified_control_flow_node_reports_host_seam_not_device_seam() {
-    let (mut executor, keys, resolved) = build_identity_capture_fixture();
-
-    // Turn node 0 into a control-flow (`If`) node the EP structural policy
-    // classifies as `HostControlFlowOrSequence`.
-    executor
-        .graph
-        .node_mut(executor.plan[0].node_id)
-        .set_op_type("If".to_string());
+    let (mut executor, keys, resolved) = build_capture_admission_fixture(true, true);
     assert!(
         is_control_flow_op(
             &executor.graph.node(executor.plan[0].node_id).op_type,
@@ -2866,13 +2900,6 @@ fn disqualified_control_flow_node_reports_host_seam_not_device_seam() {
 
     // Also make it classifier-disqualified: an output shape references a GROWING
     // KV/total-sequence-length symbol, so the veto would ALSO fire on this node.
-    let growing = executor.graph.create_symbol(None);
-    executor.capture_growing_symbols.insert(growing);
-    let disqualified_output = executor.plan[0].outputs[0];
-    executor
-        .graph
-        .value_mut(disqualified_output)
-        .set_shape(vec![Dim::Symbolic(growing), Dim::Static(1)]);
     assert!(
         !node_capture_seq_independent(
             &executor.graph,
@@ -2975,8 +3002,6 @@ fn seam_reasons_map_to_structural_capture_paths() {
 
 #[test]
 fn ep_structural_plan_plus_executor_kernel_checks_matches_legacy_declines() {
-    use nxrt_ir::static_shape;
-
     fn legacy_node_capture_reason(
         executor: &Executor,
         pi: usize,
@@ -3039,29 +3064,7 @@ fn ep_structural_plan_plus_executor_kernel_checks_matches_legacy_declines() {
         kernel_capture_decline(plan.node_id, node, kernel.kernel())
     }
 
-    let mut graph = Graph::new();
-    graph.set_opset_import(String::new(), 17);
-    for index in 0..6 {
-        let input = graph.create_named_value(
-            format!("input_{index}"),
-            DataType::Float32,
-            static_shape([1]),
-        );
-        let output = graph.create_named_value(
-            format!("output_{index}"),
-            DataType::Float32,
-            static_shape([1]),
-        );
-        graph.add_input(input);
-        graph.add_output(output);
-        graph.insert_node(Node::new(
-            NodeId(0),
-            "Identity",
-            vec![Some(input)],
-            vec![output],
-        ));
-    }
-
+    let graph = capture_admission_graph(6, true, false);
     let mut executor = crate::session_build::build(
         graph,
         Arc::new(WeightStore::new()),
@@ -3101,10 +3104,6 @@ fn ep_structural_plan_plus_executor_kernel_checks_matches_legacy_declines() {
         })
         .collect::<Vec<_>>();
 
-    executor
-        .graph
-        .node_mut(executor.plan[0].node_id)
-        .set_op_type("If".to_string());
     resolved.remove(&executor.plan[0].outputs[0]);
     resolved.remove(&executor.plan[0].inputs[0].expect("present input"));
     resolved.remove(&executor.plan[1].outputs[0]);

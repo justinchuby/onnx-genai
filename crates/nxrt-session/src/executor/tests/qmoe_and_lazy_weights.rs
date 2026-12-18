@@ -445,7 +445,7 @@ fn nested_if_captured_external_qmoe_conflict_is_resident_and_preserves_scope() {
         assert!(child.runs > 0 && !child.compiled.is_empty());
         for compiled in &child.compiled {
             let child_exec = &compiled.exec;
-            assert!(Arc::ptr_eq(&child_exec.weights, &weights));
+            assert!(Arc::ptr_eq(child_exec.weights(), &weights));
             assert_eq!(child_exec.graph.opset_imports()[""], 18);
             assert_eq!(child_exec.graph.opset_imports()["com.microsoft"], 1);
             assert_eq!(
@@ -499,7 +499,7 @@ fn nested_if_captured_external_qmoe_conflict_is_resident_and_preserves_scope() {
                     .external_mmap_provenance(&exec.graph.initializers()[&parent])
                     .expect("real external parent mapping remains live");
                 assert_eq!(
-                    child_exec.weights.external_mmap_provenance(weight),
+                    child_exec.weights().external_mmap_provenance(weight),
                     Some(provenance)
                 );
                 assert!(banks[0].group().members.contains(&local));
@@ -3525,13 +3525,18 @@ fn lazy_weight_workspace_metadata_follows_execution_slots() {
         &Default::default(),
     )
     .unwrap();
-    // Pin the dispatch boundary directly: captured values can extend the
-    // execution slots beyond the descriptor's explicit inputs. This fixture
-    // retains the built input plan while removing the explicit descriptor slot;
-    // it does not claim graph-kernel lazy capture support.
-    let node = executor.plan[0].node_id;
-    executor.graph.truncate_inputs(node, 0);
-    assert_eq!(executor.plan[0].inputs.len(), 1);
+    // Captures can append slots after an omitted explicit input. No Node
+    // descriptor is needed to recover logical geometry from the live slot.
+    let views = [TensorView::absent(DataType::Undefined), TensorView::absent(DataType::Uint8)];
+    let metadata = crate::executor::dispatch::workspace_input_metadata(
+        &[None, executor.plan[0].inputs[0]],
+        &views,
+        &executor.weight_handles,
+    );
+    assert!(!metadata[0].present);
+    assert!(metadata[1].present);
+    assert_eq!(metadata[1].shape, [4]);
+    drop(metadata);
     let output = executor.run(&[]).unwrap();
     assert_eq!(output[0].as_bytes(), &[1, 2, 3, 4]);
     assert_eq!(
@@ -6741,7 +6746,7 @@ fn unaligned_external_qmoe_keeps_route_first_enabled_and_matches_legacy() {
         let WeightRef::External { .. } = weight else {
             continue;
         };
-        let source = offload.weights.bytes(weight).unwrap();
+        let source = offload.weights().bytes(weight).unwrap();
         assert!(!(source.as_ptr() as usize).is_multiple_of(TensorLayout::contiguous().alignment));
         let buffer = &offload.buffers[&value];
         assert!(buffer.is_borrowed());

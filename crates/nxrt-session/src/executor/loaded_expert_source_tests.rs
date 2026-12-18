@@ -371,7 +371,11 @@ fn check_loaded_sources(q4: bool) {
             .any(|node| node.op_type == nxrt_ir::routed_moe::OP),
         "production EP passes must fuse the loaded standard source graph"
     );
-    let loaded_mappings: Vec<_> = session.exec.weights.retained_external_mappings().collect();
+    let loaded_mappings: Vec<_> = session
+        .exec
+        .weights()
+        .retained_external_mappings()
+        .collect();
     assert_eq!(
         loaded_mappings.len(),
         1,

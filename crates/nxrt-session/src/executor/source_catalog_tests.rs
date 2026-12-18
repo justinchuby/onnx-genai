@@ -369,7 +369,7 @@ fn temporary_arena_certifies_only_original_mapped_initializer_aliases() {
             .unwrap();
         let original_bytes = session
             .exec
-            .weights
+            .weights()
             .bytes(&session.exec.graph.initializers()[&w])
             .unwrap();
         let mapped_pointer = original_bytes.as_ptr() as usize;

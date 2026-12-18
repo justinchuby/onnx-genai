@@ -26,7 +26,7 @@ pub use functions::{
 pub use host_graph::{NativeGraphKernel, ScopedHostGraph};
 pub use initializers::PendingInitializerBuffers;
 pub use kernel::{
-    CompiledKernel, ConstantState, GraphRebindContext, KernelCompilation, NodeConstantStates,
+    CompiledKernel, ConstantState, KernelCompilation, NodeConstantStates, SelectedGraph,
     SelectedGraphRequest, format_node_identity, is_immutable_initializer,
     resolve_kernel_constant_inputs,
 };

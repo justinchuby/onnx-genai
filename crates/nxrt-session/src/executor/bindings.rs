@@ -1171,12 +1171,16 @@ impl Executor {
                     input.is_some_and(|value| is_immutable_initializer(&self.graph, value))
                 })
                 .collect::<Vec<_>>();
-            let constant_values = resolve_kernel_constant_inputs(
-                &self.graph,
-                &self.weights,
-                &self.plan[pi].inputs,
-                &input_shapes,
-            )?;
+            let constant_values = if self.plan[pi].graph_kernel {
+                Vec::new()
+            } else {
+                resolve_kernel_constant_inputs(
+                    &self.graph,
+                    self.graph.weights(),
+                    &self.plan[pi].inputs,
+                    &input_shapes,
+                )?
+            };
             let opset = effective_opset(&self.graph, node);
             // Must match what dispatch computes for this node, or prepare-only
             // planning would key a different kernel than execution uses.
@@ -1209,12 +1213,8 @@ impl Executor {
                 self.plan[pi]
                     .graph_kernel
                     .then_some(nxrt_executor::SelectedGraphRequest {
-                        initializer_resolver: Some(&nxrt_executor::WeightStoreInitializerResolver(
-                            self.weights.as_ref(),
-                        )),
+                        source: &self.graph,
                         execution_resources: self.execution_resources.as_ref(),
-                        graph: &self.graph,
-                        node,
                         inputs: &self.plan[pi].inputs,
                     }),
             )?;
@@ -1446,7 +1446,7 @@ impl Executor {
                 self.ep.get_graph_kernel(
                     nxrt_ep_api::GraphKernelRequest {
                         initializer_resolver: Some(&nxrt_executor::WeightStoreInitializerResolver(
-                            self.weights.as_ref(),
+                            self.graph.weights().as_ref(),
                         )),
                         execution_resources: self.execution_resources.as_ref(),
                         scope: nxrt_ep_api::GraphKernelScope::Executor {
@@ -1480,8 +1480,12 @@ impl Executor {
                 .map(|input| input.is_some_and(|value| is_immutable_initializer(graph, value)))
                 .collect::<Vec<_>>();
             kernel.set_constant_inputs(&constant_inputs);
-            let constant_values =
-                resolve_kernel_constant_inputs(graph, &self.weights, &inputs, &input_shapes)?;
+            let constant_values = resolve_kernel_constant_inputs(
+                graph,
+                self.graph.weights(),
+                &inputs,
+                &input_shapes,
+            )?;
             kernel.prepare_constant_inputs(&constant_values, self.ep.as_ref())?;
             let metadata = input_shapes
                 .iter()
@@ -2853,7 +2857,7 @@ mod workspace_symbol_dependency_tests {
     use super::*;
     use nxrt_ir::static_shape;
 
-    fn executor() -> Executor {
+    fn workspace_graph() -> Graph {
         let mut graph = Graph::new();
         graph.set_opset_import(String::new(), 17);
         let input = graph.create_named_value("input", DataType::Float32, static_shape([1]));
@@ -2866,6 +2870,10 @@ mod workspace_symbol_dependency_tests {
             vec![Some(input)],
             vec![output],
         ));
+        graph
+    }
+
+    fn executor(graph: Graph) -> Executor {
         crate::session_build::build(
             graph,
             Arc::new(WeightStore::new()),
@@ -2879,37 +2887,34 @@ mod workspace_symbol_dependency_tests {
 
     #[test]
     fn shape_expression_reads_follow_the_resolver_and_watch_missing_bindings() {
-        let mut exec = executor();
-        let rows = exec.graph.create_symbol(None);
-        let unknown = exec.graph.create_symbol(None);
-        let unrelated = exec.graph.create_symbol(None);
-        let data =
-            exec.graph
-                .create_named_value("data", DataType::Float32, vec![Dim::Symbolic(rows)]);
-        let ends = exec
-            .graph
-            .create_named_value("ends", DataType::Int64, static_shape([1]));
-        exec.graph
-            .insert_node(Node::new(NodeId(1), "Shape", vec![Some(data)], vec![ends]));
-        let starts = exec
-            .graph
-            .create_named_value("starts", DataType::Int64, static_shape([1]));
+        let mut graph = workspace_graph();
+        let rows = graph.create_symbol(None);
+        let unknown = graph.create_symbol(None);
+        let unrelated = graph.create_symbol(None);
+        let data = graph.create_named_value("data", DataType::Float32, vec![Dim::Symbolic(rows)]);
+        graph.add_input(data);
+        let ends = graph.create_named_value("ends", DataType::Int64, static_shape([1]));
+        graph.insert_node(Node::new(NodeId(1), "Shape", vec![Some(data)], vec![ends]));
+        let starts = graph.create_named_value("starts", DataType::Int64, static_shape([1]));
         let mut constant = Node::new(NodeId(2), "Constant", vec![], vec![starts]);
         constant
             .attributes
             .insert("value_ints".into(), Attribute::Ints(vec![0]));
-        exec.graph.insert_node(constant);
-        let sliced = exec.graph.create_named_value(
-            "sliced",
-            DataType::Float32,
-            vec![Dim::Symbolic(unknown)],
-        );
-        exec.graph.insert_node(Node::new(
+        graph.insert_node(constant);
+        let sliced =
+            graph.create_named_value("sliced", DataType::Float32, vec![Dim::Symbolic(unknown)]);
+        graph.insert_node(Node::new(
             NodeId(3),
             "Slice",
             vec![Some(data), Some(starts), Some(ends)],
             vec![sliced],
         ));
+        graph.add_output(sliced);
+        let mut exec = executor(graph);
+        let [Dim::Symbolic(unknown)] = exec.graph.value(sliced).shape() else {
+            panic!("Slice output should retain an unresolved width");
+        };
+        let unknown = *unknown;
         for value in [data, sliced] {
             exec.value_shapes
                 .insert(value, exec.graph.value(value).tensor_shape().cloned());
@@ -2956,14 +2961,15 @@ mod workspace_symbol_dependency_tests {
 
     #[test]
     fn bounded_kv_fallback_watches_every_participant_but_exact_shapes_do_not() {
-        let mut exec = executor();
-        let axis = exec.graph.create_symbol(None);
-        let first = exec.graph.create_symbol(None);
-        let second = exec.graph.create_symbol(None);
-        exec.capture_growing_symbols.extend([axis, first, second]);
+        let mut graph = workspace_graph();
+        let axis = graph.create_symbol(None);
+        let first = graph.create_symbol(None);
+        let second = graph.create_symbol(None);
         let input =
-            exec.graph
-                .create_named_value("bounded", DataType::Float32, vec![Dim::Symbolic(axis)]);
+            graph.create_named_value("bounded", DataType::Float32, vec![Dim::Symbolic(axis)]);
+        graph.add_input(input);
+        let mut exec = executor(graph);
+        exec.capture_growing_symbols.extend([axis, first, second]);
         exec.value_shapes
             .insert(input, exec.graph.value(input).tensor_shape().cloned());
         let node = Node::new(NodeId(10), "Identity", vec![Some(input)], vec![]);

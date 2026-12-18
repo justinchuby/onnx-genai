@@ -202,7 +202,7 @@ fn native_compiler_executes_arbitrary_if_bodies_and_rebinds_dynamic_inputs() {
     assert_eq!(executor.control_flow_stats().subgraph_runs, 3);
     for child in executor.subgraph_execs.values() {
         assert!(Arc::ptr_eq(&executor.ep, &child.ep));
-        assert!(Arc::ptr_eq(&executor.weights, &child.weights));
+        assert!(Arc::ptr_eq(executor.weights(), &child.weights));
     }
 }
 
@@ -1008,7 +1008,7 @@ fn extracted_complete_expert_region_executes_with_original_weights_and_math() {
                 .values()
                 .any(|node| node.op_type == "Neg" || node.op_type == "If")
         );
-        assert!(Arc::ptr_eq(&executor.weights, &weights));
+        assert!(Arc::ptr_eq(executor.weights(), &weights));
     }
     for value in [first_weight, down_weight] {
         graph.remove_initializer(value);

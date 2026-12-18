@@ -4,7 +4,7 @@ use super::*;
 impl Executor {
     pub(crate) fn cpu_worker_parts(&self) -> Result<(Graph, Arc<WeightStore>)> {
         self.validate_cpu_worker_ownership()?;
-        Ok((self.graph.clone(), Arc::clone(&self.weights)))
+        Ok((self.graph.clone(), Arc::clone(self.graph.weights())))
     }
 
     pub(crate) fn validate_cpu_worker_ownership(&self) -> Result<()> {
@@ -38,7 +38,12 @@ impl Executor {
                     ),
                 });
             };
-            if self.weights.external_mmap_provenance(weight).is_none() {
+            if self
+                .graph
+                .weights()
+                .external_mmap_provenance(weight)
+                .is_none()
+            {
                 return Err(SessionError::UnsupportedCpuWorkerPlan {
                     reason: format!(
                         "initializer value#{} has no validated live external mapping",
@@ -63,7 +68,7 @@ impl Executor {
                     ),
                 });
             }
-            let canonical = self.weights.bytes(weight).ok_or_else(|| {
+            let canonical = self.graph.weights().bytes(weight).ok_or_else(|| {
                 SessionError::UnsupportedCpuWorkerPlan {
                     reason: format!(
                         "initializer value#{} cannot resolve its canonical mapped byte range",
@@ -258,7 +263,7 @@ mod mapped_range_tests {
         .unwrap();
         executor.validate_cpu_worker_ownership().unwrap();
         let descriptor = executor.graph.initializers().get(&weight).unwrap();
-        let canonical = executor.weights.bytes(descriptor).unwrap();
+        let canonical = executor.weights().bytes(descriptor).unwrap();
         let canonical_ptr = canonical.as_ptr();
         let canonical_len = canonical.len();
         let same_contents_elsewhere = WeightRef::External {
@@ -270,7 +275,7 @@ mod mapped_range_tests {
         };
         assert_eq!(
             canonical,
-            executor.weights.bytes(&same_contents_elsewhere).unwrap()
+            executor.weights().bytes(&same_contents_elsewhere).unwrap()
         );
         let original = executor.buffers.get(&weight).unwrap();
         let device = original.device();

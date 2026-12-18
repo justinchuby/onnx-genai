@@ -1270,8 +1270,7 @@ impl Executor {
             instance_id,
             resource_ownership: ExecutorResourceOwnership::BuildTransaction,
             provider_artifacts,
-            graph,
-            weights,
+            graph: nxrt_executor::SelectedGraph::new(graph, weights),
             ep,
             fallback_ep,
             child_compiler,
@@ -1433,7 +1432,7 @@ impl Executor {
                             shape: exec.buffer_shapes.get(&value)?,
                             bytes,
                             immutable_owner: Some(nxrt_ep_api::ImmutableConstantOwner::from_arc(
-                                &exec.weights,
+                                exec.graph.weights(),
                             )),
                         })
                     })
@@ -1448,7 +1447,8 @@ impl Executor {
                                 return None;
                             }
                             let wref = exec.graph.initializers().get(&value)?;
-                            exec.weights
+                            exec.graph
+                                .weights()
                                 .content_digest(wref)
                                 .map(nxrt_ep_api::WeightId::from_digest)
                         })
@@ -2625,12 +2625,16 @@ impl Executor {
                 .iter()
                 .map(|input| input.is_some_and(|vid| is_immutable_initializer(&self.graph, vid)))
                 .collect();
-            let constant_values = resolve_kernel_constant_inputs(
-                &self.graph,
-                &self.weights,
-                &self.plan[i].inputs,
-                &input_shapes,
-            )?;
+            let constant_values = if self.plan[i].graph_kernel {
+                Vec::new()
+            } else {
+                resolve_kernel_constant_inputs(
+                    &self.graph,
+                    self.graph.weights(),
+                    &self.plan[i].inputs,
+                    &input_shapes,
+                )?
+            };
             let node = self.graph.node(node_id);
             let opset = effective_opset(&self.graph, node);
             let shape_facts = self.kernel_shape_facts[i];
@@ -2651,12 +2655,8 @@ impl Executor {
                 self.plan[i]
                     .graph_kernel
                     .then_some(nxrt_executor::SelectedGraphRequest {
-                        initializer_resolver: Some(&nxrt_executor::WeightStoreInitializerResolver(
-                            self.weights.as_ref(),
-                        )),
+                        source: &self.graph,
                         execution_resources: self.execution_resources.as_ref(),
-                        graph: &self.graph,
-                        node,
                         inputs: &self.plan[i].inputs,
                     }),
             )?;
@@ -3090,7 +3090,7 @@ impl Executor {
     /// Live weight bytes backing the graph, needed alongside [`Self::graph`] so
     /// the EPContext dump can encode initializers into the context model.
     pub(crate) fn weights(&self) -> &Arc<WeightStore> {
-        &self.weights
+        self.graph.weights()
     }
 
     pub(crate) fn instance_id(&self) -> ExecutorInstanceId {

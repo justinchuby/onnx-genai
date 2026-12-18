@@ -4177,7 +4177,7 @@ fn captured_external_initializer_skips_materialization_from_the_first_branch_run
                     .iter()
                     .find(|(id, _)| plan.exec.graph.value(**id).name.as_deref() == Some("bank"))
                     .unwrap();
-                assert_eq!(plan.exec.weights.bytes(weight).unwrap().as_ptr(), source);
+                assert_eq!(plan.exec.weights().bytes(weight).unwrap().as_ptr(), source);
                 assert!(plan.exec.buffers[id].is_borrowed());
                 assert_eq!(plan.exec.buffers[id].as_ptr() as *const u8, source);
             }
@@ -4312,7 +4312,7 @@ fn captured_external_initializer_is_shared_in_loop_and_scan() {
                     .iter()
                     .find(|(id, _)| plan.exec.graph.value(**id).name.as_deref() == Some("bank"))
                     .unwrap();
-                assert_eq!(plan.exec.weights.bytes(weight).unwrap().as_ptr(), source);
+                assert_eq!(plan.exec.weights().bytes(weight).unwrap().as_ptr(), source);
                 assert!(plan.exec.buffers[id].is_borrowed());
                 assert_eq!(plan.exec.buffers[id].as_ptr() as *const u8, source);
             }

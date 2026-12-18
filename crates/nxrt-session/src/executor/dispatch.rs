@@ -181,6 +181,34 @@ impl nxrt_ep_api::routed_execution::RoutedDriver for SnapshotResidencyDriver<'_>
 /// needed for that slot, `None` when the input was used in place.
 type MaterializedInputs = Vec<Option<(Vec<u8>, Vec<i64>)>>;
 
+pub(super) fn workspace_input_metadata<'a>(
+    inputs: &[Option<ValueId>],
+    views: &[TensorView<'a>],
+    weights: &'a HashMap<ValueId, WeightHandle>,
+) -> SmallVec<[TensorMetadata<'a>; 16]> {
+    views
+        .iter()
+        .enumerate()
+        .map(|(index, view)| {
+            // A lazy initializer is present even while its device view is absent.
+            if view.is_absent()
+                && let Some(handle) = inputs
+                    .get(index)
+                    .copied()
+                    .flatten()
+                    .and_then(|value| weights.get(&value))
+            {
+                let (dtype, shape) = match handle {
+                    WeightHandle::Resident(weight) => (weight.dtype, weight.shape.as_slice()),
+                    WeightHandle::Lazy(weight) => (weight.dtype, weight.shape.as_slice()),
+                };
+                return TensorMetadata::new(dtype, shape, true);
+            }
+            TensorMetadata::new(view.dtype, view.shape, !view.is_absent())
+        })
+        .collect()
+}
+
 pub(super) fn refill_contiguous_strides(strides: &mut Vec<i64>, shape: &[usize]) -> Result<()> {
     let plan = nxrt_ir::ContiguousStridePlan::new(shape)?;
     strides.resize(shape.len(), 0);
@@ -570,7 +598,7 @@ impl Executor {
                     self.instance_id,
                     vid.0 as u64,
                     lazy,
-                    &WeightStoreRegionSource(self.weights.as_ref()),
+                    &WeightStoreRegionSource(self.graph.weights().as_ref()),
                 )?
             {
                 self.prefetch_issue_nodes.lock().unwrap().insert(*vid, pi);
@@ -857,7 +885,7 @@ impl Executor {
         // mapped Host contracts borrow the original source, paged contracts
         // bind provider-owned device views, and declined pages stay unresolved.
         let input_info_scratch = std::mem::take(&mut self.scratch_input_infos);
-        let mapping_source = WeightStoreRegionSource(self.weights.as_ref());
+        let mapping_source = WeightStoreRegionSource(self.graph.weights().as_ref());
         let (in_infos_all, _weight_bindings) = self.build_input_bindings(
             input_info_scratch,
             pi,
@@ -892,7 +920,7 @@ impl Executor {
         let kernel_bindings = &mut self.kernel_bindings;
         let provider_artifacts = &mut self.provider_artifacts;
         let finalized_expert_banks = &self.finalized_expert_banks;
-        let weights = &self.weights;
+        let weights = self.graph.weights();
         let workspace_owners = self.workspaces.active_mut();
         let mut ctx = KernelDispatchContext {
             private_host_arena,
@@ -979,8 +1007,11 @@ impl Executor {
                         })
                     })
                     .collect();
-                let constant_values =
-                    resolve_kernel_constant_inputs(ctx.graph, weights, inputs, input_shapes)?;
+                let constant_values = if graph_kernel {
+                    Vec::new()
+                } else {
+                    resolve_kernel_constant_inputs(ctx.graph, weights, inputs, input_shapes)?
+                };
                 let (compiled, key) = cache.get_or_create(
                     node_id,
                     node,
@@ -994,12 +1025,8 @@ impl Executor {
                     ep.as_ref(),
                     graph_tokens,
                     graph_kernel.then_some(nxrt_executor::SelectedGraphRequest {
-                        initializer_resolver: Some(&nxrt_executor::WeightStoreInitializerResolver(
-                            weights.as_ref(),
-                        )),
+                        source: &self.graph,
                         execution_resources: ctx.execution_resources,
-                        graph: ctx.graph,
-                        node,
                         inputs,
                     }),
                 )?;
@@ -1891,7 +1918,7 @@ impl Executor {
                     self.instance_id,
                     vid.0 as u64,
                     lazy,
-                    &WeightStoreRegionSource(self.weights.as_ref()),
+                    &WeightStoreRegionSource(self.graph.weights().as_ref()),
                 )?;
                 match paged {
                     Some(paged) => {
@@ -2710,29 +2737,7 @@ impl KernelDispatchContext<'_> {
     ) -> Result<nxrt_ep_api::ResolvedWorkspace<'k>> {
         let kernel = compiled.kernel();
         let (output_metadata, output_views) = outputs;
-        let metadata: SmallVec<[TensorMetadata<'_>; 16]> = views
-            .iter()
-            .enumerate()
-            .map(|(index, view)| {
-                // A lazy initializer is logically present even while its device
-                // view is absent. Planning must see the same geometry as prepare,
-                // without materializing bytes or inventing a readable pointer.
-                if view.is_absent()
-                    && let Some(handle) = inputs
-                        .get(index)
-                        .copied()
-                        .flatten()
-                        .and_then(|value| self.weight_handles.get(&value))
-                {
-                    let (dtype, shape) = match handle {
-                        WeightHandle::Resident(weight) => (weight.dtype, weight.shape.as_slice()),
-                        WeightHandle::Lazy(weight) => (weight.dtype, weight.shape.as_slice()),
-                    };
-                    return TensorMetadata::new(dtype, shape, true);
-                }
-                TensorMetadata::new(view.dtype, view.shape, !view.is_absent())
-            })
-            .collect();
+        let metadata = workspace_input_metadata(inputs, views, self.weight_handles);
         let cached = if workspace_planning == nxrt_ep_api::WorkspacePlanning::Metadata {
             Some(compiled.workspace_preparation(
                 self.ep.workspace_preparation_context().read(),

@@ -41,7 +41,7 @@ fn mixed_fixture(
     let (base, ep, books, manager) = completed_workspace_fixture(expose_registry);
     let executor = crate::session_build::build(
         mixed_graph(),
-        base.weights.clone(),
+        Arc::clone(base.weights()),
         base.ep.clone(),
         None,
         None,
@@ -300,7 +300,7 @@ fn nested_control_flow_borrows_both_lifetimes_without_child_idle_registration() 
         .set_subgraph(NodeId(0), "else_branch", body);
     let mut executor = crate::session_build::build(
         graph,
-        base.weights.clone(),
+        Arc::clone(base.weights()),
         base.ep.clone(),
         None,
         None,

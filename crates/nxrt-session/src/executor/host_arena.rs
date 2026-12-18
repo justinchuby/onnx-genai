@@ -54,7 +54,7 @@ impl InitializerOwners {
                     inline.push(owner.data.clone());
                 }
                 nxrt_ir::WeightRef::External { .. } => {
-                    let actual = executor.weights.retained_external_mappings().find(|mapping| {
+                    let actual = executor.graph.weights().retained_external_mappings().find(|mapping| {
                         let start = mapping.bytes().as_ptr() as usize;
                         start <= pointer && start.checked_add(mapping.bytes().len()).is_some_and(|limit| end <= limit)
                     }).ok_or_else(|| SessionError::Internal(format!("private arena initializer {value:?} has no original retained mapping for its actual borrowed bytes; bind its admitted source before replay")))?;

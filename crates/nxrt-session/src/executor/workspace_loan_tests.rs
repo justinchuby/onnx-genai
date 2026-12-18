@@ -66,7 +66,7 @@ fn nested_workspace_loans_grow_one_root_owner_and_warm_calls_skip_the_issuer() {
     let (base, ep, books, manager) = completed_dynamic_workspace_fixture(true);
     let mut executor = crate::session_build::build(
         nested_workspace_graph(),
-        base.weights.clone(),
+        Arc::clone(base.weights()),
         base.ep.clone(),
         None,
         None,
@@ -115,7 +115,7 @@ fn nested_workspace_growth_obeys_the_root_secondary_capture_slot() {
     let (base, ep, books, _) = completed_dynamic_workspace_fixture(true);
     let mut executor = crate::session_build::build(
         nested_workspace_graph(),
-        base.weights.clone(),
+        Arc::clone(base.weights()),
         base.ep.clone(),
         None,
         None,
@@ -170,7 +170,7 @@ fn nested_workspace_replace_refusal_returns_final_slots_without_a_stale_address(
     let (base, ep, books, _) = completed_dynamic_workspace_fixture(true);
     let mut executor = crate::session_build::build(
         nested_workspace_graph(),
-        base.weights.clone(),
+        Arc::clone(base.weights()),
         base.ep.clone(),
         None,
         None,
@@ -252,7 +252,7 @@ fn child_workspace_scope_returns_owners_on_planner_kernel_error_and_unwind() {
         let (mut child, ep, _, _) = run_storage_fixture(stage);
         let mut parent = crate::session_build::build(
             child.graph.clone(),
-            child.weights.clone(),
+            Arc::clone(child.weights()),
             child.ep.clone(),
             None,
             None,
@@ -316,7 +316,7 @@ fn child_workspace_scope_refuses_a_private_idle_owner_and_a_different_provider()
     assert!(child.workspaces.active().is_none());
     let mut parent = crate::session_build::build(
         child.graph.clone(),
-        child.weights.clone(),
+        Arc::clone(child.weights()),
         child.ep.clone(),
         None,
         None,
@@ -343,7 +343,7 @@ fn child_workspace_scope_refuses_a_private_idle_owner_and_a_different_provider()
     assert_eq!(books.callbacks(), callbacks);
     let mut other = crate::session_build::build(
         child.graph.clone(),
-        child.weights.clone(),
+        Arc::clone(child.weights()),
         auto_detect_cpu_ep().unwrap(),
         None,
         None,

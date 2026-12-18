@@ -3141,7 +3141,7 @@ fn check_sequential_nbits_funded_peak() {
     assert_eq!(manager.process_used(Tier::Host), 0);
 }
 
-fn minimal_workspace_executor() -> Executor {
+fn minimal_workspace_graph() -> Graph {
     let mut graph = Graph::new();
     graph.set_opset_import(String::new(), 17);
     let a = graph.create_named_value("a", DataType::Float32, static_shape([1]));
@@ -3149,6 +3149,10 @@ fn minimal_workspace_executor() -> Executor {
     let out = graph.create_named_value("out", DataType::Float32, static_shape([1]));
     graph.add_output(out);
     graph.insert_node(Node::new(NodeId(0), "Identity", vec![Some(a)], vec![out]));
+    graph
+}
+
+fn workspace_executor(graph: Graph) -> Executor {
     crate::session_build::build(
         graph,
         Arc::new(WeightStore::new()),
@@ -3166,12 +3170,10 @@ fn minimal_workspace_executor() -> Executor {
 // value-path sequence symbol shape inference never unified with the KV axis.
 #[test]
 fn prepare_workspace_binds_unresolved_context_axis_to_kv_capacity() {
-    let mut exec = minimal_workspace_executor();
-    let kv_seq = exec.graph.create_symbol(Some("total_seq".into()));
-    let v_seq = exec.graph.create_symbol(Some("v_seq".into()));
-    exec.capture_growing_symbols.insert(kv_seq);
-    exec.capture_growing_symbols.insert(v_seq);
-    let v = exec.graph.create_named_value(
+    let mut graph = minimal_workspace_graph();
+    let kv_seq = graph.create_symbol(Some("total_seq".into()));
+    let v_seq = graph.create_symbol(Some("v_seq".into()));
+    let v = graph.create_named_value(
         "v_model.Unsqueeze_16",
         DataType::Float32,
         vec![
@@ -3181,6 +3183,8 @@ fn prepare_workspace_binds_unresolved_context_axis_to_kv_capacity() {
             Dim::Static(128),
         ],
     );
+    let mut exec = workspace_executor(graph);
+    exec.capture_growing_symbols.extend([kv_seq, v_seq]);
     exec.value_shapes
         .insert(v, exec.graph.value(v).tensor_shape().cloned());
     // Only the KV axis is bound (to physical capacity 2048); `v_seq` is unbound.
@@ -3211,17 +3215,17 @@ fn prepare_workspace_binds_unresolved_context_axis_to_kv_capacity() {
 // reservation can never under-reserve (the corruption class #945/#947 warns of).
 #[test]
 fn prepare_workspace_context_axis_never_under_reserves_below_declared_max() {
-    let mut exec = minimal_workspace_executor();
-    let kv_seq = exec.graph.create_symbol(Some("total_seq".into()));
-    let v_seq = exec.graph.create_symbol(Some("v_seq".into()));
-    exec.graph.symbol_constraints.get_mut(&v_seq).unwrap().max = Some(8192);
-    exec.capture_growing_symbols.insert(kv_seq);
-    exec.capture_growing_symbols.insert(v_seq);
-    let v = exec.graph.create_named_value(
+    let mut graph = minimal_workspace_graph();
+    let kv_seq = graph.create_symbol(Some("total_seq".into()));
+    let v_seq = graph.create_symbol(Some("v_seq".into()));
+    graph.symbol_constraints.get_mut(&v_seq).unwrap().max = Some(8192);
+    let v = graph.create_named_value(
         "v",
         DataType::Float32,
         vec![Dim::Static(1), Dim::Symbolic(v_seq), Dim::Static(16)],
     );
+    let mut exec = workspace_executor(graph);
+    exec.capture_growing_symbols.extend([kv_seq, v_seq]);
     exec.value_shapes
         .insert(v, exec.graph.value(v).tensor_shape().cloned());
     let mut symbols = HashMap::new();
@@ -3251,14 +3255,15 @@ fn prepare_workspace_context_axis_never_under_reserves_below_declared_max() {
 // that maximum.
 #[test]
 fn prepare_workspace_binds_unresolved_axis_to_configured_max() {
-    let mut exec = minimal_workspace_executor();
-    let seq = exec.graph.create_symbol(Some("seq_len".into()));
-    exec.graph.symbol_constraints.get_mut(&seq).unwrap().max = Some(4096);
-    let v = exec.graph.create_named_value(
+    let mut graph = minimal_workspace_graph();
+    let seq = graph.create_symbol(Some("seq_len".into()));
+    graph.symbol_constraints.get_mut(&seq).unwrap().max = Some(4096);
+    let v = graph.create_named_value(
         "bounded_value",
         DataType::Float32,
         vec![Dim::Static(2), Dim::Symbolic(seq), Dim::Static(64)],
     );
+    let mut exec = workspace_executor(graph);
     exec.value_shapes
         .insert(v, exec.graph.value(v).tensor_shape().cloned());
     let symbols = HashMap::new();
@@ -3287,13 +3292,14 @@ fn prepare_workspace_binds_unresolved_axis_to_configured_max() {
 // failing. Reserving against a guess there would silently under-reserve.
 #[test]
 fn prepare_workspace_defers_unresolved_unbounded_axis() {
-    let mut exec = minimal_workspace_executor();
-    let mystery = exec.graph.create_symbol(Some("data_dependent".into()));
-    let v = exec.graph.create_named_value(
+    let mut graph = minimal_workspace_graph();
+    let mystery = graph.create_symbol(Some("data_dependent".into()));
+    let v = graph.create_named_value(
         "mystery_value",
         DataType::Float32,
         vec![Dim::Static(4), Dim::Symbolic(mystery)],
     );
+    let mut exec = workspace_executor(graph);
     exec.value_shapes
         .insert(v, exec.graph.value(v).tensor_shape().cloned());
     let symbols = HashMap::new();
@@ -3325,13 +3331,14 @@ fn prepare_workspace_defers_unresolved_unbounded_axis() {
 // bound), so graphs that already resolved keep byte-identical reservations.
 #[test]
 fn prepare_workspace_exact_resolution_is_unchanged() {
-    let mut exec = minimal_workspace_executor();
-    let seq = exec.graph.create_symbol(Some("seq".into()));
-    let v = exec.graph.create_named_value(
+    let mut graph = minimal_workspace_graph();
+    let seq = graph.create_symbol(Some("seq".into()));
+    let v = graph.create_named_value(
         "exact_value",
         DataType::Float32,
         vec![Dim::Static(1), Dim::Symbolic(seq), Dim::Static(8)],
     );
+    let mut exec = workspace_executor(graph);
     exec.value_shapes
         .insert(v, exec.graph.value(v).tensor_shape().cloned());
     let mut symbols = HashMap::new();

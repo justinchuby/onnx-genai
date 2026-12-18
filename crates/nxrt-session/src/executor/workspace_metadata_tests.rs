@@ -995,7 +995,7 @@ impl ExecutionProvider for RebindProvider {
     }
 }
 struct RebindFixture {
-    graph: Box<Graph>,
+    graph: nxrt_executor::SelectedGraph,
     node: NodeId,
     provider: Arc<RebindProvider>,
     cache: KernelCache,
@@ -1005,16 +1005,14 @@ struct RebindFixture {
     dtypes: Vec<DataType>,
     facts: KernelShapeFacts,
     resources: Option<Arc<nxrt_ep_api::resources::ExecutionResources>>,
-    resolver_present: bool,
     graph_request: bool,
-    constants: Vec<u8>,
     tokens: [Option<DeviceGraphToken>; DeviceGraphSlot::COUNT],
 }
 impl RebindFixture {
     fn new() -> Self {
         let provider = Arc::new(RebindProvider::default());
         let (transaction, artifacts) = test_artifact_owner(provider.clone());
-        let mut graph = Box::new(Graph::new());
+        let mut graph = Graph::new();
         graph.set_opset_import(String::new(), 29);
         let n = graph.intern_symbol("N");
         let x = graph.create_named_value(
@@ -1024,11 +1022,17 @@ impl RebindFixture {
         );
         graph.add_input(x);
         let w = graph.create_named_value("w", DataType::Float32, vec![Dim::Static(4)]);
+        graph.set_initializer(
+            w,
+            WeightRef::Inline(
+                nxrt_ir::TensorData::from_raw(DataType::Float32, vec![4], vec![0; 16]).into(),
+            ),
+        );
         let y = graph.create_value(DataType::Float32, vec![Dim::Symbolic(n), Dim::Static(4)]);
         graph.add_output(y);
         let node = graph.insert_node(Node::new(NodeId(0), "Add", vec![Some(x), Some(w)], vec![y]));
         Self {
-            graph,
+            graph: nxrt_executor::SelectedGraph::new(graph, Arc::new(WeightStore::new())),
             node,
             provider,
             cache: KernelCache::default(),
@@ -1038,34 +1042,30 @@ impl RebindFixture {
             dtypes: vec![DataType::Float32; 2],
             facts: Default::default(),
             resources: None,
-            resolver_present: false,
             graph_request: true,
-            constants: vec![0; 16],
             tokens: [None; DeviceGraphSlot::COUNT],
         }
     }
     fn get(&mut self, rows: usize) -> Result<(usize, KernelKey)> {
         let shapes = vec![vec![rows, 4], vec![4]];
-        let constants = [
-            None,
-            Some(KernelConstantInput {
-                dtype: DataType::Float32,
-                shape: &[4],
-                bytes: &self.constants,
-                immutable_owner: None,
-            }),
-        ];
         let node = self.graph.node(self.node);
-        let resolver = nxrt_executor::WeightStoreInitializerResolver(WeightStore::new());
         let request = self
             .graph_request
             .then_some(nxrt_executor::SelectedGraphRequest {
-                initializer_resolver: self.resolver_present.then_some(&resolver),
+                source: &self.graph,
                 execution_resources: self.resources.as_ref(),
-                graph: &self.graph,
-                node,
                 inputs: node.inputs(),
             });
+        let constants = if request.is_none() {
+            resolve_kernel_constant_inputs(
+                &self.graph,
+                self.graph.weights(),
+                node.inputs(),
+                &shapes,
+            )?
+        } else {
+            Vec::new()
+        };
         let (cached, key) = self.cache.get_or_create(
             self.node,
             node,
@@ -1121,11 +1121,12 @@ fn graph_kernel_rekey_moves_one_instance_and_revokes_old_workspace_collection() 
 fn native_kernel_preparation_does_not_block_rollback_or_compile_after_it() {
     let provider = Arc::new(RebindProvider::default());
     let (mut transaction, artifacts) = test_artifact_owner(provider.clone());
-    let graph = Graph::new();
-    let node = Node::new(NodeId(0), "Relu", vec![], vec![]);
+    let mut graph = Graph::new();
+    let node_id = graph.insert_node(Node::new(NodeId(0), "Relu", vec![], vec![]));
+    let graph = nxrt_executor::SelectedGraph::new(graph, Arc::new(WeightStore::new()));
     let spec = || nxrt_executor::KernelCompilation {
-        node_id: NodeId(0),
-        node: &node,
+        node_id,
+        node: graph.node(node_id),
         input_shapes: &[],
         input_dtypes: &[],
         constant_inputs: &[],
@@ -1133,10 +1134,8 @@ fn native_kernel_preparation_does_not_block_rollback_or_compile_after_it() {
         opset: 17,
         shape_facts: KernelShapeFacts::default(),
         graph_request: Some(nxrt_executor::SelectedGraphRequest {
-            initializer_resolver: None,
+            source: &graph,
             execution_resources: None,
-            graph: &graph,
-            node: &node,
             inputs: &[],
         }),
     };
@@ -1184,14 +1183,31 @@ fn graph_kernel_rekey_refuses_changed_cold_context_facts_and_constant_mask() {
         match case {
             0 => fixture.mask[1] = false,
             1 => fixture.facts.capture_eligible = true,
-            2 => fixture.resolver_present = true,
+            2 => {
+                fixture.graph = nxrt_executor::SelectedGraph::new(
+                    fixture.graph.clone(),
+                    Arc::clone(fixture.graph.weights()),
+                );
+            }
             3 => {
                 let (transaction, artifacts) = test_artifact_owner(fixture.provider.clone());
                 fixture._transaction = transaction;
                 fixture.artifacts = artifacts;
             }
             4 => fixture.graph_request = false,
-            5 => fixture.constants = vec![1; 16],
+            5 => {
+                let mut graph = fixture.graph.clone();
+                let weight = graph.node(fixture.node).inputs()[1].unwrap();
+                graph.set_initializer(
+                    weight,
+                    WeightRef::Inline(
+                        nxrt_ir::TensorData::from_raw(DataType::Float32, vec![4], vec![1; 16])
+                            .into(),
+                    ),
+                );
+                fixture.graph =
+                    nxrt_executor::SelectedGraph::new(graph, Arc::clone(fixture.graph.weights()));
+            }
             6 => {
                 let manager = nxrt_memory_governor::ProcessMemoryManager::new().unwrap();
                 fixture.resources = Some(Arc::new(

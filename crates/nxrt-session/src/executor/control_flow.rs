@@ -986,12 +986,17 @@ impl Executor {
                     key.0.0, key.1
                 ))
             })?;
-            close_immutable_captures(&mut body, &self.graph, &self.name_index, &self.weights)?;
+            close_immutable_captures(
+                &mut body,
+                &self.graph,
+                &self.name_index,
+                self.graph.weights(),
+            )?;
             let mut child = ChildExecutor::new(
                 format!("node#{}/{}", key.0.0, key.1),
                 body,
                 self.graph.opset_imports().clone(),
-                self.weights.clone(),
+                Arc::clone(self.graph.weights()),
                 self.ep.clone(),
                 self.fallback_ep.clone(),
                 Some(self.node_state_scope.child(key)?),
