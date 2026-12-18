@@ -331,3 +331,91 @@ fn gguf_added_token_strip_preserves_work_errors_cancellation_and_unicode_boundar
         [2, 1, 2]
     );
 }
+
+#[test]
+fn malformed_tokenizer_shapes_return_load_errors() {
+    for source in [
+        r#"[]"#,
+        r#""tokenizer""#,
+        r#"{"model":42}"#,
+        r#"{"model":[]}"#,
+    ] {
+        let result = Tokenizer::from_json_bytes(source.as_bytes(), "malformed tokenizer");
+        let error = result
+            .err()
+            .expect("reject invalid document or model shape");
+        assert!(
+            error.to_string().contains("model object"),
+            "{source}: {error}"
+        );
+    }
+}
+
+#[test]
+fn partial_byte_fallback_only_folds_declared_whole_words() {
+    let doc = serde_json::json!({"version":"1.0","model":{
+        "type":"BPE","byte_fallback":true,"ignore_merges":true,
+        "vocab":{"<":0,"0":1,"x":2,">":3,"<0xA9>":4,"00":5,"?":6},"unk_token":"?","merges":[]}});
+    let tok = Tokenizer::from_json_bytes(&serde_json::to_vec(&doc).unwrap(), "partial byte rows")
+        .unwrap();
+    assert_eq!(tok.encode("<0x00>").unwrap(), [0, 1, 2, 1, 1, 3]);
+    assert_eq!(tok.encode("<0xA9>").unwrap(), [4]);
+    assert_eq!(tok.encode("00").unwrap(), [5]);
+    assert_eq!(tok.encode("00è").unwrap(), [1, 1, 6]);
+}
+
+#[test]
+fn sparse_pair_truncation_matches_upstream() -> tokenizers::Result<()> {
+    use nxrt_model_io::{TokenizerProgram, tokenizer::Encoding};
+
+    let mut doc: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../tests/fixtures/tiny-llm/tokenizer.json"
+    ))?;
+    let words = [
+        "",
+        "hello",
+        "hello world",
+        "the quick brown",
+        "the quick brown fox",
+        "hello world the quick brown",
+    ];
+    let features = |e: Encoding| (e.get_ids().to_vec(), e.type_ids(), e.attention_mask());
+    for strategy in ["LongestFirst", "OnlyFirst", "OnlySecond"] {
+        for direction in ["Left", "Right"] {
+            for limit in 0..=8 {
+                doc["truncation"] = serde_json::json!({
+                    "max_length":limit, "strategy":strategy, "stride":0, "direction":direction
+                });
+                doc["padding"] = serde_json::json!({
+                    "strategy":{"Fixed":9}, "direction":direction, "pad_to_multiple_of":null,
+                    "pad_id":0, "pad_type_id":0, "pad_token":"<pad>"
+                });
+                let reference = TokenizerProgram::from_bytes(serde_json::to_vec(&doc)?)?;
+                assert!(reference.uses_upstream_encoder());
+                // Move an unused token to select the sparse adapter without
+                // changing any input word or post-processor token.
+                let mut sparse = doc.clone();
+                sparse["model"]["vocab"]["tok31"] = 99.into();
+                let tok = TokenizerProgram::from_bytes(serde_json::to_vec(&sparse)?)?;
+                assert!(!tok.uses_upstream_encoder());
+                for special in [false, true] {
+                    for a in words {
+                        for b in words {
+                            let expected = reference.encode_pair(a, b, special);
+                            let actual = tok.encode_pair(a, b, special);
+                            if let Err(error) = &actual {
+                                assert!(error.to_string().contains(strategy), "{error}");
+                            }
+                            assert_eq!(
+                                actual.ok().map(features),
+                                expected.ok().map(features),
+                                "{strategy} {direction} limit={limit} special={special} {a:?} {b:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}

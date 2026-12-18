@@ -26,6 +26,10 @@ fn weight_blocks(format: KFormat, blocks: usize, seed: u64) -> Vec<u8> {
             block[at..at + 2].copy_from_slice(&half::f16::from_f32(value).to_le_bytes())
         };
         match format {
+            KFormat::Q2K => {
+                put(80, 0.003 + 0.01 * rng.unit().abs());
+                put(82, 0.002 + 0.01 * rng.unit().abs());
+            }
             KFormat::Q4K | KFormat::Q5K => {
                 put(0, 0.003 + 0.01 * rng.unit().abs());
                 put(2, 0.002 + 0.01 * rng.unit().abs());
@@ -38,6 +42,7 @@ fn weight_blocks(format: KFormat, blocks: usize, seed: u64) -> Vec<u8> {
 
 fn decoded(format: KFormat, weights: &[u8]) -> Vec<f32> {
     let block_format = match format {
+        KFormat::Q2K => BlockFormat::Onnx(Format::Q2K),
         KFormat::Q4K => BlockFormat::Onnx(Format::Q4K),
         KFormat::Q5K => BlockFormat::Q5K,
         KFormat::Q6K => BlockFormat::Q6K,
@@ -89,6 +94,20 @@ fn packed_scale_unpack_matches_per_index_reference() {
 
 /// Independent ggml-layout encoders: quant values, scales and minimums are
 /// chosen directly, so the oracle never consults the kernel's decoders.
+fn encode_q2_k(d: f32, dmin: f32, scales: [u8; 16], mins: [u8; 16], q: &[u8]) -> Vec<u8> {
+    let mut block = vec![0u8; Q2_K_BYTES];
+    for (i, (&s, &m)) in scales.iter().zip(&mins).enumerate() {
+        block[i] = s | (m << 4);
+    }
+    for (index, &value) in q.iter().enumerate() {
+        let (half, quarter, lane) = (index / 128, index % 128 / 32, index % 32);
+        block[16 + half * 32 + lane] |= value << (2 * quarter);
+    }
+    block[80..82].copy_from_slice(&half::f16::from_f32(d).to_le_bytes());
+    block[82..84].copy_from_slice(&half::f16::from_f32(dmin).to_le_bytes());
+    block
+}
+
 fn encode_q4_k(d: f32, dmin: f32, scales: [u8; 8], mins: [u8; 8], q: &[u8]) -> Vec<u8> {
     let mut block = vec![0u8; Q4_K_BYTES];
     block[0..2].copy_from_slice(&half::f16::from_f32(d).to_le_bytes());
@@ -125,6 +144,16 @@ fn encode_q6_k(d: f32, scales: [i8; 16], q: &[u8]) -> Vec<u8> {
 fn oracle(format: KFormat, weight: &[u8], q: &[u8], params: &[i32], activation: &[u8]) -> f32 {
     let codes = |i: usize| i64::from(activation[4 + i] as i8);
     match format {
+        KFormat::Q2K => {
+            let scaled: i64 = (0..QK_K)
+                .map(|i| i64::from(params[i / 16]) * i64::from(q[i]) * codes(i))
+                .sum();
+            let minimum: i64 = (0..QK_K)
+                .map(|i| i64::from(params[16 + i / 16]) * codes(i))
+                .sum();
+            let d = activation_scale(activation);
+            0. + ((d * f16(weight, 80)) * scaled as f32 - (d * f16(weight, 82)) * minimum as f32)
+        }
         KFormat::Q4K | KFormat::Q5K => {
             let (scales, mins) = (&params[..8], &params[8..]);
             let scaled: i64 = (0..QK_K)
@@ -167,6 +196,15 @@ fn extreme_blocks_match_independent_integer_oracle_on_every_dispatch() {
             [63, 0, 9, 40, 63, 1, 22, 33],
         ),
     ];
+    let q2_cases: [(Vec<u8>, [u8; 16], [u8; 16]); 3] = [
+        (vec![3; QK_K], [15; 16], [0; 16]),
+        (vec![0; QK_K], [0; 16], [15; 16]),
+        (
+            (0..QK_K).map(|_| (rng.next() % 4) as u8).collect(),
+            core::array::from_fn(|i| i as u8),
+            core::array::from_fn(|i| 15 - i as u8),
+        ),
+    ];
     let q6_cases: [(Vec<u8>, [i8; 16]); 3] = [
         (vec![63; QK_K], [127; 16]),
         (vec![0; QK_K], [-128; 16]),
@@ -191,6 +229,15 @@ fn extreme_blocks_match_independent_integer_oracle_on_every_dispatch() {
                 "{format:?} dispatch vs oracle"
             );
         };
+        for (q, scales, mins) in &q2_cases {
+            let weight = encode_q2_k(0.75, 0.375, *scales, *mins, q);
+            let params: Vec<i32> = scales.iter().chain(mins).map(|&v| i32::from(v)).collect();
+            check(
+                KFormat::Q2K,
+                &weight,
+                oracle(KFormat::Q2K, &weight, q, &params, &activation),
+            );
+        }
         for (q, scales, mins) in &q4_cases {
             let weight = encode_q4_k(0.75, 0.375, *scales, *mins, q);
             let params: Vec<i32> = scales.iter().chain(mins).map(|&v| i32::from(v)).collect();
@@ -210,6 +257,29 @@ fn extreme_blocks_match_independent_integer_oracle_on_every_dispatch() {
             );
         }
     }
+}
+
+#[test]
+fn q2_k_accumulates_weight_blocks_in_k_order() {
+    let (codes, scales, minimums) = ([3; QK_K], [15; 16], [0; 16]);
+    let weight = encode_q2_k(0.75, 0.375, scales, minimums, &codes);
+    let params: [i32; 32] = core::array::from_fn(|i| if i < 16 { 15 } else { 0 });
+    let values = [1e20, 1., -1e20].map(|value| [value; QK_K]).concat();
+    let activation = quantized(&values);
+    let block = |i: usize| {
+        oracle(
+            KFormat::Q2K,
+            &weight,
+            &codes,
+            &params,
+            &activation[i * ACTIVATION_BYTES..][..ACTIVATION_BYTES],
+        )
+    };
+    let (a, b, c) = (block(0), block(1), block(2));
+    let expected = a + b + c;
+    assert_ne!(expected, (a + c) + b, "fixture must detect reordering");
+    let actual = KFormat::Q2K.row_dot()(&weight.repeat(3), &activation);
+    assert_eq!(actual.to_bits(), expected.to_bits());
 }
 
 #[test]
@@ -263,7 +333,7 @@ fn quantization_matches_ggml_q8_k_reference() {
 
 #[test]
 fn integer_dots_match_decoded_reference_and_avx2_is_bit_identical() {
-    for format in [KFormat::Q4K, KFormat::Q5K, KFormat::Q6K] {
+    for format in [KFormat::Q2K, KFormat::Q4K, KFormat::Q5K, KFormat::Q6K] {
         for (seed, blocks) in [(1, 1), (2, 3), (3, 8)] {
             let weights = weight_blocks(format, blocks, seed);
             let mut rng = Lcg(seed + 100);
@@ -307,7 +377,7 @@ fn projection_handles_rows_bias_partial_k_and_rejects_non_finite() {
 
 #[test]
 fn tiled_dots_are_bit_identical_to_single_row_dots() {
-    for format in [KFormat::Q4K, KFormat::Q6K] {
+    for format in [KFormat::Q2K, KFormat::Q4K, KFormat::Q6K] {
         for (seed, blocks) in [(11, 1), (12, 3), (13, 8)] {
             let stride = blocks * format.bytes();
             let weights = weight_blocks(format, TILE * blocks, seed);
@@ -336,8 +406,9 @@ fn projection_handles_rows_bias_partial_k_and_rejects_non_finite_body() {
     use super::super::{ActivationArithmetic, PackedProjectionPlan};
     let (rows, k, n) = (3usize, 300usize, 11usize);
     let blocks = k.div_ceil(QK_K);
-    for format in [KFormat::Q4K, KFormat::Q5K, KFormat::Q6K] {
+    for format in [KFormat::Q2K, KFormat::Q4K, KFormat::Q5K, KFormat::Q6K] {
         let block_format = match format {
+            KFormat::Q2K => BlockFormat::parse_projection(Format::Q2K.name()).unwrap(),
             KFormat::Q4K => BlockFormat::Onnx(Format::Q4K),
             KFormat::Q5K => BlockFormat::Q5K,
             KFormat::Q6K => BlockFormat::Q6K,
@@ -350,7 +421,7 @@ fn projection_handles_rows_bias_partial_k_and_rejects_non_finite_body() {
         let plan = PackedProjectionPlan::for_current_pool(ActivationArithmetic::Q8K);
         let layout = plan.layout(rows, k, n).unwrap();
         let mut backing = vec![91f32; layout.bytes() / 4];
-        let mut actual = vec![37f32; rows * n];
+        let mut actual = vec![f32::NAN; rows * n];
         let mut scratch =
             super::super::super::decoded_projection::ProjectionScratch::test_binding(&mut backing);
         plan.project(

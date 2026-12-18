@@ -10,6 +10,7 @@ use nxrt_ep_api::{
     resources::ExecutionResources,
 };
 use nxrt_ep_cpu::CpuExecutionProvider;
+use nxrt_ep_ops::tensor_metadata::TensorMetadataQuery;
 use nxrt_ir::{DataType, DeviceId, DeviceType, Node, Shape, TensorLayout, as_static_shape};
 
 #[path = "operators/affine_grid.rs"]
@@ -854,8 +855,9 @@ struct BroadcastShape {
     output: Vec<usize>,
 }
 
-fn broadcast_shape(shapes: &[Vec<usize>]) -> Option<BroadcastShape> {
+fn broadcast_shape(shapes: &[impl AsRef<[usize]>]) -> Option<BroadcastShape> {
     let [lhs, rhs] = shapes else { return None };
+    let (lhs, rhs) = (lhs.as_ref(), rhs.as_ref());
     if lhs == rhs {
         // Preserve the original flat layout for equal-shaped binaries, including
         // ONNX ranks beyond the four-dimensional Drift broadcast geometry.
@@ -865,7 +867,7 @@ fn broadcast_shape(shapes: &[Vec<usize>]) -> Option<BroadcastShape> {
             left: flat,
             right: flat,
             output_bhwc: flat,
-            output: lhs.clone(),
+            output: lhs.to_vec(),
         });
     }
     let rank = lhs.len().max(rhs.len());
@@ -1100,6 +1102,11 @@ impl ExecutionProvider for DriftProvider {
                 region::is_region(node)
                     || region::is_cast_view(node)
                     || elementwise::claims_sigmoid_mul(node, graph)
+                    || elementwise::claims_narrow_add(
+                        node,
+                        graph,
+                        graph.effective_opset(node).unwrap_or(0),
+                    )
                     || causal_conv::claims_dilated(node, graph)
                     || fused_matmul::claims_onnx_matrix_product(graph, node)
                     || nonzero::claims(node, graph, graph.effective_opset(node).unwrap_or(0))
@@ -1260,6 +1267,16 @@ impl ExecutionProvider for DriftProvider {
                 slot,
             ));
         }
+        // Graph-backed dispatch invokes the kernel's checked metadata sizing
+        // instead of the generic ONNX broadcast shape rule.
+        if elementwise::claims_narrow_add(request.node, request.graph, opset) {
+            return Ok(elementwise::prepare(
+                Arc::clone(&self.backend),
+                request.node.op_type.clone(),
+                ADD_CODE,
+                2,
+            ));
+        }
         if region::is_cast_view(request.node) {
             let [Some(input)] = request.node.inputs() else {
                 return Err(EpError::KernelFailed(
@@ -1292,12 +1309,18 @@ impl ExecutionProvider for DriftProvider {
         opset: u64,
         shapes: &[Shape],
         dtypes: &[DataType],
-        layouts: &[TensorLayout],
+        _layouts: &[TensorLayout],
     ) -> KernelMatch {
         // These operators only inspect tensor descriptors. Keep their work
         // in the Session's host metadata path without moving activation data.
-        if metadata_op(node, opset) {
-            return self.host.supports_op(node, opset, shapes, dtypes, layouts);
+        if TensorMetadataQuery::for_node(node, opset).is_some() {
+            return KernelMatch::Supported {
+                workspace_planning: WorkspacePlanning::None,
+                cost: nxrt_ep_api::Cost::ZERO
+                    .with_bytes_moved(nxrt_ep_api::structural_input_bytes(shapes, dtypes)),
+                required_input_layouts: None,
+                output_layouts: vec![TensorLayout::contiguous()],
+            };
         }
         if multi_head_attention::matches(node, opset) {
             if !multi_head_attention::admits(node, opset, shapes, dtypes) {
@@ -1787,16 +1810,23 @@ impl ExecutionProvider for DriftProvider {
                 output_layouts: vec![TensorLayout::contiguous()],
             };
         }
-        if let Some(kind) = matrix_ops::Kind::of(node, opset) {
-            if let Err(error) = kind.admit(node, shapes, dtypes) {
-                return KernelMatch::unsupported(error.to_string());
+        match matrix_ops::Spec::resolve(node, opset) {
+            Ok(Some(spec)) => {
+                if let Err(error) = spec.admit(shapes, dtypes) {
+                    return KernelMatch::unsupported(error.to_string());
+                }
+                return KernelMatch::Supported {
+                    workspace_planning: WorkspacePlanning::Metadata,
+                    cost: nxrt_ep_api::Cost::ZERO,
+                    required_input_layouts: Some(vec![
+                        TensorLayout::contiguous();
+                        node.inputs().len()
+                    ]),
+                    output_layouts: vec![TensorLayout::contiguous()],
+                };
             }
-            return KernelMatch::Supported {
-                workspace_planning: WorkspacePlanning::Metadata,
-                cost: nxrt_ep_api::Cost::ZERO,
-                required_input_layouts: Some(vec![TensorLayout::contiguous(); node.inputs().len()]),
-                output_layouts: vec![TensorLayout::contiguous()],
-            };
+            Ok(None) => {}
+            Err(error) => return KernelMatch::unsupported(error.to_string()),
         }
         if let Some(config) = attention_vjp::config(node, opset) {
             if let Err(error) = attention_vjp::admit(&config, node, shapes, dtypes) {
@@ -2382,8 +2412,8 @@ impl ExecutionProvider for DriftProvider {
                 self.host.get_kernel(node, shapes, opset).ok(),
             ));
         }
-        if metadata_op(node, opset) {
-            return self.host.get_kernel(node, shapes, opset);
+        if let Some(query) = TensorMetadataQuery::for_node(node, opset) {
+            return Ok(Box::new(query));
         }
         if linear_attention::matches(node, opset) {
             return Ok(
@@ -2432,10 +2462,7 @@ impl ExecutionProvider for DriftProvider {
             return Ok(dropout.prepare(Arc::clone(&self.backend)));
         }
         if range::matches(node, opset, shapes) {
-            return Ok(range::prepare(
-                Arc::clone(&self.backend),
-                self.host.get_kernel(node, shapes, opset)?,
-            ));
+            return Ok(range::prepare(Arc::clone(&self.backend)));
         }
         if nxrt_ep_api::rnn::CellKind::from_node(node).is_some() {
             return recurrent::prepare(node, Arc::clone(&self.backend));
@@ -2556,8 +2583,8 @@ impl ExecutionProvider for DriftProvider {
         if node.is_default_domain() && node.op_type == tfidf::OP && opset >= 9 {
             return tfidf::prepare(node, Arc::clone(&self.backend));
         }
-        if let Some(kind) = matrix_ops::Kind::of(node, opset) {
-            return kind.prepare(node, Arc::clone(&self.backend));
+        if let Some(spec) = matrix_ops::Spec::resolve(node, opset)? {
+            return Ok(spec.prepare(Arc::clone(&self.backend)));
         }
         if let Some(config) = attention_vjp::config(node, opset) {
             return Ok(attention_vjp::prepare(
@@ -2713,7 +2740,6 @@ impl ExecutionProvider for DriftProvider {
             return Ok(Box::new(RepeatKernel {
                 tile: is_tile(node, opset),
                 backend: Arc::clone(&self.backend),
-                host: self.host.get_kernel(node, shapes, opset)?,
                 compiled: Mutex::new(None),
             }));
         }
@@ -2923,11 +2949,7 @@ impl ExecutionProvider for DriftProvider {
             // A small integer vector (such as Shape output) already lives in
             // host memory. Copying at most 64 words there avoids a synchronous
             // device round trip for a metadata-sized operation.
-            let host_lookup = if matches!(shapes[0].as_slice(), [0..=64]) && shape.indices <= 64 {
-                Some(self.host.get_kernel(node, shapes, opset)?)
-            } else {
-                None
-            };
+            let host_lookup = matches!(shapes[0].as_slice(), [0..=64]) && shape.indices <= 64;
             return Ok(Box::new(GatherKernel {
                 backend: Arc::clone(&self.backend),
                 compiled: Mutex::new(None),
@@ -2950,7 +2972,7 @@ impl ExecutionProvider for DriftProvider {
                     shape,
                     input_shapes: shapes.to_vec(),
                     immutable_table: false,
-                    host_lookup: None,
+                    host_lookup: false,
                 }))
             }));
         }
@@ -3037,34 +3059,43 @@ impl ExecutionProvider for DriftProvider {
     }
 
     fn allocate(&self, size: usize, alignment: usize) -> Result<DeviceBuffer> {
-        self.host.allocate(size, alignment)
+        // SAFETY: The Host leaf shares this exact CPU context, which also
+        // receives raw buffers back through deallocate with their layouts.
+        unsafe {
+            nxrt_ep_api::host_buffer::allocate(
+                self.host.raw_host_allocator().as_ref(),
+                self.device_id(),
+                size,
+                alignment,
+            )
+        }
     }
     fn deallocate(&self, buffer: DeviceBuffer) -> Result<()> {
-        self.host.deallocate(buffer)
+        if buffer.is_bound() {
+            return self.host.deallocate(buffer);
+        }
+        // SAFETY: the Host leaf shares the allocating context, and Drift
+        // completes execution synchronously before a buffer is retired.
+        unsafe {
+            nxrt_ep_api::host_buffer::release_raw(
+                self.host.raw_host_allocator(),
+                self.device_id(),
+                buffer,
+            )
+        }
     }
     fn copy(&self, src: &DeviceBuffer, dst: &mut DeviceBuffer, size: usize) -> Result<()> {
-        self.host.copy(src, dst, size)
+        // SAFETY: Drift's public buffers are Host storage and its kernels
+        // complete before returning. Device-private buffers do not enter here.
+        unsafe { dst.copy_from_host_buffer(self.device_id(), src, size) }
     }
     fn copy_async(&self, src: &DeviceBuffer, dst: &mut DeviceBuffer, size: usize) -> Result<Fence> {
-        self.host.copy_async(src, dst, size)
+        self.copy(src, dst, size)?;
+        Ok(Fence::default())
     }
     fn sync(&self) -> Result<()> {
         Ok(())
     }
-}
-
-fn metadata_op(node: &Node, opset: u64) -> bool {
-    node.is_default_domain()
-        && opset >= 1
-        && matches!(node.inputs(), [Some(_)])
-        && matches!(node.outputs(), [Some(_)])
-        && match node.op_type.as_str() {
-            "Shape" => node.attributes.iter().all(|(name, value)| {
-                opset >= 15 && matches!(name.as_str(), "start" | "end") && value.as_int().is_some()
-            }),
-            "Size" => node.attributes.is_empty(),
-            _ => false,
-        }
 }
 
 struct DeviceGraph {

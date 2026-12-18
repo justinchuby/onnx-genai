@@ -10,6 +10,7 @@ use std::{
 };
 
 use nxrt_engine::{GenerateConstraint, ToolCallPolicy};
+use nxrt_metadata::tool_protocol::object_argument_schema;
 use nxrt_metadata::{
     MAX_TOOL_CALL_ID_BYTES, MAX_TOOL_CALLS, MAX_TOOL_NAME_BYTES, MAX_TOOL_PAYLOAD_BYTES,
     ToolProtocol as ParsedToolProtocol, ToolProtocolDeclaration, resolve_tool_protocol,
@@ -655,30 +656,6 @@ fn render_request(
         tools_json,
         fallback_prefix,
     })
-}
-
-/// Both registered model protocols require object arguments. Constrain that
-/// domain without relocating the supplied schema or its root definitions/refs.
-pub(crate) fn object_argument_schema(
-    schema: Option<&serde_json::Value>,
-) -> Result<serde_json::Value, ToolProtocolError> {
-    use serde_json::{Value, json};
-    let domain = json!({"type":"object"});
-    match schema {
-        None | Some(Value::Null | Value::Bool(true)) => Ok(domain),
-        Some(Value::Bool(false)) => Ok(Value::Bool(false)),
-        Some(Value::Object(original)) => {
-            let mut object = original.clone();
-            let needs_domain = !matches!(object.get("type"), Some(Value::String(kind)) if kind == "object");
-            match object.get_mut("allOf") {
-                Some(Value::Array(terms)) => { if needs_domain { terms.push(domain); } }
-                Some(_) => return Err(ToolProtocolError("tool parameters.allOf must be an array of schemas; supply a valid JSON Schema object or boolean".into())),
-                None => { if needs_domain { object.insert("allOf".into(), json!([domain])); } }
-            }
-            Ok(Value::Object(object))
-        }
-        Some(_) => Err(ToolProtocolError("tool parameters must be a JSON Schema object or boolean; omit it (or use null) for unconstrained object arguments".into())),
-    }
 }
 
 fn forced_tool_choice_schemas(

@@ -1,5 +1,6 @@
 //! Bounded llama-server INI syntax and explicit option provenance.
 use anyhow::{Context, ensure};
+use nxrt_model_io::gguf_source::{GgufSourceFiles, GgufSourceSelection};
 use std::{
     collections::BTreeMap,
     io::Read,
@@ -165,7 +166,7 @@ pub(crate) struct ModelPresets {
 /// A selected immutable Hub artifact default, distinct from an operator override.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum SourceMmproj {
-    Files(nxrt_engine::GgufSourceFiles),
+    Files(GgufSourceFiles),
     Unsupported(String),
 }
 /// Resolved per-model runtime policy from a startup preset. Memory budgets stay
@@ -176,7 +177,7 @@ pub struct ModelPresetRuntime {
     pub(crate) mmproj: Option<std::path::PathBuf>,
     pub(crate) mmproj_auto: Option<bool>,
     pub(crate) source_mmproj: Option<SourceMmproj>,
-    pub(crate) source_primary: Option<nxrt_engine::GgufSourceSelection>,
+    pub(crate) source_primary: Option<GgufSourceSelection>,
     pub(crate) origins: BTreeMap<String, OptionOrigin>,
     pub(crate) warmup: bool,
     pub(crate) backend: Option<nxrt_engine::EngineDecodeBackend>,
@@ -264,12 +265,10 @@ fn resolve_output_callbacks(
 impl ModelPresetRuntime {
     pub(crate) fn resolved_mmproj(
         &self,
-        explicit_global: Option<&nxrt_engine::GgufSourceSelection>,
-    ) -> anyhow::Result<Option<nxrt_engine::GgufSourceSelection>> {
+        explicit_global: Option<&GgufSourceSelection>,
+    ) -> anyhow::Result<Option<GgufSourceSelection>> {
         if let Some(path) = self.mmproj.as_ref() {
-            return Ok(Some(nxrt_engine::GgufSourceSelection::Discover(
-                path.clone(),
-            )));
+            return Ok(Some(GgufSourceSelection::Discover(path.clone())));
         }
         if let Some(source) = explicit_global {
             return Ok(Some(source.clone()));
@@ -279,9 +278,7 @@ impl ModelPresetRuntime {
         }
         match &self.source_mmproj {
             None => Ok(None),
-            Some(SourceMmproj::Files(files)) => {
-                Ok(Some(nxrt_engine::GgufSourceSelection::Exact(files.clone())))
-            }
+            Some(SourceMmproj::Files(files)) => Ok(Some(GgufSourceSelection::Exact(files.clone()))),
             Some(SourceMmproj::Unsupported(reason)) => anyhow::bail!("{reason}"),
         }
     }
@@ -1297,29 +1294,21 @@ mod mmproj_source_policy_tests {
         let mut runtime = ModelPresetRuntime::catalog_defaults(&options).unwrap();
         assert_eq!(runtime.mmproj_auto, Some(false));
         runtime.source_mmproj = Some(SourceMmproj::Files(
-            nxrt_engine::GgufSourceFiles::new(vec!["actual-cache/mmproj.gguf".into()]).unwrap(),
+            GgufSourceFiles::new(vec!["actual-cache/mmproj.gguf".into()]).unwrap(),
         ));
         assert_eq!(runtime.resolved_mmproj(None).unwrap(), None);
         assert_eq!(
             runtime
-                .resolved_mmproj(Some(&nxrt_engine::GgufSourceSelection::Discover(
-                    "operator.gguf".into()
-                )))
+                .resolved_mmproj(Some(&GgufSourceSelection::Discover("operator.gguf".into())))
                 .unwrap(),
-            Some(nxrt_engine::GgufSourceSelection::Discover(
-                "operator.gguf".into()
-            ))
+            Some(GgufSourceSelection::Discover("operator.gguf".into()))
         );
         runtime.mmproj = Some("per-model.gguf".into());
         assert_eq!(
             runtime
-                .resolved_mmproj(Some(&nxrt_engine::GgufSourceSelection::Discover(
-                    "operator.gguf".into()
-                )))
+                .resolved_mmproj(Some(&GgufSourceSelection::Discover("operator.gguf".into())))
                 .unwrap(),
-            Some(nxrt_engine::GgufSourceSelection::Discover(
-                "per-model.gguf".into()
-            ))
+            Some(GgufSourceSelection::Discover("per-model.gguf".into()))
         );
     }
 }

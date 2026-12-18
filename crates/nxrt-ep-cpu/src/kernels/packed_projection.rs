@@ -116,6 +116,7 @@ pub(super) mod q8_k_rows8 {
     ) -> Option<usize> {
         match arithmetic {
             ActivationArithmetic::Q8K => match q8_k::KFormat::from_format(format).ok()? {
+                q8_k::KFormat::Q2K => None,
                 q8_k::KFormat::Q4K => (n >= q8_k::ROWS8 && k != 0)
                     .then(|| q8_k::q4_k_rows8_bytes(k, n))
                     .flatten(),
@@ -139,6 +140,9 @@ pub(super) mod q8_k_rows8 {
     ) -> Result<()> {
         match arithmetic {
             ActivationArithmetic::Q8K => match q8_k::KFormat::from_format(format)? {
+                q8_k::KFormat::Q2K => Err(error(
+                    "gguf:q2_k has no rows8 repack; supply the original packed Q2_K blocks",
+                )),
                 q8_k::KFormat::Q4K => q8_k::repack_q4_k_rows8(packed, k, n, target),
                 q8_k::KFormat::Q5K => q5_k_rows8::repack_q5_k_rows8(packed, k, n, target),
                 q8_k::KFormat::Q6K => q6_k_rows8::repack_q6_k_rows8(packed, k, n, target),

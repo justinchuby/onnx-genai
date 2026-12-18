@@ -77,7 +77,7 @@ impl Model {
             }
         }
         let fallback = if super::incomplete_byte_fallback(&model) {
-            let fallback = PartialBytes::new(&model)?;
+            let fallback = PartialBytes::new(&mut model)?;
             model["byte_fallback"] = false.into();
             fallback.map(Box::new)
         } else {
@@ -234,6 +234,16 @@ impl Extended {
             raw: false,
         })
     }
+    pub(super) fn semantics_revision(&self) -> Option<&'static str> {
+        match self.model.as_ref() {
+            Model::Packed {
+                fallback: Some(table),
+                ..
+            } if table.ignore_merges => Some("nxrt.partial-bpe.whole-word.v1"),
+            _ => None,
+        }
+    }
+
     pub fn gguf_model(&self) -> Option<&GgufModel> {
         if let Model::Gguf(m) = self.model.as_ref() {
             Some(m)
@@ -504,12 +514,17 @@ fn truncate(
     }
     let left = match params.strategy {
         _ if limit == 0 => 0,
-        OnlyFirst => limit
-            .checked_sub(y)
-            .ok_or("tokenizer truncation cannot shorten only the first sequence")?,
-        OnlySecond if x <= limit && b.is_some() => x,
-        LongestFirst => x.min((limit / 2).max(limit.saturating_sub(y))),
-        _ => return Err("tokenizer truncation cannot shorten the requested sequence".into()),
+        OnlyFirst if y < limit => limit - y,
+        OnlySecond if x < limit && b.is_some() => x,
+        // The shorter sequence gets at most half the budget. On a tie,
+        // upstream gives the odd token to the second sequence.
+        LongestFirst if x > y => limit - y.min(limit / 2),
+        LongestFirst => x.min(limit / 2),
+        OnlySecond if b.is_none() => return Err("OnlySecond truncation requires a second sequence; supply a pair or use LongestFirst".into()),
+        _ => return Err(format!(
+            "tokenizer {:?} truncation would remove the entire selected sequence or more (lengths {x}, {y}, budget {limit}); increase max_length or use LongestFirst",
+            params.strategy,
+        ).into()),
     };
     let trim = |ids: &mut Vec<u32>, keep: usize| {
         if matches!(params.direction, tokenizers::TruncationDirection::Left) {
@@ -530,12 +545,13 @@ fn truncate(
 // model, and no synthetic row may escape into an encoding.
 struct PartialBytes {
     merge: tokenizers::Tokenizer,
+    ignore_merges: bool,
     present: [bool; 256],
     affixed: bool,
 }
 
 impl PartialBytes {
-    fn new(model: &Value) -> Result<Option<Self>> {
+    fn new(model: &mut Value) -> Result<Option<Self>> {
         let mut complete = model.clone();
         let vocab = complete["vocab"]
             .as_object_mut()
@@ -551,8 +567,16 @@ impl PartialBytes {
         if !present.contains(&true) {
             return Ok(None);
         }
+        // Exact vocabulary hits apply to the original whole word only. Never
+        // fold a synthetic byte spelling or a run split at an unknown scalar.
+        let ignore_merges = model["ignore_merges"] == true;
+        if ignore_merges {
+            model["ignore_merges"] = false.into();
+            complete["ignore_merges"] = false.into();
+        }
         Ok(Some(Self {
             merge: crate::tokenizer::model_encoder(complete)?,
+            ignore_merges,
             present,
             affixed: ["continuing_subword_prefix", "end_of_word_suffix"]
                 .iter()
@@ -567,6 +591,12 @@ impl PartialBytes {
         opts: &tokenizers::EncodeOptions,
         out: &mut Vec<tokenizers::Token>,
     ) -> Result<()> {
+        if self.ignore_merges
+            && let Some(id) = core.token_to_id(text)
+        {
+            out.push(id.into());
+            return Ok(());
+        }
         let original_len = core.get_vocab_size(false);
         self.merge.encode_into(text, opts, out)?;
         if out.iter().all(|id| (id.id() as usize) < original_len) {

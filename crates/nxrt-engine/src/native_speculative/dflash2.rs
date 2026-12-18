@@ -318,7 +318,8 @@ impl DFlash2Runner {
         let mapping = governor.mapping_admission();
         let control = crate::ModelLoadControl::uncancelled();
 
-        let dflash_selection = crate::GgufSourceSelection::Discover(path.to_path_buf());
+        let dflash_selection =
+            nxrt_model_io::gguf_source::GgufSourceSelection::Discover(path.to_path_buf());
         let dflash_sources = crate::engine::gguf_sources::admit(
             &dflash_selection,
             &mapping,

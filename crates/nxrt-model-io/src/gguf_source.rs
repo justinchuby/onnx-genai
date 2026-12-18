@@ -1,7 +1,7 @@
-//! Explicit complete GGUF role selection; decoder and companion are distinct roles.
+//! Complete GGUF source role identity; decoder and companion are distinct roles.
 use std::path::{Path, PathBuf};
-/// A nonempty exact member list. Header split numbering remains authoritative;
-/// caller order does not select metadata authority or reinterpret offsets.
+/// A nonempty, ordered list of distinct member paths. Header split numbering
+/// remains authoritative for metadata and weight offsets.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GgufSourceFiles {
     members: Vec<PathBuf>,
@@ -37,15 +37,16 @@ impl GgufSourceSelection {
     pub fn exact(members: Vec<PathBuf>) -> anyhow::Result<Self> {
         Ok(Self::Exact(GgufSourceFiles::new(members)?))
     }
-    /// Display/authority anchor only. Execution of Exact always consumes all members.
+    /// Path to display or associate with the role. This does not select the
+    /// metadata member or replace the complete list for an exact role.
     pub fn anchor(&self) -> &Path {
         match self {
             Self::Discover(p) => p,
             Self::Exact(files) => &files.members[0],
         }
     }
-    #[cfg(feature = "native-backend")]
-    pub(crate) fn absolute(&self) -> anyhow::Result<Self> {
+    /// Resolve members against the current directory without opening files.
+    pub fn absolute(&self) -> anyhow::Result<Self> {
         Ok(match self {
             Self::Discover(p) => Self::Discover(std::path::absolute(p)?),
             Self::Exact(files) => Self::exact(
@@ -64,13 +65,17 @@ mod tests {
     use super::*;
     #[test]
     fn gguf_exact_selection_requires_nonempty_unique_role_without_requiring_filenames() {
-        assert!(GgufSourceSelection::exact(vec![]).is_err());
-        assert!(GgufSourceSelection::exact(vec!["same".into(), "same".into()]).is_err());
-        let source =
-            GgufSourceSelection::exact(vec!["metadata".into(), "weights-second".into()]).unwrap();
+        let empty = GgufSourceSelection::exact(vec![]).unwrap_err();
+        assert!(empty.to_string().contains("metadata-only member zero"));
+        let duplicate = GgufSourceSelection::exact(vec!["same".into(), "same".into()]).unwrap_err();
+        assert!(duplicate.to_string().contains("repeats 'same'"));
+
+        let members = vec![PathBuf::from("weights-second"), PathBuf::from("metadata")];
+        let source = GgufSourceSelection::exact(members.clone()).unwrap();
+        assert_eq!(source.anchor(), members[0]);
         let GgufSourceSelection::Exact(files) = source else {
             panic!("exact selection")
         };
-        assert_eq!(files.members().len(), 2);
+        assert_eq!(files.members(), members);
     }
 }

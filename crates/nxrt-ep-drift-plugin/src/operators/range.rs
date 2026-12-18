@@ -2,11 +2,10 @@
 
 use std::sync::{Arc, Mutex};
 
+use nxrt_ep_api::tensor::host::write_dense_bytes;
 use nxrt_ep_api::{EpError, Kernel, Result, TensorMut, TensorView};
-use nxrt_ir::{
-    DataType, Node,
-    range::{float32_len, integer_len},
-};
+use nxrt_ep_ops::range::integer_values;
+use nxrt_ir::{DataType, Node, range::float32_len};
 
 use super::{Backend, DeviceGraph, diagnostic, region::builder};
 
@@ -30,18 +29,55 @@ pub(super) fn supports(dtypes: &[DataType]) -> bool {
         if start == limit && limit == delta)
 }
 
-pub(super) fn prepare(backend: Arc<Backend>, host: Box<dyn Kernel>) -> Box<dyn Kernel> {
+pub(super) fn prepare(backend: Arc<Backend>) -> Box<dyn Kernel> {
     Box::new(RangeKernel {
         backend,
-        host,
         compiled: Mutex::new(None),
     })
 }
 
 struct RangeKernel {
     backend: Arc<Backend>,
-    host: Box<dyn Kernel>,
     compiled: Mutex<Option<(Geometry, DeviceGraph)>>,
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+#[ignore = "requires the native Drift Metal backend"]
+fn metal_integer_range_keeps_the_host_cutoff() -> anyhow::Result<()> {
+    use nxrt_ep_api::{DeviceId, DevicePtr, DevicePtrMut};
+    let path = std::env::var_os(crate::BACKEND_PATH)
+        .ok_or_else(|| anyhow::anyhow!("select the native Drift Metal backend"))?;
+    let kernel = RangeKernel {
+        backend: Arc::new(Backend::load(std::path::Path::new(&path))?),
+        compiled: Mutex::new(None),
+    };
+    let input = |value: &i64| {
+        TensorView::new(
+            DevicePtr(std::ptr::from_ref(value).cast()),
+            DataType::Int64,
+            &[],
+            &[],
+            DeviceId::cpu(),
+        )
+    };
+    for (limit, compiled) in [(1024_i64, false), (1025, true)] {
+        let count = limit as usize;
+        let mut output = vec![i64::MIN; count];
+        kernel.execute(
+            &[input(&0), input(&limit), input(&1)],
+            &mut [TensorMut::new(
+                DevicePtrMut(output.as_mut_ptr().cast()),
+                DataType::Int64,
+                &[count],
+                &[1],
+                DeviceId::cpu(),
+            )],
+        )?;
+        assert_eq!(kernel.compiled.lock().unwrap().is_some(), compiled);
+        assert!(output.into_iter().eq(0..limit));
+    }
+    Ok(())
 }
 
 impl Kernel for RangeKernel {
@@ -66,7 +102,8 @@ impl Kernel for RangeKernel {
         for input in inputs {
             input.validate()?;
         }
-        let (count, mode, parameters) = if start.dtype == DataType::Float32 {
+        let range_error = |reason: &str| EpError::KernelFailed(reason.into());
+        let (count, mode, parameters, integer) = if start.dtype == DataType::Float32 {
             let read = |input: &TensorView| {
                 // SAFETY: each validated host scalar has its full element backing.
                 unsafe { input.data_ptr::<f32>().read_unaligned() }
@@ -76,9 +113,10 @@ impl Kernel for RangeKernel {
                 return Err(failure("start, limit and delta must be finite FP32 values"));
             }
             (
-                float32_len(start, limit, delta),
+                float32_len(start, limit, delta).map_err(range_error)?,
                 0,
                 [start.to_bits(), 0, delta.to_bits(), 0],
+                None,
             )
         } else {
             let wide = start.dtype == DataType::Int64;
@@ -93,8 +131,9 @@ impl Kernel for RangeKernel {
                 }
             };
             let (start, limit, delta) = (read(start), read(limit), read(delta));
+            let sequence = integer_values(start, limit, delta).map_err(range_error)?;
             (
-                integer_len(start, limit, delta),
+                sequence.len(),
                 if wide { 2 } else { 1 },
                 [
                     start as u32,
@@ -102,9 +141,9 @@ impl Kernel for RangeKernel {
                     delta as u32,
                     (delta >> 32) as u32,
                 ],
+                Some(sequence),
             )
         };
-        let count = count.map_err(|reason| EpError::KernelFailed(reason.into()))?;
         if output.shape != [count] {
             return Err(failure(&format!(
                 "expected output shape [{count}], got {:?}",
@@ -118,8 +157,20 @@ impl Kernel for RangeKernel {
         // Small integer sequences already have host scalar inputs and can
         // become shape or index metadata without a device round trip.
         const MAX_HOST_RANGE_ELEMENTS: usize = 1024;
-        if mode != 0 && count <= MAX_HOST_RANGE_ELEMENTS {
-            return self.host.execute(inputs, std::slice::from_mut(output));
+        if let Some(sequence) = integer
+            && count <= MAX_HOST_RANGE_ELEMENTS
+        {
+            let width = output.dtype.byte_size();
+            let mut bytes = Vec::new();
+            bytes.try_reserve_exact(count * width).map_err(|error| {
+                EpError::KernelFailed(format!(
+                    "ML Drift Range: cannot stage {count} host elements: {error}; shorten the range"
+                ))
+            })?;
+            for value in sequence {
+                bytes.extend_from_slice(&value.to_le_bytes()[..width]);
+            }
+            return write_dense_bytes(output, &bytes);
         }
         let count = i32::try_from(count)
             .ok()

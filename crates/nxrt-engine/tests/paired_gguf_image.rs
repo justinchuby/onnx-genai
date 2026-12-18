@@ -5,6 +5,7 @@ use nxrt_engine::{
     NativeDecodeDevice,
     pipeline::{GenerationBoundary, GenerationControl},
 };
+use nxrt_model_io::gguf_source::GgufSourceSelection;
 use nxrt_scheduler::{ResourceLimit, ResourceLimits};
 use std::sync::Arc;
 // Shared source writer includes scalar helpers unused by this media test.
@@ -83,9 +84,7 @@ fn paired_original_gguf_image_executes_full_chain_changes_scores_and_cancel_retr
     std::fs::write(&decoder, &source)?;
     std::fs::write(&projector, clip)?;
     let config = EngineConfig {
-        mmproj: Some(nxrt_engine::GgufSourceSelection::Discover(
-            projector.clone(),
-        )),
+        mmproj: Some(GgufSourceSelection::Discover(projector.clone())),
         decode_backend: EngineDecodeBackend::Native,
         native_device: Some(NativeDecodeDevice::Cpu),
         limits: ResourceLimits {
@@ -237,7 +236,7 @@ fn paired_public_image_request_rejects_a_full_physical_context_before_forward() 
     let engine = Engine::from_dir(
         &decoder,
         EngineConfig {
-            mmproj: Some(nxrt_engine::GgufSourceSelection::Discover(projector)),
+            mmproj: Some(GgufSourceSelection::Discover(projector)),
             decode_backend: EngineDecodeBackend::Native,
             native_device: Some(NativeDecodeDevice::Cpu),
             ..Default::default()

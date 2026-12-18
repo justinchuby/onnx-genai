@@ -1,4 +1,4 @@
-//! Pure metadata data-movement ops: `Flatten`, `Squeeze`, `Size`, and `Trilu`
+//! Data-movement ops: `Flatten`, `Squeeze`, and `Trilu`
 //! (`docs/architecture/ORT2.md` §4.4).
 //!
 //! `Flatten` and `Squeeze` only change a tensor's *shape*, never its row-major
@@ -7,9 +7,6 @@
 //! bytes, including packed elements. `Squeeze` also validates its actual axes
 //! and unit extents before copying: equal element counts alone are insufficient
 //! when a retained dimension is zero.
-//!
-//! `Size` reports the input's total element count as a rank-0 `int64` scalar; it
-//! reads only shape metadata and is dtype-agnostic on its input.
 
 use std::mem::MaybeUninit;
 #[cfg(test)]
@@ -24,7 +21,7 @@ use super::{
     check_arity, checked_dense_byte_len, elem_size, to_dense_bytes, to_dense_i64,
     view_may_overlap_output, write_dense_bytes,
 };
-use crate::dtype::{output_direct_write_eligible_typed, validate_host_output, write_dense};
+use crate::dtype::validate_host_output;
 
 #[cfg(not(miri))]
 const MIN_PARALLEL_TRILU_BYTES: usize = 64 * 1024;
@@ -424,71 +421,6 @@ impl Kernel for SqueezeKernel {
     }
 }
 
-/// Stateless `Size` kernel: input element count as a rank-0 `int64` scalar.
-pub struct SizeKernel;
-
-/// Factory for [`SizeKernel`] (no attributes).
-pub struct SizeFactory;
-
-impl KernelFactory for SizeFactory {
-    fn create(&self, _node: &Node, _shapes: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
-        Ok(Box::new(SizeKernel))
-    }
-}
-
-impl Kernel for SizeKernel {
-    fn uses_workspace(&self) -> bool {
-        false
-    }
-
-    fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
-        check_arity("Size", inputs, outputs, 1, 1, 1)?;
-        // `Size` reads only `inputs[0].shape` metadata, so `inputs[0]` may live on
-        // any device while `outputs[0]` must be valid host-accessible scalar Int64 storage.
-        inputs[0].validate()?;
-        validate_host_output("Size", &outputs[0])?;
-        if outputs[0].dtype != DataType::Int64 {
-            return Err(EpError::KernelFailed(format!(
-                "Size: output must be Int64, got {:?}. WHY: ONNX Size yields an int64 scalar. \
-                 HOW: allocate the output as Int64.",
-                outputs[0].dtype
-            )));
-        }
-        if !outputs[0].shape.is_empty() {
-            return Err(EpError::KernelFailed(format!(
-                "Size: output must be a rank-0 scalar, got shape {:?}",
-                outputs[0].shape
-            )));
-        }
-        let count = checked_numel(inputs[0].shape).ok_or_else(|| {
-            EpError::KernelFailed(format!(
-                "Size: element count overflows usize for shape {:?}",
-                inputs[0].shape
-            ))
-        })?;
-        let n = i64::try_from(count).map_err(|_| {
-            EpError::KernelFailed(format!(
-                "Size: element count {count} exceeds i64::MAX for shape {:?}",
-                inputs[0].shape
-            ))
-        })?;
-        if output_direct_write_eligible_typed::<i64>(&outputs[0], 1, &[]) {
-            // SAFETY: validated aligned contiguous host Int64 scalar slot.
-            unsafe {
-                outputs[0]
-                    .data_ptr_mut::<MaybeUninit<i64>>()
-                    .write(MaybeUninit::new(n.to_le()))
-            };
-            return Ok(());
-        }
-        write_dense::<i64>(&mut outputs[0], &[n.to_le()])
-    }
-
-    fn supports_strided_input(&self, _input_idx: usize) -> bool {
-        true
-    }
-}
-
 /// Triangular matrix masking over the final two dimensions.
 pub struct TriluKernel {
     upper: bool,
@@ -759,6 +691,7 @@ impl Kernel for TriluKernel {
 mod tests {
     use super::*;
     use crate::kernels::testutil::Owned;
+    use nxrt_ep_ops::tensor_metadata::TensorMetadataQuery;
     use nxrt_ir::{DataType, Graph, Node, NodeId, TensorData, WeightRef, static_shape};
 
     #[test]
@@ -996,7 +929,7 @@ mod tests {
     fn size_reports_element_count() {
         let a = Owned::f32(&[2, 3, 4], &[0.0; 24]);
         let mut out = Owned::zeros(DataType::Int64, &[]);
-        SizeKernel
+        TensorMetadataQuery::Size
             .execute(&[a.view()], &mut [out.view_mut()])
             .unwrap();
         assert_eq!(out.to_i64(), vec![24]);
@@ -1006,7 +939,7 @@ mod tests {
     fn size_of_scalar_is_one() {
         let a = Owned::f32(&[], &[5.0]);
         let mut out = Owned::zeros(DataType::Int64, &[]);
-        SizeKernel
+        TensorMetadataQuery::Size
             .execute(&[a.view()], &mut [out.view_mut()])
             .unwrap();
         assert_eq!(out.to_i64(), vec![1]);
@@ -1276,7 +1209,7 @@ mod tests {
             &[],
             DeviceId::cpu(),
         );
-        SizeKernel
+        TensorMetadataQuery::Size
             .execute(&[gpu_in], std::slice::from_mut(&mut size_ov))
             .unwrap();
         let raw_le = unsafe {
@@ -1289,7 +1222,7 @@ mod tests {
 
         let mut bad_size_out = Owned::zeros(DataType::Int64, &[1]);
         assert!(
-            SizeKernel
+            TensorMetadataQuery::Size
                 .execute(&[small.view()], &mut [bad_size_out.view_mut()])
                 .is_err()
         );

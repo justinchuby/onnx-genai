@@ -482,6 +482,65 @@ unsafe fn project_q4_k_fp16(bank: &Bank<'_>, first: usize, input: &[f32], output
     }
 }
 
+/// Decode the four Q2_K code planes in registers. Each output keeps the same
+/// non-FMA FP32 sum over K as `Bank::dot`, including across block boundaries.
+#[target_feature(enable = "neon")]
+unsafe fn project_q2_k(bank: &Bank<'_>, first: usize, input: &[f32], output: &mut [f32]) {
+    let (width, bytes) = Format::Q2K.block();
+    let mask = vdupq_n_u8(3);
+    let nibbles = vdupq_n_u32(15);
+    let tail_first = first + output.len() / 4 * 4;
+    let mut tiles = output.chunks_exact_mut(4);
+    for (tile, dst) in tiles.by_ref().enumerate() {
+        let mut acc = vdupq_n_f32(0.);
+        for (block, x) in input.chunks_exact(width).enumerate() {
+            let rows: [&[u8]; 4] =
+                std::array::from_fn(|r| bank.encoded_block(first + tile * 4 + r, block));
+            let decode_half = |offset| {
+                rows.map(|r| half::f16::from_le_bytes([r[offset], r[offset + 1]]).to_f32())
+            };
+            let scale = decode_half(bytes - 4);
+            let minimum = decode_half(bytes - 2);
+            // SAFETY: all rows contain a validated Q2_K block. The transposes
+            // read within its code planes and each four-float load is in x.
+            unsafe {
+                let d = vld1q_f32(scale.as_ptr());
+                let dm = vld1q_f32(minimum.as_ptr());
+                for (h, x) in x.chunks_exact(128).enumerate() {
+                    let transpose = |offset| {
+                        let [a, b, c, d] = rows.map(|r| vld1q_u8(r.as_ptr().add(offset)));
+                        transpose_4x16_u8(a, b, c, d)
+                    };
+                    let planes = [transpose(16 + h * 32), transpose(32 + h * 32)];
+                    for (group, x) in x.chunks_exact(16).enumerate() {
+                        let scales = rows.map(|r| u32::from(r[h * 8 + group]));
+                        let sm = vld1q_u32(scales.as_ptr());
+                        let s = vmulq_f32(d, vcvtq_f32_u32(vandq_u32(sm, nibbles)));
+                        let m = vmulq_f32(dm, vcvtq_f32_u32(vshrq_n_u32::<4>(sm)));
+                        let shift = vdupq_n_s8(-2 * (group / 2) as i8);
+                        for (j, &packed) in planes[group % 2].iter().enumerate() {
+                            let q = vandq_u8(vshlq_u8(packed, shift), mask);
+                            acc = accum_4x4_from_u8_col(
+                                acc,
+                                q,
+                                s,
+                                m,
+                                vld1q_f32(x.as_ptr().add(j * 4)),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        // SAFETY: dst is one exclusive four-output tile.
+        unsafe { vst1q_f32(dst.as_mut_ptr(), acc) };
+    }
+    let mut scratch = [0.; 256];
+    for (r, y) in tiles.into_remainder().iter_mut().enumerate() {
+        *y = bank.dot(tail_first + r, input, &mut scratch);
+    }
+}
+
 /// Direct NEON register-decoded Q4_K 4-row projection, bit-identical to
 /// `Bank::dot` (non-FMA IEEE-754 `d_sc * q - dmin_m` and sequential `acc + w * x`).
 #[target_feature(enable = "neon")]
@@ -2137,6 +2196,11 @@ pub(super) unsafe fn project(bank: &Bank<'_>, first: usize, input: &[f32], outpu
         // SAFETY: NEON is enabled, MXFP4 geometry is validated, and `max_safe_exp`
         // bounds every admitted block strictly below scalar/SIMD overflow.
         unsafe { project_mxfp4_neon(bank, first, max_safe_exp, input, output) };
+        return;
+    }
+    if bank.format == Some(Format::Q2K) {
+        // SAFETY: Q2K has validated width=256 and block_bytes=84.
+        unsafe { project_q2_k(bank, first, input, output) };
         return;
     }
     if bank.format == Some(Format::Q4K) {
