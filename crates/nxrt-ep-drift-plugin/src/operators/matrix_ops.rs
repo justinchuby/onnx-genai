@@ -118,7 +118,7 @@ impl Kernel for MatrixKernel {
         {
             return Err(fail("expected a dense host-visible FP32 output"));
         }
-        output.validate()?;
+        let output_elements = output.validate()?;
         let [first, second, width] = match (operation, inputs) {
             (MatrixOp::CDist { .. }, [a, b]) => match (a.shape, b.shape) {
                 ([m, n], [k, other]) if n == other && output.shape == [*m, *k] => [*m, *k, *n],
@@ -142,7 +142,7 @@ impl Kernel for MatrixKernel {
             },
             _ => return Err(fail("wrong input count")),
         };
-        if output.byte_size() == 0 {
+        if output_elements == 0 {
             return Ok(());
         }
         let addressable =
@@ -154,7 +154,7 @@ impl Kernel for MatrixKernel {
                     && addressable(&[first, second])
             }
             MatrixOp::Inverse => {
-                addressable(&[first, second, second, 2]) && addressable(&[first, 4])
+                addressable(&[first, second, second, 4]) && addressable(&[first, 4])
             }
         };
         if !fits {
@@ -207,41 +207,62 @@ impl Kernel for MatrixKernel {
             }
             *source = ptr.cast();
         }
-        let mut batch_status = Vec::<i32>::new();
-        if matches!(operation, MatrixOp::Inverse) {
-            batch_status.try_reserve_exact(first).map_err(|e| {
+        let mut inverse_stage = if matches!(operation, MatrixOp::Inverse) {
+            let mut status = Vec::<i32>::new();
+            status.try_reserve_exact(first).map_err(|e| {
                 self.spec
                     .error(format_args!("cannot allocate inverse status: {e}"))
             })?;
-            batch_status.resize(first, 0);
-        }
+            status.resize(first, 0);
+            let mut values = Vec::<f32>::new();
+            values.try_reserve_exact(output_elements).map_err(|e| {
+                self.spec.error(format_args!(
+                    "cannot stage {output_elements} inverse elements: {e}"
+                ))
+            })?;
+            values.resize(output_elements, f32::NAN);
+            Some((values, status))
+        } else {
+            None
+        };
         let destination = output.data_ptr_mut::<f32>();
         if !destination.is_aligned() {
             return Err(fail("FP32 output storage is not aligned"));
         }
-        let destinations = [destination.cast(), batch_status.as_mut_ptr().cast()];
-        let (sources, destinations) = match operation {
-            MatrixOp::CDist { .. } => (&sources[..], &destinations[..1]),
-            MatrixOp::Inverse => (&sources[..1], &destinations[..]),
+        let direct = [destination.cast()];
+        let staged;
+        let (sources, destinations) = match &mut inverse_stage {
+            None => (&sources[..], &direct[..]),
+            Some((values, status)) => {
+                staged = [values.as_mut_ptr().cast(), status.as_mut_ptr().cast()];
+                (&sources[..1], &staged[..])
+            }
         };
         // SAFETY: all pointers span the corresponding ports and the device call is synchronous.
         let result = unsafe { graph.handle.run(sources, destinations, &mut error) };
         if result != 0 {
             return Err(diagnostic(self.spec.name, &error));
         }
-        if let Some((matrix, reason)) = batch_status
-            .into_iter()
-            .enumerate()
-            .find(|&(_, status)| status != 0)
-        {
-            let reason = match reason {
-                1 => "singular matrix",
-                2 => "nonfinite input is unsupported",
-                _ => "elimination exceeded finite FP32 range",
-            };
-            return Err(self
-                .spec
-                .error(format_args!("batch matrix {matrix}: {reason}")));
+        if let Some((values, status)) = inverse_stage {
+            for (matrix, (status, entries)) in status
+                .into_iter()
+                .zip(values.chunks_exact(second * second))
+                .enumerate()
+            {
+                let reason = match status {
+                    0 if entries.iter().all(|value| value.is_finite()) => continue,
+                    0 => "inverse is outside finite FP32 range; select an FP64-capable EP",
+                    1 => "singular matrix",
+                    2 => "nonfinite input is unsupported",
+                    _ => "elimination exceeded the GPU intermediate exponent range",
+                };
+                return Err(self
+                    .spec
+                    .error(format_args!("batch matrix {matrix}: {reason}")));
+            }
+            // SAFETY: the aligned contiguous output was validated for values.len()
+            // elements, and staging is independent of the caller's storage.
+            unsafe { std::ptr::copy_nonoverlapping(values.as_ptr(), destination, values.len()) };
         }
         Ok(())
     }
@@ -338,20 +359,69 @@ MAIN_FUNCTION($0) {
         .replace("DISTANCE_FEATURES", &features.to_string())
 }
 
+// Store each tableau entry as a normalized FP32 significand's bits and a
+// separate signed exponent. Elimination needs the FP32 significand precision,
+// not the FP32 range: normalizing a pivot row can exceed that range even when
+// the inverse is representable. Zero has both words zero; infinity bits mark
+// an invalid intermediate. Headroom in the exponent keeps sums and differences
+// of up to three exponents and the normalization adjustment in signed int.
+fn normalize_inverse_entry(bits: &str, scale: &str, result: &str) -> String {
+    r#"
+    {
+      uint encoding = NORMALIZE_BITS;
+      uint magnitude = encoding & 0x7fffffffu;
+      int power = ucl::Convert<int>(magnitude >> 23u) - 127;
+      if (magnitude != 0u && magnitude < 0x00800000u) {
+        power = -126;
+        while (magnitude < 0x00800000u) {
+          magnitude <<= 1u;
+          power -= 1;
+        }
+      }
+      power += (NORMALIZE_SCALE);
+      int limit = 1 << 28;
+      if (magnitude == 0u) {
+        NORMALIZE_RESULT = ucl::Init<int2>(0);
+      } else if (magnitude >= 0x7f800000u || power < -limit || power > limit) {
+        NORMALIZE_RESULT = ucl::Init<int2>(0x7f800000, 0);
+      } else {
+        uint significand = (encoding & 0x80000000u) | 0x3f800000u | (magnitude & 0x007fffffu);
+        NORMALIZE_RESULT = ucl::Init<int2>(ucl::Reinterpret<uint, int>(significand), power);
+      }
+    }
+"#
+    .replace("NORMALIZE_BITS", bits)
+    .replace("NORMALIZE_SCALE", scale)
+    .replace("NORMALIZE_RESULT", result)
+}
+
+fn read_inverse_entry(index: &str, name: &str) -> String {
+    format!(
+        "int4 {name}_words = args.tableau.Read(0, 0, ({index}) / 2);\n\
+         int {name}_lane = 2 * (({index}) % 2);\n\
+         int2 {name} = ucl::Init<int2>({name}_words[{name}_lane], {name}_words[{name}_lane + 1]);\n"
+    )
+}
+
 const AUGMENT: &str = r#"
-  float4 result = ucl::Init<float4>(0.0f);
-  for (int lane = 0; lane < 4; ++lane) {
-    int i = slice * 4 + lane;
-    if (i >= args.output.Channels()) continue;
+  int4 result = ucl::Init<int4>(0);
+  for (int lane = 0; lane < 2; ++lane) {
+    int i = slice * 2 + lane;
+    if (i >= args.output.Channels() / 2) continue;
     int width = 2 * args.order;
     int col = i % width;
     int row = i / width;
+    uint bits = 0u;
     if (col < args.order) {
       int at = row * args.order + col;
-      result[lane] = args.matrix.Read(0, 0, at / 4)[at % 4];
+      bits = ucl::Reinterpret<int, uint>(args.matrix.Read(0, 0, at / 4)[at % 4]);
     } else if (col - args.order == row % args.order) {
-      result[lane] = 1.0f;
+      bits = 0x3f800000u;
     }
+    int2 entry;
+    NORMALIZE_ENTRY
+    result[2 * lane] = entry.x;
+    result[2 * lane + 1] = entry.y;
   }
   args.output.Write(result, 0, 0, slice);
 }
@@ -363,8 +433,8 @@ const FIRST_PIVOT: &str = r#"
   int base = slice * count;
   for (int i = 0; i < count; ++i) {
     int at = base + i;
-    float value = args.matrix.Read(0, 0, at / 4)[at % 4];
-    if ((ucl::Reinterpret<float, uint>(value) & 0x7fffffffu) >= 0x7f800000u) {
+    int value = args.matrix.Read(0, 0, at / 4)[at % 4];
+    if ((ucl::Reinterpret<int, uint>(value) & 0x7fffffffu) >= 0x7f800000u) {
       pivot.z = 2;
       break;
     }
@@ -378,16 +448,18 @@ const SELECT_PIVOT: &str = r#"
     uint largest = 0u;
     for (int row = args.step; row < args.order; ++row) {
       int at = base + row * width + args.step;
-      uint bits = ucl::Reinterpret<float, uint>(args.tableau.Read(0, 0, at / 4)[at % 4]);
-      uint magnitude = bits & 0x7fffffffu;
+      READ_PIVOT
+      uint magnitude = ucl::Reinterpret<int, uint>(entry.x) & 0x7fffffffu;
       if (magnitude >= 0x7f800000u) {
         pivot.z = 3;
         break;
       }
-      if (magnitude > largest) {
+      if (magnitude != 0u && (largest == 0u || entry.y > pivot.w ||
+          (entry.y == pivot.w && magnitude > largest))) {
         largest = magnitude;
         pivot.x = row;
-        pivot.y = ucl::Reinterpret<uint, int>(bits);
+        pivot.y = entry.x;
+        pivot.w = entry.y;
       }
     }
     if (pivot.z == 0 && largest == 0u) pivot.z = 1;
@@ -397,10 +469,10 @@ const SELECT_PIVOT: &str = r#"
 "#;
 
 const ELIMINATE: &str = r#"
-  float4 result = ucl::Init<float4>(0.0f);
-  for (int lane = 0; lane < 4; ++lane) {
-    int i = slice * 4 + lane;
-    if (i >= args.output.Channels()) continue;
+  int4 result = ucl::Init<int4>(0);
+  for (int lane = 0; lane < 2; ++lane) {
+    int i = slice * 2 + lane;
+    if (i >= args.output.Channels() / 2) continue;
     int width = 2 * args.order;
     int row = (i / width) % args.order;
     int column = i % width;
@@ -408,37 +480,89 @@ const ELIMINATE: &str = r#"
     int4 pivot = args.pivots.Read(0, 0, batch);
     if (pivot.z != 0) continue;
     if (column == args.step) {
-      if (row == args.step) result[lane] = 1.0f;
+      if (row == args.step) result[2 * lane] = 0x3f800000;
       continue;
     }
     int base = batch * width * args.order;
     int top_at = base + pivot.x * width + column;
-    float top = args.tableau.Read(0, 0, top_at / 4)[top_at % 4];
+    READ_TOP
+    float top_mantissa = ucl::Reinterpret<int, float>(top.x);
     float diagonal = ucl::Reinterpret<int, float>(pivot.y);
+    int2 value;
     if (row == args.step) {
-      result[lane] = top / diagonal;
+      if (top.x == 0x7f800000) {
+        value = top;
+      } else {
+        float quotient = top_mantissa / diagonal;
+        NORMALIZE_QUOTIENT
+      }
     } else {
       if (row == pivot.x) row = args.step;
       int start = base + row * width;
       int at = start + column;
-      float value = args.tableau.Read(0, 0, at / 4)[at % 4];
+      READ_VALUE
+      value = current;
       at = start + args.step;
-      float factor = args.tableau.Read(0, 0, at / 4)[at % 4];
-      if (factor != 0.0f) value -= (factor / diagonal) * top;
-      result[lane] = value;
+      READ_FACTOR
+      if (factor.x != 0 && top.x != 0) {
+        if (value.x == 0x7f800000 || factor.x == 0x7f800000 || top.x == 0x7f800000) {
+          value = ucl::Init<int2>(0x7f800000, 0);
+        } else {
+          float product = (ucl::Reinterpret<int, float>(factor.x) / diagonal) * top_mantissa;
+          int2 term;
+          NORMALIZE_PRODUCT
+          if (term.x == 0x7f800000) {
+            value = term;
+          } else if (value.x == 0 || term.y - value.y > 25) {
+            value.x = ucl::Reinterpret<uint, int>(ucl::Reinterpret<int, uint>(term.x) ^ 0x80000000u);
+            value.y = term.y;
+          } else if (value.y - term.y <= 25) {
+            // Align normalized significands. Beyond 25 exponent steps the
+            // smaller term is strictly below half an ulp, even below 1.0.
+            int scale = max(value.y, term.y);
+            uint left_shift = ucl::Convert<uint>(127 + value.y - scale) << 23u;
+            uint right_shift = ucl::Convert<uint>(127 + term.y - scale) << 23u;
+            float left = ucl::Reinterpret<int, float>(value.x) * ucl::Reinterpret<uint, float>(left_shift);
+            float right = ucl::Reinterpret<int, float>(term.x) * ucl::Reinterpret<uint, float>(right_shift);
+            NORMALIZE_DIFFERENCE
+          }
+        }
+      }
     }
+    result[2 * lane] = value.x;
+    result[2 * lane + 1] = value.y;
   }
   args.output.Write(result, 0, 0, slice);
 }
 "#;
 
 const EXTRACT: &str = r#"
-  float4 result = ucl::Init<float4>(0.0f);
+  int4 result = ucl::Init<int4>(0);
   for (int lane = 0; lane < 4; ++lane) {
     int i = slice * 4 + lane;
     if (i >= args.output.Channels()) continue;
     int at = (i / args.order) * (2 * args.order) + args.order + i % args.order;
-    result[lane] = args.tableau.Read(0, 0, at / 4)[at % 4];
+    READ_RESULT
+    if (entry.x == 0) continue;
+    uint bits = ucl::Reinterpret<int, uint>(entry.x);
+    uint sign = bits & 0x80000000u;
+    uint fraction = bits & 0x007fffffu;
+    uint encoded = sign;
+    if (entry.x == 0x7f800000 || entry.y > 127) {
+      encoded |= 0x7f800000u;
+    } else if (entry.y >= -126) {
+      encoded |= (ucl::Convert<uint>(entry.y + 127) << 23u) | fraction;
+    } else if (entry.y >= -150) {
+      // Round the subnormal payload explicitly so the device cannot flush it.
+      uint shift = ucl::Convert<uint>(-126 - entry.y);
+      uint significand = fraction | 0x00800000u;
+      uint rounded = significand >> shift;
+      uint halfway = 1u << (shift - 1u);
+      uint remainder = significand & ((1u << shift) - 1u);
+      if (remainder > halfway || (remainder == halfway && (rounded & 1u) != 0u)) rounded += 1u;
+      encoded |= rounded;
+    }
+    result[lane] = ucl::Reinterpret<uint, int>(encoded);
   }
   args.output.Write(result, 0, 0, slice);
 }
@@ -462,11 +586,12 @@ fn compile_inverse(
     let mut builder = builder::Builder::new(api)?;
     let elements = batch * order * order;
     let matrix = [1, 1, 1, elements];
-    let tableau_shape = [1, 1, 1, 2 * elements];
+    let tableau_words = 4 * elements;
+    let tableau_shape = [1, 1, 1, tableau_words];
     let pivot_shape = [1, 1, 1, 4 * batch];
     let status_shape = [1, 1, 1, batch];
     let matrix_grid = builder::word_grid(elements as usize);
-    let tableau_grid = builder::word_grid((2 * elements) as usize);
+    let tableau_grid = builder::word_grid(tableau_words as usize);
     let pivot_grid = builder::word_grid((4 * batch) as usize);
     let status_grid = builder::word_grid(batch as usize);
     let program = |grid, parts: &[&str], step: i32| {
@@ -474,12 +599,46 @@ fn compile_inverse(
             .replace("args.order", &order.to_string())
             .replace("args.step", &step.to_string())
     };
-    let input = builder.float_input(matrix)?;
-    let mut tableau = builder.named_shader_grid(
+    let augment = AUGMENT.replace(
+        "NORMALIZE_ENTRY",
+        &normalize_inverse_entry("bits", "0", "entry"),
+    );
+    let select_pivot = SELECT_PIVOT.replace("READ_PIVOT", &read_inverse_entry("at", "entry"));
+    let eliminate = ELIMINATE
+        .replace("READ_TOP", &read_inverse_entry("top_at", "top"))
+        .replace("READ_VALUE", &read_inverse_entry("at", "current"))
+        .replace("READ_FACTOR", &read_inverse_entry("at", "factor"))
+        .replace(
+            "NORMALIZE_QUOTIENT",
+            &normalize_inverse_entry(
+                "ucl::Reinterpret<float, uint>(quotient)",
+                "top.y - pivot.w",
+                "value",
+            ),
+        )
+        .replace(
+            "NORMALIZE_PRODUCT",
+            &normalize_inverse_entry(
+                "ucl::Reinterpret<float, uint>(product)",
+                "factor.y - pivot.w + top.y",
+                "term",
+            ),
+        )
+        .replace(
+            "NORMALIZE_DIFFERENCE",
+            &normalize_inverse_entry(
+                "ucl::Reinterpret<float, uint>(left - right)",
+                "scale",
+                "value",
+            ),
+        );
+    let extract = EXTRACT.replace("READ_RESULT", &read_inverse_entry("at", "entry"));
+    let input = builder.word_input(matrix)?;
+    let mut tableau = builder.named_word_shader(
         [(c"matrix", input)],
         tableau_shape,
         Some(tableau_grid),
-        &program(tableau_grid, &[AUGMENT], 0),
+        &program(tableau_grid, &[&augment], 0),
     )?;
     let mut previous = None;
     for step in 0..order {
@@ -495,22 +654,22 @@ fn compile_inverse(
             [(c"tableau", tableau), (port, value)],
             pivot_shape,
             Some(pivot_grid),
-            &program(pivot_grid, &[initial, SELECT_PIVOT], step),
+            &program(pivot_grid, &[initial, &select_pivot], step),
         )?;
-        tableau = builder.named_shader_grid(
+        tableau = builder.named_word_shader(
             [(c"tableau", tableau), (c"pivots", pivot)],
             tableau_shape,
             Some(tableau_grid),
-            &program(tableau_grid, &[ELIMINATE], step),
+            &program(tableau_grid, &[&eliminate], step),
         )?;
         previous = Some(pivot);
     }
     let previous = previous.ok_or_else(|| error("Inverse", "matrix order must be positive"))?;
-    let output = builder.named_shader_grid(
+    let output = builder.named_word_shader(
         [(c"tableau", tableau)],
         matrix,
         Some(matrix_grid),
-        &program(matrix_grid, &[EXTRACT], 0),
+        &program(matrix_grid, &[&extract], 0),
     )?;
     let status = builder.named_word_shader(
         [(c"pivots", previous)],
@@ -524,7 +683,8 @@ fn compile_inverse(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nxrt_ir::{Attribute, NodeId, ValueId, static_shape};
+    use nxrt_ep_api::{DevicePtr, DevicePtrMut};
+    use nxrt_ir::{Attribute, DeviceId, NodeId, ValueId, static_shape};
 
     #[test]
     fn aten_inverse_claims_only_implemented_real_fp32_contract() {
@@ -551,5 +711,55 @@ mod tests {
         assert!(
             matches!(result, Err(error) if error.to_string().contains("packed complex inputs"))
         );
+    }
+
+    #[test]
+    #[ignore = "requires the native Drift Metal backend"]
+    fn inverse_preserves_destination_on_failed_batch() -> anyhow::Result<()> {
+        let backend_path = std::env::var_os(crate::BACKEND_PATH).ok_or_else(|| {
+            anyhow::anyhow!("set {} to the Drift Metal backend", crate::BACKEND_PATH)
+        })?;
+        let backend = Arc::new(Backend::load(std::path::Path::new(&backend_path))?);
+        let kernel = Spec {
+            operation: MatrixOp::Inverse,
+            name: "Inverse",
+        }
+        .prepare(backend);
+        let shape = [2, 2, 2];
+        let strides = [4, 2, 1];
+        let sentinel = f32::from_bits(0x7fc0_0001);
+        for (bad, reason) in [
+            ([1., 2., 2., 4.], "singular matrix"),
+            ([f32::NAN, 0., 0., 1.], "nonfinite input"),
+            (
+                [f32::from_bits(1), 0., 0., 1.],
+                "inverse is outside finite FP32 range",
+            ),
+        ] {
+            let input = [1., 0., 0., 1., bad[0], bad[1], bad[2], bad[3]];
+            let mut destination = [sentinel; 8];
+            let error = kernel
+                .execute(
+                    &[TensorView::new(
+                        DevicePtr(input.as_ptr().cast()),
+                        DataType::Float32,
+                        &shape,
+                        &strides,
+                        DeviceId::cpu(),
+                    )],
+                    &mut [TensorMut::new(
+                        DevicePtrMut(destination.as_mut_ptr().cast()),
+                        DataType::Float32,
+                        &shape,
+                        &strides,
+                        DeviceId::cpu(),
+                    )],
+                )
+                .unwrap_err();
+            let expected = format!("batch matrix 1: {reason}");
+            assert!(error.to_string().contains(&expected), "{error}");
+            assert_eq!(destination.map(f32::to_bits), [sentinel.to_bits(); 8]);
+        }
+        Ok(())
     }
 }

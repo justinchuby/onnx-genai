@@ -8457,6 +8457,23 @@ fn check_cdist_and_inverse(
             }
         }
     }
+    let mut cpu = InferenceSession::builder()
+        .model_graph(inverse_graph(), Arc::new(Default::default()))
+        .execution_provider(Arc::new(CpuExecutionProvider::new()?))
+        .build()?;
+    for exponent in [100, 127] {
+        let s = 2.0_f32.powi(exponent);
+        let reciprocal = s.recip();
+        let x = Tensor::from_f32(&[1, 2, 2], &[reciprocal, s, 0., s])?;
+        let reference = cpu.run(&[("x", &x)])?;
+        assert_eq!(reference[0].to_vec_f32(), [s, -s, 0., reciprocal]);
+        let outputs = session.run(&[("x", &x)])?;
+        assert_eq!(
+            outputs[0].to_vec_f32(),
+            reference[0].to_vec_f32(),
+            "Inverse must not overflow on a finite representable result with s=2^{exponent}"
+        );
+    }
     for (bad, reason) in [
         ([1., 2., 2., 4.], "singular matrix"),
         ([f32::INFINITY, 0., 0., 1.], "nonfinite input"),

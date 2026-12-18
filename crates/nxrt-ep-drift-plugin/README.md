@@ -64,3 +64,5 @@ NXRT_ML_DRIFT_BACKEND_LIBRARY="$PWD/libnxrt_drift_metal.dylib" \
 Use the `strict_cdist_and_inverse` test filter to run just the matrix fixture.
 Drift runs real FP32 `pkg.torch.aten::linalg_inv`, emitted by ingress lowering
 of `Inverse`, with the same GPU kernel as the unlowered operator.
+Its pivoted elimination keeps intermediate exponents separate from FP32
+significands, and commits the output only after the whole batch succeeds.
