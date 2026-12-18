@@ -408,11 +408,22 @@ fn profile_ops_enabled() -> bool {
 /// `ONNX_GENAI_PROFILE_OPS=sync` drains the execution provider after every
 /// node, so each op's time covers its device execution rather than only its
 /// host dispatch. Use with graph capture disabled; it serializes the device.
+/// `ONNX_GENAI_PROFILE_OPS=shapes` also drains and additionally keys each
+/// entry by the node's first output shape.
 fn profile_ops_sync() -> bool {
     static SYNC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *SYNC.get_or_init(|| {
+        std::env::var("ONNX_GENAI_PROFILE_OPS").is_ok_and(|value| {
+            value.eq_ignore_ascii_case("sync") || value.eq_ignore_ascii_case("shapes")
+        })
+    })
+}
+
+fn profile_ops_by_shape() -> bool {
+    static SHAPES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SHAPES.get_or_init(|| {
         std::env::var("ONNX_GENAI_PROFILE_OPS")
-            .is_ok_and(|value| value.eq_ignore_ascii_case("sync"))
+            .is_ok_and(|value| value.eq_ignore_ascii_case("shapes"))
     })
 }
 

@@ -71,7 +71,11 @@ device time lands on whichever later op blocks. On a box without Nsight, set
 `ONNX_GENAI_PROFILE_OPS=sync` (with `ONNX_GENAI_CUDA_GRAPH=0`) to drain the
 provider after every node so each op type is charged its own device time; the
 per-node drain adds a fixed ~10-20 us per node, so compare op types, not the
-absolute total.
+absolute total. `ONNX_GENAI_PROFILE_OPS=shapes` drains the same way and keys
+each row by op type plus first-output shape, which separates e.g. the prefill
+`[512, 8192]` FFN projection from the `[512, 3072]` ones; profile a fixed-length
+prefill with `--prompt-file crates/nxrt-bench/testdata/long-prompt.txt
+--prompt-tokens 512 --no-prefix-cache`.
 
 For per-shape GGUF GEMV bandwidth, run the cold-DRAM probe
 `cargo test -p nxrt-ep-cuda --lib --features cuda bqmm_decode_bandwidth_probe -- --ignored --nocapture`:
