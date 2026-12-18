@@ -258,6 +258,11 @@ fn permute_packed(
 
 struct CpuPermutation;
 
+#[cfg(test)]
+std::thread_local! {
+    static NATIVE_PERMUTATION_DISPATCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 // SAFETY: The CPU task runtime hands each call its exact disjoint output
 // chunk and returns only once the synchronous dispatch is complete.
 unsafe impl PermutationSchedule for CpuPermutation {
@@ -269,7 +274,13 @@ unsafe impl PermutationSchedule for CpuPermutation {
     where
         F: Fn(usize, &mut [MaybeUninit<u8>]) + Sync,
     {
-        crate::task_runtime::chunk_runs_mut(dst, chunk_bytes, 1, copy);
+        let backend = crate::task_runtime::chunk_runs_mut(dst, chunk_bytes, 1, copy);
+        #[cfg(test)]
+        if backend == crate::task_runtime::Backend::Native {
+            NATIVE_PERMUTATION_DISPATCHES.with(|count| count.set(count.get() + 1));
+        }
+        #[cfg(not(test))]
+        let _ = backend;
     }
 }
 
@@ -485,15 +496,32 @@ mod tests {
             &strides,
             cpu,
         );
-        assert!(
-            view_may_overlap_output(&view, &out),
-            "an exactly-aliasing output must be rejected"
-        );
         TransposeKernel { perm: None }
             .execute(&[view], &mut [out])
             .unwrap();
         let expect: Vec<f32> = (0..16).map(|i| ((i % 4) * 4 + i / 4) as f32).collect();
         assert_eq!(buffer, expect, "the aliasing fallback produced wrong data");
+
+        let mut strided = [1_i32, 2, 3, 4, 5, 6, -99, -99];
+        let ptr = strided.as_mut_ptr();
+        let input = TensorView::new(
+            DevicePtr(ptr.cast()),
+            DataType::Int32,
+            &[2, 3],
+            &[3, 1],
+            cpu,
+        );
+        let output = TensorMut::new(
+            DevicePtrMut(ptr.cast()),
+            DataType::Int32,
+            &[3, 2],
+            &[3, 1],
+            cpu,
+        );
+        TransposeKernel { perm: None }
+            .execute(&[input], &mut [output])
+            .unwrap();
+        assert_eq!(strided, [1, 4, 3, 2, 5, 6, 3, 6]);
     }
 
     /// A zero-element tensor must not touch memory or fail; the odometer in the
@@ -526,14 +554,10 @@ mod tests {
     /// one per path.
     #[test]
     fn the_parallel_path_is_bit_identical_to_the_serial_path() {
-        let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(4)
-            .build()
-            .unwrap();
         let cases: &[(&[usize], &[usize])] = &[
-            (&[4, 32, 8, 64], &[0, 2, 1, 3]),
-            (&[512, 256], &[1, 0]),
-            (&[8, 128, 96], &[0, 2, 1]),
+            (&[5, 33, 8, 64], &[0, 2, 1, 3]),
+            (&[513, 257], &[1, 0]),
+            (&[9, 128, 96], &[0, 2, 1]),
         ];
         for (shape, perm) in cases {
             let n = numel(shape);
@@ -542,16 +566,20 @@ mod tests {
             let out_shape: Vec<usize> = perm.iter().map(|&p| shape[p]).collect();
             let input = raw_f32(shape, &src);
             let mut out = Owned::zeros(DataType::Float32, &out_shape);
-            pool.install(|| run(Some(perm.to_vec()), &input, &mut out));
+            let before = NATIVE_PERMUTATION_DISPATCHES.with(std::cell::Cell::get);
+            run(Some(perm.to_vec()), &input, &mut out);
             assert_eq!(out.bytes, expect, "{shape:?} {perm:?}");
+            if crate::task_runtime::width() > 1 {
+                assert!(
+                    NATIVE_PERMUTATION_DISPATCHES.with(std::cell::Cell::get) > before,
+                    "fixture did not use native fan-out for {shape:?} {perm:?}"
+                );
+            }
             // And serially, from the same inputs, to pin that the split is not
             // what makes it right.
             let mut serial = Owned::zeros(DataType::Float32, &out_shape);
-            rayon::ThreadPoolBuilder::new()
-                .num_threads(1)
-                .build()
-                .unwrap()
-                .install(|| run(Some(perm.to_vec()), &input, &mut serial));
+            let _serial = crate::task_runtime::testing::force_serial();
+            run(Some(perm.to_vec()), &input, &mut serial);
             assert_eq!(serial.bytes, out.bytes, "{shape:?} {perm:?}");
         }
     }

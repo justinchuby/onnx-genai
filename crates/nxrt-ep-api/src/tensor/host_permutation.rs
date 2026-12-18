@@ -7,15 +7,17 @@ use nxrt_ir::compute_contiguous_strides;
 use crate::{EpError, Result, TensorMut, TensorView};
 
 use super::host::{
-    checked_dense_byte_len, elem_size, next_index, to_dense_bytes, validate_host_output,
-    write_dense_bytes,
+    checked_dense_byte_len, elem_size, next_index, to_dense_bytes, write_dense_bytes,
 };
 
 /// Provider scheduling for disjoint output bands.
 ///
 /// # Safety
-/// `for_chunks` must process every chunk exactly once and complete all calls
-/// before returning. Each call receives the exact mutable chunk and its index.
+/// `for_chunks` must partition the destination into disjoint runs of whole
+/// chunks (except the final short chunk). Each callback receives its mutable
+/// run and the index of its first chunk. Cover all bytes exactly once, write
+/// only through the callback, and complete every call before returning or
+/// unwinding.
 /// If `units_per_chunk` returns a chunk size, it must be in `1..=units`.
 pub unsafe trait PermutationSchedule {
     fn units_per_chunk(&self, units: usize, unit_bytes: usize) -> Option<usize>;
@@ -56,26 +58,34 @@ pub unsafe fn copy_permuted(
     perm: &[usize],
     schedule: &impl PermutationSchedule,
 ) -> Result<()> {
-    let invalid = || {
-        EpError::KernelFailed(format!(
-            "Transpose: cannot permute {:?} {:?} to {:?} {:?} with axes {perm:?}",
-            input.dtype, input.shape, output.dtype, output.shape
-        ))
-    };
     let rank = input.shape.len();
-    if rank != perm.len() || rank != output.shape.len() || input.dtype != output.dtype {
-        return Err(invalid());
+    if rank != perm.len() {
+        return Err(EpError::KernelFailed(format!(
+            "Transpose: perm rank {} != input rank {rank}",
+            perm.len()
+        )));
+    }
+    if input.dtype != output.dtype {
+        return Err(EpError::KernelFailed(format!(
+            "Transpose: output dtype {:?} must match input dtype {:?}",
+            output.dtype, input.dtype
+        )));
     }
     let mut seen = vec![false; rank];
-    for (&axis, &out) in perm.iter().zip(output.shape) {
+    for &axis in perm {
         if axis >= rank || std::mem::replace(&mut seen[axis], true) {
             return Err(EpError::KernelFailed(format!(
                 "Transpose: perm {perm:?} is not a permutation of 0..{rank}"
             )));
         }
-        if input.shape[axis] != out {
-            return Err(invalid());
-        }
+    }
+    let expected = || perm.iter().map(|&axis| input.shape[axis]);
+    if !expected().eq(output.shape.iter().copied()) {
+        return Err(EpError::KernelFailed(format!(
+            "Transpose: output shape {:?}, expected {:?} for perm {perm:?}",
+            output.shape,
+            expected().collect::<Vec<_>>()
+        )));
     }
     if !input.device.is_host_accessible() {
         return Err(EpError::InvalidTensorView {
@@ -86,7 +96,15 @@ pub unsafe fn copy_permuted(
         });
     }
     input.validate()?;
-    validate_host_output("Transpose", output)?;
+    if !output.device.is_host_accessible() {
+        return Err(EpError::InvalidTensorView {
+            reason: format!(
+                "Transpose: output tensor is on non-host device {:?}; allocate the output on Host",
+                output.device
+            ),
+        });
+    }
+    output.validate()?;
     let width = elem_size(input.dtype)?;
     let (_, bytes) = checked_dense_byte_len(output.shape, width)?;
     if bytes == 0 {
@@ -308,26 +326,68 @@ fn blocked_2d_band(
                     copy_bytes(&mut dst[to..to + width], &src[from..from + width]);
                 }
             }
+        }
+    }
+}
 
-            #[cfg(test)]
-            mod tests {
-                use super::*;
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-                #[test]
-                fn collapsing_only_merges_axes_that_stay_contiguous() {
-                    assert_eq!(collapse(&[2, 3, 4], &[0, 1, 2]), (vec![24], vec![0]));
-                    assert_eq!(collapse(&[1, 6, 1], &[2, 1, 0]), (vec![6], vec![0]));
-                    assert_eq!(collapse(&[4, 1, 5], &[1, 0, 2]), (vec![20], vec![0]));
-                    assert_eq!(
-                        collapse(&[2, 3, 4], &[1, 0, 2]),
-                        (vec![2, 3, 4], vec![1, 0, 2]),
-                    );
-                    assert_eq!(
-                        collapse(&[2, 8, 4, 64], &[0, 2, 1, 3]),
-                        (vec![2, 8, 4, 64], vec![0, 2, 1, 3]),
-                    );
-                }
+    #[test]
+    fn collapsing_only_merges_axes_that_stay_contiguous() {
+        assert_eq!(collapse(&[2, 3, 4], &[0, 1, 2]), (vec![24], vec![0]));
+        assert_eq!(collapse(&[1, 6, 1], &[2, 1, 0]), (vec![6], vec![0]));
+        assert_eq!(collapse(&[4, 1, 5], &[1, 0, 2]), (vec![20], vec![0]));
+        assert_eq!(
+            collapse(&[2, 3, 4], &[1, 0, 2]),
+            (vec![2, 3, 4], vec![1, 0, 2]),
+        );
+        assert_eq!(
+            collapse(&[2, 8, 4, 64], &[0, 2, 1, 3]),
+            (vec![2, 8, 4, 64], vec![0, 2, 1, 3]),
+        );
+    }
+
+    #[test]
+    fn collapse_preserves_every_source_index() {
+        fn offsets(shape: &[usize], perm: &[usize]) -> Vec<usize> {
+            let strides = compute_contiguous_strides(shape).unwrap();
+            (0..shape.iter().product::<usize>())
+                .map(|mut flat| {
+                    perm.iter()
+                        .rev()
+                        .map(|&axis| {
+                            let extent = shape[axis];
+                            let index = flat % extent;
+                            flat /= extent;
+                            index * strides[axis] as usize
+                        })
+                        .sum()
+                })
+                .collect()
+        }
+
+        fn check_permutations(shape: &[usize], perm: &mut [usize], start: usize) {
+            if start == perm.len() {
+                let (collapsed, axes) = collapse(shape, perm);
+                assert_eq!(
+                    offsets(&collapsed, &axes),
+                    offsets(shape, perm),
+                    "{shape:?} {perm:?}"
+                );
+                return;
             }
+            for index in start..perm.len() {
+                perm.swap(start, index);
+                check_permutations(shape, perm, start + 1);
+                perm.swap(start, index);
+            }
+        }
+
+        for shape in [&[4][..], &[3, 5], &[1, 4, 1], &[2, 3, 4], &[2, 1, 3, 4]] {
+            let mut perm = (0..shape.len()).collect::<Vec<_>>();
+            check_permutations(shape, &mut perm, 0);
         }
     }
 }
