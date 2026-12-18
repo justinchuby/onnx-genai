@@ -690,12 +690,17 @@ def verify(
         if unexpected_edges:
             print("Disallowed dependency edge(s):", file=sys.stderr)
             for pkg, section, dep in unexpected_edges:
-                print(f"  - {pkg} ({section}) -> {dep}", file=sys.stderr)
+                fixture_hint = (
+                    "; use dev-dependencies for independent test fixtures"
+                    if not violates_layer_boundary(pkg, "dev-dependencies", dep)
+                    else ""
+                )
+                print(f"  - {pkg} ({section}) -> {dep}{fixture_hint}", file=sys.stderr)
             print(
                 "Keep Session orchestration in the host, share provider contracts below "
                 "concrete providers, access model sources through model I/O, "
                 "and manage device memory through the engine. "
-                "Use dev-dependencies for independent test fixtures.",
+                "Keep general runtime independent of GenAI policy and product surfaces.",
                 file=sys.stderr,
             )
         if stale_exceptions:
@@ -3284,7 +3289,11 @@ def _self_test_arms() -> tuple[int, int]:
             verify,
             {"simulate_inverted_dep": ("nxrt-session", "dependencies", "nxrt-python")},
             1,
-            ["nxrt-session", "nxrt-python"],
+            [
+                "nxrt-session",
+                "nxrt-python",
+                "Keep general runtime independent of GenAI policy and product surfaces",
+            ],
         ),
         (
             "verify keeps importer Session execution fixtures test-only",
@@ -3298,7 +3307,11 @@ def _self_test_arms() -> tuple[int, int]:
             verify,
             {"simulate_inverted_dep": ("nxrt-ep-cuda", "dependencies", "nxrt-ep-cpu")},
             1,
-            ["nxrt-ep-cuda", "nxrt-ep-cpu"],
+            [
+                "nxrt-ep-cuda",
+                "nxrt-ep-cpu",
+                "use dev-dependencies for independent test fixtures",
+            ],
         ),
         (
             "verify allows independent CPU test oracles in CUDA",
