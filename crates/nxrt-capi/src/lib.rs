@@ -1036,6 +1036,22 @@ mod tests {
     }
 
     #[test]
+    fn invalid_external_binding_geometry_remains_an_argument_error() {
+        let (code, message) = ffi_session_error(
+            nxrt_session::TensorError::ExternalBuffer {
+                binding: "cache".into(),
+                reason: "capacity is smaller than the declared tensor".into(),
+            }
+            .into(),
+        );
+        assert_eq!(code, OrtErrorCode::InvalidArgument);
+        assert!(
+            message.contains("cache") && message.contains("capacity"),
+            "{message}"
+        );
+    }
+
+    #[test]
     fn optional_operator_failure_preserves_actionable_status() {
         let op = "OptionalGetElement";
         let reason =

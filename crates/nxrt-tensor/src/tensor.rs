@@ -211,10 +211,17 @@ impl PersistentInputBacking {
         self.len() == 0
     }
 
-    /// Inspect the existing ownership handle without extending its lifetime.
+    /// Count live handles to this owner without cloning it.
     #[doc(hidden)]
-    pub fn allocation_owner(&self) -> &Arc<TensorBackingOwner> {
-        &self.0
+    pub fn owner_count(&self) -> usize {
+        Arc::strong_count(&self.0)
+    }
+
+    /// Observe the owner's liveness without gaining a handle that can be upgraded.
+    #[doc(hidden)]
+    pub fn owner_count_probe(&self) -> impl Fn() -> usize + use<> {
+        let owner = Arc::downgrade(&self.0);
+        move || owner.strong_count()
     }
 }
 
@@ -379,22 +386,31 @@ pub unsafe fn host_bytes(buffer: &DeviceBuffer) -> &[u8] {
 /// # Safety
 /// The first `len` bytes must be initialized and must not have a concurrent writer.
 unsafe fn host_prefix(buffer: &DeviceBuffer, len: usize) -> &[u8] {
+    // SAFETY: this is exactly the initialized prefix promised by the caller.
+    unsafe { host_range(buffer, 0..len) }
+}
+
+/// # Safety
+/// The byte range must be initialized and must not have a concurrent writer.
+pub(crate) unsafe fn host_range(buffer: &DeviceBuffer, range: std::ops::Range<usize>) -> &[u8] {
     assert!(
         buffer.device().is_host_accessible(),
         "host_bytes on non-host device {:?}",
         buffer.device()
     );
     assert!(
-        len <= buffer.len(),
+        range.start <= range.end && range.end <= buffer.len(),
         "Host tensor exceeds its backing allocation"
     );
     if buffer.is_empty() {
         return &[];
     }
     // SAFETY: host-accessible device (asserted) means `as_ptr` is a real,
-    // non-null host address for this nonempty allocation. Borrow only the
-    // initialized prefix, including a zero-length prefix at the same address.
-    unsafe { std::slice::from_raw_parts(buffer.as_ptr().cast::<u8>(), len) }
+    // non-null host address for this nonempty allocation. Range is within the
+    // allocation and the caller guarantees its initialization.
+    unsafe {
+        std::slice::from_raw_parts(buffer.as_ptr().cast::<u8>().add(range.start), range.len())
+    }
 }
 
 /// An owned, host-resident, device-aware tensor (§5, §20.2).
@@ -1723,7 +1739,7 @@ impl PendingHostTensor {
         }
     }
     #[doc(hidden)]
-    pub fn tensor_mut(&mut self) -> &mut Tensor {
+    pub(crate) fn tensor_mut(&mut self) -> &mut Tensor {
         self.0
             .as_mut()
             .expect("pending tensor has not been published")
@@ -2132,7 +2148,7 @@ impl Tensor {
         Ok(pending.publish())
     }
 
-    pub fn allocate_cpu(dtype: DataType, shape: Vec<usize>) -> Result<Self> {
+    pub(crate) fn allocate_cpu(dtype: DataType, shape: Vec<usize>) -> Result<Self> {
         HostTensorAllocator::new(shared_cpu_ep())?.zeros(dtype, shape)
     }
 
@@ -2182,13 +2198,25 @@ impl Tensor {
         self.retained_host_owner.as_ref()
     }
 
+    fn require_writable_storage(&self) -> Result<()> {
+        self.require_host_cache_completion()?;
+        if (self.import_guard.is_some() && !self.writable_guard)
+            || (self.storage.raw().is_some_and(DeviceBuffer::is_borrowed)
+                && self.retained_host_owner.is_none()
+                && !self.writable_guard)
+        {
+            return Err(TensorError::Internal(
+                "cannot write to read-only borrowed tensor backing; copy it to owned writable storage first".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Borrow the bytes of an exclusively owned numeric Host allocation.
     pub fn unique_host_bytes_mut(&mut self) -> Result<&mut [u8]> {
-        self.require_host_cache_completion()?;
-        if !self.device.is_host_accessible()
-            || (self.import_guard.is_some() && !self.writable_guard)
-        {
-            return Err(TensorError::Internal("mutable host backing requires a uniquely owned host allocation without foreign import guards".into()));
+        self.require_writable_storage()?;
+        if !self.device.is_host_accessible() {
+            return Err(TensorError::Internal("mutable host backing requires a host-accessible allocation; transfer the tensor to Host first".into()));
         }
         let expected = checked_expected_bytes(self.dtype, &self.shape).ok_or_else(|| {
             TensorError::ShapeOverflow {
@@ -2199,11 +2227,9 @@ impl Tensor {
         let buffer = self.storage.raw_mut().ok_or_else(|| {
             TensorError::Internal("mutable numeric host backing requires raw tensor storage".into())
         })?;
-        if (buffer.is_borrowed() && self.retained_host_owner.is_none() && !self.writable_guard)
-            || buffer.len() < expected
-        {
+        if buffer.len() < expected {
             return Err(TensorError::Internal(
-                "mutable host backing cannot borrow foreign memory or exceed owned capacity".into(),
+                "mutable host backing cannot exceed owned capacity".into(),
             ));
         }
         // SAFETY: exclusive owned host allocation, previously initialized by
@@ -2213,7 +2239,7 @@ impl Tensor {
 
     #[doc(hidden)]
     pub fn copy_from_host_at(&mut self, offset: usize, bytes: &[u8]) -> Result<()> {
-        self.require_host_cache_completion()?;
+        self.require_writable_storage()?;
         let buffer = self.storage.raw_mut().ok_or_else(|| {
             TensorError::Internal("Tensor buffer is unavailable for writing".to_string())
         })?;
@@ -2379,8 +2405,7 @@ impl Tensor {
         }
     }
 
-    #[doc(hidden)]
-    pub fn into_shared_parts(
+    pub(crate) fn into_shared_parts(
         mut self,
     ) -> Result<(Arc<TensorBackingOwner>, DataType, Vec<usize>, TensorLayout)> {
         self.require_host_cache_completion()?;
@@ -2645,9 +2670,14 @@ impl Tensor {
     /// constant while their values change.
     #[doc(hidden)]
     pub fn overwrite_bytes(&mut self, bytes: &[u8]) -> Result<()> {
-        self.require_host_cache_completion()?;
+        self.require_writable_storage()?;
         Self::require_raw_dtype(self.dtype)?;
-        let expected = self.dtype.storage_bytes(self.numel());
+        let expected = checked_expected_bytes(self.dtype, &self.shape).ok_or_else(|| {
+            TensorError::ShapeOverflow {
+                value: "Tensor::overwrite_bytes".into(),
+                dims: self.shape.clone(),
+            }
+        })?;
         if bytes.len() != expected {
             return Err(TensorError::Internal(format!(
                 "Tensor::overwrite_bytes: got {} bytes for shape {:?} dtype {:?}, expected {expected}",
@@ -2773,6 +2803,26 @@ impl Drop for Tensor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tensor_writes_reject_borrowed_aliases_without_touching_the_owner() {
+        let owner = Arc::new(Tensor::from_raw(DataType::Uint8, vec![2], &[3, 5]).unwrap());
+        let mut alias = Tensor::borrowed_prefix_view(&owner, vec![2]).unwrap();
+        let overwrite = alias.overwrite_bytes(&[7, 7]).unwrap_err();
+        let copy = alias.copy_from_host_at(1, &[7]).unwrap_err();
+        for error in [overwrite, copy] {
+            assert!(
+                error.to_string().contains("read-only borrowed tensor"),
+                "{error}"
+            );
+        }
+        assert_eq!(owner.as_bytes(), &[3, 5]);
+
+        let mut owned = Tensor::from_raw(DataType::Uint8, vec![2], &[3, 5]).unwrap();
+        owned.overwrite_bytes(&[7, 7]).unwrap();
+        owned.copy_from_host_at(1, &[9]).unwrap();
+        assert_eq!(owned.as_bytes(), &[7, 9]);
+    }
     use std::os::raw::c_void;
     use std::sync::atomic::{AtomicUsize, Ordering};
 

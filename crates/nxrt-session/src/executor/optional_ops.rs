@@ -246,14 +246,17 @@ impl Executor {
                 self.ep.deallocate(buffer)?;
                 return Err(cause.into());
             }
-            return SeqTensor::from_shared(
-                // SAFETY: self.ep allocated this owned buffer for the element.
-                unsafe { TensorBackingOwner::new(Arc::clone(&self.ep), buffer) },
-                value.dtype,
-                shape.clone(),
-                TensorLayout::contiguous(),
-                0,
-            )
+            // SAFETY: self.ep allocated and copied the logical elements, and
+            // the new owning view is read-only.
+            return unsafe {
+                SeqTensor::from_shared(
+                    TensorBackingOwner::new(Arc::clone(&self.ep), buffer),
+                    value.dtype,
+                    shape.clone(),
+                    TensorLayout::contiguous(),
+                    0,
+                )
+            }
             .map(OptionalPayload::Tensor)
             .map_err(seq_err);
         }
@@ -327,18 +330,18 @@ impl Executor {
                     OptionalPayload::Tensor(elem) => {
                         if let Some(binding) = external.outputs.get(&output) {
                             let size = checked_storage_bytes(
-                                elem.dtype,
+                                elem.dtype(),
                                 elem.numel(),
                                 || format!("Optional output #{}", output.0),
-                                &elem.shape,
+                                elem.shape(),
                             )?;
                             if elem.byte_offset() != 0
                                 || !nxrt_ir::is_contiguous(
-                                    &elem.shape,
-                                    &elem.layout.resolved_strides(&elem.shape)?,
+                                    elem.shape(),
+                                    &elem.layout().resolved_strides(elem.shape())?,
                                 )
                                 || binding.strides.as_ref().is_some_and(|strides| {
-                                    !nxrt_ir::is_contiguous(&elem.shape, strides)
+                                    !nxrt_ir::is_contiguous(elem.shape(), strides)
                                 })
                             {
                                 return Err(error(
@@ -348,8 +351,8 @@ impl Executor {
                             }
                             self.prepare_tensor_output(
                                 output,
-                                elem.dtype,
-                                elem.shape.clone(),
+                                elem.dtype(),
+                                elem.shape().to_vec(),
                                 size,
                                 resolved,
                                 external,

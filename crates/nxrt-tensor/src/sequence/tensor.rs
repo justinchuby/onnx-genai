@@ -3,7 +3,7 @@ use std::sync::Arc;
 use nxrt_ir::{DataType, TensorLayout, compute_contiguous_strides};
 
 use crate::Tensor;
-use crate::tensor::{TensorBackingOwner, host_bytes};
+use crate::tensor::{TensorBackingOwner, host_range};
 
 use super::{ConcatCopyStats, SequenceError, SequenceResult};
 
@@ -15,9 +15,9 @@ use super::{ConcatCopyStats, SequenceError, SequenceResult};
 #[derive(Clone, Debug)]
 pub struct SeqTensor {
     pub(super) storage: Arc<TensorBackingOwner>,
-    pub dtype: DataType,
-    pub shape: Vec<usize>,
-    pub layout: TensorLayout,
+    pub(super) dtype: DataType,
+    pub(super) shape: Vec<usize>,
+    pub(super) layout: TensorLayout,
     pub(super) byte_offset: usize,
 }
 
@@ -75,8 +75,11 @@ impl SeqTensor {
         Self::new(tensor)
     }
 
+    /// # Safety
+    /// The logical elements addressed by this view must be initialized and
+    /// must not be written while this view or a clone is live.
     #[doc(hidden)]
-    pub fn from_shared(
+    pub unsafe fn from_shared(
         storage: Arc<TensorBackingOwner>,
         dtype: DataType,
         shape: Vec<usize>,
@@ -136,6 +139,18 @@ impl SeqTensor {
         self.storage.buffer().device()
     }
 
+    pub fn dtype(&self) -> DataType {
+        self.dtype
+    }
+
+    pub fn shape(&self) -> &[usize] {
+        &self.shape
+    }
+
+    pub fn layout(&self) -> &TensorLayout {
+        &self.layout
+    }
+
     pub fn numel(&self) -> usize {
         self.shape.iter().product()
     }
@@ -188,12 +203,11 @@ impl SeqTensor {
                 dtype: self.dtype,
             });
         }
-        let mut copied;
-        let root = if self.device().is_host_accessible() {
-            // SAFETY: validated Host sequence views share initialized tensor backing.
-            unsafe { host_bytes(self.storage.buffer()) }
+        let copied = if self.device().is_host_accessible() {
+            None
         } else {
-            copied = zeroed_bytes(OP, "device tensor download", self.root_len(), &self.shape)?;
+            let mut copied =
+                zeroed_bytes(OP, "device tensor download", self.root_len(), &self.shape)?;
             self.storage
                 .allocator()
                 .copy_to_host(self.storage.buffer(), &mut copied)
@@ -201,7 +215,7 @@ impl SeqTensor {
                     op: OP,
                     source: source.into(),
                 })?;
-            &copied
+            Some(copied)
         };
         let strides = self
             .layout
@@ -222,16 +236,36 @@ impl SeqTensor {
                 bytes,
                 &self.shape,
             )?;
-            return Ok(root[self.byte_offset..end].to_vec());
+            return self
+                .source_range(copied.as_deref(), self.byte_offset..end)
+                .map(<[u8]>::to_vec)
+                .ok_or_else(|| overflow(OP, "tensor byte range", &self.shape));
         }
         gather_strided(
-            root,
+            self.root_len(),
             &self.shape,
             &strides,
             self.byte_offset,
             self.dtype,
             esize,
+            |range| self.source_range(copied.as_deref(), range),
         )
+    }
+
+    fn source_range<'a>(
+        &'a self,
+        downloaded: Option<&'a [u8]>,
+        range: std::ops::Range<usize>,
+    ) -> Option<&'a [u8]> {
+        if let Some(downloaded) = downloaded {
+            return downloaded.get(range);
+        }
+        if range.start > range.end || range.end > self.root_len() {
+            return None;
+        }
+        // SAFETY: callers derive this exact logical element range from the
+        // admitted Host view. Allocation padding need not be initialized.
+        Some(unsafe { host_range(self.storage.buffer(), range) })
     }
 
     pub(super) fn write_contiguous_range<F>(
@@ -283,9 +317,8 @@ impl SeqTensor {
             return Ok(());
         }
 
-        let root = if self.device().is_host_accessible() {
-            // SAFETY: validated Host sequence views share initialized tensor backing.
-            unsafe { host_bytes(self.storage.buffer()) }
+        let downloaded = if self.device().is_host_accessible() {
+            None
         } else {
             let destination =
                 scratch
@@ -303,7 +336,7 @@ impl SeqTensor {
                     source: source.into(),
                 })?;
             stats.source_materializations += 1;
-            destination
+            Some(&*destination)
         };
         let strides = self
             .layout
@@ -318,7 +351,7 @@ impl SeqTensor {
             &strides,
             self.byte_offset,
             self.dtype,
-            root.len(),
+            self.root_len(),
         )?;
         if nxrt_ir::is_contiguous(&self.shape, &strides) {
             let source_offset = checked_add(
@@ -335,8 +368,8 @@ impl SeqTensor {
                 bytes,
                 &self.shape,
             )?;
-            let source = root
-                .get(source_offset..source_end)
+            let source = self
+                .source_range(downloaded, source_offset..source_end)
                 .ok_or_else(|| overflow(OP, "contiguous source byte range", &self.shape))?;
             write(destination_offset, source)?;
             stats.destination_writes += 1;
@@ -400,8 +433,8 @@ impl SeqTensor {
                 )?,
                 &self.shape,
             )?;
-            let source = root
-                .get(source_offset..source_end)
+            let source = self
+                .source_range(downloaded, source_offset..source_end)
                 .ok_or_else(|| overflow(OP, "strided source byte range", &self.shape))?;
             write(destination, source)?;
             stats.destination_writes += 1;
@@ -452,9 +485,7 @@ impl SeqTensor {
             bytes,
             &self.shape,
         )?;
-        // SAFETY: the sequence retains the checked, initialized Host allocation.
-        unsafe { host_bytes(self.storage.buffer()) }
-            .get(self.byte_offset..end)
+        self.source_range(None, self.byte_offset..end)
             .ok_or_else(|| overflow(OP, "tensor byte range", &self.shape))
     }
 }
@@ -655,16 +686,17 @@ pub(crate) fn validate_view_bounds(
     Ok(())
 }
 
-fn gather_strided(
-    root: &[u8],
+fn gather_strided<'a>(
+    root_len: usize,
     shape: &[usize],
     strides: &[i64],
     byte_offset: usize,
     dtype: DataType,
     esize: usize,
+    read: impl Fn(std::ops::Range<usize>) -> Option<&'a [u8]>,
 ) -> SequenceResult<Vec<u8>> {
     const OP: &str = "SequenceTensor";
-    validate_view_bounds(OP, shape, strides, byte_offset, dtype, root.len())?;
+    validate_view_bounds(OP, shape, strides, byte_offset, dtype, root_len)?;
     let numel = checked_product(OP, "view element count", shape)?;
     let bytes = checked_mul(OP, "view byte count", numel, esize, shape)?;
     let mut output = zeroed_bytes(OP, "strided tensor materialization", bytes, shape)?;
@@ -691,7 +723,9 @@ fn gather_strided(
             source_element += coordinate as i128 * strides[dimension] as i128;
         }
         let source = (byte_offset as i128 + source_element * esize as i128) as usize;
-        output[linear * esize..(linear + 1) * esize].copy_from_slice(&root[source..source + esize]);
+        let source = read(source..source + esize)
+            .ok_or_else(|| overflow(OP, "strided tensor byte range", shape))?;
+        output[linear * esize..(linear + 1) * esize].copy_from_slice(source);
     }
     Ok(output)
 }

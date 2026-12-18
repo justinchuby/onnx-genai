@@ -100,13 +100,16 @@ pub fn split_tensor(
             shape.remove(axis);
             strides.remove(axis);
         }
-        items.push(SeqTensor::from_shared(
-            Arc::clone(input.storage()),
-            input.dtype,
-            shape,
-            TensorLayout::strided(strides),
-            byte_offset,
-        )?);
+        // SAFETY: this is a read-only subview of the initialized input elements.
+        items.push(unsafe {
+            SeqTensor::from_shared(
+                Arc::clone(input.storage()),
+                input.dtype,
+                shape,
+                TensorLayout::strided(strides),
+                byte_offset,
+            )?
+        });
         start = checked_add(OP, "split axis cursor", start, size, &input.shape)?;
     }
     Ok(SequenceValue {

@@ -1820,7 +1820,7 @@ impl Executor {
                 && let Some(elem) = self.seq_elem_values.get(&vid)
             {
                 let shape = &input_shapes[i];
-                let strides = elem.layout.resolved_strides(shape)?;
+                let strides = elem.layout().resolved_strides(shape)?;
                 let root_len = elem.root_len();
                 let base_ptr = elem.as_ptr();
                 view_bounds(

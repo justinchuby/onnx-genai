@@ -38,6 +38,29 @@ use crate::Tensor;
 mod tests {
     use super::*;
 
+    #[test]
+    fn sequence_view_does_not_read_uninitialized_stride_gaps() {
+        let allocator = crate::cpu_allocator();
+        let mut buffer = allocator.allocate(16, 64).unwrap();
+        allocator.copy_from_host_at(&[3], &mut buffer, 0).unwrap();
+        allocator.copy_from_host_at(&[5], &mut buffer, 2).unwrap();
+        // SAFETY: allocator owns the backing and only bytes 0 and 2 belong to
+        // this read-only view. The rest of the allocation is uninitialized.
+        let item = unsafe {
+            SeqTensor::from_shared(
+                crate::tensor::TensorBackingOwner::new(allocator, buffer),
+                DataType::Uint8,
+                vec![2],
+                nxrt_ir::TensorLayout::strided(vec![2]),
+                0,
+            )
+        }
+        .unwrap();
+        assert_eq!(item.contiguous_bytes().unwrap(), [3, 5]);
+        let seq = SequenceValue::construct(vec![item]).unwrap();
+        assert_eq!(concat(&seq, 0, false).unwrap().as_bytes().unwrap(), [3, 5]);
+    }
+
     fn elem(dtype: DataType, shape: &[usize], bytes: &[u8]) -> SeqTensor {
         SeqTensor::from_raw(dtype, shape.to_vec(), bytes).expect("valid test tensor")
     }

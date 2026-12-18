@@ -223,17 +223,14 @@ fn check(compiled: bool) {
         run(&mut session, &mut input, value);
     }
     assert_eq!(
-        Arc::strong_count(input.retained_input_owner().unwrap().allocation_owner()),
+        input.retained_input_owner().unwrap().owner_count(),
         2,
         "one native cold owner plus the caller, not one retain per token"
     );
     let requests = books.requests.load(Ordering::SeqCst);
     for value in 5..13 {
         run(&mut session, &mut input, value as f32);
-        assert_eq!(
-            Arc::strong_count(input.retained_input_owner().unwrap().allocation_owner()),
-            2
-        );
+        assert_eq!(input.retained_input_owner().unwrap().owner_count(), 2);
         assert_eq!(
             books.requests.load(Ordering::SeqCst),
             requests,
@@ -245,10 +242,7 @@ fn check(compiled: bool) {
     for value in [17., 19., 23.] {
         run(&mut session, &mut input, value);
     }
-    assert_eq!(
-        Arc::strong_count(input.retained_input_owner().unwrap().allocation_owner()),
-        2
-    );
+    assert_eq!(input.retained_input_owner().unwrap().owner_count(), 2);
     drop(input);
     memory.trim_idle(u64::MAX).unwrap();
     assert!(
@@ -275,12 +269,7 @@ fn check(compiled: bool) {
     memory.trim_idle(u64::MAX).unwrap();
     assert!(contains(&manager, final_identity));
     assert_eq!(
-        Arc::strong_count(
-            final_input
-                .retained_input_owner()
-                .unwrap()
-                .allocation_owner()
-        ),
+        final_input.retained_input_owner().unwrap().owner_count(),
         1,
         "native Plan and cache must retire independently of the CPU owner"
     );
@@ -866,7 +855,7 @@ fn completion_gate(mode: u32, scoped: bool) {
                 books.clone(),
                 identity,
                 page * 2,
-                Arc::downgrade(input.retained_input_owner().unwrap().allocation_owner()),
+                input.retained_input_owner().unwrap().owner_count_probe(),
             ))
             .unwrap_or_else(|_| panic!("completion controller closed before the worker was ready"));
         go_rx.recv().unwrap();
@@ -921,7 +910,7 @@ fn completion_gate(mode: u32, scoped: bool) {
     };
     let output_donatable = probe.output_donatable();
     let donation_reused = probe.donation_reused();
-    let original_owner_count = original_owner.strong_count();
+    let original_owner_count = original_owner();
     let before = manager.snapshot().unwrap();
     let original_charge = before
         .allocations
@@ -940,10 +929,10 @@ fn completion_gate(mode: u32, scoped: bool) {
     }
     let read_value = probe.value();
     let deadline = Instant::now() + Duration::from_secs(5);
-    while original_owner.strong_count() != 0 && Instant::now() < deadline {
+    while original_owner() != 0 && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(1));
     }
-    let final_owner_count = original_owner.strong_count();
+    let final_owner_count = original_owner();
     drop(probe);
     assert!(
         encoded,
