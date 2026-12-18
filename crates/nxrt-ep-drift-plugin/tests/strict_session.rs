@@ -6690,7 +6690,12 @@ fn check_linear_attention(
             .device(DevicePreference::Cpu)
             .model_graph(graph.clone(), Arc::new(Default::default()))
             .build()?;
-        let mut gpu = build(graph)?;
+        let mut gpu = build(graph).with_context(|| {
+            format!(
+                "build strict LinearAttention {} opset {} ({:?} activations, {:?} state)",
+                case.rule, case.opset, case.dtype, case.state_type
+            )
+        })?;
         let mut past = tensor(case.state_type, &state_shape, 4)?;
         let mut cpu_past = past.clone();
         for (step, seq) in [3, 1, 0].into_iter().enumerate() {
@@ -6706,7 +6711,12 @@ fn check_linear_attention(
             let mut data = vec![("q", &q), ("k", &k), ("v", &v), ("past", &past)];
             data.extend(decay.as_ref().map(|t| ("decay", t)));
             data.extend(beta.as_ref().map(|t| ("beta", t)));
-            let result = gpu.run(&data)?;
+            let result = gpu.run(&data).with_context(|| {
+                format!(
+                    "run strict LinearAttention {} opset {} at sequence length {seq}",
+                    case.rule, case.opset
+                )
+            })?;
             data[3].1 = &cpu_past;
             let expected = cpu.run(&data)?;
             anyhow::ensure!(
@@ -6748,6 +6758,9 @@ fn check_linear_attention(
                     case.rule,
                     case.opset
                 );
+            }
+            if seq == 0 {
+                assert_eq!(result[1].as_bytes(), past.as_bytes(), "zero-token carry");
             }
             past = result[1].clone();
             cpu_past = expected[1].clone();
@@ -19045,6 +19058,12 @@ fn strict_causal_conv_with_empty_output_slot() -> anyhow::Result<()> {
     assert_eq!(claims[0].output_values, [y]);
     assert!(plan.kernel(0).is_some());
     Ok(())
+}
+
+#[test]
+#[ignore = "requires built Drift plugin and native backend libraries"]
+fn strict_recurrent_admission() -> anyhow::Result<()> {
+    check_linear_attention(strict_test_builder()?)
 }
 
 #[test]
