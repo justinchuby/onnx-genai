@@ -25,24 +25,45 @@ pub unsafe fn copy_concat(
         ));
     };
     let rank = first.shape.len();
+    if rank == 0 {
+        return Err(EpError::KernelFailed(
+            "Concat: input 0 is scalar (shape []); reshape it to rank 1 or higher before concatenating"
+                .into(),
+        ));
+    }
     let axis = try_resolve_axis(raw_axis, rank).ok_or_else(|| {
         EpError::KernelFailed(format!(
             "Concat: WHAT: axis {raw_axis} is out of range for input 0 shape {:?} (rank {rank}). WHY: concatenation requires an existing axis. HOW: supply a ranked tensor and an axis in [-{rank}, {rank}).",
             first.shape
         ))
     })?;
-    output.validate()?;
-    if output.is_absent() || !output.device.is_host_accessible() || !output.is_contiguous() {
+    if output.is_absent() || !output.device.is_host_accessible() {
         return Err(EpError::KernelFailed(format!(
-            "Concat: output {:?} with shape {:?} is absent, non-host, or not contiguous; allocate a dense Host result",
+            "Concat: output {:?} with shape {:?} is absent or on a non-host device; allocate a dense Host result",
             output.device, output.shape
         )));
     }
-    let width = elem_size(output.dtype)?;
+    output.validate().map_err(|error| {
+        EpError::KernelFailed(format!(
+            "Concat: invalid output view for shape {:?}: {error}; bind a valid contiguous Host result",
+            output.shape
+        ))
+    })?;
+    if !output.is_contiguous() {
+        return Err(EpError::KernelFailed(format!(
+            "Concat: output shape {:?} has noncontiguous strides {:?}; allocate the result in row-major order",
+            output.shape, output.strides
+        )));
+    }
+    let width = elem_size(output.dtype).map_err(|error| {
+        EpError::KernelFailed(format!(
+            "Concat: output {:?} has no fixed-width byte layout: {error}; bind a fixed-width result",
+            output.dtype
+        ))
+    })?;
     let mut shape = first.shape.to_vec();
     shape[axis] = 0;
     for (slot, input) in inputs.iter().enumerate() {
-        input.validate()?;
         if input.is_absent() || !input.device.is_host_accessible() {
             return Err(EpError::InvalidTensorView {
                 reason: format!(
@@ -51,6 +72,14 @@ pub unsafe fn copy_concat(
                 ),
             });
         }
+        input.validate().map_err(|error| {
+            EpError::InvalidTensorView {
+                reason: format!(
+                    "Concat: invalid input {slot} view for shape {:?}: {error}; bind valid Host storage with matching shape and strides",
+                    input.shape
+                )
+            }
+        })?;
         if input.dtype != output.dtype {
             return Err(EpError::KernelFailed(format!(
                 "Concat: input {slot} dtype {:?} differs from output {:?}; bind tensors of a single dtype",
@@ -234,5 +263,57 @@ mod tests {
         // and output lie within storage; the copy permits overlap.
         unsafe { copy_concat(0, &inputs, &mut [output(ptr)]) }.unwrap();
         assert_eq!(storage, [7, 8, 2, 1, -99]);
+    }
+
+    #[test]
+    fn concat_rejects_bad_views_and_scalar_inputs_before_writing() {
+        let cpu = DeviceId::cpu();
+        let input = [7_i32, 8];
+        let mut storage = [-99_i32; 4];
+        let mut output = || {
+            TensorMut::new(
+                DevicePtrMut(storage.as_mut_ptr().cast()),
+                DataType::Int32,
+                &[4],
+                &[1],
+                cpu,
+            )
+        };
+        let valid = TensorView::new(
+            DevicePtr(input.as_ptr().cast()),
+            DataType::Int32,
+            &[2],
+            &[1],
+            cpu,
+        );
+        let wrong_strides = TensorView::new(
+            DevicePtr(input.as_ptr().cast()),
+            DataType::Int32,
+            &[2],
+            &[],
+            cpu,
+        );
+        let scalar = TensorView::new(
+            DevicePtr(input.as_ptr().cast()),
+            DataType::Int32,
+            &[],
+            &[],
+            cpu,
+        );
+        for (inputs, expected) in [
+            ([valid, wrong_strides], "invalid input 1 view"),
+            (
+                [valid, TensorView::absent(DataType::Int32)],
+                "input 1 is absent",
+            ),
+            ([scalar, valid], "reshape it to rank 1 or higher"),
+        ] {
+            // SAFETY: all views that pass layout/admission checks have
+            // live Host storage. The rejected views are never accessed.
+            let error = unsafe { copy_concat(0, &inputs, &mut [output()]) }.unwrap_err();
+            let message = error.to_string();
+            assert!(message.contains(expected), "{message}");
+        }
+        assert_eq!(storage, [-99; 4]);
     }
 }
