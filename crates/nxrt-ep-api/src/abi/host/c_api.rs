@@ -2103,6 +2103,10 @@ pub(super) unsafe extern "C" fn host_kernel_context_get_output(
         value.tensor.dims = Some(HostDims::from_slice(dims));
     }
     if value.tensor.dims.as_deref() != Some(dims) {
+        if matches!(value.storage, HostOrtValueStorage::Device(_)) {
+            let message = c"KernelContext_GetOutput: requested shape differs from the existing Device output allocation; correct the bound output extents";
+            return unsafe { host_create_status(ort::ORT_INVALID_ARGUMENT, message.as_ptr()) };
+        }
         return status_error(
             "KernelContext_GetOutput: requested shape differs from the existing output allocation; resolve output geometry before writing",
         );

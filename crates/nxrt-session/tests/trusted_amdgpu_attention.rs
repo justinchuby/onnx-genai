@@ -65,14 +65,11 @@ fn as_f32(bytes: &[u8]) -> impl Iterator<Item = f32> + '_ {
         .map(|part| f32::from_ne_bytes(part.try_into().unwrap()))
 }
 
-#[test]
-#[ignore = "requires ROCm/HIPRTC and the AMD GPU plugin cdylib built in the same Cargo profile"]
-fn symbolic_rocm_attention_reuses_present_kv_across_prefill_and_decode()
--> Result<(), Box<dyn std::error::Error>> {
+fn symbolic_rocm_spec() -> Result<StrictDevicePluginSpec, Box<dyn std::error::Error>> {
     let library = discover_amdgpu_plugin_library()?;
     // SAFETY: this test trusts the local AMD plugin. The caller supplies
     // concrete logical extents for every symbolic port on each invocation.
-    let spec = unsafe {
+    Ok(unsafe {
         StrictDevicePluginSpec::new(
             library,
             None,
@@ -82,7 +79,14 @@ fn symbolic_rocm_attention_reuses_present_kv_across_prefill_and_decode()
             PluginDeviceFactory::Standard(PluginDeviceEnumeration::Plugin),
             PluginDeviceGeometry::Symbolic,
         )
-    }?;
+    }?)
+}
+
+#[test]
+#[ignore = "requires ROCm/HIPRTC and the AMD GPU plugin cdylib built in the same Cargo profile"]
+fn symbolic_rocm_attention_reuses_present_kv_across_prefill_and_decode()
+-> Result<(), Box<dyn std::error::Error>> {
+    let spec = symbolic_rocm_spec()?;
     for (batch, qh, kh, kd, vd) in [(2, 6, 3, 64, 64), (1, 4, 2, 137, 131)] {
         let (graph, [sequence, past, present]) = graph(batch, qh, kh, kd, vd);
         let builder = || {
@@ -186,22 +190,93 @@ fn symbolic_rocm_attention_reuses_present_kv_across_prefill_and_decode()
         let k = data([batch, 1, kh * kd], 43);
         let v = data([batch, 1, kh * vd], 47);
         let wrong = HashMap::from([(sequence, 1), (past, p), (present, p + 2)]);
-        let Err(error) = execution.run(
+        let inputs = || {
             vec![
                 PluginDeviceInput::Host(q.as_bytes()),
                 PluginDeviceInput::Host(k.as_bytes()),
                 PluginDeviceInput::Host(v.as_bytes()),
                 PluginDeviceInput::Resident(rk),
                 PluginDeviceInput::Resident(rv),
-            ],
-            Some(&wrong),
-        ) else {
+            ]
+        };
+        let Err(error) = execution.run(inputs(), Some(&wrong)) else {
             panic!("mismatched logical present extent must not publish outputs");
         };
         assert!(
             error.to_string().contains("requested shape differs"),
             "{error:#}"
         );
+        assert!(!error.to_string().contains("quarantined"), "{error:#}");
+        let right = HashMap::from([(sequence, 1), (past, p), (present, p + 1)]);
+        let actual = execution.run(inputs(), Some(&right))?;
+        let expected = cpu.run(&[
+            ("q", &q),
+            ("k", &k),
+            ("v", &v),
+            ("past_k", &pk),
+            ("past_v", &pv),
+        ])?;
+        let [
+            PluginDeviceOutput::Host(y),
+            PluginDeviceOutput::Resident(_),
+            PluginDeviceOutput::Resident(_),
+        ] = actual.as_slice()
+        else {
+            panic!("retry must publish Y and resident K/V");
+        };
+        assert_eq!(y.len(), expected[0].as_bytes().len());
+        assert!(
+            as_f32(y)
+                .zip(expected[0].to_vec_f32())
+                .all(|(got, want)| (got - want).abs() <= 2e-5)
+        );
+        assert!(session.execution_provider_fallback_report().is_none());
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires ROCm/HIPRTC and the AMD GPU plugin cdylib built in the same Cargo profile"]
+fn symbolic_rocm_attention_keeps_large_finite_values_finite()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (graph, [sequence, past, present]) = graph(1, 2, 1, 1, 1);
+    let builder = || {
+        InferenceSession::builder()
+            .model_graph(graph.clone(), Default::default())
+            .option("optimization", "none")
+            .option("opset_conversion", "none")
+    };
+    let mut cpu = builder().device(DevicePreference::Cpu).build()?;
+    let provider = Arc::new(PluginExecutionProvider::new(
+        symbolic_rocm_spec()?,
+        Arc::new(nxrt_ep_cpu::CpuExecutionProvider::new()?),
+    )?);
+    let session = builder().execution_provider(provider.clone()).build()?;
+    assert!(session.execution_provider_fallback_report().is_none());
+    let invoke =
+        provider.prepare_resident_invocation(&session, &[PluginOutputDisposition::Host; 3])?;
+    let large = f32::from_bits(0x7f00_0000); // 2^127; its FP32 sum with itself overflows.
+    let q = Tensor::from_f32(&[1, 2, 2], &[0.; 4])?;
+    let k = Tensor::from_f32(&[1, 2, 1], &[0.; 2])?;
+    let v = Tensor::from_f32(&[1, 2, 1], &[large; 2])?;
+    let empty = Tensor::zeros(DataType::Float32, vec![1, 1, 0, 1])?;
+    let expected = cpu.run(&[
+        ("q", &q),
+        ("k", &k),
+        ("v", &v),
+        ("past_k", &empty),
+        ("past_v", &empty),
+    ])?;
+    assert_eq!(expected[0].to_vec_f32(), [large; 4]);
+    let actual = invoke.run(
+        [&q, &k, &v, &empty, &empty]
+            .map(|t| PluginDeviceInput::Host(t.as_bytes()))
+            .into(),
+        Some(&HashMap::from([(sequence, 2), (past, 0), (present, 2)])),
+    )?;
+    assert_eq!(actual.len(), 3);
+    for (got, want) in actual.iter().zip(expected) {
+        assert!(matches!(got, PluginDeviceOutput::Host(bytes) if bytes == want.as_bytes()));
     }
     Ok(())
 }

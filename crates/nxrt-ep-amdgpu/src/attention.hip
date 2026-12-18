@@ -42,8 +42,9 @@ extern "C" __global__ void causal_attention(
     const float* q = query + row * key_width;
     extern __shared__ float sum[];
     float max_score = -__builtin_inff();
-    float denominator = 0.0f;
-    float result = 0.0f;
+    double denominator = 0.0;
+    // The unnormalized sum may exceed FP32 even when the final mean is finite.
+    double result = 0.0;
     for (U token = 0; token <= past + q_token; ++token) {
         const bool cached = token < past;
         const U kv_row = cached ? group * past + token
@@ -67,9 +68,9 @@ extern "C" __global__ void causal_attention(
         denominator = denominator * old + weight;
         if (d < value_width) {
             const float* v = cached ? past_value : value;
-            result = result * old + weight * v[kv_row * value_width + d];
+            result = result * old + static_cast<double>(weight) * v[kv_row * value_width + d];
         }
         max_score = next_max;
     }
-    if (d < value_width) output[row * value_width + d] = result / denominator;
+    if (d < value_width) output[row * value_width + d] = static_cast<float>(result / denominator);
 }

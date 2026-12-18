@@ -2099,6 +2099,9 @@ mod tests {
                 if !status.is_null() {
                     return status;
                 }
+                if info.addr() == 4 {
+                    return status_error("fake Compute failed with unproven completion");
+                }
                 if count == 2 && info.addr() != 2 {
                     let mut second = ptr::null_mut();
                     let extent = [if info.addr() == 3 { 2_i64 } else { 1 }];
@@ -2439,9 +2442,14 @@ mod tests {
                 .load(std::sync::atomic::Ordering::Relaxed),
             0
         );
-        for (mode, expected) in [
-            (2, "did not acquire output 1"),
-            (3, "requested shape differs"),
+        for (mode, expected, transaction) in [
+            (
+                2,
+                "did not acquire output 1",
+                DeviceTransaction::Quarantined,
+            ),
+            (3, "requested shape differs", DeviceTransaction::Idle),
+            (4, "unproven completion", DeviceTransaction::Quarantined),
         ] {
             let runtime = Arc::new(runtime(&mut factory, &mut ep, boundary()));
             let kernel = super::super::PluginCompiledKernel {
@@ -2457,7 +2465,7 @@ mod tests {
             assert!(error.contains(expected), "{error}");
             assert_eq!(
                 *runtime.device.as_ref().unwrap().transaction.lock().unwrap(),
-                DeviceTransaction::Quarantined
+                transaction
             );
             assert_eq!(
                 kernel
@@ -2785,6 +2793,18 @@ mod tests {
         };
         let runtime = make_runtime();
         let other_runtime = make_runtime();
+        let mut no_stream = HostKernelContext::device(vec![], vec![]);
+        let failure = compute_and_flush(&mut no_stream, &runtime, 0, |_| unsafe {
+            host::host_create_status(ort::ORT_INVALID_ARGUMENT, c"invalid index".as_ptr())
+        })
+        .err()
+        .expect("an invalid argument without a stream cannot prove completion");
+        assert!(!failure.completed);
+        let mut transaction = DeviceTransaction::Idle;
+        let error = quarantine_submission(&mut transaction, no_stream, failure.error);
+        assert_eq!(transaction, DeviceTransaction::Quarantined);
+        assert!(error.to_string().contains("invalid index"));
+
         for (fail, invalid) in [(false, false), (true, false), (false, true), (true, true)] {
             let released = Arc::new(AtomicBool::new(false));
             let raw = Box::into_raw(Box::new(FakeStream {

@@ -4,7 +4,7 @@ use nxrt_ep_api::{
     EpError, Kernel, Result, TensorMut, TensorView,
     attention_window::{AttentionWindow, validate_attention_head_attributes},
 };
-use nxrt_ir::{DataType, DeviceId, Dim, Node, Shape, TensorLayout};
+use nxrt_ir::{DataType, DeviceId, Node, Shape, TensorLayout};
 
 use crate::hip::HipKernel;
 
@@ -121,17 +121,10 @@ impl Spec {
                 "bind dense FP32 rank-3 Q/K/V and rank-4 past K/V",
             ));
         }
-        for (&slot, heads) in [0, 1, 2]
-            .iter()
-            .zip([self.q_heads, self.kv_heads, self.kv_heads])
-        {
-            if !matches!(shapes[slot][2], Dim::Static(width) if width > 0 && width.is_multiple_of(heads))
-            {
-                return Err(unavailable(format!(
-                    "input {slot} needs a positive concrete hidden width divisible by {heads} heads"
-                )));
-            }
+        if (0..3).any(|slot| !shapes[slot][2].is_static()) {
+            return Err(unavailable("declare concrete Q/K/V hidden widths"));
         }
+        self.validate_known_dimensions(|input, axis| shapes[INPUT_SLOTS[input]][axis].as_static())?;
         if let Some(concrete) = INPUT_SLOTS
             .iter()
             .map(|&slot| nxrt_ir::as_static_shape(&shapes[slot]))
@@ -148,38 +141,79 @@ impl Spec {
         Ok(())
     }
 
+    fn validate_known_dimensions(
+        &self,
+        extent: impl Fn(usize, usize) -> Option<usize>,
+    ) -> Result<()> {
+        let equal = |name, values: &[Option<usize>]| {
+            let mut known = values.iter().flatten();
+            if known
+                .next()
+                .is_some_and(|first| known.any(|value| value != first))
+            {
+                Err(unavailable(format!(
+                    "inconsistent {name} extents {values:?}; bind matching dimensions"
+                )))
+            } else {
+                Ok(())
+            }
+        };
+        let batches = std::array::from_fn::<_, 5, _>(|slot| extent(slot, 0));
+        let sequence = std::array::from_fn::<_, 3, _>(|slot| extent(slot, 1));
+        if batches.contains(&Some(0)) || sequence.contains(&Some(0)) {
+            return Err(unavailable("batch and current sequence must be nonempty"));
+        }
+        equal("batch", &batches)?;
+        equal("current sequence", &sequence)?;
+        equal("past sequence", &[extent(3, 2), extent(4, 2)])?;
+        for slot in [3, 4] {
+            equal("KV head count", &[extent(slot, 1), Some(self.kv_heads)])?;
+        }
+
+        let head_width =
+            |slot, heads| -> Result<_> {
+                extent(slot, 2).map(|width| {
+                if width == 0 || !width.is_multiple_of(heads) {
+                    return Err(unavailable(format!(
+                        "input {slot} needs a positive hidden width divisible by {heads} heads"
+                    )));
+                }
+                Ok(width / heads)
+            }).transpose()
+            };
+        let past_key_width = extent(3, 3);
+        let past_value_width = extent(4, 3);
+        if past_key_width == Some(0) || past_value_width == Some(0) {
+            return Err(unavailable(format!(
+                "past key and value head widths must be positive, got {past_key_width:?} and {past_value_width:?}"
+            )));
+        }
+        equal(
+            "key head width",
+            &[
+                head_width(0, self.q_heads)?,
+                head_width(1, self.kv_heads)?,
+                past_key_width,
+            ],
+        )?;
+        equal(
+            "value head width",
+            &[head_width(2, self.kv_heads)?, past_value_width],
+        )
+    }
+
     fn geometry(&self, shapes: [&[usize]; 5]) -> Result<Geometry> {
         let [
-            [b, s, q],
-            [kb, ks, k],
-            [vb, vs, v],
-            [pb, pkh, p, kd],
-            [pv_b, pvh, vp, vd],
+            [b, s, _],
+            [_, _, _],
+            [_, _, _],
+            [_, _, p, kd],
+            [_, _, _, vd],
         ] = shapes
         else {
             return Err(unavailable("bind [B,S,H] Q/K/V and [B,Hkv,P,D] past K/V"));
         };
-        if *b == 0
-            || *s == 0
-            || b != kb
-            || b != vb
-            || b != pb
-            || b != pv_b
-            || s != ks
-            || s != vs
-            || p != vp
-            || *pkh != self.kv_heads
-            || *pvh != self.kv_heads
-            || *kd == 0
-            || *vd == 0
-            || kd.checked_mul(self.q_heads) != Some(*q)
-            || kd.checked_mul(self.kv_heads) != Some(*k)
-            || vd.checked_mul(self.kv_heads) != Some(*v)
-        {
-            return Err(unavailable(format!(
-                "inconsistent input shapes {shapes:?}; keep batch, current length and past length shared and match declared heads and head widths"
-            )));
-        }
+        self.validate_known_dimensions(|input, axis| Some(shapes[input][axis]))?;
         let overflow = || {
             unavailable(format!(
                 "geometry {shapes:?} overflows HIP launch or tensor capacity; reduce sequence or batch"
@@ -377,4 +411,54 @@ impl Kernel for Attention {
 
 fn ptr_arg<T>(arg: &mut T) -> *mut c_void {
     std::ptr::from_mut(arg).cast()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nxrt_ir::{Dim, SymbolId, static_shape};
+
+    #[test]
+    fn claim_checks_known_constraints_with_symbolic_past_and_sequence() {
+        let spec = Spec {
+            q_heads: 2,
+            kv_heads: 1,
+            scale: None,
+        };
+        let mut shapes = [
+            static_shape([1, 1, 2]),
+            static_shape([1, 2, 1]),
+            static_shape([1, 2, 1]),
+            vec![],
+            vec![1.into(), 1.into(), Dim::Symbolic(SymbolId(0)), 1.into()],
+            vec![1.into(), 1.into(), Dim::Symbolic(SymbolId(0)), 1.into()],
+        ];
+        let check = |shapes: &[Shape]| {
+            spec.supports_inputs(
+                shapes,
+                &[DataType::Float32; 6],
+                &std::array::from_fn::<_, 6, _>(|_| TensorLayout::contiguous()),
+            )
+        };
+        assert!(
+            check(&shapes)
+                .unwrap_err()
+                .to_string()
+                .contains("current sequence")
+        );
+        for slot in [0, 1, 2] {
+            shapes[slot][1] = Dim::Symbolic(SymbolId(1));
+        }
+        assert!(check(&shapes).is_ok());
+        for (slot, axis, extent, diagnostic) in [
+            (1, 0, 2, "batch"),
+            (1, 2, 2, "key head width"),
+            (4, 1, 2, "KV head count"),
+            (5, 3, 2, "value head width"),
+        ] {
+            let mut bad = shapes.clone();
+            bad[slot][axis] = extent.into();
+            assert!(check(&bad).unwrap_err().to_string().contains(diagnostic));
+        }
+    }
 }
