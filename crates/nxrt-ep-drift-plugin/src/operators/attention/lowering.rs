@@ -1229,7 +1229,15 @@ pub(crate) fn score_softmax_value_decode_split_k(
     let v_groups = wg_threads / v_group_size;
     let num_sg = wg_threads / 32;
     let blocks = (keys / 4) as usize;
-    let splits: usize = if keys >= 2048 {
+    // Even the shortest split-K cache (>256 keys) can distribute 16
+    // tiles across independent workgroups. Preserve the reduction order
+    // for packed caches: a changed sum can cross a rounding boundary
+    // when a later layer stores its K/V and amplify drift across steps.
+    let packed = [flat_key, flat_value]
+        .into_iter()
+        .flatten()
+        .any(|(_, storage)| storage != super::FlatCache::Float32);
+    let splits: usize = if !packed || keys >= 2048 {
         16
     } else if keys >= 1024 {
         8
