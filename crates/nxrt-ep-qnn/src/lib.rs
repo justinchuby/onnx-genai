@@ -22,6 +22,7 @@
 //!   `com.microsoft::MatMulNBits`, zero `com.microsoft::GroupQueryAttention`) with
 //!   EP-internal QDQ fusion (`DequantizeLinear(INT4/UINT4/INT8, block_size=32) -> MatMul`,
 //!   full-QDQ `uint16` residual preservation, and opset 23 `Attention` decomposition).
+//!   LPBQ re-encoding preserves the declared block scales or falls back to another lowering.
 //! * [`partition`] — Dynamic capability validation via `backendValidateOpConfig` and
 //!   convex (acyclic) subgraph partitioning.
 //! * [`provider`] — Unified [`QnnExecutionProvider`] implementing
