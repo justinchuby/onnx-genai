@@ -1001,6 +1001,29 @@ prompt stay on Drift while longer requests use the alternate during
 peer decode. Check first-token latency separately when setting limits.
 Faster completion of the pair can come at the cost of slower prefill.
 
+To test two prefix depths on the same worker, reserve one extra search
+candidate beyond the individual cuts.
+
+```python
+search.update(combine_guard_cuts=True, guard_cut_probes=2, max_candidates=5)
+```
+
+This example assumes one whole reference, one full guard and two probes.
+The search compares the deepest admitted cut with shallower cuts measured
+under the same settings. It keeps the cheaper eligible route per length,
+falls back to whole Drift where necessary and ranks at most one combination.
+Both depths must win at least one length. With setup amortization enabled
+the estimate conservatively includes both independent setup charges.
+A winning combination must pass replay with both prefixes open.
+
+The plan records the shallower cut and its exact lengths in `shorter`.
+Both splits borrow the same fixed KV. Separate stage sessions and residual
+buffers still need host memory. The shallow prefix reuses the leading
+ANE programs of the deeper prefix, so its banks are charged once.
+The probe orders funded nodes by graph dependencies because optimized
+node IDs may differ across cuts. Binding checks the bank
+contents, formats, dimensions and execution policy before sharing.
+
 ### Calibrating the CPU budget for a deployment
 
 The native CPU budget affects prefill too. Setting only `RAYON_NUM_THREADS`
