@@ -498,7 +498,7 @@ fn admits_source_node<'g>(
         return packed_transpose_keeps_element_order(graph, effective);
     }
     if effective.op_type == "RMSNormalization" {
-        return crate::layer_normalization::graph_rms_fp32(effective, graph, version).is_some();
+        return crate::layer_normalization::admits_graph_rms_fp32(effective, graph, version);
     }
     admits_grouped_projection(graph, effective, grouped_matcher)
         || is_static_view(effective)
@@ -10508,9 +10508,9 @@ MAIN_FUNCTION($0) {{
             }
         }
         ("RMSNormalization", [x, scale]) => {
-            let spec = crate::layer_normalization::graph_rms_fp32(node, graph, version)
-                .ok_or_else(|| unsupported(node, "RMSNormalization needs an FP32 input and broadcastable FP32 scale with a valid suffix axis and stash type"))?;
             let scale_shape = logical_shape(graph, node.input_values().nth(1).unwrap())?;
+            let spec = crate::layer_normalization::graph_rms_fp32(node, graph, version)
+                .ok_or_else(|| unsupported(node, format!("RMSNormalization cannot use input shape {first:?} with scale shape {scale_shape:?}; use broadcastable FP32 ports, FLOAT stash and a valid suffix axis")))?;
             let scale_wire = aligned_wire(&scale_shape, &first)
                 .ok_or_else(|| unsupported(node, "RMSNormalization scale exceeds BHWC limits"))?;
             let scale = builder.reshape(scale, scale_wire)?;
@@ -14069,4 +14069,106 @@ fn whole_graph_rms_admission_proves_scale_broadcast_and_storage() {
             "{dtype:?} scale [{channels}]"
         );
     }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires the native Drift Metal backend"]
+fn metal_rms_accepts_intermediate_rank_resolved_by_shape_specialization() -> anyhow::Result<()> {
+    use nxrt_ep_api::{DevicePtr, DevicePtrMut};
+    use nxrt_ir::{DeviceId, Dim, TensorData, static_shape};
+    let path = std::env::var_os(crate::BACKEND_PATH)
+        .ok_or_else(|| anyhow::anyhow!("select the native Drift Metal backend"))?;
+    let backend = crate::Backend::load(std::path::Path::new(&path))?;
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 23);
+    let rank_cut = Dim::Symbolic(graph.intern_symbol("rank_cut"));
+    let x = graph.create_value(DataType::Float32, static_shape([1, 1, 3]));
+    let control = graph.create_value(DataType::Float32, vec![rank_cut]);
+    let scale = graph.create_value(DataType::Float32, static_shape([3]));
+    let complete = graph.create_value(DataType::Int64, static_shape([3]));
+    let start = graph.create_value(DataType::Int64, static_shape([1]));
+    let tail_rank = Dim::Symbolic(graph.intern_symbol("tail_rank"));
+    let tail = graph.create_value(DataType::Int64, vec![tail_rank]);
+    let end = graph.create_value(DataType::Int64, static_shape([1]));
+    let compact = graph.create_value(DataType::Float32, Vec::new());
+    let normalized = graph.create_value(DataType::Float32, Vec::new());
+    graph.mark_value_shape_unknown(compact);
+    graph.mark_value_shape_unknown(normalized);
+    let final_shape = graph.create_value(DataType::Int64, static_shape([1]));
+    for id in [end, final_shape] {
+        graph.set_initializer(
+            id,
+            WeightRef::Inline(
+                TensorData::from_raw(DataType::Int64, vec![1], 3_i64.to_le_bytes().to_vec()).into(),
+            ),
+        );
+    }
+    let output = graph.create_value(DataType::Float32, static_shape([3]));
+    graph.set_inputs(vec![x, control, scale]);
+    graph.set_outputs(vec![output]);
+    for (op, input, out) in [
+        ("Shape", vec![x], complete),
+        ("Shape", vec![control], start),
+        ("Slice", vec![complete, start, end], tail),
+        ("Reshape", vec![x, tail], compact),
+        ("RMSNormalization", vec![compact, scale], normalized),
+        ("Reshape", vec![normalized, final_shape], output),
+    ] {
+        graph.insert_node(Node::new(
+            NodeId(0),
+            op,
+            input.into_iter().map(Some).collect(),
+            vec![out],
+        ));
+    }
+    assert!(admits_source(&graph));
+    let kernel = prepare(backend.primitive_api.clone(), &graph)?;
+    let data = [1_f32, 2., 3.];
+    let control = [0_f32; 2];
+    let gains = [1_f32; 3];
+    let cpu = DeviceId::cpu();
+    let d = (14_f32 / 3. + 1e-5).sqrt();
+    for cut in [1, 2, 1] {
+        let mut out = [f32::NAN; 3];
+        kernel.execute(
+            &[
+                TensorView::new(
+                    DevicePtr(data.as_ptr().cast()),
+                    DataType::Float32,
+                    &[1, 1, 3],
+                    &[3, 3, 1],
+                    cpu,
+                ),
+                TensorView::new(
+                    DevicePtr(control.as_ptr().cast()),
+                    DataType::Float32,
+                    &[cut],
+                    &[1],
+                    cpu,
+                ),
+                TensorView::new(
+                    DevicePtr(gains.as_ptr().cast()),
+                    DataType::Float32,
+                    &[3],
+                    &[1],
+                    cpu,
+                ),
+            ],
+            &mut [TensorMut::new(
+                DevicePtrMut(out.as_mut_ptr().cast()),
+                DataType::Float32,
+                &[3],
+                &[1],
+                cpu,
+            )],
+        )?;
+        assert!(
+            out.into_iter()
+                .zip(data)
+                .all(|(actual, x)| (actual - x / d).abs() < 1e-6),
+            "{out:?}"
+        );
+    }
+    Ok(())
 }

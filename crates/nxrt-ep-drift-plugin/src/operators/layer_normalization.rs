@@ -61,6 +61,13 @@ enum Kind {
     },
 }
 
+struct RmsAttributes {
+    simplified: bool,
+    stash: i32,
+    axis: i64,
+    epsilon: f32,
+}
+
 pub(super) struct Spec {
     kind: Kind,
     axis: usize,
@@ -119,7 +126,7 @@ impl Spec {
         }
     }
 
-    pub(super) fn rms(node: &Node, opset: u64, rank: usize) -> Option<Self> {
+    fn rms_attributes(node: &Node, opset: u64) -> Option<RmsAttributes> {
         let simplified = match node.op_type.as_str() {
             "RMSNormalization" if node.is_default_domain() && opset >= 23 => false,
             "SimplifiedLayerNormalization"
@@ -145,18 +152,36 @@ impl Spec {
         let ([Some(_), Some(_)], [Some(_), stats @ ..]) = (node.inputs(), node.outputs()) else {
             return None;
         };
-        if stats.len() > usize::from(simplified) || rank == 0 || (simplified && rank > 4) {
+        if stats.len() > usize::from(simplified) {
             return None;
         }
         let axis = match node.attr("axis") {
             Some(axis) => axis.as_int()?,
             None => -1,
         };
-        let axis = nxrt_ir::squeeze::normalize_axes(&[axis], rank).ok()?[0];
+        Some(RmsAttributes {
+            simplified,
+            stash,
+            axis,
+            epsilon: Self::epsilon(node)?,
+        })
+    }
+
+    pub(super) fn rms(node: &Node, opset: u64, rank: usize) -> Option<Self> {
+        let RmsAttributes {
+            simplified,
+            stash,
+            axis,
+            epsilon,
+        } = Self::rms_attributes(node, opset)?;
+        if rank == 0 || (simplified && rank > 4) {
+            return None;
+        }
+        let axis = nxrt_ir::try_resolve_axis(axis, rank)?;
         Some(Self {
             kind: Kind::Rms { simplified, stash },
             axis,
-            epsilon: Self::epsilon(node)?,
+            epsilon,
             bias: false,
             outputs: node.outputs().iter().map(Option::is_some).collect(),
         })
@@ -701,7 +726,7 @@ fn rms_fp32(node: &Node, opset: u64, x: &Shape, scale: &Shape) -> Option<Spec> {
     .then_some(spec)
 }
 
-pub(super) fn graph_rms_fp32(node: &Node, graph: &Graph, opset: u64) -> Option<Spec> {
+fn graph_rms_fp32_shapes<'a>(node: &Node, graph: &'a Graph) -> Option<[Option<&'a Shape>; 2]> {
     let ([Some(x), Some(scale)], [Some(y)]) = (node.inputs(), node.outputs()) else {
         return None;
     };
@@ -712,7 +737,33 @@ pub(super) fn graph_rms_fp32(node: &Node, graph: &Graph, opset: u64) -> Option<S
     {
         return None;
     }
-    rms_fp32(node, opset, x.tensor_shape()?, scale.tensor_shape()?)
+    Some([x.tensor_shape(), scale.tensor_shape()])
+}
+
+pub(super) fn admits_graph_rms_fp32(node: &Node, graph: &Graph, opset: u64) -> bool {
+    match graph_rms_fp32_shapes(node, graph) {
+        Some([Some(x), Some(scale)]) => rms_fp32(node, opset, x, scale).is_some(),
+        Some(_) => {
+            // Intermediate ranks may require specializing a shape-derived
+            // view. Parse all rank-independent properties before deferring.
+            matches!(
+                Spec::rms_attributes(node, opset),
+                Some(RmsAttributes {
+                    simplified: false,
+                    stash: 0,
+                    ..
+                })
+            )
+        }
+        None => false,
+    }
+}
+
+pub(super) fn graph_rms_fp32(node: &Node, graph: &Graph, opset: u64) -> Option<Spec> {
+    let [Some(x), Some(scale)] = graph_rms_fp32_shapes(node, graph)? else {
+        return None;
+    };
+    rms_fp32(node, opset, x, scale)
 }
 
 pub(super) fn supports_rms_fp32(

@@ -18871,9 +18871,9 @@ fn strict_matrix_admission() -> anyhow::Result<()> {
         assert_eq!(actual[0].shape, [0, 3]);
         assert!(actual[0].as_bytes().is_empty());
     }
-    check_fused_matmul(build)?;
-    check_symbolic_narrow_fused_matmul(build)?;
-    check_symbolic_scaled_matrix_layout(build)?;
+    check_fused_matmul(&build)?;
+    check_symbolic_narrow_fused_matmul(&build)?;
+    check_symbolic_scaled_matrix_layout(&build)?;
     check_empty_contraction_and_packed_view(build)
 }
 
