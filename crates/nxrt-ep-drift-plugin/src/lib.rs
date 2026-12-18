@@ -931,7 +931,7 @@ fn matmul_shape(shapes: &[Vec<usize>]) -> Option<MatMulShape> {
 struct DriftProvider {
     backend: Arc<Backend>,
     host: Arc<CpuExecutionProvider>,
-    graph_compiler: Option<nxrt_session::NativeGraphCompiler>,
+    graph_compiler: Option<Arc<dyn GraphKernelCompiler>>,
 }
 
 fn is_control_flow(node: &Node) -> bool {
@@ -3264,7 +3264,7 @@ pub unsafe extern "C" fn CreateEpFactories(
             Ok(DriftProvider {
                 backend: Arc::new(backend),
                 host: Arc::new(host),
-                graph_compiler: Some(nxrt_session::NativeGraphCompiler::default()),
+                graph_compiler: Some(Arc::new(nxrt_session::NativeGraphCompiler::default())),
             })
         });
         match provider {

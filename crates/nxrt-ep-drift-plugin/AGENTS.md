@@ -10,4 +10,4 @@ Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separatio
 - GenAI product policies or container file parsing.
 
 ## Dependency boundary
-- Concrete plugin EP; depends downward on `ep-api`, `ep-plugin`, `ep-nxrt-ops`, `ir`, `shape-inference`, `optimizer`, `quantization`, and `mldrift-sys`. Retire existing `session`/`ep-cpu` coupling.
+- Concrete plugin EP; depend on shared `nxrt-ep-api`/`nxrt-ep-ops` contracts and the Drift backend. Consume the graph compiler through `GraphKernelCompiler`; the plugin factory still supplies the native implementation for external hosts.
