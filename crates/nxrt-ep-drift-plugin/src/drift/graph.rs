@@ -14190,6 +14190,31 @@ fn whole_graph_rms_admission_proves_scale_broadcast_and_storage() {
 
 #[cfg(test)]
 #[test]
+fn whole_graph_swish_admission_preserves_the_typed_execution_boundary() {
+    for (dtype, accepted) in [
+        (DataType::Float32, true),
+        (DataType::Float16, false),
+        (DataType::BFloat16, false),
+    ] {
+        let mut graph = Graph::new();
+        graph.set_opset_import("", 24);
+        let input = graph.create_named_value("x", dtype, nxrt_ir::static_shape([5]));
+        let output = graph.create_named_value("y", dtype, nxrt_ir::static_shape([5]));
+        graph.add_input(input);
+        graph.add_output(output);
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "Swish",
+            vec![Some(input)],
+            vec![output],
+        ));
+        graph.validate().unwrap();
+        assert_eq!(admits_source(&graph), accepted, "{dtype:?} Swish");
+    }
+}
+
+#[cfg(test)]
+#[test]
 fn whole_graph_recurrence_admission_preserves_typed_singletons_and_fusion() {
     use nxrt_ir::{Attribute, Dim, static_shape};
 

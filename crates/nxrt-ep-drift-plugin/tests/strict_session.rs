@@ -14501,7 +14501,7 @@ fn strict_narrow_swish() -> anyhow::Result<()> {
         graph.insert_node(swish);
         let mut session = build(graph)?;
         for values in [
-            &[-6.25, -0.91, -0.0, 0.911, 5.625][..],
+            &[-6.25, -0.91, -0.0, 0.06, 0.911, 3.85, 5.625][..],
             &[][..],
             &[-0.37, 2.88][..],
         ] {
