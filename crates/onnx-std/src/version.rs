@@ -66,6 +66,16 @@ pub trait OpAdapter: Send + Sync {
 
     /// Adapt `node`, optionally mutating it through `graph`.
     fn adapt(&self, node: &Node, graph: &mut Graph) -> Result<AdaptResult, ConvertError>;
+
+    /// Adapt for the final graph opset, which may admit newer replacement helpers.
+    fn adapt_for_target(
+        &self,
+        node: &Node,
+        graph: &mut Graph,
+        _target: u32,
+    ) -> Result<AdaptResult, ConvertError> {
+        self.adapt(node, graph)
+    }
 }
 
 /// Result of applying one [`OpAdapter`].
@@ -816,13 +826,15 @@ impl VersionConverter {
                 });
             }
             let before = graph.nodes().keys().collect::<HashSet<_>>();
-            match adapter.adapt(&node, graph).map_err(|error| match error {
-                ConvertError::Adapter { message, .. } => ConvertError::Adapter {
-                    node: format!("{label}/{}", display_node(&original)),
-                    message,
-                },
-                other => other,
-            })? {
+            match adapter
+                .adapt_for_target(&node, graph, target_opset)
+                .map_err(|error| match error {
+                    ConvertError::Adapter { message, .. } => ConvertError::Adapter {
+                        node: format!("{label}/{}", display_node(&original)),
+                        message,
+                    },
+                    other => other,
+                })? {
                 AdaptResult::Compatible => {}
                 AdaptResult::Rewritten => {
                     rewritten = true;
@@ -872,14 +884,37 @@ impl VersionConverter {
                             graph.replace_node(node_id, replacement);
                             record_changed(graph, node_id, scope, report);
                         } else {
+                            let helper_source = if is_default_domain(replacement.domain()) {
+                                let Some(source) = replacement
+                                    .local_opset()
+                                    .and_then(|opset| u32::try_from(opset).ok())
+                                    .filter(|&opset| opset <= target_opset)
+                                else {
+                                    reject(
+                                        report,
+                                        &original,
+                                        source_opset,
+                                        target_opset,
+                                        label,
+                                        format!(
+                                            "replacement helper {} requires opset {:?}; choose a target that supports the helper or retain the source opset",
+                                            replacement.op_type, replacement.version
+                                        ),
+                                    );
+                                    return Ok(());
+                                };
+                                Some(source)
+                            } else {
+                                None
+                            };
                             let inserted = graph.insert_node(replacement);
                             record_changed(graph, inserted, scope, report);
-                            if is_default_domain(graph.node(inserted).domain()) {
+                            if let Some(source) = helper_source {
                                 self.convert_node(
                                     graph,
                                     inserted,
                                     VersionRange {
-                                        source: next,
+                                        source,
                                         target: target_opset,
                                     },
                                     scope,

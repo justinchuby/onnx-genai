@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
 
-const MAGIC: &[u8; 8] = b"NXRTWF01";
+const MAGIC: &[u8; 8] = b"NXRTWF02";
 const HEADER: u64 = 56;
 const CHECKSUM: u64 = 32;
 
@@ -140,7 +140,6 @@ struct StreamLayout {
     cursor: u64,
     lineage: u64,
     closed: bool,
-    legacy_event_sequence: Option<u64>,
     tensor: Option<TensorLayout>,
 }
 #[derive(Serialize, Deserialize)]
@@ -346,7 +345,6 @@ impl WorkflowRuntime {
                     lineage: OutputLineage(stream.lineage),
                     closed: stream.closed,
                     payload_present: stream.tensor.is_some(),
-                    legacy_event_sequence: stream.legacy_event_sequence.map(OutputSequence),
                 }
                 .validate(name, Some(&contract.family))?;
                 if let Some(tensor) = &stream.tensor {
@@ -451,9 +449,6 @@ impl WorkflowRuntime {
                             cursor: state.cursor,
                             lineage: state.lineage,
                             closed: state.closed,
-                            legacy_event_sequence: state
-                                .legacy_event_sequence
-                                .map(|sequence| sequence.0),
                             tensor: state
                                 .payload
                                 .as_ref()
@@ -660,21 +655,21 @@ impl WorkflowRuntime {
         let mut header = [0u8; HEADER as usize];
         reader
             .read_exact(&mut header[..8])
-            .context("read workflow state format marker; restore an intact NXRTWF01 file")?;
+            .context("read workflow state format marker; restore an intact NXRTWF02 file")?;
         anyhow::ensure!(
             &header[..8] == MAGIC,
-            "unsupported workflow state magic/version; restore a portable NXRTWF01 workflow file, not a decoder cache or runtime checkpoint"
+            "unsupported workflow state format; restore a portable NXRTWF02 file or start a new session and replay its inputs"
         );
         reader
             .read_exact(&mut header[8..40])
-            .context("read workflow state package identity; restore an intact NXRTWF01 file")?;
+            .context("read workflow state package identity; restore an intact NXRTWF02 file")?;
         anyhow::ensure!(
             header[8..40] == identity,
             "workflow state package identity differs from actual loaded artifacts/metadata/tokenizers/provider; restore the original package before reading payloads"
         );
         reader
             .read_exact(&mut header[40..])
-            .context("read workflow state inventory lengths; restore an intact NXRTWF01 file")?;
+            .context("read workflow state inventory lengths; restore an intact NXRTWF02 file")?;
         let manifest_len = u64::from_le_bytes(header[40..48].try_into()?);
         let payload_len = u64::from_le_bytes(header[48..56].try_into()?);
         let total = add(add(HEADER + CHECKSUM, manifest_len)?, payload_len)?;
@@ -776,7 +771,6 @@ impl WorkflowRuntime {
                         cursor: stream.cursor,
                         lineage: stream.lineage,
                         closed: stream.closed,
-                        legacy_event_sequence: stream.legacy_event_sequence.map(OutputSequence),
                         payload: stream
                             .tensor
                             .map(|t| t.read(&mut payload, scope))
