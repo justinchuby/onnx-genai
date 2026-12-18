@@ -35,6 +35,7 @@ use crate::error::{EpError, Result};
 pub mod host;
 pub mod host_broadcast;
 pub mod host_permutation;
+pub mod host_reshape;
 pub mod host_tile;
 
 /// An opaque immutable device pointer (a host pointer for CPU tensors).
