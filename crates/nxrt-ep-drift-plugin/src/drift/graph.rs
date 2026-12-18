@@ -514,6 +514,16 @@ fn matmul_result_is_shape_only(graph: &Graph, node: &Node) -> bool {
         })
 }
 
+fn recurrence_ports_have_dtype(
+    graph: &Graph,
+    node: &Node,
+    admits: impl Fn(DataType) -> bool,
+) -> bool {
+    node.input_values()
+        .chain(node.output_values())
+        .all(|id| admits(graph.value(id).dtype()))
+}
+
 fn admits_source_node<'g>(
     graph: &'g Graph,
     node: &Node,
@@ -557,6 +567,24 @@ fn admits_source_node<'g>(
     if effective.op_type == "RMSNormalization" {
         return crate::layer_normalization::admits_graph_rms_fp32(effective, graph, version);
     }
+    if crate::linear_attention::matches(effective, version) {
+        // A standalone recurrence can handle an empty update without a GPU
+        // graph, while still validating its inputs and copying the carry.
+        let prefer_standalone = graph.nodes().len() == 1
+            && !effective
+                .input_values()
+                .next()
+                .and_then(|query| graph.value(query).tensor_shape())
+                .is_some_and(|shape| {
+                    matches!(shape.as_slice(), [batch, tokens, _]
+                        if [batch, tokens].iter().all(|dim| dim.as_static().is_some_and(|n| n > 0)))
+                });
+        return !prefer_standalone
+            && recurrence_ports_have_dtype(graph, effective, |dtype| {
+                matches!(dtype, DataType::Float32 | DataType::Undefined)
+            })
+            && crate::linear_attention::Spec::parse(effective, version).is_ok();
+    }
     admits_grouped_projection(graph, effective, grouped_matcher, supports_whole_graph)
         || is_static_view(effective)
         || graph_reduction(graph, effective).is_some()
@@ -567,8 +595,6 @@ fn admits_source_node<'g>(
         || crate::rotary::Rotary::accepts_graph_node(effective, version)
         || (crate::causal_conv::matches(effective, version)
             && crate::causal_conv::Spec::parse(effective, version).is_ok())
-        || (crate::linear_attention::matches(effective, version)
-            && crate::linear_attention::Spec::parse(effective, version).is_ok())
         || crate::gather_elements::is_gather_elements(effective, version)
         || crate::scatter::is_scatter_elements(effective, version)
         || crate::scatter::is_tensor_scatter(effective, version)
@@ -6214,11 +6240,7 @@ MAIN_FUNCTION($0) {{
         {
             let spec = crate::linear_attention::Spec::parse(node, opset)
                 .map_err(|error| unsupported(node, error))?;
-            if node
-                .input_values()
-                .chain(node.output_values())
-                .any(|id| graph.value(id).dtype() != DataType::Float32)
-            {
+            if !recurrence_ports_have_dtype(graph, node, |dtype| dtype == DataType::Float32) {
                 return Err(unsupported(
                     node,
                     "whole-graph recurrence requires FP32 ports",
@@ -14151,6 +14173,59 @@ fn whole_graph_rms_admission_proves_scale_broadcast_and_storage() {
             admits_source(&graph),
             accepted,
             "{dtype:?} scale [{channels}]"
+        );
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn whole_graph_recurrence_admission_preserves_typed_singletons_and_fusion() {
+    use nxrt_ir::{Attribute, Dim, static_shape};
+
+    for (tokens, state_type, fused, accepted) in [
+        (None, DataType::Float32, false, false),
+        (Some(0), DataType::Float32, false, false),
+        (Some(2), DataType::BFloat16, false, false),
+        (Some(2), DataType::Float32, false, true),
+        (None, DataType::Float32, true, true),
+    ] {
+        let mut graph = Graph::new();
+        graph.set_opset_import("", 29);
+        let time = match tokens {
+            Some(count) => Dim::Static(count),
+            None => Dim::Symbolic(graph.intern_symbol("time")),
+        };
+        let token_shape = vec![Dim::Static(1), time, Dim::Static(2)];
+        let [q, k, v, y] =
+            [(); 4].map(|()| graph.create_value(DataType::Float32, token_shape.clone()));
+        let [past, present] =
+            [(); 2].map(|()| graph.create_value(state_type, static_shape([1, 1, 2, 2])));
+        graph.set_inputs(vec![q, k, v, past]);
+        let mut node = Node::new(
+            NodeId(0),
+            "LinearAttention",
+            vec![Some(q), Some(k), Some(v), Some(past)],
+            vec![y, present],
+        );
+        for name in ["q_num_heads", "kv_num_heads"] {
+            node.attributes.insert(name.into(), Attribute::Int(1));
+        }
+        node.attributes
+            .insert("update_rule".into(), Attribute::String(b"linear".to_vec()));
+        graph.insert_node(node);
+        let output = if fused {
+            let output = graph.create_value(DataType::Float32, token_shape);
+            graph.insert_node(Node::new(NodeId(1), "Neg", vec![Some(y)], vec![output]));
+            output
+        } else {
+            y
+        };
+        graph.set_outputs(vec![output, present]);
+        graph.validate().unwrap();
+        assert_eq!(
+            admits_source(&graph),
+            accepted,
+            "{tokens:?} tokens, {state_type:?} state, adjacent compute={fused}"
         );
     }
 }
