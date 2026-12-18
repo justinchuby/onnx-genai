@@ -379,6 +379,81 @@ pub fn model_weight_bytes(model_path: &Path, limits: &nxrt_loader::OnnxLoadLimit
     Ok(total)
 }
 
+/// Estimate on-disk input bytes for coarse, pre-load admission. This does not
+/// parse headers, validate shard completeness, or predict resident memory.
+/// Only regular files in a canonical split group or in the first two directory
+/// levels are counted; symlink entries and unreadable files do not contribute.
+pub fn estimate_local_model_bytes(path: &Path) -> u64 {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(error) => {
+            tracing::debug!(source = %path.display(), %error, "cannot estimate local model bytes");
+            return 0;
+        }
+    };
+    if meta.is_file() {
+        return estimate_gguf_sibling_bytes(path, meta.len());
+    }
+    if meta.is_dir() {
+        return estimate_directory_bytes(path, 2);
+    }
+    0
+}
+
+fn estimate_gguf_sibling_bytes(path: &Path, bytes: u64) -> u64 {
+    use nxrt_loader::keyed_weights::gguf_split_filename;
+
+    let Some((prefix, index, count)) = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(gguf_split_filename)
+    else {
+        return bytes;
+    };
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return bytes;
+    };
+    entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let (sibling, member, size) = gguf_split_filename(name.to_str()?)?;
+            if sibling != prefix || size != count || member == index {
+                return None;
+            }
+            regular_file_bytes(&entry)
+        })
+        .fold(bytes, u64::saturating_add)
+}
+
+fn regular_file_bytes(entry: &std::fs::DirEntry) -> Option<u64> {
+    let meta = entry.metadata().ok()?;
+    meta.is_file().then(|| meta.len())
+}
+
+fn estimate_directory_bytes(dir: &Path, depth: usize) -> u64 {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .filter_map(|entry| {
+            let meta = entry.metadata().ok()?;
+            if meta.is_file() {
+                Some(meta.len())
+            } else if meta.is_dir() && depth > 1 {
+                Some(estimate_directory_bytes(&entry.path(), depth - 1))
+            } else {
+                None
+            }
+        })
+        .fold(0, u64::saturating_add)
+}
+
 /// On-disk size of the graph file plus its external-data siblings.
 ///
 /// Physical comparison used only to report unreferenced export bytes after a
@@ -1360,6 +1435,50 @@ fn resolve_relative_file(root: &Path, relative: &str, description: &str) -> Resu
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn estimated_model_bytes_count_only_the_exact_numbered_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = [
+            ("model-Q4-00001-of-00002.gguf", 3),
+            ("model-Q4-00002-of-00002.gguf", 5),
+            ("model-Q4-00003-of-00002.gguf", 7),
+            ("model-Q4-extra-00001-of-00002.gguf", 11),
+            ("model-Q4-00001-of-00003.gguf", 13),
+        ];
+        for (name, size) in files {
+            std::fs::write(dir.path().join(name), vec![0; size]).unwrap();
+        }
+        for anchor in files.iter().take(2) {
+            assert_eq!(
+                super::estimate_local_model_bytes(&dir.path().join(anchor.0)),
+                8
+            );
+        }
+        assert_eq!(
+            super::estimate_local_model_bytes(&dir.path().join(files[2].0)),
+            7
+        );
+    }
+
+    #[test]
+    fn estimated_model_bytes_bound_directory_depth_and_ignore_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let model = dir.path().join("model");
+        std::fs::create_dir_all(model.join("sub/deep")).unwrap();
+        std::fs::write(model.join("graph.onnx"), [0; 3]).unwrap();
+        std::fs::write(model.join("sub/weights"), [0; 5]).unwrap();
+        std::fs::write(model.join("sub/deep/other"), [0; 7]).unwrap();
+        #[cfg(unix)]
+        {
+            let weights = dir.path().join("unrelated");
+            std::fs::write(&weights, [0; 13]).unwrap();
+            let link = model.join("linked");
+            std::os::unix::fs::symlink(weights, &link).unwrap();
+            assert_eq!(super::estimate_local_model_bytes(&link), 0);
+        }
+        assert_eq!(super::estimate_local_model_bytes(&model), 8);
+    }
+
     include!(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../nxrt-model-io/tests/support/model_assets.rs"

@@ -144,7 +144,7 @@ impl ModelHandle {
         // that keys a session or a lease reads it back off the driver, which is
         // why the two can never disagree.
         engine.bind_model(&id);
-        let initial_bytes = crate::models_config::estimate_model_path_bytes(&model_path);
+        let initial_bytes = nxrt_model_io::model_assets::estimate_local_model_bytes(&model_path);
         Self {
             id,
             model_path,
@@ -1116,7 +1116,8 @@ impl ModelRegistry {
         };
         for spec in specs.iter().filter(|s| s.eager) {
             if let Some(max_bytes) = config.max_loaded_memory_bytes {
-                let incoming_bytes = crate::models_config::estimate_model_path_bytes(&spec.path);
+                let incoming_bytes =
+                    nxrt_model_io::model_assets::estimate_local_model_bytes(&spec.path);
                 let pre_evicted = registry.write()?.evict_for_incoming_budget(
                     max_bytes,
                     incoming_bytes,
@@ -1662,7 +1663,8 @@ impl ModelRegistry {
         // model, and reserve `incoming_bytes` across construction so concurrent
         // loads of distinct IDs cannot jointly exceed `--max-loaded-memory`.
         let mut budget_reservation = if let Some(max_bytes) = self.config.max_loaded_memory_bytes {
-            let incoming_bytes = crate::models_config::estimate_model_path_bytes(&spec.path);
+            let incoming_bytes =
+                nxrt_model_io::model_assets::estimate_local_model_bytes(&spec.path);
             let pre_evicted = {
                 let mut inner = self.write()?;
                 inner.evict_for_incoming_budget(max_bytes, incoming_bytes, id, true)?
