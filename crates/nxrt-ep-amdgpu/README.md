@@ -20,7 +20,9 @@ only its index validation flag needs a host round trip with resident inputs.
 can upload a runtime weight input once for repeated resident invocations.
 The symbolic Device profile also supports causal FP32 Attention with rank-3
 Q/K/V, explicit rank-4 past K/V, no mask, and distinct Y and present K/V
-outputs. Each call validates the logical present length against past plus
+outputs. Causal masking adds a bias to every computed score; a masked
+positive infinity or NaN is not replaced with negative infinity.
+Each call validates the logical present length against past plus
 current length. Present K/V can be fed back as resident inputs; the kernel
 does not alias or update the cache in place and is not graph-captured.
 For a complete strict Device partition, immutable graph initializers are

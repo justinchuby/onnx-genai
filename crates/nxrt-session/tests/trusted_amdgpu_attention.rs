@@ -10,7 +10,14 @@ use nxrt_ep_api::abi::{
 use nxrt_ir::{Attribute, DataType, DeviceType, Dim, Graph, Node, NodeId, SymbolId};
 use nxrt_session::{DevicePreference, InferenceSession, PluginExecutionProvider, Tensor};
 
-fn graph(b: usize, qh: usize, kh: usize, kd: usize, vd: usize) -> (Graph, [SymbolId; 3]) {
+fn graph(
+    b: usize,
+    qh: usize,
+    kh: usize,
+    kd: usize,
+    vd: usize,
+    scale: f32,
+) -> (Graph, [SymbolId; 3]) {
     let mut graph = Graph::new();
     graph.set_opset_import("", 29);
     let seq = graph.intern_symbol("sequence");
@@ -45,7 +52,7 @@ fn graph(b: usize, qh: usize, kh: usize, kd: usize, vd: usize) -> (Graph, [Symbo
         ("is_causal".into(), Attribute::Int(1)),
         ("q_num_heads".into(), Attribute::Int(qh as i64)),
         ("kv_num_heads".into(), Attribute::Int(kh as i64)),
-        ("scale".into(), Attribute::Float(0.17)),
+        ("scale".into(), Attribute::Float(scale)),
     ]);
     graph.insert_node(node);
     (graph, [seq, past, present])
@@ -88,7 +95,7 @@ fn symbolic_rocm_attention_reuses_present_kv_across_prefill_and_decode()
 -> Result<(), Box<dyn std::error::Error>> {
     let spec = symbolic_rocm_spec()?;
     for (batch, qh, kh, kd, vd) in [(2, 6, 3, 64, 64), (1, 4, 2, 137, 131)] {
-        let (graph, [sequence, past, present]) = graph(batch, qh, kh, kd, vd);
+        let (graph, [sequence, past, present]) = graph(batch, qh, kh, kd, vd, 0.17);
         let builder = || {
             InferenceSession::builder()
                 .model_graph(graph.clone(), Default::default())
@@ -242,7 +249,7 @@ fn symbolic_rocm_attention_reuses_present_kv_across_prefill_and_decode()
 #[ignore = "requires ROCm/HIPRTC and the AMD GPU plugin cdylib built in the same Cargo profile"]
 fn symbolic_rocm_attention_keeps_large_finite_values_finite()
 -> Result<(), Box<dyn std::error::Error>> {
-    let (graph, [sequence, past, present]) = graph(1, 2, 1, 1, 1);
+    let (graph, [sequence, past, present]) = graph(1, 2, 1, 1, 1, 0.17);
     let builder = || {
         InferenceSession::builder()
             .model_graph(graph.clone(), Default::default())
@@ -288,13 +295,7 @@ fn symbolic_rocm_attention_keeps_large_finite_values_finite()
 #[ignore = "requires ROCm/HIPRTC and the AMD GPU plugin cdylib built in the same Cargo profile"]
 fn symbolic_rocm_attention_matches_native_cpu_for_nonfinite_scores()
 -> Result<(), Box<dyn std::error::Error>> {
-    let (mut graph, [sequence, past, present]) = graph(1, 1, 1, 1, 1);
-    graph
-        .nodes_mut()
-        .next()
-        .unwrap()
-        .attributes_mut()
-        .insert("scale".into(), Attribute::Float(1.0));
+    let (graph, [sequence, past, present]) = graph(1, 1, 1, 1, 1, 1.0);
     let builder = || {
         InferenceSession::builder()
             .model_graph(graph.clone(), Default::default())
@@ -353,6 +354,92 @@ fn symbolic_rocm_attention_matches_native_cpu_for_nonfinite_scores()
         assert_eq!(actual_y.len(), 4);
         let gpu_y = as_f32(actual_y).next().unwrap();
         assert!(same(gpu_y, y), "{name}: ROCm Y={gpu_y:?}, CPU Y={cpu_y:?}");
+        assert_eq!(actual_k.as_slice(), expected[1].as_bytes(), "{name}: K");
+        assert_eq!(actual_v.as_slice(), expected[2].as_bytes(), "{name}: V");
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires ROCm/HIPRTC and the AMD GPU plugin cdylib built in the same Cargo profile"]
+fn symbolic_rocm_attention_applies_additive_causal_bias_to_future_scores()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (graph, [sequence, past, present]) = graph(1, 1, 1, 1, 1, 1.0);
+    let builder = || {
+        InferenceSession::builder()
+            .model_graph(graph.clone(), Default::default())
+            .option("optimization", "none")
+            .option("opset_conversion", "none")
+    };
+    let mut cpu = builder().device(DevicePreference::Cpu).build()?;
+    let provider = Arc::new(PluginExecutionProvider::new(
+        symbolic_rocm_spec()?,
+        Arc::new(nxrt_ep_cpu::CpuExecutionProvider::new()?),
+    )?);
+    let session = builder().execution_provider(provider.clone()).build()?;
+    assert!(session.execution_provider_fallback_report().is_none());
+    let invoke =
+        provider.prepare_resident_invocation(&session, &[PluginOutputDisposition::Host; 3])?;
+    let extents = HashMap::from([(sequence, 2), (past, 0), (present, 2)]);
+    let large = f32::from_bits(0x7180_0000); // 2^100; squaring overflows FP32.
+    let empty = Tensor::zeros(DataType::Float32, vec![1, 1, 0, 1])?;
+    let v = Tensor::from_f32(&[1, 2, 1], &[7., 9.])?;
+    for (name, query, keys, want) in [
+        (
+            "masked positive overflow",
+            [large, 0.],
+            [0., large],
+            [f32::NAN, 8.],
+        ),
+        (
+            "masked negative overflow",
+            [large, 0.],
+            [0., -large],
+            [7., 8.],
+        ),
+        ("masked NaN key", [1., 0.], [0., f32::NAN], [f32::NAN; 2]),
+        (
+            "masked zero times infinity",
+            [0.; 2],
+            [0., f32::INFINITY],
+            [f32::NAN; 2],
+        ),
+        ("masked finite score", [1., 0.], [0., 4.], [7., 8.]),
+    ] {
+        let q = Tensor::from_f32(&[1, 2, 1], &query)?;
+        let k = Tensor::from_f32(&[1, 2, 1], &keys)?;
+        let expected = cpu.run(&[
+            ("q", &q),
+            ("k", &k),
+            ("v", &v),
+            ("past_k", &empty),
+            ("past_v", &empty),
+        ])?;
+        let actual = invoke.run(
+            [&q, &k, &v, &empty, &empty]
+                .map(|tensor| PluginDeviceInput::Host(tensor.as_bytes()))
+                .into(),
+            Some(&extents),
+        )?;
+        let [
+            PluginDeviceOutput::Host(actual_y),
+            PluginDeviceOutput::Host(actual_k),
+            PluginDeviceOutput::Host(actual_v),
+        ] = actual.as_slice()
+        else {
+            panic!("{name}: expected Y and both KV readbacks");
+        };
+        let cpu_y = expected[0].to_vec_f32();
+        let gpu_y: Vec<_> = as_f32(actual_y).collect();
+        for (device, got) in [("CPU", cpu_y), ("ROCm", gpu_y)] {
+            assert_eq!(got.len(), want.len());
+            assert!(
+                got.iter()
+                    .zip(want)
+                    .all(|(&x, y)| x.to_bits() == y.to_bits() || (x.is_nan() && y.is_nan())),
+                "{name}: {device} Y={got:?}, expected {want:?}"
+            );
+        }
         assert_eq!(actual_k.as_slice(), expected[1].as_bytes(), "{name}: K");
         assert_eq!(actual_v.as_slice(), expected[2].as_bytes(), "{name}: V");
     }

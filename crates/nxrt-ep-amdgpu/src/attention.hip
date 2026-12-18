@@ -46,7 +46,7 @@ extern "C" __global__ void causal_attention(
     double denominator = 0.0;
     // The unnormalized sum may exceed FP32 even when the final mean is finite.
     double result = 0.0;
-    for (U token = 0; token <= past + q_token; ++token) {
+    for (U token = 0; token < total; ++token) {
         const bool cached = token < past;
         const U kv_row = cached ? group * past + token
                                 : (batch * seq + token - past) * kv_heads + kv_head;
@@ -60,7 +60,9 @@ extern "C" __global__ void causal_attention(
             if (lane < step) sum[lane] += sum[lane + step];
             __syncthreads();
         }
-        const float score = sum[0];
+        // Causality adds a bias to the dot product. Replacing future scores
+        // with -inf would drop NaNs from the dot or from +inf + -inf.
+        const float score = sum[0] + (token > past + q_token ? neg_inf : 0.0f);
         // All lanes must read this score before the next iteration reuses sum.
         __syncthreads();
         // A zero-weight score changes neither accumulator; -inf - -inf is NaN.
