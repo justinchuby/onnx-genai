@@ -330,7 +330,7 @@ impl StandaloneCudaRewrite {
     fn stamp(node: &mut Node, op: &'static str) {
         node.op_type = op.into();
         node.set_domain(CUDA_DOMAIN);
-        node.set_runtime_artifact(Arc::new(Self(op)));
+        node.set_required_runtime_artifact(Arc::new(Self(op)));
     }
 
     pub(crate) fn matches(node: &Node) -> bool {

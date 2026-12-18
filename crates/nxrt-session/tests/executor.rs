@@ -955,9 +955,16 @@ fn dynamic_slice_shape_propagates_directly_to_unsqueeze_and_comparison() {
 #[cfg_attr(not(feature = "gpu-tests"), ignore = "requires a CUDA device")]
 #[test]
 fn cuda_dynamic_decomposed_silu_executes_and_round_trips_portably() {
-    let dtype = DataType::Float16;
+    check_cuda_dynamic_decomposed_silu(17, "basic", DataType::Float16);
+    for dtype in [DataType::Float16, DataType::BFloat16] {
+        check_cuda_dynamic_decomposed_silu(24, "all", dtype);
+    }
+}
+
+#[cfg(feature = "cuda")]
+fn check_cuda_dynamic_decomposed_silu(opset: u64, optimization: &str, dtype: DataType) {
     let mut graph = Graph::new();
-    graph.set_opset_import("", 17);
+    graph.set_opset_import("", opset);
     let data = input(&mut graph, "data", dtype, &[4]);
     let end = input(&mut graph, "end", DataType::Int64, &[1]);
     let start = i64_init(&mut graph, "start", &[1], &[0]);
@@ -985,11 +992,13 @@ fn cuda_dynamic_decomposed_silu_executes_and_round_trips_portably() {
     ));
     graph.add_output(y);
     let bytes = encode_model(&Model::new(&graph)).unwrap();
+    let ep = std::sync::Arc::new(
+        nxrt_ep_cuda::CudaExecutionProvider::initialized(0).expect("initialize CUDA"),
+    );
     let cuda = || {
         InferenceSession::builder()
-            .execution_provider(std::sync::Arc::new(
-                nxrt_ep_cuda::CudaExecutionProvider::initialized(0).expect("initialize CUDA"),
-            ))
+            .execution_provider(ep.clone())
+            .option("optimization", optimization)
             .runtime_policy(nxrt_session::SessionRuntimePolicy::default().with_require_cuda(true))
     };
     let mut fused = cuda().model_bytes(bytes.clone()).build().unwrap();
@@ -1003,9 +1012,28 @@ fn cuda_dynamic_decomposed_silu_executes_and_round_trips_portably() {
     );
 
     let path = std::env::temp_dir().join(format!(
-        "nxrt_cuda_decomposed_silu_{}.onnx",
+        "nxrt_cuda_decomposed_silu_{opset}_{dtype:?}_{}.onnx",
         std::process::id()
     ));
+    let already_rewritten = cuda()
+        .model_graph(
+            fused.graph().clone(),
+            std::sync::Arc::new(nxrt_loader::WeightStore::new()),
+        )
+        .option("ep.context_enable", "1")
+        .option("ep.context_file_path", path.to_str().unwrap())
+        .build()
+        .unwrap();
+    let error = already_rewritten
+        .export_ep_context(std::path::Path::new("source.onnx"), &[])
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("requires a runtime-only artifact")
+    );
+    assert!(!path.exists());
+
     let mut portable = cuda()
         .model_bytes(bytes)
         .option("ep.context_enable", "1")
@@ -1051,7 +1079,12 @@ fn cuda_dynamic_decomposed_silu_executes_and_round_trips_portably() {
             .all(|node| node.domain() != domain)
     );
 
-    let data = Tensor::from_raw(dtype, vec![4], &[0, 0xbe, 0, 0x40, 0, 0xbc, 0, 0x3c]).unwrap();
+    let (data, distinguishing) = match dtype {
+        DataType::Float16 => ([0, 0xbe, 0, 0x40, 0, 0xbc, 0, 0x3c], [0x60, 0xb4]),
+        DataType::BFloat16 => ([0x10, 0xc1, 0, 0x40, 0x80, 0xbf, 0x80, 0x3f], [0x91, 0xba]),
+        _ => unreachable!(),
+    };
+    let data = Tensor::from_raw(dtype, vec![4], &data).unwrap();
     for len in [2, 4] {
         let end = Tensor::from_i64(&[1], &[len as i64]).unwrap();
         let inputs = [("data", &data), ("end", &end)];
@@ -1061,7 +1094,7 @@ fn cuda_dynamic_decomposed_silu_executes_and_round_trips_portably() {
         assert_eq!(output[0].shape, [len]);
         assert_eq!(round_trip[0].shape, [len]);
         assert_eq!(expected[0].shape, [len]);
-        assert_eq!(&expected[0].as_bytes()[..2], &[0x60, 0xb4]);
+        assert_eq!(&expected[0].as_bytes()[..2], &distinguishing);
         assert_eq!(output[0].as_bytes(), expected[0].as_bytes());
         assert_eq!(round_trip[0].as_bytes(), expected[0].as_bytes());
     }

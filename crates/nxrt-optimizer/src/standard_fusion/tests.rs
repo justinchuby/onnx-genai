@@ -97,6 +97,29 @@ fn fuses_silu_and_swish_alpha() {
 }
 
 #[test]
+fn narrow_silu_keeps_the_sigmoid_store_at_opset_24() {
+    for dtype in [DataType::Float16, DataType::BFloat16] {
+        let mut g = Graph::new();
+        g.set_opset_import("", 24);
+        let x = g.create_named_value("x", dtype, static_shape([2, 4]));
+        g.add_input(x);
+        let sig = op(&mut g, "Sigmoid", &[x], dtype, &[2, 4]);
+        let y = op(&mut g, "Mul", &[x, sig], dtype, &[2, 4]);
+        g.add_output(y);
+
+        StandardOpFusion::new()
+            .run(&mut g, &PassContext::new())
+            .unwrap();
+        assert_eq!(count_op(&g, "Swish"), 0);
+        assert_eq!(count_op(&g, "Sigmoid"), 1);
+        assert_eq!(
+            g.node(g.value(y).producer().unwrap()).inputs(),
+            [Some(x), Some(sig)]
+        );
+    }
+}
+
+#[test]
 fn rejects_swish_when_sigmoid_escapes() {
     let mut g = Graph::new();
     g.set_opset_import("", 24);

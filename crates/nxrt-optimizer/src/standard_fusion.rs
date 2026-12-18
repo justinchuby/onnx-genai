@@ -972,6 +972,8 @@ fn fuse_swish(graph: &mut Graph, ctx: &PassContext, emitted: &mut HashSet<NodeId
     }
 
     // Pass 2: Plain SiLU: x * Sigmoid(x) -> Swish (default alpha=1.0).
+    // Keep an explicit narrow Sigmoid store; a provider's Swish may evaluate
+    // the whole activation in FP32 before its single narrow store.
     {
         let replacements = {
             let session = MatchSession::new(graph)?;
@@ -986,7 +988,8 @@ fn fuse_swish(graph: &mut Graph, ctx: &PassContext, emitted: &mut HashSet<NodeId
                 let out = capture_value(&matched, "out")?;
                 let sig_node = graph.node(capture_node(&matched, "sig")?);
                 let dtype = graph.value(x).dtype();
-                if !is_supported_float(dtype)
+                if matches!(dtype, DataType::Float16 | DataType::BFloat16)
+                    || !is_supported_float(dtype)
                     || !sig_node.attributes.is_empty()
                     || !all_nodes_same_dtype(graph, nodes, dtype)
                 {
