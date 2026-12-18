@@ -602,6 +602,20 @@ fn strict_rocm_rms_norm_rounds_float_squares_before_reduction()
 #[ignore = "requires ROCm/HIPRTC and the AMD GPU plugin cdylib built in the same Cargo profile"]
 fn verified_q8_get_rows_reuses_initializer_and_checks_indices()
 -> Result<(), Box<dyn std::error::Error>> {
+    verified_packed_get_rows(nxrt_ir::dequantize_packed::Format::Q8_0, 576)
+}
+
+#[test]
+#[ignore = "requires ROCm/HIPRTC and the AMD GPU plugin cdylib built in the same Cargo profile"]
+fn verified_q5_get_rows_reuses_initializer_and_checks_indices()
+-> Result<(), Box<dyn std::error::Error>> {
+    verified_packed_get_rows(nxrt_ir::dequantize_packed::Format::Q5_0, 896)
+}
+
+fn verified_packed_get_rows(
+    format: nxrt_ir::dequantize_packed::Format,
+    width: usize,
+) -> Result<(), Box<dyn std::error::Error>> {
     use nxrt_ir::dequantize_packed::Format;
     use nxrt_ir::{gguf_functions, onnx::*};
 
@@ -634,11 +648,17 @@ fn verified_q8_get_rows_reuses_initializer_and_checks_indices()
     }
 
     const ROWS: usize = 7;
-    const WIDTH: usize = 576;
-    let mut packed = Vec::new();
-    let qcode = |row, col| ((row * 7 + col) % 19) as i8 - 9;
+    let (block_width, block_bytes) = format.block();
+    let mut packed = Vec::with_capacity(ROWS * (width / block_width) * block_bytes);
+    let qcode = |row, col| {
+        if format == Format::Q5_0 {
+            ((row * 7 + col) % 32) as i8 - 16
+        } else {
+            ((row * 7 + col) % 19) as i8 - 9
+        }
+    };
     for row in 0..ROWS {
-        for block in 0..WIDTH / 32 {
+        for block in 0..width / block_width {
             packed.extend(
                 if block.is_multiple_of(2) {
                     0x3800_u16
@@ -647,13 +667,26 @@ fn verified_q8_get_rows_reuses_initializer_and_checks_indices()
                 }
                 .to_le_bytes(),
             );
-            packed.extend((0..32).map(|lane| qcode(row, block * 32 + lane) as u8));
+            let quant = |lane| qcode(row, block * block_width + lane);
+            if format == Format::Q5_0 {
+                let mut high = 0u32;
+                let mut low = [0u8; 16];
+                for lane in 0..block_width {
+                    let code = (quant(lane) + 16) as u8;
+                    high |= u32::from(code >> 4) << lane;
+                    low[lane % 16] |= (code & 15) << (4 * (lane / 16));
+                }
+                packed.extend(high.to_le_bytes());
+                packed.extend(low);
+            } else {
+                packed.extend((0..block_width).map(|lane| quant(lane) as u8));
+            }
         }
     }
     let model = |dtype, sequence| {
         let declaration = gguf_functions::PackedGetRows {
-            format: Format::Q8_0,
-            shape: vec![ROWS as i64, WIDTH as i64],
+            format,
+            shape: vec![ROWS as i64, width as i64],
             batch_dims: 0,
             output_dtype: DataType::Float32,
         }
@@ -677,7 +710,7 @@ fn verified_q8_get_rows_reuses_initializer_and_checks_indices()
                 output: vec![value(
                     "embedding",
                     DataType::Float32,
-                    &[1, sequence, WIDTH as i64],
+                    &[1, sequence, width as i64],
                 )],
                 initializer: vec![TensorProto {
                     name: "packed".into(),
@@ -716,9 +749,9 @@ fn verified_q8_get_rows_reuses_initializer_and_checks_indices()
     let oracle = |ids: &[usize]| {
         ids.iter()
             .flat_map(|&row| {
-                (0..WIDTH).map(move |col| {
+                (0..width).map(move |col| {
                     f32::from(qcode(row, col))
-                        * if (col / 32).is_multiple_of(2) {
+                        * if (col / block_width).is_multiple_of(2) {
                             0.5
                         } else {
                             -1.
@@ -729,6 +762,12 @@ fn verified_q8_get_rows_reuses_initializer_and_checks_indices()
     };
     for dtype in [DataType::Int32, DataType::Int64] {
         let mut session = build(dtype)?;
+        let mut reference = InferenceSession::builder()
+            .model_bytes(model(dtype, 3))
+            .device(DevicePreference::Cpu)
+            .option("optimization", "none")
+            .option("opset_conversion", "none")
+            .build()?;
         assert!(session.execution_provider_fallback_report().is_none());
         let node = session.graph().nodes().values().next().unwrap();
         assert_eq!(node.op_type, PLUGIN_FUSED_OP);
@@ -751,8 +790,12 @@ fn verified_q8_get_rows_reuses_initializer_and_checks_indices()
             Tensor::from_raw(dtype, vec![1, 3], &bytes).unwrap()
         };
         for (ids, expected) in [([-1, 0, 0], [6, 0, 0]), ([-7, 2, 1], [0, 2, 1])] {
-            let y = session.run(&[("ids", &tensor(ids))])?;
-            assert_eq!(y[0].to_vec_f32(), oracle(&expected));
+            let input = tensor(ids);
+            let expected = oracle(&expected);
+            let y = session.run(&[("ids", &input)])?;
+            let cpu = reference.run(&[("ids", &input)])?;
+            assert_eq!(cpu[0].to_vec_f32(), expected, "Native CPU {format:?}");
+            assert_eq!(y[0].to_vec_f32(), expected, "ROCm {format:?}");
         }
         let Err(error) = session.run(&[("ids", &tensor([0, -8, 1]))]) else {
             panic!("out-of-range ID must not publish the output");

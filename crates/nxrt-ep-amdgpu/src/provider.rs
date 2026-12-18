@@ -15,7 +15,7 @@ use crate::hiprtc::HipRtc;
 use crate::matmul::{self, MatMul};
 use crate::migraphx::Migraphx;
 use crate::rms_norm::{self, RmsNorm};
-use crate::{PackedGeometry, q8_get_rows::GetRows, q8_projection::Projection};
+use crate::{PackedGeometry, packed_get_rows::GetRows, q8_projection::Projection};
 
 /// Linux AMD GPU provider using the HIP and MIGraphX C libraries.
 pub struct AmdGpuExecutionProvider {
@@ -24,7 +24,7 @@ pub struct AmdGpuExecutionProvider {
     migraphx: Arc<Migraphx>,
     hiprtc: Result<HipRtc>,
     q8_module: OnceLock<Result<Arc<HipKernel>>>,
-    q8_rows_module: OnceLock<Result<Arc<HipKernel>>>,
+    packed_rows_module: OnceLock<Result<Arc<HipKernel>>>,
     attention_module: OnceLock<Result<Arc<HipKernel>>>,
     rms_norm_module: OnceLock<Result<Arc<HipKernel>>>,
 }
@@ -47,35 +47,10 @@ impl AmdGpuExecutionProvider {
             migraphx,
             hiprtc,
             q8_module: OnceLock::new(),
-            q8_rows_module: OnceLock::new(),
+            packed_rows_module: OnceLock::new(),
             attention_module: OnceLock::new(),
             rms_norm_module: OnceLock::new(),
         })
-    }
-
-    fn q8_kernel(&self, rows: bool) -> Result<Arc<HipKernel>> {
-        let (module, source, name) = if rows {
-            (
-                &self.q8_rows_module,
-                concat!(
-                    include_str!("q8_block.hip"),
-                    include_str!("q8_get_rows.hip"),
-                    "\0"
-                ),
-                c"q8_get_rows",
-            )
-        } else {
-            (
-                &self.q8_module,
-                concat!(
-                    include_str!("q8_block.hip"),
-                    include_str!("q8_projection.hip"),
-                    "\0"
-                ),
-                c"q8_projection",
-            )
-        };
-        self.hip_kernel(module, source, name)
     }
 
     fn hip_kernel(
@@ -386,13 +361,29 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
             return match PackedGeometry::from_node(node, opset)? {
                 PackedGeometry::Projection(geometry) => Ok(Box::new(Projection::new(
                     geometry,
-                    self.q8_kernel(false)?,
+                    self.hip_kernel(
+                        &self.q8_module,
+                        concat!(
+                            include_str!("packed_half_scale.hip"),
+                            include_str!("q8_projection.hip"),
+                            "\0"
+                        ),
+                        c"q8_projection",
+                    )?,
                     self.device,
                     shapes,
                 )?)),
                 PackedGeometry::GetRows(geometry) => Ok(Box::new(GetRows::new(
                     geometry,
-                    self.q8_kernel(true)?,
+                    self.hip_kernel(
+                        &self.packed_rows_module,
+                        concat!(
+                            include_str!("packed_half_scale.hip"),
+                            include_str!("packed_get_rows.hip"),
+                            "\0"
+                        ),
+                        c"packed_get_rows",
+                    )?,
                     self.hip.clone(),
                     self.device,
                 )?)),
