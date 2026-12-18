@@ -43,6 +43,9 @@ retains its bodies, then uses the existing native executor. There is no second
 control-flow interpreter. The CPU facade and hook-free execution leaf share one
 immutable registry, allocator, memory-resource family and lazy workspace pool.
 Root and child executors retain the same leaf and canonical `WeightStore`.
+Graph-kernel roots and their children enter the selected host executor directly.
+Ordinary session children still consult session placement policy when compiling a
+new body specialization, including mixed placement where supported.
 Configure the allocator before sharing the execution context; `with_memory`
 returns an error rather than splitting an already-shared resource family.
 

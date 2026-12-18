@@ -482,6 +482,7 @@ pub(crate) struct Executor {
     pub(super) weights: Arc<WeightStore>,
     pub(super) ep: Arc<dyn ExecutionProvider>,
     pub(super) fallback_ep: Option<Arc<dyn ExecutionProvider>>,
+    pub(super) child_placement: ChildPlacement,
     /// Opt-in mixed-provider coordinator. When present, ordinary tensor runs
     /// dispatch through its per-provider child executors; the legacy fields
     /// remain an inert empty scaffold so default single-EP behavior is unchanged.
@@ -2481,6 +2482,7 @@ pub(super) struct ChildInputSignature {
 pub(crate) struct ChildExecutor {
     pub(super) load_limits: nxrt_loader::OnnxLoadLimits,
     pub(super) runtime_policy: crate::SessionRuntimePolicy,
+    pub(super) placement: ChildPlacement,
     pub(super) execution_resources: Option<Arc<nxrt_ep_api::resources::ExecutionResources>>,
     pub(super) name: String,
     pub(super) template: Graph,
