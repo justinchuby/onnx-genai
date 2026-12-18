@@ -545,7 +545,7 @@ mod tests {
             let _guard = budget.enter();
             tokenizer
                 .inner()
-                .encode(&"a".repeat(8192), false)
+                .encode("a".repeat(8192), false)
                 .err()
                 .expect("candidate scans must obey the entered budget")
         };
