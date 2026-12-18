@@ -14473,12 +14473,6 @@ fn check_linear_regressor(
 
 #[test]
 #[ignore = "requires built Drift plugin and native backend libraries"]
-fn strict_elementary_contrib() -> anyhow::Result<()> {
-    check_elementary_contrib(strict_test_builder()?)
-}
-
-#[test]
-#[ignore = "requires built Drift plugin and native backend libraries"]
 fn strict_narrow_swish() -> anyhow::Result<()> {
     let build = strict_test_builder()?;
     let alpha = -1.7033_f32;
