@@ -951,6 +951,122 @@ fn dynamic_slice_shape_propagates_directly_to_unsqueeze_and_comparison() {
     assert_eq!(outputs[0].as_bytes(), &[1, 1, 0, 1, 0, 0]);
 }
 
+#[cfg(feature = "cuda")]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "requires a CUDA device")]
+#[test]
+fn cuda_dynamic_decomposed_silu_executes_and_round_trips_portably() {
+    let dtype = DataType::Float16;
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 17);
+    let data = input(&mut graph, "data", dtype, &[4]);
+    let end = input(&mut graph, "end", DataType::Int64, &[1]);
+    let start = i64_init(&mut graph, "start", &[1], &[0]);
+    let length = graph.intern_symbol("sliced_length");
+    let sliced = graph.create_value(dtype, vec![length.into()]);
+    let sigmoid = graph.create_value(dtype, vec![length.into()]);
+    let y = graph.create_named_value("y", dtype, vec![length.into()]);
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "Slice",
+        vec![Some(data), Some(start), Some(end)],
+        vec![sliced],
+    ));
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "Sigmoid",
+        vec![Some(sliced)],
+        vec![sigmoid],
+    ));
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "Mul",
+        vec![Some(sliced), Some(sigmoid)],
+        vec![y],
+    ));
+    graph.add_output(y);
+    let bytes = encode_model(&Model::new(&graph)).unwrap();
+    let cuda = || {
+        InferenceSession::builder()
+            .execution_provider(std::sync::Arc::new(
+                nxrt_ep_cuda::CudaExecutionProvider::initialized(0).expect("initialize CUDA"),
+            ))
+            .runtime_policy(nxrt_session::SessionRuntimePolicy::default().with_require_cuda(true))
+    };
+    let mut fused = cuda().model_bytes(bytes.clone()).build().unwrap();
+    let domain = "pkg.nxrt._private.cuda";
+    assert!(
+        fused
+            .graph()
+            .nodes()
+            .values()
+            .any(|node| { node.domain() == domain && node.op_type == "DecomposedSilu" })
+    );
+
+    let path = std::env::temp_dir().join(format!(
+        "nxrt_cuda_decomposed_silu_{}.onnx",
+        std::process::id()
+    ));
+    let mut portable = cuda()
+        .model_bytes(bytes)
+        .option("ep.context_enable", "1")
+        .option("ep.context_file_path", path.to_str().unwrap())
+        .build()
+        .unwrap();
+    let exported = portable
+        .export_ep_context(std::path::Path::new("source.onnx"), &[])
+        .unwrap();
+    let exported_graph =
+        nxrt_loader::load_model(&exported, &nxrt_loader::OnnxLoadLimits::default()).unwrap();
+    assert!(
+        exported_graph
+            .nodes()
+            .values()
+            .all(|node| node.is_default_domain())
+    );
+    assert!(!exported_graph.opset_imports().contains_key(domain));
+    for op in ["Sigmoid", "Mul"] {
+        assert!(
+            exported_graph
+                .nodes()
+                .values()
+                .any(|node| node.op_type == op)
+        );
+    }
+    drop(exported_graph);
+    let reloaded = std::fs::read(&exported).unwrap();
+    std::fs::remove_file(exported).unwrap();
+    let mut reloaded = cuda().model_bytes(reloaded).build().unwrap();
+    assert!(
+        reloaded
+            .graph()
+            .nodes()
+            .values()
+            .any(|node| { node.domain() == domain && node.op_type == "DecomposedSilu" })
+    );
+    assert!(
+        portable
+            .graph()
+            .nodes()
+            .values()
+            .all(|node| node.domain() != domain)
+    );
+
+    let data = Tensor::from_raw(dtype, vec![4], &[0, 0xbe, 0, 0x40, 0, 0xbc, 0, 0x3c]).unwrap();
+    for len in [2, 4] {
+        let end = Tensor::from_i64(&[1], &[len as i64]).unwrap();
+        let inputs = [("data", &data), ("end", &end)];
+        let output = fused.run(&inputs).unwrap();
+        let expected = portable.run(&inputs).unwrap();
+        let round_trip = reloaded.run(&inputs).unwrap();
+        assert_eq!(output[0].shape, [len]);
+        assert_eq!(round_trip[0].shape, [len]);
+        assert_eq!(expected[0].shape, [len]);
+        assert_eq!(&expected[0].as_bytes()[..2], &[0x60, 0xb4]);
+        assert_eq!(output[0].as_bytes(), expected[0].as_bytes());
+        assert_eq!(round_trip[0].as_bytes(), expected[0].as_bytes());
+    }
+}
+
 #[test]
 fn dynamic_slice_shape_propagates_through_movement_and_broadcast_chain() {
     let mut g = Graph::new();

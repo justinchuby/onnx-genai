@@ -359,7 +359,9 @@ not yet wired) · **🔬 custom** (needs a fused NVRTC/CUTLASS kernel).
 Standalone CUDA rewrites a closed `Sigmoid(X)` / `Mul(X, sigmoid)` pair in
 Float16 or BFloat16 to `pkg.nxrt._private.cuda::DecomposedSilu`. It preserves
 both narrow stores and can fuse into SwiGLU. This internal registration is
-not part of the coverage matrix or the ORT plugin registry. Public
+not part of the coverage matrix or the ORT plugin registry. Source models must
+use standard `Sigmoid` and `Mul`; sessions configured for EPContext export
+retain those operators so the exported model remains executable after reload. Public
 `com.microsoft::Silu` keeps its single-op rounding. ORT's internal optimizer
 still uses the contrib spelling with an in-memory marker because its rewrite
 admission requires an advertised schema.

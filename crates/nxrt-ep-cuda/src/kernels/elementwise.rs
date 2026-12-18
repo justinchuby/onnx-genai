@@ -33,7 +33,7 @@ use nxrt_ir::{Attribute, DataType, Node, Shape};
 
 use crate::device_metadata::{DeviceMetadataCache, WarmMetadata, publish_metadata_candidate};
 use crate::error::{driver_err, not_implemented};
-use crate::optimizer::{OrtDecomposedSilu, SILU_MUL_FUSION_ATTR};
+use crate::optimizer::{OrtDecomposedSilu, SILU_MUL_FUSION_ATTR, StandaloneCudaRewrite};
 use crate::runtime::{CudaRuntime, cuptr};
 
 /// Threads per block for the 1-D pointwise grids (a full warp-multiple block).
@@ -539,6 +539,9 @@ impl KernelFactory for UnaryFactory {
         _input_shapes: &[Shape],
         input_dtypes: &[DataType],
     ) -> Option<String> {
+        if let Err(error) = StandaloneCudaRewrite::validate(node) {
+            return Some(error.to_string());
+        }
         let op = self.op.for_node(node);
         if op != UnaryOp::DecomposedSilu {
             return None;
@@ -550,6 +553,7 @@ impl KernelFactory for UnaryFactory {
     }
 
     fn create(&self, node: &Node, _input_shapes: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
+        StandaloneCudaRewrite::validate(node)?;
         Ok(Box::new(UnaryKernel {
             op: self.op.for_node(node),
             runtime: self.runtime.clone(),

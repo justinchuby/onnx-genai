@@ -336,7 +336,17 @@ pub fn try_run_cuda_with_origin_offset(
     offset: usize,
 ) -> nxrt_ep_api::Result<Vec<Vec<u8>>> {
     let (graph, node_id) = build_graph(op, domain, opset, inputs, outputs, attrs);
-    let model = Model::new(&graph);
+    try_run_cuda_node(ep, graph.node(node_id), opset, inputs, outputs, offset)
+}
+
+pub fn try_run_cuda_node(
+    ep: &CudaExecutionProvider,
+    node: &Node,
+    opset: u64,
+    inputs: &[Tensor],
+    outputs: &[(DataType, Vec<usize>)],
+    offset: usize,
+) -> nxrt_ep_api::Result<Vec<Vec<u8>>> {
     let concrete_shapes = inputs
         .iter()
         .map(|tensor| tensor.shape.clone())
@@ -357,21 +367,14 @@ pub fn try_run_cuda_with_origin_offset(
             }
         })
         .collect::<Vec<_>>();
-    let claim = ep.supports_op(
-        model.graph.node(node_id),
-        opset,
-        &claim_shapes,
-        &claim_dtypes,
-        &[],
-    );
+    let claim = ep.supports_op(node, opset, &claim_shapes, &claim_dtypes, &[]);
     assert!(
         claim.is_supported(),
-        "{op} (opset {opset}) must be claimed by the CUDA EP, got: {:?}",
+        "{} (opset {opset}) must be claimed by the CUDA EP, got: {:?}",
+        node.op_type,
         claim.reason()
     );
-    let kernel = ep
-        .get_kernel(model.graph.node(node_id), &concrete_shapes, opset)
-        .unwrap();
+    let kernel = ep.get_kernel(node, &concrete_shapes, opset)?;
 
     let input_buffers = inputs
         .iter()

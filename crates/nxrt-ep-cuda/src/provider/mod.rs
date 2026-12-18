@@ -1536,6 +1536,7 @@ impl CudaExecutionProvider {
     }
 
     fn validate_execution_surface(&self, node: &Node) -> Result<()> {
+        crate::optimizer::StandaloneCudaRewrite::validate(node)?;
         // The construction contract also identifies the shipped plugin surface.
         if matches!(
             self.conv_transpose_contract,

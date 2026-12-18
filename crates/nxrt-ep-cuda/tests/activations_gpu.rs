@@ -209,6 +209,34 @@ fn private_decomposed_silu_dispatch_matches_unfused_narrow_kernels() {
     ] {
         let output = [(dtype, shape.to_vec())];
         let x = float_input(dtype, &shape, &values);
+        let authored = Node::new(NodeId(0), OP, vec![], vec![]).with_domain(DOMAIN);
+        assert!(
+            !ep.supports_op(&authored, 1, &[nxrt_ir::static_shape(shape)], &[dtype], &[])
+                .is_supported()
+        );
+        assert!(ep.get_kernel(&authored, &[shape.to_vec()], 1).is_err());
+        let (mut graph, sig_id) =
+            common::build_graph("Sigmoid", "", 22, std::slice::from_ref(&x), &output, &[]);
+        let input = graph.inputs()[0];
+        let sigmoid_value = graph.node(sig_id).outputs()[0].unwrap();
+        let y = graph.create_named_value("y", dtype, nxrt_ir::static_shape(shape));
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "Mul",
+            vec![Some(input), Some(sigmoid_value)],
+            vec![y],
+        ));
+        graph.set_outputs(vec![y]);
+        let pass = ep
+            .custom_passes()
+            .into_iter()
+            .find(|pass| pass.name() == "CudaSiluFusion")
+            .unwrap();
+        pass.run(&mut graph, &nxrt_ir::graph_rewrite::PassContext::new())
+            .unwrap();
+        assert_eq!(graph.num_nodes(), 1);
+        let node = graph.node(graph.value(y).producer().unwrap());
+        assert_eq!((node.domain(), node.op_type.as_str()), (DOMAIN, OP));
         let mut sigmoid = x.clone();
         sigmoid.bytes = run_cuda(
             &ep,
@@ -222,7 +250,8 @@ fn private_decomposed_silu_dispatch_matches_unfused_narrow_kernels() {
         .pop()
         .unwrap();
         let unfused = run_cuda(&ep, "Mul", "", 22, &[x.clone(), sigmoid], &output, &[]);
-        let private = run_cuda(&ep, OP, DOMAIN, 1, std::slice::from_ref(&x), &output, &[]);
+        let private =
+            common::try_run_cuda_node(&ep, node, 1, std::slice::from_ref(&x), &output, 0).unwrap();
         assert_eq!(private, unfused, "{dtype:?} must round at both ONNX stores");
         let contrib = run_cuda(
             &ep,
@@ -268,8 +297,7 @@ fn private_decomposed_silu_dispatch_matches_unfused_narrow_kernels() {
             "{dtype:?} SwiGLU must retain the SiLU store"
         );
 
-        let node = Node::new(NodeId(0), OP, vec![], vec![]).with_domain(DOMAIN);
-        let kernel = ep.get_kernel(&node, &[], 1).unwrap();
+        let kernel = ep.get_kernel(node, &[shape.to_vec()], 1).unwrap();
         assert!(kernel.supports_metadata_output_shapes());
         assert_eq!(
             kernel

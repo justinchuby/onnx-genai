@@ -323,6 +323,35 @@ pub(crate) enum CudaSiluFusion {
 /// an advertised schema and shape plan, so it still uses the contrib spelling.
 pub(crate) struct OrtDecomposedSilu;
 
+/// A CUDA-private node is executable only as the product of a native rewrite.
+pub(crate) struct StandaloneCudaRewrite(&'static str);
+
+impl StandaloneCudaRewrite {
+    fn stamp(node: &mut Node, op: &'static str) {
+        node.op_type = op.into();
+        node.set_domain(CUDA_DOMAIN);
+        node.set_runtime_artifact(Arc::new(Self(op)));
+    }
+
+    pub(crate) fn matches(node: &Node) -> bool {
+        node.domain() == CUDA_DOMAIN
+            && node
+                .runtime_artifact::<Self>()
+                .is_some_and(|rewrite| rewrite.0 == node.op_type)
+    }
+
+    pub(crate) fn validate(node: &Node) -> nxrt_ep_api::Result<()> {
+        if node.domain() == CUDA_DOMAIN && !Self::matches(node) {
+            return Err(nxrt_ep_api::EpError::KernelFailed(format!(
+                "cuda_ep: {}::{} is internal to CUDA graph rewriting; export the equivalent standard ONNX operators instead",
+                node.domain(),
+                node.op_type,
+            )));
+        }
+        Ok(())
+    }
+}
+
 pub(crate) fn cuda_optimization_passes(
     device: Option<CudaDeviceCapabilities>,
     packed_arithmetic: Option<nxrt_optimizer::quantized_matmul::PackedArithmeticPolicy>,
@@ -409,7 +438,10 @@ impl OptimizationPass for CudaSiluFusion {
         "CudaSiluFusion"
     }
 
-    fn run(&self, graph: &mut Graph, _ctx: &PassContext) -> OptimizerResult<()> {
+    fn run(&self, graph: &mut Graph, ctx: &PassContext) -> OptimizerResult<()> {
+        if ctx.requires_serializable_graph() {
+            return Ok(());
+        }
         let changed = SILU_DECOMPOSITION.rewrite(
             graph,
             |graph, matched| {
@@ -431,15 +463,18 @@ impl OptimizationPass for CudaSiluFusion {
             |graph, (sigmoid_id, mul_id, x)| {
                 let mul = graph.node(mul_id);
                 let mut silu = mul.clone();
-                let (domain, op) = match self {
-                    Self::Standalone => (CUDA_DOMAIN, DECOMPOSED_SILU_OP),
+                let domain = match self {
+                    Self::Standalone => {
+                        StandaloneCudaRewrite::stamp(&mut silu, DECOMPOSED_SILU_OP);
+                        CUDA_DOMAIN
+                    }
                     Self::OrtPlugin => {
+                        silu.op_type = "Silu".into();
+                        silu.set_domain(MICROSOFT_DOMAIN);
                         silu.set_runtime_artifact(Arc::new(OrtDecomposedSilu));
-                        (MICROSOFT_DOMAIN, "Silu")
+                        MICROSOFT_DOMAIN
                     }
                 };
-                silu.op_type = op.into();
-                silu.set_domain(domain);
                 silu.version = None;
                 silu.set_inputs(vec![Some(x)]);
                 graph.replace_node(mul_id, silu);
@@ -3123,7 +3158,9 @@ impl CudaSwiGluFusion {
             return false;
         }
         match node.op_type.as_str() {
-            DECOMPOSED_SILU_OP => node.domain() == CUDA_DOMAIN && node.attributes.is_empty(),
+            DECOMPOSED_SILU_OP => {
+                StandaloneCudaRewrite::matches(node) && node.attributes.is_empty()
+            }
             "Silu" => node.domain() == MICROSOFT_DOMAIN,
             "Swish" => {
                 matches!(node.domain(), "" | "ai.onnx")
@@ -5078,9 +5115,29 @@ mod tests {
             assert_eq!(node.inputs(), [Some(graph.inputs()[0])]);
             assert_eq!(node.outputs(), [Some(silu)]);
             assert!(node.attributes.is_empty());
+            assert!(StandaloneCudaRewrite::matches(node));
+            let mut retagged = node.clone();
+            retagged.op_type = "OtherOp".into();
+            assert!(StandaloneCudaRewrite::validate(&retagged).is_err());
             assert_eq!(graph.value(silu).dtype(), dtype);
             graph.validate().unwrap();
         }
+    }
+
+    #[test]
+    fn decomposed_silu_keeps_narrow_stores_in_portable_graphs() {
+        let mut graph = decomposed_swiglu_glue_graph(DataType::Float16);
+        CudaSiluFusion::Standalone
+            .run(&mut graph, &PassContext::new().with_serializable_graph())
+            .unwrap();
+        assert_eq!(graph.num_nodes(), 3);
+        assert!(
+            graph
+                .nodes()
+                .values()
+                .all(|node| { node.is_default_domain() && !node.has_runtime_artifact() })
+        );
+        graph.validate().unwrap();
     }
 
     #[test]

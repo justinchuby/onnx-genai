@@ -1,4 +1,5 @@
 use super::*;
+use crate::optimizer::StandaloneCudaRewrite;
 
 fn specialized_opset(node: &Node) -> u64 {
     if node.domain().is_empty() { 29 } else { 1 }
@@ -894,6 +895,61 @@ impl ExecutionProvider for CudaExecutionProvider {
             )));
         }
         self.create_registered_kernel(op, shapes, opset)
+    }
+
+    fn claim_graph(&self, graph: &Graph) -> Result<Vec<NodeId>> {
+        if matches!(
+            self.conv_transpose_contract,
+            ConvTransposeContract::OrtPlugin
+        ) {
+            return Ok(Vec::new());
+        }
+        // Private rewrites have no shared shape rules. Dispatch unresolved
+        // outputs through the kernel's metadata sizing hook.
+        Ok(graph
+            .nodes()
+            .iter()
+            .filter_map(|(id, node)| {
+                if !StandaloneCudaRewrite::matches(node)
+                    || node.output_values().all(|value| {
+                        graph
+                            .value(value)
+                            .tensor_shape()
+                            .is_some_and(|shape| shape.iter().all(|dim| dim.is_static()))
+                    })
+                {
+                    return None;
+                }
+                let opset = graph.effective_opset(node)?;
+                let (shapes, dtypes): (Vec<_>, Vec<_>) = node
+                    .input_values()
+                    .map(|id| {
+                        let value = graph.value(id);
+                        (value.shape().to_vec(), value.dtype())
+                    })
+                    .unzip();
+                self.supports_op(node, opset, &shapes, &dtypes, &[])
+                    .is_supported()
+                    .then_some(id)
+            })
+            .collect())
+    }
+
+    fn get_graph_kernel(
+        &self,
+        request: nxrt_ep_api::GraphKernelRequest<'_>,
+        shapes: &[Vec<usize>],
+        opset: u64,
+    ) -> Result<Box<dyn Kernel>> {
+        StandaloneCudaRewrite::validate(request.node)?;
+        if !StandaloneCudaRewrite::matches(request.node) {
+            return Err(EpError::NoEpForOp {
+                domain: request.node.domain().to_owned(),
+                op_type: request.node.op_type.clone(),
+                opset,
+            });
+        }
+        self.get_kernel(request.node, shapes, opset)
     }
 
     fn get_kernel_for_executor(
