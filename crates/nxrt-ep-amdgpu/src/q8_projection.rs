@@ -87,12 +87,18 @@ impl Q8Geometry {
                 self.depth, self.packed_bytes
             )));
         }
+        let concrete_x = nxrt_ir::as_static_shape(x);
         let x_contiguous = x_layout.strides.is_none()
-            || nxrt_ir::as_static_shape(x).is_some_and(|shape| x_layout.is_contiguous(&shape));
+            || concrete_x
+                .as_ref()
+                .is_some_and(|shape| x_layout.is_contiguous(shape));
         if !x_contiguous || !w_layout.is_contiguous(&[self.packed_bytes]) {
             return Err(EpError::KernelFailed(
                 "AMD GPU Q8_0 projection requires contiguous device tensors; materialize strided operands before binding".into(),
             ));
+        }
+        if let Some(x) = concrete_x {
+            self.validate_geometry(&x, &[self.packed_bytes])?;
         }
         Ok(())
     }
@@ -114,7 +120,8 @@ impl Q8Geometry {
             )))?;
         let blocks = u32::try_from(outputs.div_ceil((THREADS / TILE_LANES) as usize))
             .ok()
-            .filter(|&blocks| blocks <= i32::MAX as u32)
+            // HIP requires gridDim.x * blockDim.x < 2^32.
+            .filter(|&blocks| blocks.checked_mul(THREADS).is_some())
             .ok_or_else(|| EpError::KernelFailed(format!(
                 "AMD GPU Q8_0 projection needs too many blocks for {outputs} outputs; split the activation batch"
             )))?;
@@ -220,4 +227,44 @@ impl Kernel for Projection {
 
 fn ptr_arg<T>(arg: &mut T) -> *mut c_void {
     std::ptr::from_mut(arg).cast()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn launch_rejects_a_padded_grid_with_two_to_the_32_threads() {
+        let geometry = Q8Geometry {
+            width: 65_536,
+            depth: 1_024,
+            packed_bytes: 65_536 * (1_024 / 32) * 34,
+        };
+        assert!(
+            geometry
+                .validate_geometry(&[2_047, 1_024], &[geometry.packed_bytes])
+                .is_ok()
+        );
+        assert!(
+            geometry
+                .validate_geometry(&[2_048, 1_024], &[geometry.packed_bytes])
+                .is_err()
+        );
+        let geometry = Q8Geometry {
+            width: 1,
+            ..geometry
+        };
+        let first_invalid = ((u32::MAX / THREADS) * (THREADS / TILE_LANES)) as usize + 1;
+        assert!(
+            geometry
+                .validate_geometry(&[first_invalid - 1, 1_024], &[geometry.packed_bytes])
+                .is_ok()
+        );
+        assert!(
+            geometry
+                .validate_geometry(&[first_invalid, 1_024], &[geometry.packed_bytes])
+                .is_err()
+        );
+    }
 }

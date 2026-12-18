@@ -139,12 +139,16 @@ const Q8_ROWS: usize = 3;
 const Q8_WIDTH: usize = 13;
 const Q8_DEPTH: usize = 64;
 
-fn packed_projection_model(tamper: bool, packed_bytes: usize) -> Vec<u8> {
+fn packed_projection_model(
+    tamper: bool,
+    packed_bytes: usize,
+    initializer: Option<&[u8]>,
+) -> Vec<u8> {
     use nxrt_ir::dequantize_packed::Format;
     use nxrt_ir::gguf_functions;
     use nxrt_ir::onnx::{
-        GraphProto, ModelProto, NodeProto, OperatorSetIdProto, TensorShapeProto, TypeProto,
-        ValueInfoProto, tensor_shape_proto, type_proto,
+        GraphProto, ModelProto, NodeProto, OperatorSetIdProto, TensorProto, TensorShapeProto,
+        TypeProto, ValueInfoProto, tensor_shape_proto, type_proto,
     };
 
     let value = |name: &str, dtype: DataType, shape: &[usize]| ValueInfoProto {
@@ -183,6 +187,19 @@ fn packed_projection_model(tamper: bool, packed_bytes: usize) -> Vec<u8> {
         output: vec!["y".into()],
         ..Default::default()
     };
+    let mut inputs = vec![value("x", DataType::Float32, &[Q8_ROWS, Q8_DEPTH])];
+    let mut initializers = Vec::new();
+    if let Some(bytes) = initializer {
+        initializers.push(TensorProto {
+            dims: vec![packed_bytes as i64],
+            data_type: DataType::Uint8.to_onnx(),
+            raw_data: bytes.to_vec(),
+            name: "packed_weight".into(),
+            ..Default::default()
+        });
+    } else {
+        inputs.push(value("packed_weight", DataType::Uint8, &[packed_bytes]));
+    }
     ModelProto {
         ir_version: 12,
         opset_import: vec![
@@ -197,10 +214,8 @@ fn packed_projection_model(tamper: bool, packed_bytes: usize) -> Vec<u8> {
         ],
         graph: Some(GraphProto {
             name: "packed_projection".into(),
-            input: vec![
-                value("x", DataType::Float32, &[Q8_ROWS, Q8_DEPTH]),
-                value("packed_weight", DataType::Uint8, &[packed_bytes]),
-            ],
+            input: inputs,
+            initializer: initializers,
             output: vec![value("y", DataType::Float32, &[Q8_ROWS, Q8_WIDTH])],
             node: vec![call],
             ..Default::default()
@@ -219,9 +234,9 @@ fn verified_q8_projection_reuses_packed_device_weights() -> Result<(), Box<dyn s
     let (block_width, block_bytes) = Format::Q8_0.block();
     let blocks = Q8_DEPTH / block_width;
     let packed_bytes = Q8_WIDTH * blocks * block_bytes;
-    let build = |tamper, bytes| {
+    let build = |tamper, bytes, initializer: Option<&[u8]>| {
         InferenceSession::builder()
-            .model_bytes(packed_projection_model(tamper, bytes))
+            .model_bytes(packed_projection_model(tamper, bytes, initializer))
             .device(DevicePreference::Explicit {
                 device_type: DeviceType::Rocm,
                 index: 0,
@@ -231,7 +246,7 @@ fn verified_q8_projection_reuses_packed_device_weights() -> Result<(), Box<dyn s
             .build()
             .map_err(Box::new)
     };
-    let session = build(false, packed_bytes)?;
+    let session = build(false, packed_bytes, None)?;
     assert!(session.execution_provider_fallback_report().is_none());
     let node = session.graph().nodes().values().next().unwrap();
     assert_eq!(node.op_type, PLUGIN_FUSED_OP);
@@ -259,6 +274,20 @@ fn verified_q8_projection_reuses_packed_device_weights() -> Result<(), Box<dyn s
             .is_err()
     );
     let weights = invoke.upload_input(1, &packed, None)?;
+    let constant = build(false, packed_bytes, Some(&packed))?;
+    assert!(constant.execution_provider_fallback_report().is_none());
+    assert_eq!(constant.inputs().len(), 1);
+    let node = constant.graph().nodes().values().next().unwrap();
+    assert_eq!(node.op_type, PLUGIN_FUSED_OP);
+    assert_eq!(node.inputs().len(), 1);
+    let constant_kernel = node
+        .runtime_artifact::<PluginPartitionArtifact>()
+        .unwrap()
+        .kernel();
+    assert_eq!(constant_kernel.registered_device_ordinal(), Some(0));
+    let constant_invoke =
+        constant_kernel.prepare_device_invocation(&[PluginOutputDisposition::Host])?;
+    assert!(constant_invoke.upload_input(1, &packed, None).is_err());
 
     for shift in [0, 2] {
         let activation: Vec<f32> = (0..Q8_ROWS * Q8_DEPTH)
@@ -291,14 +320,67 @@ fn verified_q8_projection_reuses_packed_device_weights() -> Result<(), Box<dyn s
             panic!("expected exactly one explicit FP32 readback");
         };
         assert_eq!(*actual, expected);
+        let owned =
+            constant_invoke.run(vec![PluginDeviceInput::Host(activation.as_bytes())], None)?;
+        assert!(
+            matches!(owned.as_slice(), [PluginDeviceOutput::Host(actual)] if *actual == expected)
+        );
     }
     assert!(
-        build(true, packed_bytes).is_err(),
+        build(true, packed_bytes, None).is_err(),
         "noncanonical function must not be claimed"
     );
     assert!(
-        build(false, packed_bytes - 1).is_err(),
+        build(false, packed_bytes - 1, None).is_err(),
         "truncated packed weights must be rejected"
     );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires ROCm and the AMD GPU plugin cdylib built in the same Cargo profile"]
+fn strict_rocm_binds_dense_constant_rhs_once() -> Result<(), Box<dyn std::error::Error>> {
+    use nxrt_ir::{TensorData, WeightRef};
+
+    let mut graph = matmul_graph(DataType::Float32, 29);
+    let lhs = graph.inputs()[0];
+    let rhs = graph.inputs()[1];
+    let output = graph.outputs()[0];
+    graph.value_mut(lhs).set_shape(static_shape([3, 2]));
+    graph.value_mut(output).set_shape(static_shape([3, 2]));
+    graph.set_inputs(vec![lhs]);
+    graph.set_initializer(
+        rhs,
+        WeightRef::Inline(
+            TensorData::from_raw(
+                DataType::Float32,
+                vec![2, 2],
+                [5_f32, 6., 7., 8.].map(f32::to_le_bytes).concat(),
+            )
+            .into(),
+        ),
+    );
+    let mut session = builder(0, DataType::Float32, 29)
+        .model_graph(graph, Default::default())
+        .option("optimization", "none")
+        .build()?;
+    assert!(session.execution_provider_fallback_report().is_none());
+    let node = session.graph().nodes().values().next().unwrap();
+    assert_eq!(node.op_type, PLUGIN_FUSED_OP);
+    assert_eq!(node.inputs().len(), 1);
+    assert_eq!(
+        node.runtime_artifact::<PluginPartitionArtifact>()
+            .unwrap()
+            .kernel()
+            .registered_device_ordinal(),
+        Some(0)
+    );
+    for (a, expected) in [
+        ([1., 2., 3., 4., 1., 0.], [19., 22., 43., 50., 5., 6.]),
+        ([0., 1., 1., 0., 1., 1.], [7., 8., 5., 6., 12., 14.]),
+    ] {
+        let a = Tensor::from_f32(&[3, 2], &a)?;
+        assert_eq!(session.run(&[("a", &a)])?[0].to_vec_f32(), expected);
+    }
     Ok(())
 }
