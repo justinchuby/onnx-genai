@@ -6,7 +6,7 @@
 //! A weight super-block contributes exact `i32` integer sums combined once
 //! with f32 scales: affine banks add `(a.d * w.d) * S - (a.d * w.dmin) * M`
 //! and Q6_K adds `(a.d * w.d) * S`, accumulated over super-blocks in K order. Scalar
-//! and AVX2 implementations compute identical integers and identical f32
+//! and SIMD implementations compute identical integers and identical f32
 //! operation sequences, so they produce bit-identical outputs.
 use super::super::block_quantized_matmul::BlockFormat;
 use super::super::decoded_projection::ProjectionScratch;
@@ -298,6 +298,10 @@ impl KFormat {
     }
 
     pub(super) fn row_dot(self) -> fn(&[u8], &[u8]) -> f32 {
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        if let Some((row_dot, _)) = dotprod::for_format(self) {
+            return row_dot;
+        }
         #[cfg(target_arch = "x86_64")]
         {
             if has_avx512_vnni() {
@@ -330,6 +334,10 @@ impl KFormat {
     }
 
     pub(super) fn tile_dot(self) -> TileDot {
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        if let Some((_, tile_dot)) = dotprod::for_format(self) {
+            return tile_dot;
+        }
         #[cfg(target_arch = "x86_64")]
         {
             if has_avx512_vnni() {
@@ -620,6 +628,9 @@ mod avx_vnni;
 
 #[cfg(target_arch = "x86_64")]
 mod avx512_vnni;
+
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+mod dotprod;
 
 #[cfg(target_arch = "x86_64")]
 fn q4_k_row_avx512_dispatch(weights: &[u8], activations: &[u8]) -> f32 {

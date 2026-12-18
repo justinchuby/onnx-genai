@@ -387,13 +387,17 @@ fn integer_dots_match_decoded_reference_and_avx2_is_bit_identical() {
 
 #[test]
 fn projection_handles_rows_bias_partial_k_and_rejects_non_finite() {
-    // Two shards of N=11 features: tiled features plus per-row tails at
-    // both a zero and a non-zero shard offset.
+    // N=11 uses one shard; N=23 uses 16 + 7, with a tile and a row tail
+    // in the second shard.
     rayon::ThreadPoolBuilder::new()
         .num_threads(2)
         .build()
         .unwrap()
-        .install(projection_handles_rows_bias_partial_k_and_rejects_non_finite_body);
+        .install(|| {
+            for n in [11, 23] {
+                projection_handles_rows_bias_partial_k_and_rejects_non_finite_body(n);
+            }
+        });
 }
 
 #[test]
@@ -423,9 +427,72 @@ fn tiled_dots_are_bit_identical_to_single_row_dots() {
     }
 }
 
-fn projection_handles_rows_bias_partial_k_and_rejects_non_finite_body() {
+#[test]
+fn q2_k_dots_preserve_signed_wire_codes_and_per_row_truncation() {
+    let format = KFormat::Q2K;
+    let codes = [
+        [0; QK_K],
+        [i8::MIN; QK_K],
+        std::array::from_fn(|i| if i % 2 == 0 { i8::MIN } else { i8::MAX }),
+        std::array::from_fn(|i| (i * 73 + i / codec::GROUP_ELEMENTS * 11) as i8),
+    ];
+    for blocks in [1, 2, 9] {
+        let mut weights: [Vec<u8>; TILE] =
+            std::array::from_fn(|lane| weight_blocks(format, blocks, 17 + lane as u64));
+        for block in weights[0].chunks_exact_mut(Q2_K_BYTES) {
+            block[..80].fill(0xff);
+        }
+        for row in &mut weights {
+            row.insert(0, 0xa5);
+            row.push(0xa5);
+        }
+        let rows = weights.each_ref().map(|row| &row[1..]);
+        let unequal_rows = [
+            &rows[0][..(blocks - 1) * Q2_K_BYTES + 1],
+            rows[1],
+            &[],
+            rows[3],
+        ];
+        for (pattern, codes) in codes.iter().enumerate() {
+            let mut activation = vec![0xa5];
+            for block in 0..blocks {
+                let d = [0.125f32, -0.035, 0.0025][block % 3];
+                activation.extend_from_slice(&d.to_le_bytes());
+                activation.extend(codes.iter().map(|&code| code as u8));
+                for group in codes.chunks_exact(codec::GROUP_ELEMENTS) {
+                    let sum: i16 = group.iter().map(|&code| i16::from(code)).sum();
+                    activation.extend_from_slice(&sum.to_le_bytes());
+                }
+            }
+            activation.push(0xa5);
+            let activation = &activation[1..];
+            let short_activation = &activation[..(blocks - 1) * ACTIVATION_BYTES + 1];
+            for (case, rows, activation) in [
+                ("matched", rows, activation),
+                ("short activation", rows, short_activation),
+                ("unequal weights", unequal_rows, activation),
+            ] {
+                let expected = rows.map(|row| q2_k_row_scalar(row, activation).to_bits());
+                assert_eq!(
+                    format.tile_dot()(rows, activation).map(f32::to_bits),
+                    expected,
+                    "{case}: tile blocks={blocks}, pattern={pattern}"
+                );
+                for (lane, row) in rows.into_iter().enumerate() {
+                    assert_eq!(
+                        format.row_dot()(row, activation).to_bits(),
+                        expected[lane],
+                        "{case}: row blocks={blocks}, pattern={pattern}, lane={lane}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn projection_handles_rows_bias_partial_k_and_rejects_non_finite_body(n: usize) {
     use super::super::{ActivationArithmetic, PackedProjectionPlan};
-    let (rows, k, n) = (3usize, 300usize, 11usize);
+    let (rows, k) = (3usize, 300usize);
     let blocks = k.div_ceil(QK_K);
     for format in [KFormat::Q2K, KFormat::Q4K, KFormat::Q5K, KFormat::Q6K] {
         let block_format = match format {
