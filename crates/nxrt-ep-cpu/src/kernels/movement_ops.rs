@@ -18,8 +18,8 @@ use nxrt_ir::{
 };
 
 use super::{
-    check_arity, checked_dense_byte_len, elem_size, to_dense_bytes, to_dense_i64,
-    view_may_overlap_output, write_dense_bytes,
+    check_arity, checked_dense_byte_len, to_dense_bytes, to_dense_i64, view_may_overlap_output,
+    write_dense_bytes,
 };
 use crate::dtype::validate_host_output;
 
@@ -48,136 +48,8 @@ fn record_parallel_trilu_dispatch(backend: crate::task_runtime::Backend) {
 
 /// Copy a shape-only result in logical row-major order without changing its dtype.
 pub(super) fn copy_shape_only(op: &str, input: &TensorView, output: &mut TensorMut) -> Result<()> {
-    if input.dtype != output.dtype {
-        return Err(EpError::KernelFailed(format!(
-            "{op}: output dtype {:?} must match input dtype {:?}",
-            output.dtype, input.dtype
-        )));
-    }
-    input.validate()?;
-    output.validate()?;
-    if !input.device.is_host_accessible() {
-        return Err(EpError::InvalidTensorView {
-            reason: format!(
-                "{op}: input tensor is on non-host device {:?}; transfer it to CPU first",
-                input.device
-            ),
-        });
-    }
-    if !output.device.is_host_accessible() {
-        return Err(EpError::InvalidTensorView {
-            reason: format!(
-                "{op}: output tensor is on non-host device {:?}; allocate the output on CPU",
-                output.device
-            ),
-        });
-    }
-    let elements = |shape: &[usize]| {
-        if shape.contains(&0) {
-            return Ok(0);
-        }
-        checked_numel(shape).ok_or_else(|| {
-            EpError::KernelFailed(format!("{op}: element count overflows for shape {shape:?}"))
-        })
-    };
-    let len = elements(input.shape)?;
-    if len != elements(output.shape)? {
-        return Err(EpError::KernelFailed(format!(
-            "{op}: input shape {:?} and output shape {:?} must have the same element count",
-            input.shape, output.shape
-        )));
-    }
-    if !input.dtype.is_sub_byte() {
-        let elem_bytes = elem_size(input.dtype)?;
-        let (_, total_bytes) = checked_dense_byte_len(input.shape, elem_bytes)?;
-        if total_bytes == 0 {
-            return Ok(());
-        }
-        // Exact same-origin contiguous alias is a zero-copy no-op.
-        if input.is_contiguous()
-            && output.is_contiguous()
-            && std::ptr::eq(input.data_ptr::<u8>(), output.data_ptr_mut::<u8>())
-        {
-            return Ok(());
-        }
-        // Fast zero-allocation copy when output is contiguous and disjoint from input:
-        // handles both contiguous input (single memcpy) and trailing-contiguous strided
-        // inputs (e.g. Transpose -> Reshape) via inner-row memcpy without a heap buffer.
-        if output.is_contiguous() && !view_may_overlap_output(input, output) {
-            if input.is_contiguous() {
-                // SAFETY: validated disjoint contiguous host buffers of `total_bytes`.
-                unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        input.data_ptr::<u8>(),
-                        output.data_ptr_mut::<u8>(),
-                        total_bytes,
-                    );
-                }
-                return Ok(());
-            } else if let Some(&last_dim) = input.shape.last()
-                && input.strides.last() == Some(&1)
-                && last_dim > 0
-                && input.strides.iter().all(|&s| s >= 0)
-            {
-                let rank = input.shape.len();
-                let inner_bytes = last_dim * elem_bytes;
-                let outer_rows = len / last_dim;
-                let mut idx = [0usize; 16];
-                if rank <= 16 {
-                    let src_base = input.data_ptr::<u8>();
-                    let dst_base = output.data_ptr_mut::<u8>();
-                    for r in 0..outer_rows {
-                        let mut elem_off = 0usize;
-                        for d in 0..rank - 1 {
-                            elem_off += idx[d] * input.strides[d] as usize;
-                        }
-                        // SAFETY: disjoint validated host buffers; trailing axis has stride 1.
-                        unsafe {
-                            std::ptr::copy_nonoverlapping(
-                                src_base.add(elem_off * elem_bytes),
-                                dst_base.add(r * inner_bytes),
-                                inner_bytes,
-                            );
-                        }
-                        for d in (0..rank - 1).rev() {
-                            idx[d] += 1;
-                            if idx[d] < input.shape[d] {
-                                break;
-                            }
-                            idx[d] = 0;
-                        }
-                    }
-                    return Ok(());
-                }
-            }
-        }
-        let bytes = to_dense_bytes(input)?;
-        return write_dense_bytes(output, &bytes);
-    }
-
-    if len == 0 {
-        return Ok(());
-    }
-    if !input.is_contiguous() || !output.is_contiguous() {
-        return Err(EpError::KernelFailed(format!(
-            "{op}: packed {:?} storage requires contiguous input and output",
-            input.dtype
-        )));
-    }
-    let bytes = input.dtype.checked_storage_bytes(len).ok_or_else(|| {
-        EpError::KernelFailed(format!(
-            "{op}: packed {:?} storage size overflows for {len} elements",
-            input.dtype
-        ))
-    })?;
-    if bytes != 0 && !std::ptr::eq(input.data_ptr::<u8>(), output.data_ptr_mut::<u8>()) {
-        // SAFETY: validated host-accessible contiguous views cover `bytes`;
-        // `ptr::copy` (`memmove`) remains sound even if input and output alias.
-        unsafe {
-            std::ptr::copy(input.data_ptr::<u8>(), output.data_ptr_mut::<u8>(), bytes);
-        }
-    }
-    Ok(())
+    // SAFETY: the kernel caller owns valid backing for the tensor views.
+    unsafe { nxrt_ep_api::tensor::host_reshape::copy_shape_only(op, input, output) }
 }
 
 /// Stateless `Flatten` kernel (row-major byte copy into the pre-shaped output).
