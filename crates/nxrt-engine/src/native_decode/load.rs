@@ -1704,12 +1704,14 @@ impl NativeDecodeSession {
             program_context: None,
             target_verification: nxrt_metadata::TargetVerification::Sequential,
             state_identity: None,
+            fixed_prefix_identity: None,
             physical_output_origin: Arc::new(()),
             cpu_owner_isolation: false,
             placement_run: None,
             semantic_payload_scope: state_scope,
             shared_state_allocator,
             shared_state_pool: None,
+            shared_prefix_outputs: false,
             device_sampler: has_plugin_fused
                 .then_some(plugin_ep)
                 .flatten()

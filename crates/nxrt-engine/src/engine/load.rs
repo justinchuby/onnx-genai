@@ -2219,6 +2219,9 @@ impl Engine {
             })
             .transpose()?;
         let mut native_session = native_session;
+        if config.gguf_import.fixed_attention && native_adapters.is_none() {
+            native_session.fixed_prefix_identity = prepared.import().map(|import| import.identity);
+        }
         native_session.declare_target_verification(
             metadata
                 .model

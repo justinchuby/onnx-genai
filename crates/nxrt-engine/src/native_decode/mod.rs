@@ -203,6 +203,7 @@ pub struct NativeDecodeSession {
     shared_state_allocator:
         Option<Arc<nxrt_ep_api::abi::shared_tensor::PluginSharedTensorAllocator>>,
     shared_state_pool: Option<shared_state_pool::Pool>,
+    shared_prefix_outputs: bool,
     device_sampler: Option<device_sampler::DeviceLogitsSampler>,
     prefill_progress: Option<crate::decode_loop::PrefillProgressScope>,
     kv_dirty_rows: usize,
@@ -215,6 +216,8 @@ pub struct NativeDecodeSession {
     pub(crate) placement_run: Option<Box<dyn HostPlacementRun>>,
     resident_plan: Option<resident::ResidentPlan>,
     pub(crate) state_identity: Option<[u8; 32]>,
+    // Pre-optimization identity, independent of EP-specific graph rewrites.
+    pub(crate) fixed_prefix_identity: Option<[u8; 32]>,
     step_inputs: Vec<NativeStepInputBinding>,
     request_bindings: Option<NativeRequestBindings>,
     // These ports are factory-created alongside this exact lowered graph.
@@ -1353,6 +1356,134 @@ impl NativeDecodeSession {
             snapshot_descriptors: NativeSnapshotDescriptors::Intrinsic(descriptors.into_owner()),
         };
         Ok(snapshot)
+    }
+
+    fn uses_shared_outputs(&self) -> bool {
+        (self.has_plugin_fused || self.shared_prefix_outputs)
+            && self.shared_state_allocator.is_some()
+    }
+
+    /// Allocate this Host prefill session's replacement outputs in the
+    /// decoder's CPU-accessible plugin allocator. Ownership stays with the
+    /// prefill session until a successful prefix transfer.
+    pub fn share_fixed_prefix_outputs_with(&mut self, decoder: &Self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.fixed_prefix_identity.is_some()
+                && self.fixed_prefix_identity == decoder.fixed_prefix_identity
+                && self.fixed_attention_context.is_some()
+                && self.fixed_attention_context == decoder.fixed_attention_context
+                && self.session.device_id().device_type == nxrt_ir::DeviceType::Cpu
+                && !self.has_plugin_fused
+                && self.shared_state_allocator.is_none()
+                && self.semantic_payload_scope.is_some()
+                && self.current_len == 0
+                && decoder.current_len == 0,
+            "shared prefix outputs require a fresh Host prefill and matching fixed-attention decoder"
+        );
+        let allocator = decoder
+            .shared_state_allocator
+            .as_ref()
+            .filter(|a| a.is_host_accessible())
+            .context("decode plugin must provide a Host-accessible shared allocator")?;
+        anyhow::ensure!(
+            self.state_bindings.replacements().all(|name| self
+                .state_bindings
+                .get(name)
+                .and_then(|state| state.shared_output_shape(0, allocator))
+                .is_some()),
+            "shared allocator cannot represent all fixed prefix outputs"
+        );
+        self.shared_state_allocator = Some(allocator.clone());
+        self.shared_prefix_outputs = true;
+        Ok(())
+    }
+
+    /// Transfer a committed, unpadded fixed-attention prefix into a reset
+    /// decoder of the same imported program. Both sessions retain their own
+    /// executors. Tensor buffers and allocation credits travel together.
+    pub fn transfer_fixed_prefix_to(&mut self, next: &mut Self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.fixed_prefix_identity.is_some()
+                && self.fixed_prefix_identity == next.fixed_prefix_identity
+                && self.fixed_attention_context.is_some()
+                && self.fixed_attention_context == next.fixed_attention_context
+                && self.present_to_past == next.present_to_past
+                && self.conditioning_outputs == next.conditioning_outputs,
+            "prefix handoff requires identical fixed-attention programs, weights, ports and capacity"
+        );
+        anyhow::ensure!(
+            self.current_len > 0 && next.current_len == 0,
+            "prefix handoff requires a nonempty source and a reset destination"
+        );
+        if self.shared_prefix_outputs {
+            anyhow::ensure!(
+                self.shared_state_allocator
+                    .as_ref()
+                    .zip(next.shared_state_allocator.as_ref())
+                    .is_some_and(|(source, destination)| Arc::ptr_eq(source, destination)),
+                "transfer the prefix to the decoder that supplied its shared allocator"
+            );
+        }
+        for session in [&mut *self, &mut *next] {
+            session.session.ensure_original_host_arena()?;
+            anyhow::ensure!(
+                session.requested_slot_batch <= 1
+                    && session.cuda.is_none()
+                    && !session.has_resident_plan(),
+                "prefix handoff requires single-sequence Host storage"
+            );
+            anyhow::ensure!(
+                session.cpu_kv.is_none()
+                    && session.compact_gqa.is_empty()
+                    && session.prefix_window.is_none()
+                    && session.compressed_state.is_empty(),
+                "prefix handoff cannot move auxiliary KV. Use only invariant replacement ports"
+            );
+            anyhow::ensure!(
+                session.parameter_inputs.is_empty()
+                    && !session.has_request_static_inputs()
+                    && session.conditioning_identity.is_none(),
+                "prefix handoff requires token-only input without adapters or request bindings"
+            );
+            anyhow::ensure!(
+                !session.has_semantic_node_state()?,
+                "prefix handoff cannot transfer private node state. Retain the original decoder"
+            );
+            session.past.require_host_completion()?;
+            anyhow::ensure!(
+                !session.past.is_empty()
+                    && session.past.len() == session.state_bindings.replacements().count()
+                    && session.past.len() == session.present_to_past.len()
+                    && session.past.has_exclusive_entries(),
+                "prefix handoff requires exclusive fixed replacement state. Release snapshots first"
+            );
+            for name in session.state_bindings.replacements() {
+                let binding = session
+                    .state_bindings
+                    .get(name)
+                    .context("missing fixed state binding")?;
+                let tensor = session
+                    .past
+                    .get(name)
+                    .context("missing fixed state payload")?;
+                anyhow::ensure!(
+                    binding.is_zero_seed()
+                        && tensor.dtype == binding.dtype()
+                        && tensor.shape == binding.seed_shape()
+                        && tensor.layout.is_contiguous(&tensor.shape)
+                        && Arc::strong_count(tensor) == 1
+                        && Arc::weak_count(tensor) == 0,
+                    "prefix handoff requires an exclusive contiguous fixed KV tensor for {name}"
+                );
+            }
+        }
+        // No fallible operation after this point. Exchange the destination's
+        // empty seed for the live prefix without retaining a second tensor Arc.
+        std::mem::swap(&mut self.last_conditioning, &mut next.last_conditioning);
+        std::mem::swap(&mut self.past, &mut next.past);
+        std::mem::swap(&mut self.current_len, &mut next.current_len);
+        std::mem::swap(&mut self.kv_dirty_rows, &mut next.kv_dirty_rows);
+        Ok(())
     }
 
     pub(crate) fn snapshot_past(&mut self) -> anyhow::Result<NativePastSnapshot> {
@@ -3693,7 +3824,7 @@ impl NativeDecodeSession {
         self.last_mtp_hidden = None;
         self.last_mtp_hidden_rows = None;
         self.last_tap_features = None;
-        if !(self.has_plugin_fused && self.shared_state_allocator.is_some()) {
+        if !self.uses_shared_outputs() {
             self.shared_state_pool = None;
         }
         self.cpu_step_cache.clear();
@@ -3820,7 +3951,7 @@ impl NativeDecodeSession {
             self.last_mtp_hidden = None;
             self.last_mtp_hidden_rows = None;
             self.last_tap_features = None;
-            if !(self.has_plugin_fused && self.shared_state_allocator.is_some()) {
+            if !self.uses_shared_outputs() {
                 self.shared_state_pool = None;
             }
             self.cpu_step_cache.clear();

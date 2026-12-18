@@ -239,9 +239,9 @@ planning horizon only. Calibration rotates the order of serial execution,
 simultaneous starts, and staggered starts that overlap one model's decode
 with the next model's prefill. The probe selects the lowest median batch
 completion time and runs a fresh validation round. Every request checks its
-greedy output against the session's serial warmup and verifies KV length.
-This probes cross-model scheduling. It does not split one model into pipeline
-stages or migrate live KV between devices.
+greedy output against the baseline serial warmup and verifies KV length.
+The default plan keeps each request on one worker. See the optional
+phase split below for transferring a fixed prefix to a second executor.
 
 ### Wider projections and two-model measurements
 
@@ -448,3 +448,64 @@ for Drift, with the 0.5B model on ANE and CPU. Staggered execution took
 196 ms in validation. Concurrent and staggered calibration medians for
 this mixed pair differed by about 1 ms. Recalibrate for the deployment
 load before choosing a schedule.
+
+### Split prefill and decode in the placement search
+
+Set `include_split` to true inside `drift_search`. A model with decode
+steps then has three options. It can keep its original mixed graph,
+use Drift for the whole request, or prefill on ANE and CPU with fixed
+attention and use Drift from the first autoregressive step. The split
+uses one Metal slot and two decoder sessions. Each gets half the model's
+Host ceiling. The split disables the optional standalone projection
+plugin because the entire decode graph runs on Metal. Two eligible
+models with two slots require nine candidates including the baseline.
+
+For one model, keep its entry from the example above, set `decode_steps`
+to 24 and `runs` to 3, and add the following field at the root.
+
+```json
+{
+  "drift_search": {
+    "library": "target/release/libnxrt_ep_drift_plugin.dylib",
+    "eligible": [0],
+    "max_sessions": 1,
+    "max_candidates": 3,
+    "include_split": true
+  }
+}
+```
+
+The prefill worker binds replacement outputs to the decode plugin's
+Host-accessible shared allocator. Handoff exchanges exclusively owned
+tensor maps, including the backing allocation credits, and moves the
+cursor and conditioning output. It checks the pre-optimization program
+and checkpoint identity, context, state ports, layout and ownership
+before committing. It refuses active destinations, retained snapshots,
+request overlays and unrepresented node state. Both programs stay
+resident. The handoff avoids serializing KV or replaying prompt tokens.
+
+On the same M5 Ultra with an 84-token prompt, 24 decode steps and no
+profiling, these are medians of three warm trials for each placement.
+The probe includes greedy selection and finite-logit checks. The 1.5B mixed
+baseline uses the projection plugin.
+
+| Model | Placement | Prefill ms | Handoff µs | Decode tokens/s | Total ms |
+|---|---|---:|---:|---:|---:|
+| 0.5B | Mixed | 39.2 | — | 84.7 | 322 |
+| 0.5B | Drift | 24.3 | — | 270.5 | 113 |
+| 0.5B | Split | 59.1 | 12.9 | 243.9 | 160 |
+| 1.5B | Mixed | 112.5 | — | 33.6 | 825 |
+| 1.5B | Drift | 57.3 | — | 192.8 | 182 |
+| 1.5B | Split | 139.3 | 13.4 | 168.7 | 286 |
+
+Both searches selected whole-graph Drift for isolated requests. Validation
+after reopening took 121 and 183 ms. All 25 greedy choices matched the
+mixed baseline across placements in each run. The split prefill uses
+fixed capacity, which can cost more than the dynamic mixed prefill.
+
+With `NXRT_DRIFT_METAL_TIMING=1` on the 0.5B split, inspect the first
+`drift-metal` record after the `decode_only` marker. Binding shared outputs
+increased `shared_inputs` from 0 to 48. Host input bytes dropped from
+12848664 to 265752, exactly the 12582912 bytes occupied by this context's
+F32 KV. This covers the handoff boundary only. ANE activation staging
+and Metal graph-internal state updates still incur traffic.

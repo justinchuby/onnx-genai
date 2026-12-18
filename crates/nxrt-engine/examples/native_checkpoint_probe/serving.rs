@@ -33,11 +33,19 @@ struct DriftSearch {
     eligible: Vec<usize>,
     max_sessions: NonZeroUsize,
     max_candidates: NonZeroUsize,
+    #[serde(default)]
+    include_split: bool,
+}
+
+#[derive(Default, Clone, Debug, PartialEq, Eq, serde::Serialize)]
+struct Placement {
+    whole: Vec<usize>,
+    decode_only: Vec<usize>,
 }
 
 impl Config {
-    fn placements(&self) -> anyhow::Result<Vec<Vec<usize>>> {
-        let mut plans = vec![vec![]];
+    fn placements(&self) -> anyhow::Result<Vec<Placement>> {
+        let mut plans = vec![Placement::default()];
         let Some(search) = &self.drift_search else {
             return Ok(plans);
         };
@@ -51,14 +59,24 @@ impl Config {
                 "drift_search.eligible must contain unique zero-based model indices, got {model}"
             );
             for i in 0..plans.len() {
-                if plans[i].len() < search.max_sessions.get() {
-                    ensure!(
-                        plans.len() < search.max_candidates.get(),
-                        "drift_search exceeds max_candidates including the mixed baseline. Reduce eligible models or max_sessions, or raise max_candidates"
-                    );
-                    let mut next = plans[i].clone();
-                    next.push(model);
-                    plans.push(next);
+                if plans[i].whole.len() + plans[i].decode_only.len() < search.max_sessions.get() {
+                    for split in [false, true] {
+                        if split && (!search.include_split || self.models[model].decode_steps == 0)
+                        {
+                            continue;
+                        }
+                        ensure!(
+                            plans.len() < search.max_candidates.get(),
+                            "drift_search exceeds max_candidates including the mixed baseline. Reduce eligible models or max_sessions, or raise max_candidates"
+                        );
+                        let mut next = plans[i].clone();
+                        if split {
+                            next.decode_only.push(model);
+                        } else {
+                            next.whole.push(model);
+                        }
+                        plans.push(next);
+                    }
                 }
             }
         }
@@ -90,6 +108,7 @@ struct Ready {
 struct Measure {
     queue_ms: f64,
     prefill_ms: f64,
+    handoff_ms: f64,
     decode_ms: f64,
     predicted: Vec<u32>,
 }
@@ -107,21 +126,31 @@ struct Worker {
 fn serve(
     model: &Model,
     drift: Option<&Path>,
+    split: bool,
     ready: &mpsc::Sender<anyhow::Result<Ready>>,
     start: mpsc::Receiver<Instant>,
     results: &mpsc::Sender<anyhow::Result<Event>>,
 ) -> anyhow::Result<()> {
-    let mut config = EngineConfig {
-        decode_backend: EngineDecodeBackend::Native,
-        native_device: Some(NativeDecodeDevice::Cpu),
-        context_limit: Some(model.context),
-        ..Default::default()
+    // The two phase-specific sessions share the declared per-model ceiling.
+    let allowance = model.host_bytes.get() / if split { 2 } else { 1 };
+    ensure!(
+        allowance > 0,
+        "split prefill/decode needs a positive allowance per session"
+    );
+    let config = || {
+        let mut config = EngineConfig {
+            decode_backend: EngineDecodeBackend::Native,
+            native_device: Some(NativeDecodeDevice::Cpu),
+            context_limit: Some(model.context),
+            ..Default::default()
+        };
+        config.limits.host_ram_limit = nxrt_scheduler::ResourceLimit::Bytes(allowance);
+        config.gguf_import.fixed_attention = drift.is_some();
+        config
     };
-    config.limits.host_ram_limit = nxrt_scheduler::ResourceLimit::Bytes(model.host_bytes.get());
     let admission = Arc::new(Admission::default());
-    let mut engine;
-    let mut host;
-    let (native, prompt, counters) = if let Some(library) = drift {
+    let mut engine = if let Some(library) = drift {
+        let mut config = config();
         config.native_device = Some(NativeDecodeDevice::Plugin {
             library: library.to_owned(),
             registration_name: None,
@@ -131,37 +160,56 @@ fn serve(
             dimension_overrides: Vec::new(),
             plugin_host_resources: Some(nxrt_engine::NativePluginHostResources::MappedWeights),
         });
-        config.gguf_import.fixed_attention = true;
-        engine = Engine::from_dir(&model.path, config)?;
-        let prompt = engine.tokenize(&model.prompt)?;
-        let native = engine
-            .native_decode_session_mut()
-            .context("missing Drift decoder")?;
-        (native, prompt, Arc::default())
+        Some(Engine::from_dir(&model.path, config)?)
     } else {
-        let prepared =
-            Engine::prepare_model_source(&model.path, &config, None, Default::default())?;
-        let prompt = prepared
-            .tokenizer()?
-            .encode(&model.prompt)
-            .map_err(|e| anyhow::anyhow!("tokenize serving prompt: {e}"))?;
-        let mut counters = None;
-        host = prepared.open_host_staged_decoder(&[], |fallback| {
-            let provider = apple::provider(
-                fallback,
-                apple::profile(model.ane_decode),
-                model.drift_projection.as_deref(),
-            )?
-            .with_admission(admission.clone());
-            counters = Some(provider.counters());
-            Ok(Arc::new(provider))
-        })?;
-        (
-            &mut host,
-            prompt,
-            counters.context("missing mixed provider counters")?,
-        )
+        None
     };
+    let mut host;
+    let profile = apple::profile(model.ane_decode && !split);
+    let (native, prompt, counters, mut decode) =
+        if let Some(engine) = engine.as_mut().filter(|_| !split) {
+            let prompt = engine.tokenize(&model.prompt)?;
+            let native = engine
+                .native_decode_session_mut()
+                .context("missing Drift decoder")?;
+            (native, prompt, Arc::default(), None)
+        } else {
+            let prepared =
+                Engine::prepare_model_source(&model.path, &config(), None, Default::default())?;
+            let prompt = prepared
+                .tokenizer()?
+                .encode(&model.prompt)
+                .map_err(|e| anyhow::anyhow!("tokenize serving prompt: {e}"))?;
+            let mut counters = None;
+            host = prepared.open_host_staged_decoder(&[], |fallback| {
+                let provider = apple::provider(
+                    fallback,
+                    profile,
+                    model.drift_projection.as_deref().filter(|_| !split),
+                )?
+                .with_admission(admission.clone());
+                counters = Some(provider.counters());
+                Ok(Arc::new(provider))
+            })?;
+            (
+                &mut host,
+                prompt,
+                counters.context("missing mixed provider counters")?,
+                if split {
+                    Some(
+                        engine
+                            .as_mut()
+                            .and_then(|e| e.native_decode_session_mut())
+                            .context("missing split decode session")?,
+                    )
+                } else {
+                    None
+                },
+            )
+        };
+    if let Some(next) = decode.as_deref() {
+        native.share_fixed_prefix_outputs_with(next)?;
+    }
     let rows = NonZeroUsize::new(prompt.len()).context("provide a nonempty serving prompt")?;
     ensure!(
         prompt
@@ -171,10 +219,10 @@ fn serve(
         "prompt and decode steps exceed {} positions",
         model.context
     );
-    let offers = if drift.is_some() {
+    let offers = if drift.is_some() && !split {
         vec![]
     } else {
-        apple::profile(model.ane_decode).estimate_regions(native.compiled_graph(), rows)?
+        profile.estimate_regions(native.compiled_graph(), rows)?
     };
     if ready
         .send(Ok(Ready {
@@ -189,6 +237,10 @@ fn serve(
     }
     while let Ok(arrival) = start.recv() {
         native.reset()?;
+        if let Some(next) = decode.as_deref_mut() {
+            next.reset()?;
+        }
+        let mut handoff_ms = 0.;
         let mut past = 0;
         let mut token = 0;
         let mut prefill_ms = 0.;
@@ -200,7 +252,12 @@ fn serve(
             } else {
                 std::slice::from_ref(&token)
             };
-            let logits = native.decode_next_logits(input, past)?;
+            let active = if step == 0 {
+                &mut *native
+            } else {
+                decode.as_deref_mut().unwrap_or(&mut *native)
+            };
+            let logits = active.decode_next_logits(input, past)?;
             past += input.len();
             let row = logits.iter().next_back().context("no logits returned")?;
             ensure!(
@@ -216,21 +273,32 @@ fn serve(
             )?;
             predicted.push(token);
             ensure!(
-                native.current_len() == past,
+                active.current_len() == past,
                 "KV length changed unexpectedly at step {step}"
             );
+            drop(logits);
             if step == 0 {
                 prefill_ms = before.elapsed().as_secs_f64() * 1000.;
+                if let Some(next) = decode.as_deref_mut() {
+                    let begin = Instant::now();
+                    native.transfer_fixed_prefix_to(next)?;
+                    handoff_ms = begin.elapsed().as_secs_f64() * 1000.;
+                    ensure!(
+                        native.current_len() == 0 && next.current_len() == past,
+                        "prefix handoff lost cursor"
+                    );
+                }
                 if results.send(Ok(Event::Prefilled)).is_err() {
                     return Ok(());
                 }
             }
         }
-        let decode_ms = before.elapsed().as_secs_f64() * 1000. - prefill_ms;
+        let decode_ms = before.elapsed().as_secs_f64() * 1000. - prefill_ms - handoff_ms;
         if results
             .send(Ok(Event::Finished(Measure {
                 queue_ms: before.duration_since(arrival).as_secs_f64() * 1000.,
                 prefill_ms,
+                handoff_ms,
                 decode_ms,
                 predicted,
             })))
@@ -356,7 +424,12 @@ fn measure(
 ) -> anyhow::Result<(Schedule, f64)> {
     trial(workers, Schedule::Serial, "warmup", 0, reference)?;
     let schedules = [Schedule::Serial, Schedule::Concurrent, Schedule::Staggered];
-    let mut samples = schedules.map(|_| vec![]);
+    let schedules = if workers.len() == 1 {
+        &schedules[..1]
+    } else {
+        &schedules[..]
+    };
+    let mut samples = vec![Vec::new(); schedules.len()];
     // Rotate the first candidate so one policy does not always follow warmup.
     for round in 0..config.runs.get() {
         for offset in 0..schedules.len() {
@@ -370,11 +443,14 @@ fn measure(
             )?);
         }
     }
-    let medians = samples.map(|mut values| {
-        values.sort_by(f64::total_cmp);
-        let i = values.len() / 2;
-        (values[i] + values[(values.len() - 1) / 2]) * 0.5
-    });
+    let medians = samples
+        .into_iter()
+        .map(|mut values| {
+            values.sort_by(f64::total_cmp);
+            let i = values.len() / 2;
+            (values[i] + values[(values.len() - 1) / 2]) * 0.5
+        })
+        .collect::<Vec<_>>();
     let (winner, _) = medians
         .iter()
         .enumerate()
@@ -387,17 +463,20 @@ fn measure(
     Ok((schedules[winner], medians[winner]))
 }
 
-fn verify(config: &Config, ready: &[Ready], drift: &[usize]) -> anyhow::Result<()> {
+fn verify(config: &Config, ready: &[Ready], drift: &Placement) -> anyhow::Result<()> {
     for (i, entry) in ready.iter().enumerate() {
         let (compiled, calls, rows) = entry.counters.snapshot();
         entry.admission.verify_bindings()?;
         let packed = entry.counters.packed_calls();
         println!(
             "{}",
-            json!({"model":i,"whole_drift":drift.contains(&i),"compiled":compiled,"calls":calls,"rows":rows,"drift_calls":packed,"staged_bytes":entry.counters.staged_bytes()})
+            json!({"model":i,"whole_drift":drift.whole.contains(&i),"split":drift.decode_only.contains(&i),"compiled":compiled,"calls":calls,"rows":rows,"drift_calls":packed,"staged_bytes":entry.counters.staged_bytes()})
         );
         ensure!(
-            drift.contains(&i) || config.models[i].drift_projection.is_none() || packed > 0,
+            drift.whole.contains(&i)
+                || drift.decode_only.contains(&i)
+                || config.models[i].drift_projection.is_none()
+                || packed > 0,
             "model {i} did not execute requested Drift projections"
         );
     }
@@ -413,7 +492,7 @@ pub fn run(path: &Path) -> anyhow::Result<()> {
     let mut reference = vec![];
     let mut scores = Vec::new();
     for drift in config.placements()? {
-        println!("{}", json!({"calibrating_whole_drift":drift}));
+        println!("{}", json!({"calibrating_drift":drift}));
         let (schedule, ms) = with_workers(&config, &drift, |workers| {
             let score = measure(&config, workers, &mut reference)?;
             if config.drift_search.is_none() {
@@ -430,7 +509,7 @@ pub fn run(path: &Path) -> anyhow::Result<()> {
             .context("no measured placement")?;
         println!(
             "{}",
-            json!({"selected_whole_drift":drift,"selected_schedule":schedule,"median_ms":ms})
+            json!({"selected_drift":drift,"selected_schedule":schedule,"median_ms":ms})
         );
         // Reopen only the chosen sessions. No candidate KV or program pool
         // may leak into the validation workload.
@@ -445,7 +524,7 @@ pub fn run(path: &Path) -> anyhow::Result<()> {
 
 fn with_workers<T>(
     config: &Config,
-    drift: &[usize],
+    drift: &Placement,
     run: impl FnOnce(&[Worker]) -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
     std::thread::scope(|scope| {
@@ -454,14 +533,21 @@ fn with_workers<T>(
             let library = config
                 .drift_search
                 .as_ref()
-                .filter(|_| drift.contains(&i))
+                .filter(|_| drift.whole.contains(&i) || drift.decode_only.contains(&i))
                 .map(|s| s.library.as_path());
             let (ready_tx, ready) = mpsc::channel();
             let (start, rx) = mpsc::channel();
             let (tx, results) = mpsc::channel();
             scope.spawn(move || {
-                if let Err(err) = serve(model, library, &ready_tx, rx, &tx)
-                    .with_context(|| format!("serve {}", model.path.display()))
+                if let Err(err) = serve(
+                    model,
+                    library,
+                    drift.decode_only.contains(&i),
+                    &ready_tx,
+                    rx,
+                    &tx,
+                )
+                .with_context(|| format!("serve {}", model.path.display()))
                 {
                     // During setup the coordinator waits for Ready. After
                     // admission it waits for the next forward result.
@@ -541,24 +627,40 @@ mod tests {
             models: vec![model(1), model(2), model(3)],
             drift_search: None,
         };
-        assert_eq!(config.placements().unwrap(), vec![Vec::<usize>::new()]);
+        assert_eq!(config.placements().unwrap(), vec![Placement::default()]);
         let search = |eligible, limit, candidates| {
             Some(DriftSearch {
                 library: "test.dylib".into(),
                 eligible,
                 max_sessions: NonZeroUsize::new(limit).unwrap(),
                 max_candidates: NonZeroUsize::new(candidates).unwrap(),
+                include_split: false,
             })
         };
+        let whole = |c: &Config| {
+            c.placements()
+                .unwrap()
+                .into_iter()
+                .map(|p| p.whole)
+                .collect::<Vec<_>>()
+        };
         config.drift_search = search(vec![0, 2], 1, 3);
-        assert_eq!(config.placements().unwrap(), vec![vec![], vec![0], vec![2]]);
+        assert_eq!(whole(&config), vec![vec![], vec![0], vec![2]]);
         config.drift_search = search(vec![0, 2], 2, 3);
         assert!(config.placements().is_err());
         config.drift_search = search(vec![0, 2], 2, 4);
-        assert_eq!(
-            config.placements().unwrap(),
-            vec![vec![], vec![0], vec![2], vec![0, 2]]
+        assert_eq!(whole(&config), vec![vec![], vec![0], vec![2], vec![0, 2]]);
+        config.drift_search = search(vec![0, 2], 2, 9);
+        config.drift_search.as_mut().unwrap().include_split = true;
+        let plans = config.placements().unwrap();
+        assert_eq!(plans.len(), 9);
+        assert!(
+            plans
+                .iter()
+                .all(|p| p.whole.iter().all(|i| !p.decode_only.contains(i)))
         );
+        config.models[0].decode_steps = 0;
+        assert_eq!(config.placements().unwrap().len(), 6);
         for bad in [vec![], vec![0, 0], vec![3]] {
             config.drift_search = search(bad, 2, 4);
             assert!(config.placements().is_err());

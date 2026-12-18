@@ -2634,8 +2634,9 @@ impl NativeDecodeSession {
         external.extend(states.iter_mut().map(|(past, present, tensor)| {
             nxrt_session::ExternalTensorBinding::alias_host(past, present, tensor)
         }));
-        // SAFETY: the selected plugin owns these fresh allocations and executes
-        // synchronously. The scratch loans are exclusively writable until return.
+        // SAFETY: the allocator supplies Host-accessible memory to synchronous
+        // CPU kernels or the owning plugin. Scratch is exclusively writable
+        // until the session returns and the allocator retains the plugin.
         let (mut outputs, _) =
             unsafe { session.run_with_external_tensor_bindings(bindings, &mut external) }?;
         drop(external);
@@ -2949,11 +2950,12 @@ impl NativeDecodeSession {
             || matches!(purpose, NativeCpuForwardPurpose::HistoricalReplay(_)))
         .then(|| scoped_native_host_inputs(&bindings))
         .transpose()?;
-        let shared_pool = (scoped_inputs.is_none()
-            && self.has_plugin_fused
-            && self.shared_state_allocator.is_some()
-            && self.semantic_payload_scope.is_some())
-        .then(|| &*self.shared_state_pool.get_or_insert_with(Default::default));
+        // A fixed Host prefill can explicitly borrow the next decoder's
+        // shared allocator without also opting into plugin aliasing.
+        let shared_outputs = self.uses_shared_outputs();
+        let shared_pool =
+            (scoped_inputs.is_none() && shared_outputs && self.semantic_payload_scope.is_some())
+                .then(|| &*self.shared_state_pool.get_or_insert_with(Default::default));
         let run_result: anyhow::Result<_> = {
             let _run_span = nxrt_ort::prof_span!("native.session_run");
             let mut states = bound
@@ -2977,7 +2979,7 @@ impl NativeDecodeSession {
                     (_, None) => {
                         if let (Some(allocator), Some(scope)) =
                             (&self.shared_state_allocator, &self.semantic_payload_scope)
-                            && self.has_plugin_fused
+                            && shared_outputs
                         {
                             return Self::run_with_shared_state(
                                 &mut self.session,

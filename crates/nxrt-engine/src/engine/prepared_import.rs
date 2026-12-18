@@ -251,7 +251,7 @@ impl PreparedModel {
         for (port, axis, extent) in dimensions {
             builder = builder.dimension_override(port, *axis, *extent);
         }
-        let decoder =
+        let mut decoder =
             crate::native_decode::NativeDecodeSession::from_session_with_cuda_options_and_io(
                 builder
                     .build()
@@ -263,6 +263,9 @@ impl PreparedModel {
                 Some(io),
                 Some(scope),
             )?;
+        if imported.fixed_attention && dimensions.is_empty() {
+            decoder.fixed_prefix_identity = Some(imported.identity);
+        }
         self.checkpoint(ModelLoadPhase::PublishModel)?;
         Ok(decoder)
     }
