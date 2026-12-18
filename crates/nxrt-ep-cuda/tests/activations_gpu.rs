@@ -20,7 +20,8 @@ use common::{
     assert_close as assert_typed_close, decode_floats, float_input, require_cuda, run_cuda,
 };
 use nxrt_ep_api::{
-    DevicePtr, DevicePtrMut, ExecutionProvider, TensorMetadata, TensorMut, TensorView,
+    DevicePtr, DevicePtrMut, ExecutionProvider, GraphKernelRequest, GraphKernelScope,
+    TensorMetadata, TensorMut, TensorView,
 };
 use nxrt_ep_cuda::CudaExecutionProvider;
 use nxrt_ep_cuda::kernels::build_cuda_registry_descriptors;
@@ -237,6 +238,36 @@ fn private_decomposed_silu_dispatch_matches_unfused_narrow_kernels() {
         assert_eq!(graph.num_nodes(), 1);
         let node = graph.node(graph.value(y).producer().unwrap());
         assert_eq!((node.domain(), node.op_type.as_str()), (DOMAIN, OP));
+        let shapes = [shape.to_vec()];
+        let mut rebound = node.clone();
+        rebound.set_inputs(vec![Some(y)]);
+        assert!(ep.get_kernel(&rebound, &shapes, 1).is_err());
+        let mut reconfigured = node.clone();
+        reconfigured
+            .attributes
+            .insert("alpha".into(), Attribute::Float(2.0));
+        assert!(ep.get_kernel(&reconfigured, &shapes, 1).is_err());
+        assert!(ep.get_kernel(node, &shapes, 2).is_err());
+        let compile =
+            |source: &nxrt_ir::Graph, node: &Node, inputs: &[Option<nxrt_ir::ValueId>]| {
+                ep.get_graph_kernel(
+                    GraphKernelRequest {
+                        initializer_resolver: None,
+                        execution_resources: None,
+                        scope: GraphKernelScope::Unscoped,
+                        graph: source,
+                        node,
+                        inputs,
+                    },
+                    &shapes,
+                    1,
+                )
+            };
+        let sibling = graph.clone();
+        let sibling_node = sibling.node(node.id());
+        assert!(compile(&sibling, sibling_node, sibling_node.inputs()).is_ok());
+        assert!(compile(&graph, sibling_node, sibling_node.inputs()).is_err());
+        assert!(compile(&graph, node, &[Some(y)]).is_err());
         let mut sigmoid = x.clone();
         sigmoid.bytes = run_cuda(
             &ep,

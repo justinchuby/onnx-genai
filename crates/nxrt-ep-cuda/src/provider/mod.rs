@@ -1535,8 +1535,15 @@ impl CudaExecutionProvider {
         Ok(provider)
     }
 
-    fn validate_execution_surface(&self, node: &Node) -> Result<()> {
+    fn validate_execution_surface(&self, node: &Node, opset: u64) -> Result<()> {
         crate::optimizer::StandaloneCudaRewrite::validate(node)?;
+        if node.domain() == crate::CUDA_DOMAIN && opset != 1 {
+            return Err(EpError::KernelFailed(format!(
+                "cuda_ep: {}::{} is internal to opset 1, not {opset}; export the equivalent standard ONNX operators instead",
+                node.domain(),
+                node.op_type,
+            )));
+        }
         // The construction contract also identifies the shipped plugin surface.
         if matches!(
             self.conv_transpose_contract,
@@ -1585,7 +1592,7 @@ impl CudaExecutionProvider {
         opset: u64,
         use_factory: impl FnOnce(&dyn KernelFactory, &Node) -> Result<T>,
     ) -> Result<T> {
-        self.validate_execution_surface(op)?;
+        self.validate_execution_surface(op, opset)?;
         let factory = self
             .registry
             .lookup(&op.op_type, op.domain(), opset)

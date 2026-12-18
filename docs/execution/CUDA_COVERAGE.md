@@ -363,7 +363,9 @@ not part of the coverage matrix or the ORT plugin registry. Source models must
 use standard `Sigmoid` and `Mul`; sessions configured for EPContext export
 retain those operators so the exported model remains executable after reload.
 Export rejects already-rewritten nodes not covered by an EPContext partition
-rather than writing a private operator without its required runtime artifact. Public
+rather than writing a private operator or a derived SwiGLU without its required
+runtime artifact. The native alias is bound to the exact rewritten operands and
+configuration. Public
 `com.microsoft::Silu` keeps its single-op rounding. ORT's internal optimizer
 still uses the contrib spelling with an in-memory marker because its rewrite
 admission requires an advertised schema.

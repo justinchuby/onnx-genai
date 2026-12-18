@@ -524,7 +524,7 @@ impl ExecutionProvider for CudaExecutionProvider {
         {
             return KernelMatch::unsupported(reason);
         }
-        if let Err(error) = self.validate_execution_surface(op) {
+        if let Err(error) = self.validate_execution_surface(op, opset) {
             return KernelMatch::unsupported(error.to_string());
         }
         if op.op_type == "DFT"
@@ -948,6 +948,19 @@ impl ExecutionProvider for CudaExecutionProvider {
                 op_type: request.node.op_type.clone(),
                 opset,
             });
+        }
+        if !request
+            .graph
+            .try_node(request.node.id())
+            .is_some_and(|node| std::ptr::eq(node, request.node))
+            || request.inputs != request.node.inputs()
+            || request.graph.effective_opset(request.node) != Some(opset)
+        {
+            return Err(EpError::KernelFailed(format!(
+                "cuda_ep: {}::{} graph kernel must use the exact rewritten node, ordered inputs and opset from its preparation graph; rebuild the kernel from that graph",
+                request.node.domain(),
+                request.node.op_type,
+            )));
         }
         self.get_kernel(request.node, shapes, opset)
     }
