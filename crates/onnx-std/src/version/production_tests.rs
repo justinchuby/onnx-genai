@@ -1281,6 +1281,58 @@ fn softmax_target13_does_not_emit_allowzero() {
 }
 
 #[test]
+fn softmax_like_restore_preserves_static_and_runtime_zero_extents() {
+    for op in ["Softmax", "LogSoftmax", "Hardmax"] {
+        for symbolic in [false, true] {
+            let mut source = graph(12);
+            let x = input(&mut source, "x", DataType::Float32, &[2, 3, 0, 4, 5]);
+            let y = output(&mut source, "y", DataType::Float32, &[2, 3, 0, 4, 5]);
+            if symbolic {
+                let extent = nxrt_ir::Dim::Symbolic(source.intern_symbol("extent"));
+                source.value_mut(x).set_dim(2, extent);
+                source.value_mut(y).set_dim(2, extent);
+            }
+            let id = node(&mut source, "legacy", op, &[Some(x)], &[y]);
+            attr(&mut source, id, "axis", Attribute::Int(3));
+            let original = Model::new(source.clone()).to_proto().unwrap();
+            let converter = VersionConverter::new();
+            let report = converter.convert_graph(&mut source, 13).unwrap();
+            assert!(!report.is_success(), "{op} symbolic={symbolic}");
+            assert!(report.diagnostics().contains("target opset 14"));
+            assert_eq!(Model::new(source.clone()).to_proto().unwrap(), original);
+
+            for target in [14, 29] {
+                let (candidate, report) =
+                    converter.convert_graph_candidate(&source, target).unwrap();
+                assert!(report.is_success(), "{}", report.diagnostics());
+                let candidate = candidate.unwrap();
+                let restore = find(&candidate, "Reshape");
+                assert_eq!(candidate.effective_opset(restore), Some(u64::from(target)));
+                assert_eq!(
+                    restore.attr("allowzero").and_then(Attribute::as_int),
+                    Some(1)
+                );
+                assert_eq!(restore.inputs()[1], find(&candidate, "Shape").outputs()[0]);
+                let proto = Model::new(candidate).to_proto().unwrap();
+                let restore = proto
+                    .graph
+                    .unwrap()
+                    .node
+                    .into_iter()
+                    .find(|node| node.op_type == "Reshape")
+                    .unwrap();
+                assert!(
+                    restore
+                        .attribute
+                        .iter()
+                        .any(|attr| attr.name == "allowzero" && attr.i == Some(1))
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn grid_sample_rejects_unresolved_function_mode() {
     let mut graph = graph(19);
     let x = input(&mut graph, "x", DataType::Float32, &[1, 1, 2, 2]);
