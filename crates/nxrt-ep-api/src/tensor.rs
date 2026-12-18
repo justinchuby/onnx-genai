@@ -34,6 +34,8 @@ use crate::error::{EpError, Result};
 
 pub mod host;
 pub mod host_broadcast;
+pub mod host_concat;
+pub mod host_payload;
 pub mod host_permutation;
 pub mod host_reshape;
 pub mod host_slice;

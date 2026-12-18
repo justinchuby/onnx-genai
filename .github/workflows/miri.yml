@@ -155,6 +155,10 @@ jobs:
             env MIRIFLAGS="-Zmiri-strict-provenance" cargo +nightly miri test --locked \
               -p nxrt-ep-api --lib -- \
               --exact tensor::host_slice::tests::reverse_slice_stages_overlapping_inputs_and_leaves_output_gaps_untouched
+          run_miri "nxrt-ep-api Host concat overlap" \
+            env MIRIFLAGS="-Zmiri-strict-provenance" cargo +nightly miri test --locked \
+              -p nxrt-ep-api --lib -- \
+              --exact tensor::host_concat::tests::concat_snapshots_later_overlapping_inputs_before_the_first_slab
           run_miri "nxrt-ep-api registry" \
             cargo +nightly miri test --locked -p nxrt-ep-api --lib registry::tests
           run_miri "nxrt-ep-api tensor" \
