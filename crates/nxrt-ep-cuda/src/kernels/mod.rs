@@ -3163,6 +3163,7 @@ mod tests {
 
 mod packed_arithmetic;
 pub(crate) use packed_arithmetic::validate as validate_packed_arithmetic;
+mod exp_cr;
 mod q8_projection;
 pub use q8_projection::Q8_CAPTURE_ERROR_ARITHMETIC;
 pub(crate) use q8_projection::implements as implements_packed_arithmetic;

@@ -38,7 +38,7 @@ use crate::runtime::{CudaRuntime, cuptr};
 /// Threads per block for the 1-D pointwise grids (a full warp-multiple block).
 const BLOCK: u32 = 256;
 
-const POINTWISE_SRC: &str = r#"
+const POINTWISE_SRC: &str = concat!(include_str!("exp_cr.cuh"), r#"
 #if __has_include(<cuda_fp16.h>) && __has_include(<cuda_bf16.h>)
 #define NXRT_HAS_CUDA_HALF_HEADERS 1
 #include <cuda_fp16.h>
@@ -66,17 +66,17 @@ __device__ float op_sqrt(float x) { return sqrtf(x); }
 __device__ float op_erf(float x) { return erff(x); }
 __device__ float op_tanh(float x) { return tanhf(x); }
 __device__ float op_sigmoid(float x) {
-    if (x >= 0.0f) return 1.0f / (1.0f + (float)exp((double)-x));
-    float e = (float)exp((double)x);
+    if (x >= 0.0f) return 1.0f / (1.0f + nxrt_exp_cr(-x));
+    float e = nxrt_exp_cr(x);
     return e / (1.0f + e);
 }
 __device__ float op_silu(float x) {
     if (x >= 0.0f) {
         const float denominator =
-            __fadd_rn(1.0f, (float)exp((double)-x));
+            __fadd_rn(1.0f, nxrt_exp_cr(-x));
         return __fdiv_rn(x, denominator);
     }
-    const float e = (float)exp((double)x);
+    const float e = nxrt_exp_cr(x);
     const float numerator = __fmul_rn(x, e);
     return __fdiv_rn(numerator, __fadd_rn(1.0f, e));
 }
@@ -311,7 +311,7 @@ extern "C" __global__ void decomposed_silu_bf16(
     }
 }
 #endif
-"#;
+"#);
 
 /// NVRTC module names (one module holds all unary / all binary entries so a
 /// runtime compiles each source string at most once — see

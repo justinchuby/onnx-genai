@@ -1544,7 +1544,7 @@ extern "C" __global__ void matmul_nbits_accuracy4(
 // activations directly. The common fp16-scale path uses half2 accumulation,
 // matching the storage precision before an fp32 warp reduction; f32 scales use
 // fp32 block accumulation. Both paths round once more to fp16 on write.
-const GEMV_F16_SRC: &str = r#"
+const GEMV_F16_SRC: &str = concat!(include_str!("exp_cr.cuh"), r#"
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
 
@@ -4599,11 +4599,11 @@ extern "C" __global__ void matmul_nbits_rmsnorm_f16_warp_half4(
 __device__ __forceinline__ float gate_up_silu_f32(float x)
 {
     if (x >= 0.0f) {
-        const float denominator = __fadd_rn(1.0f, (float)exp((double)-x));
+        const float denominator = __fadd_rn(1.0f, nxrt_exp_cr(-x));
         return __fdiv_rn(x, denominator);
     }
 
-    const float e = (float)exp((double)x);
+    const float e = nxrt_exp_cr(x);
     const float numerator = __fmul_rn(x, e);
     return __fdiv_rn(numerator, __fadd_rn(1.0f, e));
 }
@@ -4612,9 +4612,9 @@ __device__ __forceinline__ float gate_up_decomposed_silu_f32(float x)
 {
     float sigmoid;
     if (x >= 0.0f) {
-        sigmoid = 1.0f / (1.0f + (float)exp((double)-x));
+        sigmoid = 1.0f / (1.0f + nxrt_exp_cr(-x));
     } else {
-        const float e = (float)exp((double)x);
+        const float e = nxrt_exp_cr(x);
         sigmoid = e / (1.0f + e);
     }
     const float sigmoid_h = __half2float(__float2half_rn(sigmoid));
@@ -6270,7 +6270,7 @@ extern "C" __global__ void matmul_nbits_gemm_f16_general_bs(
             fold_bias_f16(value, row_bias, column, bias_post_round);
     }
 }
-"#;
+"#);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum F16GemvVariant {
