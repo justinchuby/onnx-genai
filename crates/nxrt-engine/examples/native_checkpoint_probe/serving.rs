@@ -131,6 +131,30 @@ struct Placement {
 }
 
 impl Placement {
+    #[cfg(feature = "ane")]
+    fn replayed_guard(&self, rows: Vec<NonZeroUsize>) -> anyhow::Result<Self> {
+        ensure!(
+            !rows.is_empty()
+                && rows.windows(2).all(|p| p[0] < p[1])
+                && rows
+                    .iter()
+                    .all(|r| self.guarded_rows.binary_search(r).is_ok()),
+            NoPlacement("replayed guard needs a nonempty subset of its calibrated lengths")
+        );
+        let mut result = self.clone();
+        if let Some(branch) = &mut result.shorter {
+            branch.prefix.rows.retain(|r| rows.binary_search(r).is_ok());
+            // Do not silently change the funded graph when a whole depth
+            // loses. Reopen a separately ranked single-depth plan instead.
+            ensure!(
+                !branch.prefix.rows.is_empty() && branch.prefix.rows.len() < rows.len(),
+                NoPlacement("one prefill depth lost every length during replay")
+            );
+        }
+        result.guarded_rows = rows;
+        Ok(result)
+    }
+
     fn with_cut(&self, index: usize, cut: NonZeroUsize, prefill_only: bool) -> Self {
         let mut candidate = self.clone();
         candidate.whole.retain(|&j| j != index);
@@ -1798,7 +1822,7 @@ fn run_budget(config: Config) -> anyhow::Result<()> {
                 }
                 #[cfg(feature = "ane")]
                 if let Some(mix) = &mut weighted {
-                    let result = mix.evaluate(&config, &drift, workers, assigned, _ready, false)?;
+                    let result = mix.evaluate(&config, &drift, workers, assigned, _ready, None)?;
                     approved = result.1;
                     rejection = "no_feasible_prompt_mix";
                     return Ok(result.0);
@@ -1912,15 +1936,24 @@ fn run_budget(config: Config) -> anyhow::Result<()> {
             &config,
             &deployed,
             true,
-            |workers, _assigned, _costs, _ready| {
+            |workers, _assigned, _validation, _ready| {
                 #[cfg(feature = "ane")]
                 if let Some(mix) = &mut weighted {
-                    let (score, _) =
-                        mix.evaluate(&config, &deployed, workers, _assigned, _ready, true)?;
+                    let (score, rows) = mix.evaluate(
+                        &config,
+                        &deployed,
+                        workers,
+                        _assigned,
+                        _ready,
+                        Some(selected),
+                    )?;
                     ensure!(
                         score.is_some(),
                         NoPlacement("reopened placement failed weighted prompt validation")
                     );
+                    if deployed.decode_guard.is_some() {
+                        _validation.guard = Some(deployed.replayed_guard(rows)?);
+                    }
                     return Ok(());
                 }
                 let warmup = if deployed.decode_guard.is_some() {
@@ -1960,7 +1993,7 @@ fn run_budget(config: Config) -> anyhow::Result<()> {
                             sample[round] = ((result.prefill_ms + result.handoff_ms) * 1e6) as u64;
                         }
                     }
-                    for (cost, mut sample) in _costs.iter_mut().zip(samples) {
+                    for (cost, mut sample) in _validation.host_ns.iter_mut().zip(samples) {
                         sample.sort_unstable();
                         *cost = NonZeroU64::new(sample[1]);
                     }
@@ -1972,11 +2005,18 @@ fn run_budget(config: Config) -> anyhow::Result<()> {
     validate_ranked(ranked, limit, reopen)
 }
 
+struct Validation {
+    #[cfg(feature = "ane")]
+    host_ns: Vec<Option<NonZeroU64>>,
+    #[cfg(feature = "ane")]
+    guard: Option<Placement>,
+}
+
 fn with_workers<T>(
     config: &Config,
     drift: &Placement,
     _validated: bool,
-    run: impl FnOnce(&[Worker], &Assigned, &mut [Option<NonZeroU64>], &[Ready]) -> anyhow::Result<T>,
+    run: impl FnOnce(&[Worker], &Assigned, &mut Validation, &[Ready]) -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
     std::thread::scope(|scope| {
         let mut workers = vec![];
@@ -2045,12 +2085,18 @@ fn with_workers<T>(
             .map(|w| w.ready.recv()?)
             .collect::<anyhow::Result<Vec<_>>>()?;
         let assigned = assign(config, &ready)?;
-        let mut costs = vec![None; workers.len()];
-        let result = run(&workers, &assigned, &mut costs, &ready)?;
+        let mut validation = Validation {
+            #[cfg(feature = "ane")]
+            host_ns: vec![None; workers.len()],
+            #[cfg(feature = "ane")]
+            guard: None,
+        };
+        let result = run(&workers, &assigned, &mut validation, &ready)?;
         verify(config, &ready, drift)?;
         #[cfg(feature = "ane")]
         if _validated && config.models.iter().any(|m| m.id.is_some()) {
             use nxrt_engine::apple::fleet::{Assignment, FleetPlan, Regions, Route};
+            let drift = validation.guard.as_ref().unwrap_or(drift);
             let mut models = vec![];
             for (i, slots) in assigned.into_iter().enumerate() {
                 let m = &config.models[i];
@@ -2087,7 +2133,7 @@ fn with_workers<T>(
                     {
                         Route::Adaptive {
                             regions,
-                            host_ns: costs[i]
+                            host_ns: validation.host_ns[i]
                                 .context("adaptive route needs a positive measured prefill cost")?,
                         }
                     } else {
@@ -3036,6 +3082,70 @@ mod tests {
         assert_eq!(reference, [vec![42]]);
         assert!(score.is_some());
         assert_eq!(setup, 0.);
+        Ok(())
+    }
+
+    #[cfg(feature = "ane")]
+    #[test]
+    fn guard_replay_alternates_the_primary_and_requires_timed_ane_work() -> anyhow::Result<()> {
+        let config = Config {
+            cpu_cores: None,
+            cpu_core_candidates: vec![],
+            ane_weight_bytes: 100,
+            setup_us_per_region: 0,
+            runs: NonZeroUsize::new(2).unwrap(),
+            models: vec![model(1)],
+            drift_search: Some(serde_json::from_value(json!({
+                "library":"test.dylib","eligible":[0],"max_sessions":1,"max_candidates":2,
+                "arrival_mix":[{"schedule":"Isolated","weight":1}]
+            }))?),
+        };
+        let (_, ready) = mpsc::channel();
+        let (start, receive) = mpsc::channel();
+        let (events, results) = mpsc::channel();
+        let worker = Worker {
+            ready,
+            start,
+            results,
+        };
+        let handle = std::thread::spawn(move || {
+            for extra in [None, Some(0)] {
+                // Reference and warmup, then AB and BA.
+                for (index, primary) in [true, false, true, false, false, true]
+                    .into_iter()
+                    .enumerate()
+                {
+                    let request = receive.recv().unwrap();
+                    assert_eq!(request.case.extra, extra);
+                    assert_eq!(request.case.force_whole, primary);
+                    assert_eq!(request.alternate, index == 1);
+                    events.send(Ok(Event::Prefilled)).unwrap();
+                    events
+                        .send(Ok(Event::Finished(Measure {
+                            guard_alternate: Some(!primary),
+                            queue_ms: 0.,
+                            prefill_ms: 1.,
+                            handoff_ms: 0.,
+                            decode_ms: 1.,
+                            worst_gap_ms: 1.,
+                            predicted: vec![42],
+                        })))
+                        .unwrap();
+                }
+            }
+        });
+        for extra in [None, Some(0)] {
+            let pair = guard_prompts::compare(
+                &config,
+                std::slice::from_ref(&worker),
+                &Counters::default(),
+                extra,
+                &mut vec![vec![42]],
+            )?;
+            assert!(pair.whole.is_some());
+            assert!(pair.guard.is_none());
+        }
+        handle.join().unwrap();
         Ok(())
     }
 

@@ -783,7 +783,8 @@ The probe checks these limits before ranking by round time and optional
 setup cost, then again over `runs` rounds with fresh sessions. By default
 it reopens only the winner. Set `plan["drift_search"]["max_validation_candidates"] = 3`
 to try up to three distinct placements in cost order if validation misses
-a latency limit. Only placements that cleared calibration and the original
+a latency limit or a weighted guard loses its measured advantage.
+Only placements that cleared calibration and the original
 pipeline margin qualify. A rejection logs `validation_rank` and
 `rejected_placement`. Execution errors and prediction mismatches during
 validation still stop the search. No plan is emitted if none passes.
@@ -995,7 +996,23 @@ the best remaining alternative without cuts. These checks keep a win on
 one rare length from funding a second executor for the whole workload.
 
 The probe reopens the winner and validates all inputs, including those
-that stay on Drift. The longest approved guard length becomes
+that stay on Drift. For a weighted guard it times each guarded input
+again on both the primary and the selected route, reversing their order
+each round under each arrival schedule. This adds one whole-model replay
+per guarded input per schedule per round. Warmup dispatch alone cannot
+qualify a length. The guard must still clear the gain threshold at that
+length if the primary meets the latency limits. A losing length stays on
+the measured primary. Replay can remove lengths but cannot add new ones.
+
+The `guard_replay` report compares the weighted costs of the two routes
+using their original amortized setup charges. Inputs left on Drift count
+equally on both sides. When the whole route remains feasible, the full
+mix must also clear the gain threshold. If neither path qualifies at a
+length, a depth loses all its lengths, or the mix fails, the probe rejects
+the placement and can try the next ranked candidate
+within `max_validation_candidates`.
+
+The longest approved guard length becomes
 `prompt_rows` and the others become `extra_rows`. This lets a short base
 prompt stay on Drift while longer requests use the alternate during
 peer decode. Check first-token latency separately when setting limits.

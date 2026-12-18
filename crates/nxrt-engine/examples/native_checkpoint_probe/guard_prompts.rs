@@ -53,20 +53,13 @@ pub(super) fn calibrate(
     let mut accepted = vec![];
     for (index, &rows) in ready.extra_rows.iter().enumerate() {
         let mut reference = vec![];
-        // The guard's primary is the same mapped whole graph as the reference.
-        let primary = PromptCase {
-            extra: Some(index),
-            force_whole: true,
-        };
-        trial_case(
+        let selected = match compare(
+            config,
             workers,
-            Schedule::Isolated,
-            "guard_reference",
-            0,
+            &ready.counters,
+            Some(index),
             &mut reference,
-            primary,
-        )?;
-        let selected = match compare(config, workers, ready, index, &mut reference) {
+        ) {
             Err(e) if e.is::<PredictionMismatch>() => {
                 println!(
                     "{}",
@@ -74,7 +67,7 @@ pub(super) fn calibrate(
                 );
                 false
             }
-            result => result?,
+            result => result?.guard.is_some(),
         };
         println!(
             "{}",
@@ -94,18 +87,37 @@ struct Samples {
     latency: Vec<LatencySamples>,
 }
 
-fn compare(
+/// A missing whole cost means Drift missed a latency limit. A missing
+/// guard cost disqualifies this length, even when its warmup ran on ANE.
+pub(super) struct Comparison {
+    pub whole: Option<f64>,
+    pub guard: Option<f64>,
+}
+
+pub(super) fn compare(
     config: &Config,
     workers: &[Worker],
-    ready: &Ready,
-    index: usize,
+    counters: &Counters,
+    index: Option<usize>,
     reference: &mut Vec<Vec<u32>>,
-) -> anyhow::Result<bool> {
+) -> anyhow::Result<Comparison> {
     let case = PromptCase {
-        extra: Some(index),
+        extra: index,
         force_whole: false,
     };
-    let calls = ready.counters.snapshot().1;
+    // The primary is the same mapped whole graph. Warm it even when
+    // the first measured round happens to start with the alternate.
+    trial_case(
+        workers,
+        Schedule::Isolated,
+        "guard_reference",
+        0,
+        reference,
+        PromptCase {
+            force_whole: true,
+            ..case
+        },
+    )?;
     trial_case(
         workers,
         Schedule::Serial,
@@ -114,9 +126,7 @@ fn compare(
         reference,
         case,
     )?;
-    if ready.counters.snapshot().1 == calls {
-        return Ok(false);
-    }
+    let mut dispatched = false;
     let mix = config
         .arrival_mix()
         .context("guard calibration requires an arrival mix")?;
@@ -127,6 +137,7 @@ fn compare(
         for round in 0..config.runs.get() {
             for offset in 0..2 {
                 let side = (round + offset) % 2;
+                let calls = counters.snapshot().1;
                 let (wall, requests) = trial_case(
                     workers,
                     arrival.schedule,
@@ -138,6 +149,13 @@ fn compare(
                         ..case
                     },
                 )?;
+                if counters.snapshot().1 > calls {
+                    ensure!(
+                        side == 1,
+                        "whole Drift reference dispatched ANE for extra prompt {index:?} in round {round}. Check the forced primary route"
+                    );
+                    dispatched = true;
+                }
                 let sample = &mut pair[side];
                 sample.wall.push(wall);
                 sample
@@ -165,15 +183,17 @@ fn compare(
         .as_ref()
         .and_then(|s| s.min_pipeline_gain_percent)
         .unwrap_or(3.);
+    let primary = eligible[0].then_some(whole);
+    let accepted = dispatched && admit(primary, eligible[1].then_some(guard), margin);
     println!(
         "{}",
-        json!({"guard_prompt_index":index,"whole_ms":whole,"guard_ms":guard,"eligible":eligible,"min_gain_percent":margin})
+        json!({"guard_prompt_index":index,"whole_ms":whole,"guard_ms":guard,"eligible":eligible,
+         "timed_ane_dispatch":dispatched,"min_gain_percent":margin,"accepted":accepted})
     );
-    Ok(admit(
-        eligible[0].then_some(whole),
-        eligible[1].then_some(guard),
-        margin,
-    ))
+    Ok(Comparison {
+        whole: primary,
+        guard: accepted.then_some(guard),
+    })
 }
 
 pub(super) fn admit(whole: Option<f64>, guard: Option<f64>, margin: f64) -> bool {
