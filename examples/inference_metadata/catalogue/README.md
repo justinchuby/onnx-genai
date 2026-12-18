@@ -36,6 +36,19 @@ non-schema keys.
 | 23 | [Gemma 4 E2B decoder](23-gemma4-e2b-decoder.yaml) | Dense hybrid full/sliding KV with heterogeneous global/local head widths and shared owners |
 | 24 | [Gemma 4 E2B assistant](24-gemma4-e2b-assistant-speculative.yaml) | Cacheless read-only merged shared-KV drafter with a folded chained carry and graph-internal centroid pruning |
 | 25 | [Gemma 4 26B-A4B MoE decoder](25-gemma4-26b-a4b-moe-decoder.yaml) | Sparse MoE (128 routed + 1 shared) with hybrid attention and heterogeneous global/local KV head count and width |
+| 26 | [ACE-Music V1 Flash](26-ace-music-v1-flash.yaml) | Looped Qwen3.5 transformer (shared recurrent block × 2 passes with per-pass hybrid full KV / GatedDeltaNet SSM / causal conv), `depth_1` variant, optional DSpark block extension, nested 16-step DiT flow loop → streaming 48 kHz stereo audio |
+
+To run the synthetic ACE-Music parity fixture on Native CPU, install `numpy`,
+`onnx` (with IR 14/opset 29), `onnx-ir`, and `onnxscript` for the `python` on
+`PATH`, then run:
+
+```shell
+cargo test -p nxrt-engine --test ace_music_v1_flash_e2e -- --ignored
+```
+
+The fixture does not download the checkpoint. The full-weight converter in
+`scripts/convert_ace_music_v1_flash_mobius_opset29.py` takes a local checkpoint
+snapshot and an output directory.
 
 ## Shared-prefix alternating branches
 
