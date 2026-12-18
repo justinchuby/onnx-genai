@@ -331,3 +331,35 @@ fn gguf_added_token_strip_preserves_work_errors_cancellation_and_unicode_boundar
         [2, 1, 2]
     );
 }
+
+#[test]
+fn malformed_tokenizer_shapes_return_load_errors() {
+    for source in [
+        r#"[]"#,
+        r#""tokenizer""#,
+        r#"{"model":42}"#,
+        r#"{"model":[]}"#,
+    ] {
+        let result = Tokenizer::from_json_bytes(source.as_bytes(), "malformed tokenizer");
+        let error = result
+            .err()
+            .expect("reject invalid document or model shape");
+        assert!(
+            error.to_string().contains("model object"),
+            "{source}: {error}"
+        );
+    }
+}
+
+#[test]
+fn partial_byte_fallback_only_folds_declared_whole_words() {
+    let doc = serde_json::json!({"version":"1.0","model":{
+        "type":"BPE","byte_fallback":true,"ignore_merges":true,
+        "vocab":{"<":0,"0":1,"x":2,">":3,"<0xA9>":4,"00":5,"?":6},"unk_token":"?","merges":[]}});
+    let tok = Tokenizer::from_json_bytes(&serde_json::to_vec(&doc).unwrap(), "partial byte rows")
+        .unwrap();
+    assert_eq!(tok.encode("<0x00>").unwrap(), [0, 1, 2, 1, 1, 3]);
+    assert_eq!(tok.encode("<0xA9>").unwrap(), [4]);
+    assert_eq!(tok.encode("00").unwrap(), [5]);
+    assert_eq!(tok.encode("00è").unwrap(), [1, 1, 6]);
+}
