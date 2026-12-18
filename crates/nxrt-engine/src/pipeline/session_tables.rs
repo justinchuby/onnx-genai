@@ -569,7 +569,6 @@ impl FixtureValue for super::turn_transaction::CommittedOutputState {
             cursor: self.cursor,
             lineage: self.lineage,
             closed: self.closed,
-            legacy_event_sequence: self.legacy_event_sequence,
             payload: self
                 .payload
                 .as_ref()

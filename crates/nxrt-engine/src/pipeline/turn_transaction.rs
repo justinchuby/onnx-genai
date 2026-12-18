@@ -13,7 +13,7 @@ use nxrt_metadata::{state_plan::ResolvedStatePlan, state_plan::StateIdentity};
 use nxrt_model_io::Value;
 use std::collections::BTreeMap;
 
-use super::{OutputSequence, OutputStreamId, WorkflowStateValue};
+use super::{OutputStreamId, WorkflowStateValue};
 
 /// Stable identity of an admitted turn.  It is not an output revision number.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -55,8 +55,6 @@ pub struct OutputPublicationBaseline {
     pub cursor: u64,
     pub lineage: u64,
     pub closed: bool,
-    /// Independent event allocator for an implicit legacy output which may also materialize values.
-    pub legacy_event_sequence: Option<OutputSequence>,
     pub payload: Option<WorkflowStateValue>,
 }
 
@@ -74,8 +72,6 @@ pub struct OutputStreamBaseline {
     pub sequence: u64,
     pub lineage: u64,
     pub closed: bool,
-    /// Independent event allocator for an implicit legacy output which may also materialize values.
-    pub legacy_event_sequence: Option<OutputSequence>,
 }
 
 impl std::fmt::Debug for OutputPublicationBaseline {
@@ -86,7 +82,6 @@ impl std::fmt::Debug for OutputPublicationBaseline {
             .field("cursor", &self.cursor)
             .field("lineage", &self.lineage)
             .field("closed", &self.closed)
-            .field("legacy_event_sequence", &self.legacy_event_sequence)
             .field("payload", &self.payload.as_ref().map(|value| value.shape()))
             .finish()
     }
@@ -234,7 +229,6 @@ pub(crate) struct CommittedOutputState {
     pub(crate) cursor: u64,
     pub(crate) lineage: u64,
     pub(crate) closed: bool,
-    pub(crate) legacy_event_sequence: Option<OutputSequence>,
     pub(crate) payload: Option<WorkflowStateValue>,
 }
 
@@ -246,7 +240,6 @@ impl std::fmt::Debug for CommittedOutputState {
             .field("cursor", &self.cursor)
             .field("lineage", &self.lineage)
             .field("closed", &self.closed)
-            .field("legacy_event_sequence", &self.legacy_event_sequence)
             .field("payload", &self.payload.as_ref().map(|value| value.shape()))
             .finish()
     }
@@ -401,7 +394,6 @@ impl TurnTransaction {
                     cursor: committed.cursor,
                     lineage: committed.lineage,
                     closed: committed.closed,
-                    legacy_event_sequence: committed.legacy_event_sequence,
                     payload: None,
                 },
             );
@@ -637,7 +629,6 @@ impl TurnTransaction {
                     sequence: baseline.map_or(0, |value| value.cursor),
                     lineage: baseline.map_or(0, |value| value.lineage),
                     closed: baseline.is_some_and(|value| value.closed),
-                    legacy_event_sequence: baseline.and_then(|value| value.legacy_event_sequence),
                 }
             })
             .collect::<Vec<_>>();
@@ -676,7 +667,6 @@ fn clone_output_baseline(
         cursor: value.cursor,
         lineage: value.lineage,
         closed: value.closed,
-        legacy_event_sequence: value.legacy_event_sequence,
         payload: value
             .payload
             .as_ref()
@@ -694,7 +684,6 @@ fn clone_committed_output_state(
         cursor: value.cursor,
         lineage: value.lineage,
         closed: value.closed,
-        legacy_event_sequence: value.legacy_event_sequence,
         payload: value
             .payload
             .as_ref()
@@ -712,7 +701,6 @@ pub(crate) fn clone_output_state_as_baseline(
         cursor: value.cursor,
         lineage: value.lineage,
         closed: value.closed,
-        legacy_event_sequence: value.legacy_event_sequence,
         payload: value
             .payload
             .as_ref()
@@ -740,7 +728,6 @@ mod tests {
             cursor,
             lineage,
             closed,
-            legacy_event_sequence: None,
             payload: None,
         }
     }
@@ -757,7 +744,6 @@ mod tests {
             cursor,
             lineage,
             closed,
-            legacy_event_sequence: None,
             payload: Some(fixture_value(Value::from_slice_i64(&[payload], &[1])?)),
         })
     }
@@ -905,7 +891,6 @@ mod tests {
                 sequence: 0,
                 lineage: 0,
                 closed: false,
-                legacy_event_sequence: None,
             }]
         );
         Ok(())
@@ -978,7 +963,6 @@ mod tests {
                     sequence: 3,
                     lineage: 2,
                     closed: false,
-                    legacy_event_sequence: None,
                 },
                 OutputStreamBaseline {
                     output: "answer".to_string(),
@@ -987,7 +971,6 @@ mod tests {
                     sequence: 0,
                     lineage: 0,
                     closed: false,
-                    legacy_event_sequence: None,
                 },
             ]
         );

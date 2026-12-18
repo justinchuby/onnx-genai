@@ -340,20 +340,14 @@ pub(crate) fn buffered_workflow_publication(
             "baseline": baseline.0,
             "reason": abort_reason(*reason),
             "streams": streams.iter().map(|stream| {
-                let mut facts = serde_json::json!({
+                serde_json::json!({
                     "output": stream.output,
                     "stream": stream.stream.0,
                     "head": stream.head,
                     "sequence": stream.sequence,
                     "lineage": stream.lineage,
                     "closed": stream.closed,
-                });
-                if let Some(sequence) = stream.legacy_event_sequence {
-                    facts.as_object_mut().expect("constructed an object").insert(
-                        "legacy_event_sequence".to_string(), serde_json::json!(sequence.0),
-                    );
-                }
-                facts
+                })
             }).collect::<Vec<_>>(),
         })),
     }
@@ -846,7 +840,6 @@ mod reasoning_wire_tests {
                 sequence: 4,
                 lineage: 3,
                 closed: false,
-                legacy_event_sequence: None,
             }],
         };
 
@@ -866,9 +859,16 @@ mod reasoning_wire_tests {
             .expect("abort sequence encodes");
         let abort: serde_json::Value =
             serde_json::from_str(&abort_sequence[1]).expect("abort is JSON");
+        assert_eq!(abort, buffered_workflow_publication(&aborted).unwrap());
         assert_eq!(abort["operation"], "abort_to_baseline");
         assert_eq!(abort["reason"], "cancellation");
-        assert_eq!(abort["streams"][0]["head"], 3);
+        assert_eq!(
+            abort["streams"][0],
+            serde_json::json!({
+                "output": "answer", "stream": "analysis",
+                "head": 3, "sequence": 4, "lineage": 3, "closed": false,
+            })
+        );
         assert!(
             !abort_sequence
                 .iter()
@@ -934,31 +934,6 @@ mod reasoning_wire_tests {
         let delivered = rx.recv().await.expect("publication delivered once");
         assert!(delivered.is_ok());
         assert!(rx.try_recv().is_err(), "publication must not be replayed");
-    }
-    #[test]
-    fn legacy_mixed_allocator_abort_facts_match_buffered_and_sse() -> anyhow::Result<()> {
-        let publication = WorkflowOutputPublication::AbortToBaseline {
-            transaction: TurnTransactionId(21),
-            baseline: TurnBaselineId(21),
-            reason: TurnAbortReason::ExecutionFailure,
-            streams: vec![OutputStreamBaseline {
-                output: "legacy".into(),
-                stream: OutputStreamId("legacy".into()),
-                head: 2,
-                sequence: 2,
-                lineage: 2,
-                closed: false,
-                legacy_event_sequence: Some(OutputSequence(5)),
-            }],
-        };
-        let buffered = buffered_workflow_publication(&publication)?;
-        let sse: serde_json::Value =
-            serde_json::from_str(&sse_workflow_publication_data(&publication)?)?;
-        assert_eq!(buffered, sse);
-        assert_eq!(buffered["streams"][0]["head"], 2);
-        assert_eq!(buffered["streams"][0]["sequence"], 2);
-        assert_eq!(buffered["streams"][0]["legacy_event_sequence"], 5);
-        Ok(())
     }
 }
 
