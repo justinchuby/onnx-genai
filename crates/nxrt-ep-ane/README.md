@@ -537,7 +537,7 @@ load before choosing a schedule.
 Build the CLI and the probe with `--features ane` on Apple silicon. Use the
 same trusted plugin for search, optional packed projections and serving.
 Use the two-model `serving.json` example above. Set a unique HTTP model ID
-on **every** entry to request deployment output. This restricts scoring to
+on **every** entry to request deployment output. This defaults to scoring
 simultaneous arrivals. HTTP requests run independently, so the server
 cannot enforce the probe's serial or staggered start order.
 
@@ -591,6 +591,83 @@ The shared ANE weight budget counts immutable FP16 regions. It excludes
 KV, executable storage and scratch. Size the server Host allowance for
 the concurrent set. Resident assignments stay fixed until restart.
 Adaptive plans can change the prefill route per fresh request.
+
+### Long prompts arriving during generation
+
+When requests arrive independently, simultaneous starts and arrivals
+during generation can favor different placements. To replay the latter,
+start with the two-model search above and set the following before writing
+the JSON. Keep `ONNX_GENAI_PREFILL_LADDER=0` in both the probe and server.
+
+```python
+small, large = plan["models"]
+plan["runs"] = 5
+small["prompt"] = "A " + small["prompt"].replace(
+    "A small research", "Consider this recurring workload. "
+    + "One laptop is busy while another is idle. " * 32 + "A small research")
+small["decode_steps"] = 4
+large["decode_steps"] = 95
+plan["drift_search"].update(max_sessions=2, max_candidates=4,
+                            arrival_after_prefill=1, whole_reference=True)
+large["max_decode_gap_ms"] = 10
+# For the latency-sensitive short answer, replace the last line with
+# small["max_first_token_ms"] = 120
+```
+
+`arrival_after_prefill` names the zero-based leading model. It must have
+at least one decode step. The other clients arrive together when its
+first prediction and any handoff are complete. They do not wait for
+decode to finish. Their latency clocks start at release. This simulates
+external arrivals and installs no scheduling barrier in the HTTP server.
+
+The optional per-model limits apply to warm medians over `runs`.
+First-token time includes queueing, prefill and handoff. For decode, each
+request contributes its longest interval between consecutive predictions.
+These are engine times. SSE buffering and network overhead can change
+the gaps clients observe. These limits filter calibration candidates
+before ranking by round time and optional setup cost. The probe checks
+the limits again over `runs` validation rounds and emits no plan if
+validation fails. A median limit does not bound every individual request.
+
+`whole_reference` requires all models to be eligible for simultaneous
+whole Drift sessions within the search limits. It runs that candidate
+first, even if it later fails the latency filter. Other candidates
+whose greedy predictions differ are excluded with the model and first
+divergent step. Failures of the reference, errors executing any candidate
+and mismatches at final validation stop the probe. Without this option,
+the first candidate remains the reference and any mismatch stops search.
+
+On M5 Ultra the 1.5B model led with 84 prompt tokens and 96 predictions.
+The 0.5B model had 379 prompt tokens and five predictions. Both candidates
+that ran 1.5B with mixed weights diverged at zero-based step 34. With a
+10 ms gap budget on 1.5B, the selected plan put all 24 small FFNs on ANE
+and kept 1.5B on Drift. Its validation median worst gap was 8.02 ms.
+With a 120 ms first-token budget on 0.5B instead, both models went to
+Drift and the small model validated at 70.31 ms.
+
+Replay each exported plan with two SSE clients and one worker per model.
+Start the small request on receipt of the first nonempty large text
+chunk, then repeat with simultaneous starts. For each pattern, run ten
+pairs, changing the initial A in the small prompt through J. Check
+`prompt_n` on every response. Repeating an identical prompt in a pilot
+reused all but one row on the dynamic Host path while the fixed graph
+replayed the full prompt. Every measured pair processed 379 and 84 rows.
+
+| Arrival | Small model | Pair ms | Small first text ms | Large worst text gap ms | Large decode tokens/s |
+|---|---|---:|---:|---:|---:|
+| During decode | Drift | 591.99 | 70.03 | 15.23 | 175.56 |
+| During decode | ANE and CPU | 564.38 | 327.45 | 6.59 | 187.85 |
+| Simultaneous | Drift | 609.83 | 112.53 | 11.86 | 184.03 |
+| Simultaneous | ANE and CPU | 565.06 | 330.59 | 6.24 | 187.69 |
+
+Values are medians over the last eight pairs per pattern. The gap is the
+largest interval between **nonempty SSE text chunks** in each large
+response. First text is relative to the small request's own start.
+All 80 texts matched the corresponding all-Drift controls. The mixed
+server recorded 3360 ANE calls. Its first-text time exceeded the probe's
+165.50 ms engine median considerably. Validate tight limits with the
+actual HTTP worker configuration. These observations apply to this load
+and do not imply the mixed route wins on symmetric prompts.
 
 ### Accounting for first use and weight encoding
 

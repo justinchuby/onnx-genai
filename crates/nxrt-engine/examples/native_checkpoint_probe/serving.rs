@@ -41,6 +41,13 @@ struct DriftSearch {
     /// Also measure literal FP16 alternatives for blockwise models.
     #[serde(default)]
     compare_literal: bool,
+    /// Replay an external arrival pattern. Other clients start when this
+    /// model publishes its first token. The server never gates live traffic.
+    arrival_after_prefill: Option<usize>,
+    /// Use the all-Drift candidate as the exact reference and disqualify
+    /// mismatching placements without suppressing execution errors.
+    #[serde(default)]
+    whole_reference: bool,
     /// Model indices with both prefill executors retained for online trials.
     #[cfg(feature = "ane")]
     #[serde(default)]
@@ -74,25 +81,44 @@ impl Placement {
 }
 
 impl Config {
-    fn schedules(&self) -> &[Schedule] {
-        // The HTTP router releases requests independently. Never optimize
-        // deployment against a serial or staggered gate it cannot enforce.
+    fn schedules(&self) -> Vec<Schedule> {
+        if let Some(i) = self
+            .drift_search
+            .as_ref()
+            .and_then(|search| search.arrival_after_prefill)
+        {
+            return vec![Schedule::DuringDecode(i)];
+        }
+        // Model simultaneous arrivals by default for an HTTP deployment.
+        // Serial and staggered scheduling are standalone experiments.
         #[cfg(feature = "ane")]
         if self.models.iter().any(|m| m.id.is_some()) {
-            return &[Schedule::Concurrent];
+            return vec![Schedule::Concurrent];
         }
         if self.models.len() == 1 {
-            &[Schedule::Serial]
+            vec![Schedule::Serial]
         } else {
-            &[Schedule::Serial, Schedule::Concurrent, Schedule::Staggered]
+            vec![Schedule::Serial, Schedule::Concurrent, Schedule::Staggered]
         }
     }
 
     fn placements(&self) -> anyhow::Result<Vec<Placement>> {
+        for (i, m) in self.models.iter().enumerate() {
+            ensure!(
+                m.max_decode_gap_ms.is_none() || m.decode_steps > 0,
+                "model {i} needs positive decode_steps to measure max_decode_gap_ms"
+            );
+        }
         let mut plans = vec![Placement::default()];
         let Some(search) = &self.drift_search else {
             return Ok(plans);
         };
+        if let Some(i) = search.arrival_after_prefill {
+            ensure!(
+                self.models.len() > 1 && self.models.get(i).is_some_and(|m| m.decode_steps > 0),
+                "arrival_after_prefill needs a valid zero-based model index, positive decode_steps and another client, got {i}"
+            );
+        }
         ensure!(
             !search.eligible.is_empty(),
             "drift_search needs eligible model indices"
@@ -161,6 +187,12 @@ impl Config {
                 }
             }
         }
+        if search.whole_reference {
+            let index=plans.iter().position(|p|p.whole.len()==self.models.len()).context(
+                "whole_reference requires all models eligible and enough max_sessions for whole Drift"
+            )?;
+            plans[..=index].rotate_right(1);
+        }
         Ok(plans)
     }
 
@@ -187,6 +219,8 @@ struct Model {
     prompt: String,
     decode_steps: usize,
     expected_requests: NonZeroU64,
+    max_first_token_ms: Option<NonZeroU64>,
+    max_decode_gap_ms: Option<NonZeroU64>,
     setup_us_per_region: Option<u64>,
     #[serde(default)]
     ane_blockwise: bool,
@@ -216,6 +250,7 @@ struct Measure {
     prefill_ms: f64,
     handoff_ms: f64,
     decode_ms: f64,
+    worst_gap_ms: f64,
     predicted: Vec<u32>,
 }
 
@@ -365,6 +400,8 @@ fn serve(
         let mut prefill_ms = 0.;
         let mut predicted = Vec::new();
         let before = Instant::now();
+        let mut last_token = before;
+        let mut worst_gap_ms = 0f64;
         for step in 0..=model.decode_steps {
             let input = if step == 0 {
                 prompt.as_slice()
@@ -407,9 +444,14 @@ fn serve(
                         "prefix handoff lost cursor"
                     );
                 }
+                last_token = Instant::now();
                 if results.send(Ok(Event::Prefilled)).is_err() {
                     return Ok(());
                 }
+            } else {
+                let now = Instant::now();
+                worst_gap_ms = worst_gap_ms.max((now - last_token).as_secs_f64() * 1000.);
+                last_token = now;
             }
         }
         let decode_ms = before.elapsed().as_secs_f64() * 1000. - prefill_ms - handoff_ms;
@@ -419,6 +461,7 @@ fn serve(
                 prefill_ms,
                 handoff_ms,
                 decode_ms,
+                worst_gap_ms,
                 predicted,
             })))
             .is_err()
@@ -479,6 +522,7 @@ enum Schedule {
     Concurrent,
     // Keep prefill single-flight while earlier decoders continue autoregressively.
     Staggered,
+    DuringDecode(usize),
 }
 impl Worker {
     fn prefilled(&self) -> anyhow::Result<()> {
@@ -496,6 +540,17 @@ impl Worker {
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "model {model} greedy prediction changed at step {step} in {schedule:?} round {round}. Check precision or exclude the placement"
+)]
+struct PredictionMismatch {
+    model: usize,
+    step: usize,
+    schedule: Schedule,
+    round: usize,
+}
+
 fn trial(
     workers: &[Worker],
     schedule: Schedule,
@@ -505,9 +560,28 @@ fn trial(
 ) -> anyhow::Result<(f64, Vec<Measure>)> {
     let mut measurements = Vec::with_capacity(workers.len());
     let start = Instant::now();
-    for worker in workers {
-        worker.start.send(start)?;
-        if schedule != Schedule::Concurrent {
+    let leader = if let Schedule::DuringDecode(index) = schedule {
+        let first = workers
+            .get(index)
+            .context("missing leading decoder in arrival replay")?;
+        first.start.send(start)?;
+        first.prefilled()?;
+        Some(index)
+    } else {
+        None
+    };
+    // Waiting for the leader is outside the later clients' request clocks.
+    let arrival = if leader.is_some() {
+        Instant::now()
+    } else {
+        start
+    };
+    for (i, worker) in workers.iter().enumerate() {
+        if Some(i) == leader {
+            continue;
+        }
+        worker.start.send(arrival)?;
+        if matches!(schedule, Schedule::Serial | Schedule::Staggered) {
             worker.prefilled()?
         }
         if schedule == Schedule::Serial {
@@ -515,8 +589,8 @@ fn trial(
         }
     }
     if schedule != Schedule::Serial {
-        for worker in workers {
-            if schedule == Schedule::Concurrent {
+        for (i, worker) in workers.iter().enumerate() {
+            if schedule != Schedule::Staggered && Some(i) != leader {
                 worker.prefilled()?
             }
             measurements.push(worker.finished()?);
@@ -527,10 +601,20 @@ fn trial(
         reference.extend(measurements.iter().map(|r| r.predicted.clone()));
     }
     for (i, result) in measurements.iter().enumerate() {
-        ensure!(
-            reference[i] == result.predicted,
-            "model {i} greedy predictions changed in {schedule:?} round {round}"
-        );
+        if reference[i] != result.predicted {
+            let step = reference[i]
+                .iter()
+                .zip(&result.predicted)
+                .take_while(|(a, b)| a == b)
+                .count();
+            return Err(PredictionMismatch {
+                model: i,
+                step,
+                schedule,
+                round,
+            }
+            .into());
+        }
     }
     println!(
         "{}",
@@ -566,12 +650,65 @@ fn setup_charge(config: &Config, assigned: &Assigned, cold: &[Measure], warm: &[
     total
 }
 
+#[derive(Clone, Default)]
+struct LatencySamples {
+    first: Vec<f64>,
+    gaps: Vec<f64>,
+}
+
+fn median(samples: &mut [f64]) -> f64 {
+    samples.sort_by(f64::total_cmp);
+    (samples[samples.len() / 2] + samples[(samples.len() - 1) / 2]) * 0.5
+}
+
+impl LatencySamples {
+    fn record(&mut self, request: &Measure) {
+        self.first
+            .push(request.queue_ms + request.prefill_ms + request.handoff_ms);
+        self.gaps.push(request.worst_gap_ms);
+    }
+
+    fn meets(&mut self, model: &Model, index: usize, schedule: Schedule, phase: &str) -> bool {
+        let first = median(&mut self.first);
+        let gap = median(&mut self.gaps);
+        let pass = model
+            .max_first_token_ms
+            .is_none_or(|limit| first <= limit.get() as f64)
+            && model
+                .max_decode_gap_ms
+                .is_none_or(|limit| gap <= limit.get() as f64);
+        println!(
+            "{}",
+            json!({
+                "latency_check":phase,"model":index,"schedule":schedule,
+                "median_first_token_ms":first,"median_worst_gap_ms":gap,
+                "max_first_token_ms":model.max_first_token_ms,"max_decode_gap_ms":model.max_decode_gap_ms,
+                "eligible":pass
+            })
+        );
+        pass
+    }
+}
+
+fn meets_limits(
+    config: &Config,
+    samples: &mut [LatencySamples],
+    schedule: Schedule,
+    phase: &str,
+) -> bool {
+    let mut pass = true;
+    for (i, (model, stats)) in config.models.iter().zip(samples).enumerate() {
+        pass &= stats.meets(model, i, schedule, phase);
+    }
+    pass
+}
+
 fn measure(
     config: &Config,
     workers: &[Worker],
     assigned: &Assigned,
     reference: &mut Vec<Vec<u32>>,
-) -> anyhow::Result<(Schedule, f64, f64)> {
+) -> anyhow::Result<Option<(Schedule, f64, f64)>> {
     let (_, cold) = trial(workers, Schedule::Serial, "warmup", 0, reference)?;
     let setup_ms = if config
         .drift_search
@@ -585,31 +722,55 @@ fn measure(
     };
     let schedules = config.schedules();
     let mut samples = vec![Vec::new(); schedules.len()];
+    let mut latencies = vec![vec![LatencySamples::default(); workers.len()]; schedules.len()];
     // Rotate the first candidate so one policy does not always follow warmup.
     for round in 0..config.runs.get() {
         for offset in 0..schedules.len() {
             let i = (round + offset) % schedules.len();
-            samples[i].push(trial(workers, schedules[i], "calibration", round, reference)?.0);
+            let (wall, requests) = trial(workers, schedules[i], "calibration", round, reference)?;
+            samples[i].push(wall);
+            for (stats, request) in latencies[i].iter_mut().zip(&requests) {
+                stats.record(request);
+            }
         }
     }
-    let medians = samples
-        .into_iter()
-        .map(|mut values| {
-            values.sort_by(f64::total_cmp);
-            let i = values.len() / 2;
-            (values[i] + values[(values.len() - 1) / 2]) * 0.5
-        })
-        .collect::<Vec<_>>();
-    let (winner, _) = medians
+    let medians: Vec<_> = samples.iter_mut().map(|v| median(v)).collect();
+    let winner = medians
         .iter()
         .enumerate()
+        .filter(|(i, _)| meets_limits(config, &mut latencies[*i], schedules[*i], "calibration"))
         .min_by(|a, b| a.1.total_cmp(b.1))
-        .context("empty scheduling candidates")?;
+        .map(|(i, _)| i);
     println!(
         "{}",
-        json!({"schedules":schedules,"median_ms":medians,"selected_schedule":schedules[winner]})
+        json!({"schedules":schedules,"median_ms":medians,"selected_schedule":winner.map(|i|schedules[i])})
     );
-    Ok((schedules[winner], medians[winner], setup_ms))
+    Ok(winner.map(|i| (schedules[i], medians[i], setup_ms)))
+}
+
+fn validate_latency(
+    config: &Config,
+    workers: &[Worker],
+    schedule: Schedule,
+    reference: &mut Vec<Vec<u32>>,
+) -> anyhow::Result<()> {
+    let constrained = config
+        .models
+        .iter()
+        .any(|m| m.max_first_token_ms.is_some() || m.max_decode_gap_ms.is_some());
+    let mut samples = vec![LatencySamples::default(); workers.len()];
+    let rounds = if constrained { config.runs.get() } else { 1 };
+    for round in 0..rounds {
+        let (_, requests) = trial(workers, schedule, "validation", round, reference)?;
+        for (stats, request) in samples.iter_mut().zip(&requests) {
+            stats.record(request);
+        }
+    }
+    ensure!(
+        meets_limits(config, &mut samples, schedule, "validation"),
+        "reopened placement exceeded model latency limits. Inspect latency_check and recalibrate under representative load"
+    );
+    Ok(())
 }
 
 fn verify(config: &Config, ready: &[Ready], drift: &Placement) -> anyhow::Result<()> {
@@ -651,25 +812,48 @@ pub fn run(path: &Path) -> anyhow::Result<()> {
     }
     let mut reference = vec![];
     let mut scores = Vec::new();
-    for drift in config.placements()? {
+    for (index, drift) in config.placements()?.into_iter().enumerate() {
         let config = config.for_candidate(&drift);
         println!("{}", json!({"calibrating_drift":drift}));
-        let (schedule, ms, setup_ms) = with_workers(
+        let score = with_workers(
             &config,
             &drift,
             config.drift_search.is_none(),
             |workers, assigned, _| {
                 let score = measure(&config, workers, assigned, &mut reference)?;
                 if config.drift_search.is_none() {
-                    trial(workers, score.0, "validation", 0, &mut reference)?;
+                    let (schedule, _, _) = score.context(
+                        "no schedule met the model latency limits. Review latency_check and adjust limits or add drift_search"
+                    )?;
+                    validate_latency(&config, workers, schedule, &mut reference)?;
                 }
                 Ok(score)
             },
-        )?;
+        );
+        if index > 0
+            && config
+                .drift_search
+                .as_ref()
+                .is_some_and(|search| search.whole_reference)
+            && let Err(err) = &score
+            && let Some(mismatch) = err.downcast_ref::<PredictionMismatch>()
+        {
+            println!(
+                "{}",
+                json!({"candidate":drift,"rejected":"prediction_mismatch",
+                "model":mismatch.model,"step":mismatch.step,"reason":err.to_string()})
+            );
+            continue;
+        }
+        let score = score?;
         if config.drift_search.is_none() {
             // with_workers already emitted the validated plan as the final line.
             return Ok(());
         }
+        let Some((schedule, ms, setup_ms)) = score else {
+            println!("{}", json!({"candidate":drift,"rejected":"latency_limits"}));
+            continue;
+        };
         println!(
             "{}",
             json!({"candidate":drift,"median_ms":ms,"amortized_setup_ms":setup_ms,"score_ms":ms+setup_ms})
@@ -680,7 +864,7 @@ pub fn run(path: &Path) -> anyhow::Result<()> {
         let (drift, schedule, ms, setup_ms) = scores
             .into_iter()
             .min_by(|a, b| (a.2 + a.3).total_cmp(&(b.2 + b.3)))
-            .context("no measured placement")?;
+            .context("no measured placement passed prediction and latency checks. Review candidate rejections and adjust limits or placement settings")?;
         println!(
             "{}",
             json!({"selected_drift":drift,"selected_schedule":schedule,"median_ms":ms,"amortized_setup_ms":setup_ms,"score_ms":ms+setup_ms})
@@ -703,7 +887,7 @@ pub fn run(path: &Path) -> anyhow::Result<()> {
         }
         with_workers(&config, &deployed, true, |workers, _, _costs| {
             trial(workers, schedule, "validation_warmup", 0, &mut reference)?;
-            trial(workers, schedule, "validation", 0, &mut reference)?;
+            validate_latency(&config, workers, schedule, &mut reference)?;
             #[cfg(feature = "ane")]
             if deployed
                 .decode_only
@@ -858,6 +1042,8 @@ mod tests {
             prompt: "test".to_owned(),
             decode_steps: 4,
             expected_requests: NonZeroU64::new(expected_requests).unwrap(),
+            max_first_token_ms: None,
+            max_decode_gap_ms: None,
             setup_us_per_region: None,
             ane_blockwise: false,
             ane_decode: true,
@@ -914,6 +1100,7 @@ mod tests {
             prefill_ms,
             handoff_ms,
             decode_ms,
+            worst_gap_ms: 0.,
             predicted: vec![],
         };
         let cold = [
@@ -976,6 +1163,8 @@ mod tests {
                 include_split: false,
                 amortize_setup: false,
                 compare_literal: false,
+                arrival_after_prefill: None,
+                whole_reference: false,
                 #[cfg(feature = "ane")]
                 adaptive_prefill: vec![],
             })
@@ -987,6 +1176,13 @@ mod tests {
                 .map(|p| p.whole)
                 .collect::<Vec<_>>()
         };
+        config.drift_search = search(vec![0, 1, 2], 3, 8);
+        config.drift_search.as_mut().unwrap().whole_reference = true;
+        let plans = config.placements().unwrap();
+        assert_eq!(plans.len(), 8);
+        assert_eq!(plans[0].whole, [0, 1, 2]);
+        config.drift_search.as_mut().unwrap().max_sessions = NonZeroUsize::new(2).unwrap();
+        assert!(config.placements().is_err());
         config.drift_search = search(vec![0, 2], 1, 3);
         assert_eq!(whole(&config), vec![vec![], vec![0], vec![2]]);
         config.drift_search = search(vec![0, 2], 2, 3);
@@ -1048,12 +1244,140 @@ mod tests {
         assert_eq!(trial.models[0].setup_us(&trial), config.setup_us_per_region);
         assert_eq!(config.models[0].setup_us(&config), 500);
         config.drift_search.as_mut().unwrap().compare_literal = false;
+        config.drift_search.as_mut().unwrap().arrival_after_prefill = Some(0);
+        assert_eq!(config.schedules(), [Schedule::DuringDecode(0)]);
+        assert!(config.placements().is_ok());
         config.models[0].decode_steps = 0;
+        assert!(config.placements().is_err());
+        config.drift_search.as_mut().unwrap().arrival_after_prefill = Some(3);
+        assert!(config.placements().is_err());
+        config.drift_search.as_mut().unwrap().arrival_after_prefill = None;
+        config.models[0].max_decode_gap_ms = NonZeroU64::new(10);
+        assert!(config.placements().is_err());
+        config.models[0].max_decode_gap_ms = None;
         assert_eq!(config.placements().unwrap().len(), 6);
         for bad in [vec![], vec![0, 0], vec![3]] {
             config.drift_search = search(bad, 2, 4);
             assert!(config.placements().is_err());
         }
+    }
+
+    #[test]
+    fn first_token_counts_queue_and_handoff_and_gap_uses_median_of_maxima() {
+        let mut model = model(1);
+        let mut samples = LatencySamples::default();
+        for worst_gap_ms in [9., 20., 3., 7.] {
+            samples.record(&Measure {
+                queue_ms: 2.,
+                prefill_ms: 12.,
+                handoff_ms: 3.,
+                decode_ms: 50.,
+                worst_gap_ms,
+                predicted: vec![],
+            });
+        }
+        model.max_first_token_ms = NonZeroU64::new(17);
+        model.max_decode_gap_ms = NonZeroU64::new(8);
+        let meets = |samples: &mut LatencySamples, m: &Model| {
+            samples.meets(m, 0, Schedule::Concurrent, "test")
+        };
+        assert!(meets(&mut samples, &model));
+        model.max_first_token_ms = NonZeroU64::new(16);
+        assert!(!meets(&mut samples, &model));
+        model.max_first_token_ms = None;
+        model.max_decode_gap_ms = NonZeroU64::new(7);
+        assert!(!meets(&mut samples, &model));
+    }
+
+    #[test]
+    fn replay_releases_followers_after_prefill_and_keeps_model_order() -> anyhow::Result<()> {
+        let mut workers = vec![];
+        let mut channels = vec![];
+        for _ in 0..3 {
+            let (_, ready) = mpsc::channel();
+            let (start, rx) = mpsc::channel();
+            let (tx, results) = mpsc::channel();
+            workers.push(Worker {
+                ready,
+                start,
+                results,
+            });
+            channels.push((rx, tx));
+        }
+        let handle = std::thread::spawn(move || {
+            let mut reference = vec![];
+            trial(
+                &workers,
+                Schedule::DuringDecode(1),
+                "test",
+                0,
+                &mut reference,
+            )?;
+            Ok::<_, anyhow::Error>(reference)
+        });
+        let receive = |i: usize| {
+            channels[i]
+                .0
+                .recv_timeout(std::time::Duration::from_secs(5))
+        };
+        let start = receive(1)?;
+        assert!(matches!(
+            channels[0].0.try_recv(),
+            Err(mpsc::TryRecvError::Empty)
+        ));
+        let release = Instant::now();
+        channels[1].1.send(Ok(Event::Prefilled))?;
+        let arrival = receive(0)?;
+        assert!(arrival >= release && arrival >= start);
+        assert_eq!(arrival, receive(2)?);
+        for i in [2, 0, 1] {
+            if i != 1 {
+                channels[i].1.send(Ok(Event::Prefilled))?;
+            }
+            channels[i].1.send(Ok(Event::Finished(Measure {
+                queue_ms: 0.,
+                prefill_ms: 2.,
+                handoff_ms: 0.,
+                decode_ms: 1.,
+                worst_gap_ms: 1.,
+                predicted: vec![i as u32],
+            })))?;
+        }
+        assert_eq!(handle.join().unwrap()?, [vec![0], vec![1], vec![2]]);
+        Ok(())
+    }
+
+    #[test]
+    fn divergence_reports_first_changed_token_after_matching_prefix() {
+        let (_, ready) = mpsc::channel();
+        let (start, _rx) = mpsc::channel();
+        let (tx, results) = mpsc::channel();
+        tx.send(Ok(Event::Prefilled)).unwrap();
+        tx.send(Ok(Event::Finished(Measure {
+            queue_ms: 0.,
+            prefill_ms: 1.,
+            handoff_ms: 0.,
+            decode_ms: 2.,
+            worst_gap_ms: 1.,
+            predicted: vec![5, 7, 8],
+        })))
+        .unwrap();
+        let mut reference = vec![vec![5, 6, 7]];
+        let result = trial(
+            &[Worker {
+                ready,
+                start,
+                results,
+            }],
+            Schedule::Concurrent,
+            "test",
+            2,
+            &mut reference,
+        );
+        let error = result.err().unwrap();
+        let mismatch = error.downcast_ref::<PredictionMismatch>().unwrap();
+        assert_eq!((mismatch.model, mismatch.step, mismatch.round), (0, 1, 2));
+        assert_eq!(reference, [vec![5, 6, 7]]);
     }
 
     #[test]
