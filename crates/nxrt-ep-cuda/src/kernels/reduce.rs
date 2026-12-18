@@ -110,6 +110,21 @@ __device__ __forceinline__ void reduce_store<__nv_bfloat16>(
     data[index] = __float2bfloat16_rn(value);
 }
 
+// Group loops index with 64 bits: affine groups need no table, so
+// `reduce_count` can approach INT_MAX without a matching allocation.
+// Element offsets: explicit tables for arbitrary axis sets, or the affine map
+// of a single contiguous reduced run `[outer, R, inner]` (null tables), where
+// output o reads base (o / inner) * span + o % inner with span = R * inner,
+// and group element r sits at r * inner.
+__device__ __forceinline__ size_t reduce_base_offset(
+    const long long* base_off, const long long inner, const long long span, const long long o) {
+    return base_off ? (size_t)base_off[o] : (size_t)((o / inner) * span + o % inner);
+}
+__device__ __forceinline__ size_t reduce_delta_offset(
+    const long long* delta_off, const long long inner, const long long r) {
+    return delta_off ? (size_t)delta_off[r] : (size_t)(r * inner);
+}
+
 extern "C" __global__ void validate_reduce_axes_i64(
     const long long* actual,
     const long long* expected,
@@ -130,8 +145,10 @@ template <typename T>
 __device__ void reduce_base(
     const T*         x,
     T*               y,
-    const long long* base_off,     // [out_count]
-    const long long* delta_off,    // [reduce_count]
+    const long long* base_off,     // [out_count], or null for affine
+    const long long* delta_off,    // [reduce_count], or null for affine
+    const long long  inner,
+    const long long  span,
     const int        out_count,
     const int        reduce_count,
     const int        op,           // 0 sum, 1 max, 2 min
@@ -149,11 +166,11 @@ __device__ void reduce_base(
     extern __shared__ float red[];
     const int tid = threadIdx.x;
     const int nt  = blockDim.x;
-    const size_t base = (size_t)base_off[o];
+    const size_t base = reduce_base_offset(base_off, inner, span, o);
 
     float acc = (op == 1) ? NEG_INF : (op == 2) ? POS_INF : 0.0f;
-    for (int r = tid; r < reduce_count; r += nt) {
-        const float v = reduce_load(x, base + (size_t)delta_off[r]);
+    for (long long r = tid; r < reduce_count; r += nt) {
+        const float v = reduce_load(x, base + reduce_delta_offset(delta_off, inner, r));
         if (op == 1)      acc = (isnan(acc) || isnan(v)) ? QNAN : fmaxf(acc, v);
         else if (op == 2) acc = (isnan(acc) || isnan(v)) ? QNAN : fminf(acc, v);
         else              acc += v;
@@ -179,9 +196,10 @@ __device__ void reduce_base(
 #define DEFINE_REDUCE_BASE(T, suffix) \
 extern "C" __global__ void reduce_##suffix( \
     const T* x, T* y, const long long* base_off, const long long* delta_off, \
+    const long long inner, const long long span, \
     const int out_count, const int reduce_count, const int op, \
     const int is_mean, const unsigned int* capture_error) { \
-    reduce_base<T>(x, y, base_off, delta_off, out_count, reduce_count, op, \
+    reduce_base<T>(x, y, base_off, delta_off, inner, span, out_count, reduce_count, op, \
                    is_mean, capture_error); \
 }
 
@@ -193,8 +211,10 @@ template <typename T>
 __device__ void reduce_ext(
     const T*         x,
     T*               y,
-    const long long* base_off,     // [out_count]
-    const long long* delta_off,    // [reduce_count]
+    const long long* base_off,     // [out_count], or null for affine
+    const long long* delta_off,    // [reduce_count], or null for affine
+    const long long  inner,
+    const long long  span,
     const int        out_count,
     const int        reduce_count,
     const int        pre,          // 0 id, 1 abs, 2 square, 3 exp
@@ -209,11 +229,11 @@ __device__ void reduce_ext(
     extern __shared__ float red[];
     const int tid = threadIdx.x;
     const int nt  = blockDim.x;
-    const size_t base = (size_t)base_off[o];
+    const size_t base = reduce_base_offset(base_off, inner, span, o);
 
     float acc = (combine == 1) ? 1.0f : 0.0f;
-    for (int r = tid; r < reduce_count; r += nt) {
-        float v = reduce_load(x, base + (size_t)delta_off[r]);
+    for (long long r = tid; r < reduce_count; r += nt) {
+        float v = reduce_load(x, base + reduce_delta_offset(delta_off, inner, r));
         if (pre == 1)      v = fabsf(v);
         else if (pre == 2) v = v * v;
         else if (pre == 3) v = expf(v);
@@ -241,8 +261,10 @@ template <typename T>
 __device__ void reduce_logsumexp(
     const T*         x,
     T*               y,
-    const long long* base_off,     // [out_count]
-    const long long* delta_off,    // [reduce_count]
+    const long long* base_off,     // [out_count], or null for affine
+    const long long* delta_off,    // [reduce_count], or null for affine
+    const long long  inner,
+    const long long  span,
     const int        out_count,
     const int        reduce_count,
     const unsigned int* capture_error)
@@ -257,14 +279,14 @@ __device__ void reduce_logsumexp(
     extern __shared__ float red[];
     const int tid = threadIdx.x;
     const int nt  = blockDim.x;
-    const size_t base = (size_t)base_off[o];
+    const size_t base = reduce_base_offset(base_off, inner, span, o);
 
     // Pass 1 — group max with NaN propagation (numpy / CPU-EP semantics).
     // Stabilizes `log(sum(exp(x)))` as `m + log(sum(exp(x - m)))`, matching the
     // CPU EP's max-subtraction (reduce_ops.rs:179-226).
     float m = NEG_INF;
-    for (int r = tid; r < reduce_count; r += nt) {
-        const float v = reduce_load(x, base + (size_t)delta_off[r]);
+    for (long long r = tid; r < reduce_count; r += nt) {
+        const float v = reduce_load(x, base + reduce_delta_offset(delta_off, inner, r));
         m = (isnan(m) || isnan(v)) ? QNAN : fmaxf(m, v);
     }
     red[tid] = m;
@@ -289,8 +311,8 @@ __device__ void reduce_logsumexp(
 
     // Pass 2 — sum of exp(v - gmax) in the shifted frame.
     float acc = 0.0f;
-    for (int r = tid; r < reduce_count; r += nt) {
-        const float v = reduce_load(x, base + (size_t)delta_off[r]);
+    for (long long r = tid; r < reduce_count; r += nt) {
+        const float v = reduce_load(x, base + reduce_delta_offset(delta_off, inner, r));
         acc += expf(v - gmax);
     }
     red[tid] = acc;
@@ -305,22 +327,109 @@ __device__ void reduce_logsumexp(
 #define DEFINE_REDUCE_EXT(T, suffix) \
 extern "C" __global__ void reduce_ext_##suffix( \
     const T* x, T* y, const long long* base_off, const long long* delta_off, \
+    const long long inner, const long long span, \
     const int out_count, const int reduce_count, const int pre, \
     const int combine, const int post, const unsigned int* capture_error) { \
-    reduce_ext<T>(x, y, base_off, delta_off, out_count, reduce_count, pre, \
+    reduce_ext<T>(x, y, base_off, delta_off, inner, span, out_count, reduce_count, pre, \
                   combine, post, capture_error); \
 } \
 extern "C" __global__ void reduce_logsumexp_##suffix( \
     const T* x, T* y, const long long* base_off, const long long* delta_off, \
+    const long long inner, const long long span, \
     const int out_count, const int reduce_count, \
     const unsigned int* capture_error) { \
-    reduce_logsumexp<T>(x, y, base_off, delta_off, out_count, reduce_count, \
+    reduce_logsumexp<T>(x, y, base_off, delta_off, inner, span, out_count, reduce_count, \
                         capture_error); \
 }
 
 DEFINE_REDUCE_EXT(float, f32)
 DEFINE_REDUCE_EXT(__half, f16)
 DEFINE_REDUCE_EXT(__nv_bfloat16, bf16)
+
+// Small-group reduction: one thread per output for groups of at most 32
+// elements. The block kernels above hold element r in lane r and every lane
+// past the group in the operator identity, then pair lanes by halving
+// offsets. Identity lanes leave every value unchanged (lane values are never
+// -0 for add because each starts as 0 + v), so the block result equals this
+// tree over the next power of two P >= reduce_count, bit for bit, whenever
+// the block has at least P threads. `kind`: 0 add, 1 max, 2 min, 3 mul.
+__device__ __forceinline__ float reduce_combine(const int kind, const float a, const float b) {
+    const float QNAN = __int_as_float(0x7fc00000);
+    if (kind == 1) return (isnan(a) || isnan(b)) ? QNAN : fmaxf(a, b);
+    if (kind == 2) return (isnan(a) || isnan(b)) ? QNAN : fminf(a, b);
+    if (kind == 3) return __fmul_rn(a, b);
+    return __fadd_rn(a, b);
+}
+
+template <typename T, int P>
+__device__ __forceinline__ float reduce_small_tree(
+    const T* x, const size_t base, const long long* delta_off, const long long inner,
+    const int reduce_count, const int kind, const int pre)
+{
+    const float init = kind == 1 ? __int_as_float(0xff800000)
+                     : kind == 2 ? __int_as_float(0x7f800000)
+                     : kind == 3 ? 1.0f : 0.0f;
+    float red[P];
+#pragma unroll
+    for (int r = 0; r < P; ++r) {
+        float acc = init;
+        if (r < reduce_count) {
+            float v = reduce_load(x, base + reduce_delta_offset(delta_off, inner, r));
+            if (pre == 1)      v = fabsf(v);
+            else if (pre == 2) v = __fmul_rn(v, v);
+            else if (pre == 3) v = expf(v);
+            acc = reduce_combine(kind, acc, v);
+        }
+        red[r] = acc;
+    }
+#pragma unroll
+    for (int off = P >> 1; off > 0; off >>= 1) {
+#pragma unroll
+        for (int i = 0; i < off; ++i) red[i] = reduce_combine(kind, red[i], red[i + off]);
+    }
+    return red[0];
+}
+
+template <typename T>
+__device__ void reduce_small(
+    const T* x, T* y, const long long* base_off, const long long* delta_off,
+    const long long inner, const long long span,
+    const int out_count, const int reduce_count, const int width, const int kind,
+    const int pre, const int post, const int is_mean, const unsigned int* capture_error)
+{
+    if (capture_error && *capture_error) return;
+    const long long o = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (o >= out_count) return;
+    const size_t base = reduce_base_offset(base_off, inner, span, o);
+    float out;
+    switch (width) {
+        case 1:  out = reduce_small_tree<T, 1>(x, base, delta_off, inner, reduce_count, kind, pre); break;
+        case 2:  out = reduce_small_tree<T, 2>(x, base, delta_off, inner, reduce_count, kind, pre); break;
+        case 4:  out = reduce_small_tree<T, 4>(x, base, delta_off, inner, reduce_count, kind, pre); break;
+        case 8:  out = reduce_small_tree<T, 8>(x, base, delta_off, inner, reduce_count, kind, pre); break;
+        case 16: out = reduce_small_tree<T, 16>(x, base, delta_off, inner, reduce_count, kind, pre); break;
+        default: out = reduce_small_tree<T, 32>(x, base, delta_off, inner, reduce_count, kind, pre); break;
+    }
+    if (post == 1)      out = sqrtf(out);
+    else if (post == 2) out = logf(out);
+    if (is_mean) out /= (float)reduce_count;
+    reduce_store(y, (size_t)o, out);
+}
+
+#define DEFINE_REDUCE_SMALL(T, suffix) \
+extern "C" __global__ void reduce_small_##suffix( \
+    const T* x, T* y, const long long* base_off, const long long* delta_off, \
+    const long long inner, const long long span, \
+    const int out_count, const int reduce_count, const int width, const int kind, \
+    const int pre, const int post, const int is_mean, \
+    const unsigned int* capture_error) { \
+    reduce_small<T>(x, y, base_off, delta_off, inner, span, out_count, reduce_count, width, kind, \
+                    pre, post, is_mean, capture_error); \
+}
+
+DEFINE_REDUCE_SMALL(float, f32)
+DEFINE_REDUCE_SMALL(__half, f16)
+DEFINE_REDUCE_SMALL(__nv_bfloat16, bf16)
 
 extern "C" __global__ void reduce_bool(
     const unsigned char* x,
@@ -440,7 +549,7 @@ extern "C" __global__ void reduce_i32(
 }
 "#;
 
-const REDUCE_MODULE: &str = "reduce_typed_v2";
+const REDUCE_MODULE: &str = "reduce_typed_v3";
 const REDUCE_ENTRY: &str = "reduce_f32";
 const REDUCE_F16_ENTRY: &str = "reduce_f16";
 const REDUCE_BF16_ENTRY: &str = "reduce_bf16";
@@ -450,6 +559,9 @@ const REDUCE_EXT_BF16_ENTRY: &str = "reduce_ext_bf16";
 const REDUCE_LOGSUMEXP_F32_ENTRY: &str = "reduce_logsumexp_f32";
 const REDUCE_LOGSUMEXP_F16_ENTRY: &str = "reduce_logsumexp_f16";
 const REDUCE_LOGSUMEXP_BF16_ENTRY: &str = "reduce_logsumexp_bf16";
+const REDUCE_SMALL_F32_ENTRY: &str = "reduce_small_f32";
+const REDUCE_SMALL_F16_ENTRY: &str = "reduce_small_f16";
+const REDUCE_SMALL_BF16_ENTRY: &str = "reduce_small_bf16";
 const REDUCE_I64_ENTRY: &str = "reduce_i64";
 const REDUCE_I32_ENTRY: &str = "reduce_i32";
 const REDUCE_BOOL_ENTRY: &str = "reduce_bool";
@@ -578,6 +690,48 @@ struct ReductionGeometry {
     input_count: usize,
     out_count: usize,
     reduce_count: usize,
+}
+
+/// How float reduction kernels address their groups: explicit offset tables,
+/// or (null tables) the affine map of one contiguous reduced run.
+#[derive(Clone, Copy, Debug)]
+struct ReduceAddressing {
+    base: CUdeviceptr,
+    delta: CUdeviceptr,
+    /// `(inner, span)` for a contiguous `[outer, R, inner]` input with
+    /// `span = R * inner`.
+    affine: Option<(i64, i64)>,
+}
+
+/// `(inner, span)` when the reduced axes form one contiguous run once unit
+/// dimensions are ignored, so a contiguous input reads output `o`'s group at
+/// `(o / inner) * span + o % inner + r * inner`; `None` needs offset tables.
+fn affine_reduction(shape: &[usize], reduce: &[bool]) -> Option<(i64, i64)> {
+    let dims: Vec<(usize, bool)> = shape
+        .iter()
+        .zip(reduce)
+        .filter(|&(&size, _)| size != 1)
+        .map(|(&size, &reduced)| (size, reduced))
+        .collect();
+    let first = dims.iter().position(|&(_, reduced)| reduced);
+    let last = dims.iter().rposition(|&(_, reduced)| reduced);
+    let (group, inner) = match (first, last) {
+        (Some(first), Some(last)) => {
+            if dims[first..=last].iter().any(|&(_, reduced)| !reduced) {
+                return None;
+            }
+            (&dims[first..=last], &dims[last + 1..])
+        }
+        _ => (&dims[..0], &dims[..0]),
+    };
+    let product = |dims: &[(usize, bool)]| {
+        dims.iter().try_fold(1i64, |acc, &(size, _)| {
+            acc.checked_mul(i64::try_from(size).ok()?)
+        })
+    };
+    let inner = product(inner)?;
+    let span = product(group)?.checked_mul(inner)?;
+    Some((inner, span))
 }
 
 fn checked_shape_product(
@@ -1830,20 +1984,42 @@ impl ReduceKernel {
             .clone()
             .map(|ready| Self::validate_captured_snapshot(ready, &signature))
             .transpose()?;
-        let mut metadata = self.reduce_metadata.lock().map_err(|_| {
-            EpError::KernelFailed("cuda_ep ReduceSum: metadata cache lock was poisoned".into())
-        })?;
-        let prepared = metadata.prepare(
-            op,
-            x.shape,
-            &reduce,
-            self.keepdims,
-            axes,
-            &prepared.geometry,
-        )?;
-        drop(metadata);
-        let (base_buf, delta_buf, expected_axes) = prepared.pointers();
-        let resources = prepared.resources();
+        let float = matches!(
+            x.dtype,
+            DataType::Float32 | DataType::Float16 | DataType::BFloat16
+        );
+        let affine = float.then(|| affine_reduction(x.shape, &reduce)).flatten();
+        let (base_buf, delta_buf, expected_axes, resources, tables) = match affine {
+            // A single contiguous reduced run needs no offset tables, so a new
+            // signature (e.g. another prompt length) costs no host build,
+            // allocation or upload.
+            Some(_) => (0, 0, 0, Vec::new(), None),
+            None => {
+                let mut metadata = self.reduce_metadata.lock().map_err(|_| {
+                    EpError::KernelFailed(
+                        "cuda_ep ReduceSum: metadata cache lock was poisoned".into(),
+                    )
+                })?;
+                let prepared = metadata.prepare(
+                    op,
+                    x.shape,
+                    &reduce,
+                    self.keepdims,
+                    axes,
+                    &prepared.geometry,
+                )?;
+                drop(metadata);
+                let (base_buf, delta_buf, expected_axes) = prepared.pointers();
+                let resources = prepared.resources();
+                (
+                    base_buf,
+                    delta_buf,
+                    expected_axes,
+                    resources,
+                    Some(prepared),
+                )
+            }
+        };
         if let Some(captured) = &captured {
             self.validate_captured_resources(captured, &resources)?;
         }
@@ -1858,21 +2034,26 @@ impl ReduceKernel {
         self.launch(
             x,
             outputs,
-            base_buf,
-            delta_buf,
+            ReduceAddressing {
+                base: base_buf,
+                delta: delta_buf,
+                affine,
+            },
             out_count,
             reduce_count,
             capturing,
         )?;
         if !capturing {
-            self.reduce_metadata
-                .lock()
-                .map_err(|_| {
-                    EpError::KernelFailed(
-                        "cuda_ep ReduceSum: metadata cache lock was poisoned".into(),
-                    )
-                })?
-                .commit(prepared);
+            // An affine warm releases the previous signature's tables; graphs
+            // that recorded them keep their own resource references.
+            let mut metadata = self.reduce_metadata.lock().map_err(|_| {
+                EpError::KernelFailed("cuda_ep ReduceSum: metadata cache lock was poisoned".into())
+            })?;
+            match tables {
+                Some(tables) => metadata.commit(tables),
+                None => metadata.current = None,
+            }
+            drop(metadata);
             self.publish_capture_ready(signature, resources, None)?;
         }
         Ok(())
@@ -1911,13 +2092,20 @@ impl ReduceKernel {
         &self,
         x: &TensorView,
         outputs: &mut [TensorMut],
-        base_buf: CUdeviceptr,
-        delta_buf: CUdeviceptr,
+        addressing: ReduceAddressing,
         out_count: usize,
         reduce_count: usize,
         capturing: bool,
     ) -> Result<()> {
         let op = self.op.name();
+        let ReduceAddressing {
+            base: base_buf,
+            delta: delta_buf,
+            affine,
+        } = addressing;
+        // Null tables select the kernels' affine addressing; `inner`/`span`
+        // are unused when tables are bound.
+        let (inner, span) = affine.unwrap_or((0, 0));
 
         let out_i = i32::try_from(out_count).map_err(|_| {
             EpError::KernelFailed(format!("cuda_ep {op}: {out_count} outputs exceed i32"))
@@ -1979,17 +2167,81 @@ impl ReduceKernel {
         let cfg =
             self.runtime
                 .reduction_launch_config(&func, grid, REDUCE_BLOCK, bytes_per_thread)?;
+        let (pre, combine, post) = ext_tags.unwrap_or((0, 0, 0));
+        // Groups of at most 32 elements run one thread per output through the
+        // block kernel's exact pairing tree (see `reduce_small`); one block per
+        // output would leave all but `reduce_count` of its lanes idle.
+        let small_width = reduce_count.next_power_of_two();
+        if !is_logsumexp
+            && matches!(
+                x.dtype,
+                DataType::Float32 | DataType::Float16 | DataType::BFloat16
+            )
+            && small_width <= 32
+            && small_width <= cfg.block_dim.0 as usize
+        {
+            let entry = match x.dtype {
+                DataType::Float16 => REDUCE_SMALL_F16_ENTRY,
+                DataType::BFloat16 => REDUCE_SMALL_BF16_ENTRY,
+                _ => REDUCE_SMALL_F32_ENTRY,
+            };
+            let func = self
+                .runtime
+                .nvrtc_function(REDUCE_MODULE, REDUCE_SRC, entry)?;
+            let kind = if ext_tags.is_some() {
+                if combine == 1 { 3 } else { 0 }
+            } else {
+                op_tag
+            };
+            let width = small_width as i32;
+            let mean = if ext_tags.is_some() { 0 } else { is_mean };
+            let stream = self.runtime.stream();
+            let mut builder = stream.launch_builder(&func);
+            builder
+                .arg(&x_ptr)
+                .arg(&y_ptr)
+                .arg(&base_buf)
+                .arg(&delta_buf)
+                .arg(&inner)
+                .arg(&span)
+                .arg(&out_i)
+                .arg(&red_i)
+                .arg(&width)
+                .arg(&kind)
+                .arg(&pre)
+                .arg(&post)
+                .arg(&mean)
+                .arg(&capture_error);
+            // SAFETY: the small-group entry takes exactly these arguments; bound
+            // tables cover `out_count` and `reduce_count` entries, and affine
+            // addressing stays inside the validated contiguous input.
+            unsafe {
+                builder.launch(cudarc::driver::LaunchConfig {
+                    grid_dim: (grid.div_ceil(REDUCE_BLOCK), 1, 1),
+                    block_dim: (REDUCE_BLOCK, 1, 1),
+                    shared_mem_bytes: 0,
+                })
+            }
+            .map_err(|e| driver_err(&format!("launch {entry}"), e))?;
+            return if capturing {
+                Ok(())
+            } else {
+                self.runtime.synchronize()
+            };
+        }
         let stream = self.runtime.stream();
         let mut builder = stream.launch_builder(&func);
         builder
             .arg(&x_ptr)
             .arg(&y_ptr)
             .arg(&base_buf)
-            .arg(&delta_buf)
-            .arg(&out_i)
-            .arg(&red_i);
-        let (pre, combine, post) = ext_tags.unwrap_or((0, 0, 0));
-        if matches!(x.dtype, DataType::Int32 | DataType::Int64 | DataType::Bool) {
+            .arg(&delta_buf);
+        let integral = matches!(x.dtype, DataType::Int32 | DataType::Int64 | DataType::Bool);
+        if !integral {
+            builder.arg(&inner).arg(&span);
+        }
+        builder.arg(&out_i).arg(&red_i);
+        if integral {
             builder.arg(&op_tag).arg(&capture_error);
         } else if is_logsumexp {
             // Dedicated two-pass kernel (max, then exp-sum); no pre/combine/post.
@@ -2087,6 +2339,54 @@ impl Kernel for ReduceKernel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The affine map reproduces the offset tables exactly for every axis
+    /// subset it accepts, and declines only reduced runs split by a kept
+    /// non-unit dimension.
+    #[test]
+    fn affine_reduction_matches_offset_tables_for_every_accepted_axis_set() {
+        for shape in [
+            vec![3usize, 4, 5],
+            vec![2, 1, 3, 4],
+            vec![1, 512, 4, 7],
+            vec![5],
+            vec![2, 3, 1, 2, 3],
+        ] {
+            let rank = shape.len();
+            for mask in 0..1u32 << rank {
+                let reduce: Vec<bool> = (0..rank).map(|axis| mask >> axis & 1 == 1).collect();
+                let geometry = ReductionGeometry::checked("ReduceSum", &shape, &reduce).unwrap();
+                let plan = build_plan("ReduceSum", &shape, &reduce, true, &geometry).unwrap();
+                let kept: Vec<bool> = shape
+                    .iter()
+                    .zip(&reduce)
+                    .filter(|&(&size, _)| size != 1)
+                    .map(|(_, &reduced)| reduced)
+                    .collect();
+                let first = kept.iter().position(|&r| r);
+                let last = kept.iter().rposition(|&r| r);
+                let split =
+                    matches!((first, last), (Some(f), Some(l)) if kept[f..=l].contains(&false));
+                match affine_reduction(&shape, &reduce) {
+                    None => assert!(split, "{shape:?} {reduce:?} declined"),
+                    Some((inner, span)) => {
+                        assert!(!split, "{shape:?} {reduce:?} accepted");
+                        for (o, &base) in plan.base.iter().enumerate() {
+                            let o = o as i64;
+                            assert_eq!(
+                                base,
+                                (o / inner) * span + o % inner,
+                                "{shape:?} {reduce:?}"
+                            );
+                        }
+                        for (r, &delta) in plan.delta.iter().enumerate() {
+                            assert_eq!(delta, r as i64 * inner, "{shape:?} {reduce:?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn reduction_metadata_payload_preserves_table_order_values_and_alignment() {
@@ -2428,6 +2728,207 @@ mod tests {
         assert!(message.contains(&format!("{shape:?}")), "{message}");
         assert!(message.contains("axis 0"), "{message}");
         assert!(message.contains("stride-product overflow"), "{message}");
+    }
+}
+
+#[cfg(test)]
+mod small_group_parity {
+    use cudarc::driver::PushKernelArg;
+
+    use super::*;
+
+    /// The thread-per-output small-group kernel reproduces the block
+    /// kernels' pairing tree bit for bit for every group size it serves,
+    /// every base and extended operator, every float dtype, and special
+    /// values (NaN, infinities, signed zeros, subnormals).
+    #[test]
+    fn small_group_kernel_matches_block_reduction_bitwise() {
+        let Some((_provider, runtime)) = crate::test_support::maybe_native_runtime() else {
+            eprintln!("skipping small-group reduce parity test: CUDA runtime unavailable");
+            return;
+        };
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let specials = [
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            -0.0,
+            0.0,
+            1.0e-40,
+            -3.0e38,
+        ];
+        let out_count = 257usize;
+        // (block entry suffix, op/pre, combine/is_mean, post, small kind)
+        let base_ops = [(0, 0, 0), (0, 1, 0), (1, 0, 1), (2, 0, 2)];
+        let ext_ops = [
+            (0, 1, 0),
+            (2, 0, 0),
+            (1, 0, 0),
+            (2, 0, 1),
+            (0, 0, 2),
+            (3, 0, 2),
+        ];
+        let alloc = |bytes: &[u8]| {
+            let ptr = runtime.alloc_raw(bytes.len().max(8)).unwrap();
+            // SAFETY: the fresh allocation covers `bytes`.
+            unsafe { runtime.htod(bytes, ptr).unwrap() };
+            ptr
+        };
+        for (suffix, elem) in [("f32", 4usize), ("f16", 2), ("bf16", 2)] {
+            for reduce_count in 1..=32usize {
+                let values: Vec<f32> = (0..out_count * reduce_count)
+                    .map(|i| {
+                        if i % 23 == 7 {
+                            specials[(next() % specials.len() as u64) as usize]
+                        } else {
+                            (next() % 40_001) as f32 / 1024.0 - 19.5
+                        }
+                    })
+                    .collect();
+                let bytes: Vec<u8> = match suffix {
+                    "f32" => values.iter().flat_map(|v| v.to_ne_bytes()).collect(),
+                    "f16" => values
+                        .iter()
+                        .flat_map(|&v| half::f16::from_f32(v).to_bits().to_ne_bytes())
+                        .collect(),
+                    _ => values
+                        .iter()
+                        .flat_map(|&v| half::bf16::from_f32(v).to_bits().to_ne_bytes())
+                        .collect(),
+                };
+                // Middle-axis layout [R, out]: group r of output o sits at
+                // r * out + o, both as tables and as the affine map.
+                let base: Vec<i64> = (0..out_count as i64).collect();
+                let delta: Vec<i64> = (0..reduce_count as i64)
+                    .map(|r| r * out_count as i64)
+                    .collect();
+                let as_bytes =
+                    |v: &[i64]| v.iter().flat_map(|x| x.to_ne_bytes()).collect::<Vec<u8>>();
+                let (x, base_buf, delta_buf) = (
+                    alloc(&bytes),
+                    alloc(&as_bytes(&base)),
+                    alloc(&as_bytes(&delta)),
+                );
+                let y = runtime.alloc_raw(out_count * elem).unwrap();
+                let (out_i, red_i, null) = (out_count as i32, reduce_count as i32, 0u64);
+                let (inner, span) = (out_count as i64, (reduce_count * out_count) as i64);
+                let width = reduce_count.next_power_of_two() as i32;
+                let small = runtime
+                    .nvrtc_function(REDUCE_MODULE, REDUCE_SRC, &format!("reduce_small_{suffix}"))
+                    .unwrap();
+                let read = || {
+                    let mut out = vec![0u8; out_count * elem];
+                    // SAFETY: the output covers `out_count` elements.
+                    unsafe { runtime.dtoh(&mut out, y).unwrap() };
+                    out
+                };
+                // Every candidate must overwrite every element: fill the output
+                // with the complement of the reference before each launch.
+                let poison = |reference: &Option<Vec<u8>>| {
+                    if let Some(reference) = reference {
+                        let inverted: Vec<u8> = reference.iter().map(|byte| !byte).collect();
+                        // SAFETY: the output covers `out_count` elements.
+                        unsafe { runtime.htod(&inverted, y).unwrap() };
+                    }
+                };
+                let addressings = [(base_buf, delta_buf, 0i64, 0i64), (null, null, inner, span)];
+                let cases = base_ops
+                    .iter()
+                    .map(|&(op, mean, kind)| (false, op, mean, 0, kind))
+                    .chain(ext_ops.iter().map(|&(pre, combine, post)| {
+                        (true, pre, combine, post, if combine == 1 { 3 } else { 0 })
+                    }));
+                for (ext, a, b, post, kind) in cases {
+                    let entry = if ext {
+                        format!("reduce_ext_{suffix}")
+                    } else {
+                        format!("reduce_{suffix}")
+                    };
+                    let block = runtime
+                        .nvrtc_function(REDUCE_MODULE, REDUCE_SRC, &entry)
+                        .unwrap();
+                    let cfg = runtime
+                        .reduction_launch_config(&block, out_count as u32, REDUCE_BLOCK, 4)
+                        .unwrap();
+                    let stream = runtime.stream();
+                    let mut results = Vec::new();
+                    let mut reference: Option<Vec<u8>> = None;
+                    for (affine, &(base_ptr, delta_ptr, inner, span)) in
+                        addressings.iter().enumerate()
+                    {
+                        poison(&reference);
+                        let mut builder = stream.launch_builder(&block);
+                        builder
+                            .arg(&x)
+                            .arg(&y)
+                            .arg(&base_ptr)
+                            .arg(&delta_ptr)
+                            .arg(&inner)
+                            .arg(&span)
+                            .arg(&out_i)
+                            .arg(&red_i)
+                            .arg(&a)
+                            .arg(&b);
+                        if ext {
+                            builder.arg(&post);
+                        }
+                        builder.arg(&null);
+                        // SAFETY: arguments match the block entry's ABI.
+                        unsafe { builder.launch(cfg) }.unwrap();
+                        let output = read();
+                        reference.get_or_insert_with(|| output.clone());
+                        results.push((format!("block affine={affine}"), output));
+                        poison(&reference);
+                        let (pre, mean) = if ext { (a, 0) } else { (0, b) };
+                        let mut builder = stream.launch_builder(&small);
+                        builder
+                            .arg(&x)
+                            .arg(&y)
+                            .arg(&base_ptr)
+                            .arg(&delta_ptr)
+                            .arg(&inner)
+                            .arg(&span)
+                            .arg(&out_i)
+                            .arg(&red_i)
+                            .arg(&width)
+                            .arg(&kind)
+                            .arg(&pre)
+                            .arg(&post)
+                            .arg(&mean)
+                            .arg(&null);
+                        // SAFETY: arguments match the small-group entry's ABI.
+                        unsafe {
+                            builder.launch(cudarc::driver::LaunchConfig {
+                                grid_dim: ((out_count as u32).div_ceil(REDUCE_BLOCK), 1, 1),
+                                block_dim: (REDUCE_BLOCK, 1, 1),
+                                shared_mem_bytes: 0,
+                            })
+                        }
+                        .unwrap();
+                        results.push((format!("small affine={affine}"), read()));
+                    }
+                    let (_, expected) = &results[0];
+                    for (label, actual) in &results[1..] {
+                        assert_eq!(
+                            actual, expected,
+                            "{entry} {label} R={reduce_count} ext={ext} a={a} b={b} post={post}"
+                        );
+                    }
+                }
+                // SAFETY: every allocation above is live and unused.
+                unsafe {
+                    for ptr in [x, base_buf, delta_buf, y] {
+                        runtime.free_raw(ptr).unwrap();
+                    }
+                }
+            }
+        }
     }
 }
 
