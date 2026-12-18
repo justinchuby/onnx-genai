@@ -1713,6 +1713,7 @@ fn fixed_attention_context_refusal_preserves_committed_history() -> anyhow::Resu
                     fork: true,
                     cascade: Default::default(),
                 },
+                quantization: None,
                 ports: vec![DecoderStatePort {
                     contract: contract.clone(),
                     recurrence: ShapeRecurrence::Invariant,
@@ -5231,6 +5232,7 @@ fn low_rank_carry_plan(carry_shape: &[usize], aliasing: StateAliasing) -> csa::C
             update: Some(StateUpdate::Append),
             reuse: Default::default(),
             capabilities: StateGroupCapabilities::default(),
+            quantization: None,
             ports: vec![port(
                 StatePortRole::CompressedKv,
                 "past_record",
@@ -5247,6 +5249,7 @@ fn low_rank_carry_plan(carry_shape: &[usize], aliasing: StateAliasing) -> csa::C
             update: Some(StateUpdate::Replace),
             reuse: Default::default(),
             capabilities: StateGroupCapabilities::default(),
+            quantization: None,
             ports: vec![port(
                 StatePortRole::CompressionCarry,
                 "past_carry",

@@ -15,6 +15,7 @@
 /// constants, including [`COMPRESSED_STATE_SCHEMA_VERSION`].
 pub const SCHEMA_VERSION: &str = "v1";
 
+pub mod builder;
 pub mod cache;
 mod decoder_abi;
 pub mod decoder_workflow;
@@ -36,6 +37,9 @@ pub mod transcription;
 pub mod validation;
 pub mod version;
 
+pub use builder::{
+    MetadataBuilder, StateGroupBuilder, WorkflowBuilder, dim_any, dim_fixed, dim_sym,
+};
 pub use cache::{CacheDependencies, cache_dependencies};
 pub use decoder_abi::{decoder_abi, named_state_kv_layout};
 pub use graph_cardinality::{
@@ -67,24 +71,26 @@ pub use schema::{
     DecisionSetMediaOrder, DecisionSetSpec, DecisionSpanCodes, DecisionVariants, DecoderAbi,
     DecoderStateGroup, DecoderStateInitializer, DecoderStateInitializerOrigin, DecoderStatePort,
     DeviceKind, EffectContract, EffectRetryClass, EncodedMediaKind, EquivalenceClass,
-    GenerationContract, GenerationDefaults, GenerationOverride, GenerationOverrideConstraint,
-    HardwareRequirements, InferenceMetadata, InfillOrder, KeyedWeightFileSpec, KeyedWeightFormat,
-    KvCacheLayout, KvNamedLayout, KvOwnership, KvStrideDim, LayerIndices, LiteralValue,
-    LoopStatePair, LoraTargetDescriptor, LoraTargetManifest, LoraTargetSlice, MediaContainer,
-    MediaDelivery, MediaEncoding, MediaOutputContract, ModelCapabilities,
-    MtpConditioningInitialization, MtpHiddenStateLayout, MtpKernelStateLifetime, MtpProposalState,
-    OutputStage, OwnershipLevel, PACK_OFFSETS_CONTENT, PACK_OWNER_CONTENT, PackageFacts,
-    PackedSpokenPolicy, PipelineSpec, PixelValueRange, PoolingKind, PortRole, PositionProgram,
-    PreprocessingSpec, ProfileRequirement, QuantizationIntent, RealtimeInputs, RealtimeMode,
-    RealtimeSelections, RealtimeSpec, RealtimeTextFraming, RuntimeInputRole, ScalarValue,
-    SemanticInputRole, SequenceInputKind, SequenceLengthScalarBroadcast, SessionContinuation,
+    ExtensionRequirement, GenerationContract, GenerationDefaults, GenerationOverride,
+    GenerationOverrideConstraint, HardwareRequirements, InferenceMetadata, InfillOrder,
+    KeyedWeightFileSpec, KeyedWeightFormat, KvCacheLayout, KvNamedLayout, KvOwnership, KvStrideDim,
+    LayerIndices, LiteralValue, LoopStatePair, LoraTargetDescriptor, LoraTargetManifest,
+    LoraTargetSlice, MediaContainer, MediaDelivery, MediaEncoding, MediaOutputContract,
+    MetadataExtension, ModelCapabilities, MtpConditioningInitialization, MtpHiddenStateLayout,
+    MtpKernelStateLifetime, MtpProposalState, OutputStage, OwnershipLevel, PACK_OFFSETS_CONTENT,
+    PACK_OWNER_CONTENT, PackageFacts, PackedSpokenPolicy, PipelineSpec, PixelValueRange,
+    PoolingKind, PortRole, PositionProgram, PreprocessingSpec, ProfileRequirement,
+    QuantizationIntent, RealtimeInputs, RealtimeMode, RealtimeSelections, RealtimeSpec,
+    RealtimeTextFraming, RuntimeInputRole, ScalarValue, SemanticInputRole, SequenceInputKind,
+    SequenceLengthScalarBroadcast, ServingServiceContract, SessionContinuation,
     SessionLeaseContract, SessionMutationPolicy, ShapeRecurrence, SpeculativeAcceptedPath,
     SpeculativeContract, SpeculativeProposalExecution, SpeculativeRecurrenceBinding,
     SpeculativeValueRef, SpeculativeVerification, SpeculativeVocabulary, StateAliasing,
-    StateGroupCapabilities, StateGroupProperties, StateKind, StateManagement, StatePortAccess,
-    StatePortAlias, StatePortRole, StatePortTemplate, StateReleaseBoundary, StateReuse,
-    StateUpdate, StaticCacheIoSpec, TargetVerification, TaskProfile, TensorContract,
-    TensorDimension, TokenEmbeddingSource, TokenFacts, TokenizerArtifactFormat, TokenizerFacts,
+    StateGroupCapabilities, StateGroupContract, StateGroupProperties, StateKind, StateManagement,
+    StatePortAccess, StatePortAlias, StatePortRole, StatePortTemplate, StateQuantizationContract,
+    StateQuantizationDType, StateReleaseBoundary, StateReuse, StateServiceContract, StateUpdate,
+    StaticCacheIoSpec, TargetVerification, TaskProfile, TensorContract, TensorDimension,
+    TokenEmbeddingSource, TokenFacts, TokenizerArtifactFormat, TokenizerFacts,
     ToolProtocolDeclaration, VisionOutputBinding, VisionPreprocessingProgram, VisionSizeSpec,
     VisionTransform, WorkflowBranchOutput, WorkflowCarry, WorkflowComponent, WorkflowEmitMode,
     WorkflowInput, WorkflowInputSource, WorkflowLoopCarry, WorkflowLoopCarrySource,
@@ -103,7 +109,8 @@ pub use tool_protocol::{
     ToolProtocolError, resolve as resolve_tool_protocol,
 };
 pub use validation::{
-    PipelineValidationError, validate, validate_metadata, validate_pipeline_spec,
+    PipelineValidationError, is_valid_extension_id, validate, validate_metadata,
+    validate_metadata_with_extensions, validate_pipeline_spec,
 };
 pub use version::{
     SUPPORTED_SCHEMA_VERSION, SUPPORTED_SCHEMA_VERSIONS, SchemaDocumentContext, SchemaFamily,

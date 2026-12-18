@@ -2479,6 +2479,7 @@ mod tests {
             row_scope: None,
             cache_affects_state: Default::default(),
             batch_capacity: None,
+            extensions: Default::default(),
         }
     }
 

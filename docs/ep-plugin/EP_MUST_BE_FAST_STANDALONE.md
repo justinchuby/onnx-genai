@@ -68,6 +68,12 @@ and a third-party EP can implement the same trait to be substitutable.
 4. **Measure both paths on the same kernel in CI.** The plugin's opt-out exists
    because a change that helped the engine and hurt the plugin landed once with
    nothing to catch it.
+5. **Static-shape specialization belongs inside the EP, never forced onto portable
+   models or other EPs.** Portable ONNX graphs stay symbolic so one model serves
+   CPU, GPU, and NPU alike. A static-only EP (NPU, ANE, DSP) owns shape
+   bucketing, static dimension binding, padding/unpadding, and static-KV
+   lowering inside its own compile path instead of requiring static-only graphs
+   across all EPs (see [`docs/architecture/EP_PLUGIN_ABI.md`](../architecture/EP_PLUGIN_ABI.md#2-shape-specialization--one-model-for-all-eps-rule)).
 
 ## How to check
 

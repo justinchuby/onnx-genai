@@ -499,6 +499,7 @@ pub fn decoder_abi(workflow: &WorkflowSpec, component: &str) -> Option<DecoderAb
                 update: group.update.clone(),
                 reuse: group.reuse,
                 capabilities: group.capabilities.clone(),
+                quantization: group.quantization.clone(),
                 ports,
             })
         })

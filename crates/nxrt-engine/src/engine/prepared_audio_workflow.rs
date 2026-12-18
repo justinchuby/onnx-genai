@@ -227,6 +227,7 @@ impl Program<'_> {
                 row_scope: None,
                 cache_affects_state: BTreeSet::new(),
                 batch_capacity: None,
+                extensions: Default::default(),
             },
         );
         self.graph(&name, inputs)
