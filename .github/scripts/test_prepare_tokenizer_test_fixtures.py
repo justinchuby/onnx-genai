@@ -158,12 +158,25 @@ class TokenizerDistributionBoundaryTests(unittest.TestCase):
         spec.loader.exec_module(self.module)
         self.expected = self.module.verify_source(self.root)
 
+    def test_rehashing_a_local_library_patch_cannot_override_upstream(self):
+        import hashlib
+        import json
+
+        path = self.crate / "src/lib.rs"
+        path.write_bytes(path.read_bytes() + b"\n// local inference changes\n")
+        ledger = self.crate / "UPSTREAM.json"
+        metadata = json.loads(ledger.read_bytes())
+        metadata["maintained_files"]["src/lib.rs"] = hashlib.sha256(path.read_bytes()).hexdigest()
+        ledger.write_text(json.dumps(metadata), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "differs from the pinned archive"):
+            self.module.verify_source(self.root)
+
     def test_downloaded_data_is_not_source_and_original_archive_stays_exact(self):
-        original = (self.crate / "upstream/tokenizers-0.23.2.crate").read_bytes()
+        original = (self.crate / "upstream/tokenizers-1.0.0.crate").read_bytes()
         (self.crate / "data").mkdir()
         (self.crate / "data/generated-model.bin").write_bytes(b"synthetic downloaded test input")
         self.assertEqual(self.module.verify_source(self.root), self.expected)
-        self.assertEqual((self.crate / "upstream/tokenizers-0.23.2.crate").read_bytes(), original)
+        self.assertEqual((self.crate / "upstream/tokenizers-1.0.0.crate").read_bytes(), original)
         self.assertIn("testdata", self.module.DIRECTORIES)
         self.assertIn("data", self.module.ORIGINAL_DIRECTORIES)
         self.assertNotIn("data", self.module.DIRECTORIES)

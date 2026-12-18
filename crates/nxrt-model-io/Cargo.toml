@@ -28,7 +28,8 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokenizers = { workspace = true }
-hf-tokenizers = { workspace = true }
+fancy-regex = { package = "nxrt-fancy-regex", path = "../nxrt-fancy-regex", version = "=0.1.0-dev.8" }
+aho-corasick = "1"
 ahash = "0.8"
 bitcannon = "0.1"
 [dev-dependencies]

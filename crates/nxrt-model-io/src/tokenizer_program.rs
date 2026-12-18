@@ -1,32 +1,31 @@
 //! One immutable encoding authority per model. Standard programs use upstream
-//! inference. The extended pipeline owns custom models and mutable grammar stages.
-use super::{TokenizationOptions, TokenizerPipeline};
+//! inference. Model I/O owns custom models and grammar prefix policy.
+use super::TokenizationOptions;
+use crate::decoder::{DecodeStage, ReplacePattern};
+#[path = "tokenizer_extended.rs"]
+mod extended;
+use extended::Extended;
 use serde::{Serialize, Serializer};
 use serde_json::Value;
 use std::{collections::HashMap, sync::Arc};
-use tokenizers::{
-    AddedToken, DecoderWrapper, NormalizerWrapper, PreTokenizerWrapper, normalizers, pre_tokenizers,
-};
+use tokenizers::{decoders::Decode, vocab::AddedToken};
 
 #[derive(Clone)]
 pub struct TokenizerProgram {
     backend: Backend,
     inventory: super::TokenIdInventory,
-    // The legacy serializer iterates through max_id + 1, recording every hole
-    // and dropping aliases. Only sparse programs need the admitted spellings.
-    sparse_json: Option<Arc<str>>,
 }
 #[derive(Clone)]
 enum Backend {
     Upstream(Arc<Upstream>),
-    Extended(Arc<TokenizerPipeline>),
+    Extended(Arc<Extended>),
 }
 
 #[derive(Clone)]
 struct Upstream {
-    tokenizer: hf_tokenizers::Tokenizer,
+    tokenizer: tokenizers::Tokenizer,
     // The engine inspects the decoder to plan incremental publication.
-    decoder: Option<Arc<DecoderWrapper>>,
+    decoder: Option<Arc<DecodeStage>>,
     added: ahash::AHashMap<u32, AddedToken>,
     // Keep the original component dialect for portable identity and grammar tools.
     // The model, including its vocabulary and merges, lives in the encoder alone.
@@ -36,15 +35,10 @@ struct Upstream {
 impl Serialize for TokenizerProgram {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::Error;
-        if let Some(source) = &self.sparse_json {
-            return serde_json::from_str::<Value>(source)
-                .map_err(S::Error::custom)?
-                .serialize(serializer);
-        }
         match &self.backend {
             Backend::Extended(program) => program.serialize(serializer),
             Backend::Upstream(program) => {
-                let json = hf_tokenizers::to_json(&program.tokenizer).map_err(S::Error::custom)?;
+                let json = tokenizers::to_json(&program.tokenizer).map_err(S::Error::custom)?;
                 let mut canonical: Value = serde_json::from_str(&json).map_err(S::Error::custom)?;
                 let mut document = program.components.clone();
                 document["model"] = canonical["model"].take();
@@ -116,30 +110,22 @@ fn extended_stage(stage: &Value, legacy: bool, raw_grammar: bool) -> bool {
 }
 
 fn incomplete_byte_fallback(model: &Value) -> bool {
-    if model["byte_fallback"] != true {
+    // Unigram performs its own per-word fallback when a row is absent.
+    if model["byte_fallback"] != true || !model["vocab"].is_object() {
         return false;
     }
-    let mut seen = [false; 256];
-    let mut mark = |token: &str| {
-        if token.len() == 6
-            && let Some(hex) = token.strip_prefix("<0x").and_then(|v| v.strip_suffix('>'))
-            && let Ok(byte) = u8::from_str_radix(hex, 16)
-        {
-            seen[usize::from(byte)] = true;
-        }
-    };
-    match &model["vocab"] {
-        Value::Object(vocab) => vocab.keys().for_each(|s| mark(s)),
-        Value::Array(vocab) => vocab.iter().filter_map(|v| v[0].as_str()).for_each(mark),
-        _ => return true,
-    }
-    seen.contains(&false)
+    let vocab = &model["vocab"];
+    let affixed = ["continuing_subword_prefix", "end_of_word_suffix"]
+        .iter()
+        .any(|key| model[*key].as_str().is_some_and(|s| !s.is_empty()));
+    (0..=255u8).any(|b| {
+        vocab.get(format!("<0x{b:02X}>")).is_none()
+            && (affixed || !b.is_ascii() || vocab.get(char::from(b).to_string()).is_none())
+    })
 }
 
 fn requires_extended(doc: &Value) -> bool {
     !dense_model(&doc["model"])
-        // 1.0 requires all 256 markers. Older BPE and Unigram programs
-        // permit a partial table and defer missing bytes to their UNK policy.
         || incomplete_byte_fallback(&doc["model"])
         || doc["model"]["dropout"]
             .as_f64()
@@ -150,14 +136,18 @@ fn requires_extended(doc: &Value) -> bool {
 }
 
 pub enum Encoding {
-    Upstream(hf_tokenizers::Encoding),
-    Extended(tokenizers::Encoding),
+    Upstream(tokenizers::Encoding),
+    Extended {
+        ids: Vec<u32>,
+        types: Vec<i64>,
+        mask: Vec<i64>,
+    },
 }
 impl Encoding {
     pub fn get_ids(&self) -> &[u32] {
         match self {
             Self::Upstream(e) => e.ids(),
-            Self::Extended(e) => e.get_ids(),
+            Self::Extended { ids, .. } => ids,
         }
     }
     pub fn is_empty(&self) -> bool {
@@ -169,12 +159,7 @@ impl Encoding {
                 || vec![1; e.len()],
                 |m| m.iter().copied().map(i64::from).collect(),
             ),
-            Self::Extended(e) => e
-                .get_attention_mask()
-                .iter()
-                .copied()
-                .map(i64::from)
-                .collect(),
+            Self::Extended { mask, .. } => mask.clone(),
         }
     }
     pub fn type_ids(&self) -> Vec<i64> {
@@ -183,20 +168,14 @@ impl Encoding {
                 || vec![0; e.len()],
                 |m| m.iter().copied().map(i64::from).collect(),
             ),
-            Self::Extended(e) => e.get_type_ids().iter().copied().map(i64::from).collect(),
+            Self::Extended { types, .. } => types.clone(),
         }
     }
 }
 
-// The 2.0 wire format separates the ByteLevel decoder from the
-// pre-tokenizer. The shared streaming decoder still has the combined shape.
 // Only adapt the decoder view, leaving the document used for export intact.
 fn adapt_decoder(stage: &mut Value) -> tokenizers::Result<()> {
     match stage["type"].as_str() {
-        Some("ByteLevel") => {
-            stage["add_prefix_space"] = Value::Bool(false);
-            stage["trim_offsets"] = Value::Bool(false);
-        }
         Some("Replace") if stage["pattern"]["Regex"].is_object() => {
             let regex = &mut stage["pattern"]["Regex"];
             if regex["syntax"] != "fancy_regex" {
@@ -220,36 +199,33 @@ impl TokenizerProgram {
     pub fn from_bytes(bytes: impl AsRef<[u8]>) -> tokenizers::Result<Self> {
         let source = bytes.as_ref();
         let mut doc: Value = serde_json::from_slice(source)?;
-        if requires_extended(&doc) {
-            drop(doc);
-            return Self::extended(source);
-        }
         // Load the decoder exactly once. Streaming, whole-output decoding and
         // regex limits must see the same Replace program, including empty literals.
         let mut decoder = doc["decoder"].clone();
         if doc["version"] == "2.0" {
             adapt_decoder(&mut decoder)?;
         }
-        let decoder: Option<DecoderWrapper> = serde_json::from_value(decoder)?;
+        let decoder: Option<DecodeStage> = serde_json::from_value(decoder)?;
         let facts = byte_decoder_info(decoder.as_ref());
         // Only byte grammars need a prefix-free encoder. A plain Metaspace
         // tokenizer can keep the upstream immutable prefix stage.
-        if ["normalizer", "pre_tokenizer"].iter().any(|key| {
-            extended_stage(
-                &doc[*key],
-                doc["version"] != "2.0",
-                facts.byte_level || facts.byte_fallback,
-            )
-        }) {
-            drop(doc);
-            return Self::extended(source);
+        if requires_extended(&doc)
+            || ["normalizer", "pre_tokenizer"].iter().any(|key| {
+                extended_stage(
+                    &doc[*key],
+                    doc["version"] != "2.0",
+                    facts.byte_level || facts.byte_fallback,
+                )
+            })
+        {
+            return Self::extended(source, doc, decoder);
         }
         let model = doc["model"].take();
         let mut input = doc.clone();
         input["model"] = model;
         input["decoder"] = Value::Null;
-        use hf_tokenizers::ConvertError;
-        match hf_tokenizers::canonicalize_value(&mut input) {
+        use tokenizers::ConvertError;
+        match tokenizers::canonicalize_value(&mut input) {
             Ok(()) => {}
             // These are valid legacy pipelines that cannot be lowered to
             // the 1.x packed layout. Other errors still reject the document.
@@ -261,7 +237,7 @@ impl TokenizerProgram {
                 | ConvertError::MetaspaceDropWhitespaceScheme { .. },
             ) => {
                 drop(input);
-                return Self::extended(source);
+                return Self::extended(source, serde_json::from_slice(source)?, decoder);
             }
             Err(error) => return Err(error.into()),
         }
@@ -279,36 +255,26 @@ impl TokenizerProgram {
                 return Err(format!("tokenizer type_id {id} is outside 0..=255; export a template and padding with byte-sized segment IDs or supply the legacy tokenizer JSON").into());
             }
             drop(input);
-            return Self::extended(source);
+            return Self::extended(source, serde_json::from_slice(source)?, decoder);
         }
         if input["model"]["byte_level"] == true
             && input["model"]["vocab"].as_object().is_some_and(|tokens| {
                 tokens.keys().any(|text| {
                     text.chars()
-                        .any(|c| crate::gguf_byte_bpe::alphabet_byte(c).is_none())
+                        .any(|c| crate::tokenizer::alphabet_byte(c).is_none())
                 })
             })
         {
             // Packing would change literal Unicode vocabulary spellings.
             drop(input);
-            return Self::extended(source);
+            return Self::extended(source, serde_json::from_slice(source)?, decoder);
         }
         let canonical = serde_json::to_string(&input)?;
         drop(input);
-        let tokenizer = hf_tokenizers::from_json(&canonical)?;
+        let tokenizer = tokenizers::from_json(&canonical)?;
         let added = tokenizer
             .get_added_vocabulary()
             .get_added_tokens_decoder()
-            .map(|(id, t)| {
-                (
-                    id,
-                    AddedToken::from(t.content, t.special)
-                        .single_word(t.single_word)
-                        .lstrip(t.lstrip)
-                        .rstrip(t.rstrip)
-                        .normalized(t.normalized),
-                )
-            })
             .collect();
         let inventory =
             super::TokenIdInventory::from_ids(tokenizer.get_vocab(true).map(|(_, id)| id));
@@ -320,23 +286,19 @@ impl TokenizerProgram {
                 components: doc,
             })),
             inventory,
-            sparse_json: None,
         })
     }
 
-    fn extended(source: &[u8]) -> tokenizers::Result<Self> {
-        let pipeline = TokenizerPipeline::from_bytes(source)?;
+    fn extended(
+        source: &[u8],
+        doc: Value,
+        decoder: Option<DecodeStage>,
+    ) -> tokenizers::Result<Self> {
+        let pipeline = Extended::new(source, doc, decoder)?;
         let vocab = pipeline.get_vocab(true);
-        let spellings = vocab.len();
         let inventory = super::TokenIdInventory::from_ids(vocab.into_values());
-        let sparse_json = if inventory.contiguous_prefix_len() != spellings {
-            Some(Arc::from(std::str::from_utf8(source)?))
-        } else {
-            None
-        };
         Ok(Self {
             backend: Backend::Extended(Arc::new(pipeline)),
-            sparse_json,
             inventory,
         })
     }
@@ -346,31 +308,31 @@ impl TokenizerProgram {
     }
 
     #[cfg(test)]
-    pub(super) fn upstream(&self) -> Option<&hf_tokenizers::Tokenizer> {
+    pub(super) fn upstream(&self) -> Option<&tokenizers::Tokenizer> {
         match &self.backend {
             Backend::Upstream(p) => Some(&p.tokenizer),
             _ => None,
         }
     }
 
-    pub fn extended_model(&self) -> Option<&crate::RuntimeModel> {
+    pub fn gguf_model(&self) -> Option<&crate::GgufModel> {
         match &self.backend {
-            Backend::Extended(p) => Some(p.get_model()),
+            Backend::Extended(p) => p.gguf_model(),
             _ => None,
         }
     }
 
-    pub fn get_decoder(&self) -> Option<&DecoderWrapper> {
+    pub fn get_decoder(&self) -> Option<&DecodeStage> {
         match &self.backend {
             Backend::Upstream(p) => p.decoder.as_deref(),
-            Backend::Extended(p) => p.get_decoder(),
+            Backend::Extended(p) => p.decoder.as_ref(),
         }
     }
 
     pub fn get_added_tokens_decoder(&self) -> &ahash::AHashMap<u32, AddedToken> {
         match &self.backend {
             Backend::Upstream(p) => &p.added,
-            Backend::Extended(p) => p.get_added_vocabulary().get_added_tokens_decoder(),
+            Backend::Extended(p) => &p.added,
         }
     }
 
@@ -381,7 +343,10 @@ impl TokenizerProgram {
                 .token_to_id(text)
                 .and_then(|id| p.added.get(&id))
                 .is_some_and(|token| token.special),
-            Backend::Extended(p) => p.get_added_vocabulary().is_special_token(text),
+            Backend::Extended(p) => p
+                .token_to_id(text)
+                .and_then(|id| p.added.get(&id))
+                .is_some_and(|t| t.special),
         }
     }
     pub fn id_to_token(&self, id: u32) -> Option<String> {
@@ -442,7 +407,14 @@ impl TokenizerProgram {
                     parse_special: true,
                 },
             ),
-            Backend::Extended(p) => p.encode((left, right), add_special).map(Encoding::Extended),
+            Backend::Extended(p) => p.encode(
+                left,
+                Some(right),
+                TokenizationOptions {
+                    add_special,
+                    parse_special: true,
+                },
+            ),
         }
     }
     pub(super) fn encode_options(
@@ -452,39 +424,28 @@ impl TokenizerProgram {
     ) -> tokenizers::Result<Encoding> {
         match &self.backend {
             Backend::Upstream(p) => p.encode(text, options),
-            Backend::Extended(p) => {
-                let mut tokenizer = std::borrow::Cow::Borrowed(p.as_ref());
-                if tokenizer.get_encode_special_tokens() == options.parse_special {
-                    tokenizer
-                        .to_mut()
-                        .set_encode_special_tokens(!options.parse_special);
-                }
-                tokenizer
-                    .encode(text, options.add_special)
-                    .map(Encoding::Extended)
-            }
+            Backend::Extended(p) => p.encode(text, None, options),
         }
     }
 
     pub fn into_raw_encoder(mut self) -> tokenizers::Result<Self> {
         match &mut self.backend {
-            Backend::Extended(program) => prepare_raw_program(Arc::make_mut(program))
-                .map_err(anyhow::Error::into_boxed_dyn_error)?,
+            Backend::Extended(program) => Arc::make_mut(program).raw = true,
             Backend::Upstream(program) => prepare_raw_upstream(program)?,
         }
         Ok(self)
     }
     /// Decoder facts needed to project byte rows for a raw grammar.
     pub fn byte_decoder_info(&self) -> ByteDecoderInfo {
-        byte_decoder_info(self.get_decoder())
+        let mut info = byte_decoder_info(self.get_decoder());
+        info.byte_level |= matches!(self.gguf_model(), Some(crate::GgufModel::ByteBpe(_)));
+        info
     }
 
     fn decode_hf(&self, ids: &[u32], skip: bool) -> tokenizers::Result<String> {
         match &self.backend {
             Backend::Upstream(p) => {
-                use tokenizers::Decoder;
-                let options =
-                    hf_tokenizers::DecodeOptions::default().with_skip_special_tokens(skip);
+                let options = tokenizers::DecodeOptions::default().with_skip_special_tokens(skip);
                 let tokens = p.tokenizer.decode_tokens(ids, &options);
                 match &p.decoder {
                     Some(decoder) => decoder.decode(tokens),
@@ -496,12 +457,9 @@ impl TokenizerProgram {
     }
     /// Resolve event-level decoding without rebuilding a tokenizer or vocabulary.
     pub fn token_event_decode_contract(&self) -> Option<crate::TokenEventDecodeContract<'_>> {
-        match self.extended_model()? {
-            crate::RuntimeModel::SentencePiece(model) => {
-                crate::TokenEventDecodeContract::new(model)
-            }
-            crate::RuntimeModel::GgufByteBpe(model) => crate::TokenEventDecodeContract::new(model),
-            _ => None,
+        match self.gguf_model()? {
+            crate::GgufModel::SentencePiece(model) => crate::TokenEventDecodeContract::new(model),
+            crate::GgufModel::ByteBpe(model) => crate::TokenEventDecodeContract::new(model),
         }
     }
 
@@ -554,10 +512,10 @@ impl TokenizerProgram {
 impl Upstream {
     fn encode(
         &self,
-        input: impl Into<hf_tokenizers::Inputs>,
+        input: impl Into<tokenizers::Inputs>,
         options: TokenizationOptions,
     ) -> tokenizers::Result<Encoding> {
-        let opts = hf_tokenizers::EncodeOptions::default()
+        let opts = tokenizers::EncodeOptions::default()
             .with_add_special_tokens(options.add_special)
             .with_encode_special_tokens(!options.parse_special);
         let rows = self.tokenizer.encode(input, &opts).wait()?;
@@ -600,76 +558,13 @@ fn prepare_raw_upstream(program: &mut Arc<Upstream>) -> tokenizers::Result<()> {
     if normalizer == doc["normalizer"] && piece == doc["piece_normalizer"] {
         return Ok(());
     }
-    let mut input: Value = serde_json::from_str(&hf_tokenizers::to_json(&program.tokenizer)?)?;
+    let mut input: Value = serde_json::from_str(&tokenizers::to_json(&program.tokenizer)?)?;
     input["normalizer"] = normalizer;
     input["piece_normalizer"] = piece;
     let raw = Arc::make_mut(program);
-    raw.tokenizer = hf_tokenizers::from_json(&serde_json::to_string(&input)?)?;
+    raw.tokenizer = tokenizers::from_json(&serde_json::to_string(&input)?)?;
     raw.components["normalizer"] = input["normalizer"].take();
     raw.components["piece_normalizer"] = input["piece_normalizer"].take();
-    Ok(())
-}
-
-fn prepare_raw_program(hft: &mut TokenizerPipeline) -> anyhow::Result<()> {
-    use anyhow::Context;
-    // remove the "Prepend space" normalizer if present
-    fn remove_prepend_normalizer(n: NormalizerWrapper) -> Option<NormalizerWrapper> {
-        match n {
-            NormalizerWrapper::Prepend(_) => None,
-            NormalizerWrapper::Sequence(x) => {
-                let filtered: Vec<_> = x
-                    .as_ref()
-                    .iter()
-                    .filter_map(|n| remove_prepend_normalizer(n.clone()))
-                    .collect();
-                if filtered.is_empty() {
-                    None
-                } else {
-                    Some(NormalizerWrapper::Sequence(normalizers::Sequence::new(
-                        filtered,
-                    )))
-                }
-            }
-            _ => Some(n),
-        }
-    }
-
-    let norm = hft.get_normalizer().cloned();
-    if let Some(n) = norm {
-        hft.with_normalizer(remove_prepend_normalizer(n))
-                .map_err(anyhow::Error::from_boxed)
-                .context("grammar tokenizer cannot refresh normalized added tokens after fixing tokenizer.normalizer Prepend stages; check normalizer/added_tokens metadata and restore request work/cancellation headroom before retrying")?;
-    }
-
-    // fix pre-tokenizers that prepend spaces (e.g., Metaspace with prepend_scheme: First/Always)
-    fn raw_pre_tokenizer(pt: PreTokenizerWrapper) -> PreTokenizerWrapper {
-        match pt {
-            PreTokenizerWrapper::ByteLevel(mut bytes) => {
-                bytes.add_prefix_space = false;
-                PreTokenizerWrapper::ByteLevel(bytes)
-            }
-            PreTokenizerWrapper::Metaspace(ms) => {
-                let mut ms = ms.clone();
-                ms.prepend_scheme = pre_tokenizers::metaspace::PrependScheme::Never;
-                PreTokenizerWrapper::Metaspace(ms)
-            }
-            PreTokenizerWrapper::Sequence(x) => {
-                PreTokenizerWrapper::Sequence(pre_tokenizers::sequence::Sequence::new(
-                    x.as_ref()
-                        .iter()
-                        .map(|pt| raw_pre_tokenizer(pt.clone()))
-                        .collect(),
-                ))
-            }
-            _ => pt,
-        }
-    }
-
-    let pretok = hft.get_pre_tokenizer().cloned();
-    if let Some(pt) = pretok {
-        hft.with_pre_tokenizer(Some(raw_pre_tokenizer(pt)));
-    }
-
     Ok(())
 }
 
@@ -678,21 +573,21 @@ pub struct ByteDecoderInfo {
     pub byte_fallback: bool,
     pub space: char,
 }
-fn byte_decoder_info(decoder: Option<&DecoderWrapper>) -> ByteDecoderInfo {
-    fn visit(d: &DecoderWrapper, facts: &mut ByteDecoderInfo) {
+fn byte_decoder_info(decoder: Option<&DecodeStage>) -> ByteDecoderInfo {
+    fn visit(d: &DecodeStage, facts: &mut ByteDecoderInfo) {
         match d {
-            DecoderWrapper::ByteFallback(_) => facts.byte_fallback = true,
-            DecoderWrapper::ByteLevel(_) => facts.byte_level = true,
-            DecoderWrapper::Replace(r) if r.content == " " => {
-                if let tokenizers::normalizers::replace::ReplacePattern::String(s) = r.pattern() {
+            DecodeStage::ByteFallback(_) => facts.byte_fallback = true,
+            DecodeStage::ByteLevel(_) => facts.byte_level = true,
+            DecodeStage::Replace(r) if r.content == " " => {
+                if let ReplacePattern::String(s) = r.pattern() {
                     let mut chars = s.chars();
                     if let (Some(c), None) = (chars.next(), chars.next()) {
                         facts.space = c;
                     }
                 }
             }
-            DecoderWrapper::Sequence(seq) => {
-                for d in seq.get_decoders() {
+            DecodeStage::Sequence(seq) => {
+                for d in seq {
                     visit(d, facts)
                 }
             }

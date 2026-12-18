@@ -124,10 +124,11 @@ expose actual immutable requested layouts and explicit caller-owned caches.
 They do not establish a static compiler peak or process RSS bound.
 
 The private `nxrt-tokenizers` package is maintained from Hugging Face
-`tokenizers` 0.23.2 under Apache-2.0, original registry archive SHA256
-`7afbf6e88718afcc138bad01d6ccc3051dbbc3b2ce9793d8b8a3aeb610969cfc`.
-Its Replace accessor borrows the actual compiled program; fallible normalization
-preserves original typed matcher failures. `nxrt-toktrie-hf-tokenizers`
+`tokenizers` 1.0.0 under Apache-2.0, original registry archive SHA256
+`5c2d3f54668c7380de2ef2613fc7a593ddb7bc6bcaef08e97d3c1e652b1c9e87`.
+Its Rust library sources match the registry archive. `nxrt-model-io` owns
+GGUF models and the bounded Replace matcher shared with streaming.
+`nxrt-toktrie-hf-tokenizers`
 is maintained from `toktrie_hf_tokenizers` 1.9.1 under MIT, original archive
 SHA256 `85f28cf347c69f33cf394747720896be7685e332971e92cabe65f9b5c97f5c20`.
 It uses the same private tokenizer type and propagates normalization failures.

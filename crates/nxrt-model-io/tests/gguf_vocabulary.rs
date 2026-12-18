@@ -309,17 +309,10 @@ fn gguf_sentencepiece_score_core_matches_twelve_actual_llama_references() {
 
 #[test]
 fn scored_sentencepiece_model_uses_the_standard_tokenizer_pipeline_and_identity() {
-    use tokenizers::{Model, Trainer};
-    type Program = tokenizers::TokenizerImpl<
-        nxrt_model_io::RuntimeModel,
-        tokenizers::NormalizerWrapper,
-        tokenizers::PreTokenizerWrapper,
-        tokenizers::PostProcessorWrapper,
-        tokenizers::DecoderWrapper,
-    >;
+    use nxrt_model_io::TokenizerProgram as Program;
     let reference: serde_json::Value =
         serde_json::from_str(include_str!("fixtures/sentencepiece-score-reference.json")).unwrap();
-    let model:nxrt_model_io::RuntimeModel=serde_json::from_value(serde_json::json!({"type":"SentencePieceBPE","tokens":reference["tokens"],"scores":reference["scores"]})).unwrap();
+    let model:nxrt_model_io::GgufModel=serde_json::from_value(serde_json::json!({"type":"SentencePieceBPE","tokens":reference["tokens"],"scores":reference["scores"]})).unwrap();
     assert_eq!(
         model.get_vocab_size(),
         reference["tokens"].as_array().unwrap().len()
@@ -333,7 +326,9 @@ fn scored_sentencepiece_model_uses_the_standard_tokenizer_pipeline_and_identity(
         .unwrap()
         .is_empty()
     );
-    let program = Program::new(model.clone());
+    let program =
+        Program::from_bytes(serde_json::json!({"version":"1.0","model":model}).to_string())
+            .unwrap();
     let bytes = serde_json::to_vec(&program).unwrap();
     let restored = Program::from_bytes(&bytes).unwrap();
     assert_eq!(serde_json::to_vec(&restored).unwrap(), bytes);
@@ -348,22 +343,11 @@ fn scored_sentencepiece_model_uses_the_standard_tokenizer_pipeline_and_identity(
             expected
         );
     }
-    assert!(
-        model
-            .get_trainer()
-            .feed(std::iter::empty::<String>(), |s| Ok(vec![s.to_owned()]))
-            .unwrap_err()
-            .to_string()
-            .contains("inference-only")
-    );
-    let hf: nxrt_model_io::RuntimeModel = serde_json::from_value(
-        serde_json::json!({"type":"WordLevel","vocab":{"a":0,"<unk>":1},"unk_token":"<unk>"}),
-    )
-    .unwrap();
-    let hf_program = Program::new(hf);
-    let hf_bytes = serde_json::to_vec(&hf_program).unwrap();
-    let original_hf = tokenizers::Tokenizer::from_bytes(&hf_bytes).unwrap();
-    assert_eq!(original_hf.encode("a", false).unwrap().get_ids(), [0]);
+    let hf = serde_json::json!({"type":"WordLevel","vocab":{"a":0,"<unk>":1},"unk_token":"<unk>"});
+    assert!(serde_json::from_value::<nxrt_model_io::GgufModel>(hf.clone()).is_err());
+    let hf_program =
+        Program::from_bytes(serde_json::json!({"version":"1.0","model":hf}).to_string()).unwrap();
+    assert!(hf_program.gguf_model().is_none());
     assert_eq!(hf_program.encode("a", false).unwrap().get_ids(), [0]);
 }
 
@@ -408,14 +392,14 @@ fn sentencepiece_token_event_decode_matches_72_actual_official_c_api_results() {
                 clean_spaces: false,
             })
             .unwrap();
-        let model = nxrt_model_io::RuntimeModel::SentencePiece(model);
+        let model = nxrt_model_io::GgufModel::SentencePiece(model);
         let serialized = serde_json::to_vec(&model).unwrap();
-        let model: nxrt_model_io::RuntimeModel = serde_json::from_slice(&serialized).unwrap();
-        let nxrt_model_io::RuntimeModel::SentencePiece(model) = model else {
+        let model: nxrt_model_io::GgufModel = serde_json::from_slice(&serialized).unwrap();
+        let nxrt_model_io::GgufModel::SentencePiece(model) = model else {
             panic!("model kind changed")
         };
         assert_eq!(
-            serde_json::to_vec(&nxrt_model_io::RuntimeModel::SentencePiece(model.clone())).unwrap(),
+            serde_json::to_vec(&nxrt_model_io::GgufModel::SentencePiece(model.clone())).unwrap(),
             serialized
         );
         let ids: Vec<u32> = serde_json::from_value(case["ids"].clone()).unwrap();
@@ -529,8 +513,8 @@ fn sentencepiece_assets_match_168_encoding_and_216_edge_decode_references() {
                 "{c:?}"
             );
         }
-        let nxrt_model_io::RuntimeModel::SentencePiece(model) =
-            tokenizer.inner().extended_model().unwrap()
+        let nxrt_model_io::GgufModel::SentencePiece(model) =
+            tokenizer.inner().gguf_model().unwrap()
         else {
             panic!("wrong model kind")
         };
@@ -571,8 +555,8 @@ fn sentencepiece_metadata_matches_20_encodings_30_decodes_and_1644_scores() {
         let (root, source) = asset(&profile_fixture("spm-metadata", name));
         let tokenizer = source.load().unwrap();
         drop(root);
-        let nxrt_model_io::RuntimeModel::SentencePiece(model) =
-            tokenizer.inner().extended_model().unwrap()
+        let nxrt_model_io::GgufModel::SentencePiece(model) =
+            tokenizer.inner().gguf_model().unwrap()
         else {
             panic!("{name}: expected declared SentencePiece model")
         };

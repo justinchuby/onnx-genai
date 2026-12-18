@@ -8,15 +8,31 @@ use serde_json::Value;
 #[path = "tokenizer_string_bound.rs"]
 mod string_bound;
 
-/// Executable tokenizer program with the runtime's explicit model registry.
-type TokenizerPipeline = tokenizers::TokenizerImpl<
-    super::tokenizer_model::RuntimeModel,
-    tokenizers::NormalizerWrapper,
-    tokenizers::PreTokenizerWrapper,
-    tokenizers::PostProcessorWrapper,
-    tokenizers::DecoderWrapper,
->;
+/// Load a model without adding any normalization, framing or splitting.
+pub(crate) fn model_encoder(model: Value) -> tokenizers::Result<tokenizers::Tokenizer> {
+    let mut doc = serde_json::json!({"version":"1.0"});
+    doc["model"] = model;
+    tokenizers::from_str(&serde_json::to_string(&doc)?)
+}
 
+pub fn alphabet_symbol(byte: u8) -> char {
+    let scalar = match byte {
+        0..=32 => 256 + u32::from(byte),
+        127..=160 => 162 + u32::from(byte),
+        173 => 323,
+        _ => u32::from(byte),
+    };
+    char::from_u32(scalar).expect("the byte-alphabet definition stays below Unicode scalar 324")
+}
+pub fn alphabet_byte(scalar: char) -> Option<u8> {
+    match scalar as u32 {
+        code @ (33..=126 | 161..=172 | 174..=255) => Some(code as u8),
+        code @ 256..=288 => Some((code - 256) as u8),
+        code @ 289..=322 => Some((code - 162) as u8),
+        323 => Some(173),
+        _ => None,
+    }
+}
 #[path = "tokenizer_program.rs"]
 mod program;
 pub use program::{ByteDecoderInfo, Encoding, TokenizerProgram};
@@ -40,7 +56,7 @@ impl Default for TokenizationOptions {
 
 /// Shared immutable HuggingFace tokenizer and its cached source facts. Wrapper
 /// clones share the physical vocabulary. Upstream encoders accept per-call
-/// options directly. Only the extended pipeline may require a request-local clone.
+/// options directly. Extended encoders also keep options local to the request.
 #[derive(Clone)]
 pub struct Tokenizer {
     inner: Arc<TokenizerProgram>,

@@ -1107,11 +1107,12 @@ plus strict native-engine all-target Clippy.
 ### Tokenizer program ownership
 
 `nxrt-model-io` loads one encoder per model. Standard Hugging Face programs
-use tokenizers 1.x. The grammar adapter shares that encoder and its original
-token IDs. Programs requiring a mutable prefix policy for byte grammars,
-sparse or aliased IDs, GGUF-specific tokenization, or bounded regex execution
-keep the extended implementation. Whole-output and streaming decode use
-the same decoder stages, including literal empty replacements.
+use the unmodified tokenizers 1.0 library sources. The grammar adapter shares
+the model and its declared token IDs. Model I/O handles sparse IDs, wide
+legacy template labels, prefix changes for raw grammars and bounded pattern
+matching. Its `gguf_tokenizer` module owns scored SentencePiece and the
+byte-BPE token-event contract. Byte-BPE merges run in the 1.0 encoder.
+Whole-output and streaming decode share decoder stages and compiled matchers.
 
 ## Follow-up: byte-prefix regex response boundaries
 

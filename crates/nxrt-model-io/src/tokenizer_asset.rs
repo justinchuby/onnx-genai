@@ -488,7 +488,7 @@ mod tests {
     #[test]
     fn prepared_raw_gguf_exports_all_eog_and_separate_primary_without_kind_changes() {
         let mut tokens: Vec<String> = (0..=u8::MAX)
-            .map(|b| crate::gguf_byte_bpe::alphabet_symbol(b).to_string())
+            .map(|b| crate::tokenizer::alphabet_symbol(b).to_string())
             .collect();
         tokens.extend(
             [

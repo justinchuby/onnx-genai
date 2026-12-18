@@ -130,16 +130,16 @@ the workspace version, in this publication order:
 
 1. `nxrt-regex-automata` (maintained regex-automata 0.4.16).
 2. `nxrt-fancy-regex` (maintained fancy-regex 0.17.0).
-3. `nxrt-tokenizers` (maintained tokenizers 0.23.2).
+3. `nxrt-tokenizers` (source-identical tokenizers 1.0.0).
 4. `nxrt-toktrie-hf-tokenizers` (maintained adapter 1.9.1).
 
 Publish `nxrt-model-io` after `nxrt-tokenizers` and before the adapter, then
 publish `nxrt-llguidance` and `nxrt-engine`. The adapter consumes the loaded
 model program and its occupied ID inventory.
 
-Standard Hugging Face encoders use registry `tokenizers` 1.x. The maintained
-tokenizer supplies the shared streaming and whole-output decoder, bounded
-regex programs and extended encoders for GGUF and incompatible HF layouts.
+The runtime uses the maintained tokenizers 1.0 package for inference.
+`nxrt-model-io` owns GGUF models, legacy layout adapters and the decoder
+that shares bounded regex programs with streaming and grammar consumers.
 The independent registry 0.23.2 tokenizer remains a test oracle.
 Each maintained tree includes its original archive, exact provenance, licenses,
 modified-source ledger and artifact verifier. Both GenAI wheels/sdists carry

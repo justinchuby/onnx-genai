@@ -2,54 +2,60 @@
 //! Expected segments are independent Python Unicode 17.0 category observations,
 //! not output copied from this runtime's regex. These stable characters do not
 //! establish complete Unicode-17 coverage or arbitrary llama.cpp tokenizer parity.
-use tokenizers::models::wordlevel::WordLevel;
-use tokenizers::pre_tokenizers::split::{Split, SplitPattern};
-use tokenizers::{SplitDelimiterBehavior, Tokenizer};
+use serde_json::json;
+use tokenizers::{
+    EncodeOptions,
+    pipeline::{PreTokenize, PreTokenizerScratch},
+};
 
 const PATTERN: &str = r"\p{Lu}+|\p{Ll}+|[^\p{Lu}\p{Ll}]+";
-
-fn tokenizer(segments: &[&str], input: &str, invert: bool) -> Tokenizer {
-    let mut vocab = segments
-        .iter()
-        .enumerate()
-        .map(|(index, text)| ((*text).to_owned(), index as u32 + 1))
-        .collect::<ahash::AHashMap<_, _>>();
-    vocab.insert("[UNK]".into(), 0);
-    // A tokenizer which bypasses Split returns this real token, not expected IDs.
-    vocab.insert(input.to_owned(), 100);
-    let model = WordLevel::builder()
-        .vocab(vocab)
-        .unk_token("[UNK]".into())
-        .build()
-        .unwrap();
-    let mut tokenizer = Tokenizer::new(model);
-    tokenizer.with_pre_tokenizer(Some(
-        Split::new(
-            SplitPattern::Regex(PATTERN.into()),
-            SplitDelimiterBehavior::Isolated,
-            invert,
-        )
-        .unwrap(),
-    ));
-    tokenizer
-}
 
 fn check(input: &str, segments: &[&str], offsets: &[(usize, usize)]) {
     let expected_ids: Vec<u32> = (1..=segments.len() as u32).collect();
     for invert in [false, true] {
-        let direct = tokenizer(segments, input, invert);
-        let json = direct.to_string(false).unwrap();
-        // Public tokenizer.json loading must exercise the same compiled Pattern.
-        let loaded = Tokenizer::from_bytes(json.as_bytes()).unwrap();
-        for tokenizer in [&direct, &loaded] {
-            let encoded = tokenizer.encode(input, false).unwrap();
-            assert_eq!(encoded.get_ids(), expected_ids, "invert={invert}");
-            assert_eq!(encoded.get_tokens(), segments, "invert={invert}");
-            assert_eq!(encoded.get_offsets(), offsets, "invert={invert}");
+        let mut vocab = json!({"[UNK]":0});
+        for (i, text) in segments.iter().enumerate() {
+            vocab[*text] = (i + 1).into();
         }
-        let mut unsplit = direct.clone();
-        unsplit.with_pre_tokenizer(None::<Split>);
-        assert_eq!(unsplit.encode(input, false).unwrap().get_ids(), [100]);
+        vocab[input] = (segments.len() + 1).into();
+        let mut doc = json!({"version":"1.0","model":{"type":"WordLevel","vocab":vocab,"unk_token":"[UNK]"},
+            "pre_tokenizer":{"type":"Split","pattern":{"Regex":PATTERN},"behavior":"Isolated","invert":invert}});
+        let direct = tokenizers::from_str(&doc.to_string()).unwrap();
+        let loaded = tokenizers::from_json(&tokenizers::to_json(&direct).unwrap()).unwrap();
+        for tokenizer in [&direct, &loaded] {
+            let rows = tokenizer
+                .encode(input, &EncodeOptions::no_specials())
+                .wait()
+                .unwrap();
+            assert_eq!(rows[0].ids(), expected_ids);
+            let mut spans = Vec::new();
+            tokenizer
+                .get_pre_tokenizer()
+                .pre_tokenize(input, &mut PreTokenizerScratch::default(), &mut spans)
+                .unwrap();
+            let actual: Vec<_> = spans
+                .iter()
+                .map(|s| (s.start as usize, s.end as usize))
+                .collect();
+            assert_eq!(actual, offsets);
+            assert_eq!(
+                actual
+                    .iter()
+                    .map(|&(a, b)| &input[a..b])
+                    .collect::<Vec<_>>(),
+                segments
+            );
+        }
+        doc["pre_tokenizer"] = json!(null);
+        let unsplit = tokenizers::from_str(&doc.to_string()).unwrap();
+        assert_eq!(
+            unsplit
+                .encode(input, &EncodeOptions::no_specials())
+                .wait()
+                .unwrap()[0]
+                .ids(),
+            [segments.len() as u32 + 1]
+        );
     }
 }
 

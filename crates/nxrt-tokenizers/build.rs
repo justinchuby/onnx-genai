@@ -35,6 +35,9 @@ fn copy(source: &Path, target: &Path) -> io::Result<()> {
     Ok(())
 }
 fn main() {
+    // The private package only loads local assets. Keep the upstream HTTP
+    // source intact without pulling Hub/Xet clients into the workspace lock.
+    println!("cargo:rustc-check-cfg=cfg(feature, values(\"http\"))");
     let result = (|| -> io::Result<()> {
         let source = env::var_os("CARGO_MANIFEST_DIR")
             .map(std::path::PathBuf::from)
@@ -65,7 +68,9 @@ fn main() {
             "upstream",
         ] {
             if !source.join(required).exists() {
-                return Err(io::Error::other(format!("maintained dependency source {required} is absent; restore the complete version-matched source before building")));
+                return Err(io::Error::other(format!(
+                    "maintained dependency source {required} is absent; restore the complete version-matched source before building"
+                )));
             }
         }
         for name in [
@@ -104,8 +109,7 @@ fn main() {
     })();
     if let Err(error) = result {
         panic!(
-            "stage maintained matcher source for wheel distribution: {}; restore the complete package and writable OUT_DIR",
-            error
+            "stage tokenizer source for wheel distribution: {error}; restore the complete package and writable OUT_DIR"
         );
     }
 }

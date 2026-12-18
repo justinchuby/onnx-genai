@@ -4,8 +4,8 @@ import argparse,hashlib,io,json,tarfile,tomllib,zipfile
 from pathlib import Path,PurePosixPath
 PACKAGE = "nxrt-tokenizers"
 ORIGINAL = "tokenizers"
-VERSION = "0.23.2"
-ARCHIVE_SHA = "7afbf6e88718afcc138bad01d6ccc3051dbbc3b2ce9793d8b8a3aeb610969cfc"
+VERSION = "1.0.0"
+ARCHIVE_SHA = "5c2d3f54668c7380de2ef2613fc7a593ddb7bc6bcaef08e97d3c1e652b1c9e87"
 ORIGINAL_DIRECTORIES=("src","tests","testdata","benches","examples","data","resources","upstream")
 # Root data/ is downloaded/generated test input, not maintained source. The
 # immutable original archive is still inspected with its complete directory set.
@@ -53,22 +53,6 @@ def verify_source(root):
  for name,digest in meta["license_files"].items():
   if prefix+name not in members or sha(members[prefix+name])!=digest or read(crate,name)!=members[prefix+name]:raise ValueError("original license bytes differ: "+name)
   expected[name]=read(crate,name)
- vcs=None
- if(crate/"UPSTREAM_VCS_TESTS.json").is_file():
-  expected["UPSTREAM_VCS_TESTS.json"]=read(crate,"UPSTREAM_VCS_TESTS.json");v=json.loads(expected["UPSTREAM_VCS_TESTS.json"])
-  if v["commit"]!="40e98238fff903f3e1ec95bbdb487185dd60504a"or v["archive_sha256"]!="315c91884ac058b154e1dfa2daf885b2abc2d48fdab02f1eccd9a9cb79c71c81":raise ValueError("fixed upstream VCS test origin changed")
-  archived=read(crate,v["archive"])
-  if sha(archived)!=v["archive_sha256"]:raise ValueError("VCS source archive hash differs")
-  vcs=tar_members(archived);vprefix="regex-"+v["commit"]+"/"
-  for name,digest in v["copied_missing_test_assets"].items():
-   source=vprefix+(name if name.startswith("testdata/")else"regex-automata/"+name)
-   if source not in vcs or sha(vcs[source])!=digest:raise ValueError("original VCS test asset hash differs: "+name)
-   if not name.endswith(".rs")and read(crate,name)!=vcs[source]:raise ValueError("immutable VCS test data changed: "+name)
- for name,entry in meta.get("additional_licenses",{}).items():
-  if vcs is None:raise ValueError("additional license has no proven VCS archive")
-  source=vprefix+entry["member"]
-  if source not in vcs or sha(vcs[source])!=entry["sha256"]or read(crate,name)!=vcs[source]:raise ValueError("additional original license differs: "+name)
-  expected[name]=read(crate,name)
  for directory in DIRECTORIES:
   if not(crate/directory).exists():continue
   for p in sorted((crate/directory).rglob("*")):
@@ -78,6 +62,9 @@ def verify_source(root):
     name=p.relative_to(crate).as_posix();expected[name]=read(crate,name)
  maintained={name:sha(data)for name,data in expected.items()if name.startswith(tuple(x+"/"for x in DIRECTORIES if x!="upstream"))}
  if maintained!=meta["maintained_files"]:raise ValueError("maintained source ledger differs; review edits and refresh it explicitly")
+ # Keep the published inference API byte-identical to the upstream crate.
+ if {k:v for k,v in maintained.items() if k.startswith("src/")}!=origin:
+  raise ValueError("tokenizers src/ differs from the pinned archive; put runtime adapters in nxrt-model-io")
  return expected
 def reject_generated_data(names):
  for name in names:

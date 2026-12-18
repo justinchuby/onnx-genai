@@ -6,9 +6,9 @@ mod byte_bpe_token_events_tests;
 use anyhow::{Context, bail, ensure};
 use nxrt_llguidance::toktrie::TokTrie;
 use nxrt_model_io::Tokenizer;
+use nxrt_model_io::decoder::DecodeStage;
 use std::{collections::BTreeSet, sync::Arc};
-use tokenizers::Decoder as _;
-use tokenizers::decoders::DecoderWrapper;
+use tokenizers::decoders::Decode as _;
 
 #[derive(Debug, thiserror::Error)]
 #[error(
@@ -579,28 +579,27 @@ pub fn token_texts(
     }
 }
 
-pub(crate) fn has_byte_decoder(decoder: &DecoderWrapper) -> bool {
+pub(crate) fn has_byte_decoder(decoder: &DecodeStage) -> bool {
     match decoder {
-        DecoderWrapper::ByteFallback(_) | DecoderWrapper::ByteLevel(_) => true,
-        DecoderWrapper::Sequence(sequence) => sequence.get_decoders().iter().any(has_byte_decoder),
+        DecodeStage::ByteFallback(_) | DecodeStage::ByteLevel(_) => true,
+        DecodeStage::Sequence(sequence) => sequence.iter().any(has_byte_decoder),
         _ => false,
     }
 }
 
 // A vocabulary piece has no first-token context. Metaspace's initial-space
 // stripping belongs to full-text decoding, not byte-prefix matching.
-fn context_free_decoder(decoder: &DecoderWrapper) -> Option<DecoderWrapper> {
-    use tokenizers::pre_tokenizers::metaspace::PrependScheme;
+fn context_free_decoder(decoder: &DecodeStage) -> Option<DecodeStage> {
+    use tokenizers::piece_normalizers::PrependScheme;
     match decoder {
-        DecoderWrapper::Metaspace(space) if space.get_prepend_scheme() != PrependScheme::Never => {
+        DecodeStage::Metaspace(space) if space.prepend_scheme != PrependScheme::Never => {
             let mut space = space.clone();
-            space.set_prepend_scheme(PrependScheme::Never);
-            Some(DecoderWrapper::Metaspace(space))
+            space.prepend_scheme = PrependScheme::Never;
+            Some(DecodeStage::Metaspace(space))
         }
-        DecoderWrapper::Sequence(sequence) => {
+        DecodeStage::Sequence(sequence) => {
             let mut changed = false;
             let decoders = sequence
-                .get_decoders()
                 .iter()
                 .map(|decoder| match context_free_decoder(decoder) {
                     Some(decoder) => {
@@ -610,9 +609,7 @@ fn context_free_decoder(decoder: &DecoderWrapper) -> Option<DecoderWrapper> {
                     None => decoder.clone(),
                 })
                 .collect();
-            changed.then(|| {
-                DecoderWrapper::Sequence(tokenizers::decoders::sequence::Sequence::new(decoders))
-            })
+            changed.then(|| DecodeStage::Sequence(decoders))
         }
         _ => None,
     }

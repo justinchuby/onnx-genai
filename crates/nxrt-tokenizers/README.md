@@ -15,126 +15,84 @@
 <br>
 
 
-The core of `tokenizers`, written in Rust.
-Provides an implementation of today's most used tokenizers, with a focus on performance and
-versatility.
+The 🤗 Tokenizers library.
 
-## What is a Tokenizer
+The implementation is split across crates (each built on internal engines — `tk_encode` on the
+`bitcannon` SIMD pre-tokenizer, and the shared `bitmap_gen` tables):
 
-A Tokenizer works as a pipeline, it processes some raw text as input and outputs an `Encoding`.
-The various steps of the pipeline are:
+- [`tk_encode`] — inference: the model engines and the full pipeline components
+  ([`Normalizer`], [`PreTokenizer`], [`Model`], [`PostProcessor`], [`Decoder`]).
+- `tk_serialize` — the reader: `from_json_file` turns a canonical `tokenizer.json` into a
+  [`Tokenizer`], with no serde anywhere.
+- `tk_convert` — the upgrade pass (behind the default `convert` feature): `canonicalize_file`
+  rewrites a `tokenizer.json` written by an older version into the canonical form that reader
+  accepts.
 
-1. The `Normalizer`: in charge of normalizing the text. Common examples of normalization are
-   the [unicode normalization standards](https://unicode.org/reports/tr15/#Norm_Forms), such as `NFD` or `NFKC`.
-   More details about how to use the `Normalizers` are available on the
-   [Hugging Face blog](https://huggingface.co/docs/tokenizers/components#normalizers)
-2. The `PreTokenizer`: in charge of creating initial words splits in the text. The most common way of
-   splitting text is simply on whitespace.
-3. The `Model`: in charge of doing the actual tokenization. An example of a `Model` would be
-   `BPE` or `WordPiece`.
-4. The `PostProcessor`: in charge of post-processing the `Encoding` to add anything relevant
-   that, for example, a language model would need, such as special tokens.
+[`Normalizer`]: pipeline::Normalizer
+[`PreTokenizer`]: pipeline::PreTokenizer
+[`Model`]: pipeline::Model
+[`PostProcessor`]: pipeline::PostProcessor
+[`Decoder`]: decoders::Decoder
 
-### Loading a pretrained tokenizer from the Hub
-```rust
-use tokenizers::tokenizer::{Result, Tokenizer};
+This `tokenizers` crate re-exports them under `tokenizers::…` and adds single-step loaders:
+[`from_file`], [`from_str`], [`from_bytes`], and (with `http`) `from_pretrained`. By default
+they accept both legacy `1.0` and canonical `2.0` files; disable `convert` for a smaller,
+serde-free build that only reads `2.0`.
 
-fn main() -> Result<()> {
-    // needs http feature enabled
-    let tokenizer = Tokenizer::from_pretrained("bert-base-cased", None)?;
+### Using the rust crate
 
-    let encoding = tokenizer.encode("Hey there!", false)?;
-    println!("{:?}", encoding.get_tokens());
-    Ok(())
-}
+Add it to your `Cargo.toml`:
+
+```toml
+[dependencies]
+tokenizers = "1.0.0"
 ```
 
-### Deserialization and tokenization example
+The default features cover inference: every model, normalizer and pre-tokenizer,
+multi-threaded batch encoding, automatic `1.0 → 2.0` config upgrades, and writing a tokenizer
+back out as JSON.
 
-```rust
-use tokenizers::tokenizer::{Result, Tokenizer, EncodeInput};
-use tokenizers::models::bpe::BPE;
+Downloading from the Hugging Face Hub is opt-in:
 
-fn main() -> Result<()> {
-    let bpe_builder = BPE::from_file("./path/to/vocab.json", "./path/to/merges.txt");
-    let bpe = bpe_builder
-        .dropout(0.1)
-        .unk_token("[UNK]".into())
-        .build()?;
-
-    let mut tokenizer = Tokenizer::new(bpe);
-
-    let encoding = tokenizer.encode("Hey there!", false)?;
-    println!("{:?}", encoding.get_tokens());
-
-    Ok(())
-}
+```toml
+tokenizers = { version = "1.0.0", features = ["http"] }
 ```
 
-### Training and serialization example
+Training is not in this crate yet, because its API will still change. To train a model,
+depend on the `tk-train` crate (versioned 0.x) directly.
 
-```rust
-use tokenizers::decoders::DecoderWrapper;
-use tokenizers::models::bpe::{BpeTrainerBuilder, BPE};
-use tokenizers::normalizers::{strip::Strip, unicode::NFC, utils::Sequence, NormalizerWrapper};
-use tokenizers::pre_tokenizers::byte_level::ByteLevel;
-use tokenizers::pre_tokenizers::PreTokenizerWrapper;
-use tokenizers::processors::PostProcessorWrapper;
-use tokenizers::{AddedToken, Model, Result, TokenizerBuilder};
+For a smaller build, turn the defaults off and keep only what your `tokenizer.json` needs.
+A config that names a component you compiled out fails at load.
 
-use std::path::Path;
-
-fn main() -> Result<()> {
-    let vocab_size: usize = 100;
-
-    let mut trainer = BpeTrainerBuilder::new()
-        .show_progress(true)
-        .vocab_size(vocab_size)
-        .min_frequency(0)
-        .special_tokens(vec![
-            AddedToken::from(String::from("<s>"), true),
-            AddedToken::from(String::from("<pad>"), true),
-            AddedToken::from(String::from("</s>"), true),
-            AddedToken::from(String::from("<unk>"), true),
-            AddedToken::from(String::from("<mask>"), true),
-        ])
-        .build();
-
-    let mut tokenizer = TokenizerBuilder::new()
-        .with_model(BPE::default())
-        .with_normalizer(Some(Sequence::new(vec![
-            Strip::new(true, true).into(),
-            NFC.into(),
-        ])))
-        .with_pre_tokenizer(Some(ByteLevel::default()))
-        .with_post_processor(Some(ByteLevel::default()))
-        .with_decoder(Some(ByteLevel::default()))
-        .build()?;
-
-    let pretty = false;
-    tokenizer
-        .train_from_files(
-            &mut trainer,
-            vec!["path/to/vocab.txt".to_string()],
-        )?
-        .save("tokenizer.json", pretty)?;
-
-    Ok(())
-}
+```toml
+tokenizers = { version = "1.0.0", default-features = false, features = ["bpe"] }
 ```
 
-## Additional information
+| Feature | Default | What it turns on |
+|---|---|---|
+| `bpe` | yes | The BPE model. |
+| `unigram` | yes | The Unigram model. |
+| `wordpiece` | yes | The WordPiece model. |
+| `wordlevel` | yes | The WordLevel model. |
+| `normalizers` | yes | The normalizers that need Unicode tables: `NFC`, `NFD`, `NFKC`, `NFKD`, `Nmt`, `BertNormalizer`, `Precompiled` and `StripAccents`. The others are always built. |
+| `unicode-scripts` | yes | The `UnicodeScripts` pre-tokenizer. |
+| `parallelism` | yes | Batch encoding across threads, with rayon. |
+| `serialize` | yes | Writing a tokenizer back out as `tokenizer.json` (`to_json`). Reading is always built. |
+| `convert` | yes | Loads older `1.0` `tokenizer.json` files by upgrading them in memory (pulls in `tk-convert` and `serde_json`). Turn off for a smaller, serde-free build that only reads `2.0` files. |
+| `http` | no | Loads `tokenizer.json` directly from the Hugging Face Hub (`from_pretrained`). |
+| `regex` | no | A regex engine (`fancy-regex`) for `Split` and `Replace` regex patterns that the built-in pre-tokenizer does not cover. Without it, those configs fail at load. Plain-string patterns work either way. |
 
-- tokenizers is designed to leverage CPU parallelism when possible. The level of parallelism is determined
-  by the total number of core/threads your CPU provides but this can be tuned by setting the `RAYON_RS_NUM_THREADS`
-  environment variable. As an example setting `RAYON_RS_NUM_THREADS=4` will allocate a maximum of 4 threads.
-  **_Please note this behavior may evolve in the future_**
+### Roadmap
 
-## Features
+[`Tokenizer`] is read-only once loaded, and some `0.x` features such as offsets and training
+are missing. See the [roadmap](https://huggingface.co/docs/tokenizers/roadmap) for the full list, what is planned, and what to do in the meantime.
 
-- **progressbar**: The progress bar visualization is enabled by default. It might be disabled if
-  compilation for certain targets is not supported by the [termios](https://crates.io/crates/termios)
-  dependency of the [indicatif](https://crates.io/crates/indicatif) progress bar.
+### Tokenization example
 
-- **http**: This feature enables downloading the tokenizer via HTTP. It is disabled by default.
-  With this feature enabled, `Tokenizer::from_pretrained` becomes accessible.
+```rust
+use tokenizers::{DecodeOptions, EncodeOptions};
+
+let tokenizer = tokenizers::from_file("./tokenizer.json")?;
+let encodings = tokenizer.encode("Hello, world!", &EncodeOptions::default()).wait()?;
+let text = tokenizer.decode(encodings[0].ids(), &DecodeOptions::default())?;
+```

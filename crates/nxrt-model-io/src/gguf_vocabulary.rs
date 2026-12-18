@@ -584,7 +584,7 @@ pub(super) fn load(facts: &Facts<'_>, origin: &str) -> Result<super::LoadedGgufT
     // without an unknown token could silently omit unsupported input bytes.
     if profile.byte_encode {
         for byte in 0..=u8::MAX {
-            let symbol = crate::gguf_byte_bpe::alphabet_symbol(byte).to_string();
+            let symbol = crate::tokenizer::alphabet_symbol(byte).to_string();
             if !vocab.contains_key(symbol.as_str()) {
                 return Err(error(format!(
                     "GGUF byte-BPE vocabulary lacks the symbol for byte {byte}; restore the complete byte alphabet or use a different declared algorithm"

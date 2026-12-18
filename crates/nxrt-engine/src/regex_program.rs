@@ -2,7 +2,7 @@
 //! The tokenizer/template Arc owns programs; requests do not import or bill
 //! immutable backing again, and ordinary metadata has no separate credits.
 use anyhow::Context;
-use tokenizers::decoders::DecoderWrapper;
+use nxrt_model_io::decoder::DecodeStage;
 #[derive(Debug, thiserror::Error)]
 #[error(
     "compiled regex program needs approximately {requested} bytes, above its {limit}-byte limit; increase max_decoder_program_bytes or reduce this pattern's complexity"
@@ -12,16 +12,16 @@ pub(crate) struct ProgramPolicyExceeded {
     pub(crate) limit: u64,
 }
 pub(crate) fn visit(
-    decoder: &DecoderWrapper,
-    callback: &mut impl FnMut(&tokenizers::normalizers::replace::Replace) -> anyhow::Result<()>,
+    decoder: &DecodeStage,
+    callback: &mut impl FnMut(&nxrt_model_io::decoder::Replace) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
     match decoder {
-        DecoderWrapper::Sequence(sequence) => {
-            for decoder in sequence.get_decoders() {
+        DecodeStage::Sequence(sequence) => {
+            for decoder in sequence {
                 visit(decoder, callback)?;
             }
         }
-        DecoderWrapper::Replace(replace) => callback(replace)?,
+        DecodeStage::Replace(replace) => callback(replace)?,
         _ => {}
     }
     Ok(())
@@ -38,7 +38,7 @@ pub(crate) fn check(program: &fancy_regex::Regex, limit: usize) -> anyhow::Resul
     );
     Ok(())
 }
-pub(crate) fn check_decoder(decoder: &DecoderWrapper, limit: usize) -> anyhow::Result<()> {
+pub(crate) fn check_decoder(decoder: &DecodeStage, limit: usize) -> anyhow::Result<()> {
     visit(decoder, &mut |replace| {
         check(replace.compiled_regex().as_ref(), limit)
     })

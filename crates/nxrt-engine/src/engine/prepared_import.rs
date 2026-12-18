@@ -43,8 +43,8 @@ pub(super) fn hash_gguf_shared_compiler_sources(hash: &mut sha2::Sha256) {
             include_bytes!("../../../nxrt-model-io/src/gguf_vocabulary.rs"),
         ),
         (
-            "model-io/gguf_byte_bpe.rs",
-            include_bytes!("../../../nxrt-model-io/src/gguf_byte_bpe.rs"),
+            "model-io/gguf_tokenizer/byte_bpe.rs",
+            include_bytes!("../../../nxrt-model-io/src/gguf_tokenizer/byte_bpe.rs"),
         ),
         (
             "model-io/gguf_token_attributes.rs",
@@ -55,12 +55,36 @@ pub(super) fn hash_gguf_shared_compiler_sources(hash: &mut sha2::Sha256) {
             include_bytes!("../../../nxrt-model-io/src/gguf_sentencepiece_asset.rs"),
         ),
         (
-            "model-io/gguf_sentencepiece.rs",
-            include_bytes!("../../../nxrt-model-io/src/gguf_sentencepiece.rs"),
+            "model-io/gguf_tokenizer/sentencepiece.rs",
+            include_bytes!("../../../nxrt-model-io/src/gguf_tokenizer/sentencepiece.rs"),
         ),
         (
-            "model-io/tokenizer_model.rs",
-            include_bytes!("../../../nxrt-model-io/src/tokenizer_model.rs"),
+            "model-io/gguf_tokenizer/whitespace.rs",
+            include_bytes!("../../../nxrt-model-io/src/gguf_tokenizer/whitespace.rs"),
+        ),
+        (
+            "model-io/gguf_tokenizer/mod.rs",
+            include_bytes!("../../../nxrt-model-io/src/gguf_tokenizer/mod.rs"),
+        ),
+        (
+            "model-io/decoder.rs",
+            include_bytes!("../../../nxrt-model-io/src/decoder.rs"),
+        ),
+        (
+            "model-io/tokenizer.rs",
+            include_bytes!("../../../nxrt-model-io/src/tokenizer.rs"),
+        ),
+        (
+            "model-io/tokenizer_program.rs",
+            include_bytes!("../../../nxrt-model-io/src/tokenizer_program.rs"),
+        ),
+        (
+            "model-io/tokenizer_extended.rs",
+            include_bytes!("../../../nxrt-model-io/src/tokenizer_extended.rs"),
+        ),
+        (
+            "model-io/tokenizer_stages.rs",
+            include_bytes!("../../../nxrt-model-io/src/tokenizer_stages.rs"),
         ),
     ] {
         hash_compiler_source(hash, label, bytes);
@@ -1017,13 +1041,8 @@ impl PreparedImport {
                 anyhow::bail!("GGUF tokenizer.chat_template.tool_use must be STRING, got {value:?}")
             }
         };
-        let byte_level = matches!(
-            tokenizer.inner().extended_model(),
-            Some(nxrt_model_io::RuntimeModel::GgufByteBpe(_))
-        ) || tokenizer
-            .inner()
-            .get_decoder()
-            .is_some_and(crate::tokenization::has_byte_decoder);
+        let codec = tokenizer.inner().byte_decoder_info();
+        let byte_level = codec.byte_level || codec.byte_fallback;
         ensure!(
             config.kv_cache_dtype == KvDType::F32,
             "bare GGUF import requires the F32 logical paged KV codec; select kv_cache_dtype=F32 and use gguf_import.kv_storage for explicit F32/F16/BF16/FP8 graph storage"
