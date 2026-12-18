@@ -17,6 +17,7 @@ struct Trial {
 }
 
 pub(super) struct Mix {
+    whole_setup_ms: f64,
     trials: Vec<Trial>,
     model: usize,
     samples: Vec<Sample>,
@@ -27,6 +28,7 @@ impl Mix {
         let model = config.drift_search.as_ref()?.decode_guard?;
         let weights = config.models.get(model)?.guard_prompt_weights.as_ref()?;
         Some(Self {
+            whole_setup_ms: 0.,
             trials: vec![],
             model,
             samples: weights
@@ -120,8 +122,9 @@ impl Mix {
         workers: &[Worker],
         assigned: &Assigned,
         ready: &[Ready],
-        validating: bool,
+        reopen: Option<&Score>,
     ) -> anyhow::Result<(Option<Score>, Vec<NonZeroUsize>)> {
+        let validating = reopen.is_some();
         let entry = &ready[self.model];
         let guard = placement.decode_guard == Some(self.model);
         let baseline = placement.whole.len() == config.models.len();
@@ -140,6 +143,7 @@ impl Mix {
         let mut approved = vec![];
         let mut costs = Vec::with_capacity(self.samples.len());
         let mut setup_ms = 0.;
+        let mut primary_costs = vec![];
         ensure!(
             entry.extra_rows.len() + 1 == self.samples.len(),
             "model {} has {} extra lengths for {} weighted prompts. Recheck guard_prompts and weights",
@@ -178,6 +182,23 @@ impl Mix {
                 "{}",
                 json!({"weighted_prompt":index, "rows":rows, "weight":sample.weight, "validation":validating, "force_whole":force_whole})
             );
+            if validating && guard && !force_whole {
+                let pair = guard_prompts::compare(
+                    config,
+                    workers,
+                    counters,
+                    case.extra,
+                    &mut sample.reference,
+                )?;
+                primary_costs.push((sample.weight, pair.whole));
+                // Keep a losing length on its measured resident primary. A
+                // missing cost on both paths still invalidates the whole mix.
+                if pair.guard.is_some() {
+                    approved.push(rows);
+                }
+                costs.push((sample.weight, pair.guard.or(pair.whole)));
+                continue;
+            }
             let result = measure(config, workers, assigned, &mut sample.reference, case);
             let (score, charge) = match result {
                 Err(e)
@@ -206,29 +227,51 @@ impl Mix {
             }
             setup_ms += charge;
             let mut selected = measured;
-            if guard && !force_whole {
+            if force_whole {
+                ensure!(
+                    counters.snapshot().1 == calls,
+                    "model {} dispatched ANE for {rows} rows on a Drift-only length. Check the forced primary route",
+                    self.model
+                );
+                primary_costs.push((sample.weight, measured));
+            } else if guard {
                 let ran = counters.snapshot().1 > calls;
-                if validating {
-                    ensure!(
-                        ran,
-                        "model {} reopened guard did not dispatch ANE for {rows} rows. Recalibrate with a funded prefix",
-                        self.model
-                    );
+                let use_guard = ran && guard_prompts::admit(sample.whole_ms, measured, margin);
+                eligible.push((rows, measured.filter(|_| use_guard)));
+                if use_guard {
+                    approved.push(rows);
                 } else {
-                    let use_guard = ran && guard_prompts::admit(sample.whole_ms, measured, margin);
-                    eligible.push((rows, measured.filter(|_| use_guard)));
-                    if use_guard {
-                        approved.push(rows);
-                    } else {
-                        selected = sample.whole_ms;
-                    }
-                    println!(
-                        "{}",
-                        json!({"weighted_guard_rows":rows,"whole_ms":sample.whole_ms,"guard_ms":measured,"accepted":use_guard})
-                    );
+                    selected = sample.whole_ms;
                 }
+                println!(
+                    "{}",
+                    json!({"weighted_guard_rows":rows,"whole_ms":sample.whole_ms,"guard_ms":measured,"accepted":use_guard})
+                );
             }
             costs.push((sample.weight, selected));
+        }
+        if baseline && !validating {
+            self.whole_setup_ms = setup_ms;
+        }
+        let workload = weighted_mean(&costs);
+        if let Some(chosen) = reopen.filter(|_| guard) {
+            // Retain both original cold-start estimates. Either executor may
+            // already be warm by the time the first guarded length is replayed.
+            setup_ms = chosen.setup_ms;
+            let primary = weighted_mean(&primary_costs).map(|ms| ms + self.whole_setup_ms);
+            let candidate = workload.map(|ms| ms + setup_ms);
+            let accepted = !approved.is_empty() && guard_prompts::admit(primary, candidate, margin);
+            println!(
+                "{}",
+                json!({"guard_replay":self.model,"retained_rows":approved,"whole_score_ms":primary,"guard_score_ms":candidate,
+                "min_gain_percent":margin,"accepted":accepted})
+            );
+            ensure!(
+                accepted,
+                NoPlacement(
+                    "reopened guard missed a per-length or weighted gain or latency target"
+                )
+            );
         }
         if !validating
             && !approved.is_empty()
@@ -246,7 +289,7 @@ impl Mix {
             });
         }
         approved.sort_unstable();
-        let score = weighted_mean(&costs)
+        let score = workload
             .filter(|_| !guard || validating || !approved.is_empty())
             .map(|workload_ms| Score {
                 schedules: config.schedules(),
@@ -288,6 +331,7 @@ fn combine_only_compatible_depths_with_distinct_winning_lengths() {
     let n = |i| NonZeroUsize::new(i).unwrap();
     let mut mix = Mix {
         model: 0,
+        whole_setup_ms: 0.,
         trials: vec![],
         samples: (0..3)
             .map(|_| Sample {
@@ -312,7 +356,14 @@ fn combine_only_compatible_depths_with_distinct_winning_lengths() {
     let (p, cost) = mix.combine(&deep, &shallow).unwrap();
     assert_eq!(cost, 85.);
     assert_eq!(p.guarded_rows, [n(4), n(8)]);
-    assert_eq!(p.shorter.unwrap().prefix.rows, [n(8)]);
+    assert_eq!(p.shorter.as_ref().unwrap().prefix.rows, [n(8)]);
+    assert!(p.replayed_guard(vec![n(4)]).is_err());
+    assert!(p.replayed_guard(vec![n(8)]).is_err());
+    assert!(p.replayed_guard(vec![n(4), n(6), n(8)]).is_err());
+    let mut expanded = p.clone();
+    expanded.guarded_rows = vec![n(2), n(4), n(6), n(8)];
+    expanded.shorter.as_mut().unwrap().prefix.rows = vec![n(6), n(8)];
+    assert_eq!(expanded.replayed_guard(vec![n(4), n(8)]).unwrap(), p);
     shallow.placement.staged.push(0);
     assert!(mix.combine(&deep, &shallow).is_none());
     shallow.placement.staged.clear();
