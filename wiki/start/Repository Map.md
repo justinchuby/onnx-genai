@@ -55,7 +55,7 @@ flowchart TD
 |---|---|
 | `crates/onnx-genai-*` | 生成特性、产品表面、元数据、KV、scheduler、server、CLI 与绑定 |
 | `crates/onnx-runtime-*` | 原生 ONNX 运行时、执行、EP、内存、ABI 与互操作 |
-| `crates/onnx-torch-importer` | 纯 Rust PyTorch 2.15 `.pt2` 归档到 ONNX IR 14 / opset 29 导入器与 CLI |
+| `crates/onnx-torch-importer` | 纯 Rust PyTorch 2.15 `.pt2` 归档到 ONNX IR 14 / opset 29 导入库；独立 CLI 由 `nxrt-cli` 的 `pt2` feature 构建 |
 | `crates/onnx-std*` | ONNX 标准库相关工作 |
 | `docs/` | 正式设计、实测状态、调查与 benchmark 证据 |
 | `wiki/` | 解释性地图与学习笔记;绝非最终权威 |

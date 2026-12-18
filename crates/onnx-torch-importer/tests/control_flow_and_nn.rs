@@ -7,11 +7,13 @@
 //! - Recurrent (`LSTM`, `GRU`, `RNN` with multi-layer, bidirectional, `batch_first`, biases on CPU EP)
 //! - Residual opset 29 native ops (`BitCast` for `view.dtype`/`signbit`/`nextafter`/`copysign`, `LogCumSumExp`, standard ONNX `cdist`, `Unique`, `CenterCropPad`, `diag`/`diagonal`/`diag_embed`/`trace`, `bucketize`/`searchsorted`, `bincount`, exact `Int64` `TopK`/`kthvalue`/`median`/`nanmedian`/`mode`, `hypot`, `heaviside`, `fmax`/`fmin`, `allclose(equal_nan=True)`, `bilinear`, `linalg_cross`)
 
+mod common;
+
 use std::io::{Cursor, Write};
 
+use common::native_cpu_session;
 use nxrt_ir::DataType;
-#[cfg(feature = "session")]
-use nxrt_session::{DevicePreference, Tensor};
+use nxrt_session::Tensor;
 use onnx_torch_importer::{ImportOptions, import_pt2_bytes};
 use serde_json::{Value, json};
 use zip::ZipWriter;
@@ -156,23 +158,19 @@ fn has_op(graph: &nxrt_ir::Graph, op_type: &str) -> bool {
     graph.nodes().iter().any(|(_, n)| n.op_type == op_type)
 }
 
-#[cfg(feature = "session")]
 fn t_f32(shape: &[usize], data: &[f32]) -> Tensor {
     Tensor::from_f32(shape, data).unwrap()
 }
 
-#[cfg(feature = "session")]
 fn t_i64(shape: &[usize], data: &[i64]) -> Tensor {
     Tensor::from_i64(shape, data).unwrap()
 }
 
-#[cfg(feature = "session")]
 fn t_bool(shape: &[usize], data: &[bool]) -> Tensor {
     let bytes: Vec<u8> = data.iter().map(|&b| u8::from(b)).collect();
     Tensor::from_raw(DataType::Bool, shape.to_vec(), &bytes).unwrap()
 }
 
-#[cfg(feature = "session")]
 fn to_vec_i32(t: &Tensor) -> Vec<i32> {
     t.as_bytes()
         .chunks_exact(4)
@@ -180,12 +178,10 @@ fn to_vec_i32(t: &Tensor) -> Vec<i32> {
         .collect()
 }
 
-#[cfg(feature = "session")]
 fn to_vec_bool(t: &Tensor) -> Vec<bool> {
     t.as_bytes().iter().map(|&b| b != 0).collect()
 }
 
-#[cfg(feature = "session")]
 fn assert_f32_close(actual: &[f32], expected: &[f32], tol: f32) {
     assert_eq!(
         actual.len(),
@@ -274,13 +270,8 @@ fn hop_cond_while_scan_invoke_and_auto_functionalized_ir_and_execution() {
     let cond_imp = import_pt2_bytes(&cond_pt2, &ImportOptions::default()).unwrap();
     assert!(has_op(&cond_imp.graph, "If"));
 
-    #[cfg(feature = "session")]
     {
-        let mut sess = cond_imp
-            .into_session_builder()
-            .device(DevicePreference::Cpu)
-            .build()
-            .unwrap();
+        let mut sess = native_cpu_session(cond_imp);
         let x = t_f32(&[3], &[1.0, 2.0, 3.0]);
         let bias = t_f32(&[3], &[0.5, 1.0, 1.5]);
         let p_true = t_bool(&[], &[true]);
@@ -352,13 +343,8 @@ fn hop_cond_while_scan_invoke_and_auto_functionalized_ir_and_execution() {
     let wl_imp = import_pt2_bytes(&wl_pt2, &ImportOptions::default()).unwrap();
     assert!(has_op(&wl_imp.graph, "Loop"));
 
-    #[cfg(feature = "session")]
     {
-        let mut sess = wl_imp
-            .into_session_builder()
-            .device(DevicePreference::Cpu)
-            .build()
-            .unwrap();
+        let mut sess = native_cpu_session(wl_imp);
         let a0 = t_i64(&[], &[0]);
         let lim = t_i64(&[], &[10]);
         let res = sess.run(&[("init_acc", &a0), ("limit", &lim)]).unwrap();
@@ -426,13 +412,8 @@ fn hop_cond_while_scan_invoke_and_auto_functionalized_ir_and_execution() {
         assert!(has_op(&scan_imp.graph, "Scan"));
         assert!(!has_op(&scan_imp.graph, "Loop"));
 
-        #[cfg(feature = "session")]
         {
-            let mut sess = scan_imp
-                .into_session_builder()
-                .device(DevicePreference::Cpu)
-                .build()
-                .unwrap();
+            let mut sess = native_cpu_session(scan_imp);
             let c0 = t_f32(&[2], &[0.0, 0.0]);
             let xs = t_f32(&[3, 2], &[1.0, 10.0, 2.0, 20.0, 3.0, 30.0]);
             let out = sess.run(&[("c0", &c0), ("xs", &xs)]).unwrap();
@@ -520,15 +501,8 @@ fn hop_cond_while_scan_invoke_and_auto_functionalized_ir_and_execution() {
         ],
     );
     let af_imp = import_pt2_bytes(&af_pt2, &ImportOptions::default()).unwrap();
-    #[cfg(not(feature = "session"))]
-    let _ = af_imp;
-    #[cfg(feature = "session")]
     {
-        let mut sess = af_imp
-            .into_session_builder()
-            .device(DevicePreference::Cpu)
-            .build()
-            .unwrap();
+        let mut sess = native_cpu_session(af_imp);
         let x = t_f32(&[4], &[1.0, 2.0, 3.0, 4.0]);
         let y = t_f32(&[4], &[10.0, 20.0, 30.0, 40.0]);
         let patch = t_f32(&[2], &[-5.0, -6.0]);
@@ -623,13 +597,8 @@ fn sequences_container_ops_and_variadic_split_fast_path() {
     assert!(has_op(&seq_imp.graph, "SequenceLength"));
     assert!(has_op(&seq_imp.graph, "ConcatFromSequence"));
 
-    #[cfg(feature = "session")]
     {
-        let mut sess = seq_imp
-            .into_session_builder()
-            .device(DevicePreference::Cpu)
-            .build()
-            .unwrap();
+        let mut sess = native_cpu_session(seq_imp);
         let x = t_f32(&[4, 2], &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]);
         let extra = t_f32(&[2, 2], &[9.0, 10.0, 11.0, 12.0]);
         let outs = sess.run(&[("x", &x), ("extra", &extra)]).unwrap();
@@ -678,13 +647,8 @@ fn sequences_container_ops_and_variadic_split_fast_path() {
     assert!(has_op(&fast_imp.graph, "Split"));
     assert!(!has_op(&fast_imp.graph, "SplitToSequence"));
 
-    #[cfg(feature = "session")]
     {
-        let mut sess = fast_imp
-            .into_session_builder()
-            .device(DevicePreference::Cpu)
-            .build()
-            .unwrap();
+        let mut sess = native_cpu_session(fast_imp);
         let x = t_f32(&[5], &[10.0, 20.0, 30.0, 40.0, 50.0]);
         let reps = t_i64(&[3], &[1, 2, 3]);
         let outs = sess.run(&[("x", &x), ("reps", &reps)]).unwrap();
@@ -843,13 +807,8 @@ fn quantization_per_tensor_per_channel_and_torchao_blockwise_opset29() {
         "expected native block_size=4 DequantizeLinear"
     );
 
-    #[cfg(feature = "session")]
     {
-        let mut sess = q_imp
-            .into_session_builder()
-            .device(DevicePreference::Cpu)
-            .build()
-            .unwrap();
+        let mut sess = native_cpu_session(q_imp);
         let data: Vec<f32> = (0..16).map(|i| (i as f32 - 8.0) * 0.5).collect();
         let x = t_f32(&[2, 8], &data);
         let scale_1d = t_f32(&[1], &[0.5]);
@@ -1113,13 +1072,8 @@ fn vision_opset29_ops_ir_and_execution() {
         "antialiased upsample with align_corners=true must be rejected cleanly"
     );
 
-    #[cfg(feature = "session")]
     {
-        let mut aa_sess = aa_imp
-            .into_session_builder()
-            .device(DevicePreference::Cpu)
-            .build()
-            .unwrap();
+        let mut aa_sess = native_cpu_session(aa_imp);
         let ramp6: Vec<f32> = (1..=36).map(|i| i as f32).collect();
         let ramp6_t = t_f32(&[1, 1, 6, 6], &ramp6);
         let aa_outs = aa_sess.run(&[("ramp6", &ramp6_t)]).unwrap();
@@ -1132,13 +1086,8 @@ fn vision_opset29_ops_ir_and_execution() {
         );
     }
 
-    #[cfg(feature = "session")]
     {
-        let mut sess = vis_imp
-            .into_session_builder()
-            .device(DevicePreference::Cpu)
-            .build()
-            .unwrap();
+        let mut sess = native_cpu_session(vis_imp);
         let img_data: Vec<f32> = (1..=16).map(|i| i as f32).collect();
         let img = t_f32(&[1, 4, 2, 2], &img_data);
         // Identity affine transform [[1, 0, 0], [0, 1, 0]]
@@ -1209,13 +1158,8 @@ fn vision_deform_conv2d_ir_and_execution() {
     let dc_imp = import_pt2_bytes(&dc_pt2, &ImportOptions::default()).unwrap();
     assert!(has_op(&dc_imp.graph, "DeformConv"));
 
-    #[cfg(feature = "session")]
     {
-        let mut sess = dc_imp
-            .into_session_builder()
-            .device(DevicePreference::Cpu)
-            .build()
-            .unwrap();
+        let mut sess = native_cpu_session(dc_imp);
         let x = t_f32(
             &[1, 1, 3, 3],
             &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0],
@@ -1283,13 +1227,8 @@ fn recurrent_rnn_gru_and_lstm_lowering_and_execution() {
     let rnn_imp = import_pt2_bytes(&rnn_pt2, &ImportOptions::default()).unwrap();
     assert!(has_op(&rnn_imp.graph, "RNN"));
 
-    #[cfg(feature = "session")]
     {
-        let mut sess = rnn_imp
-            .into_session_builder()
-            .device(DevicePreference::Cpu)
-            .build()
-            .unwrap();
+        let mut sess = native_cpu_session(rnn_imp);
         let x = t_f32(&[1, 2, 2], &[1.0, 0.0, 0.0, 1.0]);
         let h0 = t_f32(&[2, 1, 2], &[0.0; 4]);
         let eye = t_f32(&[2, 2], &[1.0, 0.0, 0.0, 1.0]);
@@ -1377,18 +1316,13 @@ fn recurrent_rnn_gru_and_lstm_lowering_and_execution() {
         lstm_nodes[0].1.attr("hidden_size").and_then(|a| a.as_int()),
         Some(2)
     );
-    #[cfg(feature = "session")]
     {
         let linspace = |start: f32, end: f32, n: usize| -> Vec<f32> {
             (0..n)
                 .map(|i| start + (end - start) * (i as f32) / ((n - 1) as f32))
                 .collect()
         };
-        let mut lstm_sess = lstm_imp
-            .into_session_builder()
-            .device(DevicePreference::Cpu)
-            .build()
-            .unwrap();
+        let mut lstm_sess = native_cpu_session(lstm_imp);
         let x_l = t_f32(&[1, 2, 2], &[0.5, -0.3, 0.2, 0.8]);
         let h0_l = t_f32(&[2, 1, 2], &[0.1, -0.2, 0.3, 0.0]);
         let c0_l = t_f32(&[2, 1, 2], &[-0.1, 0.2, 0.0, -0.3]);
@@ -1471,18 +1405,13 @@ fn recurrent_rnn_gru_and_lstm_lowering_and_execution() {
             && n.attr("linear_before_reset").and_then(|a| a.as_int()) == Some(1)
             && n.attr("direction").and_then(|a| a.as_str()) == Some("bidirectional")
     }));
-    #[cfg(feature = "session")]
     {
         let linspace = |start: f32, end: f32, n: usize| -> Vec<f32> {
             (0..n)
                 .map(|i| start + (end - start) * (i as f32) / ((n - 1) as f32))
                 .collect()
         };
-        let mut gru_sess = gru_imp
-            .into_session_builder()
-            .device(DevicePreference::Cpu)
-            .build()
-            .unwrap();
+        let mut gru_sess = native_cpu_session(gru_imp);
         let x_g = t_f32(&[2, 1, 2], &[0.4, -0.2, -0.5, 0.7]);
         let h0_g = t_f32(&[2, 1, 2], &[0.1, 0.2, -0.1, 0.3]);
         let w12 = t_f32(&[6, 2], &linspace(-0.3, 0.4, 12));
@@ -1803,13 +1732,8 @@ fn residual_opset29_native_ops_ir_and_execution() {
         DataType::Int32
     );
 
-    #[cfg(feature = "session")]
     {
-        let mut sess = res_imp
-            .into_session_builder()
-            .device(DevicePreference::Cpu)
-            .build()
-            .unwrap();
+        let mut sess = native_cpu_session(res_imp);
         let v = t_f32(&[4], &[0.0, 1.0, 3.0, 2.0]);
         let u = t_f32(&[4], &[-0.0, 2.0, -4.0, f32::NAN]);
         let m = t_f32(&[3, 3], &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0]);
@@ -2075,15 +1999,8 @@ fn residual_and_quantized_additional_ops_execution() {
         ],
     );
     let imp = import_pt2_bytes(&pt2, &ImportOptions::default()).unwrap();
-    #[cfg(not(feature = "session"))]
-    let _ = imp;
-    #[cfg(feature = "session")]
     {
-        let mut sess = imp
-            .into_session_builder()
-            .device(DevicePreference::Cpu)
-            .build()
-            .unwrap();
+        let mut sess = native_cpu_session(imp);
         let vec = t_f32(&[3], &[2.0, 4.0, 6.0]);
         let mat_data: Vec<f32> = (1..=18).map(|i| i as f32).collect();
         let mat = t_f32(&[2, 3, 3], &mat_data);
@@ -2362,21 +2279,14 @@ fn hop_capture_names_while_meta_and_af_strictness() {
         vec![("a0", 5, &[]), ("final_acc", 5, &[])],
     );
     let wl_imp = import_pt2_bytes(&wl_pt2, &ImportOptions::default()).unwrap();
-    #[cfg(feature = "session")]
     {
-        let mut sess = wl_imp
-            .into_session_builder()
-            .device(DevicePreference::Cpu)
-            .build()
-            .unwrap();
+        let mut sess = native_cpu_session(wl_imp);
         let x = t_i64(&[], &[0]);
         let lim = t_f32(&[], &[5.5]);
         let outs = sess.run(&[("x", &x), ("lim", &lim)]).unwrap();
         // a0 = 1 -> 3 -> 5 -> 7 (>= 5.5)
         assert_eq!(outs[0].to_vec_i64(), vec![7]);
     }
-    #[cfg(not(feature = "session"))]
-    let _ = wl_imp;
 
     // 2. If subgraph capturing outer `Add_0` must never emit a colliding local `Add_0`!
     let branch_g = json!({
@@ -2421,13 +2331,8 @@ fn hop_capture_names_while_meta_and_af_strictness() {
         vec![("outer_sum", 7, &[2]), ("y", 7, &[2])],
     );
     let cap_imp = import_pt2_bytes(&cap_pt2, &ImportOptions::default()).unwrap();
-    #[cfg(feature = "session")]
     {
-        let mut sess = cap_imp
-            .into_session_builder()
-            .device(DevicePreference::Cpu)
-            .build()
-            .unwrap();
+        let mut sess = native_cpu_session(cap_imp);
         let pred = t_bool(&[], &[true]);
         let a = t_f32(&[2], &[1.0, 2.0]);
         let b = t_f32(&[2], &[3.0, 4.0]);
@@ -2435,8 +2340,6 @@ fn hop_capture_names_while_meta_and_af_strictness() {
         // outer_sum = [4, 6], a + outer_sum = [5, 8]
         assert_f32_close(&outs[0].to_vec_f32(), &[5.0, 8.0], 1e-5);
     }
-    #[cfg(not(feature = "session"))]
-    let _ = cap_imp;
 
     // 3. auto_functionalized_v2 must reject strided/offset view metadata (`_size`/`_stride`/`_storage_offset`)
     //    instead of silently dropping it and mutating the whole base!
@@ -2512,13 +2415,8 @@ fn sequences_symbolic_zero_split_and_decreasing_tensor_split() {
     let mut b = Pt2Builder::new();
     b.add_model(&ep_sym, &json!({"config": {}}));
     let sym_imp = import_pt2_bytes(&b.build(), &ImportOptions::default()).unwrap();
-    #[cfg(feature = "session")]
     {
-        let mut sess = sym_imp
-            .into_session_builder()
-            .device(DevicePreference::Cpu)
-            .build()
-            .unwrap();
+        let mut sess = native_cpu_session(sym_imp);
         let x = t_f32(&[10], &[0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0]);
         let outs = sess.run(&[("x", &x)]).unwrap();
         assert_eq!(outs[0].shape, vec![6]);
@@ -2526,8 +2424,6 @@ fn sequences_symbolic_zero_split_and_decreasing_tensor_split() {
         assert_f32_close(&outs[0].to_vec_f32(), &[0.0, 1.0, 2.0, 3.0, 4.0, 5.0], 1e-5);
         assert_f32_close(&outs[1].to_vec_f32(), &[6.0, 7.0, 8.0, 9.0], 1e-5);
     }
-    #[cfg(not(feature = "session"))]
-    let _ = sym_imp;
 
     // 2. Static zero extent `empty(0).split(2)` -> 1 empty tensor of shape [0]
     //    + decreasing `tensor_split([0,1,2,3,4], [3, 1])` -> ([0,1,2], [], [1,2,3,4])!
@@ -2564,13 +2460,8 @@ fn sequences_symbolic_zero_split_and_decreasing_tensor_split() {
         ],
     );
     let imp = import_pt2_bytes(&pt2, &ImportOptions::default()).unwrap();
-    #[cfg(feature = "session")]
     {
-        let mut sess = imp
-            .into_session_builder()
-            .device(DevicePreference::Cpu)
-            .build()
-            .unwrap();
+        let mut sess = native_cpu_session(imp);
         let empty = t_f32(&[0], &[]);
         let x = t_f32(&[5], &[0.0, 1.0, 2.0, 3.0, 4.0]);
         let outs = sess.run(&[("empty", &empty), ("x", &x)]).unwrap();
@@ -2579,8 +2470,6 @@ fn sequences_symbolic_zero_split_and_decreasing_tensor_split() {
         assert_eq!(outs[2].shape, vec![0]);
         assert_f32_close(&outs[3].to_vec_f32(), &[1.0, 2.0, 3.0, 4.0], 1e-5);
     }
-    #[cfg(not(feature = "session"))]
-    let _ = imp;
 }
 
 #[test]
@@ -2793,13 +2682,8 @@ fn quantized_vision_and_residual_edge_cases() {
         ],
     );
     let imp = import_pt2_bytes(&pt2, &ImportOptions::default()).unwrap();
-    #[cfg(feature = "session")]
     {
-        let mut sess = imp
-            .into_session_builder()
-            .device(DevicePreference::Cpu)
-            .build()
-            .unwrap();
+        let mut sess = native_cpu_session(imp);
         let qx = t_f32(&[2, 4], &[-10.0, -2.0, 2.0, 10.0, -4.0, 0.0, 4.0, 8.0]);
         let qsc = t_f32(&[2, 1], &[1.0, 2.0]);
         let qmin_t = t_i64(&[], &[-5]);
@@ -2873,8 +2757,6 @@ fn quantized_vision_and_residual_edge_cases() {
         // 15: isclose([1, -inf, +inf], [+inf, +inf, +inf]) -> [false, false, true]
         assert_eq!(to_vec_bool(&outs[15]), vec![false, false, true]);
     }
-    #[cfg(not(feature = "session"))]
-    let _ = imp;
 
     // 2. Verify IR-level FP8 scalar + rowwise [M,1], Int64 TopK preservation (no Float64 cast),
     //    and symbolic AsSymInts Resize output_size!
@@ -3064,13 +2946,8 @@ fn upsample_scale_int64_sort_qparams_and_empty_split_execution() {
         ],
     );
     let imp = import_pt2_bytes(&pt2, &ImportOptions::default()).unwrap();
-    #[cfg(feature = "session")]
     {
-        let mut sess = imp
-            .into_session_builder()
-            .device(DevicePreference::Cpu)
-            .build()
-            .unwrap();
+        let mut sess = native_cpu_session(imp);
         let sig = t_f32(&[1, 1, 4], &[10.0, 20.0, 30.0, 40.0]);
         let bvec = t_bool(&[3], &[true, false, true]);
         let i64vec = t_i64(&[4], &[30, 10, 30, 20]);
@@ -3105,8 +2982,6 @@ fn upsample_scale_int64_sort_qparams_and_empty_split_execution() {
         // 4. empty(0).split(0) -> shape [0]
         assert_eq!(outs[10].shape, vec![0]);
     }
-    #[cfg(not(feature = "session"))]
-    let _ = imp;
 }
 
 /// Exact `Int64` `TopK` (without lossy `Float64` cast): `sort`, `argsort`, `kthvalue`, `median`,
@@ -3185,13 +3060,8 @@ fn exact_int64_topk_distinguishes_above_2_pow_53() {
             && n.attr("to").and_then(|a| a.as_int()) == Some(i64::from(DataType::Float64.to_onnx()))
     }));
 
-    #[cfg(feature = "session")]
     {
-        let mut sess = imp
-            .into_session_builder()
-            .device(DevicePreference::Cpu)
-            .build()
-            .unwrap();
+        let mut sess = native_cpu_session(imp);
         let base: i64 = 1i64 << 53; // 9007199254740992 (exact boundary where f64 loses +1)
         let x = t_i64(&[4], &[base + 1, base - 1, base + 2, base]);
         let x_mode = t_i64(&[5], &[base, base + 1, base + 1, base, base + 1]);
@@ -3250,13 +3120,8 @@ fn torchao_int4_packed_emits_portable_dequantize_linear_without_com_microsoft() 
         "torchao.int4_weight_only must emit zero com.microsoft ops"
     );
 
-    #[cfg(feature = "session")]
     {
-        let mut sess = imp
-            .into_session_builder()
-            .device(DevicePreference::Cpu)
-            .build()
-            .unwrap();
+        let mut sess = native_cpu_session(imp);
         let a = t_f32(&[1, 4], &[1.0, 2.0, 3.0, 4.0]);
         let b_packed =
             Tensor::from_raw(DataType::Uint8, vec![2, 2, 1], &[0xA9, 0x87, 0x88, 0x88]).unwrap();
@@ -3313,13 +3178,8 @@ fn torchao_int4_packed_emits_portable_dequantize_linear_without_com_microsoft() 
         ],
     );
     let zp_imp = import_pt2_bytes(&zp_pt2, &ImportOptions::default()).unwrap();
-    #[cfg(feature = "session")]
     {
-        let mut sess = zp_imp
-            .into_session_builder()
-            .device(DevicePreference::Cpu)
-            .build()
-            .unwrap();
+        let mut sess = native_cpu_session(zp_imp);
         let a = t_f32(&[1, 4], &[1.0, 2.0, 3.0, 4.0]);
         // Row 0: group 0 = 0xA9 (q=[9,10]), group 1 = 0x87 (q=[7,8]); Row 1: 0x88, 0x88 (q=[8,8,8,8])
         let b_packed =
@@ -3343,8 +3203,6 @@ fn torchao_int4_packed_emits_portable_dequantize_linear_without_com_microsoft() 
         assert_f32_close(&outs[0].to_vec_f32(), &[-0.5, 0.0], 1e-5);
         assert_f32_close(&outs[1].to_vec_f32(), &[5.0, 34.0], 1e-5);
     }
-    #[cfg(not(feature = "session"))]
-    let _ = zp_imp;
 
     // Hardware-tiled ATen `_weight_int4pack_mm*` must fail closed instead of decoding as row-major.
     for target in [
@@ -3477,13 +3335,8 @@ fn cdist_fp16_nan_gram_and_antialiased_resize_scale_floor() {
     // Large M=26 > 25 Euclidean cdist must use Gram MatMul instead of [M, N, D] broadcast diff.
     assert!(has_op(&imp.graph, "MatMul"));
 
-    #[cfg(feature = "session")]
     {
-        let mut sess = imp
-            .into_session_builder()
-            .device(DevicePreference::Cpu)
-            .build()
-            .unwrap();
+        let mut sess = native_cpu_session(imp);
         // FP16 256.0 = 0x5C00, 0.0 = 0x0000
         let h1 = Tensor::from_raw(DataType::Float16, vec![1, 1], &0x5C00u16.to_le_bytes()).unwrap();
         let h2 = Tensor::from_raw(DataType::Float16, vec![1, 1], &0x0000u16.to_le_bytes()).unwrap();
@@ -3620,13 +3473,8 @@ fn int4_single_group_packed_zp_and_partial_k_slice_execute() {
     );
     assert!(import_pt2_bytes(&bad_group_pt2, &ImportOptions::default()).is_err());
 
-    #[cfg(feature = "session")]
     {
-        let mut sess = imp
-            .into_session_builder()
-            .device(DevicePreference::Cpu)
-            .build()
-            .unwrap();
+        let mut sess = native_cpu_session(imp);
         // Single group:
         // Row 0: b1=0xBA -> q=[10, 11], zp=0x79 -> low nibble 9 (ignore high 7), scale=0.5 -> w=[0.5, 1.0]
         // Row 1: b1=0x88 -> q=[8, 8],   zp=0xF8 -> low nibble 8, scale=2.0 -> w=[0.0, 0.0]
