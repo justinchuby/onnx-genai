@@ -99,6 +99,13 @@ audio projector weights through `mm.a.*`; unscoped `mm.*` belongs to vision.
 Audio-only companions may use scoped and legacy unscoped names for distinct
 projector slots, but duplicate aliases for the same slot are rejected.
 
+For standalone decoder verification, `nxrt_mobius::gguf::build_mrope` lowers
+declared `qwen2vl.rope.dimension_sections` into an explicit INT64
+`[3, batch, tokens]` position input ordered as temporal, height, width. The
+caller supplies the rotary continuation coordinate independently of the
+physical KV length. Ordinary GGUF builds retain the linear position contract;
+this opt-in graph does not enable multimodal serving.
+
 ## Resources
 
 ```sh

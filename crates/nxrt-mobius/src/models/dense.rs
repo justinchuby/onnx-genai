@@ -1733,6 +1733,7 @@ pub(crate) struct Rotary {
     scale: f32,
     width: i64,
     layout: RotaryLayout,
+    sections: Option<[usize; 3]>,
 }
 impl Rotary {
     pub(crate) fn new(
@@ -1793,6 +1794,7 @@ impl Rotary {
             scale,
             width: width as i64,
             layout,
+            sections: None,
         })
     }
     pub(crate) fn new_yarn(
@@ -1853,6 +1855,7 @@ impl Rotary {
             scale: 1.0,
             width: width as i64,
             layout,
+            sections: None,
         })
     }
     pub(crate) fn phases(
@@ -1891,6 +1894,12 @@ impl Rotary {
         } else {
             key.push(0);
         }
+        if let Some(sections) = self.sections {
+            key.push(1);
+            for section in sections {
+                key.extend_from_slice(&section.to_le_bytes());
+            }
+        }
 
         op.memo_pair(positions, key, |op| {
             let positions = op.cast(positions, DataType::Float32)?;
@@ -1913,7 +1922,36 @@ impl Rotary {
                 let factors = nn::read_parameter(op, factors, DataType::Float32)?;
                 frequencies = op.div(&frequencies, &factors)?;
             }
-            let angles = op.mul(&column, &frequencies)?;
+            let angles = if let Some(sections) = self.sections {
+                let mut start = 0i64;
+                let mut bands = Vec::new();
+                for (axis, pairs) in sections.into_iter().enumerate() {
+                    if pairs == 0 {
+                        continue;
+                    }
+                    let position = op.onnx(
+                        "Gather",
+                        &[(&column).into(), Input::I64(axis as i64)],
+                        &[("axis", Attribute::Int(0))],
+                    )?;
+                    let end = start + pairs as i64;
+                    let frequency = op.onnx(
+                        "Slice",
+                        &[
+                            (&frequencies).into(),
+                            Input::Ints(&[start]),
+                            Input::Ints(&[end]),
+                        ],
+                        &[],
+                    )?;
+                    bands.push(op.mul(&position, &frequency)?);
+                    start = end;
+                }
+                let inputs = bands.iter().map(Input::Value).collect::<Vec<_>>();
+                op.onnx("Concat", &inputs, &[("axis", Attribute::Int(-1))])?
+            } else {
+                op.mul(&column, &frequencies)?
+            };
             let mut cos = op.unary("Cos", &angles)?;
             let mut sin = op.unary("Sin", &angles)?;
             if self.cos_sin_scale != 1. {
@@ -2887,6 +2925,7 @@ pub struct DenseDecoder {
     blocks: Vec<DenseBlock>,
     cache_layers: Vec<usize>,
     position_history: bool,
+    rotary_sections: Option<[usize; 3]>,
     output_norm: NormalizationModule,
     output: Linear,
     final_softcap: Option<Softcap>,
@@ -2901,6 +2940,48 @@ pub struct DenseDecoder {
 impl DenseDecoder {
     pub fn source_context(&self) -> usize {
         self.max_sequence_length
+    }
+
+    pub(crate) fn set_rotary_sections(&mut self, sections: [usize; 3]) -> Result<()> {
+        require(
+            "MRoPE position contract",
+            self.learned_position.is_none() && !self.position_history && !self.blocks.is_empty(),
+            "multi-axis coordinates need rotary-only inputs without one-dimensional history",
+        )?;
+        let pairs = sections.iter().try_fold(0usize, |n, &s| n.checked_add(s));
+        for (index, block) in self.blocks.iter().enumerate() {
+            let AttentionModule::Causal(block) = &block.attention else {
+                return Err(invalid(
+                    "MRoPE position contract",
+                    format!("layer {index} is not a causal KV owner"),
+                ));
+            };
+            let Some(rotary) = &block.rotary else {
+                return Err(invalid(
+                    "MRoPE position contract",
+                    format!("layer {index} has no rotary frequencies"),
+                ));
+            };
+            require(
+                "MRoPE position contract",
+                matches!(block.mask, ResolvedCausalMask::AppendOrder { .. })
+                    && block.temp_tuning.is_none()
+                    && rotary.layout == RotaryLayout::SplitHalves,
+                &format!(
+                    "layer {index} requires split-half rotary with physical append-order attention and no scalar position tuning"
+                ),
+            )?;
+            require(
+                "rope.dimension_sections",
+                pairs == Some(rotary.width / 2),
+                &format!(
+                    "sections {sections:?} must cover the {} frequency pairs in layer {index}; correct the exported sections or rotary width",
+                    rotary.width / 2,
+                ),
+            )?;
+        }
+        self.rotary_sections = Some(sections);
+        Ok(())
     }
     /// Declared original factor roles; executable GGUF admission scans these
     /// against its canonical complete source group before graph publication.
@@ -3262,6 +3343,7 @@ impl DenseDecoder {
             blocks,
             cache_layers,
             position_history,
+            rotary_sections: None,
         })
     }
 }
@@ -3289,7 +3371,11 @@ impl DenseDecoder {
                 AttentionModule::Causal(causal) => causal
                     .rotary
                     .as_ref()
-                    .map(|r| r.lower(effective_context))
+                    .map(|r| {
+                        let mut rotary = r.lower(effective_context)?;
+                        rotary.sections = self.rotary_sections;
+                        Ok(rotary)
+                    })
                     .transpose(),
                 _ => Ok(None),
             })
@@ -3358,7 +3444,23 @@ impl DenseForward<'_> {
                 ),
             ));
         }
-        op.type_info(&input.positions)?;
+        let positions = op.type_info(&input.positions)?;
+        if decoder.rotary_sections.is_some() {
+            let embeddings = op
+                .type_info(&input.embeddings)?
+                .expect("checked embedding type");
+            require(
+                "MRoPE position_ids",
+                embeddings.rank() == 3
+                    && positions.is_some_and(|p| {
+                        p.dtype == DataType::Int64
+                            && p.rank() == 3
+                            && p.shape[0].as_const() == Some(3)
+                            && p.shape[1..] == embeddings.shape[..2]
+                    }),
+                "supply INT64 [3, batch, tokens] in temporal, height, width order with the same batch and tokens as the embeddings",
+            )?;
+        }
         if let Some(position) = &decoder.learned_position
             && !decoder.position_history
         {
@@ -3617,7 +3719,11 @@ impl CausalLMTask {
             } else {
                 DataType::Int64
             },
-            vec![batch, tokens],
+            if module.rotary_sections.is_some() {
+                vec![3.into(), batch, tokens]
+            } else {
+                vec![batch, tokens]
+            },
         )?;
         let logits_indices = if let Some(name) = logits_indices_input {
             let rows = graph.symbol("logits_rows")?;
