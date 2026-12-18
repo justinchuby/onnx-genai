@@ -13,7 +13,7 @@ pub(super) fn hash_gguf_program(
     graph: &nxrt_ir::Graph,
     tokenizer: &Tokenizer,
 ) -> anyhow::Result<()> {
-    use crate::state_identity::{canonical, part};
+    use crate::state_identity::{hash_tokenizer_program, part};
     part(hash, b"nxrt.gguf-program.v1");
     part(
         hash,
@@ -22,11 +22,7 @@ pub(super) fn hash_gguf_program(
     );
     let program = serde_json::to_value(tokenizer.inner())
         .context("serialize GGUF tokenizer for prepared model identity")?;
-    canonical(hash, &program)?;
-    canonical(
-        hash,
-        &serde_json::to_value(tokenizer.legacy_eos_token_ids())?,
-    )
+    hash_tokenizer_program(hash, tokenizer, &program)
 }
 
 #[cfg(feature = "native-backend")]
