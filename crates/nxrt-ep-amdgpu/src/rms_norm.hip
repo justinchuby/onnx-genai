@@ -1,6 +1,8 @@
 extern "C" __global__ void rms_norm(
     const float* input, const float* scale, float* output,
     unsigned long long width, float epsilon) {
+    // FLOAT stash materializes each FP32 square before the reduction.
+#pragma clang fp contract(off)
     using U = unsigned long long;
     const U lane = threadIdx.x;
     const U base = static_cast<U>(blockIdx.x) * width;

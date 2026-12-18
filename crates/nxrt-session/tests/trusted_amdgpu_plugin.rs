@@ -514,6 +514,92 @@ fn strict_symbolic_rocm_routes_rms_norm_with_resident_initializers()
 
 #[test]
 #[ignore = "requires ROCm/HIPRTC and the AMD GPU plugin cdylib built in the same Cargo profile"]
+fn strict_rocm_rms_norm_rounds_float_squares_before_reduction()
+-> Result<(), Box<dyn std::error::Error>> {
+    use nxrt_ir::{Attribute, TensorData, WeightRef};
+
+    const WIDTH: usize = 256;
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    let x = graph.create_named_value("x", DataType::Float32, static_shape([1, WIDTH]));
+    let scale = graph.create_named_value("scale", DataType::Float32, static_shape([WIDTH]));
+    let y = graph.create_named_value("y", DataType::Float32, static_shape([1, WIDTH]));
+    graph.add_input(x);
+    graph.add_output(y);
+    graph.set_initializer(
+        scale,
+        WeightRef::Inline(
+            TensorData::from_raw(
+                DataType::Float32,
+                vec![WIDTH],
+                1.0_f32.to_le_bytes().repeat(WIDTH),
+            )
+            .into(),
+        ),
+    );
+    let mut node = Node::new(
+        NodeId(0),
+        "RMSNormalization",
+        vec![Some(x), Some(scale)],
+        vec![y],
+    );
+    node.attributes
+        .insert("epsilon".into(), Attribute::Float(0.));
+    graph.insert_node(node);
+    let builder = || {
+        InferenceSession::builder()
+            .model_graph(graph.clone(), Default::default())
+            .option("optimization", "none")
+            .option("opset_conversion", "none")
+    };
+    let mut cpu = builder().device(DevicePreference::Cpu).build()?;
+    let mut rocm = builder()
+        .device(DevicePreference::Explicit {
+            device_type: DeviceType::Rocm,
+            index: 0,
+        })
+        .build()?;
+    assert!(rocm.execution_provider_fallback_report().is_none());
+    assert_eq!(
+        rocm.graph().nodes().values().next().unwrap().op_type,
+        PLUGIN_FUSED_OP
+    );
+
+    let small = 3. * 2.0_f32.powi(-76); // Square rounds to one subnormal unit.
+    let large = 2.0_f32.powi(-75); // Square is a halfway tie that rounds to zero.
+    for (name, stride) in [("half blocks", 128), ("striped blocks", 64)] {
+        let values = std::array::from_fn::<_, WIDTH, _>(|i| {
+            if (i / stride).is_multiple_of(2) {
+                small
+            } else {
+                large
+            }
+        });
+        let x = Tensor::from_f32(&[1, WIDTH], &values)?;
+        // Force the reference Mul boundary, then evaluate ReduceMean, Sqrt and Div.
+        let squares = values.map(|v| v * v);
+        let mean = squares.iter().sum::<f32>() / WIDTH as f32;
+        assert_eq!(mean.to_bits(), 0, "{name}");
+        let reference = values.map(|v| v / mean.sqrt());
+        let cpu_y = cpu.run(&[("x", &x)])?[0].to_vec_f32();
+        let actual = rocm.run(&[("x", &x)])?[0].to_vec_f32();
+        let cpu_finite = cpu_y.iter().filter(|v| v.is_finite()).count();
+        let gpu_finite = actual.iter().filter(|v| v.is_finite()).count();
+        eprintln!(
+            "{name}: Native CPU finite={cpu_finite}/{WIDTH}, ROCm finite={gpu_finite}/{WIDTH}"
+        );
+        assert_eq!(actual.len(), WIDTH);
+        assert!(
+            actual.iter().zip(reference).all(|(&got, want)| got == want),
+            "{name}: ROCm output differs from expanded FLOAT stash; finite={gpu_finite}/{WIDTH}, first={:?}",
+            actual.first()
+        );
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires ROCm/HIPRTC and the AMD GPU plugin cdylib built in the same Cargo profile"]
 fn verified_q8_get_rows_reuses_initializer_and_checks_indices()
 -> Result<(), Box<dyn std::error::Error>> {
     use nxrt_ir::dequantize_packed::Format;
