@@ -996,7 +996,7 @@ search.update(peer_wait_us=1500, max_candidates=6,
 ```
 
 `peer_wait_us` takes a positive number of microseconds up to 65535.
-It requires `decode_guard` and a concurrent scenario. The new candidate
+It requires `decode_guard` and a `Concurrent` or `Offset` scenario. The candidate
 keeps one guarded model and all its peers on whole Drift decode. Peers
 register their committed Native stream before prompt preparation and
 release it on completion, cancellation or error. The guarded request
@@ -1037,6 +1037,84 @@ used the alternate for all 30 overlapping prompts and none of the 20
 isolated prompts. Including startup, 2232 ANE calls staged zero input
 bytes. One final isolated request had a 10.65 ms gap despite the group
 median passing the target.
+
+#### Choosing a wait for closely spaced arrivals
+
+Start with the 1500 µs example above, 20 CPU cores, three trials per
+scenario and the direct 128-row path. The following adds two delays
+between clients and compares two more wait windows.
+
+```python
+search.update(max_candidates=8, peer_wait_candidates_us=[500, 4000])
+search["arrival_mix"].extend(
+    {"schedule": {"Offset": {"first": 0, "delay_us": us}}, "weight": 1}
+    for us in (700, 2400)
+)
+large.pop("max_decode_gap_ms", None)
+large.update(max_first_token_ms=75, max_observed_decode_gap_ms=10)
+```
+
+`Offset` releases the zero-based `first` model at round start. It releases
+all other clients together after the specified delay, independent of
+prefill completion. Each follower's latency clock starts at release.
+Round time includes the delay. Both delay and wait use positive integer
+microseconds up to 65535. Scheduling can overshoot, so inspect
+`followers_released_us` in the trial log and `guard_alternate` on the
+guarded request. Only the probe delays the clients. The HTTP server
+observes real arrivals and applies the selected wait.
+
+Each distinct wait adds one guarded candidate before tile and staging
+alternatives. Values must be unique across `peer_wait_us` and
+`peer_wait_candidates_us`. Either field can be used alone. The
+immediate guard remains in the comparison. Only the winning window
+is exported to the server.
+
+On M5 Ultra, the 500 µs wait missed all six delayed arrivals. The
+1500 µs wait caught all three at 700 µs and missed all three at
+2400 µs. For that longer delay, actual release was 3009 µs at the
+median and the large model peaked at 13.27 ms between predictions.
+Whole Drift and the immediate guard also exceeded the latency limits.
+Two configurations changed the large model's prediction at step 34.
+
+The 4000 µs candidate caught all delayed arrivals and scored 622.20
+weighted ms versus 689.93 ms for static mixed placement. After reopening,
+the largest measured gap across all five schedules was 6.75 ms.
+Use the exported plan and the earlier 1500 µs plan for an HTTP replay.
+Confirm the plans differ only in the wait. Run ten pairs for each
+schedule in the listed order, with 96 large-model predictions and five
+small-model predictions. Start the small client first for both offsets,
+delay the large client relative to the small request's monotonic start
+and record both actual start times. Client start separation includes
+scheduling jitter and can differ from server arrival separation.
+
+Launch with waits in the order 1500, 4000, 4000, 1500 µs. Pool the
+last eight pairs per group and launch for medians. Count switches and
+peak gaps over all pairs including the first two. The two exported
+plans differed only in the wait. All 400 texts matched the prior
+128-row reference for the same prompts. All launches staged zero ANE
+input bytes.
+
+| Wait, µs | Isolated small first text, ms | Host switches at 700 µs | Host switches at 2400 µs | Peak large gap at 2400 µs, ms | Median pair at 2400 µs, ms |
+|---:|---:|---:|---:|---:|---:|
+| 1500 | 67.71 | 20/20 | 14/20 | 13.41 | 579.80 |
+| 4000 | 70.86 | 20/20 | 20/20 | 6.83 | 579.79 |
+
+The longer offset produced a median client separation near 2.99 ms.
+Every missed switch there had a gap above 10 ms. The HTTP worker
+registers peers before prompt preparation and checks for overlap at
+prefill. The probe starts from prepared tokens, so its switch frequency
+need not match HTTP. The longer window protected peer latency at a cost
+of 3.15 ms to isolated small requests in this replay. Choose traffic
+weights and latency limits for the deployment before calibrating.
+
+For the opposite order add another scenario with `first=1`,
+`delay_us=60000` and weight 1. The immediate guard samples whether
+a peer is inside a decode forward. Sampling between forwards missed
+one of three switches in this replay and the peak reached 13.33 ms.
+The 4000 µs plan won again at 619.82 weighted ms against 665.74 ms
+for static mixed placement. Its export matched the five-scenario plan
+byte for byte. Reopened validation peaked at 6.89 ms across six
+schedules, including 6.82 ms for the reverse offset.
 
 #### Host projections during ANE prefill
 

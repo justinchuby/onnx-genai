@@ -10,7 +10,11 @@ use serde_json::json;
 use std::{
     num::{NonZeroU64, NonZeroUsize},
     path::{Path, PathBuf},
-    sync::{Arc, mpsc},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    },
     time::Instant,
 };
 
@@ -58,6 +62,10 @@ struct DriftSearch {
     /// Compare a bounded wait for concurrent arrivals with the immediate guard.
     #[cfg(feature = "ane")]
     peer_wait_us: Option<std::num::NonZeroU16>,
+    /// Additional bounded waits to compare under the same arrival mix.
+    #[cfg(feature = "ane")]
+    #[serde(default)]
+    peer_wait_candidates_us: Vec<std::num::NonZeroU16>,
     /// Use the all-Drift candidate as the exact reference and disqualify
     /// mismatching placements without suppressing execution errors.
     #[serde(default)]
@@ -177,14 +185,18 @@ impl Config {
         if let Some(mix) = self.arrival_mix() {
             validate_mix(mix, search.arrival_after_prefill)?;
         }
-        for i in self.schedules().into_iter().filter_map(|s| match s {
-            Schedule::DuringDecode(i) => Some(i),
-            _ => None,
-        }) {
-            ensure!(
-                self.models.len() > 1 && self.models.get(i).is_some_and(|m| m.decode_steps > 0),
-                "arrival_after_prefill or DuringDecode needs a valid zero-based model index, positive decode_steps and another client, got {i}"
-            );
+        for schedule in self.schedules() {
+            match schedule {
+                Schedule::Offset { first, .. } => ensure!(
+                    self.models.len() > 1 && first < self.models.len(),
+                    "Offset needs a valid zero-based first model and another client, got {first}"
+                ),
+                Schedule::DuringDecode(i) => ensure!(
+                    self.models.len() > 1 && self.models.get(i).is_some_and(|m| m.decode_steps > 0),
+                    "arrival_after_prefill or DuringDecode needs a valid zero-based model index, positive decode_steps and another client, got {i}"
+                ),
+                _ => {}
+            }
         }
         ensure!(
             !search.eligible.is_empty(),
@@ -259,14 +271,26 @@ impl Config {
             plans.push(guarded);
         }
         #[cfg(feature = "ane")]
-        if let Some(us) = search.peer_wait_us {
+        for us in search
+            .peer_wait_us
+            .into_iter()
+            .chain(search.peer_wait_candidates_us.iter().copied())
+        {
             ensure!(
-                search.decode_guard.is_some() && self.schedules().contains(&Schedule::Concurrent),
-                "peer_wait_us needs decode_guard and Concurrent in arrival_mix to measure the cost of waiting"
+                !plans.iter().any(|p| p.peer_wait_us == Some(us)),
+                "duplicate peer wait {us} us. Provide unique values across peer_wait_us and peer_wait_candidates_us"
+            );
+            ensure!(
+                search.decode_guard.is_some()
+                    && self
+                        .schedules()
+                        .iter()
+                        .any(|s| matches!(s, Schedule::Concurrent | Schedule::Offset { .. })),
+                "peer_wait_us needs decode_guard and Concurrent or Offset in arrival_mix to measure the cost of waiting"
             );
             ensure!(
                 plans.len() < search.max_candidates.get(),
-                "peer_wait_us exceeds max_candidates. Raise the limit or omit peer_wait_us"
+                "peer_wait_us exceeds max_candidates. Raise the limit or remove a wait candidate"
             );
             let mut candidate = plans
                 .iter()
@@ -413,6 +437,8 @@ struct Ready {
 
 #[derive(serde::Serialize)]
 struct Measure {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    guard_alternate: Option<bool>,
     queue_ms: f64,
     prefill_ms: f64,
     handoff_ms: f64,
@@ -438,12 +464,37 @@ struct Worker {
 
 enum Replay {
     Fixed,
-    Guard,
+    Guard(Arc<AtomicUsize>),
+    DecodePeer(Arc<AtomicUsize>),
     Peer(Arc<nxrt_engine::native_decode::PrefillLoad>),
     Wait(
         Arc<nxrt_engine::native_decode::PrefillLoad>,
         std::num::NonZeroU16,
     ),
+}
+
+impl Replay {
+    fn primary_prefill(&self, alternate: bool) -> bool {
+        match self {
+            Self::Guard(active) => !alternate && active.load(Ordering::Relaxed) == 0,
+            Self::Wait(load, us) => !alternate && !load.wait_for_peer(*us),
+            Self::Fixed | Self::Peer(_) | Self::DecodePeer(_) => false,
+        }
+    }
+
+    // An offset can release the guarded client after a fast peer has
+    // already entered decode. Sample actual forwards as in the HTTP guard.
+    fn forward<T>(&self, step: usize, run: impl FnOnce() -> T) -> T {
+        if let Self::DecodePeer(active) = self
+            && step > 0
+        {
+            active.fetch_add(1, Ordering::Relaxed);
+            let result = run();
+            active.fetch_sub(1, Ordering::Relaxed);
+            return result;
+        }
+        run()
+    }
 }
 
 fn serve(
@@ -589,11 +640,7 @@ fn serve(
         let mut prefill_ms = 0.;
         let mut predicted = Vec::new();
         let before = Instant::now();
-        let primary_prefill = match &replay {
-            Replay::Guard => !alternate,
-            Replay::Wait(load, us) => !alternate && !load.wait_for_peer(*us),
-            Replay::Fixed | Replay::Peer(_) => false,
-        };
+        let primary_prefill = replay.primary_prefill(alternate);
         let mut last_token = before;
         let mut worst_gap_ms = 0f64;
         for step in 0..=model.decode_steps {
@@ -607,7 +654,7 @@ fn serve(
             } else {
                 decode.as_deref_mut().unwrap_or(&mut *native)
             };
-            let logits = active.decode_next_logits(input, past)?;
+            let logits = replay.forward(step, || active.decode_next_logits(input, past))?;
             past += input.len();
             let row = logits.iter().next_back().context("no logits returned")?;
             ensure!(
@@ -652,6 +699,8 @@ fn serve(
         drop(active_peer);
         if results
             .send(Ok(Event::Finished(Measure {
+                guard_alternate: matches!(replay, Replay::Guard(_) | Replay::Wait(..))
+                    .then_some(!primary_prefill),
                 queue_ms: before.duration_since(arrival).as_secs_f64() * 1000.,
                 prefill_ms,
                 handoff_ms,
@@ -719,6 +768,7 @@ struct Arrival {
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, serde::Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 enum Schedule {
     // Independent requests with no overlap or inherited queue time.
     Isolated,
@@ -727,6 +777,11 @@ enum Schedule {
     // Keep prefill single-flight while earlier decoders continue autoregressively.
     Staggered,
     DuringDecode(usize),
+    // One request leads by wall time, independent of prefill completion.
+    Offset {
+        first: usize,
+        delay_us: std::num::NonZeroU16,
+    },
 }
 fn validate_mix(mix: &[Arrival], leader: Option<usize>) -> anyhow::Result<()> {
     ensure!(
@@ -737,9 +792,12 @@ fn validate_mix(mix: &[Arrival], leader: Option<usize>) -> anyhow::Result<()> {
         ensure!(
             matches!(
                 a.schedule,
-                Schedule::Isolated | Schedule::Concurrent | Schedule::DuringDecode(_)
+                Schedule::Isolated
+                    | Schedule::Concurrent
+                    | Schedule::DuringDecode(_)
+                    | Schedule::Offset { .. }
             ) && !mix[..i].iter().any(|b| b.schedule == a.schedule),
-            "arrival_mix[{i}] needs a unique Isolated, Concurrent or DuringDecode scenario, got {:?}",
+            "arrival_mix[{i}] needs a unique Isolated, Concurrent, Offset or DuringDecode scenario, got {:?}",
             a.schedule
         );
     }
@@ -782,7 +840,12 @@ fn trial(
 ) -> anyhow::Result<(f64, Vec<Measure>)> {
     let mut measurements = Vec::with_capacity(workers.len());
     let start = Instant::now();
-    let leader = if let Schedule::DuringDecode(index) = schedule {
+    let leader = match schedule {
+        Schedule::DuringDecode(i) | Schedule::Offset { first: i, .. } => Some(i),
+        _ => None,
+    };
+    let after_prefill = matches!(schedule, Schedule::DuringDecode(_));
+    if let Some(index) = leader {
         let first = workers
             .get(index)
             .context("missing leading decoder in arrival replay")?;
@@ -790,11 +853,13 @@ fn trial(
             arrival: start,
             alternate: false,
         })?;
-        first.prefilled()?;
-        Some(index)
-    } else {
-        None
-    };
+        if let Schedule::Offset { delay_us, .. } = schedule {
+            let delay = std::time::Duration::from_micros(u64::from(delay_us.get()));
+            std::thread::sleep(delay.saturating_sub(start.elapsed()));
+        } else {
+            first.prefilled()?;
+        }
+    }
     // Waiting for the leader is outside the later clients' request clocks.
     let arrival = if leader.is_some() {
         Instant::now()
@@ -807,7 +872,7 @@ fn trial(
             continue;
         }
         worker.start.send(Start {
-            alternate: leader.is_some() || schedule == Schedule::Serial,
+            alternate: after_prefill || schedule == Schedule::Serial,
             arrival: if schedule == Schedule::Isolated {
                 Instant::now()
             } else {
@@ -823,12 +888,13 @@ fn trial(
     }
     if !serial {
         for (i, worker) in workers.iter().enumerate() {
-            if schedule != Schedule::Staggered && Some(i) != leader {
+            if schedule != Schedule::Staggered && !(after_prefill && Some(i) == leader) {
                 worker.prefilled()?
             }
             measurements.push(worker.finished()?);
         }
     }
+    let release_us = leader.map(|_| arrival.duration_since(start).as_micros() as u64);
     let wall_ms = start.elapsed().as_secs_f64() * 1000.;
     if reference.is_empty() {
         reference.extend(measurements.iter().map(|r| r.predicted.clone()));
@@ -851,7 +917,7 @@ fn trial(
     }
     println!(
         "{}",
-        json!({"phase":phase,"round":round,"schedule":schedule,"wall_ms":wall_ms,"requests":measurements})
+        json!({"phase":phase,"round":round,"schedule":schedule,"followers_released_us":release_us,"wall_ms":wall_ms,"requests":measurements})
     );
     Ok((wall_ms, measurements))
 }
@@ -1341,6 +1407,7 @@ fn with_workers<T>(
     std::thread::scope(|scope| {
         let mut workers = vec![];
         let load = Arc::new(nxrt_engine::native_decode::PrefillLoad::default());
+        let active = Arc::new(AtomicUsize::new(0));
         for (i, model) in config.models.iter().enumerate() {
             let library = config
                 .drift_search
@@ -1353,7 +1420,8 @@ fn with_workers<T>(
             let replay = match (drift.decode_guard == Some(i), drift.peer_wait_us) {
                 (true, Some(us)) => Replay::Wait(load.clone(), us),
                 (false, Some(_)) => Replay::Peer(load.clone()),
-                (true, None) => Replay::Guard,
+                (true, None) => Replay::Guard(active.clone()),
+                (false, None) if drift.decode_guard.is_some() => Replay::DecodePeer(active.clone()),
                 (false, None) => Replay::Fixed,
             };
             scope.spawn(move || {
@@ -1562,6 +1630,7 @@ mod tests {
         let slot = (42, NonZeroUsize::MIN);
         let slots = vec![vec![slot, (43, NonZeroUsize::MIN)], vec![slot], vec![]];
         let response = |queue_ms, prefill_ms, handoff_ms, decode_ms| Measure {
+            guard_alternate: None,
             queue_ms,
             prefill_ms,
             handoff_ms,
@@ -1705,6 +1774,8 @@ mod tests {
                 decode_guard: None,
                 #[cfg(feature = "ane")]
                 peer_wait_us: None,
+                #[cfg(feature = "ane")]
+                peer_wait_candidates_us: vec![],
                 whole_reference: false,
                 #[cfg(feature = "ane")]
                 adaptive_prefill: vec![],
@@ -1779,6 +1850,32 @@ mod tests {
             let mut waiting = extra.clone();
             waiting.peer_wait_us = std::num::NonZeroU16::new(1500);
             assert!(variants.contains(&waiting));
+            let mut sweep = window.clone();
+            let additional = std::num::NonZeroU16::new(3000).unwrap();
+            sweep.drift_search.as_mut().unwrap().peer_wait_candidates_us = vec![additional];
+            assert!(
+                sweep
+                    .placements()
+                    .unwrap_err()
+                    .to_string()
+                    .contains("max_candidates")
+            );
+            sweep.drift_search.as_mut().unwrap().max_candidates = NonZeroUsize::new(11).unwrap();
+            waiting.peer_wait_us = Some(additional);
+            assert!(sweep.placements().unwrap().contains(&waiting));
+            sweep
+                .drift_search
+                .as_mut()
+                .unwrap()
+                .peer_wait_candidates_us
+                .push(additional);
+            assert!(
+                sweep
+                    .placements()
+                    .unwrap_err()
+                    .to_string()
+                    .contains("duplicate peer wait")
+            );
             window.drift_search.as_mut().unwrap().decode_guard = None;
             assert!(window.placements().is_err());
             guarded
@@ -1895,6 +1992,24 @@ mod tests {
             weight: std::num::NonZeroU32::MIN,
         }]);
         assert!(config.placements().is_err());
+        let mix = config
+            .drift_search
+            .as_mut()
+            .unwrap()
+            .arrival_mix
+            .as_mut()
+            .unwrap();
+        mix[0].schedule = Schedule::Offset {
+            first: 3,
+            delay_us: std::num::NonZeroU16::MIN,
+        };
+        assert!(
+            config
+                .placements()
+                .unwrap_err()
+                .to_string()
+                .contains("Offset")
+        );
         config.drift_search.as_mut().unwrap().arrival_mix = None;
         config.models[0].max_decode_gap_ms = NonZeroU64::new(10);
         assert!(config.placements().is_err());
@@ -1981,6 +2096,7 @@ mod tests {
                 tx.send((i, arrival, Instant::now())).unwrap();
                 events
                     .send(Ok(Event::Finished(Measure {
+                        guard_alternate: None,
                         queue_ms: 0.,
                         prefill_ms: 1.,
                         handoff_ms: 0.,
@@ -2005,6 +2121,7 @@ mod tests {
         let mut samples = LatencySamples::default();
         for worst_gap_ms in [9., 20., 3., 7.] {
             samples.record(&Measure {
+                guard_alternate: None,
                 queue_ms: 2.,
                 prefill_ms: 12.,
                 handoff_ms: 3.,
@@ -2032,6 +2149,34 @@ mod tests {
 
     #[test]
     fn replay_releases_followers_after_prefill_and_keeps_model_order() -> anyhow::Result<()> {
+        check_release(Schedule::DuringDecode(1))
+    }
+
+    #[test]
+    fn immediate_guard_samples_only_in_flight_peer_decode() {
+        let active = Arc::new(AtomicUsize::new(0));
+        let guard = Replay::Guard(active.clone());
+        let peer = Replay::DecodePeer(active);
+        assert!(peer.forward(0, || guard.primary_prefill(false)));
+        let result = peer.forward(1, || {
+            assert!(!guard.primary_prefill(false));
+            peer.forward(2, || assert!(!guard.primary_prefill(false)));
+            assert!(!guard.primary_prefill(false));
+            Err::<(), _>("failed forward")
+        });
+        assert!(result.is_err());
+        assert!(guard.primary_prefill(false));
+        assert!(!guard.primary_prefill(true));
+    }
+
+    #[test]
+    fn offset_releases_peers_before_prefill_without_forcing_the_alternate() -> anyhow::Result<()> {
+        let offset = |delay| json!({"Offset":{"first":1,"delay_us":delay}});
+        assert!(serde_json::from_value::<Schedule>(offset(0)).is_err());
+        check_release(serde_json::from_value(offset(500))?)
+    }
+
+    fn check_release(schedule: Schedule) -> anyhow::Result<()> {
         let mut workers = vec![];
         let mut channels = vec![];
         for _ in 0..3 {
@@ -2047,13 +2192,7 @@ mod tests {
         }
         let handle = std::thread::spawn(move || {
             let mut reference = vec![];
-            trial(
-                &workers,
-                Schedule::DuringDecode(1),
-                "test",
-                0,
-                &mut reference,
-            )?;
+            trial(&workers, schedule, "test", 0, &mut reference)?;
             Ok::<_, anyhow::Error>(reference)
         });
         let receive = |i: usize| {
@@ -2063,24 +2202,30 @@ mod tests {
         };
         let start = receive(1)?;
         assert!(!start.alternate);
-        assert!(matches!(
-            channels[0].0.try_recv(),
-            Err(mpsc::TryRecvError::Empty)
-        ));
-        let release = Instant::now();
-        channels[1].1.send(Ok(Event::Prefilled))?;
+        let after_prefill = matches!(schedule, Schedule::DuringDecode(_));
+        let earliest = if let Schedule::Offset { delay_us, .. } = schedule {
+            start.arrival + std::time::Duration::from_micros(u64::from(delay_us.get()))
+        } else {
+            assert!(matches!(
+                channels[0].0.try_recv(),
+                Err(mpsc::TryRecvError::Empty)
+            ));
+            let release = Instant::now();
+            channels[1].1.send(Ok(Event::Prefilled))?;
+            release
+        };
         let arrival = receive(0)?;
-        assert!(
-            arrival.alternate && arrival.arrival >= release && arrival.arrival >= start.arrival
-        );
+        assert!(arrival.arrival >= earliest);
+        assert_eq!(arrival.alternate, after_prefill);
         let other = receive(2)?;
-        assert!(other.alternate);
+        assert_eq!(other.alternate, after_prefill);
         assert_eq!(arrival.arrival, other.arrival);
         for i in [2, 0, 1] {
-            if i != 1 {
+            if i != 1 || !after_prefill {
                 channels[i].1.send(Ok(Event::Prefilled))?;
             }
             channels[i].1.send(Ok(Event::Finished(Measure {
+                guard_alternate: None,
                 queue_ms: 0.,
                 prefill_ms: 2.,
                 handoff_ms: 0.,
@@ -2100,6 +2245,7 @@ mod tests {
         let (tx, results) = mpsc::channel();
         tx.send(Ok(Event::Prefilled)).unwrap();
         tx.send(Ok(Event::Finished(Measure {
+            guard_alternate: None,
             queue_ms: 0.,
             prefill_ms: 1.,
             handoff_ms: 0.,
