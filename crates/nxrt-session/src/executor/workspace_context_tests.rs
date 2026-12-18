@@ -623,7 +623,12 @@ fn cpu_three_node_runs_share_one_checkout_and_warm_calls_keep_the_original_grant
     assert_eq!(first.len(), 1);
     let physical_bytes = first[0].physical_bytes.unwrap();
     assert!(physical_bytes > 0);
-    assert_eq!(books.used(Tier::Host), physical_bytes);
+    // The same authority also funds derived weights kept by the compiled
+    // kernels. Trimming the pool should release only the workspace backing.
+    let first_total = books.used(Tier::Host);
+    let retained_bytes = first_total
+        .checked_sub(physical_bytes)
+        .expect("Host authority includes the checkout's physical bytes");
     let issuer = books.callbacks();
     for iteration in 1..=64 {
         run(&mut executor);
@@ -648,7 +653,7 @@ fn cpu_three_node_runs_share_one_checkout_and_warm_calls_keep_the_original_grant
     // The completed owner is in the actual CPU pool, available to pressure,
     // rather than hidden in an executor lane with an invented capability.
     pool.trim_idle(u64::MAX).unwrap();
-    assert_eq!(books.used(Tier::Host), 0);
+    assert_eq!(books.used(Tier::Host), retained_bytes);
     assert!(manager.snapshot().unwrap().allocations.is_empty());
     let after_trim = books.callbacks();
     assert!(after_trim.1 > issuer.1);
@@ -663,8 +668,9 @@ fn cpu_three_node_runs_share_one_checkout_and_warm_calls_keep_the_original_grant
     let second = manager.snapshot().unwrap().allocations;
     assert_eq!(second.len(), 1);
     assert_ne!(second[0].identity, first[0].identity);
-    assert_eq!(books.used(Tier::Host), physical_bytes);
+    assert_eq!(books.used(Tier::Host), first_total);
     drop(executor);
+    assert_eq!(books.used(Tier::Host), physical_bytes);
     pool.trim_idle(u64::MAX).unwrap();
     assert_eq!(books.used(Tier::Host), 0);
     assert_eq!(manager.process_used(Tier::Host), 0);
