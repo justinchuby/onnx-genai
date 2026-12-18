@@ -22,10 +22,11 @@ enum Backend {
     Extended(Arc<TokenizerPipeline>),
 }
 
+#[derive(Clone)]
 struct Upstream {
     tokenizer: hf_tokenizers::Tokenizer,
     // The engine inspects the decoder to plan incremental publication.
-    decoder: Option<DecoderWrapper>,
+    decoder: Option<Arc<DecoderWrapper>>,
     added: ahash::AHashMap<u32, AddedToken>,
     // Keep the original component dialect for portable identity and grammar tools.
     // The model, including its vocabulary and merges, lives in the encoder alone.
@@ -75,16 +76,18 @@ fn dense_model(model: &Value) -> bool {
     }
 }
 
-fn extended_stage(stage: &Value, raw_grammar: bool) -> bool {
+fn extended_stage(stage: &Value, legacy: bool, raw_grammar: bool) -> bool {
     // The grammar encoder must be able to turn off every automatic prefix.
     // Request-controlled regular expressions also require the loaded program's
     // budget and cancellation hooks. Recompiling a second matcher is unsafe.
     match stage["type"].as_str() {
-        Some("Prepend") => raw_grammar,
+        Some("Prepend") => legacy && raw_grammar,
         Some("ByteLevel") => raw_grammar && stage["add_prefix_space"] != false,
         Some("Metaspace") => {
             stage["replace_space"] == false || (raw_grammar && stage["prepend_scheme"] != "never")
         }
+        // The legacy engine treats an empty literal as a zero-width match.
+        Some("Replace" | "Split") if legacy && stage["pattern"]["String"] == "" => true,
         Some("Replace") => stage["pattern"].get("Regex").is_some(),
         Some("Split") => {
             use bitcannon::regexes::{CL100K, GPT2, KIMI_K2, O200K, TEKKEN};
@@ -101,9 +104,12 @@ fn extended_stage(stage: &Value, raw_grammar: bool) -> bool {
             })
         }
         Some("Sequence") => ["normalizers", "pretokenizers"].iter().any(|key| {
-            stage[*key]
-                .as_array()
-                .is_some_and(|items| items.iter().any(|s| extended_stage(s, raw_grammar)))
+            stage[*key].as_array().is_some_and(|items| {
+                items.iter().any(|s| {
+                    (*key == "pretokenizers" && s["type"] == "Sequence")
+                        || extended_stage(s, legacy, raw_grammar)
+                })
+            })
         }),
         _ => false,
     }
@@ -228,10 +234,13 @@ impl TokenizerProgram {
         let facts = byte_decoder_info(decoder.as_ref());
         // Only byte grammars need a prefix-free encoder. A plain Metaspace
         // tokenizer can keep the upstream immutable prefix stage.
-        if ["normalizer", "pre_tokenizer"]
-            .iter()
-            .any(|key| extended_stage(&doc[*key], facts.byte_level || facts.byte_fallback))
-        {
+        if ["normalizer", "pre_tokenizer"].iter().any(|key| {
+            extended_stage(
+                &doc[*key],
+                doc["version"] != "2.0",
+                facts.byte_level || facts.byte_fallback,
+            )
+        }) {
             drop(doc);
             return Self::extended(source);
         }
@@ -255,6 +264,22 @@ impl TokenizerProgram {
                 return Self::extended(source);
             }
             Err(error) => return Err(error.into()),
+        }
+        // 1.0 stores segment IDs as u8 and narrows template IDs unchecked.
+        // Check the flattened template so legacy and canonical pieces agree.
+        if let Some(id) = ["single", "pair"]
+            .into_iter()
+            .filter_map(|key| input["post_processor"][key].as_array())
+            .flatten()
+            .filter_map(|piece| piece.get("type_id"))
+            .chain(input["padding"].get("pad_type_id"))
+            .find(|id| !matches!(id.as_u64(), Some(0..=255)))
+        {
+            if doc["version"] == "2.0" {
+                return Err(format!("tokenizer type_id {id} is outside 0..=255; export a template and padding with byte-sized segment IDs or supply the legacy tokenizer JSON").into());
+            }
+            drop(input);
+            return Self::extended(source);
         }
         if input["model"]["byte_level"] == true
             && input["model"]["vocab"].as_object().is_some_and(|tokens| {
@@ -290,7 +315,7 @@ impl TokenizerProgram {
         Ok(Self {
             backend: Backend::Upstream(Arc::new(Upstream {
                 tokenizer,
-                decoder,
+                decoder: decoder.map(Arc::new),
                 added,
                 components: doc,
             })),
@@ -337,7 +362,7 @@ impl TokenizerProgram {
 
     pub fn get_decoder(&self) -> Option<&DecoderWrapper> {
         match &self.backend {
-            Backend::Upstream(p) => p.decoder.as_ref(),
+            Backend::Upstream(p) => p.decoder.as_deref(),
             Backend::Extended(p) => p.get_decoder(),
         }
     }
@@ -442,9 +467,10 @@ impl TokenizerProgram {
     }
 
     pub fn into_raw_encoder(mut self) -> tokenizers::Result<Self> {
-        if let Backend::Extended(program) = &mut self.backend {
-            prepare_raw_program(Arc::make_mut(program))
-                .map_err(anyhow::Error::into_boxed_dyn_error)?;
+        match &mut self.backend {
+            Backend::Extended(program) => prepare_raw_program(Arc::make_mut(program))
+                .map_err(anyhow::Error::into_boxed_dyn_error)?,
+            Backend::Upstream(program) => prepare_raw_upstream(program)?,
         }
         Ok(self)
     }
@@ -541,6 +567,47 @@ impl Upstream {
         })?;
         Ok(Encoding::Upstream(row))
     }
+}
+
+// In canonical JSON, ByteLevel and Metaspace prefixes live outside
+// pre_tokenizer. The 1.0 pipeline is immutable. Rebuild only the encoder
+// whose prefix actually changes, sharing the admitted decoder and ID inventory.
+fn prepare_raw_upstream(program: &mut Arc<Upstream>) -> tokenizers::Result<()> {
+    fn remove_prepend(stage: &mut Value) {
+        match stage["type"].as_str() {
+            Some("Prepend") => *stage = Value::Null,
+            Some("Sequence") => {
+                if let Some(items) = stage["normalizers"].as_array_mut() {
+                    items.iter_mut().for_each(remove_prepend);
+                    items.retain(|s| !s.is_null());
+                }
+            }
+            _ => {}
+        }
+    }
+    let doc = &program.components;
+    if doc["version"] != "2.0" {
+        return Ok(());
+    }
+    let mut normalizer = doc["normalizer"].clone();
+    remove_prepend(&mut normalizer);
+    let mut piece = doc["piece_normalizer"].clone();
+    match piece["type"].as_str() {
+        Some("PrefixSpace") => piece = Value::Null,
+        Some("Metaspace") => piece["prepend"] = "never".into(),
+        _ => {}
+    }
+    if normalizer == doc["normalizer"] && piece == doc["piece_normalizer"] {
+        return Ok(());
+    }
+    let mut input: Value = serde_json::from_str(&hf_tokenizers::to_json(&program.tokenizer)?)?;
+    input["normalizer"] = normalizer;
+    input["piece_normalizer"] = piece;
+    let raw = Arc::make_mut(program);
+    raw.tokenizer = hf_tokenizers::from_json(&serde_json::to_string(&input)?)?;
+    raw.components["normalizer"] = input["normalizer"].take();
+    raw.components["piece_normalizer"] = input["piece_normalizer"].take();
+    Ok(())
 }
 
 fn prepare_raw_program(hft: &mut TokenizerPipeline) -> anyhow::Result<()> {

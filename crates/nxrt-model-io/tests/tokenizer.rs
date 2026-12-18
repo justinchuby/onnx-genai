@@ -125,3 +125,74 @@ fn canonical_decoder_sequence_round_trips_without_legacy_fields() {
     let exported = serde_json::to_value(model.inner()).unwrap();
     assert_eq!(exported["decoder"], doc["decoder"]);
 }
+
+#[test]
+fn raw_grammar_clears_canonical_prefixes_only_for_its_own_encoder() {
+    use serde_json::json;
+    for (stage, space) in [
+        (json!({"type":"PrefixSpace"}), "Ġ"),
+        (
+            json!({"type":"Metaspace", "replacement":"▁", "prepend":"always", "whitespace_match":"only_space"}),
+            "▁",
+        ),
+    ] {
+        let mut doc = json!({
+            "version":"1.0", "model":{"type":"BPE","vocab":{(space):0,"a":1},"merges":[]},
+            "decoder":{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false}
+        });
+        hf_tokenizers::canonicalize_value(&mut doc).unwrap();
+        doc["model"]["byte_level"] = json!(space == "Ġ");
+        doc["piece_normalizer"] = stage;
+        let program =
+            nxrt_model_io::TokenizerProgram::from_bytes(serde_json::to_vec(&doc).unwrap()).unwrap();
+        assert!(program.uses_upstream_encoder());
+        assert_eq!(program.encode("a", false).unwrap().get_ids(), [0, 1]);
+        let raw = program.clone().into_raw_encoder().unwrap();
+        assert_eq!(raw.encode("a", false).unwrap().get_ids(), [1], "{space}");
+        assert_eq!(raw.encode(" a", false).unwrap().get_ids(), [0, 1]);
+        assert_eq!(program.encode("a", false).unwrap().get_ids(), [0, 1]);
+        assert_eq!(
+            program.byte_decoder_info().byte_level,
+            raw.byte_decoder_info().byte_level
+        );
+    }
+}
+
+#[test]
+fn pair_template_never_wraps_wide_segment_ids() {
+    let mut doc: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../tests/fixtures/tiny-llm/tokenizer.json"
+    ))
+    .unwrap();
+    doc["post_processor"]["pair"][3]["Sequence"]["type_id"] = 257.into();
+    let load = |doc: &serde_json::Value| {
+        Tokenizer::from_json_bytes(&serde_json::to_vec(doc).unwrap(), "wide type_id")
+    };
+    let model = load(&doc).unwrap();
+    let pair = model.inner().encode_pair("hello", "world", true).unwrap();
+    assert_eq!(pair.type_ids(), [0, 0, 0, 257, 1]);
+    hf_tokenizers::canonicalize_value(&mut doc).unwrap();
+    let error = load(&doc).err().expect("reject lossy canonical type_id");
+    assert!(error.to_string().contains("type_id"), "{error}");
+}
+
+#[test]
+fn legacy_empty_patterns_and_nested_splits_preserve_token_ids() {
+    use serde_json::json;
+    let mut doc = json!({"version":"1.0", "model":{"type":"WordLevel","unk_token":"[UNK]",
+        "vocab":{"[UNK]":0,"a":1,"|a|":2,"b":3}}});
+    let encode = |doc: &serde_json::Value, text: &str| {
+        Tokenizer::from_json_bytes(&serde_json::to_vec(doc).unwrap(), "legacy pattern")
+            .unwrap()
+            .encode(text)
+            .unwrap()
+    };
+    doc["normalizer"] = json!({"type":"Replace","pattern":{"String":""},"content":"|"});
+    assert_eq!(encode(&doc, "a"), [2]);
+    doc["normalizer"] = json!(null);
+    doc["pre_tokenizer"] =
+        json!({"type":"Split","pattern":{"String":""},"behavior":"Isolated","invert":false});
+    assert_eq!(encode(&doc, "ab"), [1, 3]);
+    doc["pre_tokenizer"] = json!({"type":"Sequence","pretokenizers":[{"type":"Sequence","pretokenizers":[{"type":"WhitespaceSplit"}]}]});
+    assert_eq!(encode(&doc, "a b"), [1, 3]);
+}
