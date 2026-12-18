@@ -1795,6 +1795,7 @@ unsafe extern "C" fn compute_execute(
         // *borrowed* for its duration rather than moved out and put back. The
         // recycle is the guard's `Drop`, so it happens on every exit -- the
         // early `return`s below included, and an unwinding kernel too.
+        let mut input_rejected = false;
         let status = with_run_scratch(|scratch| {
             let wide_guard = WideScratchGuard {
                 scratch: &mut state_cache.wide_scratch,
@@ -2927,7 +2928,7 @@ unsafe extern "C" fn compute_execute(
                         all_output_views,
                         nxrt_ep_api::resources::KernelExecutionContext::new(workspace.view(), None),
                     ) {
-                        return fail_status(&format!("Compute: kernel execution failed: {e}"));
+                        return kernel_failure_status(e, &mut input_rejected);
                     }
                     kernel_probe.end();
                     crate::dispatch_probe::count(crate::dispatch_probe::Event::NodeExecuted);
@@ -3472,7 +3473,7 @@ unsafe extern "C" fn compute_execute(
                     *reused = reuse_empty_vec(heap_inputs);
                 }
                 if let Err(e) = exec_result {
-                    return fail_status(&format!("Compute: kernel execution failed: {e}"));
+                    return kernel_failure_status(e, &mut input_rejected);
                 }
                 kernel_probe.end();
                 EXECUTED_NODE_COUNT.fetch_add(1, Ordering::Relaxed);
@@ -3496,6 +3497,7 @@ unsafe extern "C" fn compute_execute(
             ok_status()
         });
         if let Err(error) = workspace_lane.finish() {
+            input_rejected = false;
             if status.is_null() {
                 return fail_status(&error);
             }
@@ -3513,12 +3515,25 @@ unsafe extern "C" fn compute_execute(
             }
             eprintln!("nxrt ep plugin: {error}; original Compute status is preserved");
         }
-        if !status.is_null() {
+        if !status.is_null() && !input_rejected {
             workspace_lane.retire("a previous Compute reported an execution, upload or validation error; inspect the original ORT diagnostic");
         }
         status
     }));
     result.unwrap_or_else(|_| fail_status("Compute: internal panic"))
+}
+
+fn kernel_failure_status(
+    error: nxrt_ep_api::EpError,
+    input_rejected: &mut bool,
+) -> ort::OrtStatusPtr {
+    *input_rejected = matches!(error, nxrt_ep_api::EpError::InvalidTensorData { .. });
+    let message = format!("Compute: kernel execution failed: {error}");
+    if *input_rejected {
+        crate::status::invalid_arg_status(&message)
+    } else {
+        fail_status(&message)
+    }
 }
 
 fn run_kernel_sized(

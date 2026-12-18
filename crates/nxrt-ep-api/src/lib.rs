@@ -205,6 +205,11 @@ mod error {
         #[error("invalid tensor view: {reason}")]
         InvalidTensorView { reason: String },
 
+        /// A bad input value, reported after the kernel's validation has
+        /// completed. This does not replace the invocation stream fence.
+        #[error("invalid tensor data: {reason}")]
+        InvalidTensorData { reason: String },
+
         #[error("EP not initialized")]
         NotInitialized,
 
