@@ -2133,7 +2133,9 @@ fn check_tensor_scatter(
         if let Some(indices) = &starts_tensor {
             inputs.push(("starts", indices));
         }
-        let result = session.run(&inputs)?;
+        let result = session.run(&inputs).with_context(|| {
+            format!("strict TensorScatter mode={mode} rejected valid starts {starts:?}")
+        })?;
         let mut expected = [0.0; 24];
         for (batch, start) in expected_starts.into_iter().enumerate() {
             for head in 0..2 {
@@ -2149,12 +2151,23 @@ fn check_tensor_scatter(
             "TensorScatter {mode} changed the batch, head or sequence layout"
         );
         if starts.is_some() {
-            let invalid = if mode == "linear" { [2, 0] } else { [-1, 0] };
+            let (slot, index) = if mode == "linear" {
+                (1, i64::MAX)
+            } else {
+                (0, -1)
+            };
+            let mut invalid = [0; 2];
+            invalid[slot] = index;
             let invalid = Tensor::from_i64(&[2], &invalid)?;
             let error = session
                 .run(&[("cache", &cache), ("update", &update), ("starts", &invalid)])
                 .unwrap_err();
-            anyhow::ensure!(error.to_string().contains("write_indices[0]"), "{error}");
+            anyhow::ensure!(
+                error
+                    .to_string()
+                    .contains(&format!("write_indices[{slot}]={index}")),
+                "strict TensorScatter mode={mode} lost the offending write index: {error}"
+            );
         }
         println!(
             "PASS: strict TensorScatter mode={mode}, explicit indices={}",
@@ -18647,6 +18660,23 @@ fn strict_provider(
         )?,
         Arc::new(CpuExecutionProvider::new()?),
     )?))
+}
+
+#[test]
+#[ignore = "requires built Drift plugin and native backend libraries"]
+fn strict_tensor_scatter() -> anyhow::Result<()> {
+    let path = PathBuf::from(
+        std::env::var_os("NXRT_ML_DRIFT_TEST_PLUGIN").context("select the built Drift plugin")?,
+    );
+    let device = std::env::var("NXRT_ML_DRIFT_TEST_DEVICE").unwrap_or_else(|_| "metal".into());
+    let provider = strict_provider(&path, &device)?;
+    check_tensor_scatter(|graph| {
+        InferenceSession::builder()
+            .model_graph(graph, Arc::new(Default::default()))
+            .execution_provider(provider.clone())
+            .build()
+            .map_err(anyhow::Error::from)
+    })
 }
 
 #[test]
