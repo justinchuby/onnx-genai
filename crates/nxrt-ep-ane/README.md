@@ -1060,6 +1060,40 @@ the Drift control. The guard used mixed prefill on 30 overlapping
 prompts and zero isolated prompts. Recalibrate before deploying since
 the saved plan uses costs measured before this kernel change.
 
+#### Borrowed attention masks
+
+Accelerate SDPA adds the mask to each score row in place. The Host
+Attention kernel resolves broadcast indexing, padding and the causal
+frontier once per row. It borrows contiguous boolean bytes and aligned
+contiguous FP32 masks. Strided masks still need gathering and narrower
+floating-point inputs still need widening.
+
+The same direct 379-token probe measured 111.61 ms prefill and 12.95 ms
+per decode step with all 35 saved vectors identical to the preceding
+build. There was no measurable direct improvement in that run.
+
+Repeating the six-way 60/20/20 search after both Host changes selected
+the same 1500 µs window plan byte for byte. It scored 617.85 weighted ms
+against 678.17 ms for the static mixed route. Whole Drift and the
+immediate guard exceeded the large-model gap limit. Both candidates
+that placed the large model on Host + ANE changed prediction 34.
+
+Two independent 50-pair HTTP replays with the newly exported plan
+gave the following warm medians in milliseconds. The baseline is
+the four-column projection build above.
+
+| Arrival | Baseline small first text | New small first text | New pair | New large worst text gap |
+|---|---:|---:|---:|---:|
+| During decode | 160.21 | 137.36 / 137.29 | 560.94 / 564.59 | 6.85 / 6.86 |
+| Together, small submitted first | 160.76 | 138.84 / 137.73 | 566.33 / 560.58 | 6.87 / 6.82 |
+| Together, large submitted first | 161.25 | 140.08 / 137.58 | 565.32 / 564.28 | 6.86 / 6.76 |
+
+The small stream started earlier while pair completion showed no
+consistent gain. All 200 texts matched whole Drift. Each launch had
+2232 ANE calls with zero staged input bytes. In each final isolated
+group the maximum large-stream gap reached 10.39 ms despite a median
+below 7 ms. The calibration limit applies to medians.
+
 #### Guard startup cost
 
 The server now exercises the selected alternate at its calibrated row

@@ -87,6 +87,15 @@ pub struct SdpaConfig {
 pub trait AttnBias: Sync {
     fn at(&self, b: usize, head: usize, i: usize, j: usize) -> f32;
 
+    /// Apply one complete key row in place. Adapters may hoist broadcast
+    /// indexing and padding limits out of the inner score loop.
+    #[cfg(any(target_os = "macos", target_os = "ios", test))]
+    fn add_row(&self, b: usize, head: usize, i: usize, row: &mut [f32]) {
+        for (j, score) in row.iter_mut().enumerate() {
+            *score += self.at(b, head, i, j);
+        }
+    }
+
     /// `true` when [`AttnBias::at`] returns `0.0` for every index, letting the
     /// fast paths drop the per-element virtual call entirely.
     fn is_identity(&self) -> bool {
@@ -1638,17 +1647,22 @@ fn sdpa_f32_accelerate(
             // Per-row epilogue: softcap → bias → mask → causal → softmax.
             for i in 0..q_seq {
                 let row = &mut logits[i * kv_seq..i * kv_seq + kv_seq];
-                for (j, s) in row.iter_mut().enumerate() {
-                    let mut val = *s;
-                    if let Some(softcap) = cfg.softcap {
-                        val = softcap * (val / softcap).tanh();
+                if let Some(softcap) = cfg.softcap {
+                    for score in &mut *row {
+                        *score = softcap * (*score / softcap).tanh();
                     }
-                    val += bias.at(b, n, i, j);
-                    val += mask.at(b, i, j);
-                    if cfg.causal && (j as i64) > cfg.past_seq as i64 + i as i64 {
-                        val = cfg.causal_fill;
+                }
+                if !bias.is_identity() {
+                    bias.add_row(b, n, i, row);
+                }
+                if !mask.is_identity() {
+                    for (j, score) in row.iter_mut().enumerate() {
+                        *score += mask.at(b, i, j);
                     }
-                    *s = val;
+                }
+                if cfg.causal {
+                    let end = cfg.past_seq.saturating_add(i).saturating_add(1).min(kv_seq);
+                    row[end..].fill(cfg.causal_fill);
                 }
 
                 softmax_in_place(row, SoftmaxExp::F32);
