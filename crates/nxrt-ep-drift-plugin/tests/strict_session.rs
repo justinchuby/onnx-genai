@@ -3739,6 +3739,57 @@ fn check_symbolic_scaled_matrix_layout(
     Ok(())
 }
 
+fn check_empty_contraction_and_packed_view(
+    build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
+) -> anyhow::Result<()> {
+    use nxrt_ir::Dim::{Static, Symbolic};
+    for dynamic in [false, true] {
+        let mut graph = Graph::new();
+        graph.set_opset_import("", 18);
+        let k = if dynamic {
+            Symbolic(graph.intern_symbol("contraction"))
+        } else {
+            Static(0)
+        };
+        let a = graph.create_named_value("a", DataType::Float32, vec![Static(2), k]);
+        let b = graph.create_named_value("b", DataType::Float32, vec![k, Static(3)]);
+        let y = graph.create_named_value("y", DataType::Float32, static_shape([2, 3]));
+        graph.set_inputs(vec![a, b]);
+        graph.set_outputs(vec![y]);
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "MatMul",
+            vec![Some(a), Some(b)],
+            vec![y],
+        ));
+        let mut session = build(graph)?;
+        for &k in if dynamic { &[2, 0, 1][..] } else { &[0][..] } {
+            let a = Tensor::from_f32(&[2, k], &vec![1.; 2 * k])?;
+            let b = Tensor::from_f32(&[k, 3], &vec![1.; k * 3])?;
+            let y = session.run(&[("a", &a), ("b", &b)])?;
+            assert_eq!(y[0].shape, [2, 3]);
+            assert_eq!(y[0].to_vec_f32(), vec![k as f32; 6]);
+        }
+    }
+
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 18);
+    let x = graph.create_named_value("x", DataType::BFloat16, static_shape([1, 3]));
+    let y = graph.create_named_value("y", DataType::BFloat16, static_shape([3, 1]));
+    graph.set_inputs(vec![x]);
+    graph.set_outputs(vec![y]);
+    graph.insert_node(Node::new(NodeId(0), "Transpose", vec![Some(x)], vec![y]));
+    let data: Vec<_> = [1., 2., 3.]
+        .into_iter()
+        .flat_map(|x| half::bf16::from_f32(x).to_le_bytes())
+        .collect();
+    let x = Tensor::from_raw(DataType::BFloat16, vec![1, 3], &data)?;
+    let y = build(graph)?.run(&[("x", &x)])?;
+    assert_eq!(y[0].shape, [3, 1]);
+    assert_eq!(y[0].as_bytes(), data);
+    Ok(())
+}
+
 fn check_gemm(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> anyhow::Result<()> {
     let a = Tensor::from_f32(&[3, 2], &[1., 2., 3., 4., 5., 6.])?;
     let b = Tensor::from_f32(&[4, 3], &[1., 0., 0., 0., 1., 0., 0., 0., 1., 1., 1., 1.])?;
@@ -18817,7 +18868,8 @@ fn strict_matrix_admission() -> anyhow::Result<()> {
     }
     check_fused_matmul(build)?;
     check_symbolic_narrow_fused_matmul(build)?;
-    check_symbolic_scaled_matrix_layout(build)
+    check_symbolic_scaled_matrix_layout(build)?;
+    check_empty_contraction_and_packed_view(build)
 }
 
 fn strict_provider(

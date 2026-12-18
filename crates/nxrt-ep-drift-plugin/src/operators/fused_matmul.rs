@@ -115,7 +115,7 @@ pub(super) fn supports_dynamic_fp32(left: &Shape, right: &Shape) -> bool {
         || (right_prefix.len() <= prefix.len()
             && right_prefix.iter().all(|dim| dim.as_static() == Some(1))))
         && inner == right_inner
-        && inner.as_static() != Some(0)
+        && inner.as_static().is_some_and(|k| k > 0)
 }
 
 pub(super) fn claims_onnx_matrix_product(graph: &Graph, node: &Node) -> bool {
@@ -425,7 +425,7 @@ impl Plan {
             let right =
                 self.right
                     .remap(&mut builder, right, [1, self.right_batch, inner, columns])?;
-            builder.batched_matmul(left, right, [1, batch, rows, columns])?
+            builder.dynamic_matmul(left, right, [1, batch, rows, columns])?
         };
         let mut result = builder.reshape(product, flat)?;
         if self.alpha != 1.0 {

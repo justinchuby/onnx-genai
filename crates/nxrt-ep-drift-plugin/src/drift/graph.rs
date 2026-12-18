@@ -384,6 +384,7 @@ fn graph_float_matmul_fits_primitive(graph: &Graph, node: &Node) -> bool {
         (wire_batch(a), wire_batch(b)),
         (Some(left), Some(right))
             if (right == nxrt_ir::Dim::Static(1) || left == right)
+                && a.last().and_then(|dim| dim.as_static()).is_some_and(|k| k > 0)
                 && a.last() == b.get(b.len() - 2)
     )
 }
@@ -10182,6 +10183,21 @@ fn emit(
         }?;
         return Ok(result[0].clone());
     }
+    if node.op_type == "Transpose"
+        && node
+            .input_values()
+            .any(|id| is_flat_packed_float(graph.value(id).dtype()))
+    {
+        if let [input] = inputs
+            && packed_transpose_keeps_element_order(graph, node)
+        {
+            return Ok(input.clone());
+        }
+        return Err(unsupported(
+            node,
+            "packed float Transpose must preserve logical element order",
+        ));
+    }
     if node
         .input_values()
         .chain([output])
@@ -10588,19 +10604,6 @@ MAIN_FUNCTION($0) {{
                 && (attributes.is_empty()
                     || (attributes.len() == 1 && node.attr("perm").is_some())) =>
         {
-            if node
-                .input_values()
-                .any(|id| is_flat_packed_float(graph.value(id).dtype()))
-            {
-                return if packed_transpose_keeps_element_order(graph, node) {
-                    Ok(x.clone())
-                } else {
-                    Err(unsupported(
-                        node,
-                        "packed float Transpose must preserve logical element order",
-                    ))
-                };
-            }
             let perm = if let Some(value) = node.attr("perm") {
                 value
                     .as_ints()
