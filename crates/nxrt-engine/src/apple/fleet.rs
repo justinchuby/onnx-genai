@@ -48,6 +48,8 @@ pub enum Route {
     Drift,
     DecodeGuard {
         regions: Regions,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        peer_wait_us: Option<std::num::NonZeroU16>,
     },
     Adaptive {
         host_ns: std::num::NonZeroU64,
@@ -90,6 +92,24 @@ impl FleetPlan {
                 "Apple plan requests {cores} CPU workers but this host offers {available}. Recalibrate on the serving host"
             );
         }
+        if self.models.iter().any(|m| {
+            matches!(
+                m.route,
+                Route::DecodeGuard {
+                    peer_wait_us: Some(_),
+                    ..
+                }
+            )
+        }) {
+            ensure!(
+                self.models
+                    .iter()
+                    .filter(|m| !matches!(m.route, Route::Drift))
+                    .count()
+                    == 1,
+                "a peer arrival window requires one guarded model and only whole Drift peers. Re-run --serve-plan"
+            );
+        }
         let mut remaining = self.ane_weight_bytes;
         let mut ids = HashSet::new();
         for m in &self.models {
@@ -104,7 +124,7 @@ impl FleetPlan {
                 m.id
             );
             let (Route::Host { regions, .. }
-            | Route::DecodeGuard { regions }
+            | Route::DecodeGuard { regions, .. }
             | Route::Split { regions }
             | Route::Adaptive { regions, .. }) = &m.route
             else {
@@ -203,6 +223,10 @@ impl FleetPlan {
         {
             config.prefill_load = Some(Arc::new(crate::native_decode::PrefillParticipant {
                 model: m.id.clone(),
+                peer_wait_us: self.models.iter().find_map(|entry| match entry.route {
+                    Route::DecodeGuard { peer_wait_us, .. } => peer_wait_us,
+                    _ => None,
+                }),
                 load: self.load.clone(),
                 decode_guard_rows: matches!(m.route, Route::DecodeGuard { .. })
                     .then_some(m.prompt_rows),
@@ -228,7 +252,7 @@ impl FleetPlan {
             }
             Route::Split { regions }
             | Route::Adaptive { regions, .. }
-            | Route::DecodeGuard { regions } => {
+            | Route::DecodeGuard { regions, .. } => {
                 let adaptive = matches!(m.route, Route::Adaptive { .. });
                 config.host_prefill = Some(crate::native_decode::HostPrefill {
                     placement: policy(regions, false, false),
@@ -391,21 +415,28 @@ mod tests {
         let loaded: FleetPlan = serde_json::from_slice(&serde_json::to_vec(&plan)?)?;
         assert!(!Arc::ptr_eq(&loaded.load, &a.load));
         plan.models[0].route = Route::DecodeGuard {
+            peer_wait_us: std::num::NonZeroU16::new(1000),
             regions: Regions(vec![]),
         };
         assert!(plan.validate().is_err());
         plan.models[0].prompt_rows = NonZeroUsize::new(2).unwrap();
         assert!(plan.validate().is_err());
         plan.models[0].route = Route::DecodeGuard {
+            peer_wait_us: std::num::NonZeroU16::new(1000),
             regions: Regions(vec![(1, NonZeroUsize::MIN)]),
         };
         let mut protected = base.clone();
         plan.configure("local", path, &mut protected)?;
         assert!(!protected.host_prefill.unwrap().calibrate);
-        assert_eq!(
-            protected.prefill_load.unwrap().decode_guard_rows,
-            NonZeroUsize::new(2)
-        );
+        let protected = protected.prefill_load.unwrap();
+        assert_eq!(protected.decode_guard_rows, NonZeroUsize::new(2));
+        let mut primary = base.clone();
+        plan.configure("other", path, &mut primary)?;
+        let primary = primary.prefill_load.unwrap();
+        assert!(primary.decode_guard_rows.is_none());
+        assert_eq!(protected.peer_wait_us, std::num::NonZeroU16::new(1000));
+        assert_eq!(protected.peer_wait_us, primary.peer_wait_us);
+        assert!(Arc::ptr_eq(&protected.load, &primary.load));
         plan.models.pop();
         assert!(plan.validate().is_err());
         plan.models[0].route = Route::Drift;

@@ -949,8 +949,9 @@ Omit `adaptive_prefill` for this search. The additional candidate consumes
 the same Drift slots as the reference and reserves the alternate's
 regions under the fleet budget. Both executors share fixed KV storage.
 Calibration warms both routes, checks both against the reference and
-times the alternate on followers in the peer decode scenario. Concurrent
-starts use the primary. All regular candidates still compete.
+times the alternate on followers in the peer decode scenario. The
+immediate guard uses the primary for concurrent starts. All regular
+candidates still compete.
 
 In the HTTP server the alternate needs the calibrated row count, a fresh
 request, a single-row primary forward in flight and a free shared Host
@@ -977,6 +978,62 @@ All 60 texts matched whole Drift. The 10 shared KV handoffs took
 overlap took 1115 ms to small first text, including cold compilation.
 Even warm, this plan would miss a 205 ms small first-token target.
 Include simultaneous starts in the mix when they matter.
+
+#### Recognizing simultaneous requests
+
+To compare the immediate guard with a short wait for another model,
+extend the preceding search. The example gives isolated traffic 60% of
+the weight and splits the rest equally between the two overlap modes.
+
+```python
+search.update(peer_wait_us=1500, max_candidates=6,
+              arrival_mix=[{"schedule": "Isolated", "weight": 6},
+                           {"schedule": {"DuringDecode": 1}, "weight": 2},
+                           {"schedule": "Concurrent", "weight": 2}])
+```
+
+`peer_wait_us` takes a positive number of microseconds up to 65535.
+It requires `decode_guard` and a concurrent scenario. The new candidate
+keeps one guarded model and all its peers on whole Drift decode. Peers
+register their committed Native stream before prompt preparation and
+release it on completion, cancellation or error. The guarded request
+checks for a peer before reserving the alternate. With no peer in flight
+it can wait up to the configured timeout. The wait contributes to
+first-token latency and round time. Thread scheduling can delay wakeup.
+The primary stays available for other prompt lengths and when the
+shared Host slot is occupied. There is no wait on individual decode steps.
+
+This policy trades small-model first-token latency for a smoother peer
+stream. Set the small model's first-token limit as well when it matters.
+Measurements on committed HTTP streams do not establish a latency bound
+for batched execution or other processes.
+
+On M5 Ultra the window won at 619.35 weighted ms. The static mixed
+route measured 723.07 ms. Whole Drift and the immediate guard missed
+the large-model gap limit and two candidates changed prediction 34.
+Reopening the winner measured a 6.78 ms median worst gap for concurrent
+starts.
+
+For an HTTP comparison, replay the preceding immediate plan and the
+window plan using the same binary. Run ten pairs each in the order
+below. Reverse the client submission order for the second simultaneous
+group, keeping results indexed by model. Submission order does not
+guarantee server arrival order. Discard two pairs per group for timing.
+Each column shows immediate guard / window medians in milliseconds.
+
+| Arrival | Pair | Small first text | Large first text | Large worst text gap |
+|---|---:|---:|---:|---:|
+| Isolated | 639.56 / 639.14 | 65.22 / 68.12 | 48.03 / 47.85 | 6.82 / 6.89 |
+| During decode | 563.14 / 568.27 | 217.50 / 218.37 | 47.81 / 47.95 | 6.84 / 6.84 |
+| Together, small submitted first | 614.18 / 562.06 | 112.63 / 218.37 | 89.59 / 48.96 | 11.93 / 6.87 |
+| Together, large submitted first | 607.16 / 562.80 | 111.83 / 219.07 | 89.29 / 49.10 | 11.75 / 6.79 |
+| Isolated again | 639.53 / 639.13 | 65.19 / 67.97 | 47.89 / 47.77 | 6.78 / 6.88 |
+
+All 200 texts matched the corresponding whole Drift control. The window
+used the alternate for all 30 overlapping prompts and none of the 20
+isolated prompts. Including startup, 2232 ANE calls staged zero input
+bytes. One final isolated request had a 10.65 ms gap despite the group
+median passing the target.
 
 #### Guard startup cost
 

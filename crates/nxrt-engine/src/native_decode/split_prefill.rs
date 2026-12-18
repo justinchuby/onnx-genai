@@ -8,8 +8,10 @@ pub struct PrefillParticipant {
     pub model: String,
     pub load: Arc<PrefillLoad>,
     pub estimate: Option<PrefillCost>,
-    /// Use the alternate at this measured prompt length only while a peer decodes.
+    /// Restrict guarded prefill to this measured length and active peer work.
     pub decode_guard_rows: Option<NonZeroUsize>,
+    /// Opt into request-level overlap detection with a bounded arrival window.
+    pub peer_wait_us: Option<std::num::NonZeroU16>,
 }
 
 /// One warm prefill measurement including the state handoff.
@@ -33,6 +35,8 @@ pub struct PrefillLoad {
     prompt: AtomicUsize,
     token: AtomicUsize,
     host: AtomicUsize,
+    peers: std::sync::Mutex<usize>,
+    arrival: std::sync::Condvar,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,6 +54,34 @@ impl Drop for Active<'_> {
 }
 
 impl PrefillLoad {
+    /// Announce an independent primary request until completion or cancellation.
+    /// Scoped to the catalog. No lock spans a forward or a token callback.
+    pub fn primary_request(self: &Arc<Self>) -> impl Drop + use<> {
+        struct Request(Arc<PrefillLoad>);
+        impl Drop for Request {
+            fn drop(&mut self) {
+                *self.0.peers.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
+            }
+        }
+        *self.peers.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+        self.arrival.notify_all();
+        Request(self.clone())
+    }
+
+    /// Include the wait in time to first token, even for isolated requests.
+    pub fn wait_for_peer(&self, us: std::num::NonZeroU16) -> bool {
+        let peers = self.peers.lock().unwrap_or_else(|e| e.into_inner());
+        let (peers, _) = self
+            .arrival
+            .wait_timeout_while(
+                peers,
+                std::time::Duration::from_micros(u64::from(us.get())),
+                |count| *count == 0 && self.pressure() == Pressure::Idle,
+            )
+            .unwrap_or_else(|e| e.into_inner());
+        *peers > 0 || self.pressure() != Pressure::Idle
+    }
+
     fn pressure(&self) -> Pressure {
         if self.prompt.load(Ordering::Relaxed) > 0 {
             Pressure::Prefill
@@ -388,13 +420,16 @@ impl NativeDecodeSession {
         let _active = if let Some(p) = &participant {
             let group = &p.load;
             if let Some(measured) = p.decode_guard_rows {
-                // Protect an active primary decoder without delaying idle requests
-                // or moving a populated KV cache. A busy alternate stays exclusive.
-                let slot = (measured.get() == rows && group.token.load(Ordering::Relaxed) > 0)
-                    .then(|| group.try_host())
-                    .flatten();
+                // Wait only on a calibrated shape, before reserving the shared slot.
+                let overlap = measured.get() == rows
+                    && group.host.load(Ordering::Relaxed) == 0
+                    && p.peer_wait_us.map_or_else(
+                        || group.token.load(Ordering::Relaxed) > 0,
+                        |us| group.wait_for_peer(us),
+                    );
+                let slot = overlap.then(|| group.try_host()).flatten();
                 host = slot.is_some();
-                tracing::debug!(rows, ?mode, ?pressure, host, model=%p.model, "decode guard prefill");
+                tracing::debug!(rows, ?mode, ?pressure, host, model=%p.model, peer_wait_us=?p.peer_wait_us, "decode guard prefill");
                 slot
             } else if trial.is_none() {
                 Some(group.enter(rows, true))
@@ -538,6 +573,7 @@ mod tests {
             model: "test".into(),
             load: load.clone(),
             estimate: None,
+            peer_wait_us: None,
             decode_guard_rows: NonZeroUsize::new(3),
         }));
         let mut observed = 0;
@@ -565,6 +601,26 @@ mod tests {
     }
 
     #[test]
+    fn split_prefill_peer_window_tracks_overlapping_requests_until_last_drop() {
+        let group = Arc::new(PrefillLoad::default());
+        let other_catalog = PrefillLoad::default();
+        let short = std::num::NonZeroU16::MIN;
+        assert!(!group.wait_for_peer(short));
+        let first = group.primary_request();
+        let second = group.primary_request();
+        assert!(group.wait_for_peer(short));
+        assert!(!other_catalog.wait_for_peer(short));
+        drop(first);
+        assert!(group.wait_for_peer(short));
+        drop(second);
+        assert!(!group.wait_for_peer(short));
+        let prompt = group.enter(2, false);
+        assert!(group.wait_for_peer(short));
+        drop(prompt);
+        assert!(!group.wait_for_peer(short));
+    }
+
+    #[test]
     fn split_prefill_decode_guard_requires_a_peer_matching_rows_and_free_slot() -> anyhow::Result<()>
     {
         let mut target = super::super::tests::fixed_test_decoder(8)?;
@@ -576,6 +632,7 @@ mod tests {
             model: "test".into(),
             load: group.clone(),
             estimate: None,
+            peer_wait_us: None,
             decode_guard_rows: NonZeroUsize::new(2),
         }));
         target.prefill_worker = Some(Box::new(Worker {
@@ -606,6 +663,20 @@ mod tests {
         assert_eq!(target.decode_argmax(&[4, 5], 0)?, Some(0));
         drop(decode);
         assert_eq!(target.decode(&[2], 2)?[0][0], 11.);
+        target.reset()?;
+        Arc::make_mut(target.prefill_load.as_mut().unwrap()).peer_wait_us =
+            Some(std::num::NonZeroU16::MIN);
+        let peer = group.primary_request();
+        let aborted: anyhow::Result<()> = target.run_prefill(2, Output::Greedy, |d| {
+            assert!(d.prefill_load.is_none());
+            anyhow::bail!("cancelled")
+        });
+        assert!(aborted.is_err());
+        drop(peer);
+        target.run_prefill(2, Output::Greedy, |d| {
+            assert!(d.prefill_load.is_some());
+            Ok(())
+        })?;
         Ok(())
     }
 
@@ -620,6 +691,7 @@ mod tests {
             model: "test".into(),
             load: group.clone(),
             estimate: None,
+            peer_wait_us: None,
             decode_guard_rows: None,
         }));
         let mut c = Calibration::default();

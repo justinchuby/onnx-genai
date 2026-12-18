@@ -48,13 +48,16 @@ struct DriftSearch {
     #[serde(default)]
     compare_staged: bool,
     /// Replay an external arrival pattern. Other clients start when this
-    /// model publishes its first token. The server never gates live traffic.
+    /// model publishes its first token. The server does not enforce this order.
     arrival_after_prefill: Option<usize>,
     /// Mutually exclusive with a single leader. Each scenario is mandatory.
     arrival_mix: Option<Vec<Arrival>>,
     /// Also try this follower on Host prefill only during a peer decode.
     #[cfg(feature = "ane")]
     decode_guard: Option<usize>,
+    /// Compare a bounded wait for concurrent arrivals with the immediate guard.
+    #[cfg(feature = "ane")]
+    peer_wait_us: Option<std::num::NonZeroU16>,
     /// Use the all-Drift candidate as the exact reference and disqualify
     /// mismatching placements without suppressing execution errors.
     #[serde(default)]
@@ -71,6 +74,8 @@ struct Placement {
     decode_only: Vec<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     decode_guard: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    peer_wait_us: Option<std::num::NonZeroU16>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     literal: Vec<usize>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -238,6 +243,24 @@ impl Config {
             guarded.decode_guard = Some(i);
             plans.push(guarded);
         }
+        #[cfg(feature = "ane")]
+        if let Some(us) = search.peer_wait_us {
+            ensure!(
+                search.decode_guard.is_some() && self.schedules().contains(&Schedule::Concurrent),
+                "peer_wait_us needs decode_guard and Concurrent in arrival_mix to measure the cost of waiting"
+            );
+            ensure!(
+                plans.len() < search.max_candidates.get(),
+                "peer_wait_us exceeds max_candidates. Raise the limit or omit peer_wait_us"
+            );
+            let mut candidate = plans
+                .iter()
+                .find(|p| p.decode_guard.is_some())
+                .context("peer_wait_us requires a guarded placement")?
+                .clone();
+            candidate.peer_wait_us = Some(us);
+            plans.push(candidate);
+        }
         // Independent alternatives form a bounded Cartesian product. A
         // whole Drift session uses neither ANE constants nor input surfaces.
         for (enabled, option, eligible, push) in [
@@ -366,11 +389,21 @@ struct Worker {
     ready: mpsc::Receiver<anyhow::Result<Ready>>,
 }
 
+enum Replay {
+    Fixed,
+    Guard,
+    Peer(Arc<nxrt_engine::native_decode::PrefillLoad>),
+    Wait(
+        Arc<nxrt_engine::native_decode::PrefillLoad>,
+        std::num::NonZeroU16,
+    ),
+}
+
 fn serve(
     model: &Model,
     drift: Option<&Path>,
     split: bool,
-    guarded: bool,
+    replay: Replay,
     ready: &mpsc::Sender<anyhow::Result<Ready>>,
     start: mpsc::Receiver<Start>,
     results: &mpsc::Sender<anyhow::Result<Event>>,
@@ -494,7 +527,10 @@ fn serve(
         return Ok(());
     }
     while let Ok(Start { arrival, alternate }) = start.recv() {
-        let primary_prefill = guarded && !alternate;
+        let active_peer = match &replay {
+            Replay::Peer(load) => Some(load.primary_request()),
+            _ => None,
+        };
         native.reset()?;
         if let Some(next) = decode.as_deref_mut() {
             next.reset()?;
@@ -505,6 +541,11 @@ fn serve(
         let mut prefill_ms = 0.;
         let mut predicted = Vec::new();
         let before = Instant::now();
+        let primary_prefill = match &replay {
+            Replay::Guard => !alternate,
+            Replay::Wait(load, us) => !alternate && !load.wait_for_peer(*us),
+            Replay::Fixed | Replay::Peer(_) => false,
+        };
         let mut last_token = before;
         let mut worst_gap_ms = 0f64;
         for step in 0..=model.decode_steps {
@@ -560,6 +601,7 @@ fn serve(
             }
         }
         let decode_ms = before.elapsed().as_secs_f64() * 1000. - prefill_ms - handoff_ms;
+        drop(active_peer);
         if results
             .send(Ok(Event::Finished(Measure {
                 queue_ms: before.duration_since(arrival).as_secs_f64() * 1000.,
@@ -1243,6 +1285,7 @@ fn with_workers<T>(
 ) -> anyhow::Result<T> {
     std::thread::scope(|scope| {
         let mut workers = vec![];
+        let load = Arc::new(nxrt_engine::native_decode::PrefillLoad::default());
         for (i, model) in config.models.iter().enumerate() {
             let library = config
                 .drift_search
@@ -1252,12 +1295,18 @@ fn with_workers<T>(
             let (ready_tx, ready) = mpsc::channel();
             let (start, rx) = mpsc::channel();
             let (tx, results) = mpsc::channel();
+            let replay = match (drift.decode_guard == Some(i), drift.peer_wait_us) {
+                (true, Some(us)) => Replay::Wait(load.clone(), us),
+                (false, Some(_)) => Replay::Peer(load.clone()),
+                (true, None) => Replay::Guard,
+                (false, None) => Replay::Fixed,
+            };
             scope.spawn(move || {
                 if let Err(err) = serve(
                     model,
                     library,
                     drift.decode_only.contains(&i),
-                    drift.decode_guard == Some(i),
+                    replay,
                     &ready_tx,
                     rx,
                     &tx,
@@ -1295,7 +1344,10 @@ fn with_workers<T>(
                     Route::Drift
                 } else if drift.decode_only.contains(&i) {
                     if drift.decode_guard == Some(i) {
-                        Route::DecodeGuard { regions }
+                        Route::DecodeGuard {
+                            regions,
+                            peer_wait_us: drift.peer_wait_us,
+                        }
                     } else if config
                         .drift_search
                         .as_ref()
@@ -1527,6 +1579,8 @@ mod tests {
                 arrival_mix: None,
                 #[cfg(feature = "ane")]
                 decode_guard: None,
+                #[cfg(feature = "ane")]
+                peer_wait_us: None,
                 whole_reference: false,
                 #[cfg(feature = "ane")]
                 adaptive_prefill: vec![],
@@ -1567,6 +1621,42 @@ mod tests {
             let extra = plans.iter().find(|p| p.decode_guard == Some(0)).unwrap();
             assert_eq!(extra.whole, [1, 2]);
             assert_eq!(extra.decode_only, [0]);
+            let mut window = guarded.clone();
+            window.drift_search.as_mut().unwrap().peer_wait_us = std::num::NonZeroU16::new(1500);
+            assert!(
+                window
+                    .placements()
+                    .unwrap_err()
+                    .to_string()
+                    .contains("Concurrent")
+            );
+            window
+                .drift_search
+                .as_mut()
+                .unwrap()
+                .arrival_mix
+                .as_mut()
+                .unwrap()
+                .push(Arrival {
+                    schedule: Schedule::Concurrent,
+                    weight: std::num::NonZeroU32::MIN,
+                });
+            assert!(
+                window
+                    .placements()
+                    .unwrap_err()
+                    .to_string()
+                    .contains("max_candidates")
+            );
+            window.drift_search.as_mut().unwrap().max_candidates = NonZeroUsize::new(10).unwrap();
+            let variants = window.placements().unwrap();
+            assert_eq!(variants.len(), 10);
+            assert!(variants.contains(extra));
+            let mut waiting = extra.clone();
+            waiting.peer_wait_us = std::num::NonZeroU16::new(1500);
+            assert!(variants.contains(&waiting));
+            window.drift_search.as_mut().unwrap().decode_guard = None;
+            assert!(window.placements().is_err());
             guarded
                 .drift_search
                 .as_mut()
@@ -1607,6 +1697,7 @@ mod tests {
                 whole: vec![0],
                 decode_only: vec![2],
                 decode_guard: None,
+                peer_wait_us: None,
                 literal: vec![],
                 staged: vec![],
             };

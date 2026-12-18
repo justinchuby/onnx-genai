@@ -180,6 +180,14 @@ impl Engine {
             "committed decoder streaming requires an available Native decoder participant; select the Native backend or use the declared workflow publication API"
         );
         NativeGenerationCursor::validate(&self.workflow)?;
+        // Register before prompt preparation so peers can see this request
+        // between forwards as well as during the first prefill.
+        let _primary_request = self
+            .native_session
+            .as_ref()
+            .and_then(|session| session.prefill_load.as_ref())
+            .filter(|p| p.peer_wait_us.is_some() && p.decode_guard_rows.is_none())
+            .map(|p| p.load.primary_request());
         let mut options = request.options;
         if self.workflow.native_component_run_count().is_some() {
             // The authored auxiliary producers must execute before a decoder
