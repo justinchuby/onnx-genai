@@ -882,6 +882,52 @@ Whole Drift still served serial pairs fastest (637.41 vs 808.78 ms
 direct) and favored small-model first text. Use a gap budget when
 protecting an active stream matters more than small-model latency.
 
+### Selecting one placement for mixed arrivals
+
+Use relative frequencies of complete rounds, each with one request per
+model. Starting with the staged/direct search above, vary the mix while
+keeping the prompt, generation length and resident weight budget fixed.
+
+```python
+search = plan["drift_search"]
+search.pop("arrival_after_prefill", None)
+small.pop("max_first_token_ms", None)
+large.pop("max_decode_gap_ms", None)
+plan["runs"] = 3
+search["arrival_mix"] = [
+    {"schedule": "Isolated", "weight": 8},
+    {"schedule": "Concurrent", "weight": 1},
+    {"schedule": {"DuringDecode": 1}, "weight": 1},
+]
+```
+
+`Isolated` starts each request clock after the previous request finishes.
+`Concurrent` releases all clients together. `DuringDecode` takes the same
+zero-based leader index as `arrival_after_prefill`. List each scenario
+once with a positive integer weight. The mix replaces the single-leader
+option. Each scenario runs equally often, rotating the starting scenario.
+Every scenario must pass the per-model latency limits. The probe ranks
+eligible candidates by the weighted mean of scenario wall-time medians
+(`weighted_ms`) plus any amortized setup cost, then reopens the winner and
+checks every scenario before export. The server loads one placement.
+It does not delay arrivals to reproduce calibration timing.
+
+On M5 Ultra the six candidates gave the following results. The weights
+follow the order above. The HTTP column reweights the earlier SSE medians
+for the same exported placements. The 1.5B model stayed on Drift.
+
+| Weights | Large gap limit | Small route | Engine weighted ms | HTTP weighted ms |
+|---|---|---|---:|---:|
+| 8, 1, 1 | None | Drift | 637.68 | 630.73 |
+| 1, 4, 5 | None | ANE + CPU direct | 600.08 | 591.62 |
+| 8, 1, 1 | 10 ms | ANE + CPU direct | 766.77 | 760.65 |
+
+In the second run whole Drift scored 613.69 ms and staged input scored
+601.95 ms. In the third run whole Drift failed only during decode
+(11.54 ms). The reopened direct plan measured 6.89, 6.76 and 6.97 ms
+respectively and staged zero input bytes over 1680 ANE calls. Each search
+excluded three candidates that changed the large prediction at step 34.
+
 ### Accounting for first use and weight encoding
 
 For a deployment with a known request horizon, update the search JSON
@@ -903,11 +949,12 @@ in service time between those requests. Include prefill, handoff and
 decode, excluding time waiting for other models. Use the larger of that
 difference and the configured setup estimate times the number of funded
 regions. Divide by the model's `expected_requests` and sum across models.
-The search minimizes warm median round time plus this sum. Output includes
-`median_ms`, `amortized_setup_ms` and `score_ms`. The score estimates
+The search adds this sum to the warm round cost. Output includes
+`median_ms` (or `weighted_ms` for mixed arrivals), `amortized_setup_ms`
+and `score_ms`. The score estimates
 amortized work. It excludes model opening and does not predict first-token
 latency or overlap between simultaneous compilations. Without the option,
-warm median alone ranks candidates.
+warm round cost alone ranks candidates.
 
 A model's optional `setup_us_per_region` overrides the fleet estimate for
 admission and scoring. `compare_literal` adds independent FP16 alternatives

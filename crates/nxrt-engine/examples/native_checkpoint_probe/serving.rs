@@ -50,6 +50,8 @@ struct DriftSearch {
     /// Replay an external arrival pattern. Other clients start when this
     /// model publishes its first token. The server never gates live traffic.
     arrival_after_prefill: Option<usize>,
+    /// Mutually exclusive with a single leader. Each scenario is mandatory.
+    arrival_mix: Option<Vec<Arrival>>,
     /// Use the all-Drift candidate as the exact reference and disqualify
     /// mismatching placements without suppressing execution errors.
     #[serde(default)]
@@ -108,7 +110,14 @@ impl Config {
         Ok(())
     }
 
+    fn arrival_mix(&self) -> Option<&[Arrival]> {
+        self.drift_search.as_ref()?.arrival_mix.as_deref()
+    }
+
     fn schedules(&self) -> Vec<Schedule> {
+        if let Some(mix) = self.arrival_mix() {
+            return mix.iter().map(|a| a.schedule).collect();
+        }
         if let Some(i) = self
             .drift_search
             .as_ref()
@@ -140,10 +149,16 @@ impl Config {
         let Some(search) = &self.drift_search else {
             return Ok(plans);
         };
-        if let Some(i) = search.arrival_after_prefill {
+        if let Some(mix) = self.arrival_mix() {
+            validate_mix(mix, search.arrival_after_prefill)?;
+        }
+        for i in self.schedules().into_iter().filter_map(|s| match s {
+            Schedule::DuringDecode(i) => Some(i),
+            _ => None,
+        }) {
             ensure!(
                 self.models.len() > 1 && self.models.get(i).is_some_and(|m| m.decode_steps > 0),
-                "arrival_after_prefill needs a valid zero-based model index, positive decode_steps and another client, got {i}"
+                "arrival_after_prefill or DuringDecode needs a valid zero-based model index, positive decode_steps and another client, got {i}"
             );
         }
         ensure!(
@@ -566,14 +581,41 @@ fn assign(config: &Config, ready: &[Ready]) -> anyhow::Result<Assigned> {
     Ok(assigned)
 }
 
-#[derive(Clone, Copy, Debug, serde::Serialize, PartialEq, Eq)]
+#[derive(Clone, Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct Arrival {
+    schedule: Schedule,
+    weight: std::num::NonZeroU32,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, serde::Serialize, PartialEq, Eq)]
 enum Schedule {
+    // Independent requests with no overlap or inherited queue time.
+    Isolated,
     Serial,
     Concurrent,
     // Keep prefill single-flight while earlier decoders continue autoregressively.
     Staggered,
     DuringDecode(usize),
 }
+fn validate_mix(mix: &[Arrival], leader: Option<usize>) -> anyhow::Result<()> {
+    ensure!(
+        leader.is_none() && !mix.is_empty(),
+        "provide a nonempty arrival_mix without arrival_after_prefill"
+    );
+    for (i, a) in mix.iter().enumerate() {
+        ensure!(
+            matches!(
+                a.schedule,
+                Schedule::Isolated | Schedule::Concurrent | Schedule::DuringDecode(_)
+            ) && !mix[..i].iter().any(|b| b.schedule == a.schedule),
+            "arrival_mix[{i}] needs a unique Isolated, Concurrent or DuringDecode scenario, got {:?}",
+            a.schedule
+        );
+    }
+    Ok(())
+}
+
 impl Worker {
     fn prefilled(&self) -> anyhow::Result<()> {
         ensure!(
@@ -626,19 +668,24 @@ fn trial(
     } else {
         start
     };
+    let serial = matches!(schedule, Schedule::Serial | Schedule::Isolated);
     for (i, worker) in workers.iter().enumerate() {
         if Some(i) == leader {
             continue;
         }
-        worker.start.send(arrival)?;
-        if matches!(schedule, Schedule::Serial | Schedule::Staggered) {
+        worker.start.send(if schedule == Schedule::Isolated {
+            Instant::now()
+        } else {
+            arrival
+        })?;
+        if serial || schedule == Schedule::Staggered {
             worker.prefilled()?
         }
-        if schedule == Schedule::Serial {
+        if serial {
             measurements.push(worker.finished()?);
         }
     }
-    if schedule != Schedule::Serial {
+    if !serial {
         for (i, worker) in workers.iter().enumerate() {
             if schedule != Schedule::Staggered && Some(i) != leader {
                 worker.prefilled()?
@@ -753,12 +800,74 @@ fn meets_limits(
     pass
 }
 
+struct Score {
+    schedules: Vec<Schedule>,
+    workload_ms: f64,
+    setup_ms: f64,
+}
+
+impl Score {
+    fn total(&self) -> f64 {
+        self.workload_ms + self.setup_ms
+    }
+
+    fn report(&self, mut report: serde_json::Value, mix: Option<&[Arrival]>) -> serde_json::Value {
+        if let Some(mix) = mix {
+            report["arrival_mix"] = json!(mix);
+            report["weighted_ms"] = json!(self.workload_ms);
+        } else {
+            report["selected_schedule"] = json!(self.schedules[0]);
+            report["median_ms"] = json!(self.workload_ms);
+        }
+        report["amortized_setup_ms"] = json!(self.setup_ms);
+        report["score_ms"] = json!(self.total());
+        report
+    }
+}
+
+fn rank_schedules(
+    mix: Option<&[Arrival]>,
+    schedules: Vec<Schedule>,
+    medians: &[f64],
+    eligible: &[bool],
+    setup_ms: f64,
+) -> Option<Score> {
+    if let Some(mix) = mix {
+        // Traffic frequencies affect cost, never the per-scenario latency gates.
+        if !eligible.iter().all(|pass| *pass) {
+            return None;
+        }
+        let weights = mix.iter().map(|a| f64::from(a.weight.get()));
+        let workload_ms = weights
+            .clone()
+            .zip(medians)
+            .map(|(w, ms)| w * ms)
+            .sum::<f64>()
+            / weights.sum::<f64>();
+        return Some(Score {
+            schedules,
+            workload_ms,
+            setup_ms,
+        });
+    }
+    let (i, &workload_ms) = medians
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| eligible[*i])
+        .min_by(|a, b| a.1.total_cmp(b.1))?;
+    Some(Score {
+        schedules: vec![schedules[i]],
+        workload_ms,
+        setup_ms,
+    })
+}
+
 fn measure(
     config: &Config,
     workers: &[Worker],
     assigned: &Assigned,
     reference: &mut Vec<Vec<u32>>,
-) -> anyhow::Result<Option<(Schedule, f64, f64)>> {
+) -> anyhow::Result<Option<Score>> {
     let (_, cold) = trial(workers, Schedule::Serial, "warmup", 0, reference)?;
     let setup_ms = if config
         .drift_search
@@ -785,17 +894,24 @@ fn measure(
         }
     }
     let medians: Vec<_> = samples.iter_mut().map(|v| median(v)).collect();
-    let winner = medians
+    let eligible: Vec<_> = schedules
         .iter()
-        .enumerate()
-        .filter(|(i, _)| meets_limits(config, &mut latencies[*i], schedules[*i], "calibration"))
-        .min_by(|a, b| a.1.total_cmp(b.1))
-        .map(|(i, _)| i);
+        .zip(&mut latencies)
+        .map(|(&schedule, stats)| meets_limits(config, stats, schedule, "calibration"))
+        .collect();
+    let score = rank_schedules(
+        config.arrival_mix(),
+        schedules.clone(),
+        &medians,
+        &eligible,
+        setup_ms,
+    );
     println!(
         "{}",
-        json!({"schedules":schedules,"median_ms":medians,"selected_schedule":winner.map(|i|schedules[i])})
+        json!({"schedules":schedules,"median_ms":medians,"eligible":eligible,
+        "selected_schedule":score.as_ref().filter(|_| config.arrival_mix().is_none()).map(|s|s.schedules[0])})
     );
-    Ok(winner.map(|i| (schedules[i], medians[i], setup_ms)))
+    Ok(score)
 }
 
 fn validate_latency(
@@ -943,9 +1059,10 @@ fn run_budget(config: Config) -> anyhow::Result<()> {
             |workers, assigned, _| {
                 let score = measure(&config, workers, assigned, &mut reference)?;
                 if config.drift_search.is_none() {
-                    let (schedule, _, _) =
-                        score.ok_or(NoPlacement("no schedule met the model latency limits"))?;
-                    validate_latency(&config, workers, schedule, &mut reference)?;
+                    let selected = score
+                        .as_ref()
+                        .ok_or(NoPlacement("no schedule met the model latency limits"))?;
+                    validate_latency(&config, workers, selected.schedules[0], &mut reference)?;
                 }
                 Ok(score)
             },
@@ -970,26 +1087,26 @@ fn run_budget(config: Config) -> anyhow::Result<()> {
             // with_workers already emitted the validated plan as the final line.
             return Ok(());
         }
-        let Some((schedule, ms, setup_ms)) = score else {
+        let Some(score) = score else {
             println!("{}", json!({"candidate":drift,"rejected":"latency_limits"}));
             continue;
         };
         println!(
             "{}",
-            json!({"candidate":drift,"median_ms":ms,"amortized_setup_ms":setup_ms,"score_ms":ms+setup_ms})
+            score.report(json!({"candidate":drift}), config.arrival_mix())
         );
-        scores.push((drift, schedule, ms, setup_ms));
+        scores.push((drift, score));
     }
     if let Some(_search) = &config.drift_search {
-        let (drift, schedule, ms, setup_ms) = scores
+        let (drift, selected) = scores
             .into_iter()
-            .min_by(|a, b| (a.2 + a.3).total_cmp(&(b.2 + b.3)))
+            .min_by(|a, b| a.1.total().total_cmp(&b.1.total()))
             .ok_or(NoPlacement(
                 "no measured placement passed prediction and latency checks",
             ))?;
         println!(
             "{}",
-            json!({"selected_drift":drift,"selected_schedule":schedule,"median_ms":ms,"amortized_setup_ms":setup_ms,"score_ms":ms+setup_ms})
+            selected.report(json!({"selected_drift":drift}), config.arrival_mix())
         );
         let config = config.for_candidate(&drift);
         // Reopen only the chosen sessions. No candidate KV or program pool
@@ -1002,14 +1119,24 @@ fn run_budget(config: Config) -> anyhow::Result<()> {
             // Validate the winning primary before opening the additional
             // Host executors and ranking their regions under the same cap.
             with_workers(&config, &drift, false, |workers, _, _| {
-                trial(workers, schedule, "primary_validation", 0, &mut reference)?;
+                for &schedule in &selected.schedules {
+                    trial(workers, schedule, "primary_validation", 0, &mut reference)?;
+                }
                 Ok(())
             })?;
             println!("{}", json!({"validating_prefill_alternatives":deployed}));
         }
         with_workers(&config, &deployed, true, |workers, _, _costs| {
-            trial(workers, schedule, "validation_warmup", 0, &mut reference)?;
-            validate_latency(&config, workers, schedule, &mut reference)?;
+            trial(
+                workers,
+                selected.schedules[0],
+                "validation_warmup",
+                0,
+                &mut reference,
+            )?;
+            for &schedule in &selected.schedules {
+                validate_latency(&config, workers, schedule, &mut reference)?;
+            }
             #[cfg(feature = "ane")]
             if deployed
                 .decode_only
@@ -1328,6 +1455,7 @@ mod tests {
                 compare_literal: false,
                 compare_staged: false,
                 arrival_after_prefill: None,
+                arrival_mix: None,
                 whole_reference: false,
                 #[cfg(feature = "ane")]
                 adaptive_prefill: vec![],
@@ -1438,6 +1566,12 @@ mod tests {
         config.drift_search.as_mut().unwrap().arrival_after_prefill = Some(3);
         assert!(config.placements().is_err());
         config.drift_search.as_mut().unwrap().arrival_after_prefill = None;
+        config.drift_search.as_mut().unwrap().arrival_mix = Some(vec![Arrival {
+            schedule: Schedule::DuringDecode(0),
+            weight: std::num::NonZeroU32::MIN,
+        }]);
+        assert!(config.placements().is_err());
+        config.drift_search.as_mut().unwrap().arrival_mix = None;
         config.models[0].max_decode_gap_ms = NonZeroU64::new(10);
         assert!(config.placements().is_err());
         config.models[0].max_decode_gap_ms = None;
@@ -1446,6 +1580,96 @@ mod tests {
             config.drift_search = search(bad, 2, 4);
             assert!(config.placements().is_err());
         }
+    }
+
+    #[test]
+    fn arrival_mix_ranks_by_frequency_and_requires_every_latency_gate() -> anyhow::Result<()> {
+        let mix: Vec<Arrival> = serde_json::from_value(json!([
+            {"schedule":"Isolated","weight":8},
+            {"schedule":"Concurrent","weight":1},
+            {"schedule":{"DuringDecode":1},"weight":1}
+        ]))?;
+        validate_mix(&mix, None)?;
+        assert!(validate_mix(&mix, Some(0)).is_err());
+        assert!(validate_mix(&[], None).is_err());
+        assert!(validate_mix(&[mix[0].clone(), mix[0].clone()], None).is_err());
+        for schedule in [Schedule::Serial, Schedule::Staggered] {
+            assert!(
+                validate_mix(
+                    &[Arrival {
+                        schedule,
+                        ..mix[0].clone()
+                    }],
+                    None
+                )
+                .is_err()
+            );
+        }
+        assert!(
+            serde_json::from_value::<Arrival>(json!({"schedule":"Concurrent","weight":0})).is_err()
+        );
+        let rank = |pass| {
+            rank_schedules(
+                Some(&mix),
+                mix.iter().map(|a| a.schedule).collect(),
+                &[200., 80., 120.],
+                &[true, true, pass],
+                5.,
+            )
+        };
+        assert!(rank(false).is_none());
+        let score = rank(true).unwrap();
+        assert_eq!(score.total(), 185.);
+        assert_eq!(
+            score.schedules,
+            [
+                Schedule::Isolated,
+                Schedule::Concurrent,
+                Schedule::DuringDecode(1)
+            ]
+        );
+        let report = score.report(json!({}), Some(&mix));
+        assert_eq!(report["weighted_ms"], 180.);
+        assert!(report.get("median_ms").is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn isolated_requests_start_their_clocks_after_previous_completion() -> anyhow::Result<()> {
+        let (tx, rx) = mpsc::channel();
+        let mut workers = vec![];
+        for i in 0..2 {
+            let (_, ready) = mpsc::channel();
+            let (start, receive) = mpsc::channel();
+            let (events, results) = mpsc::channel();
+            workers.push(Worker {
+                ready,
+                start,
+                results,
+            });
+            let tx = tx.clone();
+            std::thread::spawn(move || {
+                let arrival = receive.recv().unwrap();
+                events.send(Ok(Event::Prefilled)).unwrap();
+                tx.send((i, arrival, Instant::now())).unwrap();
+                events
+                    .send(Ok(Event::Finished(Measure {
+                        queue_ms: 0.,
+                        prefill_ms: 1.,
+                        handoff_ms: 0.,
+                        decode_ms: 1.,
+                        worst_gap_ms: 1.,
+                        predicted: vec![i],
+                    })))
+                    .unwrap();
+            });
+        }
+        trial(&workers, Schedule::Isolated, "test", 0, &mut vec![])?;
+        let (first, _, finish) = rx.recv()?;
+        let (second, arrival, _) = rx.recv()?;
+        assert_eq!((first, second), (0, 1));
+        assert!(arrival >= finish);
+        Ok(())
     }
 
     #[test]
