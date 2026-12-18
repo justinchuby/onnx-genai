@@ -18591,6 +18591,66 @@ fn check_fused_binary_broadcast(
 
 #[test]
 #[ignore = "requires built Drift plugin and native backend libraries"]
+fn strict_matrix_admission() -> anyhow::Result<()> {
+    let path = PathBuf::from(
+        std::env::var_os("NXRT_ML_DRIFT_TEST_PLUGIN").context("select the built Drift plugin")?,
+    );
+    let device = std::env::var("NXRT_ML_DRIFT_TEST_DEVICE").unwrap_or_else(|_| "metal".into());
+    let provider = strict_provider(&path, &device)?;
+    let build = |graph| {
+        InferenceSession::builder()
+            .model_graph(graph, Arc::new(Default::default()))
+            .execution_provider(provider.clone())
+            .build()
+            .map_err(anyhow::Error::from)
+    };
+    check_grouped_matmul(build)?;
+
+    for dtype in [DataType::Float32, DataType::Float16, DataType::BFloat16] {
+        let mut graph = Graph::new();
+        graph.set_opset_import("com.microsoft", 1);
+        let left = graph.create_named_value("left", dtype, static_shape([0, 2]));
+        let right = graph.create_named_value("right", dtype, static_shape([2, 3]));
+        let output = graph.create_named_value("output", dtype, static_shape([0, 3]));
+        graph.set_inputs(vec![left, right]);
+        graph.set_outputs(vec![output]);
+        let mut matmul = Node::new(
+            NodeId(0),
+            "FusedMatMul",
+            vec![Some(left), Some(right)],
+            vec![output],
+        );
+        matmul.set_domain("com.microsoft");
+        graph.insert_node(matmul);
+        let left = Tensor::from_raw(dtype, vec![0, 2], &[])?;
+        let right = Tensor::from_raw(dtype, vec![2, 3], &vec![0; dtype.storage_bytes(6)])?;
+        let actual = build(graph)?.run(&[("left", &left), ("right", &right)])?;
+        assert_eq!(actual[0].dtype, dtype);
+        assert_eq!(actual[0].shape, [0, 3]);
+        assert!(actual[0].as_bytes().is_empty());
+    }
+    Ok(())
+}
+
+fn strict_provider(
+    path: &std::path::Path,
+    device: &str,
+) -> anyhow::Result<Arc<PluginExecutionProvider>> {
+    Ok(Arc::new(PluginExecutionProvider::new(
+        nxrt_session::plugin_interop::NativePluginSpec::host(
+            path.to_path_buf(),
+            Some(format!("ml_drift:{device}")),
+            "ml_drift",
+            device,
+            Default::default(),
+            nxrt_session::plugin_interop::HostPluginPlacement::Exclusive,
+        )?,
+        Arc::new(CpuExecutionProvider::new()?),
+    )?))
+}
+
+#[test]
+#[ignore = "requires built Drift plugin and native backend libraries"]
 fn strict_session() -> anyhow::Result<()> {
     anyhow::ensure!(
         std::env::var_os("NXRT_ML_DRIFT_BACKEND_LIBRARY").is_some(),
@@ -18614,18 +18674,7 @@ fn strict_session() -> anyhow::Result<()> {
     let weights = unsafe {
         diagnostics.get::<unsafe extern "C" fn() -> usize>(b"nxrt_drift_resident_initializers")?
     };
-    let cpu = Arc::new(CpuExecutionProvider::new()?);
-    let provider = Arc::new(PluginExecutionProvider::new(
-        nxrt_session::plugin_interop::NativePluginSpec::host(
-            path.clone(),
-            Some(format!("ml_drift:{device}")),
-            "ml_drift",
-            &device,
-            Default::default(),
-            nxrt_session::plugin_interop::HostPluginPlacement::Exclusive,
-        )?,
-        cpu,
-    )?);
+    let provider = strict_provider(&path, &device)?;
     let allocator = provider.shared_tensor_allocator()?;
     assert_eq!(allocator.is_some(), is_metal);
     if let Some(allocator) = allocator {
@@ -18885,16 +18934,19 @@ fn strict_session() -> anyhow::Result<()> {
         vec![output],
     ));
     // SAFETY: diagnostic symbols remain backed by the live library.
-    let before = unsafe { (regions(), weights()) };
+    let before = unsafe { (region_count(), regions(), weights()) };
     let mut session = build(projection.clone())?;
     for value in [2.0, 5.0] {
         let feed = Tensor::from_f32(&[1, 2], &[value, 3.0])?;
         let outputs = session.run(&[("x", &feed)])?;
         anyhow::ensure!(outputs[0].to_vec_f32() == [-value, -6.0]);
     }
+    // SAFETY: diagnostic symbols remain backed by the live library.
+    let after = unsafe { (region_count(), regions(), weights()) };
     anyhow::ensure!(
-        unsafe { (regions(), weights()) } == (before.0 + 2, before.1 + 1),
-        "MatMul and Neg should compile once together and bind their immutable matrix once"
+        after == (before.0 + 1, before.1 + 2, before.2 + 1),
+        "MatMul and Neg should compile once together and bind their immutable matrix once; \
+         (compiled regions, operations, resident initializers) changed from {before:?} to {after:?}"
     );
     println!("PASS: strict MatMul region reuses one resident weight with changing inputs");
     println!("PASS: strict batched MatMul with shared right matrix");

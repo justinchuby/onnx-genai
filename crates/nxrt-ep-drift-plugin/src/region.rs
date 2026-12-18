@@ -51,6 +51,12 @@ pub(super) fn record_resident_initializers(count: usize) {
     RESIDENT_INITIALIZERS.fetch_add(count, Ordering::Relaxed);
 }
 
+pub(super) fn record_compiled_region(operations: usize, resident_initializers: usize) {
+    COMPILED_REGIONS.fetch_add(1, Ordering::Relaxed);
+    COMPILED_OPERATIONS.fetch_add(operations, Ordering::Relaxed);
+    record_resident_initializers(resident_initializers);
+}
+
 use crate::drift::DRIFT_DOMAIN as DOMAIN;
 const OP: &str = "Region";
 const MATMUL: u32 = 9;
@@ -957,9 +963,8 @@ impl Kernel for RegionKernel {
                         "compile region",
                     )
                 }?;
-                COMPILED_REGIONS.fetch_add(1, Ordering::Relaxed);
-                COMPILED_OPERATIONS.fetch_add(self.instructions.len(), Ordering::Relaxed);
-                record_resident_initializers(
+                record_compiled_region(
+                    self.instructions.len(),
                     self.constants.iter().filter(|&&constant| constant).count(),
                 );
                 guard.insert(DeviceGraph {

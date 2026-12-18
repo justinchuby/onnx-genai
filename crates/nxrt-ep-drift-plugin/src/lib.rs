@@ -2327,7 +2327,10 @@ impl ExecutionProvider for DriftProvider {
             }
             match opcode(node, opset) {
                 Some(Lowering::Concat) => false,
-                Some(Lowering::MatMul) => float_inputs && matmul_shape(shapes).is_some(),
+                Some(Lowering::MatMul) => {
+                    (float_inputs && matmul_shape(shapes).is_some())
+                        || matmul::admits_empty_output(shapes, dtypes)
+                }
                 Some(Lowering::Layout(op)) => {
                     float_inputs && layout_shape(op, node, opset, shapes).is_some()
                 }

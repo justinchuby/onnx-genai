@@ -3011,6 +3011,28 @@ fn metal_v5_whole_graph_packed_expert_routes() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[test]
+fn whole_graph_does_not_claim_a_dense_grouped_projection() {
+    use nxrt_ir::{DataType, Node, NodeId, static_shape};
+
+    let mut graph = ir();
+    graph.set_opset_import(String::new(), 29);
+    let x = graph.create_named_value("x", DataType::Float32, static_shape([2, 2]));
+    let w = graph.create_named_value("w", DataType::Float32, static_shape([3, 2, 5]));
+    let routes = graph.create_named_value("routes", DataType::Int64, static_shape([2, 2]));
+    let y = graph.create_named_value("y", DataType::Float32, static_shape([2, 2, 5]));
+    graph.set_inputs(vec![x, w, routes]);
+    graph.set_outputs(vec![y]);
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "GroupedMatMul",
+        vec![Some(x), Some(w), Some(routes)],
+        vec![y],
+    ));
+    assert!(!crate::drift::graph::admits_source(&graph));
+    assert!(crate::drift::graph::diagnose_source_rejection(&graph).contains("GroupedMatMul"));
+}
+
 fn check_whole_graph_packed_expert_routes(
     tokens: usize,
     swiglu: bool,
@@ -3121,6 +3143,11 @@ fn check_whole_graph_packed_expert_routes(
     }
     let kernel = crate::drift::graph::prepare(backend.primitive_api.clone(), &graph)?;
 
+    assert!(
+        crate::drift::graph::admits_source(&graph),
+        "{}",
+        crate::drift::graph::diagnose_source_rejection(&graph)
+    );
     let mut packed = [0u8; 576];
     for (block, first_code) in packed.chunks_exact_mut(144).zip([2, 3, 5, 7]) {
         block[..2].copy_from_slice(&[0, 0x3c]); // FP16 delta = 1.

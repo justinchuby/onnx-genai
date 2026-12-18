@@ -1,6 +1,7 @@
 //! Translate a concrete ONNX graph to one primitive Drift executable.
 
 use std::{
+    cell::OnceCell,
     collections::HashMap,
     sync::{LazyLock, Mutex},
 };
@@ -270,6 +271,143 @@ fn has_unspecialized_model_function_call(graph: &Graph) -> bool {
         })
 }
 
+fn admits_grouped_projection<'g>(
+    graph: &'g Graph,
+    node: &Node,
+    matcher: &OnceCell<Option<MatchSession<'g>>>,
+) -> bool {
+    if !crate::grouped_matmul::matches(node) {
+        return false;
+    }
+    // The whole-graph emitter only lowers the packed replacement. Unfused
+    // dense banks belong to Drift's standalone GroupedMatMul kernel.
+    let Ok((mut folded, replacement)) = nxrt_ir::quantized_grouped::recognize_packed(graph, node)
+    else {
+        return false;
+    };
+    if !crate::packed_grouped::accepts_graph(&replacement)
+        || folded
+            .iter()
+            .any(|id| graph.node(*id).has_runtime_artifact())
+    {
+        return false;
+    }
+    folded.push(node.id());
+    matcher
+        .get_or_init(|| MatchSession::new(graph).ok())
+        .as_ref()
+        .is_some_and(|session| {
+            let outputs: Vec<_> = node.output_values().collect();
+            session.first_escaping_use(&folded, &outputs).is_none()
+        })
+}
+
+fn admits_source_port(graph: &Graph, id: ValueId) -> bool {
+    let value = graph.value(id);
+    value.tensor_shape().is_some()
+        && matches!(
+            value.dtype(),
+            DataType::Float32
+                | DataType::Float16
+                | DataType::BFloat16
+                | DataType::Float8E4M3FN
+                | DataType::Int64
+                | DataType::Uint8
+        )
+}
+
+fn admits_source_node<'g>(
+    graph: &'g Graph,
+    node: &Node,
+    grouped_matcher: &OnceCell<Option<MatchSession<'g>>>,
+) -> bool {
+    let specialized = specialize_gguf_for_graph(node);
+    let effective = specialized.as_ref().unwrap_or(node);
+    let version = if specialized.is_some() {
+        if effective.is_default_domain() { 29 } else { 1 }
+    } else {
+        graph.effective_opset(node).unwrap_or(0)
+    };
+    if !effective.overload.is_empty()
+        || effective.has_runtime_artifact()
+        || effective.attributes.values().any(|attr| {
+            matches!(
+                attr,
+                nxrt_ir::Attribute::Graph(_) | nxrt_ir::Attribute::Graphs(_)
+            )
+        })
+    {
+        return false;
+    }
+    if !effective.is_default_domain() {
+        return crate::packed_codecs::is_dequantize_gather(effective, version)
+            || crate::packed_matmul::accepts_graph(effective)
+            || crate::packed_grouped::accepts_graph(effective);
+    }
+    admits_grouped_projection(graph, effective, grouped_matcher)
+        || is_static_view(effective)
+        || graph_reduction(graph, effective).is_some()
+        || crate::cast::cast_target(effective, version).is_some()
+        || crate::cast::is_cast_like(effective, version)
+        || crate::SelectOp::for_node(effective, version).is_some()
+        || crate::attention::AttentionSpec::parse(effective, version).is_some()
+        || crate::rotary::Rotary::accepts_graph_node(effective, version)
+        || (crate::causal_conv::matches(effective, version)
+            && crate::causal_conv::Spec::parse(effective, version).is_ok())
+        || (crate::linear_attention::matches(effective, version)
+            && crate::linear_attention::Spec::parse(effective, version).is_ok())
+        || crate::gather_elements::is_gather_elements(effective, version)
+        || crate::scatter::is_scatter_elements(effective, version)
+        || crate::scatter::is_tensor_scatter(effective, version)
+        || nxrt_ir::packed_matmul::is_transposed_gemm(graph, effective)
+        || is_graph_conv_or_transpose(graph, effective)
+        || is_graph_layer_norm(effective, version)
+        || is_graph_resize(graph, effective)
+        || (effective.op_type == "ConstantOfShape"
+            && matches!(
+                effective.outputs(),
+                [Some(out)]
+                    if matches!(
+                        graph.value(*out).dtype(),
+                        DataType::Float32 | DataType::Int64
+                    )
+            ))
+        || matches!(
+            effective.op_type.as_str(),
+            "Shape"
+                | "Constant"
+                | "Range"
+                | "Abs"
+                | "Add"
+                | "BitwiseXor"
+                | "Clip"
+                | "Concat"
+                | "Cos"
+                | "DequantizePacked"
+                | "Div"
+                | "Gelu"
+                | "MatMul"
+                | "Max"
+                | "Min"
+                | "Mod"
+                | "Mul"
+                | "Neg"
+                | "Relu"
+                | "RMSNormalization"
+                | "Sigmoid"
+                | "Sign"
+                | "Sin"
+                | "Softmax"
+                | "Softplus"
+                | "Split"
+                | "Sqrt"
+                | "Sub"
+                | "Swish"
+                | "TopK"
+                | "Transpose"
+        )
+}
+
 pub(crate) fn diagnose_source_rejection(graph: &Graph) -> String {
     if has_unspecialized_model_function_call(graph) {
         return "has unspecialized model_functions call".into();
@@ -279,18 +417,8 @@ pub(crate) fn diagnose_source_rejection(graph: &Graph) -> String {
     }
     let mut bad = Vec::new();
     for &id in graph.inputs().iter().chain(graph.outputs()) {
-        let v = graph.value(id);
-        if v.tensor_shape().is_none()
-            || !matches!(
-                v.dtype(),
-                DataType::Float32
-                    | DataType::Float16
-                    | DataType::BFloat16
-                    | DataType::Float8E4M3FN
-                    | DataType::Int64
-                    | DataType::Uint8
-            )
-        {
+        if !admits_source_port(graph, id) {
+            let v = graph.value(id);
             bad.push(format!(
                 "port {:?} {:?} {:?}",
                 v.name,
@@ -299,97 +427,14 @@ pub(crate) fn diagnose_source_rejection(graph: &Graph) -> String {
             ));
         }
     }
+    let grouped_matcher = OnceCell::new();
     for node in graph.nodes().values() {
-        let version = graph.effective_opset(node).unwrap_or(0);
-        let specialized = specialize_gguf_for_graph(node);
-        let effective = specialized.as_ref().unwrap_or(node);
-        let eff_version = if specialized.is_some() {
-            if effective.is_default_domain() { 29 } else { 1 }
-        } else {
-            version
-        };
-        let ok = effective.overload.is_empty()
-            && !effective.has_runtime_artifact()
-            && !effective.attributes.values().any(|attr| {
-                matches!(
-                    attr,
-                    nxrt_ir::Attribute::Graph(_) | nxrt_ir::Attribute::Graphs(_)
-                )
-            })
-            && if !effective.is_default_domain() {
-                crate::packed_codecs::is_dequantize_gather(effective, eff_version)
-                    || crate::packed_matmul::accepts_graph(effective)
-                    || crate::packed_grouped::accepts_graph(effective)
-            } else {
-                is_static_view(effective)
-                    || graph_reduction(graph, effective).is_some()
-                    || crate::cast::cast_target(effective, eff_version).is_some()
-                    || crate::cast::is_cast_like(effective, eff_version)
-                    || crate::SelectOp::for_node(effective, eff_version).is_some()
-                    || crate::attention::AttentionSpec::parse(effective, eff_version).is_some()
-                    || crate::rotary::Rotary::accepts_graph_node(effective, eff_version)
-                    || (crate::causal_conv::matches(effective, eff_version)
-                        && crate::causal_conv::Spec::parse(effective, eff_version).is_ok())
-                    || (crate::linear_attention::matches(effective, eff_version)
-                        && crate::linear_attention::Spec::parse(effective, eff_version).is_ok())
-                    || crate::gather_elements::is_gather_elements(effective, eff_version)
-                    || crate::scatter::is_scatter_elements(effective, eff_version)
-                    || crate::scatter::is_tensor_scatter(effective, eff_version)
-                    || nxrt_ir::packed_matmul::is_transposed_gemm(graph, effective)
-                    || is_graph_conv_or_transpose(graph, effective)
-                    || is_graph_layer_norm(effective, eff_version)
-                    || is_graph_resize(graph, effective)
-                    || (effective.op_type == "ConstantOfShape"
-                        && matches!(
-                            effective.outputs(),
-                            [Some(out)]
-                                if matches!(
-                                    graph.value(*out).dtype(),
-                                    DataType::Float32 | DataType::Int64
-                                )
-                        ))
-                    || matches!(
-                        effective.op_type.as_str(),
-                        "Shape"
-                            | "Constant"
-                            | "Range"
-                            | "Abs"
-                            | "Add"
-                            | "BitwiseXor"
-                            | "Clip"
-                            | "Concat"
-                            | "Cos"
-                            | "DequantizePacked"
-                            | "Div"
-                            | "Gelu"
-                            | "GroupedMatMul"
-                            | "MatMul"
-                            | "Max"
-                            | "Min"
-                            | "Mod"
-                            | "Mul"
-                            | "Neg"
-                            | "Relu"
-                            | "RMSNormalization"
-                            | "Sigmoid"
-                            | "Sign"
-                            | "Sin"
-                            | "Softmax"
-                            | "Softplus"
-                            | "Split"
-                            | "Sqrt"
-                            | "Sub"
-                            | "Swish"
-                            | "TopK"
-                            | "Transpose"
-                    )
-            };
-        if !ok {
+        if !admits_source_node(graph, node, &grouped_matcher) {
             bad.push(format!(
                 "node({}::{} v{} name={})",
                 node.domain(),
                 node.op_type,
-                version,
+                graph.effective_opset(node).unwrap_or(0),
                 node.name
             ));
             if bad.len() >= 10 {
@@ -460,109 +505,18 @@ pub(crate) fn backend_supports_whole_graph(api: &Api) -> bool {
 }
 
 pub(crate) fn admits_source(graph: &Graph) -> bool {
+    let grouped_matcher = OnceCell::new();
     !has_unspecialized_model_function_call(graph)
         && graph.validate().is_ok()
-        && graph.inputs().iter().chain(graph.outputs()).all(|&id| {
-            let value = graph.value(id);
-            value.tensor_shape().is_some()
-                && matches!(
-                    value.dtype(),
-                    DataType::Float32
-                        | DataType::Float16
-                        | DataType::BFloat16
-                        | DataType::Float8E4M3FN
-                        | DataType::Int64
-                        | DataType::Uint8
-                )
-        })
-        && graph.nodes().values().all(|node| {
-            let version = graph.effective_opset(node).unwrap_or(0);
-            let specialized = specialize_gguf_for_graph(node);
-            let effective = specialized.as_ref().unwrap_or(node);
-            let eff_version = if specialized.is_some() {
-                if effective.is_default_domain() { 29 } else { 1 }
-            } else {
-                version
-            };
-            if !effective.overload.is_empty()
-                || effective.has_runtime_artifact()
-                || effective.attributes.values().any(|attr| {
-                    matches!(
-                        attr,
-                        nxrt_ir::Attribute::Graph(_) | nxrt_ir::Attribute::Graphs(_)
-                    )
-                })
-            {
-                return false;
-            }
-            if !effective.is_default_domain() {
-                return crate::packed_codecs::is_dequantize_gather(effective, eff_version)
-                    || crate::packed_matmul::accepts_graph(effective)
-                    || crate::packed_grouped::accepts_graph(effective);
-            }
-            is_static_view(effective)
-                || graph_reduction(graph, effective).is_some()
-                || crate::cast::cast_target(effective, eff_version).is_some()
-                || crate::cast::is_cast_like(effective, eff_version)
-                || crate::SelectOp::for_node(effective, eff_version).is_some()
-                || crate::attention::AttentionSpec::parse(effective, eff_version).is_some()
-                || crate::rotary::Rotary::accepts_graph_node(effective, eff_version)
-                || (crate::causal_conv::matches(effective, eff_version)
-                    && crate::causal_conv::Spec::parse(effective, eff_version).is_ok())
-                || (crate::linear_attention::matches(effective, eff_version)
-                    && crate::linear_attention::Spec::parse(effective, eff_version).is_ok())
-                || crate::gather_elements::is_gather_elements(effective, eff_version)
-                || crate::scatter::is_scatter_elements(effective, eff_version)
-                || crate::scatter::is_tensor_scatter(effective, eff_version)
-                || nxrt_ir::packed_matmul::is_transposed_gemm(graph, effective)
-                || is_graph_conv_or_transpose(graph, effective)
-                || is_graph_layer_norm(effective, eff_version)
-                || is_graph_resize(graph, effective)
-                || (effective.op_type == "ConstantOfShape"
-                    && matches!(
-                        effective.outputs(),
-                        [Some(out)]
-                            if matches!(
-                                graph.value(*out).dtype(),
-                                DataType::Float32 | DataType::Int64
-                            )
-                    ))
-                || matches!(
-                    effective.op_type.as_str(),
-                    "Shape"
-                        | "Constant"
-                        | "Range"
-                        | "Abs"
-                        | "Add"
-                        | "BitwiseXor"
-                        | "Clip"
-                        | "Concat"
-                        | "Cos"
-                        | "DequantizePacked"
-                        | "Div"
-                        | "Gelu"
-                        | "GroupedMatMul"
-                        | "MatMul"
-                        | "Max"
-                        | "Min"
-                        | "Mod"
-                        | "Mul"
-                        | "Neg"
-                        | "Relu"
-                        | "RMSNormalization"
-                        | "Sigmoid"
-                        | "Sign"
-                        | "Sin"
-                        | "Softmax"
-                        | "Softplus"
-                        | "Split"
-                        | "Sqrt"
-                        | "Sub"
-                        | "Swish"
-                        | "TopK"
-                        | "Transpose"
-                )
-        })
+        && graph
+            .inputs()
+            .iter()
+            .chain(graph.outputs())
+            .all(|&id| admits_source_port(graph, id))
+        && graph
+            .nodes()
+            .values()
+            .all(|node| admits_source_node(graph, node, &grouped_matcher))
 }
 
 fn graph_timer() -> Option<std::time::Instant> {
@@ -2206,6 +2160,7 @@ fn compile_graph(
     Vec<super::row_binding::RowBinding>,
 )> {
     let started = graph_timer();
+    let operations = graph.nodes().len();
     graph
         .validate()
         .map_err(|errors| invalid(format!("invalid ONNX graph: {errors:?}")))?;
@@ -7008,6 +6963,16 @@ MAIN_FUNCTION($0) {{
     )?);
     let compile_started = graph_timer();
     let executable = builder.compile(&outputs)?;
+    let resident_initializers = graph
+        .initializers()
+        .iter()
+        .filter(|(id, weight)| {
+            matches!(weight, WeightRef::Inline(_))
+                && !graph.inputs().contains(id)
+                && values.contains_key(id)
+        })
+        .count();
+    crate::region::record_compiled_region(operations, resident_initializers);
     if let Some((started, compile_started)) = started.zip(compile_started) {
         eprintln!(
             "drift-graph-compile nodes={} inputs={} outputs={} lower_ms={:.3} compile_ms={:.3}",
