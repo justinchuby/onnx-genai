@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex};
 use nxrt_ep_api::{EpError, Kernel, Result, TensorMut, TensorView};
 use nxrt_ir::linalg_ops::{self, LinalgOp};
 use nxrt_ir::matrix_ops::MatrixOp;
-use nxrt_ir::{DataType, Node, Shape};
+use nxrt_ir::{DataType, Node, Shape, as_static_shape};
 
 use super::{Backend, DeviceGraph, diagnostic, packed_codecs::flat_program, region::builder};
 
@@ -16,6 +16,9 @@ pub(super) struct Spec {
 fn error(name: &str, reason: impl std::fmt::Display) -> EpError {
     EpError::KernelFailed(format!("ML Drift {name}: {reason}"))
 }
+
+// Bound the host work of certifying one invocation, including all batch matrices.
+const MAX_INVERSE_CERTIFICATE_TERMS: usize = 1 << 24;
 
 impl Spec {
     pub(super) fn resolve(node: &Node, opset: u64) -> Result<Option<Self>> {
@@ -55,6 +58,11 @@ impl Spec {
                 Ok(())
             }
             (MatrixOp::Inverse, [x], [DataType::Float32]) if matches!(x.as_slice(), [.., m, n] if equal(m, n)) => {
+                if let Some(shape) = as_static_shape(x)
+                    && let [prefix @ .., _, order] = shape.as_slice()
+                {
+                    self.check_certificate_work(prefix, *order)?;
+                }
                 Ok(())
             }
             (MatrixOp::CDist { .. }, _, _) => {
@@ -67,6 +75,22 @@ impl Spec {
                 )))
             }
         }
+    }
+
+    fn check_certificate_work(self, batch_shape: &[usize], order: usize) -> Result<()> {
+        if order == 0 || batch_shape.contains(&0) {
+            return Ok(());
+        }
+        let terms = product(batch_shape)
+            .and_then(|b| order.checked_pow(3).and_then(|cube| b.checked_mul(cube)));
+        if terms.is_some_and(|terms| terms <= MAX_INVERSE_CERTIFICATE_TERMS) {
+            return Ok(());
+        }
+        Err(self.error(format_args!(
+            "cannot certify batch shape {batch_shape:?} and matrix order {order}: \
+             exceeds {MAX_INVERSE_CERTIFICATE_TERMS} host residual products per invocation; \
+             split the batch or select a different EP for larger matrices"
+        )))
     }
 
     pub(super) fn prepare(self, backend: Arc<Backend>) -> Box<dyn Kernel> {
@@ -92,6 +116,51 @@ fn product(shape: &[usize]) -> Option<usize> {
             .iter()
             .try_fold(1usize, |size, &dim| size.checked_mul(dim))
     }
+}
+
+fn widen_f32(value: f32) -> f64 {
+    let bits = value.to_bits();
+    if bits & 0x7f80_0000 != 0 {
+        return f64::from(value);
+    }
+    // Decode subnormals explicitly: a host configured to flush FP32 inputs
+    // must not change the matrix being certified.
+    let magnitude = f64::from(bits & 0x007f_ffff) * f64::from_bits((1023 - 149) << 52);
+    if bits >> 31 == 0 {
+        magnitude
+    } else {
+        -magnitude
+    }
+}
+
+fn certify_inverse(a: &[f32], b: &[f32], order: usize) -> std::result::Result<(), (usize, f64)> {
+    // FP32 products are exact in FP64. For a residual entry, begin with -I
+    // and add `order` products. With u=EPSILON and t=order*u, both the dot
+    // error and the error in its sum of absolute terms are bounded by
+    // gamma=t/(1-t) times the exact absolute sum. Expressed using the
+    // computed absolute sum the bound is t/(1-2t) <= 2t (t <= 1/4 here).
+    // Nonzero partial sums are multiples of 2^-298, far from FP64 underflow.
+    let error_scale = 2.0 * f64::EPSILON * order as f64;
+    for (row, left) in a.chunks_exact(order).enumerate() {
+        let mut upper = 0.0;
+        for col in 0..order {
+            let mut residual = if row == col { -1.0_f64 } else { 0.0 };
+            let mut abs_sum = residual.abs();
+            for (&x, &y) in left.iter().zip(b[col..].iter().step_by(order)) {
+                let term = widen_f32(x) * widen_f32(y);
+                residual += term;
+                abs_sum += term.abs();
+            }
+            let error = (error_scale * abs_sum).next_up();
+            let entry = (residual.abs() + error).next_up();
+            upper = (upper + entry).next_up();
+        }
+        // A right inverse exists when ||AB - I||_inf < 1 (Neumann series).
+        if !upper.is_finite() || upper >= 1.0 {
+            return Err((row, upper));
+        }
+    }
+    Ok(())
 }
 
 impl Kernel for MatrixKernel {
@@ -129,11 +198,17 @@ impl Kernel for MatrixKernel {
                 }
             },
             (MatrixOp::Inverse, [x]) => match x.shape {
-                [prefix @ .., m, n] if m == n && output.shape == x.shape => [
-                    product(prefix).ok_or_else(|| fail("batch count overflows"))?,
-                    *n,
-                    0,
-                ],
+                [prefix @ .., m, n] if m == n && output.shape == x.shape => {
+                    self.spec.check_certificate_work(prefix, *n)?;
+                    if output_elements == 0 {
+                        return Ok(());
+                    }
+                    [
+                        product(prefix).ok_or_else(|| fail("batch count overflows"))?,
+                        *n,
+                        0,
+                    ]
+                }
                 _ => {
                     return Err(fail(
                         "input must be square [...,N,N] and output must have the same shape",
@@ -243,16 +318,37 @@ impl Kernel for MatrixKernel {
         if result != 0 {
             return Err(diagnostic(self.spec.name, &error));
         }
+        drop(compiled);
         if let Some((values, status)) = inverse_stage {
-            for (matrix, (status, entries)) in status
+            // SAFETY: Inverse checked a dense, aligned, host-accessible FP32
+            // input of the same shape as the output. The GPU call has completed.
+            let input =
+                unsafe { std::slice::from_raw_parts(sources[0].cast::<f32>(), output_elements) };
+            let matrix_elements = second * second;
+            for (matrix, (status, (a, b))) in status
                 .into_iter()
-                .zip(values.chunks_exact(second * second))
+                .zip(
+                    input
+                        .chunks_exact(matrix_elements)
+                        .zip(values.chunks_exact(matrix_elements)),
+                )
                 .enumerate()
             {
                 let reason = match status {
-                    0 if entries.iter().all(|value| value.is_finite()) => continue,
+                    0 if b.iter().all(|value| value.is_finite()) => {
+                        if let Err((row, upper)) = certify_inverse(a, b, second) {
+                            return Err(self.spec.error(format_args!(
+                                "batch matrix {matrix}: GPU inverse could not be certified \
+                                 (residual upper bound for row {row}: {upper:.3e}, need < 1); \
+                                 verify the input or try an FP64-capable EP"
+                            )));
+                        }
+                        continue;
+                    }
                     0 => "inverse is outside finite FP32 range; select an FP64-capable EP",
-                    1 => "singular matrix",
+                    1 => {
+                        "zero pivot in GPU elimination; the matrix may be singular, or may need an FP64-capable EP"
+                    }
                     2 => "nonfinite input is unsupported",
                     _ => "elimination exceeded the GPU intermediate exponent range",
                 };
@@ -835,6 +931,34 @@ mod tests {
     }
 
     #[test]
+    fn inverse_certificate_bounds_roundoff_instead_of_trusting_the_computed_residual() {
+        let a = [1., 1., 0., 1.];
+        let inverse = [1., -1., 0., 1.];
+        assert_eq!(certify_inverse(&a, &inverse, 2), Ok(()));
+
+        // The first dot product has exact residual 1. Sequential FP64 loses
+        // that unit when the middle product is added, then reports zero.
+        let large = 2.0_f32.powi(100);
+        let a = [2., large, -large, 0., 1., 0., 0., 0., 1.];
+        let candidate = [1., 0., 0., 1., 1., 0., 1., 0., 1.];
+        assert!(matches!(certify_inverse(&a, &candidate, 3), Err((0, bound)) if bound >= 1.0));
+    }
+
+    #[test]
+    fn inverse_certificate_limits_total_static_batch_work() {
+        let spec = Spec {
+            operation: MatrixOp::Inverse,
+            name: "Inverse",
+        };
+        spec.admit(&[static_shape([8, 128, 128])], &[DataType::Float32])
+            .unwrap();
+        let error = spec
+            .admit(&[static_shape([9, 128, 128])], &[DataType::Float32])
+            .unwrap_err();
+        assert!(error.to_string().contains("split the batch"));
+    }
+
+    #[test]
     #[ignore = "requires the native Drift Metal backend"]
     fn inverse_preserves_destination_on_failed_batch() -> anyhow::Result<()> {
         let backend_path = std::env::var_os(crate::BACKEND_PATH).ok_or_else(|| {
@@ -846,40 +970,63 @@ mod tests {
             name: "Inverse",
         }
         .prepare(backend);
-        let shape = [2, 2, 2];
-        let strides = [4, 2, 1];
         let sentinel = f32::from_bits(0x7fc0_0001);
-        for (bad, reason) in [
-            ([1., 2., 2., 4.], "singular matrix"),
-            ([f32::NAN, 0., 0., 1.], "nonfinite input"),
+        let cases: [(usize, &[f32], &str); 5] = [
+            (2, &[1., 2., 2., 4.], "zero pivot in GPU elimination"),
+            (2, &[f32::NAN, 0., 0., 1.], "nonfinite input"),
             (
-                [f32::from_bits(1), 0., 0., 1.],
+                2,
+                &[f32::from_bits(1), 0., 0., 1.],
                 "inverse is outside finite FP32 range",
             ),
-        ] {
-            let input = [1., 0., 0., 1., bad[0], bad[1], bad[2], bad[3]];
-            let mut destination = [sentinel; 8];
-            let error = kernel
-                .execute(
-                    &[TensorView::new(
-                        DevicePtr(input.as_ptr().cast()),
-                        DataType::Float32,
-                        &shape,
-                        &strides,
-                        DeviceId::cpu(),
-                    )],
-                    &mut [TensorMut::new(
-                        DevicePtrMut(destination.as_mut_ptr().cast()),
-                        DataType::Float32,
-                        &shape,
-                        &strides,
-                        DeviceId::cpu(),
-                    )],
-                )
-                .unwrap_err();
+            (
+                3,
+                &[-1., -1., 0., 2., -2., -3., 3., -1., -3.],
+                "GPU inverse could not be certified",
+            ),
+            (
+                2,
+                &[1., 2.0_f32.powi(100), 0., 1.],
+                "GPU inverse could not be certified",
+            ),
+        ];
+        for (order, bad, reason) in cases {
+            let elements = order * order;
+            let shape = [2, order, order];
+            let strides = nxrt_ir::compute_contiguous_strides(&shape).unwrap();
+            let mut input = vec![0.; 2 * elements];
+            for row in 0..order {
+                input[row * (order + 1)] = 1.;
+            }
+            input[elements..].copy_from_slice(bad);
+            let mut destination = vec![sentinel; input.len()];
+            let result = kernel.execute(
+                &[TensorView::new(
+                    DevicePtr(input.as_ptr().cast()),
+                    DataType::Float32,
+                    &shape,
+                    &strides,
+                    DeviceId::cpu(),
+                )],
+                &mut [TensorMut::new(
+                    DevicePtrMut(destination.as_mut_ptr().cast()),
+                    DataType::Float32,
+                    &shape,
+                    &strides,
+                    DeviceId::cpu(),
+                )],
+            );
+            let Err(error) = result else {
+                panic!("expected batch matrix 1: {reason}, got output {destination:?}");
+            };
             let expected = format!("batch matrix 1: {reason}");
             assert!(error.to_string().contains(&expected), "{error}");
-            assert_eq!(destination.map(f32::to_bits), [sentinel.to_bits(); 8]);
+            assert!(
+                destination
+                    .iter()
+                    .all(|value| value.to_bits() == sentinel.to_bits()),
+                "a failed {order}x{order} batch changed the destination: {destination:?}"
+            );
         }
         Ok(())
     }

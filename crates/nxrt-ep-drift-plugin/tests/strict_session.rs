@@ -8524,7 +8524,7 @@ fn check_cdist_and_inverse(
         "{error}"
     );
     for (bad, reason) in [
-        ([1., 2., 2., 4.], "singular matrix"),
+        ([1., 2., 2., 4.], "zero pivot in GPU elimination"),
         ([f32::INFINITY, 0., 0., 1.], "nonfinite input"),
     ] {
         let mut session = build(inverse_graph())?;
