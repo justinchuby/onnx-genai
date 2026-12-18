@@ -33,6 +33,7 @@ nxrt-ep-api = { workspace = true }
 nxrt-ep-cpu = { workspace = true }
 nxrt-ep-cuda = { path = "../nxrt-ep-cuda", version = "=0.1.0-dev.8", optional = true, default-features = false }
 nxrt-tracer = { workspace = true }
+tracing = { workspace = true }
 # Shared with `nxrt-ep-cpu`, which already depends on it: the view
 # materialization in `executor/geometry.rs` is a bulk memory move on the
 # graph-output path and has to scale with cores the way the kernels do.

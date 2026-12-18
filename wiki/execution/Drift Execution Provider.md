@@ -172,13 +172,15 @@ flowchart TB
 |---|---|---|
 | `NXRT_DRIFT_METAL_TIMING` | 日志观测（presence） | 输出编译期内存分配、buffer plan、常驻输入及执行期 GPU/encode/wait 耗时 |
 | `NXRT_DRIFT_METAL_TRANSFER_TIMING` | 日志 + 额外 CB（presence） | 仅在同时设置 `NXRT_DRIFT_METAL_TIMING` 时生效；会额外拆分传输 command buffer 用于传输计时 |
-| `NXRT_DRIFT_METAL_RANGE_TIMING` | 执行调度（数值） | 即使未开 timing 也会显式请求 command-buffer 分段大小：`1` 请求每段 256 个 dispatch，`2..=65536` 请求指定分段大小，`0` 无效（实际段长仍可能受队列容量放大，且末段按剩余 dispatch 截断）；未设置时，dispatch 数 ≥ 128 的图以初始请求值 `8` 自动分段，并交由下述自适应控制器动态调参 |
-| `NXRT_DRIFT_METAL_TARGET_CB_MS` | 执行调度（数值，默认 `4.0`） | 闭环自适应 CB 时间片的目标 GPU 耗时（ms，`0` 禁用自适应或 `0.5..=100.0`），首轮仅当 CB 超过 `32 ms` 时触发提前适应，并将控制器**请求值**钳位在 `[2, 128]`（实际段长仍受队列容量与末段截断约束）；设为 `0` 仅停用自适应调参，不影响大图的初始 `8`-dispatch 自动分段；显式设置了 `NXRT_DRIFT_METAL_RANGE_TIMING` 时同样停用 |
+| `NXRT_DRIFT_METAL_DISPATCHES_PER_RANGE` | 执行调度（数值） | 即使未开 timing 也会显式请求 command-buffer 分段大小：`1..=65536` 请求指定 dispatch 数，`0` 无效（实际段长仍可能受队列容量放大，且末段按剩余 dispatch 截断）；未设置时，dispatch 数 ≥ 128 的图以初始请求值 `8` 自动分段，并交由下述自适应控制器动态调参 |
+| `NXRT_DRIFT_METAL_TARGET_CB_MS` | 执行调度（数值，默认 `4.0`） | 闭环自适应 CB 时间片的目标 GPU 耗时（ms，`0` 禁用自适应或 `0.5..=100.0`），首轮仅当 CB 超过 `32 ms` 时触发提前适应，并将控制器**请求值**钳位在 `[2, 128]`（实际段长仍受队列容量与末段截断约束）；设为 `0` 仅停用自适应调参，不影响大图的初始 `8`-dispatch 自动分段；显式设置了 `NXRT_DRIFT_METAL_DISPATCHES_PER_RANGE` 时同样停用 |
 | `NXRT_DRIFT_METAL_INTER_RUN_YIELD_MS` | 桌面响应（数值，默认 `1.5`） | 重负载前向（GPU 耗时 `>= 20 ms`，如长 prefill、多 token verify 或视频 VAE 解码）完成后，通过无锁 `next_submit_after_ns` 截止时间安排合成器冷却窗口（`0..=50.0` ms，`0` 禁用；对于 `>= 80 ms` 的超重突发，冷却时间会自动按比例放大至最高 `8 ms`，同时保留更高的显式覆盖值）；`< 20 ms` 的快速 LLM 解码前向保持 `0 ms` 不安排新的冷却（启用期间仍会读取 GPU 时间戳），但紧随重负载之后的下一次提交会在获取 `binding_mutex_` 之前等待未到期的遗留冷却窗口 |
 | `NXRT_DRIFT_METAL_MAX_INFLIGHT` | 执行调度（数值，默认 `0`） | 分段图图内并发 CB 上限（`0` 不限或 `1..=64`）；默认关闭以避免 Apple Paravirtual Metal 下图内 `waitUntilCompleted` 导致大块 `NoCopy` 权重 slab 被驱逐重钉住 |
 | `NXRT_DRIFT_METAL_CONCURRENT_GRAPH` | 执行调度（presence） | 对无子图模型启用并发图路径，并在使用 offset assignment 规划时尝试重定位符合条件的重叠输入 span |
 | `NXRT_DRIFT_METAL_SERIAL_SHARED_COPY` | 执行调度（presence） | 禁用共享拷贝的批量 compute pipeline，强制串行拷贝用于对比定位 |
 | `NXRT_DRIFT_METAL_DISABLE_TENSOR` | 兼容性控制（presence） | 跳过回退路径上的 Metal 4 编译器 Tensor 探测（不影响已直接检测到的 Metal 4 支持） |
+
+旧的 `NXRT_DRIFT_METAL_RANGE_TIMING` 已移除；如果之前用 `1` 请求每段 256 个 dispatch，新变量应设为 `256`。
 
 在 macOS 上验证重负载推理期间的桌面合成器响应度时，可配合跨进程 120 Hz Metal 渲染探针
 `scripts/check_metal_ui_responsiveness.py`（支持 `--max-p99-ms` / `--max-frame-ms` 门禁）。

@@ -82,6 +82,7 @@ compile_error!(
 );
 
 pub mod arch;
+mod bench_tuning;
 pub mod blas;
 pub mod capture;
 pub mod cudnn;

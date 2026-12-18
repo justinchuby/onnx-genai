@@ -33,12 +33,14 @@ cuda-13000 = [
     "nxrt-cuda-version-guard/cuda-13000",
     "nxrt-cuda-memory/cuda-13000",
 ]
+# Developer A/B controls; never forward this from a production feature.
+bench-tuning = []
 # Opt-in for real CUDA integration tests. Without this feature they are reported as ignored.
 # Enables this crate's test-only CUDA hooks, including the isolated capture-error
 # reset, and forwards to nxrt-cuda-memory so its `gpu-tests`-gated APIs
 # (e.g. `CudaVmmAllocator::install_driver_faults`, used by `weight_paging.rs`
 # fault-injection tests) compile only for the explicit GPU-test contract.
-gpu-tests = ["nxrt-cuda-memory/gpu-tests"]
+gpu-tests = ["bench-tuning", "nxrt-cuda-memory/gpu-tests"]
 
 [dependencies]
 nxrt-memory-api = { workspace = true }
@@ -52,6 +54,7 @@ nxrt-ep-cpu = { workspace = true }
 nxrt-optimizer = { workspace = true }
 nxrt-quantization = { workspace = true }
 thiserror = { workspace = true }
+tracing = { workspace = true }
 half = { workspace = true }
 libloading = { workspace = true }
 arc-swap = { workspace = true }

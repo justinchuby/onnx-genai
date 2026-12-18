@@ -496,7 +496,7 @@ impl OptimizationPass for CudaRsqrtFusion {
 /// `ONNX_GENAI_CUDA_L2NORM_FUSION=0` keeps the exported unfused
 /// `ReduceSumSquare → Sqrt → Div` chain — for A/B measurement or rollback.
 fn l2_normalize_fusion_disabled() -> bool {
-    std::env::var_os("ONNX_GENAI_CUDA_L2NORM_FUSION").is_some_and(|v| v == "0")
+    crate::bench_tuning::var_os("ONNX_GENAI_CUDA_L2NORM_FUSION").is_some_and(|v| v == "0")
 }
 
 /// Collapse the Gated-DeltaNet query/key **L2 normalization** glue
@@ -709,7 +709,7 @@ pub(crate) struct CudaLinearAttentionGatingFusion;
 const LINEAR_ATTENTION_GATING_DISABLE_ENV: &str = "ONNX_GENAI_CUDA_DISABLE_LINATTN_GATING_FUSION";
 
 fn linear_attention_gating_disabled() -> bool {
-    std::env::var_os(LINEAR_ATTENTION_GATING_DISABLE_ENV)
+    crate::bench_tuning::var_os(LINEAR_ATTENTION_GATING_DISABLE_ENV)
         .is_some_and(|value| value != "0" && !value.is_empty())
 }
 
@@ -993,7 +993,7 @@ pub(crate) struct CudaDropNormalizationCasts;
 const NORM_CAST_FOLD_DISABLE_ENV: &str = "ONNX_GENAI_CUDA_DISABLE_NORM_CAST_FOLD";
 
 pub(crate) fn norm_cast_fold_disabled() -> bool {
-    std::env::var_os(NORM_CAST_FOLD_DISABLE_ENV)
+    crate::bench_tuning::var_os(NORM_CAST_FOLD_DISABLE_ENV)
         .is_some_and(|value| value != "0" && !value.is_empty())
 }
 
@@ -1258,7 +1258,7 @@ impl CudaDropNormalizationCasts {
 const SKIP_RMSNORM_FUSION_ENABLE_ENV: &str = "ONNX_GENAI_CUDA_ENABLE_SKIP_RMSNORM_FUSION";
 
 fn skip_rmsnorm_fusion_enabled() -> bool {
-    std::env::var_os(SKIP_RMSNORM_FUSION_ENABLE_ENV)
+    crate::bench_tuning::var_os(SKIP_RMSNORM_FUSION_ENABLE_ENV)
         .is_some_and(|value| value != "0" && !value.is_empty())
 }
 
@@ -1697,7 +1697,7 @@ pub(crate) struct CudaFoldConstantCast;
 const CONST_CAST_FOLD_DISABLE_ENV: &str = "ONNX_GENAI_CUDA_DISABLE_CONST_CAST_FOLD";
 
 fn const_cast_fold_disabled() -> bool {
-    std::env::var_os(CONST_CAST_FOLD_DISABLE_ENV)
+    crate::bench_tuning::var_os(CONST_CAST_FOLD_DISABLE_ENV)
         .is_some_and(|value| value != "0" && !value.is_empty())
 }
 
@@ -1887,7 +1887,7 @@ pub(crate) struct CudaDropIdentityCast;
 const IDENTITY_CAST_FOLD_DISABLE_ENV: &str = "ONNX_GENAI_CUDA_DISABLE_IDENTITY_CAST_FOLD";
 
 fn identity_cast_fold_disabled() -> bool {
-    std::env::var_os(IDENTITY_CAST_FOLD_DISABLE_ENV)
+    crate::bench_tuning::var_os(IDENTITY_CAST_FOLD_DISABLE_ENV)
         .is_some_and(|value| value != "0" && !value.is_empty())
 }
 
@@ -2160,7 +2160,7 @@ const RMSNORM_FUSION_WARP_HALF4_MULTIPLE: usize = 128;
 const RMSNORM_FUSION_DISABLE_ENV: &str = "ONNX_GENAI_CUDA_DISABLE_RMSNORM_FUSION";
 
 fn rmsnorm_fusion_disabled() -> bool {
-    std::env::var_os(RMSNORM_FUSION_DISABLE_ENV)
+    crate::bench_tuning::var_os(RMSNORM_FUSION_DISABLE_ENV)
         .is_some_and(|value| value != "0" && !value.is_empty())
 }
 
@@ -2682,21 +2682,12 @@ impl CudaSkipRmsNormMatMulFusion {
         let input_probe =
             self.preceding_gemv_attributed(graph, input_value, norm_size, projections);
         let skip_probe = self.preceding_gemv_attributed(graph, skip_value, norm_size, projections);
-        if std::env::var_os("ONNX_GENAI_CUDA_DEBUG_RMSNORM_FOLD").is_some() {
-            let describe = |r: &Result<NodeId, &'static str>| match r {
-                Ok(_) => "OK".to_string(),
-                Err(reason) => (*reason).to_string(),
-            };
-            eprintln!(
-                "rmsnorm_fold_probe: norm={} input={} skip={}",
-                graph
-                    .try_node(skip_id)
-                    .map(|n| n.name.as_str())
-                    .unwrap_or("<unnamed>"),
-                describe(&input_probe),
-                describe(&skip_probe),
-            );
-        }
+        tracing::debug!(
+            norm = graph.try_node(skip_id).map_or("<unnamed>", |n| n.name.as_str()),
+            input = ?input_probe,
+            skip = ?skip_probe,
+            "CUDA RMSNorm projection fusion eligibility"
+        );
         let (preceding_id, preceding_out, residual) = match (input_probe, skip_probe) {
             (Ok(preceding), Err(_)) => (preceding, input_value, skip_value),
             (Err(_), Ok(preceding)) => (preceding, skip_value, input_value),
@@ -2732,17 +2723,15 @@ impl CudaSkipRmsNormMatMulFusion {
                 return None;
             }
             if !self.following_gemv_is_fusable(graph, *following_id, projections) {
-                if std::env::var_os("ONNX_GENAI_CUDA_DEBUG_RMSNORM_FOLD").is_some() {
-                    let n = graph.node(*following_id);
-                    eprintln!(
-                        "rmsnorm_fold_decline: following GEMV not prologue-capable: op={} name={} inputs={} K={:?} N={:?}",
-                        n.op_type,
-                        n.name,
-                        n.input_values().count(),
-                        n.attr("K").and_then(Attribute::as_int),
-                        n.attr("N").and_then(Attribute::as_int),
-                    );
-                }
+                let n = graph.node(*following_id);
+                tracing::debug!(
+                    op = n.op_type.as_str(),
+                    node = n.name.as_str(),
+                    inputs = n.input_values().count(),
+                    k = ?n.attr("K").and_then(Attribute::as_int),
+                    n = ?n.attr("N").and_then(Attribute::as_int),
+                    "CUDA RMSNorm projection fusion declined: consuming GEMV cannot fuse the prologue"
+                );
                 return None;
             }
         }
@@ -3304,7 +3293,8 @@ struct Projection {
 const QKV_FUSION_ENABLE_ENV: &str = "ONNX_GENAI_CUDA_ENABLE_QKV_FUSION";
 
 fn qkv_fusion_enabled() -> bool {
-    std::env::var_os(QKV_FUSION_ENABLE_ENV).is_some_and(|value| value != "0" && !value.is_empty())
+    crate::bench_tuning::var_os(QKV_FUSION_ENABLE_ENV)
+        .is_some_and(|value| value != "0" && !value.is_empty())
 }
 
 /// Fuse the three per-decoder-layer attention projections (`q_proj`, `k_proj`,
@@ -4163,7 +4153,7 @@ fn collect_captured_values(graph: &Graph) -> std::collections::HashSet<ValueId> 
 const FUSED_GEMM_FUSION_ENABLE_ENV: &str = "ONNX_GENAI_CUDA_ENABLE_FUSED_GEMM_FUSION";
 
 fn fused_gemm_fusion_enabled() -> bool {
-    std::env::var_os(FUSED_GEMM_FUSION_ENABLE_ENV)
+    crate::bench_tuning::var_os(FUSED_GEMM_FUSION_ENABLE_ENV)
         .is_some_and(|value| value != "0" && !value.is_empty())
 }
 
