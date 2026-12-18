@@ -1194,6 +1194,7 @@ impl BlockQuantizedMatMulKernel {
                 rows: m,
                 k: self.k,
                 n: self.n,
+                tensor_cores: self.arch.tier.has_tensor_cores(),
             },
         )?;
         if !deferred {

@@ -933,3 +933,485 @@ extern "C" __global__ void __launch_bounds__(Q8_GEMM_THREADS) NAME( \
 Q8_0_GEMM_ENTRY(q8_0_gemm_q8_0, Q8_0_FMT_Q8_0, 34)
 Q8_0_GEMM_ENTRY(q8_0_gemm_q4_0, Q8_0_FMT_Q4_0, 18)
 Q8_0_GEMM_ENTRY(q8_0_gemm_q5_0, Q8_0_FMT_Q5_0, 22)
+
+// ---------------------------------------------------------------------------
+// Tensor-core tiles (sm_80+). Each K step decodes the CTA's weight blocks once
+// into signed int8 tiles in shared memory (the Q4_0, Q5_0 and Q6_K offsets
+// applied to the weights), and int8 mma.sync produces every sub-block's exact
+// integer dot. Integer sums are order independent, and every f32 combine and
+// the K-ordered fold use the same expressions as the dp4a tiles above, so
+// results stay bit-identical to them and to the CPU EP. A 128-thread CTA owns
+// a 64x64 output tile; warp w owns rows 32*(w>>1).. and columns 32*(w&1)..
+
+#define Q8M_TM 64
+#define Q8M_TN 64
+#define Q8M_THREADS 128
+// 256 codes per row plus 16 bytes: the 8 rows x 4 words of one fragment load
+// fall on 32 distinct banks.
+#define Q8M_PITCH 272
+
+__device__ __forceinline__ void q8m_mma_k32(int (&d)[4], const int (&a)[4], int b0, int b1) {
+#if __CUDA_ARCH__ >= 800
+    asm volatile(
+        "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+        : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#endif
+}
+
+__device__ __forceinline__ void q8m_mma_k16(int (&d)[4], int a0, int a1, int b0) {
+#if __CUDA_ARCH__ >= 800
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 "
+        "{%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};\n"
+        : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
+        : "r"(a0), "r"(a1), "r"(b0));
+#endif
+}
+
+// Four signed weights at values k..k+3 (k % 4 == 0) of a q8_k super-block.
+template<int FMT>
+__device__ __forceinline__ unsigned int q8m_k_word(const unsigned char* __restrict__ w, int k) {
+    const int s = k >> 5;
+    const int i = k & 31;
+    if (FMT == Q8K_FMT_Q6_K) {
+        const int half = s >> 2;
+        const int quarter = s & 3;
+        const unsigned int low =
+            (q8k_load_u32_2(w + 64 * half + 32 * (quarter & 1) + i) >> (quarter < 2 ? 0u : 4u))
+            & 0x0f0f0f0fu;
+        const unsigned int high =
+            (q8k_load_u32_2(w + 128 + 32 * half + i) >> (2u * (unsigned int)quarter)) & 0x03030303u;
+        return __vsub4(low | (high << 4), 0x20202020u);
+    }
+    const int qs = FMT == Q8K_FMT_Q5_K ? 48 : 16;
+    unsigned int value =
+        (q8k_load_u32_2(w + qs + 32 * (s >> 1) + i) >> (4u * (unsigned int)(s & 1))) & 0x0f0f0f0fu;
+    if (FMT == Q8K_FMT_Q5_K) {
+        value |= ((q8k_load_u32_2(w + 16 + i) >> (unsigned int)s) & 0x01010101u) << 4;
+    }
+    return value;
+}
+
+// Four signed weights at values k..k+3 (k % 4 == 0) of a q8_0-family block.
+template<int FMT>
+__device__ __forceinline__ unsigned int q8m_0_word(const unsigned char* __restrict__ w, int k) {
+    if (FMT == Q8_0_FMT_Q8_0) {
+        return q8k_load_u32_2(w + 2 + k);
+    }
+    const unsigned char* qs = w + (FMT == Q8_0_FMT_Q5_0 ? 6 : 2);
+    unsigned int value = (q8k_load_u32_2(qs + (k & 15)) >> (k < 16 ? 0u : 4u)) & 0x0f0f0f0fu;
+    if (FMT == Q8_0_FMT_Q5_0) {
+        value |= q8_0_spread4((q8k_load_u32_2(w + 2) >> k) & 15u);
+        return __vsub4(value, 0x10101010u);
+    }
+    return __vsub4(value, 0x08080808u);
+}
+
+// Stage Q8M_TM rows x `count` codes (a multiple of 16) from `offset`.
+__device__ __forceinline__ void q8m_stage_codes(
+    signed char* __restrict__ a_s,
+    const signed char* __restrict__ codes,
+    unsigned long long row_codes,
+    unsigned long long offset,
+    int count,
+    unsigned long long rows)
+{
+    for (int i = (int)threadIdx.x; i < Q8M_TM * 16; i += Q8M_THREADS) {
+        const int r = i >> 4;
+        const int q = i & 15;
+        const unsigned long long row = (unsigned long long)blockIdx.y * Q8M_TM + r;
+        int4 value = make_int4(0, 0, 0, 0);
+        if (row < rows && q * 16 < count) {
+            value = *reinterpret_cast<const int4*>(codes + row * row_codes + offset + q * 16);
+        }
+        *reinterpret_cast<int4*>(a_s + r * Q8M_PITCH + q * 16) = value;
+    }
+}
+
+// m16n8k32 A fragment: rows rb..rb+15, codes kb..kb+31.
+__device__ __forceinline__ void q8m_load_a32(
+    int (&a)[4], const signed char* __restrict__ a_s, int rb, int kb, int g, int t)
+{
+    const signed char* p = a_s + (rb + g) * Q8M_PITCH + kb + 4 * t;
+    a[0] = *reinterpret_cast<const int*>(p);
+    a[1] = *reinterpret_cast<const int*>(p + 8 * Q8M_PITCH);
+    a[2] = *reinterpret_cast<const int*>(p + 16);
+    a[3] = *reinterpret_cast<const int*>(p + 8 * Q8M_PITCH + 16);
+}
+
+template<int FMT, int BLOCK_BYTES>
+__device__ __forceinline__ void q8k_mma(
+    const unsigned char* __restrict__ packed,
+    const signed char* __restrict__ codes,
+    const float* __restrict__ scales,
+    const short* __restrict__ bsums,
+    const float* __restrict__ bias,
+    float* __restrict__ output,
+    const unsigned long long rows,
+    const int n,
+    const int blocks)
+{
+#if __CUDA_ARCH__ >= 800
+    __shared__ __align__(16) signed char a_s[Q8M_TM * Q8M_PITCH];
+    __shared__ __align__(16) signed char w_s[Q8M_TN * Q8M_PITCH];
+    // Q4_K/Q5_K: eight 6-bit scales and minimums; Q6_K: sixteen signed scales.
+    __shared__ int sc_s[Q8M_TN][16];
+    __shared__ int mn_s[Q8M_TN][8];
+    __shared__ float d_s[Q8M_TN];
+    __shared__ float dmin_s[Q8M_TN];
+    __shared__ float as_s[Q8M_TM];
+    __shared__ int bp_s[Q8M_TM][8];
+
+    const int lane = (int)(threadIdx.x & 31u);
+    const int g = lane >> 2;
+    const int t = lane & 3;
+    const int wm = 32 * (int)(threadIdx.x >> 6);
+    const int wn = 32 * (int)((threadIdx.x >> 5) & 1u);
+    const int col0 = (int)blockIdx.x * Q8M_TN;
+    const unsigned long long row0 = (unsigned long long)blockIdx.y * Q8M_TM;
+    const unsigned long long row_bytes = (unsigned long long)blocks * BLOCK_BYTES;
+    float sum[2][4][4];
+#pragma unroll
+    for (int mi = 0; mi < 2; ++mi)
+#pragma unroll
+        for (int ni = 0; ni < 4; ++ni)
+#pragma unroll
+            for (int r = 0; r < 4; ++r) sum[mi][ni][r] = 0.0f;
+
+    for (int b = 0; b < blocks; ++b) {
+        __syncthreads();
+        q8m_stage_codes(
+            a_s, codes, (unsigned long long)blocks * Q8K_QK, (unsigned long long)b * Q8K_QK,
+            Q8K_QK, rows);
+        for (int i = (int)threadIdx.x; i < Q8M_TN * 64; i += Q8M_THREADS) {
+            const int c = i >> 6;
+            const int word = i & 63;
+            const int feature = col0 + c;
+            unsigned int value = 0u;
+            if (feature < n) {
+                value = q8m_k_word<FMT>(
+                    packed + (unsigned long long)feature * row_bytes
+                        + (unsigned long long)b * BLOCK_BYTES,
+                    4 * word);
+            }
+            *reinterpret_cast<unsigned int*>(w_s + c * Q8M_PITCH + 4 * word) = value;
+        }
+        if (threadIdx.x < Q8M_TN) {
+            const int c = (int)threadIdx.x;
+            const int feature = col0 + c;
+            float d = 0.0f;
+            float dmin = 0.0f;
+            if (feature < n) {
+                const unsigned char* w = packed + (unsigned long long)feature * row_bytes
+                    + (unsigned long long)b * BLOCK_BYTES;
+                if (FMT == Q8K_FMT_Q6_K) {
+                    for (int j = 0; j < 16; ++j) {
+                        sc_s[c][j] = (int)(signed char)w[192 + j];
+                    }
+                    d = q8k_half(*reinterpret_cast<const unsigned short*>(w + 208));
+                } else {
+                    const uint4 header = q8k_load_u4_2(w);
+                    for (int j = 0; j < 8; ++j) {
+                        q8k_scale_min(header, j, &sc_s[c][j], &mn_s[c][j]);
+                    }
+                    d = q8k_half(header.x);
+                    dmin = q8k_half(header.x >> 16);
+                }
+            } else {
+                for (int j = 0; j < 16; ++j) {
+                    sc_s[c][j] = 0;
+                }
+                for (int j = 0; j < 8; ++j) {
+                    mn_s[c][j] = 0;
+                }
+            }
+            d_s[c] = d;
+            dmin_s[c] = dmin;
+        } else {
+            const int r = (int)threadIdx.x - Q8M_TN;
+            const unsigned long long row = row0 + r;
+            as_s[r] = row < rows ? scales[row * blocks + b] : 0.0f;
+            for (int s = 0; s < 8; ++s) {
+                bp_s[r][s] = row < rows
+                    ? (int)bsums[(row * blocks + b) * 16 + 2 * s]
+                        + (int)bsums[(row * blocks + b) * 16 + 2 * s + 1]
+                    : 0;
+            }
+        }
+        __syncthreads();
+
+        int scaled[2][4][4];
+#pragma unroll
+        for (int mi = 0; mi < 2; ++mi)
+#pragma unroll
+            for (int ni = 0; ni < 4; ++ni)
+#pragma unroll
+                for (int r = 0; r < 4; ++r) scaled[mi][ni][r] = 0;
+        if (FMT == Q8K_FMT_Q6_K) {
+            // Sixteen 16-value scale groups: one k16 product per group.
+            for (int q = 0; q < 16; ++q) {
+                const int kb = 16 * q;
+                int a[2][2];
+#pragma unroll
+                for (int mi = 0; mi < 2; ++mi) {
+                    const signed char* p = a_s + (wm + 16 * mi + g) * Q8M_PITCH + kb + 4 * t;
+                    a[mi][0] = *reinterpret_cast<const int*>(p);
+                    a[mi][1] = *reinterpret_cast<const int*>(p + 8 * Q8M_PITCH);
+                }
+#pragma unroll
+                for (int ni = 0; ni < 4; ++ni) {
+                    const int cb = wn + 8 * ni;
+                    const int b0 =
+                        *reinterpret_cast<const int*>(w_s + (cb + g) * Q8M_PITCH + kb + 4 * t);
+                    const int sc0 = sc_s[cb + 2 * t][q];
+                    const int sc1 = sc_s[cb + 2 * t + 1][q];
+#pragma unroll
+                    for (int mi = 0; mi < 2; ++mi) {
+                        int d[4] = {0, 0, 0, 0};
+                        q8m_mma_k16(d, a[mi][0], a[mi][1], b0);
+                        scaled[mi][ni][0] += sc0 * d[0];
+                        scaled[mi][ni][1] += sc1 * d[1];
+                        scaled[mi][ni][2] += sc0 * d[2];
+                        scaled[mi][ni][3] += sc1 * d[3];
+                    }
+                }
+            }
+        } else {
+            for (int s = 0; s < 8; ++s) {
+                const int kb = 32 * s;
+                int a[2][4];
+#pragma unroll
+                for (int mi = 0; mi < 2; ++mi) {
+                    q8m_load_a32(a[mi], a_s, wm + 16 * mi, kb, g, t);
+                }
+#pragma unroll
+                for (int ni = 0; ni < 4; ++ni) {
+                    const int cb = wn + 8 * ni;
+                    const signed char* p = w_s + (cb + g) * Q8M_PITCH + kb + 4 * t;
+                    const int b0 = *reinterpret_cast<const int*>(p);
+                    const int b1 = *reinterpret_cast<const int*>(p + 16);
+                    const int sc0 = sc_s[cb + 2 * t][s];
+                    const int sc1 = sc_s[cb + 2 * t + 1][s];
+#pragma unroll
+                    for (int mi = 0; mi < 2; ++mi) {
+                        int d[4] = {0, 0, 0, 0};
+                        q8m_mma_k32(d, a[mi], b0, b1);
+                        scaled[mi][ni][0] += sc0 * d[0];
+                        scaled[mi][ni][1] += sc1 * d[1];
+                        scaled[mi][ni][2] += sc0 * d[2];
+                        scaled[mi][ni][3] += sc1 * d[3];
+                    }
+                }
+            }
+        }
+#pragma unroll
+        for (int mi = 0; mi < 2; ++mi)
+#pragma unroll
+            for (int ni = 0; ni < 4; ++ni)
+#pragma unroll
+                for (int r = 0; r < 4; ++r) {
+                    const int rr = wm + 16 * mi + g + 8 * (r >> 1);
+                    const int cc = wn + 8 * ni + 2 * t + (r & 1);
+                    const float activation_scale = as_s[rr];
+                    float result;
+                    if (FMT == Q8K_FMT_Q6_K) {
+                        result = __fmul_rn(
+                            __fmul_rn(activation_scale, d_s[cc]), (float)scaled[mi][ni][r]);
+                    } else {
+                        int minimum = 0;
+#pragma unroll
+                        for (int s = 0; s < 8; ++s) {
+                            minimum += mn_s[cc][s] * bp_s[rr][s];
+                        }
+                        result = __fsub_rn(
+                            __fmul_rn(__fmul_rn(activation_scale, d_s[cc]),
+                                      (float)scaled[mi][ni][r]),
+                            __fmul_rn(__fmul_rn(activation_scale, dmin_s[cc]), (float)minimum));
+                    }
+                    sum[mi][ni][r] = __fadd_rn(sum[mi][ni][r], result);
+                }
+    }
+#pragma unroll
+    for (int mi = 0; mi < 2; ++mi)
+#pragma unroll
+        for (int ni = 0; ni < 4; ++ni)
+#pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                const unsigned long long row = row0 + wm + 16 * mi + g + 8 * (r >> 1);
+                const int feature = col0 + wn + 8 * ni + 2 * t + (r & 1);
+                if (row < rows && feature < n) {
+                    output[row * (unsigned long long)n + feature] =
+                        __fadd_rn(sum[mi][ni][r], bias ? bias[feature] : 0.0f);
+                }
+            }
+#endif
+}
+
+#define Q8K_MMA_ENTRY(NAME, FMT, BYTES) \
+extern "C" __global__ void __launch_bounds__(Q8M_THREADS) NAME( \
+    const unsigned char* __restrict__ packed, \
+    const signed char* __restrict__ codes, \
+    const float* __restrict__ scales, \
+    const short* __restrict__ bsums, \
+    const float* __restrict__ bias, \
+    float* __restrict__ output, \
+    const unsigned long long rows, \
+    const int n, \
+    const int blocks) \
+{ \
+    q8k_mma<FMT, BYTES>(packed, codes, scales, bsums, bias, output, rows, n, blocks); \
+}
+
+Q8K_MMA_ENTRY(q8k_mma_q4_k, Q8K_FMT_Q4_K, 144)
+Q8K_MMA_ENTRY(q8k_mma_q5_k, Q8K_FMT_Q5_K, 176)
+Q8K_MMA_ENTRY(q8k_mma_q6_k, Q8K_FMT_Q6_K, 210)
+
+// q8_0 family: each K step decodes eight 32-value blocks (256 values).
+template<int FMT, int BLOCK_BYTES>
+__device__ __forceinline__ void q8_0_mma(
+    const unsigned char* __restrict__ packed,
+    const signed char* __restrict__ codes,
+    const float* __restrict__ scales,
+    const float* __restrict__ bias,
+    float* __restrict__ output,
+    unsigned int* __restrict__ status,
+    const unsigned int status_override,
+    const unsigned long long rows,
+    const int n,
+    const int blocks)
+{
+#if __CUDA_ARCH__ >= 800
+    constexpr int STEP_BLOCKS = Q8_STEP_VALUES / Q8_0_QK;
+    __shared__ __align__(16) signed char a_s[Q8M_TM * Q8M_PITCH];
+    __shared__ __align__(16) signed char w_s[Q8M_TN * Q8M_PITCH];
+    __shared__ float ws_s[Q8M_TN][STEP_BLOCKS];
+    __shared__ float as_s[Q8M_TM][STEP_BLOCKS];
+
+    const int lane = (int)(threadIdx.x & 31u);
+    const int g = lane >> 2;
+    const int t = lane & 3;
+    const int wm = 32 * (int)(threadIdx.x >> 6);
+    const int wn = 32 * (int)((threadIdx.x >> 5) & 1u);
+    const int col0 = (int)blockIdx.x * Q8M_TN;
+    const unsigned long long row0 = (unsigned long long)blockIdx.y * Q8M_TM;
+    const unsigned long long row_bytes = (unsigned long long)blocks * BLOCK_BYTES;
+    const unsigned long long row_codes = (unsigned long long)blocks * Q8_0_QK;
+    const int steps = (blocks + STEP_BLOCKS - 1) / STEP_BLOCKS;
+    float sum[2][4][4];
+#pragma unroll
+    for (int mi = 0; mi < 2; ++mi)
+#pragma unroll
+        for (int ni = 0; ni < 4; ++ni)
+#pragma unroll
+            for (int r = 0; r < 4; ++r) sum[mi][ni][r] = 0.0f;
+
+    for (int step = 0; step < steps; ++step) {
+        const int first = step * STEP_BLOCKS;
+        const int count = min(STEP_BLOCKS, blocks - first);
+        __syncthreads();
+        q8m_stage_codes(
+            a_s, codes, row_codes, (unsigned long long)first * Q8_0_QK, count * Q8_0_QK, rows);
+        for (int i = (int)threadIdx.x; i < Q8M_TN * 64; i += Q8M_THREADS) {
+            const int c = i >> 6;
+            const int word = i & 63;
+            const int j = word >> 3;
+            const int feature = col0 + c;
+            unsigned int value = 0u;
+            if (feature < n && j < count) {
+                value = q8m_0_word<FMT>(
+                    packed + (unsigned long long)feature * row_bytes
+                        + (unsigned long long)(first + j) * BLOCK_BYTES,
+                    4 * (word & 7));
+            }
+            *reinterpret_cast<unsigned int*>(w_s + c * Q8M_PITCH + 4 * word) = value;
+        }
+        for (int i = (int)threadIdx.x; i < Q8M_TN * STEP_BLOCKS; i += Q8M_THREADS) {
+            const int c = i / STEP_BLOCKS;
+            const int j = i % STEP_BLOCKS;
+            const int feature = col0 + c;
+            float weight_scale = 0.0f;
+            if (feature < n && j < count) {
+                weight_scale = q8k_half(*reinterpret_cast<const unsigned short*>(
+                    packed + (unsigned long long)feature * row_bytes
+                        + (unsigned long long)(first + j) * BLOCK_BYTES));
+                if (!isfinite(weight_scale) && blockIdx.y == 0) {
+                    q8_report(status, status_override, Q8_NONFINITE_WEIGHT_SCALE);
+                }
+            }
+            ws_s[c][j] = weight_scale;
+        }
+        for (int i = (int)threadIdx.x; i < Q8M_TM * STEP_BLOCKS; i += Q8M_THREADS) {
+            const int r = i / STEP_BLOCKS;
+            const int j = i % STEP_BLOCKS;
+            const unsigned long long row = row0 + r;
+            as_s[r][j] = row < rows && j < count ? scales[row * blocks + first + j] : 0.0f;
+        }
+        __syncthreads();
+
+        for (int j = 0; j < count; ++j) {
+            const int kb = Q8_0_QK * j;
+            int a[2][4];
+#pragma unroll
+            for (int mi = 0; mi < 2; ++mi) {
+                q8m_load_a32(a[mi], a_s, wm + 16 * mi, kb, g, t);
+            }
+#pragma unroll
+            for (int ni = 0; ni < 4; ++ni) {
+                const int cb = wn + 8 * ni;
+                const signed char* p = w_s + (cb + g) * Q8M_PITCH + kb + 4 * t;
+                const int b0 = *reinterpret_cast<const int*>(p);
+                const int b1 = *reinterpret_cast<const int*>(p + 16);
+#pragma unroll
+                for (int mi = 0; mi < 2; ++mi) {
+                    int d[4] = {0, 0, 0, 0};
+                    q8m_mma_k32(d, a[mi], b0, b1);
+#pragma unroll
+                    for (int r = 0; r < 4; ++r) {
+                        const int rr = wm + 16 * mi + g + 8 * (r >> 1);
+                        const int cc = cb + 2 * t + (r & 1);
+                        const float result =
+                            __fmul_rn((float)d[r], __fmul_rn(ws_s[cc][j], as_s[rr][j]));
+                        sum[mi][ni][r] = __fadd_rn(sum[mi][ni][r], result);
+                    }
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int mi = 0; mi < 2; ++mi)
+#pragma unroll
+        for (int ni = 0; ni < 4; ++ni)
+#pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                const unsigned long long row = row0 + wm + 16 * mi + g + 8 * (r >> 1);
+                const int feature = col0 + wn + 8 * ni + 2 * t + (r & 1);
+                if (row < rows && feature < n) {
+                    output[row * (unsigned long long)n + feature] =
+                        __fadd_rn(sum[mi][ni][r], bias ? bias[feature] : 0.0f);
+                }
+            }
+#endif
+}
+
+#define Q8_0_MMA_ENTRY(NAME, FMT, BYTES) \
+extern "C" __global__ void __launch_bounds__(Q8M_THREADS) NAME( \
+    const unsigned char* __restrict__ packed, \
+    const signed char* __restrict__ codes, \
+    const float* __restrict__ scales, \
+    const float* __restrict__ bias, \
+    float* __restrict__ output, \
+    unsigned int* __restrict__ status, \
+    const unsigned int status_override, \
+    const unsigned long long rows, \
+    const int n, \
+    const int blocks) \
+{ \
+    q8_0_mma<FMT, BYTES>(packed, codes, scales, bias, output, status, \
+                         status_override, rows, n, blocks); \
+}
+
+Q8_0_MMA_ENTRY(q8_0_mma_q8_0, Q8_0_FMT_Q8_0, 34)
+Q8_0_MMA_ENTRY(q8_0_mma_q4_0, Q8_0_FMT_Q4_0, 18)
+Q8_0_MMA_ENTRY(q8_0_mma_q5_0, Q8_0_FMT_Q5_0, 22)

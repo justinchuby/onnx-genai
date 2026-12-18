@@ -113,6 +113,19 @@ impl Q8Format {
             Self::Q5_0 => "q8_0_gemm_q5_0",
         }
     }
+
+    /// Tensor-core (sm_80+) tiled entry with the same argument list as
+    /// [`Self::gemm_entry`].
+    fn mma_entry(self) -> &'static str {
+        match self {
+            Self::Q4K => "q8k_mma_q4_k",
+            Self::Q5K => "q8k_mma_q5_k",
+            Self::Q6K => "q8k_mma_q6_k",
+            Self::Q8_0 => "q8_0_mma_q8_0",
+            Self::Q4_0 => "q8_0_mma_q4_0",
+            Self::Q5_0 => "q8_0_mma_q5_0",
+        }
+    }
 }
 
 /// Rows at which the shared-memory tile kernel (each weight byte read once per
@@ -123,6 +136,9 @@ const GEMM_MIN_ROWS: usize = 8;
 const GEMM_TILE_ROWS: usize = 64;
 const GEMM_TILE_COLS: usize = 32;
 const GEMM_THREADS: u32 = 128;
+/// Output columns per tensor-core CTA (`Q8M_TN`); its rows equal
+/// `GEMM_TILE_ROWS` (`Q8M_TM`) and it also runs `GEMM_THREADS` threads.
+const MMA_TILE_COLS: usize = 64;
 const MAX_GRID_Y: usize = 65_535;
 
 /// Whether CUDA's `BlockQuantizedMatMul` implements `arithmetic` for the GGUF
@@ -210,6 +226,9 @@ pub(super) struct Q8Projection {
     pub rows: usize,
     pub k: usize,
     pub n: usize,
+    /// The device runs int8 `mma.sync` (sm_80+); multi-row projections then
+    /// use the tensor-core tiles.
+    pub tensor_cores: bool,
 }
 
 /// Decode an eager status word into an actionable error.
@@ -307,14 +326,19 @@ pub(super) fn launch(runtime: &CudaRuntime, p: &Q8Projection) -> Result<()> {
     }
     .map_err(|error| driver_err(&format!("launch {}", p.format.quantize_entry()), error))?;
 
-    let entry = if tiled {
-        p.format.gemm_entry()
-    } else {
-        p.format.project_entry()
+    let entry = match (tiled, p.tensor_cores) {
+        (true, true) => p.format.mma_entry(),
+        (true, false) => p.format.gemm_entry(),
+        (false, _) => p.format.project_entry(),
     };
     let project = runtime.nvrtc_function(MODULE, SOURCE, entry)?;
     let (grid, block) = if tiled {
-        let grid_x = u32::try_from(p.n.div_ceil(GEMM_TILE_COLS)).map_err(|_| {
+        let tile_cols = if p.tensor_cores {
+            MMA_TILE_COLS
+        } else {
+            GEMM_TILE_COLS
+        };
+        let grid_x = u32::try_from(p.n.div_ceil(tile_cols)).map_err(|_| {
             EpError::KernelFailed(format!(
                 "integer activation projection N={} exceeds CUDA gridDim.x; split the projection",
                 p.n
@@ -418,5 +442,138 @@ mod tests {
             "{error}"
         );
         assert!(status_error(Q8Format::Q4K, 1, 256, 0).is_none());
+    }
+
+    /// The tensor-core tiles, the dp4a tiles and the warp-per-output row
+    /// kernel compute identical integer dots and fold them with identical f32
+    /// expressions, so all three must agree bit for bit (partial row and
+    /// column tiles, a partial final K block, and bias included).
+    #[test]
+    fn tensor_core_dp4a_and_row_kernels_agree_bitwise() {
+        let Some((_provider, runtime)) = crate::test_support::maybe_native_runtime() else {
+            eprintln!("skipping q8 kernel agreement test: CUDA runtime unavailable");
+            return;
+        };
+        let tensor_cores = runtime.capabilities().arch_tier().has_tensor_cores();
+        let (rows, k, n) = (70usize, 1000usize, 70usize);
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let alloc = |bytes: &[u8]| {
+            let ptr = runtime.alloc_raw(bytes.len().max(4)).unwrap();
+            // SAFETY: the fresh allocation covers `bytes`.
+            unsafe { runtime.htod(bytes, ptr).unwrap() };
+            ptr
+        };
+        let activation: Vec<f32> = (0..rows * k)
+            .map(|i| {
+                if i % 97 == 0 {
+                    0.0
+                } else {
+                    (next() % 20_001) as f32 / 4096.0 - 2.44
+                }
+            })
+            .collect();
+        let bias: Vec<f32> = (0..n).map(|i| i as f32 * 0.125 - 3.0).collect();
+        let activation_ptr = alloc(
+            &activation
+                .iter()
+                .flat_map(|v| v.to_ne_bytes())
+                .collect::<Vec<_>>(),
+        );
+        let bias_ptr = alloc(
+            &bias
+                .iter()
+                .flat_map(|v| v.to_ne_bytes())
+                .collect::<Vec<_>>(),
+        );
+        for (format, block_bytes, scale_offsets) in [
+            (Q8Format::Q4K, 144usize, &[0usize, 2][..]),
+            (Q8Format::Q5K, 176, &[0, 2][..]),
+            (Q8Format::Q6K, 210, &[208][..]),
+            (Q8Format::Q8_0, 34, &[0][..]),
+            (Q8Format::Q4_0, 18, &[0][..]),
+            (Q8Format::Q5_0, 22, &[0][..]),
+        ] {
+            let blocks = k.div_ceil(format.block_values());
+            let mut packed: Vec<u8> = (0..n * blocks * block_bytes)
+                .map(|_| next() as u8)
+                .collect();
+            for block in packed.chunks_exact_mut(block_bytes) {
+                for &offset in scale_offsets {
+                    // Finite f16 scales in [2^-7, 2^2).
+                    let bits = (((next() % 9) as u16 + 8) << 10) | (next() as u16 & 0x3ff);
+                    block[offset..offset + 2].copy_from_slice(&bits.to_ne_bytes());
+                }
+            }
+            let packed_ptr = alloc(&packed);
+            let layout = Q8Layout::new(format, rows, k).unwrap();
+            let workspace = runtime.alloc_raw(layout.total).unwrap();
+            let run = |rows_run: usize, first_row: usize, tensor_cores: bool| -> Vec<u8> {
+                let output = runtime.alloc_raw(rows_run * n * 4).unwrap();
+                // SAFETY: the workspace covers its four-byte status word.
+                unsafe { runtime.htod(&[0; 4], workspace).unwrap() };
+                launch(
+                    &runtime,
+                    &Q8Projection {
+                        format,
+                        activation: activation_ptr + (first_row * k * 4) as u64,
+                        packed: packed_ptr,
+                        bias: bias_ptr,
+                        output,
+                        workspace,
+                        layout: Q8Layout::new(format, rows_run, k).unwrap(),
+                        status: workspace,
+                        status_override: 0,
+                        rows: rows_run,
+                        k,
+                        n,
+                        tensor_cores,
+                    },
+                )
+                .unwrap();
+                let mut bytes = vec![0u8; rows_run * n * 4];
+                let mut status = [0u8; 4];
+                // SAFETY: both reads stay inside their live allocations.
+                unsafe {
+                    runtime.dtoh(&mut bytes, output).unwrap();
+                    runtime.dtoh(&mut status, workspace).unwrap();
+                    runtime.free_raw(output).unwrap();
+                }
+                assert_eq!(
+                    u32::from_ne_bytes(status),
+                    0,
+                    "{format:?} reported a violation"
+                );
+                bytes
+            };
+            let dp4a_tiles = run(rows, 0, false);
+            let rows_kernel: Vec<u8> = (0..rows).flat_map(|row| run(1, row, false)).collect();
+            assert!(
+                dp4a_tiles == rows_kernel,
+                "{format:?}: dp4a tiles differ from the row kernel"
+            );
+            if tensor_cores {
+                let mma_tiles = run(rows, 0, true);
+                assert!(
+                    mma_tiles == rows_kernel,
+                    "{format:?}: tensor-core tiles differ from the row kernel"
+                );
+            }
+            // SAFETY: both allocations are live and unused from here on.
+            unsafe {
+                runtime.free_raw(workspace).unwrap();
+                runtime.free_raw(packed_ptr).unwrap();
+            }
+        }
+        // SAFETY: both allocations are live and unused from here on.
+        unsafe {
+            runtime.free_raw(activation_ptr).unwrap();
+            runtime.free_raw(bias_ptr).unwrap();
+        }
     }
 }
