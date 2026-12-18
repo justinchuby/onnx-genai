@@ -132,7 +132,11 @@ impl Int64Binary {
         output: &mut TensorMut<'_>,
     ) -> Result<()> {
         let op = self.name();
-        let shape = broadcast_shapes(left.shape, right.shape)?;
+        let shape = broadcast_shapes(left.shape, right.shape).map_err(|error| {
+            EpError::KernelFailed(format!(
+                "{op}: {error}; bind broadcast-compatible INT64 operand shapes"
+            ))
+        })?;
         if left.is_absent()
             || right.is_absent()
             || output.is_absent()
@@ -273,6 +277,24 @@ mod tests {
         assert!(error.contains("operation Add"), "{error}");
         assert!(error.contains("read INT64 right operand"), "{error}");
         assert!(error.contains("Host-accessible"), "{error}");
+        assert_eq!(storage, [-99; 7]);
+
+        let wrong_extent = [1_i64, 2];
+        let incompatible = TensorView::new(
+            DevicePtr(wrong_extent.as_ptr().cast()),
+            DataType::Int64,
+            &[2],
+            &[1],
+            DeviceId::cpu(),
+        );
+        let error = Int64Binary::Add
+            .execute_host(&left, &incompatible, &mut output(storage.as_mut_ptr()))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("Add:") && error.contains("bind broadcast-compatible"),
+            "{error}"
+        );
         assert_eq!(storage, [-99; 7]);
 
         let mut out = output(storage.as_mut_ptr());
