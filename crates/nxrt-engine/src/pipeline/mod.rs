@@ -812,6 +812,19 @@ impl WorkflowRuntime {
         std::mem::take(&mut *self.worker.last_output_publications.borrow_mut())
     }
 
+    pub(crate) fn consume_committed_output_publications<R>(
+        &mut self,
+        consume: impl FnOnce(&[WorkflowOutputPublication]) -> R,
+    ) -> R {
+        let mut batch = self.take_committed_output_publications();
+        let result = consume(&batch);
+        if batch.capacity() <= output::CACHED_PUBLICATIONS {
+            batch.clear();
+            *self.worker.last_output_publications.borrow_mut() = batch;
+        }
+        result
+    }
+
     pub(crate) fn take_dflash_block_traces(&mut self) -> Vec<speculative::DFlashBlockTrace> {
         std::mem::take(&mut *self.worker.last_dflash_block_traces.borrow_mut())
     }

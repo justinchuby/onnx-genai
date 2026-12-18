@@ -936,6 +936,43 @@ mod tests {
     }
 
     #[test]
+    fn committed_stream_reuses_empty_publication_storage_after_encoding_error() -> anyhow::Result<()>
+    {
+        let mut engine = engine()?;
+        let generate = |engine: &mut Engine| {
+            engine.generate_committed_stream_with_tool_policy_callbacks(
+                None,
+                request(vec![4], 3, true),
+                ToolCallPolicy::Disabled,
+                StreamingGenerationControl::new(),
+                None,
+                None,
+            )
+        };
+        let first = generate(&mut engine)?;
+        let storage = engine.consume_committed_workflow_publications(|batch| {
+            assert_eq!(batch.len(), first.token_ids.len());
+            batch.as_ptr()
+        });
+        assert!(engine.consume_committed_workflow_publications(<[_]>::is_empty));
+        let second = generate(&mut engine)?;
+        assert_eq!(first.token_ids, second.token_ids);
+        let failed = engine.consume_committed_workflow_publications(|batch| {
+            assert_eq!(batch.len(), second.token_ids.len());
+            assert_eq!(storage, batch.as_ptr());
+            Err::<(), _>("encoding failed")
+        });
+        assert_eq!(failed, Err("encoding failed"));
+        assert!(engine.consume_committed_workflow_publications(<[_]>::is_empty));
+        generate(&mut engine)?;
+        let owned = engine.take_committed_workflow_publications();
+        assert_eq!(storage, owned.as_ptr());
+        assert_eq!(owned.len(), first.token_ids.len());
+        assert!(engine.take_committed_workflow_publications().is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn static_stream_rejection_cannot_return_previous_response_publications() -> anyhow::Result<()>
     {
         let mut engine = engine()?;

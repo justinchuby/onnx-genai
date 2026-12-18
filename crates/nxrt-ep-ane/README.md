@@ -1212,8 +1212,37 @@ texts matched the previous build. Across the 90 large responses the
 median request maximum changed from 6.86 to 6.87 ms. The largest
 wall interval rose from 11.67 to 15.90 ms between events 64 and 65,
 while the generation clock advanced 5.62 ms in that latter interval.
-The source of the remaining delay is unresolved. Keep the HTTP replay
+
+Repeat with 192 large-model predictions. In a separate diagnostic
+build, time materialized state capture and the following journal push
+individually. At publication 65 the push took 6.116 ms of the 6.26 ms
+outside the generation clock. At publication 129 it took 3.534 ms of
+3.63 ms. Capture took 1 µs in each case. Both pushes grew the vector of
+264-byte envelopes. An earlier 96-token diagnostic run did not reproduce
+the delay, so compare multiple runs and check individual positions.
+
+Native streaming now reserves one envelope per requested token up to
+256 KiB before the first forward. The HTTP worker serializes borrowed
+publications and drops all payloads even on encoding failure. The next
+request can reuse empty storage up to the same cap. Additional outputs
+and longer responses can still grow the journal. Keep the HTTP replay
 as a separate check on any calibrated plan.
+
+The uninstrumented release replay matched all 360 texts across both
+lengths. Each launch made 3960 ANE calls including warmup and staged
+zero input bytes. The table includes every large response, including
+the first two pairs of each group. The 96-token baseline was a release
+build and the 192-token baseline had the diagnostic timers above.
+
+| Predictions | Peak HTTP gap before / after, ms | Peak after token 64, ms after change | Peak after token 128, ms after change | Median request maximum before / after, ms |
+|---:|---:|---:|---:|---:|
+| 96 | 15.90 / 7.15 | 5.63 | n/a | 6.87 / 6.86 |
+| 192 | 11.57 / 7.00 | 5.64 | 5.81 | 6.81 / 6.87 |
+
+Across 25,740 post-change text intervals the largest excess over the
+corresponding generation clock delta was 0.382 ms. This addresses the
+observed outliers without establishing a sustained throughput gain
+or a worst-case latency guarantee.
 
 #### Guard startup cost
 

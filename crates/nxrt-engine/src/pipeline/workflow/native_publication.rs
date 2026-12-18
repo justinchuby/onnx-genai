@@ -940,7 +940,7 @@ impl WorkflowGenerationCursor {
             TurnPublicationMode::CommitOnly,
             &runtime.worker.session_allocation_scope,
         )?;
-        let journal = OutputPublicationJournal::new_with_publication_mode(
+        let mut journal = OutputPublicationJournal::new_with_publication_mode(
             transaction.id(),
             &runtime.plan.workflow,
             transaction.output_baselines()?,
@@ -950,6 +950,10 @@ impl WorkflowGenerationCursor {
                 super::output::OutputSelection::All,
                 super::output::OutputSelection::Except,
             ),
+        )?;
+        journal.prepare_stream_storage(
+            &mut destination.queue.borrow_mut(),
+            request.request.options.max_new_tokens,
         )?;
         let turn = NativeResponsePublicationTurn {
             transaction,
