@@ -9,7 +9,10 @@ use nxrt_optimizer::recognition::{
 
 use nxrt_ir::graph_rewrite::Result as OptimizerResult;
 use nxrt_ir::graph_rewrite::{OptimizationPass, OptimizerError, PassContext};
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
+
+use crate::CUDA_DOMAIN;
+use crate::kernels::elementwise::{DECOMPOSED_SILU_DTYPES, DECOMPOSED_SILU_OP};
 
 static QUANTIZED_PROJECTION: LazyLock<Pattern> = LazyLock::new(|| {
     Pattern::parse_native("(args:slots[0:*]) => return com.microsoft.MatMulNBits(...args)")
@@ -145,11 +148,11 @@ static L2_NORMALIZE_SQUARE_EPS: LazyLock<RecognitionRule> = LazyLock::new(|| {
 static SWIGLU: LazyLock<RecognitionRule> = LazyLock::new(|| {
     RecognitionRule::parse(
         "CUDA SwiGLU",
-        "(gate, up) => {
-            silu = com.microsoft.Silu(gate) | Swish(gate)
+        &format!("(gate, up) => {{
+            silu = {CUDA_DOMAIN}::{DECOMPOSED_SILU_OP}(gate) | com.microsoft.Silu(gate) | Swish(gate)
             out = Mul(silu, up) | Mul(up, silu)
             return out
-        }",
+        }}"),
         "silu",
     )
     .expect("built-in SwiGLU pattern must compile; fix its textual definition")
@@ -309,26 +312,78 @@ const GATE_UP_SWIGLU_SUPPORTED_BITS: i64 = 4;
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct CudaSwiGluFusion;
 
-/// Lower an exact `x * Sigmoid(x)` pair to the CUDA EP's fused SiLU kernel.
-///
-/// Fires on fp16 **and** bf16 activations: the fused SwiGLU epilogue has a
-/// byte-exact decomposed kernel for each (`decomposed_silu_mul_{f16,bf16}`),
-/// so collapsing the standalone `Sigmoid` + `Mul(x, sigmoid)` glue keeps greedy
-/// tokens byte-identical. bf16 decoders (e.g. Muse-Glimmer-30B) export SwiGLU as
-/// that standalone pair, so bf16 support is what lets the per-layer glue node
-/// collapse into the already-landed fused launch.
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct CudaSiluFusion;
+/// Lower a closed `x * Sigmoid(x)` pair while preserving both narrow stores.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum CudaSiluFusion {
+    Standalone,
+    OrtPlugin,
+}
+
+/// In-memory marker only for ORT's internal rewrite checkpoint: it requires
+/// an advertised schema and shape plan, so it still uses the contrib spelling.
+pub(crate) struct OrtDecomposedSilu;
+
+/// A CUDA-private node is executable only as the product of a native rewrite.
+pub(crate) struct StandaloneCudaRewrite {
+    op: &'static str,
+    inputs: Box<[Option<ValueId>]>,
+    outputs: Box<[Option<ValueId>]>,
+}
+
+/// CUDA executes the derived node using its internal attributes, not ONNX semantics.
+struct StandaloneDecomposedSwiGlu;
+
+impl StandaloneCudaRewrite {
+    fn stamp(node: &mut Node, op: &'static str) {
+        node.op_type = op.into();
+        node.set_domain(CUDA_DOMAIN);
+        node.set_required_runtime_artifact(Arc::new(Self {
+            op,
+            inputs: node.inputs().into(),
+            outputs: node.outputs().into(),
+        }));
+    }
+
+    pub(crate) fn matches(node: &Node) -> bool {
+        node.domain() == CUDA_DOMAIN
+            && node.attributes.is_empty()
+            && node.overload.is_empty()
+            && node.version.is_none_or(|version| version == 1)
+            && node.runtime_artifact::<Self>().is_some_and(|rewrite| {
+                rewrite.op == node.op_type
+                    && rewrite.inputs.as_ref() == node.inputs()
+                    && rewrite.outputs.as_ref() == node.outputs()
+            })
+    }
+
+    fn protects_uses_of(graph: &Graph, value: ValueId) -> bool {
+        graph
+            .consumers(value)
+            .iter()
+            .any(|&consumer| Self::matches(graph.node(consumer)))
+    }
+
+    pub(crate) fn validate(node: &Node) -> nxrt_ep_api::Result<()> {
+        if node.domain() == CUDA_DOMAIN && !Self::matches(node) {
+            return Err(nxrt_ep_api::EpError::KernelFailed(format!(
+                "cuda_ep: {}::{} lacks a CUDA rewrite artifact for its exact configuration and bindings; export the equivalent standard ONNX operators instead",
+                node.domain(),
+                node.op_type,
+            )));
+        }
+        Ok(())
+    }
+}
 
 pub(crate) fn cuda_optimization_passes(
     device: Option<CudaDeviceCapabilities>,
     packed_arithmetic: Option<nxrt_optimizer::quantized_matmul::PackedArithmeticPolicy>,
+    silu_fusion: CudaSiluFusion,
 ) -> Vec<Box<dyn OptimizationPass>> {
     let mut passes: Vec<Box<dyn OptimizationPass>> = vec![
         Box::new(nxrt_optimizer::quantized_grouped::QuantizedGroupedFusion),
         Box::new(nxrt_optimizer::affine_gather::AffineGatherFusion),
         Box::new(nxrt_optimizer::dequantize_packed_gather::DequantizePackedGatherFusion),
-        Box::new(CudaSiluFusion),
         // Collapse the SSM/linear-attention `Reciprocal(Sqrt(x))` normalize-scale
         // glue into a single byte-identical `rsqrt` kernel (drops the standalone
         // reciprocal kernel + its fp16 intermediate round-trip, ~1.2% of decode
@@ -363,6 +418,9 @@ pub(crate) fn cuda_optimization_passes(
         // (which is an activation+activation add, never a bias add).
         Box::new(CudaSkipRmsNormFusion),
         Box::new(CudaMatMulNBitsBiasFusion),
+        // Seal the SiLU operand only after producer folds have finished
+        // redirecting values such as MatMulNBits' fused bias output.
+        Box::new(silu_fusion),
         Box::new(CudaSwiGluFusion),
         Box::new(CudaGateUpSwiGluFusion),
         Box::new(CudaSkipRmsNormMatMulFusion::for_device(device)),
@@ -405,46 +463,48 @@ impl OptimizationPass for CudaSiluFusion {
         "CudaSiluFusion"
     }
 
-    fn run(&self, graph: &mut Graph, _ctx: &PassContext) -> OptimizerResult<()> {
+    fn run(&self, graph: &mut Graph, ctx: &PassContext) -> OptimizerResult<()> {
+        if ctx.requires_serializable_graph() {
+            return Ok(());
+        }
         let changed = SILU_DECOMPOSITION.rewrite(
             graph,
             |graph, matched| {
                 let sigmoid_id = capture_node(matched, "sigmoid")?;
-                let sigmoid_output = capture_value(matched, "sigmoid")?;
                 let mul_id = capture_node(matched, "out")?;
                 let x = capture_value(matched, "x")?;
-                // The fused SwiGLU epilogue has a byte-exact decomposed kernel for
-                // both fp16 (`decomposed_silu_mul_f16`) and bf16
-                // (`decomposed_silu_mul_bf16`): each rounds the intermediate
-                // `sigmoid` and the `x * sigmoid` product back to the narrow dtype
-                // exactly as the standalone `Sigmoid`/`Mul` ops do, so greedy tokens
-                // stay byte-identical. bf16 decoders such as Muse-Glimmer-30B export
-                // the SwiGLU as a standalone `Sigmoid` + `Mul(x, sigmoid)` pair in
-                // their native bf16 stream; without bf16 here the ~2 glue nodes per
-                // layer never collapse into the fused launch.
-                if !matches!(
-                    graph.value(x).dtype(),
-                    DataType::Float16 | DataType::BFloat16
-                ) {
+                if !DECOMPOSED_SILU_DTYPES.contains(&graph.value(x).dtype())
+                    || [sigmoid_id, mul_id].into_iter().any(|id| {
+                        let node = graph.node(id);
+                        !node.attributes.is_empty()
+                            || !node.overload.is_empty()
+                            || node.has_runtime_artifact()
+                    })
+                {
                     return Ok(None);
                 }
-                Ok((!graph.outputs().contains(&sigmoid_output)
-                    && graph.consumers(sigmoid_output) == [mul_id])
-                .then_some((sigmoid_id, mul_id, x)))
+                Ok(Some((sigmoid_id, mul_id, x)))
             },
             |graph, (sigmoid_id, mul_id, x)| {
                 let mul = graph.node(mul_id);
                 let mut silu = mul.clone();
-                silu.op_type = "Silu".to_string();
-                silu.set_domain(MICROSOFT_DOMAIN);
                 silu.version = None;
                 silu.set_inputs(vec![Some(x)]);
-                silu.attributes.clear();
-                silu.attributes
-                    .insert(DECOMPOSED_SILU_ATTR.into(), Attribute::Int(1));
+                let domain = match self {
+                    Self::Standalone => {
+                        StandaloneCudaRewrite::stamp(&mut silu, DECOMPOSED_SILU_OP);
+                        CUDA_DOMAIN
+                    }
+                    Self::OrtPlugin => {
+                        silu.op_type = "Silu".into();
+                        silu.set_domain(MICROSOFT_DOMAIN);
+                        silu.set_runtime_artifact(Arc::new(OrtDecomposedSilu));
+                        MICROSOFT_DOMAIN
+                    }
+                };
                 graph.replace_node(mul_id, silu);
                 graph.remove_node(sigmoid_id);
-                graph.ensure_opset_import(MICROSOFT_DOMAIN, 1);
+                graph.ensure_opset_import(domain, 1);
             },
         )?;
 
@@ -1403,7 +1463,9 @@ impl CudaDropNormalizationCasts {
                 let cast = graph.try_node(*consumer)?;
                 let &(source, cast_output) = casts.get(consumer)?;
                 debug_assert_eq!(source, output);
-                if cast_target(cast)? != narrow_dtype {
+                if cast_target(cast)? != narrow_dtype
+                    || StandaloneCudaRewrite::protects_uses_of(graph, cast_output)
+                {
                     return None;
                 }
                 output_cast_bypass.push((cast_output, output, *consumer));
@@ -2119,8 +2181,10 @@ impl OptimizationPass for CudaDropIdentityCast {
             if graph.value(input).dtype() != graph.value(output).dtype() {
                 continue;
             }
-            // Preserve any cast that directly feeds a graph output slot.
-            if graph.outputs().contains(&output) {
+            // Do not change a public output or a sealed private input binding.
+            if graph.outputs().contains(&output)
+                || StandaloneCudaRewrite::protects_uses_of(graph, output)
+            {
                 continue;
             }
 
@@ -2231,6 +2295,9 @@ impl CudaMatMulNBitsBiasFusion {
     ) -> Option<BiasFoldPlan> {
         let add = graph.try_node(add_id)?;
         let add_out = add.outputs()[0]?;
+        if StandaloneCudaRewrite::protects_uses_of(graph, add_out) {
+            return None;
+        }
 
         // The GEMV output must feed only this Add and must not escape as a
         // graph output (folding would otherwise drop an observable value).
@@ -2823,11 +2890,16 @@ impl CudaSkipRmsNormMatMulFusion {
             )
         };
 
-        if graph.value(normalized_out).is_graph_output() || captured.contains(&normalized_out) {
+        if graph.value(normalized_out).is_graph_output()
+            || captured.contains(&normalized_out)
+            || StandaloneCudaRewrite::protects_uses_of(graph, normalized_out)
+        {
             return None;
         }
         if let Some(sum_out) = sum_out
-            && (graph.value(sum_out).is_graph_output() || captured.contains(&sum_out))
+            && (graph.value(sum_out).is_graph_output()
+                || captured.contains(&sum_out)
+                || StandaloneCudaRewrite::protects_uses_of(graph, sum_out))
         {
             return None;
         }
@@ -3107,7 +3179,8 @@ impl CudaSkipRmsNormMatMulFusion {
 }
 
 impl CudaSwiGluFusion {
-    /// The SwiGLU gate activation, in either spelling this fusion accepts.
+    /// Contrib SiLU and alpha=1 Swish have single-op rounding, unlike the
+    /// CUDA-private activation recovered from a narrow Sigmoid/Mul pair.
     ///
     /// `com.microsoft.Silu` is the contrib spelling. Standard-domain `Swish` is
     /// the same function whenever its `alpha` is 1 (`Swish(x) = x *
@@ -3122,6 +3195,7 @@ impl CudaSwiGluFusion {
             return false;
         }
         match node.op_type.as_str() {
+            DECOMPOSED_SILU_OP => StandaloneCudaRewrite::matches(node),
             "Silu" => node.domain() == MICROSOFT_DOMAIN,
             "Swish" => {
                 matches!(node.domain(), "" | "ai.onnx")
@@ -3142,7 +3216,10 @@ impl OptimizationPass for CudaSwiGluFusion {
         "CudaSwiGluFusion"
     }
 
-    fn run(&self, graph: &mut Graph, _ctx: &PassContext) -> OptimizerResult<()> {
+    fn run(&self, graph: &mut Graph, ctx: &PassContext) -> OptimizerResult<()> {
+        if ctx.requires_serializable_graph() {
+            return Ok(());
+        }
         let changed = SWIGLU.rewrite(
             graph,
             |graph, matched| {
@@ -3172,8 +3249,11 @@ impl OptimizationPass for CudaSwiGluFusion {
                 {
                     return Ok(None);
                 }
-                let decomposed =
-                    silu.attr(DECOMPOSED_SILU_ATTR).and_then(Attribute::as_int) == Some(1);
+                let decomposed = silu.domain() == CUDA_DOMAIN
+                    || silu.runtime_artifact::<OrtDecomposedSilu>().is_some();
+                if decomposed && !DECOMPOSED_SILU_DTYPES.contains(&gate_value.dtype()) {
+                    return Ok(None);
+                }
                 Ok(Some((silu_id, mul_id, gate, up, decomposed)))
             },
             |graph, (silu_id, mul_id, gate, up, decomposed)| {
@@ -3187,6 +3267,9 @@ impl OptimizationPass for CudaSwiGluFusion {
                     fused
                         .attributes
                         .insert(DECOMPOSED_SILU_ATTR.into(), Attribute::Int(1));
+                    if graph.node(silu_id).requires_runtime_artifact() {
+                        fused.set_required_runtime_artifact(Arc::new(StandaloneDecomposedSwiGlu));
+                    }
                 }
                 graph.replace_node(mul_id, fused);
                 graph.remove_node(silu_id);
@@ -3246,7 +3329,10 @@ impl OptimizationPass for CudaGateUpSwiGluFusion {
         "CudaGateUpSwiGluFusion"
     }
 
-    fn run(&self, graph: &mut Graph, _ctx: &PassContext) -> OptimizerResult<()> {
+    fn run(&self, graph: &mut Graph, ctx: &PassContext) -> OptimizerResult<()> {
+        if ctx.requires_serializable_graph() {
+            return Ok(());
+        }
         let changed = GATE_UP_SWIGLU.rewrite(
             graph,
             |graph, matched| {
@@ -3299,6 +3385,9 @@ impl OptimizationPass for CudaGateUpSwiGluFusion {
                     fused
                         .attributes
                         .insert(DECOMPOSED_SILU_ATTR.into(), Attribute::Int(1));
+                    if graph.node(plan.mul_id).requires_runtime_artifact() {
+                        fused.set_required_runtime_artifact(Arc::new(StandaloneDecomposedSwiGlu));
+                    }
                 }
                 graph.replace_node(plan.mul_id, fused);
                 debug_assert_eq!(graph.consumers(plan.gate_out).len(), 0);
@@ -4606,7 +4695,7 @@ mod tests {
 
     #[test]
     fn reversed_masked_affine_moe_is_not_admitted_by_cuda_optimizer() {
-        let passes = cuda_optimization_passes(None, None);
+        let passes = cuda_optimization_passes(None, None, CudaSiluFusion::Standalone);
         assert!(
             passes
                 .iter()
@@ -5007,38 +5096,190 @@ mod tests {
     }
 
     #[test]
-    fn collapses_bf16_decomposed_swiglu_glue() {
-        let mut graph = decomposed_swiglu_glue_graph(DataType::BFloat16);
-        CudaSiluFusion.run(&mut graph, &PassContext::new()).unwrap();
-        CudaSwiGluFusion
-            .run(&mut graph, &PassContext::new())
-            .unwrap();
+    fn decomposed_silu_recovers_swiglu_in_both_execution_surfaces() {
+        for dtype in DECOMPOSED_SILU_DTYPES {
+            for pass in [CudaSiluFusion::Standalone, CudaSiluFusion::OrtPlugin] {
+                let mut graph = decomposed_swiglu_glue_graph(dtype);
+                pass.run(&mut graph, &PassContext::new()).unwrap();
+                if matches!(pass, CudaSiluFusion::OrtPlugin) {
+                    let silu = graph
+                        .nodes()
+                        .values()
+                        .find(|n| n.op_type == "Silu")
+                        .unwrap();
+                    assert_eq!(silu.domain(), MICROSOFT_DOMAIN);
+                    assert!(silu.attributes.is_empty());
+                    assert!(silu.runtime_artifact::<OrtDecomposedSilu>().is_some());
+                    assert!(!graph.opset_imports().contains_key(CUDA_DOMAIN));
+                }
+                CudaSwiGluFusion
+                    .run(&mut graph, &PassContext::new())
+                    .unwrap();
 
-        assert_eq!(graph.num_nodes(), 1, "Sigmoid + inner Mul must be removed");
-        let fused = graph.nodes().values().next().unwrap();
-        assert_eq!(fused.op_type, "Mul");
+                assert_eq!(graph.num_nodes(), 1, "Sigmoid + inner Mul must be removed");
+                let fused = graph.nodes().values().next().unwrap();
+                assert_eq!(fused.op_type, "Mul");
+                assert_eq!(
+                    fused.inputs(),
+                    graph.inputs().iter().copied().map(Some).collect::<Vec<_>>()
+                );
+                for marker in [SILU_MUL_FUSION_ATTR, DECOMPOSED_SILU_ATTR] {
+                    assert_eq!(fused.attr(marker).and_then(Attribute::as_int), Some(1));
+                }
+                graph.validate().unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn decomposed_silu_stays_private_when_exposed_as_output() {
+        for (index, dtype) in DECOMPOSED_SILU_DTYPES.into_iter().enumerate() {
+            let mut graph = decomposed_swiglu_glue_graph(dtype);
+            let outer = graph.value(graph.outputs()[0]).producer().unwrap();
+            let silu = graph.node(outer).inputs()[0].unwrap();
+            let inner = graph.value(silu).producer().unwrap();
+            if index == 1 {
+                let mut node = graph.node(inner).clone();
+                node.set_inputs(node.inputs().iter().copied().rev().collect());
+                graph.replace_node(inner, node);
+            }
+            graph.add_output(silu);
+            CudaSiluFusion::Standalone
+                .run(&mut graph, &PassContext::new())
+                .unwrap();
+            CudaSwiGluFusion
+                .run(&mut graph, &PassContext::new())
+                .unwrap();
+
+            assert_eq!(graph.num_nodes(), 2);
+            assert!(!graph.opset_imports().contains_key(MICROSOFT_DOMAIN));
+            let node = graph.node(inner);
+            assert_eq!(
+                (node.domain(), node.op_type.as_str()),
+                (CUDA_DOMAIN, DECOMPOSED_SILU_OP)
+            );
+            assert_eq!(graph.effective_opset(node), Some(1));
+            assert_eq!(node.inputs(), [Some(graph.inputs()[0])]);
+            assert_eq!(node.outputs(), [Some(silu)]);
+            assert!(node.attributes.is_empty());
+            assert!(StandaloneCudaRewrite::matches(node));
+            let mut retagged = node.clone();
+            retagged.op_type = "OtherOp".into();
+            assert!(StandaloneCudaRewrite::validate(&retagged).is_err());
+            assert_eq!(graph.value(silu).dtype(), dtype);
+            graph.validate().unwrap();
+        }
+    }
+
+    #[test]
+    fn decomposed_silu_keeps_narrow_stores_in_portable_graphs() {
+        let mut graph = decomposed_swiglu_glue_graph(DataType::Float16);
+        CudaSiluFusion::Standalone
+            .run(&mut graph, &PassContext::new().with_serializable_graph())
+            .unwrap();
+        assert_eq!(graph.num_nodes(), 3);
+        assert!(
+            graph
+                .nodes()
+                .values()
+                .all(|node| { node.is_default_domain() && !node.has_runtime_artifact() })
+        );
+        graph.validate().unwrap();
+    }
+
+    #[test]
+    fn decomposed_swiglu_cannot_hide_a_runtime_only_activation_from_export() {
+        let export = PassContext::new().with_serializable_graph();
+        let normal = PassContext::new();
+        let mut graph = decomposed_swiglu_glue_graph(DataType::Float16);
+        CudaSiluFusion::Standalone.run(&mut graph, &normal).unwrap();
+        CudaSwiGluFusion.run(&mut graph, &export).unwrap();
+        assert_eq!(graph.num_nodes(), 2);
+        let encode_error = |graph: &Graph| {
+            nxrt_loader::encode_model(&nxrt_loader::Model::new(graph))
+                .unwrap_err()
+                .to_string()
+        };
+        assert!(encode_error(&graph).contains("DecomposedSilu"));
+
+        CudaSwiGluFusion.run(&mut graph, &normal).unwrap();
+        assert_eq!(graph.num_nodes(), 1);
+        let node = graph.nodes().values().next().unwrap();
         assert_eq!(
-            fused.attr(SILU_MUL_FUSION_ATTR).and_then(Attribute::as_int),
+            node.attr(DECOMPOSED_SILU_ATTR).and_then(Attribute::as_int),
             Some(1)
         );
-        assert_eq!(
-            fused.attr(DECOMPOSED_SILU_ATTR).and_then(Attribute::as_int),
-            Some(1),
-            "the bf16 fused Mul must carry the decomposed marker so the runtime \
-             selects the byte-exact decomposed_silu_mul_bf16 kernel"
-        );
-        assert!(graph.validate().is_ok());
+        assert!(node.requires_runtime_artifact());
+        assert!(encode_error(&graph).contains("requires a runtime-only artifact"));
+    }
+
+    #[test]
+    fn identity_cast_folding_retains_a_sealed_decomposed_silu_binding() {
+        let _env = EnvVarGuard::without_var(IDENTITY_CAST_FOLD_DISABLE_ENV);
+        let mut graph = decomposed_swiglu_glue_graph(DataType::Float16);
+        let x = graph.inputs()[0];
+        let shape = graph.value(x).shape().to_vec();
+        let cast = graph.create_value(DataType::Float16, shape);
+        graph.replace_all_uses(x, cast);
+        let mut node = Node::new(NodeId(0), "Cast", vec![Some(x)], vec![cast]);
+        node.attributes
+            .insert("to".into(), Attribute::Int(DataType::Float16 as i64));
+        graph.insert_node(node);
+        CudaSiluFusion::Standalone
+            .run(&mut graph, &PassContext::new())
+            .unwrap();
+        CudaDropIdentityCast
+            .run(&mut graph, &PassContext::new())
+            .unwrap();
+        let silu = graph
+            .nodes()
+            .values()
+            .find(|node| node.domain() == CUDA_DOMAIN)
+            .unwrap();
+        assert_eq!(silu.inputs(), [Some(cast)]);
+        assert!(StandaloneCudaRewrite::matches(silu));
+        graph.validate().unwrap();
+    }
+
+    #[test]
+    fn decomposed_silu_keeps_an_escaping_sigmoid_unfused() {
+        for expose_output in [false, true] {
+            let mut graph = decomposed_swiglu_glue_graph(DataType::Float16);
+            let sigmoid = graph
+                .nodes()
+                .values()
+                .find(|n| n.op_type == "Sigmoid")
+                .unwrap()
+                .outputs()[0]
+                .unwrap();
+            if expose_output {
+                graph.add_output(sigmoid);
+            } else {
+                let outer = graph.value(graph.outputs()[0]).producer().unwrap();
+                let mut mul = graph.node(outer).clone();
+                mul.set_inputs(vec![mul.inputs()[0], Some(sigmoid)]);
+                graph.replace_node(outer, mul);
+            }
+            CudaSiluFusion::Standalone
+                .run(&mut graph, &PassContext::new())
+                .unwrap();
+            assert_eq!(graph.num_nodes(), 3);
+            assert!(!graph.opset_imports().contains_key(CUDA_DOMAIN));
+            graph.validate().unwrap();
+        }
     }
 
     #[test]
     fn leaves_fp32_decomposed_swiglu_glue_separate() {
         let mut graph = decomposed_swiglu_glue_graph(DataType::Float32);
-        CudaSiluFusion.run(&mut graph, &PassContext::new()).unwrap();
+        CudaSiluFusion::Standalone
+            .run(&mut graph, &PassContext::new())
+            .unwrap();
 
         // No fp32 decomposed-SiLU kernel: the Sigmoid must not lower to Silu.
         assert_eq!(graph.num_nodes(), 3);
         assert!(
-            graph.nodes().values().all(|node| node.op_type != "Silu"),
+            !graph.opset_imports().contains_key(CUDA_DOMAIN),
             "fp32 has no byte-exact decomposed SiLU kernel; must stay unfused"
         );
     }
@@ -6576,7 +6817,7 @@ mod tests {
         ));
         graph.add_output(out);
 
-        for pass in cuda_optimization_passes(None, None) {
+        for pass in cuda_optimization_passes(None, None, CudaSiluFusion::Standalone) {
             pass.run(&mut graph, &PassContext::new()).unwrap();
         }
 
@@ -6593,6 +6834,7 @@ mod tests {
             fused.attr(DECOMPOSED_SILU_ATTR).and_then(Attribute::as_int),
             Some(1)
         );
+        assert!(fused.requires_runtime_artifact());
         assert!(graph.validate().is_ok());
     }
 
@@ -6787,6 +7029,54 @@ mod tests {
         assert_eq!(identity.inputs()[0], Some(pre_out));
 
         assert!(graph.validate().is_ok());
+    }
+
+    #[test]
+    fn cuda_passes_leave_sealed_silu_residual_fanout_bound_to_its_producer() {
+        let _env = EnvVarGuard::without_var(RMSNORM_FUSION_DISABLE_ENV);
+        let hidden = RMSNORM_FUSION_MIN_HIDDEN;
+        let mut graph = skip_rms_graph(hidden, hidden + 256);
+        let sum = value_id_by_name(&graph, "sum");
+        let sigmoid = value(&mut graph, "sigmoid", DataType::Float16, hidden);
+        let y = value(&mut graph, "silu", DataType::Float16, hidden);
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "Sigmoid",
+            vec![Some(sum)],
+            vec![sigmoid],
+        ));
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "Mul",
+            vec![Some(sum), Some(sigmoid)],
+            vec![y],
+        ));
+        graph.add_output(y);
+        let ctx = PassContext::new();
+
+        let mut primitive = graph.clone();
+        CudaSkipRmsNormMatMulFusion::default()
+            .run(&mut primitive, &ctx)
+            .unwrap();
+        assert!(
+            primitive
+                .nodes()
+                .values()
+                .all(|node| node.op_type != "SkipSimplifiedLayerNormalization"),
+            "fixture must be eligible to fold before SiLU is sealed"
+        );
+
+        for pass in cuda_optimization_passes(None, None, CudaSiluFusion::Standalone) {
+            pass.run(&mut graph, &ctx).unwrap();
+        }
+        let silu = node_producing(&graph, y);
+        assert_eq!(silu.inputs(), [Some(sum)]);
+        assert!(StandaloneCudaRewrite::matches(silu));
+        assert_eq!(
+            node_producing(&graph, sum).op_type,
+            "SkipSimplifiedLayerNormalization"
+        );
+        graph.validate().unwrap();
     }
 
     #[test]
@@ -6990,7 +7280,7 @@ mod tests {
         // End-to-end through the registered CUDA passes: the fusion is the last
         // pass and must fire on the eligible chain.
         let mut graph = skip_rms_graph(RMSNORM_FUSION_MIN_HIDDEN, RMSNORM_FUSION_MIN_HIDDEN + 256);
-        for pass in cuda_optimization_passes(None, None) {
+        for pass in cuda_optimization_passes(None, None, CudaSiluFusion::Standalone) {
             pass.run(&mut graph, &PassContext::new()).unwrap();
         }
         assert!(
@@ -7228,7 +7518,7 @@ mod tests {
         let intermediate = hidden * 2;
         let mut graph = post_attention_swiglu_graph(hidden, intermediate);
 
-        for pass in cuda_optimization_passes(None, None) {
+        for pass in cuda_optimization_passes(None, None, CudaSiluFusion::Standalone) {
             pass.run(&mut graph, &PassContext::new()).unwrap();
         }
 
@@ -7283,7 +7573,7 @@ mod tests {
         let intermediate = hidden * 2;
         let mut graph = post_attention_swiglu_graph(hidden, intermediate);
 
-        for pass in cuda_optimization_passes(None, None) {
+        for pass in cuda_optimization_passes(None, None, CudaSiluFusion::Standalone) {
             pass.run(&mut graph, &PassContext::new()).unwrap();
         }
 
@@ -7586,7 +7876,7 @@ mod tests {
         // End-to-end through the registered CUDA passes: the cast-drop pass runs
         // and removes every wrapper, leaving the norm in fp16-native form.
         let (mut graph, ..) = cast_wrapped_skip_norm_graph(128);
-        for pass in cuda_optimization_passes(None, None) {
+        for pass in cuda_optimization_passes(None, None, CudaSiluFusion::Standalone) {
             pass.run(&mut graph, &PassContext::new()).unwrap();
         }
         assert_eq!(
