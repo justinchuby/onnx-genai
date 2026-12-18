@@ -21649,3 +21649,52 @@ fn half_conv3d_reduction_and_swish_metal() -> anyhow::Result<()> {
 
     Ok(())
 }
+
+#[test]
+#[ignore = "requires built Drift plugin and native backend libraries"]
+fn strict_int64_mask_cast() -> anyhow::Result<()> {
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 18);
+    let words = [0i64, 1, -1, 1i64 << 32, i64::MIN, i64::MAX, 0];
+    let dims = static_shape([1, words.len()]);
+    let input = graph.create_named_value("input", DataType::Int64, dims.clone());
+    let mask = graph.create_named_value("mask", DataType::Bool, dims.clone());
+    // Include a compute consumer so default whole-partition placement admits the graph.
+    let casted = graph.create_named_value("casted", DataType::Float32, dims.clone());
+    let matrix = graph.create_named_value(
+        "matrix",
+        DataType::Float32,
+        static_shape([words.len(), words.len()]),
+    );
+    graph.add_input(matrix);
+    let output = graph.create_named_value("output", DataType::Float32, dims);
+    graph.add_input(input);
+    graph.add_output(output);
+    for (src, dst, to) in [
+        (input, mask, DataType::Bool),
+        (mask, casted, DataType::Float32),
+    ] {
+        let mut cast = Node::new(NodeId(0), "Cast", vec![Some(src)], vec![dst]);
+        cast.attributes
+            .insert("to".into(), Attribute::Int(to as i64));
+        graph.insert_node(cast);
+    }
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "MatMul",
+        vec![Some(casted), Some(matrix)],
+        vec![output],
+    ));
+    let mut eye = vec![0f32; words.len() * words.len()];
+    for i in 0..words.len() {
+        eye[i * (words.len() + 1)] = 1.;
+    }
+    let identity = Tensor::from_f32(&[words.len(), words.len()], &eye)?;
+    let mut session = strict_test_builder()?(graph)?;
+    let data = Tensor::from_i64(&[1, words.len()], &words)?;
+    assert_eq!(
+        session.run(&[("input", &data), ("matrix", &identity)])?[0].to_vec_f32(),
+        [0., 1., 1., 1., 1., 1., 0.]
+    );
+    Ok(())
+}
