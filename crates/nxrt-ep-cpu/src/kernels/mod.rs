@@ -876,7 +876,8 @@ pub mod rotary_embedding;
 pub mod sdpa;
 pub mod selection;
 pub mod sequence;
-pub mod shape;
+#[cfg(test)]
+mod shape;
 pub mod simd_activations;
 pub mod simd_normalize;
 pub mod simd_quant;
@@ -1986,7 +1987,7 @@ pub(crate) fn build_cpu_registry_with_resources(
     rec.register(
         OpKey::new("Shape", "", 1),
         nxrt_ep_api::WorkspacePlanning::None,
-        Box::new(shape::ShapeFactory),
+        Box::new(nxrt_ep_ops::tensor_metadata::ShapeFactory),
     );
     rec.register(
         OpKey::new("Unsqueeze", "", 1),
@@ -2465,7 +2466,7 @@ pub(crate) fn build_cpu_registry_with_resources(
     rec.register(
         OpKey::new("Size", "", 1),
         nxrt_ep_api::WorkspacePlanning::None,
-        Box::new(movement_ops::SizeFactory),
+        Box::new(nxrt_ep_ops::tensor_metadata::SizeFactory),
     );
     rec.register(
         OpKey::new("Trilu", "", 14),

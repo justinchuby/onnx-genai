@@ -27,6 +27,7 @@ pub mod index_share;
 pub mod planar_block_quant;
 pub mod resize;
 pub mod sparse_kv_gather;
+pub mod tensor_metadata;
 #[cfg(test)]
 mod testutil;
 pub mod unique;

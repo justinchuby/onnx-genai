@@ -2316,6 +2316,12 @@ fn check_dropout(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> a
     Ok(())
 }
 
+#[test]
+#[ignore = "requires built Drift plugin and native backend libraries"]
+fn strict_shape_metadata() -> anyhow::Result<()> {
+    check_shape_metadata(strict_test_builder()?)
+}
+
 fn check_shape_metadata(
     build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
 ) -> anyhow::Result<()> {

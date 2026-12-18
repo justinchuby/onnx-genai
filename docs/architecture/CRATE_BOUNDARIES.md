@@ -27,6 +27,8 @@ refactors tracked in [#3684](https://github.com/justinchuby/nxrt/issues/3684).
   independently of the concrete provider executing the kernel.
 - Peer providers share portable operator contracts and reference implementations
   through `nxrt-ep-ops`; device dispatch stays in the implementing provider.
+  CPU and Drift use the same host `Shape` and `Size` kernels, which read tensor
+  descriptors without transferring element storage.
   CPU and Drift plugin factories still supply the native graph compiler for
   control flow. Drift also uses the injected tensor-body compiler for computed
   compact row indices; direct inputs and inline indices require no host graph

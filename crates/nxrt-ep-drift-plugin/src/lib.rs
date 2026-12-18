@@ -10,6 +10,7 @@ use nxrt_ep_api::{
     resources::ExecutionResources,
 };
 use nxrt_ep_cpu::CpuExecutionProvider;
+use nxrt_ep_ops::tensor_metadata::TensorMetadataQuery;
 use nxrt_ir::{DataType, DeviceId, DeviceType, Node, Shape, TensorLayout, as_static_shape};
 
 #[path = "operators/affine_grid.rs"]
@@ -1292,12 +1293,18 @@ impl ExecutionProvider for DriftProvider {
         opset: u64,
         shapes: &[Shape],
         dtypes: &[DataType],
-        layouts: &[TensorLayout],
+        _layouts: &[TensorLayout],
     ) -> KernelMatch {
         // These operators only inspect tensor descriptors. Keep their work
         // in the Session's host metadata path without moving activation data.
-        if metadata_op(node, opset) {
-            return self.host.supports_op(node, opset, shapes, dtypes, layouts);
+        if TensorMetadataQuery::for_node(node, opset).is_some() {
+            return KernelMatch::Supported {
+                workspace_planning: WorkspacePlanning::None,
+                cost: nxrt_ep_api::Cost::ZERO
+                    .with_bytes_moved(nxrt_ep_api::structural_input_bytes(shapes, dtypes)),
+                required_input_layouts: None,
+                output_layouts: vec![TensorLayout::contiguous()],
+            };
         }
         if multi_head_attention::matches(node, opset) {
             if !multi_head_attention::admits(node, opset, shapes, dtypes) {
@@ -2382,8 +2389,8 @@ impl ExecutionProvider for DriftProvider {
                 self.host.get_kernel(node, shapes, opset).ok(),
             ));
         }
-        if metadata_op(node, opset) {
-            return self.host.get_kernel(node, shapes, opset);
+        if let Some(query) = TensorMetadataQuery::for_node(node, opset) {
+            return Ok(Box::new(query));
         }
         if linear_attention::matches(node, opset) {
             return Ok(
@@ -3051,20 +3058,6 @@ impl ExecutionProvider for DriftProvider {
     fn sync(&self) -> Result<()> {
         Ok(())
     }
-}
-
-fn metadata_op(node: &Node, opset: u64) -> bool {
-    node.is_default_domain()
-        && opset >= 1
-        && matches!(node.inputs(), [Some(_)])
-        && matches!(node.outputs(), [Some(_)])
-        && match node.op_type.as_str() {
-            "Shape" => node.attributes.iter().all(|(name, value)| {
-                opset >= 15 && matches!(name.as_str(), "start" | "end") && value.as_int().is_some()
-            }),
-            "Size" => node.attributes.is_empty(),
-            _ => false,
-        }
 }
 
 struct DeviceGraph {
