@@ -4,211 +4,14 @@
 //! Handles tensor-valued `value` (including packed numeric tensors) and the
 //! numeric `value_float`, `value_floats`, `value_int`, and `value_ints` forms.
 
-use nxrt_ep_api::{EpError, Kernel, KernelFactory, Result, TensorMut, TensorView};
-use nxrt_ir::{Attribute, DataType, Node, TensorData};
-
-use super::{check_arity, write_dense_bytes};
-use crate::dtype::validate_host_output;
-
-enum ConstantValue {
-    ByteAligned {
-        dtype: DataType,
-        dims: Vec<usize>,
-        bytes: nxrt_ir::TensorBytes,
-    },
-    Packed(TensorData),
-    UnsupportedDtype(DataType),
-}
-
-/// Constant kernel carrying the decoded value (`None` if no supported
-/// value attribute was present; execution then errors).
-pub struct ConstantKernel {
-    value: Option<ConstantValue>,
-}
-
-/// Factory decoding the constant's value attribute.
-pub struct ConstantFactory;
-
-impl KernelFactory for ConstantFactory {
-    fn create(&self, node: &Node, _shapes: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
-        Ok(Box::new(ConstantKernel {
-            value: decode_value(node),
-        }))
-    }
-}
-
-fn decode_value(node: &Node) -> Option<ConstantValue> {
-    if let Some(Attribute::Tensor(t)) = node.attr("value") {
-        // Only the packed types in the pinned ONNX Constant schema. The IR also
-        // represents FLOAT6, which that schema does not admit.
-        return Some(
-            if matches!(
-                t.dtype,
-                DataType::Int4
-                    | DataType::Uint4
-                    | DataType::Float4E2M1
-                    | DataType::Int2
-                    | DataType::Uint2
-            ) {
-                ConstantValue::Packed(t.clone())
-            } else if t.dtype.is_sub_byte() || t.dtype.byte_size() == 0 {
-                ConstantValue::UnsupportedDtype(t.dtype)
-            } else {
-                ConstantValue::ByteAligned {
-                    dtype: t.dtype,
-                    dims: t.dims.clone(),
-                    bytes: t.data.clone(),
-                }
-            },
-        );
-    }
-    decode_numeric_value(node)
-}
-
-fn decode_numeric_value(node: &Node) -> Option<ConstantValue> {
-    if let Some(Attribute::Float(f)) = node.attr("value_float") {
-        return Some(ConstantValue::ByteAligned {
-            dtype: DataType::Float32,
-            dims: Vec::new(),
-            bytes: f.to_le_bytes().to_vec().into(),
-        });
-    }
-    if let Some(Attribute::Floats(v)) = node.attr("value_floats") {
-        return Some(ConstantValue::ByteAligned {
-            dtype: DataType::Float32,
-            dims: vec![v.len()],
-            bytes: v
-                .iter()
-                .flat_map(|f| f.to_le_bytes())
-                .collect::<Vec<_>>()
-                .into(),
-        });
-    }
-    if let Some(Attribute::Int(i)) = node.attr("value_int") {
-        return Some(ConstantValue::ByteAligned {
-            dtype: DataType::Int64,
-            dims: Vec::new(),
-            bytes: i.to_le_bytes().to_vec().into(),
-        });
-    }
-    if let Some(Attribute::Ints(v)) = node.attr("value_ints") {
-        return Some(ConstantValue::ByteAligned {
-            dtype: DataType::Int64,
-            dims: vec![v.len()],
-            bytes: v
-                .iter()
-                .flat_map(|i| i.to_le_bytes())
-                .collect::<Vec<_>>()
-                .into(),
-        });
-    }
-    None
-}
-
-impl Kernel for ConstantKernel {
-    fn uses_workspace(&self) -> bool {
-        false
-    }
-
-    fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
-        check_arity("Constant", inputs, outputs, 0, 0, 1)?;
-        let out = &mut outputs[0];
-        validate_host_output("Constant", out)?;
-        match &self.value {
-            Some(ConstantValue::ByteAligned { dtype, dims, bytes }) => {
-                if out.dtype != *dtype || out.shape != dims.as_slice() {
-                    return Err(EpError::KernelFailed(format!(
-                        "Constant: value has dtype {dtype:?} and shape {dims:?}, but output declares {:?} {:?}; the output must match the constant value",
-                        out.dtype, out.shape
-                    )));
-                }
-                let expected = nxrt_ir::checked_numel(dims)
-                    .and_then(|n| dtype.checked_storage_bytes(n))
-                    .ok_or_else(|| {
-                        EpError::KernelFailed(format!(
-                            "Constant: storage size overflows for dtype {dtype:?} and shape {dims:?}"
-                        ))
-                    })?;
-                if bytes.len() != expected {
-                    return Err(EpError::KernelFailed(format!(
-                        "Constant: value for {dtype:?} {dims:?} has {} bytes; expected {expected}",
-                        bytes.len()
-                    )));
-                }
-                if expected == 0 {
-                    return Ok(());
-                }
-                if out.is_contiguous() {
-                    // SAFETY: validated contiguous host output covers `expected` writable bytes;
-                    // `bytes` lives separately on the kernel.
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(
-                            bytes.as_ptr(),
-                            out.data_ptr_mut::<u8>(),
-                            expected,
-                        );
-                    }
-                    return Ok(());
-                }
-                write_dense_bytes(out, bytes)
-            }
-            Some(ConstantValue::Packed(value)) => write_packed_value(out, value),
-            Some(ConstantValue::UnsupportedDtype(dtype)) => Err(EpError::KernelFailed(format!(
-                "Constant: unsupported tensor dtype {dtype:?} for CPU Constant execution"
-            ))),
-            None => Err(EpError::KernelFailed(
-                "Constant: no supported value attribute".into(),
-            )),
-        }
-    }
-}
-
-fn write_packed_value(out: &mut TensorMut<'_>, value: &TensorData) -> Result<()> {
-    if out.dtype != value.dtype || out.shape != value.dims.as_slice() {
-        return Err(EpError::KernelFailed(format!(
-            "Constant: packed value has dtype {:?} and shape {:?}, but output declares {:?} {:?}; the output must match the value tensor",
-            value.dtype, value.dims, out.dtype, out.shape
-        )));
-    }
-    let expected = value.checked_expected_bytes().ok_or_else(|| {
-        EpError::KernelFailed(format!(
-            "Constant: packed storage size overflows for dtype {:?} and shape {:?}",
-            value.dtype, value.dims
-        ))
-    })?;
-    if value.data.len() != expected {
-        return Err(EpError::KernelFailed(format!(
-            "Constant: packed value for {:?} {:?} has {} bytes; expected {expected}",
-            value.dtype,
-            value.dims,
-            value.data.len()
-        )));
-    }
-    out.validate()?;
-    if expected == 0 {
-        return Ok(());
-    }
-    if !out.is_contiguous() {
-        return Err(EpError::KernelFailed(
-            "Constant: packed output must be contiguous row-major; use a contiguous output buffer"
-                .into(),
-        ));
-    }
-    // SAFETY: the CPU caller supplies a writable allocation for the contiguous
-    // output at its byte origin. Its dtype/shape imply exactly `expected` bytes
-    // there, and the attribute storage is owned separately by the kernel.
-    unsafe {
-        std::ptr::copy_nonoverlapping(value.data.as_ptr(), out.data_ptr_mut::<u8>(), expected);
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
-    use super::*;
     use crate::kernels::testutil::Owned;
-    use nxrt_ep_api::{DevicePtrMut, ExecutionProvider};
-    use nxrt_ir::{DeviceId, NodeId, compute_contiguous_strides};
+    use nxrt_ep_api::{DevicePtrMut, ExecutionProvider, Kernel, KernelFactory, TensorMut};
+    use nxrt_ep_ops::constant::{ConstantFactory, numeric_value};
+    use nxrt_ir::{
+        Attribute, DataType, DeviceId, Node, NodeId, TensorData, compute_contiguous_strides,
+    };
 
     use crate::CpuExecutionProvider;
 
@@ -230,14 +33,8 @@ mod tests {
         ] {
             let tensor = TensorData::from_raw(dtype, vec![2], bytes);
             let node = node_with("value", Attribute::Tensor(tensor.clone()));
-            let decoded = decode_value(&node).unwrap();
-            let payload = match &decoded {
-                ConstantValue::ByteAligned { bytes, .. } => bytes,
-                ConstantValue::Packed(tensor) => &tensor.data,
-                ConstantValue::UnsupportedDtype(dt) => {
-                    panic!("unexpected unsupported dtype {dt:?}")
-                }
-            };
+            let decoded = numeric_value(&node).unwrap();
+            let payload = &decoded.data;
             assert_eq!(payload.as_ptr(), tensor.data.as_ptr());
             drop(node);
             assert_eq!(payload.as_slice(), tensor.data.as_slice());
@@ -446,6 +243,18 @@ mod tests {
             ],
             [1.5, -2.5, 4.0]
         );
+
+        let mut strided = [-99.0_f32; 7];
+        let view = TensorMut::new(
+            DevicePtrMut(strided.as_mut_ptr().cast()),
+            DataType::Float32,
+            &[3],
+            &[-2],
+            DeviceId::cpu(),
+        )
+        .with_byte_offset(5 * size_of::<f32>());
+        k.execute(&[], &mut [view]).unwrap();
+        assert_eq!(strided, [-99., 4., -99., -2.5, -99., 1.5, -99.]);
 
         // Mismatched dtype or shape must be rejected.
         let mut wrong_dtype = Owned::zeros(DataType::Int32, &[3]);
