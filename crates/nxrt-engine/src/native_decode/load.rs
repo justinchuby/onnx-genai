@@ -66,6 +66,7 @@ pub fn native_cuda_provider_construction_attempts() -> u64 {
 
 use crate::native_model_source::NativeModelSource;
 
+#[derive(Clone)]
 pub(crate) struct NativeDecodeLoadOptions<'a> {
     pub(crate) onnx_load_limits: &'a nxrt_loader::OnnxLoadLimits,
     pub(crate) state_scope: crate::ProcessorAllocationScope,
@@ -1708,6 +1709,7 @@ impl NativeDecodeSession {
             physical_output_origin: Arc::new(()),
             cpu_owner_isolation: false,
             placement_run: None,
+            prefill_worker: None,
             semantic_payload_scope: state_scope,
             shared_state_allocator,
             shared_state_pool: None,

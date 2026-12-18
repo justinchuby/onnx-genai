@@ -509,3 +509,59 @@ increased `shared_inputs` from 0 to 48. Host input bytes dropped from
 12848664 to 265752, exactly the 12582912 bytes occupied by this context's
 F32 KV. This covers the handoff boundary only. ANE activation staging
 and Metal graph-internal state updates still incur traffic.
+
+### Split execution in the HTTP server
+
+With the same native build and Metal backend environment, combine
+`--ane prefill` and `--drift-metal` on the fixed-attention graph.
+
+```sh
+RAYON_NUM_THREADS=8 RUST_LOG=nxrt_engine=info,nxrt_server=info \
+target/release/nxrt serve target/ane-eval/qwen.gguf \
+  --addr 127.0.0.1:8080 --cpu-cores 8 --parallel 1 \
+  --host-ram-limit 8GiB --ctx-size 512 --fixed-attention \
+  --drift-metal "$PWD/target/release/libnxrt_ep_drift_plugin.dylib" \
+  --ane prefill --ane-prefill-min-tokens 2 --calibrate-prefill
+```
+
+Both executors use the same imported graph source, external mapping
+admission and memory governor. Only fresh, unpadded prompts meeting the
+length threshold (default 2) are candidates. Existing prefixes and decode
+stay on the plugin. Use a single sequence, immutable weights, no state
+files and no speculative decoding. The Host prefill worker retains its
+own workspace and shares fixed KV outputs with the plugin.
+
+Omit `--calibrate-prefill` to force eligible prompts through the Host
+prefill worker. With calibration enabled, each worker alternates primary
+and Host prefill on eight successful live requests per exact prompt length
+and output mode. Each prompt runs once. Exclude the first call on each
+path and choose Host only if the median of the remaining three is over
+5% faster, including the handoff. The worker retains 16 decisions or
+in-progress trials in insertion order. New shapes can evict old decisions.
+The decision covers prefill latency only. Both executors stay resident.
+Cold compilation affects the real requests that exercise each path.
+Use `prefill calibration` and `transferred shared prefill state` logs to
+inspect selection and ownership transfer.
+
+On M5 Ultra, use the HTTP prompts above with letters A through L, 182
+input tokens and 24 output tokens. The following medians cover requests
+9–12 after eight calibration requests, one worker and the default 2 GiB
+ANE weight cap. Both models selected whole-graph Drift.
+
+| Model | Drift prefill ms during trial | Mixed prefill ms during trial | Selected decode tokens/s | Selected end-to-end ms |
+|---|---:|---:|---:|---:|
+| 0.5B | 57.4 | 182.3 | 270.8 | 154 |
+| 1.5B | 129.3 | 789.7 | 190.5 | 255 |
+
+All 12 completions from the 0.5B run matched standalone Drift. Fixing
+the split for five 0.5B requests yielded 296 ms median end-to-end after
+warmup. Setting the threshold to 200 on these prompts compiled zero ANE
+programs and made zero ANE calls. The same forced split with streaming
+sampling at temperature 0.8, top-k 40, top-p 0.95 and min-p 0.05 produced
+128 tokens per request at 257 tokens/s warm median decode.
+
+Raising the 1.5B cap to 3 GiB admitted all 28 regions instead of 26.
+The mixed prefill median during calibration fell to 494.3 ms. Drift
+still won at 130.1 ms. A separate 0.5B test varied prompt lengths across
+ten requests using a 96-token threshold. Exactly the five eligible prompts
+used the shared handoff and all ten completions matched standalone Drift.

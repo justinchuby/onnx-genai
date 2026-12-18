@@ -836,6 +836,9 @@ pub struct EngineConfig {
     /// Optional mixed execution policy for an immutable Native host decoder.
     #[cfg(feature = "native-backend")]
     pub host_placement: Option<std::sync::Arc<dyn crate::native_decode::HostPlacement>>,
+    /// Optional Host prefill sibling for an immutable, fixed-state plugin decoder.
+    #[cfg(feature = "native-backend")]
+    pub host_prefill: Option<crate::native_decode::HostPrefill>,
     /// Native decoder device override. `None` follows the execution provider in
     /// [`nxrt_ort::SessionOptions`], including `ONNX_GENAI_EP`.
     pub native_device: Option<crate::native_decode_device::NativeDecodeDevice>,
@@ -1130,6 +1133,8 @@ impl Default for EngineConfig {
             package_variant: None,
             #[cfg(feature = "native-backend")]
             host_placement: None,
+            #[cfg(feature = "native-backend")]
+            host_prefill: None,
             native_device: None,
             #[cfg(feature = "native-backend")]
             native_shared_kv_axes: None,

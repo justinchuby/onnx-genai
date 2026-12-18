@@ -804,7 +804,7 @@ impl Engine {
         );
         #[cfg(feature = "native-backend")]
         anyhow::ensure!(
-            config.host_placement.is_none(),
+            config.host_placement.is_none() && config.host_prefill.is_none(),
             "Host placement requires a Native decoder. Disable the placement for interpreted workflows"
         );
         let mut session_options = session_options;
@@ -1201,7 +1201,7 @@ impl Engine {
             decode_backend == EngineDecodeBackend::Native,
         )?;
         #[cfg(feature = "native-backend")]
-        if config.host_placement.is_some() {
+        if config.host_placement.is_some() || config.host_prefill.is_some() {
             anyhow::ensure!(
                 decode_backend == EngineDecodeBackend::Native
                     && config.native_state_files == crate::NativeStateFilePolicy::Disabled,
@@ -2153,6 +2153,20 @@ impl Engine {
                 program.storage_policy == nxrt_metadata::WorkflowStoragePolicy::PrivateHost
             })
         });
+        if config.host_prefill.is_some() {
+            anyhow::ensure!(
+                config.host_placement.is_none()
+                    && config.gguf_import.fixed_attention
+                    && prepared.import().is_some()
+                    && matches!(&native_device, crate::NativeDecodeDevice::Plugin {
+                        require_full_graph: true, dimension_overrides, ..
+                    } if dimension_overrides.is_empty())
+                    && native_adapter_plan.is_none()
+                    && matches!(config.speculative_mode, SpeculativeMode::None)
+                    && crate::config::resolve_native_decode_batch(config.native_decode_batch)? == 1,
+                "split prefill requires a fixed-attention import and a single strict plugin decoder without speculative decoding, dimension overrides, adapters or a second placement"
+            );
+        }
         let target_cpu_resources = if config.host_placement.is_some()
             || requires_history_replay
             || named_private_host
@@ -2165,44 +2179,60 @@ impl Engine {
         } else {
             governor.cpu_memory_resources(cache_retention.clone())
         };
-        let native_session = {
+        let (native_session, prefill_session) = {
             let _span = nxrt_ort::prof_span!("engine.native_session_load");
             let decoder_source = shared_decoder_source.unwrap_or_else(|| prepared.native_source());
-            crate::native_decode::NativeDecodeSession::load_placed(
+            let options = crate::native_decode::NativeDecodeLoadOptions {
+                onnx_load_limits: &config.onnx_load_limits,
+                state_scope: crate::ProcessorAllocationScope::external_host(
+                    Arc::new(governor.memory().clone()),
+                    &governor.process_memory_manager(),
+                )?,
+                parameter_overlay_sources: native_adapter_plan
+                    .as_ref()
+                    .map_or(&[], |plan| plan.sources()),
+                keyed_weight_files,
+                external_mapping_admission: fixed_mapping_admission.clone(),
+                cpu_resources: target_cpu_resources,
+                #[cfg(feature = "native-cuda")]
+                cuda_offload_policy,
+                #[cfg(feature = "native-cuda")]
+                cuda_memory_governor: std::sync::Arc::new(governor.memory().clone()),
+                #[cfg(feature = "native-cuda")]
+                process_memory_manager: governor.process_memory_manager(),
+                io: metadata.decoder_io(),
+                metadata_max_len: metadata
+                    .model
+                    .as_ref()
+                    .and_then(|model| model.max_sequence_length),
+                key_sequence_lengths_policy: crate::decode::key_sequence_lengths_policy(&metadata),
+                decode_precision: config.decode_precision,
+                decode_batch: config.native_decode_batch,
+            };
+            let prefill = if let Some(policy) = config.host_prefill.as_ref() {
+                let mut prefill_options = options.clone();
+                prefill_options.cpu_resources = governor
+                    .managed_cpu_memory_resources(cache_retention.clone())
+                    .context("fund Host prefill from the decoder memory authority")?;
+                let worker = crate::native_decode::NativeDecodeSession::load_placed(
+                    decoder_source.clone(),
+                    crate::NativeDecodeDevice::Cpu,
+                    prefill_options,
+                    Some(policy.placement.as_ref()),
+                )
+                .context("load the Host prefill executor")?;
+                Some((worker, policy))
+            } else {
+                None
+            };
+            let target = crate::native_decode::NativeDecodeSession::load_placed(
                 decoder_source,
                 native_device.clone(),
-                crate::native_decode::NativeDecodeLoadOptions {
-                    onnx_load_limits: &config.onnx_load_limits,
-                    state_scope: crate::ProcessorAllocationScope::external_host(
-                        Arc::new(governor.memory().clone()),
-                        &governor.process_memory_manager(),
-                    )?,
-                    parameter_overlay_sources: native_adapter_plan
-                        .as_ref()
-                        .map_or(&[], |plan| plan.sources()),
-                    keyed_weight_files,
-                    external_mapping_admission: fixed_mapping_admission.clone(),
-                    cpu_resources: target_cpu_resources,
-                    #[cfg(feature = "native-cuda")]
-                    cuda_offload_policy,
-                    #[cfg(feature = "native-cuda")]
-                    cuda_memory_governor: std::sync::Arc::new(governor.memory().clone()),
-                    #[cfg(feature = "native-cuda")]
-                    process_memory_manager: governor.process_memory_manager(),
-                    io: metadata.decoder_io(),
-                    metadata_max_len: metadata
-                        .model
-                        .as_ref()
-                        .and_then(|model| model.max_sequence_length),
-                    key_sequence_lengths_policy: crate::decode::key_sequence_lengths_policy(
-                        &metadata,
-                    ),
-                    decode_precision: config.decode_precision,
-                    decode_batch: config.native_decode_batch,
-                },
+                options,
                 config.host_placement.as_deref(),
             )
-            .map_err(|error| anyhow::anyhow!("Failed to load native decoder session: {error:#}"))?
+            .map_err(|error| anyhow::anyhow!("Failed to load native decoder session: {error:#}"))?;
+            (target, prefill)
         };
         let native_adapters = native_adapter_plan
             .map(|plan| {
@@ -2221,6 +2251,10 @@ impl Engine {
         let mut native_session = native_session;
         if config.gguf_import.fixed_attention && native_adapters.is_none() {
             native_session.fixed_prefix_identity = prepared.import().map(|import| import.identity);
+        }
+        if let Some((mut worker, policy)) = prefill_session {
+            worker.fixed_prefix_identity = native_session.fixed_prefix_identity;
+            native_session.install_host_prefill(worker, policy)?;
         }
         native_session.declare_target_verification(
             metadata

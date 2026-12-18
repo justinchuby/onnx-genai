@@ -62,6 +62,11 @@ impl DecodeBackend for NativeDecodeSession {
             );
         }
         self.check_fixed_attention_context(past_len, token_ids.len())?;
+        if self.route_prefill(token_ids.len()) {
+            return self.run_prefill(token_ids.len(), split_prefill::Output::Greedy, |worker| {
+                worker.decode_argmax(token_ids, 0)
+            });
+        }
         let Some(chunks) = prefill_chunk_plan_with_interactive_cap(
             self.prefill_chunk_size,
             self.interactive_prefill_chunk_cap,

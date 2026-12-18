@@ -66,6 +66,8 @@ pub use external_kv::{NativeDecodeExtent, NativeExternalKvDecoder};
 mod hidden;
 mod io;
 mod shared_state_pool;
+mod split_prefill;
+pub use split_prefill::HostPrefill;
 mod slot_batch;
 #[cfg(test)]
 mod state_binding_tests;
@@ -214,6 +216,7 @@ pub struct NativeDecodeSession {
     session: InferenceSession,
     // Release reservations after the session and its bound programs.
     pub(crate) placement_run: Option<Box<dyn HostPlacementRun>>,
+    prefill_worker: Option<Box<split_prefill::Worker>>,
     resident_plan: Option<resident::ResidentPlan>,
     pub(crate) state_identity: Option<[u8; 32]>,
     // Pre-optimization identity, independent of EP-specific graph rewrites.
@@ -3516,6 +3519,19 @@ impl NativeDecodeSession {
                 past_len,
                 self.invocation_sequence_rows(token_ids, step_inputs)?,
             )?;
+        }
+        if step_inputs.is_empty()
+            && !matches!(purpose, cpu::NativeCpuForwardPurpose::HistoricalReplay(_))
+            && self.route_prefill(token_ids.len())
+        {
+            let mode = if matches!(purpose, cpu::NativeCpuForwardPurpose::NextToken) {
+                split_prefill::Output::LastLogits
+            } else {
+                split_prefill::Output::AllLogits
+            };
+            return self.run_prefill(token_ids.len(), mode, |worker| {
+                worker.decode_with_cpu_purpose(token_ids, 0, &[], purpose)
+            });
         }
         // A step input belongs to specific token positions, so it can only be
         // chunked when its leading sequence axis matches this step's tokens

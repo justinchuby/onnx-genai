@@ -1606,7 +1606,7 @@ fn native_decoder_auto_derives_hybrid_state_io() {
         .expect("hybrid decoder auto-derives its decoder-state io from the graph");
 }
 
-fn fixed_test_decoder(capacity: usize) -> anyhow::Result<NativeDecodeSession> {
+pub(super) fn fixed_test_decoder(capacity: usize) -> anyhow::Result<NativeDecodeSession> {
     use nxrt_metadata::{
         BatchLayout, DecoderStateGroup, DecoderStateInitializer, DecoderStateInitializerOrigin,
         DecoderStatePort, LiteralValue, LoopStatePair, ScalarValue, ShapeRecurrence, StateAliasing,

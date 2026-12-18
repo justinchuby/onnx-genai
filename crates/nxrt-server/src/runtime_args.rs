@@ -72,9 +72,17 @@ pub struct EngineArgs {
     #[arg(long, value_name = "DYLIB", conflicts_with = "device")]
     pub drift_metal: Option<std::path::PathBuf>,
     #[cfg(all(feature = "ane", target_os = "macos", target_arch = "aarch64"))]
-    /// Opt into mixed FP16 ANE execution for --device cpu. Choose prefill or both.
+    /// Use ANE for prefill or both phases on CPU, or for prefill alongside --drift-metal.
     #[arg(long, value_enum)]
     pub ane: Option<AnePhase>,
+    #[cfg(all(feature = "ane", target_os = "macos", target_arch = "aarch64"))]
+    /// Route fresh prompts of at least this many tokens to ANE prefill (default 2).
+    #[arg(long, requires_all = ["ane", "drift_metal"])]
+    pub ane_prefill_min_tokens: Option<std::num::NonZeroUsize>,
+    #[cfg(all(feature = "ane", target_os = "macos", target_arch = "aarch64"))]
+    /// Compare both prefill paths on eight live prompts per length and output mode.
+    #[arg(long, requires_all = ["ane", "drift_metal"])]
+    pub calibrate_prefill: bool,
     #[cfg(all(feature = "ane", target_os = "macos", target_arch = "aarch64"))]
     /// Maximum resident FP16 weight bytes for ANE (default 2 GiB).
     #[arg(long, requires = "ane")]
@@ -436,11 +444,21 @@ impl EngineArgs {
         }
         #[cfg(all(feature = "ane", target_os = "macos", target_arch = "aarch64"))]
         if let Some(phase) = self.ane {
-            anyhow::ensure!(
-                config.decode_backend == EngineDecodeBackend::Native
-                    && config.native_device == Some(NativeDecodeDevice::Cpu),
-                "--ane requires --device cpu and the native backend"
-            );
+            if self.drift_metal.is_some() {
+                anyhow::ensure!(
+                    matches!(phase, AnePhase::Prefill)
+                        && self.fixed_attention
+                        && self.drift_projection.is_none()
+                        && self.ane_decode_steps.is_none(),
+                    "split execution requires --ane prefill --fixed-attention --drift-metal DYLIB. Omit --drift-projection and --ane-decode-steps"
+                );
+            } else {
+                anyhow::ensure!(
+                    config.decode_backend == EngineDecodeBackend::Native
+                        && config.native_device == Some(NativeDecodeDevice::Cpu),
+                    "--ane requires --device cpu and the native backend or an explicit split prefill configuration"
+                );
+            }
             let mut policy =
                 nxrt_engine::apple::ApplePlacement::new(matches!(phase, AnePhase::Both));
             policy.weight_bytes = self.ane_weight_bytes.unwrap_or(policy.weight_bytes);
@@ -448,7 +466,18 @@ impl EngineArgs {
             policy.decode_steps = self.ane_decode_steps.unwrap_or(policy.decode_steps);
             policy.calibrate_projection = self.calibrate_projection;
             policy.drift_projection = self.drift_projection.clone();
-            config.host_placement = Some(std::sync::Arc::new(policy));
+            if self.drift_metal.is_some() {
+                policy.decode_steps = 0;
+                config.host_prefill = Some(nxrt_engine::native_decode::HostPrefill {
+                    placement: std::sync::Arc::new(policy),
+                    calibrate: self.calibrate_prefill,
+                    min_tokens: self
+                        .ane_prefill_min_tokens
+                        .unwrap_or(std::num::NonZeroUsize::new(2).unwrap()),
+                });
+            } else {
+                config.host_placement = Some(std::sync::Arc::new(policy));
+            }
         }
         // Upstream applies each scalar callback even for a currently unselected
         // strategy. Validate and retain all authored flags; only the selected
@@ -695,6 +724,40 @@ mod tests {
         );
         let cpu = parse(&["test", "--device", "cpu"])?.engine.to_config()?;
         assert!(cpu.host_placement.is_none());
+        assert!(cpu.host_prefill.is_none());
+        assert!(parse(&["test", "--calibrate-prefill"]).is_err());
+        let split = [
+            "test",
+            "--drift-metal",
+            "plugin.dylib",
+            "--ane",
+            "prefill",
+            "--fixed-attention",
+        ];
+        let cfg = parse(&split)?.engine.to_config()?;
+        assert!(cfg.host_placement.is_none());
+        assert_eq!(cfg.host_prefill.unwrap().min_tokens.get(), 2);
+        assert!(parse(&split[..5])?.engine.to_config().is_err());
+        let live = parse(&[split.as_slice(), &["--calibrate-prefill"]].concat())?
+            .engine
+            .to_config()?;
+        assert!(live.host_prefill.unwrap().calibrate);
+        let mut both = split;
+        both[4] = "both";
+        assert!(parse(&both)?.engine.to_config().is_err());
+        let with = |flag, value| parse(&[split.as_slice(), &[flag, value]].concat());
+        assert!(with("--ane-prefill-min-tokens", "0").is_err());
+        assert_eq!(
+            with("--ane-prefill-min-tokens", "82")?
+                .engine
+                .to_config()?
+                .host_prefill
+                .unwrap()
+                .min_tokens
+                .get(),
+            82
+        );
+        assert!(with("--drift-projection", "a")?.engine.to_config().is_err());
         for (phase, decode) in [("prefill", false), ("both", true)] {
             let cfg = parse(&[
                 "test",
