@@ -151,6 +151,10 @@ jobs:
             env MIRIFLAGS="-Zmiri-strict-provenance" cargo +nightly miri test --locked \
               -p nxrt-ep-api --lib -- \
               --exact tensor::host_reshape::tests::shape_only_copy_handles_strided_rows_and_shifted_overlap
+          run_miri "nxrt-ep-api Host slice overlap" \
+            env MIRIFLAGS="-Zmiri-strict-provenance" cargo +nightly miri test --locked \
+              -p nxrt-ep-api --lib -- \
+              --exact tensor::host_slice::tests::reverse_slice_stages_overlapping_inputs_and_leaves_output_gaps_untouched
           run_miri "nxrt-ep-api registry" \
             cargo +nightly miri test --locked -p nxrt-ep-api --lib registry::tests
           run_miri "nxrt-ep-api tensor" \
