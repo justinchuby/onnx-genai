@@ -11,6 +11,7 @@ on:
       - crates/nxrt-ep-ops/**
       - crates/nxrt-ep-plugin/**
       - crates/nxrt-session/**
+      - crates/nxrt-executor/**
       - crates/nxrt-tensor/**
       - crates/nxrt-capi/**
       - crates/nxrt-memory/**
@@ -31,6 +32,7 @@ on:
       - crates/nxrt-ep-ops/**
       - crates/nxrt-ep-plugin/**
       - crates/nxrt-session/**
+      - crates/nxrt-executor/**
       - crates/nxrt-tensor/**
       - crates/nxrt-capi/**
       - crates/nxrt-memory/**
@@ -380,12 +382,12 @@ jobs:
             env MIRIFLAGS=-Zmiri-disable-isolation cargo +nightly miri test --locked -p nxrt-tensor --lib tensor::checked_host_byte_tests
           run_miri "nxrt-tensor sequence" \
             env MIRIFLAGS=-Zmiri-disable-isolation cargo +nightly miri test --locked -p nxrt-tensor --lib sequence::tests
-          run_miri "nxrt-session executor bounds" \
-            env MIRIFLAGS=-Zmiri-disable-isolation cargo +nightly miri test --locked -p nxrt-session --lib view_bounds
-          run_miri "nxrt-session executor checked sizes" \
-            env MIRIFLAGS=-Zmiri-disable-isolation cargo +nightly miri test --locked -p nxrt-session --lib checked_
-          run_miri "nxrt-session prefetch/device binding" \
-            env MIRIFLAGS=-Zmiri-disable-isolation cargo +nightly miri test --locked -p nxrt-session --lib prefetch
+          run_miri "nxrt-executor bounds" \
+            env MIRIFLAGS=-Zmiri-disable-isolation cargo +nightly miri test --locked -p nxrt-executor --lib view_bounds
+          run_miri "nxrt-executor checked sizes" \
+            env MIRIFLAGS=-Zmiri-disable-isolation cargo +nightly miri test --locked -p nxrt-executor --lib checked_
+          run_miri "nxrt-executor prefetch/device binding" \
+            env MIRIFLAGS=-Zmiri-disable-isolation cargo +nightly miri test --locked -p nxrt-executor --lib prefetch
           run_miri "nxrt-session persistent device binding" \
             env MIRIFLAGS=-Zmiri-disable-isolation cargo +nightly miri test --locked -p nxrt-session --lib device_binding_tests
 

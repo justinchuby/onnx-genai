@@ -852,6 +852,13 @@ impl DeviceBuffer {
         matches!(self.owner, BufferOwner::Borrowed | BufferOwner::BorrowedMut)
     }
 
+    /// The span certified readable by [`Self::from_borrowed_parts`]. Writable
+    /// external bindings certify capacity, not that any bytes were written.
+    #[doc(hidden)]
+    pub fn readable_alias_len(&self) -> Option<usize> {
+        matches!(self.owner, BufferOwner::Borrowed).then_some(self.size)
+    }
+
     /// Wrap a **binding-issued owning allocation** in a `DeviceBuffer`.
     ///
     /// The buffer's address, size, and alignment are taken from `owner`, so a

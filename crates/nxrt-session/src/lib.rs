@@ -36,7 +36,7 @@ pub use error::SessionError;
 pub use executor::{
     ActivationMemoryPlanStats, CacheStats, CaptureDecline, CaptureDeclineReport, CapturePathKind,
     ControlFlowStats, DeviceAllocationCounts, DeviceGraphCaptureResult, ExecutionProviderDecline,
-    ExecutionProviderFallbackReport, HostArenaTicket, NativeGraphCompiler, SeamReason,
+    ExecutionProviderFallbackReport, HostArenaTicket, SeamReason,
 };
 pub use nxrt_cost_model::{
     DynamicShapeSupport, EpHardwareProfile, ExecutionPhase, MemoryTopology, PhaseKind,
@@ -66,8 +66,13 @@ pub mod diagnostics {
 pub use nxrt_ep_api::DeviceBuffer;
 pub use nxrt_ep_api::DeviceGraphSlot;
 pub use nxrt_ep_api::WorkspaceRequirement;
+pub use nxrt_executor::{
+    DeviceBindingOutputs, SessionBufferAllocation, SessionBufferStorage, SessionOutput,
+    WorkspaceBounds, WorkspacePreparationReport,
+};
 pub use nxrt_loader::OnnxLoadLimits;
-pub use workspace::{WorkspaceBounds, WorkspacePreparationReport};
+#[cfg(test)]
+mod selected_sibling_tests;
 mod session_build;
 mod session_plan;
 mod shape_specialization;
@@ -76,12 +81,11 @@ pub use sibling_storage::{HostExecutorFunding, SiblingStoragePolicy};
 mod cpu_workers;
 #[cfg(test)]
 mod load_limit_tests;
+pub use cpu_workers::CpuWorkerPlan;
+pub use external_tensor_binding::ExternalTensorBinding;
 pub use nxrt_executor::{
     NodeExecutionStateGraphStep, NodeExecutionStatePath, NodeStateVisitResult,
 };
-mod workspace;
-pub use cpu_workers::CpuWorkerPlan;
-pub use external_tensor_binding::ExternalTensorBinding;
 pub use nxrt_loader::{
     EpContextDumpConfig, EpContextPartition, Model as EncoderModel, ModelMetadata,
 };
@@ -105,30 +109,9 @@ pub use nxrt_tensor::{
     DeviceBindingTransferStats, DeviceIoBinding, ExternalMemorySpec, HostTensorAllocator,
     PendingHostTensor, PersistentInputBacking, Tensor, TensorError, cpu_allocator,
 };
-/// Device-bound graph outputs, stored inline for the common fixed-output case.
-pub type DeviceBindingOutputs = smallvec::SmallVec<[Option<Tensor>; 16]>;
-
-/// Which primary-executor container currently retains a managed buffer.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum SessionBufferStorage {
-    Resident,
-    Shared,
-}
-/// A partial, borrowed observation of one primary-executor buffer handle.
-/// Aliases may report the same identity. Buffer bytes are capacity, not a quota
-/// charge; only the process manager can report actual accounting/lifecycle.
-#[derive(Clone, Copy, Debug)]
-pub struct SessionBufferAllocation<'a> {
-    pub value: nxrt_ir::ValueId,
-    pub name: Option<&'a str>,
-    pub allocation: nxrt_memory_api::AllocationIdentity,
-    pub buffer_bytes: usize,
-    pub storage: SessionBufferStorage,
-}
-
 mod epcontext;
 pub mod epcontext_cache;
-mod executor;
+use nxrt_executor::selected as executor;
 mod external_tensor_binding;
 mod fp16_decode;
 pub mod hetero;
@@ -145,43 +128,6 @@ fn trace_span(name: &'static str, cat: &'static str) -> Option<SpanGuard> {
     nxrt_tracer::global_context()
         .filter(|trace| trace.is_enabled())
         .map(|trace| trace.span(name, cat))
-}
-
-/// A graph output produced by the runtime.
-#[derive(Debug)]
-pub enum SessionOutput {
-    Tensor(Tensor),
-    Sequence(sequence::SequenceValue),
-}
-
-impl SessionOutput {
-    pub fn as_tensor(&self) -> Option<&Tensor> {
-        match self {
-            Self::Tensor(tensor) => Some(tensor),
-            Self::Sequence(_) => None,
-        }
-    }
-
-    pub fn as_sequence(&self) -> Option<&sequence::SequenceValue> {
-        match self {
-            Self::Tensor(_) => None,
-            Self::Sequence(sequence) => Some(sequence),
-        }
-    }
-
-    pub fn into_tensor(self) -> Option<Tensor> {
-        match self {
-            Self::Tensor(tensor) => Some(tensor),
-            Self::Sequence(_) => None,
-        }
-    }
-
-    pub fn into_sequence(self) -> Option<sequence::SequenceValue> {
-        match self {
-            Self::Tensor(_) => None,
-            Self::Sequence(sequence) => Some(sequence),
-        }
-    }
 }
 
 pub use nxrt_executor::OpsetVersion;
@@ -301,6 +247,9 @@ mod error {
 
         #[error("the ordered provider cannot cover the whole graph: {reason}")]
         OrderedProviderDeclined { reason: String },
+
+        #[error(transparent)]
+        ExecutionPolicy(Box<dyn std::error::Error + Send + Sync>),
 
         #[error(
             "the heterogeneous executor cannot run this graph or API safely: \
@@ -596,8 +545,100 @@ mod error {
                 E::ArtifactCommitCleanupFailed { source } => {
                     Self::ArtifactCommitCleanupFailed { source }
                 }
+                E::CudaKernelCreationFailed {
+                    node,
+                    op_type,
+                    opset,
+                    source,
+                } => Self::CudaKernelCreationFailed {
+                    node,
+                    op_type,
+                    opset,
+                    source,
+                },
+                E::UnsupportedOp(source) => (*source).into(),
                 E::Internal(reason) => Self::Internal(reason),
                 E::Ep(source) => Self::Ep(source),
+                E::Preparation(source) => source.into(),
+                E::Load(source) => Self::Load(source),
+                E::Graph(source) => Self::Graph(source),
+                E::Ir(source) => Self::Ir(source),
+                E::ShapeInfer(source) => Self::ShapeInfer(source),
+                E::Tensor(source) => source.into(),
+                E::InputNotFound { name } => Self::InputNotFound { name },
+                E::SymbolConflict {
+                    symbol,
+                    first,
+                    second,
+                } => Self::SymbolConflict {
+                    symbol,
+                    first,
+                    second,
+                },
+                E::RankMismatch {
+                    name,
+                    expected,
+                    got,
+                } => Self::RankMismatch {
+                    name,
+                    expected,
+                    got,
+                },
+                E::DtypeMismatch {
+                    name,
+                    expected,
+                    got,
+                } => Self::DtypeMismatch {
+                    name,
+                    expected,
+                    got,
+                },
+                E::ShapeMismatch {
+                    name,
+                    expected,
+                    got,
+                } => Self::ShapeMismatch {
+                    name,
+                    expected,
+                    got,
+                },
+                E::UnresolvedShape { value, op } => Self::UnresolvedShape { value, op },
+                E::UnresolvedTensorType { value, dims } => {
+                    Self::UnresolvedTensorType { value, dims }
+                }
+                E::OutputShapeCountMismatch { op, expected, got } => {
+                    Self::OutputShapeCountMismatch { op, expected, got }
+                }
+                E::RuntimeBroadcastIncompatible {
+                    node,
+                    domain,
+                    op_type,
+                    input_shapes,
+                } => Self::RuntimeBroadcastIncompatible {
+                    node,
+                    domain,
+                    op_type,
+                    input_shapes,
+                },
+                E::SequenceOp { op, reason } => Self::SequenceOp { op, reason },
+                E::OptionalOp { op, reason } => Self::OptionalOp { op, reason },
+                E::ControlFlow { op, reason } => Self::ControlFlow { op, reason },
+                E::UnsupportedModel { reason } => Self::UnsupportedModel { reason },
+                E::UnsupportedCpuWorkerPlan { reason } => Self::UnsupportedCpuWorkerPlan { reason },
+                E::InvalidFallbackProvider { provider, device } => {
+                    Self::InvalidFallbackProvider { provider, device }
+                }
+                E::OrderedProviderDeclined { reason } => Self::OrderedProviderDeclined { reason },
+                E::ExecutionProviderArtifactRollbackFailed { build, rollback } => {
+                    Self::ExecutionProviderArtifactRollbackFailed {
+                        build: Box::new((*build).into()),
+                        rollback,
+                    }
+                }
+                E::Composition(error) => match error.downcast::<Self>() {
+                    Ok(session) => *session,
+                    Err(source) => Self::ExecutionPolicy(source),
+                },
             }
         }
     }
@@ -1763,11 +1804,11 @@ fn select_execution_provider(
     match preference {
         // Keep the zero-config/default behavior CPU-only. CUDA is an explicit
         // opt-in until heterogeneous placement and fallback exist.
-        DevicePreference::Auto | DevicePreference::Cpu => executor::auto_detect_cpu_ep(),
+        DevicePreference::Auto | DevicePreference::Cpu => session_build::auto_detect_cpu_ep(),
         DevicePreference::Explicit {
             device_type: DeviceType::Cpu,
             index: 0,
-        } => executor::auto_detect_cpu_ep(),
+        } => session_build::auto_detect_cpu_ep(),
         DevicePreference::Gpu { index } => cuda_execution_provider(index.unwrap_or(0)),
         DevicePreference::Explicit {
             device_type: DeviceType::Cuda,
@@ -2088,17 +2129,6 @@ impl BlockQuantizedMoeTrafficObserver<'_> {
         })
     }
 
-    #[cfg(all(test, feature = "gpu-tests"))]
-    pub(crate) fn inject_fault_for_test(
-        &self,
-        fault: nxrt_ep_cuda::kernels::block_quantized_moe::BlockQuantizedMoeTrafficFaultForTest,
-    ) -> Result<()> {
-        self.session
-            .exec
-            .core()
-            .inject_block_quantized_moe_traffic_fault_for_test(fault)
-    }
-
     pub fn prepare_with_device_bindings(
         &mut self,
         inputs: &[(&str, &Tensor)],
@@ -2157,7 +2187,7 @@ impl BlockQuantizedMoeTrafficObserver<'_> {
         }
         match (validation, disarm) {
             (Ok(()), Ok(())) => Ok(()),
-            (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
+            (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error.into()),
             (Err(validation), Err(disarm)) => Err(SessionError::Internal(format!(
                 "BlockQuantizedMoE observer validation failed: {validation}; cleanup also failed: \
                  {disarm}"
@@ -2260,9 +2290,10 @@ impl InferenceSession {
         self.exec.require_selected(|| SessionError::UnsupportedExecutionState {
             reason: "initial heterogeneous state requires explicit provider-state transfer participants before capture or restore".into(),
         })?;
-        self.exec
+        Ok(self
+            .exec
             .core()
-            .visit_initial_node_execution_states(&mut visitor)
+            .visit_initial_node_execution_states(&mut visitor)?)
     }
     /// Borrow every semantic node-state codec under exclusive session access.
     /// The visitor admits and supplies its own payload/undo storage; this method
@@ -2283,9 +2314,10 @@ impl InferenceSession {
         self.exec.require_selected(|| SessionError::UnsupportedExecutionState {
             reason: "heterogeneous state requires explicit provider-state transfer participants before capture or restore".into(),
         })?;
-        self.exec
+        Ok(self
+            .exec
             .core_mut()
-            .visit_node_execution_states(&mut visitor)
+            .visit_node_execution_states(&mut visitor)?)
     }
     /// Original canonical initializer owners, independent of optimized graph
     /// liveness. Sharing this store retains existing mapping grants and inline
@@ -2325,7 +2357,7 @@ impl InferenceSession {
                 load_limits: nxrt_loader::OnnxLoadLimits::default(),
                 runtime_policy: SessionRuntimePolicy::default(),
                 sibling_storage: None,
-                providers: ExecutionProviderOrder::new(executor::auto_detect_cpu_ep()?),
+                providers: ExecutionProviderOrder::new(session_build::auto_detect_cpu_ep()?),
                 fallback_provider: None,
                 execution_resources: None,
                 shared_weights: None,
@@ -2590,10 +2622,11 @@ impl InferenceSession {
         funding: &nxrt_ep_api::resources::ResourceFunding,
     ) -> Result<()> {
         self.exec
-            .require_selected(executor::synchronous_host_arena_error)?;
-        self.exec
+            .require_selected(|| executor::synchronous_host_arena_error().into())?;
+        Ok(self
+            .exec
             .core()
-            .validate_temporary_host_arena_funding(funding)
+            .validate_temporary_host_arena_funding(funding)?)
     }
     /// Prepare a bounded synchronous Host storage transaction. Unlike scoped
     /// input loans, this preserves the original activation containers by move.
@@ -2604,25 +2637,27 @@ impl InferenceSession {
         maximum_runs: usize,
     ) -> Result<HostArenaTicket> {
         self.exec
-            .require_selected(executor::synchronous_host_arena_error)?;
-        self.exec
+            .require_selected(|| executor::synchronous_host_arena_error().into())?;
+        Ok(self
+            .exec
             .core_mut()
-            .begin_temporary_host_arena(funding, maximum_runs)
+            .begin_temporary_host_arena(funding, maximum_runs)?)
     }
     /// Retire transaction-issued backing and restore original live storage.
     /// Unborrowed idle blocks may be reissued and physically released. A failed
     /// provider cleanup permanently invalidates reuse and retains real ownership.
     pub fn finish_temporary_host_arena(&mut self, ticket: HostArenaTicket) -> Result<()> {
-        self.exec.core_mut().finish_temporary_host_arena(ticket)
+        Ok(self.exec.core_mut().finish_temporary_host_arena(ticket)?)
     }
     pub fn run_in_temporary_host_arena(
         &mut self,
         ticket: &HostArenaTicket,
         inputs: &[(&str, HostTensorRef<'_>)],
     ) -> Result<Vec<Tensor>> {
-        self.exec
+        Ok(self
+            .exec
             .core_mut()
-            .run_in_temporary_host_arena(ticket, inputs)
+            .run_in_temporary_host_arena(ticket, inputs)?)
     }
     pub fn run_in_temporary_host_arena_with_device_bindings(
         &mut self,
@@ -2630,13 +2665,14 @@ impl InferenceSession {
         inputs: &[(&str, HostTensorRef<'_>)],
         bindings: &mut [DeviceIoBinding],
     ) -> Result<DeviceBindingOutputs> {
-        self.exec
+        Ok(self
+            .exec
             .core_mut()
-            .run_in_temporary_host_arena_with_bindings(ticket, inputs, bindings)
+            .run_in_temporary_host_arena_with_bindings(ticket, inputs, bindings)?)
     }
     /// Reject semantic writes while storage retirement is unresolved.
     pub fn ensure_original_host_arena(&self) -> Result<()> {
-        self.exec.core().ensure_original_host_arena()
+        Ok(self.exec.core().ensure_original_host_arena()?)
     }
 
     /// Attach the shared runtime trace context. When enabled, the executor opens
@@ -2778,9 +2814,10 @@ impl InferenceSession {
     ) -> Result<WorkspacePreparationReport> {
         self.exec
             .require_persistent("workspace preparation with persistent device bindings")?;
-        self.exec
+        Ok(self
+            .exec
             .core_mut()
-            .prepare_with_device_bindings(inputs, bindings)
+            .prepare_with_device_bindings(inputs, bindings)?)
     }
 
     pub fn prepare_mapped_growth(
@@ -2788,7 +2825,7 @@ impl InferenceSession {
         bytes: u64,
         role: nxrt_memory_api::MemoryRole,
     ) -> Result<Option<nxrt_memory_governor::MappedGrowthGrant>> {
-        self.exec.core().prepare_mapped_growth(bytes, role)
+        Ok(self.exec.core().prepare_mapped_growth(bytes, role)?)
     }
 
     pub fn release_mapped_growth(&self, bytes: u64, role: nxrt_memory_api::MemoryRole) {
@@ -3053,13 +3090,13 @@ impl InferenceSession {
     ) -> Result<DeviceIoBinding> {
         self.exec
             .require_persistent("persistent device-binding allocation")?;
-        self.exec.core().allocate_device_binding(
+        Ok(self.exec.core().allocate_device_binding(
             input_name.into(),
             output_name.map(Into::into),
             dtype,
             physical_shape,
             logical_shape,
-        )
+        )?)
     }
 
     /// Allocate a fixed-stride persistent binding. An empty `input_name`
@@ -3073,13 +3110,13 @@ impl InferenceSession {
         physical_shape: Vec<usize>,
         logical_shape: Vec<usize>,
     ) -> Result<DeviceIoBinding> {
-        self.exec.core().allocate_device_binding_fixed_strides(
+        Ok(self.exec.core().allocate_device_binding_fixed_strides(
             input_name.into(),
             output_name.into(),
             dtype,
             physical_shape,
             logical_shape,
-        )
+        )?)
     }
 
     /// Allocate a persistent binding whose virtual allocation is larger than
@@ -3102,7 +3139,7 @@ impl InferenceSession {
     ) -> Result<DeviceIoBinding> {
         self.exec
             .require_persistent("persistent committed device-binding allocation")?;
-        self.exec.core().allocate_device_binding_committed(
+        Ok(self.exec.core().allocate_device_binding_committed(
             input_name.into(),
             output_name.map(Into::into),
             dtype,
@@ -3110,7 +3147,7 @@ impl InferenceSession {
             logical_shape,
             allocation_bytes,
             committed_ranges,
-        )
+        )?)
     }
 
     /// Bind a persistent buffer the **caller** allocated on this session's
@@ -3140,7 +3177,7 @@ impl InferenceSession {
         self.exec
             .require_persistent("persistent external-memory device binding")?;
         // SAFETY: delegated to this function's contract.
-        unsafe { self.exec.core().device_binding_from_external_memory(spec) }
+        unsafe { Ok(self.exec.core().device_binding_from_external_memory(spec)?) }
     }
 
     /// Allocate a persistent buffer for a graph output without also binding it
@@ -3154,12 +3191,12 @@ impl InferenceSession {
     ) -> Result<DeviceIoBinding> {
         self.exec
             .require_persistent("persistent output device-binding allocation")?;
-        self.exec.core().allocate_device_output_binding(
+        Ok(self.exec.core().allocate_device_output_binding(
             output_name.into(),
             dtype,
             physical_shape,
             logical_shape,
-        )
+        )?)
     }
 
     /// Execute once while recording the kernel launches into a device graph.
@@ -3208,7 +3245,7 @@ impl InferenceSession {
     /// greedy byte-identical: all main-exec graph calls then route to the same
     /// single slot they always did.
     pub fn set_main_exec_graph_slot(&mut self, slot: DeviceGraphSlot) -> Result<()> {
-        self.exec.core_mut().set_graph_slot(slot)
+        Ok(self.exec.core_mut().set_graph_slot(slot)?)
     }
 
     /// Whether the main executor's workspace lane is pinned across runs.
@@ -3269,7 +3306,7 @@ impl InferenceSession {
     /// poll this at the per-step logits sync to fail before consuming a token
     /// produced from an out-of-range captured replay.
     pub fn check_device_capture_error(&self) -> Result<u32> {
-        self.exec.core().check_device_capture_error()
+        Ok(self.exec.core().check_device_capture_error()?)
     }
 
     pub fn device_allocation_counts(&self) -> Option<DeviceAllocationCounts> {
@@ -3334,7 +3371,7 @@ impl InferenceSession {
     /// of the session lifetime. No implicit cross-device transfer is performed.
     pub fn host_tensor_allocator(&self) -> Result<HostTensorAllocator> {
         self.exec.require_selected(|| SessionError::Internal("host tensor allocation requires an explicit single host provider; mixed-provider sessions must select their host allocation owner explicitly".into()))?;
-        self.exec.core().host_tensor_allocator()
+        Ok(self.exec.core().host_tensor_allocator()?)
     }
 
     pub fn device_id(&self) -> nxrt_ir::DeviceId {
@@ -3398,7 +3435,7 @@ impl InferenceSession {
                 });
             }
         }
-        self.exec.core_mut().warmup()
+        Ok(self.exec.core_mut().warmup()?)
     }
 
     /// The EPContext dump configuration parsed from the `ep.context_*` session
@@ -4169,7 +4206,7 @@ mod option_tests {
             vec![output],
         ));
 
-        let cpu = executor::auto_detect_cpu_ep().unwrap();
+        let cpu = session_build::auto_detect_cpu_ep().unwrap();
         let policy = SessionRuntimePolicy::default().with_log_growing_symbols(true);
         let session = SessionBuilder::new()
             .model_graph(
@@ -4197,7 +4234,7 @@ mod option_tests {
     #[test]
     fn explicit_execution_provider_is_retained_by_builder() {
         let builder =
-            SessionBuilder::new().execution_provider(executor::auto_detect_cpu_ep().unwrap());
+            SessionBuilder::new().execution_provider(session_build::auto_detect_cpu_ep().unwrap());
         assert!(matches!(
             builder.execution_policy,
             ExecutionPolicy::Explicit(_)

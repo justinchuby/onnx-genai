@@ -183,7 +183,7 @@ operator, ABI or platform support. Integration limits above still apply.
 | [`nxrt-ep-cuda-plugin`](../../crates/nxrt-ep-cuda-plugin/Cargo.toml) | CUDA execution provider exported as an ORT plugin-EP cdylib |
 | [`nxrt-ep-ops`](../../crates/nxrt-ep-ops/Cargo.toml) | Shared private-operator contracts and portable implementations, including the host fallback for CUDA `CompressedSparseAttention` |
 | [`nxrt-ep-plugin`](../../crates/nxrt-ep-plugin/Cargo.toml) | Outbound adapter: projects any nxrt ExecutionProvider through the ORT plugin-EP C ABI so upstream ORT can load it as a real EP |
-| [`nxrt-executor`](../../crates/nxrt-executor/Cargo.toml) | Shared provider graph preparation, semantic node state, and compiled provider artifact ownership |
+| [`nxrt-executor`](../../crates/nxrt-executor/Cargo.toml) | Selected-provider graph build, live buffer and kernel ownership, dispatch, and control flow. Used by Session and by the CPU and Drift factories' native graph compiler |
 | [`nxrt-ep-shared-mock-plugin`](../../crates/nxrt-ep-shared-mock-plugin/Cargo.toml) | Test-only CPU-backed shared-EP plugin cdylib used for real-ORT conformance of the shared-EP ownership path |
 | [`nxrt-hostmon`](../../crates/nxrt-hostmon/Cargo.toml) | Foreign-CPU contention on a process's confined core set, for trustworthy benchmarks |
 | [`nxrt-ir`](../../crates/nxrt-ir/Cargo.toml) | Graph IR for the ORT 2.0 runtime: types, symbolic shapes, strided layouts, device placement, and a mutable graph model |

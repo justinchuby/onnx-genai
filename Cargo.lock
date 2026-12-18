@@ -2752,6 +2752,7 @@ dependencies = [
  "nxrt-ep-api",
  "nxrt-ep-cpu",
  "nxrt-ep-plugin",
+ "nxrt-executor",
  "nxrt-ir",
  "nxrt-loader",
  "nxrt-ort-sys",
@@ -2818,6 +2819,7 @@ dependencies = [
  "nxrt-ep-cpu",
  "nxrt-ep-ops",
  "nxrt-ep-plugin",
+ "nxrt-executor",
  "nxrt-ir",
  "nxrt-loader",
  "nxrt-memory-api",
@@ -2905,12 +2907,30 @@ dependencies = [
 name = "nxrt-executor"
 version = "0.1.0-dev.8"
 dependencies = [
+ "half",
+ "libc",
  "nxrt-ep-api",
+ "nxrt-ep-cpu",
+ "nxrt-ep-cuda",
+ "nxrt-ep-ops",
+ "nxrt-hostmon",
  "nxrt-ir",
  "nxrt-loader",
+ "nxrt-memory",
+ "nxrt-memory-api",
+ "nxrt-memory-governor",
  "nxrt-optimizer",
+ "nxrt-ort-testkit",
+ "nxrt-session",
  "nxrt-shape-inference",
+ "nxrt-tensor",
+ "nxrt-tracer",
+ "prost",
+ "rayon",
+ "serde_json",
+ "smallvec",
  "thiserror 2.0.21",
+ "tracing",
 ]
 
 [[package]]

@@ -3,7 +3,7 @@
 Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
-- Native ONNX session construction, placement planning, `EpContext` caching and export, graph compilation, and execution scheduling. Shared provider graph preparation lives in `nxrt-executor`; tensor and binding ownership lives in `nxrt-tensor`.
+- Native ONNX session construction, provider ordering, mixed placement/execution, sibling funding, and `EpContext` caching and export. Selected graph building and dispatch live in `nxrt-executor`; tensor and binding ownership lives in `nxrt-tensor`.
 
 ## Does not own
 - GenAI product policies (tokenization, chat templates, sampling, HTTP serving) or source-container format heuristics (express capacity/aliasing via generic graph/state properties, not product-specific names).

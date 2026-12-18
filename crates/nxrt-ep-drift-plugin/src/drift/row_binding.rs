@@ -402,7 +402,7 @@ mod tests {
             vec![indices],
         ));
         let compiler = RowIndexCompiler {
-            compiler: Arc::new(nxrt_session::NativeGraphCompiler::default()),
+            compiler: Arc::new(nxrt_executor::NativeGraphCompiler::default()),
             host: Arc::new(crate::CpuExecutionProvider::new()?),
             execution_resources: None,
             scope: GraphKernelScope::Unscoped,

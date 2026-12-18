@@ -327,6 +327,7 @@ jobs:
           -p nxrt-shape-inference
           -p nxrt-optimizer
           -p nxrt-quantization
+          -p nxrt-executor
           -p nxrt-session
           -p nxrt-tracer
           -p nxrt-preprocess
@@ -1471,6 +1472,10 @@ jobs:
       - name: Verify CUDA and production feature test inventories
         if: ${{ !cancelled() }}
         run: python .github/scripts/verify_cuda_test_honesty.py
+
+      - name: Check selected executor CUDA test coverage
+        if: ${{ !cancelled() }}
+        run: cargo check --locked -p nxrt-executor --tests --features gpu-tests
 
       # The capture-sync source audit is a static check (it reads kernel sources,
       # touches no device) that the honesty checker deliberately does not police

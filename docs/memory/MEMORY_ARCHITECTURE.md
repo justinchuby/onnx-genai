@@ -5078,7 +5078,7 @@ concurrency on the multi-request-serving axis measured by #750 and #777.
 
 **Implemented today.** The executor has one central
 `is_planned_workspace_node` predicate
-(`crates/nxrt-session/src/executor/bindings.rs`) covering QMoE,
+(`crates/nxrt-executor/src/selected/bindings.rs`) covering QMoE,
 IndexShare, Attention cuBLASLt/softmax, GQA (`WS_SCORES`, packed QKV-projection staging,
 and BNSH-transpose scratch folded into one composite
 reservation), the

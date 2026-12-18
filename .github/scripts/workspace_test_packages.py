@@ -548,10 +548,7 @@ CONCRETE_EP_PACKAGES = frozenset(
 # must be retired here too; new production uses must keep the same boundary.
 ALLOWED_LAYER_DEP_EXCEPTIONS = frozenset(
     {
-        # The shipped plugins still use the host's native subgraph compiler.
-        ("nxrt-ep-cpu-plugin", "dependencies", "nxrt-session"),
-        ("nxrt-ep-drift-plugin", "dependencies", "nxrt-session"),
-        # Drift still uses the CPU provider for host-side graph execution.
+        # Drift still uses the CPU provider for computed compact-row bodies.
         ("nxrt-ep-drift-plugin", "dependencies", "nxrt-ep-cpu"),
     }
 )
@@ -560,7 +557,8 @@ ALLOWED_LAYER_DEP_EXCEPTIONS = frozenset(
 def violates_layer_boundary(package: str, section: str, dep: str) -> bool:
     if section != "dev-dependencies":
         if dep == "nxrt-session" and (
-            package in INGRESS_LAYER_PACKAGES or package.startswith("nxrt-ep-")
+            package in INGRESS_LAYER_PACKAGES or package == "nxrt-executor"
+            or package.startswith("nxrt-ep-")
         ):
             return True
         if package in CONCRETE_EP_PACKAGES and dep in CONCRETE_EP_PACKAGES:

@@ -7,6 +7,7 @@ Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separatio
 - Checked `Gather` indexing and host lookups of rank-one integer metadata tables.
 - Shared scalar compute-domain arithmetic and broadcast indexing, including Host signed INT64 pair evaluation.
 - Scalar boolean/ordered comparisons and fixed-width Host selection over broadcast operands.
+- Portable NonMaxSuppression selection shared by kernel execution and runtime output sizing.
 - Portable host implementations used by multiple EPs, including exact integer `Range` sequence generation, and the block-float codecs and planar bank validation for their private operators.
 
 ## Does not own

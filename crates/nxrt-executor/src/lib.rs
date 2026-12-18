@@ -1,17 +1,28 @@
-//! Graph preparation shared by native executors over caller-selected providers.
+//! Graph preparation and native execution over a selected provider. Session
+//! composes selected plans; plugin factories use the fixed Host graph compiler.
+
+// Runtime errors preserve typed geometry, provider, and rollback details at
+// the Session ABI boundary rather than allocating a box on every failure.
+#![allow(clippy::result_large_err)]
 
 mod artifacts;
 mod epcontext;
 mod functions;
+mod host_graph;
+mod initializers;
+mod kernel;
+mod maps;
 mod node_state;
 mod passes;
 mod runtime_error;
+pub mod selected;
 mod semantic_path;
+mod workspace;
 
 pub use artifacts::{
     ArtifactBuildFailure, ArtifactBuildTransaction, ArtifactScope,
     CapturedProviderArtifactRequirement, CompiledProviderArtifacts, ExecutorRouteResidency,
-    record_cleanup_error,
+    cleanup_provider_call, record_cleanup_error,
 };
 pub use epcontext::{EpContextPlacement, restore_ep_context_nodes, validate_ep_context_opsets};
 pub use functions::{
@@ -19,9 +30,84 @@ pub use functions::{
     expand_model_function_nodes, legalize_declined_model_functions, legalize_for_placement,
     node_capability, uses_managed_strings,
 };
+pub use host_graph::{NativeGraphKernel, ScopedHostGraph};
+pub use initializers::PendingInitializerBuffers;
+pub use kernel::{
+    CompiledKernel, ConstantState, KernelCompilation, NodeConstantStates, SelectedGraph,
+    SelectedGraphRequest, format_node_identity, is_immutable_initializer,
+    resolve_kernel_constant_inputs,
+};
+pub use maps::{FastMap, FastSet, FxBuildHasher};
 pub use node_state::{NodeRunStateRegistry, NodeStateScope, StateVisitor};
+pub use nxrt_ep_api::HostTensorRef;
+#[cfg(test)]
+use nxrt_session::{InferenceSession, PluginExecutionProvider, plugin_interop};
+#[cfg(test)]
+use nxrt_tensor::PendingHostTensor;
+use nxrt_tensor::tensor;
+pub use nxrt_tensor::{HostTensorAllocator, Tensor, TensorError, sequence};
 pub use passes::{WeightStoreInitializerResolver, run_ep_scoped_passes};
 pub use runtime_error::{RuntimeError, RuntimeResult};
+pub use selected::NativeGraphCompiler;
+#[cfg(test)]
+use selected::{HostArenaTicket, test_build as session_build};
+pub use workspace::{WorkspaceBounds, WorkspacePreparationReport};
+
+pub type DeviceBindingOutputs = smallvec::SmallVec<[Option<Tensor>; 16]>;
+
+/// Which selected-executor container holds the allocation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SessionBufferStorage {
+    Resident,
+    Shared,
+}
+
+/// An observation of a buffer handle, not a memory accounting record.
+#[derive(Clone, Copy, Debug)]
+pub struct SessionBufferAllocation<'a> {
+    pub value: nxrt_ir::ValueId,
+    pub name: Option<&'a str>,
+    pub allocation: nxrt_memory_api::AllocationIdentity,
+    pub buffer_bytes: usize,
+    pub storage: SessionBufferStorage,
+}
+
+/// A graph output produced by the runtime.
+#[derive(Debug)]
+pub enum SessionOutput {
+    Tensor(Tensor),
+    Sequence(sequence::SequenceValue),
+}
+
+impl SessionOutput {
+    pub fn as_tensor(&self) -> Option<&Tensor> {
+        match self {
+            Self::Tensor(tensor) => Some(tensor),
+            Self::Sequence(_) => None,
+        }
+    }
+
+    pub fn as_sequence(&self) -> Option<&sequence::SequenceValue> {
+        match self {
+            Self::Tensor(_) => None,
+            Self::Sequence(sequence) => Some(sequence),
+        }
+    }
+
+    pub fn into_tensor(self) -> Option<Tensor> {
+        match self {
+            Self::Tensor(tensor) => Some(tensor),
+            Self::Sequence(_) => None,
+        }
+    }
+
+    pub fn into_sequence(self) -> Option<sequence::SequenceValue> {
+        match self {
+            Self::Tensor(_) => None,
+            Self::Sequence(sequence) => Some(sequence),
+        }
+    }
+}
 pub use semantic_path::{
     NodeExecutionStateGraphStep, NodeExecutionStatePath, NodeStateVisitResult,
 };

@@ -91,6 +91,18 @@ fn drain_executor_artifacts_panic_safe(
     })
 }
 
+pub fn cleanup_provider_call<T>(
+    ep: &dyn ExecutionProvider,
+    operation: &'static str,
+    call: impl FnOnce() -> nxrt_ep_api::Result<T>,
+) -> nxrt_ep_api::Result<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(call)).unwrap_or_else(|payload| {
+        let reason = payload.downcast_ref::<String>().map(String::as_str)
+            .or_else(|| payload.downcast_ref::<&str>().copied())
+            .unwrap_or("non-string Rust panic payload");
+        Err(EpError::KernelFailed(format!("{} panicked while {operation}: {reason}; keep unresolved ownership quarantined and reload this provider", ep.name())))
+    })
+}
 pub fn record_cleanup_error(first: &mut Option<EpError>, error: EpError) {
     if first.is_some() {
         eprintln!("[nxrt-session] additional executor cleanup failure: {error}");
@@ -521,6 +533,16 @@ impl ArtifactBuildTransaction {
         ArtifactScope(self.authority.config)
     }
 
+    pub(crate) fn active_provider(&self) -> Result<&Arc<dyn ExecutionProvider>> {
+        if !self.active {
+            return Err(RuntimeError::Internal(
+                "initializer staging requires an active executor artifact transaction; restart compilation before allocating graph backing".into(),
+            ));
+        }
+        drop(self.authority.active_build()?);
+        Ok(&self.authority.ep)
+    }
+
     pub fn rebind(&mut self, ep: Arc<dyn ExecutionProvider>) -> Result<()> {
         if !self.active || self.issued_compiled_owner {
             return Err(RuntimeError::Internal(
@@ -646,6 +668,21 @@ pub struct CompiledProviderArtifacts {
 }
 
 impl CompiledProviderArtifacts {
+    pub(crate) fn execution_provider(&self) -> &dyn ExecutionProvider {
+        self.authority.ep.as_ref()
+    }
+
+    pub(crate) fn active_build_guard(&self) -> Result<Option<MutexGuard<'_, bool>>> {
+        Self::guard_build(&self.authority, self.committed)
+    }
+
+    fn guard_build(
+        authority: &ArtifactAuthority,
+        committed: bool,
+    ) -> Result<Option<MutexGuard<'_, bool>>> {
+        (!committed).then(|| authority.active_build()).transpose()
+    }
+
     pub fn scope(&self) -> ArtifactScope {
         ArtifactScope(self.authority.config)
     }
@@ -667,9 +704,7 @@ impl CompiledProviderArtifacts {
         graph: &Graph,
         finalized_banks: &[FinalizedExpertBank],
     ) -> Result<()> {
-        let _active_build = (!self.committed)
-            .then(|| self.authority.active_build())
-            .transpose()?;
+        let _active_build = Self::guard_build(&self.authority, self.committed)?;
         self.readiness.finalize_if_needed(
             self.authority.ep.as_ref(),
             self.authority.config,
@@ -682,9 +717,7 @@ impl CompiledProviderArtifacts {
         &self,
         exact_requirement: Option<&CapturedProviderArtifactRequirement>,
     ) -> Result<Option<Box<dyn ExecutorArtifactUseGuard>>> {
-        let _active_build = (!self.committed)
-            .then(|| self.authority.active_build())
-            .transpose()?;
+        let _active_build = self.active_build_guard()?;
         self.readiness.acquire_use(
             self.authority.ep.name(),
             self.authority.config,
@@ -693,17 +726,13 @@ impl CompiledProviderArtifacts {
     }
 
     pub fn captured_requirement(&self) -> Result<CapturedProviderArtifactRequirement> {
-        let _active_build = (!self.committed)
-            .then(|| self.authority.active_build())
-            .transpose()?;
+        let _active_build = self.active_build_guard()?;
         self.readiness
             .captured_requirement(self.authority.ep.name(), self.authority.config)
     }
 
     pub fn route_residency(&self) -> Result<ExecutorRouteResidency> {
-        let _active_build = (!self.committed)
-            .then(|| self.authority.active_build())
-            .transpose()?;
+        let _active_build = self.active_build_guard()?;
         self.readiness
             .route_residency(self.authority.ep.name(), self.scope().executor())
     }

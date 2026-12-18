@@ -3317,7 +3317,7 @@ pub unsafe extern "C" fn CreateEpFactories(
         let provider = selected_backend(registration).and_then(|(_, backend)| {
             DriftProvider::new(
                 backend,
-                Some(Arc::new(nxrt_session::NativeGraphCompiler::default())),
+                Some(Arc::new(nxrt_executor::NativeGraphCompiler::default())),
             )
             .map_err(|error| error.to_string())
         });
