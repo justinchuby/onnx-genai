@@ -21,6 +21,98 @@ static CAST: LazyLock<Pattern> = LazyLock::new(|| {
         .expect("built-in Cast pattern must compile; fix its textual definition")
 });
 
+static CAPACITY_MASK: LazyLock<Pattern> = LazyLock::new(|| {
+    Pattern::parse_ort("(mask, axes) => { b = Cast(mask); out = Unsqueeze(b, axes); return out }")
+        .expect("built-in KV capacity mask pattern must compile; fix its textual definition")
+});
+
+pub(crate) struct CudaStorageAttentionFusion;
+
+impl OptimizationPass for CudaStorageAttentionFusion {
+    fn name(&self) -> &str {
+        "CudaStorageAttentionFusion"
+    }
+
+    fn run(&self, graph: &mut Graph, ctx: &PassContext) -> OptimizerResult<()> {
+        use nxrt_ir::storage_attention::{KvComputePrecision, Recognition, recognize};
+
+        let session = MatchSession::new(graph)?;
+        let mut regions = Vec::new();
+        for (id, node) in graph.nodes().iter() {
+            if node.op_type != "Attention" || !node.is_default_domain() {
+                continue;
+            }
+            let Some(mask) = node.inputs().get(3).copied().flatten() else {
+                continue;
+            };
+            let Some(root) = graph.value(mask).producer() else {
+                continue;
+            };
+            let Some(matched) = session.match_at(&CAPACITY_MASK, root, MatchOptions::default())?
+            else {
+                continue;
+            };
+            let mask_input = capture_value(&matched, "mask")?;
+            let axes = capture_value(&matched, "axes")?;
+            let cast = graph.node(capture_node(&matched, "b")?);
+            let unsqueeze = graph.node(root);
+            let mask_axes = [1i64.to_le_bytes(), 2i64.to_le_bytes()];
+            if !graph.inputs().contains(&mask_input)
+                || graph.value(mask_input).shape().len() != 2
+                || graph.value(mask_input).dtype() != DataType::Int64
+                || cast.has_runtime_artifact()
+                || !cast.overload.is_empty()
+                || cast.attributes.len() != 1
+                || cast.attr("to").and_then(Attribute::as_int) != Some(DataType::Bool as i64)
+                || unsqueeze.has_runtime_artifact()
+                || !unsqueeze.overload.is_empty()
+                || !unsqueeze.attributes.is_empty()
+                || !graph.is_constant_initializer(axes)
+                || !graph.initializers().get(&axes).is_some_and(|weight| {
+                    weight.dtype() == DataType::Int64
+                        && weight.dims() == [2]
+                        && ctx
+                            .initializer_bytes(weight)
+                            .is_some_and(|bytes| bytes == mask_axes.as_flattened())
+                })
+            {
+                continue;
+            }
+            if let Recognition::Matched(region) =
+                recognize(graph, &session, id, KvComputePrecision::Storage)?
+                && let Some(region) = region.with_mask_capacity(|replacement| {
+                    let inputs = replacement.inputs();
+                    let dtype = |slot: usize| {
+                        inputs
+                            .get(slot)
+                            .copied()
+                            .flatten()
+                            .map(|value| graph.value(value).dtype())
+                    };
+                    crate::kernels::standard_attention::supports_mask_capacity_storage(replacement)
+                        .is_ok()
+                        && matches!(dtype(1), Some(DataType::Float16 | DataType::BFloat16))
+                        && dtype(1) == dtype(2)
+                        && [4, 5].into_iter().all(|index| {
+                            inputs[index].is_some_and(|value| graph.inputs().contains(&value))
+                        })
+                        && [1, 2].into_iter().all(|index| {
+                            replacement.outputs()[index]
+                                .is_some_and(|value| graph.outputs().contains(&value))
+                        })
+                })
+            {
+                regions.push(region);
+            }
+        }
+        drop(session);
+        for region in regions {
+            region.apply(graph)?;
+        }
+        Ok(())
+    }
+}
+
 static CONSTANT: LazyLock<Pattern> = LazyLock::new(|| {
     Pattern::parse_ort("() => { out = Constant(); return out }")
         .expect("built-in Constant pattern must compile; fix its textual definition")
@@ -4603,6 +4695,115 @@ mod tests {
     use super::*;
     use crate::test_support::EnvVarGuard;
     use nxrt_ir::{Dim, Node, NodeId, ValueId};
+
+    #[test]
+    fn storage_attention_fuses_only_a_proven_boundary_prefix_mask() {
+        fn cast(graph: &mut Graph, input: ValueId, dtype: DataType) -> ValueId {
+            let result = graph.create_value(dtype, graph.value(input).shape().to_vec());
+            let mut node = Node::new(NodeId(0), "Cast", vec![Some(input)], vec![result]);
+            node.attributes
+                .insert("to".into(), Attribute::Int(dtype as i64));
+            graph.insert_node(node);
+            result
+        }
+
+        for (axes, expected) in [([1i64, 2], true), ([1, 3], false)] {
+            let mut graph = Graph::new();
+            graph.set_opset_import("", 29);
+            let dtype = DataType::Float16;
+            let q_shape = static_shape([1, 2, 1, 2]);
+            let q = graph.create_value(DataType::Float32, q_shape.clone());
+            graph.add_input(q);
+            let mask = graph.create_value(DataType::Int64, static_shape([1, 4]));
+            graph.add_input(mask);
+            let bool_mask = cast(&mut graph, mask, DataType::Bool);
+            let axes_id = graph.create_value(DataType::Int64, static_shape([2]));
+            graph.set_initializer(
+                axes_id,
+                WeightRef::Inline(
+                    TensorData::from_raw(
+                        DataType::Int64,
+                        vec![2],
+                        axes.map(i64::to_le_bytes).as_flattened().to_vec(),
+                    )
+                    .into(),
+                ),
+            );
+            let mask_out = graph.create_value(
+                DataType::Bool,
+                if expected {
+                    static_shape([1, 1, 1, 4])
+                } else {
+                    static_shape([1, 1, 4, 1])
+                },
+            );
+            graph.insert_node(Node::new(
+                NodeId(0),
+                "Unsqueeze",
+                vec![Some(bool_mask), Some(axes_id)],
+                vec![mask_out],
+            ));
+
+            let mut slots = vec![Some(q)];
+            let mut stored = Vec::new();
+            for sequence in [1, 1, 3, 3] {
+                if stored.len() == 2 {
+                    slots.push(Some(mask_out));
+                }
+                let kv = graph.create_value(dtype, static_shape([1, 1, sequence, 2]));
+                graph.add_input(kv);
+                stored.push(kv);
+                slots.push(Some(cast(&mut graph, kv, DataType::Float32)));
+            }
+            let y = graph.create_value(DataType::Float32, q_shape);
+            let present =
+                [(); 2].map(|()| graph.create_value(DataType::Float32, static_shape([1, 1, 4, 2])));
+            let mut node = Node::new(
+                NodeId(0),
+                "Attention",
+                slots,
+                vec![y, present[0], present[1]],
+            );
+            node.attributes
+                .insert("is_causal".into(), Attribute::Int(1));
+            let id = graph.insert_node(node);
+            let narrowed = present.map(|value| cast(&mut graph, value, dtype));
+            graph.set_outputs(vec![y, narrowed[0], narrowed[1]]);
+            graph.validate().unwrap();
+            CudaStorageAttentionFusion
+                .run(&mut graph, &PassContext::default())
+                .unwrap();
+            graph.validate().unwrap();
+            let attention = graph.node(id);
+            if expected {
+                assert_eq!(attention.op_type, nxrt_ir::storage_attention::OP);
+                assert_eq!(
+                    attention
+                        .attr(nxrt_ir::storage_attention::MASK_CAPACITY)
+                        .and_then(Attribute::as_int),
+                    Some(1)
+                );
+                assert_eq!(
+                    attention.inputs(),
+                    &[
+                        Some(q),
+                        Some(stored[0]),
+                        Some(stored[1]),
+                        Some(mask_out),
+                        Some(stored[2]),
+                        Some(stored[3])
+                    ]
+                );
+                assert_eq!(
+                    attention.outputs(),
+                    &[Some(y), Some(narrowed[0]), Some(narrowed[1])]
+                );
+            } else {
+                assert!(attention.is_default_domain());
+                assert_eq!(attention.op_type, "Attention");
+            }
+        }
+    }
 
     #[test]
     fn reversed_masked_affine_moe_is_not_admitted_by_cuda_optimizer() {
