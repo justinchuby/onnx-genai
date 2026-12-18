@@ -1,0 +1,421 @@
+{
+  "legacy": {
+    "nxrt-cli": [
+      "ONNX_GENAI_METAL_EP_LIB",
+      "ONNX_GENAI_MODELS_DIR",
+      "ONNX_GENAI_ORT_LIB",
+      "ONNX_GENAI_ORT_LIB_DIR"
+    ],
+    "nxrt-cuda-memory": [
+      "ONNX_GENAI_CUDA_PHYSICAL_HANDLE_POOL_BYTES"
+    ],
+    "nxrt-engine": [
+      "ONNX_GENAI_ALLOW_DYNAMIC_KV",
+      "ONNX_GENAI_BACKEND",
+      "ONNX_GENAI_CPU_KV_MAX_LEN",
+      "ONNX_GENAI_CPU_PREFILL_CHUNK_SIZE",
+      "ONNX_GENAI_CUDA_KV_LAYOUT",
+      "ONNX_GENAI_CUDA_KV_MAX_LEN",
+      "ONNX_GENAI_DEVICE_TOKEN_LOOP",
+      "ONNX_GENAI_ELASTIC_LENDING_HEADROOM_BYTES",
+      "ONNX_GENAI_EXPORT_VERIFY_TRACES",
+      "ONNX_GENAI_KV_CACHE_BLOCK_TOKENS",
+      "ONNX_GENAI_KV_CACHE_DIR",
+      "ONNX_GENAI_KV_CACHE_DISK_BYTES",
+      "ONNX_GENAI_KV_CACHE_RAM_BYTES",
+      "ONNX_GENAI_LEGACY_ALLOCATOR",
+      "ONNX_GENAI_LINKED_MODEL_CACHE",
+      "ONNX_GENAI_MANAGED_WEIGHT_STREAMING",
+      "ONNX_GENAI_NATIVE_DECODER_CAPTURE_STEP_INPUTS",
+      "ONNX_GENAI_NATIVE_DECODE_BATCH",
+      "ONNX_GENAI_OS_MEMORY_RESERVE",
+      "ONNX_GENAI_PREFILL_CHUNK_SIZE",
+      "ONNX_GENAI_PREFILL_LADDER",
+      "ONNX_GENAI_PROFILE_CUDA_DECODE_STEPS",
+      "ONNX_GENAI_PROFILE_SPEC_PHASES",
+      "ONNX_GENAI_SKIP_WARMUP",
+      "ONNX_GENAI_SPEC_DYNAMIC_K",
+      "ONNX_GENAI_TRACE_VERBOSITY",
+      "ONNX_GENAI_VMM_MAPPED_FRACTION",
+      "ONNX_GENAI_WEIGHT_OFFLOAD",
+      "ONNX_GENAI_WEIGHT_OFFLOAD_ASYNC_PAGEIN",
+      "ONNX_GENAI_WEIGHT_OFFLOAD_DEVICE_BYTES",
+      "ONNX_GENAI_WEIGHT_OFFLOAD_SCAN_RESISTANT"
+    ],
+    "nxrt-ep-api": [
+      "ONNX_GENAI_CUDA_EP_LIB",
+      "ONNX_GENAI_WEIGHT_OFFLOAD",
+      "ONNX_GENAI_WEIGHT_OFFLOAD_ASYNC_PAGEIN",
+      "ONNX_GENAI_WEIGHT_OFFLOAD_BYTE_AWARE",
+      "ONNX_GENAI_WEIGHT_OFFLOAD_DEVICE_BYTES",
+      "ONNX_GENAI_WEIGHT_OFFLOAD_EVICT_ORDER",
+      "ONNX_GENAI_WEIGHT_OFFLOAD_SCAN_RESISTANT",
+      "ONNX_GENAI_ZERO_COPY_HYBRID"
+    ],
+    "nxrt-ep-cpu": [
+      "NXRT_CALIB_DEBUG",
+      "NXRT_CPU_DISPATCH_LEDGER",
+      "NXRT_CPU_EINSUM_MODE",
+      "NXRT_CPU_GEMM_BACKEND",
+      "ONNX_GENAI_ATTENTION_KV_COMPUTE_DTYPE",
+      "ONNX_GENAI_CPU_ARM64_INT4_DIRECT",
+      "ONNX_GENAI_CPU_DECODE_AFFINITY",
+      "ONNX_GENAI_CPU_DECODE_BLOCKTIME_US",
+      "ONNX_GENAI_CPU_DECODE_CHUNK_PERMUTATION",
+      "ONNX_GENAI_CPU_DECODE_DISPATCHER_PIN",
+      "ONNX_GENAI_CPU_DECODE_PERSISTENT_POOL",
+      "ONNX_GENAI_CPU_DECODE_PLACEMENT",
+      "ONNX_GENAI_CPU_DECODE_SCHEDULE",
+      "ONNX_GENAI_CPU_DECODE_THREADS",
+      "ONNX_GENAI_CPU_DECODE_WORKER_PROFILE",
+      "ONNX_GENAI_CPU_DENSE_WEIGHT_CACHE_BYTES",
+      "ONNX_GENAI_CPU_PACKED_ACTIVATION_ARITHMETIC",
+      "ONNX_GENAI_CPU_TASK_THREADS",
+      "ONNX_GENAI_CPU_WORKER_QOS",
+      "ONNX_GENAI_GQA_GROUP_FUSED",
+      "ONNX_GENAI_PROFILE_GQA",
+      "ONNX_GENAI_PROFILE_MM",
+      "ONNX_GENAI_PROJECTION_FUSION",
+      "ONNX_GENAI_QMOE_ROUTE_DUMP",
+      "ONNX_GENAI_WEIGHT_OFFLOAD",
+      "ONNX_GENAI_WEIGHT_OFFLOAD_HOST_BYTES",
+      "ONNX_GENAI_WEIGHT_OFFLOAD_PREFETCH"
+    ],
+    "nxrt-ep-cuda": [
+      "NXRT_CSA_GOLDEN_CAPTURE",
+      "NXRT_CUDA_WHEEL_ROOTS",
+      "ONNX_GENAI_ACC4_WARPS",
+      "ONNX_GENAI_ATTN_ROW_THREADS",
+      "ONNX_GENAI_ATTN_SPLITKV",
+      "ONNX_GENAI_ATTN_SPLIT_CHUNK",
+      "ONNX_GENAI_CSA_FORCE_HOST",
+      "ONNX_GENAI_CUDA_GQA_DIRECT_SINGLE_SPLIT",
+      "ONNX_GENAI_CUDA_GQA_SPLITS",
+      "ONNX_GENAI_CUDA_GQA_WARPS",
+      "ONNX_GENAI_CUDA_RAW_POOL_BYTES",
+      "ONNX_GENAI_DECODE_GEMV_LOOP_MAX_M",
+      "ONNX_GENAI_DEFER_EAGER_SYNC",
+      "ONNX_GENAI_DEQUANT_F16_GEMM",
+      "ONNX_GENAI_DEQUANT_F16_GEMM_MAX_SCRATCH",
+      "ONNX_GENAI_DEQUANT_F16_GEMM_MIN_M",
+      "ONNX_GENAI_DOWN_COLS",
+      "ONNX_GENAI_GATEUP_OCC",
+      "ONNX_GENAI_GATEUP_VEC",
+      "ONNX_GENAI_GENERAL_SPLITK",
+      "ONNX_GENAI_INTERLEAVE_DEQUANT",
+      "ONNX_GENAI_KERNEL_CACHE",
+      "ONNX_GENAI_KERNEL_CACHE_DIR",
+      "ONNX_GENAI_KERNEL_CACHE_MAX_BYTES",
+      "ONNX_GENAI_LMHEAD_CUBLASLT",
+      "ONNX_GENAI_MARLIN_M_GT_1",
+      "ONNX_GENAI_MARLIN_SPLITK",
+      "ONNX_GENAI_PREFILL_DOUBLE_BUFFER",
+      "ONNX_GENAI_PROFILE_CUDA_RAW_ALLOCATIONS",
+      "ONNX_GENAI_QMOE_OCC",
+      "ONNX_GENAI_QMOE_ROUTE_DUMP",
+      "ONNX_GENAI_RMSNORM_MIN_HIDDEN",
+      "ONNX_GENAI_SCALES_F16_ZP_SPLITK",
+      "ONNX_GENAI_WEIGHT_OFFLOAD_COARSE_RESIDENCY_ENABLE",
+      "ONNX_GENAI_WEIGHT_OFFLOAD_PIN_BUDGET_BYTES",
+      "ONNX_GENAI_WEIGHT_OFFLOAD_PIN_KEYS",
+      "ONNX_GENAI_WEIGHT_OFFLOAD_PIN_THRESHOLD_BYTES",
+      "ONNX_GENAI_WEIGHT_OFFLOAD_RETAIN_SLOTTED",
+      "ONNX_GENAI_WEIGHT_OFFLOAD_SYNC_BEFORE_FILL",
+      "ONNX_GENAI_WEIGHT_PAGING_KEY_TRACE",
+      "ONNX_GENAI_WEIGHT_PIN_CHECKSUM",
+      "ONNX_GENAI_WEIGHT_PIN_REFILL_EVERY",
+      "ONNX_GENAI_WEIGHT_SLOT_BYPASS_RETAIN",
+      "ONNX_GENAI_ZERO_COPY_HYBRID_BUDGET_BYTES",
+      "ONNX_GENAI_ZERO_COPY_HYBRID_COPY_INSTEAD",
+      "ONNX_GENAI_ZERO_COPY_HYBRID_DEBUG",
+      "ONNX_GENAI_ZERO_COPY_HYBRID_MAX_BINDS",
+      "ONNX_GENAI_ZERO_COPY_HYBRID_NO_READONLY",
+      "ONNX_GENAI_ZERO_COPY_HYBRID_PREFAULT",
+      "ONNX_GENAI_ZP_SPLITK_PREFETCH"
+    ],
+    "nxrt-ep-drift-plugin": [
+      "NXRT_DRIFT_ALLOW_DYNAMIC_KV",
+      "NXRT_DRIFT_COMPILE_PARTITION",
+      "NXRT_DRIFT_FP16_ATTENTION",
+      "NXRT_DRIFT_FUSE_STREAM_MIX",
+      "NXRT_DRIFT_METAL_CONCURRENT_GRAPH",
+      "NXRT_DRIFT_METAL_DISABLE_TENSOR",
+      "NXRT_DRIFT_METAL_INTER_RUN_YIELD_MS",
+      "NXRT_DRIFT_METAL_MAX_INFLIGHT",
+      "NXRT_DRIFT_METAL_PIPELINE_CACHE_DIR",
+      "NXRT_DRIFT_METAL_SERIAL_SHARED_COPY",
+      "NXRT_DRIFT_METAL_TARGET_CB_MS",
+      "NXRT_DRIFT_METAL_TIMING",
+      "NXRT_DRIFT_METAL_TRANSFER_TIMING",
+      "NXRT_ML_DRIFT_BACKEND_LIBRARY"
+    ],
+    "nxrt-ep-plugin": [
+      "NXRT_EP_WORKSPACE_TRACE",
+      "ONNX_GENAI_PLUGIN_TRANSFER_TRACE",
+      "ONNX_GENAI_PLUGIN_TRANSFER_TRACE_FILE",
+      "ONNX_GENAI_PROFILE_DISPATCH"
+    ],
+    "nxrt-kv": [
+      "ONNX_GENAI_KV_MIN_BUCKET"
+    ],
+    "nxrt-memory-governor": [
+      "ONNX_GENAI_HOST_ALLOC_CACHE_BYTES",
+      "ONNX_GENAI_HOST_ALLOC_CACHE_FLOOR_BYTES"
+    ],
+    "nxrt-ort": [
+      "ONNX_GENAI_ORT_DEBUG_SHAPES"
+    ],
+    "nxrt-ort-sys": [
+      "ONNX_GENAI_ORT_LIB",
+      "ONNX_GENAI_ORT_LIB_DIR"
+    ],
+    "nxrt-router": [
+      "ONNX_GENAI_ROUTER_CONFIG"
+    ],
+    "nxrt-runtime-config": [
+      "ONNX_GENAI_CUDA_ATTENTION",
+      "ONNX_GENAI_CUDA_DEVICE",
+      "ONNX_GENAI_CUDA_GRAPH",
+      "ONNX_GENAI_DYNAMIC_KV_WEIGHT_LENDING",
+      "ONNX_GENAI_EP",
+      "ONNX_GENAI_EP_FALLBACK",
+      "ONNX_GENAI_INTRA_OP_THREADS",
+      "ONNX_GENAI_LOG_GROWING_SYMBOLS",
+      "ONNX_GENAI_METAL_EP_LIB",
+      "ONNX_GENAI_ORT_SESSION_OPTIONS",
+      "ONNX_GENAI_PLUGIN_FUSION_MIN_NET_SCORE",
+      "ONNX_GENAI_PROFILE",
+      "ONNX_GENAI_REQUIRE_CUDA",
+      "ONNX_GENAI_SHARED_KV_PRESENT_BINDING",
+      "ONNX_GENAI_TRACE",
+      "ONNX_GENAI_WEBGPU_DEVICE_KV",
+      "ONNX_GENAI_WEBGPU_GRAPH_CAPTURE",
+      "ONNX_GENAI_WEBGPU_VALIDATION"
+    ],
+    "nxrt-server": [
+      "NXRT_LORA_INIT_WITHOUT_APPLY",
+      "NXRT_MODEL_CACHE_DIR",
+      "NXRT_PROPS",
+      "NXRT_SLOT_SAVE_MAX_FILES",
+      "NXRT_SLOT_SAVE_MAX_FILE_BYTES",
+      "NXRT_SLOT_SAVE_MAX_TOTAL_BYTES",
+      "NXRT_SLOT_SAVE_PATH",
+      "ONNX_GENAI_ADMIN_ENDPOINTS",
+      "ONNX_GENAI_BACKEND",
+      "ONNX_GENAI_CPU_CORES",
+      "ONNX_GENAI_DEBUG_ENDPOINTS",
+      "ONNX_GENAI_DEFAULT_REASONING_EFFORT",
+      "ONNX_GENAI_DEVICE",
+      "ONNX_GENAI_DFLASH_MODEL",
+      "ONNX_GENAI_DISK_SPILL_LIMIT",
+      "ONNX_GENAI_EAGLE3_MODEL",
+      "ONNX_GENAI_GGUF_KV_STORAGE",
+      "ONNX_GENAI_HOST_RAM_LIMIT",
+      "ONNX_GENAI_KV_CACHE_BLOCK_TOKENS",
+      "ONNX_GENAI_KV_CACHE_DIR",
+      "ONNX_GENAI_KV_CACHE_DISK_BYTES",
+      "ONNX_GENAI_KV_CACHE_DTYPE",
+      "ONNX_GENAI_KV_CACHE_RAM_BYTES",
+      "ONNX_GENAI_MAX_BATCH",
+      "ONNX_GENAI_MAX_LOADED_MEMORY",
+      "ONNX_GENAI_MAX_LOADED_MODELS",
+      "ONNX_GENAI_MAX_OUTPUT_TOKENS",
+      "ONNX_GENAI_MAX_QUEUE_DEPTH",
+      "ONNX_GENAI_MAX_SESSIONS",
+      "ONNX_GENAI_MODEL",
+      "ONNX_GENAI_MODELS_CONFIG",
+      "ONNX_GENAI_MODELS_DIR",
+      "ONNX_GENAI_MODEL_MANAGEMENT_ENDPOINTS",
+      "ONNX_GENAI_MTP_MODEL",
+      "ONNX_GENAI_NODE_ID",
+      "ONNX_GENAI_SPECULATIVE_ALIASES",
+      "ONNX_GENAI_SPEC_DRAFT_MAX",
+      "ONNX_GENAI_VRAM_LIMIT"
+    ],
+    "nxrt-session": [
+      "NXRT_ACTIVATION_MEMORY_PLAN",
+      "NXRT_EXEC_PHASE_PROFILE",
+      "ONNX_GENAI_CAPTURE_CLASSIFIER",
+      "ONNX_GENAI_DECODE_MEMO_STATS",
+      "ONNX_GENAI_DECODE_MEMO_VERIFY",
+      "ONNX_GENAI_HETERO",
+      "ONNX_GENAI_LOG_CAPTURE_SEGMENTS",
+      "ONNX_GENAI_LOG_WORKSPACE_BOUND",
+      "ONNX_GENAI_PROFILE_OPS",
+      "ONNX_GENAI_SCAN_INLINE_SINGLE_TRIP",
+      "ONNX_GENAI_WEIGHT_OFFLOAD_PREFETCH_LOOKAHEAD_NODES"
+    ],
+    "nxrt-tracer": [
+      "NXRT_PYTHON_SITE_PACKAGES"
+    ]
+  },
+  "registered": [
+    {
+      "name": "NXRT_DRIFT_METAL_DISPATCHES_PER_RANGE",
+      "owner": "nxrt-ep-drift-plugin",
+      "scope": "runtime",
+      "purpose": "Request 1 to 65536 dispatches per Metal command-buffer range independently of timing; the queue-capacity floor still applies.",
+      "default": "Unset; use the automatic range-sizing policy."
+    },
+    {
+      "name": "ONNX_GENAI_CUDA_DISABLE_CONST_CAST_FOLD",
+      "owner": "nxrt-ep-cuda",
+      "scope": "experiment",
+      "purpose": "Keep runtime Casts of constants for comparison with compile-time folding.",
+      "default": "Unset; fold admitted constant Casts.",
+      "retirement": "Remove after parity covers admitted dtypes and cold-load and steady-state comparisons establish the fold cost."
+    },
+    {
+      "name": "ONNX_GENAI_CUDA_DISABLE_FP32_GAMMA_WARP_NORM",
+      "owner": "nxrt-ep-cuda",
+      "scope": "experiment",
+      "purpose": "Compare the warp normalization with fp32 gamma against its fallback reduction.",
+      "default": "Unset; use the warp route when eligible.",
+      "retirement": "Remove after numerical parity and decode crossover are verified on the supported CUDA architectures."
+    },
+    {
+      "name": "ONNX_GENAI_CUDA_DISABLE_IDENTITY_CAST_FOLD",
+      "owner": "nxrt-ep-cuda",
+      "scope": "experiment",
+      "purpose": "Keep same-dtype Cast nodes to isolate elimination cost.",
+      "default": "Unset; remove eligible identity Casts.",
+      "retirement": "Remove after parity and launch-count comparisons confirm elimination for the admitted graph boundaries."
+    },
+    {
+      "name": "ONNX_GENAI_CUDA_DISABLE_INT8_SYMMETRIC_SPLITK",
+      "owner": "nxrt-ep-cuda",
+      "scope": "experiment",
+      "purpose": "Select the single-warp symmetric int8 GEMV instead of reassociating sums with split-K.",
+      "default": "Unset; allow split-K on eligible grid-starved shapes.",
+      "retirement": "Remove after cross-device greedy decode parity and the split-K crossover are established."
+    },
+    {
+      "name": "ONNX_GENAI_CUDA_DISABLE_LINATTN_GATING_FUSION",
+      "owner": "nxrt-ep-cuda",
+      "scope": "experiment",
+      "purpose": "Leave linear-attention gating unfused for A/B measurement.",
+      "default": "Unset; fuse eligible gating subgraphs.",
+      "retirement": "Remove after the fused and unfused gates have parity and measured benefit across the supported shapes and dtypes."
+    },
+    {
+      "name": "ONNX_GENAI_CUDA_DISABLE_LINATTN_WARP_COOP",
+      "owner": "nxrt-ep-cuda",
+      "scope": "experiment",
+      "purpose": "Compare the warp-cooperative linear-attention kernel with the serial kernel.",
+      "default": "Unset; use warp-cooperative reduction where eligible.",
+      "retirement": "Remove after state and output parity and latency are established across supported state widths and CUDA architectures."
+    },
+    {
+      "name": "ONNX_GENAI_CUDA_DISABLE_NORM_CAST_FOLD",
+      "owner": "nxrt-ep-cuda",
+      "scope": "experiment",
+      "purpose": "Keep explicit Casts around normalization for A/B.",
+      "default": "Unset; fold eligible casts without changing their arithmetic.",
+      "retirement": "Remove after narrow-dtype rounding and the latency benefit are covered across admission branches."
+    },
+    {
+      "name": "ONNX_GENAI_CUDA_DISABLE_RMSNORM_FUSION",
+      "owner": "nxrt-ep-cuda",
+      "scope": "experiment",
+      "purpose": "Keep the standalone RMSNorm launch for CUDA decode A/B.",
+      "default": "Unset; apply the existing shape- and device-derived fusion policy.",
+      "retirement": "Remove after the single-stream and batched crossover is confirmed across the supported GPU tiers."
+    },
+    {
+      "name": "ONNX_GENAI_CUDA_DISABLE_SKIP_RMSNORM_BLOCK",
+      "owner": "nxrt-ep-cuda",
+      "scope": "experiment",
+      "purpose": "Force a comparison with the non-block skip-RMSNorm route.",
+      "default": "Unset; allow the block route when eligible.",
+      "retirement": "Remove after parity and the block/warp crossover are established across admitted token counts and hidden widths."
+    },
+    {
+      "name": "ONNX_GENAI_CUDA_ENABLE_FUSED_GEMM_FUSION",
+      "owner": "nxrt-ep-cuda",
+      "scope": "experiment",
+      "purpose": "Test recovery of FP32 cuBLASLt fused GEMM from standard ONNX.",
+      "default": "Unset/off; preserve CUDA graph capture of the unfused chain.",
+      "retirement": "Remove after selecting a route that preserves capture and rounding and wins end-to-end, or rejecting fusion for this regime."
+    },
+    {
+      "name": "ONNX_GENAI_CUDA_ENABLE_QKV_FUSION",
+      "owner": "nxrt-ep-cuda",
+      "scope": "experiment",
+      "purpose": "Exercise optional CUDA QKV projection fusion.",
+      "default": "Unset/off.",
+      "retirement": "Remove after supported projections pass numerical and capture parity and demonstrate a prefill or decode win, or reject the experiment."
+    },
+    {
+      "name": "ONNX_GENAI_CUDA_ENABLE_SKIP_RMSNORM_FUSION",
+      "owner": "nxrt-ep-cuda",
+      "scope": "experiment",
+      "purpose": "A/B standalone residual-add plus norm fusion without the following GEMV.",
+      "default": "Unset/off.",
+      "retirement": "Remove after establishing a device-derived crossover with parity or ruling out the standalone fold on the tested GPU tiers."
+    },
+    {
+      "name": "ONNX_GENAI_CUDA_L2NORM_FUSION",
+      "owner": "nxrt-ep-cuda",
+      "scope": "experiment",
+      "purpose": "Set to 0 to keep the unfused ReduceSumSquare/Sqrt/Div chain for comparison.",
+      "default": "Unset; fuse eligible L2 normalization.",
+      "retirement": "Remove after parity and launch/latency gains are verified for admitted linear-attention shapes."
+    },
+    {
+      "name": "ONNX_GENAI_GEMV_FP16",
+      "owner": "nxrt-ep-cuda",
+      "scope": "experiment",
+      "purpose": "Compare fp16 and fp32 accumulation in the wide multicolumn GEMV.",
+      "default": "Unset/off; use fp32 accumulation for this route.",
+      "retirement": "Remove after the fp16 path meets the f64-oracle error budget and improves latency across eligible devices, or reject it."
+    },
+    {
+      "name": "ONNX_GENAI_GEMV_PIPELINE",
+      "owner": "nxrt-ep-cuda",
+      "scope": "experiment",
+      "purpose": "Compare the block-32 int4 software-prefetched GEMV against the original entry.",
+      "default": "Unset; allow software prefetch with the existing occupancy guard.",
+      "retirement": "Remove after the occupancy policy preserves bit parity and avoids latency regressions across supported CUDA GPU tiers."
+    },
+    {
+      "name": "ONNX_GENAI_GEMV_PIPE_WELLOCC",
+      "owner": "nxrt-ep-cuda",
+      "scope": "experiment",
+      "purpose": "Override the grid-occupancy decision between plain and pipelined GEMV entries.",
+      "default": "Unset; derive occupancy from grid size and the device SM count.",
+      "retirement": "Remove after the occupancy crossover is verified on grid-starved and wide launches across CUDA GPU tiers."
+    },
+    {
+      "name": "ONNX_GENAI_GEMV_SPLITK_MULTICOL",
+      "owner": "nxrt-ep-cuda",
+      "scope": "experiment",
+      "purpose": "Compare wide split-K GEMV with and without column register blocking.",
+      "default": "Unset; permit multicolumn routing when the grid can sustain it.",
+      "retirement": "Remove after bit parity and the grid-fill crossover are verified on narrow and wide projections."
+    },
+    {
+      "name": "ONNX_GENAI_GEMV_SPLITK_SMALLN_SINGLECOL",
+      "owner": "nxrt-ep-cuda",
+      "scope": "experiment",
+      "purpose": "Force or suppress the narrow-projection single-column split-K route.",
+      "default": "Unset; derive the route from the projected grid and SM count.",
+      "retirement": "Remove after the grid-starved crossover is verified across GPU tiers and the split-K paths agree bit for bit."
+    },
+    {
+      "name": "ONNX_GENAI_GEMV_WIDELOAD",
+      "owner": "nxrt-ep-cuda",
+      "scope": "experiment",
+      "purpose": "Compare 128-bit and narrow weight loads on eligible int4 GEMV shapes.",
+      "default": "Unset; allow wide loads where eligible.",
+      "retirement": "Remove after matched kernel measurements establish wide-load admission across supported block layouts and devices."
+    },
+    {
+      "name": "ONNX_GENAI_GEMV_WIDE_MULTICOL",
+      "owner": "nxrt-ep-cuda",
+      "scope": "experiment",
+      "purpose": "Compare wide non-split-K GEMV with single-column and multicolumn entries.",
+      "default": "Unset; use multicolumn when the wide path is selected.",
+      "retirement": "Remove after bit parity and the latency crossover are verified across admitted widths and CUDA GPU tiers."
+    }
+  ]
+}

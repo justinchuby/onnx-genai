@@ -160,12 +160,12 @@ fn provider_names(providers: &[ResolvedEp]) -> String {
 
 fn prune_failed_provider_from_candidates(
     candidates: &mut [ExecutionProviderCandidate],
-    provider_name: &str,
+    failed: &ResolvedEp,
 ) {
     for candidate in candidates {
         candidate
             .providers
-            .retain(|provider| provider.selection.name != provider_name);
+            .retain(|provider| !provider.same_configuration_as(failed));
     }
 }
 
@@ -339,7 +339,10 @@ fn create_session_with_provider_fallback(
                         reason: reason.clone(),
                     });
                 }
-                prune_failed_provider_from_candidates(&mut candidates[index..], &failed_provider);
+                prune_failed_provider_from_candidates(
+                    &mut candidates[index..],
+                    &candidate_plan.providers[append_error.provider_index],
+                );
                 if candidates[index].providers.is_empty() {
                     index += 1;
                 }

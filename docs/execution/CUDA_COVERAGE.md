@@ -885,6 +885,14 @@ candidate.
   and can run *pure-driver* code, but cuBLASLt/cuDNN ops error/skip until those
   libs are installed. Every such failure is an actionable `EpError` (RULES.md #1)
   naming the missing library and how to fix it.
+- **GEMV and fusion A/B experiments** require building `nxrt-ep-cuda` with
+  `bench-tuning` (`gpu-tests` includes it). Standard builds keep the automatic
+  kernel and fusion decisions. See the [experiment registry][env-registry] for
+  individual overrides and defaults. For diagnostic messages about rejected
+  CUDA fusions, dequantization paths, or mask capacity bindings, use
+  `RUST_LOG=nxrt_ep_cuda=debug,nxrt_session=debug`.
+
+[env-registry]: ../../.github/scripts/env_var_registry.json
 
 `SkipSimplifiedLayerNormalization` raised the advertised CUDA set to **61** op names; `MatMulNBits` raised it to **62**. `Gather`, `Shape`, and `Constant` raise it to **65**; Gather uses an NVRTC device indexed-copy kernel, while Shape and Constant correctly use host metadata construction plus H2D upload.
 

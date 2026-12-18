@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 pub(crate) mod gguf;
 mod gguf_group;
-pub use gguf::header::{GgufHeaderSource, scan_gguf_header};
+pub use gguf::header::{GgufHeaderSource, read_gguf_signature, scan_gguf_header};
 pub use gguf_group::{
     GgufGroupIndex, GgufMemberHeader, GgufSplitInfo, gguf_group_index, gguf_split_filename,
     gguf_split_info,

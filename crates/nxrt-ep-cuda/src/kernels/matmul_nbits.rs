@@ -6455,7 +6455,7 @@ fn use_gemv_wideload(bits: usize, block_size: usize, k: usize) -> bool {
         return false;
     }
     !matches!(
-        std::env::var("ONNX_GENAI_GEMV_WIDELOAD").ok().as_deref(),
+        crate::bench_tuning::var("ONNX_GENAI_GEMV_WIDELOAD").as_deref(),
         Some("0") | Some("false") | Some("off")
     )
 }
@@ -6472,9 +6472,7 @@ fn use_gemv_wideload(bits: usize, block_size: usize, k: usize) -> bool {
 /// single-column wide entry for A/B measurement.
 fn use_gemv_wide_multicol() -> bool {
     !matches!(
-        std::env::var("ONNX_GENAI_GEMV_WIDE_MULTICOL")
-            .ok()
-            .as_deref(),
+        crate::bench_tuning::var("ONNX_GENAI_GEMV_WIDE_MULTICOL").as_deref(),
         Some("0") | Some("false") | Some("off")
     )
 }
@@ -6491,9 +6489,7 @@ fn use_gemv_wide_multicol() -> bool {
 /// single-column split-K wide entry for A/B measurement.
 fn use_gemv_splitk_multicol() -> bool {
     !matches!(
-        std::env::var("ONNX_GENAI_GEMV_SPLITK_MULTICOL")
-            .ok()
-            .as_deref(),
+        crate::bench_tuning::var("ONNX_GENAI_GEMV_SPLITK_MULTICOL").as_deref(),
         Some("0") | Some("false") | Some("off")
     )
 }
@@ -6529,10 +6525,7 @@ fn use_gemv_splitk_multicol() -> bool {
 /// helps every GQA/MLA int4 model's narrow k/v projection. `unset` uses the
 /// heuristic; `ONNX_GENAI_GEMV_SPLITK_SMALLN_SINGLECOL=0|1` forces off/on.
 fn splitk_smalln_prefers_single_column(n: usize, multiprocessor_count: u32) -> bool {
-    match std::env::var("ONNX_GENAI_GEMV_SPLITK_SMALLN_SINGLECOL")
-        .ok()
-        .as_deref()
-    {
+    match crate::bench_tuning::var("ONNX_GENAI_GEMV_SPLITK_SMALLN_SINGLECOL").as_deref() {
         Some("1") | Some("true") | Some("on") => return true,
         Some("0") | Some("false") | Some("off") => return false,
         _ => {}
@@ -6554,7 +6547,7 @@ fn splitk_smalln_prefers_single_column(n: usize, multiprocessor_count: u32) -> b
 /// oracle), not bit-identity. It becomes default-on only after passing that gate.
 fn use_gemv_fp16() -> bool {
     matches!(
-        std::env::var("ONNX_GENAI_GEMV_FP16").ok().as_deref(),
+        crate::bench_tuning::var("ONNX_GENAI_GEMV_FP16").as_deref(),
         Some("1") | Some("true") | Some("on")
     )
 }
@@ -6948,7 +6941,7 @@ fn down_columns_override() -> Option<(usize, &'static str)> {
 /// the original single-load entry for A/B measurement.
 fn scales_f16_pipeline_enabled() -> bool {
     !matches!(
-        std::env::var("ONNX_GENAI_GEMV_PIPELINE").ok().as_deref(),
+        crate::bench_tuning::var("ONNX_GENAI_GEMV_PIPELINE").as_deref(),
         Some("0") | Some("false") | Some("off")
     )
 }
@@ -6966,7 +6959,7 @@ fn scales_f16_pipeline_enabled() -> bool {
 /// `ONNX_GENAI_CUDA_DISABLE_INT8_SYMMETRIC_SPLITK=1` (or `true`/`on`) to force
 /// the byte-identical single-warp entry for A/B measurement or de-risking.
 fn int8_symmetric_splitk_enabled() -> bool {
-    !std::env::var_os("ONNX_GENAI_CUDA_DISABLE_INT8_SYMMETRIC_SPLITK")
+    !crate::bench_tuning::var_os("ONNX_GENAI_CUDA_DISABLE_INT8_SYMMETRIC_SPLITK")
         .is_some_and(|value| value != "0" && !value.is_empty())
 }
 
@@ -6990,10 +6983,7 @@ fn scales_f16_pipe_well_occupied(
     columns_per_block: usize,
     multiprocessor_count: u32,
 ) -> bool {
-    match std::env::var("ONNX_GENAI_GEMV_PIPE_WELLOCC")
-        .ok()
-        .as_deref()
-    {
+    match crate::bench_tuning::var("ONNX_GENAI_GEMV_PIPE_WELLOCC").as_deref() {
         Some("0") | Some("false") | Some("off") => return false,
         Some("1") | Some("true") | Some("on") => return true,
         _ => {}
@@ -9975,14 +9965,10 @@ impl MatMulNBitsKernel {
                         return Ok(());
                     }
                     Ok(false) => {
-                        if std::env::var_os("ONNX_GENAI_DEQUANT_F16_DEBUG").is_some() {
-                            eprintln!("dequant_f16 gate/up: ineligible m={m}");
-                        }
+                        tracing::debug!(m, "CUDA FP16 gate/up dequantize path is ineligible");
                     }
-                    Err(_err) => {
-                        if std::env::var_os("ONNX_GENAI_DEQUANT_F16_DEBUG").is_some() {
-                            eprintln!("dequant_f16 gate/up: {_err}");
-                        }
+                    Err(error) => {
+                        tracing::debug!(m, %error, "CUDA FP16 gate/up dequantize path failed; trying the next supported kernel");
                     }
                 }
             }

@@ -160,6 +160,17 @@ flowchart TB
 - **`StandardBlockQuantizedQdqLowering`（`nxrt-optimizer::qdq_lowering`）**:这是一个按需启用的优化 pass，将符合条件的均匀块量化投影（`q4_0`/`q8_0`）**无损**改写为标准 ONNX opset 21 `DequantizeLinear(axis=0, block_size=32) -> MatMul`（默认预转置权重至 `[K, N]` 以省去运行期 `Transpose`）。若额外配置了 `ActivationQdqConfig`（如 `symmetric_uint16`）在 `MatMul` 两侧插入 `QuantizeLinear -> DequantizeLinear`，则激活与输出会经历量化舍入与截断（**有损**）。标准 QDQ 表达提升了跨 EP 可移植性，但具体消费或融合能力仍取决于各目标后端对 opset 21 块量化 QDQ 的实际支持与校验。
 - **ORT 1.32 插件宿主 ABI（`nxrt-ep-api::abi::host`、`nxrt-session::plugin_provider`）**:在入站 ORT C ABI 宿主层扩展了版本化 `SessionOptions` 键值配置、设备能力与 `EPContext` 编译模型兼容性查询，使外部 ORT 风格 NPU 插件无需维护平行私有 ABI 即可接入原生会话。
 
+### 4. ORT 参考后端的 QNN 插件配置
+
+使用 ORT 后端时，QNN 插件的库路径、设备和 provider options 通过通用插件语法配置，替代原先逐项设置的 QNN 环境变量。例如在 PowerShell 中：
+
+```powershell
+$env:ONNX_GENAI_EP = 'plugin:C:\qnn\onnxruntime_providers_qnn.dll|device=NPU|opt.backend_path=C:\qnn\QnnHtp.dll|opt.htp_performance_mode=burst'
+$env:ONNX_GENAI_ORT_SESSION_OPTIONS = 'session.disable_cpu_ep_fallback=1,ep.context_enable=1,ep.context_file_path=C:\qnn\model_ctx.onnx,ep.context_embed_mode=1'
+```
+
+使用 `opt.<key>` 传入 QNN provider options，比如 `backend_type`、`vtcm_mb`、`htp_arch`、`soc_model` 和 `device_id`；`backend_path` 和 `backend_type` 二选一。第二行仅在需要配置 ORT 的节点回退或 EPContext 导出时使用；禁止节点回退不会取消显式添加的整会话 CPU 备选项。Rust 调用方可以直接设置 `SessionOptions.session_config_entries`。`qnn` 简写仍尝试加载当前目录中的平台默认插件并选择 NPU/HTP；自定义路径请用 `plugin:`。原生 `nxrt-ep-qnn` 的 `QnnConfig` 不受影响。
+
 ## 五、静态 KV 双图解码（`StaticKvDualGraph`）
 
 针对要求编译期固定输入形状的加速器，`crates/nxrt-engine/src/native_decode/static_kv_dual.rs` 在**调用方提供的单个 provider** 上把同一个静态 KV 模型图分别特化为配对的两个会话（不自动调用 `PlacementPlanner` 或创建 `SharedWeightGroup`）:

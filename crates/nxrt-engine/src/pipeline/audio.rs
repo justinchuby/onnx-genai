@@ -591,8 +591,7 @@ fn encode_planar_pcm(
             if format == AudioOutputFormat::PcmF32Le {
                 bytes.extend_from_slice(&value.to_le_bytes());
             } else {
-                // Match llama-server's rounded symmetric PCM16 conversion.
-                let value = (value.clamp(-1.0, 1.0) * i16::MAX as f32).round() as i16;
+                let value = nxrt_preprocess::audio::quantize_pcm16(value);
                 bytes.extend_from_slice(&value.to_le_bytes());
             }
         }

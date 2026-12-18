@@ -1,12 +1,8 @@
 //! Explicit tokenizer representation and its actual containing artifact.
 use crate::{ModelIoError, Result, Tokenizer};
-use nxrt_loader::{GgufHeaderSource, GgufMetadataValue, gguf_index, scan_gguf_header};
+use nxrt_loader::{GgufMetadataValue, gguf_index};
 use nxrt_metadata::TokenizerArtifactFormat;
-use std::{
-    fs::File,
-    io::{self, Read},
-    path::{Path, PathBuf},
-};
+use std::{fs::File, io, path::PathBuf};
 
 #[path = "gguf_vocabulary.rs"]
 mod vocabulary;
@@ -172,75 +168,31 @@ impl TokenizerAsset {
             &str,
         ) -> Result<Tokenizer>,
     ) -> Result<Tokenizer> {
-        let mut source = Header::open(&self.path)?;
-        scan_gguf_header(&mut source)?;
-        let index = gguf_index(&source.bytes, source.file_len).map_err(|source| {
-            ModelIoError::BackendExecution {
-                backend: "GGUF",
-                operation: "inspect tokenizer metadata".into(),
-                source: Box::new(source),
-            }
-        })?;
-        parser(&index.metadata, &self.path.display().to_string())
-    }
-}
-
-/// Stage only the framing prefix of one opened regular file. The canonical
-/// scanner supplies every read length; tensor payload and padding are skipped.
-struct Header {
-    file: File,
-    file_len: u64,
-    bytes: Vec<u8>,
-}
-impl Header {
-    fn open(path: &Path) -> io::Result<Self> {
-        let file = File::open(path)?;
+        let file = File::open(&self.path)?;
         let metadata = file.metadata()?;
         if !metadata.is_file() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "GGUF tokenizer source must be a regular file; use a complete package-owned container",
-            ));
-        }
-        Ok(Self {
-            file,
-            file_len: metadata.len(),
-            bytes: Vec::new(),
-        })
-    }
-}
-impl GgufHeaderSource for Header {
-    fn read_exact_bytes(&mut self, length: usize) -> io::Result<&[u8]> {
-        let start = self.bytes.len();
-        let end = start.checked_add(length).ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                "GGUF tokenizer header length overflows; restore an intact container",
             )
-        })?;
-        if u64::try_from(end).map_err(io::Error::other)? > self.file_len {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                format!(
-                    "GGUF tokenizer header requests byte {end} beyond opened file length {}; restore a complete container",
-                    self.file_len
-                ),
-            ));
+            .into());
         }
-        self.bytes.try_reserve(length).map_err(|error| io::Error::other(format!(
-            "allocate GGUF tokenizer header through byte {end}: {error}; release Host memory or use a smaller header")))?;
-        self.bytes.resize(end, 0);
-        self.file.read_exact(&mut self.bytes[start..end])?;
-        Ok(&self.bytes[start..end])
-    }
-    fn position(&self) -> usize {
-        self.bytes.len()
+        let file_len = metadata.len();
+        let header = crate::gguf_inspection::read_header(file, file_len, usize::MAX)?;
+        let index =
+            gguf_index(&header, file_len).map_err(|source| ModelIoError::BackendExecution {
+                backend: "GGUF",
+                operation: "inspect tokenizer metadata".into(),
+                source: Box::new(source),
+            })?;
+        parser(&index.metadata, &self.path.display().to_string())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
     fn string(value: &str) -> Vec<u8> {
         let mut bytes = (value.len() as u64).to_le_bytes().to_vec();
         bytes.extend(value.as_bytes());
@@ -355,11 +307,12 @@ mod tests {
         let header_len = data.len();
         data.extend([0x5a; 4096]);
         std::fs::write(&path, data).unwrap();
-        let mut source = Header::open(&path).unwrap();
-        scan_gguf_header(&mut source).unwrap();
-        assert_eq!(source.bytes.len(), header_len);
-        assert_eq!(source.file.stream_position().unwrap(), header_len as u64);
-        gguf_index(&source.bytes, source.file_len).unwrap();
+        let mut file = File::open(&path).unwrap();
+        let file_len = file.metadata().unwrap().len();
+        let header = crate::gguf_inspection::read_header(&mut file, file_len, usize::MAX).unwrap();
+        assert_eq!(header.len(), header_len);
+        assert_eq!(file.stream_position().unwrap(), header_len as u64);
+        gguf_index(&header, file_len).unwrap();
     }
     #[derive(Debug)]
     struct OpenedPolicy(std::sync::Arc<std::sync::atomic::AtomicUsize>);

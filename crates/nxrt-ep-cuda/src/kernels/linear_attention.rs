@@ -77,9 +77,7 @@ pub(crate) const FUSE_NEG_EXP_ATTR: &str = "com.microsoft.cuda_fuse_neg_exp";
 /// the serial kernel for A/B measurement or to de-risk a future model.
 fn linattn_warp_coop_disabled() -> bool {
     matches!(
-        std::env::var("ONNX_GENAI_CUDA_DISABLE_LINATTN_WARP_COOP")
-            .ok()
-            .as_deref(),
+        crate::bench_tuning::var("ONNX_GENAI_CUDA_DISABLE_LINATTN_WARP_COOP").as_deref(),
         Some("1") | Some("true") | Some("on")
     )
 }
