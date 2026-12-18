@@ -4430,13 +4430,13 @@ mod tests {
                 for byte in &mut packed[1..] {
                     *byte = (next(&mut state) >> 24) as u8;
                 }
-                let scale = crate::kernels::block_dequant::decode_e8m0_scale(packed[0]);
+                let scale = nxrt_ep_ops::block_dequant::decode_e8m0_scale(packed[0]);
                 for j in 0..16 {
                     let start = row * K + block * 32;
                     weights[start + j] =
-                        crate::kernels::block_dequant::decode_e2m1(packed[1 + j]) * scale;
+                        nxrt_ep_ops::block_dequant::decode_e2m1(packed[1 + j]) * scale;
                     weights[start + j + 16] =
-                        crate::kernels::block_dequant::decode_e2m1(packed[1 + j] >> 4) * scale;
+                        nxrt_ep_ops::block_dequant::decode_e2m1(packed[1 + j] >> 4) * scale;
                 }
             }
         }

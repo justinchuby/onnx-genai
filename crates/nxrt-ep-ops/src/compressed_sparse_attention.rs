@@ -1,5 +1,5 @@
-//! Correctness-first reference paths for `pkg.nxrt._private::CompressedSparseAttention`
-//! v1.
+//! Portable host implementation and claim contract for
+//! `pkg.nxrt._private::CompressedSparseAttention` v1.
 //!
 //! The registered operator exposes the complete frozen stateful v1 boundary.
 //! Ratio-128 and ratio-4 own their persistent compressed records and incremental
@@ -9,6 +9,8 @@
 
 use std::borrow::Cow;
 
+use nxrt_ep_api::kernel::check_arity;
+use nxrt_ep_api::tensor::host::{to_dense_bytes, to_dense_i64, write_dense_bytes, write_dense_f32};
 use nxrt_ep_api::{EpError, Kernel, KernelFactory, Result, TensorMut, TensorView};
 use nxrt_ir::{DataType, Dim, Node, Shape, as_static_shape};
 
@@ -21,9 +23,8 @@ use super::sparse_kv_gather::{
     checked_layout, checked_product, fallible_filled, read_dense_f32, read_dense_indices,
     sparse_kv_gather_masked_f32,
 };
-use super::{check_arity, to_dense_bytes, to_dense_i64, write_dense_bytes, write_dense_f32};
 
-const OP: &str = "CompressedSparseAttention";
+pub const OP: &str = "CompressedSparseAttention";
 const LAYOUT_VERSION: i64 = 1;
 const FROZEN_V1_REQUIRED_INPUTS: usize = 11;
 const FROZEN_V1_MAX_INPUTS: usize = 20;
@@ -68,7 +69,7 @@ struct CompressedSparseAttentionKernel {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum CacheFormat {
+pub enum CacheFormat {
     F32,
     // Uint8 records concatenate `[E8M0 scale, 64 E4M3FN values]` blocks for
     // non-RoPE dimensions, followed by little-endian BF16 RoPE values.
@@ -78,6 +79,14 @@ enum CacheFormat {
 }
 
 impl CacheFormat {
+    fn name(self) -> &'static str {
+        match self {
+            Self::F32 => "f32",
+            Self::Fp8E4m3Block64 => "fp8_e4m3_block64",
+            Self::Fp4E2m1Block32 => "fp4_e2m1_block32",
+        }
+    }
+
     fn parse(value: &str) -> Result<Self> {
         match value {
             "f32" => Ok(Self::F32),
@@ -173,53 +182,44 @@ impl CompressedSparseAttentionFactory {
     ) -> Result<Box<dyn Kernel>> {
         #[cfg(test)]
         CSA_FACTORY_CREATES.with(|count| count.set(count.get() + 1));
+        let attributes = CsaAttributes::parse_impl(node, assembled_cache_reference)?;
+        if !assembled_cache_reference {
+            return Ok(attributes.into_host_kernel());
+        }
         let CsaAttributes {
             num_heads,
             head_dim,
             qk_rope_head_dim,
             compression_ratio,
             index_num_heads,
-            index_head_dim,
-            index_topk,
             scale,
             cache_format,
-        } = CsaAttributes::parse(node, assembled_cache_reference)?;
+            ..
+        } = attributes;
 
-        if assembled_cache_reference && input_shapes.len() >= 4 {
+        if input_shapes.len() >= 4 {
             infer_output_shape_for_format(
-                &input_shapes[0],
-                &input_shapes[1],
-                &input_shapes[2],
-                &input_shapes[3],
+                [
+                    &input_shapes[0],
+                    &input_shapes[1],
+                    &input_shapes[2],
+                    &input_shapes[3],
+                ],
                 num_heads,
                 head_dim,
                 qk_rope_head_dim,
                 cache_format,
             )?;
         }
-        if assembled_cache_reference {
-            Ok(Box::new(CompressedSparseAttentionKernel {
-                num_heads,
-                head_dim,
-                qk_rope_head_dim,
-                compression_ratio,
-                index_num_heads,
-                scale,
-                cache_format,
-            }))
-        } else {
-            Ok(Box::new(StatefulCompressedSparseAttentionKernel {
-                num_heads,
-                head_dim,
-                qk_rope_head_dim,
-                compression_ratio,
-                index_num_heads,
-                index_head_dim,
-                index_topk,
-                scale,
-                cache_format,
-            }))
-        }
+        Ok(Box::new(CompressedSparseAttentionKernel {
+            num_heads,
+            head_dim,
+            qk_rope_head_dim,
+            compression_ratio,
+            index_num_heads,
+            scale,
+            cache_format,
+        }))
     }
 
     #[cfg(test)]
@@ -233,7 +233,9 @@ impl CompressedSparseAttentionFactory {
 }
 
 /// Parsed metadata carries no execution buffers, cache ownership or grants.
-struct CsaAttributes {
+pub struct CsaAttributes {
+    input_count: usize,
+    has_attention_bias: bool,
     num_heads: usize,
     head_dim: usize,
     qk_rope_head_dim: usize,
@@ -251,7 +253,12 @@ thread_local! {
 }
 
 impl CsaAttributes {
-    fn parse(node: &Node, assembled_cache_reference: bool) -> Result<Self> {
+    /// Validate the complete frozen stateful v1 schema and its attributes.
+    pub fn parse(node: &Node) -> Result<Self> {
+        Self::parse_impl(node, false)
+    }
+
+    fn parse_impl(node: &Node, assembled_cache_reference: bool) -> Result<Self> {
         if !assembled_cache_reference {
             validate_frozen_v1_schema(node)?;
         }
@@ -327,6 +334,8 @@ impl CsaAttributes {
         }
 
         Ok(Self {
+            input_count: node.inputs().len(),
+            has_attention_bias: node.inputs().get(19).is_some_and(Option::is_some),
             num_heads,
             head_dim,
             qk_rope_head_dim,
@@ -338,6 +347,78 @@ impl CsaAttributes {
             cache_format,
         })
     }
+
+    pub fn compression_ratio(&self) -> usize {
+        self.compression_ratio
+    }
+
+    pub fn cache_format(&self) -> CacheFormat {
+        self.cache_format
+    }
+
+    pub fn qk_rope_head_dim(&self) -> usize {
+        self.qk_rope_head_dim
+    }
+
+    pub fn index_num_heads(&self) -> usize {
+        self.index_num_heads
+    }
+
+    pub fn index_head_dim(&self) -> usize {
+        self.index_head_dim
+    }
+
+    /// A zero scale defers to the kernel's default for the attention geometry.
+    pub fn configured_scale(&self) -> f32 {
+        self.scale
+    }
+
+    /// Build the same stateful host kernel used by CPU execution and CUDA staging.
+    pub fn into_host_kernel(self) -> Box<dyn Kernel> {
+        Box::new(StatefulCompressedSparseAttentionKernel {
+            num_heads: self.num_heads,
+            head_dim: self.head_dim,
+            qk_rope_head_dim: self.qk_rope_head_dim,
+            compression_ratio: self.compression_ratio,
+            index_num_heads: self.index_num_heads,
+            index_head_dim: self.index_head_dim,
+            index_topk: self.index_topk,
+            scale: self.scale,
+            cache_format: self.cache_format,
+        })
+    }
+
+    /// Validate positional coverage, then backend constraints and the frozen input contract.
+    pub fn validate_claim_inputs(
+        &self,
+        shapes: &[Shape],
+        input_dtypes: &[DataType],
+        bias_dtype: ClaimBiasDtype,
+        check_backend_metadata: impl FnOnce() -> std::result::Result<(), String>,
+    ) -> std::result::Result<(), String> {
+        if shapes.len() != self.input_count || input_dtypes.len() != self.input_count {
+            return Err(format!(
+                "claim metadata must cover all {} positional inputs (got {} shapes and {} dtypes)",
+                self.input_count,
+                shapes.len(),
+                input_dtypes.len()
+            ));
+        }
+        check_backend_metadata()?;
+        match self.compression_ratio {
+            4 => validate_ratio4_claim(self, shapes, input_dtypes)?,
+            128 => validate_ratio128_claim(self, shapes, input_dtypes)?,
+            _ => unreachable!("the frozen CSA schema accepts only ratios 4 and 128"),
+        }
+        validate_attention_bias_claim(self, shapes, input_dtypes, bias_dtype)
+    }
+}
+
+/// Whether claim metadata must already resolve the dtype of a bound bias input.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ClaimBiasDtype {
+    RequireKnown,
+    AllowUndefined,
 }
 
 /// Claim-time denial for the frozen stateful CSA contract.
@@ -350,57 +431,37 @@ fn unsupported_reason(
     shapes: &[Shape],
     input_dtypes: &[DataType],
 ) -> Option<Cow<'static, str>> {
-    let attributes = match CsaAttributes::parse(node, false) {
+    let attributes = match CsaAttributes::parse(node) {
         Ok(attributes) => attributes,
         Err(error) => return Some(Cow::Owned(error.to_string())),
     };
 
-    if shapes.len() != node.inputs().len() || input_dtypes.len() != node.inputs().len() {
-        return Some(Cow::Owned(format!(
-            "{OP}: claim metadata must cover all {} positional inputs (got {} shapes and {} dtypes)",
-            node.inputs().len(),
-            shapes.len(),
-            input_dtypes.len()
-        )));
-    }
-
-    let ratio = attributes.compression_ratio;
-    let cache_format = node
-        .attr("cache_format")
-        .and_then(|attribute| attribute.as_str())
-        .unwrap_or("f32");
-
-    let result = match ratio {
-        4 => validate_ratio4_claim(node, shapes, input_dtypes, cache_format),
-        128 => validate_ratio128_claim(node, shapes, input_dtypes, cache_format),
-        _ => unreachable!("CPU factory rejected unsupported compression ratio"),
-    }
-    .and_then(|()| validate_attention_bias_claim(node, shapes, input_dtypes));
-
-    result
+    attributes
+        .validate_claim_inputs(
+            shapes,
+            input_dtypes,
+            ClaimBiasDtype::RequireKnown,
+            || Ok(()),
+        )
         .err()
         .map(|reason| Cow::Owned(format!("{OP}: {reason}")))
 }
 
 fn validate_ratio4_claim(
-    node: &Node,
+    attributes: &CsaAttributes,
     shapes: &[Shape],
     input_dtypes: &[DataType],
-    cache_format: &str,
 ) -> std::result::Result<(), String> {
-    if node
-        .attr("index_head_dim")
-        .and_then(|attribute| attribute.as_int())
-        != Some(128)
-    {
+    if attributes.index_head_dim != 128 {
         return Err("ratio-4 requires index_head_dim=128".into());
     }
-    if cache_format != "fp8_e4m3_block64" {
+    if attributes.cache_format != CacheFormat::Fp8E4m3Block64 {
+        let cache_format = attributes.cache_format.name();
         return Err(format!(
             "ratio-4 requires cache_format='fp8_e4m3_block64', got '{cache_format}'"
         ));
     }
-    require_fixed_claim_contract(node, 4)?;
+    require_fixed_claim_contract(attributes)?;
 
     for &(index, expected, name) in &[
         (0, DataType::Float32, "query"),
@@ -425,8 +486,8 @@ fn validate_ratio4_claim(
     ] {
         require_claim_dtype(input_dtypes, index, expected, name)?;
     }
-    let heads = required_claim_attr(node, "num_heads")?;
-    let index_heads = required_claim_attr(node, "index_num_heads")?;
+    let heads = attributes.num_heads;
+    let index_heads = attributes.index_num_heads;
     for (index, name, contract) in [
         (0, "query", vec![Any, NonZero, Fixed(heads), Fixed(512)]),
         (1, "current_kv", vec![Same(0, 0), Any, Fixed(512)]),
@@ -486,24 +547,19 @@ fn validate_ratio4_claim(
 }
 
 fn validate_ratio128_claim(
-    node: &Node,
+    attributes: &CsaAttributes,
     shapes: &[Shape],
     input_dtypes: &[DataType],
-    cache_format: &str,
 ) -> std::result::Result<(), String> {
-    if cache_format == "fp4_e2m1_block32" {
+    if attributes.cache_format == CacheFormat::Fp4E2m1Block32 {
         return Err(
             "ratio-128 attention-compressor state uses f32 or hybrid FP8/BF16 records, not FP4"
                 .into(),
         );
     }
-    require_fixed_claim_contract(node, 128)?;
+    require_fixed_claim_contract(attributes)?;
 
-    let cache_dtype = if cache_format == "f32" {
-        DataType::Float32
-    } else {
-        DataType::Uint8
-    };
+    let cache_dtype = attributes.cache_format.dtype();
     for &(index, expected, name) in &[
         (0, DataType::Float32, "query"),
         (1, DataType::Float32, "current_kv"),
@@ -520,8 +576,12 @@ fn validate_ratio128_claim(
         require_claim_dtype(input_dtypes, index, expected, name)?;
     }
 
-    let heads = required_claim_attr(node, "num_heads")?;
-    let stored_width = if cache_format == "f32" { 512 } else { 583 };
+    let heads = attributes.num_heads;
+    let stored_width = if attributes.cache_format == CacheFormat::F32 {
+        512
+    } else {
+        583
+    };
     for (index, name, contract) in [
         (0, "query", vec![Any, NonZero, Fixed(heads), Fixed(512)]),
         (1, "current_kv", vec![Same(0, 0), Any, Fixed(512)]),
@@ -553,11 +613,15 @@ fn validate_ratio128_claim(
 }
 
 fn validate_attention_bias_claim(
-    node: &Node,
+    attributes: &CsaAttributes,
     shapes: &[Shape],
     input_dtypes: &[DataType],
+    dtype_policy: ClaimBiasDtype,
 ) -> std::result::Result<(), String> {
-    if !node.inputs().get(19).is_some_and(Option::is_some) {
+    if !attributes.has_attention_bias
+        || (dtype_policy == ClaimBiasDtype::AllowUndefined
+            && input_dtypes.get(19) == Some(&DataType::Undefined))
+    {
         return Ok(());
     }
 
@@ -584,7 +648,7 @@ fn validate_attention_bias_claim(
         }
     }
 
-    let heads = required_claim_attr(node, "num_heads")?;
+    let heads = attributes.num_heads;
     let target = [
         shapes[0][0].as_static(),
         Some(heads),
@@ -607,27 +671,15 @@ fn validate_attention_bias_claim(
     Ok(())
 }
 
-fn require_fixed_claim_contract(node: &Node, ratio: usize) -> std::result::Result<(), String> {
-    if required_claim_attr(node, "head_dim")? != 512 {
+fn require_fixed_claim_contract(attributes: &CsaAttributes) -> std::result::Result<(), String> {
+    let ratio = attributes.compression_ratio;
+    if attributes.head_dim != 512 {
         return Err(format!("ratio-{ratio} requires head_dim=512"));
     }
-    let rope_dim = match node.attr("qk_rope_head_dim") {
-        Some(attribute) => attribute
-            .as_int()
-            .ok_or_else(|| "qk_rope_head_dim must be an integer".to_string())?,
-        None => 0,
-    };
-    if rope_dim != 64 {
+    if attributes.qk_rope_head_dim != 64 {
         return Err(format!("ratio-{ratio} requires qk_rope_head_dim=64"));
     }
     Ok(())
-}
-
-fn required_claim_attr(node: &Node, name: &str) -> std::result::Result<usize, String> {
-    node.attr(name)
-        .and_then(|attribute| attribute.as_int())
-        .and_then(|value| usize::try_from(value).ok())
-        .ok_or_else(|| format!("missing or invalid integer attribute '{name}'"))
 }
 
 fn require_claim_dtype(
@@ -2938,10 +2990,12 @@ impl Kernel for CompressedSparseAttentionKernel {
         require_dtype("Y", outputs[0].dtype, DataType::Float32)?;
 
         let expected_output = infer_output_shape_for_format(
-            inputs[0].shape,
-            inputs[1].shape,
-            inputs[2].shape,
-            inputs[3].shape,
+            [
+                inputs[0].shape,
+                inputs[1].shape,
+                inputs[2].shape,
+                inputs[3].shape,
+            ],
             self.num_heads,
             self.head_dim,
             self.qk_rope_head_dim,
@@ -3115,10 +3169,7 @@ pub fn infer_output_shape(
     head_dim: usize,
 ) -> Result<Vec<usize>> {
     infer_output_shape_for_format(
-        query,
-        cache,
-        indices,
-        head_sink,
+        [query, cache, indices, head_sink],
         num_heads,
         head_dim,
         0,
@@ -3127,10 +3178,7 @@ pub fn infer_output_shape(
 }
 
 fn infer_output_shape_for_format(
-    query: &[usize],
-    cache: &[usize],
-    indices: &[usize],
-    head_sink: &[usize],
+    [query, cache, indices, head_sink]: [&[usize]; 4],
     num_heads: usize,
     head_dim: usize,
     qk_rope_head_dim: usize,
@@ -3460,7 +3508,8 @@ fn error(message: impl Into<String>) -> EpError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::kernels::testutil::Owned;
+    use crate::block_dequant::{decode_e2m1, decode_e4m3fn, decode_e8m0_scale};
+    use crate::testutil::Owned;
     use nxrt_ir::{Attribute, Graph, NodeId, static_shape};
 
     fn kernel(
@@ -3985,10 +4034,7 @@ mod tests {
         assert!(message.contains("unrelated"));
     }
 
-    #[test]
-    fn claim_queries_parse_attributes_without_constructing_a_kernel() {
-        let mut graph = Graph::new();
-        let mut node = stateful_node(&mut graph, 128, 11, 3);
+    fn ratio128_f32_claim_metadata() -> (Vec<Shape>, Vec<DataType>) {
         let shapes = vec![
             static_shape([1, 1, 1, 512]),
             static_shape([1, 1, 512]),
@@ -4005,6 +4051,14 @@ mod tests {
         let mut dtypes = vec![DataType::Float32; 11];
         dtypes[8] = DataType::Int32;
         dtypes[9] = DataType::Int64;
+        (shapes, dtypes)
+    }
+
+    #[test]
+    fn claim_queries_parse_attributes_without_constructing_a_kernel() {
+        let mut graph = Graph::new();
+        let mut node = stateful_node(&mut graph, 128, 11, 3);
+        let (shapes, dtypes) = ratio128_f32_claim_metadata();
         let before = CSA_FACTORY_CREATES.with(std::cell::Cell::get);
         let reason =
             CompressedSparseAttentionFactory.unsupported_reason(&node, 1, &shapes, &dtypes);
@@ -4023,6 +4077,39 @@ mod tests {
             "{reason}"
         );
         assert_eq!(CSA_FACTORY_CREATES.with(std::cell::Cell::get), before + 1);
+    }
+
+    #[test]
+    fn claim_can_defer_an_unknown_bias_dtype_but_checks_a_known_bias() {
+        let mut graph = Graph::new();
+        let mut node = stateful_node(&mut graph, 128, 11, 3);
+        let (mut shapes, mut dtypes) = ratio128_f32_claim_metadata();
+        let mut slots = node.inputs().to_vec();
+        slots.resize(19, None);
+        let bias = graph.create_named_value("bias", DataType::Undefined, static_shape([]));
+        slots.push(Some(bias));
+        node.set_inputs(slots);
+        shapes.resize_with(20, Vec::new);
+        dtypes.resize(20, DataType::Undefined);
+        let attributes = CsaAttributes::parse(&node).unwrap();
+        let check = |dtypes: &[DataType], policy| {
+            attributes.validate_claim_inputs(&shapes, dtypes, policy, || Ok(()))
+        };
+        assert!(check(&dtypes, ClaimBiasDtype::AllowUndefined).is_ok());
+        let error = check(&dtypes, ClaimBiasDtype::RequireKnown).unwrap_err();
+        assert!(
+            error.contains("input 19 ('attention_bias') dtype Undefined"),
+            "{error}"
+        );
+
+        dtypes[19] = DataType::Bool;
+        let error = check(&dtypes, ClaimBiasDtype::AllowUndefined).unwrap_err();
+        assert!(
+            error.contains("input 19 ('attention_bias') dtype Bool"),
+            "{error}"
+        );
+        dtypes[19] = DataType::Float32;
+        assert!(check(&dtypes, ClaimBiasDtype::RequireKnown).is_ok());
     }
 
     #[test]
@@ -4107,7 +4194,7 @@ mod tests {
             packed.push(127);
             for code in codes.into_iter().cycle().take(dim) {
                 packed.push(code);
-                dense.push(super::super::block_dequant::decode_e4m3fn(code));
+                dense.push(decode_e4m3fn(code));
             }
         }
         let dense_cache = Owned::f32(&[1, 1, 2, dim], &dense);
@@ -4247,7 +4334,7 @@ mod tests {
                 for (nibble, &value) in pair.iter().enumerate() {
                     let normalized = (value / scale).clamp(-6.0, 6.0);
                     let (code, quantized) = (0u8..16)
-                        .map(|code| (code, super::super::block_dequant::decode_e2m1(code)))
+                        .map(|code| (code, decode_e2m1(code)))
                         .min_by(|(_, left), (_, right)| {
                             (normalized - *left)
                                 .abs()
@@ -4595,7 +4682,7 @@ mod tests {
 
         let mut observed_quantization_error = false;
         for block_start in (0..DIM - ROPE_DIM).step_by(FP8_E4M3_BLOCK_SIZE) {
-            let scale = super::super::block_dequant::decode_e8m0_scale(
+            let scale = decode_e8m0_scale(
                 expected_record[block_start / FP8_E4M3_BLOCK_SIZE * (FP8_E4M3_PACKED_BYTES + 1)],
             );
             let absolute_bound = 16.0 * scale;

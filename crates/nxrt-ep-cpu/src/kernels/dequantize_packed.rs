@@ -335,7 +335,7 @@ fn decode_lanes<const FORMAT: u8>(b: &[u8], values: &mut [f32]) {
                 if plane(&b[2..], j, 1, 1) == 1 { d } else { -d }
             }
             42 => fp16(b, 0) * (plane(&b[2..], j, 2, 1) - 1) as f32,
-            43 => super::block_dequant::decode_e4m3fn(b[j]),
+            43 => nxrt_ep_ops::block_dequant::decode_e4m3fn(b[j]),
             _ => unreachable!("checked packed format"),
         };
     }

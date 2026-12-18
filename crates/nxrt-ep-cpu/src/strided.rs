@@ -17,34 +17,8 @@
 //! negative strides — lie inside `[0, buffer_len)`. Callers that own the buffer
 //! (the session, Track D) MUST call it before handing a view to a kernel.
 
+pub(crate) use nxrt_ep_api::tensor::host::{elem_offset, next_index};
 use nxrt_ep_api::{EpError, Result};
-
-/// Advance a row-major multi-dimensional index in place.
-///
-/// Returns `true` if `index` now points at the next element, or `false` when
-/// the iteration space is exhausted (the index wrapped back to all-zero). A
-/// rank-0 (scalar) shape has exactly one element, so the first call returns
-/// `false`.
-pub fn next_index(shape: &[usize], index: &mut [usize]) -> bool {
-    for axis in (0..shape.len()).rev() {
-        index[axis] += 1;
-        if index[axis] < shape[axis] {
-            return true;
-        }
-        index[axis] = 0;
-    }
-    false
-}
-
-/// Element offset (in elements, may be negative) of `index` from the element
-/// origin, given `strides` in elements.
-pub fn elem_offset(strides: &[i64], index: &[usize]) -> isize {
-    let mut offset = 0i64;
-    for (stride, &i) in strides.iter().zip(index) {
-        offset += stride * i as i64;
-    }
-    offset as isize
-}
 
 /// The number of elements described by `shape`.
 pub fn numel(shape: &[usize]) -> usize {

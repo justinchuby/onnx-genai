@@ -2,11 +2,11 @@
 
 use std::sync::{Arc, Mutex};
 
+use nxrt_ep_api::tensor::host::{to_dense_f32, to_dense_i64};
 use nxrt_ep_api::{
     EpError, Kernel, KernelSizedOutput, Result, TensorMut, TensorView,
     resources::KernelExecutionContext,
 };
-use nxrt_ep_cpu::kernels::{to_dense_f32, to_dense_i64};
 use nxrt_ir::{DataType, Node};
 
 use super::{

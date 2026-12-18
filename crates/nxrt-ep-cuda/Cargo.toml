@@ -50,7 +50,6 @@ nxrt-ep-ops = { workspace = true }
 nxrt-virtual-memory = { workspace = true }
 nxrt-cuda-memory = { path = "../nxrt-cuda-memory", version = "=0.1.0-dev.8", default-features = false }
 nxrt-memory-governor = { workspace = true }
-nxrt-ep-cpu = { workspace = true }
 nxrt-optimizer = { workspace = true }
 nxrt-quantization = { workspace = true }
 thiserror = { workspace = true }
@@ -79,6 +78,7 @@ default-features = false
 features = ["std", "driver", "cublaslt", "cudnn", "nvrtc", "f16", "dynamic-loading"]
 
 [dev-dependencies]
+nxrt-ep-cpu = { workspace = true }
 nxrt-loader = { workspace = true }
 nxrt-quantization = { workspace = true, features = ["test-conformance"] }
 nxrt-einsum-conformance = { workspace = true }
