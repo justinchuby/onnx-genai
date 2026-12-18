@@ -125,6 +125,10 @@ jobs:
             cargo +nightly miri test --locked -p nxrt-ep-api --lib kernel::
           run_miri "nxrt-ep-api provider" \
             cargo +nightly miri test --locked -p nxrt-ep-api --lib provider::tests
+          run_miri "nxrt-ep-api raw Host retirement" \
+            env MIRIFLAGS="-Zmiri-strict-provenance" cargo +nightly miri test --locked \
+              -p nxrt-ep-api --lib -- \
+              --exact host_buffer::tests::release_raw_preserves_layout_and_backing_release_intent
           run_miri "nxrt-ep-api registry" \
             cargo +nightly miri test --locked -p nxrt-ep-api --lib registry::tests
           run_miri "nxrt-ep-api tensor" \

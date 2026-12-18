@@ -43,10 +43,12 @@ pub unsafe fn allocate(
 
 /// Release an ordinary raw Host buffer, or ignore a borrowed handle.
 /// Managed and binding-owned buffers are not handled by this helper.
+/// This consumes the handle even on error; do not retry the release.
 ///
 /// # Safety
-/// If the buffer is owned, it must have been allocated by this exact backing,
-/// and all work that could access it must have completed.
+/// For an owned buffer, the pointer must be the original live base pointer
+/// from this exact backing, with the size and alignment requested at allocation.
+/// All work that could access the buffer must have completed.
 pub unsafe fn release_raw(
     backing: &Arc<dyn DeviceAllocator>,
     device: DeviceId,
@@ -155,9 +157,12 @@ mod tests {
                 }
                 release_raw(&backing, device, buffer).unwrap();
             }
+            assert_eq!(recorder.releases.load(Ordering::Relaxed), 1);
+            assert_eq!(
+                recorder.backing_releases.load(Ordering::Relaxed),
+                usize::from(require_backing)
+            );
         }
-        assert_eq!(recorder.releases.load(Ordering::Relaxed), 1);
-        assert_eq!(recorder.backing_releases.load(Ordering::Relaxed), 1);
     }
 
     #[test]
