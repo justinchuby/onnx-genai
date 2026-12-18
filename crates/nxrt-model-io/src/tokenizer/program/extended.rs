@@ -12,6 +12,7 @@ pub(super) struct Extended {
     source: Arc<str>,
     model: Arc<Model>,
     pub decoder: Option<DecodeStage>,
+    pub(super) wordpiece_events: Option<Arc<crate::tokenizer::gguf::WordPieceEvents>>,
     pub added: AHashMap<u32, AddedToken>,
     names: HashMap<String, u32>,
     normalizers: Stages,
@@ -139,7 +140,22 @@ impl Extended {
                 format!("unsupported tokenizer version {version}; supply 1.0 or 2.0 JSON").into(),
             );
         }
+        let wordpiece = doc["model"]["type"] == "WordPiece";
         let model = Arc::new(Model::load(doc["model"].take())?);
+        let wordpiece_events = if let Some(policy) = doc.get("gguf_wordpiece") {
+            let Model::Packed { core, ids, .. } = model.as_ref() else {
+                return Err("gguf_wordpiece requires a packed WordPiece vocabulary; remove the conflicting model".into());
+            };
+            if !wordpiece || decoder.is_some() || !ids.is_empty() {
+                return Err("gguf_wordpiece requires dense WordPiece IDs and no separate decoder; restore the GGUF vocabulary".into());
+            }
+            Some(Arc::new(crate::tokenizer::gguf::WordPieceEvents::new(
+                core,
+                serde_json::from_value(policy.clone())?,
+            )?))
+        } else {
+            None
+        };
         // GGUF models can reproduce the vocabulary and merges from their
         // loaded facts. Only legacy layouts need the original sparse aliases.
         let source: Arc<str> = match model.as_ref() {
@@ -174,6 +190,9 @@ impl Extended {
             let id = if let Some(id) = model.token_to_id(name) {
                 id
             } else {
+                if wordpiece_events.is_some() {
+                    return Err(format!("GGUF WordPiece added token {name:?} has no vocabulary row; restore the complete token type inventory").into());
+                }
                 // Sparse model IDs are independent of the packed row count.
                 // Never let an addition shadow a declared model row.
                 if let Model::Packed { local, .. } = model.as_ref()
@@ -221,6 +240,7 @@ impl Extended {
         }
         Ok(Self {
             model,
+            wordpiece_events,
             decoder,
             source,
             added,

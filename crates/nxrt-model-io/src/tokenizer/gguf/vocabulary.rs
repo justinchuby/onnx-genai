@@ -1085,6 +1085,8 @@ fn load_wordpiece(facts: &Facts<'_>, origin: &str) -> Result<super::LoadedGgufTo
         pre_tokenizer: Value,
         post_processor: Value,
         decoder: Value,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        gguf_wordpiece: Option<crate::TokenEventDecodePolicy>,
         model: WordPieceModel<'a>,
     }
     let normalizer = json!({"type":"Sequence","normalizers":[
@@ -1098,26 +1100,26 @@ fn load_wordpiece(facts: &Facts<'_>, origin: &str) -> Result<super::LoadedGgufTo
             "behavior":"Isolated", "invert":false}),
     ];
     let clean_spaces = flag(facts, "tokenizer.ggml.clean_spaces", true)?;
-    let decoder = if uses_gguf_phantom_space {
+    let (decoder, gguf_wordpiece) = if uses_gguf_phantom_space {
         splits.push(json!({"type": "GgufWordStart"}));
-        let mut decoders = vec![
-            json!({"type":"Metaspace","replacement":"▁","prepend_scheme":"never"}),
-            json!({"type":"Fuse"}),
-        ];
-        if flag(facts, "tokenizer.ggml.add_space_prefix", false)? {
-            decoders.push(json!({"type":"Strip","content":" ","start":1,"stop":0}));
-        }
-        if clean_spaces {
-            // llama.cpp cleans punctuation and apostrophes after joining the pieces.
-            decoders.extend([
-                json!({"type":"Replace","pattern":{"Regex":" (?=[?!.,])"},"content":""}),
-                json!({"type":"Replace","pattern":{"String":" ' "},"content":"'"}),
-                json!({"type":"Replace","pattern":{"Regex":" '(?=s|m|re|ve)"},"content":"'"}),
-            ]);
-        }
-        json!({"type":"Sequence","decoders":decoders})
+        // Decode the original row kinds before filtering hidden tokens. A
+        // skipped BOS consumes the optional prefix even though it emits no bytes.
+        let policy = crate::TokenEventDecodePolicy {
+            token_types: types,
+            add_space_prefix: flag(facts, "tokenizer.ggml.add_space_prefix", false)?,
+            prepend_scheme: crate::TokenEventPrependScheme::Never,
+            add_bos: add_bos && cls_id.is_some(),
+            bos_token_id: cls_id.map(|id| id as u32),
+            add_eos: false,
+            eos_token_id: sep_id.map(|id| id as u32),
+            clean_spaces,
+        };
+        (Value::Null, Some(policy))
     } else {
-        json!({"type":"WordPiece","prefix":"##","cleanup":clean_spaces})
+        (
+            json!({"type":"WordPiece","prefix":"##","cleanup":clean_spaces}),
+            None,
+        )
     };
     let document = WordPieceDocument {
         version: "1.0",
@@ -1128,6 +1130,7 @@ fn load_wordpiece(facts: &Facts<'_>, origin: &str) -> Result<super::LoadedGgufTo
         pre_tokenizer: json!({"type":"Sequence","pretokenizers":splits}),
         post_processor,
         decoder,
+        gguf_wordpiece,
         model: WordPieceModel {
             kind: "WordPiece",
             unk_token,

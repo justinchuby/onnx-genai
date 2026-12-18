@@ -543,6 +543,58 @@ mod tests {
     }
 
     #[test]
+    fn wordpiece_normalization_preserves_literal_markers_in_non_normal_tokens() {
+        let tokens = ["<▁unk>", "▁a", "<▁x>", "<▁control>"];
+        let mut vocab = 8u32.to_le_bytes().to_vec();
+        vocab.extend((tokens.len() as u64).to_le_bytes());
+        for token in tokens {
+            vocab.extend(opened_wire::string(token));
+        }
+        let mut kinds = 5u32.to_le_bytes().to_vec();
+        kinds.extend((tokens.len() as u64).to_le_bytes());
+        for kind in [2i32, 1, 4, 3] {
+            kinds.extend(kind.to_le_bytes());
+        }
+        let facts = [
+            (
+                "tokenizer.ggml.model".into(),
+                8,
+                opened_wire::string("bert"),
+            ),
+            ("tokenizer.ggml.tokens".into(), 9, vocab),
+            ("tokenizer.ggml.add_space_prefix".into(), 7, vec![1]),
+            (
+                "tokenizer.ggml.bos_token_id".into(),
+                4,
+                3u32.to_le_bytes().to_vec(),
+            ),
+            ("tokenizer.ggml.token_type".into(), 9, kinds),
+            (
+                "tokenizer.ggml.unknown_token_id".into(),
+                4,
+                0u32.to_le_bytes().to_vec(),
+            ),
+        ];
+        let original = prepared_from_bytes(
+            &opened_wire::container(&facts, &[]),
+            TokenizerArtifactFormat::GgufVocabulary,
+        )
+        .tokenizer;
+        let json = serde_json::to_vec(original.inner()).unwrap();
+        let restored = Tokenizer::from_json_bytes(&json, "GGUF WordPiece").unwrap();
+        for tokenizer in [&original, &restored] {
+            assert_eq!(tokenizer.decode(&[1]).unwrap(), "a");
+            assert_eq!(tokenizer.decode(&[3, 1]).unwrap(), " a");
+            let ids = [0, 1, 2, 3];
+            assert_eq!(tokenizer.decode(&ids).unwrap(), " a<▁x>");
+            assert_eq!(
+                tokenizer.decode_with_special_tokens(&ids).unwrap(),
+                "<▁unk> a<▁x><▁control>"
+            );
+        }
+    }
+
+    #[test]
     fn wordpiece_normalization_uses_declared_flags_and_gguf_defaults() {
         let tokens = ["[UNK]", "▁e", "▁É", "▁E", "▁é", "▁ᄒ", "▁한", "▁i"];
         let mut vocab = 8u32.to_le_bytes().to_vec();
