@@ -359,45 +359,31 @@ MAIN_FUNCTION($0) {
         .replace("DISTANCE_FEATURES", &features.to_string())
 }
 
-// Store each tableau entry as a normalized FP32 significand's bits and a
-// separate signed exponent. Elimination needs the FP32 significand precision,
-// not the FP32 range: normalizing a pivot row can exceed that range even when
-// the inverse is representable. Zero has both words zero; infinity bits mark
-// an invalid intermediate. Headroom in the exponent keeps sums and differences
-// of up to three exponents and the normalization adjustment in signed int.
-fn normalize_inverse_entry(bits: &str, scale: &str, result: &str) -> String {
-    r#"
-    {
-      uint encoding = NORMALIZE_BITS;
-      uint magnitude = encoding & 0x7fffffffu;
-      int power = ucl::Convert<int>(magnitude >> 23u) - 127;
-      if (magnitude != 0u && magnitude < 0x00800000u) {
-        power = -126;
-        while (magnitude < 0x00800000u) {
-          magnitude <<= 1u;
-          power -= 1;
-        }
-      }
-      power += (NORMALIZE_SCALE);
-      int limit = 1 << 28;
-      if (magnitude == 0u) {
-        NORMALIZE_RESULT = ucl::Init<int2>(0);
-      } else if (magnitude >= 0x7f800000u || power < -limit || power > limit) {
-        NORMALIZE_RESULT = ucl::Init<int2>(0x7f800000, 0);
-      } else {
-        uint significand = (encoding & 0x80000000u) | 0x3f800000u | (magnitude & 0x007fffffu);
-        NORMALIZE_RESULT = ucl::Init<int2>(ucl::Reinterpret<uint, int>(significand), power);
-      }
-    }
-"#
-    .replace("NORMALIZE_BITS", bits)
-    .replace("NORMALIZE_SCALE", scale)
-    .replace("NORMALIZE_RESULT", result)
-}
+// A cell stores sign and a 31-bit unsigned significand (seven guard bits
+// beyond FP32) in one word and an extended exponent in the other. The
+// significand's leading bit is bit 30. Zero is 0; 1 marks an invalid cell.
+// Integer arithmetic avoids GPU floating-point contraction and flush-to-zero.
+const WIDE_INVALID: i32 = 1;
 
-fn read_inverse_entry(index: &str, name: &str) -> String {
+const ROUND_INVERSE_ENTRY: &str = r#"
+    if (remainder > halfway || (remainder == halfway && (significand & 1u) != 0u)) {
+      significand += 1u;
+    }
+    if (significand == 0x80000000u) {
+      significand >>= 1u;
+      power += 1;
+    }
+    int limit = 1 << 28;
+    if (power < -limit || power > limit) {
+      WIDE_RESULT = ucl::Init<int2>(WIDE_INVALID, 0);
+    } else {
+      WIDE_RESULT = ucl::Init<int2>(ucl::Reinterpret<uint, int>(sign | significand), power);
+    }
+"#;
+
+fn read_inverse_entry(port: &str, index: &str, name: &str) -> String {
     format!(
-        "int4 {name}_words = args.tableau.Read(0, 0, ({index}) / 2);\n\
+        "int4 {name}_words = args.{port}.Read(0, 0, ({index}) / 2);\n\
          int {name}_lane = 2 * (({index}) % 2);\n\
          int2 {name} = ucl::Init<int2>({name}_words[{name}_lane], {name}_words[{name}_lane + 1]);\n"
     )
@@ -418,8 +404,22 @@ const AUGMENT: &str = r#"
     } else if (col - args.order == row % args.order) {
       bits = 0x3f800000u;
     }
-    int2 entry;
-    NORMALIZE_ENTRY
+    int2 entry = ucl::Init<int2>(0);
+    uint magnitude = bits & 0x7fffffffu;
+    if (magnitude >= 0x7f800000u) {
+      entry.x = WIDE_INVALID;
+    } else if (magnitude != 0u) {
+      int power = ucl::Convert<int>(magnitude >> 23u) - 127;
+      if (magnitude < 0x00800000u) {
+        power = -126;
+        while (magnitude < 0x00800000u) {
+          magnitude <<= 1u;
+          power -= 1;
+        }
+      }
+      uint significand = 0x40000000u | ((magnitude & 0x007fffffu) << 7u);
+      entry = ucl::Init<int2>(ucl::Reinterpret<uint, int>((bits & 0x80000000u) | significand), power);
+    }
     result[2 * lane] = entry.x;
     result[2 * lane + 1] = entry.y;
   }
@@ -450,7 +450,7 @@ const SELECT_PIVOT: &str = r#"
       int at = base + row * width + args.step;
       READ_PIVOT
       uint magnitude = ucl::Reinterpret<int, uint>(entry.x) & 0x7fffffffu;
-      if (magnitude >= 0x7f800000u) {
+      if (entry.x == WIDE_INVALID) {
         pivot.z = 3;
         break;
       }
@@ -468,6 +468,140 @@ const SELECT_PIVOT: &str = r#"
 }
 "#;
 
+const NORMALIZE_PIVOT: &str = r#"
+  int4 result = ucl::Init<int4>(0);
+  for (int lane = 0; lane < 2; ++lane) {
+    int i = slice * 2 + lane;
+    if (i >= args.output.Channels() / 2) continue;
+    int width = 2 * args.order;
+    int batch = i / width;
+    int col = i % width;
+    int4 pivot = args.pivots.Read(0, 0, batch);
+    if (pivot.z != 0) continue;
+    if (col == args.step) {
+      result[2 * lane] = 0x40000000;
+      continue;
+    }
+    int at = (batch * args.order + pivot.x) * width + col;
+    READ_TOP
+    int2 value = top;
+    if (top.x != 0 && top.x != WIDE_INVALID) {
+      uint numerator = ucl::Reinterpret<int, uint>(top.x);
+      uint denominator = ucl::Reinterpret<int, uint>(pivot.y);
+      uint sign = (numerator ^ denominator) & 0x80000000u;
+      numerator &= 0x7fffffffu;
+      denominator &= 0x7fffffffu;
+      int power = top.y - pivot.w;
+      if (numerator < denominator) {
+        numerator <<= 1u;
+        power -= 1;
+      }
+      // Restoring division: one leading bit, 30 fractional bits, then round
+      // from the exact remainder. The remainder is below the 31-bit divisor.
+      uint significand = 1u;
+      uint remainder = numerator - denominator;
+      for (int bit = 0; bit < 30; ++bit) {
+        remainder <<= 1u;
+        significand <<= 1u;
+        if (remainder >= denominator) {
+          remainder -= denominator;
+          significand |= 1u;
+        }
+      }
+      remainder <<= 1u;
+      uint halfway = denominator;
+      ROUND_VALUE
+    }
+    result[2 * lane] = value.x;
+    result[2 * lane + 1] = value.y;
+  }
+  args.output.Write(result, 0, 0, slice);
+}
+"#;
+
+const PIVOT_PRODUCT: &str = r#"
+  {
+    uint a = ucl::Reinterpret<int, uint>(factor.x);
+    uint b = ucl::Reinterpret<int, uint>(top.x);
+    // Include the subtraction's sign here. Multiply the magnitudes exactly
+    // in two words using 16-bit limbs.
+    uint sign = ((a ^ b) & 0x80000000u) ^ 0x80000000u;
+    a &= 0x7fffffffu;
+    b &= 0x7fffffffu;
+    uint low = (a & 0xffffu) * (b & 0xffffu);
+    uint mid = (a >> 16u) * (b & 0xffffu) + (low >> 16u);
+    uint cross = (a & 0xffffu) * (b >> 16u) + (mid & 0xffffu);
+    uint high = (a >> 16u) * (b >> 16u) + (mid >> 16u) + (cross >> 16u);
+    low = (cross << 16u) | (low & 0xffffu);
+    uint shift = (high & 0x20000000u) == 0u ? 30u : 31u;
+    int power = factor.y + top.y + ucl::Convert<int>(shift) - 30;
+    uint significand = (high << (32u - shift)) | (low >> shift);
+    uint remainder = low & ((1u << shift) - 1u);
+    uint halfway = 1u << (shift - 1u);
+    ROUND_TERM
+  }
+"#;
+
+const ADD_UPDATE: &str = r#"
+  {
+    uint a = ucl::Reinterpret<int, uint>(value.x);
+    uint b = ucl::Reinterpret<int, uint>(term.x);
+    uint large = a & 0x7fffffffu;
+    uint small = b & 0x7fffffffu;
+    uint sign = a & 0x80000000u;
+    int power = value.y;
+    int delta = value.y - term.y;
+    if (delta < 0 || (delta == 0 && large < small)) {
+      large = b & 0x7fffffffu;
+      small = a & 0x7fffffffu;
+      sign = b & 0x80000000u;
+      power = term.y;
+      delta = -delta;
+    }
+    // Beyond 32 exponent steps the smaller term is strictly below half an
+    // ulp, including on the lower side of a power-of-two boundary.
+    if (delta > 32) {
+      value = ucl::Init<int2>(ucl::Reinterpret<uint, int>(sign | large), power);
+    } else {
+      uint small_high = small;
+      uint small_low = 0u;
+      if (delta == 32) {
+        small_high = 0u;
+        small_low = small;
+      } else if (delta != 0) {
+        uint shift = ucl::Convert<uint>(delta);
+        small_high = small >> shift;
+        small_low = small << (32u - shift);
+      }
+      uint significand;
+      uint remainder;
+      if (((a ^ b) & 0x80000000u) == 0u) {
+        significand = large + small_high;
+        remainder = small_low;
+        if (significand >= 0x80000000u) {
+          remainder = (significand << 31u) | (remainder >> 1u) | (remainder & 1u);
+          significand >>= 1u;
+          power += 1;
+        }
+      } else {
+        significand = large - small_high - (small_low == 0u ? 0u : 1u);
+        remainder = 0u - small_low;
+      }
+      if ((significand | remainder) == 0u) {
+        value = ucl::Init<int2>(0);
+      } else {
+        while (significand < 0x40000000u) {
+          significand = (significand << 1u) | (remainder >> 31u);
+          remainder <<= 1u;
+          power -= 1;
+        }
+        uint halfway = 0x80000000u;
+        ROUND_VALUE
+      }
+    }
+  }
+"#;
+
 const ELIMINATE: &str = r#"
   int4 result = ucl::Init<int4>(0);
   for (int lane = 0; lane < 2; ++lane) {
@@ -479,52 +613,28 @@ const ELIMINATE: &str = r#"
     int batch = i / (width * args.order);
     int4 pivot = args.pivots.Read(0, 0, batch);
     if (pivot.z != 0) continue;
-    if (column == args.step) {
-      if (row == args.step) result[2 * lane] = 0x3f800000;
-      continue;
-    }
-    int base = batch * width * args.order;
-    int top_at = base + pivot.x * width + column;
+    int top_at = batch * width + column;
     READ_TOP
-    float top_mantissa = ucl::Reinterpret<int, float>(top.x);
-    float diagonal = ucl::Reinterpret<int, float>(pivot.y);
-    int2 value;
-    if (row == args.step) {
-      if (top.x == 0x7f800000) {
-        value = top;
-      } else {
-        float quotient = top_mantissa / diagonal;
-        NORMALIZE_QUOTIENT
-      }
-    } else {
+    int2 value = top;
+    if (row != args.step) {
+      if (column == args.step) continue;
       if (row == pivot.x) row = args.step;
-      int start = base + row * width;
+      int start = (batch * args.order + row) * width;
       int at = start + column;
       READ_VALUE
       value = current;
       at = start + args.step;
       READ_FACTOR
       if (factor.x != 0 && top.x != 0) {
-        if (value.x == 0x7f800000 || factor.x == 0x7f800000 || top.x == 0x7f800000) {
-          value = ucl::Init<int2>(0x7f800000, 0);
+        if (value.x == WIDE_INVALID || factor.x == WIDE_INVALID || top.x == WIDE_INVALID) {
+          value = ucl::Init<int2>(WIDE_INVALID, 0);
         } else {
-          float product = (ucl::Reinterpret<int, float>(factor.x) / diagonal) * top_mantissa;
           int2 term;
-          NORMALIZE_PRODUCT
-          if (term.x == 0x7f800000) {
+          PIVOT_PRODUCT
+          if (term.x == WIDE_INVALID || value.x == 0) {
             value = term;
-          } else if (value.x == 0 || term.y - value.y > 25) {
-            value.x = ucl::Reinterpret<uint, int>(ucl::Reinterpret<int, uint>(term.x) ^ 0x80000000u);
-            value.y = term.y;
-          } else if (value.y - term.y <= 25) {
-            // Align normalized significands. Beyond 25 exponent steps the
-            // smaller term is strictly below half an ulp, even below 1.0.
-            int scale = max(value.y, term.y);
-            uint left_shift = ucl::Convert<uint>(127 + value.y - scale) << 23u;
-            uint right_shift = ucl::Convert<uint>(127 + term.y - scale) << 23u;
-            float left = ucl::Reinterpret<int, float>(value.x) * ucl::Reinterpret<uint, float>(left_shift);
-            float right = ucl::Reinterpret<int, float>(term.x) * ucl::Reinterpret<uint, float>(right_shift);
-            NORMALIZE_DIFFERENCE
+          } else {
+            ADD_UPDATE
           }
         }
       }
@@ -546,21 +656,21 @@ const EXTRACT: &str = r#"
     if (entry.x == 0) continue;
     uint bits = ucl::Reinterpret<int, uint>(entry.x);
     uint sign = bits & 0x80000000u;
-    uint fraction = bits & 0x007fffffu;
     uint encoded = sign;
-    if (entry.x == 0x7f800000 || entry.y > 127) {
+    if (entry.x == WIDE_INVALID || entry.y > 127) {
       encoded |= 0x7f800000u;
-    } else if (entry.y >= -126) {
-      encoded |= (ucl::Convert<uint>(entry.y + 127) << 23u) | fraction;
     } else if (entry.y >= -150) {
-      // Round the subnormal payload explicitly so the device cannot flush it.
-      uint shift = ucl::Convert<uint>(-126 - entry.y);
-      uint significand = fraction | 0x00800000u;
+      // Round once to IEEE FP32, including subnormal results. For a normal
+      // result, adding the rounded significand includes the hidden bit and
+      // carries into the exponent (or infinity) when rounding overflows.
+      uint shift = ucl::Convert<uint>(7 + max(0, -126 - entry.y));
+      uint significand = bits & 0x7fffffffu;
       uint rounded = significand >> shift;
       uint halfway = 1u << (shift - 1u);
       uint remainder = significand & ((1u << shift) - 1u);
       if (remainder > halfway || (remainder == halfway && (rounded & 1u) != 0u)) rounded += 1u;
-      encoded |= rounded;
+      uint exponent = entry.y >= -126 ? ucl::Convert<uint>(entry.y + 126) << 23u : 0u;
+      encoded |= exponent + rounded;
     }
     result[lane] = ucl::Reinterpret<uint, int>(encoded);
   }
@@ -588,57 +698,58 @@ fn compile_inverse(
     let matrix = [1, 1, 1, elements];
     let tableau_words = 4 * elements;
     let tableau_shape = [1, 1, 1, tableau_words];
+    let normalized_words = 4 * batch * order;
+    let normalized_shape = [1, 1, 1, normalized_words];
     let pivot_shape = [1, 1, 1, 4 * batch];
     let status_shape = [1, 1, 1, batch];
     let matrix_grid = builder::word_grid(elements as usize);
     let tableau_grid = builder::word_grid(tableau_words as usize);
+    let normalized_grid = builder::word_grid(normalized_words as usize);
     let pivot_grid = builder::word_grid((4 * batch) as usize);
     let status_grid = builder::word_grid(batch as usize);
     let program = |grid, parts: &[&str], step: i32| {
         flat_program(grid, parts)
             .replace("args.order", &order.to_string())
             .replace("args.step", &step.to_string())
+            .replace("WIDE_INVALID", &WIDE_INVALID.to_string())
     };
-    let augment = AUGMENT.replace(
-        "NORMALIZE_ENTRY",
-        &normalize_inverse_entry("bits", "0", "entry"),
-    );
-    let select_pivot = SELECT_PIVOT.replace("READ_PIVOT", &read_inverse_entry("at", "entry"));
+    let select_pivot =
+        SELECT_PIVOT.replace("READ_PIVOT", &read_inverse_entry("tableau", "at", "entry"));
+    let round_value = ROUND_INVERSE_ENTRY.replace("WIDE_RESULT", "value");
+    let normalize = NORMALIZE_PIVOT
+        .replace("READ_TOP", &read_inverse_entry("tableau", "at", "top"))
+        .replace("ROUND_VALUE", &round_value);
     let eliminate = ELIMINATE
-        .replace("READ_TOP", &read_inverse_entry("top_at", "top"))
-        .replace("READ_VALUE", &read_inverse_entry("at", "current"))
-        .replace("READ_FACTOR", &read_inverse_entry("at", "factor"))
         .replace(
-            "NORMALIZE_QUOTIENT",
-            &normalize_inverse_entry(
-                "ucl::Reinterpret<float, uint>(quotient)",
-                "top.y - pivot.w",
-                "value",
+            "READ_TOP",
+            &read_inverse_entry("normalized", "top_at", "top"),
+        )
+        .replace(
+            "READ_VALUE",
+            &read_inverse_entry("tableau", "at", "current"),
+        )
+        .replace(
+            "READ_FACTOR",
+            &read_inverse_entry("tableau", "at", "factor"),
+        )
+        .replace(
+            "PIVOT_PRODUCT",
+            &PIVOT_PRODUCT.replace(
+                "ROUND_TERM",
+                &ROUND_INVERSE_ENTRY.replace("WIDE_RESULT", "term"),
             ),
         )
         .replace(
-            "NORMALIZE_PRODUCT",
-            &normalize_inverse_entry(
-                "ucl::Reinterpret<float, uint>(product)",
-                "factor.y - pivot.w + top.y",
-                "term",
-            ),
-        )
-        .replace(
-            "NORMALIZE_DIFFERENCE",
-            &normalize_inverse_entry(
-                "ucl::Reinterpret<float, uint>(left - right)",
-                "scale",
-                "value",
-            ),
+            "ADD_UPDATE",
+            &ADD_UPDATE.replace("ROUND_VALUE", &round_value),
         );
-    let extract = EXTRACT.replace("READ_RESULT", &read_inverse_entry("at", "entry"));
+    let extract = EXTRACT.replace("READ_RESULT", &read_inverse_entry("tableau", "at", "entry"));
     let input = builder.word_input(matrix)?;
     let mut tableau = builder.named_word_shader(
         [(c"matrix", input)],
         tableau_shape,
         Some(tableau_grid),
-        &program(tableau_grid, &[&augment], 0),
+        &program(tableau_grid, &[AUGMENT], 0),
     )?;
     let mut previous = None;
     for step in 0..order {
@@ -656,8 +767,18 @@ fn compile_inverse(
             Some(pivot_grid),
             &program(pivot_grid, &[initial, &select_pivot], step),
         )?;
-        tableau = builder.named_word_shader(
+        let normalized = builder.named_word_shader(
             [(c"tableau", tableau), (c"pivots", pivot)],
+            normalized_shape,
+            Some(normalized_grid),
+            &program(normalized_grid, &[&normalize], step),
+        )?;
+        tableau = builder.named_word_shader(
+            [
+                (c"tableau", tableau),
+                (c"pivots", pivot),
+                (c"normalized", normalized),
+            ],
             tableau_shape,
             Some(tableau_grid),
             &program(tableau_grid, &[&eliminate], step),

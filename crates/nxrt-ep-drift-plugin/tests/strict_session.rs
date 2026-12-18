@@ -8474,6 +8474,55 @@ fn check_cdist_and_inverse(
             "Inverse must not overflow on a finite representable result with s=2^{exponent}"
         );
     }
+    let input = [
+        [
+            0x0080_0000,
+            0x8000_1000,
+            0x8000_1000,
+            0x8000_1000,
+            0x817f_fffd,
+        ],
+        [0, 0x0080_0000, 0, 0, 0x8000_0a00],
+        [0, 0, 0x0080_0000, 0, 0x8000_0a00],
+        [0, 0, 0, 0x0080_0000, 0x8000_0c00],
+        [0, 0, 0, 0, 0x0080_0000],
+    ];
+    let expected = [
+        [
+            0x7e80_0000,
+            0x7900_0000,
+            0x7900_0000,
+            0x7900_0000,
+            0x7f7f_ffff,
+        ],
+        [0, 0x7e80_0000, 0, 0, 0x78a0_0000],
+        [0, 0, 0x7e80_0000, 0, 0x78a0_0000],
+        [0, 0, 0, 0x7e80_0000, 0x78c0_0000],
+        [0, 0, 0, 0, 0x7e80_0000],
+    ];
+    let mut input = input.map(|row| row.map(f32::from_bits));
+    let x = Tensor::from_f32(&[1, 5, 5], input.as_flattened())?;
+    let outputs = session
+        .run(&[("x", &x)])
+        .context("invert the triangular matrix with an exact FP32 maximum entry")?;
+    assert_eq!(
+        outputs[0]
+            .to_vec_f32()
+            .into_iter()
+            .map(f32::to_bits)
+            .collect::<Vec<_>>(),
+        expected.as_flattened(),
+    );
+    // One input ULP raises the exact top-right inverse entry to 2^128.
+    input[0][4] = f32::from_bits(0x817f_fffe);
+    let x = Tensor::from_f32(&[1, 5, 5], input.as_flattened())?;
+    let error = session.run(&[("x", &x)]).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("batch matrix 0: inverse is outside finite FP32 range"),
+        "{error}"
+    );
     for (bad, reason) in [
         ([1., 2., 2., 4.], "singular matrix"),
         ([f32::INFINITY, 0., 0., 1.], "nonfinite input"),
