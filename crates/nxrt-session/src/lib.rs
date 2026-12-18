@@ -1828,12 +1828,51 @@ fn select_execution_provider(
             device_type: DeviceType::Cuda,
             index,
         } => cuda_execution_provider(*index),
+        #[cfg(target_os = "linux")]
+        DevicePreference::Explicit {
+            device_type: DeviceType::Rocm,
+            index,
+        } => amdgpu_plugin_provider(*index),
         DevicePreference::Explicit { device_type, index } => {
             Err(SessionError::ExecutionProviderUnavailable(format!(
                 "{device_type:?}:{index} is not implemented by nxrt-session"
             )))
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+fn amdgpu_plugin_provider(
+    index: u32,
+) -> Result<std::sync::Arc<dyn nxrt_ep_api::ExecutionProvider>> {
+    use nxrt_ep_api::abi::amdgpu_plugin::{
+        AMDGPU_ORDINAL_OPTION, AMDGPU_PROVIDER_NAME, discover_amdgpu_plugin_library,
+    };
+    use nxrt_ep_api::abi::{
+        PluginDeviceEnumeration, PluginDeviceFactory, PluginDeviceGeometry, PluginSessionOptions,
+        StrictDevicePluginSpec,
+    };
+
+    let library = discover_amdgpu_plugin_library()?;
+    let options = PluginSessionOptions::new([(
+        format!("nxrt.pre_factory.{AMDGPU_ORDINAL_OPTION}"),
+        index.to_string(),
+    )])?;
+    // SAFETY: Explicit ROCm selection loads the trusted first-party image from
+    // the installation, whose HIP transfers and kernels complete synchronously.
+    let spec = unsafe {
+        StrictDevicePluginSpec::new(
+            library,
+            None,
+            AMDGPU_PROVIDER_NAME,
+            DeviceType::Rocm,
+            options,
+            PluginDeviceFactory::Standard(PluginDeviceEnumeration::Plugin),
+            PluginDeviceGeometry::Static,
+        )
+    }?;
+    let provider = PluginExecutionProvider::new(spec, session_build::auto_detect_cpu_ep()?)?;
+    Ok(std::sync::Arc::new(provider))
 }
 
 /// Dynamically discover and wrap `nxrt-ep-cuda-plugin` as an

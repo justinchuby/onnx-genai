@@ -32,6 +32,22 @@ Legacy plugins and C test fixtures that do not export `nxrt_ep_query_extensions_
 2. Registered search roots (`set_cuda_plugin_search_paths`, e.g. installed Python wheel roots).
 3. Sibling of `current_exe()` (covers `target/{debug,release}` and colocated binary distributions).
 
+### Runtime discovery for the AMD GPU plugin
+
+On Linux, build `nxrt-ep-amdgpu-plugin` and install
+`libnxrt_ep_amdgpu_plugin.so` beside the application. Explicit `Rocm` device
+selection in `SessionBuilder` opens this image through the standard dynamic
+plugin loader. The factory binds the selected HIP ordinal and uses the same
+HIP stream for the shared device allocator, copies, and MIGraphX execution.
+ROCm must be installed under `/opt/rocm`; the runtime does not link the AMD
+provider or ROCm libraries.
+
+The initial AMD GPU plugin accepts contiguous, rank-2 FP32 `MatMul` at ONNX
+opset 29 only. It uses the strict Device profile: unsupported graphs fail to
+load instead of running on the CPU. `Session::run` stages host
+boundaries explicitly; compatible resident plugin invocations can feed a
+device result directly into a later invocation.
+
 ## 2. Shape Specialization & One-Model-For-All-EPs Rule
 
 **Portable ONNX graphs and inference metadata remain symbolic and EP-agnostic; static-shape specialization is an EP compile-time responsibility, never a universal model constraint.**

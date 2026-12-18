@@ -2712,6 +2712,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "nxrt-ep-amdgpu-plugin"
+version = "0.1.0-dev.8"
+dependencies = [
+ "nxrt-ep-amdgpu",
+ "nxrt-ep-api",
+ "nxrt-ep-plugin",
+]
+
+[[package]]
 name = "nxrt-ep-api"
 version = "0.1.0-dev.8"
 dependencies = [

@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use nxrt_ep_amdgpu::AmdGpuExecutionProvider;
+use nxrt_ep_amdgpu::{AmdGpuExecutionProvider, ONNX_OPSET};
 use nxrt_ep_api::{DevicePtr, DevicePtrMut, ExecutionProvider, KernelMatch, TensorMut, TensorView};
 use nxrt_ir::{DataType, DeviceType, Node, NodeId, TensorLayout, ValueId};
 
@@ -43,15 +43,27 @@ fn matmul_binds_caller_owned_device_output() {
     let layouts = [TensorLayout::contiguous(), TensorLayout::contiguous()];
     let symbolic = shapes.map(|shape| shape.map(Into::into).to_vec());
     assert!(matches!(
-        provider.supports_op(&node, 13, &symbolic, &[DataType::Float32; 2], &layouts),
+        provider.supports_op(
+            &node,
+            ONNX_OPSET,
+            &symbolic,
+            &[DataType::Float32; 2],
+            &layouts
+        ),
         KernelMatch::Supported { .. }
     ));
     assert!(matches!(
-        provider.supports_op(&node, 13, &symbolic, &[DataType::Int32; 2], &layouts),
+        provider.supports_op(
+            &node,
+            ONNX_OPSET,
+            &symbolic,
+            &[DataType::Int32; 2],
+            &layouts
+        ),
         KernelMatch::Unsupported { .. }
     ));
     let kernel = provider
-        .get_kernel(&node, &shapes.map(Vec::from), 13)
+        .get_kernel(&node, &shapes.map(Vec::from), ONNX_OPSET)
         .unwrap();
     let input = |values: &[f32]| {
         let host = bytes(values);

@@ -38,6 +38,12 @@ impl AmdGpuExecutionProvider {
         })
     }
 
+    /// Opaque HIP stream handle borrowed for the lifetime of this provider.
+    #[doc(hidden)]
+    pub fn native_stream_handle(&self) -> *mut c_void {
+        self.hip.stream()
+    }
+
     fn check_device(&self, buffer: &DeviceBuffer) -> Result<()> {
         if buffer.device() != self.device {
             return Err(EpError::KernelFailed(format!(
