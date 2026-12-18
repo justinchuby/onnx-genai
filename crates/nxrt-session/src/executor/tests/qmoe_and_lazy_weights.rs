@@ -6398,19 +6398,6 @@ fn child_executor_reuses_a_signature_after_an_intervening_signature() {
 }
 
 #[test]
-fn session_child_hook_retains_capture_diagnostic_policy() {
-    let mut child = unary_child("session-child-policy");
-    child.compiler = session_build::child_compiler(
-        crate::SessionRuntimePolicy::default().with_log_growing_symbols(true),
-    );
-    let input = Tensor::from_f32(&[2], &[-2.0, 3.0]).unwrap();
-    let outputs = child.run(&[&input], &HashMap::new()).unwrap();
-
-    assert_eq!(outputs[0].to_vec_f32(), vec![0.0, 3.0]);
-    assert!(child.compiled[0].exec.log_growing_symbols);
-}
-
-#[test]
 fn child_executor_keeps_cached_plan_after_injected_compiler_declines_new_shape() {
     let mut child = unary_child("injected-compiler");
     let compiler = child.compiler.clone();

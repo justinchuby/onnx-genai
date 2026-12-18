@@ -2303,6 +2303,32 @@ fn inplace_capture_if_graph() -> Graph {
     graph
 }
 
+#[test]
+fn session_child_hook_retains_capture_diagnostic_policy() {
+    let mut session = crate::SessionBuilder::new()
+        .model_graph(inplace_capture_if_graph(), Arc::new(WeightStore::new()))
+        .execution_provider(auto_detect_cpu_ep().unwrap())
+        .option("optimization", "none")
+        .runtime_policy(crate::SessionRuntimePolicy::default().with_log_growing_symbols(true))
+        .build()
+        .unwrap();
+    assert!(session.exec.core().log_growing_symbols);
+
+    let inputs = Tensor::from_f32(&[4], &[-2.0, -0.5, 0.5, 2.0]).unwrap();
+    for branch in [1, 0, 1] {
+        let cond = Tensor::from_raw(DataType::Bool, vec![1], &[branch]).unwrap();
+        let outputs = session.run(&[("x", &inputs), ("cond", &cond)]).unwrap();
+        assert_eq!(outputs[0].to_vec_f32(), vec![0.0, 0.0, 0.5, 2.0]);
+    }
+
+    let children = &session.exec.core().subgraph_execs;
+    assert_eq!(children.len(), 2);
+    for child in children.values() {
+        assert_eq!(child.stats().builds, 1);
+        assert!(child.compiled[0].exec.log_growing_symbols);
+    }
+}
+
 /// Regression (issue #85): a value captured by an `If`/`Loop`/`Scan` body must
 /// never be aliased away by an earlier in-place op, even though the capture is
 /// implicit (by name) and absent from every plan node's formal `inputs`. Asserts
