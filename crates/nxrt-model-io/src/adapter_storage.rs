@@ -1,6 +1,12 @@
-use anyhow::Context;
+use anyhow::{Context, ensure};
 use nxrt_ir::DataType;
 use nxrt_metadata::{AdapterArtifact, AdapterFactorStorage};
+
+/// One ordinary adapter pair normalized to canonical F32.
+pub struct DecodedPair {
+    pub a: Vec<f32>,
+    pub b: Vec<f32>,
+}
 
 /// Admitted saved factor storage; all portable arithmetic remains F32.
 #[derive(Clone, Copy)]
@@ -22,7 +28,7 @@ impl ScalarFactorStorage {
         }
     }
 
-    pub fn dtype(self) -> DataType {
+    pub(crate) fn dtype(self) -> DataType {
         match self {
             Self::F32 => DataType::Float32,
             Self::F16 => DataType::Float16,
@@ -37,15 +43,35 @@ impl ScalarFactorStorage {
         }
     }
     #[inline]
-    pub fn width(self) -> usize {
+    pub(crate) fn width(self) -> usize {
         match self {
             Self::F32 => 4,
             Self::F16 | Self::Bf16 => 2,
         }
     }
-    /// Widen one little-endian scalar without changing its numeric policy.
+    pub(crate) fn decode_finite(self, bytes: &[u8]) -> anyhow::Result<Vec<f32>> {
+        ensure!(
+            bytes.len().is_multiple_of(self.width()),
+            "saved {:?} factor span is incomplete; export whole little-endian values",
+            self.dtype()
+        );
+        let mut factor = Vec::new();
+        factor.try_reserve_exact(bytes.len() / self.width())
+            .context("allocate already-admitted F32 adapter factor; release Host memory or reduce rank/features")?;
+        for bytes in bytes.chunks_exact(self.width()) {
+            let value = self.decode(bytes)?;
+            ensure!(
+                value.is_finite(),
+                "factor contains nonfinite {:?} saved values after F32 normalization; export finite ordinary LoRA factors",
+                self.dtype()
+            );
+            factor.push(value);
+        }
+        Ok(factor)
+    }
+
     #[inline]
-    pub fn decode(self, bytes: &[u8]) -> anyhow::Result<f32> {
+    fn decode(self, bytes: &[u8]) -> anyhow::Result<f32> {
         Ok(match self {
             Self::F32 => f32::from_le_bytes(
                 bytes

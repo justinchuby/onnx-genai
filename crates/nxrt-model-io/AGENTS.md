@@ -4,7 +4,7 @@ Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separatio
 
 ## Owns
 - Backend-neutral model asset discovery, config/tokenizer/chat-template loading, decoder I/O role contracts, and source format inspection, including bounded GGUF group inspection of caller-opened members.
-- GGUF LoRA metadata, header inspection, and normalization of exact saved factors using the shared loader and quantization codecs. The caller authorizes the source, supplies memory admission, and binds factors to a model.
+- GGUF and PEFT LoRA configuration, header inspection, and normalization of exact saved factors using the shared loader and quantization codecs. The caller authorizes the source, supplies memory admission, and binds factors to a model.
 
 ## Does not own
 - Model execution, decode loops, KV cache management, or HTTP serving.

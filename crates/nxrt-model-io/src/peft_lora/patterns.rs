@@ -1,5 +1,4 @@
 //! Bounded common subset of Python PEFT suffix expressions, not model discovery.
-use super::{MemoryGovernor, MemoryLease};
 use anyhow::{Context, ensure};
 use regex_syntax::ast::{self, Ast};
 use serde_json::Value;
@@ -7,24 +6,24 @@ use serde_json::Value;
 const PROGRAM_BYTES: usize = 64 * 1024;
 const KEY_BYTES: usize = 4096;
 
-pub(super) struct Patterns<'a, T> {
-    entries: Vec<Entry<'a, T>>,
-    _lease: Option<MemoryLease>,
+pub(super) struct Patterns<'a, T, L> {
+    entries: Vec<Entry<'a, T, L>>,
+    _lease: Option<L>,
 }
 
-struct Entry<'a, T> {
+struct Entry<'a, T, L> {
     key: &'a str,
     expression: regex::bytes::Regex,
     value: T,
     // Drop compiled storage before releasing its opaque bounded allocation grant.
-    _lease: MemoryLease,
+    _lease: L,
 }
 
-impl<'a, T: Copy> Patterns<'a, T> {
+impl<'a, T: Copy, L> Patterns<'a, T, L> {
     pub(super) fn parse(
         value: Option<&'a Value>,
         field: &str,
-        authority: &dyn MemoryGovernor,
+        admit: &impl Fn(u64) -> anyhow::Result<L>,
         parse_value: impl Fn(&Value) -> Option<T>,
     ) -> anyhow::Result<Self> {
         let Some(value) = value else {
@@ -38,12 +37,12 @@ impl<'a, T: Copy> Patterns<'a, T> {
         })?;
         let bytes = map
             .len()
-            .checked_mul(std::mem::size_of::<Entry<'a, T>>())
+            .checked_mul(std::mem::size_of::<Entry<'a, T, L>>())
             .context("PEFT pattern descriptor budget overflow")?;
         let lease = if map.is_empty() {
             None
         } else {
-            Some(reserve(authority, bytes)?)
+            Some(reserve(admit, bytes)?)
         };
         let mut entries = Vec::new();
         entries
@@ -70,7 +69,7 @@ impl<'a, T: Copy> Patterns<'a, T> {
                 .checked_mul(8)
                 .and_then(|n| key.len().checked_mul(256).and_then(|k| n.checked_add(k)))
                 .context("PEFT regex compilation budget overflow")?;
-            let grant = reserve(authority, budget).with_context(|| format!(
+            let grant = reserve(admit, budget).with_context(|| format!(
                 "admit PEFT {field} key {key:?}; simplify the rule set or increase host capacity"
             ))?;
             let ast = ast::parse::ParserBuilder::new()
@@ -125,14 +124,8 @@ impl<'a, T: Copy> Patterns<'a, T> {
     }
 }
 
-fn reserve(authority: &dyn MemoryGovernor, bytes: usize) -> anyhow::Result<MemoryLease> {
-    authority
-        .reserve(
-            nxrt_memory_api::Tier::Host,
-            u64::try_from(bytes)?,
-            super::super::Holder::CpuDerivedWeights.role(),
-            super::super::Holder::CpuDerivedWeights.id(),
-        )
+fn reserve<L>(admit: &impl Fn(u64) -> anyhow::Result<L>, bytes: usize) -> anyhow::Result<L> {
+    admit(u64::try_from(bytes)?)
         .context("reserve bounded PEFT pattern memory; simplify patterns or increase host capacity")
 }
 

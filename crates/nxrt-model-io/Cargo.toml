@@ -22,6 +22,8 @@ minijinja-contrib = { workspace = true, features = ["pycompat"] }
 nxrt-metadata = { workspace = true }
 nxrt-loader = { workspace = true }
 nxrt-quantization = { workspace = true }
+regex = "1.12"
+regex-syntax = "0.8.11"
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }

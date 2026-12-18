@@ -78,8 +78,10 @@ Pattern compilation and retained regex storage are admitted against the host
 memory governor before allocation; large rule sets can require additional
 capacity even when their saved factors are small.
 
-Loading reuses the strict SafeTensors parser already used by the native ONNX
-weight loader. File/config parsing staging and normalized factor buffers use
+Header-only discovery and factor loading share the configuration, pattern, and
+saved storage checks in `nxrt-model-io` and the native ONNX loader's strict
+SafeTensors parser. The engine retains source authorization, cache identity,
+and target binding. File/config parsing staging and normalized factor buffers use
 the model's existing host memory authority before allocating factor vectors.
 Live factor leases charge four bytes per normalized element even for two-byte
 source storage. Binary normalizers transfer that backing into the live cache

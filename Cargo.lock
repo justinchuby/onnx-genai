@@ -3125,6 +3125,8 @@ dependencies = [
  "onnx-model-package",
  "onnx-std",
  "prost",
+ "regex",
+ "regex-syntax",
  "serde",
  "serde_json",
  "serde_yaml",

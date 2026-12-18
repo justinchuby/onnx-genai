@@ -106,6 +106,16 @@ pub struct KeyedTensorMetadata {
     pub bytes: usize,
 }
 
+/// Return the end of the SafeTensors framing prefix and header. Only the
+/// first eight bytes are needed; validate the header and actual ranges separately.
+pub fn safetensors_header_end(bytes: &[u8]) -> Result<usize, LoaderError> {
+    safetensors::header_end(bytes).map_err(|detail| {
+        LoaderError::GraphBuild(format!(
+            "{detail}; restore a complete container with a valid SafeTensors header length"
+        ))
+    })
+}
+
 /// Inspect only a SafeTensors length prefix and complete JSON header, checking
 /// all ranges against the opened source's actual total length. The caller owns
 /// and admits header parsing storage; no tensor payload is read or allocated.

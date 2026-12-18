@@ -7,11 +7,12 @@ mod gguf_byte_bpe;
 pub mod gguf_inspection;
 pub mod gguf_lora;
 mod gguf_sentencepiece;
+pub mod peft_lora;
 pub mod token_event_decode;
 pub mod tokenizer;
 pub mod tokenizer_asset;
 pub mod tokenizer_model;
-pub use adapter_storage::ScalarFactorStorage;
+pub use adapter_storage::{DecodedPair, ScalarFactorStorage};
 pub use chat_template::{
     ChatMessage, ChatRole, ChatTemplate, TemplateAssistantBlock, TemplateContent,
     TemplateContentBlocks, TemplateContentPart, TemplateFunction, TemplateFunctionCall,
