@@ -98,8 +98,8 @@ impl WorkflowRuntime {
         // still hand back a device-resident value. Materialize it to host with a
         // standalone device→host copy (the interpreter's host-policy boundaries
         // — branch predicates, adapters, emit — need host bytes).
-        value
-            .to_host_from_cuda(device_id)
+        // SAFETY: the value is a completed output on the resolved device.
+        unsafe { super::device_transfer::materialize_cuda_on_host(value, device_id) }
             .with_context(|| format!("failed to materialize CUDA device {device_id} value to host"))
     }
 
@@ -124,9 +124,12 @@ impl WorkflowRuntime {
             island.materialize_host(value)?
         } else {
             // Native backend: no islands; standalone device→host copy.
-            value.to_host_from_cuda(device_id).with_context(|| {
-                format!("failed to materialize CUDA device {device_id} value '{name}' to host")
-            })?
+            // SAFETY: the native component has published this output on its
+            // owning device. The owner remains live through the download.
+            unsafe { super::device_transfer::materialize_cuda_on_host(value, device_id) }
+                .with_context(|| {
+                    format!("failed to materialize CUDA device {device_id} value '{name}' to host")
+                })?
         };
         values.insert(name.to_string(), host);
         Ok(())

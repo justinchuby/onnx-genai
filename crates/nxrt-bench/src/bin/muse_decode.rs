@@ -295,7 +295,7 @@ fn generate(
     }
 
     let text = tokenizer
-        .decode(&generated, true)
+        .decode(&generated, &tokenizers::DecodeOptions::default())
         .map_err(|e| anyhow::anyhow!("detokenize: {e}"))?;
     Ok(RunResult {
         token_ids: generated,
@@ -332,7 +332,7 @@ fn main() -> Result<()> {
         .context("muse_decode requires package.tokenizer in native inference metadata")?;
     let (vocab, eos, bos) = decode_token_contract(tokenizer_facts)?;
 
-    let tokenizer = Tokenizer::from_file(model_dir.join("tokenizer.json"))
+    let tokenizer = tokenizers::from_file(model_dir.join("tokenizer.json"))
         .map_err(|e| anyhow::anyhow!("load tokenizer: {e}"))?;
 
     let device = DevicePreference::Gpu {
@@ -398,10 +398,9 @@ fn main() -> Result<()> {
 
     // Prompt token ids (raw + optional BOS). Kept simple/deterministic for a
     // coherence smoke test; greedy decode is deterministic.
-    let enc = tokenizer
-        .encode(args.prompt.clone(), false)
+    let enc = nxrt_bench::encode_prompt(&tokenizer, &args.prompt)
         .map_err(|e| anyhow::anyhow!("tokenize prompt: {e}"))?;
-    let mut prompt_ids: Vec<i64> = enc.get_ids().iter().map(|&i| i as i64).collect();
+    let mut prompt_ids: Vec<i64> = enc.ids().iter().map(|&i| i as i64).collect();
     if let Some(b) = bos {
         prompt_ids.insert(0, b);
     }

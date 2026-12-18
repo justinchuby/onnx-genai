@@ -1,8 +1,8 @@
-//! Native model input preprocessing defined by DESIGN §35.
+//! Native model input preprocessing and media output encoding.
 //!
 //! This crate implements reusable image and audio preprocessing in Rust without
 //! requiring ONNX Runtime Extensions. Model servers, CLIs, and other frontends
-//! can share the same metadata-driven transformations before invoking a model.
+//! can share the same metadata-driven input transformations and output encoders.
 //!
 //! ## Prompt token expansion seam
 //!
@@ -16,3 +16,4 @@
 pub mod audio;
 pub mod batching;
 pub mod image;
+pub mod video;

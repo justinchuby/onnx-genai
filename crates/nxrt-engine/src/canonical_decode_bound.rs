@@ -1,5 +1,5 @@
 //! Pre-funded canonical token lookup and decode input/output payloads.
-//! Bounds follow tokenizers 0.23.2 DecoderWrapper implementations, not model
+//! Bounds follow the shared DecodeStage implementations, not model
 //! identities. Third-party regex/alignment/allocator bookkeeping remains an
 //! explicit opaque boundary; these are UTF-8, token-ID and String-slot payloads.
 //! Canonical replay takes an owned publication preparation: literal catalogue
@@ -10,7 +10,7 @@ use crate::{
 };
 use anyhow::Context as _;
 use nxrt_model_io::Tokenizer;
-use tokenizers::decoders::DecoderWrapper;
+use nxrt_model_io::decoder::DecodeStage;
 
 fn add(a: usize, b: usize) -> anyhow::Result<usize> {
     a.checked_add(b).context("canonical decoder payload bound overflow; shorten speculative history or decoder replacement content")
@@ -27,7 +27,7 @@ fn grant(
 }
 
 fn stage(
-    decoder: &DecoderWrapper,
+    decoder: &DecodeStage,
     bytes: usize,
     count: usize,
     live: &mut usize,
@@ -36,28 +36,28 @@ fn stage(
     // this conservative cardinality also covers a later empty-match Replace.
     let count = count.max(1);
     let output = match decoder {
-        DecoderWrapper::Sequence(sequence) => {
+        DecodeStage::Sequence(sequence) => {
             let mut current = bytes;
-            for decoder in sequence.get_decoders() {
+            for decoder in sequence {
                 current = stage(decoder, current, count, live)?;
             }
             return Ok(current);
         }
-        DecoderWrapper::ByteLevel(_) => mul(bytes, 3)?,
-        DecoderWrapper::ByteFallback(_) => add(bytes, mul(count, 3)?)?,
-        DecoderWrapper::WordPiece(_) => add(bytes, count)?,
-        DecoderWrapper::BPE(value) if value.suffix.is_empty() => add(mul(bytes, 2)?, count)?,
-        DecoderWrapper::CTC(value) if value.cleanup && value.word_delimiter_token.is_empty() => {
+        DecodeStage::ByteLevel(_) => mul(bytes, 3)?,
+        DecodeStage::ByteFallback(_) => add(bytes, mul(count, 3)?)?,
+        DecodeStage::WordPiece(_) => add(bytes, count)?,
+        DecodeStage::BPE(value) if value.suffix.is_empty() => add(mul(bytes, 2)?, count)?,
+        DecodeStage::CTC(value) if value.cleanup && value.word_delimiter_token.is_empty() => {
             add(mul(bytes, 2)?, count)?
         }
-        DecoderWrapper::Replace(value) => {
+        DecodeStage::Replace(value) => {
             crate::byte_stream::replacement_output_bound(value, bytes, count)?
         }
-        DecoderWrapper::BPE(_)
-        | DecoderWrapper::CTC(_)
-        | DecoderWrapper::Metaspace(_)
-        | DecoderWrapper::Fuse(_)
-        | DecoderWrapper::Strip(_) => bytes,
+        DecodeStage::BPE(_)
+        | DecodeStage::CTC(_)
+        | DecodeStage::Metaspace(_)
+        | DecodeStage::Fuse(_)
+        | DecodeStage::Strip(_) => bytes,
     };
     // Strings grown by append can retain up to twice the required bytes, plus
     // the minimum small-string heap capacity per token. Keep every stage's
@@ -767,11 +767,8 @@ pub(crate) fn fragments(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokenizers::{
-        Decoder,
-        decoders::{bpe::BPEDecoder, sequence::Sequence, wordpiece::WordPiece},
-        normalizers::replace::{Replace, ReplacePattern},
-    };
+    use nxrt_model_io::decoder::{Replace, ReplacePattern};
+    use tokenizers::decoders::{BPEDecoder, Decode, Fuse, WordPiece};
     #[test]
     fn accumulated_publication_bounds_equal_prefix_scan_and_settle_actual_capacity()
     -> anyhow::Result<()> {
@@ -830,22 +827,19 @@ mod tests {
     #[test]
     fn canonical_complex_decoder_bounds_include_empty_regex_unicode_and_intermediate_expansion()
     -> anyhow::Result<()> {
-        let variants: Vec<DecoderWrapper> = vec![
-            WordPiece::new("##".into(), true).into(),
-            BPEDecoder::new("".into()).into(),
-            Replace::new(ReplacePattern::Regex("".into()), "$1é")
-                .unwrap()
-                .into(),
-            Sequence::new(vec![
-                tokenizers::decoders::fuse::Fuse::new().into(),
-                Replace::new("", "x").unwrap().into(),
-            ])
-            .into(),
-            Sequence::new(vec![
-                Replace::new("a", "bbbbbbbb").unwrap().into(),
-                Replace::new("b", "").unwrap().into(),
-            ])
-            .into(),
+        let literal = |text: &str, content: &str| {
+            DecodeStage::Replace(
+                Replace::new(ReplacePattern::String(text.into()), content.into()).unwrap(),
+            )
+        };
+        let variants = vec![
+            DecodeStage::WordPiece(WordPiece::new("##".into(), true)),
+            DecodeStage::BPE(BPEDecoder::new("".into())),
+            DecodeStage::Replace(
+                Replace::new(ReplacePattern::Regex("".into()), "$1é".into()).unwrap(),
+            ),
+            DecodeStage::Sequence(vec![DecodeStage::Fuse(Fuse::new()), literal("", "x")]),
+            DecodeStage::Sequence(vec![literal("a", "bbbbbbbb"), literal("b", "")]),
         ];
         for decoder in variants {
             for tokens in [
@@ -854,7 +848,7 @@ mod tests {
                 vec!["".to_owned()],
                 vec![" do not".to_owned()],
             ] {
-                if tokens.is_empty() && matches!(decoder, DecoderWrapper::BPE(_)) {
+                if tokens.is_empty() && matches!(decoder, DecodeStage::BPE(_)) {
                     continue;
                 }
                 let bytes = tokens.iter().map(String::len).sum();
@@ -875,7 +869,9 @@ mod tests {
         let mut live = 0;
         assert!(
             stage(
-                &Replace::new("a", "bb").unwrap().into(),
+                &DecodeStage::Replace(
+                    Replace::new(ReplacePattern::String("a".into()), "bb".into()).unwrap()
+                ),
                 usize::MAX,
                 1,
                 &mut live

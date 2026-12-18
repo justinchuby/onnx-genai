@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <charconv>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -19,6 +20,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <tuple>
 #include <unordered_map>
@@ -41,14 +43,18 @@ bool MetalTimingEnabled() {
 
 size_t MetalDispatchesPerRange() {
   static const size_t dispatches = []() -> size_t {
-    const char *value = std::getenv("NXRT_DRIFT_METAL_RANGE_TIMING");
+    // This overrides scheduling even without a trace. Use the actual dispatch
+    // count so a one-dispatch probe doesn't inadvertently submit 256.
+    const char *value = std::getenv("NXRT_DRIFT_METAL_DISPATCHES_PER_RANGE");
     if (!value) return 0;
-    char *end = nullptr;
-    const auto count = std::strtoul(value, &end, 10);
-    if (value == end || *end || count == 0 || count > 65536)
+    const std::string_view input(value);
+    const char *last = input.data() + input.size();
+    size_t count = 0;
+    const auto [end, error] = std::from_chars(input.data(), last, count);
+    if (error != std::errc{} || end != last || count == 0 || count > 65536)
       throw std::invalid_argument(
-          "NXRT_DRIFT_METAL_RANGE_TIMING requires 1 (256 dispatches) or a range size from 2 to 65536");
-    return count == 1 ? 256 : count;
+          "NXRT_DRIFT_METAL_DISPATCHES_PER_RANGE requires 1..=65536 dispatches per range; unset it for adaptive sizing");
+    return count;
   }();
   return dispatches;
 }

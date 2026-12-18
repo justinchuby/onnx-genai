@@ -2,7 +2,7 @@
 //! copy fallback for strided inputs.
 
 use nxrt_ep_api::{Kernel, KernelFactory, Result, TensorMut, TensorView, ViewOutput};
-use nxrt_ir::{Node, compute_contiguous_strides, is_contiguous};
+use nxrt_ir::{Node, compute_contiguous_strides, is_contiguous, shape_transform};
 
 use super::{check_arity, movement_ops::copy_shape_only, to_dense_i64};
 
@@ -70,10 +70,10 @@ impl Kernel for ReshapeKernel {
             } else {
                 unsafe { std::slice::from_raw_parts(shape_in.data_ptr::<i64>(), n) }
             };
-            resolve_shape(data.shape, requested, self.allowzero)?
+            shape_transform::reshape(data.shape, requested, self.allowzero).ok()?
         } else {
             let requested = to_dense_i64(shape_in).ok()?;
-            resolve_shape(data.shape, &requested, self.allowzero)?
+            shape_transform::reshape(data.shape, &requested, self.allowzero).ok()?
         };
         Some(vec![ViewOutput {
             input_index: 0,
@@ -84,39 +84,6 @@ impl Kernel for ReshapeKernel {
             byte_offset: data.byte_offset,
         }])
     }
-}
-
-fn resolve_shape(input: &[usize], requested: &[i64], allowzero: bool) -> Option<Vec<usize>> {
-    let input_len = input
-        .iter()
-        .try_fold(1usize, |n, &dim| n.checked_mul(dim))?;
-    let mut inferred = None;
-    let mut known_len = 1usize;
-    let mut output = Vec::with_capacity(requested.len());
-    for (axis, &dim) in requested.iter().enumerate() {
-        let resolved = match dim {
-            -1 if inferred.replace(axis).is_none() => {
-                output.push(1);
-                continue;
-            }
-            -1 => return None,
-            0 if !allowzero => *input.get(axis)?,
-            0 => 0,
-            positive if positive > 0 => usize::try_from(positive).ok()?,
-            _ => return None,
-        };
-        known_len = known_len.checked_mul(resolved)?;
-        output.push(resolved);
-    }
-    if let Some(axis) = inferred {
-        if known_len == 0 || !input_len.is_multiple_of(known_len) {
-            return None;
-        }
-        output[axis] = input_len / known_len;
-    } else if known_len != input_len {
-        return None;
-    }
-    Some(output)
 }
 
 #[cfg(test)]
@@ -172,12 +139,33 @@ mod tests {
 
     #[test]
     fn reshape_shape_resolution_matches_onnx_rules() {
+        let data = Owned::zeros_f32(&[2, 3, 4]);
+        let kernel = ReshapeKernel { allowzero: false };
+        let shape = Owned::i64(&[2], &[0, -1]);
         assert_eq!(
-            resolve_shape(&[2, 3, 4], &[0, -1], false),
-            Some(vec![2, 12])
+            kernel
+                .view_outputs(&[data.view(), shape.view()], &[vec![2, 12]], 1)
+                .unwrap()[0]
+                .shape,
+            [2, 12]
         );
-        assert_eq!(resolve_shape(&[0, 3], &[0, 3], true), Some(vec![0, 3]));
-        assert_eq!(resolve_shape(&[2, 3], &[-1, -1], false), None);
-        assert_eq!(resolve_shape(&[2, 3], &[4, 2], false), None);
+        for target in [[-1, -1], [4, 2]] {
+            let shape = Owned::i64(&[2], &target);
+            assert!(
+                kernel
+                    .view_outputs(&[data.view(), shape.view()], &[], 1)
+                    .is_none()
+            );
+        }
+
+        let empty = Owned::zeros_f32(&[0, 3]);
+        let target = Owned::i64(&[2], &[0, 3]);
+        assert_eq!(
+            ReshapeKernel { allowzero: true }
+                .view_outputs(&[empty.view(), target.view()], &[vec![0, 3]], 1)
+                .unwrap()[0]
+                .shape,
+            [0, 3]
+        );
     }
 }

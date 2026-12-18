@@ -2,6 +2,7 @@
 //! parameter document stays an independent %json root: do not relocate $defs,
 //! anchors, relative references or dialect into an envelope JSON Schema.
 use super::*;
+use nxrt_metadata::tool_protocol::function_key_tool_grammar_source;
 
 pub(super) fn validate_request(request: &ChatCompletionRequest) -> Result<(), ToolProtocolError> {
     validate_untrusted_request_values(request, "function-key-json", "v1")?;
@@ -50,73 +51,18 @@ pub(super) fn constraint(
     // Source-only preparation: schema compilation belongs to the actual
     // Engine request owner. One ordered document map fixes root ordinals for
     // both envelope generation and parameter observation.
-    let parameters = request
-        .tools
-        .as_deref()
-        .unwrap_or_default()
-        .iter()
-        .map(|tool| Ok((tool.function.name.clone(), tool_argument_schema(tool)?)))
-        .collect::<Result<BTreeMap<_, _>, ToolProtocolError>>()?;
-    let ordinals = parameters
-        .keys()
-        .enumerate()
-        .map(|(index, name)| (name.as_str(), index))
-        .collect::<BTreeMap<_, _>>();
+    let parameters = parameter_documents(request, ParsedToolProtocol::FunctionKeyJsonV1)?;
     let selected = Some(
         schemas
             .iter()
             .map(|(tool, _)| tool.function.name.clone())
             .collect(),
     );
-    let mut alternatives = Vec::new();
-    let mut rules = String::new();
-    for (index, (tool, _schema)) in schemas.into_iter().enumerate() {
-        let root_index = ordinals.get(tool.function.name.as_str()).ok_or_else(||
-            ToolProtocolError(format!("selected function {:?} has no offered parameter document; repair tools/tool_choice", tool.function.name)))?;
-        let rule = format!("function_{index}");
-        alternatives.push(rule.clone());
-        let name = serde_json::to_string(&serde_json::json!({"const":tool.function.name}))
-            .map_err(|error| ToolProtocolError(error.to_string()))?;
-        rules.push_str(&format!("{rule}: \"{{\" ws {rule}_name ws \":\" ws {rule}_arguments ws \"}}\"\n{rule}_name: %json {name}\n{rule}_arguments: @parameter_{root_index}\n"));
-    }
-    if alternatives.is_empty() {
-        return Err(ToolProtocolError("function-key-json@v1 forced choice has no selected offered functions; provide tools or choose automatic/none".into()));
-    }
-    // before_N recognizes exactly strings not containing the trigger: a
-    // deterministic regular prefix automaton, without unsupported lookahead.
-    // This marker has one '<'; a mismatch '<' restarts at state1.
-    let trigger = "<|tools_prefix|>";
-    let chars: Vec<char> = trigger.chars().collect();
-    let mut grammar = format!(
-        "start: before_0 \"<|tools_prefix|>\" ws \"[\" ws call sequence_0 ws \"]\" ws (\"<|tools_suffix|>\")? after\nws: /[ \\t\\r\\n]+/?\ncall: {}\nafter: /[\\s\\S]*/\n",
-        alternatives.join(" | ")
-    );
-    grammar.push_str("before_0: /[^<]/ before_0 | \"<\" before_1 | \"\"\n");
-    for index in 1..chars.len() {
-        let expected = chars[index];
-        let expected_literal = serde_json::to_string(&expected.to_string())
-            .map_err(|e| ToolProtocolError(e.to_string()))?;
-        grammar.push_str(&format!(
-            "before_{index}: /[^<{expected}]/ before_0 | \"<\" before_1"
-        ));
-        if index + 1 < chars.len() {
-            grammar.push_str(&format!(" | {expected_literal} before_{}", index + 1));
-        }
-        grammar.push_str(" | \"\"\n");
-    }
-    // A finite grammar bound matches the inbound parser's complete batch cap.
-    // required/specific always emit >=1. Auto/none retain response_format.
-    for index in 0..maximum_calls {
-        if index + 1 == maximum_calls {
-            grammar.push_str(&format!("sequence_{index}: \"\"\n"));
-        } else {
-            grammar.push_str(&format!(
-                "sequence_{index}: (ws \",\" ws call sequence_{})?\n",
-                index + 1
-            ));
-        }
-    }
-    grammar.push_str(&rules);
+    let grammar = function_key_tool_grammar_source(
+        &parameters,
+        schemas.iter().map(|(tool, _)| tool.function.name.as_str()),
+        maximum_calls,
+    )?;
     Ok(ToolOutputConstraint::Set(Some(
         GenerateConstraint::LarkCatalog {
             grammar,

@@ -36,12 +36,9 @@
 //!
 //! ## Claim-time gating
 //!
-//! [`unsupported_reason`] (called by the CUDA provider) delegates to the CPU
-//! oracle's own `unsupported_reason`, so the two backends reject exactly the same
-//! attr/dtype/rank/shape combinations at claim time rather than claiming a node
-//! and falling back inside the kernel. Query/key/weights are projected to f32 for
-//! the structural CPU check while the strict f32-only `attention_bias` contract
-//! is preserved (its dtype is not projected).
+//! [`unsupported_reason`] applies CUDA storage diagnostics, then checks the
+//! shared [`nxrt_ep_ops::dsa_index_select`] v1 contract, including f32-only
+//! `attention_bias`.
 
 use std::borrow::Cow;
 use std::ffi::c_void;
@@ -56,11 +53,8 @@ use nxrt_ep_api::{
     CaptureSupport, EpError, Kernel, KernelFactory, Result, TensorMetadata, TensorMut, TensorView,
     WorkspaceLayout, WorkspaceLifetime, WorkspaceRequirement, WorkspaceView,
 };
+use nxrt_ep_ops::dsa_index_select::{self, Attributes, INPUT_NAMES, OP, is_supported_float};
 use nxrt_ir::{DataType, Node};
-
-const OP: &str = "DsaIndexSelect";
-
-const INPUT_NAMES: [&str; 4] = ["query", "key", "weights", "attention_bias"];
 
 const SCORE_THREADS: u32 = 256;
 const SELECT_THREADS: u32 = 256;
@@ -313,11 +307,7 @@ extern "C" __global__ void dsa_index_select_select(
 }
 "#;
 
-/// Claim-time validation preserving the CPU oracle's structural ABI checks while
-/// extending its f32-only execution oracle to CUDA's f16/bf16 storage variants.
-/// Query/key/weights are projected to f32 for the CPU structural check after this
-/// method enforces CUDA's homogeneous floating dtype contract; the strict
-/// `attention_bias` f32-only contract is preserved (dtype 3 is not projected).
+/// Check CUDA storage diagnostics before running the shared claim gate.
 pub(crate) fn unsupported_reason(
     node: &Node,
     shapes: &[nxrt_ir::Shape],
@@ -330,10 +320,7 @@ pub(crate) fn unsupported_reason(
             .unwrap_or(DataType::Undefined)
     };
     let dtype = dtype_at(0);
-    if !matches!(
-        dtype,
-        DataType::Float32 | DataType::Float16 | DataType::BFloat16
-    ) {
+    if !is_supported_float(dtype) {
         return Some(Cow::Owned(format!(
             "DsaIndexSelect: query dtype {dtype:?} unsupported on CUDA (expected f32, f16, or bf16)"
         )));
@@ -346,26 +333,7 @@ pub(crate) fn unsupported_reason(
             ));
         }
     }
-    // Project only the shared query/key/weights float trio to f32 for the CPU
-    // structural check. `attention_bias` (index 3) is left untouched so the CPU
-    // validator still enforces its strict f32-only contract.
-    let projected: Vec<_> = input_dtypes
-        .iter()
-        .enumerate()
-        .map(|(index, &candidate)| {
-            if index != 3
-                && matches!(
-                    candidate,
-                    DataType::Float32 | DataType::Float16 | DataType::BFloat16
-                )
-            {
-                DataType::Float32
-            } else {
-                candidate
-            }
-        })
-        .collect();
-    nxrt_ep_cpu::kernels::dsa_index_select::unsupported_reason(node, shapes, &projected)
+    dsa_index_select::unsupported_reason(node, shapes, input_dtypes)
 }
 
 /// Resolved geometry shared between the CPU reference and this kernel.
@@ -476,28 +444,12 @@ impl DsaIndexSelectFactory {
         node: &Node,
         max_grid_x: Option<u32>,
     ) -> Result<DsaIndexSelectKernel> {
-        let top_k = required_positive_int(node, "top_k")?;
-        let scale = required_finite_positive_float(node, "scale")?;
-        let weights_scale = match node.attr("weights_scale") {
-            Some(attribute) => {
-                let value = attribute
-                    .as_float()
-                    .ok_or_else(|| error("attribute 'weights_scale' must be a float"))?;
-                if !value.is_finite() || value <= 0.0 {
-                    return Err(error("attribute 'weights_scale' must be finite and > 0"));
-                }
-                value
-            }
-            None => 1.0,
-        };
-        // Reject any attribute outside the frozen v1 ABI (mirrors the CPU oracle).
-        for name in node.attributes.keys() {
-            if !matches!(name.as_str(), "top_k" | "scale" | "weights_scale") {
-                return Err(error(format!(
-                    "attribute '{name}' is not part of the frozen v1 ABI"
-                )));
-            }
-        }
+        let Attributes {
+            top_k,
+            scale,
+            weights_scale,
+        } = dsa_index_select::parse_attributes(node).map_err(error)?;
+        dsa_index_select::validate_attribute_names(node).map_err(error)?;
         Ok(DsaIndexSelectKernel {
             runtime: self.runtime.clone(),
             top_k,
@@ -931,30 +883,6 @@ fn dtype_code(dtype: DataType) -> Result<i32> {
     }
 }
 
-fn required_positive_int(node: &Node, name: &str) -> Result<usize> {
-    let value = node
-        .attr(name)
-        .ok_or_else(|| error(format!("missing required integer attribute '{name}'")))?
-        .as_int()
-        .ok_or_else(|| error(format!("attribute '{name}' must be an integer")))?;
-    usize::try_from(value)
-        .ok()
-        .filter(|&value| value > 0)
-        .ok_or_else(|| error(format!("attribute '{name}' must be > 0")))
-}
-
-fn required_finite_positive_float(node: &Node, name: &str) -> Result<f32> {
-    let value = node
-        .attr(name)
-        .ok_or_else(|| error(format!("missing required float attribute '{name}'")))?
-        .as_float()
-        .ok_or_else(|| error(format!("attribute '{name}' must be a float")))?;
-    if !value.is_finite() || value <= 0.0 {
-        return Err(error(format!("attribute '{name}' must be finite and > 0")));
-    }
-    Ok(value)
-}
-
 fn error(message: impl Into<String>) -> EpError {
     EpError::KernelFailed(format!("cuda_ep {OP}: {}", message.into()))
 }
@@ -962,6 +890,31 @@ fn error(message: impl Into<String>) -> EpError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nxrt_ir::{Attribute, NodeId, ValueId, static_shape};
+
+    #[test]
+    fn claim_accepts_half_storage_but_keeps_bias_f32() {
+        let mut node = Node::new(NodeId(0), OP, vec![Some(ValueId(0)); 4], vec![ValueId(1)]);
+        node.attributes.insert("top_k".into(), Attribute::Int(4));
+        node.attributes
+            .insert("scale".into(), Attribute::Float(1.0));
+        let shapes = [
+            static_shape([1, 4, 2, 8]),
+            static_shape([1, 12, 8]),
+            static_shape([1, 4, 2]),
+            static_shape([1, 1, 4, 12]),
+        ];
+        for dtype in [DataType::Float16, DataType::BFloat16] {
+            let mut dtypes = [dtype, dtype, dtype, DataType::Float32];
+            assert!(unsupported_reason(&node, &shapes, &dtypes).is_none());
+            dtypes[3] = dtype;
+            let reason = unsupported_reason(&node, &shapes, &dtypes).unwrap();
+            assert!(
+                reason.contains("attention_bias") && reason.contains("expected Float32"),
+                "{reason}"
+            );
+        }
+    }
 
     #[test]
     fn workspace_layout_rejects_row_and_cell_overflow() {

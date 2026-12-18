@@ -86,8 +86,8 @@ pub use keyed_weights::{
     GgufGroupIndex, GgufHeaderSource, GgufIndex, GgufMemberHeader, GgufMetadataArray,
     GgufMetadataValue, GgufScalarType, GgufSplitInfo, GgufTensorMetadata, GgufViews,
     KeyedTensorMetadata, KeyedTensorView, KeyedWeightFile, gguf_group_index, gguf_index,
-    gguf_split_filename, gguf_split_info, gguf_views, safetensors_index, safetensors_views,
-    scan_gguf_header,
+    gguf_split_filename, gguf_split_info, gguf_views, read_gguf_signature, safetensors_header_end,
+    safetensors_index, safetensors_views, scan_gguf_header,
 };
 use nxrt_memory_api::source_mapping::ExternalMappingAdmission;
 pub use weights::{NamedInitializer, RetainedExternalMapping, WeightStore};

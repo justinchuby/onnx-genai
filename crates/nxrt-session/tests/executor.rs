@@ -2096,6 +2096,113 @@ fn symbol_conflict_across_inputs_is_rejected() {
     assert_eq!(out[0].shape, vec![2, 4]);
 }
 
+#[test]
+fn contrib_causal_conv_uses_runtime_bound_history() {
+    let mut g = Graph::new();
+    g.set_opset_import("", 18);
+    g.set_opset_import("com.microsoft", 1);
+    let kernel = g.intern_symbol("kernel_width");
+    let history = g.intern_symbol("history_width");
+    let x = input(&mut g, "x", DataType::Float32, &[1, 3, 1]);
+    let weight = input_shaped(
+        &mut g,
+        "weight",
+        DataType::Float32,
+        vec![3.into(), 1.into(), Dim::Symbolic(kernel)],
+    );
+    let past = input_shaped(
+        &mut g,
+        "past",
+        DataType::Float32,
+        vec![1.into(), 3.into(), Dim::Symbolic(history)],
+    );
+    let y = g.create_named_value("y", DataType::Float32, static_shape([1, 3, 1]));
+    let present = g.create_named_value("present", DataType::Float32, Shape::new());
+    g.mark_value_shape_unknown(present);
+    let mut conv = Node::new(
+        NodeId(0),
+        "CausalConvWithState",
+        vec![Some(x), Some(weight), None, Some(past)],
+        vec![y, present],
+    );
+    conv.set_domain("com.microsoft");
+    g.insert_node(conv);
+    g.set_outputs(vec![y, present]);
+
+    let mut session = InferenceSession::from_graph(g).expect("build native causal convolution");
+    let x = Tensor::from_f32(&[1, 3, 1], &[10.0, 20.0, 30.0]).unwrap();
+    for (history, previous, expected_y, expected_present) in [
+        (
+            2,
+            &[1.0, 2.0, 4.0, 8.0, 16.0, 32.0][..],
+            [13.0, 32.0, 78.0],
+            &[2.0, 10.0, 8.0, 20.0, 32.0, 30.0][..],
+        ),
+        (
+            1,
+            &[1.0, 4.0, 16.0][..],
+            [11.0, 24.0, 46.0],
+            &[10.0, 20.0, 30.0][..],
+        ),
+    ] {
+        let weight = Tensor::from_f32(&[3, 1, history + 1], &vec![1.0; 3 * (history + 1)]).unwrap();
+        let past = Tensor::from_f32(&[1, 3, history], previous).unwrap();
+        let outputs = session
+            .run(&[("x", &x), ("weight", &weight), ("past", &past)])
+            .expect("size present state from runtime-bound history");
+        assert_eq!(outputs[0].to_vec_f32(), expected_y);
+        assert_eq!(outputs[1].shape, [1, 3, history]);
+        assert_eq!(outputs[1].to_vec_f32(), expected_present);
+    }
+    assert_eq!(
+        session.graph().value(present).tensor_shape(),
+        Some(&vec![1.into(), 3.into(), Dim::Symbolic(history)]),
+        "present state must use the runtime-bound past history symbol"
+    );
+}
+
+#[test]
+fn contrib_causal_conv_infers_named_carry_from_unranked_past_dtype() {
+    let mut g = Graph::new();
+    g.set_opset_import("", 18);
+    g.set_opset_import("com.microsoft", 1);
+    let x = input(&mut g, "x", DataType::Float16, &[1, 3, 1]);
+    let weight = input(&mut g, "weight", DataType::Float16, &[3, 1, 3]);
+    let past = input(&mut g, "past", DataType::Float32, &[]);
+    g.mark_value_shape_unknown(past);
+    let y = g.create_named_value("y", DataType::Float16, static_shape([1, 3, 1]));
+    let present = g.create_named_value("present", DataType::Undefined, Shape::new());
+    g.mark_value_shape_unknown(present);
+    let mut conv = Node::new(
+        NodeId(0),
+        "CausalConvWithState",
+        vec![Some(x), Some(weight), None, Some(past)],
+        vec![y, present],
+    );
+    conv.set_domain("com.microsoft");
+    g.insert_node(conv);
+    g.set_outputs(vec![y, present]);
+
+    let mut session = InferenceSession::from_graph(g).expect("build native causal convolution");
+    assert!(session.graph().value(past).tensor_shape().is_none());
+    let fp16 = |values: &[f32]| {
+        values
+            .iter()
+            .flat_map(|&value| half::f16::from_f32(value).to_le_bytes())
+            .collect::<Vec<_>>()
+    };
+    let x = Tensor::from_raw(DataType::Float16, vec![1, 3, 1], &fp16(&[10., 20., 30.])).unwrap();
+    let weight = Tensor::from_raw(DataType::Float16, vec![3, 1, 3], &fp16(&[1.; 9])).unwrap();
+    let past = Tensor::from_f32(&[1, 3, 2], &[1., 2., 4., 8., 16., 32.]).unwrap();
+    let outputs = session
+        .run(&[("x", &x), ("weight", &weight), ("past", &past)])
+        .expect("allocate the named FP32 carry without a declared output type");
+    assert_eq!(outputs[0].as_bytes(), fp16(&[13., 32., 78.]));
+    assert_eq!(outputs[1].dtype, DataType::Float32);
+    assert_eq!(outputs[1].shape, [1, 3, 2]);
+    assert_eq!(outputs[1].to_vec_f32(), [2., 10., 8., 20., 32., 30.]);
+}
+
 /// A registered op whose declared output shape carries an unbound symbol can be
 /// sized from its concrete runtime inputs via the standard shape rule.
 #[test]

@@ -4,6 +4,7 @@ use std::{
 };
 
 use nxrt_ep_api::{EpError, Kernel, Result, TensorMut, TensorView};
+use nxrt_ep_ops::arithmetic::SignedBinary;
 use nxrt_ir::{DataType, Node, Shape};
 
 use super::{
@@ -12,8 +13,15 @@ use super::{
     select_shape,
 };
 
+#[derive(Clone, Copy)]
+pub(super) struct WordArithmetic {
+    pub(super) integer: u32,
+    pub(super) float: u32,
+    host: SignedBinary,
+}
+
 /// Arithmetic and ordering on signed 64-bit index tensors carried as paired words.
-pub(super) fn integer_arithmetic(node: &Node, opset: u64) -> Option<(u32, u32)> {
+pub(super) fn integer_arithmetic(node: &Node, opset: u64) -> Option<WordArithmetic> {
     if !cfg!(target_endian = "little")
         || !node.is_default_domain()
         || !node.attributes.is_empty()
@@ -22,26 +30,30 @@ pub(super) fn integer_arithmetic(node: &Node, opset: u64) -> Option<(u32, u32)> 
     {
         return None;
     }
-    match node.op_type.as_str() {
-        "Add" if opset >= 7 => Some((25, super::ADD_CODE)),
-        "Sub" if opset >= 7 => Some((26, super::SUB_CODE)),
-        "Mul" if opset >= 7 => Some((27, 1)),
-        "Min" if opset >= 13 => Some((28, 41)),
-        "Max" if opset >= 13 => Some((29, 40)),
-        "Div" if opset >= 7 => Some((30, 2)),
-        _ => None,
-    }
+    let (integer, float, host) = match node.op_type.as_str() {
+        "Add" if opset >= 7 => (25, super::ADD_CODE, SignedBinary::Add),
+        "Sub" if opset >= 7 => (26, super::SUB_CODE, SignedBinary::Sub),
+        "Mul" if opset >= 7 => (27, 1, SignedBinary::Mul),
+        "Min" if opset >= 13 => (28, 41, SignedBinary::Min),
+        "Max" if opset >= 13 => (29, 40, SignedBinary::Max),
+        "Div" if opset >= 7 => (30, 2, SignedBinary::Div),
+        _ => return None,
+    };
+    Some(WordArithmetic {
+        integer,
+        float,
+        host,
+    })
 }
 
 pub(super) fn prepare_arithmetic(
-    code: u32,
+    arithmetic: WordArithmetic,
     backend: Arc<Backend>,
-    host: Option<Box<dyn Kernel>>,
 ) -> Box<dyn Kernel> {
     Box::new(IntegerArithmetic {
-        code,
+        code: arithmetic.integer,
         backend,
-        host,
+        host: arithmetic.host,
         compiled: Mutex::new(None),
     })
 }
@@ -49,17 +61,27 @@ pub(super) fn prepare_arithmetic(
 struct IntegerArithmetic {
     code: u32,
     backend: Arc<Backend>,
-    host: Option<Box<dyn Kernel>>,
+    host: SignedBinary,
     compiled: Mutex<Option<BitwiseKernel>>,
 }
 
 impl Kernel for IntegerArithmetic {
     fn execute(&self, inputs: &[TensorView<'_>], outputs: &mut [TensorMut<'_>]) -> Result<()> {
-        let ([left, right], [output]) = (inputs, &*outputs) else {
+        let ([left, right], [output]) = (inputs, &mut *outputs) else {
             return Err(EpError::KernelFailed(
                 "ML Drift INT64 arithmetic needs two inputs and one output".into(),
             ));
         };
+        // Metadata results already reside on Host. Use the portable scalar
+        // contract rather than sending small results through a shader.
+        const MAX_HOST_INT64_ELEMENTS: usize = 64;
+        if output.dtype == DataType::Int64
+            && output
+                .checked_numel()
+                .is_some_and(|elements| (1..=MAX_HOST_INT64_ELEMENTS).contains(&elements))
+        {
+            return self.host.execute_host(left, right, output);
+        }
         let expected = nxrt_ir::broadcast_shapes(left.shape, right.shape).map_err(|error| {
             EpError::KernelFailed(format!("ML Drift INT64 arithmetic: {error}"))
         })?;
@@ -76,14 +98,6 @@ impl Kernel for IntegerArithmetic {
         }
         if expected.contains(&0) {
             return Ok(());
-        }
-        // Standalone scalar/index INT64 arithmetic (e.g. position increments)
-        // already lives in host memory; avoid a ~0.4 ms GPU round trip for <= 64 elements.
-        const MAX_HOST_INT64_ELEMENTS: usize = 64;
-        if let Some(host) = &self.host
-            && expected.iter().product::<usize>() <= MAX_HOST_INT64_ELEMENTS
-        {
-            return host.execute(inputs, outputs);
         }
         let mut compiled = self.compiled.lock().map_err(|_| {
             EpError::KernelFailed(

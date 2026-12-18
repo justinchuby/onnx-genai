@@ -47,20 +47,36 @@ pub(crate) fn decoder_identity(
         }
     }
     canonical(&mut hash, &serde_json::to_value(metadata.decoder_io())?)?;
-    canonical(
-        &mut hash,
-        &serde_json::from_str::<serde_json::Value>(
-            &tokenizer.inner().to_string(false).map_err(|e| {
-                anyhow::anyhow!("serialize tokenizer for Native state identity: {e}")
-            })?,
-        )?,
-    )?;
-    canonical(
-        &mut hash,
-        &serde_json::to_value(tokenizer.legacy_eos_token_ids())?,
-    )?;
+    hash_loaded_tokenizer(&mut hash, tokenizer)?;
     part(&mut hash, format!("{precision:?}").as_bytes());
     Ok(hash.finalize().into())
+}
+
+pub(crate) fn hash_loaded_tokenizer(
+    hash: &mut Sha256,
+    tokenizer: &Tokenizer,
+) -> anyhow::Result<()> {
+    // Keep the original JSON number representation for existing state files.
+    let encoded = tokenizer
+        .inner()
+        .to_string(false)
+        .context("serialize loaded tokenizer for Native state identity")?;
+    hash_tokenizer_program(hash, tokenizer, &serde_json::from_str(&encoded)?)
+}
+
+pub(crate) fn hash_tokenizer_program(
+    hash: &mut Sha256,
+    tokenizer: &Tokenizer,
+    program: &serde_json::Value,
+) -> anyhow::Result<()> {
+    if let Some(revision) = tokenizer.inner().semantics_revision() {
+        part(hash, revision.as_bytes());
+    }
+    canonical(hash, program)?;
+    canonical(
+        hash,
+        &serde_json::to_value(tokenizer.legacy_eos_token_ids())?,
+    )
 }
 
 /// Hash the actual graph artifacts without requiring decoder or tokenizer
@@ -75,7 +91,7 @@ pub(crate) fn hash_model_artifacts(
     limits: &nxrt_loader::OnnxLoadLimits,
 ) -> anyhow::Result<()> {
     // A sealed prepared product already binds its admitted source digest and
-    // compiler/graph/metadata identity. Resolve it before any ONNX admission,
+    // graph, tokenizer and metadata identity. Resolve it before any ONNX admission,
     // file open, mmap or external-region scan; the original source can be GGUF
     // (or another converter input), not a second ONNX artifact to re-hash.
     if let Some((product, source, length)) = keyed.prepared_identity() {
@@ -775,7 +791,7 @@ mod prepared_identity_tests {
         assert_ne!(
             original,
             identity(3, 2, 64)?,
-            "compiler/product changes affect identity"
+            "prepared product changes affect identity"
         );
         assert_ne!(
             original,
@@ -865,6 +881,29 @@ mod prepared_identity_tests {
         assert!(!directory.metadata_path.as_ref().unwrap().exists());
         Ok(())
     }
+    #[test]
+    fn only_changed_partial_bpe_semantics_invalidate_saved_state() -> anyhow::Result<()> {
+        for (ignore, has_bytes, changed) in [
+            (false, true, false),
+            (true, false, false),
+            (true, true, true),
+        ] {
+            let mut doc = serde_json::json!({"version":"1.0","model":{"type":"BPE",
+                "vocab":{"a":0}, "merges":[], "byte_fallback":true, "ignore_merges":ignore}});
+            if has_bytes {
+                doc["model"]["vocab"]["<0xA9>"] = 1.into();
+            }
+            let tokenizer = Tokenizer::from_json_bytes(&serde_json::to_vec(&doc)?, "partial BPE")?;
+            let mut prior = Sha256::new();
+            canonical(&mut prior, &serde_json::to_value(tokenizer.inner())?)?;
+            canonical(&mut prior, &serde_json::json!([]))?;
+            let mut current = Sha256::new();
+            hash_loaded_tokenizer(&mut current, &tokenizer)?;
+            assert_eq!(prior.finalize() != current.finalize(), changed);
+        }
+        Ok(())
+    }
+
     #[test]
     fn prepared_decoder_identity_canonicalizes_objects_and_binds_actual_tokenizer()
     -> anyhow::Result<()> {

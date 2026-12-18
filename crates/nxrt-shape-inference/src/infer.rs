@@ -153,6 +153,7 @@ impl InferenceRegistry {
             }
 
             self.infer_node_outputs(
+                graph,
                 &node,
                 opset_imports,
                 policy,
@@ -313,6 +314,7 @@ impl InferenceRegistry {
     #[allow(clippy::too_many_arguments)]
     fn infer_node_outputs(
         &self,
+        graph: &mut Graph,
         node: &Node,
         opset_imports: &HashMap<String, u64>,
         policy: MergePolicy,
@@ -321,7 +323,15 @@ impl InferenceRegistry {
         containers: &mut HashMap<ValueId, ValueType>,
         interner: &mut SymbolInterner,
     ) -> Result<(), ShapeInferError> {
-        let inputs = gather_inputs(node, types, shape_data, containers);
+        let inputs = node
+            .inputs()
+            .iter()
+            .map(|slot| {
+                slot.map_or_else(NodeIo::default, |vid| {
+                    gather_value_io(graph, vid, types, shape_data, containers)
+                })
+            })
+            .collect();
         let outputs = self.infer_node(node, opset_imports, inputs, policy, interner)?;
         for (slot, io) in node.outputs().iter().zip(outputs) {
             let Some(slot) = *slot else { continue };
@@ -334,7 +344,11 @@ impl InferenceRegistry {
                 shape_data.insert(slot, data);
             }
             if let Some(value_type) = io.value_type {
-                containers.insert(slot, value_type);
+                if let ValueType::Tensor(TensorType { dtype, shape: None }) = value_type {
+                    record_tensor_dtype(graph, types, slot, dtype);
+                } else {
+                    containers.insert(slot, value_type);
+                }
             }
         }
         Ok(())
@@ -1538,14 +1552,34 @@ fn seed_sources(
     }
 }
 
+fn record_tensor_dtype(
+    graph: &mut Graph,
+    types: &mut HashMap<ValueId, TypeInfo>,
+    vid: ValueId,
+    dtype: DataType,
+) {
+    if dtype == DataType::Undefined {
+        return;
+    }
+    if let Some(info) = types.get_mut(&vid) {
+        info.dtype = dtype;
+    } else if let Some(shape) = graph.value(vid).tensor_shape() {
+        let shape = shape.iter().copied().map(DimExpr::from).collect();
+        types.insert(vid, TypeInfo::new(dtype, shape));
+    } else {
+        graph.value_mut(vid).set_dtype(dtype);
+    }
+}
+
 fn bind_captures(
-    graph: &Graph,
+    graph: &mut Graph,
     scope: &ScopeBindings,
     types: &mut HashMap<ValueId, TypeInfo>,
     shape_data: &mut HashMap<ValueId, ShapeData>,
     containers: &mut HashMap<ValueId, ValueType>,
 ) {
     let formal_inputs: HashSet<_> = graph.inputs().iter().copied().collect();
+    let mut unranked_tensors = Vec::new();
     for (vid, value) in graph.values().iter() {
         if value.producer().is_some()
             || formal_inputs.contains(&vid)
@@ -1565,11 +1599,16 @@ fn bind_captures(
         if let Some(data) = &binding.shape_data {
             shape_data.insert(vid, data.clone());
         }
-        // A captured container (e.g. a sequence referenced from an outer scope)
-        // resolves to its element type inside this body.
         if let Some(value_type) = &binding.value_type {
-            containers.insert(vid, value_type.clone());
+            if let ValueType::Tensor(TensorType { dtype, shape: None }) = value_type {
+                unranked_tensors.push((vid, *dtype));
+            } else {
+                containers.insert(vid, value_type.clone());
+            }
         }
+    }
+    for (vid, dtype) in unranked_tensors {
+        record_tensor_dtype(graph, types, vid, dtype);
     }
 }
 
@@ -1729,59 +1768,44 @@ fn extend_visible_scope(
         let Some(name) = value.name.as_ref() else {
             continue;
         };
-        let type_info = types.get(&vid).map(|type_info| {
-            TypeInfo::new(
-                type_info.dtype,
-                type_info
-                    .shape
-                    .iter()
-                    .map(|dim| DimExpr::from(interner.lower(dim)))
-                    .collect(),
-            )
-        });
-        let shape_data = shape_data.get(&vid).map(|data| {
-            let mut data = data.clone();
-            data.elems = data
-                .elems
-                .iter()
-                .map(|dim| DimExpr::from(interner.lower(dim)))
-                .collect();
-            data
-        });
-        // Publish an outer-produced container (e.g. a `SequenceConstruct` result
-        // later referenced inside a sibling subgraph) so capture threads it.
-        let value_type = containers.get(&vid).cloned();
-        let binding = if type_info.is_some() || shape_data.is_some() || value_type.is_some() {
-            Some(NodeIo {
-                type_info,
-                shape_data,
-                value_type,
-            })
-        } else {
-            None
-        };
+        let mut io = gather_value_io(graph, vid, types, shape_data, containers);
+        if let Some(info) = &mut io.type_info {
+            for dim in &mut info.shape {
+                *dim = DimExpr::from(interner.lower(dim));
+            }
+        }
+        if let Some(data) = &mut io.shape_data {
+            for dim in &mut data.elems {
+                *dim = DimExpr::from(interner.lower(dim));
+            }
+        }
+        let binding =
+            (io.type_info.is_some() || io.shape_data.is_some() || io.value_type.is_some())
+                .then_some(io);
         scope.insert(name.clone(), binding);
     }
 }
 
-/// Assemble the per-input [`NodeIo`]s for a node, aligned with `node.inputs`.
-fn gather_inputs(
-    node: &Node,
+fn gather_value_io(
+    graph: &Graph,
+    vid: ValueId,
     types: &HashMap<ValueId, TypeInfo>,
     shape_data: &HashMap<ValueId, ShapeData>,
     containers: &HashMap<ValueId, ValueType>,
-) -> Vec<NodeIo> {
-    node.inputs()
-        .iter()
-        .map(|slot| match slot {
-            Some(vid) => NodeIo {
-                type_info: types.get(vid).cloned(),
-                shape_data: shape_data.get(vid).cloned(),
-                value_type: containers.get(vid).cloned(),
-            },
-            None => NodeIo::default(),
-        })
-        .collect()
+) -> NodeIo {
+    let type_info = types.get(&vid).cloned();
+    let value_type = containers.get(&vid).cloned().or_else(|| {
+        if type_info.is_some() {
+            return None;
+        }
+        let dtype = graph.try_value(vid)?.tensor_dtype()?;
+        Some(ValueType::Tensor(TensorType::dtype_only(dtype)))
+    });
+    NodeIo {
+        type_info,
+        shape_data: shape_data.get(&vid).cloned(),
+        value_type,
+    }
 }
 
 /// The first fresh-symbol id to allocate: strictly above every symbol id already

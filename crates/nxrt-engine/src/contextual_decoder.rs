@@ -6,11 +6,12 @@ use crate::{ProcessorAllocationRole, ProcessorAllocationScope, ProcessorExternal
 use anyhow::{Context, ensure};
 use fancy_regex::budget::ExecutionBudget;
 use nxrt_model_io::Tokenizer;
+use nxrt_model_io::decoder::DecodeStage;
 use std::{
     collections::BTreeSet,
     sync::{Arc, OnceLock},
 };
-use tokenizers::{Decoder as _, decoders::DecoderWrapper};
+use tokenizers::decoders::Decode as _;
 
 /// An implementation workspace/materialization limit is an unknown result,
 /// not a language rejection. The caller may prepare a larger resource grant
@@ -164,15 +165,15 @@ struct StageBound {
     maximum: usize,
 }
 impl StageBound {
-    fn apply(&mut self, decoder: &DecoderWrapper, cap: usize) {
+    fn apply(&mut self, decoder: &DecodeStage, cap: usize) {
         match decoder {
-            DecoderWrapper::Sequence(sequence) => {
-                for stage in sequence.get_decoders() {
+            DecodeStage::Sequence(sequence) => {
+                for stage in sequence {
                     self.apply(stage, cap);
                 }
                 return;
             }
-            DecoderWrapper::Replace(replace) => {
+            DecodeStage::Replace(replace) => {
                 self.bytes = self
                     .bytes
                     .saturating_add(
@@ -182,35 +183,33 @@ impl StageBound {
                     )
                     .min(cap);
             }
-            DecoderWrapper::ByteFallback(_) => self.bytes = self.bytes.saturating_mul(3).min(cap),
-            DecoderWrapper::ByteLevel(_) => {
+            DecodeStage::ByteFallback(_) => self.bytes = self.bytes.saturating_mul(3).min(cap),
+            DecodeStage::ByteLevel(_) => {
                 self.bytes = self.bytes.saturating_mul(3).min(cap);
                 self.units = 1;
             }
-            DecoderWrapper::Fuse(_) => self.units = 1,
-            DecoderWrapper::WordPiece(_) => {
+            DecodeStage::Fuse(_) => self.units = 1,
+            DecodeStage::WordPiece(_) => {
                 self.bytes = self.bytes.saturating_add(self.units).min(cap)
             }
-            DecoderWrapper::BPE(value) if value.suffix.is_empty() => {
+            DecodeStage::BPE(value) if value.suffix.is_empty() => {
                 self.bytes = self
                     .bytes
                     .saturating_mul(2)
                     .saturating_add(self.units)
                     .min(cap)
             }
-            DecoderWrapper::CTC(value)
-                if value.cleanup && value.word_delimiter_token.is_empty() =>
-            {
+            DecodeStage::CTC(value) if value.cleanup && value.word_delimiter_token.is_empty() => {
                 self.bytes = self
                     .bytes
                     .saturating_mul(2)
                     .saturating_add(self.units)
                     .min(cap)
             }
-            DecoderWrapper::BPE(_)
-            | DecoderWrapper::CTC(_)
-            | DecoderWrapper::Metaspace(_)
-            | DecoderWrapper::Strip(_) => {}
+            DecodeStage::BPE(_)
+            | DecodeStage::CTC(_)
+            | DecodeStage::Metaspace(_)
+            | DecodeStage::Strip(_) => {}
         }
         self.maximum = self.maximum.max(self.bytes);
     }
@@ -228,7 +227,7 @@ enum Stage {
         path: String,
     },
     Canonical {
-        decoder: DecoderWrapper,
+        decoder: DecodeStage,
         path: String,
     },
 }
@@ -246,12 +245,12 @@ pub(crate) struct ContextualDecoderPlan {
 }
 
 fn flatten<'a>(
-    decoder: &'a DecoderWrapper,
+    decoder: &'a DecodeStage,
     path: String,
-    output: &mut Vec<(&'a DecoderWrapper, String)>,
+    output: &mut Vec<(&'a DecodeStage, String)>,
 ) {
-    if let DecoderWrapper::Sequence(sequence) = decoder {
-        for (index, child) in sequence.get_decoders().iter().enumerate() {
+    if let DecodeStage::Sequence(sequence) = decoder {
+        for (index, child) in sequence.iter().enumerate() {
             flatten(child, format!("{path}.decoders[{index}]"), output);
         }
     } else {
@@ -260,19 +259,17 @@ fn flatten<'a>(
 }
 impl ContextualDecoderPlan {
     pub(crate) fn required(tokenizer: &Tokenizer) -> anyhow::Result<bool> {
-        fn visit(decoder: &DecoderWrapper) -> anyhow::Result<bool> {
+        fn visit(decoder: &DecodeStage) -> anyhow::Result<bool> {
             match decoder {
-                DecoderWrapper::Sequence(sequence) => {
-                    for child in sequence.get_decoders() {
+                DecodeStage::Sequence(sequence) => {
+                    for child in sequence {
                         if visit(child)? {
                             return Ok(true);
                         }
                     }
                     Ok(false)
                 }
-                DecoderWrapper::Replace(replace) => {
-                    Ok(crate::byte_stream::replace_is_regex(replace))
-                }
+                DecodeStage::Replace(replace) => Ok(crate::byte_stream::replace_is_regex(replace)),
                 _ => Ok(false),
             }
         }
@@ -341,7 +338,7 @@ impl ContextualDecoderPlan {
         let mut specification = 0usize;
         for (decoder, path) in source {
             match decoder {
-                DecoderWrapper::Replace(replace) => {
+                DecodeStage::Replace(replace) => {
                     specification = specification
                         .checked_add(crate::byte_stream::contextual_replace_specification_bytes(
                             replace,
@@ -361,7 +358,7 @@ impl ContextualDecoderPlan {
                     )?;
                     stages.push(Stage::Replace { specification });
                 }
-                DecoderWrapper::Strip(strip) => stages.push(Stage::Strip {
+                DecodeStage::Strip(strip) => stages.push(Stage::Strip {
                     character: strip.content,
                     start: strip.start,
                     stop: strip.stop,
@@ -459,20 +456,20 @@ impl ContextualDecoderPlan {
             match stage {
                 Stage::Replace { .. } | Stage::Strip { .. } if !boundary => {}
                 Stage::Canonical {
-                    decoder: DecoderWrapper::ByteLevel(_),
+                    decoder: DecodeStage::ByteLevel(_),
                     ..
                 } if !boundary => {
                     boundary = true;
                     fused = true;
                 }
                 Stage::Canonical {
-                    decoder: DecoderWrapper::ByteFallback(_),
+                    decoder: DecodeStage::ByteFallback(_),
                     ..
                 } if !boundary => {
                     boundary = true;
                 }
                 Stage::Canonical {
-                    decoder: DecoderWrapper::Fuse(_),
+                    decoder: DecodeStage::Fuse(_),
                     ..
                 } => {
                     boundary = true;
@@ -514,13 +511,12 @@ impl ContextualDecoderPlan {
         ExecutionBudget::precompiled(self.limits.work, self.regex_workspace_limit, cancelled)
     }
     fn replacement_count(tokenizer: &Tokenizer) -> anyhow::Result<u64> {
-        fn count(decoder: &DecoderWrapper) -> Option<u64> {
+        fn count(decoder: &DecodeStage) -> Option<u64> {
             match decoder {
-                DecoderWrapper::Sequence(sequence) => sequence
-                    .get_decoders()
+                DecodeStage::Sequence(sequence) => sequence
                     .iter()
                     .try_fold(0u64, |n, d| n.checked_add(count(d)?)),
-                DecoderWrapper::Replace(_) => Some(1),
+                DecodeStage::Replace(_) => Some(1),
                 _ => Some(0),
             }
         }
@@ -738,7 +734,7 @@ impl ContextualDecoderPlan {
         if let Some(contract) = self.streaming_contract.get() {
             return self.decode_streaming(contract, ids, budget);
         }
-        let specials = self.tokenizer.inner().get_added_vocabulary();
+        let specials = self.tokenizer.inner();
         let mut units = Vec::new();
         let mut bytes = 0usize;
         for &id in ids {
@@ -875,12 +871,7 @@ impl ContextualTextState {
         let token = self.plan.tokenizer.inner().id_to_token(id)
             .context("contextual token is absent from the actual tokenizer vocabulary; retain the previous decoder state")?;
         let filtered = !self.plan.preserved.contains(&id)
-            && self
-                .plan
-                .tokenizer
-                .inner()
-                .get_added_vocabulary()
-                .is_special_token(&token);
+            && self.plan.tokenizer.inner().is_special_token(&token);
         let raw_bytes = self
             .raw_bytes
             .checked_add(if filtered { 0 } else { token.len() })

@@ -12,11 +12,14 @@ on:
       - "crates/nxrt-ep-api/**"
       - "crates/nxrt-ep-cpu/**"
       - "crates/nxrt-ep-drift-plugin/**"
+      - "crates/nxrt-ep-ops/**"
       - "crates/nxrt-ep-plugin/**"
+      - "crates/nxrt-executor/**"
       - "crates/nxrt-ir/**"
       - "crates/nxrt-loader/**"
       - "crates/nxrt-session/**"
       - "crates/nxrt-shape-inference/**"
+      - "crates/nxrt-tensor/**"
   workflow_dispatch:
 
 permissions:
@@ -105,7 +108,7 @@ jobs:
         run: |
           export NXRT_ML_DRIFT_BACKEND_LIBRARY="$PWD/drift-artifacts/libnxrt_drift_opengl_es.so"
           export NXRT_ML_DRIFT_TEST_PLUGIN="$PWD/drift-artifacts/libnxrt_ep_drift_plugin.so"
-          for test in strict_session strict_numeric_cast; do
+          for test in strict_matrix_admission strict_tensor_scatter strict_rms_admission strict_projection_accounting strict_recurrent_admission strict_narrow_swish strict_range strict_session strict_numeric_cast; do
             log="drift-artifacts/${test//_/-}.log"
             cargo test --locked --release -p nxrt-ep-drift-plugin \
               --test strict_session -- "$test" --exact --ignored --nocapture \
@@ -139,6 +142,43 @@ jobs:
           grep -E ' _ReleaseEpFactory$' drift-plugin-symbols.txt
           grep -E ' _nxrt_drift_compiled_regions$' drift-plugin-symbols.txt
           grep -E ' _nxrt_plugin_retain_model_function$' drift-plugin-symbols.txt
+      - name: Exercise Metal graph diagnostics
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          NXRT_ML_DRIFT_TEST_DEVICE: metal
+        run: |
+          metal="$(swift -e 'import Metal; print(MTLCreateSystemDefaultDevice() == nil ? "unavailable" : "available")')"
+          if [ "$metal" = unavailable ]; then
+            echo "::warning::This macOS runner has no Metal device; whole-graph diagnostics were not run."
+            exit 0
+          fi
+          test "$metal" = available
+          export NXRT_ML_DRIFT_BACKEND_LIBRARY="$PWD/drift-artifacts/libnxrt_drift_metal.dylib"
+          export NXRT_ML_DRIFT_TEST_PLUGIN="$PWD/drift-artifacts/libnxrt_ep_drift_plugin.dylib"
+          for mode in 0 1; do
+            NXRT_DRIFT_COMPILE_PARTITION="$mode" cargo test --locked --release \
+              -p nxrt-ep-drift-plugin --test strict_session -- \
+              strict_projection_accounting --exact --ignored \
+              | tee "drift-artifacts/projection-accounting-$mode.log"
+            grep -F '1 passed; 0 failed' "drift-artifacts/projection-accounting-$mode.log"
+          done
+          cargo test --locked --release -p nxrt-ep-drift-plugin --lib -- \
+            metal_v5_tensor_scatter_whole_graph_linear_circular_and_in_place_kv --ignored \
+            | tee drift-artifacts/checked-tensor-scatter-metal.log
+          grep -F '1 passed; 0 failed' drift-artifacts/checked-tensor-scatter-metal.log
+          cargo test --locked --release -p nxrt-ep-drift-plugin --lib -- --ignored --exact \
+            drift::tests::decoder_block::metal_v5_host_copy_async_completes_before_returning_its_fence \
+            | tee drift-artifacts/host-copy-metal.log
+          grep -F '1 passed; 0 failed' drift-artifacts/host-copy-metal.log
+          cargo test --locked --release -p nxrt-ep-drift-plugin --lib -- --ignored --exact \
+            drift::tests::decoder_block::metal_v5_whole_graph_packed_row_gather \
+            | tee drift-artifacts/compact-packed-rows-metal.log
+          grep -F '1 passed; 0 failed' drift-artifacts/compact-packed-rows-metal.log
+          cargo test --locked --release -p nxrt-ep-drift-plugin --lib -- --ignored --exact \
+            range::metal_integer_range_keeps_the_host_cutoff \
+            | tee drift-artifacts/range-host-cutoff-metal.log
+          grep -F '1 passed; 0 failed' drift-artifacts/range-host-cutoff-metal.log
       - name: Check Windows DLL exports
         if: runner.os == 'Windows'
         shell: pwsh

@@ -209,6 +209,10 @@ fn affine_moe_publishes_only_validated_output_even_when_down_scales_alias() {
 fn packed_validation_nodes_share_one_governed_flag_without_private_allocations() {
     let ep = common::require_cuda();
     let runtime = ep.runtime();
+    // This contract covers the borrowed flag's synchronous eager validation, so
+    // opt out of the runtime's deferred eager fast path (restored below).
+    let prior_deferral = runtime.eager_sync_deferred();
+    runtime.set_defer_eager_sync(false);
     let mut workspace = None;
     let mut lane_origin = None;
     for (name, domain, opset, inputs, dtype, shape, attrs, expected) in cases() {
@@ -330,6 +334,27 @@ fn packed_validation_nodes_share_one_governed_flag_without_private_allocations()
             invalid.contains("outside") || invalid.contains("count"),
             "{name}: {invalid}"
         );
+        if name == "PackedGroupedMatMul" {
+            // Deferred eager runs skip the host readback and latch the
+            // violation on device for the request-level check instead.
+            common::reset_capture_error_for_isolated_test(runtime).unwrap();
+            runtime.set_defer_eager_sync(true);
+            kernel
+                .execute_in_context(
+                    &views,
+                    &mut outputs,
+                    nxrt_ep_api::resources::KernelExecutionContext::new(Some(flag), None),
+                )
+                .unwrap();
+            assert_eq!(
+                runtime.check_capture_error().unwrap()
+                    & nxrt_ep_cuda::PACKED_GROUPED_CAPTURE_ERROR_ROUTE,
+                nxrt_ep_cuda::PACKED_GROUPED_CAPTURE_ERROR_ROUTE,
+                "{name} must latch an out-of-range expert id when eager sync is deferred"
+            );
+            runtime.set_defer_eager_sync(false);
+            common::reset_capture_error_for_isolated_test(runtime).unwrap();
+        }
         unsafe {
             runtime
                 .htod(
@@ -361,4 +386,5 @@ fn packed_validation_nodes_share_one_governed_flag_without_private_allocations()
             "{name} must not allocate/free private status backing"
         );
     }
+    runtime.set_defer_eager_sync(prior_deferral);
 }

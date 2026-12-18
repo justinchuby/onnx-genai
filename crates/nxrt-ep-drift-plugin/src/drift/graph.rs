@@ -1,11 +1,14 @@
 //! Translate a concrete ONNX graph to one primitive Drift executable.
 
 use std::{
-    collections::HashMap,
+    cell::OnceCell,
+    collections::{BTreeSet, HashMap},
     sync::{LazyLock, Mutex},
 };
 
-use nxrt_ep_api::{Kernel, TensorMetadata, TensorMut, TensorView};
+use nxrt_ep_api::{
+    Kernel, TensorMetadata, TensorMut, TensorView, resources::KernelExecutionContext,
+};
 use nxrt_ir::graph_rewrite::{OptimizationPass, PassContext};
 use nxrt_ir::pattern::{MatchSession, Pattern};
 use nxrt_ir::{DataType, Graph, Node, NodeId, ValueId, WeightRef, as_static_shape};
@@ -13,8 +16,12 @@ use nxrt_optimizer::recognition::{capture_node, capture_value};
 use nxrt_optimizer::{
     ConstantFolding, DeadNodeElimination,
     packed_matmul::PackedMatMulFusion,
-    quantized_grouped::{PackedGroupedSwiGluFusion, QuantizedGroupedFusion},
+    quantized_grouped::{
+        PackedGroupedSwiGluFusion, QuantizedGroupedFusion, closed_packed_replacement,
+    },
 };
+
+use crate::{elementwise::NarrowAddGeometry, scatter::TensorScatterBounds};
 
 use super::{
     Api, Buffer, Device, Dispatch, Result,
@@ -23,6 +30,7 @@ use super::{
     rewrite::{
         closed_options, compile_pattern, is_drift_op, no_artifacts_or_overload, structural_options,
     },
+    row_binding::{RowBinding, RowIndexCompiler},
 };
 
 static L2_NORMALIZATION_PATTERN: LazyLock<Pattern> = LazyLock::new(|| {
@@ -121,13 +129,14 @@ static SPARSE_INDEXED_ATTENTION_PATTERN: LazyLock<Pattern> = LazyLock::new(|| {
 
 #[cfg(test)]
 pub(crate) fn compile(device: &Device, graph: &Graph) -> Result<Executable> {
-    let (executable, checked, _, _) = compile_graph(
+    let (executable, index_status, _, _) = compile_graph(
         device,
         graph,
         crate::packed_codecs::PACKED_ROW_CHUNK_LIMIT,
         &[],
+        None,
     )?;
-    if checked {
+    if index_status.checked {
         return Err(invalid(
             "use the checked graph kernel for bounds-checked indexing",
         ));
@@ -270,6 +279,431 @@ fn has_unspecialized_model_function_call(graph: &Graph) -> bool {
         })
 }
 
+fn admits_grouped_projection<'g>(
+    graph: &'g Graph,
+    node: &Node,
+    matcher: &OnceCell<Option<MatchSession<'g>>>,
+    supports_whole_graph: &impl Fn() -> bool,
+) -> bool {
+    if !crate::grouped_matmul::matches(node) {
+        return false;
+    }
+    // The whole-graph emitter only lowers the packed replacement. Unfused
+    // dense banks belong to Drift's standalone GroupedMatMul kernel.
+    let Ok((mut folded, replacement)) = nxrt_ir::quantized_grouped::recognize_packed(graph, node)
+    else {
+        // A newly admitted retained pair needs the whole-graph device contract
+        // even when the caller forces whole-partition compilation.
+        return retained_grouped_replacement(graph, node, matcher).is_some()
+            && supports_whole_graph();
+    };
+    if !crate::packed_grouped::accepts_graph(&replacement)
+        || folded
+            .iter()
+            .any(|id| graph.node(*id).has_runtime_artifact())
+    {
+        return false;
+    }
+    folded.push(node.id());
+    matcher
+        .get_or_init(|| MatchSession::new(graph).ok())
+        .as_ref()
+        .is_some_and(|session| {
+            let outputs: Vec<_> = node.output_values().collect();
+            session.first_escaping_use(&folded, &outputs).is_none()
+        })
+}
+
+fn retained_grouped_replacement<'g>(
+    graph: &'g Graph,
+    node: &Node,
+    matcher: &OnceCell<Option<MatchSession<'g>>>,
+) -> Option<(NodeId, Node)> {
+    // This proof owns the retained producer and its projection, not any
+    // neighboring kernels. Mixed partitions use ordinary plugin dispatch.
+    let [output] = graph.outputs() else {
+        return None;
+    };
+    if graph.num_nodes() != 2 || node.outputs() != [Some(*output)] {
+        return None;
+    }
+    let [_, Some(decoded), _] = node.inputs() else {
+        return None;
+    };
+    let producer = graph.value(*decoded).producer()?;
+    let specialized = nxrt_ep_ops::gguf::specialize_packed_dequantize(graph.node(producer))?;
+    let session = matcher
+        .get_or_init(|| MatchSession::new(graph).ok())
+        .as_ref()?;
+    let replacement = closed_packed_replacement(graph, session, node, |_| Some(specialized))?;
+    if !crate::packed_grouped::accepts_graph(&replacement) {
+        return None;
+    }
+    let [Some(activation), Some(bank), Some(routes)] = replacement.inputs() else {
+        return None;
+    };
+    if graph.value(*routes).dtype() != DataType::Int64
+        || graph
+            .inputs()
+            .iter()
+            .any(|id| !replacement.inputs().contains(&Some(*id)))
+        || [activation, bank, routes].into_iter().any(|id| {
+            !graph.inputs().contains(id)
+                && !(graph.is_constant_initializer(*id)
+                    && matches!(graph.initializer(*id), Some(WeightRef::Inline(_))))
+        })
+    {
+        return None;
+    }
+    for &id in [activation, bank, routes, output] {
+        tensor(graph, id).ok()?;
+    }
+    let bank_bytes = graph.value(*bank).shape()[0].as_static()?;
+    let [rows, selections]: [usize; 2] = logical_shape(graph, *routes).ok()?.try_into().ok()?;
+    crate::packed_grouped::supports_graph_geometry(bank_bytes, rows.checked_mul(selections)?)
+        .then_some((producer, replacement))
+}
+
+fn admits_source_port(graph: &Graph, id: ValueId) -> bool {
+    let value = graph.value(id);
+    value.tensor_shape().is_some()
+        && matches!(
+            value.dtype(),
+            DataType::Float32
+                | DataType::Float16
+                | DataType::BFloat16
+                | DataType::Float8E4M3FN
+                | DataType::Int64
+                | DataType::Uint8
+        )
+}
+
+fn all_outputs_statically_empty(graph: &Graph) -> bool {
+    !graph.outputs().is_empty()
+        && graph.outputs().iter().all(|&out| {
+            graph
+                .value(out)
+                .tensor_shape()
+                .is_some_and(|shape| shape.iter().any(|dim| dim.as_static() == Some(0)))
+        })
+}
+
+fn has_half_word_padding(dtype: DataType, bytes: usize) -> bool {
+    matches!(dtype, DataType::Float16 | DataType::BFloat16) && bytes % 4 == 2
+}
+
+fn widened_f16(graph: &Graph, mut id: ValueId) -> bool {
+    while let Some(producer) = graph.value(id).producer().map(|id| graph.node(id)) {
+        if !producer.is_default_domain()
+            || !producer.overload.is_empty()
+            || producer.has_runtime_artifact()
+        {
+            return false;
+        }
+        let [Some(input)] = producer.inputs() else {
+            return false;
+        };
+        if matches!(producer.op_type.as_str(), "Transpose" | "Identity") {
+            id = *input;
+            continue;
+        }
+        return graph.value(*input).dtype() == DataType::Float16
+            && graph
+                .effective_opset(producer)
+                .and_then(|opset| crate::cast::cast_target(producer, opset))
+                == Some(DataType::Float32);
+    }
+    false
+}
+
+fn graph_float_matmul_fits_primitive(graph: &Graph, node: &Node) -> bool {
+    let ([Some(a), Some(b)], [Some(y)]) = (node.inputs(), node.outputs()) else {
+        return false;
+    };
+    let [a, b, y] = [a, b, y].map(|&id| graph.value(id));
+    if !node.attributes.is_empty()
+        || [a, b, y]
+            .iter()
+            .any(|value| value.dtype() != DataType::Float32)
+    {
+        return false;
+    }
+    let (Some(a), Some(b)) = (a.tensor_shape(), b.tensor_shape()) else {
+        return false;
+    };
+    let wire_batch = |shape: &[nxrt_ir::Dim]| match shape {
+        [_, _] => Some(nxrt_ir::Dim::Static(1)),
+        [batch, _, _] | [nxrt_ir::Dim::Static(1), batch, _, _] => Some(*batch),
+        _ => None,
+    };
+    matches!(
+        (wire_batch(a), wire_batch(b)),
+        (Some(left), Some(right))
+            if (right == nxrt_ir::Dim::Static(1) || left == right)
+                && a.last().and_then(|dim| dim.as_static()).is_some_and(|k| k > 0)
+                && a.last() == b.get(b.len() - 2)
+    )
+}
+
+fn is_flat_packed_float(dtype: DataType) -> bool {
+    matches!(
+        dtype,
+        DataType::Float16 | DataType::BFloat16 | DataType::Float8E4M3FN
+    )
+}
+
+fn packed_transpose_keeps_element_order(graph: &Graph, node: &Node) -> bool {
+    let ([Some(input)], [Some(output)]) = (node.inputs(), node.outputs()) else {
+        return false;
+    };
+    let (input, output) = (graph.value(*input), graph.value(*output));
+    let (Some(shape), Some(result)) = (input.tensor_shape(), output.tensor_shape()) else {
+        return false;
+    };
+    if input.dtype() != output.dtype()
+        || shape.len() != result.len()
+        || node.attributes.keys().any(|key| key != "perm")
+    {
+        return false;
+    }
+    let perm = match node.attr("perm") {
+        Some(attr) => {
+            let Some(perm) = attr.as_ints().filter(|perm| perm.len() == shape.len()) else {
+                return false;
+            };
+            let Some(perm) = perm
+                .iter()
+                .map(|&axis| usize::try_from(axis).ok())
+                .collect::<Option<Vec<_>>>()
+            else {
+                return false;
+            };
+            perm
+        }
+        None => (0..shape.len()).rev().collect(),
+    };
+    let mut seen = vec![false; shape.len()];
+    perm.iter().zip(result).all(|(&axis, dim)| {
+        shape.get(axis) == Some(dim) && !std::mem::replace(&mut seen[axis], true)
+    }) && perm
+        .iter()
+        .copied()
+        .filter(|&axis| shape[axis].as_static() != Some(1))
+        .is_sorted()
+}
+
+fn matmul_result_is_shape_only(graph: &Graph, node: &Node) -> bool {
+    let [Some(output)] = node.outputs() else {
+        return false;
+    };
+    if graph.outputs().contains(output) || !graph.subgraphs().is_empty() {
+        return false;
+    }
+    let uses = graph.uses(*output);
+    !uses.is_empty()
+        && uses.into_iter().all(|(consumer, slot)| {
+            let consumer = graph.node(consumer);
+            slot == 0
+                && consumer.is_default_domain()
+                && consumer.op_type == "Shape"
+                && graph
+                    .effective_opset(consumer)
+                    .is_some_and(|version| version >= 1)
+                && consumer.overload.is_empty()
+                && !consumer.has_runtime_artifact()
+        })
+}
+
+fn recurrence_ports_have_dtype(
+    graph: &Graph,
+    node: &Node,
+    admits: impl Fn(DataType) -> bool,
+) -> bool {
+    node.input_values()
+        .chain(node.output_values())
+        .all(|id| admits(graph.value(id).dtype()))
+}
+
+fn range_needs_value_sized_standalone(graph: &Graph, node: &Node) -> bool {
+    graph.nodes().len() == 1
+        && node
+            .input_values()
+            .any(|id| graph.inputs().contains(&id) && !graph.is_constant_initializer(id))
+        && node.output_values().any(|id| {
+            graph.value(id).tensor_shape().is_none_or(|shape| {
+                shape.iter().any(|extent| {
+                    !extent.is_static()
+                        && !graph.inputs().iter().any(|&id| {
+                            graph
+                                .value(id)
+                                .tensor_shape()
+                                .is_some_and(|shape| shape.contains(extent))
+                        })
+                })
+            })
+        })
+}
+
+fn admits_source_node<'g>(
+    graph: &'g Graph,
+    node: &Node,
+    grouped_matcher: &OnceCell<Option<MatchSession<'g>>>,
+    supports_whole_graph: &impl Fn() -> bool,
+) -> bool {
+    let specialized = specialize_gguf_for_graph(node);
+    let effective = specialized.as_ref().unwrap_or(node);
+    let version = if specialized.is_some() {
+        if effective.is_default_domain() { 29 } else { 1 }
+    } else {
+        graph.effective_opset(node).unwrap_or(0)
+    };
+    if !effective.overload.is_empty()
+        || effective.has_runtime_artifact()
+        || effective.attributes.values().any(|attr| {
+            matches!(
+                attr,
+                nxrt_ir::Attribute::Graph(_) | nxrt_ir::Attribute::Graphs(_)
+            )
+        })
+    {
+        return false;
+    }
+    if !effective.is_default_domain() {
+        return crate::packed_codecs::is_dequantize_gather(effective, version)
+            || crate::packed_matmul::accepts_graph(effective)
+            || crate::packed_grouped::accepts_graph(effective);
+    }
+    if effective.op_type == "MatMul" {
+        return graph_float_matmul_fits_primitive(graph, effective)
+            || matmul_result_is_shape_only(graph, effective);
+    }
+    if effective.op_type == "Transpose"
+        && effective
+            .input_values()
+            .any(|id| is_flat_packed_float(graph.value(id).dtype()))
+    {
+        return packed_transpose_keeps_element_order(graph, effective);
+    }
+    if effective.op_type == "RMSNormalization" {
+        return crate::layer_normalization::admits_graph_rms_fp32(effective, graph, version);
+    }
+    if effective.op_type == "Range" && range_needs_value_sized_standalone(graph, effective) {
+        // Unlike a shape-derived Range in a larger graph, an isolated Range
+        // with an unbound extent needs the per-node runtime scalar sizing path.
+        return false;
+    }
+    if effective.op_type == "Swish" {
+        return crate::elementwise::swish_alpha(effective, version).is_some()
+            && effective
+                .input_values()
+                .chain(effective.output_values())
+                .all(|id| {
+                    matches!(
+                        graph.value(id).dtype(),
+                        DataType::Float32 | DataType::Undefined
+                    )
+                });
+    }
+    if effective.op_type == "Add"
+        && effective
+            .input_values()
+            .chain(effective.output_values())
+            .any(|id| crate::elementwise::narrow_add_format(graph.value(id).dtype()).is_some())
+    {
+        let Some(ports) = crate::elementwise::narrow_add_ports(effective, graph, version) else {
+            return false;
+        };
+        // Whole-graph output binding can skip specialization for empty runs.
+        // Leave unresolved narrow broadcasts to the checked per-node path.
+        let [Some(a), Some(b), Some(y)] = ports.map(|value| {
+            value
+                .tensor_shape()
+                .and_then(|shape| as_static_shape(shape))
+        }) else {
+            return false;
+        };
+        return matches!(
+            NarrowAddGeometry::checked(&a, &b),
+            Ok(NarrowAddGeometry::Dense(geometry)) if geometry.output == y
+        );
+    }
+    if crate::linear_attention::matches(effective, version) {
+        // A standalone recurrence can handle an empty update without a GPU
+        // graph, while still validating its inputs and copying the carry.
+        let prefer_standalone = graph.nodes().len() == 1
+            && !effective
+                .input_values()
+                .next()
+                .and_then(|query| graph.value(query).tensor_shape())
+                .is_some_and(|shape| {
+                    matches!(shape.as_slice(), [batch, tokens, _]
+                        if [batch, tokens].iter().all(|dim| dim.as_static().is_some_and(|n| n > 0)))
+                });
+        return !prefer_standalone
+            && recurrence_ports_have_dtype(graph, effective, |dtype| {
+                matches!(dtype, DataType::Float32 | DataType::Undefined)
+            })
+            && crate::linear_attention::Spec::parse(effective, version).is_ok();
+    }
+    admits_grouped_projection(graph, effective, grouped_matcher, supports_whole_graph)
+        || is_static_view(effective)
+        || graph_reduction(graph, effective).is_some()
+        || crate::cast::cast_target(effective, version).is_some()
+        || crate::cast::is_cast_like(effective, version)
+        || crate::SelectOp::for_node(effective, version).is_some()
+        || crate::attention::AttentionSpec::parse(effective, version).is_some()
+        || crate::rotary::Rotary::accepts_graph_node(effective, version)
+        || (crate::causal_conv::matches(effective, version)
+            && crate::causal_conv::Spec::parse(effective, version).is_ok())
+        || crate::gather_elements::is_gather_elements(effective, version)
+        || crate::scatter::is_scatter_elements(effective, version)
+        || crate::scatter::is_tensor_scatter(effective, version)
+        || nxrt_ir::packed_matmul::is_transposed_gemm(graph, effective)
+        || is_graph_conv_or_transpose(graph, effective)
+        || is_graph_layer_norm(effective, version)
+        || is_graph_resize(graph, effective)
+        || (effective.op_type == "ConstantOfShape"
+            && matches!(
+                effective.outputs(),
+                [Some(out)]
+                    if matches!(
+                        graph.value(*out).dtype(),
+                        DataType::Float32 | DataType::Int64
+                    )
+            ))
+        || matches!(
+            effective.op_type.as_str(),
+            "Shape"
+                | "Constant"
+                | "Range"
+                | "Abs"
+                | "Add"
+                | "BitwiseXor"
+                | "Clip"
+                | "Concat"
+                | "Cos"
+                | "DequantizePacked"
+                | "Div"
+                | "Gelu"
+                | "Max"
+                | "Min"
+                | "Mod"
+                | "Mul"
+                | "Neg"
+                | "Relu"
+                | "Sigmoid"
+                | "Sign"
+                | "Sin"
+                | "Softmax"
+                | "Softplus"
+                | "Split"
+                | "Sqrt"
+                | "Sub"
+                | "TopK"
+                | "Transpose"
+        )
+}
+
 pub(crate) fn diagnose_source_rejection(graph: &Graph) -> String {
     if has_unspecialized_model_function_call(graph) {
         return "has unspecialized model_functions call".into();
@@ -277,20 +711,13 @@ pub(crate) fn diagnose_source_rejection(graph: &Graph) -> String {
     if let Err(errs) = graph.validate() {
         return format!("invalid IR: {:?}", &errs[..errs.len().min(3)]);
     }
+    if all_outputs_statically_empty(graph) {
+        return "all output tensors are empty; use standalone shape-checked dispatch".into();
+    }
     let mut bad = Vec::new();
     for &id in graph.inputs().iter().chain(graph.outputs()) {
-        let v = graph.value(id);
-        if v.tensor_shape().is_none()
-            || !matches!(
-                v.dtype(),
-                DataType::Float32
-                    | DataType::Float16
-                    | DataType::BFloat16
-                    | DataType::Float8E4M3FN
-                    | DataType::Int64
-                    | DataType::Uint8
-            )
-        {
+        if !admits_source_port(graph, id) {
+            let v = graph.value(id);
             bad.push(format!(
                 "port {:?} {:?} {:?}",
                 v.name,
@@ -299,97 +726,14 @@ pub(crate) fn diagnose_source_rejection(graph: &Graph) -> String {
             ));
         }
     }
+    let grouped_matcher = OnceCell::new();
     for node in graph.nodes().values() {
-        let version = graph.effective_opset(node).unwrap_or(0);
-        let specialized = specialize_gguf_for_graph(node);
-        let effective = specialized.as_ref().unwrap_or(node);
-        let eff_version = if specialized.is_some() {
-            if effective.is_default_domain() { 29 } else { 1 }
-        } else {
-            version
-        };
-        let ok = effective.overload.is_empty()
-            && !effective.has_runtime_artifact()
-            && !effective.attributes.values().any(|attr| {
-                matches!(
-                    attr,
-                    nxrt_ir::Attribute::Graph(_) | nxrt_ir::Attribute::Graphs(_)
-                )
-            })
-            && if !effective.is_default_domain() {
-                crate::packed_codecs::is_dequantize_gather(effective, eff_version)
-                    || crate::packed_matmul::accepts_graph(effective)
-                    || crate::packed_grouped::accepts_graph(effective)
-            } else {
-                is_static_view(effective)
-                    || graph_reduction(graph, effective).is_some()
-                    || crate::cast::cast_target(effective, eff_version).is_some()
-                    || crate::cast::is_cast_like(effective, eff_version)
-                    || crate::SelectOp::for_node(effective, eff_version).is_some()
-                    || crate::attention::AttentionSpec::parse(effective, eff_version).is_some()
-                    || crate::rotary::Rotary::accepts_graph_node(effective, eff_version)
-                    || (crate::causal_conv::matches(effective, eff_version)
-                        && crate::causal_conv::Spec::parse(effective, eff_version).is_ok())
-                    || (crate::linear_attention::matches(effective, eff_version)
-                        && crate::linear_attention::Spec::parse(effective, eff_version).is_ok())
-                    || crate::gather_elements::is_gather_elements(effective, eff_version)
-                    || crate::scatter::is_scatter_elements(effective, eff_version)
-                    || crate::scatter::is_tensor_scatter(effective, eff_version)
-                    || nxrt_ir::packed_matmul::is_transposed_gemm(graph, effective)
-                    || is_graph_conv_or_transpose(graph, effective)
-                    || is_graph_layer_norm(effective, eff_version)
-                    || is_graph_resize(graph, effective)
-                    || (effective.op_type == "ConstantOfShape"
-                        && matches!(
-                            effective.outputs(),
-                            [Some(out)]
-                                if matches!(
-                                    graph.value(*out).dtype(),
-                                    DataType::Float32 | DataType::Int64
-                                )
-                        ))
-                    || matches!(
-                        effective.op_type.as_str(),
-                        "Shape"
-                            | "Constant"
-                            | "Range"
-                            | "Abs"
-                            | "Add"
-                            | "BitwiseXor"
-                            | "Clip"
-                            | "Concat"
-                            | "Cos"
-                            | "DequantizePacked"
-                            | "Div"
-                            | "Gelu"
-                            | "GroupedMatMul"
-                            | "MatMul"
-                            | "Max"
-                            | "Min"
-                            | "Mod"
-                            | "Mul"
-                            | "Neg"
-                            | "Relu"
-                            | "RMSNormalization"
-                            | "Sigmoid"
-                            | "Sign"
-                            | "Sin"
-                            | "Softmax"
-                            | "Softplus"
-                            | "Split"
-                            | "Sqrt"
-                            | "Sub"
-                            | "Swish"
-                            | "TopK"
-                            | "Transpose"
-                    )
-            };
-        if !ok {
+        if !admits_source_node(graph, node, &grouped_matcher, &|| true) {
             bad.push(format!(
                 "node({}::{} v{} name={})",
                 node.domain(),
                 node.op_type,
-                version,
+                graph.effective_opset(node).unwrap_or(0),
                 node.name
             ));
             if bad.len() >= 10 {
@@ -451,118 +795,40 @@ pub(crate) fn has_gpu_compute(graph: &Graph) -> bool {
     })
 }
 
-pub(crate) fn backend_supports_whole_graph(api: &Api) -> bool {
+pub(super) fn whole_graph_capable(capabilities: u64) -> bool {
     let required =
         u64::from(ffi::NXRT_DRIFT_FFI_THREAD_TRANSFER | ffi::NXRT_DRIFT_FFI_HOST_VISIBLE);
-    Device::open_device(api.clone(), 0)
-        .and_then(|device| device.info())
-        .is_ok_and(|info| info.capabilities & required == required)
+    capabilities & required == required
 }
 
+pub(crate) fn backend_supports_whole_graph(api: &Api) -> bool {
+    Device::open_device(api.clone(), 0)
+        .and_then(|device| device.info())
+        .is_ok_and(|info| whole_graph_capable(info.capabilities))
+}
+
+#[cfg(test)]
 pub(crate) fn admits_source(graph: &Graph) -> bool {
-    !has_unspecialized_model_function_call(graph)
-        && graph.validate().is_ok()
-        && graph.inputs().iter().chain(graph.outputs()).all(|&id| {
-            let value = graph.value(id);
-            value.tensor_shape().is_some()
-                && matches!(
-                    value.dtype(),
-                    DataType::Float32
-                        | DataType::Float16
-                        | DataType::BFloat16
-                        | DataType::Float8E4M3FN
-                        | DataType::Int64
-                        | DataType::Uint8
-                )
-        })
-        && graph.nodes().values().all(|node| {
-            let version = graph.effective_opset(node).unwrap_or(0);
-            let specialized = specialize_gguf_for_graph(node);
-            let effective = specialized.as_ref().unwrap_or(node);
-            let eff_version = if specialized.is_some() {
-                if effective.is_default_domain() { 29 } else { 1 }
-            } else {
-                version
-            };
-            if !effective.overload.is_empty()
-                || effective.has_runtime_artifact()
-                || effective.attributes.values().any(|attr| {
-                    matches!(
-                        attr,
-                        nxrt_ir::Attribute::Graph(_) | nxrt_ir::Attribute::Graphs(_)
-                    )
-                })
-            {
-                return false;
-            }
-            if !effective.is_default_domain() {
-                return crate::packed_codecs::is_dequantize_gather(effective, eff_version)
-                    || crate::packed_matmul::accepts_graph(effective)
-                    || crate::packed_grouped::accepts_graph(effective);
-            }
-            is_static_view(effective)
-                || graph_reduction(graph, effective).is_some()
-                || crate::cast::cast_target(effective, eff_version).is_some()
-                || crate::cast::is_cast_like(effective, eff_version)
-                || crate::SelectOp::for_node(effective, eff_version).is_some()
-                || crate::attention::AttentionSpec::parse(effective, eff_version).is_some()
-                || crate::rotary::Rotary::accepts_graph_node(effective, eff_version)
-                || (crate::causal_conv::matches(effective, eff_version)
-                    && crate::causal_conv::Spec::parse(effective, eff_version).is_ok())
-                || (crate::linear_attention::matches(effective, eff_version)
-                    && crate::linear_attention::Spec::parse(effective, eff_version).is_ok())
-                || crate::gather_elements::is_gather_elements(effective, eff_version)
-                || crate::scatter::is_scatter_elements(effective, eff_version)
-                || crate::scatter::is_tensor_scatter(effective, eff_version)
-                || nxrt_ir::packed_matmul::is_transposed_gemm(graph, effective)
-                || is_graph_conv_or_transpose(graph, effective)
-                || is_graph_layer_norm(effective, eff_version)
-                || is_graph_resize(graph, effective)
-                || (effective.op_type == "ConstantOfShape"
-                    && matches!(
-                        effective.outputs(),
-                        [Some(out)]
-                            if matches!(
-                                graph.value(*out).dtype(),
-                                DataType::Float32 | DataType::Int64
-                            )
-                    ))
-                || matches!(
-                    effective.op_type.as_str(),
-                    "Shape"
-                        | "Constant"
-                        | "Range"
-                        | "Abs"
-                        | "Add"
-                        | "BitwiseXor"
-                        | "Clip"
-                        | "Concat"
-                        | "Cos"
-                        | "DequantizePacked"
-                        | "Div"
-                        | "Gelu"
-                        | "GroupedMatMul"
-                        | "MatMul"
-                        | "Max"
-                        | "Min"
-                        | "Mod"
-                        | "Mul"
-                        | "Neg"
-                        | "Relu"
-                        | "RMSNormalization"
-                        | "Sigmoid"
-                        | "Sign"
-                        | "Sin"
-                        | "Softmax"
-                        | "Softplus"
-                        | "Split"
-                        | "Sqrt"
-                        | "Sub"
-                        | "Swish"
-                        | "TopK"
-                        | "Transpose"
-                )
-        })
+    admits_source_on_backend(graph, || true)
+}
+
+pub(crate) fn admits_source_on_backend(
+    graph: &Graph,
+    supports_whole_graph: impl Fn() -> bool,
+) -> bool {
+    let grouped_matcher = OnceCell::new();
+    graph.validate().is_ok()
+        && !all_outputs_statically_empty(graph)
+        && !has_unspecialized_model_function_call(graph)
+        && graph
+            .inputs()
+            .iter()
+            .chain(graph.outputs())
+            .all(|&id| admits_source_port(graph, id))
+        && graph
+            .nodes()
+            .values()
+            .all(|node| admits_source_node(graph, node, &grouped_matcher, &supports_whole_graph))
 }
 
 fn graph_timer() -> Option<std::time::Instant> {
@@ -573,6 +839,11 @@ fn graph_timer() -> Option<std::time::Instant> {
 }
 
 type InputBinding = (usize, std::ops::Range<usize>);
+
+struct GraphIndexStatus {
+    checked: bool,
+    tensor_scatter_inputs: Vec<(usize, TensorScatterBounds)>,
+}
 
 /// Only immutable, valid indices can narrow the binding. Runtime indices keep
 /// the full-bank path, including its device-side validation behavior.
@@ -2199,13 +2470,15 @@ fn compile_graph(
     graph: &Graph,
     chunk_limit: usize,
     aliased_outputs: &[bool],
+    row_compiler: Option<&RowIndexCompiler>,
 ) -> Result<(
     Executable,
-    bool,
+    GraphIndexStatus,
     Vec<InputBinding>,
-    Vec<super::row_binding::RowBinding>,
+    Vec<RowBinding>,
 )> {
     let started = graph_timer();
+    let operations = graph.nodes().len();
     graph
         .validate()
         .map_err(|errors| invalid(format!("invalid ONNX graph: {errors:?}")))?;
@@ -2224,9 +2497,19 @@ fn compile_graph(
         .nodes()
         .values()
         .any(|node| node.is_default_domain() && node.op_type == "CastLike");
+    let retained_projection = graph
+        .outputs()
+        .first()
+        .and_then(|&id| graph.value(id).producer())
+        .and_then(|id| retained_grouped_replacement(graph, graph.node(id), &OnceCell::new()));
     let gguf_rewrites: Vec<(NodeId, Node)> = graph
         .nodes()
         .iter()
+        .filter(|(id, _)| {
+            retained_projection
+                .as_ref()
+                .is_none_or(|(producer, _)| id != producer)
+        })
         .filter_map(|(node_id, node)| specialize_gguf_for_graph(node).map(|n| (node_id, n)))
         .collect();
     let fuse_packed = graph.nodes().values().any(|node| {
@@ -2249,6 +2532,7 @@ fn compile_graph(
     let rewritten;
     let graph = if fold_shapes
         || normalize_cast_like
+        || retained_projection.is_some()
         || !gguf_rewrites.is_empty()
         || fuse_packed
         || fuse_writeback
@@ -2257,6 +2541,11 @@ fn compile_graph(
     {
         let mut candidate = graph.clone();
         let context = PassContext::new();
+        if let Some((producer, replacement)) = retained_projection {
+            candidate.replace_node(replacement.id(), replacement);
+            candidate.remove_nodes(&[producer]);
+            candidate.ensure_opset_import(nxrt_ir::RUNTIME_DOMAIN, 1);
+        }
         for (node_id, specialized) in gguf_rewrites {
             candidate.replace_node(node_id, specialized);
         }
@@ -2804,14 +3093,27 @@ fn compile_graph(
                 let (rows, elements) = nxrt_ir::dequantize_packed_gather::row_geometry(&metadata)
                     .map_err(|error| unsupported(node, error))?;
                 let (block, size) = metadata.format().block();
-                if let Some(plan) = super::row_binding::RowBinding::plan(
+                let plan = match RowBinding::plan(
                     graph,
                     slot,
                     node.inputs()[1].expect("validated gather indices"),
                     bindings.len(),
                     rows,
                     elements / block * size,
+                    row_compiler,
                 ) {
+                    Ok(plan) => plan,
+                    Err(error) => {
+                        if graph_timer().is_some() {
+                            eprintln!(
+                                "drift-compact-row-binding-declined node={} reason={error}",
+                                node.id().0,
+                            );
+                        }
+                        None
+                    }
+                };
+                if let Some(plan) = plan {
                     let data = builder.input(Tensor::new(
                         [1, 1, 1, (plan.data_bytes() / 4) as i32],
                         Scalar::I32,
@@ -2867,7 +3169,7 @@ fn compile_graph(
     let mut failed = Vec::new();
     let mut broadcast_indices = HashMap::new();
     let mut checked_scatter_indices = std::collections::HashSet::new();
-    let mut checked_tensor_scatter_indices = std::collections::HashSet::new();
+    let mut checked_tensor_scatter_indices = BTreeSet::new();
     let mut projection_views = HashMap::new();
     let mut recurrent_value_views = HashMap::new();
     let mut shared_mask_bounds = HashMap::new();
@@ -5501,9 +5803,11 @@ MAIN_FUNCTION($0) {{
             let report_invalid = idx_opt.is_some_and(|idx_id| {
                 checked_tensor_scatter_indices.insert((
                     idx_id,
-                    circular,
-                    shape[axis],
-                    upd_shape[axis],
+                    TensorScatterBounds {
+                        capacity: shape[axis],
+                        sequence: upd_shape[axis],
+                        circular,
+                    },
                 ))
             });
             let exp_a = match flat_cache_layouts.get(&out_a) {
@@ -5995,11 +6299,7 @@ MAIN_FUNCTION($0) {{
         {
             let spec = crate::linear_attention::Spec::parse(node, opset)
                 .map_err(|error| unsupported(node, error))?;
-            if node
-                .input_values()
-                .chain(node.output_values())
-                .any(|id| graph.value(id).dtype() != DataType::Float32)
-            {
+            if !recurrence_ports_have_dtype(graph, node, |dtype| dtype == DataType::Float32) {
                 return Err(unsupported(
                     node,
                     "whole-graph recurrence requires FP32 ports",
@@ -6913,9 +7213,11 @@ MAIN_FUNCTION($0) {{
             let report_invalid = write_indices_id.is_some_and(|idx| {
                 checked_tensor_scatter_indices.insert((
                     idx,
-                    circular,
-                    shape[axis],
-                    update_shape[axis],
+                    TensorScatterBounds {
+                        capacity: shape[axis],
+                        sequence: update_shape[axis],
+                        circular,
+                    },
                 ))
             });
             let (value, status) = if in_place_scatter_outputs.contains(output) {
@@ -7000,7 +7302,19 @@ MAIN_FUNCTION($0) {{
             Ok(value)
         })
         .collect::<Result<Vec<_>>>()?;
-    let checked = !failed.is_empty();
+    let index_status = GraphIndexStatus {
+        checked: !failed.is_empty(),
+        tensor_scatter_inputs: checked_tensor_scatter_indices
+            .into_iter()
+            .filter_map(|(value, bounds)| {
+                graph
+                    .inputs()
+                    .iter()
+                    .position(|&input| input == value)
+                    .map(|slot| (slot, bounds))
+            })
+            .collect(),
+    };
     outputs.extend(combine_index_status(
         &mut builder,
         failed,
@@ -7008,6 +7322,16 @@ MAIN_FUNCTION($0) {{
     )?);
     let compile_started = graph_timer();
     let executable = builder.compile(&outputs)?;
+    let resident_initializers = graph
+        .initializers()
+        .iter()
+        .filter(|(id, weight)| {
+            matches!(weight, WeightRef::Inline(_))
+                && !graph.inputs().contains(id)
+                && values.contains_key(id)
+        })
+        .count();
+    crate::region::record_compiled_region(operations, resident_initializers);
     if let Some((started, compile_started)) = started.zip(compile_started) {
         eprintln!(
             "drift-graph-compile nodes={} inputs={} outputs={} lower_ms={:.3} compile_ms={:.3}",
@@ -7018,7 +7342,7 @@ MAIN_FUNCTION($0) {{
             compile_started.elapsed().as_secs_f64() * 1000.0,
         );
     }
-    Ok((executable, checked, bindings, row_bindings))
+    Ok((executable, index_status, bindings, row_bindings))
 }
 
 fn bind_value(
@@ -7067,6 +7391,13 @@ fn bind_value(
             .iter()
             .flat_map(|&byte| i32::from(byte != 0).to_le_bytes())
             .collect();
+        builder.constant(descriptor, &words)?
+    } else if has_half_word_padding(data.dtype, data.data.len())
+        && data.checked_expected_bytes() == Some(data.data.len())
+        && descriptor.bytes == data.data.len() + 2
+    {
+        let mut words = data.data.to_vec();
+        words.extend([0, 0]);
         builder.constant(descriptor, &words)?
     } else {
         builder.constant(descriptor, &data.data)?
@@ -7184,12 +7515,11 @@ pub(super) fn tensor(graph: &Graph, id: ValueId) -> Result<Tensor> {
         }
         DataType::BFloat16 | DataType::Float16 if cfg!(target_endian = "little") => {
             let words = nxrt_ir::checked_numel(&shape)
-                .filter(|&elements| elements % 2 == 0)
-                .map(|elements| elements / 2)
+                .map(|elements| elements.div_ceil(2))
                 .and_then(|words| crate::bhwc(&[words]))
                 .ok_or_else(|| {
                     invalid(format!(
-                        "half-weight value {id:?} requires word-aligned GPU storage"
+                        "half-weight value {id:?} exceeds packed GPU word capacity"
                     ))
                 })?;
             Tensor::new(words, Scalar::I32)
@@ -9979,7 +10309,7 @@ fn emit(
     }
     if graph.value(output).dtype() == DataType::Int64
         && let Some(code) = crate::bitwise::integer_arithmetic(node, version)
-            .map(|(code, _)| code)
+            .map(|op| op.integer)
             .or_else(|| {
                 matches!(node.op_type.as_str(), "BitwiseXor" | "Mod")
                     .then(|| crate::bitwise::Bitwise::opcode(node, version))
@@ -10020,6 +10350,68 @@ fn emit(
             )
         }?;
         return Ok(result[0].clone());
+    }
+    let dtype = graph.value(output).dtype();
+    if crate::elementwise::narrow_add_ports(node, graph, version).is_some() {
+        let ([left, right], [Some(a), Some(b)]) = (inputs, node.inputs()) else {
+            return Err(unsupported(node, "narrow Add requires two inputs"));
+        };
+        let geometry =
+            NarrowAddGeometry::checked(&logical_shape(graph, *a)?, &logical_shape(graph, *b)?)
+                .map_err(|error| unsupported(node, error))?;
+        let NarrowAddGeometry::Dense(geometry) = geometry else {
+            return Err(unsupported(
+                node,
+                "empty narrow Add requires per-node dispatch",
+            ));
+        };
+        if geometry.output != logical_shape(graph, output)? {
+            return Err(unsupported(
+                node,
+                "narrow Add broadcast result differs from the declared shape",
+            ));
+        }
+        let mut unpack = |value, shape: [i32; 4]| {
+            crate::cast::emit_graph_packed_float(
+                builder,
+                value,
+                dtype,
+                Tensor::new(shape, Scalar::F32)?,
+                shape.into_iter().map(|n| n as usize).product(),
+                true,
+            )
+        };
+        let left = unpack(left, geometry.left)?;
+        let right = unpack(right, geometry.right)?;
+        let sum = broadcast_binary(builder, node, Binary::Add, &left, &right)?;
+        return crate::cast::emit_graph_packed_float(
+            builder,
+            &sum,
+            dtype,
+            tensor(graph, output)?,
+            geometry
+                .output_bhwc
+                .into_iter()
+                .map(|n| n as usize)
+                .product(),
+            false,
+        )
+        .map_err(|error| unsupported(node, error));
+    }
+    if node.op_type == "Transpose"
+        && node
+            .input_values()
+            .any(|id| is_flat_packed_float(graph.value(id).dtype()))
+    {
+        if let [input] = inputs
+            && packed_transpose_keeps_element_order(graph, node)
+        {
+            return Ok(input.clone());
+        }
+        return Err(unsupported(
+            node,
+            "packed float Transpose must preserve logical element order",
+        ));
     }
     if node
         .input_values()
@@ -10088,6 +10480,7 @@ fn emit(
     let value = match (node.op_type.as_str(), inputs) {
         ("MatMul", [a, b])
             if attributes.is_empty()
+                && graph_float_matmul_fits_primitive(graph, node)
                 && (2..=4).contains(&rank)
                 && version >= 1
                 && (2..=4).contains(
@@ -10106,6 +10499,7 @@ fn emit(
                 && a_sh[3] % 32 == 0
                 && b_sh[3] >= 32
                 && b_sh[3] % 4 == 0
+                && node.input_values().all(|id| widened_f16(graph, id))
                 && builder.supports_tensor_ops()?
                 && builder.supports_x_workgroup(128)?
             {
@@ -10327,17 +10721,9 @@ MAIN_FUNCTION($0) {{
             }
         }
         ("RMSNormalization", [x, scale]) => {
-            let spec = crate::layer_normalization::Spec::rms(node, version, rank)
-                .ok_or_else(|| unsupported(node, "invalid RMSNormalization attributes or rank"))?;
             let scale_shape = logical_shape(graph, node.input_values().nth(1).unwrap())?;
-            let shape = nxrt_ir::broadcast_shapes(&first, &scale_shape)
-                .map_err(|error| unsupported(node, error))?;
-            if shape != first {
-                return Err(unsupported(
-                    node,
-                    "RMSNormalization scale must broadcast to its input",
-                ));
-            }
+            let spec = crate::layer_normalization::graph_rms_fp32(node, graph, version)
+                .ok_or_else(|| unsupported(node, format!("RMSNormalization cannot use input shape {first:?} with scale shape {scale_shape:?}; use broadcastable FP32 ports, FLOAT stash and a valid suffix axis")))?;
             let scale_wire = aligned_wire(&scale_shape, &first)
                 .ok_or_else(|| unsupported(node, "RMSNormalization scale exceeds BHWC limits"))?;
             let scale = builder.reshape(scale, scale_wire)?;
@@ -10484,6 +10870,20 @@ fn has_symbolic_shapes(graph: &Graph) -> bool {
 }
 
 pub(crate) fn prepare(api: Api, graph: &Graph) -> Result<Box<dyn Kernel>> {
+    prepare_partition(
+        api,
+        graph,
+        crate::packed_codecs::PACKED_ROW_CHUNK_LIMIT,
+        None,
+    )
+}
+
+pub(crate) fn prepare_partition(
+    api: Api,
+    graph: &Graph,
+    chunk_limit: usize,
+    row_compiler: Option<RowIndexCompiler>,
+) -> Result<Box<dyn Kernel>> {
     if has_symbolic_shapes(graph) {
         if graph.inputs().iter().all(|&id| {
             graph
@@ -10493,7 +10893,7 @@ pub(crate) fn prepare(api: Api, graph: &Graph) -> Result<Box<dyn Kernel>> {
         }) {
             let mut concrete = graph.clone();
             infer_shapes(&mut concrete)?;
-            return prepare_concrete(api, &concrete);
+            return prepare_concrete(api, &concrete, chunk_limit, row_compiler.as_ref());
         }
         let host_alias_pairs = if api.borrow_host_buffer.is_some() {
             discover_host_alias_pairs(graph)
@@ -10509,10 +10909,12 @@ pub(crate) fn prepare(api: Api, graph: &Graph) -> Result<Box<dyn Kernel>> {
             host_alias_pairs,
             api,
             graph: graph.clone(),
+            chunk_limit,
+            row_compiler,
             specializations: Mutex::new(Specializations::default()),
         }));
     }
-    prepare_concrete(api, graph)
+    prepare_concrete(api, graph, chunk_limit, row_compiler.as_ref())
 }
 
 /// Whole-graph admission for ungrouped FP32 1D `Conv`/`ConvTranspose` (rank 3)
@@ -12032,6 +12434,8 @@ pub(crate) struct SymbolicGraph {
     host_alias_pairs: Vec<(usize, usize, ValueId)>,
     api: Api,
     graph: Graph,
+    chunk_limit: usize,
+    row_compiler: Option<RowIndexCompiler>,
     specializations: Mutex<Specializations>,
 }
 
@@ -12359,6 +12763,15 @@ impl Kernel for SymbolicGraph {
     }
 
     fn execute(&self, inputs: &[TensorView<'_>], outputs: &mut [TensorMut<'_>]) -> Result<()> {
+        self.execute_in_context(inputs, outputs, KernelExecutionContext::new(None, None))
+    }
+
+    fn execute_in_context(
+        &self,
+        inputs: &[TensorView<'_>],
+        outputs: &mut [TensorMut<'_>],
+        context: KernelExecutionContext<'_>,
+    ) -> Result<()> {
         // A pure side-effect-free subgraph whose every output tensor has zero
         // elements writes zero bytes; validate descriptors and symbolic input
         // bindings without compiling a 0-element GPU graph (for example unused
@@ -12399,6 +12812,7 @@ impl Kernel for SymbolicGraph {
         for &(in_slot, out_slot, _) in &self.host_alias_pairs {
             if let (Some(inp), Some(out)) = (inputs.get(in_slot), outputs.get_mut(out_slot))
                 && out.byte_size() >= MIN_EXTERNAL_PORT_BYTES
+                && !has_half_word_padding(out.dtype, out.byte_size())
                 && inp.byte_size() == out.byte_size()
                 && std::ptr::eq(inp.data_ptr::<u8>(), out.data_ptr_mut::<u8>())
                 && crate::shared_tensor::is_scratch_output(out)
@@ -12413,7 +12827,7 @@ impl Kernel for SymbolicGraph {
         if let Some(current) = cache.current.as_ref()
             && current.matches(inputs.iter().map(|input| input.shape), &aliased_outputs)
         {
-            return current.kernel.execute(inputs, outputs);
+            return current.kernel.execute_in_context(inputs, outputs, context);
         }
 
         let mut next = if let Some(next) = cache.take(inputs, &aliased_outputs) {
@@ -12489,8 +12903,9 @@ impl Kernel for SymbolicGraph {
                 kernel: prepare_graph_kernel(
                     device,
                     &graph,
-                    crate::packed_codecs::PACKED_ROW_CHUNK_LIMIT,
+                    self.chunk_limit,
                     &aliased_outputs,
+                    self.row_compiler.as_ref(),
                 )?,
                 aliased_outputs,
             }
@@ -12520,7 +12935,11 @@ impl Kernel for SymbolicGraph {
             prior.outputs.iter_mut().for_each(|slot| *slot = None);
             cache.retain(previous);
         }
-        cache.current.insert(next).kernel.execute(inputs, outputs)
+        cache
+            .current
+            .insert(next)
+            .kernel
+            .execute_in_context(inputs, outputs, context)
     }
 }
 
@@ -12533,14 +12952,11 @@ fn infer_shapes(graph: &mut Graph) -> Result<()> {
     Ok(())
 }
 
-fn prepare_concrete(api: Api, graph: &Graph) -> Result<Box<dyn Kernel>> {
-    prepare_concrete_with_chunk_limit(api, graph, crate::packed_codecs::PACKED_ROW_CHUNK_LIMIT)
-}
-
-pub(super) fn prepare_concrete_with_chunk_limit(
+fn prepare_concrete(
     api: Api,
     graph: &Graph,
     chunk_limit: usize,
+    row_compiler: Option<&RowIndexCompiler>,
 ) -> Result<Box<dyn Kernel>> {
     let device = Device::open_device(api, 0)?;
     Ok(Box::new(prepare_graph_kernel(
@@ -12548,6 +12964,7 @@ pub(super) fn prepare_concrete_with_chunk_limit(
         graph,
         chunk_limit,
         &[],
+        row_compiler,
     )?))
 }
 
@@ -12692,10 +13109,10 @@ fn prepare_graph_kernel(
     graph: &Graph,
     chunk_limit: usize,
     aliased_outputs: &[bool],
+    row_compiler: Option<&RowIndexCompiler>,
 ) -> Result<GraphKernel> {
-    let required = ffi::NXRT_DRIFT_FFI_THREAD_TRANSFER | ffi::NXRT_DRIFT_FFI_HOST_VISIBLE;
     let capabilities = device.info()?.capabilities;
-    if capabilities & u64::from(required) != u64::from(required) {
+    if !whole_graph_capable(capabilities) {
         return Err(invalid(
             "whole graph needs a transferable device with host-visible boundary buffers",
         ));
@@ -12736,16 +13153,58 @@ fn prepare_graph_kernel(
             active_outputs = (0..output_shapes.len()).collect();
             (graph, aliased_outputs)
         };
-    let (executable, checked, bindings, row_bindings) =
-        compile_graph(&device, compile_target, chunk_limit, compile_aliased)?;
+    let (executable, index_status, bindings, row_bindings) = compile_graph(
+        &device,
+        compile_target,
+        chunk_limit,
+        compile_aliased,
+        row_compiler,
+    )?;
+    let padded_inputs: Vec<_> = input_shapes
+        .iter()
+        .zip(&input_bytes)
+        .map(|((dtype, _), &bytes)| has_half_word_padding(*dtype, bytes))
+        .collect();
+    for (port, (slot, range)) in bindings.iter().enumerate() {
+        if row_bindings
+            .iter()
+            .any(|plan| port == plan.first_port || port == plan.first_port + 1)
+        {
+            continue;
+        }
+
+        let bytes = input_bytes[*slot];
+        if range.end > bytes
+            && !(padded_inputs[*slot]
+                && range.start == 0
+                && range.end.checked_sub(bytes) == Some(2))
+        {
+            return Err(invalid(format!(
+                "whole graph input {slot} has {bytes} host bytes but needs wire range {range:?}; choose a compatible graph input layout"
+            )));
+        }
+    }
+    for (&slot, port) in active_outputs.iter().zip(&executable.outputs) {
+        let bytes = output_bytes[slot];
+        if port.bytes != bytes
+            && !(has_half_word_padding(output_shapes[slot].0, bytes)
+                && port.bytes.checked_sub(bytes) == Some(2))
+        {
+            return Err(invalid(format!(
+                "whole graph output {slot} has {bytes} host bytes but needs {} wire bytes; choose a compatible graph output layout",
+                port.bytes
+            )));
+        }
+    }
     let import_host = capabilities & u64::from(ffi::NXRT_DRIFT_FFI_IMPORT_HOST) != 0;
     let mapped_slots = if import_host {
         mapped_weight_slots(compile_target)
             .into_iter()
             .filter(|slot| {
-                bindings
-                    .binary_search_by_key(slot, |(bound, _)| *bound)
-                    .is_ok()
+                !padded_inputs[*slot]
+                    && bindings
+                        .binary_search_by_key(slot, |(bound, _)| *bound)
+                        .is_ok()
             })
             .collect()
     } else {
@@ -12835,6 +13294,7 @@ fn prepare_graph_kernel(
     Ok(GraphKernel {
         input_shapes,
         input_bytes,
+        padded_inputs,
         output_shapes,
         output_bytes,
         active_outputs,
@@ -12844,7 +13304,7 @@ fn prepare_graph_kernel(
         bindings,
         weight_inputs,
         state_pairs,
-        checked,
+        index_status,
         execution: Mutex::new(GraphExecution {
             device,
             executable,
@@ -12889,6 +13349,7 @@ enum StateKind {
 struct GraphKernel {
     input_shapes: Vec<(DataType, Vec<usize>)>,
     input_bytes: Vec<usize>,
+    padded_inputs: Vec<bool>,
     output_shapes: Vec<(DataType, Vec<usize>)>,
     output_bytes: Vec<usize>,
     active_outputs: Vec<usize>,
@@ -12898,7 +13359,7 @@ struct GraphKernel {
     bindings: Vec<InputBinding>,
     weight_inputs: Vec<bool>,
     state_pairs: Vec<StatePair>,
-    checked: bool,
+    index_status: GraphIndexStatus,
     execution: Mutex<GraphExecution>,
 }
 
@@ -12907,7 +13368,7 @@ struct GraphExecution {
     executable: Executable,
     inputs: Vec<Option<Buffer<'static>>>,
     outputs: Vec<Option<Buffer<'static>>>,
-    row_bindings: Vec<super::row_binding::RowBinding>,
+    row_bindings: Vec<RowBinding>,
     recurrent: HashMap<usize, Buffer<'static>>,
     mappings: Vec<(u64, RetainedMapping)>,
 }
@@ -12918,10 +13379,10 @@ struct RetainedMapping {
     source: nxrt_ep_api::abi::resources::RetainedMappedSource,
 }
 
-// Host row index sessions must satisfy Send independently of the device handles.
+// Host row bindings must satisfy Send independently of the device handles.
 const _: fn() = || {
     fn assert_send<T: Send>() {}
-    assert_send::<super::row_binding::RowBinding>();
+    assert_send::<RowBinding>();
 };
 
 // SAFETY: prepare checks the backend's thread-transfer capability. These handles
@@ -12957,6 +13418,15 @@ impl Kernel for GraphKernel {
     }
 
     fn execute(&self, inputs: &[TensorView<'_>], outputs: &mut [TensorMut<'_>]) -> Result<()> {
+        self.execute_in_context(inputs, outputs, KernelExecutionContext::new(None, None))
+    }
+
+    fn execute_in_context(
+        &self,
+        inputs: &[TensorView<'_>],
+        outputs: &mut [TensorMut<'_>],
+        context: KernelExecutionContext<'_>,
+    ) -> Result<()> {
         if inputs.len() != self.input_shapes.len() || outputs.len() != self.output_shapes.len() {
             return Err(invalid(
                 "whole graph boundary arity differs from the compiled model",
@@ -13062,7 +13532,7 @@ impl Kernel for GraphKernel {
         let mut compact_inputs = HashMap::new();
         if !row_bindings.is_empty() {
             for plan in row_bindings.iter_mut() {
-                let [rows, identities] = plan.prepare(inputs)?;
+                let [rows, identities] = plan.prepare(inputs, context)?;
                 compact_inputs.insert(plan.first_port, rows);
                 compact_inputs.insert(plan.first_port + 1, identities);
             }
@@ -13152,6 +13622,7 @@ impl Kernel for GraphKernel {
                 if !can_borrow_host
                     || imported.is_some()
                     || input.byte_size() == 0
+                    || self.padded_inputs[slot]
                     || self.is_compact_bank[slot]
                     || self
                         .bindings
@@ -13193,18 +13664,22 @@ impl Kernel for GraphKernel {
                 input_allocations += 1;
             }
             let buffer = staging.as_mut().expect("staging buffer was allocated");
-            // SAFETY: the compiled subrange is within the validated dense host input.
             let bytes = if let Some(prepared) = compact_inputs.get(&port) {
                 prepared
             } else {
+                let end = range.end.min(self.input_bytes[*slot]);
+                // SAFETY: compilation validated the host range. Its only
+                // permitted overrun is the internal half-word padding.
                 unsafe {
                     std::slice::from_raw_parts(
                         inputs[*slot].data_ptr::<u8>().add(range.start),
-                        size,
+                        end - range.start,
                     )
                 }
             };
-            buffer.host_bytes()?.copy_from_slice(bytes);
+            let (data, padding) = buffer.host_bytes()?.split_at_mut(bytes.len());
+            data.copy_from_slice(bytes);
+            padding.fill(0);
         }
         let input_spans = self
             .bindings
@@ -13235,8 +13710,8 @@ impl Kernel for GraphKernel {
         }
         // Ordinary outputs of checked graphs publish only after the device
         // status is valid. Explicit owner scratch is discardable on failure.
-        let direct = if device.can_borrow_host() {
-            if !self.checked && self.state_pairs.is_empty() {
+        let mut direct = if device.can_borrow_host() {
+            if !self.index_status.checked && self.state_pairs.is_empty() {
                 vec![true; active_count]
             } else {
                 let all_scratch = crate::shared_tensor::scratch_outputs(outputs);
@@ -13248,6 +13723,13 @@ impl Kernel for GraphKernel {
         } else {
             vec![false; active_count]
         };
+        for ((direct, &outer), port) in direct
+            .iter_mut()
+            .zip(&self.active_outputs)
+            .zip(&executable.outputs)
+        {
+            *direct &= self.output_bytes[outer] == port.bytes;
+        }
         let mut active_exec_slot = vec![None; outputs.len()];
         for (exec_slot, &outer_slot) in self.active_outputs.iter().enumerate() {
             active_exec_slot[outer_slot] = Some(exec_slot);
@@ -13301,12 +13783,17 @@ impl Kernel for GraphKernel {
                 outputs: &output_spans,
             }])?;
         }
-        if self.checked {
+        if self.index_status.checked {
             let status = bound_outputs[active_count]
                 .as_mut()
                 .expect("status staging was allocated")
                 .host_bytes()?;
             if status != 0_f32.to_ne_bytes() {
+                // The GPU status owns rejection and output publication. Only
+                // replay direct host operands on failure to recover diagnostics.
+                for &(slot, bounds) in &self.index_status.tensor_scatter_inputs {
+                    bounds.validate(&inputs[slot])?;
+                }
                 return Err(invalid(
                     "whole graph index is outside the selected axis, packed row table, or packed expert bank, or Range limits disagree with its output shape",
                 ));
@@ -13322,13 +13809,12 @@ impl Kernel for GraphKernel {
                 continue;
             }
             copied_output_bytes += output.byte_size();
-            let src = bound_outputs[exec_slot]
+            let src = &bound_outputs[exec_slot]
                 .as_mut()
                 .expect("output staging was allocated")
-                .host_bytes()?;
-            // SAFETY: validation established a live, writable dense host output
-            // of `output.byte_size() == src.len()` bytes disjoint from `src`;
-            // raw-pointer copy is sound on uninitialized HostAllocator outputs.
+                .host_bytes()?[..self.output_bytes[outer_slot]];
+            // SAFETY: the validated host destination is disjoint from staging
+            // and covers exactly these logical bytes, excluding wire padding.
             unsafe {
                 std::ptr::copy_nonoverlapping(src.as_ptr(), output.data_ptr_mut::<u8>(), src.len());
             }
@@ -13674,4 +14160,388 @@ fn whole_partition_admits_shape_derived_reshape_cast_like_and_prunes_empty_branc
         vec![empty_out],
     ));
     assert!(prune_empty_branches(&checked, &[16, 0]).is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn whole_graph_only_admits_narrow_matmul_when_its_result_is_shape_metadata() {
+    use nxrt_ir::{Dim, static_shape};
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 18);
+    let batch = Dim::Symbolic(graph.intern_symbol("batch"));
+    let left = graph.create_value(
+        DataType::Float16,
+        vec![batch, Dim::Static(4), Dim::Static(6)],
+    );
+    let right = graph.create_value(DataType::Float16, static_shape([6, 8]));
+    let product = graph.create_value(
+        DataType::Float16,
+        vec![batch, Dim::Static(4), Dim::Static(8)],
+    );
+    let shape = graph.create_value(DataType::Int64, static_shape([3]));
+    graph.set_inputs(vec![left, right]);
+    graph.set_outputs(vec![shape]);
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "MatMul",
+        vec![Some(left), Some(right)],
+        vec![product],
+    ));
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "Shape",
+        vec![Some(product)],
+        vec![shape],
+    ));
+    assert!(admits_source(&graph));
+    graph.add_output(product);
+    assert!(!admits_source(&graph));
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires the native Drift Metal backend"]
+fn metal_symbolic_graph_stages_half_word_tails_without_writing_past_output() -> anyhow::Result<()> {
+    use nxrt_ep_api::{DevicePtr, DevicePtrMut};
+    use nxrt_ir::{Attribute, DeviceId, Dim};
+
+    let path = std::env::var_os(crate::BACKEND_PATH)
+        .ok_or_else(|| anyhow::anyhow!("select the native Drift Metal backend"))?;
+    let backend = crate::Backend::load(std::path::Path::new(&path))?;
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 18);
+    let rows = Dim::Symbolic(graph.intern_symbol("rows"));
+    let shape = vec![rows, Dim::Static(3)];
+    let x = graph.create_value(DataType::BFloat16, shape.clone());
+    let wide = graph.create_value(DataType::Float32, shape.clone());
+    let y = graph.create_value(DataType::BFloat16, shape);
+    graph.set_inputs(vec![x]);
+    graph.set_outputs(vec![y]);
+    for (input, output, dtype) in [(x, wide, DataType::Float32), (wide, y, DataType::BFloat16)] {
+        let mut node = Node::new(NodeId(0), "Cast", vec![Some(input)], vec![output]);
+        node.attributes
+            .insert("to".into(), Attribute::Int(i64::from(dtype.to_onnx())));
+        graph.insert_node(node);
+    }
+    let kernel = prepare(backend.primitive_api.clone(), &graph)?;
+    let input = [65_536., -3., 0.5, 7., 0., 4.].map(|x| half::bf16::from_f32(x).to_bits());
+    let cpu = DeviceId::cpu();
+    for rows in [1, 2, 1] {
+        let shape = [rows, 3];
+        let len = rows * 3;
+        let mut output = [0xdead_u16; 7];
+        kernel.execute(
+            &[TensorView::new(
+                DevicePtr(input[..len].as_ptr().cast()),
+                DataType::BFloat16,
+                &shape,
+                &[3, 1],
+                cpu,
+            )],
+            &mut [TensorMut::new(
+                DevicePtrMut(output[..len].as_mut_ptr().cast()),
+                DataType::BFloat16,
+                &shape,
+                &[3, 1],
+                cpu,
+            )],
+        )?;
+        assert_eq!(&output[..len], &input[..len]);
+        assert!(output[len..].iter().all(|&lane| lane == 0xdead));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn whole_graph_rms_admission_proves_scale_broadcast_and_storage() {
+    for (dtype, channels, accepted) in [
+        (DataType::Float32, 3, true),
+        (DataType::Float32, 4, false),
+        (DataType::Float16, 3, false),
+    ] {
+        let mut graph = Graph::new();
+        graph.set_opset_import("", 23);
+        let batch = graph.intern_symbol("batch");
+        let shape = vec![nxrt_ir::Dim::Symbolic(batch), nxrt_ir::Dim::Static(3)];
+        let x = graph.create_value(dtype, shape.clone());
+        let scale = graph.create_value(dtype, nxrt_ir::static_shape([channels]));
+        let y = graph.create_value(dtype, shape);
+        graph.set_inputs(vec![x, scale]);
+        graph.set_outputs(vec![y]);
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "RMSNormalization",
+            vec![Some(x), Some(scale)],
+            vec![y],
+        ));
+        assert_eq!(
+            admits_source(&graph),
+            accepted,
+            "{dtype:?} scale [{channels}]"
+        );
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn narrow_add_uses_whole_graph_only_for_a_proven_nonempty_broadcast() {
+    use nxrt_ir::{Dim, static_shape};
+
+    for (symbolic, whole) in [(false, true), (true, false)] {
+        let mut graph = Graph::new();
+        graph.set_opset_import("", 13);
+        let width = if symbolic {
+            Dim::Symbolic(graph.intern_symbol("width"))
+        } else {
+            Dim::Static(1)
+        };
+        let dtype = DataType::Float16;
+        let left = graph.create_named_value("left", dtype, vec![Dim::Static(2), width]);
+        let right = graph.create_named_value("right", dtype, static_shape([1, 3]));
+        let output = graph.create_named_value("output", dtype, static_shape([2, 3]));
+        graph.set_inputs(vec![left, right]);
+        graph.set_outputs(vec![output]);
+        let id = NodeId(0);
+        graph.insert_node(Node::new(
+            id,
+            "Add",
+            vec![Some(left), Some(right)],
+            vec![output],
+        ));
+        assert!(crate::elementwise::claims_narrow_add(
+            graph.node(id),
+            &graph,
+            13
+        ));
+        assert_eq!(admits_source(&graph), whole);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn standalone_value_sized_range_does_not_take_shape_specialization() {
+    use nxrt_ir::{Dim, TensorData, static_shape};
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 13);
+    let start = graph.create_named_value("start", DataType::Int64, vec![]);
+    let limit = graph.create_named_value("limit", DataType::Int64, vec![]);
+    let delta = graph.create_named_value("delta", DataType::Int64, vec![]);
+    let length = Dim::Symbolic(graph.intern_symbol("length"));
+    let output = graph.create_named_value("output", DataType::Int64, vec![length]);
+    graph.set_inputs(vec![start, limit, delta]);
+    graph.add_output(output);
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "Range",
+        vec![Some(start), Some(limit), Some(delta)],
+        vec![output],
+    ));
+    assert!(!admits_source(&graph));
+
+    for (id, value) in [(start, 0_i64), (delta, 2)] {
+        graph.set_initializer(
+            id,
+            WeightRef::Inline(
+                TensorData::from_raw(DataType::Int64, vec![], value.to_le_bytes().to_vec()).into(),
+            ),
+        );
+    }
+    let source_length = Dim::Symbolic(graph.intern_symbol("source_length"));
+    let input = graph.create_named_value("x", DataType::Float32, vec![source_length]);
+    let shape = graph.create_value(DataType::Int64, static_shape([1]));
+    graph.set_inputs(vec![input]);
+    graph.insert_node(Node::new(
+        NodeId(1),
+        "Shape",
+        vec![Some(input)],
+        vec![shape],
+    ));
+    let mut reduction = Node::new(NodeId(2), "ReduceMax", vec![Some(shape)], vec![limit]);
+    reduction
+        .attributes
+        .insert("keepdims".into(), nxrt_ir::Attribute::Int(0));
+    graph.insert_node(reduction);
+    graph.validate().unwrap();
+    assert!(admits_source(&graph), "retain shape-derived specialization");
+}
+
+#[cfg(test)]
+#[test]
+fn whole_graph_swish_admission_preserves_the_typed_execution_boundary() {
+    for (dtype, accepted) in [
+        (DataType::Float32, true),
+        (DataType::Float16, false),
+        (DataType::BFloat16, false),
+    ] {
+        let mut graph = Graph::new();
+        graph.set_opset_import("", 24);
+        let input = graph.create_named_value("x", dtype, nxrt_ir::static_shape([5]));
+        let output = graph.create_named_value("y", dtype, nxrt_ir::static_shape([5]));
+        graph.add_input(input);
+        graph.add_output(output);
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "Swish",
+            vec![Some(input)],
+            vec![output],
+        ));
+        graph.validate().unwrap();
+        assert_eq!(admits_source(&graph), accepted, "{dtype:?} Swish");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn whole_graph_recurrence_admission_preserves_typed_singletons_and_fusion() {
+    use nxrt_ir::{Attribute, Dim, static_shape};
+
+    for (tokens, state_type, fused, accepted) in [
+        (None, DataType::Float32, false, false),
+        (Some(0), DataType::Float32, false, false),
+        (Some(2), DataType::BFloat16, false, false),
+        (Some(2), DataType::Float32, false, true),
+        (None, DataType::Float32, true, true),
+    ] {
+        let mut graph = Graph::new();
+        graph.set_opset_import("", 29);
+        let time = match tokens {
+            Some(count) => Dim::Static(count),
+            None => Dim::Symbolic(graph.intern_symbol("time")),
+        };
+        let token_shape = vec![Dim::Static(1), time, Dim::Static(2)];
+        let [q, k, v, y] =
+            [(); 4].map(|()| graph.create_value(DataType::Float32, token_shape.clone()));
+        let [past, present] =
+            [(); 2].map(|()| graph.create_value(state_type, static_shape([1, 1, 2, 2])));
+        graph.set_inputs(vec![q, k, v, past]);
+        let mut node = Node::new(
+            NodeId(0),
+            "LinearAttention",
+            vec![Some(q), Some(k), Some(v), Some(past)],
+            vec![y, present],
+        );
+        for name in ["q_num_heads", "kv_num_heads"] {
+            node.attributes.insert(name.into(), Attribute::Int(1));
+        }
+        node.attributes
+            .insert("update_rule".into(), Attribute::String(b"linear".to_vec()));
+        graph.insert_node(node);
+        let output = if fused {
+            let output = graph.create_value(DataType::Float32, token_shape);
+            graph.insert_node(Node::new(NodeId(1), "Neg", vec![Some(y)], vec![output]));
+            output
+        } else {
+            y
+        };
+        graph.set_outputs(vec![output, present]);
+        graph.validate().unwrap();
+        assert_eq!(
+            admits_source(&graph),
+            accepted,
+            "{tokens:?} tokens, {state_type:?} state, adjacent compute={fused}"
+        );
+    }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires the native Drift Metal backend"]
+fn metal_rms_accepts_intermediate_rank_resolved_by_shape_specialization() -> anyhow::Result<()> {
+    use nxrt_ep_api::{DevicePtr, DevicePtrMut};
+    use nxrt_ir::{DeviceId, Dim, TensorData, static_shape};
+    let path = std::env::var_os(crate::BACKEND_PATH)
+        .ok_or_else(|| anyhow::anyhow!("select the native Drift Metal backend"))?;
+    let backend = crate::Backend::load(std::path::Path::new(&path))?;
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 23);
+    let rank_cut = Dim::Symbolic(graph.intern_symbol("rank_cut"));
+    let x = graph.create_value(DataType::Float32, static_shape([1, 1, 3]));
+    let control = graph.create_value(DataType::Float32, vec![rank_cut]);
+    let scale = graph.create_value(DataType::Float32, static_shape([3]));
+    let complete = graph.create_value(DataType::Int64, static_shape([3]));
+    let start = graph.create_value(DataType::Int64, static_shape([1]));
+    let tail_rank = Dim::Symbolic(graph.intern_symbol("tail_rank"));
+    let tail = graph.create_value(DataType::Int64, vec![tail_rank]);
+    let end = graph.create_value(DataType::Int64, static_shape([1]));
+    let compact = graph.create_value(DataType::Float32, Vec::new());
+    let normalized = graph.create_value(DataType::Undefined, Vec::new());
+    graph.mark_value_shape_unknown(compact);
+    graph.mark_value_shape_unknown(normalized);
+    let final_shape = graph.create_value(DataType::Int64, static_shape([1]));
+    for id in [end, final_shape] {
+        graph.set_initializer(
+            id,
+            WeightRef::Inline(
+                TensorData::from_raw(DataType::Int64, vec![1], 3_i64.to_le_bytes().to_vec()).into(),
+            ),
+        );
+    }
+    let output = graph.create_value(DataType::Float32, static_shape([3]));
+    graph.set_inputs(vec![x, control, scale]);
+    graph.set_outputs(vec![output]);
+    for (op, input, out) in [
+        ("Shape", vec![x], complete),
+        ("Shape", vec![control], start),
+        ("Slice", vec![complete, start, end], tail),
+        ("Reshape", vec![x, tail], compact),
+        ("RMSNormalization", vec![compact, scale], normalized),
+        ("Reshape", vec![normalized, final_shape], output),
+    ] {
+        graph.insert_node(Node::new(
+            NodeId(0),
+            op,
+            input.into_iter().map(Some).collect(),
+            vec![out],
+        ));
+    }
+    assert!(admits_source(&graph));
+    let kernel = prepare(backend.primitive_api.clone(), &graph)?;
+    let data = [1_f32, 2., 3.];
+    let control = [0_f32; 2];
+    let gains = [1_f32; 3];
+    let cpu = DeviceId::cpu();
+    let d = (14_f32 / 3. + 1e-5).sqrt();
+    for cut in [1, 2, 1] {
+        let mut out = [f32::NAN; 3];
+        kernel.execute(
+            &[
+                TensorView::new(
+                    DevicePtr(data.as_ptr().cast()),
+                    DataType::Float32,
+                    &[1, 1, 3],
+                    &[3, 3, 1],
+                    cpu,
+                ),
+                TensorView::new(
+                    DevicePtr(control.as_ptr().cast()),
+                    DataType::Float32,
+                    &[cut],
+                    &[1],
+                    cpu,
+                ),
+                TensorView::new(
+                    DevicePtr(gains.as_ptr().cast()),
+                    DataType::Float32,
+                    &[3],
+                    &[1],
+                    cpu,
+                ),
+            ],
+            &mut [TensorMut::new(
+                DevicePtrMut(out.as_mut_ptr().cast()),
+                DataType::Float32,
+                &[3],
+                &[1],
+                cpu,
+            )],
+        )?;
+        assert!(
+            out.into_iter()
+                .zip(data)
+                .all(|(actual, x)| (actual - x / d).abs() < 1e-6),
+            "{out:?}"
+        );
+    }
+    Ok(())
 }

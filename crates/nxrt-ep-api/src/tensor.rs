@@ -25,13 +25,21 @@
 //! [`TensorView::validate`] to check the invariants of an imported view before
 //! handing it to a kernel.
 
-use nxrt_ir::DataType;
-use nxrt_ir::DeviceId;
 pub use nxrt_ir::ExternalMmapRegion;
+use nxrt_ir::{DataType, DeviceId, ViewElementRange};
 use nxrt_memory_api::{AllocationIdentity, ProviderContextIdentity};
 use std::marker::PhantomData;
 
 use crate::error::{EpError, Result};
+
+pub mod host;
+pub mod host_broadcast;
+pub mod host_concat;
+pub mod host_payload;
+pub mod host_permutation;
+pub mod host_reshape;
+pub mod host_slice;
+pub mod host_tile;
 
 /// An opaque immutable device pointer (a host pointer for CPU tensors).
 #[derive(Clone, Copy, Debug)]
@@ -112,6 +120,54 @@ impl DevicePtrMut {
     }
 }
 
+/// Validate every addressed byte of a fixed-width view against its backing.
+///
+/// [`TensorView::validate`] cannot see the allocation length. A caller that
+/// owns the backing must check bounds before any kernel reads or writes it.
+pub fn view_in_bounds(
+    shape: &[usize],
+    strides: &[i64],
+    byte_offset: usize,
+    esize: usize,
+    buffer_len: usize,
+) -> Result<()> {
+    let Some(range) =
+        ViewElementRange::new(shape, strides).map_err(|error| EpError::InvalidTensorView {
+            reason: error.to_string(),
+        })?
+    else {
+        return Ok(());
+    };
+    let esize = esize as i128;
+    let origin = byte_offset as i128;
+    // The extrema are signed. Reject overflow even in the widened arithmetic.
+    let lo = range
+        .minimum()
+        .checked_mul(esize)
+        .and_then(|m| origin.checked_add(m));
+    let hi = range
+        .maximum()
+        .checked_mul(esize)
+        .and_then(|m| origin.checked_add(m))
+        .and_then(|h| h.checked_add(esize));
+    let (Some(lo), Some(hi)) = (lo, hi) else {
+        return Err(EpError::InvalidTensorView {
+            reason: format!(
+                "view address computation overflowed (shape {shape:?}, strides {strides:?}, \
+                 byte_offset {byte_offset}, esize {esize})"
+            ),
+        });
+    };
+    if lo < 0 || hi > buffer_len as i128 {
+        return Err(EpError::InvalidTensorView {
+            reason: format!(
+                "view addresses bytes [{lo}, {hi}) outside backing allocation [0, {buffer_len})"
+            ),
+        });
+    }
+    Ok(())
+}
+
 /// Shared invariant check for both view kinds (§5.3 DLPack import path).
 ///
 /// Verifies the properties a kernel relies on: matching rank between `shape`
@@ -119,7 +175,7 @@ impl DevicePtrMut {
 /// a multiple of the element size. Base-pointer alignment is not guaranteed;
 /// typed slice borrowers must check the actual element origin. Storage bounds cannot be
 /// checked here — the view does not know its backing allocation size — so that
-/// remains the owning EP's responsibility.
+/// remains the backing owner's responsibility through [`view_in_bounds`].
 fn validate_view(
     data_is_null: bool,
     dtype: DataType,
@@ -534,6 +590,41 @@ mod tests {
 
     fn ptr(buf: &[u8]) -> DevicePtr {
         DevicePtr(buf.as_ptr() as *const std::ffi::c_void)
+    }
+
+    mod backing_bounds_tests {
+        use super::view_in_bounds;
+
+        #[test]
+        fn bounds_accept_contiguous_and_reject_overrun() {
+            assert!(view_in_bounds(&[2, 3], &[3, 1], 0, 4, 24).is_ok());
+            assert!(view_in_bounds(&[2, 3], &[3, 1], 0, 4, 23).is_err());
+        }
+
+        #[test]
+        fn bounds_reject_negative_stride_underrun() {
+            assert!(view_in_bounds(&[4], &[-1], 0, 4, 16).is_err());
+            assert!(view_in_bounds(&[4], &[-1], 12, 4, 16).is_ok());
+        }
+
+        #[test]
+        fn empty_tensor_is_in_bounds() {
+            assert!(view_in_bounds(&[0, 5], &[5, 1], 0, 4, 0).is_ok());
+            for shape in [[0, usize::MAX, 2], [usize::MAX, 0, 2], [usize::MAX, 2, 0]] {
+                assert!(view_in_bounds(&shape, &[i64::MIN; 3], usize::MAX, 4, 0).is_ok());
+                assert!(view_in_bounds(&shape, &[0; 2], 0, 4, 0).is_err());
+            }
+            assert!(view_in_bounds(&[], &[], 0, 4, 0).is_err());
+            assert!(view_in_bounds(&[], &[], 0, 4, 4).is_ok());
+        }
+
+        #[test]
+        fn bounds_reject_i64_element_product_and_sum_wraparound() {
+            for (shape, strides) in [(vec![3], vec![i64::MAX]), (vec![2, 2], vec![i64::MAX; 2])] {
+                assert!(view_in_bounds(&shape, &strides, 8, 4, 12).is_err());
+            }
+            assert!(view_in_bounds(&[2], &[i64::MAX], 0, 8, 1024).is_err());
+        }
     }
 
     #[test]

@@ -4,7 +4,7 @@ use crate::decode::clone_value;
 #[cfg(not(feature = "native-backend"))]
 use crate::engine::analyze_model_memory;
 use crate::engine::{
-    EngineConfig, EngineResourceGovernor, Holder, MemoryStrategyPlanInput,
+    EngineConfig, EngineResourceGovernor, Holder, MemoryStrategyPlanInput, WorkflowPackageConfig,
     admit_keyed_weight_backend, build_memory_strategy_plan, combine_graph_memory,
     component_governor, log_memory_strategy_plan, requested_decode_backend,
     resolve_memory_strategy_hot_tier_bytes, resolve_vram_limit_bytes,
@@ -44,6 +44,7 @@ mod audio;
 mod batching;
 mod committed_state;
 mod device_ops;
+pub mod device_transfer;
 mod execution_admission;
 mod execution_observation;
 pub(crate) mod generation;
@@ -1335,17 +1336,17 @@ impl WorkflowRuntime {
                     | crate::NativeDecodeDevice::Plugin { .. }
                     | crate::NativeDecodeDevice::TrustedDevicePlugin(_)
             ),
-            "all-component prepared GGUF workflow requires Native CPU or Plugin placement; got {device:?}"
+            "all-component prepared workflow requires Native CPU or Plugin placement; got {device:?}"
         );
         anyhow::ensure!(
             config.native_state_files != crate::NativeStateFilePolicy::Required,
-            "all-component prepared GGUF workflow has no portable state-file participant; do not require native state files for this source"
+            "all-component prepared workflow has no portable state-file participant; do not require native state files"
         );
         anyhow::ensure!(
             matches!(config.speculative_mode, crate::SpeculativeMode::None)
                 && config.draft_model.is_none()
                 && matches!(config.kv_connector.backend, crate::KvConnectorBackend::Null),
-            "all-component prepared GGUF workflow has no declared draft or external KV participant; clear draft/speculation and select the null KV connector"
+            "all-component prepared workflow has no declared draft or external KV participant; clear draft/speculation and select the null KV connector"
         );
         anyhow::ensure!(
             !product.uses_hosted_decoder(),
@@ -1522,7 +1523,7 @@ impl WorkflowRuntime {
         Ok(runtime)
     }
 
-    /// Load a workflow package.
+    /// Admit the source options and load an authored workflow package.
     ///
     /// Returns the interpreter and the one resource governor built for it. The
     /// governor is handed back rather than kept because exactly one exists per
@@ -1534,6 +1535,7 @@ impl WorkflowRuntime {
         config: EngineConfig,
         session_options: SessionOptions,
     ) -> anyhow::Result<(Self, EngineResourceGovernor)> {
+        let config = WorkflowPackageConfig::admit(pipeline_dir, config)?;
         Self::build(pipeline_dir, config, session_options, None)
     }
 
@@ -1543,6 +1545,7 @@ impl WorkflowRuntime {
         session_options: SessionOptions,
         provider: Arc<dyn MemoryAuthorityProvider>,
     ) -> anyhow::Result<(Self, EngineResourceGovernor)> {
+        let config = WorkflowPackageConfig::admit(pipeline_dir, config)?;
         Self::build(pipeline_dir, config, session_options, Some(provider))
     }
 
@@ -1630,20 +1633,12 @@ impl WorkflowRuntime {
 
     fn build(
         pipeline_dir: &Path,
-        config: EngineConfig,
+        config: WorkflowPackageConfig,
         mut session_options: SessionOptions,
         authority_provider: Option<SharedMemoryAuthorityProvider>,
     ) -> anyhow::Result<(Self, EngineResourceGovernor)> {
+        let config = config.into_inner();
         session_options.onnx_load_limits = config.onnx_load_limits;
-        anyhow::ensure!(
-            !config.gguf_import.has_source_configs(),
-            "workflow package {} has no GGUF source configuration consumer; remove --hf-config/--gguf-source-config or select original GGUF sources",
-            pipeline_dir.display()
-        );
-        anyhow::ensure!(
-            config.startup_lora.is_empty(),
-            "--lora/--lora-scaled startup files require an ordinary Native CPU contracted decoder and its proved low-rank targets; this composite workflow has no startup file-registration capability"
-        );
         let mut decode_backend = validate_pipeline_backend_request(config.decode_backend)?;
         let mut capability_error = None;
         let mut admitted_execution = None;
@@ -3454,7 +3449,7 @@ opset_import { domain: "" version: 13 }
 
         impl FixedAuthorityProvider {
             fn new(device_id: u32) -> Self {
-                let capacity = nxrt_model_io::interop::cuda::device_memory_info(device_id as i32)
+                let capacity = nxrt_cuda_memory::cudart::device_memory_info(device_id as i32)
                     .map(|memory| memory.total_bytes)
                     .unwrap_or(1 << 33);
                 Self::with_capacity(device_id, capacity as u64)
@@ -3523,7 +3518,7 @@ opset_import { domain: "" version: 13 }
                         .iter()
                         .any(|provider| provider.eq_ignore_ascii_case("CUDAExecutionProvider"))
                 })
-                && nxrt_model_io::interop::cuda::device_memory_info(0).is_ok()
+                && nxrt_cuda_memory::cudart::device_memory_info(0).is_ok()
         }
 
         fn package_root(name: &str) -> anyhow::Result<PathBuf> {

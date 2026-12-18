@@ -480,7 +480,7 @@ pub fn package_gguf_functions(graph: &mut Graph) -> Result<usize> {
         graph.model_functions.insert(key, model_fn);
     }
 
-    gguf_functions::stamp_verified_in_graph(graph);
+    graph.refresh_model_function_specializations();
     Ok(packaged)
 }
 

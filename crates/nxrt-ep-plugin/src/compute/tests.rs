@@ -358,14 +358,11 @@ fn matmul_nbits_shape_uses_the_n_attribute_not_the_packed_weight() {
         .expect("MatMulNBits shape inference");
     assert_eq!(shapes, vec![vec![1, 4096]]);
 
-    // Aliasing this op to plain `MatMul` — which is what the table used to
-    // do — broadcasts the activation against the *packed* weight and
-    // yields a wrong-rank, wrong-extent buffer. Pin the bad answer so the
-    // alias cannot come back unnoticed.
-    let wrong =
-        infer(&ShapeInference::MatMul, &[a, b, scales]).expect("plain MatMul over a packed weight");
-    assert_eq!(wrong, vec![vec![4096, 1, 16]]);
-    assert_ne!(wrong, vec![vec![1, 4096]]);
+    let error = infer(&ShapeInference::MatMul, &[a, b, scales]).unwrap_err();
+    assert!(
+        error.contains("incompatible inner dimensions 256 and 8"),
+        "{error}"
+    );
 }
 
 #[test]
@@ -703,7 +700,8 @@ fn infer_shapes_into_handles_ranks_that_spill_out_of_line() {
 #[test]
 fn every_arm_truncates_when_a_node_has_fewer_outputs() {
     let a = view(&[2, 3], &[3, 1]);
-    assert_paths_agree(&ShapeInference::MatMul, &[a, a]);
+    let b = view(&[3, 2], &[2, 1]);
+    assert_paths_agree(&ShapeInference::MatMul, &[a, b]);
 
     // Two outputs, via the delegating arm, to leave a tail behind.
     let input = view(&[1, 2, 5], &[10, 5, 1]);
@@ -726,7 +724,7 @@ fn every_arm_truncates_when_a_node_has_fewer_outputs() {
 
     // Delegating arm: a one-output strategy that is NOT reimplemented.
     fill_two(&mut buf);
-    infer_shapes_into(&ShapeInference::MatMul, &[a, a], &mut buf).unwrap();
+    infer_shapes_into(&ShapeInference::MatMul, &[a, b], &mut buf).unwrap();
     assert_eq!(
         buf.len(),
         1,
@@ -1841,6 +1839,19 @@ fn matmul_batch_broadcast() {
     let bt = [20i64, 5, 1];
     let res = infer(&ShapeInference::MatMul, &[view(&a, &at), view(&b, &bt)]).unwrap();
     assert_eq!(res, vec![vec![2, 3, 5]]);
+}
+
+#[test]
+fn matmul_broadcast_preserves_empty_batches_and_promotes_vectors() {
+    let batch = view(&[0, 2, 3], &[6, 3, 1]);
+    let matrix = view(&[3, 4], &[4, 1]);
+    let output = infer(&ShapeInference::MatMul, &[batch, matrix]).unwrap();
+    assert_eq!(output, [vec![0, 2, 4]]);
+
+    let vector = view(&[3], &[1]);
+    let batch = view(&[2, 3, 4], &[12, 4, 1]);
+    let output = infer(&ShapeInference::MatMul, &[vector, batch]).unwrap();
+    assert_eq!(output, [vec![2, 4]]);
 }
 
 #[test]

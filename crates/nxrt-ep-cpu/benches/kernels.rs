@@ -4,7 +4,7 @@ use common::{FloatDType, PreparedKernel, Tensor, float_values, make_kernel};
 use criterion::{BenchmarkId, Criterion, Throughput, black_box, criterion_group, criterion_main};
 use nxrt_ep_api::{ExecutionProvider, Kernel};
 use nxrt_ep_cpu::CpuExecutionProvider;
-use nxrt_ep_cpu::kernels::block_dequant::{decode_e2m1, decode_e8m0_scale};
+use nxrt_ep_ops::block_dequant::{decode_e2m1, decode_e8m0_scale};
 use nxrt_ir::{Attribute, DataType, Node, NodeId};
 use rayon::{ThreadPool, ThreadPoolBuilder};
 

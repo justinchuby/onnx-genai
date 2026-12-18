@@ -1,7 +1,6 @@
 //! Server-owned, durable package transfers and atomic cache publications.
 mod artifact_shrink;
 mod artifact_transaction;
-mod cache_fs;
 use crate::{
     model_hub::{
         DownloadPlan, DownloadStatus, HubClient, HubLimits, HubProgress, STORED_PLAN_BYTES,
@@ -11,6 +10,11 @@ use crate::{
 use anyhow::{Context, ensure};
 pub(crate) use artifact_transaction::ArtifactCommitPending;
 use cap_std::fs::{Dir, OpenOptions};
+use nxrt_model_io::cached_assets::{CacheExtent, verify_cached_files};
+use nxrt_model_io::gguf_inspection::{
+    DEFAULT_GGUF_HEADER_BYTES, DEFAULT_GGUF_MAX_SHARDS, inspect_gguf_group, probe_gguf_group,
+};
+use nxrt_model_io::gguf_source::{GgufSourceFiles, GgufSourceSelection};
 use sha2::{Digest, Sha256};
 use std::{
     io::{Read, Write},
@@ -111,114 +115,46 @@ impl ExecutableSource {
         if roles.primary.is_empty() {
             return Self::CacheOnly;
         }
-        let primary = &roles.primary[0];
-        if plan.is_file_artifact() {
-            // Explicit arbitrary downloads remain cache-only unless their
-            // actual bytes identify a GGUF container. All format validation
-            // still belongs to the canonical loader, including FUGG rejection.
-            let prefix = (|| -> anyhow::Result<bool> {
-                let mut file = directory.open(primary).with_context(|| {
-                    format!("open explicit cached artifact {primary:?} for format classification")
-                })?;
-                let mut prefix = [0; 4];
-                match file.read_exact(&mut prefix) {
-                    Ok(()) => Ok(matches!(&prefix, b"GGUF" | b"FUGG")),
-                    Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => Ok(false),
-                    Err(error) => Err(error).with_context(|| {
-                        format!("read explicit cached artifact {primary:?} format prefix")
-                    }),
-                }
-            })();
-            match prefix {
-                Ok(false) => return Self::CacheOnly,
-                Ok(true) => {}
-                Err(error) => return Self::RejectedHeader(format!("{error:#}")),
-            }
-        }
-        let primary = match frame_gguf_group(directory, &roles.primary) {
-            Ok(primary) => primary,
-            Err(error) => return Self::RejectedHeader(format!("{error:#}")),
+        let max_shards = DEFAULT_GGUF_MAX_SHARDS.get();
+        let header_bytes = DEFAULT_GGUF_HEADER_BYTES.get();
+        let open_member = |name: &str| {
+            let file = directory.open(name)?;
+            let file_len = file.metadata()?.len();
+            Ok((file, file_len))
         };
-        let mmproj=roles.sidecars.iter().find(|role|role.kind==crate::model_hub::SidecarKind::Mmproj).map(|role|match frame_gguf_group(directory,&role.files){
-            Ok(files)=>crate::model_preset::SourceMmproj::Files(nxrt_engine::GgufSourceFiles::new(files.into_iter().map(PathBuf::from).collect()).expect("validated nonempty unique role")),
-            Err(error)=>crate::model_preset::SourceMmproj::Unsupported(format!("selected mmproj role contains {} files {:?}, but its complete GGUF source group is invalid: {error:#}; restore that companion role, supply --mmproj explicitly, or disable automatic mmproj selection",role.files.len(),role.files)),
-        });
+        let inspect =
+            |names: &[String]| inspect_gguf_group(names, max_shards, header_bytes, open_member);
+        let primary = if plan.is_file_artifact() {
+            probe_gguf_group(&roles.primary, max_shards, header_bytes, open_member)
+        } else {
+            inspect(&roles.primary).map(Some)
+        };
+        let primary = match primary {
+            Ok(Some(primary)) => primary,
+            Ok(None) => return Self::CacheOnly,
+            Err(error) => return Self::RejectedHeader(error.to_string()),
+        };
+        let mmproj = roles
+            .sidecars
+            .iter()
+            .find(|role| role.kind == crate::model_hub::SidecarKind::Mmproj)
+            .map(|role| {
+                use crate::model_preset::SourceMmproj;
+                let source = inspect(&role.files)
+                    .map_err(anyhow::Error::from)
+                    .and_then(|files| {
+                        GgufSourceFiles::new(files.into_iter().map(PathBuf::from).collect())
+                    });
+                match source {
+                    Ok(files) => SourceMmproj::Files(files),
+                    Err(error) => SourceMmproj::Unsupported(format!(
+                        "selected mmproj role contains {} files {:?}, but its complete GGUF source group is invalid: {error:#}; restore that companion role, supply --mmproj explicitly, or disable automatic mmproj selection",
+                        role.files.len(), role.files
+                    )),
+                }
+            });
         Self::Gguf { primary, mmproj }
     }
-}
-/// One bounded reader implements storage only; the loader owns all wire grammar.
-struct CachedGgufHeader<R> {
-    reader: R,
-    bytes: Vec<u8>,
-    limit: usize,
-}
-impl<R: Read> nxrt_loader::GgufHeaderSource for CachedGgufHeader<R> {
-    fn read_exact_bytes(&mut self, length: usize) -> std::io::Result<&[u8]> {
-        let start = self.bytes.len();
-        let end = start.checked_add(length).filter(|&n| n <= self.limit)
-            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData,
-                format!("GGUF header exceeds bounded {}-byte cache qualification; select a smaller supported header", self.limit)))?;
-        self.bytes
-            .try_reserve(length)
-            .map_err(std::io::Error::other)?;
-        self.bytes.resize(end, 0);
-        self.reader.read_exact(&mut self.bytes[start..end])?;
-        Ok(&self.bytes[start..end])
-    }
-    fn position(&self) -> usize {
-        self.bytes.len()
-    }
-}
-fn frame_gguf_group(directory: &Dir, names: &[String]) -> anyhow::Result<Vec<String>> {
-    let policy = nxrt_engine::GgufImportPolicy::default();
-    ensure!(
-        !names.is_empty() && names.len() <= policy.max_shards.get(),
-        "GGUF role contains {} members outside 1..={}; supply one complete bounded primary role",
-        names.len(),
-        policy.max_shards
-    );
-    let mut headers = Vec::with_capacity(names.len());
-    let mut lengths = Vec::with_capacity(names.len());
-    for name in names {
-        let file = directory
-            .open(name)
-            .with_context(|| format!("open cached GGUF {name:?} for group qualification"))?;
-        lengths.push(file.metadata()?.len());
-        let mut header = CachedGgufHeader {
-            reader: file,
-            bytes: Vec::new(),
-            limit: policy.header_bytes.get(),
-        };
-        nxrt_loader::scan_gguf_header(&mut header).with_context(||format!("invalid cached GGUF header {name:?}; restore the complete original little-endian source group"))?;
-        headers.push(header.bytes);
-    }
-    let members = headers
-        .iter()
-        .zip(lengths)
-        .map(|(header, file_len)| nxrt_loader::GgufMemberHeader {
-            prefix: header,
-            file_len,
-        })
-        .collect();
-    let group=nxrt_loader::gguf_group_index(members).with_context(||format!("cached GGUF role {names:?} is inconsistent with its actual headers; restore the declared complete original role"))?;
-    let split = nxrt_loader::gguf_split_info(&group.index)?;
-    for (ordinal, name) in names.iter().enumerate() {
-        let normalized = format!("{name}.gguf");
-        if let Some((_, number, count)) = nxrt_loader::gguf_split_filename(name)
-            .or_else(|| nxrt_loader::gguf_split_filename(&normalized))
-        {
-            ensure!(
-                split.is_some_and(|info| info.count == count)
-                    && group.source_order.get(number) == Some(&ordinal),
-                "cached GGUF {name:?} has split filename index/count {number}/{count} inconsistent with its actual header; restore the declared complete original role"
-            );
-        }
-    }
-    Ok(group
-        .source_order
-        .iter()
-        .map(|&ordinal| names[ordinal].clone())
-        .collect())
 }
 
 pub(crate) struct PublishedPackage {
@@ -280,7 +216,7 @@ impl PublishedPackage {
         if let ExecutableSource::Gguf { primary, mmproj } = &self.executable {
             let runtime = spec.preset.get_or_insert_with(Default::default);
             runtime.source_primary = Some(
-                nxrt_engine::GgufSourceSelection::exact(
+                GgufSourceSelection::exact(
                     primary
                         .iter()
                         .map(|path| self.root.path.join(&self.directory).join(path))
@@ -291,7 +227,7 @@ impl PublishedPackage {
             runtime.source_mmproj = mmproj.as_ref().map(|source| match source {
                 crate::model_preset::SourceMmproj::Files(files) => {
                     crate::model_preset::SourceMmproj::Files(
-                        nxrt_engine::GgufSourceFiles::new(
+                        GgufSourceFiles::new(
                             files
                                 .members()
                                 .iter()
@@ -311,7 +247,7 @@ impl PublishedPackage {
         if let ExecutableSource::RejectedHeader(reason) = &self.executable {
             return Err(anyhow::Error::new(
                 crate::routes::ApiError::invalid_request(format!(
-                    "model {:?} cannot execute cached GGUF {}: {reason}",
+                    "model {:?} cannot execute cached GGUF {}: invalid cached GGUF header or source group: {reason}",
                     self.id(),
                     self.root.path.join(&self.directory).display()
                 )),
@@ -1064,59 +1000,12 @@ impl CacheRoot {
     }
 }
 fn verify_files(directory: &Dir, plan: &DownloadPlan, partial: bool) -> anyhow::Result<()> {
-    let expected = plan
-        .files()
-        .map(|(path, bytes)| (path.to_owned(), bytes))
-        .collect::<std::collections::BTreeMap<_, _>>();
-    let mut found = std::collections::BTreeSet::new();
-    let mut stack = vec![(directory.try_clone()?, String::new())];
-    while let Some((dir, prefix)) = stack.pop() {
-        for entry in dir.entries()? {
-            let entry = entry?;
-            let name = entry
-                .file_name()
-                .into_string()
-                .map_err(|_| anyhow::anyhow!("non-UTF-8 cached package path"))?;
-            let path = format!("{prefix}{name}");
-            let kind = entry.file_type()?;
-            if kind.is_dir() {
-                let nested = format!("{path}/");
-                ensure!(
-                    expected.keys().any(|file| file.starts_with(&nested)),
-                    "unexpected cache directory {path:?}; restore the immutable package"
-                );
-                stack.push((dir.open_dir(&name)?, nested));
-            } else if path == MANIFEST {
-                ensure!(kind.is_file(), "cache manifest is not a regular file");
-            } else {
-                let bytes = expected.get(&path).with_context(|| {
-                    format!("unexpected cache file {path:?}; restore the immutable package")
-                })?;
-                ensure!(
-                    kind.is_file(),
-                    "cache file {path:?} is not regular; restore the immutable package"
-                );
-                let actual = entry.metadata()?.len();
-                ensure!(
-                    if partial {
-                        actual <= *bytes
-                    } else {
-                        actual == *bytes
-                    },
-                    "cached model '{}' file {path:?} has invalid length {actual}, expected {}; cancel or redownload this entry",
-                    plan.id(),
-                    bytes
-                );
-                found.insert(path);
-            }
-        }
-    }
-    ensure!(
-        partial || found.len() == expected.len(),
-        "cached model '{}' is missing files; download the package again",
-        plan.id()
-    );
-    Ok(())
+    let extent = if partial {
+        CacheExtent::Partial
+    } else {
+        CacheExtent::Complete
+    };
+    verify_cached_files(directory, plan.id(), MANIFEST, plan.files(), extent)
 }
 impl Stage {
     fn publish(self) -> Result<Arc<PublishedPackage>, TransferFailure> {
@@ -1695,20 +1584,24 @@ pub(crate) mod gguf_execution_tests {
         assert_eq!(spec.package_variant, None);
         drop(spec);
         cache.remove(package).unwrap();
-        let bytes = &b"ordinary data file, not a GGUF container"[..];
-        let package = publish(
-            &cache,
-            explicit_file_plan("data.bin", bytes),
-            &[("data.bin", bytes)],
-        );
-        assert!(!package.is_executable());
-        assert!(
-            package
-                .executable_spec()
-                .unwrap_err()
-                .is::<CacheOnlyArtifacts>()
-        );
-        cache.remove(package).unwrap();
+        for bytes in [
+            &b"ordinary data file, not a GGUF container"[..],
+            &b"GGU"[..],
+        ] {
+            let package = publish(
+                &cache,
+                explicit_file_plan("data.bin", bytes),
+                &[("data.bin", bytes)],
+            );
+            assert!(!package.is_executable());
+            assert!(
+                package
+                    .executable_spec()
+                    .unwrap_err()
+                    .is::<CacheOnlyArtifacts>()
+            );
+            cache.remove(package).unwrap();
+        }
         let name = "model-00001-of-00002";
         let package = publish(&cache, explicit_file_plan(name, MODEL), &[(name, MODEL)]);
         assert!(
@@ -1729,7 +1622,41 @@ pub(crate) mod gguf_execution_tests {
             error.contains("decoder") && error.contains("unsupported GGUF version 99"),
             "{error}"
         );
+        cache.remove(package).unwrap();
+        broken[..4].copy_from_slice(b"FUGG");
+        let package = publish(
+            &cache,
+            explicit_file_plan("decoder", &broken),
+            &[("decoder", &broken)],
+        );
+        assert!(!package.is_executable());
+        let error = format!("{:#}", package.executable_spec().unwrap_err());
+        assert!(
+            error.contains("decoder") && error.contains("convert to little-endian"),
+            "{error}"
+        );
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn gguf_qualification_cannot_open_an_artifact_outside_its_directory() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("outside.gguf"), MODEL).unwrap();
+        let package = root.path().join("package");
+        std::fs::create_dir(&package).unwrap();
+        std::os::unix::fs::symlink("../outside.gguf", package.join("decoder")).unwrap();
+        let directory = Dir::open_ambient_dir(package, cap_std::ambient_authority()).unwrap();
+        let ExecutableSource::RejectedHeader(error) =
+            ExecutableSource::qualify(&directory, &explicit_file_plan("decoder", MODEL))
+        else {
+            panic!("an artifact outside the cache directory must not qualify");
+        };
+        assert!(
+            error.contains("open member") && error.contains("decoder"),
+            "{error}"
+        );
+    }
+
     #[test]
     fn cached_real_single_gguf_has_original_path_not_quant_variant_and_cold_restart() {
         let root = tempfile::tempdir().unwrap();
@@ -1848,34 +1775,6 @@ pub(crate) mod gguf_execution_tests {
         assert!(!error.contains("explicitly imported ONNX"));
     }
     #[test]
-    fn canonical_header_reader_is_bounded_and_never_needs_tensor_payload() {
-        use nxrt_loader::GgufHeaderSource;
-        let mut reader = CachedGgufHeader {
-            reader: std::io::Cursor::new(MODEL),
-            bytes: vec![],
-            limit: MODEL.len(),
-        };
-        let length = nxrt_loader::scan_gguf_header(&mut reader).unwrap();
-        assert!(length < MODEL.len());
-        assert_eq!(reader.position(), length);
-        let mut header_only = CachedGgufHeader {
-            reader: std::io::Cursor::new(&MODEL[..length]),
-            bytes: vec![],
-            limit: length,
-        };
-        assert_eq!(
-            nxrt_loader::scan_gguf_header(&mut header_only).unwrap(),
-            length
-        );
-        let mut short = CachedGgufHeader {
-            reader: std::io::Cursor::new(MODEL),
-            bytes: vec![],
-            limit: length - 1,
-        };
-        let error = nxrt_loader::scan_gguf_header(&mut short).unwrap_err();
-        assert!(error.to_string().contains("bounded"));
-    }
-    #[test]
     fn selected_split_projector_default_never_blocks_override_or_no_auto() {
         let root = tempfile::tempdir().unwrap();
         let (cache, _, _) = ModelCache::open(root.path(), limits()).unwrap();
@@ -1911,24 +1810,16 @@ pub(crate) mod gguf_execution_tests {
         assert_eq!(runtime.resolved_mmproj(None).unwrap(), None);
         assert_eq!(
             runtime
-                .resolved_mmproj(Some(&nxrt_engine::GgufSourceSelection::Discover(
-                    "global.gguf".into()
-                )))
+                .resolved_mmproj(Some(&GgufSourceSelection::Discover("global.gguf".into())))
                 .unwrap(),
-            Some(nxrt_engine::GgufSourceSelection::Discover(
-                "global.gguf".into()
-            ))
+            Some(GgufSourceSelection::Discover("global.gguf".into()))
         );
         runtime.mmproj = Some("explicit.gguf".into());
         assert_eq!(
             runtime
-                .resolved_mmproj(Some(&nxrt_engine::GgufSourceSelection::Discover(
-                    "global.gguf".into()
-                )))
+                .resolved_mmproj(Some(&GgufSourceSelection::Discover("global.gguf".into())))
                 .unwrap(),
-            Some(nxrt_engine::GgufSourceSelection::Discover(
-                "explicit.gguf".into()
-            ))
+            Some(GgufSourceSelection::Discover("explicit.gguf".into()))
         );
     }
 }
@@ -1989,11 +1880,13 @@ mod split_gguf_role_tests {
             .source_primary
             .as_ref()
             .unwrap();
-        let nxrt_engine::GgufSourceSelection::Exact(members) = source else {
+        let GgufSourceSelection::Exact(members) = source else {
             panic!("exact selected role required")
         };
-        assert_eq!(members.members().len(), 3);
-        assert!(members.members()[0].ends_with(files[0].0));
+        assert_eq!(members.members().len(), files.len());
+        for (member, (name, _)) in members.members().iter().zip(files) {
+            assert!(member.ends_with(name), "{member:?} has wrong split order");
+        }
         let saved = spec.path.with_extension("saved");
         std::fs::rename(spec.path.as_ref(), &saved).unwrap();
         assert!(
@@ -2087,7 +1980,7 @@ mod split_gguf_role_tests {
             &cache,
             plan(
                 &[files[0].0],
-                &[files[1].0, files[2].0, files[3].0],
+                &[files[3].0, files[1].0, files[2].0],
                 &[],
                 &files,
             ),
@@ -2097,13 +1990,16 @@ mod split_gguf_role_tests {
         package.apply_source_defaults(&mut spec);
         let runtime = spec.preset.as_mut().unwrap();
         let source = runtime.resolved_mmproj(None).unwrap().unwrap();
-        let nxrt_engine::GgufSourceSelection::Exact(members) = source else {
+        let GgufSourceSelection::Exact(members) = source else {
             panic!("complete companion role required")
         };
-        assert_eq!(members.members().len(), 3);
+        assert_eq!(members.members().len(), files.len() - 1);
+        for (member, (name, _)) in members.members().iter().zip(&files[1..]) {
+            assert!(member.ends_with(name), "{member:?} has wrong split order");
+        }
         runtime.mmproj_auto = Some(false);
         assert_eq!(runtime.resolved_mmproj(None).unwrap(), None);
-        let explicit = nxrt_engine::GgufSourceSelection::Discover("operator.gguf".into());
+        let explicit = GgufSourceSelection::Discover("operator.gguf".into());
         assert_eq!(
             runtime.resolved_mmproj(Some(&explicit)).unwrap(),
             Some(explicit)

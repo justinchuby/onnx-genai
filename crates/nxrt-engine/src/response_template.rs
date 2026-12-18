@@ -864,7 +864,7 @@ impl ResponseTemplate {
                     }
                 }
             } else {
-                let added = tokenizer.inner().get_added_vocabulary();
+                let added = tokenizer.inner();
                 for (&id, token) in added.get_added_tokens_decoder() {
                     if !added.is_special_token(&token.content) {
                         continue;

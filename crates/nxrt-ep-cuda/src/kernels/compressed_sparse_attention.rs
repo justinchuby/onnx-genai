@@ -1,11 +1,10 @@
 //! `pkg.nxrt._private::CompressedSparseAttention` v1 CUDA execution for the
 //! DeepSeek-V4-Flash / GLM-5.2 compressed sparse-attention (CSA) operator.
 //!
-//! The fully-implemented CPU kernel in
-//! `crates/nxrt-ep-cpu/src/kernels/compressed_sparse_attention.rs` is the
-//! authoritative numerical oracle. The production ratio-4 and ratio-128 hybrid
-//! FP8 paths execute entirely on the EP stream; unsupported non-resident
-//! configurations retain the diagnostic CPU-oracle staging path.
+//! The portable host implementation in [`nxrt_ep_ops::compressed_sparse_attention`]
+//! is the numerical oracle. Fully resident ratio-4 and ratio-128 configurations
+//! execute on the EP stream; non-resident configurations and the force-host
+//! diagnostic mode use the same host implementation as the CPU EP.
 //!
 //! ## Statefulness
 //!
@@ -24,12 +23,8 @@
 //!
 //! ## Claim-time gating
 //!
-//! [`unsupported_reason`] rejects, at claim time, any ratio / cache-layout /
-//! sink-mode / dtype / arity combination the CPU oracle does not accept (by
-//! dry-running the CPU factory, which validates the full frozen-v1 attribute set,
-//! plus explicit checks on the dtype-fixed inputs). This upholds the doc §4.8
-//! contract: "`supports_op` must reject unsupported ratio/layout/dtype/shape
-//! combinations instead of claiming the node and falling back inside the kernel."
+//! [`unsupported_reason`] checks the frozen CSA contract and CUDA-specific
+//! capacity constraints without creating a kernel or allocating device storage.
 //!
 use std::borrow::Cow;
 use std::ffi::c_void;
@@ -41,8 +36,8 @@ use nxrt_ep_api::{
     WorkspaceExecutionPreparation, WorkspaceLayout, WorkspaceLifetime, WorkspacePreparation,
     WorkspaceRequirement, WorkspaceView,
 };
-use nxrt_ep_cpu::kernels::compressed_sparse_attention::CompressedSparseAttentionFactory as CpuCsaFactory;
-use nxrt_ir::{DataType, DeviceId, Dim, Node, Shape, as_static_shape, compute_contiguous_strides};
+use nxrt_ep_ops::compressed_sparse_attention::{CacheFormat, ClaimBiasDtype, CsaAttributes, OP};
+use nxrt_ir::{DataType, DeviceId, Node, Shape, compute_contiguous_strides};
 
 use crate::error::{driver_err, not_implemented};
 use crate::kernels::block_quant;
@@ -50,8 +45,6 @@ use crate::kernels::csa_checkpoint::{CsaAttentionMode, CsaCursors, CsaLayerMetri
 use crate::kernels::csa_layout::CsaBufferLayout;
 use crate::kernels::csa_state_group::CsaStateGroupDescriptor;
 use crate::runtime::{CudaRuntime, cuptr};
-
-const OP: &str = "CompressedSparseAttention";
 
 /// Pooled workspace indices for the ratio-4 device-only capture path (D3).
 const WS_TRANSFORMED: usize = 0;
@@ -151,9 +144,9 @@ fn csa_scratch_requirement(layout: &WorkspaceLayout<4>) -> Result<WorkspaceRequi
 ///   sum and diverge from the oracle.
 /// * the learned `head_sink` is added to the denominator **after** the running
 ///   max, as a logit-only mass (no value contribution).
-/// * `exp` is evaluated as `(float)exp((double)x)` — the same double-precision
-///   evaluation the GQA reference kernel uses to match glibc's correctly-rounded
-///   `expf` bit-for-bit.
+/// * `exp` is `nxrt_exp_cr(x)`, which equals `(float)exp((double)x)` — the
+///   double-precision evaluation the GQA reference kernel uses to match glibc's
+///   correctly-rounded `expf` bit-for-bit — without FP64 on the common path.
 ///
 /// An invalid/skipped candidate (the fused `-1` index: dense position past the
 /// causal limit, before the `current_kv` window, or a not-yet-completed
@@ -184,7 +177,9 @@ const MAIN4_COMPRESSION_ENTRY: &str = "csa_ratio4_main_compress";
 /// B4 stage-3/4/5 ratio-4 index scoring + deterministic top-k selection.
 const INDEX_SELECT_MODULE: &str = "csa_ratio4_index_select";
 const INDEX_SELECT_ENTRY: &str = "csa_ratio4_index_select";
-const COMPRESSION_SOURCE: &str = r#"
+const COMPRESSION_SOURCE: &str = concat!(
+    include_str!("exp_cr.cuh"),
+    r#"
 __device__ __forceinline__ unsigned short csa_bf16_bits(float x) {
     unsigned int bits = __float_as_uint(x);
     return (unsigned short)((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
@@ -239,7 +234,7 @@ extern "C" __global__ void csa_ratio128_compress(
             for (int j = 0; j < 128; ++j) {
                 float score = carry[b * carry_stride + (2 * j + 1) * dim + d];
                 if (score == __int_as_float(0xff800000)) continue;
-                float weight = (float)exp((double)__fsub_rn(score, maximum));
+                float weight = nxrt_exp_cr(__fsub_rn(score, maximum));
                 denominator = __fadd_rn(denominator, weight);
                 numerator = __fadd_rn(numerator, __fmul_rn(weight, carry[b * carry_stride + (2 * j) * dim + d]));
             }
@@ -294,8 +289,11 @@ extern "C" __global__ void csa_ratio128_compress(
             }
     }
 }
-"#;
-const INDEX_COMPRESSION_SOURCE: &str = r#"
+"#
+);
+const INDEX_COMPRESSION_SOURCE: &str = concat!(
+    include_str!("exp_cr.cuh"),
+    r#"
 __device__ __forceinline__ unsigned short csa_index_bf16_bits(float x) {
     unsigned int bits = __float_as_uint(x);
     return (unsigned short)((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
@@ -354,7 +352,7 @@ extern "C" __global__ void csa_ratio4_index_compress(
                 const float score =
                     carry[b * carry_stride + ((candidate * 2 + 1) * source_width + source_dim)];
                 if (score == NEG) continue;
-                const float weight = (float)exp((double)__fsub_rn(score, maximum));
+                const float weight = nxrt_exp_cr(__fsub_rn(score, maximum));
                 numerator = __fadd_rn(numerator, __fmul_rn(weight,
                     carry[b * carry_stride + ((candidate * 2) * source_width + source_dim)]));
                 denominator = __fadd_rn(denominator, weight);
@@ -403,8 +401,11 @@ extern "C" __global__ void csa_ratio4_index_compress(
                 }
     }
 }
-"#;
-const MAIN4_COMPRESSION_SOURCE: &str = r#"
+"#
+);
+const MAIN4_COMPRESSION_SOURCE: &str = concat!(
+    include_str!("exp_cr.cuh"),
+    r#"
 __device__ __forceinline__ unsigned short csa_main4_bf16_bits(float x) {
     unsigned int bits = __float_as_uint(x);
     return (unsigned short)((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
@@ -468,7 +469,7 @@ extern "C" __global__ void csa_ratio4_main_compress(
                 const float score =
                     carry[b * carry_stride + ((candidate * 2 + 1) * source_width + source_dim)];
                 if (score == NEG) continue;
-                const float weight = (float)exp((double)__fsub_rn(score, maximum));
+                const float weight = nxrt_exp_cr(__fsub_rn(score, maximum));
                 numerator = __fadd_rn(numerator, __fmul_rn(weight,
                     carry[b * carry_stride + ((candidate * 2) * source_width + source_dim)]));
                 denominator = __fadd_rn(denominator, weight);
@@ -515,7 +516,8 @@ extern "C" __global__ void csa_ratio4_main_compress(
                 }
     }
 }
-"#;
+"#
+);
 /// B4 stages 3–5 for ratio-4: index-query finalize (RoPE → Hadamard `1/√ID` →
 /// FP4 E2M1 round-trip), `dot → relu → weighted-head-sum` scoring with causal +
 /// valid-length masking, and a deterministic top-k selection reproducing the CPU
@@ -702,7 +704,9 @@ extern "C" __global__ void csa_ratio4_index_replicate(
     selected[i] = shared[((long long)b * sequence + s) * topk_width + slot];
 }
 "#;
-const ATTENTION_SOURCE: &str = r#"
+const ATTENTION_SOURCE: &str = concat!(
+    include_str!("exp_cr.cuh"),
+    r#"
 extern "C" __global__ void csa_ratio128_sink_attention(
     const float* query,        // [batch, sequence, heads, dim]
     const float* current_kv,   // [batch, current_kv_len, dim]
@@ -817,10 +821,10 @@ extern "C" __global__ void csa_ratio128_sink_attention(
             float denom = 0.0f;
             for (int c = 0; c < candidate_count; ++c) {
                 if (row_scores[c] != NEG)
-                    denom = __fadd_rn(denom, (float)exp((double)(row_scores[c] - maximum)));
+                    denom = __fadd_rn(denom, nxrt_exp_cr((row_scores[c] - maximum)));
             }
             // Sink is a logit-only denominator mass, added after the max.
-            denom = __fadd_rn(denom, (float)exp((double)(sink[h] - maximum)));
+            denom = __fadd_rn(denom, nxrt_exp_cr((sink[h] - maximum)));
             s_denom = denom;
             s_valid = 1;
         }
@@ -841,7 +845,7 @@ extern "C" __global__ void csa_ratio128_sink_attention(
         for (int c = 0; c < candidate_count; ++c) {
             const float score = row_scores[c];
             if (score == NEG) continue;
-            const float prob = (float)exp((double)(score - maximum)) / denom;
+            const float prob = nxrt_exp_cr((score - maximum)) / denom;
             float val;
             if (c < dense_candidates) {
                 const long long absolute = dense_start + (long long)c;
@@ -872,8 +876,11 @@ extern "C" __global__ void csa_ratio128_sink_attention(
         output[q_base + d] = result;
     }
 }
-"#;
-const RATIO4_ATTENTION_SOURCE: &str = r#"
+"#
+);
+const RATIO4_ATTENTION_SOURCE: &str = concat!(
+    include_str!("exp_cr.cuh"),
+    r#"
 extern "C" __global__ void csa_ratio4_sink_attention(
     const float* query, const float* current_kv, const unsigned char* compressed,
     const int* selected, const float* sink, const float* bias, float* output, float* scores,
@@ -964,8 +971,8 @@ extern "C" __global__ void csa_ratio4_sink_attention(
             float denom = 0.0f;
             for (int c = 0; c < candidate_count; ++c)
                 if (row_scores[c] != NEG)
-                    denom = __fadd_rn(denom, (float)exp((double)(row_scores[c] - maximum)));
-            denom = __fadd_rn(denom, (float)exp((double)(sink[h] - maximum)));
+                    denom = __fadd_rn(denom, nxrt_exp_cr((row_scores[c] - maximum)));
+            denom = __fadd_rn(denom, nxrt_exp_cr((sink[h] - maximum)));
             s_max = maximum; s_denom = denom; s_valid = 1;
         }
     }
@@ -979,7 +986,7 @@ extern "C" __global__ void csa_ratio4_sink_attention(
         for (int c = 0; c < candidate_count; ++c) {
             const float score = row_scores[c];
             if (score == NEG) continue;
-            const float probability = (float)exp((double)(score - s_max)) / s_denom;
+            const float probability = nxrt_exp_cr((score - s_max)) / s_denom;
             float value;
             if (c < dense_candidates) {
                 const long long relative = dense_start + (long long)c - current_kv_base;
@@ -1003,10 +1010,10 @@ extern "C" __global__ void csa_ratio4_sink_attention(
         output[q_base + d] = result;
     }
 }
-"#;
+"#
+);
 
-/// Factory for CUDA CSA device paths plus the diagnostic host-staged oracle.
-/// The CPU factory remains the single source of schema and attribute validation.
+/// Factory for CUDA CSA device paths plus the portable host-staged oracle.
 pub struct CompressedSparseAttentionFactory {
     pub runtime: Arc<CudaRuntime>,
     /// Shared §8 telemetry surface owned by the EP; cloned into every CSA kernel.
@@ -1024,42 +1031,24 @@ fn force_host_from_env() -> bool {
 
 impl KernelFactory for CompressedSparseAttentionFactory {
     fn create(&self, node: &Node, input_shapes: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
-        // Delegate construction to the CPU factory: it validates the full frozen
-        // v1 attribute set (ratio, cache_format, sink_mode, index dims, arity,
-        // required input names) and produces the stateful oracle kernel whose
-        // compute we reuse verbatim.
-        let inner = CpuCsaFactory.create(node, input_shapes)?;
-        let ratio = usize::try_from(
-            node.attr("compression_ratio")
-                .and_then(|attribute| attribute.as_int())
-                .expect("CPU factory accepted compression_ratio"),
-        )
-        .expect("CPU factory accepted positive compression_ratio");
+        let attributes = CsaAttributes::parse(node)?;
+        let ratio = attributes.compression_ratio();
         // Compile semantic capacity facts only. Scratch admission belongs to
         // the caller's common owner, never to a runner-private lease ledger.
         let capacity_layout = CsaBufferLayout::from_runner(node, input_shapes, ratio)?;
         CsaStateGroupDescriptor::from_node(node, 1)?.validate()?;
 
-        // Ratio-128 compression and attention both consume graph-threaded device
-        // state. Hybrid FP8 is fully resident/capturable; f32 retains the
-        // host-oracle writeback path while recomputing attention on device.
-        let cache_format = node
-            .attr("cache_format")
-            .and_then(|attribute| attribute.as_str())
-            .unwrap_or("f32")
-            .to_string();
+        let cache_format = attributes.cache_format();
         let device_compression = ratio == 128;
         let device_index_compression = ratio == 4;
         let device_index_scoring = ratio == 4;
         let device_attention =
-            ratio == 128 && matches!(cache_format.as_str(), "f32" | "fp8_e4m3_block64");
-        let device_resident_ratio128 = ratio == 128
-            && matches!(cache_format.as_str(), "f32" | "fp8_e4m3_block64")
-            && node.outputs().len() == 3;
+            ratio == 128 && matches!(cache_format, CacheFormat::F32 | CacheFormat::Fp8E4m3Block64);
+        let device_resident_ratio128 = device_attention && node.outputs().len() == 3;
         // B6: ratio-4 main KV compression (outputs 1/2) on device — the last
         // host-staged ratio-4 stage. With it the whole ratio-4 decode is
         // device-resident.
-        let device_main_compression = ratio == 4 && cache_format == "fp8_e4m3_block64";
+        let device_main_compression = ratio == 4 && cache_format == CacheFormat::Fp8E4m3Block64;
         // B5 fused ratio-4 selection→attention runs on device, but ONLY when the
         // node emits `selected_indices` (output 5). For a 5-output ratio-4 node
         // that omits the optional `selected_indices`, there is no device-selected
@@ -1074,10 +1063,6 @@ impl KernelFactory for CompressedSparseAttentionFactory {
                 && device_index_scoring
                 && device_ratio4_attention
                 && node.outputs().len() == 6);
-        let configured_scale = node
-            .attr("scale")
-            .and_then(|attribute| attribute.as_float())
-            .unwrap_or(0.0);
         let mut dispatch = CsaStageDispatch::default();
         if device_compression {
             dispatch.set(CsaPipelineStage::CompressionUpdate, CsaStageMode::Device);
@@ -1101,9 +1086,13 @@ impl KernelFactory for CompressedSparseAttentionFactory {
             );
         }
 
+        if node.attr("qk_rope_head_dim").is_none() {
+            return Err(not_implemented(format!(
+                "{OP}: set qk_rope_head_dim for CUDA execution"
+            )));
+        }
         Ok(Box::new(CompressedSparseAttentionKernel {
             runtime: self.runtime.clone(),
-            inner,
             capacity_layout,
             dispatch,
             device_compression,
@@ -1121,25 +1110,11 @@ impl KernelFactory for CompressedSparseAttentionFactory {
             metrics: self.metrics.clone(),
             layer_id: node.id().0 as u64,
             ratio: ratio as u64,
-            qk_rope_head_dim: usize::try_from(
-                node.attr("qk_rope_head_dim")
-                    .and_then(|attribute| attribute.as_int())
-                    .expect("CPU factory accepted qk_rope_head_dim"),
-            )
-            .expect("CPU factory accepted positive qk_rope_head_dim"),
-            index_num_heads: usize::try_from(
-                node.attr("index_num_heads")
-                    .and_then(|attribute| attribute.as_int())
-                    .unwrap_or(0),
-            )
-            .unwrap_or(0),
-            index_head_dim: usize::try_from(
-                node.attr("index_head_dim")
-                    .and_then(|attribute| attribute.as_int())
-                    .unwrap_or(0),
-            )
-            .unwrap_or(0),
-            configured_scale,
+            qk_rope_head_dim: attributes.qk_rope_head_dim(),
+            index_num_heads: attributes.index_num_heads(),
+            index_head_dim: attributes.index_head_dim(),
+            configured_scale: attributes.configured_scale(),
+            host_kernel: attributes.into_host_kernel(),
             golden_capture: CsaGoldenCapture::from_environment(),
         }))
     }
@@ -1149,7 +1124,7 @@ impl KernelFactory for CompressedSparseAttentionFactory {
 /// fallback for unsupported/diagnostic configurations.
 struct CompressedSparseAttentionKernel {
     runtime: Arc<CudaRuntime>,
-    inner: Box<dyn Kernel>,
+    host_kernel: Box<dyn Kernel>,
     // Pure graph-declared bounds; graph-threaded state has native session owners.
     capacity_layout: CsaBufferLayout,
     dispatch: CsaStageDispatch,
@@ -1673,7 +1648,7 @@ impl CompressedSparseAttentionKernel {
             self.golden_capture
                 .record(stage, self.dispatch.mode(stage), inputs);
         }
-        self.inner.execute(inputs, outputs)
+        self.host_kernel.execute(inputs, outputs)
     }
 
     /// Device stage-6/7 for ratio-128. Reads f32 or packed hybrid-FP8 records
@@ -2443,8 +2418,8 @@ impl CompressedSparseAttentionKernel {
         // cursor on device, uses prepared, pinned caller scratch, and skips
         // the final stream sync while a CUDA graph is capturing. No host staging,
         // no per-call alloc/free, so the decode is capture-clean. This is the
-        // **default** path after the B7 switchover (D7); the host-staged oracle
-        // below stays reachable only when `ONNX_GENAI_CSA_FORCE_HOST` is set.
+        // **default** path after the B7 switchover (D7). The host oracle below
+        // handles non-resident configurations and `ONNX_GENAI_CSA_FORCE_HOST`.
         if self.capturable && !self.force_host {
             return self.run_capturable_ratio4(inputs, outputs, &scratch, capturing);
         }
@@ -2532,7 +2507,7 @@ impl CompressedSparseAttentionKernel {
             })
             .collect();
 
-        // The CPU oracle writes dense host outputs; the upload below scatters
+        // The portable oracle writes dense host outputs; the upload below scatters
         // those bytes through each device output's actual strides.
         let out_dtypes: Vec<DataType> = outputs.iter().map(|o| o.dtype).collect();
         let out_shapes: Vec<Vec<usize>> = outputs.iter().map(|o| o.shape.to_vec()).collect();
@@ -2738,400 +2713,22 @@ impl Kernel for CompressedSparseAttentionKernel {
     }
 }
 
-/// Claim-time denial for `pkg.nxrt._private::CompressedSparseAttention`. Rejects any
-/// ratio / cache-layout / sink-mode / arity combination the CPU oracle does not
-/// accept (via a dry-run of the CPU factory), plus explicit dtype gating on the
-/// dtype-fixed inputs, so unsupported combinations never reach `execute`
-/// (docs/models/DEEPSEEK_CSA_MTP_RUNTIME.md §4.8).
+/// Frozen CSA contract plus CUDA-specific static capacity checks.
 pub(crate) fn unsupported_reason(
     node: &Node,
     shapes: &[Shape],
     input_dtypes: &[DataType],
 ) -> Option<Cow<'static, str>> {
-    // Attribute/arity gating: the CPU factory validates the full frozen-v1
-    // attribute set and required-input names; any rejection there is a config we
-    // cannot correctly execute host-staged either.
-    let concrete_shapes = shapes
-        .iter()
-        .map(|shape| as_static_shape(shape))
-        .collect::<Option<Vec<_>>>()
-        .unwrap_or_default();
-    if let Err(error) = CpuCsaFactory.create(node, &concrete_shapes) {
-        return Some(Cow::Owned(format!("{OP}: {error}")));
-    }
-
-    if shapes.len() != node.inputs().len() || input_dtypes.len() != node.inputs().len() {
-        return Some(Cow::Owned(format!(
-            "{OP}: claim metadata must cover all {} positional inputs (got {} shapes and {} dtypes)",
-            node.inputs().len(),
-            shapes.len(),
-            input_dtypes.len()
-        )));
-    }
-
-    let ratio = usize::try_from(
-        node.attr("compression_ratio")
-            .and_then(|attribute| attribute.as_int())
-            .expect("CPU factory accepted compression_ratio"),
-    )
-    .expect("CPU factory accepted positive compression_ratio");
-    let cache_format = node
-        .attr("cache_format")
-        .and_then(|attribute| attribute.as_str())
-        .unwrap_or("f32");
-
-    // Claim-time sizing is metadata-only: it validates fixed static bounds but
-    // does not query free memory or reserve device storage.
-    if let Err(error) = CsaBufferLayout::from_claim(node, shapes, ratio) {
-        return Some(Cow::Owned(format!("{OP}: {error}")));
-    }
-
-    let result = match ratio {
-        4 => validate_ratio4_claim(node, shapes, input_dtypes, cache_format),
-        128 => validate_ratio128_claim(node, shapes, input_dtypes, cache_format),
-        _ => unreachable!("CPU factory rejected unsupported compression ratio"),
-    }
-    .and_then(|()| validate_attention_bias_claim(node, shapes, input_dtypes));
-
-    result
+    let attributes = match CsaAttributes::parse(node) {
+        Ok(attributes) => attributes,
+        Err(error) => return Some(Cow::Owned(format!("{OP}: {error}"))),
+    };
+    attributes
+        .validate_claim_inputs(shapes, input_dtypes, ClaimBiasDtype::AllowUndefined, || {
+            CsaBufferLayout::from_claim(node, shapes, attributes.compression_ratio())
+                .map(|_| ())
+                .map_err(|error| error.to_string())
+        })
         .err()
         .map(|reason| Cow::Owned(format!("{OP}: {reason}")))
-}
-
-fn validate_ratio4_claim(
-    node: &Node,
-    shapes: &[Shape],
-    input_dtypes: &[DataType],
-    cache_format: &str,
-) -> std::result::Result<(), String> {
-    if node.inputs().len() < 19 || node.inputs()[11..19].iter().any(Option::is_none) {
-        return Err("ratio-4 requires all eight index inputs (11..=18)".into());
-    }
-    if !(5..=6).contains(&node.outputs().len()) {
-        return Err(format!(
-            "ratio-4 requires 5 or 6 outputs, got {}",
-            node.outputs().len()
-        ));
-    }
-    if node
-        .attr("index_head_dim")
-        .and_then(|attribute| attribute.as_int())
-        != Some(128)
-    {
-        return Err("ratio-4 requires index_head_dim=128".into());
-    }
-    if cache_format != "fp8_e4m3_block64" {
-        return Err(format!(
-            "ratio-4 requires cache_format='fp8_e4m3_block64', got '{cache_format}'"
-        ));
-    }
-    require_fixed_contract(node, 4)?;
-
-    for &(index, expected, name) in &[
-        (0, DataType::Float32, "query"),
-        (1, DataType::Float32, "current_kv"),
-        (2, DataType::Float32, "compressor_kv"),
-        (3, DataType::Float32, "compressor_gate"),
-        (4, DataType::Float32, "compressor_ape"),
-        (5, DataType::Float32, "compressor_norm"),
-        (6, DataType::Uint8, "past_compressed_kv"),
-        (7, DataType::Float32, "past_compression_carry"),
-        (8, DataType::Int32, "seqlens_k"),
-        (9, DataType::Int64, "total_sequence_length"),
-        (10, DataType::Float32, "head_sink"),
-        (11, DataType::Float32, "index_query"),
-        (12, DataType::Float32, "index_weight"),
-        (13, DataType::Float32, "index_compressor_kv"),
-        (14, DataType::Float32, "index_compressor_gate"),
-        (15, DataType::Float32, "index_compressor_ape"),
-        (16, DataType::Float32, "index_compressor_norm"),
-        (17, DataType::Uint8, "past_index_key"),
-        (18, DataType::Float32, "past_index_carry"),
-    ] {
-        require_dtype(input_dtypes, index, expected, name)?;
-    }
-    let heads = required_attr(node, "num_heads")?;
-    let index_heads = required_attr(node, "index_num_heads")?;
-    for (index, name, contract) in [
-        (0, "query", vec![Any, NonZero, Fixed(heads), Fixed(512)]),
-        (1, "current_kv", vec![Same(0, 0), Any, Fixed(512)]),
-        (
-            2,
-            "compressor_kv",
-            vec![Same(0, 0), Same(0, 1), Fixed(1024)],
-        ),
-        (
-            3,
-            "compressor_gate",
-            vec![Same(0, 0), Same(0, 1), Fixed(1024)],
-        ),
-        (4, "compressor_ape", vec![Fixed(4), Fixed(1024)]),
-        (5, "compressor_norm", vec![Fixed(512)]),
-        (6, "past_compressed_kv", vec![Same(0, 0), Any, Fixed(583)]),
-        (
-            7,
-            "past_compression_carry",
-            vec![Same(0, 0), Fixed(8), Fixed(2), Fixed(1024)],
-        ),
-        (8, "seqlens_k", vec![Same(0, 0)]),
-        (9, "total_sequence_length", vec![]),
-        (10, "head_sink", vec![Fixed(heads)]),
-        (
-            11,
-            "index_query",
-            vec![Same(0, 0), Same(0, 1), Fixed(index_heads), Fixed(128)],
-        ),
-        (
-            12,
-            "index_weight",
-            vec![Same(0, 0), Same(0, 1), Fixed(index_heads)],
-        ),
-        (
-            13,
-            "index_compressor_kv",
-            vec![Same(0, 0), Same(0, 1), Fixed(256)],
-        ),
-        (
-            14,
-            "index_compressor_gate",
-            vec![Same(0, 0), Same(0, 1), Fixed(256)],
-        ),
-        (15, "index_compressor_ape", vec![Fixed(4), Fixed(256)]),
-        (16, "index_compressor_norm", vec![Fixed(128)]),
-        (17, "past_index_key", vec![Same(0, 0), Any, Fixed(68)]),
-        (
-            18,
-            "past_index_carry",
-            vec![Same(0, 0), Fixed(8), Fixed(2), Fixed(256)],
-        ),
-    ] {
-        require_shape(shapes, index, name, &contract)?;
-    }
-    Ok(())
-}
-
-fn validate_ratio128_claim(
-    node: &Node,
-    shapes: &[Shape],
-    input_dtypes: &[DataType],
-    cache_format: &str,
-) -> std::result::Result<(), String> {
-    for (index, input) in node.inputs().iter().enumerate().take(19).skip(11) {
-        if input.is_some() {
-            return Err(format!(
-                "ratio-4-only input {index} is unsupported for ratio-128"
-            ));
-        }
-    }
-    if node.outputs().len() != 3 {
-        return Err(format!(
-            "ratio-128 requires exactly 3 outputs, got {}",
-            node.outputs().len()
-        ));
-    }
-    if cache_format == "fp4_e2m1_block32" {
-        return Err(
-            "ratio-128 attention-compressor state uses f32 or hybrid FP8/BF16 records, not FP4"
-                .into(),
-        );
-    }
-    require_fixed_contract(node, 128)?;
-
-    let cache_dtype = if cache_format == "f32" {
-        DataType::Float32
-    } else {
-        DataType::Uint8
-    };
-    for &(index, expected, name) in &[
-        (0, DataType::Float32, "query"),
-        (1, DataType::Float32, "current_kv"),
-        (2, DataType::Float32, "compressor_kv"),
-        (3, DataType::Float32, "compressor_gate"),
-        (4, DataType::Float32, "compressor_ape"),
-        (5, DataType::Float32, "compressor_norm"),
-        (6, cache_dtype, "past_compressed_kv"),
-        (7, DataType::Float32, "past_compression_carry"),
-        (8, DataType::Int32, "seqlens_k"),
-        (9, DataType::Int64, "total_sequence_length"),
-        (10, DataType::Float32, "head_sink"),
-    ] {
-        require_dtype(input_dtypes, index, expected, name)?;
-    }
-
-    let heads = required_attr(node, "num_heads")?;
-    let stored_width = if cache_format == "f32" { 512 } else { 583 };
-    for (index, name, contract) in [
-        (0, "query", vec![Any, NonZero, Fixed(heads), Fixed(512)]),
-        (1, "current_kv", vec![Same(0, 0), Any, Fixed(512)]),
-        (2, "compressor_kv", vec![Same(0, 0), Same(0, 1), Fixed(512)]),
-        (
-            3,
-            "compressor_gate",
-            vec![Same(0, 0), Same(0, 1), Fixed(512)],
-        ),
-        (4, "compressor_ape", vec![Fixed(128), Fixed(512)]),
-        (5, "compressor_norm", vec![Fixed(512)]),
-        (
-            6,
-            "past_compressed_kv",
-            vec![Same(0, 0), Any, Fixed(stored_width)],
-        ),
-        (
-            7,
-            "past_compression_carry",
-            vec![Same(0, 0), Fixed(128), Fixed(2), Fixed(512)],
-        ),
-        (8, "seqlens_k", vec![Same(0, 0)]),
-        (9, "total_sequence_length", vec![]),
-        (10, "head_sink", vec![Fixed(heads)]),
-    ] {
-        require_shape(shapes, index, name, &contract)?;
-    }
-    Ok(())
-}
-
-fn validate_attention_bias_claim(
-    node: &Node,
-    shapes: &[Shape],
-    input_dtypes: &[DataType],
-) -> std::result::Result<(), String> {
-    if !node.inputs().get(19).is_some_and(Option::is_some)
-        || input_dtypes.get(19) == Some(&DataType::Undefined)
-    {
-        return Ok(());
-    }
-
-    require_dtype(input_dtypes, 19, DataType::Float32, "attention_bias")?;
-    let bias_shape = &shapes[19];
-    if bias_shape.len() > 4 {
-        return Err(format!(
-            "input 19 ('attention_bias') rank {} unsupported; expected rank <= 4",
-            bias_shape.len()
-        ));
-    }
-
-    if let Some(static_shape) = as_static_shape(bias_shape) {
-        let elements = static_shape
-            .iter()
-            .try_fold(1usize, |count, &dimension| count.checked_mul(dimension));
-        if elements
-            .and_then(|count| count.checked_mul(std::mem::size_of::<f32>()))
-            .is_none_or(|bytes| bytes > isize::MAX as usize)
-        {
-            return Err(format!(
-                "input 19 ('attention_bias') byte count overflow or exceeds isize::MAX for shape {static_shape:?}"
-            ));
-        }
-    }
-
-    let heads = required_attr(node, "num_heads")?;
-    let target = [
-        shapes[0][0].as_static(),
-        Some(heads),
-        shapes[0][1].as_static(),
-        None,
-    ];
-    let offset = 4 - bias_shape.len();
-    for (axis, dimension) in bias_shape.iter().enumerate() {
-        let Some(got) = dimension.as_static() else {
-            continue;
-        };
-        let target_axis = offset + axis;
-        if got != 1 && target[target_axis].is_some_and(|expected| got != expected) {
-            return Err(format!(
-                "input 19 ('attention_bias') shape {bias_shape:?} is not broadcastable to attention scores [{:?}, {heads}, {:?}, ?]",
-                shapes[0][0], shapes[0][1]
-            ));
-        }
-    }
-    Ok(())
-}
-
-fn require_fixed_contract(node: &Node, ratio: usize) -> std::result::Result<(), String> {
-    if required_attr(node, "head_dim")? != 512 {
-        return Err(format!("ratio-{ratio} requires head_dim=512"));
-    }
-    let rope_dim = match node.attr("qk_rope_head_dim") {
-        Some(attribute) => attribute
-            .as_int()
-            .ok_or_else(|| "qk_rope_head_dim must be an integer".to_string())?,
-        None => 0,
-    };
-    if rope_dim != 64 {
-        return Err(format!("ratio-{ratio} requires qk_rope_head_dim=64"));
-    }
-    Ok(())
-}
-
-fn required_attr(node: &Node, name: &str) -> std::result::Result<usize, String> {
-    node.attr(name)
-        .and_then(|attribute| attribute.as_int())
-        .and_then(|value| usize::try_from(value).ok())
-        .ok_or_else(|| format!("missing or invalid integer attribute '{name}'"))
-}
-
-fn require_dtype(
-    input_dtypes: &[DataType],
-    index: usize,
-    expected: DataType,
-    name: &str,
-) -> std::result::Result<(), String> {
-    let got = input_dtypes[index];
-    if got != expected {
-        return Err(format!(
-            "input {index} ('{name}') dtype {got:?} unsupported; expected {expected:?}"
-        ));
-    }
-    Ok(())
-}
-
-#[derive(Clone, Copy)]
-enum ShapeAxis {
-    Any,
-    NonZero,
-    Fixed(usize),
-    Same(usize, usize),
-}
-use ShapeAxis::{Any, Fixed, NonZero, Same};
-
-fn require_shape(
-    shapes: &[Shape],
-    index: usize,
-    name: &str,
-    contract: &[ShapeAxis],
-) -> std::result::Result<(), String> {
-    let shape = &shapes[index];
-    if shape.len() != contract.len() {
-        return Err(format!(
-            "input {index} ('{name}') rank {} unsupported; expected {}",
-            shape.len(),
-            contract.len()
-        ));
-    }
-    for (axis, requirement) in contract.iter().enumerate() {
-        let mismatch = match requirement {
-            Any => None,
-            NonZero if shape[axis] == Dim::Static(0) => Some("must be nonzero".into()),
-            NonZero => None,
-            Fixed(expected) => shape[axis]
-                .as_static()
-                .filter(|got| got != expected)
-                .map(|got| format!("is {got}; expected {expected}")),
-            Same(other_input, other_axis) => {
-                match (
-                    shape[axis].as_static(),
-                    shapes[*other_input][*other_axis].as_static(),
-                ) {
-                    (Some(got), Some(expected)) if got != expected => {
-                        Some(format!("is {got}; expected {expected}"))
-                    }
-                    _ => None,
-                }
-            }
-        };
-        if let Some(mismatch) = mismatch {
-            return Err(format!("input {index} ('{name}') axis {axis} {mismatch}"));
-        }
-    }
-    Ok(())
 }

@@ -2,69 +2,55 @@
 use super::*;
 use crate::{ModelLoadControl, ModelLoadPhase};
 use anyhow::ensure;
+use nxrt_model_io::gguf_source::GgufSourceSelection;
 use std::{path::Path, sync::Arc};
 
-// Rust normalizes CRLF source lines. Hash that same text representation so
-// identical compiler sources remain portable across Git checkout policies.
+/// Source digests bind GGUF weights by key. Also bind the executable graph and
+/// resolved tokenizer. Bump the shared tag when execution or tokenization
+/// semantics change without changing either representation.
 #[cfg(feature = "native-backend")]
-pub(super) fn hash_compiler_source(hash: &mut sha2::Sha256, label: &str, bytes: &[u8]) {
-    use sha2::Digest;
-    crate::state_identity::part(hash, label.as_bytes());
-    let crlf = bytes.windows(2).filter(|pair| *pair == b"\r\n").count();
-    hash.update(((bytes.len() - crlf) as u64).to_le_bytes());
-    let mut start = 0;
-    for (offset, pair) in bytes.windows(2).enumerate() {
-        if pair == b"\r\n" {
-            hash.update(&bytes[start..offset]);
-            start = offset + 1;
-        }
-    }
-    hash.update(&bytes[start..]);
+pub(super) fn hash_gguf_program(
+    hash: &mut sha2::Sha256,
+    graph: &nxrt_ir::Graph,
+    tokenizer: &Tokenizer,
+) -> anyhow::Result<()> {
+    use crate::state_identity::{hash_tokenizer_program, part};
+    part(hash, b"nxrt.gguf-program.v1");
+    part(
+        hash,
+        &nxrt_loader::encoder::keyed_graph_digest(graph)
+            .context("identify generated GGUF graph before weight binding")?,
+    );
+    let program = serde_json::to_value(tokenizer.inner())
+        .context("serialize GGUF tokenizer for prepared model identity")?;
+    hash_tokenizer_program(hash, tokenizer, &program)
 }
 
-/// Hash every Mobius compiler, `pkg.gguf` IR function, and GGUF vocabulary /
-/// tokenizer source shared across all direct GGUF preparation paths (decoder,
-/// decision, and embedding) so no prepared workflow identity can drift.
 #[cfg(feature = "native-backend")]
-pub(super) fn hash_gguf_shared_compiler_sources(hash: &mut sha2::Sha256) {
-    for (label, bytes) in nxrt_mobius::gguf::compiler_source_inputs()
-        .into_iter()
-        .chain(nxrt_mobius::compiler_source_inputs())
-    {
-        hash_compiler_source(hash, label, bytes);
+pub(super) fn hash_gguf_components(
+    hash: &mut sha2::Sha256,
+    graphs: &std::collections::BTreeMap<String, crate::pipeline::NativeComponentGraph>,
+) -> anyhow::Result<()> {
+    use crate::state_identity::part;
+    part(hash, &(graphs.len() as u64).to_le_bytes());
+    for (name, component) in graphs {
+        part(hash, name.as_bytes());
+        // Bind each graph to the actual ordered group it reads. The same
+        // initializer name may occur in both decoder and companion files.
+        part(hash, &(component.weights.len() as u64).to_le_bytes());
+        for file in &component.weights {
+            let source = file.admitted_source().with_context(|| format!(
+                "GGUF component {name:?} has a path-only weight binding; prepare it with the admitted source group"
+            ))?;
+            part(hash, &source.digest());
+        }
+        part(
+            hash,
+            &nxrt_loader::encoder::keyed_graph_digest(&component.graph)
+                .with_context(|| format!("identify prepared GGUF component {name:?}"))?,
+        );
     }
-    for (label, bytes) in [
-        (
-            "ir/gguf_functions.rs",
-            include_bytes!("../../../nxrt-ir/src/gguf_functions.rs").as_slice(),
-        ),
-        (
-            "model-io/gguf_vocabulary.rs",
-            include_bytes!("../../../nxrt-model-io/src/gguf_vocabulary.rs"),
-        ),
-        (
-            "model-io/gguf_byte_bpe.rs",
-            include_bytes!("../../../nxrt-model-io/src/gguf_byte_bpe.rs"),
-        ),
-        (
-            "model-io/gguf_token_attributes.rs",
-            include_bytes!("../../../nxrt-model-io/src/gguf_token_attributes.rs"),
-        ),
-        (
-            "model-io/gguf_sentencepiece_asset.rs",
-            include_bytes!("../../../nxrt-model-io/src/gguf_sentencepiece_asset.rs"),
-        ),
-        (
-            "model-io/gguf_sentencepiece.rs",
-            include_bytes!("../../../nxrt-model-io/src/gguf_sentencepiece.rs"),
-        ),
-        (
-            "model-io/tokenizer_model.rs",
-            include_bytes!("../../../nxrt-model-io/src/tokenizer_model.rs"),
-        ),
-    ] {
-        hash_compiler_source(hash, label, bytes);
-    }
+    Ok(())
 }
 
 #[cfg(feature = "native-backend")]
@@ -191,6 +177,89 @@ impl PreparedModel {
             imported.mapping.clone(),
             imported.onnx_load_limits,
         )?;
+        self.checkpoint(ModelLoadPhase::PublishModel)?;
+        Ok(decoder)
+    }
+
+    /// Open an independent decoder over the already-admitted bare GGUF graph.
+    /// The caller selects a Host-staged provider, using the supplied CPU
+    /// provider for staging and fallback. The original source ownership and
+    /// native decoder state stay under this prepared model's Host authority.
+    #[cfg(feature = "native-backend")]
+    pub fn open_host_staged_decoder(
+        &self,
+        dimensions: &[(String, usize, usize)],
+        make_provider: impl FnOnce(
+            Arc<dyn nxrt_ep_api::ExecutionProvider>,
+        ) -> anyhow::Result<Arc<dyn nxrt_ep_api::ExecutionProvider>>,
+    ) -> anyhow::Result<crate::native_decode::NativeDecodeSession> {
+        self.checkpoint(ModelLoadPhase::BuildGraph)?;
+        let imported = self.import().context(
+            "Host-staged decoder requires an admitted bare GGUF source; prepare the complete GGUF group",
+        )?;
+        ensure!(
+            imported.device == crate::NativeDecodeDevice::Cpu
+                && imported.adapter_product.is_none()
+                && imported.paired_workflow.is_none()
+                && imported.companion_sources.is_empty(),
+            "Host-staged decoder requires a GGUF prepared for Native CPU without adapters \
+             or companion graphs; supply a token-only source and select the in-process \
+             provider when opening the decoder"
+        );
+        imported.verify_sources_unchanged()?;
+        let io = imported.metadata.decoder_io().context(
+            "prepared GGUF has no decoder I/O contract; prepare a causal decoder, not an encoder or decision graph",
+        )?;
+        let (cpu, scope) = imported.planning.exclusive_cpu_resources()?;
+        let cpu: Arc<dyn nxrt_ep_api::ExecutionProvider> = Arc::new(
+            nxrt_ep_cpu::CpuExecutionProvider::initialized_with_resources(cpu)
+                .context("initialize the prepared decoder's Host execution resources")?,
+        );
+        let domain = cpu
+            .resource_domain()
+            .context("missing prepared CPU resource domain")?;
+        let funding = scope.host_resource_funding()?;
+        let provider =
+            make_provider(Arc::clone(&cpu)).context("initialize Host-staged decoder provider")?;
+        ensure!(
+            provider.device_id().is_host_accessible()
+                && provider
+                    .host_payload_funding()
+                    .is_some_and(|proof| funding.matches_host_payload(&proof)),
+            "provider '{}' does not stage tensors under the prepared Host authority; \
+             retain and delegate the supplied CPU allocation owner",
+            provider.name()
+        );
+        let mut builder = nxrt_session::InferenceSession::builder()
+            .model_graph_with_keyed_weights(imported.graph.clone(), imported.keyed_files.clone())
+            .external_weight_mapping_admission(imported.mapping.clone())
+            .load_limits(imported.onnx_load_limits)
+            .option("optimization", "basic")
+            .execution_resources(Arc::new(nxrt_ep_api::resources::ExecutionResources::new(
+                domain.clone(),
+                vec![],
+            )?))
+            .sibling_executor_storage(nxrt_session::SiblingStoragePolicy::HostFunding(
+                nxrt_session::HostExecutorFunding::new(funding)?,
+            ))
+            .cpu_fallback_provider(cpu)
+            .execution_provider(provider)
+            .runtime_policy(crate::native_decode_device::session_runtime_policy());
+        for (port, axis, extent) in dimensions {
+            builder = builder.dimension_override(port, *axis, *extent);
+        }
+        let decoder =
+            crate::native_decode::NativeDecodeSession::from_session_with_cuda_options_and_io(
+                builder
+                    .build()
+                    .context("build the prepared Host-staged decoder graph")?,
+                crate::native_decode::NativeDecodeCudaOptions {
+                    metadata_max_len: Some(imported.effective_context),
+                    ..Default::default()
+                },
+                Some(io),
+                Some(scope),
+            )?;
         self.checkpoint(ModelLoadPhase::PublishModel)?;
         Ok(decoder)
     }
@@ -421,13 +490,13 @@ impl PreparedModel {
                 let requested = config
                     .mmproj
                     .as_ref()
-                    .map(crate::GgufSourceSelection::absolute)
+                    .map(GgufSourceSelection::absolute)
                     .transpose()?;
                 let known = &imported.companion_selection;
                 let canonical = if imported.companion_sources.is_empty() {
                     None
                 } else {
-                    Some(crate::GgufSourceSelection::exact(
+                    Some(GgufSourceSelection::exact(
                         imported
                             .companion_sources
                             .iter()
@@ -438,7 +507,7 @@ impl PreparedModel {
                 let canonical_entry = imported
                     .companion_sources
                     .first()
-                    .map(|s| crate::GgufSourceSelection::Discover(s.source().path().to_path_buf()));
+                    .map(|s| GgufSourceSelection::Discover(s.source().path().to_path_buf()));
                 ensure!(
                     requested == *known || requested == canonical || requested == canonical_entry,
                     "prepared model companion source selection changed; prepare a fresh capability instead of adding/removing/replacing its admitted member role"
@@ -534,7 +603,7 @@ impl PreparedModel {
             #[cfg(feature = "native-backend")]
             {
                 return Self::resolve_gguf(
-                    &crate::GgufSourceSelection::Discover(path.to_path_buf()),
+                    &GgufSourceSelection::Discover(path.to_path_buf()),
                     config,
                     session_options,
                     provider,
@@ -573,7 +642,7 @@ impl PreparedModel {
         }))
     }
     pub(super) fn resolve_gguf(
-        selection: &crate::GgufSourceSelection,
+        selection: &GgufSourceSelection,
         config: &EngineConfig,
         session_options: &SessionOptions,
         provider: Option<&crate::memory_authority::SharedMemoryAuthorityProvider>,
@@ -660,7 +729,7 @@ pub(crate) struct PreparedImport {
     config_sources: std::collections::BTreeMap<String, AdmittedConfig>,
     // Preserve the admitted request spelling alongside the canonical source.
     // Later workers compare known paths without reopening a replaced/unlinked file.
-    pub(super) companion_selection: Option<crate::GgufSourceSelection>,
+    pub(super) companion_selection: Option<GgufSourceSelection>,
     pub(super) image_geometry: Option<(usize, usize)>,
     pub(super) audio_geometry: Option<PreparedAudioGeometry>,
     kv_storage: super::ImportedKvStorage,
@@ -697,7 +766,7 @@ impl PreparedImport {
     }
 
     fn prepare(
-        selection: &crate::GgufSourceSelection,
+        selection: &GgufSourceSelection,
         config: &EngineConfig,
         session_options: &SessionOptions,
         provider: Option<&crate::memory_authority::SharedMemoryAuthorityProvider>,
@@ -934,13 +1003,8 @@ impl PreparedImport {
                 anyhow::bail!("GGUF tokenizer.chat_template.tool_use must be STRING, got {value:?}")
             }
         };
-        let byte_level = matches!(
-            tokenizer.inner().get_model(),
-            nxrt_model_io::RuntimeModel::GgufByteBpe(_)
-        ) || tokenizer
-            .inner()
-            .get_decoder()
-            .is_some_and(crate::tokenization::has_byte_decoder);
+        let codec = tokenizer.inner().byte_decoder_info();
+        let byte_level = codec.byte_level || codec.byte_fallback;
         ensure!(
             config.kv_cache_dtype == KvDType::F32,
             "bare GGUF import requires the F32 logical paged KV codec; select kv_cache_dtype=F32 and use gguf_import.kv_storage for explicit F32/F16/BF16/FP8 graph storage"
@@ -1338,16 +1402,11 @@ impl PreparedImport {
             Some(product)
         };
         let mut hash = Sha256::new();
-        hash_gguf_shared_compiler_sources(&mut hash);
+        crate::state_identity::part(&mut hash, b"nxrt.direct-gguf.v5");
+        hash_gguf_program(&mut hash, &product.graph, &tokenizer)?;
         if let Some(product) = &adapter_product {
             crate::state_identity::part(&mut hash, product.identity());
-            hash_compiler_source(
-                &mut hash,
-                "engine/gguf_adapters.rs",
-                include_bytes!("gguf_adapters.rs"),
-            );
         }
-        crate::state_identity::part(&mut hash, b"nxrt.direct-gguf.v4");
         crate::state_identity::part(&mut hash, &(config_sources.len() as u64).to_le_bytes());
         for (role, config) in &config_sources {
             crate::state_identity::part(&mut hash, role.as_bytes());
@@ -1396,7 +1455,7 @@ impl PreparedImport {
                 .unwrap_or_default(),
             config_sources,
             companion_selection: selection_mmproj
-                .map(crate::GgufSourceSelection::absolute)
+                .map(GgufSourceSelection::absolute)
                 .transpose()?,
             image_geometry: None,
             audio_geometry: None,

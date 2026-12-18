@@ -27,8 +27,8 @@ nxrt-metadata = { workspace = true }
 nxrt-comfyui-config = { workspace = true }
 nxrt-kv = { workspace = true }
 nxrt-scheduler = { workspace = true }
-nxrt-engine = { path = "../nxrt-engine", version = "=0.1.0-dev.6", default-features = false }
-nxrt-ort = { path = "../nxrt-ort", version = "=0.1.0-dev.6", default-features = false }
+nxrt-engine = { path = "../nxrt-engine", version = "=0.1.0-dev.8", default-features = false }
+nxrt-ort = { path = "../nxrt-ort", version = "=0.1.0-dev.8", default-features = false }
 nxrt-preprocess = { workspace = true }
 anyhow = { workspace = true }
 serde_json = { workspace = true }

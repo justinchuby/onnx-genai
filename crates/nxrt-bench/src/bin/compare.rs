@@ -197,8 +197,7 @@ impl PromptCase {
             .into_iter()
             .map(|(name, text)| {
                 let rendered = render_qwen_prompt(&text);
-                let prompt_tokens = tokenizer
-                    .encode(rendered, false)
+                let prompt_tokens = nxrt_bench::encode_prompt(tokenizer, &rendered)
                     .map_err(|err| anyhow!("failed to tokenize {name} prompt: {err}"))?
                     .len();
                 Ok(Self {
@@ -368,7 +367,7 @@ async fn main() -> Result<()> {
         return run_direct_compare(&args, model);
     }
 
-    let tokenizer = Tokenizer::from_file(&args.tokenizer)
+    let tokenizer = tokenizers::from_file(&args.tokenizer)
         .map_err(|err| anyhow!("failed to load {}: {err}", args.tokenizer.display()))?;
     let prompts = PromptCase::all(&tokenizer)?;
     let runtimes = if args.runtimes.is_empty() {
@@ -495,14 +494,13 @@ fn run_direct_compare(args: &Args, model: &Path) -> Result<()> {
         bail!("at least one direct backend is required");
     }
     let (prompt_mode, rendered_prompt) = resolve_direct_prompt(model_dir, &args.prompt, args.raw)?;
-    let prompt_tokens = Tokenizer::from_file(model_dir.join("tokenizer.json"))
-        .map_err(|err| {
-            anyhow!(
-                "failed to load tokenizer beside {}: {err}",
-                model_dir.display()
-            )
-        })?
-        .encode(rendered_prompt.clone(), false)
+    let tokenizer = tokenizers::from_file(model_dir.join("tokenizer.json")).map_err(|err| {
+        anyhow!(
+            "failed to load tokenizer beside {}: {err}",
+            model_dir.display()
+        )
+    })?;
+    let prompt_tokens = nxrt_bench::encode_prompt(&tokenizer, &rendered_prompt)
         .map_err(|err| anyhow!("failed to tokenize direct comparison prompt: {err}"))?
         .len();
 

@@ -42,7 +42,7 @@ fn text_tokens(tokenizer: &Tokenizer) -> usize {
             true,
         )
         .unwrap()
-        .get_attention_mask()
+        .attention_mask()
         .iter()
         .filter(|x| **x != 0)
         .count()

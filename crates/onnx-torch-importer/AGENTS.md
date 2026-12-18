@@ -7,7 +7,7 @@ Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separatio
 
 ## Does not own
 - Runtime session execution, EP compilation, or emitting `com.microsoft` ops (Rule 2).
-- Expanding upward coupling to `nxrt-session` (keep importer output as data; session wiring belongs in callers).
+- CLI argument handling or session wiring; the `onnx-torch-importer` binary lives in `nxrt-cli`.
 
 ## Dependency boundary
-- Frontend importer; should depend downward on `nxrt-ir`, `nxrt-loader`, `nxrt-shape-inference`, and `nxrt-optimizer` (retire `nxrt-session` coupling).
+- Frontend importer; depends downward on `nxrt-ir`, `nxrt-loader`, `nxrt-shape-inference`, `nxrt-optimizer`, and `nxrt-metadata`. `nxrt-session` is a development dependency for native CPU execution tests only.

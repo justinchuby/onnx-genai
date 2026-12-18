@@ -496,8 +496,8 @@ def linted_packages() -> set[str]:
     return linted
 
 
-# Explicit GenAI-layer package set used to enforce the one-way
-# `runtime -> genai` prohibition after all runtime crates unified on `nxrt-*`.
+# GenAI policy and product surfaces. General runtime crates must not depend
+# on this layer, even when a surface also exposes general runtime APIs.
 GENAI_LAYER_PACKAGES = frozenset(
     {
         "nxrt",
@@ -512,6 +512,7 @@ GENAI_LAYER_PACKAGES = frozenset(
         "nxrt-model-io",
         "nxrt-ort",
         "nxrt-preprocess",
+        "nxrt-python",
         "nxrt-router",
         "nxrt-runtime-config",
         "nxrt-scheduler",
@@ -524,24 +525,60 @@ GENAI_LAYER_PACKAGES = frozenset(
         "nxrt-symphonia-isomp4",
         "nxrt-symphonia-mkv",
         "nxrt-symphonia-ogg",
-        "nxrt-tokenizers",
         "nxrt-toktrie-hf-tokenizers",
     }
 )
 
-# Explicit, shrinking allowlist of pre-existing `runtime -> genai`
-# dependency edges (`(crate, section, dep)`). Any new inverted runtime->genai
-# dependency is rejected by `verify()`, and stale entries must be removed as
-# each edge is retired.
-ALLOWED_RUNTIME_TO_GENAI_DEPS = frozenset(
+INGRESS_LAYER_PACKAGES = frozenset(
     {
-        ("nxrt-python", "dependencies", "nxrt-engine"),
+        "nxrt-loader",
+        "nxrt-mobius",
+        "nxrt-model-io",
+        "onnx-model-package",
+        "onnx-torch-importer",
     }
 )
 
+# ABI wrappers around one provider are not separate concrete providers.
+CONCRETE_EP_PACKAGES = frozenset(
+    {"nxrt-ep-cpu", "nxrt-ep-cuda", "nxrt-ep-drift-plugin", "nxrt-ep-qnn"}
+)
+BACKEND_NEUTRAL_RUNTIME_PACKAGES = frozenset({"nxrt-tensor", "nxrt-executor"})
 
-def extract_runtime_to_genai_dep_edges(metadata: dict) -> set[tuple[str, str, str]]:
-    """Extract canonical `(package, section, dep)` edges from runtime crates to GenAI crates.
+# Explicit, shrinking exceptions for legacy boundary violations. A removed edge
+# must be retired here too; new production uses must keep the same boundary.
+ALLOWED_LAYER_DEP_EXCEPTIONS: frozenset[tuple[str, str, str]] = frozenset()
+
+
+def violates_layer_boundary(package: str, section: str, dep: str) -> bool:
+    if section != "dev-dependencies":
+        if dep == "nxrt-session" and (
+            package in INGRESS_LAYER_PACKAGES or package == "nxrt-executor"
+            or package.startswith("nxrt-ep-")
+        ):
+            return True
+        if package in CONCRETE_EP_PACKAGES and dep in CONCRETE_EP_PACKAGES:
+            return True
+        if package in BACKEND_NEUTRAL_RUNTIME_PACKAGES and (
+            dep in CONCRETE_EP_PACKAGES
+            or (dep.startswith("nxrt-ep-") and dep.endswith("-plugin") and dep != "nxrt-ep-plugin")
+        ):
+            return True
+        if package == "nxrt-server" and dep in {"nxrt-loader", "nxrt-cuda-memory", "cudarc"}:
+            return True
+        if package == "nxrt-model-io" and dep in {
+            "nxrt-cuda-memory", "nxrt-cuda-version-guard", "cudarc"
+        }:
+            return True
+    return (
+        package.startswith("nxrt-")
+        and package not in GENAI_LAYER_PACKAGES
+        and dep in GENAI_LAYER_PACKAGES
+    )
+
+
+def extract_disallowed_layer_dep_edges(metadata: dict) -> set[tuple[str, str, str]]:
+    """Extract canonical `(package, section, dep)` edges that cross an ownership boundary.
 
     Uses Cargo's resolved metadata so target-specific dependencies and renamed
     dependencies (`foo = { package = "..." }`) are inspected by canonical
@@ -555,19 +592,12 @@ def extract_runtime_to_genai_dep_edges(metadata: dict) -> set[tuple[str, str, st
     edges: set[tuple[str, str, str]] = set()
     for package in metadata.get("packages", []):
         name = package.get("name", "")
-        if not (name.startswith("nxrt-") and name not in GENAI_LAYER_PACKAGES):
-            continue
         for dep in package.get("dependencies", []):
             dep_name = dep.get("name", "")
-            if dep_name in GENAI_LAYER_PACKAGES:
-                section = kind_to_section.get(dep.get("kind"), str(dep.get("kind")))
+            section = kind_to_section.get(dep.get("kind"), str(dep.get("kind")))
+            if violates_layer_boundary(name, section, dep_name):
                 edges.add((name, section, dep_name))
     return edges
-
-
-def runtime_to_genai_dep_edges() -> set[tuple[str, str, str]]:
-    """Return all `(package, section, dep)` edges from `onnx-runtime-*` to `onnx-genai-*`."""
-    return extract_runtime_to_genai_dep_edges(workspace_metadata())
 
 
 def verify(
@@ -575,7 +605,8 @@ def verify(
     simulate_unlinted: str | None = None,
     simulate_inverted_dep: tuple[str, str, str] | None = None,
 ) -> int:
-    packages = workspace_packages()
+    metadata = workspace_metadata()
+    packages = {package["name"] for package in metadata["packages"]}
     tested = (
         set(lane_packages("offline-linux"))
         | set(lane_packages("offline-cross-platform"))
@@ -651,27 +682,36 @@ def verify(
             "such a reason.",
             file=sys.stderr,
         )
-    inverted_edges = runtime_to_genai_dep_edges()
-    if simulate_inverted_dep is not None:
-        inverted_edges.add(simulate_inverted_dep)
-    unexpected_inverted = sorted(inverted_edges - ALLOWED_RUNTIME_TO_GENAI_DEPS)
-    stale_inverted = sorted(ALLOWED_RUNTIME_TO_GENAI_DEPS - inverted_edges)
-    if unexpected_inverted or stale_inverted:
+    disallowed_edges = extract_disallowed_layer_dep_edges(metadata)
+    if simulate_inverted_dep is not None and violates_layer_boundary(*simulate_inverted_dep):
+        disallowed_edges.add(simulate_inverted_dep)
+    unexpected_edges = sorted(disallowed_edges - ALLOWED_LAYER_DEP_EXCEPTIONS)
+    stale_exceptions = sorted(ALLOWED_LAYER_DEP_EXCEPTIONS - disallowed_edges)
+    if unexpected_edges or stale_exceptions:
         failed = True
-        print("Workspace layer dependency-direction check failed.", file=sys.stderr)
-        if unexpected_inverted:
+        print("Workspace dependency boundary check failed.", file=sys.stderr)
+        if unexpected_edges:
+            print("Disallowed dependency edge(s):", file=sys.stderr)
+            for pkg, section, dep in unexpected_edges:
+                fixture_hint = (
+                    "; use dev-dependencies for independent test fixtures"
+                    if not violates_layer_boundary(pkg, "dev-dependencies", dep)
+                    else ""
+                )
+                print(f"  - {pkg} ({section}) -> {dep}{fixture_hint}", file=sys.stderr)
             print(
-                "Disallowed `onnx-runtime-* -> onnx-genai-*` dependency edge(s):",
+                "Keep Session orchestration in the host, share provider contracts below "
+                "concrete providers, access model sources through model I/O, "
+                "and manage device memory through the engine. "
+                "Keep general runtime independent of GenAI policy and product surfaces.",
                 file=sys.stderr,
             )
-            for pkg, section, dep in unexpected_inverted:
-                print(f"  - {pkg} ({section}) -> {dep}", file=sys.stderr)
-        if stale_inverted:
+        if stale_exceptions:
             print(
-                "Stale ALLOWED_RUNTIME_TO_GENAI_DEPS entry(ies) — remove retired edges:",
+                "Stale ALLOWED_LAYER_DEP_EXCEPTIONS entry(ies) — remove retired edges:",
                 file=sys.stderr,
             )
-            for pkg, section, dep in stale_inverted:
+            for pkg, section, dep in stale_exceptions:
                 print(f"  - {pkg} ({section}) -> {dep}", file=sys.stderr)
     if failed:
         return 1
@@ -683,7 +723,7 @@ def verify(
         f"{len(commands)} clippy invocation(s), {len(LINT_EXEMPT)} lint-exempt"
     )
     print(
-        f"workspace layer dependency direction ok: {len(inverted_edges)} allowlisted legacy edge(s)"
+        f"workspace dependency boundaries ok: {len(disallowed_edges)} allowlisted legacy edge(s)"
     )
     return 0
 
@@ -3232,6 +3272,105 @@ def _self_test_arms() -> tuple[int, int]:
             },
             1,
             ["nxrt-session", "nxrt-runtime-config"],
+        ),
+        (
+            "verify rejects importer production dependency on Session",
+            verify,
+            {"simulate_inverted_dep": ("onnx-torch-importer", "dependencies", "nxrt-session")},
+            1,
+            ["onnx-torch-importer", "nxrt-session"],
+        ),
+        (
+            "verify rejects provider build dependency on Session",
+            verify,
+            {"simulate_inverted_dep": ("nxrt-ep-qnn", "build-dependencies", "nxrt-session")},
+            1,
+            ["nxrt-ep-qnn", "nxrt-session"],
+        ),
+        (
+            "verify rejects a runtime dependency on the Python product surface",
+            verify,
+            {"simulate_inverted_dep": ("nxrt-session", "dependencies", "nxrt-python")},
+            1,
+            [
+                "nxrt-session",
+                "nxrt-python",
+                "Keep general runtime independent of GenAI policy and product surfaces",
+            ],
+        ),
+        (
+            "verify keeps importer Session execution fixtures test-only",
+            verify,
+            {"simulate_inverted_dep": ("onnx-torch-importer", "dev-dependencies", "nxrt-session")},
+            0,
+            [],
+        ),
+        (
+            "verify rejects a production dependency on a peer provider",
+            verify,
+            {"simulate_inverted_dep": ("nxrt-ep-cuda", "dependencies", "nxrt-ep-cpu")},
+            1,
+            [
+                "nxrt-ep-cuda",
+                "nxrt-ep-cpu",
+                "use dev-dependencies for independent test fixtures",
+            ],
+        ),
+        (
+            "verify allows independent CPU test oracles in CUDA",
+            verify,
+            {"simulate_inverted_dep": ("nxrt-ep-cuda", "dev-dependencies", "nxrt-ep-cpu")},
+            0,
+            [],
+        ),
+        (
+            "verify rejects concrete CPU execution below the tensor layer",
+            verify,
+            {"simulate_inverted_dep": ("nxrt-tensor", "dependencies", "nxrt-ep-cpu")},
+            1,
+            ["nxrt-tensor", "nxrt-ep-cpu", "use dev-dependencies for independent test fixtures"],
+        ),
+        (
+            "verify rejects concrete providers as executor build dependencies",
+            verify,
+            {"simulate_inverted_dep": ("nxrt-executor", "build-dependencies", "nxrt-ep-cuda")},
+            1,
+            ["nxrt-executor", "nxrt-ep-cuda", "use dev-dependencies for independent test fixtures"],
+        ),
+        (
+            "verify permits concrete CPU test oracles below Session",
+            verify,
+            {"simulate_inverted_dep": ("nxrt-tensor", "dev-dependencies", "nxrt-ep-cpu")},
+            0,
+            [],
+        ),
+        (
+            "verify rejects a production dependency from server to loader",
+            verify,
+            {"simulate_inverted_dep": ("nxrt-server", "dependencies", "nxrt-loader")},
+            1,
+            ["nxrt-server", "nxrt-loader"],
+        ),
+        (
+            "verify rejects a direct production dependency on CUDA pools in the server",
+            verify,
+            {"simulate_inverted_dep": ("nxrt-server", "dependencies", "nxrt-cuda-memory")},
+            1,
+            ["nxrt-server", "nxrt-cuda-memory"],
+        ),
+        (
+            "verify rejects CUDA runtime discovery in Model I/O",
+            verify,
+            {"simulate_inverted_dep": ("nxrt-model-io", "dependencies", "nxrt-cuda-version-guard")},
+            1,
+            ["nxrt-model-io", "nxrt-cuda-version-guard"],
+        ),
+        (
+            "verify rejects lower CUDA memory mechanisms as Model I/O build dependencies",
+            verify,
+            {"simulate_inverted_dep": ("nxrt-model-io", "build-dependencies", "nxrt-cuda-memory")},
+            1,
+            ["nxrt-model-io", "nxrt-cuda-memory"],
         ),
         ("verify-required-tier (control)", verify_required_tier, {}, 0, []),
         # Driven through the real entry point, not the helper: the defect this

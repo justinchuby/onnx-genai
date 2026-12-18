@@ -109,14 +109,9 @@ impl WorkflowFastIndex {
                             if let Some(output) = &alias.output {
                                 *output_port_claim_counts.entry(output.as_str()).or_default() += 1;
                                 if let Some(state) = workflow.state.get(cell_name)
-                                    && let nxrt_metadata::ShapeRecurrence::Growing {
-                                        axis,
-                                        ..
-                                    }
-                                    | nxrt_metadata::ShapeRecurrence::Bounded {
-                                        axis,
-                                        ..
-                                    } = &state.recurrence
+                                    && let nxrt_metadata::ShapeRecurrence::Growing { axis, .. }
+                                    | nxrt_metadata::ShapeRecurrence::Bounded { axis, .. } =
+                                        &state.recurrence
                                 {
                                     let axes =
                                         dynamic_output_axes.entry(output.clone()).or_default();
@@ -517,8 +512,7 @@ fn collect_loop_carry_dynamic_outputs(
             for carry in carried {
                 if let Some(state) = workflow.state.get(&carry.cell)
                     && let nxrt_metadata::ShapeRecurrence::Growing { axis, .. }
-                    | nxrt_metadata::ShapeRecurrence::Bounded { axis, .. } =
-                        &state.recurrence
+                    | nxrt_metadata::ShapeRecurrence::Bounded { axis, .. } = &state.recurrence
                 {
                     let axes = out.entry(carry.body_output.clone()).or_default();
                     if !axes.contains(axis) {

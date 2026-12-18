@@ -2,7 +2,7 @@
 //! (mixed-projection ABI).
 //!
 //! This is the CUDA counterpart to the CPU parity oracle
-//! ([`nxrt_ep_cpu::kernels::block_quantized_moe`]). Expert weights stay
+//! (`nxrt_ep_cpu::kernels::block_quantized_moe`). Expert weights stay
 //! resident on one GPU packed in the native GGUF block formats. Per-weight
 //! dequantization reuses the exact `decode_weight` device routine that backs
 //! [`super::block_quantized_matmul`], so the numeric semantics match the oracle
@@ -40,9 +40,7 @@ use nxrt_ep_api::{
     Result, SealedDeviceAllocation, TensorBacking, TensorMetadata, TensorMut, TensorView,
     WorkspaceLayout, WorkspaceLifetime, WorkspaceRequirement, WorkspaceView,
 };
-use nxrt_ep_cpu::kernels::moe::{
-    Activation, DEFAULT_SWIGLU_LIMIT, validate_moe_activation_attributes,
-};
+use nxrt_ir::moe::{Activation, MoeActivationAttributes};
 use nxrt_ir::{DataType, Node, Shape};
 use nxrt_memory_api::ProviderContextIdentity;
 
@@ -141,7 +139,7 @@ const INPUT_NAMES: [&str; 9] = [
 /// the 9-input `BlockQuantizedMoE` schema has no per-projection aux-scale input
 /// to carry the planar UE8M0 banks, so this claim gate still typed-rejects a
 /// planar MoE node until the co-designed Mobius #602 / Deckard #593 node ABI
-/// lands. The nxrt-ep-cpu `planar_block_quant` oracle owns the routed
+/// lands. The portable `planar_block_quant` oracle owns the routed
 /// path at op level today. These strings are the stable runtime capability names
 /// emitted by the planar emitters — recognised here purely to produce an
 /// accurate typed rejection (never an "re-export as mxfp4" message, which would
@@ -469,25 +467,8 @@ impl MoeAttributes {
         if k <= 0 {
             return Err(error(format!("k must be > 0, got {k}")));
         }
-        let activation_name = match node.attr("activation_type") {
-            Some(value) => value
-                .as_str()
-                .ok_or_else(|| error("attribute activation_type must be a string"))?,
-            None => "relu",
-        };
         let normalize_routing_weights = bool_attr(node, "normalize_routing_weights", false)?;
-        let swiglu_fusion = int_attr(node, "swiglu_fusion", 0)?;
-        let activation_alpha = float_attr(node, "activation_alpha", 1.0)?;
-        let activation_beta = float_attr(node, "activation_beta", 0.0)?;
-        let swiglu_limit = float_attr(node, "swiglu_limit", DEFAULT_SWIGLU_LIMIT)?;
-        let activation_attributes = validate_moe_activation_attributes(
-            activation_name,
-            swiglu_fusion,
-            activation_alpha,
-            activation_beta,
-            swiglu_limit,
-        )
-        .map_err(error)?;
+        let activation_attributes = MoeActivationAttributes::from_node(node).map_err(error)?;
         Ok(Self {
             k: usize::try_from(k).map_err(|_| error("k exceeds usize limits"))?,
             activation: activation_attributes.activation,
@@ -1008,7 +989,7 @@ fn claim_format_attr(
     };
     if PLANAR_B2_FORMAT_NAMES.contains(&text) {
         return Err(Cow::Owned(format!(
-            "BlockQuantizedMoE: planar B2 format '{text}' at '{name}' (DeepSeek-V4) has device-proven planar primitives (matmul via nxrt_ep_cuda::launch_planar_linear / planar_matmul_capable_formats, routed top-k MoE via launch_planar_moe / planar_moe_capable_formats), but the 9-input BlockQuantizedMoE node ABI cannot carry the per-projection UE8M0 aux-scale banks these formats require; the op-node claim stays typed-reject until the co-designed aux-scale node inputs land, and the nxrt-ep-cpu planar_block_quant oracle owns the op-level routed path"
+            "BlockQuantizedMoE: planar B2 format '{text}' at '{name}' (DeepSeek-V4) has device-proven planar primitives (matmul via nxrt_ep_cuda::launch_planar_linear / planar_matmul_capable_formats, routed top-k MoE via launch_planar_moe / planar_moe_capable_formats), but the 9-input BlockQuantizedMoE node ABI cannot carry the per-projection UE8M0 aux-scale banks these formats require; the op-node claim stays typed-reject until the co-designed aux-scale node inputs land, and the portable planar_block_quant oracle covers the op-level routed path"
         )));
     }
     match BlockFormat::parse(text) {
@@ -2658,15 +2639,6 @@ fn bool_attr(node: &Node, name: &str, default: bool) -> Result<bool> {
         value => Err(error(format!(
             "attribute {name} must be 0 or 1, got {value}"
         ))),
-    }
-}
-
-fn float_attr(node: &Node, name: &str, default: f32) -> Result<f32> {
-    match node.attr(name) {
-        Some(value) => value
-            .as_float()
-            .ok_or_else(|| error(format!("attribute {name} must be a float"))),
-        None => Ok(default),
     }
 }
 

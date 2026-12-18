@@ -856,7 +856,7 @@ impl Engine {
 
     /// Prepare an explicit complete GGUF role. No alternate model path is accepted.
     pub fn prepare_gguf_source(
-        source: &crate::GgufSourceSelection,
+        source: &nxrt_model_io::gguf_source::GgufSourceSelection,
         config: &EngineConfig,
         provider: Option<SharedMemoryAuthorityProvider>,
         control: crate::ModelLoadControl,

@@ -2073,6 +2073,151 @@ fn standard_attention_opset24_nonpad_kv_seqlen_masks_padding_and_offsets_causal(
     ignore = "requires CUDA device; enable the gpu-tests feature on a CUDA runner"
 )]
 #[test]
+fn standard_attention_opset25_nonpad_kv_seqlen_causal_left_window_masks_window_and_padding() {
+    let (b, h, kv_cap, d) = (1usize, 1usize, 6usize, 2usize);
+    let nonpad = 4i64;
+    let left_window = 1i64;
+    let k = seq_f32(b * h * kv_cap * d);
+    let v = [
+        10.0f32, 11.0, 20.0, 21.0, 30.0, 31.0, 40.0, 41.0, 900.0, 901.0, 910.0, 911.0,
+    ];
+
+    for q_seq in [1usize, 4usize] {
+        let q = seq_f32(b * h * q_seq * d);
+        let inputs = [
+            Some(tensor(DataType::Float32, &[b, h, q_seq, d], &q)),
+            Some(tensor(DataType::Float32, &[b, h, kv_cap, d], &k)),
+            Some(tensor(DataType::Float32, &[b, h, kv_cap, d], &v)),
+            None,
+            None,
+            None,
+            Some(tensor(DataType::Int64, &[b], &[nonpad])),
+        ];
+        let attrs = [
+            ("is_causal", Attribute::Int(1)),
+            ("left_window_size", Attribute::Int(left_window)),
+            ("qk_matmul_output_mode", Attribute::Int(2)),
+        ];
+        let out = run_opt(
+            "Attention",
+            25,
+            &inputs,
+            &[
+                (DataType::Float32, vec![b, h, q_seq, d]),
+                (DataType::Float32, vec![b, h, kv_cap, d]),
+                (DataType::Float32, vec![b, h, kv_cap, d]),
+                (DataType::Float32, vec![b, h, q_seq, kv_cap]),
+            ],
+            &attrs,
+        );
+        let got_qk = f32s(&out[3]);
+        let offset = nonpad - q_seq as i64;
+        for row_idx in 0..q_seq {
+            let pos = offset + row_idx as i64;
+            let row = &got_qk[row_idx * kv_cap..(row_idx + 1) * kv_cap];
+            for (key_idx, &score) in row.iter().enumerate() {
+                let k_i = key_idx as i64;
+                let expected_active = k_i < nonpad && k_i <= pos && k_i >= pos - left_window;
+                if expected_active {
+                    assert!(
+                        score.is_finite(),
+                        "q_seq={q_seq} row={row_idx} key={key_idx} expected finite score"
+                    );
+                } else {
+                    assert_eq!(
+                        score,
+                        f32::NEG_INFINITY,
+                        "q_seq={q_seq} row={row_idx} key={key_idx} expected -inf"
+                    );
+                }
+            }
+        }
+    }
+
+    // Y-only prefill (q_seq = 32 -> flash prefill path) and Y-only decode
+    // (q_seq = 1, varying nonpad_kv_seqlen across launches) must match the
+    // explicit windowed causal CPU reference without leaking padded KV lanes.
+    let (h_f, d_f, kv_cap_f, left_w) = (2usize, 64usize, 64usize, 7i64);
+    let k_f = seq_f32(h_f * kv_cap_f * d_f);
+    let v_f = seq_f32(h_f * kv_cap_f * d_f);
+    for (q_seq, nonpad_val) in [(32usize, 32i64), (1usize, 10i64), (1usize, 24i64)] {
+        let q_f = seq_f32(h_f * q_seq * d_f);
+        let inputs = [
+            Some(tensor(DataType::Float32, &[1, h_f, q_seq, d_f], &q_f)),
+            Some(tensor(DataType::Float32, &[1, h_f, kv_cap_f, d_f], &k_f)),
+            Some(tensor(DataType::Float32, &[1, h_f, kv_cap_f, d_f], &v_f)),
+            None,
+            None,
+            None,
+            Some(tensor(DataType::Int64, &[1], &[nonpad_val])),
+        ];
+        let attrs = [
+            ("is_causal", Attribute::Int(1)),
+            ("left_window_size", Attribute::Int(left_w)),
+        ];
+        let out = run_opt(
+            "Attention",
+            25,
+            &inputs,
+            &[(DataType::Float32, vec![1, h_f, q_seq, d_f])],
+            &attrs,
+        );
+        let got = f32s(&out[0]);
+        let offset = nonpad_val - q_seq as i64;
+        let scale = 1.0f32 / (d_f as f32).sqrt();
+        for head in 0..h_f {
+            for qi in 0..q_seq {
+                let pos = offset + qi as i64;
+                let mut scores = vec![f32::NEG_INFINITY; kv_cap_f];
+                let mut max_s = f32::NEG_INFINITY;
+                for ki in 0..kv_cap_f {
+                    let k_i = ki as i64;
+                    if k_i < nonpad_val && k_i <= pos && k_i >= pos - left_w {
+                        let q_base = (head * q_seq + qi) * d_f;
+                        let k_base = (head * kv_cap_f + ki) * d_f;
+                        let mut dot = 0.0f32;
+                        for di in 0..d_f {
+                            dot += q_f[q_base + di] * k_f[k_base + di];
+                        }
+                        let s = dot * scale;
+                        scores[ki] = s;
+                        max_s = max_s.max(s);
+                    }
+                }
+                let mut denom = 0.0f32;
+                for s in &mut scores {
+                    if s.is_finite() {
+                        *s = (*s - max_s).exp();
+                        denom += *s;
+                    } else {
+                        *s = 0.0;
+                    }
+                }
+                let y_base = (head * q_seq + qi) * d_f;
+                for di in 0..d_f {
+                    let mut acc = 0.0f32;
+                    for ki in 0..kv_cap_f {
+                        if scores[ki] > 0.0 {
+                            acc += (scores[ki] / denom) * v_f[(head * kv_cap_f + ki) * d_f + di];
+                        }
+                    }
+                    let diff = (got[y_base + di] - acc).abs();
+                    assert!(
+                        diff <= 1e-3,
+                        "Y-only nonpad={nonpad_val} q_seq={q_seq} head={head} qi={qi} di={di}: got={} expected={acc} diff={diff}",
+                        got[y_base + di]
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[cfg_attr(
+    not(feature = "gpu-tests"),
+    ignore = "requires CUDA device; enable the gpu-tests feature on a CUDA runner"
+)]
+#[test]
 fn standard_attention_opset25_windows_cuda() {
     standard_attention_windows::assert_cases(|inputs, outputs, attrs| {
         let inputs = inputs

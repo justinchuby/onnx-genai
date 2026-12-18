@@ -1,6 +1,8 @@
 //! Selective installation follows the authored package index, not weight names.
 use super::*;
-use onnx_model_package::{Component, ComponentReference, Manifest};
+use onnx_model_package::{
+    Component, ComponentReference, Manifest, recognize_model_package_manifest,
+};
 use serde::de::DeserializeOwned;
 use std::path::Component as PathComponent;
 
@@ -185,11 +187,7 @@ impl HubClient {
         let mut admitted_bytes = 0;
         admit_planning_index(file, 1, &mut admitted_bytes, limits)?;
         let bytes=self.read_package_index_bytes(model,&info.sha,file).await?.bounded(file).context("classify repository manifest before deciding executable package versus cache-only GGUF; publish a bounded explicit nxrt manifest or remove unrelated oversized manifest metadata")?;
-        // Canonical recognition returns false for both malformed JSON and a
-        // valid unrelated application document. Purpose classification must
-        // retain the syntax error instead of treating it as artifact authority.
-        serde_json::from_slice::<serde_json::Value>(&bytes).with_context(||format!("parse package index {:?} for model {}; invalid JSON cannot classify executable package versus cache-only GGUF purpose; repair the JSON document before retrying",file.rfilename,model.id()))?;
-        let declared = onnx_model_package::is_model_package_manifest(&bytes);
+        let declared = recognize_model_package_manifest(&bytes).with_context(||format!("parse package index {:?} for model {}; invalid JSON cannot classify executable package versus cache-only GGUF purpose; repair the JSON document before retrying",file.rfilename,model.id()))?;
         Ok(Some(PreparedPackageManifest {
             bytes,
             admitted_bytes,
@@ -250,10 +248,12 @@ impl HubClient {
         }
         let bytes = probe.bounded(file)?;
         if model.variant().is_none()
-            && !recognized.unwrap_or_else(|| onnx_model_package::is_model_package_manifest(&bytes))
+            && !recognized.unwrap_or_else(|| {
+                recognize_model_package_manifest(&bytes).is_ok_and(|found| found)
+            })
         {
             // Share local loading's canonical content recognition. A flat ONNX
-            // repository may carry an unrelated application manifest.
+            // repository may carry an unrelated or invalid application manifest.
             return Ok(());
         }
         let manifest: Manifest = serde_json::from_slice(&bytes).with_context(|| {

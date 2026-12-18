@@ -44,8 +44,22 @@ impl AttentionWindow {
         })
     }
 
-    pub fn is_active(self) -> bool {
+    pub const fn is_active(self) -> bool {
         self.left.is_some() || self.right.is_some()
+    }
+
+    /// True when a padded fixed-capacity KV binding can safely derive the valid
+    /// attended length from the attention mask frontier.
+    ///
+    /// Unwindowed attention always satisfies this. Causal left-window attention
+    /// (`is_causal = 1` with no `right_window_size`) also satisfies it because
+    /// the query's absolute position is `dev_len - q_seq + i`, which depends
+    /// only on the mask frontier and `q_seq`, and the causal right boundary
+    /// coincides with the padding frontier on the last query row. Non-causal
+    /// windows and explicit right windows can attend beyond the last query row
+    /// or shift the frontier semantics, so they keep logical past extents.
+    pub const fn allows_capacity_mask_frontier(self, is_causal: bool) -> bool {
+        !self.is_active() || (is_causal && self.right.is_none())
     }
 
     /// Half-open intersection with the valid key interval; an empty row has
@@ -90,5 +104,33 @@ mod tests {
                     .contains("invalid right_window_size")
             );
         }
+    }
+
+    #[test]
+    fn allows_capacity_mask_frontier_distinguishes_causal_left_window() {
+        let none = AttentionWindow::default();
+        assert!(none.allows_capacity_mask_frontier(false));
+        assert!(none.allows_capacity_mask_frontier(true));
+
+        let left_only = AttentionWindow {
+            left: Some(127),
+            right: None,
+        };
+        assert!(left_only.allows_capacity_mask_frontier(true));
+        assert!(!left_only.allows_capacity_mask_frontier(false));
+
+        let with_right = AttentionWindow {
+            left: Some(127),
+            right: Some(0),
+        };
+        assert!(!with_right.allows_capacity_mask_frontier(true));
+        assert!(!with_right.allows_capacity_mask_frontier(false));
+
+        let right_only = AttentionWindow {
+            left: None,
+            right: Some(4),
+        };
+        assert!(!right_only.allows_capacity_mask_frontier(true));
+        assert!(!right_only.allows_capacity_mask_frontier(false));
     }
 }

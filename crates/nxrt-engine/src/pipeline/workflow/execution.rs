@@ -1658,28 +1658,7 @@ impl WorkflowRuntime {
                 .map(|(name, value)| ((*name).to_string(), value.shape().to_vec()))
                 .collect(),
         );
-        // Shape-changing policy components (for example an append recurrence)
-        // intentionally expose an output symbol that is not bound by their
-        // inputs. Similarly, a shared multi-pass component whose ports are
-        // claimed by multiple independent state cells cannot reuse one fixed
-        // output buffer across passes without clobbering still-live state from
-        // an earlier pass. Run those invocations directly so ORT allocates
-        // fresh independent outputs.
-        if self
-            .plan
-            .fast_index
-            .component(component)
-            .is_some_and(|meta| meta.has_multi_cell_ports)
-            || selected_outputs.keys().any(|output| {
-                declaration
-                    .ports
-                    .outputs
-                    .get(output)
-                    .is_some_and(|contract| {
-                        resolve_workflow_shape(contract, component_symbols).is_err()
-                    })
-            })
-        {
+        let run_eager_outputs = || -> anyhow::Result<Vec<(String, Value)>> {
             let active = super::execution_observation::ProviderObservation::Unknown.start();
             let produced = session.run(resolved)?;
             active.completed();
@@ -1689,7 +1668,7 @@ impl WorkflowRuntime {
                 .cloned()
                 .zip(produced)
                 .collect::<HashMap<_, _>>();
-            return selected_outputs
+            selected_outputs
                 .keys()
                 .map(|output| {
                     values
@@ -1702,7 +1681,24 @@ impl WorkflowRuntime {
                             )
                         })
                 })
-                .collect();
+                .collect()
+        };
+        // Shape-changing outputs need fresh allocations, as do shared ports
+        // with independent state cells whose outputs can be live together.
+        let component_meta = self.plan.fast_index.component(component);
+        if component_meta.is_some_and(|meta| meta.has_multi_cell_ports)
+            || selected_outputs.keys().any(|output| {
+                component_meta.is_some_and(|meta| meta.dynamic_output_axes.contains_key(output))
+                    || declaration
+                        .ports
+                        .outputs
+                        .get(output)
+                        .is_some_and(|contract| {
+                            resolve_workflow_shape(contract, component_symbols).is_err()
+                        })
+            })
+        {
+            return run_eager_outputs();
         }
         let fallback_shared_ports;
         let fallback_shared_inputs;
@@ -1733,6 +1729,7 @@ impl WorkflowRuntime {
         let mut bindings = self.worker.component_bindings.borrow_mut();
         if let Some(stable) = bindings.get_mut(&key) {
             let reset_services = stable.service_generation != generation;
+            let mut refresh = Vec::new();
             for (name, source) in resolved {
                 let (_, destination) = stable
                     .inputs
@@ -1748,22 +1745,25 @@ impl WorkflowRuntime {
                 if source.numel() == 0 {
                     continue;
                 }
-                if source.data_ptr_addr()? == destination.data_ptr_addr()? {
+                let source_on_device = source.cuda_device_id()? == Some(device_id);
+                if source_on_device && source.data_ptr_addr()? == destination.data_ptr_addr()? {
                     continue;
                 }
-                if !source.is_host_resident()? {
-                    anyhow::ensure!(
-                        source.device_id()? == device_id,
-                        "stable component '{component}' input '{name}' is on CUDA device {}, \
-                         expected {device_id}",
-                        source.device_id()?
-                    );
-                }
-                destination.copy_from_cuda(source, device_id)?;
+                refresh.push((destination.as_ref(), *source));
             }
+            // SAFETY: stable inputs and resolved sources outlive the fence,
+            // and the batch rejects wrong-device backing before copying.
+            unsafe {
+                crate::pipeline::device_transfer::copy_cuda_batch(
+                    refresh.iter().copied(),
+                    device_id,
+                    false,
+                )
+            }
+            .with_context(|| format!("stable component '{component}' could not refresh inputs"))?;
             stable.service_generation = generation;
             if session.graph_capture() {
-                if !stable.captured {
+                if !stable.captured && refresh.is_empty() {
                     session.synchronize_device()?;
                 }
                 let active = super::execution_observation::ProviderObservation::Unknown.start();
@@ -1837,31 +1837,50 @@ impl WorkflowRuntime {
         };
         let mut binding = IoBinding::for_shared_session(Arc::clone(session))?;
         let mut inputs = Vec::with_capacity(resolved.len());
-        for (name, source) in resolved {
+        let mut refresh = Vec::new();
+        for (index, (name, source)) in resolved.iter().enumerate() {
             let stable = if source.numel() == 0 {
                 Arc::new(Value::empty_in(source.shape(), source.dtype(), &allocator)?)
-            } else if !source.is_host_resident()?
-                && source.device_id()? == device_id
+            } else if source.cuda_device_id()? == Some(device_id)
                 && let Some(alias) = source.try_alias_clone()
             {
                 Arc::new(alias?)
             } else {
                 let stable = Arc::new(Value::empty_in(source.shape(), source.dtype(), &allocator)?);
-                if source.numel() != 0 {
-                    if !source.is_host_resident()? {
-                        anyhow::ensure!(
-                            source.device_id()? == device_id,
-                            "stable component '{component}' input '{name}' is on CUDA device {}, \
-                             expected {device_id}",
-                            source.device_id()?
-                        );
-                    }
-                    stable.copy_from_cuda(source, device_id)?;
-                }
+                refresh.push(index);
                 stable
             };
-            binding.bind_input(name, stable.as_ref())?;
             inputs.push(((*name).to_string(), stable));
+        }
+        if !session.inputs_match_binding_placement(
+            inputs
+                .iter()
+                .map(|(name, value)| (name.as_str(), value.as_ref())),
+        )? {
+            let requires_shared_buffers = workflow.serving.as_ref().is_some_and(|serving| {
+                serving.state_service.groups.values().any(|group| {
+                    group.aliasing == StateAliasing::Required
+                        && group.ports.get(component).is_some_and(|aliases| {
+                            aliases.values().any(|alias| {
+                                alias.access == StatePortAccess::ReadWrite
+                                    && alias
+                                        .output
+                                        .as_ref()
+                                        .is_some_and(|output| selected_outputs.contains_key(output))
+                            })
+                        })
+                })
+            });
+            anyhow::ensure!(
+                !requires_shared_buffers,
+                "stable component '{component}' cannot preserve required shared state: ORT would \
+                 stage an input; use matching provider placement or relax the aliasing requirement"
+            );
+            tracing::debug!(
+                component,
+                "ORT input placement requires staging, using eager component execution"
+            );
+            return run_eager_outputs();
         }
         let mut shared_outputs = Vec::new();
         let mut outputs = Vec::new();
@@ -1942,6 +1961,21 @@ impl WorkflowRuntime {
                 binding.bind_output(output, stable.as_ref())?;
                 outputs.push((output.clone(), stable));
             }
+        }
+        // SAFETY: sources and destinations remain live across the batch and the
+        // provider cannot consume the binding until completion.
+        unsafe {
+            crate::pipeline::device_transfer::copy_cuda_batch(
+                refresh
+                    .into_iter()
+                    .map(|i| (inputs[i].1.as_ref(), resolved[i].1)),
+                device_id,
+                false,
+            )
+        }
+        .with_context(|| format!("stable component '{component}' could not initialize inputs"))?;
+        for (name, stable) in &inputs {
+            binding.bind_input(name, stable.as_ref())?;
         }
         if session.graph_capture() {
             // Warm the final fixed-address binding without capturing. The next

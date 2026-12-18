@@ -22,6 +22,7 @@ thiserror = { workspace = true }
 [dev-dependencies]
 nxrt-preprocess = { workspace = true }
 nxrt-ep-cpu = { workspace = true }
+nxrt-ep-qnn = { workspace = true }
 nxrt-optimizer = { workspace = true }
 nxrt-memory-api = { workspace = true }
 nxrt-memory-governor = { workspace = true }

@@ -1,14 +1,14 @@
 # `onnx-torch-importer` Architecture
 
-**Authoritative for:** Pure-Rust ingestion of PyTorch 2.15 PT2 archives (`.pt2`) into `nxrt-ir`, `nxrt-session`, and `nxrt-metadata`.
+**Authoritative for:** Pure-Rust ingestion of PyTorch 2.15 PT2 archives (`.pt2`) into ONNX IR, weights, and `InferenceMetadata`.
 
 ## 1. Goals and Boundaries
 
 `crates/onnx-torch-importer` imports [PyTorch 2.15 PT2 Archive](https://docs.pytorch.org/docs/2.15/user_guide/torch_compiler/export/pt2_archive.html#export-pt2-archive) packages directly into native ONNX IR without Python or `libtorch` at runtime (`#![forbid(unsafe_code)]`).
 
-- **Library + CLI surface:**
-  - Pure-IR library consumers can disable default features (`default-features = false`) to depend only on `nxrt-ir`, `nxrt-loader`, `nxrt-shape-inference`, `nxrt-optimizer`, and `nxrt-metadata`.
-  - The default `session` feature adds `nxrt-session` (`ImportedProgram::into_session_builder()`) and builds the standalone `onnx-torch-importer` CLI binary (`inspect`, `convert`, `run`).
+- **Library and CLI boundary:**
+  - The importer returns a `Graph`, its `WeightStore`, and optional `InferenceMetadata`. Its production dependencies include neither `nxrt-session` nor `clap`.
+  - The standalone `onnx-torch-importer` CLI (`inspect`, `convert`, `run`) is built from `nxrt-cli` with the `pt2` feature. Callers that execute an imported graph build their own session.
 - **Single-target ONNX IR 14 / Opset 29 policy:**
   - Every imported graph stamps **`graph.ir_version = Some(14)`** (`DEFAULT_IMPORT_IR_VERSION`) and **`ai.onnx` opset 29** (`DEFAULT_IMPORT_OPSET_VERSION`), matching `nxrt-mobius`.
   - Lowering targets opset 29 directly with no multi-opset or legacy-opset branches. Any future down-versioning for older execution providers is outside the importer's scope (handled by a separate version converter / `onnx-std::version`).
@@ -140,15 +140,15 @@ Lowering rules are ported directly from `torch-onnx` (`_ir_builder.py`, `_promot
 ### Rust Library
 
 ```rust,ignore
-use nxrt_session::{DevicePreference, Tensor};
+use nxrt_session::{DevicePreference, InferenceSession};
 use onnx_torch_importer::{ImportOptions, import_pt2};
 
 let imported = import_pt2("model.pt2", &ImportOptions::default())?;
 if let Some(meta_json) = &imported.metadata_json {
     println!("Synthesized stateful InferenceMetadata:\n{meta_json}");
 }
-let mut session = imported
-    .into_session_builder()
+let mut session = InferenceSession::builder()
+    .model_graph(imported.graph, imported.weights)
     .device(DevicePreference::Cpu)
     .build()?;
 
@@ -161,12 +161,14 @@ let step1 = session.run(&[("x", &input_tensor), ("state_in_acc", &step0[1])])?;
 ### Standalone CLI
 
 ```bash
+cargo build --locked -p nxrt-cli --no-default-features --features pt2 --bin onnx-torch-importer
+
 # Inspect archive models, user I/O, stateful I/O, and synthesized metadata
-onnx-torch-importer inspect model.pt2 --metadata
+./target/debug/onnx-torch-importer inspect model.pt2 --metadata
 
 # Convert to ONNX (IR 14, opset 29) and write inference_metadata.json
-onnx-torch-importer convert model.pt2 -o model.onnx --metadata-out inference_metadata.json
+./target/debug/onnx-torch-importer convert model.pt2 -o model.onnx --metadata-out inference_metadata.json
 
 # Execute directly on the native CPU InferenceSession across multiple steps
-onnx-torch-importer run model.pt2 --steps 3 --fill 1.0
+./target/debug/onnx-torch-importer run model.pt2 --steps 3 --fill 1.0
 ```

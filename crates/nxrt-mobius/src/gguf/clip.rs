@@ -906,14 +906,3 @@ pub fn build_with_batch(
         image: resolved.image,
     })
 }
-
-/// Framed compiler identity inputs for this component; no weights are re-read.
-pub fn compiler_source_inputs() -> [(&'static str, &'static [u8]); 5] {
-    [
-        ("gguf/clip.rs", include_bytes!("clip.rs")),
-        ("models/clip.rs", include_bytes!("../models/clip.rs")),
-        ("component.rs", include_bytes!("../component.rs")),
-        ("builder.rs", include_bytes!("../builder.rs")),
-        ("nn.rs", include_bytes!("../nn.rs")),
-    ]
-}

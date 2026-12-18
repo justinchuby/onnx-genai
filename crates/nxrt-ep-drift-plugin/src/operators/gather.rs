@@ -552,7 +552,7 @@ pub(super) struct GatherKernel {
     pub(super) shape: GatherShape,
     pub(super) input_shapes: Vec<Vec<usize>>,
     pub(super) immutable_table: bool,
-    pub(super) host_lookup: Option<Box<dyn Kernel>>,
+    pub(super) host_lookup: bool,
 }
 
 impl Kernel for GatherKernel {
@@ -587,10 +587,8 @@ impl Kernel for GatherKernel {
         table.validate()?;
         indices.validate()?;
         output.validate()?;
-        if let Some(lookup) = &self.host_lookup
-            && matches!(table.dtype, DataType::Int32 | DataType::Int64)
-        {
-            return lookup.execute(inputs, std::slice::from_mut(output));
+        if self.host_lookup && matches!(table.dtype, DataType::Int32 | DataType::Int64) {
+            return nxrt_ep_ops::gather::gather_metadata(table, indices, output);
         }
         let normalized = if self.shape.indices == 0 {
             Vec::new()

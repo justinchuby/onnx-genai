@@ -45,7 +45,10 @@ impl PreparedRerankingPair {
                 images.push((binding.endpoint().to_owned(), Arc::clone(bytes)));
             }
         }
-        let encoding=tokenizer.inner().encode((query.text,document.text),true).map_err(|err|anyhow::anyhow!("reranking pair tokenization failed: {err}; check the package tokenizer's pair post-processor"))?;
+        let encoding = tokenizer.inner().encode_pair(query.text, document.text, true)
+            .map_err(|err| anyhow::anyhow!(
+                "reranking pair tokenization failed: {err}; check the package tokenizer's pair post-processor"
+            ))?;
         let ids = encoding.get_ids().to_vec();
         ensure!(
             !ids.is_empty(),
@@ -65,25 +68,18 @@ impl PreparedRerankingPair {
                 contract.profile()
             );
         }
+        let mask = encoding.attention_mask();
+        let segments = encoding.type_ids();
         ensure!(
-            encoding.get_attention_mask().len() == ids.len()
-                && encoding.get_type_ids().len() == ids.len(),
+            mask.len() == ids.len() && segments.len() == ids.len(),
             "reranking tokenizer returned inconsistent input, attention-mask or token-type row lengths; repair tokenizer.json"
         );
         Ok(Self {
             images,
             contract: contract.clone(),
             ids,
-            attention_mask: encoding
-                .get_attention_mask()
-                .iter()
-                .map(|value| i64::from(*value))
-                .collect(),
-            token_type_ids: encoding
-                .get_type_ids()
-                .iter()
-                .map(|value| i64::from(*value))
-                .collect(),
+            attention_mask: mask,
+            token_type_ids: segments,
         })
     }
     pub fn prompt_tokens(&self) -> usize {

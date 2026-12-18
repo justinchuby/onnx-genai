@@ -102,12 +102,12 @@ fn scoped_native_host_input<'input>(
         )
     };
     let input = if retain_original {
-        nxrt_session::HostTensorRef::from_tensor(tensor)
+        tensor.borrow_host().with_context(borrow_context)?
     } else {
         let bytes = tensor.try_as_host_bytes().with_context(borrow_context)?;
         nxrt_session::HostTensorRef::new(tensor.dtype, &tensor.shape, bytes)
-    }
-    .with_context(borrow_context)?;
+            .with_context(borrow_context)?
+    };
     Ok((name, input))
 }
 

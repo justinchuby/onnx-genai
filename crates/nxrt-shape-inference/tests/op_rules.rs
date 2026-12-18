@@ -3336,6 +3336,87 @@ fn opset27_recurrent_outputs_infer_carry_without_past_state() {
 }
 
 #[test]
+fn causal_conv_contrib_prefill_infers_history_without_past() {
+    let causal = with_domain(node("CausalConvWithState", 2, 2), "com.microsoft");
+    let input = vec![c(1), c(3), c(5)];
+    let width = sym(7);
+    for (kernel, history) in [
+        (c(3), c(2)),
+        (c(1), c(0)),
+        (width.clone(), width.sub(&c(1))),
+    ] {
+        let outputs = run(
+            &causal,
+            vec![
+                tin(DataType::Float16, input.clone()),
+                tin(DataType::Float16, vec![c(3), c(1), kernel]),
+            ],
+            18,
+        );
+        assert_eq!(out_shape(&outputs), input);
+        let state = outputs[1].type_info.as_ref().unwrap();
+        assert_eq!(state.shape, [c(1), c(3), history]);
+        assert_eq!(state.dtype, DataType::Float16);
+    }
+}
+
+#[test]
+fn causal_conv_contrib_preserves_past_dtype_and_checks_history() {
+    let mut causal = with_domain(node("CausalConvWithState", 4, 2), "com.microsoft");
+    causal.set_inputs(vec![
+        Some(ValueId(0)),
+        Some(ValueId(1)),
+        None,
+        Some(ValueId(3)),
+    ]);
+    let inputs = |history| {
+        vec![
+            tin(DataType::Float16, vec![c(1), c(3), c(1)]),
+            tin(DataType::Float16, vec![c(3), c(1), c(3)]),
+            NodeIo::default(),
+            f32in(vec![c(1), c(3), c(history)]),
+        ]
+    };
+    let outputs = run(&causal, inputs(2), 18);
+    assert_eq!(out_dtype(&outputs), DataType::Float16);
+    let state = outputs[1].type_info.as_ref().unwrap();
+    assert_eq!(state.dtype, DataType::Float32);
+    assert_eq!(state.shape, [c(1), c(3), c(2)]);
+    assert_invalid(
+        try_run(&causal, inputs(5), 18).unwrap_err(),
+        "CausalConvWithState",
+        "past_state history must be 2, got 5",
+    );
+    let mut unknown_past_dtype = inputs(2);
+    unknown_past_dtype[3] = tin(DataType::Undefined, vec![c(1), c(3), c(2)]);
+    let outputs = run(&causal, unknown_past_dtype, 18);
+    assert!(outputs[1].type_info.is_none() && outputs[1].value_type.is_none());
+}
+
+#[test]
+fn causal_conv_present_state_is_optional_only_for_contrib() {
+    let causal = node("CausalConvWithState", 2, 1);
+    let inputs = || vec![f32in(vec![c(1), c(3), c(5)]), f32in(vec![c(3), c(1), c(3)])];
+    for causal in [
+        causal.clone(),
+        causal.with_outputs(vec![Some(ValueId(0)), None]),
+    ] {
+        for opset in [27, 29] {
+            assert!(try_run(&causal, inputs(), opset).is_err());
+        }
+        let outputs = run(&with_domain(causal, "com.microsoft"), inputs(), 18);
+        assert_eq!(out_shape(&outputs), [c(1), c(3), c(5)]);
+        if let [_, scratch] = outputs.as_slice() {
+            assert!(scratch.type_info.is_none(), "no state shape was requested");
+            assert_eq!(
+                scratch.value_type,
+                Some(ValueType::Tensor(TensorType::dtype_only(DataType::Float32)))
+            );
+        }
+    }
+}
+
+#[test]
 fn causal_conv_opset29_infers_and_checks_dilated_history() {
     let causal = with_attr(
         node("CausalConvWithState", 4, 2),
@@ -3387,7 +3468,7 @@ fn causal_conv_opset29_infers_and_checks_dilated_history() {
 }
 
 #[test]
-fn causal_conv_opset29_checks_known_history_with_symbolic_kernel() {
+fn causal_conv_opset29_uses_past_history_with_symbolic_kernel() {
     let causal = with_attr(
         node("CausalConvWithState", 4, 2),
         "dilation",
@@ -3398,14 +3479,14 @@ fn causal_conv_opset29_checks_known_history_with_symbolic_kernel() {
             f32in(vec![c(2), c(4), c(0)]),
             f32in(vec![c(4), c(1), sym(7)]),
             f32in(vec![c(4)]),
-            f32in(vec![c(2), c(4), c(history)]),
+            f32in(vec![c(2), c(4), history]),
         ]
     };
-    for history in [0, 9] {
-        let output = run(&causal, inputs(history), 29);
+    for history in [c(0), c(9), sym(8)] {
+        let output = run(&causal, inputs(history.clone()), 29);
         assert_eq!(
             output[1].type_info.as_ref().unwrap().shape,
-            vec![c(2), c(4), c(history)]
+            vec![c(2), c(4), history]
         );
     }
     for (history, expected) in [
@@ -3413,7 +3494,7 @@ fn causal_conv_opset29_checks_known_history_with_symbolic_kernel() {
         (4, "nonnegative multiple of dilation"),
         (i64::MAX, "exceeds int64"),
     ] {
-        let error = try_run(&causal, inputs(history), 29)
+        let error = try_run(&causal, inputs(c(history)), 29)
             .unwrap_err()
             .to_string();
         assert!(error.contains(expected), "{error}");

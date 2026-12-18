@@ -34,7 +34,7 @@
   "patched_file_sha256": {},
   "maintained_package": {
     "name": "nxrt-minijinja-contrib",
-    "version": "0.1.0-dev.6",
+    "version": "0.1.0-dev.8",
     "rust_lib": "minijinja_contrib",
     "features_preserved": true,
     "edition_preserved": "2021",
@@ -42,7 +42,7 @@
     "packaging_build_script": "build.rs"
   },
   "maintained_file_sha256": {
-    "Cargo.toml": "7d17ddfa9c5376ce489eec75d8433c229e4f4e7820c54f7bf19623f423b54452",
+    "Cargo.toml": "ba901a1212819200c2e6cb907c900977d30cfe11cd67a9bafb0a562443eb3c88",
     "NXRT-PATCHES.md": "142af7f96d43503a1a1318052fc8a75b455e9a59c4e1809b93b935c952cb864e",
     "build.rs": "9f2b28a143da44721dee17411a5b07f9315b29970ca0b015fed24f663fbaa380",
     "verify_distribution.py": "be2654b6594f6cf8473d7969d52c47af9d73c621df0ac539e72b78e156b18c18",

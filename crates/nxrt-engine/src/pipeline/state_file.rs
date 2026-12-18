@@ -756,7 +756,7 @@ impl WorkflowRuntime {
                 let token = u32::try_from(i64::from_le_bytes(bytes.try_into()?)).context("workflow token history contains an out-of-range token ID; restore the original valid history")?;
                 if let Some(tokenizer) = self.package_tokenizer() {
                     anyhow::ensure!(
-                        tokenizer.inner().id_to_token(token).is_some(),
+                        tokenizer.token_id_inventory().contains(token),
                         "workflow history token {token} is absent from the actual loaded tokenizer; restore its original file/package"
                     );
                 }

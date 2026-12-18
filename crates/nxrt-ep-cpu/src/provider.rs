@@ -9,7 +9,7 @@
 //! 1. **View bounds** — kernels only read/write within the extent a
 //!    [`TensorView`](nxrt_ep_api::TensorView)'s shape/strides/offset
 //!    describe; the caller that owns the backing buffer verifies storage bounds
-//!    via [`crate::strided::view_in_bounds`] before dispatch (a `TensorView`
+//!    via [`nxrt_ep_api::tensor::view_in_bounds`] before dispatch (a `TensorView`
 //!    cannot see its allocation size).
 //! 2. **Single-free** — every [`allocate`](CpuExecutionProvider::allocate)
 //!    pairs with exactly one [`deallocate`](CpuExecutionProvider::deallocate);
@@ -253,6 +253,10 @@ impl CpuExecutionProvider {
     ) -> Result<Self> {
         self.context_mut()?.memory = memory;
         Ok(self)
+    }
+
+    fn raw_host_allocator(&self) -> &std::sync::Arc<dyn nxrt_memory_api::DeviceAllocator> {
+        &self.context.memory
     }
 
     fn context_mut(&mut self) -> Result<&mut CpuExecutionContext> {
@@ -1316,34 +1320,16 @@ impl ExecutionProvider for CpuExecutionProvider {
             return memory.allocate(size, alignment, self.device);
         }
 
-        if alignment == 0 || !alignment.is_power_of_two() {
-            return Err(EpError::AlignmentError);
+        // SAFETY: The provider owns this backing across every use; its raw
+        // deallocation path returns the original pointer and layout to it.
+        unsafe {
+            nxrt_ep_api::host_buffer::allocate(
+                self.raw_host_allocator().as_ref(),
+                self.device,
+                size,
+                alignment,
+            )
         }
-        // One allocator for the whole project: the same `DeviceAllocator` a
-        // caller can install on the ONNX Runtime side backs this one, so an
-        // allocator is written once rather than once per backend. The default
-        // is `HostAllocator`, which is the `std::alloc` code this used to
-        // inline.
-        let ptr = self
-            .context
-            .memory
-            .allocate(size, alignment)
-            .map_err(|error| {
-                // Keep what the allocator said. Reporting every failure as "out of
-                // memory" describes an alignment rejection, or a substituted
-                // allocator refusing for its own reason, as exhausted RAM and sends
-                // the reader looking in the wrong place.
-                EpError::KernelFailed(format!(
-                    "cpu_ep: could not allocate {size} bytes aligned to {alignment}: {error}"
-                ))
-            })?;
-        // SAFETY: `ptr` is a fresh, unique, non-null allocation of at least
-        // `size` bytes aligned to `alignment`, owned by this EP and freed
-        // exactly once in `deallocate` (invariant #2). No other handle aliases
-        // it. We record the caller-requested `size`.
-        Ok(unsafe {
-            DeviceBuffer::from_raw_parts(ptr.as_ptr().cast(), self.device, size, alignment)
-        })
     }
 
     fn stable_input_backing<'a>(
@@ -1421,50 +1407,17 @@ impl ExecutionProvider for CpuExecutionProvider {
                 {
                     return memory.recycle_completed(owner);
                 }
-                let outcome = owner.release_now().map_err(|source| EpError::Backend {
-                    operation: "release CPU ordinary managed Host payload",
-                    source: Box::new(source),
-                })?;
-                return if outcome.is_complete() {
-                    Ok(())
-                } else {
-                    Err(EpError::KernelFailed(format!(
-                        "CPU ordinary Host payload release retained funded ownership: {outcome:?}; inspect the process memory quarantine and resolve the backing release failure"
-                    )))
-                };
+                return nxrt_ep_api::host_buffer::release_bound(
+                    nxrt_ep_api::BoundBufferOwnership::Managed(owner),
+                );
             }
-            Ok(nxrt_ep_api::BoundBufferOwnership::Binding(owner)) => {
-                // This provider never issues bare bound ordinary allocations.
-                // Dropping preserves the binding's unresolved ownership record.
-                drop(owner);
-                return Err(EpError::KernelFailed("CPU ordinary Host payload lacks a managed allocation token; return the complete owner issued by this provider".into()));
-            }
+            Ok(ownership) => return nxrt_ep_api::host_buffer::release_bound(ownership),
             Err(buffer) => buffer,
         };
-        let size = buffer.len();
-        let align = buffer.alignment();
-        let ptr = buffer.into_raw() as *mut u8;
-        let Some(ptr) = std::ptr::NonNull::new(ptr) else {
-            return Ok(());
-        };
-        // SAFETY: `ptr`, `size` and `align` are the triple this EP obtained
-        // from `self.context.memory` in `allocate` (invariant #2); `into_raw` consumed
-        // the owning handle so no alias remains, and this is the single free of
-        // that allocation.
-        let outcome = unsafe {
-            if require_backing_release {
-                self.context.memory.release_backing(ptr, size, align)
-            } else {
-                self.context.memory.release(ptr, size, align)
-            }
-        };
-        if outcome.is_complete() {
-            Ok(())
-        } else {
-            std::mem::forget(std::sync::Arc::clone(&self.context.memory));
-            Err(EpError::KernelFailed(format!(
-                "CPU raw Host allocation at {ptr:p} retained {size} bytes after release: {outcome:?}; allocator/context remain pinned because physical release was not proven"
-            )))
+        // SAFETY: CPU execution completes before retirement and its raw lane
+        // allocated this buffer from the same immutable provider backing.
+        unsafe {
+            nxrt_ep_api::host_buffer::release_raw(self.raw_host_allocator(), self.device, buffer)
         }
     }
 
@@ -1517,38 +1470,9 @@ impl ExecutionProvider for CpuExecutionProvider {
     }
 
     fn copy(&self, src: &DeviceBuffer, dst: &mut DeviceBuffer, size: usize) -> Result<()> {
-        // Invariant #3: both endpoints must belong to this EP.
-        assert_eq!(
-            src.device(),
-            self.device,
-            "cpu_ep::copy: foreign src buffer"
-        );
-        assert_eq!(
-            dst.device(),
-            self.device,
-            "cpu_ep::copy: foreign dst buffer"
-        );
-        // Invariant #4: never read/write past either endpoint.
-        if size > src.len() || size > dst.len() {
-            return Err(EpError::KernelFailed(format!(
-                "cpu_ep::copy: size {size} exceeds src {} or dst {}",
-                src.len(),
-                dst.len()
-            )));
-        }
-        if size == 0 {
-            return Ok(());
-        }
-        let src_ptr = src.as_ptr() as *const u8;
-        let dst_ptr = dst.as_mut_ptr() as *mut u8;
-        // SAFETY: both pointers are valid host allocations of at least `size`
-        // bytes (checked above). Borrowed buffer descriptors may name the same
-        // backing or shifted ranges; their Rust borrows do not prove raw-range
-        // disjointness. memmove semantics preserve the source under overlap.
-        unsafe {
-            std::ptr::copy(src_ptr, dst_ptr, size);
-        }
-        Ok(())
+        // SAFETY: CPU copies run synchronously against the provider's Host
+        // buffers. The helper checks device, bounds and write permission.
+        unsafe { dst.copy_from_host_buffer(self.device, src, size) }
     }
 
     fn copy_async(&self, src: &DeviceBuffer, dst: &mut DeviceBuffer, size: usize) -> Result<Fence> {
@@ -3813,7 +3737,7 @@ mod tests {
         let mut execute_dtypes = dtypes.clone();
         execute_dtypes[3] = DataType::Float16;
         assert!(
-            crate::kernels::dsa_index_select::unsupported_reason(&node, &shapes, &execute_dtypes)
+            nxrt_ep_ops::dsa_index_select::unsupported_reason(&node, &shapes, &execute_dtypes)
                 .unwrap()
                 .contains("expected Float32")
         );

@@ -439,6 +439,9 @@ fn native_peft_pattern_order_anchors_defaults_and_exact_key_fallback_match_peft(
             "projection",
         ),
         (r#"{"^projection":6}"#, 2.0, MODULE, "projection"),
+        // A fully qualified authored target still uses the saved prefix,
+        // while its anchored alpha pattern uses the original module.
+        (r#"{"^explicit\\.projection":4}"#, 4.0, MODULE, MODULE),
         (r#"{"unrelated":6}"#, 2.0, MODULE, "projection"),
         // No regex matches the literal '$' module, but get_pattern_key returns
         // the module and dict.get still finds that exact metacharacter key.

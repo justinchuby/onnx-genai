@@ -1614,6 +1614,157 @@ mod tests {
         vid
     }
 
+    #[test]
+    fn broadcast_uses_vector_encoding_only_for_immutable_scalar_inputs() {
+        use crate::lowering::{LoweredTensor, lower_standard_node};
+
+        let mut graph = Graph::new();
+        graph.ensure_opset_import("", 29);
+        let x = add_val(&mut graph, "x", DataType::Float32, &[2, 3]);
+        let bias = add_f32_initializer(&mut graph, "bias", &[], &[2.0]);
+        let y = add_val(&mut graph, "y", DataType::Float32, &[2, 3]);
+        let add = add_op(&mut graph, "Add", vec![Some(x), Some(bias)], vec![Some(y)]);
+        graph.set_inputs(vec![x]);
+        graph.set_outputs(vec![y]);
+
+        let lower = |graph: &Graph| {
+            lower_standard_node(QnnBackendKind::Htp, graph, graph.node(add), None).unwrap()
+        };
+        assert!(matches!(
+            &lower(&graph).ops[0].inputs[1],
+            LoweredTensor::StaticConstant { dims, bytes, .. }
+                if dims == &[1] && bytes.as_slice() == 2.0f32.to_le_bytes()
+        ));
+        graph.add_input(bias);
+        assert!(matches!(
+            &lower(&graph).ops[0].inputs[1],
+            LoweredTensor::OnnxValue { value_id, dims, .. }
+                if *value_id == bias && dims.is_empty()
+        ));
+    }
+
+    #[test]
+    fn preserve_float32_keeps_fp16_partitions_and_declines_float32() {
+        let config = QnnConfig::htp()
+            .with_htp(|htp| htp.precision = crate::config::HtpPrecision::PreserveFloat32);
+        let (runtime, _) = mock_runtime(config, false, false, false);
+        let shared = QnnSharedContext::new(runtime).unwrap();
+        for dtype in [DataType::Float16, DataType::Float32] {
+            let mut graph = Graph::new();
+            graph.ensure_opset_import("", 29);
+            let x = add_val(&mut graph, "x", dtype, &[2, 3]);
+            let y = add_val(&mut graph, "y", dtype, &[2, 3]);
+            add_op(&mut graph, "Sigmoid", vec![Some(x)], vec![Some(y)]);
+            graph.set_inputs(vec![x]);
+            graph.set_outputs(vec![y]);
+            if dtype == DataType::Float32 {
+                assert!(
+                    partition_graph(&shared, &graph, None, true)
+                        .unwrap()
+                        .is_empty()
+                );
+                let err = partition_graph(&shared, &graph, None, false).unwrap_err();
+                assert!(err.to_string().contains("PreserveFloat32"), "{err}");
+            } else {
+                let parts = partition_graph(&shared, &graph, None, false).unwrap();
+                assert_eq!(parts.len(), 1);
+                assert_eq!(parts[0].node_ids.len(), 1);
+            }
+        }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "drives full InferenceSession with CPU thread pool")]
+    fn preserve_float32_keeps_the_cpu_weight_program() {
+        use crate::config::HtpPrecision;
+
+        let mut graph = Graph::new();
+        graph.ensure_opset_import("", 29);
+        let x = add_val(&mut graph, "x", DataType::Float32, &[4]);
+        let w = add_f32_initializer(&mut graph, "w", &[4], &[1.0, -2.0, 4.0, -8.0]);
+        let weight = (0..4).fold(w, |input, index| {
+            let output = add_val(
+                &mut graph,
+                &format!("weight_{index}"),
+                DataType::Float32,
+                &[4],
+            );
+            add_op(
+                &mut graph,
+                "Reciprocal",
+                vec![Some(input)],
+                vec![Some(output)],
+            );
+            output
+        });
+        let sum = add_val(&mut graph, "sum", DataType::Float32, &[4]);
+        let output = add_val(&mut graph, "output", DataType::Float32, &[4]);
+        add_op(
+            &mut graph,
+            "Add",
+            vec![Some(x), Some(weight)],
+            vec![Some(sum)],
+        );
+        add_op(
+            &mut graph,
+            "Mul",
+            vec![Some(sum), Some(x)],
+            vec![Some(output)],
+        );
+        graph.set_inputs(vec![x]);
+        graph.set_outputs(vec![output]);
+        let x = nxrt_session::Tensor::from_f32(&[4], &[2.0; 4]).unwrap();
+
+        for (precision, gpu_first) in [
+            (HtpPrecision::Default, false),
+            (HtpPrecision::PreserveFloat32, false),
+            (HtpPrecision::PreserveFloat32, true),
+        ] {
+            let config = QnnConfig::htp().with_htp(|htp| htp.precision = precision);
+            let (runtime, htp_telemetry) = mock_runtime(config, false, false, false);
+            let cpu = Arc::new(nxrt_ep_cpu::CpuExecutionProvider::new().unwrap());
+            let htp = QnnExecutionProvider::with_shared_context(
+                QnnSharedContext::new(runtime).unwrap(),
+                None,
+            )
+            .with_host_fallback(cpu)
+            .unwrap();
+            let provider = if gpu_first {
+                let (runtime, _) = mock_runtime(QnnConfig::gpu(), false, false, false);
+                QnnExecutionProvider::with_shared_context(
+                    QnnSharedContext::new(runtime).unwrap(),
+                    None,
+                )
+                .with_host_fallback(Arc::new(htp))
+                .unwrap()
+            } else {
+                htp
+            };
+            let mut session = nxrt_session::SessionBuilder::new()
+                .execution_provider(Arc::new(provider))
+                .model_graph(graph.clone(), Arc::new(nxrt_loader::WeightStore::default()))
+                .option("optimization", "none")
+                .build()
+                .unwrap();
+            let kept = session
+                .graph()
+                .nodes()
+                .values()
+                .filter(|node| node.op_type == "Reciprocal")
+                .count();
+            let preserve = precision == HtpPrecision::PreserveFloat32;
+            assert_eq!(kept, if preserve { 4 } else { 0 });
+            assert_eq!(
+                session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
+                [6.0, 0.0, 12.0, -12.0]
+            );
+            assert_eq!(
+                htp_telemetry.lock().unwrap().graphs_executed,
+                usize::from(!preserve)
+            );
+        }
+    }
+
     fn build_linear_graph(m: usize, k: usize, n: usize, w_vals: &[f32], b_vals: &[f32]) -> Graph {
         let mut g = Graph::new();
         g.ensure_opset_import("", 21);
@@ -1735,6 +1886,35 @@ mod tests {
                 msg.contains("standard ONNX"),
                 "missing standard ONNX remediation: {msg}"
             );
+        }
+    }
+
+    #[test]
+    fn graph_local_weights_survive_without_a_host_context_copy() {
+        let (rt, tel) = mock_runtime(QnnConfig::htp(), false, false, true);
+        let shared = QnnSharedContext::new(rt).unwrap();
+        let compile = |rows, name: &str| {
+            let graph = build_linear_graph(rows, 2, 2, &[1.0, 2.0, 3.0, 4.0], &[10.0, 20.0]);
+            let parts = partition_graph(&shared, &graph, None, false).unwrap();
+            compile_partition(&shared, &graph, None, &parts[0], name.into()).unwrap()
+        };
+        let decode = compile(1, "local_decode");
+        let prefill = compile(2, "local_prefill");
+        assert_eq!(tel.lock().unwrap().context_tensors_created, 0);
+        assert_eq!(shared.stats().unique_weights, 2);
+        assert_eq!(shared.stats().deduplicated_weight_hits, 2);
+        assert_eq!(shared.unique_weight_bytes(), 6 * size_of::<f32>());
+
+        for (kernel, rows) in [(decode, 1), (prefill, 2)] {
+            let x = [2.0f32, 3.0].repeat(rows);
+            let input: Vec<_> = x.iter().flat_map(|x| x.to_le_bytes()).collect();
+            let mut output = vec![0xFF; input.len()];
+            kernel.execute_raw(&[&input], &mut [&mut output]).unwrap();
+            let result: Vec<_> = output
+                .chunks_exact(4)
+                .map(|bytes| f32::from_le_bytes(bytes.try_into().unwrap()))
+                .collect();
+            assert_eq!(result, [21.0, 36.0].repeat(rows));
         }
     }
 
@@ -2084,7 +2264,7 @@ mod tests {
 
     #[test]
     fn provider_save_and_load_ep_context_round_trip() {
-        let (rt, _) = mock_runtime(
+        let (rt, telemetry) = mock_runtime(
             QnnConfig::htp().with_htp(|h| h.performance_mode = HtpPerformanceMode::Disabled),
             false,
             false,
@@ -2095,7 +2275,7 @@ mod tests {
         let parts = partition_graph(&shared, &g, None, false).unwrap();
         let _k = compile_partition(&shared, &g, None, &parts[0], "ctx_g".into()).unwrap();
 
-        let ep = QnnExecutionProvider::from_shared_context(shared);
+        let mut ep = QnnExecutionProvider::with_shared_context(shared, None);
         assert_eq!(ep.name(), "qnn_htp_ep");
         assert!(ep.context_source_keys().contains(&"QnnHtp".to_string()));
         let saved = ep.save_context().unwrap();
@@ -2105,6 +2285,45 @@ mod tests {
         ep.load_context(&saved).unwrap();
         let reloaded = ep.shared_context().unwrap();
         assert!(reloaded.retrieve_graph("ctx_g").is_ok());
+
+        let group = nxrt_ep_api::SharedWeightGroup::new("restored-qnn");
+        ep.attach_shared_weight_group(&group).unwrap();
+        let sibling = QnnExecutionProvider::new(QnnConfig::htp());
+        sibling.attach_shared_weight_group(&group).unwrap();
+        assert!(Arc::ptr_eq(&sibling.shared_context().unwrap(), &reloaded));
+
+        let err = ep.load_context(&saved).unwrap_err().to_string();
+        assert!(err.contains("restore the context before joining"), "{err}");
+        assert_eq!(telemetry.lock().unwrap().contexts_from_binary, 1);
+        ep.shutdown().unwrap();
+        assert!(Arc::ptr_eq(&ep.shared_context().unwrap(), &reloaded));
+    }
+
+    #[test]
+    fn shared_weight_group_rejects_a_different_qnn_context() {
+        let (rt, _) = mock_runtime(QnnConfig::htp(), false, false, false);
+        let canonical = QnnSharedContext::new(Arc::clone(&rt)).unwrap();
+        let other = QnnSharedContext::new(rt).unwrap();
+        let first = QnnExecutionProvider::with_shared_context(canonical, Some("ar64"));
+        let conflicting =
+            QnnExecutionProvider::with_shared_context(Arc::clone(&other), Some("ar1"));
+        let group = nxrt_ep_api::SharedWeightGroup::new("qnn-conflict");
+
+        first.attach_shared_weight_group(&group).unwrap();
+        let err = conflicting
+            .attach_shared_weight_group(&group)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("qnn-conflict"), "{err}");
+        assert!(err.contains("already owns a different context"), "{err}");
+        assert!(Arc::ptr_eq(&conflicting.shared_context().unwrap(), &other));
+        assert_eq!(group.active_session_count(), 1);
+        assert_eq!(
+            group.ep_context_profiles(&first.shared_weight_namespace(), "qnn_shared_context"),
+            ["ar64"]
+        );
+        drop(first);
+        assert_eq!(group.stats().ep_shared_contexts, 0);
     }
 
     #[test]
@@ -2112,7 +2331,7 @@ mod tests {
     fn session_builder_runs_qnn_execution_provider_end_to_end() {
         // Verify full `nxrt_session::SessionBuilder` integration using two
         // sessions sharing ONE `QnnSharedContext`!
-        let (rt, _) = mock_runtime(QnnConfig::htp(), false, false, false);
+        let (rt, telemetry) = mock_runtime(QnnConfig::htp(), false, false, false);
         let shared = QnnSharedContext::new(rt).unwrap();
 
         let w = vec![1.0f32, 2.0, 3.0, 4.0];
@@ -2122,26 +2341,30 @@ mod tests {
         let g_decode = build_linear_graph(1, 2, 2, &w, &b);
 
         let ep_prefill = Arc::new(QnnExecutionProvider::with_shared_context(
-            QnnConfig::htp().with_graph_name_prefix("prefill"),
             Arc::clone(&shared),
+            Some("prefill"),
         ));
-        let ep_decode = Arc::new(QnnExecutionProvider::with_shared_context(
+        let ep_decode = Arc::new(QnnExecutionProvider::new(
             QnnConfig::htp().with_graph_name_prefix("decode"),
-            Arc::clone(&shared),
         ));
+        let group = nxrt_ep_api::SharedWeightGroup::new("qnn-profiles");
 
         let weights = Arc::new(nxrt_loader::WeightStore::default());
         let mut sess_prefill = nxrt_session::SessionBuilder::new()
             .execution_provider(ep_prefill)
+            .weight_sharing_group(&group)
             .model_graph(g_prefill, Arc::clone(&weights))
             .build()
             .unwrap();
         let mut sess_decode = nxrt_session::SessionBuilder::new()
             .execution_provider(ep_decode)
+            .weight_sharing_group(&group)
             .model_graph(g_decode, weights)
             .build()
             .unwrap();
 
+        assert_eq!(telemetry.lock().unwrap().context_created, 1);
+        assert_eq!(group.stats().ep_shared_contexts, 1);
         assert_eq!(shared.stats().unique_weights, 2);
         assert_eq!(shared.stats().deduplicated_weight_hits, 2);
 
@@ -2155,6 +2378,10 @@ mod tests {
             nxrt_session::Tensor::from_f32(&[1, 2, 2], &[1.0, 0.0, 0.0, 1.0]).unwrap();
         let out_prefill = sess_prefill.run(&[("x", &inp_prefill)]).unwrap();
         assert_eq!(out_prefill[0].to_vec_f32(), vec![11.0, 22.0, 13.0, 24.0]);
+        drop((out_prefill, sess_prefill));
+        assert_eq!(group.stats().ep_shared_contexts, 1);
+        drop((out_decode, sess_decode));
+        assert_eq!(group.stats().ep_shared_contexts, 0);
     }
 
     #[test]
@@ -2309,8 +2536,8 @@ mod tests {
 
     #[test]
     #[cfg_attr(miri, ignore = "drives full InferenceSession with CPU thread pool")]
-    fn hybrid_qnn_and_cpu_fallback_session_runs_across_split_partitions() {
-        // Add (QNN) -> Relu (rejected by mock -> CPU fallback) -> Mul (QNN)
+    fn hybrid_qnn_partitions_dispatch_through_their_actual_backend() {
+        // HTP owns Add/Mul, rejects Relu, and neither QNN backend lowers Sign.
         let mut g = Graph::new();
         g.ensure_opset_import("", 21);
         let a = add_val(&mut g, "a", DataType::Float32, &[1, 4]);
@@ -2319,31 +2546,55 @@ mod tests {
         let t1 = add_val(&mut g, "t1", DataType::Float32, &[1, 4]);
         let t2 = add_val(&mut g, "t2", DataType::Float32, &[1, 4]);
         let y = add_val(&mut g, "y", DataType::Float32, &[1, 4]);
+        let signs = add_val(&mut g, "signs", DataType::Float32, &[1, 4]);
         add_op(&mut g, "Add", vec![Some(a), Some(b)], vec![Some(t1)]);
         add_op(&mut g, "Relu", vec![Some(t1)], vec![Some(t2)]);
         add_op(&mut g, "Mul", vec![Some(t2), Some(c)], vec![Some(y)]);
+        add_op(&mut g, "Sign", vec![Some(t1)], vec![Some(signs)]);
         g.set_inputs(vec![a, b, c]);
-        g.set_outputs(vec![y]);
-
-        let (rt, tel) = mock_runtime(QnnConfig::htp(), false, true, false);
-        let shared = QnnSharedContext::new(rt).unwrap();
-        let cpu = Arc::new(nxrt_ep_cpu::CpuExecutionProvider::new().unwrap());
-        let ep = Arc::new(QnnExecutionProvider::from_shared_context(shared).with_cpu_fallback(cpu));
-
-        let weights = Arc::new(nxrt_loader::WeightStore::default());
-        let mut sess = nxrt_session::SessionBuilder::new()
-            .execution_provider(ep)
-            .model_graph(g, weights)
-            .build()
-            .unwrap();
+        g.set_outputs(vec![y, signs]);
 
         let ta = nxrt_session::Tensor::from_f32(&[1, 4], &[-5.0, 1.0, -2.0, 3.0]).unwrap();
         let tb = nxrt_session::Tensor::from_f32(&[1, 4], &[1.0, 2.0, 1.0, 4.0]).unwrap();
         let tc = nxrt_session::Tensor::from_f32(&[1, 4], &[10.0, 10.0, 10.0, 10.0]).unwrap();
-        let out = sess.run(&[("a", &ta), ("b", &tb), ("c", &tc)]).unwrap();
-        // (-4 -> relu 0 -> *10 = 0), (3 -> 30), (-1 -> 0), (7 -> 70)
-        assert_eq!(out[0].to_vec_f32(), vec![0.0, 30.0, 0.0, 70.0]);
-        assert_eq!(tel.lock().unwrap().graphs_finalized, 2);
+
+        for use_gpu in [false, true] {
+            let (htp, htp_telemetry) = mock_runtime(QnnConfig::htp(), false, true, false);
+            let htp = QnnSharedContext::new(htp).unwrap();
+            let cpu: Arc<dyn ExecutionProvider> =
+                Arc::new(nxrt_ep_cpu::CpuExecutionProvider::new().unwrap());
+            let (fallback, gpu_telemetry): (Arc<dyn ExecutionProvider>, _) = if use_gpu {
+                let (gpu, telemetry) = mock_runtime(QnnConfig::gpu(), false, false, false);
+                let gpu = QnnExecutionProvider::with_shared_context(
+                    QnnSharedContext::new(gpu).unwrap(),
+                    None,
+                )
+                .with_host_fallback(cpu)
+                .unwrap();
+                (Arc::new(gpu), Some(telemetry))
+            } else {
+                (cpu, None)
+            };
+            let ep = QnnExecutionProvider::with_shared_context(htp, None)
+                .with_host_fallback(fallback)
+                .unwrap();
+            let mut session = nxrt_session::SessionBuilder::new()
+                .execution_provider(Arc::new(ep))
+                .model_graph(g.clone(), Arc::new(nxrt_loader::WeightStore::default()))
+                .build()
+                .unwrap();
+
+            let out = session.run(&[("a", &ta), ("b", &tb), ("c", &tc)]).unwrap();
+            assert_eq!(out[0].to_vec_f32(), [0.0, 30.0, 0.0, 70.0]);
+            assert_eq!(out[1].to_vec_f32(), [-1.0, 1.0, -1.0, 1.0]);
+            assert_eq!(htp_telemetry.lock().unwrap().graphs_executed, 2);
+            if let Some(telemetry) = gpu_telemetry {
+                assert_eq!(telemetry.lock().unwrap().graphs_executed, 1);
+                assert!(session.graph().nodes().values().any(|node| {
+                    crate::compiled_qnn_backend(node) == Some(QnnBackendKind::Gpu)
+                }));
+            }
+        }
     }
 
     #[test]
@@ -2436,8 +2687,8 @@ mod tests {
         // 3. Verify `attach_shared_weight_group` binds two providers to ONE `QnnSharedContext`.
         let group = nxrt_ep_api::SharedWeightGroup::new("qnn-layer2-group");
         let ep1 = Arc::new(QnnExecutionProvider::with_shared_context(
-            QnnConfig::htp().with_graph_name_prefix("ar64"),
             Arc::clone(&shared),
+            Some("ar64"),
         ));
         let ep2 = Arc::new(QnnExecutionProvider::new(
             QnnConfig::htp().with_graph_name_prefix("ar1"),

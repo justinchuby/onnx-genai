@@ -1,20 +1,11 @@
 [package]
 name = "onnx-torch-importer"
-description = "Pure-Rust PyTorch PT2 archive (.pt2) importer to ONNX IR, InferenceSession, and InferenceMetadata"
+description = "Pure-Rust PyTorch PT2 archive (.pt2) importer to ONNX IR, weights, and InferenceMetadata"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-
-[features]
-default = ["session"]
-session = ["dep:nxrt-session", "dep:clap"]
-
-[[bin]]
-name = "onnx-torch-importer"
-path = "src/main.rs"
-required-features = ["session"]
 
 [dependencies]
 nxrt-ir = { workspace = true }
@@ -22,8 +13,6 @@ nxrt-loader = { workspace = true }
 nxrt-shape-inference = { workspace = true }
 nxrt-optimizer = { workspace = true }
 nxrt-metadata = { workspace = true }
-nxrt-session = { workspace = true, optional = true }
-clap = { workspace = true, optional = true }
 half = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -31,6 +20,8 @@ thiserror = { workspace = true }
 flate2 = "1"
 
 [dev-dependencies]
+# Workspace-only CPU execution tests; path-only keeps this out of the published manifest.
+nxrt-session = { path = "../nxrt-session", default-features = false }
 zip = { version = "9.0.5", default-features = false, features = ["deflate"] }
 
 [lints]

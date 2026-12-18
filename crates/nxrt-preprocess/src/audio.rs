@@ -1434,6 +1434,14 @@ impl StreamSegmenter {
     }
 }
 
+/// Quantize a finite waveform sample to the rounded, symmetric PCM16 range.
+///
+/// Callers admission-check or normalize nonfinite samples before encoding.
+#[inline]
+pub fn quantize_pcm16(sample: f32) -> i16 {
+    (sample.clamp(-1.0, 1.0) * f32::from(i16::MAX)).round() as i16
+}
+
 /// Encode integer PCM16 WAV output; finite amplitudes outside [-1,1] are clipped.
 pub fn encode_wav_pcm16(
     samples: &[f32],
@@ -1492,7 +1500,7 @@ fn encode_wav(
         match encoding {
             WavEncoding::Pcm16 => {
                 for sample in samples {
-                    writer.write_sample((sample.clamp(-1.0, 1.0) * 32767.0).round() as i16)?;
+                    writer.write_sample(quantize_pcm16(*sample))?;
                 }
             }
             WavEncoding::Float32 => {

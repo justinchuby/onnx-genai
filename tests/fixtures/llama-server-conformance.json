@@ -6790,7 +6790,7 @@
     },
     "hosted_policy_cached_token_ids": {
       "kind": "rust",
-      "source": "crates/nxrt-model-io/src/tokenizer.rs",
+      "source": "crates/nxrt-model-io/src/tokenizer/mod.rs",
       "package": "nxrt-model-io",
       "package_manifest": "crates/nxrt-model-io/Cargo.toml",
       "target": "lib",
@@ -8631,7 +8631,7 @@
     },
     "tokenizer_memory_json_model": {
       "kind": "rust",
-      "source": "crates/nxrt-model-io/src/tokenizer.rs",
+      "source": "crates/nxrt-model-io/src/tokenizer/mod.rs",
       "package": "nxrt-model-io",
       "package_manifest": "crates/nxrt-model-io/Cargo.toml",
       "target": "lib",
@@ -8645,7 +8645,7 @@
     },
     "tokenizer_memory_json_sidecars": {
       "kind": "rust",
-      "source": "crates/nxrt-model-io/src/tokenizer.rs",
+      "source": "crates/nxrt-model-io/src/tokenizer/mod.rs",
       "package": "nxrt-model-io",
       "package_manifest": "crates/nxrt-model-io/Cargo.toml",
       "target": "lib",
@@ -8659,7 +8659,7 @@
     },
     "tokenizer_memory_json_errors": {
       "kind": "rust",
-      "source": "crates/nxrt-model-io/src/tokenizer.rs",
+      "source": "crates/nxrt-model-io/src/tokenizer/mod.rs",
       "package": "nxrt-model-io",
       "package_manifest": "crates/nxrt-model-io/Cargo.toml",
       "target": "lib",
@@ -8673,7 +8673,7 @@
     },
     "tokenizer_sidecar_io_context": {
       "kind": "rust",
-      "source": "crates/nxrt-model-io/src/tokenizer.rs",
+      "source": "crates/nxrt-model-io/src/tokenizer/mod.rs",
       "package": "nxrt-model-io",
       "package_manifest": "crates/nxrt-model-io/Cargo.toml",
       "target": "lib",
@@ -8743,11 +8743,11 @@
     },
     "tokenizer_gguf_embedded_model": {
       "kind": "rust",
-      "source": "crates/nxrt-model-io/src/tokenizer_asset.rs",
+      "source": "crates/nxrt-model-io/src/tokenizer/asset.rs",
       "package": "nxrt-model-io",
       "package_manifest": "crates/nxrt-model-io/Cargo.toml",
       "target": "lib",
-      "test": "tokenizer_asset::tests::embedded_json_uses_declared_source_and_survives_container_removal",
+      "test": "tokenizer::asset::tests::embedded_json_uses_declared_source_and_survives_container_removal",
       "required_features": [],
       "execution_contract": "Declared HF JSON tokenizer source on Native CPU fixtures; not GGML vocabulary synthesis, bare GGUF graph import, GPU execution or complete tokenizer-load allocation governance.",
       "assertions": "Actual embedded JSON model preserves token IDs after source removal and ignores filesystem legacy EOS sidecars.",
@@ -8757,11 +8757,11 @@
     },
     "tokenizer_gguf_invalid_metadata": {
       "kind": "rust",
-      "source": "crates/nxrt-model-io/src/tokenizer_asset.rs",
+      "source": "crates/nxrt-model-io/src/tokenizer/asset.rs",
       "package": "nxrt-model-io",
       "package_manifest": "crates/nxrt-model-io/Cargo.toml",
       "target": "lib",
-      "test": "tokenizer_asset::tests::malformed_embedded_metadata_errors_name_asset_and_allow_retry",
+      "test": "tokenizer::asset::tests::malformed_embedded_metadata_errors_name_asset_and_allow_retry",
       "required_features": [],
       "execution_contract": "Declared HF JSON tokenizer source on Native CPU fixtures; not GGML vocabulary synthesis, bare GGUF graph import, GPU execution or complete tokenizer-load allocation governance.",
       "assertions": "Missing key, wrong wire type, malformed JSON and truncated framing name their container; valid retry succeeds.",
@@ -8771,11 +8771,11 @@
     },
     "tokenizer_gguf_original_error": {
       "kind": "rust",
-      "source": "crates/nxrt-model-io/src/tokenizer_asset.rs",
+      "source": "crates/nxrt-model-io/src/tokenizer/asset.rs",
       "package": "nxrt-model-io",
       "package_manifest": "crates/nxrt-model-io/Cargo.toml",
       "target": "lib",
-      "test": "tokenizer_asset::tests::canonical_metadata_error_keeps_original_loader_cause",
+      "test": "tokenizer::asset::tests::canonical_metadata_error_keeps_original_loader_cause",
       "required_features": [],
       "execution_contract": "Declared HF JSON tokenizer source on Native CPU fixtures; not GGML vocabulary synthesis, bare GGUF graph import, GPU execution or complete tokenizer-load allocation governance.",
       "assertions": "A framed invalid Boolean preserves the original typed canonical LoaderError in the asset diagnostic cause chain.",
@@ -8785,11 +8785,11 @@
     },
     "tokenizer_gguf_header_prefix": {
       "kind": "rust",
-      "source": "crates/nxrt-model-io/src/tokenizer_asset.rs",
+      "source": "crates/nxrt-model-io/src/tokenizer/asset.rs",
       "package": "nxrt-model-io",
       "package_manifest": "crates/nxrt-model-io/Cargo.toml",
       "target": "lib",
-      "test": "tokenizer_asset::tests::canonical_scanner_stages_header_without_reading_trailing_storage",
+      "test": "tokenizer::asset::tests::canonical_scanner_stages_header_without_reading_trailing_storage",
       "required_features": [],
       "execution_contract": "Declared HF JSON tokenizer source on Native CPU fixtures; not GGML vocabulary synthesis, bare GGUF graph import, GPU execution or complete tokenizer-load allocation governance.",
       "assertions": "The canonical scanner stages exactly the header prefix and leaves trailing storage unread.",
@@ -9097,23 +9097,23 @@
     },
     "tokenizer_unicode_lu_ll": {
       "kind": "rust",
-      "package": "nxrt-tokenizers",
-      "package_manifest": "crates/nxrt-tokenizers/Cargo.toml",
-      "source": "crates/nxrt-tokenizers/tests/llama_cpp_b12887_unicode.rs",
+      "package": "nxrt-model-io",
+      "package_manifest": "crates/nxrt-model-io/Cargo.toml",
+      "source": "crates/nxrt-model-io/tests/llama_cpp_b12887_unicode.rs",
       "target": "test:llama_cpp_b12887_unicode",
       "test": "unicode_lu_ll_split_produces_actual_token_ids_and_utf8_offsets",
-      "execution_contract": "Actual maintained tokenizer Split and WordLevel encoding with default fancy-regex backend; requires revision-bound runtime receipt. Stable-character fixtures do not establish full Unicode17, all GGML profiles or arbitrary-model parity.",
+      "execution_contract": "The upstream tokenizers 1.0 Split and WordLevel test requires a revision-bound runtime receipt. Stable-character fixtures do not establish full Unicode17, all GGML profiles or arbitrary-model parity.",
       "assertions": "Nine independently defined Lu/Ll/other segments produce actual token IDs, text and original UTF-8 offsets, through direct and JSON-loaded tokenizers and both Split invert branches. An unsplit vocabulary trap proves dependence on actual Split execution.",
       "source_markers": []
     },
     "tokenizer_unicode_case_properties": {
       "kind": "rust",
-      "package": "nxrt-tokenizers",
-      "package_manifest": "crates/nxrt-tokenizers/Cargo.toml",
-      "source": "crates/nxrt-tokenizers/tests/llama_cpp_b12887_unicode.rs",
+      "package": "nxrt-model-io",
+      "package_manifest": "crates/nxrt-model-io/Cargo.toml",
+      "source": "crates/nxrt-model-io/tests/llama_cpp_b12887_unicode.rs",
       "target": "test:llama_cpp_b12887_unicode",
       "test": "unicode_titlecase_and_other_lowercase_mark_remain_outside_lu_ll",
-      "execution_contract": "Actual maintained tokenizer Split and WordLevel encoding with default fancy-regex backend; requires revision-bound runtime receipt. Stable-character fixtures do not establish full Unicode17, all GGML profiles or arbitrary-model parity.",
+      "execution_contract": "The upstream tokenizers 1.0 Split and WordLevel test requires a revision-bound runtime receipt. Stable-character fixtures do not establish full Unicode17, all GGML profiles or arbitrary-model parity.",
       "assertions": "Titlecase U+01C5 and Other_Lowercase combining U+0345 remain outside Lu/Ll general categories; actual token IDs, text and offsets match independent expectations rather than generic casing predicates.",
       "source_markers": []
     },
@@ -9904,11 +9904,11 @@
     },
     "native_unresolved_dtype_error": {
       "kind": "rust",
-      "package": "nxrt-session",
-      "package_manifest": "crates/nxrt-session/Cargo.toml",
-      "source": "crates/nxrt-session/src/executor/tests/workspace_and_storage.rs",
+      "package": "nxrt-executor",
+      "package_manifest": "crates/nxrt-executor/Cargo.toml",
+      "source": "crates/nxrt-executor/src/selected/tests/workspace_and_storage.rs",
       "target": "lib",
-      "test": "executor::tests::ensure_buffer_names_unresolved_dtype_without_claiming_shape_overflow",
+      "test": "selected::tests::ensure_buffer_names_unresolved_dtype_without_claiming_shape_overflow",
       "execution_contract": "Source definition requiring positive discovery and exact revision-bound outcomes. Ordinary Native CPU serialized ONNX fixtures; not all-model/device or server-slot acceptance.",
       "assertions": "Actual Native buffer sizing identifies the graph value and Undefined dtype with an actionable type-inference error, rather than claiming an arithmetic shape overflow.",
       "source_markers": []
@@ -11076,14 +11076,14 @@
     },
     "gguf_sibling_fault": {
       "kind": "rust",
-      "source": "crates/nxrt-session/src/executor/initializer_build_tests.rs",
+      "source": "crates/nxrt-executor/src/selected/initializer_build_tests.rs",
       "target": "lib",
-      "test": "executor::initializer_build_tests::sibling_header_error_and_unwind_release_real_candidate_payload_and_retry_without_double_admission",
+      "test": "selected::initializer_build_tests::sibling_header_error_and_unwind_release_real_candidate_payload_and_retry_without_double_admission",
       "execution_contract": "Focused real Native candidate fault/ownership test, not bare-import numerical or HTTP proof.",
       "assertions": "Injected validation error and unwind retain exact original allocation identities and baseline Host usage; candidate cleanup and retry do not double-admit.",
       "source_markers": [],
-      "package": "nxrt-session",
-      "package_manifest": "crates/nxrt-session/Cargo.toml"
+      "package": "nxrt-executor",
+      "package_manifest": "crates/nxrt-executor/Cargo.toml"
     },
     "gguf_sibling_actual_allocator": {
       "kind": "rust",
@@ -11639,14 +11639,14 @@
     },
     "sparse_token_inventory": {
       "kind": "rust",
-      "source": "crates/nxrt-tokenizers/src/id_inventory.rs",
+      "source": "crates/nxrt-metadata/src/id_inventory.rs",
       "target": "lib",
       "test": "id_inventory::tests::holes_aliases_and_high_input_ids_do_not_allocate_by_span",
       "execution_contract": "Focused generic tokenizer/constraint source definition; not compiled or executed, not HTTP/frontend or arbitrary codec acceptance.",
       "assertions": "Sorted occupied IDs preserve holes, aliases and u32MAX in O(defined IDs) storage without span allocation.",
       "source_markers": [],
-      "package": "nxrt-tokenizers",
-      "package_manifest": "crates/nxrt-tokenizers/Cargo.toml"
+      "package": "nxrt-metadata",
+      "package_manifest": "crates/nxrt-metadata/Cargo.toml"
     },
     "sparse_byte_queries": {
       "kind": "rust",
@@ -11826,25 +11826,25 @@
     },
     "native_cold_host_arena_first_run": {
       "kind": "rust",
-      "source": "crates/nxrt-session/src/executor/host_input_tests.rs",
+      "source": "crates/nxrt-executor/src/selected/host_input_tests.rs",
       "target": "lib",
-      "test": "executor::host_input_tests::temporary_host_arena_cold_symbolic_begin_has_no_execution_and_first_run_restores_owners",
+      "test": "selected::host_input_tests::temporary_host_arena_cold_symbolic_begin_has_no_execution_and_first_run_restores_owners",
       "execution_contract": "Managed symbolic Host session with actual old LIVE storage; source-defined regression, runtime receipts remain separate.",
       "assertions": "Cold begin executes no model; missing input issues no default validation receipt and preserves its original cause; same Session first private run is correct and restores original LIVE IDs/pointer/data and both ledgers.",
       "source_markers": [],
-      "package": "nxrt-session",
-      "package_manifest": "crates/nxrt-session/Cargo.toml"
+      "package": "nxrt-executor",
+      "package_manifest": "crates/nxrt-executor/Cargo.toml"
     },
     "native_initial_host_artifact_boundary": {
       "kind": "rust",
-      "source": "crates/nxrt-session/src/executor/state.rs",
+      "source": "crates/nxrt-executor/src/artifacts.rs",
       "target": "lib",
-      "test": "executor::state::initial_artifact_boundary_tests::initial_host_storage_boundary_never_accepts_pending_failed_or_later_epochs",
+      "test": "artifacts::initial_artifact_boundary_tests::initial_host_storage_boundary_never_accepts_pending_failed_or_later_epochs",
       "execution_contract": "Sealed initial-epoch readiness classification; source-defined regression, not permission to execute pending artifacts.",
       "assertions": "Only initial Unfinalized state qualifies for cold synchronous Host cleanup; Pending, Failed, completed and later epochs keep the ordinary readiness path.",
       "source_markers": [],
-      "package": "nxrt-session",
-      "package_manifest": "crates/nxrt-session/Cargo.toml"
+      "package": "nxrt-executor",
+      "package_manifest": "crates/nxrt-executor/Cargo.toml"
     },
     "native_managed_proposer_without_snapshot_service": {
       "kind": "rust",

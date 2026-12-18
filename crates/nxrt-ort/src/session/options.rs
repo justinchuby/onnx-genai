@@ -248,19 +248,38 @@ impl SessionOptions {
         allow_cpu_fallback: bool,
     ) -> Self {
         let mut options = self.clone();
-        let preserves_qnn_provider = self.selects_qnn()
-            && execution_providers
-                .iter()
-                .any(|ep| ep.caps.name.eq_ignore_ascii_case("qnn"));
+        let has_accelerator = execution_providers.iter().any(|ep| !ep.caps.is_host());
+        let preserves_context_owner = self
+            .execution_providers
+            .iter()
+            .find(|ep| !ep.caps.is_host())
+            .is_some_and(|owner| {
+                execution_providers
+                    .iter()
+                    .any(|ep| ep.same_configuration_as(owner))
+            });
         options.execution_providers = execution_providers;
         options.auto_selected = false;
-        options.allow_cpu_fallback = allow_cpu_fallback;
         options.session_config_entries = self
             .session_config_entries
             .iter()
-            .filter(|(key, _)| preserves_qnn_provider || !Self::provider_owned_session_config(key))
+            .filter(|(key, _)| {
+                if key.eq_ignore_ascii_case("session.disable_cpu_ep_fallback") {
+                    has_accelerator
+                } else {
+                    // Export settings belong to the requested primary EP. The context
+                    // file path also resolves relative inputs and must survive retries.
+                    preserves_context_owner
+                        || !key.to_ascii_lowercase().starts_with("ep.context_")
+                        || key.eq_ignore_ascii_case("ep.context_file_path")
+                }
+            })
             .cloned()
             .collect();
+        options.allow_cpu_fallback = allow_cpu_fallback
+            && !options.session_config_entries.iter().any(|(key, value)| {
+                key.eq_ignore_ascii_case("session.disable_cpu_ep_fallback") && value == "1"
+            });
         options.webgpu_disable_validation = false;
         options.graph_capture = false;
         #[cfg(feature = "cuda")]
@@ -280,12 +299,6 @@ impl SessionOptions {
             .unwrap_or_else(EpCapabilities::host)
     }
 
-    fn provider_owned_session_config(key: &str) -> bool {
-        key.eq_ignore_ascii_case("session.disable_cpu_ep_fallback")
-            || (key.to_ascii_lowercase().starts_with("ep.context_")
-                && !key.eq_ignore_ascii_case("ep.context_file_path"))
-    }
-
     /// Whether the primary EP's provider-specific graph-capture env flag is set.
     fn primary_graph_capture_env(&self) -> bool {
         self.execution_providers
@@ -301,13 +314,6 @@ impl SessionOptions {
         self.execution_providers
             .iter()
             .any(|ep| ep.transitional_webgpu)
-    }
-
-    /// Whether a Qualcomm QNN execution provider is selected.
-    pub(super) fn selects_qnn(&self) -> bool {
-        self.execution_providers
-            .iter()
-            .any(|ep| ep.caps.name.eq_ignore_ascii_case("qnn"))
     }
 
     /// Whether a CUDA execution provider is selected in these options.
@@ -348,27 +354,8 @@ impl SessionOptions {
         if self.selects_webgpu() {
             self.webgpu_disable_validation = webgpu_disable_validation_from_env();
         }
-        if self.selects_qnn() {
-            self.apply_qnn_session_config_defaults();
-        }
         self.graph_capture =
             self.primary_caps().has(capability::GRAPH_CAPTURE) && self.primary_graph_capture_env();
-    }
-
-    fn apply_qnn_session_config_defaults(&mut self) {
-        let config = runtime_config();
-        if config.qnn_disable_cpu_fallback {
-            self.push_session_config_if_absent("session.disable_cpu_ep_fallback", "1");
-        }
-        if config.qnn_context_enable {
-            self.push_session_config_if_absent("ep.context_enable", "1");
-        }
-        if let Some(path) = &config.qnn_context_file {
-            self.push_session_config_if_absent("ep.context_file_path", &path.display().to_string());
-        }
-        if let Some(value) = &config.qnn_context_embed {
-            self.push_session_config_if_absent("ep.context_embed_mode", value);
-        }
     }
 
     fn push_session_config_if_absent(&mut self, key: &str, value: &str) {

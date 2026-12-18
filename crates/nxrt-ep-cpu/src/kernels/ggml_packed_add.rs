@@ -3,11 +3,9 @@ mod iq4;
 mod q3_k;
 mod q6_k;
 
-use super::{
-    block_dequant::{decode_e2m1, decode_e4m3fn, decode_e8m0_scale, encode_e4m3fn},
-    dequantize_packed::decoder,
-};
+use super::dequantize_packed::decoder;
 use nxrt_ep_api::{EpError, Kernel, KernelFactory, Result, TensorMut, TensorView};
+use nxrt_ep_ops::block_dequant::{decode_e2m1, decode_e4m3fn, decode_e8m0_scale, encode_e4m3fn};
 use nxrt_ir::{
     DataType, Node,
     ai_ggml::{PACKED_ADD, movement::PACKED_CPY, packed_add_can_encode},

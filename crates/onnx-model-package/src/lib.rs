@@ -690,16 +690,16 @@ pub fn is_model_package_directory(path: impl AsRef<Path>) -> bool {
     let Ok(bytes) = fs::read(path.join(MANIFEST_FILE)) else {
         return false;
     };
-    is_model_package_manifest(&bytes) || has_package_suffix(path)
+    has_package_suffix(path) || recognize_model_package_manifest(&bytes).is_ok_and(|found| found)
 }
 
 /// Recognize the canonical package-manifest shape without mistaking an unrelated
 /// application manifest for a model package. Directory suffix policy is separate.
-#[must_use]
-pub fn is_model_package_manifest(bytes: &[u8]) -> bool {
-    serde_json::from_slice::<Value>(bytes).is_ok_and(|value| {
-        value.get("schema_version").is_some() && value.get("components").is_some()
-    })
+/// Invalid JSON is an error; callers deciding whether to probe for a flat model
+/// can choose whether a malformed manifest is authoritative in that context.
+pub fn recognize_model_package_manifest(bytes: &[u8]) -> Result<bool, serde_json::Error> {
+    serde_json::from_slice::<Value>(bytes)
+        .map(|value| value.get("schema_version").is_some() && value.get("components").is_some())
 }
 
 fn has_package_suffix(path: &Path) -> bool {

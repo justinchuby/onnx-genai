@@ -6,7 +6,8 @@ establish that it is unused: binaries, Python extensions, C/plugin exports,
 standalone libraries and protocol-conformance campaigns are entry points too.
 
 This document records the decisions from the December 2026 crate audit tracked
-in [#3102](https://github.com/justinchuby/nxrt/issues/3102).
+in [#3102](https://github.com/justinchuby/nxrt/issues/3102) and the boundary
+refactors tracked in [#3684](https://github.com/justinchuby/nxrt/issues/3684).
 
 ## Ownership rules
 
@@ -15,9 +16,44 @@ in [#3102](https://github.com/justinchuby/nxrt/issues/3102).
   views belong to the ORT adapter; shared contracts must not require loading ORT.
 - Model construction and import frontends consume canonical graph interface
   facts. An external format importer does not own the universal model schema.
+- Model I/O describes tensor geometry and backing without loading hardware
+  drivers. Explicit workflow transfers and ORT capture updates use the CUDA
+  runtime interop owned by `nxrt-cuda-memory`.
+- `nxrt-loader` reads physical containers; `nxrt-model-io` interprets GGUF and
+  PEFT adapter factors. The pipeline binds those normalized factors to graph
+  targets and retains their memory leases. HTTP cache code owns access to
+  cached files. Model I/O selects GGUF roles and complete shard groups from
+  an admitted catalog, verifies headers when the cache opens its files, and
+  validates changes to complete companion roles. The cache owns immutable
+  source identity, file hashes, and publication ordering. Model I/O verifies
+  the inventory and lengths through the cache's directory capability and
+  supplies the platform-specific primitive for durable directory flushes.
+  Serving owns eviction and uses a coarse Model I/O byte estimate of the
+  selected primary source, not a resident-memory measurement.
 - EP contracts describe inputs, supported graph regions, resource ownership and
   completion. They do not own ONNX parsing or graph optimization algorithms.
   Compile requests retain the complete original graph for control-flow matching.
+  Allocation owners validate fixed-width view bounds through `nxrt-ep-api`,
+  independently of the concrete provider executing the kernel.
+- Keep operator semantics separate from provider admission. For example, IR
+  owns Gemm axes and affine-gather scalar encoding; EP APIs add supported
+  dtypes or validate concrete tensor bindings using those shared contracts.
+- Peer providers share portable operator contracts and reference implementations
+  through `nxrt-ep-ops`; device dispatch stays in the implementing provider.
+  CPU and Drift use the same host `Shape` and `Size` kernels, which read tensor
+  descriptors without transferring element storage.
+  CPU and Drift plugin factories use `nxrt-executor` for control-flow graph
+  compilation, without a production dependency on `nxrt-session`. Drift also
+  uses that compiler with a portable Host leaf for computed compact row indices;
+  direct inputs and inline indices require no Host graph executor. Session owns
+  provider ordering, mixed execution and the placement policy for ordinary child
+  graphs. Engine resolves variable state axes from declared recurrence and passes
+  neutral boundary extent facts to Session. Capture resolves the declared
+  axes on the final graph and combines them with structural inference,
+  retaining the conservative opaque fallback.
+  The [Cargo dependency check](../../.github/scripts/workspace_test_packages.py)
+  rejects inverted and peer-provider production dependencies while allowing
+  independent test fixtures.
 - `com.microsoft` is an ingress-only legacy compatibility domain (aside from
   `com.microsoft::EPContext` as the ONNX Runtime precompiled-context
   interchange container). Importers (`onnx-torch-importer`, `nxrt-mobius`)
@@ -38,9 +74,17 @@ in [#3102](https://github.com/justinchuby/nxrt/issues/3102).
   adapter. Existing supported external ABI contracts remain distinct from our
   freely changing prerelease Rust APIs.
 - One Python generation implementation owns argument resolution and engine
-  thread affinity. The CLI/server wheel remains a separate deployment artifact.
+  thread affinity. `nxrt-python` is a product surface and calls the engine;
+  general runtime crates must not depend on that binding. The CLI/server wheel
+  remains a separate deployment artifact.
 - Resource limits remain coarse admission/allocation controls. Moving contracts
   never adds accounting for ordinary wrappers, elements or kernel calls.
+- HTTP code maps requests and applies serving policy. Shared media codecs
+  belong to `nxrt-preprocess`; device-limit transactions and pool lifetimes
+  belong to the engine's memory authority.
+- Metadata owns tool envelope syntax and grammar source. Engine links each
+  standalone argument document and compiles the grammar; HTTP decides when
+  the request calls for a forced tool constraint.
 
 ## Retained boundaries
 
@@ -57,7 +101,6 @@ in [#3102](https://github.com/justinchuby/nxrt/issues/3102).
 | ComfyUI importer | Offline conversion of external workflows to canonical native metadata. |
 | Engine, Server, CLI, Router, Rust facade | Execution orchestration and deployment interfaces. Do not split Engine/Server by line count or route directory alone. Router is a standalone service. |
 | C/Python bindings and DLPack | Foreign ownership, ABI and packaging boundaries. |
-| `cache-fs` | Small deliberate platform/unsafe durability boundary used by a server that forbids unsafe code. |
 | Runtime configuration and CUDA version guard | Shared cold runtime policy and build-time feature diagnostics. Manual benchmark configuration belongs to its harness instead. |
 | Tracer, Hostmon, Protocol trace, Bench, xtask | Runtime observability, contention diagnosis, independent protocol replay, measurements and repository automation. |
 | Test plugins, ORT testkit, Einsum and PagedAttention conformance | Independent oracles and real dynamic-library boundaries; do not fold their oracle code into the implementation under test. |
@@ -108,9 +151,8 @@ zero-overhead guarantee.
 
 ## Workspace inventory
 
-The workspace has 72 members after removal of the GenAI-config importer.
-Shared model-I/O and native exporter contracts have explicit owners, and the
-duplicate Python distribution is removed.
+Shared model-I/O and native exporter contracts have explicit owners. The
+GenAI-config importer and duplicate Python distribution have been removed.
 Manifest descriptions below identify responsibilities, not a guarantee of full
 operator, ABI or platform support. Integration limits above still apply.
 
@@ -142,7 +184,6 @@ operator, ABI or platform support. Integration limits above still apply.
 | [`nxrt-symphonia-isomp4`](../../crates/nxrt-symphonia-isomp4/Cargo.toml) | Maintained Symphonia ISO MP4 reader with bounded sample-exact Opus presentation |
 | [`nxrt-symphonia-mkv`](../../crates/nxrt-symphonia-mkv/Cargo.toml) | Maintained Symphonia Matroska reader with explicit bounded Opus presentation |
 | [`nxrt-symphonia-ogg`](../../crates/nxrt-symphonia-ogg/Cargo.toml) | Maintained Symphonia Ogg reader with exact Opus packet and initial granule clocks |
-| [`nxrt-tokenizers`](../../crates/nxrt-tokenizers/Cargo.toml) | Provides an implementation of today's most used tokenizers, with a focus on performances and versatility. |
 | [`nxrt-toktrie-hf-tokenizers`](../../crates/nxrt-toktrie-hf-tokenizers/Cargo.toml) | HuggingFace tokenizers library support for toktrie and llguidance |
 | [`onnx-model-package`](../../crates/onnx-model-package/Cargo.toml) | Pure-Rust parsing, selection, resolution, and validation for ORT model-package directories |
 | [`nxrt-capi`](../../crates/nxrt-capi/Cargo.toml) | C ABI for the ORT 2.0 runtime: a libonnxruntime.so drop-in surface (skeleton) |
@@ -158,7 +199,9 @@ operator, ABI or platform support. Integration limits above still apply.
 | [`nxrt-ep-cpu-plugin`](../../crates/nxrt-ep-cpu-plugin/Cargo.toml) | CPU execution provider exported as an ORT plugin-EP cdylib |
 | [`nxrt-ep-cuda`](../../crates/nxrt-ep-cuda/Cargo.toml) | CUDA execution provider for the ONNX runtime using dynamically loaded NVIDIA libraries and NVRTC kernels |
 | [`nxrt-ep-cuda-plugin`](../../crates/nxrt-ep-cuda-plugin/Cargo.toml) | CUDA execution provider exported as an ORT plugin-EP cdylib |
+| [`nxrt-ep-ops`](../../crates/nxrt-ep-ops/Cargo.toml) | Shared private-operator contracts and portable implementations, including the host fallback for CUDA `CompressedSparseAttention` |
 | [`nxrt-ep-plugin`](../../crates/nxrt-ep-plugin/Cargo.toml) | Outbound adapter: projects any nxrt ExecutionProvider through the ORT plugin-EP C ABI so upstream ORT can load it as a real EP |
+| [`nxrt-executor`](../../crates/nxrt-executor/Cargo.toml) | Selected-provider graph build, live buffer and kernel ownership, dispatch, and control flow. Used by Session and by the CPU and Drift factories' native graph compiler |
 | [`nxrt-ep-shared-mock-plugin`](../../crates/nxrt-ep-shared-mock-plugin/Cargo.toml) | Test-only CPU-backed shared-EP plugin cdylib used for real-ORT conformance of the shared-EP ownership path |
 | [`nxrt-hostmon`](../../crates/nxrt-hostmon/Cargo.toml) | Foreign-CPU contention on a process's confined core set, for trustworthy benchmarks |
 | [`nxrt-ir`](../../crates/nxrt-ir/Cargo.toml) | Graph IR for the ORT 2.0 runtime: types, symbolic shapes, strided layouts, device placement, and a mutable graph model |
@@ -176,8 +219,9 @@ operator, ABI or platform support. Integration limits above still apply.
 | [`nxrt-protocol-trace`](../../crates/nxrt-protocol-trace/Cargo.toml) | Shared protocol-conformance trace envelope and independent replay-checker harness |
 | [`nxrt-python`](../../crates/nxrt-python/Cargo.toml) | Python (PyO3/abi3) binding for nxrt inference, eager ops, and generation |
 | [`nxrt-quantization`](../../crates/nxrt-quantization/Cargo.toml) | Shared audited quantization tables and scalar codecs for ONNX Runtime |
-| [`nxrt-session`](../../crates/nxrt-session/Cargo.toml) | Session and inference API for the ORT 2.0 runtime: intent-based SessionBuilder and sequential executor (skeleton) |
+| [`nxrt-session`](../../crates/nxrt-session/Cargo.toml) | Native session construction, execution placement, selected graph dispatch and executor orchestration |
 | [`nxrt-shape-inference`](../../crates/nxrt-shape-inference/Cargo.toml) | Symbolic shape inference for the ORT 2.0 runtime: an extensible, opset-aware per-op registry with symbolic dimension arithmetic and shape-data propagation over nxrt-ir graphs |
+| [`nxrt-tensor`](../../crates/nxrt-tensor/Cargo.toml) | Canonical owned tensors, device bindings, sequences, and Host allocation and completion lifetimes |
 | [`nxrt-tracer`](../../crates/nxrt-tracer/Cargo.toml) | Unified, pure-Rust tracing for the ORT 2.0 runtime: a TraceCollector fan-out architecture (Noop/Memory/File/Composite) exporting Chrome Trace JSON, JSONL, and Perfetto protobuf for Perfetto / chrome://tracing |
 | [`nxrt-virtual-memory`](../../crates/nxrt-virtual-memory/Cargo.toml) | Virtually contiguous, physically scattered memory: reserve one address range and map separately-allocated blocks into it, so an operator that requires a flat buffer can read paged storage without a copy |
 | [`onnx-std`](../../crates/onnx-std/Cargo.toml) | Pure-Rust ONNX standard library: model I/O, textual format, and an extensible validator, built on the shared nxrt-ir IR (see docs/architecture/ONNX_RS.md) |

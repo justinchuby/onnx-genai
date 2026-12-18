@@ -5,25 +5,36 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-[features]
-default = []
-cuda = ["dep:libloading", "dep:nxrt-cuda-version-guard"]
 [dependencies]
+anyhow = { workspace = true }
+cap-std = "4.0.3"
 tracing = { workspace = true }
 onnx-model-package = { workspace = true }
 onnx-std = { workspace = true }
 nxrt-ir = { workspace = true }
-libloading = { workspace = true, optional = true }
-nxrt-cuda-version-guard = { path = "../nxrt-cuda-version-guard", version = "=0.1.0-dev.6", optional = true }
 half = { workspace = true, features = ["use-intrinsics"] }
 minijinja = { workspace = true, features = ["json", "preserve_order", "fuel", "serde", "unstable_machinery"] }
 minijinja-contrib = { workspace = true, features = ["pycompat"] }
 nxrt-metadata = { workspace = true }
 nxrt-loader = { workspace = true }
+nxrt-quantization = { workspace = true }
+regex = "1.12"
+regex-syntax = "0.8.11"
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokenizers = { workspace = true }
+fancy-regex = { package = "nxrt-fancy-regex", path = "../nxrt-fancy-regex", version = "=0.1.0-dev.8" }
+aho-corasick = "1"
+ahash = "0.8"
+bitcannon = "0.1"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+] }
+
 [dev-dependencies]
 nxrt-memory-api = { workspace = true }
 prost = { workspace = true }

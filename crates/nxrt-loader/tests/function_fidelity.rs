@@ -66,6 +66,48 @@ fn identity_function(overload: &str) -> FunctionProto {
 }
 
 #[test]
+fn keyed_graph_binding_verifies_model_local_specializations() {
+    use nxrt_ir::{DataType, Graph, Node, NodeId, dequantize_packed::Format, gguf_functions};
+
+    let declaration = gguf_functions::packed_mul_mat_typed(
+        Format::Q8_0,
+        2,
+        32,
+        DataType::Float32,
+        DataType::Float32,
+    )
+    .unwrap();
+    let mut graph = Graph::new();
+    let x = graph.create_named_value("X", DataType::Float32, nxrt_ir::static_shape([1, 32]));
+    let weight = graph.create_named_value("W", DataType::Uint8, nxrt_ir::static_shape([68]));
+    let y = graph.create_named_value("Y", DataType::Float32, nxrt_ir::static_shape([1, 2]));
+    graph.set_inputs(vec![x, weight]);
+    graph.set_outputs(vec![y]);
+    let mut call = Node::new(
+        NodeId(0),
+        &declaration.name,
+        vec![Some(x), Some(weight)],
+        vec![y],
+    );
+    call.set_domain(&declaration.domain);
+    call.overload = declaration.overload.clone();
+    let call = graph.insert_node(call);
+    let function =
+        nxrt_loader::build_model_function(&declaration, Some(14), Default::default()).unwrap();
+    graph.model_functions.insert(function.key(), function);
+
+    let (graph, _) =
+        nxrt_loader::bind_graph_keyed_weights(graph, &[], None, &Default::default()).unwrap();
+    assert_eq!(
+        graph
+            .node(call)
+            .verified_function_specialization()
+            .map(|tag| tag.get()),
+        Some(gguf_functions::PACKED_MUL_MAT_TAG)
+    );
+}
+
+#[test]
 fn overload_identity_and_calls_round_trip() {
     let mut fast = identity_function("fast");
     fast.opset_import[0].version = 17;

@@ -95,6 +95,9 @@ Run-to-run drift is ±5-10%, and the machine is shared.
 
 - `ONNX_GENAI_GEMV_WIDELOAD` set to `0` and set to `1` produced the *same*
   ~4.7% "improvement" over baseline. The lever did nothing; the drift was real.
+  GEMV and fusion A/B switches now require an explicit `nxrt-ep-cuda`
+  `bench-tuning` build (`gpu-tests` includes it). Verify the selected kernel;
+  a standard build ignores these switches.
 - `ONNX_GENAI_INTERLEAVE_DEQUANT` looked like +4% on wall clock while nsys kernel
   time showed it 2% **slower** — and it later turned out the path could not even
   execute on this model. Merging on wall clock alone would have shipped a

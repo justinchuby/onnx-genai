@@ -11,7 +11,7 @@ categories = ["science", "api-bindings"]
 [features]
 # Standalone calibration enables complete CPU/target fragment trace qualification.
 expert-cost-calibration = ["nxrt-ep-cpu/tracing"]
-staged-kv-tail-test-probe = ["nxrt-ep-api/staged-kv-tail-test-probe"]
+staged-kv-tail-test-probe = ["nxrt-executor/staged-kv-tail-test-probe"]
 default = ["cuda-13000"]
 cuda = ["dep:nxrt-ep-cuda", "nxrt-ep-cuda/cuda"]
 gpu-tests = ["cuda", "nxrt-ep-cuda/gpu-tests"]
@@ -31,8 +31,11 @@ nxrt-shape-inference = { workspace = true }
 nxrt-optimizer = { workspace = true }
 nxrt-ep-api = { workspace = true }
 nxrt-ep-cpu = { workspace = true }
-nxrt-ep-cuda = { path = "../nxrt-ep-cuda", version = "=0.1.0-dev.6", optional = true, default-features = false }
+nxrt-tensor = { workspace = true }
+nxrt-executor = { workspace = true }
+nxrt-ep-cuda = { path = "../nxrt-ep-cuda", version = "=0.1.0-dev.8", optional = true, default-features = false }
 nxrt-tracer = { workspace = true }
+tracing = { workspace = true }
 # Shared with `nxrt-ep-cpu`, which already depends on it: the view
 # materialization in `executor/geometry.rs` is a bulk memory move on the
 # graph-output path and has to scale with cores the way the kernels do.
@@ -51,7 +54,7 @@ sha2 = { workspace = true }
 libc = "0.2"
 nxrt-hostmon = { workspace = true }
 nxrt-ort-testkit = { workspace = true }
-nxrt-cuda-memory = { path = "../nxrt-cuda-memory", version = "=0.1.0-dev.6", default-features = false }
+nxrt-cuda-memory = { path = "../nxrt-cuda-memory", version = "=0.1.0-dev.8", default-features = false }
 # Test-only: the CUDA driver-path WAR regression test (cuda feature) launches a
 # custom slow-read consumer kernel on the compute stream to open a write-after-
 # read window across double-buffer reuse. Same dynamic-loading spec as

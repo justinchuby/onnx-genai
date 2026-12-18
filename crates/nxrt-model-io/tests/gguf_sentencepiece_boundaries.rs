@@ -21,8 +21,8 @@ fn sentencepiece_normal_and_user_defined_boundaries_match_144_official_results()
         .unwrap();
         let ids: Vec<u32> = serde_json::from_value(case["ids"].clone()).unwrap();
         let preserve = case["preserve"].as_bool().unwrap();
-        let model = match tokenizer.inner().get_model() {
-            nxrt_model_io::RuntimeModel::SentencePiece(model) => model,
+        let model = match tokenizer.inner().gguf_model().unwrap() {
+            nxrt_model_io::GgufModel::SentencePiece(model) => model,
             _ => panic!("declared SentencePiece fixture resolved to another algorithm"),
         };
         let bytes = model

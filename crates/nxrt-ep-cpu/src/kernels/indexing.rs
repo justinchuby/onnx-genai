@@ -11,9 +11,8 @@ use super::{
     view_may_overlap_output, write_dense_bytes,
 };
 use crate::dispatch_arith;
-use crate::dtype::{
-    ComputeDomain, NumericElem, to_dense, to_dense_borrowed, validate_host_output, write_dense,
-};
+use crate::dtype::{NumericElem, to_dense, to_dense_borrowed, validate_host_output, write_dense};
+use nxrt_ep_ops::arithmetic::ComputeDomain;
 
 const MIN_PARALLEL_INDEX_BYTES: usize = if cfg!(miri) { 256 } else { 64 * 1024 };
 const INDEX_TASK_WORK_BYTES: usize = if cfg!(miri) { 64 } else { 16 * 1024 };

@@ -6,10 +6,11 @@ use rayon::prelude::*;
 
 use crate::dispatch_float;
 use crate::dtype::{
-    ComputeDomain, NumericElem, to_dense, to_dense_f32_widen, write_dense, write_dense_f32_narrow,
+    NumericElem, to_dense, to_dense_f32_widen, write_dense, write_dense_f32_narrow,
 };
 use crate::kernels::matmul::operation::OperationPlan;
 use crate::strided::numel;
+use nxrt_ep_ops::arithmetic::ComputeDomain;
 
 use super::check_arity;
 

@@ -58,7 +58,7 @@
     "tests/reverse_oracle.rs": "ec0661fd6bc455007e9e93717183397aa51525af93e474b8314bb74964b28eff",
     "tests/send_sync.rs": "c199289872770882213bb79bb2bb8af0075d95fbd8170195eec6940935e8991c",
     "tests/splitting.rs": "55a60e7953e92cf542fff8016c24607d3da4fdf9cbf68712348cc430b2bc0f3f",
-    "tests/test_distribution.py": "bb4c5da018b2238ac3720ba30c620d085a6da4a8d806dd80e37fd099085d6d65",
+    "tests/test_distribution.py": "e040a0d3ff7364384b09e82a25bbcf190df05ff5cc153d7101e510f985ca7632",
     "tests/unicode_casei.rs": "18b6cd581a4d1afc33d8ee2aa5c599b98dd0a3551b0b52d2ce942bced8b316d7"
   },
   "embedded_sources": [

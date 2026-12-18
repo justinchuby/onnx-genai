@@ -312,7 +312,7 @@ calls `BlockFormat::parse` then
 
 | Format | Decoder fn (reused) | Codebook grid (compile-time) |
 |---|---|---|
-| `mxfp4` | `decode_mxfp4_block` (+AVX2 dispatch) | E2M1/E8M0 via `decode_e2m1`/`decode_e8m0_scale` ([block_dequant.rs:14-24](../../crates/nxrt-ep-cpu/src/kernels/block_dequant.rs#L14-L24)) |
+| `mxfp4` | `decode_mxfp4_block` (+AVX2 dispatch) | E2M1/E8M0 via `decode_e2m1`/`decode_e8m0_scale` ([block_dequant.rs](../../crates/nxrt-ep-ops/src/block_dequant.rs)) |
 | `iq4_nl` | `decode_iq4_nl_block` (+AVX2) | `IQ4_NL_CODEBOOK` ([block_quantized_matmul.rs:45-47](../../crates/nxrt-ep-cpu/src/kernels/block_quantized_matmul.rs#L45-L47)) |
 | `iq4_xs` | `decode_iq4_xs_block` (+AVX2) | `IQ4_NL_CODEBOOK` |
 | `iq3_s` | `decode_iq3_s_block` | `IQ3S_GRID` ([lib.rs:1219](../../crates/nxrt-quantization/src/lib.rs#L1219)) |

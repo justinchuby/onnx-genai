@@ -568,7 +568,7 @@ fn compile_constraint(
                 )?.context("Lark model-token terminals require an explicitly declared byte decoder with token-local text identity; declare supported byte decoding or use textual grammar rules")?.restrict_output_vocabulary(vocabulary)?;
                 contract.require_token_event_text_identity()?;
                 let mut bytes = contract.pieces;
-                for (id, token) in tokenizer.inner().get_added_tokens_decoder() {
+                for (&id, token) in tokenizer.inner().get_added_tokens_decoder() {
                     if token.special {
                         bytes
                             .get_mut(usize::try_from(id)?)

@@ -5,7 +5,7 @@
 //! (`nxrt_ep_cuda::launch_planar_linear`) decodes the exact on-disk byte
 //! layout — packed weights + UE8M0 aux scales — and contracts it against f32 /
 //! f16 / bf16 activations, matching the vetted CPU oracle
-//! `nxrt_ep_cpu::kernels::planar_block_quant::planar_block_matmul` to
+//! `nxrt_ep_ops::planar_block_quant::planar_block_matmul` to
 //! within the output dtype's precision. It replaces the earlier host-mirror-only
 //! proof (which could not compile or launch the kernel).
 //!
@@ -34,14 +34,14 @@
 use half::{bf16, f16};
 use nxrt_cuda_memory::vmm_allocator::CudaVmmAllocator;
 use nxrt_ep_api::{DeviceBuffer, DeviceGraphSlot, ExecutionProvider};
-use nxrt_ep_cpu::kernels::planar_block_quant::{
-    FP4_MICROSCALE_BLOCK, FP4_PACK_FACTOR, PlanarBlockFormat, PlanarLayout, planar_block_matmul,
-};
 use nxrt_ep_cuda::runtime::cuptr;
 use nxrt_ep_cuda::{
     CudaExecutionProvider, PLANAR_FORMAT_BLOCK_FP8, PLANAR_FORMAT_FP4_PLANAR,
     PlanarActivationDtype, PlanarLinearDims, admit_planar_linear, launch_planar_linear,
     planar_matmul_capable_formats, warm_planar_linear,
+};
+use nxrt_ep_ops::planar_block_quant::{
+    FP4_MICROSCALE_BLOCK, FP4_PACK_FACTOR, PlanarBlockFormat, PlanarLayout, planar_block_matmul,
 };
 use nxrt_memory_api::{DeviceKey, MemoryRole};
 use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor};

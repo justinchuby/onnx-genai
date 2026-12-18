@@ -154,10 +154,7 @@ fn every_catalogue_example_parses_and_validates() {
             let media = audio_out.media.as_ref().expect("audio media contract");
             assert_eq!(media.sample_rate_hz, Some(48_000));
             assert_eq!(media.channels, Some(2));
-            assert_eq!(
-                media.delivery,
-                nxrt_metadata::MediaDelivery::Streaming
-            );
+            assert_eq!(media.delivery, nxrt_metadata::MediaDelivery::Streaming);
             assert!(
                 metadata
                     .extensions

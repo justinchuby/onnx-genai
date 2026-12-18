@@ -2,9 +2,9 @@
 
 use std::sync::{Arc, Mutex};
 
-use nxrt_ep_api::{DevicePtr, EpError, Kernel, Result, TensorMut, TensorView};
-use nxrt_ep_cpu::{ResizeFactory, ResizeKernel, ResizeSamplingTables};
-use nxrt_ir::{Attribute, DataType, DeviceId, Node};
+use nxrt_ep_api::{EpError, Kernel, Result, TensorMut, TensorView};
+use nxrt_ep_ops::resize::{ResizeSampling, ResizeSamplingTables};
+use nxrt_ir::{DataType, Node};
 
 use super::{
     Backend, DeviceGraph, diagnostic,
@@ -12,17 +12,11 @@ use super::{
     word_buffer::with_word_buffers,
 };
 
-pub(super) struct Sampling {
-    resize: ResizeKernel,
-    attribute_scales: Option<Vec<f32>>,
-    upsample: bool,
-}
-
 pub(super) fn is_sampling(node: &Node) -> bool {
     node.is_default_domain() && matches!(node.op_type.as_str(), "Resize" | "Upsample")
 }
 
-pub(super) fn parse(node: &Node, opset: u64, rank: usize) -> Option<Sampling> {
+pub(super) fn parse(node: &Node, opset: u64, rank: usize) -> Option<ResizeSampling> {
     if !node.is_default_domain()
         || !(1..=4).contains(&rank)
         || !matches!(node.outputs(), [Some(_)])
@@ -34,60 +28,7 @@ pub(super) fn parse(node: &Node, opset: u64, rank: usize) -> Option<Sampling> {
         return None;
     }
     if node.op_type == "Upsample" {
-        let mut normalized = node.clone();
-        let mode = match node.attr("mode") {
-            None => "nearest",
-            Some(mode) => mode.as_str()?,
-        };
-        let (mode, attribute_scales, allowed) = match opset {
-            1..=6 if node.inputs().len() == 1 && rank == 4 => {
-                let height = node.attr("height_scale")?.as_float()?;
-                let width = node.attr("width_scale")?.as_float()?;
-                let mode = match mode {
-                    "bilinear" => "linear",
-                    "nearest" => "nearest",
-                    _ => return None,
-                };
-                (
-                    mode,
-                    Some(vec![1.0, 1.0, height, width]),
-                    &["height_scale", "width_scale"][..],
-                )
-            }
-            7..=8 if node.inputs().len() == 1 => {
-                let Attribute::Floats(scales) = node.attr("scales")? else {
-                    return None;
-                };
-                (mode, Some(scales.clone()), &["scales"][..])
-            }
-            9 if matches!(node.inputs(), [Some(_), Some(_)]) => (mode, None, &[][..]),
-            _ => return None,
-        };
-        if !matches!(mode, "nearest" | "linear")
-            || node
-                .attributes
-                .keys()
-                .any(|name| name != "mode" && !allowed.contains(&name.as_str()))
-            || attribute_scales.as_ref().is_some_and(|scales| {
-                scales.len() != rank
-                    || scales
-                        .iter()
-                        .any(|scale| !scale.is_finite() || *scale < 1.0)
-            })
-        {
-            return None;
-        }
-        normalized.attributes.clear();
-        normalized
-            .attributes
-            .insert("mode".into(), Attribute::String(mode.into()));
-        return Some(Sampling {
-            resize: ResizeFactory { since_version: 10 }
-                .parse(&normalized)
-                .ok()?,
-            attribute_scales,
-            upsample: true,
-        });
+        return ResizeSampling::parse_upsample(node, opset, rank).ok();
     }
     let version = match opset {
         0..=9 => return None,
@@ -96,16 +37,7 @@ pub(super) fn parse(node: &Node, opset: u64, rank: usize) -> Option<Sampling> {
         _ if (3..=4).contains(&node.inputs().len()) => 11,
         _ => return None,
     };
-    let resize = ResizeFactory {
-        since_version: version,
-    }
-    .parse(node)
-    .ok()?;
-    Some(Sampling {
-        resize,
-        attribute_scales: None,
-        upsample: false,
-    })
+    ResizeSampling::parse_resize(node, version).ok()
 }
 
 pub(super) fn supports(node: &Node, dtypes: &[DataType], opset: u64) -> bool {
@@ -134,7 +66,7 @@ fn storage_mode(dtype: DataType) -> Option<i32> {
     }
 }
 
-pub(super) fn prepare(plan: Sampling, backend: Arc<Backend>) -> Box<dyn Kernel> {
+pub(super) fn prepare(plan: ResizeSampling, backend: Arc<Backend>) -> Box<dyn Kernel> {
     Box::new(DriftResize {
         plan,
         backend,
@@ -143,7 +75,7 @@ pub(super) fn prepare(plan: Sampling, backend: Arc<Backend>) -> Box<dyn Kernel> 
 }
 
 struct DriftResize {
-    plan: Sampling,
+    plan: ResizeSampling,
     backend: Arc<Backend>,
     compiled: Mutex<Option<([i32; 5], DeviceGraph)>>,
 }
@@ -240,46 +172,7 @@ impl Kernel for DriftResize {
         let input_count = gpu_count(data.shape)?;
         // Validate the output product before allocating the per-axis host tables.
         let output_count = gpu_count(output.shape)?;
-        let controls = [self.plan.attribute_scales.as_ref().map_or(0, Vec::len)];
-        let with_attributes;
-        let inputs = if let Some(scales) = &self.plan.attribute_scales {
-            with_attributes = [
-                *data,
-                TensorView::new(
-                    DevicePtr(scales.as_ptr().cast()),
-                    DataType::Float32,
-                    &controls,
-                    &[1],
-                    DeviceId::cpu(),
-                ),
-            ];
-            &with_attributes[..]
-        } else {
-            inputs
-        };
-        if self.plan.upsample {
-            let Some(scales) = inputs.get(1) else {
-                return Err(failure("Upsample requires its scales input"));
-            };
-            if scales.is_absent()
-                || scales.dtype != DataType::Float32
-                || scales.shape != [data.shape.len()]
-            {
-                return Err(failure("Upsample requires one FP32 scale per input axis"));
-            }
-            // The views above have been validated and are densely host-accessible.
-            let values = (0..scales.shape[0])
-                .map(|index| unsafe { scales.data_ptr::<f32>().add(index).read_unaligned() });
-            if let Some(scale) = values
-                .into_iter()
-                .find(|scale| !scale.is_finite() || *scale < 1.0)
-            {
-                return Err(failure(format!(
-                    "Upsample scale must be finite and at least 1, got {scale}"
-                )));
-            }
-        }
-        let plan = self.plan.resize.sampling_tables(inputs, output.shape)?;
+        let plan = self.plan.sampling_tables(inputs, output.shape)?;
         if output_count == 0 {
             return Ok(());
         }
@@ -495,3 +388,41 @@ const INTERPOLATE: &str = r#"
   args.output.Write(result, 0, 0, slice);
 }
 "#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nxrt_ir::{Attribute, NodeId, ValueId};
+
+    #[test]
+    fn resize_keeps_drift_admission_separate_from_host_geometry() {
+        let mut node = Node::new(
+            NodeId(0),
+            "Resize",
+            vec![Some(ValueId(0)), None, None, Some(ValueId(1))],
+            vec![ValueId(2)],
+        );
+        assert!(parse(&node, 18, 4).is_some());
+        assert!(parse(&node, 18, 5).is_none());
+        assert!(parse(&node, 10, 4).is_none());
+        for (dtype, expected) in [
+            (DataType::Float32, true),
+            (DataType::Float16, cfg!(target_endian = "little")),
+            (DataType::BFloat16, cfg!(target_endian = "little")),
+            (DataType::Float64, false),
+        ] {
+            assert_eq!(
+                supports(
+                    &node,
+                    &[dtype, DataType::Int32, DataType::Int32, DataType::Int64],
+                    18
+                ),
+                expected
+            );
+        }
+        assert!(!supports(&node, &[DataType::Float32; 4], 18));
+        node.attributes
+            .insert("antialias".into(), Attribute::Int(1));
+        assert!(parse(&node, 18, 4).is_none());
+    }
+}

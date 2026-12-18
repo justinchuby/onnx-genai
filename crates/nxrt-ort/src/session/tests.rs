@@ -114,6 +114,21 @@ fn resolves_qnn_to_conservative_plugin_npu() {
 }
 
 #[test]
+fn qnn_options_do_not_replace_explicit_backend_selection() {
+    for (key, value) in [
+        ("backend_type", "htp"),
+        ("backend_path", "/ep/libQnnHtp.so"),
+    ] {
+        let mut selection = ep_selection("qnn");
+        selection.options.insert(key.to_owned(), value.to_owned());
+        let bridge = resolve_execution_provider(&selection)
+            .native_plugin_bridge()
+            .unwrap();
+        assert_eq!(bridge.options, [(key.to_owned(), value.to_owned())]);
+    }
+}
+
+#[test]
 fn resolves_cuda_to_nvidia_gpu_capabilities() {
     let resolved = resolve_execution_provider(&ep_selection("cuda"));
     assert!(resolved.caps.is_gpu());
@@ -423,6 +438,58 @@ fn same_provider_candidate_preserves_qnn_context_session_config() {
 }
 
 #[test]
+fn inline_plugin_preserves_explicit_ort_session_options_only_for_their_scope() {
+    let config = nxrt_runtime_config::RuntimeConfig::from_fn(|name| {
+        match name {
+        "ONNX_GENAI_EP" => Some(
+            "plugin:qnn.dll|device=NPU|opt.backend_path=QnnHtp.dll,plugin:other.dll|device=GPU,cpu".into(),
+        ),
+        "ONNX_GENAI_ORT_SESSION_OPTIONS" => Some(
+            "session.disable_cpu_ep_fallback=1,ep.context_enable=1,ep.context_file_path=qnn.ctx,ep.context_embed_mode=0".into(),
+        ),
+        _ => None,
+    }
+    });
+    let providers: Vec<_> = config
+        .execution_providers
+        .iter()
+        .map(resolve_execution_provider_entry)
+        .collect();
+    let options = SessionOptions {
+        execution_providers: providers.clone(),
+        session_config_entries: config.session_config_entries,
+        ..SessionOptions::with_execution_provider(ep_selection("cpu"))
+    };
+
+    let primary = options.for_execution_providers(vec![providers[0].clone()], true);
+    assert_eq!(
+        primary.session_config_entries,
+        options.session_config_entries
+    );
+    assert!(!primary.allow_cpu_fallback);
+
+    let alternative = options.for_execution_providers(vec![providers[1].clone()], true);
+    assert!(!alternative.has_session_config("ep.context_enable"));
+    assert!(!alternative.has_session_config("ep.context_embed_mode"));
+    assert!(alternative.has_session_config("ep.context_file_path"));
+    assert!(alternative.has_session_config("session.disable_cpu_ep_fallback"));
+    assert!(!alternative.allow_cpu_fallback);
+
+    let cpu = options.for_execution_providers(vec![providers[2].clone()], false);
+    assert!(!cpu.has_session_config("session.disable_cpu_ep_fallback"));
+
+    let mut candidates = execution_provider_candidates(&options);
+    prune_failed_provider_from_candidates(&mut candidates, &providers[0]);
+    assert!(candidates[0].providers[0].same_configuration_as(&providers[1]));
+    assert!(candidates.iter().all(|candidate| {
+        candidate
+            .providers
+            .iter()
+            .all(|ep| !ep.same_configuration_as(&providers[0]))
+    }));
+}
+
+#[test]
 fn ordered_candidates_keep_accelerator_chain_before_cpu() {
     let mut options = SessionOptions::with_execution_provider(ep_selection("webgpu"));
     options
@@ -473,7 +540,7 @@ fn mid_chain_append_failure_prunes_only_the_failing_provider() {
         .push(resolve_execution_provider(&ep_selection("cpu")));
     let mut candidates = execution_provider_candidates(&options);
 
-    prune_failed_provider_from_candidates(&mut candidates, "coreml");
+    prune_failed_provider_from_candidates(&mut candidates, &options.execution_providers[1]);
 
     let surviving = candidates
         .iter()
@@ -774,6 +841,62 @@ fn snapshot_non_utf8_paths_fail_without_lossy_resource_redirection() {
     assert!(error.contains("ep.context_file_path"), "{error}");
     assert!(error.contains("UTF-8"), "{error}");
     assert!(error.contains("rename"), "{error}");
+}
+
+#[test]
+fn stable_binding_accepts_a_session_input_with_matching_cpu_placement() {
+    let bytes = nxrt_loader::proto::textproto_to_binary(
+        r#"
+        ir_version: 9
+        opset_import { domain: "" version: 13 }
+        graph {
+            name: "binding_placement"
+            input { name: "x" type { tensor_type { elem_type: 7 shape { dim { dim_value: 1 } } } } }
+            node { op_type: "Identity" input: "x" output: "y" }
+            output { name: "y" type { tensor_type { elem_type: 7 shape { dim { dim_value: 1 } } } } }
+        }
+        "#,
+        &nxrt_loader::OnnxLoadLimits::default(),
+    )
+    .unwrap();
+    let env = Environment::new("stable-binding-placement").unwrap();
+    let mut session =
+        Session::from_model_bytes(&env, "binding-placement", &bytes, SessionOptions::cpu())
+            .unwrap();
+    assert!(session.uncaptured_run_options().unwrap().is_none());
+    session.graph_capture = true;
+    let options = session.uncaptured_run_options().unwrap().unwrap();
+    let get_entry = crate::error::api().unwrap().GetRunConfigEntry.unwrap();
+    // SAFETY: `options` owns the run settings and the key is a C string.
+    let graph_id = unsafe { get_entry(options.ptr.as_ptr(), c"gpu_graph_id".as_ptr()) };
+    assert!(!graph_id.is_null());
+    // SAFETY: ORT's config value is borrowed from the live run options.
+    assert_eq!(unsafe { std::ffi::CStr::from_ptr(graph_id) }, c"-1");
+    let input = Value::from_slice_i64(&[2], &[1]).unwrap();
+    assert!(
+        session
+            .inputs_match_binding_placement([("x", &input)])
+            .unwrap()
+    );
+    let output = Value::empty(&[1], DataType::Int64).unwrap();
+    let mut binding = crate::IoBinding::new(&session).unwrap();
+    binding.bind_input("x", &input).unwrap();
+    binding.bind_output("y", &output).unwrap();
+    for token in [2, 8] {
+        input.write_i64_prefix(&[token]).unwrap();
+        session.run_with_binding(&binding).unwrap();
+        assert_eq!(output.to_vec_i64().unwrap(), [token]);
+        assert_eq!(
+            session.run(&[("x", &input)]).unwrap()[0]
+                .to_vec_i64()
+                .unwrap(),
+            [token]
+        );
+    }
+    let error = session
+        .inputs_match_binding_placement([("missing", &input)])
+        .unwrap_err();
+    assert!(error.to_string().contains("unknown input 'missing'"));
 }
 
 #[test]

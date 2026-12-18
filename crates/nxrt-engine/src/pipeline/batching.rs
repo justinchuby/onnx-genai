@@ -882,12 +882,15 @@ fn companion_values(
         .map_err(|error| invalid(error.to_string()))?;
     snapshot_companion_i64(tensor, host_resident, |tensor| {
         let device_id = tensor.device_id().map_err(|error| error.to_string())?;
-        tensor.to_host_from_cuda(device_id).map_err(|error| {
-            format!(
-                "failed to stage device-resident ownership metadata from CUDA device \
+        // SAFETY: this snapshot reads a published batch output on its device.
+        unsafe { super::device_transfer::materialize_cuda_on_host(tensor, device_id) }.map_err(
+            |error| {
+                format!(
+                    "failed to stage device-resident ownership metadata from CUDA device \
                  {device_id}: {error}"
-            )
-        })
+                )
+            },
+        )
     })
     .map_err(invalid)
 }

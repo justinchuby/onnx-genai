@@ -290,7 +290,7 @@ not yet wired) · **🔬 custom** (needs a fused NVRTC/CUTLASS kernel).
 | `Gather` | `` | ✅ | **NVRTC-custom** | Axis-parametric contiguous indexed copy; Int32/Int64 indices, negative index wrap, arbitrary index rank. |
 | `AffineQuantizedGather` | `pkg.nxrt._private` | ✅ | **NVRTC-custom** | EP fusion for single-use per-tensor FLOAT `DequantizeLinear` on INT8/UINT8 data feeding `Gather`; decodes only selected elements. |
 | `AffineQuantizedGroupedMatMul` | `pkg.nxrt._private` | ✅ | **NVRTC-custom** | Eager fusion of row-packed unsigned 4-bit affine weights into `GroupedMatMul`; only selected experts are decoded. Routing and intervening MoE operations stay separate. |
-| `PackedGroupedMatMul` | `pkg.nxrt._private` | ✅ | **NVRTC-custom** | Eager fusion of row-aligned GGUF weights into unbiased FLOAT `GroupedMatMul`; only selected experts are decoded. |
+| `PackedGroupedMatMul` | `pkg.nxrt._private` | ✅ | **NVRTC-custom** | Fusion of row-aligned GGUF weights into unbiased FLOAT `GroupedMatMul`; only selected experts are read. Formats with a `BlockQuantizedMatMul` fast decode body (K-quants, IQ4, Q8_0, Q4/Q5 legacy, MXFP4) run that same warp-cooperative body per route and are CUDA-graph capturable after one eager warmup (out-of-range expert ids latch `PACKED_GROUPED_CAPTURE_ERROR_ROUTE`); other formats use the eager reference kernel. |
 | `DequantizePackedGather` | `pkg.nxrt._private` | ✅ | **NVRTC-custom** | Fusion of GGUF `DequantizePacked` into axis-0 Gather with block-aligned slices; only selected slices are decoded. |
 | `GatherElements` | `` | ✅ | **NVRTC-custom** | Dtype-agnostic contiguous element gather with Int64 indices, negative axes/indices, and CPU-matched rank/dimension validation. |
 | `ScatterElements` | `` | ✅ | **NVRTC-custom** | f32/f16/bf16/Int64 values with Int32/Int64 indices. Assignment and opset 16 `add`/`mul` and opset 18 `min`/`max` preserve row-major ordering; opset 29 `mean` uses parallel accumulation and includes the original data. |
@@ -331,7 +331,7 @@ not yet wired) · **🔬 custom** (needs a fused NVRTC/CUTLASS kernel).
 | `CenterCropPad` | `` | ✅ | **NVRTC-custom** | Dtype-agnostic fixed-width centered crop/zero-pad over all or selected axes, including negative axes and CPU-matched odd-difference placement (`index_transform.rs`). |
 | `Col2Im` | `` | ✅ | **NVRTC-custom** | Arbitrary spatial-rank f32/f16/bf16 inverse image-column transform with overlap accumulation, dilation, strides, and padding; accumulation is widened to f32 (`index_transform.rs`). |
 | `Unique` | `` | ✅ | **bounded NVRTC sort/group + governed workspace** | Flattened, contiguous, statically shaped Float32 only; `sorted=0|1`; 1–4 positional outputs; at most `min(1024, device max threads/block)` elements. Axis mode, other dtypes, symbolic shapes, strided input, and larger tensors fail closed. It copies only the 8-byte output count to host before device materialization, so CUDA graph capture is explicitly unsupported (`unique.rs`). |
-| `BlockQuantizedMatMul`, `BlockQuantizedMoE` | `pkg.nxrt._private` | ✅ | **NVRTC quantized kernels** | Runtime block-quantized dense and expert paths; packed formats, scales, auxiliary indices, and device geometry are validated by their claim gates. |
+| `BlockQuantizedMatMul`, `BlockQuantizedMoE` | `pkg.nxrt._private` | ✅ | **NVRTC quantized kernels** | Runtime block-quantized dense and expert paths; packed formats, scales, auxiliary indices, and device geometry are validated by their claim gates. `BlockQuantizedMatMul` also implements `activation_arithmetic` `q8_k` (Q4_K/Q5_K/Q6_K) and `q8_0` (Q8_0/Q4_0/Q5_0) bit-identically to the CPU EP (`docs/quantization/PACKED_ACTIVATION_ARITHMETIC.md`). |
 | `GatherBlockQuantized` | `com.microsoft` | ✅ | **NVRTC quantized kernel** | Block-quantized embedding gather; packed formats, scales, indices, and device geometry are validated by its claim gate. |
 | `Mish`, `IsInf`, `IsNaN`, `PRelu`, `LogSoftmax`, `Hardmax` | `` | ✅ | **NVRTC-custom** | Implemented activation, predicate, and softmax-family kernels with dtype/attribute bounds locked by the conformance profile. |
 | `Celu` | `` | ✅ | **NVRTC-custom** | Legacy Float32, Float16, and BFloat16 at opsets 12–27; typed Float16, BFloat16, Float32, and Float64 at opset 28 onward. The conformance cases execute directly on device buffers. |
@@ -885,6 +885,14 @@ candidate.
   and can run *pure-driver* code, but cuBLASLt/cuDNN ops error/skip until those
   libs are installed. Every such failure is an actionable `EpError` (RULES.md #1)
   naming the missing library and how to fix it.
+- **GEMV and fusion A/B experiments** require building `nxrt-ep-cuda` with
+  `bench-tuning` (`gpu-tests` includes it). Standard builds keep the automatic
+  kernel and fusion decisions. See the [experiment registry][env-registry] for
+  individual overrides and defaults. For diagnostic messages about rejected
+  CUDA fusions, dequantization paths, or mask capacity bindings, use
+  `RUST_LOG=nxrt_ep_cuda=debug,nxrt_session=debug`.
+
+[env-registry]: ../../.github/scripts/env_var_registry.json
 
 `SkipSimplifiedLayerNormalization` raised the advertised CUDA set to **61** op names; `MatMulNBits` raised it to **62**. `Gather`, `Shape`, and `Constant` raise it to **65**; Gather uses an NVRTC device indexed-copy kernel, while Shape and Constant correctly use host metadata construction plus H2D upload.
 

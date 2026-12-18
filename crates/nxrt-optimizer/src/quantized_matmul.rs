@@ -22,6 +22,33 @@ pub struct AffineMatMulFusion {
     pub packed_arithmetic: Option<PackedArithmeticPolicy>,
 }
 
+/// Explicit opt-in packed activation arithmetic for lowered GGUF projections,
+/// read by each provider when its pass list is built.
+///
+/// Unset or `float32` keeps the default float32 arithmetic. The value may be
+/// one arithmetic or an ordered comma-separated composite such as `q8_k,q8_0`:
+/// each projection gets the first listed arithmetic the claiming provider
+/// implements for its weight format, and formats none implement keep float32.
+/// The selection is graph numerical semantics and can change outputs; see
+/// `docs/quantization/PACKED_ACTIVATION_ARITHMETIC.md`.
+pub const PACKED_ACTIVATION_ARITHMETIC_ENV: &str = "NXRT_PACKED_ACTIVATION_ARITHMETIC";
+
+/// Fails graph optimization with an invalid packed-arithmetic policy value, so
+/// a misspelled opt-in cannot silently run the default arithmetic.
+pub struct InvalidPackedArithmeticPolicy(pub String);
+
+impl OptimizationPass for InvalidPackedArithmeticPolicy {
+    fn name(&self) -> &str {
+        "InvalidPackedArithmeticPolicy"
+    }
+
+    fn run(&self, _graph: &mut Graph, _ctx: &PassContext) -> Result<()> {
+        Err(nxrt_ir::graph_rewrite::OptimizerError::Fusion(
+            self.0.clone(),
+        ))
+    }
+}
+
 /// A provider's explicit packed activation arithmetic selection.
 ///
 /// `arithmetics` is an ordered preference list. Each lowered projection gets
@@ -45,7 +72,65 @@ impl PackedArithmeticPolicy {
         })
     }
 
-    fn stamp_attributes(
+    /// Parse an explicit [`PACKED_ACTIVATION_ARITHMETIC_ENV`] value for a
+    /// provider whose kernels are described by `implements`.
+    ///
+    /// Unset or `float32` keeps the default float32 arithmetic (`Ok(None)`).
+    /// Otherwise the value is one integer arithmetic or an ordered
+    /// comma-separated list of distinct ones such as `q8_k,q8_0`. Errors name
+    /// the variable, the rejected item and the accepted values so a misspelled
+    /// opt-in can never silently run the default arithmetic.
+    pub fn parse(
+        value: Option<&std::ffi::OsStr>,
+        implements: fn(ActivationArithmetic, &str) -> bool,
+    ) -> std::result::Result<Option<Self>, String> {
+        let Some(value) = value else {
+            return Ok(None);
+        };
+        let remedy = "set 'float32' (default), 'q8_k', 'q8_0', or an ordered comma-separated list of distinct integer arithmetics such as 'q8_k,q8_0', or unset it";
+        let text = value.to_str().ok_or_else(|| {
+            format!("{PACKED_ACTIVATION_ARITHMETIC_ENV}={value:?} is not UTF-8; {remedy}")
+        })?;
+        if text == "float32" {
+            return Ok(None);
+        }
+        let mut arithmetics = Vec::new();
+        for item in text.split(',') {
+            let arithmetic = ActivationArithmetic::parse(item)
+                .filter(|arithmetic| *arithmetic != ActivationArithmetic::Float32)
+                .ok_or_else(|| {
+                    format!(
+                        "{PACKED_ACTIVATION_ARITHMETIC_ENV}={text:?}: {item:?} is not an integer packed activation arithmetic (float32 is only valid alone); {remedy}"
+                    )
+                })?;
+            if arithmetics.contains(&arithmetic) {
+                return Err(format!(
+                    "{PACKED_ACTIVATION_ARITHMETIC_ENV}={text:?} lists '{}' more than once; {remedy}",
+                    arithmetic.name()
+                ));
+            }
+            arithmetics.push(arithmetic);
+        }
+        Ok(Some(Self {
+            arithmetics,
+            implements,
+        }))
+    }
+
+    /// Read [`PACKED_ACTIVATION_ARITHMETIC_ENV`] once for a provider's pass
+    /// list. See [`Self::parse`].
+    pub fn from_env(
+        implements: fn(ActivationArithmetic, &str) -> bool,
+    ) -> std::result::Result<Option<Self>, String> {
+        Self::parse(
+            std::env::var_os(PACKED_ACTIVATION_ARITHMETIC_ENV).as_deref(),
+            implements,
+        )
+    }
+
+    /// Stamp the selected arithmetic and its ABI tag onto a lowered projection's
+    /// attributes; formats the policy does not select stay float32.
+    pub fn stamp_attributes(
         &self,
         attributes: &mut std::collections::HashMap<String, Attribute>,
         format: &str,
@@ -98,12 +183,12 @@ impl OptimizationPass for PackedGroupedArithmeticStamp {
             {
                 continue;
             }
-            let Some(Attribute::String(format)) = node.attributes.get("format") else {
+            // Grouped banks name their format through packed metadata, which
+            // accepts only canonical names; a dense-only alias is never stamped.
+            let Ok(metadata) = nxrt_ir::dequantize_packed::Metadata::from_node(&node) else {
                 continue;
             };
-            let Ok(format) = String::from_utf8(format.clone()) else {
-                continue;
-            };
+            let format = metadata.format().name().to_owned();
             self.policy.stamp_attributes(node.attributes_mut(), &format);
         }
         Ok(())
@@ -662,7 +747,7 @@ mod ownership_tests {
     fn grouped_stamp_applies_policy_only_to_undeclared_packed_grouped_nodes() {
         let implements = |arithmetic, format: &str| match arithmetic {
             ActivationArithmetic::Q8K => format == "gguf:q4_k",
-            ActivationArithmetic::Q8_0 => format == "gguf:q8_0",
+            ActivationArithmetic::Q8_0 => format == "gguf:q8_0" || format == "q8_0",
             ActivationArithmetic::Float32 => true,
         };
         let mut graph = Graph::new();
@@ -672,6 +757,8 @@ mod ownership_tests {
             ("gguf:q4_k", None),
             ("gguf:q5_k", None),
             ("gguf:q8_0", Some("float32")),
+            // Dense-only alias: not a grouped bank format, so never stamped.
+            ("q8_0", None),
         ] {
             let mut node = Node::new(
                 NodeId(0),
@@ -682,6 +769,8 @@ mod ownership_tests {
             node.set_domain(nxrt_ir::RUNTIME_DOMAIN);
             node.attributes
                 .insert("format".into(), Attribute::String(format.into()));
+            node.attributes
+                .insert("shape".into(), Attribute::Ints(vec![4, 8, 256]));
             if let Some(declared) = declared {
                 node.attributes.insert(
                     nxrt_ir::packed_arithmetic::ATTRIBUTE.into(),
@@ -718,6 +807,7 @@ mod ownership_tests {
                 (Some("q8_k".to_owned()), Some(3)),
                 (None, None),
                 (Some("float32".to_owned()), None),
+                (None, None),
             ]
         );
     }
@@ -862,7 +952,7 @@ mod ownership_tests {
                 body: canonical_packed_mul_mat_body(format, 2, 32),
             },
         );
-        nxrt_ir::gguf_functions::stamp_verified_in_graph(&mut graph);
+        graph.refresh_model_function_specializations();
 
         // Tampered declaration must NOT be fused into BlockQuantizedMatMul.
         let mut tampered_decl = graph.clone();
@@ -905,7 +995,7 @@ mod ownership_tests {
         call2.overload = func.overload.clone();
         call2.version = Some(nxrt_ir::gguf_functions::VERSION);
         let call2_id = shared.insert_node(call2);
-        nxrt_ir::gguf_functions::stamp_verified_in_graph(&mut shared);
+        shared.refresh_model_function_specializations();
         lower(&mut shared, None);
         assert_eq!(shared.node(call_id).op_type, "BlockQuantizedMatMul");
         assert_eq!(shared.node(call2_id).op_type, "BlockQuantizedMatMul");

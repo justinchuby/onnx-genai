@@ -66,6 +66,22 @@ ONNX_GENAI_PROFILE_OPS=1 profile_native --model <dir> --ep <cpu|cuda> --steady -
 
 `executor.rs` prints per-op-type total_ms/percent/calls per forward pass to
 stderr — a fast way to find which op-type dominates before reaching for Nsight.
+Those times are **host dispatch** only: with asynchronous launches a GPU op's
+device time lands on whichever later op blocks. On a box without Nsight, set
+`ONNX_GENAI_PROFILE_OPS=sync` (with `ONNX_GENAI_CUDA_GRAPH=0`) to drain the
+provider after every node so each op type is charged its own device time; the
+per-node drain adds a fixed ~10-20 us per node, so compare op types, not the
+absolute total. `ONNX_GENAI_PROFILE_OPS=shapes` drains the same way and keys
+each row by op type plus first-output shape, which separates e.g. the prefill
+`[512, 8192]` FFN projection from the `[512, 3072]` ones; profile a fixed-length
+prefill with `--prompt-file crates/nxrt-bench/testdata/long-prompt.txt
+--prompt-tokens 512 --no-prefix-cache`.
+
+For per-shape GGUF GEMV bandwidth, run the cold-DRAM probe
+`cargo test -p nxrt-ep-cuda --lib --features cuda bqmm_decode_bandwidth_probe -- --ignored --nocapture`:
+it measures real model projection mixes under every `M == 1` tiling variant
+and reports per-model implied GEMV time for the production table, the generic
+policy, and best-per-shape.
 For CPU GGUF bottleneck triage, `rows8` repacking, KV-cache aliasing, and
 Foundry Local / `llama.cpp` benchmarking patterns, see
 [`cpu-gguf-optimization`](../../../.github/skills/cpu-gguf-optimization/SKILL.md).

@@ -62,12 +62,7 @@ impl header::GgufHeaderSource for Reader<'_> {
 }
 
 pub(super) fn parse(data: &[u8]) -> Result<Entries, String> {
-    parse_with_metadata(data).map(|(entries, _)| entries)
-}
-pub(super) fn parse_with_metadata(
-    data: &[u8],
-) -> Result<(Entries, BTreeMap<&str, GgufMetadataValue<'_>>), String> {
-    index_with_metadata(data, data.len() as u64)
+    index_with_metadata(data, data.len() as u64).map(|(entries, _, _)| entries)
 }
 
 /// The caller supplies a complete header and the actual opened-file length.
@@ -76,10 +71,12 @@ pub(super) fn parse_with_metadata(
 pub(super) fn index_with_metadata(
     data: &[u8],
     file_len: u64,
-) -> Result<(Entries, BTreeMap<&str, GgufMetadataValue<'_>>), String> {
+) -> Result<(Entries, BTreeMap<&str, GgufMetadataValue<'_>>, usize), String> {
     let member = parse_member_layout(data, file_len)?;
     let encoding = member.own_encoding();
-    finalize_member(member, encoding)
+    let header_bytes = member.header_bytes;
+    let (entries, metadata) = finalize_member(member, encoding)?;
+    Ok((entries, metadata, header_bytes))
 }
 /// Private relative layout. No standalone encoding or absolute-offset
 /// capability is returned before complete group metadata authority is known.

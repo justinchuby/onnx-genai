@@ -108,6 +108,40 @@ static L2_NORMALIZE: LazyLock<RecognitionRule> = LazyLock::new(|| {
     .expect("built-in L2 normalization pattern must compile; fix its textual definition")
 });
 
+/// The same normalization with the square stored by `Mul(x, x)` and summed by
+/// `ReduceSum` (mobius Gated-DeltaNet).
+static L2_NORMALIZE_SQUARE: LazyLock<RecognitionRule> = LazyLock::new(|| {
+    RecognitionRule::parse(
+        "CUDA L2 normalization (Mul square)",
+        "(x, axes:slots[0:*]) => {
+            sq = Mul(x, x)
+            sum = ReduceSum(sq, ...axes)
+            nrm = Sqrt(sum)
+            out = Div(x, nrm)
+            return out
+        }",
+        "out",
+    )
+    .expect("built-in L2 normalization pattern must compile; fix its textual definition")
+});
+
+/// `L2_NORMALIZE_SQUARE` with an epsilon added to the sum before `Sqrt`.
+static L2_NORMALIZE_SQUARE_EPS: LazyLock<RecognitionRule> = LazyLock::new(|| {
+    RecognitionRule::parse(
+        "CUDA L2 normalization (Mul square, epsilon)",
+        "(x, eps, axes:slots[0:*]) => {
+            sq = Mul(x, x)
+            sum = ReduceSum(sq, ...axes)
+            biased = Add(sum, eps) | Add(eps, sum)
+            nrm = Sqrt(biased)
+            out = Div(x, nrm)
+            return out
+        }",
+        "out",
+    )
+    .expect("built-in L2 normalization pattern must compile; fix its textual definition")
+});
+
 static SWIGLU: LazyLock<RecognitionRule> = LazyLock::new(|| {
     RecognitionRule::parse(
         "CUDA SwiGLU",
@@ -288,8 +322,9 @@ pub(crate) struct CudaSiluFusion;
 
 pub(crate) fn cuda_optimization_passes(
     device: Option<CudaDeviceCapabilities>,
+    packed_arithmetic: Option<nxrt_optimizer::quantized_matmul::PackedArithmeticPolicy>,
 ) -> Vec<Box<dyn OptimizationPass>> {
-    vec![
+    let mut passes: Vec<Box<dyn OptimizationPass>> = vec![
         Box::new(nxrt_optimizer::quantized_grouped::QuantizedGroupedFusion),
         Box::new(nxrt_optimizer::affine_gather::AffineGatherFusion),
         Box::new(nxrt_optimizer::dequantize_packed_gather::DequantizePackedGatherFusion),
@@ -344,7 +379,14 @@ pub(crate) fn cuda_optimization_passes(
         // (including graphs lowered by pre-EP `MicrosoftDomainLowering`).
         Box::new(CudaFusedGemmFusion),
         Box::new(CudaBiasGeluFusion),
-        Box::new(nxrt_optimizer::quantized_matmul::AffineMatMulFusion {
+    ];
+    if let Some(policy) = packed_arithmetic.clone() {
+        passes.push(Box::new(
+            nxrt_optimizer::quantized_matmul::PackedGroupedArithmeticStamp { policy },
+        ));
+    }
+    passes.push(Box::new(
+        nxrt_optimizer::quantized_matmul::AffineMatMulFusion {
             single_row_only: true,
             max_columns: device
                 .filter(|caps| {
@@ -352,9 +394,10 @@ pub(crate) fn cuda_optimization_passes(
                 })
                 .map_or(0, |caps| caps.max_grid_dim_x() as usize),
             gguf_layout: crate::kernels::block_quantized_matmul::packed_matmul_layout,
-            packed_arithmetic: None,
-        }),
-    ]
+            packed_arithmetic,
+        },
+    ));
+    passes
 }
 
 impl OptimizationPass for CudaSiluFusion {
@@ -496,7 +539,7 @@ impl OptimizationPass for CudaRsqrtFusion {
 /// `ONNX_GENAI_CUDA_L2NORM_FUSION=0` keeps the exported unfused
 /// `ReduceSumSquare → Sqrt → Div` chain — for A/B measurement or rollback.
 fn l2_normalize_fusion_disabled() -> bool {
-    std::env::var_os("ONNX_GENAI_CUDA_L2NORM_FUSION").is_some_and(|v| v == "0")
+    crate::bench_tuning::var_os("ONNX_GENAI_CUDA_L2NORM_FUSION").is_some_and(|v| v == "0")
 }
 
 /// Collapse the Gated-DeltaNet query/key **L2 normalization** glue
@@ -554,6 +597,10 @@ impl CudaL2NormalizeFusion {
         {
             return None;
         }
+        // With `noop_with_empty_axes`, omitted or empty axes make the reduce an
+        // identity, while static shapes may still record reduce-all.
+        let noop_with_empty_axes =
+            rss.attr("noop_with_empty_axes").and_then(Attribute::as_int) == Some(1);
         // opset < 18: axes attribute.
         if let Some(axes) = rss.attr("axes").and_then(Attribute::as_ints) {
             return (axes.len() == 1).then(|| axes[0]);
@@ -574,6 +621,9 @@ impl CudaL2NormalizeFusion {
             return None;
         }
         // No axes given: derive from the static shapes (the one dim reduced to 1).
+        if noop_with_empty_axes {
+            return None;
+        }
         let x = rss.inputs().first().copied().flatten()?;
         let in_shape = &graph.value(x).shape();
         let out_shape = &graph.value(rss.outputs()[0]?).shape();
@@ -659,12 +709,146 @@ impl OptimizationPass for CudaL2NormalizeFusion {
                 graph.remove_node(rss_id);
             },
         )?;
+        let squared = Self::fuse_square_form(graph, &L2_NORMALIZE_SQUARE, false)?;
+        let squared_eps = Self::fuse_square_form(graph, &L2_NORMALIZE_SQUARE_EPS, true)?;
 
-        if changed {
+        if changed || squared || squared_eps {
             graph.validate().map_err(OptimizerError::from)?;
         }
         Ok(())
     }
+}
+
+impl CudaL2NormalizeFusion {
+    /// Fold `Div(x, Sqrt([Add(]ReduceSum(Mul(x, x))[, eps)]))` into the
+    /// byte-faithful kernel. The unfused `ReduceSum` is faithful to the
+    /// kernel's 256-lane tree only on its NVRTC block route, which every group
+    /// of at most 256 elements takes, so the reduced axis must be static and
+    /// at most that long.
+    fn fuse_square_form(
+        graph: &mut Graph,
+        rule: &RecognitionRule,
+        with_epsilon: bool,
+    ) -> OptimizerResult<bool> {
+        rule.rewrite(
+            graph,
+            |graph, matched| {
+                let x = capture_value(matched, "x")?;
+                let dtype = graph.value(x).dtype();
+                if !matches!(
+                    dtype,
+                    DataType::Float32 | DataType::Float16 | DataType::BFloat16
+                ) {
+                    return Ok(None);
+                }
+                let mut removed = vec![
+                    capture_node(matched, "nrm")?,
+                    capture_node(matched, "sum")?,
+                    capture_node(matched, "sq")?,
+                ];
+                let mut private = vec![
+                    capture_value(matched, "nrm")?,
+                    capture_value(matched, "sum")?,
+                    capture_value(matched, "sq")?,
+                ];
+                let epsilon = if with_epsilon {
+                    removed.push(capture_node(matched, "biased")?);
+                    private.push(capture_value(matched, "biased")?);
+                    let Some(epsilon) = scalar_float(graph, capture_value(matched, "eps")?, dtype)
+                    else {
+                        return Ok(None);
+                    };
+                    // A one-element epsilon of higher rank broadcasts the
+                    // output to more dimensions than `x` has.
+                    let eps = capture_value(matched, "eps")?;
+                    let eps_rank = match graph.initializers().get(&eps) {
+                        Some(WeightRef::Inline(tensor)) => tensor.dims.len(),
+                        _ => return Ok(None),
+                    }
+                    .max(graph.value(eps).shape().len());
+                    if eps_rank > graph.value(x).shape().len() {
+                        return Ok(None);
+                    }
+                    Some(epsilon)
+                } else {
+                    None
+                };
+                if private.iter().any(|&value| {
+                    graph.value(value).is_graph_output() || graph.consumers(value).len() != 1
+                }) {
+                    return Ok(None);
+                }
+                let Some(axis) = Self::reduce_axis(graph, graph.node(removed[1])) else {
+                    return Ok(None);
+                };
+                let shape = graph.value(x).shape();
+                let rank = shape.len() as i64;
+                let length = (-rank..rank)
+                    .contains(&axis)
+                    .then(|| shape[axis.rem_euclid(rank.max(1)) as usize].as_static())
+                    .flatten();
+                if !length.is_some_and(|length| (1..=256).contains(&length)) {
+                    return Ok(None);
+                }
+                Ok(Some((
+                    capture_node(matched, "out")?,
+                    removed,
+                    x,
+                    axis,
+                    epsilon,
+                )))
+            },
+            |graph, (div_id, removed, x, axis, epsilon)| {
+                let mut lpnorm = graph.node(div_id).clone();
+                lpnorm.op_type = "LpNormalization".to_string();
+                lpnorm.set_domain(String::new());
+                lpnorm.version = None;
+                lpnorm.set_inputs(vec![Some(x)]);
+                lpnorm.attributes.clear();
+                lpnorm.attributes.insert("p".into(), Attribute::Int(2));
+                lpnorm
+                    .attributes
+                    .insert("axis".into(), Attribute::Int(axis));
+                lpnorm
+                    .attributes
+                    .insert("fused_reduce_chain".into(), Attribute::Int(1));
+                lpnorm
+                    .attributes
+                    .insert("fused_square_rounded".into(), Attribute::Int(1));
+                if let Some(epsilon) = epsilon {
+                    lpnorm
+                        .attributes
+                        .insert("fused_epsilon".into(), Attribute::Float(epsilon));
+                }
+                graph.replace_node(div_id, lpnorm);
+                for node in removed {
+                    graph.remove_node(node);
+                }
+            },
+        )
+    }
+}
+
+/// The finite value of a one-element inline initializer of `dtype`.
+fn scalar_float(graph: &Graph, value: ValueId, dtype: DataType) -> Option<f32> {
+    let Some(WeightRef::Inline(tensor)) = graph.initializers().get(&value) else {
+        return None;
+    };
+    if tensor.dtype != dtype || tensor.numel() != 1 {
+        return None;
+    }
+    let bytes = &tensor.data;
+    let value = match dtype {
+        DataType::Float32 => f32::from_le_bytes(bytes.get(..4)?.try_into().ok()?),
+        DataType::Float16 => {
+            half::f16::from_bits(u16::from_le_bytes(bytes.get(..2)?.try_into().ok()?)).to_f32()
+        }
+        DataType::BFloat16 => {
+            half::bf16::from_bits(u16::from_le_bytes(bytes.get(..2)?.try_into().ok()?)).to_f32()
+        }
+        _ => return None,
+    };
+    value.is_finite().then_some(value)
 }
 
 /// Fold the standalone gate chains that feed a gated-delta `LinearAttention`
@@ -709,7 +893,7 @@ pub(crate) struct CudaLinearAttentionGatingFusion;
 const LINEAR_ATTENTION_GATING_DISABLE_ENV: &str = "ONNX_GENAI_CUDA_DISABLE_LINATTN_GATING_FUSION";
 
 fn linear_attention_gating_disabled() -> bool {
-    std::env::var_os(LINEAR_ATTENTION_GATING_DISABLE_ENV)
+    crate::bench_tuning::var_os(LINEAR_ATTENTION_GATING_DISABLE_ENV)
         .is_some_and(|value| value != "0" && !value.is_empty())
 }
 
@@ -993,7 +1177,7 @@ pub(crate) struct CudaDropNormalizationCasts;
 const NORM_CAST_FOLD_DISABLE_ENV: &str = "ONNX_GENAI_CUDA_DISABLE_NORM_CAST_FOLD";
 
 pub(crate) fn norm_cast_fold_disabled() -> bool {
-    std::env::var_os(NORM_CAST_FOLD_DISABLE_ENV)
+    crate::bench_tuning::var_os(NORM_CAST_FOLD_DISABLE_ENV)
         .is_some_and(|value| value != "0" && !value.is_empty())
 }
 
@@ -1258,7 +1442,7 @@ impl CudaDropNormalizationCasts {
 const SKIP_RMSNORM_FUSION_ENABLE_ENV: &str = "ONNX_GENAI_CUDA_ENABLE_SKIP_RMSNORM_FUSION";
 
 fn skip_rmsnorm_fusion_enabled() -> bool {
-    std::env::var_os(SKIP_RMSNORM_FUSION_ENABLE_ENV)
+    crate::bench_tuning::var_os(SKIP_RMSNORM_FUSION_ENABLE_ENV)
         .is_some_and(|value| value != "0" && !value.is_empty())
 }
 
@@ -1697,7 +1881,7 @@ pub(crate) struct CudaFoldConstantCast;
 const CONST_CAST_FOLD_DISABLE_ENV: &str = "ONNX_GENAI_CUDA_DISABLE_CONST_CAST_FOLD";
 
 fn const_cast_fold_disabled() -> bool {
-    std::env::var_os(CONST_CAST_FOLD_DISABLE_ENV)
+    crate::bench_tuning::var_os(CONST_CAST_FOLD_DISABLE_ENV)
         .is_some_and(|value| value != "0" && !value.is_empty())
 }
 
@@ -1887,7 +2071,7 @@ pub(crate) struct CudaDropIdentityCast;
 const IDENTITY_CAST_FOLD_DISABLE_ENV: &str = "ONNX_GENAI_CUDA_DISABLE_IDENTITY_CAST_FOLD";
 
 fn identity_cast_fold_disabled() -> bool {
-    std::env::var_os(IDENTITY_CAST_FOLD_DISABLE_ENV)
+    crate::bench_tuning::var_os(IDENTITY_CAST_FOLD_DISABLE_ENV)
         .is_some_and(|value| value != "0" && !value.is_empty())
 }
 
@@ -2160,7 +2344,7 @@ const RMSNORM_FUSION_WARP_HALF4_MULTIPLE: usize = 128;
 const RMSNORM_FUSION_DISABLE_ENV: &str = "ONNX_GENAI_CUDA_DISABLE_RMSNORM_FUSION";
 
 fn rmsnorm_fusion_disabled() -> bool {
-    std::env::var_os(RMSNORM_FUSION_DISABLE_ENV)
+    crate::bench_tuning::var_os(RMSNORM_FUSION_DISABLE_ENV)
         .is_some_and(|value| value != "0" && !value.is_empty())
 }
 
@@ -2682,21 +2866,12 @@ impl CudaSkipRmsNormMatMulFusion {
         let input_probe =
             self.preceding_gemv_attributed(graph, input_value, norm_size, projections);
         let skip_probe = self.preceding_gemv_attributed(graph, skip_value, norm_size, projections);
-        if std::env::var_os("ONNX_GENAI_CUDA_DEBUG_RMSNORM_FOLD").is_some() {
-            let describe = |r: &Result<NodeId, &'static str>| match r {
-                Ok(_) => "OK".to_string(),
-                Err(reason) => (*reason).to_string(),
-            };
-            eprintln!(
-                "rmsnorm_fold_probe: norm={} input={} skip={}",
-                graph
-                    .try_node(skip_id)
-                    .map(|n| n.name.as_str())
-                    .unwrap_or("<unnamed>"),
-                describe(&input_probe),
-                describe(&skip_probe),
-            );
-        }
+        tracing::debug!(
+            norm = graph.try_node(skip_id).map_or("<unnamed>", |n| n.name.as_str()),
+            input = ?input_probe,
+            skip = ?skip_probe,
+            "CUDA RMSNorm projection fusion eligibility"
+        );
         let (preceding_id, preceding_out, residual) = match (input_probe, skip_probe) {
             (Ok(preceding), Err(_)) => (preceding, input_value, skip_value),
             (Err(_), Ok(preceding)) => (preceding, skip_value, input_value),
@@ -2732,17 +2907,15 @@ impl CudaSkipRmsNormMatMulFusion {
                 return None;
             }
             if !self.following_gemv_is_fusable(graph, *following_id, projections) {
-                if std::env::var_os("ONNX_GENAI_CUDA_DEBUG_RMSNORM_FOLD").is_some() {
-                    let n = graph.node(*following_id);
-                    eprintln!(
-                        "rmsnorm_fold_decline: following GEMV not prologue-capable: op={} name={} inputs={} K={:?} N={:?}",
-                        n.op_type,
-                        n.name,
-                        n.input_values().count(),
-                        n.attr("K").and_then(Attribute::as_int),
-                        n.attr("N").and_then(Attribute::as_int),
-                    );
-                }
+                let n = graph.node(*following_id);
+                tracing::debug!(
+                    op = n.op_type.as_str(),
+                    node = n.name.as_str(),
+                    inputs = n.input_values().count(),
+                    k = ?n.attr("K").and_then(Attribute::as_int),
+                    n = ?n.attr("N").and_then(Attribute::as_int),
+                    "CUDA RMSNorm projection fusion declined: consuming GEMV cannot fuse the prologue"
+                );
                 return None;
             }
         }
@@ -3304,7 +3477,8 @@ struct Projection {
 const QKV_FUSION_ENABLE_ENV: &str = "ONNX_GENAI_CUDA_ENABLE_QKV_FUSION";
 
 fn qkv_fusion_enabled() -> bool {
-    std::env::var_os(QKV_FUSION_ENABLE_ENV).is_some_and(|value| value != "0" && !value.is_empty())
+    crate::bench_tuning::var_os(QKV_FUSION_ENABLE_ENV)
+        .is_some_and(|value| value != "0" && !value.is_empty())
 }
 
 /// Fuse the three per-decoder-layer attention projections (`q_proj`, `k_proj`,
@@ -4163,7 +4337,7 @@ fn collect_captured_values(graph: &Graph) -> std::collections::HashSet<ValueId> 
 const FUSED_GEMM_FUSION_ENABLE_ENV: &str = "ONNX_GENAI_CUDA_ENABLE_FUSED_GEMM_FUSION";
 
 fn fused_gemm_fusion_enabled() -> bool {
-    std::env::var_os(FUSED_GEMM_FUSION_ENABLE_ENV)
+    crate::bench_tuning::var_os(FUSED_GEMM_FUSION_ENABLE_ENV)
         .is_some_and(|value| value != "0" && !value.is_empty())
 }
 
@@ -4432,7 +4606,7 @@ mod tests {
 
     #[test]
     fn reversed_masked_affine_moe_is_not_admitted_by_cuda_optimizer() {
-        let passes = cuda_optimization_passes(None);
+        let passes = cuda_optimization_passes(None, None);
         assert!(
             passes
                 .iter()
@@ -5061,6 +5235,177 @@ mod tests {
             "fused node is marked to run the byte-faithful L2-normalize kernel"
         );
         assert!(graph.validate().is_ok());
+    }
+
+    /// The mobius Gated-DeltaNet form: `Mul(x, x) -> ReduceSum(axes=[-1],
+    /// keepdims=1) -> [Add(sum, eps) | Add(eps, sum)] -> Sqrt -> Div(x, ·)`.
+    /// Returns the graph and the `ReduceSum` output for escape tests.
+    fn l2_square_glue_graph(width: usize, epsilon: Option<(Vec<u8>, bool)>) -> (Graph, ValueId) {
+        let dtype = DataType::Float32;
+        let mut graph = Graph::new();
+        graph.set_opset_import(String::new(), 13);
+        let x = value(&mut graph, "x", dtype, width);
+        let sq = value(&mut graph, "sq", dtype, width);
+        let sum = graph.create_named_value("sum", dtype, vec![Dim::Static(1), Dim::Static(1)]);
+        let axes = graph.create_named_value("axes", DataType::Int64, vec![Dim::Static(1)]);
+        graph.set_initializer(
+            axes,
+            WeightRef::Inline(
+                TensorData::from_raw(DataType::Int64, vec![1], (-1i64).to_le_bytes().to_vec())
+                    .into(),
+            ),
+        );
+        let output = value(&mut graph, "output", dtype, width);
+        graph.add_input(x);
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "Mul",
+            vec![Some(x), Some(x)],
+            vec![sq],
+        ));
+        let mut reduce = Node::new(
+            NodeId(0),
+            "ReduceSum",
+            vec![Some(sq), Some(axes)],
+            vec![sum],
+        );
+        reduce
+            .attributes
+            .insert("keepdims".into(), Attribute::Int(1));
+        graph.insert_node(reduce);
+        let mut norm_input = sum;
+        if let Some((bytes, eps_first)) = epsilon {
+            let eps = graph.create_named_value("eps", dtype, vec![]);
+            let numel = bytes.len() / 4;
+            graph.set_initializer(
+                eps,
+                WeightRef::Inline(
+                    TensorData::from_raw(
+                        dtype,
+                        if numel == 1 { vec![] } else { vec![numel] },
+                        bytes,
+                    )
+                    .into(),
+                ),
+            );
+            let biased =
+                graph.create_named_value("biased", dtype, vec![Dim::Static(1), Dim::Static(1)]);
+            let inputs = if eps_first {
+                vec![Some(eps), Some(sum)]
+            } else {
+                vec![Some(sum), Some(eps)]
+            };
+            graph.insert_node(Node::new(NodeId(0), "Add", inputs, vec![biased]));
+            norm_input = biased;
+        }
+        let nrm = graph.create_named_value("nrm", dtype, vec![Dim::Static(1), Dim::Static(1)]);
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "Sqrt",
+            vec![Some(norm_input)],
+            vec![nrm],
+        ));
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "Div",
+            vec![Some(x), Some(nrm)],
+            vec![output],
+        ));
+        graph.add_output(output);
+        (graph, sum)
+    }
+
+    #[test]
+    fn fuses_mul_square_l2_normalize_with_and_without_epsilon() {
+        let eps = 1.0e-6f32.to_le_bytes().to_vec();
+        for epsilon in [None, Some((eps.clone(), false)), Some((eps.clone(), true))] {
+            let with_eps = epsilon.is_some();
+            let (mut graph, _) = l2_square_glue_graph(128, epsilon);
+            let x = value_id_by_name(&graph, "x");
+            CudaL2NormalizeFusion
+                .run(&mut graph, &PassContext::new())
+                .unwrap();
+            assert_eq!(
+                graph.num_nodes(),
+                1,
+                "only the fused LpNormalization remains"
+            );
+            let lp = graph.nodes().values().next().unwrap();
+            assert_eq!(lp.op_type, "LpNormalization");
+            assert_eq!(lp.inputs(), vec![Some(x)]);
+            assert_eq!(lp.attr("axis").and_then(Attribute::as_int), Some(-1));
+            assert_eq!(
+                lp.attr("fused_reduce_chain").and_then(Attribute::as_int),
+                Some(1)
+            );
+            assert_eq!(
+                lp.attr("fused_square_rounded").and_then(Attribute::as_int),
+                Some(1)
+            );
+            assert_eq!(
+                lp.attr("fused_epsilon").and_then(Attribute::as_float),
+                with_eps.then_some(1.0e-6)
+            );
+            assert!(graph.validate().is_ok());
+        }
+    }
+
+    #[test]
+    fn mul_square_l2_normalize_is_left_unfused_when_not_provably_faithful() {
+        // An escaping sum, a non-scalar epsilon, and a reduced axis longer than
+        // the 256-lane tree (whose unfused f32 route may use cuDNN).
+        let eps = 1.0e-6f32.to_le_bytes().to_vec();
+        let (mut escaping, sum) = l2_square_glue_graph(128, Some((eps.clone(), false)));
+        let sink = value(&mut escaping, "sink", DataType::Float32, 1);
+        escaping.insert_node(Node::new(NodeId(0), "Neg", vec![Some(sum)], vec![sink]));
+        escaping.add_output(sink);
+        let pair: Vec<u8> = [1.0e-6f32, 2.0e-6]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let (non_scalar, _) = l2_square_glue_graph(128, Some((pair, false)));
+        let (long_axis, _) = l2_square_glue_graph(512, Some((eps.clone(), false)));
+        // A one-element epsilon of rank 3 would broadcast the rank-2 output.
+        let (mut high_rank, _) = l2_square_glue_graph(128, Some((eps.clone(), false)));
+        let eps_value = value_id_by_name(&high_rank, "eps");
+        high_rank.set_initializer(
+            eps_value,
+            WeightRef::Inline(TensorData::from_raw(DataType::Float32, vec![1, 1, 1], eps).into()),
+        );
+        // Omitted axes with noop_with_empty_axes=1 make ReduceSum an identity.
+        let (mut identity, _) = l2_square_glue_graph(128, None);
+        let reduce_id = identity
+            .nodes()
+            .iter()
+            .find(|(_, n)| n.op_type == "ReduceSum")
+            .map(|(id, _)| id)
+            .unwrap();
+        let mut reduce = identity.node(reduce_id).clone();
+        reduce.set_inputs(vec![reduce.inputs()[0]]);
+        reduce
+            .attributes
+            .insert("noop_with_empty_axes".into(), Attribute::Int(1));
+        identity.replace_node(reduce_id, reduce);
+        for (label, mut graph) in [
+            ("escaping sum", escaping),
+            ("non-scalar epsilon", non_scalar),
+            ("axis > 256", long_axis),
+            ("higher-rank epsilon", high_rank),
+            ("identity reduce", identity),
+        ] {
+            let before = graph.num_nodes();
+            CudaL2NormalizeFusion
+                .run(&mut graph, &PassContext::new())
+                .unwrap();
+            assert_eq!(graph.num_nodes(), before, "{label} must stay unfused");
+            assert!(
+                graph
+                    .nodes()
+                    .values()
+                    .all(|n| n.op_type != "LpNormalization"),
+                "{label} must stay unfused"
+            );
+        }
     }
 
     #[test]
@@ -6231,7 +6576,7 @@ mod tests {
         ));
         graph.add_output(out);
 
-        for pass in cuda_optimization_passes(None) {
+        for pass in cuda_optimization_passes(None, None) {
             pass.run(&mut graph, &PassContext::new()).unwrap();
         }
 
@@ -6645,7 +6990,7 @@ mod tests {
         // End-to-end through the registered CUDA passes: the fusion is the last
         // pass and must fire on the eligible chain.
         let mut graph = skip_rms_graph(RMSNORM_FUSION_MIN_HIDDEN, RMSNORM_FUSION_MIN_HIDDEN + 256);
-        for pass in cuda_optimization_passes(None) {
+        for pass in cuda_optimization_passes(None, None) {
             pass.run(&mut graph, &PassContext::new()).unwrap();
         }
         assert!(
@@ -6883,7 +7228,7 @@ mod tests {
         let intermediate = hidden * 2;
         let mut graph = post_attention_swiglu_graph(hidden, intermediate);
 
-        for pass in cuda_optimization_passes(None) {
+        for pass in cuda_optimization_passes(None, None) {
             pass.run(&mut graph, &PassContext::new()).unwrap();
         }
 
@@ -6938,7 +7283,7 @@ mod tests {
         let intermediate = hidden * 2;
         let mut graph = post_attention_swiglu_graph(hidden, intermediate);
 
-        for pass in cuda_optimization_passes(None) {
+        for pass in cuda_optimization_passes(None, None) {
             pass.run(&mut graph, &PassContext::new()).unwrap();
         }
 
@@ -7241,7 +7586,7 @@ mod tests {
         // End-to-end through the registered CUDA passes: the cast-drop pass runs
         // and removes every wrapper, leaving the norm in fp16-native form.
         let (mut graph, ..) = cast_wrapped_skip_norm_graph(128);
-        for pass in cuda_optimization_passes(None) {
+        for pass in cuda_optimization_passes(None, None) {
             pass.run(&mut graph, &PassContext::new()).unwrap();
         }
         assert_eq!(

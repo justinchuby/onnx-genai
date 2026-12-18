@@ -13,15 +13,17 @@
 //! 4. `StandardOpFusion` at `.pt2` import time (`RotaryEmbedding`, `RMSNormalization`, `Swish`,
 //!    and `LinearAttention`) with exact numerical parity against unfused execution
 
+mod common;
+
 use std::io::{Cursor, Write};
 
+use common::native_cpu_session;
 use nxrt_ir::ModelFunctionKey;
 use nxrt_ir::linalg_ops::TORCH_ATEN_DOMAIN;
 use nxrt_loader::{
     encode_model, encode_model_proto, function_inline::inline_functions,
     load_model_bytes_with_weights,
 };
-#[cfg(feature = "session")]
 use nxrt_session::{DevicePreference, InferenceSession, Tensor};
 use onnx_torch_importer::{ImportOptions, import_pt2_bytes};
 use serde_json::{Value, json};
@@ -170,18 +172,12 @@ fn has_op(graph: &nxrt_ir::Graph, domain: &str, op_type: &str) -> bool {
         .any(|(_, n)| n.domain() == domain && n.op_type == op_type)
 }
 
-#[cfg(feature = "session")]
 fn run_cpu(bytes: &[u8], opts: &ImportOptions, feeds: &[(&str, &Tensor)]) -> Vec<Tensor> {
     let prog = import_pt2_bytes(bytes, opts).unwrap();
-    let mut session = prog
-        .into_session_builder()
-        .device(DevicePreference::Cpu)
-        .build()
-        .unwrap();
+    let mut session = native_cpu_session(prog);
     session.run(feeds).unwrap()
 }
 
-#[cfg(feature = "session")]
 fn assert_close(actual: &[f32], expected: &[f32], tol: f32) {
     assert_eq!(
         actual.len(),
@@ -196,7 +192,6 @@ fn assert_close(actual: &[f32], expected: &[f32], tol: f32) {
     }
 }
 
-#[cfg(feature = "session")]
 fn read_i32(t: &Tensor) -> Vec<i32> {
     t.as_bytes()
         .chunks_exact(4)
@@ -204,7 +199,6 @@ fn read_i32(t: &Tensor) -> Vec<i32> {
         .collect()
 }
 
-#[cfg(feature = "session")]
 fn matmul_2d(a: &[f32], m: usize, k: usize, b: &[f32], n: usize) -> Vec<f32> {
     let mut c = vec![0.0f32; m * n];
     for i in 0..m {
@@ -432,7 +426,6 @@ fn pkg_torch_aten_direct_linalg_ops_lower_and_execute() {
         );
     }
 
-    #[cfg(feature = "session")]
     {
         let a_data = [2.0f32, 1.0, 1.0, 4.0, -6.0, 0.0, -2.0, 7.0, 2.0];
         let spd_data = [4.0f32, 2.0, 1.0, 2.0, 5.0, 2.0, 1.0, 2.0, 6.0];
@@ -544,7 +537,6 @@ fn pkg_torch_aten_direct_linalg_ops_lower_and_execute() {
 // 2. Derived linalg ops (slogdet, spectral/nuclear norm, pinv, rank, cond, lstsq)
 // ============================================================================
 
-#[cfg(feature = "session")]
 #[test]
 fn derived_linalg_ops_slogdet_norms_pinv_rank_cond_lstsq() {
     // ScalarType: Long=5, Float=7
@@ -860,7 +852,6 @@ fn portable_model_local_functions_roundtrip_direct_claim_and_inlined_parity() {
         "InlineAll loaded IR graph must contain zero pkg.torch.aten nodes"
     );
 
-    #[cfg(feature = "session")]
     {
         // Path A: load exported .onnx with functions attached -> fast native CPU EP direct claim!
         let mut fast_sess = InferenceSession::builder()
@@ -925,8 +916,6 @@ fn portable_model_local_functions_roundtrip_direct_claim_and_inlined_parity() {
             assert_eq!(read_i32(&port_outs[idx]), read_i32(&fast_outs[idx]));
         }
     }
-    #[cfg(not(feature = "session"))]
-    let _ = (onnx_bytes, inlined_ir, inlined_weights);
 }
 
 // ============================================================================
@@ -1211,7 +1200,6 @@ fn standard_op_fusion_fuses_rope_rmsnorm_swiglu_and_linear_attention_at_import()
         "expected fused opset-29 LinearAttention"
     );
 
-    #[cfg(feature = "session")]
     {
         let unfused_opts = ImportOptions {
             fuse_standard_ops: false,
@@ -1451,7 +1439,6 @@ fn linalg_check_errors_and_full_arity_optional_outputs() {
     assert_eq!(lu_node.output.len(), 3);
     assert_eq!(lu_node.output[2], "");
 
-    #[cfg(feature = "session")]
     {
         let onnx_bytes = encode_model(&prog.to_onnx_model()).unwrap();
         let mut sess = InferenceSession::builder()
@@ -1500,7 +1487,6 @@ fn linalg_solve_broadcast_matrix_rhs_and_left_false_vector_rejection() {
     let prog = import_pt2_bytes(&bytes, &ImportOptions::default()).unwrap();
     assert_eq!(prog.graph.outputs().len(), 1);
 
-    #[cfg(feature = "session")]
     {
         let a = Tensor::from_f32(
             &[2, 3, 3],
@@ -1547,7 +1533,6 @@ fn linalg_solve_broadcast_matrix_rhs_and_left_false_vector_rejection() {
 
 /// Items 5, 6, 13: polymorphic `Float64` portable `FunctionProto`s, ignored triangles (`upper=True`
 /// Cholesky & `NaN`-filled ignored triangle in `solve_triangular`), and empty matrices `[2, 0, 0]`.
-#[cfg(feature = "session")]
 #[test]
 fn portable_functions_float64_ignored_triangles_and_empty_matrices() {
     // Part A: Float64 portable inlined parity + ignored-triangle tests!
@@ -1862,7 +1847,6 @@ fn linalg_derived_edge_cases_hermitian_lstsq_cond_disabled_factors_and_slogdet()
     );
     assert!(import_pt2_bytes(&bad_lstsq, &ImportOptions::default()).is_err());
 
-    #[cfg(feature = "session")]
     {
         let nodes = json!([
             // Item 7: Hermitian matrix_rank & pinv on [[1, 8], [1, 1]] (lower triangle = [[1, 1], [1, 1]], rank 1!)
@@ -2170,7 +2154,6 @@ fn linalg_inside_cond_hoists_model_functions() {
         "linalg_inv FunctionProto must be hoisted from cond branch into root graph.model_functions"
     );
 
-    #[cfg(feature = "session")]
     {
         let onnx_bytes = encode_model(&prog.to_onnx_model()).unwrap();
         let (inlined_ir, inlined_w) = load_model_bytes_with_weights(
@@ -2233,7 +2216,6 @@ fn complex_literal_fx_precision_and_complex_alpha() {
         "ComplexDouble aten.full literal must emit Float64 component storage"
     );
 
-    #[cfg(feature = "session")]
     {
         let z1 = Tensor::from_f32(&[1, 2], &[1.0, 2.0]).unwrap();
         let z2 = Tensor::from_f32(&[1, 2], &[3.0, 4.0]).unwrap();
@@ -2343,7 +2325,6 @@ fn linalg_info_only_dce_real_full_and_cond_nuc_zero() {
     let cond_nuc_prog = import_pt2_bytes(&cond_nuc_bytes, &ImportOptions::default()).unwrap();
     assert_eq!(cond_nuc_prog.graph.outputs().len(), 2);
 
-    #[cfg(feature = "session")]
     {
         // 1. info-only cholesky_ex(check_errors=True): fails on diag(1, 0), returns 0 on SPD.
         let chol_onnx = encode_model(&chol_prog.to_onnx_model()).unwrap();
@@ -2959,7 +2940,6 @@ fn complex64_linalg_direct_and_derived_ops_execute_with_pytorch_parity() {
             .all(|(_, n)| n.attr("complex").and_then(|a| a.as_int()) == Some(1))
     );
 
-    #[cfg(feature = "session")]
     {
         let a_data = [2.0f32, 1.0, 1.0, -0.5, 0.5, 0.25, 3.0, -1.0];
         let a = Tensor::from_f32(&[2, 2, 2], &a_data).unwrap();
@@ -3125,7 +3105,6 @@ fn complex64_linalg_direct_and_derived_ops_execute_with_pytorch_parity() {
 }
 
 /// Complex128 (`ScalarType::ComplexDouble = 11`) linalg ops preserve full Float64 precision.
-#[cfg(feature = "session")]
 #[test]
 fn complex128_linalg_ops_execute_with_f64_precision() {
     let nodes = json!([
@@ -3263,7 +3242,6 @@ fn mixed_real_and_complex_linalg_prunes_conflicting_function_proto_and_roundtrip
     );
 
     let onnx_bytes = encode_model(&prog.to_onnx_model()).unwrap();
-    #[cfg(feature = "session")]
     {
         let mut sess = InferenceSession::builder()
             .model_bytes(onnx_bytes)
@@ -3290,8 +3268,6 @@ fn mixed_real_and_complex_linalg_prunes_conflicting_function_proto_and_roundtrip
         );
         assert_close(&outs[2].to_vec_f32(), &[2.0, 0.0, 0.0, 3.0], 1e-5);
     }
-    #[cfg(not(feature = "session"))]
-    let _ = onnx_bytes;
 }
 
 /// Regression tests for complex linalg edge cases:
@@ -3568,7 +3544,6 @@ fn complex_linalg_precision_empty_scaled_fro_slogdet_and_dce_reconciliation() {
     let c128_prog = import_pt2_bytes(&c128_bytes, &ImportOptions::default()).unwrap();
     assert_eq!(c128_prog.graph.outputs().len(), 3);
 
-    #[cfg(feature = "session")]
     {
         let read_i64 = |t: &Tensor| -> Vec<i64> {
             t.as_bytes()

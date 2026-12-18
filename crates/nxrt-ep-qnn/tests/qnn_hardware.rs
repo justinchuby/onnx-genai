@@ -160,6 +160,38 @@ fn f16_bytes_to_f32_vec(bytes: &[u8]) -> Vec<f32> {
 
 #[test]
 #[ignore = "requires Qualcomm QAIRT QnnHtp.dll + Hexagon NPU hardware"]
+fn htp_real_hardware_broadcasts_a_rank_zero_constant() {
+    let runtime = QnnRuntime::new(QnnConfig::htp().with_library_dir(qnn_lib_dir())).unwrap();
+    let shared = QnnSharedContext::new(runtime).unwrap();
+    let mut graph = Graph::new();
+    graph.ensure_opset_import("", 29);
+    let x = add_val(&mut graph, "x", DataType::Float16, &[2, 3]);
+    let bias = add_f16_init(&mut graph, "bias", &[], &[2.0]);
+    let y = add_val(&mut graph, "y", DataType::Float16, &[2, 3]);
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "Add",
+        vec![Some(x), Some(bias)],
+        vec![y],
+    ));
+    graph.set_inputs(vec![x]);
+    graph.set_outputs(vec![y]);
+
+    let parts = partition_graph(&shared, &graph, None, false)
+        .expect("HTP must claim scalar broadcast without CPU fallback");
+    assert_eq!(parts.len(), 1);
+    let kernel = compile_partition(&shared, &graph, None, &parts[0], "scalar_bias".into()).unwrap();
+    let input = f32_slice_to_f16_bytes(&[-8.0, -2.0, -0.5, 0.0, 0.5, 8.0]);
+    let mut output = [0; 12];
+    kernel.execute_raw(&[&input], &mut [&mut output]).unwrap();
+    assert_eq!(
+        f16_bytes_to_f32_vec(&output),
+        [-6.0, 0.0, 1.5, 2.0, 2.5, 10.0]
+    );
+}
+
+#[test]
+#[ignore = "requires Qualcomm QAIRT QnnHtp.dll + Hexagon NPU hardware"]
 fn htp_real_hardware_fp16_and_cross_session_shared_context() {
     let lib_dir = qnn_lib_dir();
     let cfg = QnnConfig::htp().with_library_dir(&lib_dir).with_htp(|h| {

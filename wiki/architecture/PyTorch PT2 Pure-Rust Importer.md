@@ -25,7 +25,7 @@ updated: 2026-12-16
 
 传统把 PyTorch 模型送入 ONNX 运行时的路径，必须在导出侧挂载 Python 进程与庞大的 PyTorch 运行时依赖，并在导出器内部维护跨多个历史 opset 的分支逻辑。`crates/onnx-torch-importer` 采取了更紧凑的工程边界：
 
-- **纯 Rust、零 `unsafe`、无 Python/`libtorch`**：整个 crate 声明 `#![forbid(unsafe_code)]`，禁用默认 `session` feature（`default-features = false`）时可去掉 `nxrt-session` 与 `clap`，仅保留 5 个工作区依赖（`nxrt-ir`、`nxrt-loader`、`nxrt-shape-inference`、`nxrt-optimizer` 与 `nxrt-metadata`）及 `half`/`serde`/`serde_json`/`thiserror`/`flate2` 等基础纯 Rust 依赖；启用默认 `session` feature 则额外提供 `ImportedProgram::into_session_builder()` 与独立 CLI（`inspect` / `convert` / `run`）。
+- **纯 Rust、零 `unsafe`、无 Python/`libtorch`**：库返回 `Graph`、`WeightStore` 与可选的 `InferenceMetadata`，没有 `nxrt-session` 或 `clap` 生产依赖。独立 CLI（`inspect` / `convert` / `run`）由 `nxrt-cli` 的 `pt2` feature 构建，执行时由 CLI 用导入结果建立会话。参见[构建与用法](../../docs/architecture/TORCH_IMPORTER.md#6-usage)。
 - **单一目标 ONNX IR 14 / Opset 29**：每张导入图固定打标 `ir_version = 14` 与 `ai.onnx` opset 29（与 `nxrt-mobius` 共享 opset 29 目标；后者当前打标 IR 11）。导入器内部不维护多 opset 兼容分支，仓库也不提供向旧版 opset 降级的转换路径（`onnx-std::version::VersionConverter` 遇到更低目标 opset 会返回 `DowngradeUnsupported`）。
 - **确定性与 fail-closed**：拒绝包含 pickle（`use_pickle: true`）、`custom_obj_*` 或 `opaque_obj_*` 的不安全载荷，拒绝未函数化的原地修改算子（`aten.*_`）；顶层图在单次导入中按 `(target, input summary)` 汇总所有不支持算子一次性报错（高阶子图在遇到首个不支持算子时立即返回单条 `UnsupportedOps`）。
 

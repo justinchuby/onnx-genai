@@ -160,12 +160,12 @@ fn provider_names(providers: &[ResolvedEp]) -> String {
 
 fn prune_failed_provider_from_candidates(
     candidates: &mut [ExecutionProviderCandidate],
-    provider_name: &str,
+    failed: &ResolvedEp,
 ) {
     for candidate in candidates {
         candidate
             .providers
-            .retain(|provider| provider.selection.name != provider_name);
+            .retain(|provider| !provider.same_configuration_as(failed));
     }
 }
 
@@ -241,6 +241,55 @@ impl ExecutionProviderStatus {
 pub enum RunPhaseError {
     Setup(OrtError),
     Invoked(OrtError),
+}
+
+struct GraphRunOptions {
+    ptr: NonNull<nxrt_ort_sys::OrtRunOptions>,
+    api: &'static nxrt_ort_sys::OrtApi,
+}
+
+impl GraphRunOptions {
+    fn new(graph_id: i32) -> Result<Self> {
+        let api = crate::error::api()?;
+        let create = api
+            .CreateRunOptions
+            .ok_or(OrtError::ApiUnavailable("CreateRunOptions"))?;
+        let add_entry = api
+            .AddRunConfigEntry
+            .ok_or(OrtError::ApiUnavailable("AddRunConfigEntry"))?;
+        api.ReleaseRunOptions
+            .ok_or(OrtError::ApiUnavailable("ReleaseRunOptions"))?;
+        let mut ptr = std::ptr::null_mut();
+        // SAFETY: ORT fills the out-parameter with a newly owned handle.
+        crate::error::check_status(unsafe { create(&mut ptr) })?;
+        let options = Self {
+            ptr: NonNull::new(ptr).ok_or(OrtError::NullPointer)?,
+            api,
+        };
+        let value = CString::new(graph_id.to_string()).expect("integer has no NUL");
+        // SAFETY: all handles and C strings are live until the call returns.
+        crate::error::check_status(unsafe {
+            add_entry(
+                options.ptr.as_ptr(),
+                c"gpu_graph_id".as_ptr(),
+                value.as_ptr(),
+            )
+        })?;
+        Ok(options)
+    }
+
+    fn ptr_or_null(options: Option<&Self>) -> *const nxrt_ort_sys::OrtRunOptions {
+        options.map_or(std::ptr::null(), |options| options.ptr.as_ptr())
+    }
+}
+
+impl Drop for GraphRunOptions {
+    fn drop(&mut self) {
+        if let Some(release) = self.api.ReleaseRunOptions {
+            // SAFETY: this is the unique owner of the run options handle.
+            unsafe { release(self.ptr.as_ptr()) };
+        }
+    }
 }
 
 impl RunPhaseError {
@@ -339,7 +388,10 @@ fn create_session_with_provider_fallback(
                         reason: reason.clone(),
                     });
                 }
-                prune_failed_provider_from_candidates(&mut candidates[index..], &failed_provider);
+                prune_failed_provider_from_candidates(
+                    &mut candidates[index..],
+                    &candidate_plan.providers[append_error.provider_index],
+                );
                 if candidates[index].providers.is_empty() {
                     index += 1;
                 }
@@ -672,7 +724,7 @@ impl Session {
         })
     }
 
-    /// Run inference with named inputs, returns named outputs.
+    /// Run uncaptured inference with named inputs, returns named outputs.
     pub fn run(&self, inputs: &[(&str, &Value)]) -> Result<Vec<Value>> {
         let _access = self.enter_run("run")?;
         let input_names: Vec<CString> = inputs
@@ -705,13 +757,14 @@ impl Session {
 
         let api = crate::error::api()?;
         let run = api.Run.ok_or(OrtError::ApiUnavailable("Run"))?;
+        let run_options = self.uncaptured_run_options()?;
         // SAFETY: All name arrays contain NUL-terminated strings alive for the
         // call. Input OrtValues are valid borrowed handles. `output_ptrs` is an
         // array of nulls for ORT to fill with newly allocated OrtValues.
         crate::error::check_status(unsafe {
             run(
                 self.ptr.as_ptr(),
-                std::ptr::null(),
+                GraphRunOptions::ptr_or_null(run_options.as_ref()),
                 input_name_ptrs.as_ptr(),
                 input_value_ptrs.as_ptr(),
                 input_value_ptrs.len(),
@@ -731,7 +784,7 @@ impl Session {
             .collect()
     }
 
-    /// Run inference using pre-bound I/O (zero-copy for device tensors).
+    /// Run uncaptured inference using pre-bound I/O.
     pub fn run_with_binding(&self, binding: &IoBinding<'_>) -> Result<()> {
         let _session_access = self.enter_run("run_with_binding")?;
         let _binding_access = binding.enter_run("run_with_binding")?;
@@ -739,11 +792,22 @@ impl Session {
         let run = api
             .RunWithBinding
             .ok_or(OrtError::ApiUnavailable("RunWithBinding"))?;
-        // SAFETY: session and binding are valid ORT handles. A null RunOptions
-        // means "use defaults" per ORT C API.
+        let run_options = self.uncaptured_run_options()?;
+        // SAFETY: session and binding are valid ORT handles. The optional
+        // run options remain live until the call returns.
         crate::error::check_status(unsafe {
-            run(self.ptr.as_ptr(), std::ptr::null(), binding.as_ptr())
+            run(
+                self.ptr.as_ptr(),
+                GraphRunOptions::ptr_or_null(run_options.as_ref()),
+                binding.as_ptr(),
+            )
         })
+    }
+
+    fn uncaptured_run_options(&self) -> Result<Option<GraphRunOptions>> {
+        self.graph_capture
+            .then(|| GraphRunOptions::new(-1))
+            .transpose()
     }
 
     /// Whether this session was created with EP graph capture enabled.
@@ -882,46 +946,17 @@ impl Session {
             .RunWithBinding
             .ok_or(OrtError::ApiUnavailable("RunWithBinding"))
             .map_err(RunPhaseError::Setup)?;
-        let create_opts = api
-            .CreateRunOptions
-            .ok_or(OrtError::ApiUnavailable("CreateRunOptions"))
-            .map_err(RunPhaseError::Setup)?;
-        let add_entry = api
-            .AddRunConfigEntry
-            .ok_or(OrtError::ApiUnavailable("AddRunConfigEntry"))
-            .map_err(RunPhaseError::Setup)?;
-        let release_opts = api
-            .ReleaseRunOptions
-            .ok_or(OrtError::ApiUnavailable("ReleaseRunOptions"))
-            .map_err(RunPhaseError::Setup)?;
-
-        let mut run_options = std::ptr::null_mut();
-        // SAFETY: `run_options` is a valid out-parameter, released below.
-        crate::error::check_status(unsafe { create_opts(&mut run_options) })
-            .map_err(RunPhaseError::Setup)?;
-        let run_options = NonNull::new(run_options)
-            .ok_or(OrtError::NullPointer)
-            .map_err(RunPhaseError::Setup)?;
-
-        let result = (|| {
-            let key = CString::new("gpu_graph_id").expect("literal has no NUL");
-            let value =
-                CString::new(graph_annotation_id.to_string()).expect("integer string has no NUL");
-            // SAFETY: run options handle and NUL-terminated strings are valid.
-            crate::error::check_status(unsafe {
-                add_entry(run_options.as_ptr(), key.as_ptr(), value.as_ptr())
-            })
-            .map_err(RunPhaseError::Setup)?;
-            // SAFETY: session, run options, and binding are valid ORT handles.
-            crate::error::check_status(unsafe {
-                run(self.ptr.as_ptr(), run_options.as_ptr(), binding.as_ptr())
-            })
-            .map_err(RunPhaseError::Invoked)
-        })();
-
-        // SAFETY: `run_options` was created above and is released exactly once.
-        unsafe { release_opts(run_options.as_ptr()) };
-        result
+        let run_options =
+            GraphRunOptions::new(graph_annotation_id).map_err(RunPhaseError::Setup)?;
+        // SAFETY: session, run options, and binding are valid ORT handles.
+        crate::error::check_status(unsafe {
+            run(
+                self.ptr.as_ptr(),
+                run_options.ptr.as_ptr(),
+                binding.as_ptr(),
+            )
+        })
+        .map_err(RunPhaseError::Invoked)
     }
 
     /// Release a previously captured CUDA graph so the next run of the matching
@@ -1187,17 +1222,78 @@ impl Session {
         Ok(false)
     }
 
+    /// Check the initialized session's input placements before using a stable
+    /// binding. ORT can copy a mismatch at BindInput time; refreshing the
+    /// original allocation would then leave the actual bound input stale.
+    pub fn inputs_match_binding_placement<'a>(
+        &self,
+        values: impl IntoIterator<Item = (&'a str, &'a Value)>,
+    ) -> Result<bool> {
+        let _access = self.enter_run("inputs_match_binding_placement")?;
+        let api = crate::error::api()?;
+        let get_required = api
+            .SessionGetMemoryInfoForInputs
+            .ok_or(OrtError::ApiUnavailable("SessionGetMemoryInfoForInputs"))?;
+        let get_device_type = api
+            .MemoryInfoGetDeviceType
+            .ok_or(OrtError::ApiUnavailable("MemoryInfoGetDeviceType"))?;
+        let get_memory_type = api
+            .MemoryInfoGetDeviceMemType
+            .ok_or(OrtError::ApiUnavailable("MemoryInfoGetDeviceMemType"))?;
+        let get_vendor = api
+            .MemoryInfoGetVendorId
+            .ok_or(OrtError::ApiUnavailable("MemoryInfoGetVendorId"))?;
+        let get_id = api
+            .MemoryInfoGetId
+            .ok_or(OrtError::ApiUnavailable("MemoryInfoGetId"))?;
+        let mut required = vec![std::ptr::null(); self.inputs().len()];
+        // SAFETY: the initialized session owns the descriptors, and the array
+        // has exactly one slot per declared input.
+        crate::error::check_status(unsafe {
+            get_required(self.ptr.as_ptr(), required.as_mut_ptr(), required.len())
+        })?;
+        let describe = |info: *const nxrt_ort_sys::OrtMemoryInfo| {
+            let mut device_type = nxrt_ort_sys::OrtMemoryInfoDeviceType_CPU;
+            let mut id = 0;
+            // SAFETY: the caller checked the descriptor is live and non-null
+            // while holding the session or tensor that owns it.
+            unsafe {
+                get_device_type(info, &mut device_type);
+                crate::error::check_status(get_id(info, &mut id))?;
+                Ok::<_, OrtError>((device_type, get_memory_type(info), get_vendor(info), id))
+            }
+        };
+        for (name, value) in values {
+            let index = self.inputs().iter().position(|input| input.name == name).ok_or_else(|| {
+                OrtError::InvalidArgument(format!(
+                    "cannot verify stable binding for unknown input '{name}'; bind a declared session input"
+                ))
+            })?;
+            if required[index].is_null() {
+                return Ok(false);
+            }
+            let actual =
+                crate::value::tensor_memory_info(crate::value::OrtValueExt::as_ptr(value)?)?;
+            if describe(actual)? != describe(required[index])? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     /// Synchronize this session's CUDA device before or after external buffer copies.
     pub fn synchronize_device(&self) -> Result<()> {
-        if !self.is_cuda() {
+        let Some(device_id) = self.cuda_device_id() else {
             return Ok(());
-        }
+        };
         #[cfg(feature = "cuda")]
         {
-            nxrt_model_io::interop::cuda::device_synchronize().map_err(Into::into)
+            let _guard = nxrt_cuda_memory::cudart::DeviceGuard::set(device_id)?;
+            nxrt_cuda_memory::cudart::device_synchronize().map_err(Into::into)
         }
         #[cfg(not(feature = "cuda"))]
         {
+            let _ = device_id;
             Err(OrtError::InvalidArgument(
                 "CUDA session synchronization requested from a build without CUDA support".into(),
             ))

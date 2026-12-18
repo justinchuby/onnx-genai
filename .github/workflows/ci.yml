@@ -327,6 +327,7 @@ jobs:
           -p nxrt-shape-inference
           -p nxrt-optimizer
           -p nxrt-quantization
+          -p nxrt-executor
           -p nxrt-session
           -p nxrt-tracer
           -p nxrt-preprocess
@@ -391,6 +392,13 @@ jobs:
           key: tokenizer-test-fixtures-${{ hashFiles('.github/scripts/tokenizer_test_fixtures.json') }}
       - name: Prepare and verify pinned tokenizer test fixtures
         run: python .github/scripts/prepare_tokenizer_test_fixtures.py
+      - name: Compare tokenizer IDs and decoding on the pinned corpus
+        shell: bash
+        run: |
+          # shellcheck source=scripts/test_step.sh
+          . ./scripts/test_step.sh
+          run_test_step "pinned tokenizer corpus" \
+            cargo test --locked -p nxrt-bench --test tokenizer_corpus -- --ignored
       - name: Test Linux offline crates
         shell: bash
         run: |
@@ -576,12 +584,20 @@ jobs:
         if: ${{ !cancelled() }}
         run: python3 scripts/check_documented_commands.py
 
-      # A documented environment variable that nothing parses produces no error
-      # and no effect, so the mistake survives indefinitely. `device_policy`
-      # went months that way (#678). This makes the gap a CI failure.
-      - name: Check documented environment variables are implemented
+      # Check both directions: documented knobs must exist, and new runtime
+      # readers must declare what they do instead of growing the legacy list.
+      - name: Check environment variable documentation and reader registry
         if: ${{ !cancelled() }}
-        run: python3 .github/scripts/verify_documented_env_vars.py
+        env:
+          ENV_REGISTRY_BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          python3 -m unittest discover -s .github/scripts -p test_env_var_registry.py
+          if [ -n "$ENV_REGISTRY_BASE" ]; then
+            git fetch --no-tags --depth=1 origin "$ENV_REGISTRY_BASE"
+            python3 .github/scripts/verify_documented_env_vars.py --base "$ENV_REGISTRY_BASE"
+          else
+            python3 .github/scripts/verify_documented_env_vars.py
+          fi
 
       # A `#[test]` added to a CUDA target without an ignore runs on every
       # machine that has no GPU. The authoritative check for this is
@@ -633,7 +649,7 @@ jobs:
       #
       # `workspace_test_packages.py verify` now fails if any tested package is
       # linted by nothing, so this list cannot silently fall behind again.
-      # Only the six explicit maintained matcher/tokenizer/template forks may inherit an exact
+      # Only the explicit maintained matcher/template forks may inherit an exact
       # original-source diagnostic. The wrapper first checks the full actual
       # graph, rejects every other warning, and retains literal -D warnings for
       # all non-maintained primaries. No global cap/allow is introduced.
@@ -647,12 +663,12 @@ jobs:
         run: python -m unittest discover -s .github/scripts -p test_prepare_tokenizer_test_fixtures.py
       - name: Check maintained template source and distribution policies
         run: python -m unittest discover -s scripts -p test_minijinja_distribution.py
-      - name: Check maintained matcher, tokenizer and template source provenance
+      - name: Check matcher and template provenance and lint the toktrie adapter strictly
         run: >-
           python .github/scripts/check_maintained_upstream_lints.py -- cargo clippy -j 1
           --locked --all-targets
           -p nxrt-regex-automata -p nxrt-fancy-regex
-          -p nxrt-tokenizers -p nxrt-toktrie-hf-tokenizers
+          -p nxrt-toktrie-hf-tokenizers
           -p nxrt-minijinja -p nxrt-minijinja-contrib
           -- -D warnings
       - name: Run clippy on all offline crates
@@ -993,15 +1009,6 @@ jobs:
         if: runner.os != 'Linux'
         run: cargo build --locked -p nxrt-ep-cpu-plugin --all-features
 
-      # NETWORK SETUP: bounded public upstream fixtures, pinned independently
-      # of Cargo. The following offline tests never fetch tokenizer data.
-      - name: Cache pinned tokenizer test fixtures
-        uses: actions/cache@v6
-        with:
-          path: .cache/tokenizer-test-fixtures
-          key: tokenizer-test-fixtures-${{ hashFiles('.github/scripts/tokenizer_test_fixtures.json') }}
-      - name: Prepare and verify pinned tokenizer test fixtures
-        run: python .github/scripts/prepare_tokenizer_test_fixtures.py
       - name: Test cross-platform offline crates with coverage
         shell: bash
         run: |
@@ -1083,15 +1090,6 @@ jobs:
       # Platform execution is the signal here; coverage for most of these
       # offline crates is already reported by x64/macOS lanes, and ARM64
       # instrumentation owned the critical path.
-      # NETWORK SETUP: bounded public upstream fixtures, pinned independently
-      # of Cargo. The following offline tests never fetch tokenizer data.
-      - name: Cache pinned tokenizer test fixtures
-        uses: actions/cache@v6
-        with:
-          path: .cache/tokenizer-test-fixtures
-          key: tokenizer-test-fixtures-${{ hashFiles('.github/scripts/tokenizer_test_fixtures.json') }}
-      - name: Prepare and verify pinned tokenizer test fixtures
-        run: python .github/scripts/prepare_tokenizer_test_fixtures.py
       - name: Test cross-platform offline crates
         shell: bash
         run: |
@@ -1474,6 +1472,10 @@ jobs:
       - name: Verify CUDA and production feature test inventories
         if: ${{ !cancelled() }}
         run: python .github/scripts/verify_cuda_test_honesty.py
+
+      - name: Check selected executor CUDA test coverage
+        if: ${{ !cancelled() }}
+        run: cargo check --locked -p nxrt-executor --tests --features gpu-tests
 
       # The capture-sync source audit is a static check (it reads kernel sources,
       # touches no device) that the honesty checker deliberately does not police

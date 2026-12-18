@@ -162,11 +162,29 @@ pub(crate) struct Gemma4 {
 }
 
 impl Gemma4 {
-    pub(crate) fn build(
+    /// True when every own-KV Gemma 4 layer stores Float32 caches so the
+    /// standard ONNX `attention_mask` (`Int64 [1, total_tokens]`, binary
+    /// right-padded prefix) can feed fixed-capacity opset-25 `Attention`
+    /// directly without intervening past-cache casts: own layers via
+    /// `Attention(..., attn_mask, past_k, past_v)` with `is_causal = 1` +
+    /// optional `left_window_size`, and KV-shared layers via
+    /// `Attention(q, k, v, None, None, None, nonpad_kv_seqlen)` driven by
+    /// `ReduceSum(attention_mask, axes=[1], keepdims=0)`. Narrow-dtype caches
+    /// keep `PortMode::Bounded` on sliding-window layers instead of expanding
+    /// to full-context append storage.
+    pub(crate) fn supports_attention_mask(&self) -> bool {
+        self.layers.iter().all(|l| {
+            !matches!(l.attn.kv, Gemma4KvSource::Own { .. })
+                || l.attn.cache_dtype == DataType::Float32
+        })
+    }
+
+    pub(crate) fn build_with_inputs(
         &self,
         task: TaskOptions,
         limits: Limits,
         logits_indices_input: Option<&str>,
+        attention_mask_input: Option<&str>,
     ) -> Result<BuiltModel> {
         let context = task.effective_context(self.context);
         let mut graph = GraphBuilder::new(limits);
@@ -188,6 +206,12 @@ impl Gemma4 {
             )?,
         };
         let positions = graph.input("position_ids", DataType::Int64, vec![1.into(), tokens])?;
+        let attention_mask = if let Some(name) = attention_mask_input {
+            let total = graph.symbol("total_tokens")?;
+            Some(graph.input(name, DataType::Int64, vec![1.into(), total])?)
+        } else {
+            None
+        };
         let logits_indices = if let Some(name) = logits_indices_input {
             let rows = graph.symbol("logits_rows")?;
             Some(graph.input(name, DataType::Int64, vec![rows])?)
@@ -195,6 +219,7 @@ impl Gemma4 {
             None
         };
 
+        let fixed_capacity_kv = attention_mask.is_some();
         let mut groups = Vec::new();
         let mut past_caches: Vec<Option<KvValues>> = Vec::with_capacity(self.layers.len());
         let mut group_idx_by_layer: Vec<Option<usize>> = Vec::with_capacity(self.layers.len());
@@ -207,13 +232,14 @@ impl Gemma4 {
                         0,
                         layer.attn.head_width as i64,
                     ];
-                    let mode = |role| match &layer.attn.window {
-                        Some(window) => PortMode::Bounded {
+                    let use_append = fixed_capacity_kv || layer.attn.window.is_none();
+                    let mode = |role| match (&layer.attn.window, use_append) {
+                        (Some(window), false) => PortMode::Bounded {
                             axis: 2,
                             name: "local_past_tokens",
                             max: window.width().min(context),
                         },
-                        None => PortMode::Append { max: context, role },
+                        _ => PortMode::Append { max: context, role },
                     };
                     let (key, k_meta) = port(
                         &mut graph,
@@ -235,7 +261,7 @@ impl Gemma4 {
                     groups.push(group(
                         format!("gemma4.{i}.kv"),
                         vec![k_meta, v_meta],
-                        layer.attn.window.is_none(),
+                        use_append,
                     ));
                     group_idx_by_layer.push(Some(g_idx));
                     past_caches.push(Some(KvValues { key, value }));
@@ -248,6 +274,29 @@ impl Gemma4 {
         }
 
         let mut op = graph.ops();
+        let has_shared_kv = self
+            .layers
+            .iter()
+            .any(|l| matches!(l.attn.kv, Gemma4KvSource::Shared { .. }));
+        let attn_mask_4d = if let Some(mask) = &attention_mask {
+            let bool_mask = op.cast(mask, DataType::Bool)?;
+            Some(op.onnx(
+                "Unsqueeze",
+                &[Input::Value(&bool_mask), Input::Ints(&[1, 2])],
+                &[],
+            )?)
+        } else {
+            None
+        };
+        let valid_len_1d = if let (Some(mask), true) = (&attention_mask, has_shared_kv) {
+            Some(op.onnx(
+                "ReduceSum",
+                &[Input::Value(mask), Input::Ints(&[1])],
+                &[("keepdims", Attribute::Int(0))],
+            )?)
+        } else {
+            None
+        };
         let mut hidden = match task.sequence_source {
             SequenceInputKind::TokenIds => {
                 let raw = op.with_scope("model/embed_tokens", |op| {
@@ -358,8 +407,14 @@ impl Gemma4 {
                                         scale: Some(1.0),
                                         softcap: None,
                                         sinks: None,
-                                        mask: CausalAttentionMask::AppendOrder {
-                                            window: a.window.as_ref(),
+                                        mask: match attn_mask_4d.as_ref() {
+                                            Some(mask) => CausalAttentionMask::AppendOrderMasked {
+                                                mask,
+                                                window: a.window.as_ref(),
+                                            },
+                                            None => CausalAttentionMask::AppendOrder {
+                                                window: a.window.as_ref(),
+                                            },
                                         },
                                     },
                                 )?;
@@ -398,25 +453,51 @@ impl Gemma4 {
                                 } else {
                                     src.value.clone()
                                 };
-                                let mask = shared_kv_causal_mask(
-                                    op,
-                                    &q_4d,
-                                    &k_4d,
-                                    a.window.as_ref().map(SlidingWindowMask::width),
-                                )?;
-                                let ctx_4d = op.onnx(
-                                    "Attention",
-                                    &[
-                                        (&q_4d).into(),
-                                        (&k_4d).into(),
-                                        (&v_4d).into(),
-                                        (&mask).into(),
-                                    ],
-                                    &[
-                                        ("is_causal", Attribute::Int(0)),
+                                let ctx_4d = if let Some(valid_len) = valid_len_1d.as_ref() {
+                                    let mut attrs = vec![
+                                        ("is_causal", Attribute::Int(1)),
                                         ("scale", Attribute::Float(1.0)),
-                                    ],
-                                )?;
+                                    ];
+                                    if let Some(window) = &a.window {
+                                        attrs.push((
+                                            "left_window_size",
+                                            Attribute::Int((window.width() - 1) as i64),
+                                        ));
+                                    }
+                                    op.onnx(
+                                        "Attention",
+                                        &[
+                                            (&q_4d).into(),
+                                            (&k_4d).into(),
+                                            (&v_4d).into(),
+                                            Input::Missing,
+                                            Input::Missing,
+                                            Input::Missing,
+                                            valid_len.into(),
+                                        ],
+                                        &attrs,
+                                    )?
+                                } else {
+                                    let mask = shared_kv_causal_mask(
+                                        op,
+                                        &q_4d,
+                                        &k_4d,
+                                        a.window.as_ref().map(SlidingWindowMask::width),
+                                    )?;
+                                    op.onnx(
+                                        "Attention",
+                                        &[
+                                            (&q_4d).into(),
+                                            (&k_4d).into(),
+                                            (&v_4d).into(),
+                                            (&mask).into(),
+                                        ],
+                                        &[
+                                            ("is_causal", Attribute::Int(0)),
+                                            ("scale", Attribute::Float(1.0)),
+                                        ],
+                                    )?
+                                };
                                 let ctx_bthd = op.transpose(&ctx_4d, &[0, 2, 1, 3])?;
                                 let context = op.reshape_to(&ctx_bthd, &[0, 0, -1])?;
                                 let out = op.with_scope("o_proj", |op| a.out.forward(op, context))?;
@@ -502,13 +583,12 @@ impl Gemma4 {
                     // this forward pass, then bound SWA layers to their sliding window for
                     // persistent state output (e.g. 1024 tokens vs 32K context).
                     shared_kv_bank[il] = Some(kv.clone());
-                    let (present_k, present_v) = if let Some(window) = &layer.attn.window {
-                        (
+                    let (present_k, present_v) = match (&layer.attn.window, fixed_capacity_kv) {
+                        (Some(window), false) => (
                             window.retain_cache(op, &kv.key)?,
                             window.retain_cache(op, &kv.value)?,
-                        )
-                    } else {
-                        (kv.key, kv.value)
+                        ),
+                        _ => (kv.key, kv.value),
                     };
                     let state_group = &groups[g_idx];
                     presents.push((state_group.ports[0].clone(), present_k));
@@ -556,6 +636,7 @@ impl Gemma4 {
             .cloned()
             .partition(|p| p.role.is_some());
         let mut decoder = head_major_decoder_abi(task.sequence_source, &kv);
+        decoder.attention_mask_input = attention_mask_input.map(str::to_owned);
         decoder.logits_indices_input = logits_indices_input.map(str::to_owned);
         decoder.state_groups = groups;
         if !bounded.is_empty() {

@@ -1,9 +1,6 @@
 #[cfg(feature = "native-backend")]
 mod discovery;
-mod factor_storage;
 mod gguf;
-#[cfg(feature = "native-backend")]
-mod header_source;
 #[cfg(feature = "native-backend")]
 mod json_inventory;
 mod peft;
@@ -23,7 +20,7 @@ use nxrt_metadata::{
     AdapterArtifact, AdapterScaleEncoding, AdapterServiceContract, AdapterWeightArtifact,
     AdapterWeightFormat,
 };
-use nxrt_model_io::Value;
+use nxrt_model_io::{ScalarFactorStorage, Value};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, VecDeque};
@@ -60,12 +57,11 @@ fn portable_source_refusal(
     artifact: &AdapterArtifact,
     weight: &AdapterWeightArtifact,
 ) -> Option<&'static str> {
-    use factor_storage::FactorStorage;
-    let Some(storage) = FactorStorage::parse(&artifact.dtype) else {
+    let Some(storage) = ScalarFactorStorage::parse(&artifact.dtype) else {
         return Some("saved factor dtype requires F32, F16 or BF16 storage");
     };
     match weight.format {
-        AdapterWeightFormat::Json if matches!(storage, FactorStorage::F32) => None,
+        AdapterWeightFormat::Json if matches!(storage, ScalarFactorStorage::F32) => None,
         AdapterWeightFormat::Json => Some(
             "JSON adapter normalization requires float32; declare F32 JSON or a typed saved PEFT/GGUF source",
         ),
@@ -642,7 +638,7 @@ impl AdapterCache {
                         .context("PEFT cache requires host-memory authority")?;
                     let configuration = peft::configuration(root, weight, authority)?;
                     anyhow::ensure!(
-                        content_digest(configuration.bytes()) == expected,
+                        configuration.digest() == expected,
                         "PEFT adapter {name:?} configuration changed after loading; restore its immutable config or reload the package with a new adapter version before selecting it"
                     );
                 }
@@ -1012,15 +1008,21 @@ fn load_adapter(
         "adapter artifact '{}' changed size while loading; replace model artifacts atomically between loads",
         path.display()
     );
+    #[cfg(feature = "native-backend")]
+    let source_header_digest;
     let (mut bundles, source_identity) = match weight.format {
         AdapterWeightFormat::Json => {
             let bundle: JsonBundle = serde_json::from_slice(&bytes).with_context(|| {
                 format!("adapter artifact '{}' is invalid JSON", path.display())
             })?;
+            #[cfg(feature = "native-backend")]
+            {
+                source_header_digest = Some(content_digest(&bytes));
+            }
             (bundle.targets, AdapterSourceIdentity::Json)
         }
         AdapterWeightFormat::HfPeft => {
-            let (targets, identity) = peft::load(
+            let loaded = peft::load(
                 root,
                 weight,
                 artifact,
@@ -1029,12 +1031,23 @@ fn load_adapter(
                 &bytes,
                 authority,
             )?;
-            (targets, AdapterSourceIdentity::PeftConfig(identity))
+            #[cfg(feature = "native-backend")]
+            {
+                source_header_digest = Some(loaded.header_digest);
+            }
+            (
+                loaded.targets,
+                AdapterSourceIdentity::PeftConfig(loaded.config_digest),
+            )
         }
         AdapterWeightFormat::Gguf => {
-            let targets = gguf::load(artifact, bindings, &geometry_index, weight, &bytes)?;
+            let loaded = gguf::load(artifact, bindings, &geometry_index, weight, &bytes)?;
+            #[cfg(feature = "native-backend")]
+            {
+                source_header_digest = Some(loaded.header_digest);
+            }
             (
-                targets,
+                loaded.targets,
                 AdapterSourceIdentity::GgufContainer(gguf::ContainerIdentity {
                     digest: content_digest(&bytes),
                     bytes: bytes.len() as u64,
@@ -1128,27 +1141,6 @@ fn load_adapter(
                 b,
             });
     }
-    #[cfg(feature = "native-backend")]
-    let source_header_digest = if weight.format == AdapterWeightFormat::HfPeft {
-        let prefix: [u8; 8] = bytes
-            .get(..8)
-            .context("PEFT loaded source has no header length")?
-            .try_into()?;
-        let end = usize::try_from(u64::from_le_bytes(prefix))?
-            .checked_add(8)
-            .context("PEFT loaded header length overflow")?;
-        Some(content_digest(
-            bytes
-                .get(..end)
-                .context("PEFT loaded header exceeds source length")?,
-        ))
-    } else if weight.format == AdapterWeightFormat::Gguf {
-        Some(header_source::digest(&bytes)?)
-    } else if weight.format == AdapterWeightFormat::Json {
-        Some(content_digest(&bytes))
-    } else {
-        None
-    };
     Ok(LoadedAdapter {
         targets,
         _lease: lease,

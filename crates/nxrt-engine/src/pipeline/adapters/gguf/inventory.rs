@@ -1,53 +1,24 @@
-//! Header-only discovery uses canonical GGUF logical dimensions and exact
-//! saved parameter prefixes. Packed storage is a format fact, not a target map.
-use super::super::{
-    header_source::HeaderSource,
-    source_inventory::{SourceFactor, SourceFactors},
+//! Fund ordinary saved source descriptors without authorizing a model target.
+use super::super::source_inventory::{SourceFactor, SourceFactors};
+use super::{Holder, MemoryGovernor, inspect_header};
+use anyhow::{Context, ensure};
+use nxrt_metadata::{
+    AdapterArtifact, AdapterScaleEncoding, AdapterWeightArtifact, AdapterWeightFormat,
 };
-use super::*;
-use nxrt_loader::{GgufIndex, GgufTensorMetadata};
-use nxrt_metadata::{AdapterFactorStoragePair, AdapterWeightFormat};
-use std::sync::Arc;
+use nxrt_model_io::gguf_lora::Header;
+use std::{path::Path, sync::Arc};
 
 pub(crate) struct GgufSourceInventory {
     pub(crate) factors: SourceFactors,
     pub(crate) header_digest: [u8; 32],
 }
-fn encoding(value: &GgufTensorMetadata) -> anyhow::Result<AdapterFactorStorage> {
-    use nxrt_ir::DataType;
-    let result = match (value.storage.dtype, value.packed_format) {
-        (DataType::Float32, None) => AdapterFactorStorage::Float32,
-        (DataType::Float16, None) => AdapterFactorStorage::Float16,
-        (DataType::BFloat16, None) => AdapterFactorStorage::Bfloat16,
-        (DataType::Uint8, Some("gguf:q4_0")) => AdapterFactorStorage::GgufQ4_0,
-        (DataType::Uint8, Some("gguf:q4_1")) => AdapterFactorStorage::GgufQ4_1,
-        (DataType::Uint8, Some("gguf:q5_0")) => AdapterFactorStorage::GgufQ5_0,
-        (DataType::Uint8, Some("gguf:q5_1")) => AdapterFactorStorage::GgufQ5_1,
-        (DataType::Uint8, Some("gguf:q8_0")) => AdapterFactorStorage::GgufQ8_0,
-        (DataType::Uint8, Some("gguf:q2_k")) => AdapterFactorStorage::GgufQ2K,
-        (DataType::Uint8, Some("gguf:q3_k")) => AdapterFactorStorage::GgufQ3K,
-        (DataType::Uint8, Some("gguf:q4_k")) => AdapterFactorStorage::GgufQ4K,
-        (DataType::Uint8, Some("gguf:q5_k")) => AdapterFactorStorage::GgufQ5K,
-        (DataType::Uint8, Some("gguf:q6_k")) => AdapterFactorStorage::GgufQ6K,
-        (dtype, packing) => anyhow::bail!(
-            "GGUF LoRA saved storage {dtype:?}/{packing:?} has no implemented ordinary factor decoder; re-export supported scalar or GGML packed factors"
-        ),
-    };
-    Ok(result)
-}
-fn shape(value: &GgufTensorMetadata) -> &[usize] {
-    value
-        .decoded_shape
-        .as_deref()
-        .unwrap_or(&value.storage.shape)
-}
 fn discover(
-    index: &GgufIndex<'_>,
+    header: &Header<'_>,
     artifact: &AdapterArtifact,
     weight: &AdapterWeightArtifact,
     authority: &dyn MemoryGovernor,
 ) -> anyhow::Result<SourceFactors> {
-    let alpha = validate_metadata(&index.metadata, artifact, weight)?;
+    let alpha = header.alpha(&weight.scale_encoding)?;
     if let Some(alpha) = alpha
         && weight.scale_encoding == AdapterScaleEncoding::AlphaOverRank
     {
@@ -59,65 +30,24 @@ fn discover(
             artifact.alpha
         );
     }
-    let bytes = index
-        .tensors
-        .iter()
-        .try_fold(0usize, |total, (name, _)| {
-            name.len()
-                .checked_mul(2)
-                .and_then(|n| {
-                    n.checked_add(
-                        4 * std::mem::size_of::<usize>() + std::mem::size_of::<SourceFactor>(),
-                    )
-                })
-                .and_then(|n| total.checked_add(n))
-        })
-        .context("GGUF discovered source descriptor byte budget overflow")?;
+    let (capacity, bytes) = header
+        .inventory_budget(4 * std::mem::size_of::<usize>() + std::mem::size_of::<SourceFactor>())?;
     let lease = authority.reserve(nxrt_memory_api::Tier::Host, u64::try_from(bytes)?, Holder::CpuDerivedWeights.role(), Holder::CpuDerivedWeights.id()).context("admit GGUF source descriptors before deriving factor pairs; release Host owners or increase the Host budget")?;
     let mut entries = Vec::new();
     entries
-        .try_reserve_exact(index.tensors.len() / 2)
+        .try_reserve_exact(capacity)
         .context("allocate admitted GGUF discovered pairs")?;
-    let mut paired = 0usize;
-    for (name, a) in &index.tensors {
-        let Some(prefix) = name.strip_suffix(".lora_a") else {
-            continue;
-        };
-        ensure!(
-            !prefix.is_empty(),
-            "GGUF factor {name:?} has an empty saved parameter prefix; export exact named linear factors"
-        );
-        let b_name = format!("{prefix}.lora_b");
-        let b = index.tensors.get(&b_name).with_context(|| format!("GGUF factor {name:?} has no paired {b_name:?}; export complete ordinary linear factors"))?;
-        let a_shape = shape(a);
-        let b_shape = shape(b);
-        ensure!(
-            a_shape.len() == 2
-                && b_shape.len() == 2
-                && a_shape.iter().chain(b_shape).all(|n| *n > 0)
-                && a_shape[0] == b_shape[1],
-            "GGUF source {prefix:?} shapes {a_shape:?}/{b_shape:?} do not prove ordinary [rank,input]/[output,rank]; fused, embedding or composite factors require an explicit implemented contract"
-        );
+    header.for_each_pair(|pair| {
         entries.push(SourceFactor {
-            prefix: Arc::from(prefix),
-            source_parameter: Arc::from(prefix),
-            input_features: a_shape[1],
-            output_features: b_shape[0],
-            rank: a_shape[0],
+            prefix: Arc::from(pair.prefix),
+            source_parameter: Arc::from(pair.prefix),
+            input_features: pair.input_features,
+            output_features: pair.output_features,
+            rank: pair.rank,
             alpha: alpha.unwrap_or(artifact.alpha),
-            factor_storage: Some(AdapterFactorStoragePair {
-                a: encoding(a)?,
-                b: encoding(b)?,
-            }),
+            factor_storage: Some(pair.storage),
         });
-        paired = paired
-            .checked_add(2)
-            .context("GGUF discovered pair count overflow")?;
-    }
-    ensure!(
-        !entries.is_empty() && paired == index.tensors.len(),
-        "GGUF LoRA discovery requires only complete exact .lora_a/.lora_b ordinary linear pairs; unknown, embedding and composite tensors cannot be silently ignored"
-    );
+    })?;
     Ok(SourceFactors {
         entries,
         _lease: lease,
@@ -149,30 +79,19 @@ pub(crate) fn inspect_source(
     );
     let file = std::fs::File::open(&path)
         .with_context(|| format!("open GGUF discovery source {}", path.display()))?;
-    let mut source =
-        HeaderSource::new(file, authority).context("create funded GGUF header source")?;
-    nxrt_loader::scan_gguf_header(&mut source)
-        .context("read only admitted GGUF header; no payload target is authorized yet")?;
-    let header_digest = super::super::content_digest(source.bytes());
-    let bytes = source
-        .bytes()
-        .len()
-        .checked_mul(16)
-        .context("GGUF header index budget overflow")?;
-    let _parse_lease = authority
-        .reserve(
-            nxrt_memory_api::Tier::Host,
-            u64::try_from(bytes)?,
-            Holder::CpuDerivedWeights.role(),
-            Holder::CpuDerivedWeights.id(),
+    inspect_header(file, authority, |header| {
+        Ok(GgufSourceInventory {
+            factors: discover(&header, artifact, weight, authority)?,
+            header_digest: super::super::content_digest(header.prefix()),
+        })
+    })
+    .with_context(|| {
+        format!(
+            "inspect GGUF discovery source {} for {}@{}",
+            path.display(),
+            artifact.identity,
+            artifact.version
         )
-        .context("admit GGUF metadata index before parsing header descriptors")?;
-    let index = nxrt_loader::gguf_index(source.bytes(), source.file_len())
-        .context("validate GGUF header and actual opened payload ranges")?;
-    let factors = discover(&index, artifact, weight, authority)?;
-    Ok(GgufSourceInventory {
-        factors,
-        header_digest,
     })
 }
 
@@ -181,11 +100,13 @@ mod tests {
     use super::*;
     use nxrt_memory_api::Tier;
     use nxrt_memory_governor::{LeaseLedger, LedgerGovernor};
+    use nxrt_metadata::AdapterFactorStorage;
+    use nxrt_model_io::{ScalarFactorStorage, gguf_lora::Source};
     fn string(bytes: &mut Vec<u8>, value: &str) {
         bytes.extend_from_slice(&(value.len() as u64).to_le_bytes());
         bytes.extend_from_slice(value.as_bytes());
     }
-    fn fixture(packed: bool, extra: bool) -> Vec<u8> {
+    fn fixture(packed: bool, extra: bool) -> (Vec<u8>, usize) {
         let mut bytes = b"GGUF".to_vec();
         bytes.extend_from_slice(&3u32.to_le_bytes());
         bytes.extend_from_slice(&2u64.to_le_bytes());
@@ -228,9 +149,10 @@ mod tests {
             bytes.extend_from_slice(&kind.to_le_bytes());
             bytes.extend_from_slice(&offset.to_le_bytes());
         }
-        let base = bytes.len().next_multiple_of(32);
+        let header_len = bytes.len();
+        let base = header_len.next_multiple_of(32);
         bytes.resize(base + if packed { 76 } else { 44 }, 0);
-        bytes
+        (bytes, header_len)
     }
     fn artifact() -> AdapterArtifact {
         AdapterArtifact {
@@ -256,14 +178,21 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let artifact = artifact();
         for packed in [false, true] {
-            let bytes = fixture(packed, false);
+            let (bytes, header_len) = fixture(packed, false);
             std::fs::write(root.path().join("adapter.gguf"), &bytes).unwrap();
             let books = LedgerGovernor::new(LeaseLedger::new(0, 1 << 20, 0));
             let found =
                 inspect_source(root.path(), &artifact.weights[0], &artifact, &books).unwrap();
+            let materialized = Source::from_bytes(
+                &bytes,
+                &AdapterScaleEncoding::AlphaOverRank,
+                ScalarFactorStorage::F32,
+            )
+            .unwrap();
+            assert_eq!(materialized.header_prefix(), &bytes[..header_len]);
             assert_eq!(
                 found.header_digest,
-                super::super::super::header_source::digest(&bytes).unwrap()
+                super::super::super::content_digest(materialized.header_prefix())
             );
             let factor = &found.factors.entries[0];
             assert_eq!(factor.prefix.as_ref(), "literal.parameter");
@@ -297,7 +226,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let artifact = artifact();
         let path = root.path().join("adapter.gguf");
-        std::fs::write(&path, fixture(true, false)).unwrap();
+        std::fs::write(&path, fixture(true, false).0).unwrap();
         std::fs::OpenOptions::new()
             .write(true)
             .open(&path)
@@ -312,7 +241,7 @@ mod tests {
         let books = LedgerGovernor::new(LeaseLedger::new(0, 32, 0));
         assert!(inspect_source(root.path(), &artifact.weights[0], &artifact, &books).is_err());
         assert_eq!(books.used(Tier::Host), 0);
-        std::fs::write(&path, fixture(false, true)).unwrap();
+        std::fs::write(&path, fixture(false, true).0).unwrap();
         let books = LedgerGovernor::new(LeaseLedger::new(0, 64 << 10, 0));
         let error = match inspect_source(root.path(), &artifact.weights[0], &artifact, &books) {
             Err(e) => format!("{e:#}"),

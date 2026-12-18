@@ -45,8 +45,10 @@ impl<'de> Deserialize<'de> for Header {
     }
 }
 
-fn header_length(prefix: &[u8]) -> Result<usize, String> {
-    let prefix: [u8; 8] = prefix
+pub(super) fn header_end(bytes: &[u8]) -> Result<usize, String> {
+    let prefix: [u8; 8] = bytes
+        .get(..8)
+        .ok_or("truncated SafeTensors length prefix")?
         .try_into()
         .map_err(|_| "truncated SafeTensors length prefix")?;
     let len = usize::try_from(u64::from_le_bytes(prefix))
@@ -54,18 +56,15 @@ fn header_length(prefix: &[u8]) -> Result<usize, String> {
     if len > 100_000_000 {
         return Err("SafeTensors header exceeds the 100 MB format limit".into());
     }
-    Ok(len)
+    Ok(8 + len)
 }
 
 pub(super) fn parse(data: &[u8]) -> Result<Entries, String> {
-    let (prefix, rest) = data
-        .split_at_checked(8)
-        .ok_or("truncated SafeTensors length prefix")?;
-    let len = header_length(prefix)?;
-    let (header, payload) = rest
-        .split_at_checked(len)
+    let end = header_end(data)?;
+    let (prefix_and_header, payload) = data
+        .split_at_checked(end)
         .ok_or("truncated SafeTensors header")?;
-    parse_header(header, payload.len(), 8 + len)
+    parse_header(&prefix_and_header[8..], payload.len(), end)
 }
 
 /// The same canonical validation as `parse`, without borrowing/reading payload.
@@ -73,11 +72,8 @@ pub(super) fn parse(data: &[u8]) -> Result<Entries, String> {
 /// obtained by the caller from its opened file. This is metadata, not a payload
 /// owner or permission to read offsets from a different/mutated container.
 pub(super) fn index(prefix_and_header: &[u8], file_len: u64) -> Result<Entries, String> {
-    let (prefix, header) = prefix_and_header
-        .split_at_checked(8)
-        .ok_or("truncated SafeTensors length prefix")?;
-    let len = header_length(prefix)?;
-    if len != header.len() {
+    let end = header_end(prefix_and_header)?;
+    if end != prefix_and_header.len() {
         return Err(
             "SafeTensors index must contain exactly its length prefix and complete header".into(),
         );
@@ -87,7 +83,7 @@ pub(super) fn index(prefix_and_header: &[u8], file_len: u64) -> Result<Entries, 
     let payload_len = file_len
         .checked_sub(prefix_and_header.len())
         .ok_or("SafeTensors declared file length is shorter than its header")?;
-    parse_header(header, payload_len, prefix_and_header.len())
+    parse_header(&prefix_and_header[8..], payload_len, end)
 }
 
 fn parse_header(

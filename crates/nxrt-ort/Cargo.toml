@@ -10,9 +10,8 @@ categories = ["api-bindings", "science"]
 
 [features]
 default = ["cuda-13000"]
-# `cuda` pulls in `libloading` so the shared-KV grow path can dynamically load
-# cudart and issue device-to-device copies (see `src/cuda_rt.rs`). It is not
-# linked at build time, keeping non-CUDA builds free of a CUDA toolkit.
+# `cuda` enables dynamically loaded CUDA runtime memory operations for
+# capture inputs and growing device KV. No CUDA toolkit is needed at build time.
 #
 # `cuda` also pulls in cudarc (driver + NVRTC, dynamically loaded — no build-time
 # CUDA toolkit) so the captured greedy decode can keep logits on-device and run
@@ -23,10 +22,9 @@ default = ["cuda-13000"]
 # features and enable exactly one `cuda-*` feature alongside `cuda`; cudarc's
 # generated bindings cannot compile with multiple CUDA-version features active.
 cuda = [
-    "nxrt-model-io/cuda",
+    "nxrt-cuda-memory/cudart",
     "dep:libloading",
     "dep:cudarc",
-    "dep:nxrt-cuda-memory",
 ]
 # Weak passthroughs keep selecting a CUDA API version from activating the
 # optional cudarc dependency unless `cuda` is also enabled.
@@ -52,7 +50,7 @@ nxrt-model-io = { workspace = true }
 nxrt-memory-api = { workspace = true }
 half = { workspace = true, features = ["use-intrinsics"] }
 nxrt-memory-governor = { workspace = true }
-nxrt-cuda-memory = { path = "../nxrt-cuda-memory", version = "=0.1.0-dev.6", optional = true, default-features = false }
+nxrt-cuda-memory = { path = "../nxrt-cuda-memory", version = "=0.1.0-dev.8", optional = true, default-features = false }
 libloading = { workspace = true, optional = true }
 # Only compiled under the `cuda` feature. `dynamic-loading` dlopen's the driver
 # (nvcuda) and NVRTC at runtime, so `cargo build` needs no CUDA toolkit. We use

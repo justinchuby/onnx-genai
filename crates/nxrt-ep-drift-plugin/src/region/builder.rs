@@ -551,7 +551,12 @@ impl<'a> Builder<'a> {
         })
     }
 
-    fn dynamic_matmul(&mut self, left: Value, right: Value, output: Shape) -> Result<Value> {
+    pub(crate) fn dynamic_matmul(
+        &mut self,
+        left: Value,
+        right: Value,
+        output: Shape,
+    ) -> Result<Value> {
         if left.shape[2] == 1 && self.api.supports_subgroup() {
             let grid = [32, output[1], (output[3] - 1) / 4 + 1];
             return self.subgroup_shader(

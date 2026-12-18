@@ -13,9 +13,11 @@ import tarfile
 import tomllib
 from types import MappingProxyType
 
+# Only forks whose original sources compile against the current dependency graph
+# can inherit diagnostics. The toktrie adapter now uses nxrt-model-io and goes
+# through strict Clippy like other workspace code.
 PACKAGES = (
     "nxrt-regex-automata", "nxrt-fancy-regex",
-    "nxrt-tokenizers", "nxrt-toktrie-hf-tokenizers",
     "nxrt-minijinja", "nxrt-minijinja-contrib",
 )
 
@@ -259,7 +261,7 @@ def diagnostic_signature(message, locate, mapping, contexts):
 
 class Comparison:
     def __init__(self, current, original, sources, helper):
-        require(set(sources) <= set(PACKAGES), "source authority includes an unlisted maintained package; only the six explicit maintained identities may inherit original diagnostics")
+        require(set(sources) <= set(PACKAGES), "source authority includes an unlisted maintained package; only the explicit maintained identities may inherit original diagnostics")
         self.current = current.resolve()
         for package, info in sources.items():
             require(set(info) <= {"archive", "archive_sha256", "original_files"}, f"{package}: transformed/unknown source authority fields are forbidden")

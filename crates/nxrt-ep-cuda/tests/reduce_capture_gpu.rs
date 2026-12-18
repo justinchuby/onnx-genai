@@ -873,7 +873,9 @@ fn failed_reduce_call_preserves_capture_signature_resources_through_drop_rewarm_
     let ep = require_cuda();
     let runtime = ep.runtime();
     let dtype = DataType::Float16;
-    let axes_values = [1i64];
+    // Reduced axes split by a kept axis keep the offset-table route (a single
+    // contiguous reduced run is addressed affinely with no table owner).
+    let axes_values = [0i64, 2];
     let axes = ep
         .allocate(std::mem::size_of_val(&axes_values), 256)
         .expect("allocate axes");
@@ -883,8 +885,8 @@ fn failed_reduce_call_preserves_capture_signature_resources_through_drop_rewarm_
             .unwrap();
     }
 
-    let a_in = [4usize, 8];
-    let a_out = [4usize, 1];
+    let a_in = [2usize, 4, 4];
+    let a_out = [1usize, 4, 1];
     let a_values = varied(32, 0.25);
     let a_data = ep.allocate(32 * 2, 256).expect("allocate A data");
     let mut a_eager = ep.allocate(4 * 2, 256).expect("allocate A eager");
@@ -894,7 +896,7 @@ fn failed_reduce_call_preserves_capture_signature_resources_through_drop_rewarm_
             .htod(&encode(&a_values, dtype), cuptr(a_data.as_ptr()))
             .unwrap();
     }
-    let kernel_a = reduce_kernel(&ep, "ReduceSum", dtype, &a_in, 1, true, &a_out);
+    let kernel_a = reduce_kernel(&ep, "ReduceSum", dtype, &a_in, 2, true, &a_out);
     let mut workspace_a = None;
     execute_reduce(
         &ep,
@@ -903,7 +905,7 @@ fn failed_reduce_call_preserves_capture_signature_resources_through_drop_rewarm_
         &a_data,
         &a_in,
         &axes,
-        1,
+        2,
         &mut a_eager,
         &a_out,
         &mut workspace_a,
@@ -948,7 +950,7 @@ fn failed_reduce_call_preserves_capture_signature_resources_through_drop_rewarm_
         &a_data,
         &a_in,
         &axes,
-        1,
+        2,
         &mut a_captured,
         &a_out,
         &mut workspace_a,
@@ -971,8 +973,8 @@ fn failed_reduce_call_preserves_capture_signature_resources_through_drop_rewarm_
         "dropping A's kernel must not free metadata retained by its graph"
     );
 
-    let b_in = [2usize, 16];
-    let b_out = [2usize, 1];
+    let b_in = [2usize, 2, 8];
+    let b_out = [1usize, 2, 1];
     let b_values = varied(32, 1.75);
     let b_data = ep.allocate(32 * 2, 256).expect("allocate B data");
     let mut b_output = ep.allocate(2 * 2, 256).expect("allocate B output");
@@ -981,7 +983,7 @@ fn failed_reduce_call_preserves_capture_signature_resources_through_drop_rewarm_
             .htod(&encode(&b_values, dtype), cuptr(b_data.as_ptr()))
             .unwrap();
     }
-    let kernel_b = reduce_kernel(&ep, "ReduceSum", dtype, &b_in, 1, true, &b_out);
+    let kernel_b = reduce_kernel(&ep, "ReduceSum", dtype, &b_in, 2, true, &b_out);
     let mut workspace_b = None;
     execute_reduce(
         &ep,
@@ -990,7 +992,7 @@ fn failed_reduce_call_preserves_capture_signature_resources_through_drop_rewarm_
         &b_data,
         &b_in,
         &axes,
-        1,
+        2,
         &mut b_output,
         &b_out,
         &mut workspace_b,
@@ -1000,7 +1002,11 @@ fn failed_reduce_call_preserves_capture_signature_resources_through_drop_rewarm_
         .iter()
         .map(|resource| resource.identity())
         .collect::<Vec<_>>();
-    assert_eq!(b_ids.len(), 3);
+    assert_eq!(
+        b_ids.len(),
+        1,
+        "B's warm must publish one owner covering base, delta, and axes"
+    );
     assert!(
         b_ids.iter().all(|identity| !warmed_ids.contains(identity)),
         "rewarming B must publish owners distinct from graph-retained A"

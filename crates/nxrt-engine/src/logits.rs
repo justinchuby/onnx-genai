@@ -3504,10 +3504,8 @@ impl InfillContract {
         endings: Vec<TokenId>,
         fallback: TokenId,
     ) -> anyhow::Result<Self> {
-        let mut ids: Vec<_> = tokenizer.inner().get_vocab(true).into_values().collect();
-        ids.sort_unstable();
-        ids.dedup();
-        let mut bytes = crate::tokenization::token_pieces(tokenizer, &ids).context(
+        let ids = tokenizer.token_id_inventory().ids();
+        let mut bytes = crate::tokenization::token_pieces(tokenizer, ids).context(
             "infill requires lossless tokenizer byte pieces; repair the tokenizer decoder",
         )?;
         let specials = tokenizer.inner().get_added_tokens_decoder();
@@ -3516,10 +3514,10 @@ impl InfillContract {
                 piece.clear();
             }
         }
-        Self::from_pieces(ids, bytes, endings, fallback)
+        Self::from_pieces(ids.iter().copied(), bytes, endings, fallback)
     }
     fn from_pieces(
-        ids: Vec<TokenId>,
+        ids: impl ExactSizeIterator<Item = TokenId>,
         bytes: Vec<Vec<u8>>,
         endings: Vec<TokenId>,
         fallback: TokenId,
@@ -3532,7 +3530,7 @@ impl InfillContract {
             !endings.is_empty() && endings.contains(&fallback),
             "infill requires a declared end-of-turn/EOS fallback in the effective EOS set; declare package.tokenizer.special_tokens.eos_token_id"
         );
-        let mut entries: Vec<_> = ids.into_iter().zip(bytes).collect();
+        let mut entries: Vec<_> = ids.zip(bytes).collect();
         entries.sort_unstable_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
         let positions: HashMap<_, _> = entries
             .iter()
@@ -4774,7 +4772,7 @@ mod tests {
     ) -> std::sync::Arc<InfillContract> {
         std::sync::Arc::new(
             InfillContract::from_pieces(
-                (0..pieces.len() as u32).collect(),
+                0..pieces.len() as u32,
                 pieces.iter().map(|p| p.to_vec()).collect(),
                 endings,
                 fallback,
@@ -5132,13 +5130,7 @@ mod tests {
         let mut pieces = vec![b"a".to_vec(); 4096];
         pieces.push(Vec::new());
         let contract = std::sync::Arc::new(
-            InfillContract::from_pieces(
-                (0..pieces.len() as u32).collect(),
-                pieces,
-                vec![4096],
-                4096,
-            )
-            .unwrap(),
+            InfillContract::from_pieces(0..pieces.len() as u32, pieces, vec![4096], 4096).unwrap(),
         );
         let mut logits = vec![0.0; 4097];
         logits[4096] = -100.0;

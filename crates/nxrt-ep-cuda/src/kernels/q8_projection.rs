@@ -1,0 +1,1170 @@
+//! CUDA packed activation arithmetic (`q8_k`, `q8_0`) for GGUF projections.
+//!
+//! Activations are quantized once per row into ggml `block_q8_K` or
+//! `block_q8_0` values held in caller-workspace planes, then each output
+//! feature folds its exact integer block dots in K order. The arithmetic
+//! matches the CPU EP's reference bit for bit; see
+//! `docs/quantization/PACKED_ACTIVATION_ARITHMETIC.md`.
+
+use cudarc::driver::{LaunchConfig, PushKernelArg, sys::CUdeviceptr};
+use nxrt_ep_api::{EpError, Result};
+use nxrt_ir::packed_arithmetic::ActivationArithmetic;
+
+use super::block_quantized_matmul::BlockFormat;
+use crate::error::driver_err;
+use crate::runtime::CudaRuntime;
+
+const MODULE: &str = "q8_projection_v2";
+const SOURCE: &str = include_str!("q8_projection.cu");
+const PLANE_ALIGN: usize = 256;
+const WARPS_PER_CTA: u32 = 4;
+
+/// Latch code for a q8 arithmetic violation (non-finite activation,
+/// activation scale not representable in f16, or non-finite weight scale) in a
+/// captured or sync-deferred projection; eager runs report the precise
+/// violation synchronously.
+pub const Q8_CAPTURE_ERROR_ARITHMETIC: u32 = 65_536;
+
+/// Weight formats with a CUDA integer activation dot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Q8Format {
+    Q4K,
+    Q5K,
+    Q6K,
+    Q8_0,
+    Q4_0,
+    Q5_0,
+}
+
+impl Q8Format {
+    /// The CUDA kernel for `arithmetic` over `format`, if implemented.
+    pub(super) fn new(arithmetic: ActivationArithmetic, format: BlockFormat) -> Option<Self> {
+        use nxrt_ir::dequantize_packed::Format;
+        match (arithmetic, format) {
+            (ActivationArithmetic::Q8K, BlockFormat::Onnx(Format::Q4K)) => Some(Self::Q4K),
+            (ActivationArithmetic::Q8K, BlockFormat::Q5K | BlockFormat::Onnx(Format::Q5K)) => {
+                Some(Self::Q5K)
+            }
+            (ActivationArithmetic::Q8K, BlockFormat::Q6K | BlockFormat::Onnx(Format::Q6K)) => {
+                Some(Self::Q6K)
+            }
+            (ActivationArithmetic::Q8_0, BlockFormat::Q8_0 | BlockFormat::Onnx(Format::Q8_0)) => {
+                Some(Self::Q8_0)
+            }
+            (ActivationArithmetic::Q8_0, BlockFormat::Onnx(Format::Q4_0)) => Some(Self::Q4_0),
+            (ActivationArithmetic::Q8_0, BlockFormat::Onnx(Format::Q5_0)) => Some(Self::Q5_0),
+            _ => None,
+        }
+    }
+
+    fn arithmetic(self) -> ActivationArithmetic {
+        match self {
+            Self::Q4K | Self::Q5K | Self::Q6K => ActivationArithmetic::Q8K,
+            Self::Q8_0 | Self::Q4_0 | Self::Q5_0 => ActivationArithmetic::Q8_0,
+        }
+    }
+
+    /// Byte alignment the selected projection kernel's weight loads need at
+    /// the packed origin: the Q4_K/Q5_K row kernel reads blocks with 16-byte
+    /// vector loads; the tile kernel and every other format stage weights with
+    /// 2-byte loads (every block size is even).
+    fn weight_alignment(self, tiled: bool) -> usize {
+        match self {
+            Self::Q4K | Self::Q5K if !tiled => 16,
+            _ => 2,
+        }
+    }
+
+    /// Activation values per quantized block.
+    fn block_values(self) -> usize {
+        match self.arithmetic() {
+            ActivationArithmetic::Q8K => 256,
+            _ => 32,
+        }
+    }
+
+    fn quantize_entry(self) -> &'static str {
+        match self.arithmetic() {
+            ActivationArithmetic::Q8K => "q8k_quantize_f32",
+            _ => "q8_0_quantize_f32",
+        }
+    }
+
+    fn project_entry(self) -> &'static str {
+        match self {
+            Self::Q4K => "q8k_project_q4_k",
+            Self::Q5K => "q8k_project_q5_k",
+            Self::Q6K => "q8k_project_q6_k",
+            Self::Q8_0 => "q8_0_project_q8_0",
+            Self::Q4_0 => "q8_0_project_q4_0",
+            Self::Q5_0 => "q8_0_project_q5_0",
+        }
+    }
+
+    /// Tiled multi-row entry with the same argument list as
+    /// [`Self::project_entry`].
+    fn gemm_entry(self) -> &'static str {
+        match self {
+            Self::Q4K => "q8k_gemm_q4_k",
+            Self::Q5K => "q8k_gemm_q5_k",
+            Self::Q6K => "q8k_gemm_q6_k",
+            Self::Q8_0 => "q8_0_gemm_q8_0",
+            Self::Q4_0 => "q8_0_gemm_q4_0",
+            Self::Q5_0 => "q8_0_gemm_q5_0",
+        }
+    }
+
+    /// Tensor-core (sm_80+) tiled entry with the same argument list as
+    /// [`Self::gemm_entry`].
+    fn mma_entry(self) -> &'static str {
+        match self {
+            Self::Q4K => "q8k_mma_q4_k",
+            Self::Q5K => "q8k_mma_q5_k",
+            Self::Q6K => "q8k_mma_q6_k",
+            Self::Q8_0 => "q8_0_mma_q8_0",
+            Self::Q4_0 => "q8_0_mma_q4_0",
+            Self::Q5_0 => "q8_0_mma_q5_0",
+        }
+    }
+
+    /// Expert-grouped tensor-core entry; every format shares one argument
+    /// list (`bsums` is unused by the q8_0 family).
+    fn grouped_entry(self) -> &'static str {
+        match self {
+            Self::Q4K => "q8k_grouped_q4_k",
+            Self::Q5K => "q8k_grouped_q5_k",
+            Self::Q6K => "q8k_grouped_q6_k",
+            Self::Q8_0 => "q8_0_grouped_q8_0",
+            Self::Q4_0 => "q8_0_grouped_q4_0",
+            Self::Q5_0 => "q8_0_grouped_q5_0",
+        }
+    }
+
+    /// Expert-indexed row entry for int32 or int64 group indices.
+    fn routed_entry(self, indices_i64: bool) -> &'static str {
+        match (self, indices_i64) {
+            (Self::Q4K, false) => "q8k_routed_q4_k_i32",
+            (Self::Q5K, false) => "q8k_routed_q5_k_i32",
+            (Self::Q6K, false) => "q8k_routed_q6_k_i32",
+            (Self::Q8_0, false) => "q8_0_routed_q8_0_i32",
+            (Self::Q4_0, false) => "q8_0_routed_q4_0_i32",
+            (Self::Q5_0, false) => "q8_0_routed_q5_0_i32",
+            (Self::Q4K, true) => "q8k_routed_q4_k_i64",
+            (Self::Q5K, true) => "q8k_routed_q5_k_i64",
+            (Self::Q6K, true) => "q8k_routed_q6_k_i64",
+            (Self::Q8_0, true) => "q8_0_routed_q8_0_i64",
+            (Self::Q4_0, true) => "q8_0_routed_q4_0_i64",
+            (Self::Q5_0, true) => "q8_0_routed_q5_0_i64",
+        }
+    }
+}
+
+/// Rows at which the shared-memory tile kernel (each weight byte read once per
+/// `GEMM_TILE_ROWS` rows) replaces the warp-per-output row kernel (each weight
+/// byte read once per row).
+const GEMM_MIN_ROWS: usize = 8;
+/// Rows and columns per tile CTA (`Q8_TM`, `Q8_TN` in `q8_projection.cu`).
+const GEMM_TILE_ROWS: usize = 64;
+const GEMM_TILE_COLS: usize = 32;
+const GEMM_THREADS: u32 = 128;
+/// Output columns per tensor-core CTA (`Q8M_TN`); its rows equal
+/// `GEMM_TILE_ROWS` (`Q8M_TM`) and it also runs `GEMM_THREADS` threads.
+const MMA_TILE_COLS: usize = 64;
+const MAX_GRID_Y: usize = 65_535;
+
+/// Whether CUDA's `BlockQuantizedMatMul` implements `arithmetic` for the GGUF
+/// projection format `name`. This is CUDA's predicate for the shared
+/// `NXRT_PACKED_ACTIVATION_ARITHMETIC` policy.
+pub(crate) fn implements(arithmetic: ActivationArithmetic, name: &str) -> bool {
+    arithmetic == ActivationArithmetic::Float32
+        || BlockFormat::parse_projection(name)
+            .ok()
+            .and_then(|format| Q8Format::new(arithmetic, format))
+            .is_some()
+}
+
+/// Byte offsets of the activation planes inside one caller workspace. The
+/// first plane holds the eager status word.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Q8Layout {
+    pub status: usize,
+    pub codes: usize,
+    pub scales: usize,
+    /// Per-16-code sums; q8_k only (zero bytes for q8_0).
+    pub bsums: usize,
+    pub total: usize,
+}
+
+fn align(value: usize) -> Option<usize> {
+    value.checked_next_multiple_of(PLANE_ALIGN)
+}
+
+impl Q8Layout {
+    /// Workspace layout for `rows` activation rows of depth `k`.
+    pub(super) fn new(format: Q8Format, rows: usize, k: usize) -> Result<Self> {
+        let overflow = || {
+            EpError::KernelFailed(format!(
+                "BlockQuantizedMatMul {} activation workspace for rows={rows}, K={k} overflows usize; reduce the batch or projection depth",
+                format.arithmetic().name()
+            ))
+        };
+        let values = format.block_values();
+        let blocks = rows.checked_mul(k.div_ceil(values)).ok_or_else(overflow)?;
+        let sums_per_block = if format.arithmetic() == ActivationArithmetic::Q8K {
+            32
+        } else {
+            0
+        };
+        let codes = PLANE_ALIGN;
+        let scales = blocks
+            .checked_mul(values)
+            .and_then(|bytes| codes.checked_add(bytes))
+            .and_then(align)
+            .ok_or_else(overflow)?;
+        let bsums = blocks
+            .checked_mul(4)
+            .and_then(|bytes| scales.checked_add(bytes))
+            .and_then(align)
+            .ok_or_else(overflow)?;
+        let total = blocks
+            .checked_mul(sums_per_block)
+            .and_then(|bytes| bsums.checked_add(bytes))
+            .and_then(align)
+            .ok_or_else(overflow)?;
+        Ok(Self {
+            status: 0,
+            codes,
+            scales,
+            bsums,
+            total,
+        })
+    }
+}
+
+/// Device pointers and geometry for one integer-activation projection.
+pub(super) struct Q8Projection {
+    pub format: Q8Format,
+    pub activation: CUdeviceptr,
+    pub packed: CUdeviceptr,
+    pub bias: CUdeviceptr,
+    pub output: CUdeviceptr,
+    pub workspace: CUdeviceptr,
+    pub layout: Q8Layout,
+    /// Word receiving violation codes.
+    pub status: CUdeviceptr,
+    /// Nonzero: OR this single bit instead of the precise violation code.
+    pub status_override: u32,
+    pub rows: usize,
+    pub k: usize,
+    pub n: usize,
+    /// The device runs int8 `mma.sync` (sm_80+); multi-row projections then
+    /// use the tensor-core tiles.
+    pub tensor_cores: bool,
+}
+
+/// Decode an eager status word into an actionable error.
+pub(super) fn status_error(format: Q8Format, rows: usize, k: usize, status: u32) -> Option<String> {
+    if status == 0 {
+        return None;
+    }
+    let mut causes = Vec::new();
+    if status & 1 != 0 {
+        causes.push("the activation contains non-finite values");
+    }
+    if status & 2 != 0 {
+        causes.push("an activation block scale cannot be stored as a finite nonzero f16");
+    }
+    if status & 4 != 0 {
+        causes.push("a weight block has a non-finite scale");
+    }
+    Some(format!(
+        "activation_arithmetic='{}' projection (M={rows}, K={k}, format {format:?}): {}; select activation_arithmetic='float32' with block_layout_version=1",
+        format.arithmetic().name(),
+        causes.join(" and ")
+    ))
+}
+
+fn as_i32(name: &str, value: usize) -> Result<i32> {
+    i32::try_from(value).map_err(|_| {
+        EpError::KernelFailed(format!(
+            "BlockQuantizedMatMul integer activation {name}={value} exceeds the kernel's 32-bit index range; split the projection"
+        ))
+    })
+}
+
+/// Device addresses of the quantized activation planes.
+struct Q8Planes {
+    codes: CUdeviceptr,
+    scales: CUdeviceptr,
+    bsums: CUdeviceptr,
+}
+
+/// Quantize `rows` activation rows of depth `k` into the workspace planes.
+#[allow(clippy::too_many_arguments)]
+fn launch_quantize(
+    runtime: &CudaRuntime,
+    format: Q8Format,
+    activation: CUdeviceptr,
+    workspace: CUdeviceptr,
+    layout: &Q8Layout,
+    status: CUdeviceptr,
+    status_override: u32,
+    rows: usize,
+    k: usize,
+) -> Result<Q8Planes> {
+    let blocks = k.div_ceil(format.block_values());
+    let (k_i32, blocks_i32) = (as_i32("K", k)?, as_i32("blocks", blocks)?);
+    let rows = rows as u64;
+    let planes = Q8Planes {
+        codes: workspace + layout.codes as u64,
+        scales: workspace + layout.scales as u64,
+        bsums: workspace + layout.bsums as u64,
+    };
+    let quantize = runtime.nvrtc_function(MODULE, SOURCE, format.quantize_entry())?;
+    let warps = rows.checked_mul(blocks as u64).ok_or_else(|| {
+        EpError::KernelFailed("integer activation block count overflows u64".into())
+    })?;
+    let threads = 256u32;
+    let grid = u32::try_from(warps.div_ceil(u64::from(threads / 32))).map_err(|_| {
+        EpError::KernelFailed(format!(
+            "integer activation quantization needs {warps} warps, beyond one CUDA grid; split the batch"
+        ))
+    })?;
+    let mut builder = runtime.stream().launch_builder(&quantize);
+    builder
+        .arg(&activation)
+        .arg(&planes.codes)
+        .arg(&planes.scales);
+    if format.arithmetic() == ActivationArithmetic::Q8K {
+        builder.arg(&planes.bsums);
+    }
+    builder
+        .arg(&status)
+        .arg(&status_override)
+        .arg(&rows)
+        .arg(&k_i32)
+        .arg(&blocks_i32);
+    // SAFETY: the activation covers rows*K floats and the workspace layout
+    // covers every plane for rows*blocks blocks.
+    unsafe {
+        builder.launch(LaunchConfig {
+            grid_dim: (grid.max(1), 1, 1),
+            block_dim: (threads, 1, 1),
+            shared_mem_bytes: 0,
+        })
+    }
+    .map_err(|error| driver_err(&format!("launch {}", format.quantize_entry()), error))?;
+    Ok(planes)
+}
+
+/// Device pointers and geometry for one expert-indexed projection
+/// `y[r, :] = W[indices[r]] @ x[r / selections, :]` with integer activations.
+pub(super) struct Q8RoutedProjection {
+    pub format: Q8Format,
+    pub activation: CUdeviceptr,
+    pub packed: CUdeviceptr,
+    pub indices: CUdeviceptr,
+    pub indices_i64: bool,
+    pub output: CUdeviceptr,
+    pub workspace: CUdeviceptr,
+    /// Planes for `rows` activation rows.
+    pub layout: Q8Layout,
+    /// Arithmetic violations, as in [`Q8Projection`].
+    pub status: CUdeviceptr,
+    pub status_override: u32,
+    /// Receives `route_bit` for an out-of-range expert id.
+    pub route_status: CUdeviceptr,
+    pub route_bit: u32,
+    pub rows: usize,
+    pub routes: usize,
+    pub groups: usize,
+    pub selections: usize,
+    pub k: usize,
+    pub n: usize,
+    /// Expert-bucketing tables at this device address select the grouped
+    /// tensor-core tiles (see [`Q8Grouping`]); `None` runs the per-route rows.
+    pub grouping: Option<(CUdeviceptr, Q8Grouping)>,
+}
+
+/// Fewest routes that use expert-grouped tiles. Below it (decode-sized
+/// batches) the warp-per-output route kernel already reads each selected
+/// expert row once, and tile staging would dominate.
+const GROUPED_MIN_ROUTES: usize = 64;
+const ROUTE_THREADS: u32 = 256;
+const ROUTE_MAX_GRID: u64 = 4096;
+
+/// Byte offsets of the device tables that bucket routes by expert for the
+/// grouped tensor-core tiles: per-expert counts (reused as the scatter
+/// cursor), exclusive route and tile offsets, and the expert-sorted routes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Q8Grouping {
+    counts: usize,
+    route_offsets: usize,
+    tile_offsets: usize,
+    sorted: usize,
+    pub total: usize,
+}
+
+impl Q8Grouping {
+    /// The grouping tables when a routed projection of `routes` routes over
+    /// `groups` experts runs as expert-grouped tensor-core tiles: int8 MMA is
+    /// available, the batch is large enough that each expert's weights are
+    /// better read once per tile than once per route, and the worst-case tile
+    /// count (`ceil(routes / 64)` plus one partial tile per expert) fits the
+    /// grid and the kernel's 32-bit route ids.
+    pub(super) fn plan(tensor_cores: bool, routes: usize, groups: usize) -> Option<Self> {
+        let tiles = routes
+            .div_ceil(GEMM_TILE_ROWS)
+            .checked_add(groups.min(routes))?;
+        if !tensor_cores
+            || routes < GROUPED_MIN_ROUTES.max(groups)
+            || tiles > MAX_GRID_Y
+            || i32::try_from(routes).is_err()
+            || i32::try_from(groups.checked_add(1)?).is_err()
+        {
+            return None;
+        }
+        let table = |entries: usize| align(entries.checked_mul(4)?);
+        let counts = 0;
+        let route_offsets = counts + table(groups)?;
+        let tile_offsets = route_offsets + table(groups + 1)?;
+        let sorted = tile_offsets + table(groups + 1)?;
+        let total = sorted.checked_add(table(routes)?)?;
+        Some(Self {
+            counts,
+            route_offsets,
+            tile_offsets,
+            sorted,
+            total,
+        })
+    }
+}
+
+/// Quantize the activation rows once, then project every route through its
+/// expert with the row kernels' arithmetic, either per route or as
+/// expert-grouped tensor-core tiles.
+pub(super) fn launch_routed(runtime: &CudaRuntime, p: &Q8RoutedProjection) -> Result<()> {
+    if p.routes == 0 || p.n == 0 {
+        return Ok(());
+    }
+    let f32_align = std::mem::align_of::<f32>();
+    let index_align = if p.indices_i64 { 8 } else { 4 };
+    let misaligned = [
+        (
+            "packed_B",
+            p.packed,
+            p.format.weight_alignment(p.grouping.is_some()),
+        ),
+        ("A", p.activation, f32_align),
+        ("group_indices", p.indices, index_align),
+        ("Y", p.output, f32_align),
+    ]
+    .into_iter()
+    .find(|&(_, pointer, alignment)| pointer % alignment as u64 != 0);
+    if let Some((name, pointer, alignment)) = misaligned {
+        return Err(EpError::KernelFailed(format!(
+            "PackedGroupedMatMul integer activation_arithmetic {:?} needs {name} to start on a {alignment}-byte boundary, but its device origin 0x{pointer:x} does not; materialize {name} into its own allocation",
+            p.format
+        )));
+    }
+    let planes = launch_quantize(
+        runtime,
+        p.format,
+        p.activation,
+        p.workspace,
+        &p.layout,
+        p.status,
+        p.status_override,
+        p.rows,
+        p.k,
+    )?;
+    let blocks = p.k.div_ceil(p.format.block_values());
+    if let Some((base, grouping)) = p.grouping {
+        return launch_grouped(runtime, p, &planes, blocks, base, grouping);
+    }
+    let entry = p.format.routed_entry(p.indices_i64);
+    let project = runtime.nvrtc_function(MODULE, SOURCE, entry)?;
+    let grid_x = u32::try_from(p.n.div_ceil(WARPS_PER_CTA as usize)).map_err(|_| {
+        EpError::KernelFailed(format!(
+            "integer activation routed projection N={} exceeds CUDA gridDim.x; split the projection",
+            p.n
+        ))
+    })?;
+    let grid_y = u32::try_from(p.routes.min(MAX_GRID_Y)).expect("clamped grid_y fits u32");
+    let (routes, groups, selections) =
+        (p.routes as u64, p.groups as u64, p.selections.max(1) as u64);
+    let (n, blocks_i32) = (as_i32("N", p.n)?, as_i32("blocks", blocks)?);
+    let mut builder = runtime.stream().launch_builder(&project);
+    builder
+        .arg(&p.packed)
+        .arg(&planes.codes)
+        .arg(&planes.scales)
+        .arg(&planes.bsums)
+        .arg(&p.indices)
+        .arg(&p.output)
+        .arg(&p.status)
+        .arg(&p.status_override)
+        .arg(&p.route_status)
+        .arg(&p.route_bit)
+        .arg(&routes)
+        .arg(&groups)
+        .arg(&selections)
+        .arg(&n)
+        .arg(&blocks_i32);
+    // SAFETY: the bank holds `groups` experts of N weight rows, indices and
+    // output cover every route, and the scalar ABI matches the routed entries.
+    unsafe {
+        builder.launch(LaunchConfig {
+            grid_dim: (grid_x, grid_y, 1),
+            block_dim: (WARPS_PER_CTA * 32, 1, 1),
+            shared_mem_bytes: 0,
+        })
+    }
+    .map_err(|error| driver_err(&format!("launch {entry}"), error))?;
+    Ok(())
+}
+
+/// Bucket routes by expert on the device, then run one tensor-core tile per
+/// (expert, up to 64 routes) grid row. Grid rows past the last expert tile
+/// exit immediately.
+fn launch_grouped(
+    runtime: &CudaRuntime,
+    p: &Q8RoutedProjection,
+    planes: &Q8Planes,
+    blocks: usize,
+    base: CUdeviceptr,
+    grouping: Q8Grouping,
+) -> Result<()> {
+    let at = |offset: usize| base + offset as u64;
+    let (counts, route_offsets, tile_offsets, sorted) = (
+        at(grouping.counts),
+        at(grouping.route_offsets),
+        at(grouping.tile_offsets),
+        at(grouping.sorted),
+    );
+    let routes = p.routes as u64;
+    let (groups, selections) = (
+        as_i32("groups", p.groups)?,
+        as_i32("selections", p.selections.max(1))?,
+    );
+    let (n, blocks_i32) = (as_i32("N", p.n)?, as_i32("blocks", blocks)?);
+    let suffix = if p.indices_i64 { "i64" } else { "i32" };
+    let route_grid = routes
+        .div_ceil(u64::from(ROUTE_THREADS))
+        .clamp(1, ROUTE_MAX_GRID) as u32;
+    let route_config = LaunchConfig {
+        grid_dim: (route_grid, 1, 1),
+        block_dim: (ROUTE_THREADS, 1, 1),
+        shared_mem_bytes: 0,
+    };
+    runtime.bind()?;
+    // SAFETY: the grouping tables lie inside the caller workspace, which stays
+    // owned through completion (including graph replay); the stream orders the
+    // clear before the histogram.
+    unsafe {
+        cudarc::driver::result::memset_d8_async(counts, 0, p.groups * 4, runtime.stream_ptr())
+    }
+    .map_err(|error| driver_err("clear grouped route counts", error))?;
+    let histogram_entry = format!("q8_route_histogram_{suffix}");
+    let histogram = runtime.nvrtc_function(MODULE, SOURCE, &histogram_entry)?;
+    let mut builder = runtime.stream().launch_builder(&histogram);
+    builder
+        .arg(&p.indices)
+        .arg(&routes)
+        .arg(&groups)
+        .arg(&counts)
+        .arg(&p.output)
+        .arg(&n)
+        .arg(&p.route_status)
+        .arg(&p.route_bit);
+    // SAFETY: indices and output cover every route; counts covers `groups`.
+    unsafe { builder.launch(route_config) }
+        .map_err(|error| driver_err(&format!("launch {histogram_entry}"), error))?;
+    let scan = runtime.nvrtc_function(MODULE, SOURCE, "q8_route_scan")?;
+    let mut builder = runtime.stream().launch_builder(&scan);
+    builder
+        .arg(&counts)
+        .arg(&route_offsets)
+        .arg(&tile_offsets)
+        .arg(&groups);
+    // SAFETY: the offset tables cover `groups + 1` entries.
+    unsafe {
+        builder.launch(LaunchConfig {
+            grid_dim: (1, 1, 1),
+            block_dim: (32, 1, 1),
+            shared_mem_bytes: 0,
+        })
+    }
+    .map_err(|error| driver_err("launch q8_route_scan", error))?;
+    let scatter_entry = format!("q8_route_scatter_{suffix}");
+    let scatter = runtime.nvrtc_function(MODULE, SOURCE, &scatter_entry)?;
+    let mut builder = runtime.stream().launch_builder(&scatter);
+    builder
+        .arg(&p.indices)
+        .arg(&routes)
+        .arg(&groups)
+        .arg(&route_offsets)
+        .arg(&counts)
+        .arg(&sorted);
+    // SAFETY: the sorted table covers every valid route.
+    unsafe { builder.launch(route_config) }
+        .map_err(|error| driver_err(&format!("launch {scatter_entry}"), error))?;
+
+    let entry = p.format.grouped_entry();
+    let project = runtime.nvrtc_function(MODULE, SOURCE, entry)?;
+    let grid_x = u32::try_from(p.n.div_ceil(MMA_TILE_COLS)).map_err(|_| {
+        EpError::KernelFailed(format!(
+            "integer activation grouped projection N={} exceeds CUDA gridDim.x; split the projection",
+            p.n
+        ))
+    })?;
+    let grid_y = (p.routes.div_ceil(GEMM_TILE_ROWS) + p.groups.min(p.routes)) as u32;
+    let mut builder = runtime.stream().launch_builder(&project);
+    builder
+        .arg(&p.packed)
+        .arg(&planes.codes)
+        .arg(&planes.scales)
+        .arg(&planes.bsums)
+        .arg(&p.output)
+        .arg(&p.status)
+        .arg(&p.status_override)
+        .arg(&sorted)
+        .arg(&route_offsets)
+        .arg(&tile_offsets)
+        .arg(&groups)
+        .arg(&selections)
+        .arg(&n)
+        .arg(&blocks_i32);
+    // SAFETY: the bank holds `groups` experts of N weight rows; the bucketing
+    // tables were produced above on this stream; `Q8Grouping::plan` bounded
+    // the worst-case tile count by the grid limit.
+    unsafe {
+        builder.launch(LaunchConfig {
+            grid_dim: (grid_x, grid_y, 1),
+            block_dim: (GEMM_THREADS, 1, 1),
+            shared_mem_bytes: 0,
+        })
+    }
+    .map_err(|error| driver_err(&format!("launch {entry}"), error))?;
+    Ok(())
+}
+
+/// Quantize every activation row, then project. Both launches are
+/// stream-ordered and capture-safe.
+pub(super) fn launch(runtime: &CudaRuntime, p: &Q8Projection) -> Result<()> {
+    if p.rows == 0 || p.n == 0 {
+        return Ok(());
+    }
+    let tiled = p.rows >= GEMM_MIN_ROWS && p.rows.div_ceil(GEMM_TILE_ROWS) <= MAX_GRID_Y;
+    let f32_align = std::mem::align_of::<f32>();
+    let misaligned = [
+        ("packed_B", p.packed, p.format.weight_alignment(tiled)),
+        ("A", p.activation, f32_align),
+        ("bias", p.bias, f32_align),
+        ("Y", p.output, f32_align),
+    ]
+    .into_iter()
+    .find(|&(_, pointer, alignment)| pointer % alignment as u64 != 0);
+    if let Some((name, pointer, alignment)) = misaligned {
+        return Err(EpError::KernelFailed(format!(
+            "BlockQuantizedMatMul integer activation_arithmetic {:?} with M={} needs {name} to start on a {alignment}-byte boundary, but its device origin 0x{pointer:x} does not; materialize {name} into its own allocation",
+            p.format, p.rows
+        )));
+    }
+    let blocks = p.k.div_ceil(p.format.block_values());
+    let (n, blocks_i32) = (as_i32("N", p.n)?, as_i32("blocks", blocks)?);
+    let rows = p.rows as u64;
+    let planes = launch_quantize(
+        runtime,
+        p.format,
+        p.activation,
+        p.workspace,
+        &p.layout,
+        p.status,
+        p.status_override,
+        p.rows,
+        p.k,
+    )?;
+    let (codes, scales, bsums) = (planes.codes, planes.scales, planes.bsums);
+
+    let entry = match (tiled, p.tensor_cores) {
+        (true, true) => p.format.mma_entry(),
+        (true, false) => p.format.gemm_entry(),
+        (false, _) => p.format.project_entry(),
+    };
+    let project = runtime.nvrtc_function(MODULE, SOURCE, entry)?;
+    let (grid, block) = if tiled {
+        let tile_cols = if p.tensor_cores {
+            MMA_TILE_COLS
+        } else {
+            GEMM_TILE_COLS
+        };
+        let grid_x = u32::try_from(p.n.div_ceil(tile_cols)).map_err(|_| {
+            EpError::KernelFailed(format!(
+                "integer activation projection N={} exceeds CUDA gridDim.x; split the projection",
+                p.n
+            ))
+        })?;
+        let grid_y =
+            u32::try_from(p.rows.div_ceil(GEMM_TILE_ROWS)).expect("checked grid_y fits u32");
+        ((grid_x, grid_y, 1), GEMM_THREADS)
+    } else {
+        let grid_x = u32::try_from(p.n.div_ceil(WARPS_PER_CTA as usize)).map_err(|_| {
+            EpError::KernelFailed(format!(
+                "integer activation projection N={} exceeds CUDA gridDim.x; split the projection",
+                p.n
+            ))
+        })?;
+        let grid_y = u32::try_from(p.rows.min(MAX_GRID_Y)).expect("clamped grid_y fits u32");
+        ((grid_x, grid_y, 1), WARPS_PER_CTA * 32)
+    };
+    let mut builder = runtime.stream().launch_builder(&project);
+    builder.arg(&p.packed).arg(&codes).arg(&scales);
+    if p.format.arithmetic() == ActivationArithmetic::Q8K {
+        builder.arg(&bsums).arg(&p.bias).arg(&p.output);
+    } else {
+        builder
+            .arg(&p.bias)
+            .arg(&p.output)
+            .arg(&p.status)
+            .arg(&p.status_override);
+    }
+    builder.arg(&rows).arg(&n).arg(&blocks_i32);
+    // SAFETY: packed holds N rows of `blocks` weight blocks, the output covers
+    // rows*N floats, and the scalar ABI matches the selected entry.
+    unsafe {
+        builder.launch(LaunchConfig {
+            grid_dim: grid,
+            block_dim: (block, 1, 1),
+            shared_mem_bytes: 0,
+        })
+    }
+    .map_err(|error| driver_err(&format!("launch {entry}"), error))?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cuda_implements_the_cpu_integer_arithmetic_formats() {
+        for (format, q8_k, q8_0) in [
+            ("gguf:q4_k", true, false),
+            ("gguf:q5_k", true, false),
+            ("gguf:q6_k", true, false),
+            ("gguf:q8_0", false, true),
+            ("gguf:q4_0", false, true),
+            ("gguf:q5_0", false, true),
+            ("gguf:q3_k", false, false),
+            ("gguf:q4_1", false, false),
+        ] {
+            assert_eq!(
+                implements(ActivationArithmetic::Q8K, format),
+                q8_k,
+                "{format}"
+            );
+            assert_eq!(
+                implements(ActivationArithmetic::Q8_0, format),
+                q8_0,
+                "{format}"
+            );
+            assert!(
+                implements(ActivationArithmetic::Float32, format),
+                "{format}"
+            );
+        }
+    }
+
+    #[test]
+    fn layout_planes_are_aligned_disjoint_and_sized() {
+        let q8_k = Q8Layout::new(Q8Format::Q4K, 3, 2048 + 7).unwrap();
+        let blocks = 3 * 9;
+        assert_eq!(q8_k.codes % PLANE_ALIGN, 0);
+        assert!(q8_k.scales >= q8_k.codes + blocks * 256);
+        assert!(q8_k.bsums >= q8_k.scales + blocks * 4);
+        assert!(q8_k.total >= q8_k.bsums + blocks * 32);
+        assert_eq!(q8_k.total % PLANE_ALIGN, 0);
+
+        let q8_0 = Q8Layout::new(Q8Format::Q5_0, 3, 1000).unwrap();
+        let blocks = 3 * 32;
+        assert!(q8_0.scales >= q8_0.codes + blocks * 32);
+        assert!(q8_0.total >= q8_0.scales + blocks * 4);
+        assert!(Q8Layout::new(Q8Format::Q4K, usize::MAX, 512).is_err());
+    }
+
+    #[test]
+    fn eager_status_names_every_violation() {
+        let error = status_error(Q8Format::Q8_0, 2, 64, 1 | 4).unwrap();
+        assert!(
+            error.contains("non-finite values")
+                && error.contains("non-finite scale")
+                && error.contains("float32"),
+            "{error}"
+        );
+        assert!(status_error(Q8Format::Q4K, 1, 256, 0).is_none());
+    }
+
+    /// The tensor-core tiles, the dp4a tiles and the warp-per-output row
+    /// kernel compute identical integer dots and fold them with identical f32
+    /// expressions, so all three must agree bit for bit (partial row and
+    /// column tiles, a partial final K block, and bias included).
+    #[test]
+    fn tensor_core_dp4a_and_row_kernels_agree_bitwise() {
+        let Some((_provider, runtime)) = crate::test_support::maybe_native_runtime() else {
+            eprintln!("skipping q8 kernel agreement test: CUDA runtime unavailable");
+            return;
+        };
+        let tensor_cores = runtime.capabilities().arch_tier().has_tensor_cores();
+        let (rows, k, n) = (70usize, 1000usize, 70usize);
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let alloc = |bytes: &[u8]| {
+            let ptr = runtime.alloc_raw(bytes.len().max(4)).unwrap();
+            // SAFETY: the fresh allocation covers `bytes`.
+            unsafe { runtime.htod(bytes, ptr).unwrap() };
+            ptr
+        };
+        let activation: Vec<f32> = (0..rows * k)
+            .map(|i| {
+                if i % 97 == 0 {
+                    0.0
+                } else {
+                    (next() % 20_001) as f32 / 4096.0 - 2.44
+                }
+            })
+            .collect();
+        let bias: Vec<f32> = (0..n).map(|i| i as f32 * 0.125 - 3.0).collect();
+        let activation_ptr = alloc(
+            &activation
+                .iter()
+                .flat_map(|v| v.to_ne_bytes())
+                .collect::<Vec<_>>(),
+        );
+        let bias_ptr = alloc(
+            &bias
+                .iter()
+                .flat_map(|v| v.to_ne_bytes())
+                .collect::<Vec<_>>(),
+        );
+        for (format, block_bytes, scale_offsets) in [
+            (Q8Format::Q4K, 144usize, &[0usize, 2][..]),
+            (Q8Format::Q5K, 176, &[0, 2][..]),
+            (Q8Format::Q6K, 210, &[208][..]),
+            (Q8Format::Q8_0, 34, &[0][..]),
+            (Q8Format::Q4_0, 18, &[0][..]),
+            (Q8Format::Q5_0, 22, &[0][..]),
+        ] {
+            let blocks = k.div_ceil(format.block_values());
+            let mut packed: Vec<u8> = (0..n * blocks * block_bytes)
+                .map(|_| next() as u8)
+                .collect();
+            for block in packed.chunks_exact_mut(block_bytes) {
+                for &offset in scale_offsets {
+                    // Finite f16 scales in [2^-7, 2^2).
+                    let bits = (((next() % 9) as u16 + 8) << 10) | (next() as u16 & 0x3ff);
+                    block[offset..offset + 2].copy_from_slice(&bits.to_ne_bytes());
+                }
+            }
+            let packed_ptr = alloc(&packed);
+            // The same bank at a 2-byte offset exercises the tiles' unaligned
+            // (scalar) weight decode.
+            let mut shifted = vec![0u8; 2];
+            shifted.extend_from_slice(&packed);
+            let shifted_ptr = alloc(&shifted);
+            let layout = Q8Layout::new(format, rows, k).unwrap();
+            let workspace = runtime.alloc_raw(layout.total).unwrap();
+            let run_with = |rows_run: usize,
+                            first_row: usize,
+                            tensor_cores: bool,
+                            packed: CUdeviceptr|
+             -> Vec<u8> {
+                let output = runtime.alloc_raw(rows_run * n * 4).unwrap();
+                // SAFETY: the workspace covers its four-byte status word.
+                unsafe { runtime.htod(&[0; 4], workspace).unwrap() };
+                launch(
+                    &runtime,
+                    &Q8Projection {
+                        format,
+                        activation: activation_ptr + (first_row * k * 4) as u64,
+                        packed,
+                        bias: bias_ptr,
+                        output,
+                        workspace,
+                        layout: Q8Layout::new(format, rows_run, k).unwrap(),
+                        status: workspace,
+                        status_override: 0,
+                        rows: rows_run,
+                        k,
+                        n,
+                        tensor_cores,
+                    },
+                )
+                .unwrap();
+                let mut bytes = vec![0u8; rows_run * n * 4];
+                let mut status = [0u8; 4];
+                // SAFETY: both reads stay inside their live allocations.
+                unsafe {
+                    runtime.dtoh(&mut bytes, output).unwrap();
+                    runtime.dtoh(&mut status, workspace).unwrap();
+                    runtime.free_raw(output).unwrap();
+                }
+                assert_eq!(
+                    u32::from_ne_bytes(status),
+                    0,
+                    "{format:?} reported a violation"
+                );
+                bytes
+            };
+            let run = |rows_run: usize, first_row: usize, tensor_cores: bool| {
+                run_with(rows_run, first_row, tensor_cores, packed_ptr)
+            };
+            let dp4a_tiles = run(rows, 0, false);
+            let rows_kernel: Vec<u8> = (0..rows).flat_map(|row| run(1, row, false)).collect();
+            assert!(
+                dp4a_tiles == rows_kernel,
+                "{format:?}: dp4a tiles differ from the row kernel"
+            );
+            if tensor_cores {
+                let mma_tiles = run(rows, 0, true);
+                assert!(
+                    mma_tiles == rows_kernel,
+                    "{format:?}: tensor-core tiles differ from the row kernel"
+                );
+                let unaligned = run_with(rows, 0, true, shifted_ptr + 2);
+                assert!(
+                    unaligned == rows_kernel,
+                    "{format:?}: tensor-core tiles over an unaligned bank differ from the row kernel"
+                );
+            }
+            // SAFETY: the allocations are live and unused from here on.
+            unsafe {
+                runtime.free_raw(workspace).unwrap();
+                runtime.free_raw(packed_ptr).unwrap();
+                runtime.free_raw(shifted_ptr).unwrap();
+            }
+        }
+        // SAFETY: both allocations are live and unused from here on.
+        unsafe {
+            runtime.free_raw(activation_ptr).unwrap();
+            runtime.free_raw(bias_ptr).unwrap();
+        }
+    }
+
+    /// Achieved weight bandwidth of a full M-row projection (`launch`:
+    /// quantize + row/tile kernel) at `Q8_PROBE_GEMV="m,k,n,format"` with
+    /// format one of q4_k, q5_k, q6_k, q8_0, q4_0. Large decode GEMVs (an LM
+    /// head) amortize launch cost; small ones need graph capture instead.
+    #[test]
+    #[ignore = "timing probe; run on an idle GPU with --ignored --nocapture"]
+    fn q8_projection_bandwidth_probe() {
+        let Some((_provider, runtime)) = crate::test_support::maybe_native_runtime() else {
+            return;
+        };
+        let spec = std::env::var("Q8_PROBE_GEMV").unwrap_or_else(|_| "1,1024,248320,q6_k".into());
+        let parts: Vec<&str> = spec.split(',').collect();
+        let (rows, k, n): (usize, usize, usize) = (
+            parts[0].parse().unwrap(),
+            parts[1].parse().unwrap(),
+            parts[2].parse().unwrap(),
+        );
+        let (format, qk, block_bytes) = match parts[3] {
+            "q4_k" => (Q8Format::Q4K, 256, 144),
+            "q5_k" => (Q8Format::Q5K, 256, 176),
+            "q6_k" => (Q8Format::Q6K, 256, 210),
+            "q8_0" => (Q8Format::Q8_0, 32, 34),
+            "q4_0" => (Q8Format::Q4_0, 32, 18),
+            other => panic!("unknown probe format {other}"),
+        };
+        let blocks = k / qk;
+        let mut packed = vec![0u8; n * blocks * block_bytes];
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        for byte in packed.iter_mut() {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            *byte = state as u8;
+        }
+        // Finite, modest f16 scales at every scale offset of each format.
+        let scale_offsets: &[usize] = match format {
+            Q8Format::Q4K | Q8Format::Q5K => &[0, 2],
+            Q8Format::Q6K => &[208],
+            _ => &[0],
+        };
+        for block in packed.chunks_exact_mut(block_bytes) {
+            for &offset in scale_offsets {
+                block[offset..offset + 2].copy_from_slice(&0x2c00u16.to_ne_bytes());
+            }
+        }
+        let activation: Vec<u8> = (0..rows * k)
+            .flat_map(|i| ((i % 97) as f32 / 50.0 - 0.9).to_ne_bytes())
+            .collect();
+        let alloc = |bytes: &[u8]| {
+            let ptr = runtime.alloc_raw(bytes.len()).unwrap();
+            // SAFETY: the fresh allocation covers `bytes`.
+            unsafe { runtime.htod(bytes, ptr).unwrap() };
+            ptr
+        };
+        let (activation_ptr, packed_ptr) = (alloc(&activation), alloc(&packed));
+        let layout = Q8Layout::new(format, rows, k).unwrap();
+        let workspace = runtime.alloc_raw(layout.total).unwrap();
+        let output = runtime.alloc_raw(rows * n * 4).unwrap();
+        let tensor_cores = runtime.capabilities().arch_tier().has_tensor_cores();
+        let run = |iterations: usize| {
+            for _ in 0..iterations {
+                launch(
+                    &runtime,
+                    &Q8Projection {
+                        format,
+                        activation: activation_ptr,
+                        packed: packed_ptr,
+                        bias: 0,
+                        output,
+                        workspace,
+                        layout,
+                        status: workspace,
+                        status_override: 0,
+                        rows,
+                        k,
+                        n,
+                        tensor_cores,
+                    },
+                )
+                .unwrap();
+            }
+            runtime.drain_for_unmap().unwrap();
+        };
+        run(10);
+        let iterations = 50;
+        let start = std::time::Instant::now();
+        run(iterations);
+        let us = start.elapsed().as_secs_f64() * 1e6 / iterations as f64;
+        let gbps = packed.len() as f64 / (us * 1e-6) / 1e9;
+        eprintln!(
+            "q8 projection {format:?} M={rows} K={k} N={n}: {us:.1} us/call, {gbps:.0} GB/s weights ({:.1} MB)",
+            packed.len() as f64 / 1e6
+        );
+        // SAFETY: every allocation is live and unused from here on.
+        unsafe {
+            for ptr in [activation_ptr, packed_ptr, workspace, output] {
+                runtime.free_raw(ptr).unwrap();
+            }
+        }
+    }
+
+    /// Tensor-core tile throughput at a MoE prefill projection shape
+    /// (M=2048, K=2048, N=1792, Q4_K). `Q8_PROBE_DEFINES` (comma-separated)
+    /// prepends `#define`s to compile an experiment variant.
+    #[test]
+    #[ignore = "timing probe; run on an idle sm_80+ GPU with --ignored --nocapture"]
+    fn q8_mma_tile_throughput_probe() {
+        let Some((_provider, runtime)) = crate::test_support::maybe_native_runtime() else {
+            return;
+        };
+        let (rows, k, n) = (2048usize, 2048usize, 1792usize);
+        let format = Q8Format::Q4K;
+        let blocks = k / 256;
+        let mut state = 0x1234_5678_9abc_def1u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let activation: Vec<u8> = (0..rows * k)
+            .flat_map(|_| ((next() % 2001) as f32 / 500.0 - 2.0).to_ne_bytes())
+            .collect();
+        let mut packed = vec![0u8; n * blocks * 144];
+        for (i, byte) in packed.iter_mut().enumerate() {
+            *byte = if i % 144 < 4 { 0x30 } else { next() as u8 };
+        }
+        let alloc = |bytes: &[u8]| {
+            let ptr = runtime.alloc_raw(bytes.len()).unwrap();
+            // SAFETY: the fresh allocation covers `bytes`.
+            unsafe { runtime.htod(bytes, ptr).unwrap() };
+            ptr
+        };
+        let (activation_ptr, packed_ptr) = (alloc(&activation), alloc(&packed));
+        let layout = Q8Layout::new(format, rows, k).unwrap();
+        let workspace = runtime.alloc_raw(layout.total).unwrap();
+        let output = runtime.alloc_raw(rows * n * 4).unwrap();
+        let planes = launch_quantize(
+            &runtime,
+            format,
+            activation_ptr,
+            workspace,
+            &layout,
+            workspace,
+            0,
+            rows,
+            k,
+        )
+        .unwrap();
+        let defines = std::env::var("Q8_PROBE_DEFINES").unwrap_or_default();
+        let source: String = defines
+            .split(',')
+            .filter(|d| !d.is_empty())
+            .map(|d| format!("#define {d} 1\n"))
+            .chain(std::iter::once(SOURCE.to_owned()))
+            .collect();
+        let module = format!("q8_probe_{}", defines.replace(',', "_"));
+        let source: &'static str = Box::leak(source.into_boxed_str());
+        let module: &'static str = Box::leak(module.into_boxed_str());
+        let function = runtime
+            .nvrtc_function(module, source, format.mma_entry())
+            .unwrap();
+        let (null, rows_u64, n_i32, blocks_i32) = (0u64, rows as u64, n as i32, blocks as i32);
+        let run = |iterations: usize| {
+            for _ in 0..iterations {
+                let mut builder = runtime.stream().launch_builder(&function);
+                builder
+                    .arg(&packed_ptr)
+                    .arg(&planes.codes)
+                    .arg(&planes.scales)
+                    .arg(&planes.bsums)
+                    .arg(&null)
+                    .arg(&output)
+                    .arg(&rows_u64)
+                    .arg(&n_i32)
+                    .arg(&blocks_i32);
+                // SAFETY: arguments match the dense tensor-core entry.
+                unsafe {
+                    builder.launch(LaunchConfig {
+                        grid_dim: (
+                            n.div_ceil(MMA_TILE_COLS) as u32,
+                            rows.div_ceil(GEMM_TILE_ROWS) as u32,
+                            1,
+                        ),
+                        block_dim: (GEMM_THREADS, 1, 1),
+                        shared_mem_bytes: 0,
+                    })
+                }
+                .unwrap();
+            }
+            runtime.drain_for_unmap().unwrap();
+        };
+        run(20);
+        let iterations = 100;
+        let start = std::time::Instant::now();
+        run(iterations);
+        let ms = start.elapsed().as_secs_f64() * 1e3 / iterations as f64;
+        let tops = 2.0 * (rows * k * n) as f64 / (ms * 1e-3) / 1e12;
+        eprintln!(
+            "q8 mma Q4_K M={rows} K={k} N={n} [{defines}]: {ms:.3} ms/call, {tops:.1} TOPS, {} regs, {} B local, {} B shared",
+            function.num_regs().unwrap(),
+            function.local_size_bytes().unwrap(),
+            function.shared_size_bytes().unwrap()
+        );
+        // SAFETY: every allocation is live and unused from here on.
+        unsafe {
+            for ptr in [activation_ptr, packed_ptr, workspace, output] {
+                runtime.free_raw(ptr).unwrap();
+            }
+        }
+    }
+}

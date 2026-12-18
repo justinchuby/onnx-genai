@@ -643,7 +643,7 @@ mod tests {
                     body: canonical_packed_mul_mat_body(format, n, k),
                 },
             );
-            crate::gguf_functions::stamp_verified_in_graph(&mut graph);
+            graph.refresh_model_function_specializations();
 
             let param = inspect_complete_linear_parameter(&graph, "original.weight").unwrap();
             assert_eq!(param.rows(), n);

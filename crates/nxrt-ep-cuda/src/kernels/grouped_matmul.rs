@@ -251,34 +251,414 @@ impl KernelFactory for PackedFactory {
             )));
         }
         Ok(Box::new(Packed {
+            q8: packed_q8_format(node, &metadata)?,
             metadata,
             runtime: self.0.clone(),
+            warmed_signature: std::sync::Mutex::new(None),
         }))
     }
+}
+
+/// The integer activation format a packed grouped node declares, if any.
+fn packed_q8_format(
+    node: &Node,
+    metadata: &Metadata,
+) -> Result<Option<super::q8_projection::Q8Format>> {
+    use nxrt_ir::packed_arithmetic::ActivationArithmetic;
+    let arithmetic = ActivationArithmetic::from_node(node).map_err(EpError::KernelFailed)?;
+    if arithmetic == ActivationArithmetic::Float32 {
+        return Ok(None);
+    }
+    let name = metadata.format().name();
+    super::block_quantized_matmul::BlockFormat::parse_projection(name)
+        .ok()
+        .and_then(|format| super::q8_projection::Q8Format::new(arithmetic, format))
+        .map(Some)
+        .ok_or_else(|| {
+            EpError::KernelFailed(format!(
+                "cuda_ep PackedGroupedMatMul: activation_arithmetic='{}' is not implemented for format {name}; select 'float32'",
+                arithmetic.name()
+            ))
+        })
+}
+
+/// Integer-arithmetic workspace: the route status word, then the quantized
+/// activation planes, then (for expert-grouped tiles) the bucketing tables,
+/// each region 256-byte aligned.
+const Q8_ROUTE_STATUS_BYTES: usize = 256;
+/// Decode-sized activation planes stay resident like other captured scratch.
+const Q8_PERSISTENT_MAX_ROWS: usize = 64;
+
+/// One plan for both workspace preparation and execution, so they cannot
+/// disagree about which regions exist.
+struct Q8RoutedWorkspace {
+    layout: super::q8_projection::Q8Layout,
+    grouping: Option<super::q8_projection::Q8Grouping>,
+    /// Byte offset of the activation planes.
+    planes: usize,
+    /// Byte offset of the grouping tables.
+    tables: usize,
+    total: usize,
+}
+
+impl Q8RoutedWorkspace {
+    fn new(
+        format: super::q8_projection::Q8Format,
+        rows: usize,
+        k: usize,
+        routes: usize,
+        groups: usize,
+        tensor_cores: bool,
+    ) -> Result<Self> {
+        let layout = super::q8_projection::Q8Layout::new(format, rows, k)?;
+        let grouping = super::q8_projection::Q8Grouping::plan(tensor_cores, routes, groups);
+        let planes = Q8_ROUTE_STATUS_BYTES;
+        let tables = planes.checked_add(layout.total);
+        let total = tables
+            .and_then(|tables| tables.checked_add(grouping.map_or(0, |grouping| grouping.total)));
+        let (Some(tables), Some(total)) = (tables, total) else {
+            return Err(EpError::KernelFailed(format!(
+                "cuda_ep PackedGroupedMatMul integer activation workspace for {rows} rows, K={k}, {routes} routes overflows usize; reduce the batch"
+            )));
+        };
+        Ok(Self {
+            layout,
+            grouping,
+            planes,
+            tables,
+            total,
+        })
+    }
+
+    fn requirement(&self, rows: usize) -> Result<nxrt_ep_api::WorkspaceRequirement> {
+        let bytes = u64::try_from(self.total).map_err(|_| {
+            EpError::KernelFailed(
+                "cuda_ep PackedGroupedMatMul integer activation workspace overflows u64; reduce the batch".into(),
+            )
+        })?;
+        Ok(nxrt_ep_api::WorkspaceRequirement {
+            capacity: nxrt_ep_api::CapacityRange::exact(bytes),
+            alignment: Q8_ROUTE_STATUS_BYTES,
+            lifetime: if rows <= Q8_PERSISTENT_MAX_ROWS {
+                nxrt_ep_api::WorkspaceLifetime::SessionPersistent
+            } else {
+                nxrt_ep_api::WorkspaceLifetime::StepScoped
+            },
+        })
+    }
+}
+
+/// Latch code for an out-of-range expert id in a captured or sync-deferred
+/// routed projection; eager runs report the same violation synchronously.
+pub const PACKED_GROUPED_CAPTURE_ERROR_ROUTE: u32 = 32_768;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PackedSignature {
+    activation: Vec<usize>,
+    indices: Vec<usize>,
+    indices_dtype: DataType,
+    output: Vec<usize>,
 }
 
 struct Packed {
     metadata: Metadata,
     runtime: Arc<CudaRuntime>,
+    /// Exact shape signature of the last eager fast-path launch. Capture is
+    /// admitted only for that signature, so a graph never records a launch
+    /// whose geometry was not first validated eagerly.
+    warmed_signature: std::sync::Mutex<Option<PackedSignature>>,
+    /// Set when the node declares integer `activation_arithmetic`.
+    q8: Option<super::q8_projection::Q8Format>,
+}
+
+impl Packed {
+    fn q8_workspace(
+        &self,
+        format: super::q8_projection::Q8Format,
+        rows: usize,
+        k: usize,
+        routes: usize,
+    ) -> Result<Q8RoutedWorkspace> {
+        let groups = self.metadata.shape().first().copied().unwrap_or(0);
+        let tensor_cores = self.runtime.capabilities().arch_tier().has_tensor_cores();
+        Q8RoutedWorkspace::new(format, rows, k, routes, groups, tensor_cores)
+    }
+
+    fn execute_q8(
+        &self,
+        format: super::q8_projection::Q8Format,
+        x: &[TensorView],
+        y: &mut [TensorMut],
+        l: &nxrt_ep_api::packed_routed::GroupLayout,
+        workspace: Option<nxrt_ep_api::WorkspaceView>,
+        capturing: bool,
+    ) -> Result<()> {
+        let rows = x[0].shape[0];
+        let plan = self.q8_workspace(format, rows, l.k, l.routes)?;
+        let layout = plan.layout;
+        let needed = plan.total;
+        let region = std::alloc::Layout::from_size_align(needed, Q8_ROUTE_STATUS_BYTES)
+            .map_err(|error| {
+                EpError::KernelFailed(format!(
+                    "cuda_ep PackedGroupedMatMul integer activation workspace of {needed} bytes is not representable: {error}; reduce the batch"
+                ))
+            })?;
+        let [ws] = nxrt_ep_api::WorkspaceLayout::new([region])?
+            .bind(workspace)
+            .map_err(|cause| {
+                EpError::KernelFailed(format!(
+                    "cuda_ep PackedGroupedMatMul integer activation_arithmetic needs a {needed}-byte, {Q8_ROUTE_STATUS_BYTES}-byte-aligned caller workspace for {rows} activation rows of K={}: {cause}",
+                    l.k
+                ))
+            })?;
+        let latch = self.runtime.capture_error_ptr();
+        if capturing && latch == 0 {
+            return Err(EpError::KernelFailed(
+                "cuda_ep PackedGroupedMatMul integer activation_arithmetic capture needs the runtime capture-error latch; run this projection eagerly".into(),
+            ));
+        }
+        let base = cuptr(ws.ptr().as_ptr() as *const c_void);
+        let planes = base + plan.planes as u64;
+        let arithmetic_status = planes + layout.status as u64;
+        let deferred = latch != 0 && (capturing || self.runtime.eager_sync_deferred());
+        let (route_status, route_bit, status, status_override) = if deferred {
+            (
+                latch,
+                PACKED_GROUPED_CAPTURE_ERROR_ROUTE,
+                latch,
+                super::q8_projection::Q8_CAPTURE_ERROR_ARITHMETIC,
+            )
+        } else {
+            // SAFETY: the checked workspace covers both four-byte status words.
+            unsafe {
+                self.runtime.htod(&[0; 4], base)?;
+                self.runtime.htod(&[0; 4], arithmetic_status)?;
+            }
+            (base, 1, arithmetic_status, 0)
+        };
+        let signature = PackedSignature {
+            activation: x[0].shape.to_vec(),
+            indices: x[2].shape.to_vec(),
+            indices_dtype: x[2].dtype,
+            output: y[0].shape.to_vec(),
+        };
+        let mut warmed = self
+            .warmed_signature
+            .lock()
+            .expect("cuda_ep PackedGroupedMatMul capture signature poisoned");
+        if capturing && warmed.as_ref() != Some(&signature) {
+            return Err(EpError::KernelFailed(
+                "cuda_ep PackedGroupedMatMul: shape changed during CUDA graph capture; warm the exact decode signature before capture".into(),
+            ));
+        }
+        let ptr = |tensor: &TensorView| cuptr(tensor.data_ptr::<u8>() as *const c_void);
+        super::q8_projection::launch_routed(
+            &self.runtime,
+            &super::q8_projection::Q8RoutedProjection {
+                format,
+                activation: ptr(&x[0]),
+                packed: ptr(&x[1]),
+                indices: ptr(&x[2]),
+                indices_i64: x[2].dtype == DataType::Int64,
+                output: cuptr(y[0].data_ptr_mut::<u8>() as *const c_void),
+                workspace: planes,
+                layout,
+                status,
+                status_override,
+                route_status,
+                route_bit,
+                rows,
+                routes: l.routes,
+                groups: l.groups,
+                selections: l.selections,
+                k: l.k,
+                n: l.n,
+                grouping: plan
+                    .grouping
+                    .map(|grouping| (base + plan.tables as u64, grouping)),
+            },
+        )?;
+        if !deferred {
+            let mut route = [0; 4];
+            let mut arithmetic = [0; 4];
+            // SAFETY: both live status words cover exactly four bytes.
+            unsafe {
+                self.runtime.dtoh(&mut route, route_status)?;
+                self.runtime.dtoh(&mut arithmetic, status)?;
+            }
+            if u32::from_ne_bytes(route) != 0 {
+                return Err(fail(
+                    Op::GroupedMatMul { transposed: true },
+                    format!(
+                        "group_indices contains a value outside [0, {}); provide valid expert IDs",
+                        l.groups
+                    ),
+                ));
+            }
+            if let Some(message) = super::q8_projection::status_error(
+                format,
+                rows,
+                l.k,
+                u32::from_ne_bytes(arithmetic),
+            ) {
+                return Err(EpError::KernelFailed(format!(
+                    "cuda_ep PackedGroupedMatMul: {message}"
+                )));
+            }
+        }
+        if !capturing {
+            *warmed = Some(signature);
+        }
+        Ok(())
+    }
+
+    fn fast_path(
+        &self,
+        l: &nxrt_ep_api::packed_routed::GroupLayout,
+        x: &[TensorView],
+        output_address: usize,
+    ) -> bool {
+        use super::block_quantized_matmul::{ROUTED_ACTIVATION_ALIGN, ROUTED_PACKED_ALIGN};
+        let aligned = |address: usize, align: usize| address.is_multiple_of(align);
+        let index_align = if x[2].dtype == DataType::Int64 { 8 } else { 4 };
+        l.n > 0
+            && super::block_quantized_matmul::routed_projection_supported(
+                self.metadata.format().name(),
+                l.k,
+                l.n,
+            )
+            && aligned(x[0].data_ptr::<u8>() as usize, ROUTED_ACTIVATION_ALIGN)
+            && aligned(x[1].data_ptr::<u8>() as usize, ROUTED_PACKED_ALIGN)
+            && aligned(x[2].data_ptr::<u8>() as usize, index_align)
+            && aligned(output_address, std::mem::align_of::<f32>())
+    }
+
+    fn execute_fast(
+        &self,
+        x: &[TensorView],
+        y: &mut [TensorMut],
+        l: &nxrt_ep_api::packed_routed::GroupLayout,
+        workspace: Option<nxrt_ep_api::WorkspaceView>,
+        capturing: bool,
+    ) -> Result<()> {
+        let signature = PackedSignature {
+            activation: x[0].shape.to_vec(),
+            indices: x[2].shape.to_vec(),
+            indices_dtype: x[2].dtype,
+            output: y[0].shape.to_vec(),
+        };
+        let mut warmed = self
+            .warmed_signature
+            .lock()
+            .expect("cuda_ep PackedGroupedMatMul capture signature poisoned");
+        if capturing && warmed.as_ref() != Some(&signature) {
+            return Err(EpError::KernelFailed(
+                "cuda_ep PackedGroupedMatMul: shape changed during CUDA graph capture; warm the exact decode signature before capture".into(),
+            ));
+        }
+        // The lane-owned status word is part of this kernel's declared
+        // workspace contract on every path. Eager runs validate expert ids
+        // through it synchronously; captured and sync-deferred runs latch the
+        // violation into the runtime's capture-error word instead.
+        let lane_status = super::packed_validation::status(workspace, "PackedGroupedMatMul")?;
+        let latch = self.runtime.capture_error_ptr();
+        if capturing && latch == 0 {
+            return Err(EpError::KernelFailed(
+                "cuda_ep PackedGroupedMatMul: CUDA graph capture needs the runtime capture-error latch to validate expert ids; run this projection eagerly on runtimes without one".into(),
+            ));
+        }
+        let deferred = latch != 0 && (capturing || self.runtime.eager_sync_deferred());
+        let (status, status_bit) = if deferred {
+            (latch, PACKED_GROUPED_CAPTURE_ERROR_ROUTE)
+        } else {
+            // SAFETY: the checked caller-owned status region covers four bytes.
+            unsafe { self.runtime.htod(&[0; 4], lane_status)? };
+            (lane_status, 1)
+        };
+        let ptr = |tensor: &TensorView| cuptr(tensor.data_ptr::<u8>() as *const c_void);
+        super::block_quantized_matmul::launch_routed_projection(
+            &self.runtime,
+            self.metadata.format().name(),
+            &super::block_quantized_matmul::RoutedProjection {
+                activation: ptr(&x[0]),
+                packed: ptr(&x[1]),
+                indices: ptr(&x[2]),
+                indices_i64: x[2].dtype == DataType::Int64,
+                output: cuptr(y[0].data_ptr_mut::<u8>() as *const c_void),
+                status,
+                status_bit,
+                routes: l.routes,
+                groups: l.groups,
+                selections: l.selections,
+                k: l.k,
+                n: l.n,
+            },
+        )?;
+        if !deferred {
+            let mut bytes = [0; 4];
+            // SAFETY: the live flag covers exactly four bytes.
+            unsafe { self.runtime.dtoh(&mut bytes, status)? };
+            if u32::from_ne_bytes(bytes) != 0 {
+                return Err(fail(
+                    Op::GroupedMatMul { transposed: true },
+                    format!(
+                        "group_indices contains a value outside [0, {}); provide valid expert IDs",
+                        l.groups
+                    ),
+                ));
+            }
+        }
+        if !capturing {
+            *warmed = Some(signature);
+        }
+        Ok(())
+    }
 }
 
 impl Kernel for Packed {
     fn capture_support(&self) -> CaptureSupport {
-        CaptureSupport::unsupported(
-            "packed grouped projection reads route validation status on the host",
-        )
+        if self.runtime.capture_error_ptr() != 0
+            && self
+                .warmed_signature
+                .lock()
+                .expect("cuda_ep PackedGroupedMatMul capture signature poisoned")
+                .is_some()
+        {
+            CaptureSupport::Supported
+        } else {
+            CaptureSupport::unsupported(
+                "packed grouped projection captures only a warmed fast-path signature; other formats read route validation status on the host",
+            )
+        }
     }
 
     fn workspace_requirement(
         &self,
         inputs: &[TensorMetadata<'_>],
-        _outputs: &[nxrt_ep_api::OutputMetadata<'_>],
+        outputs: &[nxrt_ep_api::OutputMetadata<'_>],
     ) -> Result<WorkspacePreparation> {
+        let routing =
+            super::packed_validation::routing_needed(inputs.get(2).map(|input| input.shape), None);
+        // A zero-width bank only validates expert ids (see `execute_in_context`).
+        let projects = self.metadata.shape().get(1).is_some_and(|&n| n > 0);
+        if let Some(format) = self.q8
+            && routing
+            && projects
+            && let Some([rows, k]) = inputs.first().map(|input| input.shape)
+        {
+            // The checked geometry execution uses; never multiply raw shapes.
+            let l = nxrt_ep_api::packed_routed::packed_group_metadata_layout(
+                &self.metadata,
+                inputs,
+                outputs,
+            )?;
+            return Ok(WorkspacePreparation::Ready(
+                self.q8_workspace(format, *rows, *k, l.routes)?
+                    .requirement(*rows)?,
+            ));
+        }
         Ok(WorkspacePreparation::Ready(
-            super::packed_validation::requirement(super::packed_validation::routing_needed(
-                inputs.get(2).map(|input| input.shape),
-                None,
-            )),
+            super::packed_validation::requirement(routing),
         ))
     }
 
@@ -317,6 +697,21 @@ impl Kernel for Packed {
         }
         if !super::packed_validation::routing_needed(Some(x[2].shape), None) {
             return Ok(());
+        }
+        let capturing = self.runtime.is_capturing()?;
+        // A zero-width projection has nothing to quantize; the generic path
+        // still validates every expert id.
+        if let Some(format) = self.q8.filter(|_| l.n > 0) {
+            return self.execute_q8(format, x, y, &l, workspace, capturing);
+        }
+        let output_address = y[0].data_ptr_mut::<u8>() as usize;
+        if self.fast_path(&l, x, output_address) {
+            return self.execute_fast(x, y, &l, workspace, capturing);
+        }
+        if capturing {
+            return Err(EpError::KernelFailed(
+                "cuda_ep PackedGroupedMatMul: this format or shape has no capture-safe routed kernel; run it eagerly".into(),
+            ));
         }
         let status = super::packed_validation::status(workspace, "PackedGroupedMatMul")?;
         // SAFETY: the checked caller-owned status region covers four bytes.

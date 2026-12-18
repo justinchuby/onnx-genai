@@ -1452,6 +1452,30 @@ pub trait NodeRunState: Any + Send + Sync {
     fn restore_portable(&self, source: &[u8]) -> Result<()>;
 }
 
+/// Validate the arity of a kernel's input/output slices.
+pub fn check_arity(
+    op: &str,
+    inputs: &[TensorView],
+    outputs: &[TensorMut],
+    min_inputs: usize,
+    max_inputs: usize,
+    outputs_wanted: usize,
+) -> Result<()> {
+    if inputs.len() < min_inputs || inputs.len() > max_inputs {
+        return Err(crate::EpError::KernelFailed(format!(
+            "{op}: expected {min_inputs}..={max_inputs} inputs, got {}",
+            inputs.len()
+        )));
+    }
+    if outputs.len() < outputs_wanted {
+        return Err(crate::EpError::KernelFailed(format!(
+            "{op}: expected at least {outputs_wanted} output(s), got {}",
+            outputs.len()
+        )));
+    }
+    Ok(())
+}
+
 /// A kernel ready to execute a specific op with specific shapes (§4.2).
 pub trait Kernel: Send + KernelType {
     /// Positional inputs for which a plugin kernel can consume certified

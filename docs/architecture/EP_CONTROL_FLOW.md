@@ -43,8 +43,19 @@ retains its bodies, then uses the existing native executor. There is no second
 control-flow interpreter. The CPU facade and hook-free execution leaf share one
 immutable registry, allocator, memory-resource family and lazy workspace pool.
 Root and child executors retain the same leaf and canonical `WeightStore`.
+Graph-kernel roots and their children enter the selected host executor directly.
+On a child-plan cache miss, the executor passes the specialized body and its
+owning context to the compiler supplied by its caller. The session compiler
+still consults session placement policy; the graph-kernel compiler uses its
+original host provider. Mixed execution is owned by the session plan, not the
+selected executor. A mixed child is rejected before caching: the parent's
+workspace can only be lent to an executor using the identical provider.
 Configure the allocator before sharing the execution context; `with_memory`
 returns an error rather than splitting an already-shared resource family.
+
+Provider passes, post-pass EPContext handling, and local function legalization
+run during graph preparation. Plan assembly takes the prepared graph and its
+selected provider under the same artifact transaction.
 
 `NestedGraphPolicy::PreserveForOwner` prevents ORT's innermost-first partitioning
 from replacing body operators before the owner can match them. The plugin
@@ -130,14 +141,16 @@ parked allocation reports an error, then returns the first cleanup failure.
 The scope adds no allocation, memory-governor request or provider callback to an
 already-clean run.
 
-`HostTensorRef<'a>` and `InferenceSession::run_host_inputs` expose that same run
-boundary to contiguous fixed-width host storage without manufacturing an owning
+`nxrt_ep_api::HostTensorRef<'a>` and `InferenceSession::run_host_inputs` expose that
+same run boundary to contiguous fixed-width host storage without manufacturing an owning
 Tensor or a fake import guard. Shape and backing slices remain borrowed for the
 call. Construction checks addressable storage size and backing capacity; padding
 is excluded from logical data. Existing dtype/shape checks and input alignment,
 read-only, shared-storage and graph-output guards still select direct borrowing
 or the ordinary upload path. Owned Tensor inputs and borrowed views use the same
 run implementation, including managed-string handling on the owned path.
+`Tensor::borrow_host` preserves a certified original backing only when the view
+fits that allocation.
 
 This entry point returns tensor outputs and currently rejects heterogeneous
 plans explicitly. It preserves existing staging allocation policy: direct input
@@ -196,6 +209,12 @@ default; other attribute errors still propagate. Real ORT conformance includes
 zero-valued integer and float attributes so a reader cannot silently decline
 the complete graph at this boundary.
 Large initializer payloads remain lazy; discovery does not copy all weights.
+
+For a fused plugin node, the ABI bridge retains the selected claim's source
+graph and compiled kernel together. The executor replays that graph using
+current shapes and available runtime shape operands. The same artifact queries
+certified retained Host KV tails from the pinned plugin image; model-authored
+attributes grant neither capability.
 
 For native legacy-plugin claims containing nested bodies, Compute may allocate
 owned outputs with their actual runtime geometry. Ordinary plugin tensor-DAG

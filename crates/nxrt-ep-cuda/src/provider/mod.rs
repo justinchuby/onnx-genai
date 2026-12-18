@@ -402,6 +402,24 @@ pub struct CudaExecutionProvider {
     /// producer instances instead of a controllable test double. Empty until a
     /// model with `QMoE` nodes is compiled; drained at teardown.
     route_telemetry_registry: Arc<crate::kernels::qmoe::RouteTelemetrySourceRegistry>,
+    /// Shared `NXRT_PACKED_ACTIVATION_ARITHMETIC` policy read once at
+    /// construction, restricted to arithmetics CUDA kernels implement. An
+    /// invalid value is kept as its error so graph optimization fails closed.
+    packed_arithmetic: std::result::Result<
+        Option<nxrt_optimizer::quantized_matmul::PackedArithmeticPolicy>,
+        String,
+    >,
+    /// Set for plugin-constructed providers, whose hosts have no request-level
+    /// latch read: each owned graph replay then runs inside its own validation
+    /// generation and reports violations from the replay call itself.
+    owned_replay_validation: Option<Mutex<OwnedReplayValidation>>,
+}
+
+/// The plugin provider's validation owner, plus a generation whose readback
+/// failed and must be consumed before another replay may open one.
+struct OwnedReplayValidation {
+    registration: nxrt_ep_api::DeviceValidationRegistration,
+    unconsumed: Option<nxrt_ep_api::DeviceValidationToken>,
 }
 
 struct RouteFinalizationAdmissionGuard<'a> {
@@ -899,6 +917,10 @@ impl CudaExecutionProvider {
             route_prepare_commit_interlock: Mutex::new(None),
             route_diag: Arc::new(RouteResidencyDiagnostics::default()),
             route_telemetry_registry,
+            packed_arithmetic: nxrt_optimizer::quantized_matmul::PackedArithmeticPolicy::from_env(
+                crate::kernels::implements_packed_arithmetic,
+            ),
+            owned_replay_validation: None,
         };
         if let Some(residency) = provider.residency.as_ref() {
             residency
@@ -1383,12 +1405,91 @@ impl CudaExecutionProvider {
         ordinal: u32,
         offload_policy: Option<DeviceOffloadPolicy>,
     ) -> Result<Self> {
-        Self::new_with_offload_policy_and_contract(
+        let mut provider = Self::new_with_offload_policy_and_contract(
             ordinal,
             offload_policy.unwrap_or_else(DeviceOffloadPolicy::from_env),
             ConvTransposeContract::OrtPlugin,
             false,
-        )
+        )?;
+        provider.require_synchronous_validation()?;
+        Ok(provider)
+    }
+
+    /// Plugin hosts (ORT `Compute`, the owned graph ABI) never read the
+    /// device validation latch at a request boundary. Eager kernels therefore
+    /// report index, position and arithmetic violations synchronously, and
+    /// each owned graph replay validates its own generation before returning.
+    fn require_synchronous_validation(&mut self) -> Result<()> {
+        self.runtime.set_defer_eager_sync(false);
+        self.owned_replay_validation = Some(Mutex::new(OwnedReplayValidation {
+            registration: self.runtime.register_device_validation_owner()?,
+            unconsumed: None,
+        }));
+        Ok(())
+    }
+
+    /// Replay one owned graph inside its own validation generation, so a
+    /// latched violation fails this call rather than surfacing in no later
+    /// read. The capture gate's synchronizing section spans the capture
+    /// check, latch clear, replay and readback, so no capture can start in
+    /// between and record the clear. A caller that already owns the open
+    /// generation (a native executor) replays under it unchanged.
+    pub(crate) fn replay_owned_with_validation(
+        &self,
+        token: DeviceGraphToken,
+        replay: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        let Some(validation) = self.owned_replay_validation.as_ref() else {
+            return replay();
+        };
+        let _section = nxrt_cuda_memory::capture_gate::synchronizing_section();
+        let mut state = validation.lock().map_err(|_| {
+            EpError::KernelFailed("cuda_ep: owned replay validation lock is poisoned".into())
+        })?;
+        if let Some(generation) = state.unconsumed {
+            // A previous replay already returned its readback error; finish
+            // that generation before opening another.
+            self.runtime.synchronize()?;
+            self.runtime
+                .consume_device_validation(&state.registration, generation)?;
+            state.unconsumed = None;
+        }
+        if !self.runtime.device_validation_idle() {
+            return replay();
+        }
+        if self.runtime.is_capturing()? {
+            return Err(EpError::KernelFailed(
+                "cuda_ep: cannot replay an owned CUDA graph while the stream is capturing; end or abort the active capture first".into(),
+            ));
+        }
+        if !self.runtime.has_owned_graph(token)? {
+            return Err(EpError::KernelFailed(format!(
+                "cuda_ep: owned CUDA graph {token:?} is not installed; capture it before replaying"
+            )));
+        }
+        let generation = self.runtime.begin_device_validation(&state.registration)?;
+        if let Err(error) = self.runtime.activate_device_validation(generation) {
+            let _ = self.runtime.abort_device_validation_submission(generation);
+            return Err(error);
+        }
+        state.unconsumed = Some(generation);
+        let replayed = replay();
+        let completed = self.runtime.synchronize();
+        let flags = self
+            .runtime
+            .consume_device_validation(&state.registration, generation);
+        if flags.is_ok() {
+            state.unconsumed = None;
+        }
+        replayed?;
+        completed?;
+        match flags? {
+            0 => Ok(()),
+            flags => Err(EpError::KernelFailed(format!(
+                "cuda_ep: owned CUDA graph replay failed device validation (flags=0x{flags:x}): {}; its outputs are invalid",
+                crate::kernels::describe_capture_error(flags).unwrap_or_default()
+            ))),
+        }
     }
 
     /// Construct a stateless Native plugin with only authority-managed VMM.
@@ -1429,6 +1530,8 @@ impl CudaExecutionProvider {
                 "CUDA device {ordinal} cannot expose governed plugin allocation without authority-managed VMM; use a device and driver that support CUDA VMM"
             )));
         }
+        let mut provider = provider;
+        provider.require_synchronous_validation()?;
         Ok(provider)
     }
 

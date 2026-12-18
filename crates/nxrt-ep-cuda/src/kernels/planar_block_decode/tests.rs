@@ -7,7 +7,7 @@
 //! against the CPU `block_dequant` reference, we test the **host mirror** (a
 //! bit-identical Rust transcription of the device arithmetic) against the
 //! independently-vetted CPU planar oracle
-//! [`nxrt_ep_cpu::kernels::planar_block_quant`], plus the pure host
+//! [`nxrt_ep_ops::planar_block_quant`], plus the pure host
 //! surfaces (geometry/aux length validation, dtype selection, capability
 //! strings).
 //!
@@ -22,7 +22,7 @@
 //! adjacent in [`super`] so their correspondence is auditable by inspection.
 
 use super::*;
-use nxrt_ep_cpu::kernels::planar_block_quant::{
+use nxrt_ep_ops::planar_block_quant::{
     FP4_MICROSCALE_BLOCK, FP4_PACK_FACTOR, PlanarBlockFormat, PlanarLayout, dequantize_planar_kn,
     planar_block_matmul,
 };
@@ -162,7 +162,7 @@ fn mirror_e4m3_anchors() {
 /// byte — this is what makes the mirror a faithful stand-in for the oracle.
 #[test]
 fn mirror_primitives_match_cpu_over_all_bytes() {
-    use nxrt_ep_cpu::kernels::block_dequant::{decode_e2m1, decode_e4m3fn, decode_e8m0_scale};
+    use nxrt_ep_ops::block_dequant::{decode_e2m1, decode_e4m3fn, decode_e8m0_scale};
     for code in 0u16..=255 {
         let code = code as u8;
 

@@ -2,13 +2,9 @@
 use crate::tokenization::{SpecialTokenHandling, has_byte_decoder};
 use anyhow::{Context, ensure};
 use nxrt_model_io::Tokenizer;
-use std::{
-    borrow::Cow,
-    collections::{HashMap, VecDeque},
-    num::NonZeroUsize,
-    sync::Arc,
-};
-use tokenizers::{Decoder as _, decoders::DecoderWrapper};
+use nxrt_model_io::decoder::{DecodeStage, Replace, ReplacePattern};
+use std::{borrow::Cow, collections::VecDeque, num::NonZeroUsize, sync::Arc};
+use tokenizers::decoders::Decode as _;
 
 /// Explicit decoder boundaries establish how token units become a stream.
 /// Fuse joins already valid UTF8 strings; it never assigns byte-fallback meaning
@@ -24,11 +20,11 @@ impl StreamBoundary {
         !matches!(self, Self::ByteFallback)
     }
 }
-fn stream_boundary(stage: &DecoderWrapper) -> Option<StreamBoundary> {
+fn stream_boundary(stage: &DecodeStage) -> Option<StreamBoundary> {
     match stage {
-        DecoderWrapper::ByteFallback(_) => Some(StreamBoundary::ByteFallback),
-        DecoderWrapper::ByteLevel(_) => Some(StreamBoundary::ByteLevel),
-        DecoderWrapper::Fuse(_) => Some(StreamBoundary::FusedText),
+        DecodeStage::ByteFallback(_) => Some(StreamBoundary::ByteFallback),
+        DecodeStage::ByteLevel(_) => Some(StreamBoundary::ByteLevel),
+        DecodeStage::Fuse(_) => Some(StreamBoundary::FusedText),
         _ => None,
     }
 }
@@ -39,13 +35,13 @@ struct StreamCapability {
     supported: bool,
 }
 impl StreamCapability {
-    fn resolve(decoder: &DecoderWrapper) -> anyhow::Result<Self> {
-        fn visit(stage: &DecoderWrapper, facts: &mut StreamCapability) -> anyhow::Result<()> {
-            if let DecoderWrapper::Sequence(sequence) = stage {
-                for stage in sequence.get_decoders() {
-                    visit(stage, facts)?;
+    fn resolve(decoder: &DecodeStage) -> Self {
+        fn visit(stage: &DecodeStage, facts: &mut StreamCapability) {
+            if let DecodeStage::Sequence(sequence) = stage {
+                for stage in sequence {
+                    visit(stage, facts);
                 }
-                return Ok(());
+                return;
             }
             if let Some(boundary) = stream_boundary(stage) {
                 if facts.boundary.is_none() {
@@ -56,18 +52,14 @@ impl StreamCapability {
                 } else {
                     facts.supported = false;
                 }
-                return Ok(());
+                return;
             }
             match stage {
-                DecoderWrapper::Replace(_) | DecoderWrapper::Strip(_)
-                    if facts.boundary.is_none() => {}
-                DecoderWrapper::Strip(strip)
+                DecodeStage::Replace(_) | DecodeStage::Strip(_) if facts.boundary.is_none() => {}
+                DecodeStage::Strip(strip)
                     if facts.fused || (strip.start == 0 && strip.stop == 0) => {}
-                DecoderWrapper::Replace(replace) if facts.fused => {
-                    if matches!(
-                        replacement_kind(replace)?,
-                        ReplacePatternKind::Literal | ReplacePatternKind::Empty
-                    ) {
+                DecodeStage::Replace(replace) if facts.fused => {
+                    if !replace_is_regex(replace) {
                         facts.literal = true;
                     } else {
                         facts.supported = false;
@@ -75,7 +67,6 @@ impl StreamCapability {
                 }
                 _ => facts.supported = false,
             }
-            Ok(())
         }
         let mut facts = Self {
             boundary: None,
@@ -83,8 +74,8 @@ impl StreamCapability {
             literal: false,
             supported: true,
         };
-        visit(decoder, &mut facts)?;
-        Ok(facts)
+        visit(decoder, &mut facts);
+        facts
     }
     fn streamable(&self) -> bool {
         self.boundary.is_some() && self.supported
@@ -378,275 +369,13 @@ impl std::hash::Hash for FallbackRun {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ReplacePatternKind {
-    Literal,
-    Empty,
-    Regex,
-}
-#[derive(Clone, Copy)]
-enum ProbeMode {
-    Root,
-    Pattern,
-    Text,
-    RegexText,
-    Content,
-}
-#[derive(Debug)]
-pub(crate) struct ProbeError;
-impl std::fmt::Display for ProbeError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(
-            "unexpected canonical Replace serialization; use a supported tokenizers version",
-        )
-    }
-}
-impl std::error::Error for ProbeError {}
-impl serde::ser::Error for ProbeError {
-    fn custom<T: std::fmt::Display>(_: T) -> Self {
-        Self
-    }
-}
-struct PatternProbe {
-    mode: ProbeMode,
-    kind: Option<ReplacePatternKind>,
-    pattern_bytes: Option<usize>,
-    content_bytes: Option<usize>,
-}
-impl serde::ser::SerializeStruct for &mut PatternProbe {
-    type Ok = ();
-    type Error = ProbeError;
-    fn serialize_field<T: serde::Serialize + ?Sized>(
-        &mut self,
-        key: &'static str,
-        value: &T,
-    ) -> Result<(), ProbeError> {
-        if key == "pattern" || key == "content" {
-            let mode = self.mode;
-            self.mode = if key == "pattern" {
-                ProbeMode::Pattern
-            } else {
-                ProbeMode::Content
-            };
-            let result = value.serialize(&mut **self);
-            self.mode = mode;
-            result
-        } else {
-            Ok(())
-        }
-    }
-    fn end(self) -> Result<(), ProbeError> {
-        Ok(())
-    }
-}
-impl serde::Serializer for &mut PatternProbe {
-    type Ok = ();
-    type Error = ProbeError;
-    type SerializeSeq = serde::ser::Impossible<(), ProbeError>;
-    type SerializeTuple = serde::ser::Impossible<(), ProbeError>;
-    type SerializeTupleStruct = serde::ser::Impossible<(), ProbeError>;
-    type SerializeTupleVariant = serde::ser::Impossible<(), ProbeError>;
-    type SerializeMap = serde::ser::Impossible<(), ProbeError>;
-    type SerializeStruct = Self;
-    type SerializeStructVariant = serde::ser::Impossible<(), ProbeError>;
-    fn serialize_struct(self, _: &'static str, _: usize) -> Result<Self, ProbeError> {
-        if matches!(self.mode, ProbeMode::Root) {
-            Ok(self)
-        } else {
-            Err(ProbeError)
-        }
-    }
-    fn serialize_str(self, value: &str) -> Result<(), ProbeError> {
-        if matches!(self.mode, ProbeMode::Content) {
-            self.content_bytes = Some(value.len());
-            return Ok(());
-        }
-        if matches!(self.mode, ProbeMode::RegexText) {
-            self.pattern_bytes = Some(value.len());
-            return Ok(());
-        }
-        if matches!(self.mode, ProbeMode::Text) {
-            self.pattern_bytes = Some(value.len());
-            self.kind = Some(if value.is_empty() {
-                ReplacePatternKind::Empty
-            } else {
-                ReplacePatternKind::Literal
-            });
-            Ok(())
-        } else {
-            Err(ProbeError)
-        }
-    }
-    fn serialize_newtype_variant<T: serde::Serialize + ?Sized>(
-        self,
-        _: &'static str,
-        _: u32,
-        variant: &'static str,
-        value: &T,
-    ) -> Result<(), ProbeError> {
-        if !matches!(self.mode, ProbeMode::Pattern) {
-            return Err(ProbeError);
-        }
-        match variant {
-            "String" => {
-                self.mode = ProbeMode::Text;
-                value.serialize(self)
-            }
-            "Regex" => {
-                self.kind = Some(ReplacePatternKind::Regex);
-                self.mode = ProbeMode::RegexText;
-                value.serialize(self)
-            }
-            _ => Err(ProbeError),
-        }
-    }
-    fn serialize_bool(self, _: bool) -> Result<(), ProbeError> {
-        Err(ProbeError)
-    }
-    fn serialize_i8(self, _: i8) -> Result<(), ProbeError> {
-        Err(ProbeError)
-    }
-    fn serialize_i16(self, _: i16) -> Result<(), ProbeError> {
-        Err(ProbeError)
-    }
-    fn serialize_i32(self, _: i32) -> Result<(), ProbeError> {
-        Err(ProbeError)
-    }
-    fn serialize_i64(self, _: i64) -> Result<(), ProbeError> {
-        Err(ProbeError)
-    }
-    fn serialize_u8(self, _: u8) -> Result<(), ProbeError> {
-        Err(ProbeError)
-    }
-    fn serialize_u16(self, _: u16) -> Result<(), ProbeError> {
-        Err(ProbeError)
-    }
-    fn serialize_u32(self, _: u32) -> Result<(), ProbeError> {
-        Err(ProbeError)
-    }
-    fn serialize_u64(self, _: u64) -> Result<(), ProbeError> {
-        Err(ProbeError)
-    }
-    fn serialize_f32(self, _: f32) -> Result<(), ProbeError> {
-        Err(ProbeError)
-    }
-    fn serialize_f64(self, _: f64) -> Result<(), ProbeError> {
-        Err(ProbeError)
-    }
-    fn serialize_char(self, _: char) -> Result<(), ProbeError> {
-        Err(ProbeError)
-    }
-    fn serialize_bytes(self, _: &[u8]) -> Result<(), ProbeError> {
-        Err(ProbeError)
-    }
-    fn serialize_none(self) -> Result<(), ProbeError> {
-        Err(ProbeError)
-    }
-    fn serialize_some<T: serde::Serialize + ?Sized>(self, _: &T) -> Result<(), ProbeError> {
-        Err(ProbeError)
-    }
-    fn serialize_unit(self) -> Result<(), ProbeError> {
-        Err(ProbeError)
-    }
-    fn serialize_unit_struct(self, _: &'static str) -> Result<(), ProbeError> {
-        Err(ProbeError)
-    }
-    fn serialize_unit_variant(
-        self,
-        _: &'static str,
-        _: u32,
-        _: &'static str,
-    ) -> Result<(), ProbeError> {
-        Err(ProbeError)
-    }
-    fn serialize_newtype_struct<T: serde::Serialize + ?Sized>(
-        self,
-        _: &'static str,
-        _: &T,
-    ) -> Result<(), ProbeError> {
-        Err(ProbeError)
-    }
-    fn serialize_seq(self, _: Option<usize>) -> Result<Self::SerializeSeq, ProbeError> {
-        Err(ProbeError)
-    }
-    fn serialize_tuple(self, _: usize) -> Result<Self::SerializeTuple, ProbeError> {
-        Err(ProbeError)
-    }
-    fn serialize_tuple_struct(
-        self,
-        _: &'static str,
-        _: usize,
-    ) -> Result<Self::SerializeTupleStruct, ProbeError> {
-        Err(ProbeError)
-    }
-    fn serialize_tuple_variant(
-        self,
-        _: &'static str,
-        _: u32,
-        _: &'static str,
-        _: usize,
-    ) -> Result<Self::SerializeTupleVariant, ProbeError> {
-        Err(ProbeError)
-    }
-    fn serialize_map(self, _: Option<usize>) -> Result<Self::SerializeMap, ProbeError> {
-        Err(ProbeError)
-    }
-    fn serialize_struct_variant(
-        self,
-        _: &'static str,
-        _: u32,
-        _: &'static str,
-        _: usize,
-    ) -> Result<Self::SerializeStructVariant, ProbeError> {
-        Err(ProbeError)
-    }
-}
-struct ReplacementInfo {
-    kind: ReplacePatternKind,
-    pattern_bytes: usize,
-    content_bytes: usize,
-}
-fn replacement_info(
-    replace: &tokenizers::normalizers::replace::Replace,
-) -> anyhow::Result<ReplacementInfo> {
-    use serde::Serialize as _;
-    let mut probe = PatternProbe {
-        mode: ProbeMode::Root,
-        kind: None,
-        pattern_bytes: None,
-        content_bytes: None,
-    };
-    replace.serialize(&mut probe).context("inspect canonical Replace kind and borrowed string lengths without allocating a decoder plan")?;
-    let kind = probe.kind.context(
-        "canonical Replace serializer omitted its pattern; use matching tokenizers dependency",
-    )?;
-    Ok(ReplacementInfo {
-        kind,
-        pattern_bytes: if kind == ReplacePatternKind::Regex {
-            0
-        } else {
-            probe
-                .pattern_bytes
-                .context("canonical Replace omitted its String pattern length")?
-        },
-        content_bytes: probe
-            .content_bytes
-            .context("canonical Replace omitted replacement content length")?,
-    })
-}
 /// Typed metadata from the actual loaded Replace; no serialization/recompile.
-pub(crate) fn replace_is_regex(replace: &tokenizers::normalizers::replace::Replace) -> bool {
-    matches!(
-        replace.pattern(),
-        tokenizers::normalizers::replace::ReplacePattern::Regex(_)
-    )
+pub(crate) fn replace_is_regex(replace: &Replace) -> bool {
+    matches!(replace.pattern(), ReplacePattern::Regex(_))
 }
-pub(crate) fn contextual_replace_specification_bytes(
-    replace: &tokenizers::normalizers::replace::Replace,
-) -> anyhow::Result<usize> {
+pub(crate) fn contextual_replace_specification_bytes(replace: &Replace) -> anyhow::Result<usize> {
     let pattern = match replace.pattern() {
-        tokenizers::normalizers::replace::ReplacePattern::String(text)
-        | tokenizers::normalizers::replace::ReplacePattern::Regex(text) => text,
+        ReplacePattern::String(text) | ReplacePattern::Regex(text) => text,
     };
     pattern.len().checked_add(replace.content.len()).context(
         "contextual Replace descriptor size overflows; shorten tokenizer decoder pattern/content",
@@ -658,34 +387,28 @@ pub(crate) fn contextual_replace_specification_bytes(
 /// rather than interpreting captures; at most input_bytes + token_count
 /// non-overlapping/zero-width matches can occur across the token strings.
 pub(crate) fn replacement_output_bound(
-    replace: &tokenizers::normalizers::replace::Replace,
+    replace: &Replace,
     input_bytes: usize,
     token_count: usize,
 ) -> anyhow::Result<usize> {
-    let info = replacement_info(replace)?;
-    let matches = if info.kind == ReplacePatternKind::Literal {
-        input_bytes / info.pattern_bytes
-    } else {
-        input_bytes
+    let matches = match replace.pattern() {
+        ReplacePattern::String(text) if !text.is_empty() => input_bytes / text.len(),
+        _ => input_bytes
             .checked_add(token_count)
-            .context("canonical Replace match bound overflow; shorten generated history")?
+            .context("canonical Replace match bound overflow; shorten generated history")?,
     };
     input_bytes
-        .checked_add(matches.checked_mul(info.content_bytes).context(
+        .checked_add(matches.checked_mul(replace.content.len()).context(
             "canonical Replace output bound overflow; shorten history or replacement content",
         )?)
         .context("canonical Replace output bound overflow; shorten history or replacement content")
 }
 
-fn replacement_kind(
-    replace: &tokenizers::normalizers::replace::Replace,
-) -> anyhow::Result<ReplacePatternKind> {
-    Ok(replacement_info(replace)?.kind)
-}
-fn literal_spec_bytes(info: &ReplacementInfo, path_bytes: usize) -> anyhow::Result<usize> {
-    info.pattern_bytes
+fn literal_spec_bytes(pattern: &str, content: &str, path_bytes: usize) -> anyhow::Result<usize> {
+    pattern
+        .len()
         .checked_mul(size_of::<usize>() + 1)
-        .and_then(|n| n.checked_add(info.content_bytes))
+        .and_then(|n| n.checked_add(content.len()))
         .and_then(|n| n.checked_add(path_bytes))
         .and_then(|n| {
             n.checked_add(
@@ -713,17 +436,17 @@ fn validate_literal_sizes(tokenizer: &Tokenizer) -> anyhow::Result<()> {
         path
     }
     fn visit(
-        stage: &DecoderWrapper,
+        stage: &DecodeStage,
         state: &mut Sizes,
         depth: usize,
         path_bytes: usize,
     ) -> anyhow::Result<()> {
-        if let DecoderWrapper::Sequence(sequence) = stage {
+        if let DecodeStage::Sequence(sequence) = stage {
             ensure!(
                 depth < state.indices.len(),
                 "literal decoder sequence nesting exceeds 128 stages; simplify tokenizer.decoder"
             );
-            for (index, stage) in sequence.get_decoders().iter().enumerate() {
+            for (index, stage) in sequence.iter().enumerate() {
                 state.indices[depth] = index;
                 let digits = if index == 0 {
                     1
@@ -742,11 +465,15 @@ fn validate_literal_sizes(tokenizer: &Tokenizer) -> anyhow::Result<()> {
             return Ok(());
         }
         let bytes = match stage {
-            DecoderWrapper::Replace(replace) => {
-                let info = replacement_info(replace)?;
-                literal_spec_bytes(&info, path_bytes)?
+            DecodeStage::Replace(replace) => {
+                // Regex programs are budgeted separately by the contextual plan.
+                let literal = match replace.pattern() {
+                    ReplacePattern::String(text) => text.as_str(),
+                    ReplacePattern::Regex(_) => "",
+                };
+                literal_spec_bytes(literal, &replace.content, path_bytes)?
             }
-            DecoderWrapper::Strip(strip) => (usize::from(strip.start > 0)
+            DecodeStage::Strip(strip) => (usize::from(strip.start > 0)
                 + usize::from(strip.stop > 0))
             .checked_mul(size_of::<StreamTransformSpec>() + size_of::<StreamTransformState>())
             .context("Strip specification size overflow")?,
@@ -790,28 +517,19 @@ impl std::hash::Hash for EmptyInsertion {
     }
 }
 impl EmptyInsertion {
-    fn resolve(
-        replace: &tokenizers::normalizers::replace::Replace,
-        path: &str,
-        remaining: usize,
-    ) -> anyhow::Result<Self> {
-        let info = replacement_info(replace)?;
-        ensure!(
-            info.kind == ReplacePatternKind::Empty,
-            "{path} zero-width insertion requires an empty String pattern; retain the resolved decoder kind"
-        );
-        let bytes = literal_spec_bytes(&info, path.len())?;
+    fn resolve(insertion: &str, path: &str, remaining: usize) -> anyhow::Result<Self> {
+        let bytes = literal_spec_bytes("", insertion, path.len())?;
         ensure!(
             bytes <= remaining,
             "{path} empty Replace specification needs {bytes} bytes with {remaining} bytes remaining in its 4 MiB contract; shorten replacement content"
         );
         let mut content = Vec::new();
         content
-            .try_reserve_exact(replace.content.len())
+            .try_reserve_exact(insertion.len())
             .with_context(|| {
                 format!("allocate admitted {path} empty Replace content; free Host headroom")
             })?;
-        content.extend_from_slice(replace.content.as_bytes());
+        content.extend_from_slice(insertion.as_bytes());
         Ok(Self {
             content,
             path: path.to_owned(),
@@ -840,58 +558,26 @@ impl std::hash::Hash for LiteralReplacement {
     }
 }
 impl LiteralReplacement {
-    fn resolve(
-        replace: &tokenizers::normalizers::replace::Replace,
-        path: &str,
-        remaining: usize,
-    ) -> anyhow::Result<Self> {
-        match replacement_kind(replace)? {
-            ReplacePatternKind::Literal => {}
-            ReplacePatternKind::Empty => anyhow::bail!(
-                "{path} empty literal Replace needs explicit zero-width streaming support; use a nonempty String pattern"
-            ),
-            ReplacePatternKind::Regex => anyhow::bail!(
-                "{path} regex Replace needs separately resolved streaming support; use a nonempty String pattern"
-            ),
-        }
-        let info = replacement_info(replace)?;
-        let bytes = literal_spec_bytes(&info, path.len())?;
+    fn resolve(pattern: &str, content: &str, path: &str, remaining: usize) -> anyhow::Result<Self> {
+        ensure!(
+            !pattern.is_empty(),
+            "{path} empty literal Replace needs explicit zero-width streaming support; use a nonempty String pattern"
+        );
+        let bytes = literal_spec_bytes(pattern, content, path.len())?;
         ensure!(
             bytes <= 4 * 1024 * 1024 && bytes <= remaining,
             "{path} compiled literal Replace needs {bytes} bytes with {remaining} bytes remaining in its 4 MiB specification budget; shorten pattern/content"
         );
-        #[derive(serde::Deserialize)]
-        struct Config {
-            pattern: Pattern,
-            content: String,
-        }
-        #[derive(serde::Deserialize)]
-        enum Pattern {
-            String(String),
-            Regex(String),
-        }
-        let config: Config = serde_json::from_value(
-            serde_json::to_value(replace)
-                .with_context(|| format!("inspect {path} literal Replace configuration"))?,
-        )?;
-        let pattern = match config.pattern {
-            Pattern::String(pattern) if !pattern.is_empty() => pattern.into_bytes(),
-            Pattern::String(_) => anyhow::bail!(
-                "{path} empty literal Replace needs explicit zero-width stream semantics; use a nonempty literal"
-            ),
-            Pattern::Regex(pattern) => anyhow::bail!(
-                "{path} regex Replace {pattern:?} needs separately resolved streaming support for regex Replace; use a nonempty literal String pattern"
-            ),
+        let copy = |text: &str| -> anyhow::Result<Vec<u8>> {
+            let mut bytes = Vec::new();
+            bytes.try_reserve_exact(text.len()).with_context(|| {
+                format!("reserve {path} literal Replace bytes; free host memory or shorten pattern/content")
+            })?;
+            bytes.extend_from_slice(text.as_bytes());
+            Ok(bytes)
         };
-        let content = config.content.into_bytes();
-        ensure!(
-            pattern
-                .len()
-                .checked_mul(size_of::<usize>() + 1)
-                .and_then(|n| n.checked_add(content.len()))
-                .is_some_and(|n| n <= 4 * 1024 * 1024),
-            "{path} literal Replace configuration exceeds its 4 MiB byte/state budget; shorten pattern/content"
-        );
+        let pattern = copy(pattern)?;
+        let content = copy(content)?;
         let mut failure = Vec::new();
         failure.try_reserve_exact(pattern.len()).with_context(|| {
             format!("reserve {path} literal prefix table; free host memory or shorten pattern")
@@ -973,49 +659,17 @@ pub(crate) struct ByteStreamBufferExceeded {
 }
 
 fn flatten<'a>(
-    decoder: &'a DecoderWrapper,
+    decoder: &'a DecodeStage,
     path: String,
-    stages: &mut Vec<(String, &'a DecoderWrapper)>,
+    stages: &mut Vec<(String, &'a DecodeStage)>,
 ) {
-    if let DecoderWrapper::Sequence(sequence) = decoder {
-        for (index, child) in sequence.get_decoders().iter().enumerate() {
+    if let DecodeStage::Sequence(sequence) = decoder {
+        for (index, child) in sequence.iter().enumerate() {
             flatten(child, format!("{path}.decoders[{index}]"), stages);
         }
     } else {
         stages.push((path, decoder));
     }
-}
-
-fn byte_level_alphabet() -> anyhow::Result<HashMap<char, u8>> {
-    // Ask the dependency's public byte adapter for its protocol mapping rather
-    // than infer byte values from glyph code points or a model identity.
-    let alphabet = tokenizers::pre_tokenizers::byte_level::ByteLevel::alphabet()
-        .into_iter()
-        .collect::<Vec<_>>();
-    let vocab = alphabet
-        .iter()
-        .enumerate()
-        .map(|(id, character)| (character.to_string(), serde_json::json!(id)))
-        .collect::<serde_json::Map<_, _>>();
-    let config = serde_json::json!({"version":"1.0","added_tokens":[],
-        "decoder":{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false},
-        "model":{"type":"BPE","vocab":vocab,"merges":[],"unk_token":null,"byte_fallback":false}});
-    let bytes = serde_json::to_vec(&config)?;
-    let pieces = nxrt_llguidance::panic_utils::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        toktrie_hf_tokenizers::ByteTokenizer::from_json_bytes(&bytes)
-    }))
-    .context("resolve the ByteLevel protocol alphabet from the tokenizer adapter")?
-    .decoded_rows()
-    .map(|(_, bytes)| bytes.to_vec())
-    .collect::<Vec<_>>();
-    ensure!(
-        pieces.len() == alphabet.len(),
-        "ByteLevel adapter returned a different alphabet size; use matching tokenizer and byte-adapter dependencies"
-    );
-    alphabet.into_iter().zip(pieces).map(|(character,piece)| {
-        ensure!(piece.len()==1,"ByteLevel glyph {character:?} did not resolve to one byte; use matching tokenizer and byte-adapter dependencies");
-        Ok((character,piece[0]))
-    }).collect()
 }
 
 pub(crate) fn prepare_literal_output(
@@ -1240,7 +894,7 @@ impl ByteStreamContract {
         let Some(mut contract) = Self::resolve(tokenizer, SpecialTokenHandling::Preserve)? else {
             return Ok(None);
         };
-        let added = tokenizer.inner().get_added_vocabulary();
+        let added = tokenizer.inner();
         for (&id, token) in added.get_added_tokens_decoder() {
             if added.is_special_token(&token.content) && !preserved.contains(&id) {
                 if id as usize >= contract.pieces.len() {
@@ -1275,7 +929,7 @@ impl ByteStreamContract {
         // The shared plan carries the exact publication policy, including
         // preserved IDs; do not expose EOS bytes to a post-fusion Regex stage.
         if matches!(policy, SpecialTokenHandling::Preserve) && !contract.has_token_events() {
-            let added = tokenizer.inner().get_added_vocabulary();
+            let added = tokenizer.inner();
             for (&id, token) in added.get_added_tokens_decoder() {
                 if added.is_special_token(&token.content) && !plan.preserved().contains(&id) {
                     contract
@@ -1444,13 +1098,8 @@ impl ByteStreamContract {
                 .into_iter()
                 .enumerate()
                 {
-                    let replace: tokenizers::normalizers::replace::Replace =
-                        serde_json::from_value(
-                            serde_json::json!({"type":"Replace","pattern":{"String":pattern},"content":content}),
-                        )?;
                     let path = format!("token-event cleanup[{i}]");
-                    let info = replacement_info(&replace)?;
-                    let bytes = literal_spec_bytes(&info, path.len())?;
+                    let bytes = literal_spec_bytes(pattern, content, path.len())?;
                     catalog_bytes = catalog_bytes
                         .checked_add(bytes)
                         .context("token-event cleanup inventory overflows")?;
@@ -1459,7 +1108,7 @@ impl ByteStreamContract {
                         "token-event cleanup exceeds its admitted {limit}-byte catalogue allowance; reduce tokenizer inventory"
                     );
                     transforms.push(StreamTransformSpec::Replace(Arc::new(
-                        LiteralReplacement::resolve(&replace, &path, remaining)?,
+                        LiteralReplacement::resolve(pattern, content, &path, remaining)?,
                     )));
                     remaining = remaining
                         .checked_sub(bytes)
@@ -1485,7 +1134,7 @@ impl ByteStreamContract {
         let Some(decoder) = tokenizer.inner().get_decoder() else {
             return Ok(None);
         };
-        let capability = StreamCapability::resolve(decoder)?;
+        let capability = StreamCapability::resolve(decoder);
         if !has_byte_decoder(decoder)
             && !capability.streamable()
             && !contextual.is_some_and(|plan| plan.streaming_shape())
@@ -1503,7 +1152,7 @@ impl ByteStreamContract {
             .context("streaming decoder contract contains neither a byte boundary nor explicit Fuse; repair tokenizer.decoder")?;
         for (path, stage) in &stages[..boundary_index] {
             ensure!(
-                matches!(stage, DecoderWrapper::Replace(_) | DecoderWrapper::Strip(_)),
+                matches!(stage, DecodeStage::Replace(_) | DecodeStage::Strip(_)),
                 "{path} changes token context before the stream boundary; use token-local transforms before one byte stage or explicit Fuse"
             );
         }
@@ -1514,21 +1163,19 @@ impl ByteStreamContract {
         let mut proven_fused = boundary_kind.fused();
         for (path, stage) in stages[boundary_index + 1..].iter().filter(|_| !raw) {
             match stage {
-                DecoderWrapper::Fuse(_) => proven_fused = true,
-                DecoderWrapper::Strip(strip)
+                DecodeStage::Fuse(_) => proven_fused = true,
+                DecodeStage::Strip(strip)
                     if proven_fused || (strip.start == 0 && strip.stop == 0) => {}
-                DecoderWrapper::Replace(replace) if proven_fused => {
-                    match replacement_kind(replace)? {
-                        ReplacePatternKind::Literal | ReplacePatternKind::Empty => {}
-                        ReplacePatternKind::Regex
-                            if contextual
-                                .and_then(|plan| plan.regex_specification(path))
-                                .is_some() => {}
-                        ReplacePatternKind::Regex => anyhow::bail!(
-                            "{path} regex Replace requires a prepared contextual matching plan for streaming support; prepare the actual request before streaming"
-                        ),
-                    }
-                }
+                DecodeStage::Replace(replace) if proven_fused => match replace.pattern() {
+                    ReplacePattern::String(_) => {}
+                    ReplacePattern::Regex(_)
+                        if contextual
+                            .and_then(|plan| plan.regex_specification(path))
+                            .is_some() => {}
+                    ReplacePattern::Regex(_) => anyhow::bail!(
+                        "{path} regex Replace requires a prepared contextual matching plan for streaming support; prepare the actual request before streaming"
+                    ),
+                },
                 _ => anyhow::bail!(
                     "{path} needs a contextual byte-stream contract: streaming support requires only Fuse, fused Strip and literal String Replace after one byte stage"
                 ),
@@ -1541,9 +1188,9 @@ impl ByteStreamContract {
             4 * 1024 * 1024 - size_of::<StreamTransformSpec>() - size_of::<StreamTransformState>();
         for (path, stage) in stages[boundary_index + 1..].iter().filter(|_| !raw) {
             match stage {
-                DecoderWrapper::Fuse(_) => fused = true,
-                DecoderWrapper::Strip(strip) if strip.start == 0 && strip.stop == 0 => {}
-                DecoderWrapper::Strip(strip) if fused => {
+                DecodeStage::Fuse(_) => fused = true,
+                DecodeStage::Strip(strip) if strip.start == 0 && strip.stop == 0 => {}
+                DecodeStage::Strip(strip) if fused => {
                     if strip.stop > 0
                         && let Some(plan) = contextual
                     {
@@ -1591,9 +1238,8 @@ impl ByteStreamContract {
                         "{path} requires {retention} retained bytes, exceeding the 4 MiB streaming decoder budget; reduce Strip stop counts"
                     );
                 }
-                DecoderWrapper::Replace(replace) if fused => {
-                    let info = replacement_info(replace)?;
-                    if info.kind == ReplacePatternKind::Regex {
+                DecodeStage::Replace(replace) if fused => {
+                    let ReplacePattern::String(pattern) = replace.pattern() else {
                         let specification = contextual
                             .and_then(|plan| plan.regex_specification(path))
                             .context(
@@ -1601,15 +1247,20 @@ impl ByteStreamContract {
                             )?;
                         transforms.push(StreamTransformSpec::Regex(specification.clone()));
                         continue;
-                    }
-                    let bytes = literal_spec_bytes(&info, path.len())?;
-                    if info.kind == ReplacePatternKind::Empty {
-                        let spec = EmptyInsertion::resolve(replace, path, remaining_spec)?;
+                    };
+                    let bytes = literal_spec_bytes(pattern, &replace.content, path.len())?;
+                    if pattern.is_empty() {
+                        let spec = EmptyInsertion::resolve(&replace.content, path, remaining_spec)?;
                         remaining_spec -= bytes;
                         transforms.push(StreamTransformSpec::EmptyInsertion(Arc::new(spec)));
                         continue;
                     }
-                    let spec = LiteralReplacement::resolve(replace, path, remaining_spec)?;
+                    let spec = LiteralReplacement::resolve(
+                        pattern,
+                        &replace.content,
+                        path,
+                        remaining_spec,
+                    )?;
                     remaining_spec -= bytes;
                     retention = retention
                         .checked_add(spec.pattern.len() - 1)
@@ -1658,7 +1309,6 @@ impl ByteStreamContract {
         let catalogue_budget = contextual
             .map(|plan| Ok::<_, anyhow::Error>(plan.catalogue_budget()))
             .transpose()?;
-        let mapping = byte_level.then(byte_level_alphabet).transpose()?;
         let size = tokenizer.token_id_inventory().len();
         ensure!(
             size > 0,
@@ -1697,7 +1347,7 @@ impl ByteStreamContract {
                 }
                 if let Some(limit) = catalog_limit {
                     let bound = match stage {
-                        DecoderWrapper::Replace(replace) => token
+                        DecodeStage::Replace(replace) => token
                             .len()
                             .checked_add(1)
                             .and_then(|n| n.checked_mul(replace.content.len()))
@@ -1751,10 +1401,10 @@ impl ByteStreamContract {
             } else {
                 BytePieceKind::Text
             });
-            let piece = if let Some(mapping) = &mapping {
+            let piece = if byte_level {
                 token
                     .chars()
-                    .map(|character| mapping.get(&character).copied())
+                    .map(nxrt_model_io::tokenizer::alphabet_byte)
                     .collect::<Option<Vec<_>>>()
                     .unwrap_or_else(|| token.as_bytes().to_vec())
             } else if fallback_byte {
@@ -1830,7 +1480,7 @@ impl ByteStreamContract {
         let Some(decoder) = tokenizer.inner().get_decoder() else {
             return Ok(false);
         };
-        let capability = StreamCapability::resolve(decoder)?;
+        let capability = StreamCapability::resolve(decoder);
         Ok(capability.streamable() && capability.literal)
     }
     pub(crate) fn has_trailing_strip(&self) -> bool {
@@ -3196,7 +2846,6 @@ mod tests {
                 preserved_tokens: if policy == SpecialTokenHandling::Preserve {
                     tokenizer
                         .inner()
-                        .get_added_vocabulary()
                         .get_added_tokens_decoder()
                         .keys()
                         .copied()

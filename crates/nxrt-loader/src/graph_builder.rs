@@ -87,7 +87,7 @@ pub(crate) fn build_graph(
     graph.name = graph_proto.name.clone();
 
     let name_map = build_graph_proto(&mut graph, graph_proto, true)?;
-    nxrt_ir::gguf_functions::stamp_verified_in_graph(&mut graph);
+    graph.refresh_model_function_specializations();
     // The outer loader maps weights from the original ModelProto. Constants
     // introduced by function expansion exist only in the expanded graph.
     for initializer in graph_proto.initializer.iter().skip(source_initializers) {

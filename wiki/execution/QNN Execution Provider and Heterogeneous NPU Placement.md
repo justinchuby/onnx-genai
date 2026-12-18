@@ -90,21 +90,25 @@ flowchart TB
 
 - **QDQ 与 LPBQ 融合（`lowering/qdq_fusion.rs`）**:识别标准 `DequantizeLinear(INT4/UINT4/INT8, block_size=32) -> MatMul` 及其全 QDQ `uint16` 残差路径。在符合条件的 HTP 配置下会尝试映射为 QNN 低比特块量化（LPBQ，`QNN_QUANTIZATION_ENCODING_BLOCKWISE_EXPANSION`）并通过 `backendValidateOpConfig` 校验；当后端或配置不支持 LPBQ 时，会回退到其他支持的量化编码或显式反量化路径。
 - **Attention 与多模态降级（`lowering/attention.rs`、`lowering/multimodal.rs`）**:将标准 opset 23–29 `Attention` 与多模态视觉/音频子图分解为 QNN HTP/GPU 原生算子微计划（`LoweredTensor::OnnxValue` / `Internal` / `StaticConstant`）。
+- **标量广播**:对于输出不是标量的逐元素运算，QNN 可将不可覆盖的标量常量绑定为单元素向量。ONNX 图中的原始形状和其他消费者不变。
 - **子图发现与凸分区（`partition.rs`、`provider.rs`）**:原生 QNN EP 在自己的图编译 pass 中通过 `backendValidateOpConfig` 验证候选算子并执行无环凸（convex）子图切分（把整个子图折叠为 `QNN_FUSED_OP`）；在单节点 `supports_op` 查询中仅识别已折叠的 QNN 融合节点，其余节点交由 CPU 回退或拒绝。
+- **混合放置**:`with_host_fallback` 允许按调用方指定的优先级串联 HTP、Adreno 和 CPU。已编译分区只由其创建者执行，后续 EP 只认领剩余算子；如果显式选择的后端无法初始化，不把它记作 CPU 上的成功。`native_checkpoint_probe --qnn htp|gpu|htp-gpu QAIRT_LIBRARY_DIRECTORY` 用完整已准入的 GGUF 与 Native 解码器验证这条路径，并输出各后端实际编译的分区数。
 
 ### 2. HTP 硬件调优与 `rpcmem` 注册暂存缓冲
 
 `HtpConfig`（`config.rs`）把 Hexagon NPU 的关键性能与内存开关作为显式字段暴露:
 
-- **DCVS v3 功耗投票（`HtpPerformanceMode`）**:支持 `Burst`（默认，配置激进 RPC 轮询 `rpc_polling_time_us = 9999` 与低控制延迟 `rpc_control_latency_us = 100`）、`SustainedHighPerformance`、`Balanced`、`PowerSaver` 与 `Disabled`（离线 prepare）。
-- **图优化与片上资源**:支持 `optimization_level`（默认 `opt_mode=3`）、`HtpPrecision`（`Default` / `Float16`）、`vtcm_size_mb`、`num_hvx_threads`、`enable_dlbc` / `enable_dlbc_weights`（DDR 带宽压缩）、`weights_packing`、`advanced_activation_fusion`、`enable_slc_allocator`、`enable_vtcm_retention`、`enable_cached_weights` 与 `hmx_timeout_interval_us`。
-- **注册 HTP 共享暂存缓冲（`rpcmem.rs`、`kernel.rs`）**:开启 `enable_rpcmem_zero_copy` 时通过 `RpcMemLoader` 分配 ION/DMA-BUF 共享暂存缓冲并调用 `QnnMem_register` 注册给 HTP，减少 HTP 驱动侧的二次搬运；但每次图执行仍会把调用方输入拷贝进该暂存缓冲并在执行后把输出拷回调用方缓冲。遇到量化张量、空张量、缺少 `rpcmem` 支持或注册失败时，自动回退到 `QNN_TENSORMEMTYPE_RAW`。
+- **DCVS v3 功耗投票（`HtpPerformanceMode`）**:支持 `Burst`（默认，配置激进 RPC 轮询 `rpc_polling_time_us = 9999` 与低控制延迟 `rpc_control_latency_us = 100`）、`SustainedHighPerformance`、`Balanced`、`PowerSaver` 与 `Disabled`（离线 prepare）。`native_checkpoint_probe` 先检查所选后端能否初始化，等 Host 侧完成模型准入后再应用所请求的功耗投票。
+- **图优化与片上资源**:支持 `optimization_level`（默认 `opt_mode=3`）、`vtcm_size_mb`、`num_hvx_threads`、`enable_dlbc` / `enable_dlbc_weights`（DDR 带宽压缩）、`weights_packing`、`advanced_activation_fusion`、`enable_slc_allocator`、`enable_vtcm_retention`、`enable_cached_weights` 与 `hmx_timeout_interval_us`。
+- **精度控制**:`HtpPrecision::Default` 不保证实际执行 FP32 运算；部分 QAIRT 版本会在 HTP 上使用 FP16。`HtpPrecision::PreserveFloat32` 不让 HTP 认领含 FP32 张量的算子；显式 FP16、量化与非浮点算子仍可参与放置。配置 Host 回退时，该策略也跳过额外的全图权重预计算，避免改变回退路径的权重表示和内核选择。可选的 `enable_high_precision_sigmoid` 请求驱动使用更高精度的 sigmoid；它不等于全图 FP32。
+- **注册 HTP 共享暂存缓冲（`rpcmem.rs`、`kernel.rs`）**:开启 `enable_rpcmem_zero_copy` 时通过 `RpcMemLoader` 分配 ION/DMA-BUF 共享暂存缓冲并调用 `QnnMem_register` 注册给 HTP，减少 HTP 驱动侧的二次搬运；但每次图执行仍会把调用方输入拷贝进该暂存缓冲并在执行后把输出拷回调用方缓冲。Windows 优先从当前 MCDM 驱动包定位 `libcdsprpc.dll`，不需要修改 `PATH`。未量化以及逐张量仿射量化（`ScaleOffset`）的非空图输入和输出可使用 `QNN_TENSORMEMTYPE_MEMHANDLE`，描述符保留原始 scale 和 offset。任一图输入或输出使用其他量化编码、为空或无法注册，或 `rpcmem` 不可用时，整张图回退到 `QNN_TENSORMEMTYPE_RAW`。
 
 ### 3. `QnnSharedContext` 跨会话权重去重与二进制保存/恢复
 
 在 `shared_context.rs` 中，每个常量权重张量按 `(Qnn_DataType_t, dims, QuantEncoding, raw_bytes)` 计算带域标签 `nxrt-qnn-weight-v1` 的 256 位 SHA-256 `WeightId`。需要区分三层不同语义:
 
-1. **宿主侧去重与后端上下文张量复用**:同一 `QnnSharedContext` 在宿主侧按 `WeightId` 对相同权重去重，并尝试通过 `QnnTensor_createContextTensor` 注册为共享上下文张量（配合 `weight_sharing_enabled`）；若后端或张量编码不支持上下文张量注册，则回退为逐图静态张量。
+1. **宿主侧去重与后端上下文张量复用**:同一 `QnnSharedContext` 按 `WeightId` 记录权重描述符，不额外保存权重数据，并尝试通过 `QnnTensor_createContextTensor` 注册为共享上下文张量（配合 `weight_sharing_enabled`）；若后端不支持，则从编译输入建立逐图静态张量，宿主暂存保留到图 finalize。
+   `QnnExecutionProvider::with_shared_context(context, Some("ar1"))` 继承上下文的后端和调优配置，只为调用方覆盖图名前缀。
 2. **单 `.bin` 序列化与恢复**:一个 `QnnSharedContext` 可通过原生二进制 save/load API 把其中所有已编译图和共享权重序列化为单个 `.bin` 文件。恢复时由单个 `QnnSharedContext` 加载该 `.bin`（此时应用 `share_resources` 配置），再按图名取出各会话的子图句柄；若由两个独立的上下文实例各自加载同一 `.bin` 文件，则不会在内存中共享活动上下文。
 3. **测试隔离**:单元测试通过 `mock.rs` 中的纯 Rust QNN C API 模拟实现在无高通硬件的 CI 主机与 Miri 下验证 FFI 布局、指针生命周期与共享上下文契约。
 
@@ -155,6 +159,17 @@ flowchart TB
 
 - **`StandardBlockQuantizedQdqLowering`（`nxrt-optimizer::qdq_lowering`）**:这是一个按需启用的优化 pass，将符合条件的均匀块量化投影（`q4_0`/`q8_0`）**无损**改写为标准 ONNX opset 21 `DequantizeLinear(axis=0, block_size=32) -> MatMul`（默认预转置权重至 `[K, N]` 以省去运行期 `Transpose`）。若额外配置了 `ActivationQdqConfig`（如 `symmetric_uint16`）在 `MatMul` 两侧插入 `QuantizeLinear -> DequantizeLinear`，则激活与输出会经历量化舍入与截断（**有损**）。标准 QDQ 表达提升了跨 EP 可移植性，但具体消费或融合能力仍取决于各目标后端对 opset 21 块量化 QDQ 的实际支持与校验。
 - **ORT 1.32 插件宿主 ABI（`nxrt-ep-api::abi::host`、`nxrt-session::plugin_provider`）**:在入站 ORT C ABI 宿主层扩展了版本化 `SessionOptions` 键值配置、设备能力与 `EPContext` 编译模型兼容性查询，使外部 ORT 风格 NPU 插件无需维护平行私有 ABI 即可接入原生会话。
+
+### 4. ORT 参考后端的 QNN 插件配置
+
+使用 ORT 后端时，QNN 插件的库路径、设备和 provider options 通过通用插件语法配置，替代原先逐项设置的 QNN 环境变量。例如在 PowerShell 中：
+
+```powershell
+$env:ONNX_GENAI_EP = 'plugin:C:\qnn\onnxruntime_providers_qnn.dll|device=NPU|opt.backend_path=C:\qnn\QnnHtp.dll|opt.htp_performance_mode=burst'
+$env:ONNX_GENAI_ORT_SESSION_OPTIONS = 'session.disable_cpu_ep_fallback=1,ep.context_enable=1,ep.context_file_path=C:\qnn\model_ctx.onnx,ep.context_embed_mode=1'
+```
+
+使用 `opt.<key>` 传入 QNN provider options，比如 `backend_type`、`vtcm_mb`、`htp_arch`、`soc_model` 和 `device_id`；`backend_path` 和 `backend_type` 二选一。第二行仅在需要配置 ORT 的节点回退或 EPContext 导出时使用；禁止节点回退不会取消显式添加的整会话 CPU 备选项。Rust 调用方可以直接设置 `SessionOptions.session_config_entries`。`qnn` 简写仍尝试加载当前目录中的平台默认插件并选择 NPU/HTP；自定义路径请用 `plugin:`。原生 `nxrt-ep-qnn` 的 `QnnConfig` 不受影响。
 
 ## 五、静态 KV 双图解码（`StaticKvDualGraph`）
 

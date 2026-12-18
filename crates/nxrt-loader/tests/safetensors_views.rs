@@ -1,5 +1,5 @@
 //! The borrowed inspection API must retain the canonical keyed-loader validation.
-use nxrt_loader::safetensors_views;
+use nxrt_loader::{safetensors_header_end, safetensors_views};
 fn container(header: &str, payload: &[u8]) -> Vec<u8> {
     let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
     bytes.extend_from_slice(header.as_bytes());
@@ -48,6 +48,10 @@ fn header_only_index_matches_real_views_without_requiring_or_allocating_payload(
     let values = [1_f32.to_le_bytes(), 2_f32.to_le_bytes()].concat();
     let complete = container(header, &values);
     let prefix_and_header = &complete[..8 + header.len()];
+    assert_eq!(
+        safetensors_header_end(&complete[..8]).unwrap(),
+        prefix_and_header.len()
+    );
     let index = safetensors_index(prefix_and_header, complete.len() as u64).unwrap();
     let views = safetensors_views(&complete).unwrap();
     for (name, metadata) in &index {
@@ -121,6 +125,12 @@ fn header_only_index_reuses_strict_duplicate_range_dtype_and_length_validation()
     trailing.push(0);
     assert!(safetensors_index(&trailing, trailing.len() as u64).is_err());
     let excessive = 100_000_001_u64.to_le_bytes();
+    assert!(
+        safetensors_header_end(&excessive)
+            .unwrap_err()
+            .to_string()
+            .contains("100 MB format limit")
+    );
     assert!(
         safetensors_index(&excessive, u64::MAX)
             .unwrap_err()

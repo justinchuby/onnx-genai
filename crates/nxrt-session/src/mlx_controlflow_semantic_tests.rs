@@ -46,7 +46,7 @@ fn session(graph: Graph, ep: Arc<PluginExecutionProvider>) -> InferenceSession {
             .graph()
             .nodes()
             .values()
-            .all(crate::plugin_provider::is_plugin_fused_node)
+            .all(nxrt_ep_api::abi::is_plugin_fused_node)
     );
     session
 }

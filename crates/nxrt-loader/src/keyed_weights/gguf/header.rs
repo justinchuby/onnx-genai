@@ -1,5 +1,8 @@
 //! One GGUF header wire grammar shared by framing and canonical indexing.
-use std::io;
+use std::io::{self, Read};
+
+const MAGIC: &[u8; 4] = b"GGUF";
+const REVERSED_MAGIC: &[u8; 4] = b"FUGG";
 
 /// An exact, forward-only header source. Implementations admit/own storage
 /// before reading, reject demands beyond the actual source length, and retain
@@ -37,10 +40,23 @@ fn skip_string(source: &mut impl GgufHeaderSource) -> io::Result<()> {
     string(source.read_exact_bytes(length)?).map_err(invalid)?;
     Ok(())
 }
+
+/// Probe only the signature of a possibly unrelated file. Return the consumed
+/// bytes for replay into the canonical scanner. A recognized signature,
+/// including big-endian GGUF, does not imply a supported container.
+pub fn read_gguf_signature(reader: &mut impl Read) -> io::Result<Option<[u8; 4]>> {
+    let mut magic = [0; 4];
+    match reader.read_exact(&mut magic) {
+        Ok(()) => Ok(matches!(&magic, MAGIC | REVERSED_MAGIC).then_some(magic)),
+        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 pub(super) fn prefix(source: &mut impl GgufHeaderSource) -> io::Result<(usize, usize)> {
     match &exact::<4>(source)? {
-        b"GGUF" => {}
-        b"FUGG" => {
+        MAGIC => {}
+        REVERSED_MAGIC => {
             return Err(invalid(
                 "big-endian GGUF is unsupported; convert to little-endian first",
             ));

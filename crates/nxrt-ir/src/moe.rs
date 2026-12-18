@@ -1,5 +1,7 @@
 //! Shared MoE activation geometry and attribute validation.
 
+use crate::Node;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Activation {
     Relu,
@@ -55,6 +57,37 @@ pub struct MoeActivationAttributes {
     pub swiglu_limit: f32,
 }
 
+impl MoeActivationAttributes {
+    /// Resolve activation defaults from a MoE node before validating its attributes.
+    pub fn from_node(node: &Node) -> Result<Self, String> {
+        let name = match node.attr("activation_type") {
+            Some(value) => value
+                .as_str()
+                .ok_or("attribute activation_type must be a string")?,
+            None => "relu",
+        };
+        let fusion = match node.attr("swiglu_fusion") {
+            Some(value) => value
+                .as_int()
+                .ok_or("attribute swiglu_fusion must be an integer")?,
+            None => 0,
+        };
+        let float_attr = |name, default| match node.attr(name) {
+            Some(value) => value
+                .as_float()
+                .ok_or_else(|| format!("attribute {name} must be a float")),
+            None => Ok(default),
+        };
+        validate_moe_activation_attributes(
+            name,
+            fusion,
+            float_attr("activation_alpha", 1.0)?,
+            float_attr("activation_beta", 0.0)?,
+            float_attr("swiglu_limit", DEFAULT_SWIGLU_LIMIT)?,
+        )
+    }
+}
+
 /// Single validation authority shared by CPU MoE/QMoE and GPU execution providers.
 pub fn validate_moe_activation_attributes(
     activation_name: &str,
@@ -103,4 +136,34 @@ pub fn validate_moe_activation_attributes(
         activation_beta,
         swiglu_limit,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Attribute, NodeId};
+
+    #[test]
+    fn node_activation_defaults_and_explicit_overrides_share_validation() {
+        let mut node = Node::new(NodeId(0), "MoE", vec![], vec![]);
+        let defaults = MoeActivationAttributes::from_node(&node).unwrap();
+        assert_eq!(defaults.activation, Activation::Relu);
+        assert_eq!(defaults.swiglu_limit, DEFAULT_SWIGLU_LIMIT);
+
+        node.attributes
+            .insert("activation_type".into(), Attribute::String("swiglu".into()));
+        node.attributes
+            .insert("swiglu_fusion".into(), Attribute::Int(2));
+        node.attributes
+            .insert("activation_alpha".into(), Attribute::Float(1.5));
+        let attrs = MoeActivationAttributes::from_node(&node).unwrap();
+        assert_eq!(attrs.swiglu_fusion, 2);
+        assert_eq!(attrs.activation_alpha, 1.5);
+        assert_eq!(attrs.activation_beta, 0.0);
+
+        node.attributes
+            .insert("activation_beta".into(), Attribute::Int(0));
+        let error = MoeActivationAttributes::from_node(&node).unwrap_err();
+        assert_eq!(error, "attribute activation_beta must be a float");
+    }
 }

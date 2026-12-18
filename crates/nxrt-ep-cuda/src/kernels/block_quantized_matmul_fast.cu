@@ -1744,6 +1744,87 @@ extern "C" __global__ void NAME( \
         activation, packed, bias, output, m, k, n, blocks); \
 }
 
+// ============================================================================
+// Entry point 1b: Routed (expert-indexed) M == 1 projection.
+// Each route r reads activation row (r / selections), projects it through the
+// expert bank selected by indices[r], and writes output row r. The per-route
+// body is exactly the dense multi-column decode kernel above, so routed and
+// dense projections share one decode path and one accumulation order.
+// An out-of-range expert id zero-fills the route and latches `status_bit`.
+// ============================================================================
+
+template<int COLS_PER_WARP, int WARPS_PER_CTA, typename I>
+__device__ __forceinline__ void block_quantized_matmul_fast_routed_m1(
+    const float* __restrict__ activation,
+    const unsigned char* __restrict__ packed,
+    const I* __restrict__ indices,
+    float* __restrict__ output,
+    unsigned int* __restrict__ status,
+    const unsigned int status_bit,
+    const unsigned long long routes,
+    const unsigned long long groups,
+    const unsigned long long selections,
+    const int k,
+    const int n,
+    const int blocks)
+{
+    const unsigned long long expert_bytes =
+        (unsigned long long)n * (unsigned long long)blocks
+        * (unsigned long long)FAST_BLOCK_BYTES;
+    for (unsigned long long route = blockIdx.y; route < routes; route += gridDim.y) {
+        const I group = indices[route];
+        float* __restrict__ out = output + route * (unsigned long long)n;
+        if (group < 0 || (unsigned long long)group >= groups) {
+            const int lane = (int)(threadIdx.x & 31u);
+            const int warp_in_cta = (int)(threadIdx.x >> 5);
+            const int col0 =
+                ((int)blockIdx.x * WARPS_PER_CTA + warp_in_cta) * COLS_PER_WARP;
+            if (lane < COLS_PER_WARP && col0 + lane < n) {
+                out[col0 + lane] = 0.0f;
+            }
+            if (status && blockIdx.x == 0 && threadIdx.x == 0) {
+                atomicOr(status, status_bit);
+            }
+            continue;
+        }
+        block_quantized_matmul_fast_m1_multicol<COLS_PER_WARP, WARPS_PER_CTA>(
+            activation + (route / selections) * (unsigned long long)k,
+            packed + (unsigned long long)group * expert_bytes,
+            nullptr,
+            out,
+            k,
+            n,
+            blocks);
+    }
+}
+
+#define DEFINE_FAST_BQMM_ROUTED_M1_ENTRY(NAME, COLS_PER_WARP, WARPS_PER_CTA, I) \
+extern "C" __global__ void NAME( \
+    const float* __restrict__ activation, \
+    const unsigned char* __restrict__ packed, \
+    const I* __restrict__ indices, \
+    float* __restrict__ output, \
+    unsigned int* __restrict__ status, \
+    const unsigned int status_bit, \
+    const unsigned long long routes, \
+    const unsigned long long groups, \
+    const unsigned long long selections, \
+    const int k, \
+    const int n, \
+    const int blocks) \
+{ \
+    block_quantized_matmul_fast_routed_m1<COLS_PER_WARP, WARPS_PER_CTA, I>( \
+        activation, packed, indices, output, status, status_bit, routes, \
+        groups, selections, k, n, blocks); \
+}
+
+DEFINE_FAST_BQMM_ROUTED_M1_ENTRY(bqmm_fast_routed_c1_i32, 1, 4, int)
+DEFINE_FAST_BQMM_ROUTED_M1_ENTRY(bqmm_fast_routed_c2_i32, 2, 4, int)
+DEFINE_FAST_BQMM_ROUTED_M1_ENTRY(bqmm_fast_routed_c4_i32, 4, 4, int)
+DEFINE_FAST_BQMM_ROUTED_M1_ENTRY(bqmm_fast_routed_c1_i64, 1, 4, long long)
+DEFINE_FAST_BQMM_ROUTED_M1_ENTRY(bqmm_fast_routed_c2_i64, 2, 4, long long)
+DEFINE_FAST_BQMM_ROUTED_M1_ENTRY(bqmm_fast_routed_c4_i64, 4, 4, long long)
+
 DEFINE_FAST_BQMM_M1_MULTICOL_ENTRY(bqmm_fast_m1_w1, 1, 4)
 DEFINE_FAST_BQMM_M1_MULTICOL_ENTRY(bqmm_fast_m1_c2, 2, 4)
 DEFINE_FAST_BQMM_M1_MULTICOL_ENTRY(bqmm_fast_m1_c4, 4, 4)

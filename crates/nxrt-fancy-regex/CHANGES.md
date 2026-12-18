@@ -16,6 +16,8 @@
   dependency because benchmarks are not bundled as a release/runtime dependency.
 - Stage the complete maintained source/notices/original archive for Python wheel
   distribution and provide archive/source integrity verification.
+- Make the Cargo package verification fixture mutate the current matcher
+  dependency pin rather than requiring a specific workspace release version.
 - Upstream private VM mutation helpers now return Result; original unit tests
   unwrap their unbudgeted operations. No original successful-match expectation is
   weakened. New tests and copied upstream tests remain unexecuted until the parent

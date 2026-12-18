@@ -208,7 +208,7 @@ impl GgufEagle3Runner {
         let mapping = governor.mapping_admission();
         let control = crate::ModelLoadControl::uncancelled();
 
-        let sel = crate::GgufSourceSelection::Discover(path.to_path_buf());
+        let sel = nxrt_model_io::gguf_source::GgufSourceSelection::Discover(path.to_path_buf());
         let eagle_sources = crate::engine::gguf_sources::admit(
             &sel,
             &mapping,

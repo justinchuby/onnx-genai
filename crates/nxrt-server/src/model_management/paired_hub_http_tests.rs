@@ -292,6 +292,7 @@ async fn hub_split_metadata_zero_missing_member_retry_loads_native_qwen4_text_bu
         .zip(&shards)
         .map(|(name, bytes)| ((*name).to_owned(), bytes.clone()))
         .collect::<BTreeMap<_, _>>();
+    let primary_bytes = shards.iter().map(|bytes| bytes.len() as u64).sum::<u64>();
     // These unrequested role names must never become primary shards. Their
     // contents are real GGUF containers, but no MTP/projector execution is claimed.
     files.insert("mtp-Q8_0.gguf".into(), fixture.single_file());
@@ -372,6 +373,7 @@ async fn hub_split_metadata_zero_missing_member_retry_loads_native_qwen4_text_bu
         1,
         hub,
     ));
+    let registry = state.registry.clone();
     let router = crate::app(state);
     let mut feed = Feed::open(router.clone()).await;
     let id = "owner/hybrid:Q8_0";
@@ -448,6 +450,15 @@ async fn hub_split_metadata_zero_missing_member_retry_loads_native_qwen4_text_bu
         "complete source group must execute canonical load: {reply}"
     );
     assert_eq!(
+        registry
+            .lookup_loaded(id)
+            .unwrap()
+            .unwrap()
+            .resident_bytes(),
+        primary_bytes,
+        "loaded byte accounting uses all declared primary members"
+    );
+    assert_eq!(
         *trace.lock().unwrap(),
         transferred,
         "load uses exact downloaded cache members, no Hub reopen"
@@ -507,6 +518,7 @@ async fn hub_split_metadata_zero_missing_member_retry_loads_native_qwen4_text_bu
     );
     drop(feed);
     drop(router);
+    drop(registry);
     let cached = cache_files(root.path());
     for bytes in &shards {
         assert!(

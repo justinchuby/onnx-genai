@@ -1939,8 +1939,8 @@ fn prepare_audio_generate_request(
             controls.apply(
                 &mut options,
                 tokenizer,
-                crate::reasoning_request::BudgetContext::Chat {
-                    template: handle.response_template.as_ref(),
+                nxrt_engine::reasoning::BudgetContext::Chat {
+                    template: handle.response_template.as_deref(),
                     prompt: &rendered.text,
                 },
             )
@@ -2534,7 +2534,7 @@ pub(crate) fn prepare_completion(
             controls.apply(
                 &mut options,
                 &handle.tokenizer,
-                crate::reasoning_request::BudgetContext::Raw,
+                nxrt_engine::reasoning::BudgetContext::Raw,
             )
         })
         .map_err(|error| {
@@ -2846,8 +2846,8 @@ fn prepare_generate_request_with_prompt(
         controls.apply(
             &mut options,
             tokenizer,
-            crate::reasoning_request::BudgetContext::Chat {
-                template: context.response_template,
+            nxrt_engine::reasoning::BudgetContext::Chat {
+                template: context.response_template.map(std::sync::Arc::as_ref),
                 prompt: &prompt,
             },
         )?;

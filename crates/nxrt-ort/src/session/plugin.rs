@@ -99,7 +99,7 @@ pub(super) fn append_plugin_execution_provider(
 ) -> Result<()> {
     if !plugin_path.is_file() {
         return Err(OrtError::InvalidArgument(format!(
-            "execution provider plugin library not found at {}",
+            "execution provider plugin library not found at {}; configure its actual path using ONNX_GENAI_EP=plugin:<library>",
             plugin_path.display()
         )));
     }
@@ -271,7 +271,7 @@ pub(super) fn append_plugin_execution_provider(
                     if matching.is_empty() {
                         return Err(OrtError::InvalidArgument(format!(
                             "execution provider plugin '{registration_name}' exposes no {requested} device; \
-                             remove the plugin device filter (inline '|device={requested}' or ONNX_GENAI_QNN_DEVICE) \
+                             change or remove the inline plugin device filter '|device={requested}' \
                              or choose an available hardware class"
                         )));
                     }

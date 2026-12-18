@@ -908,31 +908,9 @@ fn attach_multimodal(
         })?;
     use sha2::{Digest, Sha256};
     let mut hash = Sha256::new();
-    crate::state_identity::part(&mut hash, b"nxrt.paired-gguf.v2");
+    crate::state_identity::part(&mut hash, b"nxrt.paired-gguf.v3");
     crate::state_identity::part(&mut hash, &imported.identity);
-    for source in &imported.companion_sources {
-        crate::state_identity::part(&mut hash, &source.digest());
-    }
-    if enable_vision {
-        for (label, bytes) in nxrt_mobius::gguf::clip::compiler_source_inputs() {
-            super::prepared_import::hash_compiler_source(&mut hash, label, bytes);
-        }
-    }
-    if enable_audio {
-        for (label, bytes) in nxrt_mobius::gguf::audio_mmproj::compiler_source_inputs() {
-            super::prepared_import::hash_compiler_source(&mut hash, label, bytes);
-        }
-    }
-    super::prepared_import::hash_compiler_source(
-        &mut hash,
-        "models/embedding.rs",
-        include_bytes!("../../../nxrt-mobius/src/models/embedding.rs"),
-    );
-    super::prepared_import::hash_compiler_source(
-        &mut hash,
-        "engine/prepared_image.rs",
-        include_bytes!("prepared_image.rs"),
-    );
+    super::prepared_import::hash_gguf_components(&mut hash, &graphs)?;
     crate::state_identity::canonical(&mut hash, &final_metadata_document)?;
     crate::state_identity::canonical(&mut hash, &preprocessing_identity)?;
     crate::state_identity::part(&mut hash, b"native-cpu/model-precision");
@@ -1183,7 +1161,7 @@ impl PreparedModel {
         };
         anyhow::ensure!(
             ids.iter()
-                .all(|&id| tokenizer.inner().id_to_token(id).is_some()),
+                .all(|&id| tokenizer.token_id_inventory().contains(id)),
             "paired media prompt contains IDs absent from its actual decoder tokenizer; never send a virtual media sentinel to the token-table Gather"
         );
         if has_image {

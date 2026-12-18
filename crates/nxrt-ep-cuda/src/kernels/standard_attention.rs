@@ -39,11 +39,10 @@
 //!   a numerically-stable softmax, and the probs·V accumulation, writing `Y`
 //!   (and the optional `qk_matmul_output`) directly to device output buffers.
 //!
-//! Only tiny host-side control state leaves/enters the device: the per-batch
-//! causal `offset` and padding-frontier arrays are built on the host and
-//! uploaded as small device arrays, and `nonpad_kv_seqlen` (a per-batch scalar
-//! count) is read back to compute them. Q/K/V and the score/probability tensors
-//! never round-trip through host memory.
+//! Q/K/V, the score/probability tensors, and `nonpad_kv_seqlen` controls all
+//! stay device-resident: `prepare_nonpad_controls` derives the per-batch
+//! causal `offset` and padding-frontier arrays directly on-device, so neither
+//! eager runs nor CUDA-graph capture ever round-trip through host memory.
 //!
 //! ## Determinism
 //!
@@ -298,6 +297,78 @@ __device__ __forceinline__ void store_float(void* data, unsigned long long index
   }
 }
 
+// `load_float` with the dtype resolved at compile time, so the per-key loops
+// below carry no branches and can keep several independent loads in flight.
+template <int DT>
+__device__ __forceinline__ float load_typed(const void* data, unsigned long long index) {
+  if (DT == 0) {
+    return ((const float*)data)[index];
+  }
+  if (DT == 1) {
+    return __half2float(((const __half*)data)[index]);
+  }
+  return __bfloat162float(((const __nv_bfloat16*)data)[index]);
+}
+
+// Stage 1 of `attention_row`: one thread per key, each dot product summed over
+// the head dimension in ascending order.
+template <int DT>
+__device__ __forceinline__ void attention_row_scores(
+    const void* q, const void* key, float* scores, void* qk_out,
+    unsigned long long qoff, unsigned long long kbase, unsigned long long srow,
+    unsigned long long score_begin, unsigned long long score_end,
+    unsigned long long head_size, float sqrt_scale, bool emit_qk, int dtype,
+    int tid, int nthreads) {
+  for (unsigned long long j = score_begin + tid; j < score_end; j += nthreads) {
+    const unsigned long long koff = kbase + j * head_size;
+    float acc = 0.0f;
+    for (unsigned long long p = 0; p < head_size; ++p) {
+      acc += (load_typed<DT>(q, qoff + p) * sqrt_scale)
+          * (load_typed<DT>(key, koff + p) * sqrt_scale);
+    }
+    scores[srow + j] = acc;
+    if (emit_qk) {
+      store_float(qk_out, srow + j, acc, dtype);
+    }
+  }
+}
+
+// Stage 5 of `attention_row`: each thread owns whole output channels and sums
+// probs * V over keys in ascending order, keeping eight loads in flight.
+// `probs[j - probs_begin]` is key j's probability.
+template <int DT>
+__device__ __forceinline__ void attention_row_pv(
+    const float* probs, unsigned long long probs_begin, const void* value, void* y,
+    unsigned long long vbase, unsigned long long ybase,
+    unsigned long long begin, unsigned long long end,
+    unsigned long long v_head_size, int dtype, int tid, int nthreads) {
+  for (unsigned long long c = tid; c < v_head_size; c += nthreads) {
+    float acc = 0.0f;
+    unsigned long long j = begin;
+    for (; j + 8 <= end; j += 8) {
+      float pr[8];
+      float vv[8];
+#pragma unroll
+      for (int u = 0; u < 8; ++u) {
+        pr[u] = probs[j + u - probs_begin];
+        vv[u] = load_typed<DT>(value, vbase + (j + u) * v_head_size + c);
+      }
+#pragma unroll
+      for (int u = 0; u < 8; ++u) {
+        acc += pr[u] * vv[u];
+      }
+    }
+    for (; j < end; ++j) {
+      acc += probs[j - probs_begin] * load_typed<DT>(value, vbase + j * v_head_size + c);
+    }
+    store_float(y, ybase + c, acc, dtype);
+  }
+}
+
+// Rows of at most this many keys keep their probabilities in shared memory for
+// the serial softmax sum and the P·V stage.
+#define ROW_SHARED_KEYS 2048
+
 // Gather a K/V input into a contiguous [batch, heads, total_seq, dim] present
 // Derive the valid attended length on-device by scanning ONE row of the additive
 // attention mask bias for its first masked (large-negative) entry. The scanned
@@ -458,6 +529,32 @@ __device__ __forceinline__ float mask_bias(
   return ((const unsigned char*)mask)[off] != 0 ? 0.0f : NEG_INF;
 }
 
+// Derive per-batch causal offsets and padding limits directly on-device from
+// `nonpad_kv_seqlen` (opset 24+ input 6), avoiding any D2H/H2D round-trip and
+// keeping external-KV attention capture-safe inside CUDA graphs. Clamping `len`
+// to `[0, total_seq]` prevents signed subtraction overflow, prevents `-1` from
+// disabling padding masks, and keeps causal windows within physical K/V bounds.
+extern "C" __global__ void prepare_nonpad_controls(
+    const long long* __restrict__ nonpad_kv_seqlen,
+    long long* __restrict__ offsets,
+    long long* __restrict__ pad_limits,
+    unsigned long long batch,
+    long long q_seq,
+    long long total_seq) {
+  unsigned long long b = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+  if (b >= batch) {
+    return;
+  }
+  long long len = nonpad_kv_seqlen[b];
+  if (len < 0) {
+    len = 0;
+  } else if (len > total_seq) {
+    len = total_seq;
+  }
+  offsets[b] = len - q_seq;
+  pad_limits[b] = len;
+}
+
 // One block per (batch, q_head, query) row. Computes scaled QK scores, softcap,
 // the composed causal/pad/attn masks, a stable softmax, and probs*V.
 extern "C" __global__ void attention_row(
@@ -526,16 +623,18 @@ extern "C" __global__ void attention_row(
   const unsigned long long score_end = dense_qk ? total_seq : end;
 
   // Stage 1: scaled Q·Kᵀ scores (sqrt(scale) folded into each operand).
-  for (unsigned long long j = score_begin + tid; j < score_end; j += nthreads) {
-    const unsigned long long koff = ((b * kv_heads + kvh) * cap + j) * head_size;
-    float acc = 0.0f;
-    for (unsigned long long p = 0; p < head_size; ++p) {
-      acc += (load_float(q, qoff + p, dtype) * sqrt_scale)
-          * (load_float(key, koff + p, dtype) * sqrt_scale);
-    }
-    scores[srow + j] = acc;
-    if (want_qk && qk_mode == 0) {
-      store_float(qk_out, srow + j, acc, dtype);
+  {
+    const unsigned long long kbase = (b * kv_heads + kvh) * cap * head_size;
+    const bool emit_qk = want_qk && qk_mode == 0;
+    if (dtype == 0) {
+      attention_row_scores<0>(q, key, scores, qk_out, qoff, kbase, srow, score_begin,
+                              score_end, head_size, sqrt_scale, emit_qk, dtype, tid, nthreads);
+    } else if (dtype == 1) {
+      attention_row_scores<1>(q, key, scores, qk_out, qoff, kbase, srow, score_begin,
+                              score_end, head_size, sqrt_scale, emit_qk, dtype, tid, nthreads);
+    } else {
+      attention_row_scores<2>(q, key, scores, qk_out, qoff, kbase, srow, score_begin,
+                              score_end, head_size, sqrt_scale, emit_qk, dtype, tid, nthreads);
     }
   }
   __syncthreads();
@@ -582,39 +681,89 @@ extern "C" __global__ void attention_row(
     __syncthreads();
   }
 
-  // Stage 4: numerically-stable softmax. The lead thread performs the max,
-  // exp, and sum in a fixed ascending order to match the CPU reference and be
-  // reproducible; the final normalize is embarrassingly parallel.
+  // Stage 4: numerically-stable softmax. The maximum is order independent and
+  // each exponential is elementwise, so both run in parallel; the lead thread
+  // then sums the exponentials in fixed ascending order to match the CPU
+  // reference. The final normalize is embarrassingly parallel.
   __shared__ float inv_sum_sh;
-  __shared__ int all_masked_sh;
-  if (tid == 0) {
+  __shared__ float max_sh;
+  __shared__ float warp_max_sh[32];
+  __shared__ float probs_sh[ROW_SHARED_KEYS];
+  const bool row_shared = end - begin <= ROW_SHARED_KEYS;
+  {
     float m = NEG_INF;
-    for (unsigned long long j = begin; j < end; ++j) {
+    for (unsigned long long j = begin + tid; j < end; j += nthreads) {
       m = fmaxf(m, scores[srow + j]);
     }
-    if (m == NEG_INF) {
-      all_masked_sh = 1;
-      inv_sum_sh = 0.0f;
-    } else {
-      all_masked_sh = 0;
+    for (int lane_offset = 16; lane_offset > 0; lane_offset >>= 1) {
+      m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, lane_offset));
+    }
+    if ((tid & 31) == 0) {
+      warp_max_sh[tid >> 5] = m;
+    }
+    __syncthreads();
+    if (tid == 0) {
+      float block_max = NEG_INF;
+      for (int w = 0; w < (nthreads + 31) / 32; ++w) {
+        block_max = fmaxf(block_max, warp_max_sh[w]);
+      }
+      max_sh = block_max;
+    }
+    __syncthreads();
+  }
+  const float row_max = max_sh;
+  const bool all_masked = row_max == NEG_INF;
+  if (!all_masked) {
+    for (unsigned long long j = begin + tid; j < end; j += nthreads) {
+      const float e = expf(scores[srow + j] - row_max);
+      scores[srow + j] = e;
+      if (row_shared) {
+        probs_sh[j - begin] = e;
+      }
+    }
+    __syncthreads();
+    if (tid == 0) {
       float sum = 0.0f;
-      for (unsigned long long j = begin; j < end; ++j) {
-        const float e = expf(scores[srow + j] - m);
-        scores[srow + j] = e;
-        sum += e;
+      if (row_shared) {
+        for (unsigned long long j = 0; j < end - begin; ++j) {
+          sum += probs_sh[j];
+        }
+      } else {
+        unsigned long long j = begin;
+        for (; j + 8 <= end; j += 8) {
+          float e[8];
+#pragma unroll
+          for (int u = 0; u < 8; ++u) {
+            e[u] = scores[srow + j + u];
+          }
+#pragma unroll
+          for (int u = 0; u < 8; ++u) {
+            sum += e[u];
+          }
+        }
+        for (; j < end; ++j) {
+          sum += scores[srow + j];
+        }
       }
       inv_sum_sh = 1.0f / sum;
     }
   }
   __syncthreads();
-  if (all_masked_sh) {
+  if (all_masked) {
     for (unsigned long long j = begin + tid; j < end; j += nthreads) {
       scores[srow + j] = 0.0f;
+      if (row_shared) {
+        probs_sh[j - begin] = 0.0f;
+      }
     }
   } else {
     const float inv = inv_sum_sh;
     for (unsigned long long j = begin + tid; j < end; j += nthreads) {
-      scores[srow + j] *= inv;
+      const float p = scores[srow + j] * inv;
+      scores[srow + j] = p;
+      if (row_shared) {
+        probs_sh[j - begin] = p;
+      }
     }
   }
   __syncthreads();
@@ -630,13 +779,20 @@ extern "C" __global__ void attention_row(
   const unsigned long long ybase = out_is_3d
       ? (b * q_seq + i) * (q_heads * v_head_size) + qh * v_head_size
       : ((b * q_heads + qh) * q_seq + i) * v_head_size;
-  for (unsigned long long c = tid; c < v_head_size; c += nthreads) {
-    float acc = 0.0f;
-    for (unsigned long long j = begin; j < end; ++j) {
-      const unsigned long long voff = ((b * kv_heads + kvh) * cap + j) * v_head_size;
-      acc += scores[srow + j] * load_float(value, voff + c, dtype);
+  {
+    const unsigned long long vbase = (b * kv_heads + kvh) * cap * v_head_size;
+    const float* probs = row_shared ? probs_sh : scores + srow;
+    const unsigned long long probs_begin = row_shared ? begin : 0;
+    if (dtype == 0) {
+      attention_row_pv<0>(probs, probs_begin, value, y, vbase, ybase, begin, end,
+                          v_head_size, dtype, tid, nthreads);
+    } else if (dtype == 1) {
+      attention_row_pv<1>(probs, probs_begin, value, y, vbase, ybase, begin, end,
+                          v_head_size, dtype, tid, nthreads);
+    } else {
+      attention_row_pv<2>(probs, probs_begin, value, y, vbase, ybase, begin, end,
+                          v_head_size, dtype, tid, nthreads);
     }
-    store_float(y, ybase + c, acc, dtype);
   }
 }
 
@@ -1940,27 +2096,6 @@ fn bhsd_from_meta(
     }
 }
 
-fn dense_i64(runtime: &CudaRuntime, view: &TensorView) -> Result<Vec<i64>> {
-    if view.dtype != DataType::Int64 {
-        return Err(EpError::KernelFailed(
-            "Attention: nonpad_kv_seqlen must be int64".into(),
-        ));
-    }
-    if !view.is_contiguous() {
-        return Err(EpError::KernelFailed(
-            "Attention: non-contiguous inputs are not supported".into(),
-        ));
-    }
-    let mut bytes = vec![0u8; view.dtype.storage_bytes(view.numel())];
-    unsafe {
-        runtime.dtoh(&mut bytes, cuptr(view.data_ptr::<u8>() as *const c_void))?;
-    }
-    Ok(bytes
-        .chunks_exact(8)
-        .map(|b| i64::from_ne_bytes(b.try_into().unwrap()))
-        .collect())
-}
-
 /// Validate an output slot (contiguous requested dtype with the expected element count) and
 /// return its device pointer.
 fn output_ptr(output: &mut TensorMut, dtype: DataType, expected: usize) -> Result<CUdeviceptr> {
@@ -2161,8 +2296,8 @@ impl StandardAttentionKernel {
                 .unwrap_or(OutputMetadata::Absent)
         });
         validate_std_attention_outputs(self.output_slots, &output_metadata, inputs[0].dtype)?;
-        // Inputs and launches are strictly ordered on the EP stream; host
-        // readbacks (such as `nonpad_kv_seqlen` below) synchronize on demand.
+        // Inputs and launches are strictly ordered on the EP stream with no
+        // host readbacks.
 
         let q_rank = inputs[0].shape.len();
         validate_attention_head_attributes(
@@ -2257,19 +2392,26 @@ impl StandardAttentionKernel {
                     .into(),
             ));
         }
-        let nonpad_kv_seqlen: Option<Vec<i64>> = if has_nonpad {
-            if capturing {
-                return Err(EpError::KernelFailed("Attention: nonpad_kv_seqlen requires host validation; execute this route outside CUDA capture".into()));
+        let nonpad_ptr: Option<CUdeviceptr> = if has_nonpad {
+            let view = &inputs[6];
+            if view.dtype != DataType::Int64 {
+                return Err(EpError::KernelFailed(
+                    "Attention: nonpad_kv_seqlen must be int64".into(),
+                ));
             }
-            let seqlen = dense_i64(&self.runtime, &inputs[6])?;
-            if seqlen.len() != q.batch {
+            if !view.is_contiguous() {
+                return Err(EpError::KernelFailed(
+                    "Attention: non-contiguous inputs are not supported".into(),
+                ));
+            }
+            if view.numel() != q.batch {
                 return Err(EpError::KernelFailed(format!(
                     "Attention: nonpad_kv_seqlen length {} must equal batch_size {}",
-                    seqlen.len(),
+                    view.numel(),
                     q.batch
                 )));
             }
-            Some(seqlen)
+            Some(cuptr(view.data_ptr::<u8>() as *const c_void))
         } else {
             None
         };
@@ -2401,7 +2543,8 @@ impl StandardAttentionKernel {
         // whole-step CUDA-graph capture stays shape-static. The eager-growing
         // path (past extent < present capacity, exercised by the unit tests with
         // explicit shapes) keeps host-derived lengths and is left untouched.
-        let kv_frozen = !self.window.is_active()
+        let kv_frozen = self.window.allows_capacity_mask_frontier(self.is_causal)
+            && !want_qk
             && has_past_key
             && has_past_value
             && present_key_phys > 0
@@ -2476,19 +2619,22 @@ impl StandardAttentionKernel {
             .map(|_| cuptr(inputs[5].data_ptr::<u8>() as *const c_void))
             .unwrap_or(0);
 
-        // Per-batch causal offset and padding frontier (built on the host, then
-        // uploaded as small device arrays). Query in-block index `i` attends
-        // key `j` iff `j <= i + offset`. With an external cache the offset is
-        // `nonpad_kv_seqlen[b] - q_seq`; with an in-op past cache it is
-        // `past_seq`; otherwise 0. A negative offset fully masks leading query
-        // rows (→ zero output rows). The padding frontier masks keys at
-        // `j >= nonpad_kv_seqlen[b]` regardless of causal mode; `-1` disables it.
-        let (offsets, pad_limits) = if let Some(seqlen) = &nonpad_kv_seqlen {
-            let query = i64::try_from(q_seq).map_err(|_| EpError::KernelFailed("Attention: query length exceeds signed control capacity; reduce the query shape".into()))?;
-            let offsets = seqlen.iter().map(|length| length.checked_sub(query).ok_or_else(|| EpError::KernelFailed("Attention: nonpad length minus query length overflows; supply valid external cache lengths".into()))).collect::<Result<Vec<_>>>()?;
-            (offsets, seqlen.clone())
+        // Per-batch causal offset and padding frontier. Query in-block index
+        // `i` attends key `j` iff `j <= i + offset`. With an external cache
+        // (`nonpad_kv_seqlen`), `prepare_nonpad_controls` computes
+        // `offsets[b] = nonpad_kv_seqlen[b] - q_seq` and
+        // `pad_limits[b] = nonpad_kv_seqlen[b]` directly on device (no D2H/H2D
+        // sync, fully CUDA-graph capture-safe); with an in-op past cache the
+        // offset is `past_seq`; otherwise 0.
+        let query_i64 = if nonpad_ptr.is_some() {
+            i64::try_from(q_seq).map_err(|_| {
+                EpError::KernelFailed(
+                    "Attention: query length exceeds signed control capacity; reduce the query shape"
+                        .into(),
+                )
+            })?
         } else {
-            (Vec::new(), Vec::new())
+            0
         };
         let default_offset = i64::try_from(key_past_seq).map_err(|_| EpError::KernelFailed("Attention: past length exceeds CUDA signed offset capacity; reduce the cache shape".into()))?;
 
@@ -2533,7 +2679,8 @@ impl StandardAttentionKernel {
         // `attention_row`), so no host length leaks into a captured causal
         // decode. Every other path passes a null pointer and keeps the
         // host-derived length, so eager/dense/GQA are bit-for-bit unchanged.
-        let dev_length_eligible = !self.window.is_active()
+        let dev_length_eligible = self.window.allows_capacity_mask_frontier(self.is_causal)
+            && !want_qk
             && has_past_key
             && has_past_value
             && mask.kind != 0
@@ -2549,7 +2696,13 @@ impl StandardAttentionKernel {
         // dedicated K/V slots because its source must remain disjoint from the
         // aliased present/past destination.
         let staged_decode_eligible = (stage_key || stage_value) && batch == 1 && q_seq == 1;
-        let capture_workspace_eligible = dev_length_eligible || staged_decode_eligible;
+        let external_kv_capture_eligible = nonpad_ptr.is_some()
+            && !has_past_key
+            && !has_past_value
+            && !want_present_key
+            && !want_present_value;
+        let capture_workspace_eligible =
+            dev_length_eligible || staged_decode_eligible || external_kv_capture_eligible;
         let mut capture_signature = capture_workspace_eligible.then(|| StdAttnCaptureSignature {
             dtype,
             inputs: inputs
@@ -2668,29 +2821,48 @@ impl StandardAttentionKernel {
         } else {
             0
         };
-        // Without nonpad, controls are uniform launch arguments. No shared
-        // workspace contents survive from warmup, and capture adds no upload
-        // or initialization launch. Device-derived length takes precedence.
-        let (offsets_ptr, pad_limits_ptr) = if nonpad_kv_seqlen.is_some() {
+        // Without nonpad, controls are uniform launch arguments. With nonpad,
+        // derive `offsets` and `pad_limits` directly on device into the caller
+        // workspace so eager runs avoid D2H/H2D round-trips and CUDA-graph
+        // capture records purely stream-ordered work.
+        let (offsets_ptr, pad_limits_ptr) = if let Some(nonpad_dev_ptr) = nonpad_ptr {
             let offsets_ptr = pointer(offsets_region);
             let pad_limits_ptr = pointer(pad_limits_region);
-            if capturing {
-                return Err(EpError::KernelFailed("Attention: nonpad_kv_seqlen requires host validation; execute this route outside CUDA capture".into()));
+            if batch > 0 {
+                let total_seq_i64 = i64::try_from(total_seq).map_err(|_| {
+                    EpError::KernelFailed(
+                        "Attention: KV sequence length exceeds signed control capacity; reduce the KV cache shape"
+                            .into(),
+                    )
+                })?;
+                let func = self.runtime.nvrtc_function(
+                    ATTENTION_MODULE,
+                    ATTENTION_SOURCE,
+                    "prepare_nonpad_controls",
+                )?;
+                let batch_u = batch as u64;
+                let threads = 128u32;
+                let grid_x = batch_u
+                    .div_ceil(u64::from(threads))
+                    .min(u32::MAX as u64)
+                    .max(1) as u32;
+                let mut builder = self.runtime.stream().launch_builder(&func);
+                builder
+                    .arg(&nonpad_dev_ptr)
+                    .arg(&offsets_ptr)
+                    .arg(&pad_limits_ptr)
+                    .arg(&batch_u)
+                    .arg(&query_i64)
+                    .arg(&total_seq_i64);
+                unsafe {
+                    builder.launch(LaunchConfig {
+                        grid_dim: (grid_x, 1, 1),
+                        block_dim: (threads, 1, 1),
+                        shared_mem_bytes: 0,
+                    })
+                }
+                .map_err(|error| driver_err("launch prepare_nonpad_controls", error))?;
             }
-            let offsets_bytes = unsafe {
-                std::slice::from_raw_parts(
-                    offsets.as_ptr().cast::<u8>(),
-                    std::mem::size_of_val(offsets.as_slice()),
-                )
-            };
-            let pad_bytes = unsafe {
-                std::slice::from_raw_parts(
-                    pad_limits.as_ptr().cast::<u8>(),
-                    std::mem::size_of_val(pad_limits.as_slice()),
-                )
-            };
-            unsafe { self.runtime.htod(offsets_bytes, offsets_ptr)? };
-            unsafe { self.runtime.htod(pad_bytes, pad_limits_ptr)? };
             (offsets_ptr, pad_limits_ptr)
         } else {
             (0, 0)
@@ -3046,7 +3218,7 @@ impl StandardAttentionKernel {
             inputs,
             self.q_num_heads,
             self.kv_num_heads,
-            !self.window.is_active(),
+            self.window.allows_capacity_mask_frontier(self.is_causal),
             self.is_causal,
             self.output_slots,
             outputs,
@@ -4499,7 +4671,8 @@ mod workspace_governance_tests {
 mod raw_allocation_guard {
     #[test]
     fn std_attention_composite_is_governed_not_raw_allocated() {
-        let source = include_str!("standard_attention.rs")
+        let normalized = include_str!("standard_attention.rs").replace("\r\n", "\n");
+        let source = normalized
             .split("#[cfg(test)]\nfn execute_prepared")
             .next()
             .unwrap();

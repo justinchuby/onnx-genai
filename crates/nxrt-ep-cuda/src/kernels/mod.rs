@@ -75,6 +75,7 @@ mod grid_sample_ort;
 pub mod group_normalization;
 pub mod group_query_attention;
 mod grouped_matmul;
+pub use grouped_matmul::PACKED_GROUPED_CAPTURE_ERROR_ROUTE;
 pub mod hardmax;
 pub mod index_share;
 pub mod index_transform;
@@ -3057,6 +3058,36 @@ mod tests {
     }
 
     #[test]
+    fn capture_error_description_names_each_operator_and_unknown_bits() {
+        assert_eq!(super::describe_capture_error(0), None);
+        let q8 = super::describe_capture_error(super::Q8_CAPTURE_ERROR_ARITHMETIC).unwrap();
+        assert!(
+            q8.contains("activation_arithmetic")
+                && q8.contains("NXRT_PACKED_ACTIVATION_ARITHMETIC")
+                && q8.contains("ONNX_GENAI_DEFER_EAGER_SYNC=0"),
+            "{q8}"
+        );
+        let mixed = super::describe_capture_error(
+            super::PACKED_GROUPED_CAPTURE_ERROR_ROUTE
+                | super::group_query_attention::GQA_CAPTURE_ERROR_POSITION
+                | super::gather::GATHER_CAPTURE_ERROR_INDEX
+                | super::reduce::REDUCE_CAPTURE_ERROR_AXES
+                | super::index_share::INDEX_SHARE_CAPTURE_ERROR_INDEX
+                | (1 << 30),
+        )
+        .unwrap();
+        assert!(
+            mixed.contains("PackedGroupedMatMul expert id")
+                && mixed.contains("GroupQueryAttention")
+                && mixed.contains("DequantizePackedGather")
+                && mixed.contains("differs from the axes recorded")
+                && mixed.contains("non-increasing")
+                && mixed.contains("unrecognized bits 0x40000000"),
+            "{mixed}"
+        );
+    }
+
+    #[test]
     fn standard_attention_and_rope_are_listed_in_coverage() {
         for op in ["Attention", "RotaryEmbedding"] {
             assert!(
@@ -3131,3 +3162,88 @@ mod tests {
 }
 
 mod packed_arithmetic;
+pub(crate) use packed_arithmetic::validate as validate_packed_arithmetic;
+mod exp_cr;
+mod q8_projection;
+pub use q8_projection::Q8_CAPTURE_ERROR_ARITHMETIC;
+pub(crate) use q8_projection::implements as implements_packed_arithmetic;
+
+/// Describe the runtime capture-error latch `flags` in operator terms. Some
+/// bits are shared by several kernels; each description names every kernel
+/// that can set it.
+pub(crate) fn describe_capture_error(flags: u32) -> Option<String> {
+    if flags == 0 {
+        return None;
+    }
+    let gqa_bits = group_query_attention::GQA_CAPTURE_ERROR_TOTAL_OVERFLOW
+        | group_query_attention::GQA_CAPTURE_ERROR_PAST_NEGATIVE
+        | group_query_attention::GQA_CAPTURE_ERROR_QUERY_NEGATIVE
+        | group_query_attention::GQA_CAPTURE_ERROR_PAST_CAPACITY
+        | group_query_attention::GQA_CAPTURE_ERROR_PRESENT_CAPACITY
+        | group_query_attention::GQA_CAPTURE_ERROR_POSITION;
+    let table: [(u32, &str); 11] = [
+        (
+            gather::GATHER_CAPTURE_ERROR_INDEX,
+            "Gather or DequantizePackedGather index outside the gathered axis",
+        ),
+        (
+            reduce::REDUCE_CAPTURE_ERROR_AXES,
+            "Reduce axes tensor differs from the axes recorded when the graph was captured (recapture with the new axes)",
+        ),
+        (
+            indexing::SCATTER_CAPTURE_ERROR_INDEX,
+            "ScatterElements index or RotaryEmbedding position_ids outside its range",
+        ),
+        (
+            index_share::INDEX_SHARE_CAPTURE_ERROR_INDEX,
+            "IndexShare selected_indices row invalid (index outside [0, total_seq), duplicate or non-increasing index, index after -1 padding, index below -1, or an all-padding row)",
+        ),
+        (
+            indexing::GATHER_ELEMENTS_CAPTURE_ERROR_INDEX,
+            "GatherElements index outside the data axis",
+        ),
+        (
+            gather_block_quantized::GATHER_BLOCK_QUANTIZED_CAPTURE_ERROR_INDEX,
+            "GatherBlockQuantized index outside the table",
+        ),
+        (4_096, "GatherND index tuple outside the data shape"),
+        (
+            indexing::SCATTER_ND_CAPTURE_ERROR_INDEX,
+            "ScatterND index outside the data shape",
+        ),
+        (
+            kv_cache_capacity_append::KV_CAPACITY_APPEND_CAPTURE_ERROR_POSITION,
+            "KvCacheCapacityAppend position beyond the cache capacity or TensorScatter index outside its range",
+        ),
+        (
+            PACKED_GROUPED_CAPTURE_ERROR_ROUTE,
+            "PackedGroupedMatMul expert id outside [0, experts)",
+        ),
+        (
+            Q8_CAPTURE_ERROR_ARITHMETIC,
+            "BlockQuantizedMatMul integer activation_arithmetic (q8_k/q8_0) saw a non-finite activation, an activation block scale not representable as finite nonzero f16, or a non-finite q8_0 weight scale; use activation_arithmetic='float32' (unset NXRT_PACKED_ACTIVATION_ARITHMETIC) for such inputs",
+        ),
+    ];
+    let mut causes = Vec::new();
+    let mut known = 0;
+    if flags & gqa_bits != 0 {
+        known |= gqa_bits;
+        if let Some(detail) = group_query_attention::gqa_capture_error_description(flags & gqa_bits)
+        {
+            causes.push(format!("GroupQueryAttention: {detail}"));
+        }
+    }
+    for (bit, cause) in table {
+        known |= bit;
+        if flags & bit != 0 {
+            causes.push(cause.to_string());
+        }
+    }
+    if flags & !known != 0 {
+        causes.push(format!("unrecognized bits 0x{:x}", flags & !known));
+    }
+    Some(format!(
+        "{}; rerun with ONNX_GENAI_DEFER_EAGER_SYNC=0 and graph capture disabled (ONNX_GENAI_CUDA_GRAPH=0) to report the failing operator synchronously",
+        causes.join("; ")
+    ))
+}

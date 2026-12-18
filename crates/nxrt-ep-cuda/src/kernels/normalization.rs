@@ -1514,7 +1514,7 @@ const SKIP_RMSNORM_BLOCK_THREADS: u32 = 1024;
 const SKIP_RMSNORM_BLOCK_DISABLE_ENV: &str = "ONNX_GENAI_CUDA_DISABLE_SKIP_RMSNORM_BLOCK";
 
 fn skip_rmsnorm_block_disabled() -> bool {
-    std::env::var_os(SKIP_RMSNORM_BLOCK_DISABLE_ENV)
+    crate::bench_tuning::var_os(SKIP_RMSNORM_BLOCK_DISABLE_ENV)
         .is_some_and(|value| value != "0" && !value.is_empty())
 }
 
@@ -1592,7 +1592,7 @@ struct SkipRmsnormSelection {
 const FP32_GAMMA_WARP_DISABLE_ENV: &str = "ONNX_GENAI_CUDA_DISABLE_FP32_GAMMA_WARP_NORM";
 
 fn fp32_gamma_warp_disabled() -> bool {
-    std::env::var_os(FP32_GAMMA_WARP_DISABLE_ENV)
+    crate::bench_tuning::var_os(FP32_GAMMA_WARP_DISABLE_ENV)
         .is_some_and(|value| value != "0" && !value.is_empty())
 }
 

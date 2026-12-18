@@ -27,7 +27,6 @@ use nxrt_quantization::{
 };
 use rayon::prelude::*;
 
-use super::block_dequant::{decode_e2m1, decode_e8m0_scale};
 use super::check_arity;
 use super::decoded_projection::ProjectionScratch;
 use super::matmul::dense_workspace;
@@ -37,6 +36,7 @@ use super::packed_bytes::{PackedByteDigest, PackedByteSource};
 use super::packed_projection::{self, PackedProjectionPlan, validate_format};
 use super::projection_input::ProjectionInput;
 use crate::dtype::write_dense_f32_narrow;
+use nxrt_ep_ops::block_dequant::{decode_e2m1, decode_e8m0_scale};
 use nxrt_ir::packed_arithmetic::ActivationArithmetic;
 
 const OP: &str = "BlockQuantizedMatMul";
