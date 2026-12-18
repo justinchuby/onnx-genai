@@ -1044,7 +1044,7 @@ impl OptimizationPass for PluginFusionPass {
         )> = Vec::new();
         let mut final_compat_info: Option<String> = None;
         for round in 0..=MAX_EXCLUSIVE_MODEL_FUNCTION_EXPANSION_ROUNDS {
-            let has_model_function_calls = crate::hetero::contains_model_function_calls(graph);
+            let has_model_function_calls = nxrt_executor::contains_model_function_calls(graph);
             let can_expand_declined_functions = !allow_cpu_fallback
                 && round < MAX_EXCLUSIVE_MODEL_FUNCTION_EXPANSION_ROUNDS
                 && has_model_function_calls;
@@ -1194,7 +1194,7 @@ impl OptimizationPass for PluginFusionPass {
                         })
                         .collect();
                     if !declined_functions.is_empty()
-                        && crate::hetero::expand_model_function_nodes(
+                        && nxrt_executor::expand_model_function_nodes(
                             graph,
                             &declined_functions,
                             &nxrt_loader::OnnxLoadLimits::default(),

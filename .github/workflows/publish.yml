@@ -214,6 +214,7 @@ jobs:
           publish_crate nxrt-paged-attention-conformance
           publish_crate nxrt-ep-cuda
           publish_crate nxrt-qnn-sys
+          publish_crate nxrt-executor
           publish_crate nxrt-session
           publish_crate nxrt-ep-qnn
           publish_crate onnx-torch-importer

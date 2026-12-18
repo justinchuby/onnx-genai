@@ -72,19 +72,6 @@ fn default_domain_scan_count(graph: &Graph) -> usize {
         .count()
 }
 
-pub(super) struct WeightStoreInitializerResolver<T>(pub(super) T);
-
-impl<T: std::borrow::Borrow<WeightStore> + Send + Sync> InitializerResolver
-    for WeightStoreInitializerResolver<T>
-{
-    fn retained_bytes(&self, weight: &nxrt_ir::WeightRef) -> Option<nxrt_ir::TensorBytes> {
-        self.0.borrow().retained_bytes(weight)
-    }
-    fn bytes<'a>(&'a self, weight: &'a nxrt_ir::WeightRef) -> Option<&'a [u8]> {
-        self.0.borrow().bytes(weight)
-    }
-}
-
 /// The S3 capacity-emission gate: rewrite every KV-cache-growth `Concat` the
 /// mask-cone classifier proves safe
 /// ([`geometry::kv_capacity_write_eligible_concats`]) into the
@@ -1771,24 +1758,32 @@ impl Executor {
         // The graph compiler supplies this same host leaf as the fallback context.
         validate_cpu_fallback(ep.as_ref())?;
         prepare_execution(&mut graph)?;
-        Self::build_single(
+        Self::build_selected(
             graph,
             weights,
             Arc::clone(&ep),
-            BuildPlacement {
-                require_cuda: false,
-                log_growing_symbols: false,
-                hetero_enabled: false,
-                ordered_probe: false,
-                preserve_single_opset: false,
-                child_compiler: FIXED_HOST_CHILD_COMPILER,
+            BuildEnvironment {
+                load_limits: *limits,
+                placement_mode: BuildPlacement {
+                    require_cuda: false,
+                    log_growing_symbols: false,
+                    hetero_enabled: false,
+                    ordered_probe: false,
+                    preserve_single_opset: false,
+                    child_compiler: FIXED_HOST_CHILD_COMPILER,
+                },
+                fallback_ep: Some(ep),
+                node_state_scope,
+                execution_resources,
+                model_path: None,
+                shared_weights: None,
             },
-            Some(ep),
-            node_state_scope,
-            execution_resources,
-            limits,
-            None,
-            None,
+            |request| {
+                Err(SessionError::Internal(format!(
+                    "fixed Host graph provider '{}' requested CUDA fallback; supply a Host provider for the graph body",
+                    request.requested.name()
+                )))
+            },
         )
     }
 
@@ -1808,6 +1803,32 @@ impl Executor {
         model_path: Option<std::path::PathBuf>,
         shared_weights: Option<Arc<nxrt_ep_api::SharedWeightSessionGuard>>,
     ) -> Result<Self> {
+        Self::build_selected(
+            graph,
+            weights,
+            ep,
+            BuildEnvironment {
+                load_limits: *limits,
+                placement_mode: placement,
+                fallback_ep,
+                execution_resources,
+                node_state_scope,
+                model_path,
+                shared_weights,
+            },
+            |request| mixed::authorize_cuda_fallback(request, placement),
+        )
+    }
+
+    fn build_selected(
+        graph: Graph,
+        weights: Arc<WeightStore>,
+        ep: Arc<dyn ExecutionProvider>,
+        environment: BuildEnvironment,
+        authorize_fallback: impl FnOnce(
+            provider_graph::FallbackRequest<'_>,
+        ) -> Result<Arc<dyn ExecutionProvider>>,
+    ) -> Result<Self> {
         ensure_provider_supports_initializer_defaults(&graph, ep.as_ref())?;
         let instance_id = issue_executor_instance_id()?;
         let artifact_config = Self::resolve_artifact_config(ep.as_ref(), instance_id)?;
@@ -1819,15 +1840,8 @@ impl Executor {
             ep,
             instance_id,
             &mut artifact_transaction,
-            BuildEnvironment {
-                load_limits: *limits,
-                placement_mode: placement,
-                fallback_ep,
-                execution_resources,
-                node_state_scope,
-                model_path,
-                shared_weights,
-            },
+            environment,
+            authorize_fallback,
         )
         .and_then(|prepared| {
             Self::build_prepared_graph(prepared, instance_id, &mut artifact_transaction)
@@ -3562,7 +3576,7 @@ impl Executor {
                 self.plan[i]
                     .graph_kernel
                     .then_some(nxrt_ep_api::GraphKernelRequest {
-                        initializer_resolver: Some(&super::build::WeightStoreInitializerResolver(
+                        initializer_resolver: Some(&nxrt_executor::WeightStoreInitializerResolver(
                             self.weights.as_ref(),
                         )),
                         execution_resources: self.execution_resources.as_ref(),
@@ -4355,29 +4369,9 @@ fn fold_constant_weight_subgraphs(
         let mapped = vid_map[&orig];
         sub.add_output(mapped);
     }
-    if prepare_execution(&mut sub).is_err() {
-        return;
-    }
-
-    let Ok(mut sub_exec) = Executor::build_single(
-        sub,
-        Arc::clone(weights),
-        cpu_ep,
-        BuildPlacement {
-            require_cuda: false,
-            log_growing_symbols: false,
-            hetero_enabled: false,
-            ordered_probe: false,
-            preserve_single_opset: false,
-            child_compiler: SESSION_CHILD_COMPILER,
-        },
-        None,
-        None,
-        None,
-        limits,
-        None,
-        None,
-    ) else {
+    let Ok(mut sub_exec) =
+        Executor::build_fixed_host_graph(sub, Arc::clone(weights), cpu_ep, None, None, limits)
+    else {
         return;
     };
     let Ok(tensors) = sub_exec.run(&[]) else {

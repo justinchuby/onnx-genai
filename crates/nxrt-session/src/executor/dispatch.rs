@@ -996,7 +996,7 @@ impl Executor {
                     ep.as_ref(),
                     graph_tokens,
                     graph_kernel.then_some(nxrt_ep_api::GraphKernelRequest {
-                        initializer_resolver: Some(&super::build::WeightStoreInitializerResolver(
+                        initializer_resolver: Some(&nxrt_executor::WeightStoreInitializerResolver(
                             weights.as_ref(),
                         )),
                         execution_resources: ctx.execution_resources,

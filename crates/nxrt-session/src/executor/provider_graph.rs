@@ -1,6 +1,14 @@
 use super::*;
 use nxrt_ep_api::resources::ExecutionResources;
 
+pub(super) struct FallbackRequest<'a> {
+    pub(super) before_provider_passes: &'a Graph,
+    pub(super) requested: &'a Arc<dyn ExecutionProvider>,
+    pub(super) fallback: Option<&'a Arc<dyn ExecutionProvider>>,
+    pub(super) limits: &'a nxrt_loader::OnnxLoadLimits,
+    pub(super) report: &'a ExecutionProviderFallbackReport,
+}
+
 pub(super) fn prepare(
     mut graph: Graph,
     weights: Arc<WeightStore>,
@@ -8,6 +16,7 @@ pub(super) fn prepare(
     instance_id: ExecutorInstanceId,
     artifact_transaction: &mut ExecutorArtifactBuildTransaction,
     environment: BuildEnvironment,
+    authorize_fallback: impl FnOnce(FallbackRequest<'_>) -> Result<Arc<dyn ExecutionProvider>>,
 ) -> Result<PreparedProviderGraph> {
     let BuildEnvironment {
         load_limits,
@@ -45,6 +54,7 @@ pub(super) fn prepare(
         fallback_ep.as_ref(),
         &load_limits,
         model_path.as_deref(),
+        authorize_fallback,
     )?;
     // Placement may change the provider and its graph's initializer inputs.
     validate_native_execution_resources(ep.as_ref(), execution_resources.as_deref())?;
@@ -81,52 +91,6 @@ fn validate_native_execution_resources(
     Ok(())
 }
 
-fn run_ep_scoped_passes(
-    graph: &mut Graph,
-    weights: &Arc<WeightStore>,
-    ep: &dyn ExecutionProvider,
-    model_path: Option<&std::path::Path>,
-    preserve_single_opset: bool,
-) -> Result<()> {
-    let mut passes = ep.partition_preparation_passes();
-    passes.extend(ep.custom_passes());
-    if passes.is_empty() {
-        return Ok(());
-    }
-
-    let resolver = Arc::new(WeightStoreInitializerResolver(Arc::clone(weights)));
-    let mut context =
-        nxrt_ir::graph_rewrite::PassContext::new().with_initializer_resolver(resolver);
-    if let Some(path) = model_path {
-        context = context.with_model_path(path);
-    }
-    if preserve_single_opset && crate::reject_mixed_versions_for_ep_context_export(graph).is_ok() {
-        for pass in passes {
-            let snapshot = graph.clone();
-            nxrt_optimizer::run_passes(graph, &[pass], &context)?;
-            if crate::reject_mixed_versions_for_ep_context_export(graph).is_err() {
-                *graph = snapshot;
-            }
-        }
-    } else {
-        nxrt_optimizer::run_passes(graph, &passes, &context)?;
-    }
-
-    // Re-infer on a clone: a data-dependent error still belongs to execution,
-    // and failed inference must not leave the rewritten graph partially updated.
-    let registry = InferenceRegistry::native_runtime_registry();
-    let opset_imports = graph.opset_imports().clone();
-    let mut refreshed = graph.clone();
-    if registry
-        .infer_graph(&mut refreshed, &opset_imports, MergePolicy::Permissive)
-        .is_ok()
-    {
-        *graph = refreshed;
-        nxrt_loader::validate_split_to_sequence_nodes(graph)?;
-    }
-    Ok(())
-}
-
 #[allow(
     clippy::too_many_arguments,
     reason = "Cold composition carries model paths, load limits and the artifact transaction independently."
@@ -139,7 +103,6 @@ fn place_graph(
     artifact_transaction: &mut ExecutorArtifactBuildTransaction,
     BuildPlacement {
         require_cuda,
-        hetero_enabled,
         ordered_probe,
         preserve_single_opset,
         ..
@@ -147,6 +110,7 @@ fn place_graph(
     fallback_ep: Option<&Arc<dyn ExecutionProvider>>,
     limits: &nxrt_loader::OnnxLoadLimits,
     model_path: Option<&std::path::Path>,
+    authorize_fallback: impl FnOnce(FallbackRequest<'_>) -> Result<Arc<dyn ExecutionProvider>>,
 ) -> Result<Option<ExecutionProviderFallbackReport>> {
     let mut placement_span = trace_span("session.node_placement", "session");
     let requested_provider = placement_span.as_ref().map(|_| ep.name().to_string());
@@ -167,7 +131,7 @@ fn place_graph(
     }
     let graph_before_ep_passes = graph.clone();
     let ep_pass_nodes_before = graph.num_nodes();
-    run_ep_scoped_passes(
+    nxrt_executor::run_ep_scoped_passes(
         graph,
         weights,
         ep.as_ref(),
@@ -181,10 +145,10 @@ fn place_graph(
             .unwrap_or_else(|| std::path::Path::new("."));
         let eps: [(nxrt_ep_api::EpId, &dyn ExecutionProvider); 1] =
             [(nxrt_ep_api::EpId(0), ep.as_ref())];
-        crate::epcontext::load_ep_context_nodes(graph, model_dir, &eps)?;
+        nxrt_executor::restore_ep_context_nodes(graph, model_dir, &eps)?;
     }
-    let expanded =
-        !exclusive && crate::hetero::legalize_declined_model_functions(graph, ep, limits)?;
+    let expanded = !exclusive
+        && nxrt_executor::legalize_declined_model_functions(graph, ep, limits, executor_owns_node)?;
     if exclusive || expanded {
         reject_unsupported_operators(graph, ep.as_ref(), ordered_probe, false)?;
     }
@@ -202,39 +166,18 @@ fn place_graph(
         .as_ref()
         .map_or(0, |report| report.declines.len());
     if let Some(report) = &mut execution_provider_fallback_report {
-        if ordered_probe {
-            return Err(SessionError::OrderedProviderDeclined {
-                reason: report.to_string(),
-            });
-        }
-        if require_cuda {
-            return Err(SessionError::HeterogeneousPlacementRequired {
-                unsupported_nodes: report.to_string(),
-            });
-        }
-        // Check for a newly mixed graph created by an EP pass before falling back.
-        let cpu = resolve_cpu_fallback(fallback_ep)?;
-        let hetero_providers = [
-            crate::hetero::ProviderPlacement {
-                ep: nxrt_ep_api::EpId(0),
-                provider: Arc::clone(ep),
-            },
-            crate::hetero::ProviderPlacement {
-                ep: nxrt_ep_api::EpId(1),
-                provider: Arc::clone(&cpu),
-            },
-        ];
-        crate::hetero::guard_heterogeneous_fallback(
-            &graph_before_ep_passes,
-            &hetero_providers,
-            hetero_enabled,
+        let cpu = authorize_fallback(FallbackRequest {
+            before_provider_passes: &graph_before_ep_passes,
+            requested: ep,
+            fallback: fallback_ep,
             limits,
-        )?;
+            report,
+        })?;
         let cpu_artifact_config = Executor::resolve_artifact_config(cpu.as_ref(), instance_id)?;
         artifact_transaction.rebind(Arc::clone(&cpu), cpu_artifact_config)?;
         *graph = graph_before_ep_passes;
         *ep = cpu;
-        run_ep_scoped_passes(
+        nxrt_executor::run_ep_scoped_passes(
             graph,
             weights,
             ep.as_ref(),

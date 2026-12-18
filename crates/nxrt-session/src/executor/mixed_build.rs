@@ -4,6 +4,40 @@ use crate::hetero::{
 };
 use nxrt_ep_api::EpId;
 
+pub(super) fn authorize_cuda_fallback(
+    request: provider_graph::FallbackRequest<'_>,
+    placement: BuildPlacement,
+) -> Result<Arc<dyn ExecutionProvider>> {
+    if placement.ordered_probe {
+        return Err(SessionError::OrderedProviderDeclined {
+            reason: request.report.to_string(),
+        });
+    }
+    if placement.require_cuda {
+        return Err(SessionError::HeterogeneousPlacementRequired {
+            unsupported_nodes: request.report.to_string(),
+        });
+    }
+    let cpu = resolve_cpu_fallback(request.fallback)?;
+    let providers = [
+        ProviderPlacement {
+            ep: EpId(0),
+            provider: Arc::clone(request.requested),
+        },
+        ProviderPlacement {
+            ep: EpId(1),
+            provider: Arc::clone(&cpu),
+        },
+    ];
+    crate::hetero::guard_heterogeneous_fallback(
+        request.before_provider_passes,
+        &providers,
+        placement.hetero_enabled,
+        request.limits,
+    )?;
+    Ok(cpu)
+}
+
 pub(super) fn compile_child(request: ChildBuildRequest) -> Result<Executor> {
     build_child(request, hetero_placement_env_enabled())
         .and_then(SessionPlan::into_control_flow_child)

@@ -14,6 +14,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+use nxrt_ir::ModelFunctionKey;
 use prost::Message;
 
 use nxrt_ep_api::{
@@ -1742,8 +1743,15 @@ fn accel_cpu_accel_executes_with_two_planned_transfers_and_owned_lifetimes() {
         "only Accel->CPU and CPU->Accel edges are transfers"
     );
 
-    let first_boundary = value_by_name(&graph, "t0").unwrap();
-    let second_boundary = value_by_name(&graph, "t1").unwrap();
+    let boundary = |name| {
+        graph
+            .values()
+            .iter()
+            .find_map(|(id, value)| (value.name.as_deref() == Some(name)).then_some(id))
+            .unwrap()
+    };
+    let first_boundary = boundary("t0");
+    let second_boundary = boundary("t1");
     let mut executor = HeterogeneousExecutor::build(
         plan,
         &graph,

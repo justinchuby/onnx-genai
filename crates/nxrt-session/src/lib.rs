@@ -182,33 +182,7 @@ impl SessionOutput {
     }
 }
 
-/// Operator-set version associated with an operator dispatch failure.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum OpsetVersion {
-    /// The model declares this version for the operator's domain.
-    Known(u64),
-    /// The model has no opset import for the operator's domain.
-    Undeclared,
-}
-
-impl From<u64> for OpsetVersion {
-    fn from(version: u64) -> Self {
-        if version == u64::MAX {
-            Self::Undeclared
-        } else {
-            Self::Known(version)
-        }
-    }
-}
-
-impl std::fmt::Display for OpsetVersion {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Known(version) => version.fmt(f),
-            Self::Undeclared => f.write_str("<undeclared>"),
-        }
-    }
-}
+pub use nxrt_executor::OpsetVersion;
 
 mod error {
     use super::OpsetVersion;
@@ -519,24 +493,60 @@ mod error {
             execution_providers: impl Into<String>,
             reason: impl Into<String>,
         ) -> Self {
-            let domain = if node.domain().is_empty() {
-                "ai.onnx".to_string()
-            } else {
-                node.domain().to_owned()
-            };
-            let node_display = if node.name.is_empty() {
-                format!("<unnamed node #{}>", node_id.0)
-            } else {
-                format!("{:?}", node.name)
-            };
-            let opset = OpsetVersion::from(opset);
-            Self::UnsupportedOp {
-                op_type: node.op_type.clone(),
-                domain,
-                node: node_display,
+            nxrt_executor::UnsupportedOperator::new(
+                node,
+                node_id,
                 opset,
-                reason: reason.into(),
-                execution_providers: execution_providers.into(),
+                execution_providers,
+                reason,
+            )
+            .into()
+        }
+    }
+
+    impl From<nxrt_executor::UnsupportedOperator> for SessionError {
+        fn from(error: nxrt_executor::UnsupportedOperator) -> Self {
+            Self::UnsupportedOp {
+                op_type: error.op_type,
+                domain: error.domain,
+                node: error.node,
+                opset: error.opset,
+                reason: error.reason,
+                execution_providers: error.execution_providers,
+            }
+        }
+    }
+
+    impl From<nxrt_executor::PreparationError> for SessionError {
+        fn from(error: nxrt_executor::PreparationError) -> Self {
+            use nxrt_executor::PreparationError as E;
+            match error {
+                E::Load(source) => Self::Load(source),
+                E::Ep(source) => Self::Ep(source),
+                E::ShapeInfer(source) => Self::ShapeInfer(source),
+                E::Optimize(source) => Self::Optimize(source),
+                E::Internal(reason) => Self::Internal(reason),
+                E::DanglingEpContext {
+                    source_key,
+                    partition_name,
+                } => Self::DanglingEpContext {
+                    source_key,
+                    partition_name,
+                },
+                E::EpContextMixedNodeVersion {
+                    op_type,
+                    node,
+                    domain,
+                    node_version,
+                    graph_version,
+                } => Self::EpContextMixedNodeVersion {
+                    op_type,
+                    node,
+                    domain,
+                    node_version,
+                    graph_version,
+                },
+                E::UnsupportedOp(source) => (*source).into(),
             }
         }
     }
@@ -1847,18 +1857,6 @@ fn parse_embed_mode(key: &str, value: &str) -> Result<u8> {
     }
 }
 
-struct SessionWeightResolver(std::sync::Arc<nxrt_loader::WeightStore>);
-
-impl nxrt_ir::graph_rewrite::InitializerResolver for SessionWeightResolver {
-    fn retained_bytes(&self, weight: &nxrt_ir::WeightRef) -> Option<nxrt_ir::TensorBytes> {
-        self.0.retained_bytes(weight)
-    }
-
-    fn bytes<'a>(&'a self, weight: &'a nxrt_ir::WeightRef) -> Option<&'a [u8]> {
-        self.0.bytes(weight)
-    }
-}
-
 /// Run the optimizer passes selected by `level`, then re-run shape inference so
 /// any rewritten values get a fully inferred shape/dtype before compile.
 ///
@@ -1882,19 +1880,20 @@ fn optimize_graph(
     }
 
     let registry = nxrt_shape_inference::InferenceRegistry::native_runtime_registry();
-    let pass_ctx = nxrt_ir::graph_rewrite::PassContext::new().with_initializer_resolver(
-        std::sync::Arc::new(SessionWeightResolver(std::sync::Arc::clone(weights))),
-    );
+    let pass_ctx =
+        nxrt_ir::graph_rewrite::PassContext::new().with_initializer_resolver(std::sync::Arc::new(
+            nxrt_executor::WeightStoreInitializerResolver(std::sync::Arc::clone(weights)),
+        ));
     let preserve_single_opset = !allow_opset_bump;
     loop {
         let nodes_before = graph.num_nodes();
         {
             let mut span = trace_span("session.optimize_graph", "session");
-            if preserve_single_opset && reject_mixed_versions_for_ep_context_export(graph).is_ok() {
+            if preserve_single_opset && nxrt_executor::validate_ep_context_opsets(graph).is_ok() {
                 for pass in &passes {
                     let snapshot = graph.clone();
                     nxrt_optimizer::run_passes(graph, std::slice::from_ref(pass), &pass_ctx)?;
-                    if reject_mixed_versions_for_ep_context_export(graph).is_err() {
+                    if nxrt_executor::validate_ep_context_opsets(graph).is_err() {
                         *graph = snapshot;
                     }
                 }
@@ -3406,42 +3405,12 @@ impl InferenceSession {
         partitions: &[CompiledPartition],
     ) -> Result<PathBuf> {
         if self.ep_context_config.enable {
-            reject_mixed_versions_for_ep_context_export(self.exec.graph())?;
+            nxrt_executor::validate_ep_context_opsets(self.exec.graph())?;
         }
         let model =
             EncoderModel::new(self.exec.graph()).with_weights(self.exec.core().weights().as_ref());
         dump_session_ep_context(&model, orig_path, partitions, &self.ep_context_config)
     }
-}
-
-pub(crate) fn reject_mixed_versions_for_ep_context_export(graph: &nxrt_ir::Graph) -> Result<()> {
-    for node in graph.nodes().values() {
-        // A version no reader honours is not lost by an export that drops it,
-        // so judge representability with the same rule everything else uses.
-        let Some(node_version) = node.local_opset() else {
-            continue;
-        };
-        let graph_version = graph.opset_imports().get(node.domain()).copied();
-        if graph_version == Some(node_version) {
-            continue;
-        }
-        return Err(SessionError::EpContextMixedNodeVersion {
-            op_type: node.op_type.clone(),
-            node: if node.name.is_empty() {
-                format!("#{}", node.id().0)
-            } else {
-                node.name.clone()
-            },
-            domain: if node.domain().is_empty() {
-                "ai.onnx".to_string()
-            } else {
-                node.domain().to_owned()
-            },
-            node_version,
-            graph_version: graph_version.map_or_else(|| "missing".to_string(), |v| v.to_string()),
-        });
-    }
-    Ok(())
 }
 
 /// Load a model. Auto-detects the best available hardware (§20.2).
@@ -4079,32 +4048,6 @@ mod option_tests {
 
     fn ctx_of(pairs: &[(&str, &str)]) -> Result<EpContextDumpConfig> {
         SessionBuilder::parse_options(&opts(pairs)).map(|(_, ctx)| ctx)
-    }
-
-    #[test]
-    fn ep_context_export_rejects_mixed_node_version() {
-        let mut graph = nxrt_ir::Graph::new();
-        graph.set_opset_import(String::new(), 21);
-        let x =
-            graph.create_named_value("x", nxrt_ir::DataType::Float32, nxrt_ir::static_shape([2]));
-        let y =
-            graph.create_named_value("y", nxrt_ir::DataType::Float32, nxrt_ir::static_shape([2]));
-        graph.add_input(x);
-        graph.add_output(y);
-        let mut node = nxrt_ir::Node::new(nxrt_ir::NodeId(0), "Swish", vec![Some(x)], vec![y]);
-        node.version = Some(24);
-        graph.insert_node(node);
-
-        let err = reject_mixed_versions_for_ep_context_export(&graph).unwrap_err();
-        assert!(matches!(
-            err,
-            SessionError::EpContextMixedNodeVersion {
-                op_type,
-                node_version: 24,
-                graph_version,
-                ..
-            } if op_type == "Swish" && graph_version == "21"
-        ));
     }
 
     #[test]

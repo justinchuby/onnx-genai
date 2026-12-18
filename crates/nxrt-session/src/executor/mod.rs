@@ -114,7 +114,6 @@ pub(super) type FastMap<K, V> = std::collections::HashMap<K, V, FxBuildHasher>;
 pub(super) type FastSet<K> = std::collections::HashSet<K, FxBuildHasher>;
 use nxrt_ep_cpu::CpuExecutionProvider;
 use nxrt_ir::Attribute;
-use nxrt_ir::graph_rewrite::InitializerResolver;
 use nxrt_ir::{
     DataType, DeviceType, Dim, Graph, Node, NodeId, Shape, SymbolId, TensorLayout, ValueId,
     WeightRef, as_static_shape, compute_contiguous_strides, read_scalar_le,
@@ -991,6 +990,12 @@ pub(crate) fn is_sequence_op(op_type: &str, domain: &str) -> bool {
 
 pub(crate) fn is_container_op(op_type: &str, domain: &str) -> bool {
     is_sequence_op(op_type, domain) || optional_ops::is_optional_op(op_type, domain)
+}
+
+pub(crate) fn executor_owns_node(node: &Node) -> bool {
+    is_control_flow_op(&node.op_type, node.domain())
+        || is_container_op(&node.op_type, node.domain())
+        || nxrt_loader::is_ep_context_op(&node.op_type, node.domain())
 }
 
 /// Whether a Sequence op yields a *sequence* value (vs. a tensor). Used at build

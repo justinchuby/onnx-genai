@@ -2902,6 +2902,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "nxrt-executor"
+version = "0.1.0-dev.8"
+dependencies = [
+ "nxrt-ep-api",
+ "nxrt-ir",
+ "nxrt-loader",
+ "nxrt-optimizer",
+ "nxrt-shape-inference",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "nxrt-fancy-regex"
 version = "0.1.0-dev.8"
 dependencies = [
@@ -3390,6 +3402,7 @@ dependencies = [
  "nxrt-ep-api",
  "nxrt-ep-cpu",
  "nxrt-ep-cuda",
+ "nxrt-executor",
  "nxrt-hostmon",
  "nxrt-ir",
  "nxrt-loader",

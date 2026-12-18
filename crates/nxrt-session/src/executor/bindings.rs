@@ -1209,7 +1209,7 @@ impl Executor {
                 self.plan[pi]
                     .graph_kernel
                     .then_some(nxrt_ep_api::GraphKernelRequest {
-                        initializer_resolver: Some(&super::build::WeightStoreInitializerResolver(
+                        initializer_resolver: Some(&nxrt_executor::WeightStoreInitializerResolver(
                             self.weights.as_ref(),
                         )),
                         execution_resources: self.execution_resources.as_ref(),
@@ -1451,7 +1451,7 @@ impl Executor {
             let mut kernel = if graph_kernel {
                 self.ep.get_graph_kernel(
                     nxrt_ep_api::GraphKernelRequest {
-                        initializer_resolver: Some(&super::build::WeightStoreInitializerResolver(
+                        initializer_resolver: Some(&nxrt_executor::WeightStoreInitializerResolver(
                             self.weights.as_ref(),
                         )),
                         execution_resources: self.execution_resources.as_ref(),
