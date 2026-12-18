@@ -1,4 +1,4 @@
-//! `com.microsoft` fused GELU activations — `BiasGelu`, `FastGelu`, and
+//! Fused GELU activations — `BiasGelu`, `FastGelu`, and
 //! `QuickGelu` — as f32/f16/bf16 NVRTC kernels.
 //!
 //! These mirror the CPU EP (`contrib_fused.rs`): `BiasGelu` and `FastGelu`
@@ -13,7 +13,7 @@ use std::ffi::c_void;
 use std::sync::Arc;
 
 use cudarc::driver::{LaunchConfig, PushKernelArg};
-use nxrt_ep_api::{EpError, Kernel, KernelFactory, Result, TensorMut, TensorView};
+use nxrt_ep_api::{EpError, Kernel, KernelFactory, Result, TensorMetadata, TensorMut, TensorView};
 use nxrt_ir::{DataType, Node};
 
 use crate::error::{driver_err, not_implemented};
@@ -166,6 +166,7 @@ impl KernelFactory for FusedGeluFactory {
         Ok(Box::new(FusedGeluKernel {
             op: self.op,
             alpha,
+            private: node.domain() == crate::CUDA_DOMAIN,
             runtime: self.runtime.clone(),
         }))
     }
@@ -174,6 +175,7 @@ impl KernelFactory for FusedGeluFactory {
 struct FusedGeluKernel {
     op: FusedGeluOp,
     alpha: f32,
+    private: bool,
     runtime: Arc<CudaRuntime>,
 }
 
@@ -313,6 +315,32 @@ impl FusedGeluKernel {
 }
 
 impl Kernel for FusedGeluKernel {
+    fn supports_metadata_output_shapes(&self) -> bool {
+        self.private
+    }
+
+    fn resolve_output_shapes(
+        &self,
+        inputs: &[TensorMetadata<'_>],
+    ) -> Result<Option<Vec<Vec<usize>>>> {
+        if !self.private {
+            return Ok(None);
+        }
+        match inputs {
+            [x, bias]
+                if x.present
+                    && bias.present
+                    && x.shape.last().is_some_and(|&n| bias.shape == [n]) =>
+            {
+                Ok(Some(vec![x.shape.to_vec()]))
+            }
+            _ => Err(EpError::KernelFailed(format!(
+                "cuda_ep {}: expected present X and a bias vector matching the last axis of X to determine the output shape",
+                self.op.name()
+            ))),
+        }
+    }
+
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         self.run(inputs, outputs)
     }

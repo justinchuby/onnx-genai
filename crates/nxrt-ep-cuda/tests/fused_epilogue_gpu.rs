@@ -21,7 +21,7 @@ use nxrt_ep_api::{
 use nxrt_ep_cuda::CudaExecutionProvider;
 use nxrt_ep_cuda::runtime::cuptr;
 use nxrt_ir::{
-    Attribute, DataType, Graph, Node, NodeId, TensorLayout, as_static_shape,
+    Attribute, DataType, Dim, Graph, Node, NodeId, SymbolId, TensorLayout, as_static_shape,
     compute_contiguous_strides, static_shape,
 };
 use nxrt_loader::Model;
@@ -320,6 +320,29 @@ fn private_gemm_epilogues_match_contrib_dispatch_bit_for_bit() {
             actual.into_iter().map(f32::to_bits).collect::<Vec<_>>(),
             expected.into_iter().map(f32::to_bits).collect::<Vec<_>>(),
             "{op} changed arithmetic across dispatch domains",
+        );
+
+        let y = private.outputs()[0];
+        private
+            .value_mut(y)
+            .set_shape(vec![Dim::Symbolic(SymbolId(0)), Dim::Static(3)]);
+        assert_eq!(ep.claim_graph(&private).unwrap(), [private_id]);
+        let kernel = ep
+            .get_kernel(
+                private.node(private_id),
+                &[vec![2, 3], vec![3, 3], vec![3]],
+                1,
+            )
+            .unwrap();
+        assert_eq!(
+            kernel
+                .resolve_output_shapes(&[
+                    TensorMetadata::new(DataType::Float32, &[2, 3], true),
+                    TensorMetadata::new(DataType::Float32, &[3, 3], true),
+                    TensorMetadata::new(DataType::Float32, &[3], true),
+                ])
+                .unwrap(),
+            Some(vec![vec![2, 3]])
         );
     }
 }

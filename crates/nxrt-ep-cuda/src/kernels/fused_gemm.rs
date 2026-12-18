@@ -1,5 +1,5 @@
-//! cuBLASLt fused-epilogue GEMMs for `com.microsoft::FusedMatMulBias` and
-//! `com.microsoft::FusedGemm`.
+//! cuBLASLt fused-epilogue GEMMs for the private CUDA and `com.microsoft`
+//! `FusedMatMulBias` and `FusedGemm` operators.
 //!
 //! Both kernels require a dense per-N bias vector. cuBLASLt sees the row-major
 //! output as column-major `Yᵀ[N,M]`, so its bias-vector length is exactly `N`,
@@ -26,10 +26,11 @@ pub struct FusedMatMulBiasFactory {
 }
 
 impl KernelFactory for FusedMatMulBiasFactory {
-    fn create(&self, _node: &Node, _input_shapes: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
+    fn create(&self, node: &Node, _input_shapes: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
         Ok(Box::new(FusedEpilogueKernel {
             runtime: self.runtime.clone(),
             op_name: "FusedMatMulBias",
+            private: node.domain() == crate::CUDA_DOMAIN,
             epilogue: GemmEpilogueKind::Bias,
             alpha: 1.0,
             beta: 1.0,
@@ -65,6 +66,7 @@ impl KernelFactory for FusedGemmFactory {
         Ok(Box::new(FusedEpilogueKernel {
             runtime: self.runtime.clone(),
             op_name: "FusedGemm",
+            private: node.domain() == crate::CUDA_DOMAIN,
             epilogue,
             alpha: node
                 .attr("alpha")
@@ -147,6 +149,7 @@ pub(crate) fn unsupported_reason(node: &Node, shapes: &[Shape]) -> Option<Cow<'s
 struct FusedEpilogueKernel {
     runtime: Arc<CudaRuntime>,
     op_name: &'static str,
+    private: bool,
     epilogue: GemmEpilogueKind,
     alpha: f32,
     beta: f32,
@@ -314,6 +317,33 @@ impl FusedEpilogueKernel {
 }
 
 impl Kernel for FusedEpilogueKernel {
+    fn supports_metadata_output_shapes(&self) -> bool {
+        self.private
+    }
+
+    fn resolve_output_shapes(
+        &self,
+        inputs: &[TensorMetadata<'_>],
+    ) -> Result<Option<Vec<Vec<usize>>>> {
+        if !self.private {
+            return Ok(None);
+        }
+        let [a, b, bias] = inputs else {
+            return Err(EpError::KernelFailed(format!(
+                "cuda_ep {}: expected A, B and bias to determine the output shape",
+                self.op_name
+            )));
+        };
+        let plan = plan_gemm(a.shape, b.shape, self.trans_a, self.trans_b)?;
+        if !a.present || !b.present || !bias.present || bias.shape != [plan.n] {
+            return Err(EpError::KernelFailed(format!(
+                "cuda_ep {}: expected present A and B matrices and bias shape [{}], got bias shape {:?}",
+                self.op_name, plan.n, bias.shape
+            )));
+        }
+        Ok(Some(vec![vec![plan.m, plan.n]]))
+    }
+
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         self.run(inputs, outputs, None)
     }
