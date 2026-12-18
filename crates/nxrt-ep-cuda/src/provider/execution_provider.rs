@@ -828,6 +828,20 @@ impl ExecutionProvider for CudaExecutionProvider {
         }
     }
 
+    fn create_node_run_state(
+        &self,
+        op: &Node,
+        opset: u64,
+    ) -> Result<Option<Box<dyn nxrt_ep_api::NodeRunState>>> {
+        let specialized = self.specialized_gguf_node(op);
+        let (op, opset) = specialized
+            .as_ref()
+            .map_or((op, opset), |(node, version)| (node, *version));
+        self.with_registered_factory(op, opset, |factory, node| {
+            factory.create_node_run_state(node)
+        })
+    }
+
     fn weight_delivery(&self, node: &Node, opset: u64) -> nxrt_ep_api::NodeWeightDelivery {
         if let Some((specialized, spec_opset)) = self.specialized_gguf_node(node) {
             return self.weight_delivery(&specialized, spec_opset);

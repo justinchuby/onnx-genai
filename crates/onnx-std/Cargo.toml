@@ -12,6 +12,7 @@ categories = ["science", "parser-implementations"]
 nxrt-ir = { workspace = true }
 nxrt-loader = { workspace = true }
 nxrt-shape-inference = { workspace = true }
+half = { workspace = true }
 prost = { workspace = true }
 prost-reflect = { workspace = true, features = ["serde", "text-format"] }
 serde = { workspace = true }

@@ -3152,6 +3152,7 @@ name = "nxrt-mobius"
 version = "0.1.0-dev.8"
 dependencies = [
  "half",
+ "nxrt-ep-api",
  "nxrt-ep-cpu",
  "nxrt-ep-qnn",
  "nxrt-ir",
@@ -3165,6 +3166,7 @@ dependencies = [
  "nxrt-preprocess",
  "nxrt-session",
  "nxrt-shape-inference",
+ "onnx-std",
  "serde",
  "serde_json",
  "tempfile",
@@ -3457,6 +3459,7 @@ dependencies = [
  "nxrt-shape-inference",
  "nxrt-tensor",
  "nxrt-tracer",
+ "onnx-std",
  "prost",
  "rayon",
  "serde",
@@ -3608,6 +3611,7 @@ dependencies = [
 name = "onnx-std"
 version = "0.1.0-dev.8"
 dependencies = [
+ "half",
  "nxrt-ir",
  "nxrt-loader",
  "nxrt-shape-inference",
@@ -3626,6 +3630,7 @@ dependencies = [
  "nxrt-loader",
  "onnx-std",
  "pyo3",
+ "pyo3-build-config",
 ]
 
 [[package]]

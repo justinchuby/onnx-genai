@@ -11,6 +11,62 @@ use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor};
 use crate::error::driver_err;
 use crate::test_support::EnvVarGuard;
 
+#[cfg(feature = "gpu-tests")]
+#[test]
+fn semantic_state_uses_cuda_factory_for_verified_gguf_and_random_nodes() {
+    use nxrt_ir::dequantize_packed::Format;
+    use nxrt_ir::gguf_functions::{DOMAIN, PACKED_GET_ROWS, PackedGetRows, verify_tag};
+
+    let provider = CudaExecutionProvider::initialized(0)
+        .expect("CUDA semantic state regression requires CUDA");
+    let counts = provider.runtime().transfer_counts();
+    let function = PackedGetRows {
+        format: Format::Q8_0,
+        shape: vec![16, 64],
+        batch_dims: 0,
+        output_dtype: DataType::Float32,
+    }
+    .function()
+    .unwrap();
+    let mut gather = Node::new(
+        NodeId(0),
+        PACKED_GET_ROWS,
+        vec![Some(ValueId(0)), Some(ValueId(1))],
+        vec![ValueId(2)],
+    );
+    gather.set_domain(DOMAIN);
+    gather.overload = function.overload.clone();
+    assert!(matches!(
+        provider.create_node_run_state(&gather, 1),
+        Err(EpError::NoEpForOp { .. })
+    ));
+    gather.set_verified_function_specialization(std::num::NonZeroU8::new(
+        verify_tag(&function).expect("packed GetRows function must verify"),
+    ));
+    assert!(
+        provider
+            .create_node_run_state(&gather, 1)
+            .unwrap()
+            .is_none()
+    );
+
+    let mut random = Node::new(NodeId(1), "RandomUniform", vec![], vec![ValueId(3)]);
+    random
+        .attributes
+        .insert("shape".into(), nxrt_ir::Attribute::Ints(vec![1]));
+    let state = provider
+        .create_node_run_state(&random, 29)
+        .unwrap()
+        .unwrap();
+    let reference = nxrt_ep_api::random::Generator::initial_node_run_state();
+    assert_eq!(state.portable_schema(), reference.portable_schema());
+    assert_eq!(state.portable_len(), reference.portable_len());
+    let mut bytes = vec![0; state.portable_len()];
+    state.write_portable(&mut bytes).unwrap();
+    reference.validate_portable(&bytes).unwrap();
+    assert_eq!(provider.runtime().transfer_counts(), counts);
+}
+
 #[test]
 fn sealed_upload_failure_keeps_typed_upload_and_retirement_causes() {
     let upload = EpError::Backend {
