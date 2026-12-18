@@ -240,6 +240,43 @@ impl SyntheticQwen4Fixture {
     pub fn tensors(&self) -> &[Tensor] {
         &self.tensors
     }
+    pub fn with_aligned_heads(&self) -> Vec<u8> {
+        let mut facts = self.facts.clone();
+        for (name, _, data) in &mut facts {
+            if matches!(name.as_str(), "qwen4exp.attention.head_count") {
+                *data = 1u32.to_le_bytes().to_vec();
+            } else if matches!(
+                name.as_str(),
+                "qwen4exp.attention.key_length"
+                    | "qwen4exp.attention.value_length"
+                    | "qwen4exp.rope.dimension_count"
+                    | "qwen4exp.attention.indexer.key_length"
+            ) {
+                *data = 4u32.to_le_bytes().to_vec();
+            } else if name == "qwen4exp.rope.dimension_sections" {
+                *data = array("rope.dimension_sections", 4, &[2, 0, 0]).2;
+            }
+        }
+        let mut tensors = self.tensors.clone();
+        for (name, _, shape, data) in &mut tensors {
+            let projection = (name.ends_with(".attn_k.weight")
+                || name.ends_with(".attn_v.weight")
+                || name.ends_with(".indexer.q_proj.weight")
+                || name.ends_with(".indexer.k_proj.weight"))
+                && shape == &[2, 4];
+            let norm = (name.ends_with(".attn_q_norm.weight")
+                || name.ends_with(".attn_k_norm.weight")
+                || name.ends_with(".indexer.q_norm.weight")
+                || name.ends_with(".indexer.k_norm.weight"))
+                && shape == &[2];
+            if projection || norm {
+                let values = data.clone();
+                shape[0] = 4;
+                data.extend(values);
+            }
+        }
+        wire::container(&facts, &tensors)
+    }
     pub fn single_file(&self) -> Vec<u8> {
         wire::container(&self.facts, &self.tensors)
     }

@@ -95,5 +95,6 @@ pub use schema::{
 pub use shape::{ShapeError, ShapeInferenceResult, infer_shapes};
 pub use text::{PrintOptions, from_text, to_text, to_text_with};
 pub use version::{
-    AdaptResult, ConvertError, ConvertReport, IncompatibleOp, OpAdapter, VersionConverter,
+    AdaptResult, ChangedNode, ConvertError, ConvertReport, IncompatibleOp, OpAdapter, TARGET_OPSET,
+    VersionConverter,
 };
