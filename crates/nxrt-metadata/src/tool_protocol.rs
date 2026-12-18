@@ -25,7 +25,7 @@ mod gguf_dialects;
 mod tagged_function_xml;
 
 mod canonical_xml;
-pub use canonical_xml::{CanonicalXmlPrefix, canonical_xml_prefix};
+pub use canonical_xml::{CanonicalXmlPrefix, canonical_xml_argument_schema, canonical_xml_prefix};
 
 mod fragments;
 pub use fragments::ToolCallFragment;

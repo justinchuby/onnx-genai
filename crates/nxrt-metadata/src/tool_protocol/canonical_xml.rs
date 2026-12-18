@@ -1,6 +1,10 @@
 //! A generation-only XML spelling: exactly one invoke, double-quoted names,
 //! XML-escaped JSON values. The inbound parser retains its broader raw-text API.
-use super::{MAX_TOOL_NAME_BYTES, MAX_TOOL_PAYLOAD_BYTES, ToolParseOutcome, parse_atem_xml};
+use super::{
+    MAX_TOOL_NAME_BYTES, MAX_TOOL_PAYLOAD_BYTES, ToolParseOutcome, ToolProtocolError,
+    parse_atem_xml,
+};
+use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
 const INVOKE: &str = "<atem:invoke name=\"";
@@ -14,6 +18,85 @@ const ENTITIES: [(&str, char); 5] = [
     ("&lt;", '<'),
     ("&gt;", '>'),
 ];
+
+/// Restrict a normalized, standalone argument schema to the canonical XML
+/// generation spelling. Inbound XML admission is not constrained by this spelling.
+pub fn canonical_xml_argument_schema(
+    function_name: &str,
+    mut schema: Value,
+) -> Result<Value, ToolProtocolError> {
+    if function_name.is_empty() || function_name.len() > MAX_TOOL_NAME_BYTES {
+        return Err(ToolProtocolError(
+            "canonical XML generation requires nonempty function names within the UTF-8 byte limit"
+                .into(),
+        ));
+    }
+    if schema == Value::Bool(false) {
+        return Ok(schema);
+    }
+    let root = schema
+        .as_object_mut()
+        .ok_or_else(|| ToolProtocolError("XML argument schema must have an object root".into()))?;
+    // Keep the authored root and nested schemas. Only its top-level keys
+    // need to fit XML name attributes.
+    let options = root
+        .entry("x-guidance")
+        .or_insert_with(|| json!({}))
+        .as_object_mut()
+        .ok_or_else(|| {
+            ToolProtocolError("XML argument schema x-guidance must be an options object".into())
+        })?;
+    for (key, standard) in [("item_separator", ","), ("key_separator", ":")] {
+        if options
+            .get(key)
+            .is_some_and(|value| value.as_str() != Some(standard))
+        {
+            return Err(ToolProtocolError(format!(
+                "canonical XML generation requires standard JSON {key}; remove its x-guidance lexical override"
+            )));
+        }
+    }
+    if options
+        .get("whitespace_pattern")
+        .is_some_and(|value| !value.is_null())
+    {
+        return Err(ToolProtocolError("canonical XML generation requires the default JSON whitespace language; remove x-guidance.whitespace_pattern".into()));
+    }
+    let (minimum, maximum) = match options.get("root_object_key_policy") {
+        None | Some(Value::Null) => (1, MAX_TOOL_NAME_BYTES),
+        Some(authored) => {
+            let bounds = authored.as_object().ok_or_else(|| ToolProtocolError(
+                "XML argument x-guidance.root_object_key_policy must be an object with integer min/max; repair the authored policy instead of replacing it".into()
+            ))?;
+            if bounds.len() != 2 || !bounds.contains_key("min") || !bounds.contains_key("max") {
+                return Err(ToolProtocolError("XML argument root_object_key_policy requires exactly min and max; remove unknown fields or supply both bounds".into()));
+            }
+            let read = |name: &str| {
+                bounds[name]
+                    .as_u64()
+                    .and_then(|value| usize::try_from(value).ok())
+                    .ok_or_else(|| ToolProtocolError(format!(
+                        "XML argument root_object_key_policy.{name} must be a nonnegative addressable integer; repair the authored policy"
+                    )))
+            };
+            let lo = read("min")?;
+            let hi = read("max")?;
+            if lo > hi {
+                return Err(ToolProtocolError("XML argument root_object_key_policy.min exceeds max; repair the authored bounds".into()));
+            }
+            let intersection = (lo.max(1), hi.min(MAX_TOOL_NAME_BYTES));
+            if intersection.0 > intersection.1 {
+                return Err(ToolProtocolError("XML generation cannot compose disjoint authored root-name bounds with its nonempty UTF-8 name capability; remove the root_object_key_policy override or supply compatible bounds (this is a capability refusal, not schema unsatisfiability)".into()));
+            }
+            intersection
+        }
+    };
+    options.insert(
+        "root_object_key_policy".into(),
+        json!({"min":minimum,"max":maximum}),
+    );
+    Ok(schema)
+}
 
 /// Logical prefixes checked against one already-compiled tool grammar. A partial
 /// XML delimiter/entity can describe several future logical prefixes; none is
@@ -198,6 +281,32 @@ pub fn canonical_xml_prefix(input: &str) -> Option<CanonicalXmlPrefix> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn canonical_xml_schema_preserves_nested_documents_and_tightens_root_keys() {
+        let nested = json!({"type":"object","properties":{"":{"type":"number"}}});
+        let mut schema = json!({
+            "$id":"urn:test:arguments",
+            "type":"object",
+            "properties":{"example":nested},
+            "x-guidance":{"root_object_key_policy":{"min":0,"max":4},"item_separator":","}
+        });
+        let actual = canonical_xml_argument_schema("lookup", schema.clone()).unwrap();
+        schema["x-guidance"]["root_object_key_policy"]["min"] = json!(1);
+        assert_eq!(actual, schema);
+        assert_eq!(
+            canonical_xml_argument_schema("lookup", Value::Bool(false)).unwrap(),
+            Value::Bool(false)
+        );
+    }
+
+    #[test]
+    fn canonical_xml_schema_rejects_incompatible_lexical_options() {
+        let schema = json!({"type":"object","x-guidance":{"key_separator":"="}});
+        let error = canonical_xml_argument_schema("lookup", schema).unwrap_err();
+        assert!(error.to_string().contains("key_separator"));
+    }
+
     #[test]
     fn canonical_generation_is_a_subset_of_the_unchanged_inbound_xml_language() {
         let prefix = "<atem:invoke name=\"lookup\"><atem:parameter name=\"city\">";

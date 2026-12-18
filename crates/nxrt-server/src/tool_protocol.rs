@@ -10,7 +10,7 @@ use std::{
 };
 
 use nxrt_engine::{GenerateConstraint, ToolCallPolicy};
-use nxrt_metadata::tool_protocol::object_argument_schema;
+use nxrt_metadata::tool_protocol::{canonical_xml_argument_schema, object_argument_schema};
 use nxrt_metadata::{
     MAX_TOOL_CALL_ID_BYTES, MAX_TOOL_CALLS, MAX_TOOL_NAME_BYTES, MAX_TOOL_PAYLOAD_BYTES,
     ToolProtocol as ParsedToolProtocol, ToolProtocolDeclaration, resolve_tool_protocol,
@@ -733,88 +733,13 @@ fn parameter_documents(
                 Some(ToolChoice::Mode(ToolChoiceMode::Required)) | Some(ToolChoice::Specific(_))
             );
             let schema = if protocol == ParsedToolProtocol::AtemXmlV1 && forced {
-                xml_argument_document(tool, schema)?
+                canonical_xml_argument_schema(&tool.function.name, schema)?
             } else {
                 schema
             };
             Ok((tool.function.name.clone(), schema))
         })
         .collect()
-}
-fn xml_argument_document(
-    tool: &ChatTool,
-    mut schema: serde_json::Value,
-) -> Result<serde_json::Value, ToolProtocolError> {
-    if tool.function.name.is_empty()
-        || tool.function.name.len() > nxrt_metadata::MAX_TOOL_NAME_BYTES
-    {
-        return Err(ToolProtocolError(
-            "canonical XML generation requires nonempty function names within the UTF-8 byte limit"
-                .into(),
-        ));
-    }
-    // Preserve the actual standalone root, including its
-    // URI/dialect and existing compiler options. This owned
-    // option only restricts root keys to the inbound XML
-    // attribute encoding capability; nested JSON is intact.
-    if schema == serde_json::Value::Bool(false) {
-        return Ok(schema);
-    }
-    let root = schema
-        .as_object_mut()
-        .ok_or_else(|| ToolProtocolError("XML argument schema must have an object root".into()))?;
-    let options = root
-        .entry("x-guidance")
-        .or_insert_with(|| serde_json::json!({}));
-    let options = options.as_object_mut().ok_or_else(|| {
-        ToolProtocolError("XML argument schema x-guidance must be an options object".into())
-    })?;
-    for (key, standard) in [("item_separator", ","), ("key_separator", ":")] {
-        if options
-            .get(key)
-            .is_some_and(|value| value.as_str() != Some(standard))
-        {
-            return Err(ToolProtocolError(format!(
-                "canonical XML generation requires standard JSON {key}; remove its x-guidance lexical override"
-            )));
-        }
-    }
-    if options
-        .get("whitespace_pattern")
-        .is_some_and(|value| !value.is_null())
-    {
-        return Err(ToolProtocolError("canonical XML generation requires the default JSON whitespace language; remove x-guidance.whitespace_pattern".into()));
-    }
-    let (minimum, maximum) = match options.get("root_object_key_policy") {
-        None | Some(serde_json::Value::Null) => (1, nxrt_metadata::MAX_TOOL_NAME_BYTES),
-        Some(authored) => {
-            let bounds = authored.as_object().ok_or_else(|| ToolProtocolError(
-                                    "XML argument x-guidance.root_object_key_policy must be an object with integer min/max; repair the authored policy instead of replacing it".into()))?;
-            if bounds.len() != 2 || !bounds.contains_key("min") || !bounds.contains_key("max") {
-                return Err(ToolProtocolError("XML argument root_object_key_policy requires exactly min and max; remove unknown fields or supply both bounds".into()));
-            }
-            let read = |name: &str| {
-                bounds[name].as_u64().and_then(|value| usize::try_from(value).ok())
-                                    .ok_or_else(|| ToolProtocolError(format!("XML argument root_object_key_policy.{name} must be a nonnegative addressable integer; repair the authored policy")))
-            };
-            let lo = read("min")?;
-            let hi = read("max")?;
-            if lo > hi {
-                return Err(ToolProtocolError("XML argument root_object_key_policy.min exceeds max; repair the authored bounds".into()));
-            }
-            let intersection = (lo.max(1), hi.min(nxrt_metadata::MAX_TOOL_NAME_BYTES));
-            if intersection.0 > intersection.1 {
-                return Err(ToolProtocolError("XML generation cannot compose disjoint authored root-name bounds with its nonempty UTF-8 name capability; remove the root_object_key_policy override or supply compatible bounds (this is a capability refusal, not schema unsatisfiability)".into()));
-            }
-            intersection
-        }
-    };
-    options.insert(
-        "root_object_key_policy".into(),
-        serde_json::json!({"min":minimum,"max":maximum}),
-    );
-
-    Ok(schema)
 }
 
 #[cfg(test)]
