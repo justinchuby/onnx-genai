@@ -289,6 +289,46 @@ fn fused_matmul_bias_matches_matmul_then_bias() {
     ignore = "requires CUDA device; enable the gpu-tests feature on a CUDA runner"
 )]
 #[test]
+fn private_gemm_epilogues_match_contrib_dispatch_bit_for_bit() {
+    let ep = require_cuda();
+    let a = [0.5, -1.0, 2.0, 1.5, 0.25, -0.75];
+    let b = [1.0, 0.5, -2.0, -1.0, 3.0, 0.25, 2.0, -0.5, 1.25];
+    let bias = [0.25, -1.5, 2.0];
+    for op in ["FusedMatMulBias", "FusedGemm"] {
+        let (contrib, node_id) = build_model(op, &[2, 3], &[3, 3], &[3], &[2, 3], &[]);
+        let expected = run_model(&ep, &Model::new(&contrib), node_id, &a, &b, &bias);
+        assert!(expected.iter().all(|v| v.is_finite()));
+        assert!(expected.iter().any(|&v| v != 0.0));
+
+        let mut private = contrib.clone();
+        let mut node = private.node(node_id).clone();
+        node.set_domain("pkg.nxrt._private.cuda");
+        private.ensure_opset_import(node.domain(), 1);
+        let private_id = private.replace_node(node_id, node);
+        let inputs = private.node(private_id).input_values();
+        let shapes: Vec<_> = inputs
+            .map(|id| private.value(id).shape().to_vec())
+            .collect();
+        let dtypes = [DataType::Float32; 3];
+        let layouts = vec![TensorLayout::contiguous(); shapes.len()];
+        assert!(matches!(
+            ep.supports_op(private.node(private_id), 1, &shapes, &dtypes, &layouts),
+            KernelMatch::Supported { .. }
+        ));
+        let actual = run_model(&ep, &Model::new(&private), private_id, &a, &b, &bias);
+        assert_eq!(
+            actual.into_iter().map(f32::to_bits).collect::<Vec<_>>(),
+            expected.into_iter().map(f32::to_bits).collect::<Vec<_>>(),
+            "{op} changed arithmetic across dispatch domains",
+        );
+    }
+}
+
+#[cfg_attr(
+    not(feature = "gpu-tests"),
+    ignore = "requires CUDA device; enable the gpu-tests feature on a CUDA runner"
+)]
+#[test]
 fn fused_gemm_relu_bias_matches_reference_with_transpose_and_alpha() {
     let ep = require_cuda();
     let a = [0.5, -1.0, 2.0, 1.5, -0.25, 0.75];
