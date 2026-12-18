@@ -10,7 +10,7 @@ use nxrt_ir::{
     gguf_functions::PackedGetRows,
 };
 
-use crate::hip::{CopyKind, HipDevice, HipKernel};
+use crate::hip::{CopyKind, HipDevice, HipKernel, overlaps, ptr_arg};
 
 const THREADS: u32 = 256;
 
@@ -159,7 +159,7 @@ impl Kernel for GetRows {
             (table_ptr.addr(), table.byte_size()),
             (ids_ptr.addr(), ids.byte_size()),
         ] {
-            if (src <= dst && dst - src < bytes) || (dst < src && src - dst < output.byte_size()) {
+            if overlaps(src, bytes, dst, output.byte_size()) {
                 return Err(invalid(
                     "output overlaps an input; bind disjoint device buffers",
                 ));
@@ -216,8 +216,4 @@ impl Kernel for GetRows {
         }
         Ok(())
     }
-}
-
-fn ptr_arg<T>(arg: &mut T) -> *mut c_void {
-    std::ptr::from_mut(arg).cast()
 }
