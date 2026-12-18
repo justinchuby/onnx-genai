@@ -596,6 +596,33 @@ pub(crate) unsafe fn read_inputs(
     Ok(inputs)
 }
 
+#[derive(Debug)]
+pub(crate) struct OutputAllocationError {
+    pub(crate) message: String,
+    pub(crate) invalid_argument: bool,
+}
+
+impl From<String> for OutputAllocationError {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            invalid_argument: false,
+        }
+    }
+}
+
+impl From<&str> for OutputAllocationError {
+    fn from(message: &str) -> Self {
+        message.to_owned().into()
+    }
+}
+
+impl std::fmt::Display for OutputAllocationError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.message.fmt(formatter)
+    }
+}
+
 /// Allocate an output tensor in the `OrtKernelContext` with the given shape.
 ///
 /// # Safety
@@ -608,12 +635,12 @@ pub(crate) unsafe fn allocate_output(
     shape: &[usize],
     dtype: DataType,
     want_mem_info: bool,
-) -> Result<OwnedOutput, String> {
+) -> Result<OwnedOutput, OutputAllocationError> {
     let _probe = crate::dispatch_probe::Phase::Allocate.enter();
     if matches!(dtype, DataType::Undefined | DataType::String) {
         return Err(format!(
             "output {index} dtype {dtype:?} has no raw numeric storage; bind a concrete raw tensor dtype"
-        ));
+        ).into());
     }
     nxrt_ir::checked_expected_bytes(dtype,shape).ok_or_else(||format!("output {index} dtype {dtype:?} shape {shape:?} has unrepresentable storage bytes; reduce output dimensions"))?;
     let strides = contiguous_strides(shape).map_err(|e| format!("output {index} strides: {e}"))?;
@@ -652,17 +679,35 @@ pub(crate) unsafe fn allocate_output(
     crate::dispatch_probe::ort_call();
     let status = unsafe { get_output(ctx, index, dims.as_ptr(), dims.len(), &mut value) };
     if !status.is_null() {
-        return Err(format!("KernelContext_GetOutput({index}) failed"));
+        let invalid_argument = api.ReleaseStatus.is_some()
+            && api.GetErrorCode.is_some_and(|get_code| {
+                crate::dispatch_probe::ort_call();
+                // SAFETY: Status is still live and belongs to this API.
+                unsafe { get_code(status) == ort::ORT_INVALID_ARGUMENT }
+            });
+        let detail = api.ReleaseStatus.and_then(|release| {
+            // SAFETY: The failure returned an owned status from this host.
+            unsafe { crate::status::take_status_message(api, status, release) }
+        });
+        return Err(OutputAllocationError {
+            message: format!(
+                "KernelContext_GetOutput({index}) failed: {}",
+                detail.as_deref().unwrap_or(
+                    "host supplied no readable diagnostic; check the bound output shape"
+                ),
+            ),
+            invalid_argument,
+        });
     }
     if value.is_null() {
-        return Err(format!("KernelContext_GetOutput({index}) returned null"));
+        return Err(format!("KernelContext_GetOutput({index}) returned null").into());
     }
 
     let mut data: *mut c_void = std::ptr::null_mut();
     crate::dispatch_probe::ort_call();
     let status = unsafe { get_mutable_data(value, &mut data) };
     if !status.is_null() {
-        return Err(format!("GetTensorMutableData failed for output {index}"));
+        return Err(format!("GetTensorMutableData failed for output {index}").into());
     }
     let data = present_tensor_data(
         data.cast_const(),
@@ -691,9 +736,7 @@ pub(crate) unsafe fn allocate_output(
                     .unwrap_or_else(|| {
                         "host returned no diagnostic; check the device allocator".into()
                     });
-            return Err(format!(
-                "GetTensorMemoryInfo failed for output {index}: {message}"
-            ));
+            return Err(format!("GetTensorMemoryInfo failed for output {index}: {message}").into());
         }
         let device = unsafe { device_from_memory_info(api, info, format_args!("output {index}")) }?;
         (info, device)
@@ -846,7 +889,7 @@ mod tests {
     }
 
     #[test]
-    fn device_output_preserves_and_releases_memory_info_error() {
+    fn output_callbacks_preserve_and_release_host_errors() {
         static RELEASED: AtomicUsize = AtomicUsize::new(0);
 
         unsafe extern "C" fn get_memory_info_error(
@@ -883,7 +926,7 @@ mod tests {
             .err()
             .expect("device placement must fail closed");
         assert_eq!(
-            error,
+            error.message,
             "GetTensorMemoryInfo failed for output 2: GPU allocation descriptor disappeared"
         );
         assert_eq!(RELEASED.load(Ordering::Relaxed), 1);
@@ -915,6 +958,33 @@ mod tests {
             "MemoryInfoGetId failed for output 2: GPU ordinal missing"
         );
         assert_eq!(RELEASED.load(Ordering::Relaxed), 3);
+
+        unsafe extern "C" fn bad_output(
+            _: *mut ort::OrtKernelContext,
+            _: usize,
+            _: *const i64,
+            _: usize,
+            _: *mut *mut ort::OrtValue,
+        ) -> ort::OrtStatusPtr {
+            Box::into_raw(Box::new(
+                c"requested shape differs from the output binding".to_owned(),
+            ))
+            .cast()
+        }
+        api.KernelContext_GetOutput = Some(bad_output);
+        unsafe extern "C" fn bad_output_code(_: *const ort::OrtStatus) -> ort::OrtErrorCode {
+            ort::ORT_INVALID_ARGUMENT
+        }
+        api.GetErrorCode = Some(bad_output_code);
+        let error = unsafe { allocate_output(&api, ctx, 2, &[2, 2], DataType::Float32, false) }
+            .err()
+            .expect("an output shape error must fail before exposing storage");
+        assert_eq!(
+            error.message,
+            "KernelContext_GetOutput(2) failed: requested shape differs from the output binding"
+        );
+        assert!(error.invalid_argument);
+        assert_eq!(RELEASED.load(Ordering::Relaxed), 4);
     }
 
     unsafe extern "C" fn unused_release_status(_: ort::OrtStatusPtr) {}
@@ -1329,10 +1399,10 @@ mod tests {
                     .err()
                     .expect("nonempty null output must fail");
                 assert!(
-                    error.contains("output 7 dtype")
-                        && error.contains("shape")
-                        && error.contains("nonempty")
-                        && error.contains("bind accessible tensor storage"),
+                    error.message.contains("output 7 dtype")
+                        && error.message.contains("shape")
+                        && error.message.contains("nonempty")
+                        && error.message.contains("bind accessible tensor storage"),
                     "{error}"
                 );
             }
@@ -2246,9 +2316,9 @@ mod tests {
             .err()
             .expect("bad suffix must fail");
             assert!(
-                error.contains("output 2")
-                    && error.contains("axis 0")
-                    && error.contains("suffix product"),
+                error.message.contains("output 2")
+                    && error.message.contains("axis 0")
+                    && error.message.contains("suffix product"),
                 "{error}"
             );
             let error =
@@ -2256,7 +2326,7 @@ mod tests {
                     .err()
                     .expect("ORT dimension must not wrap");
             assert!(
-                error.contains("output 3") && error.contains("dimension range"),
+                error.message.contains("output 3") && error.message.contains("dimension range"),
                 "{error}"
             );
             assert_eq!(
