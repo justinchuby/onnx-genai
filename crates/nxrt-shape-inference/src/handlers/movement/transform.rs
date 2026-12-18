@@ -351,39 +351,17 @@ fn unsqueeze_common(
     let Some(axes) = axes else {
         return Ok(());
     };
-    let out_rank = t.rank() + axes.len();
-    // ONNX Unsqueeze axes index positions in the *output* tensor (accepted
-    // range `[-output_rank, output_rank-1]`), so normalize against `out_rank`,
-    // not the input rank — otherwise a high axis (e.g. 3 into a rank-2 input)
-    // is wrongly clamped and the size-1 dims land in the wrong slots.
-    let mut norm = Vec::with_capacity(axes.len());
-    for &axis in &axes {
-        let axis = checked_axis(axis, out_rank).ok_or_else(|| ShapeInferError::Invalid {
+    let out = nxrt_ir::shape_transform::unsqueeze(&t.shape, &axes, DimExpr::constant(1)).map_err(
+        |detail| ShapeInferError::Invalid {
             op: ctx.op().into(),
-            detail: format!("axis {axis} is out of range for output rank {out_rank}"),
-        })?;
-        if norm.contains(&axis) {
-            return Err(ShapeInferError::Invalid {
-                op: ctx.op().into(),
-                detail: format!("axis {axis} is specified more than once"),
-            });
-        }
-        norm.push(axis);
-    }
-    let mut out = Vec::with_capacity(out_rank);
-    let mut src = t.shape.iter();
-    for i in 0..out_rank {
-        if norm.contains(&i) {
-            out.push(DimExpr::constant(1));
-        } else if let Some(d) = src.next() {
-            out.push(d.clone());
-        }
-    }
+            detail,
+        },
+    )?;
     // Shape-data: a scalar unsqueezed to a 1-vector keeps its value (common in
     // shape-computation chains that build a dim list).
     if let Some(sd) = ctx.input_shape_data(0).cloned()
         && sd.is_scalar()
-        && norm == [0]
+        && matches!(axes.as_slice(), [axis] if checked_axis(*axis, out.len()) == Some(0))
     {
         ctx.set_output_shape_data(0, ShapeData::vector(sd.dtype, sd.elems));
     }
