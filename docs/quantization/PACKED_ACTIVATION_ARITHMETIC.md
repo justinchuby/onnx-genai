@@ -33,6 +33,13 @@ For `float32` Q2_K packed expert projections, the Arm CPU kernel decodes
 coefficients in NEON registers and keeps the scalar kernel's sequential,
 non-FMA FP32 reduction. It does not requantize activations or repack weights.
 
+For streamed `float32` Q8_0 projections on Arm64 with FP16 and dot-product
+instructions, prefill reuses each register-decoded group of four packed
+features across four existing split15 activation rows. It retains the
+single-row kernel's separate even/odd FP32 FMA chains, without changing the
+packed layout, allocating additional weight storage, or changing the
+single-row and partial-tile paths.
+
 For the integer formats it supports, CUDA quantizes each activation row once
 into GPU-private code, scale and (for `q8_k`) 16-code-sum planes in the
 kernel's declared workspace
