@@ -25,9 +25,10 @@ refactors tracked in [#3684](https://github.com/justinchuby/nxrt/issues/3684).
   Compile requests retain the complete original graph for control-flow matching.
 - Peer providers share portable operator contracts and reference implementations
   through `nxrt-ep-ops`; device dispatch stays in the implementing provider.
-  CPU and Drift plugin wrappers still use the native compiler to execute
-  control-flow subgraphs, and Drift uses a host executor to select compact
-  packed rows. These are existing exceptions, not a pattern for new features.
+  CPU and Drift plugin factories still supply the native graph compiler for
+  control flow. Drift also uses the injected tensor-body compiler for computed
+  compact row indices; direct inputs and inline indices require no host graph
+  executor. The factory dependencies remain existing exceptions.
   The [Cargo dependency check](../../.github/scripts/workspace_test_packages.py)
   distinguishes production dependencies from test oracles.
 - `com.microsoft` is an ingress-only legacy compatibility domain (aside from

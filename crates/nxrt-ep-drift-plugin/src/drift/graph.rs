@@ -6,7 +6,9 @@ use std::{
     sync::{LazyLock, Mutex},
 };
 
-use nxrt_ep_api::{Kernel, TensorMetadata, TensorMut, TensorView};
+use nxrt_ep_api::{
+    Kernel, TensorMetadata, TensorMut, TensorView, resources::KernelExecutionContext,
+};
 use nxrt_ir::graph_rewrite::{OptimizationPass, PassContext};
 use nxrt_ir::pattern::{MatchSession, Pattern};
 use nxrt_ir::{DataType, Graph, Node, NodeId, ValueId, WeightRef, as_static_shape};
@@ -24,6 +26,7 @@ use super::{
     rewrite::{
         closed_options, compile_pattern, is_drift_op, no_artifacts_or_overload, structural_options,
     },
+    row_binding::{RowBinding, RowIndexCompiler},
 };
 
 static L2_NORMALIZATION_PATTERN: LazyLock<Pattern> = LazyLock::new(|| {
@@ -127,6 +130,7 @@ pub(crate) fn compile(device: &Device, graph: &Graph) -> Result<Executable> {
         graph,
         crate::packed_codecs::PACKED_ROW_CHUNK_LIMIT,
         &[],
+        None,
     )?;
     if checked {
         return Err(invalid(
@@ -2153,12 +2157,8 @@ fn compile_graph(
     graph: &Graph,
     chunk_limit: usize,
     aliased_outputs: &[bool],
-) -> Result<(
-    Executable,
-    bool,
-    Vec<InputBinding>,
-    Vec<super::row_binding::RowBinding>,
-)> {
+    row_compiler: Option<&RowIndexCompiler>,
+) -> Result<(Executable, bool, Vec<InputBinding>, Vec<RowBinding>)> {
     let started = graph_timer();
     let operations = graph.nodes().len();
     graph
@@ -2759,14 +2759,27 @@ fn compile_graph(
                 let (rows, elements) = nxrt_ir::dequantize_packed_gather::row_geometry(&metadata)
                     .map_err(|error| unsupported(node, error))?;
                 let (block, size) = metadata.format().block();
-                if let Some(plan) = super::row_binding::RowBinding::plan(
+                let plan = match RowBinding::plan(
                     graph,
                     slot,
                     node.inputs()[1].expect("validated gather indices"),
                     bindings.len(),
                     rows,
                     elements / block * size,
+                    row_compiler,
                 ) {
+                    Ok(plan) => plan,
+                    Err(error) => {
+                        if graph_timer().is_some() {
+                            eprintln!(
+                                "drift-compact-row-binding-declined node={} reason={error}",
+                                node.id().0,
+                            );
+                        }
+                        None
+                    }
+                };
+                if let Some(plan) = plan {
                     let data = builder.input(Tensor::new(
                         [1, 1, 1, (plan.data_bytes() / 4) as i32],
                         Scalar::I32,
@@ -10449,6 +10462,20 @@ fn has_symbolic_shapes(graph: &Graph) -> bool {
 }
 
 pub(crate) fn prepare(api: Api, graph: &Graph) -> Result<Box<dyn Kernel>> {
+    prepare_partition(
+        api,
+        graph,
+        crate::packed_codecs::PACKED_ROW_CHUNK_LIMIT,
+        None,
+    )
+}
+
+pub(crate) fn prepare_partition(
+    api: Api,
+    graph: &Graph,
+    chunk_limit: usize,
+    row_compiler: Option<RowIndexCompiler>,
+) -> Result<Box<dyn Kernel>> {
     if has_symbolic_shapes(graph) {
         if graph.inputs().iter().all(|&id| {
             graph
@@ -10458,7 +10485,7 @@ pub(crate) fn prepare(api: Api, graph: &Graph) -> Result<Box<dyn Kernel>> {
         }) {
             let mut concrete = graph.clone();
             infer_shapes(&mut concrete)?;
-            return prepare_concrete(api, &concrete);
+            return prepare_concrete(api, &concrete, chunk_limit, row_compiler.as_ref());
         }
         let host_alias_pairs = if api.borrow_host_buffer.is_some() {
             discover_host_alias_pairs(graph)
@@ -10474,10 +10501,12 @@ pub(crate) fn prepare(api: Api, graph: &Graph) -> Result<Box<dyn Kernel>> {
             host_alias_pairs,
             api,
             graph: graph.clone(),
+            chunk_limit,
+            row_compiler,
             specializations: Mutex::new(Specializations::default()),
         }));
     }
-    prepare_concrete(api, graph)
+    prepare_concrete(api, graph, chunk_limit, row_compiler.as_ref())
 }
 
 /// Whole-graph admission for ungrouped FP32 1D `Conv`/`ConvTranspose` (rank 3)
@@ -11997,6 +12026,8 @@ pub(crate) struct SymbolicGraph {
     host_alias_pairs: Vec<(usize, usize, ValueId)>,
     api: Api,
     graph: Graph,
+    chunk_limit: usize,
+    row_compiler: Option<RowIndexCompiler>,
     specializations: Mutex<Specializations>,
 }
 
@@ -12324,6 +12355,15 @@ impl Kernel for SymbolicGraph {
     }
 
     fn execute(&self, inputs: &[TensorView<'_>], outputs: &mut [TensorMut<'_>]) -> Result<()> {
+        self.execute_in_context(inputs, outputs, KernelExecutionContext::new(None, None))
+    }
+
+    fn execute_in_context(
+        &self,
+        inputs: &[TensorView<'_>],
+        outputs: &mut [TensorMut<'_>],
+        context: KernelExecutionContext<'_>,
+    ) -> Result<()> {
         // A pure side-effect-free subgraph whose every output tensor has zero
         // elements writes zero bytes; validate descriptors and symbolic input
         // bindings without compiling a 0-element GPU graph (for example unused
@@ -12378,7 +12418,7 @@ impl Kernel for SymbolicGraph {
         if let Some(current) = cache.current.as_ref()
             && current.matches(inputs.iter().map(|input| input.shape), &aliased_outputs)
         {
-            return current.kernel.execute(inputs, outputs);
+            return current.kernel.execute_in_context(inputs, outputs, context);
         }
 
         let mut next = if let Some(next) = cache.take(inputs, &aliased_outputs) {
@@ -12454,8 +12494,9 @@ impl Kernel for SymbolicGraph {
                 kernel: prepare_graph_kernel(
                     device,
                     &graph,
-                    crate::packed_codecs::PACKED_ROW_CHUNK_LIMIT,
+                    self.chunk_limit,
                     &aliased_outputs,
+                    self.row_compiler.as_ref(),
                 )?,
                 aliased_outputs,
             }
@@ -12485,7 +12526,11 @@ impl Kernel for SymbolicGraph {
             prior.outputs.iter_mut().for_each(|slot| *slot = None);
             cache.retain(previous);
         }
-        cache.current.insert(next).kernel.execute(inputs, outputs)
+        cache
+            .current
+            .insert(next)
+            .kernel
+            .execute_in_context(inputs, outputs, context)
     }
 }
 
@@ -12498,14 +12543,11 @@ fn infer_shapes(graph: &mut Graph) -> Result<()> {
     Ok(())
 }
 
-fn prepare_concrete(api: Api, graph: &Graph) -> Result<Box<dyn Kernel>> {
-    prepare_concrete_with_chunk_limit(api, graph, crate::packed_codecs::PACKED_ROW_CHUNK_LIMIT)
-}
-
-pub(super) fn prepare_concrete_with_chunk_limit(
+fn prepare_concrete(
     api: Api,
     graph: &Graph,
     chunk_limit: usize,
+    row_compiler: Option<&RowIndexCompiler>,
 ) -> Result<Box<dyn Kernel>> {
     let device = Device::open_device(api, 0)?;
     Ok(Box::new(prepare_graph_kernel(
@@ -12513,6 +12555,7 @@ pub(super) fn prepare_concrete_with_chunk_limit(
         graph,
         chunk_limit,
         &[],
+        row_compiler,
     )?))
 }
 
@@ -12657,6 +12700,7 @@ fn prepare_graph_kernel(
     graph: &Graph,
     chunk_limit: usize,
     aliased_outputs: &[bool],
+    row_compiler: Option<&RowIndexCompiler>,
 ) -> Result<GraphKernel> {
     let required = ffi::NXRT_DRIFT_FFI_THREAD_TRANSFER | ffi::NXRT_DRIFT_FFI_HOST_VISIBLE;
     let capabilities = device.info()?.capabilities;
@@ -12701,8 +12745,13 @@ fn prepare_graph_kernel(
             active_outputs = (0..output_shapes.len()).collect();
             (graph, aliased_outputs)
         };
-    let (executable, checked, bindings, row_bindings) =
-        compile_graph(&device, compile_target, chunk_limit, compile_aliased)?;
+    let (executable, checked, bindings, row_bindings) = compile_graph(
+        &device,
+        compile_target,
+        chunk_limit,
+        compile_aliased,
+        row_compiler,
+    )?;
     let import_host = capabilities & u64::from(ffi::NXRT_DRIFT_FFI_IMPORT_HOST) != 0;
     let mapped_slots = if import_host {
         mapped_weight_slots(compile_target)
@@ -12872,7 +12921,7 @@ struct GraphExecution {
     executable: Executable,
     inputs: Vec<Option<Buffer<'static>>>,
     outputs: Vec<Option<Buffer<'static>>>,
-    row_bindings: Vec<super::row_binding::RowBinding>,
+    row_bindings: Vec<RowBinding>,
     recurrent: HashMap<usize, Buffer<'static>>,
     mappings: Vec<(u64, RetainedMapping)>,
 }
@@ -12883,10 +12932,10 @@ struct RetainedMapping {
     source: nxrt_ep_api::abi::resources::RetainedMappedSource,
 }
 
-// Host row index sessions must satisfy Send independently of the device handles.
+// Host row bindings must satisfy Send independently of the device handles.
 const _: fn() = || {
     fn assert_send<T: Send>() {}
-    assert_send::<super::row_binding::RowBinding>();
+    assert_send::<RowBinding>();
 };
 
 // SAFETY: prepare checks the backend's thread-transfer capability. These handles
@@ -12922,6 +12971,15 @@ impl Kernel for GraphKernel {
     }
 
     fn execute(&self, inputs: &[TensorView<'_>], outputs: &mut [TensorMut<'_>]) -> Result<()> {
+        self.execute_in_context(inputs, outputs, KernelExecutionContext::new(None, None))
+    }
+
+    fn execute_in_context(
+        &self,
+        inputs: &[TensorView<'_>],
+        outputs: &mut [TensorMut<'_>],
+        context: KernelExecutionContext<'_>,
+    ) -> Result<()> {
         if inputs.len() != self.input_shapes.len() || outputs.len() != self.output_shapes.len() {
             return Err(invalid(
                 "whole graph boundary arity differs from the compiled model",
@@ -13027,7 +13085,7 @@ impl Kernel for GraphKernel {
         let mut compact_inputs = HashMap::new();
         if !row_bindings.is_empty() {
             for plan in row_bindings.iter_mut() {
-                let [rows, identities] = plan.prepare(inputs)?;
+                let [rows, identities] = plan.prepare(inputs, context)?;
                 compact_inputs.insert(plan.first_port, rows);
                 compact_inputs.insert(plan.first_port + 1, identities);
             }

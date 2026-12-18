@@ -5,8 +5,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use nxrt_ep_api::{
-    DeviceBuffer, EpConfig, EpError, ExecutionProvider, Fence, GraphKernelCompiler, Kernel,
-    KernelMatch, Result, TensorMut, TensorView, WorkspacePlanning,
+    DeviceBuffer, EpConfig, EpError, ExecutionProvider, Fence, GraphKernelCompiler,
+    GraphKernelScope, Kernel, KernelMatch, Result, TensorMut, TensorView, WorkspacePlanning,
+    resources::ExecutionResources,
 };
 use nxrt_ep_cpu::CpuExecutionProvider;
 use nxrt_ir::{DataType, DeviceId, DeviceType, Node, Shape, TensorLayout, as_static_shape};
@@ -939,6 +940,29 @@ fn is_control_flow(node: &Node) -> bool {
 }
 
 impl DriftProvider {
+    fn prepare_graph(
+        &self,
+        graph: &nxrt_ir::Graph,
+        execution_resources: Option<&Arc<ExecutionResources>>,
+        scope: GraphKernelScope,
+    ) -> Result<Box<dyn Kernel>> {
+        let row_compiler = self
+            .graph_compiler
+            .as_ref()
+            .map(|compiler| drift::RowIndexCompiler {
+                compiler: Arc::clone(compiler),
+                host: self.host.clone(),
+                execution_resources: execution_resources.cloned(),
+                scope,
+            });
+        drift::graph::prepare_partition(
+            self.backend.primitive_api.clone(),
+            graph,
+            packed_codecs::PACKED_ROW_CHUNK_LIMIT,
+            row_compiler,
+        )
+    }
+
     fn control_flow_leaf(&self) -> Self {
         // The nested executor owns native control flow and delegates its tensor
         // work to this same Drift backend. Turning off graph compilation in
@@ -1164,7 +1188,7 @@ impl ExecutionProvider for DriftProvider {
         {
             return Ok(None);
         }
-        match drift::graph::prepare(self.backend.primitive_api.clone(), graph) {
+        match self.prepare_graph(graph, None, GraphKernelScope::Unscoped) {
             Ok(kernel) => Ok(Some(kernel)),
             Err(err) if whole_partition_strict() => Err(err),
             Err(err) => {
@@ -1189,7 +1213,7 @@ impl ExecutionProvider for DriftProvider {
             ));
         }
         let graph = request.isolate()?;
-        drift::graph::prepare(self.backend.primitive_api.clone(), &graph)
+        self.prepare_graph(&graph, request.execution_resources, request.scope)
     }
 
     fn get_graph_kernel(
