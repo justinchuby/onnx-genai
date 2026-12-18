@@ -1,6 +1,8 @@
 //! Explicit mixed-precision placement of complete packed SwiGLU regions.
 //! The supplied host EP retains ownership of the session and all unselected nodes.
 mod admission;
+mod calibration;
+pub use calibration::ProjectionDecision;
 mod packed;
 use super::{error, probe};
 pub use admission::{Admission, RegionEstimate};
@@ -99,6 +101,8 @@ pub struct Counters {
     compiled: AtomicUsize,
     staged_bytes: AtomicUsize,
     packed_calls: AtomicUsize,
+    host_projections: AtomicUsize,
+    decisions: Mutex<HashMap<nxrt_ir::NodeId, ProjectionDecision>>,
     calls: AtomicUsize,
     rows: AtomicUsize,
 }
@@ -106,6 +110,17 @@ impl Counters {
     /// Logical F32 traffic into and out of IOSurfaces for completed calls.
     pub fn staged_bytes(&self) -> usize {
         self.staged_bytes.load(Ordering::Relaxed)
+    }
+    pub fn host_projections(&self) -> usize {
+        self.host_projections.load(Ordering::Relaxed)
+    }
+    pub fn projection_decisions(&self) -> Vec<ProjectionDecision> {
+        self.decisions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .copied()
+            .collect()
     }
     pub fn packed_calls(&self) -> usize {
         self.packed_calls.load(Ordering::Relaxed)
@@ -122,6 +137,7 @@ pub struct MixedPrecisionProvider {
     host: Arc<dyn ExecutionProvider>,
     profile: Profile,
     packed: Option<PackedTarget>,
+    calibrate: bool,
     admission: Option<Arc<Admission>>,
     pool: Option<Arc<ProgramPool>>,
     programs: Mutex<HashMap<BankKey, LocalProgram>>,
@@ -141,6 +157,7 @@ impl MixedPrecisionProvider {
             host,
             profile,
             packed: None,
+            calibrate: false,
             admission: None,
             pool: None,
             programs: Mutex::default(),
@@ -156,6 +173,16 @@ impl MixedPrecisionProvider {
     pub fn with_admission(mut self, admission: Arc<Admission>) -> Self {
         self.admission = Some(admission);
         self
+    }
+    /// Calibrate cost-eligible single-row projections using live dispatches.
+    pub fn with_projection_calibration(mut self) -> Result<Self> {
+        if self.packed.is_none() {
+            return Err(error(
+                "projection calibration requires a packed target; configure it first",
+            ));
+        }
+        self.calibrate = true;
+        Ok(self)
     }
     pub fn with_packed_target(mut self, target: PackedTarget) -> Result<Self> {
         target.validate()?;
@@ -702,6 +729,21 @@ impl ExecutionProvider for MixedPrecisionProvider {
             && req.inputs == req.node.inputs()
         {
             if let Some(kernel) = target.compile(&req, shapes, self.counters.clone())? {
+                if self.calibrate {
+                    // Do not admit a second, dense copy of a mapped matrix just to
+                    // time the host path. Both lanes read the original packed bank.
+                    let mut streamed = req.node.clone();
+                    streamed
+                        .attributes
+                        .insert("_nxrt_stream_decoded_rows".into(), Attribute::Int(1));
+                    let host = self.host.get_kernel(&streamed, shapes, v)?;
+                    return Ok(Box::new(calibration::CalibratedProjection::new(
+                        host,
+                        kernel,
+                        req.node.id(),
+                        self.counters.clone(),
+                    )));
+                }
                 return Ok(kernel);
             }
             return self.host.get_kernel(req.node, shapes, v);

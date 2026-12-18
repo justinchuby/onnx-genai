@@ -295,6 +295,28 @@ ownership. `--ane both` permits FP16 SwiGLU for prefill and decode.
 the packed output projection on CPU. Remove both flags for the CPU reference.
 Native state files and mutable parameter overlays are excluded.
 
+With `--drift-projection`, add `--calibrate-projection` to alternate between
+Drift and streamed CPU for the first 12 eligible single-row calls per
+projection. Each row runs once. Discard one cold call per provider, then
+select Drift if its median over five samples beats CPU by more than 5%.
+This comparison only covers the projection within the mixed graph.
+
+For latency-sensitive requests with a free GPU, compare the entire decoder
+on Drift. Use the same environment and a trusted plugin built as above.
+
+```sh
+target/release/nxrt serve target/ane-eval/qwen.gguf \
+  --addr 127.0.0.1:8080 --cpu-cores 8 --parallel 1 \
+  --host-ram-limit 8GiB --ctx-size 512 --fixed-attention \
+  --drift-metal "$PWD/target/release/libnxrt_ep_drift_plugin.dylib"
+```
+
+This profile requires one unpadded sequence with contiguous absolute
+positions, full causal attention, default scale and equal K/V head widths.
+Fixed-capacity state keeps the decode graph stable. Size the context for
+the workload because state replacement and attention can touch unused slots.
+The dynamic graph remains the default.
+
 The engine ranks regions in the optimized graph by estimated warm savings
 with `--ane-prompt-rows` (128) and `--ane-decode-steps` (32). The loader
 reserves selected FP16 bytes against shared Host capacity once per model,
@@ -334,12 +356,12 @@ one warmup. End-to-end time includes the local HTTP round trip.
 | ANE both phases, CPU projection | 1509 | 159 | 65.7 | 524 |
 | ANE both phases, Drift projection | 1520 | 168 | 56.2 | 605 |
 | ANE prefill, Drift projection | 3759 | 170 | 18.9 | 1403 |
+| Drift Metal whole graph, fixed KV | 456 | 57 | 264.1 | 148 |
 
-All four configurations returned identical completion text and finish reasons
+All five configurations returned identical completion text and finish reasons
 for each prompt. The first request includes lazy compilation after server
-startup. Compiler caches were left intact. These small samples favor CPU
-projection for isolated requests on this checkpoint. Retest with the
-deployment's request mix before opting into Drift.
+startup. Compiler caches were left intact. Among the mixed paths, CPU projection won this
+isolated test. The fastest configuration used Drift alone.
 
 With ANE both phases and Drift projection, submit two simultaneous requests
 per round. The median time to finish both fell from 1083 ms with one worker
@@ -352,3 +374,30 @@ In a separate `generate` run, `--ane both --ane-weight-bytes 104857600`
 admitted and compiled four regions (104595456 bytes). A one-byte cap
 rejected placement at load. The global multi-model scheduler above is still
 a benchmark path. The HTTP policy applies to one model and its workers.
+
+### Single-sequence bandwidth estimate
+
+For this 0.5B checkpoint at 182 past tokens, count one read of active
+weights including a single 504-byte embedding row, the 144643072-byte Q8_0
+output matrix and 4472832 bytes of live F32 KV (24 layers × 2 arrays ×
+2 heads × 64 elements × 4 bytes × 182). These and the other non-FFN
+weights total 174175224 bytes including normalization. The three FFN
+projections per layer add 176504832 bytes in Q4_0 or 627572736 bytes as
+FP16 ANE weights.
+
+At [Apple's M5 Ultra bandwidth](https://www.apple.com/mac-studio/specs/)
+of 1.2 TB/s, dividing by 350680056 or 801747960 bytes gives ideal streaming
+rates of 3422 or 1497 tokens/s respectively. This assumes no cache hits,
+no extra reads or writes and no compute, dispatch or synchronization cost.
+The shared peak does not specify ANE bandwidth. The measured 264.1 tokens/s
+corresponds to 92.6 GB/s of useful data under this accounting. A decode
+trace showed mapped weights, zero host weight upload bytes and no input or
+output blits. Fixed KV replacement, scalar repacking and a hidden-state
+download still incur traffic.
+
+At 140 tokens/s the entire step must fit in 7.14 ms. In a separate
+synchronized mixed run the 24 sequential ANE FFN calls alone took around
+9 ms per step. Instrumentation adds overhead. Compare placements with
+profiling disabled. On the same fixed Drift graph, a 32-lane projection
+kernel reading the original 18-byte Q4_0 blocks improved warm forward
+decode from about 135 to 266 tokens/s and prefill from 304 to 56 ms.

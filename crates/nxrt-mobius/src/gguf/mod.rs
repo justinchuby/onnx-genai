@@ -670,7 +670,7 @@ impl ResolvedDecoder {
             sequence_source,
             context_limit: self.context_limit,
         };
-        let mut built = match &self.model {
+        let built = match &self.model {
             ResolvedKind::Dense(module) => model::CausalLMTask { options: task }.build_with_inputs(
                 module,
                 limits,
@@ -715,6 +715,34 @@ impl ResolvedDecoder {
                 )
             }
         }?;
+        self.finish_decoder(built)
+    }
+
+    /// Build a single-sequence decoder with contiguous absolute positions,
+    /// fixed-size replacement K/V and no padding or external mask.
+    pub fn build_fixed_attention(
+        &self,
+        limits: crate::builder::Limits,
+        indices: Option<&str>,
+    ) -> Result<BuiltModel> {
+        if self.decision_config().is_some() {
+            return Err(MobiusError::InvalidArgument(
+                "fixed attention does not support decision decoders. Use the standard cache profile".into(),
+            ));
+        }
+        let ResolvedKind::Dense(module) = &self.model else {
+            return Err(MobiusError::InvalidArgument("fixed attention requires a dense causal decoder. Use the standard cache profile for this topology".into()));
+        };
+        let task = model::CausalLMTask {
+            options: crate::models::decoder::TaskOptions {
+                sequence_source: nxrt_metadata::SequenceInputKind::TokenIds,
+                context_limit: self.context_limit,
+            },
+        };
+        self.finish_decoder(task.build_profile(module, limits, indices, None, true)?)
+    }
+
+    fn finish_decoder(&self, mut built: BuiltModel) -> Result<BuiltModel> {
         if !self.graph_name.is_empty() {
             built.graph.name = self.graph_name.clone();
         }

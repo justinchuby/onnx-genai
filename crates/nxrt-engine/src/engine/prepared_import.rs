@@ -536,8 +536,9 @@ impl PreparedModel {
                     imported.effective_context
                 );
                 ensure!(
-                    self.imported.as_ref().unwrap().kv_storage == config.gguf_import.kv_storage,
-                    "prepared GGUF KV storage differs from the load policy; prepare a fresh capability for the new graph storage rather than reusing stale generated metadata"
+                    imported.kv_storage == config.gguf_import.kv_storage
+                        && imported.fixed_attention == config.gguf_import.fixed_attention,
+                    "prepared GGUF KV storage or attention layout differs from the load policy; prepare a fresh capability for the new graph storage rather than reusing stale generated metadata"
                 );
             }
             #[cfg(not(feature = "native-backend"))]
@@ -735,6 +736,7 @@ pub(crate) struct PreparedImport {
     pub(super) companion_selection: Option<crate::GgufSourceSelection>,
     pub(super) image_geometry: Option<(usize, usize)>,
     pub(super) audio_geometry: Option<PreparedAudioGeometry>,
+    fixed_attention: bool,
     kv_storage: super::ImportedKvStorage,
     pub(super) source_context: usize,
     pub(super) effective_context: usize,
@@ -1040,6 +1042,17 @@ impl PreparedImport {
         };
         let module = gguf::resolve(&group, options, decoder_config)
             .context("resolve original GGUF semantic roles once")?;
+        if policy.fixed_attention {
+            ensure!(
+                sequence_source == nxrt_metadata::SequenceInputKind::TokenIds
+                    && module.supports_attention_mask()
+                    && module.decision_config().is_none()
+                    && config.mmproj.is_none()
+                    && config.context_limit.is_some()
+                    && config.native_decode_batch.unwrap_or(1) == 1,
+                "fixed attention needs an explicit context limit and a single token-only decoder without a companion. Disable fixed attention or supply a supported input"
+            );
+        }
         let source_context = module.source_context();
         let logits_indices = (sequence_source == nxrt_metadata::SequenceInputKind::TokenIds
             && module.supports_logits_indices())
@@ -1115,6 +1128,7 @@ impl PreparedImport {
                 planning,
                 mapping,
                 identity,
+                fixed_attention: policy.fixed_attention,
                 kv_storage: policy.kv_storage,
                 source_context,
                 effective_context,
@@ -1190,6 +1204,7 @@ impl PreparedImport {
                 planning,
                 mapping,
                 identity,
+                fixed_attention: policy.fixed_attention,
                 kv_storage: policy.kv_storage,
                 source_context,
                 effective_context,
@@ -1297,13 +1312,16 @@ impl PreparedImport {
             }
         }
         let hidden_tap_layers: &[usize] = &union_taps;
-        let mut product = module
-            .build_with_attention_mask_and_hybrid_extras(
+        let limits = nxrt_mobius::builder::Limits {
+            max_nodes: options.max_nodes,
+            max_inline_bytes: options.max_inline_bytes,
+        };
+        let mut product = if policy.fixed_attention {
+            module.build_fixed_attention(limits, logits_indices)
+        } else {
+            module.build_with_attention_mask_and_hybrid_extras(
                 sequence_source,
-                nxrt_mobius::builder::Limits {
-                    max_nodes: options.max_nodes,
-                    max_inline_bytes: options.max_inline_bytes,
-                },
+                limits,
                 logits_indices,
                 attention_mask,
                 valid_tokens,
@@ -1315,7 +1333,8 @@ impl PreparedImport {
                     export_verify_trajectories,
                 },
             )
-            .context("construct the actual Native task graph from the admitted GGUF source")?;
+        }
+        .context("construct the actual Native task graph from the admitted GGUF source")?;
         let effective_context = product.max_sequence_length;
         drop(module); // The task owns its graph/constants; release construction scratch before companion preparation.
         checkpoint(ModelLoadPhase::BuildGraph)?;
@@ -1474,6 +1493,7 @@ impl PreparedImport {
             planning,
             mapping,
             identity,
+            fixed_attention: policy.fixed_attention,
             kv_storage: policy.kv_storage,
             source_context,
             effective_context,

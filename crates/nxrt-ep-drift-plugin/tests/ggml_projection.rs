@@ -10631,3 +10631,90 @@ fn gguf_local_set_rows_cpu() -> anyhow::Result<()> {
     assert_eq!(cache.to_vec_f32(), [1., 2., 3., 4., 5., 6.]);
     Ok(())
 }
+
+#[test]
+#[ignore = "requires the Drift Metal plugin and backend"]
+fn q4_0_projection_partial_blocks_and_columns() -> anyhow::Result<()> {
+    use nxrt_ir::Dim;
+    let provider = strict_metal(Arc::new(CpuExecutionProvider::new()?))?;
+    // Nine blocks require a second SIMD iteration. Six columns give
+    // word-aligned total storage with half-aligned odd columns.
+    let depth = 9 * 32;
+    let width = 6;
+    let mut bytes = Vec::new();
+    let mut reference = Vec::new();
+    for b in 0..width * depth / 32 {
+        let scale = ((b % 13) as f32 - 6.) / 32.;
+        bytes.extend_from_slice(&half::f16::from_f32(scale).to_bits().to_le_bytes());
+        let code = |i: usize| ((11 * b + 7 * i + i / 16 * 3) % 16) as u8;
+        bytes.extend((0..16).map(|i| code(i) | (code(i + 16) << 4)));
+        reference.extend((0..32).map(|i| scale * (code(i) as f32 - 8.)));
+    }
+    let mut graph = Graph::new();
+    graph.set_opset_import(String::new(), 29);
+    let rows = Dim::Symbolic(graph.intern_symbol("projection_rows"));
+    let x = graph.create_named_value("x", DataType::Float32, vec![rows, Dim::Static(depth)]);
+    let packed = graph.create_named_value("packed", DataType::Uint8, static_shape([bytes.len()]));
+    let decoded = graph.create_value(DataType::Float32, static_shape([width, depth]));
+    let rhs = graph.create_value(DataType::Float32, static_shape([depth, width]));
+    let y = graph.create_named_value("y", DataType::Float32, vec![rows, Dim::Static(width)]);
+    graph.add_input(x);
+    graph.add_output(y);
+    graph.set_initializer(
+        packed,
+        WeightRef::Inline(Arc::new(TensorData::from_raw(
+            DataType::Uint8,
+            vec![bytes.len()],
+            bytes,
+        ))),
+    );
+    let mut decode = Node::new(
+        NodeId(0),
+        "DequantizePacked",
+        vec![Some(packed)],
+        vec![decoded],
+    );
+    decode
+        .attributes
+        .insert("format".into(), Attribute::String(b"gguf:q4_0".to_vec()));
+    decode.attributes.insert(
+        "shape".into(),
+        Attribute::Ints(vec![width as i64, depth as i64]),
+    );
+    graph.insert_node(decode);
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "Transpose",
+        vec![Some(decoded)],
+        vec![rhs],
+    ));
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "MatMul",
+        vec![Some(x), Some(rhs)],
+        vec![y],
+    ));
+
+    let mut session = InferenceSession::builder()
+        .model_graph(graph, Arc::new(Default::default()))
+        .execution_provider(provider)
+        .build()?;
+
+    for rows in [1, 3, 17] {
+        let data = (0..rows * depth)
+            .map(|i| ((i * 3 % 31) as f32 - 15.) / 16.)
+            .collect::<Vec<_>>();
+        let x = Tensor::from_f32(&[rows, depth], &data)?;
+        let y = session.run(&[("x", &x)])?;
+        let expected = data
+            .chunks_exact(depth)
+            .flat_map(|row| {
+                reference
+                    .chunks_exact(depth)
+                    .map(move |col| row.iter().zip(col).map(|(x, w)| x * w).sum::<f32>())
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(y[0].to_vec_f32(), expected);
+    }
+    Ok(())
+}

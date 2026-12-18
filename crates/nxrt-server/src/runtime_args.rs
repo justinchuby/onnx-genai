@@ -59,6 +59,18 @@ pub enum AnePhase {
 /// Backend, device and memory-ceiling flags.
 #[derive(Debug, Args, Default, Clone)]
 pub struct EngineArgs {
+    #[cfg(feature = "native-backend")]
+    /// Build a single-sequence unpadded fixed KV graph for dense GGUF attention.
+    #[arg(long)]
+    pub fixed_attention: bool,
+    #[cfg(all(
+        feature = "native-backend",
+        target_os = "macos",
+        target_arch = "aarch64"
+    ))]
+    /// Run the complete decoder through a trusted Drift Metal plugin with mapped weights.
+    #[arg(long, value_name = "DYLIB", conflicts_with = "device")]
+    pub drift_metal: Option<std::path::PathBuf>,
     #[cfg(all(feature = "ane", target_os = "macos", target_arch = "aarch64"))]
     /// Opt into mixed FP16 ANE execution for --device cpu. Choose prefill or both.
     #[arg(long, value_enum)]
@@ -79,6 +91,10 @@ pub struct EngineArgs {
     /// Drift Metal host plugin for eligible packed decode projections.
     #[arg(long, requires = "ane", value_name = "DYLIB")]
     pub drift_projection: Option<std::path::PathBuf>,
+    #[cfg(all(feature = "ane", target_os = "macos", target_arch = "aarch64"))]
+    /// Compare Drift with streamed CPU on the first 12 eligible rows per projection.
+    #[arg(long, requires = "drift_projection")]
+    pub calibrate_projection: bool,
     /// Explicit original HF config for missing GGUF semantic facts. No automatic discovery or download.
     #[arg(long, value_name = "FILE")]
     pub hf_config: Option<std::path::PathBuf>,
@@ -393,6 +409,31 @@ impl EngineArgs {
             config.limits.disk_spill_limit = Some(limit);
         }
         self.apply_device(&mut config);
+        #[cfg(feature = "native-backend")]
+        {
+            config.gguf_import.fixed_attention = self.fixed_attention;
+        }
+        #[cfg(all(
+            feature = "native-backend",
+            target_os = "macos",
+            target_arch = "aarch64"
+        ))]
+        if let Some(path) = &self.drift_metal {
+            anyhow::ensure!(
+                self.device.is_none() && self.backend != EngineDecodeBackend::Ort,
+                "--drift-metal selects Native execution. Omit --device and --backend ort"
+            );
+            config.decode_backend = EngineDecodeBackend::Native;
+            config.native_device = Some(NativeDecodeDevice::Plugin {
+                library: path.clone(),
+                registration_name: None,
+                session_options: Default::default(),
+                provider_name: "ml_drift:metal".into(),
+                require_full_graph: true,
+                dimension_overrides: Vec::new(),
+                plugin_host_resources: Some(nxrt_engine::NativePluginHostResources::MappedWeights),
+            });
+        }
         #[cfg(all(feature = "ane", target_os = "macos", target_arch = "aarch64"))]
         if let Some(phase) = self.ane {
             anyhow::ensure!(
@@ -405,6 +446,7 @@ impl EngineArgs {
             policy.weight_bytes = self.ane_weight_bytes.unwrap_or(policy.weight_bytes);
             policy.prompt_rows = self.ane_prompt_rows.unwrap_or(policy.prompt_rows);
             policy.decode_steps = self.ane_decode_steps.unwrap_or(policy.decode_steps);
+            policy.calibrate_projection = self.calibrate_projection;
             policy.drift_projection = self.drift_projection.clone();
             config.host_placement = Some(std::sync::Arc::new(policy));
         }
@@ -578,6 +620,37 @@ impl CpuArgs {
 mod tests {
     use super::*;
 
+    #[cfg(all(
+        feature = "native-backend",
+        target_os = "macos",
+        target_arch = "aarch64"
+    ))]
+    #[test]
+    fn drift_metal_selects_a_strict_mapped_decoder() -> anyhow::Result<()> {
+        use clap::Parser;
+        let config = NgramCli::try_parse_from([
+            "test",
+            "--drift-metal",
+            "plugin.dylib",
+            "--fixed-attention",
+        ])?
+        .engine
+        .to_config()?;
+        assert!(config.gguf_import.fixed_attention);
+        assert_eq!(config.decode_backend, EngineDecodeBackend::Native);
+        assert!(matches!(
+            config.native_device,
+            Some(NativeDecodeDevice::Plugin {
+                require_full_graph: true,
+                plugin_host_resources: Some(nxrt_engine::NativePluginHostResources::MappedWeights),
+                ..
+            })
+        ));
+        assert!(
+            NgramCli::try_parse_from(["test", "--drift-metal", "a", "--device", "cpu"]).is_err()
+        );
+        Ok(())
+    }
     #[derive(clap::Parser)]
     struct NgramCli {
         #[command(flatten)]
@@ -609,6 +682,17 @@ mod tests {
                     .is_err()
             );
         }
+        assert!(
+            parse(&[
+                "test",
+                "--device",
+                "cpu",
+                "--ane",
+                "both",
+                "--calibrate-projection"
+            ])
+            .is_err()
+        );
         let cpu = parse(&["test", "--device", "cpu"])?.engine.to_config()?;
         assert!(cpu.host_placement.is_none());
         for (phase, decode) in [("prefill", false), ("both", true)] {
@@ -626,6 +710,7 @@ mod tests {
                 "7",
                 "--drift-projection",
                 "plugin.dylib",
+                "--calibrate-projection",
             ])?
             .engine
             .to_config()?;
@@ -633,6 +718,7 @@ mod tests {
             let placement = (placement.as_ref() as &dyn std::any::Any)
                 .downcast_ref::<nxrt_engine::apple::ApplePlacement>()
                 .unwrap();
+            assert!(placement.calibrate_projection);
             assert_eq!(placement.decode, decode);
             assert_eq!(placement.weight_bytes.get(), 9000);
             assert_eq!(placement.prompt_rows.get(), 64);

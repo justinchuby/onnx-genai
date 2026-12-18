@@ -21,6 +21,8 @@ pub struct ApplePlacement {
     pub weight_bytes: NonZeroU64,
     pub prompt_rows: NonZeroUsize,
     pub decode_steps: usize,
+    /// Compare streamed host and device projections on real single-row calls.
+    pub calibrate_projection: bool,
     pub drift_projection: Option<PathBuf>,
     siblings: Option<Arc<Model>>,
 }
@@ -46,6 +48,7 @@ impl ApplePlacement {
             weight_bytes: NonZeroU64::new(2 << 30).unwrap(),
             prompt_rows: NonZeroUsize::new(128).unwrap(),
             decode_steps: 32,
+            calibrate_projection: false,
             drift_projection: None,
             siblings: None,
         }
@@ -78,6 +81,11 @@ impl HostPlacement for ApplePlacement {
         )?
         .with_admission(admission.clone())
         .with_program_pool(model.pool.clone());
+        let ep = if self.calibrate_projection {
+            ep.with_projection_calibration()?
+        } else {
+            ep
+        };
         let counters = ep.counters();
         Ok((
             Arc::new(ep),
@@ -158,11 +166,21 @@ impl HostPlacementRun for PlacementRun {
 impl Drop for PlacementRun {
     fn drop(&mut self) {
         let (compiled, calls, rows) = self.counters.snapshot();
+        for decision in self.counters.projection_decisions() {
+            tracing::info!(
+                node = decision.node.0,
+                host_ns = decision.host_ns,
+                drift_ns = decision.device_ns,
+                drift_selected = decision.device_selected,
+                "packed projection calibration"
+            );
+        }
         tracing::info!(
             compiled,
             calls,
             rows,
             staged_bytes = self.counters.staged_bytes(),
+            host_projection_calls = self.counters.host_projections(),
             drift_calls = self.counters.packed_calls(),
             "Apple decoder execution"
         );
