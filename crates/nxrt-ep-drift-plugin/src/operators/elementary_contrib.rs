@@ -1,8 +1,8 @@
-//! GPU elementary com.microsoft operators with explicit reduced-precision rounding.
+//! GPU elementary operators that round intermediate values to tensor storage.
 
 use std::sync::{Arc, Mutex};
 
-use nxrt_ep_api::{EpError, Kernel, Result, TensorMut, TensorView};
+use nxrt_ep_api::{EpError, Kernel, Result, TensorMetadata, TensorMut, TensorView};
 use nxrt_ir::{Attribute, DataType, Dim, Graph, Node};
 
 use super::{
@@ -14,7 +14,7 @@ use super::{
 
 #[derive(Clone, Copy)]
 enum Op {
-    QuickGelu { alpha: f32 },
+    SwishGate { alpha: f32 },
     BiasAdd,
     IsAllFinite { flags: i32 },
     ScaledSiLU { alpha: f32 },
@@ -38,7 +38,8 @@ fn storage(dtype: DataType) -> Option<i32> {
 
 impl Spec {
     pub(super) fn claim(node: &Node, graph: &Graph, opset: u64) -> Option<Self> {
-        if node.domain() != "com.microsoft" || opset < 1 {
+        let standard_swish = crate::elementwise::swish_alpha(node, opset);
+        if standard_swish.is_none() && (node.domain() != "com.microsoft" || opset < 1) {
             return None;
         }
         let [Some(output)] = node.outputs() else {
@@ -64,8 +65,14 @@ impl Spec {
         };
         let kind = storage(x.dtype())?;
         let (op, name) = match (node.op_type.as_str(), node.inputs()) {
+            ("Swish", [Some(_)]) if matches!(kind, 1 | 2) => (
+                Op::SwishGate {
+                    alpha: standard_swish?,
+                },
+                "Swish",
+            ),
             ("QuickGelu", [Some(_)]) if kind < 3 => (
-                Op::QuickGelu {
+                Op::SwishGate {
                     alpha: alpha(1.702)?,
                 },
                 "QuickGelu",
@@ -115,7 +122,7 @@ impl Spec {
             _ => return None,
         };
         if node.attributes.keys().any(|attribute| match op {
-            Op::QuickGelu { .. } | Op::ScaledSiLU { .. } => attribute != "alpha",
+            Op::SwishGate { .. } | Op::ScaledSiLU { .. } => attribute != "alpha",
             Op::BiasAdd => true,
             Op::IsAllFinite { .. } => !matches!(attribute.as_str(), "isnan_only" | "isinf_only"),
         }) {
@@ -206,7 +213,12 @@ impl Elementary {
                     );
                 }
                 match op {
-                    Op::QuickGelu { alpha } => [0, kind, alpha.to_bits() as i32, 0, -1],
+                    Op::SwishGate { alpha } => {
+                        if inputs.len() != 1 {
+                            return Err(self.fail("bind one data operand"));
+                        }
+                        [0, kind, alpha.to_bits() as i32, 0, -1]
+                    }
                     Op::BiasAdd => {
                         let [_, bias, skip] = inputs else {
                             return Err(self.fail("bind X, bias and skip"));
@@ -249,6 +261,26 @@ impl Elementary {
 }
 
 impl Kernel for Elementary {
+    fn supports_metadata_output_shapes(&self) -> bool {
+        matches!(self.spec.op, Op::SwishGate { .. })
+    }
+
+    fn resolve_output_shapes(
+        &self,
+        inputs: &[TensorMetadata<'_>],
+    ) -> Result<Option<Vec<Vec<usize>>>> {
+        if !self.supports_metadata_output_shapes() {
+            return Ok(None);
+        }
+        let [input] = inputs else {
+            return Err(self.fail("bind one data operand"));
+        };
+        if !input.present || input.dtype != self.spec.dtype {
+            return Err(self.fail(format!("bind a present {:?} data operand", self.spec.dtype)));
+        }
+        Ok(Some(vec![input.shape.to_vec()]))
+    }
+
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         let [output] = outputs else {
             return Err(self.fail("bind one output tensor"));
