@@ -567,6 +567,18 @@ fn admits_source_node<'g>(
     if effective.op_type == "RMSNormalization" {
         return crate::layer_normalization::admits_graph_rms_fp32(effective, graph, version);
     }
+    if effective.op_type == "Swish" {
+        return crate::elementwise::swish_alpha(effective, version).is_some()
+            && effective
+                .input_values()
+                .chain(effective.output_values())
+                .all(|id| {
+                    matches!(
+                        graph.value(id).dtype(),
+                        DataType::Float32 | DataType::Undefined
+                    )
+                });
+    }
     if crate::linear_attention::matches(effective, version) {
         // A standalone recurrence can handle an empty update without a GPU
         // graph, while still validating its inputs and copying the carry.
@@ -639,7 +651,6 @@ fn admits_source_node<'g>(
                 | "Split"
                 | "Sqrt"
                 | "Sub"
-                | "Swish"
                 | "TopK"
                 | "Transpose"
         )

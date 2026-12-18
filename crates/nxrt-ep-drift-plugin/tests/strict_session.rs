@@ -14471,6 +14471,79 @@ fn check_linear_regressor(
     Ok(())
 }
 
+#[test]
+#[ignore = "requires built Drift plugin and native backend libraries"]
+fn strict_elementary_contrib() -> anyhow::Result<()> {
+    check_elementary_contrib(strict_test_builder()?)
+}
+
+#[test]
+#[ignore = "requires built Drift plugin and native backend libraries"]
+fn strict_narrow_swish() -> anyhow::Result<()> {
+    let build = strict_test_builder()?;
+    let alpha = -1.7033_f32;
+    let round_bits = |dtype, value| match dtype {
+        DataType::Float16 => half::f16::from_f32(value).to_bits(),
+        DataType::BFloat16 => half::bf16::from_f32(value).to_bits(),
+        _ => unreachable!("narrow Swish fixture"),
+    };
+    let decode = |dtype, bits| match dtype {
+        DataType::Float16 => half::f16::from_bits(bits).to_f32(),
+        DataType::BFloat16 => half::bf16::from_bits(bits).to_f32(),
+        _ => unreachable!("narrow Swish fixture"),
+    };
+    for dtype in [DataType::Float16, DataType::BFloat16] {
+        let mut graph = Graph::new();
+        graph.set_opset_import("", 24);
+        let count = Dim::Symbolic(graph.intern_symbol("count"));
+        let x = graph.create_named_value("x", dtype, vec![count]);
+        let y = graph.create_named_value("y", dtype, vec![count]);
+        graph.add_input(x);
+        graph.add_output(y);
+        let mut swish = Node::new(NodeId(0), "Swish", vec![Some(x)], vec![y]);
+        swish
+            .attributes
+            .insert("alpha".into(), Attribute::Float(alpha));
+        graph.insert_node(swish);
+        let mut session = build(graph)?;
+        for values in [
+            &[-6.25, -0.91, -0.0, 0.911, 5.625][..],
+            &[][..],
+            &[-0.37, 2.88][..],
+        ] {
+            let words: Vec<_> = values
+                .iter()
+                .map(|&value| round_bits(dtype, value))
+                .collect();
+            let shape = vec![values.len()];
+            let x = Tensor::from_raw(
+                dtype,
+                shape.clone(),
+                &words
+                    .iter()
+                    .flat_map(|bits| bits.to_le_bytes())
+                    .collect::<Vec<_>>(),
+            )?;
+            let round = |value| decode(dtype, round_bits(dtype, value));
+            let expected = words
+                .iter()
+                .flat_map(|&word| {
+                    let x = decode(dtype, word);
+                    let z = round(round(alpha) * x);
+                    let e = (-z.abs()).exp();
+                    let sigmoid = (if z < 0.0 { e } else { 1.0 }) / (1.0 + e);
+                    round_bits(dtype, x * round(sigmoid)).to_le_bytes()
+                })
+                .collect::<Vec<_>>();
+            let actual = session.run(&[("x", &x)])?;
+            assert_eq!(actual[0].dtype, dtype);
+            assert_eq!(actual[0].shape, shape);
+            assert_eq!(actual[0].as_bytes(), expected, "{dtype:?} Swish");
+        }
+    }
+    Ok(())
+}
+
 fn check_elementary_contrib(
     build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
 ) -> anyhow::Result<()> {
@@ -14553,13 +14626,16 @@ fn check_elementary_contrib(
                 (dtype, &[5]),
                 &[("alpha", Attribute::Float(attr))],
                 omit_scale,
-            ))?;
+            ))
+            .with_context(|| format!("build strict {op} with {dtype:?} storage"))?;
             let scale = tensor(DataType::Float32, &[], &[runtime_scale.unwrap_or(1.0)])?;
             let mut inputs = vec![("x0", &x)];
             if runtime_scale.is_some() {
                 inputs.push(("x1", &scale));
             }
-            let y = session.run(&inputs)?;
+            let y = session
+                .run(&inputs)
+                .with_context(|| format!("run strict {op} with {dtype:?} storage"))?;
             let expected = data.map(|x| {
                 let (factor, quick) = if op == "QuickGelu" {
                     (round(attr), true)
@@ -14589,7 +14665,8 @@ fn check_elementary_contrib(
             (DataType::Float32, &[4]),
             &[],
             false,
-        ))?;
+        ))
+        .with_context(|| format!("build strict {op} nonfinite-value case"))?;
         let x = tensor(
             DataType::Float32,
             &[4],
@@ -14611,7 +14688,8 @@ fn check_elementary_contrib(
             (dtype, &[1, 2, 3]),
             &[],
             false,
-        ))?;
+        ))
+        .with_context(|| format!("build strict BiasAdd with {dtype:?} storage"))?;
         let x = tensor(dtype, &[1, 2, 3], &[1., 2., 3., 1., 2., 3.])?;
         let bias = tensor(dtype, &[3], &[midpoint, 1., -1.])?;
         let skip = tensor(dtype, &[1, 2, 3], &[-1., 1., -2., -1., -1., 2.])?;
@@ -14636,7 +14714,10 @@ fn check_elementary_contrib(
                 (DataType::Bool, &[]),
                 &attrs,
                 false,
-            ))?;
+            ))
+            .with_context(|| {
+                format!("build strict IsAllFinite with {dtype:?} storage and {flag:?}")
+            })?;
             let empty = tensor(dtype, &[0], &[])?;
             let good = tensor(dtype, &[2, 1], &[42., -0.0])?;
             for (bad, expectation) in [
