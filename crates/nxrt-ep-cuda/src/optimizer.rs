@@ -356,6 +356,13 @@ impl StandaloneCudaRewrite {
             })
     }
 
+    fn protects_uses_of(graph: &Graph, value: ValueId) -> bool {
+        graph
+            .consumers(value)
+            .iter()
+            .any(|&consumer| Self::matches(graph.node(consumer)))
+    }
+
     pub(crate) fn validate(node: &Node) -> nxrt_ep_api::Result<()> {
         if node.domain() == CUDA_DOMAIN && !Self::matches(node) {
             return Err(nxrt_ep_api::EpError::KernelFailed(format!(
@@ -1456,7 +1463,9 @@ impl CudaDropNormalizationCasts {
                 let cast = graph.try_node(*consumer)?;
                 let &(source, cast_output) = casts.get(consumer)?;
                 debug_assert_eq!(source, output);
-                if cast_target(cast)? != narrow_dtype {
+                if cast_target(cast)? != narrow_dtype
+                    || StandaloneCudaRewrite::protects_uses_of(graph, cast_output)
+                {
                     return None;
                 }
                 output_cast_bypass.push((cast_output, output, *consumer));
@@ -2174,10 +2183,7 @@ impl OptimizationPass for CudaDropIdentityCast {
             }
             // Do not change a public output or a sealed private input binding.
             if graph.outputs().contains(&output)
-                || graph
-                    .consumers(output)
-                    .iter()
-                    .any(|&consumer| StandaloneCudaRewrite::matches(graph.node(consumer)))
+                || StandaloneCudaRewrite::protects_uses_of(graph, output)
             {
                 continue;
             }
@@ -2289,6 +2295,9 @@ impl CudaMatMulNBitsBiasFusion {
     ) -> Option<BiasFoldPlan> {
         let add = graph.try_node(add_id)?;
         let add_out = add.outputs()[0]?;
+        if StandaloneCudaRewrite::protects_uses_of(graph, add_out) {
+            return None;
+        }
 
         // The GEMV output must feed only this Add and must not escape as a
         // graph output (folding would otherwise drop an observable value).
@@ -2881,11 +2890,16 @@ impl CudaSkipRmsNormMatMulFusion {
             )
         };
 
-        if graph.value(normalized_out).is_graph_output() || captured.contains(&normalized_out) {
+        if graph.value(normalized_out).is_graph_output()
+            || captured.contains(&normalized_out)
+            || StandaloneCudaRewrite::protects_uses_of(graph, normalized_out)
+        {
             return None;
         }
         if let Some(sum_out) = sum_out
-            && (graph.value(sum_out).is_graph_output() || captured.contains(&sum_out))
+            && (graph.value(sum_out).is_graph_output()
+                || captured.contains(&sum_out)
+                || StandaloneCudaRewrite::protects_uses_of(graph, sum_out))
         {
             return None;
         }
@@ -3181,9 +3195,7 @@ impl CudaSwiGluFusion {
             return false;
         }
         match node.op_type.as_str() {
-            DECOMPOSED_SILU_OP => {
-                StandaloneCudaRewrite::matches(node) && node.attributes.is_empty()
-            }
+            DECOMPOSED_SILU_OP => StandaloneCudaRewrite::matches(node),
             "Silu" => node.domain() == MICROSOFT_DOMAIN,
             "Swish" => {
                 matches!(node.domain(), "" | "ai.onnx")
@@ -7017,6 +7029,54 @@ mod tests {
         assert_eq!(identity.inputs()[0], Some(pre_out));
 
         assert!(graph.validate().is_ok());
+    }
+
+    #[test]
+    fn cuda_passes_leave_sealed_silu_residual_fanout_bound_to_its_producer() {
+        let _env = EnvVarGuard::without_var(RMSNORM_FUSION_DISABLE_ENV);
+        let hidden = RMSNORM_FUSION_MIN_HIDDEN;
+        let mut graph = skip_rms_graph(hidden, hidden + 256);
+        let sum = value_id_by_name(&graph, "sum");
+        let sigmoid = value(&mut graph, "sigmoid", DataType::Float16, hidden);
+        let y = value(&mut graph, "silu", DataType::Float16, hidden);
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "Sigmoid",
+            vec![Some(sum)],
+            vec![sigmoid],
+        ));
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "Mul",
+            vec![Some(sum), Some(sigmoid)],
+            vec![y],
+        ));
+        graph.add_output(y);
+        let ctx = PassContext::new();
+
+        let mut primitive = graph.clone();
+        CudaSkipRmsNormMatMulFusion::default()
+            .run(&mut primitive, &ctx)
+            .unwrap();
+        assert!(
+            primitive
+                .nodes()
+                .values()
+                .all(|node| node.op_type != "SkipSimplifiedLayerNormalization"),
+            "fixture must be eligible to fold before SiLU is sealed"
+        );
+
+        for pass in cuda_optimization_passes(None, None, CudaSiluFusion::Standalone) {
+            pass.run(&mut graph, &ctx).unwrap();
+        }
+        let silu = node_producing(&graph, y);
+        assert_eq!(silu.inputs(), [Some(sum)]);
+        assert!(StandaloneCudaRewrite::matches(silu));
+        assert_eq!(
+            node_producing(&graph, sum).op_type,
+            "SkipSimplifiedLayerNormalization"
+        );
+        graph.validate().unwrap();
     }
 
     #[test]
