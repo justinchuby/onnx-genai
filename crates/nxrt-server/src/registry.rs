@@ -105,6 +105,7 @@ impl Drop for ModelRequestLease {
 pub(crate) struct ModelHandleParts {
     pub(crate) id: String,
     pub(crate) model_path: Arc<std::path::Path>,
+    pub(crate) estimated_source_bytes: u64,
     pub(crate) engine: EngineDriver,
     pub(crate) tokenizer: Arc<Tokenizer>,
     pub(crate) chat_template: Option<Arc<ChatTemplate>>,
@@ -125,6 +126,7 @@ impl ModelHandle {
         let ModelHandleParts {
             id,
             model_path,
+            estimated_source_bytes,
             mut engine,
             tokenizer,
             chat_template,
@@ -144,7 +146,6 @@ impl ModelHandle {
         // that keys a session or a lease reads it back off the driver, which is
         // why the two can never disagree.
         engine.bind_model(&id);
-        let initial_bytes = nxrt_model_io::model_assets::estimate_local_model_bytes(&model_path);
         Self {
             id,
             model_path,
@@ -165,7 +166,7 @@ impl ModelHandle {
             response_template,
             last_request_at: AtomicU64::new(now_millis()),
             pinned: AtomicBool::new(false),
-            resident_bytes: AtomicU64::new(initial_bytes),
+            resident_bytes: AtomicU64::new(estimated_source_bytes),
             active_requests: AtomicUsize::new(0),
             warmed: AtomicBool::new(false),
             warmup_lock: std::sync::Mutex::new(()),
@@ -305,15 +306,8 @@ pub(crate) struct ModelStatus {
     pub(crate) active_requests: usize,
 }
 
-/// Typed 503 error returned when `--max-loaded-memory` cannot admit a model
-/// because every remaining loaded model is pinned or serving in-flight work.
-#[derive(Debug, thiserror::Error)]
-#[error(
-    "cannot load model '{model}' (~{incoming_bytes} B): loaded models already use {loaded_bytes} B \
-     of the {budget_bytes} B --max-loaded-memory budget and remaining loaded models are pinned or \
-     serving active requests ({blocking}); unpin or unload an idle model, wait for active requests \
-     to finish, or raise --max-loaded-memory"
-)]
+/// Typed 503 when a model estimate cannot fit the loaded-model budget.
+#[derive(Debug)]
 pub(crate) struct ModelMemoryBudgetExceeded {
     pub(crate) model: String,
     pub(crate) incoming_bytes: u64,
@@ -321,6 +315,29 @@ pub(crate) struct ModelMemoryBudgetExceeded {
     pub(crate) budget_bytes: u64,
     pub(crate) blocking: String,
 }
+
+impl fmt::Display for ModelMemoryBudgetExceeded {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.incoming_bytes > self.budget_bytes {
+            return write!(
+                f,
+                "cannot load model '{}': the on-disk source estimate of {} B alone exceeds \
+                 the {} B --max-loaded-memory budget; select a smaller model or raise the limit",
+                self.model, self.incoming_bytes, self.budget_bytes,
+            );
+        }
+        write!(
+            f,
+            "cannot load model '{}' (~{} B): loaded models already use {} B of the \
+             {} B --max-loaded-memory budget and remaining loaded models are pinned or \
+             serving active requests ({}); unpin or unload an idle model, wait for active requests \
+             to finish, or raise --max-loaded-memory",
+            self.model, self.incoming_bytes, self.loaded_bytes, self.budget_bytes, self.blocking,
+        )
+    }
+}
+
+impl std::error::Error for ModelMemoryBudgetExceeded {}
 
 /// Typed 409 error returned by `POST /v1/admin/reload` when an incoming spec
 /// collides with a managed cache/preset entry or duplicates an ID.
@@ -1116,8 +1133,7 @@ impl ModelRegistry {
         };
         for spec in specs.iter().filter(|s| s.eager) {
             if let Some(max_bytes) = config.max_loaded_memory_bytes {
-                let incoming_bytes =
-                    nxrt_model_io::model_assets::estimate_local_model_bytes(&spec.path);
+                let incoming_bytes = spec.estimated_source_bytes();
                 let pre_evicted = registry.write()?.evict_for_incoming_budget(
                     max_bytes,
                     incoming_bytes,
@@ -1663,8 +1679,7 @@ impl ModelRegistry {
         // model, and reserve `incoming_bytes` across construction so concurrent
         // loads of distinct IDs cannot jointly exceed `--max-loaded-memory`.
         let mut budget_reservation = if let Some(max_bytes) = self.config.max_loaded_memory_bytes {
-            let incoming_bytes =
-                nxrt_model_io::model_assets::estimate_local_model_bytes(&spec.path);
+            let incoming_bytes = spec.estimated_source_bytes();
             let pre_evicted = {
                 let mut inner = self.write()?;
                 inner.evict_for_incoming_budget(max_bytes, incoming_bytes, id, true)?
@@ -2489,6 +2504,15 @@ impl RegistryInner {
     ) -> Result<Vec<Arc<ModelHandle>>, ModelMemoryBudgetExceeded> {
         self.prune_completed_retired_bytes();
         let initial_accounted = self.total_accounted_bytes_excluding_load(loading_id);
+        if incoming_bytes > max_bytes {
+            return Err(ModelMemoryBudgetExceeded {
+                model: loading_id.to_owned(),
+                incoming_bytes,
+                loaded_bytes: initial_accounted,
+                budget_bytes: max_bytes,
+                blocking: String::new(),
+            });
+        }
         let mut simulated_bytes = initial_accounted;
         let mut planned_victims: Vec<String> = Vec::new();
 
@@ -3154,6 +3178,7 @@ mod tests {
         let handle = ModelHandle::new(ModelHandleParts {
             id: "adapter-only".to_string(),
             model_path: dir.path().into(),
+            estimated_source_bytes: 0,
             engine: EngineDriver::detached_registry_stub(),
             tokenizer: load_tokenizer(),
             chat_template: None,
@@ -4075,6 +4100,14 @@ mod phase_d_multi_model_tests {
         let mut ids = registry.ids().unwrap();
         ids.sort();
         assert_eq!(ids, vec!["a", "b", "c"]);
+
+        let oversized = registry
+            .enforce_memory_eviction_for_test(3_500, 3_501, "oversized")
+            .expect_err("the incoming source alone cannot fit");
+        let message = oversized.to_string();
+        assert!(message.contains("alone exceeds"), "{message}");
+        assert!(message.contains("select a smaller model"), "{message}");
+        assert_eq!(registry.ids().unwrap().len(), 3);
 
         // Atomic two-phase guarantee: an impossible 503 request (incoming 2_600 B
         // against 3_500 B budget while 'b' pinned + 'c' in-flight = 2_000 B)

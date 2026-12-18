@@ -69,6 +69,20 @@ pub struct ModelSpec {
     pub pinned: bool,
 }
 
+impl ModelSpec {
+    pub(crate) fn estimated_source_bytes(&self) -> u64 {
+        use nxrt_model_io::model_assets::{estimate_gguf_source_bytes, estimate_local_model_bytes};
+
+        self.preset
+            .as_ref()
+            .and_then(|preset| preset.source_primary.as_ref())
+            .map_or_else(
+                || estimate_local_model_bytes(&self.path),
+                estimate_gguf_source_bytes,
+            )
+    }
+}
+
 /// Live-reload source for multi-model server configurations.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ModelReloadSource {

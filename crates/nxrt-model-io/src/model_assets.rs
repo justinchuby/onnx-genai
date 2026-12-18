@@ -8,6 +8,7 @@ use onnx_model_package::{ModelPackage, SelectionRequest, is_model_package_direct
 
 #[cfg(test)]
 use crate::GraphIo;
+use crate::gguf_source::GgufSourceSelection;
 use crate::{DataType, GraphIoMetadata, ModelIoError, Result, TensorInfo, TokenizerAsset};
 
 /// The canonical error for a model-load entry point invoked on a path that is
@@ -381,15 +382,12 @@ pub fn model_weight_bytes(model_path: &Path, limits: &nxrt_loader::OnnxLoadLimit
 
 /// Estimate on-disk input bytes for coarse, pre-load admission. This does not
 /// parse headers, validate shard completeness, or predict resident memory.
-/// Only regular files in a canonical split group or in the first two directory
-/// levels are counted; symlink entries and unreadable files do not contribute.
+/// An ordinary file contributes its size; a numbered split includes regular
+/// canonical siblings. Directories count regular files in the first two
+/// levels. Symlink entries and unavailable metadata do not contribute.
 pub fn estimate_local_model_bytes(path: &Path) -> u64 {
-    let meta = match std::fs::symlink_metadata(path) {
-        Ok(meta) => meta,
-        Err(error) => {
-            tracing::debug!(source = %path.display(), %error, "cannot estimate local model bytes");
-            return 0;
-        }
+    let Some(meta) = model_estimate_metadata(path) else {
+        return 0;
     };
     if meta.is_file() {
         return estimate_gguf_sibling_bytes(path, meta.len());
@@ -398,6 +396,33 @@ pub fn estimate_local_model_bytes(path: &Path) -> u64 {
         return estimate_directory_bytes(path, 2);
     }
     0
+}
+
+/// Estimate the explicitly selected primary GGUF source without guessing its
+/// role membership from sibling names. Missing members do not contribute;
+/// loading still validates the complete group.
+pub fn estimate_gguf_source_bytes(source: &GgufSourceSelection) -> u64 {
+    match source {
+        GgufSourceSelection::Discover(path) => estimate_local_model_bytes(path),
+        GgufSourceSelection::Exact(files) => files
+            .members()
+            .iter()
+            .filter_map(|path| {
+                let meta = model_estimate_metadata(path)?;
+                meta.is_file().then_some(meta.len())
+            })
+            .fold(0, u64::saturating_add),
+    }
+}
+
+fn model_estimate_metadata(path: &Path) -> Option<std::fs::Metadata> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => Some(meta),
+        Err(error) => {
+            tracing::debug!(source = %path.display(), %error, "cannot estimate local model bytes");
+            None
+        }
+    }
 }
 
 fn estimate_gguf_sibling_bytes(path: &Path, bytes: u64) -> u64 {
@@ -432,7 +457,7 @@ fn estimate_gguf_sibling_bytes(path: &Path, bytes: u64) -> u64 {
 
 fn regular_file_bytes(entry: &std::fs::DirEntry) -> Option<u64> {
     let meta = entry.metadata().ok()?;
-    meta.is_file().then(|| meta.len())
+    meta.is_file().then_some(meta.len())
 }
 
 fn estimate_directory_bytes(dir: &Path, depth: usize) -> u64 {
@@ -1458,6 +1483,12 @@ mod tests {
             super::estimate_local_model_bytes(&dir.path().join(files[2].0)),
             7
         );
+
+        let renamed = dir.path().join("model-renamed-00002-of-00002.gguf");
+        std::fs::write(&renamed, [0; 17]).unwrap();
+        let source =
+            super::GgufSourceSelection::exact(vec![dir.path().join(files[0].0), renamed]).unwrap();
+        assert_eq!(super::estimate_gguf_source_bytes(&source), 20);
     }
 
     #[test]
@@ -1475,6 +1506,15 @@ mod tests {
             let link = model.join("linked");
             std::os::unix::fs::symlink(weights, &link).unwrap();
             assert_eq!(super::estimate_local_model_bytes(&link), 0);
+            let anchor = dir.path().join("weights-00001-of-00003.gguf");
+            std::fs::write(&anchor, [0; 2]).unwrap();
+            std::fs::create_dir(dir.path().join("weights-00002-of-00003.gguf")).unwrap();
+            std::os::unix::fs::symlink(
+                dir.path().join("unrelated"),
+                dir.path().join("weights-00003-of-00003.gguf"),
+            )
+            .unwrap();
+            assert_eq!(super::estimate_local_model_bytes(&anchor), 2);
         }
         assert_eq!(super::estimate_local_model_bytes(&model), 8);
     }
