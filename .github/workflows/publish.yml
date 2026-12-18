@@ -19,7 +19,7 @@ on:
         type: boolean
         default: false
       publish_nxrt_server:
-        description: Recover the missing nxrt-server dev7 wheels on PyPI
+        description: Publish the verified Linux and Windows nxrt-server dev7 wheel artifacts
         required: false
         type: boolean
         default: false
@@ -28,8 +28,8 @@ on:
       - "v*"
 
 concurrency:
-  # The tagged run cannot publish server wheels after its matrix failures.
-  group: ${{ github.workflow }}-dev7-server-wheel-recovery
+  # The original recovery will publish macOS once its runner is available.
+  group: ${{ github.workflow }}-dev7-server-artifact-upload
   cancel-in-progress: false
 
 permissions:
@@ -408,7 +408,7 @@ jobs:
   # Native acceptance runs without ORT on every platform.
   build-genai-server-wheels:
     name: Build nxrt-server (${{ matrix.platform.name }})
-    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_nxrt_server)
+    if: startsWith(github.ref, 'refs/tags/v')
     strategy:
       fail-fast: false
       matrix:
@@ -505,21 +505,37 @@ jobs:
 
   publish-genai-server-wheels:
     name: Publish nxrt-server wheels to PyPI
-    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_nxrt_server)
-    needs: [build-genai-server-wheels]
+    if: github.event_name == 'workflow_dispatch' && inputs.publish_nxrt_server
     runs-on: ubuntu-latest
     environment: pypi
     permissions:
+      actions: read
       contents: read
       id-token: write
 
     steps:
-      - name: Download nxrt-server wheels
+      - name: Download the verified dev7 Linux and Windows wheels
         uses: actions/download-artifact@v8
         with:
-          pattern: onnx-genai-server-wheels-*
+          github-token: ${{ github.token }}
+          run-id: '50184503910'
+          artifact-ids: '17178861958,17178605036,17177458383'
           path: dist
           merge-multiple: true
+
+      - name: Check exact dev7 wheel contents
+        working-directory: dist
+        shell: bash
+        run: |
+          if [[ "$(find . -mindepth 1 | wc -l)" -ne 3 ]]; then
+            echo "::error::Expected exactly three dev7 wheels. Check the pinned artifacts in run 50184503910."
+            exit 1
+          fi
+          sha256sum --strict --check <<'EOF'
+          a80c2675fc45866484c2ad54bdcfd2adaf571f704370ebbf206a7cf202dc6038  nxrt_server-0.1.0.dev7-cp310-abi3-manylinux_2_28_x86_64.whl
+          2c90bb56c806544708baa7c8b6c8fa1601d98fd4989e2565950b1dbeebfaf3e4  nxrt_server-0.1.0.dev7-cp310-abi3-win_arm64.whl
+          25adffb785eaba09409da82a36c47ba4552e17bf7340013066bf99f1b41ccd96  nxrt_server-0.1.0.dev7-cp310-abi3-win_amd64.whl
+          EOF
 
       - name: Publish nxrt-server wheels to PyPI
         uses: pypa/gh-action-pypi-publish@release/v1
