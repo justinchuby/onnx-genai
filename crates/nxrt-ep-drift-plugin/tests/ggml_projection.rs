@@ -10406,6 +10406,51 @@ fn retained_dequantize_with_rank_one_matmul_metal() -> anyhow::Result<()> {
 
 #[test]
 #[ignore = "requires the Drift Metal plugin"]
+fn retained_dequantize_with_nonlast_topk_metal() -> anyhow::Result<()> {
+    use nxrt_ir::Dim;
+
+    let mut graph = retained_grouped_projection_graph(1, 2)?;
+    let width = Dim::Symbolic(graph.intern_symbol("score_width"));
+    let scores = graph.create_named_value("scores", DataType::Float32, vec![Dim::Static(2), width]);
+    let values =
+        graph.create_named_value("top_values", DataType::Float32, vec![Dim::Static(1), width]);
+    let indices =
+        graph.create_named_value("top_indices", DataType::Int64, vec![Dim::Static(1), width]);
+    let k = graph.create_named_value("k", DataType::Int64, static_shape([1]));
+    graph.set_initializer(
+        k,
+        WeightRef::Inline(Arc::new(TensorData::from_raw(
+            DataType::Int64,
+            vec![1],
+            1_i64.to_le_bytes().to_vec(),
+        ))),
+    );
+    graph.add_input(scores);
+    graph.add_output(values);
+    graph.add_output(indices);
+    let mut topk = Node::new(
+        NodeId(0),
+        "TopK",
+        vec![Some(scores), Some(k)],
+        vec![values, indices],
+    );
+    topk.attributes.insert("axis".into(), Attribute::Int(-2));
+    graph.insert_node(topk);
+
+    let mut session = retained_projection_metal(&graph)?;
+    let x = Tensor::from_f32(&[1, 32], &[1.; 32])?;
+    let ids = Tensor::from_i64(&[1, 2], &[1, 0])?;
+    let scores = Tensor::from_f32(&[2, 3], &[1., 5., 3., 6., 2., 4.])?;
+    let outputs = session.run(&[("x", &x), ("ids", &ids), ("scores", &scores)])?;
+    assert_eq!(outputs[0].to_vec_f32(), [64., 32.]);
+    assert_eq!(outputs[1].shape, [1, 3]);
+    assert_eq!(outputs[1].to_vec_f32(), [6., 5., 4.]);
+    assert_eq!(outputs[2].to_vec_i64(), [1, 0, 1]);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the Drift Metal plugin"]
 fn retained_dequantize_empty_routes_with_live_pad_metal() -> anyhow::Result<()> {
     use nxrt_ir::Dim;
 

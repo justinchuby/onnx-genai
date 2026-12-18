@@ -42,6 +42,8 @@ with the `-1` skip contract, dense banks, or decoded banks with outside uses
 go through ordinary partitioning instead. Whole-graph constant `Pad` requires
 an immutable FP32 fill scalar (or no fill), known axes, and provably nonnegative
 extents. Cropping and unproved parameters use ordinary partitioning.
+Whole-graph `TopK` selects the last axis with a positive constant `K`; other
+axes or runtime `K` use the standalone operator.
 
 ## Verify on Metal
 
