@@ -5,6 +5,9 @@ mod fleet_prefix;
 #[cfg(feature = "ane")]
 #[path = "guard_prompts.rs"]
 mod guard_prompts;
+#[cfg(feature = "ane")]
+#[path = "weighted_prompts.rs"]
+mod weighted_prompts;
 use super::apple;
 use anyhow::{Context, ensure};
 use nxrt_engine::{Engine, EngineConfig, EngineDecodeBackend, NativeDecodeDevice};
@@ -90,6 +93,9 @@ struct DriftSearch {
 
 #[derive(Default, Clone, Debug, PartialEq, Eq, serde::Serialize)]
 struct Placement {
+    #[cfg(feature = "ane")]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    guarded_rows: Vec<NonZeroUsize>,
     whole: Vec<usize>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     cuts: Vec<(usize, NonZeroUsize)>,
@@ -203,6 +209,15 @@ impl Config {
                     || self.drift_search.as_ref().and_then(|s| s.decode_guard) == Some(i),
                 "model {i} guard_prompts require the same decode_guard index. Configure the guard or remove these prompts"
             );
+            #[cfg(feature = "ane")]
+            if let Some(weights) = &m.guard_prompt_weights {
+                ensure!(
+                    !m.guard_prompts.is_empty() && weights.len() == m.guard_prompts.len() + 1,
+                    "model {i} guard_prompt_weights needs one positive weight for prompt followed by one per guard_prompts entry ({} supplied for {} prompts). Provide at least one extra prompt",
+                    weights.len(),
+                    m.guard_prompts.len() + 1
+                );
+            }
             if !m.pipeline_cuts.is_empty() || !m.prefill_cuts.is_empty() {
                 ensure!(
                     (m.pipeline_cuts.is_empty() || m.ane_decode)
@@ -542,6 +557,8 @@ struct Model {
     #[cfg(feature = "ane")]
     #[serde(default)]
     guard_prompts: Vec<String>,
+    #[cfg(feature = "ane")]
+    guard_prompt_weights: Option<Vec<std::num::NonZeroU32>>,
     drift_projection: Option<PathBuf>,
 }
 
@@ -642,6 +659,8 @@ impl Replay {
 }
 
 struct Target<'a> {
+    #[cfg(feature = "ane")]
+    anchor: Option<NonZeroUsize>,
     drift: Option<&'a Path>,
     split: bool,
     cut: Option<NonZeroUsize>,
@@ -649,7 +668,13 @@ struct Target<'a> {
 
 fn serve(
     model: &Model,
-    Target { drift, split, cut }: Target<'_>,
+    Target {
+        drift,
+        split,
+        cut,
+        #[cfg(feature = "ane")]
+        anchor,
+    }: Target<'_>,
     replay: Replay,
     ready: &mpsc::Sender<anyhow::Result<Ready>>,
     start: mpsc::Receiver<Start>,
@@ -692,7 +717,9 @@ fn serve(
         .encode(&model.prompt)
         .map_err(|e| anyhow::anyhow!("tokenize serving prompt: {e}"))?;
     #[cfg(feature = "ane")]
-    let extra = if matches!(replay, Replay::Guard(_) | Replay::Wait(..)) {
+    let extra = if model.guard_prompt_weights.is_some()
+        || matches!(replay, Replay::Guard(_) | Replay::Wait(..))
+    {
         model
             .guard_prompts
             .iter()
@@ -716,6 +743,23 @@ fn serve(
         .collect::<anyhow::Result<Vec<_>>>()?;
     #[cfg(feature = "ane")]
     guard_prompts::check_lengths(model, prompt.len(), &extra_rows)?;
+    let admission_rows =
+        NonZeroUsize::new(prompt.len()).context("provide a nonempty serving prompt")?;
+    #[cfg(feature = "ane")]
+    let admission_rows = if model.guard_prompt_weights.is_some() {
+        ensure!(
+            prompt.len() > 1,
+            "weighted guard needs a multi-token base prompt. Supply at least two tokens"
+        );
+        anchor.unwrap_or_else(|| {
+            extra_rows
+                .iter()
+                .copied()
+                .fold(admission_rows, std::cmp::max)
+        })
+    } else {
+        admission_rows
+    };
     let mut guard_load = None;
     if let Some(cut) = cut {
         let rows = prompt.len();
@@ -741,11 +785,7 @@ fn serve(
             model.ane_decode || rows > 1,
             "prefill cut {cut} requires a multi-token prompt. Supply a longer calibration prompt"
         );
-        let policy = fleet_prefix::Prefix::new(
-            model,
-            NonZeroUsize::new(rows).context("empty pipeline prompt. Supply a nonempty prompt")?,
-            admission.clone(),
-        );
+        let policy = fleet_prefix::Prefix::new(model, admission_rows, admission.clone());
         prefix = Some(policy.ready.clone());
         let mut pipeline = nxrt_engine::engine::FixedPipeline::new(cut, Arc::new(policy), false);
         pipeline.prefill_only = !model.ane_decode;
@@ -807,7 +847,6 @@ fn serve(
     if let Some(next) = decode.as_deref() {
         native.share_fixed_prefix_outputs_with(next)?;
     }
-    let rows = NonZeroUsize::new(prompt.len()).context("provide a nonempty serving prompt")?;
     ensure!(
         prompt
             .len()
@@ -825,7 +864,7 @@ fn serve(
         (vec![], counters)
     } else {
         (
-            profile.estimate_regions(native.compiled_graph(), rows)?,
+            profile.estimate_regions(native.compiled_graph(), admission_rows)?,
             counters,
         )
     };
@@ -1377,14 +1416,23 @@ fn measure(
     workers: &[Worker],
     assigned: &Assigned,
     reference: &mut Vec<Vec<u32>>,
-) -> anyhow::Result<Option<Score>> {
-    let (_, cold) = trial(workers, Schedule::Serial, "warmup", 0, reference)?;
-    let setup_ms = if config
-        .drift_search
-        .as_ref()
-        .is_some_and(|s| s.amortize_setup)
+    case: PromptCase,
+) -> anyhow::Result<(Option<Score>, f64)> {
+    let (_, cold) = trial_case(workers, Schedule::Serial, "warmup", 0, reference, case)?;
+    let setup_ms = if case.extra.is_none()
+        && config
+            .drift_search
+            .as_ref()
+            .is_some_and(|s| s.amortize_setup)
     {
-        let (_, warm) = trial(workers, Schedule::Serial, "setup_baseline", 0, reference)?;
+        let (_, warm) = trial_case(
+            workers,
+            Schedule::Serial,
+            "setup_baseline",
+            0,
+            reference,
+            case,
+        )?;
         setup_charge(config, assigned, &cold, &warm)
     } else {
         0.
@@ -1396,7 +1444,8 @@ fn measure(
     for round in 0..config.runs.get() {
         for offset in 0..schedules.len() {
             let i = (round + offset) % schedules.len();
-            let (wall, requests) = trial(workers, schedules[i], "calibration", round, reference)?;
+            let (wall, requests) =
+                trial_case(workers, schedules[i], "calibration", round, reference, case)?;
             samples[i].push(wall);
             for (stats, request) in latencies[i].iter_mut().zip(&requests) {
                 stats.record(request);
@@ -1421,7 +1470,7 @@ fn measure(
         json!({"schedules":schedules,"median_ms":medians,"eligible":eligible,
         "selected_schedule":score.as_ref().filter(|_| config.arrival_mix().is_none()).map(|s|s.schedules[0])})
     );
-    Ok(score)
+    Ok((score, setup_ms))
 }
 
 fn validate_latency(
@@ -1566,7 +1615,11 @@ fn run_budget(config: Config) -> anyhow::Result<()> {
     let mut reference = vec![];
     let mut scores = Vec::new();
     let mut pending = std::collections::VecDeque::from(config.placements()?);
+    #[cfg(feature = "ane")]
+    let mut weighted = weighted_prompts::Mix::new(&config);
     while let Some(drift) = pending.pop_front() {
+        #[cfg(feature = "ane")]
+        let mut approved = vec![];
         let config = config.for_candidate(&drift);
         println!("{}", json!({"calibrating_drift":drift}));
         let mut rejection = "latency_limits";
@@ -1606,7 +1659,20 @@ fn run_budget(config: Config) -> anyhow::Result<()> {
                         &mut reference,
                     )?;
                 }
-                let score = measure(&config, workers, assigned, &mut reference)?;
+                #[cfg(feature = "ane")]
+                if let Some(mix) = &mut weighted {
+                    let result = mix.evaluate(&config, &drift, workers, assigned, _ready, false)?;
+                    approved = result.1;
+                    rejection = "no_feasible_prompt_mix";
+                    return Ok(result.0);
+                }
+                let (score, _) = measure(
+                    &config,
+                    workers,
+                    assigned,
+                    &mut reference,
+                    PromptCase::default(),
+                )?;
                 if config.drift_search.is_none() {
                     let selected = score
                         .as_ref()
@@ -1649,6 +1715,11 @@ fn run_budget(config: Config) -> anyhow::Result<()> {
             println!("{}", json!({"candidate":drift,"rejected":rejection}));
             continue;
         };
+        #[cfg(feature = "ane")]
+        let drift = Placement {
+            guarded_rows: approved,
+            ..drift
+        };
         println!(
             "{}",
             score.report(json!({"candidate":drift}), config.arrival_mix())
@@ -1685,51 +1756,66 @@ fn run_budget(config: Config) -> anyhow::Result<()> {
             })?;
             println!("{}", json!({"validating_prefill_alternatives":deployed}));
         }
-        with_workers(&config, &deployed, true, |workers, _, _costs, _| {
-            let warmup = if deployed.decode_guard.is_some() {
-                trial(
-                    workers,
-                    Schedule::Serial,
-                    "alternate_warmup",
-                    0,
-                    &mut reference,
-                )?;
-                Schedule::Isolated
-            } else {
-                selected.schedules[0]
-            };
-            trial(workers, warmup, "validation_warmup", 0, &mut reference)?;
-            for &schedule in &selected.schedules {
-                validate_latency(&config, workers, schedule, &mut reference)?;
-            }
-            #[cfg(feature = "ane")]
-            if deployed
-                .decode_only
-                .iter()
-                .any(|i| _search.adaptive_prefill.contains(i))
-            {
-                // Simultaneous starts measure throughput. Compare live
-                // primary latency against a warm, uncontended alternate.
-                let mut samples = vec![[0u64; 3]; workers.len()];
-                for round in 0..3 {
-                    let (_, results) = trial(
+        with_workers(
+            &config,
+            &deployed,
+            true,
+            |workers, _assigned, _costs, _ready| {
+                #[cfg(feature = "ane")]
+                if let Some(mix) = &mut weighted {
+                    let (score, _) =
+                        mix.evaluate(&config, &deployed, workers, _assigned, _ready, true)?;
+                    ensure!(
+                        score.is_some(),
+                        NoPlacement("reopened placement failed weighted prompt validation")
+                    );
+                    return Ok(());
+                }
+                let warmup = if deployed.decode_guard.is_some() {
+                    trial(
                         workers,
                         Schedule::Serial,
-                        "prefill_cost",
-                        round,
+                        "alternate_warmup",
+                        0,
                         &mut reference,
                     )?;
-                    for (sample, result) in samples.iter_mut().zip(results) {
-                        sample[round] = ((result.prefill_ms + result.handoff_ms) * 1e6) as u64;
+                    Schedule::Isolated
+                } else {
+                    selected.schedules[0]
+                };
+                trial(workers, warmup, "validation_warmup", 0, &mut reference)?;
+                for &schedule in &selected.schedules {
+                    validate_latency(&config, workers, schedule, &mut reference)?;
+                }
+                #[cfg(feature = "ane")]
+                if deployed
+                    .decode_only
+                    .iter()
+                    .any(|i| _search.adaptive_prefill.contains(i))
+                {
+                    // Simultaneous starts measure throughput. Compare live
+                    // primary latency against a warm, uncontended alternate.
+                    let mut samples = vec![[0u64; 3]; workers.len()];
+                    for round in 0..3 {
+                        let (_, results) = trial(
+                            workers,
+                            Schedule::Serial,
+                            "prefill_cost",
+                            round,
+                            &mut reference,
+                        )?;
+                        for (sample, result) in samples.iter_mut().zip(results) {
+                            sample[round] = ((result.prefill_ms + result.handoff_ms) * 1e6) as u64;
+                        }
+                    }
+                    for (cost, mut sample) in _costs.iter_mut().zip(samples) {
+                        sample.sort_unstable();
+                        *cost = NonZeroU64::new(sample[1]);
                     }
                 }
-                for (cost, mut sample) in _costs.iter_mut().zip(samples) {
-                    sample.sort_unstable();
-                    *cost = NonZeroU64::new(sample[1]);
-                }
-            }
-            Ok(())
-        })?;
+                Ok(())
+            },
+        )?;
     }
     Ok(())
 }
@@ -1768,6 +1854,12 @@ fn with_workers<T>(
                 if let Err(err) = serve(
                     model,
                     Target {
+                        #[cfg(feature = "ane")]
+                        anchor: drift
+                            .guarded_rows
+                            .last()
+                            .copied()
+                            .filter(|_| drift.decode_guard == Some(i)),
                         drift: library,
                         split: drift.decode_only.contains(&i),
                         cut: drift.cut(i),
@@ -1806,12 +1898,20 @@ fn with_workers<T>(
             for (i, slots) in assigned.into_iter().enumerate() {
                 let m = &config.models[i];
                 let regions = Regions(slots);
+                let mut prompt_rows =
+                    NonZeroUsize::new(ready[i].tokens).context("empty validation prompt")?;
                 let route = if drift.whole.contains(&i) {
                     Route::Drift
                 } else if drift.decode_guard == Some(i) {
                     Route::DecodeGuard {
                         cut: drift.cut(i),
-                        extra_rows: guard_prompts::calibrate(config, &workers, &ready[i], i)?,
+                        extra_rows: if let Some((&anchor, others)) = drift.guarded_rows.split_last()
+                        {
+                            prompt_rows = anchor;
+                            others.to_vec()
+                        } else {
+                            guard_prompts::calibrate(config, &workers, &ready[i], i)?
+                        },
                         regions,
                         peer_wait_us: drift.peer_wait_us,
                     }
@@ -1859,8 +1959,7 @@ fn with_workers<T>(
                         .canonicalize()
                         .with_context(|| format!("resolve {}", m.path.display()))?,
                     context: m.context,
-                    prompt_rows: NonZeroUsize::new(ready[i].tokens)
-                        .context("empty validation prompt")?,
+                    prompt_rows,
                     route,
                 });
             }
@@ -1904,6 +2003,8 @@ mod tests {
             prefill_cuts: vec![],
             #[cfg(feature = "ane")]
             guard_prompts: vec![],
+            #[cfg(feature = "ane")]
+            guard_prompt_weights: None,
             drift_projection: None,
         }
     }
@@ -2330,6 +2431,17 @@ mod tests {
             let extra = plans.iter().find(|p| p.decode_guard == Some(0)).unwrap();
             assert_eq!(extra.whole, [1, 2]);
             assert_eq!(extra.decode_only, [0]);
+            let mut weighted = guarded.clone();
+            let weights = |v| serde_json::from_value(v).unwrap();
+            weighted.models[0].guard_prompt_weights = weights(json!([1]));
+            assert!(weighted.placements().is_err());
+            weighted.models[0]
+                .guard_prompts
+                .push("second prompt".into());
+            assert!(weighted.placements().is_err());
+            weighted.models[0].guard_prompt_weights = weights(json!([1, 7]));
+            assert_eq!(weighted.placements().unwrap(), plans);
+            assert!(serde_json::from_value::<Vec<std::num::NonZeroU32>>(json!([1, 0])).is_err());
             let mut auto = guarded.clone();
             auto.drift_search.as_mut().unwrap().guard_cut_probes = NonZeroUsize::new(2);
             assert!(
@@ -2460,6 +2572,7 @@ mod tests {
             config.models[0].id = Some("first".into());
             assert_eq!(config.placements().unwrap().len(), 9);
             let selected = Placement {
+                guarded_rows: vec![],
                 cuts: vec![],
                 prefill_only: vec![],
                 whole: vec![0],
@@ -2620,6 +2733,62 @@ mod tests {
         let report = score.report(json!({}), Some(&mix));
         assert_eq!(report["weighted_ms"], 180.);
         assert!(report.get("median_ms").is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn measurement_replays_the_selected_prompt_and_route_for_every_round() -> anyhow::Result<()> {
+        let config = Config {
+            cpu_cores: None,
+            cpu_core_candidates: vec![],
+            ane_weight_bytes: 100,
+            setup_us_per_region: 0,
+            runs: NonZeroUsize::MIN,
+            models: vec![model(1)],
+            drift_search: None,
+        };
+        let (_, ready) = mpsc::channel();
+        let (start, receive) = mpsc::channel();
+        let (events, results) = mpsc::channel();
+        let worker = Worker {
+            ready,
+            start,
+            results,
+        };
+        let handle = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let case = receive.recv().unwrap().case;
+                assert_eq!(case.extra, Some(0));
+                assert!(case.force_whole);
+                events.send(Ok(Event::Prefilled)).unwrap();
+                events
+                    .send(Ok(Event::Finished(Measure {
+                        guard_alternate: None,
+                        queue_ms: 0.,
+                        prefill_ms: 1.,
+                        handoff_ms: 0.,
+                        decode_ms: 1.,
+                        worst_gap_ms: 1.,
+                        predicted: vec![42],
+                    })))
+                    .unwrap();
+            }
+        });
+        let mut reference = vec![];
+        let (score, setup) = measure(
+            &config,
+            &[worker],
+            &vec![vec![]],
+            &mut reference,
+            PromptCase {
+                extra: Some(0),
+                force_whole: true,
+            },
+        )?;
+        handle.join().unwrap();
+        assert_eq!(reference, [vec![42]]);
+        assert!(score.is_some());
+        assert_eq!(setup, 0.);
         Ok(())
     }
 

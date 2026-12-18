@@ -947,7 +947,7 @@ small["guard_prompts"] = [
 ]
 ```
 
-The base prompt still selects the placement and funds the regions.
+By default the base prompt selects the placement and funds the regions.
 If a guard wins, its already resident sessions compare whole and guarded
 execution for each additional length. Peers keep their original prompts.
 Each length needs a distinct token count greater than one and enough
@@ -963,6 +963,31 @@ The plan stores only accepted additional lengths in `extra_rows`.
 Startup warms each admitted shape and resets synthetic KV. Lookup is
 exact. Intermediate lengths, including those between two accepted
 lengths, stay on the primary until measured.
+
+To select the placement across all four inputs, set positive integer
+weights in the order of `prompt` followed by each entry in `guard_prompts`.
+
+```python
+small["guard_prompt_weights"] = [1, 7, 1, 1]
+```
+
+This assigns 70% of requests to the first extra prompt. Every candidate
+replays each input under the same arrival mix, so calibration time grows
+with the number of prompts. Discovery estimates region costs at the
+longest length. Each length has its own whole Drift token reference and
+latency measurements. A guard must dispatch ANE and clear the same gain
+and latency checks for that length. Otherwise its score uses the whole
+Drift cost there. If neither route meets the limits, the candidate fails.
+The probe ranks placements by the weighted mean of those costs plus any
+amortized setup charge counted once. A pipeline cut must also clear the
+gain threshold across the mix.
+
+The probe reopens the winner and validates all inputs, including those
+that stay on Drift. The longest approved guard length becomes
+`prompt_rows` and the others become `extra_rows`. This lets a short base
+prompt stay on Drift while longer requests use the alternate during
+peer decode. Check first-token latency separately when setting limits.
+Faster completion of the pair can come at the cost of slower prefill.
 
 ### Calibrating the CPU budget for a deployment
 
