@@ -22,6 +22,7 @@ pub struct ApplePlacement {
     /// Preserve Q4_0 codes as blockwise constants during MIL lowering.
     pub blockwise: bool,
     direct_input: bool,
+    decode_pair_us: Option<std::num::NonZeroU16>,
     tile_rows: NonZeroUsize,
     pub weight_bytes: NonZeroU64,
     pub prompt_rows: NonZeroUsize,
@@ -64,6 +65,7 @@ impl ApplePlacement {
             calibrate_projection: false,
             blockwise: false,
             direct_input: true,
+            decode_pair_us: None,
             tile_rows: provider::profile(decode).tile_rows,
             drift_projection: None,
             assigned: None,
@@ -87,7 +89,9 @@ impl HostPlacement for ApplePlacement {
         let mut worker_policy = self.clone();
         let model = worker_policy.siblings.get_or_insert_with(|| {
             Arc::new(Model {
-                pool: Arc::default(),
+                pool: self.decode_pair_us.map_or_else(Arc::default, |us| {
+                    Arc::new(nxrt_ep_ane::prefill::ProgramPool::with_decode_pairing(us))
+                }),
                 funding: OnceLock::new(),
             })
         });
@@ -117,6 +121,13 @@ impl HostPlacement for ApplePlacement {
     }
 }
 impl HostPlacementRun for PlacementRun {
+    fn active_decoders(&self) -> Option<&std::sync::atomic::AtomicUsize> {
+        self.worker_policy.siblings.as_ref()?.pool.active_decoders()
+    }
+    fn paired_dispatches(&self) -> usize {
+        self.counters.paired_dispatches()
+    }
+
     fn has_prefill_work(&self, graph: &nxrt_ir::Graph, rows: NonZeroUsize) -> Result<bool> {
         let policy = &self.worker_policy;
         let Some((slots, _)) = policy.siblings.as_ref().and_then(|m| m.funding.get()) else {
@@ -225,6 +236,7 @@ impl Drop for PlacementRun {
             compiled,
             calls,
             rows,
+            paired_dispatches = self.counters.paired_dispatches(),
             staged_bytes = self.counters.staged_bytes(),
             host_projection_calls = self.counters.host_projections(),
             drift_calls = self.counters.packed_calls(),

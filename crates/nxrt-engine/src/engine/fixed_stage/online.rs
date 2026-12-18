@@ -115,7 +115,21 @@ impl PreparedModel {
     }
 }
 
+struct DecodeCredit<'a>(&'a AtomicUsize);
+impl Drop for DecodeCredit<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 impl crate::NativeDecodeSession {
+    /// Count prefix dispatches that combined rows from two owners.
+    pub fn fixed_pipeline_pairs(&self) -> usize {
+        self.fixed_pipeline
+            .as_ref()
+            .map_or(0, |p| p.placement.paired_dispatches())
+    }
+
     /// Completed whole, partitioned and ineligible forwards since load.
     pub fn fixed_pipeline_counts(&self) -> Option<[u64; 3]> {
         self.fixed_pipeline.as_ref().map(|p| p.counts)
@@ -190,6 +204,15 @@ impl OnlinePipeline {
                     ExternalTensorBinding::output(name, *dtype, shape, buf)
                 }));
             }
+            // Only a peer still computing the prefix can join this dispatch.
+            let _credit = if !stage.tail && rows == 1 {
+                self.placement.active_decoders().map(|active| {
+                    active.fetch_add(1, Ordering::Relaxed);
+                    DecodeCredit(active)
+                })
+            } else {
+                None
+            };
             let values = FixedPipelineStage::run_bound(
                 &mut stage.session,
                 stage.tail,

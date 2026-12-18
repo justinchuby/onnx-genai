@@ -37,6 +37,15 @@ pub trait HostPlacement: std::any::Any + std::fmt::Debug + Send + Sync {
 
 /// A placement whose lifetime includes every execution using its reservations.
 pub trait HostPlacementRun: Send + Sync {
+    /// Optional shared occupancy for placements combining concurrent rows.
+    fn active_decoders(&self) -> Option<&std::sync::atomic::AtomicUsize> {
+        None
+    }
+    /// Successful cross-worker dispatches performed by this owner.
+    fn paired_dispatches(&self) -> usize {
+        0
+    }
+
     /// Admit selected regions after optimization, before the first forward.
     fn commit(
         &self,

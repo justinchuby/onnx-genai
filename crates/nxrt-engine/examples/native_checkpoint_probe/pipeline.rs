@@ -33,6 +33,8 @@ struct Config {
     compare_replicas: bool,
     #[cfg(feature = "ane")]
     id: Option<String>,
+    #[cfg(feature = "ane")]
+    decode_pair_us: Option<std::num::NonZeroU16>,
     cpu_cores: Option<NonZeroUsize>,
 }
 
@@ -493,12 +495,21 @@ fn verify_forwards(engine: &mut Engine, cut: usize, expected: u64) -> Result<()>
     Ok(())
 }
 
+fn pairs(engine: &mut Engine) -> Result<usize> {
+    Ok(engine
+        .native_decode_session_mut()
+        .context(
+            "lost Native worker while counting paired calls. Recheck the plugin configuration",
+        )?
+        .fixed_pipeline_pairs())
+}
+
 fn replicas(
     config: &Config,
     reference: &Reference,
     target: EngineConfig,
     cut: usize,
-) -> Result<Choice> {
+) -> Result<(Choice, usize)> {
     let budget: Arc<dyn MemoryAuthorityProvider> = Arc::new(PairBudget {
         manager: ProcessMemoryManager::with_limits(ProcessMemoryLimits {
             host_bytes: config.host_bytes,
@@ -534,22 +545,28 @@ fn replicas(
     std::thread::scope(|scope| {
         let (start, requests) = mpsc::sync_channel(0);
         let (results, replies) = mpsc::sync_channel(0);
-        let worker = scope.spawn(move || -> Result<()> {
+        let worker = scope.spawn(move || -> Result<usize> {
             let mut remote = factory.build_worker()?;
             let prompt = remote.tokenize(&config.prompts[1])?;
-            for _ in 0..=config.runs.get() {
+            let mut warm = 0;
+            for round in 0..=config.runs.get() {
                 // Let the caller report the original failure on early shutdown.
                 if requests.recv().is_err() {
-                    return Ok(());
+                    return Ok(0);
                 }
                 let mut out = Vec::new();
                 generate(&mut remote, &prompt, steps, &mut out)?;
+                if round == 0 {
+                    warm = pairs(&mut remote)?;
+                }
                 if results.send(out).is_err() {
-                    return Ok(());
+                    return Ok(0);
                 }
             }
-            verify_forwards(&mut remote, cut, expected)
+            verify_forwards(&mut remote, cut, expected)?;
+            Ok(pairs(&mut remote)? - warm)
         });
+        let mut warm = 0;
         let measured = (|| -> Result<Choice> {
             let mut samples = Vec::new();
             for round in 0..=config.runs.get() {
@@ -569,6 +586,8 @@ fn replicas(
                 );
                 if round > 0 {
                     samples.push(wall);
+                } else {
+                    warm = pairs(&mut local)?;
                 }
             }
             verify_forwards(&mut local, cut, expected)?;
@@ -580,11 +599,11 @@ fn replicas(
         })();
         drop(start);
         drop(replies);
-        worker
+        let remote_pairs = worker
             .join()
             .map_err(|_| anyhow::anyhow!("replica panicked"))?
             .context("remote replica failed")?;
-        measured
+        Ok((measured?, remote_pairs + (pairs(&mut local)? - warm)))
     })
 }
 
@@ -606,6 +625,11 @@ pub fn run(path: &Path) -> Result<()> {
             "export requires a nonempty catalog id and compare_replicas=true"
         );
     }
+    #[cfg(feature = "ane")]
+    ensure!(
+        config.decode_pair_us.is_none() || config.id.is_some(),
+        "decode_pair_us is a worker trial. Supply a catalog id and compare_replicas=true"
+    );
     if let Some(cores) = config.cpu_cores {
         nxrt_engine::interop::set_cpu_decode_thread_budget(Some(cores.get()))
             .map_err(anyhow::Error::msg)?;
@@ -613,7 +637,7 @@ pub fn run(path: &Path) -> Result<()> {
     let reference = whole(&config)?;
     let serial = reference.serial;
     let direct = if config.compare_replicas {
-        let parallel = replicas(&config, &reference, settings(&config), 0)?;
+        let (parallel, _) = replicas(&config, &reference, settings(&config), 0)?;
         println!(
             "{}",
             json!({"serial_whole_seconds":serial.seconds,"replica_seconds":parallel.seconds})
@@ -640,15 +664,27 @@ pub fn run(path: &Path) -> Result<()> {
         })?;
         let Some(result) = result else { continue };
         #[cfg(feature = "ane")]
-        if let Some(plan) = result.plan {
-            let id = &plan.models[0].id;
-            let mut target = settings(&config);
-            plan.configure(id, &config.path, &mut target)?;
-            let measured = replicas(&config, &reference, target, cut)?;
-            println!(
-                "{}",
-                json!({"replica_cut":cut,"seconds":measured.seconds,"candidate_plan":plan})
-            );
+        if let Some(mut plan) = result.plan {
+            let replay = |plan: &nxrt_engine::apple::fleet::FleetPlan| -> Result<_> {
+                let mut target = settings(&config);
+                plan.configure(&plan.models[0].id, &config.path, &mut target)?;
+                let (measured, pairs) = replicas(&config, &reference, target, cut)?;
+                println!(
+                    "{}",
+                    json!({"replica_cut":cut,"seconds":measured.seconds,"paired_dispatches":pairs,"candidate_plan":plan})
+                );
+                Ok((measured, pairs))
+            };
+            let (mut measured, _) = replay(&plan)?;
+            if let Some(wait) = config.decode_pair_us {
+                plan.models[0].decode_pair_us = Some(wait);
+                let (paired, count) = replay(&plan)?;
+                if count > 0 && choose(measured, paired, margin).seconds < measured.seconds {
+                    measured = paired;
+                } else {
+                    plan.models[0].decode_pair_us = None;
+                }
+            }
             if measured.seconds < deployment.0.seconds {
                 deployment = (measured, Some(plan));
             }
@@ -719,6 +755,7 @@ fn assignment(
             ane_blockwise: false,
             ane_direct_input: split,
             ane_tile_rows: split.then_some(profile.tile_rows),
+            decode_pair_us: None,
             workers: NonZeroUsize::new(if concurrent { 2 } else { 1 }),
             route,
         }],

@@ -45,6 +45,9 @@ pub struct Assignment {
     /// Worker topology measured by the paired checkpoint probe.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workers: Option<NonZeroUsize>,
+    /// Maximum rendezvous per shared SwiGLU bank for one-row calls.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decode_pair_us: Option<std::num::NonZeroU16>,
     pub route: Route,
 }
 
@@ -137,6 +140,16 @@ impl FleetPlan {
                 ensure!(
                     !matches!(m.route, Route::Drift) && i32::try_from(rows.get()).is_ok(),
                     "model '{}' has ane_tile_rows={rows} but needs an ANE route and a positive signed 32-bit width. Re-run --serve-plan",
+                    m.id
+                );
+            }
+            if m.decode_pair_us.is_some() {
+                ensure!(
+                    m.workers == NonZeroUsize::new(2)
+                        && m.ane_direct_input
+                        && m.ane_tile_rows.is_none_or(|r| r.get() > 2)
+                        && matches!(m.route, Route::Pipeline { .. }),
+                    "model '{}' requires two pipeline workers, direct normalization and tiles wider than two for decode pairing. Re-run --pipeline-plan",
                     m.id
                 );
             }
@@ -249,6 +262,7 @@ impl FleetPlan {
             p.prompt_rows = m.prompt_rows;
             p.blockwise = m.ane_blockwise;
             p.direct_input = m.ane_direct_input;
+            p.decode_pair_us = m.decode_pair_us;
             if let Some(rows) = m.ane_tile_rows {
                 p.tile_rows = rows;
             }
@@ -338,6 +352,7 @@ mod tests {
         Assignment {
             id: id.into(),
             workers: None,
+            decode_pair_us: None,
             ane_blockwise: false,
             ane_direct_input: false,
             ane_tile_rows: None,
@@ -460,10 +475,18 @@ mod tests {
             cut,
             regions: Regions(vec![(1, NonZeroUsize::new(10).unwrap())]),
         };
+        plan.models[0].decode_pair_us = std::num::NonZeroU16::new(100);
+        plan.models[0].workers = NonZeroUsize::new(1);
+        assert!(plan.validate().is_err());
+        plan.models[0].workers = NonZeroUsize::new(2);
+        plan.models[0].ane_direct_input = false;
+        assert!(plan.validate().is_err());
+        plan.models[0].ane_direct_input = true;
         let mut pipeline = base.clone();
         plan.configure("local", path, &mut pipeline)?;
         assert!(pipeline.gguf_import.fixed_attention);
         assert_eq!(pipeline.fixed_pipeline.unwrap().cut, cut);
+        plan.models[0].decode_pair_us = None;
         plan.models[0].workers = None;
         assert!(plan.validate().is_err());
         assert!(whole.gguf_import.fixed_attention && whole.host_prefill.is_none());

@@ -1836,6 +1836,46 @@ prompt and was excluded. The 1.5B cut after layer four matched but took
 the selected plan's text and the partitioned replay logged 602 split
 forwards including startup, with zero whole or ineligible calls.
 
+#### Combining single-row decode calls across workers
+
+Add `"decode_pair_us": 300` to `paired.json` to compare each cut with
+and without pairing. The value is an optional per-bank wait in microseconds.
+The default is disabled. The probe requires exact greedy output, at least
+one combined dispatch after warmup and a reduction in median pair time
+above `min_gain_percent` against the unpaired cut. The split still has
+to clear the margin against whole Drift.
+
+Only two workers executing the same model's single-row prefixes can
+participate. The first owner normalizes directly into row zero of the
+shared input. If the other owner reaches the same weight bank in time,
+it writes row one and runs a two-row procedure. Both owners consume
+their own residual directly from the shared output. The bank remains
+reserved until both reads finish. No worker lends its KV, tensors or
+scratch to the other worker. On timeout the first owner runs the original
+one-row procedure on the populated view. The wait bounds the rendezvous,
+excluding lock acquisition, device execution and OS scheduling. A failed
+two-row execution wakes the first owner with an error.
+
+Sum `calls` and `paired_dispatches` across both owners in the server
+logs. A combined dispatch increments both counters once on the issuing
+worker. The probe summary excludes warmup. The server totals include
+startup and prefill.
+
+On the same M5 Ultra HTTP workload, enabling a 300 µs window yielded
+the following paired-request medians over the last six of twelve pairs.
+Call totals cover all twelve pairs.
+
+| Qwen2.5 | Cut | Disabled ms | Enabled ms | Disabled calls | Enabled calls |
+|---|---:|---:|---:|---:|---:|
+| 0.5B | 3 | 163.32 | 174.73 | 1806 | 1668 |
+| 1.5B | 1 | 273.67 | 270.88 | 602 | 532 |
+| 1.5B | 4 | 395.29 | 428.08 | 2408 | 1956 |
+
+All measured prefixes reported zero staged activation bytes. The largest
+dispatch reduction was 18.8%, but that configuration increased pair
+latency by 8.3%. The small improvement at cut 1 was below the 3% gate.
+Keep pairing off unless the target workload demonstrates a benefit.
+
 #### Earlier stage-thread measurements
 
 In the original single-worker baseline experiment on M5 Ultra, using

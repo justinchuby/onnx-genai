@@ -5,6 +5,7 @@ mod calibration;
 pub use calibration::ProjectionDecision;
 mod norm;
 mod packed;
+mod pair;
 mod residual;
 use super::{error, probe};
 pub use admission::{Admission, RegionEstimate};
@@ -121,6 +122,7 @@ impl DispatchTiming {
 pub struct Counters {
     timing: std::sync::OnceLock<[DispatchTiming; 2]>,
     compiled: AtomicUsize,
+    paired: AtomicUsize,
     staged_bytes: AtomicUsize,
     packed_calls: AtomicUsize,
     host_projections: AtomicUsize,
@@ -145,6 +147,10 @@ impl Counters {
     /// and surface reads consumed directly by the fused residual addition.
     pub fn staged_bytes(&self) -> usize {
         self.staged_bytes.load(Ordering::Relaxed)
+    }
+    /// Successful dispatches serving two independent single-row callers.
+    pub fn paired_dispatches(&self) -> usize {
+        self.paired.load(Ordering::Relaxed)
     }
     pub fn host_projections(&self) -> usize {
         self.host_projections.load(Ordering::Relaxed)
@@ -344,6 +350,7 @@ impl Region {
         tile: usize,
         decode: bool,
         blockwise: bool,
+        pair: bool,
     ) -> Result<Vec<Program>> {
         let g = ane::Graph::new();
         // A wide linear down projection can exceed the ANE compiler's
@@ -377,7 +384,7 @@ impl Region {
         }
         let half = g.constant(&[0.5], [1, 1]).map_err(error)?;
         let one = g.constant(&[1.], [1, 1]).map_err(error)?;
-        let widths = procedure_widths(tile, decode);
+        let widths = procedure_widths(tile, decode).chain(pair.then_some(2));
         let mut feeds = vec![];
         let mut outputs = vec![];
         for rows in widths.clone() {
@@ -677,10 +684,32 @@ struct LocalProgram {
 /// Scope to one model and tile policy. No process-global pointers or KV.
 #[derive(Default)]
 pub struct ProgramPool {
+    pairing: Option<Pairing>,
     entries: Mutex<HashMap<nxrt_ir::NodeId, (BankKey, Arc<SharedProgram>)>>,
 }
 
+#[derive(Clone)]
+struct Pairing {
+    wait: std::time::Duration,
+    active: Arc<AtomicUsize>,
+}
 impl ProgramPool {
+    /// A serving owner holds a credit only for a single-row prefix forward.
+    pub fn active_decoders(&self) -> Option<&AtomicUsize> {
+        self.pairing.as_ref().map(|p| p.active.as_ref())
+    }
+
+    /// Permit two owners of this model to combine compatible decode rows.
+    pub fn with_decode_pairing(wait_us: std::num::NonZeroU16) -> Self {
+        Self {
+            pairing: Some(Pairing {
+                wait: std::time::Duration::from_micros(wait_us.get().into()),
+                active: Arc::default(),
+            }),
+            ..Self::default()
+        }
+    }
+
     fn bind(
         &self,
         node: nxrt_ir::NodeId,
@@ -715,10 +744,20 @@ struct SharedProgram {
     banks: [nxrt_ir::TensorBytes; 3],
     // ANE requests mutate the same input and output surfaces. Serialize each
     // bank independently, including surface access on either side of the run.
-    programs: Mutex<Option<Vec<Program>>>,
+    programs: pair::Bank<Option<Vec<Program>>>,
+    pairing: Option<Pairing>,
     tile: usize,
     decode: bool,
     blockwise: bool,
+}
+fn decode_program(bank: &Option<Vec<Program>>, width: usize) -> Result<&Program> {
+    bank.as_ref()
+        .and_then(|programs| programs.iter().rev().find(|p| p.width == width))
+        .ok_or_else(|| {
+            error(format!(
+                "missing {width}-row ANE procedure. Reload without pairing"
+            ))
+        })
 }
 enum Boundary {
     Plain,
@@ -804,18 +843,91 @@ impl Kernel for Projection {
         }
         host::validate_host_output("ANE SwiGLU", y)?;
         let shared = &self.shared;
-        let mut guard = shared
-            .programs
-            .lock()
-            .map_err(|_| error("shared ANE program poisoned; recreate the session"))?;
-        if guard.is_none() {
-            *guard =
-                Some(r.compile(&shared.banks, shared.tile, shared.decode, shared.blockwise)?);
+        let pairing = shared
+            .pairing
+            .as_ref()
+            .filter(|p| {
+                r.rows == 1 && normalization.is_some() && p.active.load(Ordering::Relaxed) > 1
+            })
+            .map(|p| p.wait);
+        let mut guard = shared.programs.lock(pairing.is_some())?;
+        if guard.value.is_none() {
+            guard.value = Some(r.compile(
+                &shared.banks,
+                shared.tile,
+                shared.decode,
+                shared.blockwise,
+                shared.pairing.is_some(),
+            )?);
             self.counters.compiled.fetch_add(1, Ordering::Relaxed);
         }
+        if let (Some(wait), Some((norm, scale)), Some(skip)) = (pairing, normalization, skip) {
+            let timing = self.counters.timing.get().map(|t| &t[1]);
+            shared.programs.submit(
+                guard,
+                wait,
+                |bank, row| {
+                    let start = timing.map(|_| std::time::Instant::now());
+                    let p = decode_program(bank, row + 1)?;
+                    let mut dst = p.input.as_f32_slice_mut().map_err(error)?;
+                    norm.write_surface(
+                        skip,
+                        scale,
+                        &mut dst[row * r.k..(row + 1) * r.k],
+                        ctx.for_workspace(ctx.workspace()),
+                    )?;
+                    drop(dst);
+                    if let (Some(t), Some(start)) = (timing, start) {
+                        t.input_ns
+                            .fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                    }
+                    Ok(())
+                },
+                |bank, width| {
+                    let p = decode_program(bank, width)?;
+                    let start = timing.map(|_| std::time::Instant::now());
+                    p.executable
+                        .run(&[&p.input], Some(&[&p.output]), None)
+                        .map_err(|e| {
+                            error(format!(
+                                "SwiGLU decode width {width}: {e}. Retry without pairing"
+                            ))
+                        })?;
+                    if let (Some(t), Some(start)) = (timing, start) {
+                        t.run_ns
+                            .fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                        t.calls.fetch_add(1, Ordering::Relaxed);
+                    }
+                    self.counters.calls.fetch_add(1, Ordering::Relaxed);
+                    if width == 2 {
+                        self.counters.paired.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Ok(())
+                },
+                |bank, row| {
+                    let start = timing.map(|_| std::time::Instant::now());
+                    let result = decode_program(bank, row + 1)?
+                        .output
+                        .as_f32_slice()
+                        .map_err(error)?;
+                    residual::add(y, skip, Some((0, &result[row * r.n..(row + 1) * r.n])))?;
+                    drop(result);
+                    if let (Some(t), Some(start)) = (timing, start) {
+                        t.output_ns
+                            .fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                    }
+                    Ok(())
+                },
+            )?;
+            self.counters.rows.fetch_add(1, Ordering::Relaxed);
+            return Ok(());
+        }
         let programs = guard
+            .value
             .as_ref()
             .ok_or_else(|| error("missing compiled ANE program"))?;
+        // The extra two-row view is reserved for paired decode only.
+        let programs = &programs[..programs.len() - usize::from(shared.pairing.is_some())];
         if !y.is_contiguous() && r.rows > shared.tile {
             return Err(error("tiled ANE output requires contiguous host storage"));
         }
@@ -1069,7 +1181,14 @@ impl ExecutionProvider for MixedPrecisionProvider {
                 } else {
                     let candidate = SharedProgram {
                         banks: banks.clone(),
-                        programs: Mutex::default(),
+                        programs: Default::default(),
+                        pairing: self
+                            .pool
+                            .as_ref()
+                            .and_then(|pool| pool.pairing.clone())
+                            .filter(|_| {
+                                self.profile.min_rows.get() == 1 && self.profile.tile_rows.get() > 2
+                            }),
                         tile: self.profile.tile_rows.get(),
                         decode: self.profile.min_rows.get() == 1,
                         blockwise: self.blockwise,
@@ -1316,7 +1435,8 @@ mod tests {
                 &key,
                 SharedProgram {
                     banks,
-                    programs: Mutex::default(),
+                    programs: Default::default(),
+                    pairing: None,
                     tile,
                     blockwise,
                     decode: true,
@@ -1352,11 +1472,12 @@ mod tests {
     #[ignore = "requires Apple Neural Engine and IOSurface access"]
     fn shared_swiglu_handles_partial_tiles_and_decode() -> Result<()> {
         for blockwise in [false, true] {
-            run_shared_swiglu(blockwise)?;
+            run_shared_swiglu(blockwise, false)?;
+            run_shared_swiglu(blockwise, true)?;
         }
         Ok(())
     }
-    fn run_shared_swiglu(blockwise: bool) -> Result<()> {
+    fn run_shared_swiglu(blockwise: bool, pair: bool) -> Result<()> {
         // Identity matrices in Q4_0. The expected activation at every element
         // is x * SiLU(x), independent of the preceding request's padding.
         const K: usize = 64;
@@ -1371,7 +1492,11 @@ mod tests {
         let bank = nxrt_ir::TensorBytes::from(bytes);
         let shared = Arc::new(SharedProgram {
             banks: std::array::from_fn(|_| bank.clone()),
-            programs: Mutex::default(),
+            programs: Default::default(),
+            pairing: pair.then(|| Pairing {
+                active: Arc::default(),
+                wait: std::time::Duration::ZERO,
+            }),
             tile: 128,
             blockwise,
             decode: true,
@@ -1448,9 +1573,29 @@ mod tests {
                 );
             }
         }
-        let guard = shared.programs.lock().unwrap();
-        let programs = guard.as_ref().unwrap();
-        assert_eq!(programs.len(), 5);
+        let guard = shared.programs.lock(false).unwrap();
+        let programs = guard.value.as_ref().unwrap();
+        assert_eq!(programs.len(), 5 + usize::from(pair));
+        if pair {
+            // Row zero is prepared and consumed through the solo view even
+            // when the other owner dispatches both rows through the wider view.
+            let solo = decode_program(&guard.value, 1)?;
+            let both = decode_program(&guard.value, 2)?;
+            solo.input.as_f32_slice_mut().map_err(error)?.fill(1.);
+            both.input.as_f32_slice_mut().map_err(error)?[K..].fill(-2.);
+            both.executable
+                .run(&[&both.input], Some(&[&both.output]), None)
+                .map_err(error)?;
+            for (view, offset, x) in [(solo, 0, 1f32), (both, K, -2f32)] {
+                let expected = x * x / (1. + (-x).exp());
+                let result = view.output.as_f32_slice().map_err(error)?;
+                assert!(
+                    result[offset..offset + K]
+                        .iter()
+                        .all(|v| (v - expected).abs() < 0.015)
+                );
+            }
+        }
         for p in programs {
             assert_eq!(p.input.base_address(), programs[0].input.base_address());
             assert_eq!(p.output.base_address(), programs[0].output.base_address());
