@@ -10312,6 +10312,81 @@ fn gguf_local_grouped_projection_metal() -> anyhow::Result<()> {
     check_gguf_local_grouped_projection(strict_metal(Arc::new(CpuExecutionProvider::new()?))?, true)
 }
 
+#[test]
+#[ignore = "requires the Drift Metal plugin"]
+fn retained_dequantize_with_rank_one_matmul_metal() -> anyhow::Result<()> {
+    use nxrt_ir::gguf_functions;
+    use nxrt_session::plugin_interop::{is_plugin_fused_node, plugin_shape_graph};
+
+    let bank = [1, 2]
+        .into_iter()
+        .flat_map(|code| [0, 60].into_iter().chain([code; 32]))
+        .collect();
+    let mut graph = graph(bank, false, [2, 1, 32], 2, "gguf:q8_0");
+    let x = graph.inputs()[0];
+    let ids = graph.inputs()[1];
+    graph.value_mut(ids).set_dtype(DataType::Int64);
+    let mut decode = graph
+        .nodes()
+        .values()
+        .find(|node| node.op_type == "DequantizePacked")
+        .context("find the grouped projection's packed decode")?
+        .clone();
+    graph.set_opset_import(ai_ggml::DOMAIN, ai_ggml::VERSION);
+    decode.set_domain(ai_ggml::DOMAIN);
+    decode.op_type = ai_ggml::DEQUANTIZE.into();
+    graph.replace_node(decode.id(), decode);
+
+    let vector = graph.create_named_value("vector", DataType::Float32, static_shape([32]));
+    let product = graph.create_named_value("product", DataType::Float32, static_shape([1]));
+    graph.add_input(vector);
+    graph.add_output(product);
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "MatMul",
+        vec![Some(x), Some(vector)],
+        vec![product],
+    ));
+
+    let (bytes, model) = encode_checked_gguf(&graph)?;
+    assert!(matches!(model.functions.as_slice(), [function]
+        if gguf_functions::verifies_packed_dequantize(function)));
+    let mut session = InferenceSession::builder()
+        .model_bytes(bytes)
+        .execution_provider(strict_metal(Arc::new(CpuExecutionProvider::new()?))?)
+        .option("optimization", "none")
+        .build()?;
+    assert!(session.graph().nodes().values().all(is_plugin_fused_node));
+    assert!(
+        session
+            .graph()
+            .nodes()
+            .values()
+            .filter_map(plugin_shape_graph)
+            .any(|source| {
+                source.nodes().values().any(|node| {
+                    node.domain() == gguf_functions::DOMAIN
+                        && node.op_type == gguf_functions::PACKED_DEQUANTIZE
+                })
+            }),
+        "Drift must claim the retained call, not its expanded body"
+    );
+
+    let mut activation = [0.; 32];
+    activation[..3].copy_from_slice(&[1., 2., 3.]);
+    let mut rhs = [0.; 32];
+    rhs[..3].copy_from_slice(&[1., -2., 4.]);
+    let x = Tensor::from_f32(&[1, 32], &activation)?;
+    let vector = Tensor::from_f32(&[32], &rhs)?;
+    let ids = Tensor::from_i64(&[1, 2], &[1, 0])?;
+    let outputs = session.run(&[("x", &x), ("ids", &ids), ("vector", &vector)])?;
+    assert_eq!(outputs[0].shape, [1, 2, 1]);
+    assert_eq!(outputs[0].to_vec_f32(), [12., 6.]);
+    assert_eq!(outputs[1].shape, [1]);
+    assert_eq!(outputs[1].to_vec_f32(), [9.]);
+    Ok(())
+}
+
 fn check_gguf_local_grouped_projection(
     provider: Arc<dyn nxrt_ep_api::ExecutionProvider>,
     direct: bool,
