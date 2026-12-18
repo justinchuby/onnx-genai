@@ -46,7 +46,7 @@ version = "1.0.138"
 [dependencies.tokenizers]
 package = "nxrt-tokenizers"
 path = "../nxrt-tokenizers"
-version = "=0.1.0-dev.6"
+version = "=0.1.0-dev.8"
 features = [
     "unstable_wasm",
     "fancy-regex",

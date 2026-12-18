@@ -143,16 +143,16 @@ nxrt-mobius = { workspace = true }
 nxrt-kv = { workspace = true }
 nxrt-memory-governor = { workspace = true }
 nxrt-scheduler = { workspace = true }
-nxrt-ort = { path = "../nxrt-ort", version = "=0.1.0-dev.6", default-features = false }
+nxrt-ort = { path = "../nxrt-ort", version = "=0.1.0-dev.8", default-features = false }
 nxrt-runtime-config = { workspace = true }
 nxrt-ep-cpu = { workspace = true, optional = true }
-nxrt-ep-cuda = { path = "../nxrt-ep-cuda", version = "=0.1.0-dev.6", optional = true, default-features = false }
+nxrt-ep-cuda = { path = "../nxrt-ep-cuda", version = "=0.1.0-dev.8", optional = true, default-features = false }
 nxrt-cuda-memory = { workspace = true, optional = true, default-features = false }
 nxrt-ep-api = { workspace = true }
 nxrt-ir = { workspace = true }
 nxrt-loader = { workspace = true }
 onnx-std = { workspace = true }
-nxrt-session = { path = "../nxrt-session", version = "=0.1.0-dev.6", optional = true, default-features = false }
+nxrt-session = { path = "../nxrt-session", version = "=0.1.0-dev.8", optional = true, default-features = false }
 nxrt-tracer = { workspace = true, optional = true }
 prost = { workspace = true }
 memmap2 = { workspace = true }
@@ -170,7 +170,7 @@ tokenizers = { workspace = true }
 rand = "0.9.5"
 half = { workspace = true, features = ["use-intrinsics"] }
 nxrt-quantization = { workspace = true }
-fancy-regex = { package = "nxrt-fancy-regex", path = "../nxrt-fancy-regex", version = "=0.1.0-dev.6" }
+fancy-regex = { package = "nxrt-fancy-regex", path = "../nxrt-fancy-regex", version = "=0.1.0-dev.8" }
 regex = "1.12"
 regex-automata = { workspace = true }
 regex-syntax = "0.8.11"

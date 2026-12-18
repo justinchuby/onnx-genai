@@ -55,11 +55,11 @@ strip = true
 build = "cp312-*"
 skip = "*-musllinux_*"
 # Smoke-test the installed Native-default command with no ORT dependency.
-test-command = 'python "{project}/tests/python_wheel_smoke.py" "{project}/../../tests/fixtures/tiny-llm"'
+test-command = 'python "{package}/tests/python_wheel_smoke.py" "{project}/tests/fixtures/tiny-llm"'
 
 [tool.cibuildwheel.linux]
 # Linux wheel builds run inside a manylinux container, so provision Rust and
 # libclang (bindgen needs libclang.so to generate nxrt-ort-sys bindings).
 # ONNX Runtime headers/import library for the build come from the ort-sys auto-download.
-before-all = "dnf install -y clang || yum install -y clang; curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal"
+before-all = "dnf install -y clang-devel && curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal"
 environment = { PATH = "$HOME/.cargo/bin:$PATH" }

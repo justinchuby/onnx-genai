@@ -176,7 +176,7 @@ default-features = false
 [dependencies.fancy-regex]
 package = "nxrt-fancy-regex"
 path = "../nxrt-fancy-regex"
-version = "=0.1.0-dev.6"
+version = "=0.1.0-dev.8"
 optional = true
 
 [dependencies.getrandom]
