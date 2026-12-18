@@ -125,5 +125,11 @@ fn standard_opset_conversion_routes_legacy_matmul_to_the_rocm_plugin()
         session.run(&[("a", &a), ("b", &b)])?[0].to_vec_f32(),
         [19., 22., 43., 50.]
     );
+    assert!(matches!(
+        builder(0, DataType::Int32, 13)
+            .option("opset_conversion", "strict")
+            .build(),
+        Err(SessionError::OpsetConversion { diagnostics }) if diagnostics.contains("unsupported after conversion")
+    ));
     Ok(())
 }

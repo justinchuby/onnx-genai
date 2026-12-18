@@ -2080,7 +2080,13 @@ fn optimize_graph(
             Ok((candidate, report)) if report.is_success() => {
                 let decline = candidate.as_ref().and_then(|candidate| {
                     providers.and_then(|providers| {
-                        changed_provider_decline(candidate, Some(graph), &report, providers)
+                        changed_provider_decline(
+                            candidate,
+                            Some(graph),
+                            weights,
+                            &report,
+                            providers,
+                        )
                     })
                 });
                 if let Some(decline) = decline {
@@ -2249,9 +2255,44 @@ fn has_standard_nodes(graph: &nxrt_ir::Graph) -> bool {
 fn changed_provider_decline(
     graph: &nxrt_ir::Graph,
     original: Option<&nxrt_ir::Graph>,
+    weights: &std::sync::Arc<nxrt_loader::WeightStore>,
     report: &onnx_std::ConvertReport,
     providers: &ExecutionProviderOrder,
 ) -> Option<String> {
+    let initializers =
+        nxrt_executor::WeightStoreInitializerResolver(std::sync::Arc::clone(weights));
+    let mut plugin_claims = HashMap::new();
+    let mut admits = |index: usize,
+                      provider: &dyn nxrt_ep_api::ExecutionProvider,
+                      scope: &nxrt_ir::Graph,
+                      node: &nxrt_ir::Node,
+                      opset|
+     -> std::result::Result<(), String> {
+        let leaf = nxrt_executor::node_capability_at_opset(scope, node, opset, provider);
+        if leaf.is_supported() {
+            return Ok(());
+        }
+        if let Some(plugin) = provider
+            .as_any()
+            .and_then(|provider| provider.downcast_ref::<PluginExecutionProvider>())
+        {
+            // Leaf support sees only compiled plugin nodes. Preflight needs
+            // the plugin's source-graph claim, once per provider and scope.
+            let claimed = plugin_claims
+                .entry((index, std::ptr::from_ref(scope)))
+                .or_insert_with(|| {
+                    plugin
+                        .uncompiled_claims(scope, &initializers)
+                        .map_err(|error| error.to_string())
+                });
+            match claimed {
+                Ok(nodes) if nodes.contains(&node.id()) => return Ok(()),
+                Err(error) => return Err(format!("could not query plugin graph claims: {error}")),
+                Ok(_) => {}
+            }
+        }
+        Err(leaf.reason().unwrap_or("no actionable claim reason").into())
+    };
     for changed in &report.changed_nodes {
         let Some((scope, node)) = changed
             .resolve_scope(graph)
@@ -2272,23 +2313,27 @@ fn changed_provider_decline(
             .unwrap_or(u64::from(onnx_std::TARGET_OPSET));
         let mut reasons = Vec::new();
         let mut supported = false;
-        for provider in std::iter::once(&providers.primary).chain(&providers.additional) {
-            let claim =
-                nxrt_executor::node_capability_at_opset(scope, node, opset, provider.as_ref());
-            if claim.is_supported() {
+        for (index, provider) in std::iter::once(&providers.primary)
+            .chain(&providers.additional)
+            .enumerate()
+        {
+            if let Err(reason) = admits(index, provider.as_ref(), scope, node, opset) {
+                reasons.push(format!("{}: {reason}", provider.name()));
+            } else {
                 supported = true;
                 if !reasons.is_empty()
                     && let (Some(original), Some(source)) = (original, changed.source_version)
                     && let Some(old_scope) = changed.resolve_scope(original)
                     && let Some(old_node) = old_scope.try_node(changed.node_id)
                 {
-                    if nxrt_executor::node_capability_at_opset(
+                    if admits(
+                        0,
+                        providers.primary.as_ref(),
                         old_scope,
                         old_node,
                         u64::from(source),
-                        providers.primary.as_ref(),
                     )
-                    .is_supported()
+                    .is_ok()
                     {
                         tracing::warn!(
                             scope = %changed.scope,
@@ -2303,11 +2348,6 @@ fn changed_provider_decline(
                 }
                 break;
             }
-            reasons.push(format!(
-                "{}: {}",
-                provider.name(),
-                claim.reason().unwrap_or("no actionable claim reason")
-            ));
         }
         if !supported {
             return Some(format!(
