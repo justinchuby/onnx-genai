@@ -14,6 +14,7 @@
 //!    `Pattern::parse_ort` rules so fixed-point tensors stay quantized in
 //!    `QNN_TENSOR_TYPE_NATIVE` buffers without redundant FP32 round-trips.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
@@ -39,7 +40,7 @@ use crate::lowering::{
     read_initializer_bytes, require_static_dims, validate_lowered_unit,
 };
 use crate::runtime::QnnRuntime;
-use crate::shared_context::QuantEncoding;
+use crate::shared_context::{BwFloatBlockBitwidth, QuantEncoding};
 
 fn compile_native_pattern(src: &str) -> Pattern {
     Pattern::parse_native(src).expect("built-in QNN QDQ pattern must compile")
@@ -470,7 +471,7 @@ fn match_weight_qdq_matmul(
     graph: &Graph,
     session: &MatchSession<'_>,
     matmul: &Node,
-    affine: Option<AffineMatMul>,
+    affine: Option<&AffineMatMul>,
     already_claimed: &HashSet<NodeId>,
 ) -> Option<MatchedWeightQdqMatMul> {
     // Fast path: reuse `nxrt_ir::quantized_matmul::AffineMatMul` for standard
@@ -484,7 +485,7 @@ fn match_weight_qdq_matmul(
     {
         let dq_node_id = *affine.removed.last()?;
         let mut consumed = vec![matmul.id()];
-        consumed.extend(affine.removed);
+        consumed.extend_from_slice(&affine.removed);
         return Some(MatchedWeightQdqMatMul {
             act_vid: affine.activation,
             weight_vid: affine.weight,
@@ -695,11 +696,34 @@ fn bw_float_block_boundary(
     })
 }
 
+#[derive(Clone, Copy)]
+enum BwFloatBlockCodes<'a> {
+    Int4(&'a [u8]),
+    Int8,
+}
+
+impl BwFloatBlockCodes<'_> {
+    fn bitwidth(self) -> BwFloatBlockBitwidth {
+        match self {
+            Self::Int4(_) => BwFloatBlockBitwidth::Int4,
+            Self::Int8 => BwFloatBlockBitwidth::Int8,
+        }
+    }
+
+    fn packed_len(self, count: usize) -> usize {
+        match self {
+            Self::Int4(_) => count.div_ceil(2),
+            Self::Int8 => count,
+        }
+    }
+}
+
 fn build_bw_float_block_matmul(
     graph: &Graph,
     session: &MatchSession<'_>,
     matmul: NodeId,
     affine: &AffineMatMul,
+    codes: BwFloatBlockCodes<'_>,
     resolver: Option<&dyn InitializerResolver>,
     already_claimed: &HashSet<NodeId>,
 ) -> std::result::Result<LoweredUnit, &'static str> {
@@ -769,9 +793,21 @@ fn build_bw_float_block_matmul(
         return Err("BW_FLOAT_BLOCK A16 buffers must fit in the QNN V1 byte count");
     }
 
-    let weight = immutable_bytes(graph, affine.weight, resolver)
-        .filter(|bytes| k.checked_mul(*n).map(|size| size as usize) == Some(bytes.len()))
-        .ok_or("BW_FLOAT_BLOCK needs all INT8 coefficients in an immutable initializer")?;
+    let numel = k
+        .checked_mul(*n)
+        .ok_or("BW_FLOAT_BLOCK weights exceed the QNN V1 byte count")? as usize;
+    let packed = immutable_bytes(graph, affine.weight, resolver)
+        .filter(|bytes| bytes.len() == codes.packed_len(numel))
+        .ok_or(
+            "BW_FLOAT_BLOCK needs an immutable initializer with all signed weight coefficients",
+        )?;
+    let weight = match codes {
+        BwFloatBlockCodes::Int4(unpacked) if unpacked.len() == numel => unpacked,
+        BwFloatBlockCodes::Int4(_) => {
+            return Err("BW_FLOAT_BLOCK needs one sign-extended byte per INT4 coefficient");
+        }
+        BwFloatBlockCodes::Int8 => packed,
+    };
     let blocks = affine.k / affine.block;
     let entries = affine.n * blocks;
     let (scales, remainder) = immutable_bytes(graph, affine.scale, resolver)
@@ -783,11 +819,21 @@ fn build_bw_float_block_matmul(
     let zero_points = affine
         .zero_point
         .map(|id| {
-            immutable_bytes(graph, id, resolver)
-                .filter(|bytes| bytes.len() == entries)
-                .ok_or("BW_FLOAT_BLOCK needs one immutable INT8 zero point per weight block")
+            let packed = immutable_bytes(graph, id, resolver)
+                .filter(|bytes| bytes.len() == codes.packed_len(entries))
+                .ok_or("BW_FLOAT_BLOCK needs one immutable, weight-typed zero point per block")?;
+            match codes {
+                BwFloatBlockCodes::Int4(_) => {
+                    unpack_4bit_weight_to_8bit_container(DataType::Int4, packed, entries)
+                        .map(|(_, unpacked)| Cow::Owned(unpacked))
+                        .ok_or("BW_FLOAT_BLOCK could not unpack the signed INT4 zero points")
+                }
+                BwFloatBlockCodes::Int8 => Ok(Cow::Borrowed(packed)),
+            }
         })
         .transpose()?;
+    let bitwidth = codes.bitwidth();
+    let (min_code, max_code) = bitwidth.code_bounds();
     // The QNN weight is row-major [K, N], but its scale/offset table is [N, K / block].
     let mut scale_offsets = Vec::with_capacity(entries);
     for channel in 0..affine.n {
@@ -798,8 +844,10 @@ fn build_bw_float_block_matmul(
                 block * affine.n + channel
             };
             let scale = f16_le_to_f32(scales[i]);
-            let zp = zero_points.map_or(0, |bytes| i32::from(bytes[i] as i8));
-            if !finite_fp16_affine_range(scale, zp, -128, 127) {
+            let zp = zero_points
+                .as_deref()
+                .map_or(0, |bytes| i32::from(bytes[i] as i8));
+            if !finite_fp16_affine_range(scale, zp, min_code, max_code) {
                 return Err(
                     "BW_FLOAT_BLOCK weight scales must be positive with a finite FP16 range",
                 );
@@ -812,6 +860,7 @@ fn build_bw_float_block_matmul(
         data_type: QNN_DATATYPE_SFIXED_POINT_8,
         dims: vec![1, 1, *k, *n],
         quant: QuantEncoding::BwFloatBlock {
+            bitwidth,
             block_size: [1, 1, affine.block as u32, 1],
             scale_offsets,
         },
@@ -1110,22 +1159,25 @@ pub fn try_lower_qdq_matmul(
     }
     let backend = runtime.backend();
     let affine = AffineMatMul::recognize(graph, matmul, captured).ok();
-    if backend == QnnBackendKind::Htp
-        && runtime.config().htp.precision == HtpPrecision::Float16
-        && let Some(affine) = &affine
-        && affine.bits == 8
-        && matches!(affine.codes, Codes::Native { signed: true })
-    {
+    let bw_float_block_affine = affine.as_ref().filter(|a| {
+        backend == QnnBackendKind::Htp
+            && runtime.config().htp.precision == HtpPrecision::Float16
+            && matches!(a.codes, Codes::Native { signed: true })
+    });
+    let try_bw_float_block = |codes: BwFloatBlockCodes<'_>| {
+        let affine =
+            bw_float_block_affine.filter(|a| u32::from(a.bits) == codes.bitwidth() as u32)?;
         match build_bw_float_block_matmul(
             graph,
             session,
             matmul.id(),
             affine,
+            codes,
             resolver,
             already_claimed,
         ) {
             Ok(unit) => match validate_lowered_unit(runtime, graph, resolver, &unit) {
-                Ok(()) => return Some(Ok(unit)),
+                Ok(()) => return Some(unit),
                 Err(error) => {
                     tracing::trace!(node = %matmul.name, %error, "HTP rejected BW_FLOAT_BLOCK")
                 }
@@ -1134,8 +1186,13 @@ pub fn try_lower_qdq_matmul(
                 tracing::trace!(node = %matmul.name, reason, "ineligible BW_FLOAT_BLOCK MatMul")
             }
         }
+        None
+    };
+    if let Some(unit) = try_bw_float_block(BwFloatBlockCodes::Int8) {
+        return Some(Ok(unit));
     }
-    let matched = match_weight_qdq_matmul(graph, session, matmul, affine, already_claimed)?;
+    let matched =
+        match_weight_qdq_matmul(graph, session, matmul, affine.as_ref(), already_claimed)?;
     let weight_vid = matched.weight_vid;
     let act_vid = &matched.act_vid;
     let out_vid = &matched.out_vid;
@@ -1396,6 +1453,7 @@ pub fn try_lower_qdq_matmul(
 
     // Candidate 2 (HTP 2-D static block-quantized fallback):
     // `qti.aisw::FullyConnected(act, w_nk[N, K], keep_dims=true)`.
+    let mut fallback_fc = None;
     if backend == QnnBackendKind::Htp
         && act_tensor.dims().len() == 2
         && matches!(weight_quant, QuantEncoding::Block { .. })
@@ -1411,9 +1469,26 @@ pub fn try_lower_qdq_matmul(
             &out_tensor,
             &consumed,
         )
-        && validate_lowered_unit(runtime, graph, resolver, &fc_unit).is_ok()
     {
-        return Some(Ok(fc_unit));
+        if bw_float_block_affine.is_some_and(|a| a.bits == BwFloatBlockBitwidth::Int4 as u8)
+            && !matches!(
+                fc_unit.ops[0].inputs[1].quant(),
+                QuantEncoding::BlockwiseExpansion { .. }
+            )
+        {
+            fallback_fc = Some(fc_unit);
+        } else if validate_lowered_unit(runtime, graph, resolver, &fc_unit).is_ok() {
+            return Some(Ok(fc_unit));
+        }
+    }
+
+    // Signed INT4 retains exact LPBQ (MatMul or FullyConnected) ahead of the FP16 path.
+    if let Some(unit) =
+        try_bw_float_block(BwFloatBlockCodes::Int4(&final_weight_bytes)).or_else(|| {
+            fallback_fc.filter(|unit| validate_lowered_unit(runtime, graph, resolver, unit).is_ok())
+        })
+    {
+        return Some(Ok(unit));
     }
 
     let weight_tensor = LoweredTensor::StaticConstant {
@@ -2148,7 +2223,9 @@ mod tests {
         QNN_TENSOR_TYPE_STATIC,
     };
     use crate::{
-        OwnedQnnTensor, QnnConfig, WeightId, lowering::lower_graph_candidates, mock::mock_runtime,
+        OwnedQnnTensor, QnnConfig, WeightId,
+        lowering::lower_graph_candidates,
+        mock::{mock_runtime, mock_runtime_reject_lpbq_matmul},
     };
     use nxrt_ir::{TensorData, WeightRef, static_shape};
     use std::sync::Arc;
@@ -2167,6 +2244,7 @@ mod tests {
 
     const BQ_SCALES: [f32; 6] = [1.0, 0.125, 0.5, 163.0 / 512.0, 0.375, 0.75];
     const BQ_ZERO_POINTS: [i8; 6] = [-128, 7, -4, 127, -2, 9];
+    const BQ_INT4_ZERO_POINTS: [i8; 6] = [-8, 7, -4, 6, -2, 3];
 
     fn init(
         graph: &mut Graph,
@@ -2191,8 +2269,28 @@ mod tests {
     }
 
     fn bq_fixture(transposed: bool, k: usize, compute_dtype: DataType) -> BqFixture {
+        bq_fixture_with_weights(transposed, k, compute_dtype, DataType::Int8, &[2, 3, 2])
+    }
+
+    fn bq_fixture_with_weights(
+        transposed: bool,
+        k: usize,
+        compute_dtype: DataType,
+        weight_dtype: DataType,
+        activation_prefix: &[usize],
+    ) -> BqFixture {
         let mut graph = Graph::new();
         graph.ensure_opset_import("", 29);
+        let packed = |codes: Vec<u8>| {
+            if matches!(weight_dtype, DataType::Int4 | DataType::Uint4) {
+                codes
+                    .chunks(2)
+                    .map(|p| (p[0] & 15) | (p.get(1).copied().unwrap_or(0) << 4))
+                    .collect()
+            } else {
+                codes
+            }
+        };
         let float_bytes = |scales: &[f32]| {
             if compute_dtype == DataType::Float16 {
                 half_bytes(scales)
@@ -2200,7 +2298,10 @@ mod tests {
                 scales.iter().flat_map(|s| s.to_le_bytes()).collect()
             }
         };
-        let x = graph.create_named_value("x", DataType::Uint16, static_shape([2, 3, 2, k]));
+        let n = 3;
+        let act_shape = static_shape(activation_prefix.iter().copied().chain([k]));
+        let out_shape = static_shape(activation_prefix.iter().copied().chain([n]));
+        let x = graph.create_named_value("x", DataType::Uint16, act_shape.clone());
         let x_scale = init(
             &mut graph,
             "x_s",
@@ -2215,7 +2316,7 @@ mod tests {
             &[],
             32761u16.to_le_bytes().to_vec(),
         );
-        let a = graph.create_named_value("a", compute_dtype, static_shape([2, 3, 2, k]));
+        let a = graph.create_named_value("a", compute_dtype, act_shape);
         graph.insert_node(Node::new(
             NodeId(0),
             "DequantizeLinear",
@@ -2223,22 +2324,36 @@ mod tests {
             vec![a],
         ));
 
-        let n = 3;
         let weight_dims = if transposed { [n, k] } else { [k, n] };
         let block_dims = if transposed { [n, 2] } else { [2, n] };
         let weight_bytes = (0..k * n)
             .map(|i| {
-                if transposed {
-                    (128 + (i % k) * n + i / k) as u8
-                } else {
+                let i = if transposed { (i % k) * n + i / k } else { i };
+                if weight_dtype == DataType::Int8 {
                     (128 + i) as u8
+                } else {
+                    ((i % 16) as i8 - 8) as u8
                 }
             })
             .collect();
-        let weight = init(&mut graph, "w", DataType::Int8, &weight_dims, weight_bytes);
+        let weight = init(
+            &mut graph,
+            "w",
+            weight_dtype,
+            &weight_dims,
+            packed(weight_bytes),
+        );
         let block_indices = (0..6).map(|i| if transposed { (i % 2) * n + i / 2 } else { i });
         let scales: Vec<_> = block_indices.clone().map(|i| BQ_SCALES[i]).collect();
-        let zeros = block_indices.map(|i| BQ_ZERO_POINTS[i] as u8).collect();
+        let zeros = block_indices
+            .map(|i| {
+                if weight_dtype == DataType::Int8 {
+                    BQ_ZERO_POINTS[i] as u8
+                } else {
+                    BQ_INT4_ZERO_POINTS[i] as u8
+                }
+            })
+            .collect();
         let scale = init(
             &mut graph,
             "w_s",
@@ -2246,7 +2361,7 @@ mod tests {
             &block_dims,
             float_bytes(&scales),
         );
-        let zp = init(&mut graph, "w_zp", DataType::Int8, &block_dims, zeros);
+        let zp = init(&mut graph, "w_zp", weight_dtype, &block_dims, packed(zeros));
         let w = graph.create_named_value("w_fp", compute_dtype, static_shape(weight_dims));
         let mut dq = Node::new(
             NodeId(0),
@@ -2271,7 +2386,7 @@ mod tests {
         } else {
             w
         };
-        let float_y = graph.create_named_value("y_fp", compute_dtype, static_shape([2, 3, 2, n]));
+        let float_y = graph.create_named_value("y_fp", compute_dtype, out_shape.clone());
         let matmul = graph.insert_node(Node::new(
             NodeId(0),
             "MatMul",
@@ -2292,7 +2407,7 @@ mod tests {
             &[],
             32770u16.to_le_bytes().to_vec(),
         );
-        let y = graph.create_named_value("y", DataType::Uint16, static_shape([2, 3, 2, n]));
+        let y = graph.create_named_value("y", DataType::Uint16, out_shape);
         graph.insert_node(Node::new(
             NodeId(0),
             "QuantizeLinear",
@@ -2381,6 +2496,7 @@ mod tests {
                 dims,
                 quant:
                     QuantEncoding::BwFloatBlock {
+                        bitwidth: BwFloatBlockBitwidth::Int8,
                         block_size,
                         scale_offsets,
                     },
@@ -2405,6 +2521,102 @@ mod tests {
                     (0.75, -9.0),
                 ]
             );
+        }
+    }
+
+    #[test]
+    fn bw_float_block_int4_preserves_signed_codes_and_affines_in_both_layouts() {
+        for (transposed, prefix) in [(false, &[2][..]), (true, &[2, 3, 2][..])] {
+            let fixture =
+                bq_fixture_with_weights(transposed, 64, DataType::Float16, DataType::Int4, prefix);
+            let (runtime, _) = mock_runtime(bq_config(), false, false, false);
+            let units = lower_graph_candidates(&runtime, &fixture.graph, None);
+            let unit = units[&fixture.matmul].as_ref().unwrap();
+            let Some(LoweredTensor::StaticConstant {
+                data_type,
+                dims,
+                quant:
+                    QuantEncoding::BwFloatBlock {
+                        bitwidth: BwFloatBlockBitwidth::Int4,
+                        block_size,
+                        scale_offsets,
+                    },
+                bytes,
+                ..
+            }) = bq_weight(unit)
+            else {
+                panic!("expected signed INT4 BW_FLOAT_BLOCK: {unit:?}");
+            };
+            assert_eq!(*data_type, QNN_DATATYPE_SFIXED_POINT_8);
+            assert_eq!(dims, &[1, 1, 64, 3]);
+            assert_eq!(block_size, &[1, 1, 32, 1]);
+            assert_eq!(
+                bytes,
+                &(-8i8..=7)
+                    .cycle()
+                    .take(192)
+                    .map(|c| c as u8)
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(
+                scale_offsets,
+                &[
+                    (1.0, 8.0),
+                    (163.0 / 512.0, -6.0),
+                    (0.125, -7.0),
+                    (0.375, 2.0),
+                    (0.5, 4.0),
+                    (0.75, -3.0),
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn bw_float_block_int4_keeps_validated_exact_lpbq_first() {
+        for (prefix, reject_matmul, expected_op) in [
+            (&[2, 3, 2][..], false, Some("MatMul")),
+            (&[2, 3, 2][..], true, None),
+            (&[2][..], true, Some("FullyConnected")),
+        ] {
+            let mut fixture =
+                bq_fixture_with_weights(false, 64, DataType::Float16, DataType::Int4, prefix);
+            fixture.graph.set_initializer(
+                fixture.scale,
+                WeightRef::Inline(Arc::new(TensorData::from_raw(
+                    DataType::Float16,
+                    vec![2, 3],
+                    half_bytes(&[0.125, 0.25, 0.5, 0.375, 0.75, 1.5]),
+                ))),
+            );
+            let zp = fixture.graph.node(fixture.weight_dq).inputs()[2].unwrap();
+            fixture.graph.set_initializer(
+                zp,
+                WeightRef::Inline(Arc::new(TensorData::from_raw(
+                    DataType::Int4,
+                    vec![2, 3],
+                    vec![0; 3],
+                ))),
+            );
+            let runtime = if reject_matmul {
+                mock_runtime_reject_lpbq_matmul(bq_config())
+            } else {
+                mock_runtime(bq_config(), false, false, false).0
+            };
+            let units = lower_graph_candidates(&runtime, &fixture.graph, None);
+            let unit = units[&fixture.matmul].as_ref().unwrap();
+            if let Some(expected_op) = expected_op {
+                assert_eq!(unit.ops[0].qnn_op_type, expected_op);
+                assert!(matches!(
+                    unit.ops[0].inputs[1].quant(),
+                    QuantEncoding::BlockwiseExpansion { .. }
+                ));
+            } else {
+                assert!(
+                    bq_weight(unit).is_some(),
+                    "LPBQ rejection must try BW_FLOAT_BLOCK: {unit:?}"
+                );
+            }
         }
     }
 
@@ -2539,6 +2751,8 @@ mod tests {
     #[test]
     fn bw_float_block_is_opt_in_and_requires_live_validation() {
         let fixture = bq_fixture(false, 64, DataType::Float16);
+        let int4 =
+            bq_fixture_with_weights(false, 64, DataType::Float16, DataType::Int4, &[2, 3, 2]);
         for (config, reject_direct, expected_ops) in [
             (QnnConfig::htp(), false, &["MatMul"][..]),
             (
@@ -2554,28 +2768,46 @@ mod tests {
             (bq_config(), true, &["Dequantize", "MatMul"]),
         ] {
             let (runtime, _) = mock_runtime(config, reject_direct, false, false);
-            let units = lower_graph_candidates(&runtime, &fixture.graph, None);
-            let unit = units[&fixture.matmul].as_ref().unwrap();
-            assert!(bq_weight(unit).is_none());
-            assert_eq!(
-                unit.ops.iter().map(|op| op.qnn_op_type).collect::<Vec<_>>(),
-                expected_ops
-            );
+            for fixture in [&fixture, &int4] {
+                let units = lower_graph_candidates(&runtime, &fixture.graph, None);
+                let unit = units[&fixture.matmul].as_ref().unwrap();
+                assert!(bq_weight(unit).is_none());
+                assert_eq!(
+                    unit.ops.iter().map(|op| op.qnn_op_type).collect::<Vec<_>>(),
+                    expected_ops
+                );
+            }
         }
+        let uint4 =
+            bq_fixture_with_weights(false, 64, DataType::Float16, DataType::Uint4, &[2, 3, 2]);
+        let (runtime, _) = mock_runtime(bq_config(), false, false, false);
+        let units = lower_graph_candidates(&runtime, &uint4.graph, None);
+        let unit = units[&uint4.matmul].as_ref().unwrap();
+        assert!(
+            bq_weight(unit).is_none(),
+            "must not redefine UINT4 codes as signed INT4"
+        );
     }
 
     #[test]
     fn bw_float_block_owned_descriptor_and_weight_id_cover_the_affine_table() {
         let dims = [1, 1, 64, 2];
         let block_size = [1, 1, 32, 1];
-        let affines = [(1.0, -5.0), (0.375, 17.0), (0.25, 0.0), (0.75, -127.0)];
-        let codes = [0x80; 128];
+        let affines = [(1.0, -5.0), (0.375, 8.0), (0.25, 0.0), (0.75, -7.0)];
+        let codes = [0xf8; 128];
         let data_type = QNN_DATATYPE_SFIXED_POINT_8;
         let quant = QuantEncoding::BwFloatBlock {
+            bitwidth: BwFloatBlockBitwidth::Int8,
+            block_size,
+            scale_offsets: affines.to_vec(),
+        };
+        let int4_quant = QuantEncoding::BwFloatBlock {
+            bitwidth: BwFloatBlockBitwidth::Int4,
             block_size,
             scale_offsets: affines.to_vec(),
         };
         let id = WeightId::compute(data_type, &dims, &quant, &codes);
+        assert_ne!(id, WeightId::compute(data_type, &dims, &int4_quant, &codes));
         for scale_offsets in [
             vec![affines[1], affines[0], affines[2], affines[3]],
             vec![(1.0, -4.0), affines[1], affines[2], affines[3]],
@@ -2587,6 +2819,7 @@ mod tests {
                     data_type,
                     &dims,
                     &QuantEncoding::BwFloatBlock {
+                        bitwidth: BwFloatBlockBitwidth::Int8,
                         block_size,
                         scale_offsets
                     },
@@ -2630,33 +2863,48 @@ mod tests {
             )
             .is_err()
         );
-        let mut owned = OwnedQnnTensor::new(
-            0,
-            "w",
-            QNN_TENSOR_TYPE_STATIC,
-            data_type,
-            &dims,
-            &quant,
-            Some(&codes),
-        )
-        .unwrap();
-        let raw = owned.to_raw_tensor();
-        // SAFETY: this V1 descriptor and its pointed-to arrays are backed by `owned`.
-        let params = unsafe { raw.__bindgen_anon_1.v1.quantizeParams };
-        assert_eq!(
-            params.quantizationEncoding,
-            QNN_QUANTIZATION_ENCODING_BW_FLOAT_BLOCK
+        let not_sign_extended = [0x08; 128];
+        assert!(
+            OwnedQnnTensor::new(
+                0,
+                "w",
+                QNN_TENSOR_TYPE_STATIC,
+                data_type,
+                &dims,
+                &int4_quant,
+                Some(&not_sign_extended),
+            )
+            .is_err()
         );
-        let q = unsafe { params.__bindgen_anon_1.bwFloatBlockEncoding };
-        assert_eq!(q.bitwidth, 8);
-        assert_eq!(
-            unsafe { std::slice::from_raw_parts(q.blockSize, 4) },
-            block_size
-        );
-        let entries = unsafe { std::slice::from_raw_parts(q.floatScaleOffset, affines.len()) };
-        for (entry, (scale, offset)) in entries.iter().zip(affines) {
-            assert_eq!(entry.scale.to_bits(), scale.to_bits());
-            assert_eq!(entry.offset.to_bits(), offset.to_bits());
+        for (bitwidth, quant) in [(8, quant), (4, int4_quant)] {
+            let mut owned = OwnedQnnTensor::new(
+                0,
+                "w",
+                QNN_TENSOR_TYPE_STATIC,
+                data_type,
+                &dims,
+                &quant,
+                Some(&codes),
+            )
+            .unwrap();
+            let raw = owned.to_raw_tensor();
+            // SAFETY: this V1 descriptor and its pointed-to arrays are backed by `owned`.
+            let params = unsafe { raw.__bindgen_anon_1.v1.quantizeParams };
+            assert_eq!(
+                params.quantizationEncoding,
+                QNN_QUANTIZATION_ENCODING_BW_FLOAT_BLOCK
+            );
+            let q = unsafe { params.__bindgen_anon_1.bwFloatBlockEncoding };
+            assert_eq!(q.bitwidth, bitwidth);
+            assert_eq!(
+                unsafe { std::slice::from_raw_parts(q.blockSize, 4) },
+                block_size
+            );
+            let entries = unsafe { std::slice::from_raw_parts(q.floatScaleOffset, affines.len()) };
+            for (entry, (scale, offset)) in entries.iter().zip(affines) {
+                assert_eq!(entry.scale.to_bits(), scale.to_bits());
+                assert_eq!(entry.offset.to_bits(), offset.to_bits());
+            }
         }
     }
 
