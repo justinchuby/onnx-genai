@@ -35,7 +35,9 @@ placement policy in Rust.
 
 Whole-graph Drift can fuse `GroupedMatMul` with a supported `DequantizePacked`
 producer or an equivalent verified model-local call. The decoded bank must
-stay inside the fused region. Dense banks and banks with outside uses go
+stay inside the fused region. The packed bank's byte length must be divisible
+by four and at most `i32::MAX - 3` for signed shader indexing. Banks that need
+standalone staging, dense banks, and decoded banks with outside uses go
 through ordinary partitioning instead.
 
 ## Verify on Metal

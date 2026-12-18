@@ -31,6 +31,7 @@ use super::{
 
 const MAX_BATCH_BYTES: usize = 64 << 20;
 const MAX_BATCH_ROUTES: usize = 8;
+const MAX_GRAPH_EXTENT: i32 = i32::MAX - 3;
 const FILL_UNSUPPORTED: i32 = 2;
 const OP: Op = Op::GroupedMatMul { transposed: true };
 
@@ -212,7 +213,22 @@ pub(super) fn accepts_dtypes(node: &Node, dtypes: &[DataType]) -> bool {
 }
 
 pub(crate) fn accepts_graph(node: &Node) -> bool {
-    accepts(node)
+    matches(node)
+        && projection_metadata(node).is_ok_and(|projection| {
+            std::iter::once(&projection.gate)
+                .chain(projection.up.as_ref())
+                .chain(projection.down.as_ref())
+                .all(|bank| graph_bank_shape(bank.packed_bytes()).is_ok())
+        })
+}
+
+fn graph_bank_shape(bytes: usize) -> Result<[i32; 4]> {
+    if bytes == 0 || bytes > MAX_GRAPH_EXTENT as usize || !bytes.is_multiple_of(4) {
+        return Err(invalid(format!(
+            "whole-graph packed bank has {bytes} bytes; use a positive multiple of four not exceeding {MAX_GRAPH_EXTENT} bytes, or use standalone expert staging"
+        )));
+    }
+    Ok([1, 1, 1, (bytes / 4) as i32])
 }
 
 pub(crate) const MIXTURE_SHADER: &str = r#"
@@ -338,27 +354,19 @@ pub(crate) fn emit_graph(
     let extent = |count: usize| {
         i32::try_from(count)
             .ok()
-            .filter(|&n| n > 0 && n <= i32::MAX - 3)
+            .filter(|&n| n > 0 && n <= MAX_GRAPH_EXTENT)
             .ok_or_else(|| {
                 invalid(format!(
                     "packed projection extent {count} exceeds Metal indexing limits"
                 ))
             })
     };
-    let packed_shape = |bytes| {
-        if bytes > (i32::MAX - 3) as usize || bytes % 4 != 0 {
-            return Err(invalid(format!(
-                "packed bank of {bytes} bytes is not word-aligned or exceeds signed byte indexing"
-            )));
-        }
-        Ok([1, 1, 1, extent(bytes / 4)?])
-    };
     let (up, extra, extra_facts) = match (up, extra, extra_facts) {
         (None, [], []) => (None, &[][..], &[][..]),
         (Some(up), [value, rest @ ..], [facts, rest_facts @ ..]) => {
             up.validate_input(facts.dtype, facts.shape)
                 .map_err(invalid)?;
-            let value = graph.reshape(value, packed_shape(up.packed_bytes())?)?;
+            let value = graph.reshape(value, graph_bank_shape(up.packed_bytes())?)?;
             (Some((up, value)), rest, rest_facts)
         }
         _ => return Err(invalid("packed SwiGLU requires a separate up bank")),
@@ -368,7 +376,7 @@ pub(crate) fn emit_graph(
         (Some(down), [value, rest @ ..], [facts, rest_facts @ ..]) => {
             down.validate_input(facts.dtype, facts.shape)
                 .map_err(invalid)?;
-            let value = graph.reshape(value, packed_shape(down.packed_bytes())?)?;
+            let value = graph.reshape(value, graph_bank_shape(down.packed_bytes())?)?;
             (Some((down, value)), rest, rest_facts)
         }
         _ => return Err(invalid("packed expert MLP requires a separate down bank")),
@@ -414,7 +422,7 @@ pub(crate) fn emit_graph(
         activation,
         [1, 1, extent(facts[0].shape[0])?, extent(layout.k)?],
     )?;
-    let bank = graph.reshape(bank, packed_shape(metadata.packed_bytes())?)?;
+    let bank = graph.reshape(bank, graph_bank_shape(metadata.packed_bytes())?)?;
     let (mut routes, failed) = if fused_router.is_some() {
         (None, None)
     } else {
@@ -1520,6 +1528,53 @@ impl Kernel for PackedGrouped {
 #[cfg(test)]
 mod tests {
     use super::ResidentExperts;
+
+    #[test]
+    fn whole_graph_requires_bindable_auxiliary_banks() {
+        use super::{PACKED_EXPERT_MLP_OP, PACKED_SWIGLU_OP, accepts, accepts_graph};
+        use nxrt_ir::{
+            Attribute, Node, NodeId, RUNTIME_DOMAIN, ValueId, dequantize_packed::Format,
+        };
+
+        for (op, columns, unaligned_bank, input_count) in [
+            (PACKED_SWIGLU_OP, 1, "up_format", 4),
+            (PACKED_EXPERT_MLP_OP, 32, "down_format", 5),
+        ] {
+            let mut node = Node::new(
+                NodeId(0),
+                op,
+                (0..input_count).map(|id| Some(ValueId(id))).collect(),
+                vec![ValueId(input_count)],
+            );
+            node.set_domain(RUNTIME_DOMAIN);
+            node.version = Some(1);
+            let aligned = Attribute::String(Format::Q4_1.name().into());
+            node.attributes.extend([
+                ("format".into(), aligned.clone()),
+                ("up_format".into(), aligned.clone()),
+                ("shape".into(), Attribute::Ints(vec![3, columns, 32])),
+            ]);
+            if op == PACKED_EXPERT_MLP_OP {
+                node.attributes.insert("down_format".into(), aligned);
+                node.attributes
+                    .insert("down_shape".into(), Attribute::Ints(vec![3, 1, 32]));
+            }
+            assert!(accepts_graph(&node), "{op} with all banks bindable");
+
+            node.attributes.insert(
+                unaligned_bank.into(),
+                Attribute::String(Format::Q4_0.name().into()),
+            );
+            assert!(
+                !accepts_graph(&node),
+                "{op} with unbindable {unaligned_bank}"
+            );
+            assert!(
+                accepts(&node),
+                "{op} standalone still stages {unaligned_bank}"
+            );
+        }
+    }
 
     #[test]
     fn retained_expert_slots_preserve_route_order_and_token_indices() {

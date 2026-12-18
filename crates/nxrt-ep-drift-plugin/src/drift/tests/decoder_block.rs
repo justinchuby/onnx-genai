@@ -3071,6 +3071,57 @@ fn whole_graph_packed_grouped_projection_admission() -> anyhow::Result<()> {
 }
 
 #[test]
+fn whole_graph_packed_grouped_requires_bindable_bank() -> anyhow::Result<()> {
+    use crate::{drift::graph::admits_source, packed_grouped};
+    use nxrt_ir::{
+        NodeId,
+        dequantize_packed::Format,
+        graph_rewrite::{OptimizationPass, PassContext},
+        quantized_grouped::PACKED_OP,
+    };
+    use nxrt_optimizer::quantized_grouped::QuantizedGroupedFusion;
+
+    let cases = [(2, true), (3, false)];
+    // Even expert counts immediately below and above the signed byte limit.
+    #[cfg(target_pointer_width = "64")]
+    let cases = cases
+        .into_iter()
+        .chain([(119_304_646, true), (119_304_648, false)]);
+    for (groups, bindable) in cases {
+        let canonical = packed_grouped_graph(2, false, false, Format::Q4_0, [groups, 1, 32]);
+        let mut retained = canonical.clone();
+        retain_expert_dequantize(&mut retained)?;
+        assert_eq!(
+            admits_source(&retained),
+            bindable,
+            "retained Q4_0: {groups} experts"
+        );
+        assert_eq!(
+            admits_source(&canonical),
+            bindable,
+            "canonical Q4_0: {groups} experts"
+        );
+
+        for (accepts, should_fuse) in [
+            (
+                packed_grouped::accepts_graph as fn(&nxrt_ir::Node) -> bool,
+                bindable,
+            ),
+            (packed_grouped::accepts, true),
+        ] {
+            let mut fused = canonical.clone();
+            QuantizedGroupedFusion::selecting(accepts).run(&mut fused, &PassContext::new())?;
+            assert_eq!(
+                fused.node(NodeId(1)).op_type == PACKED_OP,
+                should_fuse,
+                "Q4_0 optimizer selection: {groups} experts"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn whole_graph_does_not_claim_a_dense_grouped_projection() {
     use nxrt_ir::{DataType, Node, NodeId, static_shape};
 
@@ -3093,22 +3144,41 @@ fn whole_graph_does_not_claim_a_dense_grouped_projection() {
 }
 
 fn packed_expert_routes_graph(tokens: usize, swiglu: bool, local_topk: bool) -> nxrt_ir::Graph {
-    use nxrt_ir::{Attribute, DataType, Node, NodeId, TensorData, WeightRef, static_shape};
+    packed_grouped_graph(
+        tokens,
+        swiglu,
+        local_topk,
+        nxrt_ir::dequantize_packed::Format::Q4K,
+        [2, 2, 256],
+    )
+}
 
+fn packed_grouped_graph(
+    tokens: usize,
+    swiglu: bool,
+    local_topk: bool,
+    format: nxrt_ir::dequantize_packed::Format,
+    [groups, columns, depth]: [usize; 3],
+) -> nxrt_ir::Graph {
+    use nxrt_ir::{Attribute, DataType, Node, NodeId, TensorData, WeightRef, static_shape};
     let mut graph = ir();
     graph.set_opset_import(String::new(), 29);
     let selections = 4 / tokens;
-    let x = graph.create_value(DataType::Float32, static_shape([tokens, 256]));
-    let bank = graph.create_value(DataType::Uint8, static_shape([576]));
+    let (block, bytes) = format.block();
+    let packed_shape = [groups * columns * (depth / block) * bytes];
+    let bank_shape = [groups, columns, depth];
+    let output_shape = [tokens, selections, columns];
+    let x = graph.create_value(DataType::Float32, static_shape([tokens, depth]));
+    let bank = graph.create_value(DataType::Uint8, static_shape(packed_shape));
     let routes = graph.create_value(DataType::Int64, static_shape([tokens, selections]));
-    let decoded = graph.create_value(DataType::Float32, static_shape([2, 2, 256]));
-    let output = graph.create_value(DataType::Float32, static_shape([tokens, selections, 2]));
+    let decoded = graph.create_value(DataType::Float32, static_shape(bank_shape));
+    let output = graph.create_value(DataType::Float32, static_shape(output_shape));
     for id in [x, bank] {
         graph.add_input(id);
     }
     let route_input = if local_topk {
         assert_eq!((tokens, selections), (2, 2));
-        let scores = graph.create_value(DataType::Float32, static_shape([tokens, 2]));
+        let scores = graph.create_value(DataType::Float32, static_shape([tokens, groups]));
         let selected = graph.create_value(DataType::Float32, static_shape([tokens, selections]));
         let k = graph.create_value(DataType::Int64, static_shape([1]));
         graph.set_initializer(
@@ -3135,7 +3205,7 @@ fn packed_expert_routes_graph(tokens: usize, swiglu: bool, local_topk: bool) -> 
     graph.add_input(route_input);
     graph.add_output(output);
     let gate = if swiglu {
-        graph.create_value(DataType::Float32, static_shape([tokens, selections, 2]))
+        graph.create_value(DataType::Float32, static_shape(output_shape))
     } else {
         output
     };
@@ -3145,13 +3215,13 @@ fn packed_expert_routes_graph(tokens: usize, swiglu: bool, local_topk: bool) -> 
         vec![Some(bank)],
         vec![decoded],
     );
-    decode.attributes.insert(
-        "format".into(),
-        Attribute::String(nxrt_ir::dequantize_packed::Format::Q4K.name().into()),
-    );
     decode
         .attributes
-        .insert("shape".into(), Attribute::Ints(vec![2, 2, 256]));
+        .insert("format".into(), Attribute::String(format.name().into()));
+    decode.attributes.insert(
+        "shape".into(),
+        Attribute::Ints(bank_shape.map(|dim| dim as i64).to_vec()),
+    );
     graph.insert_node(decode.clone());
     let mut project = Node::new(
         NodeId(1),
@@ -3164,11 +3234,10 @@ fn packed_expert_routes_graph(tokens: usize, swiglu: bool, local_topk: bool) -> 
         .insert("transB".into(), Attribute::Int(1));
     graph.insert_node(project.clone());
     if swiglu {
-        let up_bank = graph.create_value(DataType::Uint8, static_shape([576]));
-        let up_decoded = graph.create_value(DataType::Float32, static_shape([2, 2, 256]));
-        let up = graph.create_value(DataType::Float32, static_shape([tokens, selections, 2]));
-        let activated =
-            graph.create_value(DataType::Float32, static_shape([tokens, selections, 2]));
+        let up_bank = graph.create_value(DataType::Uint8, static_shape(packed_shape));
+        let up_decoded = graph.create_value(DataType::Float32, static_shape(bank_shape));
+        let up = graph.create_value(DataType::Float32, static_shape(output_shape));
+        let activated = graph.create_value(DataType::Float32, static_shape(output_shape));
         graph.add_input(up_bank);
         decode.set_id(NodeId(2));
         decode.set_inputs(vec![Some(up_bank)]);
