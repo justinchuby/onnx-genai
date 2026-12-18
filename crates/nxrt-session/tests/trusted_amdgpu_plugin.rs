@@ -384,3 +384,227 @@ fn strict_rocm_binds_dense_constant_rhs_once() -> Result<(), Box<dyn std::error:
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "requires ROCm/HIPRTC and the AMD GPU plugin cdylib built in the same Cargo profile"]
+fn verified_q8_get_rows_reuses_initializer_and_checks_indices()
+-> Result<(), Box<dyn std::error::Error>> {
+    use nxrt_ir::dequantize_packed::Format;
+    use nxrt_ir::{gguf_functions, onnx::*};
+
+    fn value(name: &str, data_type: DataType, shape: &[i64]) -> ValueInfoProto {
+        ValueInfoProto {
+            name: name.into(),
+            r#type: Some(TypeProto {
+                value: Some(type_proto::Value::TensorType(type_proto::Tensor {
+                    elem_type: data_type.to_onnx(),
+                    shape: Some(TensorShapeProto {
+                        dim: shape
+                            .iter()
+                            .map(|&axis| tensor_shape_proto::Dimension {
+                                value: Some(if axis < 0 {
+                                    tensor_shape_proto::dimension::Value::DimParam(
+                                        "sequence".into(),
+                                    )
+                                } else {
+                                    tensor_shape_proto::dimension::Value::DimValue(axis)
+                                }),
+                                ..Default::default()
+                            })
+                            .collect(),
+                    }),
+                })),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    const ROWS: usize = 7;
+    const WIDTH: usize = 576;
+    let mut packed = Vec::new();
+    let qcode = |row, col| ((row * 7 + col) % 19) as i8 - 9;
+    for row in 0..ROWS {
+        for block in 0..WIDTH / 32 {
+            packed.extend(
+                if block.is_multiple_of(2) {
+                    0x3800_u16
+                } else {
+                    0xbc00_u16
+                }
+                .to_le_bytes(),
+            );
+            packed.extend((0..32).map(|lane| qcode(row, block * 32 + lane) as u8));
+        }
+    }
+    let model = |dtype, sequence| {
+        let declaration = gguf_functions::PackedGetRows {
+            format: Format::Q8_0,
+            shape: vec![ROWS as i64, WIDTH as i64],
+            batch_dims: 0,
+            output_dtype: DataType::Float32,
+        }
+        .function()
+        .unwrap();
+        ModelProto {
+            ir_version: 12,
+            opset_import: vec![
+                OperatorSetIdProto {
+                    domain: String::new(),
+                    version: 29,
+                },
+                OperatorSetIdProto {
+                    domain: gguf_functions::DOMAIN.into(),
+                    version: 1,
+                },
+            ],
+            graph: Some(GraphProto {
+                name: "packed_embedding".into(),
+                input: vec![value("ids", dtype, &[1, sequence])],
+                output: vec![value(
+                    "embedding",
+                    DataType::Float32,
+                    &[1, sequence, WIDTH as i64],
+                )],
+                initializer: vec![TensorProto {
+                    name: "packed".into(),
+                    dims: vec![packed.len() as i64],
+                    data_type: DataType::Uint8.to_onnx(),
+                    raw_data: packed.clone(),
+                    ..Default::default()
+                }],
+                node: vec![NodeProto {
+                    domain: declaration.domain.clone(),
+                    op_type: declaration.name.clone(),
+                    overload: declaration.overload.clone(),
+                    input: vec!["packed".into(), "ids".into()],
+                    output: vec!["embedding".into()],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            functions: vec![declaration],
+            ..Default::default()
+        }
+        .encode_to_vec()
+    };
+    let build = |dtype| {
+        InferenceSession::builder()
+            .model_bytes(model(dtype, 3))
+            .device(DevicePreference::Explicit {
+                device_type: DeviceType::Rocm,
+                index: 0,
+            })
+            .option("optimization", "none")
+            .option("opset_conversion", "none")
+            .build()
+            .map_err(Box::new)
+    };
+    let oracle = |ids: &[usize]| {
+        ids.iter()
+            .flat_map(|&row| {
+                (0..WIDTH).map(move |col| {
+                    f32::from(qcode(row, col))
+                        * if (col / 32).is_multiple_of(2) {
+                            0.5
+                        } else {
+                            -1.
+                        }
+                })
+            })
+            .collect::<Vec<_>>()
+    };
+    for dtype in [DataType::Int32, DataType::Int64] {
+        let mut session = build(dtype)?;
+        assert!(session.execution_provider_fallback_report().is_none());
+        let node = session.graph().nodes().values().next().unwrap();
+        assert_eq!(node.op_type, PLUGIN_FUSED_OP);
+        assert_eq!(node.inputs().len(), 1);
+        let artifact = node.runtime_artifact::<PluginPartitionArtifact>().unwrap();
+        assert!(
+            artifact
+                .shape_graph()
+                .nodes()
+                .values()
+                .any(|n| n.op_type == gguf_functions::PACKED_GET_ROWS)
+        );
+        assert_eq!(artifact.kernel().registered_device_ordinal(), Some(0));
+        let tensor = |ids: [i64; 3]| {
+            let bytes = if dtype == DataType::Int32 {
+                ids.map(|id| (id as i32).to_ne_bytes()).concat()
+            } else {
+                ids.map(i64::to_ne_bytes).concat()
+            };
+            Tensor::from_raw(dtype, vec![1, 3], &bytes).unwrap()
+        };
+        for (ids, expected) in [([-1, 0, 0], [6, 0, 0]), ([-7, 2, 1], [0, 2, 1])] {
+            let y = session.run(&[("ids", &tensor(ids))])?;
+            assert_eq!(y[0].to_vec_f32(), oracle(&expected));
+        }
+        let Err(error) = session.run(&[("ids", &tensor([0, -8, 1]))]) else {
+            panic!("out-of-range ID must not publish the output");
+        };
+        assert!(
+            error.to_string().contains("index outside [-7, 7)"),
+            "{error:#}"
+        );
+    }
+
+    use nxrt_ep_api::abi::{
+        PluginDeviceEnumeration, PluginDeviceFactory, PluginDeviceGeometry, StrictDevicePluginSpec,
+        amdgpu_plugin::discover_amdgpu_plugin_library,
+    };
+    use nxrt_session::PluginExecutionProvider;
+    use std::{collections::HashMap, sync::Arc};
+
+    let library = discover_amdgpu_plugin_library()?;
+    // SAFETY: this test loads the bundled AMD plugin and supplies exact shape
+    // bindings; GetRows validates the writable output before launching.
+    let spec = unsafe {
+        StrictDevicePluginSpec::new(
+            library,
+            None,
+            "amdgpu_ep",
+            DeviceType::Rocm,
+            Default::default(),
+            PluginDeviceFactory::Standard(PluginDeviceEnumeration::Plugin),
+            PluginDeviceGeometry::Symbolic,
+        )
+    }?;
+    let cpu = Arc::new(nxrt_ep_cpu::CpuExecutionProvider::new()?);
+    let provider = Arc::new(PluginExecutionProvider::new(spec, cpu)?);
+    let session = InferenceSession::builder()
+        .model_bytes(model(DataType::Int64, -1))
+        .execution_provider(provider.clone())
+        .option("optimization", "none")
+        .option("opset_conversion", "none")
+        .build()?;
+    let ids = session.graph().inputs()[0];
+    let [_, nxrt_ir::Dim::Symbolic(sequence)] = session.graph().value(ids).shape() else {
+        panic!("sequence must remain symbolic");
+    };
+    let invocation =
+        provider.prepare_resident_invocation(&session, &[PluginOutputDisposition::Host])?;
+    for ids in [&[2_i64][..], &[0, -1, 2, 3][..]] {
+        let extents = HashMap::from([(*sequence, ids.len())]);
+        let bytes: Vec<u8> = ids.iter().flat_map(|id| id.to_ne_bytes()).collect();
+        let resident_ids = invocation.upload_input(0, &bytes, Some(&extents))?;
+        let outputs = invocation.run(
+            vec![PluginDeviceInput::Resident(&resident_ids)],
+            Some(&extents),
+        )?;
+        let [PluginDeviceOutput::Host(actual)] = outputs.as_slice() else {
+            panic!("expected one explicit readback");
+        };
+        let rows: Vec<usize> = ids
+            .iter()
+            .map(|&id| id.rem_euclid(ROWS as i64) as usize)
+            .collect();
+        let expected: Vec<u8> = oracle(&rows)
+            .into_iter()
+            .flat_map(f32::to_ne_bytes)
+            .collect();
+        assert_eq!(*actual, expected);
+    }
+    Ok(())
+}

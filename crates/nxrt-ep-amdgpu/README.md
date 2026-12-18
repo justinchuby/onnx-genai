@@ -12,9 +12,11 @@ device inputs and the caller's device output, and executes on an explicit
 HIP stream. Calls currently synchronize before returning.
 
 The admitted surface is contiguous, concrete, rank-2 FP32 ONNX opset-29 `MatMul`
-and verified portable `pkg.gguf::MulMat` Q8_0 projections with FP32 activations
-and outputs. The packed projection uses HIPRTC and consumes the original GGUF
-blocks directly from device memory. `PreparedDeviceInvocation::upload_input`
+and verified portable `pkg.gguf::MulMat` and `pkg.gguf::GetRows` Q8_0 calls.
+The packed kernels use HIPRTC and read original GGUF blocks from device
+memory. Axis-zero GetRows accepts INT32 or INT64 IDs and writes FP32 rows;
+only its index validation flag needs a host round trip with resident inputs.
+`PreparedDeviceInvocation::upload_input`
 can upload a runtime weight input once for repeated resident invocations.
 For a complete strict Device partition, immutable graph initializers are
 uploaded into provider-owned storage at compilation and are not invocation

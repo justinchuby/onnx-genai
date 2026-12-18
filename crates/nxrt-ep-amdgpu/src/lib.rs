@@ -13,6 +13,8 @@ mod migraphx;
 #[cfg(target_os = "linux")]
 mod provider;
 #[cfg(target_os = "linux")]
+mod q8_get_rows;
+#[cfg(target_os = "linux")]
 mod q8_projection;
 
 #[cfg(target_os = "linux")]
@@ -25,7 +27,38 @@ pub const ONNX_OPSET: u64 = 29;
 #[cfg(target_os = "linux")]
 #[doc(hidden)]
 pub fn is_stateless_kernel(kernel: &dyn nxrt_ep_api::Kernel) -> bool {
-    kernel.as_any().is::<matmul::MatMul>() || kernel.as_any().is::<q8_projection::Projection>()
+    kernel.as_any().is::<matmul::MatMul>()
+        || kernel.as_any().is::<q8_projection::Projection>()
+        || kernel.as_any().is::<q8_get_rows::GetRows>()
+}
+
+#[cfg(target_os = "linux")]
+enum PackedGeometry {
+    Projection(q8_projection::Q8Geometry),
+    GetRows(q8_get_rows::Geometry),
+}
+
+#[cfg(target_os = "linux")]
+impl PackedGeometry {
+    fn classify(
+        node: &nxrt_ir::Node,
+        opset: u64,
+        verified: Option<nxrt_ir::gguf_functions::VerifiedGgufOp>,
+    ) -> nxrt_ep_api::Result<Self> {
+        use nxrt_ir::gguf_functions::{VERSION, VerifiedGgufOp};
+        if opset == VERSION as u64
+            && matches!(node.inputs(), [Some(_), Some(_)])
+            && matches!(node.outputs(), [Some(_)])
+            && let Some(VerifiedGgufOp::PackedGetRows(spec)) = verified
+        {
+            return q8_get_rows::Geometry::from_spec(spec).map(Self::GetRows);
+        }
+        q8_projection::Q8Geometry::from_spec(node, opset, verified).map(Self::Projection)
+    }
+
+    fn from_node(node: &nxrt_ir::Node, opset: u64) -> nxrt_ep_api::Result<Self> {
+        Self::classify(node, opset, nxrt_ir::gguf_functions::parse_verified(node))
+    }
 }
 
 /// Classify a canonical portable function for the native plugin's ABI.
@@ -50,9 +83,9 @@ pub fn classify_packed_function(bytes: &[u8], opset: u64) -> u8 {
     node.set_domain(&function.domain);
     node.overload.clone_from(&function.overload);
     let verified = gguf_functions::parse_for_function(&node, &function);
-    if q8_projection::Q8Geometry::from_spec(&node, opset, verified).is_ok() {
-        gguf_functions::PACKED_MUL_MAT_TAG
-    } else {
-        0
+    match PackedGeometry::classify(&node, opset, verified) {
+        Ok(PackedGeometry::Projection(_)) => gguf_functions::PACKED_MUL_MAT_TAG,
+        Ok(PackedGeometry::GetRows(_)) => gguf_functions::PACKED_GET_ROWS_TAG,
+        Err(_) => 0,
     }
 }
