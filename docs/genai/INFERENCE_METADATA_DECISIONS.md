@@ -278,9 +278,11 @@ mutating core `v1` or recreating a linear minor-version staircase:
      An older reader refuses a higher minor version before `serde` rather than
      failing with a misleading `unknown field` error.
    - Prefer Tiers 2–4 below so new capabilities require **no core version bump**.
-2. **Reverse-DNS `extensions` (`InferenceMetadata.extensions` & `WorkflowComponent.extensions`)**:
-   - Keyed by reverse-DNS identifier (`org.onnx.*`, `com.<vendor>.*`, at least
-     two dot-separated lowercase segments).
+2. **Namespaced `extensions` (`InferenceMetadata.extensions` & `WorkflowComponent.extensions`)**:
+   - Use `pkg.nxrt.<feature>` for NXRT-owned contracts and an owned namespace
+     such as `com.<vendor>.<feature>` for third-party contracts. Identifiers
+     have at least two dot-separated segments. Each starts with a lowercase
+     ASCII letter and may also contain digits, hyphens, and underscores.
    - Every entry explicitly declares `version`, `requirement: required | ignorable`,
      and an optional `config` map.
    - `requirement: required` fails closed unless the reader explicitly admits
@@ -301,8 +303,8 @@ mutating core `v1` or recreating a linear minor-version staircase:
    - `StateGroupProperties::Extension { identity, version, config }` and
      `SpeculativeProposalExecution::Extension { identity, version, config }`
      let future state mechanisms or speculative proposal schemes evolve under
-     reverse-DNS identifiers while keeping built-in variants strictly typed and
-     failing closed unless admitted.
+     the same namespace convention while keeping built-in variants strictly
+     typed and failing closed unless admitted.
 
 | `requirement` | Reader behavior when `(id, version)` or profile is unknown | Included in `semantic_identity`? |
 | --- | --- | --- |

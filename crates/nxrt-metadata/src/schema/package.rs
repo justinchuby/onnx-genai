@@ -8,10 +8,10 @@
 use super::*;
 use std::collections::BTreeSet;
 
-/// Reverse-DNS extension identifier regex pattern matching `is_valid_extension_id`.
+/// Namespaced extension identifier regex pattern matching `is_valid_extension_id`.
 pub(super) const EXTENSION_ID_PATTERN: &str = r"^[a-z][a-z0-9_-]*(\.[a-z][a-z0-9_-]*)+$";
 
-/// Deserialize a reverse-DNS extension map while rejecting duplicate keys so a
+/// Deserialize a namespaced extension map while rejecting duplicate keys so a
 /// later `ignorable` entry can never silently overwrite an earlier `required` entry.
 pub(super) fn deserialize_extension_map<'de, D>(
     deserializer: D,
@@ -25,7 +25,7 @@ where
         type Value = BTreeMap<String, MetadataExtension>;
 
         fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            formatter.write_str("a map of unique reverse-DNS extension identifiers")
+            formatter.write_str("a map of unique namespaced extension identifiers")
         }
 
         fn visit_map<A>(self, mut access: A) -> Result<Self::Value, A::Error>
@@ -36,7 +36,7 @@ where
             while let Some((key, value)) = access.next_entry::<String, MetadataExtension>()? {
                 if map.contains_key(&key) {
                     return Err(serde::de::Error::custom(format!(
-                        "duplicate extension identifier '{key}'; declare each reverse-DNS \
+                        "duplicate extension identifier '{key}'; declare each namespaced \
                          extension at most once"
                     )));
                 }
@@ -59,7 +59,7 @@ pub enum ExtensionRequirement {
     Ignorable,
 }
 
-/// One reverse-DNS, versioned, requirement-explicit metadata extension.
+/// One namespaced, versioned, requirement-explicit metadata extension.
 ///
 /// Extensions allow domain profiles, experimental techniques, and accelerator
 /// hints to evolve independently of core `v1` without bumping a linear minor
@@ -1134,11 +1134,11 @@ pub enum SpeculativeProposalExecution {
         /// Parent-pointer or ancestor-mask topology over `candidate_tokens`.
         topology: CandidateTreeTopology,
     },
-    /// Forward-compatible reverse-DNS speculative execution contract for future
+    /// Forward-compatible namespaced speculative execution contract for future
     /// proposal schemes without modifying the core `v1` enum. Fails closed
     /// unless the runtime explicitly admits `(identity, version)`.
     Extension {
-        /// Reverse-DNS extension identifier (e.g. `org.onnx.genai.medusa`).
+        /// Namespaced extension identifier (e.g. `pkg.nxrt.medusa`).
         #[schemars(
             length(min = 3),
             regex(pattern = r"^[a-z][a-z0-9_-]*(\.[a-z][a-z0-9_-]*)+$")

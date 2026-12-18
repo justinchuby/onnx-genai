@@ -128,7 +128,7 @@ pub enum PackageExecutionError {
         /// Exact DFlash contract version declared by the package.
         version: String,
     },
-    /// Package declares a reverse-DNS speculative proposal execution extension
+    /// Package declares a namespaced speculative proposal execution extension
     /// this runtime does not implement.
     #[error(
         "package declares speculative proposal execution extension '{identity}@{version}', \

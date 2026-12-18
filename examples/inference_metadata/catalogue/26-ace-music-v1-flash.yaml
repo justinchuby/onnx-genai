@@ -30,7 +30,7 @@ package:
       version: "1.0"
       component: token_policy
 extensions:
-  org.onnx.genai.dspark-block:
+  pkg.nxrt.dspark-block:
     version: "1"
     requirement: ignorable
     config:

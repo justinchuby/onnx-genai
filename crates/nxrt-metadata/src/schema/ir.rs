@@ -1111,7 +1111,7 @@ pub struct WorkflowComponent {
     /// fact a scheduler needs before it may coalesce work.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub batch_capacity: Option<ComponentBatchCapacity>,
-    /// Reverse-DNS, versioned per-component extensions (e.g. accelerator hints
+    /// Namespaced, versioned per-component extensions (e.g. accelerator hints
     /// or domain-specific component contracts) with explicit `required` vs.
     /// `ignorable` admission.
     #[serde(
@@ -1922,11 +1922,11 @@ pub enum StateGroupProperties {
         #[serde(default)]
         sink_tokens: usize,
     },
-    /// Forward-compatible reverse-DNS state-group properties for future
+    /// Forward-compatible namespaced state-group properties for future
     /// attention or recurrent state mechanisms without mutating core `v1`.
     /// Fails closed unless the runtime explicitly admits `(identity, version)`.
     Extension {
-        /// Reverse-DNS extension identifier (e.g. `org.onnx.genai.ring-kv`).
+        /// Namespaced extension identifier (e.g. `pkg.nxrt.ring-kv`).
         #[schemars(
             length(min = 3),
             regex(pattern = r"^[a-z][a-z0-9_-]*(\.[a-z][a-z0-9_-]*)+$")
