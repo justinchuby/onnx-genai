@@ -52,6 +52,14 @@ sm_80+ batches of at least `max(64, groups)` routes are bucketed by expert on
 the device and projected as expert-grouped tensor-core tiles with the same
 per-element arithmetic.
 
+On Windows Arm64, the CPU `PackedGroupedMatMul` integer path can dispatch rows
+in expert order for parallel prefill of at least 128 tokens and 64 output
+channels. This requires repeated experts and enough live routes to split across
+workers. Only row descriptors are reordered: the packed bank and quantized
+activations are borrowed, and each result is written to its original route
+slot without changing its dot arithmetic. Skipped routes stay zero. Short
+batches, other platforms and the default `float32` arithmetic are unchanged.
+
 For example, a CPU packed MatMul with Q4_0 weights uses:
 
 ```text
