@@ -436,6 +436,19 @@ fn is_full_precision_float(dtype: DataType) -> bool {
     matches!(dtype, DataType::Float32 | DataType::Float64)
 }
 
+fn can_lower_gelu_bias(graph: &Graph, x: ValueId, bias: ValueId) -> bool {
+    let (x, bias) = (graph.value(x), graph.value(bias));
+    if !is_full_precision_float(x.dtype()) || bias.dtype() != x.dtype() {
+        return false;
+    }
+    // Contrib bias is a vector over the last axis, not arbitrary ONNX Add
+    // broadcasting. Require proof the Add will compute that same geometry.
+    matches!(
+        (x.tensor_shape().and_then(|shape| shape.last()), bias.tensor_shape().map(|shape| shape.as_slice())),
+        (Some(width), Some([bias_width])) if width == bias_width
+    )
+}
+
 fn is_standard_compute_float(dtype: DataType) -> bool {
     matches!(
         dtype,
@@ -618,10 +631,9 @@ fn lower_fast_gelu(
     };
 
     if let Some(b) = bias {
-        let x_dtype = graph.value(x).dtype();
         // Legacy biased FastGelu accumulates `X + bias` in FP32 before GELU;
         // splitting into `Add(narrow) + Gelu(narrow)` loses precision on FP16/BF16.
-        if !is_full_precision_float(x_dtype) || graph.value(b).dtype() != x_dtype {
+        if !can_lower_gelu_bias(graph, x, b) {
             return false;
         }
     }
@@ -667,10 +679,9 @@ fn lower_bias_gelu(
         return false;
     };
     let (x, bias, y) = (*x, *bias, *y);
-    let x_dtype = graph.value(x).dtype();
     // Legacy BiasGelu accumulates `X + bias` in FP32 before GELU; only lower
     // full-precision float tensors so FP16/BF16 intermediate precision is preserved.
-    if !is_full_precision_float(x_dtype) || graph.value(bias).dtype() != x_dtype {
+    if !can_lower_gelu_bias(graph, x, bias) {
         return false;
     }
     let name = node.name.clone();
@@ -2581,6 +2592,41 @@ mod tests {
             }
             assert_eq!(producer(unscaled).op_type, "MatMul");
             assert_eq!(producer(unscaled).inputs(), &[Some(a), Some(b)]);
+        }
+    }
+
+    #[test]
+    fn biased_gelu_lowering_requires_a_proven_last_axis_vector() {
+        for op in ["BiasGelu", "FastGelu"] {
+            for (bias_shape, lowers) in [
+                (static_shape([4]), true),
+                (static_shape([1]), false),
+                (static_shape([2, 1]), false),
+            ] {
+                let mut graph = Graph::new();
+                graph.set_opset_import("", 20);
+                graph.set_opset_import(MICROSOFT_DOMAIN, 1);
+                let x = graph.create_named_value("x", DataType::Float32, static_shape([2, 4]));
+                let bias = graph.create_named_value("bias", DataType::Float32, bias_shape);
+                let y = graph.create_named_value("y", DataType::Float32, static_shape([2, 4]));
+                graph.add_input(x);
+                graph.add_input(bias);
+                graph.add_output(y);
+                graph.insert_node(contrib_node(
+                    op,
+                    vec![Some(x), Some(bias)],
+                    vec![Some(y)],
+                    HashMap::new(),
+                ));
+                run(&mut graph);
+                assert_eq!(
+                    count_domain(&graph, MICROSOFT_DOMAIN),
+                    usize::from(!lowers),
+                    "{op} with bias {:?}",
+                    graph.value(bias).tensor_shape()
+                );
+                graph.validate().unwrap();
+            }
         }
     }
 
