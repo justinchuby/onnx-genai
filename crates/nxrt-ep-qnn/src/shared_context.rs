@@ -18,30 +18,31 @@ use crate::config::{GpuPerformanceHint, GpuPrecision, HtpPrecision, QnnBackendKi
 use crate::error::{QnnError, Result};
 use crate::ffi::{
     QNN_BLOCKWISE_EXPANSION_BITWIDTH_SCALE_STORAGE_8, QNN_CONTEXT_CONFIG_OPTION_CUSTOM,
-    QNN_DEFINITION_DEFINED, QNN_GPU_CONTEXT_CONFIG_OPTION_KERNEL_REPO_DIR,
-    QNN_GPU_CONTEXT_CONFIG_OPTION_PERF_HINT, QNN_GPU_CONTEXT_PERF_HINT_HIGH,
-    QNN_GPU_CONTEXT_PERF_HINT_LOW, QNN_GPU_CONTEXT_PERF_HINT_NORMAL, QNN_GPU_PRECISION_FP16,
-    QNN_GPU_PRECISION_FP32, QNN_GPU_PRECISION_HYBRID, QNN_GPU_PRECISION_USER_PROVIDED,
-    QNN_GRAPH_CONFIG_OPTION_CUSTOM, QNN_PRECISION_FLOAT16,
-    QNN_QUANTIZATION_ENCODING_AXIS_SCALE_OFFSET, QNN_QUANTIZATION_ENCODING_BLOCK,
-    QNN_QUANTIZATION_ENCODING_BLOCKWISE_EXPANSION, QNN_QUANTIZATION_ENCODING_BW_AXIS_SCALE_OFFSET,
+    QNN_DATATYPE_SFIXED_POINT_8, QNN_DEFINITION_DEFINED,
+    QNN_GPU_CONTEXT_CONFIG_OPTION_KERNEL_REPO_DIR, QNN_GPU_CONTEXT_CONFIG_OPTION_PERF_HINT,
+    QNN_GPU_CONTEXT_PERF_HINT_HIGH, QNN_GPU_CONTEXT_PERF_HINT_LOW,
+    QNN_GPU_CONTEXT_PERF_HINT_NORMAL, QNN_GPU_PRECISION_FP16, QNN_GPU_PRECISION_FP32,
+    QNN_GPU_PRECISION_HYBRID, QNN_GPU_PRECISION_USER_PROVIDED, QNN_GRAPH_CONFIG_OPTION_CUSTOM,
+    QNN_PRECISION_FLOAT16, QNN_QUANTIZATION_ENCODING_AXIS_SCALE_OFFSET,
+    QNN_QUANTIZATION_ENCODING_BLOCK, QNN_QUANTIZATION_ENCODING_BLOCKWISE_EXPANSION,
+    QNN_QUANTIZATION_ENCODING_BW_AXIS_SCALE_OFFSET, QNN_QUANTIZATION_ENCODING_BW_FLOAT_BLOCK,
     QNN_QUANTIZATION_ENCODING_BW_SCALE_OFFSET, QNN_QUANTIZATION_ENCODING_SCALE_OFFSET, QNN_SUCCESS,
     QNN_TENSOR_DATA_FORMAT_DENSE, QNN_TENSOR_TYPE_STATIC, QNN_TENSOR_VERSION_1,
     QNN_TENSORMEMTYPE_RAW, Qnn_AxisScaleOffset_t, Qnn_BlockEncoding_t, Qnn_BlockwiseExpansion_t,
-    Qnn_BlockwiseExpansion_t__bindgen_ty_1, Qnn_BwAxisScaleOffset_t, Qnn_BwScaleOffset_t,
-    Qnn_ClientBuffer_t, Qnn_ContextBinarySize_t, Qnn_ContextHandle_t, Qnn_DataType_t,
-    Qnn_GraphHandle_t, Qnn_QuantizeParams_t, Qnn_QuantizeParams_t__bindgen_ty_1, Qnn_ScaleOffset_t,
-    Qnn_Tensor_t, Qnn_Tensor_t__bindgen_ty_1, Qnn_TensorType_t, Qnn_TensorV1_t,
-    Qnn_TensorV1_t__bindgen_ty_1, QnnContext_Config_t, QnnContext_Config_t__bindgen_ty_1,
-    QnnGpuContext_CustomConfig_t, QnnGpuContext_CustomConfig_t__bindgen_ty_1,
-    QnnGpuGraph_CustomConfig_t, QnnGraph_Config_t, QnnGraph_Config_t__bindgen_ty_1,
-    QnnHtpContext_CustomConfig_t, QnnHtpGraph_CustomConfig_t, htp_context_io_mem_estimation,
-    htp_context_share_resources, htp_context_weight_sharing, htp_graph_advanced_activation_fusion,
-    htp_graph_enable_cached_weights, htp_graph_enable_dlbc, htp_graph_enable_dlbc_weights,
-    htp_graph_enable_slc_allocator, htp_graph_enable_vtcm_retention, htp_graph_num_hvx_threads,
-    htp_graph_optimization_level, htp_graph_precision, htp_graph_vtcm_size_mb,
-    htp_graph_weights_packing, qnn_client_buffer_null, qnn_dtype_storage_bytes,
-    qnn_quantize_params_undefined, qnn_tensor_id,
+    Qnn_BlockwiseExpansion_t__bindgen_ty_1, Qnn_BwAxisScaleOffset_t, Qnn_BwFloatBlockEncoding_t,
+    Qnn_BwScaleOffset_t, Qnn_ClientBuffer_t, Qnn_ContextBinarySize_t, Qnn_ContextHandle_t,
+    Qnn_DataType_t, Qnn_FloatScaleOffset_t, Qnn_GraphHandle_t, Qnn_QuantizeParams_t,
+    Qnn_QuantizeParams_t__bindgen_ty_1, Qnn_ScaleOffset_t, Qnn_Tensor_t,
+    Qnn_Tensor_t__bindgen_ty_1, Qnn_TensorType_t, Qnn_TensorV1_t, Qnn_TensorV1_t__bindgen_ty_1,
+    QnnContext_Config_t, QnnContext_Config_t__bindgen_ty_1, QnnGpuContext_CustomConfig_t,
+    QnnGpuContext_CustomConfig_t__bindgen_ty_1, QnnGpuGraph_CustomConfig_t, QnnGraph_Config_t,
+    QnnGraph_Config_t__bindgen_ty_1, QnnHtpContext_CustomConfig_t, QnnHtpGraph_CustomConfig_t,
+    htp_context_io_mem_estimation, htp_context_share_resources, htp_context_weight_sharing,
+    htp_graph_advanced_activation_fusion, htp_graph_enable_cached_weights, htp_graph_enable_dlbc,
+    htp_graph_enable_dlbc_weights, htp_graph_enable_slc_allocator, htp_graph_enable_vtcm_retention,
+    htp_graph_num_hvx_threads, htp_graph_optimization_level, htp_graph_precision,
+    htp_graph_vtcm_size_mb, htp_graph_weights_packing, qnn_client_buffer_null,
+    qnn_dtype_storage_bytes, qnn_quantize_params_undefined, qnn_tensor_id,
 };
 use crate::runtime::{ContextBinaryMetadata, QnnRuntime};
 
@@ -133,6 +134,11 @@ pub enum QuantEncoding {
         num_blocks_per_axis: u32,
         block_scale_bitwidth: u32,
         block_scales_u8: Vec<u8>,
+    },
+    /// Signed 8-bit block MatMul weights. The affine table is output-major `[N, K / block]`.
+    BwFloatBlock {
+        block_size: [u32; 4],
+        scale_offsets: Vec<(f32, f32)>,
     },
 }
 
@@ -227,6 +233,20 @@ impl QuantEncoding {
                 h.update((block_scales_u8.len() as u64).to_le_bytes());
                 h.update(block_scales_u8);
             }
+            Self::BwFloatBlock {
+                block_size,
+                scale_offsets,
+            } => {
+                h.update([7u8]);
+                for &size in block_size {
+                    h.update(size.to_le_bytes());
+                }
+                h.update((scale_offsets.len() as u64).to_le_bytes());
+                for &(scale, offset) in scale_offsets {
+                    h.update(scale.to_le_bytes());
+                    h.update(offset.to_le_bytes());
+                }
+            }
         }
     }
 }
@@ -301,6 +321,10 @@ enum OwnedQuantStorage {
         entries: Box<[Qnn_ScaleOffset_t]>,
         block_scales: Box<[u8]>,
         struct_box: Box<Qnn_BlockwiseExpansion_t>,
+    },
+    BwFloatBlock {
+        block_size: Box<[u32; 4]>,
+        entries: Box<[Qnn_FloatScaleOffset_t]>,
     },
 }
 
@@ -396,6 +420,53 @@ impl OwnedQnnTensor {
                     entries,
                     block_scales,
                     struct_box,
+                }
+            }
+            QuantEncoding::BwFloatBlock {
+                block_size,
+                scale_offsets,
+            } => {
+                let expected_bytes = match (dims, *block_size) {
+                    ([1, 1, k, n], [1, 1, block, 1])
+                        if block > 0
+                            && block.is_multiple_of(4)
+                            && *k > 0
+                            && *n > 0
+                            && k.is_multiple_of(block)
+                            && (k / block).checked_mul(*n).map(|count| count as usize)
+                                == Some(scale_offsets.len()) =>
+                    {
+                        k.checked_mul(*n).map(|count| count as usize)
+                    }
+                    _ => None,
+                };
+                if tensor_type != QNN_TENSOR_TYPE_STATIC
+                    || data_type != QNN_DATATYPE_SFIXED_POINT_8
+                    || expected_bytes.is_none()
+                    || static_bytes.is_some_and(|bytes| Some(bytes.len()) != expected_bytes)
+                    || scale_offsets.iter().any(|&(scale, offset)| {
+                        !scale.is_finite() || scale <= 0.0 || !offset.is_finite()
+                    })
+                {
+                    return Err(QnnError::InvalidConfig {
+                        field: "tensor.quantization",
+                        reason: format!(
+                            "tensor '{name}': BW_FLOAT_BLOCK requires static SFIXED8 [1, 1, K, N] \
+                             weights, complete K blocks with width divisible by 4, K * N coefficient \
+                             bytes, and N * (K / block) finite affine entries with positive scales; \
+                             got tensor_type={tensor_type}, dtype=0x{data_type:04x}, dims={dims:?}, \
+                             block_size={block_size:?}, entries={}, client_bytes={:?}",
+                            scale_offsets.len(),
+                            static_bytes.map(<[u8]>::len),
+                        ),
+                    });
+                }
+                OwnedQuantStorage::BwFloatBlock {
+                    block_size: Box::new(*block_size),
+                    entries: scale_offsets
+                        .iter()
+                        .map(|&(scale, offset)| Qnn_FloatScaleOffset_t { scale, offset })
+                        .collect(),
                 }
             }
         };
@@ -517,6 +588,20 @@ impl OwnedQnnTensor {
                     },
                 }
             }
+            OwnedQuantStorage::BwFloatBlock {
+                block_size,
+                entries,
+            } => Qnn_QuantizeParams_t {
+                encodingDefinition: QNN_DEFINITION_DEFINED,
+                quantizationEncoding: QNN_QUANTIZATION_ENCODING_BW_FLOAT_BLOCK,
+                __bindgen_anon_1: Qnn_QuantizeParams_t__bindgen_ty_1 {
+                    bwFloatBlockEncoding: Qnn_BwFloatBlockEncoding_t {
+                        bitwidth: 8,
+                        blockSize: block_size.as_mut_ptr(),
+                        floatScaleOffset: entries.as_mut_ptr(),
+                    },
+                },
+            },
         };
 
         let client_buf = match &mut self.static_bytes {

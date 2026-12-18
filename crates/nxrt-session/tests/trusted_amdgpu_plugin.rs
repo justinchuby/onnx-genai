@@ -6,6 +6,7 @@ use nxrt_ep_api::abi::{
 };
 use nxrt_ir::{DataType, DeviceType, Graph, Node, NodeId, static_shape};
 use nxrt_session::{DevicePreference, InferenceSession, SessionBuilder, SessionError, Tensor};
+use prost::Message;
 
 fn matmul_graph(dtype: DataType, opset: u64) -> Graph {
     let mut graph = Graph::new();
@@ -131,5 +132,173 @@ fn standard_opset_conversion_routes_legacy_matmul_to_the_rocm_plugin()
             .build(),
         Err(SessionError::OpsetConversion { diagnostics }) if diagnostics.contains("unsupported after conversion")
     ));
+    Ok(())
+}
+
+const Q8_ROWS: usize = 3;
+const Q8_WIDTH: usize = 13;
+const Q8_DEPTH: usize = 64;
+
+fn packed_projection_model(tamper: bool, packed_bytes: usize) -> Vec<u8> {
+    use nxrt_ir::dequantize_packed::Format;
+    use nxrt_ir::gguf_functions;
+    use nxrt_ir::onnx::{
+        GraphProto, ModelProto, NodeProto, OperatorSetIdProto, TensorShapeProto, TypeProto,
+        ValueInfoProto, tensor_shape_proto, type_proto,
+    };
+
+    let value = |name: &str, dtype: DataType, shape: &[usize]| ValueInfoProto {
+        name: name.into(),
+        r#type: Some(TypeProto {
+            value: Some(type_proto::Value::TensorType(type_proto::Tensor {
+                elem_type: dtype.to_onnx(),
+                shape: Some(TensorShapeProto {
+                    dim: shape
+                        .iter()
+                        .map(|&axis| tensor_shape_proto::Dimension {
+                            value: Some(tensor_shape_proto::dimension::Value::DimValue(
+                                axis as i64,
+                            )),
+                            ..Default::default()
+                        })
+                        .collect(),
+                }),
+            })),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let mut function =
+        gguf_functions::packed_mul_mat(Format::Q8_0, Q8_WIDTH as i64, Q8_DEPTH as i64)
+            .expect("canonical Q8_0 function");
+    if tamper {
+        // The name and overload still match, but the body is no longer canonical.
+        function.node.last_mut().unwrap().input.swap(0, 1);
+    }
+    let call = NodeProto {
+        domain: function.domain.clone(),
+        op_type: function.name.clone(),
+        overload: function.overload.clone(),
+        input: vec!["x".into(), "packed_weight".into()],
+        output: vec!["y".into()],
+        ..Default::default()
+    };
+    ModelProto {
+        ir_version: 12,
+        opset_import: vec![
+            OperatorSetIdProto {
+                domain: String::new(),
+                version: 29,
+            },
+            OperatorSetIdProto {
+                domain: gguf_functions::DOMAIN.into(),
+                version: gguf_functions::VERSION,
+            },
+        ],
+        graph: Some(GraphProto {
+            name: "packed_projection".into(),
+            input: vec![
+                value("x", DataType::Float32, &[Q8_ROWS, Q8_DEPTH]),
+                value("packed_weight", DataType::Uint8, &[packed_bytes]),
+            ],
+            output: vec![value("y", DataType::Float32, &[Q8_ROWS, Q8_WIDTH])],
+            node: vec![call],
+            ..Default::default()
+        }),
+        functions: vec![function],
+        ..Default::default()
+    }
+    .encode_to_vec()
+}
+
+#[test]
+#[ignore = "requires ROCm/HIPRTC and the AMD GPU plugin cdylib built in the same Cargo profile"]
+fn verified_q8_projection_reuses_packed_device_weights() -> Result<(), Box<dyn std::error::Error>> {
+    use nxrt_ir::dequantize_packed::Format;
+
+    let (block_width, block_bytes) = Format::Q8_0.block();
+    let blocks = Q8_DEPTH / block_width;
+    let packed_bytes = Q8_WIDTH * blocks * block_bytes;
+    let build = |tamper, bytes| {
+        InferenceSession::builder()
+            .model_bytes(packed_projection_model(tamper, bytes))
+            .device(DevicePreference::Explicit {
+                device_type: DeviceType::Rocm,
+                index: 0,
+            })
+            .option("optimization", "none")
+            .option("opset_conversion", "none")
+            .build()
+            .map_err(Box::new)
+    };
+    let session = build(false, packed_bytes)?;
+    assert!(session.execution_provider_fallback_report().is_none());
+    let node = session.graph().nodes().values().next().unwrap();
+    assert_eq!(node.op_type, PLUGIN_FUSED_OP);
+    let artifact = node.runtime_artifact::<PluginPartitionArtifact>().unwrap();
+    assert_eq!(artifact.shape_graph().opset_import(""), Some(29));
+    let source = artifact.shape_graph().nodes().values().next().unwrap();
+    assert_eq!(source.domain(), nxrt_ir::gguf_functions::DOMAIN);
+    assert_eq!(source.op_type, nxrt_ir::gguf_functions::PACKED_MUL_MAT);
+    let kernel = artifact.kernel();
+    assert_eq!(kernel.registered_device_ordinal(), Some(0));
+    let invoke = kernel.prepare_device_invocation(&[PluginOutputDisposition::Host])?;
+
+    let qcode = |col, block, lane| ((col + 3 * block + lane) % 17) as i8 - 8;
+    let mut packed = Vec::with_capacity(packed_bytes);
+    for column in 0..Q8_WIDTH {
+        for block in 0..blocks {
+            let scale = if block == 0 { 0x3800_u16 } else { 0xbc00_u16 };
+            packed.extend(scale.to_le_bytes());
+            packed.extend((0..block_width).map(|lane| qcode(column, block, lane) as u8));
+        }
+    }
+    assert!(
+        invoke
+            .upload_input(1, &packed[..packed.len() - 1], None)
+            .is_err()
+    );
+    let weights = invoke.upload_input(1, &packed, None)?;
+
+    for shift in [0, 2] {
+        let activation: Vec<f32> = (0..Q8_ROWS * Q8_DEPTH)
+            .map(|i| ((i + shift) % 9) as f32 - 4.)
+            .collect();
+        let mut expected = Vec::with_capacity(Q8_ROWS * Q8_WIDTH);
+        for row in activation.chunks_exact(Q8_DEPTH) {
+            for col in 0..Q8_WIDTH {
+                let value: f32 = row
+                    .iter()
+                    .enumerate()
+                    .map(|(i, x)| {
+                        let block = i / block_width;
+                        let scale = if block == 0 { 0.5 } else { -1. };
+                        x * scale * f32::from(qcode(col, block, i % block_width))
+                    })
+                    .sum();
+                expected.extend(value.to_ne_bytes());
+            }
+        }
+        let activation = Tensor::from_f32(&[Q8_ROWS, Q8_DEPTH], &activation)?;
+        let outputs = invoke.run(
+            vec![
+                PluginDeviceInput::Host(activation.as_bytes()),
+                PluginDeviceInput::Resident(&weights),
+            ],
+            None,
+        )?;
+        let [PluginDeviceOutput::Host(actual)] = outputs.as_slice() else {
+            panic!("expected exactly one explicit FP32 readback");
+        };
+        assert_eq!(*actual, expected);
+    }
+    assert!(
+        build(true, packed_bytes).is_err(),
+        "noncanonical function must not be claimed"
+    );
+    assert!(
+        build(false, packed_bytes - 1).is_err(),
+        "truncated packed weights must be rejected"
+    );
     Ok(())
 }

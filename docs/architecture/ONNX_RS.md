@@ -899,6 +899,12 @@ pub trait OpAdapter: Send + Sync {
     fn target_version(&self) -> u32;
     /// Convert: may rewrite the node, add helper nodes, or change attributes.
     fn adapt(&self, node: &Node, graph: &mut Graph) -> Result<AdaptResult, ConvertError>;
+    /// Optional final-opset context for decompositions with versioned helpers.
+    fn adapt_for_target(
+        &self, node: &Node, graph: &mut Graph, target: u32,
+    ) -> Result<AdaptResult, ConvertError> {
+        self.adapt(node, graph)
+    }
 }
 
 pub enum AdaptResult {
@@ -965,6 +971,9 @@ the body explicitly. Legacy Cast string `to` names are translated to the
 integer tensor enum. BatchNormalization and Dropout at opset 6 require
 explicit inference `is_test=1` (or another nonzero value); omitted means
 training and is rejected rather than silently changing to inference.
+Legacy `Softmax`, `LogSoftmax`, and `Hardmax` rewrites that flatten the input
+restore literal zero extents with `Reshape` at opset 14 and newer. At opset 13
+these rewrites require a statically nonempty input shape.
 Later legacy BatchNormalization forms with running statistics use the integer
 `training_mode` attribute and keep their statistic output positions at opset 14
 and newer; live saved statistics cannot be represented and reject conversion.

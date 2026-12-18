@@ -127,6 +127,27 @@ impl Q8Format {
         }
     }
 
+    /// Pipelined tensor-core entry (`q8g_k` in `q8_projection.cu`) with the
+    /// same argument list as [`Self::mma_entry`], for `mi` 16-row fragments
+    /// per warp (a CTA covers `32 * mi` rows); q8_k formats only.
+    fn pipelined_entry(self, mi: usize) -> Option<&'static str> {
+        Some(match (self, mi) {
+            (Self::Q4K, 4) => "q8g_q4_k_m4",
+            (Self::Q5K, 4) => "q8g_q5_k_m4",
+            (Self::Q6K, 4) => "q8g_q6_k_m4",
+            (Self::Q4K, 2) => "q8g_q4_k_m2",
+            (Self::Q5K, 2) => "q8g_q5_k_m2",
+            (Self::Q6K, 2) => "q8g_q6_k_m2",
+            _ => return None,
+        })
+    }
+
+    /// Byte alignment the pipelined tiles' 16-byte weight loads need; Q6_K
+    /// super-blocks (210 bytes) are read with 2-byte loads.
+    fn pipelined_alignment(self) -> usize {
+        if self == Self::Q6K { 2 } else { 16 }
+    }
+
     /// Expert-grouped tensor-core entry; every format shares one argument
     /// list (`bsums` is unused by the q8_0 family).
     fn grouped_entry(self) -> &'static str {
@@ -170,7 +191,39 @@ const GEMM_THREADS: u32 = 128;
 /// Output columns per tensor-core CTA (`Q8M_TN`); its rows equal
 /// `GEMM_TILE_ROWS` (`Q8M_TM`) and it also runs `GEMM_THREADS` threads.
 const MMA_TILE_COLS: usize = 64;
+/// Pipelined tensor-core tiles (`Q8G_*` in `q8_projection.cu`): columns per
+/// CTA, threads, and the shared-memory row pitch of one 128-value K step.
+const PIPELINED_TILE_COLS: usize = 128;
+const PIPELINED_THREADS: u32 = 256;
+const PIPELINED_PITCH: usize = 144;
 const MAX_GRID_Y: usize = 65_535;
+
+#[cfg(test)]
+thread_local! {
+    /// Test override of the tile choice: 0 selects the legacy tensor-core
+    /// tiles, 2 or 4 the pipelined tiles with that many fragments per warp.
+    static FORCE_TILE_MI: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// Fragments per warp (`MI`) of the pipelined tiles for this projection, or
+/// `None` for the legacy tiles. Tall tiles (128 rows) halve the weight decode
+/// per output, so they are used whenever they still give every SM two CTAs.
+fn pipelined_mi(runtime: &CudaRuntime, p: &Q8Projection) -> Option<usize> {
+    if p.format.pipelined_entry(4).is_none()
+        || !p
+            .packed
+            .is_multiple_of(p.format.pipelined_alignment() as u64)
+    {
+        return None;
+    }
+    #[cfg(test)]
+    if let Some(forced) = FORCE_TILE_MI.with(std::cell::Cell::get) {
+        return (forced != 0).then_some(forced);
+    }
+    let sms = runtime.capabilities().multiprocessor_count() as usize;
+    let tall = p.rows.div_ceil(128) * p.n.div_ceil(PIPELINED_TILE_COLS);
+    Some(if tall >= 2 * sms { 4 } else { 2 })
+}
 
 /// Whether CUDA's `BlockQuantizedMatMul` implements `arithmetic` for the GGUF
 /// projection format `name`. This is CUDA's predicate for the shared
@@ -687,13 +740,58 @@ pub(super) fn launch(runtime: &CudaRuntime, p: &Q8Projection) -> Result<()> {
     )?;
     let (codes, scales, bsums) = (planes.codes, planes.scales, planes.bsums);
 
-    let entry = match (tiled, p.tensor_cores) {
-        (true, true) => p.format.mma_entry(),
-        (true, false) => p.format.gemm_entry(),
-        (false, _) => p.format.project_entry(),
+    // A pipelined tile that does not fit the device's shared-memory budget
+    // degrades to the shorter tile, then to the legacy tensor-core tiles.
+    let mut chosen = None;
+    if tiled && p.tensor_cores {
+        let preferred = pipelined_mi(runtime, p);
+        for mi in [preferred, preferred.filter(|&mi| mi > 2).map(|_| 2)]
+            .into_iter()
+            .flatten()
+        {
+            let entry = p
+                .format
+                .pipelined_entry(mi)
+                .expect("pipelined_mi admits only q8_k formats");
+            let function = runtime.nvrtc_function(MODULE, SOURCE, entry)?;
+            let bytes = ((2 * 32 * mi + PIPELINED_TILE_COLS) * PIPELINED_PITCH) as u32;
+            if runtime
+                .configure_dynamic_shared_memory(&function, bytes)
+                .is_ok()
+            {
+                chosen = Some((mi, entry, function, bytes));
+                break;
+            }
+        }
+    }
+    let mut shared_mem_bytes = 0u32;
+    let mut pipelined = None;
+    let (entry, project) = match chosen {
+        Some((mi, entry, function, bytes)) => {
+            shared_mem_bytes = bytes;
+            pipelined = Some(mi);
+            (entry, function)
+        }
+        None => {
+            let entry = match (tiled, p.tensor_cores) {
+                (true, true) => p.format.mma_entry(),
+                (true, false) => p.format.gemm_entry(),
+                (false, _) => p.format.project_entry(),
+            };
+            (entry, runtime.nvrtc_function(MODULE, SOURCE, entry)?)
+        }
     };
-    let project = runtime.nvrtc_function(MODULE, SOURCE, entry)?;
-    let (grid, block) = if tiled {
+    let (grid, block) = if let Some(mi) = pipelined {
+        let tile_rows = 32 * mi;
+        let grid_x = u32::try_from(p.n.div_ceil(PIPELINED_TILE_COLS)).map_err(|_| {
+            EpError::KernelFailed(format!(
+                "integer activation projection N={} exceeds CUDA gridDim.x; split the projection",
+                p.n
+            ))
+        })?;
+        let grid_y = u32::try_from(p.rows.div_ceil(tile_rows)).expect("checked grid_y fits u32");
+        ((grid_x, grid_y, 1), PIPELINED_THREADS)
+    } else if tiled {
         let tile_cols = if p.tensor_cores {
             MMA_TILE_COLS
         } else {
@@ -736,7 +834,7 @@ pub(super) fn launch(runtime: &CudaRuntime, p: &Q8Projection) -> Result<()> {
         builder.launch(LaunchConfig {
             grid_dim: grid,
             block_dim: (block, 1, 1),
-            shared_mem_bytes: 0,
+            shared_mem_bytes,
         })
     }
     .map_err(|error| driver_err(&format!("launch {entry}"), error))?;
@@ -931,16 +1029,22 @@ mod tests {
                 "{format:?}: dp4a tiles differ from the row kernel"
             );
             if tensor_cores {
-                let mma_tiles = run(rows, 0, true);
-                assert!(
-                    mma_tiles == rows_kernel,
-                    "{format:?}: tensor-core tiles differ from the row kernel"
-                );
-                let unaligned = run_with(rows, 0, true, shifted_ptr + 2);
-                assert!(
-                    unaligned == rows_kernel,
-                    "{format:?}: tensor-core tiles over an unaligned bank differ from the row kernel"
-                );
+                for mi in [0usize, 2, 4] {
+                    FORCE_TILE_MI.with(|forced| forced.set(Some(mi)));
+                    let mma_tiles = run(rows, 0, true);
+                    // Misaligned Q4_K/Q5_K banks keep the legacy tiles; Q6_K's
+                    // pipelined tiles read 2-byte aligned banks directly.
+                    let unaligned = run_with(rows, 0, true, shifted_ptr + 2);
+                    FORCE_TILE_MI.with(|forced| forced.set(None));
+                    assert!(
+                        mma_tiles == rows_kernel,
+                        "{format:?}: tensor-core tiles (mi={mi}) differ from the row kernel"
+                    );
+                    assert!(
+                        unaligned == rows_kernel,
+                        "{format:?}: tensor-core tiles (mi={mi}) over an unaligned bank differ from the row kernel"
+                    );
+                }
             }
             // SAFETY: the allocations are live and unused from here on.
             unsafe {
@@ -1015,6 +1119,12 @@ mod tests {
         let workspace = runtime.alloc_raw(layout.total).unwrap();
         let output = runtime.alloc_raw(rows * n * 4).unwrap();
         let tensor_cores = runtime.capabilities().arch_tier().has_tensor_cores();
+        if let Some(mi) = std::env::var("Q8_PROBE_MI")
+            .ok()
+            .and_then(|v| v.parse().ok())
+        {
+            FORCE_TILE_MI.with(|forced| forced.set(Some(mi)));
+        }
         let run = |iterations: usize| {
             for _ in 0..iterations {
                 launch(
@@ -1115,9 +1225,38 @@ mod tests {
         let module = format!("q8_probe_{}", defines.replace(',', "_"));
         let source: &'static str = Box::leak(source.into_boxed_str());
         let module: &'static str = Box::leak(module.into_boxed_str());
-        let function = runtime
-            .nvrtc_function(module, source, format.mma_entry())
-            .unwrap();
+        // Q8_PROBE_MI=2|4 times the pipelined tiles; unset, the legacy tiles.
+        let mi: Option<usize> = std::env::var("Q8_PROBE_MI")
+            .ok()
+            .and_then(|v| v.parse().ok());
+        let entry = mi.map_or(format.mma_entry(), |mi| format.pipelined_entry(mi).unwrap());
+        let function = runtime.nvrtc_function(module, source, entry).unwrap();
+        let (grid, block, shared) = match mi {
+            Some(mi) => {
+                let shared = ((64 * mi + PIPELINED_TILE_COLS) * PIPELINED_PITCH) as u32;
+                runtime
+                    .configure_dynamic_shared_memory(&function, shared)
+                    .unwrap();
+                (
+                    (
+                        n.div_ceil(PIPELINED_TILE_COLS) as u32,
+                        rows.div_ceil(32 * mi) as u32,
+                        1,
+                    ),
+                    PIPELINED_THREADS,
+                    shared,
+                )
+            }
+            None => (
+                (
+                    n.div_ceil(MMA_TILE_COLS) as u32,
+                    rows.div_ceil(GEMM_TILE_ROWS) as u32,
+                    1,
+                ),
+                GEMM_THREADS,
+                0,
+            ),
+        };
         let (null, rows_u64, n_i32, blocks_i32) = (0u64, rows as u64, n as i32, blocks as i32);
         let run = |iterations: usize| {
             for _ in 0..iterations {
@@ -1135,13 +1274,9 @@ mod tests {
                 // SAFETY: arguments match the dense tensor-core entry.
                 unsafe {
                     builder.launch(LaunchConfig {
-                        grid_dim: (
-                            n.div_ceil(MMA_TILE_COLS) as u32,
-                            rows.div_ceil(GEMM_TILE_ROWS) as u32,
-                            1,
-                        ),
-                        block_dim: (GEMM_THREADS, 1, 1),
-                        shared_mem_bytes: 0,
+                        grid_dim: grid,
+                        block_dim: (block, 1, 1),
+                        shared_mem_bytes: shared,
                     })
                 }
                 .unwrap();
@@ -1155,7 +1290,7 @@ mod tests {
         let ms = start.elapsed().as_secs_f64() * 1e3 / iterations as f64;
         let tops = 2.0 * (rows * k * n) as f64 / (ms * 1e-3) / 1e12;
         eprintln!(
-            "q8 mma Q4_K M={rows} K={k} N={n} [{defines}]: {ms:.3} ms/call, {tops:.1} TOPS, {} regs, {} B local, {} B shared",
+            "q8 tiles Q4_K mi={mi:?} M={rows} K={k} N={n} [{defines}]: {ms:.3} ms/call, {tops:.1} TOPS, {} regs, {} B local, {} B shared",
             function.num_regs().unwrap(),
             function.local_size_bytes().unwrap(),
             function.shared_size_bytes().unwrap()

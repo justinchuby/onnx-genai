@@ -24,6 +24,12 @@ For legacy GGUF companions declaring `clip.has_llava_projector`, the
 media projector gets its output width from its tensors; that width must match
 the decoder's input embedding width.
 
+`nxrt_preprocess::image::ImageGridPlan` resolves rectangular pixel-area resize
+and spatial merging together so preprocessing, graph construction, and token
+accounting can use the same dimensions. It does not enable windowed GGUF
+vision admission: the projector must still consume the resolved geometry for
+rotary positions, window visibility, and merger ordering.
+
 ## Resources
 
 ```sh

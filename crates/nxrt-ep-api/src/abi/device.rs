@@ -765,11 +765,29 @@ impl PartitionTemplate {
             || !inputs.is_disjoint(&outputs)
             || !graph.sparse_initializers().is_empty()
             || !graph.subgraphs().is_empty()
-            || !graph.model_functions.is_empty()
         {
             return Err(kernel_error(
                 "a nonempty graph with distinct explicit inputs and separate outputs is required; use the Host profile for sparse initializers, control flow, or aliases",
             ));
+        }
+        for node in graph.nodes().values() {
+            let key = nxrt_ir::ModelFunctionKey::from_node(node);
+            if graph.model_functions.contains_key(&key)
+                && !nxrt_ir::gguf_functions::verify_model_function_in_catalog(
+                    &graph.model_functions,
+                    &key,
+                )
+                .is_some_and(|(_, tag)| {
+                    node.verified_function_specialization() == Some(tag)
+                        && nxrt_ir::gguf_functions::parse_verified(node).is_some()
+                })
+            {
+                return Err(kernel_error(format!(
+                    "Device local function {}::{} is not a verified canonical packed operation; inline the function or use a plugin that verifies the canonical declaration and executable body",
+                    node.domain(),
+                    node.op_type,
+                )));
+            }
         }
         let constants: HashSet<_> = graph.initializers().keys().copied().collect();
         for (&id, weight) in graph.initializers() {
@@ -1497,6 +1515,71 @@ fn resident_output(value: HostOrtValue) -> PluginDeviceTensor {
         tensor: value.tensor,
         storage: HostOrtValueStorage::Resident(Rc::new(buffer)),
     })
+}
+
+pub(super) fn upload_resident_input(
+    shared: &Arc<PluginKernelShared>,
+    contract: &Partition,
+    slot: usize,
+    bytes: &[u8],
+) -> Result<PluginDeviceTensor> {
+    let spec = contract.inputs.get(slot).ok_or_else(|| {
+        kernel_error(format!(
+            "cannot upload input {slot}: this invocation has {} input ports; select a compiled input slot",
+            contract.inputs.len()
+        ))
+    })?;
+    if bytes.is_empty() || bytes.len() != spec.len {
+        return Err(kernel_error(format!(
+            "cannot upload input {slot} ({:?} {:?}): expected {} nonempty native-endian bytes, got {}; supply the complete input",
+            spec.dtype,
+            spec.shape,
+            spec.len,
+            bytes.len()
+        )));
+    }
+    let runtime = &shared.runtime;
+    let boundary = runtime.device.as_ref().expect("prepared Device runtime");
+    let mut transaction = boundary.transaction.lock().map_err(|_| {
+        kernel_error("Device transaction lock is poisoned; restart before uploading an input")
+    })?;
+    match *transaction {
+        DeviceTransaction::Idle => {}
+        DeviceTransaction::Acquiring => {
+            return Err(kernel_error(
+                "Device invocation is reserved by an external producer; retry after acquisition",
+            ));
+        }
+        DeviceTransaction::Quarantined => {
+            return Err(kernel_error(
+                "Device invocation has no completion receipt; restart before uploading an input",
+            ));
+        }
+    }
+    let SubmissionInput::Staged(Some(source)) = stage_input(spec, bytes)? else {
+        unreachable!("nonempty input is staged")
+    };
+    let allocator = DeviceAllocator::create(runtime, boundary.info)?;
+    let mut device = allocator
+        .allocate(spec, boundary.info, &mut HashSet::new())?
+        .bind(runtime, spec)?;
+    let transfer = Transfer::create(runtime)?;
+    let action = "resident Host upload";
+    transfer.check_pair(
+        action,
+        memory_info::host_cpu_memory_info().cast(),
+        boundary.info.cast(),
+    )?;
+    // The Device profile guarantees a copy without an invocation stream is
+    // synchronous. On failure retain both endpoints just as submit does.
+    if let Err(error) = transfer.copy(shared.index, action, &source, &mut device) {
+        return Err(quarantine_submission(
+            &mut transaction,
+            (source, device, transfer),
+            error,
+        ));
+    }
+    Ok(resident_output(device))
 }
 
 pub(super) fn execute_prepared_device(
@@ -2254,6 +2337,30 @@ mod tests {
         assert_eq!(
             SYNCHRONOUS_COPIES.load(std::sync::atomic::Ordering::Relaxed),
             copies + 2
+        );
+        let copies = SYNCHRONOUS_COPIES.load(std::sync::atomic::Ordering::Relaxed);
+        let uploads = UPLOADS.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(invocation.upload_input(1, &seed, None).is_err());
+        assert!(invocation.upload_input(0, &seed[..3], None).is_err());
+        let prepared = invocation.upload_input(0, &seed, None).unwrap();
+        for _ in 0..2 {
+            let result = run_single(PluginDeviceInput::Resident(&prepared)).unwrap();
+            let HostOrtValueStorage::Resident(buffer) = &result.0.storage else {
+                unreachable!()
+            };
+            assert_eq!(unsafe { *buffer.token.cast::<u32>() }, 8);
+        }
+        assert_eq!(
+            SYNCHRONOUS_COPIES.load(std::sync::atomic::Ordering::Relaxed),
+            copies + 1,
+        );
+        assert_eq!(UPLOADS.load(std::sync::atomic::Ordering::Relaxed), uploads);
+        assert!(
+            other
+                .prepare_device_invocation(&resident_only[..1])
+                .unwrap()
+                .run(vec![PluginDeviceInput::Resident(&prepared)], None)
+                .is_err()
         );
         let failed_runtime = Arc::new(runtime(&mut factory, &mut ep, boundary()));
         let failed = super::super::PluginCompiledKernel {

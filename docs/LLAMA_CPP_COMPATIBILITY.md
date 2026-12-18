@@ -898,6 +898,9 @@ Ordinary Native generation also retains newly evaluated state after
 `cache_prompt=false`; the option prevents input reuse, rather than discarding
 that request's output cache. Retention is captured in the engine result at
 completion, so a later request cannot change an earlier response's count.
+Standalone anonymous cold streams may evict the previous request's advisory
+cache, just like buffered requests. Named sessions and workflows with
+auxiliary state still require a complete rollback boundary before replacement.
 The count comes from the materialized cursor, not prompt-plus-output token
 arithmetic: the final sampled token may not yet have been consumed by a forward.
 OpenAI cached-prompt usage continues to report input reuse separately.

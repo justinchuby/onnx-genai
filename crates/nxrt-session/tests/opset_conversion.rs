@@ -1,4 +1,4 @@
-use nxrt_ir::{Attribute, DataType, Graph, Node, NodeId, TensorLayout, static_shape};
+use nxrt_ir::{Attribute, DataType, Dim, Graph, Node, NodeId, TensorLayout, static_shape};
 use nxrt_session::{InferenceSession, SessionError, Tensor};
 use std::sync::{Arc, Mutex};
 
@@ -128,6 +128,52 @@ fn strict_conversion_runs_before_native_fusion_and_preserves_softmax_semantics()
         );
     }
     assert!((actual[0].to_vec_f32().iter().sum::<f32>() - 1.0).abs() <= 1e-6);
+}
+
+#[test]
+fn strict_softmax_conversion_preserves_empty_static_and_dynamic_shapes() {
+    for symbolic in [false, true] {
+        let mut graph = Graph::new();
+        graph.set_opset_import("", 12);
+        let mut shape = static_shape([2, 3, 0, 4, 5]);
+        if symbolic {
+            shape[2] = Dim::Symbolic(graph.intern_symbol("extent"));
+        }
+        let x = graph.create_named_value("x", DataType::Float32, shape.clone());
+        let y = graph.create_named_value("y", DataType::Float32, shape);
+        graph.add_input(x);
+        graph.add_output(y);
+        let mut node = Node::new(NodeId(0), "Softmax", vec![Some(x)], vec![y]);
+        node.attributes.insert("axis".into(), Attribute::Int(3));
+        graph.insert_node(node);
+        let weights = Arc::new(nxrt_loader::WeightStore::new());
+        let mut baseline = InferenceSession::builder()
+            .model_graph(graph.clone(), weights.clone())
+            .option("optimization", "none")
+            .build()
+            .unwrap();
+        let mut converted = InferenceSession::builder()
+            .model_graph(graph, weights)
+            .option("opset_conversion", "strict")
+            .build()
+            .unwrap();
+        assert_eq!(converted.graph().opset_import(""), Some(29));
+        let extents: &[usize] = if symbolic { &[0, 1, 0] } else { &[0] };
+        for &extent in extents {
+            let shape = [2, 3, extent, 4, 5];
+            let data = (0..shape.iter().product())
+                .map(|i| (i % 20) as f32 * 0.1)
+                .collect::<Vec<_>>();
+            let input = Tensor::from_f32(&shape, &data).unwrap();
+            let expected = baseline.run(&[("x", &input)]).unwrap();
+            let actual = converted.run(&[("x", &input)]).unwrap();
+            assert_eq!(actual[0].shape, shape);
+            assert_eq!(actual[0].shape, expected[0].shape);
+            for (actual, expected) in actual[0].to_vec_f32().iter().zip(expected[0].to_vec_f32()) {
+                assert!((actual - expected).abs() <= 1e-6, "{actual} != {expected}");
+            }
+        }
+    }
 }
 
 #[test]
