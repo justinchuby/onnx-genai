@@ -401,3 +401,50 @@ synchronized mixed run the 24 sequential ANE FFN calls alone took around
 profiling disabled. On the same fixed Drift graph, a 32-lane projection
 kernel reading the original 18-byte Q4_0 blocks improved warm forward
 decode from about 135 to 266 tokens/s and prefill from 304 to 56 ms.
+
+### Search across whole-graph and mixed sessions
+
+Add this top-level field to the two-model serving JSON above to include
+strict mapped Metal sessions in the search. Use a trusted library.
+
+```json
+{
+  "drift_search": {
+    "library": "target/release/libnxrt_ep_drift_plugin.dylib",
+    "eligible": [0, 1],
+    "max_sessions": 2,
+    "max_candidates": 4
+  }
+}
+```
+
+Each subset of eligible model indices up to `max_sessions` runs as a
+separate experiment. The limit counts whole-graph Metal sessions only.
+Other workers keep their original mixed policy including any configured
+projection plugin. The probe reallocates the FP16 budget among these
+remaining workers. The empty subset is the reference and counts toward
+`max_candidates`. Oversized searches fail before loading weights. Only
+include models that support fixed attention. Any failure to compile or
+match the reference greedy tokens aborts calibration.
+
+The probe ranks warm median pair completion times, then reopens the
+winning placement for another warmup and validation. Setup and warmup
+are excluded. No two candidate fleets remain resident together.
+
+M5 Ultra, same 84-token prompts and 12 decode steps as above, 3 GiB ANE
+weight limit, 100 expected requests per model and three rounds per schedule.
+Only the 1.5B mixed path used Drift projection.
+
+| Whole-graph Drift | ANE regions (small / large) | Serial ms | Concurrent ms | Staggered ms |
+|---|---|---:|---:|---:|
+| Neither | 24 / 28 | 657 | 491 | 521 |
+| 0.5B | 0 / 28 | 624 | 482 | 532 |
+| 1.5B | 24 / 0 | 339 | 201 | 202 |
+| Both | 0 / 0 | 189 | 130 | 146 |
+
+Both models on Drift validated in 133 ms. A separate run with
+`max_sessions` set to 1 and `max_candidates` to 3 picked the 1.5B model
+for Drift, with the 0.5B model on ANE and CPU. Staggered execution took
+196 ms in validation. Concurrent and staggered calibration medians for
+this mixed pair differed by about 1 ms. Recalibrate for the deployment
+load before choosing a schedule.
