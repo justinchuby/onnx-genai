@@ -24,6 +24,16 @@ pub unsafe fn copy_concat(
             "Concat: connect one or more Host inputs and allocate exactly one result".into(),
         ));
     };
+    for (slot, input) in inputs.iter().enumerate() {
+        if input.is_absent() || !input.device.is_host_accessible() {
+            return Err(EpError::InvalidTensorView {
+                reason: format!(
+                    "Concat: input {slot} is absent or on non-host device {:?}; bind the tensor in Host storage",
+                    input.device
+                ),
+            });
+        }
+    }
     let rank = first.shape.len();
     if rank == 0 {
         return Err(EpError::KernelFailed(
@@ -64,14 +74,6 @@ pub unsafe fn copy_concat(
     let mut shape = first.shape.to_vec();
     shape[axis] = 0;
     for (slot, input) in inputs.iter().enumerate() {
-        if input.is_absent() || !input.device.is_host_accessible() {
-            return Err(EpError::InvalidTensorView {
-                reason: format!(
-                    "Concat: input {slot} is absent or on non-host device {:?}; bind the tensor in Host storage",
-                    input.device
-                ),
-            });
-        }
         input.validate().map_err(|error| {
             EpError::InvalidTensorView {
                 reason: format!(
@@ -302,6 +304,10 @@ mod tests {
         );
         for (inputs, expected) in [
             ([valid, wrong_strides], "invalid input 1 view"),
+            (
+                [TensorView::absent(DataType::Int32), valid],
+                "input 0 is absent",
+            ),
             (
                 [valid, TensorView::absent(DataType::Int32)],
                 "input 1 is absent",
