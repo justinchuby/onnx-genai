@@ -13,18 +13,25 @@ use nxrt_kv::{KvCacheOps, PagedKvCache};
 fn tokenization(c: &mut Criterion) {
     let tokenizer = tokenizer();
     let text = "the quick brown fox jumps over the lazy dog. ".repeat(128);
-    let encoded = tokenizer.encode(text.clone(), false).unwrap();
-    let token_ids = encoded.get_ids().repeat(128);
+    let encoded = nxrt_bench::encode_prompt(&tokenizer, &text).unwrap();
+    let token_ids = encoded.ids().repeat(128);
     let mut group = c.benchmark_group("tokenization");
 
     group.throughput(Throughput::Elements(encoded.len() as u64));
     group.bench_function("encode_tokens_per_second", |b| {
-        b.iter(|| tokenizer.encode(black_box(text.as_str()), false).unwrap())
+        b.iter(|| nxrt_bench::encode_prompt(&tokenizer, black_box(text.as_str())).unwrap())
     });
 
     group.throughput(Throughput::Elements(token_ids.len() as u64));
     group.bench_function("decode_tokens_per_second", |b| {
-        b.iter(|| tokenizer.decode(black_box(&token_ids), false).unwrap())
+        b.iter(|| {
+            tokenizer
+                .decode(
+                    black_box(&token_ids),
+                    &hf_tokenizers::DecodeOptions::keep_specials(),
+                )
+                .unwrap()
+        })
     });
     group.finish();
 }

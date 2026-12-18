@@ -41,7 +41,7 @@ fn resolved_sentencepiece_attributes_match_all_actual_alias_references() {
             continue;
         }
         let tokenizer = result.unwrap_or_else(|error| panic!("{name}: {error:#}"));
-        let RuntimeModel::SentencePiece(model) = tokenizer.inner().get_model() else {
+        let RuntimeModel::SentencePiece(model) = tokenizer.inner().extended_model().unwrap() else {
             panic!("wrong model");
         };
         let policy = model.decoding_policy().unwrap();

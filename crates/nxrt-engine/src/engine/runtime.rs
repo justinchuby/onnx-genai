@@ -1204,7 +1204,7 @@ impl Engine {
         let tokenizer = self.require_tokenizer()?;
         for (index, &id) in tokens.iter().enumerate() {
             anyhow::ensure!(
-                tokenizer.inner().id_to_token(id).is_some(),
+                tokenizer.token_id_inventory().contains(id),
                 "prefill prompt[{index}] token id {id} is absent from the package vocabulary; tokenize with this package"
             );
         }

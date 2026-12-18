@@ -60,7 +60,6 @@ use std::time::Instant;
 use anyhow::{Context, Result, bail};
 use clap::Parser;
 use nxrt_engine::{NativeDecodeDevice, NativeDecodeSession};
-use tokenizers::Tokenizer;
 
 type TokenId = u32;
 
@@ -446,12 +445,11 @@ fn main() -> Result<()> {
     );
     gpu_report();
 
-    let tokenizer = Tokenizer::from_file(args.model.join("tokenizer.json"))
+    let tokenizer = hf_tokenizers::from_file(args.model.join("tokenizer.json"))
         .map_err(|e| anyhow::anyhow!("load tokenizer: {e}"))?;
-    let encoding = tokenizer
-        .encode(args.prompt.as_str(), false)
+    let encoding = nxrt_bench::encode_prompt(&tokenizer, &args.prompt)
         .map_err(|e| anyhow::anyhow!("encode prompt: {e}"))?;
-    let prompt: Vec<TokenId> = encoding.get_ids().to_vec();
+    let prompt: Vec<TokenId> = encoding.ids().to_vec();
     if prompt.is_empty() {
         bail!("prompt encoded to zero tokens");
     }

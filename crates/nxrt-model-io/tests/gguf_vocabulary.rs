@@ -76,7 +76,9 @@ fn gguf_raw_vocabulary_outlives_container_and_respects_special_policy() {
 #[test]
 fn gguf_raw_vocabulary_unknown_algorithm_and_missing_merges_are_actionable() {
     for (from, to, expected) in [
-        ("gpt2", "bert", "tokenizer.ggml.model"),
+        // "bert" is a supported WordPiece algorithm.
+        ("gpt2", "zzzz", "tokenizer.ggml.model"),
+        ("gpt2", "bert", "tokenizer.ggml.unknown_token_id"),
         (
             "tokenizer.ggml.merges",
             "tokenizer.ggml.Merges",
@@ -527,7 +529,8 @@ fn sentencepiece_assets_match_168_encoding_and_216_edge_decode_references() {
                 "{c:?}"
             );
         }
-        let nxrt_model_io::RuntimeModel::SentencePiece(model) = tokenizer.inner().get_model()
+        let nxrt_model_io::RuntimeModel::SentencePiece(model) =
+            tokenizer.inner().extended_model().unwrap()
         else {
             panic!("wrong model kind")
         };
@@ -568,7 +571,8 @@ fn sentencepiece_metadata_matches_20_encodings_30_decodes_and_1644_scores() {
         let (root, source) = asset(&profile_fixture("spm-metadata", name));
         let tokenizer = source.load().unwrap();
         drop(root);
-        let nxrt_model_io::RuntimeModel::SentencePiece(model) = tokenizer.inner().get_model()
+        let nxrt_model_io::RuntimeModel::SentencePiece(model) =
+            tokenizer.inner().extended_model().unwrap()
         else {
             panic!("{name}: expected declared SentencePiece model")
         };

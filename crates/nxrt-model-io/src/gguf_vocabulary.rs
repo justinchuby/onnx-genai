@@ -541,7 +541,7 @@ pub(super) fn generation_facts_for_json(
     // Without a registered GGML algorithm/inventory, numeric declarations are
     // authoritative. Never infer EOG from arbitrary embedded JSON spellings.
     (
-        attributes::numeric_facts(facts, |id| tokenizer.inner().id_to_token(id).is_some()),
+        attributes::numeric_facts(facts, |id| tokenizer.token_id_inventory().contains(id)),
         attributes::numeric_id_value(facts.get("tokenizer.ggml.eos_token_id")),
     )
 }

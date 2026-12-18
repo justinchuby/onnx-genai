@@ -235,23 +235,16 @@ impl PreparedDecision {
                 contract.profile(),
                 contract.sequence_length()
             );
+            let mask = encoded.attention_mask();
+            let segments = encoded.type_ids();
             ensure!(
-                encoded.get_attention_mask().len() == count
-                    && encoded.get_type_ids().len() == count,
+                mask.len() == count && segments.len() == count,
                 "decision tokenizer feature lengths disagree; repair tokenizer.json"
             );
             variants.push(Variant {
                 ids: encoded.get_ids().to_vec(),
-                mask: encoded
-                    .get_attention_mask()
-                    .iter()
-                    .map(|x| i64::from(*x))
-                    .collect(),
-                segments: encoded
-                    .get_type_ids()
-                    .iter()
-                    .map(|x| i64::from(*x))
-                    .collect(),
+                mask,
+                segments,
             });
         }
         Ok(Self {

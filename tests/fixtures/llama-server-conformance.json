@@ -11639,14 +11639,14 @@
     },
     "sparse_token_inventory": {
       "kind": "rust",
-      "source": "crates/nxrt-tokenizers/src/id_inventory.rs",
+      "source": "crates/nxrt-metadata/src/id_inventory.rs",
       "target": "lib",
       "test": "id_inventory::tests::holes_aliases_and_high_input_ids_do_not_allocate_by_span",
       "execution_contract": "Focused generic tokenizer/constraint source definition; not compiled or executed, not HTTP/frontend or arbitrary codec acceptance.",
       "assertions": "Sorted occupied IDs preserve holes, aliases and u32MAX in O(defined IDs) storage without span allocation.",
       "source_markers": [],
-      "package": "nxrt-tokenizers",
-      "package_manifest": "crates/nxrt-tokenizers/Cargo.toml"
+      "package": "nxrt-metadata",
+      "package_manifest": "crates/nxrt-metadata/Cargo.toml"
     },
     "sparse_byte_queries": {
       "kind": "rust",

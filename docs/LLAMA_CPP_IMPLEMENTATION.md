@@ -1104,46 +1104,14 @@ engine/server all-target Clippy passes.
 Native-feature validation also passes all seven processor and six cursor cases,
 plus strict native-engine all-target Clippy.
 
-### Dependency refresh for integration
+### Tokenizer program ownership
 
-Upgrade llguidance, toktrie and toktrie_hf_tokenizers to 1.9.1 and workspace
-runtime tokenizers to 0.23.2. The published grammar adapter still requires
-0.21 internally; use its public tokenizer JSON interface rather than mixing
-Rust types from different versions. Byte vocabulary and grammar construction
-share this adapter boundary. Incremental decoding passes the new token-list
-argument while retaining the existing request-local state and token policy.
-
-After the upgrade, complete library runs pass: engine 894 / 1 inherited ignore
-(with native features unified by the server tests), ORT 188, server 404 /
-2 inherited ignores. This includes the Unicode, EOS, response projection,
-constrained continuation, cancellation and HTTP protocol regressions.
-Strict engine/ORT/server all-target Clippy also passes after the dependency
-refresh. Final tokenizer unit and integration regressions pass after preserving
-the serialization error cause. Windows coverage exposed an unrelated MLAS build
-warning: the AVX2 panel-tail helper was compiled when its sole caller was disabled.
-Give the helper the same `not(feature = "mlas")` condition as its caller.
-
-Final CI fixture corrections: migrate the maintained reranking textproto to
-IR 11 / opset 24 and supply ReduceSum axes as an int64 tensor input. The fixture
-inventory/schema guard passes all 10 cases; both real-engine ranking cases and
-all three selected HTTP/config ranking cases pass. The compressed-state public
-API test now derives a future version from the declared maximum instead of
-misclassifying the supported v1.9 as future; all four public-API cases and all
-24 metadata schema-version cases pass. These resolve the Linux Fast/coverage and
-ORT-backed CI failures without changing runtime ranking or version semantics.
-The complete HTTP integration suite also passes all 37 cases after updating
-the suffix-without-FIM refusal assertion to the shared, metadata-driven admission
-message. The test verifies HTTP 400, invalid_request_error, the rejected suffix
-field and the remedy; no runtime behavior or refusal is weakened.
-Windows CI additionally exposed newline-sensitive test construction in the
-content-dependent KV cancellation fixture. Build that variant by parsing and
-editing ONNX nodes, then canonically printing the graph, instead of matching
-formatted source strings. CRLF and compact-layout equivalence and the original
-real KV rollback oracle both pass; strict native-engine library/tests Clippy
-passes. Production inference behavior is unchanged. Both required Linux checks
-passed on the preceding head; the Windows test correction is validated locally
-before restoring automatic integration on the updated head.
-
+`nxrt-model-io` loads one encoder per model. Standard Hugging Face programs
+use tokenizers 1.x. The grammar adapter shares that encoder and its original
+token IDs. Programs requiring a mutable prefix policy for byte grammars,
+sparse or aliased IDs, GGUF-specific tokenization, or bounded regex execution
+keep the extended implementation. Whole-output and streaming decode use
+the same decoder stages, including literal empty replacements.
 
 ## Follow-up: byte-prefix regex response boundaries
 

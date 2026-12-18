@@ -253,7 +253,7 @@ impl Engine {
         let tokenizer = self.require_tokenizer()?;
         for (index, token) in manifest.tokens.iter().enumerate() {
             anyhow::ensure!(
-                tokenizer.inner().id_to_token(*token).is_some(),
+                tokenizer.token_id_inventory().contains(*token),
                 "Native state token[{index}]={token} is absent from the loaded tokenizer vocabulary; restore the original package's state"
             );
         }
