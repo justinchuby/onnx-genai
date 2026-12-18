@@ -72,6 +72,80 @@ pub struct SidecarArtifact {
 }
 
 impl GgufArtifacts {
+    /// Retain the previous companion roles for an immutable source while
+    /// preserving the primary and any newly resolved roles.
+    pub fn retain_previous_companions(
+        &mut self,
+        previous: &Self,
+        source_id: &str,
+    ) -> anyhow::Result<()> {
+        ensure!(
+            self.primary == previous.primary,
+            "GGUF augmentation changed the primary files for '{source_id}'; delete the old artifact set before selecting another primary"
+        );
+        for sidecar in &previous.sidecars {
+            if !self
+                .sidecars
+                .iter()
+                .any(|selected| selected.kind == sidecar.kind)
+            {
+                self.sidecars.push(sidecar.clone());
+            }
+        }
+        self.resolved_sidecars
+            .extend(previous.resolved_sidecars.iter().copied());
+        Ok(())
+    }
+
+    /// Verify that a stored selection removed only complete companion roles
+    /// and invalidated coverage of every removed role.
+    pub fn validate_companion_shrink(&self, previous: &Self) -> anyhow::Result<()> {
+        ensure!(
+            self.primary == previous.primary
+                && self
+                    .sidecars
+                    .iter()
+                    .all(|role| previous.sidecars.contains(role))
+                && self
+                    .resolved_sidecars
+                    .is_subset(&previous.resolved_sidecars),
+            "GGUF cleanup may only remove complete sidecar roles and coverage; preserve every primary and its exact immutable metadata"
+        );
+        for removed in previous
+            .sidecars
+            .iter()
+            .filter(|role| !self.sidecars.contains(role))
+        {
+            ensure!(
+                !self.resolved_sidecars.contains(&removed.kind),
+                "GGUF cleanup left stale coverage for removed sidecar {:?}; invalidate it before publication",
+                removed.kind
+            );
+        }
+        Ok(())
+    }
+
+    /// Drop every complete companion role touched by the selected files.
+    /// Primary files are not removable through a companion operation.
+    pub fn remove_companions_touching(
+        &mut self,
+        removed: &BTreeSet<String>,
+        source_id: &str,
+    ) -> anyhow::Result<()> {
+        ensure!(
+            !self.primary.iter().any(|name| removed.contains(name)),
+            "sidecar deletion would remove primary GGUF files for '{source_id}'; delete the model instead"
+        );
+        self.sidecars.retain(|sidecar| {
+            let keep = !sidecar.files.iter().any(|name| removed.contains(name));
+            if !keep {
+                self.resolved_sidecars.remove(&sidecar.kind);
+            }
+            keep
+        });
+        Ok(())
+    }
+
     fn role_names(&self) -> impl Iterator<Item = &str> {
         self.primary
             .iter()
@@ -330,6 +404,64 @@ pub fn select_gguf_artifacts(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn dropping_one_companion_shard_removes_the_complete_role_but_not_absence_coverage() {
+        use super::*;
+
+        let previous = GgufArtifacts {
+            primary: vec!["model.gguf".into()],
+            sidecars: vec![
+                SidecarArtifact {
+                    kind: SidecarKind::Mtp,
+                    files: vec!["mtp-00001.gguf".into(), "mtp-00002.gguf".into()],
+                },
+                SidecarArtifact {
+                    kind: SidecarKind::Mmproj,
+                    files: vec!["mmproj.gguf".into()],
+                },
+            ],
+            resolved_sidecars: [SidecarKind::Mtp, SidecarKind::Mmproj, SidecarKind::Dflash]
+                .into_iter()
+                .collect(),
+        };
+        let mut selected = previous.clone();
+        let invalid = BTreeSet::from(["model.gguf".into()]);
+        assert!(
+            selected
+                .remove_companions_touching(&invalid, "test-model")
+                .is_err()
+        );
+        assert_eq!(selected, previous);
+
+        selected
+            .remove_companions_touching(&BTreeSet::from(["mtp-00001.gguf".into()]), "test-model")
+            .unwrap();
+        assert_eq!(
+            selected.names(),
+            BTreeSet::from(["model.gguf", "mmproj.gguf"])
+        );
+        assert_eq!(
+            selected.resolved_sidecars,
+            BTreeSet::from([SidecarKind::Mmproj, SidecarKind::Dflash])
+        );
+        selected.validate_companion_shrink(&previous).unwrap();
+        let mut restored = selected.clone();
+        restored
+            .retain_previous_companions(&previous, "test-model")
+            .unwrap();
+        assert_eq!(restored.names(), previous.names());
+        assert_eq!(restored.resolved_sidecars, previous.resolved_sidecars);
+
+        selected.resolved_sidecars.insert(SidecarKind::Mtp);
+        assert!(
+            selected
+                .validate_companion_shrink(&previous)
+                .unwrap_err()
+                .to_string()
+                .contains("stale coverage")
+        );
+    }
+
     use super::*;
 
     #[test]
