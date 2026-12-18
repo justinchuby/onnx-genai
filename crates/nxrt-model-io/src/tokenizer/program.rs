@@ -179,28 +179,6 @@ impl Encoding {
     }
 }
 
-// Only adapt the decoder view, leaving the document used for export intact.
-fn adapt_decoder(stage: &mut Value) -> tokenizers::Result<()> {
-    match stage["type"].as_str() {
-        Some("Replace") if stage["pattern"]["Regex"].is_object() => {
-            let regex = &mut stage["pattern"]["Regex"];
-            if regex["syntax"] != "fancy_regex" {
-                return Err("tokenizer.decoder Replace needs fancy_regex syntax for bounded matching; export a compatible pattern or use a literal String".into());
-            }
-            *regex = regex["pattern"].take();
-        }
-        Some("Sequence") => {
-            if let Some(children) = stage["decoders"].as_array_mut() {
-                for child in children {
-                    adapt_decoder(child)?;
-                }
-            }
-        }
-        _ => {}
-    }
-    Ok(())
-}
-
 impl TokenizerProgram {
     pub fn from_bytes(bytes: impl AsRef<[u8]>) -> tokenizers::Result<Self> {
         let source = bytes.as_ref();
@@ -210,11 +188,7 @@ impl TokenizerProgram {
         }
         // Load the decoder exactly once. Streaming, whole-output decoding and
         // regex limits must see the same Replace program, including empty literals.
-        let mut decoder = doc["decoder"].clone();
-        if doc["version"] == "2.0" {
-            adapt_decoder(&mut decoder)?;
-        }
-        let decoder: Option<DecodeStage> = serde_json::from_value(decoder)?;
+        let decoder: Option<DecodeStage> = serde_json::from_value(doc["decoder"].clone())?;
         let facts = byte_decoder_info(decoder.as_ref());
         // Only byte grammars need a prefix-free encoder. A plain Metaspace
         // tokenizer can keep the upstream immutable prefix stage.
