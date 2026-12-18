@@ -133,6 +133,10 @@ jobs:
             env MIRIFLAGS="-Zmiri-strict-provenance" cargo +nightly miri test --locked \
               -p nxrt-ep-api --lib -- \
               --exact tensor::host_broadcast::tests::expand_overlap_snapshots_source_before_writing
+          run_miri "nxrt-ep-cpu Host tiling copy" \
+            env MIRIFLAGS="-Zmiri-strict-provenance" cargo +nightly miri test --locked \
+              -p nxrt-ep-cpu --lib -- \
+              --exact kernels::sequence::tests::tile_coalesced_trailing_ones_scalar_empty_strided_overlap_and_uninit
           run_miri "nxrt-ep-api registry" \
             cargo +nightly miri test --locked -p nxrt-ep-api --lib registry::tests
           run_miri "nxrt-ep-api tensor" \
