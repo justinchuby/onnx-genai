@@ -377,7 +377,6 @@ pub(crate) fn cuda_optimization_passes(
         Box::new(nxrt_optimizer::quantized_grouped::QuantizedGroupedFusion),
         Box::new(nxrt_optimizer::affine_gather::AffineGatherFusion),
         Box::new(nxrt_optimizer::dequantize_packed_gather::DequantizePackedGatherFusion),
-        Box::new(silu_fusion),
         // Collapse the SSM/linear-attention `Reciprocal(Sqrt(x))` normalize-scale
         // glue into a single byte-identical `rsqrt` kernel (drops the standalone
         // reciprocal kernel + its fp16 intermediate round-trip, ~1.2% of decode
@@ -412,6 +411,9 @@ pub(crate) fn cuda_optimization_passes(
         // (which is an activation+activation add, never a bias add).
         Box::new(CudaSkipRmsNormFusion),
         Box::new(CudaMatMulNBitsBiasFusion),
+        // Seal the SiLU operand only after producer folds have finished
+        // redirecting values such as MatMulNBits' fused bias output.
+        Box::new(silu_fusion),
         Box::new(CudaSwiGluFusion),
         Box::new(CudaGateUpSwiGluFusion),
         Box::new(CudaSkipRmsNormMatMulFusion::for_device(device)),

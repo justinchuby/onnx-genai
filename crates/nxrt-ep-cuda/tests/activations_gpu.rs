@@ -268,6 +268,18 @@ fn private_decomposed_silu_dispatch_matches_unfused_narrow_kernels() {
         assert!(compile(&sibling, sibling_node, sibling_node.inputs()).is_ok());
         assert!(compile(&graph, sibling_node, sibling_node.inputs()).is_err());
         assert!(compile(&graph, node, &[Some(y)]).is_err());
+        let (mut foreign, sig_id) =
+            common::build_graph("Sigmoid", "", 22, std::slice::from_ref(&x), &output, &[]);
+        let foreign_y = foreign.create_named_value("y", dtype, nxrt_ir::static_shape(shape));
+        foreign.set_outputs(vec![foreign_y]);
+        foreign.remove_node(sig_id);
+        foreign.ensure_opset_import(DOMAIN, 1);
+        let foreign_id = foreign.insert_node(node.clone());
+        let foreign_node = foreign.node(foreign_id);
+        assert_eq!(foreign_node.inputs(), node.inputs());
+        assert_eq!(foreign_node.outputs(), node.outputs());
+        assert!(ep.get_kernel(foreign_node, &shapes, 1).is_err());
+        assert!(compile(&foreign, foreign_node, foreign_node.inputs()).is_err());
         let mut sigmoid = x.clone();
         sigmoid.bytes = run_cuda(
             &ep,

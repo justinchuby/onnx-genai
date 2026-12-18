@@ -962,6 +962,98 @@ fn cuda_dynamic_decomposed_silu_executes_and_round_trips_portably() {
 }
 
 #[cfg(feature = "cuda")]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "requires a CUDA device")]
+#[test]
+fn cuda_decomposed_silu_uses_the_folded_nbits_bias_output() {
+    const K: usize = 32;
+    const N: usize = 8;
+    let dtype = DataType::Float16;
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 17);
+    graph.set_opset_import("com.microsoft", 1);
+    let x = input(&mut graph, "x", dtype, &[1, K]);
+    let init = |graph: &mut Graph, name, dtype, shape: &[usize], bytes| {
+        let value = graph.create_named_value(name, dtype, static_shape(shape.iter().copied()));
+        graph.set_initializer(
+            value,
+            WeightRef::Inline(TensorData::from_raw(dtype, shape.to_vec(), bytes).into()),
+        );
+        value
+    };
+    let half_bytes = |value, count| half::f16::from_f32(value).to_le_bytes().repeat(count);
+    let packed = init(
+        &mut graph,
+        "packed",
+        DataType::Uint8,
+        &[N, 1, 16],
+        vec![0x99; N * 16],
+    );
+    let scales = init(&mut graph, "scales", dtype, &[N, 1], half_bytes(0.125, N));
+    let bias = init(&mut graph, "bias", dtype, &[N], half_bytes(-1.625, N));
+    let mm = graph.create_value(dtype, static_shape([1, N]));
+    let sum = graph.create_value(dtype, static_shape([1, N]));
+    let sig = graph.create_value(dtype, static_shape([1, N]));
+    let y = graph.create_named_value("y", dtype, static_shape([1, N]));
+    let mut projection = Node::new(
+        NodeId(0),
+        "MatMulNBits",
+        vec![Some(x), Some(packed), Some(scales)],
+        vec![mm],
+    )
+    .with_domain("com.microsoft");
+    for (name, value) in [
+        ("K", K as i64),
+        ("N", N as i64),
+        ("bits", 4),
+        ("block_size", 32),
+    ] {
+        projection
+            .attributes
+            .insert(name.into(), Attribute::Int(value));
+    }
+    graph.insert_node(projection);
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "Add",
+        vec![Some(mm), Some(bias)],
+        vec![sum],
+    ));
+    graph.insert_node(Node::new(NodeId(0), "Sigmoid", vec![Some(sum)], vec![sig]));
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "Mul",
+        vec![Some(sum), Some(sig)],
+        vec![y],
+    ));
+    graph.add_output(y);
+
+    let ep =
+        Arc::new(nxrt_ep_cuda::CudaExecutionProvider::initialized(0).expect("initialize CUDA"));
+    let mut session = InferenceSession::builder()
+        .model_graph(graph, Arc::new(nxrt_loader::WeightStore::new()))
+        .execution_provider(ep)
+        .runtime_policy(nxrt_session::SessionRuntimePolicy::default().with_require_cuda(true))
+        .build()
+        .unwrap();
+    let graph = session.graph();
+    assert_eq!(graph.num_nodes(), 2);
+    let y = graph.outputs()[0];
+    let silu = graph.node(graph.value(y).producer().unwrap());
+    assert_eq!(silu.op_type, "DecomposedSilu");
+    let folded = graph.node(graph.value(silu.inputs()[0].unwrap()).producer().unwrap());
+    assert_eq!(folded.op_type, "MatMulNBits");
+    assert_eq!(folded.inputs()[5], Some(bias));
+
+    // Implicit zero point is 8, so the projection is exactly 0.125 and its
+    // biased output is -1.5. The narrow Sigmoid store distinguishes 0xb460
+    // from the single-rounding SiLU result 0xb461.
+    let x = Tensor::from_raw(dtype, vec![1, K], &half_bytes(0.03125, K)).unwrap();
+    let result = session.run(&[("x", &x)]).unwrap();
+    assert_eq!(result[0].shape, [1, N]);
+    assert_eq!(result[0].as_bytes(), [0x60, 0xb4].repeat(N));
+}
+
+#[cfg(feature = "cuda")]
 fn check_cuda_dynamic_decomposed_silu(opset: u64, optimization: &str, dtype: DataType) {
     let mut graph = Graph::new();
     graph.set_opset_import("", opset);
