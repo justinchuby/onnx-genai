@@ -2214,35 +2214,42 @@ fn changed_provider_decline(
     providers: &ExecutionProviderOrder,
 ) -> Option<String> {
     for changed in &report.changed_nodes {
-        let Some(scope) = graph_scope(graph, "model", &changed.scope) else {
-            continue;
+        let Some((scope, node)) = changed
+            .resolve_scope(graph)
+            .and_then(|scope| scope.try_node(changed.node_id).map(|node| (scope, node)))
+        else {
+            return Some(format!(
+                "{}/node #{} ({}) could not be located for provider validation; retain the source opset",
+                changed.scope, changed.node_id.0, changed.op_type
+            ));
         };
-        let Some(node) = scope.try_node(changed.node_id) else {
-            continue;
-        };
-        if !node.is_default_domain() {
+        if !node.is_default_domain()
+            || (providers.additional.is_empty() && executor::executor_owns_node(node))
+        {
             continue;
         }
         let opset = scope
             .effective_opset(node)
             .unwrap_or(u64::from(onnx_std::TARGET_OPSET));
-        let (shapes, dtypes) = provider_inputs(scope, node);
         let mut reasons = Vec::new();
         let mut supported = false;
         for provider in std::iter::once(&providers.primary).chain(&providers.additional) {
-            let claim = provider.supports_op(node, opset, &shapes, &dtypes, &[]);
+            let claim =
+                nxrt_executor::node_capability_at_opset(scope, node, opset, provider.as_ref());
             if claim.is_supported() {
                 supported = true;
                 if !reasons.is_empty()
                     && let (Some(original), Some(source)) = (original, changed.source_version)
-                    && let Some(old_scope) = graph_scope(original, "model", &changed.scope)
+                    && let Some(old_scope) = changed.resolve_scope(original)
                     && let Some(old_node) = old_scope.try_node(changed.node_id)
                 {
-                    let (old_shapes, old_dtypes) = provider_inputs(old_scope, old_node);
-                    if providers
-                        .primary
-                        .supports_op(old_node, u64::from(source), &old_shapes, &old_dtypes, &[])
-                        .is_supported()
+                    if nxrt_executor::node_capability_at_opset(
+                        old_scope,
+                        old_node,
+                        u64::from(source),
+                        providers.primary.as_ref(),
+                    )
+                    .is_supported()
                     {
                         tracing::warn!(
                             scope = %changed.scope,
@@ -2275,62 +2282,6 @@ fn changed_provider_decline(
                 node.op_type,
                 reasons.join("; ")
             ));
-        }
-    }
-    None
-}
-
-fn provider_inputs(
-    graph: &nxrt_ir::Graph,
-    node: &nxrt_ir::Node,
-) -> (Vec<nxrt_ir::Shape>, Vec<DataType>) {
-    let shapes = node
-        .inputs()
-        .iter()
-        .map(|slot| {
-            slot.and_then(|id| graph.value(id).tensor_shape())
-                .cloned()
-                .unwrap_or_default()
-        })
-        .collect();
-    let dtypes = node
-        .inputs()
-        .iter()
-        .map(|slot| {
-            slot.and_then(|id| graph.value(id).tensor_dtype())
-                .unwrap_or(DataType::Undefined)
-        })
-        .collect();
-    (shapes, dtypes)
-}
-
-fn graph_scope<'a>(
-    graph: &'a nxrt_ir::Graph,
-    current: &str,
-    wanted: &str,
-) -> Option<&'a nxrt_ir::Graph> {
-    if current == wanted {
-        return Some(graph);
-    }
-    for ((owner, key), body) in graph.subgraphs() {
-        let node = graph.try_node(*owner)?;
-        let name = if node.name.is_empty() {
-            format!("#{} ({})", node.id().0, node.op_type)
-        } else {
-            node.name.clone()
-        };
-        let nested = format!("{current}/node {name}/attribute {key}");
-        if let Some(found) = graph_scope(body, &nested, wanted) {
-            return Some(found);
-        }
-    }
-    for (key, function) in &graph.model_functions {
-        let nested = format!(
-            "{current}/function {}::{} [{}]",
-            key.domain, key.name, key.overload
-        );
-        if let Some(found) = graph_scope(&function.body, &nested, wanted) {
-            return Some(found);
         }
     }
     None

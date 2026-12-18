@@ -979,35 +979,77 @@ fn legacy_cast_string_types_become_integer_enums() {
 
 #[test]
 fn batch14_enables_training_only_for_legacy_training_outputs() {
-    for (present, expected) in [(false, false), (true, true)] {
-        let mut graph = graph(13);
-        let x = input(&mut graph, "x", DataType::Float32, &[2]);
-        let y = output(&mut graph, "y", DataType::Float32, &[2]);
-        let outputs = if present {
-            let mean = output(&mut graph, "mean", DataType::Float32, &[2]);
-            vec![y, mean]
-        } else {
-            vec![y]
-        };
-        let id = node(
-            &mut graph,
-            "batch",
-            "BatchNormalization",
-            &[Some(x)],
-            &outputs,
-        );
+    for (stats, training, expected_outputs) in [
+        ([false, false], false, vec!["Y"]),
+        ([true, true], true, vec!["Y", "running_mean", "running_var"]),
+        ([true, false], true, vec!["Y", "running_mean", ""]),
+        ([false, false], true, vec!["Y", "", ""]),
+    ] {
+        let mut graph = legacy_batch_norm(stats, training);
         let report = VersionConverter::new()
-            .convert_graph(&mut graph, 14)
+            .convert_graph(&mut graph, 29)
             .unwrap();
         assert!(report.is_success(), "{}", report.diagnostics());
-        let batch = graph.node(id);
-        assert_eq!(batch.inputs().get(5).is_some_and(Option::is_some), expected);
-        if expected {
-            let training = constant(&graph, batch.inputs()[5].unwrap());
-            assert_eq!(training.dtype, DataType::Bool);
-            assert!(training.dims.is_empty());
-            assert_eq!(training.data.as_slice(), &[1]);
+        let proto = Model::new(graph).to_proto().unwrap();
+        let batch = &proto.graph.unwrap().node[0];
+        assert_eq!(batch.input, ["X", "scale", "B", "mean", "var"]);
+        assert_eq!(batch.output, expected_outputs);
+        let mode = batch
+            .attribute
+            .iter()
+            .find(|attr| attr.name == "training_mode");
+        assert_eq!(
+            mode.map(|attr| (attr.r#type, attr.i)),
+            training.then_some((
+                nxrt_ir::onnx::attribute_proto::AttributeType::Int as i32,
+                Some(1)
+            ))
+        );
+    }
+}
+
+fn legacy_batch_norm(stats: [bool; 2], training: bool) -> Graph {
+    let mut graph = graph(13);
+    let x = input(&mut graph, "X", DataType::Float32, &[2, 3]);
+    let inputs = ["scale", "B", "mean", "var"]
+        .map(|name| Some(input(&mut graph, name, DataType::Float32, &[3])));
+    let mut outputs = vec![Some(output(&mut graph, "Y", DataType::Float32, &[2, 3]))];
+    if training {
+        for (present, name) in stats.into_iter().zip(["running_mean", "running_var"]) {
+            outputs.push(present.then(|| output(&mut graph, name, DataType::Float32, &[3])));
         }
+        outputs.resize(5, None);
+    }
+    graph.insert_node(Node::new_with_output_slots(
+        NodeId(0),
+        "BatchNormalization",
+        [vec![Some(x)], inputs.to_vec()].concat(),
+        outputs,
+    ));
+    graph
+}
+
+#[test]
+fn batch14_rejects_unrepresentable_outputs_transactionally() {
+    for (slot, shape, diagnostic) in [
+        (3, vec![3], "training outputs 4 and 5"),
+        (1, vec![2, 3], "incompatible shape"),
+    ] {
+        let mut graph = legacy_batch_norm([false, true], true);
+        let id = graph.nodes().keys().next().unwrap();
+        let result = output(&mut graph, "legacy_stat", DataType::Float32, &shape);
+        graph.replace_output(id, slot, Some(result));
+        let source = Model::new(graph.clone()).to_proto().unwrap();
+        let report = VersionConverter::new()
+            .convert_graph(&mut graph, 29)
+            .unwrap();
+        assert!(!report.is_success());
+        assert!(
+            report.diagnostics().contains(diagnostic),
+            "{}",
+            report.diagnostics()
+        );
+        assert_eq!(Model::new(graph).to_proto().unwrap(), source);
     }
 }
 
@@ -1049,6 +1091,48 @@ fn compatible_nodes_record_effective_source_and_rewritten_helpers_are_distinct()
             .iter()
             .any(|node| node.op_type == "Flatten" && node.source_version.is_none())
     );
+}
+
+#[test]
+fn changed_node_scopes_distinguish_graph_and_graph_list_with_same_label() {
+    let body = |op| {
+        let mut body = graph(13);
+        let x = input(&mut body, "x", DataType::Float32, &[2]);
+        let y = output(&mut body, "y", DataType::Float32, &[2]);
+        node(&mut body, "", op, &[Some(x)], &[y]);
+        body
+    };
+    let mut source = graph(13);
+    source.set_opset_import("test", 1);
+    let y = output(&mut source, "y", DataType::Float32, &[2]);
+    let mut owner = Node::new(NodeId(0), "GraphOwner", vec![], vec![y]);
+    owner.name = "owner".into();
+    owner.set_domain("test");
+    owner
+        .attributes
+        .insert("bodies[0]".into(), Attribute::Graph(Box::new(body("Relu"))));
+    owner
+        .attributes
+        .insert("bodies".into(), Attribute::Graphs(vec![body("Identity")]));
+    source.insert_node(owner);
+
+    let (candidate, report) = VersionConverter::new()
+        .convert_graph_candidate(&source, 29)
+        .unwrap();
+    assert!(report.is_success(), "{}", report.diagnostics());
+    let candidate = candidate.unwrap();
+    let [first, second] = report.changed_nodes.as_slice() else {
+        panic!("both lexical scopes must produce distinct changed nodes");
+    };
+    assert_eq!(first.scope, second.scope);
+    assert_eq!(first.node_id, second.node_id);
+    assert_ne!(first.op_type, second.op_type);
+    for changed in [first, second] {
+        for root in [&source, &candidate] {
+            let scope = changed.resolve_scope(root).unwrap();
+            assert_eq!(scope.node(changed.node_id).op_type, changed.op_type);
+        }
+    }
 }
 
 #[test]

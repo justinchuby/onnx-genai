@@ -1,10 +1,12 @@
-use nxrt_ir::{Attribute, DataType, Graph, Node, NodeId, static_shape};
+use nxrt_ir::{Attribute, DataType, Graph, Node, NodeId, TensorLayout, static_shape};
 use nxrt_session::{InferenceSession, SessionError, Tensor};
 use std::sync::{Arc, Mutex};
 
 struct ReluVersionProvider {
     cpu: Arc<nxrt_ep_cpu::CpuExecutionProvider>,
     seen: Arc<Mutex<Vec<u64>>>,
+    compiled: Arc<Mutex<Vec<u64>>>,
+    max_opset: u64,
 }
 
 impl nxrt_ep_api::ExecutionProvider for ReluVersionProvider {
@@ -32,8 +34,13 @@ impl nxrt_ep_api::ExecutionProvider for ReluVersionProvider {
         layouts: &[nxrt_ir::TensorLayout],
     ) -> nxrt_ep_api::KernelMatch {
         if node.op_type == "Relu" {
+            if layouts != [TensorLayout::contiguous()] {
+                return nxrt_ep_api::KernelMatch::unsupported(
+                    "test provider needs one contiguous Relu input layout",
+                );
+            }
             self.seen.lock().unwrap().push(opset);
-            if opset == 29 {
+            if opset > self.max_opset {
                 return nxrt_ep_api::KernelMatch::unsupported(
                     "test provider only implements Relu through opset 28; select a provider supporting 29",
                 );
@@ -47,6 +54,9 @@ impl nxrt_ep_api::ExecutionProvider for ReluVersionProvider {
         shapes: &[Vec<usize>],
         opset: u64,
     ) -> nxrt_ep_api::Result<Box<dyn nxrt_ep_api::Kernel>> {
+        if node.op_type == "Relu" {
+            self.compiled.lock().unwrap().push(opset);
+        }
         self.cpu.get_kernel(node, shapes, opset)
     }
     fn allocate(
@@ -234,8 +244,7 @@ fn auto_retains_fp16_group_norm_when_rewrite_is_not_claimed() {
     );
 }
 
-#[test]
-fn compatible_opset_bumps_check_primary_and_additional_provider_claims() {
+fn relu_graph() -> Graph {
     let mut graph = Graph::new();
     graph.set_opset_import("", 11);
     let x = graph.create_named_value("x", DataType::Float32, static_shape([2]));
@@ -245,12 +254,53 @@ fn compatible_opset_bumps_check_primary_and_additional_provider_claims() {
     let mut node = Node::new(NodeId(0), "Relu", vec![Some(x)], vec![y]);
     node.name = "relu".into();
     graph.insert_node(node);
+    graph
+}
+
+#[test]
+fn compatible_opset_bumps_keep_layout_sensitive_primary() {
+    let cpu = Arc::new(nxrt_ep_cpu::CpuExecutionProvider::new().unwrap());
+    let compiled = Arc::new(Mutex::new(Vec::new()));
+    let primary = Arc::new(ReluVersionProvider {
+        cpu: cpu.clone(),
+        seen: Default::default(),
+        compiled: compiled.clone(),
+        max_opset: 29,
+    });
+    for policy in ["auto", "strict"] {
+        compiled.lock().unwrap().clear();
+        let mut session = InferenceSession::builder()
+            .model_graph(relu_graph(), Arc::new(nxrt_loader::WeightStore::new()))
+            .execution_providers(
+                nxrt_session::ExecutionProviderOrder::new(primary.clone()).then(cpu.clone()),
+            )
+            .option("opset_conversion", policy)
+            .build()
+            .unwrap();
+        assert_eq!(session.graph().opset_import(""), Some(29));
+        let input = Tensor::from_f32(&[2], &[-1.0, 2.0]).unwrap();
+        assert_eq!(
+            session.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
+            &[0.0, 2.0]
+        );
+        assert!(
+            compiled.lock().unwrap().contains(&29),
+            "{policy}: primary did not compile Relu at opset 29"
+        );
+    }
+}
+
+#[test]
+fn compatible_opset_bumps_check_primary_and_additional_provider_claims() {
+    let graph = relu_graph();
     let weights = Arc::new(nxrt_loader::WeightStore::new());
     let cpu = Arc::new(nxrt_ep_cpu::CpuExecutionProvider::new().unwrap());
     let seen = Arc::new(Mutex::new(Vec::new()));
     let primary = Arc::new(ReluVersionProvider {
         cpu: cpu.clone(),
         seen: seen.clone(),
+        compiled: Default::default(),
+        max_opset: 28,
     });
     let auto = InferenceSession::builder()
         .model_graph(graph.clone(), weights.clone())
@@ -287,4 +337,57 @@ fn compatible_opset_bumps_check_primary_and_additional_provider_claims() {
         ordered.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
         &[0.0, 2.0]
     );
+}
+
+#[test]
+fn strict_conversion_checks_if_bodies_but_does_not_require_an_if_kernel() {
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 17);
+    let condition = graph.create_named_value("condition", DataType::Bool, static_shape([]));
+    let x = graph.create_named_value("x", DataType::Float32, static_shape([2]));
+    let y = graph.create_named_value("y", DataType::Float32, static_shape([2]));
+    graph.add_input(condition);
+    graph.add_input(x);
+    graph.add_output(y);
+    let choose = graph.insert_node(Node::new(NodeId(0), "If", vec![Some(condition)], vec![y]));
+    for (attribute, op) in [("then_branch", "Relu"), ("else_branch", "Neg")] {
+        let mut branch = Graph::new();
+        let captured = branch.create_named_value("x", DataType::Float32, static_shape([2]));
+        let out = branch.create_named_value("out", DataType::Float32, static_shape([2]));
+        branch.add_output(out);
+        branch.insert_node(Node::new(NodeId(0), op, vec![Some(captured)], vec![out]));
+        graph.set_subgraph(choose, attribute, branch);
+    }
+
+    let weights = Arc::new(nxrt_loader::WeightStore::new());
+    let mut session = InferenceSession::builder()
+        .model_graph(graph.clone(), weights.clone())
+        .option("opset_conversion", "strict")
+        .build()
+        .unwrap();
+    assert_eq!(session.graph().opset_import(""), Some(29));
+    let condition = Tensor::from_raw(DataType::Bool, vec![], &[1]).unwrap();
+    let x = Tensor::from_f32(&[2], &[-1.0, 2.0]).unwrap();
+    assert_eq!(
+        session
+            .run(&[("condition", &condition), ("x", &x)])
+            .unwrap()[0]
+            .to_vec_f32(),
+        &[0.0, 2.0]
+    );
+
+    let limited = InferenceSession::builder()
+        .model_graph(graph, weights)
+        .execution_provider(Arc::new(ReluVersionProvider {
+            cpu: Arc::new(nxrt_ep_cpu::CpuExecutionProvider::new().unwrap()),
+            seen: Default::default(),
+            compiled: Default::default(),
+            max_opset: 28,
+        }))
+        .option("opset_conversion", "strict")
+        .build();
+    assert!(matches!(
+        limited, Err(SessionError::OpsetConversion { diagnostics })
+            if diagnostics.contains("attribute then_branch") && diagnostics.contains("Relu opset 29")
+    ));
 }

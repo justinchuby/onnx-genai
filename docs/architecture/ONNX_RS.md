@@ -965,6 +965,9 @@ the body explicitly. Legacy Cast string `to` names are translated to the
 integer tensor enum. BatchNormalization and Dropout at opset 6 require
 explicit inference `is_test=1` (or another nonzero value); omitted means
 training and is rejected rather than silently changing to inference.
+Later legacy BatchNormalization forms with running statistics use the integer
+`training_mode` attribute and keep their statistic output positions at opset 14
+and newer; live saved statistics cannot be represented and reject conversion.
 
 An existing `Model` retains its source protobuf for lossless metadata. Successful
 conversion synchronizes the graph, functions and opset imports without discarding
@@ -991,7 +994,8 @@ Native sessions use `opset_conversion=auto` under full optimization: a proven
 upgrade is committed, otherwise the source graph is retained with a diagnostic.
 `opset_conversion=strict` rejects unproven upgrades; `none` disables conversion.
 EPContext export retains its existing single-opset policy in automatic mode.
-Rewritten nodes are checked against the selected providers; automatic mode
+Rewritten nodes are checked against the selected providers with the graph's
+per-input shapes, types and layouts; automatic mode
 retains the source graph if a rewrite is unsupported, while strict mode reports
 the provider decline. The check also covers compatible nodes whose effective
 opset changed; moving support from the primary to an additional provider emits

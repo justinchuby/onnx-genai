@@ -1232,23 +1232,57 @@ fn split18(node: &Node, graph: &mut Graph) -> bool {
 }
 
 fn batch14(node: &Node, graph: &mut Graph) -> Result<bool, ConvertError> {
-    if node.outputs().iter().skip(3).any(Option::is_some) {
+    let [Some(x), Some(_), Some(_), Some(mean), Some(var)] = *node.inputs() else {
+        return Err(ConvertError::Adapter {
+            node: node.name.clone(),
+            message: "BatchNormalization requires exactly five present inputs; supply X, scale, B, mean and variance".into(),
+        });
+    };
+    let outputs = node.outputs();
+    if outputs.first().is_none_or(Option::is_none) || outputs.len() > 5 {
+        return Err(ConvertError::Adapter {
+            node: node.name.clone(),
+            message: "BatchNormalization requires Y in output slot 1 and at most five legacy output slots; correct the source outputs".into(),
+        });
+    }
+    if outputs.iter().skip(3).any(Option::is_some) {
         return Err(ConvertError::Adapter { node: node.name.clone(), message: "BatchNormalization training outputs 4 and 5 are unavailable at opset 14; omit those outputs or retain opset 13".into() });
     }
-    let mut changed = false;
-    if node.outputs().iter().skip(1).take(2).any(Option::is_some) {
-        let training = constant(
-            graph,
-            TensorData::from_raw(DataType::Bool, Vec::new(), vec![1]),
-        );
-        set_input(graph, node.id(), 5, Some(training));
-        changed = true;
+    for (index, (&output, input)) in outputs.iter().zip([x, mean, var]).enumerate() {
+        let Some(shape) = output.and_then(|value| graph.value(value).tensor_shape()) else {
+            continue;
+        };
+        let incompatible = (index != 0 && shape.len() != 1)
+            || graph.value(input).tensor_shape().is_some_and(|expected| {
+                expected.len() != shape.len()
+                    || expected.iter().zip(shape).any(|(a, b)| {
+                        matches!((a.as_static(), b.as_static()), (Some(a), Some(b)) if a != b)
+                    })
+            });
+        if incompatible {
+            return Err(ConvertError::Adapter {
+                node: node.name.clone(),
+                message: format!(
+                    "BatchNormalization output slot {} has incompatible shape {shape:?}; match Y to X and each running statistic to its rank-one input, or retain opset 13",
+                    index + 1
+                ),
+            });
+        }
     }
-    if node.outputs().len() > 3 {
-        graph.truncate_outputs(node.id(), 3);
-        changed = true;
+    let training = outputs.len() == 5 || outputs.iter().skip(1).any(Option::is_some);
+    let target_outputs = if training { 3 } else { 1 };
+    if outputs.len() != target_outputs {
+        let mut converted = outputs.to_vec();
+        converted.resize(target_outputs, None);
+        graph.set_node_outputs(node.id(), converted);
     }
-    Ok(changed)
+    if training {
+        graph
+            .node_mut(node.id())
+            .attributes_mut()
+            .insert("training_mode".into(), Attribute::Int(1));
+    }
+    Ok(training || outputs.len() != target_outputs)
 }
 
 fn grid_sample20(node: &Node, graph: &mut Graph) -> Result<bool, ConvertError> {
