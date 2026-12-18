@@ -256,8 +256,8 @@ impl CpuExecutionProvider {
     }
 
     /// Share the backing used by ordinary raw Host buffers, not managed pools.
-    pub fn raw_host_allocator(&self) -> &Arc<dyn nxrt_memory_api::DeviceAllocator> {
-        &self.context.memory
+    pub fn raw_host_allocator(&self) -> &dyn nxrt_memory_api::DeviceAllocator {
+        self.context.memory.as_ref()
     }
 
     fn context_mut(&mut self) -> Result<&mut CpuExecutionContext> {
@@ -1321,12 +1321,16 @@ impl ExecutionProvider for CpuExecutionProvider {
             return memory.allocate(size, alignment, self.device);
         }
 
-        nxrt_ep_api::host_buffer::allocate(
-            self.raw_host_allocator().as_ref(),
-            self.device,
-            size,
-            alignment,
-        )
+        // SAFETY: The provider owns this backing across every use; its raw
+        // deallocation path returns the original pointer and layout to it.
+        unsafe {
+            nxrt_ep_api::host_buffer::allocate(
+                self.raw_host_allocator(),
+                self.device,
+                size,
+                alignment,
+            )
+        }
     }
 
     fn stable_input_backing<'a>(

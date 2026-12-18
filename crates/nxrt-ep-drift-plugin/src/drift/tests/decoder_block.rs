@@ -13783,6 +13783,7 @@ fn metal_v5_host_copy_async_completes_before_returning_its_fence() -> anyhow::Re
         graph_compiler: None,
     };
     let leaf = provider.control_flow_leaf();
+    assert!(Arc::ptr_eq(&provider.host, &leaf.host));
     let mut raw = provider.allocate(7, 64)?;
     assert_eq!(raw.len(), 7);
     assert_eq!(raw.as_ptr().addr() % 64, 0);

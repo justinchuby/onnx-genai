@@ -10,7 +10,12 @@ use crate::{DeviceBuffer, EpError, Result};
 /// The caller retains the allocator and releases the buffer through that same
 /// backing with its original layout. No managed pool or retirement policy is
 /// attached by this helper.
-pub fn allocate(
+///
+/// # Safety
+/// The caller must ensure that the backing maintains a unique, Host-readable
+/// and writable allocation until all buffer uses complete, and pair the buffer
+/// with a provider that releases it through the exact backing instance.
+pub unsafe fn allocate(
     backing: &dyn DeviceAllocator,
     device: DeviceId,
     bytes: usize,
@@ -66,7 +71,8 @@ mod tests {
             }
         }
 
-        let error = allocate(&DeviceBacking, DeviceId::cpu(), 8, 1).unwrap_err();
+        // SAFETY: No buffer is returned for a device-backed allocator.
+        let error = unsafe { allocate(&DeviceBacking, DeviceId::cpu(), 8, 1) }.unwrap_err();
         assert!(error.to_string().contains("supply a Host allocator"));
     }
 }
