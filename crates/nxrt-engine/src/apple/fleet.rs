@@ -39,6 +39,9 @@ pub struct Assignment {
     /// Enable direct normalization only when included in calibration.
     #[serde(default)]
     pub ane_direct_input: bool,
+    /// Preserve the procedure width used for costing and execution.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ane_tile_rows: Option<NonZeroUsize>,
     pub route: Route,
 }
 
@@ -123,6 +126,13 @@ impl FleetPlan {
                 "model '{}' needs an absolute path and prompt_rows within context. Re-run --serve-plan",
                 m.id
             );
+            if let Some(rows) = m.ane_tile_rows {
+                ensure!(
+                    !matches!(m.route, Route::Drift) && i32::try_from(rows.get()).is_ok(),
+                    "model '{}' has ane_tile_rows={rows} but needs an ANE route and a positive signed 32-bit width. Re-run --serve-plan",
+                    m.id
+                );
+            }
             let (Route::Host { regions, .. }
             | Route::DecodeGuard { regions, .. }
             | Route::Split { regions }
@@ -212,6 +222,9 @@ impl FleetPlan {
             p.prompt_rows = m.prompt_rows;
             p.blockwise = m.ane_blockwise;
             p.direct_input = m.ane_direct_input;
+            if let Some(rows) = m.ane_tile_rows {
+                p.tile_rows = rows;
+            }
             p.drift_projection = projection.then(|| library.clone());
             p.assigned = Some(Arc::new(Regions(regions.0.clone())));
             Arc::new(p)
@@ -273,6 +286,7 @@ impl FleetPlan {
             route,
             ane_blockwise = m.ane_blockwise,
             ane_direct_input = m.ane_direct_input,
+            ane_tile_rows = ?m.ane_tile_rows,
             context = m.context.get(),
             "applied Apple fleet placement"
         );
@@ -289,6 +303,7 @@ mod tests {
             id: id.into(),
             ane_blockwise: false,
             ane_direct_input: false,
+            ane_tile_rows: None,
             identity: [1; 32],
             path: std::env::current_dir().unwrap().canonicalize().unwrap(),
             context: NonZeroUsize::new(16).unwrap(),
@@ -378,14 +393,18 @@ mod tests {
         assert!(plan.configure("local", Path::new(".."), &mut base).is_err());
         plan.models[0].ane_blockwise = true;
         plan.models[0].ane_direct_input = true;
+        plan.models[0].ane_tile_rows = NonZeroUsize::new(192);
         let plan_json = serde_json::to_string(&plan)?;
         plan = serde_json::from_str(&plan_json)?;
         assert!(plan.models[0].ane_blockwise && plan.models[0].ane_direct_input);
+        assert_eq!(plan.models[0].ane_tile_rows, NonZeroUsize::new(192));
         let mut host = base.clone();
         plan.configure("local", path, &mut host)?;
         assert!(host.host_placement.is_some() && !host.gguf_import.fixed_attention);
         assert_eq!(host.native_device, Some(NativeDecodeDevice::Cpu));
         plan.models[0].route = Route::Drift;
+        assert!(plan.validate().is_err());
+        plan.models[0].ane_tile_rows = None;
         let mut whole = base.clone();
         plan.configure("local", path, &mut whole)?;
         assert!(whole.gguf_import.fixed_attention && whole.host_prefill.is_none());

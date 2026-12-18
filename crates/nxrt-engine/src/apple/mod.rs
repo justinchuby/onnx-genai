@@ -22,6 +22,7 @@ pub struct ApplePlacement {
     /// Preserve Q4_0 codes as blockwise constants during MIL lowering.
     pub blockwise: bool,
     direct_input: bool,
+    tile_rows: NonZeroUsize,
     pub weight_bytes: NonZeroU64,
     pub prompt_rows: NonZeroUsize,
     pub decode_steps: usize,
@@ -47,6 +48,13 @@ impl std::fmt::Debug for Model {
 }
 
 impl ApplePlacement {
+    fn profile(&self) -> nxrt_ep_ane::prefill::Profile {
+        nxrt_ep_ane::prefill::Profile {
+            tile_rows: self.tile_rows,
+            ..provider::profile(self.decode)
+        }
+    }
+
     pub fn new(decode: bool) -> Self {
         Self {
             decode,
@@ -56,6 +64,7 @@ impl ApplePlacement {
             calibrate_projection: false,
             blockwise: false,
             direct_input: true,
+            tile_rows: provider::profile(decode).tile_rows,
             drift_projection: None,
             assigned: None,
             siblings: None,
@@ -82,14 +91,10 @@ impl HostPlacement for ApplePlacement {
                 funding: OnceLock::new(),
             })
         });
-        let ep = provider::provider(
-            cpu,
-            provider::profile(self.decode),
-            self.drift_projection.as_deref(),
-        )?
-        .with_direct_normalization(self.direct_input)
-        .with_admission(admission.clone())
-        .with_program_pool(model.pool.clone());
+        let ep = provider::provider(cpu, self.profile(), self.drift_projection.as_deref())?
+            .with_direct_normalization(self.direct_input)
+            .with_admission(admission.clone())
+            .with_program_pool(model.pool.clone());
         let ep = if self.blockwise {
             ep.with_blockwise_weights()
         } else {
@@ -117,7 +122,7 @@ impl HostPlacementRun for PlacementRun {
         let Some((slots, _)) = policy.siblings.as_ref().and_then(|m| m.funding.get()) else {
             return Ok(false);
         };
-        let offers = provider::profile(policy.decode).estimate_regions(graph, rows)?;
+        let offers = policy.profile().estimate_regions(graph, rows)?;
         Ok(offers
             .iter()
             .any(|r| r.prefill_saved_us > 0. && slots.contains(&(r.node.0, r.weight_bytes.get()))))
@@ -132,8 +137,9 @@ impl HostPlacementRun for PlacementRun {
         scope: &crate::ProcessorAllocationScope,
     ) -> Result<()> {
         let policy = &self.worker_policy;
-        let regions =
-            provider::profile(policy.decode).estimate_regions(graph, policy.prompt_rows)?;
+        let regions = policy
+            .profile()
+            .estimate_regions(graph, policy.prompt_rows)?;
         let (selected, bytes) = if let Some(assigned) = &policy.assigned {
             let indices = assigned.resolve(&regions)?;
             if indices.is_empty() {

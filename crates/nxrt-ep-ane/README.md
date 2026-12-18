@@ -1133,6 +1133,54 @@ in 128/192/192/128 tile order. All four runs produced identical sets of
 256. Keep the default at 128. Fewer launches alone do not predict the
 fastest width for a given prompt mix.
 
+#### Calibrating the tile width per model
+
+The serving probe accepts a fixed `ane_tile_rows` per model (default
+128) and optional extra widths in `ane_tile_candidates`. To extend the
+six-way arrival-window example, set these fields before saving the
+search input.
+
+```python
+plan["models"][0].update(ane_tile_rows=128, ane_tile_candidates=[192])
+plan["drift_search"]["max_candidates"] = 10
+```
+
+Widths must be distinct positive signed 32-bit integers, including
+the baseline. Extra widths require `drift_search`. They combine across
+models, input modes and weight formats under the same candidate limit.
+Whole Drift skips that model's alternatives. In the example, four of
+six placements have a Host path for model zero, adding four trials.
+
+The probe recomputes region savings using the candidate's launch count
+and padded tail. It then ranks complete requests under the same latency,
+prediction and residency checks as the baseline. With a traffic mix,
+the score measures weighted pair completion, so use `max_first_token_ms`
+to constrain a smaller request that finishes before its peer. The
+`tile_rows` list in candidate logs contains model index and override
+pairs. The exported plan records the resolved `ane_tile_rows` on every
+Host-capable assignment. The server uses that width for eligibility,
+funding and execution. Older plans without a width retain 128 rows.
+
+On M5 Ultra the ten-way search selected the 1500 µs window at 128
+rows with a score of 615.13 ms. The same route at 192 scored 618.74 ms.
+The static mixed routes scored 679.85 and 674.75 ms respectively.
+Three trials missed a latency limit and three changed prediction 34.
+
+Replay the exported plan, then use a separate control copy that changes
+only the small assignment's width to 192. Both contained 24 funded
+regions. The same 50 HTTP pairs per launch gave these warm medians.
+
+| Tile rows | ANE calls including startup | Small first text during decode, ms | Small first text together, ms | Pair together, ms | Large worst gap together, ms |
+|---:|---:|---:|---:|---:|---:|
+| 128 | 2232 | 134.28 | 133.82 | 559.15 | 6.75 |
+| 192 | 1488 | 133.16 | 133.77 | 559.30 | 6.76 |
+
+Together uses small-first submission. All 200 texts matched whole Drift.
+Both launches staged zero input bytes and used the alternate only for
+the 30 overlapping requests. The lower dispatch count did not produce
+a clear HTTP latency win. Maximum gaps in the final isolated group
+reached 11.03 and 17.19 ms despite passing the median constraint.
+
 #### Guard startup cost
 
 The server now exercises the selected alternate at its calibrated row

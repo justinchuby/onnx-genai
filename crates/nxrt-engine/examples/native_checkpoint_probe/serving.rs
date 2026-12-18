@@ -80,6 +80,8 @@ struct Placement {
     literal: Vec<usize>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     staged: Vec<usize>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    tile_rows: Vec<(usize, NonZeroUsize)>,
 }
 
 #[cfg(feature = "ane")]
@@ -150,6 +152,18 @@ impl Config {
 
     fn placements(&self) -> anyhow::Result<Vec<Placement>> {
         for (i, m) in self.models.iter().enumerate() {
+            ensure!(
+                self.drift_search.is_some() || m.ane_tile_candidates.is_empty(),
+                "model {i} has ane_tile_candidates without drift_search. Configure a bounded search or set one ane_tile_rows width"
+            );
+            let mut widths = std::collections::HashSet::new();
+            for &rows in std::iter::once(&m.ane_tile_rows).chain(&m.ane_tile_candidates) {
+                ensure!(
+                    i32::try_from(rows.get()).is_ok() && widths.insert(rows),
+                    "model {i} has duplicate or oversized ANE tile width {rows}. Use distinct positive signed 32-bit widths including the baseline ane_tile_rows={}",
+                    m.ane_tile_rows
+                );
+            }
             ensure!(
                 m.max_decode_gap_ms.is_none() || m.decode_steps > 0,
                 "model {i} needs positive decode_steps to measure max_decode_gap_ms"
@@ -302,6 +316,26 @@ impl Config {
                 }
             }
         }
+        // Each model chooses one width. Extend only the prefix built for
+        // earlier models, so independent choices compose without retesting
+        // a width on top of another width for the same model.
+        for (index, model) in self.models.iter().enumerate() {
+            let prefix = plans.len();
+            for &width in &model.ane_tile_candidates {
+                for i in 0..prefix {
+                    if plans[i].whole.contains(&index) {
+                        continue;
+                    }
+                    ensure!(
+                        plans.len() < search.max_candidates.get(),
+                        "model {index} ane_tile_candidates exceed max_candidates. Reduce the widths or raise the search limit"
+                    );
+                    let mut next = plans[i].clone();
+                    next.tile_rows.push((index, width));
+                    plans.push(next);
+                }
+            }
+        }
         if search.whole_reference {
             let index=plans.iter().position(|p|p.whole.len()==self.models.len()).context(
                 "whole_reference requires all models eligible and enough max_sessions for whole Drift"
@@ -313,6 +347,9 @@ impl Config {
 
     fn for_candidate(&self, placement: &Placement) -> std::borrow::Cow<'_, Self> {
         let mut config = std::borrow::Cow::Borrowed(self);
+        for &(i, width) in &placement.tile_rows {
+            config.to_mut().models[i].ane_tile_rows = width;
+        }
         for &i in &placement.staged {
             config.to_mut().models[i].ane_direct_input = false;
         }
@@ -344,8 +381,16 @@ struct Model {
     ane_blockwise: bool,
     #[serde(default)]
     ane_direct_input: bool,
+    #[serde(default = "default_tile_rows")]
+    ane_tile_rows: NonZeroUsize,
+    #[serde(default)]
+    ane_tile_candidates: Vec<NonZeroUsize>,
     ane_decode: bool,
     drift_projection: Option<PathBuf>,
+}
+
+fn default_tile_rows() -> NonZeroUsize {
+    apple::profile(false).tile_rows
 }
 
 impl Model {
@@ -445,7 +490,8 @@ fn serve(
         None
     };
     let mut host;
-    let profile = apple::profile(model.ane_decode && !split);
+    let mut profile = apple::profile(model.ane_decode && !split);
+    profile.tile_rows = model.ane_tile_rows;
     let (native, prompt, counters, mut decode) =
         if let Some(engine) = engine.as_mut().filter(|_| !split) {
             let prompt = engine.tokenize(&model.prompt)?;
@@ -1373,6 +1419,7 @@ fn with_workers<T>(
                         .identity
                         .context("Apple plan export requires an imported checkpoint")?,
                     ane_direct_input: m.ane_direct_input && !drift.whole.contains(&i),
+                    ane_tile_rows: (!drift.whole.contains(&i)).then_some(m.ane_tile_rows),
                     ane_blockwise: m.ane_blockwise && !drift.whole.contains(&i),
                     id: m.id.clone().with_context(|| {
                         format!("supply an id for model {i} to export the validated placement")
@@ -1419,6 +1466,8 @@ mod tests {
             setup_us_per_region: None,
             ane_blockwise: false,
             ane_direct_input: false,
+            ane_tile_rows: default_tile_rows(),
+            ane_tile_candidates: vec![],
             ane_decode: true,
             drift_projection: None,
         }
@@ -1551,6 +1600,71 @@ mod tests {
         let slots = assign(&config, &[ready(), ready()]).unwrap();
         assert_eq!(slots[0].len(), 1);
         assert!(slots[1].is_empty());
+    }
+
+    #[test]
+    fn tile_search_is_per_model_bounded_and_skips_whole_drift() -> anyhow::Result<()> {
+        let mut config: Config = serde_json::from_value(json!({
+            "ane_weight_bytes": 1024, "setup_us_per_region": 0, "runs": 1,
+            "models": [model(1), model(1)],
+            "drift_search": {
+                "library": "test.dylib", "eligible": [0,1], "max_sessions": 2,
+                "max_candidates": 35, "include_split": true, "whole_reference": true
+            }
+        }))?;
+        let width = |n| NonZeroUsize::new(n).unwrap();
+        config.models[0].ane_tile_candidates = vec![width(64), width(192)];
+        config.models[1].ane_tile_candidates = vec![width(256)];
+        // Per model, one whole Drift option and two Host routes per width.
+        let plans = config.placements()?;
+        assert_eq!(plans.len(), 7 * 5);
+        assert_eq!(plans[0].whole, [0, 1]);
+        for plan in &plans {
+            assert!(plan.tile_rows.iter().all(|(i, _)| !plan.whole.contains(i)));
+            assert!(plan.tile_rows.windows(2).all(|pair| pair[0].0 < pair[1].0));
+        }
+        let both = plans
+            .iter()
+            .find(|p| p.decode_only == [0, 1] && p.tile_rows == [(0, width(192)), (1, width(256))])
+            .unwrap();
+        let trial = config.for_candidate(both);
+        assert_eq!(trial.models[0].ane_tile_rows, width(192));
+        assert_eq!(trial.models[1].ane_tile_rows, width(256));
+        assert_eq!(config.models[0].ane_tile_rows, default_tile_rows());
+
+        config.drift_search.as_mut().unwrap().max_candidates = width(34);
+        assert!(
+            config
+                .placements()
+                .unwrap_err()
+                .to_string()
+                .contains("max_candidates")
+        );
+        config.models[0].ane_tile_candidates = vec![default_tile_rows()];
+        assert!(
+            config
+                .placements()
+                .unwrap_err()
+                .to_string()
+                .contains("duplicate")
+        );
+        config.models[0].ane_tile_candidates = vec![width(i32::MAX as usize + 1)];
+        assert!(
+            config
+                .placements()
+                .unwrap_err()
+                .to_string()
+                .contains("oversized")
+        );
+        config.drift_search = None;
+        assert!(
+            config
+                .placements()
+                .unwrap_err()
+                .to_string()
+                .contains("without drift_search")
+        );
+        Ok(())
     }
 
     #[test]
@@ -1700,6 +1814,7 @@ mod tests {
                 peer_wait_us: None,
                 literal: vec![],
                 staged: vec![],
+                tile_rows: vec![],
             };
             let adapted = selected.with_adaptive(&[0, 1, 2]);
             assert_eq!(adapted.decode_only, [2, 0]);
