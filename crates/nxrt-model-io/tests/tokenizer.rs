@@ -208,6 +208,71 @@ fn partial_bpe_byte_rows_apply_to_whole_scalars_only() {
 }
 
 #[test]
+fn partial_bpe_fallback_participates_in_word_merges_and_affixes() {
+    let load = |model| {
+        let doc = serde_json::json!({"version":"1.0","model":model});
+        Tokenizer::from_json_bytes(&serde_json::to_vec(&doc).unwrap(), "partial BPE").unwrap()
+    };
+    let tok = load(serde_json::json!({"type":"BPE","byte_fallback":true,
+        "vocab":{"<0xC3>":0,"<0xA9>":1,"<0xC3><0xA9>":2,"a":3,"a<0xC3><0xA9>":4},
+        "merges":[["<0xC3>","<0xA9>"],["a","<0xC3><0xA9>"]]}));
+    assert_eq!(tok.encode("é").unwrap(), [2]);
+    assert_eq!(tok.encode("aé").unwrap(), [4]);
+    assert_eq!(tok.token_id_inventory().len(), 5);
+    assert_eq!(tok.token_id("<0x00>"), None);
+    let tok = load(
+        serde_json::json!({"type":"BPE","byte_fallback":true,"end_of_word_suffix":"!",
+        "vocab":{"a":0,"a!":1,"<0xC3>":2,"<0xA9>":3,"é!":4},"merges":[]}),
+    );
+    assert_eq!(tok.encode("aé").unwrap(), [0, 4]);
+    assert_eq!(tok.encode("éa").unwrap(), [2, 3, 1]);
+    assert!(
+        tok.encode("èa")
+            .unwrap_err()
+            .to_string()
+            .contains("affixed word")
+    );
+}
+
+#[test]
+fn sparse_added_tokens_preserve_declared_ids_and_unicode_word_boundaries() {
+    let mut doc = serde_json::json!({"version":"1.0","model":{"type":"WordLevel","unk_token":"?","vocab":{"?":0,"x":2}},
+        "added_tokens":[{"id":2,"content":"x","single_word":true,"normalized":false},
+            {"id":3,"content":"<s>","special":true}]});
+    let tok =
+        Tokenizer::from_json_bytes(&serde_json::to_vec(&doc).unwrap(), "sparse additions").unwrap();
+    assert_eq!(tok.token_id("<s>"), Some(3));
+    assert_eq!(tok.decode(&[2]).unwrap(), "x");
+    assert_eq!(tok.encode("x\u{301}").unwrap(), [0]);
+    doc["added_tokens"][1]["id"] = 2.into();
+    let error = Tokenizer::from_json_bytes(&serde_json::to_vec(&doc).unwrap(), "collision")
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("reuses id 2"));
+}
+
+#[test]
+fn sparse_canonical_piece_normalization_precedes_splitting() {
+    let mut doc = serde_json::json!({"version":"2.0","piece_normalizer":{"type":"Metaspace",
+        "replacement":"▁","prepend":"always","whitespace_match":"only_space"},
+        "model":{"type":"BPE","vocab":{"▁":0,"a":3},"merges":[]}});
+    let load = |doc: &serde_json::Value| {
+        Tokenizer::from_json_bytes(&serde_json::to_vec(doc).unwrap(), "canonical sparse")
+    };
+    assert_eq!(load(&doc).unwrap().encode("a").unwrap(), [0, 3]);
+    doc["piece_normalizer"]["type"] = "Unknown".into();
+    assert!(
+        load(&doc)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("piece_normalizer")
+    );
+    doc["version"] = "3.0".into();
+    assert!(load(&doc).err().unwrap().to_string().contains("version"));
+}
+
+#[test]
 fn legacy_segment_ids_survive_padding_and_pair_truncation() {
     let mut doc: serde_json::Value = serde_json::from_str(include_str!(
         "../../../tests/fixtures/tiny-llm/tokenizer.json"

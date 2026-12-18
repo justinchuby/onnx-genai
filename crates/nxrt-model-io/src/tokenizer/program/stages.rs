@@ -26,9 +26,26 @@ enum Stage {
 }
 
 impl Stages {
-    pub fn new(doc: &Value, normalizer: bool) -> Result<Self> {
+    pub fn normalizer(doc: &Value) -> Result<Self> {
         let mut steps = Vec::new();
-        compile(doc, normalizer, &mut steps)?;
+        compile(doc, true, &mut steps)?;
+        Ok(Self(steps.into()))
+    }
+    pub fn pre_tokenizer(piece: &Value, doc: &Value) -> Result<Self> {
+        let mut steps = Vec::new();
+        if !piece.is_null() {
+            steps.push(match piece["type"].as_str() {
+                Some("PrefixSpace") => Stage::PrefixSpace,
+                Some("Metaspace") if piece["whitespace_match"] == "only_space" => Stage::Metaspace {
+                    symbol: serde_json::from_value(piece["replacement"].clone())?,
+                    scheme: prepend_scheme(piece["prepend"].as_str(), None)?,
+                    replace: true,
+                    split: false,
+                },
+                _ => return Err("unsupported piece_normalizer for extended tokenizer; use PrefixSpace or Metaspace with only_space whitespace matching".into()),
+            });
+        }
+        compile(doc, false, &mut steps)?;
         Ok(Self(steps.into()))
     }
     pub fn normalize(&self, text: &str, raw: bool) -> Result<String> {

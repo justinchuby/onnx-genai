@@ -77,8 +77,9 @@ impl Model {
             }
         }
         let fallback = if super::incomplete_byte_fallback(&model) {
+            let fallback = PartialBytes::new(&model)?;
             model["byte_fallback"] = false.into();
-            Some(Box::new(PartialBytes::new(&model)?))
+            fallback.map(Box::new)
         } else {
             None
         };
@@ -130,6 +131,14 @@ fn declared(ids: &[u32], id: u32) -> u32 {
 
 impl Extended {
     pub fn new(source: &[u8], mut doc: Value, decoder: Option<DecodeStage>) -> Result<Self> {
+        if let Some(version) = doc.get("version")
+            && version != "1.0"
+            && version != "2.0"
+        {
+            return Err(
+                format!("unsupported tokenizer version {version}; supply 1.0 or 2.0 JSON").into(),
+            );
+        }
         let model = Arc::new(Model::load(doc["model"].take())?);
         // GGUF models can reproduce the vocabulary and merges from their
         // loaded facts. Only legacy layouts need the original sparse aliases.
@@ -142,8 +151,8 @@ impl Extended {
             }
             Model::Packed { .. } => std::str::from_utf8(source)?.into(),
         };
-        let normalizers = Stages::new(&doc["normalizer"], true)?;
-        let splits = Stages::new(&doc["pre_tokenizer"], false)?;
+        let normalizers = Stages::normalizer(&doc["normalizer"])?;
+        let splits = Stages::pre_tokenizer(&doc["piece_normalizer"], &doc["pre_tokenizer"])?;
         let mut spec = components();
         for k in ["post_processor", "padding", "truncation"] {
             spec[k] = doc[k].take();
@@ -165,9 +174,23 @@ impl Extended {
             let id = if let Some(id) = model.token_to_id(name) {
                 id
             } else {
-                let id = u32::try_from(next)?;
-                next += 1;
-                id
+                // Sparse model IDs are independent of the packed row count.
+                // Never let an addition shadow a declared model row.
+                if let Model::Packed { local, .. } = model.as_ref()
+                    && !local.is_empty()
+                {
+                    let id = serde_json::from_value::<u32>(item["id"].clone()).map_err(|_| {
+                        format!("sparse tokenizer added token {name:?} needs a numeric id")
+                    })?;
+                    if local.contains_key(&id) || added.contains_key(&id) {
+                        return Err(format!("sparse tokenizer added token {name:?} reuses id {id}; assign an unused token id").into());
+                    }
+                    id
+                } else {
+                    let id = u32::try_from(next)?;
+                    next += 1;
+                    id
+                }
             };
             let special = item["special"] == true;
             let normalized = item["normalized"].as_bool().unwrap_or(!special);
@@ -401,7 +424,7 @@ impl Matchers {
         for hit in m.matcher.find_iter(text) {
             let (id, whitespace) = m.tokens[hit.pattern().as_usize()];
             let t = &added[&id];
-            let word = |c: char| c.is_alphanumeric() || c == '_';
+            let word = regex_syntax::is_word_character;
             if hit.start() < cursor
                 || t.single_word
                     && (text[..hit.start()].ends_with(word) || text[hit.end()..].starts_with(word))
@@ -502,25 +525,41 @@ fn truncate(
     Ok(())
 }
 
-// 1.0 requires a total BPE fallback table. A legacy table may cover just
-// some scalars. Never expose synthetic rows or emit a partial UTF-8 sequence.
+// 1.0 requires a total fallback table. Complete it only in a private merge
+// encoder. The public vocabulary and unknown handling stay with the original
+// model, and no synthetic row may escape into an encoding.
 struct PartialBytes {
-    rows: [Option<u32>; 256],
-    ignore_merges: bool,
+    merge: tokenizers::Tokenizer,
+    present: [bool; 256],
+    affixed: bool,
 }
+
 impl PartialBytes {
-    fn new(model: &Value) -> Result<Self> {
-        let mut rows = [None; 256];
-        for (byte, row) in rows.iter_mut().enumerate() {
-            if let Some(id) = model["vocab"].get(format!("<0x{byte:02X}>")) {
-                *row = Some(serde_json::from_value(id.clone())?);
+    fn new(model: &Value) -> Result<Option<Self>> {
+        let mut complete = model.clone();
+        let vocab = complete["vocab"]
+            .as_object_mut()
+            .ok_or("missing BPE vocabulary")?;
+        let mut present = [false; 256];
+        for (byte, exists) in present.iter_mut().enumerate() {
+            let token = format!("<0x{byte:02X}>");
+            *exists = vocab.contains_key(&token);
+            if !*exists {
+                vocab.insert(token, u32::try_from(vocab.len())?.into());
             }
         }
-        Ok(Self {
-            rows,
-            ignore_merges: model["ignore_merges"] == true,
-        })
+        if !present.contains(&true) {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            merge: crate::tokenizer::model_encoder(complete)?,
+            present,
+            affixed: ["continuing_subword_prefix", "end_of_word_suffix"]
+                .iter()
+                .any(|k| model[*k].as_str().is_some_and(|v| !v.is_empty())),
+        }))
     }
+
     fn encode(
         &self,
         core: &tokenizers::Tokenizer,
@@ -528,30 +567,40 @@ impl PartialBytes {
         opts: &tokenizers::EncodeOptions,
         out: &mut Vec<tokenizers::Token>,
     ) -> Result<()> {
-        if self.ignore_merges && core.token_to_id(text).is_some() {
-            return core.encode_into(text, opts, out);
+        let original_len = core.get_vocab_size(false);
+        self.merge.encode_into(text, opts, out)?;
+        if out.iter().all(|id| (id.id() as usize) < original_len) {
+            return Ok(());
         }
+        out.clear();
+        if self.affixed {
+            // Splitting this word would reapply its prefix or suffix at an
+            // artificial boundary. Do not silently change model input IDs.
+            return Err("incomplete BPE byte fallback for an affixed word; provide all byte rows for the decorated characters".into());
+        }
+        // Only split at scalars missing one or more byte rows. Runs of
+        // representable scalars retain their joint BPE merge order.
         let mut start = 0;
+        let mut covered = true;
         for (at, c) in text.char_indices() {
             let scalar = &text[at..at + c.len_utf8()];
-            if core.token_to_id(scalar).is_some()
-                || !scalar.bytes().all(|b| self.rows[b as usize].is_some())
-            {
-                continue;
+            let available = core.token_to_id(scalar).is_some()
+                || scalar.bytes().all(|b| self.present[b as usize]);
+            if available != covered {
+                if start < at {
+                    let encoder = if covered { &self.merge } else { core };
+                    encoder.encode_into(&text[start..at], opts, out)?;
+                }
+                start = at;
+                covered = available;
             }
-            if start < at {
-                core.encode_into(&text[start..at], opts, out)?;
-            }
-            out.extend(
-                scalar
-                    .bytes()
-                    .filter_map(|b| self.rows[b as usize])
-                    .map(tokenizers::Token::from),
-            );
-            start = at + scalar.len();
         }
-        if start < text.len() {
-            core.encode_into(&text[start..], opts, out)?;
+        let encoder = if covered { &self.merge } else { core };
+        encoder.encode_into(&text[start..], opts, out)?;
+        if out.iter().any(|id| (id.id() as usize) >= original_len) {
+            return Err(
+                "BPE fallback emitted a missing byte row; provide a complete byte table".into(),
+            );
         }
         Ok(())
     }
