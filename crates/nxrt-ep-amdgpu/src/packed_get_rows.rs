@@ -15,20 +15,20 @@ use crate::hip::{CopyKind, HipDevice, HipKernel, overlaps, ptr_arg};
 const THREADS: u32 = 256;
 
 fn invalid(message: impl std::fmt::Display) -> EpError {
-    EpError::KernelFailed(format!("AMD GPU Q8_0 GetRows: {message}"))
+    EpError::KernelFailed(format!("AMD GPU packed GetRows: {message}"))
 }
 
 pub(crate) struct Geometry(Metadata);
 
 impl Geometry {
     pub(crate) fn from_spec(spec: PackedGetRows) -> Result<Self> {
-        if spec.format != Format::Q8_0
+        if !matches!(spec.format, Format::Q8_0 | Format::Q5_0)
             || spec.batch_dims != 0
             || spec.output_dtype != DataType::Float32
             || spec.shape.len() != 2
         {
             return Err(invalid(
-                "requires a rank-2 Q8_0 table, batch_dims=0, and a Float32 result; use a provider supporting other layouts",
+                "requires a rank-2 Q8_0 or Q5_0 table, batch_dims=0, and a Float32 result; use a provider supporting other layouts",
             ));
         }
         let shape = spec
@@ -85,7 +85,7 @@ impl Drop for StatusFlag {
     fn drop(&mut self) {
         // SAFETY: This flag uniquely owns the allocation; its uses are synchronous.
         if let Err(error) = unsafe { self.hip.free(self.address.as_ptr()) } {
-            tracing::error!(%error, "AMD GPU Q8_0 GetRows status release failed");
+            tracing::error!(%error, "AMD GPU packed GetRows status release failed");
         }
     }
 }
@@ -173,6 +173,10 @@ impl Kernel for GetRows {
         let mut lanes = layout.lanes as u64;
         let mut width = layout.row_elements as u64;
         let mut rows = layout.rows as i64;
+        let (block_width, block_bytes) = self.geometry.0.format().block();
+        let mut block_width = block_width as u32;
+        let mut block_bytes = block_bytes as u32;
+        let mut table_is_q5 = i32::from(self.geometry.0.format() == Format::Q5_0);
         let mut ids_are_i64 = i32::from(ids.dtype == DataType::Int64);
         let mut args = [
             ptr_arg(&mut table_ptr),
@@ -181,6 +185,9 @@ impl Kernel for GetRows {
             ptr_arg(&mut lanes),
             ptr_arg(&mut width),
             ptr_arg(&mut rows),
+            ptr_arg(&mut block_width),
+            ptr_arg(&mut block_bytes),
+            ptr_arg(&mut table_is_q5),
             ptr_arg(&mut ids_are_i64),
             ptr_arg(&mut flag_ptr),
         ];
@@ -206,14 +213,37 @@ impl Kernel for GetRows {
                 CopyKind::DeviceToHost,
             )?;
         }
+
         if failed != 0 {
             return Err(EpError::InvalidTensorData {
                 reason: format!(
-                    "AMD GPU Q8_0 GetRows: index outside [{}, {}); supply valid embedding IDs",
-                    -rows, rows
+                    "AMD GPU {} GetRows: index outside [{}, {}); supply valid embedding IDs",
+                    self.geometry.0.format().name(),
+                    -rows,
+                    rows
                 ),
             });
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn get_rows_admits_only_implemented_format_geometry() {
+        let spec = |format, width| PackedGetRows {
+            format,
+            shape: vec![7, width],
+            batch_dims: 0,
+            output_dtype: DataType::Float32,
+        };
+        assert!(Geometry::from_spec(spec(Format::Q8_0, 576)).is_ok());
+        assert!(Geometry::from_spec(spec(Format::Q5_0, 896)).is_ok());
+        assert!(Geometry::from_spec(spec(Format::Q5_0, 897)).is_err());
+        assert!(Geometry::from_spec(spec(Format::Q4K, 1024)).is_err());
+        assert!(Geometry::from_spec(spec(Format::Q5_1, 896)).is_err());
     }
 }
