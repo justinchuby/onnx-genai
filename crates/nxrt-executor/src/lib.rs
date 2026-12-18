@@ -3,6 +3,9 @@
 mod artifacts;
 mod epcontext;
 mod functions;
+mod initializers;
+mod kernel;
+mod maps;
 mod node_state;
 mod passes;
 mod runtime_error;
@@ -11,7 +14,7 @@ mod semantic_path;
 pub use artifacts::{
     ArtifactBuildFailure, ArtifactBuildTransaction, ArtifactScope,
     CapturedProviderArtifactRequirement, CompiledProviderArtifacts, ExecutorRouteResidency,
-    record_cleanup_error,
+    cleanup_provider_call, record_cleanup_error,
 };
 pub use epcontext::{EpContextPlacement, restore_ep_context_nodes, validate_ep_context_opsets};
 pub use functions::{
@@ -19,6 +22,12 @@ pub use functions::{
     expand_model_function_nodes, legalize_declined_model_functions, legalize_for_placement,
     node_capability, uses_managed_strings,
 };
+pub use initializers::PendingInitializerBuffers;
+pub use kernel::{
+    CompiledKernel, ConstantState, GraphRebindContext, KernelCompilation, NodeConstantStates,
+    format_node_identity, is_immutable_initializer, resolve_kernel_constant_inputs,
+};
+pub use maps::{FastMap, FastSet, FxBuildHasher};
 pub use node_state::{NodeRunStateRegistry, NodeStateScope, StateVisitor};
 pub use passes::{WeightStoreInitializerResolver, run_ep_scoped_passes};
 pub use runtime_error::{RuntimeError, RuntimeResult};

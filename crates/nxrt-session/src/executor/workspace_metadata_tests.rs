@@ -293,7 +293,7 @@ fn metadata_hit_never_reuses_a_consumed_live_plan_or_storage_origin() {
             .workspace_preparation(WorkspaceContextKey::STABLE, &inputs(), &outputs())
             .unwrap();
         let ready = cached
-            .kernel
+            .kernel()
             .workspace_requirement_for_execution(&[view], &[], &inputs(), &outputs(), Some(answer))
             .unwrap()
             .require_ready()
@@ -303,10 +303,10 @@ fn metadata_hit_never_reuses_a_consumed_live_plan_or_storage_origin() {
             observed.last_origin.load(Ordering::Relaxed),
             storage.as_ptr() as usize
         );
-        cached.kernel.execute(&[view], &mut []).unwrap();
+        cached.kernel().execute(&[view], &mut []).unwrap();
         assert!(
             cached
-                .kernel
+                .kernel()
                 .execute(&[view], &mut [])
                 .unwrap_err()
                 .to_string()
@@ -1084,7 +1084,7 @@ impl RebindFixture {
             request,
         )?;
         Ok((
-            cached.kernel.as_ref() as *const dyn Kernel as *const () as usize,
+            cached.kernel() as *const dyn Kernel as *const () as usize,
             key,
         ))
     }

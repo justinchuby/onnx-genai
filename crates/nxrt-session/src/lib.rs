@@ -596,6 +596,18 @@ mod error {
                 E::ArtifactCommitCleanupFailed { source } => {
                     Self::ArtifactCommitCleanupFailed { source }
                 }
+                E::CudaKernelCreationFailed {
+                    node,
+                    op_type,
+                    opset,
+                    source,
+                } => Self::CudaKernelCreationFailed {
+                    node,
+                    op_type,
+                    opset,
+                    source,
+                },
+                E::UnsupportedOp(source) => (*source).into(),
                 E::Internal(reason) => Self::Internal(reason),
                 E::Ep(source) => Self::Ep(source),
             }

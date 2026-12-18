@@ -2,11 +2,11 @@ use std::sync::Arc;
 
 use nxrt_ep_api::EpError;
 
-use crate::NodeExecutionStatePath;
+use crate::{NodeExecutionStatePath, OpsetVersion, UnsupportedOperator};
 
 pub type RuntimeResult<T> = Result<T, RuntimeError>;
 
-/// Typed failures from compiled graph state and provider artifact ownership.
+/// Typed failures from selected kernel compilation, compiled state, and artifacts.
 #[derive(Debug, thiserror::Error)]
 pub enum RuntimeError {
     #[error(
@@ -50,8 +50,23 @@ pub enum RuntimeError {
         #[source]
         source: EpError,
     },
+    #[error("CUDA kernel creation failed for {op_type} at {node}, opset {opset}: {source}")]
+    CudaKernelCreationFailed {
+        node: String,
+        op_type: String,
+        opset: OpsetVersion,
+        source: EpError,
+    },
+    #[error(transparent)]
+    UnsupportedOp(Box<UnsupportedOperator>),
     #[error("internal executor error: {0}")]
     Internal(String),
     #[error(transparent)]
     Ep(#[from] EpError),
+}
+
+impl From<UnsupportedOperator> for RuntimeError {
+    fn from(error: UnsupportedOperator) -> Self {
+        Self::UnsupportedOp(Box::new(error))
+    }
 }

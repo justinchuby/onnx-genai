@@ -1,5 +1,12 @@
 use super::*;
 
+#[cfg(test)]
+use nxrt_executor::GraphRebindContext;
+use nxrt_executor::{CompiledKernel, KernelCompilation};
+pub(super) use nxrt_executor::{
+    ConstantState, NodeConstantStates, is_immutable_initializer, resolve_kernel_constant_inputs,
+};
+
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Global counters for kernel pre-binding path reachability.
@@ -10,70 +17,6 @@ pub(crate) static PREBIND_FAST_PATH_TEST_HITS: std::sync::atomic::AtomicUsize =
 #[cfg(test)]
 pub(crate) static PREBIND_FALLBACK_TEST_HITS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
-
-/// Presence of default bytes is not immutability: producer-backed storage is
-/// writable, and overridable initializer inputs are not graph constants.
-pub(super) fn is_immutable_initializer(graph: &Graph, value: ValueId) -> bool {
-    graph.is_constant_initializer(value) && graph.value(value).producer().is_none()
-}
-
-pub(super) struct ConstantState {
-    pub(super) constant_inputs: Vec<bool>,
-    pub(super) state: Arc<dyn std::any::Any + Send + Sync>,
-}
-
-/// Independent immutable owners, not mutable semantic state. Providers retain
-/// their load-time owner even if no kernel recognizes it. The latest compatible
-/// kernel preparation separately survives retirement of every compiled variant.
-#[derive(Default)]
-pub(super) struct NodeConstantStates {
-    pub(super) load_time: Option<ConstantState>,
-    pub(super) kernel: Option<ConstantState>,
-}
-
-pub(super) fn resolve_kernel_constant_inputs<'a>(
-    graph: &'a Graph,
-    weights: &'a Arc<nxrt_loader::WeightStore>,
-    inputs: &[Option<ValueId>],
-    input_shapes: &'a [Vec<usize>],
-) -> Result<Vec<Option<KernelConstantInput<'a>>>> {
-    let owner = nxrt_ep_api::ImmutableConstantOwner::from_arc(weights);
-    inputs
-        .iter()
-        .enumerate()
-        .map(|(index, input)| {
-            let Some(value) = input else {
-                return Ok(None);
-            };
-            if !is_immutable_initializer(graph, *value) {
-                return Ok(None);
-            }
-            let Some(weight) = graph.initializers().get(value) else {
-                return Ok(None);
-            };
-            if weight.dtype() == DataType::String {
-                return Ok(None);
-            }
-            let bytes = weights.bytes(weight).ok_or_else(|| {
-                SessionError::Internal(format!(
-                    "initializer value {} could not be resolved for kernel preparation",
-                    value.0
-                ))
-            })?;
-            let shape = input_shapes.get(index).ok_or_else(|| {
-                SessionError::Internal(format!(
-                    "kernel preparation has no shape for initializer input {index}"
-                ))
-            })?;
-            Ok(Some(KernelConstantInput {
-                dtype: graph.value(*value).dtype(),
-                shape,
-                bytes,
-                immutable_owner: Some(owner.clone()),
-            }))
-        })
-        .collect()
-}
 
 /// Cache key for a compiled kernel (§11.1). Keyed by the concrete node and its
 /// **resolved** (concrete) input shapes and cold shape facts. Attributes are
@@ -895,82 +838,6 @@ pub struct CacheStats {
     pub evictions: u64,
 }
 
-// Identity metadata is valid only within this cache's fixed Session graph and
-// WeightStore lifetime, just like exact KernelKey hits. These addresses are not
-// owners, source certificates, or funding proofs. Resources retain their Arc.
-#[derive(PartialEq, Eq)]
-struct RebindConstant {
-    dtype: DataType,
-    shape: Vec<usize>,
-    address: usize,
-    bytes: usize,
-}
-struct GraphRebindContext {
-    graph: usize,
-    inputs: Vec<Option<ValueId>>,
-    input_dtypes: Vec<DataType>,
-    resolver_present: bool,
-    scope: nxrt_ep_api::GraphKernelScope,
-    resources: Option<Arc<nxrt_ep_api::resources::ExecutionResources>>,
-    artifacts: ArtifactScope,
-    provider: usize,
-    opset: u64,
-    constant_inputs: Vec<bool>,
-    constants: Vec<Option<RebindConstant>>,
-}
-impl GraphRebindContext {
-    fn new(
-        request: &nxrt_ep_api::GraphKernelRequest<'_>,
-        artifacts: ArtifactScope,
-        provider: &dyn ExecutionProvider,
-        opset: u64,
-        input_dtypes: &[DataType],
-        constant_inputs: &[bool],
-        constants: &[Option<KernelConstantInput<'_>>],
-    ) -> Self {
-        Self {
-            graph: request.graph as *const Graph as usize,
-            inputs: request.inputs.to_vec(),
-            input_dtypes: input_dtypes.to_vec(),
-            resolver_present: request.initializer_resolver.is_some(),
-            scope: request.scope,
-            resources: request.execution_resources.cloned(),
-            artifacts,
-            provider: provider as *const dyn ExecutionProvider as *const () as usize,
-            opset,
-            constant_inputs: constant_inputs.to_vec(),
-            constants: constants
-                .iter()
-                .map(|value| {
-                    value.as_ref().map(|value| RebindConstant {
-                        dtype: value.dtype,
-                        shape: value.shape.to_vec(),
-                        address: value.bytes.as_ptr() as usize,
-                        bytes: value.bytes.len(),
-                    })
-                })
-                .collect(),
-        }
-    }
-    fn matches(&self, other: &Self) -> bool {
-        self.graph == other.graph
-            && self.inputs == other.inputs
-            && self.input_dtypes == other.input_dtypes
-            && self.resolver_present == other.resolver_present
-            && self.scope == other.scope
-            && self.artifacts == other.artifacts
-            && self.provider == other.provider
-            && self.opset == other.opset
-            && self.constant_inputs == other.constant_inputs
-            && self.constants == other.constants
-            && match (&self.resources, &other.resources) {
-                (None, None) => true,
-                (Some(left), Some(right)) => Arc::ptr_eq(left, right),
-                _ => false,
-            }
-    }
-}
-
 #[cfg(test)]
 #[test]
 fn graph_rebind_context_rejects_a_new_generation_of_the_same_executor() {
@@ -1001,8 +868,7 @@ fn graph_rebind_context_rejects_a_new_generation_of_the_same_executor() {
 }
 
 pub(super) struct CachedKernel {
-    kernel: Box<dyn Kernel>,
-    graph_rebind: Option<Box<GraphRebindContext>>,
+    kernel: CompiledKernel,
     workspace: std::cell::RefCell<Option<Box<KernelWorkspaceMemo>>>,
     last_used: std::cell::Cell<u64>,
 }
@@ -1225,10 +1091,14 @@ impl KernelWorkspaceMemo {
     }
 }
 impl CachedKernel {
+    #[cfg(test)]
     pub(super) fn new(kernel: Box<dyn Kernel>) -> Self {
+        Self::from_compiled(CompiledKernel::from_kernel(kernel))
+    }
+
+    fn from_compiled(kernel: CompiledKernel) -> Self {
         Self {
             kernel,
-            graph_rebind: None,
             workspace: std::cell::RefCell::new(None),
             last_used: std::cell::Cell::new(0),
         }
@@ -1247,7 +1117,7 @@ impl CachedKernel {
         }
         // Never hold a RefCell loan across provider code, and never publish a
         // failed query. A previous successful metadata key may remain usable.
-        let preparation = self.kernel.workspace_requirement(inputs, outputs)?;
+        let preparation = self.kernel().workspace_requirement(inputs, outputs)?;
         // A new metadata key is still the same fixed compiled instance. Keep
         // its witness; explicit kernel_mut reconfiguration clears the owner.
         let subscribers = self
@@ -1286,7 +1156,7 @@ impl CachedKernel {
     }
 
     pub(super) fn kernel(&self) -> &dyn Kernel {
-        self.kernel.as_ref()
+        self.kernel.as_kernel()
     }
 
     pub(super) fn workspace_preparation_for_collection(
@@ -1311,7 +1181,7 @@ impl CachedKernel {
         // Explicit reconfiguration is not the same fixed compiled kernel
         // contract. Mutable controls invalidate metadata before calling the EP.
         *self.workspace.get_mut() = None;
-        self.kernel.as_mut()
+        self.kernel.as_kernel_mut()
     }
 }
 
@@ -1443,7 +1313,7 @@ impl KernelCache {
             if !visited.insert(key.node) {
                 continue;
             }
-            let Some(snapshot) = kernel.kernel.snapshot_block_quantized_moe_traffic()? else {
+            let Some(snapshot) = kernel.kernel().snapshot_block_quantized_moe_traffic()? else {
                 continue;
             };
             observed = true;
@@ -1496,7 +1366,7 @@ impl KernelCache {
             if !visited.insert(key.node) {
                 continue;
             }
-            let Some(kernel) = kernel.kernel
+            let Some(kernel) = kernel.kernel()
                 .as_any()
                 .downcast_ref::<nxrt_ep_cuda::kernels::block_quantized_moe::BlockQuantizedMoEKernel>()
             else {
@@ -1711,18 +1581,19 @@ impl KernelCache {
                 )
             })?;
             let next_readiness = provider_artifacts.checked_next_epoch()?;
-            let graph_context = graph_request.as_ref().map(|request| {
-                GraphRebindContext::new(
-                    request,
-                    provider_artifacts.scope(),
-                    ep,
-                    opset,
-                    input_dtypes,
-                    constant_inputs,
-                    constant_values,
-                )
-            });
-            let rebind = if let Some(context) = graph_context.as_ref() {
+            let prepared = KernelCompilation {
+                node_id,
+                node,
+                input_shapes,
+                input_dtypes,
+                constant_inputs,
+                constant_values,
+                opset,
+                shape_facts,
+                graph_request,
+            }
+            .prepare(provider_artifacts);
+            let rebind = if let Some(context) = prepared.rebind_context() {
                 self.ensure_node_index();
                 self.node_keys.get(&key.node).and_then(|keys| {
                     keys.iter()
@@ -1731,15 +1602,7 @@ impl KernelCache {
                                 return None;
                             }
                             let cached = self.entries.get(old)?;
-                            if cached
-                                .graph_rebind
-                                .as_ref()
-                                .is_some_and(|previous| previous.matches(context))
-                                && cached
-                                    .kernel
-                                    .check_input_shape_rebind(&old.shapes, input_shapes)
-                                    .is_ok()
-                            {
+                            if cached.kernel.can_rebind(context, &old.shapes, input_shapes) {
                                 Some((old, cached.last_used.get()))
                             } else {
                                 None
@@ -1752,6 +1615,7 @@ impl KernelCache {
                 None
             };
             if let Some(previous) = rebind {
+                drop(prepared);
                 // Retire captures before changing any cache or readiness state.
                 // A reset failure preserves the old binding and workspace memo.
                 for token in graph_tokens.into_iter().flatten() {
@@ -1774,123 +1638,18 @@ impl KernelCache {
                     .and_then(|owners| owners.kernel.as_ref())
                     .filter(|state| state.constant_inputs == constant_inputs)
                     .map(|state| Arc::clone(&state.state));
-                // Verify the EP claims this op at these concrete shapes/layouts
-                // before compiling — same gate the static path used at build.
-                let shape_dims: Vec<Shape> = input_shapes
-                    .iter()
-                    .map(|s| s.iter().map(|&d| Dim::Static(d)).collect())
-                    .collect();
-                let layouts = vec![TensorLayout::contiguous(); input_shapes.len()];
-                if graph_request.is_none()
-                    && let KernelMatch::Unsupported { reason } =
-                        ep.supports_op(node, opset, &shape_dims, input_dtypes, &layouts)
-                {
-                    return Err(SessionError::unsupported_op(
-                        node,
-                        node_id,
-                        opset,
-                        ep.name(),
-                        reason,
-                    ));
-                }
-                let compiled = match graph_request {
-                    Some(request) => ep.get_graph_kernel(request, input_shapes, opset),
-                    None => ep.get_kernel_for_executor(
-                        provider_artifacts.scope().provider(),
-                        provider_artifacts.scope().executor(),
-                        provider_artifacts.scope().generation(),
-                        node,
-                        input_shapes,
-                        opset,
-                    ),
-                };
-                let mut kernel = match compiled {
-                    Ok(kernel) => kernel,
-                    Err(source @ EpError::NoEpForOp { .. })
-                        if ep.device_type() == DeviceType::Cuda =>
-                    {
-                        // This is reached only after admission, so a missing CUDA
-                        // handler is a creation failure, not a capability decline.
-                        return Err(SessionError::CudaKernelCreationFailed {
-                            node: build::format_node_identity("graph", node_id, node),
-                            op_type: node.op_type.clone(),
-                            opset: opset.into(),
-                            source,
-                        });
-                    }
-                    Err(EpError::NoEpForOp {
-                        domain,
-                        op_type,
-                        opset,
-                    }) => {
-                        // Opset-aware claims should make this unreachable. Preserve
-                        // the actionable diagnostic if an EP's claim drifts.
-                        return Err(SessionError::unsupported_op(
-                            node,
-                            node_id,
-                            opset,
-                            ep.name(),
-                            format!(
-                                "no handler for {domain}::{op_type} at opset {opset} — add a claim+handler"
-                            ),
-                        ));
-                    }
-                    Err(error) => return Err(error.into()),
-                };
-                kernel.configure_shape_facts(shape_facts);
-                let mut binding_error = None;
-                kernel.bind_node_run_state(&mut |initial| match self
-                    .node_run_states
-                    .bind(node_id, Arc::clone(&initial))
-                {
-                    Ok(state) => state,
-                    Err(error) => {
-                        binding_error = Some(error);
-                        initial
-                    }
-                })?;
-                if let Some(error) = binding_error {
-                    return Err(error.into());
-                }
-                kernel.set_constant_inputs(constant_inputs);
-                let mut adopted = if let Some(state) = shared_constant_state {
-                    kernel.adopt_shareable_constant_state(state)?
-                } else {
-                    false
-                };
-                if !adopted
-                    && let Some(prepared) = self
-                        .constant_states
+                let (kernel, shared) = prepared.compile(
+                    &self.node_run_states,
+                    shared_constant_state,
+                    self.constant_states
                         .get(&node_id)
-                        .and_then(|owners| owners.load_time.as_ref())
-                    && prepared.constant_inputs == constant_inputs
-                {
-                    adopted = kernel.adopt_shareable_constant_state(Arc::clone(&prepared.state))?;
-                }
-                if !adopted {
-                    kernel.prepare_constant_inputs(constant_values, ep)?;
-                }
-                if !adopted && let Some(request_id) = self.block_quantized_moe_traffic_request {
-                    kernel.arm_block_quantized_moe_traffic(request_id)?;
-                }
-                let shared = kernel
-                    .shareable_constant_state()
-                    .map(|state| ConstantState {
-                        constant_inputs: constant_inputs.to_vec(),
-                        state,
-                    });
+                        .and_then(|owners| owners.load_time.as_ref()),
+                    self.block_quantized_moe_traffic_request,
+                )?;
                 if shared.is_some() && !self.constant_states.contains_key(&node_id) {
                     self.constant_states.try_reserve(1).map_err(|error| EpError::KernelFailed(format!("reserve node-owned immutable preparation before publishing a kernel: {error}; release Host memory and retry")))?;
                 }
-                let graph_rebind = graph_context
-                    .filter(|_| {
-                        kernel
-                            .check_input_shape_rebind(input_shapes, input_shapes)
-                            .is_ok()
-                    })
-                    .map(Box::new);
-                let mut cached = CachedKernel::new(kernel);
-                cached.graph_rebind = graph_rebind;
+                let cached = CachedKernel::from_compiled(kernel);
                 self.touch_entry(&cached);
                 self.insert_entry(key.clone(), cached);
                 self.misses = next_misses;

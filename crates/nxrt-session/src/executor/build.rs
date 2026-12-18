@@ -1,5 +1,6 @@
 use super::platform::{resolve_cpu_fallback, validate_cpu_fallback};
 use super::*;
+use nxrt_executor::PendingInitializerBuffers;
 
 #[path = "provider_graph.rs"]
 mod provider_graph;
@@ -688,13 +689,7 @@ pub(super) fn canonical_domain(node: &Node) -> String {
     }
 }
 
-pub(super) fn format_node_identity(scope: &str, node_id: NodeId, node: &Node) -> String {
-    if node.name.is_empty() {
-        format!("{scope}/node#{}", node_id.0)
-    } else {
-        format!("{scope}/node#{} {:?}", node_id.0, node.name)
-    }
-}
+pub(super) use nxrt_executor::format_node_identity;
 
 /// One final selected node's cold execution contract. Claim and input delivery
 /// are resolved together, then consumed without further provider queries.
@@ -923,109 +918,6 @@ pub(crate) struct SelectedBuildOptions {
     pub(crate) child_compiler: ChildCompiler,
 }
 
-/// Every initialized buffer is sealed before upload can fail. Graph/weight
-/// parameters remain alive while this staged collection drains its provider.
-struct PendingInitializerBuffers<'a> {
-    state: Option<InitializerBufferState<'a>>,
-}
-struct InitializerBufferState<'a> {
-    buffers: FastMap<ValueId, DeviceBuffer>,
-    ep: Arc<dyn ExecutionProvider>,
-    transaction: &'a mut ArtifactBuildTransaction,
-}
-impl<'a> PendingInitializerBuffers<'a> {
-    fn new(ep: Arc<dyn ExecutionProvider>, transaction: &'a mut ArtifactBuildTransaction) -> Self {
-        Self {
-            state: Some(InitializerBufferState {
-                buffers: FastMap::default(),
-                ep,
-                transaction,
-            }),
-        }
-    }
-    fn upload(&mut self, value: ValueId, bytes: &[u8], alignment: usize) -> Result<()> {
-        let state = self
-            .state
-            .as_mut()
-            .expect("live initializer staging owns its state");
-        let std::collections::hash_map::Entry::Vacant(entry) = state.buffers.entry(value) else {
-            return Err(SessionError::Internal(format!(
-                "initializer value#{} was staged twice; bind one authoritative initializer per value",
-                value.0
-            )));
-        };
-        let target = entry.insert(state.ep.allocate(bytes.len().max(1), alignment)?);
-        state.ep.copy_from_host(bytes, target)?;
-        Ok(())
-    }
-    fn insert_borrowed(&mut self, value: ValueId, buffer: DeviceBuffer) {
-        self.state
-            .as_mut()
-            .expect("live initializer staging owns its state")
-            .buffers
-            .insert(value, buffer);
-    }
-    fn len(&self) -> usize {
-        self.state
-            .as_ref()
-            .expect("live initializer staging owns its state")
-            .buffers
-            .len()
-    }
-    fn into_parts(
-        mut self,
-    ) -> (
-        FastMap<ValueId, DeviceBuffer>,
-        &'a mut ArtifactBuildTransaction,
-    ) {
-        let state = self
-            .state
-            .take()
-            .expect("initializer staging is consumed exactly once");
-        (state.buffers, state.transaction)
-    }
-}
-impl Drop for PendingInitializerBuffers<'_> {
-    fn drop(&mut self) {
-        let Some(mut state) = self.state.take() else {
-            return;
-        };
-        if state.buffers.is_empty() {
-            return;
-        }
-        let mut safe = state.transaction.abort_for_buffer_cleanup();
-        if let Err(error) = cleanup_provider_call(
-            state.ep.as_ref(),
-            "synchronizing staged initializer cleanup",
-            || state.ep.sync(),
-        ) {
-            safe = false;
-            state.transaction.record_buffer_cleanup_error(error);
-        }
-        let ep = Arc::clone(&state.ep);
-        for (_, mut buffer) in state.buffers.drain() {
-            buffer.require_backing_release();
-            if safe {
-                if let Err(error) =
-                    cleanup_provider_call(ep.as_ref(), "releasing a staged initializer", || {
-                        ep.deallocate(buffer)
-                    })
-                {
-                    state.transaction.record_buffer_cleanup_error(error);
-                }
-            } else {
-                drop(buffer);
-            }
-        }
-        if let Err(error) =
-            cleanup_provider_call(ep.as_ref(), "settling staged initializer releases", || {
-                ep.wait_for_deferred_releases()
-            })
-        {
-            state.transaction.record_buffer_cleanup_error(error);
-        }
-    }
-}
 struct PendingExecutorBuild<'a, 'b> {
     executor: &'a mut Executor,
     transaction: &'b mut ArtifactBuildTransaction,
@@ -1277,7 +1169,6 @@ impl Executor {
             Self::materialize_initializers(
                 &graph,
                 &weights,
-                Arc::clone(&ep),
                 &weight_handles,
                 artifact_transaction,
             )?;
@@ -1368,7 +1259,9 @@ impl Executor {
             None => NodeStateScope::root(&graph, Arc::clone(&ep)),
         };
         let node_run_states = Arc::clone(node_state_scope.registry());
-        let (buffers, artifact_transaction) = pending_buffers.into_parts();
+        // SAFETY: graph and weights move into the executor below and are
+        // dropped only after its buffers and deferred provider uses are retired.
+        let (buffers, artifact_transaction) = unsafe { pending_buffers.into_runtime_parts() };
         let mut exec = Self {
             load_limits,
             log_growing_symbols,
@@ -1630,21 +1523,20 @@ impl Executor {
     /// Preserves the `session.initializer_buffers` tracing span and its
     /// arguments.
     #[allow(clippy::type_complexity)]
-    fn materialize_initializers<'a>(
-        graph: &Graph,
-        weights: &Arc<WeightStore>,
-        ep: Arc<dyn ExecutionProvider>,
+    fn materialize_initializers<'backing, 'txn>(
+        graph: &'backing Graph,
+        weights: &'backing Arc<WeightStore>,
         weight_handles: &HashMap<ValueId, WeightHandle>,
-        artifact_transaction: &'a mut ArtifactBuildTransaction,
+        artifact_transaction: &'txn mut ArtifactBuildTransaction,
     ) -> Result<(
         HashMap<ValueId, Option<Shape>>,
         HashMap<ValueId, DataType>,
-        PendingInitializerBuffers<'a>,
+        PendingInitializerBuffers<'backing, 'txn>,
         FastMap<ValueId, Vec<usize>>,
     )> {
         let mut value_shapes: HashMap<ValueId, Option<Shape>> = HashMap::new();
         let mut value_dtypes: HashMap<ValueId, DataType> = HashMap::new();
-        let mut buffers = PendingInitializerBuffers::new(Arc::clone(&ep), artifact_transaction);
+        let mut buffers = PendingInitializerBuffers::new(artifact_transaction)?;
         let mut buffer_shapes: FastMap<ValueId, Vec<usize>> = FastMap::default();
 
         let init_align = TensorLayout::contiguous().alignment;
@@ -1680,16 +1572,18 @@ impl Executor {
                     .uses()
                     .into_iter()
                     .all(|(node, input_idx)| {
-                        ep.prepares_immutable_constant(graph.node(node), input_idx as usize)
+                        buffers
+                            .provider()
+                            .prepares_immutable_constant(graph.node(node), input_idx as usize)
                     });
-            if !ep.device_id().is_host_accessible() && prepared_only {
+            if !buffers.provider().device_id().is_host_accessible() && prepared_only {
                 if initializer_span.is_some() {
                     prepared_initializers += 1;
                 }
                 continue;
             }
             if !overridable
-                && !ep.device_id().is_host_accessible()
+                && !buffers.provider().device_id().is_host_accessible()
                 && weight_handles.contains_key(&vid)
             {
                 if initializer_span.is_some() {
@@ -1723,7 +1617,7 @@ impl Executor {
             // copies (~75% of tensors under 16-byte malloc) into managed activation
             // memory.
             let borrow_align = host_dtype_alignment(dtype);
-            if ep.device_id().is_host_accessible()
+            if buffers.provider().device_id().is_host_accessible()
                 && producer_less
                 && !overridable
                 && !bytes.is_empty()
@@ -1732,20 +1626,7 @@ impl Executor {
                 if initializer_span.is_some() {
                     borrowed_initializers += 1;
                 }
-                // Zero-copy: alias the suitably aligned read-only initializer bytes.
-                // SAFETY: `bytes` borrows live mmap storage in `weights` or
-                // inline storage in `graph`; both executor fields outlive every
-                // buffer use. The range is `bytes.len()` long,
-                // `borrow_align`-aligned, and treated as read-only.
-                let borrowed = unsafe {
-                    DeviceBuffer::from_borrowed_parts(
-                        bytes.as_ptr() as *mut std::ffi::c_void,
-                        ep.device_id(),
-                        bytes.len(),
-                        borrow_align,
-                    )
-                };
-                buffers.insert_borrowed(vid, borrowed);
+                buffers.borrow_read_only(vid, bytes, borrow_align)?;
             } else {
                 if initializer_span.is_some() {
                     copied_initializers += 1;

@@ -64,59 +64,15 @@ use nxrt_ep_api::{
 use nxrt_executor::{
     ArtifactBuildFailure, ArtifactBuildTransaction, ArtifactScope,
     CapturedProviderArtifactRequirement, CompiledProviderArtifacts, ExecutorRouteResidency,
-    record_cleanup_error,
+    cleanup_provider_call, record_cleanup_error,
 };
 use smallvec::SmallVec;
 
 type OptionalTensorSpecs = Vec<Option<(DataType, Vec<usize>)>>;
 type ScopedOutputs = SmallVec<[Option<SessionOutput>; 16]>;
 
-#[derive(Clone, Copy, Default)]
-pub(super) struct FxBuildHasher;
-
-pub(super) struct FxHasher(u64);
-
-impl std::hash::Hasher for FxHasher {
-    #[inline]
-    fn finish(&self) -> u64 {
-        self.0
-    }
-
-    #[inline]
-    fn write(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.0 = (self.0.rotate_left(5) ^ u64::from(b)).wrapping_mul(0x517c_c1b7_2722_0a95);
-        }
-    }
-
-    #[inline]
-    fn write_u32(&mut self, i: u32) {
-        self.0 = (self.0.rotate_left(5) ^ u64::from(i)).wrapping_mul(0x517c_c1b7_2722_0a95);
-    }
-
-    #[inline]
-    fn write_u64(&mut self, i: u64) {
-        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x517c_c1b7_2722_0a95);
-    }
-
-    #[inline]
-    fn write_usize(&mut self, i: usize) {
-        self.0 = (self.0.rotate_left(5) ^ (i as u64)).wrapping_mul(0x517c_c1b7_2722_0a95);
-    }
-}
-
-impl std::hash::BuildHasher for FxBuildHasher {
-    type Hasher = FxHasher;
-
-    #[inline]
-    fn build_hasher(&self) -> FxHasher {
-        FxHasher(0)
-    }
-}
-
-pub(super) type FastMap<K, V> = std::collections::HashMap<K, V, FxBuildHasher>;
-pub(super) type FastSet<K> = std::collections::HashSet<K, FxBuildHasher>;
 use nxrt_ep_cpu::CpuExecutionProvider;
+use nxrt_executor::{FastMap, FastSet, FxBuildHasher};
 use nxrt_ir::Attribute;
 use nxrt_ir::{
     DataType, DeviceType, Dim, Graph, Node, NodeId, Shape, SymbolId, TensorLayout, ValueId,
@@ -146,18 +102,6 @@ enum ExecutorResourceOwnership {
     Released,
 }
 
-fn cleanup_provider_call<T>(
-    ep: &dyn ExecutionProvider,
-    operation: &'static str,
-    call: impl FnOnce() -> nxrt_ep_api::Result<T>,
-) -> nxrt_ep_api::Result<T> {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(call)).unwrap_or_else(|payload| {
-        let reason = payload.downcast_ref::<String>().map(String::as_str)
-            .or_else(|| payload.downcast_ref::<&str>().copied())
-            .unwrap_or("non-string Rust panic payload");
-        Err(EpError::KernelFailed(format!("{} panicked while {operation}: {reason}; keep unresolved ownership quarantined and reload this provider", ep.name())))
-    })
-}
 pub(super) struct DeviceValidationSubmission {
     ep: Arc<dyn ExecutionProvider>,
     token: DeviceValidationToken,
