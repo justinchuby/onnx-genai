@@ -48,7 +48,7 @@ fn mixed_report_fixture() -> (
         graph.insert_node(node);
         graph.add_output(output);
     }
-    let executor = Executor::build(
+    let executor = crate::executor::session_build::build(
         graph,
         Arc::new(WeightStore::new()),
         ep.clone(),
@@ -210,7 +210,7 @@ fn nested_unknown_rank_defers_instead_of_becoming_a_scalar_specialization() {
             .set_subgraph(NodeId(0), "then_branch", branch.clone());
         graph
             .set_subgraph(NodeId(0), "else_branch", branch);
-        let mut executor = Executor::build(
+        let mut executor = crate::executor::session_build::build(
             graph,
             Arc::new(WeightStore::new()),
             ep.clone(),
@@ -281,7 +281,7 @@ fn complete_metadata_memo_reacquires_storage_and_failed_growth_preserves_signatu
         vec![Some(input)],
         vec![output],
     ));
-    let mut executor = Executor::build(
+    let mut executor = crate::executor::session_build::build(
         graph,
         Arc::new(WeightStore::new()),
         ep.clone(),
@@ -470,7 +470,7 @@ fn workspace_collector_distinguishes_equal_node_ids_in_nested_scopes() {
     };
     let mut root = graph();
     root.set_subgraph(NodeId(0), "nested", graph());
-    let mut executor = Executor::build(
+    let mut executor = crate::executor::session_build::build(
         root,
         Arc::new(WeightStore::new()),
         ep,
@@ -569,7 +569,7 @@ fn failed_reservation_keeps_previous_partial_collection_and_retry_still_admits_b
         vec![],
         vec![deferred],
     ));
-    let mut executor = Executor::build(
+    let mut executor = crate::executor::session_build::build(
         graph,
         Arc::new(WeightStore::new()),
         ep,
@@ -681,7 +681,7 @@ fn bounded_ready_collection_is_complete_but_cannot_certify_another_roots_floor()
         graph.insert_node(node);
         graph.add_output(output);
     }
-    let mut executor = Executor::build(
+    let mut executor = crate::executor::session_build::build(
         graph,
         Arc::new(WeightStore::new()),
         ep,
@@ -802,7 +802,7 @@ fn collection_memo_invalidates_when_a_missing_root_or_nested_binding_appears() {
         } else {
             graph = site;
         }
-        let mut executor = Executor::build(
+        let mut executor = crate::executor::session_build::build(
             graph,
             Arc::new(WeightStore::new()),
             ep,
@@ -907,7 +907,7 @@ fn temporary_nested_kernel_estimate_does_not_certify_retirement_for_the_root() {
     };
     let mut root = graph(false);
     root.set_subgraph(NodeId(0), "nested", graph(true));
-    let mut executor = Executor::build(
+    let mut executor = crate::executor::session_build::build(
         root,
         Arc::new(WeightStore::new()),
         ep,
@@ -981,7 +981,7 @@ fn unrelated_dynamic_kernel_eviction_preserves_the_workspace_collection_memo() {
         vec![Some(input)],
         vec![output],
     ));
-    let mut executor = Executor::build(
+    let mut executor = crate::executor::session_build::build(
         graph,
         Arc::new(WeightStore::new()),
         ep.clone(),
@@ -1142,7 +1142,7 @@ fn actual_capacity_pinning_revokes_the_previous_workspace_collection() {
     node.attributes
         .insert("workspace_known".into(), Attribute::Int(1));
     graph.insert_node(node);
-    let mut executor = Executor::build(
+    let mut executor = crate::executor::session_build::build(
         graph,
         Arc::new(WeightStore::new()),
         ep,
@@ -1256,7 +1256,7 @@ fn run_refresh_frontier_selects_only_consumers_of_changed_symbols() {
             .insert("workspace_known".into(), Attribute::Int(1));
         graph.insert_node(node);
     }
-    let mut executor = Executor::build(
+    let mut executor = crate::executor::session_build::build(
         graph,
         Arc::new(WeightStore::new()),
         ep,
@@ -1349,7 +1349,7 @@ fn dirty_preparation_patches_only_changed_nodes_and_preserves_transaction_failur
             .insert("workspace_known".into(), Attribute::Int(1));
         graph.insert_node(node);
     }
-    let mut executor = Executor::build(
+    let mut executor = crate::executor::session_build::build(
         graph,
         Arc::new(WeightStore::new()),
         ep.clone(),
@@ -1594,7 +1594,7 @@ fn dirty_patch_uses_recorded_plan_position_across_nodes_without_workspace() {
         vec![Some(input)],
         vec![middle],
     ));
-    let mut executor = Executor::build(
+    let mut executor = crate::executor::session_build::build(
         graph,
         Arc::new(WeightStore::new()),
         ep,

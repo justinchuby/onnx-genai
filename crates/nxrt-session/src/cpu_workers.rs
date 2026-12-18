@@ -55,7 +55,7 @@ impl InferenceSession {
         let (graph, weights) = exec.cpu_worker_parts()?;
         Ok(CpuWorkerPlan {
             load_limits: exec.load_limits(),
-            runtime_policy: exec.runtime_policy(),
+            runtime_policy: self.runtime_policy,
             execution_resources: exec.execution_resources().cloned(),
             graph: Arc::new(graph),
             weights,

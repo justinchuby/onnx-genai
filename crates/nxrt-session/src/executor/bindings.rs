@@ -2866,7 +2866,7 @@ mod workspace_symbol_dependency_tests {
             vec![Some(input)],
             vec![output],
         ));
-        Executor::build(
+        crate::executor::session_build::build(
             graph,
             Arc::new(WeightStore::new()),
             auto_detect_cpu_ep().unwrap(),

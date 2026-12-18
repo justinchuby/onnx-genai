@@ -2142,6 +2142,7 @@ pub struct InferenceSession {
     outputs: Vec<IoMeta>,
     model_metadata: ModelMetadata,
     exec: session_plan::SessionPlan,
+    runtime_policy: SessionRuntimePolicy,
     /// Decode-specialized sibling executor whose single-trip recurrent `Scan`
     /// bodies are inlined into the parent graph (Inc-1b PR-2). Built lazily and
     /// only when [`InferenceSession::enable_decode_inline`] is called on a model
@@ -2440,7 +2441,7 @@ impl InferenceSession {
 
         let exec = {
             let mut span = trace_span("session.executor_build", "session");
-            let exec = executor::Executor::build_ordered(
+            let exec = crate::executor::session_build::build_ordered(
                 graph,
                 weights,
                 providers,
@@ -2464,6 +2465,9 @@ impl InferenceSession {
             inputs,
             outputs,
             model_metadata,
+            // A mixed result uses a Host scaffold, not a CUDA-only executor.
+            runtime_policy: runtime_policy
+                .with_require_cuda(runtime_policy.require_cuda && !exec.is_mixed()),
             exec,
             decode_inline_exec: None,
             sibling_storage,
@@ -2762,10 +2766,11 @@ impl InferenceSession {
     /// (an inlineable single-trip recurrent `Scan`) is the only gate.
     pub fn enable_decode_inline(&mut self) -> Result<bool> {
         if self.decode_inline_exec.is_none() {
-            self.decode_inline_exec = self
-                .exec
-                .core()
-                .build_decode_inline_sibling(self.sibling_storage.as_ref())?;
+            self.decode_inline_exec = executor::session_build::build_decode_inline_sibling(
+                self.exec.core(),
+                self.runtime_policy,
+                self.sibling_storage.as_ref(),
+            )?;
         }
         Ok(self.decode_inline_exec.is_some())
     }
@@ -2903,10 +2908,11 @@ impl InferenceSession {
     /// executor is left byte-identical.
     pub fn enable_verify_sibling(&mut self) -> Result<bool> {
         if self.verify_exec.is_none() {
-            let mut sibling = self
-                .exec
-                .core()
-                .build_verify_sibling(self.sibling_storage.as_ref())?;
+            let mut sibling = executor::session_build::build_verify_sibling(
+                self.exec.core(),
+                self.runtime_policy,
+                self.sibling_storage.as_ref(),
+            )?;
             sibling.core_mut().pin_fixed_capacity_kv_capture_symbols();
             self.verify_exec = Some(sibling);
         }
@@ -4127,7 +4133,7 @@ mod option_tests {
             .runtime_policy(policy)
             .build()
             .unwrap();
-        assert_eq!(session.exec.core().runtime_policy(), policy);
+        assert_eq!(session.runtime_policy, policy);
 
         let err = match SessionBuilder::new()
             .model_graph(graph, std::sync::Arc::new(nxrt_loader::WeightStore::new()))

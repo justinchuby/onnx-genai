@@ -457,7 +457,7 @@ pub(super) struct InputBindingShapePolicy {
 /// public [`InferenceSession`](crate::InferenceSession).
 pub(crate) struct Executor {
     pub(super) load_limits: nxrt_loader::OnnxLoadLimits,
-    pub(super) runtime_policy: crate::SessionRuntimePolicy,
+    pub(super) log_growing_symbols: bool,
     pub(super) temporary_host_arena: Option<super::host_arena::HostArenaOwner>,
     pub(super) execution_resources: Option<Arc<nxrt_ep_api::resources::ExecutionResources>>,
     /// Process-unique ownership scope for provider artifacts published while
@@ -2466,13 +2466,22 @@ pub(super) struct ChildBuildRequest {
     pub(super) fallback_ep: Option<Arc<dyn ExecutionProvider>>,
     pub(super) node_state_scope: Arc<NodeStateScope>,
     pub(super) execution_resources: Option<Arc<nxrt_ep_api::resources::ExecutionResources>>,
-    pub(super) runtime_policy: crate::SessionRuntimePolicy,
     pub(super) load_limits: nxrt_loader::OnnxLoadLimits,
 }
 
-#[derive(Clone, Copy)]
-pub(super) struct ChildCompiler {
-    pub(super) build: fn(ChildBuildRequest) -> Result<Executor>,
+#[derive(Clone)]
+pub(super) struct ChildCompiler(Arc<dyn Fn(ChildBuildRequest) -> Result<Executor> + Send + Sync>);
+
+impl ChildCompiler {
+    pub(super) fn new(
+        compile: impl Fn(ChildBuildRequest) -> Result<Executor> + Send + Sync + 'static,
+    ) -> Self {
+        Self(Arc::new(compile))
+    }
+
+    pub(super) fn compile(&self, request: ChildBuildRequest) -> Result<Executor> {
+        (self.0)(request)
+    }
 }
 
 /// Control-flow bodies commonly alternate among a handful of stable shapes.
@@ -2493,7 +2502,6 @@ pub(super) struct ChildInputSignature {
 /// Loop/Scan/If signatures reuse prior plans instead of recompiling each switch.
 pub(crate) struct ChildExecutor {
     pub(super) load_limits: nxrt_loader::OnnxLoadLimits,
-    pub(super) runtime_policy: crate::SessionRuntimePolicy,
     pub(super) compiler: ChildCompiler,
     pub(super) execution_resources: Option<Arc<nxrt_ep_api::resources::ExecutionResources>>,
     pub(super) name: String,

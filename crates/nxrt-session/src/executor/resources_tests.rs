@@ -291,7 +291,9 @@ fn prepared_envelope_reaches_control_flow_shape_cache_native_graph_and_verify_si
                 );
             }
         }
-        let mut sibling = session.exec.build_verify_sibling(None).unwrap();
+        let mut sibling =
+            session_build::build_verify_sibling(session.exec.core(), session.runtime_policy, None)
+                .unwrap();
         let x = Tensor::from_f32(&[2], &[4., 5.]).unwrap();
         let condition = Tensor::from_raw(DataType::Bool, vec![], &[1]).unwrap();
         let outputs = sibling

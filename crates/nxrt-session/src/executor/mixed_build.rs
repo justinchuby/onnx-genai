@@ -38,8 +38,11 @@ pub(super) fn authorize_cuda_fallback(
     Ok(cpu)
 }
 
-pub(super) fn compile_child(request: ChildBuildRequest) -> Result<Executor> {
-    build_child(request, hetero_placement_env_enabled())
+pub(super) fn compile_child(
+    request: ChildBuildRequest,
+    policy: crate::SessionRuntimePolicy,
+) -> Result<Executor> {
+    build_child(request, policy, hetero_placement_env_enabled())
         .and_then(SessionPlan::into_control_flow_child)
 }
 
@@ -51,30 +54,31 @@ pub(super) fn build_child(
         fallback_ep,
         node_state_scope,
         execution_resources,
-        runtime_policy,
         load_limits,
     }: ChildBuildRequest,
+    runtime_policy: crate::SessionRuntimePolicy,
     hetero_enabled: bool,
 ) -> Result<SessionPlan> {
     build_with_placement(
         graph,
         weights,
         ep,
-        BuildEnvironment {
-            load_limits,
+        SessionBuildEnvironment {
             placement_mode: BuildPlacement {
                 require_cuda: runtime_policy.require_cuda,
                 log_growing_symbols: runtime_policy.log_growing_symbols,
                 hetero_enabled,
                 ordered_probe: false,
                 preserve_single_opset: false,
-                child_compiler: SESSION_CHILD_COMPILER,
             },
-            fallback_ep,
-            node_state_scope: Some(node_state_scope),
-            execution_resources,
-            model_path: None,
-            shared_weights: None,
+            selected: BuildEnvironment {
+                load_limits,
+                fallback_ep,
+                node_state_scope: Some(node_state_scope),
+                execution_resources,
+                model_path: None,
+                shared_weights: None,
+            },
         },
     )
 }
@@ -83,47 +87,31 @@ pub(super) fn build_with_placement(
     mut graph: Graph,
     weights: Arc<WeightStore>,
     ep: Arc<dyn ExecutionProvider>,
-    environment: BuildEnvironment,
+    environment: SessionBuildEnvironment,
 ) -> Result<SessionPlan> {
-    if let Some(fallback) = &environment.fallback_ep {
+    if let Some(fallback) = &environment.selected.fallback_ep {
         validate_cpu_fallback(fallback.as_ref())?;
     }
     prepare_execution(&mut graph)?;
     if let Some(exec) = try_build(&graph, &weights, &ep, &environment)? {
-        if let Some(scope) = &environment.node_state_scope {
+        if let Some(scope) = &environment.selected.node_state_scope {
             scope.mark_mixed_placement()?;
         }
         return Ok(exec);
     }
-    let BuildEnvironment {
-        load_limits,
+    let SessionBuildEnvironment {
         placement_mode,
-        fallback_ep,
-        node_state_scope,
-        execution_resources,
-        model_path,
-        shared_weights,
+        selected,
     } = environment;
-    Executor::build_single(
-        graph,
-        weights,
-        ep,
-        placement_mode,
-        fallback_ep,
-        node_state_scope,
-        execution_resources.clone(),
-        &load_limits,
-        model_path,
-        shared_weights,
-    )
-    .map(SessionPlan::Selected)
+    build_selected_for_session(graph, weights, ep, placement_mode, selected)
+        .map(SessionPlan::Selected)
 }
 
 fn try_build(
     graph: &Graph,
     weights: &Arc<WeightStore>,
     ep: &Arc<dyn ExecutionProvider>,
-    environment: &BuildEnvironment,
+    environment: &SessionBuildEnvironment,
 ) -> Result<Option<SessionPlan>> {
     let BuildPlacement {
         require_cuda,
@@ -139,7 +127,7 @@ fn try_build(
         return Ok(None);
     }
 
-    let cpu = resolve_cpu_fallback(environment.fallback_ep.as_ref())?;
+    let cpu = resolve_cpu_fallback(environment.selected.fallback_ep.as_ref())?;
     let providers = [
         ProviderPlacement {
             ep: EpId(0),
@@ -150,7 +138,7 @@ fn try_build(
             provider: Arc::clone(&cpu),
         },
     ];
-    let limits = &environment.load_limits;
+    let limits = &environment.selected.load_limits;
     let PlacementDecision::Heterogeneous(plan) =
         crate::hetero::classify_placement(graph, &providers, limits)?
     else {
@@ -162,10 +150,10 @@ fn try_build(
         weights,
         &providers,
         &cpu,
-        environment.execution_resources.clone(),
+        environment.selected.execution_resources.clone(),
         log_growing_symbols,
         limits,
-        environment.shared_weights.clone(),
+        environment.selected.shared_weights.clone(),
     )
     .map(Some)
 }
@@ -202,7 +190,7 @@ pub(super) fn build(
     // No whole-model CPU kernels, weights or activations in the coordinator.
     let mut empty = Graph::new();
     prepare_execution(&mut empty)?;
-    let mut coordinator = Executor::build_single(
+    let mut coordinator = build_selected_for_session(
         empty,
         Arc::clone(weights),
         Arc::clone(cpu),
@@ -212,14 +200,15 @@ pub(super) fn build(
             hetero_enabled: false,
             ordered_probe: false,
             preserve_single_opset: false,
-            child_compiler: SESSION_CHILD_COMPILER,
         },
-        None,
-        None,
-        execution_resources,
-        limits,
-        None,
-        None,
+        BuildEnvironment {
+            load_limits: *limits,
+            fallback_ep: None,
+            node_state_scope: None,
+            execution_resources,
+            model_path: None,
+            shared_weights: None,
+        },
     )?;
     eprintln!(
         "[onnx-genai-info] heterogeneous placement: {}",

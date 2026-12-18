@@ -202,7 +202,7 @@ fn graph(passthrough: bool) -> (Graph, ValueId) {
 fn host_view_reaches_actual_kernel_without_copying_or_retaining_the_source() {
     let ep = ProbeEp::new();
     let (graph, input) = graph(false);
-    let mut executor = Executor::build(
+    let mut executor = crate::executor::session_build::build(
         graph,
         Arc::new(WeightStore::new()),
         ep.clone(),
@@ -238,7 +238,7 @@ fn host_view_reaches_actual_kernel_without_copying_or_retaining_the_source() {
 fn misaligned_host_view_uses_the_existing_copy_guard() {
     let ep = ProbeEp::new();
     let (graph, _) = graph(false);
-    let mut executor = Executor::build(
+    let mut executor = crate::executor::session_build::build(
         graph,
         Arc::new(WeightStore::new()),
         ep.clone(),
@@ -270,7 +270,7 @@ fn misaligned_host_view_uses_the_existing_copy_guard() {
 fn passthrough_output_cannot_take_ownership_of_borrowed_host_storage() {
     let ep = ProbeEp::new();
     let (graph, _) = graph(true);
-    let mut executor = Executor::build(
+    let mut executor = crate::executor::session_build::build(
         graph,
         Arc::new(WeightStore::new()),
         ep.clone(),
@@ -295,7 +295,7 @@ fn passthrough_output_cannot_take_ownership_of_borrowed_host_storage() {
 fn borrowed_host_input_unwind_ends_the_real_loan_before_source_release() {
     let ep = ProbeEp::new();
     let (graph, input) = graph(false);
-    let mut executor = Executor::build(
+    let mut executor = crate::executor::session_build::build(
         graph,
         Arc::new(WeightStore::new()),
         ep.clone(),
@@ -333,7 +333,7 @@ fn pure_view_output_is_owned_before_the_borrowed_source_can_expire() {
     let ep = ProbeEp::new();
     let (mut graph, _) = graph(false);
     graph.node_mut(NodeId(0)).set_op_type("Identity");
-    let mut executor = Executor::build(
+    let mut executor = crate::executor::session_build::build(
         graph,
         Arc::new(WeightStore::new()),
         ep,

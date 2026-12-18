@@ -73,7 +73,7 @@ fn fixture() -> Fixture {
         vec![Some(a), Some(b)],
         vec![output],
     ));
-    let executor = Executor::build(
+    let executor = crate::executor::session_build::build(
         graph,
         Arc::new(WeightStore::new()),
         provider,

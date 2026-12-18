@@ -222,7 +222,7 @@ fn fixture(limit: u64) -> (Executor, Arc<ManagedCpu>, ValueId) {
         vec![Some(middle)],
         vec![output],
     ));
-    let mut executor = Executor::build(
+    let mut executor = crate::executor::session_build::build(
         graph,
         Arc::new(WeightStore::new()),
         ep.clone(),

@@ -1010,7 +1010,7 @@ impl HeterogeneousExecutor {
                 ))
             })?;
             let extraction = extract_subgraph(&graph, partition);
-            let executor = Executor::build_with_policy_and_mode_and_shared_weights(
+            let executor = crate::executor::session_build::build_with_policy_and_mode_and_shared_weights(
                 extraction.graph,
                 Arc::clone(weights),
                 Arc::clone(provider),

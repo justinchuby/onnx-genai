@@ -13,15 +13,14 @@ pub(super) fn prepare(
     mut graph: Graph,
     weights: Arc<WeightStore>,
     mut ep: Arc<dyn ExecutionProvider>,
-    instance_id: ExecutorInstanceId,
     artifact_transaction: &mut ExecutorArtifactBuildTransaction,
     environment: BuildEnvironment,
+    options: SelectedBuildOptions,
     authorize_fallback: impl FnOnce(FallbackRequest<'_>) -> Result<Arc<dyn ExecutionProvider>>,
 ) -> Result<PreparedProviderGraph> {
     let BuildEnvironment {
         load_limits,
         node_state_scope,
-        placement_mode,
         fallback_ep,
         execution_resources,
         model_path,
@@ -48,9 +47,8 @@ pub(super) fn prepare(
         &mut graph,
         &weights,
         &mut ep,
-        instance_id,
         artifact_transaction,
-        placement_mode,
+        &options,
         fallback_ep.as_ref(),
         &load_limits,
         model_path.as_deref(),
@@ -69,8 +67,8 @@ pub(super) fn prepare(
         execution_provider_fallback_report,
         load_limits,
         node_state_scope,
-        runtime_policy: placement_mode.runtime_policy(),
-        child_compiler: placement_mode.child_compiler,
+        log_growing_symbols: options.log_growing_symbols,
+        child_compiler: options.child_compiler,
         shared_weights,
     })
 }
@@ -99,14 +97,13 @@ fn place_graph(
     graph: &mut Graph,
     weights: &Arc<WeightStore>,
     ep: &mut Arc<dyn ExecutionProvider>,
-    instance_id: ExecutorInstanceId,
     artifact_transaction: &mut ExecutorArtifactBuildTransaction,
-    BuildPlacement {
+    &SelectedBuildOptions {
         require_cuda,
         ordered_probe,
         preserve_single_opset,
         ..
-    }: BuildPlacement,
+    }: &SelectedBuildOptions,
     fallback_ep: Option<&Arc<dyn ExecutionProvider>>,
     limits: &nxrt_loader::OnnxLoadLimits,
     model_path: Option<&std::path::Path>,
@@ -173,7 +170,10 @@ fn place_graph(
             limits,
             report,
         })?;
-        let cpu_artifact_config = Executor::resolve_artifact_config(cpu.as_ref(), instance_id)?;
+        let cpu_artifact_config = Executor::resolve_artifact_config(
+            cpu.as_ref(),
+            artifact_transaction.config().executor(),
+        )?;
         artifact_transaction.rebind(Arc::clone(&cpu), cpu_artifact_config)?;
         *graph = graph_before_ep_passes;
         *ep = cpu;

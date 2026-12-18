@@ -247,7 +247,7 @@ mod mapped_range_tests {
         ));
         let provider =
             Arc::new(CpuExecutionProvider::initialized_with_resources(Default::default()).unwrap());
-        let mut executor = Executor::build(
+        let mut executor = crate::executor::session_build::build(
             graph,
             Arc::new(weights),
             provider,

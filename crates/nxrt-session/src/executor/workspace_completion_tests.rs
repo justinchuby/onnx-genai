@@ -251,7 +251,7 @@ fn completion_from_another_executor_cannot_idle_or_reuse_the_pending_owner() {
     let (mut first, ep, books, _) = completed_workspace_fixture(true);
     ep.completion_observation_enabled
         .store(true, Ordering::Relaxed);
-    let mut second = Executor::build(
+    let mut second = crate::executor::session_build::build(
         first.graph.clone(),
         Arc::new(WeightStore::new()),
         ep.clone(),

@@ -193,7 +193,6 @@ impl ChildExecutor {
 
         Ok(Self {
             load_limits: *limits,
-            runtime_policy: crate::SessionRuntimePolicy::default(),
             compiler,
             execution_resources: None,
             name,
@@ -295,14 +294,13 @@ impl ChildExecutor {
 
         Ok(CompiledChildPlan {
             exec: {
-                let mut exec = (self.compiler.build)(ChildBuildRequest {
+                let mut exec = self.compiler.compile(ChildBuildRequest {
                     graph,
                     weights: Arc::clone(&self.weights),
                     ep: Arc::clone(&self.ep),
                     fallback_ep: self.fallback_ep.clone(),
                     node_state_scope: Arc::clone(&self.node_state_scope),
                     execution_resources: self.execution_resources.clone(),
-                    runtime_policy: self.runtime_policy,
                     load_limits: self.load_limits,
                 })?;
                 exec.set_trace_context(self.trace.clone());
@@ -997,11 +995,10 @@ impl Executor {
                 self.ep.clone(),
                 self.fallback_ep.clone(),
                 Some(self.node_state_scope.child(key)?),
-                self.child_compiler,
+                self.child_compiler.clone(),
                 &self.load_limits,
             )?;
             child.execution_resources = self.execution_resources.clone();
-            child.runtime_policy = self.runtime_policy;
             child.set_trace_context(self.trace.clone());
             child.set_release_dead_values(self.release_dead_values_enabled);
             self.subgraph_execs.insert(key.clone(), child);
