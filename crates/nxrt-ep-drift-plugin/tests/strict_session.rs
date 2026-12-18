@@ -20927,10 +20927,11 @@ fn strict_session() -> anyhow::Result<()> {
         i64::MIN,
         -4,
         (1_i64 << 32) + 1,
-    ];
+    ]
+    .repeat(11);
     let rhs = [i64::MIN, -3, (1_i64 << 32) + 1];
     let bound = Tensor::from_i64(&[3], &rhs)?;
-    for rows in [1, 2, 0, 2] {
+    for rows in [1, 2, 0, 22, 2] {
         let source = Tensor::from_i64(&[rows, 3], &values[..rows * 3])?;
         let result = session.run(&[("x", &source), ("rhs", &bound)])?;
         let expected = values[..rows * 3]
