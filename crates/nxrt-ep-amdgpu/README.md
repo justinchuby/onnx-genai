@@ -29,6 +29,14 @@ current length. Present K/V can be fed back as resident inputs; the kernel
 does not alias or update the cache in place and is not graph-captured.
 Final-axis FP32 `RMSNormalization` accepts a matching vector scale and
 symbolic leading dimensions without staging its intermediate to host memory.
+The strict dynamic AMD Device plugin can fuse a closed opset-29 rotary phase
+into one HIP dispatch when both cosine and sine are used. It accepts rank-2
+INT64 positions with symbolic batch/sequence and a dense FP32 frequency
+vector, and writes distinct FP32 cosine and sine buffers. The rewrite proves
+the final-axis Unsqueeze from bound immutable axes at compilation without
+reading device metadata or requiring the axes at execution. The complete
+partition retains the original device frequency initializer. Direct provider
+sessions do not perform this rewrite; rotary application is a separate op.
 For a complete strict Device partition, immutable graph initializers are
 uploaded into provider-owned storage at compilation and are not invocation
 inputs. This works for FP32 MatMul and verified packed projections without

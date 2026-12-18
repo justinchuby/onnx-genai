@@ -4,10 +4,12 @@ use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
 use nxrt_ep_api::{
-    Cost, DeviceBuffer, EpConfig, EpError, ExecutionProvider, Fence, Kernel, KernelMatch,
-    NodeRunState, Result, WorkspacePlanning,
+    Cost, DeviceBuffer, EpConfig, EpError, ExecutionProvider, Fence, GraphKernelRequest,
+    GraphKernelScope, Kernel, KernelMatch, NodeRunState, Result, WorkspacePlanning,
 };
-use nxrt_ir::{DataType, DeviceId, DeviceType, GraphView, Node, NodeIndex, Shape, TensorLayout};
+use nxrt_ir::{
+    DataType, DeviceId, DeviceType, Graph, GraphView, Node, NodeId, NodeIndex, Shape, TensorLayout,
+};
 
 use crate::attention::{self, Attention};
 use crate::hip::{CopyKind, HipDevice, HipKernel};
@@ -15,6 +17,7 @@ use crate::hiprtc::HipRtc;
 use crate::matmul::{self, MatMul};
 use crate::migraphx::Migraphx;
 use crate::rms_norm::{self, RmsNorm};
+use crate::rotary_phase::{self, RotaryPhase};
 use crate::{
     PackedGeometry,
     packed_get_rows::GetRows,
@@ -34,6 +37,7 @@ pub struct AmdGpuExecutionProvider {
     packed_rows_module: OnceLock<Result<Arc<HipKernel>>>,
     attention_module: OnceLock<Result<Arc<HipKernel>>>,
     rms_norm_module: OnceLock<Result<Arc<HipKernel>>>,
+    rotary_phase_module: OnceLock<Result<Arc<HipKernel>>>,
 }
 
 impl AmdGpuExecutionProvider {
@@ -60,6 +64,7 @@ impl AmdGpuExecutionProvider {
             packed_rows_module: OnceLock::new(),
             attention_module: OnceLock::new(),
             rms_norm_module: OnceLock::new(),
+            rotary_phase_module: OnceLock::new(),
         })
     }
 
@@ -176,6 +181,54 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
 
     fn shutdown(&mut self) -> Result<()> {
         self.sync()
+    }
+
+    fn custom_passes(&self) -> Vec<Box<dyn nxrt_ir::graph_rewrite::OptimizationPass>> {
+        if self.hiprtc.is_ok() {
+            vec![Box::new(rotary_phase::Fuse)]
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn claim_graph(&self, graph: &Graph) -> Result<Vec<NodeId>> {
+        let mut claims = Vec::new();
+        for node in graph
+            .nodes()
+            .values()
+            .filter(|node| rotary_phase::matches(node))
+        {
+            rotary_phase::check_node(graph, node, graph.effective_opset(node).unwrap_or(0))?;
+            claims.push(node.id());
+        }
+        Ok(claims)
+    }
+
+    fn get_graph_kernel(
+        &self,
+        request: GraphKernelRequest<'_>,
+        _shapes: &[Vec<usize>],
+        opset: u64,
+    ) -> Result<Box<dyn Kernel>> {
+        if request.scope != GraphKernelScope::Unscoped {
+            return Err(EpError::KernelFailed(
+                "AMD GPU rotary phase is available only through the strict dynamic Device plugin; load the plugin and compile the original closed ONNX region".into(),
+            ));
+        }
+        rotary_phase::check_node(request.graph, request.node, opset)?;
+        if request.inputs != request.node.inputs() {
+            return Err(EpError::KernelFailed(
+                "AMD GPU rotary phase requires the two ordered operands certified by its graph rewrite; recompile the original ONNX region".into(),
+            ));
+        }
+        Ok(Box::new(RotaryPhase {
+            kernel: self.hip_kernel(
+                &self.rotary_phase_module,
+                concat!(include_str!("rotary_phase.hip"), "\0"),
+                c"rotary_phase",
+            )?,
+            device: self.device,
+        }))
     }
 
     fn supports_op(
