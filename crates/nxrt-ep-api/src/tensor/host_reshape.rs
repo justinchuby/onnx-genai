@@ -13,9 +13,10 @@ use super::host::{checked_dense_byte_len, elem_size, to_dense_bytes, write_dense
 /// Packed types need contiguous views.
 ///
 /// # Safety
-/// Nonempty validated views must have live Host backing covering every
-/// addressed element, initialized for input and writable for output. The
-/// views may overlap, but no other access may conflict with the operation.
+/// If bytes are accessed, the effective pointers must have provenance for
+/// their addressed bytes within live Host allocations. Input bytes must be
+/// initialized; output bytes must be writable but need not be initialized.
+/// The views may overlap, but no other access may conflict with the copy.
 pub unsafe fn copy_shape_only(
     op: &str,
     input: &TensorView<'_>,
@@ -197,9 +198,24 @@ mod tests {
             .unwrap();
         assert_eq!(destination, [1, 2, 3, 4]);
 
-        let mut shifted = output(ptr).with_byte_offset(2 * size_of::<i32>());
+        let mut shifted = output(ptr).with_byte_offset(3 * size_of::<i32>());
         // SAFETY: both strided input and shifted output fit in source.
         unsafe { copy_shape_only("Reshape", &input, &mut shifted) }.unwrap();
-        assert_eq!(source, [1, 2, 1, 2, 3, 4, -99]);
+        assert_eq!(source, [1, 2, -99, 1, 2, 3, 4]);
+
+        let mut dense = [-99_i32, 1, 2, 3, 4, -99, -99];
+        let ptr = dense.as_mut_ptr();
+        let input = TensorView::new(
+            DevicePtr(ptr.cast()),
+            DataType::Int32,
+            &[2, 2],
+            &[2, 1],
+            cpu,
+        )
+        .with_byte_offset(size_of::<i32>());
+        let mut shifted = output(ptr).with_byte_offset(2 * size_of::<i32>());
+        // SAFETY: both contiguous views fit in the same live array.
+        unsafe { copy_shape_only("Reshape", &input, &mut shifted) }.unwrap();
+        assert_eq!(dense, [-99, 1, 1, 2, 3, 4, -99]);
     }
 }
