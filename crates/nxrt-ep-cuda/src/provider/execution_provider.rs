@@ -1,5 +1,8 @@
 use super::*;
-use crate::optimizer::StandaloneCudaRewrite;
+use crate::{
+    CUDA_DOMAIN,
+    optimizer::{CudaRewriteTarget, StandaloneCudaRewrite},
+};
 
 fn specialized_opset(node: &Node) -> u64 {
     if node.domain().is_empty() { 29 } else { 1 }
@@ -497,10 +500,17 @@ impl ExecutionProvider for CudaExecutionProvider {
             return KernelMatch::unsupported(reason);
         }
         if matches!(op.op_type.as_str(), "FusedMatMulBias" | "FusedGemm")
-            && op.domain() == "com.microsoft"
-            && let Some(reason) = crate::kernels::fused_gemm::unsupported_reason(op, shapes)
+            && matches!(op.domain(), "com.microsoft" | CUDA_DOMAIN)
         {
-            return KernelMatch::unsupported(reason);
+            if op.domain() == CUDA_DOMAIN && input_dtypes != [DataType::Float32; 3] {
+                deny!(
+                    "{}: recovered CUDA GEMM epilogues require three Float32 inputs, got {input_dtypes:?}; keep narrow inputs on standard ONNX MatMul and Add",
+                    op.op_type
+                );
+            }
+            if let Some(reason) = crate::kernels::fused_gemm::unsupported_reason(op, shapes) {
+                return KernelMatch::unsupported(reason);
+            }
         }
         if op.op_type == "Einsum"
             && (op.domain().is_empty() || op.domain() == "ai.onnx")
@@ -1005,15 +1015,12 @@ impl ExecutionProvider for CudaExecutionProvider {
 
     fn custom_passes(&self) -> Vec<Box<dyn nxrt_ir::graph_rewrite::OptimizationPass>> {
         let caps = self.runtime.capabilities();
-        let silu_fusion = match self.conv_transpose_contract {
-            ConvTransposeContract::Standalone => crate::optimizer::CudaSiluFusion::Standalone,
-            ConvTransposeContract::OrtPlugin => crate::optimizer::CudaSiluFusion::OrtPlugin,
+        let target = match self.conv_transpose_contract {
+            ConvTransposeContract::Standalone => CudaRewriteTarget::Standalone,
+            ConvTransposeContract::OrtPlugin => CudaRewriteTarget::OrtPlugin,
         };
-        let mut passes = cuda_optimization_passes(
-            Some(caps),
-            self.packed_arithmetic_policy().cloned(),
-            silu_fusion,
-        );
+        let mut passes =
+            cuda_optimization_passes(Some(caps), self.packed_arithmetic_policy().cloned(), target);
         if let Err(message) = &self.packed_arithmetic {
             passes.insert(
                 0,
