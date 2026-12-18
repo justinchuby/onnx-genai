@@ -40,7 +40,7 @@ mod tests {
 
     #[test]
     fn sequence_view_does_not_read_uninitialized_stride_gaps() {
-        let allocator = crate::cpu_allocator();
+        let allocator = crate::host_allocator();
         let mut buffer = allocator.allocate(16, 64).unwrap();
         allocator.copy_from_host_at(&[3], &mut buffer, 0).unwrap();
         allocator.copy_from_host_at(&[5], &mut buffer, 2).unwrap();

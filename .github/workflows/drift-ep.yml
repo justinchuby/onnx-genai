@@ -19,6 +19,7 @@ on:
       - "crates/nxrt-loader/**"
       - "crates/nxrt-session/**"
       - "crates/nxrt-shape-inference/**"
+      - "crates/nxrt-tensor/**"
   workflow_dispatch:
 
 permissions:
@@ -170,6 +171,10 @@ jobs:
             drift::tests::decoder_block::metal_v5_host_copy_async_completes_before_returning_its_fence \
             | tee drift-artifacts/host-copy-metal.log
           grep -F '1 passed; 0 failed' drift-artifacts/host-copy-metal.log
+          cargo test --locked --release -p nxrt-ep-drift-plugin --lib -- --ignored --exact \
+            drift::tests::decoder_block::metal_v5_whole_graph_packed_row_gather \
+            | tee drift-artifacts/compact-packed-rows-metal.log
+          grep -F '1 passed; 0 failed' drift-artifacts/compact-packed-rows-metal.log
           cargo test --locked --release -p nxrt-ep-drift-plugin --lib -- --ignored --exact \
             range::metal_integer_range_keeps_the_host_cutoff \
             | tee drift-artifacts/range-host-cutoff-metal.log

@@ -3467,12 +3467,15 @@ fn check_whole_graph_packed_expert_routes(
 fn metal_v5_whole_graph_packed_row_gather() -> anyhow::Result<()> {
     use std::sync::Arc;
 
+    use crate::drift::row_host::{RowHost, test_storage::GovernedHost};
     use nxrt_ep_api::{
         DevicePtr, DevicePtrMut, ExecutionProvider, GraphKernelScope, Kernel, TensorMut,
         TensorView,
-        resources::{ExecutionResources, KernelExecutionContext},
+        resources::{
+            ExecutionResources, KernelExecutionContext, NativeResourceLease, ResourceBinding,
+            ResourceClass, ResourceGrant, ResourceScope,
+        },
     };
-    use nxrt_ep_cpu::{CpuBufferMemory, CpuExecutionProvider, CpuMemoryResources};
     use nxrt_ir::{
         Attribute, DataType, DeviceId, Dim, Node, NodeId, RUNTIME_DOMAIN, TensorData, WeightRef,
         static_shape,
@@ -3635,14 +3638,37 @@ fn metal_v5_whole_graph_packed_row_gather() -> anyhow::Result<()> {
         1 << 20,
         0,
     )));
-    let memory = CpuBufferMemory::governed(&manager, books)?;
-    let host = Arc::new(CpuExecutionProvider::initialized_with_resources(
-        CpuMemoryResources::default().with_buffer_memory(memory)?,
-    )?);
-    let resources = Arc::new(ExecutionResources::new(
-        host.resource_domain().expect("governed host").clone(),
-        vec![],
-    )?);
+    let host = Arc::new(RowHost::new(Arc::new(GovernedHost::new(&manager, books)?)));
+    let domain = host.resource_domain().expect("governed host");
+    struct ReadOnlyRowScope {
+        marker: Box<u8>,
+        grant: ResourceGrant,
+    }
+    // SAFETY: this test binding only reads its immutable marker, whose
+    // allocation is owned by the lease and drops before its exact grant.
+    unsafe impl NativeResourceLease for ReadOnlyRowScope {
+        fn binding(&self) -> ResourceBinding {
+            ResourceBinding([89; 16])
+        }
+        fn target_device(&self) -> DeviceId {
+            DeviceId::cpu()
+        }
+        fn funding(&self) -> &ResourceGrant {
+            &self.grant
+        }
+        fn native_handle(&self) -> std::ptr::NonNull<std::ffi::c_void> {
+            std::ptr::NonNull::from(self.marker.as_ref()).cast()
+        }
+    }
+    let scope = ResourceScope::new(Box::new(ReadOnlyRowScope {
+        marker: Box::new(19),
+        grant: domain
+            .funding(DeviceKey::HOST)?
+            .reserve(ResourceClass::StepWorkspace, 1)?,
+    }))?;
+    let binding = scope.slot();
+    let identity = scope.identity();
+    let resources = Arc::new(ExecutionResources::new(domain.clone(), vec![scope])?);
     let make_compiler = || crate::drift::RowIndexCompiler {
         compiler: Arc::new(nxrt_executor::NativeGraphCompiler::default()),
         host: host.clone(),
@@ -3650,6 +3676,22 @@ fn metal_v5_whole_graph_packed_row_gather() -> anyhow::Result<()> {
         scope: GraphKernelScope::Unscoped,
     };
     let concrete = prepare(&derived, Some(make_compiler()))?;
+    let another_envelope = resources
+        .with_initializer_sources(nxrt_loader::WeightStore::new().retained_external_mappings())?;
+    assert_eq!(another_envelope.require(binding)?.identity(), identity);
+    let mut untouched = [f32::NAN; 128];
+    let error = run(
+        concrete.as_ref(),
+        Some(&[-2, -1]),
+        &mut untouched,
+        Some(&another_envelope),
+    )
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("resource envelope differs"),
+        "{error}"
+    );
+    assert!(untouched.iter().all(|value| value.is_nan()));
     check(concrete.as_ref(), 1, Some(&resources))?;
     let route_count = derived.intern_symbol("route_count");
     derived
@@ -3657,6 +3699,11 @@ fn metal_v5_whole_graph_packed_row_gather() -> anyhow::Result<()> {
         .set_shape(vec![Dim::Symbolic(route_count)]);
     let symbolic = prepare(&derived, Some(make_compiler()))?;
     check(symbolic.as_ref(), 1, Some(&resources))?;
+    assert_eq!(resources.require(binding)?.identity(), identity);
+    assert_eq!(manager.snapshot()?.external_capacities.len(), 1);
+    drop(symbolic);
+    drop(concrete);
+    assert!(manager.snapshot()?.allocations.is_empty());
 
     graph.remove_input(1);
     for (constant, window) in [([-1_i64, 14], Some((144..288, 8))), ([-1, 0], None)] {
@@ -13767,8 +13814,8 @@ fn metal_whole_graph_rotary_gelu_layernorm_and_grouped_conv_match_cpu_reference(
 #[test]
 #[ignore = "requires the native Drift Metal backend"]
 fn metal_v5_host_copy_async_completes_before_returning_its_fence() -> anyhow::Result<()> {
+    use crate::drift::row_host::test_storage::GovernedHost;
     use nxrt_ep_api::{DeviceBuffer, ExecutionProvider};
-    use nxrt_ep_cpu::{CpuBufferMemory, CpuMemoryResources};
     use nxrt_memory_api::{DeviceKey, Tier};
     use nxrt_memory_governor::{LeaseLedger, LedgerGovernor, MemoryGovernor, ProcessMemoryManager};
     use std::sync::Arc;
@@ -13780,7 +13827,7 @@ fn metal_v5_host_copy_async_completes_before_returning_its_fence() -> anyhow::Re
     let leaf = provider.control_flow_leaf();
     assert!(Arc::ptr_eq(&provider.host_backing, &leaf.host_backing));
     assert!(Arc::ptr_eq(&provider.row_host, &leaf.row_host));
-    let mut raw = provider.allocate(7, 64)?;
+    let mut raw = provider.row_host.allocate(7, 64)?;
     assert_eq!(raw.len(), 7);
     assert_eq!(raw.as_ptr().addr() % 64, 0);
     provider.copy_from_host(&[1; 7], &mut raw)?;
@@ -13797,11 +13844,8 @@ fn metal_v5_host_copy_async_completes_before_returning_its_fence() -> anyhow::Re
         1024,
         0,
     )));
-    let memory = CpuBufferMemory::governed(&manager, governor.clone())?;
-    let cpu = crate::CpuExecutionProvider::initialized_with_resources(
-        CpuMemoryResources::default().with_buffer_memory(memory)?,
-    )?;
-    let managed = cpu.allocate(17, 64)?;
+    let memory = GovernedHost::new(&manager, governor.clone())?;
+    let managed = memory.allocate(17, 64)?;
     assert!(managed.is_bound());
     assert_eq!(governor.used(Tier::Host), 17);
     leaf.deallocate(managed)?;

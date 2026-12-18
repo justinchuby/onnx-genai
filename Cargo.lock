@@ -2829,6 +2829,7 @@ dependencies = [
  "nxrt-quantization",
  "nxrt-session",
  "nxrt-shape-inference",
+ "nxrt-tensor",
  "nxrt-tracer",
  "prost",
  "rustfft",

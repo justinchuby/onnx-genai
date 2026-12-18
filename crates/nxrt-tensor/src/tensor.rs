@@ -23,18 +23,17 @@
 //! owning execution provider's host-copy API, so the rest of the crate — the
 //! executor and the public API — is safe Rust over the EP contract.
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
 
 use nxrt_ep_api::{
     DeviceBuffer, DeviceGraphToken, DeviceValidationRegistration, DeviceValidationToken,
     ExecutionProvider, ExternalDeviceAllocation,
 };
-use nxrt_ep_cpu::CpuExecutionProvider;
 use nxrt_ir::{DataType, DeviceId, TensorLayout, checked_expected_bytes, read_vec_le};
 
 use crate::sequence::{SequenceError, SequenceResult, clone_shape};
-use crate::{Result, TensorError};
+use crate::{Result, TensorError, host_allocator};
 
 /// Minimum alignment for native typed Host access to this element type.
 pub fn host_dtype_alignment(dtype: DataType) -> usize {
@@ -93,34 +92,6 @@ pub fn copy_storage_elements(
             dst[target + 1] = (dst[target + 1] & !((target_mask >> 8) as u8)) | (value >> 8) as u8;
         }
     }
-}
-
-/// A process-wide, already-initialized CPU execution provider used to back
-/// user-constructed [`Tensor`]s (host `malloc`/`free` is global, so any
-/// `CpuExecutionProvider` can free any other's CPU allocation).
-#[doc(hidden)]
-pub fn shared_cpu_ep() -> Arc<CpuExecutionProvider> {
-    static EP: OnceLock<Arc<CpuExecutionProvider>> = OnceLock::new();
-    EP.get_or_init(|| {
-        let mut ep = CpuExecutionProvider::with_resources_and_backend(
-            Default::default(),
-            nxrt_ep_cpu::CpuBackend::detect(),
-        );
-        // This allocation-only provider uses explicit host detection, not process overrides.
-        let _ = ep.initialize(&Default::default());
-        Arc::new(ep)
-    })
-    .clone()
-}
-
-/// The shared CPU execution provider as an [`ExecutionProvider`] trait object.
-///
-/// Exposed so callers building a [`Tensor`] from *borrowed* host memory (e.g.
-/// the Python binding's zero-copy DLPack import) can supply the allocator
-/// [`Tensor::from_borrowed_parts_with_guard`] requires. Because a borrowed
-/// buffer is never actually freed by the EP, any CPU provider suffices.
-pub fn cpu_allocator() -> Arc<dyn ExecutionProvider> {
-    shared_cpu_ep()
 }
 
 /// Lifetime owner of one actual device allocation and its original allocator.
@@ -1817,7 +1788,7 @@ impl HostTensorAllocator {
     /// Managed Engine paths must use InferenceSession::host_tensor_allocator.
     pub fn standalone() -> Self {
         Self {
-            allocator: shared_cpu_ep(),
+            allocator: host_allocator(),
         }
     }
 
@@ -2182,7 +2153,7 @@ impl Tensor {
     }
 
     pub(crate) fn allocate_cpu(dtype: DataType, shape: Vec<usize>) -> Result<Self> {
-        HostTensorAllocator::new(shared_cpu_ep())?.zeros(dtype, shape)
+        HostTensorAllocator::new(host_allocator())?.zeros(dtype, shape)
     }
 
     /// Allocation owner used for explicit owned Host copies of this tensor.
@@ -2323,7 +2294,7 @@ impl Tensor {
 
     /// Build a tensor from raw little-endian bytes on the shared CPU device.
     pub fn from_raw(dtype: DataType, shape: Vec<usize>, bytes: &[u8]) -> Result<Self> {
-        Self::from_raw_in(shared_cpu_ep(), dtype, shape, bytes)
+        Self::from_raw_in(host_allocator(), dtype, shape, bytes)
     }
 
     /// Allocate a zero-initialised tensor on the shared CPU device.
@@ -2332,7 +2303,7 @@ impl Tensor {
     /// these bytes twice and memcpys between them, which on a hybrid decoder's
     /// per-layer `conv_state`/`recurrent_state` is the whole cost of the call.
     pub fn zeros(dtype: DataType, shape: Vec<usize>) -> Result<Self> {
-        HostTensorAllocator::new(shared_cpu_ep())?.zeros(dtype, shape)
+        HostTensorAllocator::new(host_allocator())?.zeros(dtype, shape)
     }
 
     /// Take ownership of an already-allocated, contiguous `buffer` (allocated by
@@ -2421,7 +2392,7 @@ impl Tensor {
                 values.len()
             )));
         }
-        let allocator = shared_cpu_ep();
+        let allocator = host_allocator();
         Ok(Self {
             dtype: DataType::String,
             shape,
@@ -2921,7 +2892,7 @@ mod tests {
             DeviceBuffer::from_borrowed_parts(pointer.cast_mut().cast(), DeviceId::cpu(), 16, 1)
         };
         let shared =
-            TensorBackingOwner::with_guard(cpu_allocator(), buffer, Some(Box::new(foreign)));
+            TensorBackingOwner::with_guard(host_allocator(), buffer, Some(Box::new(foreign)));
         let owner = Arc::try_unwrap(shared).unwrap();
         let owner = owner
             .try_into_buffer()
@@ -2936,7 +2907,7 @@ mod tests {
 
     #[test]
     fn backing_owner_transfers_an_unguarded_allocation_once() {
-        let allocator = cpu_allocator();
+        let allocator = host_allocator();
         let buffer = allocator.allocate(16, 16).unwrap();
         let pointer = buffer.as_ptr();
         // SAFETY: allocator produced this buffer.
@@ -2981,7 +2952,7 @@ mod tests {
     fn device_binding_allocation_rejects_byte_overflow() {
         let element_count = usize::MAX / 4;
         let error = DeviceIoBinding::allocate(
-            shared_cpu_ep(),
+            host_allocator(),
             DeviceBindingSpec {
                 input_name: "huge".into(),
                 bind_input: true,
@@ -3014,7 +2985,7 @@ mod tests {
 
         let guard = Box::new(CountingGuard(drops.clone()));
         let tensor = Tensor::from_borrowed_parts_with_guard(
-            shared_cpu_ep(),
+            host_allocator(),
             DataType::Float32,
             vec![4],
             TensorLayout::contiguous(),
@@ -3064,7 +3035,7 @@ mod tests {
         // A mask-like binding that exposes its logical prefix, allocated with
         // logical == physical (the state at decode construction time).
         let mut logical_mask = DeviceIoBinding::allocate(
-            shared_cpu_ep(),
+            host_allocator(),
             DeviceBindingSpec {
                 input_name: "attention_mask".into(),
                 bind_input: true,
@@ -3094,7 +3065,7 @@ mod tests {
         // its logical prefix: it stays frozen at physical capacity regardless of
         // the current logical shape, so kernels always see the padded width.
         let mut physical_mask = DeviceIoBinding::allocate(
-            shared_cpu_ep(),
+            host_allocator(),
             DeviceBindingSpec {
                 input_name: "attention_mask".into(),
                 bind_input: true,
@@ -3120,7 +3091,7 @@ mod tests {
     #[test]
     fn fixed_stride_binding_keeps_logical_shape_without_capture_decline() {
         let binding = DeviceIoBinding::allocate(
-            shared_cpu_ep(),
+            host_allocator(),
             DeviceBindingSpec {
                 input_name: "past_records".into(),
                 bind_input: true,
@@ -3237,7 +3208,7 @@ mod checked_host_byte_tests {
         }
         .unwrap();
         let tensor = Tensor::from_borrowed_parts_with_guard(
-            cpu_allocator(),
+            host_allocator(),
             DataType::Uint8,
             vec![1],
             TensorLayout::contiguous(),

@@ -10,4 +10,4 @@ Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separatio
 - Session construction, graph placement, scheduling, or plugin ABI projection.
 
 ## Dependency boundary
-- Uses EP and memory contracts for allocation ownership. The standalone Host constructors use the default CPU allocator; configured execution passes its actual provider explicitly. Must never depend on `nxrt-session`.
+- Uses EP and memory contracts for allocation ownership. Standalone Host constructors use allocation-only backing, without the concrete CPU EP. Configured execution passes its actual provider explicitly. Must never depend on `nxrt-session`.

@@ -474,7 +474,7 @@ impl Executor {
         if self.ep.device_id().is_host_accessible() {
             Arc::clone(&self.ep)
         } else {
-            crate::tensor::cpu_allocator()
+            nxrt_tensor::host_allocator()
         }
     }
 
