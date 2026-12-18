@@ -775,14 +775,20 @@ impl KernelFactory for BinaryFactory {
                 capture_seq_independent: false,
             }));
         }
-        Ok(Box::new(BinaryKernel {
-            op: self.op,
-            runtime: self.runtime.clone(),
+        Ok(Box::new(BinaryKernel::new(self.op, self.runtime.clone())))
+    }
+}
+
+impl BinaryKernel {
+    pub(super) fn new(op: BinaryOp, runtime: Arc<CudaRuntime>) -> Self {
+        Self {
+            op,
             warm: Mutex::new(WarmMetadata::new(BroadcastMetadataCache::new(
-                self.runtime.clone(),
+                runtime.clone(),
             ))),
+            runtime,
             capture_seq_independent: false,
-        }))
+        }
     }
 }
 

@@ -39,6 +39,143 @@ static PACKED_PROJECTION_BIAS: LazyLock<RecognitionRule> = LazyLock::new(|| {
     .expect("built-in packed projection bias pattern must compile")
 });
 
+pub(crate) const PACKED_PROJECTION_BIAS_OP: &str = "PackedProjectionBias";
+
+pub(crate) struct PackedProjectionBiasRewrite {
+    id: NodeId,
+    inputs: [ValueId; 3],
+    output: ValueId,
+    k: i64,
+    n: i64,
+    format: String,
+    activation_producer: Option<(NodeId, Box<Node>)>,
+    weight: WeightRef,
+    bias: WeightRef,
+    bias_first: bool,
+}
+
+impl PackedProjectionBiasRewrite {
+    pub(crate) fn matches_identity(node: &Node) -> bool {
+        node.domain() == CUDA_DOMAIN && node.op_type == PACKED_PROJECTION_BIAS_OP
+    }
+
+    fn for_node(node: &Node) -> Option<&Self> {
+        let proof = node.runtime_artifact::<Self>()?;
+        (Self::matches_identity(node)
+            && node.id() == proof.id
+            && node.version == Some(1)
+            && node.overload.is_empty()
+            && node.inputs() == proof.inputs.map(Some)
+            && node.outputs() == [Some(proof.output)]
+            && node.attributes.len() == 3
+            && node.attr("K").and_then(Attribute::as_int) == Some(proof.k)
+            && node.attr("N").and_then(Attribute::as_int) == Some(proof.n)
+            && node.attr("format").and_then(Attribute::as_str) == Some(proof.format.as_str()))
+        .then_some(proof)
+    }
+
+    pub(crate) fn validate_graph(graph: &Graph, node: &Node) -> nxrt_ep_api::Result<bool> {
+        let invalid = || {
+            nxrt_ep_api::EpError::KernelFailed(
+            "cuda_ep PackedProjectionBias: no proof for this graph's exact projection, immutable weight/bias and ordered bindings; rebuild from the original ONNX projection and Add".into()
+        )
+        };
+        let proof = Self::for_node(node).ok_or_else(invalid)?;
+        if !graph.owns_required_runtime_artifact(node) {
+            return Err(invalid());
+        }
+        let [a, w, b] = proof.inputs;
+        let activation = graph.try_value(a).ok_or_else(invalid)?;
+        let output = graph.try_value(proof.output).ok_or_else(invalid)?;
+        let initializers_match = |id, source: &WeightRef| {
+            graph.is_constant_initializer(id)
+                && graph
+                    .initializer(id)
+                    .is_some_and(|actual| match (source, actual) {
+                        (WeightRef::Inline(a), WeightRef::Inline(b)) => Arc::ptr_eq(a, b),
+                        _ => source == actual,
+                    })
+        };
+        let producer_matches = match (activation.producer(), &proof.activation_producer) {
+            (None, None) => true,
+            (Some(id), Some((expected, saved))) if id == *expected => {
+                graph.try_node(id).is_some_and(|live| {
+                    live.domain() == saved.domain()
+                        && live.op_type == saved.op_type
+                        && live.version == saved.version
+                        && live.overload == saved.overload
+                        && live.inputs() == saved.inputs()
+                        && live.outputs() == saved.outputs()
+                        && same_packed_bias_producer_attributes(live, saved)
+                        && !live.has_runtime_artifact()
+                })
+            }
+            _ => false,
+        };
+        let k = node
+            .attr("K")
+            .and_then(Attribute::as_int)
+            .and_then(|n| usize::try_from(n).ok());
+        let n = node
+            .attr("N")
+            .and_then(Attribute::as_int)
+            .and_then(|n| usize::try_from(n).ok());
+        if !initializers_match(w, &proof.weight)
+            || !initializers_match(b, &proof.bias)
+            || !producer_matches
+            || !packed_bias_geometry(
+                activation,
+                output,
+                k.ok_or_else(invalid)?,
+                n.ok_or_else(invalid)?,
+            )
+            || graph.value(w).tensor_dtype() != Some(DataType::Uint8)
+            || graph.value(w).shape() != nxrt_ir::static_shape(proof.weight.dims().iter().copied())
+            || graph.value(b).tensor_dtype() != Some(DataType::Float32)
+            || graph.value(b).shape() != nxrt_ir::static_shape(proof.bias.dims().iter().copied())
+        {
+            return Err(invalid());
+        }
+        Ok(proof.bias_first)
+    }
+}
+
+fn same_packed_bias_producer_attributes(a: &Node, b: &Node) -> bool {
+    a.attributes.len() == b.attributes.len()
+        && a.attributes
+            .iter()
+            .all(|(name, attr)| match (attr, b.attr(name)) {
+                (Attribute::Int(x), Some(Attribute::Int(y))) => x == y,
+                (Attribute::Float(x), Some(Attribute::Float(y))) => x.to_bits() == y.to_bits(),
+                (Attribute::String(x), Some(Attribute::String(y))) => x == y,
+                (Attribute::Ints(x), Some(Attribute::Ints(y))) => x == y,
+                (Attribute::Floats(x), Some(Attribute::Floats(y))) => x
+                    .iter()
+                    .map(|x| x.to_bits())
+                    .eq(y.iter().map(|y| y.to_bits())),
+                (Attribute::Strings(x), Some(Attribute::Strings(y))) => x == y,
+                _ => false,
+            })
+}
+
+fn packed_bias_geometry(
+    activation: &nxrt_ir::Value,
+    output: &nxrt_ir::Value,
+    k: usize,
+    n: usize,
+) -> bool {
+    if activation.tensor_dtype() != Some(DataType::Float32)
+        || output.tensor_dtype() != Some(DataType::Float32)
+    {
+        return false;
+    }
+    matches!(
+        (activation.shape().split_last(), output.shape().split_last()),
+        (Some((Dim::Static(depth), leading)), Some((Dim::Static(width), out_leading)))
+            if *depth == k && *width == n && leading == out_leading
+    )
+}
+
 pub(crate) fn set_cuda_packed_projection(
     node: &mut Node,
     format: &str,
@@ -100,11 +237,27 @@ impl OptimizationPass for CudaPackedProjectionBiasFusion {
                 };
                 let bias = capture_value(matched, "bias")?;
                 let output = capture_value(matched, "out")?;
+                let activation = graph.value(packed.activation);
                 if !graph.is_constant_initializer(bias)
                     || graph.value(bias).tensor_dtype() != Some(DataType::Float32)
                     || graph.value(bias).shape() != [Dim::Static(packed.n)]
-                    || graph.value(output).tensor_dtype() != Some(DataType::Float32)
-                    || graph.value(output).shape() != graph.value(packed.output).shape()
+                    || !packed_bias_geometry(activation, graph.value(output), packed.k, packed.n)
+                    || !packed_bias_geometry(
+                        activation,
+                        graph.value(packed.output),
+                        packed.k,
+                        packed.n,
+                    )
+                    || !crate::kernels::block_quantized_matmul::routed_projection_supported(
+                        &packed.format,
+                        packed.k,
+                        packed.n,
+                    )
+                    || self
+                        .arithmetic
+                        .as_ref()
+                        .and_then(|p| p.select(&packed.format))
+                        .is_some()
                 {
                     return Ok(None);
                 }
@@ -112,22 +265,46 @@ impl OptimizationPass for CudaPackedProjectionBiasFusion {
                     return Ok(None);
                 };
                 let mut fused = add.clone();
-                fused.set_inputs(vec![
-                    Some(packed.activation),
-                    Some(packed.weight),
-                    Some(bias),
-                ]);
+                let inputs = [packed.activation, packed.weight, bias];
+                let activation_producer = activation
+                    .producer()
+                    .map(|id| (id, Box::new(graph.node(id).clone())));
+                if activation_producer.as_ref().is_some_and(|(_, p)| {
+                    p.has_runtime_artifact() || !same_packed_bias_producer_attributes(p, p)
+                }) {
+                    return Ok(None);
+                }
+                let (Some(weight_ref), Some(bias_ref)) =
+                    (graph.initializer(packed.weight), graph.initializer(bias))
+                else {
+                    return Ok(None);
+                };
+                fused.set_inputs(inputs.map(Some).to_vec());
                 set_cuda_packed_projection(
                     &mut fused,
                     &packed.format,
                     i64::from(n),
                     i64::from(k),
-                    self.arithmetic.as_ref(),
+                    None,
                 );
+                fused.op_type = PACKED_PROJECTION_BIAS_OP.into();
+                fused.set_domain(CUDA_DOMAIN);
+                fused.set_required_runtime_artifact(Arc::new(PackedProjectionBiasRewrite {
+                    id: add_id,
+                    inputs,
+                    output,
+                    k: i64::from(k),
+                    n: i64::from(n),
+                    format: packed.format,
+                    activation_producer,
+                    weight: weight_ref.clone(),
+                    bias: bias_ref.clone(),
+                    bias_first: add.inputs()[0] == Some(bias),
+                }));
                 Ok(Some((add_id, projection_id, fused)))
             },
             |graph, (add_id, projection_id, fused)| {
-                graph.ensure_opset_import(nxrt_ir::RUNTIME_DOMAIN, 1);
+                graph.ensure_opset_import(CUDA_DOMAIN, 1);
                 graph.replace_node(add_id, fused);
                 graph.remove_node(projection_id);
             },
@@ -531,6 +708,9 @@ impl StandaloneCudaRewrite {
     }
 
     pub(crate) fn matches(node: &Node) -> bool {
+        if PackedProjectionBiasRewrite::matches_identity(node) {
+            return PackedProjectionBiasRewrite::for_node(node).is_some();
+        }
         node.domain() == CUDA_DOMAIN
             && node.attributes.is_empty()
             && node.overload.is_empty()
@@ -550,7 +730,12 @@ impl StandaloneCudaRewrite {
     }
 
     pub(crate) fn validate(node: &Node) -> nxrt_ep_api::Result<()> {
-        if node.domain() == CUDA_DOMAIN && !Self::matches(node) {
+        if (node.domain() == CUDA_DOMAIN
+            || node
+                .runtime_artifact::<PackedProjectionBiasRewrite>()
+                .is_some())
+            && !Self::matches(node)
+        {
             return Err(nxrt_ep_api::EpError::KernelFailed(format!(
                 "cuda_ep: {}::{} lacks a CUDA rewrite artifact for its exact configuration and bindings; export the equivalent standard ONNX operators instead",
                 node.domain(),
@@ -4933,12 +5118,15 @@ mod tests {
             graph.set_opset_import("", 29);
             graph.set_opset_import(nxrt_ir::gguf_functions::DOMAIN, 1);
             let seq = graph.intern_symbol("seq");
-            let x = graph.create_named_value(
+            let a = graph.create_named_value(
                 "x",
                 DataType::Float32,
                 vec![Dim::from(seq), Dim::Static(k)],
             );
-            graph.add_input(x);
+            graph.add_input(a);
+            let x = graph.create_value(DataType::Float32, vec![seq.into(), Dim::Static(k)]);
+            let producer =
+                graph.insert_node(Node::new(NodeId(0), "Identity", vec![Some(a)], vec![x]));
             let raw_bytes = N * 2 * bytes;
             let w = graph.create_named_value("w", DataType::Uint8, static_shape([raw_bytes]));
             graph.set_initializer(
@@ -4998,12 +5186,127 @@ mod tests {
             pass.run(&mut legacy_add, &PassContext::default()).unwrap();
             assert_eq!(legacy_add.node(add).op_type, "Add");
 
+            let mut unrelated_shape = graph.clone();
+            let foreign_seq = unrelated_shape.intern_symbol("unrelated");
+            unrelated_shape
+                .value_mut(output)
+                .set_shape(vec![foreign_seq.into(), Dim::Static(N)]);
+            pass.run(&mut unrelated_shape, &PassContext::default())
+                .unwrap();
+            assert_eq!(unrelated_shape.node(add).op_type, "Add");
+
+            let mut portable = graph.clone();
+            pass.run(
+                &mut portable,
+                &PassContext::default().with_serializable_graph(),
+            )
+            .unwrap();
+            assert_eq!(portable.node(add).op_type, "Add");
+
             pass.run(&mut graph, &PassContext::default()).unwrap();
-            assert_eq!(graph.node(add).op_type, "BlockQuantizedMatMul");
+            assert_eq!(graph.node(add).op_type, PACKED_PROJECTION_BIAS_OP);
+            assert_eq!(graph.node(add).domain(), CUDA_DOMAIN);
+            assert!(graph.node(add).requires_runtime_artifact());
             assert_eq!(graph.node(add).inputs(), &[Some(x), Some(w), Some(bias)]);
             assert_eq!(graph.outputs(), &[output]);
             assert!(graph.try_node(call_id).is_none());
+            assert!(PackedProjectionBiasRewrite::validate_graph(&graph, graph.node(add)).unwrap());
             graph.validate().unwrap();
+
+            let saved = graph.node(add).clone();
+            let mut sibling = graph.clone();
+            let sibling_out =
+                sibling.create_value(DataType::Float32, vec![seq.into(), Dim::Static(N)]);
+            sibling.insert_node(Node::new(
+                NodeId(0),
+                "Identity",
+                vec![Some(output)],
+                vec![sibling_out],
+            ));
+            let sibling_node = sibling.node(add);
+            assert!(PackedProjectionBiasRewrite::validate_graph(&sibling, sibling_node).is_ok());
+            assert!(
+                PackedProjectionBiasRewrite::validate_graph(&sibling, graph.node(add)).is_err()
+            );
+            let encode = nxrt_loader::encode_model(&nxrt_loader::Model::new(&graph)).unwrap_err();
+            assert!(
+                encode
+                    .to_string()
+                    .contains("requires a runtime-only artifact")
+            );
+
+            let mut edited = graph.clone();
+            let mut changed = saved.clone();
+            changed
+                .attributes
+                .insert("N".into(), Attribute::Int(N as i64 + 1));
+            edited.replace_node(add, changed);
+            assert!(
+                PackedProjectionBiasRewrite::validate_graph(&edited, edited.node(add)).is_err()
+            );
+
+            let mut rewired = graph.clone();
+            rewired.replace_all_uses(x, a);
+            assert!(
+                PackedProjectionBiasRewrite::validate_graph(&rewired, rewired.node(add)).is_err()
+            );
+            let mut rewired_producer = graph.clone();
+            let other =
+                rewired_producer.create_value(DataType::Float32, vec![seq.into(), Dim::Static(k)]);
+            rewired_producer.add_input(other);
+            let mut replacement = rewired_producer.node(producer).clone();
+            replacement.set_inputs(vec![Some(other)]);
+            rewired_producer.replace_node(producer, replacement);
+            assert!(
+                PackedProjectionBiasRewrite::validate_graph(
+                    &rewired_producer,
+                    rewired_producer.node(add)
+                )
+                .is_err()
+            );
+
+            let mut changed_bias = graph.clone();
+            changed_bias.set_initializer(
+                bias,
+                WeightRef::Inline(
+                    TensorData::from_raw(DataType::Float32, vec![N], vec![1; 4 * N]).into(),
+                ),
+            );
+            assert!(
+                PackedProjectionBiasRewrite::validate_graph(&changed_bias, changed_bias.node(add))
+                    .is_err()
+            );
+            let mut redirected_bias = graph.clone();
+            let other_bias = redirected_bias.create_value(DataType::Float32, static_shape([N]));
+            redirected_bias.set_initializer(other_bias, graph.initializer(bias).unwrap().clone());
+            redirected_bias.replace_all_uses(bias, other_bias);
+            assert!(
+                PackedProjectionBiasRewrite::validate_graph(
+                    &redirected_bias,
+                    redirected_bias.node(add)
+                )
+                .is_err()
+            );
+
+            let mut foreign = Graph::new();
+            let foreign_values: Vec<_> = (0..=output.0)
+                .map(|_| foreign.create_value(DataType::Float32, vec![]))
+                .collect();
+            for &value in &foreign_values[..output.0 as usize] {
+                foreign.add_input(value);
+            }
+            let foreign_out = foreign.create_value(DataType::Float32, vec![]);
+            foreign.insert_node(Node::new(
+                NodeId(0),
+                "Identity",
+                vec![Some(a)],
+                vec![foreign_out],
+            ));
+            let transplant = foreign.insert_node(saved);
+            assert!(
+                PackedProjectionBiasRewrite::validate_graph(&foreign, foreign.node(transplant))
+                    .is_err()
+            );
         }
     }
 

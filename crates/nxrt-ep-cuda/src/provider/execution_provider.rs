@@ -1,7 +1,10 @@
 use super::*;
 use crate::{
     CUDA_DOMAIN,
-    optimizer::{CudaRewriteTarget, StandaloneCudaRewrite, set_cuda_packed_projection},
+    optimizer::{
+        CudaRewriteTarget, PackedProjectionBiasRewrite, StandaloneCudaRewrite,
+        set_cuda_packed_projection,
+    },
 };
 
 fn specialized_opset(node: &Node) -> u64 {
@@ -904,14 +907,23 @@ impl ExecutionProvider for CudaExecutionProvider {
         ) {
             return Ok(Vec::new());
         }
+        for node in graph.nodes().values() {
+            if PackedProjectionBiasRewrite::matches_identity(node) {
+                PackedProjectionBiasRewrite::validate_graph(graph, node)?;
+            }
+        }
         // Private rewrites have no shared shape rules. Dispatch unresolved
         // outputs through the kernel's metadata sizing hook.
         Ok(graph
             .nodes()
             .iter()
             .filter_map(|(id, node)| {
-                if !StandaloneCudaRewrite::matches(node)
-                    || node.output_values().all(|value| {
+                if !StandaloneCudaRewrite::matches(node) {
+                    return None;
+                }
+                let packed_bias = PackedProjectionBiasRewrite::matches_identity(node);
+                if !packed_bias
+                    && node.output_values().all(|value| {
                         graph
                             .value(value)
                             .tensor_shape()
@@ -961,6 +973,16 @@ impl ExecutionProvider for CudaExecutionProvider {
                 request.node.domain(),
                 request.node.op_type,
             )));
+        }
+        if PackedProjectionBiasRewrite::matches_identity(request.node) {
+            let bias_first =
+                PackedProjectionBiasRewrite::validate_graph(request.graph, request.node)?;
+            return self.with_registered_factory(request.node, opset, |_, node| {
+                crate::kernels::block_quantized_matmul::BlockQuantizedMatMulFactory {
+                    runtime: self.runtime().clone(),
+                }
+                .create_sealed_bias(node, bias_first)
+            });
         }
         self.get_kernel(request.node, shapes, opset)
     }

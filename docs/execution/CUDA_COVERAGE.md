@@ -1006,11 +1006,13 @@ contain one row and launch geometry permits it. CPU can stream decoded
 rows for multiple activation rows. Neither fused path materializes the
 full decoded weight matrix.
 
-For a verified FP32 `pkg.gguf::MulMat`, standalone CUDA can fold a following
-`Add` of a constant FP32 bias of shape `[N]` into the packed projection
-epilogue. The projection result must not escape the region. The rewrite
-preserves the packed initializer and selected activation arithmetic, and
-does not change the direct decode or chunk-materialized prefill dispatch.
+Standalone CUDA can fold a closed, verified FP32 `pkg.gguf::MulMat` and
+constant `[N]` FP32 bias into an internal, graph-bound rewrite. The direct
+packed path computes the Add in its epilogue. Eager chunk-materialized
+prefill still uses the original unbiased cuBLASLt projection followed by a
+separate FP32 Add. Integer activation arithmetic, the legacy packed
+operator, and the ORT plugin contract are unchanged. Export the original
+ONNX operations, not the CUDA rewrite.
 
 Packed Gather fuses when axis 0 selects whole block-aligned slices, preserving
 the decoded dtype. Packed `GroupedMatMul` fuses unbiassed FLOAT projections

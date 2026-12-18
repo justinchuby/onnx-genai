@@ -8,9 +8,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 use cudarc::driver::{LaunchConfig, PushKernelArg};
 use nxrt_ep_api::resources::KernelExecutionContext;
 use nxrt_ep_api::{
-    CapacityRange, EpError, Kernel, KernelFactory, OutputMetadata, Result, TensorMetadata,
-    TensorMut, TensorView, WorkspaceLifetime, WorkspacePreparation, WorkspaceRequirement,
-    WorkspaceView,
+    CapacityRange, DevicePtr, EpError, Kernel, KernelFactory, OutputMetadata, Result,
+    TensorMetadata, TensorMut, TensorView, WorkspaceLifetime, WorkspacePreparation,
+    WorkspaceRequirement, WorkspaceView,
 };
 use nxrt_ir::{DataType, Node};
 use nxrt_quantization::{
@@ -690,7 +690,7 @@ pub(super) struct RoutedProjection {
 /// Whether [`launch_routed_projection`] has a fast decode kernel for this
 /// packed weight format and geometry (block-aligned depth and dimensions the
 /// kernel's 32-bit column/depth arithmetic can address).
-pub(super) fn routed_projection_supported(format_name: &str, k: usize, n: usize) -> bool {
+pub(crate) fn routed_projection_supported(format_name: &str, k: usize, n: usize) -> bool {
     BlockFormat::parse_projection(format_name)
         .ok()
         .filter(|format| FastBlockFormat::from_block_format(*format).is_some())
@@ -1058,6 +1058,25 @@ pub struct BlockQuantizedMatMulFactory {
 
 impl KernelFactory for BlockQuantizedMatMulFactory {
     fn create(&self, node: &Node, _input_shapes: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
+        if crate::optimizer::PackedProjectionBiasRewrite::matches_identity(node) {
+            return Err(error(
+                "PackedProjectionBias requires its sealed preparation graph; rebuild from the original projection and Add",
+            ));
+        }
+        self.create_impl(node, None)
+    }
+}
+
+impl BlockQuantizedMatMulFactory {
+    pub(crate) fn create_sealed_bias(
+        &self,
+        node: &Node,
+        bias_first: bool,
+    ) -> Result<Box<dyn Kernel>> {
+        self.create_impl(node, Some(bias_first))
+    }
+
+    fn create_impl(&self, node: &Node, bias_first: Option<bool>) -> Result<Box<dyn Kernel>> {
         super::packed_arithmetic::validate(node)?;
         let k = required_positive_attr(node, "K")?;
         let n = required_positive_attr(node, "N")?;
@@ -1072,6 +1091,14 @@ impl KernelFactory for BlockQuantizedMatMulFactory {
         let arch = BlockMatmulArchConfig::for_capabilities(self.runtime.capabilities());
         let arithmetic = nxrt_ir::packed_arithmetic::ActivationArithmetic::from_node(node)
             .map_err(EpError::KernelFailed)?;
+        if bias_first.is_some()
+            && (arithmetic != nxrt_ir::packed_arithmetic::ActivationArithmetic::Float32
+                || FastBlockFormat::from_block_format(format).is_none())
+        {
+            return Err(error(
+                "sealed PackedProjectionBias requires a fast packed Float32 projection; retain the original projection and Add for other arithmetic",
+            ));
+        }
         let q8 = if arithmetic == nxrt_ir::packed_arithmetic::ActivationArithmetic::Float32 {
             None
         } else {
@@ -1091,6 +1118,13 @@ impl KernelFactory for BlockQuantizedMatMulFactory {
             format,
             arch,
             q8,
+            sealed_bias: bias_first.map(|first| SealedBias {
+                first,
+                add: super::elementwise::BinaryKernel::new(
+                    super::elementwise::BinaryOp::Add,
+                    self.runtime.clone(),
+                ),
+            }),
             prefill_plan: Mutex::new(None),
         }))
     }
@@ -1101,6 +1135,7 @@ struct PrefillWorkspaceLayout {
     n_chunk: usize,
     dequant_bytes: usize,
     blas_ws_bytes: usize,
+    intermediate_offset: Option<usize>,
     total_bytes: usize,
 }
 
@@ -1135,7 +1170,14 @@ struct BlockQuantizedMatMulKernel {
     /// (`q8_k` / `q8_0`); every batch size then uses integer activation dots
     /// instead of float32.
     q8: Option<super::q8_projection::Q8Format>,
+    sealed_bias: Option<SealedBias>,
     prefill_plan: Mutex<Option<CachedPrefillPlan>>,
+}
+
+#[derive(Debug)]
+struct SealedBias {
+    first: bool,
+    add: super::elementwise::BinaryKernel,
 }
 
 impl BlockQuantizedMatMulKernel {
@@ -1261,7 +1303,7 @@ impl BlockQuantizedMatMulKernel {
         let dequant_bytes = align_up(raw_dequant_bytes, PREFILL_WORKSPACE_ALIGN)?;
 
         let sent = PREFILL_WORKSPACE_ALIGN as cudarc::driver::sys::CUdeviceptr;
-        let bias_sent = has_bias.then_some(0);
+        let bias_sent = (has_bias && self.sealed_bias.is_none()).then_some(0);
         let main_desc = self.prefill_gemm_descriptor(m, n_chunk, sent, sent, sent, bias_sent);
         let main_ws = blas::gemm_ex_workspace_bytes(self.runtime.blas(), &main_desc)?;
         let tail = self.n % n_chunk;
@@ -1272,13 +1314,28 @@ impl BlockQuantizedMatMulKernel {
             0
         };
         let blas_ws_bytes = main_ws.max(tail_ws);
-        let total_bytes = dequant_bytes
+        let mut total_bytes = dequant_bytes
             .checked_add(blas_ws_bytes)
             .ok_or_else(|| error("prefill total workspace size exceeds usize limits"))?;
+        let intermediate_offset = if self.sealed_bias.is_some() {
+            let offset = align_up(total_bytes, PREFILL_WORKSPACE_ALIGN)?;
+            let bytes = checked_tensor_layout(
+                "prefill unbiased projection",
+                &[m, self.n],
+                DataType::Float32,
+            )? * std::mem::size_of::<f32>();
+            total_bytes = offset.checked_add(bytes).ok_or_else(|| {
+                error("prefill workspace with unbiased projection exceeds usize limits")
+            })?;
+            Some(offset)
+        } else {
+            None
+        };
         Ok(Some(PrefillWorkspaceLayout {
             n_chunk,
             dequant_bytes,
             blas_ws_bytes,
+            intermediate_offset,
             total_bytes,
         }))
     }
@@ -1339,6 +1396,20 @@ impl BlockQuantizedMatMulKernel {
             ("bqmm_fast_m8_w1", 8u32, 1u32, 1u32)
         };
 
+        let entry = if self.sealed_bias.is_some() {
+            match entry {
+                "bqmm_fast_m1_w1" => "bqmm_fast_m1_w1_sealed",
+                "bqmm_fast_m1_c2" => "bqmm_fast_m1_c2_sealed",
+                "bqmm_fast_m1_c4" => "bqmm_fast_m1_c4_sealed",
+                "bqmm_fast_m1_w2" => "bqmm_fast_m1_w2_sealed",
+                "bqmm_fast_m1_w4" => "bqmm_fast_m1_w4_sealed",
+                "bqmm_fast_m4_w1" => "bqmm_fast_m4_w1_sealed",
+                "bqmm_fast_m8_w1" => "bqmm_fast_m8_w1_sealed",
+                _ => return Err(error(format!("no sealed dispatch for fast kernel {entry}"))),
+            }
+        } else {
+            entry
+        };
         let source = fast_fmt.source();
         let function = self
             .runtime
@@ -1367,6 +1438,13 @@ impl BlockQuantizedMatMulKernel {
             .arg(&k)
             .arg(&n)
             .arg(&blocks);
+        let bias_order = self
+            .sealed_bias
+            .as_ref()
+            .map(|bias| if bias.first { 2i32 } else { 1 });
+        if let Some(order) = &bias_order {
+            builder.arg(order);
+        }
         // SAFETY: all tensors are dense and shape-checked, and the scalar ABI
         // matches `bqmm_fast_*`.
         unsafe {
@@ -1613,6 +1691,11 @@ impl BlockQuantizedMatMulKernel {
             self.format,
         )?;
         let bias = inputs.get(2).filter(|input| !input.is_absent());
+        if self.sealed_bias.is_some() && bias.is_none() {
+            return Err(error(
+                "sealed PackedProjectionBias requires its original Float32 [N] bias binding",
+            ));
+        }
         if let Some(bias) = bias {
             require_dtype("bias", bias.dtype, DataType::Float32)?;
             require_shape("bias", bias.shape, &[self.n])?;
@@ -1676,20 +1759,55 @@ impl BlockQuantizedMatMulKernel {
             && ws.bytes() >= layout.total_bytes
         {
             let ws_ptr = cuptr(ws.ptr().as_ptr() as *const c_void);
-            return self.launch_prefill_cublas(
+            let projection_ptr = layout
+                .intermediate_offset
+                .map_or(output_ptr, |offset| ws_ptr + offset as u64);
+            self.launch_prefill_cublas(
                 layout,
                 ws_ptr,
                 activation_ptr,
                 packed_ptr,
-                bias_opt_ptr,
-                output_ptr,
+                if self.sealed_bias.is_some() {
+                    None
+                } else {
+                    bias_opt_ptr
+                },
+                projection_ptr,
                 m,
                 k,
                 blocks,
-            );
+            )?;
+            if let Some(sealed) = &self.sealed_bias {
+                let out = &outputs[0];
+                let projection = TensorView::new(
+                    DevicePtr(projection_ptr as usize as *const c_void),
+                    DataType::Float32,
+                    out.shape,
+                    out.strides,
+                    out.device,
+                );
+                let bias = *bias.expect("sealed bias validated before dispatch");
+                let add_inputs = if sealed.first {
+                    [bias, projection]
+                } else {
+                    [projection, bias]
+                };
+                nxrt_ep_api::record_kernel_variant!(
+                    "packed_projection_bias_materialized",
+                    "unbiased packed projection + standard FP32 Add"
+                );
+                sealed.add.execute(&add_inputs, outputs)?;
+            }
+            return Ok(());
         }
 
         if let Some(fast_fmt) = FastBlockFormat::from_block_format(self.format) {
+            if self.sealed_bias.is_some() {
+                nxrt_ep_api::record_kernel_variant!(
+                    "packed_projection_bias_direct",
+                    "direct packed projection with ordered FP32 Add"
+                );
+            }
             return self.launch_fast_matmul(
                 fast_fmt,
                 activation_ptr,
@@ -1761,6 +1879,46 @@ impl BlockQuantizedMatMulKernel {
 }
 
 impl Kernel for BlockQuantizedMatMulKernel {
+    fn supports_metadata_output_shapes(&self) -> bool {
+        self.sealed_bias.is_some()
+    }
+
+    fn resolve_output_shapes(
+        &self,
+        inputs: &[TensorMetadata<'_>],
+    ) -> Result<Option<Vec<Vec<usize>>>> {
+        if self.sealed_bias.is_none() {
+            return Ok(None);
+        }
+        let [a, packed, bias] = inputs else {
+            return Err(error(
+                "sealed PackedProjectionBias requires activation, packed weight and bias",
+            ));
+        };
+        if !a.present
+            || !packed.present
+            || !bias.present
+            || a.dtype != DataType::Float32
+            || packed.dtype != DataType::Uint8
+            || bias.dtype != DataType::Float32
+            || bias.shape != [self.n]
+        {
+            return Err(error(format!(
+                "sealed PackedProjectionBias requires present Float32 activation, Uint8 weights and Float32 bias [{}]; got {inputs:?}",
+                self.n
+            )));
+        }
+        let mut shape = a.shape.to_vec();
+        let Some(last) = shape.last_mut() else {
+            return Err(error(
+                "sealed PackedProjectionBias activation has no K dimension",
+            ));
+        };
+        *last = self.n;
+        validate_tensor_layouts(a.shape, packed.shape, &shape, self.k, self.n, self.format)?;
+        Ok(Some(vec![shape]))
+    }
+
     fn workspace_requirement(
         &self,
         inputs: &[TensorMetadata<'_>],
@@ -2024,6 +2182,223 @@ fn error(message: impl Into<String>) -> EpError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg_attr(
+        not(feature = "gpu-tests"),
+        ignore = "requires a CUDA device; enable gpu-tests"
+    )]
+    fn sealed_bias_matches_separate_cuda_add_on_each_route() {
+        use cudarc::driver::result::memset_d8_async;
+        use nxrt_ep_api::{DeviceId, DevicePtrMut};
+        use nxrt_ir::{Attribute, NodeId};
+
+        let provider = crate::CudaExecutionProvider::new_default().unwrap();
+        let runtime = provider.runtime();
+        let device = DeviceId::cuda(0);
+        let k = 896;
+        let n = 129;
+        let mut node = Node::new(NodeId(0), OP, vec![], vec![]);
+        node.attributes.extend([
+            ("K".into(), Attribute::Int(k as i64)),
+            ("N".into(), Attribute::Int(n as i64)),
+            ("format".into(), Attribute::String(b"gguf:q5_0".to_vec())),
+        ]);
+        let factory = BlockQuantizedMatMulFactory {
+            runtime: runtime.clone(),
+        };
+        let reference = factory.create_impl(&node, None).unwrap();
+        let fused = [
+            factory.create_sealed_bias(&node, false).unwrap(),
+            factory.create_sealed_bias(&node, true).unwrap(),
+        ];
+        let mut add = super::super::elementwise::BinaryKernel::new(
+            super::super::elementwise::BinaryOp::Add,
+            runtime.clone(),
+        );
+        add.configure_shape_facts(nxrt_ep_api::KernelShapeFacts {
+            capture_eligible: true,
+            ..Default::default()
+        });
+        let weight_shape = [n * (k / 32) * 22];
+        let mut weights = vec![0; weight_shape[0]];
+        for (i, block) in weights.chunks_exact_mut(22).enumerate() {
+            block[..2].copy_from_slice(&0x2400u16.to_ne_bytes());
+            for (j, x) in block[2..].iter_mut().enumerate() {
+                *x = (i.wrapping_mul(13).wrapping_add(j * 23) % 253) as u8;
+            }
+        }
+        let bias: Vec<_> = (0..n)
+            .flat_map(|i| {
+                let v = if i == 0 {
+                    -0.0
+                } else {
+                    (i as f32 - 60.0) / 17.0
+                };
+                v.to_ne_bytes()
+            })
+            .collect();
+        let bias_shape = [n];
+        let w = runtime.alloc_raw(weights.len()).unwrap();
+        let b = runtime.alloc_raw(bias.len()).unwrap();
+        unsafe {
+            runtime.htod(&weights, w).unwrap();
+            runtime.htod(&bias, b).unwrap();
+        }
+        for (m, capture) in [
+            (1, false),
+            (1, true),
+            (9, false),
+            (9, true),
+            (17, false),
+            (9, false),
+        ] {
+            let a_shape = [1, m, k];
+            let y_shape = [1, m, n];
+            let a_strides = [m as i64 * k as i64, k as i64, 1];
+            let y_strides = [m as i64 * n as i64, n as i64, 1];
+            let act: Vec<_> = (0..m * k)
+                .flat_map(|i| (((i * 13 + 19) % 211) as f32 / 105.0 - 1.0).to_ne_bytes())
+                .collect();
+            let len = m * n * 4;
+            let a_ptr = runtime.alloc_raw(act.len()).unwrap();
+            let raw = runtime.alloc_raw(len).unwrap();
+            let y = runtime.alloc_raw(len + 4).unwrap();
+            // Deliberately offset the final output: the unbiased projection
+            // must still use the same aligned origin as the separate graph.
+            unsafe { runtime.htod(&act, a_ptr).unwrap() };
+            let view = |ptr, dtype, shape, strides| {
+                TensorView::new(
+                    DevicePtr(ptr as usize as *const c_void),
+                    dtype,
+                    shape,
+                    strides,
+                    device,
+                )
+            };
+            let a = view(a_ptr, DataType::Float32, &a_shape, &a_strides);
+            let w = view(w, DataType::Uint8, &weight_shape, &[1]);
+            let b = view(b, DataType::Float32, &bias_shape, &[1]);
+            let raw_view = view(raw, DataType::Float32, &y_shape, &y_strides);
+            let out = |ptr| {
+                TensorMut::new(
+                    DevicePtrMut(ptr as usize as *mut c_void),
+                    DataType::Float32,
+                    &y_shape,
+                    &y_strides,
+                    device,
+                )
+            };
+            let inputs = [a, w, b];
+            let metadata = inputs
+                .each_ref()
+                .map(|t| TensorMetadata::new(t.dtype, t.shape, true));
+            let output_meta = [OutputMetadata::tensor(DataType::Float32, &y_shape)];
+            let make_workspace = |op: &dyn Kernel, metadata: &[TensorMetadata<'_>]| {
+                let WorkspacePreparation::Ready(req) =
+                    op.workspace_requirement(metadata, &output_meta).unwrap()
+                else {
+                    panic!("projection requires a concrete workspace plan")
+                };
+                let bytes = req.capacity.minimum() as usize;
+                assert_eq!(bytes > 0, m >= 9);
+                (bytes != 0).then(|| (runtime.alloc_raw(bytes).unwrap(), bytes))
+            };
+            let reference_ws = make_workspace(reference.as_ref(), &metadata[..2]);
+            let workspace = |ws: Option<(u64, usize)>| {
+                ws.map(|(ptr, bytes)| {
+                    WorkspaceView::new(DevicePtrMut(ptr as usize as *mut c_void), bytes)
+                })
+            };
+            let reference_kernel = reference
+                .as_ref()
+                .as_any()
+                .downcast_ref::<BlockQuantizedMatMulKernel>()
+                .unwrap();
+            for (bias_first, fused_kernel) in fused.iter().enumerate() {
+                let fused = fused_kernel
+                    .as_ref()
+                    .as_any()
+                    .downcast_ref::<BlockQuantizedMatMulKernel>()
+                    .unwrap();
+                let fused_ws = make_workspace(fused, &metadata);
+                let add_inputs = if bias_first == 0 {
+                    [raw_view, b]
+                } else {
+                    [b, raw_view]
+                };
+                let project_then_add = || {
+                    reference_kernel
+                        .run(&inputs[..2], &mut [out(raw)], workspace(reference_ws))
+                        .unwrap();
+                    add.execute(&add_inputs, &mut [out(y + 4)]).unwrap();
+                };
+                let fused_project = || {
+                    fused
+                        .run(&inputs, &mut [out(y + 4)], workspace(fused_ws))
+                        .unwrap()
+                };
+                project_then_add();
+                fused_project();
+                let execute = |kernels: &[&dyn Kernel], run: &dyn Fn()| {
+                    if capture {
+                        runtime.synchronize().unwrap();
+                        runtime.begin_graph_capture(kernels).unwrap();
+                        run();
+                        runtime.end_graph_capture().unwrap();
+                        runtime.replay_graph().unwrap();
+                        runtime.synchronize().unwrap();
+                        runtime.reset_graph().unwrap();
+                    } else {
+                        run();
+                    }
+                    let mut output = vec![0; len];
+                    unsafe { runtime.dtoh(&mut output, y + 4).unwrap() };
+                    output
+                };
+                unsafe { memset_d8_async(y + 4, 0xff, len, runtime.stream_ptr()).unwrap() };
+                let expected = execute(&[reference_kernel, &add], &project_then_add);
+                unsafe {
+                    memset_d8_async(y + 4, 0xff, len, runtime.stream_ptr()).unwrap();
+                    if let Some((ptr, bytes)) = fused_ws {
+                        memset_d8_async(ptr, 0xff, bytes, runtime.stream_ptr()).unwrap();
+                    }
+                }
+                let actual = execute(&[fused], &fused_project);
+                assert!(
+                    expected
+                        .chunks_exact(4)
+                        .all(|x| f32::from_ne_bytes(x.try_into().unwrap()).is_finite())
+                );
+                assert_eq!(
+                    actual, expected,
+                    "M={m} capture={capture} bias_first={bias_first}"
+                );
+                if let Some((ptr, _)) = fused_ws {
+                    let mut first_weight = [0; 4];
+                    unsafe { runtime.dtoh(&mut first_weight, ptr).unwrap() };
+                    assert_eq!(
+                        first_weight == [0xff; 4],
+                        capture,
+                        "materialization route did not match capture state"
+                    );
+                    unsafe { runtime.free_raw(ptr).unwrap() };
+                }
+            }
+            unsafe {
+                if let Some((ptr, _)) = reference_ws {
+                    runtime.free_raw(ptr).unwrap()
+                };
+                runtime.free_raw(a_ptr).unwrap();
+                runtime.free_raw(raw).unwrap();
+                runtime.free_raw(y).unwrap();
+            }
+        }
+        unsafe {
+            runtime.free_raw(w).unwrap();
+            runtime.free_raw(b).unwrap();
+        }
+    }
     use nxrt_ir::{Attribute, NodeId};
 
     #[test]
@@ -2354,6 +2729,7 @@ mod tests {
                 k,
                 n,
                 q8: None,
+                sealed_bias: None,
                 prefill_plan: std::sync::Mutex::new(None),
             };
             BenchItem {

@@ -1499,7 +1499,15 @@ __device__ __forceinline__ void step_halfwarp_dequant(
 // & small-batch matmul. Supports M >= 1 via gridDim.y tiling over TILE_M.
 // ============================================================================
 
-template<int TILE_M, int WARPS_PER_COL, int COLS_PER_CTA>
+template<bool SEALED>
+__device__ __forceinline__ float packed_bias_result(float dot, float bias, int order) {
+    if (!SEALED) return dot + bias;
+    // The unbiased CUDA projection stores dot + +0 before standard Add.
+    const float projected = __fadd_rn(dot, 0.0f);
+    return order == 2 ? bias + projected : projected + bias;
+}
+
+template<int TILE_M, int WARPS_PER_COL, int COLS_PER_CTA, bool SEALED = false>
 __device__ __forceinline__ void block_quantized_matmul_fast_impl(
     const float* __restrict__ activation,
     const unsigned char* __restrict__ packed,
@@ -1508,7 +1516,8 @@ __device__ __forceinline__ void block_quantized_matmul_fast_impl(
     const unsigned long long m,
     const int k,
     const int n,
-    const int blocks)
+    const int blocks,
+    const int bias_order = 0)
 {
     const int lane = (int)(threadIdx.x & 31u);
     const int warp_in_cta = (int)(threadIdx.x >> 5);
@@ -1579,7 +1588,7 @@ __device__ __forceinline__ void block_quantized_matmul_fast_impl(
                 const float sum = fast_warp_sum(acc[r]);
                 if (lane == 0 && r < row_count) {
                     output[(row_base + (unsigned long long)r) * (unsigned long long)n + (unsigned long long)col] =
-                        sum + bval;
+                        packed_bias_result<SEALED>(sum, bval, bias_order);
                 }
             }
         } else {
@@ -1602,7 +1611,7 @@ __device__ __forceinline__ void block_quantized_matmul_fast_impl(
                             total += smem[w][r];
                         }
                         output[(row_base + (unsigned long long)r) * (unsigned long long)n + (unsigned long long)col] =
-                            total + bval;
+                            packed_bias_result<SEALED>(total, bval, bias_order);
                     }
                 }
             }
@@ -1617,7 +1626,7 @@ __device__ __forceinline__ void block_quantized_matmul_fast_impl(
 // adjacent output columns with zero __syncthreads() and overlapped LDG requests.
 // ============================================================================
 
-template<int COLS_PER_WARP, int WARPS_PER_CTA>
+template<int COLS_PER_WARP, int WARPS_PER_CTA, bool SEALED = false>
 __device__ __forceinline__ void block_quantized_matmul_fast_m1_multicol(
     const float* __restrict__ activation,
     const unsigned char* __restrict__ packed,
@@ -1625,7 +1634,8 @@ __device__ __forceinline__ void block_quantized_matmul_fast_m1_multicol(
     float* __restrict__ output,
     const int k,
     const int n,
-    const int blocks)
+    const int blocks,
+    const int bias_order = 0)
 {
     const int lane = (int)(threadIdx.x & 31u);
     const int warp_in_cta = (int)(threadIdx.x >> 5);
@@ -1709,7 +1719,7 @@ __device__ __forceinline__ void block_quantized_matmul_fast_m1_multicol(
         if (lane == 0 && c < valid_cols) {
             const int col = col0 + c;
             const float bval = bias ? bias[col] : 0.0f;
-            output[col] = sum + bval;
+            output[col] = packed_bias_result<SEALED>(sum, bval, bias_order);
         }
     }
 }
@@ -1743,6 +1753,23 @@ extern "C" __global__ void NAME( \
     block_quantized_matmul_fast_impl<TILE_M, WPC, COLS>( \
         activation, packed, bias, output, m, k, n, blocks); \
 }
+
+#define DEFINE_SEALED_BQMM_ENTRY(NAME, ...) \
+extern "C" __global__ void NAME##_sealed( \
+    const float* __restrict__ activation, const unsigned char* __restrict__ packed, \
+    const float* __restrict__ bias, float* __restrict__ output, const unsigned long long m, \
+    const int k, const int n, const int blocks, const int bias_order) \
+{ __VA_ARGS__; }
+
+#define DEFINE_SEALED_BQMM_MULTICOL(NAME, COLS) \
+    DEFINE_SEALED_BQMM_ENTRY(NAME, \
+        (void)m; block_quantized_matmul_fast_m1_multicol<COLS, 4, true>( \
+            activation, packed, bias, output, k, n, blocks, bias_order))
+
+#define DEFINE_SEALED_BQMM(NAME, TILE_M, WPC, COLS) \
+    DEFINE_SEALED_BQMM_ENTRY(NAME, \
+        block_quantized_matmul_fast_impl<TILE_M, WPC, COLS, true>( \
+            activation, packed, bias, output, m, k, n, blocks, bias_order))
 
 // ============================================================================
 // Entry point 1b: Routed (expert-indexed) M == 1 projection.
@@ -1832,6 +1859,13 @@ DEFINE_FAST_BQMM_ENTRY(bqmm_fast_m1_w2, 1, 2, 1)
 DEFINE_FAST_BQMM_ENTRY(bqmm_fast_m1_w4, 1, 4, 1)
 DEFINE_FAST_BQMM_ENTRY(bqmm_fast_m4_w1, 4, 1, 4)
 DEFINE_FAST_BQMM_ENTRY(bqmm_fast_m8_w1, 8, 1, 4)
+DEFINE_SEALED_BQMM_MULTICOL(bqmm_fast_m1_w1, 1)
+DEFINE_SEALED_BQMM_MULTICOL(bqmm_fast_m1_c2, 2)
+DEFINE_SEALED_BQMM_MULTICOL(bqmm_fast_m1_c4, 4)
+DEFINE_SEALED_BQMM(bqmm_fast_m1_w2, 1, 2, 1)
+DEFINE_SEALED_BQMM(bqmm_fast_m1_w4, 1, 4, 1)
+DEFINE_SEALED_BQMM(bqmm_fast_m4_w1, 4, 1, 4)
+DEFINE_SEALED_BQMM(bqmm_fast_m8_w1, 8, 1, 4)
 
 // ============================================================================
 // Entry point 2: Coalesced warp-per-block dequantization of rows [row0..row0+n_chunk)
