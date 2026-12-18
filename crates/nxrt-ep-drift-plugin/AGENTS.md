@@ -11,3 +11,4 @@ Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separatio
 
 ## Dependency boundary
 - Concrete plugin EP; depends downward on `ep-api`, `ep-plugin`, `ep-ops`, `ir`, `shape-inference`, `optimizer`, `quantization`, and `mldrift-sys`. Retire existing `session`/`ep-cpu` coupling.
+- Consume the graph compiler through `GraphKernelCompiler`; the plugin factory still supplies the native Session implementation for external hosts.
