@@ -32,12 +32,15 @@ refactors tracked in [#3684](https://github.com/justinchuby/nxrt/issues/3684).
   through `nxrt-ep-ops`; device dispatch stays in the implementing provider.
   CPU and Drift use the same host `Shape` and `Size` kernels, which read tensor
   descriptors without transferring element storage.
-  CPU and Drift plugin factories still supply the native graph compiler for
-  control flow. Drift also uses the injected tensor-body compiler for computed
-  compact row indices; direct inputs and inline indices require no host graph
-  executor. The factory dependencies remain existing exceptions.
+  CPU and Drift plugin factories use `nxrt-executor` for control-flow graph
+  compilation, without a production dependency on `nxrt-session`. Drift also
+  uses that compiler with a portable Host leaf for computed compact row indices;
+  direct inputs and inline indices require no Host graph executor. Session owns
+  provider ordering, mixed execution and the placement policy for ordinary child
+  graphs.
   The [Cargo dependency check](../../.github/scripts/workspace_test_packages.py)
-  distinguishes production dependencies from test oracles.
+  rejects inverted and peer-provider production dependencies while allowing
+  independent test fixtures.
 - `com.microsoft` is an ingress-only legacy compatibility domain (aside from
   `com.microsoft::EPContext` as the ONNX Runtime precompiled-context
   interchange container). Importers (`onnx-torch-importer`, `nxrt-mobius`)
