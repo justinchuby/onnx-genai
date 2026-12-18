@@ -3,6 +3,131 @@ use nxrt_ir::{Attribute, Dim, Graph, Node, NodeId};
 use nxrt_loader::WeightStore;
 use std::sync::Arc;
 
+#[cfg(feature = "cuda")]
+#[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "requires a CUDA device")]
+fn cuda_verify_sibling_preserves_logical_narrow_attention() {
+    use nxrt_ir::{Shape, static_shape};
+
+    const WIDTH: usize = 64;
+
+    for dtype in [DataType::Float16, DataType::BFloat16] {
+        let mut graph = Graph::new();
+        graph.set_opset_import("", 29);
+        let past = graph.intern_symbol("past");
+        let total = graph.intern_symbol("total");
+        let shape = |time| vec![Dim::Static(1), Dim::Static(1), time, Dim::Static(WIDTH)];
+        let one = shape(Dim::Static(1));
+        let q = graph.create_named_value("q", DataType::Float32, one.clone());
+        graph.add_input(q);
+        let mask = graph.create_named_value("mask", DataType::Bool, vec![Dim::from(total)]);
+        graph.add_input(mask);
+        let cast = |graph: &mut Graph, input, output| {
+            let mut node = Node::new(NodeId(0), "Cast", vec![Some(input)], vec![output]);
+            node.attributes.insert(
+                "to".into(),
+                Attribute::Int(graph.value(output).dtype() as i64),
+            );
+            graph.insert_node(node);
+        };
+        let widen = |graph: &mut Graph, name, dims: Shape| {
+            let input = graph.create_named_value(name, dtype, dims.clone());
+            graph.add_input(input);
+            let wide = graph.create_value(DataType::Float32, dims);
+            cast(graph, input, wide);
+            wide
+        };
+        let k = widen(&mut graph, "k", one.clone());
+        let v = widen(&mut graph, "v", one.clone());
+        let pk = widen(&mut graph, "pk", shape(Dim::from(past)));
+        let pv = widen(&mut graph, "pv", shape(Dim::from(past)));
+        let y = graph.create_named_value("y", DataType::Float32, one);
+        let present = shape(Dim::from(total));
+        let wide_k = graph.create_value(DataType::Float32, present.clone());
+        let wide_v = graph.create_value(DataType::Float32, present.clone());
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "Attention",
+            vec![Some(q), Some(k), Some(v), Some(mask), Some(pk), Some(pv)],
+            vec![y, wide_k, wide_v],
+        ));
+        graph.add_output(y);
+        for (name, wide) in [("present_k", wide_k), ("present_v", wide_v)] {
+            let narrow = graph.create_named_value(name, dtype, present.clone());
+            cast(&mut graph, wide, narrow);
+            graph.add_output(narrow);
+        }
+        let extent = graph.create_named_value("extent", DataType::Int64, static_shape([4]));
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "Shape",
+            vec![Some(wide_v)],
+            vec![extent],
+        ));
+        graph.add_output(extent);
+
+        let primary = crate::session_plan::SessionPlan::Selected(
+            session_build::build(
+                graph,
+                Arc::new(WeightStore::new()),
+                Arc::new(nxrt_ep_cuda::CudaExecutionProvider::new(0).expect("initialize CUDA")),
+                None,
+                None,
+                &Default::default(),
+            )
+            .unwrap(),
+        );
+        let assert_lowered = |graph: &Graph| {
+            assert!(graph.nodes().iter().any(|(_, node)| {
+                node.domain() == nxrt_ir::RUNTIME_DOMAIN
+                    && node.op_type == nxrt_ir::storage_attention::OP
+            }));
+        };
+        assert_lowered(primary.graph());
+        let mut sibling =
+            session_build::build_verify_sibling(&primary, Default::default(), None).unwrap();
+        assert_lowered(sibling.graph());
+
+        let narrow = |rows: &[f32]| {
+            let bytes: Vec<_> = rows
+                .iter()
+                .flat_map(|&value| {
+                    let bits = if dtype == DataType::Float16 {
+                        half::f16::from_f32(value).to_bits()
+                    } else {
+                        half::bf16::from_f32(value).to_bits()
+                    };
+                    std::iter::repeat_n(bits.to_ne_bytes(), WIDTH).flatten()
+                })
+                .collect();
+            Tensor::from_raw(dtype, vec![1, 1, rows.len(), WIDTH], &bytes).unwrap()
+        };
+        let q = Tensor::from_f32(&[1, 1, 1, WIDTH], &[0.; WIDTH]).unwrap();
+        let mask = Tensor::from_raw(DataType::Bool, vec![3], &[1, 0, 1]).unwrap();
+        let k = narrow(&[3.]);
+        let v = narrow(&[6.]);
+        let pk = narrow(&[1., 2.]);
+        let pv = narrow(&[2., 100.]);
+        let expected = [(1, narrow(&[1., 2., 3.])), (2, narrow(&[2., 100., 6.]))];
+        let out = sibling
+            .run(&[
+                ("q", &q),
+                ("mask", &mask),
+                ("k", &k),
+                ("v", &v),
+                ("pk", &pk),
+                ("pv", &pv),
+            ])
+            .unwrap();
+        assert_eq!(out[0].to_vec_f32(), vec![4.; WIDTH]);
+        for (index, tensor) in expected {
+            assert_eq!(out[index].shape, tensor.shape);
+            assert_eq!(out[index].as_bytes(), tensor.as_bytes());
+        }
+        assert_eq!(out[3].to_vec_i64(), vec![1, 1, 3, WIDTH as i64]);
+    }
+}
+
 fn recurrent_state_graph() -> Graph {
     use nxrt_ir::{Dim, static_shape};
     const W: usize = 3;

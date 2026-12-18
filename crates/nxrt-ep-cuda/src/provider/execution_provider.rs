@@ -938,6 +938,12 @@ impl ExecutionProvider for CudaExecutionProvider {
         let caps = self.runtime.capabilities();
         let mut passes =
             cuda_optimization_passes(Some(caps), self.packed_arithmetic_policy().cloned());
+        if self
+            .registry
+            .supports(nxrt_ir::storage_attention::OP, nxrt_ir::RUNTIME_DOMAIN, 1)
+        {
+            passes.push(Box::new(crate::optimizer::CudaStorageAttentionFusion));
+        }
         if let Err(message) = &self.packed_arithmetic {
             passes.insert(
                 0,
