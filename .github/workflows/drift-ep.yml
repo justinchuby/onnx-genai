@@ -165,6 +165,10 @@ jobs:
             metal_v5_tensor_scatter_whole_graph_linear_circular_and_in_place_kv --ignored \
             | tee drift-artifacts/checked-tensor-scatter-metal.log
           grep -F '1 passed; 0 failed' drift-artifacts/checked-tensor-scatter-metal.log
+          cargo test --locked --release -p nxrt-ep-drift-plugin --lib -- --ignored --exact \
+            drift::tests::decoder_block::metal_v5_host_copy_async_completes_before_returning_its_fence \
+            | tee drift-artifacts/host-copy-metal.log
+          grep -F '1 passed; 0 failed' drift-artifacts/host-copy-metal.log
       - name: Check Windows DLL exports
         if: runner.os == 'Windows'
         shell: pwsh

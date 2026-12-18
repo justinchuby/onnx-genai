@@ -3307,6 +3307,44 @@ mod tests {
         assert_eq!(output, [0x56, 0x78]);
     }
 
+    #[test]
+    fn host_buffer_copy_checks_both_device_ids_before_writing() {
+        let device = DeviceId::cpu();
+        let foreign = DeviceId::new(DeviceType::Cpu, 1);
+        for (source_id, target_id) in [(foreign, device), (device, foreign)] {
+            let bytes = [0x12_u8, 0x34];
+            let mut output = [0x56_u8, 0x78];
+            // SAFETY: Both logical CPU IDs use accessible Host test storage.
+            // The arrays stay live and the destination is exclusively writable.
+            let (source, mut target) = unsafe {
+                (
+                    DeviceBuffer::from_borrowed_parts(
+                        bytes.as_ptr().cast_mut().cast(),
+                        source_id,
+                        bytes.len(),
+                        1,
+                    ),
+                    DeviceBuffer::from_borrowed_mut_parts(
+                        output.as_mut_ptr().cast(),
+                        target_id,
+                        output.len(),
+                        1,
+                    )
+                    .unwrap(),
+                )
+            };
+            // SAFETY: The live arrays have valid provenance and do not alias.
+            let error =
+                unsafe { target.copy_from_host_buffer(device, &source, bytes.len()) }.unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("owning provider's device transfer")
+            );
+            assert_eq!(output, [0x56, 0x78]);
+        }
+    }
+
     fn _assert_send_sync<T: Send + Sync>() {}
 
     #[test]
