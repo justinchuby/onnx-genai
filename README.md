@@ -1,5 +1,8 @@
 # nxrt
 
+[![PyPI: nxrt](https://img.shields.io/pypi/v/nxrt?include_prereleases=true&label=PyPI%20nxrt)](https://pypi.org/project/nxrt/)
+[![PyPI: nxrt-server](https://img.shields.io/pypi/v/nxrt-server?include_prereleases=true&label=PyPI%20nxrt-server)](https://pypi.org/project/nxrt-server/)
+
 NXRT is the neXt RunTime
 
 **A Rust inference runtime for ONNX graphs and generative AI.**
@@ -9,9 +12,10 @@ stack. Its native runtime executes models through CPU, CUDA, and plugin
 execution providers; inference metadata describes how model components,
 tokenizers, state, and preprocessing fit together.
 
-This repository is named **nxrt**. The current CLI is `nxrt`, the
-Python distribution is `nxrt-server`, and Rust crates use the
-`onnx-runtime-*` and `onnx-genai-*` prefixes.
+The `nxrt` package provides Python bindings; `nxrt-server` installs the `nxrt`
+CLI and HTTP server. The badges show versions published on PyPI, not the
+version on `main`. Rust runtime crates use `nxrt` and `nxrt-*`; standalone ONNX
+tooling uses `onnx-*`.
 
 > **Pre-release:** APIs and model contracts are evolving. Support depends on
 > the model's operators, metadata, data types, and selected execution provider.
@@ -39,15 +43,17 @@ backend, rather than a requirement for native inference.
 
 ### Install
 
-The CLI/server package targets standard CPython 3.10+:
+On CPython 3.10+, install the CLI and HTTP server if PyPI has a
+[wheel for your platform](https://pypi.org/project/nxrt-server/#files):
 
 ```bash
-python -m pip install nxrt-server
+python -m pip install --pre nxrt-server
 nxrt version
 ```
 
-For source builds, use the repository's pinned Rust toolchain. A C/C++ build
-toolchain and libclang are needed by native dependencies and binding generation.
+If there is no wheel for your platform, build from source using the repository's
+pinned Rust toolchain. A C/C++ build toolchain and libclang are needed by native
+dependencies and binding generation.
 
 ```bash
 git clone --recurse-submodules https://github.com/justinchuby/nxrt.git
@@ -59,6 +65,22 @@ cargo build --release --locked -p nxrt-cli --bin nxrt
 The default CLI build enables native CPU execution. Native CUDA requires the
 `native-cuda` build feature and its build prerequisites; installing an ORT CUDA
 extra does not enable nxrt's CUDA kernels. See [build features](docs/build-features.md).
+
+For Python inference, eager operations, and local generation, install `nxrt`:
+
+```bash
+python -m pip install --pre nxrt
+```
+
+For example, generate text from a local model package:
+
+```python
+from nxrt.genai import Engine
+engine = Engine.from_dir("path/to/model_dir")
+print(engine.generate("Hello", max_tokens=64).text)
+```
+
+See the [Python bindings guide](crates/nxrt-python/README.md) for more examples.
 
 ### Choose a model
 
@@ -174,8 +196,8 @@ hard process RSS ceiling.
 | Area | Source |
 | --- | --- |
 | Graph representation, loading, optimization | `crates/nxrt-ir`, `nxrt-loader`, `nxrt-optimizer` |
-| Sessions and execution providers | `crates/nxrt-session`, `onnx-runtime-ep-*` |
-| Memory and resource control | `crates/onnx-runtime-memory-*` |
+| Sessions and execution providers | `crates/nxrt-session`, `nxrt-ep-*` |
+| Memory and resource control | `crates/nxrt-memory`, `nxrt-memory-*` |
 | Model construction | `crates/nxrt-mobius` |
 | Generation and workflows | `crates/nxrt-engine`, `nxrt-metadata` |
 | KV storage and scheduling | `crates/nxrt-kv`, `nxrt-scheduler` |
@@ -212,14 +234,3 @@ configuration matrix.
 ## License
 
 [MIT](LICENSE).
-
-Python inference, eager operations and local generation share one package:
-
-```python
-from nxrt.genai import Engine
-engine = Engine.from_dir("path/to/model_dir")
-print(engine.generate("Hello", max_tokens=64).text)
-```
-
-Install `nxrt` for this API. The independent `nxrt-server` distribution
-provides the command-line tool and HTTP server.
