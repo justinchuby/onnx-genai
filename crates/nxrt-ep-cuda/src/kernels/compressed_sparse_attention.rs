@@ -144,9 +144,9 @@ fn csa_scratch_requirement(layout: &WorkspaceLayout<4>) -> Result<WorkspaceRequi
 ///   sum and diverge from the oracle.
 /// * the learned `head_sink` is added to the denominator **after** the running
 ///   max, as a logit-only mass (no value contribution).
-/// * `exp` is evaluated as `(float)exp((double)x)` — the same double-precision
-///   evaluation the GQA reference kernel uses to match glibc's correctly-rounded
-///   `expf` bit-for-bit.
+/// * `exp` is `nxrt_exp_cr(x)`, which equals `(float)exp((double)x)` — the
+///   double-precision evaluation the GQA reference kernel uses to match glibc's
+///   correctly-rounded `expf` bit-for-bit — without FP64 on the common path.
 ///
 /// An invalid/skipped candidate (the fused `-1` index: dense position past the
 /// causal limit, before the `current_kv` window, or a not-yet-completed
@@ -177,7 +177,9 @@ const MAIN4_COMPRESSION_ENTRY: &str = "csa_ratio4_main_compress";
 /// B4 stage-3/4/5 ratio-4 index scoring + deterministic top-k selection.
 const INDEX_SELECT_MODULE: &str = "csa_ratio4_index_select";
 const INDEX_SELECT_ENTRY: &str = "csa_ratio4_index_select";
-const COMPRESSION_SOURCE: &str = r#"
+const COMPRESSION_SOURCE: &str = concat!(
+    include_str!("exp_cr.cuh"),
+    r#"
 __device__ __forceinline__ unsigned short csa_bf16_bits(float x) {
     unsigned int bits = __float_as_uint(x);
     return (unsigned short)((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
@@ -232,7 +234,7 @@ extern "C" __global__ void csa_ratio128_compress(
             for (int j = 0; j < 128; ++j) {
                 float score = carry[b * carry_stride + (2 * j + 1) * dim + d];
                 if (score == __int_as_float(0xff800000)) continue;
-                float weight = (float)exp((double)__fsub_rn(score, maximum));
+                float weight = nxrt_exp_cr(__fsub_rn(score, maximum));
                 denominator = __fadd_rn(denominator, weight);
                 numerator = __fadd_rn(numerator, __fmul_rn(weight, carry[b * carry_stride + (2 * j) * dim + d]));
             }
@@ -287,8 +289,11 @@ extern "C" __global__ void csa_ratio128_compress(
             }
     }
 }
-"#;
-const INDEX_COMPRESSION_SOURCE: &str = r#"
+"#
+);
+const INDEX_COMPRESSION_SOURCE: &str = concat!(
+    include_str!("exp_cr.cuh"),
+    r#"
 __device__ __forceinline__ unsigned short csa_index_bf16_bits(float x) {
     unsigned int bits = __float_as_uint(x);
     return (unsigned short)((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
@@ -347,7 +352,7 @@ extern "C" __global__ void csa_ratio4_index_compress(
                 const float score =
                     carry[b * carry_stride + ((candidate * 2 + 1) * source_width + source_dim)];
                 if (score == NEG) continue;
-                const float weight = (float)exp((double)__fsub_rn(score, maximum));
+                const float weight = nxrt_exp_cr(__fsub_rn(score, maximum));
                 numerator = __fadd_rn(numerator, __fmul_rn(weight,
                     carry[b * carry_stride + ((candidate * 2) * source_width + source_dim)]));
                 denominator = __fadd_rn(denominator, weight);
@@ -396,8 +401,11 @@ extern "C" __global__ void csa_ratio4_index_compress(
                 }
     }
 }
-"#;
-const MAIN4_COMPRESSION_SOURCE: &str = r#"
+"#
+);
+const MAIN4_COMPRESSION_SOURCE: &str = concat!(
+    include_str!("exp_cr.cuh"),
+    r#"
 __device__ __forceinline__ unsigned short csa_main4_bf16_bits(float x) {
     unsigned int bits = __float_as_uint(x);
     return (unsigned short)((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
@@ -461,7 +469,7 @@ extern "C" __global__ void csa_ratio4_main_compress(
                 const float score =
                     carry[b * carry_stride + ((candidate * 2 + 1) * source_width + source_dim)];
                 if (score == NEG) continue;
-                const float weight = (float)exp((double)__fsub_rn(score, maximum));
+                const float weight = nxrt_exp_cr(__fsub_rn(score, maximum));
                 numerator = __fadd_rn(numerator, __fmul_rn(weight,
                     carry[b * carry_stride + ((candidate * 2) * source_width + source_dim)]));
                 denominator = __fadd_rn(denominator, weight);
@@ -508,7 +516,8 @@ extern "C" __global__ void csa_ratio4_main_compress(
                 }
     }
 }
-"#;
+"#
+);
 /// B4 stages 3–5 for ratio-4: index-query finalize (RoPE → Hadamard `1/√ID` →
 /// FP4 E2M1 round-trip), `dot → relu → weighted-head-sum` scoring with causal +
 /// valid-length masking, and a deterministic top-k selection reproducing the CPU
@@ -695,7 +704,9 @@ extern "C" __global__ void csa_ratio4_index_replicate(
     selected[i] = shared[((long long)b * sequence + s) * topk_width + slot];
 }
 "#;
-const ATTENTION_SOURCE: &str = r#"
+const ATTENTION_SOURCE: &str = concat!(
+    include_str!("exp_cr.cuh"),
+    r#"
 extern "C" __global__ void csa_ratio128_sink_attention(
     const float* query,        // [batch, sequence, heads, dim]
     const float* current_kv,   // [batch, current_kv_len, dim]
@@ -810,10 +821,10 @@ extern "C" __global__ void csa_ratio128_sink_attention(
             float denom = 0.0f;
             for (int c = 0; c < candidate_count; ++c) {
                 if (row_scores[c] != NEG)
-                    denom = __fadd_rn(denom, (float)exp((double)(row_scores[c] - maximum)));
+                    denom = __fadd_rn(denom, nxrt_exp_cr((row_scores[c] - maximum)));
             }
             // Sink is a logit-only denominator mass, added after the max.
-            denom = __fadd_rn(denom, (float)exp((double)(sink[h] - maximum)));
+            denom = __fadd_rn(denom, nxrt_exp_cr((sink[h] - maximum)));
             s_denom = denom;
             s_valid = 1;
         }
@@ -834,7 +845,7 @@ extern "C" __global__ void csa_ratio128_sink_attention(
         for (int c = 0; c < candidate_count; ++c) {
             const float score = row_scores[c];
             if (score == NEG) continue;
-            const float prob = (float)exp((double)(score - maximum)) / denom;
+            const float prob = nxrt_exp_cr((score - maximum)) / denom;
             float val;
             if (c < dense_candidates) {
                 const long long absolute = dense_start + (long long)c;
@@ -865,8 +876,11 @@ extern "C" __global__ void csa_ratio128_sink_attention(
         output[q_base + d] = result;
     }
 }
-"#;
-const RATIO4_ATTENTION_SOURCE: &str = r#"
+"#
+);
+const RATIO4_ATTENTION_SOURCE: &str = concat!(
+    include_str!("exp_cr.cuh"),
+    r#"
 extern "C" __global__ void csa_ratio4_sink_attention(
     const float* query, const float* current_kv, const unsigned char* compressed,
     const int* selected, const float* sink, const float* bias, float* output, float* scores,
@@ -957,8 +971,8 @@ extern "C" __global__ void csa_ratio4_sink_attention(
             float denom = 0.0f;
             for (int c = 0; c < candidate_count; ++c)
                 if (row_scores[c] != NEG)
-                    denom = __fadd_rn(denom, (float)exp((double)(row_scores[c] - maximum)));
-            denom = __fadd_rn(denom, (float)exp((double)(sink[h] - maximum)));
+                    denom = __fadd_rn(denom, nxrt_exp_cr((row_scores[c] - maximum)));
+            denom = __fadd_rn(denom, nxrt_exp_cr((sink[h] - maximum)));
             s_max = maximum; s_denom = denom; s_valid = 1;
         }
     }
@@ -972,7 +986,7 @@ extern "C" __global__ void csa_ratio4_sink_attention(
         for (int c = 0; c < candidate_count; ++c) {
             const float score = row_scores[c];
             if (score == NEG) continue;
-            const float probability = (float)exp((double)(score - s_max)) / s_denom;
+            const float probability = nxrt_exp_cr((score - s_max)) / s_denom;
             float value;
             if (c < dense_candidates) {
                 const long long relative = dense_start + (long long)c - current_kv_base;
@@ -996,7 +1010,8 @@ extern "C" __global__ void csa_ratio4_sink_attention(
         output[q_base + d] = result;
     }
 }
-"#;
+"#
+);
 
 /// Factory for CUDA CSA device paths plus the portable host-staged oracle.
 pub struct CompressedSparseAttentionFactory {

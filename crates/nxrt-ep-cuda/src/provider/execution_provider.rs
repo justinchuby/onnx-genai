@@ -4,7 +4,11 @@ fn specialized_opset(node: &Node) -> u64 {
     if node.domain().is_empty() { 29 } else { 1 }
 }
 
-fn specialize_cuda_gguf_op(op: &Node, spec: nxrt_ir::gguf_functions::VerifiedGgufOp) -> Node {
+fn specialize_cuda_gguf_op(
+    op: &Node,
+    spec: nxrt_ir::gguf_functions::VerifiedGgufOp,
+    packed_arithmetic: Option<&nxrt_optimizer::quantized_matmul::PackedArithmeticPolicy>,
+) -> Node {
     if let nxrt_ir::gguf_functions::VerifiedGgufOp::PackedMulMat(cfg) = spec
         && cfg.activation_dtype == DataType::Float32
         && cfg.output_dtype == DataType::Float32
@@ -25,16 +29,43 @@ fn specialize_cuda_gguf_op(op: &Node, spec: nxrt_ir::gguf_functions::VerifiedGgu
         lowered
             .attributes
             .insert("K".into(), nxrt_ir::Attribute::Int(cfg.depth));
+        if let Some(policy) = packed_arithmetic {
+            policy.stamp_attributes(&mut lowered.attributes, cfg.format.name());
+        }
         return lowered;
     }
-    nxrt_ep_ops::gguf::specialize_op(op, spec)
+    let mut lowered = nxrt_ep_ops::gguf::specialize_op(op, spec);
+    if let Some(policy) = packed_arithmetic
+        && lowered.domain() == nxrt_ir::RUNTIME_DOMAIN
+        && lowered.op_type == nxrt_ir::quantized_grouped::PACKED_OP
+        && !lowered
+            .attributes
+            .contains_key(nxrt_ir::packed_arithmetic::ATTRIBUTE)
+        && let Ok(metadata) = nxrt_ir::dequantize_packed::Metadata::from_node(&lowered)
+    {
+        let format = metadata.format().name().to_owned();
+        policy.stamp_attributes(&mut lowered.attributes, &format);
+    }
+    lowered
 }
 
-fn specialized_gguf_node(op: &Node) -> Option<(Node, u64)> {
-    let spec = nxrt_ir::gguf_functions::parse_verified(op)?;
-    let specialized = specialize_cuda_gguf_op(op, spec);
-    let opset = specialized_opset(&specialized);
-    Some((specialized, opset))
+impl CudaExecutionProvider {
+    /// The valid shared packed-arithmetic policy, if one was selected.
+    fn packed_arithmetic_policy(
+        &self,
+    ) -> Option<&nxrt_optimizer::quantized_matmul::PackedArithmeticPolicy> {
+        self.packed_arithmetic
+            .as_ref()
+            .ok()
+            .and_then(Option::as_ref)
+    }
+
+    fn specialized_gguf_node(&self, op: &Node) -> Option<(Node, u64)> {
+        let spec = nxrt_ir::gguf_functions::parse_verified(op)?;
+        let specialized = specialize_cuda_gguf_op(op, spec, self.packed_arithmetic_policy());
+        let opset = specialized_opset(&specialized);
+        Some((specialized, opset))
+    }
 }
 
 impl ExecutionProvider for CudaExecutionProvider {
@@ -351,7 +382,7 @@ impl ExecutionProvider for CudaExecutionProvider {
         _has_local_calls: bool,
     ) -> bool {
         if let Some(spec) = nxrt_ir::gguf_functions::parse_for_function(node, function) {
-            let specialized = specialize_cuda_gguf_op(node, spec);
+            let specialized = specialize_cuda_gguf_op(node, spec, self.packed_arithmetic_policy());
             let spec_opset = specialized_opset(&specialized);
             return self
                 .supports_op(&specialized, spec_opset, &[], dtypes, &[])
@@ -369,7 +400,7 @@ impl ExecutionProvider for CudaExecutionProvider {
         input_dtypes: &[DataType],
         layouts: &[TensorLayout],
     ) -> KernelMatch {
-        if let Some((specialized, spec_opset)) = specialized_gguf_node(op) {
+        if let Some((specialized, spec_opset)) = self.specialized_gguf_node(op) {
             return self.supports_op(&specialized, spec_opset, shapes, input_dtypes, layouts);
         }
         // Keyed on (op_type, domain, opset) via the registry, the same single
@@ -600,17 +631,35 @@ impl ExecutionProvider for CudaExecutionProvider {
         if op.op_type == nxrt_ir::quantized_grouped::PACKED_OP
             && op.domain() == nxrt_ir::RUNTIME_DOMAIN
         {
+            // Claim and kernel creation share one arithmetic gate, so an
+            // integer grouped projection is declined at placement instead of
+            // failing after assignment.
+            if let Err(error) = crate::kernels::validate_packed_arithmetic(op) {
+                return KernelMatch::unsupported(error.to_string());
+            }
             if nxrt_ir::quantized_grouped::skips_negative_one(op) {
                 return KernelMatch::unsupported(
                     "CUDA PackedGroupedMatMul does not implement negative-one skipped routes; use the opset-29 model-local lowering",
                 );
             }
-            if let Ok(meta) = nxrt_ir::dequantize_packed::Metadata::from_node(op)
-                && meta.dtype() != DataType::Float32
+            match nxrt_ir::dequantize_packed::Metadata::from_node(op) {
+                Err(detail) => {
+                    return KernelMatch::unsupported(format!("CUDA PackedGroupedMatMul: {detail}"));
+                }
+                Ok(meta) if meta.dtype() != DataType::Float32 => {
+                    return KernelMatch::unsupported(format!(
+                        "CUDA PackedGroupedMatMul requires FLOAT output_dtype, got {:?}; use the opset-29 model-local lowering",
+                        meta.dtype()
+                    ));
+                }
+                Ok(_) => {}
+            }
+            if let Some(rank) = shapes.first().map(|shape| shape.len())
+                && rank != 0
+                && rank != 2
             {
                 return KernelMatch::unsupported(format!(
-                    "CUDA PackedGroupedMatMul requires FLOAT output_dtype, got {:?}; use the opset-29 model-local lowering",
-                    meta.dtype()
+                    "CUDA PackedGroupedMatMul requires a rank-2 [M, K] activation, got rank {rank}; per-slot activations use the opset-29 model-local lowering"
                 ));
             }
             if input_dtypes
@@ -780,7 +829,7 @@ impl ExecutionProvider for CudaExecutionProvider {
     }
 
     fn weight_delivery(&self, node: &Node, opset: u64) -> nxrt_ep_api::NodeWeightDelivery {
-        if let Some((specialized, spec_opset)) = specialized_gguf_node(node) {
+        if let Some((specialized, spec_opset)) = self.specialized_gguf_node(node) {
             return self.weight_delivery(&specialized, spec_opset);
         }
         self.registry
@@ -795,7 +844,7 @@ impl ExecutionProvider for CudaExecutionProvider {
         graph: &nxrt_ir::Graph,
         node: &Node,
     ) -> Result<Vec<nxrt_ep_api::ExpertBankMetadata>> {
-        if let Some((specialized, spec_opset)) = specialized_gguf_node(node) {
+        if let Some((specialized, spec_opset)) = self.specialized_gguf_node(node) {
             let Some(factory) =
                 self.registry
                     .lookup(&specialized.op_type, specialized.domain(), spec_opset)
@@ -814,7 +863,7 @@ impl ExecutionProvider for CudaExecutionProvider {
     }
 
     fn get_kernel(&self, op: &Node, shapes: &[Vec<usize>], opset: u64) -> Result<Box<dyn Kernel>> {
-        if let Some((specialized, spec_opset)) = specialized_gguf_node(op) {
+        if let Some((specialized, spec_opset)) = self.specialized_gguf_node(op) {
             return self.get_kernel(&specialized, shapes, spec_opset);
         }
         if self.executor_kernel_scope(op) == ExecutorKernelScope::Required {
@@ -842,7 +891,7 @@ impl ExecutionProvider for CudaExecutionProvider {
         shapes: &[Vec<usize>],
         opset: u64,
     ) -> Result<Box<dyn Kernel>> {
-        if let Some((specialized, spec_opset)) = specialized_gguf_node(op) {
+        if let Some((specialized, spec_opset)) = self.specialized_gguf_node(op) {
             return self.get_kernel_for_executor(
                 provider,
                 executor,
@@ -873,7 +922,18 @@ impl ExecutionProvider for CudaExecutionProvider {
 
     fn custom_passes(&self) -> Vec<Box<dyn nxrt_ir::graph_rewrite::OptimizationPass>> {
         let caps = self.runtime.capabilities();
-        let mut passes = cuda_optimization_passes(Some(caps));
+        let mut passes =
+            cuda_optimization_passes(Some(caps), self.packed_arithmetic_policy().cloned());
+        if let Err(message) = &self.packed_arithmetic {
+            passes.insert(
+                0,
+                Box::new(
+                    nxrt_optimizer::quantized_matmul::InvalidPackedArithmeticPolicy(
+                        message.clone(),
+                    ),
+                ),
+            );
+        }
         if self.registry.supports(
             nxrt_ir::routed_moe::softmax_first::OP,
             nxrt_ir::RUNTIME_DOMAIN,
@@ -1762,7 +1822,7 @@ impl ExecutionProvider for CudaExecutionProvider {
     }
 
     fn replay_owned_device_graph(&self, token: DeviceGraphToken) -> Result<()> {
-        self.runtime.replay_owned_graph(token)
+        self.replay_owned_with_validation(token, || self.runtime.replay_owned_graph(token))
     }
 
     fn replay_owned_device_graph_segment(
@@ -1770,7 +1830,9 @@ impl ExecutionProvider for CudaExecutionProvider {
         token: DeviceGraphToken,
         index: usize,
     ) -> Result<()> {
-        self.runtime.replay_owned_graph_segment(token, index)
+        self.replay_owned_with_validation(token, || {
+            self.runtime.replay_owned_graph_segment(token, index)
+        })
     }
 
     fn reset_owned_device_graph(&self, token: DeviceGraphToken) -> Result<bool> {
@@ -2110,6 +2172,10 @@ impl ExecutionProvider for CudaExecutionProvider {
         self.runtime.drain_for_unmap()?;
         self.runtime.sync_copy_stream()
     }
+
+    fn describe_device_validation_flags(&self, flags: u32) -> Option<String> {
+        crate::kernels::describe_capture_error(flags)
+    }
 }
 
 impl Drop for CudaExecutionProvider {
@@ -2129,6 +2195,13 @@ impl Drop for CudaExecutionProvider {
         let _ = self.runtime.reset_graph();
         let _ = self.runtime.reset_graph_in(DeviceGraphSlot::Verify);
         self.drain_all_route_residency();
+        if let Some(validation) = self.owned_replay_validation.as_mut()
+            && let Ok(state) = validation.get_mut()
+        {
+            let _ = self
+                .runtime
+                .unregister_device_validation_owner(&mut state.registration);
+        }
         // Residency is retired first so its pages can still enqueue, then the
         // queue is closed: nothing else can reach this provider afterwards.
         self.retire_residency();

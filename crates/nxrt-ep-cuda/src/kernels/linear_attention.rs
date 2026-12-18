@@ -82,7 +82,9 @@ fn linattn_warp_coop_disabled() -> bool {
     )
 }
 
-const SOURCE: &str = r#"
+const SOURCE: &str = concat!(
+    include_str!("exp_cr.cuh"),
+    r#"
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
 
@@ -128,8 +130,8 @@ __device__ __forceinline__ float round_store(float x) {
 // (`kernels/elementwise.rs::op_sigmoid`): the `exp` is evaluated in double, so a
 // folded `beta = Sigmoid(x)` gate reproduces the unfused kernel bit-for-bit.
 __device__ __forceinline__ float la_sigmoid(float x) {
-  if (x >= 0.0f) return 1.0f / (1.0f + (float)exp((double)-x));
-  const float e = (float)exp((double)x);
+  if (x >= 0.0f) return 1.0f / (1.0f + nxrt_exp_cr(-x));
+  const float e = nxrt_exp_cr(x);
   return e / (1.0f + e);
 }
 
@@ -596,7 +598,8 @@ extern "C" __global__ void linear_attention_bf16_coop(
       decay_per_key_dim, needs_delta, beta_per_head, fuse_beta_sigmoid,
       fuse_decay_softplus, fuse_neg_exp, state_dtype, states);
 }
-"#;
+"#
+);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum UpdateRule {

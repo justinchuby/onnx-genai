@@ -117,9 +117,14 @@ extern "C" __global__ void lp_normalization(
 // fp32 accumulate + shared-memory tree reduce). Unlike `lp_normalization`, this
 // keeps the two intermediate `round_to_dtype` steps and omits the `fmaxf` norm
 // clamp, matching the exported chain rather than being strictly more accurate.
+//
+// `square_rounded` replicates the `Mul(x, x) -> ReduceSum` form instead: the
+// square is stored rounded to dtype before the same tree reduce. `has_epsilon`
+// replicates an `Add(sum, epsilon)` between the reduction and the `Sqrt`.
 extern "C" __global__ void l2_normalize_faithful(
     const void* x, void* y, unsigned long long groups,
-    unsigned long long axis_length, unsigned long long inner, int dtype) {
+    unsigned long long axis_length, unsigned long long inner, int dtype,
+    int square_rounded, int has_epsilon, float epsilon) {
   const unsigned long long group = blockIdx.x;
   if (group >= groups) return;
   const unsigned long long outer_index = group / inner;
@@ -130,7 +135,11 @@ extern "C" __global__ void l2_normalize_faithful(
   for (unsigned long long axis_index = threadIdx.x;
        axis_index < axis_length; axis_index += blockDim.x) {
     const float value = load_float_value(x, dtype, base + axis_index * inner);
-    acc += value * value;
+    if (square_rounded) {
+      acc = __fadd_rn(acc, round_to_dtype(dtype, __fmul_rn(value, value)));
+    } else {
+      acc += value * value;
+    }
   }
   reduction[threadIdx.x] = acc;
   __syncthreads();
@@ -141,7 +150,8 @@ extern "C" __global__ void l2_normalize_faithful(
   }
   // ReduceSumSquare stores its fp32 sum rounded to the activation dtype; Sqrt
   // then reloads it, takes the fp32 sqrt, and stores that rounded to dtype too.
-  const float sumsq = round_to_dtype(dtype, reduction[0]);
+  float sumsq = round_to_dtype(dtype, reduction[0]);
+  if (has_epsilon) sumsq = round_to_dtype(dtype, __fadd_rn(sumsq, epsilon));
   const float norm = round_to_dtype(dtype, sqrtf(sumsq));
   for (unsigned long long axis_index = threadIdx.x;
        axis_index < axis_length; axis_index += blockDim.x) {
@@ -249,7 +259,7 @@ impl Kernel for GlobalPoolKernel {
         };
         let function = self
             .runtime
-            .nvrtc_function("global_reduction_v1", SOURCE, "global_pool")?;
+            .nvrtc_function("global_reduction_v2", SOURCE, "global_pool")?;
         let x = cuptr(input.data_ptr::<u8>() as *const c_void);
         let y = cuptr(output.data_ptr_mut::<u8>() as *const c_void);
         let mut builder = self.runtime.stream().launch_builder(&function);
@@ -311,6 +321,15 @@ impl KernelFactory for LpNormalizationFactory {
                     .and_then(|attribute| attribute.as_int())
                     .unwrap_or(0)
                     == 1,
+            // Private markers for the `Mul(x, x) -> ReduceSum [-> Add(eps)]`
+            // form of the chain (see `CudaL2NormalizeFusion`).
+            square_rounded: node
+                .attr("fused_square_rounded")
+                .and_then(|attribute| attribute.as_int())
+                == Some(1),
+            epsilon: node
+                .attr("fused_epsilon")
+                .and_then(|attribute| attribute.as_float()),
             runtime: self.runtime.clone(),
         }))
     }
@@ -320,6 +339,10 @@ struct LpNormalizationKernel {
     axis: i64,
     p: i32,
     faithful_chain: bool,
+    /// Faithful chain squares through a rounded `Mul(x, x)` then `ReduceSum`.
+    square_rounded: bool,
+    /// Faithful chain adds this epsilon to the reduced sum before `Sqrt`.
+    epsilon: Option<f32>,
     runtime: Arc<CudaRuntime>,
 }
 
@@ -385,10 +408,13 @@ impl Kernel for LpNormalizationKernel {
             // Bit-identical replica of the exported ReduceSumSquare→Sqrt→Div
             // chain (p is fixed at 2 for L2 normalization).
             let function = self.runtime.nvrtc_function(
-                "global_reduction_v1",
+                "global_reduction_v2",
                 SOURCE,
                 "l2_normalize_faithful",
             )?;
+            let square_rounded = i32::from(self.square_rounded);
+            let has_epsilon = i32::from(self.epsilon.is_some());
+            let epsilon = self.epsilon.unwrap_or(0.0);
             let mut builder = self.runtime.stream().launch_builder(&function);
             builder
                 .arg(&x)
@@ -396,14 +422,17 @@ impl Kernel for LpNormalizationKernel {
                 .arg(&groups)
                 .arg(&axis_length)
                 .arg(&inner)
-                .arg(&dtype);
+                .arg(&dtype)
+                .arg(&square_rounded)
+                .arg(&has_epsilon)
+                .arg(&epsilon);
             unsafe { builder.launch(launch) }
                 .map(|_| ())
                 .map_err(|error| driver_err("launch LpNormalization", error))
         } else {
             let function =
                 self.runtime
-                    .nvrtc_function("global_reduction_v1", SOURCE, "lp_normalization")?;
+                    .nvrtc_function("global_reduction_v2", SOURCE, "lp_normalization")?;
             let mut builder = self.runtime.stream().launch_builder(&function);
             builder
                 .arg(&x)
@@ -449,12 +478,17 @@ mod l2_faithful_tests {
     /// rounds (sum, sqrt, quotient) with no norm clamp. `axis_length <= 256`, so
     /// each reduction slot holds exactly one squared element (matching one CUDA
     /// thread per element). Returns the expected bf16 bit pattern per element.
-    fn chain_reference(group: &[bf16]) -> Vec<u16> {
+    fn chain_reference(group: &[bf16], square_rounded: bool, epsilon: Option<f32>) -> Vec<u16> {
         assert!(group.len() <= 256);
         let mut acc = [0f32; 256];
         for (slot, &v) in group.iter().enumerate() {
             let f = v.to_f32();
-            acc[slot] = f * f;
+            // `Mul(x, x)` stores its square rounded to bf16 before `ReduceSum`.
+            acc[slot] = if square_rounded {
+                bf16::from_f32(f * f).to_f32()
+            } else {
+                f * f
+            };
         }
         let mut offset = 128usize;
         while offset > 0 {
@@ -463,7 +497,10 @@ mod l2_faithful_tests {
             }
             offset >>= 1;
         }
-        let sumsq = bf16::from_f32(acc[0]).to_f32(); // ReduceSumSquare store round
+        let mut sumsq = bf16::from_f32(acc[0]).to_f32(); // reduction store round
+        if let Some(epsilon) = epsilon {
+            sumsq = bf16::from_f32(sumsq + epsilon).to_f32(); // Add store round
+        }
         let norm = bf16::from_f32(sumsq.sqrt()).to_f32(); // Sqrt store round
         group
             .iter()
@@ -474,6 +511,7 @@ mod l2_faithful_tests {
     fn run_kernel(
         runtime: &std::sync::Arc<CudaRuntime>,
         faithful: bool,
+        (square_rounded, epsilon): (bool, Option<f32>),
         groups: usize,
         axis_length: usize,
         data: &[bf16],
@@ -506,6 +544,8 @@ mod l2_faithful_tests {
             axis: -1,
             p: 2,
             faithful_chain: faithful,
+            square_rounded,
+            epsilon,
             runtime: runtime.clone(),
         }
         .execute(&inputs, &mut outputs)
@@ -542,21 +582,28 @@ mod l2_faithful_tests {
         }
         // Cover the full 256-slot tree, a non-power-of-two length, and a small
         // head_dim, over several groups — the Gated-DeltaNet Q/K norm shape.
-        for &axis_length in &[256usize, 170, 128, 96] {
-            let groups = 5usize;
-            let data = sample(groups * axis_length, axis_length as u32 + 7);
-            let got = run_kernel(&runtime, true, groups, axis_length, &data);
-            let mut expected = Vec::with_capacity(data.len());
-            for g in 0..groups {
-                expected.extend(chain_reference(
-                    &data[g * axis_length..(g + 1) * axis_length],
-                ));
+        // Both exported forms: ReduceSumSquare -> Sqrt -> Div, and
+        // Mul(x, x) -> ReduceSum -> [Add(eps)] -> Sqrt -> Div. Short axes take
+        // the unfused graph's small-group reduction, whose tree is identical.
+        for form in [(false, None), (true, None), (true, Some(1.0e-6f32))] {
+            for &axis_length in &[256usize, 170, 128, 96, 32, 17] {
+                let groups = 5usize;
+                let data = sample(groups * axis_length, axis_length as u32 + 7);
+                let got = run_kernel(&runtime, true, form, groups, axis_length, &data);
+                let mut expected = Vec::with_capacity(data.len());
+                for g in 0..groups {
+                    expected.extend(chain_reference(
+                        &data[g * axis_length..(g + 1) * axis_length],
+                        form.0,
+                        form.1,
+                    ));
+                }
+                assert_eq!(
+                    got, expected,
+                    "faithful L2-normalize {form:?} (axis_length={axis_length}) must be \
+                     bit-identical to the exported chain"
+                );
             }
-            assert_eq!(
-                got, expected,
-                "faithful L2-normalize (axis_length={axis_length}) must be bit-identical \
-                 to the exported ReduceSumSquare->Sqrt->Div chain"
-            );
         }
     }
 
@@ -578,8 +625,8 @@ mod l2_faithful_tests {
         // accurate fp32-throughout `lp_normalization` on at least some inputs.
         let (groups, axis_length) = (8usize, 256usize);
         let data = sample(groups * axis_length, 99);
-        let faithful = run_kernel(&runtime, true, groups, axis_length, &data);
-        let fp32 = run_kernel(&runtime, false, groups, axis_length, &data);
+        let faithful = run_kernel(&runtime, true, (false, None), groups, axis_length, &data);
+        let fp32 = run_kernel(&runtime, false, (false, None), groups, axis_length, &data);
         assert_ne!(
             faithful, fp32,
             "faithful chain-replica must differ from the fp32-throughout kernel \

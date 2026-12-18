@@ -2962,6 +2962,14 @@ pub trait ExecutionProvider: Send + Sync {
     /// Block until all pending work on this EP completes.
     fn sync(&self) -> Result<()>;
 
+    /// Explain this provider's device-validation latch `flags`, as reported by
+    /// a request-level validation check, in operator terms (which operator,
+    /// which invariant), so the failure is actionable. `None` leaves only the
+    /// raw flags in the error.
+    fn describe_device_validation_flags(&self, _flags: u32) -> Option<String> {
+        None
+    }
+
     /// Copy `bytes` device→device, from `src[src_offset..]` into
     /// `dst[dst_offset..]`, both allocations owned by this EP.
     ///

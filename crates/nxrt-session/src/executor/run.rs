@@ -453,11 +453,18 @@ impl Executor {
                 self.workspace_completion = WorkspaceCompletion::Completed;
                 Ok(())
             }
-            flags => Err(EpError::KernelFailed(format!(
-                "{}: device validation failed (flags=0x{flags:x})",
-                self.ep.name()
-            ))
-            .into()),
+            flags => {
+                let detail = self
+                    .ep
+                    .describe_device_validation_flags(flags)
+                    .map(|detail| format!(": {detail}"))
+                    .unwrap_or_default();
+                Err(EpError::KernelFailed(format!(
+                    "{}: device validation failed (flags=0x{flags:x}){detail}",
+                    self.ep.name()
+                ))
+                .into())
+            }
         }
     }
 

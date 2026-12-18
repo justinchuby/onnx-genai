@@ -380,6 +380,7 @@ impl Executor {
         let elided = elided.filter(|set| !set.is_empty());
         if profile_ops_enabled() {
             let sync = profile_ops_sync();
+            let by_shape = profile_ops_by_shape();
             let run_start = Instant::now();
             let mut timings: HashMap<String, (Duration, usize)> = HashMap::new();
             for pi in 0..self.plan.len() {
@@ -392,7 +393,9 @@ impl Executor {
                     // timing, so they are not charged to this node.
                     self.ep.sync()?;
                 }
-                let op_type = self.graph.node(self.plan[pi].node_id).op_type.clone();
+                let node = self.graph.node(self.plan[pi].node_id);
+                let mut key = node.op_type.clone();
+                let first_output = node.outputs().first().copied().flatten();
                 let start = Instant::now();
                 let mut result =
                     self.exec_plan_node(pi, resolved, outer_scope, external, OpCaptureTrace::Eager);
@@ -400,7 +403,11 @@ impl Executor {
                     result = self.ep.sync().map_err(Into::into);
                 }
                 let elapsed = start.elapsed();
-                let entry = timings.entry(op_type).or_insert((Duration::ZERO, 0));
+                if by_shape && let Some(shape) = first_output.and_then(|value| resolved.get(&value))
+                {
+                    key = format!("{key} {shape:?}");
+                }
+                let entry = timings.entry(key).or_insert((Duration::ZERO, 0));
                 entry.0 += elapsed;
                 entry.1 += 1;
                 result?;

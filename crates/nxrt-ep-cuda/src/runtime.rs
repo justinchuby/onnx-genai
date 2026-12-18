@@ -1751,6 +1751,12 @@ impl CudaRuntime {
         Ok(())
     }
 
+    /// Whether no device-validation generation is open on this runtime, i.e.
+    /// no caller currently owns the latch.
+    pub(crate) fn device_validation_idle(&self) -> bool {
+        validation_phase(self.validation_state.load(Ordering::Acquire)) == ValidationPhase::Idle
+    }
+
     /// Reserve a generation and clear its device latch before recipient
     /// attachment. `Idle -> Resetting` excludes both another begin and the
     /// isolated-test reset in one CAS protocol.

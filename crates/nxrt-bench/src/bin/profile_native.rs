@@ -3167,6 +3167,24 @@ fn run_steady(args: &Args, model_dir: &Path, device: NativeDecodeDevice) -> Resu
         );
     }
     print_memory_observability(&engine);
+    if let Some(want) = args.prompt_tokens {
+        if PROMPT_IDS.get().is_some() {
+            bail!("--prompt-tokens and --prompt-ids both name the prompt; pass only one of them");
+        }
+        let mut ids = engine
+            .tokenize(&args.prompt)
+            .context("tokenize --prompt for --prompt-tokens")?;
+        if ids.len() < want {
+            bail!(
+                "--prompt-tokens {want} exceeds the {} tokens available in the prompt; \
+                 supply a longer --prompt-file (testdata/long-prompt.txt has ~21.7k)",
+                ids.len()
+            );
+        }
+        ids.truncate(want);
+        let _ = PROMPT_IDS.set(ids);
+        println!("profile_native: prompt_tokens={want}");
+    }
 
     for _ in 0..args.warmups {
         std::hint::black_box(
