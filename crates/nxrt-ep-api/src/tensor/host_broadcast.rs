@@ -16,10 +16,11 @@ use super::host::{
 /// along the longest preserved contiguous suffix.
 ///
 /// # Safety
-/// Each nonempty view must have live host backing covering all of its
-/// strided element addresses. The input elements must be initialized and
-/// readable; the output elements must be writable. No conflicting access is
-/// allowed during this call. The two views may overlap each other.
+/// If validation succeeds and data are accessed, each view must have live
+/// Host backing covering all of its strided element addresses. The input
+/// elements must be initialized and readable, the output elements writable,
+/// and no concurrent access may conflict with the copy. The views themselves
+/// may overlap. Rejected and empty views are never dereferenced.
 pub unsafe fn copy_expanded(input: &TensorView<'_>, output: &mut TensorMut<'_>) -> Result<()> {
     if !input.device.is_host_accessible() {
         return Err(EpError::InvalidTensorView {
@@ -141,7 +142,28 @@ mod tests {
     use nxrt_ir::DataType;
 
     #[test]
-    fn expand_strided_overlap_snapshots_source_before_writing() {
+    fn expand_overlap_snapshots_source_before_writing() {
+        let mut dense = [11_i32, 22, -1, -1, -1];
+        let raw = dense.as_mut_ptr();
+        let input = TensorView::new(
+            DevicePtr(raw.cast()),
+            DataType::Int32,
+            &[1, 2],
+            &[2, 1],
+            DeviceId::cpu(),
+        );
+        let mut output = TensorMut::new(
+            DevicePtrMut(raw.wrapping_add(1).cast()),
+            DataType::Int32,
+            &[2, 2],
+            &[2, 1],
+            DeviceId::cpu(),
+        );
+        // SAFETY: Both ranges lie in the live array and only this call accesses
+        // it. Writing the first output overlaps a source lane needed later.
+        unsafe { copy_expanded(&input, &mut output) }.unwrap();
+        assert_eq!(dense, [11, 11, 22, 11, 22]);
+
         let mut backing = [11_i32, -1, 22, -1, -1, -1, -1];
         let raw = backing.as_mut_ptr();
         let input = TensorView::new(
