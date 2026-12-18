@@ -1282,6 +1282,11 @@ fn image_grid_plan_resizes_to_the_effective_pixel_cap() {
         .expect("an aligned resize that crosses the hard cap should be scaled down");
     assert_eq!(plan.pixel_dimensions(), (3976, 4172));
     assert_eq!(plan.merged_grid(), (142, 149));
+
+    let tight = ImageGridPlan::for_pixel_area_resize((4000, 4194), 14, 2, 16_700_000, 16_810_000)
+        .expect("an already valid aligned choice must not be reduced below the minimum");
+    assert_eq!(tight.pixel_dimensions(), (4004, 4172));
+    assert_eq!(tight.merged_grid(), (143, 149));
 }
 
 #[test]

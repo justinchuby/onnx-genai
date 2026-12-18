@@ -1,6 +1,8 @@
 use anyhow::{Context, ensure};
 
-use super::{MAX_IMAGE_PIXELS, program::validate_image_dimensions, transform::pixel_area_size};
+use super::{
+    MAX_IMAGE_PIXELS, program::validate_image_dimensions, transform::pixel_area_dimensions,
+};
 
 /// Spatial geometry of one resized image, before any temporal packing or padding.
 ///
@@ -73,16 +75,22 @@ impl ImageGridPlan {
             alignment <= pixel_limit / alignment,
             "image grid alignment {alignment} cannot fit a single merge group within the {pixel_limit}-pixel limit; use a larger pixel budget or smaller patch/merge sizes"
         );
-        let pixels = pixel_area_size(width, height, min_pixels, pixel_limit, alignment)?;
-        let plan = Self::from_resized_dimensions(pixels, patch_size, merge_size)?;
-        let area = u64::from(pixels.0) * u64::from(pixels.1);
+        let area = |(width, height)| u64::from(width) * u64::from(height);
+        let original = pixel_area_dimensions(width, height, min_pixels, max_pixels, alignment)?;
+        // A tighter resize budget can round down to a different grid below the minimum.
+        let pixels = if max_pixels > pixel_limit && area(original) > pixel_limit as u64 {
+            pixel_area_dimensions(width, height, min_pixels, pixel_limit, alignment)?
+        } else {
+            original
+        };
+        let area = area(pixels);
         ensure!(
             (min_pixels as u64..=pixel_limit as u64).contains(&area),
             "image grid aligned resize of {width}x{height} produced {}x{} ({area} pixels), outside {min_pixels}..={pixel_limit}; adjust the pixel budget or resize the source image",
             pixels.0,
             pixels.1
         );
-        Ok(plan)
+        Self::from_resized_dimensions(pixels, patch_size, merge_size)
     }
 
     pub fn pixel_dimensions(&self) -> (u32, u32) {
