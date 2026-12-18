@@ -65,21 +65,6 @@ fn package_declaring_eos_from(source: &Path, ids: &[i64]) -> anyhow::Result<temp
     Ok(staged)
 }
 
-fn legacy_package_declaring_eos(id: u32) -> anyhow::Result<tempfile::TempDir> {
-    let staged = tempfile::tempdir()?;
-    for entry in std::fs::read_dir(decoder_package())? {
-        let entry = entry?;
-        if entry.file_type()?.is_file() {
-            std::fs::copy(entry.path(), staged.path().join(entry.file_name()))?;
-        }
-    }
-
-    let path = staged.path().join("generation_config.json");
-    let document = serde_json::json!({ "eos_token_id": id });
-    std::fs::write(&path, serde_json::to_vec_pretty(&document)?)?;
-    Ok(staged)
-}
-
 fn request(tokens: usize) -> GenerateRequest {
     GenerateRequest {
         prompt: GeneratePrompt::Text("hello world".to_string()),
@@ -127,16 +112,23 @@ fn a_package_may_declare_several_end_tokens() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Packages written before token authority was added retain their tokenizer
-/// fallback until they are migrated to v1.2.
 #[test]
-fn legacy_packages_keep_their_existing_eos_behavior() -> anyhow::Result<()> {
-    let stop = greedy_prefix(1)?[0];
-    let staged = legacy_package_declaring_eos(stop)?;
+fn decoder_without_package_token_facts_ignores_sidecar_eos() -> anyhow::Result<()> {
+    let prefix = greedy_prefix(3)?;
+    assert_eq!(prefix.len(), 3);
+    let staged = package_declaring_eos(&[])?;
+    let path = staged.path().join("inference_metadata.yaml");
+    let mut document: serde_yaml::Value = serde_yaml::from_str(&std::fs::read_to_string(&path)?)?;
+    document.as_mapping_mut().unwrap().remove("package");
+    std::fs::write(path, serde_yaml::to_string(&document)?)?;
+    std::fs::write(
+        staged.path().join("generation_config.json"),
+        serde_json::to_vec(&serde_json::json!({ "eos_token_id": prefix[0] }))?,
+    )?;
     let mut engine = Engine::from_dir(staged.path(), EngineConfig::default())?;
-    let result = engine.generate(request(32))?;
-    assert_eq!(result.finish_reason, FinishReason::EosToken, "{result:?}");
-    assert_eq!(result.token_ids, [stop], "{result:?}");
+    let result = engine.generate(request(3))?;
+    assert_ne!(result.finish_reason, FinishReason::EosToken, "{result:?}");
+    assert_eq!(result.token_ids, prefix, "{result:?}");
     Ok(())
 }
 

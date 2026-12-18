@@ -1677,6 +1677,11 @@ wins over pinned model `config.json`;
 through the pinned tokenizer asset. The producer records provenance rather than
 leaving the runtime to repeat this precedence.
 
+An empty `eos_token_id` list (or absent special-token facts) means there is no
+package default stop token. The runtime does not read generation sidecars or
+guess EOS ids from vocabulary spellings. A tokenizer contract used by a
+`generation_eos` loop must declare a non-empty stop set.
+
 `request.eos_ids`/`request.eos_lengths` are optional request overrides. Their
 runtime roles receive the effective request set: the explicit request set when
 present, otherwise `package.tokenizer.special_tokens.eos_token_id`. They carry

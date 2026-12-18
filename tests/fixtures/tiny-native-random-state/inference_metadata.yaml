@@ -6,6 +6,10 @@
 # with one ONNX component and one runtime-bound token policy.
 model:
   max_sequence_length: 32
+package:
+  tokenizer:
+    special_tokens:
+      eos_token_id: [3]
 pipeline:
   workflow:
     manifest:
