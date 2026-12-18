@@ -31,6 +31,22 @@ enum Stage {
 }
 
 impl Stages {
+    pub(super) fn validate_wordpiece(&self, has_policy: bool) -> Result<()> {
+        let mut starts = self
+            .0
+            .iter()
+            .enumerate()
+            .filter(|(_, stage)| matches!(stage, Stage::GgufWordStart));
+        let valid = match starts.next() {
+            Some((index, _)) => has_policy && index + 1 == self.0.len(),
+            None => !has_policy,
+        };
+        if !valid {
+            return Err("GGUF WordPiece needs both a final GgufWordStart stage and its gguf_wordpiece decoding policy; restore the complete tokenizer document".into());
+        }
+        Ok(())
+    }
+
     pub fn normalizer(doc: &Value) -> Result<Self> {
         let mut steps = Vec::new();
         compile(doc, true, &mut steps)?;

@@ -611,7 +611,43 @@ mod tests {
                 "<▁unk> a<▁x><▁control>"
             );
         }
+        // SEP can be a normal word. It does not become a removable EOS.
+        let mut no_eos = facts.to_vec();
+        no_eos.retain(|(key, _, _)| key != "tokenizer.ggml.eos_token_id");
+        let sep = no_eos
+            .iter_mut()
+            .find(|(key, _, _)| key == "tokenizer.ggml.seperator_token_id")
+            .unwrap();
+        sep.2 = 4u32.to_le_bytes().to_vec();
+        let tokenizer = prepared_from_bytes(
+            &opened_wire::container(&no_eos, &[]),
+            TokenizerArtifactFormat::GgufVocabulary,
+        )
+        .tokenizer;
+        assert_eq!(
+            tokenizer
+                .inner()
+                .token_event_decode_contract()
+                .unwrap()
+                .eos_token_id(),
+            None
+        );
+        assert_eq!(tokenizer.decode(&[1, 4]).unwrap(), "a z");
         let doc: serde_json::Value = serde_json::from_slice(&json).unwrap();
+        for missing in ["gguf_wordpiece", "pre_tokenizer"] {
+            let mut bad = doc.clone();
+            bad.as_object_mut().unwrap().remove(missing);
+            let err = Tokenizer::from_json_bytes(
+                &serde_json::to_vec(&bad).unwrap(),
+                "incomplete WordPiece",
+            )
+            .err()
+            .expect("incomplete WordPiece metadata was accepted");
+            assert!(
+                err.to_string().contains("GgufWordStart"),
+                "{missing}: {err}"
+            );
+        }
         for (key, value) in [
             ("/added_tokens/2/special", serde_json::json!(false)),
             ("/added_tokens/2/id", serde_json::json!(0)),

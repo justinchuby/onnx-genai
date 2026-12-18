@@ -957,10 +957,11 @@ fn load_wordpiece(facts: &Facts<'_>, origin: &str) -> Result<super::LoadedGgufTo
         )));
     }
     let declared = bpe_declared_types(facts, count, true)?;
-    let sep_id = attributes::numeric_id_value(facts.get("tokenizer.ggml.seperator_token_id"))
-        .or_else(|| attributes::numeric_id_value(facts.get("tokenizer.ggml.eos_token_id")))
-        .and_then(|id| usize::try_from(id).ok())
-        .filter(|&id| id < count);
+    // Generation may fall back to SEP as a stopping condition. Only the
+    // actual EOS declaration authorizes removing a terminal token on decode.
+    let eos_id = attributes::optional_id(facts, "tokenizer.ggml.eos_token_id", count)?;
+    let sep_id =
+        attributes::optional_id(facts, "tokenizer.ggml.seperator_token_id", count)?.or(eos_id);
     let cls_id = attributes::optional_id(facts, "tokenizer.ggml.bos_token_id", count)?.or(
         attributes::optional_id(facts, "tokenizer.ggml.cls_token_id", count)?,
     );
@@ -1109,8 +1110,8 @@ fn load_wordpiece(facts: &Facts<'_>, origin: &str) -> Result<super::LoadedGgufTo
             prepend_scheme: crate::TokenEventPrependScheme::Never,
             add_bos: add_bos && cls_id.is_some(),
             bos_token_id: cls_id.map(|id| id as u32),
-            add_eos: flag(facts, "tokenizer.ggml.add_eos_token", false)?,
-            eos_token_id: primary_eos_token_id,
+            add_eos: flag(facts, "tokenizer.ggml.add_eos_token", false)? && eos_id.is_some(),
+            eos_token_id: eos_id.map(|id| id as u32),
             clean_spaces,
         };
         (Value::Null, Some(policy))

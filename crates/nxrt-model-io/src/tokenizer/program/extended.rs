@@ -170,6 +170,7 @@ impl Extended {
         };
         let normalizers = Stages::normalizer(&doc["normalizer"])?;
         let splits = Stages::pre_tokenizer(&doc["piece_normalizer"], &doc["pre_tokenizer"])?;
+        splits.validate_wordpiece(wordpiece_events.is_some())?;
         let mut spec = components();
         for k in ["post_processor", "padding", "truncation"] {
             spec[k] = doc[k].take();
