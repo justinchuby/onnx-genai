@@ -20,6 +20,8 @@ mod packed_projection;
 mod provider;
 #[cfg(target_os = "linux")]
 mod rms_norm;
+#[cfg(target_os = "linux")]
+mod rotary_phase;
 
 #[cfg(target_os = "linux")]
 pub use provider::AmdGpuExecutionProvider;
@@ -36,6 +38,7 @@ pub fn is_stateless_kernel(kernel: &dyn nxrt_ep_api::Kernel) -> bool {
         || kernel.as_any().is::<packed_get_rows::GetRows>()
         || kernel.as_any().is::<attention::Attention>()
         || kernel.as_any().is::<rms_norm::RmsNorm>()
+        || kernel.as_any().is::<rotary_phase::RotaryPhase>()
 }
 
 #[cfg(target_os = "linux")]
