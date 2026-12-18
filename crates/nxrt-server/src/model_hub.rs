@@ -287,23 +287,7 @@ impl DownloadPlan {
         let Some(old_artifacts) = old.artifacts() else {
             anyhow::bail!("cannot augment an executable package with GGUF artifacts")
         };
-        ensure!(
-            new_artifacts.primary == old_artifacts.primary,
-            "GGUF augmentation changed the primary files for '{}'; delete the old artifact set before selecting another primary",
-            self.model.id()
-        );
-        for sidecar in &old_artifacts.sidecars {
-            if !new_artifacts
-                .sidecars
-                .iter()
-                .any(|s| s.kind == sidecar.kind)
-            {
-                new_artifacts.sidecars.push(sidecar.clone());
-            }
-        }
-        new_artifacts
-            .resolved_sidecars
-            .extend(old_artifacts.resolved_sidecars.iter().copied());
+        new_artifacts.retain_previous_companions(old_artifacts, self.model.id())?;
         for file in &old.files {
             if !self.files.iter().any(|f| f.name == file.name) {
                 self.files.push(file.clone());
@@ -323,32 +307,11 @@ impl DownloadPlan {
         let old_roles = old
             .artifacts()
             .context("sidecar cleanup source has no GGUF artifact roles")?;
-        ensure!(
-            new.primary == old_roles.primary
-                && new
-                    .sidecars
-                    .iter()
-                    .all(|role| old_roles.sidecars.contains(role))
-                && new
-                    .resolved_sidecars
-                    .is_subset(&old_roles.resolved_sidecars),
-            "GGUF cleanup may only remove complete sidecar roles and coverage; preserve every primary and its exact immutable metadata"
-        );
+        new.validate_companion_shrink(old_roles)?;
         ensure!(
             self.files.iter().all(|file| old.files.contains(file)),
             "GGUF cleanup changed retained file size/hash metadata; preserve immutable source facts"
         );
-        for removed in old_roles
-            .sidecars
-            .iter()
-            .filter(|role| !new.sidecars.contains(role))
-        {
-            ensure!(
-                !new.resolved_sidecars.contains(&removed.kind),
-                "GGUF cleanup left stale coverage for removed sidecar {:?}; invalidate it before publication",
-                removed.kind
-            );
-        }
         Ok(())
     }
     pub(crate) fn remove_sidecar_files(
@@ -361,19 +324,7 @@ impl DownloadPlan {
         else {
             anyhow::bail!("sidecar deletion requires cache-only file artifact roles")
         };
-        ensure!(
-            !artifacts.primary.iter().any(|name| removed.contains(name)),
-            "sidecar deletion would remove primary GGUF files for '{}'; delete the model instead",
-            self.model.id()
-        );
-        for sidecar in &artifacts.sidecars {
-            if sidecar.files.iter().any(|name| removed.contains(name)) {
-                artifacts.resolved_sidecars.remove(&sidecar.kind);
-            }
-        }
-        artifacts
-            .sidecars
-            .retain(|s| !s.files.iter().any(|name| removed.contains(name)));
+        artifacts.remove_companions_touching(removed, self.model.id())?;
         let retained = artifacts.names();
         self.files.retain(|f| retained.contains(f.name.as_str()));
         if self.files.is_empty() {

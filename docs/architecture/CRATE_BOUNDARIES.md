@@ -23,7 +23,9 @@ refactors tracked in [#3684](https://github.com/justinchuby/nxrt/issues/3684).
   PEFT adapter factors. The pipeline binds those normalized factors to graph
   targets and retains their memory leases. HTTP cache code owns access to
   cached files. Model I/O selects GGUF roles and complete shard groups from
-  an admitted catalog, and verifies headers when the cache opens its files.
+  an admitted catalog, verifies headers when the cache opens its files, and
+  validates changes to complete companion roles. The cache owns immutable
+  source identity, file byte/hash checks, and durable publication.
   Serving owns eviction and uses a coarse Model I/O byte estimate of the
   selected primary source, not a resident-memory measurement.
 - EP contracts describe inputs, supported graph regions, resource ownership and
