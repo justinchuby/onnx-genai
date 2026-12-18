@@ -42,6 +42,8 @@ Qwen2A audio remains unsupported because its stem, stride-2 average pooling,
 and matching feature counts are not lowered. The vision selection does not
 bypass windowed-projector admission checks. Combined companions must bind
 audio projector weights through `mm.a.*`; unscoped `mm.*` belongs to vision.
+Audio-only companions may use scoped and legacy unscoped names for distinct
+projector slots, but duplicate aliases for the same slot are rejected.
 
 ## Resources
 

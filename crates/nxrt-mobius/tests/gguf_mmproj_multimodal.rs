@@ -1259,7 +1259,37 @@ fn audio_mmproj_families_execute_on_native_cpu() {
         b.add_f32("mm.a.1.weight", &[proj, h], 80, 0.35);
         b.add_ones("mm.a.1.bias", &[proj]);
         b.add_f32("mm.a.2.weight", &[proj, proj], 81, 0.35);
-        run_audio_case("higgs_audio", &b, n_mel, 12, proj);
+        let scoped = run_audio_case("higgs_audio", &b, n_mel, 12, proj);
+        let downsample_aliases = b
+            .tensors
+            .iter_mut()
+            .filter(|(key, _, _, _)| key.starts_with("mm.a.downsample_conv."))
+            .map(|tensor| {
+                let scoped = tensor.clone();
+                tensor.0 = tensor.0.replacen("mm.a.", "mm.", 1);
+                scoped
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(downsample_aliases.len(), 2);
+        let mixed = run_audio_case("higgs_audio_mixed_aliases", &b, n_mel, 12, proj);
+        assert_eq!(
+            mixed, scoped,
+            "distinct audio slots may mix legacy and scoped names"
+        );
+
+        b.tensors.extend(downsample_aliases);
+        let dir = tempfile::tempdir().unwrap();
+        let (policy, opened) = b.build_source(dir.path(), "higgs_duplicate_downsample.gguf");
+        let source = opened.admit_and_map(policy, || Ok(())).unwrap();
+        let index = source.gguf_index().unwrap();
+        let Err(error) = audio_mmproj::build(&index, opts()) else {
+            panic!("two aliases for the same downsample slot must be rejected");
+        };
+        let error = error.to_string();
+        assert!(
+            error.contains("mm.downsample_conv.") && error.contains("not declared"),
+            "{error}"
+        );
     }
 
     // 6. MeraLion (Whisper Conv1D + stack_factor=2 + LN + linear0(SiLU) + gate_up(GLU) + linear2)

@@ -440,20 +440,10 @@ pub fn resolve(i: &GgufIndex<'_>, options: BuildOptions) -> Result<ResolvedAudio
 
     let is_scoped_projector = |name: &str| name.starts_with("mm.a.");
     let is_unscoped_projector = |name: &str| name.starts_with("mm.") && !is_scoped_projector(name);
-    let has_scoped_projector = i.tensors.keys().any(|name| is_scoped_projector(name));
-    if has_vision && !has_scoped_projector {
+    if has_vision && !i.tensors.keys().any(|name| is_scoped_projector(name)) {
         return Err(bad(
             "mm.a.*",
             "a combined vision/audio companion requires audio-scoped projector weights; unscoped mm.* weights belong to vision. Use the complete scoped companion",
-        ));
-    }
-    if !has_vision
-        && has_scoped_projector
-        && i.tensors.keys().any(|name| is_unscoped_projector(name))
-    {
-        return Err(bad(
-            "mm.a.*",
-            "audio-only companion mixes scoped and unscoped projector weights; use one unambiguous audio projector inventory",
         ));
     }
     let mut tensors = BTreeMap::new();
