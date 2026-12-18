@@ -37,6 +37,12 @@ Execution Providers (see [`RULES.md`](../../RULES.md) §2 and
    private `pkg.nxrt._private` kernels so throughput and latency match or
    exceed legacy `com.microsoft` paths.
 
+   Standalone CUDA recovers biased GELU and GEMM epilogues in
+   `pkg.nxrt._private.cuda`. The ORT plugin still uses the corresponding
+   `com.microsoft` operators inside its compile rewrite, which requires an
+   advertised descriptor and shape plan. The private operators are not
+   advertised by the plugin.
+
 4. **Phased retirement of legacy EP-side `com.microsoft` kernels.**
    Existing EP kernels for non-trivial contrib ops (`MatMulNBits`,
    `GroupQueryAttention`, `PagedAttention`, `QMoE`, `SkipLayerNormalization`,

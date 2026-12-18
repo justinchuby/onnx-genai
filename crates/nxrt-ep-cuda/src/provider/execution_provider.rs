@@ -1,4 +1,13 @@
 use super::*;
+use crate::{CUDA_DOMAIN, optimizer::CudaRewriteTarget};
+
+fn is_private_epilogue(node: &Node) -> bool {
+    node.domain() == CUDA_DOMAIN
+        && matches!(
+            node.op_type.as_str(),
+            "BiasGelu" | "FastGelu" | "FusedMatMulBias" | "FusedGemm"
+        )
+}
 
 fn specialized_opset(node: &Node) -> u64 {
     if node.domain().is_empty() { 29 } else { 1 }
@@ -496,7 +505,7 @@ impl ExecutionProvider for CudaExecutionProvider {
             return KernelMatch::unsupported(reason);
         }
         if matches!(op.op_type.as_str(), "FusedMatMulBias" | "FusedGemm")
-            && op.domain() == "com.microsoft"
+            && matches!(op.domain(), "com.microsoft" | CUDA_DOMAIN)
             && let Some(reason) = crate::kernels::fused_gemm::unsupported_reason(op, shapes)
         {
             return KernelMatch::unsupported(reason);
@@ -896,6 +905,60 @@ impl ExecutionProvider for CudaExecutionProvider {
         self.create_registered_kernel(op, shapes, opset)
     }
 
+    fn claim_graph(&self, graph: &Graph) -> Result<Vec<NodeId>> {
+        if matches!(
+            self.conv_transpose_contract,
+            ConvTransposeContract::OrtPlugin
+        ) {
+            return Ok(Vec::new());
+        }
+        // Only unresolved outputs need the graph-kernel shape hook. Static
+        // outputs keep the ordinary per-op dispatch and workspace policy.
+        Ok(graph
+            .nodes()
+            .iter()
+            .filter_map(|(id, node)| {
+                if !is_private_epilogue(node)
+                    || node.output_values().all(|value| {
+                        graph
+                            .value(value)
+                            .tensor_shape()
+                            .is_some_and(|shape| shape.iter().all(|dim| dim.is_static()))
+                    })
+                {
+                    return None;
+                }
+                let opset = graph.effective_opset(node)?;
+                let (shapes, dtypes): (Vec<_>, Vec<_>) = node
+                    .input_values()
+                    .map(|id| {
+                        let value = graph.value(id);
+                        (value.shape().to_vec(), value.dtype())
+                    })
+                    .unzip();
+                self.supports_op(node, opset, &shapes, &dtypes, &[])
+                    .is_supported()
+                    .then_some(id)
+            })
+            .collect())
+    }
+
+    fn get_graph_kernel(
+        &self,
+        request: nxrt_ep_api::GraphKernelRequest<'_>,
+        shapes: &[Vec<usize>],
+        opset: u64,
+    ) -> Result<Box<dyn Kernel>> {
+        if !is_private_epilogue(request.node) {
+            return Err(EpError::NoEpForOp {
+                domain: request.node.domain().to_owned(),
+                op_type: request.node.op_type.clone(),
+                opset,
+            });
+        }
+        self.get_kernel(request.node, shapes, opset)
+    }
+
     fn get_kernel_for_executor(
         &self,
         provider: ExecutorArtifactProviderId,
@@ -936,15 +999,12 @@ impl ExecutionProvider for CudaExecutionProvider {
 
     fn custom_passes(&self) -> Vec<Box<dyn nxrt_ir::graph_rewrite::OptimizationPass>> {
         let caps = self.runtime.capabilities();
-        let silu_fusion = match self.conv_transpose_contract {
-            ConvTransposeContract::Standalone => crate::optimizer::CudaSiluFusion::Standalone,
-            ConvTransposeContract::OrtPlugin => crate::optimizer::CudaSiluFusion::OrtPlugin,
+        let target = match self.conv_transpose_contract {
+            ConvTransposeContract::Standalone => CudaRewriteTarget::Standalone,
+            ConvTransposeContract::OrtPlugin => CudaRewriteTarget::OrtPlugin,
         };
-        let mut passes = cuda_optimization_passes(
-            Some(caps),
-            self.packed_arithmetic_policy().cloned(),
-            silu_fusion,
-        );
+        let mut passes =
+            cuda_optimization_passes(Some(caps), self.packed_arithmetic_policy().cloned(), target);
         if let Err(message) = &self.packed_arithmetic {
             passes.insert(
                 0,
