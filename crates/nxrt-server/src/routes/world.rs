@@ -22,15 +22,14 @@ use image::ImageFormat;
 use nxrt_engine::{GenerateOptions, GeneratePrompt, GenerateRequest};
 use nxrt_metadata::{PixelValueRange, TensorDimension};
 use nxrt_model_io::DataType;
+use nxrt_preprocess::video::{
+    AudioTrackInput, encode_rgb_image, extract_rgb_frames, float_audio_to_interleaved_i16, mux_mp4,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value as JsonValue, json};
 
 use super::{ApiError, ApiJson, AppState, map_generate_submit_error, now_unix, resolve_model};
 use crate::{
-    mp4_mux::{
-        AudioTrackInput, encode_rgb_image, extract_rgb_frames, float_audio_to_interleaved_i16,
-        mux_mp4,
-    },
     registry::ModelHandle,
     video_jobs::{VideoJobSnapshot, VideoJobStatus},
     world_model::{

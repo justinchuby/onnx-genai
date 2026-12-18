@@ -7,6 +7,7 @@ use image::{DynamicImage, ImageFormat, Rgb, RgbImage};
 use nxrt_engine::{GenerateOptions, GeneratePrompt, GenerateRequest};
 use nxrt_metadata::{PixelValueRange, TensorDimension};
 use nxrt_model_io::DataType;
+use nxrt_preprocess::video::{encode_rgb_image, extract_rgb_frames};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value as JsonValue, json};
 
@@ -599,13 +600,9 @@ async fn execute_with_format(
     match format {
         ImageFormat::Png => encode_png(image, spec.output_value_range),
         other => {
-            let seq = crate::mp4_mux::extract_rgb_frames(
-                &image.values,
-                &image.shape,
-                spec.output_value_range,
-            )
-            .map_err(|error| ApiError::internal(format!("image decoding failed: {error:#}")))?;
-            crate::mp4_mux::encode_rgb_image(seq.width, seq.height, &seq.frames[0], other)
+            let seq = extract_rgb_frames(&image.values, &image.shape, spec.output_value_range)
+                .map_err(|error| ApiError::internal(format!("image decoding failed: {error:#}")))?;
+            encode_rgb_image(seq.width, seq.height, &seq.frames[0], other)
                 .map_err(|error| ApiError::internal(format!("image encoding failed: {error:#}")))
         }
     }

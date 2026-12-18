@@ -51,7 +51,6 @@ mod model_cache;
 mod model_hub;
 mod model_management;
 mod models_config;
-mod mp4_mux;
 mod ping;
 pub use ping::SsePingInterval;
 mod realtime;
