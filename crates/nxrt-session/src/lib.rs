@@ -1573,7 +1573,11 @@ impl SessionBuilder {
             level,
             !ep_context_config.enable,
             opset_conversion,
-            Some(&providers),
+            Some(ConversionProviders {
+                order: &providers,
+                cpu_fallback: self.cpu_fallback_provider.as_deref(),
+                require_cuda: self.runtime_policy.require_cuda,
+            }),
         )?;
 
         let mut providers = providers;
@@ -2051,6 +2055,12 @@ fn parse_embed_mode(key: &str, value: &str) -> Result<u8> {
     }
 }
 
+struct ConversionProviders<'a> {
+    order: &'a ExecutionProviderOrder,
+    cpu_fallback: Option<&'a dyn nxrt_ep_api::ExecutionProvider>,
+    require_cuda: bool,
+}
+
 /// Run the optimizer passes selected by `level`, then re-run shape inference so
 /// any rewritten values get a fully inferred shape/dtype before compile.
 ///
@@ -2062,7 +2072,7 @@ fn optimize_graph(
     level: OptimizationLevel,
     allow_opset_bump: bool,
     conversion: OpsetConversionPolicy,
-    providers: Option<&ExecutionProviderOrder>,
+    providers: Option<ConversionProviders<'_>>,
 ) -> Result<()> {
     if conversion == OpsetConversionPolicy::Strict && level != OptimizationLevel::All {
         return Err(SessionError::OpsetConversion {
@@ -2079,13 +2089,9 @@ fn optimize_graph(
         {
             Ok((candidate, report)) if report.is_success() => {
                 let decline = candidate.as_ref().and_then(|candidate| {
-                    providers.and_then(|providers| {
+                    providers.as_ref().and_then(|providers| {
                         changed_provider_decline(
-                            candidate,
-                            Some(graph),
-                            weights,
-                            &report,
-                            providers,
+                            candidate, graph, weights, &report, providers, conversion,
                         )
                     })
                 });
@@ -2095,7 +2101,7 @@ fn optimize_graph(
                             diagnostics: decline,
                         });
                     }
-                    tracing::warn!(diagnostics = %decline, "retaining source ONNX opset because a changed node is unsupported by the selected providers");
+                    tracing::warn!(diagnostics = %decline, "retaining source ONNX opset after provider validation declined the conversion");
                 } else {
                     if let Some(candidate) = candidate {
                         *graph = candidate;
@@ -2254,11 +2260,29 @@ fn has_standard_nodes(graph: &nxrt_ir::Graph) -> bool {
 
 fn changed_provider_decline(
     graph: &nxrt_ir::Graph,
-    original: Option<&nxrt_ir::Graph>,
+    original: &nxrt_ir::Graph,
     weights: &std::sync::Arc<nxrt_loader::WeightStore>,
     report: &onnx_std::ConvertReport,
-    providers: &ExecutionProviderOrder,
+    providers: &ConversionProviders<'_>,
+    conversion: OpsetConversionPolicy,
 ) -> Option<String> {
+    let order = providers.order;
+    let alternatives_allowed =
+        !providers.require_cuda && !order.primary.requires_exclusive_graph_claim();
+    let additional = if alternatives_allowed {
+        order.additional.as_slice()
+    } else {
+        &[]
+    };
+    let fallback = if alternatives_allowed {
+        providers.cpu_fallback
+    } else {
+        None
+    };
+    let providers = std::iter::once(order.primary.as_ref())
+        .chain(additional.iter().map(AsRef::as_ref))
+        .chain(fallback)
+        .collect::<Vec<_>>();
     let initializers =
         nxrt_executor::WeightStoreInitializerResolver(std::sync::Arc::clone(weights));
     let mut plugin_claims = HashMap::new();
@@ -2304,7 +2328,7 @@ fn changed_provider_decline(
             ));
         };
         if !node.is_default_domain()
-            || (providers.additional.is_empty() && executor::executor_owns_node(node))
+            || (additional.is_empty() && executor::executor_owns_node(node))
         {
             continue;
         }
@@ -2313,36 +2337,46 @@ fn changed_provider_decline(
             .unwrap_or(u64::from(onnx_std::TARGET_OPSET));
         let mut reasons = Vec::new();
         let mut supported = false;
-        for (index, provider) in std::iter::once(&providers.primary)
-            .chain(&providers.additional)
-            .enumerate()
-        {
-            if let Err(reason) = admits(index, provider.as_ref(), scope, node, opset) {
+        for (index, &provider) in providers.iter().enumerate() {
+            if let Err(reason) = admits(index, provider, scope, node, opset) {
                 reasons.push(format!("{}: {reason}", provider.name()));
             } else {
                 supported = true;
-                if !reasons.is_empty()
-                    && let (Some(original), Some(source)) = (original, changed.source_version)
-                    && let Some(old_scope) = changed.resolve_scope(original)
-                    && let Some(old_node) = old_scope.try_node(changed.node_id)
-                    && admits(
-                        0,
-                        providers.primary.as_ref(),
-                        old_scope,
-                        old_node,
-                        u64::from(source),
-                    )
-                    .is_ok()
+                if index > 0
+                    && let Some(source) = changed.source_version
                 {
-                    tracing::warn!(
-                        scope = %changed.scope,
-                        node = %if node.name.is_empty() { node.op_type.clone() } else { node.name.clone() },
-                        source,
-                        target = opset,
-                        primary = %providers.primary.name(),
-                        selected = %provider.name(),
-                        "standard ONNX conversion moved node support from the primary to an additional provider"
-                    );
+                    let Some((old_scope, old_node)) =
+                        changed.resolve_scope(original).and_then(|scope| {
+                            scope.try_node(changed.node_id).map(|node| (scope, node))
+                        })
+                    else {
+                        return Some(format!(
+                            "{}/node #{} ({}) could not be located in the source graph for provider validation; retain the source opset",
+                            changed.scope, changed.node_id.0, changed.op_type
+                        ));
+                    };
+                    if let Some((_, earlier)) =
+                        providers[..index].iter().enumerate().find(|&(rank, &ep)| {
+                            admits(rank, ep, old_scope, old_node, u64::from(source)).is_ok()
+                        })
+                    {
+                        let movement = format!(
+                            "{}/node #{} '{}' ({}) would move from higher-priority provider '{}' at opset {source} to '{}' at opset {opset}: {}",
+                            changed.scope,
+                            node.id().0,
+                            node.name,
+                            node.op_type,
+                            earlier.name(),
+                            provider.name(),
+                            reasons.join("; ")
+                        );
+                        if conversion == OpsetConversionPolicy::Auto {
+                            return Some(format!(
+                                "{movement}; use strict conversion to allow this provider change"
+                            ));
+                        }
+                        tracing::warn!(diagnostics = %movement, "strict ONNX opset conversion changes provider support");
+                    }
                 }
                 break;
             }
@@ -2663,7 +2697,11 @@ impl InferenceSession {
             OptimizationLevel::All,
             true,
             OpsetConversionPolicy::Auto,
-            Some(&providers),
+            Some(ConversionProviders {
+                order: &providers,
+                cpu_fallback: None,
+                require_cuda: false,
+            }),
         )?;
         // No on-disk model: `embed_mode=0` external EPContext blobs resolve
         // relative to the current directory (consistent with the loader's
@@ -2731,7 +2769,11 @@ impl InferenceSession {
             OptimizationLevel::All,
             true,
             OpsetConversionPolicy::Auto,
-            Some(&providers),
+            Some(ConversionProviders {
+                order: &providers,
+                cpu_fallback: fallback.as_deref(),
+                require_cuda: false,
+            }),
         )?;
         Self::from_parts(
             graph,

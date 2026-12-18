@@ -38,7 +38,7 @@ impl ExternalMappingAdmission for Mapping {
 #[derive(Clone, Copy, Debug)]
 enum Mode {
     Baseline,
-    Converted,
+    Optimized,
     Legacy,
 }
 
@@ -225,7 +225,7 @@ fn build(
         );
     }
 
-    if matches!(mode, Mode::Converted | Mode::Legacy) {
+    if matches!(mode, Mode::Optimized | Mode::Legacy) {
         let (proof, report) = onnx_std::VersionConverter::new()
             .convert_graph_candidate(&model.graph, 29)
             .unwrap();
@@ -243,6 +243,11 @@ fn build(
                     .any(|node| node.op_type == "ReduceSum" && node.source_version == Some(12))
             );
             assert!(proof.nodes().values().any(|node| node.op_type == "Flatten"));
+        } else {
+            assert!(
+                proof.is_none(),
+                "the native opset 29 graph needs no conversion"
+            );
         }
     }
     let mut builder = InferenceSession::builder()
@@ -382,13 +387,13 @@ fn gguf_opset29_cpu_end_to_end_prefill_decode_and_legacy_rewrite() {
             chunks,
             Mode::Baseline,
         );
-        let converted = execute(
-            build(&source, policy.clone(), Mode::Converted, None, 0),
+        let optimized = execute(
+            build(&source, policy.clone(), Mode::Optimized, None, 0),
             &fixture.canonical,
             chunks,
-            Mode::Converted,
+            Mode::Optimized,
         );
-        near(&converted, &baseline, "CPU converted vs baseline");
+        near(&optimized, &baseline, "CPU optimized vs baseline");
         let legacy = execute(
             build(&source, policy.clone(), Mode::Legacy, None, 0),
             &fixture.canonical,

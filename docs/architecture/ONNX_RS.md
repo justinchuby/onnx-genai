@@ -1010,8 +1010,9 @@ Rewritten nodes are checked against the selected providers with the graph's
 per-input shapes, types and layouts; automatic mode
 retains the source graph if a rewrite is unsupported, while strict mode reports
 the provider decline. The check also covers compatible nodes whose effective
-opset changed; moving support from the primary to an additional provider emits
-a warning.
+opset changed and includes explicitly configured CPU fallback when allowed.
+If conversion would move a node to a lower-priority provider, `auto` keeps
+the source graph. `strict` allows that change with a warning.
 
 `cargo test -p nxrt-mobius --test opset29_gguf_e2e` runs CPU end-to-end GGUF
 prefill and decode against an independent scalar Qwen decoder, including KV,
