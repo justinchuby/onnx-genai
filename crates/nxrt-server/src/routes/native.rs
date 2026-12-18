@@ -705,7 +705,7 @@ fn prepare(
                 controls.apply(
                     &mut options,
                     &handle.tokenizer,
-                    crate::reasoning_request::BudgetContext::Raw,
+                    nxrt_engine::reasoning::BudgetContext::Raw,
                 )
             })
             .map_err(|error| {
