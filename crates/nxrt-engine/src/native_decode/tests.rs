@@ -669,7 +669,12 @@ fn tiny_decoder_with_exports(last_token_logits: bool, mtp_hidden: bool) -> Infer
 
 #[test]
 fn gguf_mtp_target_requires_prefix_equivalence_in_addition_to_hidden_rows() -> anyhow::Result<()> {
-    let mut decoder = NativeDecodeSession::from_session(tiny_decoder_with_exports(false, true))?;
+    let io = DecoderAbi {
+        hidden_output: Some(super::verify_traces::MTP_HIDDEN_OUTPUT.into()),
+        ..tiny_decoder_io()
+    };
+    let mut decoder =
+        NativeDecodeSession::from_session_with_io(tiny_decoder_with_exports(false, true), &io)?;
     assert!(decoder.has_mtp_hidden_output());
     assert!(!decoder.gguf_mtp_target_is_admitted()?);
     decoder.declare_target_verification(nxrt_metadata::TargetVerification::PrefixEquivalent)?;
