@@ -47,7 +47,9 @@ refactors tracked in [#3684](https://github.com/justinchuby/nxrt/issues/3684).
   uses that compiler with a portable Host leaf for computed compact row indices;
   direct inputs and inline indices require no Host graph executor. Session owns
   provider ordering, mixed execution and the placement policy for ordinary child
-  graphs.
+  graphs. Engine resolves variable state axes from declared recurrence and passes
+  neutral boundary extent facts to Session. Capture combines these additive
+  facts with structural inference and retains the conservative opaque fallback.
   The [Cargo dependency check](../../.github/scripts/workspace_test_packages.py)
   rejects inverted and peer-provider production dependencies while allowing
   independent test fixtures.

@@ -4113,6 +4113,35 @@ fn generic_declared_present_kv_output_is_collected_as_growing() {
 }
 
 #[test]
+fn explicitly_varying_extent_guards_opaque_ports_without_legacy_names() {
+    let mut graph = Graph::new();
+    let width = graph.intern_symbol("width");
+    let input = graph.create_named_value(
+        "state_buffer",
+        DataType::Float32,
+        vec![Dim::Static(2), Dim::Symbolic(width)],
+    );
+    graph.add_input(input);
+    let output = graph.create_named_value(
+        "result",
+        DataType::Float32,
+        vec![Dim::Static(2), Dim::Symbolic(width)],
+    );
+    let reader = Node::new(NodeId(0), "Identity", vec![Some(input)], vec![output]);
+    let before = compute_capture_growing_symbols(&graph);
+    assert!(node_capture_seq_independent(&graph, &reader, &before));
+
+    graph.declare_varying_extent(width);
+    let after = compute_capture_growing_symbols(&graph);
+    assert!(after.contains(&width));
+    assert!(!node_capture_seq_independent(&graph, &reader, &after));
+    assert!(
+        !compute_capture_growing_symbols_excluding(&graph, &HashSet::from([width]))
+            .contains(&width)
+    );
+}
+
+#[test]
 fn logical_boundary_append_marks_its_axis_without_cache_names_or_rank_four() {
     for (legacy_names, appended_extent) in [(false, 1), (false, 0), (true, 1), (true, 0)] {
         let mut graph = Graph::new();

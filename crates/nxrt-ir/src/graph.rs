@@ -72,6 +72,9 @@ pub struct Graph {
     /// conservative consumer (the capture classifier) treats these as
     /// disqualifying (eager), never as constant/pinned.
     pub symbol_opaque: Vec<SymbolId>,
+    /// Boundary symbols the caller declares can vary across invocations.
+    /// Runtime-only shape facts, not serialized ONNX semantics.
+    varying_extent_symbols: HashSet<SymbolId>,
     /// The floor id at/above which every symbol was minted by shape inference
     /// (an anonymous/derived/data-dependent symbol); ids below it are
     /// graph-declared roots (`batch`, `seq`, KV length, heads, …). Set by
@@ -224,6 +227,17 @@ impl ModelFunction {
 /// means every consumer agrees on which versions are usable, rather than each
 /// discovering its own limit when converting to a narrower integer.
 impl Graph {
+    /// Record a symbolic extent that can vary between invocations. Callers
+    /// resolve these symbols from declared boundary axes before compilation.
+    pub fn declare_varying_extent(&mut self, symbol: SymbolId) {
+        self.varying_extent_symbols.insert(symbol);
+    }
+
+    /// Explicit varying extents, independent of value names and op patterns.
+    pub fn varying_extent_symbols(&self) -> impl Iterator<Item = SymbolId> + '_ {
+        self.varying_extent_symbols.iter().copied()
+    }
+
     /// An empty graph.
     pub fn new() -> Self {
         Self::default()
