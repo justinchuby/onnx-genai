@@ -8,7 +8,7 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use nxrt_ir::{DataType, Dim, Graph};
-use nxrt_session::{DevicePreference, Tensor};
+use nxrt_session::{DevicePreference, InferenceSession, Tensor};
 use onnx_torch_importer::{ImportOptions, MetadataPolicy, Pt2Archive, import_pt2};
 
 #[derive(Parser)]
@@ -216,20 +216,19 @@ fn run_cli(cli: Cli) -> std::result::Result<(), String> {
                 ..ImportOptions::default()
             };
             let imported = import_pt2(&archive, &opts).map_err(|e| e.to_string())?;
-            let user_inputs = imported.signature.user_inputs.clone();
-            let user_outputs = imported.signature.user_outputs.clone();
-            let stateful_io = imported.stateful_io.clone();
+            let user_outputs = &imported.signature.user_outputs;
+            let stateful_io = &imported.stateful_io;
 
             // Build synthetic user input tensors using static shapes and --dim overrides.
             let mut input_tensors: Vec<(String, Tensor)> = Vec::new();
-            for port in &user_inputs {
+            for port in &imported.signature.user_inputs {
                 let concrete = resolve_concrete_shape(&imported.graph, &port.shape, &dim_map)?;
                 let tensor = make_filled_tensor(port.dtype, &concrete, fill)?;
                 input_tensors.push((port.name.clone(), tensor));
             }
 
-            let mut session = imported
-                .into_session_builder()
+            let mut session = InferenceSession::builder()
+                .model_graph(imported.graph, imported.weights)
                 .device(DevicePreference::Cpu)
                 .build()
                 .map_err(|e| format!("failed to build InferenceSession: {e}"))?;
@@ -241,7 +240,7 @@ fn run_cli(cli: Cli) -> std::result::Result<(), String> {
                     input_tensors.iter().map(|(n, t)| (n.as_str(), t)).collect();
                 // On step 0, omit state inputs that have ONNX IR >= 4 overridable initializers
                 // so the session restores their default initial tensors automatically!
-                for st in &stateful_io {
+                for st in stateful_io {
                     if let Some(prev) = carried_state.get(&st.input_name) {
                         feed.push((st.input_name.as_str(), prev));
                     }

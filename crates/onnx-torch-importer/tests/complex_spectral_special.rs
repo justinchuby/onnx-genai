@@ -15,11 +15,13 @@
 //!   `diff`, `gradient`, `trapezoid`)
 //! - Zero-copy memory-mapped weight loading for uncompressed (`STORED`) `.pt2` archives on disk
 
+mod common;
+
 use std::io::{Cursor, Write};
 
+use common::native_cpu_session;
 use nxrt_ir::{DataType, WeightRef};
-#[cfg(feature = "session")]
-use nxrt_session::{DevicePreference, Tensor};
+use nxrt_session::Tensor;
 use onnx_torch_importer::{ImportOptions, import_pt2, import_pt2_bytes};
 use serde_json::{Value, json};
 use zip::ZipWriter;
@@ -183,7 +185,6 @@ fn f32_bytes_le(vals: &[f32]) -> Vec<u8> {
     out
 }
 
-#[cfg(feature = "session")]
 fn t_f64(shape: &[usize], vals: &[f64]) -> Tensor {
     let mut bytes = Vec::with_capacity(vals.len() * 8);
     for &v in vals {
@@ -192,7 +193,6 @@ fn t_f64(shape: &[usize], vals: &[f64]) -> Tensor {
     Tensor::from_raw(DataType::Float64, shape.to_vec(), &bytes).unwrap()
 }
 
-#[cfg(feature = "session")]
 fn t_i32(shape: &[usize], vals: &[i32]) -> Tensor {
     let mut bytes = Vec::with_capacity(vals.len() * 4);
     for &v in vals {
@@ -201,7 +201,6 @@ fn t_i32(shape: &[usize], vals: &[i32]) -> Tensor {
     Tensor::from_raw(DataType::Int32, shape.to_vec(), &bytes).unwrap()
 }
 
-#[cfg(feature = "session")]
 fn read_f64_vec(t: &Tensor) -> Vec<f64> {
     t.as_bytes()
         .chunks_exact(8)
@@ -209,18 +208,12 @@ fn read_f64_vec(t: &Tensor) -> Vec<f64> {
         .collect()
 }
 
-#[cfg(feature = "session")]
 fn run_cpu(bytes: &[u8], feeds: &[(&str, &Tensor)]) -> Vec<Tensor> {
     let prog = import_pt2_bytes(bytes, &ImportOptions::default()).unwrap();
-    let mut session = prog
-        .into_session_builder()
-        .device(DevicePreference::Cpu)
-        .build()
-        .unwrap();
+    let mut session = native_cpu_session(prog);
     session.run(feeds).unwrap()
 }
 
-#[cfg(feature = "session")]
 fn assert_close(actual: &[f32], expected: &[f32], tol: f32) {
     assert_eq!(
         actual.len(),
@@ -320,7 +313,6 @@ fn complex_ops_lower_and_preserve_packed_lane() {
     let prog = import_pt2_bytes(&bytes, &ImportOptions::default()).unwrap();
     assert_eq!(prog.signature.user_outputs[0].dtype, DataType::Float32);
 
-    #[cfg(feature = "session")]
     {
         // re = [[1, 2, 0], [0, 1, 2]], im = [[1, 0, 1], [1, 1, 0]], r = ones
         let re = Tensor::from_f32(&[2, 3], &[1.0, 2.0, 0.0, 0.0, 1.0, 2.0]).unwrap();
@@ -347,7 +339,6 @@ fn complex_ops_lower_and_preserve_packed_lane() {
     }
 }
 
-#[cfg(feature = "session")]
 #[test]
 fn complex_math_div_exp_log_sqrt_matmul_execute_on_cpu() {
     let nodes = json!([
@@ -519,7 +510,6 @@ fn fft_rfft_irfft_and_windows_emit_native_opset29_ops() {
     );
     assert!(has_op(&prog.graph, "BlackmanWindow"));
 
-    #[cfg(feature = "session")]
     {
         let signal: Vec<f32> = (0..16).map(|i| (i as f32 * 0.37).sin()).collect();
         let x = Tensor::from_f32(&[2, 8], &signal).unwrap();
@@ -562,7 +552,6 @@ fn stft_emits_native_stft_op_and_executes() {
     let prog = import_pt2_bytes(&bytes, &ImportOptions::default()).unwrap();
     assert!(has_op(&prog.graph, "STFT"));
 
-    #[cfg(feature = "session")]
     {
         let x = Tensor::from_f32(&[1, 8], &[1.0; 8]).unwrap();
         let outs = run_cpu(&bytes, &[("x", &x)]);
@@ -683,7 +672,6 @@ fn special_functions_match_reference_values() {
     let prog = import_pt2_bytes(&bytes, &ImportOptions::default()).unwrap();
     assert!(has_op(&prog.graph, "Erf"));
 
-    #[cfg(feature = "session")]
     {
         let x = Tensor::from_f32(&[3], &[0.0, 1.0, 2.0]).unwrap();
         let p = Tensor::from_f32(&[3], &[0.25, 0.5, 0.75]).unwrap();
@@ -763,7 +751,6 @@ fn onnx_symbolic_passthrough_decodes_attrs_and_executes() {
     let prog = import_pt2_bytes(&bytes, &ImportOptions::default()).unwrap();
     assert!(has_op(&prog.graph, "Elu"));
 
-    #[cfg(feature = "session")]
     {
         let x = Tensor::from_f32(&[3], &[-1.0, 0.0, 2.0]).unwrap();
         let outs = run_cpu(&bytes, &[("x", &x)]);
@@ -905,7 +892,6 @@ fn linalg_std_and_core_gaps_execute_accurately() {
     assert!(has_op(&prog.graph, "Einsum"));
     assert!(has_op(&prog.graph, "ReduceL2"));
 
-    #[cfg(feature = "session")]
     {
         // m = [[1, 2], [3, 4]] -> det = -2, ||m||_2 = sqrt(30)
         let m = Tensor::from_f32(&[2, 2], &[1.0, 2.0, 3.0, 4.0]).unwrap();
@@ -1134,24 +1120,17 @@ fn zero_copy_mmap_weights_for_stored_on_disk_pt2_and_inline_fallbacks() {
     );
 
     // 5. Execute the zero-copy mmap model directly on CPU InferenceSession AND roundtrip write_onnx!
-    #[cfg(feature = "session")]
     {
         let onnx_path = dir_path.join("roundtrip.onnx");
         imported_stored.write_onnx(&onnx_path).unwrap();
         assert!(onnx_path.exists());
 
-        let mut session = imported_stored
-            .into_session_builder()
-            .device(DevicePreference::Cpu)
-            .build()
-            .unwrap();
+        let mut session = native_cpu_session(imported_stored);
         let x = Tensor::from_f32(&[4], &[10.0, 20.0, 30.0, 40.0]).unwrap();
         let outs = session.run(&[("x", &x)]).unwrap();
         assert_close(&outs[0].to_vec_f32(), &[11.5, 17.75, 33.0, 44.75], 1e-5);
         drop(session);
     }
-    #[cfg(not(feature = "session"))]
-    drop(imported_stored);
 
     let _ = std::fs::remove_dir_all(&dir_path);
 }
@@ -1255,7 +1234,6 @@ fn symbolic_domain_normalization_opset29_preservation_and_conflicts() {
     assert!(err.to_string().contains("conflicting"));
 }
 
-#[cfg(feature = "session")]
 #[test]
 fn complex_div_sqrt_log_atan2_movement_and_promotion() {
     // ScalarType: Float=7, Double=8, ComplexFloat=10, ComplexDouble=11
@@ -1435,7 +1413,6 @@ fn complex_div_sqrt_log_atan2_movement_and_promotion() {
     assert_eq!(read_f64_vec(&outs[7]), vec![16.0, 20.0]);
 }
 
-#[cfg(feature = "session")]
 #[test]
 fn complex_symbolic_split_and_fft_stft_window_edge_cases() {
     // 1. Complex symbolic `split(split_size=6)` on runtime length 10 -> [6, 4] (NOT [5, 5]).
@@ -1599,11 +1576,7 @@ fn complex_symbolic_split_and_fft_stft_window_edge_cases() {
         ..ImportOptions::default()
     };
     let prog = import_pt2_bytes(&bytes, &no_opt).unwrap();
-    let mut sess = prog
-        .into_session_builder()
-        .device(DevicePreference::Cpu)
-        .build()
-        .unwrap();
+    let mut sess = native_cpu_session(prog);
     let mat_vals = [1.0f32, 2.0, -1.0, 0.5, 3.0, -2.0, 0.25, 1.5];
     let mat = Tensor::from_f32(&[2, 4], &mat_vals).unwrap();
     let sig = Tensor::from_f32(&[1, 6], &[1.0; 6]).unwrap();
@@ -1632,7 +1605,6 @@ fn complex_symbolic_split_and_fft_stft_window_edge_cases() {
     assert_close(&outs[5].to_vec_f32(), &[1.0], 1e-6);
 }
 
-#[cfg(feature = "session")]
 #[test]
 fn special_xlogy_nan_large_gammainc_small_ndtri_k_and_negative_zeta() {
     let nodes = json!([
@@ -1933,7 +1905,6 @@ fn linalg_std_and_core_edge_cases() {
     );
     let _ = import_pt2_bytes(&exec_bytes, &ImportOptions::default()).unwrap();
 
-    #[cfg(feature = "session")]
     {
         let m = Tensor::from_f32(&[2, 2], &[3.0, 4.0, 0.0, 0.0]).unwrap();
         let min_sub = f32::from_bits(1); // 2^-149
@@ -2084,7 +2055,6 @@ fn ldexp_fp16_hamming_int64_gradient_bessel_k_and_negative_zeta() {
     // Verify Hurwitz zeta computes dynamic Ceil trip count rather than a fixed cap.
     assert!(has_op(&prog.graph, "Ceil"));
 
-    #[cfg(feature = "session")]
     {
         let ld_x = Tensor::from_f32(&[2], &[1.0, 0.5]).unwrap();
         let ld_e = Tensor::from_f32(&[2], &[0.5, 128.0]).unwrap();
@@ -2205,7 +2175,6 @@ fn float64_hamming_window_custom_non_f32_alpha_and_default_native() {
         n.op_type == "HammingWindow" && n.attr("alpha").is_none() && n.attr("beta").is_none()
     }));
 
-    #[cfg(feature = "session")]
     {
         let outs = run_cpu(&bytes, &[]);
         let huge = read_f64_vec(&outs[0]);

@@ -2531,18 +2531,22 @@ dependencies = [
  "libc",
  "nix 0.31.3",
  "nxrt-engine",
+ "nxrt-ir",
  "nxrt-kv",
  "nxrt-metadata",
  "nxrt-model-io",
  "nxrt-ort",
  "nxrt-preprocess",
  "nxrt-server",
+ "nxrt-session",
+ "onnx-torch-importer",
  "pyo3",
  "serde_json",
  "tempfile",
  "tokio",
  "tracing-subscriber",
  "unicode-width 0.2.3",
+ "zip",
 ]
 
 [[package]]
@@ -3602,7 +3606,6 @@ dependencies = [
 name = "onnx-torch-importer"
 version = "0.1.0-dev.8"
 dependencies = [
- "clap",
  "flate2",
  "half",
  "nxrt-ir",
