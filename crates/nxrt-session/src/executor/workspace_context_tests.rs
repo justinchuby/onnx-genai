@@ -526,20 +526,86 @@ fn check_live_context(
 #[test]
 fn cpu_three_node_runs_share_one_checkout_and_warm_calls_keep_the_original_grant() {
     use nxrt_ir::TensorData;
-    use nxrt_memory_api::DeviceKey;
+    use nxrt_memory_api::{DeviceKey, MemoryError};
     use nxrt_memory_governor::{
-        HolderId, HostWorkspacePool, LeaseLedger, LedgerGovernor, ProcessMemoryManager,
+        HolderId, HostWorkspacePool, LeaseAccounting, LeaseLedger, LedgerGovernor, MemoryAuthorityId,
+        MemoryLease, PressureRegistry, ProcessMemoryManager,
     };
+    use std::sync::atomic::AtomicU64;
+
+    #[derive(Clone, Debug)]
+    struct WeightCharges {
+        books: Arc<WorkspaceAccounting>,
+        bytes: Arc<AtomicU64>,
+    }
+
+    impl LeaseAccounting for WeightCharges {
+        fn authority_id(&self) -> Option<MemoryAuthorityId> {
+            Some(self.books.inner.authority_id(Tier::Host))
+        }
+
+        fn try_claim(
+            &self,
+            tier: Tier,
+            bytes: u64,
+            role: MemoryRole,
+        ) -> std::result::Result<(), MemoryError> {
+            assert_eq!(tier, Tier::Host);
+            assert_eq!(role, MemoryRole::Weights);
+            self.books.try_claim(tier, bytes, role)?;
+            self.bytes.fetch_add(bytes, Ordering::Relaxed);
+            Ok(())
+        }
+
+        fn release(&self, tier: Tier, bytes: u64) {
+            assert_eq!(tier, Tier::Host);
+            assert!(self.bytes.fetch_sub(bytes, Ordering::Relaxed) >= bytes);
+            self.books.release(tier, bytes);
+        }
+    }
+
+    impl MemoryGovernor for WeightCharges {
+        fn authority_id(&self, tier: Tier) -> MemoryAuthorityId {
+            self.books.inner.authority_id(tier)
+        }
+
+        fn pressure_registry(&self, tier: Tier) -> Option<PressureRegistry> {
+            self.books.inner.pressure_registry(tier)
+        }
+
+        fn reserve(
+            &self,
+            tier: Tier,
+            bytes: u64,
+            role: MemoryRole,
+            holder: HolderId,
+        ) -> std::result::Result<MemoryLease, MemoryError> {
+            self.try_claim(tier, bytes, role)?;
+            Ok(MemoryLease::new(tier, bytes, role, holder, Arc::new(self.clone())))
+        }
+
+        fn available(&self, tier: Tier) -> u64 {
+            self.books.inner.available(tier)
+        }
+
+        fn used(&self, tier: Tier) -> u64 {
+            self.books.inner.used(tier)
+        }
+    }
+
     let books = Arc::new(WorkspaceCountingAuthority(Arc::new(WorkspaceAccounting {
         inner: LedgerGovernor::new(LeaseLedger::new_for_device(DeviceKey::HOST, 0, 8192, 0)),
         claims: AtomicUsize::new(0),
         returns: AtomicUsize::new(0),
     })));
+    let weights = WeightCharges {
+        books: Arc::clone(&books.0),
+        bytes: Arc::new(AtomicU64::new(0)),
+    };
     let manager = ProcessMemoryManager::new().unwrap();
     let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
     let resources = nxrt_ep_cpu::CpuMemoryResources::new(
-        nxrt_ep_cpu::DerivedWeightMemory::governed(books.as_ref(), HolderId::new(19))
-            .unwrap(),
+        nxrt_ep_cpu::DerivedWeightMemory::governed(&weights, HolderId::new(19)).unwrap(),
         Default::default(),
     )
     .unwrap()
@@ -625,10 +691,9 @@ fn cpu_three_node_runs_share_one_checkout_and_warm_calls_keep_the_original_grant
     assert!(physical_bytes > 0);
     // The same authority also funds derived weights kept by the compiled
     // kernels. Trimming the pool should release only the workspace backing.
-    let first_total = books.used(Tier::Host);
-    let retained_bytes = first_total
-        .checked_sub(physical_bytes)
-        .expect("Host authority includes the checkout's physical bytes");
+    let retained_bytes = weights.bytes.load(Ordering::Relaxed);
+    assert!(retained_bytes > 0, "the Q8_0 fixture must retain funded derived weights");
+    assert_eq!(books.used(Tier::Host), physical_bytes + retained_bytes);
     let issuer = books.callbacks();
     for iteration in 1..=64 {
         run(&mut executor);
@@ -654,6 +719,7 @@ fn cpu_three_node_runs_share_one_checkout_and_warm_calls_keep_the_original_grant
     // rather than hidden in an executor lane with an invented capability.
     pool.trim_idle(u64::MAX).unwrap();
     assert_eq!(books.used(Tier::Host), retained_bytes);
+    assert_eq!(weights.bytes.load(Ordering::Relaxed), retained_bytes);
     assert!(manager.snapshot().unwrap().allocations.is_empty());
     let after_trim = books.callbacks();
     assert!(after_trim.1 > issuer.1);
@@ -668,8 +734,10 @@ fn cpu_three_node_runs_share_one_checkout_and_warm_calls_keep_the_original_grant
     let second = manager.snapshot().unwrap().allocations;
     assert_eq!(second.len(), 1);
     assert_ne!(second[0].identity, first[0].identity);
-    assert_eq!(books.used(Tier::Host), first_total);
+    assert_eq!(books.used(Tier::Host), physical_bytes + retained_bytes);
+    assert_eq!(weights.bytes.load(Ordering::Relaxed), retained_bytes);
     drop(executor);
+    assert_eq!(weights.bytes.load(Ordering::Relaxed), 0);
     assert_eq!(books.used(Tier::Host), physical_bytes);
     pool.trim_idle(u64::MAX).unwrap();
     assert_eq!(books.used(Tier::Host), 0);
