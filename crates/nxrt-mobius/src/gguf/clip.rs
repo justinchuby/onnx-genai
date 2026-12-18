@@ -9,7 +9,7 @@ use crate::{
     MobiusError, Result,
     builder::Limits,
     component::{LinearWeights, TensorBinding},
-    gguf::{mmproj::SUPPORTED_VISION_PROJECTORS, package_functions},
+    gguf::{mmproj::ProjectorRole, package_functions},
     models::clip::{
         self, AttentionWeights, ClassTokenPlacement, ClipDefinition, FfnWeights, LayerWeights,
         NormKind, NormWeights, PositionEmbeddingKind, ResamplerWeights, VisionProjector,
@@ -208,30 +208,6 @@ fn tensor_shape<'a>(t: &'a BTreeMap<String, TensorBinding>, key: &str) -> Result
     t.get(key)
         .map(|v| v.logical_shape.as_slice())
         .ok_or_else(|| bad(key, "required source tensor missing"))
-}
-
-fn resolve_projector_type(i: &GgufIndex<'_>) -> Result<String> {
-    let canonical = i.metadata.get("clip.vision.projector_type");
-    let legacy = i.metadata.get("clip.projector_type");
-    let selected = canonical.or(legacy).ok_or_else(|| {
-        bad(
-            "clip.vision.projector_type",
-            "required explicit vision projector_type selector missing",
-        )
-    })?;
-    let M::String(name) = selected else {
-        return Err(bad(
-            "clip.vision.projector_type",
-            "expected string projector_type",
-        ));
-    };
-    if !SUPPORTED_VISION_PROJECTORS.contains(name) {
-        return Err(bad(
-            "clip.vision.projector_type",
-            &format!("unsupported vision projector_type '{name}'"),
-        ));
-    }
-    Ok((*name).to_string())
 }
 
 fn default_norm_kind(proj_type: &str, hidden: usize, count: usize) -> NormKind {
@@ -553,7 +529,7 @@ pub fn resolve(i: &GgufIndex<'_>, options: BuildOptions) -> Result<ResolvedVisio
         ));
     }
 
-    let proj_type = resolve_projector_type(i)?;
+    let proj_type = ProjectorRole::Vision.require(i)?.to_owned();
     let gelu = boolean(i, "clip.use_gelu", false)? || boolean(i, "clip.vision.use_gelu", false)?;
     let silu = boolean(i, "clip.use_silu", false)? || boolean(i, "clip.vision.use_silu", false)?;
     if gelu && silu {

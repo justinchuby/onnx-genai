@@ -11,7 +11,7 @@ use crate::{
     MobiusError, Result,
     builder::Limits,
     component::{LinearWeights, TensorBinding},
-    gguf::{clip::BuildOptions, mmproj::SUPPORTED_AUDIO_PROJECTORS, package_functions},
+    gguf::{clip::BuildOptions, mmproj::ProjectorRole, package_functions},
     models::{
         audio_mmproj::{
             self, AudioLayerWeights, AudioMmprojDefinition, AudioMmprojModel, AudioProjector,
@@ -160,32 +160,6 @@ fn tensor_shape<'a>(t: &'a BTreeMap<String, TensorBinding>, key: &str) -> Result
     t.get(key)
         .map(|v| v.logical_shape.as_slice())
         .ok_or_else(|| bad(key, "required source tensor missing"))
-}
-
-fn resolve_audio_projector_type(i: &GgufIndex<'_>) -> Result<String> {
-    let selected = i
-        .metadata
-        .get("clip.audio.projector_type")
-        .or_else(|| i.metadata.get("clip.projector_type"))
-        .ok_or_else(|| {
-            bad(
-                "clip.audio.projector_type",
-                "required explicit audio projector_type selector missing",
-            )
-        })?;
-    let M::String(name) = selected else {
-        return Err(bad(
-            "clip.audio.projector_type",
-            "expected string projector_type",
-        ));
-    };
-    if !SUPPORTED_AUDIO_PROJECTORS.contains(name) {
-        return Err(bad(
-            "clip.audio.projector_type",
-            &format!("unsupported audio projector_type '{name}'"),
-        ));
-    }
-    Ok((*name).to_string())
 }
 
 fn resolve_stem(tensors: &BTreeMap<String, TensorBinding>, proj_type: &str) -> Result<AudioStem> {
@@ -385,7 +359,7 @@ fn resolve_audio_projector(
         });
     }
 
-    // 4. Single-linear audio projector (Qwen2A, Gemma4A, Gemma4UA, Gemma3nA)
+    // 4. Single-linear audio projector (Gemma4A, Gemma4UA, Gemma3nA)
     if let Some(proj) = [
         "mm.a.fc",
         "mm.a.proj",
@@ -430,7 +404,7 @@ pub fn resolve(i: &GgufIndex<'_>, options: BuildOptions) -> Result<ResolvedAudio
         ));
     }
     let has_vision = boolean(i, "clip.has_vision_encoder", false)?;
-    let proj_type = resolve_audio_projector_type(i)?;
+    let proj_type = ProjectorRole::Audio.require(i)?.to_owned();
 
     let count = size(i, "clip.audio.block_count")?;
     if count == 0 || count > options.max_layers || i.tensors.len() > options.max_tensors {
@@ -464,8 +438,23 @@ pub fn resolve(i: &GgufIndex<'_>, options: BuildOptions) -> Result<ResolvedAudio
         .unwrap_or(1e-5);
     let proj_eps = if proj_type == "ultravox" { 1e-6 } else { eps };
 
+    let is_scoped_projector = |name: &str| name.starts_with("mm.a.");
+    let is_unscoped_projector = |name: &str| name.starts_with("mm.") && !is_scoped_projector(name);
+    if has_vision && !i.tensors.keys().any(|name| is_scoped_projector(name)) {
+        return Err(bad(
+            "mm.a.*",
+            "a combined vision/audio companion requires audio-scoped projector weights; unscoped mm.* weights belong to vision. Use the complete scoped companion",
+        ));
+    }
     let mut tensors = BTreeMap::new();
     for (name, t) in &i.tensors {
+        if has_vision
+            && (name.starts_with("v.")
+                || name.starts_with("resampler.")
+                || is_unscoped_projector(name))
+        {
+            continue;
+        }
         tensors.insert(
             name.clone(),
             TensorBinding {
@@ -613,13 +602,6 @@ pub fn resolve(i: &GgufIndex<'_>, options: BuildOptions) -> Result<ResolvedAudio
         _ => AudioPreprocessKind::WhisperLogMel,
     };
 
-    let mut allowed_extra_prefixes = Vec::new();
-    if has_vision {
-        allowed_extra_prefixes.push("v.".to_string());
-        allowed_extra_prefixes.push("mm.".to_string());
-        allowed_extra_prefixes.push("resampler.".to_string());
-    }
-
     let def = AudioMmprojDefinition {
         n_mel,
         hidden,
@@ -634,7 +616,7 @@ pub fn resolve(i: &GgufIndex<'_>, options: BuildOptions) -> Result<ResolvedAudio
         projector,
         declared_projection,
         tensors,
-        allowed_extra_prefixes,
+        allowed_extra_prefixes: Vec::new(),
     };
 
     let resolved = audio_mmproj::resolve(def, options.max_layers, options.max_tensors)?;

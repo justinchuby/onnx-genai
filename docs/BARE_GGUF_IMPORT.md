@@ -49,6 +49,16 @@ The accompanying Pixtral graph preserves the learned row-break embeddings for
 its fixed square patch grid. This does not provide llama.cpp's unpadded
 rectangular image preprocessing.
 
+The legacy shared `clip.projector_type=qwen2.5o` names a combination:
+`qwen2.5vl_merger` for vision and `qwen2a` for audio. It is not a valid
+per-modality selector. Explicit modality selectors take precedence.
+Qwen2A audio remains unsupported because its stem, stride-2 average pooling,
+and matching feature counts are not lowered. The vision selection does not
+bypass windowed-projector admission checks. Combined companions must bind
+audio projector weights through `mm.a.*`; unscoped `mm.*` belongs to vision.
+Audio-only companions may use scoped and legacy unscoped names for distinct
+projector slots, but duplicate aliases for the same slot are rejected.
+
 ## Resources
 
 ```sh
