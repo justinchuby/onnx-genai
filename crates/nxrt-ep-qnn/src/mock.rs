@@ -32,6 +32,8 @@ pub struct MockTelemetry {
     pub htp_opt_level_seen: Option<f32>,
     pub context_tensors_created: usize,
     pub graph_tensors_created: usize,
+    unsupported_context_weight_buffer: Option<usize>,
+    first_graph_weight_buffer: Option<usize>,
     pub ops_validated: usize,
     pub ops_added: Vec<String>,
     pub graphs_finalized: usize,
@@ -534,6 +536,13 @@ unsafe extern "C" fn mock_tensor_create_context_tensor(
     let ctx = unsafe { &mut *context.cast::<MockContext>() };
     let b = unsafe { &*ctx.backend_ptr };
     if b.policy.reject_context_tensors {
+        // SAFETY: The caller supplied a live V1 static context tensor.
+        let v1 = unsafe { (*tensor).__bindgen_anon_1.v1 };
+        let buf = unsafe { v1.__bindgen_anon_1.clientBuf };
+        ctx.telemetry
+            .lock()
+            .unwrap()
+            .unsupported_context_weight_buffer = Some(buf.data.addr());
         return MOCK_ERR_NOT_SUPPORTED;
     }
     let id = ctx.next_tensor_id;
@@ -554,6 +563,16 @@ unsafe extern "C" fn mock_tensor_create_graph_tensor(
     }
     let g = unsafe { &mut *graph.cast::<MockGraph>() };
     let ctx = unsafe { &*g.context_ptr };
+    // SAFETY: The caller supplied a live V1 graph tensor.
+    let v1 = unsafe { (*tensor).__bindgen_anon_1.v1 };
+    if v1.type_ == QNN_TENSOR_TYPE_STATIC && v1.memType == QNN_TENSORMEMTYPE_RAW {
+        let buf = unsafe { v1.__bindgen_anon_1.clientBuf };
+        ctx.telemetry
+            .lock()
+            .unwrap()
+            .first_graph_weight_buffer
+            .get_or_insert(buf.data.addr());
+    }
     let id = g.next_tensor_id;
     g.next_tensor_id += 1;
     unsafe { (*tensor).__bindgen_anon_1.v1.id = id };
@@ -1574,7 +1593,7 @@ mod tests {
     use crate::partition::{compile_partition, partition_graph};
     use crate::provider::QnnExecutionProvider;
     use crate::rpcmem::RegisteredQnnMem;
-    use crate::shared_context::QnnSharedContext;
+    use crate::shared_context::{QnnSharedContext, QuantEncoding};
     use nxrt_ep_api::ExecutionProvider;
     use nxrt_ir::{
         Attribute, DataType, Graph, Node, NodeId, TensorData, ValueId, WeightRef, static_shape,
@@ -1890,7 +1909,58 @@ mod tests {
     }
 
     #[test]
-    fn graph_local_weights_survive_without_a_host_context_copy() {
+    fn unsupported_context_weight_returns_backing_once() {
+        let (rt, tel) = mock_runtime(QnnConfig::htp(), false, false, true);
+        let shared = QnnSharedContext::new(rt).unwrap();
+        let register = |weight: f32| {
+            shared
+                .register_weight(
+                    QNN_DATATYPE_FLOAT_32,
+                    &[1],
+                    &QuantEncoding::None,
+                    &weight.to_le_bytes(),
+                )
+                .unwrap()
+        };
+
+        let (first, backing) = register(1.0);
+        assert!(
+            tel.lock()
+                .unwrap()
+                .unsupported_context_weight_buffer
+                .take()
+                .is_some(),
+            "expected the mock QNN call to reject the first weight"
+        );
+        assert!(!first.is_context_tensor);
+        assert_eq!(
+            backing
+                .expect("rejection must return the prepared backing, regardless of allocator reuse")
+                .id(),
+            0
+        );
+
+        let (next, backing) = register(2.0);
+        assert_ne!(next.weight_id, first.weight_id);
+        assert!(!next.is_context_tensor);
+        assert!(
+            backing.is_none(),
+            "a disabled probe must not return backing"
+        );
+
+        let (hit, backing) = register(1.0);
+        assert_eq!(hit.weight_id, first.weight_id);
+        assert!(backing.is_none(), "a cache hit must not return backing");
+        assert!(
+            tel.lock()
+                .unwrap()
+                .unsupported_context_weight_buffer
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn unsupported_context_weight_reuses_backing_in_graph() {
         let (rt, tel) = mock_runtime(QnnConfig::htp(), false, false, true);
         let shared = QnnSharedContext::new(rt).unwrap();
         let compile = |rows, name: &str| {
@@ -1900,7 +1970,15 @@ mod tests {
         };
         let decode = compile(1, "local_decode");
         let prefill = compile(2, "local_prefill");
-        assert_eq!(tel.lock().unwrap().context_tensors_created, 0);
+        {
+            let telemetry = tel.lock().unwrap();
+            assert_eq!(telemetry.context_tensors_created, 0);
+            let rejected = telemetry
+                .unsupported_context_weight_buffer
+                .expect("expected a real rejected context-tensor registration");
+            assert_ne!(rejected, 0);
+            assert_eq!(telemetry.first_graph_weight_buffer, Some(rejected));
+        }
         assert_eq!(shared.stats().unique_weights, 2);
         assert_eq!(shared.stats().deduplicated_weight_hits, 2);
         assert_eq!(shared.unique_weight_bytes(), 6 * size_of::<f32>());
