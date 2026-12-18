@@ -23,7 +23,9 @@ use nxrt_ir::pattern::{
     BoundaryPolicy, Match, MatchBudget, MatchBudgetScope, MatchOptions, MatchSession, Pattern,
 };
 use nxrt_ir::quantized_matmul::{AffineMatMul, Codes};
-use nxrt_ir::{Attribute, DataType, Graph, Node, NodeId, ValueId, as_static_shape};
+use nxrt_ir::{
+    Attribute, DataType, Graph, ModelFunctionKey, Node, NodeId, ValueId, as_static_shape,
+};
 use nxrt_optimizer::recognition::{capture_node, capture_value};
 
 use crate::config::{HtpPrecision, QnnBackendKind};
@@ -723,12 +725,19 @@ fn build_bw_float_block_matmul(
     consumed_nodes.extend_from_slice(&affine.removed);
     if consumed_nodes.iter().any(|id| {
         let node = graph.node(*id);
-        already_claimed.contains(id) || !node.overload.is_empty() || node.has_runtime_artifact()
+        already_claimed.contains(id)
+            || !node.overload.is_empty()
+            || node.has_runtime_artifact()
+            || graph
+                .model_functions
+                .contains_key(&ModelFunctionKey::from_node(node))
     }) || session
         .first_escaping_use(&consumed_nodes, &[*output])
         .is_some()
     {
-        return Err("BW_FLOAT_BLOCK can only replace a closed, unclaimed QDQ region");
+        return Err(
+            "BW_FLOAT_BLOCK can only replace a closed, unclaimed region of built-in ONNX operators",
+        );
     }
 
     let [leading @ .., m, k] = act_tensor.dims() else {
@@ -2500,6 +2509,30 @@ mod tests {
         assert!(
             !is_bq(&graph),
             "A16 dequantization must cover its entire code range in FP16"
+        );
+    }
+
+    #[test]
+    fn bw_float_block_declines_model_local_quantize() {
+        let mut fixture = bq_fixture(false, 64, DataType::Float16);
+        let function = nxrt_ir::ModelFunction {
+            declaration: nxrt_ir::onnx::FunctionProto {
+                domain: "ai.onnx".into(),
+                name: "QuantizeLinear".into(),
+                ..Default::default()
+            },
+            body: Graph::new(),
+        };
+        fixture
+            .graph
+            .model_functions
+            .insert(function.key(), function);
+        let (runtime, _) = mock_runtime(bq_config(), false, false, false);
+        let units = lower_graph_candidates(&runtime, &fixture.graph, None);
+        let unit = units[&fixture.matmul].as_ref().unwrap();
+        assert!(
+            bq_weight(unit).is_none(),
+            "BW_FLOAT_BLOCK must not replace a retained QuantizeLinear function call"
         );
     }
 
