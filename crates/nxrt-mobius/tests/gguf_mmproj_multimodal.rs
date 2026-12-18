@@ -16,6 +16,7 @@ use nxrt_mobius::{
     },
     models::embedding::{EmbeddingAssembler, EmbeddingTask, SequenceAssembly},
 };
+use nxrt_preprocess::image::MAX_IMAGE_PIXELS;
 use nxrt_session::{DevicePreference, InferenceSession, Tensor};
 use std::{path::Path, sync::Arc};
 
@@ -237,7 +238,7 @@ fn check_windowed_vision(b: &MmprojBuilder, patch: usize, projection: usize) {
         panic!("source admission must still refuse windows without a resolved request grid");
     };
     assert!(error.to_string().contains("clip.vision.n_wa_pattern"));
-    let task = clip::resolve_windowed(&declared_index, opts()).unwrap();
+    let task = clip::resolve_windowed(&declared_index, opts(), MAX_IMAGE_PIXELS).unwrap();
     let Err(error) = task.build_for_pixels((588, 588)) else {
         panic!("the exported graph must not admit over-budget actual geometry");
     };
@@ -278,7 +279,7 @@ fn check_windowed_vision(b: &MmprojBuilder, patch: usize, projection: usize) {
             malformed.build_source(dir.path(), &format!("pixels-{min}-{max}.gguf"));
         let source = opened.admit_and_map(policy, || Ok(())).unwrap();
         let index = source.gguf_index().unwrap();
-        let Err(error) = clip::resolve_windowed(&index, opts()) else {
+        let Err(error) = clip::resolve_windowed(&index, opts(), MAX_IMAGE_PIXELS) else {
             panic!("infeasible pixel interval {min}..={max} accepted");
         };
         let message = error.to_string();
@@ -287,6 +288,56 @@ fn check_windowed_vision(b: &MmprojBuilder, patch: usize, projection: usize) {
             "{message}"
         );
     }
+
+    let mut large_patch = MmprojBuilder {
+        facts: two_layers.facts.clone(),
+        tensors: two_layers.tensors.clone(),
+    };
+    large_patch.facts.retain(|(key, ..)| {
+        !matches!(
+            key.as_str(),
+            "clip.vision.patch_size"
+                | "clip.vision.image_size"
+                | "clip.vision.window_size"
+                | "clip.vision.image_min_pixels"
+        )
+    });
+    large_patch.u32("clip.vision.patch_size", 64);
+    large_patch.u32("clip.vision.image_size", 128);
+    large_patch.u32("clip.vision.window_size", 128);
+    large_patch
+        .tensors
+        .retain(|(key, ..)| !key.starts_with("v.patch_embd.weight"));
+    for key in ["v.patch_embd.weight", "v.patch_embd.weight.1"] {
+        large_patch.add_zeros(key, &[8, 3, 64, 64]);
+    }
+    let (large_policy, opened) = large_patch.build_source(dir.path(), "large-patches.gguf");
+    let large_source = opened.admit_and_map(large_policy, || Ok(())).unwrap();
+    let large_index = large_source.gguf_index().unwrap();
+    let coarse = clip::resolve_windowed(&large_index, opts(), MAX_IMAGE_PIXELS).unwrap();
+    let (min, max) = coarse.pixel_area();
+    assert_eq!((min, max), (8 * 128 * 128, MAX_IMAGE_PIXELS));
+    let planned = PlannedEncodedImage::for_pixel_area_resize(
+        include_bytes!("../../nxrt-preprocess/tests/fixtures/clip_pillow/downsample.png"),
+        NonZeroUsize::new(20 * 1024 * 1024).unwrap(),
+        coarse.patch_size(),
+        coarse.spatial_merge(),
+        min,
+        max,
+    )
+    .unwrap();
+    let (width, height) = planned.grid().pixel_dimensions();
+    let built = coarse
+        .build_for_pixels((width as usize, height as usize))
+        .unwrap();
+    assert_eq!(built.patch_rows, planned.grid().merged_feature_count());
+    let Err(error) = clip::resolve_windowed(&large_index, opts(), min - 1) else {
+        panic!("planner ceiling below the minimum cannot advertise an aligned interval");
+    };
+    assert!(
+        error.to_string().contains("131071-pixel planner ceiling"),
+        "{error}"
+    );
 
     let encoded_cases: [(&[u8], (usize, usize)); 2] = [
         (
@@ -647,7 +698,7 @@ fn windowed_vision_matches_an_asymmetric_scalar_oracle() {
     let (policy, opened) = source.build_source(dir.path(), "window-oracle.gguf");
     let mapped = opened.admit_and_map(policy.clone(), || Ok(())).unwrap();
     let index = mapped.gguf_index().unwrap();
-    let built = clip::resolve_windowed(&index, opts())
+    let built = clip::resolve_windowed(&index, opts(), MAX_IMAGE_PIXELS)
         .unwrap()
         .build_for_pixels((WIDTH, HEIGHT))
         .unwrap();
@@ -686,7 +737,8 @@ fn original_omni_header_builds_fixed_windowed_vision_rectangles() {
         .read_to_end(&mut header)
         .unwrap();
     let index = nxrt_loader::gguf_index(&header, 2_623_983_328).unwrap();
-    let source = clip::resolve_windowed(&index, original_omni_vision_options()).unwrap();
+    let source =
+        clip::resolve_windowed(&index, original_omni_vision_options(), MAX_IMAGE_PIXELS).unwrap();
     assert_eq!(source.pixel_area(), (8 * 784, 46 * 46 * 784));
     for (width, height) in [(112, 112), (112, 168), (168, 112), (140, 196)] {
         let built = source.build_for_pixels((width, height)).unwrap();
@@ -731,7 +783,8 @@ fn original_omni_weights_project_encoded_rectangles_on_native_cpu() {
     .admit_and_map(policy.clone(), || Ok(()))
     .unwrap();
     let index = mapped.gguf_index().unwrap();
-    let source = clip::resolve_windowed(&index, original_omni_vision_options()).unwrap();
+    let source =
+        clip::resolve_windowed(&index, original_omni_vision_options(), MAX_IMAGE_PIXELS).unwrap();
     let inputs: [(&[u8], (u32, u32)); 3] = [
         (
             include_bytes!("../../nxrt-preprocess/tests/fixtures/clip_pillow/downsample.png"),

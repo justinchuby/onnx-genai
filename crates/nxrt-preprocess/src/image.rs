@@ -22,7 +22,8 @@ pub use packed::{
 const CHANNELS: usize = 3;
 /// Maximum images in one preprocessing batch, checked before decoding files.
 pub const MAX_IMAGE_COUNT: usize = 1_024;
-pub(super) const MAX_IMAGE_PIXELS: usize = 16 * 1024 * 1024;
+/// Hard ceiling for decoded and resized image area, in pixels.
+pub const MAX_IMAGE_PIXELS: usize = 16 * 1024 * 1024;
 pub(super) const MAX_TENSOR_ELEMENTS: usize = 64 * 1024 * 1024;
 const MAX_IMAGE_OUTPUTS: usize = 64;
 const MAX_IMAGE_TRANSFORMS: usize = 64;

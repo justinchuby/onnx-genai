@@ -924,9 +924,12 @@ fn resolve_vision(
 }
 
 /// Resolve the Qwen2.5 projector for explicit, checked rectangle specialization.
+/// `planner_max_pixels` is the hard ceiling of the caller's image planner
+/// (for example `nxrt_preprocess::image::MAX_IMAGE_PIXELS`).
 pub fn resolve_windowed(
     i: &GgufIndex<'_>,
     options: BuildOptions,
+    planner_max_pixels: usize,
 ) -> Result<ResolvedWindowedVision> {
     if ProjectorRole::Vision.require(i)? != "qwen2.5vl_merger" {
         return Err(bad(
@@ -966,14 +969,15 @@ pub fn resolve_windowed(
         })
     };
     let supported_max = default_area(46 * 46)?;
-    let max = opt_size(i, "clip.vision.image_max_pixels")?.unwrap_or(supported_max);
+    let declared_max = opt_size(i, "clip.vision.image_max_pixels")?.unwrap_or(supported_max);
+    let max = declared_max.min(planner_max_pixels);
     let min = opt_size(i, "clip.vision.image_min_pixels")?.unwrap_or(default_area(8)?);
     let min_groups = min.div_ceil(area);
-    if min == 0 || min > max || min_groups > max / area || max > supported_max {
+    if min == 0 || min > max || min_groups > max / area || declared_max > supported_max {
         return Err(bad(
             "clip.vision.image_min_pixels / clip.vision.image_max_pixels",
             &format!(
-                "pixel area budget {min}..={max} must contain a complete {area}-pixel spatial group and stay within the supported {supported_max}-pixel maximum; correct the declared range"
+                "declared pixel area {min}..={declared_max} must stay within the supported {supported_max}-pixel maximum, and its intersection with the {planner_max_pixels}-pixel planner ceiling must contain a complete {area}-pixel spatial group; correct the declared range or use a compatible planner"
             ),
         ));
     }
