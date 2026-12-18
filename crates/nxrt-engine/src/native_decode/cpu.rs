@@ -3081,7 +3081,7 @@ impl NativeDecodeSession {
         let shared_pool =
             (scoped_inputs.is_none() && shared_outputs && self.semantic_payload_scope.is_some())
                 .then(|| &*self.shared_state_pool.get_or_insert_with(Default::default));
-        let invocation = self.fixed_pipeline.as_mut().map(|pipeline| {
+        let mut invocation = self.fixed_pipeline.as_mut().map(|pipeline| {
             pipeline.begin(
                 sequence_rows,
                 last_logits,
@@ -3093,6 +3093,20 @@ impl NativeDecodeSession {
             )
         });
         let run_result: anyhow::Result<_> = {
+            // A guarded pipeline reuses the whole decoder for unmatched prompts,
+            // continuations and idle service. Keep the slot until both stages exit.
+            let mut _prefix_slot = None;
+            if let Some(call) = &mut invocation
+                && call.split
+                && let Some(peer) = self.prefill_load.as_deref()
+                && peer.decode_guard_rows.is_some()
+            {
+                if past_len == 0 {
+                    _prefix_slot = peer.guard_slot(sequence_rows);
+                }
+                call.split = _prefix_slot.is_some();
+                tracing::debug!(model=%peer.model, sequence_rows, past_len, split=call.split, "guarded pipeline prefill");
+            }
             let _run_span = nxrt_ort::prof_span!("native.session_run");
             let _active = self.prefill_load.as_deref().map(|group| {
                 group

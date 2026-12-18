@@ -62,6 +62,8 @@ pub enum Route {
         regions: Regions,
     },
     DecodeGuard {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cut: Option<NonZeroUsize>,
         regions: Regions,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         peer_wait_us: Option<std::num::NonZeroU16>,
@@ -163,7 +165,13 @@ impl FleetPlan {
             }
             if let Some(workers) = m.workers {
                 ensure!(
-                    workers.get() <= 2 && matches!(m.route, Route::Drift | Route::Pipeline { .. }),
+                    workers.get() <= 2
+                        && matches!(
+                            m.route,
+                            Route::Drift
+                                | Route::Pipeline { .. }
+                                | Route::DecodeGuard { cut: Some(_), .. }
+                        ),
                     "model '{}' requires one or two calibrated Drift or pipeline workers. Re-run --pipeline-plan",
                     m.id
                 );
@@ -193,6 +201,13 @@ impl FleetPlan {
             else {
                 continue;
             };
+            if matches!(m.route, Route::DecodeGuard { cut: Some(_), .. }) {
+                ensure!(
+                    m.workers == Some(NonZeroUsize::MIN),
+                    "guarded pipeline '{}' needs one calibrated worker. Re-run --serve-plan",
+                    m.id
+                );
+            }
             if matches!(m.route, Route::DecodeGuard { .. }) {
                 ensure!(
                     m.prompt_rows.get() > 1
@@ -313,6 +328,17 @@ impl FleetPlan {
         }
         let route = match &m.route {
             Route::Drift => "drift",
+            Route::DecodeGuard {
+                cut: Some(cut),
+                regions,
+                ..
+            } => {
+                let mut pipeline =
+                    crate::engine::FixedPipeline::new(*cut, policy(regions, false, false), false);
+                pipeline.prefill_only = true;
+                config.fixed_pipeline = Some(pipeline);
+                "guarded_pipeline"
+            }
             Route::Pipeline {
                 cut,
                 regions,
@@ -556,6 +582,7 @@ mod tests {
         let loaded: FleetPlan = serde_json::from_slice(&serde_json::to_vec(&plan)?)?;
         assert!(!Arc::ptr_eq(&loaded.load, &a.load));
         plan.models[0].route = Route::DecodeGuard {
+            cut: None,
             peer_wait_us: std::num::NonZeroU16::new(1000),
             regions: Regions(vec![]),
         };
@@ -563,6 +590,7 @@ mod tests {
         plan.models[0].prompt_rows = NonZeroUsize::new(2).unwrap();
         assert!(plan.validate().is_err());
         plan.models[0].route = Route::DecodeGuard {
+            cut: None,
             peer_wait_us: std::num::NonZeroU16::new(1000),
             regions: Regions(vec![(1, NonZeroUsize::MIN)]),
         };
@@ -578,6 +606,19 @@ mod tests {
         assert_eq!(protected.peer_wait_us, std::num::NonZeroU16::new(1000));
         assert_eq!(protected.peer_wait_us, primary.peer_wait_us);
         assert!(Arc::ptr_eq(&protected.load, &primary.load));
+        if let Route::DecodeGuard { cut: layer, .. } = &mut plan.models[0].route {
+            *layer = Some(cut);
+        }
+        assert!(plan.validate().is_err());
+        plan.models[0].workers = Some(NonZeroUsize::MIN);
+        let mut guarded = base.clone();
+        plan.configure("local", path, &mut guarded)?;
+        assert!(guarded.host_prefill.is_none());
+        assert!(guarded.fixed_pipeline.unwrap().prefill_only);
+        assert!(Arc::ptr_eq(
+            &guarded.prefill_load.unwrap().load,
+            &primary.load
+        ));
         plan.models.pop();
         assert!(plan.validate().is_err());
         plan.models[0].route = Route::Drift;

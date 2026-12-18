@@ -361,7 +361,12 @@ impl Config {
                 .chain(model.prefill_cuts.iter().map(|&c| (c, true)))
             {
                 for i in 0..prefix {
-                    if !plans[i].whole.contains(&index) || plans[i].decode_guard.is_some() {
+                    // A guard can replace its full Host prefill by a measured
+                    // prefix. Leave peer routes unchanged in that experiment.
+                    let guarded = plans[i].decode_guard == Some(index) && prefill_only;
+                    if !guarded
+                        && (plans[i].decode_guard.is_some() || !plans[i].whole.contains(&index))
+                    {
                         continue;
                     }
                     ensure!(
@@ -370,6 +375,9 @@ impl Config {
                     );
                     let mut candidate = plans[i].clone();
                     candidate.whole.retain(|&j| j != index);
+                    if guarded {
+                        candidate.decode_only.retain(|&j| j != index);
+                    }
                     candidate.cuts.push((index, cut));
                     if prefill_only {
                         candidate.prefill_only.push(index);
@@ -633,8 +641,22 @@ fn serve(
         .tokenizer()?
         .encode(&model.prompt)
         .map_err(|e| anyhow::anyhow!("tokenize serving prompt: {e}"))?;
+    let mut guard_load = None;
     if let Some(cut) = cut {
         let rows = prompt.len();
+        if matches!(replay, Replay::Guard(_) | Replay::Wait(..)) {
+            // Replay already accounts for arrival waits. Present that decision
+            // to the same row and slot checks as the online pipeline.
+            let load = Arc::new(nxrt_engine::native_decode::PrefillLoad::default());
+            target.prefill_load = Some(Arc::new(nxrt_engine::native_decode::PrefillParticipant {
+                model: model.path.display().to_string(),
+                load: load.clone(),
+                estimate: None,
+                decode_guard_rows: NonZeroUsize::new(rows),
+                peer_wait_us: None,
+            }));
+            guard_load = Some(load);
+        }
         ensure!(
             model.ane_decode || rows > 1,
             "prefill cut {cut} requires a multi-token prompt. Supply a longer calibration prompt"
@@ -771,7 +793,13 @@ fn serve(
             } else {
                 decode.as_deref_mut().unwrap_or(&mut *native)
             };
-            let logits = replay.forward(step, || active.decode_next_logits(input, past))?;
+            let logits = replay.forward(step, || {
+                let _overlap = guard_load
+                    .as_ref()
+                    .filter(|_| step == 0 && !primary_prefill)
+                    .map(|load| load.decode_forward());
+                active.decode_next_logits(input, past)
+            })?;
             past += input.len();
             let row = logits.iter().next_back().context("no logits returned")?;
             token = super::greedy_token(row)
@@ -805,7 +833,9 @@ fn serve(
         }
         let decode_ms = before.elapsed().as_secs_f64() * 1000. - prefill_ms - handoff_ms;
         if let Some(cut) = cut {
-            let whole = if model.ane_decode {
+            let whole = if primary_prefill {
+                predicted.len() as u64
+            } else if model.ane_decode {
                 0
             } else {
                 model.decode_steps as u64
@@ -1640,6 +1670,12 @@ fn with_workers<T>(
                 let regions = Regions(slots);
                 let route = if drift.whole.contains(&i) {
                     Route::Drift
+                } else if drift.decode_guard == Some(i) {
+                    Route::DecodeGuard {
+                        cut: drift.cut(i),
+                        regions,
+                        peer_wait_us: drift.peer_wait_us,
+                    }
                 } else if let Some(cut) = drift.cut(i) {
                     Route::Pipeline {
                         cut,
@@ -1647,12 +1683,7 @@ fn with_workers<T>(
                         prefill_only: !m.ane_decode,
                     }
                 } else if drift.decode_only.contains(&i) {
-                    if drift.decode_guard == Some(i) {
-                        Route::DecodeGuard {
-                            regions,
-                            peer_wait_us: drift.peer_wait_us,
-                        }
-                    } else if config
+                    if config
                         .drift_search
                         .as_ref()
                         .is_some_and(|s| s.adaptive_prefill.contains(&i))
@@ -2102,6 +2133,20 @@ mod tests {
             let extra = plans.iter().find(|p| p.decode_guard == Some(0)).unwrap();
             assert_eq!(extra.whole, [1, 2]);
             assert_eq!(extra.decode_only, [0]);
+            let mut prefix = guarded.clone();
+            prefix.models[0].prefill_cuts = vec![NonZeroUsize::MIN];
+            assert!(prefix.placements().is_err());
+            prefix.drift_search.as_mut().unwrap().max_candidates = NonZeroUsize::new(14).unwrap();
+            let plans = prefix.placements().unwrap();
+            assert_eq!(plans.len(), 14);
+            let route = plans
+                .iter()
+                .find(|p| p.decode_guard == Some(0) && p.cut(0).is_some())
+                .unwrap();
+            assert_eq!(route.whole, [1, 2]);
+            assert_eq!(route.prefill_only, [0]);
+            assert!(route.decode_only.is_empty());
+            assert!(!prefix.for_candidate(route).models[0].ane_decode);
             let mut window = guarded.clone();
             window.drift_search.as_mut().unwrap().peer_wait_us = std::num::NonZeroU16::new(1500);
             assert!(

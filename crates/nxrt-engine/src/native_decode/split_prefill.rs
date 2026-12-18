@@ -53,7 +53,27 @@ impl Drop for Active<'_> {
     }
 }
 
+impl PrefillParticipant {
+    // Sample peer activity before announcing our own forward. The slot
+    // covers both full Host prefill and Host prefixes on the same device.
+    pub(super) fn guard_slot(&self, rows: usize) -> Option<Active<'_>> {
+        let group = &self.load;
+        let overlap = self.decode_guard_rows?.get() == rows
+            && group.host.load(Ordering::Relaxed) == 0
+            && self.peer_wait_us.map_or_else(
+                || group.token.load(Ordering::Relaxed) > 0,
+                |us| group.wait_for_peer(us),
+            );
+        overlap.then(|| group.try_host()).flatten()
+    }
+}
+
 impl PrefillLoad {
+    /// Mark a peer token forward for the lifetime of an external replay step.
+    pub fn decode_forward(&self) -> impl Drop + '_ {
+        self.enter(1, false)
+    }
+
     /// Announce an independent primary request until completion or cancellation.
     /// Scoped to the catalog. No lock spans a forward or a token callback.
     pub fn primary_request(self: &Arc<Self>) -> impl Drop + use<> {
@@ -327,6 +347,28 @@ impl NativeDecodeSession {
         };
         let rows = rows.get();
         self.check_fixed_attention_context(0, rows)?;
+        if self.fixed_pipeline.is_some() {
+            // Exercise the measured shape without announcing a synthetic
+            // peer to other models. Restore the guard before propagating errors.
+            self.reset()?;
+            let tokens = make_tokens(rows);
+            let prior = self
+                .fixed_pipeline_counts()
+                .context("missing fixed pipeline counters")?;
+            let participant = self.prefill_load.take();
+            let result = self.decode_argmax(&tokens, 0);
+            self.prefill_load = participant;
+            self.reset()
+                .context("reset KV after guarded pipeline warmup")?;
+            result.context("warm guarded prefix. Check the calibrated cut and prompt shape")?;
+            anyhow::ensure!(
+                self.fixed_pipeline_counts()
+                    .is_some_and(|after| after[1] > prior[1]),
+                "guarded pipeline warmup missed the prefix. Check fixed KV aliasing and prefill chunk size"
+            );
+            tracing::info!(rows, "warmed guarded prefill pipeline");
+            return Ok(());
+        }
         let worker = self.prefill_worker.as_mut().context(
             "decode guard requires a Host prefill executor. Reload the calibrated placement",
         )?;
@@ -419,15 +461,8 @@ impl NativeDecodeSession {
         let mut host = trial.as_ref().is_none_or(|t| t.host());
         let _active = if let Some(p) = &participant {
             let group = &p.load;
-            if let Some(measured) = p.decode_guard_rows {
-                // Wait only on a calibrated shape, before reserving the shared slot.
-                let overlap = measured.get() == rows
-                    && group.host.load(Ordering::Relaxed) == 0
-                    && p.peer_wait_us.map_or_else(
-                        || group.token.load(Ordering::Relaxed) > 0,
-                        |us| group.wait_for_peer(us),
-                    );
-                let slot = overlap.then(|| group.try_host()).flatten();
+            if p.decode_guard_rows.is_some() {
+                let slot = p.guard_slot(rows);
                 host = slot.is_some();
                 tracing::debug!(rows, ?mode, ?pressure, host, model=%p.model, peer_wait_us=?p.peer_wait_us, "decode guard prefill");
                 slot

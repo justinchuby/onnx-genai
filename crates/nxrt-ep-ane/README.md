@@ -856,6 +856,58 @@ dispatches with zero input staging bytes. This tradeoff depends on the
 arrival order and prompt length. Simultaneous short prompts with 84 and
 78 tokens and 12 decode steps did not clear the 3% gain threshold.
 
+### Use a layer cut only during peer decode
+
+Combine `decode_guard` with `prefill_cuts` on the guarded model. The
+probe compares whole Drift, full Host prefill under load, a fixed cut
+and a guarded cut. Each additional cut also consumes one candidate per
+guard wait setting. The winning plan can encode a `cut` under
+`decode_guard`. Peers keep their whole Drift decoders.
+
+Starting from the long prompt configuration above, use the following
+settings for a traffic mix dominated by overlapping requests.
+
+```python
+plan.update(ane_weight_bytes=522977280, runs=3)
+small.update(prefill_cuts=[20], max_first_token_ms=200)
+search = plan["drift_search"]
+search.pop("arrival_after_prefill", None)
+search.update(decode_guard=0, max_candidates=4, arrival_mix=[
+    {"schedule": "Isolated", "weight": 1},
+    {"schedule": {"DuringDecode": 1}, "weight": 9},
+])
+```
+
+A guarded pipeline uses the same fixed KV as the whole decoder. Startup
+warms the calibrated prefix once and clears its synthetic state. With
+no wait configured, the split requires another active single-row forward,
+a fresh prompt at the measured row count and a free Host slot. A request
+arriving between peer forwards can therefore stay on Drift. As with
+full Host guards, a configured peer wait also considers outstanding
+requests. The guard never waits on decode tokens or other prompt lengths.
+
+On M5 Ultra the search selected the guarded cut. For online validation,
+start eager HTTP servers in guarded, whole, fixed-cut and guarded order.
+Repeat the following cycle ten times on each server. Issue the 379-row
+request alone, then during peer decode, then use the 84-row prompt on
+both models during overlap. Use the same first-text release and 5/96
+output limits as above. Drop two cycles per server for timing. These
+are pooled medians, with the small model's first text measured from
+its own request start. The overlap throughput includes both prompts.
+
+| Route | Idle long first text ms | Busy long first text ms | Busy long output tokens/s | Busy short first text ms |
+|---|---:|---:|---:|---:|
+| Whole Drift | 65.01 | 69.75 | 171.19 | 18.48 |
+| Fixed prefill cut 20 | 154.71 | 155.17 | 179.58 | 42.82 |
+| Guarded prefill cut 20 | 65.25 | 164.13 | 179.04 | 18.43 |
+
+All texts matched within each scenario. Each guarded process split all
+ten overlapping long requests and none of the twenty other requests.
+Including startup, each reported 11 split forwards, 142 whole forwards,
+zero ineligible forwards, 660 ANE calls and zero input staging bytes.
+The guarded cut retains the busy long prompt latency penalty. Set a
+first-token limit reflecting the deployment before calibration.
+
 ### Calibrating the CPU budget for a deployment
 
 The native CPU budget affects prefill too. Setting only `RAYON_NUM_THREADS`
