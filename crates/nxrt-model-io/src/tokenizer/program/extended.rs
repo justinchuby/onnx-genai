@@ -140,13 +140,15 @@ impl Extended {
                 format!("unsupported tokenizer version {version}; supply 1.0 or 2.0 JSON").into(),
             );
         }
-        let wordpiece = doc["model"]["type"] == "WordPiece";
+        if doc.get("gguf_wordpiece").is_some() {
+            crate::tokenizer::gguf::WordPieceEvents::validate_model(&doc["model"])?;
+        }
         let model = Arc::new(Model::load(doc["model"].take())?);
         let wordpiece_events = if let Some(policy) = doc.get("gguf_wordpiece") {
             let Model::Packed { core, ids, .. } = model.as_ref() else {
                 return Err("gguf_wordpiece requires a packed WordPiece vocabulary; remove the conflicting model".into());
             };
-            if !wordpiece || decoder.is_some() || !ids.is_empty() {
+            if decoder.is_some() || !ids.is_empty() {
                 return Err("gguf_wordpiece requires dense WordPiece IDs and no separate decoder; restore the GGUF vocabulary".into());
             }
             Some(Arc::new(crate::tokenizer::gguf::WordPieceEvents::new(
@@ -178,6 +180,9 @@ impl Extended {
         tokenizers::canonicalize_value(&mut spec)?;
         let segments = segment_table(&mut spec, doc["version"] == "2.0")?;
         let processor = tokenizers::from_json(&spec.to_string())?;
+        if let Some(events) = &wordpiece_events {
+            events.validate_processor(&processor)?;
+        }
         let mut added = AHashMap::new();
         let mut names = HashMap::new();
         let mut patterns = [Vec::new(), Vec::new()];

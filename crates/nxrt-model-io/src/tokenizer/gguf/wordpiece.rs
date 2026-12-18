@@ -10,12 +10,60 @@ pub(crate) struct WordPieceEvents {
 }
 
 impl WordPieceEvents {
+    pub(crate) fn validate_model(model: &serde_json::Value) -> Result<(), String> {
+        if model["type"] != "WordPiece" || model["continuing_subword_prefix"] != "" {
+            return Err("GGUF WordPiece requires an empty continuing_subword_prefix because only word starts carry a marker; restore the original GGUF vocabulary".into());
+        }
+        let unknown = model["unk_token"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or("GGUF WordPiece needs a nonempty unk_token spelling from the vocabulary")?;
+        if model["vocab"].get(unknown).is_none() {
+            return Err(format!(
+                "GGUF WordPiece unk_token {unknown:?} has no vocabulary row; restore the declared unknown token"
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate_processor(
+        &self,
+        processor: &tokenizers::Tokenizer,
+    ) -> Result<(), String> {
+        let count = self.policy.token_types.len();
+        let post = processor.get_post_processor();
+        for (name, template) in [("single", post.single()), ("pair", post.pair())] {
+            for run in [&template.prefix, &template.infix, &template.suffix] {
+                for (token, _) in run.iter() {
+                    if token.id() as usize >= count {
+                        return Err(format!(
+                            "GGUF WordPiece post_processor {name} emits ID {} outside its {count} vocabulary rows; restore the template IDs",
+                            token.id()
+                        ));
+                    }
+                }
+            }
+        }
+        if let Some(padding) = processor.get_padding()
+            && padding.pad_id as usize >= count
+        {
+            return Err(format!(
+                "GGUF WordPiece padding.pad_id {} is outside its {count} vocabulary rows; supply a vocabulary pad ID",
+                padding.pad_id
+            ));
+        }
+        Ok(())
+    }
+
     pub(crate) fn new(
         core: &tokenizers::Tokenizer,
         policy: TokenEventDecodePolicy,
         added: &serde_json::Value,
     ) -> Result<Self, String> {
         policy.validate_inventory(core.get_vocab_size(false))?;
+        if policy.prepend_scheme != crate::TokenEventPrependScheme::Never {
+            return Err("GGUF WordPiece requires prepend_scheme=never; use add_space_prefix to control initial space removal".into());
+        }
         if let Some(id) = policy
             .token_types
             .iter()
@@ -35,6 +83,13 @@ impl WordPieceEvents {
                 .and_then(|v| u32::try_from(v).ok())
                 .filter(|&id| (id as usize) < seen.len())
                 .ok_or("GGUF WordPiece added_tokens entry needs an in-range vocabulary id")?;
+            for flag in ["single_word", "lstrip", "rstrip", "normalized", "special"] {
+                if !row[flag].is_boolean() {
+                    return Err(format!(
+                        "GGUF WordPiece added_tokens row {id} needs a boolean {flag}; restore the matching flags"
+                    ));
+                }
+            }
             let kind = policy.token_types[id as usize];
             if std::mem::replace(&mut seen[id as usize], true)
                 || !(kind.is_special() || kind == TokenEventKind::UserDefined)

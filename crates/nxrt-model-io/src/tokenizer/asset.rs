@@ -648,11 +648,50 @@ mod tests {
                 "{missing}: {err}"
             );
         }
-        for (key, value) in [
-            ("/added_tokens/2/special", serde_json::json!(false)),
-            ("/added_tokens/2/id", serde_json::json!(0)),
-            ("/added_tokens/2/content", serde_json::json!("wrong")),
-            ("/added_tokens", serde_json::json!([])),
+        for (key, value, field) in [
+            (
+                "/model/continuing_subword_prefix",
+                serde_json::json!("##"),
+                "continuing_subword_prefix",
+            ),
+            (
+                "/model/unk_token",
+                serde_json::json!("missing"),
+                "unk_token",
+            ),
+            (
+                "/gguf_wordpiece/prepend_scheme",
+                serde_json::json!("first"),
+                "prepend_scheme",
+            ),
+            (
+                "/post_processor/special_tokens/[SEP]/ids/0",
+                serde_json::json!(99),
+                "post_processor",
+            ),
+            (
+                "/padding",
+                serde_json::json!({"strategy":{"Fixed":2},"direction":"Right",
+                "pad_to_multiple_of":null,"pad_id":99,"pad_type_id":0,"pad_token":"[PAD]"}),
+                "pad_id",
+            ),
+            (
+                "/added_tokens/1/normalized",
+                serde_json::json!("false"),
+                "added_tokens",
+            ),
+            (
+                "/added_tokens/2/special",
+                serde_json::json!(false),
+                "added_tokens",
+            ),
+            ("/added_tokens/2/id", serde_json::json!(0), "added_tokens"),
+            (
+                "/added_tokens/2/content",
+                serde_json::json!("wrong"),
+                "added_tokens",
+            ),
+            ("/added_tokens", serde_json::json!([]), "added_tokens"),
         ] {
             let mut bad = doc.clone();
             *bad.pointer_mut(key).unwrap() = value;
@@ -660,7 +699,7 @@ mod tests {
                 Tokenizer::from_json_bytes(&serde_json::to_vec(&bad).unwrap(), "conflicting rows")
                     .err()
                     .expect("invalid WordPiece metadata was accepted");
-            assert!(err.to_string().contains("added_tokens"), "{key}: {err}");
+            assert!(err.to_string().contains(field), "{key}: {err}");
         }
     }
 
