@@ -44,7 +44,12 @@ pub(crate) struct CompiledComponentMeta {
     pub(crate) stage_key: String,
     pub(crate) shared_aliased_ports: HashMap<String, String>,
     pub(crate) shared_aliased_inputs: HashSet<String>,
+    pub(crate) has_multi_cell_ports: bool,
     pub(crate) output_ownership_companions: std::collections::BTreeSet<String>,
+    /// Output port -> axis indices whose declared state cell has `Growing` or
+    /// `Bounded` recurrence. Only those specific `(port, axis)` pairs may
+    /// advance beyond the component's input symbol binding on an invocation.
+    pub(crate) dynamic_output_axes: HashMap<String, Vec<usize>>,
 }
 
 /// Frozen, `Send + Sync` fast-path index stored inside `Arc<WorkflowPlan>`.
@@ -85,18 +90,54 @@ impl WorkflowFastIndex {
         }
         let has_indexed_scatter = !indexed_scatter_components.is_empty();
 
+        let mut carry_output_axes: HashMap<String, Vec<usize>> = HashMap::new();
+        collect_loop_carry_dynamic_outputs(compiled.graph(), workflow, &mut carry_output_axes);
+
         let mut components = HashMap::with_capacity(workflow.components.len());
         for (name, declaration) in &workflow.components {
             let mut shared_aliased_ports = HashMap::new();
+            let mut output_port_claim_counts: HashMap<&str, usize> = HashMap::new();
+            let mut input_port_claim_counts: HashMap<&str, usize> = HashMap::new();
+            let mut dynamic_output_axes: HashMap<String, Vec<usize>> = HashMap::new();
             if let Some(serving) = workflow.serving.as_ref() {
+                for group in serving.state_service.groups.values() {
+                    if let Some(aliases) = group.ports.get(name) {
+                        for (cell_name, alias) in aliases {
+                            *input_port_claim_counts
+                                .entry(alias.input.as_str())
+                                .or_default() += 1;
+                            if let Some(output) = &alias.output {
+                                *output_port_claim_counts.entry(output.as_str()).or_default() += 1;
+                                if let Some(state) = workflow.state.get(cell_name)
+                                    && let nxrt_metadata::ShapeRecurrence::Growing { axis, .. }
+                                    | nxrt_metadata::ShapeRecurrence::Bounded { axis, .. } =
+                                        &state.recurrence
+                                {
+                                    let axes =
+                                        dynamic_output_axes.entry(output.clone()).or_default();
+                                    if !axes.contains(axis) {
+                                        axes.push(*axis);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 for group in serving.state_service.groups.values() {
                     if group.aliasing == StateAliasing::Forbidden {
                         continue;
                     }
                     if let Some(aliases) = group.ports.get(name) {
                         for alias in aliases.values() {
+                            // A shared component invoked across multiple passes
+                            // (e.g. a looped-transformer recurrent block) binds
+                            // distinct state cells to the same port name; never
+                            // skip refreshing its input buffer across passes.
                             if alias.access == StatePortAccess::ReadWrite
                                 && let Some(output) = &alias.output
+                                && input_port_claim_counts.get(alias.input.as_str()).copied()
+                                    == Some(1)
+                                && output_port_claim_counts.get(output.as_str()).copied() == Some(1)
                             {
                                 shared_aliased_ports.insert(output.clone(), alias.input.clone());
                             }
@@ -104,6 +145,14 @@ impl WorkflowFastIndex {
                     }
                 }
             }
+            collect_component_dynamic_output_axes(
+                compiled.graph(),
+                name,
+                &carry_output_axes,
+                &mut dynamic_output_axes,
+            );
+            let has_multi_cell_ports = input_port_claim_counts.values().any(|&count| count > 1)
+                || output_port_claim_counts.values().any(|&count| count > 1);
             let shared_aliased_inputs = shared_aliased_ports.values().cloned().collect();
             let output_ownership_companions =
                 super::super::batching::component_output_ownership_companions(declaration);
@@ -113,7 +162,9 @@ impl WorkflowFastIndex {
                     stage_key: format!("component:{name}"),
                     shared_aliased_ports,
                     shared_aliased_inputs,
+                    has_multi_cell_ports,
                     output_ownership_companions,
+                    dynamic_output_axes,
                 },
             );
         }
@@ -439,6 +490,115 @@ fn collect_uses_outside_body(
         uses.insert(output.clone());
     }
     walk(root, body as *const WorkflowNode, uses, has_opaque_island);
+}
+
+fn collect_loop_carry_dynamic_outputs(
+    node: &WorkflowNode,
+    workflow: &WorkflowSpec,
+    out: &mut HashMap<String, Vec<usize>>,
+) {
+    match node {
+        WorkflowNode::Sequence { nodes } => {
+            for child in nodes {
+                collect_loop_carry_dynamic_outputs(child, workflow, out);
+            }
+        }
+        WorkflowNode::Loop {
+            setup,
+            body,
+            carried,
+            ..
+        } => {
+            for carry in carried {
+                if let Some(state) = workflow.state.get(&carry.cell)
+                    && let nxrt_metadata::ShapeRecurrence::Growing { axis, .. }
+                    | nxrt_metadata::ShapeRecurrence::Bounded { axis, .. } = &state.recurrence
+                {
+                    let axes = out.entry(carry.body_output.clone()).or_default();
+                    if !axes.contains(axis) {
+                        axes.push(*axis);
+                    }
+                }
+            }
+            collect_loop_carry_dynamic_outputs(setup, workflow, out);
+            collect_loop_carry_dynamic_outputs(body, workflow, out);
+        }
+        WorkflowNode::Branch { cases, default, .. } => {
+            for branch in cases.values() {
+                collect_loop_carry_dynamic_outputs(branch, workflow, out);
+            }
+            if let Some(default) = default {
+                collect_loop_carry_dynamic_outputs(default, workflow, out);
+            }
+        }
+        WorkflowNode::Invoke { .. }
+        | WorkflowNode::Emit { .. }
+        | WorkflowNode::Transfer { .. }
+        | WorkflowNode::ExecutionIsland { .. } => {}
+    }
+}
+
+fn collect_component_dynamic_output_axes(
+    node: &WorkflowNode,
+    target_component: &str,
+    carry_output_axes: &HashMap<String, Vec<usize>>,
+    out: &mut HashMap<String, Vec<usize>>,
+) {
+    if carry_output_axes.is_empty() {
+        return;
+    }
+    match node {
+        WorkflowNode::Sequence { nodes } => {
+            for child in nodes {
+                collect_component_dynamic_output_axes(
+                    child,
+                    target_component,
+                    carry_output_axes,
+                    out,
+                );
+            }
+        }
+        WorkflowNode::Invoke {
+            component, outputs, ..
+        } if component == target_component => {
+            for (port, binding) in outputs {
+                if let Some(axes) = carry_output_axes.get(binding) {
+                    let entry = out.entry(port.clone()).or_default();
+                    for &axis in axes {
+                        if !entry.contains(&axis) {
+                            entry.push(axis);
+                        }
+                    }
+                }
+            }
+        }
+        WorkflowNode::Loop { setup, body, .. } => {
+            collect_component_dynamic_output_axes(setup, target_component, carry_output_axes, out);
+            collect_component_dynamic_output_axes(body, target_component, carry_output_axes, out);
+        }
+        WorkflowNode::Branch { cases, default, .. } => {
+            for branch in cases.values() {
+                collect_component_dynamic_output_axes(
+                    branch,
+                    target_component,
+                    carry_output_axes,
+                    out,
+                );
+            }
+            if let Some(default) = default {
+                collect_component_dynamic_output_axes(
+                    default,
+                    target_component,
+                    carry_output_axes,
+                    out,
+                );
+            }
+        }
+        WorkflowNode::Invoke { .. }
+        | WorkflowNode::Emit { .. }
+        | WorkflowNode::Transfer { .. }
+        | WorkflowNode::ExecutionIsland { .. } => {}
+    }
 }
 
 #[cfg(test)]
