@@ -44,6 +44,7 @@ pub mod expert_banks;
 pub use expert_banks::ExpertBankMetadata;
 pub mod float8_cast;
 pub mod gemm;
+pub mod host_buffer;
 mod host_output;
 pub mod host_parallel;
 pub use host_output::HostOutputBytes;

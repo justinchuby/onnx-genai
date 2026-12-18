@@ -5,7 +5,7 @@ Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separatio
 ## Owns
 - Core Execution Provider contract: `ExecutionProvider`, `Kernel`, `KernelFactory`, `TensorView`/`TensorMut`, workspace/resource traits, and inbound ORT EP C ABI bridge.
 - Shared fixed-width host tensor access through `TensorView` and `TensorMut`, including strided and byte-backed storage.
-- Checked host-visible buffer copying, independent of concrete EP allocation and scheduling policy.
+- Checked host-visible buffer copying and raw allocation; providers retain their backing owners and retirement policy.
 
 ## Does not own
 - Concrete backend implementations (CPU/CUDA/QNN/Drift) or session executor orchestration.

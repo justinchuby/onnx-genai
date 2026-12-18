@@ -3060,7 +3060,12 @@ impl ExecutionProvider for DriftProvider {
     }
 
     fn allocate(&self, size: usize, alignment: usize) -> Result<DeviceBuffer> {
-        self.host.allocate(size, alignment)
+        nxrt_ep_api::host_buffer::allocate(
+            self.host.raw_host_allocator().as_ref(),
+            self.device_id(),
+            size,
+            alignment,
+        )
     }
     fn deallocate(&self, buffer: DeviceBuffer) -> Result<()> {
         self.host.deallocate(buffer)
