@@ -575,10 +575,11 @@ strict mapped Metal sessions in the search. Use a trusted library.
 ```
 
 Each subset of eligible model indices up to `max_sessions` runs as a
-separate experiment. The limit counts whole-graph Metal sessions only.
+separate experiment. The limit counts primary Metal decoders, including
+phase splits and pipelines.
 Other workers keep their original mixed policy including any configured
 projection plugin. The probe reallocates the FP16 budget among these
-remaining workers. The empty subset is the reference and counts toward
+remaining workers. By default the empty subset is the reference and counts toward
 `max_candidates`. Oversized searches fail before loading weights. Only
 include models that support fixed attention. Any failure to compile or
 match the reference greedy tokens aborts calibration.
@@ -604,6 +605,64 @@ for Drift, with the 0.5B model on ANE and CPU. Staggered execution took
 196 ms in validation. Concurrent and staggered calibration medians for
 this mixed pair differed by about 1 ms. Recalibrate for the deployment
 load before choosing a schedule.
+
+### Search layer boundaries across models
+
+Each model can offer interior layer boundaries in `pipeline_cuts`. For
+example, adapt the two-model configuration above before writing it to disk.
+
+```python
+for model, cut in zip(plan["models"], [3, 1], strict=True):
+    model.update(pipeline_cuts=[cut], ane_decode=True, ane_direct_input=True,
+                 decode_steps=12, drift_projection=None)
+plan["drift_search"].update(whole_reference=True, max_sessions=2,
+                            require_drift_decode=True, max_candidates=4)
+```
+
+This compares both whole models, each prefix with its peer on whole Drift,
+and both prefixes together. Set `require_drift_decode` to false and raise
+`max_candidates` to nine to include Host routes. Setting `include_split`
+adds a separate Host prefill option per model. With both switches enabled
+the example has nine combinations. Guarded requests keep whole Drift peers.
+
+Cuts require distinct positive boundaries, positive decode steps and
+`whole_reference` with all models eligible. Each trial uses one owner per
+model. The Host prefix runs attention and eligible ANE projections, with a
+Drift suffix and shared fixed KV storage. The planner prices regions from
+each optimized prefix under the same `ane_weight_bytes` cap as other Host
+regions. A prefix left with no funded region rejects that candidate. The
+probe also checks every greedy token against whole Drift, verifies that
+every forward used both stages and checks for actual ANE calls. A winning
+pipeline exports its cut, funded regions and one worker for `--apple-plan`.
+Use `--pipeline-plan` for the separate two-replica throughput experiment.
+
+After latency and token checks, `drift_search.min_pipeline_gain_percent`
+defaults to 3. A pipeline must beat the best feasible placement without
+layer cuts by more than this percentage on the workload score including
+any amortized setup charge. The margin does not apply between cuts or
+when every alternative without cuts failed a gate.
+
+On M5 Ultra, Qwen2.5 Q4_0 0.5B and 1.5B with 84 and 78 prompt tokens,
+12 decode steps each, 8 CPU threads, concurrent arrivals and a shared
+161,021,952-byte FP16 budget gave these warm medians over three rounds.
+
+| Small / large | Pair completion (ms) |
+|---|---:|
+| Drift / Drift | 116.85 |
+| Cut 3 / Drift | 118.41 |
+| Drift / cut 1 | 132.81 |
+| Cut 3 / cut 1 | 139.62 |
+
+At 82,575,360 bytes the joint cut lost funding. In a seven-round trial
+the small cut alone scored 116.97 ms against 117.25 ms for both on Drift.
+Before adding the margin, we deployed those two plans in ABBA order with
+25 simultaneous request pairs per process, dropping five warmups each.
+Both delivered about 216 output tokens/s including prefill. The small
+model's HTTP decode rate fell from 202–204 to 159–160 tokens/s with the
+cut. All text matched. Each cut process reported 327 split forwards,
+zero whole fallbacks and zero ANE input staging bytes. Input staging
+counters exclude KV updates and other traffic. This near tie motivated
+the margin. Recheck on the target workload and hardware.
 
 ### Serve the measured multi-model placement
 
