@@ -57,7 +57,6 @@ native-backend = ["nxrt-engine/native-backend"]
 
 [dependencies]
 nxrt-model-io = { workspace = true }
-nxrt-loader = { workspace = true }
 cap-std = "4.0.3"
 nxrt-memory-api = { workspace = true }
 nxrt-engine = { path = "../nxrt-engine", version = "=0.1.0-dev.8", default-features = false }
@@ -108,6 +107,7 @@ windows-sys = { version = "0.61", features = [
 [dev-dependencies]
 fancy-regex = { package = "nxrt-fancy-regex", path = "../nxrt-fancy-regex", version = "=0.1.0-dev.8" }
 half = { workspace = true }
+nxrt-loader = { workspace = true }
 upstream-tokenizers = { package = "tokenizers", version = "=0.23.2", default-features = false, features = ["fancy-regex"] }
 prost = { workspace = true }
 nxrt-engine = { path = "../nxrt-engine", version = "=0.1.0-dev.8", default-features = false, features = ["test-output-staging", "workflow-test-support"] }
