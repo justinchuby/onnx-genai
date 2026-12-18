@@ -9,7 +9,7 @@
 //! 1. **View bounds** — kernels only read/write within the extent a
 //!    [`TensorView`](nxrt_ep_api::TensorView)'s shape/strides/offset
 //!    describe; the caller that owns the backing buffer verifies storage bounds
-//!    via [`crate::strided::view_in_bounds`] before dispatch (a `TensorView`
+//!    via [`nxrt_ep_api::tensor::view_in_bounds`] before dispatch (a `TensorView`
 //!    cannot see its allocation size).
 //! 2. **Single-free** — every [`allocate`](CpuExecutionProvider::allocate)
 //!    pairs with exactly one [`deallocate`](CpuExecutionProvider::deallocate);
