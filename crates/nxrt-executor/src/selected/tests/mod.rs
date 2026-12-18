@@ -4112,6 +4112,209 @@ fn generic_declared_present_kv_output_is_collected_as_growing() {
     );
 }
 
+#[test]
+fn logical_boundary_append_marks_its_axis_without_cache_names_or_rank_four() {
+    for (legacy_names, appended_extent) in [(false, 1), (false, 0), (true, 1), (true, 0)] {
+        let mut graph = Graph::new();
+        graph.set_opset_import(String::new(), 17);
+        let channels = graph.intern_symbol("channels");
+        let old_extent = graph.intern_symbol("old_extent");
+        let new_extent = graph.intern_symbol("new_extent");
+        let shape = |tail| {
+            if legacy_names {
+                vec![
+                    Dim::Static(1),
+                    Dim::Static(1),
+                    Dim::Symbolic(channels),
+                    tail,
+                ]
+            } else {
+                vec![Dim::Symbolic(channels), tail]
+            }
+        };
+        let input = graph.create_named_value(
+            if legacy_names { "past.0.key" } else { "buffer" },
+            DataType::Float32,
+            shape(Dim::Symbolic(old_extent)),
+        );
+        let append = graph.create_named_value(
+            "frame",
+            DataType::Float32,
+            shape(Dim::Static(appended_extent)),
+        );
+        let output = graph.create_named_value(
+            if legacy_names {
+                "present.0.key"
+            } else {
+                "updated"
+            },
+            DataType::Float32,
+            shape(Dim::Symbolic(new_extent)),
+        );
+        graph.add_input(input);
+        graph.add_input(append);
+        graph.add_output(output);
+        let mut concat = Node::new(
+            NodeId(0),
+            "Concat",
+            vec![Some(input), Some(append)],
+            vec![output],
+        );
+        concat.attributes.insert("axis".into(), Attribute::Int(-1));
+        graph.insert_node(concat);
+
+        let growing = compute_capture_growing_symbols(&graph);
+        assert_eq!(growing.contains(&old_extent), appended_extent != 0);
+        assert_eq!(growing.contains(&new_extent), appended_extent != 0);
+        assert!(!growing.contains(&channels));
+    }
+}
+
+#[test]
+fn fixed_offset_append_is_not_treated_as_opaque_named_growth() {
+    let mut graph = Graph::new();
+    graph.set_opset_import(nxrt_ir::RUNTIME_DOMAIN, 1);
+    let capacity = graph.intern_symbol("capacity");
+    let shape = vec![
+        Dim::Static(1),
+        Dim::Static(1),
+        Dim::Symbolic(capacity),
+        Dim::Static(4),
+    ];
+    let input = graph.create_named_value("past.0.key", DataType::Float32, shape.clone());
+    let output = graph.create_named_value("present.0.key", DataType::Float32, shape);
+    let frame = graph.create_named_value("frame", DataType::Float32, static_shape([1, 1, 1, 4]));
+    let position = graph.create_named_value("position", DataType::Int64, static_shape([1, 1]));
+    for value in [input, frame, position] {
+        graph.add_input(value);
+    }
+    graph.add_output(output);
+    let mut append = Node::new(
+        NodeId(0),
+        KV_CAPACITY_APPEND_OP,
+        vec![Some(input), Some(frame), Some(position)],
+        vec![output],
+    );
+    append.set_domain(KV_CAPACITY_APPEND_DOMAIN);
+    graph.insert_node(append);
+    assert!(!compute_capture_growing_symbols(&graph).contains(&capacity));
+}
+
+#[test]
+fn fixed_append_total_does_not_hide_an_opaque_variable_prefix() {
+    let mut graph = Graph::new();
+    graph.set_opset_import(String::new(), 17);
+    let prefix = graph.intern_symbol("prefix");
+    let suffix = graph.intern_symbol("suffix");
+    let shape = |extent| vec![Dim::Static(1), Dim::Static(1), extent, Dim::Static(4)];
+    let past = graph.create_named_value(
+        "past.0.key",
+        DataType::Float32,
+        shape(Dim::Symbolic(prefix)),
+    );
+    let frame = graph.create_named_value("frame", DataType::Float32, shape(Dim::Symbolic(suffix)));
+    let present =
+        graph.create_named_value("present.0.key", DataType::Float32, shape(Dim::Static(16)));
+    graph.add_input(past);
+    graph.add_input(frame);
+    graph.add_output(present);
+    let mut append = Node::new(
+        NodeId(0),
+        "Concat",
+        vec![Some(past), Some(frame)],
+        vec![present],
+    );
+    append.attributes.insert("axis".into(), Attribute::Int(2));
+    graph.insert_node(append);
+
+    assert!(compute_capture_growing_symbols(&graph).contains(&prefix));
+}
+
+#[test]
+fn classified_append_does_not_hide_the_opaque_use_of_a_shared_state_input() {
+    let mut graph = Graph::new();
+    graph.set_opset_import(String::new(), 17);
+    graph.set_opset_import("test.state", 1);
+    let sequence = graph.intern_symbol("sequence");
+    let width = graph.intern_symbol("width");
+    let next_width = graph.intern_symbol("next_width");
+    let opaque_sequence = graph.intern_symbol("opaque_sequence");
+    let shape = |sequence, width| vec![Dim::Static(1), Dim::Static(1), sequence, width];
+    let past = graph.create_named_value(
+        "past.0.key",
+        DataType::Float32,
+        shape(Dim::Symbolic(sequence), Dim::Symbolic(width)),
+    );
+    let frame = graph.create_named_value(
+        "frame",
+        DataType::Float32,
+        shape(Dim::Symbolic(sequence), Dim::Static(1)),
+    );
+    let expanded = graph.create_named_value(
+        "wider",
+        DataType::Float32,
+        shape(Dim::Symbolic(sequence), Dim::Symbolic(next_width)),
+    );
+    let present = graph.create_named_value(
+        "present.0.key",
+        DataType::Float32,
+        shape(Dim::Symbolic(opaque_sequence), Dim::Symbolic(width)),
+    );
+    graph.add_input(past);
+    graph.add_input(frame);
+    graph.add_output(expanded);
+    graph.add_output(present);
+    let mut append = Node::new(
+        NodeId(0),
+        "Concat",
+        vec![Some(past), Some(frame)],
+        vec![expanded],
+    );
+    append.attributes.insert("axis".into(), Attribute::Int(-1));
+    graph.insert_node(append);
+    let mut lexical_graph = graph.clone();
+    let mut opaque = Node::new(NodeId(0), "StateUpdate", vec![Some(past)], vec![present]);
+    opaque.set_domain("test.state");
+    graph.insert_node(opaque);
+
+    let cond = lexical_graph.create_named_value("condition", DataType::Bool, static_shape([]));
+    lexical_graph.add_input(cond);
+    let owner =
+        lexical_graph.insert_node(Node::new(NodeId(0), "If", vec![Some(cond)], vec![present]));
+    let mut body = Graph::new();
+    body.set_opset_import("test.state", 1);
+    let branch_prefix = Dim::Symbolic(body.intern_symbol("branch_prefix"));
+    let branch_present = Dim::Symbolic(body.intern_symbol("branch_present"));
+    let branch_width = Dim::Symbolic(body.intern_symbol("branch_width"));
+    let branch_input = body.create_named_value(
+        "past.0.key",
+        DataType::Float32,
+        shape(branch_prefix, branch_width),
+    );
+    let branch_output = body.create_named_value(
+        "branch_result",
+        DataType::Float32,
+        shape(branch_present, branch_width),
+    );
+    let mut update = Node::new(
+        NodeId(0),
+        "StateUpdate",
+        vec![Some(branch_input)],
+        vec![branch_output],
+    );
+    update.set_domain("test.state");
+    body.insert_node(update);
+    body.add_output(branch_output);
+    lexical_graph.set_subgraph(owner, "then_branch", body.clone());
+    lexical_graph.set_subgraph(owner, "else_branch", body);
+    assert_eq!(lexical_graph.value(past).consumers().len(), 1);
+    assert_eq!(lexical_graph.captured_inputs_by_node()[&owner], [past]);
+
+    let expected = HashSet::from([sequence, width, next_width, opaque_sequence]);
+    assert_eq!(compute_capture_growing_symbols(&graph), expected);
+    assert_eq!(compute_capture_growing_symbols(&lexical_graph), expected);
+}
+
 // Design tradeoff of the growing DENYLIST (the accepted fallback): a benign
 // FRESH symbol — one warm-decode-seeded from a data-dependent extent, neither
 // batch/query-seq nor on a KV sequence axis — is NOT in the growing set, so an op
