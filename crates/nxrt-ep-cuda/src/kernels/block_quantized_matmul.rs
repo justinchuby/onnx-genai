@@ -1153,19 +1153,6 @@ impl BlockQuantizedMatMulKernel {
         m: usize,
         workspace: Option<WorkspaceView>,
     ) -> Result<()> {
-        let misaligned = [
-            ("packed_B", packed, format.weight_alignment()),
-            ("A", activation, std::mem::align_of::<f32>()),
-            ("bias", bias, std::mem::align_of::<f32>()),
-            ("Y", output, std::mem::align_of::<f32>()),
-        ]
-        .into_iter()
-        .find(|&(_, pointer, alignment)| pointer % alignment as u64 != 0);
-        if let Some((name, pointer, alignment)) = misaligned {
-            return Err(error(format!(
-                "integer activation_arithmetic {format:?} needs {name} to start on a {alignment}-byte boundary, but its device origin 0x{pointer:x} does not; materialize {name} into its own allocation"
-            )));
-        }
         let layout = super::q8_projection::Q8Layout::new(format, m, self.k)?;
         let ws = workspace
             .filter(|ws| ws.bytes() >= layout.total)

@@ -1798,7 +1798,7 @@ impl ExecutionProvider for CudaExecutionProvider {
     }
 
     fn replay_owned_device_graph(&self, token: DeviceGraphToken) -> Result<()> {
-        self.runtime.replay_owned_graph(token)
+        self.replay_owned_with_validation(token, || self.runtime.replay_owned_graph(token))
     }
 
     fn replay_owned_device_graph_segment(
@@ -1806,7 +1806,9 @@ impl ExecutionProvider for CudaExecutionProvider {
         token: DeviceGraphToken,
         index: usize,
     ) -> Result<()> {
-        self.runtime.replay_owned_graph_segment(token, index)
+        self.replay_owned_with_validation(token, || {
+            self.runtime.replay_owned_graph_segment(token, index)
+        })
     }
 
     fn reset_owned_device_graph(&self, token: DeviceGraphToken) -> Result<bool> {
@@ -2169,6 +2171,13 @@ impl Drop for CudaExecutionProvider {
         let _ = self.runtime.reset_graph();
         let _ = self.runtime.reset_graph_in(DeviceGraphSlot::Verify);
         self.drain_all_route_residency();
+        if let Some(validation) = self.owned_replay_validation.as_mut()
+            && let Ok(registration) = validation.get_mut()
+        {
+            let _ = self
+                .runtime
+                .unregister_device_validation_owner(registration);
+        }
         // Residency is retired first so its pages can still enqueue, then the
         // queue is closed: nothing else can reach this provider afterwards.
         self.retire_residency();

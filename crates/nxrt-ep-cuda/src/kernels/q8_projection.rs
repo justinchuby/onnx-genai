@@ -64,13 +64,14 @@ impl Q8Format {
         }
     }
 
-    /// Byte alignment the kernels' weight loads need at the packed origin:
-    /// Q4_K/Q5_K blocks are read with 16-byte vector loads, every other
-    /// format with 2-byte loads (its block size is even).
-    pub(super) fn weight_alignment(self) -> usize {
+    /// Byte alignment the selected projection kernel's weight loads need at
+    /// the packed origin: the Q4_K/Q5_K row kernel reads blocks with 16-byte
+    /// vector loads; the tile kernel and every other format stage weights with
+    /// 2-byte loads (every block size is even).
+    fn weight_alignment(self, tiled: bool) -> usize {
         match self {
-            Self::Q4K | Self::Q5K => 16,
-            Self::Q6K | Self::Q8_0 | Self::Q4_0 | Self::Q5_0 => 2,
+            Self::Q4K | Self::Q5K if !tiled => 16,
+            _ => 2,
         }
     }
 
@@ -247,6 +248,22 @@ pub(super) fn launch(runtime: &CudaRuntime, p: &Q8Projection) -> Result<()> {
     if p.rows == 0 || p.n == 0 {
         return Ok(());
     }
+    let tiled = p.rows >= GEMM_MIN_ROWS && p.rows.div_ceil(GEMM_TILE_ROWS) <= MAX_GRID_Y;
+    let f32_align = std::mem::align_of::<f32>();
+    let misaligned = [
+        ("packed_B", p.packed, p.format.weight_alignment(tiled)),
+        ("A", p.activation, f32_align),
+        ("bias", p.bias, f32_align),
+        ("Y", p.output, f32_align),
+    ]
+    .into_iter()
+    .find(|&(_, pointer, alignment)| pointer % alignment as u64 != 0);
+    if let Some((name, pointer, alignment)) = misaligned {
+        return Err(EpError::KernelFailed(format!(
+            "BlockQuantizedMatMul integer activation_arithmetic {:?} with M={} needs {name} to start on a {alignment}-byte boundary, but its device origin 0x{pointer:x} does not; materialize {name} into its own allocation",
+            p.format, p.rows
+        )));
+    }
     let blocks = p.k.div_ceil(p.format.block_values());
     let (k, n, blocks_i32) = (
         as_i32("K", p.k)?,
@@ -290,7 +307,6 @@ pub(super) fn launch(runtime: &CudaRuntime, p: &Q8Projection) -> Result<()> {
     }
     .map_err(|error| driver_err(&format!("launch {}", p.format.quantize_entry()), error))?;
 
-    let tiled = p.rows >= GEMM_MIN_ROWS && p.rows.div_ceil(GEMM_TILE_ROWS) <= MAX_GRID_Y;
     let entry = if tiled {
         p.format.gemm_entry()
     } else {

@@ -611,6 +611,131 @@ fn block_quantized_integer_arithmetic_matches_cpu_bit_for_bit() {
     ignore = "requires CUDA device; enable the gpu-tests feature on a CUDA runner"
 )]
 #[test]
+fn plugin_owned_graph_replay_reports_integer_arithmetic_violations() {
+    let ep = CudaExecutionProvider::new_for_ort_plugin()
+        .expect("CUDA device for the ORT plugin provider");
+    let runtime = ep.runtime();
+    let (m, k, n) = (1usize, 512usize, 37usize);
+    let format = "gguf:q4_k";
+    let (qk, block_bytes) = format_info(format);
+    let packed_shape = [n, k.div_ceil(qk), block_bytes];
+    let (activations, packed, _) = random_gemm_case(format, m, k, n);
+    let (mut graph, node) = model_node(format, &[m, k], &packed_shape, &[m, n], k, n, false);
+    for mut node in graph.nodes_mut() {
+        node.attributes_mut().insert(
+            "activation_arithmetic".into(),
+            Attribute::String(b"q8_k".to_vec()),
+        );
+        node.attributes_mut()
+            .insert("block_layout_version".into(), Attribute::Int(3));
+    }
+    let model = Model::new(&graph);
+    let kernel = ep
+        .get_kernel(
+            model.graph.node(node),
+            &[vec![m, k], packed_shape.to_vec()],
+            1,
+        )
+        .unwrap();
+    let to_bytes = |values: &[f32]| -> Vec<u8> {
+        values
+            .iter()
+            .flat_map(|value| value.to_ne_bytes())
+            .collect()
+    };
+    let activation = ep.allocate(m * k * 4, 256).unwrap();
+    let weights = ep.allocate(packed.len(), 256).unwrap();
+    let mut output = ep.allocate(m * n * 4, 256).unwrap();
+    // SAFETY: each allocation covers the bytes written to it.
+    unsafe {
+        runtime
+            .htod(&to_bytes(&activations), cuptr(activation.as_ptr()))
+            .unwrap();
+        runtime.htod(&packed, cuptr(weights.as_ptr())).unwrap();
+    }
+    let (a_shape, a_strides) = ([m, k], compute_contiguous_strides(&[m, k]).unwrap());
+    let w_strides = compute_contiguous_strides(&packed_shape).unwrap();
+    let views = [
+        TensorView::new(
+            DevicePtr(activation.as_ptr()),
+            DataType::Float32,
+            &a_shape,
+            &a_strides,
+            ep.device_id(),
+        ),
+        TensorView::new(
+            DevicePtr(weights.as_ptr()),
+            DataType::Uint8,
+            &packed_shape,
+            &w_strides,
+            ep.device_id(),
+        ),
+    ];
+    let y_shape = [m, n];
+    let y_strides = compute_contiguous_strides(&y_shape).unwrap();
+    let mut outputs = [TensorMut::new(
+        DevicePtrMut(output.as_mut_ptr()),
+        DataType::Float32,
+        &y_shape,
+        &y_strides,
+        ep.device_id(),
+    )];
+    let mut workspace = None;
+    common::execute_kernel(&ep, kernel.as_ref(), &views, &mut outputs, &mut workspace).unwrap();
+
+    let owner = nxrt_ep_api::DeviceGraphOwner::new();
+    let token = ep
+        .begin_owned_device_graph_capture(
+            owner,
+            nxrt_ep_api::DeviceGraphSlot::Primary,
+            None,
+            &[kernel.as_ref()],
+            Vec::new(),
+        )
+        .unwrap();
+    common::execute_kernel(&ep, kernel.as_ref(), &views, &mut outputs, &mut workspace).unwrap();
+    ep.end_owned_device_graph_capture(token).unwrap();
+
+    ep.replay_owned_device_graph(token).unwrap();
+    let mut poisoned = activations.clone();
+    poisoned[7] = f32::NAN;
+    // SAFETY: the activation allocation covers m*k floats.
+    unsafe {
+        runtime
+            .htod(&to_bytes(&poisoned), cuptr(activation.as_ptr()))
+            .unwrap();
+    }
+    let error = ep.replay_owned_device_graph(token).unwrap_err().to_string();
+    assert!(
+        error.contains("flags=0x10000") && error.contains("activation_arithmetic"),
+        "{error}"
+    );
+    // The failed generation was consumed and cleared: valid input replays cleanly.
+    // SAFETY: as above.
+    unsafe {
+        runtime
+            .htod(&to_bytes(&activations), cuptr(activation.as_ptr()))
+            .unwrap();
+    }
+    ep.replay_owned_device_graph(token).unwrap();
+
+    assert!(ep.reset_owned_device_graph(token).unwrap());
+    let error = ep.replay_owned_device_graph(token).unwrap_err().to_string();
+    assert!(error.contains("not installed"), "{error}");
+    ep.retire_owned_device_graphs(owner).unwrap();
+    ep.deallocate(activation).unwrap();
+    ep.deallocate(weights).unwrap();
+    ep.deallocate(output).unwrap();
+    if let Some(workspace) = workspace {
+        ep.deallocate_workspace(workspace).unwrap();
+    }
+}
+
+#[cfg_attr(
+    not(feature = "gpu-tests"),
+    ignore = "requires CUDA device; enable the gpu-tests feature on a CUDA runner"
+)]
+#[test]
 fn block_quantized_gemv_dequant_is_bit_exact_against_cpu() {
     let ep = require_cuda();
     let n = 2usize;

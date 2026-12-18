@@ -3070,12 +3070,18 @@ mod tests {
         let mixed = super::describe_capture_error(
             super::PACKED_GROUPED_CAPTURE_ERROR_ROUTE
                 | super::group_query_attention::GQA_CAPTURE_ERROR_POSITION
+                | super::gather::GATHER_CAPTURE_ERROR_INDEX
+                | super::reduce::REDUCE_CAPTURE_ERROR_AXES
+                | super::index_share::INDEX_SHARE_CAPTURE_ERROR_INDEX
                 | (1 << 30),
         )
         .unwrap();
         assert!(
             mixed.contains("PackedGroupedMatMul expert id")
                 && mixed.contains("GroupQueryAttention")
+                && mixed.contains("DequantizePackedGather")
+                && mixed.contains("differs from the axes recorded")
+                && mixed.contains("non-increasing")
                 && mixed.contains("unrecognized bits 0x40000000"),
             "{mixed}"
         );
@@ -3177,11 +3183,11 @@ pub(crate) fn describe_capture_error(flags: u32) -> Option<String> {
     let table: [(u32, &str); 11] = [
         (
             gather::GATHER_CAPTURE_ERROR_INDEX,
-            "Gather index outside the data axis",
+            "Gather or DequantizePackedGather index outside the gathered axis",
         ),
         (
             reduce::REDUCE_CAPTURE_ERROR_AXES,
-            "Reduce axes outside the input rank",
+            "Reduce axes tensor differs from the axes recorded when the graph was captured (recapture with the new axes)",
         ),
         (
             indexing::SCATTER_CAPTURE_ERROR_INDEX,
@@ -3189,7 +3195,7 @@ pub(crate) fn describe_capture_error(flags: u32) -> Option<String> {
         ),
         (
             index_share::INDEX_SHARE_CAPTURE_ERROR_INDEX,
-            "IndexShare index outside the cache",
+            "IndexShare selected_indices row invalid (index outside [0, total_seq), duplicate or non-increasing index, index after -1 padding, index below -1, or an all-padding row)",
         ),
         (
             indexing::GATHER_ELEMENTS_CAPTURE_ERROR_INDEX,

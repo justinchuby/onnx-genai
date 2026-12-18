@@ -409,6 +409,10 @@ pub struct CudaExecutionProvider {
         Option<nxrt_optimizer::quantized_matmul::PackedArithmeticPolicy>,
         String,
     >,
+    /// Set for plugin-constructed providers, whose hosts have no request-level
+    /// latch read: each owned graph replay then runs inside its own validation
+    /// generation and reports violations from the replay call itself.
+    owned_replay_validation: Option<Mutex<nxrt_ep_api::DeviceValidationRegistration>>,
 }
 
 struct RouteFinalizationAdmissionGuard<'a> {
@@ -909,6 +913,7 @@ impl CudaExecutionProvider {
             packed_arithmetic: nxrt_optimizer::quantized_matmul::PackedArithmeticPolicy::from_env(
                 crate::kernels::implements_packed_arithmetic,
             ),
+            owned_replay_validation: None,
         };
         if let Some(residency) = provider.residency.as_ref() {
             residency
@@ -1393,22 +1398,72 @@ impl CudaExecutionProvider {
         ordinal: u32,
         offload_policy: Option<DeviceOffloadPolicy>,
     ) -> Result<Self> {
-        let provider = Self::new_with_offload_policy_and_contract(
+        let mut provider = Self::new_with_offload_policy_and_contract(
             ordinal,
             offload_policy.unwrap_or_else(DeviceOffloadPolicy::from_env),
             ConvTransposeContract::OrtPlugin,
             false,
         )?;
-        provider.require_synchronous_eager_validation();
+        provider.require_synchronous_validation()?;
         Ok(provider)
     }
 
-    /// ORT plugin `Compute` returns after each kernel without a request-level
-    /// read of the device validation latch, so eager kernels must report
-    /// index, position and arithmetic violations synchronously rather than
-    /// deferring them to a check that never runs.
-    fn require_synchronous_eager_validation(&self) {
+    /// Plugin hosts (ORT `Compute`, the owned graph ABI) never read the
+    /// device validation latch at a request boundary. Eager kernels therefore
+    /// report index, position and arithmetic violations synchronously, and
+    /// each owned graph replay validates its own generation before returning.
+    fn require_synchronous_validation(&mut self) -> Result<()> {
         self.runtime.set_defer_eager_sync(false);
+        self.owned_replay_validation =
+            Some(Mutex::new(self.runtime.register_device_validation_owner()?));
+        Ok(())
+    }
+
+    /// Replay one owned graph inside its own validation generation, so a
+    /// latched violation fails this call rather than surfacing in no later
+    /// read. The token and capture state are checked before the generation
+    /// clears the latch, so a rejected replay never records work into an
+    /// active capture.
+    pub(crate) fn replay_owned_with_validation(
+        &self,
+        token: DeviceGraphToken,
+        replay: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        let Some(validation) = self.owned_replay_validation.as_ref() else {
+            return replay();
+        };
+        if self.runtime.is_capturing()? {
+            return Err(EpError::KernelFailed(
+                "cuda_ep: cannot replay an owned CUDA graph while the stream is capturing; end or abort the active capture first".into(),
+            ));
+        }
+        if !self.runtime.has_owned_graph(token)? {
+            return Err(EpError::KernelFailed(format!(
+                "cuda_ep: owned CUDA graph {token:?} is not installed; capture it before replaying"
+            )));
+        }
+        let registration = validation.lock().map_err(|_| {
+            EpError::KernelFailed("cuda_ep: owned replay validation lock is poisoned".into())
+        })?;
+        let generation = self.runtime.begin_device_validation(&registration)?;
+        if let Err(error) = self.runtime.activate_device_validation(generation) {
+            let _ = self.runtime.abort_device_validation_submission(generation);
+            return Err(error);
+        }
+        let replayed = replay();
+        let completed = self.runtime.synchronize();
+        let flags = self
+            .runtime
+            .consume_device_validation(&registration, generation);
+        replayed?;
+        completed?;
+        match flags? {
+            0 => Ok(()),
+            flags => Err(EpError::KernelFailed(format!(
+                "cuda_ep: owned CUDA graph replay failed device validation (flags=0x{flags:x}): {}; its outputs are invalid",
+                crate::kernels::describe_capture_error(flags).unwrap_or_default()
+            ))),
+        }
     }
 
     /// Construct a stateless Native plugin with only authority-managed VMM.
@@ -1449,7 +1504,8 @@ impl CudaExecutionProvider {
                 "CUDA device {ordinal} cannot expose governed plugin allocation without authority-managed VMM; use a device and driver that support CUDA VMM"
             )));
         }
-        provider.require_synchronous_eager_validation();
+        let mut provider = provider;
+        provider.require_synchronous_validation()?;
         Ok(provider)
     }
 
