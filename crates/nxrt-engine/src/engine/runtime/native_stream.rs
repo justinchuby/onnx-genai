@@ -181,7 +181,8 @@ impl Engine {
         );
         NativeGenerationCursor::validate(&self.workflow)?;
         let mut options = request.options;
-        if self.workflow.native_component_run_count().is_some() {
+        let has_auxiliary_components = self.workflow.native_component_run_count().is_some();
+        if has_auxiliary_components {
             // The authored auxiliary producers must execute before a decoder
             // forward. A token-only prefix replay cannot supply their outputs.
             options.cold_start = true;
@@ -346,8 +347,10 @@ impl Engine {
                         | NativeSpeculationKind::GgufEagle3
                 )
             );
-        let admit_needs_reset = options.cold_start
-            || (force_fresh_prefill && matches!(target, NativeSessionTarget::Conversation(_)));
+        // A standalone anonymous request may discard its prior cache, as in
+        // buffered generation. Conversations and auxiliary state cannot.
+        let admit_needs_reset = force_fresh_prefill
+            && (has_auxiliary_components || matches!(target, NativeSessionTarget::Conversation(_)));
         let admitted_turn = if admit_needs_reset {
             NativeDecoderTurnParticipant::admit_reset(self, target, &prompt)
         } else {
@@ -856,6 +859,64 @@ mod tests {
         }
         assert_eq!(actual, expected);
         assert_eq!(left.cpu_kv_snapshot(), right.cpu_kv_snapshot());
+        Ok(())
+    }
+
+    #[test]
+    fn anonymous_cold_stream_abort_discards_only_the_request_cache() -> anyhow::Result<()> {
+        for preceding_stream in [false, true] {
+            let mut engine = engine()?;
+            let warm = request(vec![4], 1, true);
+            if preceding_stream {
+                engine.generate_committed_stream_with_tool_policy_callbacks(
+                    None,
+                    warm,
+                    ToolCallPolicy::Disabled,
+                    StreamingGenerationControl::new(),
+                    None,
+                    Some(&mut |_| Ok(())),
+                )?;
+            } else {
+                engine.generate(warm)?;
+            }
+            assert!(engine.native_active_session.is_some());
+            assert!(engine.native_session.as_ref().unwrap().current_len() > 0);
+
+            let cold = request(vec![5, 4], 2, true);
+            let control = crate::GenerationControl::new()
+                .with_checkpoint(|boundary| {
+                    if boundary == GenerationBoundary::AfterLoopSetup {
+                        anyhow::bail!("anonymous cold setup fault");
+                    }
+                    Ok(())
+                })
+                .into_streaming()?;
+            let error = engine
+                .generate_committed_stream_with_tool_policy_callbacks(
+                    None,
+                    cold.clone(),
+                    ToolCallPolicy::Disabled,
+                    control,
+                    None,
+                    Some(&mut |_| panic!("setup fault must precede token publication")),
+                )
+                .expect_err("the injected setup fault must abort the anonymous request");
+            assert!(format!("{error:#}").contains("anonymous cold setup fault"));
+            assert!(engine.native_active_session.is_none());
+            assert_eq!(engine.native_session.as_ref().unwrap().current_len(), 0);
+
+            let expected = self::engine()?.generate(cold.clone())?;
+            let actual = engine.generate_committed_stream_with_tool_policy_callbacks(
+                None,
+                cold,
+                ToolCallPolicy::Disabled,
+                StreamingGenerationControl::new(),
+                None,
+                Some(&mut |_| Ok(())),
+            )?;
+            assert_eq!(actual.token_ids, expected.token_ids);
+            assert_eq!(actual.prefix_cache_hit_len, 0);
+        }
         Ok(())
     }
 
