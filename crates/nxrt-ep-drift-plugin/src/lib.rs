@@ -1101,7 +1101,7 @@ impl ExecutionProvider for DriftProvider {
                     || region::is_cast_view(node)
                     || elementwise::claims_sigmoid_mul(node, graph)
                     || causal_conv::claims_dilated(node, graph)
-                    || fused_matmul::admits_narrow_onnx(graph, node)
+                    || fused_matmul::claims_onnx_matrix_product(graph, node)
                     || nonzero::claims(node, graph, graph.effective_opset(node).unwrap_or(0))
                     || elementary_contrib::Spec::claim(
                         node,
@@ -1179,14 +1179,7 @@ impl ExecutionProvider for DriftProvider {
     }
 
     fn compile_claimed_partition(&self, graph: &nxrt_ir::Graph) -> Result<Option<Box<dyn Kernel>>> {
-        if !whole_partition_enabled() {
-            return Ok(None);
-        }
-        if !whole_partition_strict()
-            && (!self.backend.supports_whole_graph()
-                || !drift::graph::admits_source(graph)
-                || !drift::graph::admits_default_whole_partition(graph))
-        {
+        if !self.admits_whole_partition(graph) {
             return Ok(None);
         }
         match self.prepare_graph(graph, None, GraphKernelScope::Unscoped) {
@@ -1232,8 +1225,8 @@ impl ExecutionProvider for DriftProvider {
             })?;
             return compiler.compile(request, Arc::new(self.control_flow_leaf()), shapes, opset);
         }
-        if fused_matmul::admits_narrow_onnx(request.graph, request.node) {
-            return Ok(fused_matmul::prepare_narrow_onnx(Arc::clone(&self.backend)));
+        if fused_matmul::claims_onnx_matrix_product(request.graph, request.node) {
+            return Ok(fused_matmul::prepare_onnx(Arc::clone(&self.backend)));
         }
         if causal_conv::claims_dilated(request.node, request.graph) {
             return Ok(
@@ -1994,15 +1987,7 @@ impl ExecutionProvider for DriftProvider {
         if matches!(opcode(node, opset), Some(Lowering::MatMul))
             && dtypes == [DataType::Float32; 2]
             && let [left, right] = shapes
-            && let [prefix @ .., _, inner] = left.as_slice()
-            && let [right_prefix @ .., right_inner, _] = right.as_slice()
-            && (prefix == right_prefix
-                || (right_prefix.len() <= prefix.len()
-                    && right_prefix.iter().all(|dim| dim.as_static() == Some(1))))
-            && match (inner.as_static(), right_inner.as_static()) {
-                (Some(inner), Some(right)) => inner == right && inner != 0,
-                _ => inner == right_inner,
-            }
+            && fused_matmul::supports_dynamic_fp32(left, right)
             && shapes.iter().flatten().any(|dim| dim.as_static().is_none())
         {
             return contiguous_matmul();

@@ -1768,6 +1768,21 @@ fn lower_fused_matmul(
 
     let name = node.name.clone();
 
+    // Widen before layout changes: a transpose of FP32 values can use the
+    // canonical matrix lane without permuting a packed half-word buffer.
+    let [a, b] = if widen {
+        [(a, "a_f32"), (b, "b_f32")].map(|(operand, suffix)| {
+            emit_cast(
+                graph,
+                operand,
+                DataType::Float32,
+                helper_name(&name, suffix),
+                emitted,
+            )
+        })
+    } else {
+        [a, b]
+    };
     let a_eff = if let Some((axes, raw_shape)) = perm_a {
         let permuted: Shape = axes.iter().map(|&ax| raw_shape[ax]).collect();
         let a_t = graph.create_value(graph.value(a).dtype(), permuted);
@@ -1833,19 +1848,6 @@ fn lower_fused_matmul(
         };
         let Some(alpha_val) = create_scalar_float_initializer(graph, compute_dtype, alpha) else {
             return false;
-        };
-        let [a_eff, b_eff] = if widen {
-            [(a_eff, "a_f32"), (b_eff, "b_f32")].map(|(operand, suffix)| {
-                emit_cast(
-                    graph,
-                    operand,
-                    compute_dtype,
-                    helper_name(&name, suffix),
-                    emitted,
-                )
-            })
-        } else {
-            [a_eff, b_eff]
         };
         let mm_out = create_value_like(graph, y);
         graph.value_mut(mm_out).set_dtype(compute_dtype);

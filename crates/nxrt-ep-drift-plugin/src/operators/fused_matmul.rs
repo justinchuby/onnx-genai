@@ -104,7 +104,21 @@ fn admit_spec(spec: &Spec, [a, b]: [&Shape; 2], [left, right]: [DataType; 2]) ->
     Ok(())
 }
 
-pub(super) fn admits_narrow_onnx(graph: &Graph, node: &Node) -> bool {
+pub(super) fn supports_dynamic_fp32(left: &Shape, right: &Shape) -> bool {
+    let [prefix @ .., _, inner] = left.as_slice() else {
+        return false;
+    };
+    let [right_prefix @ .., right_inner, _] = right.as_slice() else {
+        return false;
+    };
+    (prefix == right_prefix
+        || (right_prefix.len() <= prefix.len()
+            && right_prefix.iter().all(|dim| dim.as_static() == Some(1))))
+        && inner == right_inner
+        && inner.as_static() != Some(0)
+}
+
+pub(super) fn claims_onnx_matrix_product(graph: &Graph, node: &Node) -> bool {
     if !node.is_default_domain()
         || node.op_type != "MatMul"
         || graph
@@ -121,11 +135,26 @@ pub(super) fn admits_narrow_onnx(graph: &Graph, node: &Node) -> bool {
     };
     let (a, b, y) = (graph.value(*a), graph.value(*b), graph.value(*y));
     let dtype = y.dtype();
-    matches!(dtype, DataType::Float16 | DataType::BFloat16)
-        && a.dtype() == dtype
-        && b.dtype() == dtype
-        && matches!((a.tensor_shape(), b.tensor_shape()), (Some(a), Some(b))
-            if admit_spec(&Spec::ONNX, [a, b], [dtype; 2]).is_ok())
+    let (Some(left), Some(right)) = (a.tensor_shape(), b.tensor_shape()) else {
+        return false;
+    };
+    if a.dtype() != dtype || b.dtype() != dtype {
+        return false;
+    }
+    if dtype == DataType::Float32 {
+        let primitive = match (as_static_shape(left), as_static_shape(right)) {
+            (Some(left), Some(right)) => {
+                let shapes = [left, right];
+                super::matmul_shape(&shapes).is_some()
+                    || super::matmul::admits_empty_output(&shapes, &[dtype; 2])
+            }
+            _ => supports_dynamic_fp32(left, right),
+        };
+        if primitive {
+            return false;
+        }
+    }
+    admit_spec(&Spec::ONNX, [left, right], [dtype; 2]).is_ok()
 }
 
 fn bounded_product(shape: &[usize]) -> Result<usize> {
@@ -411,7 +440,7 @@ pub(super) fn prepare(node: &Node, backend: Arc<Backend>) -> Result<Box<dyn Kern
     Ok(prepare_matrix(Spec::parse(node)?, backend))
 }
 
-pub(super) fn prepare_narrow_onnx(backend: Arc<Backend>) -> Box<dyn Kernel> {
+pub(super) fn prepare_onnx(backend: Arc<Backend>) -> Box<dyn Kernel> {
     prepare_matrix(Spec::ONNX, backend)
 }
 

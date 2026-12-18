@@ -3652,6 +3652,93 @@ fn check_symbolic_narrow_fused_matmul(
     Ok(())
 }
 
+fn check_symbolic_scaled_matrix_layout(
+    build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
+) -> anyhow::Result<()> {
+    use nxrt_ir::Dim::{Static, Symbolic};
+    let dtype = DataType::BFloat16;
+    let encode = |data: &mut dyn Iterator<Item = f32>| {
+        data.flat_map(|x| half::bf16::from_f32(x).to_le_bytes())
+            .collect::<Vec<_>>()
+    };
+    for transposed in [true, false] {
+        let mut graph = Graph::new();
+        graph.set_opset_import("com.microsoft", 1);
+        let variable = Symbolic(graph.intern_symbol("batch"));
+        let (a_shape, b_shape, y_shape, a_dims, b_dims, y_dims) = if transposed {
+            (
+                [variable, Static(3), Static(1)],
+                [Static(1), Static(1), Static(1)],
+                [Static(3), variable, Static(1)],
+                [3, 3, 1],
+                [1, 1, 1],
+                [3, 3, 1],
+            )
+        } else {
+            (
+                [Static(1), Static(1024), Static(1024)],
+                [variable, Static(1024), Static(1)],
+                [variable, Static(1024), Static(1)],
+                [1, 1024, 1024],
+                [18, 1024, 1],
+                [18, 1024, 1],
+            )
+        };
+        let [a, b, y] = ["a", "b", "y"]
+            .into_iter()
+            .zip([a_shape, b_shape, y_shape])
+            .map(|(name, shape)| graph.create_named_value(name, dtype, shape.to_vec()))
+            .collect::<Vec<_>>()
+            .try_into()
+            .expect("three matrix ports");
+        graph.set_inputs(vec![a, b]);
+        graph.set_outputs(vec![y]);
+        let mut node = Node::new(NodeId(0), "FusedMatMul", vec![Some(a), Some(b)], vec![y]);
+        node.set_domain("com.microsoft");
+        node.attributes
+            .insert("alpha".into(), Attribute::Float(0.5));
+        if transposed {
+            node.attributes
+                .insert("transBatchA".into(), Attribute::Int(1));
+        }
+        graph.insert_node(node);
+        let a = Tensor::from_raw(
+            dtype,
+            a_dims.to_vec(),
+            &encode(
+                &mut (0..a_dims.iter().product::<usize>())
+                    .map(|i| if transposed { (i + 1) as f32 } else { 1. }),
+            ),
+        )?;
+        let b = Tensor::from_raw(
+            dtype,
+            b_dims.to_vec(),
+            &encode(&mut (0..b_dims.iter().product::<usize>()).map(|i| {
+                if transposed {
+                    2.
+                } else {
+                    (1 + i / 1024) as f32
+                }
+            })),
+        )?;
+        let expected = if transposed {
+            encode(&mut [1., 4., 7., 2., 5., 8., 3., 6., 9.].into_iter())
+        } else {
+            encode(&mut (0..18).flat_map(|b| std::iter::repeat_n((b + 1) as f32 * 512., 1024)))
+        };
+        let result = build(graph)?
+            .run(&[("a", &a), ("b", &b)])
+            .with_context(|| format!("symbolic scaled MatMul layout (transposed={transposed})"))?;
+        assert_eq!(result[0].shape, y_dims);
+        assert_eq!(result[0].dtype, dtype);
+        assert!(
+            result[0].as_bytes() == expected,
+            "wrong scaled output (transposed={transposed})"
+        );
+    }
+    Ok(())
+}
+
 fn check_gemm(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> anyhow::Result<()> {
     let a = Tensor::from_f32(&[3, 2], &[1., 2., 3., 4., 5., 6.])?;
     let b = Tensor::from_f32(&[4, 3], &[1., 0., 0., 0., 1., 0., 0., 0., 1., 1., 1., 1.])?;
@@ -18729,7 +18816,8 @@ fn strict_matrix_admission() -> anyhow::Result<()> {
         assert!(actual[0].as_bytes().is_empty());
     }
     check_fused_matmul(build)?;
-    check_symbolic_narrow_fused_matmul(build)
+    check_symbolic_narrow_fused_matmul(build)?;
+    check_symbolic_scaled_matrix_layout(build)
 }
 
 fn strict_provider(

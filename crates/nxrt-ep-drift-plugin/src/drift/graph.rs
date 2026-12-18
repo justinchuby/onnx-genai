@@ -322,32 +322,117 @@ fn admits_source_port(graph: &Graph, id: ValueId) -> bool {
         )
 }
 
+fn all_outputs_statically_empty(graph: &Graph) -> bool {
+    !graph.outputs().is_empty()
+        && graph.outputs().iter().all(|&out| {
+            graph
+                .value(out)
+                .tensor_shape()
+                .is_some_and(|shape| shape.iter().any(|dim| dim.as_static() == Some(0)))
+        })
+}
+
 fn has_half_word_padding(dtype: DataType, bytes: usize) -> bool {
     matches!(dtype, DataType::Float16 | DataType::BFloat16) && bytes % 4 == 2
 }
 
-fn widened_f16(graph: &Graph, id: ValueId) -> bool {
-    let Some(producer) = graph.value(id).producer().map(|id| graph.node(id)) else {
-        return false;
-    };
-    let [Some(input)] = producer.inputs() else {
-        return false;
-    };
-    producer.overload.is_empty()
-        && !producer.has_runtime_artifact()
-        && graph.value(*input).dtype() == DataType::Float16
-        && graph
-            .effective_opset(producer)
-            .and_then(|opset| crate::cast::cast_target(producer, opset))
-            == Some(DataType::Float32)
+fn widened_f16(graph: &Graph, mut id: ValueId) -> bool {
+    while let Some(producer) = graph.value(id).producer().map(|id| graph.node(id)) {
+        if !producer.is_default_domain()
+            || !producer.overload.is_empty()
+            || producer.has_runtime_artifact()
+        {
+            return false;
+        }
+        let [Some(input)] = producer.inputs() else {
+            return false;
+        };
+        if matches!(producer.op_type.as_str(), "Transpose" | "Identity") {
+            id = *input;
+            continue;
+        }
+        return graph.value(*input).dtype() == DataType::Float16
+            && graph
+                .effective_opset(producer)
+                .and_then(|opset| crate::cast::cast_target(producer, opset))
+                == Some(DataType::Float32);
+    }
+    false
 }
 
-fn is_graph_float_matmul(graph: &Graph, node: &Node) -> bool {
+fn graph_float_matmul_fits_primitive(graph: &Graph, node: &Node) -> bool {
+    let ([Some(a), Some(b)], [Some(y)]) = (node.inputs(), node.outputs()) else {
+        return false;
+    };
+    let [a, b, y] = [a, b, y].map(|&id| graph.value(id));
+    if !node.attributes.is_empty()
+        || [a, b, y]
+            .iter()
+            .any(|value| value.dtype() != DataType::Float32)
+    {
+        return false;
+    }
+    let (Some(a), Some(b)) = (a.tensor_shape(), b.tensor_shape()) else {
+        return false;
+    };
+    let wire_batch = |shape: &[nxrt_ir::Dim]| match shape {
+        [_, _] => Some(nxrt_ir::Dim::Static(1)),
+        [batch, _, _] | [nxrt_ir::Dim::Static(1), batch, _, _] => Some(*batch),
+        _ => None,
+    };
     matches!(
-        (node.inputs(), node.outputs()),
-        ([Some(a), Some(b)], [Some(y)])
-            if [a, b, y].into_iter().all(|&id| graph.value(id).dtype() == DataType::Float32)
+        (wire_batch(a), wire_batch(b)),
+        (Some(left), Some(right))
+            if (right == nxrt_ir::Dim::Static(1) || left == right)
+                && a.last() == b.get(b.len() - 2)
     )
+}
+
+fn is_flat_packed_float(dtype: DataType) -> bool {
+    matches!(
+        dtype,
+        DataType::Float16 | DataType::BFloat16 | DataType::Float8E4M3FN
+    )
+}
+
+fn packed_transpose_keeps_element_order(graph: &Graph, node: &Node) -> bool {
+    let ([Some(input)], [Some(output)]) = (node.inputs(), node.outputs()) else {
+        return false;
+    };
+    let (input, output) = (graph.value(*input), graph.value(*output));
+    let (Some(shape), Some(result)) = (input.tensor_shape(), output.tensor_shape()) else {
+        return false;
+    };
+    if input.dtype() != output.dtype()
+        || shape.len() != result.len()
+        || node.attributes.keys().any(|key| key != "perm")
+    {
+        return false;
+    }
+    let perm = match node.attr("perm") {
+        Some(attr) => {
+            let Some(perm) = attr.as_ints().filter(|perm| perm.len() == shape.len()) else {
+                return false;
+            };
+            let Some(perm) = perm
+                .iter()
+                .map(|&axis| usize::try_from(axis).ok())
+                .collect::<Option<Vec<_>>>()
+            else {
+                return false;
+            };
+            perm
+        }
+        None => (0..shape.len()).rev().collect(),
+    };
+    let mut seen = vec![false; shape.len()];
+    perm.iter().zip(result).all(|(&axis, dim)| {
+        shape.get(axis) == Some(dim) && !std::mem::replace(&mut seen[axis], true)
+    }) && perm
+        .iter()
+        .copied()
+        .filter(|&axis| shape[axis].as_static() != Some(1))
+        .is_sorted()
 }
 
 fn matmul_result_is_shape_only(graph: &Graph, node: &Node) -> bool {
@@ -401,8 +486,15 @@ fn admits_source_node<'g>(
             || crate::packed_grouped::accepts_graph(effective);
     }
     if effective.op_type == "MatMul" {
-        return is_graph_float_matmul(graph, effective)
+        return graph_float_matmul_fits_primitive(graph, effective)
             || matmul_result_is_shape_only(graph, effective);
+    }
+    if effective.op_type == "Transpose"
+        && effective
+            .input_values()
+            .any(|id| is_flat_packed_float(graph.value(id).dtype()))
+    {
+        return packed_transpose_keeps_element_order(graph, effective);
     }
     admits_grouped_projection(graph, effective, grouped_matcher)
         || is_static_view(effective)
@@ -473,6 +565,9 @@ pub(crate) fn diagnose_source_rejection(graph: &Graph) -> String {
     }
     if let Err(errs) = graph.validate() {
         return format!("invalid IR: {:?}", &errs[..errs.len().min(3)]);
+    }
+    if all_outputs_statically_empty(graph) {
+        return "all output tensors are empty; use standalone shape-checked dispatch".into();
     }
     let mut bad = Vec::new();
     for &id in graph.inputs().iter().chain(graph.outputs()) {
@@ -565,8 +660,9 @@ pub(crate) fn backend_supports_whole_graph(api: &Api) -> bool {
 
 pub(crate) fn admits_source(graph: &Graph) -> bool {
     let grouped_matcher = OnceCell::new();
-    !has_unspecialized_model_function_call(graph)
-        && graph.validate().is_ok()
+    graph.validate().is_ok()
+        && !all_outputs_statically_empty(graph)
+        && !has_unspecialized_model_function_call(graph)
         && graph
             .inputs()
             .iter()
@@ -10153,7 +10249,7 @@ fn emit(
     let value = match (node.op_type.as_str(), inputs) {
         ("MatMul", [a, b])
             if attributes.is_empty()
-                && is_graph_float_matmul(graph, node)
+                && graph_float_matmul_fits_primitive(graph, node)
                 && (2..=4).contains(&rank)
                 && version >= 1
                 && (2..=4).contains(
@@ -10492,6 +10588,19 @@ MAIN_FUNCTION($0) {{
                 && (attributes.is_empty()
                     || (attributes.len() == 1 && node.attr("perm").is_some())) =>
         {
+            if node
+                .input_values()
+                .any(|id| is_flat_packed_float(graph.value(id).dtype()))
+            {
+                return if packed_transpose_keeps_element_order(graph, node) {
+                    Ok(x.clone())
+                } else {
+                    Err(unsupported(
+                        node,
+                        "packed float Transpose must preserve logical element order",
+                    ))
+                };
+            }
             let perm = if let Some(value) = node.attr("perm") {
                 value
                     .as_ints()
