@@ -533,6 +533,14 @@ impl NativeDecodeSession {
                     options.process_memory_manager,
                 )
                 .context("initialize native CUDA execution provider")?;
+            // DecodeCudaState writes this mask as a contiguous valid prefix;
+            // request tensors never supply its values.
+            let ep = if let Some(name) = options.io.and_then(|io| io.attention_mask_input.as_ref())
+            {
+                ep.with_generated_prefix_mask(name.clone())
+            } else {
+                ep
+            };
             builder = builder.execution_provider(Arc::new(ep));
         }
         let mut shared_state_allocator = None;

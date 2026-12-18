@@ -10,6 +10,7 @@ use crate::{Attribute, DataType, Graph, Node, NodeId, ValueId};
 pub const OP: &str = "StorageAttention";
 pub const SOURCE_OPSET: &str = "source_opset";
 pub const KV_COMPUTE_DTYPE: &str = "kv_compute_dtype";
+pub const MASK_CAPACITY: &str = "mask_capacity";
 pub const SOURCE_VERSIONS: [u32; 3] = [23, 24, 25];
 pub const DTYPES: &[DataType] = &[
     DataType::Float32,
@@ -132,6 +133,7 @@ impl Metadata {
                 name.as_str(),
                 SOURCE_OPSET
                     | KV_COMPUTE_DTYPE
+                    | MASK_CAPACITY
                     | "scale"
                     | "is_causal"
                     | "q_num_heads"
@@ -144,6 +146,11 @@ impl Metadata {
             ) {
                 return Err(format!(
                     "{OP}: attribute {name:?} is not implemented; retain the original operator or implement its precision/attention semantics before lowering"
+                ));
+            }
+            if !matches!(node.attr(MASK_CAPACITY), None | Some(Attribute::Int(1))) {
+                return Err(format!(
+                    "{OP}: {MASK_CAPACITY} must be 1 when present; omit it for a logical-length cache"
                 ));
             }
         }
@@ -507,6 +514,20 @@ pub fn recognize(
 }
 
 impl Region {
+    /// Mark a lowered region whose kernel can use a physical KV extent and
+    /// independently obtain the valid attended length from its mask.
+    pub fn with_mask_capacity(mut self, admits: impl FnOnce(&Node) -> bool) -> Option<Self> {
+        (self.output_shape_users.is_empty()
+            && self.loads.iter().all(|load| load.shape_users.is_empty())
+            && admits(&self.replacement))
+        .then(|| {
+            self.replacement
+                .attributes
+                .insert(MASK_CAPACITY.into(), Attribute::Int(1));
+            self
+        })
+    }
+
     pub fn apply(self, graph: &mut Graph) -> Result<(), PatternError> {
         let Some(current) = graph.try_node(self.source.id) else {
             return Err(PatternError::predicate(

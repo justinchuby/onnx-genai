@@ -312,7 +312,7 @@ __device__ __forceinline__ float load_typed(const void* data, unsigned long long
 
 // Stage 1 of `attention_row`: one thread per key, each dot product summed over
 // the head dimension in ascending order.
-template <int DT>
+template <int QDT, int KVDT>
 __device__ __forceinline__ void attention_row_scores(
     const void* q, const void* key, float* scores, void* qk_out,
     unsigned long long qoff, unsigned long long kbase, unsigned long long srow,
@@ -323,8 +323,8 @@ __device__ __forceinline__ void attention_row_scores(
     const unsigned long long koff = kbase + j * head_size;
     float acc = 0.0f;
     for (unsigned long long p = 0; p < head_size; ++p) {
-      acc += (load_typed<DT>(q, qoff + p) * sqrt_scale)
-          * (load_typed<DT>(key, koff + p) * sqrt_scale);
+      acc += (load_typed<QDT>(q, qoff + p) * sqrt_scale)
+          * (load_typed<KVDT>(key, koff + p) * sqrt_scale);
     }
     scores[srow + j] = acc;
     if (emit_qk) {
@@ -566,7 +566,7 @@ extern "C" __global__ void attention_row(
     unsigned long long cap,
     unsigned long long head_size, unsigned long long v_head_size,
     unsigned long long group,
-    int dtype, int q_is_3d, int out_is_3d, int is_causal,
+    int dtype, int kv_dtype, int q_is_3d, int out_is_3d, int is_causal,
     float sqrt_scale, float softcap,
     int mask_kind, int mask_rank,
     unsigned long long md0, unsigned long long md1,
@@ -626,15 +626,21 @@ extern "C" __global__ void attention_row(
   {
     const unsigned long long kbase = (b * kv_heads + kvh) * cap * head_size;
     const bool emit_qk = want_qk && qk_mode == 0;
-    if (dtype == 0) {
-      attention_row_scores<0>(q, key, scores, qk_out, qoff, kbase, srow, score_begin,
-                              score_end, head_size, sqrt_scale, emit_qk, dtype, tid, nthreads);
+    if (kv_dtype == 0) {
+      attention_row_scores<0, 0>(q, key, scores, qk_out, qoff, kbase, srow, score_begin,
+                                 score_end, head_size, sqrt_scale, emit_qk, dtype, tid, nthreads);
+    } else if (dtype == 0 && kv_dtype == 1) {
+      attention_row_scores<0, 1>(q, key, scores, qk_out, qoff, kbase, srow, score_begin,
+                                 score_end, head_size, sqrt_scale, emit_qk, dtype, tid, nthreads);
+    } else if (dtype == 0) {
+      attention_row_scores<0, 2>(q, key, scores, qk_out, qoff, kbase, srow, score_begin,
+                                 score_end, head_size, sqrt_scale, emit_qk, dtype, tid, nthreads);
     } else if (dtype == 1) {
-      attention_row_scores<1>(q, key, scores, qk_out, qoff, kbase, srow, score_begin,
-                              score_end, head_size, sqrt_scale, emit_qk, dtype, tid, nthreads);
+      attention_row_scores<1, 1>(q, key, scores, qk_out, qoff, kbase, srow, score_begin,
+                                 score_end, head_size, sqrt_scale, emit_qk, dtype, tid, nthreads);
     } else {
-      attention_row_scores<2>(q, key, scores, qk_out, qoff, kbase, srow, score_begin,
-                              score_end, head_size, sqrt_scale, emit_qk, dtype, tid, nthreads);
+      attention_row_scores<2, 2>(q, key, scores, qk_out, qoff, kbase, srow, score_begin,
+                                 score_end, head_size, sqrt_scale, emit_qk, dtype, tid, nthreads);
     }
   }
   __syncthreads();
@@ -783,10 +789,10 @@ extern "C" __global__ void attention_row(
     const unsigned long long vbase = (b * kv_heads + kvh) * cap * v_head_size;
     const float* probs = row_shared ? probs_sh : scores + srow;
     const unsigned long long probs_begin = row_shared ? begin : 0;
-    if (dtype == 0) {
+    if (kv_dtype == 0) {
       attention_row_pv<0>(probs, probs_begin, value, y, vbase, ybase, begin, end,
                           v_head_size, dtype, tid, nthreads);
-    } else if (dtype == 1) {
+    } else if (kv_dtype == 1) {
       attention_row_pv<1>(probs, probs_begin, value, y, vbase, ybase, begin, end,
                           v_head_size, dtype, tid, nthreads);
     } else {
@@ -1079,7 +1085,7 @@ __device__ __forceinline__ void attention_flash_prefill_impl(
     unsigned long long cap,
     unsigned long long head_size, unsigned long long v_head_size,
     unsigned long long group,
-    int dtype, int q_is_3d, int out_is_3d, int is_causal,
+    int dtype, int kv_dtype, int q_is_3d, int out_is_3d, int is_causal,
     float sqrt_scale, float softcap,
     int mask_kind, int mask_rank,
     unsigned long long md0, unsigned long long md1,
@@ -1213,10 +1219,10 @@ __device__ __forceinline__ void attention_flash_prefill_impl(
         for (int r = 0; r < PER_LANE; ++r) {
           const unsigned long long p = (unsigned long long)lane + (unsigned long long)r * 32ULL;
           k_sh[kj][p] = (p < head_size)
-              ? (load_float(key, koff + p, dtype) * sqrt_scale)
+              ? (load_float(key, koff + p, kv_dtype) * sqrt_scale)
               : 0.0f;
           v_sh[kj][p] = (p < v_head_size)
-              ? load_float(value, voff + p, dtype)
+              ? load_float(value, voff + p, kv_dtype)
               : 0.0f;
         }
       }
@@ -1342,7 +1348,7 @@ extern "C" __global__ void attention_flash_prefill_d128(
     unsigned long long cap,
     unsigned long long head_size, unsigned long long v_head_size,
     unsigned long long group,
-    int dtype, int q_is_3d, int out_is_3d, int is_causal,
+    int dtype, int kv_dtype, int q_is_3d, int out_is_3d, int is_causal,
     float sqrt_scale, float softcap,
     int mask_kind, int mask_rank,
     unsigned long long md0, unsigned long long md1,
@@ -1352,7 +1358,7 @@ extern "C" __global__ void attention_flash_prefill_d128(
   attention_flash_prefill_impl<128>(
       q, key, value, mask, y, offsets, pad_limits, default_offset,
       batch, q_heads, q_seq, kv_heads, total_seq_arg, cap,
-      head_size, v_head_size, group, dtype, q_is_3d, out_is_3d, is_causal,
+      head_size, v_head_size, group, dtype, kv_dtype, q_is_3d, out_is_3d, is_causal,
       sqrt_scale, softcap, mask_kind, mask_rank, md0, md1, md2, md3,
       dev_len, window_left, window_right);
 }
@@ -1366,7 +1372,7 @@ extern "C" __global__ void attention_flash_prefill_d256(
     unsigned long long cap,
     unsigned long long head_size, unsigned long long v_head_size,
     unsigned long long group,
-    int dtype, int q_is_3d, int out_is_3d, int is_causal,
+    int dtype, int kv_dtype, int q_is_3d, int out_is_3d, int is_causal,
     float sqrt_scale, float softcap,
     int mask_kind, int mask_rank,
     unsigned long long md0, unsigned long long md1,
@@ -1376,7 +1382,7 @@ extern "C" __global__ void attention_flash_prefill_d256(
   attention_flash_prefill_impl<256>(
       q, key, value, mask, y, offsets, pad_limits, default_offset,
       batch, q_heads, q_seq, kv_heads, total_seq_arg, cap,
-      head_size, v_head_size, group, dtype, q_is_3d, out_is_3d, is_causal,
+      head_size, v_head_size, group, dtype, kv_dtype, q_is_3d, out_is_3d, is_causal,
       sqrt_scale, softcap, mask_kind, mask_rank, md0, md1, md2, md3,
       dev_len, window_left, window_right);
 }
@@ -1450,7 +1456,7 @@ __device__ __forceinline__ void attention_tiled_prefill_impl(
     unsigned long long cap,
     unsigned long long head_size, unsigned long long v_head_size,
     unsigned long long group,
-    int dtype, int q_is_3d, int out_is_3d, int is_causal,
+    int dtype, int kv_dtype, int q_is_3d, int out_is_3d, int is_causal,
     float sqrt_scale, float softcap,
     int mask_kind, int mask_rank,
     unsigned long long md0, unsigned long long md1,
@@ -1602,7 +1608,7 @@ __device__ __forceinline__ void attention_tiled_prefill_impl(
         const unsigned long long dim = (unsigned long long)(kc * TP_KC + e % TP_KC);
         float v = 0.0f;
         if (kj < tile_len && dim < head_size) {
-          v = load_float(key, kv_base + (tile + (unsigned long long)kj) * head_size + dim, dtype) *
+          v = load_float(key, kv_base + (tile + (unsigned long long)kj) * head_size + dim, kv_dtype) *
               sqrt_scale;
         }
         kv_sh[kj * KS + e % TP_KC] = v;
@@ -1706,7 +1712,7 @@ __device__ __forceinline__ void attention_tiled_prefill_impl(
           v = load_float(value,
                          v_base + (tile + (unsigned long long)key_in_tile) * v_head_size +
                              (unsigned long long)d,
-                         dtype);
+                         kv_dtype);
           non_finite |= !isfinite(v);
         }
         kv_sh[kj * VS + d] = v;
@@ -1762,14 +1768,15 @@ __device__ __forceinline__ void attention_tiled_prefill_impl(
       unsigned long long batch, unsigned long long q_heads, unsigned long long q_seq,      \
       unsigned long long kv_heads, unsigned long long total_seq_arg,                       \
       unsigned long long cap, unsigned long long head_size,                                \
-      unsigned long long v_head_size, unsigned long long group, int dtype, int q_is_3d,    \
+      unsigned long long v_head_size, unsigned long long group, int dtype, int kv_dtype,  \
+      int q_is_3d,                                                                      \
       int out_is_3d, int is_causal, float sqrt_scale, float softcap, int mask_kind,        \
       int mask_rank, unsigned long long md0, unsigned long long md1,                       \
       unsigned long long md2, unsigned long long md3, const int* dev_len,                  \
       long long window_left, long long window_right) {                                     \
     attention_tiled_prefill_impl<D, CPW>(                                                  \
         q, key, value, mask, y, offsets, pad_limits, default_offset, batch, q_heads,       \
-        q_seq, kv_heads, total_seq_arg, cap, head_size, v_head_size, group, dtype,         \
+        q_seq, kv_heads, total_seq_arg, cap, head_size, v_head_size, group, dtype, kv_dtype, \
         q_is_3d, out_is_3d, is_causal, sqrt_scale, softcap, mask_kind, mask_rank, md0,     \
         md1, md2, md3, dev_len, window_left, window_right);                                \
   }
@@ -1891,6 +1898,7 @@ pub(crate) fn unsupported_reason(
 /// f32/f16/bf16 standard-`Attention` kernel carrying the resolved attributes.
 pub struct StandardAttentionKernel {
     runtime: Arc<CudaRuntime>,
+    narrow_kv_storage: bool,
     /// Explicit score scale; `None` → default `1/sqrt(head_size)`.
     scale: Option<f32>,
     is_causal: bool,
@@ -2172,8 +2180,8 @@ fn std_attention_workspace_requirement(
     ) || !q.present
         || !k.present
         || !v.present
-        || k.dtype != q.dtype
-        || v.dtype != q.dtype
+        || k.dtype != v.dtype
+        || !(k.dtype == q.dtype || is_narrow_kv_storage(q.dtype, k.dtype))
     {
         return Ok(WorkspaceRequirement::NONE);
     }
@@ -2222,7 +2230,7 @@ fn std_attention_workspace_requirement(
     if total_seq != value_total_seq {
         return Ok(WorkspaceRequirement::NONE);
     }
-    validate_std_attention_outputs(output_slots, outputs, q.dtype)?;
+    validate_std_attention_outputs(output_slots, outputs, (q.dtype, k.dtype))?;
     let output_capacity = |index: usize| match outputs.get(index) {
         Some(OutputMetadata::Tensor { shape, .. }) if shape.len() == 4 => Some(shape[2]),
         _ => None,
@@ -2276,7 +2284,7 @@ fn std_attention_workspace_requirement(
             )
         })?;
     let split = attention_split_config(
-        q_seq == 1,
+        q_seq == 1 && q.dtype == k.dtype,
         device_length,
         is_causal,
         output_slots[3],
@@ -2311,7 +2319,7 @@ fn std_attention_workspace_requirement(
         head_size,
         value_cap,
         value_head_size,
-        q.dtype.byte_size(),
+        k.dtype.byte_size(),
         stage_scores,
         stage_key,
         stage_value,
@@ -2345,7 +2353,7 @@ fn std_attention_output_slots(node: &Node) -> Result<[bool; 4]> {
 fn validate_std_attention_outputs(
     slots: [bool; 4],
     outputs: &[OutputMetadata<'_>],
-    dtype: DataType,
+    (query_dtype, kv_dtype): (DataType, DataType),
 ) -> Result<()> {
     let actual = std::array::from_fn(|index| {
         outputs
@@ -2362,9 +2370,14 @@ fn validate_std_attention_outputs(
             OutputMetadata::Absent => continue,
             OutputMetadata::Unresolved { dtype } | OutputMetadata::Tensor { dtype, .. } => *dtype,
         };
-        if actual_dtype != dtype {
+        let expected = if matches!(index, 1 | 2) {
+            kv_dtype
+        } else {
+            query_dtype
+        };
+        if actual_dtype != expected {
             return Err(EpError::KernelFailed(format!(
-                "Attention: output slot {index} dtype {actual_dtype:?} differs from input {dtype:?}; use the attention input dtype"
+                "Attention: output slot {index} dtype {actual_dtype:?} differs from required {expected:?}; match the query dtype for Y/QK and cache dtype for present K/V"
             )));
         }
     }
@@ -2389,6 +2402,96 @@ fn validate_head_attributes(node: &Node, opset: u64, q_rank: Option<usize>) -> R
 
 impl KernelFactory for StandardAttentionFactory {
     fn create(&self, node: &Node, input_shapes: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
+        self.create_attention(node, input_shapes, false)
+    }
+}
+
+fn is_narrow_kv_storage(query: DataType, kv: DataType) -> bool {
+    query == DataType::Float32 && matches!(kv, DataType::Float16 | DataType::BFloat16)
+}
+
+pub struct StorageAttentionFactory {
+    pub runtime: Arc<CudaRuntime>,
+}
+
+pub(crate) fn supports_mask_capacity_storage(node: &Node) -> std::result::Result<u32, String> {
+    let metadata = nxrt_ir::storage_attention::Metadata::from_node(node)?;
+    let has_input = |index: usize| node.inputs().get(index).is_some_and(Option::is_some);
+    if metadata.compute != nxrt_ir::storage_attention::KvComputePrecision::Storage
+        || ![3, 4, 5].into_iter().all(has_input)
+        || has_input(6)
+        || std_attention_output_slots(node).map_err(|error| error.to_string())?
+            != [true, true, true, false]
+    {
+        return Err(
+            "CUDA StorageAttention requires an explicit mask, paired past/present K/V, and unmodified K/V compute values; retain the unfused Attention otherwise"
+                .into(),
+        );
+    }
+    let causal = node.attr("is_causal").and_then(|attr| attr.as_int()) == Some(1);
+    if !AttentionWindow::from_node(node, u64::from(metadata.source_opset))
+        .map_err(|error| error.to_string())?
+        .allows_capacity_mask_frontier(causal)
+    {
+        return Err("CUDA StorageAttention window cannot derive valid KV length from the mask; retain the unfused Attention".into());
+    }
+    Ok(metadata.source_opset)
+}
+
+fn declared_mask_capacity_storage(node: &Node) -> std::result::Result<u32, String> {
+    let opset = supports_mask_capacity_storage(node)?;
+    if node
+        .attr(nxrt_ir::storage_attention::MASK_CAPACITY)
+        .is_none()
+    {
+        return Err("CUDA StorageAttention requires a mask-derived capacity contract; retain the unfused Attention".into());
+    }
+    Ok(opset)
+}
+
+impl KernelFactory for StorageAttentionFactory {
+    fn unsupported_reason(
+        &self,
+        node: &Node,
+        _opset: u64,
+        shapes: &[nxrt_ir::Shape],
+        input_dtypes: &[DataType],
+    ) -> Option<String> {
+        let validate = || {
+            let opset = declared_mask_capacity_storage(node)?;
+            validate_head_attributes(node, u64::from(opset), shapes.first().map(Vec::len))
+                .map_err(|error| error.to_string())?;
+            nxrt_ir::storage_attention::validate_input_types(node, |index| {
+                input_dtypes.get(index).copied()
+            })?;
+            if !matches!(input_dtypes, [q, k, v, mask, _, _, ..]
+                if k == v && is_narrow_kv_storage(*q, *k)
+                    && matches!(mask, DataType::Bool | DataType::Float32 | DataType::Float16 | DataType::BFloat16))
+            {
+                return Err("CUDA StorageAttention requires Float32 queries, one Float16/BFloat16 type for K/V, and a bool/float mask; preserve the original Attention dtypes otherwise".into());
+            }
+            Ok(())
+        };
+        validate().err()
+    }
+
+    fn create(&self, node: &Node, input_shapes: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
+        let since_version = declared_mask_capacity_storage(node).map_err(EpError::KernelFailed)?;
+        StandardAttentionFactory {
+            runtime: self.runtime.clone(),
+            since_version,
+        }
+        .create_attention(node, input_shapes, true)
+    }
+}
+
+impl StandardAttentionFactory {
+    fn create_attention(
+        &self,
+        node: &Node,
+        input_shapes: &[Vec<usize>],
+        narrow_kv_storage: bool,
+    ) -> Result<Box<dyn Kernel>> {
         validate_head_attributes(
             node,
             u64::from(self.since_version),
@@ -2420,6 +2523,7 @@ impl KernelFactory for StandardAttentionFactory {
         }
         Ok(Box::new(StandardAttentionKernel {
             runtime: self.runtime.clone(),
+            narrow_kv_storage,
             scale,
             is_causal,
             window: AttentionWindow::from_node(node, u64::from(self.since_version))?,
@@ -2746,7 +2850,21 @@ impl StandardAttentionKernel {
                 .map(OutputMetadata::from_view)
                 .unwrap_or(OutputMetadata::Absent)
         });
-        validate_std_attention_outputs(self.output_slots, &output_metadata, inputs[0].dtype)?;
+        let dtype = inputs[0].dtype;
+        let kv_dtype = inputs[1].dtype;
+        if inputs[2].dtype != kv_dtype
+            || if self.narrow_kv_storage {
+                !is_narrow_kv_storage(dtype, kv_dtype)
+            } else {
+                dtype != kv_dtype
+            }
+        {
+            return Err(EpError::KernelFailed(format!(
+                "CUDA Attention cannot execute Q/K/V types {:?}/{:?}/{:?} in this kernel; bind matching storage for K/V and use the compiled query precision",
+                dtype, kv_dtype, inputs[2].dtype,
+            )));
+        }
+        validate_std_attention_outputs(self.output_slots, &output_metadata, (dtype, kv_dtype))?;
         // Inputs and launches are strictly ordered on the EP stream with no
         // host readbacks.
 
@@ -2760,18 +2878,14 @@ impl StandardAttentionKernel {
         let q = resolve_bhsd(&inputs[0], "Q", self.q_num_heads)?;
         let k_cur = resolve_bhsd(&inputs[1], "K", self.kv_num_heads)?;
         let v_cur = resolve_bhsd(&inputs[2], "V", self.kv_num_heads)?;
-        let dtype = inputs[0].dtype;
-        if inputs[1].dtype != dtype || inputs[2].dtype != dtype {
-            return Err(EpError::KernelFailed(
-                "Attention: Q, K, and V must use the same floating dtype on CUDA".into(),
-            ));
-        }
-        let dtype_code = match dtype {
+        let encode_dtype = |dtype| match dtype {
             DataType::Float32 => 0,
             DataType::Float16 => 1,
             _ => 2,
         };
-        let element_bytes = dtype.storage_bytes(1);
+        let dtype_code = encode_dtype(dtype);
+        let kv_dtype_code = encode_dtype(kv_dtype);
+        let element_bytes = kv_dtype.storage_bytes(1);
 
         // Optional past KV cache (inputs 4 and 5). They must be used together.
         // Presence is decided by input-slot binding (a null "absent" view for an
@@ -2795,10 +2909,9 @@ impl StandardAttentionKernel {
         } else {
             None
         };
-        if has_past_key && (inputs[4].dtype != dtype || inputs[5].dtype != dtype) {
+        if has_past_key && (inputs[4].dtype != kv_dtype || inputs[5].dtype != kv_dtype) {
             return Err(EpError::KernelFailed(
-                "Attention: Q/K/V and past_key/past_value must use the same floating dtype on CUDA"
-                    .into(),
+                "CUDA Attention requires past_key/past_value to use the same storage dtype as current K/V; bind the original cache dtype".into(),
             ));
         }
         let key_past_seq = past_key.as_ref().map(|p| p.seq).unwrap_or(0);
@@ -3042,12 +3155,16 @@ impl StandardAttentionKernel {
         let qk_expected = std_attention_elements(&[batch, q_heads, q_seq, total_seq], "QK output")?;
 
         let present_key_out = if want_present_key {
-            Some(output_ptr(&mut outputs[1], dtype, present_key_expected)?)
+            Some(output_ptr(&mut outputs[1], kv_dtype, present_key_expected)?)
         } else {
             None
         };
         let present_value_out = if want_present_value {
-            Some(output_ptr(&mut outputs[2], dtype, present_value_expected)?)
+            Some(output_ptr(
+                &mut outputs[2],
+                kv_dtype,
+                present_value_expected,
+            )?)
         } else {
             None
         };
@@ -3109,6 +3226,11 @@ impl StandardAttentionKernel {
         // default-domain Attention grows an aliased KV cache.
         let alias_key = has_past_key && present_key_out == Some(past_key_ptr);
         let alias_value = has_past_value && present_value_out == Some(past_value_ptr);
+        if self.narrow_kv_storage && kv_frozen && !(alias_key && alias_value) {
+            return Err(EpError::KernelFailed(
+                "CUDA StorageAttention requires fixed-capacity present K/V to alias their past cache buffers; bind both state outputs in place or provide logical-length caches".into(),
+            ));
+        }
         let capacity_key = kv_frozen || key_cap > total_seq;
         let capacity_value = kv_frozen || value_cap > value_total_seq;
         let stage_key = alias_key && !capacity_key;
@@ -3131,6 +3253,7 @@ impl StandardAttentionKernel {
         // decode. Every other path passes a null pointer and keeps the
         // host-derived length, so eager/dense/GQA are bit-for-bit unchanged.
         let dev_length_eligible = self.window.allows_capacity_mask_frontier(self.is_causal)
+            && (!self.narrow_kv_storage || kv_frozen)
             && !want_qk
             && has_past_key
             && has_past_value
@@ -3182,7 +3305,7 @@ impl StandardAttentionKernel {
         let total_rows_u =
             std_attention_elements(&[batch, q_heads, q_seq], "attention rows")? as u64;
         let split_cfg = attention_split_config(
-            q_seq == 1,
+            q_seq == 1 && dtype == kv_dtype,
             dev_length_eligible,
             self.is_causal,
             want_qk,
@@ -3385,7 +3508,7 @@ impl StandardAttentionKernel {
             has_past_key,
             k_cur.is_3d,
             past_key.as_ref().map(|p| p.is_3d).unwrap_or(false),
-            dtype_code,
+            kv_dtype_code,
             batch,
             kv_heads,
             key_past_seq,
@@ -3404,7 +3527,7 @@ impl StandardAttentionKernel {
             has_past_value,
             v_cur.is_3d,
             past_value.as_ref().map(|p| p.is_3d).unwrap_or(false),
-            dtype_code,
+            kv_dtype_code,
             batch,
             kv_heads,
             value_past_seq,
@@ -3593,6 +3716,7 @@ impl StandardAttentionKernel {
                     .arg(&v_head_size_u)
                     .arg(&group_u)
                     .arg(&dtype_code)
+                    .arg(&kv_dtype_code)
                     .arg(&q_is_3d)
                     .arg(&out_is_3d)
                     .arg(&is_causal)
@@ -3653,6 +3777,7 @@ impl StandardAttentionKernel {
                     .arg(&v_head_size_u)
                     .arg(&group_u)
                     .arg(&dtype_code)
+                    .arg(&kv_dtype_code)
                     .arg(&q_is_3d)
                     .arg(&out_is_3d)
                     .arg(&is_causal)
@@ -3887,6 +4012,7 @@ mod alias_tests {
         let kernel = StandardAttentionKernel {
             window: AttentionWindow::default(),
             runtime: rt.clone(),
+            narrow_kv_storage: false,
             scale: None,
             is_causal: true,
             q_num_heads: Some(heads),
@@ -4066,6 +4192,7 @@ mod alias_tests {
         let kernel = StandardAttentionKernel {
             window: AttentionWindow::default(),
             runtime: rt.clone(),
+            narrow_kv_storage: false,
             scale: None,
             is_causal: true,
             q_num_heads: Some(heads),
@@ -4248,6 +4375,7 @@ mod alias_tests {
         let kernel = StandardAttentionKernel {
             window: AttentionWindow::default(),
             runtime: rt.clone(),
+            narrow_kv_storage: false,
             scale: None,
             is_causal: false,
             q_num_heads: Some(1),
@@ -4381,6 +4509,7 @@ mod alias_tests {
         let kernel = StandardAttentionKernel {
             window: AttentionWindow::default(),
             runtime: rt.clone(),
+            narrow_kv_storage: false,
             scale: None,
             is_causal: false,
             q_num_heads: Some(1),
@@ -4437,6 +4566,7 @@ mod alias_tests {
         let rt = ep.runtime();
         let make_kernel = || StandardAttentionKernel {
             runtime: rt.clone(),
+            narrow_kv_storage: false,
             scale: None,
             is_causal: true,
             window: AttentionWindow::default(),
@@ -4770,17 +4900,21 @@ mod workspace_governance_tests {
         assert!(region(expected, PRESENT_KEY).bytes() > 0);
         assert_eq!(region(expected, PRESENT_VALUE).bytes(), 0);
         assert!(
-            validate_std_attention_outputs(slots, &outputs[..1], DataType::Float32)
-                .unwrap_err()
-                .to_string()
-                .contains("output slots")
+            validate_std_attention_outputs(
+                slots,
+                &outputs[..1],
+                (DataType::Float32, DataType::Float32)
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("output slots")
         );
         let mut wrong = outputs.clone();
         wrong[2] = OutputMetadata::Unresolved {
             dtype: DataType::Float16,
         };
         assert!(
-            validate_std_attention_outputs(slots, &wrong, DataType::Float32)
+            validate_std_attention_outputs(slots, &wrong, (DataType::Float32, DataType::Float32))
                 .unwrap_err()
                 .to_string()
                 .contains("output slot 2 dtype")

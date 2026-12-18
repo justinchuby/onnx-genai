@@ -157,6 +157,20 @@ fn attributes_from_node(
 
 pub struct StorageAttentionFactory;
 
+fn cpu_storage_metadata(node: &Node) -> std::result::Result<StorageMetadata, String> {
+    let metadata = StorageMetadata::from_node(node)?;
+    if node
+        .attr(nxrt_ir::storage_attention::MASK_CAPACITY)
+        .is_some()
+    {
+        return Err(
+            "CPU StorageAttention needs logical-length caches; keep the unfused graph or select a provider supporting mask-derived KV capacity"
+                .into(),
+        );
+    }
+    Ok(metadata)
+}
+
 impl KernelFactory for StorageAttentionFactory {
     fn unsupported_reason(
         &self,
@@ -165,7 +179,7 @@ impl KernelFactory for StorageAttentionFactory {
         shapes: &[nxrt_ir::Shape],
         input_dtypes: &[DataType],
     ) -> Option<String> {
-        let metadata = match StorageMetadata::from_node(node) {
+        let metadata = match cpu_storage_metadata(node) {
             Ok(metadata) => metadata,
             Err(reason) => return Some(reason),
         };
@@ -183,7 +197,7 @@ impl KernelFactory for StorageAttentionFactory {
     }
 
     fn create(&self, node: &Node, input_shapes: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
-        let metadata = StorageMetadata::from_node(node).map_err(EpError::KernelFailed)?;
+        let metadata = cpu_storage_metadata(node).map_err(EpError::KernelFailed)?;
         let mut kernel = attributes_from_node(
             node,
             metadata.source_opset,
