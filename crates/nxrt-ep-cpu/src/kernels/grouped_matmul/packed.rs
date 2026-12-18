@@ -16,6 +16,14 @@ use nxrt_ir::{
 };
 mod tiles;
 
+const INTEGER_COLUMN_GRAIN: usize = 64;
+const MIN_EXPERT_ORDER_TOKENS: usize = 128;
+const INTEGER_EXPERT_ORDER: bool = cfg!(all(
+    target_os = "windows",
+    target_arch = "aarch64",
+    not(miri)
+));
+
 pub(super) struct Packed {
     pub(super) skip_minus_one: bool,
     pub(super) metadata: Metadata,
@@ -362,7 +370,7 @@ impl Packed {
                         words.as_mut_ptr().cast::<u8>(),
                         std::mem::size_of_val(words),
                     );
-                    Self::compute_integer(
+                    Self::compute_integer::<INTEGER_EXPERT_ORDER>(
                         l,
                         integer,
                         &bank,
@@ -594,9 +602,9 @@ impl Packed {
 impl Packed {
     /// Quantize each token row once, then integer-dot every selected bank row.
     /// Each value equals the BlockQuantizedMatMul integer result for the same
-    /// encoded row and activation.
+    /// encoded row and activation. Returns whether expert ordering ran.
     #[allow(clippy::too_many_arguments)]
-    fn compute_integer(
+    fn compute_integer<const EXPERT_ORDER: bool>(
         l: GroupLayout,
         integer: IntegerRowDot,
         bank: &crate::kernels::packed_bank::Bank<'_>,
@@ -606,8 +614,7 @@ impl Packed {
         routes: &[usize],
         slots: usize,
         output: &mut [f32],
-    ) -> Result<()> {
-        use rayon::prelude::*;
+    ) -> Result<bool> {
         let tokens = l.routes / l.selections;
         let stride = integer
             .activation_bytes(l.k)
@@ -630,57 +637,59 @@ impl Packed {
             integer.quantize(row, activation, target)?;
         }
         let quantized = &*quantized;
-        let compute = |start: usize, values: &mut [f32]| -> Result<()> {
-            let mut offset = 0;
-            while offset < values.len() {
-                let position = start + offset;
-                let slot = position / l.n;
-                let column = position % l.n;
-                let count = (l.n - column).min(values.len() - offset);
-                if routes[slot] == usize::MAX {
-                    offset += count;
-                    continue;
-                }
-                let token = slot / l.selections;
-                let row = token * slots + (slot % l.selections) % slots;
-                let activation = &quantized[row * stride..(row + 1) * stride];
-                let first = routes[slot] * l.n + column;
-                let dst = &mut values[offset..offset + count];
-                integer.strip(
-                    bank.bytes(),
-                    bank.row_stride(),
-                    activation,
-                    stride,
-                    1,
-                    first..first + count,
-                    |_, feature, val| {
-                        dst[feature - first] = val;
-                    },
-                )?;
-                offset += count;
-            }
-            Ok(())
+        let project = |slot: usize, column: usize, dst: &mut [f32]| {
+            let token = slot / l.selections;
+            let row = token * slots + (slot % l.selections) % slots;
+            let activation = &quantized[row * stride..(row + 1) * stride];
+            let first = routes[slot] * l.n + column;
+            integer.strip(
+                bank.bytes(),
+                bank.row_stride(),
+                activation,
+                stride,
+                1,
+                first..first + dst.len(),
+                |_, feature, val| {
+                    dst[feature - first] = val;
+                },
+            )
         };
-        let parallel = l.lanes.saturating_mul(l.k) >= 64 * 1024
-            && crate::kernels::decoded_projection::active_projection_pool_width() > 1;
-        // Flatten across token/selection boundaries so all banks share one
-        // fan-out, including when a 64-value chunk crosses an output row.
-        if !parallel {
-            compute(0, output)?;
-        } else if crate::kernels::decoded_projection::in_explicit_rayon_pool() {
-            output
-                .par_chunks_mut(64)
-                .enumerate()
-                .try_for_each(|(chunk, values)| compute(chunk * 64, values))?;
+        let pool_width = if l.lanes.saturating_mul(l.k) >= 64 * 1024 {
+            crate::kernels::decoded_projection::active_projection_pool_width()
         } else {
-            let failure = std::sync::Mutex::new(None);
-            crate::task_runtime::chunks_mut(output, 64, 1, |chunk, values| {
-                if let Err(error) = compute(chunk * 64, values) {
-                    failure.lock().unwrap().get_or_insert(error);
+            1
+        };
+        let parallel = pool_width > 1;
+        // Only long prefill on Windows Arm64 has locality evidence. Narrow
+        // rows or too few live routes retain the finer-grained column fan-out.
+        let expert_ordered = EXPERT_ORDER
+            && parallel
+            && tokens >= MIN_EXPERT_ORDER_TOKENS
+            && l.n >= INTEGER_COLUMN_GRAIN
+            && Self::try_project_expert_ordered(routes, l.n, output, pool_width, project)?;
+        if !expert_ordered {
+            // Flatten across token/selection boundaries so all banks share one
+            // fan-out, including when a 64-value chunk crosses an output row.
+            let compute = |start: usize, values: &mut [f32]| -> Result<()> {
+                let mut offset = 0;
+                while offset < values.len() {
+                    let position = start + offset;
+                    let slot = position / l.n;
+                    let column = position % l.n;
+                    let count = (l.n - column).min(values.len() - offset);
+                    if routes[slot] != usize::MAX {
+                        project(slot, column, &mut values[offset..offset + count])?;
+                    }
+                    offset += count;
                 }
-            });
-            if let Some(error) = failure.into_inner().unwrap() {
-                return Err(error);
+                Ok(())
+            };
+            if parallel {
+                Self::dispatch_integer_chunks(output, INTEGER_COLUMN_GRAIN, |chunk, values| {
+                    compute(chunk * INTEGER_COLUMN_GRAIN, values)
+                })?;
+            } else {
+                compute(0, output)?;
             }
         }
         let variant = match integer.arithmetic() {
@@ -689,13 +698,86 @@ impl Packed {
         };
         nxrt_ep_api::record_kernel_variant!(
             variant,
-            "{} activation integer selected-bank dots, flattened columns: rows={tokens}, K={}, N={}, selections={}, parallel={parallel}",
+            "{} activation integer selected-bank dots, {}: rows={tokens}, K={}, N={}, selections={}, parallel={parallel}",
             integer.arithmetic().name(),
+            if expert_ordered {
+                "expert-ordered rows"
+            } else {
+                "flattened columns"
+            },
             l.k,
             l.n,
             l.selections
         );
-        Ok(())
+        Ok(expert_ordered)
+    }
+
+    fn try_project_expert_ordered(
+        routes: &[usize],
+        n: usize,
+        output: &mut [f32],
+        pool_width: usize,
+        project: impl Fn(usize, usize, &mut [f32]) -> Result<()> + Sync,
+    ) -> Result<bool> {
+        let active = routes
+            .iter()
+            .filter(|&&expert| expert != usize::MAX)
+            .count();
+        if active < pool_width.saturating_mul(2) {
+            return Ok(false);
+        }
+        let mut rows = Vec::new();
+        if let Err(cause) = rows.try_reserve_exact(active) {
+            nxrt_ep_api::record_kernel_variant_stage!(
+                "integer_schedule",
+                "flattened_columns",
+                "could not allocate {active} expert-order row descriptors: {cause}"
+            );
+            return Ok(false);
+        }
+        // Sort the exclusive row loans, not the output. The original slot
+        // still identifies both its activation and its final destination.
+        rows.extend(
+            routes
+                .iter()
+                .zip(output.chunks_exact_mut(n))
+                .enumerate()
+                .filter_map(|(slot, (&expert, dst))| (expert != usize::MAX).then_some((slot, dst))),
+        );
+        rows.sort_unstable_by_key(|&(slot, _)| (routes[slot], slot));
+        if !rows.windows(2).any(|p| routes[p[0].0] == routes[p[1].0]) {
+            return Ok(false);
+        }
+        // Keep the row grain used by the matched prefill comparison.
+        let grain = active.div_ceil(pool_width.saturating_mul(4)).max(1);
+        Self::dispatch_integer_chunks(&mut rows, grain, |_, chunk| {
+            for (slot, dst) in chunk {
+                project(*slot, 0, dst)?;
+            }
+            Ok(())
+        })?;
+        Ok(true)
+    }
+
+    fn dispatch_integer_chunks<T: Send>(
+        data: &mut [T],
+        chunk: usize,
+        compute: impl Fn(usize, &mut [T]) -> Result<()> + Sync,
+    ) -> Result<()> {
+        if crate::kernels::decoded_projection::in_explicit_rayon_pool() {
+            use rayon::prelude::*;
+            return data
+                .par_chunks_mut(chunk)
+                .enumerate()
+                .try_for_each(|(index, values)| compute(index, values));
+        }
+        let failure = std::sync::Mutex::new(None);
+        crate::task_runtime::chunks_mut(data, chunk, 1, |index, values| {
+            if let Err(error) = compute(index, values) {
+                failure.lock().unwrap().get_or_insert(error);
+            }
+        });
+        failure.into_inner().unwrap().map_or(Ok(()), Err)
     }
     fn compute_groups(
         l: GroupLayout,
