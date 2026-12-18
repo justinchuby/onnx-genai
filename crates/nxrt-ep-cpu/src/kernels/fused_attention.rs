@@ -27,7 +27,7 @@
 //! [`scale_mask_softmax_rows`](super::softmax::scale_mask_softmax_rows) for the
 //! scale/mask/softmax stage — the same numerically-stable (max-subtract)
 //! reduction the standalone `Softmax` kernel uses, with the additive mask
-//! resolved through [`broadcast_effective_strides`](super::add::broadcast_effective_strides)
+//! resolved through [`broadcast_effective_strides`]
 //! so the broadcast is folded into the parallel fan-out rather than walked
 //! serially beforehand.
 
@@ -37,12 +37,12 @@ use nxrt_ep_api::{
 };
 use nxrt_ir::{DataType, Node, broadcast_shapes, compute_contiguous_strides};
 
-use super::add::broadcast_effective_strides;
 use super::check_arity;
 use super::decoded_projection::ProjectionScratch;
 use super::matmul::{matmul_dense_into, operation::OperationPlan};
 use super::softmax::{MaskPlan, scale_mask_softmax_rows};
 use crate::dtype::{to_dense_f32_widen, write_dense_f32_narrow};
+use nxrt_ep_ops::arithmetic::broadcast_effective_strides;
 
 /// f32 SDPA kernel carrying the folded `scale` and the `k_transposed` flag.
 pub struct FusedAttentionKernel {

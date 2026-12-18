@@ -15,9 +15,10 @@ use super::check_arity;
 use super::layernorm::simd_row;
 use crate::dispatch_float;
 use crate::dtype::{
-    ComputeDomain, NumericElem, output_direct_write_eligible, slice_byte_range, to_dense,
+    NumericElem, output_direct_write_eligible, slice_byte_range, to_dense,
     to_dense_f32_widen, validate_host_output, write_dense, write_dense_f32_narrow,
 };
+use nxrt_ep_ops::arithmetic::ComputeDomain;
 
 #[cfg(not(miri))]
 const MIN_PARALLEL_NORM_ELEMENTS: usize = 16 * 1024;

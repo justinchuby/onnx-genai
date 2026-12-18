@@ -5,8 +5,9 @@ use nxrt_ir::{Attribute, DataType, Node};
 
 use crate::dispatch_float;
 use crate::dtype::{
-    ComputeDomain, NumericElem, to_dense, to_dense_f32_widen, write_dense, write_dense_f32_narrow,
+    NumericElem, to_dense, to_dense_f32_widen, write_dense, write_dense_f32_narrow,
 };
+use nxrt_ep_ops::arithmetic::ComputeDomain;
 use crate::kernels::matmul::operation::OperationPlan;
 use crate::strided::numel;
 

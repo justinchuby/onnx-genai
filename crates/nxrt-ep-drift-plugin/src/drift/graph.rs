@@ -10309,7 +10309,7 @@ fn emit(
     }
     if graph.value(output).dtype() == DataType::Int64
         && let Some(code) = crate::bitwise::integer_arithmetic(node, version)
-            .map(|(code, _)| code)
+            .map(|op| op.integer)
             .or_else(|| {
                 matches!(node.op_type.as_str(), "BitwiseXor" | "Mod")
                     .then(|| crate::bitwise::Bitwise::opcode(node, version))

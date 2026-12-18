@@ -20533,10 +20533,10 @@ fn strict_session() -> anyhow::Result<()> {
                 .all(|node| node.op_type == "NativePluginFused"),
             "dynamic INT64 {op} was not placed in Drift"
         );
-        let values = [i64::MIN, i64::MAX, 0xffff_ffff, -17, 4_294_967_297, 3];
+        let values = [i64::MIN, i64::MAX, 0xffff_ffff, -17, 4_294_967_297, 3].repeat(11);
         for rhs in [[-33_333_339i64, 2, 0xffff_fffd], [-1, 0, 1_i64 << 40]] {
             let y = Tensor::from_i64(&[3], &rhs)?;
-            for rows in [2, 1, 0, 2] {
+            for rows in [2, 1, 0, 22, 2] {
                 let x = Tensor::from_i64(&[rows, 3], &values[..rows * 3])?;
                 let output = session.run(&[("x", &x), ("y", &y)])?;
                 let expected = values[..rows * 3]
