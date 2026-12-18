@@ -90,4 +90,6 @@ legacy `-inf → 0` contract diverges from standard `ai.onnx::Swish`'s
 `-inf * 0 = NaN`), narrow FP16/BF16 fused skip/bias-GELU ops pending bit-exact
 EP recovery, and any op whose attributes/outputs/shapes fall outside the
 standard ONNX schema — are left untouched and continue to dispatch to existing
-compatibility kernels.
+compatibility kernels. On CPU, direct contrib `Gelu` and lowered standard
+`Gelu` share one execution kernel; the exact-only contrib factory remains for
+opset-pinned graphs and `optimization=none`.

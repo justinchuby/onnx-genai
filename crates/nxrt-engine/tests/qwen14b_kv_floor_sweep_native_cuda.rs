@@ -235,7 +235,7 @@ fn generate(dir: &Path, seq_major: bool, min_bucket: usize) -> anyhow::Result<Ru
         // In-place managed VMM arena (the #798 default) — granule-accurate
         // committed accounting.
         std::env::set_var("ONNX_GENAI_CUDA_VMM", "1");
-        std::env::remove_var("ONNX_GENAI_LEGACY_ALLOCATOR");
+        std::env::set_var("ONNX_GENAI_DYNAMIC_KV_WEIGHT_LENDING", "1");
         if seq_major {
             std::env::set_var("ONNX_GENAI_CUDA_KV_LAYOUT", "seq_major");
         } else {

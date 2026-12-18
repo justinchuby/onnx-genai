@@ -2,7 +2,8 @@ use super::*;
 use image::{Rgb, RgbImage};
 
 use crate::image::{
-    ImageTensorData, ImageTilingSummary, TokenExpansionConfig, expand_image_placeholders,
+    ImageGridPlan, ImageTensorData, ImageTilingSummary, TokenExpansionConfig,
+    expand_image_placeholders,
     tiling::select_best_grid,
     transform::{normalize_tile, resize_image, round_to_multiple_ties_even},
 };
@@ -1212,6 +1213,66 @@ preprocessing:
     assert_eq!(
         bundle.tensor("image_grid_thw").unwrap().data,
         ImageTensorData::Int64(vec![1, 18, 32])
+    );
+    let plan = ImageGridPlan::for_pixel_area_resize((500, 300), 16, 2, 65536, 16777216).unwrap();
+    assert_eq!(plan.pixel_dimensions(), (512, 288));
+    let (width, height) = plan.patch_grid();
+    assert_eq!(bundle.images[0].patch_grid, Some([1, height, width]));
+    assert_eq!(
+        bundle.images[0].image_token_count().unwrap(),
+        Some(plan.merged_feature_count())
+    );
+}
+
+#[test]
+fn image_grid_plan_preserves_rectangular_alignment_and_clipped_windows() {
+    let plan = |pixels| ImageGridPlan::for_pixel_area_resize(pixels, 14, 2, 6272, 3211264).unwrap();
+    for (source, size, patches, merged) in [
+        ((127, 112), (140, 112), (10, 8), (5, 4)),
+        ((112, 127), (112, 140), (8, 10), (4, 5)),
+        ((126, 112), (112, 112), (8, 8), (4, 4)),
+    ] {
+        let resolved = plan(source);
+        assert_eq!(resolved.pixel_dimensions(), size);
+        assert_eq!(resolved.patch_grid(), patches);
+        assert_eq!(resolved.merged_grid(), merged);
+        assert_eq!(resolved.merged_feature_count(), merged.0 * merged.1);
+    }
+
+    let resized_square = plan((256, 256));
+    assert_eq!(resized_square.pixel_dimensions(), (252, 252));
+    assert_eq!(resized_square.merged_feature_count(), 81);
+    let fixed_square = ImageGridPlan::from_resized_dimensions((560, 560), 14, 2).unwrap();
+    assert_eq!(fixed_square.patch_grid(), (40, 40));
+    assert_eq!(fixed_square.patch_count(), 1600);
+    assert_eq!(fixed_square.merged_feature_count(), 400);
+}
+
+#[test]
+fn image_grid_plan_enforces_pixel_bounds_and_complete_merge_groups() {
+    let small = ImageGridPlan::for_pixel_area_resize((64, 32), 14, 2, 6272, 78400).unwrap();
+    assert_eq!(small.pixel_dimensions(), (112, 56));
+    let capped = ImageGridPlan::for_pixel_area_resize((560, 280), 14, 2, 6272, 78400).unwrap();
+    assert_eq!(capped.pixel_dimensions(), (392, 196));
+    assert_eq!(capped.merged_feature_count(), 98);
+
+    assert!(
+        ImageGridPlan::from_resized_dimensions((126, 112), 14, 2)
+            .unwrap_err()
+            .to_string()
+            .contains("not divisible by merge_size")
+    );
+    assert!(
+        ImageGridPlan::for_pixel_area_resize((560, 28), 14, 2, 1, 784)
+            .unwrap_err()
+            .to_string()
+            .contains("outside 1..=784")
+    );
+    assert!(
+        ImageGridPlan::for_pixel_area_resize((112, 112), usize::MAX, 2, 1, 784)
+            .unwrap_err()
+            .to_string()
+            .contains("alignment overflows")
     );
 }
 
