@@ -3402,7 +3402,13 @@ fn causal_conv_present_state_is_optional_only_for_contrib() {
         }
         let outputs = run(&with_domain(causal, "com.microsoft"), inputs(), 18);
         assert_eq!(out_shape(&outputs), [c(1), c(3), c(5)]);
-        assert!(outputs.iter().skip(1).all(|out| out.type_info.is_none()));
+        if let [_, scratch] = outputs.as_slice() {
+            assert!(scratch.type_info.is_none(), "no state shape was requested");
+            assert_eq!(
+                scratch.value_type,
+                Some(ValueType::Tensor(TensorType::dtype_only(DataType::Float32)))
+            );
+        }
     }
 }
 

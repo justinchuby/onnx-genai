@@ -18926,6 +18926,51 @@ fn strict_causal_conv_with_state() -> anyhow::Result<()> {
 
 #[test]
 #[ignore = "requires built Drift plugin and native backend libraries"]
+fn strict_causal_conv_with_empty_output_slot() -> anyhow::Result<()> {
+    use nxrt_ep_api::abi::PluginExecutionPlan;
+
+    anyhow::ensure!(
+        std::env::var("NXRT_DRIFT_COMPILE_PARTITION").as_deref() == Ok("0"),
+        "set NXRT_DRIFT_COMPILE_PARTITION=0 to exercise per-node ABI compilation"
+    );
+    let path = PathBuf::from(
+        std::env::var_os("NXRT_ML_DRIFT_TEST_PLUGIN").context("select the built Drift plugin")?,
+    );
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 18);
+    graph.set_opset_import("com.microsoft", 1);
+    let x = graph.create_named_value("x", DataType::Float32, static_shape([1, 3, 5]));
+    let weight = graph.create_named_value("weight", DataType::Float32, static_shape([3, 1, 3]));
+    let y = graph.create_named_value("y", DataType::Float32, static_shape([1, 3, 5]));
+    graph.set_inputs(vec![x, weight]);
+    graph.add_output(y);
+    let mut node = Node::new_with_output_slots(
+        NodeId(0),
+        "CausalConvWithState",
+        vec![Some(x), Some(weight)],
+        vec![Some(y), None],
+    );
+    node.set_domain("com.microsoft");
+    let conv = graph.insert_node(node);
+
+    // Session construction trims trailing empty outputs before calling the ABI.
+    let (claims, plan) = PluginExecutionPlan::compile(
+        &graph,
+        None,
+        path,
+        None,
+        Arc::new(CpuExecutionProvider::new()?),
+    )
+    .context("compile CausalConvWithState with an explicit empty output slot")?;
+    assert_eq!(claims.len(), 1);
+    assert_eq!(claims[0].node_ids, [conv]);
+    assert_eq!(claims[0].output_values, [y]);
+    assert!(plan.kernel(0).is_some());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires built Drift plugin and native backend libraries"]
 fn strict_session() -> anyhow::Result<()> {
     anyhow::ensure!(
         std::env::var_os("NXRT_ML_DRIFT_BACKEND_LIBRARY").is_some(),

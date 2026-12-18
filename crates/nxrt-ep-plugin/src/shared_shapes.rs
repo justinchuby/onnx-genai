@@ -372,7 +372,12 @@ pub(crate) fn infer_node_output_dtypes(
         .map_err(|error| error.to_string())?;
     Ok(outputs
         .into_iter()
-        .map(|output| output.type_info.map(|info| info.dtype))
+        .map(|output| {
+            output
+                .type_info
+                .map(|info| info.dtype)
+                .or_else(|| Some(output.value_type?.as_tensor()?.dtype))
+        })
         .collect())
 }
 
@@ -615,6 +620,28 @@ mod tests {
                 Some(DataType::Float32),
                 Some(DataType::Float16)
             ]
+        );
+    }
+
+    #[test]
+    fn absent_causal_conv_state_scratch_uses_past_dtype() {
+        let mut graph = Graph::new();
+        graph.set_opset_import("com.microsoft", 1);
+        let x = graph.create_value(DataType::Float16, static_shape([1, 3, 5]));
+        let weight = graph.create_value(DataType::Float16, Vec::new());
+        graph.mark_value_shape_unknown(weight);
+        let past = graph.create_value(DataType::Float32, static_shape([1, 3, 2]));
+        let y = graph.create_value(DataType::Float16, static_shape([1, 3, 5]));
+        let mut node = Node::new_with_output_slots(
+            NodeId(0),
+            "CausalConvWithState",
+            vec![Some(x), Some(weight), None, Some(past)],
+            vec![Some(y), None],
+        );
+        node.set_domain("com.microsoft");
+        assert_eq!(
+            infer_node_output_dtypes(&graph, &node).unwrap(),
+            [Some(DataType::Float16), Some(DataType::Float32)]
         );
     }
 

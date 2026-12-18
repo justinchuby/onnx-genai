@@ -135,9 +135,8 @@ impl ValueType {
 pub struct NodeIo {
     pub type_info: Option<TypeInfo>,
     pub shape_data: Option<ShapeData>,
-    /// The container type of this slot, when it is a `Sequence`/`Optional`/`Map`
-    /// value. `None` for plain tensors — the overwhelming common case — which
-    /// keeps the tensor-only path byte-identical.
+    /// The container type of this slot, or a dtype-only tensor fact for an
+    /// explicitly omitted output. Ordinary tensor values use `type_info`.
     pub value_type: Option<ValueType>,
 }
 
@@ -470,7 +469,7 @@ impl<'a> InferenceContext<'a> {
         }
     }
 
-    /// Set the container [`ValueType`] of output `i`.
+    /// Set a container type or dtype-only tensor fact for output `i`.
     pub fn set_output_value_type(&mut self, i: usize, value_type: ValueType) {
         if let Some(slot) = self.outputs.get_mut(i) {
             slot.value_type = Some(value_type);
