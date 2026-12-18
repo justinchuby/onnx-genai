@@ -33,7 +33,9 @@ impl Kernel for ExpandKernel {
         // data + shape tensor; the shape tensor is consumed to build the output
         // view upstream, so only the data input is read here.
         check_arity("Expand", inputs, outputs, 2, 2, 1)?;
-        copy_expanded(&inputs[0], &mut outputs[0])
+        // SAFETY: The kernel caller supplies live views with in-bounds
+        // initialized inputs and writable outputs for the execution.
+        unsafe { copy_expanded(&inputs[0], &mut outputs[0]) }
     }
 
     fn supports_strided_input(&self, _input_idx: usize) -> bool {

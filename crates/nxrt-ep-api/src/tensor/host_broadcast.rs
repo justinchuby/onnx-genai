@@ -14,7 +14,13 @@ use super::host::{
 /// The output carries the resolved broadcast shape. Overlapping or strided
 /// input is snapshotted before writes. Dense disjoint buffers copy in runs
 /// along the longest preserved contiguous suffix.
-pub fn copy_expanded(input: &TensorView<'_>, output: &mut TensorMut<'_>) -> Result<()> {
+///
+/// # Safety
+/// Each nonempty view must have live host backing covering all of its
+/// strided element addresses. The input elements must be initialized and
+/// readable; the output elements must be writable. No conflicting access is
+/// allowed during this call. The two views may overlap each other.
+pub unsafe fn copy_expanded(input: &TensorView<'_>, output: &mut TensorMut<'_>) -> Result<()> {
     if !input.device.is_host_accessible() {
         return Err(EpError::InvalidTensorView {
             reason: format!(
@@ -24,34 +30,6 @@ pub fn copy_expanded(input: &TensorView<'_>, output: &mut TensorMut<'_>) -> Resu
         });
     }
 
-    #[cfg(test)]
-    mod tests {
-        use super::*;
-        use crate::{DeviceId, DevicePtr, DevicePtrMut};
-        use nxrt_ir::DataType;
-
-        #[test]
-        fn expand_strided_overlap_snapshots_source_before_writing() {
-            let mut backing = [11_i32, -1, 22, -1, -1, -1, -1];
-            let raw = backing.as_mut_ptr();
-            let input = TensorView::new(
-                DevicePtr(raw.cast()),
-                DataType::Int32,
-                &[1, 2],
-                &[4, 2],
-                DeviceId::cpu(),
-            );
-            let mut output = TensorMut::new(
-                DevicePtrMut(raw.wrapping_add(1).cast()),
-                DataType::Int32,
-                &[2, 2],
-                &[4, 1],
-                DeviceId::cpu(),
-            );
-            copy_expanded(&input, &mut output).unwrap();
-            assert_eq!(backing, [11, 11, 22, -1, -1, 11, 22]);
-        }
-    }
     input.validate()?;
     validate_host_output("Expand", output)?;
     if input.dtype != output.dtype {
@@ -153,5 +131,36 @@ pub fn copy_expanded(input: &TensorView<'_>, output: &mut TensorMut<'_>) -> Resu
         scratch.resize(out_bytes, 0);
         fill(scratch.as_mut_ptr());
         write_dense_bytes(output, &scratch)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{DeviceId, DevicePtr, DevicePtrMut};
+    use nxrt_ir::DataType;
+
+    #[test]
+    fn expand_strided_overlap_snapshots_source_before_writing() {
+        let mut backing = [11_i32, -1, 22, -1, -1, -1, -1];
+        let raw = backing.as_mut_ptr();
+        let input = TensorView::new(
+            DevicePtr(raw.cast()),
+            DataType::Int32,
+            &[1, 2],
+            &[4, 2],
+            DeviceId::cpu(),
+        );
+        let mut output = TensorMut::new(
+            DevicePtrMut(raw.wrapping_add(1).cast()),
+            DataType::Int32,
+            &[2, 2],
+            &[4, 1],
+            DeviceId::cpu(),
+        );
+        // SAFETY: All strided element addresses are within the live stack
+        // array. The source is initialized, and only this call accesses it.
+        unsafe { copy_expanded(&input, &mut output) }.unwrap();
+        assert_eq!(backing, [11, 11, 22, -1, -1, 11, 22]);
     }
 }

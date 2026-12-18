@@ -181,7 +181,11 @@ impl Kernel for RepeatKernel {
                 .is_some_and(|bytes| bytes <= MAX_HOST_LAYOUT_BYTES)
         {
             return match &self.repeat {
-                Repeat::Expand => nxrt_ep_api::tensor::host_broadcast::copy_expanded(input, output),
+                // SAFETY: The kernel caller supplies live backing for both
+                // views, with readable input and writable output for this run.
+                Repeat::Expand => unsafe {
+                    nxrt_ep_api::tensor::host_broadcast::copy_expanded(input, output)
+                },
                 Repeat::Tile(host) => host.execute(inputs, outputs),
             };
         }
