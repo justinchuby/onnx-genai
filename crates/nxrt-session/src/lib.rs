@@ -2285,7 +2285,7 @@ fn changed_provider_decline(
         .collect::<Vec<_>>();
     let initializers =
         nxrt_executor::WeightStoreInitializerResolver(std::sync::Arc::clone(weights));
-    let mut plugin_claims = HashMap::new();
+    let mut source_claims = HashMap::new();
     let mut admits = |index: usize,
                       provider: &dyn nxrt_ep_api::ExecutionProvider,
                       scope: &nxrt_ir::Graph,
@@ -2296,24 +2296,18 @@ fn changed_provider_decline(
         if leaf.is_supported() {
             return Ok(());
         }
-        if let Some(plugin) = provider
-            .as_any()
-            .and_then(|provider| provider.downcast_ref::<PluginExecutionProvider>())
-        {
-            // Leaf support sees only compiled plugin nodes. Preflight needs
-            // the plugin's source-graph claim, once per provider and scope.
-            let claimed = plugin_claims
-                .entry((index, std::ptr::from_ref(scope)))
-                .or_insert_with(|| {
-                    plugin
-                        .uncompiled_claims(scope, &initializers)
-                        .map_err(|error| error.to_string())
-                });
-            match claimed {
-                Ok(nodes) if nodes.contains(&node.id()) => return Ok(()),
-                Err(error) => return Err(format!("could not query plugin graph claims: {error}")),
-                Ok(_) => {}
-            }
+        let claimed = source_claims
+            .entry((index, std::ptr::from_ref(scope)))
+            .or_insert_with(|| {
+                provider
+                    .claim_source_graph(scope, &initializers)
+                    .map(|nodes| nodes.into_iter().collect::<std::collections::HashSet<_>>())
+                    .map_err(|error| error.to_string())
+            });
+        match claimed {
+            Ok(nodes) if nodes.contains(&node.id()) => return Ok(()),
+            Err(error) => return Err(format!("could not query source graph claims: {error}")),
+            Ok(_) => {}
         }
         Err(leaf.reason().unwrap_or("no actionable claim reason").into())
     };

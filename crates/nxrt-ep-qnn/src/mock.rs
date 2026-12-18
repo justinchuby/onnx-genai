@@ -1657,6 +1657,54 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "drives full InferenceSession")]
+    fn legacy_add_converts_and_executes_on_exclusive_qnn_backends() {
+        use nxrt_session::{InferenceSession, Tensor};
+
+        let mut graph = Graph::new();
+        graph.set_opset_import("", 6);
+        let x = add_val(&mut graph, "x", DataType::Float32, &[2, 2]);
+        let bias = add_f32_initializer(&mut graph, "bias", &[2], &[1.0, -2.0]);
+        let y = add_val(&mut graph, "y", DataType::Float32, &[2, 2]);
+        graph.add_input(x);
+        graph.add_output(y);
+        let add = add_op(&mut graph, "Add", vec![Some(x), Some(bias)], vec![Some(y)]);
+        graph
+            .node_mut(add)
+            .attributes_mut()
+            .insert("broadcast".into(), Attribute::Int(1));
+        let input = Tensor::from_f32(&[2, 2], &[3.0, 4.0, -5.0, 6.0]).unwrap();
+
+        for config in [QnnConfig::htp(), QnnConfig::gpu()] {
+            let backend = config.backend;
+            let (runtime, telemetry) = mock_runtime(config, false, false, false);
+            let ep = QnnExecutionProvider::with_shared_context(
+                QnnSharedContext::new(runtime).unwrap(),
+                None,
+            );
+            let mut session = InferenceSession::builder()
+                .model_graph(graph.clone(), Default::default())
+                .execution_provider(Arc::new(ep))
+                .option("opset_conversion", "strict")
+                .build()
+                .unwrap();
+            assert_eq!(session.graph().opset_import(""), Some(29));
+            let nodes = session.graph().nodes();
+            assert_eq!(nodes.len(), 1);
+            assert_eq!(
+                crate::compiled_qnn_backend(nodes.values().next().unwrap()),
+                Some(backend)
+            );
+            let result = session.run(&[("x", &input)]).unwrap();
+            assert_eq!(result[0].to_vec_f32(), [4.0, 2.0, -4.0, 4.0]);
+            let observed = telemetry.lock().unwrap();
+            assert_eq!(observed.ops_added, ["ElementWiseAdd"]);
+            assert_eq!(observed.graphs_finalized, 1, "preflight must not compile");
+            assert_eq!(observed.graphs_executed, 1);
+        }
+    }
+
+    #[test]
     fn broadcast_uses_vector_encoding_only_for_immutable_scalar_inputs() {
         use crate::lowering::{LoweredTensor, lower_standard_node};
 

@@ -1006,23 +1006,24 @@ Native sessions use `opset_conversion=auto` under full optimization: a proven
 upgrade is committed, otherwise the source graph is retained with a diagnostic.
 `opset_conversion=strict` rejects unproven upgrades; `none` disables conversion.
 EPContext export retains its existing single-opset policy in automatic mode.
-Rewritten nodes are checked against the selected providers with the graph's
-per-input shapes, types and layouts; automatic mode
+Rewritten nodes are checked against the selected providers' kernel capability
+and, when needed, their source-graph partition claims before compilation. The
+checks use the graph's per-input shapes, types and layouts. Automatic mode
 retains the source graph if a rewrite is unsupported, while strict mode reports
 the provider decline. The check also covers compatible nodes whose effective
 opset changed and includes explicitly configured CPU fallback when allowed.
 If conversion would move a node to a lower-priority provider, `auto` keeps
 the source graph. `strict` allows that change with a warning.
 
-`cargo test -p nxrt-mobius --test opset29_gguf_e2e` runs CPU end-to-end GGUF
-prefill and decode against an independent scalar Qwen decoder, including KV,
-hidden states, logits and legacy `Softmax@12` and `ReduceSum@12` rewrites. It also checks the
-selected accelerator when its optional test configuration is present: set
-`NXRT_ML_DRIFT_TEST_PLUGIN` and `NXRT_ML_DRIFT_BACKEND_LIBRARY` for Metal, or
-`QNN_TEST_LIB_DIR` for QNN HTP plus CPU fallback. CUDA uses
-`--features opset-e2e-cuda` and `NXRT_OPSET_E2E_CUDA=1`. The Metal E2E covers
-the rewritten outputs in a claimed partition, dense Qwen prefill and fixed-QSA Qwen4 prefill/decode; its whole-graph compiler
-currently refuses a growing dynamic KV cache in the dense Qwen graph.
+The EP tests exercise conversion within each backend's supported subset:
+
+| Backend | Regression |
+|---|---|
+| CPU | `cargo test -p nxrt-mobius --test opset29_gguf_e2e` checks Qwen prefill and decode against a scalar reference, including KV, hidden states, logits, and rewritten `Softmax@12` and `ReduceSum@12`. |
+| Drift Metal | The same test with `NXRT_ML_DRIFT_TEST_PLUGIN` and `NXRT_ML_DRIFT_BACKEND_LIBRARY` checks that Metal owns the rewritten nodes in dense Qwen prefill and runs fixed-QSA Qwen4 prefill/decode. Growing dynamic KV in dense Qwen is outside this coverage. |
+| CUDA | The GGUF test with `--features opset-e2e-cuda` and `NXRT_OPSET_E2E_CUDA=1` checks prefill with the rewrites and requires a CUDA session without CPU fallback. |
+| QNN HTP and GPU | `cargo test -p nxrt-ep-qnn --lib legacy_add_converts_and_executes_on_exclusive_qnn_backends` runs both mock backends without Host fallback. Set `QNN_TEST_LIB_DIR` and run `cargo test -p nxrt-ep-qnn --test qnn_hardware legacy_add_converts_and_runs_without_host_fallback -- --ignored` on hardware. |
+| AMD ROCm | On Linux with the first-party plugin installed, `cargo test -p nxrt-session --test trusted_amdgpu_plugin standard_opset_conversion_routes_legacy_matmul_to_the_rocm_plugin -- --ignored` checks that the plugin owns and executes the upgraded `MatMul`. |
 
 ---
 

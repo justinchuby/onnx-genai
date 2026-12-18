@@ -67,6 +67,47 @@ fn add_f16_init(g: &mut Graph, name: &str, dims: &[usize], vals: &[f32]) -> Valu
     vid
 }
 
+#[test]
+#[ignore = "requires Qualcomm QAIRT libraries and both HTP and Adreno GPU hardware"]
+fn legacy_add_converts_and_runs_without_host_fallback() {
+    use nxrt_ep_qnn::{QnnExecutionProvider, compiled_qnn_backend};
+    use nxrt_session::{InferenceSession, Tensor};
+
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 6);
+    let x = add_val(&mut graph, "x", DataType::Float32, &[2, 2]);
+    let bias = add_f32_init(&mut graph, "bias", &[2], &[1.0, -2.0]);
+    let y = add_val(&mut graph, "y", DataType::Float32, &[2, 2]);
+    graph.add_input(x);
+    graph.add_output(y);
+    let mut add = Node::new(NodeId(0), "Add", vec![Some(x), Some(bias)], vec![y]);
+    add.attributes.insert("broadcast".into(), Attribute::Int(1));
+    graph.insert_node(add);
+    let input = Tensor::from_f32(&[2, 2], &[3.0, 4.0, -5.0, 6.0]).unwrap();
+
+    for config in [QnnConfig::htp(), QnnConfig::gpu()] {
+        let backend = config.backend;
+        let ep = QnnExecutionProvider::new(config.with_library_dir(qnn_lib_dir()));
+        let mut session = InferenceSession::builder()
+            .model_graph(graph.clone(), Default::default())
+            .execution_provider(Arc::new(ep))
+            .option("opset_conversion", "strict")
+            .build()
+            .unwrap_or_else(|error| panic!("{backend:?} could not build converted Add: {error}"));
+        assert_eq!(session.graph().opset_import(""), Some(29));
+        let nodes = session.graph().nodes();
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(
+            compiled_qnn_backend(nodes.values().next().unwrap()),
+            Some(backend)
+        );
+        assert_eq!(
+            session.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
+            [4.0, 2.0, -4.0, 4.0]
+        );
+    }
+}
+
 fn build_fp16_mlp_graph(
     seq: usize,
     hidden: usize,
