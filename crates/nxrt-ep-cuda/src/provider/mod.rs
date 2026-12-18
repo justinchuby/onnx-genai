@@ -354,6 +354,7 @@ pub(crate) use allocation_settlement::{
 /// CUDA device is present or the driver / cuBLASLt cannot be loaded. Callers on
 /// a machine without a GPU should treat that error as "CUDA EP unavailable".
 pub struct CudaExecutionProvider {
+    generated_prefix_mask: Option<Arc<str>>,
     device: DeviceId,
     runtime: Arc<CudaRuntime>,
     initialized: bool,
@@ -880,6 +881,7 @@ impl CudaExecutionProvider {
             memory.allocator_arc(),
         )?;
         let provider = Self {
+            generated_prefix_mask: None,
             device: DeviceId::cuda(ordinal),
             runtime,
             initialized: false,

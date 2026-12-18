@@ -482,12 +482,20 @@ impl KvCacheSlots {
     }
 }
 
+pub(super) fn attention_uses_mask_length(node: &Node) -> bool {
+    (node.is_default_domain() && node.op_type == "Attention")
+        || (node.domain() == nxrt_ir::RUNTIME_DOMAIN
+            && node.op_type == nxrt_ir::storage_attention::OP
+            && node
+                .attr(nxrt_ir::storage_attention::MASK_CAPACITY)
+                .and_then(|value| value.as_int())
+                == Some(1))
+}
+
 pub(super) fn attention_kv_cache_slots(node: &Node) -> Option<KvCacheSlots> {
     let (past_inputs, length) = match (node.domain(), node.op_type.as_str()) {
         ("com.microsoft", "GroupQueryAttention") => (&[3, 4], ValidPastLength::ExplicitLength),
-        (_, "Attention") if node.is_default_domain() => {
-            (&[4, 5], ValidPastLength::AttentionMask(3))
-        }
+        _ if attention_uses_mask_length(node) => (&[4, 5], ValidPastLength::AttentionMask(3)),
         (nxrt_ir::RUNTIME_DOMAIN, "IndexShare") => (&[3, 4], ValidPastLength::IndexShareBias(6)),
         ("com.microsoft" | nxrt_ir::RUNTIME_DOMAIN, "CompressedSparseAttention") => {
             return Some(KvCacheSlots {

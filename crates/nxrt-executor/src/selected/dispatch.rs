@@ -1664,7 +1664,7 @@ impl Executor {
         // are corrected; a dense/unbound present keeps its inferred shape.
         {
             let node = self.graph.node(node_id);
-            if node.is_default_domain() && node.op_type == "Attention" {
+            if super::geometry::attention_uses_mask_length(node) {
                 // When the past K/V inputs are themselves bound at physical
                 // capacity (fixed-capacity decode, capture path), the standard
                 // `present = past + current` shape rule sees the *physical* past
@@ -3142,7 +3142,7 @@ pub(super) fn bound_kernel_output_shape<'a>(
     logical: &[usize],
     external: &'a ExternalBindings<'a>,
 ) -> Option<&'a [usize]> {
-    if !node.is_default_domain() || node.op_type != "Attention" || index == 0 {
+    if !super::geometry::attention_uses_mask_length(node) || index == 0 {
         return None;
     }
     let bound = external.outputs.get(&value)?;

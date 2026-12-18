@@ -50,6 +50,33 @@ fn specialize_cuda_gguf_op(
 }
 
 impl CudaExecutionProvider {
+    /// Certify the single mask port owned and populated by the decode binding
+    /// driver. Every row must be a contiguous valid prefix followed by zero
+    /// padding, with its frontier immediately after the current query rows.
+    /// Do not set this on providers accepting caller-supplied mask values.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_generated_prefix_mask(mut self, name: String) -> Self {
+        let name: Arc<str> = name.into();
+        if matches!(
+            self.conv_transpose_contract,
+            ConvTransposeContract::Standalone
+        ) {
+            self.registry.register(
+                nxrt_ep_api::OpKey::new(nxrt_ir::storage_attention::OP, nxrt_ir::RUNTIME_DOMAIN, 1),
+                nxrt_ep_api::WorkspacePlanning::Metadata,
+                Box::new(
+                    crate::kernels::standard_attention::StorageAttentionFactory {
+                        runtime: self.runtime.clone(),
+                        generated_prefix_mask: Arc::clone(&name),
+                    },
+                ),
+            );
+        }
+        self.generated_prefix_mask = Some(name);
+        self
+    }
+
     /// The valid shared packed-arithmetic policy, if one was selected.
     fn packed_arithmetic_policy(
         &self,
@@ -938,6 +965,15 @@ impl ExecutionProvider for CudaExecutionProvider {
         let caps = self.runtime.capabilities();
         let mut passes =
             cuda_optimization_passes(Some(caps), self.packed_arithmetic_policy().cloned());
+        if let Some(name) = &self.generated_prefix_mask
+            && self
+                .registry
+                .supports(nxrt_ir::storage_attention::OP, nxrt_ir::RUNTIME_DOMAIN, 1)
+        {
+            passes.push(Box::new(crate::optimizer::CudaStorageAttentionFusion {
+                generated_prefix_mask: name.clone(),
+            }));
+        }
         if let Err(message) = &self.packed_arithmetic {
             passes.insert(
                 0,

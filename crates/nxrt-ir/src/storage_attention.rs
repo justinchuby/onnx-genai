@@ -10,6 +10,7 @@ use crate::{Attribute, DataType, Graph, Node, NodeId, ValueId};
 pub const OP: &str = "StorageAttention";
 pub const SOURCE_OPSET: &str = "source_opset";
 pub const KV_COMPUTE_DTYPE: &str = "kv_compute_dtype";
+pub const MASK_CAPACITY: &str = "mask_capacity";
 pub const SOURCE_VERSIONS: [u32; 3] = [23, 24, 25];
 pub const DTYPES: &[DataType] = &[
     DataType::Float32,
@@ -132,6 +133,7 @@ impl Metadata {
                 name.as_str(),
                 SOURCE_OPSET
                     | KV_COMPUTE_DTYPE
+                    | MASK_CAPACITY
                     | "scale"
                     | "is_causal"
                     | "q_num_heads"
@@ -144,6 +146,11 @@ impl Metadata {
             ) {
                 return Err(format!(
                     "{OP}: attribute {name:?} is not implemented; retain the original operator or implement its precision/attention semantics before lowering"
+                ));
+            }
+            if !matches!(node.attr(MASK_CAPACITY), None | Some(Attribute::Int(1))) {
+                return Err(format!(
+                    "{OP}: {MASK_CAPACITY} must be 1 when present; omit it for a logical-length cache"
                 ));
             }
         }
@@ -210,6 +217,7 @@ struct Load {
     stored: ValueId,
     cast: Option<NodeId>,
     shape_users: Vec<NodeId>,
+    lexically_captured: bool,
 }
 
 /// A checked replacement for one source Attention and its narrowing stores.
@@ -253,6 +261,7 @@ fn load(
         stored: original,
         cast: None,
         shape_users: vec![],
+        lexically_captured: session.has_lexical_capture(original),
     };
     if graph.value(original).dtype() != DataType::Float32 {
         return Ok(result);
@@ -458,7 +467,7 @@ pub fn recognize(
         if graph.value(value).dtype() == dtype {
             continue;
         }
-        if graph.outputs().contains(&value) {
+        if graph.outputs().contains(&value) || session.has_lexical_capture(value) {
             return Ok(decline(
                 "a Float32 present cache is itself published; retain its explicit precision boundary instead of hiding a whole-cache decode",
             ));
@@ -507,6 +516,23 @@ pub fn recognize(
 }
 
 impl Region {
+    /// Mark a lowered region whose kernel can use a physical KV extent and
+    /// independently obtain the valid attended length from its mask.
+    pub fn with_mask_capacity(mut self, admits: impl FnOnce(&mut Node) -> bool) -> Option<Self> {
+        (self.output_shape_users.is_empty()
+            && self
+                .loads
+                .iter()
+                .all(|load| load.shape_users.is_empty() && !load.lexically_captured)
+            && admits(&mut self.replacement))
+        .then(|| {
+            self.replacement
+                .attributes
+                .insert(MASK_CAPACITY.into(), Attribute::Int(1));
+            self
+        })
+    }
+
     pub fn apply(self, graph: &mut Graph) -> Result<(), PatternError> {
         let Some(current) = graph.try_node(self.source.id) else {
             return Err(PatternError::predicate(
@@ -537,6 +563,7 @@ impl Region {
                 }
             }
             if let Some(cast) = load.cast
+                && !load.lexically_captured
                 && graph.try_node(cast).is_some()
                 && !graph.has_uses(load.original)
                 && !graph.outputs().contains(&load.original)
@@ -682,6 +709,81 @@ mod tests {
         rewrite(&mut f.graph, f.attention);
         assert!(f.graph.try_node(f.past_load).is_some());
         assert_eq!(f.graph.node(f.shape_past).inputs[0], Some(f.past));
+    }
+
+    #[test]
+    fn storage_rewrite_retains_widening_captured_by_if() {
+        for dtype in [DataType::Float16, DataType::BFloat16] {
+            let mut f = fixture(dtype);
+            let observed_shapes =
+                [f.shape_past, f.shape_present].map(|id| f.graph.node(id).outputs[0].unwrap());
+            f.graph.set_outputs(
+                f.graph
+                    .outputs()
+                    .iter()
+                    .copied()
+                    .filter(|value| !observed_shapes.contains(value))
+                    .collect(),
+            );
+            f.graph.remove_node(f.shape_past);
+            f.graph.remove_node(f.shape_present);
+            f.graph
+                .value_mut(f.wide_past)
+                .set_name(Some("captured_wide_past".into()));
+
+            let condition = f
+                .graph
+                .create_named_value("condition", DataType::Bool, vec![]);
+            f.graph.add_input(condition);
+            let branch_shape = f.graph.value(f.wide_past).shape().to_vec();
+            let output = f
+                .graph
+                .create_value(DataType::Float32, branch_shape.clone());
+            let owner = f.graph.insert_node(Node::new(
+                NodeId(0),
+                "If",
+                vec![Some(condition)],
+                vec![output],
+            ));
+            f.graph.add_output(output);
+            for name in ["then_branch", "else_branch"] {
+                let mut body = Graph::new();
+                let wide = body.create_named_value(
+                    "captured_wide_past",
+                    DataType::Float32,
+                    branch_shape.clone(),
+                );
+                let returned = body.create_value(DataType::Float32, branch_shape.clone());
+                body.insert_node(Node::new(
+                    NodeId(0),
+                    "Identity",
+                    vec![Some(wide)],
+                    vec![returned],
+                ));
+                body.add_output(returned);
+                f.graph.set_subgraph(owner, name, body);
+            }
+            assert_eq!(f.graph.consumers(f.wide_past), vec![f.attention]);
+            {
+                let session = MatchSession::new(&f.graph).unwrap();
+                assert!(session.has_lexical_capture(f.wide_past));
+                let Recognition::Matched(region) =
+                    recognize(&f.graph, &session, f.attention, KvComputePrecision::Storage)
+                        .unwrap()
+                else {
+                    panic!("logical lowering can retain the widening cast")
+                };
+                assert!(region.with_mask_capacity(|_| true).is_none());
+            }
+            rewrite(&mut f.graph, f.attention);
+            assert_eq!(f.graph.node(f.attention).inputs[4], Some(f.past));
+            assert!(f.graph.try_node(f.past_load).is_some());
+            assert!(
+                MatchSession::new(&f.graph)
+                    .unwrap()
+                    .has_lexical_capture(f.wide_past)
+            );
+        }
     }
 
     #[test]

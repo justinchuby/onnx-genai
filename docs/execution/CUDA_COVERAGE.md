@@ -433,10 +433,16 @@ record what each wave landed and are not a statement about today.
   `com.microsoft::FusedAttention`.
 - Deliberate `com.microsoft` non-gaps: `com.microsoft::Inverse`,
   `com.microsoft::MoE`, and `com.microsoft::PackedMultiHeadAttention`.
-- Standalone-only CUDA rewrite target (registered in
-  `register_standalone_kernels` on the standalone provider rather than the base
-  `build_cuda_registry` / ORT plugin projection, so it appears in the
-  base-registry difference): `pkg.nxrt._private::SoftmaxFirstRoutedMoE`.
+- Standalone-only CUDA rewrite targets (excluded from the base
+  `build_cuda_registry` / ORT plugin projection, so they appear in the
+  base-registry difference): `pkg.nxrt._private::SoftmaxFirstRoutedMoE` and
+  `pkg.nxrt._private::StorageAttention`. The latter reads Float16/BFloat16
+  K/V directly while preserving Float32 query and output arithmetic, and uses
+  the decoder-owned padding mask to find the valid prefix of an aliased
+  fixed-capacity cache. It does not derive cache length from arbitrary caller
+  masks or widen the sequence extent seen by `Shape`, `Size`, or lexical
+  consumers. Only the checked graph rewrite can authorize capacity execution
+  on the exact node and provider; authored private-op attributes cannot do so.
 - CPU-EP private fusion ops (deliberately EP-local; CUDA uses its own fusion
   and kernel suite such as cuBLASLt, `BlockQuantizedMatMul`,
   `CausalConvWithState`, `SwiGLU`, `QMoE`, `BlockQuantizedMoE`,
@@ -449,8 +455,7 @@ record what each wave landed and are not a statement about today.
   `pkg.nxrt._private::TransposedHalfMatMul`,
   `pkg.nxrt._private::PackedGroupedSwiGLU`,
   `pkg.nxrt._private::PackedExpertMlp`,
-  `pkg.nxrt._private::QuantizedRoutedMoE`,
-  `pkg.nxrt._private::StorageAttention`, and
+  `pkg.nxrt._private::QuantizedRoutedMoE`, and
   `nxrt.internal::CompactGroupQueryAttention`.
 - CPU-only GGML-derived compatibility and backward-pass ops registered under
   `pkg.nxrt._private` (not targeted by the CUDA inference path):

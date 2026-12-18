@@ -13,6 +13,77 @@ use crate::test_support::EnvVarGuard;
 
 #[cfg(feature = "gpu-tests")]
 #[test]
+fn authored_storage_attention_cannot_claim_capacity_with_a_holey_mask() {
+    use nxrt_ir::storage_attention::{MASK_CAPACITY, OP, SOURCE_OPSET};
+    use nxrt_ir::{Attribute, TensorData, WeightRef, static_shape};
+
+    let provider = CudaExecutionProvider::initialized(0)
+        .expect("StorageAttention provenance regression requires a working CUDA device")
+        .with_generated_prefix_mask("generated_prefix_mask".into());
+    let mut graph = Graph::new();
+    graph.set_opset_import(nxrt_ir::RUNTIME_DOMAIN, 1);
+    for dtype in [DataType::Float16, DataType::BFloat16] {
+        let dims = [
+            [1, 1, 1, 2],
+            [1, 1, 1, 2],
+            [1, 1, 1, 2],
+            [1, 1, 1, 3],
+            [1, 1, 3, 2],
+            [1, 1, 3, 2],
+        ];
+        let shapes = dims.map(static_shape);
+        let types = [
+            DataType::Float32,
+            dtype,
+            dtype,
+            DataType::Bool,
+            dtype,
+            dtype,
+        ];
+        let inputs = std::array::from_fn::<_, 6, _>(|slot| {
+            graph.create_value(types[slot], shapes[slot].clone())
+        });
+        graph.set_initializer(
+            inputs[3],
+            WeightRef::Inline(
+                TensorData::from_raw(DataType::Bool, dims[3].to_vec(), vec![1, 0, 1]).into(),
+            ),
+        );
+        let y = graph.create_value(DataType::Float32, shapes[0].clone());
+        let present_k = graph.create_value(dtype, shapes[4].clone());
+        let present_v = graph.create_value(dtype, shapes[5].clone());
+        let mut authored = Node::new(
+            NodeId(0),
+            OP,
+            inputs.map(Some).to_vec(),
+            vec![y, present_k, present_v],
+        );
+        authored.set_domain(nxrt_ir::RUNTIME_DOMAIN);
+        for (attr, value) in [(MASK_CAPACITY, 1), (SOURCE_OPSET, 25), ("is_causal", 1)] {
+            authored
+                .attributes
+                .insert(attr.into(), Attribute::Int(value));
+        }
+        let id = graph.insert_node(authored);
+        let authored = graph.node(id);
+        let layout = vec![TensorLayout::contiguous(); inputs.len()];
+        assert!(
+            !provider
+                .supports_op(authored, 1, &shapes, &types, &layout)
+                .is_supported()
+        );
+        let concrete = dims.map(|shape| shape.to_vec());
+        match provider.get_kernel(authored, &concrete, 1) {
+            Err(error) => assert!(error.to_string().contains("rewrite proof"), "{error}"),
+            Ok(_) => panic!(
+                "a directly authored op could append into KV using the first false in [1,0,1]"
+            ),
+        }
+    }
+}
+
+#[cfg(feature = "gpu-tests")]
+#[test]
 fn semantic_state_uses_cuda_factory_for_verified_gguf_and_random_nodes() {
     use nxrt_ir::dequantize_packed::Format;
     use nxrt_ir::gguf_functions::{DOMAIN, PACKED_GET_ROWS, PackedGetRows, verify_tag};

@@ -1102,6 +1102,17 @@ impl NativeDecodeSession {
             .as_mut()
             .context("CUDA decode state is not initialized")?;
         state.ensure_capacity(&mut self.session, total_len)?;
+        // A multi-row eager forward retires the normal decode graph anyway.
+        // Do so before preparing workspace, which may move its backing even
+        // when the KV bucket has not grown.
+        if input_len > 1
+            && state.verify_width.is_none()
+            && !state.retain_decode_graph_across_spec
+            && (state.graph_phase == DecodeCudaGraphPhase::Ready
+                || state.inline_graph_phase == DecodeCudaGraphPhase::Ready)
+        {
+            state.invalidate_graph(&mut self.session)?;
+        }
         state.extend_mask(past_len, total_len, total_len)?;
         let inputs = owned
             .iter()
