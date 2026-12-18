@@ -91,9 +91,11 @@ conversion, IOSurfaces and the complete set of distinct weight banks.
 Eligible regions are complete, bias-free `BlockQuantizedSwiGLU` operations
 with three immutable banks and F32 boundaries. First execution decodes the
 banks and compiles one ANE model per distinct set of weights and geometry.
-One multi-function model shares constants between a fixed prefill tile and
-single-row decode. The probe uses 128 rows per tile. The host writes directly
-into reusable IOSurfaces, clears the unused tail and publishes only valid rows.
+One multi-function model shares constants and a single input/output
+IOSurface pair across prefill widths and optional single-row decode.
+The default prefill widths are 32, 64, 96 and 128. The host writes directly
+into the selected view, clears its unused tail and publishes only valid rows.
+Host activation transfers still occur at both boundaries.
 The cache retains the original byte owners for the provider lifetime and
 serializes access to the same bank. Use a separate provider per loaded model.
 Internal FP16 rounding
@@ -123,6 +125,46 @@ timings, saves F32 logits and reports completed accelerator calls. Benchmark
 mode requires nonzero calls on each requested accelerator. Use
 `--prompt-text TEXT --greedy-feedback` in place of `--prompt-len 256` and
 omit the trailing IDs for autoregressive generation with the model tokenizer.
+
+Use `--ane-tile-rows N` to cap the largest procedure in the probe.
+The provider adds up to three smaller prefill procedures with a spacing
+of one quarter of the cap rounded up to a multiple of 32. Each launch
+uses the smallest shape covering its valid rows. The cost model prices
+the same padded tail, including a one-row tail when decode is enabled.
+The extra procedures increase first compilation work on a cache miss.
+
+### Measuring ANE dispatch and partial tiles
+
+Add `--ane-timing` in benchmark mode to collect wall nanoseconds for input
+staging, synchronous execution and output publication. Totals include
+warmups and exclude compilation and bank lock acquisition. The two groups
+classify the original activation as multi-row or single-row. A one-row
+tail of a longer prompt belongs to prefill. Synchronous execution includes
+driver overhead and waiting. Disable timing for normal serving.
+
+Using the two Q4_0 checkpoints below on M5 Ultra, compare the previous
+128-row plus decode program with the shared views. Run the probe above
+with `--ane-fp16 --ane-timing`, no Drift projection, `RAYON_NUM_THREADS=8`
+and the same context, last logits and IDs. Use `--benchmark 1 6 1
+--prompt-lens 32,48,64,84,96,144,182` for 0.5B and `--benchmark 1 4 1
+--prompt-lens 32,84,128,182` for 1.5B. The table lists warm medians
+for two lengths and summed synchronous prefill execution over the sweep.
+
+| Model | Procedures | 32 tokens ms | 84 tokens ms | ANE calls during prefill | ANE run ms |
+|---|---|---:|---:|---:|---:|
+| 0.5B | Fixed | 24.41 | 37.57 | 1512 | 676.8 |
+| 0.5B | Shared views | 21.43 | 37.09 | 1512 | 582.5 |
+| 1.5B | Fixed | 66.29 | 110.18 | 700 | 692.6 |
+| 1.5B | Shared views | 61.86 | 106.79 | 700 | 656.3 |
+
+All 138 saved F32 last-logit vectors matched byte for byte. Peak process
+RSS was 1.91 vs 1.90 GB and 4.29 vs 4.27 GB in these paired runs.
+RSS varies between launches. The hardware test checks the actual shared
+addresses. Decode remained essentially unchanged. On 0.5B the 24 FFN
+calls took 373.9 ms over 49 single-token steps, or 7.63 ms per token
+before attention and sampling. This alone exceeds the 7.14 ms budget for
+140 tokens/s. Prefer whole Drift for latency-sensitive single-stream
+decode on this machine.
 
 ### Qwen2.5-0.5B-Instruct Q4_0 on M5 Ultra
 

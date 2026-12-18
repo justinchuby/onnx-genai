@@ -86,7 +86,8 @@ impl Profile {
         let staging = 4. * s.rows as f64 * (s.k as f64 + s.n as f64) / (self.staging_gb_s * 1000.);
         let tile = if s.rows == 1 { 1 } else { self.tile_rows.get() };
         let launches = s.rows.div_ceil(tile) as f64;
-        let padded_ops = 2. * launches * tile as f64 * s.parameters() as f64;
+        let padded = executed_rows(s.rows, tile, self.min_rows.get() == 1);
+        let padded_ops = 2. * padded as f64 * s.parameters() as f64;
         let ane = self.dispatch_us * launches + staging + padded_ops / (ane_rate * 1000.);
         if s.rows >= self.min_rows.get() && s.parameters() <= self.max_program_bytes / 2 {
             (host - ane).max(0.)
@@ -97,7 +98,26 @@ impl Profile {
 }
 
 #[derive(Default)]
+struct DispatchTiming {
+    input_ns: std::sync::atomic::AtomicU64,
+    run_ns: std::sync::atomic::AtomicU64,
+    output_ns: std::sync::atomic::AtomicU64,
+    calls: AtomicUsize,
+}
+impl DispatchTiming {
+    fn snapshot(&self) -> [u64; 4] {
+        [
+            self.calls.load(Ordering::Relaxed) as u64,
+            self.input_ns.load(Ordering::Relaxed),
+            self.run_ns.load(Ordering::Relaxed),
+            self.output_ns.load(Ordering::Relaxed),
+        ]
+    }
+}
+
+#[derive(Default)]
 pub struct Counters {
+    timing: std::sync::OnceLock<[DispatchTiming; 2]>,
     compiled: AtomicUsize,
     staged_bytes: AtomicUsize,
     packed_calls: AtomicUsize,
@@ -107,6 +127,18 @@ pub struct Counters {
     rows: AtomicUsize,
 }
 impl Counters {
+    /// Opt into wall-clock measurements. Excludes graph compilation and waiting for the bank lock.
+    pub fn enable_timing(&self) {
+        self.timing.get_or_init(Default::default);
+    }
+    /// Multi-row then single-row inputs. Each reports dispatch count, input
+    /// staging ns, synchronous evaluation ns, output publication ns.
+    pub fn timings(&self) -> Option<[[u64; 4]; 2]> {
+        self.timing
+            .get()
+            .map(|t| t.each_ref().map(DispatchTiming::snapshot))
+    }
+
     /// Logical F32 traffic into and out of IOSurfaces for completed calls.
     pub fn staged_bytes(&self) -> usize {
         self.staged_bytes.load(Ordering::Relaxed)
@@ -314,13 +346,10 @@ impl Region {
         }
         let half = g.constant(&[0.5], [1, 1]).map_err(error)?;
         let one = g.constant(&[1.], [1, 1]).map_err(error)?;
-        let mut widths = vec![tile];
-        if decode && tile != 1 {
-            widths.push(1);
-        }
+        let widths = procedure_widths(tile, decode);
         let mut feeds = vec![];
         let mut outputs = vec![];
-        for rows in widths {
+        for rows in widths.clone() {
             let x = g
                 .placeholder([rows, self.k], ane::DataType::Float32)
                 .map_err(error)?;
@@ -364,28 +393,37 @@ impl Region {
                 programs.len()
             )));
         }
-        programs
-            .into_iter()
-            .zip(feeds)
-            .zip(outputs)
-            .map(|((executable, x), [y])| {
-                let input = executable
-                    .input(x)
-                    .map_err(error)?
-                    .allocate()
-                    .map_err(error)?;
-                let output = executable
-                    .output(y)
-                    .map_err(error)?
-                    .allocate()
-                    .map_err(error)?;
-                Ok(Program {
-                    executable,
-                    input,
-                    output,
-                })
-            })
-            .collect()
+        let mut compiled: Vec<Program> = Vec::with_capacity(programs.len());
+        for (((executable, x), [y]), width) in
+            programs.into_iter().zip(feeds).zip(outputs).zip(widths)
+        {
+            let input_spec = executable.input(x).map_err(error)?;
+            let output_spec = executable.output(y).map_err(error)?;
+            let (input, output) = if let Some(full) = compiled.first() {
+                // SAFETY: view_as checks size and alignment and retains the allocation.
+                // All procedures are private to one bank lock. A synchronous run
+                // follows full input initialization and precedes every output read.
+                // Views never overlap across input and output allocations.
+                unsafe {
+                    (
+                        full.input.view_as(input_spec).map_err(error)?,
+                        full.output.view_as(output_spec).map_err(error)?,
+                    )
+                }
+            } else {
+                (
+                    input_spec.allocate().map_err(error)?,
+                    output_spec.allocate().map_err(error)?,
+                )
+            };
+            compiled.push(Program {
+                width,
+                executable,
+                input,
+                output,
+            });
+        }
+        Ok(compiled)
     }
 }
 fn hidden_slices(hidden: usize, down: Format) -> impl Iterator<Item = std::ops::Range<usize>> {
@@ -470,7 +508,34 @@ fn retained(req: &ep::GraphKernelRequest<'_>, slot: usize) -> Result<nxrt_ir::Te
             ))),
     }
 }
+// Bound extra IOSurfaces and compilation to three smaller prefill shapes.
+// Keep the largest entry first, then select the smallest fitting procedure.
+fn procedure_widths(tile: usize, decode: bool) -> impl Iterator<Item = usize> + Clone {
+    let stride = tile.div_ceil(4).next_multiple_of(32);
+    std::iter::once(tile)
+        .chain(
+            (1..=3)
+                .rev()
+                .map(move |i| i * stride)
+                .filter(move |&n| n < tile),
+        )
+        .chain((decode && tile > 1).then_some(1))
+}
+
+fn executed_rows(rows: usize, tile: usize, decode: bool) -> usize {
+    let tail = rows % tile;
+    if tail == 0 {
+        return rows;
+    }
+    let width = procedure_widths(tile, decode)
+        .filter(|&n| n >= tail)
+        .min()
+        .unwrap_or(tile);
+    (rows - tail).saturating_add(width)
+}
+
 struct Program {
+    width: usize,
     executable: ane::Executable,
     input: ane::TensorData,
     output: ane::TensorData,
@@ -598,23 +663,34 @@ impl Kernel for Projection {
         if !y.is_contiguous() && r.rows > shared.tile {
             return Err(error("tiled ANE output requires contiguous host storage"));
         }
+        let timing = self
+            .counters
+            .timing
+            .get()
+            .map(|t| &t[usize::from(r.rows == 1)]);
         let mut start = 0;
         while start < r.rows {
             let remaining = r.rows - start;
             let count = remaining.min(shared.tile);
-            let single = count == 1 && programs.len() > 1;
-            let p = &programs[usize::from(single)];
+            let p = programs
+                .iter()
+                .rev()
+                .find(|p| p.width >= count)
+                .ok_or_else(|| error("missing ANE tile"))?;
             let values = count * r.k;
+            let input_begin = timing.map(|_| std::time::Instant::now());
             {
                 let src = host::contiguous_f32_slice(x)?;
                 let mut dst = p.input.as_f32_slice_mut().map_err(error)?;
                 dst[..values].copy_from_slice(&src[start * r.k..start * r.k + values]);
-                // SwiGLU is row-local. Initialize unused lanes without allocating a padded tensor.
+                // A larger procedure may have written the same surface.
                 dst[values..].fill(0.);
             }
+            let run_begin = timing.map(|_| std::time::Instant::now());
             p.executable
                 .run(&[&p.input], Some(&[&p.output]), None)
                 .map_err(|e| error(format!("SwiGLU rows {start}..{}: {e}", start + count)))?;
+            let output_begin = timing.map(|_| std::time::Instant::now());
             let result = p.output.as_f32_slice().map_err(error)?;
             let valid = &result[..count * r.n];
             if count == r.rows {
@@ -629,9 +705,21 @@ impl Kernel for Projection {
                     .with_byte_offset(offset);
                 host::write_dense_f32(&mut view, valid)?;
             }
+            drop(result);
+            if let (Some(t), Some(a), Some(b), Some(c)) =
+                (timing, input_begin, run_begin, output_begin)
+            {
+                let output_ns = c.elapsed().as_nanos() as u64;
+                t.input_ns
+                    .fetch_add((b - a).as_nanos() as u64, Ordering::Relaxed);
+                t.run_ns
+                    .fetch_add((c - b).as_nanos() as u64, Ordering::Relaxed);
+                t.output_ns.fetch_add(output_ns, Ordering::Relaxed);
+                t.calls.fetch_add(1, Ordering::Relaxed);
+            }
             self.counters
                 .staged_bytes
-                .fetch_add((values + valid.len()) * 4, Ordering::Relaxed);
+                .fetch_add((values + count * r.n) * 4, Ordering::Relaxed);
             self.counters.calls.fetch_add(1, Ordering::Relaxed);
             start += count;
         }
@@ -1002,11 +1090,13 @@ mod tests {
         let shared = Arc::new(SharedProgram {
             banks: std::array::from_fn(|_| bank.clone()),
             programs: Mutex::default(),
-            tile: 32,
+            tile: 128,
             decode: true,
         });
         let counters = Arc::<Counters>::default();
-        for rows in [32, 1, 33, 65, 31, 34, 1] {
+        assert!(counters.timings().is_none());
+        counters.enable_timing();
+        for rows in [32, 1, 33, 65, 31, 34, 1, 128, 129, 182, 257] {
             let region = Region {
                 rows,
                 k: K,
@@ -1058,9 +1148,47 @@ mod tests {
                 );
             }
         }
-        assert_eq!(counters.snapshot(), (1, 11, 197));
-        assert_eq!(counters.staged_bytes(), 197 * K * 8);
+        let guard = shared.programs.lock().unwrap();
+        let programs = guard.as_ref().unwrap();
+        assert_eq!(programs.len(), 5);
+        for p in programs {
+            assert_eq!(p.input.base_address(), programs[0].input.base_address());
+            assert_eq!(p.output.base_address(), programs[0].output.base_address());
+            assert_ne!(p.input.base_address(), p.output.base_address());
+        }
+        assert_eq!(counters.snapshot(), (1, 15, 893));
+        assert_eq!(counters.staged_bytes(), 893 * K * 8);
+        let [prefill, decode] = counters.timings().unwrap();
+        assert_eq!((prefill[0], decode[0]), (13, 2));
+        assert!(prefill[2] > 0 && decode[2] > 0);
         Ok(())
+    }
+
+    #[test]
+    fn placement_prices_the_procedure_used_for_the_last_tile() {
+        assert_eq!(
+            procedure_widths(128, true).collect::<Vec<_>>(),
+            [128, 96, 64, 32, 1]
+        );
+        for tile in [1, 17, 32, 33, 84, 96, 127, 128, 256, 1024] {
+            for decode in [true, false] {
+                let widths = procedure_widths(tile, decode).collect::<Vec<_>>();
+                assert!(widths.len() <= 5 && widths.windows(2).all(|w| w[0] > w[1]));
+                for rows in 1..=tile * 2 + 1 {
+                    let mut left = rows;
+                    let mut expected = 0;
+                    while left > 0 {
+                        let count = left.min(tile);
+                        expected += widths.iter().rev().find(|&&w| w >= count).unwrap();
+                        left -= count;
+                    }
+                    assert_eq!(executed_rows(rows, tile, decode), expected);
+                }
+            }
+        }
+        assert_eq!(executed_rows(129, 128, true), 129);
+        assert_eq!(executed_rows(129, 128, false), 160);
+        assert_eq!(executed_rows(182, 128, false), 192);
     }
 
     #[test]

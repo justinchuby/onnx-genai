@@ -239,6 +239,8 @@ fn main() -> anyhow::Result<()> {
     let mut qnn_target = None;
     let mut host_reference = false;
     let mut ane_mode = None;
+    let mut ane_timing = false;
+    let mut ane_tile_rows: Option<NonZeroUsize> = None;
     let mut drift_projection = None;
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     let mut ane_stats = None;
@@ -256,6 +258,22 @@ fn main() -> anyhow::Result<()> {
                 );
                 drift_projection = Some(PathBuf::from(args.remove(1)));
                 args.remove(0);
+            }
+            Some("--ane-timing") => {
+                ane_timing = true;
+                args.remove(0);
+            }
+            Some("--ane-tile-rows") => {
+                ensure!(
+                    args.len() >= 2 && ane_tile_rows.is_none(),
+                    "--ane-tile-rows needs one positive row count"
+                );
+                ane_tile_rows = Some(
+                    args[1]
+                        .parse()
+                        .context("--ane-tile-rows requires a positive integer")?,
+                );
+                args.drain(..2);
             }
             Some("--ane-prefill-fp16" | "--ane-fp16") => {
                 ensure!(
@@ -504,7 +522,7 @@ fn main() -> anyhow::Result<()> {
     }
     ensure!(
         args.len() >= 4 && (prompt_text.is_some() != (args.len() > 4)),
-        "usage: native_checkpoint_probe [--qnn htp|gpu|htp-gpu QAIRT_LIBRARY_DIRECTORY [--qnn-htp-power MODE] [--qnn-allow-fp16] | --host-reference | (--ane-prefill-fp16 | --ane-fp16) [--drift-projection LIBRARY]] [--dimension PORT AXIS EXTENT ...] [--fixed-attention] [--kv-storage float32|float16|bfloat16] [--last-logits] [--greedy-feedback] [--prompt-text TEXT | --prompt-len COUNT | --prompt-lens COUNTS] [--plan-only | --rollback-check | --benchmark WARMUPS RUNS DECODE_STEPS] [--plugin-option KEY VALUE ...] [--plugin LIBRARY PROVIDER (none | WEIGHTS_ARENA_BYTES SESSION_ARENA_BYTES STEP_ARENA_BYTES) | --hybrid-graph --hybrid-experts LIBRARY PROVIDER DEVICE CACHE_BYTES CPU_MISS_SHARE MAX_BATCH_ROWS WEIGHTS_ARENA_BYTES SESSION_ARENA_BYTES STEP_ARENA_BYTES] MODEL OUTPUT_PREFIX HOST_ALLOWANCE_BYTES CONTEXT [TOKEN_ID ...]; cache bytes apply per exporting operation; Host allowance is conservative backing admission, not physical RAM or RSS"
+        "usage: native_checkpoint_probe [--qnn htp|gpu|htp-gpu QAIRT_LIBRARY_DIRECTORY [--qnn-htp-power MODE] [--qnn-allow-fp16] | --host-reference | (--ane-prefill-fp16 | --ane-fp16) [--drift-projection LIBRARY] [--ane-tile-rows ROWS] [--ane-timing]] [--dimension PORT AXIS EXTENT ...] [--fixed-attention] [--kv-storage float32|float16|bfloat16] [--last-logits] [--greedy-feedback] [--prompt-text TEXT | --prompt-len COUNT | --prompt-lens COUNTS] [--plan-only | --rollback-check | --benchmark WARMUPS RUNS DECODE_STEPS] [--plugin-option KEY VALUE ...] [--plugin LIBRARY PROVIDER (none | WEIGHTS_ARENA_BYTES SESSION_ARENA_BYTES STEP_ARENA_BYTES) | --hybrid-graph --hybrid-experts LIBRARY PROVIDER DEVICE CACHE_BYTES CPU_MISS_SHARE MAX_BATCH_ROWS WEIGHTS_ARENA_BYTES SESSION_ARENA_BYTES STEP_ARENA_BYTES] MODEL OUTPUT_PREFIX HOST_ALLOWANCE_BYTES CONTEXT [TOKEN_ID ...]; cache bytes apply per exporting operation; Host allowance is conservative backing admission, not physical RAM or RSS"
     );
     ensure!(
         !plan_only || benchmark.is_none(),
@@ -525,6 +543,14 @@ fn main() -> anyhow::Result<()> {
     ensure!(
         drift_projection.is_none() || ane_mode.is_some(),
         "--drift-projection requires --ane-prefill-fp16 or --ane-fp16"
+    );
+    ensure!(
+        ane_tile_rows.is_none() || ane_mode.is_some(),
+        "--ane-tile-rows requires --ane-prefill-fp16 or --ane-fp16"
+    );
+    ensure!(
+        !ane_timing || (ane_mode.is_some() && benchmark.is_some()),
+        "--ane-timing needs --benchmark with an ANE precision policy"
     );
     let host_staged = host_reference || qnn_target.is_some() || ane_mode.is_some();
     ensure!(
@@ -699,12 +725,18 @@ fn main() -> anyhow::Result<()> {
         host_decoder = prepared.open_host_staged_decoder(&dimensions, |mut fallback| {
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
             if let Some(mode) = ane_mode {
-                let profile = apple::profile(matches!(mode, AneMode::AneMixed));
+                let mut profile = apple::profile(matches!(mode, AneMode::AneMixed));
+                if let Some(rows) = ane_tile_rows {
+                    profile.tile_rows = rows;
+                }
                 let ep = apple::provider(fallback, profile, drift_projection.as_deref())?;
                 println!(
                     "{}",
                     serde_json::json!({"ane_fp16_profile":format!("{profile:?}")})
                 );
+                if ane_timing {
+                    ep.counters().enable_timing();
+                }
                 ane_stats = Some(ep.counters());
                 return Ok(Arc::new(ep));
             }
@@ -932,6 +964,12 @@ fn main() -> anyhow::Result<()> {
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         if let Some(stats) = ane_stats {
             let (compiled, calls, rows) = stats.snapshot();
+            if let Some([prefill, decode]) = stats.timings() {
+                println!(
+                    "{}",
+                    serde_json::json!({"ane_timing":["calls","input_ns","run_ns","output_ns"],"prefill":prefill,"decode":decode})
+                );
+            }
             ensure!(
                 drift_projection.is_none() || stats.packed_calls() > 0,
                 "Drift ran no packed projections; check the output geometry and cost profile"
