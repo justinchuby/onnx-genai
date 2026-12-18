@@ -1,6 +1,10 @@
 //! Graph preparation and native execution over a selected provider. Session
 //! composes selected plans; plugin factories use the fixed Host graph compiler.
 
+// Runtime errors preserve typed geometry, provider, and rollback details at
+// the Session ABI boundary rather than allocating a box on every failure.
+#![allow(clippy::result_large_err)]
+
 mod artifacts;
 mod epcontext;
 mod functions;

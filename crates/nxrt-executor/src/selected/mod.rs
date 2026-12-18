@@ -1030,8 +1030,8 @@ pub use state::{ChildBuildRequest, ChildCompiler, Executor};
 mod kernel_cache;
 use build::*;
 pub use build::{
-    BuildEnvironment, FallbackRequest, SelectedBuildOptions, ensure_execution_supported,
-    prepare_execution,
+    BuildEnvironment, DefaultHostProvider, FallbackRequest, SelectedBuildOptions,
+    ensure_execution_supported, prepare_execution,
 };
 use capture::*;
 pub use capture::{

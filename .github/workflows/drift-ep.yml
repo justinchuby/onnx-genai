@@ -14,6 +14,7 @@ on:
       - "crates/nxrt-ep-drift-plugin/**"
       - "crates/nxrt-ep-ops/**"
       - "crates/nxrt-ep-plugin/**"
+      - "crates/nxrt-executor/**"
       - "crates/nxrt-ir/**"
       - "crates/nxrt-loader/**"
       - "crates/nxrt-session/**"

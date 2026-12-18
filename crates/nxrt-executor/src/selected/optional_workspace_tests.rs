@@ -315,10 +315,13 @@ fn real_dense_session_funds_native_or_retains_generic_without_warm_issuer_calls(
     if !nxrt_ep_cpu::backend::has_simd_x86() {
         return;
     }
-    const NAME: &str = "executor::tests::optional_workspace_tests::real_dense_session_funds_native_or_retains_generic_without_warm_issuer_calls";
     if std::env::var_os("NXRT_SESSION_DENSE_OPTIONAL_CHILD").is_none() {
+        let (_, module) = module_path!().split_once("::").unwrap();
+        let name = format!(
+            "{module}::real_dense_session_funds_native_or_retains_generic_without_warm_issuer_calls"
+        );
         let out = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", NAME, "--nocapture", "--test-threads=1"])
+            .args(["--exact", &name, "--nocapture", "--test-threads=1"])
             .env("NXRT_SESSION_DENSE_OPTIONAL_CHILD", "1")
             .env("NXRT_CPU_GEMM_BACKEND", "simd")
             .env("ONNX_GENAI_CPU_DECODE_THREADS", "1")

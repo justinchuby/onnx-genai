@@ -910,13 +910,17 @@ fn fixed_host_child_compiler() -> ChildCompiler {
     })
 }
 
+/// Creates the standalone Host provider only when selected preprocessing
+/// needs a constant-weight subgraph and no Host provider was configured.
+pub type DefaultHostProvider = fn() -> Result<Arc<dyn ExecutionProvider>>;
+
 pub struct SelectedBuildOptions {
     pub require_cuda: bool,
     pub log_growing_symbols: bool,
     pub ordered_probe: bool,
     pub preserve_single_opset: bool,
     pub child_compiler: ChildCompiler,
-    pub default_host_provider: Option<fn() -> Result<Arc<dyn ExecutionProvider>>>,
+    pub default_host_provider: Option<DefaultHostProvider>,
 }
 
 struct PendingExecutorBuild<'a, 'b> {
@@ -2552,7 +2556,6 @@ impl Executor {
         self.compile_ready_kernels(resolved)?;
         self.provider_artifacts
             .finalize_if_needed(&self.graph, &self.finalized_expert_banks)
-            .map_err(Into::into)
     }
 
     /// Compile every leaf kernel whose inputs are currently resolved.
@@ -3122,7 +3125,7 @@ fn fold_constant_weight_subgraphs(
     graph: &mut Graph,
     weights: &Arc<WeightStore>,
     fallback_ep: Option<&Arc<dyn ExecutionProvider>>,
-    default_host_provider: Option<fn() -> Result<Arc<dyn ExecutionProvider>>>,
+    default_host_provider: Option<DefaultHostProvider>,
     limits: &nxrt_loader::OnnxLoadLimits,
 ) {
     if graph.num_nodes() < 4 || graph.initializers().is_empty() {

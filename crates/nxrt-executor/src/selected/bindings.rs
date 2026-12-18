@@ -1940,7 +1940,7 @@ impl Executor {
                     Ok(requirement) => requirement,
                     Err(error) => {
                         return match self.reset_device_graph() {
-                            Ok(_) => Err(error.into()),
+                            Ok(_) => Err(error),
                             Err(reset) => Err(RuntimeError::Internal(format!(
                                 "device graph capture could not retain provider artifacts: {error}; resetting the incomplete capture also failed: {reset}"
                             ))),

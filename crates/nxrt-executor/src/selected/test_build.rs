@@ -40,6 +40,10 @@ pub(super) fn build_with_cuda_requirement(
     )
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "The fixture varies policy, fallback ownership, and resource admission independently."
+)]
 pub(super) fn build_with_policy(
     mut graph: Graph,
     weights: Arc<WeightStore>,
