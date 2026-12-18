@@ -2462,10 +2462,7 @@ impl ExecutionProvider for DriftProvider {
             return Ok(dropout.prepare(Arc::clone(&self.backend)));
         }
         if range::matches(node, opset, shapes) {
-            return Ok(range::prepare(
-                Arc::clone(&self.backend),
-                self.host.get_kernel(node, shapes, opset)?,
-            ));
+            return Ok(range::prepare(Arc::clone(&self.backend)));
         }
         if nxrt_ep_api::rnn::CellKind::from_node(node).is_some() {
             return recurrent::prepare(node, Arc::clone(&self.backend));
