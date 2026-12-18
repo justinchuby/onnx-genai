@@ -109,9 +109,13 @@ this opt-in graph does not enable multimodal serving.
 For an explicit Native CPU image request, `WindowedImageSession` pairs
 admitted decoder and projector sources. It accepts one encoded still-image
 prefill with caller-tokenized text and its image delimiters, then text-only
-appends. The same image plan supplies the projected row count and rotary
-coordinates. The session returns last-row logits and keeps physical KV rows
-separate from rotary continuation. Set `WindowedImageOptions::max_peak_kv_bytes`
+appends. Supply the original prompt's two delimiter spellings when constructing
+the session. Both must resolve to distinct single special tokens in the
+admitted decoder tokenizer, and the tokenized prefill must contain one pair
+immediately around the declared insertion. The same byte-bound image plan
+supplies the projected row count and rotary coordinates. The session returns
+last-row logits and keeps physical KV rows separate from rotary continuation.
+Set `WindowedImageOptions::max_peak_kv_bytes`
 to cap the combined Host payload of committed and replacement K/V tensors.
 Requests exceeding that cap are rejected before pixel decoding or append
 execution, independently of the physical context limit. The cap is not a

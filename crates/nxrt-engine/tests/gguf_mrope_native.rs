@@ -31,6 +31,17 @@ mod oracle {
             for (name, _, value) in &mut facts {
                 if name == "general.architecture" {
                     *value = wire::string("qwen2vl");
+                } else if name == "tokenizer.huggingface.json" {
+                    let mut tokenizer: serde_json::Value =
+                        serde_json::from_slice(&value[8..]).unwrap();
+                    let added = tokenizer["added_tokens"].as_array_mut().unwrap();
+                    for (id, content) in [(3, "c"), (4, "d")] {
+                        added.push(serde_json::json!({
+                            "id": id, "content": content, "special": true, "single_word": false,
+                            "lstrip": false, "rstrip": false, "normalized": false
+                        }));
+                    }
+                    *value = wire::string(&tokenizer.to_string());
                 } else if let Some(suffix) = name.strip_prefix("llama.") {
                     *name = format!("qwen2vl.{suffix}");
                 }
@@ -353,7 +364,9 @@ fn qwen2vl_mrope_requires_declared_sections_without_changing_linear_build() {
 
 #[test]
 fn windowed_image_requests_keep_physical_and_rotary_continuation_separate() {
-    use nxrt_engine::multimodal::windowed_image::{WindowedImageOptions, WindowedImageSession};
+    use nxrt_engine::multimodal::windowed_image::{
+        WindowedImageDelimiters, WindowedImageOptions, WindowedImageSession,
+    };
     use nxrt_ep_cpu::CpuExecutionProvider;
 
     let fixture = fixture();
@@ -361,6 +374,10 @@ fn windowed_image_requests_keep_physical_and_rotary_continuation_separate() {
     let projector_bytes = oracle::windowed_projector(fixture.hidden);
     let image = include_bytes!("../../nxrt-preprocess/tests/fixtures/clip_pillow/downsample.png");
     let prefix = [1, 2, 3, 4, 5];
+    let delimiters = WindowedImageDelimiters {
+        start: "c",
+        end: "d",
+    };
     let options = WindowedImageOptions {
         build: BuildOptions {
             context_limit: Some(count(14)),
@@ -376,6 +393,19 @@ fn windowed_image_requests_keep_physical_and_rotary_continuation_separate() {
             let cpu = Arc::new(
                 CpuExecutionProvider::initialized_with_resources(Default::default()).unwrap(),
             );
+            let Err(error) = WindowedImageSession::new(
+                decoder,
+                projector,
+                options,
+                WindowedImageDelimiters {
+                    start: "a",
+                    ..delimiters
+                },
+                cpu.clone(),
+            ) else {
+                panic!("an ordinary tokenizer piece must not attest an image boundary");
+            };
+            assert!(format!("{error:#}").contains("one original special token"));
             let mut tight = WindowedImageSession::new(
                 decoder,
                 projector,
@@ -383,6 +413,7 @@ fn windowed_image_requests_keep_physical_and_rotary_continuation_separate() {
                     max_peak_kv_bytes: count(10 * 192),
                     ..options
                 },
+                delimiters,
                 cpu.clone(),
             )
             .unwrap();
@@ -397,14 +428,25 @@ fn windowed_image_requests_keep_physical_and_rotary_continuation_separate() {
             assert_eq!(tight.cursor(), MropeCursor::default());
 
             let mut session =
-                WindowedImageSession::new(decoder, projector, options, cpu.clone()).unwrap();
+                WindowedImageSession::new(decoder, projector, options, delimiters, cpu.clone())
+                    .unwrap();
             assert!(session.append_text(&[1]).is_err());
+            for (ids, insertion) in [
+                (&prefix[..], 2),
+                (&[1, 2, 4, 3, 5], 3),
+                (&[3, 2, 3, 4, 5], 3),
+            ] {
+                let Err(error) = session.prefill_image(ids, insertion, image) else {
+                    panic!("wrong, swapped, or repeated image delimiters must not be admitted");
+                };
+                assert!(error.to_string().contains("exactly one start/end pair"));
+            }
             let too_large = vec![0; image.len() + 1];
             let Err(error) = session.prefill_image(&prefix, 3, &too_large) else {
                 panic!("oversized encoded bytes must fail before image decode");
             };
             assert!(format!("{error:#}").contains("input budget"), "{error:#}");
-            let Err(error) = session.prefill_image(&[1; 9], 3, image) else {
+            let Err(error) = session.prefill_image(&[1, 2, 3, 4, 5, 1, 1, 1, 1], 3, image) else {
                 panic!("fifteen image-expanded rows must not fit a fourteen-row context");
             };
             assert!(
@@ -443,7 +485,8 @@ fn windowed_image_requests_keep_physical_and_rotary_continuation_separate() {
                 (13, 10)
             );
 
-            let mut one_shot = WindowedImageSession::new(decoder, projector, options, cpu).unwrap();
+            let mut one_shot =
+                WindowedImageSession::new(decoder, projector, options, delimiters, cpu).unwrap();
             let all = one_shot
                 .prefill_image(&[1, 2, 3, 4, 5, 6, 1], 3, image)
                 .unwrap();
