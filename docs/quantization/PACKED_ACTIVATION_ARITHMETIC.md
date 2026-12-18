@@ -28,6 +28,10 @@ the matching `block_layout_version`); other formats keep `float32`. Unset or
 policy parser and fail-closed pass live in `nxrt_optimizer::quantized_matmul`;
 each provider supplies only its `implements(arithmetic, format)` predicate.
 
+For `float32` Q2_K packed expert projections, the Arm CPU kernel decodes
+coefficients in NEON registers and keeps the scalar kernel's sequential,
+non-FMA FP32 reduction. It does not requantize activations or repack weights.
+
 CUDA quantizes each activation row once into GPU-private code, scale and
 (for `q8_k`) 16-code-sum planes in the kernel's declared workspace
 (`SessionPersistent` up to 64 rows, `StepScoped` above), computes each weight
