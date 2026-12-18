@@ -496,8 +496,8 @@ def linted_packages() -> set[str]:
     return linted
 
 
-# Explicit GenAI-layer package set used to enforce the one-way
-# `runtime -> genai` prohibition after all runtime crates unified on `nxrt-*`.
+# GenAI policy and product surfaces. General runtime crates must not depend
+# on this layer, even when a surface also exposes general runtime APIs.
 GENAI_LAYER_PACKAGES = frozenset(
     {
         "nxrt",
@@ -512,6 +512,7 @@ GENAI_LAYER_PACKAGES = frozenset(
         "nxrt-model-io",
         "nxrt-ort",
         "nxrt-preprocess",
+        "nxrt-python",
         "nxrt-router",
         "nxrt-runtime-config",
         "nxrt-scheduler",
@@ -547,7 +548,6 @@ CONCRETE_EP_PACKAGES = frozenset(
 # must be retired here too; new production uses must keep the same boundary.
 ALLOWED_LAYER_DEP_EXCEPTIONS = frozenset(
     {
-        ("nxrt-python", "dependencies", "nxrt-engine"),
         # The shipped plugins still use the host's native subgraph compiler.
         ("nxrt-ep-cpu-plugin", "dependencies", "nxrt-session"),
         ("nxrt-ep-drift-plugin", "dependencies", "nxrt-session"),
@@ -690,12 +690,17 @@ def verify(
         if unexpected_edges:
             print("Disallowed dependency edge(s):", file=sys.stderr)
             for pkg, section, dep in unexpected_edges:
-                print(f"  - {pkg} ({section}) -> {dep}", file=sys.stderr)
+                fixture_hint = (
+                    "; use dev-dependencies for independent test fixtures"
+                    if not violates_layer_boundary(pkg, "dev-dependencies", dep)
+                    else ""
+                )
+                print(f"  - {pkg} ({section}) -> {dep}{fixture_hint}", file=sys.stderr)
             print(
                 "Keep Session orchestration in the host, share provider contracts below "
                 "concrete providers, access model sources through model I/O, "
                 "and manage device memory through the engine. "
-                "Use dev-dependencies for independent test fixtures.",
+                "Keep general runtime independent of GenAI policy and product surfaces.",
                 file=sys.stderr,
             )
         if stale_exceptions:
@@ -3280,6 +3285,17 @@ def _self_test_arms() -> tuple[int, int]:
             ["nxrt-ep-qnn", "nxrt-session"],
         ),
         (
+            "verify rejects a runtime dependency on the Python product surface",
+            verify,
+            {"simulate_inverted_dep": ("nxrt-session", "dependencies", "nxrt-python")},
+            1,
+            [
+                "nxrt-session",
+                "nxrt-python",
+                "Keep general runtime independent of GenAI policy and product surfaces",
+            ],
+        ),
+        (
             "verify keeps importer Session execution fixtures test-only",
             verify,
             {"simulate_inverted_dep": ("onnx-torch-importer", "dev-dependencies", "nxrt-session")},
@@ -3291,7 +3307,11 @@ def _self_test_arms() -> tuple[int, int]:
             verify,
             {"simulate_inverted_dep": ("nxrt-ep-cuda", "dependencies", "nxrt-ep-cpu")},
             1,
-            ["nxrt-ep-cuda", "nxrt-ep-cpu"],
+            [
+                "nxrt-ep-cuda",
+                "nxrt-ep-cpu",
+                "use dev-dependencies for independent test fixtures",
+            ],
         ),
         (
             "verify allows independent CPU test oracles in CUDA",

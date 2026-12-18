@@ -56,7 +56,9 @@ refactors tracked in [#3684](https://github.com/justinchuby/nxrt/issues/3684).
   adapter. Existing supported external ABI contracts remain distinct from our
   freely changing prerelease Rust APIs.
 - One Python generation implementation owns argument resolution and engine
-  thread affinity. The CLI/server wheel remains a separate deployment artifact.
+  thread affinity. `nxrt-python` is a product surface and calls the engine;
+  general runtime crates must not depend on that binding. The CLI/server wheel
+  remains a separate deployment artifact.
 - Resource limits remain coarse admission/allocation controls. Moving contracts
   never adds accounting for ordinary wrappers, elements or kernel calls.
 - HTTP code maps requests and applies serving policy. Shared media codecs
@@ -129,9 +131,8 @@ zero-overhead guarantee.
 
 ## Workspace inventory
 
-The workspace has 72 members after removal of the GenAI-config importer.
-Shared model-I/O and native exporter contracts have explicit owners, and the
-duplicate Python distribution is removed.
+Shared model-I/O and native exporter contracts have explicit owners. The
+GenAI-config importer and duplicate Python distribution have been removed.
 Manifest descriptions below identify responsibilities, not a guarantee of full
 operator, ABI or platform support. Integration limits above still apply.
 

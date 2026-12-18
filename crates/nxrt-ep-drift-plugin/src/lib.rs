@@ -2403,13 +2403,11 @@ impl ExecutionProvider for DriftProvider {
         shapes: &[Vec<usize>],
         opset: u64,
     ) -> Result<Box<dyn Kernel>> {
-        if let Some((integer, float)) = bitwise::integer_arithmetic(node, opset) {
+        if let Some(arithmetic) = bitwise::integer_arithmetic(node, opset) {
             return Ok(elementwise::prepare_word_arithmetic(
                 Arc::clone(&self.backend),
                 node.op_type.clone(),
-                float,
-                integer,
-                self.host.get_kernel(node, shapes, opset).ok(),
+                arithmetic,
             ));
         }
         if let Some(query) = TensorMetadataQuery::for_node(node, opset) {
@@ -2694,11 +2692,7 @@ impl ExecutionProvider for DriftProvider {
             }));
         }
         if let Some(select) = SelectOp::for_node(node, opset) {
-            return Ok(select::prepare(
-                select,
-                Arc::clone(&self.backend),
-                self.host.get_kernel(node, shapes, opset).ok(),
-            ));
+            return Ok(select::prepare(select, Arc::clone(&self.backend)));
         }
         if let Some(trilu) = Trilu::for_node(node, opset) {
             let [matrices, rows, columns] = trilu.geometry(shapes).ok_or_else(|| {

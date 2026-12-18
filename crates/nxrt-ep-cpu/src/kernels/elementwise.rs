@@ -23,11 +23,10 @@ use std::mem::MaybeUninit;
 use super::add::{broadcast_apply, require_same_dtype};
 use super::check_arity;
 use super::simd_activations;
-use crate::dtype::{
-    ComputeDomain, NumericElem, to_dense, to_dense_f32_widen, unsupported_dtype, write_dense,
-};
+use crate::dtype::{NumericElem, to_dense, to_dense_f32_widen, unsupported_dtype, write_dense};
 use crate::strided::numel;
 use crate::{dispatch_arith, dispatch_float};
+use nxrt_ep_ops::arithmetic::ComputeDomain;
 
 /// The combining operation for a binary elementwise kernel.
 #[derive(Clone, Copy, PartialEq, Eq)]

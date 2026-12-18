@@ -7,7 +7,8 @@ use nxrt_ir::standard_math::Math;
 use nxrt_ir::{DataType, Node};
 
 use super::{check_arity, to_dense_f32, to_dense_i64};
-use crate::dtype::{ComputeDomain, NumericElem, byte_ranges_overlap, to_dense, write_dense};
+use crate::dtype::{NumericElem, byte_ranges_overlap, to_dense, write_dense};
+use nxrt_ep_ops::arithmetic::ComputeDomain;
 
 const MIN_PARALLEL_SCAN_ELEMENTS: usize = if cfg!(miri) { 64 } else { 16 * 1024 };
 const SCAN_TILE_BYTES: usize = if cfg!(miri) { 128 } else { 32 * 1024 };

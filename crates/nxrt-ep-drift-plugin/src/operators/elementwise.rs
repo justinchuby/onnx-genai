@@ -188,15 +188,13 @@ pub(super) fn prepare(
 pub(super) fn prepare_word_arithmetic(
     backend: Arc<Backend>,
     name: String,
-    float: u32,
-    integer: u32,
-    host: Option<Box<dyn Kernel>>,
+    op: super::bitwise::WordArithmetic,
 ) -> Box<dyn Kernel> {
-    let arithmetic = super::bitwise::prepare_arithmetic(integer, Arc::clone(&backend), host);
+    let arithmetic = super::bitwise::prepare_arithmetic(op, Arc::clone(&backend));
     from_parts(
         backend,
         name,
-        Program::Pointwise(float),
+        Program::Pointwise(op.float),
         2,
         Some(Mutex::new(arithmetic)),
     )
