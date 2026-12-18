@@ -6,7 +6,8 @@ establish that it is unused: binaries, Python extensions, C/plugin exports,
 standalone libraries and protocol-conformance campaigns are entry points too.
 
 This document records the decisions from the December 2026 crate audit tracked
-in [#3102](https://github.com/justinchuby/nxrt/issues/3102).
+in [#3102](https://github.com/justinchuby/nxrt/issues/3102) and the boundary
+refactors tracked in [#3684](https://github.com/justinchuby/nxrt/issues/3684).
 
 ## Ownership rules
 
@@ -15,9 +16,20 @@ in [#3102](https://github.com/justinchuby/nxrt/issues/3102).
   views belong to the ORT adapter; shared contracts must not require loading ORT.
 - Model construction and import frontends consume canonical graph interface
   facts. An external format importer does not own the universal model schema.
+- `nxrt-loader` reads physical containers; `nxrt-model-io` interprets GGUF and
+  PEFT adapter factors. The pipeline binds those normalized factors to graph
+  targets and retains their memory leases. HTTP cache code owns access to
+  cached files, not their wire headers or shard verification.
 - EP contracts describe inputs, supported graph regions, resource ownership and
   completion. They do not own ONNX parsing or graph optimization algorithms.
   Compile requests retain the complete original graph for control-flow matching.
+- Peer providers share portable operator contracts and reference implementations
+  through `nxrt-ep-ops`; device dispatch stays in the implementing provider.
+  CPU and Drift plugin wrappers still use the native compiler to execute
+  control-flow subgraphs, and Drift uses a host executor to select compact
+  packed rows. These are existing exceptions, not a pattern for new features.
+  The [Cargo dependency check](../../.github/scripts/workspace_test_packages.py)
+  distinguishes production dependencies from test oracles.
 - `com.microsoft` is an ingress-only legacy compatibility domain (aside from
   `com.microsoft::EPContext` as the ONNX Runtime precompiled-context
   interchange container). Importers (`onnx-torch-importer`, `nxrt-mobius`)
@@ -41,6 +53,9 @@ in [#3102](https://github.com/justinchuby/nxrt/issues/3102).
   thread affinity. The CLI/server wheel remains a separate deployment artifact.
 - Resource limits remain coarse admission/allocation controls. Moving contracts
   never adds accounting for ordinary wrappers, elements or kernel calls.
+- HTTP code maps requests and applies serving policy. Shared media codecs
+  belong to `nxrt-preprocess`; device-limit transactions and pool lifetimes
+  belong to the engine's memory authority.
 
 ## Retained boundaries
 
