@@ -533,6 +533,12 @@ mod tests {
                 assert_eq!(prepared.tokenizer.encode("İ").unwrap(), [7]);
             }
             let strips = strip.unwrap_or(lowercase.unwrap_or(true));
+            // U+0897 was unassigned in 15.1. U+0898 was already a mark.
+            assert_eq!(prepared.tokenizer.encode("e\u{897}").unwrap(), [0]);
+            assert_eq!(
+                prepared.tokenizer.encode("e\u{898}").unwrap(),
+                [if strips { 1 } else { 0 }]
+            );
             assert_eq!(
                 prepared.tokenizer.encode("한").unwrap(),
                 [if strips { 5 } else { 6 }]

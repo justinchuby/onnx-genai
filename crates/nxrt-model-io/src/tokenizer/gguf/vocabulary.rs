@@ -909,11 +909,19 @@ pub(in crate::tokenizer) fn normalize_wordpiece(
     strip_accents: bool,
 ) {
     use unicode_normalization::char::{decompose_canonical, is_combining_mark};
+    // The GGUF reference classifies later assignments as undefined.
+    // Do not apply a newer Unicode table's newly defined mark or case map.
+    static ASSIGNED: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"\p{Age=15.1}").expect("valid Unicode 15.1 age class")
+    });
     *text = text
         .chars()
         .filter_map(|mut c| {
             if c.is_whitespace() {
                 return Some(' ');
+            }
+            if !c.is_ascii() && !ASSIGNED.is_match(c.encode_utf8(&mut [0; 4])) {
+                return Some(c);
             }
             if strip_accents && !c.is_ascii() {
                 let mut first = None;
