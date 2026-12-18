@@ -715,6 +715,16 @@ fn lower_silu(
     true
 }
 
+fn cast_node(src: ValueId, out: ValueId, to: DataType, name: String) -> Node {
+    make_default_node(
+        "Cast",
+        vec![Some(src)],
+        vec![Some(out)],
+        HashMap::from([("to".into(), Attribute::Int(i64::from(to.to_onnx())))]),
+        name,
+    )
+}
+
 fn emit_cast(
     graph: &mut Graph,
     src: ValueId,
@@ -730,10 +740,7 @@ fn emit_cast(
             v
         }
     };
-    let mut attrs = HashMap::new();
-    attrs.insert("to".into(), Attribute::Int(i64::from(to as u8)));
-    let cast = make_default_node("Cast", vec![Some(src)], vec![Some(out)], attrs, name);
-    let cast_id = graph.insert_node(cast);
+    let cast_id = graph.insert_node(cast_node(src, out, to, name));
     emitted.insert(cast_id);
     out
 }
@@ -1749,7 +1756,13 @@ fn lower_fused_matmul(
             graph.value(a).dtype()
         }
     };
-    if alpha != 1.0 && !is_float_dtype(y_dtype) {
+    let widen = alpha != 1.0 && matches!(y_dtype, DataType::Float16 | DataType::BFloat16);
+    if alpha != 1.0 && !is_float_dtype(y_dtype)
+        || widen
+            && [a, b]
+                .iter()
+                .any(|&operand| !dtypes_compatible(graph.value(operand).dtype(), y_dtype))
+    {
         return false;
     }
 
@@ -1810,10 +1823,38 @@ fn lower_fused_matmul(
         let mm_id = graph.replace_node(id, mm);
         emitted.insert(mm_id);
     } else {
+        // Scale the accumulator before narrowing the result: the unscaled
+        // product may overflow FP16. Keep the original storage-typed alpha.
+        let compute_dtype = if widen { DataType::Float32 } else { y_dtype };
         let Some(alpha_val) = create_scalar_float_initializer(graph, y_dtype, alpha) else {
             return false;
         };
+        let alpha_val = if widen {
+            emit_cast(
+                graph,
+                alpha_val,
+                compute_dtype,
+                helper_name(&name, "alpha_f32"),
+                emitted,
+            )
+        } else {
+            alpha_val
+        };
+        let [a_eff, b_eff] = if widen {
+            [(a_eff, "a_f32"), (b_eff, "b_f32")].map(|(operand, suffix)| {
+                emit_cast(
+                    graph,
+                    operand,
+                    compute_dtype,
+                    helper_name(&name, suffix),
+                    emitted,
+                )
+            })
+        } else {
+            [a_eff, b_eff]
+        };
         let mm_out = create_value_like(graph, y);
+        graph.value_mut(mm_out).set_dtype(compute_dtype);
         let mm = make_default_node(
             "MatMul",
             vec![Some(a_eff), Some(b_eff)],
@@ -1824,15 +1865,29 @@ fn lower_fused_matmul(
         let mm_id = graph.insert_node(mm);
         emitted.insert(mm_id);
 
-        let mul = make_default_node(
+        let scaled = if widen {
+            create_value_like(graph, mm_out)
+        } else {
+            y
+        };
+        let scale = make_default_node(
             "Mul",
             vec![Some(mm_out), Some(alpha_val)],
-            vec![Some(y)],
+            vec![Some(scaled)],
             HashMap::new(),
-            name,
+            if widen {
+                helper_name(&name, "scale")
+            } else {
+                name.clone()
+            },
         );
-        let mul_id = graph.replace_node(id, mul);
-        emitted.insert(mul_id);
+        let replacement = if widen {
+            emitted.insert(graph.insert_node(scale));
+            cast_node(scaled, y, y_dtype, name)
+        } else {
+            scale
+        };
+        emitted.insert(graph.replace_node(id, replacement));
     }
     true
 }
@@ -2442,6 +2497,55 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn narrow_fused_matmul_scales_before_narrowing() {
+        for dtype in [DataType::Float16, DataType::BFloat16] {
+            let mut graph = Graph::new();
+            graph.set_opset_import("", 13);
+            graph.set_opset_import(MICROSOFT_DOMAIN, 1);
+            let [a, b, y, unscaled] =
+                [(); 4].map(|()| graph.create_value(dtype, static_shape([1, 1])));
+            graph.set_inputs(vec![a, b]);
+            graph.set_outputs(vec![y, unscaled]);
+            for (output, alpha) in [(y, 0.75), (unscaled, 1.0)] {
+                graph.insert_node(contrib_node(
+                    "FusedMatMul",
+                    vec![Some(a), Some(b)],
+                    vec![Some(output)],
+                    HashMap::from([("alpha".into(), Attribute::Float(alpha))]),
+                ));
+            }
+            run(&mut graph);
+            graph.validate().unwrap();
+            let producer = |value| graph.node(graph.value(value).producer().unwrap());
+            let result = producer(y);
+            assert_eq!(result.op_type, "Cast");
+            assert_eq!(
+                result.attr("to").and_then(Attribute::as_int),
+                Some(i64::from(dtype.to_onnx()))
+            );
+            let scale = producer(result.inputs()[0].unwrap());
+            assert_eq!(scale.op_type, "Mul");
+            let alpha = scale.inputs()[1].unwrap();
+            assert_eq!(graph.value(alpha).dtype(), DataType::Float32);
+            let alpha_cast = producer(alpha);
+            assert_eq!(alpha_cast.op_type, "Cast");
+            assert_eq!(
+                graph.initializers()[&alpha_cast.inputs()[0].unwrap()].dtype(),
+                dtype
+            );
+            let product = producer(scale.inputs()[0].unwrap());
+            assert_eq!(product.op_type, "MatMul");
+            for (operand, source) in product.input_values().zip([a, b]) {
+                assert_eq!(graph.value(operand).dtype(), DataType::Float32);
+                assert_eq!(producer(operand).op_type, "Cast");
+                assert_eq!(producer(operand).inputs(), &[Some(source)]);
+            }
+            assert_eq!(producer(unscaled).op_type, "MatMul");
+            assert_eq!(producer(unscaled).inputs(), &[Some(a), Some(b)]);
+        }
     }
 
     #[test]

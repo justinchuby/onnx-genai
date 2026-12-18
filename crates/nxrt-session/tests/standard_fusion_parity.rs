@@ -1839,6 +1839,40 @@ fn parity_mixed_precision_rmsnorm_fp32_scale_keeps_fp16_output() {
     );
 }
 
+#[test]
+fn native_narrow_fused_matmul_scales_before_output_rounding() {
+    for (dtype, [left, right], alpha, expected) in [
+        (DataType::Float16, [49984., 2.], 0.50024, 49984.),
+        (DataType::BFloat16, [1.0078125, 1.5], 0.75, 1.1328125),
+    ] {
+        let mut graph = Graph::new();
+        graph.set_opset_import("", 13);
+        graph.set_opset_import("com.microsoft", 1);
+        let [a, b, y] =
+            ["a", "b", "y"].map(|name| graph.create_named_value(name, dtype, static_shape([1, 1])));
+        graph.set_inputs(vec![a, b]);
+        graph.set_outputs(vec![y]);
+        let mut node = Node::new(NodeId(0), "FusedMatMul", vec![Some(a), Some(b)], vec![y]);
+        node.set_domain("com.microsoft");
+        node.attributes
+            .insert("alpha".into(), Attribute::Float(alpha));
+        graph.insert_node(node);
+        let encode = |value| match dtype {
+            DataType::Float16 => f16::from_f32(value).to_le_bytes(),
+            DataType::BFloat16 => half::bf16::from_f32(value).to_le_bytes(),
+            _ => unreachable!(),
+        };
+        let left = Tensor::from_raw(dtype, vec![1, 1], &encode(left)).unwrap();
+        let right = Tensor::from_raw(dtype, vec![1, 1], &encode(right)).unwrap();
+        let result = InferenceSession::from_graph(graph)
+            .unwrap()
+            .run(&[("a", &left), ("b", &right)])
+            .unwrap();
+        assert_eq!(result[0].dtype, dtype);
+        assert_eq!(result[0].as_bytes(), encode(expected));
+    }
+}
+
 /// Bug #10 end-to-end: Exporting EPContext on an opset-17 graph containing SiLU
 /// with default optimization must succeed without mixed-node-version failures.
 #[test]

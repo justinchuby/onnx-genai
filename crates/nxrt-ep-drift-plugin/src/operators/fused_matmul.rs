@@ -2,7 +2,7 @@ use std::sync::{Arc, Mutex};
 
 use nxrt_ep_api::{EpError, Kernel, Result, TensorMut, TensorView};
 use nxrt_ir::{
-    Attribute, DataType, Node, Shape,
+    Attribute, DataType, Graph, Node, Shape,
     matmul::{Geometry, fused_operand_axes},
 };
 
@@ -18,7 +18,7 @@ use super::{
 const MAX_ELEMENTS: usize = (i32::MAX - 3) as usize;
 
 fn failure(detail: impl std::fmt::Display) -> EpError {
-    EpError::KernelFailed(format!("ML Drift FusedMatMul: {detail}"))
+    EpError::KernelFailed(format!("ML Drift matrix product: {detail}"))
 }
 
 pub(super) fn matches(node: &Node, opset: u64) -> bool {
@@ -32,6 +32,12 @@ struct Spec {
 }
 
 impl Spec {
+    const ONNX: Self = Self {
+        transpose: [false; 2],
+        transpose_batch: [false; 2],
+        alpha: 1.0,
+    };
+
     fn parse(node: &Node) -> Result<Self> {
         if !matches!(node.inputs(), [Some(_), Some(_)]) || !matches!(node.outputs(), [Some(_)]) {
             return Err(failure("expected two present inputs and one output"));
@@ -79,16 +85,43 @@ pub(super) fn admit(node: &Node, shapes: &[Shape], dtypes: &[DataType]) -> Resul
     let ([a, b], [left, right]) = (shapes, dtypes) else {
         return Err(failure("expected two input shapes and dtypes"));
     };
-    storage(*left)?;
+    admit_spec(&Spec::parse(node)?, [a, b], [*left, *right])
+}
+
+fn admit_spec(spec: &Spec, [a, b]: [&Shape; 2], [left, right]: [DataType; 2]) -> Result<()> {
+    storage(left)?;
     if left != right {
         return Err(failure("operand dtypes must match"));
     }
-    let spec = Spec::parse(node)?;
     spec.validate_ranks([a.len(), b.len()])?;
     if let (Some(a), Some(b)) = (as_static_shape(a), as_static_shape(b)) {
-        Plan::new(&spec, [&a, &b], *left)?;
+        Plan::new(spec, [&a, &b], left)?;
     }
     Ok(())
+}
+
+pub(super) fn admits_narrow_onnx(graph: &Graph, node: &Node) -> bool {
+    if !node.is_default_domain()
+        || node.op_type != "MatMul"
+        || graph
+            .effective_opset(node)
+            .is_none_or(|version| version < 1)
+        || !node.attributes.is_empty()
+        || !node.overload.is_empty()
+        || node.has_runtime_artifact()
+    {
+        return false;
+    }
+    let ([Some(a), Some(b)], [Some(y)]) = (node.inputs(), node.outputs()) else {
+        return false;
+    };
+    let (a, b, y) = (graph.value(*a), graph.value(*b), graph.value(*y));
+    let dtype = y.dtype();
+    matches!(dtype, DataType::Float16 | DataType::BFloat16)
+        && a.dtype() == dtype
+        && b.dtype() == dtype
+        && matches!((a.tensor_shape(), b.tensor_shape()), (Some(a), Some(b))
+            if admit_spec(&Spec::ONNX, [a, b], [dtype; 2]).is_ok())
 }
 
 fn bounded_product(shape: &[usize]) -> Result<usize> {
@@ -277,11 +310,19 @@ impl Plan {
 }
 
 pub(super) fn prepare(node: &Node, backend: Arc<Backend>) -> Result<Box<dyn Kernel>> {
-    Ok(Box::new(FusedMatMul {
-        spec: Spec::parse(node)?,
+    Ok(prepare_matrix(Spec::parse(node)?, backend))
+}
+
+pub(super) fn prepare_narrow_onnx(backend: Arc<Backend>) -> Box<dyn Kernel> {
+    prepare_matrix(Spec::ONNX, backend)
+}
+
+fn prepare_matrix(spec: Spec, backend: Arc<Backend>) -> Box<dyn Kernel> {
+    Box::new(MatrixProduct {
+        spec,
         backend,
         compiled: Mutex::new(None),
-    }))
+    })
 }
 
 struct Specialization {
@@ -291,13 +332,13 @@ struct Specialization {
     graph: Option<DeviceGraph>,
 }
 
-struct FusedMatMul {
+struct MatrixProduct {
     spec: Spec,
     backend: Arc<Backend>,
     compiled: Mutex<Option<Specialization>>,
 }
 
-impl Kernel for FusedMatMul {
+impl Kernel for MatrixProduct {
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         let ([a, b], [y]) = (inputs, outputs) else {
             return Err(failure("expected two inputs and one output"));
@@ -394,7 +435,7 @@ impl Kernel for FusedMatMul {
                         .handle
                         .run(&sources[..input_count], &[destination.cast()], &mut error);
                 if status != 0 {
-                    return Err(diagnostic("execute FusedMatMul", &error));
+                    return Err(diagnostic("execute matrix product", &error));
                 }
                 Ok(())
             })

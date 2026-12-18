@@ -322,6 +322,14 @@ fn admits_source_port(graph: &Graph, id: ValueId) -> bool {
         )
 }
 
+fn is_graph_float_matmul(graph: &Graph, node: &Node) -> bool {
+    matches!(
+        (node.inputs(), node.outputs()),
+        ([Some(a), Some(b)], [Some(y)])
+            if [a, b, y].into_iter().all(|&id| graph.value(id).dtype() == DataType::Float32)
+    )
+}
+
 fn admits_source_node<'g>(
     graph: &'g Graph,
     node: &Node,
@@ -349,6 +357,9 @@ fn admits_source_node<'g>(
         return crate::packed_codecs::is_dequantize_gather(effective, version)
             || crate::packed_matmul::accepts_graph(effective)
             || crate::packed_grouped::accepts_graph(effective);
+    }
+    if effective.op_type == "MatMul" {
+        return is_graph_float_matmul(graph, effective);
     }
     admits_grouped_projection(graph, effective, grouped_matcher)
         || is_static_view(effective)
@@ -392,7 +403,6 @@ fn admits_source_node<'g>(
                 | "DequantizePacked"
                 | "Div"
                 | "Gelu"
-                | "MatMul"
                 | "Max"
                 | "Min"
                 | "Mod"
@@ -10094,6 +10104,7 @@ fn emit(
     let value = match (node.op_type.as_str(), inputs) {
         ("MatMul", [a, b])
             if attributes.is_empty()
+                && is_graph_float_matmul(graph, node)
                 && (2..=4).contains(&rank)
                 && version >= 1
                 && (2..=4).contains(

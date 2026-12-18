@@ -1101,6 +1101,7 @@ impl ExecutionProvider for DriftProvider {
                     || region::is_cast_view(node)
                     || elementwise::claims_sigmoid_mul(node, graph)
                     || causal_conv::claims_dilated(node, graph)
+                    || fused_matmul::admits_narrow_onnx(graph, node)
                     || nonzero::claims(node, graph, graph.effective_opset(node).unwrap_or(0))
                     || elementary_contrib::Spec::claim(
                         node,
@@ -1230,6 +1231,9 @@ impl ExecutionProvider for DriftProvider {
                 ))
             })?;
             return compiler.compile(request, Arc::new(self.control_flow_leaf()), shapes, opset);
+        }
+        if fused_matmul::admits_narrow_onnx(request.graph, request.node) {
+            return Ok(fused_matmul::prepare_narrow_onnx(Arc::clone(&self.backend)));
         }
         if causal_conv::claims_dilated(request.node, request.graph) {
             return Ok(

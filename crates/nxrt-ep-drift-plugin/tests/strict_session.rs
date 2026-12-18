@@ -3550,15 +3550,27 @@ fn check_fused_matmul(
             &[],
         )?;
     }
-    // The unscaled product would overflow FP16. The scale applies to the FP32 accumulator.
+    // The unscaled product overflows FP16. The FP16-rounded scale applies
+    // to the FP32 accumulator before the output is rounded.
     check(
         DataType::Float16,
         [&[1, 1], &[1, 1], &[1, 1]],
         &[49984.],
         &[2.],
-        0.5,
+        0.50024,
         &[],
         &[49984.],
+    )?;
+    // The BF16 unscaled product is at a tie; rounding it before scaling
+    // changes the final BF16 result even when neither value overflows.
+    check(
+        DataType::BFloat16,
+        [&[1, 1], &[1, 1], &[1, 1]],
+        &[1.0078125],
+        &[1.5],
+        0.75,
+        &[],
+        &[1.1328125],
     )?;
     println!(
         "PASS: strict FusedMatMul batch relocation, broadcasting, narrow alpha and empty shapes"
@@ -18642,7 +18654,7 @@ fn strict_matrix_admission() -> anyhow::Result<()> {
         assert_eq!(actual[0].shape, [0, 3]);
         assert!(actual[0].as_bytes().is_empty());
     }
-    Ok(())
+    check_fused_matmul(build)
 }
 
 fn strict_provider(
