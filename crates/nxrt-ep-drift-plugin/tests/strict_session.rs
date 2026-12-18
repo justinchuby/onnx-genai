@@ -18675,6 +18675,7 @@ fn strict_numeric_cast() -> anyhow::Result<()> {
     ];
     for (from, to) in [
         (DataType::Bool, DataType::Int64),
+        (DataType::Int32, DataType::Int64),
         (DataType::Float32, DataType::Float32),
         (DataType::Float32, DataType::Float16),
         (DataType::Float32, DataType::BFloat16),
@@ -18898,6 +18899,12 @@ fn strict_provider(
 #[ignore = "requires built Drift plugin and native backend libraries"]
 fn strict_tensor_scatter() -> anyhow::Result<()> {
     check_tensor_scatter(strict_test_builder()?)
+}
+
+#[test]
+#[ignore = "requires built Drift plugin and native backend libraries"]
+fn strict_rotary_position_lowering() -> anyhow::Result<()> {
+    check_rotary(strict_test_builder()?)
 }
 
 #[test]

@@ -1474,7 +1474,8 @@ fn lower_rotary_embedding(
         let Some(pos_shape) = graph.value(pos).tensor_shape() else {
             return false;
         };
-        if pos_shape.len() != 2
+        if !matches!(graph.value(pos).dtype(), DataType::Int32 | DataType::Int64)
+            || pos_shape.len() != 2
             || cos_shape.len() != 2
             || sin_shape.len() != 2
             || !dims_compatible(pos_shape[0], x_batch)
@@ -1487,11 +1488,22 @@ fn lower_rotary_embedding(
     }
 
     // ai.onnx::RotaryEmbedding (opset 23): (X, cos_cache, sin_cache[, position_ids])
+    let name = node.name.clone();
     let mut new_inputs = vec![Some(x), Some(cos_cache), Some(sin_cache)];
     if let Some(pos) = pos_ids {
+        let pos = if graph.value(pos).dtype() == DataType::Int32 {
+            emit_cast(
+                graph,
+                pos,
+                DataType::Int64,
+                helper_name(&name, "positions_i64"),
+                emitted,
+            )
+        } else {
+            pos
+        };
         new_inputs.push(Some(pos));
     }
-    let name = node.name.clone();
     let replacement = make_default_node(
         "RotaryEmbedding",
         new_inputs,
@@ -2349,6 +2361,36 @@ mod tests {
             Some(1)
         );
         assert!(std_rot.attr("scale").is_none());
+    }
+
+    #[test]
+    fn rotary_embedding_widens_int32_positions_for_the_standard_schema() {
+        let mut graph = Graph::new();
+        graph.set_opset_import("", 23);
+        graph.set_opset_import(MICROSOFT_DOMAIN, 1);
+        let x = graph.create_value(DataType::Float32, static_shape([1, 2, 4, 8]));
+        let pos = graph.create_value(DataType::Int32, static_shape([1, 4]));
+        let cos = graph.create_value(DataType::Float32, static_shape([16, 4]));
+        let sin = graph.create_value(DataType::Float32, static_shape([16, 4]));
+        let y = graph.create_value(DataType::Float32, static_shape([1, 2, 4, 8]));
+        graph.set_inputs(vec![x, pos, cos, sin]);
+        graph.set_outputs(vec![y]);
+        graph.insert_node(contrib_node(
+            "RotaryEmbedding",
+            vec![Some(x), Some(pos), Some(cos), Some(sin)],
+            vec![Some(y)],
+            HashMap::new(),
+        ));
+        run(&mut graph);
+        let rotary = graph.node(graph.value(y).producer().unwrap());
+        assert!(rotary.is_default_domain());
+        let widened = rotary.inputs()[3].unwrap();
+        assert_eq!(&rotary.inputs()[..3], &[Some(x), Some(cos), Some(sin)]);
+        assert_eq!(graph.value(widened).dtype(), DataType::Int64);
+        let cast = graph.node(graph.value(widened).producer().unwrap());
+        assert_eq!(cast.op_type, "Cast");
+        assert_eq!(cast.inputs(), &[Some(pos)]);
+        assert_eq!(graph.value(pos).dtype(), DataType::Int32);
     }
 
     #[test]
