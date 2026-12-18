@@ -10340,11 +10340,15 @@ fn retained_grouped_projection_graph(tokens: usize, selections: usize) -> anyhow
 
 fn retained_projection_metal(graph: &Graph) -> anyhow::Result<InferenceSession> {
     use nxrt_ir::gguf_functions;
-    use nxrt_session::plugin_interop::{is_plugin_fused_node, plugin_shape_graph};
+    use nxrt_session::plugin_interop::is_plugin_fused_node;
 
     let (bytes, model) = encode_checked_gguf(graph)?;
-    assert!(matches!(model.functions.as_slice(), [function]
-        if gguf_functions::verifies_packed_dequantize(function)));
+    assert!(
+        model
+            .functions
+            .iter()
+            .any(gguf_functions::verifies_packed_dequantize)
+    );
     let session = InferenceSession::builder()
         .model_bytes(bytes)
         .execution_provider(strict_metal(Arc::new(CpuExecutionProvider::new()?))?)
@@ -10352,20 +10356,20 @@ fn retained_projection_metal(graph: &Graph) -> anyhow::Result<InferenceSession> 
         .build()?;
     assert!(session.graph().nodes().values().all(is_plugin_fused_node));
     assert!(
-        session
-            .graph()
-            .nodes()
-            .values()
-            .filter_map(plugin_shape_graph)
-            .any(|source| {
-                source.nodes().values().any(|node| {
-                    node.domain() == gguf_functions::DOMAIN
-                        && node.op_type == gguf_functions::PACKED_DEQUANTIZE
-                })
-            }),
+        claimed_gguf_call(&session, gguf_functions::PACKED_DEQUANTIZE),
         "Drift must claim the retained call, not its expanded body"
     );
     Ok(session)
+}
+
+fn claimed_gguf_call(session: &InferenceSession, op: &str) -> bool {
+    session
+        .graph()
+        .nodes()
+        .values()
+        .filter_map(nxrt_session::plugin_interop::plugin_shape_graph)
+        .flat_map(|source| source.nodes().values())
+        .any(|node| node.domain() == nxrt_ir::gguf_functions::DOMAIN && node.op_type == op)
 }
 
 #[test]
@@ -10405,69 +10409,141 @@ fn retained_dequantize_with_rank_one_matmul_metal() -> anyhow::Result<()> {
 fn retained_dequantize_empty_routes_with_live_pad_metal() -> anyhow::Result<()> {
     use nxrt_ir::Dim;
 
-    for symbolic in [false, true] {
-        let mut graph = retained_grouped_projection_graph(2, 0)?;
-        let ids = graph.inputs()[1];
-        let projection = graph.outputs()[0];
-        let padded = if symbolic {
-            let selections = Dim::Symbolic(graph.intern_symbol("selections"));
-            graph.value_mut(ids).set_dim(1, selections);
-            graph.value_mut(projection).set_dim(1, selections);
-            Dim::Symbolic(graph.intern_symbol("padded_selections"))
-        } else {
-            Dim::Static(1)
-        };
-        let pads = graph.create_named_value("pads", DataType::Int64, static_shape([6]));
-        let fill = graph.create_named_value("fill", DataType::Float32, static_shape([]));
-        for (port, data) in [
-            (
-                pads,
-                TensorData::from_raw(
-                    DataType::Int64,
-                    vec![6],
-                    [0_i64, 0, 0, 0, 1, 0]
-                        .into_iter()
-                        .flat_map(i64::to_le_bytes)
-                        .collect(),
-                ),
-            ),
-            (
-                fill,
-                TensorData::from_raw(DataType::Float32, vec![], 7.0_f32.to_le_bytes().to_vec()),
-            ),
-        ] {
-            graph.set_initializer(port, WeightRef::Inline(Arc::new(data)));
-        }
-        let output = graph.create_named_value(
-            "padded",
-            DataType::Float32,
-            vec![Dim::Static(2), padded, Dim::Static(1)],
-        );
-        graph.set_outputs(vec![output]);
-        graph.insert_node(Node::new(
-            NodeId(0),
-            "Pad",
-            vec![Some(projection), Some(pads), Some(fill)],
-            vec![output],
-        ));
+    let mut activation = [0.; 64];
+    activation[0] = 2.;
+    activation[32] = 3.;
+    let x = Tensor::from_f32(&[2, 32], &activation)?;
+    let mut graph = retained_grouped_projection_graph(2, 0)?;
+    pad_retained_projection(&mut graph, 1, static_shape([2, 1, 1]), Some(7.));
+    let ids = Tensor::from_i64(&[2, 0], &[])?;
+    let output = retained_projection_metal(&graph)?.run(&[("x", &x), ("ids", &ids)])?;
+    assert_eq!(output[0].shape, [2, 1, 1]);
+    assert_eq!(output[0].to_vec_f32(), [7., 7.]);
 
-        let mut session = retained_projection_metal(&graph)?;
-        let mut activation = [0.; 64];
-        activation[0] = 2.;
-        activation[32] = 3.;
-        let x = Tensor::from_f32(&[2, 32], &activation)?;
-        let run = |session: &mut InferenceSession, ids, selections, expected: &[f32]| {
-            let ids = Tensor::from_i64(&[2, selections], ids)?;
-            let outputs = session.run(&[("x", &x), ("ids", &ids)])?;
-            assert_eq!(outputs[0].shape, [2, selections + 1, 1]);
-            assert_eq!(outputs[0].to_vec_f32(), expected);
-            anyhow::Ok(())
-        };
-        run(&mut session, &[], 0, &[7., 7.])?;
-        if symbolic {
-            run(&mut session, &[1, 0], 1, &[4., 7., 3., 7.])?;
-        }
+    let (mut graph, _) = symbolic_retained_projection()?;
+    let padded = Dim::Symbolic(graph.intern_symbol("padded_rows"));
+    pad_retained_projection(
+        &mut graph,
+        0,
+        vec![padded, Dim::Static(1), Dim::Static(1)],
+        Some(7.),
+    );
+    let mut session = retained_projection_metal(&graph)?;
+    for (rows, routes, expected) in [(0, &[][..], &[7.][..]), (2, &[1, 0][..], &[4., 3., 7.][..])] {
+        let x = Tensor::from_f32(&[rows, 32], &activation[..rows * 32])?;
+        let ids = Tensor::from_i64(&[rows, 1], routes)?;
+        let outputs = session.run(&[("x", &x), ("ids", &ids)])?;
+        assert_eq!(outputs[0].shape, [rows + 1, 1, 1]);
+        assert_eq!(outputs[0].to_vec_f32(), expected);
     }
+    Ok(())
+}
+
+fn symbolic_retained_projection() -> anyhow::Result<(Graph, nxrt_ir::Dim)> {
+    let mut graph = retained_grouped_projection_graph(1, 1)?;
+    let rows = nxrt_ir::Dim::Symbolic(graph.intern_symbol("rows"));
+    for port in [graph.inputs()[0], graph.inputs()[1], graph.outputs()[0]] {
+        graph.value_mut(port).set_dim(0, rows);
+    }
+    Ok((graph, rows))
+}
+
+fn pad_retained_projection(
+    graph: &mut Graph,
+    axis: usize,
+    shape: nxrt_ir::Shape,
+    fill: Option<f32>,
+) {
+    let projection = graph.outputs()[0];
+    let pads = graph.create_named_value("pads", DataType::Int64, static_shape([6]));
+    let fill_port = graph.create_named_value("fill", DataType::Float32, static_shape([]));
+    let mut pad_extents = [0_i64; 6];
+    pad_extents[3 + axis] = 1;
+    graph.set_initializer(
+        pads,
+        WeightRef::Inline(Arc::new(TensorData::from_raw(
+            DataType::Int64,
+            vec![6],
+            pad_extents.into_iter().flat_map(i64::to_le_bytes).collect(),
+        ))),
+    );
+    if let Some(fill) = fill {
+        graph.set_initializer(
+            fill_port,
+            WeightRef::Inline(Arc::new(TensorData::from_raw(
+                DataType::Float32,
+                vec![],
+                fill.to_le_bytes().to_vec(),
+            ))),
+        );
+    } else {
+        graph.add_input(fill_port);
+    }
+    let output = graph.create_named_value("padded", DataType::Float32, shape);
+    graph.set_outputs(vec![output]);
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "Pad",
+        vec![Some(projection), Some(pads), Some(fill_port)],
+        vec![output],
+    ));
+}
+
+#[test]
+#[ignore = "requires the Drift Metal plugin"]
+fn retained_dequantize_with_runtime_pad_fill_metal() -> anyhow::Result<()> {
+    use nxrt_ir::Dim;
+    let (mut graph, rows) = symbolic_retained_projection()?;
+    pad_retained_projection(
+        &mut graph,
+        1,
+        vec![rows, Dim::Static(2), Dim::Static(1)],
+        None,
+    );
+    let mut session = retained_projection_metal(&graph)?;
+    let x = Tensor::from_f32(&[1, 32], &[1.; 32])?;
+    let ids = Tensor::from_i64(&[1, 1], &[1])?;
+    for value in [7., -3.] {
+        let fill = Tensor::from_f32(&[], &[value])?;
+        let outputs = session.run(&[("x", &x), ("ids", &ids), ("fill", &fill)])?;
+        assert_eq!(outputs[0].shape, [1, 2, 1]);
+        assert_eq!(outputs[0].to_vec_f32(), [64., value]);
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the Drift Metal plugin"]
+fn retained_dequantize_with_skipped_expert_neighbor_metal() -> anyhow::Result<()> {
+    let mut graph = retained_grouped_projection_graph(1, 2)?;
+    let x = graph.inputs()[0];
+    let skipped_ids =
+        graph.create_named_value("skipped_ids", DataType::Int64, static_shape([1, 2]));
+    let skipped_y =
+        graph.create_named_value("skipped_y", DataType::Float32, static_shape([1, 2, 1]));
+    graph.add_input(skipped_ids);
+    graph.add_output(skipped_y);
+    let bank = [3, 4]
+        .into_iter()
+        .flat_map(|code| [0, 60].into_iter().chain([code; 32]))
+        .collect();
+    add_projection(
+        &mut graph,
+        bank,
+        true,
+        [2, 1, 32],
+        "gguf:q8_0",
+        [x, skipped_ids, skipped_y],
+    );
+
+    let mut session = retained_projection_metal(&graph)?;
+    assert!(claimed_gguf_call(&session, ai_ggml::MUL_MAT_ID));
+    let x = Tensor::from_f32(&[1, 32], &[1.; 32])?;
+    let ids = Tensor::from_i64(&[1, 2], &[1, 0])?;
+    let skipped_ids = Tensor::from_i64(&[1, 2], &[-1, 1])?;
+    let outputs = session.run(&[("x", &x), ("ids", &ids), ("skipped_ids", &skipped_ids)])?;
+    assert_eq!(outputs[0].to_vec_f32(), [64., 32.]);
+    assert_eq!(outputs[1].to_vec_f32(), [0., 128.]);
     Ok(())
 }
 

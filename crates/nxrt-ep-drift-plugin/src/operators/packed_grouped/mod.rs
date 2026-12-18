@@ -214,12 +214,22 @@ pub(super) fn accepts_dtypes(node: &Node, dtypes: &[DataType]) -> bool {
 
 pub(crate) fn accepts_graph(node: &Node) -> bool {
     matches(node)
+        && graph_route_contract(node).is_ok()
         && projection_metadata(node).is_ok_and(|projection| {
             std::iter::once(&projection.gate)
                 .chain(projection.up.as_ref())
                 .chain(projection.down.as_ref())
                 .all(|bank| graph_bank_shape(bank.packed_bytes()).is_ok())
         })
+}
+
+fn graph_route_contract(node: &Node) -> Result<()> {
+    if nxrt_ir::quantized_grouped::skips_negative_one(node) {
+        return Err(invalid(
+            "whole-graph expert routes must be nonnegative; use standalone expert staging for the -1 skip contract",
+        ));
+    }
+    Ok(())
 }
 
 pub(crate) fn admits_graph(graph: &Graph, node: &Node) -> bool {
@@ -405,6 +415,7 @@ pub(crate) fn emit_graph(
 )> {
     use crate::drift::builder::{Reduction, Scalar, Tensor};
 
+    graph_route_contract(node)?;
     let [activation, bank, indices, extra @ ..] = inputs else {
         return Err(invalid(
             "packed projection requires activation, bank and routes",

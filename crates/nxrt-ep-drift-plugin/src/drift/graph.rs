@@ -207,7 +207,7 @@ fn has_static_int64_param(graph: &Graph, node: &Node, slot: usize) -> bool {
 }
 
 /// Non-strict default whole-partition gate: requires GPU compute and rejects
-/// symbolic graphs whose `Slice`/`Reshape`/`Expand`/`Tile`/`Pad` parameters
+/// symbolic graphs whose `Slice`/`Reshape`/`Expand`/`Tile`/`Split` parameters
 /// depend on runtime inputs that whole-graph lowering cannot specialize.
 pub(crate) fn diagnose_default_rejection(graph: &Graph) -> String {
     if !has_gpu_compute(graph) {
@@ -226,9 +226,7 @@ pub(crate) fn diagnose_default_rejection(graph: &Graph) -> String {
                     bad.push(format!("Slice {} slot {s}", node.name));
                 }
             }
-            "Reshape" | "Expand" | "Tile" | "Pad" | "Split"
-                if !has_static_int64_param(graph, node, 1) =>
-            {
+            "Reshape" | "Expand" | "Tile" | "Split" if !has_static_int64_param(graph, node, 1) => {
                 bad.push(format!("{} {} slot 1", node.op_type, node.name));
             }
             _ => {}
@@ -480,6 +478,11 @@ fn admits_source_node<'g>(
         return graph_float_matmul_fits_primitive(graph, effective)
             || matmul_result_is_shape_only(graph, effective);
     }
+    if effective.op_type == "Pad" {
+        return graph_pad_fill(graph, effective, version).is_ok()
+            && has_static_int64_param(graph, effective, 1)
+            && has_static_int64_param(graph, effective, 3);
+    }
     if effective.op_type == "Transpose"
         && effective
             .input_values()
@@ -608,9 +611,7 @@ pub(crate) fn admits_default_whole_partition(graph: &Graph) -> bool {
                     return false;
                 }
             }
-            "Reshape" | "Expand" | "Tile" | "Pad" | "Split"
-                if !has_static_int64_param(graph, node, 1) =>
-            {
+            "Reshape" | "Expand" | "Tile" | "Split" if !has_static_int64_param(graph, node, 1) => {
                 return false;
             }
             _ => {}
@@ -8196,6 +8197,42 @@ fn constant_pad_tail(graph: &Graph, value: ValueId, shape: &[usize]) -> Option<u
     extent.checked_sub(tail)
 }
 
+fn graph_pad_fill(graph: &Graph, node: &Node, opset: u64) -> Result<u32> {
+    use nxrt_ir::Attribute;
+    if !matches!((node.inputs(), node.outputs()), ([Some(input), Some(_), ..], [Some(output)])
+        if [input, output].into_iter().all(|&id| graph.value(id).dtype() == DataType::Float32))
+        || opset < 11
+        || !(2..=if opset >= 18 { 4 } else { 3 }).contains(&node.inputs().len())
+        || !node.attributes.iter().all(|(key, attr)| {
+            key == "mode" && matches!(attr, Attribute::String(mode) if mode == b"constant")
+        })
+    {
+        return Err(unsupported(node, "Pad requires constant FP32 padding"));
+    }
+    let Some(Some(id)) = node.inputs().get(2) else {
+        return Ok(0);
+    };
+    let Some(WeightRef::Inline(value)) = graph
+        .initializers()
+        .get(id)
+        .filter(|_| graph.is_constant_initializer(*id))
+    else {
+        return Err(unsupported(
+            node,
+            "Pad requires an immutable FP32 fill scalar",
+        ));
+    };
+    if value.dtype != DataType::Float32 || !value.dims.is_empty() {
+        return Err(unsupported(node, "Pad fill must be FP32 with scalar shape"));
+    }
+    value
+        .data
+        .as_ref()
+        .try_into()
+        .map(u32::from_le_bytes)
+        .map_err(|_| unsupported(node, "invalid Pad fill storage"))
+}
+
 fn emit_pad(
     graph: &Graph,
     builder: &mut Builder,
@@ -8205,16 +8242,7 @@ fn emit_pad(
     output: ValueId,
     opset: u64,
 ) -> Result<Value> {
-    use nxrt_ir::Attribute;
-    if graph.value(output).dtype() != DataType::Float32
-        || opset < 11
-        || !(2..=if opset >= 18 { 4 } else { 3 }).contains(&node.inputs().len())
-        || !node.attributes.iter().all(|(key, attr)| {
-            key == "mode" && matches!(attr, Attribute::String(mode) if mode == b"constant")
-        })
-    {
-        return Err(unsupported(node, "Pad requires constant FP32 padding"));
-    }
+    let fill = graph_pad_fill(graph, node, opset)?;
     let pads = constant_i64(graph, node, 1)?;
     let axes = if node.inputs().get(3).is_some_and(Option::is_some) {
         let axes = constant_i64(graph, node, 3)?;
@@ -8249,29 +8277,6 @@ fn emit_pad(
             "Pad output shape differs from the declaration",
         ));
     }
-    let fill = if let Some(Some(id)) = node.inputs().get(2) {
-        let Some(WeightRef::Inline(value)) = graph
-            .initializers()
-            .get(id)
-            .filter(|_| graph.is_constant_initializer(*id))
-        else {
-            return Err(unsupported(
-                node,
-                "Pad requires an immutable FP32 fill scalar",
-            ));
-        };
-        if value.dtype != DataType::Float32 || !value.dims.is_empty() {
-            return Err(unsupported(node, "Pad fill must be FP32 with scalar shape"));
-        }
-        let bits = value
-            .data
-            .as_ref()
-            .try_into()
-            .map_err(|_| unsupported(node, "invalid Pad fill storage"))?;
-        u32::from_le_bytes(bits)
-    } else {
-        0
-    };
     match input {
         Some(input) if result == shape => Ok(input.clone()),
         Some(input) => {
