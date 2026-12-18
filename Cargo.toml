@@ -273,8 +273,9 @@ nxrt-memory-testplugin = { path = "crates/nxrt-memory-testplugin" }
 nxrt-ort-testkit = { path = "crates/nxrt-ort-testkit" }
 
 # External
-# Production tokenizer, grammar adapter and matcher use one private source/type
-# authority. Registry aliases used by tests remain independent canonical oracles.
+# Standard HF inference uses upstream 1.x. The extended models and bounded
+# streaming decoder use the maintained tokenizer and matcher programs.
+# The registry 0.23.2 aliases in tests are independent canonical oracles.
 hf-tokenizers = { package = "tokenizers", version = "1.0.0", default-features = false, features = [
     "convert", "serialize", "regex", "normalizers", "bpe", "unigram", "wordpiece", "wordlevel", "unicode-scripts",
 ] }

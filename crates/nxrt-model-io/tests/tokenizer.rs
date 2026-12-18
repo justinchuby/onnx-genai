@@ -89,3 +89,39 @@ fn sparse_and_incomplete_fallback_programs_retain_their_declared_ids() {
         assert_eq!(tokenizer.decode(&[z]).unwrap(), "z");
     }
 }
+
+#[test]
+fn legacy_byte_level_wordlevel_retains_pre_tokenization() {
+    let doc = serde_json::json!({
+        "version":"1.0",
+        "pre_tokenizer":{"type":"ByteLevel","add_prefix_space":true,"trim_offsets":true,"use_regex":true},
+        "model":{"type":"WordLevel","unk_token":"[UNK]","vocab":{"[UNK]":0,"Ġword":1}}
+    });
+    let tokenizer = Tokenizer::from_json_bytes(
+        &serde_json::to_vec(&doc).unwrap(),
+        "legacy ByteLevel WordLevel",
+    )
+    .unwrap();
+    assert!(!tokenizer.inner().uses_upstream_encoder());
+    assert_eq!(tokenizer.encode("word").unwrap(), [1]);
+}
+
+#[test]
+fn canonical_decoder_sequence_round_trips_without_legacy_fields() {
+    let mut doc: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../tests/fixtures/tiny-llm/tokenizer.json"
+    ))
+    .unwrap();
+    hf_tokenizers::canonicalize_value(&mut doc).unwrap();
+    doc["decoder"] = serde_json::json!({"type":"Sequence","decoders":[
+        {"type":"ByteLevel"},
+        {"type":"Replace","pattern":{"Regex":{"pattern":"h+","syntax":"fancy_regex"}},"content":"H"}
+    ]});
+    let model = Tokenizer::from_json_bytes(&serde_json::to_vec(&doc).unwrap(), "canonical decoder")
+        .unwrap();
+    assert!(model.inner().uses_upstream_encoder());
+    let hello = model.token_id("hello").unwrap();
+    assert_eq!(model.decode(&[hello]).unwrap(), "Hello");
+    let exported = serde_json::to_value(model.inner()).unwrap();
+    assert_eq!(exported["decoder"], doc["decoder"]);
+}

@@ -27,6 +27,9 @@ fn upstream_matches_runtime_on_pinned_hugging_face_tokenizers() -> anyhow::Resul
             "{file}"
         );
         let upstream = hf_tokenizers::from_file(&path).map_err(|e| anyhow::anyhow!("{e}"))?;
+        let canonical = hf_tokenizers::to_json(&upstream).map_err(|e| anyhow::anyhow!("{e}"))?;
+        let current = nxrt_model_io::Tokenizer::from_json_bytes(canonical.as_bytes(), file)?;
+        assert!(current.inner().uses_upstream_encoder(), "{file} canonical");
         let inventory = TokenIdInventory::from_ids(upstream.get_vocab(true).map(|(_, id)| id));
         assert_eq!(&inventory, runtime.token_id_inventory(), "{file}");
         for text in [
@@ -43,6 +46,16 @@ fn upstream_matches_runtime_on_pinned_hugging_face_tokenizers() -> anyhow::Resul
                 restored.encode_with_options(text, Default::default())?,
                 ids,
                 "{file} {text:?}"
+            );
+            assert_eq!(
+                current.encode_with_options(text, Default::default())?,
+                ids,
+                "{file} {text:?} canonical"
+            );
+            assert_eq!(
+                current.decode_with_special_tokens(&ids)?,
+                runtime.decode_with_special_tokens(&ids)?,
+                "{file} {text:?} canonical decode"
             );
             let added = runtime.encode_with_options(
                 text,

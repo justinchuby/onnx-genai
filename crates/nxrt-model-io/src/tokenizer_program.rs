@@ -93,7 +93,9 @@ fn extended_stage(stage: &Value, raw_grammar: bool) -> bool {
                 stage["behavior"] != "Isolated"
                     || stage["invert"] != false
                     || !matches!(
-                        regex.as_str(),
+                        // Legacy documents store a string. The 2.0 format
+                        // wraps it with the syntax in a pattern object.
+                        regex.as_str().or_else(|| regex["pattern"].as_str()),
                         Some(GPT2 | CL100K | O200K | TEKKEN | KIMI_K2)
                     )
             })
@@ -180,6 +182,34 @@ impl Encoding {
     }
 }
 
+// The 2.0 wire format separates the ByteLevel decoder from the
+// pre-tokenizer. The shared streaming decoder still has the combined shape.
+// Only adapt the decoder view, leaving the document used for export intact.
+fn adapt_decoder(stage: &mut Value) -> tokenizers::Result<()> {
+    match stage["type"].as_str() {
+        Some("ByteLevel") => {
+            stage["add_prefix_space"] = Value::Bool(false);
+            stage["trim_offsets"] = Value::Bool(false);
+        }
+        Some("Replace") if stage["pattern"]["Regex"].is_object() => {
+            let regex = &mut stage["pattern"]["Regex"];
+            if regex["syntax"] != "fancy_regex" {
+                return Err("tokenizer.decoder Replace needs fancy_regex syntax for bounded matching; export a compatible pattern or use a literal String".into());
+            }
+            *regex = regex["pattern"].take();
+        }
+        Some("Sequence") => {
+            if let Some(children) = stage["decoders"].as_array_mut() {
+                for child in children {
+                    adapt_decoder(child)?;
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 impl TokenizerProgram {
     pub fn from_bytes(bytes: impl AsRef<[u8]>) -> tokenizers::Result<Self> {
         let source = bytes.as_ref();
@@ -190,7 +220,11 @@ impl TokenizerProgram {
         }
         // Load the decoder exactly once. Streaming, whole-output decoding and
         // regex limits must see the same Replace program, including empty literals.
-        let decoder: Option<DecoderWrapper> = serde_json::from_value(doc["decoder"].clone())?;
+        let mut decoder = doc["decoder"].clone();
+        if doc["version"] == "2.0" {
+            adapt_decoder(&mut decoder)?;
+        }
+        let decoder: Option<DecoderWrapper> = serde_json::from_value(decoder)?;
         let facts = byte_decoder_info(decoder.as_ref());
         // Only byte grammars need a prefix-free encoder. A plain Metaspace
         // tokenizer can keep the upstream immutable prefix stage.
@@ -205,7 +239,23 @@ impl TokenizerProgram {
         let mut input = doc.clone();
         input["model"] = model;
         input["decoder"] = Value::Null;
-        hf_tokenizers::canonicalize_value(&mut input)?;
+        use hf_tokenizers::ConvertError;
+        match hf_tokenizers::canonicalize_value(&mut input) {
+            Ok(()) => {}
+            // These are valid legacy pipelines that cannot be lowered to
+            // the 1.x packed layout. Other errors still reject the document.
+            Err(
+                ConvertError::ByteLevelOnNonBpeModel { .. }
+                | ConvertError::ByteLevelNotLast { .. }
+                | ConvertError::ByteLevelAddPrefixSpace
+                | ConvertError::MetaspaceDropWhitespaceNoSplit
+                | ConvertError::MetaspaceDropWhitespaceScheme { .. },
+            ) => {
+                drop(input);
+                return Self::extended(source);
+            }
+            Err(error) => return Err(error.into()),
+        }
         if input["model"]["byte_level"] == true
             && input["model"]["vocab"].as_object().is_some_and(|tokens| {
                 tokens.keys().any(|text| {

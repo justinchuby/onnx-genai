@@ -1104,7 +1104,16 @@ engine/server all-target Clippy passes.
 Native-feature validation also passes all seven processor and six cursor cases,
 plus strict native-engine all-target Clippy.
 
-### Dependency refresh for integration
+### Tokenizer program ownership
+
+`nxrt-model-io` loads one encoder per model. Standard Hugging Face programs
+use tokenizers 1.x. The grammar adapter shares that encoder and its original
+token IDs. Programs requiring a mutable prefix policy for byte grammars,
+sparse or aliased IDs, GGUF-specific tokenization, or bounded regex execution
+keep the extended implementation. Whole-output and streaming decode use
+the same decoder stages, including literal empty replacements.
+
+### Historical dependency refresh for integration
 
 Upgrade llguidance, toktrie and toktrie_hf_tokenizers to 1.9.1 and workspace
 runtime tokenizers to 0.23.2. The published grammar adapter still requires
