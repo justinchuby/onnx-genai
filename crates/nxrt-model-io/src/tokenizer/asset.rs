@@ -528,6 +528,38 @@ mod tests {
     }
 
     #[test]
+    fn wordpiece_normalization_bounds_candidate_work_and_recovers() {
+        use fancy_regex::budget::{BudgetError, ExecutionBudget};
+        let tokenizer = wordpiece_fixture(&["[UNK]", "▁a", "a", &"b".repeat(1024)], 0)
+            .unwrap()
+            .tokenizer;
+        let large_word = "a".repeat(65536);
+        let err = tokenizer.encode(&large_word).unwrap_err();
+        assert!(err.to_string().contains("candidate bytes"), "{err}");
+        let budget = ExecutionBudget::accounting(
+            1 << 20,
+            1 << 26,
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        );
+        let err = {
+            let _guard = budget.enter();
+            tokenizer
+                .inner()
+                .encode(&"a".repeat(8192), false)
+                .err()
+                .expect("candidate scans must obey the entered budget")
+        };
+        assert!(
+            matches!(
+                err.downcast_ref::<fancy_regex::Error>(),
+                Some(fancy_regex::Error::Budget(BudgetError::WorkExceeded { .. }))
+            ),
+            "{err}"
+        );
+        assert_eq!(tokenizer.encode("aaa").unwrap(), [1, 2, 2]);
+    }
+
+    #[test]
     fn wordpiece_normalization_preserves_distinct_spellings() {
         for tokens in [["▁##a", "a"], ["a", "▁##a"]] {
             let prepared = wordpiece_fixture(&tokens, 0).unwrap();
@@ -538,6 +570,10 @@ mod tests {
                 );
             }
         }
+        let err = wordpiece_fixture(&["[UNK]", "▁a", "▁a"], 0).unwrap_err();
+        assert!(err.to_string().contains("IDs 1 and 2"), "{err}");
+        let err = wordpiece_fixture(&["[UNK]", "▁a"], 9).unwrap_err();
+        assert!(err.to_string().contains("unknown_token_id"), "{err}");
         let err = wordpiece_fixture(&["a", "a", "▁b"], 0).unwrap_err();
         assert!(err.to_string().contains("unknown_token_id 0"), "{err}");
     }

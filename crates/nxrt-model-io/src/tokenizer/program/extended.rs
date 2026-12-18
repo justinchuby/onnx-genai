@@ -345,6 +345,9 @@ impl Extended {
                 self.normalized
                     .split(&text, parse, &self.added, out, |segment, at_start, out| {
                         for word in self.splits.split(segment, first && at_start, self.raw)? {
+                            if let Some(events) = &self.wordpiece_events {
+                                events.admit_word(word.len())?;
+                            }
                             self.model.encode(&word, out)?;
                         }
                         Ok(())

@@ -10,6 +10,22 @@ pub(crate) struct WordPieceEvents {
 }
 
 impl WordPieceEvents {
+    pub(crate) fn admit_word(&self, bytes: usize) -> tokenizers::Result<()> {
+        // tk-encode copies up to the longest piece into a candidate buffer
+        // for each match. Each match consumes at least one byte. Limit one
+        // uninterrupted call even when there is no request budget.
+        const MAX_CANDIDATE_BYTES_PER_WORD: usize = 64 * 1024 * 1024;
+        let candidates = bytes.saturating_mul(bytes.min(self.bounds.maximum));
+        fancy_regex::budget::charge_external_work(candidates)?;
+        if candidates > MAX_CANDIDATE_BYTES_PER_WORD {
+            return Err(format!(
+                "GGUF WordPiece word of {bytes} bytes with maximum piece length {} can require {candidates} candidate bytes, exceeding {MAX_CANDIDATE_BYTES_PER_WORD}; shorten the uninterrupted word or check the vocabulary for oversized pieces",
+                self.bounds.maximum
+            ).into());
+        }
+        Ok(())
+    }
+
     pub(crate) fn validate_model(model: &serde_json::Value) -> Result<(), String> {
         if model["type"] != "WordPiece" || model["continuing_subword_prefix"] != "" {
             return Err("GGUF WordPiece requires an empty continuing_subword_prefix because only word starts carry a marker; restore the original GGUF vocabulary".into());

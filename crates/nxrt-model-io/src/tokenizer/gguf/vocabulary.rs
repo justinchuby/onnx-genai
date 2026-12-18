@@ -969,9 +969,7 @@ fn load_wordpiece(facts: &Facts<'_>, origin: &str) -> Result<super::LoadedGgufTo
     let primary_eos_token_id = resolved.primary_eos_token_id;
     let types = resolved.kinds;
     let token_facts = resolved.facts;
-    let unk_id = attributes::numeric_id_value(facts.get("tokenizer.ggml.unknown_token_id"))
-        .and_then(|id| usize::try_from(id).ok())
-        .filter(|&id| id < count)
+    let unk_id = attributes::optional_id(facts, "tokenizer.ggml.unknown_token_id", count)?
         .or_else(|| tokens.iter().position(|t| t.as_ref() == "[UNK]"))
         .ok_or_else(|| {
             error(
@@ -986,15 +984,13 @@ fn load_wordpiece(facts: &Facts<'_>, origin: &str) -> Result<super::LoadedGgufTo
         k == crate::TokenEventKind::Normal && t.starts_with('▁') && t.len() > '▁'.len_utf8()
     });
     let unk_token = tokens[unk_id].as_ref();
-    let vocab: BTreeMap<String, usize> = tokens
-        .iter()
-        .enumerate()
-        .map(|(id, token)| (token.as_ref().to_owned(), id))
-        .collect();
-    if vocab.get(unk_token) != Some(&unk_id) {
-        return Err(error(format!(
-            "GGUF WordPiece unknown_token_id {unk_id} is shadowed by another entry for {unk_token:?}; provide a distinct unknown-token spelling"
-        )));
+    let mut vocab = BTreeMap::new();
+    for (id, token) in tokens.iter().enumerate() {
+        if let Some(first) = vocab.insert(token.as_ref().to_owned(), id) {
+            return Err(error(format!(
+                "GGUF WordPiece token IDs {first} and {id} have the same spelling (unknown_token_id {unk_id}); provide a unique spelling for each vocabulary row"
+            )));
+        }
     }
     // GGUF WordPiece defaults to lowercasing. Accent stripping follows
     // that setting unless the file supplies its own explicit policy.
