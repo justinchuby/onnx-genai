@@ -322,16 +322,24 @@ fn admits_source_port(graph: &Graph, id: ValueId) -> bool {
         )
 }
 
-fn packed_half_boundary_is_word_aligned(graph: &Graph) -> bool {
-    graph.inputs().iter().chain(graph.outputs()).all(|&id| {
-        let value = graph.value(id);
-        !matches!(value.dtype(), DataType::Float16 | DataType::BFloat16)
-            || value.tensor_shape().is_some_and(|shape| {
-                shape
-                    .iter()
-                    .any(|dim| dim.as_static().is_some_and(|extent| extent % 2 == 0))
-            })
-    })
+fn has_half_word_padding(dtype: DataType, bytes: usize) -> bool {
+    matches!(dtype, DataType::Float16 | DataType::BFloat16) && bytes % 4 == 2
+}
+
+fn widened_f16(graph: &Graph, id: ValueId) -> bool {
+    let Some(producer) = graph.value(id).producer().map(|id| graph.node(id)) else {
+        return false;
+    };
+    let [Some(input)] = producer.inputs() else {
+        return false;
+    };
+    producer.overload.is_empty()
+        && !producer.has_runtime_artifact()
+        && graph.value(*input).dtype() == DataType::Float16
+        && graph
+            .effective_opset(producer)
+            .and_then(|opset| crate::cast::cast_target(producer, opset))
+            == Some(DataType::Float32)
 }
 
 fn is_graph_float_matmul(graph: &Graph, node: &Node) -> bool {
@@ -7119,6 +7127,13 @@ fn bind_value(
             .flat_map(|&byte| i32::from(byte != 0).to_le_bytes())
             .collect();
         builder.constant(descriptor, &words)?
+    } else if has_half_word_padding(data.dtype, data.data.len())
+        && data.checked_expected_bytes() == Some(data.data.len())
+        && descriptor.bytes == data.data.len() + 2
+    {
+        let mut words = data.data.to_vec();
+        words.extend([0, 0]);
+        builder.constant(descriptor, &words)?
     } else {
         builder.constant(descriptor, &data.data)?
     };
@@ -7235,12 +7250,11 @@ pub(super) fn tensor(graph: &Graph, id: ValueId) -> Result<Tensor> {
         }
         DataType::BFloat16 | DataType::Float16 if cfg!(target_endian = "little") => {
             let words = nxrt_ir::checked_numel(&shape)
-                .filter(|&elements| elements % 2 == 0)
-                .map(|elements| elements / 2)
+                .map(|elements| elements.div_ceil(2))
                 .and_then(|words| crate::bhwc(&[words]))
                 .ok_or_else(|| {
                     invalid(format!(
-                        "half-weight value {id:?} requires word-aligned GPU storage"
+                        "half-weight value {id:?} exceeds packed GPU word capacity"
                     ))
                 })?;
             Tensor::new(words, Scalar::I32)
@@ -10158,6 +10172,7 @@ fn emit(
                 && a_sh[3] % 32 == 0
                 && b_sh[3] >= 32
                 && b_sh[3] % 4 == 0
+                && node.input_values().all(|id| widened_f16(graph, id))
                 && builder.supports_tensor_ops()?
                 && builder.supports_x_workgroup(128)?
             {
@@ -10560,11 +10575,6 @@ pub(crate) fn prepare_partition(
             let mut concrete = graph.clone();
             infer_shapes(&mut concrete)?;
             return prepare_concrete(api, &concrete, chunk_limit, row_compiler.as_ref());
-        }
-        if !packed_half_boundary_is_word_aligned(graph) {
-            return Err(invalid(
-                "symbolic whole graph cannot guarantee full words at its FP16/BF16 boundary; use the typed kernels for shapes that may have an odd element count",
-            ));
         }
         let host_alias_pairs = if api.borrow_host_buffer.is_some() {
             discover_host_alias_pairs(graph)
@@ -12483,6 +12493,7 @@ impl Kernel for SymbolicGraph {
         for &(in_slot, out_slot, _) in &self.host_alias_pairs {
             if let (Some(inp), Some(out)) = (inputs.get(in_slot), outputs.get_mut(out_slot))
                 && out.byte_size() >= MIN_EXTERNAL_PORT_BYTES
+                && !has_half_word_padding(out.dtype, out.byte_size())
                 && inp.byte_size() == out.byte_size()
                 && std::ptr::eq(inp.data_ptr::<u8>(), out.data_ptr_mut::<u8>())
                 && crate::shared_tensor::is_scratch_output(out)
@@ -12831,14 +12842,51 @@ fn prepare_graph_kernel(
         compile_aliased,
         row_compiler,
     )?;
+    let padded_inputs: Vec<_> = input_shapes
+        .iter()
+        .zip(&input_bytes)
+        .map(|((dtype, _), &bytes)| has_half_word_padding(*dtype, bytes))
+        .collect();
+    for (port, (slot, range)) in bindings.iter().enumerate() {
+        if row_bindings
+            .iter()
+            .any(|plan| port == plan.first_port || port == plan.first_port + 1)
+        {
+            continue;
+        }
+
+        let bytes = input_bytes[*slot];
+        if range.end > bytes
+            && !(padded_inputs[*slot]
+                && range.start == 0
+                && range.end.checked_sub(bytes) == Some(2))
+        {
+            return Err(invalid(format!(
+                "whole graph input {slot} has {bytes} host bytes but needs wire range {range:?}; choose a compatible graph input layout"
+            )));
+        }
+    }
+    for (&slot, port) in active_outputs.iter().zip(&executable.outputs) {
+        let bytes = output_bytes[slot];
+        if port.bytes != bytes
+            && !(has_half_word_padding(output_shapes[slot].0, bytes)
+                && port.bytes.checked_sub(bytes) == Some(2))
+        {
+            return Err(invalid(format!(
+                "whole graph output {slot} has {bytes} host bytes but needs {} wire bytes; choose a compatible graph output layout",
+                port.bytes
+            )));
+        }
+    }
     let import_host = capabilities & u64::from(ffi::NXRT_DRIFT_FFI_IMPORT_HOST) != 0;
     let mapped_slots = if import_host {
         mapped_weight_slots(compile_target)
             .into_iter()
             .filter(|slot| {
-                bindings
-                    .binary_search_by_key(slot, |(bound, _)| *bound)
-                    .is_ok()
+                !padded_inputs[*slot]
+                    && bindings
+                        .binary_search_by_key(slot, |(bound, _)| *bound)
+                        .is_ok()
             })
             .collect()
     } else {
@@ -12928,6 +12976,7 @@ fn prepare_graph_kernel(
     Ok(GraphKernel {
         input_shapes,
         input_bytes,
+        padded_inputs,
         output_shapes,
         output_bytes,
         active_outputs,
@@ -12982,6 +13031,7 @@ enum StateKind {
 struct GraphKernel {
     input_shapes: Vec<(DataType, Vec<usize>)>,
     input_bytes: Vec<usize>,
+    padded_inputs: Vec<bool>,
     output_shapes: Vec<(DataType, Vec<usize>)>,
     output_bytes: Vec<usize>,
     active_outputs: Vec<usize>,
@@ -13254,6 +13304,7 @@ impl Kernel for GraphKernel {
                 if !can_borrow_host
                     || imported.is_some()
                     || input.byte_size() == 0
+                    || self.padded_inputs[slot]
                     || self.is_compact_bank[slot]
                     || self
                         .bindings
@@ -13295,18 +13346,22 @@ impl Kernel for GraphKernel {
                 input_allocations += 1;
             }
             let buffer = staging.as_mut().expect("staging buffer was allocated");
-            // SAFETY: the compiled subrange is within the validated dense host input.
             let bytes = if let Some(prepared) = compact_inputs.get(&port) {
                 prepared
             } else {
+                let end = range.end.min(self.input_bytes[*slot]);
+                // SAFETY: compilation validated the host range. Its only
+                // permitted overrun is the internal half-word padding.
                 unsafe {
                     std::slice::from_raw_parts(
                         inputs[*slot].data_ptr::<u8>().add(range.start),
-                        size,
+                        end - range.start,
                     )
                 }
             };
-            buffer.host_bytes()?.copy_from_slice(bytes);
+            let (data, padding) = buffer.host_bytes()?.split_at_mut(bytes.len());
+            data.copy_from_slice(bytes);
+            padding.fill(0);
         }
         let input_spans = self
             .bindings
@@ -13337,7 +13392,7 @@ impl Kernel for GraphKernel {
         }
         // Ordinary outputs of checked graphs publish only after the device
         // status is valid. Explicit owner scratch is discardable on failure.
-        let direct = if device.can_borrow_host() {
+        let mut direct = if device.can_borrow_host() {
             if !self.index_status.checked && self.state_pairs.is_empty() {
                 vec![true; active_count]
             } else {
@@ -13350,6 +13405,13 @@ impl Kernel for GraphKernel {
         } else {
             vec![false; active_count]
         };
+        for ((direct, &outer), port) in direct
+            .iter_mut()
+            .zip(&self.active_outputs)
+            .zip(&executable.outputs)
+        {
+            *direct &= self.output_bytes[outer] == port.bytes;
+        }
         let mut active_exec_slot = vec![None; outputs.len()];
         for (exec_slot, &outer_slot) in self.active_outputs.iter().enumerate() {
             active_exec_slot[outer_slot] = Some(exec_slot);
@@ -13429,13 +13491,12 @@ impl Kernel for GraphKernel {
                 continue;
             }
             copied_output_bytes += output.byte_size();
-            let src = bound_outputs[exec_slot]
+            let src = &bound_outputs[exec_slot]
                 .as_mut()
                 .expect("output staging was allocated")
-                .host_bytes()?;
-            // SAFETY: validation established a live, writable dense host output
-            // of `output.byte_size() == src.len()` bytes disjoint from `src`;
-            // raw-pointer copy is sound on uninitialized HostAllocator outputs.
+                .host_bytes()?[..self.output_bytes[outer_slot]];
+            // SAFETY: the validated host destination is disjoint from staging
+            // and covers exactly these logical bytes, excluding wire padding.
             unsafe {
                 std::ptr::copy_nonoverlapping(src.as_ptr(), output.data_ptr_mut::<u8>(), src.len());
             }
@@ -13817,4 +13878,58 @@ fn whole_graph_only_admits_narrow_matmul_when_its_result_is_shape_metadata() {
     assert!(admits_source(&graph));
     graph.add_output(product);
     assert!(!admits_source(&graph));
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires the native Drift Metal backend"]
+fn metal_symbolic_graph_stages_half_word_tails_without_writing_past_output() -> anyhow::Result<()> {
+    use nxrt_ep_api::{DevicePtr, DevicePtrMut};
+    use nxrt_ir::{Attribute, DeviceId, Dim};
+
+    let path = std::env::var_os(crate::BACKEND_PATH)
+        .ok_or_else(|| anyhow::anyhow!("select the native Drift Metal backend"))?;
+    let backend = crate::Backend::load(std::path::Path::new(&path))?;
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 18);
+    let rows = Dim::Symbolic(graph.intern_symbol("rows"));
+    let shape = vec![rows, Dim::Static(3)];
+    let x = graph.create_value(DataType::BFloat16, shape.clone());
+    let wide = graph.create_value(DataType::Float32, shape.clone());
+    let y = graph.create_value(DataType::BFloat16, shape);
+    graph.set_inputs(vec![x]);
+    graph.set_outputs(vec![y]);
+    for (input, output, dtype) in [(x, wide, DataType::Float32), (wide, y, DataType::BFloat16)] {
+        let mut node = Node::new(NodeId(0), "Cast", vec![Some(input)], vec![output]);
+        node.attributes
+            .insert("to".into(), Attribute::Int(i64::from(dtype.to_onnx())));
+        graph.insert_node(node);
+    }
+    let kernel = prepare(backend.primitive_api.clone(), &graph)?;
+    let input = [65_536., -3., 0.5, 7., 0., 4.].map(|x| half::bf16::from_f32(x).to_bits());
+    let cpu = DeviceId::cpu();
+    for rows in [1, 2, 1] {
+        let shape = [rows, 3];
+        let len = rows * 3;
+        let mut output = [0xdead_u16; 7];
+        kernel.execute(
+            &[TensorView::new(
+                DevicePtr(input[..len].as_ptr().cast()),
+                DataType::BFloat16,
+                &shape,
+                &[3, 1],
+                cpu,
+            )],
+            &mut [TensorMut::new(
+                DevicePtrMut(output[..len].as_mut_ptr().cast()),
+                DataType::BFloat16,
+                &shape,
+                &[3, 1],
+                cpu,
+            )],
+        )?;
+        assert_eq!(&output[..len], &input[..len]);
+        assert!(output[len..].iter().all(|&lane| lane == 0xdead));
+    }
+    Ok(())
 }

@@ -3572,6 +3572,15 @@ fn check_fused_matmul(
         &[],
         &[1.1328125],
     )?;
+    check(
+        DataType::BFloat16,
+        [&[32, 64], &[64, 32], &[32, 32]],
+        &[65_536.; 32 * 64],
+        &[1.; 64 * 32],
+        0.5,
+        &[],
+        &[2_097_152.; 32 * 32],
+    )?;
     println!(
         "PASS: strict FusedMatMul batch relocation, broadcasting, narrow alpha and empty shapes"
     );
