@@ -1601,13 +1601,11 @@ pub(super) fn infer_shapes(
         }
 
         ShapeInference::MatMul => {
-            if inputs.len() < 2 {
+            let [left, right, ..] = inputs else {
                 return Err(format!("MatMul: expected ≥2 inputs, got {}", inputs.len()));
-            }
-            let a = inputs[0].shape;
-            let b = inputs[1].shape;
-            let shape = matmul_output_shape(a, b)?;
-            Ok(vec![shape])
+            };
+            let geometry = nxrt_ir::matmul::Geometry::new(left.shape, right.shape)?;
+            Ok(vec![geometry.output_shape()])
         }
 
         ShapeInference::MatMulNBits { n } => {
@@ -2558,48 +2556,6 @@ pub(super) fn normalise_axis(axis: i64, rank: usize) -> Result<usize, String> {
         Err(format!("axis {axis} out of range for rank {rank}"))
     } else {
         Ok(a as usize)
-    }
-}
-
-/// Output shape for a MatMul-family op.
-pub(super) fn matmul_output_shape(a: &[usize], b: &[usize]) -> Result<Vec<usize>, String> {
-    match (a.len(), b.len()) {
-        (0, _) | (_, 0) => Err("MatMul: 0-D inputs are not supported".into()),
-        (1, 1) => {
-            // dot product → scalar
-            Ok(vec![])
-        }
-        (1, 2) => {
-            // [K] × [K, N] → [N]
-            Ok(vec![b[1]])
-        }
-        (2, 1) => {
-            // [M, K] × [K] → [M]
-            Ok(vec![a[0]])
-        }
-        (ra, rb) => {
-            // Batch MatMul: broadcast all but last two dims.
-            let batch_a = &a[..ra - 2];
-            let batch_b = &b[..rb - 2];
-            let m = a[ra - 2];
-            let n = b[rb - 1];
-            // Broadcast batch dims.
-            let max_batch = batch_a.len().max(batch_b.len());
-            let a_padded = std::iter::repeat_n(1usize, max_batch - batch_a.len())
-                .chain(batch_a.iter().copied());
-            let b_padded = std::iter::repeat_n(1usize, max_batch - batch_b.len())
-                .chain(batch_b.iter().copied());
-            let mut batch_out: Vec<usize> = Vec::with_capacity(max_batch);
-            for (x, y) in a_padded.zip(b_padded) {
-                if x != y && x != 1 && y != 1 {
-                    return Err(format!("MatMul: incompatible batch dims: {a:?} vs {b:?}"));
-                }
-                batch_out.push(x.max(y));
-            }
-            batch_out.push(m);
-            batch_out.push(n);
-            Ok(batch_out)
-        }
     }
 }
 

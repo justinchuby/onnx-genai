@@ -3550,19 +3550,243 @@ fn check_fused_matmul(
             &[],
         )?;
     }
-    // The unscaled product would overflow FP16. The scale applies to the FP32 accumulator.
+    // The unscaled product overflows FP16. The FP16-rounded scale applies
+    // to the FP32 accumulator before the output is rounded.
     check(
         DataType::Float16,
         [&[1, 1], &[1, 1], &[1, 1]],
         &[49984.],
         &[2.],
-        0.5,
+        0.50024,
         &[],
         &[49984.],
+    )?;
+    // The BF16 unscaled product is at a tie; rounding it before scaling
+    // changes the final BF16 result even when neither value overflows.
+    check(
+        DataType::BFloat16,
+        [&[1, 1], &[1, 1], &[1, 1]],
+        &[1.0078125],
+        &[1.5],
+        0.75,
+        &[],
+        &[1.1328125],
+    )?;
+    check(
+        DataType::BFloat16,
+        [&[32, 64], &[64, 32], &[32, 32]],
+        &[65_536.; 32 * 64],
+        &[1.; 64 * 32],
+        0.5,
+        &[],
+        &[2_097_152.; 32 * 32],
     )?;
     println!(
         "PASS: strict FusedMatMul batch relocation, broadcasting, narrow alpha and empty shapes"
     );
+    Ok(())
+}
+
+fn check_symbolic_narrow_fused_matmul(
+    build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
+) -> anyhow::Result<()> {
+    use nxrt_ir::Dim::{Static, Symbolic};
+    for dtype in [DataType::Float16, DataType::BFloat16] {
+        let encode = |data: &[f32]| {
+            data.iter()
+                .flat_map(|&x| {
+                    if dtype == DataType::Float16 {
+                        half::f16::from_f32(x).to_le_bytes()
+                    } else {
+                        half::bf16::from_f32(x).to_le_bytes()
+                    }
+                })
+                .collect::<Vec<_>>()
+        };
+        for (alpha, rows, columns) in [(1.0, 2, 4), (0.50024, 2, 4), (0.50024, 1, 1)] {
+            let (rhs, expected): (&[f32], &[f32]) = if columns == 4 {
+                (
+                    &[1., 0., 0., 1., 0., 1., 0., 1., 0., 0., 1., 1.],
+                    &[1., 2., 3., 6., 4., 5., 6., 15.],
+                )
+            } else {
+                (&[1., 1., 1.], &[6.])
+            };
+            let rhs = Tensor::from_raw(dtype, vec![3, columns], &encode(rhs))?;
+            let mut graph = Graph::new();
+            graph.set_opset_import("com.microsoft", 1);
+            let batch = Symbolic(graph.intern_symbol("batch"));
+            let a = graph.create_named_value("a", dtype, vec![batch, Static(rows), Static(3)]);
+            let b = graph.create_named_value("b", dtype, static_shape([3, columns]));
+            let y =
+                graph.create_named_value("y", dtype, vec![batch, Static(rows), Static(columns)]);
+            graph.set_inputs(vec![a, b]);
+            graph.set_outputs(vec![y]);
+            let mut node = Node::new(NodeId(0), "FusedMatMul", vec![Some(a), Some(b)], vec![y]);
+            node.set_domain("com.microsoft");
+            node.attributes
+                .insert("alpha".into(), Attribute::Float(alpha));
+            graph.insert_node(node);
+            let mut session = build(graph)?;
+            let rounded_scale = if alpha == 1.0 { 1.0 } else { 0.5 };
+            let expected = encode(
+                &expected
+                    .iter()
+                    .map(|x| x * rounded_scale)
+                    .collect::<Vec<_>>(),
+            );
+            let input = encode(&[1., 2., 3., 4., 5., 6.][..rows * 3]);
+            for batch in [1, 0, 2, 1] {
+                let a = Tensor::from_raw(dtype, vec![batch, rows, 3], &input.repeat(batch))?;
+                let output = session.run(&[("a", &a), ("b", &rhs)]).with_context(|| {
+                    format!(
+                        "symbolic {dtype:?} MatMul, alpha={alpha}, [{batch}, {rows}, {columns}]"
+                    )
+                })?;
+                assert_eq!(output[0].shape, [batch, rows, columns]);
+                assert_eq!(output[0].dtype, dtype);
+                assert_eq!(output[0].as_bytes(), expected.repeat(batch));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_symbolic_scaled_matrix_layout(
+    build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
+) -> anyhow::Result<()> {
+    use nxrt_ir::Dim::{Static, Symbolic};
+    let dtype = DataType::BFloat16;
+    let encode = |data: &mut dyn Iterator<Item = f32>| {
+        data.flat_map(|x| half::bf16::from_f32(x).to_le_bytes())
+            .collect::<Vec<_>>()
+    };
+    for transposed in [true, false] {
+        let mut graph = Graph::new();
+        graph.set_opset_import("com.microsoft", 1);
+        let variable = Symbolic(graph.intern_symbol("batch"));
+        let (a_shape, b_shape, y_shape, a_dims, b_dims, y_dims) = if transposed {
+            (
+                [variable, Static(3), Static(1)],
+                [Static(1), Static(1), Static(1)],
+                [Static(3), variable, Static(1)],
+                [3, 3, 1],
+                [1, 1, 1],
+                [3, 3, 1],
+            )
+        } else {
+            (
+                [Static(1), Static(1024), Static(1024)],
+                [variable, Static(1024), Static(1)],
+                [variable, Static(1024), Static(1)],
+                [1, 1024, 1024],
+                [18, 1024, 1],
+                [18, 1024, 1],
+            )
+        };
+        let [a, b, y] = ["a", "b", "y"]
+            .into_iter()
+            .zip([a_shape, b_shape, y_shape])
+            .map(|(name, shape)| graph.create_named_value(name, dtype, shape.to_vec()))
+            .collect::<Vec<_>>()
+            .try_into()
+            .expect("three matrix ports");
+        graph.set_inputs(vec![a, b]);
+        graph.set_outputs(vec![y]);
+        let mut node = Node::new(NodeId(0), "FusedMatMul", vec![Some(a), Some(b)], vec![y]);
+        node.set_domain("com.microsoft");
+        node.attributes
+            .insert("alpha".into(), Attribute::Float(0.5));
+        if transposed {
+            node.attributes
+                .insert("transBatchA".into(), Attribute::Int(1));
+        }
+        graph.insert_node(node);
+        let a = Tensor::from_raw(
+            dtype,
+            a_dims.to_vec(),
+            &encode(
+                &mut (0..a_dims.iter().product::<usize>())
+                    .map(|i| if transposed { (i + 1) as f32 } else { 1. }),
+            ),
+        )?;
+        let b = Tensor::from_raw(
+            dtype,
+            b_dims.to_vec(),
+            &encode(&mut (0..b_dims.iter().product::<usize>()).map(|i| {
+                if transposed {
+                    2.
+                } else {
+                    (1 + i / 1024) as f32
+                }
+            })),
+        )?;
+        let expected = if transposed {
+            encode(&mut [1., 4., 7., 2., 5., 8., 3., 6., 9.].into_iter())
+        } else {
+            encode(&mut (0..18).flat_map(|b| std::iter::repeat_n((b + 1) as f32 * 512., 1024)))
+        };
+        let result = build(graph)?
+            .run(&[("a", &a), ("b", &b)])
+            .with_context(|| format!("symbolic scaled MatMul layout (transposed={transposed})"))?;
+        assert_eq!(result[0].shape, y_dims);
+        assert_eq!(result[0].dtype, dtype);
+        assert!(
+            result[0].as_bytes() == expected,
+            "wrong scaled output (transposed={transposed})"
+        );
+    }
+    Ok(())
+}
+
+fn check_empty_contraction_and_packed_view(
+    build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
+) -> anyhow::Result<()> {
+    use nxrt_ir::Dim::{Static, Symbolic};
+    for dynamic in [false, true] {
+        let mut graph = Graph::new();
+        graph.set_opset_import("", 18);
+        let k = if dynamic {
+            Symbolic(graph.intern_symbol("contraction"))
+        } else {
+            Static(0)
+        };
+        let a = graph.create_named_value("a", DataType::Float32, vec![Static(2), k]);
+        let b = graph.create_named_value("b", DataType::Float32, vec![k, Static(3)]);
+        let y = graph.create_named_value("y", DataType::Float32, static_shape([2, 3]));
+        graph.set_inputs(vec![a, b]);
+        graph.set_outputs(vec![y]);
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "MatMul",
+            vec![Some(a), Some(b)],
+            vec![y],
+        ));
+        let mut session = build(graph)?;
+        for &k in if dynamic { &[2, 0, 1][..] } else { &[0][..] } {
+            let a = Tensor::from_f32(&[2, k], &vec![1.; 2 * k])?;
+            let b = Tensor::from_f32(&[k, 3], &vec![1.; k * 3])?;
+            let y = session.run(&[("a", &a), ("b", &b)])?;
+            assert_eq!(y[0].shape, [2, 3]);
+            assert_eq!(y[0].to_vec_f32(), vec![k as f32; 6]);
+        }
+    }
+
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 18);
+    let x = graph.create_named_value("x", DataType::BFloat16, static_shape([1, 3]));
+    let y = graph.create_named_value("y", DataType::BFloat16, static_shape([3, 1]));
+    graph.set_inputs(vec![x]);
+    graph.set_outputs(vec![y]);
+    graph.insert_node(Node::new(NodeId(0), "Transpose", vec![Some(x)], vec![y]));
+    let data: Vec<_> = [1., 2., 3.]
+        .into_iter()
+        .flat_map(|x| half::bf16::from_f32(x).to_le_bytes())
+        .collect();
+    let x = Tensor::from_raw(DataType::BFloat16, vec![1, 3], &data)?;
+    let y = build(graph)?.run(&[("x", &x)])?;
+    assert_eq!(y[0].shape, [3, 1]);
+    assert_eq!(y[0].as_bytes(), data);
     Ok(())
 }
 
@@ -18642,7 +18866,10 @@ fn strict_matrix_admission() -> anyhow::Result<()> {
         assert_eq!(actual[0].shape, [0, 3]);
         assert!(actual[0].as_bytes().is_empty());
     }
-    Ok(())
+    check_fused_matmul(build)?;
+    check_symbolic_narrow_fused_matmul(build)?;
+    check_symbolic_scaled_matrix_layout(build)?;
+    check_empty_contraction_and_packed_view(build)
 }
 
 fn strict_provider(

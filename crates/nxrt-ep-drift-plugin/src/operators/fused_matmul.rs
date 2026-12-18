@@ -1,8 +1,11 @@
-use std::sync::{Arc, Mutex};
+use std::{
+    fmt::Write as _,
+    sync::{Arc, Mutex},
+};
 
-use nxrt_ep_api::{EpError, Kernel, Result, TensorMut, TensorView};
+use nxrt_ep_api::{EpError, Kernel, Result, TensorMetadata, TensorMut, TensorView};
 use nxrt_ir::{
-    Attribute, DataType, Node, Shape,
+    Attribute, DataType, Graph, Node, Shape,
     matmul::{Geometry, fused_operand_axes},
 };
 
@@ -11,14 +14,15 @@ use super::{
     einsum::Mapping,
     lowering_binary::ElementwiseOperation,
     packed_codecs::flat_program,
-    region::builder::{Api, Builder, WordFormat, word_grid},
+    region::builder::{Api, Builder, Value, WordFormat, word_grid},
     word_buffer::{WordInput, with_word_output},
 };
 
 const MAX_ELEMENTS: usize = (i32::MAX - 3) as usize;
+const MAX_BROADCAST_STAGING_BYTES: usize = 64 << 20;
 
 fn failure(detail: impl std::fmt::Display) -> EpError {
-    EpError::KernelFailed(format!("ML Drift FusedMatMul: {detail}"))
+    EpError::KernelFailed(format!("ML Drift matrix product: {detail}"))
 }
 
 pub(super) fn matches(node: &Node, opset: u64) -> bool {
@@ -32,6 +36,12 @@ struct Spec {
 }
 
 impl Spec {
+    const ONNX: Self = Self {
+        transpose: [false; 2],
+        transpose_batch: [false; 2],
+        alpha: 1.0,
+    };
+
     fn parse(node: &Node) -> Result<Self> {
         if !matches!(node.inputs(), [Some(_), Some(_)]) || !matches!(node.outputs(), [Some(_)]) {
             return Err(failure("expected two present inputs and one output"));
@@ -79,16 +89,72 @@ pub(super) fn admit(node: &Node, shapes: &[Shape], dtypes: &[DataType]) -> Resul
     let ([a, b], [left, right]) = (shapes, dtypes) else {
         return Err(failure("expected two input shapes and dtypes"));
     };
-    storage(*left)?;
+    admit_spec(&Spec::parse(node)?, [a, b], [*left, *right])
+}
+
+fn admit_spec(spec: &Spec, [a, b]: [&Shape; 2], [left, right]: [DataType; 2]) -> Result<()> {
+    storage(left)?;
     if left != right {
         return Err(failure("operand dtypes must match"));
     }
-    let spec = Spec::parse(node)?;
     spec.validate_ranks([a.len(), b.len()])?;
     if let (Some(a), Some(b)) = (as_static_shape(a), as_static_shape(b)) {
-        Plan::new(&spec, [&a, &b], *left)?;
+        Plan::new(spec, [&a, &b], left)?;
     }
     Ok(())
+}
+
+pub(super) fn supports_dynamic_fp32(left: &Shape, right: &Shape) -> bool {
+    let [prefix @ .., _, inner] = left.as_slice() else {
+        return false;
+    };
+    let [right_prefix @ .., right_inner, _] = right.as_slice() else {
+        return false;
+    };
+    (prefix == right_prefix
+        || (right_prefix.len() <= prefix.len()
+            && right_prefix.iter().all(|dim| dim.as_static() == Some(1))))
+        && inner == right_inner
+        && inner.as_static().is_some_and(|k| k > 0)
+}
+
+pub(super) fn claims_onnx_matrix_product(graph: &Graph, node: &Node) -> bool {
+    if !node.is_default_domain()
+        || node.op_type != "MatMul"
+        || graph
+            .effective_opset(node)
+            .is_none_or(|version| version < 1)
+        || !node.attributes.is_empty()
+        || !node.overload.is_empty()
+        || node.has_runtime_artifact()
+    {
+        return false;
+    }
+    let ([Some(a), Some(b)], [Some(y)]) = (node.inputs(), node.outputs()) else {
+        return false;
+    };
+    let (a, b, y) = (graph.value(*a), graph.value(*b), graph.value(*y));
+    let dtype = y.dtype();
+    let (Some(left), Some(right)) = (a.tensor_shape(), b.tensor_shape()) else {
+        return false;
+    };
+    if a.dtype() != dtype || b.dtype() != dtype {
+        return false;
+    }
+    if dtype == DataType::Float32 {
+        let primitive = match (as_static_shape(left), as_static_shape(right)) {
+            (Some(left), Some(right)) => {
+                let shapes = [left, right];
+                super::matmul_shape(&shapes).is_some()
+                    || super::matmul::admits_empty_output(&shapes, &[dtype; 2])
+            }
+            _ => supports_dynamic_fp32(left, right),
+        };
+        if primitive {
+            return false;
+        }
+    }
+    admit_spec(&Spec::ONNX, [left, right], [dtype; 2]).is_ok()
 }
 
 fn bounded_product(shape: &[usize]) -> Result<usize> {
@@ -140,6 +206,8 @@ struct Plan {
     input_elements: [i32; 2],
     output_elements: i32,
     matrix: [i32; 4],
+    right_batch: i32,
+    direct_broadcast: bool,
     storage: i32,
     alpha: f32,
     left: Mapping,
@@ -169,6 +237,8 @@ impl Plan {
             input_elements: [0; 2],
             output_elements: 0,
             matrix: [0; 4],
+            right_batch: 0,
+            direct_broadcast: false,
             storage: storage(dtype)?,
             alpha: match dtype {
                 DataType::Float16 => half::f16::from_f32(spec.alpha).to_f32(),
@@ -195,12 +265,27 @@ impl Plan {
         for (index, raw) in raw.into_iter().enumerate() {
             plan.input_elements[index] = bounded_product(raw)? as i32;
         }
-        // The GPU materializes broadcast batches before using its batched matrix kernel.
-        bounded_product(&[batch, g.rows, g.inner])?;
-        bounded_product(&[batch, g.inner, g.columns])?;
+        // The backend can reuse a singleton RHS across all batches. Other
+        // broadcasts require remapping; bound only their extra staging.
+        let right_shape = if g.right_batch.iter().all(|&n| n == 1) {
+            g.right_batch
+        } else {
+            &g.batch
+        };
+        let right_batch = bounded_product(right_shape)?;
+        let expanded_left = batch as u64 * g.rows as u64 * g.inner as u64;
+        let expanded_right = right_batch as u64 * g.inner as u64 * g.columns as u64;
+        // Each actual operand and the output already satisfy the device index
+        // bound. Expanded views need not fit when read through original strides.
+        let extra = expanded_left.saturating_sub(plan.input_elements[0] as u64)
+            + expanded_right.saturating_sub(plan.input_elements[1] as u64);
+        plan.direct_broadcast = extra > (MAX_BROADCAST_STAGING_BYTES / size_of::<f32>()) as u64
+            || expanded_left > MAX_ELEMENTS as u64
+            || expanded_right > MAX_ELEMENTS as u64;
         plan.matrix = [batch, g.rows, g.inner, g.columns].map(|extent| extent as i32);
+        plan.right_batch = right_batch as i32;
         plan.left = mapping(raw[0], &axes[0], &g.batch, [g.rows, g.inner], true);
-        plan.right = mapping(raw[1], &axes[1], &g.batch, [g.inner, g.columns], false);
+        plan.right = mapping(raw[1], &axes[1], right_shape, [g.inner, g.columns], false);
         Ok(plan)
     }
 
@@ -228,6 +313,77 @@ impl Plan {
         } else {
             None
         }
+    }
+
+    fn compile_broadcast(
+        &self,
+        builder: &mut Builder<'_>,
+        left: Value,
+        right: Value,
+    ) -> Result<Value> {
+        let [_, rows, inner, cols] = self.matrix;
+        let [left_batch @ .., left_row, left_k] = self.left.strides.as_slice() else {
+            return Err(failure("cannot project the left broadcast strides"));
+        };
+        let [right_batch @ .., right_k, right_col] = self.right.strides.as_slice() else {
+            return Err(failure("cannot project the right broadcast strides"));
+        };
+        let grid = word_grid(self.output_elements as usize);
+        let header = format!(
+            r#"
+  float4 result = ucl::Init<float4>(0.0f);
+  for (int lane = 0; lane < 4; ++lane) {{
+    int index = 4 * slice + lane;
+    if (index >= args.output.Channels()) continue;
+    int row = (index / {cols}) % {rows};
+    int batch = index / {cols} / {rows};
+    int a = row * {left_row};
+    int b = (index % {cols}) * {right_col};
+"#
+        );
+        let mut source = flat_program(grid, &[&header]);
+        for (axis, &extent) in self.left.dimensions[..left_batch.len()]
+            .iter()
+            .enumerate()
+            .rev()
+        {
+            if extent == 1 {
+                continue;
+            }
+            let a_stride = left_batch[axis];
+            let b_stride = if self.right_batch == 1 {
+                0
+            } else {
+                right_batch[axis]
+            };
+            writeln!(
+                source,
+                "    int idx{axis} = batch % {extent};\n    a += idx{axis} * {a_stride};\n    b += idx{axis} * {b_stride};\n    batch /= {extent};",
+            )
+            .unwrap();
+        }
+        write!(
+            source,
+            r#"
+    float sum = 0.0f;
+    for (int k = 0; k < {inner}; ++k) {{
+      int ai = a + k * {left_k};
+      int bi = b + k * {right_k};
+      sum += args.left.Read(0, 0, ai / 4)[ai % 4] * args.right.Read(0, 0, bi / 4)[bi % 4];
+    }}
+    result[lane] = sum;
+  }}
+  args.output.Write(result, 0, 0, slice);
+}}
+"#
+        )
+        .unwrap();
+        builder.named_shader_grid(
+            [(c"left", left), (c"right", right)],
+            [1, 1, 1, self.output_elements],
+            Some(grid),
+            &source,
+        )
     }
 
     fn compile(&self, api: &Api) -> Result<crate::drift::HostExecutable> {
@@ -259,14 +415,18 @@ impl Plan {
             return builder.finish(&[output]);
         }
         let left = builder.flat_float_input(self.input_elements[0], format)?;
-        let left = self
-            .left
-            .remap(&mut builder, left, [1, batch, rows, inner])?;
         let right = builder.flat_float_input(self.input_elements[1], format)?;
-        let right = self
-            .right
-            .remap(&mut builder, right, [1, batch, inner, columns])?;
-        let product = builder.batched_matmul(left, right, [1, batch, rows, columns])?;
+        let product = if self.direct_broadcast {
+            self.compile_broadcast(&mut builder, left, right)?
+        } else {
+            let left = self
+                .left
+                .remap(&mut builder, left, [1, batch, rows, inner])?;
+            let right =
+                self.right
+                    .remap(&mut builder, right, [1, self.right_batch, inner, columns])?;
+            builder.dynamic_matmul(left, right, [1, batch, rows, columns])?
+        };
         let mut result = builder.reshape(product, flat)?;
         if self.alpha != 1.0 {
             let alpha = builder.float_constant([1, 1, 1, 1], &[self.alpha])?;
@@ -277,11 +437,19 @@ impl Plan {
 }
 
 pub(super) fn prepare(node: &Node, backend: Arc<Backend>) -> Result<Box<dyn Kernel>> {
-    Ok(Box::new(FusedMatMul {
-        spec: Spec::parse(node)?,
+    Ok(prepare_matrix(Spec::parse(node)?, backend))
+}
+
+pub(super) fn prepare_onnx(backend: Arc<Backend>) -> Box<dyn Kernel> {
+    prepare_matrix(Spec::ONNX, backend)
+}
+
+fn prepare_matrix(spec: Spec, backend: Arc<Backend>) -> Box<dyn Kernel> {
+    Box::new(MatrixProduct {
+        spec,
         backend,
         compiled: Mutex::new(None),
-    }))
+    })
 }
 
 struct Specialization {
@@ -291,13 +459,32 @@ struct Specialization {
     graph: Option<DeviceGraph>,
 }
 
-struct FusedMatMul {
+struct MatrixProduct {
     spec: Spec,
     backend: Arc<Backend>,
     compiled: Mutex<Option<Specialization>>,
 }
 
-impl Kernel for FusedMatMul {
+impl Kernel for MatrixProduct {
+    fn supports_metadata_output_shapes(&self) -> bool {
+        true
+    }
+
+    fn resolve_output_shapes(
+        &self,
+        inputs: &[TensorMetadata<'_>],
+    ) -> Result<Option<Vec<Vec<usize>>>> {
+        match inputs {
+            [a, b] if a.present && b.present && a.dtype == b.dtype => {
+                let plan = Plan::new(&self.spec, [a.shape, b.shape], a.dtype)?;
+                Ok(Some(vec![plan.shape]))
+            }
+            _ => Err(failure(
+                "bind two present matrix operands with the same dtype",
+            )),
+        }
+    }
+
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         let ([a, b], [y]) = (inputs, outputs) else {
             return Err(failure("expected two inputs and one output"));
@@ -394,7 +581,7 @@ impl Kernel for FusedMatMul {
                         .handle
                         .run(&sources[..input_count], &[destination.cast()], &mut error);
                 if status != 0 {
-                    return Err(diagnostic("execute FusedMatMul", &error));
+                    return Err(diagnostic("execute matrix product", &error));
                 }
                 Ok(())
             })
@@ -406,3 +593,75 @@ const FILL: &str = r#"
   args.output.Write(args.dummy.Read(0, 0, 0), 0, 0, slice);
 }
 "#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nxrt_ep_api::{DevicePtr, DevicePtrMut};
+    use nxrt_ir::DeviceId;
+
+    #[test]
+    fn matrix_plan_keeps_shared_weights_and_avoids_oversized_broadcast() {
+        let dtype = DataType::Float16;
+        let plan = Plan::new(&Spec::ONNX, [&[512, 1, 1024], &[1, 1024, 2048]], dtype).unwrap();
+        assert_eq!(plan.right_batch, 1);
+        assert_eq!(plan.right.dimensions, [1, 1024, 2048]);
+        assert_eq!(plan.shape, [512, 1, 2048]);
+        assert!(!plan.direct_broadcast);
+        let plan = Plan::new(
+            &Spec::ONNX,
+            [&[128, 1, 1, 1024], &[1, 2, 1024, 2048]],
+            dtype,
+        )
+        .unwrap();
+        assert!(plan.direct_broadcast);
+    }
+
+    #[test]
+    #[ignore = "requires the native Drift Metal backend"]
+    fn metal_matrix_broadcast_reads_original_strides() -> anyhow::Result<()> {
+        let path = std::env::var_os(crate::BACKEND_PATH)
+            .ok_or_else(|| anyhow::anyhow!("select the native Drift Metal backend"))?;
+        let backend = Arc::new(Backend::load(std::path::Path::new(&path))?);
+        let kernel = prepare_matrix(Spec::ONNX, backend);
+        let [batch, rows, inner] = [18, 1024, 1024];
+        let left = (0..rows)
+            .flat_map(|row| std::iter::repeat_n(1.0_f32 + (row % 2) as f32, inner))
+            .collect::<Vec<_>>();
+        let right = (0..batch)
+            .flat_map(|batch| std::iter::repeat_n((batch + 1) as f32, inner))
+            .collect::<Vec<_>>();
+        let cpu = DeviceId::cpu();
+        let mut output = vec![f32::NAN; batch * rows];
+        kernel.execute(
+            &[
+                TensorView::new(
+                    DevicePtr(left.as_ptr().cast()),
+                    DataType::Float32,
+                    &[1, rows, inner],
+                    &[(rows * inner) as i64, inner as i64, 1],
+                    cpu,
+                ),
+                TensorView::new(
+                    DevicePtr(right.as_ptr().cast()),
+                    DataType::Float32,
+                    &[batch, inner, 1],
+                    &[inner as i64, 1, 1],
+                    cpu,
+                ),
+            ],
+            &mut [TensorMut::new(
+                DevicePtrMut(output.as_mut_ptr().cast()),
+                DataType::Float32,
+                &[batch, rows, 1],
+                &[rows as i64, 1, 1],
+                cpu,
+            )],
+        )?;
+        for (index, result) in output.into_iter().enumerate() {
+            let expected = (1 + index / rows) * (1 + index % rows % 2) * inner;
+            assert_eq!(result, expected as f32, "output lane {index}");
+        }
+        Ok(())
+    }
+}

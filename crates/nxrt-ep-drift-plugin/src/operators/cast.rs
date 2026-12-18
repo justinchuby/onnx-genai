@@ -638,16 +638,21 @@ pub(crate) fn emit_graph_packed_float(
     };
     let count = i32::try_from(count)
         .ok()
-        .filter(|&n| n > 0 && n <= i32::MAX - 3 && n % elems_per_word == 0)
+        .filter(|&n| {
+            n > 0
+                && n <= i32::MAX - 3
+                && (elems_per_word == 2 || n % elems_per_word == 0)
+        })
         .ok_or_else(|| {
             EpError::KernelFailed(
                 "packed float Cast requires a word-aligned tensor within signed GPU indexing limits".into(),
             )
         })?;
+    let words = (count + elems_per_word - 1) / elems_per_word;
     let (source_width, width, scalar) = if unpack {
-        (count / elems_per_word, count, Scalar::F32)
+        (words, count, Scalar::F32)
     } else {
-        (count, count / elems_per_word, Scalar::I32)
+        (count, words, Scalar::I32)
     };
     let input = builder.reshape(input, [1, 1, 1, source_width])?;
     let (grid, source) = if unpack
