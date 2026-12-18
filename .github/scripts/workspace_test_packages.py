@@ -529,19 +529,41 @@ GENAI_LAYER_PACKAGES = frozenset(
     }
 )
 
-# Explicit, shrinking allowlist of pre-existing `runtime -> genai`
-# dependency edges (`(crate, section, dep)`). Any new inverted runtime->genai
-# dependency is rejected by `verify()`, and stale entries must be removed as
-# each edge is retired.
-ALLOWED_RUNTIME_TO_GENAI_DEPS = frozenset(
+INGRESS_LAYER_PACKAGES = frozenset(
+    {
+        "nxrt-loader",
+        "nxrt-mobius",
+        "nxrt-model-io",
+        "onnx-model-package",
+        "onnx-torch-importer",
+    }
+)
+
+# Explicit, shrinking exceptions for legacy upward edges. A removed edge
+# must be retired here too; new production uses must keep the same boundary.
+ALLOWED_INVERTED_LAYER_DEPS = frozenset(
     {
         ("nxrt-python", "dependencies", "nxrt-engine"),
+        # The shipped plugins still use the host's native subgraph compiler.
+        ("nxrt-ep-cpu-plugin", "dependencies", "nxrt-session"),
+        ("nxrt-ep-drift-plugin", "dependencies", "nxrt-session"),
     }
 )
 
 
-def extract_runtime_to_genai_dep_edges(metadata: dict) -> set[tuple[str, str, str]]:
-    """Extract canonical `(package, section, dep)` edges from runtime crates to GenAI crates.
+def inverts_layer_direction(package: str, section: str, dep: str) -> bool:
+    if dep == "nxrt-session" and section != "dev-dependencies":
+        if package in INGRESS_LAYER_PACKAGES or package.startswith("nxrt-ep-"):
+            return True
+    return (
+        package.startswith("nxrt-")
+        and package not in GENAI_LAYER_PACKAGES
+        and dep in GENAI_LAYER_PACKAGES
+    )
+
+
+def extract_inverted_layer_dep_edges(metadata: dict) -> set[tuple[str, str, str]]:
+    """Extract canonical `(package, section, dep)` edges that point up a layer.
 
     Uses Cargo's resolved metadata so target-specific dependencies and renamed
     dependencies (`foo = { package = "..." }`) are inspected by canonical
@@ -555,19 +577,12 @@ def extract_runtime_to_genai_dep_edges(metadata: dict) -> set[tuple[str, str, st
     edges: set[tuple[str, str, str]] = set()
     for package in metadata.get("packages", []):
         name = package.get("name", "")
-        if not (name.startswith("nxrt-") and name not in GENAI_LAYER_PACKAGES):
-            continue
         for dep in package.get("dependencies", []):
             dep_name = dep.get("name", "")
-            if dep_name in GENAI_LAYER_PACKAGES:
-                section = kind_to_section.get(dep.get("kind"), str(dep.get("kind")))
+            section = kind_to_section.get(dep.get("kind"), str(dep.get("kind")))
+            if inverts_layer_direction(name, section, dep_name):
                 edges.add((name, section, dep_name))
     return edges
-
-
-def runtime_to_genai_dep_edges() -> set[tuple[str, str, str]]:
-    """Return all `(package, section, dep)` edges from `onnx-runtime-*` to `onnx-genai-*`."""
-    return extract_runtime_to_genai_dep_edges(workspace_metadata())
 
 
 def verify(
@@ -575,7 +590,8 @@ def verify(
     simulate_unlinted: str | None = None,
     simulate_inverted_dep: tuple[str, str, str] | None = None,
 ) -> int:
-    packages = workspace_packages()
+    metadata = workspace_metadata()
+    packages = {package["name"] for package in metadata["packages"]}
     tested = (
         set(lane_packages("offline-linux"))
         | set(lane_packages("offline-cross-platform"))
@@ -651,24 +667,29 @@ def verify(
             "such a reason.",
             file=sys.stderr,
         )
-    inverted_edges = runtime_to_genai_dep_edges()
-    if simulate_inverted_dep is not None:
+    inverted_edges = extract_inverted_layer_dep_edges(metadata)
+    if simulate_inverted_dep is not None and inverts_layer_direction(*simulate_inverted_dep):
         inverted_edges.add(simulate_inverted_dep)
-    unexpected_inverted = sorted(inverted_edges - ALLOWED_RUNTIME_TO_GENAI_DEPS)
-    stale_inverted = sorted(ALLOWED_RUNTIME_TO_GENAI_DEPS - inverted_edges)
+    unexpected_inverted = sorted(inverted_edges - ALLOWED_INVERTED_LAYER_DEPS)
+    stale_inverted = sorted(ALLOWED_INVERTED_LAYER_DEPS - inverted_edges)
     if unexpected_inverted or stale_inverted:
         failed = True
         print("Workspace layer dependency-direction check failed.", file=sys.stderr)
         if unexpected_inverted:
             print(
-                "Disallowed `onnx-runtime-* -> onnx-genai-*` dependency edge(s):",
+                "Disallowed upward dependency edge(s):",
                 file=sys.stderr,
             )
             for pkg, section, dep in unexpected_inverted:
                 print(f"  - {pkg} ({section}) -> {dep}", file=sys.stderr)
+            print(
+                "Keep runtime orchestration in the owning host. EP and ingress crates "
+                "may use `nxrt-session` only for dev fixtures, not for production.",
+                file=sys.stderr,
+            )
         if stale_inverted:
             print(
-                "Stale ALLOWED_RUNTIME_TO_GENAI_DEPS entry(ies) — remove retired edges:",
+                "Stale ALLOWED_INVERTED_LAYER_DEPS entry(ies) — remove retired edges:",
                 file=sys.stderr,
             )
             for pkg, section, dep in stale_inverted:
@@ -3232,6 +3253,27 @@ def _self_test_arms() -> tuple[int, int]:
             },
             1,
             ["nxrt-session", "nxrt-runtime-config"],
+        ),
+        (
+            "verify rejects importer production dependency on Session",
+            verify,
+            {"simulate_inverted_dep": ("onnx-torch-importer", "dependencies", "nxrt-session")},
+            1,
+            ["onnx-torch-importer", "nxrt-session"],
+        ),
+        (
+            "verify rejects provider build dependency on Session",
+            verify,
+            {"simulate_inverted_dep": ("nxrt-ep-qnn", "build-dependencies", "nxrt-session")},
+            1,
+            ["nxrt-ep-qnn", "nxrt-session"],
+        ),
+        (
+            "verify keeps importer Session execution fixtures test-only",
+            verify,
+            {"simulate_inverted_dep": ("onnx-torch-importer", "dev-dependencies", "nxrt-session")},
+            0,
+            [],
         ),
         ("verify-required-tier (control)", verify_required_tier, {}, 0, []),
         # Driven through the real entry point, not the helper: the defect this

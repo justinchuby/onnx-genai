@@ -107,7 +107,7 @@ flowchart TB
 
 在 `shared_context.rs` 中，每个常量权重张量按 `(Qnn_DataType_t, dims, QuantEncoding, raw_bytes)` 计算带域标签 `nxrt-qnn-weight-v1` 的 256 位 SHA-256 `WeightId`。需要区分三层不同语义:
 
-1. **宿主侧去重与后端上下文张量复用**:同一 `QnnSharedContext` 在宿主侧按 `WeightId` 对相同权重去重，并尝试通过 `QnnTensor_createContextTensor` 注册为共享上下文张量（配合 `weight_sharing_enabled`）；若后端或张量编码不支持上下文张量注册，则回退为逐图静态张量。
+1. **宿主侧去重与后端上下文张量复用**:同一 `QnnSharedContext` 按 `WeightId` 记录权重描述符，不额外保存权重数据，并尝试通过 `QnnTensor_createContextTensor` 注册为共享上下文张量（配合 `weight_sharing_enabled`）；若后端不支持，则从编译输入建立逐图静态张量，宿主暂存保留到图 finalize。
    `QnnExecutionProvider::with_shared_context(context, Some("ar1"))` 继承上下文的后端和调优配置，只为调用方覆盖图名前缀。
 2. **单 `.bin` 序列化与恢复**:一个 `QnnSharedContext` 可通过原生二进制 save/load API 把其中所有已编译图和共享权重序列化为单个 `.bin` 文件。恢复时由单个 `QnnSharedContext` 加载该 `.bin`（此时应用 `share_resources` 配置），再按图名取出各会话的子图句柄；若由两个独立的上下文实例各自加载同一 `.bin` 文件，则不会在内存中共享活动上下文。
 3. **测试隔离**:单元测试通过 `mock.rs` 中的纯 Rust QNN C API 模拟实现在无高通硬件的 CI 主机与 Miri 下验证 FFI 布局、指针生命周期与共享上下文契约。

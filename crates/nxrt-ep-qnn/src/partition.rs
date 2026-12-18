@@ -570,7 +570,7 @@ pub fn compile_partition(
                             reg.data_type,
                             &reg.dims,
                             &reg.quant,
-                            Some(&reg.raw_bytes),
+                            Some(bytes),
                         )?);
                         let mut raw = owned_w.to_raw_tensor();
                         // SAFETY: `owned_w` stays heap-pinned in `pinned_tensors` until `QnnGraph_finalize`.
@@ -734,7 +734,7 @@ pub fn compile_partition(
                         reg.data_type,
                         &reg.dims,
                         &reg.quant,
-                        Some(&reg.raw_bytes),
+                        Some(bytes),
                     )?);
                     let mut raw = owned_w.to_raw_tensor();
                     // SAFETY: `owned_w` stays heap-pinned in `pinned_tensors` until `QnnGraph_finalize`.
