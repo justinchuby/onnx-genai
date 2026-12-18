@@ -1,5 +1,8 @@
 //! Verify immutable model assets through a caller-owned directory capability.
 
+mod durability;
+pub use durability::open_directory_for_durability;
+
 use anyhow::{Context, ensure};
 use cap_std::fs::Dir;
 use std::collections::{BTreeMap, BTreeSet};
