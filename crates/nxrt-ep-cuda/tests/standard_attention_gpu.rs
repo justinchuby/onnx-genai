@@ -2768,3 +2768,183 @@ fn standard_attention_flash_prefill_d128_and_d256_tail_cta_matches_reference() {
         }
     }
 }
+
+#[cfg_attr(
+    not(feature = "gpu-tests"),
+    ignore = "requires CUDA device; enable the gpu-tests feature on a CUDA runner"
+)]
+#[test]
+fn standard_attention_tiled_prefill_matches_reference() {
+    // Prompts of at least half a CTA use the register-tiled kernels. Cover each
+    // head-size tier (head 512 has no other prefill kernel), unequal Q/K and V
+    // head sizes, GQA, past KV, softcap and partial query/key tiles.
+    for (hq, hkv, past_seq, q_seq, d, dv, softcap) in [
+        (2usize, 1usize, 5usize, 40usize, 512usize, 512usize, 0.0f32),
+        (4, 2, 3, 70, 48, 64, 20.0),
+        (2, 2, 0, 96, 128, 96, 0.0),
+        (2, 1, 7, 37, 256, 200, 0.0),
+    ] {
+        let b = 1usize;
+        let total = past_seq + q_seq;
+        let q = conformance_values(b * hq * q_seq * d, d + 1);
+        let past_k = conformance_values(b * hkv * past_seq * d, d + 2);
+        let past_v = conformance_values(b * hkv * past_seq * dv, d + 3);
+        let cur_k = conformance_values(b * hkv * q_seq * d, d + 4);
+        let cur_v = conformance_values(b * hkv * q_seq * dv, d + 5);
+        let concat = |past: &[f32], cur: &[f32], width: usize| -> Vec<f32> {
+            let mut out = Vec::with_capacity(b * hkv * total * width);
+            for hi in 0..hkv {
+                out.extend_from_slice(&past[hi * past_seq * width..(hi + 1) * past_seq * width]);
+                out.extend_from_slice(&cur[hi * q_seq * width..(hi + 1) * q_seq * width]);
+            }
+            out
+        };
+        let present_k = concat(&past_k, &cur_k, d);
+        let present_v = concat(&past_v, &cur_v, dv);
+        let (y_ref, _) = sdpa_ref(
+            &RefCase {
+                q: &q,
+                key: &present_k,
+                value: &present_v,
+                batch: b,
+                q_heads: hq,
+                q_seq,
+                kv_heads: hkv,
+                total_seq: total,
+                head_size: d,
+                v_head_size: dv,
+                mask: RefMask::None,
+                is_causal: true,
+                offset: past_seq as i64,
+                scale: None,
+                softcap,
+            },
+            -1,
+        );
+        let past = |data: &[f32], width: usize| {
+            (past_seq > 0).then(|| tensor(DataType::Float32, &[b, hkv, past_seq, width], data))
+        };
+        let inputs = vec![
+            Some(tensor(DataType::Float32, &[b, hq, q_seq, d], &q)),
+            Some(tensor(DataType::Float32, &[b, hkv, q_seq, d], &cur_k)),
+            Some(tensor(DataType::Float32, &[b, hkv, q_seq, dv], &cur_v)),
+            None,
+            past(&past_k, d),
+            past(&past_v, dv),
+        ];
+        let mut attrs = vec![("is_causal", Attribute::Int(1))];
+        if softcap > 0.0 {
+            attrs.push(("softcap", Attribute::Float(softcap)));
+        }
+        let mut outputs = vec![(DataType::Float32, vec![b, hq, q_seq, dv])];
+        if past_seq > 0 {
+            outputs.push((DataType::Float32, vec![b, hkv, total, d]));
+            outputs.push((DataType::Float32, vec![b, hkv, total, dv]));
+        }
+        let out = run_opt("Attention", 23, &inputs, &outputs, &attrs);
+        let y = f32s(&out[0]);
+        assert!(
+            y.iter().all(|v| v.is_finite()),
+            "d={d} dv={dv}: tiled prefill produced non-finite output"
+        );
+        assert_close(&y, &y_ref);
+    }
+
+    // An infinite value behind a key every query masks must not turn the zero
+    // weight into NaN.
+    {
+        let (h, q_seq, kv_seq, d) = (2usize, 64usize, 70usize, 128usize);
+        let q = conformance_values(h * q_seq * d, 11);
+        let k = conformance_values(h * kv_seq * d, 12);
+        let mut v = conformance_values(h * kv_seq * d, 13);
+        let mut mask = conformance_values(q_seq * kv_seq, 14);
+        for i in 0..q_seq {
+            mask[i * kv_seq + 5] = f32::NEG_INFINITY;
+        }
+        let mut v_ref = v.clone();
+        for hi in 0..h {
+            for c in 0..d {
+                v[(hi * kv_seq + 5) * d + c] = f32::INFINITY;
+                v_ref[(hi * kv_seq + 5) * d + c] = 0.0;
+            }
+        }
+        let (y_ref, _) = sdpa_ref(
+            &RefCase {
+                q: &q,
+                key: &k,
+                value: &v_ref,
+                batch: 1,
+                q_heads: h,
+                q_seq,
+                kv_heads: h,
+                total_seq: kv_seq,
+                head_size: d,
+                v_head_size: d,
+                mask: RefMask::Float(mask.clone(), vec![q_seq, kv_seq]),
+                is_causal: false,
+                offset: 0,
+                scale: None,
+                softcap: 0.0,
+            },
+            -1,
+        );
+        let inputs = [
+            tensor(DataType::Float32, &[1, h, q_seq, d], &q),
+            tensor(DataType::Float32, &[1, h, kv_seq, d], &k),
+            tensor(DataType::Float32, &[1, h, kv_seq, d], &v),
+            tensor(DataType::Float32, &[q_seq, kv_seq], &mask),
+        ];
+        let out = run(
+            "Attention",
+            23,
+            &inputs,
+            &[(DataType::Float32, vec![1, h, q_seq, d])],
+            &[],
+        );
+        assert_close(&f32s(&out[0]), &y_ref);
+    }
+
+    // FLT_MAX values must stay finite across 64-key tiles, and a NaN mask logit
+    // must make only its own row NaN.
+    {
+        let (q_seq, kv_seq, d) = (64usize, 80usize, 64usize);
+        let q = vec![0.0f32; q_seq * d];
+        let k = vec![0.0f32; kv_seq * d];
+        let mut v = vec![0.0f32; kv_seq * d];
+        v[..10 * d].fill(f32::MAX);
+        let mut mask = vec![0.0f32; q_seq * kv_seq];
+        mask[10..16].fill(f32::NEG_INFINITY);
+        mask[kv_seq] = f32::NAN;
+        let inputs = [
+            tensor(DataType::Float32, &[1, 1, q_seq, d], &q),
+            tensor(DataType::Float32, &[1, 1, kv_seq, d], &k),
+            tensor(DataType::Float32, &[1, 1, kv_seq, d], &v),
+            tensor(DataType::Float32, &[1, 1, q_seq, kv_seq], &mask),
+        ];
+        let out = run(
+            "Attention",
+            23,
+            &inputs,
+            &[(DataType::Float32, vec![1, 1, q_seq, d])],
+            &[],
+        );
+        let y = f32s(&out[0]);
+        let row0 = (10.0f64 / 74.0 * f32::MAX as f64) as f32;
+        let rest = (10.0f64 / 80.0 * f32::MAX as f64) as f32;
+        for c in 0..d {
+            assert!(
+                (y[c] - row0).abs() <= row0 * 1e-5,
+                "row 0 col {c}: got {}, expected {row0}",
+                y[c]
+            );
+            assert!(y[d + c].is_nan(), "row 1 col {c}: got {}", y[d + c]);
+            for i in 2..q_seq {
+                let got = y[i * d + c];
+                assert!(
+                    (got - rest).abs() <= rest * 1e-5,
+                    "row {i} col {c}: got {got}, expected {rest}"
+                );
+            }
+        }
+    }
+}
