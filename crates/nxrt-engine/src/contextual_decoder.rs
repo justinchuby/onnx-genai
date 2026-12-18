@@ -738,7 +738,7 @@ impl ContextualDecoderPlan {
         if let Some(contract) = self.streaming_contract.get() {
             return self.decode_streaming(contract, ids, budget);
         }
-        let specials = self.tokenizer.inner().get_added_vocabulary();
+        let specials = self.tokenizer.inner();
         let mut units = Vec::new();
         let mut bytes = 0usize;
         for &id in ids {
@@ -875,12 +875,7 @@ impl ContextualTextState {
         let token = self.plan.tokenizer.inner().id_to_token(id)
             .context("contextual token is absent from the actual tokenizer vocabulary; retain the previous decoder state")?;
         let filtered = !self.plan.preserved.contains(&id)
-            && self
-                .plan
-                .tokenizer
-                .inner()
-                .get_added_vocabulary()
-                .is_special_token(&token);
+            && self.plan.tokenizer.inner().is_special_token(&token);
         let raw_bytes = self
             .raw_bytes
             .checked_add(if filtered { 0 } else { token.len() })

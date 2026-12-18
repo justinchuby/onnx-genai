@@ -208,9 +208,9 @@ jobs:
           publish_crate nxrt-tokenizers
           publish_crate nxrt-minijinja
           publish_crate nxrt-minijinja-contrib
+          publish_crate nxrt-model-io
           publish_crate nxrt-toktrie-hf-tokenizers
           publish_crate nxrt-llguidance
-          publish_crate nxrt-model-io
           publish_crate nxrt-paged-attention-conformance
           publish_crate nxrt-ep-cuda
           publish_crate nxrt-qnn-sys

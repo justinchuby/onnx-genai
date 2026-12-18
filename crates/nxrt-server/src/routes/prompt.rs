@@ -76,7 +76,7 @@ impl MixedPrompt {
                             ids.extend(encode(text, index == 0 && options.add_special)?)
                         }
                         PromptPart::Token(id) => {
-                            if tokenizer.inner().id_to_token(*id).is_none() {
+                            if !tokenizer.token_id_inventory().contains(*id) {
                                 return Err(ApiError::invalid_request(format!(
                                     "input[{index}] token id {id} is absent from the selected model vocabulary; tokenize with the same model"
                                 )));

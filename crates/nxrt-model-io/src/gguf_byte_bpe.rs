@@ -148,7 +148,7 @@ pub(crate) fn alphabet_symbol(byte: u8) -> char {
     };
     char::from_u32(scalar).expect("the byte-alphabet definition stays below Unicode scalar 324")
 }
-fn alphabet_byte(scalar: char) -> Option<u8> {
+pub(crate) fn alphabet_byte(scalar: char) -> Option<u8> {
     match scalar as u32 {
         code @ (33..=126 | 161..=172 | 174..=255) => Some(code as u8),
         code @ 256..=288 => Some((code - 256) as u8),

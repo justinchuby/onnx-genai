@@ -1018,8 +1018,8 @@ impl PreparedImport {
             }
         };
         let byte_level = matches!(
-            tokenizer.inner().get_model(),
-            nxrt_model_io::RuntimeModel::GgufByteBpe(_)
+            tokenizer.inner().extended_model(),
+            Some(nxrt_model_io::RuntimeModel::GgufByteBpe(_))
         ) || tokenizer
             .inner()
             .get_decoder()

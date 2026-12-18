@@ -260,7 +260,7 @@ pub(crate) async fn detokenize(
 ) -> Result<Json<Value>, ApiError> {
     let handle = resolve_model(&state.registry, &request.model).await?;
     for id in &request.tokens {
-        if handle.tokenizer.inner().id_to_token(*id).is_none() {
+        if !handle.tokenizer.token_id_inventory().contains(*id) {
             return Err(ApiError::invalid_request(format!(
                 "tokens contains id {id}, absent from model '{}' vocabulary; tokenize with the same model",
                 handle.id

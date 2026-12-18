@@ -1,5 +1,8 @@
 //! Canonical actual token-ID membership, independent of spelling count and output width.
-use std::{convert::TryFrom, sync::Arc};
+use std::sync::Arc;
+
+/// Sorted, unique original token IDs. Gaps do not consume storage.
+/// A vocabulary entry does not by itself authorize generation of the ID.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TokenIdInventory {
     ids: Arc<[u32]>,

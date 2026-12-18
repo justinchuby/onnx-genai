@@ -31,7 +31,7 @@ fn text_usage(tokenizer: &Tokenizer) -> usize {
         .inner()
         .encode("\"hello\" the", true)
         .unwrap()
-        .get_attention_mask()
+        .attention_mask()
         .iter()
         .filter(|x| **x != 0)
         .count()

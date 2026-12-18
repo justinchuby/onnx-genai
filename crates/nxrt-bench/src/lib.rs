@@ -1,11 +1,11 @@
 use std::path::PathBuf;
 
+use hf_tokenizers::Tokenizer;
 use nxrt_engine::logits::{
     LlguidanceConstraint, MinPProcessor, PenaltiesProcessor, ProcessorChain, TemperatureProcessor,
     TopKProcessor, TopPProcessor,
 };
 use nxrt_engine::{ProcessorContext, TokenId};
-use tokenizers::Tokenizer;
 
 pub mod decode_gap;
 #[cfg(feature = "bench-native")]
@@ -22,8 +22,25 @@ pub fn fixture_path(name: &str) -> PathBuf {
 }
 
 pub fn tokenizer() -> Tokenizer {
-    Tokenizer::from_file(fixture_path("tiny-llm").join("tokenizer.json"))
+    hf_tokenizers::from_file(fixture_path("tiny-llm").join("tokenizer.json"))
         .expect("committed tiny tokenizer must load")
+}
+
+/// Encode one already-rendered prompt. Keep configured padding and truncation,
+/// but don't let the postprocessor add a second set of control tokens.
+pub fn encode_prompt(
+    tokenizer: &Tokenizer,
+    prompt: &str,
+) -> anyhow::Result<hf_tokenizers::Encoding> {
+    let encodings = tokenizer
+        .encode(prompt, &hf_tokenizers::EncodeOptions::no_specials())
+        .wait()
+        .map_err(|err| anyhow::anyhow!("encode benchmark prompt: {err}"))?;
+    let count = encodings.len();
+    let [encoding] = <[_; 1]>::try_from(encodings).map_err(|_| {
+        anyhow::anyhow!("expected one encoding for one benchmark prompt, got {count}")
+    })?;
+    Ok(encoding)
 }
 
 pub fn synthetic_logits() -> Vec<f32> {
@@ -93,4 +110,63 @@ pub fn grammar_constraint(
         max_history_tokens,
     )
     .expect("tiny tokenizer must support the benchmark grammar")
+}
+
+#[cfg(test)]
+mod tokenizer_tests {
+    use super::*;
+
+    #[test]
+    fn configured_padding_and_truncation_survive_prompt_encoding() -> anyhow::Result<()> {
+        let mut document: serde_json::Value = serde_json::from_slice(&std::fs::read(
+            fixture_path("tiny-llm").join("tokenizer.json"),
+        )?)?;
+        document["padding"] = serde_json::json!({
+            "strategy":{"Fixed":4}, "direction":"Left", "pad_to_multiple_of":null,
+            "pad_id":0, "pad_type_id":0, "pad_token":"<pad>"
+        });
+        document["truncation"] = serde_json::json!({
+            "max_length":4, "direction":"Right", "strategy":"LongestFirst", "stride":0
+        });
+        let bytes = serde_json::to_vec(&document)?;
+        let runtime = nxrt_model_io::Tokenizer::from_json_bytes(&bytes, "padded tokenizer")?;
+        let upstream = hf_tokenizers::from_bytes(&bytes).map_err(|e| anyhow::anyhow!("{e}"))?;
+        for (text, expected) in [
+            ("hello world", [0, 0, 4, 5]),
+            ("the quick brown fox jumps", [6, 7, 8, 9]),
+        ] {
+            assert_eq!(
+                runtime.encode_with_options(text, Default::default())?,
+                expected
+            );
+            assert_eq!(encode_prompt(&upstream, text)?.ids(), expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rendered_prompts_match_the_runtime_without_extra_special_tokens() {
+        let upstream = tokenizer();
+        let runtime =
+            nxrt_model_io::Tokenizer::from_file(fixture_path("tiny-llm").join("tokenizer.json"))
+                .unwrap();
+        for text in ["", "hello world", "the quick brown fox.", "hello, 世界!"] {
+            let encoding = encode_prompt(&upstream, text).unwrap();
+            let ids = runtime
+                .encode_with_options(text, Default::default())
+                .unwrap();
+            assert_eq!(encoding.ids(), ids, "{text:?}");
+            assert_eq!(
+                upstream
+                    .decode(&ids, &hf_tokenizers::DecodeOptions::keep_specials())
+                    .unwrap(),
+                runtime.decode_with_special_tokens(&ids).unwrap(),
+                "{text:?}"
+            );
+        }
+        assert_ne!(
+            encode_prompt(&upstream, "hello").unwrap().ids(),
+            runtime.encode("hello").unwrap()
+        );
+    }
 }

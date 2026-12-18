@@ -9,7 +9,7 @@ pub mod trigger;
 mod trigger_vm;
 
 use anyhow::{Context, Result, ensure};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 
 const MAX_DEPTH: usize = 256;
 const MAX_REPETITION: usize = 2000;
@@ -654,7 +654,7 @@ pub(crate) fn compile(
 pub(crate) fn token_resolver(
     tokenizer: &nxrt_model_io::Tokenizer,
 ) -> impl FnMut(&str) -> Result<u32> + '_ {
-    let vocabulary: HashSet<_> = tokenizer.inner().get_vocab(true).into_values().collect();
+    let vocabulary = tokenizer.token_id_inventory();
     move |spelling: &str| -> Result<u32> {
         let id = if let Some(number) = spelling
             .strip_prefix("<[")
@@ -679,7 +679,7 @@ pub(crate) fn token_resolver(
             ids[0]
         };
         ensure!(
-            vocabulary.contains(&id),
+            vocabulary.contains(id),
             "grammar token ID {id} is not present in the model vocabulary"
         );
         Ok(id)
@@ -718,6 +718,22 @@ mod tests {
             "<[19]>" => Ok(19),
             _ => anyhow::bail!("unknown test token {spelling}"),
         })
+    }
+
+    #[test]
+    fn resolves_sparse_ids_without_filling_holes() -> Result<()> {
+        let tokenizer = crate::tokenization::sparse_inventory_tests::fixture(false);
+        let mut resolve = token_resolver(&tokenizer);
+        assert_eq!(resolve("b")?, 12);
+        assert_eq!(resolve("<[4]>")?, 4); // Occupied even though its spelling is empty.
+        assert_eq!(resolve("<[40]>")?, 40);
+        assert!(
+            resolve("<[5]>")
+                .unwrap_err()
+                .to_string()
+                .contains("not present")
+        );
+        Ok(())
     }
 
     #[test]
