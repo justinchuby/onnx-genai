@@ -139,12 +139,25 @@ const Q8_ROWS: usize = 3;
 const Q8_WIDTH: usize = 13;
 const Q8_DEPTH: usize = 64;
 
+fn append_q5_codes(packed: &mut Vec<u8>, code: impl Fn(usize) -> i8) {
+    let mut high = 0u32;
+    let mut low = [0u8; 16];
+    for lane in 0..32 {
+        let code = (code(lane) + 16) as u8;
+        high |= u32::from(code >> 4) << lane;
+        low[lane % 16] |= (code & 15) << (4 * (lane / 16));
+    }
+    packed.extend(high.to_le_bytes());
+    packed.extend(low);
+}
+
 fn packed_projection_model(
+    format: nxrt_ir::dequantize_packed::Format,
+    [rows, width, depth]: [usize; 3],
     tamper: bool,
     packed_bytes: usize,
     initializer: Option<&[u8]>,
 ) -> Vec<u8> {
-    use nxrt_ir::dequantize_packed::Format;
     use nxrt_ir::gguf_functions;
     use nxrt_ir::onnx::{
         GraphProto, ModelProto, NodeProto, OperatorSetIdProto, TensorProto, TensorShapeProto,
@@ -172,9 +185,8 @@ fn packed_projection_model(
         }),
         ..Default::default()
     };
-    let mut function =
-        gguf_functions::packed_mul_mat(Format::Q8_0, Q8_WIDTH as i64, Q8_DEPTH as i64)
-            .expect("canonical Q8_0 function");
+    let mut function = gguf_functions::packed_mul_mat(format, width as i64, depth as i64)
+        .expect("canonical packed function");
     if tamper {
         // The name and overload still match, but the body is no longer canonical.
         function.node.last_mut().unwrap().input.swap(0, 1);
@@ -187,7 +199,7 @@ fn packed_projection_model(
         output: vec!["y".into()],
         ..Default::default()
     };
-    let mut inputs = vec![value("x", DataType::Float32, &[Q8_ROWS, Q8_DEPTH])];
+    let mut inputs = vec![value("x", DataType::Float32, &[rows, depth])];
     let mut initializers = Vec::new();
     if let Some(bytes) = initializer {
         initializers.push(TensorProto {
@@ -216,7 +228,7 @@ fn packed_projection_model(
             name: "packed_projection".into(),
             input: inputs,
             initializer: initializers,
-            output: vec![value("y", DataType::Float32, &[Q8_ROWS, Q8_WIDTH])],
+            output: vec![value("y", DataType::Float32, &[rows, width])],
             node: vec![call],
             ..Default::default()
         }),
@@ -236,7 +248,13 @@ fn verified_q8_projection_reuses_packed_device_weights() -> Result<(), Box<dyn s
     let packed_bytes = Q8_WIDTH * blocks * block_bytes;
     let build = |tamper, bytes, initializer: Option<&[u8]>| {
         InferenceSession::builder()
-            .model_bytes(packed_projection_model(tamper, bytes, initializer))
+            .model_bytes(packed_projection_model(
+                Format::Q8_0,
+                [Q8_ROWS, Q8_WIDTH, Q8_DEPTH],
+                tamper,
+                bytes,
+                initializer,
+            ))
             .device(DevicePreference::Explicit {
                 device_type: DeviceType::Rocm,
                 index: 0,
@@ -334,6 +352,106 @@ fn verified_q8_projection_reuses_packed_device_weights() -> Result<(), Box<dyn s
         build(false, packed_bytes - 1, None).is_err(),
         "truncated packed weights must be rejected"
     );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires ROCm/HIPRTC and the AMD GPU plugin cdylib built in the same Cargo profile"]
+fn verified_q5_projection_matches_cpu_on_resident_packed_weights()
+-> Result<(), Box<dyn std::error::Error>> {
+    use nxrt_ir::dequantize_packed::Format;
+
+    const DEPTH: usize = 896;
+    let (lanes, bytes) = Format::Q5_0.block();
+    let blocks = DEPTH / lanes;
+    let quant =
+        |col, depth| ((col * 5 + depth * 7 + depth / 16 * 3 + depth / 32 * 5) % 32) as i8 - 16;
+    let scale = |col: usize, block: usize| {
+        if (col + block).is_multiple_of(2) {
+            0.5_f32
+        } else {
+            -1.
+        }
+    };
+    for (rows, width) in [(1, 128), (3, 896), (5, 4864)] {
+        let packed_bytes = width * blocks * bytes;
+        let mut packed = Vec::with_capacity(packed_bytes);
+        for col in 0..width {
+            for block in 0..blocks {
+                let d = if scale(col, block) > 0. {
+                    0x3800_u16
+                } else {
+                    0xbc00_u16
+                };
+                packed.extend(d.to_le_bytes());
+                append_q5_codes(&mut packed, |lane| quant(col, block * lanes + lane));
+            }
+        }
+        let builder = |model| {
+            InferenceSession::builder()
+                .model_bytes(model)
+                .option("optimization", "none")
+                .option("opset_conversion", "none")
+        };
+        let model = packed_projection_model(
+            Format::Q5_0,
+            [rows, width, DEPTH],
+            false,
+            packed_bytes,
+            Some(&packed),
+        );
+        let mut cpu = builder(model.clone())
+            .device(DevicePreference::Cpu)
+            .build()?;
+        let rocm = builder(model)
+            .device(DevicePreference::Explicit {
+                device_type: DeviceType::Rocm,
+                index: 0,
+            })
+            .build()?;
+        assert!(rocm.execution_provider_fallback_report().is_none());
+        assert_eq!(rocm.graph().nodes().len(), 1);
+        let node = rocm.graph().nodes().values().next().unwrap();
+        assert_eq!(node.op_type, PLUGIN_FUSED_OP);
+        assert_eq!(
+            node.inputs().len(),
+            1,
+            "packed weights must be owned after Compile"
+        );
+        let artifact = node.runtime_artifact::<PluginPartitionArtifact>().unwrap();
+        assert_eq!(artifact.shape_graph().opset_import(""), Some(29));
+        let kernel = artifact.kernel();
+        assert_eq!(kernel.registered_device_ordinal(), Some(0));
+        let invoke = kernel.prepare_device_invocation(&[PluginOutputDisposition::Host])?;
+        for shift in [0, 3] {
+            let activation: Vec<f32> = (0..rows * DEPTH)
+                .map(|i| ((i * 3 + shift) % 13) as f32 - 6.)
+                .collect();
+            let x = Tensor::from_f32(&[rows, DEPTH], &activation)?;
+            let cpu_out = cpu.run(&[("x", &x)])?[0].to_vec_f32();
+            let result = invoke.run(vec![PluginDeviceInput::Host(x.as_bytes())], None)?;
+            let [PluginDeviceOutput::Host(actual)] = result.as_slice() else {
+                panic!("expected exactly one explicit FP32 readback");
+            };
+            assert_eq!(actual.len(), rows * width * size_of::<f32>());
+            assert_eq!(cpu_out.len(), rows * width);
+            for (i, (got, cpu)) in actual.chunks_exact(4).zip(cpu_out).enumerate() {
+                let col = i % width;
+                let x = &activation[i / width * DEPTH..][..DEPTH];
+                let want = x
+                    .iter()
+                    .enumerate()
+                    .map(|(k, x)| x * (scale(col, k / lanes) * f32::from(quant(col, k))))
+                    .sum::<f32>();
+                assert_eq!(cpu, want, "Native CPU [{rows},{DEPTH},{width}] at {i}");
+                assert_eq!(
+                    f32::from_ne_bytes(got.try_into().unwrap()),
+                    want,
+                    "ROCm [{rows},{DEPTH},{width}] at {i}"
+                );
+            }
+        }
+    }
     Ok(())
 }
 
@@ -652,7 +770,7 @@ fn verified_packed_get_rows(
     let mut packed = Vec::with_capacity(ROWS * (width / block_width) * block_bytes);
     let qcode = |row, col| {
         if format == Format::Q5_0 {
-            ((row * 7 + col) % 32) as i8 - 16
+            ((row * 7 + col + col / 16 * 3 + col / 32 * 5) % 32) as i8 - 16
         } else {
             ((row * 7 + col) % 19) as i8 - 9
         }
@@ -669,15 +787,7 @@ fn verified_packed_get_rows(
             );
             let quant = |lane| qcode(row, block * block_width + lane);
             if format == Format::Q5_0 {
-                let mut high = 0u32;
-                let mut low = [0u8; 16];
-                for lane in 0..block_width {
-                    let code = (quant(lane) + 16) as u8;
-                    high |= u32::from(code >> 4) << lane;
-                    low[lane % 16] |= (code & 15) << (4 * (lane / 16));
-                }
-                packed.extend(high.to_le_bytes());
-                packed.extend(low);
+                append_q5_codes(&mut packed, quant);
             } else {
                 packed.extend((0..block_width).map(|lane| quant(lane) as u8));
             }

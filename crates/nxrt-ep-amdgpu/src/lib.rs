@@ -15,9 +15,9 @@ mod migraphx;
 #[cfg(target_os = "linux")]
 mod packed_get_rows;
 #[cfg(target_os = "linux")]
-mod provider;
+mod packed_projection;
 #[cfg(target_os = "linux")]
-mod q8_projection;
+mod provider;
 #[cfg(target_os = "linux")]
 mod rms_norm;
 
@@ -32,7 +32,7 @@ pub const ONNX_OPSET: u64 = 29;
 #[doc(hidden)]
 pub fn is_stateless_kernel(kernel: &dyn nxrt_ep_api::Kernel) -> bool {
     kernel.as_any().is::<matmul::MatMul>()
-        || kernel.as_any().is::<q8_projection::Projection>()
+        || kernel.as_any().is::<packed_projection::Projection>()
         || kernel.as_any().is::<packed_get_rows::GetRows>()
         || kernel.as_any().is::<attention::Attention>()
         || kernel.as_any().is::<rms_norm::RmsNorm>()
@@ -40,7 +40,7 @@ pub fn is_stateless_kernel(kernel: &dyn nxrt_ep_api::Kernel) -> bool {
 
 #[cfg(target_os = "linux")]
 enum PackedGeometry {
-    Projection(q8_projection::Q8Geometry),
+    Projection(packed_projection::Geometry),
     GetRows(packed_get_rows::Geometry),
 }
 
@@ -65,7 +65,7 @@ impl PackedGeometry {
                 node.name,
             )));
         }
-        q8_projection::Q8Geometry::from_spec(node, opset, verified).map(Self::Projection)
+        packed_projection::Geometry::from_spec(node, opset, verified).map(Self::Projection)
     }
 
     fn from_node(node: &nxrt_ir::Node, opset: u64) -> nxrt_ep_api::Result<Self> {

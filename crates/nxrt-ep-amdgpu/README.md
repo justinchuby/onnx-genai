@@ -12,8 +12,8 @@ device inputs and the caller's device output, and executes on an explicit
 HIP stream. Calls currently synchronize before returning.
 
 The admitted surface includes contiguous, concrete, rank-2 FP32 ONNX opset-29
-`MatMul`, and verified portable `pkg.gguf::MulMat` (Q8_0) and
-`pkg.gguf::GetRows` (Q8_0 or Q5_0) calls.
+`MatMul`, and verified portable `pkg.gguf::MulMat` and
+`pkg.gguf::GetRows` calls with Q8_0 or Q5_0 weights and FP32 output.
 The packed kernels use HIPRTC and read original GGUF blocks from device
 memory. Axis-zero GetRows accepts INT32 or INT64 IDs and writes FP32 rows;
 only its index validation flag needs a host round trip with resident inputs.
@@ -30,7 +30,7 @@ Final-axis FP32 `RMSNormalization` accepts a matching vector scale and
 symbolic leading dimensions without staging its intermediate to host memory.
 For a complete strict Device partition, immutable graph initializers are
 uploaded into provider-owned storage at compilation and are not invocation
-inputs. This works for FP32 MatMul and verified Q8_0 projections without
+inputs. This works for FP32 MatMul and verified packed projections without
 requantizing or expanding the packed weights.
 This is not a general GGUF, multimodal, or serving backend. Use
 `AmdGpuExecutionProvider::load` with the trusted ROCm `lib` directory and a
