@@ -143,7 +143,7 @@ fn run_vision_case(
     img_size: usize,
     expected_rows: usize,
     proj_dim: usize,
-) {
+) -> Vec<f32> {
     let dir = tempfile::tempdir().unwrap();
     let (policy, opened) = b.build_source(dir.path(), &format!("{name}.gguf"));
     let source = opened.admit_and_map(policy.clone(), || Ok(())).unwrap();
@@ -190,6 +190,7 @@ fn run_vision_case(
         .map(|(a, b)| (a - b).abs())
         .fold(0.0f32, f32::max);
     assert!(diff > 1e-5, "{name} output insensitive to input pixels");
+    v1
 }
 
 fn check_windowed_vision(b: &MmprojBuilder, patch: usize, projection: usize) {
@@ -655,8 +656,26 @@ fn vision_mmproj_families_execute_on_native_cpu() {
         b.add_zeros("mm.0.bias", &[h * 4]);
         b.add_f32("mm.2.weight", &[proj, h * 4], 29, 0.05);
         b.add_zeros("mm.2.bias", &[proj]);
-        run_vision_case("qwen25vl", &b, img, 4, proj);
+        let explicit = run_vision_case("qwen25vl", &b, img, 4, proj);
         check_windowed_vision(&b, patch, proj);
+        b.facts
+            .retain(|(key, _, _)| key != "clip.vision.projector_type");
+        b.str("clip.projector_type", "qwen2.5o");
+        let legacy = run_vision_case("legacy-omni-vision", &b, img, 4, proj);
+        assert_eq!(
+            legacy, explicit,
+            "legacy vision must execute the 2-D rotary RMSNorm projector"
+        );
+
+        b.u32("clip.vision.n_wa_pattern", 8);
+        let dir = tempfile::tempdir().unwrap();
+        let (policy, opened) = b.build_source(dir.path(), "legacy-windowed.gguf");
+        let source = opened.admit_and_map(policy, || Ok(())).unwrap();
+        let idx = source.gguf_index().unwrap();
+        let Err(error) = clip::resolve(&idx, opts()) else {
+            panic!("resolving the legacy projector must not admit an unbound windowed grid");
+        };
+        assert!(error.to_string().contains("clip.vision.n_wa_pattern"));
     }
 
     // 4. Pixtral / Mistral Small 3.1 (pure 2D RoPE + RMSNorm + SwiGLU + PatchMergerMlp)
@@ -927,16 +946,29 @@ fn vision_mmproj_families_execute_on_native_cpu() {
     }
 }
 
-fn run_audio_case(name: &str, b: &MmprojBuilder, n_mel: usize, frames: usize, proj_dim: usize) {
+fn run_audio_case(
+    name: &str,
+    b: &MmprojBuilder,
+    n_mel: usize,
+    frames: usize,
+    proj_dim: usize,
+) -> Vec<f32> {
+    run_audio_case_for(name, b, n_mel, frames, proj_dim, MmprojFrontend::Audio)
+}
+
+fn run_audio_case_for(
+    name: &str,
+    b: &MmprojBuilder,
+    n_mel: usize,
+    frames: usize,
+    proj_dim: usize,
+    frontend: MmprojFrontend,
+) -> Vec<f32> {
     let dir = tempfile::tempdir().unwrap();
     let (policy, opened) = b.build_source(dir.path(), &format!("{name}.gguf"));
     let source = opened.admit_and_map(policy.clone(), || Ok(())).unwrap();
     let idx = source.gguf_index().unwrap();
-    assert_eq!(
-        mmproj_frontend(&idx).unwrap(),
-        MmprojFrontend::Audio,
-        "{name}"
-    );
+    assert_eq!(mmproj_frontend(&idx).unwrap(), frontend, "{name}");
     let built = audio_mmproj::build(&idx, opts())
         .unwrap_or_else(|e| panic!("build audio {name} failed: {e}"));
     assert_eq!(built.model.projected_width, proj_dim, "{name} proj dim");
@@ -982,6 +1014,7 @@ fn run_audio_case(name: &str, b: &MmprojBuilder, n_mel: usize, frames: usize, pr
         .map(|(a, b)| (a - b).abs())
         .fold(0.0f32, f32::max);
     assert!(diff > 1e-5, "{name} audio output insensitive to input");
+    v1
 }
 
 #[test]
@@ -1146,7 +1179,57 @@ fn audio_mmproj_families_execute_on_native_cpu() {
         b.add_f32("a.blk.0.ffn_down.weight", &[h, ff], 66, 0.05);
         b.add_ones("a.post_ln.weight", &[h]);
         b.add_f32("mm.a.fc.weight", &[proj, h], 67, 0.06);
-        run_audio_case("gemma4a", &b, n_mel, 7, proj);
+        let explicit = run_audio_case("gemma4a", &b, n_mel, 7, proj);
+        let projector_key = |builder: &mut MmprojBuilder, from: &str, to: &str| {
+            builder
+                .tensors
+                .iter_mut()
+                .find(|(key, _, _, _)| key == from)
+                .unwrap()
+                .0 = to.into();
+        };
+        projector_key(&mut b, "mm.a.fc.weight", "mm.fc.weight");
+        let legacy = run_audio_case("audio-only-unscoped", &b, n_mel, 7, proj);
+        assert_eq!(
+            legacy, explicit,
+            "an unambiguous single audio role may use unscoped weights"
+        );
+        projector_key(&mut b, "mm.fc.weight", "mm.a.fc.weight");
+        b.bool("clip.has_vision_encoder", true);
+        b.str("clip.vision.projector_type", "mlp");
+        // These would also fit the audio MLP geometrically and must not be used by it.
+        b.add_f32("mm.0.weight", &[h, h], 68, 0.06);
+        b.add_f32("mm.2.weight", &[proj, h], 69, 0.06);
+        let combined = run_audio_case_for(
+            "combined-scoped-audio",
+            &b,
+            n_mel,
+            7,
+            proj,
+            MmprojFrontend::VisionAndAudio,
+        );
+        assert_eq!(
+            combined, explicit,
+            "unscoped vision weights must not change the audio output"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        b.tensors.retain(|(key, _, _, _)| key != "mm.a.fc.weight");
+        for (name, field, malformed) in [
+            ("missing-audio", "audio-scoped", false),
+            ("malformed-audio", "mm.a.fc.weight", true),
+        ] {
+            if malformed {
+                b.add_ones("mm.a.fc.weight", &[proj]);
+            }
+            let (policy, opened) = b.build_source(dir.path(), &format!("{name}.gguf"));
+            let source = opened.admit_and_map(policy, || Ok(())).unwrap();
+            let idx = source.gguf_index().unwrap();
+            let Err(error) = audio_mmproj::build(&idx, opts()) else {
+                panic!("{name} must not fall through to unscoped vision weights");
+            };
+            assert!(error.to_string().contains(field), "{name}: {error}");
+        }
     }
 
     // 5. Higgs-Audio (Whisper Conv1D + depthwise Conv1D downsample + ReLU MLP)
@@ -1176,7 +1259,37 @@ fn audio_mmproj_families_execute_on_native_cpu() {
         b.add_f32("mm.a.1.weight", &[proj, h], 80, 0.35);
         b.add_ones("mm.a.1.bias", &[proj]);
         b.add_f32("mm.a.2.weight", &[proj, proj], 81, 0.35);
-        run_audio_case("higgs_audio", &b, n_mel, 12, proj);
+        let scoped = run_audio_case("higgs_audio", &b, n_mel, 12, proj);
+        let downsample_aliases = b
+            .tensors
+            .iter_mut()
+            .filter(|(key, _, _, _)| key.starts_with("mm.a.downsample_conv."))
+            .map(|tensor| {
+                let scoped = tensor.clone();
+                tensor.0 = tensor.0.replacen("mm.a.", "mm.", 1);
+                scoped
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(downsample_aliases.len(), 2);
+        let mixed = run_audio_case("higgs_audio_mixed_aliases", &b, n_mel, 12, proj);
+        assert_eq!(
+            mixed, scoped,
+            "distinct audio slots may mix legacy and scoped names"
+        );
+
+        b.tensors.extend(downsample_aliases);
+        let dir = tempfile::tempdir().unwrap();
+        let (policy, opened) = b.build_source(dir.path(), "higgs_duplicate_downsample.gguf");
+        let source = opened.admit_and_map(policy, || Ok(())).unwrap();
+        let index = source.gguf_index().unwrap();
+        let Err(error) = audio_mmproj::build(&index, opts()) else {
+            panic!("two aliases for the same downsample slot must be rejected");
+        };
+        let error = error.to_string();
+        assert!(
+            error.contains("mm.downsample_conv.") && error.contains("not declared"),
+            "{error}"
+        );
     }
 
     // 6. MeraLion (Whisper Conv1D + stack_factor=2 + LN + linear0(SiLU) + gate_up(GLU) + linear2)

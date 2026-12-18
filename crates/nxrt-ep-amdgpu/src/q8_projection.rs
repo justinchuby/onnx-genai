@@ -21,11 +21,6 @@ pub(crate) struct Q8Geometry {
 }
 
 impl Q8Geometry {
-    pub(crate) fn from_node(node: &Node, opset: u64) -> Result<Self> {
-        let spec = gguf_functions::parse_verified(node);
-        Self::from_spec(node, opset, spec)
-    }
-
     pub(crate) fn from_spec(node: &Node, opset: u64, spec: Option<VerifiedGgufOp>) -> Result<Self> {
         let Some(VerifiedGgufOp::PackedMulMat(spec)) = spec else {
             return Err(EpError::KernelFailed(format!(
