@@ -2,11 +2,12 @@
 
 mod config;
 mod decode;
-pub use decode::InvalidEncodedImage;
+pub use decode::{InvalidEncodedImage, encoded_image_dimensions};
 mod encoded;
 mod grid;
 mod grouped;
 pub mod packed;
+mod unpadded;
 
 pub use config::{
     ImageLayout, ImagePreprocessConfig, ImageTilingConfig, ImageTilingSummary, Interpolation,

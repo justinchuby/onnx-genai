@@ -630,14 +630,14 @@ impl Engine {
                 &prompt_tokens,
                 chain.allocation_scope().clone(),
             )?),
-            Some((NativeSpeculationKind::Qwen4Mtp, width)) => {
+            Some((NativeSpeculationKind::GgufMtp, width)) => {
                 let runner = self
                     .proposer_pool
                     .lock()
                     .map_err(|_| anyhow::anyhow!("proposer pool lock poisoned"))?
                     .mtp()
-                    .context("named Qwen4 MTP request has no loaded MTP sidecar in proposer pool")?;
-                Some(crate::native_speculative::NativeSpeculativeExecution::qwen4_mtp(runner, width))
+                    .context("named GGUF MTP request has no loaded MTP sidecar in proposer pool")?;
+                Some(crate::native_speculative::NativeSpeculativeExecution::gguf_mtp(runner, width))
             }
             Some((NativeSpeculationKind::DFlash2, width)) => {
                 let runner = self
@@ -676,7 +676,7 @@ impl Engine {
             _ => None,
         };
         if let Some(explicit_mode) = options.speculative_mode.as_ref() {
-            let trunk_supports_mtp = self.trunk_supports_qwen4_mtp();
+            let trunk_supports_mtp = self.trunk_supports_gguf_mtp();
             let trunk_supports_dflash2 = self.trunk_supports_dflash2();
             self.proposer_pool
                 .lock()
@@ -697,7 +697,7 @@ impl Engine {
         let force_fresh_prefill = matches!(
             speculation.as_ref().map(|p| p.kind),
             Some(
-                NativeSpeculationKind::Qwen4Mtp
+                NativeSpeculationKind::GgufMtp
                     | NativeSpeculationKind::DFlash2
                     | NativeSpeculationKind::Dmtp
                     | NativeSpeculationKind::GgufEagle3
@@ -818,11 +818,11 @@ impl Engine {
                                     .context("Native n-gram plan lost its prepared proposer")?,
                             )
                         }
-                        NativeSpeculationKind::Qwen4Mtp => {
+                        NativeSpeculationKind::GgufMtp => {
                             crate::native_speculative::NativeSpeculativeDriver::from_execution(
                                 native,
                                 prepared_speculation.context(
-                                    "Native Qwen4 MTP named request lost its prepared proposer",
+                                    "Native GGUF MTP named request lost its prepared proposer",
                                 )?,
                             )
                         }
@@ -886,7 +886,7 @@ impl Engine {
                         .map(|prepared| NativeBufferedExecution::Speculative(Box::new(prepared)))?;
                     if let Ok(mut pool) = self.proposer_pool.lock() {
                         let strategy = match plan.kind {
-                            NativeSpeculationKind::Qwen4Mtp => "mtp",
+                            NativeSpeculationKind::GgufMtp => "mtp",
                             NativeSpeculationKind::DFlash2 => "dflash2",
                             NativeSpeculationKind::Dmtp => "dmtp",
                             NativeSpeculationKind::GgufEagle3 => "eagle3",

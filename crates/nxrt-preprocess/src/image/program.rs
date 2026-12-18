@@ -206,6 +206,11 @@ pub(super) enum DynamicResize {
         max_patches: usize,
         pooling_kernel_size: usize,
     },
+    LongestEdgeOpenCv {
+        max_edge: u32,
+        patch_size: usize,
+        merge_size: usize,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -547,6 +552,42 @@ impl ImagePreprocessor {
             .context("failed to allocate prepared image batch")?;
         for (image_index, image) in images.iter().enumerate() {
             validate_source_image(image, image_index)?;
+            if let Some(DynamicResize::LongestEdgeOpenCv {
+                max_edge,
+                patch_size,
+                merge_size,
+            }) = self.program.dynamic_resize
+            {
+                anyhow::ensure!(
+                    images.len() == 1,
+                    "unpadded longest-edge resize expects one image per request; split the image batch"
+                );
+                let original_size = (image.width(), image.height());
+                let plan = super::ImageGridPlan::for_longest_edge_resize(
+                    original_size,
+                    patch_size,
+                    merge_size,
+                    max_edge,
+                )?;
+                let (width, height) = plan.pixel_dimensions();
+                let pixels = super::unpadded::bicubic_nchw(
+                    &image.to_rgb8(),
+                    (width, height),
+                    |channel, value| super::transform::apply_value_ops(value, channel, value_ops),
+                );
+                prepared.push(PreparedImage {
+                    original_size,
+                    transformed_size: (width, height),
+                    tile_grid: TileGrid {
+                        columns: 1,
+                        rows: 1,
+                    },
+                    tile_size: (width as usize, height as usize),
+                    tiles: vec![pixels],
+                    validity_masks: None,
+                });
+                continue;
+            }
             let tiled = tile_image(image, &self.config, &self.program)?;
             let grid = tiled.grid;
             let image_tiles = tiled.tiles;
@@ -751,6 +792,40 @@ fn typed_program_from_metadata(
                     resize_pad_rgb = rgb;
                 }
                 let mode_name = transform.mode.as_deref().unwrap_or("stretch");
+                if mode_name == "longest_edge_align" {
+                    let Some(ImageSize::Square(max_edge)) = transform.size else {
+                        anyhow::bail!(
+                            "longest_edge_align resize requires a square size declaring the longest-edge limit"
+                        );
+                    };
+                    anyhow::ensure!(
+                        transform.interpolation.as_deref() == Some("bicubic_opencv"),
+                        "longest_edge_align resize requires bicubic_opencv interpolation"
+                    );
+                    let patch_size = transform
+                        .patch_size
+                        .context("longest_edge_align resize requires patch_size")?;
+                    let merge_size = transform
+                        .merge_size
+                        .context("longest_edge_align resize requires merge_size")?;
+                    super::ImageGridPlan::for_longest_edge_resize(
+                        (1, 1),
+                        patch_size,
+                        merge_size,
+                        max_edge,
+                    )?;
+                    dynamic_resize = Some(DynamicResize::LongestEdgeOpenCv {
+                        max_edge,
+                        patch_size,
+                        merge_size,
+                    });
+                    resize = Some((
+                        ImageSize::Square(max_edge),
+                        ResizeMode::Fixed,
+                        Interpolation::PillowBicubic,
+                    ));
+                    continue;
+                }
                 let mode = match mode_name {
                     "stretch" | "fixed" | "fixed_size" => ResizeMode::Fixed,
                     "crop" | "shortest_edge" | "shortest_edge_center_crop" => {
@@ -863,6 +938,13 @@ fn typed_program_from_metadata(
                 value_ops.push(ValueOp::Normalize { mean, std });
             }
             "tile" => {
+                anyhow::ensure!(
+                    !matches!(
+                        dynamic_resize,
+                        Some(DynamicResize::LongestEdgeOpenCv { .. })
+                    ),
+                    "longest_edge_align resize is unpadded and cannot be combined with tiling"
+                );
                 if tiling.is_some() || patchified || padded {
                     anyhow::bail!("tile must occur once and before patchify or pad");
                 }

@@ -280,7 +280,7 @@ pub struct NativeDecodeSession {
     /// Bounded step-state traces captured during the most recent `2 <= S <= 12`
     /// verify forward for zero-replay partial acceptance rollback.
     last_verify_traces: Option<verify_traces::VerifyStepTraces>,
-    /// Last committed row of `mtp_hidden_state` (`[streams * hidden]`) for Qwen4 MTP / DMTP.
+    /// Last committed row of `mtp_hidden_state` (`[streams * hidden]`) for GGUF MTP / DMTP.
     last_mtp_hidden: Option<Vec<f32>>,
     /// All committed rows `(row_count, flat_f32)` of `mtp_hidden_state` from the
     /// most recent prefill or verify forward (used to sync MTP sidecar KV).
@@ -2434,7 +2434,7 @@ impl NativeDecodeSession {
     }
 
     /// Always execute a greedy forward with explicit per-step activation inputs
-    /// (such as `hidden_states` for Qwen4 MTP), returning the last-row argmax
+    /// (such as `hidden_states` for GGUF MTP), returning the last-row argmax
     /// token without copying full vocabulary logits on Host/Plugin backends.
     pub(crate) fn decode_greedy_with_step_inputs(
         &mut self,
@@ -2534,6 +2534,7 @@ impl NativeDecodeSession {
             );
         }
         if !accepted_tokens.is_empty()
+            && self.has_verify_trace_outputs()
             && self.try_commit_verify_traces(snapshot, base_len, accepted_tokens)?
         {
             return Ok(());
@@ -4688,6 +4689,12 @@ impl NativeDecodeSession {
             self.target_verification == nxrt_metadata::TargetVerification::PrefixEquivalent
                 && !self.has_semantic_node_state()?,
         )
+    }
+
+    pub(crate) fn gguf_mtp_target_is_admitted(&mut self) -> anyhow::Result<bool> {
+        Ok(self.has_mtp_hidden_output()
+            && (self.has_verify_trajectories() || self.supports_past_snapshots())
+            && self.batch_verification_is_admitted()?)
     }
 }
 

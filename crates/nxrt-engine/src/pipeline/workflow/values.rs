@@ -508,26 +508,6 @@ pub(super) fn resolve_workflow_shape(
         .collect()
 }
 
-pub(super) fn resolve_workflow_adapter_shape(
-    contract: &TensorContract,
-    _symbols: &HashMap<String, i64>,
-) -> anyhow::Result<Vec<i64>> {
-    contract
-        .shape
-        .iter()
-        .map(|dimension| match dimension {
-            TensorDimension::Fixed(value) => Ok(*value),
-            // Adapter outputs are produced before their concrete dimensions
-            // exist. A symbol here is a typed dynamic axis, not permission to
-            // borrow an equal-spelled extent from another component artifact
-            // (for example a source image and generated latent that both call
-            // their private axes "height").
-            TensorDimension::Symbol(_) => Ok(-1),
-            TensorDimension::Any => Ok(-1),
-        })
-        .collect()
-}
-
 pub(super) fn workflow_iteration_value(
     index: usize,
     contract: &TensorContract,

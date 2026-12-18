@@ -23,12 +23,12 @@ use crate::native_speculative::dflash2::DFlash2Runner;
 #[cfg(feature = "native-backend")]
 use crate::native_speculative::eagle3::GgufEagle3Runner;
 #[cfg(feature = "native-backend")]
-use crate::native_speculative::qwen4_mtp::Qwen4MtpRunner;
+use crate::native_speculative::gguf_mtp::GgufMtpRunner;
 
 #[derive(Default)]
 pub(crate) struct ProposerPool {
     #[cfg(feature = "native-backend")]
-    mtp: Option<Arc<Mutex<Qwen4MtpRunner>>>,
+    mtp: Option<Arc<Mutex<GgufMtpRunner>>>,
     #[cfg(feature = "native-backend")]
     mtp_path: Option<String>,
     #[cfg(feature = "native-backend")]
@@ -48,13 +48,13 @@ impl ProposerPool {
     }
 
     #[cfg(feature = "native-backend")]
-    pub(crate) fn install_mtp(&mut self, runner: Qwen4MtpRunner) {
+    pub(crate) fn install_mtp(&mut self, runner: GgufMtpRunner) {
         self.mtp_path = Some(runner.path().display().to_string());
         self.mtp = Some(Arc::new(Mutex::new(runner)));
     }
 
     #[cfg(feature = "native-backend")]
-    pub(crate) fn mtp(&self) -> Option<Arc<Mutex<Qwen4MtpRunner>>> {
+    pub(crate) fn mtp(&self) -> Option<Arc<Mutex<GgufMtpRunner>>> {
         self.mtp.as_ref().map(Arc::clone)
     }
 
@@ -168,7 +168,7 @@ impl ProposerPool {
                 }
                 if !trunk_supports_mtp {
                     bail!(
-                        "loaded trunk does not export Qwen4 MTP hidden states and verify trajectories; MTP requires a Plugin/Metal Qwen4Exp GGUF trunk"
+                        "GGUF MTP requires a Native target that exports mtp_hidden_state and supports prefix-equivalent verification with restorable state"
                     );
                 }
                 #[cfg(feature = "native-backend")]

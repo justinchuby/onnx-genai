@@ -2791,8 +2791,9 @@ impl Engine {
             .import()
             .map(|imp| imp.sources.clone())
             .unwrap_or_default();
-        let trunk_supports_mtp =
-            native_session.has_mtp_hidden_output() && native_session.has_verify_trace_outputs();
+        let trunk_supports_mtp = native_session
+            .gguf_mtp_target_is_admitted()
+            .context("resolve Native target verification capability for GGUF MTP")?;
         let trunk_supports_dflash2 =
             native_session.has_hidden_tap_output() && native_session.has_verify_trace_outputs();
         let trunk_tap_layers = if trunk_supports_dflash2 {
@@ -2812,6 +2813,7 @@ impl Engine {
             onnx_load_limits: config.onnx_load_limits,
             trunk_gguf_sources: trunk_gguf_sources.clone(),
             trunk_tap_layers: trunk_tap_layers.clone(),
+            trunk_supports_mtp,
         });
         let proposer_pool = build_sidecar_proposer_pool(
             &config,
@@ -2925,12 +2927,13 @@ fn build_sidecar_proposer_pool(
     if let Some(mtp_path) = &config.speculative_pool.mtp_sidecar {
         if !trunk_supports_mtp {
             anyhow::bail!(
-                "cannot load --mtp-model '{}': trunk does not export mtp_hidden_state and verify trajectories (requires a Plugin/Metal Qwen4Exp GGUF trunk)",
+                "cannot load --mtp-model '{}': target must export mtp_hidden_state and support prefix-equivalent verification with restorable state; load a compatible Native target",
                 mtp_path.display()
             );
         }
-        let runner = crate::native_speculative::qwen4_mtp::Qwen4MtpRunner::load_from_gguf(
+        let runner = crate::native_speculative::gguf_mtp::GgufMtpRunner::load_from_gguf(
             mtp_path,
+            trunk_gguf_sources,
             native_device.clone(),
             config.context_limit,
             config.gguf_import.kv_storage,

@@ -83,6 +83,35 @@ pub struct ImageGridPlan {
 }
 
 impl ImageGridPlan {
+    /// Fit without padding: cap the longest edge, then round each edge up to a
+    /// whole merge group. The declared edge limit must itself be aligned.
+    pub fn for_longest_edge_resize(
+        source_pixels: (u32, u32),
+        patch_size: usize,
+        merge_size: usize,
+        max_edge: u32,
+    ) -> anyhow::Result<Self> {
+        let (width, height) = source_pixels;
+        validate_image_dimensions(width, height, "source image grid")?;
+        let alignment = patch_size
+            .checked_mul(merge_size)
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|&n| n > 0)
+            .context(
+                "longest-edge resize requires a positive patch/merge alignment within uint32",
+            )?;
+        ensure!(
+            max_edge > 0 && max_edge.is_multiple_of(alignment),
+            "longest-edge limit {max_edge} must be a positive multiple of the {alignment}-pixel patch/merge alignment"
+        );
+        let longest = u64::from(width.max(height));
+        let scale = longest.min(u64::from(max_edge));
+        let alignment = u64::from(alignment);
+        let align =
+            |n: u32| ((u64::from(n) * scale).div_ceil(longest * alignment) * alignment) as u32;
+        Self::from_resized_dimensions((align(width), align(height)), patch_size, merge_size)
+    }
+
     /// Validate already-resolved pixels against the projector's spatial layout.
     pub fn from_resized_dimensions(
         pixels: (u32, u32),

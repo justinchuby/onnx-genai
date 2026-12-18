@@ -576,18 +576,14 @@ impl Engine {
         if prompt_tokens.is_empty() && pipeline_request.is_none() {
             anyhow::bail!("prompt must contain at least one token");
         }
-        let prompt_positions = match pipeline_request.as_ref().and_then(|request| {
-            self._prepared_model
-                .as_ref()
-                .and_then(|model| model.image_input_contract())
-                .filter(|contract| request.inputs.contains_key(contract.encoded_input))
-        }) {
-            Some(contract) => prompt_tokens
-                .len()
-                .checked_add(contract.feature_positions)
-                .context("expanded Native prompt positions overflow")?,
-            None => prompt_tokens.len(),
+        let image_positions = match (self._prepared_model.as_ref(), pipeline_request.as_ref()) {
+            (Some(model), Some(request)) => model.image_feature_positions(request)?,
+            _ => 0,
         };
+        let prompt_positions = prompt_tokens
+            .len()
+            .checked_add(image_positions)
+            .context("expanded Native prompt positions overflow")?;
         options.max_context = self.max_context_for_request(&options);
         self.apply_generation_context_limit(prompt_positions, &mut options)?;
         let chain = self
@@ -642,14 +638,14 @@ impl Engine {
                 &prompt_tokens,
                 chain.allocation_scope().clone(),
             )?),
-            Some((NativeSpeculationKind::Qwen4Mtp, width)) => {
+            Some((NativeSpeculationKind::GgufMtp, width)) => {
                 let runner = self
                     .proposer_pool
                     .lock()
                     .map_err(|_| anyhow::anyhow!("proposer pool lock poisoned"))?
                     .mtp()
-                    .context("Qwen4 MTP request has no loaded MTP sidecar in proposer pool; attach one with --mtp-model or POST /v1/speculative")?;
-                Some(crate::native_speculative::NativeSpeculativeExecution::qwen4_mtp(runner, width))
+                    .context("GGUF MTP request has no loaded MTP sidecar in proposer pool; attach one with --mtp-model or POST /v1/speculative")?;
+                Some(crate::native_speculative::NativeSpeculativeExecution::gguf_mtp(runner, width))
             }
             Some((NativeSpeculationKind::DFlash2, width)) => {
                 let runner = self
@@ -833,11 +829,11 @@ impl Engine {
                                     .context("Native n-gram plan lost its prepared proposer")?,
                             )
                         }
-                        NativeSpeculationKind::Qwen4Mtp => {
+                        NativeSpeculationKind::GgufMtp => {
                             crate::native_speculative::NativeSpeculativeDriver::from_execution(
                                 native_session,
                                 prepared_speculation.context(
-                                    "Native Qwen4 MTP cold request lost its prepared proposer",
+                                    "Native GGUF MTP cold request lost its prepared proposer",
                                 )?,
                             )
                         }
@@ -906,7 +902,7 @@ impl Engine {
                 self.last_speculative_stats = stats;
                 if let Ok(mut pool) = self.proposer_pool.lock() {
                     let strategy = match plan.kind {
-                        NativeSpeculationKind::Qwen4Mtp => "mtp",
+                        NativeSpeculationKind::GgufMtp => "mtp",
                         NativeSpeculationKind::DFlash2 => "dflash2",
                         NativeSpeculationKind::Dmtp => "dmtp",
                         NativeSpeculationKind::GgufEagle3 => "eagle3",

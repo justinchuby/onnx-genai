@@ -97,6 +97,20 @@ why aliasing is genuinely unsound.
      `Buffer::acquire`, UMA pre-faulting, explicit `StateAliasing` on fixed KV
      groups, and no swallowed `snapshot_recurrent_state()` errors.
 
+## Bring up a draft on the full target path
+
+- Check the vocabulary in both directions. A draft can propose an ID that the
+  target must embed before verification can reject it. Matched hidden widths
+  and a successfully loaded draft graph are not enough.
+- Follow the target hidden row through prefill, proposal, verification and
+  refresh. Batch verification needs prefix-equivalent target semantics and
+  either step traces or an exact restorable boundary with accepted-token
+  replay. Don't require traces when replay is valid, or advertise a proposer
+  whose runtime gate will never run it.
+- Compare greedy output with speculation disabled on the same weights and
+  capture actual proposed/accepted counts. Check a partial acceptance too;
+  passing only the full-accept case misses both rollback and refresh.
+
 ## Pre-merge checklist for hot-path PRs
 
 ```sh

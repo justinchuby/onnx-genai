@@ -2156,9 +2156,7 @@ impl WorkflowRuntime {
         Ok(())
     }
 
-    // Adapter invocations carry the full component context: its declaration,
-    // both port maps, the tensor pool, and the two symbol scopes it resolves
-    // shapes against. Bundling them would only rename the same seven facts.
+    // Keep the shared WorkflowAdapterExecutor callback signature.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn run_image_preprocess_adapter(
         &self,
@@ -2167,7 +2165,7 @@ impl WorkflowRuntime {
         outputs: &std::collections::BTreeMap<String, String>,
         declaration: &nxrt_metadata::WorkflowComponent,
         values: &mut PipelineTensors,
-        package_symbols: &HashMap<String, i64>,
+        _package_symbols: &HashMap<String, i64>,
         component_symbols: &mut HashMap<String, i64>,
     ) -> anyhow::Result<()> {
         let output_scope = preprocessing_output_scope(component, declaration)?;
@@ -2219,7 +2217,7 @@ impl WorkflowRuntime {
                 pixels.name
             )
         })?;
-        let target_shape = resolve_workflow_adapter_shape(pixel_contract, package_symbols)?;
+        let target_shape = super::super::workflow_adapter_shape(pixel_contract);
         let processor = nxrt_preprocess::image::GroupedVisionPreprocessor::from_input_and_program(
             component,
             &target_shape,

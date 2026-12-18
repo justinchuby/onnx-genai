@@ -41,7 +41,7 @@ pub enum SpeculationType {
     #[value(name = "ngram-map-k4v")]
     NgramMapK4v,
     NgramMod,
-    /// Native Qwen4Exp MTP sidecar from the hot-switchable proposer pool.
+    /// Native GGUF MTP sidecar from the hot-switchable proposer pool.
     Mtp,
     /// DFlash2 parallel diffusion drafter from the proposer pool.
     Dflash2,
@@ -171,7 +171,7 @@ pub struct EngineArgs {
     #[arg(long, overrides_with = "spec_ngram_mod_n_max", value_parser = clap::value_parser!(u16).range(0..=1024))]
     pub spec_ngram_mod_n_max: Option<u16>,
 
-    /// Path to a standalone Qwen4Exp Native MTP sidecar GGUF (e.g. `mtp-Qwen4-35B-A3B-Q8_0.gguf`)
+    /// Path to the matching standalone Native MTP sidecar GGUF (Qwen4Exp or NemoChonk).
     /// loaded into the zero-reload hot-switchable proposer pool.
     #[arg(long = "mtp-model", env = "ONNX_GENAI_MTP_MODEL", value_name = "FILE")]
     pub mtp_model: Option<std::path::PathBuf>,

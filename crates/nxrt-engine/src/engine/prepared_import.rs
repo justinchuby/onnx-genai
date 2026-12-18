@@ -66,8 +66,80 @@ pub(super) struct PreparedAudioGeometry {
 pub struct ImageInputContract {
     pub encoded_input: &'static str,
     pub insertion_input: &'static str,
-    pub feature_positions: usize,
     pub context_limit: usize,
+    geometry: ImageFeatureGeometry,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum ImageFeatureGeometry {
+    #[cfg_attr(not(feature = "native-backend"), allow(dead_code))]
+    Fixed(usize),
+    #[cfg(feature = "native-backend")]
+    Unpadded(nxrt_mobius::gguf::clip::UnpaddedImageContract),
+}
+
+impl ImageInputContract {
+    #[cfg(feature = "native-backend")]
+    pub(super) fn paired(
+        feature_positions: usize,
+        context_limit: usize,
+        unpadded: Option<nxrt_mobius::gguf::clip::UnpaddedImageContract>,
+    ) -> Self {
+        Self {
+            encoded_input: "image.encoded",
+            insertion_input: "image.insert_at",
+            context_limit,
+            geometry: unpadded.map_or(
+                ImageFeatureGeometry::Fixed(feature_positions),
+                ImageFeatureGeometry::Unpadded,
+            ),
+        }
+    }
+
+    /// Place the projector's lexical end marker after its last feature row.
+    pub fn suffix_with_end_marker<'a>(&self, suffix: &'a str) -> std::borrow::Cow<'a, str> {
+        #[cfg(feature = "native-backend")]
+        if let ImageFeatureGeometry::Unpadded(profile) = self.geometry
+            && let Some(marker) = profile.end_marker
+            && !suffix.starts_with(marker)
+        {
+            return std::borrow::Cow::Owned(format!("{marker}{suffix}"));
+        }
+        std::borrow::Cow::Borrowed(suffix)
+    }
+
+    /// Returns a count known before retrieving the image, if its grid is fixed.
+    pub fn fixed_feature_positions(&self) -> Option<usize> {
+        match self.geometry {
+            ImageFeatureGeometry::Fixed(positions) => Some(positions),
+            #[cfg(feature = "native-backend")]
+            ImageFeatureGeometry::Unpadded(_) => None,
+        }
+    }
+
+    /// Projected rows for the actual admitted image geometry, including separators.
+    pub fn feature_positions_for(&self, encoded: &[u8]) -> anyhow::Result<usize> {
+        let _ = encoded;
+        match self.geometry {
+            ImageFeatureGeometry::Fixed(positions) => Ok(positions),
+            #[cfg(feature = "native-backend")]
+            ImageFeatureGeometry::Unpadded(profile) => {
+                use nxrt_preprocess::image::{ImageGridPlan, encoded_image_dimensions};
+                let plan = ImageGridPlan::for_longest_edge_resize(
+                    encoded_image_dimensions(encoded)?,
+                    profile.patch_size,
+                    profile.merge_size,
+                    profile.max_edge,
+                )?;
+                Ok(plan.merged_feature_count()
+                    + if profile.row_break {
+                        plan.merged_grid().1 - 1
+                    } else {
+                        0
+                    })
+            }
+        }
+    }
 }
 
 /// A resolved model source. Its private imported product keeps the original
@@ -397,17 +469,8 @@ impl PreparedModel {
 
     pub fn image_input_contract(&self) -> Option<ImageInputContract> {
         #[cfg(feature = "native-backend")]
-        if let Some((feature_positions, context_limit)) = self
-            .imported
-            .as_ref()
-            .and_then(|imported| imported.image_geometry)
-        {
-            return Some(ImageInputContract {
-                encoded_input: "image.encoded",
-                insertion_input: "image.insert_at",
-                feature_positions,
-                context_limit,
-            });
+        if let Some(imported) = &self.imported {
+            return imported.image_geometry;
         }
         None
     }
@@ -741,7 +804,7 @@ pub(crate) struct PreparedImport {
     // Preserve the admitted request spelling alongside the canonical source.
     // Later workers compare known paths without reopening a replaced/unlinked file.
     pub(super) companion_selection: Option<GgufSourceSelection>,
-    pub(super) image_geometry: Option<(usize, usize)>,
+    pub(super) image_geometry: Option<ImageInputContract>,
     pub(super) audio_geometry: Option<PreparedAudioGeometry>,
     fixed_attention: bool,
     pub(super) residuals: Vec<nxrt_ir::ValueId>,
@@ -1236,7 +1299,7 @@ impl PreparedImport {
                 options.max_inline_bytes,
             ))
         .then_some("valid_tokens");
-        let export_mtp_hidden = valid_tokens.is_some()
+        let export_mtp_hidden = (valid_tokens.is_some() || module.supports_unpadded_mtp_hidden())
             && (config.speculative_pool.needs_mtp_hidden()
                 || matches!(
                     config.speculative_mode,
