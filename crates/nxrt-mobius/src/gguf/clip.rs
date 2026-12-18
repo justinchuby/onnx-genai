@@ -18,7 +18,7 @@ use crate::{
     nn::Activation,
 };
 use nxrt_loader::{GgufIndex, GgufMetadataValue as M};
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, num::NonZeroUsize};
 
 #[derive(Clone, Copy, Debug)]
 pub struct BuildOptions {
@@ -73,6 +73,62 @@ pub struct ResolvedVision {
 pub struct BuiltVision {
     pub model: clip::BuiltClip,
     pub image: ImageContract,
+}
+
+/// Opt-in windowed projector source and its no-padding pixel-area contract.
+/// Resolving the source does not expose a graph or enable serving admission.
+pub struct ResolvedWindowedVision {
+    module: clip::ClipModel,
+    limits: Limits,
+    window_pixels: usize,
+    full_every: NonZeroUsize,
+    patch_size: usize,
+    pixel_area: (usize, usize),
+    pub interpolation: ImageInterpolation,
+    pub mean: [f32; 3],
+    pub std: [f32; 3],
+}
+
+impl ResolvedWindowedVision {
+    pub fn patch_size(&self) -> usize {
+        self.patch_size
+    }
+
+    pub fn spatial_merge(&self) -> usize {
+        2
+    }
+
+    /// Inclusive pixel area bounds for the header-derived resize plan.
+    pub fn pixel_area(&self) -> (usize, usize) {
+        self.pixel_area
+    }
+
+    /// Compile for the plan's exact `(width, height)` before decoding pixels.
+    /// The graph's input is fixed Float32 `[1, 3, height, width]`; reuse the
+    /// compiled session only for this rectangle. No specializations are cached.
+    pub fn build_for_pixels(&self, pixels: (usize, usize)) -> Result<clip::BuiltClip> {
+        let module = self.module.clone().with_windowed_geometry(
+            pixels,
+            self.window_pixels,
+            self.full_every,
+        )?;
+        let (width, height) = pixels;
+        let (min, max) = self.pixel_area;
+        if width
+            .checked_mul(height)
+            .is_none_or(|area| !(min..=max).contains(&area))
+        {
+            return Err(bad(
+                "clip.vision.image_min_pixels / clip.vision.image_max_pixels",
+                &format!(
+                    "image {width}x{height} is outside the declared pixel area {min}..={max}; resize within the projector contract"
+                ),
+            ));
+        }
+        let mut built = VisionTask::default().build(&module, self.limits)?;
+        package_functions::package_gguf_functions(&mut built.artifact.graph)?;
+        Ok(built)
+    }
 }
 
 fn bad(field: &str, detail: &str) -> MobiusError {
@@ -499,6 +555,14 @@ fn infer_spatial_merge(declared: usize, trunk_width: usize, proj_in: usize) -> u
 }
 
 pub fn resolve(i: &GgufIndex<'_>, options: BuildOptions) -> Result<ResolvedVision> {
+    resolve_vision(i, options, false)
+}
+
+fn resolve_vision(
+    i: &GgufIndex<'_>,
+    options: BuildOptions,
+    windowed: bool,
+) -> Result<ResolvedVision> {
     if !matches!(
         i.metadata.get("general.architecture"),
         Some(M::String("clip"))
@@ -802,9 +866,9 @@ pub fn resolve(i: &GgufIndex<'_>, options: BuildOptions) -> Result<ResolvedVisio
         None
     };
 
-    // Fail closed when windowed vision attention is declared (e.g. Qwen2.5-VL n_wa_pattern > 0)
-    // rather than silently substituting global attention over unpermuted patches.
-    if let Some(wa) = opt_size(i, "clip.vision.n_wa_pattern")?
+    // The ordinary API never replaces declared window attention with global attention.
+    if !windowed
+        && let Some(wa) = opt_size(i, "clip.vision.n_wa_pattern")?
         && wa > 0
     {
         return Err(bad(
@@ -856,6 +920,98 @@ pub fn resolve(i: &GgufIndex<'_>, options: BuildOptions) -> Result<ResolvedVisio
         )?)?,
         image,
         projector_type: proj_type,
+    })
+}
+
+/// Resolve the Qwen2.5 projector for explicit, checked rectangle specialization.
+/// `planner_max_pixels` is the hard ceiling of the caller's image planner
+/// (for example `nxrt_preprocess::image::MAX_IMAGE_PIXELS`).
+pub fn resolve_windowed(
+    i: &GgufIndex<'_>,
+    options: BuildOptions,
+    planner_max_pixels: usize,
+) -> Result<ResolvedWindowedVision> {
+    if ProjectorRole::Vision.require(i)? != "qwen2.5vl_merger" {
+        return Err(bad(
+            "clip.vision.projector_type",
+            "windowed task requires the Qwen2.5 spatial merger",
+        ));
+    }
+    let full_every = opt_size(i, "clip.vision.n_wa_pattern")?
+        .and_then(NonZeroUsize::new)
+        .ok_or_else(|| {
+            bad(
+                "clip.vision.n_wa_pattern",
+                "periodic window schedule must be positive",
+            )
+        })?;
+    let window = opt_size(i, "clip.vision.window_size")?.unwrap_or(112);
+    let resolved = resolve_vision(i, options, true)?;
+    if resolved.module.mlp_spatial_merge() != Some(2) {
+        return Err(bad(
+            "clip.vision.spatial_merge_size",
+            "Qwen2.5 windowed vision requires the source's 2x2 spatial merger",
+        ));
+    }
+    let patch_size = resolved.image.patch_size;
+    let alignment = patch_size
+        .checked_mul(2)
+        .ok_or_else(|| bad("clip.vision.patch_size", "merged pixel edge overflows"))?;
+    let area = alignment
+        .checked_mul(alignment)
+        .ok_or_else(|| bad("clip.vision.patch_size", "merged pixel area overflows"))?;
+    let default_area = |rows| {
+        area.checked_mul(rows).ok_or_else(|| {
+            bad(
+                "clip.vision.patch_size",
+                "aligned image area budget overflows",
+            )
+        })
+    };
+    let supported_max = default_area(46 * 46)?;
+    let declared_max = opt_size(i, "clip.vision.image_max_pixels")?.unwrap_or(supported_max);
+    let max = declared_max.min(planner_max_pixels);
+    let min = opt_size(i, "clip.vision.image_min_pixels")?.unwrap_or(default_area(8)?);
+    let min_groups = min.div_ceil(area);
+    if min == 0 || min > max || min_groups > max / area || declared_max > supported_max {
+        return Err(bad(
+            "clip.vision.image_min_pixels / clip.vision.image_max_pixels",
+            &format!(
+                "declared pixel area {min}..={declared_max} must stay within the supported {supported_max}-pixel maximum, and its intersection with the {planner_max_pixels}-pixel planner ceiling must contain a complete {area}-pixel spatial group; correct the declared range or use a compatible planner"
+            ),
+        ));
+    }
+    // The score bound depends only on the patch count. Construct no graph
+    // until the caller supplies the actual rectangle.
+    let min_width = alignment.checked_mul(min_groups).ok_or_else(|| {
+        bad(
+            "clip.vision.image_min_pixels",
+            "minimum aligned pixel extent overflows",
+        )
+    })?;
+    resolved
+        .module
+        .clone()
+        .with_windowed_geometry((min_width, alignment), window, full_every)
+        .map_err(|error| {
+            bad(
+                "clip.vision.image_min_pixels / clip.vision.window_size",
+                &format!("no windowed graph fits minimum area {min} with window {window}: {error}"),
+            )
+        })?;
+    Ok(ResolvedWindowedVision {
+        module: resolved.module,
+        limits: Limits {
+            max_nodes: options.max_nodes,
+            max_inline_bytes: options.max_inline_bytes,
+        },
+        window_pixels: window,
+        full_every,
+        patch_size,
+        pixel_area: (min, max),
+        interpolation: resolved.image.interpolation,
+        mean: resolved.image.mean,
+        std: resolved.image.std,
     })
 }
 
