@@ -8,6 +8,8 @@ pub struct PrefillParticipant {
     pub model: String,
     pub load: Arc<PrefillLoad>,
     pub estimate: Option<PrefillCost>,
+    /// Use the alternate at this measured prompt length only while a peer decodes.
+    pub decode_guard_rows: Option<NonZeroUsize>,
 }
 
 /// One warm prefill measurement including the state handoff.
@@ -349,7 +351,16 @@ impl NativeDecodeSession {
         let mut host = trial.as_ref().is_none_or(|t| t.host());
         let _active = if let Some(p) = &participant {
             let group = &p.load;
-            if trial.is_none() {
+            if let Some(measured) = p.decode_guard_rows {
+                // Protect an active primary decoder without delaying idle requests
+                // or moving a populated KV cache. A busy alternate stays exclusive.
+                let slot = (measured.get() == rows && group.token.load(Ordering::Relaxed) > 0)
+                    .then(|| group.try_host())
+                    .flatten();
+                host = slot.is_some();
+                tracing::debug!(rows, ?mode, ?pressure, host, model=%p.model, "decode guard prefill");
+                slot
+            } else if trial.is_none() {
                 Some(group.enter(rows, true))
             } else {
                 let slot = host.then(|| group.try_host()).flatten();
@@ -475,6 +486,51 @@ mod tests {
     }
 
     #[test]
+    fn split_prefill_decode_guard_requires_a_peer_matching_rows_and_free_slot() -> anyhow::Result<()>
+    {
+        let mut target = super::super::tests::fixed_test_decoder(8)?;
+        let mut source = super::super::tests::fixed_test_decoder(8)?;
+        target.fixed_prefix_identity = Some([42; 32]);
+        source.fixed_prefix_identity = target.fixed_prefix_identity;
+        let group = Arc::new(PrefillLoad::default());
+        target.prefill_load = Some(Arc::new(PrefillParticipant {
+            model: "test".into(),
+            load: group.clone(),
+            estimate: None,
+            decode_guard_rows: NonZeroUsize::new(2),
+        }));
+        target.prefill_worker = Some(Box::new(Worker {
+            session: source,
+            min_tokens: NonZeroUsize::new(2).unwrap(),
+            calibration: None,
+        }));
+        let mut primary = |rows| {
+            target.run_prefill(rows, Output::Greedy, |d| {
+                assert!(d.prefill_load.is_some());
+                Ok(())
+            })
+        };
+        primary(2)?;
+        let prompt = group.enter(8, false);
+        primary(2)?;
+        drop(prompt);
+        let decode = group.enter(1, false);
+        primary(3)?;
+        let busy = group.try_host().unwrap();
+        primary(2)?;
+        drop(busy);
+        let cancelled: anyhow::Result<()> = target.run_prefill(2, Output::Greedy, |d| {
+            assert!(d.prefill_load.is_none() && group.try_host().is_none());
+            anyhow::bail!("cancelled")
+        });
+        assert!(cancelled.is_err() && group.try_host().is_some());
+        assert_eq!(target.decode_argmax(&[4, 5], 0)?, Some(0));
+        drop(decode);
+        assert_eq!(target.decode(&[2], 2)?[0][0], 11.);
+        Ok(())
+    }
+
+    #[test]
     fn split_prefill_busy_host_and_cancellation_do_not_spend_a_trial() -> anyhow::Result<()> {
         let mut target = super::super::tests::fixed_test_decoder(8)?;
         let mut source = super::super::tests::fixed_test_decoder(8)?;
@@ -485,6 +541,7 @@ mod tests {
             model: "test".into(),
             load: group.clone(),
             estimate: None,
+            decode_guard_rows: None,
         }));
         let mut c = Calibration::default();
         let mode = Output::LastLogits;

@@ -52,6 +52,9 @@ struct DriftSearch {
     arrival_after_prefill: Option<usize>,
     /// Mutually exclusive with a single leader. Each scenario is mandatory.
     arrival_mix: Option<Vec<Arrival>>,
+    /// Also try this follower on Host prefill only during a peer decode.
+    #[cfg(feature = "ane")]
+    decode_guard: Option<usize>,
     /// Use the all-Drift candidate as the exact reference and disqualify
     /// mismatching placements without suppressing execution errors.
     #[serde(default)]
@@ -66,6 +69,8 @@ struct DriftSearch {
 struct Placement {
     whole: Vec<usize>,
     decode_only: Vec<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    decode_guard: Option<usize>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     literal: Vec<usize>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -205,6 +210,34 @@ impl Config {
                 }
             }
         }
+        #[cfg(feature = "ane")]
+        if let Some(i) = search.decode_guard {
+            ensure!(
+                search.whole_reference
+                    && search.adaptive_prefill.is_empty()
+                    && self
+                        .models
+                        .get(i)
+                        .is_some_and(|m| m.id.is_some() && m.decode_steps > 0)
+                    && self.arrival_mix().is_some_and(|mix| {
+                        mix.iter()
+                            .any(|a| matches!(a.schedule, Schedule::DuringDecode(j) if j != i))
+                            && mix.iter().any(|a| a.schedule == Schedule::Isolated)
+                    }),
+                "decode_guard index {i} needs whole_reference, an HTTP model with decode steps, no adaptive_prefill, and both Isolated and a peer DuringDecode in arrival_mix"
+            );
+            ensure!(
+                plans.len() < search.max_candidates.get(),
+                "decode_guard exceeds max_candidates. Raise the limit or omit decode_guard"
+            );
+            let whole = plans
+                .iter()
+                .find(|p| p.whole.len() == self.models.len())
+                .context("decode_guard requires enough eligible Drift sessions for every model")?;
+            let mut guarded = whole.with_adaptive(&[i]);
+            guarded.decode_guard = Some(i);
+            plans.push(guarded);
+        }
         // Independent alternatives form a bounded Cartesian product. A
         // whole Drift session uses neither ANE constants nor input surfaces.
         for (enabled, option, eligible, push) in [
@@ -322,8 +355,13 @@ enum Event {
     Prefilled,
     Finished(Measure),
 }
+struct Start {
+    arrival: Instant,
+    // Serial warms the alternate before any timed replay.
+    alternate: bool,
+}
 struct Worker {
-    start: mpsc::Sender<Instant>,
+    start: mpsc::Sender<Start>,
     results: mpsc::Receiver<anyhow::Result<Event>>,
     ready: mpsc::Receiver<anyhow::Result<Ready>>,
 }
@@ -332,8 +370,9 @@ fn serve(
     model: &Model,
     drift: Option<&Path>,
     split: bool,
+    guarded: bool,
     ready: &mpsc::Sender<anyhow::Result<Ready>>,
-    start: mpsc::Receiver<Instant>,
+    start: mpsc::Receiver<Start>,
     results: &mpsc::Sender<anyhow::Result<Event>>,
 ) -> anyhow::Result<()> {
     // The two phase-specific sessions share the declared per-model ceiling.
@@ -454,7 +493,8 @@ fn serve(
     {
         return Ok(());
     }
-    while let Ok(arrival) = start.recv() {
+    while let Ok(Start { arrival, alternate }) = start.recv() {
+        let primary_prefill = guarded && !alternate;
         native.reset()?;
         if let Some(next) = decode.as_deref_mut() {
             next.reset()?;
@@ -473,7 +513,7 @@ fn serve(
             } else {
                 std::slice::from_ref(&token)
             };
-            let active = if step == 0 {
+            let active = if step == 0 && !primary_prefill {
                 &mut *native
             } else {
                 decode.as_deref_mut().unwrap_or(&mut *native)
@@ -500,7 +540,7 @@ fn serve(
             drop(logits);
             if step == 0 {
                 prefill_ms = before.elapsed().as_secs_f64() * 1000.;
-                if let Some(next) = decode.as_deref_mut() {
+                if !primary_prefill && let Some(next) = decode.as_deref_mut() {
                     let begin = Instant::now();
                     native.transfer_fixed_prefix_to(next)?;
                     handoff_ms = begin.elapsed().as_secs_f64() * 1000.;
@@ -656,7 +696,10 @@ fn trial(
         let first = workers
             .get(index)
             .context("missing leading decoder in arrival replay")?;
-        first.start.send(start)?;
+        first.start.send(Start {
+            arrival: start,
+            alternate: false,
+        })?;
         first.prefilled()?;
         Some(index)
     } else {
@@ -673,10 +716,13 @@ fn trial(
         if Some(i) == leader {
             continue;
         }
-        worker.start.send(if schedule == Schedule::Isolated {
-            Instant::now()
-        } else {
-            arrival
+        worker.start.send(Start {
+            alternate: leader.is_some() || schedule == Schedule::Serial,
+            arrival: if schedule == Schedule::Isolated {
+                Instant::now()
+            } else {
+                arrival
+            },
         })?;
         if serial || schedule == Schedule::Staggered {
             worker.prefilled()?
@@ -1052,11 +1098,25 @@ fn run_budget(config: Config) -> anyhow::Result<()> {
     for (index, drift) in config.placements()?.into_iter().enumerate() {
         let config = config.for_candidate(&drift);
         println!("{}", json!({"calibrating_drift":drift}));
+        let mut rejection = "latency_limits";
         let score = with_workers(
             &config,
             &drift,
             config.drift_search.is_none(),
             |workers, assigned, _| {
+                if let Some(i) = drift.decode_guard {
+                    if assigned[i].is_empty() {
+                        rejection = "no_funded_guard_regions";
+                        return Ok(None);
+                    }
+                    trial(
+                        workers,
+                        Schedule::Isolated,
+                        "primary_warmup",
+                        0,
+                        &mut reference,
+                    )?;
+                }
                 let score = measure(&config, workers, assigned, &mut reference)?;
                 if config.drift_search.is_none() {
                     let selected = score
@@ -1088,7 +1148,7 @@ fn run_budget(config: Config) -> anyhow::Result<()> {
             return Ok(());
         }
         let Some(score) = score else {
-            println!("{}", json!({"candidate":drift,"rejected":"latency_limits"}));
+            println!("{}", json!({"candidate":drift,"rejected":rejection}));
             continue;
         };
         println!(
@@ -1127,13 +1187,19 @@ fn run_budget(config: Config) -> anyhow::Result<()> {
             println!("{}", json!({"validating_prefill_alternatives":deployed}));
         }
         with_workers(&config, &deployed, true, |workers, _, _costs| {
-            trial(
-                workers,
-                selected.schedules[0],
-                "validation_warmup",
-                0,
-                &mut reference,
-            )?;
+            let warmup = if deployed.decode_guard.is_some() {
+                trial(
+                    workers,
+                    Schedule::Serial,
+                    "alternate_warmup",
+                    0,
+                    &mut reference,
+                )?;
+                Schedule::Isolated
+            } else {
+                selected.schedules[0]
+            };
+            trial(workers, warmup, "validation_warmup", 0, &mut reference)?;
             for &schedule in &selected.schedules {
                 validate_latency(&config, workers, schedule, &mut reference)?;
             }
@@ -1191,6 +1257,7 @@ fn with_workers<T>(
                     model,
                     library,
                     drift.decode_only.contains(&i),
+                    drift.decode_guard == Some(i),
                     &ready_tx,
                     rx,
                     &tx,
@@ -1227,7 +1294,9 @@ fn with_workers<T>(
                 let route = if drift.whole.contains(&i) {
                     Route::Drift
                 } else if drift.decode_only.contains(&i) {
-                    if config
+                    if drift.decode_guard == Some(i) {
+                        Route::DecodeGuard { regions }
+                    } else if config
                         .drift_search
                         .as_ref()
                         .is_some_and(|s| s.adaptive_prefill.contains(&i))
@@ -1456,6 +1525,8 @@ mod tests {
                 compare_staged: false,
                 arrival_after_prefill: None,
                 arrival_mix: None,
+                #[cfg(feature = "ane")]
+                decode_guard: None,
                 whole_reference: false,
                 #[cfg(feature = "ane")]
                 adaptive_prefill: vec![],
@@ -1470,6 +1541,42 @@ mod tests {
         };
         config.drift_search = search(vec![0, 1, 2], 3, 8);
         config.drift_search.as_mut().unwrap().whole_reference = true;
+        #[cfg(feature = "ane")]
+        {
+            let mut guarded = config.clone();
+            guarded.models[0].id = Some("guarded".into());
+            let search = guarded.drift_search.as_mut().unwrap();
+            search.decode_guard = Some(0);
+            search.arrival_mix = Some(
+                serde_json::from_value(json!([
+                    {"schedule":"Isolated","weight":2},
+                    {"schedule":{"DuringDecode":1},"weight":1}
+                ]))
+                .unwrap(),
+            );
+            assert!(
+                guarded
+                    .placements()
+                    .unwrap_err()
+                    .to_string()
+                    .contains("max_candidates")
+            );
+            guarded.drift_search.as_mut().unwrap().max_candidates = NonZeroUsize::new(9).unwrap();
+            let plans = guarded.placements().unwrap();
+            assert_eq!(plans.len(), 9);
+            let extra = plans.iter().find(|p| p.decode_guard == Some(0)).unwrap();
+            assert_eq!(extra.whole, [1, 2]);
+            assert_eq!(extra.decode_only, [0]);
+            guarded
+                .drift_search
+                .as_mut()
+                .unwrap()
+                .arrival_mix
+                .as_mut()
+                .unwrap()
+                .pop();
+            assert!(guarded.placements().is_err());
+        }
         let plans = config.placements().unwrap();
         assert_eq!(plans.len(), 8);
         assert_eq!(plans[0].whole, [0, 1, 2]);
@@ -1499,6 +1606,7 @@ mod tests {
             let selected = Placement {
                 whole: vec![0],
                 decode_only: vec![2],
+                decode_guard: None,
                 literal: vec![],
                 staged: vec![],
             };
@@ -1649,7 +1757,7 @@ mod tests {
             });
             let tx = tx.clone();
             std::thread::spawn(move || {
-                let arrival = receive.recv().unwrap();
+                let arrival = receive.recv().unwrap().arrival;
                 events.send(Ok(Event::Prefilled)).unwrap();
                 tx.send((i, arrival, Instant::now())).unwrap();
                 events
@@ -1731,6 +1839,7 @@ mod tests {
                 .recv_timeout(std::time::Duration::from_secs(5))
         };
         let start = receive(1)?;
+        assert!(!start.alternate);
         assert!(matches!(
             channels[0].0.try_recv(),
             Err(mpsc::TryRecvError::Empty)
@@ -1738,8 +1847,12 @@ mod tests {
         let release = Instant::now();
         channels[1].1.send(Ok(Event::Prefilled))?;
         let arrival = receive(0)?;
-        assert!(arrival >= release && arrival >= start);
-        assert_eq!(arrival, receive(2)?);
+        assert!(
+            arrival.alternate && arrival.arrival >= release && arrival.arrival >= start.arrival
+        );
+        let other = receive(2)?;
+        assert!(other.alternate);
+        assert_eq!(arrival.arrival, other.arrival);
         for i in [2, 0, 1] {
             if i != 1 {
                 channels[i].1.send(Ok(Event::Prefilled))?;

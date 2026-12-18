@@ -46,6 +46,9 @@ pub struct Assignment {
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Route {
     Drift,
+    DecodeGuard {
+        regions: Regions,
+    },
     Adaptive {
         host_ns: std::num::NonZeroU64,
         regions: Regions,
@@ -101,11 +104,24 @@ impl FleetPlan {
                 m.id
             );
             let (Route::Host { regions, .. }
+            | Route::DecodeGuard { regions }
             | Route::Split { regions }
             | Route::Adaptive { regions, .. }) = &m.route
             else {
                 continue;
             };
+            if matches!(m.route, Route::DecodeGuard { .. }) {
+                ensure!(
+                    m.prompt_rows.get() > 1
+                        && !regions.0.is_empty()
+                        && self
+                            .models
+                            .iter()
+                            .any(|other| other.id != m.id && matches!(other.route, Route::Drift)),
+                    "decode_guard for '{}' needs a multi-row prompt, funded regions and a Drift peer. Re-run --serve-plan",
+                    m.id
+                );
+            }
             let mut seen = HashSet::new();
             for &(node, bytes) in &regions.0 {
                 ensure!(
@@ -183,11 +199,13 @@ impl FleetPlan {
         if self
             .models
             .iter()
-            .any(|m| matches!(m.route, Route::Adaptive { .. }))
+            .any(|m| matches!(m.route, Route::Adaptive { .. } | Route::DecodeGuard { .. }))
         {
             config.prefill_load = Some(Arc::new(crate::native_decode::PrefillParticipant {
                 model: m.id.clone(),
                 load: self.load.clone(),
+                decode_guard_rows: matches!(m.route, Route::DecodeGuard { .. })
+                    .then_some(m.prompt_rows),
                 estimate: match &m.route {
                     Route::Adaptive { host_ns, .. } => Some(crate::native_decode::PrefillCost {
                         rows: m.prompt_rows,
@@ -208,14 +226,22 @@ impl FleetPlan {
                 config.host_placement = Some(policy(regions, *decode, *drift_projection));
                 "host"
             }
-            Route::Split { regions } | Route::Adaptive { regions, .. } => {
+            Route::Split { regions }
+            | Route::Adaptive { regions, .. }
+            | Route::DecodeGuard { regions } => {
                 let adaptive = matches!(m.route, Route::Adaptive { .. });
                 config.host_prefill = Some(crate::native_decode::HostPrefill {
                     placement: policy(regions, false, false),
                     calibrate: adaptive,
                     min_tokens: NonZeroUsize::new(2).unwrap(),
                 });
-                if adaptive { "adaptive" } else { "split" }
+                if adaptive {
+                    "adaptive"
+                } else if matches!(m.route, Route::DecodeGuard { .. }) {
+                    "decode_guard"
+                } else {
+                    "split"
+                }
             }
         };
         tracing::info!(
@@ -364,6 +390,25 @@ mod tests {
         assert!(Arc::ptr_eq(&a.load, &b.load));
         let loaded: FleetPlan = serde_json::from_slice(&serde_json::to_vec(&plan)?)?;
         assert!(!Arc::ptr_eq(&loaded.load, &a.load));
+        plan.models[0].route = Route::DecodeGuard {
+            regions: Regions(vec![]),
+        };
+        assert!(plan.validate().is_err());
+        plan.models[0].prompt_rows = NonZeroUsize::new(2).unwrap();
+        assert!(plan.validate().is_err());
+        plan.models[0].route = Route::DecodeGuard {
+            regions: Regions(vec![(1, NonZeroUsize::MIN)]),
+        };
+        let mut protected = base.clone();
+        plan.configure("local", path, &mut protected)?;
+        assert!(!protected.host_prefill.unwrap().calibrate);
+        assert_eq!(
+            protected.prefill_load.unwrap().decode_guard_rows,
+            NonZeroUsize::new(2)
+        );
+        plan.models.pop();
+        assert!(plan.validate().is_err());
+        plan.models[0].route = Route::Drift;
         base.context_limit = Some(NonZeroUsize::MIN);
         assert!(plan.configure("local", path, &mut base).is_err());
         Ok(())

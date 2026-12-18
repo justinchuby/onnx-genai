@@ -928,6 +928,54 @@ In the second run whole Drift scored 613.69 ms and staged input scored
 respectively and staged zero input bytes over 1680 ANE calls. Each search
 excluded three candidates that changed the large prediction at step 34.
 
+### Moving prefill off Drift during a peer decode
+
+Use `decode_guard` to add a candidate that leaves every decoder on Drift
+and switches one model's fresh prefill to the mixed Host executor when
+a peer is decoding. Continue from the mixed arrivals example with
+the same 379 and 84 token prompts. This experiment isolates arrivals
+after a peer's first prediction from requests without overlap.
+
+```python
+search.update(decode_guard=0, compare_staged=False, max_candidates=5,
+              arrival_mix=[{"schedule": "Isolated", "weight": 8},
+                           {"schedule": {"DuringDecode": 1}, "weight": 2}])
+large["max_decode_gap_ms"] = 10
+```
+
+The zero-based index requires a named model with decode steps, a whole
+Drift reference, and a mix with both isolated and peer decode arrivals.
+Omit `adaptive_prefill` for this search. The additional candidate consumes
+the same Drift slots as the reference and reserves the alternate's
+regions under the fleet budget. Both executors share fixed KV storage.
+Calibration warms both routes, checks both against the reference and
+times the alternate on followers in the peer decode scenario. Concurrent
+starts use the primary. All regular candidates still compete.
+
+In the HTTP server the alternate needs the calibrated row count, a fresh
+request, a single-row primary forward in flight and a free shared Host
+slot. Otherwise Drift handles the request. A sample between peer forwards
+can miss activity. A simultaneous start can precede any decode work.
+The first alternate may also incur program compilation. Measure the
+client gaps and cold latency for the intended traffic before deployment.
+
+On M5 Ultra the guarded route won at 632.05 weighted ms against 773.22 ms
+for the static mixed route. Whole Drift missed the gap limit. Reopening
+the winner measured a 6.81 ms median worst peer gap during decode.
+Using the exported plan in the same HTTP replay gave these warm medians.
+
+| Arrival | Alternate calls / 10 | Pair ms | Small first text ms | Large worst text gap ms |
+|---|---:|---:|---:|---:|
+| Isolated | 0 | 636.00 | 65.02 | 6.90 |
+| During decode | 10 | 564.37 | 222.07 | 6.85 |
+| Simultaneous (outside mix) | 0 | 615.71 | 113.09 | 12.73 |
+
+All 60 texts matched whole Drift. The 10 shared KV handoffs took
+12–35 µs each and 720 ANE calls staged zero input bytes. The first
+overlap took 1115 ms to small first text, including cold compilation.
+Even warm, this plan would miss a 205 ms small first-token target.
+Include simultaneous starts in the mix when they matter.
+
 ### Accounting for first use and weight encoding
 
 For a deployment with a known request horizon, update the search JSON
