@@ -46,7 +46,7 @@
 //!   data moves** (`d2d_copy_bytes == 0`), while head-major re-strides every head
 //!   stripe. This is the fixed-stride property #797 measured at the driver level,
 //!   here on the engine growth path.
-//! * **Reallocation** (`ONNX_GENAI_LEGACY_ALLOCATOR=1`, the #755 opt-out): a
+//! * **Reallocation** (dynamic lending and the KV arena disabled): a
 //!   bucket-sized growth allocates a *fresh* buffer and copies the live prefix
 //!   into it. A new buffer must be filled either way, so seq-major copies the
 //!   same byte count as head-major — its only win here is one contiguous copy
@@ -170,14 +170,8 @@ fn generate(dir: &Path, mode: Mode) -> anyhow::Result<Run> {
         if mode.vmm_arena {
             // In-place VMM arena (the default since #798's managed no-spill VMM).
             std::env::set_var("ONNX_GENAI_CUDA_VMM", "1");
-            std::env::remove_var("ONNX_GENAI_LEGACY_ALLOCATOR");
         } else {
-            // Force the legacy reallocation allocator. Since #798 the managed VMM
-            // arena is auto-enabled (`auto_dynamic_lending`) even without
-            // `ONNX_GENAI_CUDA_VMM`, so the realloc path must be opted into via
-            // the #755 legacy knob or this phase would silently run VMM-backed.
             std::env::remove_var("ONNX_GENAI_CUDA_VMM");
-            std::env::set_var("ONNX_GENAI_LEGACY_ALLOCATOR", "1");
         }
         if mode.seq_major {
             std::env::set_var("ONNX_GENAI_CUDA_KV_LAYOUT", "seq_major");
@@ -273,6 +267,10 @@ fn run_child_config(
         )
         .env(CHILD_CAPTURE_ENV, if capture { "1" } else { "0" })
         .env(CHILD_VMM_ENV, if vmm_arena { "1" } else { "0" })
+        .env(
+            "ONNX_GENAI_DYNAMIC_KV_WEIGHT_LENDING",
+            if vmm_arena { "1" } else { "0" },
+        )
         .env(CHILD_MIN_BUCKET_ENV, min_bucket)
         .output()?;
     eprint!("{}", String::from_utf8_lossy(&output.stderr));
