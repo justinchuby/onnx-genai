@@ -2,7 +2,7 @@
 //! the source, fund storage, and bind the factors to model geometry.
 mod header;
 
-use crate::ScalarFactorStorage;
+use crate::{DecodedPair, ScalarFactorStorage};
 use anyhow::{Context, ensure};
 use nxrt_ir::{DataType, dequantize_packed::Format};
 use nxrt_loader::{GgufIndex, GgufMetadataValue, GgufTensorMetadata, GgufViews, KeyedTensorView};
@@ -265,11 +265,6 @@ pub struct Source<'a> {
     bound: HashSet<String>,
 }
 
-pub struct DecodedPair {
-    pub a: Vec<f32>,
-    pub b: Vec<f32>,
-}
-
 impl<'a> Source<'a> {
     pub fn from_bytes(
         bytes: &'a [u8],
@@ -352,7 +347,7 @@ fn decode_factor(
         "GGUF declared factor storage {declared:?} has no implemented ordinary decoder; declare a supported scalar or GGML packed encoding"
     ))?;
     let matches_wire = encoding.wire() == (view.dtype, view.packed_format);
-    match encoding {
+    let format = match encoding {
         Scalar(storage) => {
             ensure!(
                 matches_wire && view.decoded_shape.is_none(),
@@ -373,6 +368,9 @@ fn decode_factor(
                 "GGUF scalar span has {} bytes, expected {bytes}; provide the complete factor",
                 view.data.len()
             );
+            return storage
+                .decode_finite(view.data)
+                .context("normalize scalar GGUF factor");
         }
         Packed(format) => {
             ensure!(
@@ -393,29 +391,15 @@ fn decode_factor(
                 view.shape,
                 view.data.len()
             );
+            format
         }
-    }
+    };
     let mut factor = Vec::new();
     factor.try_reserve_exact(elements).context(
         "allocate already-admitted F32 GGUF factor; free host memory or reduce rank/features",
     )?;
-    match encoding {
-        Scalar(storage) => {
-            for bytes in view.data.chunks_exact(storage.width()) {
-                factor.push(storage.decode(bytes)?);
-            }
-        }
-        Packed(format) => {
-            factor.resize(elements, 0.0);
-            nxrt_quantization::dequantize_gguf_rows(
-                format,
-                view.data,
-                shape[0],
-                shape[1],
-                &mut factor,
-            )?;
-        }
-    }
+    factor.resize(elements, 0.0);
+    nxrt_quantization::dequantize_gguf_rows(format, view.data, shape[0], shape[1], &mut factor)?;
     ensure!(
         factor.iter().all(|value| value.is_finite()),
         "GGUF factor contains nonfinite saved values; export finite ordinary LoRA factors"

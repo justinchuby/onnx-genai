@@ -5,7 +5,7 @@ pub(super) mod inventory;
 use super::{Holder, JsonTarget, MemoryGovernor};
 use anyhow::{Context, ensure};
 use nxrt_metadata::{AdapterArtifact, AdapterScaleEncoding, AdapterWeightArtifact};
-use nxrt_model_io::{ScalarFactorStorage, gguf_lora};
+use nxrt_model_io::{DecodedPair, ScalarFactorStorage, gguf_lora};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{collections::HashMap, io::Read, path::Path};
@@ -75,7 +75,7 @@ pub(super) fn load(
             .output_slice
             .as_ref()
             .map_or(target.output_features, |slice| slice.width);
-        let gguf_lora::DecodedPair { a, b } = source
+        let DecodedPair { a, b } = source
             .decode_pair(
                 binding.weight_key,
                 [rank, target.input_features],
