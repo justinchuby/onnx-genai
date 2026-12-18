@@ -152,6 +152,7 @@ impl Extended {
             Some(Arc::new(crate::tokenizer::gguf::WordPieceEvents::new(
                 core,
                 serde_json::from_value(policy.clone())?,
+                &doc["added_tokens"],
             )?))
         } else {
             None
@@ -190,9 +191,6 @@ impl Extended {
             let id = if let Some(id) = model.token_to_id(name) {
                 id
             } else {
-                if wordpiece_events.is_some() {
-                    return Err(format!("GGUF WordPiece added token {name:?} has no vocabulary row; restore the complete token type inventory").into());
-                }
                 // Sparse model IDs are independent of the packed row count.
                 // Never let an addition shadow a declared model row.
                 if let Model::Packed { local, .. } = model.as_ref()

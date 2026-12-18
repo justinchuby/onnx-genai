@@ -544,7 +544,7 @@ mod tests {
 
     #[test]
     fn wordpiece_normalization_preserves_literal_markers_in_non_normal_tokens() {
-        let tokens = ["<▁unk>", "▁a", "<▁x>", "<▁control>"];
+        let tokens = ["<▁unk>", "▁a", "<▁x>", "<▁control>", "▁z", "[SEP]"];
         let mut vocab = 8u32.to_le_bytes().to_vec();
         vocab.extend((tokens.len() as u64).to_le_bytes());
         for token in tokens {
@@ -552,7 +552,7 @@ mod tests {
         }
         let mut kinds = 5u32.to_le_bytes().to_vec();
         kinds.extend((tokens.len() as u64).to_le_bytes());
-        for kind in [2i32, 1, 4, 3] {
+        for kind in [2i32, 1, 4, 3, 1, 3] {
             kinds.extend(kind.to_le_bytes());
         }
         let facts = [
@@ -563,6 +563,17 @@ mod tests {
             ),
             ("tokenizer.ggml.tokens".into(), 9, vocab),
             ("tokenizer.ggml.add_space_prefix".into(), 7, vec![1]),
+            (
+                "tokenizer.ggml.eos_token_id".into(),
+                4,
+                4u32.to_le_bytes().to_vec(),
+            ),
+            (
+                "tokenizer.ggml.seperator_token_id".into(),
+                4,
+                5u32.to_le_bytes().to_vec(),
+            ),
+            ("tokenizer.ggml.add_eos_token".into(), 7, vec![1]),
             (
                 "tokenizer.ggml.bos_token_id".into(),
                 4,
@@ -585,12 +596,35 @@ mod tests {
         for tokenizer in [&original, &restored] {
             assert_eq!(tokenizer.decode(&[1]).unwrap(), "a");
             assert_eq!(tokenizer.decode(&[3, 1]).unwrap(), " a");
+            let codec = tokenizer.inner().token_event_decode_contract().unwrap();
+            assert_eq!(codec.eos_token_id(), Some(4));
+            assert_eq!(tokenizer.decode(&[1, 4]).unwrap(), "a");
+            assert_eq!(
+                tokenizer.decode_with_special_tokens(&[1, 4]).unwrap(),
+                "a z"
+            );
+            assert_eq!(tokenizer.decode(&[1, 4, 1]).unwrap(), "a z a");
             let ids = [0, 1, 2, 3];
             assert_eq!(tokenizer.decode(&ids).unwrap(), " a<▁x>");
             assert_eq!(
                 tokenizer.decode_with_special_tokens(&ids).unwrap(),
                 "<▁unk> a<▁x><▁control>"
             );
+        }
+        let doc: serde_json::Value = serde_json::from_slice(&json).unwrap();
+        for (key, value) in [
+            ("/added_tokens/2/special", serde_json::json!(false)),
+            ("/added_tokens/2/id", serde_json::json!(0)),
+            ("/added_tokens/2/content", serde_json::json!("wrong")),
+            ("/added_tokens", serde_json::json!([])),
+        ] {
+            let mut bad = doc.clone();
+            *bad.pointer_mut(key).unwrap() = value;
+            let err =
+                Tokenizer::from_json_bytes(&serde_json::to_vec(&bad).unwrap(), "conflicting rows")
+                    .err()
+                    .expect("invalid WordPiece metadata was accepted");
+            assert!(err.to_string().contains("added_tokens"), "{key}: {err}");
         }
     }
 
