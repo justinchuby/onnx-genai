@@ -356,6 +356,20 @@ not yet wired) · **🔬 custom** (needs a fused NVRTC/CUTLASS kernel).
 
 <!-- CUDA_COVERAGE_MATRIX_END -->
 
+Standalone CUDA rewrites a closed `Sigmoid(X)` / `Mul(X, sigmoid)` pair in
+Float16 or BFloat16 to `pkg.nxrt._private.cuda::DecomposedSilu`. It preserves
+both narrow stores and can fuse into SwiGLU. This internal registration is
+not part of the coverage matrix or the ORT plugin registry. Source models must
+use standard `Sigmoid` and `Mul`; sessions configured for EPContext export
+retain those operators so the exported model remains executable after reload.
+Export rejects already-rewritten nodes not covered by an EPContext partition
+rather than writing a private operator or a derived SwiGLU without its required
+runtime artifact. The native alias is bound to the exact rewritten operands,
+configuration, and issuing graph lineage. Public
+`com.microsoft::Silu` keeps its single-op rounding. ORT's internal optimizer
+still uses the contrib spelling with an in-memory marker because its rewrite
+admission requires an advertised schema.
+
 Standalone INT16/UINT16 `QuantizeLinear` and `DequantizeLinear` support scalar
 scales from opset 10, per-axis scales from opset 13, and blocked scales from
 opset 21. Before opset 21, quantization needs a typed zero point to select

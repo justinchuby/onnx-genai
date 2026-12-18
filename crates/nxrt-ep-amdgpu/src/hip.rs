@@ -343,6 +343,14 @@ impl HipKernel {
     }
 }
 
+pub(crate) fn ptr_arg<T>(arg: &mut T) -> *mut c_void {
+    std::ptr::from_mut(arg).cast()
+}
+
+pub(crate) fn overlaps(x: usize, n: usize, y: usize, m: usize) -> bool {
+    n != 0 && m != 0 && if x <= y { y - x < n } else { x - y < m }
+}
+
 impl Drop for HipKernel {
     fn drop(&mut self) {
         let result = self.device.select().and_then(|_guard| {

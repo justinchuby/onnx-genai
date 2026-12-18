@@ -14,6 +14,7 @@ use crate::hip::{CopyKind, HipDevice, HipKernel};
 use crate::hiprtc::HipRtc;
 use crate::matmul::{self, MatMul};
 use crate::migraphx::Migraphx;
+use crate::rms_norm::{self, RmsNorm};
 use crate::{PackedGeometry, q8_get_rows::GetRows, q8_projection::Projection};
 
 /// Linux AMD GPU provider using the HIP and MIGraphX C libraries.
@@ -25,6 +26,7 @@ pub struct AmdGpuExecutionProvider {
     q8_module: OnceLock<Result<Arc<HipKernel>>>,
     q8_rows_module: OnceLock<Result<Arc<HipKernel>>>,
     attention_module: OnceLock<Result<Arc<HipKernel>>>,
+    rms_norm_module: OnceLock<Result<Arc<HipKernel>>>,
 }
 
 impl AmdGpuExecutionProvider {
@@ -47,6 +49,7 @@ impl AmdGpuExecutionProvider {
             q8_module: OnceLock::new(),
             q8_rows_module: OnceLock::new(),
             attention_module: OnceLock::new(),
+            rms_norm_module: OnceLock::new(),
         })
     }
 
@@ -211,6 +214,19 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
                 Err(error) => KernelMatch::unsupported(error.to_string()),
             };
         }
+        if rms_norm::matches(node) {
+            if let Err(error) = &self.hiprtc {
+                return KernelMatch::unsupported(format!(
+                    "AMD GPU RMSNormalization compiler is unavailable: {error}"
+                ));
+            }
+            return match rms_norm::Spec::parse(node, opset)
+                .and_then(|spec| spec.check_inputs(shapes, input_dtypes, layouts))
+            {
+                Ok(()) => dense_output_match(1),
+                Err(error) => KernelMatch::unsupported(error.to_string()),
+            };
+        }
         if node.domain() == nxrt_ir::gguf_functions::DOMAIN {
             if let Err(error) = &self.hiprtc {
                 return KernelMatch::unsupported(format!(
@@ -328,6 +344,8 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
     ) -> Result<Option<Box<dyn NodeRunState>>> {
         if attention::matches(node) {
             attention::Spec::parse(node, opset)?;
+        } else if rms_norm::matches(node) {
+            rms_norm::Spec::parse(node, opset)?;
         } else if node.domain() == nxrt_ir::gguf_functions::DOMAIN {
             PackedGeometry::from_node(node, opset)?;
         } else {
@@ -349,6 +367,17 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
                     &self.attention_module,
                     concat!(include_str!("attention.hip"), "\0"),
                     c"causal_attention",
+                )?,
+                device: self.device,
+            }));
+        }
+        if rms_norm::matches(node) {
+            return Ok(Box::new(RmsNorm {
+                spec: rms_norm::Spec::parse(node, opset)?,
+                kernel: self.hip_kernel(
+                    &self.rms_norm_module,
+                    concat!(include_str!("rms_norm.hip"), "\0"),
+                    c"rms_norm",
                 )?,
                 device: self.device,
             }));

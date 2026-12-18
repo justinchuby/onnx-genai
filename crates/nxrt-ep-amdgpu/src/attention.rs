@@ -6,7 +6,7 @@ use nxrt_ep_api::{
 };
 use nxrt_ir::{DataType, DeviceId, Node, Shape, TensorLayout};
 
-use crate::hip::HipKernel;
+use crate::hip::{HipKernel, overlaps, ptr_arg};
 
 const THREADS: u32 = 128;
 const INPUT_SLOTS: [usize; 5] = [0, 1, 2, 4, 5];
@@ -284,10 +284,6 @@ pub(crate) struct Attention {
     pub(crate) device: DeviceId,
 }
 
-fn overlaps(x: usize, n: usize, y: usize, m: usize) -> bool {
-    n != 0 && m != 0 && if x <= y { y - x < n } else { x - y < m }
-}
-
 impl Kernel for Attention {
     fn execute(&self, inputs: &[TensorView<'_>], outputs: &mut [TensorMut<'_>]) -> Result<()> {
         let ([q, k, v, mask, pk, pv], [y, k_out, v_out]) = (inputs, outputs) else {
@@ -407,10 +403,6 @@ impl Kernel for Attention {
             )
         }
     }
-}
-
-fn ptr_arg<T>(arg: &mut T) -> *mut c_void {
-    std::ptr::from_mut(arg).cast()
 }
 
 #[cfg(test)]

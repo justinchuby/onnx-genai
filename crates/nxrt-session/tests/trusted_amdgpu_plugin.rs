@@ -387,6 +387,219 @@ fn strict_rocm_binds_dense_constant_rhs_once() -> Result<(), Box<dyn std::error:
 
 #[test]
 #[ignore = "requires ROCm/HIPRTC and the AMD GPU plugin cdylib built in the same Cargo profile"]
+fn strict_symbolic_rocm_routes_rms_norm_with_resident_initializers()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::{collections::HashMap, sync::Arc};
+
+    use nxrt_ep_api::abi::{
+        PluginDeviceEnumeration, PluginDeviceFactory, PluginDeviceGeometry, StrictDevicePluginSpec,
+        amdgpu_plugin::discover_amdgpu_plugin_library,
+    };
+    use nxrt_ir::{Attribute, Dim, TensorData, WeightRef};
+    use nxrt_session::PluginExecutionProvider;
+
+    let width = 576;
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    let batch = graph.intern_symbol("batch");
+    let sequence = graph.intern_symbol("sequence");
+    let shape = vec![
+        Dim::Symbolic(batch),
+        Dim::Symbolic(sequence),
+        Dim::Static(width),
+    ];
+    let x = graph.create_named_value("x", DataType::Float32, shape.clone());
+    let intermediate = graph.create_named_value("intermediate", DataType::Float32, shape.clone());
+    let y = graph.create_named_value("y", DataType::Float32, shape);
+    graph.add_input(x);
+    graph.add_output(y);
+    for (index, (input, output, axis, epsilon)) in
+        [(x, intermediate, -1, 2e-4), (intermediate, y, 2, 1e-5)]
+            .into_iter()
+            .enumerate()
+    {
+        let weight = graph.create_named_value(
+            format!("scale{index}"),
+            DataType::Float32,
+            static_shape([width]),
+        );
+        let bytes = (0..width)
+            .flat_map(|i| (0.25 + ((i + index * 3) % 17) as f32 * 0.125).to_le_bytes())
+            .collect();
+        graph.set_initializer(
+            weight,
+            WeightRef::Inline(TensorData::from_raw(DataType::Float32, vec![width], bytes).into()),
+        );
+        let mut node = Node::new(
+            NodeId(0),
+            "RMSNormalization",
+            vec![Some(input), Some(weight)],
+            vec![output],
+        );
+        node.attributes.insert("axis".into(), Attribute::Int(axis));
+        node.attributes
+            .insert("epsilon".into(), Attribute::Float(epsilon));
+        graph.insert_node(node);
+    }
+
+    let builder = || {
+        InferenceSession::builder()
+            .model_graph(graph.clone(), Default::default())
+            .option("optimization", "none")
+            .option("opset_conversion", "none")
+    };
+    let mut cpu = builder().device(DevicePreference::Cpu).build()?;
+    // SAFETY: Load the locally built first-party AMD plugin; each run supplies
+    // both symbolic extents and requests only the final output readback.
+    let spec = unsafe {
+        StrictDevicePluginSpec::new(
+            discover_amdgpu_plugin_library()?,
+            None,
+            "amdgpu_ep",
+            DeviceType::Rocm,
+            Default::default(),
+            PluginDeviceFactory::Standard(PluginDeviceEnumeration::Plugin),
+            PluginDeviceGeometry::Symbolic,
+        )
+    }?;
+    let provider = Arc::new(PluginExecutionProvider::new(
+        spec,
+        Arc::new(nxrt_ep_cpu::CpuExecutionProvider::new()?),
+    )?);
+    let session = builder().execution_provider(provider.clone()).build()?;
+    assert!(session.execution_provider_fallback_report().is_none());
+    assert_eq!(session.graph().nodes().len(), 1);
+    let node = session.graph().nodes().values().next().unwrap();
+    assert_eq!(node.op_type, PLUGIN_FUSED_OP);
+    assert_eq!(
+        node.inputs().len(),
+        1,
+        "both scales must be initializer-owned"
+    );
+    let artifact = node.runtime_artifact::<PluginPartitionArtifact>().unwrap();
+    assert_eq!(artifact.shape_graph().nodes().len(), 2);
+    assert_eq!(artifact.kernel().registered_device_ordinal(), Some(0));
+    let invoke =
+        provider.prepare_resident_invocation(&session, &[PluginOutputDisposition::Host])?;
+    for (b, s) in [(2, 3), (2, 1), (1, 7)] {
+        let values = (0..b * s * width)
+            .map(|i| {
+                if i < width {
+                    0.
+                } else {
+                    ((i * 13 + s) % 29) as f32 / 64. - 0.25
+                }
+            })
+            .collect::<Vec<_>>();
+        let input = Tensor::from_f32(&[b, s, width], &values)?;
+        let expected = cpu.run(&[("x", &input)])?[0].to_vec_f32();
+        let output = invoke.run(
+            vec![PluginDeviceInput::Host(input.as_bytes())],
+            Some(&HashMap::from([(batch, b), (sequence, s)])),
+        )?;
+        let [PluginDeviceOutput::Host(actual)] = output.as_slice() else {
+            panic!("strict symbolic RMSNormalization must return one explicit readback");
+        };
+        assert_eq!(actual.len(), expected.len() * size_of::<f32>());
+        for (i, (got, want)) in actual.chunks_exact(4).zip(expected).enumerate() {
+            let got = f32::from_ne_bytes(got.try_into().unwrap());
+            assert!(
+                (got - want).abs() <= 2e-6,
+                "B={b} S={s} at {i}: {got} vs CPU {want}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires ROCm/HIPRTC and the AMD GPU plugin cdylib built in the same Cargo profile"]
+fn strict_rocm_rms_norm_rounds_float_squares_before_reduction()
+-> Result<(), Box<dyn std::error::Error>> {
+    use nxrt_ir::{Attribute, TensorData, WeightRef};
+
+    const WIDTH: usize = 256;
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    let x = graph.create_named_value("x", DataType::Float32, static_shape([1, WIDTH]));
+    let scale = graph.create_named_value("scale", DataType::Float32, static_shape([WIDTH]));
+    let y = graph.create_named_value("y", DataType::Float32, static_shape([1, WIDTH]));
+    graph.add_input(x);
+    graph.add_output(y);
+    graph.set_initializer(
+        scale,
+        WeightRef::Inline(
+            TensorData::from_raw(
+                DataType::Float32,
+                vec![WIDTH],
+                1.0_f32.to_le_bytes().repeat(WIDTH),
+            )
+            .into(),
+        ),
+    );
+    let mut node = Node::new(
+        NodeId(0),
+        "RMSNormalization",
+        vec![Some(x), Some(scale)],
+        vec![y],
+    );
+    node.attributes
+        .insert("epsilon".into(), Attribute::Float(0.));
+    graph.insert_node(node);
+    let builder = || {
+        InferenceSession::builder()
+            .model_graph(graph.clone(), Default::default())
+            .option("optimization", "none")
+            .option("opset_conversion", "none")
+    };
+    let mut cpu = builder().device(DevicePreference::Cpu).build()?;
+    let mut rocm = builder()
+        .device(DevicePreference::Explicit {
+            device_type: DeviceType::Rocm,
+            index: 0,
+        })
+        .build()?;
+    assert!(rocm.execution_provider_fallback_report().is_none());
+    assert_eq!(
+        rocm.graph().nodes().values().next().unwrap().op_type,
+        PLUGIN_FUSED_OP
+    );
+
+    let small = 3. * 2.0_f32.powi(-76); // Square rounds to one subnormal unit.
+    let large = 2.0_f32.powi(-75); // Square is a halfway tie that rounds to zero.
+    for (name, stride) in [("half blocks", 128), ("striped blocks", 64)] {
+        let values = std::array::from_fn::<_, WIDTH, _>(|i| {
+            if (i / stride).is_multiple_of(2) {
+                small
+            } else {
+                large
+            }
+        });
+        let x = Tensor::from_f32(&[1, WIDTH], &values)?;
+        // Force the reference Mul boundary, then evaluate ReduceMean, Sqrt and Div.
+        let squares = values.map(|v| v * v);
+        let mean = squares.iter().sum::<f32>() / WIDTH as f32;
+        assert_eq!(mean.to_bits(), 0, "{name}");
+        let reference = values.map(|v| v / mean.sqrt());
+        let cpu_y = cpu.run(&[("x", &x)])?[0].to_vec_f32();
+        let actual = rocm.run(&[("x", &x)])?[0].to_vec_f32();
+        let cpu_finite = cpu_y.iter().filter(|v| v.is_finite()).count();
+        let gpu_finite = actual.iter().filter(|v| v.is_finite()).count();
+        eprintln!(
+            "{name}: Native CPU finite={cpu_finite}/{WIDTH}, ROCm finite={gpu_finite}/{WIDTH}"
+        );
+        assert_eq!(actual.len(), WIDTH);
+        assert!(
+            actual.iter().zip(reference).all(|(&got, want)| got == want),
+            "{name}: ROCm output differs from expanded FLOAT stash; finite={gpu_finite}/{WIDTH}, first={:?}",
+            actual.first()
+        );
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires ROCm/HIPRTC and the AMD GPU plugin cdylib built in the same Cargo profile"]
 fn verified_q8_get_rows_reuses_initializer_and_checks_indices()
 -> Result<(), Box<dyn std::error::Error>> {
     use nxrt_ir::dequantize_packed::Format;
