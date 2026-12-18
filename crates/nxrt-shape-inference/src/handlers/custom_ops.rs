@@ -558,23 +558,25 @@ fn causal_conv_with_state(ctx: &mut InferenceContext) -> Result<(), ShapeInferEr
     let past_history = past_shape.as_ref().map(|past| &past[2]);
     let history = if let Some(kernel) = kernel.and_then(DimExpr::as_const) {
         Some(c(dilation.history(kernel).map_err(invalid)?))
-    } else if let Some(history) = past_history.and_then(DimExpr::as_const) {
-        if history == i64::MAX {
-            return Err(invalid(format!(
-                "past_state history {history} plus one exceeds int64; reduce kernel width or dilation"
-            )));
+    } else if let Some(history) = past_history {
+        if let Some(extent) = history.as_const() {
+            if extent == i64::MAX {
+                return Err(invalid(format!(
+                    "past_state history {extent} plus one exceeds int64; reduce kernel width or dilation"
+                )));
+            }
+            if extent < 0 || extent % dilation.value() != 0 {
+                return Err(invalid(format!(
+                    "past_state history must be a nonnegative multiple of dilation {}, got {extent}",
+                    dilation.value()
+                )));
+            }
         }
-        if history < 0 || history % dilation.value() != 0 {
-            return Err(invalid(format!(
-                "past_state history must be a nonnegative multiple of dilation {}, got {history}",
-                dilation.value()
-            )));
-        }
-        Some(c(history))
-    } else if let Some(kernel) = kernel {
-        Some(kernel.sub(&c(1)).mul(&c(dilation.value())))
+        // The past axis can be bound at runtime; a symbolic kernel expression
+        // would lower to a new unbound symbol.
+        Some(history.clone())
     } else {
-        past_history.cloned()
+        kernel.map(|k| k.sub(&c(1)).mul(&c(dilation.value())))
     };
     let matches = |expected: &DimExpr, actual: &DimExpr, name: &str| {
         if let (Some(a), Some(b)) = (expected.as_const(), actual.as_const())
@@ -601,9 +603,10 @@ fn causal_conv_with_state(ctx: &mut InferenceContext) -> Result<(), ShapeInferEr
     }
     let input = ctx.input_type(0).cloned();
     if present {
-        // Only the contrib schema can carry a different state dtype from X.
+        // A supplied contrib state can have a different dtype even if unranked.
+        // Leave the output declaration alone when the past type is unresolved.
         let state = if !standard && ctx.has_input(3) {
-            ctx.input_type(3).or(input.as_ref())
+            ctx.input_type(3)
         } else {
             input.as_ref()
         };

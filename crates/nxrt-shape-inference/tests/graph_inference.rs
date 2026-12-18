@@ -2633,6 +2633,44 @@ fn rank_mismatched_matmul_does_not_collapse_sequence_onto_batch() {
 }
 
 #[test]
+fn contrib_causal_conv_preserves_declared_state_dtype_with_unranked_past() {
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 18);
+    graph.set_opset_import("com.microsoft", 1);
+    let x_shape = vec![1.into(), 3.into(), 5.into()];
+    let past_shape = vec![1.into(), 3.into(), 2.into()];
+    let x = graph.create_named_value("x", DataType::Float16, x_shape.clone());
+    let w = graph.create_named_value(
+        "weight",
+        DataType::Float16,
+        vec![3.into(), 1.into(), 3.into()],
+    );
+    let past = graph.create_named_value("past", DataType::Float32, Shape::new());
+    graph.mark_value_shape_unknown(past);
+    graph.set_inputs(vec![x, w, past]);
+    let y = graph.create_named_value("y", DataType::Float16, Shape::new());
+    graph.mark_value_shape_unknown(y);
+    let present = graph.create_named_value("present", DataType::Float32, past_shape.clone());
+    graph.set_outputs(vec![y, present]);
+    let mut conv = node(
+        0,
+        "CausalConvWithState",
+        vec![Some(x), Some(w), None, Some(past)],
+        vec![y, present],
+    );
+    conv.set_domain("com.microsoft");
+    graph.insert_node(conv);
+
+    let imports = graph.opset_imports().clone();
+    InferenceRegistry::default_registry()
+        .infer_graph(&mut graph, &imports, MergePolicy::Permissive)
+        .unwrap();
+    assert_eq!(graph.value(y).tensor_shape(), Some(&x_shape));
+    assert_eq!(graph.value(present).tensor_dtype(), Some(DataType::Float32));
+    assert_eq!(graph.value(present).tensor_shape(), Some(&past_shape));
+}
+
+#[test]
 fn inferred_tensor_facts_are_visible_without_fabricating_unknown_rank() {
     for known_rank in [false, true] {
         let mut graph = Graph::new();
