@@ -179,10 +179,10 @@ scale is stored in the low nibble and its minimum in the high nibble. Q4_K
 and Q5_K instead use eight 6-bit sub-block scales and minimums, with
 `M = sum_j min_j * (bsum_2j + bsum_2j+1)`. These formats add
 `(a.d * w.d) * S - (a.d * w.dmin) * M` in f32. For explicit `q8_k` on
-little-endian AArch64 with dot-product support, CPU Q2_K unpacks the
-original weights in registers and uses SDOT for single outputs and four-output
-tiles. It keeps the scalar f32 operation order and needs no weight repack;
-other targets retain the scalar Q2_K dot.
+little-endian AArch64 with dot-product support, CPU Q2_K and Q4_K unpack
+the original weights in registers and use SDOT for single outputs and
+four-output tiles. Both keep the scalar f32 operation order and need no
+weight repack. AArch64 without dot-product support retains the scalar path.
 Q6_K adds `(a.d * w.d) * S`
 with `S = sum_g scale_g * (dot_g - 32 * bsum_g)` over its sixteen signed
 16-value groups. Blocks accumulate in K order from +0, then bias is added.
