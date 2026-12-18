@@ -12,8 +12,9 @@ device inputs and the caller's device output, and executes on an explicit
 HIP stream. Calls currently synchronize before returning.
 
 The admitted surface includes contiguous, concrete, rank-2 FP32 ONNX opset-29
-`MatMul`, and verified portable `pkg.gguf::MulMat` and
-`pkg.gguf::GetRows` calls with Q8_0 or Q5_0 weights and FP32 output.
+`MatMul`, verified portable `pkg.gguf::MulMat` with Q8_0, Q5_0, Q4_K or
+Q6_K weights and FP32 compute, and `pkg.gguf::GetRows` with Q8_0 or Q5_0
+weights and FP32 output.
 The packed kernels use HIPRTC and read original GGUF blocks from device
 memory. Axis-zero GetRows accepts INT32 or INT64 IDs and writes FP32 rows;
 only its index validation flag needs a host round trip with resident inputs.

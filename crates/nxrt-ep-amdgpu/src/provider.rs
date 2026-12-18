@@ -15,7 +15,11 @@ use crate::hiprtc::HipRtc;
 use crate::matmul::{self, MatMul};
 use crate::migraphx::Migraphx;
 use crate::rms_norm::{self, RmsNorm};
-use crate::{PackedGeometry, packed_get_rows::GetRows, packed_projection::Projection};
+use crate::{
+    PackedGeometry,
+    packed_get_rows::GetRows,
+    packed_projection::{Encoding, Projection},
+};
 
 /// Linux AMD GPU provider using the HIP and MIGraphX C libraries.
 pub struct AmdGpuExecutionProvider {
@@ -25,6 +29,8 @@ pub struct AmdGpuExecutionProvider {
     hiprtc: Result<HipRtc>,
     q8_module: OnceLock<Result<Arc<HipKernel>>>,
     q5_module: OnceLock<Result<Arc<HipKernel>>>,
+    q4_k_module: OnceLock<Result<Arc<HipKernel>>>,
+    q6_k_module: OnceLock<Result<Arc<HipKernel>>>,
     packed_rows_module: OnceLock<Result<Arc<HipKernel>>>,
     attention_module: OnceLock<Result<Arc<HipKernel>>>,
     rms_norm_module: OnceLock<Result<Arc<HipKernel>>>,
@@ -49,6 +55,8 @@ impl AmdGpuExecutionProvider {
             hiprtc,
             q8_module: OnceLock::new(),
             q5_module: OnceLock::new(),
+            q4_k_module: OnceLock::new(),
+            q6_k_module: OnceLock::new(),
             packed_rows_module: OnceLock::new(),
             attention_module: OnceLock::new(),
             rms_norm_module: OnceLock::new(),
@@ -362,25 +370,22 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
         if node.domain() == nxrt_ir::gguf_functions::DOMAIN {
             return match PackedGeometry::from_node(node, opset)? {
                 PackedGeometry::Projection(geometry) => {
-                    let (module, source) = if geometry.is_q5() {
-                        (
-                            &self.q5_module,
+                    macro_rules! source {
+                        ($define:literal) => {
                             concat!(
-                                "#define NXRT_PACKED_Q5_0\n",
+                                $define,
                                 include_str!("packed_block32.hip"),
+                                include_str!("packed_k_block.hip"),
                                 include_str!("packed_projection.hip"),
                                 "\0"
-                            ),
-                        )
-                    } else {
-                        (
-                            &self.q8_module,
-                            concat!(
-                                include_str!("packed_block32.hip"),
-                                include_str!("packed_projection.hip"),
-                                "\0"
-                            ),
-                        )
+                            )
+                        };
+                    }
+                    let (module, source) = match geometry.encoding {
+                        Encoding::Q8 => (&self.q8_module, source!("")),
+                        Encoding::Q5 => (&self.q5_module, source!("#define NXRT_PACKED_Q5_0\n")),
+                        Encoding::Q4K => (&self.q4_k_module, source!("#define NXRT_PACKED_Q4_K\n")),
+                        Encoding::Q6K => (&self.q6_k_module, source!("#define NXRT_PACKED_Q6_K\n")),
                     };
                     Ok(Box::new(Projection::new(
                         geometry,

@@ -14,18 +14,34 @@ const TILE_LANES: u32 = 32;
 const THREADS: u32 = 256;
 
 #[derive(Clone, Copy)]
+pub(crate) enum Encoding {
+    Q8,
+    Q5,
+    Q4K,
+    Q6K,
+}
+
+impl Encoding {
+    fn from_format(format: Format) -> Option<Self> {
+        Some(match format {
+            Format::Q8_0 => Self::Q8,
+            Format::Q5_0 => Self::Q5,
+            Format::Q4K => Self::Q4K,
+            Format::Q6K => Self::Q6K,
+            _ => return None,
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
 pub(crate) struct Geometry {
-    format: Format,
+    pub(crate) encoding: Encoding,
     width: usize,
     depth: usize,
     packed_bytes: usize,
 }
 
 impl Geometry {
-    pub(crate) fn is_q5(self) -> bool {
-        self.format == Format::Q5_0
-    }
-
     pub(crate) fn from_spec(node: &Node, opset: u64, spec: Option<VerifiedGgufOp>) -> Result<Self> {
         let Some(VerifiedGgufOp::PackedMulMat(spec)) = spec else {
             return Err(EpError::KernelFailed(format!(
@@ -33,18 +49,18 @@ impl Geometry {
                 node.name
             )));
         };
-        if opset != gguf_functions::VERSION as u64
-            || !matches!(spec.format, Format::Q8_0 | Format::Q5_0)
-            || spec.activation_dtype != DataType::Float32
-            || spec.output_dtype != DataType::Float32
-            || !matches!(node.inputs(), [Some(_), Some(_)])
-            || !matches!(node.outputs(), [Some(_)])
-        {
+        let Some(encoding) = Encoding::from_format(spec.format).filter(|_| {
+            opset == gguf_functions::VERSION as u64
+                && spec.activation_dtype == DataType::Float32
+                && spec.output_dtype == DataType::Float32
+                && matches!(node.inputs(), [Some(_), Some(_)])
+                && matches!(node.outputs(), [Some(_)])
+        }) else {
             return Err(EpError::KernelFailed(format!(
-                "AMD GPU GGUF node '{}' at opset {opset} has {:?} weights and {:?} -> {:?} compute; this GPU kernel requires canonical Q8_0 or Q5_0 weights and FP32 input/output",
+                "AMD GPU GGUF node '{}' at opset {opset} has {:?} weights and {:?} -> {:?} compute; bind canonical Q8_0, Q5_0, Q4_K or Q6_K packed weights with FP32 input/output",
                 node.name, spec.format, spec.activation_dtype, spec.output_dtype
             )));
-        }
+        };
         let width = usize::try_from(spec.width).unwrap_or(0);
         let depth = usize::try_from(spec.depth).unwrap_or(0);
         let (elements, bytes) = spec.format.block();
@@ -57,7 +73,7 @@ impl Geometry {
                 spec.format.name(), spec.width, spec.depth,
             )))?;
         Ok(Self {
-            format: spec.format,
+            encoding,
             width,
             depth,
             packed_bytes,
@@ -233,7 +249,7 @@ mod tests {
     #[cfg(target_pointer_width = "64")]
     fn launch_rejects_a_padded_grid_with_two_to_the_32_threads() {
         let geometry = Geometry {
-            format: Format::Q8_0,
+            encoding: Encoding::Q8,
             width: 65_536,
             depth: 1_024,
             packed_bytes: 65_536 * (1_024 / 32) * 34,
