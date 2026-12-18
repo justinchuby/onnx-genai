@@ -914,6 +914,9 @@ pub(in crate::tokenizer) fn normalize_wordpiece(
     static ASSIGNED: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r"\p{Age=15.1}").expect("valid Unicode 15.1 age class")
     });
+    static CONTROL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"[\p{Cc}\p{Cf}\p{Co}]").expect("valid Unicode control class")
+    });
     *text = text
         .chars()
         .filter_map(|mut c| {
@@ -922,6 +925,12 @@ pub(in crate::tokenizer) fn normalize_wordpiece(
             }
             if !c.is_ascii() && !ASSIGNED.is_match(c.encode_utf8(&mut [0; 4])) {
                 return Some(c);
+            }
+            if c == '\u{fffd}'
+                || c.is_ascii_control()
+                || (!c.is_ascii() && CONTROL.is_match(c.encode_utf8(&mut [0; 4])))
+            {
+                return None;
             }
             if strip_accents && !c.is_ascii() {
                 let mut first = None;
@@ -970,8 +979,6 @@ fn load_wordpiece(facts: &Facts<'_>, origin: &str) -> Result<super::LoadedGgufTo
                     .into(),
             )
         })?;
-    let unk_token = tokens[unk_id].as_ref();
-
     // Upstream llama.cpp BERT conversion exports word-start pieces with leading
     // `▁` (U+2581) and strips `##` from continuation pieces. Detect that layout
     // and map back into Hugging Face WordPiece spellings while preserving exact
@@ -980,24 +987,34 @@ fn load_wordpiece(facts: &Facts<'_>, origin: &str) -> Result<super::LoadedGgufTo
         k == crate::TokenEventKind::Normal && t.starts_with('▁') && t.len() > '▁'.len_utf8()
     });
     let mut vocab = BTreeMap::<String, usize>::new();
+    let mut unk_token = String::new();
     for (id, (token, kind)) in tokens.iter().zip(types.iter().copied()).enumerate() {
-        // A missing token_type table leaves even the declared unknown ID
-        // marked normal. Its literal name must still resolve in WordPiece.
-        let piece =
-            if uses_gguf_phantom_space && id != unk_id && kind == crate::TokenEventKind::Normal {
-                if let Some(stripped) = token.strip_prefix('▁') {
-                    if !stripped.is_empty() {
-                        stripped.to_owned()
-                    } else {
-                        token.as_ref().to_owned()
-                    }
-                } else {
-                    format!("##{token}")
-                }
-            } else {
-                token.as_ref().to_owned()
-            };
-        vocab.insert(piece, id);
+        let piece = if uses_gguf_phantom_space && kind == crate::TokenEventKind::Normal {
+            match token.strip_prefix('▁') {
+                Some("") => token.as_ref().to_owned(),
+                Some(word) => word.to_owned(),
+                None => format!("##{token}"),
+            }
+        } else {
+            token.as_ref().to_owned()
+        };
+        // With no token_type table the unknown row may be a continuation.
+        // Resolve the fallback by the same key as the actual trie entry.
+        if id == unk_id {
+            unk_token.clone_from(&piece);
+        }
+        if let Some(previous) = vocab.insert(piece, id)
+            && tokens[previous] != *token
+        {
+            return Err(error(format!(
+                "GGUF WordPiece token IDs {previous} and {id} collide after conversion; provide distinct word-start and continuation spellings"
+            )));
+        }
+    }
+    if vocab.get(&unk_token) != Some(&unk_id) {
+        return Err(error(format!(
+            "GGUF WordPiece unknown_token_id {unk_id} is shadowed by another entry for {unk_token:?}; provide a distinct unknown-token spelling"
+        )));
     }
     // GGUF WordPiece defaults to lowercasing. Accent stripping follows
     // that setting unless the file supplies its own explicit policy.
@@ -1075,7 +1092,7 @@ fn load_wordpiece(facts: &Facts<'_>, origin: &str) -> Result<super::LoadedGgufTo
         kind: &'static str,
         unk_token: &'a str,
         continuing_subword_prefix: &'static str,
-        max_input_chars_per_word: usize,
+        max_input_chars_per_word: Option<usize>,
         vocab: BTreeMap<String, usize>,
     }
     #[derive(serde::Serialize)]
@@ -1092,7 +1109,7 @@ fn load_wordpiece(facts: &Facts<'_>, origin: &str) -> Result<super::LoadedGgufTo
     }
     let normalizer = json!({"type":"Sequence","normalizers":[
         {"type":"GgufWordPieceNormalizer", "strip_accents":strip_accents, "lowercase":lowercase},
-        {"type":"BertNormalizer", "clean_text":true, "handle_chinese_chars":true,
+        {"type":"BertNormalizer", "clean_text":false, "handle_chinese_chars":true,
          "strip_accents":false, "lowercase":false}
     ]});
     let document = WordPieceDocument {
@@ -1101,14 +1118,19 @@ fn load_wordpiece(facts: &Facts<'_>, origin: &str) -> Result<super::LoadedGgufTo
         padding: (),
         added_tokens: added,
         normalizer,
-        pre_tokenizer: json!({"type": "BertPreTokenizer"}),
+        pre_tokenizer: json!({"type":"Sequence","pretokenizers":[
+            {"type":"WhitespaceSplit"},
+            {"type":"Split", "pattern":{"Regex":r"[[:punct:][\p{P}&&\p{Age=15.1}]]"},
+                "behavior":"Isolated", "invert":false}
+        ]}),
         post_processor,
         decoder: json!({"type": "WordPiece", "prefix": "##", "cleanup": true}),
         model: WordPieceModel {
             kind: "WordPiece",
-            unk_token,
+            unk_token: &unk_token,
             continuing_subword_prefix: "##",
-            max_input_chars_per_word: 100,
+            // llama.cpp bounds the candidate piece length, not the word length.
+            max_input_chars_per_word: (!uses_gguf_phantom_space).then_some(100),
             vocab,
         },
     };

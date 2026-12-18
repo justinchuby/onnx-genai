@@ -452,6 +452,13 @@ mod tests {
         ));
     }
     fn prepared_from_bytes(bytes: &[u8], format: TokenizerArtifactFormat) -> PreparedGgufTokenizer {
+        try_prepared_from_bytes(bytes, format).unwrap()
+    }
+
+    fn try_prepared_from_bytes(
+        bytes: &[u8],
+        format: TokenizerArtifactFormat,
+    ) -> crate::Result<PreparedGgufTokenizer> {
         let root = tempfile::tempdir().unwrap();
         std::fs::write(root.path().join("source.gguf"), bytes).unwrap();
         let opened = nxrt_loader::OpenedWeightSource::open_confined(
@@ -476,8 +483,58 @@ mod tests {
             format,
         }
         .load_from_gguf_header(&header)
-        .unwrap()
     }
+
+    fn wordpiece_fixture(tokens: &[&str], unknown: u32) -> crate::Result<PreparedGgufTokenizer> {
+        let mut vocab = 8u32.to_le_bytes().to_vec();
+        vocab.extend((tokens.len() as u64).to_le_bytes());
+        for token in tokens {
+            vocab.extend(opened_wire::string(token));
+        }
+        let facts = [
+            (
+                "tokenizer.ggml.model".into(),
+                8,
+                opened_wire::string("bert"),
+            ),
+            ("tokenizer.ggml.tokens".into(), 9, vocab),
+            (
+                "tokenizer.ggml.unknown_token_id".into(),
+                4,
+                unknown.to_le_bytes().to_vec(),
+            ),
+        ];
+        try_prepared_from_bytes(
+            &opened_wire::container(&facts, &[]),
+            TokenizerArtifactFormat::GgufVocabulary,
+        )
+    }
+
+    #[test]
+    fn wordpiece_normalization_preserves_unknown_continuations() {
+        for (tokens, unknown) in [(["▁a", "a", "▁b"], 1u32), (["a", "▁a", "▁b"], 0)] {
+            let prepared = wordpiece_fixture(&tokens, unknown).unwrap();
+            let tokenizer = &prepared.tokenizer;
+            assert_eq!(tokenizer.encode("a").unwrap(), [1 - unknown]);
+            assert_eq!(tokenizer.encode("missing").unwrap(), [unknown]);
+            assert_eq!(tokenizer.encode("ba").unwrap(), [2, unknown]);
+            let long = format!("b{}", "a".repeat(100));
+            let mut expected = vec![unknown; 101];
+            expected[0] = 2;
+            assert_eq!(tokenizer.encode(&long).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn wordpiece_normalization_rejects_ambiguous_converted_ids() {
+        for tokens in [["▁##a", "a"], ["a", "▁##a"]] {
+            let err = wordpiece_fixture(&tokens, 0).unwrap_err();
+            assert!(err.to_string().contains("IDs 0 and 1 collide"), "{err}");
+        }
+        let err = wordpiece_fixture(&["a", "a", "▁b"], 0).unwrap_err();
+        assert!(err.to_string().contains("unknown_token_id 0"), "{err}");
+    }
+
     #[test]
     fn wordpiece_normalization_uses_declared_flags_and_gguf_defaults() {
         let tokens = ["[UNK]", "▁e", "▁É", "▁E", "▁é", "▁ᄒ", "▁한", "▁i"];
@@ -533,6 +590,29 @@ mod tests {
                 assert_eq!(prepared.tokenizer.encode("İ").unwrap(), [7]);
             }
             let strips = strip.unwrap_or(lowercase.unwrap_or(true));
+            for format in [
+                '\u{890}',
+                '\u{891}',
+                '\u{8e2}',
+                '\u{110cd}',
+                '\u{13430}',
+                '\u{13431}',
+                '\u{1343f}',
+            ] {
+                assert_eq!(
+                    prepared.tokenizer.encode(&format!("e{format}")).unwrap(),
+                    [1]
+                );
+            }
+            for undefined in ['\u{1b4e}', '\u{1b4f}', '\u{1b7f}', '\u{fdd0}', '\u{10ffff}'] {
+                assert_eq!(
+                    prepared
+                        .tokenizer
+                        .encode(&format!("e{undefined}e"))
+                        .unwrap(),
+                    [0]
+                );
+            }
             // U+0897 was unassigned in 15.1. U+0898 was already a mark.
             assert_eq!(prepared.tokenizer.encode("e\u{897}").unwrap(), [0]);
             assert_eq!(
