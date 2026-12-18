@@ -734,6 +734,7 @@ fn assignment(
             regions.push((offer.node.0, offer.weight_bytes));
         }
         Route::Pipeline {
+            prefill_only: false,
             cut,
             regions: Regions(regions),
         }

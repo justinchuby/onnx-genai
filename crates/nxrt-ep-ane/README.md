@@ -625,7 +625,22 @@ and both prefixes together. Set `require_drift_decode` to false and raise
 adds a separate Host prefill option per model. With both switches enabled
 the example has nine combinations. Guarded requests keep whole Drift peers.
 
-Cuts require distinct positive boundaries, positive decode steps and
+To keep single-token decode on whole Drift, supply `prefill_cuts` on a
+model. Each entry adds a distinct route for multi-row prompts only.
+For example, add `prefill_cuts=[3]` on the small model and
+`prefill_cuts=[1]` on the large one alongside the same `pipeline_cuts`
+above. With `require_drift_decode=True`, `include_split=False` and
+`max_candidates=9` this compares three choices per model.
+
+A prefill cut sends the initial multi-row input through the Host prefix
+and Drift suffix. The next single row uses the original whole decoder,
+which appends to the same fixed KV allocations. No session transfer or
+KV reconstruction is needed. This is a row-count policy. Single-token
+prompts use whole Drift too. Only multi-row work earns ANE savings in
+the residency calculation. The exported pipeline has `prefill_only=true`
+and cannot use decode pairing. Calibrate with at least two prompt tokens.
+
+Cuts require distinct positive boundaries within each phase, positive decode steps and
 `whole_reference` with all models eligible. Each trial uses one owner per
 model. The Host prefix runs attention and eligible ANE projections, with a
 Drift suffix and shared fixed KV storage. The planner prices regions from
@@ -803,6 +818,43 @@ server recorded 3360 ANE calls. Its first-text time exceeded the probe's
 165.50 ms engine median considerably. Validate tight limits with the
 actual HTTP worker configuration. These observations apply to this load
 and do not imply the mixed route wins on symmetric prompts.
+
+### Offload part of a long prefill during a peer decode
+
+Use the preceding 379 and 84 token inputs with four and 95 decode
+steps respectively. Keep both models eager. For this sweep remove the
+gap limit and allow the smaller model to spend more time on prefill.
+
+```python
+plan.update(cpu_cores=8, runs=3, setup_us_per_region=0, ane_weight_bytes=627572736)
+small.update(ane_direct_input=True, prefill_cuts=[1, 3, 6, 12, 20])
+large.pop("max_decode_gap_ms", None)
+plan["drift_search"].update(require_drift_decode=True, max_candidates=6)
+```
+
+On M5 Ultra, calibration chose cut 20 at 555.41 ms per pair over whole
+Drift at 581.43 ms. Reopening the winner gave 559.61 ms. Repeat with
+`small["max_first_token_ms"] = 100` and `prefill_cuts=[6, 12, 20]`.
+Cuts 12 and 20 missed that limit and cut 6 saved less than 3%, so the
+planner retained whole Drift.
+
+For HTTP replay, use eight CPU threads and one worker per model. Start
+the small request when the first nonempty text arrives from the large
+request. Stream 96 and five greedy output tokens respectively from the
+large and small models. Compare whole Drift and the exported cut in
+ABBA order, 12 pairs per server, discarding two warmups. Medians across
+the remaining 20 pairs per plan include client time for both requests.
+
+| Plan | Pair ms | Output tokens/s | Large decode tokens/s | Small first text ms |
+|---|---:|---:|---:|---:|
+| Both whole | 586.32 | 172.26 | 177.33 | 70.07 |
+| Small prefill cut 20 | 563.50 | 179.24 | 185.66 | 162.15 |
+
+All 48 pairs matched in text. Each cut process logged 12 split and 50
+whole forwards including startup, zero ineligible calls and 720 ANE
+dispatches with zero input staging bytes. This tradeoff depends on the
+arrival order and prompt length. Simultaneous short prompts with 84 and
+78 tokens and 12 decode steps did not clear the 3% gain threshold.
 
 ### Calibrating the CPU budget for a deployment
 

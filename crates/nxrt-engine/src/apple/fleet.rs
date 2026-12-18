@@ -56,6 +56,8 @@ pub struct Assignment {
 pub enum Route {
     Drift,
     Pipeline {
+        #[serde(default)]
+        prefill_only: bool,
         cut: NonZeroUsize,
         regions: Regions,
     },
@@ -148,7 +150,13 @@ impl FleetPlan {
                     m.workers == NonZeroUsize::new(2)
                         && m.ane_direct_input
                         && m.ane_tile_rows.is_none_or(|r| r.get() > 2)
-                        && matches!(m.route, Route::Pipeline { .. }),
+                        && matches!(
+                            m.route,
+                            Route::Pipeline {
+                                prefill_only: false,
+                                ..
+                            }
+                        ),
                     "model '{}' requires two pipeline workers, direct normalization and tiles wider than two for decode pairing. Re-run --pipeline-plan",
                     m.id
                 );
@@ -160,7 +168,17 @@ impl FleetPlan {
                     m.id
                 );
             }
-            if let Route::Pipeline { regions, .. } = &m.route {
+            if let Route::Pipeline {
+                regions,
+                prefill_only,
+                ..
+            } = &m.route
+            {
+                ensure!(
+                    !prefill_only || m.prompt_rows.get() > 1,
+                    "prefill pipeline '{}' needs a multi-row calibration prompt. Re-run --serve-plan",
+                    m.id
+                );
                 ensure!(
                     m.workers.is_some() && !regions.0.is_empty(),
                     "pipeline '{}' requires calibrated workers and funded prefix regions. Re-run --pipeline-plan",
@@ -295,13 +313,23 @@ impl FleetPlan {
         }
         let route = match &m.route {
             Route::Drift => "drift",
-            Route::Pipeline { cut, regions } => {
-                config.fixed_pipeline = Some(crate::engine::FixedPipeline::new(
+            Route::Pipeline {
+                cut,
+                regions,
+                prefill_only,
+            } => {
+                let mut pipeline = crate::engine::FixedPipeline::new(
                     *cut,
-                    policy(regions, true, false),
+                    policy(regions, !prefill_only, false),
                     false,
-                ));
-                "pipeline"
+                );
+                pipeline.prefill_only = *prefill_only;
+                config.fixed_pipeline = Some(pipeline);
+                if *prefill_only {
+                    "prefill_pipeline"
+                } else {
+                    "pipeline"
+                }
             }
             Route::Host {
                 regions,
@@ -467,11 +495,13 @@ mod tests {
         );
         let cut = NonZeroUsize::new(3).unwrap();
         plan.models[0].route = Route::Pipeline {
+            prefill_only: false,
             cut,
             regions: Regions(vec![]),
         };
         assert!(plan.validate().is_err());
         plan.models[0].route = Route::Pipeline {
+            prefill_only: false,
             cut,
             regions: Regions(vec![(1, NonZeroUsize::new(10).unwrap())]),
         };
@@ -486,7 +516,17 @@ mod tests {
         plan.configure("local", path, &mut pipeline)?;
         assert!(pipeline.gguf_import.fixed_attention);
         assert_eq!(pipeline.fixed_pipeline.unwrap().cut, cut);
+        if let Route::Pipeline { prefill_only, .. } = &mut plan.models[0].route {
+            *prefill_only = true;
+        }
+        assert!(plan.validate().is_err());
         plan.models[0].decode_pair_us = None;
+        plan.models[0].prompt_rows = NonZeroUsize::MIN;
+        assert!(plan.validate().is_err());
+        plan.models[0].prompt_rows = NonZeroUsize::new(2).unwrap();
+        let mut prompt = base.clone();
+        plan.configure("local", path, &mut prompt)?;
+        assert!(prompt.fixed_pipeline.unwrap().prefill_only);
         plan.models[0].workers = None;
         assert!(plan.validate().is_err());
         assert!(whole.gguf_import.fixed_attention && whole.host_prefill.is_none());

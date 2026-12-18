@@ -20,6 +20,8 @@ pub struct FixedPipeline {
     pub cut: NonZeroUsize,
     pub placement: Arc<dyn HostPlacement>,
     pub calibrate: bool,
+    /// Keep single-row steps on the original decoder with the same fixed KV.
+    pub prefill_only: bool,
     group: Option<Arc<Group>>,
 }
 
@@ -29,6 +31,7 @@ impl FixedPipeline {
             cut,
             placement,
             calibrate,
+            prefill_only: false,
             group: None,
         }
     }
@@ -55,6 +58,7 @@ pub(crate) struct OnlinePipeline {
     buffers: [Option<FixedResidual>; 2],
     group: Arc<Group>,
     calibrate: bool,
+    prefill_only: bool,
     counts: [u64; 3],
 }
 
@@ -101,6 +105,7 @@ impl PreparedModel {
         tracing::info!(
             cut,
             calibrate = policy.calibrate,
+            prefill_only = policy.prefill_only,
             "loaded fixed layer pipeline"
         );
         Ok(Box::new(OnlinePipeline {
@@ -110,6 +115,7 @@ impl PreparedModel {
             buffers: [None, None],
             group: policy.group.clone().unwrap_or_default(),
             calibrate: policy.calibrate,
+            prefill_only: policy.prefill_only,
             counts: [0; 3],
         }))
     }
@@ -142,13 +148,19 @@ impl OnlinePipeline {
             cut: NonZeroUsize::new(self.prefix.cut).unwrap(),
             placement: self.placement.worker_policy(),
             calibrate: self.calibrate,
+            prefill_only: self.prefill_only,
             group: Some(self.group.clone()),
         }
     }
 
     pub(crate) fn begin(&mut self, rows: usize, last_logits: bool, eligible: bool) -> Invocation {
-        self.group
-            .begin(rows, last_logits, eligible, self.calibrate)
+        self.group.begin(
+            rows,
+            last_logits,
+            eligible,
+            self.calibrate,
+            self.prefill_only,
+        )
     }
     pub(crate) fn observe(&mut self, call: Invocation) {
         self.counts[if call.eligible {
@@ -254,6 +266,7 @@ impl Group {
         last_logits: bool,
         eligible: bool,
         calibrate: bool,
+        prefill_only: bool,
     ) -> Invocation {
         let busy = self.active.fetch_add(1, Ordering::Relaxed) > 0;
         let output = Output::Pipeline { busy, last_logits };
@@ -261,10 +274,10 @@ impl Group {
             group: self.clone(),
             ticket: None,
             start: Instant::now(),
-            split: eligible,
+            split: eligible && (!prefill_only || rows > 1),
             eligible,
         };
-        if eligible && calibrate {
+        if call.split && calibrate {
             let mut cal = self.trials.lock().unwrap_or_else(|e| e.into_inner());
             let trial = cal.trial(rows, output);
             call.split = trial.host();
@@ -287,16 +300,26 @@ impl Invocation {
 #[test]
 fn fixed_pipeline_interruption_releases_the_measurement_and_busy_marker() {
     let group = Arc::new(Group::default());
-    let first = group.begin(1, true, true, true);
-    let second = group.begin(1, true, true, true);
-    let duplicate = group.begin(1, true, true, true);
+    let first = group.begin(1, true, true, true, false);
+    let second = group.begin(1, true, true, true, false);
+    let duplicate = group.begin(1, true, true, true, false);
     assert!(first.ticket.is_some() && second.ticket.is_some() && duplicate.ticket.is_none());
     drop(second);
-    group.begin(1, true, true, true).record();
-    assert!(group.begin(1, true, true, true).split);
+    group.begin(1, true, true, true, false).record();
+    assert!(group.begin(1, true, true, true, false).split);
     drop(duplicate);
     drop(first);
     assert_eq!(group.active.load(Ordering::Relaxed), 0);
-    assert!(!group.begin(1, true, true, true).split);
-    assert!(!group.begin(1, true, false, false).split);
+    assert!(!group.begin(1, true, true, true, false).split);
+    assert!(!group.begin(1, true, false, false, false).split);
+}
+
+#[test]
+fn prefill_pipeline_preserves_whole_decode_without_calibration_trials() {
+    let group = Arc::new(Group::default());
+    let decode = group.begin(1, true, true, true, true);
+    assert!(decode.eligible && !decode.split && decode.ticket.is_none());
+    assert!(group.begin(2, true, true, false, true).split);
+    assert!(!group.begin(2, false, false, false, true).split);
+    assert!(group.begin(1, true, true, false, false).split);
 }

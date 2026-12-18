@@ -87,6 +87,8 @@ struct Placement {
     whole: Vec<usize>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     cuts: Vec<(usize, NonZeroUsize)>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    prefill_only: Vec<usize>,
     decode_only: Vec<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     decode_guard: Option<usize>,
@@ -178,21 +180,23 @@ impl Config {
                 self.drift_search.is_some() || m.ane_tile_candidates.is_empty(),
                 "model {i} has ane_tile_candidates without drift_search. Configure a bounded search or set one ane_tile_rows width"
             );
-            if !m.pipeline_cuts.is_empty() {
+            if !m.pipeline_cuts.is_empty() || !m.prefill_cuts.is_empty() {
                 ensure!(
-                    m.ane_decode
+                    (m.pipeline_cuts.is_empty() || m.ane_decode)
                         && m.decode_steps > 0
                         && self
                             .drift_search
                             .as_ref()
                             .is_some_and(|s| s.whole_reference && s.eligible.contains(&i)),
-                    "model {i} pipeline_cuts require ane_decode, positive decode_steps, Drift eligibility and whole_reference for token validation"
+                    "model {i} cuts require positive decode_steps, Drift eligibility and whole_reference. Enable ane_decode for pipeline_cuts or use prefill_cuts"
                 );
-                for (pos, cut) in m.pipeline_cuts.iter().enumerate() {
-                    ensure!(
-                        !m.pipeline_cuts[..pos].contains(cut),
-                        "model {i} repeats cut {cut}. Supply distinct interior boundaries"
-                    );
+                for cuts in [&m.pipeline_cuts, &m.prefill_cuts] {
+                    for (pos, cut) in cuts.iter().enumerate() {
+                        ensure!(
+                            !cuts[..pos].contains(cut),
+                            "model {i} repeats cut {cut}. Supply distinct interior boundaries per phase"
+                        );
+                    }
                 }
             }
             let mut widths = std::collections::HashSet::new();
@@ -350,18 +354,26 @@ impl Config {
         // Keep guarded plans limited to their measured whole-Drift peers.
         for (index, model) in self.models.iter().enumerate() {
             let prefix = plans.len();
-            for &cut in &model.pipeline_cuts {
+            for (cut, prefill_only) in model
+                .pipeline_cuts
+                .iter()
+                .map(|&c| (c, false))
+                .chain(model.prefill_cuts.iter().map(|&c| (c, true)))
+            {
                 for i in 0..prefix {
                     if !plans[i].whole.contains(&index) || plans[i].decode_guard.is_some() {
                         continue;
                     }
                     ensure!(
                         plans.len() < search.max_candidates.get(),
-                        "model {index} pipeline_cuts exceed max_candidates. Reduce cuts or raise the search limit"
+                        "model {index} layer cuts exceed max_candidates. Reduce cuts or raise the search limit"
                     );
                     let mut candidate = plans[i].clone();
                     candidate.whole.retain(|&j| j != index);
                     candidate.cuts.push((index, cut));
+                    if prefill_only {
+                        candidate.prefill_only.push(index);
+                    }
                     plans.push(candidate);
                 }
             }
@@ -438,6 +450,9 @@ impl Config {
 
     fn for_candidate(&self, placement: &Placement) -> std::borrow::Cow<'_, Self> {
         let mut config = std::borrow::Cow::Borrowed(self);
+        for &i in &placement.prefill_only {
+            config.to_mut().models[i].ane_decode = false;
+        }
         for &(i, width) in &placement.tile_rows {
             config.to_mut().models[i].ane_tile_rows = width;
         }
@@ -480,6 +495,8 @@ struct Model {
     ane_decode: bool,
     #[serde(default)]
     pipeline_cuts: Vec<NonZeroUsize>,
+    #[serde(default)]
+    prefill_cuts: Vec<NonZeroUsize>,
     drift_projection: Option<PathBuf>,
 }
 
@@ -618,17 +635,19 @@ fn serve(
         .map_err(|e| anyhow::anyhow!("tokenize serving prompt: {e}"))?;
     if let Some(cut) = cut {
         let rows = prompt.len();
+        ensure!(
+            model.ane_decode || rows > 1,
+            "prefill cut {cut} requires a multi-token prompt. Supply a longer calibration prompt"
+        );
         let policy = fleet_prefix::Prefix::new(
             model,
             NonZeroUsize::new(rows).context("empty pipeline prompt. Supply a nonempty prompt")?,
             admission.clone(),
         );
         prefix = Some(policy.ready.clone());
-        target.fixed_pipeline = Some(nxrt_engine::engine::FixedPipeline::new(
-            cut,
-            Arc::new(policy),
-            false,
-        ));
+        let mut pipeline = nxrt_engine::engine::FixedPipeline::new(cut, Arc::new(policy), false);
+        pipeline.prefill_only = !model.ane_decode;
+        target.fixed_pipeline = Some(pipeline);
     }
     let mut engine = if drift.is_some() {
         Some(Engine::from_prepared(source.clone(), target)?)
@@ -722,7 +741,7 @@ fn serve(
     {
         return Ok(());
     }
-    let mut split_forwards = 0u64;
+    let mut forwards = [0u64; 3];
     while let Ok(Start { arrival, alternate }) = start.recv() {
         let active_peer = match &replay {
             Replay::Peer(load) => Some(load.primary_request()),
@@ -786,10 +805,17 @@ fn serve(
         }
         let decode_ms = before.elapsed().as_secs_f64() * 1000. - prefill_ms - handoff_ms;
         if let Some(cut) = cut {
-            split_forwards += predicted.len() as u64;
+            let whole = if model.ane_decode {
+                0
+            } else {
+                model.decode_steps as u64
+            };
+            forwards[0] += whole;
+            forwards[1] += predicted.len() as u64 - whole;
             ensure!(
-                native.fixed_pipeline_counts() == Some([0, split_forwards, 0]),
-                "cut {cut} did not execute all {split_forwards} prefix/suffix calls. Check Host alias support and fixed attention"
+                native.fixed_pipeline_counts() == Some(forwards),
+                "cut {cut} expected [whole, split, ineligible] counts {forwards:?}, got {:?}. Check Host alias support and fixed attention",
+                native.fixed_pipeline_counts()
             );
         }
         drop(active_peer);
@@ -1615,7 +1641,11 @@ fn with_workers<T>(
                 let route = if drift.whole.contains(&i) {
                     Route::Drift
                 } else if let Some(cut) = drift.cut(i) {
-                    Route::Pipeline { cut, regions }
+                    Route::Pipeline {
+                        cut,
+                        regions,
+                        prefill_only: !m.ane_decode,
+                    }
                 } else if drift.decode_only.contains(&i) {
                     if drift.decode_guard == Some(i) {
                         Route::DecodeGuard {
@@ -1701,6 +1731,7 @@ mod tests {
             ane_tile_candidates: vec![],
             ane_decode: true,
             pipeline_cuts: vec![],
+            prefill_cuts: vec![],
             drift_projection: None,
         }
     }
@@ -1917,6 +1948,18 @@ mod tests {
         search.max_candidates = cut(12);
         search.include_split = true;
         assert_eq!(config.placements()?.len(), 4 * 3);
+        config.models[0].prefill_cuts = vec![cut(3)];
+        assert!(config.placements().is_err());
+        config.drift_search.as_mut().unwrap().max_candidates = cut(15);
+        let plans = config.placements()?;
+        assert_eq!(plans.len(), 15);
+        let trial = plans
+            .iter()
+            .find(|p| p.prefill_only == [0] && p.cut(1).is_some())
+            .unwrap();
+        let selected = config.for_candidate(trial);
+        assert!(!selected.models[0].ane_decode && selected.models[1].ane_decode);
+        assert!(config.models[0].ane_decode);
         config.models[0].pipeline_cuts[1] = cut(1);
         assert!(config.placements().is_err());
         Ok(())
@@ -2159,6 +2202,7 @@ mod tests {
             assert_eq!(config.placements().unwrap().len(), 9);
             let selected = Placement {
                 cuts: vec![],
+                prefill_only: vec![],
                 whole: vec![0],
                 decode_only: vec![2],
                 decode_guard: None,
