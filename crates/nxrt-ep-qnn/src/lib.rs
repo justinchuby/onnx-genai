@@ -40,6 +40,8 @@ pub mod ffi;
 pub mod kernel;
 pub mod loader;
 pub mod lowering;
+#[cfg(all(windows, target_arch = "aarch64"))]
+mod mapped_context;
 pub mod partition;
 pub mod provider;
 pub mod rpcmem;
