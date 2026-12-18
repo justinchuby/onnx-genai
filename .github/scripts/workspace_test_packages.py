@@ -539,21 +539,34 @@ INGRESS_LAYER_PACKAGES = frozenset(
     }
 )
 
-# Explicit, shrinking exceptions for legacy upward edges. A removed edge
+# ABI wrappers around one provider are not separate concrete providers.
+CONCRETE_EP_PACKAGES = frozenset(
+    {"nxrt-ep-cpu", "nxrt-ep-cuda", "nxrt-ep-drift-plugin", "nxrt-ep-qnn"}
+)
+
+# Explicit, shrinking exceptions for legacy boundary violations. A removed edge
 # must be retired here too; new production uses must keep the same boundary.
-ALLOWED_INVERTED_LAYER_DEPS = frozenset(
+ALLOWED_LAYER_DEP_EXCEPTIONS = frozenset(
     {
         ("nxrt-python", "dependencies", "nxrt-engine"),
         # The shipped plugins still use the host's native subgraph compiler.
         ("nxrt-ep-cpu-plugin", "dependencies", "nxrt-session"),
         ("nxrt-ep-drift-plugin", "dependencies", "nxrt-session"),
+        # Drift still uses the CPU provider for host-side graph execution.
+        ("nxrt-ep-drift-plugin", "dependencies", "nxrt-ep-cpu"),
     }
 )
 
 
-def inverts_layer_direction(package: str, section: str, dep: str) -> bool:
-    if dep == "nxrt-session" and section != "dev-dependencies":
-        if package in INGRESS_LAYER_PACKAGES or package.startswith("nxrt-ep-"):
+def violates_layer_boundary(package: str, section: str, dep: str) -> bool:
+    if section != "dev-dependencies":
+        if dep == "nxrt-session" and (
+            package in INGRESS_LAYER_PACKAGES or package.startswith("nxrt-ep-")
+        ):
+            return True
+        if package in CONCRETE_EP_PACKAGES and dep in CONCRETE_EP_PACKAGES:
+            return True
+        if package == "nxrt-server" and dep == "nxrt-loader":
             return True
     return (
         package.startswith("nxrt-")
@@ -562,8 +575,8 @@ def inverts_layer_direction(package: str, section: str, dep: str) -> bool:
     )
 
 
-def extract_inverted_layer_dep_edges(metadata: dict) -> set[tuple[str, str, str]]:
-    """Extract canonical `(package, section, dep)` edges that point up a layer.
+def extract_disallowed_layer_dep_edges(metadata: dict) -> set[tuple[str, str, str]]:
+    """Extract canonical `(package, section, dep)` edges that cross an ownership boundary.
 
     Uses Cargo's resolved metadata so target-specific dependencies and renamed
     dependencies (`foo = { package = "..." }`) are inspected by canonical
@@ -580,7 +593,7 @@ def extract_inverted_layer_dep_edges(metadata: dict) -> set[tuple[str, str, str]
         for dep in package.get("dependencies", []):
             dep_name = dep.get("name", "")
             section = kind_to_section.get(dep.get("kind"), str(dep.get("kind")))
-            if inverts_layer_direction(name, section, dep_name):
+            if violates_layer_boundary(name, section, dep_name):
                 edges.add((name, section, dep_name))
     return edges
 
@@ -667,32 +680,30 @@ def verify(
             "such a reason.",
             file=sys.stderr,
         )
-    inverted_edges = extract_inverted_layer_dep_edges(metadata)
-    if simulate_inverted_dep is not None and inverts_layer_direction(*simulate_inverted_dep):
-        inverted_edges.add(simulate_inverted_dep)
-    unexpected_inverted = sorted(inverted_edges - ALLOWED_INVERTED_LAYER_DEPS)
-    stale_inverted = sorted(ALLOWED_INVERTED_LAYER_DEPS - inverted_edges)
-    if unexpected_inverted or stale_inverted:
+    disallowed_edges = extract_disallowed_layer_dep_edges(metadata)
+    if simulate_inverted_dep is not None and violates_layer_boundary(*simulate_inverted_dep):
+        disallowed_edges.add(simulate_inverted_dep)
+    unexpected_edges = sorted(disallowed_edges - ALLOWED_LAYER_DEP_EXCEPTIONS)
+    stale_exceptions = sorted(ALLOWED_LAYER_DEP_EXCEPTIONS - disallowed_edges)
+    if unexpected_edges or stale_exceptions:
         failed = True
-        print("Workspace layer dependency-direction check failed.", file=sys.stderr)
-        if unexpected_inverted:
-            print(
-                "Disallowed upward dependency edge(s):",
-                file=sys.stderr,
-            )
-            for pkg, section, dep in unexpected_inverted:
+        print("Workspace dependency boundary check failed.", file=sys.stderr)
+        if unexpected_edges:
+            print("Disallowed dependency edge(s):", file=sys.stderr)
+            for pkg, section, dep in unexpected_edges:
                 print(f"  - {pkg} ({section}) -> {dep}", file=sys.stderr)
             print(
-                "Keep runtime orchestration in the owning host. EP and ingress crates "
-                "may use `nxrt-session` only for dev fixtures, not for production.",
+                "Keep Session orchestration in the host, share provider contracts below "
+                "concrete providers, and access model sources through model I/O. "
+                "Use dev-dependencies for independent test fixtures.",
                 file=sys.stderr,
             )
-        if stale_inverted:
+        if stale_exceptions:
             print(
-                "Stale ALLOWED_INVERTED_LAYER_DEPS entry(ies) — remove retired edges:",
+                "Stale ALLOWED_LAYER_DEP_EXCEPTIONS entry(ies) — remove retired edges:",
                 file=sys.stderr,
             )
-            for pkg, section, dep in stale_inverted:
+            for pkg, section, dep in stale_exceptions:
                 print(f"  - {pkg} ({section}) -> {dep}", file=sys.stderr)
     if failed:
         return 1
@@ -704,7 +715,7 @@ def verify(
         f"{len(commands)} clippy invocation(s), {len(LINT_EXEMPT)} lint-exempt"
     )
     print(
-        f"workspace layer dependency direction ok: {len(inverted_edges)} allowlisted legacy edge(s)"
+        f"workspace dependency boundaries ok: {len(disallowed_edges)} allowlisted legacy edge(s)"
     )
     return 0
 
@@ -3274,6 +3285,27 @@ def _self_test_arms() -> tuple[int, int]:
             {"simulate_inverted_dep": ("onnx-torch-importer", "dev-dependencies", "nxrt-session")},
             0,
             [],
+        ),
+        (
+            "verify rejects a production dependency on a peer provider",
+            verify,
+            {"simulate_inverted_dep": ("nxrt-ep-cuda", "dependencies", "nxrt-ep-cpu")},
+            1,
+            ["nxrt-ep-cuda", "nxrt-ep-cpu"],
+        ),
+        (
+            "verify allows independent CPU test oracles in CUDA",
+            verify,
+            {"simulate_inverted_dep": ("nxrt-ep-cuda", "dev-dependencies", "nxrt-ep-cpu")},
+            0,
+            [],
+        ),
+        (
+            "verify rejects a production dependency from server to loader",
+            verify,
+            {"simulate_inverted_dep": ("nxrt-server", "dependencies", "nxrt-loader")},
+            1,
+            ["nxrt-server", "nxrt-loader"],
         ),
         ("verify-required-tier (control)", verify_required_tier, {}, 0, []),
         # Driven through the real entry point, not the helper: the defect this
