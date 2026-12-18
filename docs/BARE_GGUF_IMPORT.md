@@ -74,9 +74,10 @@ symbolic vision graph uses the actual patch rows and columns for rotary
 coordinates and the channel-major merger. A 279×139 image resizes to 280×140
 and has a 10×5 merged grid: 50 patch features and four learned row separators,
 followed by the lexical `[IMG_END]` token. Context admission uses this actual
-feature count. Using the published F16 projector on a red-left, blue-right
-test image of that size, NemoChonk answered: "Red is on the left, and blue is
-on the right."
+feature count. The published chat template moves a single trailing image ahead
+of the user text. Using the F16 projector on a red-left, blue-right test image
+of that size, NemoChonk answered: "The left side is red, and the right side is
+blue."
 `/apply-template` does not retrieve the image: it returns the span boundary and
 text token count, with `null` for the two counts that depend on image size.
 
