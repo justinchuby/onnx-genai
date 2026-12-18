@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex};
 use nxrt_ep_api::{EpError, Kernel, Result, TensorMut, TensorView};
 use nxrt_ir::linalg_ops::{self, LinalgOp};
 use nxrt_ir::matrix_ops::MatrixOp;
-use nxrt_ir::{DataType, Node, Shape, as_static_shape};
+use nxrt_ir::{DataType, Node, Shape};
 
 use super::{Backend, DeviceGraph, diagnostic, packed_codecs::flat_program, region::builder};
 
@@ -57,19 +57,21 @@ impl Spec {
             (MatrixOp::CDist { .. }, [a, b], [DataType::Float32, DataType::Float32]) if matches!((a.as_slice(), b.as_slice()), ([_, x], [_, y]) if equal(x, y)) => {
                 Ok(())
             }
-            (MatrixOp::Inverse, [x], [DataType::Float32]) if matches!(x.as_slice(), [.., m, n] if equal(m, n)) => {
-                if let Some(shape) = as_static_shape(x)
-                    && let [prefix @ .., _, order] = shape.as_slice()
-                {
-                    self.check_certificate_work(prefix, *order)?;
-                }
-                Ok(())
-            }
             (MatrixOp::CDist { .. }, _, _) => {
                 Err(self
                     .error("expected FP32 matrices [M,N] and [K,N] with matching feature width"))
             }
             (MatrixOp::Inverse, _, _) => {
+                if let ([x], [DataType::Float32]) = (shapes, types)
+                    && let [prefix @ .., m, n] = x.as_slice()
+                    && equal(m, n)
+                {
+                    // A nonempty batch needs at least one entry on each
+                    // unknown axis. Either square dimension can fix N.
+                    let order = m.as_static().or_else(|| n.as_static()).unwrap_or(1);
+                    return self
+                        .check_certificate_work(prefix, order, |dim| dim.as_static().unwrap_or(1));
+                }
                 Err(self.error(format_args!(
                     "expected FP32 input [...,N,N] with square trailing dimensions, got {types:?} and {shapes:?}"
                 )))
@@ -77,12 +79,20 @@ impl Spec {
         }
     }
 
-    fn check_certificate_work(self, batch_shape: &[usize], order: usize) -> Result<()> {
-        if order == 0 || batch_shape.contains(&0) {
+    fn check_certificate_work<D: std::fmt::Debug>(
+        self,
+        batch_shape: &[D],
+        order: usize,
+        extent: impl Fn(&D) -> usize,
+    ) -> Result<()> {
+        if order == 0 || batch_shape.iter().any(|dim| extent(dim) == 0) {
             return Ok(());
         }
-        let terms = product(batch_shape)
-            .and_then(|b| order.checked_pow(3).and_then(|cube| b.checked_mul(cube)));
+        let terms = order.checked_pow(3).and_then(|cube| {
+            batch_shape
+                .iter()
+                .try_fold(cube, |terms, dim| terms.checked_mul(extent(dim)))
+        });
         if terms.is_some_and(|terms| terms <= MAX_INVERSE_CERTIFICATE_TERMS) {
             return Ok(());
         }
@@ -199,7 +209,7 @@ impl Kernel for MatrixKernel {
             },
             (MatrixOp::Inverse, [x]) => match x.shape {
                 [prefix @ .., m, n] if m == n && output.shape == x.shape => {
-                    self.spec.check_certificate_work(prefix, *n)?;
+                    self.spec.check_certificate_work(prefix, *n, |dim| *dim)?;
                     if output_elements == 0 {
                         return Ok(());
                     }
@@ -345,7 +355,9 @@ impl Kernel for MatrixKernel {
                         }
                         continue;
                     }
-                    0 => "inverse is outside finite FP32 range; select an FP64-capable EP",
+                    0 => {
+                        "GPU solve did not produce a finite FP32 candidate; try an FP64-capable EP"
+                    }
                     1 => {
                         "zero pivot in GPU elimination; the matrix may be singular, or may need an FP64-capable EP"
                     }
@@ -901,7 +913,7 @@ fn compile_inverse(
 mod tests {
     use super::*;
     use nxrt_ep_api::{DevicePtr, DevicePtrMut};
-    use nxrt_ir::{Attribute, DeviceId, NodeId, ValueId, static_shape};
+    use nxrt_ir::{Attribute, DeviceId, Dim, NodeId, SymbolId, ValueId, static_shape};
 
     #[test]
     fn aten_inverse_claims_only_implemented_real_fp32_contract() {
@@ -945,17 +957,28 @@ mod tests {
     }
 
     #[test]
-    fn inverse_certificate_limits_total_static_batch_work() {
+    fn inverse_certificate_admits_only_possible_batch_geometry() {
         let spec = Spec {
             operation: MatrixOp::Inverse,
             name: "Inverse",
         };
-        spec.admit(&[static_shape([8, 128, 128])], &[DataType::Float32])
-            .unwrap();
-        let error = spec
-            .admit(&[static_shape([9, 128, 128])], &[DataType::Float32])
-            .unwrap_err();
-        assert!(error.to_string().contains("split the batch"));
+        let dynamic = Dim::Symbolic(SymbolId(0));
+        for shape in [
+            static_shape([8, 128, 128]),
+            vec![dynamic, 256.into(), 256.into()],
+            vec![0.into(), dynamic, 257.into(), 257.into()],
+        ] {
+            spec.admit(&[shape], &[DataType::Float32]).unwrap();
+        }
+        for shape in [
+            static_shape([9, 128, 128]),
+            vec![9.into(), dynamic, 128.into(), 128.into()],
+            vec![dynamic, 257.into(), 257.into()],
+            vec![dynamic, 257.into(), dynamic],
+        ] {
+            let error = spec.admit(&[shape], &[DataType::Float32]).unwrap_err();
+            assert!(error.to_string().contains("split the batch"));
+        }
     }
 
     #[test]
@@ -971,14 +994,32 @@ mod tests {
         }
         .prepare(backend);
         let sentinel = f32::from_bits(0x7fc0_0001);
-        let cases: [(usize, &[f32], &str); 5] = [
+        let s = f32::MIN_POSITIVE;
+        let p = 32.0 + 2.0_f32.powi(-11);
+        let r = 32.0 - 2.0_f32.powi(-11);
+        // The inverse of this triangular matrix has an exactly finite (0,2)
+        // entry, even though the GPU's normalized solve rounds to infinity.
+        let finite_inverse = [
+            s,
+            s * 16. * p,
+            s * 1020.,
+            0.,
+            s * 256.,
+            s * 16. * r,
+            0.,
+            0.,
+            s,
+        ];
+        assert_eq!(
+            (f64::from(p) * f64::from(r) - 1020.) / f64::from(s),
+            f64::from(f32::MAX)
+        );
+        let nonfinite_candidate = "GPU solve did not produce a finite FP32 candidate";
+        let cases: [(usize, &[f32], &str); 6] = [
             (2, &[1., 2., 2., 4.], "zero pivot in GPU elimination"),
             (2, &[f32::NAN, 0., 0., 1.], "nonfinite input"),
-            (
-                2,
-                &[f32::from_bits(1), 0., 0., 1.],
-                "inverse is outside finite FP32 range",
-            ),
+            (2, &[f32::from_bits(1), 0., 0., 1.], nonfinite_candidate),
+            (3, &finite_inverse, nonfinite_candidate),
             (
                 3,
                 &[-1., -1., 0., 2., -2., -3., 3., -1., -3.],

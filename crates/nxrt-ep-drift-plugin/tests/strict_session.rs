@@ -8520,7 +8520,7 @@ fn check_cdist_and_inverse(
     assert!(
         error
             .to_string()
-            .contains("batch matrix 0: inverse is outside finite FP32 range"),
+            .contains("batch matrix 0: GPU solve did not produce a finite FP32 candidate"),
         "{error}"
     );
     for (bad, reason) in [
@@ -8546,7 +8546,7 @@ fn check_cdist_and_inverse(
     Ok(())
 }
 
-fn check_matrix_fp64_cpu_fallback(
+fn check_matrix_cpu_fallback(
     strict: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
     library: &std::path::Path,
     device: &str,
@@ -8567,36 +8567,59 @@ fn check_matrix_fp64_cpu_fallback(
         let bytes: Vec<_> = data.iter().flat_map(|v| v.to_le_bytes()).collect();
         Tensor::from_raw(DataType::Float64, shape.to_vec(), &bytes)
     };
-    for (op, domain, lowered_op) in [
-        ("CDist", "com.microsoft", "CDist"),
-        (
-            "Inverse",
-            nxrt_ir::linalg_ops::TORCH_ATEN_DOMAIN,
-            "linalg_inv",
-        ),
+    for (op, dtype) in [
+        ("CDist", DataType::Float64),
+        ("Inverse", DataType::Float64),
+        ("Inverse", DataType::Float32),
     ] {
         let mut graph = Graph::new();
         graph.set_opset_import("com.microsoft", 1);
         let mut values = Vec::new();
         let mut feeds = Vec::new();
-        let fine = 1.0 + 2f64.powi(-35);
-        let expected = if op == "CDist" {
-            let large = 2f64.powi(40);
-            for (name, value) in [("a", large), ("b", large + 0.125)] {
-                let id = graph.create_named_value(name, DataType::Float64, static_shape([1, 1]));
+        let (domain, lowered_op) = if op == "CDist" {
+            ("com.microsoft", "CDist")
+        } else {
+            (nxrt_ir::linalg_ops::TORCH_ATEN_DOMAIN, "linalg_inv")
+        };
+        let (matrix_shape, expected) = match (op, dtype) {
+            ("CDist", DataType::Float64) => {
+                let shape = static_shape([1, 1]);
+                let large = 2f64.powi(40);
+                for (name, value) in [("a", large), ("b", large + 0.125)] {
+                    let id = graph.create_named_value(name, dtype, shape.clone());
+                    values.push(Some(id));
+                    graph.add_input(id);
+                    feeds.push((name, f64_tensor(&[1, 1], &[value])?));
+                }
+                (shape, f64_tensor(&[1, 1], &[0.015625])?)
+            }
+            ("Inverse", DataType::Float64) => {
+                let shape = static_shape([1, 1]);
+                let fine = 1.0 + 2f64.powi(-35);
+                let id = graph.create_named_value("x", dtype, shape.clone());
                 values.push(Some(id));
                 graph.add_input(id);
-                feeds.push((name, f64_tensor(&[1, 1], &[value])?));
+                feeds.push(("x", f64_tensor(&[1, 1], &[fine])?));
+                (shape, f64_tensor(&[1, 1], &[fine.recip()])?)
             }
-            0.015625
-        } else {
-            let id = graph.create_named_value("x", DataType::Float64, static_shape([1, 1]));
-            values.push(Some(id));
-            graph.add_input(id);
-            feeds.push(("x", f64_tensor(&[1, 1], &[fine])?));
-            fine.recip()
+            ("Inverse", DataType::Float32) => {
+                let order = 257;
+                let batch = Dim::Symbolic(graph.intern_symbol("batch"));
+                let shape = vec![batch, order.into(), order.into()];
+                let id = graph.create_named_value("x", dtype, shape.clone());
+                values.push(Some(id));
+                graph.add_input(id);
+                let mut identity = vec![0.; order * order];
+                for i in 0..order {
+                    identity[i * (order + 1)] = 1.;
+                }
+                let identity = Tensor::from_f32(&[1, order, order], &identity)?;
+                feeds.push(("x", identity.clone()));
+                (shape, identity)
+            }
+            _ => unreachable!("fixture matrix operator and dtype"),
         };
-        let y = graph.create_named_value("y", DataType::Float64, static_shape([1, 1]));
+        let y = graph.create_named_value("y", dtype, matrix_shape);
         graph.add_output(y);
         let mut node = Node::new(NodeId(0), op, values, vec![y]);
         node.set_domain("com.microsoft");
@@ -8625,14 +8648,14 @@ fn check_matrix_fp64_cpu_fallback(
         ));
         feeds.push(("gpu_a", Tensor::from_f32(&[2], &[1., 2.])?));
         feeds.push(("gpu_b", Tensor::from_f32(&[2], &[3., 4.])?));
-        let error = strict(graph.clone())
-            .err()
-            .expect("FP64 matrix operator is never claimed as GPU");
+        let error = strict(graph.clone()).err().with_context(|| {
+            format!("strict Drift must reject {dtype:?} {domain}::{lowered_op}")
+        })?;
         let message = format!("{error:#}");
         assert!(
             message.contains("CPU fallback is disabled")
                 && message.contains(&format!("({lowered_op})")),
-            "strict Drift must reject FP64 {domain}::{lowered_op}: {message}"
+            "strict Drift must reject {dtype:?} {domain}::{lowered_op}: {message}"
         );
         let mut session = InferenceSession::builder()
             .model_graph(graph, Arc::new(Default::default()))
@@ -8647,7 +8670,7 @@ fn check_matrix_fp64_cpu_fallback(
             graph
                 .value(*matrix_output)
                 .producer()
-                .context("find the CPU producer of FP64 output y")?,
+                .context("find the CPU producer of matrix output y")?,
         );
         let gpu = graph.node(
             graph
@@ -8663,7 +8686,7 @@ fn check_matrix_fp64_cpu_fallback(
                 graph.effective_opset(matrix)
             ),
             (domain, lowered_op, Some(1)),
-            "the canonical FP64 operator must remain outside the Drift partition"
+            "the canonical {dtype:?} matrix operator must remain outside the Drift partition"
         );
         // The plugin dispatches unfused operators to its CPU provider in this session.
         assert!(
@@ -8675,12 +8698,13 @@ fn check_matrix_fp64_cpu_fallback(
         );
         let inputs: Vec<_> = feeds.iter().map(|(name, tensor)| (*name, tensor)).collect();
         let output = session.run(&inputs)?;
-        assert_eq!(output[0].dtype, DataType::Float64);
-        assert_eq!(output[0].as_bytes(), expected.to_le_bytes());
+        assert_eq!(output[0].dtype, dtype);
+        assert_eq!(output[0].shape, expected.shape);
+        assert_eq!(output[0].as_bytes(), expected.as_bytes());
         assert_eq!(output[1].to_vec_f32(), [12., 24.]);
     }
     println!(
-        "PASS: FP64 CDist and Inverse use the permitted CPU provider and strict Drift rejects both"
+        "PASS: strict Drift rejects FP64 CDist/Inverse and oversized symbolic FP32 Inverse; mixed sessions route all three to CPU"
     );
     Ok(())
 }
@@ -19373,12 +19397,12 @@ fn strict_cdist_and_inverse() -> anyhow::Result<()> {
 
 #[test]
 #[ignore = "requires built Drift plugin and native backend libraries"]
-fn strict_matrix_fp64_cpu_fallback() -> anyhow::Result<()> {
+fn strict_matrix_cpu_fallback() -> anyhow::Result<()> {
     let path = PathBuf::from(
         std::env::var_os("NXRT_ML_DRIFT_TEST_PLUGIN").context("select the built Drift plugin")?,
     );
     let device = std::env::var("NXRT_ML_DRIFT_TEST_DEVICE").unwrap_or_else(|_| "metal".into());
-    check_matrix_fp64_cpu_fallback(strict_test_builder()?, &path, &device)
+    check_matrix_cpu_fallback(strict_test_builder()?, &path, &device)
 }
 
 #[test]
@@ -21011,7 +21035,7 @@ fn strict_session() -> anyhow::Result<()> {
     check_packed_attention(build)?;
     check_paged_attention_binding(build)?;
     check_cdist_and_inverse(build)?;
-    check_matrix_fp64_cpu_fallback(build, &path, &device)?;
+    check_matrix_cpu_fallback(build, &path, &device)?;
     check_sum_to_shape(build)?;
     check_attention_vjp(build)?;
     check_sum_to_shape_model_bytes(&path, &device)?;

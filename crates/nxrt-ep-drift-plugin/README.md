@@ -70,5 +70,7 @@ checks a conservative infinity-norm bound on the right-inverse residual
 on the host. A bound below one proves nonsingularity, not correct rounding.
 A failed certificate is not a singularity diagnosis and can reject invertible
 inputs. The check is limited to 2^24 dot-product terms per invocation; split
-large batches or select a different EP for larger matrices. Any failure
-leaves the entire output unchanged.
+large batches or select a different EP for larger matrices. Drift declines
+shapes whose known dimensions exceed that limit for every nonempty feed.
+A nonfinite GPU result does not establish that the exact inverse overflows.
+Any failure leaves the entire output unchanged.
