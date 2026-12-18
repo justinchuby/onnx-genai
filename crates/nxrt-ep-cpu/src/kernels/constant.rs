@@ -244,6 +244,18 @@ mod tests {
             [1.5, -2.5, 4.0]
         );
 
+        let mut strided = [-99.0_f32; 7];
+        let view = TensorMut::new(
+            DevicePtrMut(strided.as_mut_ptr().cast()),
+            DataType::Float32,
+            &[3],
+            &[-2],
+            DeviceId::cpu(),
+        )
+        .with_byte_offset(5 * size_of::<f32>());
+        k.execute(&[], &mut [view]).unwrap();
+        assert_eq!(strided, [-99., 4., -99., -2.5, -99., 1.5, -99.]);
+
         // Mismatched dtype or shape must be rejected.
         let mut wrong_dtype = Owned::zeros(DataType::Int32, &[3]);
         assert!(k.execute(&[], &mut [wrong_dtype.view_mut()]).is_err());

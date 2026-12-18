@@ -59,19 +59,20 @@ fn write_inline_tensor(op: &str, value: &TensorData, output: &mut TensorMut<'_>)
                 value.dtype, value.dims
             ))
         })?;
-    if bytes != value.data.len() {
+    let data = value.data.as_slice();
+    if bytes != data.len() {
         return Err(EpError::KernelFailed(format!(
             "{op}: value for {:?} {:?} has {} bytes; expected {bytes}; repair the inline tensor data",
             value.dtype,
             value.dims,
-            value.data.len()
+            data.len()
         )));
     }
     if bytes == 0 {
         return Ok(());
     }
     if !value.dtype.is_sub_byte() && !output.is_contiguous() {
-        return write_dense_bytes(output, &value.data);
+        return write_dense_bytes(output, data);
     }
     if !output.is_contiguous() {
         return Err(EpError::KernelFailed(format!(
@@ -81,7 +82,7 @@ fn write_inline_tensor(op: &str, value: &TensorData, output: &mut TensorMut<'_>)
     // SAFETY: immutable bytes are owned by the initializer and the caller
     // supplies distinct, writable backing for exactly this Host layout.
     unsafe {
-        std::ptr::copy_nonoverlapping(value.data.as_ptr(), output.data_ptr_mut::<u8>(), bytes);
+        std::ptr::copy_nonoverlapping(data.as_ptr(), output.data_ptr_mut::<u8>(), data.len());
     }
     Ok(())
 }
