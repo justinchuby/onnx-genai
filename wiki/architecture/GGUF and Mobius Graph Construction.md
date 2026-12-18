@@ -72,13 +72,13 @@ Mobius 构造模型时严格使用标准 ONNX opset 29 算子（`DequantizePacke
 
 ## 四、准备产物与可移植状态身份指纹
 
-引擎在内存中完成直接 GGUF 导入后，由 `prepared_import.rs`、`prepared_decision.rs` 与 `prepared_embedding.rs` 共用 `hash_gguf_shared_compiler_sources` 计算 32 字节 SHA-256 身份摘要（`imported.identity`，用于准备产物识别与可移植状态一致性校验，而非磁盘图缓存查表键），将以下输入全部纳入 framed digest：
+直接导入 GGUF 时，引擎用 SHA-256 计算准备产物的身份摘要（`imported.identity`）。Native 用它校验已保存的推理状态和配对工作流的兼容性。摘要只在准备阶段计算，生成每个 token 时无需重算。
 
-1. **Mobius 编译器与 `pkg.gguf` 函数目录源码**：`gguf::compiler_source_inputs()`、`nxrt_mobius::compiler_source_inputs()` 以及 `nxrt-ir/src/gguf_functions.rs`（`include_bytes!` 覆盖全部 text-decoder 前端、`nn/` 积木与打包逻辑，并由单元测试 `compiler_source_inputs_covers_all_gguf_decoder_sources` 逐字节校验嵌入内容与磁盘源码一致、无新增文件遗漏）。
-2. **GGUF 分词器源码**由 `nxrt_model_io::tokenizer::compiler_source_inputs()` 统一列出，覆盖资产加载、分词程序、解码逻辑和 GGUF 词表导入。
-3. **源分片、伴随配置、Adapter 声明与规范化元数据**：按 `source_order` 哈希全部 GGUF 分片摘要、伴随配置（如 `gemma2` companion config）、启动期 LoRA adapter 的服务声明与合格源角色摘要（`product.identity()` + `engine/gguf_adapters.rs`，非 adapter 权重因子字节）以及规范化 `InferenceMetadata` 文档。
+- 源文件按 `source_order` 纳入已验证的分片摘要，同时保留伴随配置、启动期 LoRA 声明与合格源角色、构建选项和规范化元数据。
+- `nxrt_loader::encoder::keyed_graph_digest` 复用 ONNX 编码器，记录实际生成的图、常量和模型局部函数。待绑定权重按名称、类型与形状记录，权重内容由分片摘要覆盖，无需重新读取。图像和实时音频工作流还按组件名记录最终各子图及其实际绑定的权重分片摘要。
+- `hash_gguf_program` 纳入分词配置和 EOS 信息。对象键按序处理，数组保留原顺序。如果执行或分词语义改变而生成图和配置没有变化，需更新共享版本 `nxrt.gguf-program.v1`。仅影响特定工作流的变化可更新该工作流的版本。
 
-只要上述任意源码、分片或元数据契约发生变化，准备产物与可移植状态的身份指纹即同步变更，防止跨版本状态误复用。
+从源码摘要迁移后，旧的 GGUF 推理状态需要重新生成一次。以后仅修改 Rust 注释、换行或文件布局不会改变摘要。
 
 ## 五、GGUF 分词器导入（`tokenizer/gguf/vocabulary.rs`）
 
@@ -90,7 +90,7 @@ Mobius 构造模型时严格使用标准 ONNX opset 29 算子（`DequantizePacke
 
 ## 形式化来源
 
-- `crates/nxrt-mobius/src/gguf/mod.rs` — 架构分派、`ResolvedDecoder`、侧车入口与 `compiler_source_inputs()` 完整性测试
+- `crates/nxrt-mobius/src/gguf/mod.rs` — 架构分派、`ResolvedDecoder`、侧车入口
 - `crates/nxrt-mobius/src/gguf/package_functions.rs` — `pkg.gguf` model-local `FunctionProto` 就地打包
 - `crates/nxrt-mobius/src/gguf/{modern_dense,modern_moe,modern_hybrid,deepseek2,gemma4}.rs` — 各类 GGUF 架构前端定义
 - `crates/nxrt-engine/src/engine/prepared_import.rs` — GGUF 直接导入与编译器身份指纹计算

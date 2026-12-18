@@ -75,7 +75,7 @@ pub(crate) fn hash_model_artifacts(
     limits: &nxrt_loader::OnnxLoadLimits,
 ) -> anyhow::Result<()> {
     // A sealed prepared product already binds its admitted source digest and
-    // compiler/graph/metadata identity. Resolve it before any ONNX admission,
+    // graph, tokenizer and metadata identity. Resolve it before any ONNX admission,
     // file open, mmap or external-region scan; the original source can be GGUF
     // (or another converter input), not a second ONNX artifact to re-hash.
     if let Some((product, source, length)) = keyed.prepared_identity() {
@@ -775,7 +775,7 @@ mod prepared_identity_tests {
         assert_ne!(
             original,
             identity(3, 2, 64)?,
-            "compiler/product changes affect identity"
+            "prepared product changes affect identity"
         );
         assert_ne!(
             original,

@@ -3,7 +3,7 @@
 //! `jina-bert-v3`, `eurobert`, `gemma-embedding`, `gemma-embedding2`,
 //! `llama-embed`, `t5encoder`, `t5`) into a sealed single-component
 //! `PreparedWorkflow` compatible with `Engine::embed` and `/v1/embeddings`.
-use super::prepared_import::{hash_compiler_source, hash_gguf_shared_compiler_sources};
+use super::prepared_import::hash_gguf_program;
 use crate::pipeline::{NativeComponentGraph, PreparedWorkflow};
 use anyhow::{Context, ensure};
 use nxrt_metadata::InferenceMetadata;
@@ -187,13 +187,8 @@ pub(super) fn build_embedding_workflow(
     );
 
     let mut hash = Sha256::new();
-    hash_gguf_shared_compiler_sources(&mut hash);
-    hash_compiler_source(
-        &mut hash,
-        "engine/prepared_embedding.rs",
-        include_bytes!("prepared_embedding.rs"),
-    );
-    crate::state_identity::part(&mut hash, b"nxrt.direct-gguf-embedding.v1");
+    crate::state_identity::part(&mut hash, b"nxrt.direct-gguf-embedding.v2");
+    hash_gguf_program(&mut hash, &built.graph, tokenizer)?;
     crate::state_identity::part(&mut hash, options_fingerprint.as_bytes());
     for digest in base_hash_inputs {
         crate::state_identity::part(&mut hash, digest);

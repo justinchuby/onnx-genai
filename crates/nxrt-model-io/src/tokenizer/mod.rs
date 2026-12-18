@@ -15,32 +15,6 @@ use std::{path::Path, sync::Arc};
 use crate::{ModelIoError, Result};
 use serde_json::Value;
 
-/// Source inputs for the prepared GGUF identity used by Native state files and workers.
-pub fn compiler_source_inputs() -> impl IntoIterator<Item = (&'static str, &'static [u8])> {
-    macro_rules! sources {
-        ($($file:literal),+ $(,)?) => {
-            [$( (concat!("model-io/tokenizer/", $file), include_bytes!($file).as_slice()), )+]
-        };
-    }
-    sources!(
-        "asset.rs",
-        "decoder.rs",
-        "gguf/byte_bpe.rs",
-        "gguf/mod.rs",
-        "gguf/sentencepiece.rs",
-        "gguf/vocabulary.rs",
-        "gguf/vocabulary/attributes.rs",
-        "gguf/vocabulary/sentencepiece.rs",
-        "gguf/whitespace.rs",
-        "mod.rs",
-        "program.rs",
-        "program/extended.rs",
-        "program/stages.rs",
-        "string_bound.rs",
-        "token_event_decode.rs",
-    )
-}
-
 /// Load a model without adding any normalization, framing or splitting.
 pub(crate) fn model_encoder(model: Value) -> tokenizers::Result<tokenizers::Tokenizer> {
     let mut doc = serde_json::json!({"version":"1.0"});
