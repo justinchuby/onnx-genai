@@ -2,6 +2,31 @@
 //! Reuse the winning sessions so no alternate can silently change its slots.
 use super::*;
 
+/// Project the funded fraction of the optimized full graph onto the
+/// importer’s residual boundaries. This estimates uniform bytes per block
+/// only for sampling. Each actual prefix is optimized and admitted afresh.
+pub(super) fn suggest_cuts(
+    ready: &Ready,
+    assigned: &[(u32, NonZeroUsize)],
+    probes: NonZeroUsize,
+) -> Vec<NonZeroUsize> {
+    let offered: u128 = ready
+        .offers
+        .iter()
+        .map(|r| r.weight_bytes.get() as u128)
+        .sum();
+    let funded: u128 = assigned.iter().map(|(_, bytes)| bytes.get() as u128).sum();
+    if offered == 0 || funded == 0 || ready.residuals < 2 || ready.tokens < 2 {
+        return vec![];
+    }
+    let upper =
+        ((ready.residuals as u128 * funded / offered) as usize).clamp(1, ready.residuals - 1);
+    let count = probes.get().min(upper);
+    (1..=count)
+        .filter_map(|k| NonZeroUsize::new((k as u128 * upper as u128 / count as u128) as usize))
+        .collect()
+}
+
 pub(super) fn check_lengths(
     model: &Model,
     base: usize,

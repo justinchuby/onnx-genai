@@ -68,6 +68,9 @@ struct DriftSearch {
     /// Also try this follower on Host prefill only during a peer decode.
     #[cfg(feature = "ane")]
     decode_guard: Option<usize>,
+    /// Reserve this many measured prefill cuts per full guard variant.
+    #[cfg(feature = "ane")]
+    guard_cut_probes: Option<NonZeroUsize>,
     /// Compare a bounded wait for concurrent arrivals with the immediate guard.
     #[cfg(feature = "ane")]
     peer_wait_us: Option<std::num::NonZeroU16>,
@@ -106,6 +109,17 @@ struct Placement {
 }
 
 impl Placement {
+    fn with_cut(&self, index: usize, cut: NonZeroUsize, prefill_only: bool) -> Self {
+        let mut candidate = self.clone();
+        candidate.whole.retain(|&j| j != index);
+        candidate.decode_only.retain(|&j| j != index);
+        candidate.cuts.push((index, cut));
+        if prefill_only {
+            candidate.prefill_only.push(index);
+        }
+        candidate
+    }
+
     fn cut(&self, model: usize) -> Option<NonZeroUsize> {
         self.cuts
             .iter()
@@ -382,16 +396,7 @@ impl Config {
                         plans.len() < search.max_candidates.get(),
                         "model {index} layer cuts exceed max_candidates. Reduce cuts or raise the search limit"
                     );
-                    let mut candidate = plans[i].clone();
-                    candidate.whole.retain(|&j| j != index);
-                    if guarded {
-                        candidate.decode_only.retain(|&j| j != index);
-                    }
-                    candidate.cuts.push((index, cut));
-                    if prefill_only {
-                        candidate.prefill_only.push(index);
-                    }
-                    plans.push(candidate);
+                    plans.push(plans[i].with_cut(index, cut, prefill_only));
                 }
             }
         }
@@ -455,6 +460,26 @@ impl Config {
                     plans.push(next);
                 }
             }
+        }
+        #[cfg(feature = "ane")]
+        if let Some(probes) = search.guard_cut_probes {
+            let i = search.decode_guard.context(
+                "guard_cut_probes requires decode_guard. Choose the follower model to calibrate",
+            )?;
+            let variants = plans
+                .iter()
+                .filter(|p| p.decode_guard == Some(i) && p.cut(i).is_none())
+                .count();
+            ensure!(
+                probes
+                    .get()
+                    .checked_mul(variants)
+                    .and_then(|extra| plans.len().checked_add(extra))
+                    .is_some_and(|total| total <= search.max_candidates.get()),
+                "guard_cut_probes={probes} for {variants} guard variants plus {} explicit placements exceeds max_candidates={}. Reduce probes or raise the search limit",
+                plans.len(),
+                search.max_candidates
+            );
         }
         if search.whole_reference {
             let index=plans.iter().position(|p|p.whole.len()==self.models.len()).context(
@@ -532,6 +557,8 @@ impl Model {
 }
 
 struct Ready {
+    #[cfg(feature = "ane")]
+    residuals: usize,
     prefix: Option<Arc<std::sync::OnceLock<fleet_prefix::Prepared>>>,
     #[cfg(feature = "ane")]
     identity: Option<[u8; 32]>,
@@ -807,6 +834,8 @@ fn serve(
             prefix,
             #[cfg(feature = "ane")]
             identity: source.import_identity(),
+            #[cfg(feature = "ane")]
+            residuals: source.fixed_residual_count(),
             offers,
             admission,
             counters,
@@ -1536,7 +1565,8 @@ fn run_budget(config: Config) -> anyhow::Result<()> {
     }
     let mut reference = vec![];
     let mut scores = Vec::new();
-    for (index, drift) in config.placements()?.into_iter().enumerate() {
+    let mut pending = std::collections::VecDeque::from(config.placements()?);
+    while let Some(drift) = pending.pop_front() {
         let config = config.for_candidate(&drift);
         println!("{}", json!({"calibrating_drift":drift}));
         let mut rejection = "latency_limits";
@@ -1544,8 +1574,26 @@ fn run_budget(config: Config) -> anyhow::Result<()> {
             &config,
             &drift,
             config.drift_search.is_none(),
-            |workers, assigned, _| {
+            |workers, assigned, _, _ready| {
                 if let Some(i) = drift.decode_guard {
+                    #[cfg(feature = "ane")]
+                    if drift.cut(i).is_none()
+                        && let Some(probes) = config
+                            .drift_search
+                            .as_ref()
+                            .and_then(|s| s.guard_cut_probes)
+                    {
+                        let cuts = guard_prompts::suggest_cuts(&_ready[i], &assigned[i], probes);
+                        println!(
+                            "{}",
+                            json!({"guard_cut_model":i,"residuals":_ready[i].residuals,"suggested_cuts":cuts})
+                        );
+                        for cut in cuts {
+                            if !config.models[i].prefill_cuts.contains(&cut) {
+                                pending.push_back(drift.with_cut(i, cut, true));
+                            }
+                        }
+                    }
                     if assigned[i].is_empty() {
                         rejection = "no_funded_guard_regions";
                         return Ok(None);
@@ -1577,7 +1625,7 @@ fn run_budget(config: Config) -> anyhow::Result<()> {
             );
             continue;
         }
-        if index > 0
+        if drift.whole.len() != config.models.len()
             && config
                 .drift_search
                 .as_ref()
@@ -1629,7 +1677,7 @@ fn run_budget(config: Config) -> anyhow::Result<()> {
         if deployed != drift {
             // Validate the winning primary before opening the additional
             // Host executors and ranking their regions under the same cap.
-            with_workers(&config, &drift, false, |workers, _, _| {
+            with_workers(&config, &drift, false, |workers, _, _, _| {
                 for &schedule in &selected.schedules {
                     trial(workers, schedule, "primary_validation", 0, &mut reference)?;
                 }
@@ -1637,7 +1685,7 @@ fn run_budget(config: Config) -> anyhow::Result<()> {
             })?;
             println!("{}", json!({"validating_prefill_alternatives":deployed}));
         }
-        with_workers(&config, &deployed, true, |workers, _, _costs| {
+        with_workers(&config, &deployed, true, |workers, _, _costs, _| {
             let warmup = if deployed.decode_guard.is_some() {
                 trial(
                     workers,
@@ -1690,7 +1738,7 @@ fn with_workers<T>(
     config: &Config,
     drift: &Placement,
     _validated: bool,
-    run: impl FnOnce(&[Worker], &Assigned, &mut [Option<NonZeroU64>]) -> anyhow::Result<T>,
+    run: impl FnOnce(&[Worker], &Assigned, &mut [Option<NonZeroU64>], &[Ready]) -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
     std::thread::scope(|scope| {
         let mut workers = vec![];
@@ -1749,7 +1797,7 @@ fn with_workers<T>(
             .collect::<anyhow::Result<Vec<_>>>()?;
         let assigned = assign(config, &ready)?;
         let mut costs = vec![None; workers.len()];
-        let result = run(&workers, &assigned, &mut costs)?;
+        let result = run(&workers, &assigned, &mut costs, &ready)?;
         verify(config, &ready, drift)?;
         #[cfg(feature = "ane")]
         if _validated && config.models.iter().any(|m| m.id.is_some()) {
@@ -1884,6 +1932,8 @@ mod tests {
             prefix: None,
             #[cfg(feature = "ane")]
             identity: None,
+            #[cfg(feature = "ane")]
+            residuals: 0,
             offers: vec![RegionEstimate {
                 node: nxrt_ir::NodeId(42),
                 weight_bytes: NonZeroUsize::new(100).unwrap(),
@@ -1897,6 +1947,37 @@ mod tests {
             extra_rows: vec![],
         }
     }
+    #[cfg(feature = "ane")]
+    #[test]
+    fn guard_cut_sampling_uses_funded_bytes_and_interior_boundaries() {
+        let mut full = ready();
+        full.residuals = 12;
+        let nz = |n| NonZeroUsize::new(n).unwrap();
+        let banks = [(42, nz(75)), (43, nz(5)), (44, nz(20))];
+        full.offers = banks
+            .iter()
+            .map(|&(node, weight_bytes)| RegionEstimate {
+                node: nxrt_ir::NodeId(node),
+                weight_bytes,
+                ..full.offers[0].clone()
+            })
+            .collect();
+        use guard_prompts::suggest_cuts;
+        assert_eq!(
+            suggest_cuts(&full, &banks[..1], nz(3)),
+            [nz(3), nz(6), nz(9)]
+        );
+        assert_eq!(suggest_cuts(&full, &banks, nz(1)), [nz(11)]);
+        assert_eq!(suggest_cuts(&full, &banks[1..2], nz(4)), [nz(1)]);
+        assert_eq!(suggest_cuts(&full, &banks[2..], nz(8)), [nz(1), nz(2)]);
+        assert!(suggest_cuts(&full, &[], nz(2)).is_empty());
+        full.residuals = 1;
+        assert!(suggest_cuts(&full, &banks, nz(2)).is_empty());
+        full.residuals = 12;
+        full.tokens = 1;
+        assert!(suggest_cuts(&full, &banks, nz(2)).is_empty());
+    }
+
     #[cfg(feature = "ane")]
     #[test]
     fn fleet_export_compares_only_independently_released_requests() {
@@ -2204,6 +2285,8 @@ mod tests {
                 #[cfg(feature = "ane")]
                 decode_guard: None,
                 #[cfg(feature = "ane")]
+                guard_cut_probes: None,
+                #[cfg(feature = "ane")]
                 peer_wait_us: None,
                 #[cfg(feature = "ane")]
                 peer_wait_candidates_us: vec![],
@@ -2247,6 +2330,23 @@ mod tests {
             let extra = plans.iter().find(|p| p.decode_guard == Some(0)).unwrap();
             assert_eq!(extra.whole, [1, 2]);
             assert_eq!(extra.decode_only, [0]);
+            let mut auto = guarded.clone();
+            auto.drift_search.as_mut().unwrap().guard_cut_probes = NonZeroUsize::new(2);
+            assert!(
+                auto.placements()
+                    .unwrap_err()
+                    .to_string()
+                    .contains("guard_cut_probes")
+            );
+            auto.drift_search.as_mut().unwrap().max_candidates = NonZeroUsize::new(11).unwrap();
+            assert_eq!(auto.placements().unwrap().len(), 9);
+            auto.drift_search.as_mut().unwrap().decode_guard = None;
+            assert!(
+                auto.placements()
+                    .unwrap_err()
+                    .to_string()
+                    .contains("requires decode_guard")
+            );
             let mut prefix = guarded.clone();
             prefix.models[0].prefill_cuts = vec![NonZeroUsize::MIN];
             assert!(prefix.placements().is_err());
