@@ -3,7 +3,7 @@
 Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
-- Shared private `pkg.nxrt._private` operator registrations and portable contracts for private and standard ONNX operators such as `Unique`.
+- Shared private `pkg.nxrt._private` operator registrations and portable contracts for private and standard ONNX operators such as `Unique` and `Resize`/`Upsample`.
 - Portable host implementations used by multiple EPs, and the block-float codecs and planar bank validation for their private operators.
 
 ## Does not own
