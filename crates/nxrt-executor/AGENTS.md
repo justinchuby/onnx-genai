@@ -10,6 +10,7 @@ Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separatio
 - Transactional staging and failure cleanup of provider-owned or read-only Host initializer buffers.
 - Synchronous Host graph kernel calls and tensor-backed output ownership, without a second graph interpreter.
 - The selected provider executor: build transactions, live buffers and bindings, shape replay, dispatch, device graph lifetimes, and nested `If`/`Loop`/`Scan` execution. Ordinary child selection is injected; the Host graph compiler fixes its leaf and resource envelope.
+- One attention state-port geometry contract shared by kernel binding and symbolic capture analysis. Physical-capacity admission remains conditional on how the operator obtains its logical length.
 
 ## Does not own
 - Session construction, provider ordering or fallback policy, sibling funding, mixed execution scheduling, model file parsing, or EP implementations.

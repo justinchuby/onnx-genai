@@ -435,85 +435,84 @@ pub(super) fn reads_float_shape_input(node: &Node, input_index: usize, opset: u6
             || (node.op_type == "NonMaxSuppression" && matches!(input_index, 0 | 1 | 3 | 4)))
 }
 
-pub(super) fn kernel_input_uses_physical_capacity(node: &Node, input_index: usize) -> bool {
-    // GQA treats the cache tensor extent as capacity and obtains the valid past
-    // length from seqlens_k. Standard Attention instead derives past length from
-    // the cache tensor extent itself.
-    if node.domain() == "com.microsoft"
-        && node.op_type == "GroupQueryAttention"
-        && matches!(input_index, 3 | 4)
-    {
-        return true;
+enum ValidPastLength {
+    ExplicitLength,
+    AttentionMask(usize),
+    IndexShareBias(usize),
+    NoPastInputs,
+}
+
+/// State port topology is shared by symbolic extent tracking, capacity binding,
+/// and capture. The past/present sequence axis is penultimate except for
+/// CompressedSparseAttention's trailing selections axis.
+pub(super) struct KvCacheSlots {
+    pub(super) past_inputs: &'static [usize],
+    pub(super) present_outputs: &'static [usize],
+    pub(super) last_axis_outputs: &'static [usize],
+    length: ValidPastLength,
+}
+
+impl KvCacheSlots {
+    /// Capacity is valid only when the kernel can recover the logical prefix
+    /// without reading the allocation extent as its past length.
+    pub(super) fn past_uses_physical_capacity(&self, node: &Node) -> bool {
+        let input_present = |index| node.inputs().get(index).is_some_and(Option::is_some);
+        match self.length {
+            ValidPastLength::ExplicitLength => true,
+            ValidPastLength::AttentionMask(mask) => {
+                // A live qk_matmul_output reads the logical score width. The
+                // capacity form derives query position from the mask frontier
+                // and query sequence length (unwindowed or causal left-window).
+                input_present(mask)
+                    && node.outputs().len() <= 3
+                    && nxrt_ep_api::attention_window::AttentionWindow::from_node(node, 25)
+                        .is_ok_and(|window| {
+                            let is_causal =
+                                node.attr("is_causal").and_then(|a| a.as_int()) == Some(1);
+                            window.allows_capacity_mask_frontier(is_causal)
+                        })
+            }
+            ValidPastLength::IndexShareBias(bias) => {
+                // Only the three-output form aliases past; its additive bias
+                // gives the valid prefix independently of capacity.
+                node.outputs().len() == 3 && input_present(bias)
+            }
+            ValidPastLength::NoPastInputs => false,
+        }
     }
-    // Default-domain `Attention` with an in-op KV cache (past_key=input 4,
-    // past_value=input 5) can likewise treat the cache extent as physical
-    // capacity, deriving the valid attended length on-device from the additive
-    // attention mask (input 3) instead of the growing cache extent. This mirrors
-    // the GQA treatment and is what lets the decode step bind the KV cache at a
-    // fixed capacity so whole-step CUDA-graph capture stays shape-static. Gated
-    // only on a present mask input (input 3): the standard additive causal-mask
-    // builder (`Where(And(attention_mask, causal), 0, -inf)`) is frozen to
-    // physical capacity alongside the KV, and its last-row frontier is the true
-    // valid length in BOTH the causal and non-causal form — at the last query
-    // row the causal frontier and the padding frontier coincide. The CUDA
-    // `Attention` kernel derives both the score-loop extent AND the causal offset
-    // from that on-device length (`standard_attention.rs`, `dev_len`), so the
-    // cache extent is pure capacity regardless of the op's `is_causal` attribute.
-    // A mask-less `Attention` still reads the cache extent as the valid length.
-    node.is_default_domain()
-        && node.op_type == "Attention"
-        && matches!(input_index, 4 | 5)
-        && node.inputs().get(3).is_some_and(Option::is_some)
-        // Live `qk_matmul_output` (output slot 3, e.g. attention sinks) expects
-        // logical `past + q_seq` score width and full-axis reduction, so keep
-        // nodes with a 4th output on logical past extents.
-        && node.outputs().len() <= 3
-        // Only unwindowed attention and causal left-window attention
-        // (`is_causal = 1`, no `right_window_size`) encode the query position
-        // solely from the mask frontier and `q_seq`; non-causal or
-        // right-windowed attention keeps logical past extents.
-        && nxrt_ep_api::attention_window::AttentionWindow::from_node(node, 25).is_ok_and(
-            |window| {
-                let is_causal = node.attr("is_causal").and_then(|a| a.as_int()) == Some(1);
-                window.allows_capacity_mask_frontier(is_causal)
-            },
-        )
-        || (
-            // `pkg.nxrt._private::IndexShare` mirrors the mask-driven Attention treatment.
-            // Its capacity form emits the 3-output present that ALIASES the
-            // fixed-capacity past bindings in place (past_key=input 3, past_value=
-            // input 4) instead of a growing `past ⧺ current`, and carries the valid
-            // length via the additive attention_bias (input 6) frontier — which the
-            // kernel scans on-device to place the current token and bound the gather.
-            // Binding those caches at physical capacity is what keeps whole-step
-            // capture shape-static. Gated on the 3-output present + present bias so
-            // the growing-concat form (1 output, or bias-less) still reads the cache
-            // extent as the valid length.
-            node.domain() == nxrt_ir::RUNTIME_DOMAIN
-                && node.op_type == "IndexShare"
-                && matches!(input_index, 3 | 4)
-                && node.outputs().len() == 3
-                && node.inputs().get(6).is_some_and(Option::is_some)
-        )
-        || (
-            // `pkg.nxrt._private::KvCacheCapacityAppend` (the CUDA-only rewritten form of a
-            // decomposed-attention KV-cache growth `Concat`, see
-            // `is_boundary_state_append`) writes `current` into a fixed-capacity
-            // `past` in place at the offset(s) carried by its third operand
-            // (`position_ids`), rather than growing a logical concatenation. Its
-            // own kernel is therefore *designed* to receive `past` at physical
-            // capacity — exactly like GQA/Attention/IndexShare above — so binding
-            // it that way from the first (empty) step is what keeps whole-step
-            // CUDA-graph capture shape-static. Gated on the `position_ids` operand
-            // (input 2) actually being present: a malformed 2-input node with this
-            // op/domain (which the rewrite never produces, but nothing else
-            // enforces structurally) has no write-offset signal and must not be
-            // treated as capacity-safe.
-            node.domain() == KV_CAPACITY_APPEND_DOMAIN
-                && node.op_type == KV_CAPACITY_APPEND_OP
-                && input_index == 0
-                && node.inputs().get(2).is_some_and(Option::is_some)
-        )
+}
+
+pub(super) fn attention_kv_cache_slots(node: &Node) -> Option<KvCacheSlots> {
+    let (past_inputs, length) = match (node.domain(), node.op_type.as_str()) {
+        ("com.microsoft", "GroupQueryAttention") => (&[3, 4], ValidPastLength::ExplicitLength),
+        (_, "Attention") if node.is_default_domain() => {
+            (&[4, 5], ValidPastLength::AttentionMask(3))
+        }
+        (nxrt_ir::RUNTIME_DOMAIN, "IndexShare") => (&[3, 4], ValidPastLength::IndexShareBias(6)),
+        ("com.microsoft" | nxrt_ir::RUNTIME_DOMAIN, "CompressedSparseAttention") => {
+            return Some(KvCacheSlots {
+                past_inputs: &[],
+                present_outputs: &[1, 3],
+                last_axis_outputs: &[5],
+                length: ValidPastLength::NoPastInputs,
+            });
+        }
+        _ => return None,
+    };
+    Some(KvCacheSlots {
+        past_inputs,
+        present_outputs: &[1, 2],
+        last_axis_outputs: &[],
+        length,
+    })
+}
+
+pub(super) fn kernel_input_uses_physical_capacity(node: &Node, input_index: usize) -> bool {
+    if let Some(slots) = attention_kv_cache_slots(node) {
+        slots.past_inputs.contains(&input_index) && slots.past_uses_physical_capacity(node)
+    } else {
+        kernel_input_requires_physical_capacity(node, input_index)
+    }
 }
 
 /// Returns `true` when the kernel *requires* the input extent to remain at
@@ -943,12 +942,14 @@ pub(super) fn is_additive_mask_builder_op(node: &Node) -> bool {
 /// capacity-form leaf, so require both KV inputs here rather than blessing any
 /// masked `Attention` as a valid cone terminus.
 pub(super) fn is_capacity_form_attention_mask_input(node: &Node, input_index: usize) -> bool {
-    input_index == 3
-        && node.is_default_domain()
-        && node.op_type == "Attention"
-        && node.inputs().get(4).is_some_and(Option::is_some)
-        && node.inputs().get(5).is_some_and(Option::is_some)
-        && kernel_input_uses_physical_capacity(node, 4)
+    attention_kv_cache_slots(node).is_some_and(|slots| {
+        matches!(slots.length, ValidPastLength::AttentionMask(mask) if mask == input_index)
+            && slots
+                .past_inputs
+                .iter()
+                .all(|&slot| node.inputs().get(slot).is_some_and(Option::is_some))
+            && slots.past_uses_physical_capacity(node)
+    })
 }
 
 /// Domain of the native-only S3 capacity-write append (see
