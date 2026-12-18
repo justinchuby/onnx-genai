@@ -283,6 +283,8 @@ mutating core `v1` or recreating a linear minor-version staircase:
      such as `com.<vendor>.<feature>` for third-party contracts. Identifiers
      have at least two dot-separated segments. Each starts with a lowercase
      ASCII letter and may also contain digits, hyphens, and underscores.
+   - Name a capability, not a model. Do not copy graph imports, algorithm
+     constants, workflow control, or typed output metadata into extensions.
    - Every entry explicitly declares `version`, `requirement: required | ignorable`,
      and an optional `config` map.
    - `requirement: required` fails closed unless the reader explicitly admits

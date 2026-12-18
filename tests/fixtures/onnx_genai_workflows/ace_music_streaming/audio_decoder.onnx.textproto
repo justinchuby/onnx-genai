@@ -1,0 +1,165 @@
+ir_version: 14
+graph {
+  node {
+    output: "a"
+    name: "n0"
+    op_type: "Constant"
+    attribute {
+      name: "value"
+      t {
+        dims: 1
+        dims: 8
+        dims: 1
+        data_type: 1
+        name: "alpha"
+        raw_data: "\232\231\231?\232\231\231?\232\231\231?\232\231\231?\232\231\231?\232\231\231?\232\231\231?\232\231\231?"
+      }
+      type: TENSOR
+    }
+  }
+  node {
+    output: "ib"
+    name: "n1"
+    op_type: "Constant"
+    attribute {
+      name: "value"
+      t {
+        dims: 1
+        dims: 8
+        dims: 1
+        data_type: 1
+        name: "inv_beta"
+        raw_data: "\000\000\000?\000\000\000?\000\000\000?\000\000\000?\000\000\000?\000\000\000?\000\000\000?\000\000\000?"
+      }
+      type: TENSOR
+    }
+  }
+  node {
+    output: "w"
+    name: "n2"
+    op_type: "Constant"
+    attribute {
+      name: "value"
+      t {
+        dims: 8
+        dims: 2
+        dims: 4
+        data_type: 1
+        name: "up_w"
+        raw_data: "Yr\337\274\022\252\037\275O\306\356;3~a;\316\267\326\27535\244=\264\366\307\275\337\306\262\274\316\344\361\274\343\255\022=\n\377X\276Uu\266=\313\245\212\2756\331\371=:\333C\275\370\014\240\273\301\370C>\n2\343\274j\267\375=\311\342\177;\322\'*=\205=\345;\330\243\255=\232e\214\275|\210\311\275\311\307\202\275\220]#<\016\345\264\274\334v\221=\302\232\005>\010\332\307\275\016P\226\275(\022\023\276\002\351O>\323\225\371<\353\206D=\302<\t\276N]\365\270\205\226P=!\017\317\274\364M\334=D\273l>^\365\301\275\317R\321\275\262\303\263\275\214y$>py\325=}\014^\274\360\230o;g:\247\275\016G\266=\230\233\033\275\001\016\325\274<\\y=e\001\232\274\361{\300\274\200\234\212:\210\343\242=\324\231(>\256\320o=\315\204\244=o\270\243\274\376\364\220\275\267\357\205="
+      }
+      type: TENSOR
+    }
+  }
+  node {
+    output: "b"
+    name: "n3"
+    op_type: "Constant"
+    attribute {
+      name: "value"
+      t {
+        dims: 2
+        data_type: 1
+        name: "up_b"
+        raw_data: "\000\000\000\000\000\000\000\000"
+      }
+      type: TENSOR
+    }
+  }
+  node {
+    input: "latent"
+    input: "a"
+    output: "tmp"
+    name: "n4"
+    op_type: "Mul"
+  }
+  node {
+    input: "tmp"
+    output: "s"
+    name: "n5"
+    op_type: "Sin"
+  }
+  node {
+    input: "s"
+    input: "s"
+    output: "tmp_0"
+    name: "n6"
+    op_type: "Mul"
+  }
+  node {
+    input: "tmp_0"
+    input: "ib"
+    output: "tmp_1"
+    name: "n7"
+    op_type: "Mul"
+  }
+  node {
+    input: "latent"
+    input: "tmp_1"
+    output: "act"
+    name: "n8"
+    op_type: "Add"
+  }
+  node {
+    input: "act"
+    input: "w"
+    input: "b"
+    output: "tmp_2"
+    name: "n9"
+    op_type: "ConvTranspose"
+    attribute {
+      name: "strides"
+      ints: 4
+      type: INTS
+    }
+  }
+  node {
+    input: "tmp_2"
+    output: "pcm"
+    name: "n10"
+    op_type: "Tanh"
+  }
+  name: "audio_decoder"
+  input {
+    name: "latent"
+    type {
+      tensor_type {
+        elem_type: 1
+        shape {
+          dim {
+            dim_param: "batch"
+          }
+          dim {
+            dim_value: 8
+          }
+          dim {
+            dim_value: 4
+          }
+        }
+      }
+    }
+  }
+  output {
+    name: "pcm"
+    type {
+      tensor_type {
+        elem_type: 1
+        shape {
+          dim {
+            dim_param: "batch"
+          }
+          dim {
+            dim_value: 2
+          }
+          dim {
+            dim_value: 16
+          }
+        }
+      }
+    }
+  }
+}
+opset_import {
+  domain: ""
+  version: 29
+}

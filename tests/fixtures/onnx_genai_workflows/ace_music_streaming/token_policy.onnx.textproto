@@ -1,0 +1,199 @@
+ir_version: 14
+graph {
+  node {
+    output: "c_neg1"
+    name: "n0"
+    op_type: "Constant"
+    attribute {
+      name: "value_ints"
+      ints: -1
+      type: INTS
+    }
+  }
+  node {
+    output: "c1"
+    name: "n1"
+    op_type: "Constant"
+    attribute {
+      name: "value_ints"
+      ints: 1
+      type: INTS
+    }
+  }
+  node {
+    output: "tmp"
+    name: "n2"
+    op_type: "Constant"
+    attribute {
+      name: "value_ints"
+      ints: 999999
+      type: INTS
+    }
+  }
+  node {
+    input: "logits"
+    input: "c_neg1"
+    input: "tmp"
+    input: "c1"
+    input: "c1"
+    output: "last"
+    name: "n3"
+    op_type: "Slice"
+  }
+  node {
+    input: "last"
+    output: "token"
+    name: "n4"
+    op_type: "ArgMax"
+    attribute {
+      name: "axis"
+      i: -1
+      type: INT
+    }
+    attribute {
+      name: "keepdims"
+      i: 0
+      type: INT
+    }
+  }
+  node {
+    input: "token"
+    output: "b_dim"
+    name: "n5"
+    op_type: "Shape"
+    attribute {
+      name: "start"
+      i: 0
+      type: INT
+    }
+    attribute {
+      name: "end"
+      i: 1
+      type: INT
+    }
+  }
+  node {
+    input: "b_dim"
+    output: "active"
+    name: "n6"
+    op_type: "ConstantOfShape"
+    attribute {
+      name: "value"
+      t {
+        dims: 1
+        data_type: 9
+        raw_data: "\001"
+      }
+      type: TENSOR
+    }
+  }
+  node {
+    input: "b_dim"
+    output: "done"
+    name: "n7"
+    op_type: "ConstantOfShape"
+    attribute {
+      name: "value"
+      t {
+        dims: 1
+        data_type: 9
+        raw_data: "\000"
+      }
+      type: TENSOR
+    }
+  }
+  node {
+    input: "b_dim"
+    output: "accepted_len"
+    name: "n8"
+    op_type: "ConstantOfShape"
+    attribute {
+      name: "value"
+      t {
+        dims: 1
+        data_type: 7
+        raw_data: "\001\000\000\000\000\000\000\000"
+      }
+      type: TENSOR
+    }
+  }
+  name: "token_policy"
+  input {
+    name: "logits"
+    type {
+      tensor_type {
+        elem_type: 1
+        shape {
+          dim {
+            dim_param: "batch"
+          }
+          dim {
+            dim_param: "sequence"
+          }
+          dim {
+            dim_value: 32
+          }
+        }
+      }
+    }
+  }
+  output {
+    name: "token"
+    type {
+      tensor_type {
+        elem_type: 7
+        shape {
+          dim {
+            dim_param: "batch"
+          }
+          dim {
+            dim_value: 1
+          }
+        }
+      }
+    }
+  }
+  output {
+    name: "active"
+    type {
+      tensor_type {
+        elem_type: 9
+        shape {
+          dim {
+            dim_param: "batch"
+          }
+        }
+      }
+    }
+  }
+  output {
+    name: "done"
+    type {
+      tensor_type {
+        elem_type: 9
+        shape {
+          dim {
+            dim_param: "batch"
+          }
+        }
+      }
+    }
+  }
+  output {
+    name: "accepted_len"
+    type {
+      tensor_type {
+        elem_type: 7
+        shape {
+          dim {
+            dim_param: "batch"
+          }
+        }
+      }
+    }
+  }
+}
+opset_import {
+  domain: ""
+  version: 29
+}

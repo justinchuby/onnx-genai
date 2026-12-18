@@ -280,7 +280,14 @@ All modalities share the same workflow IR:
 - **Diffusion / Flow Matching**: Use `batch_layout: { kind: request_expanded, axis: 0, factor: 2 }` for classifier-free guidance (CFG) and a `kind: loop` over the denoiser component with `iteration` induction values.
 - **Action / World Models**: Use `RuntimeInputRole` (`action_input`, `action_domain_id`, `action_chunk_size`, `condition_frame_indices`) and `WorkflowOutputRole::Action` / `Video`.
 
-See the 25 runnable reference packages in [`examples/inference_metadata/catalogue/`](../../examples/inference_metadata/catalogue/README.md).
+For overlapping audio windows, have an authored component select the samples
+owned by each window, including the final partial window, before `emit` with
+`mode: append`. Append concatenates the declared samples; it does not infer a
+hop size or remove overlap.
+
+See the 26 config-only examples in the [workflow catalogue](../../examples/inference_metadata/catalogue/README.md).
+They illustrate declarations; execution evidence is tracked
+[separately](../../examples/inference_metadata/evidence/README.md).
 
 ---
 
@@ -410,6 +417,15 @@ NXRT-owned contracts and a namespace you control (such as `com.example.<feature>
 for third-party contracts. The same convention applies to typed extension
 `identity` fields. These names identify metadata contracts, not ONNX operator
 domains or standard ONNX features.
+
+Name extensions for a reusable capability, not a model or checkpoint. Keep the
+opset in each ONNX graph's imports, numerical algorithm parameters in the graph
+that uses them, sequencing and state in workflow steps, and sample rate and
+channel count on the emitted audio's `media` contract. If a timing value drives
+computation, give it to the graph as a constant or a declared workflow input.
+Do not duplicate these facts in an `ignorable` map or make the runtime dispatch
+on model names, component names, or artifact filenames.
+
 The requirement controls what happens when the exact contract is unavailable:
 
 - **`ignorable`**: The portable workflow must still work without the entry.
