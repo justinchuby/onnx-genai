@@ -79,7 +79,7 @@ struct InventoryFailure {
 
 /// The root owns this complete tree even when no branch or shape plan exists.
 /// ChildExecutor and compiled variants share a scope, never copy its states.
-pub(super) struct NodeStateScope {
+pub(crate) struct NodeStateScope {
     path: Arc<[NodeExecutionStateGraphStep]>,
     provider: Arc<dyn ExecutionProvider>,
     execution_provider: Mutex<Option<Arc<dyn ExecutionProvider>>>,
@@ -90,7 +90,7 @@ pub(super) struct NodeStateScope {
     mixed_placement: Mutex<bool>,
 }
 impl NodeStateScope {
-    pub(super) fn root(graph: &Graph, provider: Arc<dyn ExecutionProvider>) -> Arc<Self> {
+    pub(crate) fn root(graph: &Graph, provider: Arc<dyn ExecutionProvider>) -> Arc<Self> {
         Self::build(graph, graph.opset_imports(), provider, Arc::from([]))
     }
     fn build(
@@ -178,7 +178,7 @@ impl NodeStateScope {
             mixed_placement: Mutex::new(false),
         })
     }
-    pub(super) fn child(&self, key: &(NodeId, GraphAttribute)) -> Result<Arc<Self>> {
+    pub(crate) fn child(&self, key: &(NodeId, GraphAttribute)) -> Result<Arc<Self>> {
         self.children.get(key).map(Arc::clone).ok_or_else(|| SessionError::UnsupportedExecutionState {
             reason: format!("compiled subgraph node#{}/{} has no logical source scope; preserve graph-attribute provenance in provider rewrites", key.0.0, key.1),
         })
@@ -225,7 +225,7 @@ impl NodeStateScope {
             ),
         })
     }
-    pub(super) fn mark_mixed_placement(&self) -> Result<()> {
+    pub(crate) fn mark_mixed_placement(&self) -> Result<()> {
         *self.mixed_placement.lock().map_err(|_| {
             SessionError::Internal(
                 "logical mixed-provider selection is poisoned; reload this session".into(),
@@ -233,7 +233,7 @@ impl NodeStateScope {
         })? = true;
         Ok(())
     }
-    pub(super) fn ensure_inventory(&self) -> Result<()> {
+    pub(crate) fn ensure_inventory(&self) -> Result<()> {
         if *self.mixed_placement.lock().map_err(|_| {
             SessionError::Internal(
                 "logical mixed-provider selection is poisoned; reload this session".into(),

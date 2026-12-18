@@ -2459,21 +2459,21 @@ pub(super) struct CompiledChildPlan {
     pub(super) signature: Vec<ChildInputSignature>,
 }
 
-pub(super) struct ChildBuildRequest {
-    pub(super) graph: Graph,
-    pub(super) weights: Arc<WeightStore>,
-    pub(super) ep: Arc<dyn ExecutionProvider>,
-    pub(super) fallback_ep: Option<Arc<dyn ExecutionProvider>>,
-    pub(super) node_state_scope: Arc<NodeStateScope>,
-    pub(super) execution_resources: Option<Arc<nxrt_ep_api::resources::ExecutionResources>>,
-    pub(super) load_limits: nxrt_loader::OnnxLoadLimits,
+pub(crate) struct ChildBuildRequest {
+    pub(crate) graph: Graph,
+    pub(crate) weights: Arc<WeightStore>,
+    pub(crate) ep: Arc<dyn ExecutionProvider>,
+    pub(crate) fallback_ep: Option<Arc<dyn ExecutionProvider>>,
+    pub(crate) node_state_scope: Arc<NodeStateScope>,
+    pub(crate) execution_resources: Option<Arc<nxrt_ep_api::resources::ExecutionResources>>,
+    pub(crate) load_limits: nxrt_loader::OnnxLoadLimits,
 }
 
 #[derive(Clone)]
-pub(super) struct ChildCompiler(Arc<dyn Fn(ChildBuildRequest) -> Result<Executor> + Send + Sync>);
+pub(crate) struct ChildCompiler(Arc<dyn Fn(ChildBuildRequest) -> Result<Executor> + Send + Sync>);
 
 impl ChildCompiler {
-    pub(super) fn new(
+    pub(crate) fn new(
         compile: impl Fn(ChildBuildRequest) -> Result<Executor> + Send + Sync + 'static,
     ) -> Self {
         Self(Arc::new(compile))

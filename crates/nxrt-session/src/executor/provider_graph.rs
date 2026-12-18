@@ -1,12 +1,12 @@
 use super::*;
 use nxrt_ep_api::resources::ExecutionResources;
 
-pub(super) struct FallbackRequest<'a> {
-    pub(super) before_provider_passes: &'a Graph,
-    pub(super) requested: &'a Arc<dyn ExecutionProvider>,
-    pub(super) fallback: Option<&'a Arc<dyn ExecutionProvider>>,
-    pub(super) limits: &'a nxrt_loader::OnnxLoadLimits,
-    pub(super) report: &'a ExecutionProviderFallbackReport,
+pub(crate) struct FallbackRequest<'a> {
+    pub(crate) before_provider_passes: &'a Graph,
+    pub(crate) requested: &'a Arc<dyn ExecutionProvider>,
+    pub(crate) fallback: Option<&'a Arc<dyn ExecutionProvider>>,
+    pub(crate) limits: &'a nxrt_loader::OnnxLoadLimits,
+    pub(crate) report: &'a ExecutionProviderFallbackReport,
 }
 
 pub(super) fn prepare(

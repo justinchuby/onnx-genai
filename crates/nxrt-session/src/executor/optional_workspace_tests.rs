@@ -215,7 +215,7 @@ fn optional_only_session_reports_admits_and_reuses_zero_partial_and_full_owners(
                 preferred: preferred.clone(),
                 offered: offered.clone(),
             });
-            let mut executor = crate::executor::session_build::build(
+            let mut executor = crate::session_build::build(
                 graph(),
                 Arc::new(WeightStore::new()),
                 ep,
@@ -290,7 +290,7 @@ fn empty_session_demand_still_has_no_admission_or_owner() {
         preferred: Arc::new(AtomicU64::new(0)),
         offered: Default::default(),
     });
-    let mut executor = crate::executor::session_build::build(
+    let mut executor = crate::session_build::build(
         graph(),
         Arc::new(WeightStore::new()),
         ep,
@@ -381,7 +381,7 @@ fn real_dense_session_funds_native_or_retains_generic_without_warm_issuer_calls(
                     let ep = Arc::new(
                         CpuExecutionProvider::initialized_with_resources(resources).unwrap(),
                     );
-                    let mut executor = crate::executor::session_build::build(
+                    let mut executor = crate::session_build::build(
                         make_graph(),
                         Arc::new(WeightStore::new()),
                         ep,
@@ -525,7 +525,7 @@ fn native_conv_session_funds_one_matrix_lane_and_reuses_it_without_warm_issuer_c
     for budget in budgets {
         let (resources, books, manager, pool) = resources(budget);
         let ep = Arc::new(CpuExecutionProvider::initialized_with_resources(resources).unwrap());
-        let mut executor = crate::executor::session_build::build(
+        let mut executor = crate::session_build::build(
             make_graph(),
             Arc::new(WeightStore::new()),
             ep,
@@ -637,7 +637,7 @@ fn deform_conv_session_reuses_one_whole_operation_without_warm_issuer_calls() {
     for budget in budgets {
         let (resources, books, manager, pool) = resources(budget);
         let ep = Arc::new(CpuExecutionProvider::initialized_with_resources(resources).unwrap());
-        let mut executor = crate::executor::session_build::build(
+        let mut executor = crate::session_build::build(
             make_graph(),
             Arc::new(WeightStore::new()),
             ep,

@@ -1255,7 +1255,9 @@ impl Drop for Executor {
 mod cpu_workers;
 mod state;
 use state::*;
-pub(crate) use state::{ChildExecutor, ChildExecutorStats, Executor};
+pub(crate) use state::{
+    ChildBuildRequest, ChildCompiler, ChildExecutor, ChildExecutorStats, Executor,
+};
 mod kernel_cache;
 pub(crate) use build::*;
 use capture::*;
@@ -1295,7 +1297,7 @@ mod platform;
 mod prefetch;
 mod run;
 mod sequence_ops;
-pub(crate) use platform::auto_detect_cpu_ep;
+pub(crate) use platform::{auto_detect_cpu_ep, resolve_cpu_fallback, validate_cpu_fallback};
 pub use prefetch::{PrefetchStep, drive_double_buffer, plan_double_buffer};
 
 #[cfg(test)]
@@ -1323,10 +1325,15 @@ mod host_arena;
 mod scoped_bindings;
 pub use host_arena::HostArenaTicket;
 pub(crate) use host_arena::synchronous_host_arena_error;
-pub(crate) use scoped_bindings::{scoped_device_binding_error, scoped_host_graph_error};
+pub(crate) use scoped_bindings::{
+    caller_sized_kv_tail_shapes, scoped_device_binding_error, scoped_host_graph_error,
+};
 
 mod node_state;
-use node_state::{NodeRunStateRegistry, NodeStateScope};
+#[cfg(test)]
+use crate::session_build;
+use node_state::NodeRunStateRegistry;
+pub(crate) use node_state::NodeStateScope;
 
 impl Executor {
     /// All lexical scopes are inventoried before the first codec is lent.

@@ -39,7 +39,7 @@ fn mixed_fixture(
     nxrt_memory_governor::ProcessMemoryManager,
 ) {
     let (base, ep, books, manager) = completed_workspace_fixture(expose_registry);
-    let executor = crate::executor::session_build::build(
+    let executor = crate::session_build::build(
         mixed_graph(),
         base.weights.clone(),
         base.ep.clone(),
@@ -298,7 +298,7 @@ fn nested_control_flow_borrows_both_lifetimes_without_child_idle_registration() 
         .set_subgraph(NodeId(0), "then_branch", body.clone());
     graph
         .set_subgraph(NodeId(0), "else_branch", body);
-    let mut executor = crate::executor::session_build::build(
+    let mut executor = crate::session_build::build(
         graph,
         base.weights.clone(),
         base.ep.clone(),

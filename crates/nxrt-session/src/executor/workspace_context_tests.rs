@@ -448,7 +448,7 @@ fn check_live_context(
         metadata_queries: Arc::default(),
         workspace_calls: calls.clone(),
     });
-    let mut executor = crate::executor::session_build::build(
+    let mut executor = crate::session_build::build(
         graph,
         Arc::new(WeightStore::new()),
         ep,
@@ -662,7 +662,7 @@ fn cpu_three_node_runs_share_one_checkout_and_warm_calls_keep_the_original_grant
         previous = y;
     }
     graph.add_output(previous);
-    let mut executor = crate::executor::session_build::build(
+    let mut executor = crate::session_build::build(
         graph,
         Arc::new(WeightStore::new()),
         ep,
@@ -761,7 +761,7 @@ fn native_no_workspace_nodes_keep_original_unmemoized_dispatch() {
     graph.add_input(x);
     graph.add_output(y);
     graph.insert_node(Node::new(NodeId(0), "Relu", vec![Some(x)], vec![y]));
-    let mut executor = crate::executor::session_build::build(
+    let mut executor = crate::session_build::build(
         graph,
         Arc::new(WeightStore::new()),
         ep,
@@ -847,7 +847,7 @@ fn native_deferred_memo_keeps_one_kernel_while_actual_packed_strides_change() {
             graph.remove_initializer(w1);
             graph.add_input(w1);
             graph.add_output(w1);
-            let mut executor = crate::executor::session_build::build(
+            let mut executor = crate::session_build::build(
                 graph,
                 Arc::new(WeightStore::new()),
                 ep,
@@ -1002,7 +1002,7 @@ fn partial_collection_memo_skips_deferred_queries_until_execution_context_change
         metadata_queries: queries.clone(),
         workspace_calls: calls.clone(),
     });
-    let mut executor = crate::executor::session_build::build(
+    let mut executor = crate::session_build::build(
         block_context_graph(false),
         Arc::new(WeightStore::new()),
         provider,
@@ -1322,7 +1322,7 @@ fn session_host_admission_preserves_later_workspace_and_warm_weights_avoid_quota
         }
         graph.add_output(value);
         let metadata_queries = ep.metadata_queries.clone();
-        let mut executor = crate::executor::session_build::build(
+        let mut executor = crate::session_build::build(
             graph,
             Arc::new(WeightStore::new()),
             ep,
@@ -1499,7 +1499,7 @@ fn session_optional_upgrade_runs_after_weights_and_preserves_scope_minimum() {
             vec![output],
         ));
         graph.add_output(output);
-        let mut executor = crate::executor::session_build::build(
+        let mut executor = crate::session_build::build(
             graph,
             Arc::new(WeightStore::new()),
             ep.clone(),
@@ -1741,7 +1741,7 @@ fn inherited_parent_floor_is_restored_before_a_nested_host_weight_ticket() {
         vec![output],
     ));
     graph.add_output(output);
-    let mut executor = crate::executor::session_build::build(
+    let mut executor = crate::session_build::build(
         graph,
         Arc::new(WeightStore::new()),
         ep,
@@ -1821,7 +1821,7 @@ fn automatic_run_metadata_tracks_dynamic_block_shapes_without_explicit_prepare()
                 .unwrap();
             graph.add_input(weight);
         }
-        let mut executor = crate::executor::session_build::build(
+        let mut executor = crate::session_build::build(
             graph,
             Arc::new(WeightStore::new()),
             ep,
@@ -1954,7 +1954,7 @@ fn actual_if_child_metadata_protects_later_minimum_without_retiring_unknown_pare
             .set_subgraph(NodeId(0), "then_branch", body.clone());
         graph
             .set_subgraph(NodeId(0), "else_branch", body);
-        let mut executor = crate::executor::session_build::build(
+        let mut executor = crate::session_build::build(
             graph,
             Arc::new(WeightStore::new()),
             ep.clone(),
@@ -2188,7 +2188,7 @@ fn moe_control_flow_workspace_fixture(
         metadata_queries: queries.clone(),
         workspace_calls: Default::default(),
     });
-    let executor = crate::executor::session_build::build(
+    let executor = crate::session_build::build(
         moe_control_flow_workspace_graph(op, kind),
         Arc::new(WeightStore::new()),
         ep,
@@ -2472,7 +2472,7 @@ fn run_metadata_exact_policy_does_not_compile_reservation_bounds() {
             vec![Some(unique)],
             vec![output],
         ));
-        let mut executor = crate::executor::session_build::build(
+        let mut executor = crate::session_build::build(
             graph,
             Arc::new(WeightStore::new()),
             ep,
@@ -2702,7 +2702,7 @@ fn run_exact_metadata_does_not_construct_unselected_child_kernels() {
         .set_subgraph(NodeId(0), "then_branch", yes);
     graph
         .set_subgraph(NodeId(0), "else_branch", no);
-    let mut executor = crate::executor::session_build::build(
+    let mut executor = crate::session_build::build(
         graph,
         Arc::new(WeightStore::new()),
         ep.clone(),
@@ -2816,7 +2816,7 @@ fn exact_collection_keeps_one_full_path_witness_for_deep_child_workspaces() {
             .set_subgraph(owner, attribute, child.clone());
     }
     let cpu = CpuExecutionProvider::initialized_with_resources(Default::default()).unwrap();
-    let mut executor = crate::executor::session_build::build(
+    let mut executor = crate::session_build::build(
         graph,
         Arc::new(WeightStore::new()),
         Arc::new(cpu),

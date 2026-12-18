@@ -68,6 +68,7 @@ pub use nxrt_ep_api::DeviceGraphSlot;
 pub use nxrt_ep_api::WorkspaceRequirement;
 pub use nxrt_loader::OnnxLoadLimits;
 pub use workspace::{WorkspaceBounds, WorkspacePreparationReport};
+mod session_build;
 mod session_plan;
 mod shape_specialization;
 mod sibling_storage;
@@ -2441,7 +2442,7 @@ impl InferenceSession {
 
         let exec = {
             let mut span = trace_span("session.executor_build", "session");
-            let exec = crate::executor::session_build::build_ordered(
+            let exec = crate::session_build::build_ordered(
                 graph,
                 weights,
                 providers,
@@ -2766,8 +2767,8 @@ impl InferenceSession {
     /// (an inlineable single-trip recurrent `Scan`) is the only gate.
     pub fn enable_decode_inline(&mut self) -> Result<bool> {
         if self.decode_inline_exec.is_none() {
-            self.decode_inline_exec = executor::session_build::build_decode_inline_sibling(
-                self.exec.core(),
+            self.decode_inline_exec = session_build::build_decode_inline_sibling(
+                &self.exec,
                 self.runtime_policy,
                 self.sibling_storage.as_ref(),
             )?;
@@ -2908,12 +2909,12 @@ impl InferenceSession {
     /// executor is left byte-identical.
     pub fn enable_verify_sibling(&mut self) -> Result<bool> {
         if self.verify_exec.is_none() {
-            let mut sibling = executor::session_build::build_verify_sibling(
-                self.exec.core(),
+            let mut sibling = session_build::build_verify_sibling(
+                &self.exec,
                 self.runtime_policy,
                 self.sibling_storage.as_ref(),
             )?;
-            sibling.core_mut().pin_fixed_capacity_kv_capture_symbols();
+            sibling.pin_fixed_capacity_kv_capture_symbols();
             self.verify_exec = Some(sibling);
         }
         Ok(self.verify_exec.is_some())
@@ -3190,12 +3191,12 @@ impl InferenceSession {
     /// [`executor::Executor::pin_fixed_capacity_kv_capture_symbols`] for the full
     /// correctness argument. A growing/paged KV decoder must NOT call this.
     pub fn pin_fixed_capacity_kv_capture_symbols(&mut self) -> usize {
-        let mut pinned = self.exec.core_mut().pin_fixed_capacity_kv_capture_symbols();
+        let mut pinned = self.exec.pin_fixed_capacity_kv_capture_symbols();
         if let Some(inline) = self.decode_inline_exec.as_deref_mut() {
-            pinned += inline.core_mut().pin_fixed_capacity_kv_capture_symbols();
+            pinned += inline.pin_fixed_capacity_kv_capture_symbols();
         }
         if let Some(verify) = self.verify_exec.as_deref_mut() {
-            pinned += verify.core_mut().pin_fixed_capacity_kv_capture_symbols();
+            pinned += verify.pin_fixed_capacity_kv_capture_symbols();
         }
         pinned
     }

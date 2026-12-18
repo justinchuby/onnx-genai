@@ -1,7 +1,23 @@
 //! Session composition over the selected executor.
 
-use super::*;
+use std::sync::Arc;
+
+use nxrt_ep_api::{DeviceGraphSlot, DeviceType, ExecutionProvider};
+use nxrt_ir::Graph;
+#[cfg(test)]
+use nxrt_ir::{Node, NodeId};
+use nxrt_loader::WeightStore;
+use nxrt_shape_inference::{InferenceRegistry, MergePolicy};
+
+#[cfg(test)]
+use crate::executor::NodeStateScope;
+use crate::executor::{
+    BuildEnvironment, ChildBuildRequest, ChildCompiler, Executor, FallbackRequest,
+    SelectedBuildOptions, host_strings, prepare_execution, resolve_cpu_fallback,
+    validate_cpu_fallback,
+};
 use crate::session_plan::SessionPlan;
+use crate::{Result, SessionError};
 
 #[path = "mixed_build.rs"]
 mod mixed;
@@ -29,7 +45,7 @@ struct SessionBuildEnvironment {
     selected: BuildEnvironment,
 }
 
-pub(in crate::executor) fn child_compiler(policy: crate::SessionRuntimePolicy) -> ChildCompiler {
+pub(crate) fn child_compiler(policy: crate::SessionRuntimePolicy) -> ChildCompiler {
     ChildCompiler::new(move |request| mixed::compile_child(request, policy))
 }
 
@@ -57,8 +73,8 @@ fn needs_cuda_host_strings(graph: &Graph, ep: &dyn ExecutionProvider) -> bool {
         && (graph
             .nodes()
             .iter()
-            .any(|(_, node)| super::host_strings::uses_managed_strings(graph, node))
-            || super::host_strings::producerless_string_outputs(graph)
+            .any(|(_, node)| host_strings::uses_managed_strings(graph, node))
+            || host_strings::producerless_string_outputs(graph)
                 .next()
                 .is_some())
 }
@@ -690,15 +706,15 @@ fn build_selected_for_session(
 /// The returned sibling runs **eager** (capture is out of scope for PR-2);
 /// letting the inlined body fold into the captured graph is PR-3.
 pub(crate) fn build_decode_inline_sibling(
-    selected: &Executor,
+    plan: &SessionPlan,
     runtime_policy: crate::SessionRuntimePolicy,
     storage: Option<&crate::SiblingStoragePolicy>,
 ) -> Result<Option<crate::sibling_storage::OwnedSibling>> {
-    let scans_before = default_domain_scan_count(selected.graph());
+    let scans_before = default_domain_scan_count(plan.graph());
     if scans_before == 0 {
         return Ok(None);
     }
-    let graph = nxrt_ir::inline_single_trip_scan_bodies(selected.graph());
+    let graph = nxrt_ir::inline_single_trip_scan_bodies(plan.graph());
     // The transform is a structural no-op unless it actually lowered an
     // eligible Scan; if nothing changed there is no decode-inline plan to
     // build (the model is not on the hybrid single-trip Scan path).
@@ -706,7 +722,7 @@ pub(crate) fn build_decode_inline_sibling(
         return Ok(None);
     }
 
-    build_funded_sibling(selected, graph, runtime_policy, storage).map(Some)
+    build_funded_sibling(plan.core(), graph, runtime_policy, storage).map(Some)
 }
 
 /// Build a verify-dedicated sibling executor for native MTP self-speculative
@@ -729,12 +745,12 @@ pub(crate) fn build_decode_inline_sibling(
 /// model with recurrent state (including artifacts whose recurrent `Scan` is
 /// not single-trip-inlineable).
 pub(crate) fn build_verify_sibling(
-    selected: &Executor,
+    plan: &SessionPlan,
     runtime_policy: crate::SessionRuntimePolicy,
     storage: Option<&crate::SiblingStoragePolicy>,
 ) -> Result<crate::sibling_storage::OwnedSibling> {
     let mut sibling =
-        build_funded_sibling(selected, selected.graph().clone(), runtime_policy, storage)?;
+        build_funded_sibling(plan.core(), plan.graph().clone(), runtime_policy, storage)?;
     sibling.core_mut().set_graph_slot(DeviceGraphSlot::Verify)?;
     // Verify replays keep using the StepScoped workspace address captured
     // at M=k+1, even while M=1 decode borrows the provider's shared arena.

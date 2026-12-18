@@ -888,7 +888,7 @@ fn executor_build_rejects_foreign_provider_device_before_compilation() {
     ));
     graph.add_output(output);
 
-    let error = match crate::executor::session_build::build(
+    let error = match crate::session_build::build(
         graph,
         Arc::new(WeightStore::new()),
         Arc::clone(&ep) as Arc<dyn ExecutionProvider>,
@@ -1079,7 +1079,7 @@ fn deferred_validation_bound_fixture_for_provider(
     ));
     graph.add_output(output);
 
-    let executor = crate::executor::session_build::build(
+    let executor = crate::session_build::build(
         graph,
         Arc::new(WeightStore::new()),
         Arc::clone(&ep) as Arc<dyn ExecutionProvider>,
@@ -1134,7 +1134,7 @@ fn deferred_device_validation_is_request_local_and_checked_after_sync() {
     let resets = Arc::clone(&ep.resets);
     let executions = Arc::clone(&ep.executions);
     let synchronized = Arc::clone(&ep.synchronized_executions);
-    let mut executor = crate::executor::session_build::build(
+    let mut executor = crate::session_build::build(
         graph,
         Arc::new(WeightStore::new()),
         ep as Arc<dyn ExecutionProvider>,
@@ -1469,7 +1469,7 @@ fn device_bound_validation_is_deferred_until_a_partial_host_read() {
     graph.add_output(output);
 
     let ep = Arc::new(DeferredValidationEp::new());
-    let mut executor = crate::executor::session_build::build(
+    let mut executor = crate::session_build::build(
         graph,
         Arc::new(WeightStore::new()),
         Arc::clone(&ep) as Arc<dyn ExecutionProvider>,
@@ -1604,7 +1604,7 @@ fn route_residency_boundary_fires_once_per_top_level_run_after_sync() {
     let boundary_calls = Arc::clone(&ep.route_boundary_calls);
     let before_sync = Arc::clone(&ep.route_boundary_before_sync);
     let before_validation = Arc::clone(&ep.route_boundary_before_validation);
-    let mut executor = crate::executor::session_build::build(
+    let mut executor = crate::session_build::build(
         graph,
         Arc::new(WeightStore::new()),
         Arc::clone(&ep) as Arc<dyn ExecutionProvider>,
@@ -1690,7 +1690,7 @@ fn route_residency_boundary_skips_nested_control_flow_runs() {
     let boundary_calls = Arc::clone(&ep.route_boundary_calls);
     let executions = Arc::clone(&ep.executions);
     let before_sync = Arc::clone(&ep.route_boundary_before_sync);
-    let mut executor = crate::executor::session_build::build(
+    let mut executor = crate::session_build::build(
         graph,
         Arc::new(WeightStore::new()),
         Arc::clone(&ep) as Arc<dyn ExecutionProvider>,
@@ -1738,7 +1738,7 @@ fn device_validation_reset_failure_is_not_ignored_after_a_run() {
     let ep = Arc::new(DeferredValidationEp::new());
     ep.fail_next.store(false, Ordering::Relaxed);
     ep.reset_failure_at.store(2, Ordering::Relaxed);
-    let mut executor = crate::executor::session_build::build(
+    let mut executor = crate::session_build::build(
         graph,
         Arc::new(WeightStore::new()),
         Arc::clone(&ep) as Arc<dyn ExecutionProvider>,
@@ -1952,7 +1952,7 @@ fn zero_copy_output_move_reallocates_and_preserves_producer_less_output() {
     graph.add_output(sum);
     graph.add_output(k);
 
-    let mut executor = crate::executor::session_build::build(
+    let mut executor = crate::session_build::build(
         graph,
         Arc::new(WeightStore::new()),
         auto_detect_cpu_ep().unwrap(),
@@ -2026,7 +2026,7 @@ fn compute_in_place_chain_is_byte_identical_and_fires() {
     let values = Tensor::from_f32(&[4], &[-2.0, -0.5, 0.5, 2.0]).unwrap();
     let weights = Arc::new(WeightStore::new());
     let ep = auto_detect_cpu_ep().unwrap();
-    let mut enabled = crate::executor::session_build::build(
+    let mut enabled = crate::session_build::build(
         inplace_chain_graph(false, false),
         Arc::clone(&weights),
         Arc::clone(&ep),
@@ -2047,7 +2047,7 @@ fn compute_in_place_chain_is_byte_identical_and_fires() {
     // `prepare_run_buffers`.
     assert_eq!(enabled.compute_in_place_alias_count, 1);
 
-    let mut disabled = crate::executor::session_build::build(
+    let mut disabled = crate::session_build::build(
         inplace_chain_graph(false, false),
         weights,
         ep,
@@ -2068,7 +2068,7 @@ fn compute_in_place_chain_is_byte_identical_and_fires() {
 fn compute_in_place_refuses_live_and_graph_output_inputs() {
     let values = Tensor::from_f32(&[4], &[-2.0, -0.5, 0.5, 2.0]).unwrap();
     for (keep_input_output, keep_input_live) in [(true, false), (false, true)] {
-        let mut executor = crate::executor::session_build::build(
+        let mut executor = crate::session_build::build(
             inplace_chain_graph(keep_input_output, keep_input_live),
             Arc::new(WeightStore::new()),
             auto_detect_cpu_ep().unwrap(),
@@ -2116,7 +2116,7 @@ fn compute_in_place_preserves_owned_initializers_across_runs() {
         ));
         graph.add_output(out);
 
-        let mut executor = crate::executor::session_build::build(
+        let mut executor = crate::session_build::build(
             graph,
             Arc::new(WeightStore::new()),
             Arc::clone(&ep),
@@ -2167,7 +2167,7 @@ fn compute_in_place_preserves_owned_initializers_across_runs() {
         ));
         graph.add_output(out);
 
-        let mut executor = crate::executor::session_build::build(
+        let mut executor = crate::session_build::build(
             graph,
             Arc::new(WeightStore::new()),
             ep,
@@ -2216,7 +2216,7 @@ fn compute_in_place_validates_external_output_shape() {
     ));
     graph.add_output(out);
 
-    let mut exec = crate::executor::session_build::build(
+    let mut exec = crate::session_build::build(
         graph,
         Arc::new(WeightStore::new()),
         auto_detect_cpu_ep().unwrap(),
@@ -2341,7 +2341,7 @@ fn compute_in_place_preserves_control_flow_captures() {
     let weights = Arc::new(WeightStore::new());
     let ep = auto_detect_cpu_ep().unwrap();
 
-    let mut enabled = crate::executor::session_build::build(
+    let mut enabled = crate::session_build::build(
         inplace_capture_if_graph(),
         Arc::clone(&weights),
         Arc::clone(&ep),
@@ -2354,7 +2354,7 @@ fn compute_in_place_preserves_control_flow_captures() {
         .as_bytes()
         .to_vec();
 
-    let mut disabled = crate::executor::session_build::build(
+    let mut disabled = crate::session_build::build(
         inplace_capture_if_graph(),
         weights,
         ep,
@@ -2520,7 +2520,7 @@ fn compute_in_place_multilayer_decode_residual_is_byte_identical_and_fires() {
     let weights = Arc::new(WeightStore::new());
     let ep = auto_detect_cpu_ep().unwrap();
 
-    let mut enabled = crate::executor::session_build::build(
+    let mut enabled = crate::session_build::build(
         decode_shaped_residual_graph(),
         Arc::clone(&weights),
         Arc::clone(&ep),
@@ -2539,7 +2539,7 @@ fn compute_in_place_multilayer_decode_residual_is_byte_identical_and_fires() {
         enabled.compute_in_place_alias_count,
     );
 
-    let mut disabled = crate::executor::session_build::build(
+    let mut disabled = crate::session_build::build(
         decode_shaped_residual_graph(),
         weights,
         ep,
@@ -2572,7 +2572,7 @@ fn activation_memory_planner_reports_static_decode_graph_savings() {
     let values = Tensor::from_f32(&[4], &[-2.0, -0.5, 0.5, 2.0]).unwrap();
     let weights = Arc::new(WeightStore::new());
     let ep = auto_detect_cpu_ep().unwrap();
-    let mut exec = crate::executor::session_build::build(
+    let mut exec = crate::session_build::build(
         decode_shaped_residual_graph(),
         weights,
         ep,
@@ -2609,7 +2609,7 @@ fn activation_memory_planner_uses_runtime_view_edges() {
     let values = Tensor::from_f32(&[4], &[-2.0, -0.5, 0.5, 2.0]).unwrap();
     let weights = Arc::new(WeightStore::new());
     let ep = auto_detect_cpu_ep().unwrap();
-    let mut exec = crate::executor::session_build::build(
+    let mut exec = crate::session_build::build(
         view_shaped_activation_graph(),
         weights,
         ep,
@@ -2704,7 +2704,7 @@ fn build_identity_capture_fixture() -> (Executor, Vec<KernelKey>, FastMap<ValueI
         ));
     }
 
-    let executor = crate::executor::session_build::build(
+    let executor = crate::session_build::build(
         graph,
         Arc::new(WeightStore::new()),
         auto_detect_cpu_ep().expect("CPU EP"),
@@ -3030,7 +3030,7 @@ fn ep_structural_plan_plus_executor_kernel_checks_matches_legacy_declines() {
         ));
     }
 
-    let mut executor = crate::executor::session_build::build(
+    let mut executor = crate::session_build::build(
         graph,
         Arc::new(WeightStore::new()),
         auto_detect_cpu_ep().expect("CPU EP"),
@@ -6916,7 +6916,7 @@ fn prepare_reserves_static_nested_qmoe_workspace_and_child_reuses_it() {
     let deliveries = Arc::new(std::sync::Mutex::new(Vec::new()));
     let mut ep = WeightDeliveryEp::new(false, deliveries);
     ep.workspace_bytes = 4096;
-    let mut executor = crate::executor::session_build::build(
+    let mut executor = crate::session_build::build(
         graph,
         Arc::new(WeightStore::new()),
         Arc::new(ep),
@@ -6975,7 +6975,7 @@ fn prepare_reserves_static_index_share_workspace() {
     let mut ep = WeightDeliveryEp::new(false, Arc::clone(&deliveries));
     ep.support_index_share_workspace = true;
     ep.workspace_bytes = 768;
-    let mut executor = crate::executor::session_build::build(
+    let mut executor = crate::session_build::build(
         graph,
         Arc::new(WeightStore::new()),
         Arc::new(ep),
@@ -7049,7 +7049,7 @@ fn inference_session_fallback_workspace_grows_retries_and_reuses() {
     let mut ep = WeightDeliveryEp::new(false, deliveries);
     ep.workspace_bytes_per_row = 1024;
     let fail_size = Arc::clone(&ep.fail_allocation_size);
-    let exec = crate::executor::session_build::build(
+    let exec = crate::session_build::build(
         graph,
         Arc::new(WeightStore::new()),
         Arc::new(ep),
@@ -7184,7 +7184,7 @@ fn prepared_session_reprepares_workspace_when_execution_rebuckets() {
     let deliveries = Arc::new(std::sync::Mutex::new(Vec::new()));
     let mut ep = WeightDeliveryEp::new(false, deliveries);
     ep.workspace_bytes_per_row = 1024;
-    let exec = crate::executor::session_build::build(
+    let exec = crate::session_build::build(
         graph,
         Arc::new(WeightStore::new()),
         Arc::new(ep),

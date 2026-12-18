@@ -3,8 +3,7 @@ use super::*;
 
 #[path = "provider_graph.rs"]
 mod provider_graph;
-#[path = "session_build.rs"]
-pub(crate) mod session_build;
+pub(crate) use provider_graph::FallbackRequest;
 
 struct NameIndexes {
     input_index: HashMap<String, ValueId>,
@@ -916,12 +915,12 @@ fn fixed_host_child_compiler() -> ChildCompiler {
     })
 }
 
-struct SelectedBuildOptions {
-    require_cuda: bool,
-    log_growing_symbols: bool,
-    ordered_probe: bool,
-    preserve_single_opset: bool,
-    child_compiler: ChildCompiler,
+pub(crate) struct SelectedBuildOptions {
+    pub(crate) require_cuda: bool,
+    pub(crate) log_growing_symbols: bool,
+    pub(crate) ordered_probe: bool,
+    pub(crate) preserve_single_opset: bool,
+    pub(crate) child_compiler: ChildCompiler,
 }
 
 /// Every initialized buffer is sealed before upload can fail. Graph/weight
@@ -1054,13 +1053,13 @@ impl Drop for PendingExecutorBuild<'_, '_> {
     }
 }
 
-struct BuildEnvironment {
-    load_limits: nxrt_loader::OnnxLoadLimits,
-    node_state_scope: Option<Arc<NodeStateScope>>,
-    fallback_ep: Option<Arc<dyn ExecutionProvider>>,
-    execution_resources: Option<Arc<nxrt_ep_api::resources::ExecutionResources>>,
-    model_path: Option<std::path::PathBuf>,
-    shared_weights: Option<Arc<nxrt_ep_api::SharedWeightSessionGuard>>,
+pub(crate) struct BuildEnvironment {
+    pub(crate) load_limits: nxrt_loader::OnnxLoadLimits,
+    pub(crate) node_state_scope: Option<Arc<NodeStateScope>>,
+    pub(crate) fallback_ep: Option<Arc<dyn ExecutionProvider>>,
+    pub(crate) execution_resources: Option<Arc<nxrt_ep_api::resources::ExecutionResources>>,
+    pub(crate) model_path: Option<std::path::PathBuf>,
+    pub(crate) shared_weights: Option<Arc<nxrt_ep_api::SharedWeightSessionGuard>>,
 }
 
 /// Executor inputs after provider rewrites, placement and resource validation.
@@ -1160,15 +1159,13 @@ impl Executor {
         )
     }
 
-    fn build_selected(
+    pub(crate) fn build_selected(
         graph: Graph,
         weights: Arc<WeightStore>,
         ep: Arc<dyn ExecutionProvider>,
         environment: BuildEnvironment,
         options: SelectedBuildOptions,
-        authorize_fallback: impl FnOnce(
-            provider_graph::FallbackRequest<'_>,
-        ) -> Result<Arc<dyn ExecutionProvider>>,
+        authorize_fallback: impl FnOnce(FallbackRequest<'_>) -> Result<Arc<dyn ExecutionProvider>>,
     ) -> Result<Self> {
         ensure_provider_supports_initializer_defaults(&graph, ep.as_ref())?;
         let instance_id = issue_executor_instance_id()?;

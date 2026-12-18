@@ -22,7 +22,7 @@ fn quarantined_op_type_is_forced_to_a_capture_recording_failed_seam() {
     graph.insert_node(cast);
     graph.add_output(y);
 
-    let mut exec = crate::executor::session_build::build(
+    let mut exec = crate::session_build::build(
         graph,
         Arc::new(WeightStore::new()),
         auto_detect_cpu_ep().unwrap(),
@@ -95,7 +95,7 @@ fn set_graph_slot_is_non_resetting_and_per_slot_isolated() {
     graph.insert_node(cast);
     graph.add_output(y);
 
-    let mut exec = crate::executor::session_build::build(
+    let mut exec = crate::session_build::build(
         graph,
         Arc::new(WeightStore::new()),
         auto_detect_cpu_ep().unwrap(),
@@ -236,7 +236,7 @@ fn decode_memo_run(exec: &mut Executor, batch: usize, seq: usize) -> Vec<Vec<f32
 #[test]
 fn decode_plan_memo_rebuilds_and_replays() {
     let (graph, ids) = decode_memo_test_graph();
-    let mut exec = crate::executor::session_build::build(
+    let mut exec = crate::session_build::build(
         graph,
         Arc::new(WeightStore::new()),
         auto_detect_cpu_ep().unwrap(),
@@ -299,7 +299,7 @@ fn decode_plan_memo_is_token_exact_over_128_steps() {
     const STEPS: usize = 130;
 
     let (off_graph, _) = decode_memo_test_graph();
-    let mut off = crate::executor::session_build::build(
+    let mut off = crate::session_build::build(
         off_graph,
         Arc::new(WeightStore::new()),
         auto_detect_cpu_ep().unwrap(),
@@ -313,7 +313,7 @@ fn decode_plan_memo_is_token_exact_over_128_steps() {
     assert!(!off.decode_memo_enabled);
 
     let (on_graph, _) = decode_memo_test_graph();
-    let mut on = crate::executor::session_build::build(
+    let mut on = crate::session_build::build(
         on_graph,
         Arc::new(WeightStore::new()),
         auto_detect_cpu_ep().unwrap(),
@@ -395,7 +395,7 @@ fn decode_plan_memo_fires_on_persistent_kv_bindings() {
     ));
     graph.add_output(ymul);
 
-    let mut exec = crate::executor::session_build::build(
+    let mut exec = crate::session_build::build(
         graph,
         Arc::new(WeightStore::new()),
         auto_detect_cpu_ep().unwrap(),
@@ -575,7 +575,7 @@ fn decode_view_plan_fires_and_is_token_exact_over_128_steps() {
     const STEPS: usize = 130;
 
     let (off_graph, _) = stage2_view_graph();
-    let mut off = crate::executor::session_build::build(
+    let mut off = crate::session_build::build(
         off_graph,
         Arc::new(WeightStore::new()),
         auto_detect_cpu_ep().unwrap(),
@@ -590,7 +590,7 @@ fn decode_view_plan_fires_and_is_token_exact_over_128_steps() {
     let mut off_kv = stage2_kv_binding(&off);
 
     let (on_graph, _) = stage2_view_graph();
-    let mut on = crate::executor::session_build::build(
+    let mut on = crate::session_build::build(
         on_graph,
         Arc::new(WeightStore::new()),
         auto_detect_cpu_ep().unwrap(),
@@ -650,7 +650,7 @@ fn decode_view_plan_rebuilds_on_source_buffer_move() {
     use nxrt_ir::TensorLayout;
 
     let (off_graph, _) = stage2_view_graph();
-    let mut off = crate::executor::session_build::build(
+    let mut off = crate::session_build::build(
         off_graph,
         Arc::new(WeightStore::new()),
         auto_detect_cpu_ep().unwrap(),
@@ -662,7 +662,7 @@ fn decode_view_plan_rebuilds_on_source_buffer_move() {
     let mut off_kv = stage2_kv_binding(&off);
 
     let (on_graph, root) = stage2_view_graph();
-    let mut on = crate::executor::session_build::build(
+    let mut on = crate::session_build::build(
         on_graph,
         Arc::new(WeightStore::new()),
         auto_detect_cpu_ep().unwrap(),
@@ -762,7 +762,7 @@ fn kernel_prebinding_fast_path_fires_on_static_graph() {
     ));
     graph.add_output(sum);
 
-    let mut executor = crate::executor::session_build::build(
+    let mut executor = crate::session_build::build(
         graph,
         Arc::new(WeightStore::new()),
         auto_detect_cpu_ep().unwrap(),
@@ -836,7 +836,7 @@ fn kernel_prebinding_fallback_fires_on_shape_change() {
     ));
     graph.add_output(sum);
 
-    let mut executor = crate::executor::session_build::build(
+    let mut executor = crate::session_build::build(
         graph,
         Arc::new(WeightStore::new()),
         auto_detect_cpu_ep().unwrap(),
@@ -969,7 +969,7 @@ fn init_inline(graph: &mut Graph, name: &str, dims: &[usize], data: Vec<f32>) ->
 }
 
 fn run_scan_inline_graph(steps: usize, inline: bool) -> (Vec<Vec<u8>>, u64) {
-    let mut exec = crate::executor::session_build::build(
+    let mut exec = crate::session_build::build(
         scan_inline_test_graph(steps),
         Arc::new(WeightStore::new()),
         auto_detect_cpu_ep().unwrap(),
@@ -1106,16 +1106,18 @@ fn recurrent_state_graph() -> Graph {
     g
 }
 
-fn build_main_exec(graph: Graph) -> Executor {
-    crate::executor::session_build::build(
-        graph,
-        Arc::new(WeightStore::new()),
-        auto_detect_cpu_ep().unwrap(),
-        None,
-        None,
-        &Default::default(),
+fn build_main_exec(graph: Graph) -> crate::session_plan::SessionPlan {
+    crate::session_plan::SessionPlan::Selected(
+        crate::session_build::build(
+            graph,
+            Arc::new(WeightStore::new()),
+            auto_detect_cpu_ep().unwrap(),
+            None,
+            None,
+            &Default::default(),
+        )
+        .unwrap(),
     )
-    .unwrap()
 }
 
 /// Guard #1: N single-token decode steps through the Scan child-session plan
@@ -1333,7 +1335,7 @@ fn an_external_buffer_is_used_in_place_rather_than_copied() {
     graph.insert_node(Node::new(NodeId(0), "Relu", vec![Some(kv)], vec![kvout]));
     graph.add_output(kvout);
 
-    let mut exec = crate::executor::session_build::build(
+    let mut exec = crate::session_build::build(
         graph,
         Arc::new(WeightStore::new()),
         auto_detect_cpu_ep().unwrap(),
@@ -1396,7 +1398,7 @@ fn an_undersized_external_buffer_is_refused_with_the_size_it_needed() {
     graph.insert_node(Node::new(NodeId(0), "Relu", vec![Some(kv)], vec![kvout]));
     graph.add_output(kvout);
 
-    let exec = crate::executor::session_build::build(
+    let exec = crate::session_build::build(
         graph,
         Arc::new(WeightStore::new()),
         auto_detect_cpu_ep().unwrap(),
@@ -1457,7 +1459,7 @@ fn a_null_external_buffer_is_refused() {
     graph.insert_node(Node::new(NodeId(0), "Relu", vec![Some(kv)], vec![kvout]));
     graph.add_output(kvout);
 
-    let exec = crate::executor::session_build::build(
+    let exec = crate::session_build::build(
         graph,
         Arc::new(WeightStore::new()),
         auto_detect_cpu_ep().unwrap(),
@@ -1500,7 +1502,7 @@ fn an_external_buffer_can_be_bound_as_an_output_only() {
     graph.insert_node(Node::new(NodeId(0), "Relu", vec![Some(x)], vec![y]));
     graph.add_output(y);
 
-    let mut exec = crate::executor::session_build::build(
+    let mut exec = crate::session_build::build(
         graph,
         Arc::new(WeightStore::new()),
         auto_detect_cpu_ep().unwrap(),
@@ -1577,7 +1579,7 @@ fn an_external_output_binding_for_a_producer_less_value_is_seeded_every_run() {
     );
     graph.add_output(k);
 
-    let mut exec = crate::executor::session_build::build(
+    let mut exec = crate::session_build::build(
         graph,
         Arc::new(WeightStore::new()),
         auto_detect_cpu_ep().unwrap(),
@@ -1633,7 +1635,7 @@ fn an_external_buffer_bound_to_nothing_is_refused() {
     graph.insert_node(Node::new(NodeId(0), "Relu", vec![Some(x)], vec![y]));
     graph.add_output(y);
 
-    let exec = crate::executor::session_build::build(
+    let exec = crate::session_build::build(
         graph,
         Arc::new(WeightStore::new()),
         auto_detect_cpu_ep().unwrap(),
@@ -1672,7 +1674,7 @@ fn a_misaligned_external_buffer_is_refused() {
     graph.insert_node(Node::new(NodeId(0), "Relu", vec![Some(kv)], vec![kvout]));
     graph.add_output(kvout);
 
-    let exec = crate::executor::session_build::build(
+    let exec = crate::session_build::build(
         graph,
         Arc::new(WeightStore::new()),
         auto_detect_cpu_ep().unwrap(),
@@ -1984,7 +1986,7 @@ fn executor_pin_fixed_capacity_kv_admits_gqa() {
         vec![shape_out],
     ));
 
-    let mut exec = crate::executor::session_build::build(
+    let mut exec = crate::session_build::build(
         graph,
         Arc::new(WeightStore::new()),
         auto_detect_cpu_ep().unwrap(),
@@ -2130,7 +2132,7 @@ fn einsum_lowered_weight_owner_is_shared_by_shapes_and_isolated_by_sessions() {
     node.attributes
         .insert("equation".into(), Attribute::String(b"ik,jk->ij".to_vec()));
     graph.insert_node(node);
-    let mut first = crate::executor::session_build::build(
+    let mut first = crate::session_build::build(
         graph.clone(),
         Arc::new(WeightStore::new()),
         provider.clone(),
@@ -2202,7 +2204,7 @@ fn einsum_lowered_weight_owner_is_shared_by_shapes_and_isolated_by_sessions() {
         first.cache.stats().entries >= 4,
         "test must compile decode and multiple prefill variants"
     );
-    let mut second = crate::executor::session_build::build(
+    let mut second = crate::session_build::build(
         graph,
         Arc::new(WeightStore::new()),
         provider,
@@ -2296,7 +2298,7 @@ mod einsum_workspace_tests {
         graph.add_output(output);
         graph.insert_node(einsum(0, input, middle, "ijk->ij"));
         graph.insert_node(einsum(1, middle, output, "ij->i"));
-        let mut executor = crate::executor::session_build::build(
+        let mut executor = crate::session_build::build(
             graph,
             Arc::new(WeightStore::new()),
             fixture.provider.clone(),
@@ -2365,7 +2367,7 @@ mod einsum_workspace_tests {
             .set_subgraph(NodeId(0), "then_branch", branch.clone());
         graph
             .set_subgraph(NodeId(0), "else_branch", branch);
-        let mut executor = crate::executor::session_build::build(
+        let mut executor = crate::session_build::build(
             graph,
             Arc::new(WeightStore::new()),
             fixture.provider.clone(),
@@ -2541,7 +2543,7 @@ fn check_qlinear_prepared_graph_peak(plugin_fallback: bool) {
             vec![result],
         ));
     }
-    let mut executor = crate::executor::session_build::build(
+    let mut executor = crate::session_build::build(
         graph,
         Arc::new(WeightStore::new()),
         cpu,
@@ -2658,7 +2660,7 @@ fn nested_gemm_borrows_and_grows_the_real_parent_peak() {
     for local_bytes in [16, 48] {
         let ep =
             Arc::new(CpuExecutionProvider::initialized_with_resources(Default::default()).unwrap());
-        let mut executor = crate::executor::session_build::build(
+        let mut executor = crate::session_build::build(
             nested_gemm_workspace_graph(),
             Arc::new(WeightStore::new()),
             ep.clone(),
@@ -2734,7 +2736,7 @@ fn nested_gemm_uses_step_peak_without_clobbering_persistent_workspace() {
         .unwrap();
         let ep = Arc::new(CpuExecutionProvider::initialized_with_resources(resources).unwrap());
         let graph = nested_gemm_workspace_graph();
-        let mut executor = crate::executor::session_build::build(
+        let mut executor = crate::session_build::build(
             graph,
             Arc::new(WeightStore::new()),
             ep.clone(),
@@ -2848,7 +2850,7 @@ fn sequential_gemm_layouts_share_managed_peak_and_reuse_on_next_run() {
             .insert("transA".into(), nxrt_ir::Attribute::Int(1));
         graph.insert_node(node);
     }
-    let mut executor = crate::executor::session_build::build(
+    let mut executor = crate::session_build::build(
         graph,
         Arc::new(WeightStore::new()),
         ep,
@@ -3067,7 +3069,7 @@ fn check_sequential_nbits_funded_peak() {
     .with_workspace_pool(pool.clone())
     .unwrap();
     let provider = Arc::new(CpuExecutionProvider::initialized_with_resources(resources).unwrap());
-    let mut executor = crate::executor::session_build::build(
+    let mut executor = crate::session_build::build(
         graph,
         Arc::new(WeightStore::new()),
         provider.clone(),
@@ -3148,7 +3150,7 @@ fn minimal_workspace_executor() -> Executor {
     let out = graph.create_named_value("out", DataType::Float32, static_shape([1]));
     graph.add_output(out);
     graph.insert_node(Node::new(NodeId(0), "Identity", vec![Some(a)], vec![out]));
-    crate::executor::session_build::build(
+    crate::session_build::build(
         graph,
         Arc::new(WeightStore::new()),
         auto_detect_cpu_ep().unwrap(),
@@ -3415,7 +3417,7 @@ fn prepare_workspace_resolves_reshape_flatten_chain_exactly() {
     );
     graph.insert_node(matmul.clone());
 
-    let mut exec = crate::executor::session_build::build(
+    let mut exec = crate::session_build::build(
         graph,
         Arc::new(WeightStore::new()),
         auto_detect_cpu_ep().unwrap(),
@@ -3485,7 +3487,7 @@ fn sequence_promotion_never_retains_a_borrowed_input_alias() {
     ));
     graph.add_output(at);
 
-    let mut executor = crate::executor::session_build::build(
+    let mut executor = crate::session_build::build(
         graph,
         Arc::new(WeightStore::new()),
         auto_detect_cpu_ep().unwrap(),
@@ -3610,7 +3612,7 @@ fn capacity_kv_output_shapes_seed_only_for_pinned_capacity_attention() {
     // without matched past-KV external bindings; seeded to physical capacity
     // once KV symbols are pinned and both past/present KV buffers match.
     let (graph, past_k, past_v, present_k, present_v) = build_attention_graph(true);
-    let mut exec = crate::executor::session_build::build(
+    let mut exec = crate::session_build::build(
         graph,
         Arc::new(WeightStore::new()),
         auto_detect_cpu_ep().unwrap(),
@@ -3655,7 +3657,7 @@ fn capacity_kv_output_shapes_seed_only_for_pinned_capacity_attention() {
 
     // Mask-less Attention is growing-KV, never capacity-form: must stay unseeded.
     let (maskless_graph, mpk, mpv, mk, mv) = build_attention_graph(false);
-    let mut maskless_exec = crate::executor::session_build::build(
+    let mut maskless_exec = crate::session_build::build(
         maskless_graph,
         Arc::new(WeightStore::new()),
         auto_detect_cpu_ep().unwrap(),
@@ -3942,7 +3944,7 @@ fn segmented_replay_restores_captured_segment_views_for_eager_seam() {
 
     let state = SegmentedViewMockEp::new();
     let ep: Arc<dyn ExecutionProvider> = Arc::new(SharedMockEp(Arc::clone(&state)));
-    let mut exec = crate::executor::session_build::build(
+    let mut exec = crate::session_build::build(
         graph,
         Arc::new(WeightStore::new()),
         Arc::clone(&ep),
@@ -4054,7 +4056,7 @@ fn view_capable_identity_materializes_into_external_output_binding() {
     graph.insert_node(Node::new(NodeId(0), "Identity", vec![Some(x)], vec![y]));
 
     let ep = auto_detect_cpu_ep().unwrap();
-    let mut exec = crate::executor::session_build::build(
+    let mut exec = crate::session_build::build(
         graph,
         Arc::new(WeightStore::new()),
         Arc::clone(&ep),

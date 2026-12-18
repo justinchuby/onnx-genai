@@ -287,7 +287,7 @@ fn run_qmoe_snapshot(mapped: bool) {
         live: live.clone(),
         refuse: refuse.clone(),
     });
-    let mut executor = crate::executor::session_build::build(
+    let mut executor = crate::session_build::build(
         graph.clone(),
         weights.clone(),
         ep,
@@ -310,7 +310,7 @@ fn run_qmoe_snapshot(mapped: bool) {
     }
     let mut cpu = CpuExecutionProvider::new().unwrap();
     cpu.initialize(&EpConfig::default()).unwrap();
-    let mut reference = crate::executor::session_build::build(
+    let mut reference = crate::session_build::build(
         graph,
         weights,
         Arc::new(cpu),

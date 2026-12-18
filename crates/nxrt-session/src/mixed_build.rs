@@ -5,7 +5,7 @@ use crate::hetero::{
 use nxrt_ep_api::EpId;
 
 pub(super) fn authorize_cuda_fallback(
-    request: provider_graph::FallbackRequest<'_>,
+    request: FallbackRequest<'_>,
     placement: BuildPlacement,
 ) -> Result<Arc<dyn ExecutionProvider>> {
     if placement.ordered_probe {
@@ -176,7 +176,6 @@ pub(super) fn build(
     if graph.overridable_initializer_inputs().next().is_some() {
         return Err(SessionError::UnsupportedModel { reason: "heterogeneous execution does not support overridable initializer inputs; select a single provider declaring mutable parameter-default support or export immutable initializers".into() });
     }
-    let planned_graph = plan.legalized_graph.as_deref().unwrap_or(graph).clone();
     let heterogeneous = HeterogeneousExecutor::build_with_logging(
         plan,
         graph,
@@ -190,7 +189,7 @@ pub(super) fn build(
     // No whole-model CPU kernels, weights or activations in the coordinator.
     let mut empty = Graph::new();
     prepare_execution(&mut empty)?;
-    let mut coordinator = build_selected_for_session(
+    let scaffold = build_selected_for_session(
         empty,
         Arc::clone(weights),
         Arc::clone(cpu),
@@ -214,9 +213,8 @@ pub(super) fn build(
         "[onnx-genai-info] heterogeneous placement: {}",
         heterogeneous.placement_report()
     );
-    coordinator.graph = planned_graph;
     Ok(SessionPlan::Mixed {
-        scaffold: coordinator,
+        scaffold,
         execution: Box::new(heterogeneous),
     })
 }

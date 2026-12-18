@@ -367,7 +367,7 @@ fn unique_chain_graph() -> Graph {
 /// Reference execution: the whole graph on a single CPU EP.
 fn reference(graph: &Graph, inputs: &[(&str, &Tensor)]) -> Vec<Tensor> {
     let ep = cpu_slot(0).provider;
-    let mut exec = crate::executor::session_build::build(
+    let mut exec = crate::session_build::build(
         graph.clone(),
         weights(),
         ep,
@@ -774,7 +774,7 @@ fn kept_function_declined_by_assignment_ep_is_inlined_and_runs() {
         &OnnxLoadLimits::default(),
     )
     .unwrap();
-    let mut reference_exec = crate::executor::session_build::build(
+    let mut reference_exec = crate::session_build::build(
         reference_graph,
         reference_store,
         cpu_slot(0).provider,
@@ -856,6 +856,71 @@ fn nested_kept_functions_legalize_to_fixpoint() {
     .unwrap();
     let reference = reference(&primitive_add_relu_graph(), &[("x", &x)]);
     assert_byte_identical(&hetero, &reference);
+}
+
+#[test]
+fn mixed_plan_uses_one_legalized_graph_for_metadata_and_binding_diagnostics() {
+    let graph = kept_fused_add_relu_graph(true);
+    let mut plan = crate::session_build::build_with_heterogeneous_enabled(
+        graph,
+        weights(),
+        accel_slot(0, vec!["Relu"]).provider,
+        None,
+        &OnnxLoadLimits::default(),
+    )
+    .unwrap();
+    let crate::session_plan::SessionPlan::Mixed {
+        scaffold,
+        execution,
+    } = &plan
+    else {
+        panic!("Add should stay on Host while Relu runs on the other provider");
+    };
+    assert!(std::ptr::eq(plan.graph(), execution.graph()));
+    assert_eq!(scaffold.graph().num_nodes(), 0);
+    assert_eq!(op_count(plan.graph(), "OuterFusedAddRelu"), 0);
+    assert_eq!(op_count(plan.graph(), "Relu"), 1);
+    assert_eq!(plan.pin_fixed_capacity_kv_capture_symbols(), 0);
+
+    let mut binding = plan
+        .core()
+        .allocate_device_binding_fixed_strides(
+            String::new(),
+            "y".into(),
+            DataType::Float16,
+            vec![1, 1, 1, 1],
+            vec![1, 1, 1, 1],
+        )
+        .unwrap();
+    let unchanged = [0x00, 0x3c];
+    binding.write_bytes(0, &unchanged).unwrap();
+    let positions = 0_i64.to_le_bytes();
+    let inputs = [
+        (
+            "past",
+            crate::HostTensorRef::new(DataType::Float16, &[1, 1, 2, 1], &[0; 4]).unwrap(),
+        ),
+        (
+            "positions",
+            crate::HostTensorRef::new(DataType::Int64, &[1, 1], &positions).unwrap(),
+        ),
+    ];
+    let error = plan
+        .run_with_caller_sized_kv_tails(
+            &inputs,
+            std::slice::from_mut(&mut binding),
+            &[("past", "y")],
+            "positions",
+            false,
+        )
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("terminal output 'y' from 'past' has no caller-sized compact declaration"),
+        "{error}"
+    );
+    assert_eq!(binding.read_bytes_range(0, 2).unwrap(), unchanged);
 }
 
 #[test]
@@ -1428,7 +1493,7 @@ fn ordered_executor_keeps_automatic_cuda_string_split_but_not_in_strict_mode() {
             .then(accel_slot(1, vec!["StringConcat"]).provider)
     };
     let graph = string_then_numeric_graph();
-    let exec = crate::executor::session_build::build_ordered_with_mode(
+    let exec = crate::session_build::build_ordered_with_mode(
         graph.clone(),
         weights(),
         order(),
@@ -1442,7 +1507,7 @@ fn ordered_executor_keeps_automatic_cuda_string_split_but_not_in_strict_mode() {
     let report = exec.heterogeneous_placement_report().unwrap();
     assert!(report.contains("1 node(s) on cpu_ep"), "{report}");
     assert!(report.contains("1 node(s) on accel_ep"), "{report}");
-    let error = crate::executor::session_build::build_ordered_with_mode(
+    let error = crate::session_build::build_ordered_with_mode(
         graph,
         weights(),
         order(),
@@ -1535,7 +1600,7 @@ fn ordered_executor_uses_explicit_fallback_for_an_unsplittable_sequence_graph() 
         crate::ExecutionProviderOrder::new(accel_slot(0, vec![]).provider)
             .then(accel_slot(1, vec![]).provider)
     };
-    let error = crate::executor::session_build::build_ordered_with_mode(
+    let error = crate::session_build::build_ordered_with_mode(
         graph.clone(),
         weights(),
         order(),
@@ -1551,7 +1616,7 @@ fn ordered_executor_uses_explicit_fallback_for_an_unsplittable_sequence_graph() 
         error,
         crate::error::SessionError::OrderedProviderDeclined { .. }
     ));
-    let mut executor = crate::executor::session_build::build_ordered_with_mode(
+    let mut executor = crate::session_build::build_ordered_with_mode(
         graph,
         weights(),
         order(),
@@ -1584,7 +1649,7 @@ fn ordered_executor_splits_across_explicit_providers_and_cpu_only_when_enabled()
     let tensor = Tensor::from_f32(&[4], &[-2.0, 1.0, -3.0, 4.0]).unwrap();
     let inputs = [("x", &tensor)];
     let expected = reference(&graph, &inputs);
-    let mut mixed = crate::executor::session_build::build_ordered_with_mode(
+    let mut mixed = crate::session_build::build_ordered_with_mode(
         graph.clone(),
         weights(),
         order(),
@@ -1606,7 +1671,7 @@ fn ordered_executor_splits_across_explicit_providers_and_cpu_only_when_enabled()
     );
     assert_eq!(waits.load(Ordering::Relaxed), 1);
 
-    let mut single = crate::executor::session_build::build_ordered_with_mode(
+    let mut single = crate::session_build::build_ordered_with_mode(
         graph,
         weights(),
         order(),
@@ -1634,7 +1699,7 @@ fn ordered_executor_uses_single_fallback_for_ineligible_split_and_preserves_stri
         ExecutionProviderOrder::new(Arc::new(AcceleratorEp::device_sized(vec!["Relu"])))
             .then(accel_slot(1, vec![]).provider)
     };
-    let mut single = crate::executor::session_build::build_ordered_with_mode(
+    let mut single = crate::session_build::build_ordered_with_mode(
         graph.clone(),
         weights(),
         order(),
@@ -1652,7 +1717,7 @@ fn ordered_executor_uses_single_fallback_for_ineligible_split_and_preserves_stri
         single.run(&inputs).unwrap()[0].as_bytes(),
         reference(&graph, &inputs)[0].as_bytes()
     );
-    let error = crate::executor::session_build::build_ordered_with_mode(
+    let error = crate::session_build::build_ordered_with_mode(
         graph,
         weights(),
         order(),
@@ -1677,7 +1742,7 @@ fn ordered_executor_keeps_mixed_kernel_errors_visible() {
     failing.unavailable_kernel = true;
     let order = crate::ExecutionProviderOrder::new(Arc::new(failing))
         .then(accel_slot(1, vec!["Abs"]).provider);
-    let error = crate::executor::session_build::build_ordered_with_mode(
+    let error = crate::session_build::build_ordered_with_mode(
         build_chain(&["Relu", "Abs", "Neg"]),
         weights(),
         order,
@@ -1788,7 +1853,7 @@ fn accel_cpu_accel_executes_with_two_planned_transfers_and_owned_lifetimes() {
 fn default_executor_opt_in_uses_mixed_plan_instead_of_whole_cpu_fallback() {
     let graph = build_chain(&["Relu", "Abs", "Neg"]);
     let accelerator: Arc<dyn ExecutionProvider> = Arc::new(AcceleratorEp::new(vec!["Relu", "Neg"]));
-    let mut executor = crate::executor::session_build::build_with_heterogeneous_enabled(
+    let mut executor = crate::session_build::build_with_heterogeneous_enabled(
         graph,
         weights(),
         accelerator,
@@ -1833,7 +1898,7 @@ fn strict_cuda_declines_text_before_partition_execution() {
     let graph = string_then_numeric_graph();
     let mut cuda = AcceleratorEp::new(vec!["Neg"]);
     cuda.device = DeviceId::new(DeviceType::Cuda, 0);
-    let error = crate::executor::session_build::build_with_mode(
+    let error = crate::session_build::build_with_mode(
         graph,
         weights(),
         Arc::new(cuda),
@@ -1886,7 +1951,7 @@ fn equal_string_strict_cuda_declines_and_hetero_transfers_only_bool() {
     let mut cuda = AcceleratorEp::new(vec!["Equal", "Not"]);
     cuda.device = DeviceId::new(DeviceType::Cuda, 0);
     let cuda: Arc<dyn ExecutionProvider> = Arc::new(cuda);
-    let error = crate::executor::session_build::build_with_mode(
+    let error = crate::session_build::build_with_mode(
         graph.clone(),
         weights(),
         Arc::clone(&cuda),
@@ -1954,7 +2019,7 @@ fn producerless_string_output_keeps_cuda_nodes_and_declines_strict_cuda() {
         placement_summary(&placement, &graph, &providers)
             .contains("1 producerless string output(s) kept on host")
     );
-    let error = crate::executor::session_build::build_with_mode(
+    let error = crate::session_build::build_with_mode(
         graph,
         weights(),
         cuda,
@@ -2392,7 +2457,7 @@ fn guard_enabled_mixed_fails_closed() {
 fn borrowed_host_input_api_rejects_a_mixed_plan_before_running_it() {
     let graph = build_chain(&["Relu", "Abs", "Neg"]);
     let accelerator: Arc<dyn ExecutionProvider> = Arc::new(AcceleratorEp::new(vec!["Relu", "Neg"]));
-    let mut executor = crate::executor::session_build::build_with_heterogeneous_enabled(
+    let mut executor = crate::session_build::build_with_heterogeneous_enabled(
         graph,
         weights(),
         accelerator,
@@ -2432,7 +2497,7 @@ fn logical_child_mixed_execution_preserves_outputs_but_invalidates_parent_portab
     let inputs = [("x", &input)];
     let expected = reference(&graph, &inputs);
     let (mut child, parent_inventory) =
-        crate::executor::session_build::build_logical_child_with_heterogeneous_enabled(
+        crate::session_build::build_logical_child_with_heterogeneous_enabled(
             graph,
             weights(),
             accel_slot(0, vec!["Relu"]).provider,

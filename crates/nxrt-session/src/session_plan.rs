@@ -1,4 +1,6 @@
-use crate::executor::{Executor, scoped_device_binding_error, scoped_host_graph_error};
+use crate::executor::{
+    Executor, caller_sized_kv_tail_shapes, scoped_device_binding_error, scoped_host_graph_error,
+};
 use crate::hetero::HeterogeneousExecutor;
 use crate::{
     DeviceBindingOutputs, DeviceGraphCaptureResult, DeviceIoBinding, HostTensorRef, Result,
@@ -8,8 +10,7 @@ use crate::{
 pub(crate) enum SessionPlan {
     Selected(Executor),
     Mixed {
-        // The existing empty Host executor retains the session's graph metadata
-        // and Host-side bookkeeping, but never executes the mixed graph.
+        // The empty Host executor provides Host-side bookkeeping only.
         scaffold: Executor,
         execution: Box<HeterogeneousExecutor>,
     },
@@ -63,7 +64,18 @@ impl SessionPlan {
     }
 
     pub(crate) fn graph(&self) -> &nxrt_ir::Graph {
-        self.core().graph()
+        match self {
+            Self::Selected(exec) => exec.graph(),
+            Self::Mixed { execution, .. } => execution.graph(),
+        }
+    }
+
+    pub(crate) fn pin_fixed_capacity_kv_capture_symbols(&mut self) -> usize {
+        match self {
+            Self::Selected(exec) => exec.pin_fixed_capacity_kv_capture_symbols(),
+            // Mixed plans are static and deliberately do not capture.
+            Self::Mixed { .. } => 0,
+        }
     }
 
     pub(crate) fn heterogeneous_placement_report(&self) -> Option<&str> {
@@ -160,8 +172,10 @@ impl SessionPlan {
                 positions,
                 require_retained,
             ),
-            Self::Mixed { scaffold, .. } => {
-                scaffold.prepare_caller_sized_kv_tails(
+            Self::Mixed { execution, .. } => {
+                caller_sized_kv_tail_shapes(
+                    execution.graph(),
+                    None,
                     inputs,
                     bindings,
                     pairs,

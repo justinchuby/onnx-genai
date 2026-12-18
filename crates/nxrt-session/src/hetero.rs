@@ -1010,7 +1010,7 @@ impl HeterogeneousExecutor {
                 ))
             })?;
             let extraction = extract_subgraph(&graph, partition);
-            let executor = crate::executor::session_build::build_with_policy_and_mode_and_shared_weights(
+            let executor = crate::session_build::build_with_policy_and_mode_and_shared_weights(
                 extraction.graph,
                 Arc::clone(weights),
                 Arc::clone(provider),
@@ -1052,6 +1052,10 @@ impl HeterogeneousExecutor {
 
     pub(crate) fn placement_report(&self) -> &str {
         &self.placement_report
+    }
+
+    pub(crate) fn graph(&self) -> &Graph {
+        &self.graph
     }
 
     pub(crate) fn primary_device(&self) -> DeviceId {
