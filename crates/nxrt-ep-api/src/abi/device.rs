@@ -2797,8 +2797,7 @@ mod tests {
         let failure = compute_and_flush(&mut no_stream, &runtime, 0, |_| unsafe {
             host::host_create_status(ort::ORT_INVALID_ARGUMENT, c"invalid index".as_ptr())
         })
-        .err()
-        .expect("an invalid argument without a stream cannot prove completion");
+        .expect_err("an invalid argument without a stream cannot prove completion");
         assert!(!failure.completed);
         let mut transaction = DeviceTransaction::Idle;
         let error = quarantine_submission(&mut transaction, no_stream, failure.error);
@@ -2896,7 +2895,7 @@ mod tests {
             });
             if fail {
                 let mut quarantined = DeviceTransaction::Idle;
-                let failure = result.err().expect("failed fence must reject completion");
+                let failure = result.expect_err("failed fence must reject completion");
                 assert!(!failure.completed);
                 let error = quarantine_submission(&mut quarantined, context, failure.error);
                 assert_eq!(quarantined, DeviceTransaction::Quarantined);
@@ -2907,7 +2906,7 @@ mod tests {
                 assert!(!released.load(Ordering::Acquire));
             } else {
                 if invalid {
-                    let failure = result.err().expect("bad input must not publish an output");
+                    let failure = result.expect_err("bad input must not publish an output");
                     assert!(failure.completed);
                     assert!(failure.error.to_string().contains("invalid index"));
                 } else {

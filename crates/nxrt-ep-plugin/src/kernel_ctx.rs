@@ -596,11 +596,6 @@ pub(crate) unsafe fn read_inputs(
     Ok(inputs)
 }
 
-/// Allocate an output tensor in the `OrtKernelContext` with the given shape.
-///
-/// # Safety
-///
-/// `api` must be valid. `ctx` must be a valid `OrtKernelContext*`.
 #[derive(Debug)]
 pub(crate) struct OutputAllocationError {
     pub(crate) message: String,
@@ -628,6 +623,11 @@ impl std::fmt::Display for OutputAllocationError {
     }
 }
 
+/// Allocate an output tensor in the `OrtKernelContext` with the given shape.
+///
+/// # Safety
+///
+/// `api` must be valid. `ctx` must be a valid `OrtKernelContext*`.
 pub(crate) unsafe fn allocate_output(
     api: &ort::OrtApi,
     ctx: *mut ort::OrtKernelContext,
