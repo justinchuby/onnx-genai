@@ -350,3 +350,147 @@ fn packed_rhs_matches_native_cuda() {
         &[m, 7]
     );
 }
+
+#[cfg(feature = "cuda")]
+#[cfg_attr(
+    not(feature = "gpu-tests"),
+    ignore = "requires a CUDA device and NVRTC"
+)]
+#[test]
+fn cuda_packed_bias_respects_selected_executor_function_legalization() {
+    use nxrt_ir::{Dim, ModelFunctionKey, dequantize_packed::Format};
+    use nxrt_loader::proto::onnx;
+    use std::{path::Path, sync::Arc};
+
+    let ep = Arc::new(
+        nxrt_ep_cuda::CudaExecutionProvider::initialized(0).expect("initialize CUDA device 0"),
+    );
+    let mut reference = Vec::new();
+    for local_producer in [false, true] {
+        let mut graph = Graph::new();
+        graph.set_opset_import("", 29);
+        graph.set_opset_import("pkg.gguf", 1);
+        let rows = graph.intern_symbol("rows");
+        let x_shape = vec![rows.into(), Dim::Static(32)];
+        let y_shape = vec![rows.into(), Dim::Static(5)];
+        let x = graph.create_named_value("x", DataType::Float32, x_shape.clone());
+        graph.add_input(x);
+        let relu = graph.create_value(DataType::Float32, x_shape);
+        let mut producer = Node::new(NodeId(0), "Relu", vec![Some(x)], vec![relu]);
+        if local_producer {
+            let wrapper = onnx::FunctionProto {
+                name: "LocalRelu".into(),
+                domain: "test.local".into(),
+                input: vec!["x".into()],
+                output: vec!["y".into()],
+                node: vec![onnx::NodeProto {
+                    op_type: "Relu".into(),
+                    input: vec!["x".into()],
+                    output: vec!["y".into()],
+                    ..Default::default()
+                }],
+                opset_import: vec![onnx::OperatorSetIdProto {
+                    domain: String::new(),
+                    version: 29,
+                }],
+                ..Default::default()
+            };
+            graph.set_opset_import(&wrapper.domain, 1);
+            producer.set_domain(&wrapper.domain);
+            producer.op_type = wrapper.name.clone();
+            graph.model_functions.insert(
+                ModelFunctionKey::from_function(&wrapper),
+                nxrt_loader::build_model_function(&wrapper, Some(10), Arc::from([])).unwrap(),
+            );
+        }
+        graph.insert_node(producer);
+        let func = nxrt_ir::gguf_functions::packed_mul_mat(Format::Q8_0, 5, 32).unwrap();
+        graph.model_functions.insert(
+            ModelFunctionKey::from_function(&func),
+            nxrt_loader::build_model_function(&func, Some(10), Arc::from([])).unwrap(),
+        );
+        let weights = (1..=5)
+            .flat_map(|column| [0x00, 0x3c].into_iter().chain([column; 32]))
+            .collect();
+        let w = initializer(&mut graph, "w", DataType::Uint8, &[5 * 34], weights);
+        let bias = initializer(
+            &mut graph,
+            "b",
+            DataType::Float32,
+            &[5],
+            (0..5)
+                .flat_map(|i| (i as f32 - 2.0).to_le_bytes())
+                .collect(),
+        );
+        let projection = graph.create_value(DataType::Float32, y_shape.clone());
+        let mut mulmat = Node::new(
+            NodeId(0),
+            &func.name,
+            vec![Some(relu), Some(w)],
+            vec![projection],
+        );
+        mulmat.set_domain(&func.domain);
+        mulmat.overload = func.overload.clone();
+        graph.insert_node(mulmat);
+        let y = graph.create_named_value("y", DataType::Float32, y_shape);
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "Add",
+            vec![Some(projection), Some(bias)],
+            vec![y],
+        ));
+        graph.add_output(y);
+
+        let mut session = InferenceSession::from_graph_with_provider(
+            graph,
+            Arc::new(nxrt_loader::WeightStore::new()),
+            Path::new("."),
+            ep.clone(),
+            None,
+        )
+        .unwrap();
+        assert!(session.execution_provider_fallback_report().is_none());
+        let compiled = session.graph();
+        assert!(
+            compiled
+                .nodes()
+                .values()
+                .any(|node| node.is_default_domain() && node.op_type == "Relu")
+        );
+        assert!(
+            !compiled
+                .nodes()
+                .values()
+                .any(|node| node.op_type == "LocalRelu")
+        );
+        assert_eq!(
+            compiled
+                .nodes()
+                .values()
+                .any(|node| node.op_type == "PackedProjectionBias"),
+            !local_producer
+        );
+        assert_eq!(
+            compiled.nodes().values().any(|node| node.op_type == "Add"),
+            local_producer
+        );
+        for (index, m) in [1, 11].into_iter().enumerate() {
+            let values: Vec<_> = (0..m * 32).map(|i| (i % 7) as f32 - 3.0).collect();
+            let input = Tensor::from_f32(&[m, 32], &values).unwrap();
+            let actual = session.run(&[("x", &input)]).unwrap()[0].to_vec_f32();
+            let expected: Vec<_> = values
+                .chunks_exact(32)
+                .flat_map(|row| {
+                    let sum: f32 = row.iter().map(|x| x.max(0.0)).sum();
+                    (0..5).map(move |i| sum * (i as f32 + 1.0) + (i as f32 - 2.0))
+                })
+                .collect();
+            assert_eq!(actual, expected);
+            if local_producer {
+                assert_eq!(actual, reference[index]);
+            } else {
+                reference.push(actual);
+            }
+        }
+    }
+}

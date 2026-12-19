@@ -1761,7 +1761,7 @@ impl BlockQuantizedMatMulKernel {
                     require_shape(
                         "unbiased projection backing",
                         intermediate.shape,
-                        &[m * self.n],
+                        output.shape,
                     )?;
                     if !intermediate.is_contiguous() {
                         return Err(error(
@@ -1926,14 +1926,8 @@ impl Kernel for BlockQuantizedMatMulKernel {
             ));
         };
         *last = self.n;
-        let (m, _) =
-            validate_tensor_layouts(a.shape, packed.shape, &shape, self.k, self.n, self.format)?;
-        let elements = if m >= self.arch.prefill_cublas_min_m {
-            m * self.n
-        } else {
-            0
-        };
-        Ok(Some(vec![vec![elements], shape]))
+        validate_tensor_layouts(a.shape, packed.shape, &shape, self.k, self.n, self.format)?;
+        Ok(Some(vec![shape.clone(), shape]))
     }
 
     fn workspace_requirement(
@@ -2349,13 +2343,13 @@ mod tests {
                     fused_ws.map(|(_, bytes)| bytes),
                 );
                 let resolved = fused.resolve_output_shapes(&metadata).unwrap().unwrap();
-                assert_eq!(resolved[0], [if m >= 9 { m * n } else { 0 }]);
+                assert_eq!(resolved, [y_shape.to_vec(), y_shape.to_vec()]);
                 let projection_backing = || {
                     TensorMut::new(
                         DevicePtrMut(raw as usize as *mut c_void),
                         DataType::Float32,
-                        &resolved[0],
-                        &[1],
+                        &y_shape,
+                        &y_strides,
                         device,
                     )
                 };

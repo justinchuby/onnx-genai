@@ -109,7 +109,7 @@ impl PackedProjectionBiasRewrite {
                         && live.inputs() == saved.inputs()
                         && live.outputs() == saved.outputs()
                         && same_packed_bias_producer_attributes(live, saved)
-                        && !live.has_runtime_artifact()
+                        && packed_bias_producer_is_stable(graph, live)
                 })
             }
             _ => false,
@@ -126,7 +126,7 @@ impl PackedProjectionBiasRewrite {
             || !initializers_match(b, &proof.bias)
             || !producer_matches
             || scratch.tensor_dtype() != Some(DataType::Float32)
-            || !matches!(scratch.shape(), [Dim::Symbolic(_)])
+            || scratch.shape() != output.shape()
             || scratch.is_graph_output()
             || graph.has_uses(intermediate)
             || (!graph.subgraphs().is_empty()
@@ -149,6 +149,15 @@ impl PackedProjectionBiasRewrite {
         }
         Ok(proof.bias_first)
     }
+}
+
+fn packed_bias_producer_is_stable(graph: &Graph, node: &Node) -> bool {
+    // The selected executor can still inline declined model functions
+    // after the last EP pass.
+    !node.has_runtime_artifact()
+        && !graph
+            .model_functions
+            .contains_key(&ModelFunctionKey::from_node(node))
 }
 
 fn same_packed_bias_producer_attributes(a: &Node, b: &Node) -> bool {
@@ -281,7 +290,8 @@ impl OptimizationPass for CudaPackedProjectionBiasFusion {
                     .producer()
                     .map(|id| (id, Box::new(graph.node(id).clone())));
                 if activation_producer.as_ref().is_some_and(|(_, p)| {
-                    p.has_runtime_artifact() || !same_packed_bias_producer_attributes(p, p)
+                    !packed_bias_producer_is_stable(graph, p)
+                        || !same_packed_bias_producer_attributes(p, p)
                 }) {
                     return Ok(None);
                 }
@@ -315,17 +325,13 @@ impl OptimizationPass for CudaPackedProjectionBiasFusion {
                 Ok(Some((projection_id, fused, proof)))
             },
             |graph, (projection_id, mut fused, proof)| {
-                let [intermediate, _] = proof.outputs;
                 let add_id = proof.id;
                 // Retain the original value ID as an ordinary output allocation
-                // for the unfused projection. Detach its old producer first.
+                // for the unfused projection. Keep its shape facts so the
+                // executor can size it without a private runtime-only extent.
                 let mut projection = graph.node(projection_id).clone();
                 projection.set_outputs(Vec::new());
                 graph.replace_node(projection_id, projection);
-                let storage_extent = graph.create_symbol(None);
-                graph
-                    .value_mut(intermediate)
-                    .set_shape(vec![storage_extent.into()]);
                 fused.set_outputs(proof.outputs.map(Some).to_vec());
                 fused.set_required_runtime_artifact(Arc::new(proof));
                 graph.ensure_opset_import(CUDA_DOMAIN, 1);

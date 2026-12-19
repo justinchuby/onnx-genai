@@ -1013,7 +1013,9 @@ prefill still uses an ordinary executor-allocated projection buffer, the
 original unbiased cuBLASLt descriptor and its actual pointer alignment, and
 a separate FP32 Add. Integer activation arithmetic, the legacy packed
 operator, and the ORT plugin contract are unchanged. Export the original
-ONNX operations, not the CUDA rewrite.
+ONNX operations, not the CUDA rewrite. Activation producers represented as
+model-local calls are left unfused because later executor legalization can
+replace those producers.
 
 Packed Gather fuses when axis 0 selects whole block-aligned slices, preserving
 the decoded dtype. Packed `GroupedMatMul` fuses unbiassed FLOAT projections
