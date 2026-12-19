@@ -270,6 +270,7 @@ fn run_probe() -> anyhow::Result<()> {
     let mut host_reference = false;
     let mut ane_mode = None;
     let mut ane_timing = false;
+    let mut ane_linear = false;
     let mut ane_stage_input = false;
     let mut ane_blockwise = false;
     let mut ane_tile_rows: Option<NonZeroUsize> = None;
@@ -289,6 +290,10 @@ fn run_probe() -> anyhow::Result<()> {
                     "--drift-projection needs one trusted Metal plugin path"
                 );
                 drift_projection = Some(PathBuf::from(args.remove(1)));
+                args.remove(0);
+            }
+            Some("--ane-linear") => {
+                ane_linear = true;
                 args.remove(0);
             }
             Some("--ane-blockwise") => {
@@ -562,7 +567,7 @@ fn run_probe() -> anyhow::Result<()> {
     }
     ensure!(
         args.len() >= 4 && (prompt_text.is_some() != (args.len() > 4)),
-        "usage: native_checkpoint_probe [--qnn htp|gpu|htp-gpu QAIRT_LIBRARY_DIRECTORY [--qnn-htp-power MODE] [--qnn-allow-fp16] | --host-reference | (--ane-prefill-fp16 | --ane-fp16) [--drift-projection LIBRARY] [--ane-blockwise] [--ane-tile-rows ROWS] [--ane-timing] [--ane-stage-input]] [--dimension PORT AXIS EXTENT ...] [--fixed-attention] [--kv-storage float32|float16|bfloat16] [--last-logits] [--greedy-feedback] [--prompt-text TEXT | --prompt-len COUNT | --prompt-lens COUNTS] [--plan-only | --rollback-check | --benchmark WARMUPS RUNS DECODE_STEPS] [--plugin-option KEY VALUE ...] [--plugin LIBRARY PROVIDER (none | WEIGHTS_ARENA_BYTES SESSION_ARENA_BYTES STEP_ARENA_BYTES) | --hybrid-graph --hybrid-experts LIBRARY PROVIDER DEVICE CACHE_BYTES CPU_MISS_SHARE MAX_BATCH_ROWS WEIGHTS_ARENA_BYTES SESSION_ARENA_BYTES STEP_ARENA_BYTES] MODEL OUTPUT_PREFIX HOST_ALLOWANCE_BYTES CONTEXT [TOKEN_ID ...]; cache bytes apply per exporting operation; Host allowance is conservative backing admission, not physical RAM or RSS"
+        "usage: native_checkpoint_probe [--qnn htp|gpu|htp-gpu QAIRT_LIBRARY_DIRECTORY [--qnn-htp-power MODE] [--qnn-allow-fp16] | --host-reference | (--ane-prefill-fp16 | --ane-fp16) [--drift-projection LIBRARY] [--ane-linear] [--ane-blockwise] [--ane-tile-rows ROWS] [--ane-timing] [--ane-stage-input]] [--dimension PORT AXIS EXTENT ...] [--fixed-attention] [--kv-storage float32|float16|bfloat16] [--last-logits] [--greedy-feedback] [--prompt-text TEXT | --prompt-len COUNT | --prompt-lens COUNTS] [--plan-only | --rollback-check | --benchmark WARMUPS RUNS DECODE_STEPS] [--plugin-option KEY VALUE ...] [--plugin LIBRARY PROVIDER (none | WEIGHTS_ARENA_BYTES SESSION_ARENA_BYTES STEP_ARENA_BYTES) | --hybrid-graph --hybrid-experts LIBRARY PROVIDER DEVICE CACHE_BYTES CPU_MISS_SHARE MAX_BATCH_ROWS WEIGHTS_ARENA_BYTES SESSION_ARENA_BYTES STEP_ARENA_BYTES] MODEL OUTPUT_PREFIX HOST_ALLOWANCE_BYTES CONTEXT [TOKEN_ID ...]; cache bytes apply per exporting operation; Host allowance is conservative backing admission, not physical RAM or RSS"
     );
     ensure!(
         !plan_only || benchmark.is_none(),
@@ -587,6 +592,10 @@ fn run_probe() -> anyhow::Result<()> {
     ensure!(
         ane_tile_rows.is_none() || ane_mode.is_some(),
         "--ane-tile-rows requires --ane-prefill-fp16 or --ane-fp16"
+    );
+    ensure!(
+        !ane_linear || ane_mode.is_some(),
+        "--ane-linear requires --ane-prefill-fp16 or --ane-fp16"
     );
     ensure!(
         !ane_stage_input || ane_mode.is_some(),
@@ -774,6 +783,7 @@ fn run_probe() -> anyhow::Result<()> {
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
             if let Some(mode) = ane_mode {
                 let mut profile = apple::profile(matches!(mode, AneMode::AneMixed));
+                profile.linear_prefill = ane_linear;
                 if let Some(rows) = ane_tile_rows {
                     profile.tile_rows = rows;
                 }
@@ -884,6 +894,7 @@ fn run_probe() -> anyhow::Result<()> {
                 | "PackedGroupedMatMul"
                 | "BlockQuantizedMatMul"
                 | "BlockQuantizedSwiGLU"
+                | "BlockQuantizedMatMulResidual"
                 | "BlockQuantizedSwiGLUResidual"
                 | "RmsNormalizedBlockQuantizedSwiGLUResidual"
                 | "SoftmaxFirstRoutedMoE"

@@ -1,4 +1,4 @@
-//! Explicit mixed-precision placement of complete packed SwiGLU regions.
+//! Explicit mixed-precision placement of packed linear and SwiGLU regions.
 //! The supplied host EP retains ownership of the session and all unselected nodes.
 mod admission;
 mod calibration;
@@ -35,6 +35,8 @@ pub struct Profile {
     pub tile_rows: std::num::NonZeroUsize,
     /// Restrict mixed precision to large batches or include one-token decode.
     pub min_rows: std::num::NonZeroUsize,
+    /// Offer standalone packed projections for multi-row ANE execution.
+    pub linear_prefill: bool,
     pub host_gflops: f64,
     /// Effective packed host throughput for a single activation row.
     pub host_gemv_gflops: f64,
@@ -66,14 +68,29 @@ impl Profile {
             )))
         }
     }
+    fn candidate(self, g: &Graph, n: &Node) -> bool {
+        if n.op_type == residual::LINEAR {
+            return self.linear_prefill
+                && residual::projection_inputs(n) == Some(2)
+                && n.inputs()[2].is_some_and(|id| g.value(id).dtype() == DataType::Float32)
+                && packed::candidate(g, &residual::plain(n));
+        }
+        candidate(g, n) || (self.linear_prefill && packed::candidate(g, n))
+    }
+    fn decode(self, s: &Region) -> bool {
+        self.min_rows.get() == 1 && matches!(s.op, Operation::SwiGlu { .. })
+    }
     fn select(self, s: &Region) -> bool {
         self.savings_us(s) > 0.
     }
     fn savings_us(self, s: &Region) -> f64 {
+        if matches!(s.op, Operation::Linear(_)) && (!self.linear_prefill || s.rows == 1) {
+            return 0.;
+        }
         if self
             .tile_rows
             .get()
-            .checked_mul(s.hidden.max(s.k).max(s.n))
+            .checked_mul(s.max_width())
             .and_then(|v| v.checked_mul(4))
             .is_none()
         {
@@ -89,7 +106,7 @@ impl Profile {
         let staging = 4. * s.rows as f64 * (s.k as f64 + s.n as f64) / (self.staging_gb_s * 1000.);
         let tile = if s.rows == 1 { 1 } else { self.tile_rows.get() };
         let launches = s.rows.div_ceil(tile) as f64;
-        let padded = executed_rows(s.rows, tile, self.min_rows.get() == 1);
+        let padded = executed_rows(s.rows, tile, self.decode(s));
         let padded_ops = 2. * padded as f64 * s.parameters() as f64;
         let ane = self.dispatch_us * launches + staging + padded_ops / (ane_rate * 1000.);
         if s.rows >= self.min_rows.get() && s.parameters() <= self.max_program_bytes / 2 {
@@ -250,20 +267,57 @@ impl MixedPrecisionProvider {
     }
 }
 
+#[derive(Clone, Copy, Debug, Hash, Eq, PartialEq)]
+enum Operation {
+    Linear(Format),
+    SwiGlu { hidden: usize, formats: [Format; 3] },
+}
+impl Operation {
+    fn formats(&self) -> &[Format] {
+        match self {
+            Self::Linear(f) => std::slice::from_ref(f),
+            Self::SwiGlu { formats, .. } => formats,
+        }
+    }
+}
+
 struct Region {
     rows: usize,
     k: usize,
-    hidden: usize,
     n: usize,
-    formats: [Format; 3],
+    op: Operation,
 }
 impl Region {
     fn parameters(&self) -> usize {
-        self.hidden * (2 * self.k + self.n)
+        match self.op {
+            Operation::Linear(_) => self.k * self.n,
+            Operation::SwiGlu { hidden, .. } => hidden * (2 * self.k + self.n),
+        }
+    }
+    fn max_width(&self) -> usize {
+        let width = self.k.max(self.n);
+        match self.op {
+            Operation::Linear(_) => width,
+            Operation::SwiGlu { hidden, .. } => width.max(hidden),
+        }
     }
     fn parse(node: &Node, shapes: &[Vec<usize>]) -> Option<Self> {
-        if matches!(node.op_type.as_str(), residual::OP | norm::OP) && node.inputs().len() == 5 {
-            return Self::parse(&residual::plain(node), shapes);
+        if node.domain() == nxrt_ir::RUNTIME_DOMAIN && node.op_type == "BlockQuantizedMatMul" {
+            let (rows, k, n, format) = packed::matrix(node, shapes)?;
+            nxrt_quantization::validate_gguf_format(format).ok()?;
+            if rows == 0 || rows > i32::MAX as usize || k.max(n) > MAX_CHANNELS {
+                return None;
+            }
+            rows.checked_mul(k.max(n))?.checked_mul(4)?;
+            return Some(Self {
+                rows,
+                k,
+                n,
+                op: Operation::Linear(format),
+            });
+        }
+        if let Some(count) = residual::projection_inputs(node) {
+            return Self::parse(&residual::plain(node), shapes.get(..count)?);
         }
         if node.domain() != nxrt_ir::RUNTIME_DOMAIN
             || node.op_type != "BlockQuantizedSwiGLU"
@@ -339,51 +393,75 @@ impl Region {
         Some(Self {
             rows,
             k,
-            hidden,
             n,
-            formats: formats.try_into().ok()?,
+            op: Operation::SwiGlu {
+                hidden,
+                formats: formats.try_into().ok()?,
+            },
         })
     }
     fn compile(
         &self,
-        weights: &[nxrt_ir::TensorBytes; 3],
+        weights: &[nxrt_ir::TensorBytes],
         tile: usize,
         decode: bool,
         blockwise: bool,
         pair: bool,
     ) -> Result<Vec<Program>> {
         let g = ane::Graph::new();
+        let formats = self.op.formats();
+        if weights.len() != formats.len() {
+            return Err(error(
+                "ANE projection weight count mismatch; rebuild the session",
+            ));
+        }
         // A wide linear down projection can exceed the ANE compiler's
         // convolution stride range. Split the contraction, keeping each pair
         // of gate/up rows and its down columns in the same ANE program.
-        let mut banks = Vec::new();
-        for range in hidden_slices(self.hidden, self.formats[2]) {
-            let constant = |i: usize,
-                            rows: std::ops::Range<usize>,
-                            cols: std::ops::Range<usize>,
-                            shape: [usize; 2]| {
-                let dims = [rows.len(), cols.len()];
-                if blockwise && self.formats[i] == Format::Q4_0 {
-                    let (codes, scales) = signed_slice(&weights[i], shape, rows, cols)?;
-                    let config = ane::BlockwiseQuantization::new(
-                        ane::WeightDataType::Int4,
-                        &scales,
-                        [dims[0], dims[1] / 32],
-                    );
-                    return g.blockwise_weights(&codes, dims, &config).map_err(error);
-                }
-                let packed = decode_slice(self.formats[i], &weights[i], shape, rows, cols)
-                    .map_err(|e| error(format!("SwiGLU bank {i} {shape:?}: {e}")))?;
-                g.constant_with_bytes(bytemuck::cast_slice(&packed), dims, ane::DataType::Float16)
-                    .map_err(error)
-            };
-            let gate = constant(0, range.clone(), 0..self.k, [self.hidden, self.k])?;
-            let up = constant(1, range.clone(), 0..self.k, [self.hidden, self.k])?;
-            let down = constant(2, 0..self.n, range, [self.n, self.hidden])?;
-            banks.push((gate, up, down));
+        let constant = |i: usize,
+                        rows: std::ops::Range<usize>,
+                        cols: std::ops::Range<usize>,
+                        shape: [usize; 2]| {
+            let dims = [rows.len(), cols.len()];
+            if blockwise && formats[i] == Format::Q4_0 {
+                let (codes, scales) = signed_slice(&weights[i], shape, rows, cols)?;
+                let config = ane::BlockwiseQuantization::new(
+                    ane::WeightDataType::Int4,
+                    &scales,
+                    [dims[0], dims[1] / 32],
+                );
+                return g.blockwise_weights(&codes, dims, &config).map_err(error);
+            }
+            let packed = decode_slice(formats[i], &weights[i], shape, rows, cols)
+                .map_err(|e| error(format!("projection bank {i} {shape:?}: {e}")))?;
+            g.constant_with_bytes(bytemuck::cast_slice(&packed), dims, ane::DataType::Float16)
+                .map_err(error)
+        };
+        enum Constants {
+            Linear(ane::Tensor),
+            SwiGlu {
+                banks: Vec<(ane::Tensor, ane::Tensor, ane::Tensor)>,
+                half: ane::Tensor,
+                one: ane::Tensor,
+            },
         }
-        let half = g.constant(&[0.5], [1, 1]).map_err(error)?;
-        let one = g.constant(&[1.], [1, 1]).map_err(error)?;
+        let constants = match self.op {
+            Operation::Linear(_) => {
+                Constants::Linear(constant(0, 0..self.n, 0..self.k, [self.n, self.k])?)
+            }
+            Operation::SwiGlu { hidden, .. } => {
+                let mut banks = Vec::new();
+                for range in hidden_slices(hidden, formats[2]) {
+                    let gate = constant(0, range.clone(), 0..self.k, [hidden, self.k])?;
+                    let up = constant(1, range.clone(), 0..self.k, [hidden, self.k])?;
+                    let down = constant(2, 0..self.n, range, [self.n, hidden])?;
+                    banks.push((gate, up, down));
+                }
+                let half = g.constant(&[0.5], [1, 1]).map_err(error)?;
+                let one = g.constant(&[1.], [1, 1]).map_err(error)?;
+                Constants::SwiGlu { banks, half, one }
+            }
+        };
         let widths = procedure_widths(tile, decode).chain(pair.then_some(2));
         let mut feeds = vec![];
         let mut outputs = vec![];
@@ -394,32 +472,37 @@ impl Region {
             // The binding's linear operator only accepts literal constants.
             // A constexpr weight requires an explicit transposed RHS matmul.
             let project = |x: &ane::Tensor, w: &ane::Tensor, index: usize| {
-                if blockwise && self.formats[index] == Format::Q4_0 {
+                if blockwise && formats[index] == Format::Q4_0 {
                     g.matrix_multiplication(x, w, false, true)
                 } else {
                     g.linear(x, w, None)
                 }
             };
-            let mut sum = None;
-            for (gate, up, down) in &banks {
-                let a = project(&x, gate, 0).map_err(error)?;
-                let b = project(&x, up, 1).map_err(error)?;
-                // SiLU(a) = (a / 2) * (1 + tanh(a / 2)). On ANE this avoids
-                // the sigmoid precision loss accumulated over many residual blocks.
-                let z = g.multiplication(&a, &half).map_err(error)?;
-                let activated = g
-                    .tanh(&z)
-                    .and_then(|t| g.addition(&t, &one))
-                    .and_then(|v| g.multiplication(&v, &z))
-                    .map_err(error)?;
-                let activation = g.multiplication(&activated, &b).map_err(error)?;
-                let partial = project(&activation, down, 2).map_err(error)?;
-                sum = Some(match sum {
-                    None => partial,
-                    Some(previous) => g.addition(&previous, &partial).map_err(error)?,
-                });
-            }
-            let y = sum.ok_or_else(|| error("empty SwiGLU contraction"))?;
+            let y = match &constants {
+                Constants::Linear(weight) => project(&x, weight, 0).map_err(error)?,
+                Constants::SwiGlu { banks, half, one } => {
+                    let mut sum = None;
+                    for (gate, up, down) in banks {
+                        let a = project(&x, gate, 0).map_err(error)?;
+                        let b = project(&x, up, 1).map_err(error)?;
+                        // SiLU(a) = (a / 2) * (1 + tanh(a / 2)). On ANE this avoids
+                        // the sigmoid precision loss accumulated over many residual blocks.
+                        let z = g.multiplication(&a, half).map_err(error)?;
+                        let activated = g
+                            .tanh(&z)
+                            .and_then(|t| g.addition(&t, one))
+                            .and_then(|v| g.multiplication(&v, &z))
+                            .map_err(error)?;
+                        let activation = g.multiplication(&activated, &b).map_err(error)?;
+                        let partial = project(&activation, down, 2).map_err(error)?;
+                        sum = Some(match sum {
+                            None => partial,
+                            Some(previous) => g.addition(&previous, &partial).map_err(error)?,
+                        });
+                    }
+                    sum.ok_or_else(|| error("empty SwiGLU contraction"))?
+                }
+            };
             feeds.push(x);
             outputs.push([y]);
         }
@@ -429,13 +512,13 @@ impl Region {
             .collect();
         let programs = g.compile_shared(&targets, None).map_err(|e| {
             error(format!(
-                "compile shared SwiGLU tile={tile} K={} hidden={} N={}: {e}; check compiler support or disable mixed precision",
-                self.k, self.hidden, self.n
+                "compile shared {:?} tile={tile} K={} N={}: {e}; check compiler support or disable mixed precision",
+                self.op, self.k, self.n
             ))
         })?;
         if programs.len() != targets.len() {
             return Err(error(format!(
-                "expected {} SwiGLU procedures, compiler returned {}",
+                "expected {} ANE procedures, compiler returned {}",
                 targets.len(),
                 programs.len()
             )));
@@ -473,8 +556,8 @@ impl Region {
         Ok(compiled)
     }
 }
+const MAX_CHANNELS: usize = 8192;
 fn hidden_slices(hidden: usize, down: Format) -> impl Iterator<Item = std::ops::Range<usize>> {
-    const MAX_CHANNELS: usize = 8192;
     let parts = hidden.div_ceil(MAX_CHANNELS);
     let width = hidden.div_ceil(parts).next_multiple_of(down.block().0);
     (0..hidden)
@@ -661,23 +744,26 @@ struct Program {
 // A provider has one tile policy, independent of executor shape-cache eviction.
 #[derive(Clone, Hash, Eq, PartialEq)]
 struct BankKey {
-    banks: [(usize, usize); 3],
-    formats: [Format; 3],
-    dimensions: [usize; 3],
+    banks: Box<[(usize, usize)]>,
+    op: Operation,
+    dimensions: [usize; 2],
 }
 impl BankKey {
-    fn new(region: &Region, banks: &[nxrt_ir::TensorBytes; 3]) -> Self {
+    fn new(region: &Region, banks: &[nxrt_ir::TensorBytes]) -> Self {
         Self {
-            banks: banks.each_ref().map(|b| (b.as_ptr() as usize, b.len())),
-            dimensions: [region.k, region.hidden, region.n],
-            formats: region.formats,
+            banks: banks
+                .iter()
+                .map(|b| (b.as_ptr() as usize, b.len()))
+                .collect(),
+            dimensions: [region.k, region.n],
+            op: region.op,
         }
     }
 }
 struct LocalProgram {
     // A sibling may have mapped identical bytes at a different address.
     // Retain this mapping for the full lifetime of the local address key.
-    _owners: [nxrt_ir::TensorBytes; 3],
+    _owners: Arc<[nxrt_ir::TensorBytes]>,
     program: Arc<SharedProgram>,
 }
 
@@ -770,7 +856,7 @@ impl ProgramPool {
         if let Some((prior, program)) = entries.get(&node) {
             // Compare bytes at most once per local mapping, never per token.
             if prior.dimensions != key.dimensions
-                || prior.formats != key.formats
+                || prior.op != key.op
                 || program.tile != candidate.tile
                 || program.blockwise != candidate.blockwise
                 || program.decode != candidate.decode
@@ -788,7 +874,7 @@ impl ProgramPool {
     }
 }
 struct SharedProgram {
-    banks: [nxrt_ir::TensorBytes; 3],
+    banks: Arc<[nxrt_ir::TensorBytes]>,
     // ANE requests mutate the same input and output surfaces. Serialize each
     // bank independently, including surface access on either side of the run.
     programs: pair::Bank<Option<Vec<Program>>>,
@@ -826,7 +912,9 @@ impl Kernel for Projection {
             && self.region.rows <= self.shared.tile
     }
     fn set_constant_inputs(&mut self, flags: &[bool]) {
-        self.immutable = matches!(flags, [_, true, true, true, ..]);
+        self.immutable = flags
+            .get(1..=self.shared.banks.len())
+            .is_some_and(|weights| weights.iter().all(|&v| v));
     }
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         self.execute_in_context(
@@ -853,29 +941,37 @@ impl Kernel for Projection {
     ) -> Result<()> {
         let (inputs, skip, normalization) = match (&self.boundary, inputs, &*outputs) {
             (Boundary::Plain, _, _) => (inputs, None, None),
-            (Boundary::Residual, [_, _, _, _, skip], [out]) => {
-                (&inputs[..4], Some(residual::skip(skip, out)?), None)
+            (Boundary::Residual, [args @ .., skip], [out]) => {
+                (args, Some(residual::skip(skip, out)?), None)
             }
             (Boundary::Normalized(norm), [x, _, _, _, scale], [out]) => (
                 &inputs[..4],
                 Some(residual::skip(x, out)?),
                 Some((norm, *scale)),
             ),
-            _ => return Err(error("SwiGLU residual expects five inputs and one output")),
+            _ => {
+                return Err(error(
+                    "projection residual needs a skip input and one output",
+                ));
+            }
         };
         let ([x, weights @ ..], [y]) = (inputs, outputs) else {
             return Err(error(
-                "SwiGLU requires an activation, three weights and one output",
+                "ANE projection requires an activation, weights and one output",
             ));
         };
         let r = &self.region;
-        if weights.len() < 3 || weights[3..].iter().any(|v| !v.is_absent()) || !self.immutable {
+        let count = self.shared.banks.len();
+        if weights.len() < count
+            || weights[count..].iter().any(|v| !v.is_absent())
+            || !self.immutable
+        {
             return Err(error(
-                "ANE prefill needs three immutable SwiGLU weight inputs; keep runtime weights on host",
+                "ANE prefill needs immutable projection weight inputs; keep runtime weights on host",
             ));
         }
         let Some((&depth, prefix)) = x.shape.split_last() else {
-            return Err(error("SwiGLU activation requires a feature axis"));
+            return Err(error("projection activation requires a feature axis"));
         };
         if depth != r.k
             || prefix.iter().try_fold(1usize, |n, d| n.checked_mul(*d)) != Some(r.rows)
@@ -888,7 +984,7 @@ impl Kernel for Projection {
                 r.rows, r.k, r.rows, r.n, x.dtype, x.shape, y.dtype, y.shape
             )));
         }
-        host::validate_host_output("ANE SwiGLU", y)?;
+        host::validate_host_output("ANE projection", y)?;
         let shared = &self.shared;
         let pairing = shared
             .pairing
@@ -1012,7 +1108,12 @@ impl Kernel for Projection {
             let run_begin = timing.map(|_| std::time::Instant::now());
             p.executable
                 .run(&[&p.input], Some(&[&p.output]), None)
-                .map_err(|e| error(format!("SwiGLU rows {start}..{}: {e}", start + count)))?;
+                .map_err(|e| {
+                    error(format!(
+                        "ANE projection rows {start}..{}: {e}",
+                        start + count
+                    ))
+                })?;
             let output_begin = timing.map(|_| std::time::Instant::now());
             let result = p.output.as_f32_slice().map_err(error)?;
             let valid = &result[..count * r.n];
@@ -1098,8 +1199,8 @@ impl ExecutionProvider for MixedPrecisionProvider {
             std::borrow::Cow::Owned(node) => self.host.prepare_static_constants(
                 &node,
                 v,
-                &flags[..flags.len().min(4)],
-                &values[..values.len().min(4)],
+                &flags[..flags.len().min(node.inputs().len())],
+                &values[..values.len().min(node.inputs().len())],
             ),
         }
     }
@@ -1114,18 +1215,18 @@ impl ExecutionProvider for MixedPrecisionProvider {
         d: &[DataType],
         l: &[TensorLayout],
     ) -> KernelMatch {
-        if n.domain() == nxrt_ir::RUNTIME_DOMAIN
-            && matches!(n.op_type.as_str(), residual::OP | norm::OP)
-        {
-            if n.inputs().len() != 5 || d.get(4) != Some(&DataType::Float32) {
-                return KernelMatch::unsupported("expected F32 SwiGLU residual at slot 4");
+        if let Some(count) = residual::projection_inputs(n) {
+            if d.get(count) != Some(&DataType::Float32) {
+                return KernelMatch::unsupported(
+                    "expected a Float32 residual or scale after the projection inputs",
+                );
             }
             return self.host.supports_op(
                 &residual::plain(n),
                 v,
-                &s[..s.len().min(4)],
-                &d[..4],
-                &l[..l.len().min(4)],
+                &s[..s.len().min(count)],
+                &d[..count],
+                &l[..l.len().min(count)],
             );
         }
         self.host.supports_op(n, v, s, d, l)
@@ -1146,6 +1247,8 @@ impl ExecutionProvider for MixedPrecisionProvider {
     fn custom_passes(&self) -> Vec<Box<dyn OptimizationPass>> {
         let mut passes = self.host.custom_passes();
         passes.push(Box::new(residual::Fuse {
+            linear: self.profile.linear_prefill,
+            packed: self.packed.clone(),
             direct_normalization: self.direct_normalization,
         }));
         passes
@@ -1154,7 +1257,8 @@ impl ExecutionProvider for MixedPrecisionProvider {
         let mut ids = self.host.claim_graph(g)?;
         let claimed: std::collections::HashSet<_> = ids.iter().copied().collect();
         for (id, node) in g.nodes().iter() {
-            if (candidate(g, node) || (self.packed.is_some() && packed::candidate(g, node)))
+            if (self.profile.candidate(g, node)
+                || (self.packed.is_some() && packed::candidate(g, node)))
                 && !claimed.contains(&id)
             {
                 ids.push(id);
@@ -1190,16 +1294,18 @@ impl ExecutionProvider for MixedPrecisionProvider {
                 }
                 return Ok(kernel);
             }
-            return self.host.get_kernel(req.node, shapes, v);
+            if !self.profile.linear_prefill {
+                return self.host.get_kernel(req.node, shapes, v);
+            }
         }
-        if candidate(req.graph, req.node) && req.inputs == req.node.inputs() {
-            let residual = matches!(req.node.op_type.as_str(), residual::OP | norm::OP);
+        if self.profile.candidate(req.graph, req.node) && req.inputs == req.node.inputs() {
+            let residual = residual::projection_inputs(req.node);
             let host = || -> Result<Box<dyn Kernel>> {
-                if residual {
+                if let Some(count) = residual {
                     let projection = self.host.get_kernel(
                         &residual::plain(req.node),
                         shapes
-                            .get(..4)
+                            .get(..count)
                             .ok_or_else(|| error("missing residual projection weight shapes"))?,
                         v,
                     )?;
@@ -1212,7 +1318,9 @@ impl ExecutionProvider for MixedPrecisionProvider {
             if let Some(region) = Region::parse(req.node, shapes)
                 && self.profile.select(&region)
             {
-                let banks = [retained(&req, 1)?, retained(&req, 2)?, retained(&req, 3)?];
+                let banks: Arc<[_]> = (1..=region.op.formats().len())
+                    .map(|slot| retained(&req, slot))
+                    .collect::<Result<_>>()?;
                 let key = BankKey::new(&region, &banks);
                 if let Some(plan) = &self.admission
                     && !plan.permits(req.node.id(), region.parameters() * 2, &key)?
@@ -1234,10 +1342,10 @@ impl ExecutionProvider for MixedPrecisionProvider {
                             .as_ref()
                             .and_then(|pool| pool.pairing.clone())
                             .filter(|_| {
-                                self.profile.min_rows.get() == 1 && self.profile.tile_rows.get() > 2
+                                self.profile.decode(&region) && self.profile.tile_rows.get() > 2
                             }),
                         tile: self.profile.tile_rows.get(),
-                        decode: self.profile.min_rows.get() == 1,
+                        decode: self.profile.decode(&region),
                         blockwise: self.blockwise,
                     };
                     let program = match &self.pool {
@@ -1261,7 +1369,7 @@ impl ExecutionProvider for MixedPrecisionProvider {
                         Some(shared.tile),
                     )? {
                         Some(norm) => Boundary::Normalized(norm),
-                        None if residual => Boundary::Residual,
+                        None if residual.is_some() => Boundary::Residual,
                         None => Boundary::Plain,
                     },
                     region,
@@ -1322,7 +1430,7 @@ impl ExecutionProvider for MixedPrecisionProvider {
     }
 }
 fn candidate(g: &Graph, n: &Node) -> bool {
-    if matches!(n.op_type.as_str(), residual::OP | norm::OP) {
+    if residual::projection_inputs(n) == Some(4) {
         return matches!(n.inputs(),[_,_,_,_,Some(skip)] if g.value(*skip).dtype()==DataType::Float32)
             && candidate(g, &residual::plain(n));
     }
@@ -1475,13 +1583,13 @@ mod tests {
         let region = Region::parse(&op, &shapes).unwrap();
         let pool = ProgramPool::default();
         let bind_at = |pool: &ProgramPool, node, v, tile, blockwise| {
-            let banks = std::array::from_fn(|_| nxrt_ir::TensorBytes::from(vec![v; 16]));
+            let banks: [_; 3] = std::array::from_fn(|_| nxrt_ir::TensorBytes::from(vec![v; 16]));
             let key = BankKey::new(&region, &banks);
             pool.bind(
                 nxrt_ir::NodeId(node),
                 &key,
                 SharedProgram {
-                    banks,
+                    banks: banks.into(),
                     programs: Default::default(),
                     pairing: None,
                     tile,
@@ -1510,7 +1618,7 @@ mod tests {
     fn cache_ignores_batch_size_but_separates_weights_and_geometry() {
         let (op, shapes) = fixture();
         let mut r = Region::parse(&op, &shapes).unwrap();
-        let banks = std::array::from_fn(|i| nxrt_ir::TensorBytes::from(vec![i as u8; 16]));
+        let banks: [_; 3] = std::array::from_fn(|i| nxrt_ir::TensorBytes::from(vec![i as u8; 16]));
         let key = BankKey::new(&r, &banks);
         r.rows = 1;
         assert!(key == BankKey::new(&r, &banks.clone()));
@@ -1520,7 +1628,13 @@ mod tests {
         r.k *= 2;
         assert!(key != BankKey::new(&r, &banks));
         r.k /= 2;
-        r.formats[0] = Format::Q8_0;
+        let Operation::SwiGlu {
+            ref mut formats, ..
+        } = r.op
+        else {
+            panic!()
+        };
+        formats[0] = Format::Q8_0;
         assert!(key != BankKey::new(&r, &banks));
     }
 
@@ -1547,7 +1661,7 @@ mod tests {
         }
         let bank = nxrt_ir::TensorBytes::from(bytes);
         let shared = Arc::new(SharedProgram {
-            banks: std::array::from_fn(|_| bank.clone()),
+            banks: vec![bank.clone(); 3].into(),
             programs: Default::default(),
             pairing: pair.then(|| Pairing {
                 active: Arc::default(),
@@ -1564,9 +1678,11 @@ mod tests {
             let region = Region {
                 rows,
                 k: K,
-                hidden: K,
                 n: K,
-                formats: [Format::Q4_0; 3],
+                op: Operation::SwiGlu {
+                    hidden: K,
+                    formats: [Format::Q4_0; 3],
+                },
             };
             let mut projection = Projection {
                 boundary: Boundary::Plain,
@@ -1666,6 +1782,89 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires Apple Neural Engine and IOSurface access"]
+    fn shared_linear_publishes_only_valid_rows() -> Result<()> {
+        const K: usize = 64;
+        const N: usize = 32;
+        // Rectangular matrix selects the second half of each input row.
+        let mut bytes = vec![0x88; N * 2 * 18];
+        for (j, block) in bytes.chunks_exact_mut(18).enumerate() {
+            block[..2].copy_from_slice(&f16::ONE.to_le_bytes());
+            if j % 2 == 1 {
+                let col = j / 2;
+                block[2 + col % 16] += if col < 16 { 1 } else { 16 };
+            }
+        }
+        let bank = nxrt_ir::TensorBytes::from(bytes);
+        for blockwise in [false, true] {
+            let shared = Arc::new(SharedProgram {
+                banks: Arc::new([bank.clone()]),
+                programs: Default::default(),
+                pairing: None,
+                tile: 128,
+                blockwise,
+                decode: false,
+            });
+            let counters = Arc::<Counters>::default();
+            for rows in [129, 32, 65] {
+                let mut kernel = Projection {
+                    boundary: Boundary::Plain,
+                    region: Region {
+                        rows,
+                        k: K,
+                        n: N,
+                        op: Operation::Linear(Format::Q4_0),
+                    },
+                    shared: shared.clone(),
+                    immutable: false,
+                    counters: counters.clone(),
+                };
+                let data: Vec<_> = (0..rows * K)
+                    .map(|i| ((i + rows) % 127) as f32 / 16. - 4.)
+                    .collect();
+                let shape = [rows, K];
+                let x = TensorView::new(
+                    ep::DevicePtr(data.as_ptr().cast()),
+                    DataType::Float32,
+                    &shape,
+                    &[64, 1],
+                    DeviceId::cpu(),
+                );
+                let w = TensorView::new(
+                    ep::DevicePtr(bank.as_ptr().cast()),
+                    DataType::Uint8,
+                    &[N, 2, 18],
+                    &[36, 18, 1],
+                    DeviceId::cpu(),
+                );
+                let mut out = vec![f32::NAN; rows * N + 2];
+                let shape_y = [rows, N];
+                let mut y = || {
+                    TensorMut::new(
+                        ep::DevicePtrMut(out.as_mut_ptr().cast()),
+                        DataType::Float32,
+                        &shape_y,
+                        &[32, 1],
+                        DeviceId::cpu(),
+                    )
+                    .with_byte_offset(4)
+                };
+                kernel.set_constant_inputs(&[false, false]);
+                assert!(kernel.execute(&[x, w], &mut [y()]).is_err());
+                kernel.set_constant_inputs(&[false, true]);
+                kernel.execute(&[x, w], &mut [y()])?;
+                assert!(out[0].is_nan() && out[rows * N + 1].is_nan());
+                for (x, y) in data.chunks_exact(K).zip(out[1..].chunks_exact(N)) {
+                    assert_eq!(&x[N..], y);
+                }
+            }
+            assert_eq!(counters.snapshot(), (1, 4, 226));
+            assert_eq!(counters.staged_bytes(), 226 * (K + N) * 4);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn placement_prices_the_procedure_used_for_the_last_tile() {
         assert_eq!(
             procedure_widths(128, true).collect::<Vec<_>>(),
@@ -1692,12 +1891,13 @@ mod tests {
         assert_eq!(executed_rows(182, 128, false), 192);
     }
 
-    fn profile() -> Profile {
+    pub(super) fn profile() -> Profile {
         Profile {
             tile_rows: std::num::NonZeroUsize::new(128).unwrap(),
             min_rows: std::num::NonZeroUsize::MIN,
             host_gflops: 500.,
             host_gemv_gflops: 60.,
+            linear_prefill: false,
             ane_gemv_gflops: 250.,
             ane_gflops: 5000.,
             dispatch_us: 160.,
