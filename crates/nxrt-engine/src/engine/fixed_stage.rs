@@ -79,7 +79,8 @@ fn slice(
         graph.add_input(edge);
     }
     let mut expected: HashSet<_> = state.iter().map(|(s, _)| s.as_str()).collect();
-    expected.extend(["position_ids", if tail { HIDDEN } else { "input_ids" }]);
+    // A stage may only contain state transitions independent of positions.
+    expected.insert(if tail { HIDDEN } else { "input_ids" });
     if tail {
         expected.extend(indices);
     }
@@ -90,7 +91,7 @@ fn slice(
             .as_deref()
             .context("unnamed stage input")?;
         ensure!(
-            expected.remove(name),
+            name == "position_ids" || expected.remove(name),
             "unexpected dependency {name} across residual cut"
         );
     }
@@ -123,17 +124,78 @@ pub struct FixedPipelineStage {
     session: InferenceSession,
     states: Vec<Option<(usize, Vec<Tensor>)>>,
     names: Vec<(String, String)>,
+    // These state pairs borrow the old tensor and publish a distinct output.
+    replacements: Vec<(String, String)>,
     shared: Option<Arc<PluginSharedTensorAllocator>>,
     alias_producers: Vec<nxrt_ir::NodeId>,
     cut: usize,
     tail: bool,
+    uses_positions: bool,
     indices: Option<String>,
     identity: [u8; 32],
     capacity: usize,
     scope: crate::ProcessorAllocationScope,
 }
 
+struct StagePort<'a> {
+    layer: usize,
+    port: &'a nxrt_metadata::DecoderStatePort,
+    alias: bool,
+}
+
+fn fixed_ports(groups: &[nxrt_metadata::DecoderStateGroup]) -> Result<Vec<StagePort<'_>>> {
+    use nxrt_metadata::{ShapeRecurrence, StateAliasing, StateUpdate};
+    let mut ports = Vec::new();
+    for group in groups {
+        ensure!(
+            matches!(group.update, Some(StateUpdate::Replace))
+                && group.aliasing != StateAliasing::Required,
+            "pipeline group '{}' must replace fixed state with optional or forbidden aliasing. Use whole-graph execution for {:?} / {:?}",
+            group.name,
+            group.update,
+            group.aliasing
+        );
+        for port in &group.ports {
+            ensure!(
+                port.recurrence == ShapeRecurrence::Invariant,
+                "pipeline state '{}' changes shape. Use a fixed layout or whole-graph execution",
+                port.input
+            );
+            let layer = port.layer.with_context(|| {
+                format!(
+                    "pipeline state '{}' needs a declared layer for partitioning",
+                    port.input
+                )
+            })?;
+            ports.push(StagePort {
+                layer,
+                port,
+                alias: crate::native_decode::fixed_kv_access(group, port, &StateUpdate::Replace)
+                    == Some(crate::native_decode::FixedKvAccess::MayAlias),
+            });
+        }
+    }
+    ensure!(
+        ports.iter().any(|p| p.alias),
+        "fixed pipeline requires aliasable cache ports. Use whole-graph execution"
+    );
+    Ok(ports)
+}
+
 impl PreparedModel {
+    /// Map fixed state inputs to their owning layers for prefix cost analysis.
+    /// A concrete cut still needs graph slicing and alias checks at compilation.
+    pub fn fixed_state_layers(&self) -> Result<std::collections::HashMap<String, usize>> {
+        let io = self
+            .import()
+            .and_then(|m| m.metadata.decoder_io())
+            .context("prepare a decoder with declared pipeline state")?;
+        Ok(fixed_ports(&io.state_groups)?
+            .into_iter()
+            .map(|p| (p.port.input.clone(), p.layer))
+            .collect())
+    }
+
     /// Number of importer-recorded residual boundaries, including the final
     /// block. Only strictly interior cuts can form a two-stage pipeline.
     /// Stage construction still validates the state ABI and graph slice.
@@ -185,19 +247,21 @@ impl PreparedModel {
         model.verify_sources_unchanged()?;
         let tail = plugin_suffix.is_some();
         let io = model.metadata.decoder_io().context("missing decoder ABI")?;
-        let [group] = io.state_groups.as_slice() else {
-            anyhow::bail!("pipeline requires one fixed KV group")
-        };
-        ensure!(
-            group.aliasing == nxrt_metadata::StateAliasing::Permitted,
-            "fixed pipeline needs aliasable state"
-        );
         let mut state = Vec::new();
-        for port in &group.ports {
-            if (port.layer.context("missing KV layer")? >= cut) == tail {
-                state.push((port.input.clone(), port.output.clone()));
+        let mut replacements = Vec::new();
+        for StagePort { layer, port, alias } in fixed_ports(&io.state_groups)? {
+            ensure!(
+                governed.is_some() || alias,
+                "state '{}' requires distinct output storage. Use an online fixed pipeline with caller-owned states",
+                port.input
+            );
+            if (layer >= cut) == tail {
+                let pairs = if alias { &mut state } else { &mut replacements };
+                pairs.push((port.input.clone(), port.output.clone()));
             }
         }
+        let aliases = state.len();
+        state.append(&mut replacements);
         let indices = io.logits_indices_input.clone().filter(|_| tail);
         let graph = slice(
             model.graph.clone(),
@@ -207,6 +271,7 @@ impl PreparedModel {
             indices.as_deref(),
             governed.is_some(),
         )?;
+        let replacements = state.split_off(aliases);
         let (resources, scope) = match governed {
             Some(pair) => pair,
             None => model.planning.exclusive_cpu_resources()?,
@@ -290,11 +355,16 @@ impl PreparedModel {
         };
         self.checkpoint(crate::ModelLoadPhase::PublishModel)?;
         Ok(FixedPipelineStage {
+            uses_positions: session
+                .inputs()
+                .iter()
+                .any(|port| port.name == "position_ids"),
             session,
             states: vec![],
             alias_producers,
             cut,
             names: state,
+            replacements,
             shared,
             tail,
             indices,
@@ -480,7 +550,10 @@ impl FixedPipelineStage {
         let positions =
             alloc.from_i64(&[1, rows], &(past as i64..end as i64).collect::<Vec<_>>())?;
         let last = alloc.from_i64(&[1], &[rows as i64 - 1])?;
-        let mut feeds = vec![("position_ids", &positions)];
+        let mut feeds = Vec::new();
+        if self.uses_positions {
+            feeds.push(("position_ids", &positions));
+        }
         if let Some(input) = input {
             feeds.push(("input_ids", input));
         }
@@ -550,6 +623,78 @@ mod tests {
     use nxrt_ir::{DataType, Node, NodeId};
 
     #[test]
+    fn fixed_stage_checks_each_state_group_before_partitioning() -> Result<()> {
+        use nxrt_metadata::{
+            DecoderStateGroup, DecoderStatePort, ShapeRecurrence, StateAliasing, StateKind,
+            StateUpdate,
+        };
+        let group = |name: &str, layer, aliasing| DecoderStateGroup {
+            name: name.into(),
+            kind: if aliasing == StateAliasing::Permitted {
+                StateKind::FullAttention
+            } else {
+                StateKind::Recurrent
+            },
+            update: Some(StateUpdate::Replace),
+            sequence_axis: None,
+            properties: None,
+            layout: "head_major_bnsh".into(),
+            aliasing,
+            reuse: Default::default(),
+            capabilities: Default::default(),
+            quantization: None,
+            ports: vec![DecoderStatePort {
+                input: name.into(),
+                output: format!("new_{name}"),
+                contract: Default::default(),
+                batch_axis: Some(0),
+                recurrence: ShapeRecurrence::Invariant,
+                maximum_extent: None,
+                role: (aliasing == StateAliasing::Permitted)
+                    .then_some(nxrt_metadata::StatePortRole::Key),
+                layer: Some(layer),
+                initializer: None,
+            }],
+        };
+        let mut groups = [
+            group("history", 2, StateAliasing::Forbidden),
+            group("cache", 0, StateAliasing::Permitted),
+            group("carry", 1, StateAliasing::Forbidden),
+        ];
+        let ports = fixed_ports(&groups)?;
+        assert_eq!(
+            ports.iter().map(|p| (p.layer, p.alias)).collect::<Vec<_>>(),
+            [(2, false), (0, true), (1, false)]
+        );
+        // Permission to alias does not prove that a recurrent port supports
+        // fixed-slot writes. Keep it on distinct input and output buffers.
+        groups[0].aliasing = StateAliasing::Permitted;
+        assert!(!fixed_ports(&groups)?[0].alias);
+        assert!(fixed_ports(&groups[..1]).is_err());
+        groups[0].aliasing = StateAliasing::Required;
+        assert!(fixed_ports(&groups).is_err());
+        groups[0].aliasing = StateAliasing::Forbidden;
+        groups[0].update = Some(StateUpdate::Append);
+        assert!(fixed_ports(&groups).is_err());
+        groups[0].update = Some(StateUpdate::Replace);
+        groups[0].ports[0].layer = None;
+        assert!(
+            fixed_ports(&groups)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("history")
+        );
+        groups[0].ports[0].layer = Some(2);
+        groups[0].ports[0].recurrence = ShapeRecurrence::Bounded {
+            axis: 1,
+            max: "limit".into(),
+        };
+        assert!(fixed_ports(&groups).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn fixed_stage_keeps_positions_local_and_rejects_a_skip_across_the_cut() -> Result<()> {
         let mut g = Graph::new();
         let [ids, pos, front, back, edge, a, b, logits] = [
@@ -573,7 +718,7 @@ mod tests {
             |x, y, z| g.insert_node(Node::new(NodeId(0), "Add", vec![Some(x), Some(y)], vec![z]));
         add(ids, pos, edge);
         add(edge, front, a);
-        add(pos, back, b);
+        let update = add(pos, back, b);
         let head = add(edge, b, logits);
         let prefix = slice(
             g.clone(),
@@ -599,6 +744,10 @@ mod tests {
         assert_eq!(tail.inputs(), &[pos, back, edge]);
         assert_eq!(tail.outputs(), &[logits, b]);
         assert!(tail.value(edge).producer().is_none());
+        // A replacement-only suffix can depend solely on the residual
+        // and its local state. It must not import the prefix positions.
+        g.replace_input(update, 0, Some(edge));
+        assert_eq!(suffix(g.clone())?.inputs(), &[back, edge]);
         g.push_input(head, Some(a));
         assert!(suffix(g).is_err());
         Ok(())

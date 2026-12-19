@@ -184,6 +184,12 @@ impl OnlinePipeline {
         }
     }
 
+    pub(crate) fn accepts_state_counts(&self, bound: usize, total: usize) -> bool {
+        let aliases = self.prefix.names.len() + self.suffix.names.len();
+        let separate = self.prefix.replacements.len() + self.suffix.replacements.len();
+        bound == aliases && total == aliases + separate
+    }
+
     pub(crate) fn begin(&mut self, rows: usize, last_logits: bool, eligible: bool) -> Invocation {
         self.group.begin(
             rows,
@@ -222,12 +228,17 @@ impl OnlinePipeline {
         }
         let residual = slot.as_mut().context("missing activation storage")?;
         let mut result: nxrt_session::DeviceBindingOutputs = outputs.iter().map(|_| None).collect();
+        // Route every borrowed output exactly once. The caller adopts all
+        // scratch buffers on success, including non-aliased prefix state.
+        let all_scratch_in_suffix = self.prefix.replacements.is_empty();
+        let mut bound_outputs = 0;
         for stage in [&mut self.prefix, &mut self.suffix] {
             let feeds: Vec<_> = inputs
                 .iter()
                 .copied()
                 .filter(|(name, _)| {
-                    *name == "position_ids"
+                    (*name == "position_ids" && stage.uses_positions)
+                        || stage.replacements.iter().any(|(input, _)| input == name)
                         || if stage.tail {
                             stage.indices.as_deref() == Some(*name)
                         } else {
@@ -248,11 +259,25 @@ impl OnlinePipeline {
                 aliases.len() == stage.names.len(),
                 "missing exclusive pipeline state"
             );
-            if stage.tail {
-                aliases.extend(scratch.iter_mut().map(|(_, name, dtype, shape, buf)| {
-                    ExternalTensorBinding::output(name, *dtype, shape, buf)
-                }));
-            }
+            aliases.extend(
+                scratch
+                    .iter_mut()
+                    .filter(|(_, name, ..)| {
+                        if all_scratch_in_suffix {
+                            stage.tail
+                        } else {
+                            stage
+                                .session
+                                .outputs()
+                                .iter()
+                                .any(|port| port.name == *name)
+                        }
+                    })
+                    .map(|(_, name, dtype, shape, buf)| {
+                        ExternalTensorBinding::output(name, *dtype, shape, buf)
+                    }),
+            );
+            bound_outputs += aliases.len() - stage.names.len();
             // Only a peer still computing the prefix can join this dispatch.
             let _credit = if !stage.tail && rows == 1 {
                 self.placement.active_decoders().map(|active| {
@@ -279,6 +304,11 @@ impl OnlinePipeline {
                 }
             }
         }
+        ensure!(
+            bound_outputs == scratch.len(),
+            "pipeline bound {bound_outputs} of {} shared outputs. Verify the stage output contracts or use whole-graph execution",
+            scratch.len()
+        );
         Ok(result)
     }
 }
