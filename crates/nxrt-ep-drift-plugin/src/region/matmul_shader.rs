@@ -108,7 +108,10 @@ macro_rules! ordered_tile {
 
 // A direct column would otherwise use a native FP32 matrix product.
 // Preserve its four-dot accumulation and the wide projection's eight-dot
-// order. Read one tile ahead so the next loads can overlap the shuffles.
+// order. The scalar uses all 32 lanes for distinct float4 dots.
+// Shift four into place per iteration so lane zero sees the original
+// sequence. Clamped lanes on the final load never reach the sum in lane
+// zero. The wide projection still reads one tile ahead.
 // The caller guarantees full tiles and four output channels per slice.
 pub(crate) fn ordered_router_body(router_slices: usize, flat: bool) -> String {
     let read_weight = if flat {
@@ -121,15 +124,14 @@ pub(crate) fn ordered_router_body(router_slices: usize, flat: bool) -> String {
     if (slice > {router_slices}) return;
     if (slice == {router_slices}) {{
       float sum = 0.0f;
-      int lane = part % 4;
-      int k = lane;
-      float4 weight = args.scalar_weights.Read(0, 0, k);
-      float4 x = args.x.Read(0, 0, k);
+      float dots = 0.0f;
       for (int first = 0; first < inner_slices; first += 4) {{
-        float v = dot(weight, x);
-        k = min(first + lane + 4, inner_slices - 1);
-        weight = args.scalar_weights.Read(0, 0, k);
-        x = args.x.Read(0, 0, k);
+        if ((first & 31) == 0) {{
+          int k = min(first + part, inner_slices - 1);
+          dots = dot(args.scalar_weights.Read(0, 0, k), args.x.Read(0, 0, k));
+        }}
+        float v = dots;
+        dots = ucl::SubGroupShuffleDown(dots, 4u);
         sum += v;
         sum += ucl::SubGroupShuffleDown(v, 1u);
         sum += ucl::SubGroupShuffleDown(v, 2u);

@@ -6225,18 +6225,21 @@ fn metal_v5_whole_graph_rms_rotary_and_scatter_pair() -> anyhow::Result<()> {
 
 #[test]
 fn swiglu_router_fuses_transposed_row_gate() -> anyhow::Result<()> {
-    check_swiglu_router(true, None)
+    check_swiglu_router(true, 1024, None)
 }
 
 #[test]
 fn swiglu_router_fuses_direct_column_gate() -> anyhow::Result<()> {
-    check_swiglu_router(false, None)
+    check_swiglu_router(false, 1024, None)?;
+    check_swiglu_router(false, 1056, None)
 }
 
-fn check_swiglu_router(transpose: bool, device: Option<Device>) -> anyhow::Result<()> {
+fn check_swiglu_router(
+    transpose: bool,
+    depth: usize,
+    device: Option<Device>,
+) -> anyhow::Result<()> {
     use nxrt_ir::{Attribute, DataType, Node, NodeId, RUNTIME_DOMAIN, static_shape};
-    // Fused Q8SwiGluRouter: Q8 SwiGLU ([16, 1024]) + FP32 router ([16, 1024]) + FP32 sigmoid gate ([1, 1024]).
-    let depth = 1024usize;
     let sw_cols = 16usize;
     let rt_cols = 16usize;
     let make_q8 = |cols: usize, seed: usize| {
@@ -6434,8 +6437,10 @@ fn check_swiglu_router(transpose: bool, device: Option<Device>) -> anyhow::Resul
 fn metal_v5_whole_graph_swiglu_router_and_rotary_pair() -> anyhow::Result<()> {
     use nxrt_ir::{Attribute, DataType, Node, NodeId, WeightRef, static_shape};
 
-    check_swiglu_router(true, Some(metal_device()?))?;
-    check_swiglu_router(false, Some(metal_device()?))?;
+    check_swiglu_router(true, 1024, Some(metal_device()?))?;
+    check_swiglu_router(false, 1024, Some(metal_device()?))?;
+    // One extra Q8 block leaves just eight active float4 lanes on the last load.
+    check_swiglu_router(false, 1056, Some(metal_device()?))?;
     let device = metal_device()?;
     let add_i64 = |g: &mut nxrt_ir::Graph, vals: &[i64]| {
         let id = g.create_value(DataType::Int64, static_shape([vals.len()]));
