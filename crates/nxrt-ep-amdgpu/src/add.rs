@@ -152,7 +152,7 @@ mod tests {
             Dim::Symbolic(SymbolId(1)),
             Dim::Static(19),
         ];
-        let layouts = [TensorLayout::contiguous(); 2];
+        let layouts = [TensorLayout::contiguous(), TensorLayout::contiguous()];
         let fp32 = [DataType::Float32; 2];
         assert!(check_inputs(&[shape.clone(), shape.clone()], &fp32, &layouts).is_ok());
         let mut unproven = shape.clone();
