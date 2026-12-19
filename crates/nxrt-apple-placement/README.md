@@ -66,6 +66,18 @@ exported plan through the server with the same catalog and verify client
 outputs separately. A shared weight budget can change the precise set
 of regions in a split as soon as a second model also uses the ANE.
 
+For faster offline search with `whole_reference=True`, set
+`plan["drift_search"]["prune_calibration"] = True`. The default measures
+every round. After a strict majority of `runs`, the lowest cost observed
+per schedule bounds its final median from below. The probe prices these
+bounds with the usual arrival weights and setup cost, assuming all
+latency checks pass. It can stop a trial that cannot enter the configured
+validation shortlist or meet the pipeline gain requirement. Look for
+`pruned_after_rounds`, `score_floor_ms` and `ceiling_ms` in the log.
+Pruned trials have no final median. Reference, weighted prompt and guard
+trials still run in full, as do uncut trials with split retries enabled.
+Use full calibration for reporting all candidate timings.
+
 To test a single split without enumerating combinations, use the same
 configuration with a smaller search budget.
 

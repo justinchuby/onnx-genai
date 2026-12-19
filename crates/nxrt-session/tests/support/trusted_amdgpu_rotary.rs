@@ -11,6 +11,128 @@ use super::*;
 
 const FREQUENCY: [f32; 3] = [1., 0.125, -0.5];
 
+#[test]
+#[ignore = "requires ROCm/HIPRTC and the AMD GPU plugin cdylib built in the same Cargo profile"]
+fn strict_symbolic_rocm_applies_rotary_embedding_to_resident_inputs()
+-> Result<(), Box<dyn std::error::Error>> {
+    let provider = symbolic_rocm()?;
+    for (interleaved, rotary_width, empty_slot) in [(0, 0, false), (1, 4, true)] {
+        let half = if rotary_width == 0 { 3 } else { 2 };
+        let mut graph = Graph::new();
+        graph.set_opset_import("", 29);
+        let batch = graph.intern_symbol("batch");
+        let sequence = graph.intern_symbol("sequence");
+        let shape = [Dim::Symbolic(batch), Dim::Symbolic(sequence)];
+        let activation = [shape[0], shape[1], 12.into()].to_vec();
+        let phase = [shape[0], shape[1], half.into()].to_vec();
+        let x = graph.create_named_value("x", DataType::Float32, activation.clone());
+        let cos = graph.create_named_value("cosine", DataType::Float32, phase.clone());
+        let sin = graph.create_named_value("sine", DataType::Float32, phase);
+        let y = graph.create_named_value("y", DataType::Float32, activation);
+        graph.set_inputs(vec![x, cos, sin]);
+        graph.set_outputs(vec![y]);
+        let mut node = Node::new(
+            NodeId(0),
+            "RotaryEmbedding",
+            vec![Some(x), Some(cos), Some(sin)],
+            vec![y],
+        );
+        node.attributes
+            .insert("num_heads".into(), Attribute::Int(2));
+        node.attributes
+            .insert("interleaved".into(), Attribute::Int(interleaved));
+        node.attributes
+            .insert("rotary_embedding_dim".into(), Attribute::Int(rotary_width));
+        let node = graph.insert_node(node);
+        let mut cpu = source(graph.clone())
+            .device(DevicePreference::Cpu)
+            .build()?;
+        if empty_slot {
+            graph.push_input(node, None);
+        }
+        let amd = source(graph).execution_provider(provider.clone()).build()?;
+        assert!(amd.execution_provider_fallback_report().is_none());
+        assert_eq!(amd.graph().num_nodes(), 1);
+        assert_eq!(
+            amd.graph().nodes().values().next().unwrap().op_type,
+            PLUGIN_FUSED_OP
+        );
+        let artifact = amd
+            .graph()
+            .nodes()
+            .values()
+            .next()
+            .unwrap()
+            .runtime_artifact::<PluginPartitionArtifact>()
+            .unwrap();
+        let compiled_source = artifact.shape_graph().nodes().values().next().unwrap();
+        assert_eq!(
+            compiled_source.inputs().len(),
+            if empty_slot { 4 } else { 3 }
+        );
+        if empty_slot {
+            assert_eq!(compiled_source.inputs()[3], None);
+        }
+        let readback =
+            provider.prepare_resident_invocation(&amd, &[PluginOutputDisposition::Host])?;
+        let resident =
+            provider.prepare_resident_invocation(&amd, &[PluginOutputDisposition::Resident])?;
+        for (b, s) in [(1, 1), (2, 17)] {
+            let x = Tensor::from_f32(
+                &[b, s, 12],
+                &(0..b * s * 12)
+                    .map(|i| (i as f32 * 0.07).sin())
+                    .collect::<Vec<_>>(),
+            )?;
+            let angle = (0..b * s * half)
+                .map(|i| i as f32 * 0.13)
+                .collect::<Vec<_>>();
+            let cos = Tensor::from_f32(
+                &[b, s, half],
+                &angle.iter().map(|x| x.cos()).collect::<Vec<_>>(),
+            )?;
+            let sin = Tensor::from_f32(
+                &[b, s, half],
+                &angle.iter().map(|x| x.sin()).collect::<Vec<_>>(),
+            )?;
+            let expected = cpu.run(&[("x", &x), ("cosine", &cos), ("sine", &sin)])?[0].to_vec_f32();
+            let symbols = HashMap::from([(batch, b), (sequence, s)]);
+            let operands = [&x, &cos, &sin]
+                .iter()
+                .enumerate()
+                .map(|(slot, tensor)| {
+                    resident.upload_input(slot, tensor.as_bytes(), Some(&symbols))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let inputs = || operands.iter().map(PluginDeviceInput::Resident).collect();
+            assert!(matches!(
+                resident.run(inputs(), Some(&symbols))?.as_slice(),
+                [PluginDeviceOutput::Resident(_)]
+            ));
+            let actual = readback.run(inputs(), Some(&symbols))?;
+            let [PluginDeviceOutput::Host(actual)] = actual.as_slice() else {
+                panic!("expected one explicit readback");
+            };
+            assert_eq!(actual.len(), expected.len() * size_of::<f32>());
+            for (lane, (x, y)) in actual
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .copied()
+                .map(f32::from_ne_bytes)
+                .zip(expected)
+                .enumerate()
+            {
+                assert!(
+                    (x - y).abs() <= 2e-6,
+                    "[B={b}, S={s}] interleaved={interleaved} rotary_width={rotary_width} lane {lane}: GPU {x} vs CPU {y}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 fn rotary_graph(axis: i64, axes_overridable: bool) -> (Graph, [SymbolId; 2]) {
     let mut graph = Graph::new();
     graph.set_opset_import("", 29);

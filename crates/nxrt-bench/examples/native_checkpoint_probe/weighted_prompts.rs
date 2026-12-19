@@ -240,7 +240,7 @@ impl Mix {
                 &mut sample.reference,
                 case,
                 SetupBasis::for_placement(placement, self.whole_setup_ms),
-                None,
+                Calibration::Full,
             );
             let (score, charge) = match result {
                 Err(e)
