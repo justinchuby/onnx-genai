@@ -73,6 +73,14 @@ impl Profile {
         }
     }
     fn candidate(self, g: &Graph, n: &Node) -> bool {
+        if n.op_type == norm::MULTI {
+            return self.linear_prefill
+                && residual::projection_inputs(n).is_some_and(|slot| {
+                    n.inputs()[slot].is_some_and(|id| {
+                        g.is_constant_initializer(id) && g.value(id).dtype() == DataType::Float32
+                    }) && multi::candidate(g, &residual::plain(n))
+                });
+        }
         if n.op_type == residual::LINEAR {
             return self.linear_prefill
                 && residual::projection_inputs(n) == Some(2)
@@ -989,6 +997,11 @@ impl Kernel for Projection {
             (Boundary::Residual, [args @ .., skip], [out]) => {
                 (args, Some(residual::skip(skip, out)?), None)
             }
+            (Boundary::Normalized(norm), [args @ .., scale], _)
+                if matches!(self.region.op, Operation::Multi(_)) =>
+            {
+                (args, None, Some((norm, *scale)))
+            }
             (Boundary::Normalized(norm), [x, _, _, _, scale], [out]) => (
                 &inputs[..4],
                 Some(residual::skip(x, out)?),
@@ -1212,11 +1225,12 @@ impl Kernel for Projection {
                 t.output_ns.fetch_add(output_ns, Ordering::Relaxed);
                 t.calls.fetch_add(1, Ordering::Relaxed);
             }
-            if normalization.is_none() {
-                self.counters.staged_bytes.fetch_add(
-                    (values + if skip.is_some() { 0 } else { count * r.n }) * 4,
-                    Ordering::Relaxed,
-                );
+            let staged_input = if normalization.is_none() { values } else { 0 };
+            let staged_output = if skip.is_none() { count * r.n } else { 0 };
+            if staged_input + staged_output > 0 {
+                self.counters
+                    .staged_bytes
+                    .fetch_add((staged_input + staged_output) * 4, Ordering::Relaxed);
             }
             self.counters.calls.fetch_add(1, Ordering::Relaxed);
             start += count;
@@ -1316,7 +1330,7 @@ impl ExecutionProvider for MixedPrecisionProvider {
     fn custom_passes(&self) -> Vec<Box<dyn OptimizationPass>> {
         let mut passes = self.host.custom_passes();
         passes.push(Box::new(residual::Fuse {
-            linear: self.profile.linear_prefill,
+            profile: self.profile,
             packed: self.packed.clone(),
             direct_normalization: self.direct_normalization,
         }));
@@ -1499,7 +1513,9 @@ impl ExecutionProvider for MixedPrecisionProvider {
     }
 }
 fn candidate(g: &Graph, n: &Node) -> bool {
-    if residual::projection_inputs(n) == Some(4) {
+    if matches!(n.op_type.as_str(), residual::OP | norm::OP)
+        && residual::projection_inputs(n) == Some(4)
+    {
         return matches!(n.inputs(),[_,_,_,_,Some(skip)] if g.value(*skip).dtype()==DataType::Float32)
             && candidate(g, &residual::plain(n));
     }

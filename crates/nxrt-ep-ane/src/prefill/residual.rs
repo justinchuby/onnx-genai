@@ -14,20 +14,27 @@ pub(super) fn projection_inputs(n: &Node) -> Option<usize> {
     let count = match n.op_type.as_str() {
         OP | norm::OP => 4,
         LINEAR => 2,
+        norm::MULTI => {
+            let count = n.inputs().len().checked_sub(1)?;
+            if !multi::supports_arity(count, n.outputs().len()) {
+                return None;
+            }
+            count
+        }
         _ => return None,
     };
     (n.inputs().len() == count + 1).then_some(count)
 }
 
 pub(super) struct Fuse {
-    pub linear: bool,
+    pub profile: Profile,
     pub packed: Option<PackedTarget>,
     pub direct_normalization: bool,
 }
 
 impl OptimizationPass for Fuse {
     fn name(&self) -> &str {
-        "FusePackedProjectionResidual"
+        "FusePackedProjectionBoundaries"
     }
 
     fn run(&self, g: &mut Graph, _: &PassContext) -> PassResult<()> {
@@ -44,12 +51,27 @@ impl OptimizationPass for Fuse {
             .iter()
             .filter_map(|(id, n)| {
                 ((n.op_type == "BlockQuantizedSwiGLU" && candidate(g, n))
-                    || (self.linear && packed::candidate(g, n)))
+                    || (self.profile.linear_prefill && packed::candidate(g, n))
+                    || (self.direct_normalization
+                        && self.profile.linear_prefill
+                        && multi::candidate(g, n)
+                        && self.profile.can_accelerate_group(g, n)))
                 .then_some(id)
             })
             .collect();
         for id in ids {
             let n = g.node(id);
+            if n.op_type == multi::OP {
+                if let Some((normalized, producer)) = norm::fold(g, n) {
+                    let old = n.inputs()[0];
+                    g.replace_node(id, normalized);
+                    g.remove_node(producer);
+                    if let Some(y) = old {
+                        g.gc_value_if_orphan(y);
+                    }
+                }
+                continue;
+            }
             let Some(y) = n.outputs()[0] else { continue };
             let [consumer] = g.consumers(y)[..] else {
                 continue;
@@ -122,13 +144,13 @@ pub(super) fn host_node(n: &Node) -> std::borrow::Cow<'_, Node> {
 
 pub(super) fn plain(n: &Node) -> Node {
     let mut node = n.clone();
-    if node.op_type == norm::OP {
+    if matches!(node.op_type.as_str(), norm::OP | norm::MULTI) {
         node.attributes.remove(norm::EPS);
     }
-    node.op_type = if n.op_type == LINEAR {
-        "BlockQuantizedMatMul"
-    } else {
-        "BlockQuantizedSwiGLU"
+    node.op_type = match n.op_type.as_str() {
+        LINEAR => "BlockQuantizedMatMul",
+        norm::MULTI => multi::OP,
+        _ => "BlockQuantizedSwiGLU",
     }
     .into();
     node.set_inputs(n.inputs()[..n.inputs().len() - 1].to_vec());
@@ -362,7 +384,10 @@ mod tests {
                     g.add_output(z);
                 }
                 Fuse {
-                    linear,
+                    profile: Profile {
+                        linear_prefill: linear,
+                        ..super::super::tests::profile()
+                    },
                     packed: None,
                     direct_normalization: true,
                 }

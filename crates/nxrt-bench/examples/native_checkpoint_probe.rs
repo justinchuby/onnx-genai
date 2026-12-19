@@ -896,6 +896,7 @@ fn run_probe() -> anyhow::Result<()> {
                 | "BlockQuantizedSwiGLU"
                 | "BlockQuantizedMatMulResidual"
                 | "BlockQuantizedSwiGLUResidual"
+                | "RmsNormalizedBlockQuantizedMultiMatMul"
                 | "RmsNormalizedBlockQuantizedSwiGLUResidual"
                 | "SoftmaxFirstRoutedMoE"
         ) {
