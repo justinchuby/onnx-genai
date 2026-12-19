@@ -181,12 +181,23 @@ of 32 within signed 32-bit range, fixed attention, positive decode steps
 and `split_probes`. Omit `ane_tile_candidates` for that model.
 
 By default the search measures at most one extra width per split variant.
-Set the optional positive `ane_tile_probes` to measure more widths when
+Set `ane_tile_probes` above one to measure more widths when
 dispatch count and padding alone are poor predictors of device throughput.
 Reserve that many extra candidates per variant in `max_candidates`, including
 the associated retries and prefix trials. For example, a whole reference,
 one eligible split and three extra widths need five slots without retries
 or prefix trials.
+
+For a budget that only fits the whole reference and one split, set
+`ane_tile_probes` to zero alongside `ane_tile_search_max`. The provider
+uses the token count measured by the whole reference to pick one width
+before opening the split. It only replaces the baseline when neither
+launch count nor padded work increases and at least one decreases.
+It prefers fewer launches and keeps the same width for all variants
+of the split. For example, 150 tokens at a baseline of 128 rows can use
+one 160-row launch instead of two launches totaling 160 rows. Inspect
+`tile_choice_model` for the decision. Admission and replay still apply,
+but the baseline width is not separately measured in this mode.
 
 The ANE provider finds aligned widths that trade fewer launches against
 less padding, preferring smaller widths on ties. For example, a 480-token

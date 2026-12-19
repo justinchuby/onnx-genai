@@ -66,6 +66,32 @@ fn best_width(groups: usize, first: usize, last: usize, full_tiles: usize) -> us
 }
 
 impl Profile {
+    /// Pick a single width before compiling the graph when there is no
+    /// budget for another trial. Only replace the baseline if launches and
+    /// executed rows are both no worse and at least one strictly improves.
+    /// Actual admission and measured latency still depend on the graph.
+    pub fn preferred_prefill_tile(
+        self,
+        rows: NonZeroUsize,
+        max_rows: NonZeroUsize,
+    ) -> Result<NonZeroUsize> {
+        let candidates = self.prefill_tile_candidates(rows, max_rows, NonZeroUsize::MIN)?;
+        let rows = rows.get();
+        let baseline = self.tile_rows.get();
+        let launches = rows.div_ceil(baseline);
+        let executed = executed_rows(rows, baseline, false);
+        // The frontier has one minimum-padding width per launch count.
+        // Visit the fewest launches first.
+        Ok(candidates
+            .into_iter()
+            .rev()
+            .find(|tile| {
+                rows.div_ceil(tile.get()) <= launches
+                    && executed_rows(rows, tile.get(), false) <= executed
+            })
+            .unwrap_or(self.tile_rows))
+    }
+
     /// Return aligned prefill widths that trade fewer launches against less
     /// padding. The caller re-estimates graph offers at each width before
     /// choosing which placements to measure under its residency budget.
@@ -297,6 +323,46 @@ mod tests {
                 .is_empty()
         );
         assert!(p.prefill_tile_candidates(nz(84), nz(255), nz(1)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn single_trial_tile_never_trades_launches_for_padding() -> Result<()> {
+        let nz = |n| NonZeroUsize::new(n).unwrap();
+        let mut p = super::super::tests::profile();
+        p.tile_rows = nz(128);
+        assert_eq!(p.preferred_prefill_tile(nz(150), nz(256))?, nz(128));
+        p.min_rows = nz(2);
+        assert_eq!(p.preferred_prefill_tile(nz(150), nz(256))?, nz(160));
+        // Two launches at 256 would process 512 rows. Three at 160
+        // cover the same 480 rows as four launches at the baseline.
+        assert_eq!(p.preferred_prefill_tile(nz(449), nz(256))?, nz(160));
+        p.tile_rows = nz(256);
+        assert_eq!(p.preferred_prefill_tile(nz(449), nz(160))?, nz(256));
+        assert_eq!(p.preferred_prefill_tile(nz(480), nz(288))?, nz(288));
+        assert!(p.preferred_prefill_tile(nz(150), nz(255)).is_err());
+        for baseline in [96, 128, 224, 320] {
+            p.tile_rows = nz(baseline);
+            for rows in (2usize..=1024).step_by(13) {
+                let cost = |tile| (rows.div_ceil(tile), executed_rows(rows, tile, false));
+                let (calls, work) = cost(baseline);
+                for cap in [96, 192, 288, 480] {
+                    let expected = (TILE_GROUP..=cap)
+                        .step_by(TILE_GROUP)
+                        .filter(|&tile| {
+                            let (n, padded) = cost(tile);
+                            n <= calls && padded <= work && (n, padded) != (calls, work)
+                        })
+                        .min_by_key(|&tile| cost(tile))
+                        .unwrap_or(baseline);
+                    assert_eq!(
+                        p.preferred_prefill_tile(nz(rows), nz(cap))?.get(),
+                        expected,
+                        "baseline={baseline} rows={rows} cap={cap}"
+                    );
+                }
+            }
+        }
         Ok(())
     }
 

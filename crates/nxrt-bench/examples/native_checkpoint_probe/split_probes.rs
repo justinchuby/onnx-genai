@@ -58,11 +58,8 @@ pub(super) fn reserve(
     for index in eligible(config, search) {
         let count = variants(config, search, whole, index)?.len();
         let model = &config.models[index];
-        let widths = 1usize.saturating_add(
-            model
-                .ane_tile_search_max
-                .map_or(0, |_| model.tile_probes().get()),
-        );
+        let widths =
+            1usize.saturating_add(model.ane_tile_search_max.map_or(0, |_| model.tile_probes()));
         // Retries and prefix probes are siblings. Neither spawns the other.
         let trials = 1usize.saturating_add(search.split_retries.map_or(0, NonZeroUsize::get));
         #[cfg(feature = "ane")]
@@ -207,10 +204,7 @@ pub(super) fn tile_candidates(
     }
     ranked.sort_by_key(|&(gain, width, _)| (std::cmp::Reverse(gain), width));
     let mut candidates = vec![];
-    for (gain, width, funded) in ranked
-        .into_iter()
-        .take(config.models[i].tile_probes().get())
-    {
+    for (gain, width, funded) in ranked.into_iter().take(config.models[i].tile_probes()) {
         println!(
             "{}",
             json!({"tile_probe_model":i, "tokens":entry.tokens,
@@ -263,7 +257,11 @@ impl<'a> Samples<'a> {
         Ok(())
     }
 
-    pub(super) fn propose(mut self, whole: &Placement) -> anyhow::Result<Vec<Placement>> {
+    pub(super) fn propose(
+        mut self,
+        whole: &Placement,
+        ready: &[Ready],
+    ) -> anyhow::Result<Vec<Placement>> {
         let config = self.config;
         let mut durations = vec![];
         let mut ranking = vec![];
@@ -297,7 +295,24 @@ impl<'a> Samples<'a> {
         ranking.sort_by(|a, b| b.1.total_cmp(&a.1));
         let mut plans = vec![];
         for &(index, _) in ranking.iter().take(self.limit.get()) {
-            plans.extend(variants(config, self.search, whole, index)?);
+            let mut alternatives = variants(config, self.search, whole, index)?;
+            let model = &config.models[index];
+            if let Some(cap) = model.ane_tile_search_max
+                && model.tile_probes() == 0
+            {
+                let rows = ready.get(index).and_then(|r| NonZeroUsize::new(r.tokens))
+                    .with_context(|| format!("model {index} needs a nonempty tokenized prompt for ANE tile selection. Check the whole reference"))?;
+                let width = model.profile(false).preferred_prefill_tile(rows, cap)?;
+                println!(
+                    "{}",
+                    json!({"tile_choice_model":index, "tokens":rows,
+                    "baseline_tile_rows":model.ane_tile_rows, "chosen_tile_rows":width})
+                );
+                for candidate in &mut alternatives {
+                    candidate.tile_rows.push((index, width));
+                }
+            }
+            plans.extend(alternatives);
         }
         println!(
             "{}",
