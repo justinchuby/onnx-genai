@@ -84,7 +84,7 @@ mod slot_batch;
 #[cfg(test)]
 mod state_binding_tests;
 mod state_bindings;
-pub(crate) use state_bindings::fixed_multi_slot_partition;
+pub(crate) use state_bindings::{FixedKvAccess, fixed_kv_access, fixed_multi_slot_partition};
 mod tiered_prefix;
 mod verify_traces;
 use hidden::NativeConditioningOutputs;

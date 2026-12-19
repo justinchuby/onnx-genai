@@ -3088,8 +3088,7 @@ impl NativeDecodeSession {
                 shared_pool.is_some()
                     && scoped_inputs.is_none()
                     && supplied_inputs.is_empty()
-                    && !bound.is_empty()
-                    && bound.len() == self.kv_inputs.len(),
+                    && pipeline.accepts_state_counts(bound.len(), self.kv_inputs.len()),
             )
         });
         let run_result: anyhow::Result<_> = {

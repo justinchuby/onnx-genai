@@ -5,6 +5,35 @@ use nxrt_metadata::{
     LiteralValue, ShapeRecurrence, StateAliasing, StateKind, StateUpdate, TensorDimension,
 };
 
+/// A permission to attempt an exclusive append. Each invocation must still
+/// prove the producer, positions, storage and ownership allow it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FixedKvAccess {
+    Separate,
+    MayAlias,
+}
+
+pub(crate) fn fixed_kv_access(
+    group: &nxrt_metadata::DecoderStateGroup,
+    port: &nxrt_metadata::DecoderStatePort,
+    update: &StateUpdate,
+) -> Option<FixedKvAccess> {
+    use nxrt_metadata::StatePortRole;
+    if group.kind != StateKind::FullAttention
+        || !matches!(port.role, Some(StatePortRole::Key | StatePortRole::Value))
+        || !matches!(update, StateUpdate::Replace)
+    {
+        return None;
+    }
+    Some(
+        if group.layout == "head_major_bnsh" && group.aliasing == StateAliasing::Permitted {
+            FixedKvAccess::MayAlias
+        } else {
+            FixedKvAccess::Separate
+        },
+    )
+}
+
 pub(super) struct NativeStateBindings(HashMap<String, NativeStateBinding>);
 pub(super) struct NativeStateBinding {
     // Resolve the inverse port map once. The append journal can retain an
@@ -693,22 +722,9 @@ impl NativeStateBindings {
                     _ => None,
                 }
             };
-            let fixed_kv = declared.is_some_and(|(group, port)| {
-                group.kind == StateKind::FullAttention
-                    && matches!(
-                        port.role,
-                        Some(
-                            nxrt_metadata::StatePortRole::Key | nxrt_metadata::StatePortRole::Value
-                        )
-                    )
-                    && matches!(update, StateUpdate::Replace)
-            });
+            let fixed_kv = declared.and_then(|(group, port)| fixed_kv_access(group, port, &update));
             let positions = io.and_then(|io| io.position_ids_input.as_deref());
-            let aliasable = fixed_kv
-                && declared.is_some_and(|(group, _)| {
-                    group.layout == "head_major_bnsh"
-                        && group.aliasing == nxrt_metadata::StateAliasing::Permitted
-                });
+            let aliasable = fixed_kv == Some(FixedKvAccess::MayAlias);
             let multi_slot_alias_producer = if aliasable {
                 positions.and_then(|positions| {
                     fixed_multi_slot_partition(session.graph(), input, output, positions)
@@ -732,7 +748,7 @@ impl NativeStateBindings {
                 });
             let verify_contract = positions
                 .filter(|_| {
-                    fixed_kv
+                    fixed_kv.is_some()
                         && matches!(meta.dtype, DataType::Float16 | DataType::Float8E4M3FN)
                         && declared.is_some_and(|(group, _)| {
                             nxrt_metadata::named_state_kv_layout(&group.layout)

@@ -1061,27 +1061,23 @@ fn serve(
         None
     };
     #[cfg(feature = "ane")]
-    let state_layers = engine
-        .as_ref()
-        .filter(|_| {
-            split
-                && (model.split_cut_probes.is_some()
-                    || matches!(replay, Replay::Guard(_) | Replay::Wait(..)))
-        })
-        .and_then(|engine| engine.metadata().decoder_io())
-        .and_then(|io| {
-            let [group] = io.state_groups.as_slice() else {
-                return None;
-            };
-            if group.aliasing != nxrt_metadata::StateAliasing::Permitted {
-                return None;
+    let state_layers = if split
+        && (model.split_cut_probes.is_some()
+            || matches!(replay, Replay::Guard(_) | Replay::Wait(..)))
+    {
+        match source.fixed_state_layers() {
+            Ok(layers) => Some(layers),
+            Err(error) => {
+                eprintln!(
+                    "{}: cannot infer pipeline state depths: {error:#}",
+                    model.path.display()
+                );
+                None
             }
-            group
-                .ports
-                .iter()
-                .map(|port| Some((port.input.clone(), port.layer?)))
-                .collect::<Option<std::collections::HashMap<_, _>>>()
-        });
+        }
+    } else {
+        None
+    };
     let mut host;
     let profile = model.profile(model.ane_decode && !split);
     let (native, prompt, counters, mut decode) =
