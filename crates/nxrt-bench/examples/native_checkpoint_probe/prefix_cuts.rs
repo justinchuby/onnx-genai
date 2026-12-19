@@ -1,11 +1,35 @@
 //! Propose bounded prefill trials from the optimized full prefill graph.
 use super::*;
 
+/// Each guard variant owns its own sequence. Never reuse observations
+/// across different widths, waits, encodings or peer placements.
+#[derive(Default)]
+pub(super) struct Refinements(Vec<(Placement, nxrt_scheduler::fleet::PrefixRefinement)>);
+
+impl Refinements {
+    pub fn observe(&mut self, measured: &Placement, feasible: bool) -> Option<Placement> {
+        let i = measured.decode_guard?;
+        let index = self.0.iter().position(|(p, _)| p == measured)?;
+        let (mut next, mut trials) = self.0.swap_remove(index);
+        let cut = trials.advance(feasible)?;
+        let (_, depth) = next.cuts.iter_mut().find(|(owner, _)| *owner == i)?;
+        *depth = cut;
+        println!(
+            "{}",
+            json!({"guard_cut_model":i,"measured_cut":measured.cut(i),
+            "feasible":feasible,"suggested_cuts":[cut]})
+        );
+        self.0.push((next.clone(), trials));
+        Some(next)
+    }
+}
+
 pub(super) fn proposals(
     config: &Config,
     placement: &Placement,
     ready: &[Ready],
     assigned: &Assigned,
+    refinements: Option<&mut Refinements>,
 ) -> anyhow::Result<Vec<Placement>> {
     use nxrt_scheduler::fleet::{PrefixCoverage, PrefixSearch, RegionCost};
     let Some(search) = &config.drift_search else {
@@ -59,7 +83,19 @@ pub(super) fn proposals(
                     })
                 })
                 .collect::<anyhow::Result<Vec<_>>>()?;
-            search.propose(regions)
+            if let Some(active) =
+                refinements.filter(|_| placement.decode_guard.is_some() && probes.get() > 1)
+            {
+                let trials = search.refine(regions);
+                if let Some(cut) = trials.current() {
+                    active.0.push((placement.with_cut(i, cut, true), trials));
+                    vec![cut]
+                } else {
+                    vec![]
+                }
+            } else {
+                search.propose(regions)
+            }
         } else {
             search.uniform(offers.collect::<anyhow::Result<Vec<_>>>()?)
         }

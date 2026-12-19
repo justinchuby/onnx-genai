@@ -2439,6 +2439,8 @@ fn run_budget(config: Config) -> anyhow::Result<()> {
     let mut primary_setup_ms = 0.;
     #[cfg(feature = "ane")]
     let mut weighted = weighted_prompts::Mix::new(&config);
+    #[cfg(feature = "ane")]
+    let mut refinements = prefix_cuts::Refinements::default();
     let mut joint = split_probes::joint_search(&config);
     loop {
         if pending.is_empty() {
@@ -2461,7 +2463,16 @@ fn run_budget(config: Config) -> anyhow::Result<()> {
                 smaller = admission.smaller;
                 pending.extend(split_probes::tile_candidates(&config, &drift, _ready)?);
                 #[cfg(feature = "ane")]
-                pending.extend(prefix_cuts::proposals(&config, &drift, _ready, assigned)?);
+                pending.extend(prefix_cuts::proposals(
+                    &config,
+                    &drift,
+                    _ready,
+                    assigned,
+                    weighted
+                        .as_ref()
+                        .is_some_and(|mix| mix.needs_alternate())
+                        .then_some(&mut refinements),
+                )?);
                 if let Some(i) = drift.decode_guard {
                     if assigned[i].is_empty() {
                         rejection = "no_funded_guard_regions";
@@ -2518,6 +2529,10 @@ fn run_budget(config: Config) -> anyhow::Result<()> {
                 Ok(score)
             },
         );
+        #[cfg(feature = "ane")]
+        if let Some(next) = refinements.observe(&drift, matches!(score, Ok(Some(_)))) {
+            pending.push_back(next);
+        }
         let score = match score {
             Ok(score) => score,
             Err(err) => {
@@ -3048,6 +3063,7 @@ mod tests {
                 &guard,
                 std::slice::from_ref(ready),
                 &vec![banks.to_vec()],
+                None,
             )
             .unwrap()
             .into_iter()
@@ -3067,6 +3083,64 @@ mod tests {
         full.residuals = 12;
         full.tokens = 1;
         assert!(suggest_cuts(&full, &banks, nz(2)).is_empty());
+    }
+
+    #[cfg(feature = "ane")]
+    #[test]
+    fn guard_refinement_is_local_to_each_variant_and_respects_reserved_trials() -> anyhow::Result<()>
+    {
+        let n = |v| NonZeroUsize::new(v).unwrap();
+        let mut config: Config = serde_json::from_value(json!({
+            "ane_weight_bytes":500,"setup_us_per_region":0,"runs":1,"models":[model(1)],
+            "drift_search":{"library":"test.dylib","eligible":[0],"max_sessions":1,
+                "decode_guard":0,"guard_cut_probes":3,"max_candidates":10}
+        }))?;
+        config.models[0].prefill_cuts = vec![n(2)];
+        let mut full = ready();
+        full.residuals = 12;
+        full.offer_depths = Some([1, 2, 4, 6, 9, 11].map(n).to_vec());
+        let bank = full.offers[0].clone();
+        full.offers = (0..6)
+            .map(|id| RegionEstimate {
+                node: nxrt_ir::NodeId(id),
+                ..bank.clone()
+            })
+            .collect();
+        let grant = vec![(0..5).map(|i| (i, n(100))).collect()];
+        let mut pending = prefix_cuts::Refinements::default();
+        let mut propose = |width| {
+            let p = Placement {
+                decode_guard: Some(0),
+                decode_only: vec![0],
+                tile_rows: vec![(0, n(width))],
+                ..Default::default()
+            };
+            prefix_cuts::proposals(
+                &config,
+                &p,
+                std::slice::from_ref(&full),
+                &grant,
+                Some(&mut pending),
+            )
+        };
+        let [a]: [Placement; 1] = propose(128)?.try_into().unwrap();
+        let [b]: [Placement; 1] = propose(256)?.try_into().unwrap();
+        // Depth 11 exceeds the grant. The explicit cut at 2 is already scheduled.
+        assert_eq!(a.cut(0), Some(n(9)));
+        let left = pending.observe(&a, true).unwrap();
+        let right = pending.observe(&b, true).unwrap();
+        assert_eq!(left.cut(0), Some(n(4)));
+        assert_eq!(right.cut(0), Some(n(4)));
+        assert!(pending.observe(&a, true).is_none());
+        let shallow = pending.observe(&left, true).unwrap();
+        let deep = pending.observe(&right, false).unwrap();
+        assert_eq!(shallow.cut(0), Some(n(1)));
+        assert_eq!(deep.cut(0), Some(n(6)));
+        assert_eq!(shallow.tile_rows, a.tile_rows);
+        assert_eq!(deep.tile_rows, b.tile_rows);
+        assert!(pending.observe(&shallow, false).is_none());
+        assert!(pending.observe(&deep, true).is_none());
+        Ok(())
     }
 
     #[cfg(feature = "ane")]
@@ -3809,7 +3883,7 @@ mod tests {
         inputs[1].residuals = 8;
         let assigned = vec![vec![], vec![(42, nz(100))]];
         let propose = |c: &Config, p: &Placement, r: &[Ready]| {
-            prefix_cuts::proposals(c, p, r, &assigned).unwrap()
+            prefix_cuts::proposals(c, p, r, &assigned, None).unwrap()
         };
         assert!(propose(&config, &whole, &inputs).is_empty());
         assert!(propose(&config, &split, &inputs).is_empty());
