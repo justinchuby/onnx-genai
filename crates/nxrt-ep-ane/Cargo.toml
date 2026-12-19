@@ -19,6 +19,7 @@ nxrt-memory-api.workspace = true
 nxrt-quantization.workspace = true
 half = { workspace = true, features = ["bytemuck"] }
 bytemuck = "1"
+objc2-foundation = { version = "0.3", default-features = false, features = ["NSError", "NSDictionary", "NSString", "NSValue"] }
 
 [target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dev-dependencies]
 nxrt-session.workspace = true

@@ -125,6 +125,11 @@ serializes access to the same bank. Use a separate provider per loaded model.
 Internal FP16 rounding
 can change the greedy token. Small batches and unsupported regions continue
 through the host provider. An admitted device failure propagates to the caller.
+`Counters::program_denials()` counts shared program compilation failures
+with the observed Apple Neural Engine resource signature (NSError domain
+`com.apple.appleneuralengine`, code 54, load stage 4, underlying status 5).
+These fields are private to macOS and can change. Missing or unfamiliar values
+remain unclassified. The EP never retries a partially executed forward.
 
 The optional packed target compares estimated single-row weight read time on
 the host and device, including dispatch and F32 boundary transfers. It compiles
@@ -1018,16 +1023,22 @@ to try up to three distinct placements in cost order if validation misses
 a latency limit or a weighted guard loses its measured advantage.
 Only placements that cleared calibration and the original
 pipeline margin qualify. A rejection logs `validation_rank` and
-`rejected_placement`. Execution errors and prediction mismatches during
-validation still stop the search. No plan is emitted if none passes.
+`rejected_placement`. A confirmed ANE program capacity denial also
+allows the next ranked candidate within this limit. Other execution errors
+and prediction mismatches during validation stop the search. No plan is
+emitted if none passes.
 
 `whole_reference` requires all models to be eligible for simultaneous
 whole Drift sessions within the search limits. It runs that candidate
 first, even if it later fails the latency filter. Other candidates
 whose greedy predictions differ are excluded with the model and first
-divergent step. Failures of the reference, errors executing any candidate
-and mismatches at final validation stop the probe. Without this option,
-the first candidate remains the reference and any mismatch stops search.
+divergent step. During calibration, a confirmed program capacity denial
+excludes the alternative with `rejected: ane_program_capacity` and the
+original failure in `reason`. Single-owner trials can use an already
+reserved `split_retries` slot. Failures of the reference, other execution
+errors and mismatches at final validation stop the probe. Without this
+option, the first candidate remains the reference and calibration stops on
+any mismatch or program denial.
 
 On M5 Ultra the 1.5B model led with 84 prompt tokens and 96 predictions.
 The 0.5B model had 379 prompt tokens and five predictions. Both candidates

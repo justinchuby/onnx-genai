@@ -174,8 +174,30 @@ impl DispatchTiming {
     }
 }
 
+// Only the observed native load failure identifies resource pressure.
+// Unknown statuses, missing metadata and compiler failures stay fatal.
+fn program_capacity_error(error: &ane::Error) -> bool {
+    use objc2_foundation::{NSNumber, NSString};
+    let ane::Error::Compilation { source, .. } = error else {
+        return false;
+    };
+    let ane::Error::Ane(ane::AneError::NSError(ns)) = source.as_ref() else {
+        return false;
+    };
+    let info = ns.userInfo();
+    let number = |key| {
+        info.objectForKey(&NSString::from_str(key))
+            .and_then(|value| value.downcast::<NSNumber>().ok())
+    };
+    ns.code() == 54
+        && ns.domain().to_string() == "com.apple.appleneuralengine"
+        && number("_ANEErrorLoadStage") == Some(NSNumber::numberWithInteger(4))
+        && number("_ANEErrorUnderlyingStatus") == Some(NSNumber::numberWithInteger(5))
+}
+
 #[derive(Default)]
 pub struct Counters {
+    program_denials: AtomicUsize,
     timing: std::sync::OnceLock<[DispatchTiming; 2]>,
     compiled: AtomicUsize,
     paired: AtomicUsize,
@@ -187,6 +209,12 @@ pub struct Counters {
     rows: AtomicUsize,
 }
 impl Counters {
+    /// Failed program loads attributed to ANE resource exhaustion. The
+    /// original forward error still propagates to the session owner.
+    pub fn program_denials(&self) -> usize {
+        self.program_denials.load(Ordering::Relaxed)
+    }
+
     /// Opt into wall-clock measurements. Excludes graph compilation and waiting for the bank lock.
     pub fn enable_timing(&self) {
         self.timing.get_or_init(Default::default);
@@ -496,6 +524,7 @@ impl Region {
         decode: bool,
         blockwise: bool,
         pair: bool,
+        counters: &Counters,
     ) -> Result<Vec<Program>> {
         let g = ane::Graph::new();
         let formats = self.op.formats();
@@ -625,8 +654,14 @@ impl Region {
             .map(|out| (out.as_slice(), [].as_slice()))
             .collect();
         let programs = g.compile_shared(&targets, None).map_err(|e| {
+            let action = if program_capacity_error(&e) {
+                counters.program_denials.fetch_add(1, Ordering::Relaxed);
+                "insufficient ANE program resources. Reduce resident regions or release competing programs and retry"
+            } else {
+                "check compiler support or disable mixed precision"
+            };
             error(format!(
-                "compile shared {:?} tile={tile} K={} N={}: {e}; check compiler support or disable mixed precision",
+                "compile shared {:?} tile={tile} K={} N={}: {e}; {action}",
                 self.op, self.k, self.n
             ))
         })?;
@@ -1171,6 +1206,7 @@ impl Kernel for Projection {
                 shared.decode,
                 shared.blockwise,
                 shared.pairing.is_some(),
+                &self.counters,
             )?);
             self.counters.compiled.fetch_add(1, Ordering::Relaxed);
         }
@@ -1676,6 +1712,51 @@ fn candidate(g: &Graph, n: &Node) -> bool {
 mod tests {
     use super::*;
     use nxrt_ir::{NodeId, ValueId};
+
+    #[test]
+    fn only_native_program_resource_denials_are_recoverable() {
+        use objc2_foundation::{NSDictionary, NSError, NSNumber, NSString};
+        let native = |domain: &str, code, stage, status| {
+            let stage = NSNumber::numberWithInteger(stage);
+            let status = NSNumber::numberWithInteger(status);
+            let info = NSDictionary::from_slices(
+                &[
+                    &*NSString::from_str("_ANEErrorLoadStage"),
+                    &*NSString::from_str("_ANEErrorUnderlyingStatus"),
+                ],
+                &[stage.as_ref(), status.as_ref()],
+            );
+            // SAFETY: keys are NSStrings and both NSNumber values are Objective-C objects.
+            let ns = unsafe {
+                NSError::errorWithDomain_code_userInfo(
+                    &NSString::from_str(domain),
+                    code,
+                    Some(&info),
+                )
+            };
+            ane::Error::Ane(ane::AneError::NSError(ns))
+        };
+        let compile = |cause| ane::Error::Compilation {
+            operations: "linear".into(),
+            source: Box::new(cause),
+        };
+        let domain = "com.apple.appleneuralengine";
+        assert!(program_capacity_error(&compile(native(domain, 54, 4, 5))));
+        assert!(!program_capacity_error(&native(domain, 54, 4, 5)));
+        for cause in [
+            native("other", 54, 4, 5),
+            native(domain, 55, 4, 5),
+            native(domain, 54, 3, 5),
+            native(domain, 54, 4, 6),
+            ane::Error::Ane(ane::AneError::NSError(NSError::new(
+                54,
+                &NSString::from_str(domain),
+            ))),
+            ane::Error::Metadata("no ANE resources"),
+        ] {
+            assert!(!program_capacity_error(&compile(cause)));
+        }
+    }
 
     fn fixture() -> (Node, Vec<Vec<usize>>) {
         let mut op = Node::new(
