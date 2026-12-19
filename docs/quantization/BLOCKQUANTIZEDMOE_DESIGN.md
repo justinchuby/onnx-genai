@@ -13,8 +13,9 @@ backward-compatibility layer — the old single-`format` attribute is removed.
 **Author:** Ripley (architect); mixed-projection revision by Sebastian (systems/perf)
 **Date:** 2026-07-18; revised 2026-08-27
 **Scope:** ABI, dispatch semantics, decode reuse, determinism, shape inference,
-CPU+CUDA staging plan. This op is P1 #6, the largest practical GLM blocker
-([GLM_READINESS_GAPS.md:259-268](../models/GLM_READINESS_GAPS.md#L259-L268)).
+CPU+CUDA staging plan. The
+[July GLM readiness audit](../archive/model-readiness/GLM_READINESS_GAPS.md#prioritized-remaining-work)
+records the original motivation for fused quantized experts.
 
 This note deliberately does **not** invent contracts. Where a detail is
 genuinely undefined it is deferred to
@@ -61,20 +62,14 @@ values and are already absolute file offsets.
 
 GLM's routed MoE tensors are dominated by codebook/IQ block formats
 (IQ1_M / IQ2_XXS / IQ3_XXS), which the affine-integer `QMoE` kernel **cannot
-represent**, while the portable float export evaluates **every** expert
-([GLM_READINESS_GAPS.md:261-263](../models/GLM_READINESS_GAPS.md#L261-L263)). This op
-fills exactly that gap: QMoE's expert structure, but with the native block
-formats already decoded by `BlockQuantizedMatMul`, plus **selected-expert
-dispatch** (evaluate only routed experts).
+represent**, while the original portable float export evaluated **every**
+expert. This operator supports the native block formats decoded by
+`BlockQuantizedMatMul` and evaluates only the selected experts.
 
-It is implemented on the CPU reference backend and native CUDA backend and is
-the sole boundary the lazy initializer/offload seam already recognizes
-([GLM_READINESS_GAPS.md:166](../models/GLM_READINESS_GAPS.md#L166),
-[weight.rs:94-104](../../crates/nxrt-ep-api/src/weight.rs#L94-L104)).
-Expert-indexed device residency remains the missing part of the ordered
-smoothness plan:
+CPU and native CUDA implement this operator. The original rollout used the
+operator boundary for lazy expert weight binding and tracked this sequence:
 `BlockQuantizedMoE → selected-token IndexShare DSA → liveness planner → MTP`
-([GLM_READINESS_GAPS.md:344-347](../models/GLM_READINESS_GAPS.md#L344-L347)).
+([July GLM audit](../archive/model-readiness/GLM_READINESS_GAPS.md#shortest-verified-path)).
 
 Three existing contracts are the load-bearing precedents this ABI mirrors:
 
@@ -127,9 +122,8 @@ itself, not a stylistic choice.
 
 Ordering mirrors QMoE positions 0/1/2/(bias)/(down)/(bias)/(gate)/(bias) so a
 graph author can transcode a QMoE node by swapping weight tensors and dropping
-scales. `packed_*` tensors are `uint8`; all float tensors are `float32`
-(f32 is the shortest native profile,
-[GLM_READINESS_GAPS.md:172-174](../models/GLM_READINESS_GAPS.md#L172-L174)).
+scales. `packed_*` tensors are `uint8`; all float tensors in this profile are
+`float32`.
 
 | Idx | Name | Type | Req? | Shape | Mirrors QMoE |
 |---:|---|---|---|---|---|
@@ -379,8 +373,7 @@ Bit-reproducible CPU-side and CPU↔CUDA parity-testable. Rules:
    v1 inherits this verbatim; it must be documented in the schema so CUDA
    reproduces it.
 4. **CPU is the parity oracle.** Phase 1 CPU output is the golden reference;
-   CUDA must match it bitwise on the same inputs, following the QMoE staging
-   ([GLM_READINESS_GAPS.md:363-365](../models/GLM_READINESS_GAPS.md#L363-L365)). Decoders
+   CUDA must match it bitwise on the same inputs, following the QMoE staging. Decoders
    are already vendored byte-for-byte from a pinned llama.cpp commit, which
    anchors cross-backend agreement
    ([block_quantized_matmul.rs:44-49](../../crates/nxrt-ep-cpu/src/kernels/block_quantized_matmul.rs#L44-L49)).
@@ -416,8 +409,7 @@ and is intentionally avoided (the `GatherBlockQuantized` lesson,
 
 ## 6. CPU + CUDA kernel plan (high level, no kernel code)
 
-Staged exactly like QMoE Phase 1/2
-([GLM_READINESS_GAPS.md:344-347,363-365](../models/GLM_READINESS_GAPS.md#L344-L347)):
+The original rollout uses the same reference-first sequence as QMoE:
 
 **Phase 1 — CPU reference (parity oracle).**
 - Register `BlockQuantizedMoEFactory` in the CPU kernel registry.

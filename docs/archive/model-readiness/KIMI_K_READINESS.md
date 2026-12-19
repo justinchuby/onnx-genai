@@ -1,5 +1,10 @@
 # Kimi K3 native-runtime readiness
 
+> **Archived July 2026 assessment.** This note predates the Rust GGUF frontend
+> for Kimi K3. For import coverage and the scope of the synthetic execution
+> fixtures, see [Mobius architecture coverage](../../genai/MOBIUS_ARCHITECTURE_COVERAGE.md).
+> Repository citations use the audit revision named below.
+
 **Audit point:** `main` at `c86cebc`, 2026-07-18
 
 **Release boundary:** Kimi K3 is available through Moonshot's API, but weights and
@@ -27,27 +32,27 @@ runtime snapshot is stale in two important ways:
 1. CUDA now has **GPU-native** standard `ai.onnx::Attention` and
    `ai.onnx::RotaryEmbedding`, registered at opset 23/24 and opset 23
    respectively
-   ([CUDA registry](../../crates/nxrt-ep-cuda/src/kernels/mod.rs#L416-L443)).
+   ([CUDA registry](https://github.com/justinchuby/nxrt/blob/c86cebc0deb42ec2f16497f7b448dc22a5e7bd04/crates/onnx-runtime-ep-cuda/src/kernels/mod.rs#L416-L443)).
    Bulk Q/K/V, masks, outputs, and RoPE tensors remain device-resident
-   ([standard attention](../../crates/nxrt-ep-cuda/src/kernels/standard_attention.rs#L27-L46),
-   [RoPE kernel](../../crates/nxrt-ep-cuda/src/kernels/rotary_embedding.rs#L43-L65)).
+   ([standard attention](https://github.com/justinchuby/nxrt/blob/c86cebc0deb42ec2f16497f7b448dc22a5e7bd04/crates/onnx-runtime-ep-cuda/src/kernels/standard_attention.rs#L27-L46),
+   [RoPE kernel](https://github.com/justinchuby/nxrt/blob/c86cebc0deb42ec2f16497f7b448dc22a5e7bd04/crates/onnx-runtime-ep-cuda/src/kernels/rotary_embedding.rs#L43-L65)).
    These landed in commits `7cefae9` and `4c9374b`, with correctness fixes in
    `53ef68c` and `74a891b`. Any older statement that these kernels are
    host-staged is superseded.
 2. CPU now registers the complete frozen
    `pkg.nxrt._private::CompressedSparseAttention` v1 reference plus
    `pkg.nxrt._private::SparseKvGather`; CUDA registers neither on this `main`
-   ([CPU registry](../../crates/nxrt-ep-cpu/src/kernels/mod.rs#L220-L231),
-   [CUDA covered ops](../../crates/nxrt-ep-cuda/src/kernels/mod.rs#L94-L178)).
+   ([CPU registry](https://github.com/justinchuby/nxrt/blob/c86cebc0deb42ec2f16497f7b448dc22a5e7bd04/crates/onnx-runtime-ep-cpu/src/kernels/mod.rs#L220-L231),
+   [CUDA covered ops](https://github.com/justinchuby/nxrt/blob/c86cebc0deb42ec2f16497f7b448dc22a5e7bd04/crates/onnx-runtime-ep-cuda/src/kernels/mod.rs#L94-L178)).
    A CUDA `SparseKvGather` port is in progress outside this audited tree; it must
    not be counted as landed. CUDA CSA has not started.
 
 The CPU CSA implementation is substantial—ratio-4 and ratio-128 state, carries,
 compressed records, FP8/FP4 cache formats, learned top-k, and shape inference
 exist
-([CSA header](../../crates/nxrt-ep-cpu/src/kernels/compressed_sparse_attention.rs#L1-L8),
-[CSA factory](../../crates/nxrt-ep-cpu/src/kernels/compressed_sparse_attention.rs#L149-L263),
-[shape registration](../../crates/nxrt-shape-inference/src/handlers/custom_ops.rs#L296-L313)).
+([CSA header](https://github.com/justinchuby/nxrt/blob/c86cebc0deb42ec2f16497f7b448dc22a5e7bd04/crates/onnx-runtime-ep-cpu/src/kernels/compressed_sparse_attention.rs#L1-L8),
+[CSA factory](https://github.com/justinchuby/nxrt/blob/c86cebc0deb42ec2f16497f7b448dc22a5e7bd04/crates/onnx-runtime-ep-cpu/src/kernels/compressed_sparse_attention.rs#L149-L263),
+[shape registration](https://github.com/justinchuby/nxrt/blob/c86cebc0deb42ec2f16497f7b448dc22a5e7bd04/crates/onnx-runtime-shape-inference/src/handlers/custom_ops.rs#L296-L313)).
 It remains **DeepSeek CSA**, not Kimi KDA or MLA.
 
 ## Kimi K3 architecture summary
@@ -71,19 +76,19 @@ fallback exist. `❌` means a new semantic/runtime boundary is required.
 
 | K3 need | Existing building block | Coverage | Exact assessment |
 |---|---|---:|---|
-| Ordinary dense/GQA attention | CPU and CUDA standard `Attention`; CPU/CUDA contrib `GroupQueryAttention` | ✅ | Recent CUDA standard Attention is GPU-native, but f32-only and uses conventional full K/V caches ([kernel constraints](../../crates/nxrt-ep-cuda/src/kernels/standard_attention.rs#L69-L75)). It is a correctness fallback for reconstructed K/V, not KDA or efficient MLA. |
+| Ordinary dense/GQA attention | CPU and CUDA standard `Attention`; CPU/CUDA contrib `GroupQueryAttention` | ✅ | Recent CUDA standard Attention is GPU-native, but f32-only and uses conventional full K/V caches ([kernel constraints](https://github.com/justinchuby/nxrt/blob/c86cebc0deb42ec2f16497f7b448dc22a5e7bd04/crates/onnx-runtime-ep-cuda/src/kernels/standard_attention.rs#L69-L75)). It is a correctness fallback for reconstructed K/V, not KDA or efficient MLA. |
 | RoPE for a global-attention fallback | CPU and CUDA `RotaryEmbedding` | ◐ | Both support partial rotary dimensions and precomputed cos/sin tables. CUDA is GPU-native but f32-only. Reuse is likely once K3's exact RoPE tables/interleaving are known; the frequency law is not known today. |
-| Efficient MLA latent cache | `attention.type: multi_latent` metadata vocabulary; MatMul/RoPE/Attention decomposition | ❌ | **There is no native MLA operator or MLA cache adapter.** The metadata value is descriptive only ([schema](../../crates/nxrt-metadata/src/schema.rs#L225-L263)). Expanded K/V through standard Attention is possible but forfeits MLA's cache benefit. |
+| Efficient MLA latent cache | `attention.type: multi_latent` metadata vocabulary; MatMul/RoPE/Attention decomposition | ❌ | **There is no native MLA operator or MLA cache adapter.** The metadata value is descriptive only ([schema](https://github.com/justinchuby/nxrt/blob/c86cebc0deb42ec2f16497f7b448dc22a5e7bd04/crates/onnx-genai-metadata/src/schema.rs#L225-L263)). Expanded K/V through standard Attention is possible but forfeits MLA's cache benefit. |
 | Gated MLA | Standard linear, normalization, RoPE, Attention pieces | ❌ | Gate math may decompose into graph ops, but learned low-rank latent state, decoupled RoPE cache, and gate-bearing fused execution are absent. Exact K3 semantics are unpublished. |
 | KDA recurrent attention | CPU CSA state machinery; generic graph I/O | ❌ | CSA is temporal compression plus sparse selection at fixed ratios 4/128. KDA is a gated delta-rule recurrent matrix update with different equations and state. Reuse CSA's versioned-op, shape, state/checkpoint, and golden-test patterns—not its operator or kernel. |
 | KDA prefix cache / rollback | Paged KV checkpoints; CSA compressed-state/carry precedent | ❌ | Current engine state is token K/V-centric. KDA needs typed recurrent and convolution state, prefix import/composition rules, capacity accounting, and speculative rollback. Moonshot explicitly says conventional prefix caching needs a KDA-specific implementation. |
 | AttnRes | MatMul/RMSNorm/Softmax and generic SSA values | ◐ | A portable decomposition is plausible. New work is activation-lifetime planning and retaining block representations across depth; a fused op is optional until profiling. Do not map AttnRes to KV pages. |
-| 896-expert, top-16 sparse routing | CPU `MoE`/`QMoE`; CUDA `QMoE` grouping/GEMM | ◐ | Dynamic expert count/top-k and selected-route grouping are reusable. Stable LatentMoE's router and any inference-visible quantile rule must be verified. Current QMoE accepts only affine integer `quant_type="int"` ([CPU](../../crates/nxrt-ep-cpu/src/kernels/qmoe.rs#L79-L89), [CUDA](../../crates/nxrt-ep-cuda/src/kernels/qmoe.rs#L709-L723)). |
+| 896-expert, top-16 sparse routing | CPU `MoE`/`QMoE`; CUDA `QMoE` grouping/GEMM | ◐ | Dynamic expert count/top-k and selected-route grouping are reusable. Stable LatentMoE's router and any inference-visible quantile rule must be verified. Current QMoE accepts only affine integer `quant_type="int"` ([CPU](https://github.com/justinchuby/nxrt/blob/c86cebc0deb42ec2f16497f7b448dc22a5e7bd04/crates/onnx-runtime-ep-cpu/src/kernels/qmoe.rs#L79-L89), [CUDA](https://github.com/justinchuby/nxrt/blob/c86cebc0deb42ec2f16497f7b448dc22a5e7bd04/crates/onnx-runtime-ep-cuda/src/kernels/qmoe.rs#L709-L723)). |
 | MXFP4 dense weights | CPU/CUDA `pkg.nxrt._private::BlockQuantizedMatMul` | ◐ | Both backends decode the repository's OCP/llama-style MXFP4 blocks. This is reusable only after byte-level proof that Moonshot's checkpoint packing matches, or after an explicit conversion. CUDA currently consumes f32 activations/outputs, not MXFP8. |
-| MXFP4/MXFP8 routed experts | Proposed `pkg.nxrt._private::BlockQuantizedMoE`; QMoE route grouping; block decoders | ❌ | `BlockQuantizedMoE` is design-only and unregistered. The lazy-weight seam recognizes its name but can bind/materialize only whole weights, not selected expert slices ([design](../quantization/BLOCKQUANTIZEDMOE_DESIGN.md), [weight seam](../../crates/nxrt-ep-api/src/weight.rs#L94-L105), [binder](../../crates/nxrt-ep-api/src/weight.rs#L205-L243)). K3 also needs an exact MXFP8 activation contract. |
+| MXFP4/MXFP8 routed experts | Proposed `pkg.nxrt._private::BlockQuantizedMoE`; QMoE route grouping; block decoders | ❌ | `BlockQuantizedMoE` is design-only and unregistered. The lazy-weight seam recognizes its name but can bind/materialize only whole weights, not selected expert slices ([design](https://github.com/justinchuby/nxrt/blob/c86cebc0deb42ec2f16497f7b448dc22a5e7bd04/docs/BLOCKQUANTIZEDMOE_DESIGN.md), [weight seam](https://github.com/justinchuby/nxrt/blob/c86cebc0deb42ec2f16497f7b448dc22a5e7bd04/crates/onnx-runtime-ep-api/src/weight.rs#L94-L105), [binder](https://github.com/justinchuby/nxrt/blob/c86cebc0deb42ec2f16497f7b448dc22a5e7bd04/crates/onnx-runtime-ep-api/src/weight.rs#L205-L243)). K3 also needs an exact MXFP8 activation contract. |
 | Expert weight paging | External mmap, `WeightHandle`, lazy-boundary negotiation | ◐ | Host materialization fallback exists; live device paging and per-expert leases do not. A 2.8T model cannot treat whole-weight materialization as the production path. |
 | Multi-device expert parallelism | `MOE_EXPERT_PARALLELISM.md` design | ❌ | No `MoeDispatch`/`MoeGather`, NCCL all-to-all, per-node placement, or distributed KDA/MLA state is implemented. This is required for practical deployment, independently of single-device kernel correctness. |
-| MTP/speculation, if K3 publishes it | Generic speculative loop and `MtpProposer` | ◐ / conditional | The reusable draft/verify/accept loop exists, but metadata still marks MTP unsupported and the proposer is rebuilt each iteration ([parser](../../crates/nxrt-metadata/src/parser.rs#L70-L90), [loop](../../crates/nxrt-engine/src/speculative.rs#L965-L980)). Do not make K3 readiness depend on this without an artifact. |
+| MTP/speculation, if K3 publishes it | Generic speculative loop and `MtpProposer` | ◐ / conditional | The reusable draft/verify/accept loop exists, but metadata still marks MTP unsupported and the proposer is rebuilt each iteration ([parser](https://github.com/justinchuby/nxrt/blob/c86cebc0deb42ec2f16497f7b448dc22a5e7bd04/crates/onnx-genai-metadata/src/parser.rs#L70-L90), [loop](https://github.com/justinchuby/nxrt/blob/c86cebc0deb42ec2f16497f7b448dc22a5e7bd04/crates/onnx-genai-engine/src/speculative.rs#L965-L980)). Do not make K3 readiness depend on this without an artifact. |
 | Native vision front end | Existing generic ONNX graph/runtime arithmetic | ❌ / unknown | K3 verifies native image/video understanding, but no encoder, projector, tiling, positional, or package contract is public. Audit the released graph instead of guessing from Kimi-VL. |
 
 ### Building-block verdict
@@ -155,7 +160,7 @@ The single-EP executor cannot practically host 2.8T parameters. Implement
 per-node/per-region placement, expert ownership, GPU-native dispatch/combine
 collectives, shared-expert policy, and distributed attention state. The existing
 session-per-GPU document is a design baseline, not implementation evidence
-([MOE_EXPERT_PARALLELISM.md](../quantization/MOE_EXPERT_PARALLELISM.md)).
+([MOE_EXPERT_PARALLELISM.md](https://github.com/justinchuby/nxrt/blob/c86cebc0deb42ec2f16497f7b448dc22a5e7bd04/docs/MOE_EXPERT_PARALLELISM.md)).
 
 ### P1 — AttnRes activation residency and optional fusion
 

@@ -128,12 +128,12 @@ Quantized formats and MoE: [`SUB4BIT_QUANT.md`](quantization/SUB4BIT_QUANT.md),
 [`PROJECTION_FUSION.md`](quantization/PROJECTION_FUSION.md).
 
 ### `models/`
-Per-model enablement status: [`DEEPSEEK_CSA_MTP_RUNTIME.md`](models/DEEPSEEK_CSA_MTP_RUNTIME.md),
+For GGUF import coverage, start with [Mobius architecture coverage](genai/MOBIUS_ARCHITECTURE_COVERAGE.md).
+Model-specific design and dated bring-up notes: [`DEEPSEEK_CSA_MTP_RUNTIME.md`](models/DEEPSEEK_CSA_MTP_RUNTIME.md),
 [`deepseek-native-status-2026-07-25.md`](models/deepseek-native-status-2026-07-25.md),
 [`glm-deepseek-enablement.md`](models/glm-deepseek-enablement.md),
-[`glm-native-status-2026-07-25.md`](models/glm-native-status-2026-07-25.md),
-[`GLM_READINESS_GAPS.md`](models/GLM_READINESS_GAPS.md),
-[`KIMI_K_READINESS.md`](models/KIMI_K_READINESS.md).
+and [`glm-native-status-2026-07-25.md`](models/glm-native-status-2026-07-25.md).
+The [archive](archive/README.md) holds earlier readiness audits.
 
 ### `performance/`
 Kernel and decode performance investigations:
