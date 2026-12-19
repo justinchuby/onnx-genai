@@ -58,8 +58,7 @@ impl OptimizationPass for Fuse {
                     || (self.profile.linear_prefill && packed::candidate(g, n))
                     || (self.direct_normalization
                         && self.profile.linear_prefill
-                        && multi::candidate(g, n)
-                        && self.profile.can_accelerate_group(g, n)))
+                        && multi::candidate(g, n)))
                 .then_some(id)
             })
             .collect();
@@ -81,10 +80,11 @@ impl OptimizationPass for Fuse {
                 let normalized = self
                     .direct_normalization
                     .then(|| norm::after(g, n, raw))
-                    .flatten()
-                    .filter(|_| self.profile.can_accelerate_group(g, n));
+                    .flatten();
                 let y = normalized.as_ref().map_or(raw, |(y, _)| *y);
-                if let Some((fused, consumer)) = with_residual(g, n, linear, y) {
+                if let Some((fused, consumer)) = with_residual(g, n, linear, y)
+                    && (normalized.is_none() || self.profile.can_accelerate_group(g, &fused))
+                {
                     g.set_node_outputs(consumer, vec![]);
                     g.remove_node(consumer);
                     if let Some((_, pattern)) = normalized {
@@ -100,9 +100,8 @@ impl OptimizationPass for Fuse {
             }
             let n = g.node(id);
             if self.direct_normalization
-                && (matches!(n.op_type.as_str(), OP | multi::OP)
-                    || self.profile.can_accelerate_group(g, n))
                 && let Some((normalized, producer)) = norm::fold(g, n)
+                && (n.op_type == OP || self.profile.can_accelerate_group(g, &normalized))
             {
                 let old = n.inputs()[0];
                 g.replace_node(id, normalized);

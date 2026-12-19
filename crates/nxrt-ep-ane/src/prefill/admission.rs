@@ -130,7 +130,7 @@ impl Profile {
 }
 
 impl Region {
-    fn from_graph(g: &Graph, node: &Node, rows: usize) -> Option<Self> {
+    pub(super) fn from_graph(g: &Graph, node: &Node, rows: usize) -> Option<Self> {
         let depth = usize::try_from(node.attr("K")?.as_int()?).ok()?;
         let mut shapes = vec![vec![rows, depth]];
         // Preserve optional bias positions in interleaved multi-projections.
@@ -165,7 +165,7 @@ impl Profile {
         else {
             return false;
         };
-        Region::from_graph(g, node, rows).is_some_and(|r| self.select(&r))
+        Region::from_graph(g, node, rows).is_some_and(|r| self.select(node, &r))
     }
 
     /// Keep accelerated projections visible when a larger host fusion would
@@ -193,9 +193,9 @@ impl Profile {
             let Some(mut region) = Region::from_graph(g, node, rows.get()) else {
                 continue;
             };
-            let prefill_saved_us = self.savings_us(&region);
+            let prefill_saved_us = self.savings_us(node, &region);
             region.rows = 1;
-            let decode_saved_us = self.savings_us(&region);
+            let decode_saved_us = self.savings_us(node, &region);
             if prefill_saved_us > 0. || decode_saved_us > 0. {
                 let weight_bytes = NonZeroUsize::new(region.parameters() * 2)
                     .ok_or_else(|| error("empty projection region in residency plan"))?;
