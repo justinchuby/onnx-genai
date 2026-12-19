@@ -13,6 +13,86 @@ pub struct RegionEstimate {
     pub decode_saved_us: f64,
 }
 
+/// Estimate for the same funded prefill regions at two tile widths.
+/// Excludes staging and host work, which are constant for this comparison.
+#[derive(Clone, Copy, Debug)]
+pub struct TileProposal {
+    pub tile_rows: NonZeroUsize,
+    pub baseline_compute_us: f64,
+    pub proposed_compute_us: f64,
+}
+
+impl TileProposal {
+    /// Validate the search limit before loading any weights.
+    pub fn validate_limit(max_rows: NonZeroUsize) -> Result<()> {
+        if max_rows.get() > i32::MAX as usize || !max_rows.get().is_multiple_of(TILE_GROUP) {
+            return Err(error(format!(
+                "invalid tile cap {max_rows}. Use a signed 32-bit multiple of {TILE_GROUP}"
+            )));
+        }
+        Ok(())
+    }
+}
+
+impl Profile {
+    /// Propose one aligned alternative for a prefill-only session. Re-run
+    /// admission and measure the result before changing the deployment.
+    pub fn suggest_prefill_tile(
+        self,
+        rows: NonZeroUsize,
+        max_rows: NonZeroUsize,
+        weight_bytes: impl IntoIterator<Item = NonZeroUsize>,
+    ) -> Result<Option<TileProposal>> {
+        self.validate()?;
+        let rows = rows.get();
+        TileProposal::validate_limit(max_rows)?;
+        if rows > i32::MAX as usize {
+            return Err(error(format!(
+                "invalid prefill rows {rows}. Use a signed 32-bit prompt length"
+            )));
+        }
+        if self.min_rows.get() == 1 || rows < self.min_rows.get() {
+            return Ok(None);
+        }
+        let (regions, bytes) = weight_bytes
+            .into_iter()
+            .fold((0usize, 0.), |(n, sum), b| (n + 1, sum + b.get() as f64));
+        if regions == 0 {
+            return Ok(None);
+        }
+        // Two FLOPs per parameter per row and two bytes per FP16 parameter.
+        let compute = |tile| {
+            self.dispatch_us * regions as f64 * rows.div_ceil(tile) as f64
+                + executed_rows(rows, tile, false) as f64 * bytes / (self.ane_gflops * 1000.)
+        };
+        let baseline_compute_us = compute(self.tile_rows.get());
+        let mut best = baseline_compute_us;
+        let mut proposal = None;
+        // Sample the narrowest aligned tile for each distinct launch count.
+        // Skip the rest of each quotient interval even for very large caps.
+        let groups = rows.div_ceil(TILE_GROUP);
+        let mut width = 1;
+        while width <= max_rows.get() / TILE_GROUP {
+            let tile = width * TILE_GROUP;
+            let cost = compute(tile);
+            if cost < best {
+                best = cost;
+                proposal = Some(TileProposal {
+                    tile_rows: NonZeroUsize::new(tile).unwrap(),
+                    baseline_compute_us,
+                    proposed_compute_us: cost,
+                });
+            }
+            let launches = groups.div_ceil(width);
+            if launches == 1 {
+                break;
+            }
+            width = (groups - 1) / (launches - 1) + 1;
+        }
+        Ok(proposal)
+    }
+}
+
 impl Region {
     fn from_graph(g: &Graph, node: &Node, rows: usize) -> Option<Self> {
         let depth = usize::try_from(node.attr("K")?.as_int()?).ok()?;
@@ -152,6 +232,28 @@ impl Admission {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn tile_proposals_trade_dispatches_against_padded_rows() -> Result<()> {
+        let nz = |n| NonZeroUsize::new(n).unwrap();
+        let mut p = super::super::tests::profile();
+        assert!(
+            p.suggest_prefill_tile(nz(449), nz(256), [nz(100)])?
+                .is_none()
+        );
+        p.min_rows = nz(2);
+        let suggest = |bytes| p.suggest_prefill_tile(nz(449), nz(256), [nz(bytes)]);
+        // 160 runs 480 rows in three launches, 256 runs 512 in two.
+        assert_eq!(suggest(100_000_000)?.unwrap().tile_rows, nz(160));
+        assert_eq!(suggest(1_000_000)?.unwrap().tile_rows, nz(256));
+        assert!(p.suggest_prefill_tile(nz(449), nz(256), [])?.is_none());
+        assert!(
+            p.suggest_prefill_tile(nz(84), nz(256), [nz(100)])?
+                .is_none()
+        );
+        assert!(p.suggest_prefill_tile(nz(84), nz(255), [nz(100)]).is_err());
+        Ok(())
+    }
+
     #[test]
     fn linear_offers_require_an_immutable_supported_bank_and_profitable_prefill() -> Result<()> {
         let mut g = Graph::new();

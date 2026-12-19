@@ -79,6 +79,21 @@ Explicit layer cuts and guards keep their own candidate slots. Use the
 default exhaustive mode for weighted guard prompts or to test multiple
 full splits together. A shortlist can miss a faster combination.
 
+To probe one additional tile width per shortlisted split variant, set
+`plan["models"][0]["ane_tile_search_max"] = 256` and increase
+`max_candidates` by one per such variant. Use a positive multiple of 32
+within signed 32-bit range, fixed attention, positive decode steps and
+`split_probes`. Omit `ane_tile_candidates` for that model.
+
+The ANE provider uses the funded FP16 bank sizes and prompt length to
+estimate dispatch and padded arithmetic time, excluding staging and host
+work. It samples the narrowest aligned width per launch count up to the
+cap. The configured baseline remains eligible even above that cap.
+Inspect `tile_probe_model` for strict estimated improvements. Empty
+assignments and ties add no trial. Each proposed width gets its own
+admission, workload measurement and prediction checks. The estimate
+does not predict end-to-end latency or guarantee an optimal tile.
+
 For deployments constrained by resident program count, set a positive
 `ane_max_regions` alongside `ane_weight_bytes` in the `--serve-plan` input.
 For example, `plan["ane_max_regions"] = 64` admits at most 64 regions

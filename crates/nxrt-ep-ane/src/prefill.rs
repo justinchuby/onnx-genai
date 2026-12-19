@@ -9,7 +9,7 @@ mod packed;
 mod pair;
 mod residual;
 use super::{error, probe};
-pub use admission::{Admission, RegionEstimate};
+pub use admission::{Admission, RegionEstimate, TileProposal};
 use half::f16;
 use nxrt_ep_api::{
     self as ep, ExecutionProvider, Kernel, KernelMatch, Result, TensorMut, TensorView, tensor::host,
@@ -792,15 +792,16 @@ fn retained(req: &ep::GraphKernelRequest<'_>, slot: usize) -> Result<nxrt_ir::Te
             ))),
     }
 }
+const TILE_GROUP: usize = 32;
+
 // Keep the largest procedure first: its IOSurfaces back all narrower views.
 // Rounding the quarter stride up can leave a spare procedure. Use it to
 // bisect the highest full interval, where a tail would otherwise run a
 // large tile. Retain all coarse widths and the four-procedure prefill cap.
 fn procedure_widths(tile: usize, decode: bool) -> impl Iterator<Item = usize> + Clone {
-    const GROUP: usize = 32;
     const LIMIT: usize = 4;
-    let stride = tile.div_ceil(LIMIT).next_multiple_of(GROUP);
-    let split = tile.div_ceil(stride) < LIMIT && stride > GROUP;
+    let stride = tile.div_ceil(LIMIT).next_multiple_of(TILE_GROUP);
+    let split = tile.div_ceil(stride) < LIMIT && stride > TILE_GROUP;
     let upper = tile / stride * stride;
     (0..tile)
         .step_by(stride)
@@ -808,7 +809,7 @@ fn procedure_widths(tile: usize, decode: bool) -> impl Iterator<Item = usize> + 
         .flat_map(move |base| {
             let end = (base + stride).min(tile);
             let extra =
-                (split && end == upper).then(|| base + (stride / 2).next_multiple_of(GROUP));
+                (split && end == upper).then(|| base + (stride / 2).next_multiple_of(TILE_GROUP));
             std::iter::once(end).chain(extra)
         })
         .chain((decode && tile > 1).then_some(1))
