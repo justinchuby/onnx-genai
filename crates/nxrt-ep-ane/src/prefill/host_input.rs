@@ -10,6 +10,7 @@ use std::alloc::Layout;
 pub(super) enum HostInput {
     Rms(Norm),
     Heads(heads::Heads),
+    Attention(context::Attention),
 }
 
 impl HostInput {
@@ -17,6 +18,7 @@ impl HostInput {
         matches!(
             self,
             Self::Heads(_)
+                | Self::Attention(_)
                 | Self::Rms(Norm {
                     kind: Kind::Linear,
                     ..
@@ -28,6 +30,7 @@ impl HostInput {
         match self {
             Self::Rms(n) => (n.rows, n.width),
             Self::Heads(h) => (h.rows, h.width),
+            Self::Attention(a) => (a.layout.rows, a.layout.width),
         }
     }
 
@@ -39,7 +42,7 @@ impl HostInput {
     ) -> Result<WorkspaceRequirement> {
         let rms = match self {
             Self::Rms(n) => n.requirement()?,
-            Self::Heads(_) => WorkspaceRequirement::NONE,
+            Self::Heads(_) | Self::Attention(_) => WorkspaceRequirement::NONE,
         };
         let bytes = usize::try_from(
             rms.capacity
@@ -84,6 +87,7 @@ impl HostInput {
         // with an optional bias. Keep view descriptors on the stack.
         const BANKS: usize = multi::MAX_BANKS;
         const PORTS: usize = 1 + 2 * BANKS;
+        let (inputs, extra) = context::split(inputs, matches!(self, Self::Attention(_)))?;
         let Some((trailing, args @ [x, ..])) = inputs.split_last() else {
             return Err(error(
                 "host projection requires an activation and a scale or residual",
@@ -130,6 +134,7 @@ impl HostInput {
                 tmp.ptr(),
                 ctx.for_workspace(Some(scratch)),
             )?,
+            Self::Attention(a) => a.run(x, extra, tmp.ptr())?,
             Self::Heads(layout) => {
                 layout.validate(x.shape)?;
                 // SAFETY: the bound scratch is disjoint, F32-aligned, and exactly

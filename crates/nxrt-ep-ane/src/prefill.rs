@@ -3,6 +3,7 @@
 mod admission;
 mod calibration;
 pub use calibration::ProjectionDecision;
+mod context;
 mod heads;
 mod host_input;
 use host_input::HostInput;
@@ -233,7 +234,8 @@ impl Counters {
         self.timing.get_or_init(Default::default);
     }
     /// Multi-row then single-row inputs. Each reports dispatch count, input
-    /// staging ns, synchronous evaluation ns, output publication ns.
+    /// preparation ns (including host work writing into the input surface),
+    /// synchronous evaluation ns, output publication ns.
     pub fn timings(&self) -> Option<[[u64; 4]; 2]> {
         self.timing
             .get()
@@ -1211,6 +1213,7 @@ enum Boundary {
     Plain,
     Residual,
     Heads(heads::Heads),
+    Attention(context::Attention),
     Normalized(norm::Norm),
 }
 struct Projection {
@@ -1248,6 +1251,14 @@ impl Kernel for Projection {
     ) -> Result<ep::WorkspacePreparation> {
         let req = match &self.boundary {
             Boundary::Normalized(norm) => norm.requirement()?,
+            Boundary::Attention(_) if self.region.rows > self.shared.tile => {
+                let tmp = norm::activation(self.region.rows, self.region.k)?;
+                ep::WorkspaceRequirement {
+                    capacity: ep::CapacityRange::exact(tmp.size() as u64),
+                    alignment: tmp.align(),
+                    ..ep::WorkspaceRequirement::NONE
+                }
+            }
             _ => ep::WorkspaceRequirement::NONE,
         };
         Ok(ep::WorkspacePreparation::Ready(
@@ -1261,11 +1272,15 @@ impl Kernel for Projection {
         ctx: ep::resources::KernelExecutionContext<'_>,
     ) -> Result<()> {
         let (inputs, post) = norm::split(self.post.as_ref(), inputs)?;
+        let (inputs, extra) =
+            context::split(inputs, matches!(self.boundary, Boundary::Attention(_)))?;
         let (inputs, skip, normalization) = match (&self.boundary, inputs, &*outputs) {
             (Boundary::Plain, _, _) => (inputs, None, None),
-            (Boundary::Residual | Boundary::Heads(_), [args @ .., skip], [out]) => {
-                (args, Some(residual::skip(skip, out)?), None)
-            }
+            (
+                Boundary::Residual | Boundary::Heads(_) | Boundary::Attention(_),
+                [args @ .., skip],
+                [out],
+            ) => (args, Some(residual::skip(skip, out)?), None),
             (Boundary::Normalized(norm), [args @ .., scale], _)
                 if norm.kind != norm::Kind::Residual =>
             {
@@ -1408,6 +1423,19 @@ impl Kernel for Projection {
             self.counters.rows.fetch_add(1, Ordering::Relaxed);
             return Ok(());
         }
+        let staged_attention = if let Boundary::Attention(a) = &self.boundary
+            && r.rows > shared.tile
+        {
+            let [dst] = ep::WorkspaceLayout::new([norm::activation(r.rows, r.k)?])?
+                .bind(ctx.workspace())?;
+            a.run(x, extra, dst.ptr())?;
+            // SAFETY: the prepared workspace is disjoint from the projection
+            // operands and attention initialized all rows. This boundary has
+            // no output normalization or other consumer of the workspace.
+            Some(unsafe { std::slice::from_raw_parts(dst.ptr().0.cast::<f32>(), r.rows * r.k) })
+        } else {
+            None
+        };
         let _surfaces = shared.lock_surfaces()?;
         let programs = guard
             .value
@@ -1436,9 +1464,20 @@ impl Kernel for Projection {
             let values = count * r.k;
             let input_begin = timing.map(|_| std::time::Instant::now());
             {
-                let src = host::contiguous_f32_slice(x)?;
+                let src = match staged_attention {
+                    Some(src) => src,
+                    None => host::contiguous_f32_slice(x)?,
+                };
                 let mut dst = p.input.as_f32_slice_mut().map_err(error)?;
-                if let Boundary::Heads(layout) = self.boundary {
+                if let Boundary::Attention(a) = &self.boundary
+                    && staged_attention.is_none()
+                {
+                    a.run(
+                        x,
+                        extra,
+                        ep::DevicePtrMut(dst[..values].as_mut_ptr().cast()),
+                    )?;
+                } else if let Boundary::Heads(layout) = self.boundary {
                     layout.write(src, start, &mut dst[..values])?;
                 } else if let Some((norm, scale)) = normalization {
                     let src = &src[start * r.k..start * r.k + values];
@@ -1517,7 +1556,9 @@ impl Kernel for Projection {
                 t.output_ns.fetch_add(output_ns, Ordering::Relaxed);
                 t.calls.fetch_add(1, Ordering::Relaxed);
             }
-            let staged_input = if normalization.is_none() { values } else { 0 };
+            let direct = normalization.is_some()
+                || (matches!(self.boundary, Boundary::Attention(_)) && staged_attention.is_none());
+            let staged_input = if direct { 0 } else { values };
             if staged_input + staged_output > 0 {
                 self.counters
                     .staged_bytes
@@ -1595,11 +1636,21 @@ impl ExecutionProvider for MixedPrecisionProvider {
         l: &[TensorLayout],
     ) -> KernelMatch {
         if let Some(count) = residual::projection_inputs(n) {
-            if d.get(count..n.inputs().len())
-                .is_none_or(|suffix| !suffix.iter().all(|t| *t == DataType::Float32))
-            {
+            if d.get(count..n.inputs().len()).is_none_or(|suffix| {
+                if n.attr(context::OPSET).is_some() {
+                    suffix
+                        != [
+                            DataType::Float32,
+                            DataType::Float32,
+                            DataType::Float32,
+                            DataType::Bool,
+                        ]
+                } else {
+                    !suffix.iter().all(|t| *t == DataType::Float32)
+                }
+            }) {
                 return KernelMatch::unsupported(
-                    "expected Float32 residual, scale or rotary caches after the projection inputs",
+                    "expected F32 projection auxiliaries and a final Bool mask for masked attention",
                 );
             }
             return self.host.supports_op(
@@ -1687,6 +1738,7 @@ impl ExecutionProvider for MixedPrecisionProvider {
         if self.profile.candidate(req.graph, req.node) && req.inputs == req.node.inputs() {
             let residual = residual::projection_inputs(req.node);
             let heads = heads::Heads::compile(req.node, shapes)?;
+            let attention = || context::Attention::compile(self.host.as_ref(), req.node, shapes);
             let host = || -> Result<Box<dyn Kernel>> {
                 if let Some(count) = residual {
                     let projection = self.host.get_kernel(
@@ -1696,7 +1748,9 @@ impl ExecutionProvider for MixedPrecisionProvider {
                             .ok_or_else(|| error("missing residual projection weight shapes"))?,
                         v,
                     )?;
-                    let transform = if let Some(layout) = heads {
+                    let transform = if req.node.attr(context::OPSET).is_some() {
+                        Some(HostInput::Attention(attention()?))
+                    } else if let Some(layout) = heads {
                         Some(HostInput::Heads(layout))
                     } else {
                         norm::Norm::compile(self.host.as_ref(), req.node, shapes, None)?
@@ -1772,6 +1826,9 @@ impl ExecutionProvider for MixedPrecisionProvider {
                         Some(shared.tile),
                     )? {
                         Some(norm) => Boundary::Normalized(norm),
+                        None if req.node.attr(context::OPSET).is_some() => {
+                            Boundary::Attention(attention()?)
+                        }
                         None if residual.is_some() => {
                             heads.map_or(Boundary::Residual, Boundary::Heads)
                         }

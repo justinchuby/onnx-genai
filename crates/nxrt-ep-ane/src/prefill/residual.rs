@@ -26,6 +26,13 @@ pub(super) fn projection_inputs(n: &Node) -> Option<usize> {
         _ => return None,
     };
     let post = n.attr(norm::POST).is_some();
+    if n.attr(context::OPSET).is_some() {
+        return (n.op_type == LINEAR
+            && !post
+            && n.attr(heads::HEADS).is_some()
+            && n.inputs().len() == 6)
+            .then_some(2);
+    }
     if post && !matches!(n.op_type.as_str(), OP | LINEAR | norm::OP) {
         return None;
     }
@@ -113,7 +120,7 @@ impl OptimizationPass for Fuse {
                 }
             }
             if self.direct_normalization && linear {
-                heads::fold(g, id, self.profile);
+                heads::fold(g, id, self.profile, post.is_none());
             }
             if g.node(id).op_type == norm::MULTI {
                 output_heads::fold(g, id);
@@ -198,6 +205,7 @@ pub(super) fn plain(n: &Node) -> Node {
     .into();
     node.attributes.remove(norm::POST);
     node.attributes.remove(heads::HEADS);
+    node.attributes.remove(context::OPSET);
     node.attributes.remove(output_heads::ATTR);
     node.attributes.remove(rotary::ATTR);
     let count = projection_inputs(n).expect("validated projection boundary");
@@ -272,6 +280,9 @@ pub(super) struct Host {
 }
 impl Host {
     fn args<'a, T>(&self, inputs: &'a [T]) -> &'a [T] {
+        if matches!(self.transform, Some(HostInput::Attention(_))) {
+            return &inputs[..inputs.len().min(2)];
+        }
         &inputs[..inputs
             .len()
             .saturating_sub(1 + self.layouts.cache_inputs() + usize::from(self.post.is_some()))]
@@ -424,6 +435,7 @@ impl Kernel for Host {
                     &self.layouts,
                 );
             }
+            Some(HostInput::Attention(_)) => inputs.get(2),
             _ => inputs.last(),
         };
         let (Some(residual), [out]) = (residual, outputs) else {

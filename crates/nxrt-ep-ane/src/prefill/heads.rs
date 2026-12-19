@@ -13,7 +13,7 @@ struct Pattern {
     k: i64,
 }
 
-fn private(g: &Graph, id: ValueId, op: &str) -> Option<NodeId> {
+pub(super) fn private(g: &Graph, id: ValueId, op: &str) -> Option<NodeId> {
     let producer = g.value(id).producer()?;
     let n = g.node(producer);
     (g.num_uses(id) == 1
@@ -80,7 +80,7 @@ fn pattern(g: &Graph, n: &Node) -> Option<Pattern> {
     })
 }
 
-pub(super) fn fold(g: &mut Graph, id: NodeId, profile: Profile) {
+pub(super) fn fold(g: &mut Graph, id: NodeId, profile: Profile, allow_attention: bool) {
     let Some(p) = pattern(g, g.node(id)) else {
         return;
     };
@@ -105,9 +105,16 @@ pub(super) fn fold(g: &mut Graph, id: NodeId, profile: Profile) {
                 .collect(),
         ))),
     );
-    g.replace_input(p.reshape, 0, Some(p.source));
+    let attention = allow_attention
+        .then(|| context::match_input(g, p.source, &mut fused))
+        .flatten();
+    g.replace_input(p.reshape, 0, Some(attention.map_or(p.source, |(_, q)| q)));
     g.replace_input(p.reshape, 1, Some(target));
     g.remove_node(p.transpose);
+    if let Some((id, _)) = attention {
+        g.remove_node(id);
+        g.gc_value_if_orphan(p.source);
+    }
     g.gc_value_if_orphan(p.shape);
     g.replace_node(id, fused);
 }
@@ -234,6 +241,9 @@ mod tests {
     #[derive(Clone, Copy, PartialEq)]
     enum Case {
         Private,
+        Masked,
+        VisibleContext,
+        Scaled,
         VisibleTranspose,
         SharedView,
         WrongPermutation,
@@ -246,6 +256,9 @@ mod tests {
         use Case::*;
         for case in [
             Private,
+            Masked,
+            VisibleContext,
+            Scaled,
             VisibleTranspose,
             SharedView,
             WrongPermutation,
@@ -257,7 +270,36 @@ mod tests {
             g.set_opset_import(nxrt_ir::RUNTIME_DOMAIN, 1);
             let x = g.create_value(DataType::Float32, static_shape([2, 4, 4, 8]));
             let skip = g.create_value(DataType::Float32, static_shape([2, 4, 32]));
-            g.add_input(x);
+            let mut source = x;
+            if matches!(case, Masked | VisibleContext | Scaled) {
+                let q = g.create_value(DataType::Float32, static_shape([2, 4, 4, 8]));
+                let k = g.create_value(DataType::Float32, static_shape([2, 2, 16, 8]));
+                let v = g.create_value(DataType::Float32, static_shape([2, 2, 16, 8]));
+                let m = g.create_value(DataType::Bool, static_shape([4, 16]));
+                for input in [q, k, v, m] {
+                    g.add_input(input);
+                }
+                let mut att = Node::new(
+                    NodeId(0),
+                    "Attention",
+                    vec![Some(q), Some(k), Some(v), Some(m)],
+                    vec![x],
+                );
+                att.attributes.insert("is_causal".into(), Attribute::Int(0));
+                if case == Scaled {
+                    att.attributes
+                        .insert("scale".into(), Attribute::Float(0.25));
+                }
+                g.insert_node(att);
+                if case == VisibleContext {
+                    g.add_output(x);
+                }
+                if case == Masked {
+                    source = q;
+                }
+            } else {
+                g.add_input(x);
+            }
             g.add_input(skip);
             let ordered = g.create_value(DataType::Float32, static_shape([2, 4, 4, 8]));
             let mut tr = Node::new(NodeId(0), "Transpose", vec![Some(x)], vec![ordered]);
@@ -346,7 +388,17 @@ mod tests {
             .run(&mut g, &PassContext::new())
             .unwrap();
             g.validate().unwrap();
-            let fused = case == Private;
+            let fused = matches!(case, Private | Masked | VisibleContext | Scaled);
+            assert_eq!(g.node(id).attr(context::OPSET).is_some(), case == Masked);
+            assert_eq!(
+                g.node(id).inputs().len(),
+                if case == Masked { 6 } else { 3 }
+            );
+            assert_eq!(
+                g.nodes().iter().any(|(_, n)| n.op_type == "Attention"),
+                matches!(case, VisibleContext | Scaled)
+            );
+            assert!(residual::plain(g.node(id)).attr(context::OPSET).is_none());
             assert_eq!(g.node(id).op_type, residual::LINEAR);
             assert_eq!(
                 g.node(id).attr(HEADS).and_then(Attribute::as_int),
@@ -354,7 +406,7 @@ mod tests {
             );
             assert_eq!(
                 g.node(reshape).inputs()[0],
-                Some(if fused { x } else { ordered })
+                Some(if fused { source } else { ordered })
             );
             assert_eq!(
                 g.nodes().iter().any(|(_, n)| n.op_type == "Transpose"),
