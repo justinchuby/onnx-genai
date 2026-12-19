@@ -87,7 +87,15 @@ pub struct SdpaConfig {
 pub trait AttnBias: Sync {
     fn at(&self, b: usize, head: usize, i: usize, j: usize) -> f32;
 
-    /// Apply one complete key row in place. Adapters may hoist broadcast
+    /// Upper bound on the visible key prefix across all rows and heads.
+    /// Every later position must receive negative infinity from this bias.
+    /// Callers may pass a shortened row to `add_row` when this is smaller
+    /// than the physical cache capacity.
+    fn key_prefix(&self, capacity: usize) -> usize {
+        capacity
+    }
+
+    /// Apply a key row starting at key zero. Adapters may hoist broadcast
     /// indexing and padding limits out of the inner score loop.
     #[cfg(any(target_os = "macos", target_os = "ios", test))]
     fn add_row(&self, b: usize, head: usize, i: usize, row: &mut [f32]) {
@@ -1557,6 +1565,32 @@ pub fn sdpa_f32_scalar(
     }
 }
 
+/// A masked score can still propagate NaNs through addition, and zero
+/// probability times a nonfinite value is NaN. Keep the original computation
+/// if the dot product or its scaling could overflow or an input is nonfinite.
+#[cfg(any(target_os = "macos", target_os = "ios", test))]
+fn finite_attention_products(t: &SdpaTensors, scale: f32) -> bool {
+    // Positive float bit patterns are ordered, including infinities and
+    // NaNs above the largest finite value. Integer max allows SIMD reduction.
+    let peak = |data: &[f32]| {
+        f32::from_bits(
+            data.iter()
+                .map(|x| x.to_bits() & 0x7fff_ffff)
+                .max()
+                .unwrap_or(0),
+        )
+    };
+    let q = peak(t.q) as f64;
+    let k = peak(t.k) as f64;
+    let scale = f64::from(scale.abs());
+    // Include unscaled operands and allow room for intermediate rounding.
+    scale.is_finite()
+        && q.is_finite()
+        && k.is_finite()
+        && q.max(1.) * k.max(1.) * scale.max(1.) * (t.head_size as f64) < f64::from(f32::MAX) / 2.
+        && peak(t.v).is_finite()
+}
+
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 fn sdpa_f32_accelerate(
     t: &SdpaTensors,
@@ -1619,6 +1653,21 @@ fn sdpa_f32_accelerate(
         ScaleMode::SplitSqrt(s) => s,
     };
 
+    // Keep the original K/V head strides. Only shrink the two matrix
+    // products and their intermediate score buffer.
+    let capacity = kv_seq;
+    // Only prefill can amortize the extra input scan across query rows.
+    let kv_seq = if q_seq > 1 && !cfg.causal && mask.is_identity() && cfg.softcap.is_none() {
+        let prefix = bias.key_prefix(capacity);
+        if prefix > 0 && prefix < capacity && finite_attention_products(t, alpha) {
+            prefix
+        } else {
+            capacity
+        }
+    } else {
+        capacity
+    };
+
     let tile_v = q_seq * v_head_size;
     let total_heads = batch * num_heads;
     let head_body = |bh: usize, y_tile: &mut [f32]| {
@@ -1627,8 +1676,8 @@ fn sdpa_f32_accelerate(
         let kv_n = n / heads_per_kv;
 
         let q_off = ((b * num_heads + n) * q_seq) * head_size;
-        let k_off = ((b * num_kv_heads + kv_n) * kv_seq) * head_size;
-        let v_off = ((b * num_kv_heads + kv_n) * kv_seq) * v_head_size;
+        let k_off = ((b * num_kv_heads + kv_n) * capacity) * head_size;
+        let v_off = ((b * num_kv_heads + kv_n) * capacity) * v_head_size;
         let q_tile = &q[q_off..q_off + q_seq * head_size];
         let k_tile = &k[k_off..k_off + kv_seq * head_size];
         let v_tile = &v[v_off..v_off + kv_seq * v_head_size];
@@ -1732,6 +1781,97 @@ fn sdpa_f32_accelerate(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn masked_suffix_requires_finite_products_and_values() {
+        let mut t = SdpaTensors {
+            q: &[1.],
+            k: &[2., 0.],
+            v: &[3., 0.],
+            batch: 1,
+            num_heads: 1,
+            num_kv_heads: 1,
+            q_seq: 1,
+            kv_seq: 2,
+            head_size: 1,
+            v_head_size: 1,
+        };
+        assert!(finite_attention_products(&t, 0.5));
+        assert!(!finite_attention_products(&t, f32::NAN));
+        assert!(!finite_attention_products(&t, f32::MAX));
+        t.v = &[3., f32::NEG_INFINITY];
+        assert!(!finite_attention_products(&t, 1.));
+        t.v = &[3., 0.];
+        t.k = &[2., f32::NAN];
+        assert!(!finite_attention_products(&t, 1.));
+        t.k = &[2., 0.];
+        t.q = &[f32::MAX];
+        assert!(!finite_attention_products(&t, 0.25));
+    }
+
+    #[cfg(all(any(target_os = "macos", target_os = "ios"), not(miri)))]
+    #[test]
+    fn accelerate_trims_both_products_without_shifting_grouped_cache_heads() {
+        struct Prefix(usize);
+        impl AttnBias for Prefix {
+            fn at(&self, _: usize, _: usize, i: usize, j: usize) -> f32 {
+                if i == 0 || j == 1 || j >= 3 {
+                    f32::NEG_INFINITY
+                } else {
+                    0.
+                }
+            }
+            fn key_prefix(&self, _: usize) -> usize {
+                3
+            }
+            fn add_row(&self, b: usize, h: usize, i: usize, row: &mut [f32]) {
+                assert_eq!(row.len(), self.0);
+                for (j, x) in row.iter_mut().enumerate() {
+                    *x += self.at(b, h, i, j);
+                }
+            }
+        }
+        let q = [0.25; 2 * 4 * 2 * 3];
+        let k = std::array::from_fn::<_, { 2 * 2 * 7 * 3 }, _>(|i| (i % 11) as f32);
+        let v = std::array::from_fn::<_, { 2 * 2 * 7 * 2 }, _>(|i| i as f32);
+        let mut t = SdpaTensors {
+            q: &q,
+            k: &k,
+            v: &v,
+            batch: 2,
+            num_heads: 4,
+            num_kv_heads: 2,
+            q_seq: 2,
+            kv_seq: 7,
+            head_size: 3,
+            v_head_size: 2,
+        };
+        let cfg = SdpaConfig {
+            scale: ScaleMode::PostDot(0.5),
+            softcap: None,
+            causal: false,
+            past_seq: 0,
+            causal_fill: f32::NEG_INFINITY,
+        };
+        let mut actual = [0.; 32];
+        let mut expected = [0.; 32];
+        sdpa_f32_scalar(&t, &cfg, &Prefix(7), &NoMask, &mut expected, None);
+        sdpa_f32_accelerate(&t, &cfg, &Prefix(3), &NoMask, &mut actual);
+        for (a, e) in actual.iter().zip(expected) {
+            assert!((a - e).abs() < 1e-5, "{a} vs {e}");
+        }
+        // A single query must retain the original decode path.
+        t.q_seq = 1;
+        t.q = &q[..24];
+        sdpa_f32_accelerate(&t, &cfg, &Prefix(7), &NoMask, &mut actual[..16]);
+        t.q_seq = 2;
+        t.q = &q;
+        let mut nonfinite = v;
+        nonfinite[12] = f32::NAN;
+        t.v = &nonfinite;
+        sdpa_f32_accelerate(&t, &cfg, &Prefix(7), &NoMask, &mut actual);
+        assert!(actual[2].is_nan());
+    }
 
     #[test]
     fn masked_softmax_matches_full_row_reduction() {

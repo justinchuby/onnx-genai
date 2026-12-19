@@ -1,13 +1,11 @@
 //! Native host-string kernels for ONNX operators.
 
-use std::ffi::{c_char, c_void};
-use std::ptr::NonNull;
-
 use nxrt_ep_api::{
     EpError, HostKernelData, HostKernelInput, HostKernelOutput, HostStringInput, Kernel,
     KernelFactory, Result, TensorMut, TensorView,
 };
 use nxrt_ir::{Attribute, DataType, Node};
+use regex::bytes::Regex;
 
 fn error(message: impl Into<String>) -> EpError {
     EpError::KernelFailed(message.into())
@@ -190,8 +188,10 @@ impl Kernel for StringConcatKernel {
     }
 }
 
+/// The pattern is a node attribute. Reuse one anchored matcher for all
+/// elements and subsequent runs, including empty and NUL-containing strings.
 pub struct RegexFullMatchKernel {
-    regex: ExactRe2,
+    regex: Regex,
 }
 
 pub struct RegexFullMatchFactory;
@@ -205,7 +205,7 @@ impl KernelFactory for RegexFullMatchFactory {
             .ok_or_else(|| {
                 error("RegexFullMatch: `pattern` must be a valid UTF-8 string attribute")
             })?;
-        let regex = ExactRe2::compile(pattern)?;
+        let regex = compile_full_match(pattern)?;
         Ok(Box::new(RegexFullMatchKernel { regex }))
     }
 }
@@ -219,15 +219,8 @@ impl Kernel for RegexFullMatchKernel {
         let bytes = inputs[0]
             .values
             .iter()
-            .enumerate()
-            .map(|(index, value)| {
-                self.regex.full_match(value).map(u8::from).map_err(|cause| {
-                    error(format!(
-                        "RegexFullMatch: failed to match input 0 element {index}: {cause}"
-                    ))
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
+            .map(|value| u8::from(self.regex.is_match(value.as_bytes())))
+            .collect();
         Ok(vec![HostKernelOutput {
             shape: inputs[0].shape.to_vec(),
             data: HostKernelData::Raw {
@@ -242,68 +235,64 @@ impl Kernel for RegexFullMatchKernel {
     }
 }
 
-struct ExactRe2 {
-    handle: NonNull<c_void>,
-}
-
-// RE2 documents concurrent matching on one compiled object as safe. This
-// kernel only exposes immutable matches after construction.
-unsafe impl Send for ExactRe2 {}
-
-impl ExactRe2 {
-    fn compile(pattern: &str) -> Result<Self> {
-        let handle = unsafe { nxrt_re2_new(pattern.as_ptr().cast::<c_char>(), pattern.len()) };
-        let handle = NonNull::new(handle).ok_or_else(|| {
-            error("RegexFullMatch: Google RE2 allocation failed while compiling `pattern`")
-        })?;
-        if unsafe { nxrt_re2_ok(handle.as_ptr()) } {
-            return Ok(Self { handle });
+/// Support common ONNX RE2 patterns without a C++ dependency. Translation
+/// covers selected escapes. Rust regex rules apply
+/// to the remaining syntax, including flags and nested character classes.
+///
+/// Use a byte matcher so that `\C` can split a UTF-8 sequence. Ordinary
+/// `.` still consumes one Unicode scalar and excludes a newline.
+fn compile_full_match(pattern: &str) -> Result<Regex> {
+    let mut translated = String::with_capacity(pattern.len());
+    let mut chars = pattern.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            translated.push(ch);
+            continue;
         }
-        let mut error_len = 0usize;
-        let error_ptr = unsafe { nxrt_re2_error(handle.as_ptr(), &mut error_len) };
-        let detail = if error_ptr.is_null() {
-            "unknown RE2 compile error".to_owned()
-        } else {
-            let bytes = unsafe { std::slice::from_raw_parts(error_ptr.cast::<u8>(), error_len) };
-            String::from_utf8_lossy(bytes).into_owned()
+        let Some(escape) = chars.next() else {
+            return Err(error("RegexFullMatch: invalid pattern: trailing backslash"));
         };
-        unsafe { nxrt_re2_delete(handle.as_ptr()) };
-        Err(error(format!(
-            "RegexFullMatch: invalid Google RE2 pattern {pattern:?}: {detail}. \
-             Rewrite `pattern` using RE2 release 2022-06-01 syntax."
-        )))
-    }
-
-    fn full_match(&self, value: &str) -> Result<bool> {
-        match unsafe {
-            nxrt_re2_full_match(
-                self.handle.as_ptr(),
-                value.as_ptr().cast::<c_char>(),
-                value.len(),
-            )
-        } {
-            1 => Ok(true),
-            0 => Ok(false),
-            _ => Err(error(
-                "RegexFullMatch: Google RE2 threw while matching an input string; \
-                 the native bridge contained the exception and aborted this kernel execution",
-            )),
+        // Consume escapes in pairs so a literal backslash before "w"
+        // stays literal. Bracket expressions also work inside larger classes
+        // such as [\w.-]. RE2 whitespace excludes vertical tab.
+        match escape {
+            'w' => translated.push_str(r"[0-9A-Za-z_]"),
+            'W' => translated.push_str(r"[^0-9A-Za-z_]"),
+            'd' => translated.push_str(r"[0-9]"),
+            'D' => translated.push_str(r"[^0-9]"),
+            's' => translated.push_str(r"[\t\n\f\r ]"),
+            'S' => translated.push_str(r"[^\t\n\f\r ]"),
+            // Scope ASCII mode to the boundary so it agrees with \w.
+            'b' => translated.push_str(r"(?-u:\b)"),
+            'B' => translated.push_str(r"(?-u:\B)"),
+            // Dot-all plus byte mode includes newlines and NUL.
+            'C' => translated.push_str(r"(?s-u:.)"),
+            'Q' => {
+                // Quoted text bypasses escape translation through \E or EOF.
+                let (literal, rest) = chars
+                    .as_str()
+                    .split_once(r"\E")
+                    .unwrap_or((chars.as_str(), ""));
+                translated.push_str(&regex::escape(literal));
+                chars = rest.chars();
+            }
+            other => {
+                translated.push('\\');
+                translated.push(other);
+            }
         }
     }
-}
-
-impl Drop for ExactRe2 {
-    fn drop(&mut self) {
-        unsafe { nxrt_re2_delete(self.handle.as_ptr()) };
-    }
-}
-
-unsafe extern "C" {
-    fn nxrt_re2_new(pattern: *const c_char, pattern_len: usize) -> *mut c_void;
-    fn nxrt_re2_ok(handle: *const c_void) -> bool;
-    fn nxrt_re2_error(handle: *const c_void, error_len: *mut usize) -> *const c_char;
-    fn nxrt_re2_full_match(handle: *const c_void, text: *const c_char, text_len: usize) -> i32;
-    fn nxrt_re2_delete(handle: *mut c_void);
+    let invalid = |cause| {
+        error(format!(
+            "RegexFullMatch: invalid or unsupported pattern {pattern:?}: {cause}"
+        ))
+    };
+    // Reject unbalanced groups before wrapping. Otherwise e.g. ")|(" can
+    // close the wrapper and put an alternative outside the anchors.
+    Regex::new(&translated).map_err(invalid)?;
+    // Anchor the entire alternation with absolute boundaries. Checking the
+    // length of the first match would reject "ab" for the pattern "a|ab".
+    Regex::new(&format!(r"\A(?:{translated})\z")).map_err(invalid)
 }
 
 #[derive(Clone)]
@@ -641,7 +630,39 @@ mod tests {
     }
 
     #[test]
-    fn regex_reports_re2_compile_errors() {
+    fn regex_preserves_literals_and_whole_string_boundaries() {
+        for (pattern, value, expected) in [
+            (r"\\w", r"\w", true),
+            (r"\Q\w.\E\d", r"\w.3", true),
+            (r"\w", "中", false),
+            (r"\d", "١", false),
+            (r"[\D]", "١", true),
+            (r"\C", "\n", true),
+            (r"\C", "é", false),
+            (r"\Qx+y", "x+y", true),
+            (r"\bé\b", "é", false),
+            (r"(?m)^a$", "a\nb", false),
+            (r"(?m)^a$", "b\na", false),
+            (r".", "猫", true),
+            (r"a|ab", "ab", true),
+            (r"a|ab", "abc", false),
+            ("", "", true),
+            ("", "x", false),
+        ] {
+            let re = compile_full_match(pattern).unwrap();
+            assert_eq!(
+                re.is_match(value.as_bytes()),
+                expected,
+                "{pattern:?} on {value:?}"
+            );
+        }
+        for pattern in [")|(", "\\", r"(a)\1", r"(?<=x)y"] {
+            assert!(compile_full_match(pattern).is_err(), "{pattern:?}");
+        }
+    }
+
+    #[test]
+    fn regex_reports_unsupported_patterns() {
         let mut node = Node::new(NodeId(0), "RegexFullMatch", vec![], vec![]);
         node.attributes
             .insert("pattern".into(), Attribute::String(br"(?=a)".to_vec()));
@@ -649,7 +670,7 @@ mod tests {
             .create(&node, &[])
             .err()
             .expect("RE2-invalid look-ahead must fail");
-        assert!(error.to_string().contains("invalid Google RE2 pattern"));
+        assert!(error.to_string().contains("invalid or unsupported pattern"));
     }
 
     #[test]

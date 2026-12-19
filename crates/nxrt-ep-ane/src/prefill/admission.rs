@@ -13,18 +13,9 @@ pub struct RegionEstimate {
     pub decode_saved_us: f64,
 }
 
-/// Estimate for the same funded prefill regions at two tile widths.
-/// Excludes staging and host work, which are constant for this comparison.
-#[derive(Clone, Copy, Debug)]
-pub struct TileProposal {
-    pub tile_rows: NonZeroUsize,
-    pub baseline_compute_us: f64,
-    pub proposed_compute_us: f64,
-}
-
-impl TileProposal {
+impl Profile {
     /// Validate the search limit before loading any weights.
-    pub fn validate_limit(max_rows: NonZeroUsize) -> Result<()> {
+    pub fn validate_prefill_tile_limit(max_rows: NonZeroUsize) -> Result<()> {
         if max_rows.get() > i32::MAX as usize || !max_rows.get().is_multiple_of(TILE_GROUP) {
             return Err(error(format!(
                 "invalid tile cap {max_rows}. Use a signed 32-bit multiple of {TILE_GROUP}"
@@ -73,64 +64,54 @@ fn best_width(groups: usize, first: usize, last: usize, full_tiles: usize) -> us
 }
 
 impl Profile {
-    /// Propose one aligned alternative for a prefill-only session. Re-run
-    /// admission and measure the result before changing the deployment.
-    pub fn suggest_prefill_tile(
+    /// Return aligned prefill widths that trade fewer launches against less
+    /// padding. The caller re-estimates graph offers at each width before
+    /// choosing which placement to measure under its residency budget.
+    pub fn prefill_tile_candidates(
         self,
         rows: NonZeroUsize,
         max_rows: NonZeroUsize,
-        weight_bytes: impl IntoIterator<Item = NonZeroUsize>,
-    ) -> Result<Option<TileProposal>> {
+    ) -> Result<Vec<NonZeroUsize>> {
         self.validate()?;
+        Self::validate_prefill_tile_limit(max_rows)?;
         let rows = rows.get();
-        TileProposal::validate_limit(max_rows)?;
         if rows > i32::MAX as usize {
             return Err(error(format!(
                 "invalid prefill rows {rows}. Use a signed 32-bit prompt length"
             )));
         }
+        let mut widths = Vec::new();
         if self.min_rows.get() == 1 || rows < self.min_rows.get() {
-            return Ok(None);
+            return Ok(widths);
         }
-        let (regions, bytes) = weight_bytes
-            .into_iter()
-            .fold((0usize, 0.), |(n, sum), b| (n + 1, sum + b.get() as f64));
-        if regions == 0 {
-            return Ok(None);
-        }
-        // Two FLOPs per parameter per row and two bytes per FP16 parameter.
-        let compute = |tile| {
-            self.dispatch_us * regions as f64 * rows.div_ceil(tile) as f64
-                + executed_rows(rows, tile, false) as f64 * bytes / (self.ane_gflops * 1000.)
-        };
-        let baseline_compute_us = compute(self.tile_rows.get());
-        let mut best = baseline_compute_us;
-        let mut proposal = None;
-        // Group widths by launch count to keep large caps sublinear.
+        let baseline = self.tile_rows.get();
+        let launches = rows.div_ceil(baseline);
+        let padded = executed_rows(rows, baseline, false);
         let groups = rows.div_ceil(TILE_GROUP);
-        let cap = (max_rows.get() / TILE_GROUP).min(groups);
-        let mut width = 1;
-        while width <= cap {
-            let full_tiles = (groups - 1) / width;
-            let last = (groups - 1).checked_div(full_tiles).unwrap_or(cap).min(cap);
-            let tile = best_width(groups, width, last, full_tiles) * TILE_GROUP;
-            let cost = compute(tile);
-            if cost < best {
-                best = cost;
-                proposal = Some(TileProposal {
-                    tile_rows: NonZeroUsize::new(tile).unwrap(),
-                    baseline_compute_us,
-                    proposed_compute_us: cost,
-                });
+        let mut last = (max_rows.get() / TILE_GROUP).min(groups);
+        // Visit distinct launch counts in increasing order. Once a width
+        // reaches minimum padding, extra launches cannot help any bank.
+        let mut best_rows = usize::MAX;
+        while last > 0 && best_rows > groups * TILE_GROUP {
+            let full_tiles = (groups - 1) / last;
+            let first = (groups - 1) / (full_tiles + 1) + 1;
+            let tile = best_width(groups, first, last, full_tiles) * TILE_GROUP;
+            let executed = executed_rows(rows, tile, false);
+            if executed < best_rows {
+                if full_tiles + 1 < launches || executed < padded {
+                    widths.push(NonZeroUsize::new(tile).unwrap());
+                }
+                best_rows = executed;
             }
-            width = last + 1;
+            last = first - 1;
         }
-        Ok(proposal)
+        widths.reverse();
+        Ok(widths)
     }
 }
 
 impl Region {
-    fn from_graph(g: &Graph, node: &Node, rows: usize) -> Option<Self> {
+    pub(super) fn from_graph(g: &Graph, node: &Node, rows: usize) -> Option<Self> {
         let depth = usize::try_from(node.attr("K")?.as_int()?).ok()?;
         let mut shapes = vec![vec![rows, depth]];
         // Preserve optional bias positions in interleaved multi-projections.
@@ -165,7 +146,7 @@ impl Profile {
         else {
             return false;
         };
-        Region::from_graph(g, node, rows).is_some_and(|r| self.select(&r))
+        Region::from_graph(g, node, rows).is_some_and(|r| self.select(node, &r))
     }
 
     /// Keep accelerated projections visible when a larger host fusion would
@@ -193,9 +174,9 @@ impl Profile {
             let Some(mut region) = Region::from_graph(g, node, rows.get()) else {
                 continue;
             };
-            let prefill_saved_us = self.savings_us(&region);
+            let prefill_saved_us = self.savings_us(node, &region);
             region.rows = 1;
-            let decode_saved_us = self.savings_us(&region);
+            let decode_saved_us = self.savings_us(node, &region);
             if prefill_saved_us > 0. || decode_saved_us > 0. {
                 let weight_bytes = NonZeroUsize::new(region.parameters() * 2)
                     .ok_or_else(|| error("empty projection region in residency plan"))?;
@@ -285,21 +266,15 @@ mod tests {
     fn tile_proposals_trade_dispatches_against_padded_rows() -> Result<()> {
         let nz = |n| NonZeroUsize::new(n).unwrap();
         let mut p = super::super::tests::profile();
-        assert!(
-            p.suggest_prefill_tile(nz(449), nz(256), [nz(100)])?
-                .is_none()
-        );
+        assert!(p.prefill_tile_candidates(nz(449), nz(256))?.is_empty());
         p.min_rows = nz(2);
-        let suggest = |bytes| p.suggest_prefill_tile(nz(449), nz(256), [nz(bytes)]);
         // 160 runs 480 rows in three launches, 256 runs 512 in two.
-        assert_eq!(suggest(100_000_000)?.unwrap().tile_rows, nz(160));
-        assert_eq!(suggest(1_000_000)?.unwrap().tile_rows, nz(256));
-        assert!(p.suggest_prefill_tile(nz(449), nz(256), [])?.is_none());
-        assert!(
-            p.suggest_prefill_tile(nz(84), nz(256), [nz(100)])?
-                .is_none()
+        assert_eq!(
+            p.prefill_tile_candidates(nz(449), nz(256))?,
+            [nz(160), nz(256)]
         );
-        assert!(p.suggest_prefill_tile(nz(84), nz(255), [nz(100)]).is_err());
+        assert!(p.prefill_tile_candidates(nz(84), nz(256))?.is_empty());
+        assert!(p.prefill_tile_candidates(nz(84), nz(255)).is_err());
         Ok(())
     }
 
@@ -310,12 +285,39 @@ mod tests {
         p.min_rows = nz(2);
         p.tile_rows = nz(256);
         for rows in [449, 480] {
-            let proposal = p.suggest_prefill_tile(nz(rows), nz(288), [nz(100_000_000)])?;
-            let proposal = proposal.unwrap();
-            assert_eq!(proposal.tile_rows, nz(288));
-            assert!(proposal.proposed_compute_us < proposal.baseline_compute_us);
+            assert_eq!(p.prefill_tile_candidates(nz(rows), nz(288))?, [nz(288)]);
             assert_eq!(executed_rows(rows, 256, false), 512);
             assert_eq!(executed_rows(rows, 288, false), 480);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn candidates_preserve_the_best_compute_cost_for_each_bank() -> Result<()> {
+        let nz = |n| NonZeroUsize::new(n).unwrap();
+        let mut p = super::super::tests::profile();
+        p.min_rows = nz(2);
+        for rows in [33usize, 145, 379, 449, 480, 987, 4097] {
+            for cap in [64, 256, 288, 1024] {
+                let widths = p.prefill_tile_candidates(nz(rows), nz(cap))?;
+                for bytes in [1_000_000., 100_000_000.] {
+                    let cost = |tile| {
+                        p.dispatch_us * rows.div_ceil(tile) as f64
+                            + executed_rows(rows, tile, false) as f64 * bytes
+                                / (p.ane_gflops * 1000.)
+                    };
+                    let baseline = cost(p.tile_rows.get());
+                    let best = widths
+                        .iter()
+                        .map(|w| cost(w.get()))
+                        .fold(baseline, f64::min);
+                    let exhaustive = (TILE_GROUP..=cap)
+                        .step_by(TILE_GROUP)
+                        .map(cost)
+                        .fold(baseline, f64::min);
+                    assert_eq!(best, exhaustive, "rows={rows}, cap={cap}, bytes={bytes}");
+                }
+            }
         }
         Ok(())
     }

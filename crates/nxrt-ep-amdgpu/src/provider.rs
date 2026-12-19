@@ -18,6 +18,7 @@ use crate::hip::{CopyKind, HipDevice, HipKernel};
 use crate::hiprtc::HipRtc;
 use crate::matmul::{self, MatMul};
 use crate::migraphx::Migraphx;
+use crate::residual_rms::{self, ResidualRms};
 use crate::rms_norm::{self, RmsNorm};
 use crate::rotary_embedding::{self, RotaryEmbedding};
 use crate::rotary_phase::{self, RotaryPhase};
@@ -43,6 +44,7 @@ pub struct AmdGpuExecutionProvider {
     packed_rows_module: OnceLock<Result<Arc<HipKernel>>>,
     attention_module: OnceLock<Result<Arc<HipKernel>>>,
     rms_norm_module: OnceLock<Result<Arc<HipKernel>>>,
+    residual_rms_module: OnceLock<Result<Arc<HipKernel>>>,
     rotary_embedding_module: OnceLock<Result<Arc<HipKernel>>>,
     rotary_phase_module: OnceLock<Result<Arc<HipKernel>>>,
 }
@@ -73,6 +75,7 @@ impl AmdGpuExecutionProvider {
             packed_rows_module: OnceLock::new(),
             attention_module: OnceLock::new(),
             rms_norm_module: OnceLock::new(),
+            residual_rms_module: OnceLock::new(),
             rotary_embedding_module: OnceLock::new(),
             rotary_phase_module: OnceLock::new(),
         })
@@ -195,7 +198,11 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
 
     fn custom_passes(&self) -> Vec<Box<dyn nxrt_ir::graph_rewrite::OptimizationPass>> {
         if self.hiprtc.is_ok() {
-            vec![Box::new(rotary_phase::Fuse), Box::new(swiglu::Fuse)]
+            vec![
+                Box::new(rotary_phase::Fuse),
+                Box::new(swiglu::Fuse),
+                Box::new(residual_rms::Fuse),
+            ]
         } else {
             Vec::new()
         }
@@ -211,6 +218,9 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
             } else if swiglu::matches(node) {
                 swiglu::check_node(graph, node, opset)
                     .map_err(|why| fp32_pair::unsupported(swiglu::OP, why))?;
+                claims.push(node.id());
+            } else if residual_rms::matches(node) {
+                residual_rms::check_node(graph, node, opset)?;
                 claims.push(node.id());
             }
         }
@@ -242,6 +252,21 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
                     &self.swish_mul_module,
                     concat!(include_str!("swiglu.hip"), "\0"),
                     c"swish_mul",
+                )?,
+                device: self.device,
+            }));
+        }
+        if residual_rms::matches(request.node) {
+            return Ok(Box::new(ResidualRms {
+                spec: residual_rms::check_node(request.graph, request.node, opset)?,
+                kernel: self.hip_kernel(
+                    &self.residual_rms_module,
+                    concat!(
+                        "#define NXRT_RESIDUAL_RMS\n",
+                        include_str!("rms_norm.hip"),
+                        "\0"
+                    ),
+                    c"residual_rms",
                 )?,
                 device: self.device,
             }));

@@ -537,6 +537,7 @@ pub(crate) fn cuda_optimization_passes(
         },
     ));
     if matches!(target, CudaRewriteTarget::Standalone) {
+        passes.push(Box::new(CudaFp32ResidualRmsFusion));
         passes.push(Box::new(CudaStorageAttentionFusion));
     }
     passes
@@ -1821,6 +1822,110 @@ impl CudaSkipRmsNormFusion {
             epsilon,
             stat_shape,
         })
+    }
+}
+
+struct CudaFp32ResidualRmsFusion;
+
+impl OptimizationPass for CudaFp32ResidualRmsFusion {
+    fn name(&self) -> &str {
+        "CudaFp32ResidualRmsFusion"
+    }
+
+    fn run(&self, graph: &mut Graph, ctx: &PassContext) -> OptimizerResult<()> {
+        if ctx.requires_serializable_graph()
+            || norm_cast_fold_disabled()
+            || crate::bench_tuning::var("ONNX_GENAI_CUDA_ENABLE_F32_RESIDUAL_RMS_FUSION").as_deref()
+                != Some("1")
+        {
+            return Ok(());
+        }
+        let captured = graph
+            .captured_inputs_by_node()
+            .into_values()
+            .flatten()
+            .collect::<std::collections::HashSet<_>>();
+        let changed = SKIP_RMSNORM.rewrite(
+            graph,
+            |graph, matched| {
+                let add_id = capture_node(matched, "sum")?;
+                let rms_id = capture_node(matched, "out")?;
+                let add = graph.node(add_id);
+                let rms = graph.node(rms_id);
+                let ([Some(a), Some(b)], [Some(sum)], [Some(input), Some(scale)], [Some(y)]) =
+                    (add.inputs(), add.outputs(), rms.inputs(), rms.outputs())
+                else {
+                    return Ok(None);
+                };
+                if *sum != *input
+                    || !add.is_default_domain()
+                    || !rms.is_default_domain()
+                    || rms.op_type != "RMSNormalization"
+                    || graph.effective_opset(rms).is_none_or(|opset| opset < 29)
+                    || !add.overload.is_empty()
+                    || !rms.overload.is_empty()
+                    || add.has_runtime_artifact()
+                    || rms.has_runtime_artifact()
+                    || !add.attributes.is_empty()
+                    || !rms
+                        .attributes
+                        .keys()
+                        .all(|key| matches!(key.as_str(), "stash_type" | "epsilon" | "axis"))
+                    || !matches!(rms.attr("stash_type"), None | Some(Attribute::Int(1)))
+                    || [*sum, *y]
+                        .into_iter()
+                        .any(|id| graph.outputs().contains(&id) || captured.contains(&id))
+                {
+                    return Ok(None);
+                }
+                let Some(shape) = graph.value(*sum).tensor_shape() else {
+                    return Ok(None);
+                };
+                let Some(Dim::Static(width)) = shape.last().copied() else {
+                    return Ok(None);
+                };
+                let axis = shape.len() as i64 - 1;
+                if width == 0
+                    || ![a, b, sum, y].into_iter().all(|&id| {
+                        let value = graph.value(id);
+                        value.tensor_dtype() == Some(DataType::Float32)
+                            && value.tensor_shape() == Some(shape)
+                    })
+                    || graph.value(*scale).tensor_dtype() != Some(DataType::Float32)
+                    || !graph.is_constant_initializer(*scale)
+                    || graph.value(*scale).rank() != Some(1)
+                    || graph.value(*scale).shape() != [Dim::Static(width)]
+                    || rms.attr("axis").is_some_and(|attr| {
+                        !matches!(attr.as_int(), Some(-1)) && attr.as_int() != Some(axis)
+                    })
+                {
+                    return Ok(None);
+                }
+                let epsilon = match rms.attr("epsilon") {
+                    None => 1e-5,
+                    Some(Attribute::Float(value)) if value.is_finite() && *value >= 0.0 => *value,
+                    _ => return Ok(None),
+                };
+                let op = crate::kernels::normalization::FP32_RESIDUAL_RMS_OP;
+                let mut fused = Node::new(
+                    rms_id,
+                    op,
+                    vec![Some(*a), Some(*b), Some(*scale)],
+                    vec![*y, *sum],
+                );
+                StandaloneCudaRewrite::stamp_with_epsilon(&mut fused, op, Some(epsilon));
+                Ok(Some((add_id, rms_id, fused)))
+            },
+            |graph, (add_id, rms_id, fused)| {
+                graph.ensure_opset_import(CUDA_DOMAIN, 1);
+                graph.remove_node(add_id);
+                graph.replace_node(rms_id, fused);
+            },
+        )?;
+        if changed {
+            graph.validate().map_err(OptimizerError::from)?;
+        }
+        Ok(())
     }
 }
 

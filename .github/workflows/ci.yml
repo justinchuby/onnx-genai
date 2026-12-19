@@ -290,7 +290,15 @@ jobs:
           -Icrates/nxrt-ort-sys/third_party/onnxruntime/include
           .github/tests/resources_header.c
 
-      - name: Check resource plugin header as C++17
+      - name: Check resource plugin header as C++20
+        if: ${{ !cancelled() }}
+        run: >-
+          c++ -x c++ -std=c++20 -Wall -Wextra -Werror -fsyntax-only
+          -Icrates/nxrt-ep-api/include
+          -Icrates/nxrt-ort-sys/third_party/onnxruntime/include
+          .github/tests/resources_header.c
+
+      - name: Check resource plugin header for C++17 consumer compatibility
         if: ${{ !cancelled() }}
         run: >-
           c++ -x c++ -std=c++17 -Wall -Wextra -Werror -fsyntax-only

@@ -114,44 +114,64 @@ pub(super) fn retry(
     Some(candidate)
 }
 
+pub(super) fn tile_owner(placement: &Placement) -> Option<usize> {
+    let &[i] = placement.decode_only.as_slice() else {
+        return None;
+    };
+    (placement.recovery.is_none()
+        && placement.decode_guard.is_none()
+        && placement.tile_rows.is_empty()
+        && placement.cuts.is_empty())
+    .then_some(i)
+}
+
 pub(super) fn tile_candidate(
     config: &Config,
     placement: &Placement,
     ready: &[Ready],
-    assigned: &Assigned,
 ) -> anyhow::Result<Option<Placement>> {
-    let &[i] = placement.decode_only.as_slice() else {
+    let Some(i) = tile_owner(placement) else {
         return Ok(None);
     };
-    if placement.recovery.is_some()
-        || placement.decode_guard.is_some()
-        || !placement.tile_rows.is_empty()
-        || !placement.cuts.is_empty()
-    {
+    let entry = &ready[i];
+    if entry.tile_offers.is_empty() {
         return Ok(None);
     }
-    let model = &config.models[i];
-    let Some(max) = model.ane_tile_search_max else {
-        return Ok(None);
+    // Reprice only this owner's graph, keeping every peer in the same
+    // shared allocation problem. No admission is committed during scoring.
+    let score = |regions: &[RegionEstimate]| -> anyhow::Result<_> {
+        let owners = ready.iter().enumerate().map(|(j, peer)| {
+            if i == j {
+                regions
+            } else {
+                peer.offers.as_slice()
+            }
+        });
+        Ok(residency(config, owners)?.plan)
     };
-    let rows =
-        NonZeroUsize::new(ready[i].tokens).context("tile search requires a nonempty prompt")?;
-    let Some(proposal) = model.profile(false).suggest_prefill_tile(
-        rows,
-        max,
-        assigned[i].iter().map(|&(_, bytes)| bytes),
-    )?
-    else {
+    let baseline = score(&entry.offers)?;
+    let mut best = baseline.savings_ns;
+    let mut proposal = None;
+    for (width, regions) in &entry.tile_offers {
+        let trial = score(regions)?;
+        if trial.savings_ns > best {
+            best = trial.savings_ns;
+            proposal = Some((*width, trial.selected.len()));
+        }
+    }
+    let Some((width, funded)) = proposal else {
         return Ok(None);
     };
     println!(
         "{}",
-        json!({"tile_probe_model":i, "tokens":rows, "funded_regions":assigned[i].len(),
-        "baseline_tile_rows":model.ane_tile_rows, "suggested_tile_rows":proposal.tile_rows,
-        "baseline_compute_us":proposal.baseline_compute_us,"suggested_compute_us":proposal.proposed_compute_us})
+        json!({"tile_probe_model":i, "tokens":entry.tokens,
+        "baseline_tile_rows":config.models[i].ane_tile_rows, "suggested_tile_rows":width,
+        "baseline_fleet_regions":baseline.selected.len(),"suggested_fleet_regions":funded,
+        "baseline_fleet_savings_ms":baseline.savings_ns as f64/1e6,
+        "suggested_fleet_savings_ms":best as f64/1e6})
     );
     let mut candidate = placement.clone();
-    candidate.tile_rows.push((i, proposal.tile_rows));
+    candidate.tile_rows.push((i, width));
     Ok(Some(candidate))
 }
 

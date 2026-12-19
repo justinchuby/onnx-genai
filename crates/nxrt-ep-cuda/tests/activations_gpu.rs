@@ -611,6 +611,298 @@ fn private_bias_gelu_epilogues_match_unfused_onnx_arithmetic() {
     }
 }
 
+#[test]
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "requires a CUDA device")]
+fn private_fp32_residual_rms_matches_original_order_and_outputs() {
+    const ENABLE: &str = "ONNX_GENAI_CUDA_ENABLE_F32_RESIDUAL_RMS_FUSION";
+    if std::env::var(ENABLE).as_deref() != Ok("1") {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "private_fp32_residual_rms_matches_original_order_and_outputs",
+            ])
+            .env(ENABLE, "1")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success()
+                && String::from_utf8_lossy(&out.stdout).contains("1 passed; 0 failed"),
+            "{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        return;
+    }
+
+    let ep = require_cuda();
+    let dtype = DataType::Float32;
+    let pass = ep
+        .custom_passes()
+        .into_iter()
+        .find(|pass| pass.name() == "CudaFp32ResidualRmsFusion")
+        .unwrap();
+    for (rows, width, offset) in [(1, 896, 0), (3, 37, 0), (2, 32, 4), (1, 1025, 0)] {
+        let shape = [rows, width];
+        let scale = (0..width)
+            .map(|i| 0.75 + (i % 5) as f32 * 0.13)
+            .collect::<Vec<_>>();
+        let mut graph = nxrt_ir::Graph::new();
+        graph.set_opset_import("", 29);
+        let symbolic = [Dim::from(graph.intern_symbol("rows")), Dim::Static(width)].to_vec();
+        let [a, b, sum, y, audit_y, audit_sum] = ["a", "b", "sum", "y", "audit_y", "audit_sum"]
+            .map(|name| graph.create_named_value(name, dtype, symbolic.clone()));
+        let gamma = graph.create_named_value("gamma", dtype, vec![Dim::Static(width)]);
+        graph.set_initializer(
+            gamma,
+            nxrt_ir::WeightRef::Inline(
+                nxrt_ir::TensorData::from_raw(dtype, vec![width], f32_bytes(&scale).to_vec())
+                    .into(),
+            ),
+        );
+        graph.set_inputs(vec![a, b]);
+        graph.set_outputs(vec![audit_y, audit_sum]);
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "Add",
+            vec![Some(a), Some(b)],
+            vec![sum],
+        ));
+        let mut rms = Node::new(
+            NodeId(0),
+            "RMSNormalization",
+            vec![Some(sum), Some(gamma)],
+            vec![y],
+        );
+        let epsilon = Attribute::Float(1e-6);
+        rms.attributes.insert("epsilon".into(), epsilon.clone());
+        let reference_rms = rms.clone();
+        let id = graph.insert_node(rms);
+        for (src, dst) in [(y, audit_y), (sum, audit_sum)] {
+            graph.insert_node(Node::new(NodeId(0), "Identity", vec![Some(src)], vec![dst]));
+        }
+        let ctx = nxrt_ir::graph_rewrite::PassContext::new();
+        let mut terminal = graph.clone();
+        terminal.add_output(y);
+        pass.run(&mut terminal, &ctx).unwrap();
+        assert_eq!(terminal.node(id).op_type, "RMSNormalization");
+        let mut bad_axis = graph.clone();
+        bad_axis
+            .node_mut(id)
+            .attributes_mut()
+            .insert("axis".into(), Attribute::Int(0));
+        pass.run(&mut bad_axis, &ctx).unwrap();
+        assert_eq!(bad_axis.node(id).op_type, "RMSNormalization");
+        let mut dependent_scale = graph.clone();
+        dependent_scale.remove_initializer(gamma).unwrap();
+        let axes = dependent_scale.create_value(DataType::Int64, nxrt_ir::static_shape([1]));
+        dependent_scale.set_initializer(
+            axes,
+            nxrt_ir::WeightRef::Inline(
+                nxrt_ir::TensorData::from_raw(
+                    DataType::Int64,
+                    vec![1],
+                    0i64.to_le_bytes().to_vec(),
+                )
+                .into(),
+            ),
+        );
+        let mut reduce = Node::new(
+            NodeId(0),
+            "ReduceMean",
+            vec![Some(sum), Some(axes)],
+            vec![gamma],
+        );
+        reduce
+            .attributes
+            .insert("keepdims".into(), Attribute::Int(0));
+        dependent_scale.insert_node(reduce);
+        dependent_scale.validate().unwrap();
+        pass.run(&mut dependent_scale, &ctx).unwrap();
+        assert_eq!(dependent_scale.node(id).op_type, "RMSNormalization");
+        dependent_scale.validate().unwrap();
+        pass.run(&mut graph, &ctx).unwrap();
+        graph.validate().unwrap();
+        let node = graph.node(id);
+        assert_eq!(
+            (node.domain(), node.op_type.as_str()),
+            ("pkg.nxrt._private.cuda", "ResidualRMSNormalizationF32")
+        );
+        assert_eq!(node.outputs(), &[Some(y), Some(sum)]);
+        assert_eq!(ep.claim_graph(&graph).unwrap(), [id]);
+        let request = |inputs| GraphKernelRequest {
+            graph: &graph,
+            node,
+            inputs,
+            initializer_resolver: None,
+            execution_resources: None,
+            scope: GraphKernelScope::Unscoped,
+        };
+        let shapes = [shape.to_vec(), shape.to_vec(), vec![width]];
+        let wrong = [Some(b), Some(a), Some(gamma)];
+        assert!(ep.get_graph_kernel(request(&wrong), &shapes, 1).is_err());
+        let kernel = ep
+            .get_graph_kernel(request(node.inputs()), &shapes, 1)
+            .unwrap();
+        assert_eq!(
+            kernel
+                .resolve_output_shapes(
+                    &shapes
+                        .each_ref()
+                        .map(|shape| TensorMetadata::new(dtype, shape, true))
+                )
+                .unwrap(),
+            Some(vec![shape.to_vec(), shape.to_vec()])
+        );
+        let mut authored = Node::new(
+            NodeId(0),
+            &node.op_type,
+            node.inputs().to_vec(),
+            vec![y, sum],
+        );
+        authored.set_domain(node.domain());
+        assert!(ep.get_kernel(&authored, &shapes, 1).is_err());
+
+        let mut a = (0..rows * width)
+            .map(|i| (i as f32 * 0.173).sin())
+            .collect::<Vec<_>>();
+        let mut b = (0..rows * width)
+            .map(|i| (i as f32 * 0.11).cos())
+            .collect::<Vec<_>>();
+        a[width - 1] = -0.0;
+        b[width - 1] = -0.0;
+        if width == 37 {
+            b[0] = f32::INFINITY;
+            b[width] = f32::NEG_INFINITY;
+            b[2 * width] = f32::NAN;
+        }
+        let data = [&a, &b, &scale];
+        let inputs = [
+            float_input(dtype, &shape, &a),
+            float_input(dtype, &shape, &b),
+        ];
+        let expected_sum = run_cuda(&ep, "Add", "", 29, &inputs, &[(dtype, shape.to_vec())], &[]);
+
+        let size = rows * width * 4;
+        let in_buf = data.map(|data| {
+            let buf = ep.allocate(data.len() * 4, 256).unwrap();
+            unsafe {
+                ep.runtime()
+                    .htod(f32_bytes(data), cuptr(buf.as_ptr()))
+                    .unwrap();
+            }
+            buf
+        });
+        let mut y_buf = ep.allocate(size + offset, 256).unwrap();
+        let mut sum_buf = ep.allocate(size + offset, 256).unwrap();
+        let y_ptr = y_buf.as_mut_ptr().cast::<u8>().wrapping_add(offset).cast();
+        let sum_ptr = sum_buf
+            .as_mut_ptr()
+            .cast::<u8>()
+            .wrapping_add(offset)
+            .cast();
+        let strides = shapes
+            .each_ref()
+            .map(|shape| compute_contiguous_strides(shape).unwrap());
+        let views = std::array::from_fn::<_, 3, _>(|i| {
+            TensorView::new(
+                DevicePtr(in_buf[i].as_ptr()),
+                dtype,
+                &shapes[i],
+                &strides[i],
+                ep.device_id(),
+            )
+        });
+        let output = |ptr| {
+            TensorMut::new(
+                DevicePtrMut(ptr),
+                dtype,
+                &shape,
+                &strides[0],
+                ep.device_id(),
+            )
+        };
+        let mut outputs = [output(y_ptr), output(sum_ptr)];
+        assert!(
+            kernel
+                .execute(&views, &mut [output(sum_ptr), output(sum_ptr)])
+                .is_err()
+        );
+        assert!(
+            kernel
+                .execute(
+                    &views,
+                    &mut [output(y_ptr), output(in_buf[0].as_ptr().cast_mut())]
+                )
+                .is_err()
+        );
+        unsafe {
+            ep.runtime().htod(&vec![0xff; size], cuptr(y_ptr)).unwrap();
+            ep.runtime()
+                .htod(&vec![0xff; size], cuptr(sum_ptr))
+                .unwrap();
+        }
+        let get = |ptr: *mut std::ffi::c_void| {
+            let mut bytes = vec![0; size];
+            unsafe {
+                ep.runtime()
+                    .dtoh(&mut bytes, cuptr(ptr.cast_const()))
+                    .unwrap();
+            }
+            bytes
+        };
+        kernel.execute(&views, &mut outputs).unwrap();
+        let got = [y_ptr, sum_ptr].map(get);
+        // Use the very same sum and Y addresses for the unfused reference, so
+        // offset=4 proves the scalar fallback even for a vec4-sized row.
+        unsafe {
+            ep.runtime().htod(&expected_sum[0], cuptr(sum_ptr)).unwrap();
+            ep.runtime().htod(&vec![0xff; size], cuptr(y_ptr)).unwrap();
+        }
+        let reference_kernel = ep
+            .get_kernel(&reference_rms, &[shape.to_vec(), vec![width]], 29)
+            .unwrap();
+        reference_kernel
+            .execute(
+                &[
+                    TensorView::new(
+                        DevicePtr(sum_ptr),
+                        dtype,
+                        &shape,
+                        &strides[0],
+                        ep.device_id(),
+                    ),
+                    views[2].clone(),
+                ],
+                &mut [output(y_ptr)],
+            )
+            .unwrap();
+        // NaN payload/sign is not part of the ONNX result contract. All other
+        // lanes, including signed zeros and infinities, match by bits.
+        for (actual, expected) in got.iter().zip([get(y_ptr), expected_sum[0].clone()]) {
+            for (lane, (actual, expected)) in bytes_to_f32(actual)
+                .into_iter()
+                .zip(bytes_to_f32(&expected))
+                .enumerate()
+            {
+                if expected.is_nan() {
+                    assert!(actual.is_nan(), "width {width}, lane {lane}");
+                } else {
+                    assert_eq!(
+                        actual.to_bits(),
+                        expected.to_bits(),
+                        "width {width}, lane {lane}"
+                    );
+                }
+            }
+        }
+        for buf in in_buf {
+            ep.deallocate(buf).unwrap();
+        }
+        ep.deallocate(y_buf).unwrap();
+        ep.deallocate(sum_buf).unwrap();
+    }
+}
+
 #[cfg_attr(
     not(feature = "gpu-tests"),
     ignore = "requires CUDA device; enable the gpu-tests feature on a CUDA runner"

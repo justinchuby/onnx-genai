@@ -143,17 +143,20 @@ To probe one additional tile width per shortlisted split variant, set
 within signed 32-bit range, fixed attention, positive decode steps and
 `split_probes`. Omit `ane_tile_candidates` for that model.
 
-The ANE provider uses the funded FP16 bank sizes and prompt length to
-estimate dispatch and padded arithmetic time, excluding staging and host
-work. For each launch count it finds the aligned width up to the cap
-with the fewest padded rows, preferring smaller widths on ties. For
-example, a 480-token prompt takes two launches at both 256 and 288 rows.
-The former executes 256 + 256 rows and the latter executes 288 + 192.
-The configured baseline remains eligible even above that cap.
-Inspect `tile_probe_model` for strict estimated improvements. Empty
-assignments and ties add no trial. Each proposed width gets its own
-admission, workload measurement and prediction checks. The estimate
-does not predict end-to-end latency or guarantee an optimal tile.
+The ANE provider finds aligned widths that trade fewer launches against
+less padding, preferring smaller widths on ties. For example, a 480-token
+prompt takes two launches at both 256 and 288 rows. The former executes
+256 + 256 rows and the latter executes 288 + 192. The configured baseline
+remains eligible even above the cap.
+
+For each candidate width the probe re-estimates the optimized graph and
+reruns shared residency planning with the same traffic, setup costs and
+capacity limits. A cheaper dispatch schedule can admit regions even if
+the baseline funded none. Inspect `tile_probe_model` for the predicted
+fleet savings and region counts. Only the largest strict improvement
+gets a new session, fresh admission, workload measurement and prediction
+checks. The original optimized graph can differ from the rebuilt graph,
+so estimates alone cannot determine end-to-end latency.
 
 For deployments constrained by resident program count, set a positive
 `ane_max_regions` alongside `ane_weight_bytes` in the `--serve-plan` input.

@@ -4015,86 +4015,23 @@ pub(crate) fn emit_graph_q8_swiglu_router(
     let rr1 = read_router_col("c1");
     let rr2 = read_router_col("c2");
     let rr3 = read_router_col("c3");
+    let projection = q8_swiglu_split_body(columns, blocks, 2);
     let source = format!(
         r#"
 MAIN_FUNCTION($0) {{
-  struct Q8Block {{ half scale; packed_ushort4 values[4]; }};
+  struct Q8Block {{ half scale; packed_char4 values[8]; }};
   threadgroup float4 pg[2];
   threadgroup float4 pu[2];
   int local = ucl::GetLocalId<0>();
   int part = local & 31;
   int sg = local >> 5;
-  int wg = ucl::GetGroupId<2>();
-  if (wg < {swiglu_slices}) {{
-    int b_lane = local >> 2;
-    int w_lane = local & 3;
-    int base_col = wg * 4;
-    device const Q8Block* gw =
-        reinterpret_cast<device const Q8Block*>(args.gate_weights.GetHandle());
-    device const Q8Block* uw =
-        reinterpret_cast<device const Q8Block*>(args.up_weights.GetHandle());
-    device const Q8Block* g0 = gw + base_col * {blocks};
-    device const Q8Block* g1 = gw + (base_col + 1) * {blocks};
-    device const Q8Block* g2 = gw + (base_col + 2) * {blocks};
-    device const Q8Block* g3 = gw + (base_col + 3) * {blocks};
-    device const Q8Block* u0 = uw + base_col * {blocks};
-    device const Q8Block* u1 = uw + (base_col + 1) * {blocks};
-    device const Q8Block* u2 = uw + (base_col + 2) * {blocks};
-    device const Q8Block* u3 = uw + (base_col + 3) * {blocks};
-    float tg0 = 0.0f, tg1 = 0.0f, tg2 = 0.0f, tg3 = 0.0f;
-    float tu0 = 0.0f, tu1 = 0.0f, tu2 = 0.0f, tu3 = 0.0f;
-    for (int block = b_lane; block < {blocks}; block += 16) {{
-      int s0 = block * 8 + w_lane * 2;
-      float4 x0 = args.x.Read(0, 0, s0);
-      float4 x1 = args.x.Read(0, 0, s0 + 1);
-      device const Q8Block& bg0 = g0[block];
-      ushort4 vg0 = ushort4(bg0.values[w_lane]);
-      tg0 = fma(float(bg0.scale), dot(x0, float4(as_type<char4>(vg0.xy))) + dot(x1, float4(as_type<char4>(vg0.zw))), tg0);
-      device const Q8Block& bg1 = g1[block];
-      ushort4 vg1 = ushort4(bg1.values[w_lane]);
-      tg1 = fma(float(bg1.scale), dot(x0, float4(as_type<char4>(vg1.xy))) + dot(x1, float4(as_type<char4>(vg1.zw))), tg1);
-      device const Q8Block& bg2 = g2[block];
-      ushort4 vg2 = ushort4(bg2.values[w_lane]);
-      tg2 = fma(float(bg2.scale), dot(x0, float4(as_type<char4>(vg2.xy))) + dot(x1, float4(as_type<char4>(vg2.zw))), tg2);
-      device const Q8Block& bg3 = g3[block];
-      ushort4 vg3 = ushort4(bg3.values[w_lane]);
-      tg3 = fma(float(bg3.scale), dot(x0, float4(as_type<char4>(vg3.xy))) + dot(x1, float4(as_type<char4>(vg3.zw))), tg3);
-      device const Q8Block& bu0 = u0[block];
-      ushort4 vu0 = ushort4(bu0.values[w_lane]);
-      tu0 = fma(float(bu0.scale), dot(x0, float4(as_type<char4>(vu0.xy))) + dot(x1, float4(as_type<char4>(vu0.zw))), tu0);
-      device const Q8Block& bu1 = u1[block];
-      ushort4 vu1 = ushort4(bu1.values[w_lane]);
-      tu1 = fma(float(bu1.scale), dot(x0, float4(as_type<char4>(vu1.xy))) + dot(x1, float4(as_type<char4>(vu1.zw))), tu1);
-      device const Q8Block& bu2 = u2[block];
-      ushort4 vu2 = ushort4(bu2.values[w_lane]);
-      tu2 = fma(float(bu2.scale), dot(x0, float4(as_type<char4>(vu2.xy))) + dot(x1, float4(as_type<char4>(vu2.zw))), tu2);
-      device const Q8Block& bu3 = u3[block];
-      ushort4 vu3 = ushort4(bu3.values[w_lane]);
-      tu3 = fma(float(bu3.scale), dot(x0, float4(as_type<char4>(vu3.xy))) + dot(x1, float4(as_type<char4>(vu3.zw))), tu3);
-    }}
-    float rg0 = ucl::SubGroupReduceAdd(tg0);
-    float rg1 = ucl::SubGroupReduceAdd(tg1);
-    float rg2 = ucl::SubGroupReduceAdd(tg2);
-    float rg3 = ucl::SubGroupReduceAdd(tg3);
-    float ru0 = ucl::SubGroupReduceAdd(tu0);
-    float ru1 = ucl::SubGroupReduceAdd(tu1);
-    float ru2 = ucl::SubGroupReduceAdd(tu2);
-    float ru3 = ucl::SubGroupReduceAdd(tu3);
-    if (part == 0) {{
-      pg[sg] = float4(rg0, rg1, rg2, rg3);
-      pu[sg] = float4(ru0, ru1, ru2, ru3);
-    }}
-    ucl::SyncThreads<WorkGroup, Local>();
-    if (local == 0) {{
-      float4 gsum = pg[0] + pg[1];
-      float4 usum = pu[0] + pu[1];
-      float4 ge = exp(-abs(gsum));
-      float4 sig = select(ge / (1.0f + ge), 1.0f / (1.0f + ge), gsum >= 0.0f);
-      float4 swiglu_out = (gsum * sig) * usum;
-      args.out_swiglu.Write(swiglu_out, 0, 0, wg);
-    }}
+  int group_id = ucl::GetGroupId<2>();
+  if (group_id < {swiglu_slices}) {{
+    int slice = group_id;
+    int row = 0;
+{projection}
   }} else {{
-    int rslice = wg - {swiglu_slices};
+    int rslice = group_id - {swiglu_slices};
     int inner_slices = args.x.Slices();
     if (rslice == {router_slices}) {{
       float partial = 0.0f;
@@ -4147,13 +4084,13 @@ MAIN_FUNCTION($0) {{
             &source,
             &[
                 (c"x", &act_wire),
-                (c"gate_weights", gate_weights),
+                (c"weights", gate_weights),
                 (c"up_weights", up_weights),
                 (c"router_weights", router_weights),
                 (c"scalar_weights", scalar_weights),
             ],
             &[
-                (c"out_swiglu", sw_out_wire),
+                (c"output", sw_out_wire),
                 (c"out_router", rt_out_wire),
                 (c"out_scalar", sc_out_wire),
             ],
@@ -4403,9 +4340,7 @@ MAIN_FUNCTION($0) {{
 }
 
 fn metal_q8_swiglu_4col_split(columns: usize, blocks: usize, sg_per_slice: usize) -> String {
-    let last_col = columns - 1;
-    let stride = sg_per_slice * 32;
-    let swiglu = packed_shader::SWIGLU_LANE;
+    let projection = q8_swiglu_split_body(columns, blocks, sg_per_slice);
     format!(
         r#"
 MAIN_FUNCTION($0) {{
@@ -4418,6 +4353,20 @@ MAIN_FUNCTION($0) {{
   int row = ucl::GetGlobalId<1>();
   int slice = ucl::GetGlobalId<2>();
   if (row >= args.output.Width() || slice >= args.output.Slices()) return;
+{projection}
+}}
+"#
+    )
+}
+
+// Keep the same block assignment, reduction order and activation when a
+// router shares this dispatch with a split Q8 projection.
+fn q8_swiglu_split_body(columns: usize, blocks: usize, sg_per_slice: usize) -> String {
+    let last_col = columns - 1;
+    let stride = sg_per_slice * 32;
+    let swiglu = packed_shader::SWIGLU_LANE;
+    format!(
+        r#"
   int base_col = slice * 4;
   int c0 = base_col;
   int c1 = min(base_col + 1, {last_col});
@@ -4480,7 +4429,6 @@ MAIN_FUNCTION($0) {{
     }}
     args.output.Write(result, row, 0, slice);
   }}
-}}
 "#
     )
 }

@@ -34,7 +34,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="nxrt-ngram-oracle-") as temporary:
         directory = Path(temporary)
         (directory / "oracle.cpp").write_text(cpp)
-        subprocess.run(["c++", "-std=c++17", "-O0", str(directory / "oracle.cpp"), "-o", str(directory / "oracle")], check=True)
+        subprocess.run(["c++", "-std=c++20", "-O0", str(directory / "oracle.cpp"), "-o", str(directory / "oracle")], check=True)
         output = subprocess.check_output([str(directory / "oracle")], input=stdin, text=True).splitlines()
     if len(output) != len(cases):
         raise SystemExit("upstream oracle returned an unexpected case count")

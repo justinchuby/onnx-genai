@@ -20,5 +20,5 @@ set(GGML_OPENMP OFF)
 add_subdirectory("${LLAMA_CPP_SOURCE}" llama.cpp EXCLUDE_FROM_ALL)
 
 add_executable(llama_checkpoint_probe llama_checkpoint_probe.cpp)
-target_compile_features(llama_checkpoint_probe PRIVATE cxx_std_17)
+target_compile_features(llama_checkpoint_probe PRIVATE cxx_std_20)
 target_link_libraries(llama_checkpoint_probe PRIVATE llama)

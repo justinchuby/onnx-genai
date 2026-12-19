@@ -29,7 +29,7 @@ for lang in c c++; do
     standard=c11
     if [[ $lang == c++ ]]; then
         compiler=${CXX:-c++}
-        standard=c++17
+        standard=c++20
     fi
     echo "Lifecycle conformance ($lang)"
     "$compiler" -x "$lang" -std="$standard" "${flags[@]}" scripts/conformance/lifecycle.c \

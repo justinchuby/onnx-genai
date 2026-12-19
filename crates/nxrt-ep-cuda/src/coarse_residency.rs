@@ -915,11 +915,11 @@ fn apply_residency_plan_at_boundary_inner(
             });
             outcome.transition_time_ms += start.elapsed().as_secs_f64() * 1000.0;
             match result {
-                TransitionOutcome::Committed {
+                Ok(TransitionOutcome::Committed {
                     granules: _,
                     new_owned_bytes,
                     old_released_bytes,
-                } => {
+                }) => {
                     outcome.host_bytes_committed += new_owned_bytes;
                     outcome.device_bytes_released += old_released_bytes;
                     entry.committed.push(CommittedRange {
@@ -927,7 +927,13 @@ fn apply_residency_plan_at_boundary_inner(
                         len: *len,
                     });
                 }
-                TransitionOutcome::Rejected { reason } => {
+                Err(error) => {
+                    outcome.failure_count += 1;
+                    outcome.per_value_fallbacks.push((value, error.to_string()));
+                    rollback_required = true;
+                    break 'outer;
+                }
+                Ok(TransitionOutcome::Rejected { reason }) => {
                     outcome.failure_count += 1;
                     outcome
                         .per_value_fallbacks
@@ -935,7 +941,7 @@ fn apply_residency_plan_at_boundary_inner(
                     rollback_required = true;
                     break 'outer;
                 }
-                TransitionOutcome::RolledBack { fault } => {
+                Ok(TransitionOutcome::RolledBack { fault }) => {
                     outcome.failure_count += 1;
                     outcome
                         .per_value_fallbacks
@@ -943,13 +949,13 @@ fn apply_residency_plan_at_boundary_inner(
                     rollback_required = true;
                     break 'outer;
                 }
-                TransitionOutcome::Fatal {
+                Ok(TransitionOutcome::Fatal {
                     transition_fault,
                     quarantined,
                     committed_count,
                     poisoned_range,
                     ..
-                } => {
+                }) => {
                     let committed_len = committed_count.saturating_mul(granularity).min(*len);
                     if committed_len > 0 {
                         entry.committed.push(CommittedRange {
@@ -1060,8 +1066,24 @@ fn apply_residency_plan_at_boundary_inner(
                     )
                 });
                 match result {
-                    TransitionOutcome::Committed { .. } => {}
-                    TransitionOutcome::Rejected { reason } => {
+                    Ok(TransitionOutcome::Committed { .. }) => {}
+                    Err(error) => {
+                        all_ok = false;
+                        outcome.host_resident_ranges.push(HostResidentRange {
+                            value: *value,
+                            offset: range.offset,
+                            len: range.len,
+                        });
+                        outcome.rollback_failures.push(RollbackFailure {
+                            value: *value,
+                            range: (range.offset, range.len),
+                            detail: error.to_string(),
+                            committed_count: None,
+                            poisoned_range: None,
+                            quarantined: Vec::new(),
+                        });
+                    }
+                    Ok(TransitionOutcome::Rejected { reason }) => {
                         all_ok = false;
                         outcome.host_resident_ranges.push(HostResidentRange {
                             value: *value,
@@ -1077,7 +1099,7 @@ fn apply_residency_plan_at_boundary_inner(
                             quarantined: Vec::new(),
                         });
                     }
-                    TransitionOutcome::RolledBack { fault } => {
+                    Ok(TransitionOutcome::RolledBack { fault }) => {
                         all_ok = false;
                         outcome.host_resident_ranges.push(HostResidentRange {
                             value: *value,
@@ -1093,13 +1115,13 @@ fn apply_residency_plan_at_boundary_inner(
                             quarantined: Vec::new(),
                         });
                     }
-                    TransitionOutcome::Fatal {
+                    Ok(TransitionOutcome::Fatal {
                         transition_fault,
                         quarantined,
                         committed_count,
                         poisoned_range,
                         ..
-                    } => {
+                    }) => {
                         all_ok = false;
                         append_unpoisoned_suffix(
                             &mut outcome.host_resident_ranges,

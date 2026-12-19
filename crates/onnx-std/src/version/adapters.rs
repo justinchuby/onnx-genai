@@ -36,6 +36,7 @@ pub(super) enum Action {
     Batch14,
     GridSample20,
     GroupNorm21,
+    Equal19,
     Quantize19,
     Erf13,
     ReduceLog28,
@@ -134,6 +135,16 @@ impl OpAdapter for Builtin {
                 Action::Batch14 => batch14(node, graph)?,
                 Action::GridSample20 => grid_sample20(node, graph)?,
                 Action::GroupNorm21 => group_norm21(node, graph)?,
+                Action::Equal19 => {
+                    // Session conversion precedes kernel validation. Upgrading the
+                    // import alone would legalize invalid string comparisons.
+                    if (0..2).any(|i| input_type(node, graph, i) == Some(DataType::String)) {
+                        return incompatible(
+                            "Equal does not accept tensor(string) at opset 18 or earlier. Export the model at opset 19 or later.",
+                        );
+                    }
+                    false
+                }
                 Action::Quantize19 => quantize19(node, graph)?,
                 Action::Erf13 => require_float(
                     node,
@@ -266,6 +277,7 @@ pub(super) fn register(converter: &mut super::VersionConverter) {
     }
     converter.register(Builtin::new("Split", 17, 18, Split18));
     converter.register(Builtin::new("LpPool", 17, 18, DefaultInt("ceil_mode", 0)));
+    converter.register(Builtin::new("Equal", 18, 19, Equal19));
     converter.register(Builtin::new("QuantizeLinear", 18, 19, Quantize19));
     converter.register(Builtin::new("DFT", 19, 20, Axis("axis", 2, 1)));
     converter.register(Builtin::new("GridSample", 19, 20, GridSample20));

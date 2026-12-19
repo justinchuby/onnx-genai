@@ -272,11 +272,15 @@ __device__ __forceinline__ float load_rmsnorm_scale(
         : ((const float*)values)[index];
 }
 
-extern "C" __global__ void rmsnorm_f32(
+template <bool Residual>
+__device__ __forceinline__ void rmsnorm_f32_body(
     const float* __restrict__ x,
     const float* __restrict__ scale,
     float*       __restrict__ y,
     float*       __restrict__ invstd_out,  // null when not requested
+    const float* __restrict__ skip,
+    float*       __restrict__ sum_out,
+    float*       red,
     const int    num_groups,
     const int    norm_size,
     const float  epsilon)
@@ -284,10 +288,10 @@ extern "C" __global__ void rmsnorm_f32(
     const int g = blockIdx.x;
     if (g >= num_groups) return;
     const size_t base = (size_t)g * norm_size;
-    const float* __restrict__ x_row = x + base;
     float* __restrict__ y_row = y + base;
+    float* sum_row = Residual ? sum_out + base : nullptr;
+    const float* x_row = Residual ? sum_row : x + base;
 
-    extern __shared__ float red[];
     const int tid = threadIdx.x;
     const int nt  = blockDim.x;
 
@@ -301,7 +305,18 @@ extern "C" __global__ void rmsnorm_f32(
         const float4* __restrict__ x4 = reinterpret_cast<const float4*>(x_row);
         const int vec_n = norm_size >> 2;
         for (int j = tid; j < vec_n; j += nt) {
-            const float4 v = x4[j];
+            float4 v;
+            if (Residual) {
+                const int c = j * 4;
+                v = make_float4(
+                    __fadd_rn(x[base+c], skip[base+c]),
+                    __fadd_rn(x[base+c+1], skip[base+c+1]),
+                    __fadd_rn(x[base+c+2], skip[base+c+2]),
+                    __fadd_rn(x[base+c+3], skip[base+c+3]));
+                reinterpret_cast<float4*>(sum_row)[j] = v;
+            } else {
+                v = x4[j];
+            }
             ss = __fadd_rn(ss, __fmul_rn(v.x, v.x));
             ss = __fadd_rn(ss, __fmul_rn(v.y, v.y));
             ss = __fadd_rn(ss, __fmul_rn(v.z, v.z));
@@ -309,7 +324,13 @@ extern "C" __global__ void rmsnorm_f32(
         }
     } else {
         for (int j = tid; j < norm_size; j += nt) {
-            const float xv = x_row[j];
+            float xv;
+            if (Residual) {
+                xv = __fadd_rn(x[base+j], skip[base+j]);
+                sum_row[j] = xv;
+            } else {
+                xv = x_row[j];
+            }
             ss = __fadd_rn(ss, __fmul_rn(xv, xv));
         }
     }
@@ -353,6 +374,21 @@ extern "C" __global__ void rmsnorm_f32(
             y_row[j] = x_row[j] * inv_std * scale[j];
         }
     }
+}
+
+extern "C" __global__ void rmsnorm_f32(
+    const float* __restrict__ x, const float* __restrict__ scale,
+    float* __restrict__ y, float* __restrict__ invstd_out,
+    int num_groups, int norm_size, float epsilon) {
+    extern __shared__ float red[];
+    rmsnorm_f32_body<false>(x, scale, y, invstd_out, nullptr, nullptr, red, num_groups, norm_size, epsilon);
+}
+
+extern "C" __global__ __launch_bounds__(1024) void residual_rmsnorm_f32_exact(
+    const float* x, const float* skip, const float* scale, float* y, float* sum,
+    int num_groups, int norm_size, float epsilon) {
+    extern __shared__ float red[];
+    rmsnorm_f32_body<true>(x, scale, y, nullptr, skip, sum, red, num_groups, norm_size, epsilon);
 }
 
 // Strict left-to-right serial f32 RMSNorm kept for ONNX_GENAI_CUDA_DISABLE_NORM_CAST_FOLD=1
@@ -1489,7 +1525,7 @@ extern "C" __global__ void skip_layernorm(
 "#;
 
 const LAYERNORM_MODULE: &str = "layernorm_bf16_v2";
-const RMSNORM_MODULE: &str = "rmsnorm_bf16_v4";
+const RMSNORM_MODULE: &str = "rmsnorm_bf16_v5_fp32_residual";
 const SKIP_RMSNORM_MODULE: &str = "skip_rmsnorm_f16_warp_v6_block";
 
 /// Max `num_groups` (rows) that routes the fp16 half4 skip-RMSNorm through the
@@ -2269,6 +2305,165 @@ impl RmsNormKernel {
             *warmed_signature = Some(signature.clone());
         }
         self.last_call_capture_safe.store(true, Ordering::Relaxed);
+        Ok(())
+    }
+}
+
+pub(crate) const FP32_RESIDUAL_RMS_OP: &str = "ResidualRMSNormalizationF32";
+
+pub(super) struct Fp32ResidualRmsFactory(pub Arc<CudaRuntime>);
+
+impl KernelFactory for Fp32ResidualRmsFactory {
+    fn create(&self, node: &Node, _: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
+        crate::optimizer::StandaloneCudaRewrite::validate(node)?;
+        let epsilon = crate::optimizer::StandaloneCudaRewrite::epsilon(node)
+            .filter(|value| value.is_finite() && *value >= 0.0)
+            .ok_or_else(|| residual_rms_error("missing or unsupported sealed epsilon"))?;
+        Ok(Box::new(Fp32ResidualRms {
+            runtime: self.0.clone(),
+            epsilon,
+        }))
+    }
+}
+
+struct Fp32ResidualRms {
+    runtime: Arc<CudaRuntime>,
+    epsilon: f32,
+}
+
+fn residual_rms_error(reason: &str) -> EpError {
+    EpError::KernelFailed(format!(
+        "CUDA {FP32_RESIDUAL_RMS_OP}: {reason}; use the original FP32 Add and RMSNormalization if the fusion contract cannot be met"
+    ))
+}
+
+impl Kernel for Fp32ResidualRms {
+    fn supports_metadata_output_shapes(&self) -> bool {
+        true
+    }
+
+    fn resolve_output_shapes(
+        &self,
+        inputs: &[TensorMetadata<'_>],
+    ) -> Result<Option<Vec<Vec<usize>>>> {
+        if let [a, b, scale] = inputs
+            && [a, b, scale]
+                .into_iter()
+                .all(|t| t.present && t.dtype == DataType::Float32)
+            && a.shape == b.shape
+            && let Some((&width, _)) = a.shape.split_last()
+            && width > 0
+            && scale.shape == [width]
+        {
+            return Ok(Some(vec![a.shape.to_vec(), a.shape.to_vec()]));
+        }
+        Err(residual_rms_error(
+            "expected equal dense FP32 residual shapes and a scale vector matching the final axis",
+        ))
+    }
+
+    fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
+        let ([a, b, scale], [y, sum]) = (inputs, outputs) else {
+            return Err(residual_rms_error(
+                "expected ordered ports (a, b, scale) → (normalized, sum)",
+            ));
+        };
+        let Some((&width, leading)) = a.shape.split_last() else {
+            return Err(residual_rms_error(
+                "residual input has no normalization axis",
+            ));
+        };
+        if width == 0
+            || a.shape != b.shape
+            || scale.shape != [width]
+            || y.shape != a.shape
+            || sum.shape != a.shape
+            || inputs
+                .iter()
+                .any(|t| t.is_absent() || !t.is_contiguous() || t.dtype != DataType::Float32)
+            || [&*y, &*sum]
+                .into_iter()
+                .any(|t| !t.is_contiguous() || t.dtype != DataType::Float32)
+        {
+            return Err(residual_rms_error(
+                "ports must be dense FP32 with matching residual/output shapes and one scale per last-axis element",
+            ));
+        }
+        let groups = skip_norm_elements(leading, "residual batch")?;
+        if groups == 0 {
+            return Ok(());
+        }
+        let data_len = groups
+            .checked_mul(width)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or_else(|| residual_rms_error("residual byte extent exceeds addressable size"))?;
+        let groups = i32::try_from(groups)
+            .map_err(|_| residual_rms_error("too many residual rows for CUDA RMS normalization"))?;
+        let size = i32::try_from(width)
+            .map_err(|_| residual_rms_error("normalization axis exceeds signed CUDA indexing"))?;
+        let (a_ptr, b_ptr, scale_ptr, y_ptr, sum_ptr) = (
+            cuptr(a.data_ptr::<u8>().cast()),
+            cuptr(b.data_ptr::<u8>().cast()),
+            cuptr(scale.data_ptr::<u8>().cast()),
+            cuptr(y.data_ptr_mut::<u8>().cast_const().cast()),
+            cuptr(sum.data_ptr_mut::<u8>().cast_const().cast()),
+        );
+        let span = |pointer: u64, bytes: usize| {
+            pointer
+                .checked_add(bytes as u64)
+                .filter(|_| pointer != 0 && pointer.is_multiple_of(4))
+                .map(|end| (pointer, end))
+                .ok_or_else(|| residual_rms_error("unaligned or overflowing FP32 device range"))
+        };
+        let y_span = span(y_ptr, data_len)?;
+        let sum_span = span(sum_ptr, data_len)?;
+        let overlaps = |(a, b), (c, d)| a < d && c < b;
+        if overlaps(y_span, sum_span)
+            || [
+                span(a_ptr, data_len)?,
+                span(b_ptr, data_len)?,
+                span(scale_ptr, width * 4)?,
+            ]
+            .into_iter()
+            .any(|input| overlaps(y_span, input) || overlaps(sum_span, input))
+        {
+            return Err(residual_rms_error(
+                "normalized and sum outputs must be disjoint from one another and the inputs",
+            ));
+        }
+        let original = self
+            .runtime
+            .nvrtc_function(RMSNORM_MODULE, RMSNORM_SRC, "rmsnorm_f32")?;
+        let fused = self.runtime.nvrtc_function(
+            RMSNORM_MODULE,
+            RMSNORM_SRC,
+            "residual_rmsnorm_f32_exact",
+        )?;
+        let caps = self.runtime.capabilities();
+        let config = self.runtime.reduction_launch_config(
+            &original,
+            groups as u32,
+            norm_block_threads(
+                width,
+                groups as usize,
+                caps.multiprocessor_count(),
+                caps.max_threads_per_block(),
+            ),
+            4,
+        )?;
+        let mut builder = self.runtime.stream().launch_builder(&fused);
+        builder
+            .arg(&a_ptr)
+            .arg(&b_ptr)
+            .arg(&scale_ptr)
+            .arg(&y_ptr)
+            .arg(&sum_ptr)
+            .arg(&groups)
+            .arg(&size)
+            .arg(&self.epsilon);
+        // The layout and disjoint output spans above establish the kernel's dense ABI.
+        unsafe { builder.launch(config) }
+            .map_err(|error| driver_err("launch residual_rmsnorm_f32_exact", error))?;
         Ok(())
     }
 }

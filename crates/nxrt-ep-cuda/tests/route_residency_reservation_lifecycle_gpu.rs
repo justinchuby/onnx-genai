@@ -327,6 +327,7 @@ fn real_producer_installs_executor_scoped_banks_once() {
                 .coarse_route_bank_reservation(first.executor, value)
                 .unwrap()
                 .with_reservation_mut(|reservation, _| reservation.base_ptr())
+                .expect("live coarse route reservation")
         })
         .collect();
     let second_ranges: Vec<_> = bank
@@ -340,6 +341,7 @@ fn real_producer_installs_executor_scoped_banks_once() {
                 .coarse_route_bank_reservation(second.executor, value)
                 .unwrap()
                 .with_reservation_mut(|reservation, _| reservation.base_ptr())
+                .expect("live coarse route reservation")
         })
         .collect();
     assert!(
