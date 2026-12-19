@@ -1475,11 +1475,15 @@ schedules, including 6.82 ms for the reverse offset.
 
 #### Host projections during ANE prefill
 
-The fused CPU projection can use the AArch64 8×4 NEON kernel when
-four decoded weight rows fit the existing 4096-float scratch buffer.
-The worker borrows up to 64 tokens at a time, reuses the decoded rows
-and writes into its assigned columns. A single decode row keeps the
-original path.
+The fused CPU projection uses the AArch64 8×4 NEON kernel when four
+decoded weight rows fit the worker's 4096-float stack buffer. Wider
+Float32 banks in a fused multi-projection can borrow unused output
+staging from the admitted workspace. Each available slot holds four
+rows for one worker. Outputs that need staging have priority, and
+workers without slots continue with the original column loop. This
+does not increase the workspace request. The worker borrows up to 64
+tokens at a time, reuses the decoded rows and writes into its assigned
+columns. A single decode row keeps the original path.
 
 For Qwen2.5-0.5B on the same M5 Ultra, run the GGUF probe with
 `--ane-fp16 --ane-timing --benchmark 1 6 4 --prompt-len 379 --last-logits`
@@ -1497,6 +1501,19 @@ in the final isolated group reached 11.32 ms. All 100 texts matched
 the Drift control. The guard used mixed prefill on 30 overlapping
 prompts and zero isolated prompts. Recalibrate before deploying since
 the saved plan uses costs measured before this kernel change.
+
+On M5 Ultra with Qwen2.5-1.5B Q4_0, the wider path reduced 84-token
+prefill from 122.27 to 91.00 ms and 379-token prefill from 459.17 to
+290.85 ms. Run the probe with `--ane-fp16 --ane-timing --fixed-attention
+--benchmark 2 6 1 --prompt-lens 84,379 --last-logits --greedy-feedback`,
+context 512, seed IDs 100 200 300 and eight Rayon threads. These are
+pooled warm medians in ABBA process order. All 96 measured last-logit
+vectors matched across runs at the same length and step.
+
+In a separate two-request pipeline run with those prompt lengths and
+four decode steps, overlapping a four-layer prefix with the Drift suffix
+took 340.40 ms per pair versus 402.73 ms before. Whole Drift still won
+at 301.84 ms. Measure the actual serving workload before choosing a cut.
 
 #### Borrowed attention masks
 
