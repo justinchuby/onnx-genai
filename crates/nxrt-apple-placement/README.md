@@ -57,6 +57,28 @@ exported plan through the server with the same catalog and verify client
 outputs separately. A shared weight budget can change the precise set
 of regions in a split as soon as a second model also uses the ANE.
 
+To test a single split without enumerating combinations, use the same
+configuration with a smaller search budget.
+
+```python
+plan["drift_search"].update(split_probes=1, max_candidates=2)
+```
+
+With `include_split`, `require_drift_decode` and `whole_reference` enabled,
+`split_probes` picks up to that many models for separate full prefill
+trials. Each trial leaves all peers on whole Drift. The search ranks
+eligible models by median warm Drift prefill time per schedule, averaged
+with `arrival_mix` weights or equal weights. Ties follow `eligible` order.
+Inspect `ranked_prefill_ms` for model indices and scores. A large prefill
+time indicates work that might move. Only measured joint latency and
+prediction checks decide which plan to export.
+
+The planner reserves room for the largest possible set of selected
+models' tile, staging and weight variants before loading any checkpoint.
+Explicit layer cuts and guards keep their own candidate slots. Use the
+default exhaustive mode for weighted guard prompts or to test multiple
+full splits together. A shortlist can miss a faster combination.
+
 For deployments constrained by resident program count, set a positive
 `ane_max_regions` alongside `ane_weight_bytes` in the `--serve-plan` input.
 For example, `plan["ane_max_regions"] = 64` admits at most 64 regions

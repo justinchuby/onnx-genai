@@ -1,0 +1,132 @@
+//! Use measured primary work to prioritize independent prefill handoffs.
+//! A proposal still has to pass normal calibration and replay.
+use super::*;
+use nxrt_scheduler::fleet::workload::weighted_mean;
+use std::num::NonZeroU32;
+
+fn eligible<'a>(config: &'a Config, search: &'a DriftSearch) -> impl Iterator<Item = usize> + 'a {
+    search
+        .eligible
+        .iter()
+        .copied()
+        .filter(|&i| config.models[i].supports_split())
+}
+
+fn variants(
+    config: &Config,
+    search: &DriftSearch,
+    whole: &Placement,
+    index: usize,
+) -> anyhow::Result<Vec<Placement>> {
+    let mut split = whole.clone();
+    split.whole.retain(|&i| i != index);
+    split.decode_only.push(index);
+    let mut plans = vec![split];
+    config.expand_variants(search, &mut plans)?;
+    Ok(plans)
+}
+
+/// Before loading weights, account for the most expensive possible shortlist.
+/// Generate one owner's alternatives at a time, never their cross product.
+pub(super) fn reserve(
+    config: &Config,
+    search: &DriftSearch,
+    plans: &[Placement],
+) -> anyhow::Result<usize> {
+    let Some(limit) = search.split_probes else {
+        return Ok(0);
+    };
+    ensure!(
+        search.include_split && search.require_drift_decode,
+        "split_probes needs include_split and require_drift_decode. Enable both with whole_reference or omit split_probes"
+    );
+    #[cfg(feature = "ane")]
+    ensure!(
+        !config
+            .models
+            .iter()
+            .any(|m| m.guard_prompt_weights.is_some()),
+        "split_probes ranks one prompt per model. Omit split_probes for weighted guard prompts"
+    );
+    let whole = plans
+        .iter()
+        .find(|p| p.whole.len() == config.models.len())
+        .context(
+            "split_probes requires a whole reference. Include every model in drift_search.eligible",
+        )?;
+    let mut sizes = Vec::new();
+    for index in eligible(config, search) {
+        sizes.push(variants(config, search, whole, index)?.len());
+    }
+    ensure!(
+        !sizes.is_empty(),
+        "split_probes has no eligible handoff. Provide a fixed-attention model with positive decode_steps or omit split_probes"
+    );
+    sizes.sort_unstable_by(|a, b| b.cmp(a));
+    Ok(sizes
+        .into_iter()
+        .take(limit.get())
+        .fold(0, usize::saturating_add))
+}
+
+pub(super) struct Samples<'a> {
+    search: &'a DriftSearch,
+    limit: NonZeroUsize,
+    // Per schedule, then model. Exclude cold starts, queue and decode.
+    times: Vec<Vec<Vec<f64>>>,
+}
+
+impl<'a> Samples<'a> {
+    pub(super) fn new(config: &'a Config, placement: &Placement) -> Option<Self> {
+        let search = config.drift_search.as_ref()?;
+        let limit = search.split_probes?;
+        (placement.whole.len() == config.models.len()).then(|| Self {
+            search,
+            limit,
+            times: vec![vec![vec![]; config.models.len()]; config.schedules().len()],
+        })
+    }
+
+    pub(super) fn record(&mut self, schedule: usize, requests: &[Measure]) {
+        for (times, request) in self.times[schedule].iter_mut().zip(requests) {
+            times.push(request.prefill_ms);
+        }
+    }
+
+    pub(super) fn propose(
+        mut self,
+        config: &Config,
+        whole: &Placement,
+    ) -> anyhow::Result<Vec<Placement>> {
+        let mut ranking = vec![];
+        for i in eligible(config, self.search) {
+            let mut costs = Vec::new();
+            for (s, samples) in self.times.iter_mut().enumerate() {
+                let weight = config
+                    .arrival_mix()
+                    .map_or(NonZeroU32::MIN, |mix| mix[s].weight);
+                let times = &mut samples[i];
+                ensure!(
+                    !times.is_empty() && times.iter().all(|t| t.is_finite() && *t >= 0.),
+                    "missing or invalid prefill time for model {i}, schedule {s}. Rerun whole calibration"
+                );
+                costs.push((weight, Some(median(times))));
+            }
+            ranking.push((
+                i,
+                weighted_mean(&costs)
+                    .context("invalid prefill cost. Check schedule weights and timings")?,
+            ));
+        }
+        ranking.sort_by(|a, b| b.1.total_cmp(&a.1));
+        let mut plans = vec![];
+        for &(index, _) in ranking.iter().take(self.limit.get()) {
+            plans.extend(variants(config, self.search, whole, index)?);
+        }
+        println!(
+            "{}",
+            json!({"ranked_prefill_ms":ranking,"split_probes":self.limit,"split_candidates":plans.len()})
+        );
+        Ok(plans)
+    }
+}
