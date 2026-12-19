@@ -129,8 +129,12 @@ pub(super) fn compare(
             }
         }
         for (i, sample) in pair.iter_mut().enumerate() {
-            let (cost, pass) =
-                sample.summarize(config, arrival.schedule, ["guard_whole", "guard_trial"][i]);
+            let (cost, pass) = sample.summarize(
+                config,
+                arrival.schedule,
+                ["guard_whole", "guard_trial"][i],
+                index,
+            );
             costs[i] += cost * f64::from(arrival.weight.get());
             eligible[i] &= pass;
         }

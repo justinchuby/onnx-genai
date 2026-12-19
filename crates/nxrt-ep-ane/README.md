@@ -1283,6 +1283,25 @@ small["guard_prompts"] = [
 ]
 ```
 
+Both `prompt` and each entry in `guard_prompts` accept a string or an
+object with `text` and optional positive integer millisecond limits. For
+example, after constructing the list above, constrain the short request
+separately from a longer one.
+
+```python
+small["prompt"] = {"text": small["prompt"], "max_first_token_ms": 55}
+small["guard_prompts"][0] = {
+    "text": small["guard_prompts"][0],
+    "max_completion_ms": 500,
+}
+```
+
+`max_first_token_ms` and `max_completion_ms` constrain medians.
+`max_observed_first_token_ms` and `max_observed_completion_ms` constrain
+the slowest sample. Each uses the tighter of the model and request
+limits during calibration and replay. A peer keeps its base limits.
+These checks select plans offline. They provide no runtime deadline.
+
 By default the base prompt selects the placement and funds the regions.
 If a guard wins, its already resident sessions compare whole and guarded
 execution for each additional length. Peers keep their original prompts.
