@@ -29,7 +29,7 @@ pub(crate) async fn download(
     ApiJson(request): ApiJson<DownloadRequest>,
 ) -> Result<Json<Value>, ApiError> {
     let manager = manager(&state)?;
-    let model = manager.request_from_wire(request.model, request.revision, request.sidecars)?;
+    let model = manager.resolve_download(request.model, request.revision, request.sidecars)?;
     manager.start(model).await?;
     Ok(Json(json!({"success":true})))
 }

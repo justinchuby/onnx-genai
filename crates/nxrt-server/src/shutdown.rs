@@ -7,10 +7,7 @@ use axum::{
 };
 use futures_util::StreamExt;
 
-#[derive(Debug, thiserror::Error)]
-#[error("server is stopping; no new work is admitted; reconnect after the server restarts")]
-pub(crate) struct ServerStopping;
-
+pub(crate) use nxrt_serving::shutdown::ServerStopping;
 pub(crate) async fn admission(
     State(registry): State<crate::registry::ModelRegistry>,
     request: Request,
@@ -89,51 +86,21 @@ pub(crate) async fn serve<F>(
 where
     F: std::future::Future<Output = std::io::Result<()>> + Send + 'static,
 {
-    let registry = state.registry.clone();
-    let load_registry = registry.clone();
+    let runtime = state.runtime.clone();
     let replays = state.replays.clone();
-    let manager = state.model_manager.clone();
     let (stopped_tx, stopped_rx) = tokio::sync::oneshot::channel();
     let router = crate::app(state);
     let serving = crate::serve_listener_with_shutdown(listener, router, async move {
         let signal_result = signal.await;
-        let drivers = registry.begin_shutdown();
+        let shutdown = runtime.begin_shutdown();
         replays.shutdown();
-        let transfer_stop = manager
-            .as_ref()
-            .map(|manager| manager.request_shutdown())
-            .transpose();
-        let _ = stopped_tx.send((signal_result, drivers, transfer_stop, manager));
+        let _ = stopped_tx.send((signal_result, shutdown));
     })
     .await;
-    // Axum has now drained admitted HTTP waiters. Their blocking constructors
-    // were cancelled through the original ticket and awaited by their handlers.
-    let (signal_result, drivers, transfer_stop, manager) = stopped_rx.await.map_err(|_| {
+    let (signal_result, shutdown) = stopped_rx.await.map_err(|_| {
         anyhow::anyhow!("HTTP listener ended before its shutdown coordinator resolved")
     })?;
-    let load_done = load_registry.finish_shutdown_loads().await;
-    let retired_done = load_registry.finish_shutdown_retired().await;
-    let transfer_done = match manager {
-        Some(manager) => manager.finish_shutdown().await,
-        None => Ok(()),
-    };
-    // All pools were withdrawn together before any join. No async executor
-    // thread blocks while thread-affine model owners are destroyed.
-    let joined = match drivers {
-        Ok(drivers) => tokio::task::spawn_blocking(move || {
-            for driver in drivers {
-                driver.engine.join_shutdown();
-            }
-        })
-        .await
-        .map_err(anyhow::Error::from),
-        Err(error) => Err(error),
-    };
-    joined?;
-    retired_done?;
-    load_done?;
-    transfer_stop?;
-    transfer_done?;
+    shutdown.finish().await?;
     signal_result?;
     serving?;
     tracing::info!(
@@ -210,7 +177,7 @@ mod tests {
         )
         .unwrap();
         let retained = state.registry.resolve("shutdown-native").unwrap().unwrap();
-        let worker = retained.engine.workers.primary().clone();
+        let worker = retained.engine.test_workers().primary().clone();
         state.registry.unload("shutdown-native").unwrap();
         assert!(
             worker.is_running(),

@@ -202,9 +202,12 @@ hard process RSS ceiling.
 | Model construction | `crates/nxrt-mobius` |
 | Generation and workflows | `crates/nxrt-engine`, `nxrt-metadata` |
 | KV storage and scheduling | `crates/nxrt-kv`, `nxrt-scheduler` |
+| [Rust serving API](docs/RUST_SERVING.md) | `nxrt-serving`, `nxrt` with feature `serving` |
 | CLI and HTTP serving | `crates/nxrt-cli`, `nxrt-server` |
 
 ## Documentation and development
+
+Build a [custom Rust server](docs/RUST_SERVING.md) with the same generation and continuous batching APIs as `nxrt-server`.
 
 Start with the [documentation index](docs/README.md). Design documents can
 include proposed work; use implementation notes, tests, and dated validation

@@ -4,6 +4,8 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+#[cfg(test)]
+use crate::types::ReasoningEffort;
 use anyhow::Context;
 use axum::{
     Json,
@@ -11,40 +13,42 @@ use axum::{
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response, Sse, sse::Event},
 };
+#[cfg(test)]
+use nxrt_engine::GenerateConstraint;
+#[cfg(test)]
+use nxrt_engine::GeneratePrompt;
 use nxrt_engine::{
-    DryConfig, EmbeddingOptions, EngineGovernorError, GenerateConstraint, GovernorSnapshot,
-    MirostatConfig, MirostatVersion, PackageExecutionError, ResourceLimit, SamplingOverrides,
-    TokenLogprob, XtcConfig, parse_resource_limit,
+    EngineGovernorError, GovernorSnapshot, PackageExecutionError, ResourceLimit, SamplingOverrides,
+    TokenLogprob, parse_resource_limit,
 };
-use nxrt_engine::{
-    FinishReason, GenerateOptions, GeneratePrompt, GenerateRequest, GenerateResult,
-    multimodal::MultimodalInput,
-};
+use nxrt_engine::{FinishReason, GenerateOptions, GenerateResult};
+#[cfg(test)]
 use nxrt_metadata::GenerationDefaults;
-use nxrt_model_io::{ChatMessage as TemplateChatMessage, ChatTemplate, Tokenizer};
+#[cfg(test)]
+use nxrt_model_io::ChatTemplate;
+#[cfg(test)]
+use nxrt_model_io::Tokenizer;
+#[cfg(test)]
+use nxrt_serving::state::DEFAULT_MAX_OUTPUT_TOKENS;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
 use tokio_stream::wrappers::ReceiverStream;
 
 use crate::{
-    driver::{
-        DriverEvent, DriverFailure, DriverFailureKind, DriverGeneration, GenerateSubmitError,
-    },
-    lease::{ModelSessionPlacement, SessionLeaseGuard},
-    registry::{ModelHandle, ModelRegistry},
-    session::{SessionCloseError, SessionRegistry, SessionRegistryError},
+    driver::{DriverEvent, DriverFailure, DriverFailureKind, GenerateSubmitError},
+    registry::ModelHandle,
+    session::{SessionCloseError, SessionRegistryError},
     sse::{
         StopBoundaryBuffer, completion_chunk, completion_done_chunk, content_chunk,
         reasoning_chunk, role_chunk, send_completion_stream_chunk, send_stream_chunk,
         send_workflow_publications, text_before_stop, tool_call_delta_chunks,
     },
-    state::{AppState, DEFAULT_MAX_OUTPUT_TOKENS, ServerConfig},
+    state::AppState,
     types::{
         ChatChoice, ChatCompletionRequest, ChatCompletionResponse, ChatLogprobs, ChatMessage,
         ChatMessageContent, ChatMessageToolCall, ChatTokenLogprob, ChatTopLogprob,
         CompletionChoice, CompletionLogprobs, CompletionRequest, CompletionResponse, EmbeddingData,
-        EmbeddingInput, EmbeddingRequest, EmbeddingResponse, EmbeddingUsage, EmbeddingVector,
-        InputAudio, ReasoningEffort, StopInput, ToolChoice, ToolChoiceMode, Usage,
+        EmbeddingRequest, EmbeddingResponse, EmbeddingUsage, EmbeddingVector, StopInput, Usage,
         WireChatCompletionRequest,
     },
 };
@@ -99,7 +103,7 @@ const MAX_SESSION_ID_LEN: usize = 128;
 const OVERLOAD_RETRY_AFTER_SECS: u64 = 1;
 const MEMORY_OVERLOAD_MESSAGE: &str =
     "request exceeds the configured KV memory limit; retry later or reduce context/output length";
-const MAX_CHAT_TOP_LOGPROBS: usize = 20;
+
 const MAX_COMPLETION_LOGPROBS: usize = 5;
 /// Path of the downloadable Perfetto trace endpoint, reported by the trace
 /// status endpoint so clients can discover the export without guessing.
@@ -514,32 +518,8 @@ pub(crate) struct ApiError {
     startup_context: bool,
 }
 
-struct PreparedGenerateRequest {
-    request: GenerateRequest,
-    response_prefix: Option<String>,
-    prompt_tokens: usize,
-}
-
-pub(crate) struct PreparedCompletion {
-    pub(crate) generation: CompletionGeneration,
-    prompt_tokens: usize,
-}
-
-pub(crate) enum CompletionGeneration {
-    Plain(GenerateRequest),
-    Fim {
-        tokens: Vec<u32>,
-        options: GenerateOptions,
-    },
-}
-impl CompletionGeneration {
-    fn options_mut(&mut self) -> &mut GenerateOptions {
-        match self {
-            Self::Plain(request) => &mut request.options,
-            Self::Fim { options, .. } => options,
-        }
-    }
-}
+#[cfg(test)]
+pub(crate) use nxrt_serving::prompt::CompletionGeneration;
 /// `error.type` for a request that conflicts with the state or the capability of
 /// what is loaded.
 ///
@@ -865,46 +845,37 @@ fn map_registry_error(err: crate::registry::RegistryError) -> ApiError {
     ApiError::internal("model registry failed")
 }
 
-/// Route a request to the correct loaded model.
-///
-/// - **Non-empty `requested`** — resolves the exact id.  If the model is
-///   configured but not currently loaded, it is lazily loaded (blocking the
-///   request until ready).  Returns a 404 only if the id is not configured at
-///   all; never falls back to the default model for a named request.
-/// - **Empty `requested`** — falls back to the default model, lazily loading it
-///   if necessary, preserving the single-model UX where clients omit `model`.
 pub(crate) async fn resolve_model(
     registry: &crate::registry::ModelRegistry,
     requested: &str,
 ) -> Result<Arc<ModelHandle>, ApiError> {
-    // Fast path: already loaded (handles empty -> default).
-    if let Some(handle) = registry.resolve(requested).map_err(map_registry_error)? {
-        return Ok(handle);
-    }
-    // Determine the concrete id to lazily load.
-    let id = if requested.trim().is_empty() {
-        registry
-            .default_id()
-            .map_err(map_registry_error)?
-            .ok_or_else(|| ApiError::unavailable("no model is ready; download a model with POST /models or select a configured model"))?
-    } else {
-        requested.to_string()
-    };
-    if !registry
-        .contains_available(&id)
-        .map_err(map_registry_error)?
-    {
-        return Err(ApiError::not_found(format!(
-            "model '{requested}' not found"
-        )));
-    }
-    registry
-        .load(&id)
-        .await
-        .map_err(|error| map_model_load_error(&id, error))
+    use crate::registry::ModelResolutionError;
+    registry.resolve_or_load(requested).await.map_err(|error| match error {
+        ModelResolutionError::Registry(error) => map_registry_error(error),
+        ModelResolutionError::NoDefault => ApiError::unavailable("no model is ready; download a model with POST /models or select a configured model"),
+        ModelResolutionError::Unknown(_) => ApiError::not_found(error.to_string()),
+        ModelResolutionError::Load {id,source} => map_model_load_error(&id,source),
+    })
 }
+impl From<nxrt_serving::model_management::ModelError> for ApiError {
+    fn from(error: nxrt_serving::model_management::ModelError) -> Self {
+        use nxrt_serving::model_management::ModelErrorKind;
+        match error.kind {
+            ModelErrorKind::InvalidRequest => Self::invalid_request(error.message),
+            ModelErrorKind::Unavailable => Self::unavailable(error.message),
+            ModelErrorKind::Capacity => Self::too_many_requests(error.message),
+            ModelErrorKind::Conflict => Self::conflict(error.message),
+            ModelErrorKind::Internal => Self::internal(error.message),
+        }
+    }
+}
+
 fn map_model_load_error(id: &str, error: anyhow::Error) -> ApiError {
-    if let Some(admission) = error.downcast_ref::<ApiError>() {
+    if let Some(admission) = error.downcast_ref::<nxrt_serving::model_management::ModelError>() {
+        let mut response = ApiError::from(admission.clone());
+        response.message = format!("{error:#}");
+        response
+    } else if let Some(admission) = error.downcast_ref::<ApiError>() {
         let mut response = admission.clone();
         response.message = format!("{error:#}");
         response
@@ -922,62 +893,6 @@ fn map_model_load_error(id: &str, error: anyhow::Error) -> ApiError {
         ApiError::unavailable(format!("{error:#}"))
     } else {
         ApiError::internal(format!("failed to load model '{id}': {error:#}"))
-    }
-}
-
-/// Close a session the registry let go of, on the model that owns it, under the
-/// lease it was handed back holding.
-///
-/// The engine is resolved from the guard rather than passed in. That is the
-/// whole point of the guard carrying a model: the registry spans every loaded
-/// model, so the conversation an eviction hands back is routinely *not* the one
-/// the evicting request is working on. Closing it on the caller's engine would
-/// have destroyed whatever conversation happened to share its placement there —
-/// and two engines sharing a placement is the normal case, since every engine
-/// numbers its sessions from its own counter.
-///
-/// The guard is consumed here, so the lease is released exactly when the engine
-/// has answered — never earlier, which would let a turn start on a session that
-/// is being closed, and never later, which would strand the id.
-async fn close_leased_session(
-    registry: &ModelRegistry,
-    lease: SessionLeaseGuard,
-) -> Result<(), ApiError> {
-    let model = lease.model().as_str().to_string();
-    let Some(handle) = registry.resolve(&model).map_err(map_registry_error)? else {
-        // The model was unloaded while this conversation was bound to it. Its
-        // engine — and therefore the session — is already gone, so there is
-        // nothing left to close; dropping the guard frees the lease.
-        tracing::warn!(
-            model = %model,
-            "session's model is no longer loaded; its engine session went with it",
-        );
-        return Ok(());
-    };
-    if lease.placement().instance() != handle.engine.workers.model_instance() {
-        // No current engine can interpret a retired pool's local ids. An old
-        // in-flight handle retains its own state until that owner is released.
-        tracing::debug!(model=%model,"retired session removed without touching the current model instance");
-        return Ok(());
-    }
-    handle.engine.close_session(lease).await.map_err(|err| {
-        err.chain()
-            .find_map(|source| source.downcast_ref::<crate::worker::WorkerUnavailable>())
-            .map_or_else(
-                || ApiError::internal(format!("session close failed: {err}")),
-                |unavailable| ApiError::unavailable(unavailable.to_string()),
-            )
-    })
-}
-
-/// Close an evicted binding, if the registry handed one back.
-async fn close_evicted_session(
-    registry: &ModelRegistry,
-    evicted: Option<SessionLeaseGuard>,
-) -> Result<(), ApiError> {
-    match evicted {
-        Some(evicted) => close_leased_session(registry, evicted).await,
-        None => Ok(()),
     }
 }
 
@@ -1019,6 +934,17 @@ fn now_unix() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
+}
+
+impl From<nxrt_serving::prompt::InputError> for ApiError {
+    fn from(value: nxrt_serving::prompt::InputError) -> Self {
+        use nxrt_serving::prompt::InputError::*;
+        match value {
+            Invalid(msg) => Self::invalid_request(msg),
+            Internal(msg) => Self::internal(msg),
+            TooManyRequests(msg) => Self::too_many_requests(msg),
+        }
+    }
 }
 
 #[cfg(test)]

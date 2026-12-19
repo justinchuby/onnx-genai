@@ -43,7 +43,7 @@ pub(crate) async fn responses_tokens(
     reject_windowed_chat_images(&handle, &request)?;
     super::llama::validate_extensions(&request)?;
     Ok(Json(
-        json!({"object":"response.input_tokens", "input_tokens":super::completions::count_model_input_tokens(&request, &handle, &state.config).await?}),
+        json!({"object":"response.input_tokens", "input_tokens":super::completions::count_model_input_tokens(&request, &handle, &state.runtime.config).await?}),
     ))
 }
 pub(crate) async fn messages_tokens(
@@ -58,7 +58,7 @@ pub(crate) async fn messages_tokens(
     reject_windowed_chat_images(&handle, &request)?;
     super::llama::validate_extensions(&request)?;
     Ok(Json(
-        json!({"input_tokens": super::completions::count_model_input_tokens(&request, &handle, &state.config).await?}),
+        json!({"input_tokens": super::completions::count_model_input_tokens(&request, &handle, &state.runtime.config).await?}),
     ))
 }
 
@@ -1392,10 +1392,9 @@ mod transport_tests {
             "shared Responses execution fixture",
         )
         .unwrap();
-        let options = super::super::completions::build_generate_options_with_tokenizer(
-            &request, &tokenizer, 1,
-        )
-        .unwrap();
+        let options =
+            nxrt_serving::prompt::build_generate_options_with_tokenizer(&request, &tokenizer, 1)
+                .unwrap();
         assert_eq!(options.logprob_source, nxrt_engine::LogprobSource::Model);
         assert_eq!(options.top_logprobs, Some(1));
         assert!(options.logit_bias.contains_key(&4));

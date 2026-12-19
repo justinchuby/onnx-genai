@@ -182,15 +182,15 @@ mod systemone_decisions {
     #[tokio::test]
     async fn systemone_checks_all_preparation_and_capacity_before_execution() {
         let mut state = fixture();
-        state.config.max_decision_questions = std::num::NonZeroUsize::new(1).unwrap();
+        state.runtime.config.max_decision_questions = std::num::NonZeroUsize::new(1).unwrap();
         let (status, _) = call(app(state), "POST", "/v1/systemone", request("hello")).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         let mut state = fixture();
-        state.config.max_decision_options = std::num::NonZeroUsize::new(1).unwrap();
+        state.runtime.config.max_decision_options = std::num::NonZeroUsize::new(1).unwrap();
         let (status, _) = call(app(state), "POST", "/v1/systemone", request("hello")).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         let mut state = fixture();
-        state.config.max_decision_input_tokens = std::num::NonZeroUsize::new(2).unwrap();
+        state.runtime.config.max_decision_input_tokens = std::num::NonZeroUsize::new(2).unwrap();
         let (status, result) = call(app(state), "POST", "/v1/systemone", request("hello")).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{result}");
         assert!(
@@ -201,8 +201,9 @@ mod systemone_decisions {
         );
         for (bytes, operations) in [(3, 1_000_000), (4 * 1024 * 1024, 1)] {
             let mut state = fixture();
-            state.config.max_decision_prompt_bytes = std::num::NonZeroUsize::new(bytes).unwrap();
-            state.config.max_decision_template_operations =
+            state.runtime.config.max_decision_prompt_bytes =
+                std::num::NonZeroUsize::new(bytes).unwrap();
+            state.runtime.config.max_decision_template_operations =
                 std::num::NonZeroU64::new(operations).unwrap();
             let (status, result) =
                 call(app(state), "POST", "/v1/systemone", request("hello")).await;

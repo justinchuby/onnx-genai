@@ -26,9 +26,13 @@ use clap::Args;
 use nxrt_engine::{
     EngineConfig, EngineDecodeBackend, ImportedKvStorage, ResourceLimit, parse_resource_limit,
 };
+#[cfg(test)]
 use nxrt_model_io::gguf_source::GgufSourceSelection;
 
-#[cfg(feature = "native-backend")]
+#[cfg(all(
+    feature = "native-backend",
+    any(test, all(target_os = "macos", target_arch = "aarch64"))
+))]
 use nxrt_engine::NativeDecodeDevice;
 
 /// Implemented speculative strategies.
@@ -277,55 +281,7 @@ pub struct EngineArgs {
     pub device: Option<DeviceChoice>,
 }
 
-/// A `--device` value. `Auto` is distinct from an absent flag only in intent;
-/// both defer to the model's declared providers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DeviceChoice {
-    /// Take the device from the model's declared execution providers.
-    Auto,
-    /// Decode on the CPU.
-    Cpu,
-    /// Decode on CUDA, optionally on a named device index.
-    Cuda(Option<u32>),
-}
-
-/// Parse a `--device` value.
-///
-/// Refuses anything else rather than silently falling back: a user who asks for
-/// a device they cannot have should be told, not quietly given the CPU. That
-/// silent fallback is exactly what #1064 documents.
-pub fn parse_device(input: &str) -> Result<DeviceChoice, String> {
-    let raw = input.trim();
-    let lowered = raw.to_ascii_lowercase();
-    match lowered.as_str() {
-        "auto" => Ok(DeviceChoice::Auto),
-        "cpu" => Ok(DeviceChoice::Cpu),
-        "cuda" | "gpu" => Ok(DeviceChoice::Cuda(None)),
-        _ => match lowered.strip_prefix("cuda:") {
-            Some(index) => index
-                .parse::<u32>()
-                .map(|index| DeviceChoice::Cuda(Some(index)))
-                .map_err(|_| {
-                    format!("'{raw}' is not a valid device: expected a CUDA index, as in 'cuda:0'")
-                }),
-            None => Err(format!(
-                "'{raw}' is not a valid device: expected 'auto', 'cpu', 'cuda', or 'cuda:N'"
-            )),
-        },
-    }
-}
-
-/// Parse a `--backend` value.
-pub fn parse_decode_backend(name: &str) -> Result<EngineDecodeBackend, String> {
-    name.parse::<EngineDecodeBackend>().map_err(|_| {
-        format!(
-            "What: {name:?} is not a decode backend. \
-             Why: the choices are fixed by the engine, not by the model. \
-             How: use auto, ort, or native."
-        )
-    })
-}
-
+pub use nxrt_serving::runtime_args::{DeviceChoice, parse_decode_backend, parse_device};
 /// The name `--backend` would have been given for `backend`.
 pub fn decode_backend_name(backend: EngineDecodeBackend) -> &'static str {
     backend.as_str()
@@ -399,12 +355,12 @@ fn parse_gguf_source_config(value: &str) -> Result<(String, std::path::PathBuf),
 impl EngineArgs {
     /// Fold these flags into an [`EngineConfig`].
     pub fn to_config(&self) -> anyhow::Result<EngineConfig> {
-        let mut config = EngineConfig {
-            decode_backend: self.backend,
-            mmproj: self.mmproj.clone().map(GgufSourceSelection::Discover),
-            ..EngineConfig::default()
-        };
-        config.gguf_import.hf_config = self.hf_config.clone();
+        let mut config = nxrt_serving::runtime_args::preset_config(
+            self.backend,
+            self.device,
+            self.mmproj.clone(),
+            self.hf_config.clone(),
+        )?;
         #[cfg(feature = "native-backend")]
         {
             config.gguf_import.windowed_image_max_peak_kv_bytes =
@@ -435,7 +391,7 @@ impl EngineArgs {
         if let Some(limit) = self.disk_spill_limit {
             config.limits.disk_spill_limit = Some(limit);
         }
-        self.apply_device(&mut config);
+
         #[cfg(feature = "native-backend")]
         {
             config.gguf_import.fixed_attention = self.fixed_attention;
@@ -621,30 +577,8 @@ impl EngineArgs {
     /// selected the backend as a side effect — and that behaviour is the one
     /// users expect, so it now applies everywhere.
     pub fn resolved_backend(&self) -> EngineDecodeBackend {
-        match (self.backend, self.device) {
-            (EngineDecodeBackend::Auto, Some(DeviceChoice::Cpu | DeviceChoice::Cuda(_))) => {
-                EngineDecodeBackend::Native
-            }
-            (backend, _) => backend,
-        }
+        nxrt_serving::runtime_args::resolved_backend(self.backend, self.device)
     }
-
-    #[cfg(feature = "native-backend")]
-    fn apply_device(&self, config: &mut EngineConfig) {
-        config.decode_backend = self.resolved_backend();
-        match self.device {
-            None | Some(DeviceChoice::Auto) => {}
-            Some(DeviceChoice::Cpu) => {
-                config.native_device = Some(NativeDecodeDevice::Cpu);
-            }
-            Some(DeviceChoice::Cuda(index)) => {
-                config.native_device = Some(NativeDecodeDevice::Cuda { index });
-            }
-        }
-    }
-
-    #[cfg(not(feature = "native-backend"))]
-    fn apply_device(&self, _config: &mut EngineConfig) {}
 }
 
 /// CPU resource controls.

@@ -11,13 +11,14 @@ categories = ["web-programming::http-server", "science"]
 [features]
 ane = ["native-backend", "dep:nxrt-apple-placement"]
 # Test-only provider-return/selection gate; no HTTP or CLI surface.
-workflow-test-support = ["nxrt-engine/workflow-test-support"]
+workflow-test-support = ["nxrt-serving/workflow-test-support", "nxrt-engine/workflow-test-support"]
 default = ["metrics", "cuda-13000", "native-backend"]
 # Exposes the allocation-free atomic registry at GET /metrics in Prometheus format.
 metrics = []
 # Our hand-written CUDA EP plus everything `ort-cuda` provides, and the native
 # backend needed to reach it. Requires a CUDA host to build (e.g. H200).
 native-cuda = [
+    "nxrt-serving/native-cuda",
     "native-backend",
     "ort-cuda",
     "nxrt-engine/native-cuda",
@@ -26,28 +27,21 @@ native-cuda = [
 # (CUDA 13) plus the cudarc GPU sampler in `nxrt-ort`, WITHOUT the
 # nxrt-native CUDA kernel crate. This is what the `nxrt-server` wheel's
 # CUDA build uses; GPU ONNX Runtime comes from the `onnxruntime-gpu` wheel.
-ort-cuda = ["nxrt-engine/ort-cuda"]
+ort-cuda = ["nxrt-serving/ort-cuda", "nxrt-engine/ort-cuda"]
 # The engine forwards the CUDA API version to its own runtime dependencies.
 # Use `--no-default-features` and enable exactly one to override CUDA 13.0.
-cuda-12060 = ["nxrt-engine/cuda-12060"]
-cuda-12080 = ["nxrt-engine/cuda-12080"]
-cuda-12090 = ["nxrt-engine/cuda-12090"]
-cuda-13000 = ["nxrt-engine/cuda-13000"]
+cuda-12060 = ["nxrt-serving/cuda-12060", "nxrt-engine/cuda-12060"]
+cuda-12080 = ["nxrt-serving/cuda-12080", "nxrt-engine/cuda-12080"]
+cuda-12090 = ["nxrt-serving/cuda-12090", "nxrt-engine/cuda-12090"]
+cuda-13000 = ["nxrt-serving/cuda-13000", "nxrt-engine/cuda-13000"]
 # Enables native decoder execution for models containing native-only operators.
-native-backend = ["nxrt-engine/native-backend"]
+native-backend = ["nxrt-serving/native-backend", "nxrt-engine/native-backend"]
 
 [dependencies]
+nxrt-serving.workspace = true
 nxrt-model-io = { workspace = true }
-cap-std = "4.0.3"
-nxrt-memory-api = { workspace = true }
 nxrt-engine = { path = "../nxrt-engine", version = "=0.1.0-dev.8", default-features = false }
 nxrt-metadata = { workspace = true }
-nxrt-scheduler = { workspace = true }
-onnx-model-package = { workspace = true }
-# default-features = false so callers overriding the default CUDA 13.0 selector
-# with `--no-default-features` do not accidentally unify in a second cudarc CUDA
-# binding version from this inter-crate dependency.
-nxrt-ort = { path = "../nxrt-ort", version = "=0.1.0-dev.8", default-features = false }
 nxrt-preprocess = { workspace = true }
 tokio = { workspace = true }
 axum = { workspace = true, features = ["multipart"] }
@@ -55,7 +49,6 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 serde_path_to_error = { workspace = true }
 serde_yaml = { workspace = true }
-regex = "1.12"
 tempfile = "3"
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
@@ -72,16 +65,16 @@ base64 = "0.22"
 sha2 = { workspace = true }
 subtle = "2.6"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
-toml = { version = "0.8", default-features = false, features = ["parse"] }
 image = { workspace = true, features = ["png", "jpeg"] }
 
 [target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
 nxrt-apple-placement = { path = "../nxrt-apple-placement", version = "=0.1.0-dev.8", optional = true }
 
-[target.'cfg(unix)'.dependencies]
-libc = "0.2"
-
 [dev-dependencies]
+nxrt-ort = { path = "../nxrt-ort", version = "=0.1.0-dev.8", default-features = false }
+regex = "1.12"
+nxrt-memory-api = { workspace = true }
+nxrt-serving = { workspace = true, features = ["test-support"] }
 fancy-regex = { package = "nxrt-fancy-regex", path = "../nxrt-fancy-regex", version = "=0.1.0-dev.8" }
 half = { workspace = true }
 nxrt-loader = { workspace = true }

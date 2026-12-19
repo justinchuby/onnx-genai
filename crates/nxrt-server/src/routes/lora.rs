@@ -13,7 +13,7 @@ async fn model(
         ))
     })?;
     let handle = super::llama::queried_model(state, &query).await?;
-    handle.engine.workers.primary_sender().map_err(|error| {
+    handle.engine.check_primary().map_err(|error| {
         let mut failure=ApiError::unavailable(format!("LoRA model owner is unavailable: {error}; reload the model after resolving the worker failure"));
         failure.retry_after_secs=Some(1);
         failure

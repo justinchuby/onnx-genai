@@ -24,62 +24,64 @@ use tracing::Instrument;
 
 const MEDIA_UPLOAD_BODY_LIMIT: usize = 25 * 1024 * 1024;
 
-mod audio_input;
+use nxrt_serving::audio_input;
 mod auth;
 mod cli;
-mod model_preset;
+use nxrt_serving::model_preset;
 mod startup_source;
 pub use model_preset::ModelPresetRuntime;
 mod completion_control;
-mod output_defaults;
+use nxrt_serving::output_defaults;
 pub use output_defaults::OutputConstraintDefault;
 mod startup_constraint_arg;
 mod startup_source_arg;
 pub use startup_constraint_arg::{StartupConstraintArgs, StartupGrammar, StartupJsonSchema};
 mod cors;
 pub use cors::{CorsConnectionInfo, CorsListeningAddress, CorsPolicy};
-mod driver;
-mod image_generation;
-mod lease;
+use nxrt_serving::driver;
+use nxrt_serving::image_generation;
+#[cfg(test)]
+use nxrt_serving::lease;
 mod lora;
 mod media_input;
 mod metrics;
-mod model_cache;
-mod model_hub;
+use nxrt_serving::model_cache;
+use nxrt_serving::model_hub;
 mod model_management;
-mod models_config;
+use nxrt_serving::models_config;
 mod ping;
 pub use ping::SsePingInterval;
 mod realtime;
-mod reasoning_defaults;
+use nxrt_serving::reasoning_defaults;
 pub use reasoning_defaults::{ReasoningBudgetTokens, ReasoningDefaults};
+#[cfg(test)]
 mod reasoning_request;
 mod registry;
 mod replay;
 mod routes;
 pub mod runtime_args;
-mod session;
+use nxrt_serving::session;
 mod shutdown;
-mod slot_storage;
-mod slots;
-mod speculation;
-mod speech;
+use nxrt_serving::slot_storage;
+use nxrt_serving::slots;
+use nxrt_serving::speculation;
+use nxrt_serving::speech;
 mod sse;
 mod state;
 mod timings;
-mod tool_protocol;
+use nxrt_serving::tool_protocol;
 mod types;
 mod video_jobs;
 mod webui;
-mod worker;
-mod worker_backing;
-mod world_model;
+use nxrt_serving::worker;
+
+use nxrt_serving::world_model;
 
 pub use auth::ApiKeys;
 pub use models_config::{ModelSpec, ModelsConfig, from_models_dir};
 pub use nxrt_engine::multimodal::MultimodalSpecs;
+pub use nxrt_serving::EvictionPolicy;
 pub use realtime::RealtimeLimits;
-pub use registry::EvictionPolicy;
 pub use state::{
     AppState, ParallelWorkerCount, ServerConfig, default_node_id, parse_kv_cache_dtype,
 };

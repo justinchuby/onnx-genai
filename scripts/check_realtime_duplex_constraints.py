@@ -44,6 +44,10 @@ FIXED = [
 ]
 
 
+def test_package(selector: str) -> str:
+    return "nxrt-serving" if selector.startswith("realtime::tools::") else "nxrt-server"
+
+
 def source_identity(
     tree: Path, config: Path | None, environment: dict[str, str], *, baseline: bool = False
 ) -> dict:
@@ -68,7 +72,12 @@ def source_identity(
                 "crates/nxrt-server/Cargo.toml",
                 "crates/nxrt-engine/Cargo.toml",
                 "crates/nxrt-server/src/realtime.rs",
-                "crates/nxrt-server/src/realtime/tools.rs",
+                *(["crates/nxrt-server/src/realtime/tools.rs"] if baseline else [
+                    "crates/nxrt-serving/Cargo.toml",
+                    "crates/nxrt-serving/src/realtime.rs",
+                    "crates/nxrt-serving/src/realtime/tools.rs",
+                    "crates/nxrt-serving/src/realtime/session.rs",
+                ]),
                 "crates/nxrt-server/src/realtime/websocket.rs",
                 "crates/nxrt-engine/src/realtime.rs",
                 "crates/nxrt-engine/src/byte_grammar.rs",
@@ -130,6 +139,7 @@ def main() -> None:
     environment = dict(os.environ, CARGO_TARGET_DIR=target_dir)
     metadata = {
         "command": command,
+        "fixed_packages": {selector: test_package(selector) for selector in FIXED},
         "target_dir": environment["CARGO_TARGET_DIR"],
         "inputs": inputs,
         "expected_fixed_cases": FIXED,
@@ -138,7 +148,9 @@ def main() -> None:
     print(f"Native duplex validation logs: {output}", flush=True)
 
     def execute(tree: Path, selector: str, label: str, listing: bool = False):
-        invocation = command + [selector, "--", "--exact", "--nocapture"]
+        invocation = command.copy()
+        invocation[invocation.index("-p") + 1] = test_package(selector)
+        invocation += [selector, "--", "--exact", "--nocapture"]
         if listing:
             invocation.append("--list")
         path = output / f"{label}.log"
