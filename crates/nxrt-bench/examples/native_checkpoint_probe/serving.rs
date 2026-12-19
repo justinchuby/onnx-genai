@@ -330,6 +330,10 @@ impl Config {
                     "model {i} split_cut_probes requires split_probes, Drift eligibility, fixed attention and positive decode_steps. Enable these or omit split_cut_probes"
                 );
             }
+            ensure!(
+                m.ane_tile_probes.is_none() || m.ane_tile_search_max.is_some(),
+                "model {i} ane_tile_probes requires ane_tile_search_max. Set an aligned tile cap or omit the probe count"
+            );
             if let Some(max) = m.ane_tile_search_max {
                 nxrt_ep_ane::prefill::Profile::validate_prefill_tile_limit(max)
                     .with_context(|| format!("model {i} ane_tile_search_max={max}"))?;
@@ -735,6 +739,7 @@ struct Model {
     #[serde(default)]
     ane_tile_candidates: Vec<NonZeroUsize>,
     ane_tile_search_max: Option<NonZeroUsize>,
+    ane_tile_probes: Option<NonZeroUsize>,
     ane_decode: bool,
     /// Preserve native decoder state when no fixed KV handoff is available.
     #[serde(default)]
@@ -758,6 +763,10 @@ fn default_tile_rows() -> NonZeroUsize {
 }
 
 impl Model {
+    fn tile_probes(&self) -> NonZeroUsize {
+        self.ane_tile_probes.unwrap_or(NonZeroUsize::MIN)
+    }
+
     fn supports_split(&self) -> bool {
         !self.dynamic_attention && self.decode_steps > 0
     }
@@ -1146,7 +1155,9 @@ fn serve(
     };
     let mut tile_offers = Vec::new();
     if let Some(max) = tile_search {
-        for tile_rows in profile.prefill_tile_candidates(admission_rows, max)? {
+        for tile_rows in
+            profile.prefill_tile_candidates(admission_rows, max, model.tile_probes())?
+        {
             let alternative = nxrt_ep_ane::prefill::Profile {
                 tile_rows,
                 ..profile
@@ -2346,9 +2357,7 @@ fn run_budget(config: Config) -> anyhow::Result<()> {
             config.drift_search.is_none(),
             |workers, assigned, admission, _ready| {
                 smaller = admission.smaller;
-                if let Some(candidate) = split_probes::tile_candidate(&config, &drift, _ready)? {
-                    pending.push_back(candidate);
-                }
+                pending.extend(split_probes::tile_candidates(&config, &drift, _ready)?);
                 #[cfg(feature = "ane")]
                 pending.extend(prefix_cuts::proposals(&config, &drift, _ready, assigned)?);
                 if let Some(i) = drift.decode_guard {
@@ -2772,6 +2781,7 @@ mod tests {
             ane_tile_rows: default_tile_rows(),
             ane_tile_candidates: vec![],
             ane_tile_search_max: None,
+            ane_tile_probes: None,
             ane_decode: true,
             pipeline_cuts: vec![],
             prefill_cuts: vec![],
@@ -3357,7 +3367,7 @@ mod tests {
         assert!(retry(&split, 1, 5).is_none());
         assert!(retry(&split, 0, 0).is_none());
         let first = retry(&split, 0, 5).unwrap();
-        assert!(split_probes::tile_candidate(&config, &first, &[])?.is_none());
+        assert!(split_probes::tile_candidates(&config, &first, &[])?.is_empty());
         assert_eq!(config.for_candidate(&first).ane_max_regions, Some(nz(5)));
         assert_eq!(config.ane_max_regions, Some(nz(12)));
         assert!(retry(&retry(&first, 0, 3).unwrap(), 0, 1).is_none());
@@ -3378,7 +3388,7 @@ mod tests {
     }
 
     #[test]
-    fn tile_search_scores_the_whole_budget_and_only_measures_one_winner() -> anyhow::Result<()> {
+    fn tile_search_ranks_strict_fleet_gains_within_the_probe_limit() -> anyhow::Result<()> {
         let mut config: Config = serde_json::from_value(json!({
             "ane_weight_bytes": 300, "ane_max_regions": 1, "setup_us_per_region": 0,
             "runs": 3, "models": [model(1), model(2)]
@@ -3398,10 +3408,16 @@ mod tests {
             offer.prefill_saved_us = gain;
             inputs[0].tile_offers.push((nz(width), vec![offer.clone()]));
         }
-        assert!(split_probes::tile_candidate(&config, &split, &inputs)?.is_none());
+        assert!(split_probes::tile_candidates(&config, &split, &inputs)?.is_empty());
         config.ane_max_regions = Some(nz(2));
-        let winner = split_probes::tile_candidate(&config, &split, &inputs)?.unwrap();
-        assert_eq!(winner.tile_rows, [(0, nz(192))]);
+        let winners = split_probes::tile_candidates(&config, &split, &inputs)?;
+        assert_eq!(winners.len(), 1);
+        assert_eq!(winners[0].tile_rows, [(0, nz(192))]);
+        config.models[0].ane_tile_probes = Some(nz(2));
+        let winners = split_probes::tile_candidates(&config, &split, &inputs)?;
+        assert_eq!(winners.len(), 2);
+        assert_eq!(winners[0].tile_rows, [(0, nz(192))]);
+        assert_eq!(winners[1].tile_rows, [(0, nz(224))]);
         // Scoring never commits the baseline admission.
         let (assigned, _) = assign(&config, &inputs)?;
         assert!(assigned[0].is_empty());
@@ -3410,7 +3426,7 @@ mod tests {
     }
 
     #[test]
-    fn split_tile_probe_reserves_one_extra_slot_and_replans_residency() -> anyhow::Result<()> {
+    fn split_tile_search_reserves_each_probe_and_replans_residency() -> anyhow::Result<()> {
         let nz = |n| NonZeroUsize::new(n).unwrap();
         let mut config: Config = serde_json::from_value(json!({
             "ane_weight_bytes": 1024, "setup_us_per_region": 0, "runs": 3,
@@ -3421,6 +3437,14 @@ mod tests {
                 "split_probes":1, "max_candidates":2
             }
         }))?;
+        config.models[0].ane_tile_probes = Some(nz(2));
+        assert!(
+            config
+                .placements()
+                .unwrap_err()
+                .to_string()
+                .contains("ane_tile_probes")
+        );
         config.models[0].ane_tile_search_max = Some(nz(255));
         assert!(
             config
@@ -3438,6 +3462,11 @@ mod tests {
                 .contains("split_probes")
         );
         config.drift_search.as_mut().unwrap().max_candidates = nz(3);
+        assert!(config.placements().is_err());
+        config.drift_search.as_mut().unwrap().max_candidates = nz(4);
+        config.placements()?;
+        config.models[0].ane_tile_probes = None;
+        config.drift_search.as_mut().unwrap().max_candidates = nz(3);
         config.placements()?;
         let mut split = Placement {
             decode_only: vec![0],
@@ -3448,7 +3477,9 @@ mod tests {
         let mut better = inputs[0].offers[0].clone();
         better.prefill_saved_us = 20.;
         inputs[0].tile_offers.push((nz(192), vec![better]));
-        let probe = |c: &Config, p: &Placement| split_probes::tile_candidate(c, p, &inputs);
+        let probe = |c: &Config, p: &Placement| {
+            split_probes::tile_candidates(c, p, &inputs).map(|mut plans| plans.pop())
+        };
         let alternative = probe(&config, &split)?.unwrap();
         assert_eq!(alternative.tile_rows, [(0, nz(192))]);
         assert!(probe(&config, &alternative)?.is_none());

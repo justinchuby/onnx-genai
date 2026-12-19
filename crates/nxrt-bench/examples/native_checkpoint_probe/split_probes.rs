@@ -57,7 +57,12 @@ pub(super) fn reserve(
     let mut sizes = Vec::new();
     for index in eligible(config, search) {
         let count = variants(config, search, whole, index)?.len();
-        let widths = 1 + usize::from(config.models[index].ane_tile_search_max.is_some());
+        let model = &config.models[index];
+        let widths = 1usize.saturating_add(
+            model
+                .ane_tile_search_max
+                .map_or(0, |_| model.tile_probes().get()),
+        );
         // Retries and prefix probes are siblings. Neither spawns the other.
         let trials = 1usize.saturating_add(search.split_retries.map_or(0, NonZeroUsize::get));
         #[cfg(feature = "ane")]
@@ -168,17 +173,17 @@ pub(super) fn tile_owner(placement: &Placement) -> Option<usize> {
     .then_some(i)
 }
 
-pub(super) fn tile_candidate(
+pub(super) fn tile_candidates(
     config: &Config,
     placement: &Placement,
     ready: &[Ready],
-) -> anyhow::Result<Option<Placement>> {
+) -> anyhow::Result<Vec<Placement>> {
     let Some(i) = tile_owner(placement) else {
-        return Ok(None);
+        return Ok(vec![]);
     };
     let entry = &ready[i];
     if entry.tile_offers.is_empty() {
-        return Ok(None);
+        return Ok(vec![]);
     }
     // Reprice only this owner's graph, keeping every peer in the same
     // shared allocation problem. No admission is committed during scoring.
@@ -193,29 +198,32 @@ pub(super) fn tile_candidate(
         Ok(residency(config, owners)?.plan)
     };
     let baseline = score(&entry.offers)?;
-    let mut best = baseline.savings_ns;
-    let mut proposal = None;
+    let mut ranked = vec![];
     for (width, regions) in &entry.tile_offers {
         let trial = score(regions)?;
-        if trial.savings_ns > best {
-            best = trial.savings_ns;
-            proposal = Some((*width, trial.selected.len()));
+        if trial.savings_ns > baseline.savings_ns {
+            ranked.push((trial.savings_ns, *width, trial.selected.len()));
         }
     }
-    let Some((width, funded)) = proposal else {
-        return Ok(None);
-    };
-    println!(
-        "{}",
-        json!({"tile_probe_model":i, "tokens":entry.tokens,
-        "baseline_tile_rows":config.models[i].ane_tile_rows, "suggested_tile_rows":width,
-        "baseline_fleet_regions":baseline.selected.len(),"suggested_fleet_regions":funded,
-        "baseline_fleet_savings_ms":baseline.savings_ns as f64/1e6,
-        "suggested_fleet_savings_ms":best as f64/1e6})
-    );
-    let mut candidate = placement.clone();
-    candidate.tile_rows.push((i, width));
-    Ok(Some(candidate))
+    ranked.sort_by_key(|&(gain, width, _)| (std::cmp::Reverse(gain), width));
+    let mut candidates = vec![];
+    for (gain, width, funded) in ranked
+        .into_iter()
+        .take(config.models[i].tile_probes().get())
+    {
+        println!(
+            "{}",
+            json!({"tile_probe_model":i, "tokens":entry.tokens,
+            "baseline_tile_rows":config.models[i].ane_tile_rows, "suggested_tile_rows":width,
+            "baseline_fleet_regions":baseline.selected.len(),"suggested_fleet_regions":funded,
+            "baseline_fleet_savings_ms":baseline.savings_ns as f64/1e6,
+            "suggested_fleet_savings_ms":gain as f64/1e6})
+        );
+        let mut candidate = placement.clone();
+        candidate.tile_rows.push((i, width));
+        candidates.push(candidate);
+    }
+    Ok(candidates)
 }
 
 pub(super) struct Samples<'a> {

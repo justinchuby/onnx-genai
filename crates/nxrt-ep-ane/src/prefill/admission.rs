@@ -68,11 +68,14 @@ fn best_width(groups: usize, first: usize, last: usize, full_tiles: usize) -> us
 impl Profile {
     /// Return aligned prefill widths that trade fewer launches against less
     /// padding. The caller re-estimates graph offers at each width before
-    /// choosing which placement to measure under its residency budget.
+    /// choosing which placements to measure under its residency budget.
+    /// Keep distinct launch counts until at least `probes` alternatives
+    /// dominate every remaining schedule in both dispatches and padding.
     pub fn prefill_tile_candidates(
         self,
         rows: NonZeroUsize,
         max_rows: NonZeroUsize,
+        probes: NonZeroUsize,
     ) -> Result<Vec<NonZeroUsize>> {
         self.validate()?;
         Self::validate_prefill_tile_limit(max_rows)?;
@@ -91,19 +94,30 @@ impl Profile {
         let padded = executed_rows(rows, baseline, false);
         let groups = rows.div_ceil(TILE_GROUP);
         let mut last = (max_rows.get() / TILE_GROUP).min(groups);
-        // Visit distinct launch counts in increasing order. Once a width
-        // reaches minimum padding, extra launches cannot help any bank.
-        let mut best_rows = usize::MAX;
-        while last > 0 && best_rows > groups * TILE_GROUP {
+        // Visit distinct launch counts in increasing order. Track the
+        // smallest padding totals seen so far, with the worst at the root.
+        // Never allocate from the user limit alone.
+        let mut best = std::collections::BinaryHeap::new();
+        let floor = groups * TILE_GROUP;
+        while last > 0 {
             let full_tiles = (groups - 1) / last;
+            if full_tiles + 1 >= launches && padded <= floor {
+                break;
+            }
             let first = (groups - 1) / (full_tiles + 1) + 1;
             let tile = best_width(groups, first, last, full_tiles) * TILE_GROUP;
             let executed = executed_rows(rows, tile, false);
-            if executed < best_rows {
-                if full_tiles + 1 < launches || executed < padded {
-                    widths.push(NonZeroUsize::new(tile).unwrap());
+            if (full_tiles + 1 < launches || executed < padded)
+                && (best.len() < probes.get() || best.peek().is_some_and(|&worst| executed < worst))
+            {
+                widths.push(NonZeroUsize::new(tile).unwrap());
+                best.push(executed);
+                if best.len() > probes.get() {
+                    best.pop();
                 }
-                best_rows = executed;
+                if best.len() == probes.get() && best.peek() == Some(&floor) {
+                    break;
+                }
             }
             last = first - 1;
         }
@@ -268,15 +282,71 @@ mod tests {
     fn tile_proposals_trade_dispatches_against_padded_rows() -> Result<()> {
         let nz = |n| NonZeroUsize::new(n).unwrap();
         let mut p = super::super::tests::profile();
-        assert!(p.prefill_tile_candidates(nz(449), nz(256))?.is_empty());
+        assert!(
+            p.prefill_tile_candidates(nz(449), nz(256), nz(1))?
+                .is_empty()
+        );
         p.min_rows = nz(2);
         // 160 runs 480 rows in three launches, 256 runs 512 in two.
         assert_eq!(
-            p.prefill_tile_candidates(nz(449), nz(256))?,
+            p.prefill_tile_candidates(nz(449), nz(256), nz(1))?,
             [nz(160), nz(256)]
         );
-        assert!(p.prefill_tile_candidates(nz(84), nz(256))?.is_empty());
-        assert!(p.prefill_tile_candidates(nz(84), nz(255)).is_err());
+        assert!(
+            p.prefill_tile_candidates(nz(84), nz(256), nz(1))?
+                .is_empty()
+        );
+        assert!(p.prefill_tile_candidates(nz(84), nz(255), nz(1)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn tile_shortlist_keeps_alternative_launch_counts_with_equal_padding() -> Result<()> {
+        let nz = |n| NonZeroUsize::new(n).unwrap();
+        let mut p = super::super::tests::profile();
+        p.min_rows = nz(2);
+        let widths = |k| p.prefill_tile_candidates(nz(460), nz(480), nz(k));
+        assert_eq!(widths(1)?, [nz(480)]);
+        assert_eq!(widths(2)?, [nz(288), nz(480)]);
+        assert_eq!(widths(usize::MAX)?, [nz(160), nz(288), nz(480)]);
+        Ok(())
+    }
+
+    #[test]
+    fn shortlist_preserves_the_cheapest_distinct_dispatch_counts() -> Result<()> {
+        let nz = |n| NonZeroUsize::new(n).unwrap();
+        let mut p = super::super::tests::profile();
+        p.min_rows = nz(2);
+        for rows in (33usize..=2048).step_by(31) {
+            for cap in [160, 256, 480, 1024] {
+                for limit in 1..=3 {
+                    let widths = p.prefill_tile_candidates(nz(rows), nz(cap), nz(limit))?;
+                    for launch_cost in [1, 20, 100] {
+                        let cost = |tile| {
+                            rows.div_ceil(tile) * launch_cost + executed_rows(rows, tile, false)
+                        };
+                        let baseline = cost(p.tile_rows.get());
+                        let mut all = std::collections::BTreeMap::new();
+                        for tile in (TILE_GROUP..=cap).step_by(TILE_GROUP) {
+                            let best = all.entry(rows.div_ceil(tile)).or_insert(baseline);
+                            *best = (*best).min(cost(tile));
+                        }
+                        let mut expected: Vec<_> =
+                            all.into_values().filter(|&c| c < baseline).collect();
+                        let mut actual: Vec<_> = widths
+                            .iter()
+                            .map(|w| cost(w.get()))
+                            .filter(|&c| c < baseline)
+                            .collect();
+                        for costs in [&mut actual, &mut expected] {
+                            costs.sort_unstable();
+                            costs.truncate(limit);
+                        }
+                        assert_eq!(actual, expected, "rows={rows}, cap={cap}, limit={limit}");
+                    }
+                }
+            }
+        }
         Ok(())
     }
 
@@ -287,9 +357,15 @@ mod tests {
         p.min_rows = nz(2);
         p.tile_rows = nz(224);
         // The existing 192 + 64 schedule now matches two 128-row launches.
-        assert!(p.prefill_tile_candidates(nz(247), nz(224))?.is_empty());
+        assert!(
+            p.prefill_tile_candidates(nz(247), nz(224), nz(1))?
+                .is_empty()
+        );
         // The wider cap can still eliminate a launch.
-        assert_eq!(p.prefill_tile_candidates(nz(247), nz(256))?, [nz(256)]);
+        assert_eq!(
+            p.prefill_tile_candidates(nz(247), nz(256), nz(1))?,
+            [nz(256)]
+        );
         Ok(())
     }
 
@@ -300,7 +376,10 @@ mod tests {
         p.min_rows = nz(2);
         p.tile_rows = nz(256);
         for rows in [449, 480] {
-            assert_eq!(p.prefill_tile_candidates(nz(rows), nz(288))?, [nz(288)]);
+            assert_eq!(
+                p.prefill_tile_candidates(nz(rows), nz(288), nz(1))?,
+                [nz(288)]
+            );
             assert_eq!(executed_rows(rows, 256, false), 512);
             assert_eq!(executed_rows(rows, 288, false), 480);
         }
@@ -314,7 +393,7 @@ mod tests {
         p.min_rows = nz(2);
         for rows in [33usize, 145, 379, 449, 480, 987, 4097] {
             for cap in [64, 256, 288, 1024] {
-                let widths = p.prefill_tile_candidates(nz(rows), nz(cap))?;
+                let widths = p.prefill_tile_candidates(nz(rows), nz(cap), nz(1))?;
                 for bytes in [1_000_000., 100_000_000.] {
                     let cost = |tile| {
                         p.dispatch_us * rows.div_ceil(tile) as f64

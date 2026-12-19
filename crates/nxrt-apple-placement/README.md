@@ -168,11 +168,18 @@ Each cut gets fresh admission. The prefix uses Host and ANE for prefill,
 while Drift runs the suffix and all decode steps. The normal prediction
 checks, latency limits and pipeline gain threshold apply before export.
 
-To probe one additional tile width per shortlisted split variant, set
-`plan["models"][0]["ane_tile_search_max"] = 256` and increase
-`max_candidates` by one per such variant. Use a positive multiple of 32
-within signed 32-bit range, fixed attention, positive decode steps and
-`split_probes`. Omit `ane_tile_candidates` for that model.
+To search tile widths for a shortlisted split, set
+`plan["models"][0]["ane_tile_search_max"] = 256`. Use a positive multiple
+of 32 within signed 32-bit range, fixed attention, positive decode steps
+and `split_probes`. Omit `ane_tile_candidates` for that model.
+
+By default the search measures at most one extra width per split variant.
+Set the optional positive `ane_tile_probes` to measure more widths when
+dispatch count and padding alone are poor predictors of device throughput.
+Reserve that many extra candidates per variant in `max_candidates`, including
+the associated retries and prefix trials. For example, a whole reference,
+one eligible split and three extra widths need five slots without retries
+or prefix trials.
 
 The ANE provider finds aligned widths that trade fewer launches against
 less padding, preferring smaller widths on ties. For example, a 480-token
@@ -184,10 +191,18 @@ For each candidate width the probe re-estimates the optimized graph and
 reruns shared residency planning with the same traffic, setup costs and
 capacity limits. A cheaper dispatch schedule can admit regions even if
 the baseline funded none. Inspect `tile_probe_model` for the predicted
-fleet savings and region counts. Only the largest strict improvement
-gets a new session, fresh admission, workload measurement and prediction
-checks. The original optimized graph can differ from the rebuilt graph,
-so estimates alone cannot determine end-to-end latency.
+fleet savings and region counts. Only strict improvements reach the
+shortlist, ranked by predicted fleet savings with narrower tiles first
+on ties. Each shortlisted width gets a new session, fresh admission,
+workload measurement and prediction checks.
+
+For example, 460 tokens with a 128-row baseline, a 480-row cap and
+three probes can try 480, 288 and 160 rows. All three execute 480 rows,
+in one, two and three launches respectively. The provider keeps one
+minimum-padding width per launch count and skips a width when enough
+alternatives already cover the prompt with fewer launches and no more
+padding. Calibration selects by measured workload cost. The exported
+plan retains only the chosen width.
 
 For deployments constrained by resident program count, set a positive
 `ane_max_regions` alongside `ane_weight_bytes` in the `--serve-plan` input.
