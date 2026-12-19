@@ -54,9 +54,9 @@ use std::borrow::Cow;
 
 use super::check_arity;
 use super::sdpa::{
-    AttnBias, NoBias, NoMask, QkCapture, QkCaptureStage, ScaleMode, SdpaConfig, SdpaTensors,
-    StoragePlan, StorageTensors, can_use_f16_direct_bshd_avx512, can_use_f16_gqa_outer_avx512,
-    sdpa_f32, sdpa_f32_windowed, sdpa_storage_uninit,
+    AttnBias, DenseOutput, NoBias, NoMask, QkCapture, QkCaptureStage, ScaleMode, SdpaConfig,
+    SdpaTensors, StoragePlan, StorageTensors, can_use_f16_direct_bshd_avx512,
+    can_use_f16_gqa_outer_avx512, sdpa_f32_into, sdpa_f32_windowed, sdpa_storage_uninit,
 };
 use crate::dtype::{to_dense_f32_widen, write_dense_f32_narrow};
 
@@ -1326,16 +1326,10 @@ impl AttentionKernel {
             };
             match &operands {
                 AttentionKv::Dense { key, value } => {
-                    // SAFETY: dense SDPA is infallible; zero-initialize `y_uninit`
-                    // before forming `&mut [f32]` so uninitialized `HostAllocator`
-                    // outputs stay sound across every SDPA backend.
-                    let len = y_uninit.len();
-                    let y = unsafe {
-                        let ptr = y_uninit.as_mut_ptr().cast::<f32>();
-                        if direct_out && y_len != 0 {
-                            std::ptr::write_bytes(ptr, 0, y_len);
-                        }
-                        std::slice::from_raw_parts_mut(ptr, len)
+                    let y = if direct_out {
+                        DenseOutput::Fresh(y_uninit)
+                    } else {
+                        DenseOutput::Initialized(&mut y_owned)
                     };
                     let tensors = SdpaTensors {
                         q: &q_data,
@@ -1350,9 +1344,16 @@ impl AttentionKernel {
                         v_head_size,
                     };
                     if self.window.is_active() {
-                        sdpa_f32_windowed(&tensors, &cfg, &window_bias, y, qk_cap, &bounds);
+                        sdpa_f32_windowed(
+                            &tensors,
+                            &cfg,
+                            &window_bias,
+                            y.initialized(),
+                            qk_cap,
+                            &bounds,
+                        );
                     } else {
-                        sdpa_f32(&tensors, &cfg, &bias, &NoMask, y, qk_cap);
+                        sdpa_f32_into(&tensors, &cfg, &bias, &NoMask, y, qk_cap);
                     }
                 }
                 AttentionKv::Storage {
