@@ -1515,6 +1515,24 @@ four decode steps, overlapping a four-layer prefix with the Drift suffix
 took 340.40 ms per pair versus 402.73 ms before. Whole Drift still won
 at 301.84 ms. Measure the actual serving workload before choosing a cut.
 
+Standalone Float32 block projections on AArch64 can use the same
+8×4 kernel for exact shapes with at least eight rows, four columns and
+nonzero input width. Workers write disjoint columns into the destination,
+saving a full column-major intermediate and its transpose. Wide weights
+use four decoded rows per worker in the planned workspace. The usual
+output staging rules still apply for aliasing and layout constraints.
+
+Repeating the ABBA probe above on Qwen2.5 Q4_0 gave the following
+warm CPU + ANE prefill medians on M5 Ultra. All 192 measured last-logit
+vectors matched their references byte for byte at each length and step.
+
+| Parameters | Prompt tokens | Previous (ms) | Direct writes (ms) |
+| --- | ---: | ---: | ---: |
+| 0.5B | 84 | 36.40 | 33.85 |
+| 0.5B | 379 | 123.02 | 114.69 |
+| 1.5B | 84 | 89.23 | 84.86 |
+| 1.5B | 379 | 288.65 | 263.48 |
+
 #### Borrowed attention masks
 
 Accelerate SDPA adds the mask to each score row in place. The Host
