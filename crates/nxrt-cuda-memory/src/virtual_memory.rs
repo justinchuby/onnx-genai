@@ -72,6 +72,7 @@
 //!   process to solve one allocation's problem.
 
 use std::collections::HashMap;
+use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 
@@ -321,13 +322,15 @@ impl ReservationTeardownTicket {
         if let Err(error) = self.bind_context() {
             let retained = self.blocks.len() + self.quarantined.len();
             note_teardown_bind_failure(self.len, retained);
-            eprintln!(
+            self.armed = true;
+            let _ = writeln!(
+                std::io::stderr().lock(),
                 "cuda_ep: WARNING: could not bind the owning CUDA context for teardown of a {} B \
                  reservation at {:#x}: {error}; retaining its address range and {retained} \
                  physical handle(s) without issuing CUDA unmap, release, or address-free calls",
-                self.len, self.base
+                self.len,
+                self.base
             );
-            self.armed = true;
             return ReservationTeardownOutcome {
                 report: ReservationTeardownReport {
                     unmapped_bytes: 0,
@@ -394,15 +397,17 @@ impl ReservationTeardownTicket {
             // physical backing the driver would not release, hands the next
             // `cuMemAddressReserve` an address the driver still associates with
             // this reservation. Leaking the range is the conservative answer.
-            eprintln!(
-                "cuda_ep: WARNING: retaining a {} B CUDA reservation at {:#x}: {retained} \
-                 block(s) could not be fully released, so its address range is not returned to \
-                 the driver",
-                self.len, self.base,
-            );
             self.blocks = retained_mapped;
             self.quarantined = retained_unmapped;
             self.armed = true;
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "cuda_ep: WARNING: retaining a {} B CUDA reservation at {:#x}: {retained} \
+                 block(s) could not be fully released, so its address range is not returned to \
+                 the driver",
+                self.len,
+                self.base,
+            );
             return ReservationTeardownOutcome {
                 report: ReservationTeardownReport {
                     unmapped_bytes: unmapped,
@@ -481,15 +486,6 @@ impl Drop for ReservationTeardownTicket {
         {
             return;
         }
-        eprintln!(
-            "cuda_ep: WARNING: a CUDA reservation teardown ticket for {} B at {:#x} was abandoned \
-             with {} mapped and {} quarantined block(s); its address range and physical handles \
-             are retained rather than reused",
-            self.len,
-            self.base,
-            self.blocks.len(),
-            self.quarantined.len()
-        );
         let retained = ReservationTeardownTicket {
             base: self.base,
             len: std::mem::take(&mut self.len),
@@ -503,7 +499,17 @@ impl Drop for ReservationTeardownTicket {
             faults: self.faults.clone(),
             armed: false,
         };
-        Box::leak(Box::new(retained));
+        let retained = Box::leak(Box::new(retained));
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "cuda_ep: WARNING: a CUDA reservation teardown ticket for {} B at {:#x} was abandoned \
+             with {} mapped and {} quarantined block(s); its address range and physical handles \
+             are retained rather than reused",
+            retained.len,
+            retained.base,
+            retained.blocks.len(),
+            retained.quarantined.len()
+        );
     }
 }
 
@@ -670,6 +676,7 @@ impl CudaVirtualBacking {
         max_additional_owned_bytes: u64,
         mut capacity: Option<&mut MappedPhysicalCapacityToken>,
     ) -> Result<u64, CommitFailure> {
+        let _section = crate::capture_gate::synchronizing_section();
         self.bind("committing CUDA memory")
             .map_err(CommitFailure::clean)?;
         if let Some(pool) = &self.pool {
@@ -683,10 +690,14 @@ impl CudaVirtualBacking {
                     match pool.acquire_with_owned_limit(remaining, capacity.as_deref_mut()) {
                         Ok(acquired) => acquired,
                         Err(error) => {
-                            for checkout in checkouts.drain(..) {
-                                pool.rollback_checkout(checkout, false);
-                            }
-                            return Err(CommitFailure::clean(error));
+                            let mut failure = CommitFailure::clean(error);
+                            rollback_pooled_checkouts(
+                                pool,
+                                offsets,
+                                &checkouts,
+                                &mut failure.residual_unmapped,
+                            );
+                            return Err(failure);
                         }
                     };
                 checkouts.push(checkout);
@@ -701,16 +712,15 @@ impl CudaVirtualBacking {
                 if let Err(error) = Self::check("cuMemMap", unsafe {
                     cu::cuMemMap(address, granularity, 0, handle, 0)
                 }) {
-                    pool.rollback_checkout(checkout, false);
-                    for &remaining in &checkouts[index + 1..] {
-                        pool.rollback_checkout(remaining, false);
-                    }
-                    let residual_mapped = rollback_pooled_maps(reservation, pool, &mut mapped);
-                    return Err(CommitFailure {
-                        error,
-                        residual_mapped,
-                        residual_unmapped: Vec::new(),
-                    });
+                    let mut failure = CommitFailure::clean(error);
+                    rollback_pooled_checkouts(
+                        pool,
+                        &offsets[index..],
+                        &checkouts[index..],
+                        &mut failure.residual_unmapped,
+                    );
+                    rollback_pooled_maps(reservation, pool, &mut mapped, &mut failure);
+                    return Err(failure);
                 }
                 pool.note_mapped();
                 mapped.push((
@@ -725,15 +735,15 @@ impl CudaVirtualBacking {
                 if let Err(error) = Self::check("cuMemSetAccess", unsafe {
                     cu::cuMemSetAccess(address, granularity, &access, 1)
                 }) {
-                    for &remaining in &checkouts[index + 1..] {
-                        pool.rollback_checkout(remaining, false);
-                    }
-                    let residual_mapped = rollback_pooled_maps(reservation, pool, &mut mapped);
-                    return Err(CommitFailure {
-                        error,
-                        residual_mapped,
-                        residual_unmapped: Vec::new(),
-                    });
+                    let mut failure = CommitFailure::clean(error);
+                    rollback_pooled_checkouts(
+                        pool,
+                        &offsets[index + 1..],
+                        &checkouts[index + 1..],
+                        &mut failure.residual_unmapped,
+                    );
+                    rollback_pooled_maps(reservation, pool, &mut mapped, &mut failure);
+                    return Err(failure);
                 }
             }
             reservation
@@ -917,6 +927,7 @@ impl CudaVirtualBacking {
         &self,
         granule_count: usize,
     ) -> Result<SharedPrefixReservation, VirtualMemoryError> {
+        let _section = crate::capture_gate::synchronizing_section();
         let pool = self.pool.as_ref().ok_or_else(|| VirtualMemoryError::Os {
             operation: "reserving a shared prefix",
             reason: String::from(
@@ -1333,6 +1344,7 @@ impl CudaVirtualBacking {
         if blocks.is_empty() {
             return RangeDecommit::Unmapped(SpanReleaseReport::default());
         }
+        let _section = crate::capture_gate::synchronizing_section();
         if let Err(error) = self.bind("decommitting CUDA memory") {
             return RangeDecommit::RolledBack(DriverFault::new(
                 "cuCtxSetCurrent",
@@ -2110,21 +2122,26 @@ impl PhysicalHandlePool {
                 code: 0,
             })?
         };
-        let growth = match capacity.as_deref_mut() {
-            Some(capacity) => lease.grow_from_mapped_capacity(capacity, self.granularity as u64),
-            None => lease.grow(self.granularity as u64),
-        }
-        .map_err(|error| VirtualMemoryError::Delegated {
-            operation: "growing physical handle pool lease",
-            source: Box::new(error),
-        });
+        let growth = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            match capacity.as_deref_mut() {
+                Some(capacity) => {
+                    lease.grow_from_mapped_capacity(capacity, self.granularity as u64)
+                }
+                None => lease.grow(self.granularity as u64),
+            }
+        }));
         {
             let mut state = self.lock();
             let pending = std::mem::take(&mut state.pending_lease_shrink);
-            lease.shrink(pending);
-            state.lease = Some(lease);
+            state.lease.insert(lease).shrink(pending);
         }
-        growth?;
+        match growth {
+            Ok(result) => result.map_err(|error| VirtualMemoryError::Delegated {
+                operation: "growing physical handle pool lease",
+                source: Box::new(error),
+            })?,
+            Err(panic) => std::panic::resume_unwind(panic),
+        }
         drop(_checkout);
         let _operation = self
             .authority_gate
@@ -2155,10 +2172,13 @@ impl PhysicalHandlePool {
         ))
     }
 
-    fn rollback_checkout(&self, checkout: CheckedOutHandle, was_mapped: bool) {
+    // True means disposal could not be proved; this pool still owns the handle.
+    fn rollback_checkout(&self, checkout: CheckedOutHandle, was_mapped: bool) -> bool {
         if !checkout.created {
-            let _ = self.return_after_unmap(checkout.handle, was_mapped);
-            return;
+            return matches!(
+                self.return_after_unmap(checkout.handle, was_mapped),
+                HandleDisposition::Quarantined(_)
+            );
         }
         if was_mapped {
             self.counters
@@ -2178,12 +2198,14 @@ impl PhysicalHandlePool {
                 .total_owned_bytes
                 .fetch_sub(self.granularity as u64, Ordering::AcqRel);
             self.shrink_lease_or_defer(self.granularity as u64);
+            false
         } else {
             // The driver would not take the handle back. It was created here
             // and never escaped, but "cuMemRelease refused" is not the same as
             // "this handle is fine": physical ownership is unconfirmed, so it
             // is retained rather than offered to the next caller.
             self.quarantine_handle(checkout.handle);
+            true
         }
     }
 
@@ -2413,6 +2435,13 @@ pub fn trim_physical_handle_pools(
     if bytes_to_release == 0 {
         return Ok(0);
     }
+    let _section = crate::capture_gate::try_synchronizing_outside_capture().ok_or_else(|| {
+        VirtualMemoryError::Os {
+            operation: "trimming pooled CUDA physical memory",
+            reason: "CUDA graph capture is active or waiting; retry the resource limit change after capture".into(),
+            code: 0,
+        }
+    })?;
     let registry = PHYSICAL_POOLS.get_or_init(|| Mutex::new(HashMap::new()));
     let pools = {
         let mut registry = registry
@@ -2510,11 +2539,7 @@ impl Drop for PhysicalHandlePool {
             drop(state.lease.take());
             return;
         }
-        let _operation = self
-            .authority_gate
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let (handles, mut retained_handles, mut lease) = {
+        let (handles, retained_handles, lease) = {
             let state = self
                 .state
                 .get_mut()
@@ -2525,69 +2550,134 @@ impl Drop for PhysicalHandlePool {
                 state.lease.take(),
             )
         };
-        if let Err(error) = self.context.bind_to_thread() {
-            let retained = handles.len() + retained_handles.len();
-            note_teardown_bind_failure(0, retained);
-            eprintln!(
-                "cuda_ep: WARNING: physical handle pool could not bind its owning CUDA context \
-                 during teardown: {error}; retaining {retained} handle(s) ({} B) without issuing \
-                 cuMemRelease",
-                retained.saturating_mul(self.granularity)
-            );
-            retained_handles.extend(handles);
-            if !retained_handles.is_empty() {
-                Box::leak(retained_handles.into_boxed_slice());
-            }
-            if let Some(lease) = lease.take() {
-                Box::leak(Box::new(lease));
-            }
+        if handles.is_empty()
+            && retained_handles.is_empty()
+            && self.counters.total_owned_bytes.load(Ordering::Acquire) == 0
+        {
             return;
         }
-        let mut release_failed = false;
-        for handle in handles {
-            if unsafe { cu::cuMemRelease(handle) } == cu::CUresult::CUDA_SUCCESS {
-                self.counters.releases.fetch_add(1, Ordering::Relaxed);
-                self.counters
-                    .pooled_unmapped_bytes
-                    .fetch_sub(self.granularity as u64, Ordering::AcqRel);
-                self.counters
-                    .total_owned_bytes
-                    .fetch_sub(self.granularity as u64, Ordering::AcqRel);
-                if let Some(lease) = lease.as_mut() {
-                    lease.shrink(self.granularity as u64);
-                }
-            } else {
-                release_failed = true;
-                retained_handles.push(handle);
+        // The last Arc owns these handles exclusively. No pool operation can
+        // reach them; disposal only decreases the standing authority charge.
+        // Do not wait on the authority writer or an active/pending capture
+        // from the caller of Drop (which might hold the writer itself).
+        let context = Arc::clone(&self.context);
+        let counters = Arc::clone(&self.counters);
+        let granularity = self.granularity;
+        crate::capture_gate::defer_for_pending_capture(move || {
+            let mut previous = std::ptr::null_mut();
+            let status = unsafe { cu::cuCtxGetCurrent(&mut previous) };
+            if status != cu::CUresult::CUDA_SUCCESS {
+                std::mem::forget((context, handles, retained_handles, lease));
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "cuda_ep: could not read the current CUDA context before pool teardown \
+                     ({status:?}); retaining its physical handles and charge"
+                );
+                return;
             }
-        }
-        // Quarantined handles are deliberately not retried. The driver already
-        // refused them once, and a second refusal at teardown would only turn a
-        // recorded fault into a silent one.
-        let quarantined = retained_handles.len();
-        if quarantined > 0 {
-            eprintln!(
-                "cuda_ep: WARNING: physical handle pool closing with {quarantined} quarantined \
-                 handle(s) ({} B) whose release the driver refused; their lease is retained until \
-                 CUDA context teardown",
-                self.counters.quarantined_bytes.load(Ordering::Acquire),
+            // The capture-ending thread drains this closure. Restore its
+            // context after the whole cleanup, including the final context
+            // reference dropped by the callee.
+            let _restore = RestoreCurrentCudaContext(previous);
+            dispose_final_pool_handles(
+                context,
+                counters,
+                granularity,
+                handles,
+                retained_handles,
+                lease,
+            );
+        });
+    }
+}
+
+struct RestoreCurrentCudaContext(cu::CUcontext);
+
+impl Drop for RestoreCurrentCudaContext {
+    fn drop(&mut self) {
+        let status = unsafe { cu::cuCtxSetCurrent(self.0) };
+        if status != cu::CUresult::CUDA_SUCCESS {
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "cuda_ep: could not restore the previous CUDA context after pool teardown \
+                 ({status:?}); rebind the CUDA context before issuing further device work"
             );
         }
-        let ownership_remains = self.counters.total_owned_bytes.load(Ordering::Acquire) > 0;
-        if release_failed || ownership_remains || quarantined > 0 {
-            // A failed driver release means physical ownership is uncertain.
-            // A non-zero owned gauge can also mean a reservation could not
-            // unmap during its Drop. Leaking the remaining lease is
-            // conservative; dropping it would advertise memory as free while
-            // the driver may still own it.
-            if let Some(lease) = lease {
-                std::mem::forget(lease);
-            }
-            // Preserve the exact residual handle identities until process
-            // teardown. Dropping these integers would turn owned quarantine into
-            // an unowned leak that cannot be reconciled against the CUDA context.
+    }
+}
+
+fn dispose_final_pool_handles(
+    context: Arc<CudaContext>,
+    counters: Arc<PoolCounters>,
+    granularity: usize,
+    handles: Vec<cu::CUmemGenericAllocationHandle>,
+    mut retained_handles: Vec<cu::CUmemGenericAllocationHandle>,
+    mut lease: Option<MemoryLease>,
+) {
+    if let Err(error) = context.bind_to_thread() {
+        let retained = handles.len() + retained_handles.len();
+        note_teardown_bind_failure(0, retained);
+        retained_handles.extend(handles);
+        if !retained_handles.is_empty() {
             Box::leak(retained_handles.into_boxed_slice());
         }
+        if let Some(lease) = lease.take() {
+            Box::leak(Box::new(lease));
+        }
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "cuda_ep: WARNING: physical handle pool could not bind its owning CUDA context \
+                 during teardown: {error}; retaining {retained} handle(s) ({} B) without issuing \
+                 cuMemRelease",
+            retained.saturating_mul(granularity)
+        );
+        return;
+    }
+    let mut release_failed = false;
+    for handle in handles {
+        if unsafe { cu::cuMemRelease(handle) } == cu::CUresult::CUDA_SUCCESS {
+            counters.releases.fetch_add(1, Ordering::Relaxed);
+            counters
+                .pooled_unmapped_bytes
+                .fetch_sub(granularity as u64, Ordering::AcqRel);
+            counters
+                .total_owned_bytes
+                .fetch_sub(granularity as u64, Ordering::AcqRel);
+            if let Some(lease) = lease.as_mut() {
+                lease.shrink(granularity as u64);
+            }
+        } else {
+            release_failed = true;
+            retained_handles.push(handle);
+        }
+    }
+    // Quarantined handles are deliberately not retried. The driver already
+    // refused them once, and a second refusal at teardown would only turn a
+    // recorded fault into a silent one.
+    let quarantined = retained_handles.len();
+    let ownership_remains = counters.total_owned_bytes.load(Ordering::Acquire) > 0;
+    if release_failed || ownership_remains || quarantined > 0 {
+        // A failed driver release means physical ownership is uncertain.
+        // A non-zero owned gauge can also mean a reservation could not
+        // unmap during its Drop. Leaking the remaining lease is
+        // conservative; dropping it would advertise memory as free while
+        // the driver may still own it.
+        if let Some(lease) = lease {
+            std::mem::forget(lease);
+        }
+        // Preserve the exact residual handle identities until process
+        // teardown. Dropping these integers would turn owned quarantine into
+        // an unowned leak that cannot be reconciled against the CUDA context.
+        Box::leak(retained_handles.into_boxed_slice());
+    }
+    if quarantined > 0 {
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "cuda_ep: WARNING: physical handle pool closing with {quarantined} quarantined \
+                 handle(s) ({} B) whose release the driver refused; their lease is retained until \
+                 CUDA context teardown",
+            quarantined.saturating_mul(granularity),
+        );
     }
 }
 
@@ -2696,6 +2786,7 @@ pub struct CudaReservation {
     context: Arc<CudaContext>,
     pool: Option<Arc<PhysicalHandlePool>>,
     physical_lease: Option<MemoryLease>,
+    unknown_commit: bool,
     teardown_synchronizer: Option<TeardownSynchronizer>,
     /// Queue that owns this reservation's teardown, when one is installed.
     reservation_queue: Option<Weak<dyn DeferredReservationQueue>>,
@@ -2850,6 +2941,10 @@ impl CudaReservation {
         self.physical_lease = Some(lease);
     }
 
+    pub(crate) fn retain_unknown_commit(&mut self) {
+        self.unknown_commit = true;
+    }
+
     /// Move the address range, mapped and quarantined blocks, and physical
     /// lease out of the reservation and into the teardown ticket.
     fn take_teardown_ticket(&mut self) -> ReservationTeardownTicket {
@@ -2887,6 +2982,15 @@ impl Drop for CudaReservation {
     /// (leaked) rather than executed early — an address range whose ordering
     /// cannot be established must never be handed back to the driver.
     fn drop(&mut self) {
+        if self.unknown_commit {
+            let _ = self.take_teardown_ticket().retain();
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "cuda_ep: retaining CUDA reservation, context, and charges: a range commit \
+                 did not provide an exact mapping outcome; restart the process"
+            );
+            return;
+        }
         if let Some(queue_ref) = self.reservation_queue.clone() {
             let ticket = self.take_teardown_ticket();
             if ticket.is_empty() && ticket.mapped_blocks().is_empty() {
@@ -2896,23 +3000,24 @@ impl Drop for CudaReservation {
             }
             let mapped = ticket.mapped_blocks().len();
             let Some(queue) = queue_ref.upgrade() else {
-                eprintln!(
+                let _ = ticket.retain();
+                let _ = writeln!(
+                    std::io::stderr().lock(),
                     "cuda_ep: WARNING: the deferred reservation queue was already gone; retaining \
                      this CUDA reservation and its {mapped} mapped block(s) rather than tearing it \
                      down without a stream-ordering proof"
                 );
-                let _ = ticket.retain();
                 return;
             };
             if let Err(error) = queue.enqueue_reservation(ticket) {
-                eprintln!(
+                let _ = error.ticket.retain();
+                let _ = writeln!(
+                    std::io::stderr().lock(),
                     "cuda_ep: WARNING: the deferred reservation queue refused a CUDA reservation \
                      teardown ({}); retaining its address range and {mapped} mapped block(s) \
                      rather than unmapping them before in-flight work has finished",
                     error.rejection.name()
                 );
-                // Retain: no unmap, no release, no address reuse.
-                let _ = error.ticket.retain();
             }
             return;
         }
@@ -2920,15 +3025,16 @@ impl Drop for CudaReservation {
             && let Some(synchronize) = &self.teardown_synchronizer
             && let Err(error) = synchronize()
         {
-            eprintln!(
-                "cuda_ep: WARNING: reservation teardown synchronization failed; retaining {} \
-                 mapped block(s) until CUDA context teardown: {error}",
-                self.blocks.len()
+            let mapped = self.blocks.len();
+            let _ = self.take_teardown_ticket().retain();
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "cuda_ep: WARNING: reservation teardown synchronization failed; retaining \
+                 {mapped} mapped block(s) until CUDA context teardown: {error}"
             );
             // The mappings and handles may still be in use. Forget the VA range
             // and mapped handles rather than making either reusable or
             // advertising their physical bytes as free.
-            let _ = self.take_teardown_ticket().retain();
             return;
         }
         // Legacy immediate teardown for a backing with no queue: the caller
@@ -2976,6 +3082,7 @@ unsafe impl ReservationBacking for CudaVirtualBacking {
             context: Arc::clone(&self.context),
             pool: self.pool.clone(),
             physical_lease: None,
+            unknown_commit: false,
             block_pools: HashMap::new(),
             teardown_synchronizer: self.teardown_synchronizer.clone(),
             reservation_queue: self.reservation_queue.clone(),
@@ -3126,33 +3233,39 @@ unsafe impl ReservationBacking for CudaVirtualBacking {
     }
 }
 
-/// Undo the mappings a failed pooled commit made, reporting what would not
-/// come back.
-///
-/// A block whose unmap fails is pushed onto the reservation's live block list:
-/// it really is still mapped, and losing that record would let the reservation
-/// free its address range out from under a live mapping. It is also returned
-/// so the arena can poison the granule instead of believing it is free.
+fn rollback_pooled_checkouts(
+    pool: &PhysicalHandlePool,
+    offsets: &[usize],
+    checkouts: &[CheckedOutHandle],
+    retained: &mut Vec<MappedBlock>,
+) {
+    for (&offset, &checkout) in offsets.iter().zip(checkouts) {
+        if pool.rollback_checkout(checkout, false) {
+            retained.push(MappedBlock::new(offset, pool.granularity, checkout.handle));
+        }
+    }
+}
+
+/// Undo the mappings a failed pooled commit made. A block whose unmap fails
+/// stays in the reservation and is also reported so the arena can refuse reuse.
 fn rollback_pooled_maps(
     reservation: &mut CudaReservation,
     pool: &PhysicalHandlePool,
     mapped: &mut Vec<(MappedBlock, CheckedOutHandle)>,
-) -> Vec<MappedBlock> {
-    let mut residual = Vec::new();
+    failure: &mut CommitFailure,
+) {
     for (block, checkout) in mapped.drain(..).rev() {
         if unsafe { cu::cuMemUnmap(reservation.base + block.offset as u64, block.len) }
             != cu::CUresult::CUDA_SUCCESS
         {
             reservation.blocks.push(block);
-            residual.push(block);
+            failure.residual_mapped.push(block);
             continue;
         }
-        // The mapping is gone; the handle may still be unreturnable, in which
-        // case `rollback_checkout` quarantines it inside the pool.
-        pool.rollback_checkout(checkout, true);
+        if pool.rollback_checkout(checkout, true) {
+            failure.residual_unmapped.push(block);
+        }
     }
-    residual.sort_unstable_by_key(|block| block.offset);
-    residual
 }
 
 #[cfg(test)]

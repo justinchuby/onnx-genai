@@ -273,6 +273,25 @@ pub fn synchronizing_section() -> Option<SynchronizingSection> {
     Some(SynchronizingSection { outermost: true })
 }
 
+/// Try to synchronize while holding a lock that a capture might need. Do not
+/// wait behind capture, or allow the capturing thread itself to issue work.
+pub(crate) fn try_synchronizing_outside_capture() -> Option<SynchronizingSection> {
+    if CAPTURE_DEPTH.with(Cell::get) > 0 {
+        return None;
+    }
+    if SHARED_DEPTH.with(Cell::get) > 0 {
+        SHARED_DEPTH.with(|depth| depth.set(depth.get() + 1));
+        return Some(SynchronizingSection { outermost: false });
+    }
+    let mut state = lock_state();
+    if state.capturing || state.captures_waiting > 0 {
+        return None;
+    }
+    state.synchronizers += 1;
+    SHARED_DEPTH.with(|depth| depth.set(1));
+    Some(SynchronizingSection { outermost: true })
+}
+
 /// Execute capture-unsafe work now, or defer it until the active capture ends.
 ///
 /// Unlike [`synchronizing_section`], this never blocks behind an already-live
@@ -282,6 +301,16 @@ pub fn synchronizing_section() -> Option<SynchronizingSection> {
 ///
 /// Returns `true` when the action was deferred.
 pub fn run_or_defer_synchronizing(action: impl FnOnce() + Send + 'static) -> bool {
+    run_or_defer(action, true)
+}
+
+/// Final ownership drops may be reached while their caller holds a lock that
+/// an upcoming capture needs. Queue behind a waiting capture without blocking.
+pub(crate) fn defer_for_pending_capture(action: impl FnOnce() + Send + 'static) -> bool {
+    run_or_defer(action, false)
+}
+
+fn run_or_defer(action: impl FnOnce() + Send + 'static, wait_for_pending: bool) -> bool {
     if CAPTURE_DEPTH.with(Cell::get) > 0 {
         lock_state().deferred.push_back(Box::new(action));
         return true;
@@ -298,12 +327,12 @@ pub fn run_or_defer_synchronizing(action: impl FnOnce() + Send + 'static) -> boo
 
     let (_, condvar) = gate();
     let mut state = lock_state();
-    while !state.capturing && state.captures_waiting > 0 {
+    while wait_for_pending && !state.capturing && state.captures_waiting > 0 {
         state = condvar
             .wait(state)
             .unwrap_or_else(|poisoned| poisoned.into_inner());
     }
-    if state.capturing {
+    if state.capturing || state.captures_waiting > 0 {
         state.deferred.push_back(Box::new(action));
         return true;
     }
@@ -380,6 +409,27 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    #[test]
+    fn pool_trim_refuses_and_final_disposal_defers_during_capture() {
+        let _serial = serialized();
+        let capture = CaptureExclusion::acquire();
+        assert!(try_synchronizing_outside_capture().is_none());
+        let disposed = Arc::new(AtomicBool::new(false));
+        let worker_disposed = Arc::clone(&disposed);
+        std::thread::spawn(move || {
+            assert!(try_synchronizing_outside_capture().is_none());
+            assert!(defer_for_pending_capture(
+                move || worker_disposed.store(true, Ordering::SeqCst)
+            ));
+        })
+        .join()
+        .unwrap();
+        assert!(!disposed.load(Ordering::SeqCst));
+        drop(capture);
+        assert!(disposed.load(Ordering::SeqCst));
+        assert!(try_synchronizing_outside_capture().is_some());
     }
 
     #[test]
