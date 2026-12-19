@@ -601,6 +601,15 @@ impl ResolvedDecoder {
     /// A declared index port selects query rows before the vocabulary
     /// projection. Supply an INT64 vector of query-relative indices, in
     /// output order. The default build returns every query row.
+    ///
+    /// Gemma 4 decoders with KV-shared layers run those layers only on
+    /// `len(indices)` contiguous rows: from the smallest requested row, or the
+    /// chunk's last `len(indices)` rows when that block would overrun it.
+    /// `indices` must be non-empty, `len(indices)` must not exceed the query
+    /// rows, and every requested row must fall in that block. Any order,
+    /// repeats and negative indices are allowed within it. A request outside
+    /// the block is rejected as an out-of-range index. `last_hidden_state`
+    /// then holds each requested row's final hidden state.
     pub fn build_with_logits_indices(
         &self,
         sequence_source: nxrt_metadata::SequenceInputKind,

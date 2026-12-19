@@ -2129,6 +2129,10 @@ enum AuxOutput {
     /// persistently bind it (collapsing to `[1, 1]` would under-allocate)
     /// and fall back to eager, where the executor JIT-sizes it each step.
     SymbolicTotalSeq,
+    /// `[logits_rows]` auxiliary output produced by `Cast(logits_indices)`.
+    /// Captured decode binds `logits_indices` to one row, so its row symbol is
+    /// a decode unit and the output stays persistently bindable.
+    SymbolicLogitsRows,
 }
 
 #[cfg(feature = "native-cuda")]
@@ -2320,6 +2324,7 @@ fn build_cuda_decoder_with_fixed_state(
     let batch = graph.intern_symbol("batch");
     let total = graph.intern_symbol("total");
     let past = graph.intern_symbol("past");
+    let logits_rows = graph.intern_symbol("logits_rows");
 
     // input_ids declares a symbolic batch dim for the SymbolicBatch case so
     // the aux output can legitimately *share* it; it is bound to `[1, 1]` at
@@ -2355,6 +2360,12 @@ fn build_cuda_decoder_with_fixed_state(
     ] {
         graph.add_input(input);
     }
+    let logits_indices = matches!(aux, AuxOutput::SymbolicLogitsRows).then(|| {
+        let value =
+            graph.create_named_value("logits_indices", DataType::Int64, vec![logits_rows.into()]);
+        graph.add_input(value);
+        value
+    });
     let conv_state = fixed_state.then(|| {
         let value = graph.create_named_value(
             "past_key_values.0.conv_state",
@@ -2402,6 +2413,10 @@ fn build_cuda_decoder_with_fixed_state(
         AuxOutput::StaticUnit => (vec![1.into(), 1.into()], input_ids),
         AuxOutput::SymbolicBatch => (vec![batch.into(), 1.into()], input_ids),
         AuxOutput::SymbolicTotalSeq => (vec![1.into(), total.into()], attention_mask),
+        AuxOutput::SymbolicLogitsRows => (
+            vec![logits_rows.into()],
+            logits_indices.expect("logits_indices input for SymbolicLogitsRows"),
+        ),
     };
     let auxiliary = graph.create_named_value("auxiliary_state", DataType::Float32, aux_shape);
     insert_op(
@@ -2458,7 +2473,10 @@ fn build_cuda_decoder_with_fixed_state(
                 weight_offload_enabled: None,
                 weight_offload_stable_va: None,
             },
-            Some(&tiny_decoder_io()),
+            Some(&DecoderAbi {
+                logits_indices_input: logits_indices.map(|_| "logits_indices".into()),
+                ..tiny_decoder_io()
+            }),
             None,
         )
     }
@@ -4356,6 +4374,31 @@ fn native_cuda_symbolic_batch_aux_captures_bit_exact() -> anyhow::Result<()> {
             .collect::<Vec<_>>()
     );
     assert_eq!(captured_addresses, binding_addresses(&captured));
+    Ok(())
+}
+
+#[cfg(feature = "native-cuda")]
+#[test]
+fn native_cuda_logits_rows_aux_stays_persistently_bound() -> anyhow::Result<()> {
+    // An auxiliary output shaped by the `logits_indices` rows (e.g. the hidden
+    // state of each logits row) is a decode unit: captured decode binds
+    // `logits_indices` to one row, so capture is not declined for it.
+    if std::env::var_os("ONNX_GENAI_RUN_CUDA_SMOKE").is_none() {
+        eprintln!("skipping CUDA smoke; set ONNX_GENAI_RUN_CUDA_SMOKE=1 to run");
+        return Ok(());
+    }
+    let decoder = build_cuda_decoder(true, 16, AuxOutput::SymbolicLogitsRows)?;
+    assert!(
+        decoder.cuda_auxiliary_bind_declines().is_empty(),
+        "{:?}",
+        decoder.cuda_auxiliary_bind_declines()
+    );
+    let state = decoder.cuda.as_ref().expect("CUDA state");
+    assert_eq!(state.auxiliary_binding_range.len(), 1);
+    assert_eq!(
+        state.bindings[state.auxiliary_binding_range.start].output_name(),
+        Some("auxiliary_state")
+    );
     Ok(())
 }
 
