@@ -2304,7 +2304,7 @@ impl Engine {
                 options,
                 config.host_placement.as_deref(),
             )
-            .map_err(|error| anyhow::anyhow!("Failed to load native decoder session: {error:#}"))?;
+            .context("Failed to load native decoder session")?;
             (target, prefill, pipeline)
         };
         let native_adapters = native_adapter_plan
