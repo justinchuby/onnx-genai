@@ -476,6 +476,33 @@ fn packed_quantized_shortconv(ctx: &mut InferenceContext) -> Result<(), ShapeInf
             detail: format!("when has_out_proj=0, N_out ({n_out}) must equal H ({h})"),
         });
     }
+    let expected_banks = if has_out_proj { 2 } else { 1 };
+    validate_fused_packed_metadata(ctx, expected_banks)?;
+    require_u8_weight_slot(ctx, 1)?;
+    if has_out_proj {
+        require_u8_weight_slot(ctx, 4)?;
+    }
+
+    shortconv_outputs(ctx, k, h, n_out, conv_kernel)
+}
+
+fn gated_causal_conv(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
+    let h = packed_positive_i64_attr(ctx, "H")?;
+    let kernel = packed_positive_i64_attr(ctx, "conv_kernel")?;
+    let k = h.checked_mul(3).ok_or_else(|| ShapeInferError::Invalid {
+        op: ctx.node.op_type.clone(),
+        detail: "three gate widths overflow i64".into(),
+    })?;
+    shortconv_outputs(ctx, k, h, h, kernel)
+}
+
+fn shortconv_outputs(
+    ctx: &mut InferenceContext,
+    k: i64,
+    h: i64,
+    n_out: i64,
+    conv_kernel: i64,
+) -> Result<(), ShapeInferError> {
     let raw_dil = match ctx.node.attr("dilation") {
         None => 1,
         Some(Attribute::Int(v)) => *v,
@@ -498,13 +525,6 @@ fn packed_quantized_shortconv(ctx: &mut InferenceContext) -> Result<(), ShapeInf
             op: ctx.node.op_type.clone(),
             detail,
         })?;
-    let expected_banks = if has_out_proj { 2 } else { 1 };
-    validate_fused_packed_metadata(ctx, expected_banks)?;
-    require_u8_weight_slot(ctx, 1)?;
-    if has_out_proj {
-        require_u8_weight_slot(ctx, 4)?;
-    }
-
     let (Some(x_shape), Some(dtype)) = (
         ctx.input_shape(0).map(<[DimExpr]>::to_vec),
         ctx.input_dtype(0),
@@ -516,7 +536,7 @@ fn packed_quantized_shortconv(ctx: &mut InferenceContext) -> Result<(), ShapeInf
             op: ctx.node.op_type.clone(),
             index: 0,
             rank: x_shape.len(),
-            detail: "BlockQuantizedShortConv activation must have rank 3 [B, S, K]".into(),
+            detail: "short convolution activation must have rank 3 [B, S, K]".into(),
         });
     }
     if let Some(actual_k) = x_shape[2].as_const()
@@ -2008,6 +2028,12 @@ pub fn register(reg: &mut InferenceRegistry) {
         "BlockQuantizedShortConv",
         1,
         packed_quantized_shortconv,
+    );
+    reg.register(
+        "pkg.nxrt._private",
+        "GatedCausalConvWithState",
+        1,
+        gated_causal_conv,
     );
     reg.register(
         "pkg.nxrt._private",

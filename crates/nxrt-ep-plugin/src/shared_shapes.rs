@@ -246,6 +246,7 @@ pub(crate) fn native_shape_operands(node: &Node) -> Option<&'static [usize]> {
                     | "BlockQuantizedMultiMatMul"
                     | "BlockQuantizedSwiGLU"
                     | "BlockQuantizedShortConv"
+                    | "GatedCausalConvWithState"
                     | nxrt_ir::storage_attention::OP
                     | "BlockQuantizedMoE"
                     | nxrt_ir::affine_gather::OP

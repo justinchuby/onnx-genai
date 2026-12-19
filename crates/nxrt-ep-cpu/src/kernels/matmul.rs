@@ -11157,6 +11157,9 @@ mod weight_cache_accounting {
                 NoWeightCache("owns a separately governed packed-weight cache")
             }
 
+            "GatedCausalConvWithState" => NoWeightCache(
+                "borrows the depthwise filter and keeps channel tiles on the execution stack",
+            ),
             "Expm1" | "GeGLU" | "Log1p" | "LogCumSumExp" | "SwiGLU" => {
                 NoWeightCache("elementwise and scan buffers are local to each execution")
             }

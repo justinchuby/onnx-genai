@@ -179,9 +179,13 @@ already required on the host, including any plain input or output copy.
 In prefill-only sessions, the provider asks cooperating host fusions to
 leave a packed projection visible if it can save time at a full tile and
 the replacement is unsupported. The CPU short convolution pass checks
-both projection banks before replacing a chain. This allows ANE to run
-the projections while the host retains causal convolution and its state.
-Mixed decode sessions keep the original host fusion. Admission still
+both projection banks before replacing a chain. If either needs independent
+placement, the host fuses just the private three-way split, gates, layout
+changes and causal convolution into `GatedCausalConvWithState`. It reads
+token-major projected rows directly, produces token-major gated rows and
+keeps channel-major history. This leaves both projections available to ANE
+without materializing the two transposes. Mixed decode sessions keep the
+original full host fusion. Admission still
 checks concrete rows and resident bytes after graph optimization.
 Recalibrate saved plans after a graph change because region IDs can change.
 Unfunded projections may execute separately on the host.
