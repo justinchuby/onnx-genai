@@ -102,3 +102,19 @@ standard ONNX schema — are left untouched and continue to dispatch to existing
 compatibility kernels. On CPU, direct contrib `Gelu` and lowered standard
 `Gelu` share one execution kernel; the exact-only contrib factory remains for
 opset-pinned graphs and `optimization=none`.
+
+### Legacy CPU gate/up projection fusion
+
+For imported graphs that still use `MatMulNBits`, the CPU EP has an
+opt-in pass (`ONNX_GENAI_PROJECTION_FUSION=1`) for compatible 4-bit gate/up
+projections that share an activation and feed a SiLU gate followed by a
+multiply. It combines constant packed weights and scales at graph build
+time, runs one wider projection, then splits the result back into the gate
+and up values. This saves a separate projection invocation but requires
+memory for the combined initializers.
+
+The pass skips projections with explicit zero points, group indices, or
+biases. It does not merge sibling Q/K/V projections. The
+[original proposal](../archive/quantization/PROJECTION_FUSION.md) discusses
+those broader designs; portable exporters should follow the domain policy
+above.
