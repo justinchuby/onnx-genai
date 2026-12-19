@@ -1135,7 +1135,6 @@ struct PrefillWorkspaceLayout {
     n_chunk: usize,
     dequant_bytes: usize,
     blas_ws_bytes: usize,
-    intermediate_offset: Option<usize>,
     total_bytes: usize,
 }
 
@@ -1314,28 +1313,13 @@ impl BlockQuantizedMatMulKernel {
             0
         };
         let blas_ws_bytes = main_ws.max(tail_ws);
-        let mut total_bytes = dequant_bytes
+        let total_bytes = dequant_bytes
             .checked_add(blas_ws_bytes)
             .ok_or_else(|| error("prefill total workspace size exceeds usize limits"))?;
-        let intermediate_offset = if self.sealed_bias.is_some() {
-            let offset = align_up(total_bytes, PREFILL_WORKSPACE_ALIGN)?;
-            let bytes = checked_tensor_layout(
-                "prefill unbiased projection",
-                &[m, self.n],
-                DataType::Float32,
-            )? * std::mem::size_of::<f32>();
-            total_bytes = offset.checked_add(bytes).ok_or_else(|| {
-                error("prefill workspace with unbiased projection exceeds usize limits")
-            })?;
-            Some(offset)
-        } else {
-            None
-        };
         Ok(Some(PrefillWorkspaceLayout {
             n_chunk,
             dequant_bytes,
             blas_ws_bytes,
-            intermediate_offset,
             total_bytes,
         }))
     }
@@ -1671,21 +1655,29 @@ impl BlockQuantizedMatMulKernel {
         outputs: &mut [TensorMut],
         workspace: Option<WorkspaceView>,
     ) -> Result<()> {
-        if !(2..=3).contains(&inputs.len()) || outputs.len() != 1 {
+        let (intermediate, output) = match (self.sealed_bias.is_some(), outputs) {
+            (true, [intermediate, output]) => (Some(intermediate), output),
+            (false, [output]) => (None, output),
+            _ => {
+                return Err(error(
+                    "expected the projection output and, for sealed PackedProjectionBias, its private projection backing",
+                ));
+            }
+        };
+        if !(2..=3).contains(&inputs.len()) {
             return Err(error(format!(
-                "expected 2 to 3 inputs and 1 output, got {} inputs and {} outputs",
+                "expected 2 to 3 inputs, got {}",
                 inputs.len(),
-                outputs.len()
             )));
         }
         require_dtype("A", inputs[0].dtype, DataType::Float32)?;
         require_dtype("packed_B", inputs[1].dtype, DataType::Uint8)?;
-        require_dtype("Y", outputs[0].dtype, DataType::Float32)?;
+        require_dtype("Y", output.dtype, DataType::Float32)?;
 
         let (m, blocks) = validate_tensor_layouts(
             inputs[0].shape,
             inputs[1].shape,
-            outputs[0].shape,
+            output.shape,
             self.k,
             self.n,
             self.format,
@@ -1705,7 +1697,7 @@ impl BlockQuantizedMatMulKernel {
             ("A", inputs[0].is_contiguous()),
             ("packed_B", inputs[1].is_contiguous()),
             ("bias", bias.is_none_or(TensorView::is_contiguous)),
-            ("Y", outputs[0].is_contiguous()),
+            ("Y", output.is_contiguous()),
         ] {
             if !contiguous {
                 return Err(error(format!(
@@ -1717,7 +1709,7 @@ impl BlockQuantizedMatMulKernel {
         let k = as_i32("K", self.k)?;
         let n = as_i32("N", self.n)?;
         let blocks = as_i32("block count", blocks)?;
-        crate::trace::record_kernel_metrics(inputs, outputs, || {
+        crate::trace::record_kernel_metrics(inputs, std::slice::from_ref(output), || {
             let mut flops = (m as u64)
                 .saturating_mul(self.n as u64)
                 .saturating_mul(self.k as u64)
@@ -1735,7 +1727,7 @@ impl BlockQuantizedMatMulKernel {
         let packed_ptr = cuptr(inputs[1].data_ptr::<u8>() as *const c_void);
         let bias_opt_ptr = bias.map(|tensor| cuptr(tensor.data_ptr::<u8>() as *const c_void));
         let bias_ptr = bias_opt_ptr.unwrap_or(0);
-        let output_ptr = cuptr(outputs[0].data_ptr_mut::<u8>() as *const c_void);
+        let output_ptr = cuptr(output.data_ptr_mut::<u8>() as *const c_void);
 
         if let Some(format) = self.q8 {
             return self.run_q8(
@@ -1759,9 +1751,27 @@ impl BlockQuantizedMatMulKernel {
             && ws.bytes() >= layout.total_bytes
         {
             let ws_ptr = cuptr(ws.ptr().as_ptr() as *const c_void);
-            let projection_ptr = layout
-                .intermediate_offset
-                .map_or(output_ptr, |offset| ws_ptr + offset as u64);
+            let projection_ptr = match intermediate {
+                Some(intermediate) => {
+                    require_dtype(
+                        "unbiased projection backing",
+                        intermediate.dtype,
+                        DataType::Float32,
+                    )?;
+                    require_shape(
+                        "unbiased projection backing",
+                        intermediate.shape,
+                        &[m * self.n],
+                    )?;
+                    if !intermediate.is_contiguous() {
+                        return Err(error(
+                            "provide a contiguous backing for the unbiased projection",
+                        ));
+                    }
+                    cuptr(intermediate.data_ptr_mut::<u8>() as *const c_void)
+                }
+                None => output_ptr,
+            };
             self.launch_prefill_cublas(
                 layout,
                 ws_ptr,
@@ -1778,13 +1788,12 @@ impl BlockQuantizedMatMulKernel {
                 blocks,
             )?;
             if let Some(sealed) = &self.sealed_bias {
-                let out = &outputs[0];
                 let projection = TensorView::new(
                     DevicePtr(projection_ptr as usize as *const c_void),
                     DataType::Float32,
-                    out.shape,
-                    out.strides,
-                    out.device,
+                    output.shape,
+                    output.strides,
+                    output.device,
                 );
                 let bias = *bias.expect("sealed bias validated before dispatch");
                 let add_inputs = if sealed.first {
@@ -1796,7 +1805,9 @@ impl BlockQuantizedMatMulKernel {
                     "packed_projection_bias_materialized",
                     "unbiased packed projection + standard FP32 Add"
                 );
-                sealed.add.execute(&add_inputs, outputs)?;
+                sealed
+                    .add
+                    .execute(&add_inputs, std::slice::from_mut(output))?;
             }
             return Ok(());
         }
@@ -1915,8 +1926,14 @@ impl Kernel for BlockQuantizedMatMulKernel {
             ));
         };
         *last = self.n;
-        validate_tensor_layouts(a.shape, packed.shape, &shape, self.k, self.n, self.format)?;
-        Ok(Some(vec![shape]))
+        let (m, _) =
+            validate_tensor_layouts(a.shape, packed.shape, &shape, self.k, self.n, self.format)?;
+        let elements = if m >= self.arch.prefill_cublas_min_m {
+            m * self.n
+        } else {
+            0
+        };
+        Ok(Some(vec![vec![elements], shape]))
     }
 
     fn workspace_requirement(
@@ -2197,7 +2214,7 @@ mod tests {
         let runtime = provider.runtime();
         let device = DeviceId::cuda(0);
         let k = 896;
-        let n = 129;
+        let n = 4793;
         let mut node = Node::new(NodeId(0), OP, vec![], vec![]);
         node.attributes.extend([
             ("K".into(), Attribute::Int(k as i64)),
@@ -2245,13 +2262,14 @@ mod tests {
             runtime.htod(&weights, w).unwrap();
             runtime.htod(&bias, b).unwrap();
         }
-        for (m, capture) in [
-            (1, false),
-            (1, true),
-            (9, false),
-            (9, true),
-            (17, false),
-            (9, false),
+        for (m, capture, offset) in [
+            (1, false, 0),
+            (1, true, 0),
+            (9, false, 0),
+            (9, false, 64),
+            (9, true, 64),
+            (17, false, 64),
+            (9, false, 128),
         ] {
             let a_shape = [1, m, k];
             let y_shape = [1, m, n];
@@ -2262,7 +2280,11 @@ mod tests {
                 .collect();
             let len = m * n * 4;
             let a_ptr = runtime.alloc_raw(act.len()).unwrap();
-            let raw = runtime.alloc_raw(len).unwrap();
+            let raw_alloc = runtime.alloc_raw(len + 128).unwrap();
+            let raw = raw_alloc + offset;
+            if offset == 64 {
+                assert_eq!(raw % 128, 64, "exercise actual 64-byte alignment");
+            }
             let y = runtime.alloc_raw(len + 4).unwrap();
             // Deliberately offset the final output: the unbiased projection
             // must still use the same aligned origin as the separate graph.
@@ -2322,6 +2344,21 @@ mod tests {
                     .downcast_ref::<BlockQuantizedMatMulKernel>()
                     .unwrap();
                 let fused_ws = make_workspace(fused, &metadata);
+                assert_eq!(
+                    reference_ws.map(|(_, bytes)| bytes),
+                    fused_ws.map(|(_, bytes)| bytes),
+                );
+                let resolved = fused.resolve_output_shapes(&metadata).unwrap().unwrap();
+                assert_eq!(resolved[0], [if m >= 9 { m * n } else { 0 }]);
+                let projection_backing = || {
+                    TensorMut::new(
+                        DevicePtrMut(raw as usize as *mut c_void),
+                        DataType::Float32,
+                        &resolved[0],
+                        &[1],
+                        device,
+                    )
+                };
                 let add_inputs = if bias_first == 0 {
                     [raw_view, b]
                 } else {
@@ -2335,7 +2372,11 @@ mod tests {
                 };
                 let fused_project = || {
                     fused
-                        .run(&inputs, &mut [out(y + 4)], workspace(fused_ws))
+                        .run(
+                            &inputs,
+                            &mut [projection_backing(), out(y + 4)],
+                            workspace(fused_ws),
+                        )
                         .unwrap()
                 };
                 project_then_add();
@@ -2382,6 +2423,15 @@ mod tests {
                         capture,
                         "materialization route did not match capture state"
                     );
+                    if !capture {
+                        let plan = fused.prefill_plan.lock().unwrap();
+                        let plan = plan.as_ref().unwrap();
+                        assert_eq!(plan.m, m);
+                        assert!(
+                            plan.n_chunk < n && plan.tail_plan.is_some(),
+                            "expected a cuBLASLt tail plan"
+                        );
+                    }
                     unsafe { runtime.free_raw(ptr).unwrap() };
                 }
             }
@@ -2390,7 +2440,7 @@ mod tests {
                     runtime.free_raw(ptr).unwrap()
                 };
                 runtime.free_raw(a_ptr).unwrap();
-                runtime.free_raw(raw).unwrap();
+                runtime.free_raw(raw_alloc).unwrap();
                 runtime.free_raw(y).unwrap();
             }
         }

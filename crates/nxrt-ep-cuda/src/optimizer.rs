@@ -44,7 +44,7 @@ pub(crate) const PACKED_PROJECTION_BIAS_OP: &str = "PackedProjectionBias";
 pub(crate) struct PackedProjectionBiasRewrite {
     id: NodeId,
     inputs: [ValueId; 3],
-    output: ValueId,
+    outputs: [ValueId; 2],
     k: i64,
     n: i64,
     format: String,
@@ -66,7 +66,7 @@ impl PackedProjectionBiasRewrite {
             && node.version == Some(1)
             && node.overload.is_empty()
             && node.inputs() == proof.inputs.map(Some)
-            && node.outputs() == [Some(proof.output)]
+            && node.outputs() == proof.outputs.map(Some)
             && node.attributes.len() == 3
             && node.attr("K").and_then(Attribute::as_int) == Some(proof.k)
             && node.attr("N").and_then(Attribute::as_int) == Some(proof.n)
@@ -86,7 +86,9 @@ impl PackedProjectionBiasRewrite {
         }
         let [a, w, b] = proof.inputs;
         let activation = graph.try_value(a).ok_or_else(invalid)?;
-        let output = graph.try_value(proof.output).ok_or_else(invalid)?;
+        let [intermediate, output] = proof.outputs;
+        let scratch = graph.try_value(intermediate).ok_or_else(invalid)?;
+        let output = graph.try_value(output).ok_or_else(invalid)?;
         let initializers_match = |id, source: &WeightRef| {
             graph.is_constant_initializer(id)
                 && graph
@@ -123,6 +125,15 @@ impl PackedProjectionBiasRewrite {
         if !initializers_match(w, &proof.weight)
             || !initializers_match(b, &proof.bias)
             || !producer_matches
+            || scratch.tensor_dtype() != Some(DataType::Float32)
+            || !matches!(scratch.shape(), [Dim::Symbolic(_)])
+            || scratch.is_graph_output()
+            || graph.has_uses(intermediate)
+            || (!graph.subgraphs().is_empty()
+                && graph
+                    .captured_inputs_by_node()
+                    .values()
+                    .any(|ids| ids.contains(&intermediate)))
             || !packed_bias_geometry(
                 activation,
                 output,
@@ -289,10 +300,10 @@ impl OptimizationPass for CudaPackedProjectionBiasFusion {
                 );
                 fused.op_type = PACKED_PROJECTION_BIAS_OP.into();
                 fused.set_domain(CUDA_DOMAIN);
-                fused.set_required_runtime_artifact(Arc::new(PackedProjectionBiasRewrite {
+                let proof = PackedProjectionBiasRewrite {
                     id: add_id,
                     inputs,
-                    output,
+                    outputs: [packed.output, output],
                     k: i64::from(k),
                     n: i64::from(n),
                     format: packed.format,
@@ -300,10 +311,23 @@ impl OptimizationPass for CudaPackedProjectionBiasFusion {
                     weight: weight_ref.clone(),
                     bias: bias_ref.clone(),
                     bias_first: add.inputs()[0] == Some(bias),
-                }));
-                Ok(Some((add_id, projection_id, fused)))
+                };
+                Ok(Some((projection_id, fused, proof)))
             },
-            |graph, (add_id, projection_id, fused)| {
+            |graph, (projection_id, mut fused, proof)| {
+                let [intermediate, _] = proof.outputs;
+                let add_id = proof.id;
+                // Retain the original value ID as an ordinary output allocation
+                // for the unfused projection. Detach its old producer first.
+                let mut projection = graph.node(projection_id).clone();
+                projection.set_outputs(Vec::new());
+                graph.replace_node(projection_id, projection);
+                let storage_extent = graph.create_symbol(None);
+                graph
+                    .value_mut(intermediate)
+                    .set_shape(vec![storage_extent.into()]);
+                fused.set_outputs(proof.outputs.map(Some).to_vec());
+                fused.set_required_runtime_artifact(Arc::new(proof));
                 graph.ensure_opset_import(CUDA_DOMAIN, 1);
                 graph.replace_node(add_id, fused);
                 graph.remove_node(projection_id);
@@ -809,11 +833,6 @@ pub(crate) fn cuda_optimization_passes(
         Box::new(CudaFusedGemmFusion(target)),
         Box::new(CudaBiasGeluFusion(target)),
     ];
-    if matches!(target, CudaRewriteTarget::Standalone) {
-        passes.push(Box::new(CudaPackedProjectionBiasFusion {
-            arithmetic: packed_arithmetic.clone(),
-        }));
-    }
     if let Some(policy) = packed_arithmetic.clone() {
         passes.push(Box::new(
             nxrt_optimizer::quantized_matmul::PackedGroupedArithmeticStamp { policy },
@@ -828,11 +847,16 @@ pub(crate) fn cuda_optimization_passes(
                 })
                 .map_or(0, |caps| caps.max_grid_dim_x() as usize),
             gguf_layout: crate::kernels::block_quantized_matmul::packed_matmul_layout,
-            packed_arithmetic,
+            packed_arithmetic: packed_arithmetic.clone(),
         },
     ));
     if matches!(target, CudaRewriteTarget::Standalone) {
         passes.push(Box::new(CudaStorageAttentionFusion));
+        // Affine lowering may keep an activation ValueId but replace its
+        // producer. Issue the seal only after those transformations.
+        passes.push(Box::new(CudaPackedProjectionBiasFusion {
+            arithmetic: packed_arithmetic.clone(),
+        }));
     }
     passes
 }
@@ -5235,6 +5259,12 @@ mod tests {
                     .contains("requires a runtime-only artifact")
             );
 
+            let mut exposed = graph.clone();
+            exposed.add_output(projection);
+            assert!(
+                PackedProjectionBiasRewrite::validate_graph(&exposed, exposed.node(add)).is_err()
+            );
+
             let mut edited = graph.clone();
             let mut changed = saved.clone();
             changed
@@ -5308,6 +5338,76 @@ mod tests {
                     .is_err()
             );
         }
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(feature = "gpu-tests"),
+        ignore = "requires a CUDA device; enable gpu-tests"
+    )]
+    fn packed_projection_bias_full_pass_stabilizes_affine_producers() {
+        use nxrt_ep_api::ExecutionProvider;
+        use nxrt_ir::dequantize_packed::Format;
+
+        let ep = crate::CudaExecutionProvider::new_default().unwrap();
+        let mut graph = Graph::new();
+        graph.set_opset_import("", 29);
+        graph.set_opset_import(nxrt_ir::gguf_functions::DOMAIN, 1);
+        let func = nxrt_ir::gguf_functions::packed_mul_mat(Format::Q8_0, 32, 32).unwrap();
+        graph.model_functions.insert(
+            ModelFunctionKey::from_function(&func),
+            nxrt_loader::build_model_function(&func, Some(10), Arc::from([])).unwrap(),
+        );
+        let mut activation = graph.create_value(DataType::Float32, static_shape([1, 32]));
+        graph.add_input(activation);
+        let mut nodes = Vec::new();
+        for _ in 0..2 {
+            let weight = graph.create_value(DataType::Uint8, static_shape([32 * 34]));
+            graph.set_initializer(
+                weight,
+                WeightRef::Inline(
+                    TensorData::from_raw(DataType::Uint8, vec![32 * 34], vec![0; 32 * 34]).into(),
+                ),
+            );
+            let next = graph.create_value(DataType::Float32, static_shape([1, 32]));
+            let mut call = Node::new(
+                NodeId(0),
+                &func.name,
+                vec![Some(activation), Some(weight)],
+                vec![next],
+            );
+            call.set_domain(&func.domain);
+            call.overload = func.overload.clone();
+            nodes.push(graph.insert_node(call));
+            activation = next;
+        }
+        let bias = graph.create_value(DataType::Float32, static_shape([32]));
+        graph.set_initializer(
+            bias,
+            WeightRef::Inline(
+                TensorData::from_raw(DataType::Float32, vec![32], vec![0; 128]).into(),
+            ),
+        );
+        let y = graph.create_value(DataType::Float32, static_shape([1, 32]));
+        let add = graph.insert_node(Node::new(
+            NodeId(0),
+            "Add",
+            vec![Some(activation), Some(bias)],
+            vec![y],
+        ));
+        graph.add_output(y);
+        nxrt_optimizer::run_passes(&mut graph, &ep.custom_passes(), &PassContext::default())
+            .unwrap();
+
+        assert_eq!(graph.node(nodes[0]).op_type, "BlockQuantizedMatMul");
+        assert_eq!(graph.node(nodes[1]).op_type, "BlockQuantizedMatMul");
+        assert_eq!(
+            graph.node(add).op_type,
+            "Add",
+            "leave a separate Add when affine lowering has already consumed the verified call"
+        );
+        ep.claim_graph(&graph).unwrap();
+        graph.validate().unwrap();
     }
 
     #[test]

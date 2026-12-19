@@ -1009,8 +1009,9 @@ full decoded weight matrix.
 Standalone CUDA can fold a closed, verified FP32 `pkg.gguf::MulMat` and
 constant `[N]` FP32 bias into an internal, graph-bound rewrite. The direct
 packed path computes the Add in its epilogue. Eager chunk-materialized
-prefill still uses the original unbiased cuBLASLt projection followed by a
-separate FP32 Add. Integer activation arithmetic, the legacy packed
+prefill still uses an ordinary executor-allocated projection buffer, the
+original unbiased cuBLASLt descriptor and its actual pointer alignment, and
+a separate FP32 Add. Integer activation arithmetic, the legacy packed
 operator, and the ORT plugin contract are unchanged. Export the original
 ONNX operations, not the CUDA rewrite.
 
