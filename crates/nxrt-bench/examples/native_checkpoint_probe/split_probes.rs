@@ -61,11 +61,16 @@ pub(super) fn reserve(
     let mut sizes = Vec::new();
     for index in eligible(config, search) {
         let count = variants(config, search, whole, index)?.len();
-        sizes.push(if config.models[index].ane_tile_search_max.is_some() {
-            count.saturating_mul(2)
-        } else {
-            count
-        });
+        let widths = 1 + usize::from(config.models[index].ane_tile_search_max.is_some());
+        // Retries and prefix probes are siblings. Neither spawns the other.
+        let trials = 1usize.saturating_add(search.split_retries.map_or(0, NonZeroUsize::get));
+        #[cfg(feature = "ane")]
+        let trials = trials.saturating_add(
+            config.models[index]
+                .split_cut_probes
+                .map_or(0, NonZeroUsize::get),
+        );
+        sizes.push(count.saturating_mul(widths).saturating_mul(trials));
     }
     ensure!(
         !sizes.is_empty(),
@@ -75,13 +80,7 @@ pub(super) fn reserve(
     Ok(sizes
         .into_iter()
         .take(limit.get())
-        .fold(0, usize::saturating_add)
-        .saturating_mul(
-            search
-                .split_retries
-                .map_or(0, NonZeroUsize::get)
-                .saturating_add(1),
-        ))
+        .fold(0, usize::saturating_add))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]

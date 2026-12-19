@@ -3,11 +3,11 @@
 #[path = "fleet_prefix.rs"]
 mod fleet_prefix;
 #[cfg(feature = "ane")]
-#[path = "guard_cuts.rs"]
-mod guard_cuts;
-#[cfg(feature = "ane")]
 #[path = "guard_prompts.rs"]
 mod guard_prompts;
+#[cfg(feature = "ane")]
+#[path = "prefix_cuts.rs"]
+mod prefix_cuts;
 #[path = "split_probes.rs"]
 mod split_probes;
 #[cfg(feature = "ane")]
@@ -313,6 +313,17 @@ impl Config {
                         );
                     }
                 }
+            }
+            #[cfg(feature = "ane")]
+            if m.split_cut_probes.is_some() {
+                ensure!(
+                    m.supports_split()
+                        && self
+                            .drift_search
+                            .as_ref()
+                            .is_some_and(|s| s.split_probes.is_some() && s.eligible.contains(&i)),
+                    "model {i} split_cut_probes requires split_probes, Drift eligibility, fixed attention and positive decode_steps. Enable these or omit split_cut_probes"
+                );
             }
             if let Some(max) = m.ane_tile_search_max {
                 nxrt_ep_ane::prefill::TileProposal::validate_limit(max)
@@ -718,6 +729,8 @@ struct Model {
     #[serde(default)]
     prefill_cuts: Vec<NonZeroUsize>,
     #[cfg(feature = "ane")]
+    split_cut_probes: Option<NonZeroUsize>,
+    #[cfg(feature = "ane")]
     #[serde(default)]
     guard_prompts: Vec<String>,
     #[cfg(feature = "ane")]
@@ -1010,12 +1023,19 @@ fn serve(
     #[cfg(feature = "ane")]
     let state_layers = engine
         .as_ref()
-        .filter(|_| split && matches!(replay, Replay::Guard(_) | Replay::Wait(..)))
+        .filter(|_| {
+            split
+                && (model.split_cut_probes.is_some()
+                    || matches!(replay, Replay::Guard(_) | Replay::Wait(..)))
+        })
         .and_then(|engine| engine.metadata().decoder_io())
         .and_then(|io| {
             let [group] = io.state_groups.as_slice() else {
                 return None;
             };
+            if group.aliasing != nxrt_metadata::StateAliasing::Permitted {
+                return None;
+            }
             group
                 .ports
                 .iter()
@@ -1115,7 +1135,7 @@ fn serve(
             residuals: source.fixed_residual_count(),
             #[cfg(feature = "ane")]
             offer_depths: match state_layers {
-                Some(layers) => guard_cuts::offer_depths(
+                Some(layers) => prefix_cuts::offer_depths(
                     native.compiled_graph(),
                     &layers,
                     source.fixed_residual_count(),
@@ -2105,28 +2125,9 @@ fn run_budget(config: Config) -> anyhow::Result<()> {
                 {
                     pending.push_back(candidate);
                 }
+                #[cfg(feature = "ane")]
+                pending.extend(prefix_cuts::proposals(&config, &drift, _ready, assigned));
                 if let Some(i) = drift.decode_guard {
-                    #[cfg(feature = "ane")]
-                    if drift.cut(i).is_none()
-                        && let Some(probes) = config
-                            .drift_search
-                            .as_ref()
-                            .and_then(|s| s.guard_cut_probes)
-                    {
-                        let cuts = guard_cuts::suggest_cuts(
-                            &_ready[i],
-                            &assigned[i],
-                            probes,
-                            &config.models[i].prefill_cuts,
-                        );
-                        println!(
-                            "{}",
-                            json!({"guard_cut_model":i,"residuals":_ready[i].residuals,"offer_depths":_ready[i].offer_depths,"suggested_cuts":cuts})
-                        );
-                        for cut in cuts {
-                            pending.push_back(drift.with_cut(i, cut, true));
-                        }
-                    }
                     if assigned[i].is_empty() {
                         rejection = "no_funded_guard_regions";
                         return Ok(None);
@@ -2558,6 +2559,8 @@ mod tests {
             pipeline_cuts: vec![],
             prefill_cuts: vec![],
             #[cfg(feature = "ane")]
+            split_cut_probes: None,
+            #[cfg(feature = "ane")]
             guard_prompts: vec![],
             #[cfg(feature = "ane")]
             guard_prompt_weights: None,
@@ -2624,7 +2627,7 @@ mod tests {
             })
             .collect();
         let suggest_cuts = |ready: &Ready, banks: &[(u32, NonZeroUsize)], count| {
-            guard_cuts::suggest_cuts(ready, banks, count, &[])
+            prefix_cuts::suggest_cuts(ready, banks, count, &[])
         };
         assert_eq!(
             suggest_cuts(&full, &banks[..1], nz(3)),
@@ -3079,6 +3082,72 @@ mod tests {
         assert!(probe(&split, funded)?.is_none());
         config.models[0].ane_tile_candidates.push(nz(64));
         assert!(config.placements().is_err());
+        Ok(())
+    }
+
+    #[cfg(feature = "ane")]
+    #[test]
+    fn split_prefix_trials_share_the_shortlist_budget_and_keep_the_decoder() -> anyhow::Result<()> {
+        let nz = |n| NonZeroUsize::new(n).unwrap();
+        let mut config: Config = serde_json::from_value(json!({
+            "ane_weight_bytes": 1024, "setup_us_per_region": 0, "runs": 3,
+            "models": [model(1),model(1)],
+            "drift_search": {
+                "library":"test.dylib", "eligible":[0,1], "max_sessions":2,
+                "include_split":true, "require_drift_decode":true, "whole_reference":true,
+                "split_retries":1, "split_probes":1, "max_candidates":8
+            }
+        }))?;
+        config.models[1].ane_tile_search_max = Some(nz(256));
+        config.models[1].split_cut_probes = Some(nz(2));
+        // One reference plus two widths, each with a retry and two cuts.
+        assert!(
+            config
+                .placements()
+                .unwrap_err()
+                .to_string()
+                .contains("split_probes")
+        );
+        config.drift_search.as_mut().unwrap().max_candidates = nz(9);
+        let whole = config.placements()?.remove(0);
+        let mut split = Placement {
+            whole: vec![0],
+            decode_only: vec![1],
+            tile_rows: vec![(1, nz(192))],
+            ..Default::default()
+        };
+        let mut inputs = [ready(), ready()];
+        inputs[1].residuals = 8;
+        let assigned = vec![vec![], vec![(42, nz(100))]];
+        let propose =
+            |c: &Config, p: &Placement, r: &[Ready]| prefix_cuts::proposals(c, p, r, &assigned);
+        assert!(propose(&config, &whole, &inputs).is_empty());
+        assert!(propose(&config, &split, &inputs).is_empty());
+        inputs[1].offer_depths = Some(vec![nz(3)]);
+        let cuts = propose(&config, &split, &inputs);
+        assert_eq!(cuts.len(), 1);
+        let cut = &cuts[0];
+        assert_eq!(cut.whole, [0]);
+        assert!(cut.decode_only.is_empty());
+        assert_eq!(cut.prefill_only, [1]);
+        assert_eq!(cut.cuts, [(1, nz(3))]);
+        assert_eq!(cut.tile_rows, split.tile_rows);
+        assert!(!config.for_candidate(cut).models[1].ane_decode);
+        assert!(propose(&config, cut, &inputs).is_empty());
+        split = split_probes::retry(&config, &split, 1, Some(nz(1))).unwrap();
+        assert!(propose(&config, &split, &inputs).is_empty());
+        split.recovery = None;
+        config.models[1].prefill_cuts.push(nz(3));
+        assert!(propose(&config, &split, &inputs).is_empty());
+        config.models[1].prefill_cuts.clear();
+        config.drift_search.as_mut().unwrap().split_probes = None;
+        assert!(
+            config
+                .placements()
+                .unwrap_err()
+                .to_string()
+                .contains("split_cut_probes")
+        );
         Ok(())
     }
 
