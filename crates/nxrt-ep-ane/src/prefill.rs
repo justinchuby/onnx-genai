@@ -109,6 +109,15 @@ impl Profile {
         {
             return 0.;
         }
+        // All smaller linear procedures use whole groups of 32 rows.
+        // The configured full tile must also fit a dense output surface.
+        if !matches!(s.op, Operation::SwiGlu { .. })
+            && s.output_widths()
+                .iter()
+                .any(|&width| output_layout(self.tile_rows.get(), width).is_none())
+        {
+            return 0.;
+        }
         let ops = 2. * s.rows as f64 * s.parameters() as f64;
         let (cpu_rate, ane_rate) = if s.rows == 1 {
             (self.host_gemv_gflops, self.ane_gemv_gflops)
@@ -311,7 +320,27 @@ struct Region {
     n: usize,
     op: Operation,
 }
+// The compiler requires aligned IOSurface row starts. Reinterpret the
+// contiguous sequence at the MIL boundary without changing element order,
+// adding padding, or copying through another Host buffer.
+fn output_layout(rows: usize, width: usize) -> Option<[usize; 2]> {
+    const LANE: usize = ane::DataType::Float32.aligned_row_stride(1);
+    if width.is_multiple_of(LANE) {
+        return Some([rows, width]);
+    }
+    let count = rows.checked_mul(width)?;
+    (count.is_multiple_of(LANE) && count / LANE <= i32::MAX as usize)
+        .then_some([count / LANE, LANE])
+}
+
 impl Region {
+    fn output_widths(&self) -> &[usize] {
+        match &self.op {
+            Operation::Multi(group) => &group.widths,
+            _ => std::slice::from_ref(&self.n),
+        }
+    }
+
     fn parameters(&self) -> usize {
         match self.op {
             Operation::Multi(_) | Operation::Linear(_) => self.k * self.n,
@@ -517,7 +546,20 @@ impl Region {
                 Constants::Linear(weights) => weights
                     .iter()
                     .enumerate()
-                    .map(|(i, w)| project(&x, w, i).map_err(error))
+                    .map(|(i, w)| {
+                        let width = self.output_widths()[i];
+                        let shape = output_layout(rows, width).ok_or_else(|| {
+                            error(format!(
+                                "cannot bind dense ANE output [{rows},{width}]. Choose a tile whose F32 output byte count is a multiple of 64"
+                            ))
+                        })?;
+                        let y = project(&x, w, i).map_err(error)?;
+                        if shape == [rows, width] {
+                            Ok(y)
+                        } else {
+                            g.reshape(&y, shape).map_err(error)
+                        }
+                    })
                     .collect::<Result<Vec<_>>>()?,
                 Constants::SwiGlu { banks, half, one } => {
                     let mut sum = None;
@@ -1017,10 +1059,7 @@ impl Kernel for Projection {
             return Err(error("ANE projection requires an activation"));
         };
         let r = &self.region;
-        let widths = match &r.op {
-            Operation::Multi(group) => &*group.widths,
-            _ => std::slice::from_ref(&r.n),
-        };
+        let widths = r.output_widths();
         if outputs.len() != widths.len() || !self.immutable {
             return Err(error(format!(
                 "ANE projection requires immutable banks and {} outputs",
@@ -1870,21 +1909,56 @@ mod tests {
     }
 
     #[test]
+    fn linear_surface_layout_preserves_elements_and_prices_only_bindable_tiles() {
+        assert_eq!(output_layout(33, 64), Some([33, 64]));
+        assert_eq!(output_layout(128, 260), Some([2080, 16]));
+        assert_eq!(output_layout(17, 17), None);
+        assert_eq!(output_layout(usize::MAX, 17), None);
+        let region = Region {
+            rows: 84,
+            k: 8192,
+            n: 260,
+            op: Operation::Linear(Format::Q8_0),
+        };
+        let mut p = Profile {
+            linear_prefill: true,
+            host_gflops: 1.,
+            ..profile()
+        };
+        assert!(p.select(&region));
+        p.tile_rows = std::num::NonZeroUsize::new(127).unwrap();
+        assert!(!p.select(&region));
+    }
+
+    #[test]
     #[ignore = "requires Apple Neural Engine and IOSurface access"]
     fn shared_linear_publishes_only_valid_rows() -> Result<()> {
-        const K: usize = 64;
-        const N: usize = 32;
-        // Rectangular matrix selects the second half of each input row.
-        let mut bytes = vec![0x88; N * 2 * 18];
-        for (j, block) in bytes.chunks_exact_mut(18).enumerate() {
-            block[..2].copy_from_slice(&f16::ONE.to_le_bytes());
-            if j % 2 == 1 {
-                let col = j / 2;
-                block[2 + col % 16] += if col < 16 { 1 } else { 16 };
+        check_linear_rows::<64, 32>(Format::Q4_0)?;
+        check_linear_rows::<64, 17>(Format::Q4_0)?;
+        check_linear_rows::<8192, 260>(Format::Q8_0)
+    }
+
+    fn check_linear_rows<const K: usize, const N: usize>(format: Format) -> Result<()> {
+        // Select N consecutive values from the second half of each input row.
+        let (block, size) = format.block();
+        let stride = K / block * size;
+        let mut bytes = vec![if format == Format::Q4_0 { 0x88 } else { 0 }; N * stride];
+        for (i, row) in bytes.chunks_exact_mut(stride).enumerate() {
+            let col = K / 2 + i;
+            let start = col / block * size;
+            let selected = &mut row[start..start + size];
+            selected[..2].copy_from_slice(&f16::ONE.to_le_bytes());
+            if format == Format::Q4_0 {
+                selected[2 + col % 16] += if col % 32 < 16 { 1 } else { 16 };
+            } else {
+                selected[2 + col % 32] = 1;
             }
         }
         let bank = nxrt_ir::TensorBytes::from(bytes);
         for blockwise in [false, true] {
+            if blockwise && format != Format::Q4_0 {
+                continue;
+            }
             let shared = Arc::new(SharedProgram {
                 banks: Arc::new([bank.clone()]),
                 programs: Default::default(),
@@ -1901,7 +1975,7 @@ mod tests {
                         rows,
                         k: K,
                         n: N,
-                        op: Operation::Linear(Format::Q4_0),
+                        op: Operation::Linear(format),
                     },
                     shared: shared.clone(),
                     immutable: false,
@@ -1915,14 +1989,16 @@ mod tests {
                     ep::DevicePtr(data.as_ptr().cast()),
                     DataType::Float32,
                     &shape,
-                    &[64, 1],
+                    &[K as i64, 1],
                     DeviceId::cpu(),
                 );
+                let weight_shape = [N, K / block, size];
+                let weight_strides = [stride as i64, size as i64, 1];
                 let w = TensorView::new(
                     ep::DevicePtr(bank.as_ptr().cast()),
                     DataType::Uint8,
-                    &[N, 2, 18],
-                    &[36, 18, 1],
+                    &weight_shape,
+                    &weight_strides,
                     DeviceId::cpu(),
                 );
                 let mut out = vec![f32::NAN; rows * N + 2];
@@ -1932,7 +2008,7 @@ mod tests {
                         ep::DevicePtrMut(out.as_mut_ptr().cast()),
                         DataType::Float32,
                         &shape_y,
-                        &[32, 1],
+                        &[N as i64, 1],
                         DeviceId::cpu(),
                     )
                     .with_byte_offset(4)
@@ -1943,7 +2019,7 @@ mod tests {
                 kernel.execute(&[x, w], &mut [y()])?;
                 assert!(out[0].is_nan() && out[rows * N + 1].is_nan());
                 for (x, y) in data.chunks_exact(K).zip(out[1..].chunks_exact(N)) {
-                    assert_eq!(&x[N..], y);
+                    assert_eq!(&x[K / 2..K / 2 + N], y);
                 }
             }
             assert_eq!(counters.snapshot(), (1, 4, 226));

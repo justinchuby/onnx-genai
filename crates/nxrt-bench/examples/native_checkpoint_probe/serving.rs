@@ -254,6 +254,19 @@ impl Config {
 
     fn placements(&self) -> anyhow::Result<Vec<Placement>> {
         for (i, m) in self.models.iter().enumerate() {
+            if m.dynamic_attention {
+                ensure!(
+                    m.pipeline_cuts.is_empty() && m.prefill_cuts.is_empty(),
+                    "model {i} uses dynamic_attention. Remove pipeline and prefill cuts that require a fixed KV handoff"
+                );
+                #[cfg(feature = "ane")]
+                if let Some(search) = &self.drift_search {
+                    ensure!(
+                        search.decode_guard != Some(i) && !search.adaptive_prefill.contains(&i),
+                        "model {i} uses dynamic_attention. Remove it from adaptive_prefill and decode_guard because they require a fixed KV handoff"
+                    );
+                }
+            }
             ensure!(
                 self.drift_search.is_some() || m.ane_tile_candidates.is_empty(),
                 "model {i} has ane_tile_candidates without drift_search. Configure a bounded search or set one ane_tile_rows width"
@@ -365,7 +378,9 @@ impl Config {
                 if plans[i].whole.len() + plans[i].decode_only.len() < search.max_sessions.get() {
                     // In constrained searches the whole route replaces Host
                     // in place. Never build the discarded Host combinations.
-                    let split = search.include_split && self.models[model].decode_steps > 0;
+                    let split = search.include_split
+                        && !self.models[model].dynamic_attention
+                        && self.models[model].decode_steps > 0;
                     let extra = usize::from(!search.require_drift_decode) + usize::from(split);
                     ensure!(
                         plans.len() + extra <= search.max_candidates.get(),
@@ -650,6 +665,9 @@ struct Model {
     #[serde(default)]
     ane_tile_candidates: Vec<NonZeroUsize>,
     ane_decode: bool,
+    /// Preserve native decoder state when no fixed KV handoff is available.
+    #[serde(default)]
+    dynamic_attention: bool,
     #[serde(default)]
     pipeline_cuts: Vec<NonZeroUsize>,
     #[serde(default)]
@@ -810,7 +828,7 @@ fn serve(
             ..Default::default()
         };
         config.limits.host_ram_limit = nxrt_scheduler::ResourceLimit::Bytes(allowance);
-        config.gguf_import.fixed_attention = drift.is_some();
+        config.gguf_import.fixed_attention = drift.is_some() && !model.dynamic_attention;
         config
     };
     let admission = Arc::new(Admission::default());
@@ -2294,7 +2312,11 @@ fn with_workers<T>(
                 let mut prompt_rows =
                     NonZeroUsize::new(ready[i].tokens).context("empty validation prompt")?;
                 let route = if drift.whole.contains(&i) {
-                    Route::Drift
+                    if m.dynamic_attention {
+                        Route::DynamicDrift
+                    } else {
+                        Route::Drift
+                    }
                 } else if drift.decode_guard == Some(i) {
                     Route::DecodeGuard {
                         prefixes: drift
@@ -2397,6 +2419,7 @@ mod tests {
             max_observed_decode_gap_ms: None,
             setup_us_per_region: None,
             ane_blockwise: false,
+            dynamic_attention: false,
             ane_linear: false,
             ane_direct_input: false,
             ane_tile_rows: default_tile_rows(),
@@ -2814,6 +2837,67 @@ mod tests {
         assert!(config.models[0].ane_decode);
         config.models[0].pipeline_cuts[1] = cut(1);
         assert!(config.placements().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn dynamic_models_keep_whole_routes_without_expanding_fixed_handoffs() -> anyhow::Result<()> {
+        let mut config: Config = serde_json::from_value(json!({
+            "ane_weight_bytes": 1024, "setup_us_per_region": 0, "runs": 1,
+            "models": [model(1), model(1)],
+            "drift_search": {
+                "library": "test.dylib", "eligible": [0,1], "max_sessions": 2,
+                "max_candidates": 2, "include_split": true, "whole_reference": true,
+                "require_drift_decode": true
+            }
+        }))?;
+        config.models[1].dynamic_attention = true;
+        let candidates = config.placements()?;
+        assert_eq!(candidates.len(), 2);
+        assert_eq!(candidates[0].whole, [0, 1]);
+        assert_eq!(candidates[1].whole, [1]);
+        assert_eq!(candidates[1].decode_only, [0]);
+        let search = config.drift_search.as_mut().unwrap();
+        search.require_drift_decode = false;
+        search.max_candidates = NonZeroUsize::new(6).unwrap();
+        let candidates = config.placements()?;
+        assert_eq!(candidates.len(), 6);
+        assert!(candidates.iter().all(|p| !p.decode_only.contains(&1)));
+        config.models[1].prefill_cuts.push(NonZeroUsize::MIN);
+        assert!(
+            config
+                .placements()
+                .unwrap_err()
+                .to_string()
+                .contains("dynamic_attention")
+        );
+        #[cfg(feature = "ane")]
+        {
+            config.models[1].prefill_cuts.clear();
+            config
+                .drift_search
+                .as_mut()
+                .unwrap()
+                .adaptive_prefill
+                .push(1);
+            assert!(
+                config
+                    .placements()
+                    .unwrap_err()
+                    .to_string()
+                    .contains("fixed KV")
+            );
+            let search = config.drift_search.as_mut().unwrap();
+            search.adaptive_prefill.clear();
+            search.decode_guard = Some(1);
+            assert!(
+                config
+                    .placements()
+                    .unwrap_err()
+                    .to_string()
+                    .contains("fixed KV")
+            );
+        }
         Ok(())
     }
 

@@ -347,6 +347,26 @@ mod tests {
     }
 
     #[test]
+    fn aligned_total_width_cannot_hide_unaligned_independent_outputs() {
+        let (mut node, mut shapes) = fixture();
+        node.attributes
+            .insert("ns".into(), Attribute::Ints(vec![63, 33]));
+        shapes[1][0] = 63;
+        shapes[3][0] = 33;
+        shapes[4][0] = 33;
+        let r = Region::parse(&node, &shapes).unwrap();
+        assert_eq!(r.n, 96);
+        let mut profile = Profile {
+            linear_prefill: true,
+            host_multi_gflops: 1.,
+            ..super::super::tests::profile()
+        };
+        assert!(profile.select(&r));
+        profile.tile_rows = std::num::NonZeroUsize::new(127).unwrap();
+        assert!(!profile.select(&r));
+    }
+
+    #[test]
     fn interleaved_banks_keep_slots_widths_and_arithmetic() {
         let (mut node, mut shapes) = fixture();
         let r = Region::parse(&node, &shapes).unwrap();
