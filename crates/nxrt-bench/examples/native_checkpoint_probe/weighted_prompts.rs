@@ -14,7 +14,7 @@ struct Trial {
     placement: Placement,
     regions: Vec<(u32, NonZeroUsize)>,
     costs: Vec<(NonZeroUsize, Option<f64>)>,
-    setup_ms: f64,
+    setup: SetupCharge,
 }
 
 pub(super) struct Mix {
@@ -101,9 +101,12 @@ impl Mix {
             .collect::<Vec<_>>();
         let costs = trials
             .iter()
-            .map(|trial| RouteCost {
+            .enumerate()
+            .map(|(i, trial)| RouteCost {
                 cases_ms: trial.costs.iter().map(|c| c.1).collect(),
-                setup_ms: trial.setup_ms,
+                // All combinations use this primary. The owner pays the
+                // bank floor once. Each shorter route pays its own excess.
+                setup_ms: if i == 0 { 0. } else { trial.setup.prefix_ms },
             })
             .collect::<Vec<_>>();
         let decision = assign(&fallback, &costs)?;
@@ -138,7 +141,11 @@ impl Mix {
             owner: owner.regions.clone(),
             prefixes,
         });
-        Some((placement, decision.workload_ms, decision.setup_ms))
+        Some((
+            placement,
+            decision.workload_ms,
+            owner.setup.total_ms + decision.setup_ms,
+        ))
     }
 
     pub(super) fn evaluate(
@@ -168,7 +175,7 @@ impl Mix {
         let mut eligible = vec![];
         let mut approved = vec![];
         let mut costs = Vec::with_capacity(self.samples.len());
-        let mut setup_ms = 0.;
+        let mut setup = SetupCharge::default();
         let mut primary_costs = vec![];
         ensure!(
             entry.extra_rows.len() + 1 == self.samples.len(),
@@ -226,7 +233,14 @@ impl Mix {
                 costs.push((sample.weight, pair.guard.or(pair.whole)));
                 continue;
             }
-            let result = measure(config, workers, assigned, &mut sample.reference, case);
+            let result = measure(
+                config,
+                workers,
+                assigned,
+                &mut sample.reference,
+                case,
+                SetupBasis::for_placement(placement, self.whole_setup_ms),
+            );
             let (score, charge) = match result {
                 Err(e)
                     if guard
@@ -242,7 +256,7 @@ impl Mix {
                         "{}",
                         json!({"rows":rows, "rejected":"prediction_mismatch", "reason":e.to_string()})
                     );
-                    (None, 0.)
+                    (None, SetupCharge::default())
                 }
                 other => other?,
             };
@@ -252,7 +266,9 @@ impl Mix {
             if baseline && !validating {
                 sample.whole_ms = measured;
             }
-            setup_ms += charge;
+            if index == 0 {
+                setup = charge;
+            }
             let mut selected = measured;
             if force_whole {
                 ensure!(
@@ -277,6 +293,7 @@ impl Mix {
             }
             costs.push((sample.weight, selected));
         }
+        let mut setup_ms = setup.total_ms;
         if baseline && !validating {
             self.whole_setup_ms = setup_ms;
         }
@@ -312,7 +329,7 @@ impl Mix {
                 placement: placement.clone(),
                 regions: assigned[self.model].clone(),
                 costs: eligible,
-                setup_ms,
+                setup,
             });
         }
         approved.sort_unstable();
@@ -365,7 +382,7 @@ fn combine_only_compatible_depths_with_distinct_winning_lengths() {
         .with_cut(0, n(depth), true),
         regions: vec![(last, n(8))],
         costs: [n(4), n(8), n(6)].into_iter().zip(prices).collect(),
-        setup_ms: 0.,
+        setup: SetupCharge::default(),
     };
     let deep = trial(4, 7, [Some(70.), None, None]);
     let mut shallow = trial(2, 5, [Some(80.), Some(85.), None]);
@@ -389,9 +406,17 @@ fn combine_only_compatible_depths_with_distinct_winning_lengths() {
     assert_eq!(multi.replayed_guard(vec![n(4), n(6), n(8)]).unwrap(), multi);
     assert!(multi.replayed_guard(vec![n(4), n(6)]).is_err());
     assert!(multi.replayed_guard(vec![n(6), n(8)]).is_err());
-    shallow.setup_ms = 6.;
+    // The owner's total includes the primary. The compatible prefix
+    // contributes its own measured first use but no duplicate bank floor.
+    shallow.setup.total_ms = 40.;
+    shallow.setup.prefix_ms = 1.;
+    let mut owner = trial(4, 7, [Some(70.), None, None]);
+    owner.setup.total_ms = 12.;
+    let (_, _, charge) = mix.combine(&owner, std::slice::from_ref(&shallow)).unwrap();
+    assert_eq!(charge, 13.);
+    shallow.setup.prefix_ms = 6.;
     assert!(mix.combine(&deep, std::slice::from_ref(&shallow)).is_none());
-    shallow.setup_ms = 0.;
+    shallow.setup = SetupCharge::default();
     shallow.placement.staged.push(0);
     assert!(mix.combine(&deep, std::slice::from_ref(&shallow)).is_none());
     shallow.placement.staged.clear();

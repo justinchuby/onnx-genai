@@ -1082,13 +1082,15 @@ search.update(combine_guard_cuts=True, guard_cut_probes=4, max_candidates=7)
 
 This example assumes one whole reference, one full guard and four probes.
 Each measured cut can own the programs for compatible shallower cuts.
-For each owner the scheduler starts with the whole decoder, considers the
-owner first and then visits eligible alternatives in measurement order.
-An alternative must cover a missing case or save more weighted time than
-its amortized setup. Equal costs keep the earlier route. The score charges
-each retained depth once. This greedy search ranks one combination for
-possible replay alongside the single-depth candidates. Each participating
-depth must retain a length after replay with all its peers resident.
+For a given owner, the scheduler compares subsets of compatible alternatives
+with a positive setup charge. Each length uses the cheapest eligible measured
+route in that subset, including the owner and whole decoder. Ties prefer the
+whole decoder and then measurement order. When enumeration would exceed
+one million route/length comparisons, the scheduler uses a linear pass in
+measurement order. That pass retains a route if it fills a missing case or
+saves more weighted time than its setup. One combination competes for replay
+alongside the single-depth candidates. Each participating depth must retain
+a length after replay with all its peers resident.
 
 The `decode_guard.prefixes` array records each alternate cut, its exact
 lengths and its funded regions. Regenerate older multi-depth plans with
@@ -1734,6 +1736,16 @@ and `score_ms`. The score estimates
 amortized work. It excludes model opening and does not predict first-token
 latency or overlap between simultaneous compilations. Without the option,
 warm round cost alone ranks candidates.
+
+A decode guard retains all whole-model decoders. Its primary warmup has
+already run before the two serial observations. The guard therefore carries
+forward the whole fleet's original setup charge and adds the alternate's
+charge for the guarded model. The warmed peers incur no second charge.
+For combined cuts the owner pays the configured per-region floor once.
+Each compatible shorter cut contributes its own measured first-use excess
+divided by expected requests. This conservatively retains all measured
+first-use work because the trials do not distinguish program compilation
+from other initialization. Resident replay uses the original estimates.
 
 A model's optional `setup_us_per_region` overrides the fleet estimate for
 admission and scoring. `compare_literal` adds independent FP16 alternatives

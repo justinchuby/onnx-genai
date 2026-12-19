@@ -65,28 +65,97 @@ pub fn weighted_mean(costs: &[(NonZeroU32, Option<f64>)]) -> Option<f64> {
     (weight > 0. && total.is_finite()).then(|| total / weight)
 }
 
-/// Greedy in caller preference order. Accept a route if it covers a hole
-/// or its weighted marginal savings exceed its setup charge. Later routes
-/// can displace earlier choices. Only surviving routes pay setup. This is
-/// a proposal for replay, not an exhaustive subset search.
+/// Minimize weighted execution time plus the setup of each retained route.
+/// For a fixed set of open routes each case takes its cheapest measurement,
+/// so only routes with a positive setup charge need subset enumeration.
+/// Bound the extra work by one million route/case comparisons per proposal.
+/// Larger tables retain the linear marginal-gain policy. The caller must
+/// still replay the proposed assignment before deploying it.
 pub fn assign(fallback: &[(NonZeroU32, Option<f64>)], routes: &[RouteCost]) -> Option<Assignment> {
-    if fallback.iter().any(|(_, c)| c.is_some_and(|ms| !valid(ms))) {
+    if fallback.is_empty()
+        || fallback.iter().any(|(_, c)| c.is_some_and(|ms| !valid(ms)))
+        || routes.iter().any(|r| {
+            r.cases_ms.len() != fallback.len()
+                || !valid(r.setup_ms)
+                || r.cases_ms.iter().flatten().any(|&ms| !valid(ms))
+        })
+    {
         return None;
     }
+    let paid = routes.iter().filter(|r| r.setup_ms > 0.).count();
+    const MAX_COMPARISONS: usize = 1_000_000;
+    let subsets = u32::try_from(paid)
+        .ok()
+        .and_then(|bits| 1usize.checked_shl(bits));
+    let Some(subsets) =
+        subsets.filter(|&n| n <= MAX_COMPARISONS / fallback.len() / routes.len().max(1))
+    else {
+        return marginal(fallback, routes);
+    };
+    let mut best: Option<Assignment> = None;
+    let mut prices = Vec::with_capacity(fallback.len());
+    let mut choices = vec![None; fallback.len()];
+    for mut mask in 0..subsets {
+        prices.clear();
+        prices.extend_from_slice(fallback);
+        choices.fill(None);
+        let mut setup_ms = 0.;
+        for (i, route) in routes.iter().enumerate() {
+            if route.setup_ms > 0. {
+                let open = mask & 1 != 0;
+                mask >>= 1;
+                if !open {
+                    continue;
+                }
+                setup_ms += route.setup_ms;
+            }
+            apply(i, route, &mut prices, &mut choices);
+        }
+        let Some(workload_ms) = weighted_mean(&prices) else {
+            continue;
+        };
+        let cost = workload_ms + setup_ms;
+        // An unused paid route is strictly dominated by the subset without
+        // it. Ascending masks also visit that subset first on rounded ties.
+        if cost.is_finite()
+            && best.as_ref().is_none_or(|b| {
+                let old = b.workload_ms + b.setup_ms;
+                cost < old || (cost == old && choices < b.routes)
+            })
+        {
+            best = Some(Assignment {
+                routes: choices.clone(),
+                workload_ms,
+                setup_ms,
+            });
+        }
+    }
+    best
+}
+
+fn apply(
+    i: usize,
+    route: &RouteCost,
+    prices: &mut [(NonZeroU32, Option<f64>)],
+    choices: &mut [Option<usize>],
+) {
+    for ((choice, (_, old)), &candidate) in choices.iter_mut().zip(prices).zip(&route.cases_ms) {
+        if candidate.is_some_and(|ms| old.is_none_or(|base| ms < base)) {
+            *choice = Some(i);
+            *old = candidate;
+        }
+    }
+}
+
+fn marginal(fallback: &[(NonZeroU32, Option<f64>)], routes: &[RouteCost]) -> Option<Assignment> {
     let weight: f64 = fallback.iter().map(|(w, _)| f64::from(w.get())).sum();
     let mut prices = fallback.to_vec();
     let mut choices = vec![None; prices.len()];
     for (i, route) in routes.iter().enumerate() {
-        if route.cases_ms.len() != prices.len() || !valid(route.setup_ms) {
-            return None;
-        }
         let mut gain = 0.;
         let mut fills = false;
         for (&(w, old), &candidate) in prices.iter().zip(&route.cases_ms) {
             if let Some(ms) = candidate {
-                if !valid(ms) {
-                    return None;
-                }
                 if let Some(base) = old {
                     gain += (base - ms).max(0.) * f64::from(w.get());
                 } else {
@@ -97,14 +166,7 @@ pub fn assign(fallback: &[(NonZeroU32, Option<f64>)], routes: &[RouteCost]) -> O
         if !fills && gain <= route.setup_ms * weight {
             continue;
         }
-        for ((choice, (_, old)), &candidate) in
-            choices.iter_mut().zip(&mut prices).zip(&route.cases_ms)
-        {
-            if candidate.is_some_and(|ms| old.is_none_or(|base| ms < base)) {
-                *choice = Some(i);
-                *old = candidate;
-            }
-        }
+        apply(i, route, &mut prices, &mut choices);
     }
     let workload_ms = weighted_mean(&prices)?;
     let mut used = vec![false; routes.len()];
@@ -150,6 +212,96 @@ mod tests {
             cases_ms: cases.into(),
         }
     }
+
+    #[test]
+    fn setup_can_outweigh_the_last_case_after_another_route_takes_over() {
+        let fallback = [(NonZeroU32::MIN, Some(100.)); 2];
+        let routes = [
+            route(9., [Some(80.), Some(99.)]),
+            route(3., [Some(70.), None]),
+        ];
+        // Opening the first route saves 10.5 ms initially but only 0.5 ms
+        // after the second one wins the first case.
+        let chosen = assign(&fallback, &routes).unwrap();
+        assert_eq!(chosen.routes, [Some(1), None]);
+        assert_eq!(chosen.workload_ms + chosen.setup_ms, 88.);
+        let reversed = assign(
+            &fallback,
+            &[
+                route(3., [Some(70.), None]),
+                route(9., [Some(80.), Some(99.)]),
+            ],
+        )
+        .unwrap();
+        assert_eq!(reversed.routes, [Some(0), None]);
+        assert_eq!(reversed.workload_ms + reversed.setup_ms, 88.);
+    }
+
+    #[test]
+    fn prefer_a_slower_shared_route_when_no_fallback_meets_the_limits() {
+        let fallback = [(NonZeroU32::MIN, None); 2];
+        let routes = [
+            route(8., [Some(10.), None]),
+            route(8., [None, Some(10.)]),
+            route(3., [Some(11.), Some(11.)]),
+        ];
+        let chosen = assign(&fallback, &routes).unwrap();
+        assert_eq!(chosen.routes, [Some(2), Some(2)]);
+        assert_eq!(chosen.setup_ms, 3.);
+        assert_eq!(chosen.workload_ms, 11.);
+    }
+
+    #[test]
+    fn small_tables_match_independent_case_enumeration() {
+        // Enumerate assignments rather than open sets. Includes missing
+        // measurements, expensive routes, ties, and imbalanced frequencies.
+        let mut seed = 1u32;
+        let mut draw = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let x = (seed >> 24) % 8;
+            (x > 1).then_some(f64::from(x))
+        };
+        for _ in 0..256 {
+            let fallback = [1, 2, 5].map(|w| (NonZeroU32::new(w).unwrap(), draw()));
+            let routes = [0., 0.5, 2.].map(|charge| route(charge, [draw(), draw(), draw()]));
+            let best = (0..64usize)
+                .filter_map(|mut code| {
+                    let mut used = [false; 3];
+                    let mut cost = 0.;
+                    for (i, (weight, base)) in fallback.iter().enumerate() {
+                        let choice = code % 4;
+                        code /= 4;
+                        let ms = if choice == 0 {
+                            *base
+                        } else {
+                            used[choice - 1] = true;
+                            routes[choice - 1].cases_ms[i]
+                        }?;
+                        cost += ms * f64::from(weight.get()) / 8.;
+                    }
+                    for (active, r) in used.into_iter().zip(&routes) {
+                        if active {
+                            cost += r.setup_ms;
+                        }
+                    }
+                    Some(cost)
+                })
+                .min_by(f64::total_cmp);
+            assert_eq!(
+                assign(&fallback, &routes).map(|a| a.workload_ms + a.setup_ms),
+                best
+            );
+        }
+    }
+
+    #[test]
+    fn large_tables_do_not_overflow_the_search_budget() {
+        let routes = (0..128).map(|_| route(1., [Some(2.)])).collect::<Vec<_>>();
+        let chosen = assign(&[(NonZeroU32::MIN, Some(10.))], &routes).unwrap();
+        assert_eq!(chosen.routes, [Some(0)]);
+        assert_eq!(chosen.setup_ms, 1.);
+    }
+
     #[test]
     fn shared_setup_and_missing_fallback() {
         let one = NonZeroU32::MIN;
