@@ -14,6 +14,7 @@ mod packed;
 mod pair;
 mod residual;
 mod rotary;
+mod tiles;
 use super::{error, probe};
 pub use admission::{Admission, RegionEstimate};
 use half::f16;
@@ -33,6 +34,7 @@ use std::{
         atomic::{AtomicUsize, Ordering},
     },
 };
+use tiles::{executed_rows, procedure_widths};
 
 /// All rates describe sustained throughput, including quantization overhead.
 /// The crossover is evaluated with the concrete row count at specialization.
@@ -943,64 +945,6 @@ fn retained(req: &ep::GraphKernelRequest<'_>, slot: usize) -> Result<nxrt_ir::Te
 }
 const TILE_GROUP: usize = 32;
 
-// Keep the largest procedure first: its IOSurfaces back all narrower views.
-// Rounding the quarter stride up can leave a spare procedure. Use it to
-// bisect the highest full interval, where a tail would otherwise run a
-// large tile. Retain all coarse widths and the four-procedure prefill cap.
-fn procedure_widths(tile: usize, decode: bool) -> impl Iterator<Item = usize> + Clone {
-    const LIMIT: usize = 4;
-    let stride = tile.div_ceil(LIMIT).next_multiple_of(TILE_GROUP);
-    let split = tile.div_ceil(stride) < LIMIT && stride > TILE_GROUP;
-    let upper = tile / stride * stride;
-    (0..tile)
-        .step_by(stride)
-        .rev()
-        .flat_map(move |base| {
-            let end = (base + stride).min(tile);
-            let extra =
-                (split && end == upper).then(|| base + (stride / 2).next_multiple_of(TILE_GROUP));
-            std::iter::once(end).chain(extra)
-        })
-        .chain((decode && tile > 1).then_some(1))
-}
-
-// Cover the final one or two launches with the least padding. Keep
-// wider procedures first on ties. No extra procedures or dispatches.
-fn tail_widths(rows: usize, tile: usize, decode: bool) -> (usize, usize) {
-    let widths = procedure_widths(tile, decode);
-    if rows <= tile {
-        return (0, widths.take_while(|&w| w >= rows).last().unwrap_or(tile));
-    }
-    let mut best = (tile, tile);
-    for (i, left) in widths.clone().enumerate() {
-        if left * 2 < rows {
-            break;
-        }
-        for right in widths.clone().skip(i) {
-            let total = left + right;
-            if total < rows {
-                break;
-            }
-            if total < best.0 + best.1 {
-                best = (left, right);
-                if total == rows {
-                    return best;
-                }
-            }
-        }
-    }
-    best
-}
-
-fn executed_rows(rows: usize, tile: usize, decode: bool) -> usize {
-    if rows.is_multiple_of(tile) {
-        return rows;
-    }
-    let prefix = rows.div_ceil(tile).saturating_sub(2) * tile;
-    let (left, right) = tail_widths(rows - prefix, tile, decode);
-    prefix.saturating_add(left + right)
-}
-
 struct Program {
     procedure: Arc<Procedure>,
     input: ane::TensorData,
@@ -1453,18 +1397,13 @@ impl Kernel for Projection {
             .get()
             .map(|t| &t[usize::from(r.rows == 1)]);
         let mut start = 0;
-        while start < r.rows {
-            let remaining = r.rows - start;
-            let count = if remaining > shared.tile && remaining < 2 * shared.tile {
-                tail_widths(remaining, shared.tile, shared.decode).0
-            } else {
-                remaining.min(shared.tile)
-            };
-            let p = programs
-                .iter()
-                .rev()
-                .find(|p| p.procedure.width >= count)
-                .ok_or_else(|| error("missing ANE tile"))?;
+        let (counts, _) = tiles::schedule(r.rows, shared.tile, shared.decode);
+        for p in programs
+            .iter()
+            .zip(counts)
+            .flat_map(|(p, n)| std::iter::repeat_n(p, n))
+        {
+            let count = (r.rows - start).min(p.procedure.width);
             let values = count * r.k;
             let input_begin = timing.map(|_| std::time::Instant::now());
             {
@@ -1586,6 +1525,12 @@ impl Kernel for Projection {
             }
             self.counters.calls.fetch_add(1, Ordering::Relaxed);
             start += count;
+        }
+        if start != r.rows {
+            return Err(error(format!(
+                "ANE procedures covered {start} of {} projection rows. Rebuild the program bank for this tile cap",
+                r.rows
+            )));
         }
         self.counters.rows.fetch_add(r.rows, Ordering::Relaxed);
         Ok(())
@@ -2434,6 +2379,7 @@ mod tests {
     fn shared_linear_publishes_only_valid_rows() -> Result<()> {
         check_linear_rows::<64, 32>(Format::Q4_0, 128)?;
         check_linear_rows::<64, 32>(Format::Q8_0, 224)?;
+        check_linear_rows::<64, 32>(Format::Q8_0, 320)?;
         check_linear_rows::<64, 17>(Format::Q4_0, 256)?;
         check_linear_rows::<8192, 260>(Format::Q8_0, 192)
     }
@@ -2486,7 +2432,7 @@ mod tests {
                 })
             });
             let counters = Arc::<Counters>::default();
-            let lengths = [tile + 1, 32, 65, 144, 247, 471];
+            let lengths = [tile + 1, 32, 65, 144, 247, 471, 671, 672];
             for (index, rows) in lengths.into_iter().enumerate() {
                 let bank = &banks[index % 2];
                 let shared = &programs[index % 2];
@@ -2580,7 +2526,7 @@ mod tests {
     }
 
     #[test]
-    fn placement_prices_the_procedure_used_for_the_last_tile() {
+    fn placement_prices_the_whole_projection_schedule() {
         assert_eq!(
             procedure_widths(128, true).collect::<Vec<_>>(),
             [128, 96, 64, 32, 1]
@@ -2590,10 +2536,18 @@ mod tests {
             [192, 160, 128, 64]
         );
         assert_eq!(executed_rows(336, 192, false), 352);
-        assert_eq!(tail_widths(247, 224, false), (192, 64));
+        let plan = |rows, tile, decode| {
+            procedure_widths(tile, decode)
+                .zip(tiles::schedule(rows, tile, decode).0)
+                .flat_map(|(w, n)| std::iter::repeat_n(w, n))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(plan(247, 224, false), [192, 64]);
+        assert_eq!(plan(672, 320, false), [288, 288, 96]);
+        assert_eq!(plan(1536, 416, false), [384; 4]);
         assert_eq!(executed_rows(471, 224, false), 480);
-        assert_eq!(tail_widths(225, 224, true), (224, 1));
-        assert_eq!(tail_widths(384, 224, false), (192, 192));
+        assert_eq!(plan(225, 224, true), [224, 1]);
+        assert_eq!(plan(384, 224, false), [192, 192]);
         assert_eq!(
             procedure_widths(160, true).collect::<Vec<_>>(),
             [160, 128, 96, 64, 1]
@@ -2612,20 +2566,6 @@ mod tests {
                         && widths.windows(2).all(|w| w[0] > w[1])
                 );
                 assert!(widths[1..].iter().all(|&w| w == 1 || w.is_multiple_of(32)));
-                for rows in 1..=tile * 2 + 1 {
-                    let prefix = rows.div_ceil(tile).saturating_sub(2) * tile;
-                    let expected = if rows <= tile {
-                        *widths.iter().rev().find(|&&w| w >= rows).unwrap()
-                    } else {
-                        widths
-                            .iter()
-                            .flat_map(|&l| widths.iter().map(move |&r| prefix + l + r))
-                            .filter(|&total| total >= rows)
-                            .min()
-                            .unwrap()
-                    };
-                    assert_eq!(executed_rows(rows, tile, decode), expected);
-                }
             }
         }
         assert_eq!(executed_rows(129, 128, true), 129);

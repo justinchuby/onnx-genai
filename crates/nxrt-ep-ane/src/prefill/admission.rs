@@ -1,6 +1,7 @@
 //! Per-session handoff from a global resident-weight planner. Selection is
 //! frozen before the first specialization so an executor never caches a
 //! transient placement while other models are still being admitted.
+use super::tiles::best_width;
 use super::*;
 use nxrt_ir::NodeId;
 use std::{num::NonZeroUsize, sync::OnceLock};
@@ -23,46 +24,6 @@ impl Profile {
         }
         Ok(())
     }
-}
-
-/// Within an interval of equal launch counts, minimize executed rows,
-/// breaking ties toward smaller surfaces. Widths are in aligned groups.
-fn best_width(groups: usize, first: usize, last: usize, full_tiles: usize) -> usize {
-    if first == last {
-        return first;
-    }
-    // Each descending procedure slot grows monotonically with the cap.
-    // For each pair only the first cap that covers the final two launches
-    // can improve total work. An absent slot cannot cover the remainder.
-    let mut best = ((full_tiles + 1) * first, first);
-    let slots = procedure_widths(last * TILE_GROUP, false).count();
-    for left in 0..slots {
-        for right in left.max(1)..slots {
-            let covered = |width: usize| {
-                let at = |slot| {
-                    procedure_widths(width * TILE_GROUP, false)
-                        .nth(slot)
-                        .unwrap_or(0)
-                        / TILE_GROUP
-                };
-                (full_tiles - 1) * width + at(left) + at(right)
-            };
-            let (mut lo, mut hi) = (first, last);
-            while lo < hi {
-                let mid = lo + (hi - lo) / 2;
-                if covered(mid) < groups {
-                    lo = mid + 1;
-                } else {
-                    hi = mid;
-                }
-            }
-            let total = covered(lo);
-            if total >= groups {
-                best = best.min((total, lo));
-            }
-        }
-    }
-    best.1
 }
 
 impl Profile {
@@ -136,7 +97,7 @@ impl Profile {
             let tile = if full_tiles == 0 {
                 rows
             } else {
-                best_width(groups, first, last, full_tiles) * TILE_GROUP
+                best_width(groups, first, last) * TILE_GROUP
             };
             let executed = executed_rows(rows, tile, false);
             if (full_tiles + 1 < launches || executed < padded)
@@ -508,7 +469,7 @@ mod tests {
                 }
                 expected = expected.min((executed_rows(rows, last * TILE_GROUP, false), last));
                 assert_eq!(
-                    best_width(groups, first, last, full_tiles),
+                    best_width(groups, first, last),
                     expected.1,
                     "groups={groups}, interval={first}..={last}"
                 );

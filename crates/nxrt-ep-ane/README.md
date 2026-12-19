@@ -172,15 +172,16 @@ to 32 rows when possible. A 192-row cap therefore offers 192, 160, 128
 and 64 rows. A 336-token prompt launches 192 and 160 rows, with 16
 padding rows. The default 128-row cap keeps 128, 96, 64 and 32 rows.
 
-The provider runs full tiles until at most two launches remain. It then
-selects the pair of compiled widths with the least total padding, keeping
-the widest first on ties. With a 224-row cap, 247 tokens use 192 and 64
-rows, saving 32 rows compared with taking a full tile first. The cost
-model prices the same schedule, including a one-row tail when decode
-is enabled. The probe reports excess rows across all projection launches
-as `ane_padding_rows`. Narrower procedures reuse the largest procedure's
-IOSurface storage under the same lock. Extra procedures increase first
-compilation work on a cache miss.
+For the minimum launch count, the provider selects the combination of
+compiled widths with the least total padding across the entire prompt.
+It prefers wider procedures first on ties. With a 320-row cap, 672 tokens
+use 288, 288 and 96 rows. Taking a full tile first would need 320, 288
+and 96 rows and waste 32 rows per projection. The cost model and tile
+search use the same combinations as execution. Decode-enabled banks
+also offer a one-row tail. The probe reports excess rows across all
+projection launches as `ane_padding_rows`. Narrower procedures reuse
+the largest procedure's IOSurface storage under the same lock. Extra
+procedures increase compilation work on a cache miss.
 
 ### Standalone projection prefill
 
