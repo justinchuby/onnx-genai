@@ -176,7 +176,9 @@ pub(super) fn device_initializer_rewrite(
         || !original.subgraphs().is_empty()
         || original.nodes().values().any(|node| {
             node.has_runtime_artifact()
-                || !node.overload.is_empty()
+                // The reader imports overloads only via the host's verified
+                // model-function channel. A spelling alone proves nothing.
+                || (!node.overload.is_empty() && node.verified_function_specialization().is_none())
                 || excludes_source(node, original, entries, exclusions)
         })
     {
@@ -197,6 +199,10 @@ pub(super) fn device_initializer_rewrite(
             if (proposal.replacement.has_runtime_artifact()
                 && !proposal.replacement.has_unbound_required_runtime_artifact())
                 || !proposal.replacement.overload.is_empty()
+                || proposal
+                    .replacement
+                    .verified_function_specialization()
+                    .is_some()
             {
                 continue;
             }
@@ -224,6 +230,13 @@ pub(super) fn device_initializer_rewrite(
             ) else {
                 continue;
             };
+            if region
+                .members
+                .iter()
+                .any(|&id| !original.node(id).overload.is_empty())
+            {
+                continue;
+            }
             claimed.extend(region.members.iter().copied());
             apply_replacement(
                 rewritten.to_mut(),
@@ -236,6 +249,24 @@ pub(super) fn device_initializer_rewrite(
     let Cow::Owned(rewritten) = rewritten else {
         return Ok(None);
     };
+    // Overloaded siblings were neither removed nor replaced, and this pass
+    // never edits surviving nodes' slots or initializer descriptors. Check
+    // the two dependencies outside the node itself: effective schema (a
+    // replacement can add an import) and routing to owned initializer slots.
+    for node in original
+        .nodes()
+        .values()
+        .filter(|node| !node.overload.is_empty())
+    {
+        if original.effective_opset(node) != rewritten.effective_opset(node)
+            || node.input_values().any(|id| {
+                original.is_initializer(id)
+                    && (!slots.contains_key(&id) || original.inputs().contains(&id))
+            })
+        {
+            return Ok(None);
+        }
+    }
     rewritten.validate().map_err(|errors| {
         format!("Device closed replacement produced invalid IR: {errors:?}; fix the EP rewrite")
     })?;
@@ -627,6 +658,7 @@ mod tests {
         TransplantedProof,
         OptionalProof,
         ChangedProofBindings,
+        OverloadedReplacement,
     }
 
     struct ProbeProof {
@@ -659,7 +691,12 @@ mod tests {
             &self,
             graph: &Graph,
         ) -> nxrt_ir::graph_rewrite::Result<Vec<ClosedReplacement>> {
-            let order = graph.topological_order().unwrap();
+            let order: Vec<_> = graph
+                .topological_order()
+                .unwrap()
+                .into_iter()
+                .filter(|&id| graph.node(id).op_type != "Add")
+                .collect();
             let [unsqueeze, mul, ..] = order[..] else {
                 return Ok(Vec::new());
             };
@@ -696,6 +733,9 @@ mod tests {
             );
             fused.set_domain("pkg.nxrt._private.test");
             fused.version = Some(1);
+            if matches!(self, Self::OverloadedReplacement) {
+                fused.overload = "probe".into();
+            }
             let proof = Arc::new(ProbeProof {
                 node: root,
                 inputs: fused.inputs().into(),
@@ -726,6 +766,13 @@ mod tests {
         proposal: Proposal,
         fail_upload: bool,
         events: Arc<Mutex<Vec<&'static str>>>,
+    }
+
+    fn probe_supports_sibling(node: &Node) -> bool {
+        node.is_default_domain()
+            && node.op_type == "Add"
+            && node.overload == "probe"
+            && node.verified_function_specialization().is_some()
     }
 
     impl ExecutionProvider for DeviceRewriteProbe {
@@ -786,22 +833,31 @@ mod tests {
         }
         fn supports_op(
             &self,
-            _: &Node,
-            _: u64,
-            _: &[nxrt_ir::Shape],
-            _: &[DataType],
-            _: &[nxrt_ir::TensorLayout],
+            node: &Node,
+            opset: u64,
+            shapes: &[nxrt_ir::Shape],
+            dtypes: &[DataType],
+            layouts: &[nxrt_ir::TensorLayout],
         ) -> KernelMatch {
-            KernelMatch::unsupported("probe only supports the private graph kernel")
+            if probe_supports_sibling(node) {
+                self.inner.supports_op(node, opset, shapes, dtypes, layouts)
+            } else {
+                KernelMatch::unsupported(
+                    "probe supports only its verified Add and private graph kernel",
+                )
+            }
         }
         fn get_kernel(
             &self,
-            _: &Node,
-            _: &[Vec<usize>],
-            _: u64,
+            node: &Node,
+            shapes: &[Vec<usize>],
+            opset: u64,
         ) -> nxrt_ep_api::Result<Box<dyn Kernel>> {
+            if probe_supports_sibling(node) {
+                return self.inner.get_kernel(node, shapes, opset);
+            }
             Err(EpError::KernelFailed(
-                "probe does not compile leaf kernels".into(),
+                "probe does not compile this leaf kernel".into(),
             ))
         }
         fn claim_graph(&self, graph: &Graph) -> nxrt_ep_api::Result<Vec<NodeId>> {
@@ -867,6 +923,99 @@ mod tests {
             )),
         )]);
         (source, [axes, weight], metadata)
+    }
+
+    #[test]
+    fn device_rewrite_preserves_verified_and_routable_overloaded_sibling() {
+        use crate::compute::NodeInputSource;
+        use nxrt_ir::ModelFunctionKey;
+
+        let (mut original, owned, metadata) = device_rewrite_fixture();
+        let x = original.inputs()[0];
+        let extra_weight = original
+            .values()
+            .iter()
+            .find_map(|(id, info)| (info.name.as_deref() == Some("other-weight")).then_some(id))
+            .unwrap();
+        let sibling_output =
+            original.create_named_value("sibling", DataType::Float32, static_shape([2]));
+        original.add_output(sibling_output);
+        let mut sibling = Node::new(
+            NodeId(0),
+            "Add",
+            vec![Some(extra_weight), Some(x)],
+            vec![sibling_output],
+        );
+        sibling.overload = "probe".into();
+        sibling.version = Some(14);
+        // Simulate the specialization attestation supplied by the Native
+        // host projection, without relying on a concrete function catalog.
+        let tag = std::num::NonZeroU8::new(1);
+        sibling.set_verified_function_specialization(tag);
+        let sibling_id = original.insert_node(sibling);
+        let all_owned = [owned[0], owned[1], extra_weight];
+        let mut probe = DeviceRewriteProbe {
+            inner: nxrt_ep_cpu::CpuExecutionProvider::for_ort_plugin().unwrap(),
+            proposal: Proposal::Valid,
+            fail_upload: false,
+            events: Arc::default(),
+        };
+        let plan = |source: &Graph, owned: &[ValueId], probe: &DeviceRewriteProbe| {
+            device_initializer_rewrite(source, &metadata, owned, probe, &[], &[]).unwrap()
+        };
+        let rewrite = plan(&original, &all_owned, &probe).expect("verified ordinary sibling");
+        assert_eq!(rewrite.graph.num_nodes(), 2);
+        assert!(!rewrite.graph_kernels.contains(&sibling_id));
+        let sibling = rewrite.graph.node(sibling_id);
+        assert_eq!(
+            ModelFunctionKey::from_node(sibling),
+            ModelFunctionKey::from_node(original.node(sibling_id)),
+        );
+        assert_eq!(sibling.verified_function_specialization(), tag);
+        assert_eq!(sibling.inputs(), [Some(extra_weight), Some(x)]);
+        assert_eq!(sibling.outputs(), [Some(sibling_output)]);
+        assert_eq!(
+            rewrite.graph.initializers()[&extra_weight],
+            original.initializers()[&extra_weight]
+        );
+        let cache = GraphViewCache::build(&rewrite.graph).unwrap();
+        let view = GraphView::new(&rewrite.graph, &cache);
+        let slots = HashMap::from([(owned[0], 0), (owned[1], 1), (extra_weight, 2)]);
+        let routing = ep::build_subgraph_routing(&view, &rewrite.graph, &slots).unwrap();
+        let sibling_index = view
+            .nodes()
+            .position(|idx| view.node_id(idx) == sibling_id)
+            .unwrap();
+        assert!(matches!(
+            routing.input_sources[sibling_index].as_slice(),
+            [NodeInputSource::Weight(2), NodeInputSource::Ort(0)]
+        ));
+        assert!(probe.get_kernel(sibling, &[vec![2], vec![2]], 14).is_ok());
+
+        assert!(
+            plan(&original, &owned, &probe).is_none(),
+            "initializer backing is required"
+        );
+        let mut unverified = original.clone();
+        unverified
+            .node_mut(sibling_id)
+            .set_verified_function_specialization(None);
+        assert!(plan(&unverified, &all_owned, &probe).is_none());
+        let mut unsupported = original.clone();
+        unsupported.node_mut(sibling_id).set_overload("unsupported");
+        assert!(plan(&unsupported, &all_owned, &probe).is_none());
+        let mut overloaded_member = original.clone();
+        let root = original
+            .nodes()
+            .iter()
+            .find_map(|(id, node)| (node.op_type == "Mul").then_some(id))
+            .unwrap();
+        let mut root = overloaded_member.node_mut(root);
+        root.set_overload("probe");
+        root.set_verified_function_specialization(tag);
+        assert!(plan(&overloaded_member, &all_owned, &probe).is_none());
+        probe.proposal = Proposal::OverloadedReplacement;
+        assert!(plan(&original, &all_owned, &probe).is_none());
     }
 
     #[test]
