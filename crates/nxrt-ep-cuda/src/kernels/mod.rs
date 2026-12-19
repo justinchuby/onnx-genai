@@ -888,6 +888,11 @@ pub(crate) fn register_standalone_kernels(reg: &mut OpRegistry, runtime: Arc<Cud
             runtime: runtime.clone(),
         }),
     );
+    reg.register_native_only(
+        OpKey::new(normalization::FP32_RESIDUAL_RMS_OP, crate::CUDA_DOMAIN, 1),
+        nxrt_ep_api::WorkspacePlanning::None,
+        Box::new(normalization::Fp32ResidualRmsFactory(runtime.clone())),
+    );
     for (name, op) in [
         ("BiasGelu", fused_gelu::FusedGeluOp::Bias),
         ("FastGelu", fused_gelu::FusedGeluOp::Fast),
