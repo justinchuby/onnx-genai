@@ -1032,7 +1032,7 @@ impl BlockQuantizedMatMulKernel {
         packed_bytes: usize,
         staging: InputStaging,
     ) -> Result<PreparedProjection> {
-        let projection = PackedProjectionPlan::for_current_pool(self.arithmetic);
+        let projection = PackedProjectionPlan::for_matrix(self.arithmetic, rows, self.k, self.n);
         let (minimum, result_elements) =
             self.execution_workspace_layout(rows, projection, packed_bytes, staging)?;
         Ok(PreparedProjection {
