@@ -233,6 +233,77 @@ async fn native_windowed_images_are_not_admitted_by_responses_or_messages() {
 }
 
 #[tokio::test]
+async fn native_windowed_chat_admits_one_choice_before_fetching_image() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    let (_root, router) = windowed_image_app(65536);
+    let gets = Arc::new(AtomicUsize::new(0));
+    let images = axum::Router::new()
+        .route(
+            "/image.png",
+            axum::routing::get(
+                |axum::extract::State(gets): axum::extract::State<Arc<AtomicUsize>>| async move {
+                    gets.fetch_add(1, Ordering::Relaxed);
+                    ([(header::CONTENT_TYPE, "image/png")], WINDOWED_PNG)
+                },
+            ),
+        )
+        .with_state(Arc::clone(&gets));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/image.png", listener.local_addr().unwrap());
+    let (shutdown, stopped) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, images)
+            .with_graceful_shutdown(async {
+                let _ = stopped.await;
+            })
+            .await
+            .unwrap();
+    });
+    let request = |stream| {
+        let mut request = windowed_body(WINDOWED_PNG, stream);
+        request["messages"][0]["content"][1]["image_url"]["url"] = json!(url);
+        request
+    };
+    for (field, stream) in [
+        ("n", false),
+        ("n", true),
+        ("n_cmpl", false),
+        ("n_cmpl", true),
+    ] {
+        let mut multiple = request(stream);
+        multiple[field] = json!(2);
+        let (status, wire) = post(router.clone(), multiple).await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "{field}, stream={stream}: {wire}"
+        );
+        assert!(wire.contains("set n or n_cmpl to 1"), "{wire}");
+        assert_eq!(gets.load(Ordering::Relaxed), 0, "{field}, stream={stream}");
+    }
+    for (index, stream) in [false, true].into_iter().enumerate() {
+        let mut single = request(stream);
+        single["n"] = json!(1);
+        let (status, wire) = post(router.clone(), single).await;
+        assert_eq!(status, StatusCode::OK, "{wire}");
+        if stream {
+            assert_eq!(wire.matches("data: [DONE]").count(), 1, "{wire}");
+        }
+        assert_eq!(
+            gets.load(Ordering::Relaxed),
+            index + 1,
+            "one GET per successful request"
+        );
+    }
+    shutdown.send(()).unwrap();
+    server.await.unwrap();
+}
+
+#[tokio::test]
 async fn native_paired_image_http_uses_real_chunks_without_vocab_marker_and_streams_once() {
     for workers in [1, 2] {
         let root = tempfile::tempdir().unwrap();
