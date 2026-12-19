@@ -28,13 +28,15 @@ nxrt 正在构建一套**端到端的推理栈**：从模型导入与准备，�
 
 - **运行一张图。** 应用直接用 `InferenceSession` 加载 ONNX，传入张量并读取结果。
   Session 选择执行提供方（EP）和图的放置，Executor 负责编译和运行。
-- **运行一个任务或工作流。** 通过 CLI、HTTP 或语言绑定请求一个结果。引擎按模型的
-  声明安排预处理、组件调用和状态；对于文生文任务，还会管理采样和生成循环。
+- **运行一个任务或工作流。** 引擎按模型声明安排预处理、组件调用和状态；对于文生文
+  任务，还会管理采样和生成循环。需要部署服务时，HTTP 服务和自定义 Rust 服务都能
+  复用 `nxrt-serving` 的模型目录、worker 和会话管理。
 
 ```mermaid
 flowchart TD
     USER[Application]
     DIRECT[Direct ONNX graph API]
+    SERVING[nxrt-serving · model catalog and workers]
     ENGINE[nxrt-engine · task and workflow orchestration]
     POLICY[Metadata · preprocessing · scheduling]
     ORT[ONNX Runtime backend]
@@ -44,6 +46,7 @@ flowchart TD
 
     USER --> DIRECT
     USER --> ENGINE
+    USER --> SERVING --> ENGINE
     DIRECT --> SESSION
     ENGINE --> POLICY
     ENGINE --> ORT
@@ -67,7 +70,7 @@ flowchart TD
 
 | 你想修改 | 从这里入手 |
 |---|---|
-| 公开的 Rust 生成 API | `crates/nxrt` 与 `crates/nxrt-engine` |
+| 公开的 Rust 推理与服务 API | `crates/nxrt`；单轮执行由 `nxrt-engine` 提供，可复用的服务运行时由 `nxrt-serving` 提供 |
 | prompt-to-token 生成行为 | `crates/nxrt-engine/src/engine` 与 `decode_loop` |
 | 采样或约束 | `crates/nxrt-engine/src/sampling.rs`、`logits/`、`processors/` |
 | Speculative decoding | `crates/nxrt-engine/src/speculative/` |
@@ -76,7 +79,8 @@ flowchart TD
 | 推理元数据与模型 I/O（tokenizer、chat template） | `crates/nxrt-metadata`、`crates/nxrt-model-io` |
 | 运行时环境变量配置 | `crates/nxrt-runtime-config` |
 | 图像/音频预处理 | `crates/nxrt-preprocess` |
-| OpenAI 兼容的 HTTP 服务与集群路由 | `crates/nxrt-server`、`crates/nxrt-router` |
+| HTTP/SSE 协议与集群路由 | `crates/nxrt-server`、`crates/nxrt-router` |
+| 模型加载、驱逐、worker 和会话租约 | `crates/nxrt-serving`，见 [[architecture/Multi-Model Serving and Admission]] |
 | CLI 与 REPL | `crates/nxrt-cli` |
 | ONNX 图表示 | `crates/nxrt-ir` |
 | PyTorch `.pt2` 归档导入（opset 29） | `crates/onnx-torch-importer`，再看 [[architecture/PyTorch PT2 Pure-Rust Importer]] |
@@ -100,6 +104,7 @@ flowchart TD
 |---|---|
 | nxrt 的推理栈覆盖哪些环节？ | [推理架构概览](../../docs/architecture/DESIGN.md) |
 | 各层现在如何分工？ | [crate 职责边界](../../docs/architecture/CRATE_BOUNDARIES.md) |
+| 怎样用 Rust 搭建自己的推理服务？ | [Rust 服务 API](../../docs/RUST_SERVING.md) |
 | 内存实际表现如何? | [`docs/memory/MEMORY_ARCHITECTURE.md`](../../docs/memory/MEMORY_ARCHITECTURE.md) |
 | 提议中的内存契约是什么? | [`docs/memory/MEMORY_MANAGEMENT_MODEL_DESIGN.md`](../../docs/memory/MEMORY_MANAGEMENT_MODEL_DESIGN.md) |
 | 怎样理解原生 CUDA 的执行路径？ | [[execution/CUDA Execution Provider]] |
