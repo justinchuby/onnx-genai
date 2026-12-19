@@ -1,0 +1,632 @@
+ir_version: 14
+graph {
+  node {
+    output: "v_Constant_0"
+    name: "Constant_node_0"
+    op_type: "Constant"
+    attribute {
+      name: "value"
+      t {
+        dims: 16
+        dims: 5
+        data_type: 1
+        raw_data: "\000\000\200?\211\210\010\275\000\000\000\000\000\000\000\000\000\000\200?www?\211\210\210\275\211\210\010=\000\000\000\000\000\000\000\000\357\356n?\315\314\314\275\211\210\010=\000\000\000\200\000\000\200?\336\335]?.\330\002\276a\013\266=9\216\343\274\000\000\200?\315\314L?.\330\002\276a\013\266=9\216\343\274\000\000\200?\274\273;?.\330\002\276a\013\266=9\216\343\274\000\000\200?\253\252*?.\330\002\276a\013\266=9\216\343\274\000\000\200?\232\231\031?.\330\002\276a\013\266=9\216\343\274\000\000\200?\211\210\010?.\330\002\276a\013\266=9\216\343\274\000\000\200?\357\356\356>.\330\002\276a\013\266=9\216\343\274\000\000\200?\315\314\314>.\330\002\276a\013\266=9\216\343\274\000\000\200?\253\252\252>.\330\002\276a\013\266=9\216\343\274\000\000\200?\211\210\210>.\330\002\276a\013\266=9\216\343\274\000\000\200?\315\314L>.\330\002\276a\013\266=9\216\343\274\000\000\200?\211\210\010>.\330\002\276a\013\266=9\216\343\274\000\000\200?\211\210\210=.\330\002\276a\013\266=9\216\343\274\000\000\200?"
+      }
+      type: TENSOR
+    }
+    metadata_props {
+      key: "namespace"
+      value: ""
+    }
+    metadata_props {
+      key: "pkg.onnxscript.class_hierarchy"
+      value: "[]"
+    }
+    metadata_props {
+      key: "pkg.onnxscript.name_scopes"
+      value: "[]"
+    }
+  }
+  node {
+    input: "index"
+    input: "const_1d_0"
+    output: "v_Squeeze_1"
+    name: "Squeeze_node_1"
+    op_type: "Squeeze"
+    metadata_props {
+      key: "namespace"
+      value: ""
+    }
+    metadata_props {
+      key: "pkg.onnxscript.class_hierarchy"
+      value: "[]"
+    }
+    metadata_props {
+      key: "pkg.onnxscript.name_scopes"
+      value: "[]"
+    }
+  }
+  node {
+    input: "v_Constant_0"
+    input: "v_Squeeze_1"
+    output: "v_Gather_2"
+    name: "Gather_node_2"
+    op_type: "Gather"
+    metadata_props {
+      key: "namespace"
+      value: ""
+    }
+    metadata_props {
+      key: "pkg.onnxscript.class_hierarchy"
+      value: "[]"
+    }
+    metadata_props {
+      key: "pkg.onnxscript.name_scopes"
+      value: "[]"
+    }
+  }
+  node {
+    input: "v_Gather_2"
+    input: "const_1d_0"
+    input: "const_1d_1"
+    input: "const_1d_0"
+    output: "time"
+    name: "Slice_node_3"
+    op_type: "Slice"
+    metadata_props {
+      key: "namespace"
+      value: ""
+    }
+    metadata_props {
+      key: "pkg.onnxscript.class_hierarchy"
+      value: "[]"
+    }
+    metadata_props {
+      key: "pkg.onnxscript.name_scopes"
+      value: "[]"
+    }
+  }
+  node {
+    input: "v_Gather_2"
+    input: "const_1d_1"
+    input: "const_1d_2"
+    input: "const_1d_0"
+    output: "weights"
+    name: "Slice_node_4"
+    op_type: "Slice"
+    metadata_props {
+      key: "namespace"
+      value: ""
+    }
+    metadata_props {
+      key: "pkg.onnxscript.class_hierarchy"
+      value: "[]"
+    }
+    metadata_props {
+      key: "pkg.onnxscript.name_scopes"
+      value: "[]"
+    }
+  }
+  node {
+    input: "v_Gather_2"
+    input: "const_4_i64"
+    output: "v_Gather_5"
+    name: "Gather_node_5"
+    op_type: "Gather"
+    metadata_props {
+      key: "namespace"
+      value: ""
+    }
+    metadata_props {
+      key: "pkg.onnxscript.class_hierarchy"
+      value: "[]"
+    }
+    metadata_props {
+      key: "pkg.onnxscript.name_scopes"
+      value: "[]"
+    }
+  }
+  node {
+    input: "v_Gather_5"
+    output: "advance"
+    name: "Cast_node_6"
+    op_type: "Cast"
+    attribute {
+      name: "to"
+      i: 9
+      type: INT
+    }
+    metadata_props {
+      key: "namespace"
+      value: ""
+    }
+    metadata_props {
+      key: "pkg.onnxscript.class_hierarchy"
+      value: "[]"
+    }
+    metadata_props {
+      key: "pkg.onnxscript.name_scopes"
+      value: "[]"
+    }
+  }
+  node {
+    input: "const_1.0_f32"
+    input: "time"
+    output: "v_Sub_7"
+    name: "Sub_node_7"
+    op_type: "Sub"
+    metadata_props {
+      key: "namespace"
+      value: ""
+    }
+    metadata_props {
+      key: "pkg.onnxscript.class_hierarchy"
+      value: "[]"
+    }
+    metadata_props {
+      key: "pkg.onnxscript.name_scopes"
+      value: "[]"
+    }
+  }
+  node {
+    input: "v_Sub_7"
+    input: "reference"
+    output: "v_Mul_8"
+    name: "Mul_node_8"
+    op_type: "Mul"
+    metadata_props {
+      key: "namespace"
+      value: ""
+    }
+    metadata_props {
+      key: "pkg.onnxscript.class_hierarchy"
+      value: "[]"
+    }
+    metadata_props {
+      key: "pkg.onnxscript.name_scopes"
+      value: "[]"
+    }
+  }
+  node {
+    input: "time"
+    input: "noise"
+    output: "v_Mul_9"
+    name: "Mul_node_9"
+    op_type: "Mul"
+    metadata_props {
+      key: "namespace"
+      value: ""
+    }
+    metadata_props {
+      key: "pkg.onnxscript.class_hierarchy"
+      value: "[]"
+    }
+    metadata_props {
+      key: "pkg.onnxscript.name_scopes"
+      value: "[]"
+    }
+  }
+  node {
+    input: "v_Mul_8"
+    input: "v_Mul_9"
+    output: "v_Add_10"
+    name: "Add_node_10"
+    op_type: "Add"
+    metadata_props {
+      key: "namespace"
+      value: ""
+    }
+    metadata_props {
+      key: "pkg.onnxscript.class_hierarchy"
+      value: "[]"
+    }
+    metadata_props {
+      key: "pkg.onnxscript.name_scopes"
+      value: "[]"
+    }
+  }
+  node {
+    input: "state"
+    input: "const_0_i64"
+    output: "v_Gather_11"
+    name: "Gather_node_11"
+    op_type: "Gather"
+    metadata_props {
+      key: "namespace"
+      value: ""
+    }
+    metadata_props {
+      key: "pkg.onnxscript.class_hierarchy"
+      value: "[]"
+    }
+    metadata_props {
+      key: "pkg.onnxscript.name_scopes"
+      value: "[]"
+    }
+  }
+  node {
+    input: "mask"
+    input: "v_Add_10"
+    input: "v_Gather_11"
+    output: "value"
+    name: "Where_node_12"
+    op_type: "Where"
+    metadata_props {
+      key: "namespace"
+      value: ""
+    }
+    metadata_props {
+      key: "pkg.onnxscript.class_hierarchy"
+      value: "[]"
+    }
+    metadata_props {
+      key: "pkg.onnxscript.name_scopes"
+      value: "[]"
+    }
+  }
+  name: "flow_input"
+  initializer {
+    dims: 1
+    data_type: 7
+    name: "const_1d_0"
+    raw_data: "\000\000\000\000\000\000\000\000"
+  }
+  initializer {
+    dims: 1
+    data_type: 7
+    name: "const_1d_1"
+    raw_data: "\001\000\000\000\000\000\000\000"
+  }
+  initializer {
+    dims: 1
+    data_type: 7
+    name: "const_1d_2"
+    raw_data: "\004\000\000\000\000\000\000\000"
+  }
+  initializer {
+    data_type: 7
+    name: "const_4_i64"
+    raw_data: "\004\000\000\000\000\000\000\000"
+  }
+  initializer {
+    data_type: 1
+    name: "const_1.0_f32"
+    raw_data: "\000\000\200?"
+  }
+  initializer {
+    data_type: 7
+    name: "const_0_i64"
+    raw_data: "\000\000\000\000\000\000\000\000"
+  }
+  input {
+    name: "state"
+    type {
+      tensor_type {
+        elem_type: 1
+        shape {
+          dim {
+            dim_value: 3
+          }
+          dim {
+            dim_param: "window_frames"
+          }
+          dim {
+            dim_value: 128
+          }
+        }
+      }
+    }
+  }
+  input {
+    name: "reference"
+    type {
+      tensor_type {
+        elem_type: 1
+        shape {
+          dim {
+            dim_param: "window_frames"
+          }
+          dim {
+            dim_value: 128
+          }
+        }
+      }
+    }
+  }
+  input {
+    name: "noise"
+    type {
+      tensor_type {
+        elem_type: 1
+        shape {
+          dim {
+            dim_param: "window_frames"
+          }
+          dim {
+            dim_value: 128
+          }
+        }
+      }
+    }
+  }
+  input {
+    name: "mask"
+    type {
+      tensor_type {
+        elem_type: 9
+        shape {
+          dim {
+            dim_param: "window_frames"
+          }
+          dim {
+            dim_value: 1
+          }
+        }
+      }
+    }
+  }
+  input {
+    name: "index"
+    type {
+      tensor_type {
+        elem_type: 7
+        shape {
+          dim {
+            dim_value: 1
+          }
+        }
+      }
+    }
+  }
+  output {
+    name: "value"
+    type {
+      tensor_type {
+        elem_type: 1
+        shape {
+          dim {
+            dim_param: "window_frames"
+          }
+          dim {
+            dim_value: 128
+          }
+        }
+      }
+    }
+  }
+  output {
+    name: "time"
+    type {
+      tensor_type {
+        elem_type: 1
+        shape {
+          dim {
+            dim_value: 1
+          }
+        }
+      }
+    }
+  }
+  output {
+    name: "weights"
+    type {
+      tensor_type {
+        elem_type: 1
+        shape {
+          dim {
+            dim_value: 3
+          }
+        }
+      }
+    }
+  }
+  output {
+    name: "advance"
+    type {
+      tensor_type {
+        elem_type: 9
+        shape {
+        }
+      }
+    }
+  }
+  value_info {
+    name: "const_1d_0"
+    type {
+      tensor_type {
+        elem_type: 7
+        shape {
+          dim {
+            dim_value: 1
+          }
+        }
+      }
+    }
+  }
+  value_info {
+    name: "const_1d_1"
+    type {
+      tensor_type {
+        elem_type: 7
+        shape {
+          dim {
+            dim_value: 1
+          }
+        }
+      }
+    }
+  }
+  value_info {
+    name: "const_1d_2"
+    type {
+      tensor_type {
+        elem_type: 7
+        shape {
+          dim {
+            dim_value: 1
+          }
+        }
+      }
+    }
+  }
+  value_info {
+    name: "const_4_i64"
+    type {
+      tensor_type {
+        elem_type: 7
+        shape {
+        }
+      }
+    }
+  }
+  value_info {
+    name: "const_1.0_f32"
+    type {
+      tensor_type {
+        elem_type: 1
+        shape {
+        }
+      }
+    }
+  }
+  value_info {
+    name: "const_0_i64"
+    type {
+      tensor_type {
+        elem_type: 7
+        shape {
+        }
+      }
+    }
+  }
+  value_info {
+    name: "v_Constant_0"
+    type {
+      tensor_type {
+        elem_type: 1
+        shape {
+          dim {
+            dim_value: 16
+          }
+          dim {
+            dim_value: 5
+          }
+        }
+      }
+    }
+  }
+  value_info {
+    name: "v_Squeeze_1"
+    type {
+      tensor_type {
+        elem_type: 7
+        shape {
+        }
+      }
+    }
+  }
+  value_info {
+    name: "v_Gather_2"
+    type {
+      tensor_type {
+        elem_type: 1
+        shape {
+          dim {
+            dim_value: 5
+          }
+        }
+      }
+    }
+  }
+  value_info {
+    name: "v_Gather_5"
+    type {
+      tensor_type {
+        elem_type: 1
+        shape {
+        }
+      }
+    }
+  }
+  value_info {
+    name: "v_Sub_7"
+    type {
+      tensor_type {
+        elem_type: 1
+        shape {
+          dim {
+            dim_value: 1
+          }
+        }
+      }
+    }
+  }
+  value_info {
+    name: "v_Mul_8"
+    type {
+      tensor_type {
+        elem_type: 1
+        shape {
+          dim {
+            dim_param: "window_frames"
+          }
+          dim {
+            dim_value: 128
+          }
+        }
+      }
+    }
+  }
+  value_info {
+    name: "v_Mul_9"
+    type {
+      tensor_type {
+        elem_type: 1
+        shape {
+          dim {
+            dim_param: "window_frames"
+          }
+          dim {
+            dim_value: 128
+          }
+        }
+      }
+    }
+  }
+  value_info {
+    name: "v_Add_10"
+    type {
+      tensor_type {
+        elem_type: 1
+        shape {
+          dim {
+            dim_param: "window_frames"
+          }
+          dim {
+            dim_value: 128
+          }
+        }
+      }
+    }
+  }
+  value_info {
+    name: "v_Gather_11"
+    type {
+      tensor_type {
+        elem_type: 1
+        shape {
+          dim {
+            dim_param: "window_frames"
+          }
+          dim {
+            dim_value: 128
+          }
+        }
+      }
+    }
+  }
+}
+opset_import {
+  domain: ""
+  version: 29
+}

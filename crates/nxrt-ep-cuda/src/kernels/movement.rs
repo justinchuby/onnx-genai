@@ -187,6 +187,107 @@ extern "C" __global__ void split_chunk_bytes(
       output[dst * elem_bytes + byte] = input[src * elem_bytes + byte];
   }
 }
+
+// Copy into a contiguous output of `rank` <= 4 coalesced dims, counted in
+// units of sizeof(U). Dims and source strides are right-aligned in four
+// slots (slot 3 innermost). Offsets wrap in I: every partial sum is the offset
+// of a real source element, so the modular result is exact whenever the
+// largest source offset fits I.
+template <typename U, typename I>
+__device__ __forceinline__ void strided_copy_impl(
+    const U* __restrict__ input, U* __restrict__ output, int rank,
+    I d1, I d2, I d3, I s0, I s1, I s2, I s3, I base, I total) {
+  // The loop counter stays 64-bit so the grid stride cannot wrap past `total`.
+  for (unsigned long long index = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+       index < (unsigned long long)total;
+       index += (unsigned long long)gridDim.x * blockDim.x) {
+    const I out = (I)index;
+    I rem = out;
+    I src = base;
+    if (rank == 1) {
+      src += rem * s3;
+    } else {
+      src += (rem % d3) * s3;
+      rem /= d3;
+      if (rank == 2) {
+        src += rem * s2;
+      } else {
+        src += (rem % d2) * s2;
+        rem /= d2;
+        if (rank == 3) {
+          src += rem * s1;
+        } else {
+          src += (rem % d1) * s1 + (rem / d1) * s0;
+        }
+      }
+    }
+    output[out] = input[src];
+  }
+}
+
+#define STRIDED_COPY_ENTRY(NAME, U, I)                                                   \
+  extern "C" __global__ void NAME(const U* __restrict__ input, U* __restrict__ output,  \
+                                  int rank, I d1, I d2, I d3, I s0, I s1, I s2, I s3,   \
+                                  I base, I total) {                                     \
+    strided_copy_impl<U, I>(input, output, rank, d1, d2, d3, s0, s1, s2, s3, base,       \
+                            total);                                                      \
+  }
+
+STRIDED_COPY_ENTRY(strided_copy_u1_32, unsigned char, unsigned int)
+STRIDED_COPY_ENTRY(strided_copy_u2_32, unsigned short, unsigned int)
+STRIDED_COPY_ENTRY(strided_copy_u4_32, unsigned int, unsigned int)
+STRIDED_COPY_ENTRY(strided_copy_u8_32, uint2, unsigned int)
+STRIDED_COPY_ENTRY(strided_copy_u16_32, uint4, unsigned int)
+STRIDED_COPY_ENTRY(strided_copy_u1_64, unsigned char, unsigned long long)
+STRIDED_COPY_ENTRY(strided_copy_u2_64, unsigned short, unsigned long long)
+STRIDED_COPY_ENTRY(strided_copy_u4_64, unsigned int, unsigned long long)
+STRIDED_COPY_ENTRY(strided_copy_u8_64, uint2, unsigned long long)
+STRIDED_COPY_ENTRY(strided_copy_u16_64, uint4, unsigned long long)
+
+// Batched 2D transpose through a 32x32 shared tile:
+// out[b][r][c] = in[base + b * batch_stride + r + c * col_stride], so both the
+// source rows and the output rows are read and written coalesced.
+template <typename U>
+__device__ __forceinline__ void transpose_tiled_impl(
+    const U* __restrict__ input, U* __restrict__ output,
+    unsigned long long rows, unsigned long long cols, unsigned long long base,
+    unsigned long long batch_stride, unsigned long long col_stride) {
+  __shared__ U tile[32][33];
+  const unsigned long long r0 = (unsigned long long)blockIdx.x * 32ULL;
+  const unsigned long long c0 = (unsigned long long)blockIdx.y * 32ULL;
+  const unsigned long long b = blockIdx.z;
+  const U* src = input + base + b * batch_stride;
+  U* dst = output + b * rows * cols;
+  const unsigned long long r = r0 + threadIdx.x;
+  for (unsigned int j = threadIdx.y; j < 32U; j += blockDim.y) {
+    const unsigned long long c = c0 + j;
+    if (r < rows && c < cols) {
+      tile[j][threadIdx.x] = src[r + c * col_stride];
+    }
+  }
+  __syncthreads();
+  const unsigned long long c = c0 + threadIdx.x;
+  for (unsigned int j = threadIdx.y; j < 32U; j += blockDim.y) {
+    const unsigned long long rr = r0 + j;
+    if (rr < rows && c < cols) {
+      dst[rr * cols + c] = tile[threadIdx.x][j];
+    }
+  }
+}
+
+#define TRANSPOSE_TILED_ENTRY(NAME, U)                                                   \
+  extern "C" __global__ void NAME(const U* __restrict__ input, U* __restrict__ output,  \
+                                  unsigned long long rows, unsigned long long cols,      \
+                                  unsigned long long base,                               \
+                                  unsigned long long batch_stride,                       \
+                                  unsigned long long col_stride) {                       \
+    transpose_tiled_impl<U>(input, output, rows, cols, base, batch_stride, col_stride);  \
+  }
+
+TRANSPOSE_TILED_ENTRY(transpose_tiled_u1, unsigned char)
+TRANSPOSE_TILED_ENTRY(transpose_tiled_u2, unsigned short)
+TRANSPOSE_TILED_ENTRY(transpose_tiled_u4, unsigned int)
+TRANSPOSE_TILED_ENTRY(transpose_tiled_u8, uint2)
 "#;
 
 fn arity(
@@ -238,6 +339,312 @@ fn product(dims: &[usize], op: &str) -> Result<usize> {
 
 fn grid(elements: usize) -> u32 {
     (elements as u64).div_ceil(BLOCK as u64).clamp(1, 65_535) as u32
+}
+
+/// A materializing copy into a contiguous output, reduced to the cheapest
+/// kernel that reproduces it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum CopyPlan {
+    /// `strided_copy_*`: up to four coalesced dims (outermost first) and their
+    /// source strides, both counted in `unit`-byte copy units.
+    Strided {
+        unit: usize,
+        dims: Vec<u64>,
+        strides: Vec<i64>,
+        base: i64,
+    },
+    /// `transpose_tiled_*`: `out[b][r][c] = in[base + b * batch_stride + r +
+    /// c * col_stride]`, in elements.
+    Transpose {
+        elem: usize,
+        batch: u64,
+        rows: u64,
+        cols: u64,
+        base: i64,
+        batch_stride: i64,
+        col_stride: i64,
+    },
+    /// More than four coalesced dims: the metadata-table kernels.
+    Generic,
+}
+
+/// Plan copying the source elements at `base + sum(coord[k] * strides[k])`
+/// (in elements) into a contiguous output of shape `dims`. Unit axes are
+/// dropped and axes that are also contiguous in the source are merged; a
+/// source-contiguous inner run is copied in the widest unit (up to 16 bytes)
+/// that divides the run, every stride, the base offset and both pointers.
+fn plan_copy(
+    dims: &[usize],
+    strides: &[i64],
+    base: i64,
+    elem: usize,
+    input_ptr: u64,
+    output_ptr: u64,
+) -> CopyPlan {
+    if dims.contains(&0) {
+        return CopyPlan::Strided {
+            unit: elem,
+            dims: vec![0],
+            strides: vec![1],
+            base: 0,
+        };
+    }
+    // A view may start at any byte, so copy element-misaligned tensors in
+    // bytes: each element becomes an inner axis of `elem` contiguous bytes.
+    if !input_ptr.is_multiple_of(elem as u64) || !output_ptr.is_multiple_of(elem as u64) {
+        let width = elem as i64;
+        let byte_dims = dims.iter().copied().chain([elem]).collect::<Vec<_>>();
+        let byte_strides = strides
+            .iter()
+            .map(|&stride| stride * width)
+            .chain([1])
+            .collect::<Vec<_>>();
+        return plan_copy(
+            &byte_dims,
+            &byte_strides,
+            base * width,
+            1,
+            input_ptr,
+            output_ptr,
+        );
+    }
+    let mut axes: Vec<(u64, i64)> = Vec::with_capacity(dims.len());
+    for (&dim, &stride) in dims.iter().zip(strides).rev() {
+        if dim == 1 {
+            continue;
+        }
+        match axes.last_mut() {
+            Some(inner) if stride == inner.1 * inner.0 as i64 => inner.0 *= dim as u64,
+            _ => axes.push((dim as u64, stride)),
+        }
+    }
+    axes.reverse();
+    if axes.is_empty() {
+        axes.push((1, 1));
+    }
+    let rank = axes.len();
+    let (inner_dim, inner_stride) = axes[rank - 1];
+    if inner_stride != 1
+        && (2..=3).contains(&rank)
+        && axes[rank - 2].1 == 1
+        && matches!(elem, 1 | 2 | 4 | 8)
+    {
+        let (rows, _) = axes[rank - 2];
+        let (batch, batch_stride) = if rank == 3 { axes[0] } else { (1, 0) };
+        if rows.div_ceil(32) <= i32::MAX as u64
+            && inner_dim.div_ceil(32) <= 65_535
+            && batch <= 65_535
+        {
+            return CopyPlan::Transpose {
+                elem,
+                batch,
+                rows,
+                cols: inner_dim,
+                base,
+                batch_stride,
+                col_stride: inner_stride,
+            };
+        }
+    }
+    if rank > 4 {
+        return CopyPlan::Generic;
+    }
+    let mut unit = elem;
+    if inner_stride == 1 {
+        for candidate in [16usize, 8, 4, 2] {
+            if candidate <= elem || candidate % elem != 0 {
+                continue;
+            }
+            let lanes = (candidate / elem) as u64;
+            if inner_dim.is_multiple_of(lanes)
+                && axes[..rank - 1]
+                    .iter()
+                    .all(|&(_, stride)| stride.rem_euclid(lanes as i64) == 0)
+                && base.rem_euclid(lanes as i64) == 0
+                && input_ptr.is_multiple_of(candidate as u64)
+                && output_ptr.is_multiple_of(candidate as u64)
+            {
+                unit = candidate;
+                break;
+            }
+        }
+    }
+    let lanes = (unit / elem) as i64;
+    let dims = axes
+        .iter()
+        .enumerate()
+        .map(|(axis, &(dim, _))| {
+            if axis == rank - 1 {
+                dim / lanes as u64
+            } else {
+                dim
+            }
+        })
+        .collect();
+    let strides = axes
+        .iter()
+        .enumerate()
+        .map(|(axis, &(_, stride))| {
+            if axis == rank - 1 {
+                stride
+            } else {
+                stride / lanes
+            }
+        })
+        .collect();
+    CopyPlan::Strided {
+        unit,
+        dims,
+        strides,
+        base: base / lanes,
+    }
+}
+
+/// Launch a [`CopyPlan`] other than [`CopyPlan::Generic`]. `input_units` bounds
+/// the source offsets so 32-bit indexing is chosen only when it is exact.
+fn launch_copy_plan(
+    runtime: &CudaRuntime,
+    op: &str,
+    plan: &CopyPlan,
+    input_ptr: CUdeviceptr,
+    output_ptr: CUdeviceptr,
+    input_bytes: usize,
+) -> Result<()> {
+    match plan {
+        CopyPlan::Generic => Err(EpError::KernelFailed(format!(
+            "cuda_ep {op}: the generic copy plan needs the metadata-table kernels"
+        ))),
+        CopyPlan::Strided {
+            unit,
+            dims,
+            strides,
+            base,
+        } => {
+            let total = dims.iter().product::<u64>();
+            if total == 0 {
+                return Ok(());
+            }
+            let rank = dims.len();
+            let mut slot_dims = [1u64; 4];
+            let mut slot_strides = [0i64; 4];
+            slot_dims[4 - rank..].copy_from_slice(dims);
+            slot_strides[4 - rank..].copy_from_slice(strides);
+            let narrow = total <= u32::MAX as u64 && (input_bytes / unit) as u64 <= u32::MAX as u64;
+            let entry = match (unit, narrow) {
+                (1, true) => "strided_copy_u1_32",
+                (2, true) => "strided_copy_u2_32",
+                (4, true) => "strided_copy_u4_32",
+                (8, true) => "strided_copy_u8_32",
+                (16, true) => "strided_copy_u16_32",
+                (1, false) => "strided_copy_u1_64",
+                (2, false) => "strided_copy_u2_64",
+                (4, false) => "strided_copy_u4_64",
+                (8, false) => "strided_copy_u8_64",
+                (16, false) => "strided_copy_u16_64",
+                _ => {
+                    return Err(EpError::KernelFailed(format!(
+                        "cuda_ep {op}: no strided copy kernel for {unit}-byte units"
+                    )));
+                }
+            };
+            let func = runtime.nvrtc_function("movement_ops", MOVEMENT_SOURCE, entry)?;
+            let rank = rank as i32;
+            let mut builder = runtime.stream().launch_builder(&func);
+            builder.arg(&input_ptr).arg(&output_ptr).arg(&rank);
+            // Two's-complement truncation: offsets wrap in the kernel's index
+            // width, which `narrow` guarantees holds the largest offset.
+            let narrow_args = [
+                slot_dims[1] as u32,
+                slot_dims[2] as u32,
+                slot_dims[3] as u32,
+                slot_strides[0] as u32,
+                slot_strides[1] as u32,
+                slot_strides[2] as u32,
+                slot_strides[3] as u32,
+                *base as u32,
+                total as u32,
+            ];
+            let wide_args = [
+                slot_dims[1],
+                slot_dims[2],
+                slot_dims[3],
+                slot_strides[0] as u64,
+                slot_strides[1] as u64,
+                slot_strides[2] as u64,
+                slot_strides[3] as u64,
+                *base as u64,
+                total,
+            ];
+            if narrow {
+                for value in &narrow_args {
+                    builder.arg(value);
+                }
+            } else {
+                for value in &wide_args {
+                    builder.arg(value);
+                }
+            }
+            // SAFETY: the plan addresses only source elements of the checked
+            // input view and `total` units of the contiguous output.
+            unsafe {
+                builder.launch(LaunchConfig {
+                    grid_dim: (grid(total as usize), 1, 1),
+                    block_dim: (BLOCK, 1, 1),
+                    shared_mem_bytes: 0,
+                })
+            }
+            .map(|_| ())
+            .map_err(|e| driver_err(&format!("launch {entry}"), e))
+        }
+        CopyPlan::Transpose {
+            elem,
+            batch,
+            rows,
+            cols,
+            base,
+            batch_stride,
+            col_stride,
+        } => {
+            let entry = match elem {
+                1 => "transpose_tiled_u1",
+                2 => "transpose_tiled_u2",
+                4 => "transpose_tiled_u4",
+                8 => "transpose_tiled_u8",
+                _ => {
+                    return Err(EpError::KernelFailed(format!(
+                        "cuda_ep {op}: no tiled transpose for {elem}-byte elements"
+                    )));
+                }
+            };
+            let func = runtime.nvrtc_function("movement_ops", MOVEMENT_SOURCE, entry)?;
+            let base = *base as u64;
+            let batch_stride = *batch_stride as u64;
+            let col_stride = *col_stride as u64;
+            let mut builder = runtime.stream().launch_builder(&func);
+            builder
+                .arg(&input_ptr)
+                .arg(&output_ptr)
+                .arg(rows)
+                .arg(cols)
+                .arg(&base)
+                .arg(&batch_stride)
+                .arg(&col_stride);
+            // SAFETY: as above; the grid covers rows x cols x batch exactly.
+            unsafe {
+                builder.launch(LaunchConfig {
+                    grid_dim: (
+                        rows.div_ceil(32) as u32,
+                        cols.div_ceil(32) as u32,
+                        *batch as u32,
+                    ),
+                    block_dim: (32, 8, 1),
+                    shared_mem_bytes: 0,
+                })
+            }
+            .map(|_| ())
+            .map_err(|e| driver_err(&format!("launch {entry}"), e))
+        }
+    }
 }
 
 fn host_ints(runtime: &CudaRuntime, view: &TensorView, op: &str) -> Result<Vec<i64>> {
@@ -1014,13 +1421,32 @@ impl Kernel for TransposeKernel {
                 work_items,
             )?;
         } else {
-            launch_persistent_metadata(
-                &self.runtime,
-                "transpose_bytes",
-                &inputs[0],
-                &mut outputs[0],
-                metadata_ptr,
-            )?;
+            let elem = fixed_width("Transpose", inputs[0].dtype)?;
+            let input_ptr = cuptr(inputs[0].data_ptr::<u8>() as *const c_void);
+            let output_ptr = cuptr(outputs[0].data_ptr_mut::<u8>() as *const c_void);
+            let strides = metadata[rank..]
+                .iter()
+                .map(|&stride| stride as i64)
+                .collect::<Vec<_>>();
+            let plan = plan_copy(outputs[0].shape, &strides, 0, elem, input_ptr, output_ptr);
+            if plan == CopyPlan::Generic {
+                launch_persistent_metadata(
+                    &self.runtime,
+                    "transpose_bytes",
+                    &inputs[0],
+                    &mut outputs[0],
+                    metadata_ptr,
+                )?;
+            } else if outputs[0].numel() != 0 {
+                launch_copy_plan(
+                    &self.runtime,
+                    "Transpose",
+                    &plan,
+                    input_ptr,
+                    output_ptr,
+                    inputs[0].byte_size(),
+                )?;
+            }
         }
         TRANSPOSE_LAUNCHES.fetch_add(1, Ordering::Relaxed);
         TRANSPOSE_METADATA_BYTES_LAST.store(metadata_bytes as u64, Ordering::Relaxed);
@@ -1037,6 +1463,76 @@ impl Kernel for TransposeKernel {
     }
     fn supports_strided_input(&self, _: usize) -> bool {
         false
+    }
+    /// A permutation that keeps every non-unit axis in order moves only unit
+    /// axes, so each element keeps its contiguous offset and the output can
+    /// alias the input (decode-time `[1, 1, C] -> [1, C, 1]` transposes).
+    fn view_outputs(
+        &self,
+        inputs: &[TensorView],
+        output_shapes: &[Vec<usize>],
+        num_outputs: usize,
+    ) -> Option<Vec<ViewOutput>> {
+        if num_outputs != 1 || output_shapes.len() != 1 {
+            return None;
+        }
+        let data = inputs.first()?;
+        if data.dtype.byte_size() == 0 || !data.is_contiguous() {
+            return None;
+        }
+        let rank = data.shape.len();
+        let perm = self
+            .perm
+            .clone()
+            .unwrap_or_else(|| (0..rank as i64).rev().collect());
+        if perm.len() != rank {
+            return None;
+        }
+        let mut seen = vec![false; rank];
+        let mut kept = Vec::with_capacity(rank);
+        let mut shape = Vec::with_capacity(rank);
+        for &axis in &perm {
+            let axis = usize::try_from(axis).ok().filter(|&axis| axis < rank)?;
+            if std::mem::replace(&mut seen[axis], true) {
+                return None;
+            }
+            shape.push(data.shape[axis]);
+            if data.shape[axis] != 1 {
+                kept.push(axis);
+            }
+        }
+        if output_shapes[0] != shape || !kept.is_sorted() {
+            return None;
+        }
+        let strides = compute_contiguous_strides(&shape).ok()?;
+        // Outside capture, also stage the materialization metadata: a later
+        // capture that cannot take the view (a bound output) materializes
+        // with whatever this warmup left, so a warmed signature must always
+        // have its metadata.
+        if !self.runtime.is_capturing().ok()? {
+            let in_strides = compute_contiguous_strides(data.shape).ok()?;
+            let metadata = shape
+                .iter()
+                .map(|&dim| dim as u64)
+                .chain(perm.iter().map(|&axis| in_strides[axis as usize] as u64))
+                .collect::<Vec<_>>();
+            let mut warmed = self.warmed_signature.lock().ok()?;
+            let mut persistent = self.metadata.lock().ok()?;
+            let staged = persistent.stage(&metadata, "Transpose metadata").ok()?;
+            *persistent = staged;
+            *warmed = Some(TransposeCaptureSignature {
+                dtype: data.dtype,
+                input_shape: data.shape.to_vec(),
+                output_shape: shape.clone(),
+                perm,
+            });
+        }
+        Some(vec![ViewOutput {
+            input_index: 0,
+            strides,
+            shape,
+            byte_offset: data.byte_offset,
+        }])
     }
     fn device_graph_resources(&self) -> Vec<DeviceGraphResource> {
         self.metadata
@@ -1316,27 +1812,40 @@ impl Kernel for SliceKernel {
         let (dims_ptr, strides_ptr) = payload.pointers(&metadata_candidate)?;
         let input_ptr = cuptr(inputs[0].data_ptr::<u8>() as *const c_void);
         let output_ptr = cuptr(outputs[0].data_ptr_mut::<u8>() as *const c_void);
-        let rank = expected.len() as i32;
-        let elem_bytes = fixed_width("Slice", inputs[0].dtype)? as i32;
-        let elements = outputs[0].numel() as u64;
-        let mut builder = self.runtime.stream().launch_builder(&func);
-        builder
-            .arg(&input_ptr)
-            .arg(&output_ptr)
-            .arg(&dims_ptr)
-            .arg(&strides_ptr)
-            .arg(&base)
-            .arg(&rank)
-            .arg(&elem_bytes)
-            .arg(&elements);
-        unsafe {
-            builder.launch(LaunchConfig {
-                grid_dim: (grid(outputs[0].numel()), 1, 1),
-                block_dim: (BLOCK, 1, 1),
-                shared_mem_bytes: 0,
-            })
+        let elem_bytes = fixed_width("Slice", inputs[0].dtype)?;
+        let copy_plan = plan_copy(&expected, &strides, base, elem_bytes, input_ptr, output_ptr);
+        if copy_plan != CopyPlan::Generic {
+            launch_copy_plan(
+                &self.runtime,
+                "Slice",
+                &copy_plan,
+                input_ptr,
+                output_ptr,
+                inputs[0].byte_size(),
+            )?;
+        } else {
+            let rank = expected.len() as i32;
+            let elem_bytes = elem_bytes as i32;
+            let elements = outputs[0].numel() as u64;
+            let mut builder = self.runtime.stream().launch_builder(&func);
+            builder
+                .arg(&input_ptr)
+                .arg(&output_ptr)
+                .arg(&dims_ptr)
+                .arg(&strides_ptr)
+                .arg(&base)
+                .arg(&rank)
+                .arg(&elem_bytes)
+                .arg(&elements);
+            unsafe {
+                builder.launch(LaunchConfig {
+                    grid_dim: (grid(outputs[0].numel()), 1, 1),
+                    block_dim: (BLOCK, 1, 1),
+                    shared_mem_bytes: 0,
+                })
+            }
+            .map_err(|e| driver_err("launch slice_bytes", e))?;
         }
-        .map_err(|e| driver_err("launch slice_bytes", e))?;
         if !capturing {
             *metadata_cache = metadata_candidate;
             *warmed_signature = Some(SliceCaptureSignature {
@@ -1994,6 +2503,90 @@ impl Kernel for SplitKernel {
 #[cfg(test)]
 mod metadata_tests {
     use super::*;
+
+    #[test]
+    fn copy_plans_coalesce_widen_and_tile() {
+        let aligned = 256u64;
+        // Slicing 2048 of 6144 f32 columns: 16-byte units, row stride in units.
+        assert_eq!(
+            plan_copy(
+                &[1, 512, 2048],
+                &[3_145_728, 6144, 1],
+                2048,
+                4,
+                aligned,
+                aligned
+            ),
+            CopyPlan::Strided {
+                unit: 16,
+                dims: vec![512, 512],
+                strides: vec![1536, 1],
+                base: 512,
+            }
+        );
+        // An odd start keeps 4-byte units; a misaligned pointer narrows too.
+        assert!(matches!(
+            plan_copy(&[512, 2048], &[6144, 1], 1, 4, aligned, aligned),
+            CopyPlan::Strided { unit: 4, .. }
+        ));
+        assert!(matches!(
+            plan_copy(&[512, 2048], &[6144, 1], 0, 4, aligned + 8, aligned),
+            CopyPlan::Strided { unit: 8, .. }
+        ));
+        // [1, 512, 6144] -> [1, 6144, 512] is one tiled 2D transpose.
+        assert_eq!(
+            plan_copy(
+                &[1, 6144, 512],
+                &[3_145_728, 1, 6144],
+                0,
+                4,
+                aligned,
+                aligned
+            ),
+            CopyPlan::Transpose {
+                elem: 4,
+                batch: 1,
+                rows: 6144,
+                cols: 512,
+                base: 0,
+                batch_stride: 0,
+                col_stride: 6144,
+            }
+        );
+        // A permutation that only moves unit axes is a contiguous copy.
+        assert_eq!(
+            plan_copy(&[1, 8, 64], &[64, 64, 1], 0, 4, aligned, aligned),
+            CopyPlan::Strided {
+                unit: 16,
+                dims: vec![128],
+                strides: vec![1],
+                base: 0,
+            }
+        );
+        // Reversed runs stay element-wise; five uncoalescable axes fall back.
+        assert!(matches!(
+            plan_copy(&[5, 30], &[96, -3], 90, 4, aligned, aligned),
+            CopyPlan::Strided { unit: 4, .. }
+        ));
+        assert_eq!(
+            plan_copy(&[2, 3, 2, 3, 2], &[1, 2, 6, 12, 36], 0, 4, aligned, aligned),
+            CopyPlan::Generic
+        );
+        // An element-misaligned view copies bytes; empty outputs plan nothing.
+        assert_eq!(
+            plan_copy(&[2, 3], &[1, 2], 0, 8, aligned + 1, aligned),
+            CopyPlan::Strided {
+                unit: 1,
+                dims: vec![2, 3, 8],
+                strides: vec![8, 16, 1],
+                base: 0,
+            }
+        );
+        assert!(matches!(
+            plan_copy(&[1 << 32, 1 << 32, 0, 2], &[0, 0, 2, 1], 0, 4, aligned, aligned),
+            CopyPlan::Strided { ref dims, .. } if dims == &[0]
+        ));
+    }
 
     #[test]
     fn slice_payload_preserves_dims_signed_strides_and_aligned_regions() {

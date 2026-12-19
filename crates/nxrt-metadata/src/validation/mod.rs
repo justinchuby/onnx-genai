@@ -93,8 +93,47 @@ pub fn validate(metadata: &InferenceMetadata) -> Result<(), Vec<String>> {
     validate_metadata(metadata)
 }
 
+/// Return whether `id` is a valid namespaced extension identifier such as
+/// `pkg.nxrt.audio-codec` or `com.vendor.feature`. It must have at least two
+/// dot-separated segments, each starting with a lowercase ASCII letter.
+pub fn is_valid_extension_id(id: &str) -> bool {
+    let mut segments = id.split('.');
+    let mut count = 0usize;
+    for segment in &mut segments {
+        if segment.is_empty() {
+            return false;
+        }
+        let bytes = segment.as_bytes();
+        if !bytes[0].is_ascii_lowercase() {
+            return false;
+        }
+        if !bytes
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-' || *b == b'_')
+        {
+            return false;
+        }
+        count += 1;
+    }
+    count >= 2
+}
+
 /// Validate document-level invariants independent of runtime capabilities.
+///
+/// Unknown `requirement: required` extensions fail closed; unknown
+/// `requirement: ignorable` extensions and profiles are safely skipped.
+/// Call [`validate_metadata_with_extensions`] when a runtime implements custom
+/// extensions identified by `(id, version)`.
 pub fn validate_metadata(metadata: &InferenceMetadata) -> Result<(), Vec<String>> {
+    validate_metadata_with_extensions(metadata, &[])
+}
+
+/// Validate document-level invariants and admit the caller's exact set of
+/// supported `(id, version)` extensions.
+pub fn validate_metadata_with_extensions(
+    metadata: &InferenceMetadata,
+    supported_extensions: &[(&str, &str)],
+) -> Result<(), Vec<String>> {
     let mut errors = Vec::new();
 
     if let Some(protocol) = metadata
@@ -148,9 +187,28 @@ pub fn validate_metadata(metadata: &InferenceMetadata) -> Result<(), Vec<String>
             errors.push("package.infill.extra_context_template must be nonempty; author the file context serialization or omit the capability".into());
         }
     }
+    if let Some(hw) = &metadata.hardware_requirements {
+        for (field, value) in [
+            ("min_memory_gb", hw.min_memory_gb),
+            ("weight_memory_mb", hw.weight_memory_mb),
+            ("max_activation_memory_mb", hw.max_activation_memory_mb),
+            (
+                "kv_cache_memory_per_1k_tokens_mb",
+                hw.kv_cache_memory_per_1k_tokens_mb,
+            ),
+        ] {
+            if let Some(v) = value
+                && (!v.is_finite() || v < 0.0)
+            {
+                errors.push(format!(
+                    "hardware_requirements.{field} must be a finite non-negative number, got {v}"
+                ));
+            }
+        }
+    }
     crate::schema::validate_graph_weights(&metadata.graph_weights, &mut errors);
     if let Some(pipeline) = &metadata.pipeline
-        && let Err(error) = validate_pipeline_spec(pipeline)
+        && let Err(error) = validate_pipeline_spec_with_extensions(pipeline, supported_extensions)
     {
         errors.extend(error.errors);
     }
@@ -168,11 +226,158 @@ pub fn validate_metadata(metadata: &InferenceMetadata) -> Result<(), Vec<String>
     validate_profiles(metadata, &mut errors);
     validate_profile_decoding(metadata, &mut errors);
     validate_speculative_rollback(metadata, &mut errors);
+    validate_extensions_and_admission(metadata, supported_extensions, &mut errors);
 
     if errors.is_empty() {
         Ok(())
     } else {
         Err(errors)
+    }
+}
+
+fn validate_extension_map(
+    map: &std::collections::BTreeMap<String, crate::schema::MetadataExtension>,
+    base_path: &str,
+    supported_extensions: &[(&str, &str)],
+    errors: &mut Vec<String>,
+) {
+    for (id, ext) in map {
+        let path = format!("{base_path}.{id}");
+        if !is_valid_extension_id(id) {
+            errors.push(format!(
+                "{path} is not a valid namespaced extension identifier; use at least two \
+                 dot-separated lowercase segments (for example 'pkg.nxrt.feature' or \
+                 'com.vendor.feature')"
+            ));
+            continue;
+        }
+        if ext.version.trim().is_empty() {
+            errors.push(format!(
+                "{path}.version must be a non-empty contract version string"
+            ));
+            continue;
+        }
+        if ext.requirement == crate::schema::ExtensionRequirement::Required
+            && !supported_extensions
+                .iter()
+                .any(|(s_id, s_ver)| *s_id == id && *s_ver == ext.version)
+        {
+            errors.push(format!(
+                "{path} declares required extension '{id}@{}', which this runtime does not \
+                 implement; upgrade to a runtime supporting '{id}@{}', or mark \
+                 requirement: ignorable if the extension is advisory",
+                ext.version, ext.version
+            ));
+        }
+    }
+}
+
+pub(super) fn validate_pipeline_extensions(
+    pipeline: &PipelineSpec,
+    supported_extensions: &[(&str, &str)],
+    errors: &mut Vec<String>,
+) {
+    for (comp_name, comp) in &pipeline.workflow.components {
+        validate_extension_map(
+            &comp.extensions,
+            &format!("pipeline.workflow.components.{comp_name}.extensions"),
+            supported_extensions,
+            errors,
+        );
+    }
+    for (wf_name, wf) in &pipeline.additional_workflows {
+        for (comp_name, comp) in &wf.components {
+            validate_extension_map(
+                &comp.extensions,
+                &format!(
+                    "pipeline.additional_workflows.{wf_name}.components.{comp_name}.extensions"
+                ),
+                supported_extensions,
+                errors,
+            );
+        }
+    }
+    let check_state_group_ext = |wf: &crate::schema::WorkflowSpec,
+                                 prefix: &str,
+                                 errors: &mut Vec<String>| {
+        if let Some(serving) = &wf.serving {
+            for (group_name, group) in &serving.state_service.groups {
+                if let Some(crate::schema::StateGroupProperties::Extension {
+                    identity,
+                    version,
+                    ..
+                }) = &group.properties
+                {
+                    let path =
+                        format!("{prefix}.serving.state_service.groups.{group_name}.properties");
+                    if !is_valid_extension_id(identity) {
+                        errors.push(format!(
+                            "{path}.identity '{identity}' is not a valid namespaced extension \
+                             identifier"
+                        ));
+                    } else if version.trim().is_empty() {
+                        errors.push(format!(
+                            "{path}.version must be a non-empty contract version string"
+                        ));
+                    } else if !supported_extensions
+                        .iter()
+                        .any(|(s_id, s_ver)| *s_id == identity && *s_ver == version)
+                    {
+                        errors.push(format!(
+                            "{path} requires state-group extension '{identity}@{version}', \
+                             which this runtime does not implement"
+                        ));
+                    }
+                }
+            }
+        }
+    };
+    check_state_group_ext(&pipeline.workflow, "pipeline.workflow", errors);
+    for (wf_name, wf) in &pipeline.additional_workflows {
+        check_state_group_ext(
+            wf,
+            &format!("pipeline.additional_workflows.{wf_name}"),
+            errors,
+        );
+    }
+}
+
+fn validate_extensions_and_admission(
+    metadata: &InferenceMetadata,
+    supported_extensions: &[(&str, &str)],
+    errors: &mut Vec<String>,
+) {
+    validate_extension_map(
+        &metadata.extensions,
+        "extensions",
+        supported_extensions,
+        errors,
+    );
+
+    if let Some(speculative) = &metadata.speculative
+        && let crate::schema::SpeculativeProposalExecution::Extension {
+            identity, version, ..
+        } = &speculative.proposal_execution
+    {
+        if !is_valid_extension_id(identity) {
+            errors.push(format!(
+                "speculative.proposal_execution.identity '{identity}' is not a valid namespaced \
+                 extension identifier"
+            ));
+        } else if version.trim().is_empty() {
+            errors.push(
+                "speculative.proposal_execution.version must be a non-empty contract version string"
+                    .to_string(),
+            );
+        } else if !supported_extensions
+            .iter()
+            .any(|(s_id, s_ver)| *s_id == identity && *s_ver == version)
+        {
+            errors.push(format!(
+                "speculative.proposal_execution requires extension '{identity}@{version}', which \
+                 this runtime does not implement"
+            ));
+        }
     }
 }
 
@@ -627,6 +832,16 @@ fn validate_profiles(metadata: &InferenceMetadata, errors: &mut Vec<String>) {
         }
         if !known || crate::task_profiles::skip_unsupported_version(profile) {
             continue;
+        }
+        if !profile.config.is_empty() {
+            errors.push(format!(
+                "profiles.{name}.config contains unexpected keys {:?} for built-in profile \
+                 kind '{}' version '{}'; use the profile's typed fields or declare a custom \
+                 extension under top-level `extensions`",
+                profile.config.keys().collect::<Vec<_>>(),
+                profile.kind,
+                profile.version
+            ));
         }
         let selected = metadata.pipeline.as_ref().map(|pipeline| {
             pipeline.selected_workflow(

@@ -32,6 +32,8 @@ element!(u8=>0, i8=>0, u16=>0, i16=>0, u32=>0, i32=>0, u64=>0, i64=>0, usize=>0,
 /// padding is initialized or that an all-zero representation is valid.
 #[derive(Clone, Copy, Debug)]
 pub enum ProcessorAllocationRole {
+    /// Immutable weights produced by an external execution provider.
+    DerivedWeights,
     Scratch,
     History,
     Probabilities,
@@ -47,6 +49,7 @@ impl ProcessorAllocationRole {
     fn holder(self) -> crate::engine::memory_plan::Holder {
         use crate::engine::memory_plan::Holder;
         match self {
+            Self::DerivedWeights => Holder::WeightResidency,
             Self::Scratch => Holder::ProcessorScratch,
             Self::History => Holder::ProcessorHistory,
             Self::Probabilities => Holder::ProcessorProbabilities,

@@ -37,6 +37,15 @@ Execution Providers (see [`RULES.md`](../../RULES.md) §2 and
    private `pkg.nxrt._private` kernels so throughput and latency match or
    exceed legacy `com.microsoft` paths.
 
+   Standalone CUDA recovers biased GELU and GEMM epilogues in
+   `pkg.nxrt._private.cuda`. The ORT plugin still uses the corresponding
+   `com.microsoft` operators inside its compile rewrite, which requires an
+   advertised descriptor and shape plan. The private operators require
+   in-memory rewrite provenance, are not advertised by the plugin, and are not
+   emitted for EPContext export. Recovered biased GELU uses the same FP32
+   operations as standalone CUDA `Add` and `Gelu`; directly dispatched contrib
+   GELU retains its existing arithmetic.
+
 4. **Phased retirement of legacy EP-side `com.microsoft` kernels.**
    Existing EP kernels for non-trivial contrib ops (`MatMulNBits`,
    `GroupQueryAttention`, `PagedAttention`, `QMoE`, `SkipLayerNormalization`,
@@ -68,8 +77,8 @@ when `allow_opset_bump = false`):
 | Ingress op (`com.microsoft` opset 1) | Lowered target | Required opset | Guards / exactness notes |
 | --- | --- | --- | --- |
 | `Gelu(X)` | `ai.onnx::Gelu(X, approximate="none")` | `""` @ 20 | 1-to-1 |
-| `FastGelu(X[, bias])` | `[Add(X, bias) →] ai.onnx::Gelu(·, approximate="tanh")` | `""` @ 20 | 1-to-1 for all float dtypes when `bias` absent; biased form lowers `Float32`/`Float64` only (keeps narrow FP16/BF16 intact to preserve FP32 accumulation precision) |
-| `BiasGelu(X, bias)` | `Add(X, bias) → ai.onnx::Gelu(·, approximate="none")` | `""` @ 20 | Lowers `Float32`/`Float64` only (keeps narrow FP16/BF16 intact to preserve FP32 accumulation precision); CUDA recovers FP32 single-launch `BiasGelu`/`FastGelu` via `CudaBiasGeluFusion` |
+| `FastGelu(X[, bias])` | `[Add(X, bias) →] ai.onnx::Gelu(·, approximate="tanh")` | `""` @ 20 | 1-to-1 for all float dtypes when `bias` is absent; the biased form requires matching `Float32`/`Float64` dtypes and a last-axis vector. If the widths cannot be proven equal statically, `Shape(X, start=-1)` and `Reshape` enforce equality before `Add`. |
+| `BiasGelu(X, bias)` | `Add(X, bias) → ai.onnx::Gelu(·, approximate="none")` | `""` @ 20 | Same bias geometry and dtype guard as `FastGelu`, preserving narrow FP32 intermediate precision and refusing wider ONNX broadcasting; CUDA recovers a single launch for FP32 via `CudaBiasGeluFusion` |
 | `Silu(X)` | `ai.onnx::Swish(X, alpha=1.0)` | `""` @ 24 | 1-to-1 |
 | `ScaledSiLU(X[, scale], alpha=1.0)` | `[Cast(f32) →] Mul(X, factor) [→ Cast] → Swish(·, alpha=1.0)` | `""` @ 24 | Preserves exact FP32 multiply precision before rounding `z` to `X`'s dtype for narrow FP16/BF16 inputs with FP32 scale or `alpha != 1.0`. Drift's narrow Swish executes the standard function's storage rounding at `CastLike`, `Mul`, and `Sigmoid` before the final multiply. |
 | `BiasAdd(X, bias, skip)` | `Add(Add(X, bias), skip)` | `""` @ 13 | Requires exact `[N, S, C]` / `[C]` / `[N, S, C]` geometry (`bias[0] == X[2]`, `skip.shape == X.shape`) so invalid broadcasts are not silently accepted |
@@ -90,4 +99,6 @@ legacy `-inf → 0` contract diverges from standard `ai.onnx::Swish`'s
 `-inf * 0 = NaN`), narrow FP16/BF16 fused skip/bias-GELU ops pending bit-exact
 EP recovery, and any op whose attributes/outputs/shapes fall outside the
 standard ONNX schema — are left untouched and continue to dispatch to existing
-compatibility kernels.
+compatibility kernels. On CPU, direct contrib `Gelu` and lowered standard
+`Gelu` share one execution kernel; the exact-only contrib factory remains for
+opset-pinned graphs and `optimization=none`.

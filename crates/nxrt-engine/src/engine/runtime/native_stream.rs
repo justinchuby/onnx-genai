@@ -180,8 +180,17 @@ impl Engine {
             "committed decoder streaming requires an available Native decoder participant; select the Native backend or use the declared workflow publication API"
         );
         NativeGenerationCursor::validate(&self.workflow)?;
+        // Register before prompt preparation so peers can see this request
+        // between forwards as well as during the first prefill.
+        let _primary_request = self
+            .native_session
+            .as_ref()
+            .and_then(|session| session.prefill_load.as_ref())
+            .filter(|p| p.peer_wait_us.is_some() && p.decode_guard_rows.is_empty())
+            .map(|p| p.load.primary_request());
         let mut options = request.options;
-        if self.workflow.native_component_run_count().is_some() {
+        let has_auxiliary_components = self.workflow.native_component_run_count().is_some();
+        if has_auxiliary_components {
             // The authored auxiliary producers must execute before a decoder
             // forward. A token-only prefix replay cannot supply their outputs.
             options.cold_start = true;
@@ -273,14 +282,14 @@ impl Engine {
                 &prompt,
                 chain.allocation_scope().clone(),
             )?),
-            Some((NativeSpeculationKind::Qwen4Mtp, width)) => {
+            Some((NativeSpeculationKind::GgufMtp, width)) => {
                 let runner = self
                     .proposer_pool
                     .lock()
                     .map_err(|_| anyhow::anyhow!("proposer pool lock poisoned"))?
                     .mtp()
-                    .context("Native Qwen4 MTP streaming request has no loaded MTP sidecar in proposer pool")?;
-                Some(crate::native_speculative::NativeSpeculativeExecution::qwen4_mtp(runner, width))
+                    .context("Native GGUF MTP streaming request has no loaded MTP sidecar in proposer pool")?;
+                Some(crate::native_speculative::NativeSpeculativeExecution::gguf_mtp(runner, width))
             }
             Some((NativeSpeculationKind::DFlash2, width)) => {
                 let runner = self
@@ -319,7 +328,7 @@ impl Engine {
             None => None,
         };
         if let Some(explicit_mode) = options.speculative_mode.as_ref() {
-            let trunk_supports_mtp = self.trunk_supports_qwen4_mtp();
+            let trunk_supports_mtp = self.trunk_supports_gguf_mtp();
             let trunk_supports_dflash2 = self.trunk_supports_dflash2();
             self.proposer_pool
                 .lock()
@@ -340,14 +349,16 @@ impl Engine {
             || matches!(
                 plan.as_ref().map(|p| p.kind),
                 Some(
-                    NativeSpeculationKind::Qwen4Mtp
+                    NativeSpeculationKind::GgufMtp
                         | NativeSpeculationKind::DFlash2
                         | NativeSpeculationKind::Dmtp
                         | NativeSpeculationKind::GgufEagle3
                 )
             );
-        let admit_needs_reset = options.cold_start
-            || (force_fresh_prefill && matches!(target, NativeSessionTarget::Conversation(_)));
+        // A standalone anonymous request may discard its prior cache, as in
+        // buffered generation. Conversations and auxiliary state cannot.
+        let admit_needs_reset = force_fresh_prefill
+            && (has_auxiliary_components || matches!(target, NativeSessionTarget::Conversation(_)));
         let admitted_turn = if admit_needs_reset {
             NativeDecoderTurnParticipant::admit_reset(self, target, &prompt)
         } else {
@@ -506,7 +517,7 @@ impl Engine {
                     && let Ok(mut pool) = self.proposer_pool.lock()
                 {
                     let strategy = match p.kind {
-                        NativeSpeculationKind::Qwen4Mtp => "mtp",
+                        NativeSpeculationKind::GgufMtp => "mtp",
                         NativeSpeculationKind::DFlash2 => "dflash2",
                         NativeSpeculationKind::Dmtp => "dmtp",
                         NativeSpeculationKind::GgufEagle3 => "eagle3",
@@ -860,6 +871,64 @@ mod tests {
     }
 
     #[test]
+    fn anonymous_cold_stream_abort_discards_only_the_request_cache() -> anyhow::Result<()> {
+        for preceding_stream in [false, true] {
+            let mut engine = engine()?;
+            let warm = request(vec![4], 1, true);
+            if preceding_stream {
+                engine.generate_committed_stream_with_tool_policy_callbacks(
+                    None,
+                    warm,
+                    ToolCallPolicy::Disabled,
+                    StreamingGenerationControl::new(),
+                    None,
+                    Some(&mut |_| Ok(())),
+                )?;
+            } else {
+                engine.generate(warm)?;
+            }
+            assert!(engine.native_active_session.is_some());
+            assert!(engine.native_session.as_ref().unwrap().current_len() > 0);
+
+            let cold = request(vec![5, 4], 2, true);
+            let control = crate::GenerationControl::new()
+                .with_checkpoint(|boundary| {
+                    if boundary == GenerationBoundary::AfterLoopSetup {
+                        anyhow::bail!("anonymous cold setup fault");
+                    }
+                    Ok(())
+                })
+                .into_streaming()?;
+            let error = engine
+                .generate_committed_stream_with_tool_policy_callbacks(
+                    None,
+                    cold.clone(),
+                    ToolCallPolicy::Disabled,
+                    control,
+                    None,
+                    Some(&mut |_| panic!("setup fault must precede token publication")),
+                )
+                .expect_err("the injected setup fault must abort the anonymous request");
+            assert!(format!("{error:#}").contains("anonymous cold setup fault"));
+            assert!(engine.native_active_session.is_none());
+            assert_eq!(engine.native_session.as_ref().unwrap().current_len(), 0);
+
+            let expected = self::engine()?.generate(cold.clone())?;
+            let actual = engine.generate_committed_stream_with_tool_policy_callbacks(
+                None,
+                cold,
+                ToolCallPolicy::Disabled,
+                StreamingGenerationControl::new(),
+                None,
+                Some(&mut |_| Ok(())),
+            )?;
+            assert_eq!(actual.token_ids, expected.token_ids);
+            assert_eq!(actual.prefix_cache_hit_len, 0);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn cold_stream_setup_abort_restores_named_session_before_native_forward() -> anyhow::Result<()>
     {
         for cancellation in [false, true] {
@@ -924,6 +993,43 @@ mod tests {
             assert_eq!(resumed.token_ids, expected.token_ids);
             same_physical_state(&mut engine, &mut reference)?;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn committed_stream_reuses_empty_publication_storage_after_encoding_error() -> anyhow::Result<()>
+    {
+        let mut engine = engine()?;
+        let generate = |engine: &mut Engine| {
+            engine.generate_committed_stream_with_tool_policy_callbacks(
+                None,
+                request(vec![4], 3, true),
+                ToolCallPolicy::Disabled,
+                StreamingGenerationControl::new(),
+                None,
+                None,
+            )
+        };
+        let first = generate(&mut engine)?;
+        let storage = engine.consume_committed_workflow_publications(|batch| {
+            assert_eq!(batch.len(), first.token_ids.len());
+            batch.as_ptr()
+        });
+        assert!(engine.consume_committed_workflow_publications(<[_]>::is_empty));
+        let second = generate(&mut engine)?;
+        assert_eq!(first.token_ids, second.token_ids);
+        let failed = engine.consume_committed_workflow_publications(|batch| {
+            assert_eq!(batch.len(), second.token_ids.len());
+            assert_eq!(storage, batch.as_ptr());
+            Err::<(), _>("encoding failed")
+        });
+        assert_eq!(failed, Err("encoding failed"));
+        assert!(engine.consume_committed_workflow_publications(<[_]>::is_empty));
+        generate(&mut engine)?;
+        let owned = engine.take_committed_workflow_publications();
+        assert_eq!(storage, owned.as_ptr());
+        assert_eq!(owned.len(), first.token_ids.len());
+        assert!(engine.take_committed_workflow_publications().is_empty());
         Ok(())
     }
 

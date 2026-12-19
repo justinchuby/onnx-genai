@@ -832,6 +832,7 @@ async fn prepare_chat_input(
         let (before, after) = render_verified_image_chunks(request, &context).map_err(|e| {
             ApiError::invalid_request(format!("model image template contract: {e:#}"))
         })?;
+        let after = contract.suffix_with_end_marker(&after);
         let mut ids = handle
             .tokenizer
             .encode_with_options(
@@ -859,24 +860,23 @@ async fn prepare_chat_input(
                     ))
                 })?,
         );
-        let positions = ids
-            .len()
-            .checked_add(contract.feature_positions)
-            .ok_or_else(|| {
-                ApiError::invalid_request("image-expanded prompt position count overflow")
-            })?;
         let maximum = nxrt_engine::multimodal::expansion_token_budget(
             handle.model_max_context,
             media_reservation,
         )
         .map_err(|e| ApiError::invalid_request(format!("image context admission: {e:#}")))?;
-        if positions > maximum {
+        let minimum_positions = ids
+            .len()
+            .checked_add(contract.fixed_feature_positions().unwrap_or(0))
+            .context("image-expanded prompt position count overflow")
+            .map_err(|e| ApiError::invalid_request(e.to_string()))?;
+        if minimum_positions > maximum {
             return Err(ApiError::invalid_request(format!(
-                "structured image prompt executes {positions} positions, above its {maximum}-position prompt budget; shorten the text or output budget"
+                "structured image prompt needs at least {minimum_positions} positions, above its {maximum}-position prompt budget; shorten the text or output budget",
             )));
         }
         let textual_prefill = format!("{before}{after}");
-        let mut prepared = prepare_generate_request_with_prompt(
+        let prepared = prepare_generate_request_with_prompt(
             request,
             &handle.tokenizer,
             &context,
@@ -888,7 +888,6 @@ async fn prepare_chat_input(
         .map_err(|e| {
             ApiError::invalid_request(format!("prepare actual structured image chunks: {e:#}"))
         })?;
-        prepared.prompt_tokens = positions;
         (prepared, Some(insertion))
     } else {
         (
@@ -1851,7 +1850,7 @@ async fn preprocess_chat_images(
     let images = crate::media_input::fetch_images(image_urls)
         .await
         .map_err(|err| ApiError::invalid_request(format!("invalid image input: {err:#}")))?;
-    if spec.structured_span().is_some() {
+    if let Some(contract) = spec.structured_span() {
         let insertion = insertion.ok_or_else(|| {
             ApiError::invalid_request(
                 "prepared image input lost its verified structured template boundary",
@@ -1866,6 +1865,21 @@ async fn preprocess_chat_images(
                 "structured paired image workflow accepts exactly one image per request",
             ));
         }
+        let features = contract
+            .feature_positions_for(&image)
+            .map_err(|e| ApiError::invalid_request(format!("resolve image feature grid: {e:#}")))?;
+        let positions = prepared
+            .prompt_tokens
+            .checked_add(features)
+            .ok_or_else(|| {
+                ApiError::invalid_request("image-expanded prompt position count overflow")
+            })?;
+        if positions > max_prompt_tokens {
+            return Err(ApiError::invalid_request(format!(
+                "structured image prompt needs {positions} positions including {features} image features, above its {max_prompt_tokens}-position budget; shorten the text or output budget, or use a smaller image"
+            )));
+        }
+        prepared.prompt_tokens = positions;
         return MultimodalInput::from_structured_image(spec, image, insertion)
             .map_err(|e| ApiError::invalid_request(format!("bind structured image span: {e:#}")));
     }
@@ -5423,8 +5437,9 @@ mod measured_tool_delivery_tests {
 fn fresh_media_boundary() -> anyhow::Result<String> {
     let mut bytes = [0u8; 16];
     getrandom::fill(&mut bytes).map_err(|e|anyhow::anyhow!("cannot obtain unpredictable media-boundary entropy: {e}; restore OS randomness before rendering media"))?;
+    // Let templates recognize media while still proving the span's origin.
     Ok(format!(
-        "NXRT_MEDIA_{}",
+        "<__media_nxrt_{}__>",
         bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()
     ))
 }
@@ -5494,6 +5509,37 @@ mod structured_media_span_tests {
             verified_media_chunks(&a, &first, &format!("changed{probe}suffix"), &probe).is_err()
         );
     }
+
+    #[test]
+    fn structured_media_probe_uses_the_template_visible_marker_syntax() {
+        let request: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model":"paired",
+            "messages":[{"role":"user","content":[
+                {"type":"text","text":"caption"},
+                {"type":"image_url","image_url":{"url":"data:image/png;base64,AA=="}}
+            ]}]
+        }))
+        .unwrap();
+        let template = ChatTemplate::builtin_default().with_source_override(
+            "{% set parts = messages[0].content.split('<__media_') %}\
+             {% if parts|length == 2 and parts[1].endswith('__>') %}\
+             [INST]<__media_{{ parts[1] }}{{ parts[0] }}[/INST]\
+             {% else %}{{ messages[0].content }}{% endif %}",
+        );
+        let context = PromptContext {
+            processor_validation: ProcessorValidation::Standalone,
+            reasoning_defaults: None,
+            chat_template: Some(&template),
+            response_template: None,
+            tool_protocol: None,
+            image_placeholder: None,
+            generation_defaults: None,
+            default_reasoning_effort: None,
+        };
+        let (before, after) = render_verified_image_chunks(&request, &context).unwrap();
+        assert_eq!(before, "[INST]");
+        assert_eq!(after, "caption[/INST]");
+    }
 }
 
 fn render_verified_image_chunks(
@@ -5527,7 +5573,7 @@ pub(super) struct MediaPromptPreview {
     prompt: String,
     media_spans: Vec<MediaPromptSpan>,
     text_tokens: usize,
-    prompt_positions: usize,
+    prompt_positions: Option<usize>,
 }
 #[derive(serde::Serialize)]
 struct MediaPromptSpan {
@@ -5536,7 +5582,7 @@ struct MediaPromptSpan {
     byte_offset: usize,
     marker_bytes: usize,
     token_boundary: usize,
-    feature_positions: usize,
+    feature_positions: Option<usize>,
 }
 pub(super) fn render_model_media_preview(
     request: &ChatCompletionRequest,
@@ -5567,6 +5613,7 @@ pub(super) fn render_model_media_preview(
         default_reasoning_effort,
     };
     let (before, after) = render_verified_image_chunks(request, &context)?;
+    let after = contract.suffix_with_end_marker(&after);
     let prefix = handle.tokenizer.encode_with_options(
         &before,
         nxrt_model_io::TokenizationOptions {
@@ -5585,9 +5632,15 @@ pub(super) fn render_model_media_preview(
         .len()
         .checked_add(suffix.len())
         .context("preview text token count overflow")?;
-    let prompt_positions = text_tokens
-        .checked_add(contract.feature_positions)
-        .context("preview expanded image position count overflow")?;
+    // Template previews never retrieve external media.
+    let feature_positions = contract.fixed_feature_positions();
+    let prompt_positions = feature_positions
+        .map(|count| {
+            text_tokens
+                .checked_add(count)
+                .context("preview expanded image position count overflow")
+        })
+        .transpose()?;
     Ok(Some(MediaPromptPreview {
         prompt: format!("{before}{MEDIA_PREVIEW_MARKER}{after}"),
         media_spans: vec![MediaPromptSpan {
@@ -5596,7 +5649,7 @@ pub(super) fn render_model_media_preview(
             byte_offset: before.len(),
             marker_bytes: MEDIA_PREVIEW_MARKER.len(),
             token_boundary: prefix.len(),
-            feature_positions: contract.feature_positions,
+            feature_positions,
         }],
         text_tokens,
         prompt_positions,

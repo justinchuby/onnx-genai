@@ -1,12 +1,60 @@
-//! Opset version conversion with composable per-operator adapters (ONNX_RS §10).
+//! Transactional ONNX opset conversion (ONNX_RS §10).
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 
-use nxrt_ir::{Attribute, DataType, Dim, Graph, Node, NodeId};
+use nxrt_ir::onnx::attribute_proto::AttributeType;
+use nxrt_ir::{Attribute, Graph, GraphAttribute, ModelFunctionKey, Node, NodeId};
 
 use crate::{Model, SchemaRegistry};
 
+mod adapters;
+#[cfg(test)]
+mod production_tests;
+mod revisions;
+
 type AdapterKey = (String, String, u32);
+type ModelCandidate = (
+    Option<Graph>,
+    Option<Vec<nxrt_ir::onnx::TrainingInfoProto>>,
+    ConvertReport,
+);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScopeKind {
+    Model,
+    Graph,
+    Function,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ScopeStep {
+    Subgraph(NodeId, GraphAttribute),
+    Function(ModelFunctionKey),
+    Training,
+}
+
+#[derive(Clone)]
+struct ConversionScope {
+    label: String,
+    steps: Vec<ScopeStep>,
+}
+
+impl ConversionScope {
+    fn child(&self, label: String, step: ScopeStep) -> Self {
+        let mut steps = self.steps.clone();
+        steps.push(step);
+        Self { label, steps }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct VersionRange {
+    source: u32,
+    target: u32,
+}
+
+/// Latest standard ONNX opset understood by the converter and native importers.
+pub const TARGET_OPSET: u32 = revisions::MAX_OPSET;
 
 /// Converts one operator from a source schema version to a target version.
 pub trait OpAdapter: Send + Sync {
@@ -18,6 +66,16 @@ pub trait OpAdapter: Send + Sync {
 
     /// Adapt `node`, optionally mutating it through `graph`.
     fn adapt(&self, node: &Node, graph: &mut Graph) -> Result<AdaptResult, ConvertError>;
+
+    /// Adapt for the final graph opset, which may admit newer replacement helpers.
+    fn adapt_for_target(
+        &self,
+        node: &Node,
+        graph: &mut Graph,
+        _target: u32,
+    ) -> Result<AdaptResult, ConvertError> {
+        self.adapt(node, graph)
+    }
 }
 
 /// Result of applying one [`OpAdapter`].
@@ -42,6 +100,39 @@ pub struct IncompatibleOp {
     pub source_version: u32,
     pub target_version: u32,
     pub reason: String,
+    /// Model, function, or nested graph attribute containing the rejected node.
+    pub scope: String,
+}
+
+/// A node rewritten, introduced, or relabelled in a specific lexical scope.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChangedNode {
+    pub scope: String,
+    pub node_id: NodeId,
+    pub domain: String,
+    pub op_type: String,
+    /// Effective standard source version for an existing node; `None` for a
+    /// helper introduced by an adapter.
+    pub source_version: Option<u32>,
+    scope_steps: Vec<ScopeStep>,
+}
+
+impl ChangedNode {
+    /// Resolve the exact lexical scope, rather than its non-unique diagnostic label.
+    /// Training graphs belong to the model protobuf and cannot be resolved from its main graph.
+    pub fn resolve_scope<'a>(&self, root: &'a Graph) -> Option<&'a Graph> {
+        let mut scope = root;
+        for step in &self.scope_steps {
+            scope = match step {
+                ScopeStep::Subgraph(owner, key) => scope
+                    .subgraph(*owner, key)
+                    .or_else(|| inline_subgraph(scope.try_node(*owner)?, key))?,
+                ScopeStep::Function(key) => &scope.model_functions.get(key)?.body,
+                ScopeStep::Training => return None,
+            };
+        }
+        Some(scope)
+    }
 }
 
 /// Summary of a conversion attempt.
@@ -58,6 +149,10 @@ pub struct ConvertReport {
     pub ops_decomposed: usize,
     /// Nodes that could not be converted.
     pub ops_rejected: usize,
+    /// Nested scopes whose declared default-domain import was upgraded.
+    pub scopes_upgraded: usize,
+    /// Nodes whose effective standard version changed or which an adapter introduced.
+    pub changed_nodes: Vec<ChangedNode>,
     /// Details for rejected nodes.
     pub ops_incompatible: Vec<IncompatibleOp>,
     /// Human-readable conversion diagnostics.
@@ -66,13 +161,39 @@ pub struct ConvertReport {
     pub target_opset: u32,
 }
 
+impl ConvertReport {
+    /// Whether conversion was applied without a rejected node.
+    pub fn is_success(&self) -> bool {
+        self.ops_rejected == 0
+    }
+
+    /// Actionable diagnostics for each rejected node, including its lexical scope.
+    pub fn diagnostics(&self) -> String {
+        self.messages.join("\n")
+    }
+}
+
 /// Failure to execute a version conversion.
 #[derive(Debug, thiserror::Error)]
 pub enum ConvertError {
-    #[error("model has no default-domain opset import")]
+    #[error(
+        "model has no default-domain opset import; declare ai.onnx (or the empty domain) before converting"
+    )]
     MissingDefaultOpset,
-    #[error("opset downgrade from {source_version} to {target} is not supported")]
+    #[error(
+        "opset downgrade from {source_version} to {target} is not supported; retain the source opset or use an explicit downgrade tool"
+    )]
     DowngradeUnsupported { source_version: u32, target: u32 },
+    #[error("invalid target opset {target}; supply a standard ONNX opset from 1 through {maximum}")]
+    InvalidTargetOpset { target: u32, maximum: u32 },
+    #[error(
+        "invalid opset import {version} for domain {domain:?} in {scope}; declare a positive version representable as u32"
+    )]
+    InvalidOpset {
+        scope: String,
+        domain: String,
+        version: u64,
+    },
     #[error(
         "invalid adapter for {domain}::{op_type}: target version {target} must exceed source version {source_version}"
     )]
@@ -86,6 +207,16 @@ pub enum ConvertError {
     Adapter { node: String, message: String },
     #[error("adapter for node '{node}' returned an empty decomposition")]
     EmptyDecomposition { node: String },
+    #[error(
+        "converted graph is structurally invalid in {scope}: {message}; correct the source graph or adapter"
+    )]
+    Graph { scope: String, message: String },
+    #[error(
+        "converted model could not be serialized: {0}; correct the incompatible node or scope before exporting"
+    )]
+    Serialization(#[from] nxrt_loader::LoaderError),
+    #[error("{diagnostics}")]
+    Rejected { diagnostics: String },
 }
 
 /// Registry and executor for opset conversion adapters.
@@ -98,16 +229,14 @@ impl VersionConverter {
     /// Create a converter with the built-in adapters.
     pub fn new() -> Self {
         let mut converter = Self::empty();
-        converter.register(ReshapeAllowZeroAdapter::new(5));
-        converter.register(ReshapeAllowZeroAdapter::new(13));
-        converter.register(Softmax12To13Adapter::new("Softmax"));
-        converter.register(Softmax12To13Adapter::new("LogSoftmax"));
+        adapters::register(&mut converter);
         converter
     }
 
     /// Create a converter without operator-specific adapters.
     ///
-    /// Schema-proven compatible bumps remain available.
+    /// Known standard revision facts and schema-proven compatible bumps remain
+    /// available.
     pub fn empty() -> Self {
         Self {
             adapters: HashMap::new(),
@@ -146,7 +275,7 @@ impl VersionConverter {
     /// Convert the default ONNX domain to `target_opset`.
     ///
     /// A node without an adapter is accepted only when the schema registry has
-    /// positive evidence that one schema covers the full conversion interval.
+    /// positive evidence or the standard revision history proves compatibility.
     /// Otherwise it is reported as incompatible and no changes are committed
     /// to `model`.
     pub fn convert(
@@ -154,52 +283,378 @@ impl VersionConverter {
         model: &mut Model,
         target_opset: u32,
     ) -> Result<ConvertReport, ConvertError> {
-        let source_opset = default_opset(&model.graph)?;
-        if target_opset < source_opset {
-            return Err(ConvertError::DowngradeUnsupported {
-                source_version: source_opset,
-                target: target_opset,
-            });
-        }
-
-        let mut report = ConvertReport {
-            source_opset,
-            target_opset,
-            ..ConvertReport::default()
-        };
-        if source_opset == target_opset {
-            return Ok(report);
-        }
-
-        let mut graph = model.graph.clone();
-        self.convert_graph(&mut graph, source_opset, target_opset, &mut report)?;
-
-        if report.ops_rejected == 0 {
-            set_default_opset(&mut graph, target_opset);
-            model.graph = graph;
-        } else {
-            report.messages.push(format!(
-                "conversion was not applied because {} node(s) were rejected",
-                report.ops_rejected
-            ));
+        let (graph, training, report) = self.convert_model_graph(model, target_opset)?;
+        if report.is_success() {
+            if let Some(graph) = graph {
+                model.replace_converted_graph(graph)?;
+            }
+            if let Some(training) = training {
+                model.replace_training_info(training);
+            }
         }
         Ok(report)
     }
 
-    fn convert_graph(
+    /// Return an independent converted model, cloning the graph only once.
+    ///
+    /// The input is never mutated. Rejected operators return their actionable
+    /// diagnostics as an error instead of producing a partially converted copy.
+    pub fn convert_copy(&self, model: &Model, target_opset: u32) -> Result<Model, ConvertError> {
+        let (graph, training, report) = self.convert_model_graph(model, target_opset)?;
+        if !report.is_success() {
+            return Err(ConvertError::Rejected {
+                diagnostics: report.diagnostics(),
+            });
+        }
+        let mut copy = if let Some(graph) = graph {
+            let mut copy = model.clone_without_graph();
+            copy.replace_converted_graph_from(&model.graph, graph)?;
+            copy
+        } else {
+            model.clone()
+        };
+        if let Some(training) = training {
+            copy.replace_training_info(training);
+        }
+        Ok(copy)
+    }
+
+    fn convert_model_graph(
+        &self,
+        model: &Model,
+        target_opset: u32,
+    ) -> Result<ModelCandidate, ConvertError> {
+        let (graph, mut report) = self.convert_graph_candidate(&model.graph, target_opset)?;
+        let training = if let Some(source) = model.retained_proto() {
+            self.convert_training(source, target_opset, &mut report)?
+        } else {
+            None
+        };
+        if !report.is_success()
+            && !report
+                .messages
+                .iter()
+                .any(|message| message.contains("conversion was not applied"))
+        {
+            report.messages.push(format!("conversion was not applied because {} node(s) were rejected; retain the source opset or correct the listed nodes", report.ops_rejected));
+        }
+        Ok((graph, training, report))
+    }
+
+    fn convert_training(
+        &self,
+        source: &nxrt_ir::onnx::ModelProto,
+        target: u32,
+        report: &mut ConvertReport,
+    ) -> Result<Option<Vec<nxrt_ir::onnx::TrainingInfoProto>>, ConvertError> {
+        if source.training_info.is_empty() {
+            return Ok(None);
+        }
+        let mut training = source.training_info.clone();
+        for (index, info) in training.iter_mut().enumerate() {
+            for (field, graph) in [
+                ("initialization", &mut info.initialization),
+                ("algorithm", &mut info.algorithm),
+            ] {
+                let Some(raw) = graph.as_ref() else { continue };
+                if raw.node.is_empty() {
+                    continue;
+                }
+                let scope = format!("training_info[{index}].{field}");
+                let proto = nxrt_ir::onnx::ModelProto {
+                    ir_version: source.ir_version,
+                    opset_import: source.opset_import.clone(),
+                    graph: Some(raw.clone()),
+                    ..Default::default()
+                };
+                let mut temp = Model::from_proto(proto).map_err(|error| ConvertError::Graph {
+                    scope: scope.clone(),
+                    message: format!("could not load training graph for conversion: {error}"),
+                })?;
+                let (converted, nested) = self.convert_graph_candidate(&temp.graph, target)?;
+                if !nested.is_success() {
+                    for mut rejected in nested.ops_incompatible {
+                        rejected.scope = format!("{scope}/{}", rejected.scope);
+                        report.messages.push(format!(
+                            "{}/{}: {}",
+                            rejected.scope, rejected.node_name, rejected.reason
+                        ));
+                        report.ops_incompatible.push(rejected);
+                    }
+                    report.ops_rejected += nested.ops_rejected;
+                    continue;
+                }
+                if let Some(converted) = converted {
+                    temp.replace_converted_graph(converted)?;
+                    *graph = temp
+                        .to_proto()
+                        .map_err(|error| ConvertError::Graph {
+                            scope: scope.clone(),
+                            message: error.to_string(),
+                        })?
+                        .graph;
+                }
+                report.ops_converted += nested.ops_converted;
+                report.ops_unchanged += nested.ops_unchanged;
+                report.ops_decomposed += nested.ops_decomposed;
+                report.scopes_upgraded += nested.scopes_upgraded;
+                report.messages.extend(
+                    nested
+                        .messages
+                        .into_iter()
+                        .map(|message| format!("{scope}/{message}")),
+                );
+                report
+                    .changed_nodes
+                    .extend(nested.changed_nodes.into_iter().map(|mut node| {
+                        node.scope = format!("{scope}/{}", node.scope);
+                        node.scope_steps.insert(0, ScopeStep::Training);
+                        node
+                    }));
+            }
+        }
+        Ok(Some(training))
+    }
+
+    /// Convert a runtime graph without requiring an owned model or protobuf.
+    ///
+    /// The graph is replaced only when every standard-domain node and lexical
+    /// scope can be converted. Nonstandard domains retain their own imports.
+    pub fn convert_graph(
         &self,
         graph: &mut Graph,
-        source_opset: u32,
         target_opset: u32,
+    ) -> Result<ConvertReport, ConvertError> {
+        let (converted, report) = self.convert_graph_candidate(graph, target_opset)?;
+        if let Some(converted) = converted {
+            *graph = converted;
+        }
+        Ok(report)
+    }
+
+    /// Convert into an independent candidate, leaving `graph` untouched.
+    ///
+    /// Returns `None` when conversion is unnecessary or rejected; rejected
+    /// operators are described in the report. The caller owns the original
+    /// graph and can use it as the fallback while checking the candidate.
+    pub fn convert_graph_candidate(
+        &self,
+        graph: &Graph,
+        target_opset: u32,
+    ) -> Result<(Option<Graph>, ConvertReport), ConvertError> {
+        if !(1..=TARGET_OPSET).contains(&target_opset) {
+            return Err(ConvertError::InvalidTargetOpset {
+                target: target_opset,
+                maximum: TARGET_OPSET,
+            });
+        }
+        let source = scope_opset(graph, "model")?.ok_or(ConvertError::MissingDefaultOpset)?;
+        if target_opset < source {
+            return Err(ConvertError::DowngradeUnsupported {
+                source_version: source,
+                target: target_opset,
+            });
+        }
+        let mut report = ConvertReport {
+            source_opset: source,
+            target_opset,
+            ..ConvertReport::default()
+        };
+        if source == target_opset && !needs_conversion(graph, target_opset) {
+            return Ok((None, report));
+        }
+        let mut converted = graph.clone();
+        index_inline_subgraphs(&mut converted);
+        validate_graph(&converted, "model")?;
+        infer_scope(&mut converted, graph, "model", &mut report);
+        self.convert_scope(
+            &mut converted,
+            Some(source),
+            target_opset,
+            &ConversionScope {
+                label: "model".into(),
+                steps: Vec::new(),
+            },
+            ScopeKind::Model,
+            &mut report,
+        )?;
+        if !report.is_success() {
+            report.messages.push(format!("conversion was not applied because {} node(s) were rejected; retain the source opset or correct the listed nodes", report.ops_rejected));
+            return Ok((None, report));
+        }
+        set_default_opset(&mut converted, target_opset);
+        validate_graph(&converted, "model")?;
+        Ok((Some(converted), report))
+    }
+
+    fn convert_scope(
+        &self,
+        graph: &mut Graph,
+        inherited: Option<u32>,
+        target: u32,
+        scope: &ConversionScope,
+        kind: ScopeKind,
         report: &mut ConvertReport,
     ) -> Result<(), ConvertError> {
-        let node_ids = graph.nodes().keys().collect::<Vec<_>>();
-        for node_id in node_ids {
-            self.convert_subgraphs(graph, node_id, source_opset, target_opset, report)?;
-
-            let node = graph.node(node_id).clone();
+        let label = scope.label.as_str();
+        let declared = scope_opset(graph, label)?;
+        let source = declared.or(inherited);
+        if kind == ScopeKind::Function
+            && declared.is_none()
+            && graph
+                .nodes()
+                .values()
+                .any(|node| is_default_domain(node.domain()))
+        {
+            return Err(ConvertError::Graph { scope: label.into(), message: "function body uses standard operators but declares no ai.onnx opset; add a default-domain import to the FunctionProto".into() });
+        }
+        if let Some(declared) = declared
+            && declared > target
+        {
+            if kind == ScopeKind::Model {
+                return Err(ConvertError::DowngradeUnsupported {
+                    source_version: declared,
+                    target,
+                });
+            }
+            return Err(ConvertError::Graph {
+                scope: label.into(),
+                message: format!(
+                    "scope imports opset {declared}, above target {target}; retain that scope's opset or choose a higher target"
+                ),
+            });
+        }
+        let ids = graph.nodes().keys().collect::<Vec<_>>();
+        for id in ids {
+            let node = graph.node(id).clone();
+            self.convert_subgraphs(graph, id, source, target, scope, report)?;
             if is_default_domain(node.domain()) {
-                self.convert_node(graph, node_id, source_opset, target_opset, report)?;
+                let effective = if let Some(version) = node.version {
+                    let Some(local) = node.local_opset() else {
+                        reject(
+                            report,
+                            &node,
+                            source.unwrap_or(0),
+                            target,
+                            label,
+                            format!(
+                                "invalid node-local opset {version}; remove it or declare a positive version"
+                            ),
+                        );
+                        continue;
+                    };
+                    if local > u64::from(target) {
+                        reject(
+                            report,
+                            &node,
+                            source.unwrap_or(0),
+                            target,
+                            label,
+                            format!(
+                                "node-local opset {local} exceeds target {target}; retain the node's opset or use a higher target"
+                            ),
+                        );
+                        continue;
+                    }
+                    u32::try_from(local).map_err(|_| ConvertError::InvalidOpset {
+                        scope: label.into(),
+                        domain: node.domain().into(),
+                        version: local,
+                    })?
+                } else {
+                    let Some(source) = source else {
+                        reject(report, &node, 0, target, label, "standard node has no default-domain opset import; declare ai.onnx (or the empty domain)".into());
+                        continue;
+                    };
+                    source
+                };
+                self.convert_node(
+                    graph,
+                    id,
+                    VersionRange {
+                        source: effective,
+                        target,
+                    },
+                    scope,
+                    report,
+                    true,
+                )?;
+            }
+        }
+        let mut keys = graph.model_functions.keys().cloned().collect::<Vec<_>>();
+        keys.sort();
+        for key in keys {
+            let function_scope = scope.child(
+                format!(
+                    "{label}/function {}::{} [{}]",
+                    key.domain, key.name, key.overload
+                ),
+                ScopeStep::Function(key.clone()),
+            );
+            let Some(function) = graph.model_functions.get_mut(&key) else {
+                continue;
+            };
+            let source = scope_opset(&function.body, &function_scope.label)?;
+            // These protobuf defaults are bound after conversion, outside the body walk.
+            if let Some(source) = source.filter(|&source| source < target)
+                && let Some(default) = function.declaration.attribute_proto.iter().find(|default| {
+                    matches!(
+                        AttributeType::try_from(default.r#type),
+                        Ok(AttributeType::Graph | AttributeType::Graphs)
+                    )
+                })
+            {
+                return Err(ConvertError::Rejected {
+                    diagnostics: format!(
+                        "{}: graph-valued default attribute {:?} cannot be converted from standard opset {source} to {target}; retain the source opset or rewrite the function so it no longer relies on this graph default",
+                        function_scope.label, default.name
+                    ),
+                });
+            }
+            self.convert_scope(
+                &mut function.body,
+                source,
+                target,
+                &function_scope,
+                ScopeKind::Function,
+                report,
+            )?;
+            if report.is_success() && source.is_some() {
+                if source != Some(target) {
+                    report.scopes_upgraded += 1;
+                }
+                for import in &mut function.declaration.opset_import {
+                    if is_default_domain(&import.domain) {
+                        import.version = i64::from(target);
+                    }
+                }
+                if !function
+                    .declaration
+                    .opset_import
+                    .iter()
+                    .any(|i| is_default_domain(&i.domain))
+                {
+                    function
+                        .declaration
+                        .opset_import
+                        .push(nxrt_ir::onnx::OperatorSetIdProto {
+                            domain: String::new(),
+                            version: i64::from(target),
+                        });
+                }
+            }
+        }
+        if declared.is_some() && declared != Some(target) && report.is_success() {
+            if kind != ScopeKind::Model {
+                report.scopes_upgraded += 1;
+            }
+            set_default_opset(graph, target);
+        }
+        if kind == ScopeKind::Function && report.is_success() && !graph.initializers().is_empty() {
+            if target >= 11 {
+                function_initializers(graph, label)?;
+            } else {
+                return Err(ConvertError::Graph { scope: label.into(), message: "a legacy adapter introduced an initializer, but FunctionProto cannot contain initializers; target opset 11 or newer so it can become a Constant node".into() });
             }
         }
         Ok(())
@@ -209,49 +664,66 @@ impl VersionConverter {
         &self,
         graph: &mut Graph,
         node_id: NodeId,
-        source_opset: u32,
-        target_opset: u32,
+        inherited: Option<u32>,
+        target: u32,
+        scope: &ConversionScope,
         report: &mut ConvertReport,
     ) -> Result<(), ConvertError> {
-        let attribute_names = graph
-            .node(node_id)
-            .attributes
+        let node = graph.node(node_id).clone();
+        let mut keys = graph
+            .subgraphs()
             .keys()
-            .cloned()
-            .collect::<Vec<_>>();
-
-        for attribute_name in attribute_names {
-            let converted = {
-                let mut node = graph.node_mut(node_id);
-                let Some(attribute) = node.attributes_mut().get_mut(&attribute_name) else {
-                    continue;
-                };
-                match attribute {
-                    Attribute::Graph(subgraph) => {
-                        self.convert_graph(subgraph, source_opset, target_opset, report)?;
-                        vec![(
-                            nxrt_ir::GraphAttribute::single(attribute_name.clone()),
-                            (**subgraph).clone(),
-                        )]
-                    }
-                    Attribute::Graphs(subgraphs) => {
-                        let mut converted = Vec::with_capacity(subgraphs.len());
-                        for (index, subgraph) in subgraphs.iter_mut().enumerate() {
-                            self.convert_graph(subgraph, source_opset, target_opset, report)?;
-                            converted.push((
-                                nxrt_ir::GraphAttribute::element(attribute_name.clone(), index),
-                                subgraph.clone(),
-                            ));
-                        }
-                        converted
-                    }
-                    _ => continue,
+            .filter(|(id, _)| *id == node_id)
+            .map(|(_, key)| key.clone())
+            .collect::<BTreeSet<_>>();
+        for (name, attr) in &node.attributes {
+            match attr {
+                Attribute::Graph(_) => {
+                    keys.insert(GraphAttribute::single(name));
                 }
-            };
-
-            for (key, subgraph) in converted {
-                graph.set_subgraph(node_id, key, subgraph);
+                Attribute::Graphs(bodies) => {
+                    for index in 0..bodies.len() {
+                        keys.insert(GraphAttribute::element(name, index));
+                    }
+                }
+                _ => {}
             }
+        }
+        for key in keys {
+            let inline = inline_subgraph(&node, &key);
+            let indexed = graph.subgraph(node_id, &key);
+            let Some(mut body) = indexed.or(inline).cloned() else {
+                continue;
+            };
+            let nested = scope.child(
+                format!(
+                    "{}/node {}/attribute {key}",
+                    scope.label,
+                    display_node(&node)
+                ),
+                ScopeStep::Subgraph(node_id, key.clone()),
+            );
+            self.convert_scope(
+                &mut body,
+                inherited,
+                target,
+                &nested,
+                ScopeKind::Graph,
+                report,
+            )?;
+            if let Some(index) = key.index {
+                if let Some(Attribute::Graphs(bodies)) =
+                    graph.node_mut(node_id).attributes_mut().get_mut(&key.name)
+                    && let Some(body_slot) = bodies.get_mut(index)
+                {
+                    *body_slot = body.clone();
+                }
+            } else if let Some(Attribute::Graph(body_slot)) =
+                graph.node_mut(node_id).attributes_mut().get_mut(&key.name)
+            {
+                **body_slot = body.clone();
+            }
+            graph.set_subgraph(node_id, key, body);
         }
         Ok(())
     }
@@ -260,96 +732,231 @@ impl VersionConverter {
         &self,
         graph: &mut Graph,
         node_id: NodeId,
-        source_opset: u32,
-        target_opset: u32,
+        range: VersionRange,
+        scope: &ConversionScope,
         report: &mut ConvertReport,
+        count: bool,
     ) -> Result<(), ConvertError> {
+        let label = scope.label.as_str();
         let original = graph.node(node_id).clone();
-        let domain = normalize_domain(original.domain());
+        let VersionRange {
+            source: source_opset,
+            target: target_opset,
+        } = range;
         let mut current = source_opset;
         let mut rewritten = false;
         let mut decomposed = false;
 
         while current < target_opset {
-            let key = (domain.to_string(), original.op_type.clone(), current);
-            let Some(adapter) = self.adapters.get(&key) else {
-                if self.schema_compatible(&original.op_type, domain, current, target_opset) {
-                    break;
+            let node = graph.node(node_id).clone();
+            if !is_default_domain(node.domain()) {
+                break;
+            }
+            let domain = normalize_domain(node.domain());
+            let key = (domain.to_string(), node.op_type.clone(), current);
+            let adapter = self.adapters.get(&key).filter(|adapter| {
+                let next = adapter.target_version();
+                if next <= current {
+                    return true;
                 }
-                reject(
-                    report,
-                    &original,
-                    source_opset,
-                    target_opset,
-                    format!(
-                        "no adapter from opset {current} to {target_opset}, and schemas do not prove compatibility"
-                    ),
-                );
-                return Ok(());
+                next <= target_opset
+            });
+            let Some(adapter) = adapter else {
+                if !known_standard(&node.op_type, current) {
+                    if let Some(first) = revisions::standard_revisions(&node.op_type)
+                        .and_then(|versions| versions.first())
+                    {
+                        reject(
+                            report,
+                            &original,
+                            source_opset,
+                            target_opset,
+                            label,
+                            format!(
+                                "{} was introduced at opset {first}, but this node resolves to {current}; declare opset {first} or newer",
+                                node.op_type
+                            ),
+                        );
+                        return Ok(());
+                    }
+                    if self.schema_compatible(&node.op_type, domain, current, target_opset) {
+                        break;
+                    }
+                    reject(
+                        report,
+                        &original,
+                        source_opset,
+                        target_opset,
+                        label,
+                        format!(
+                            "no adapter from opset {current} to {target_opset}, and schemas do not prove compatibility for {}; register an explicit adapter or retain opset {source_opset}",
+                            node.op_type
+                        ),
+                    );
+                    return Ok(());
+                }
+                let next = current + 1;
+                if revisions::standard_revisions(&node.op_type)
+                    .is_some_and(|versions| versions.contains(&next))
+                    && !revisions::compatible_revision(&node.op_type, next)
+                {
+                    reject(
+                        report,
+                        &original,
+                        source_opset,
+                        target_opset,
+                        label,
+                        format!(
+                            "{} changed semantics at opset {next} and has no adapter from {current}; retain opset {source_opset} or provide an explicit adapter",
+                            node.op_type
+                        ),
+                    );
+                    return Ok(());
+                }
+                current = next;
+                continue;
             };
-
             let next = adapter.target_version();
-            if next <= current || next > target_opset {
+            if next <= current {
                 return Err(ConvertError::InvalidAdapter {
-                    domain: domain.to_string(),
-                    op_type: original.op_type.clone(),
+                    domain: domain.into(),
+                    op_type: node.op_type.clone(),
                     source_version: current,
                     target: next,
                 });
             }
-
-            let node = graph.node(node_id).clone();
+            let before = graph.nodes().keys().collect::<HashSet<_>>();
             match adapter
-                .adapt(&node, graph)
-                .map_err(|error| ConvertError::Adapter {
-                    node: display_node(&original),
-                    message: error.to_string(),
+                .adapt_for_target(&node, graph, target_opset)
+                .map_err(|error| match error {
+                    ConvertError::Adapter { message, .. } => ConvertError::Adapter {
+                        node: format!("{label}/{}", display_node(&original)),
+                        message,
+                    },
+                    other => other,
                 })? {
                 AdaptResult::Compatible => {}
-                AdaptResult::Rewritten => rewritten = true,
+                AdaptResult::Rewritten => {
+                    rewritten = true;
+                    let inserted = graph
+                        .nodes()
+                        .keys()
+                        .filter(|id| !before.contains(id))
+                        .collect::<Vec<_>>();
+                    for id in inserted {
+                        if is_default_domain(graph.node(id).domain()) {
+                            self.convert_node(
+                                graph,
+                                id,
+                                VersionRange {
+                                    source: next,
+                                    target: target_opset,
+                                },
+                                scope,
+                                report,
+                                false,
+                            )?;
+                        } else {
+                            record_changed(graph, id, scope, None, report);
+                        }
+                    }
+                }
                 AdaptResult::Decomposed { replacement_nodes } => {
                     if replacement_nodes.is_empty() {
                         return Err(ConvertError::EmptyDecomposition {
-                            node: display_node(&original),
+                            node: format!("{label}/{}", display_node(&original)),
                         });
                     }
-                    let mut replacements = replacement_nodes.into_iter();
-                    graph.replace_node(node_id, replacements.next().expect("checked non-empty"));
-                    for replacement in replacements {
-                        graph.insert_node(replacement);
+                    validate_replacement(graph, &node, &replacement_nodes, label)?;
+                    let primary = replacement_nodes
+                        .iter()
+                        .position(|replacement| {
+                            (!node.name.is_empty() && replacement.name == node.name)
+                                || replacement.op_type == node.op_type
+                        })
+                        .unwrap_or(0);
+                    for (index, mut replacement) in replacement_nodes.into_iter().enumerate() {
+                        if is_default_domain(replacement.domain()) && replacement.version.is_none()
+                        {
+                            replacement.version = Some(i64::from(next));
+                        }
+                        if index == primary {
+                            graph.replace_node(node_id, replacement);
+                        } else {
+                            let helper_source = if is_default_domain(replacement.domain()) {
+                                let Some(source) = replacement
+                                    .local_opset()
+                                    .and_then(|opset| u32::try_from(opset).ok())
+                                    .filter(|&opset| opset <= target_opset)
+                                else {
+                                    reject(
+                                        report,
+                                        &original,
+                                        source_opset,
+                                        target_opset,
+                                        label,
+                                        format!(
+                                            "replacement helper {} requires opset {:?}; choose a target that supports the helper or retain the source opset",
+                                            replacement.op_type, replacement.version
+                                        ),
+                                    );
+                                    return Ok(());
+                                };
+                                Some(source)
+                            } else {
+                                None
+                            };
+                            let inserted = graph.insert_node(replacement);
+                            if let Some(source) = helper_source {
+                                self.convert_node(
+                                    graph,
+                                    inserted,
+                                    VersionRange {
+                                        source,
+                                        target: target_opset,
+                                    },
+                                    scope,
+                                    report,
+                                    false,
+                                )?;
+                            } else {
+                                record_changed(graph, inserted, scope, None, report);
+                            }
+                        }
                     }
                     decomposed = true;
                 }
                 AdaptResult::Incompatible { reason } => {
-                    reject(report, &original, source_opset, target_opset, reason);
+                    reject(report, &original, source_opset, target_opset, label, reason);
                     return Ok(());
                 }
             }
             current = next;
-
-            if decomposed && current < target_opset {
-                reject(
-                    report,
-                    &original,
-                    source_opset,
-                    target_opset,
-                    "adapter decomposed the node before the final target opset".to_string(),
-                );
-                return Ok(());
-            }
         }
-
-        if decomposed {
-            report.ops_decomposed += 1;
-        } else if rewritten {
-            report.ops_converted += 1;
-        } else {
-            report.ops_unchanged += 1;
+        let node = graph.node(node_id);
+        if is_default_domain(node.domain()) && node.version.is_some() {
+            graph.node_mut(node_id).set_version(None);
+        }
+        // Record the final node once; a recursive invocation owns each standard helper.
+        if !count || source_opset != target_opset {
+            record_changed(graph, node_id, scope, count.then_some(source_opset), report);
+        }
+        if count {
+            if decomposed {
+                report.ops_decomposed += 1;
+            } else if rewritten {
+                report.ops_converted += 1;
+            } else {
+                report.ops_unchanged += 1;
+            }
         }
         Ok(())
     }
 
     fn schema_compatible(&self, op_type: &str, domain: &str, source: u32, target: u32) -> bool {
+        if is_default_domain(domain) && revisions::standard_revisions(op_type).is_some() {
+            return false;
+        }
         let Some(source_schema) = self.schemas.lookup(op_type, domain, u64::from(source)) else {
             return false;
         };
@@ -384,183 +991,253 @@ impl Default for VersionConverter {
     }
 }
 
-/// Reshape opset 14 introduced `allowzero` with a default of zero. Materializing
-/// that default makes the old zero-copy semantics explicit.
-struct ReshapeAllowZeroAdapter {
-    source: u32,
-}
-
-impl ReshapeAllowZeroAdapter {
-    const fn new(source: u32) -> Self {
-        Self { source }
-    }
-}
-
-impl OpAdapter for ReshapeAllowZeroAdapter {
-    fn source(&self) -> (&str, &str, u32) {
-        ("", "Reshape", self.source)
-    }
-
-    fn target_version(&self) -> u32 {
-        14
-    }
-
-    fn adapt(&self, node: &Node, graph: &mut Graph) -> Result<AdaptResult, ConvertError> {
-        if node.attributes.contains_key("allowzero") {
-            return Ok(AdaptResult::Compatible);
-        }
-        graph
-            .node_mut(node.id())
-            .attributes_mut()
-            .insert("allowzero".to_string(), Attribute::Int(0));
-        Ok(AdaptResult::Rewritten)
-    }
-}
-
-/// Opset 13 changed Softmax and LogSoftmax from flattening at `axis` to
-/// operating on exactly one axis. This is the same Shape/Flatten/op/Reshape
-/// rewrite used by the official ONNX 12→13 adapter.
-struct Softmax12To13Adapter {
-    op_type: &'static str,
-}
-
-impl Softmax12To13Adapter {
-    const fn new(op_type: &'static str) -> Self {
-        Self { op_type }
-    }
-}
-
-impl OpAdapter for Softmax12To13Adapter {
-    fn source(&self) -> (&str, &str, u32) {
-        ("", self.op_type, 12)
-    }
-
-    fn target_version(&self) -> u32 {
-        13
-    }
-
-    fn adapt(&self, node: &Node, graph: &mut Graph) -> Result<AdaptResult, ConvertError> {
-        if node.inputs().len() != 1 || node.outputs().len() != 1 {
-            return Ok(AdaptResult::Incompatible {
-                reason: format!("{} requires exactly one input and one output", self.op_type),
-            });
-        }
-        let Some(input) = node.inputs().first().copied().flatten() else {
-            return Ok(AdaptResult::Incompatible {
-                reason: format!("{} requires one present input", self.op_type),
-            });
-        };
-        let Some(output) = node.outputs().first().copied().flatten() else {
-            return Ok(AdaptResult::Incompatible {
-                reason: format!("{} requires one output", self.op_type),
-            });
-        };
-        if !graph.value_shape_is_known(input) {
-            return Ok(AdaptResult::Incompatible {
-                reason: format!(
-                    "{} 12→13 conversion requires a known input rank",
-                    self.op_type
-                ),
-            });
-        }
-        let Some(rank) = graph.value(input).rank() else {
-            return Ok(AdaptResult::Incompatible {
-                reason: format!("{} requires a tensor input with known rank", self.op_type),
-            });
-        };
-        let Ok(rank_i64) = i64::try_from(rank) else {
-            return Ok(AdaptResult::Incompatible {
-                reason: format!(
-                    "{} input rank exceeds the supported integer range",
-                    self.op_type
-                ),
-            });
-        };
-        if rank == 0 {
-            return Ok(AdaptResult::Incompatible {
-                reason: format!("{} input must have rank at least 1", self.op_type),
-            });
-        }
-        let old_axis = node
-            .attributes
-            .get("axis")
-            .and_then(Attribute::as_int)
-            .unwrap_or(1);
-        let normalized_axis = if old_axis < 0 {
-            old_axis.checked_add(rank_i64)
-        } else {
-            Some(old_axis)
-        };
-        let Some(normalized_axis) = normalized_axis.filter(|axis| (0..rank_i64).contains(axis))
-        else {
-            return Ok(AdaptResult::Incompatible {
-                reason: format!(
-                    "{} axis {old_axis} is outside [-{rank}, {rank})",
-                    self.op_type
-                ),
-            });
-        };
-
-        if normalized_axis == rank_i64 - 1 {
-            graph
-                .node_mut(node.id())
-                .attributes_mut()
-                .insert("axis".into(), Attribute::Int(-1));
-            return Ok(AdaptResult::Rewritten);
-        }
-
-        let input_value = graph.value(input);
-        let dtype = input_value.dtype();
-        let shape_value = graph.create_value(DataType::Int64, vec![Dim::Static(rank)]);
-        let flattened = graph.create_value(dtype, Vec::new());
-        let intermediate = graph.create_value(dtype, Vec::new());
-        graph.mark_value_shape_unknown(flattened);
-        graph.mark_value_shape_unknown(intermediate);
-
-        let helper_name =
-            |suffix: &str| (!node.name.is_empty()).then(|| format!("{}_{}", node.name, suffix));
-
-        let mut shape = Node::new(NodeId(0), "Shape", vec![Some(input)], vec![shape_value]);
-        shape.name = helper_name("shape").unwrap_or_default();
-        shape.device = node.device;
-
-        let mut flatten = Node::new(NodeId(0), "Flatten", vec![Some(input)], vec![flattened]);
-        flatten.name = helper_name("flatten").unwrap_or_default();
-        flatten
-            .attributes
-            .insert("axis".into(), Attribute::Int(normalized_axis));
-        flatten.device = node.device;
-
-        let mut softmax = node.clone();
-        softmax.set_id(NodeId(0));
-        softmax.set_inputs(vec![Some(flattened)]);
-        softmax.set_outputs(vec![Some(intermediate)]);
-        softmax.attributes.insert("axis".into(), Attribute::Int(-1));
-
-        let mut reshape = Node::new(
-            NodeId(0),
-            "Reshape",
-            vec![Some(intermediate), Some(shape_value)],
-            vec![output],
-        );
-        reshape.name = helper_name("reshape").unwrap_or_default();
-        reshape.device = node.device;
-
-        Ok(AdaptResult::Decomposed {
-            replacement_nodes: vec![shape, flatten, softmax, reshape],
-        })
-    }
-}
-
-fn default_opset(graph: &Graph) -> Result<u32, ConvertError> {
+fn scope_opset(graph: &Graph, scope: &str) -> Result<Option<u32>, ConvertError> {
     graph
-        .opset_imports()
-        .get("")
-        .or_else(|| graph.opset_imports().get("ai.onnx"))
-        .copied()
-        .ok_or(ConvertError::MissingDefaultOpset)?
-        .try_into()
-        .map_err(|_| ConvertError::MissingDefaultOpset)
+        .opset_import("")
+        .map(|version| {
+            if version == 0 || version > u64::from(u32::MAX) {
+                return Err(ConvertError::InvalidOpset {
+                    scope: scope.into(),
+                    domain: "ai.onnx".into(),
+                    version,
+                });
+            }
+            u32::try_from(version).map_err(|_| ConvertError::InvalidOpset {
+                scope: scope.into(),
+                domain: "ai.onnx".into(),
+                version,
+            })
+        })
+        .transpose()
+}
+
+fn known_standard(op: &str, version: u32) -> bool {
+    revisions::standard_revisions(op)
+        .is_some_and(|versions| versions.first().is_some_and(|&first| first <= version))
+}
+
+fn inline_subgraph<'a>(node: &'a Node, key: &GraphAttribute) -> Option<&'a Graph> {
+    match (node.attr(&key.name)?, key.index) {
+        (Attribute::Graph(body), None) => Some(body),
+        (Attribute::Graphs(bodies), Some(index)) => bodies.get(index),
+        _ => None,
+    }
+}
+
+fn record_changed(
+    graph: &Graph,
+    node_id: NodeId,
+    scope: &ConversionScope,
+    source_version: Option<u32>,
+    report: &mut ConvertReport,
+) {
+    let node = graph.node(node_id);
+    report.changed_nodes.push(ChangedNode {
+        scope: scope.label.clone(),
+        node_id,
+        domain: node.domain().into(),
+        op_type: node.op_type.clone(),
+        source_version,
+        scope_steps: scope.steps.clone(),
+    });
+}
+
+fn needs_conversion(graph: &Graph, target: u32) -> bool {
+    graph.nodes().values().any(|node| {
+        is_default_domain(node.domain())
+            && node
+                .version
+                .is_some_and(|version| version != i64::from(target))
+    }) || graph.nodes().values().any(|node| {
+        node.attributes
+            .iter()
+            .any(|(name, attribute)| match attribute {
+                Attribute::Graph(body) => {
+                    graph
+                        .subgraph(node.id(), &GraphAttribute::single(name))
+                        .is_none()
+                        && (body
+                            .opset_import("")
+                            .is_some_and(|version| version != u64::from(target))
+                            || needs_conversion(body, target))
+                }
+                Attribute::Graphs(bodies) => bodies.iter().enumerate().any(|(index, body)| {
+                    graph
+                        .subgraph(node.id(), &GraphAttribute::element(name, index))
+                        .is_none()
+                        && (body
+                            .opset_import("")
+                            .is_some_and(|version| version != u64::from(target))
+                            || needs_conversion(body, target))
+                }),
+                _ => false,
+            })
+    }) || graph.subgraphs().values().any(|body| {
+        body.opset_import("")
+            .is_some_and(|version| version != u64::from(target))
+            || needs_conversion(body, target)
+    }) || graph.model_functions.values().any(|function| {
+        function.body.opset_import("").is_none()
+            && function
+                .body
+                .nodes()
+                .values()
+                .any(|node| is_default_domain(node.domain()))
+            || function
+                .body
+                .opset_import("")
+                .is_some_and(|version| version != u64::from(target))
+            || needs_conversion(&function.body, target)
+    })
+}
+
+fn index_inline_subgraphs(graph: &mut Graph) {
+    let ids = graph.nodes().keys().collect::<Vec<_>>();
+    for id in ids {
+        let node = graph.node(id).clone();
+        for (name, attribute) in &node.attributes {
+            match attribute {
+                Attribute::Graph(body) => {
+                    let key = GraphAttribute::single(name);
+                    if graph.subgraph(id, &key).is_none() {
+                        graph.set_subgraph(id, key.clone(), body.as_ref().clone());
+                    }
+                }
+                Attribute::Graphs(bodies) => {
+                    for (index, body) in bodies.iter().enumerate() {
+                        let key = GraphAttribute::element(name, index);
+                        if graph.subgraph(id, &key).is_none() {
+                            graph.set_subgraph(id, key.clone(), body.clone());
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let keys = graph.subgraphs().keys().cloned().collect::<Vec<_>>();
+    for (owner, key) in keys {
+        if let Some(body) = graph.subgraph_mut(owner, &key) {
+            index_inline_subgraphs(body);
+        }
+    }
+    for function in graph.model_functions.values_mut() {
+        index_inline_subgraphs(&mut function.body);
+    }
+}
+
+fn infer_scope(graph: &mut Graph, source: &Graph, scope: &str, report: &mut ConvertReport) {
+    let registry = nxrt_shape_inference::InferenceRegistry::default_registry();
+    if let Err(error) = registry.infer_graph(
+        graph,
+        &graph.opset_imports().clone(),
+        nxrt_shape_inference::MergePolicy::Permissive,
+    ) {
+        // Inference can write partial facts before failing. Rebuild only on error.
+        *graph = source.clone();
+        index_inline_subgraphs(graph);
+        report.messages.push(format!("{scope}: shape inference was skipped before conversion: {error}; annotate the affected types and shapes if an adapter needs them"));
+    }
+    for (key, function) in &mut graph.model_functions {
+        infer_scope(
+            &mut function.body,
+            &source.model_functions[key].body,
+            &format!(
+                "{scope}/function {}::{} [{}]",
+                key.domain, key.name, key.overload
+            ),
+            report,
+        );
+    }
+}
+
+fn validate_graph(graph: &Graph, scope: &str) -> Result<(), ConvertError> {
+    graph.validate().map_err(|errors| ConvertError::Graph {
+        scope: scope.into(),
+        message: errors
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("; "),
+    })?;
+    for (key, function) in &graph.model_functions {
+        validate_graph(
+            &function.body,
+            &format!(
+                "{scope}/function {}::{} [{}]",
+                key.domain, key.name, key.overload
+            ),
+        )?;
+    }
+    Ok(())
+}
+
+fn validate_replacement(
+    graph: &Graph,
+    original: &Node,
+    replacements: &[Node],
+    scope: &str,
+) -> Result<(), ConvertError> {
+    let mut outputs = HashSet::new();
+    for replacement in replacements {
+        for value in replacement
+            .input_values()
+            .chain(replacement.output_values())
+        {
+            if graph.try_value(value).is_none() {
+                return Err(ConvertError::Graph {
+                    scope: scope.into(),
+                    message: format!(
+                        "adapter for {} references dangling value {value:?}",
+                        display_node(original)
+                    ),
+                });
+            }
+        }
+        for value in replacement.output_values() {
+            if !outputs.insert(value)
+                || graph
+                    .value(value)
+                    .producer()
+                    .is_some_and(|producer| producer != original.id())
+            {
+                return Err(ConvertError::Graph {
+                    scope: scope.into(),
+                    message: format!(
+                        "adapter for {} defines output {value:?} more than once or steals another node's output",
+                        display_node(original)
+                    ),
+                });
+            }
+        }
+    }
+    for output in original.output_values() {
+        if !outputs.contains(&output) {
+            return Err(ConvertError::Graph {
+                scope: scope.into(),
+                message: format!(
+                    "adapter for {} lost original output {output:?}; preserve every present output in the replacement graph",
+                    display_node(original)
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn function_initializers(graph: &mut Graph, scope: &str) -> Result<(), ConvertError> {
+    let values = graph.initializers().keys().copied().collect::<Vec<_>>();
+    for value in values {
+        let Some(nxrt_ir::WeightRef::Inline(tensor)) = graph.initializer(value).cloned() else {
+            return Err(ConvertError::Graph { scope: scope.into(), message: "FunctionProto cannot contain non-inline initializers; move the constant into the function body or keep the source opset".into() });
+        };
+        graph.remove_initializer(value);
+        let mut node = Node::new(NodeId(0), "Constant", Vec::new(), vec![value]);
+        node.attributes
+            .insert("value".into(), Attribute::Tensor(tensor.as_ref().clone()));
+        graph.insert_node(node);
+    }
+    Ok(())
 }
 
 fn set_default_opset(graph: &mut Graph, target: u32) {
@@ -582,7 +1259,7 @@ fn normalize_domain(domain: &str) -> &str {
 
 fn display_node(node: &Node) -> String {
     if node.name.is_empty() {
-        node.op_type.clone()
+        format!("#{} ({})", node.id().0, node.op_type)
     } else {
         node.name.clone()
     }
@@ -593,6 +1270,7 @@ fn reject(
     node: &Node,
     source_version: u32,
     target_version: u32,
+    scope: &str,
     reason: String,
 ) {
     let detail = IncompatibleOp {
@@ -602,10 +1280,11 @@ fn reject(
         source_version,
         target_version,
         reason,
+        scope: scope.into(),
     };
     report
         .messages
-        .push(format!("{}: {}", display_node(node), detail.reason));
+        .push(format!("{scope}/{}: {}", display_node(node), detail.reason));
     report.ops_rejected += 1;
     report.ops_incompatible.push(detail);
 }
@@ -784,18 +1463,41 @@ since_version: 5
 
     #[test]
     fn target_beyond_known_schema_history_is_rejected() {
-        let mut model = unary_model("Conv", 11);
+        let mut model = unary_model("FutureStandardOp", 11);
 
         let report = VersionConverter::new().convert(&mut model, 22).unwrap();
 
         assert_eq!(model.graph.opset_imports()[""], 11);
         assert_eq!(report.ops_rejected, 1);
-        assert_eq!(report.ops_incompatible[0].op_type, "Conv");
+        assert_eq!(report.ops_incompatible[0].op_type, "FutureStandardOp");
         assert!(
             report.ops_incompatible[0]
                 .reason
                 .contains("schemas do not prove compatibility")
         );
+    }
+
+    #[test]
+    fn known_dtype_only_revision_is_proven_compatible() {
+        let mut graph = Graph::new();
+        graph.set_opset_import("", 11);
+        let x = graph.create_named_value("x", DataType::Float32, static_shape([1, 1, 2, 3]));
+        let w = graph.create_named_value("w", DataType::Float32, static_shape([1, 1, 1, 1]));
+        let y = graph.create_named_value("y", DataType::Float32, static_shape([1, 1, 2, 3]));
+        graph.add_input(x);
+        graph.add_input(w);
+        graph.add_output(y);
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "Conv",
+            vec![Some(x), Some(w)],
+            vec![y],
+        ));
+        let mut model = Model::new(graph);
+        let report = VersionConverter::new().convert(&mut model, 22).unwrap();
+        assert!(report.is_success());
+        assert_eq!(model.graph.opset_imports()[""], 22);
+        assert_eq!(report.ops_unchanged, 1);
     }
 
     #[test]

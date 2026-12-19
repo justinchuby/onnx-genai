@@ -1294,4 +1294,7 @@ mod q8_0;
 pub use q8_0::{Q8_0_BLOCK_BYTES, Q8_0_BLOCK_ELEMENTS, dequantize_q8_0_block};
 mod gguf_blocks;
 pub mod q8_k;
-pub use gguf_blocks::{GgufDecodeError, dequantize_gguf_block, dequantize_gguf_rows};
+pub use gguf_blocks::{
+    GgufDecodeError, dequantize_gguf_block, dequantize_gguf_rows, q4_0_signed_codes,
+    validate_gguf_format,
+};

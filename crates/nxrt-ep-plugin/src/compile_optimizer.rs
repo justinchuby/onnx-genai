@@ -12,8 +12,9 @@ use std::{
 
 use nxrt_ep_api::ExecutionProvider;
 use nxrt_ep_api::executor_artifacts::ExecutorKernelScope;
-use nxrt_ir::graph_rewrite::{OptimizationPass, PassContext};
-use nxrt_ir::{Graph, GraphView, GraphViewCache};
+use nxrt_ir::graph_rewrite::{ClosedReplacement, OptimizationPass, PassContext};
+use nxrt_ir::pattern::MatchSession;
+use nxrt_ir::{Graph, GraphView, GraphViewCache, Node, NodeId, ValueId};
 use nxrt_optimizer::DeadNodeElimination;
 use nxrt_tracer::Args;
 
@@ -116,6 +117,12 @@ pub(crate) fn rewritten_whole_graph_claim(
             return Ok(None);
         }
     }
+    whole_graph_claim(original)
+}
+
+pub(super) fn whole_graph_claim(
+    original: &Graph,
+) -> Result<Option<nxrt_ep_api::abi::SubgraphClaim>, String> {
     if original.nodes().is_empty() {
         return Ok(None);
     }
@@ -148,6 +155,207 @@ pub(crate) fn rewritten_whole_graph_claim(
     }))
 }
 
+pub(super) struct DeviceRewrite {
+    pub graph: Graph,
+    pub graph_kernels: HashSet<NodeId>,
+}
+
+/// Device compilation can change the computation but not the source of any
+/// runtime operand. Only schema shape operands with checked Host metadata can
+/// disappear from the region boundary. Nothing from the matcher graph is bound.
+pub(super) fn device_initializer_rewrite(
+    original: &Graph,
+    metadata: &HashMap<String, Arc<nxrt_ir::TensorData>>,
+    owned: &[ValueId],
+    provider: &dyn ExecutionProvider,
+    entries: &[KernelRegistryEntry],
+    exclusions: OperatorExclusions,
+) -> Result<Option<DeviceRewrite>, String> {
+    let passes = provider.custom_passes();
+    if passes.is_empty()
+        || !original.subgraphs().is_empty()
+        || original.nodes().values().any(|node| {
+            node.has_runtime_artifact()
+                || !node.overload.is_empty()
+                || excludes_source(node, original, entries, exclusions)
+        })
+    {
+        return Ok(None);
+    }
+
+    let seeded = seed_metadata(original, metadata);
+    let slots: HashMap<_, _> = owned.iter().enumerate().map(|(i, &id)| (id, i)).collect();
+    let order = original.topological_order().map_err(|e| e.to_string())?;
+    let matcher = MatchSession::new(original).map_err(|e| e.to_string())?;
+    let mut rewritten = Cow::Borrowed(original);
+    let mut claimed = HashSet::new();
+    for pass in passes {
+        for proposal in pass
+            .closed_replacements(seeded.as_ref())
+            .map_err(|error| format!("Device claim rewrite '{}': {error}", pass.name()))?
+        {
+            if (proposal.replacement.has_runtime_artifact()
+                && !proposal.replacement.has_unbound_required_runtime_artifact())
+                || !proposal.replacement.overload.is_empty()
+            {
+                continue;
+            }
+            let Some(region) = closed_region(
+                &matcher,
+                original,
+                &order,
+                &claimed,
+                &proposal,
+                |id, members| {
+                    slots.contains_key(&id)
+                        && matches!(
+                            seeded.initializers().get(&id),
+                            Some(nxrt_ir::WeightRef::Inline(tensor))
+                                if original.value(id).name.as_ref()
+                                    .and_then(|name| metadata.get(name))
+                                    .is_some_and(|fact| Arc::ptr_eq(tensor, fact))
+                        )
+                        && original.uses(id).into_iter().all(|(node, slot)| {
+                            !members.contains(&node)
+                                || crate::shared_shapes::native_shape_operands(original.node(node))
+                                    .is_some_and(|slots| slots.contains(&(slot as usize)))
+                        })
+                },
+            ) else {
+                continue;
+            };
+            claimed.extend(region.members.iter().copied());
+            apply_replacement(
+                rewritten.to_mut(),
+                proposal.replacement,
+                &region.members,
+                region.version,
+            );
+        }
+    }
+    let Cow::Owned(rewritten) = rewritten else {
+        return Ok(None);
+    };
+    rewritten.validate().map_err(|errors| {
+        format!("Device closed replacement produced invalid IR: {errors:?}; fix the EP rewrite")
+    })?;
+    let admission = admit_routed(&rewritten, &slots, provider, entries, exclusions).and_then(|graph_kernels| {
+        for (id, node) in rewritten.nodes().iter() {
+            if node.requires_runtime_artifact()
+                && (!rewritten.owns_required_runtime_artifact(node) || !graph_kernels.contains(&id))
+            {
+                return Err(format!(
+                    "Device rewrite node #{} ('{}::{}') requires a graph-owned proof and an unscoped graph kernel",
+                    id.0, node.domain(), node.op_type,
+                ));
+            }
+        }
+        Ok(graph_kernels)
+    });
+    let graph_kernels = match admission {
+        Ok(graph_kernels) => graph_kernels,
+        Err(reason) => {
+            if let Some(trace) = nxrt_tracer::global_context().filter(|trace| trace.is_enabled()) {
+                let mut span = trace.span("plugin.compile_rewrite", "optimize");
+                span.set_args(Args::new().with("accepted", false).with("reason", reason));
+            }
+            return Ok(None);
+        }
+    };
+    Ok(Some(DeviceRewrite {
+        graph: rewritten,
+        graph_kernels,
+    }))
+}
+
+struct ClosedRegion {
+    members: Vec<NodeId>,
+    inputs: Vec<ValueId>,
+    outputs: Vec<ValueId>,
+    version: u64,
+}
+
+fn closed_region(
+    matcher: &MatchSession<'_>,
+    original: &Graph,
+    order: &[NodeId],
+    claimed: &HashSet<NodeId>,
+    proposal: &ClosedReplacement,
+    may_drop_input: impl Fn(ValueId, &HashSet<NodeId>) -> bool,
+) -> Option<ClosedRegion> {
+    let node = &proposal.replacement;
+    let region: HashSet<_> = proposal.source_nodes.iter().copied().collect();
+    let outputs: Vec<_> = node.output_values().collect();
+    if outputs.is_empty()
+        || outputs.len() != node.outputs().len()
+        || outputs.iter().copied().collect::<HashSet<_>>().len() != outputs.len()
+        || outputs.iter().any(|&id| {
+            original
+                .try_value(id)
+                .and_then(|value| value.producer())
+                .is_none_or(|id| !region.contains(&id))
+        })
+    {
+        return None;
+    }
+    let version = node.version.and_then(|raw| u64::try_from(raw).ok())?;
+    if region.len() < 2 || !region.contains(&node.id()) || !claimed.is_disjoint(&region) {
+        return None;
+    }
+    let members: Vec<_> = order
+        .iter()
+        .copied()
+        .filter(|id| region.contains(id))
+        .collect();
+    if members.len() != region.len() || matcher.first_escaping_use(&members, &outputs).is_some() {
+        return None;
+    }
+    let mut inputs = Vec::new();
+    for id in &members {
+        for input in original.node(*id).input_values() {
+            if original
+                .value(input)
+                .producer()
+                .is_none_or(|id| !region.contains(&id))
+                && !inputs.contains(&input)
+            {
+                inputs.push(input);
+            }
+        }
+    }
+    if node.input_values().any(|id| !inputs.contains(&id))
+        || inputs.iter().any(|&id| {
+            !node.input_values().any(|operand| operand == id) && !may_drop_input(id, &region)
+        })
+        || original
+            .nodes_between(&inputs, &outputs)
+            .into_iter()
+            .collect::<HashSet<_>>()
+            != region
+        || original
+            .nodes_between(original.inputs(), &inputs)
+            .iter()
+            .any(|id| region.contains(id))
+    {
+        return None;
+    }
+    Some(ClosedRegion {
+        members,
+        inputs,
+        outputs,
+        version,
+    })
+}
+
+fn apply_replacement(graph: &mut Graph, node: Node, members: &[NodeId], version: u64) {
+    graph.ensure_opset_import(node.domain(), version);
+    let root = node.id();
+    graph.replace_node(root, node);
+    for &id in members.iter().rev().filter(|&&id| id != root) {
+        graph.remove_node(id);
+    }
+}
+
 /// Admit explicitly closed replacements before ordinary
 /// partitioning. Unsupported source operators then stay inside their proved
 /// replacement instead of splitting the region at a capability boundary.
@@ -174,73 +382,25 @@ pub(crate) fn rewritten_region_claims(
     let mut claimed = HashSet::new();
     let mut claims = Vec::new();
     for proposal in proposals {
-        let node = proposal.replacement;
-        let region: HashSet<_> = proposal.source_nodes.iter().copied().collect();
-        let outputs: Vec<_> = node.output_values().collect();
-        if outputs.is_empty()
-            || outputs.len() != node.outputs().len()
-            || outputs.iter().copied().collect::<HashSet<_>>().len() != outputs.len()
-            || outputs.iter().any(|&id| {
-                original
-                    .try_value(id)
-                    .and_then(|value| value.producer())
-                    .is_none_or(|id| !region.contains(&id))
-            })
-        {
-            continue;
-        }
-        let Some(version) = node.version.and_then(|raw| u64::try_from(raw).ok()) else {
+        let Some(ClosedRegion {
+            members,
+            inputs,
+            outputs,
+            version,
+        }) = closed_region(&matcher, original, &order, &claimed, &proposal, |id, _| {
+            original.is_constant_initializer(id)
+                || original
+                    .value(id)
+                    .name
+                    .as_ref()
+                    .is_some_and(|name| metadata.contains_key(name))
+        })
+        else {
             continue;
         };
-        if region.len() < 2 || !region.contains(&node.id()) || !claimed.is_disjoint(&region) {
-            continue;
-        }
-        let members: Vec<_> = order
+        if members
             .iter()
-            .copied()
-            .filter(|id| region.contains(id))
-            .collect();
-        if members.len() != region.len()
-            || matcher.first_escaping_use(&members, &outputs).is_some()
-            || members.iter().any(|&id| {
-                let source = original.node(id);
-                excludes_source(source, original, entries, exclusions)
-            })
-        {
-            continue;
-        }
-        let mut inputs = Vec::new();
-        for id in &members {
-            for input in original.node(*id).input_values() {
-                if original
-                    .value(input)
-                    .producer()
-                    .is_none_or(|id| !region.contains(&id))
-                    && !inputs.contains(&input)
-                {
-                    inputs.push(input);
-                }
-            }
-        }
-        if node.input_values().any(|id| !inputs.contains(&id))
-            || inputs.iter().any(|&id| {
-                !node.input_values().any(|operand| operand == id)
-                    && !original.is_constant_initializer(id)
-                    && !original
-                        .value(id)
-                        .name
-                        .as_ref()
-                        .is_some_and(|name| metadata.contains_key(name))
-            })
-            || original
-                .nodes_between(&inputs, &outputs)
-                .into_iter()
-                .collect::<HashSet<_>>()
-                != region
-            || original
-                .nodes_between(original.inputs(), &inputs)
-                .iter()
-                .any(|id| region.contains(id))
+            .any(|&id| excludes_source(original.node(id), original, entries, exclusions))
         {
             continue;
         }
@@ -250,24 +410,16 @@ pub(crate) fn rewritten_region_claims(
         let outside: Vec<_> = order
             .iter()
             .copied()
-            .filter(|id| !region.contains(id))
+            .filter(|id| !members.contains(id))
             .collect();
         source.remove_nodes(&outside);
         let source = seed_metadata(&source, metadata);
         let mut rewritten = source.as_ref().clone();
-        rewritten.replace_node(node.id(), node.clone());
-        let dead: Vec<_> = members
-            .iter()
-            .rev()
-            .copied()
-            .filter(|id| *id != node.id())
-            .collect();
-        rewritten.remove_nodes(&dead);
-        rewritten.ensure_opset_import(node.domain(), version);
+        apply_replacement(&mut rewritten, proposal.replacement, &members, version);
         if admit(source.as_ref(), &rewritten, provider, entries, exclusions).is_err() {
             continue;
         }
-        claimed.extend(region);
+        claimed.extend(members.iter().copied());
         claims.push(nxrt_ep_api::abi::SubgraphClaim {
             ep_id: nxrt_ep_api::EpId(0),
             node_ids: members,
@@ -371,14 +523,25 @@ pub(super) fn admit(
     {
         return Err("fusion weights require the provider's synchronous host-to-device upload capability; retain the original computation until the provider supplies it".into());
     }
+    admit_routed(candidate, &weights.slots, provider, entries, exclusions).map(|_| ())
+}
+
+fn admit_routed(
+    candidate: &Graph,
+    slots: &HashMap<ValueId, usize>,
+    provider: &dyn ExecutionProvider,
+    entries: &[KernelRegistryEntry],
+    exclusions: OperatorExclusions,
+) -> Result<HashSet<NodeId>, String> {
     if candidate.num_nodes() == 0 {
         return Err("rewrite requires forwarding boundary values without a compiled kernel".into());
     }
     let cache = GraphViewCache::build(candidate)
         .map_err(|error| format!("rewrite graph cache: {error}"))?;
     let view = GraphView::new(candidate, &cache);
-    ep::build_subgraph_routing(&view, candidate, &weights.slots)
+    ep::build_subgraph_routing(&view, candidate, slots)
         .ok_or("rewrite has an operand outside the original boundary and prior node outputs")?;
+    let mut graph_kernels = HashSet::new();
     let claims = ep::query_plugin_capabilities(
         &view,
         provider,
@@ -396,7 +559,11 @@ pub(super) fn admit(
                 return false;
             }
             if graph_kernel {
-                return provider.executor_kernel_scope(node) != ExecutorKernelScope::Required;
+                if provider.executor_kernel_scope(node) == ExecutorKernelScope::Required {
+                    return false;
+                }
+                graph_kernels.insert(node.id());
+                return true;
             }
             let shapes = node
                 .inputs()
@@ -441,13 +608,436 @@ pub(super) fn admit(
             ));
         }
     }
-    Ok(())
+    Ok(graph_kernels)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nxrt_ep_api::{DeviceBuffer, EpConfig, EpError, Fence, Kernel, KernelMatch};
     use nxrt_ir::{DataType, Node, NodeId, TensorData, WeightRef, static_shape};
+    use std::sync::Mutex;
+
+    #[derive(Clone, Copy)]
+    enum Proposal {
+        Valid,
+        ForeignRoot,
+        ForeignWeight,
+        DropWeight,
+        TransplantedProof,
+        OptionalProof,
+        ChangedProofBindings,
+    }
+
+    struct ProbeProof {
+        node: NodeId,
+        inputs: Vec<Option<ValueId>>,
+        outputs: Vec<Option<ValueId>>,
+    }
+
+    impl ProbeProof {
+        fn matches(graph: &Graph, node: &Node) -> bool {
+            graph.owns_required_runtime_artifact(node)
+                && node.runtime_artifact::<Self>().is_some_and(|proof| {
+                    proof.node == node.id()
+                        && proof.inputs == node.inputs()
+                        && proof.outputs == node.outputs()
+                })
+        }
+    }
+
+    impl OptimizationPass for Proposal {
+        fn name(&self) -> &str {
+            "device-closed-rewrite-test"
+        }
+
+        fn run(&self, _: &mut Graph, _: &PassContext) -> nxrt_ir::graph_rewrite::Result<()> {
+            panic!("Device rewrites may not run arbitrary graph passes")
+        }
+
+        fn closed_replacements(
+            &self,
+            graph: &Graph,
+        ) -> nxrt_ir::graph_rewrite::Result<Vec<ClosedReplacement>> {
+            let order = graph.topological_order().unwrap();
+            let [unsqueeze, mul, ..] = order[..] else {
+                return Ok(Vec::new());
+            };
+            let [x, Some(axes)] = graph.node(unsqueeze).inputs()[..] else {
+                return Ok(Vec::new());
+            };
+            let Some(WeightRef::Inline(axes)) = graph.initializers().get(&axes) else {
+                return Ok(Vec::new());
+            };
+            if axes.data.as_ref() != (-1_i64).to_le_bytes() {
+                return Ok(Vec::new());
+            }
+            let weight = graph.node(mul).inputs()[1].unwrap();
+            assert!(matches!(
+                graph.initializers()[&weight],
+                WeightRef::Unresolved { .. }
+            ));
+            let rhs = match *self {
+                Self::ForeignWeight => graph.values().iter().find_map(|(id, info)| {
+                    (info.name.as_deref() == Some("other-weight")).then_some(id)
+                }),
+                Self::DropWeight => x,
+                _ => Some(weight),
+            };
+            let root = match *self {
+                Self::ForeignRoot => NodeId(999),
+                _ => mul,
+            };
+            let mut fused = Node::new(
+                root,
+                "TwoOutputs",
+                vec![x, rhs],
+                graph.outputs()[..2].iter().rev().copied().collect(),
+            );
+            fused.set_domain("pkg.nxrt._private.test");
+            fused.version = Some(1);
+            let proof = Arc::new(ProbeProof {
+                node: root,
+                inputs: fused.inputs().into(),
+                outputs: fused.outputs().into(),
+            });
+            if matches!(self, Self::OptionalProof) {
+                fused.set_runtime_artifact(proof);
+            } else {
+                fused.set_required_runtime_artifact(proof);
+            }
+            if matches!(self, Self::TransplantedProof) {
+                let mut issuer = graph.clone();
+                apply_replacement(&mut issuer, fused, &order, 1);
+                assert!(ProbeProof::matches(&issuer, issuer.node(root)));
+                fused = issuer.node(root).clone();
+            } else if matches!(self, Self::ChangedProofBindings) {
+                fused.set_inputs(fused.inputs().iter().rev().copied().collect());
+            }
+            Ok(vec![ClosedReplacement {
+                source_nodes: order,
+                replacement: fused,
+            }])
+        }
+    }
+
+    struct DeviceRewriteProbe {
+        inner: nxrt_ep_cpu::CpuExecutionProvider,
+        proposal: Proposal,
+        fail_upload: bool,
+        events: Arc<Mutex<Vec<&'static str>>>,
+    }
+
+    impl ExecutionProvider for DeviceRewriteProbe {
+        fn name(&self) -> &str {
+            "device-rewrite-probe"
+        }
+        fn device_type(&self) -> nxrt_ir::DeviceType {
+            self.inner.device_type()
+        }
+        fn device_id(&self) -> nxrt_ir::DeviceId {
+            self.inner.device_id()
+        }
+        fn initialize(&mut self, config: &EpConfig) -> nxrt_ep_api::Result<()> {
+            self.inner.initialize(config)
+        }
+        fn shutdown(&mut self) -> nxrt_ep_api::Result<()> {
+            self.inner.shutdown()
+        }
+        fn allocate(&self, bytes: usize, align: usize) -> nxrt_ep_api::Result<DeviceBuffer> {
+            self.inner.allocate(bytes, align)
+        }
+        fn deallocate(&self, buffer: DeviceBuffer) -> nxrt_ep_api::Result<()> {
+            self.sync()?;
+            self.events.lock().unwrap().push("release");
+            self.inner.deallocate(buffer)
+        }
+        fn copy(
+            &self,
+            src: &DeviceBuffer,
+            dst: &mut DeviceBuffer,
+            bytes: usize,
+        ) -> nxrt_ep_api::Result<()> {
+            self.inner.copy(src, dst, bytes)
+        }
+        fn copy_async(
+            &self,
+            src: &DeviceBuffer,
+            dst: &mut DeviceBuffer,
+            bytes: usize,
+        ) -> nxrt_ep_api::Result<Fence> {
+            self.inner.copy_async(src, dst, bytes)
+        }
+        fn copy_from_host_at(
+            &self,
+            src: &[u8],
+            dst: &mut DeviceBuffer,
+            offset: usize,
+        ) -> nxrt_ep_api::Result<()> {
+            self.events.lock().unwrap().push("upload");
+            if self.fail_upload && offset != 0 {
+                return Err(EpError::KernelFailed("injected upload failure".into()));
+            }
+            self.inner.copy_from_host_at(src, dst, offset)
+        }
+        fn sync(&self) -> nxrt_ep_api::Result<()> {
+            self.events.lock().unwrap().push("fence");
+            self.inner.sync()
+        }
+        fn supports_op(
+            &self,
+            _: &Node,
+            _: u64,
+            _: &[nxrt_ir::Shape],
+            _: &[DataType],
+            _: &[nxrt_ir::TensorLayout],
+        ) -> KernelMatch {
+            KernelMatch::unsupported("probe only supports the private graph kernel")
+        }
+        fn get_kernel(
+            &self,
+            _: &Node,
+            _: &[Vec<usize>],
+            _: u64,
+        ) -> nxrt_ep_api::Result<Box<dyn Kernel>> {
+            Err(EpError::KernelFailed(
+                "probe does not compile leaf kernels".into(),
+            ))
+        }
+        fn claim_graph(&self, graph: &Graph) -> nxrt_ep_api::Result<Vec<NodeId>> {
+            Ok(graph
+                .nodes()
+                .values()
+                .filter(|node| node.op_type == "TwoOutputs" && ProbeProof::matches(graph, node))
+                .map(Node::id)
+                .collect())
+        }
+        fn custom_passes(&self) -> Vec<Box<dyn OptimizationPass>> {
+            vec![Box::new(self.proposal)]
+        }
+    }
+
+    fn device_rewrite_fixture() -> (Graph, [ValueId; 2], HashMap<String, Arc<TensorData>>) {
+        let mut source = Graph::new();
+        source.set_opset_import("", 29);
+        let x = source.create_named_value("x", DataType::Float32, static_shape([2]));
+        source.add_input(x);
+        let weight = source.create_named_value("weight", DataType::Float32, static_shape([2]));
+        let axes = source.create_named_value("axes", DataType::Int64, static_shape([1]));
+        let other = source.create_named_value("other-weight", DataType::Float32, static_shape([2]));
+        for (id, dtype, dims) in [
+            (weight, DataType::Float32, vec![2]),
+            (axes, DataType::Int64, vec![1]),
+            (other, DataType::Float32, vec![2]),
+        ] {
+            source.set_initializer(id, WeightRef::Unresolved { dtype, dims });
+        }
+        let broadcast =
+            source.create_named_value("broadcast", DataType::Float32, static_shape([2, 1]));
+        let angles = source.create_named_value("angles", DataType::Float32, static_shape([2, 2]));
+        let mut unsqueeze = Node::new(
+            NodeId(0),
+            "Unsqueeze",
+            vec![Some(x), Some(axes)],
+            vec![broadcast],
+        );
+        unsqueeze.version = Some(13);
+        source.insert_node(unsqueeze);
+        let mut mul = Node::new(
+            NodeId(0),
+            "Mul",
+            vec![Some(broadcast), Some(weight)],
+            vec![angles],
+        );
+        mul.version = Some(14);
+        source.insert_node(mul);
+        for op in ["Sin", "Cos"] {
+            let output = source.create_named_value(op, DataType::Float32, static_shape([2, 2]));
+            source.add_output(output);
+            let mut node = Node::new(NodeId(0), op, vec![Some(angles)], vec![output]);
+            node.version = Some(7);
+            source.insert_node(node);
+        }
+        let metadata = HashMap::from([(
+            "axes".into(),
+            Arc::new(TensorData::from_raw(
+                DataType::Int64,
+                vec![1],
+                (-1_i64).to_le_bytes().to_vec(),
+            )),
+        )]);
+        (source, [axes, weight], metadata)
+    }
+
+    #[test]
+    fn device_rewrite_replays_on_source_and_routes_only_original_weight_storage() {
+        use crate::compute::{NodeInputSource, NodeOutputSink};
+        use crate::factory::DeviceInitializerOwnership;
+        use crate::graph_reader::BorrowedWeight;
+        use crate::weights::BoundWeights;
+
+        let (source, owned, metadata) = device_rewrite_fixture();
+        for fail_upload in [false, true] {
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let probe = DeviceRewriteProbe {
+                inner: nxrt_ep_cpu::CpuExecutionProvider::for_ort_plugin().unwrap(),
+                proposal: Proposal::Valid,
+                fail_upload,
+                events: events.clone(),
+            };
+            let provider = ep::EpHandle::Shared(Arc::new(Mutex::new(Box::new(probe))));
+            let plan = |source: &Graph| {
+                provider.with(|probe| {
+                    device_initializer_rewrite(source, &metadata, &owned, probe, &[], &[])
+                        .unwrap()
+                        .expect("device rewrite admitted in both phases")
+                })
+            };
+            assert_eq!(plan(&source).graph.num_nodes(), 1);
+            let claim = whole_graph_claim(&source).unwrap().unwrap();
+            assert_eq!(claim.node_ids.len(), 4, "claim publishes source nodes");
+            let mut projected = source.clone();
+            projected.set_outputs(claim.output_values);
+            let DeviceRewrite {
+                graph: compiled,
+                graph_kernels,
+            } = plan(&projected);
+            assert_eq!(graph_kernels, compiled.nodes().keys().collect());
+            assert!(ProbeProof::matches(
+                &compiled,
+                compiled.nodes().values().next().unwrap()
+            ));
+            let export = nxrt_loader::encode_model_proto(&nxrt_loader::Model::new(&compiled));
+            assert!(
+                export
+                    .unwrap_err()
+                    .to_string()
+                    .contains("requires a runtime-only artifact")
+            );
+            assert_eq!(compiled.inputs(), source.inputs());
+            assert_eq!(compiled.outputs(), source.outputs());
+            assert_eq!(
+                compiled.initializers()[&owned[1]],
+                source.initializers()[&owned[1]]
+            );
+            let mut slots = HashMap::new();
+            let weights = {
+                let axes = (-1_i64).to_ne_bytes();
+                let weight = [1.5_f32.to_ne_bytes(), 2.5_f32.to_ne_bytes()].concat();
+                BoundWeights::bind_partition_initializers(
+                    &provider,
+                    vec![
+                        BorrowedWeight {
+                            id: owned[1],
+                            dtype: DataType::Float32,
+                            dims: vec![2],
+                            bytes: &weight,
+                        },
+                        BorrowedWeight {
+                            id: owned[0],
+                            dtype: DataType::Int64,
+                            dims: vec![1],
+                            bytes: &axes,
+                        },
+                    ],
+                    &mut slots,
+                    DeviceInitializerOwnership::Provider,
+                )
+            };
+            if fail_upload {
+                assert!(weights.err().unwrap().contains("injected upload failure"));
+            } else {
+                let weights = weights.unwrap();
+                let cache = GraphViewCache::build(&compiled).unwrap();
+                let view = GraphView::new(&compiled, &cache);
+                let routing = ep::build_subgraph_routing(&view, &compiled, &slots).unwrap();
+                let [NodeInputSource::Ort(0), NodeInputSource::Weight(slot)] =
+                    routing.input_sources[0][..]
+                else {
+                    panic!("activation and original weight must keep distinct routes");
+                };
+                assert!(matches!(
+                    routing.output_sinks[0][..],
+                    [NodeOutputSink::Ort(1), NodeOutputSink::Ort(0)]
+                ));
+                assert!(routing.single_kernel_input_slots().is_none());
+                assert_eq!((slot, slots[&owned[1]]), (0, 0));
+                let weight = weights.view(slot).unwrap();
+                assert_eq!(weight.shape, [2]);
+                // The probe uses host storage, but the bytes are owned by the
+                // compiled arena, after the upload's source went out of scope.
+                assert_eq!(
+                    unsafe { std::slice::from_raw_parts(weight.data_ptr::<f32>(), 2) },
+                    [1.5, 2.5]
+                );
+            }
+            assert_eq!(
+                *events.lock().unwrap(),
+                ["upload", "upload", "fence", "release"]
+            );
+        }
+    }
+
+    #[test]
+    fn device_rewrite_declines_escaping_regions_unproved_metadata_and_changed_weight_routes() {
+        let (source, owned, metadata) = device_rewrite_fixture();
+        let mut probe = DeviceRewriteProbe {
+            inner: nxrt_ep_cpu::CpuExecutionProvider::for_ort_plugin().unwrap(),
+            proposal: Proposal::Valid,
+            fail_upload: false,
+            events: Arc::default(),
+        };
+        let admit = |source: &Graph, metadata: &_, probe: &DeviceRewriteProbe| {
+            device_initializer_rewrite(source, metadata, &owned, probe, &[], &[]).unwrap()
+        };
+        let mut escapes = source.clone();
+        let unsqueeze = escapes.topological_order().unwrap()[0];
+        escapes.add_output(escapes.node(unsqueeze).outputs()[0].unwrap());
+        assert!(admit(&escapes, &metadata, &probe).is_none());
+        assert!(admit(&source, &HashMap::new(), &probe).is_none());
+        for proposal in [
+            Proposal::ForeignRoot,
+            Proposal::ForeignWeight,
+            Proposal::DropWeight,
+        ] {
+            probe.proposal = proposal;
+            assert!(admit(&source, &metadata, &probe).is_none());
+        }
+    }
+
+    #[test]
+    fn device_rewrite_declines_source_transplanted_optional_and_rebound_proofs() {
+        let (source, owned, metadata) = device_rewrite_fixture();
+        let mut probe = DeviceRewriteProbe {
+            inner: nxrt_ep_cpu::CpuExecutionProvider::for_ort_plugin().unwrap(),
+            proposal: Proposal::Valid,
+            fail_upload: false,
+            events: Arc::default(),
+        };
+        let admit = |source: &Graph, probe: &DeviceRewriteProbe| {
+            device_initializer_rewrite(source, &metadata, &owned, probe, &[], &[]).unwrap()
+        };
+        for required in [false, true] {
+            let mut source = source.clone();
+            let root = source.topological_order().unwrap()[1];
+            let mut node = source.node(root).clone();
+            if required {
+                node.set_required_runtime_artifact(Arc::new(()));
+            } else {
+                node.set_runtime_artifact(Arc::new(()));
+            }
+            source.replace_node(root, node);
+            assert!(admit(&source, &probe).is_none());
+        }
+        for proposal in [
+            Proposal::TransplantedProof,
+            Proposal::OptionalProof,
+            Proposal::ChangedProofBindings,
+        ] {
+            probe.proposal = proposal;
+            assert!(admit(&source, &probe).is_none());
+        }
+    }
 
     fn silu_graph(expose_sigmoid: bool) -> Graph {
         let mut graph = Graph::new();

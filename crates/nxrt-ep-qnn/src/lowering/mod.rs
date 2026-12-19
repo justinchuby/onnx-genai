@@ -426,9 +426,18 @@ impl OwnedQnnOpConfig {
         inputs: Vec<OwnedQnnTensor>,
         outputs: Vec<OwnedQnnTensor>,
     ) -> Result<Self> {
-        let name = CString::new(op.name.as_str()).map_err(|_| QnnError::InvalidConfig {
+        Self::build_named(&op.name, op, inputs, outputs)
+    }
+
+    pub(crate) fn build_named(
+        op_name: &str,
+        op: &LoweredQnnOp,
+        inputs: Vec<OwnedQnnTensor>,
+        outputs: Vec<OwnedQnnTensor>,
+    ) -> Result<Self> {
+        let name = CString::new(op_name).map_err(|_| QnnError::InvalidConfig {
             field: "op.name",
-            reason: format!("op name '{}' contains NUL", op.name),
+            reason: format!("op name '{op_name}' contains NUL"),
         })?;
         let package_name = CString::new(QNN_OP_PACKAGE_NAME_QTI_AISW).expect("static ASCII");
         let type_name = CString::new(op.qnn_op_type).map_err(|_| QnnError::InvalidConfig {
@@ -464,7 +473,7 @@ impl OwnedQnnOpConfig {
                 }
                 QnnParamSpec::TensorU32 { name, dims, values } => {
                     let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
-                    let tname = format!("{}_param_{idx}_{name}", op.name);
+                    let tname = format!("{op_name}_param_{idx}_{name}");
                     param_names.push(CString::new(*name).expect("static ASCII"));
                     param_scalars.push(None);
                     param_tensors.push(Some(OwnedQnnTensor::new(
@@ -479,7 +488,7 @@ impl OwnedQnnOpConfig {
                 }
                 QnnParamSpec::TensorI32 { name, dims, values } => {
                     let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
-                    let tname = format!("{}_param_{idx}_{name}", op.name);
+                    let tname = format!("{op_name}_param_{idx}_{name}");
                     param_names.push(CString::new(*name).expect("static ASCII"));
                     param_scalars.push(None);
                     param_tensors.push(Some(OwnedQnnTensor::new(

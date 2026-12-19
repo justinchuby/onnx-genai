@@ -18,30 +18,31 @@ use crate::config::{GpuPerformanceHint, GpuPrecision, HtpPrecision, QnnBackendKi
 use crate::error::{QnnError, Result};
 use crate::ffi::{
     QNN_BLOCKWISE_EXPANSION_BITWIDTH_SCALE_STORAGE_8, QNN_CONTEXT_CONFIG_OPTION_CUSTOM,
-    QNN_DEFINITION_DEFINED, QNN_GPU_CONTEXT_CONFIG_OPTION_KERNEL_REPO_DIR,
-    QNN_GPU_CONTEXT_CONFIG_OPTION_PERF_HINT, QNN_GPU_CONTEXT_PERF_HINT_HIGH,
-    QNN_GPU_CONTEXT_PERF_HINT_LOW, QNN_GPU_CONTEXT_PERF_HINT_NORMAL, QNN_GPU_PRECISION_FP16,
-    QNN_GPU_PRECISION_FP32, QNN_GPU_PRECISION_HYBRID, QNN_GPU_PRECISION_USER_PROVIDED,
-    QNN_GRAPH_CONFIG_OPTION_CUSTOM, QNN_PRECISION_FLOAT16,
-    QNN_QUANTIZATION_ENCODING_AXIS_SCALE_OFFSET, QNN_QUANTIZATION_ENCODING_BLOCK,
-    QNN_QUANTIZATION_ENCODING_BLOCKWISE_EXPANSION, QNN_QUANTIZATION_ENCODING_BW_AXIS_SCALE_OFFSET,
+    QNN_DATATYPE_SFIXED_POINT_8, QNN_DEFINITION_DEFINED,
+    QNN_GPU_CONTEXT_CONFIG_OPTION_KERNEL_REPO_DIR, QNN_GPU_CONTEXT_CONFIG_OPTION_PERF_HINT,
+    QNN_GPU_CONTEXT_PERF_HINT_HIGH, QNN_GPU_CONTEXT_PERF_HINT_LOW,
+    QNN_GPU_CONTEXT_PERF_HINT_NORMAL, QNN_GPU_PRECISION_FP16, QNN_GPU_PRECISION_FP32,
+    QNN_GPU_PRECISION_HYBRID, QNN_GPU_PRECISION_USER_PROVIDED, QNN_GRAPH_CONFIG_OPTION_CUSTOM,
+    QNN_PRECISION_FLOAT16, QNN_QUANTIZATION_ENCODING_AXIS_SCALE_OFFSET,
+    QNN_QUANTIZATION_ENCODING_BLOCK, QNN_QUANTIZATION_ENCODING_BLOCKWISE_EXPANSION,
+    QNN_QUANTIZATION_ENCODING_BW_AXIS_SCALE_OFFSET, QNN_QUANTIZATION_ENCODING_BW_FLOAT_BLOCK,
     QNN_QUANTIZATION_ENCODING_BW_SCALE_OFFSET, QNN_QUANTIZATION_ENCODING_SCALE_OFFSET, QNN_SUCCESS,
     QNN_TENSOR_DATA_FORMAT_DENSE, QNN_TENSOR_TYPE_STATIC, QNN_TENSOR_VERSION_1,
     QNN_TENSORMEMTYPE_RAW, Qnn_AxisScaleOffset_t, Qnn_BlockEncoding_t, Qnn_BlockwiseExpansion_t,
-    Qnn_BlockwiseExpansion_t__bindgen_ty_1, Qnn_BwAxisScaleOffset_t, Qnn_BwScaleOffset_t,
-    Qnn_ClientBuffer_t, Qnn_ContextBinarySize_t, Qnn_ContextHandle_t, Qnn_DataType_t,
-    Qnn_GraphHandle_t, Qnn_QuantizeParams_t, Qnn_QuantizeParams_t__bindgen_ty_1, Qnn_ScaleOffset_t,
-    Qnn_Tensor_t, Qnn_Tensor_t__bindgen_ty_1, Qnn_TensorType_t, Qnn_TensorV1_t,
-    Qnn_TensorV1_t__bindgen_ty_1, QnnContext_Config_t, QnnContext_Config_t__bindgen_ty_1,
-    QnnGpuContext_CustomConfig_t, QnnGpuContext_CustomConfig_t__bindgen_ty_1,
-    QnnGpuGraph_CustomConfig_t, QnnGraph_Config_t, QnnGraph_Config_t__bindgen_ty_1,
-    QnnHtpContext_CustomConfig_t, QnnHtpGraph_CustomConfig_t, htp_context_io_mem_estimation,
-    htp_context_share_resources, htp_context_weight_sharing, htp_graph_advanced_activation_fusion,
-    htp_graph_enable_cached_weights, htp_graph_enable_dlbc, htp_graph_enable_dlbc_weights,
-    htp_graph_enable_slc_allocator, htp_graph_enable_vtcm_retention, htp_graph_num_hvx_threads,
-    htp_graph_optimization_level, htp_graph_precision, htp_graph_vtcm_size_mb,
-    htp_graph_weights_packing, qnn_client_buffer_null, qnn_dtype_storage_bytes,
-    qnn_quantize_params_undefined, qnn_tensor_id,
+    Qnn_BlockwiseExpansion_t__bindgen_ty_1, Qnn_BwAxisScaleOffset_t, Qnn_BwFloatBlockEncoding_t,
+    Qnn_BwScaleOffset_t, Qnn_ClientBuffer_t, Qnn_ContextBinarySize_t, Qnn_ContextHandle_t,
+    Qnn_DataType_t, Qnn_FloatScaleOffset_t, Qnn_GraphHandle_t, Qnn_QuantizeParams_t,
+    Qnn_QuantizeParams_t__bindgen_ty_1, Qnn_ScaleOffset_t, Qnn_Tensor_t,
+    Qnn_Tensor_t__bindgen_ty_1, Qnn_TensorType_t, Qnn_TensorV1_t, Qnn_TensorV1_t__bindgen_ty_1,
+    QnnContext_Config_t, QnnContext_Config_t__bindgen_ty_1, QnnGpuContext_CustomConfig_t,
+    QnnGpuContext_CustomConfig_t__bindgen_ty_1, QnnGpuGraph_CustomConfig_t, QnnGraph_Config_t,
+    QnnGraph_Config_t__bindgen_ty_1, QnnHtpContext_CustomConfig_t, QnnHtpGraph_CustomConfig_t,
+    htp_context_io_mem_estimation, htp_context_share_resources, htp_context_weight_sharing,
+    htp_graph_advanced_activation_fusion, htp_graph_enable_cached_weights, htp_graph_enable_dlbc,
+    htp_graph_enable_dlbc_weights, htp_graph_enable_slc_allocator, htp_graph_enable_vtcm_retention,
+    htp_graph_num_hvx_threads, htp_graph_optimization_level, htp_graph_precision,
+    htp_graph_vtcm_size_mb, htp_graph_weights_packing, qnn_client_buffer_null,
+    qnn_dtype_storage_bytes, qnn_quantize_params_undefined, qnn_tensor_id,
 };
 use crate::runtime::{ContextBinaryMetadata, QnnRuntime};
 
@@ -95,6 +96,28 @@ impl std::fmt::Debug for WeightId {
     }
 }
 
+/// Native signed coefficients supported by HTP `BW_FLOAT_BLOCK` MatMul.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum BwFloatBlockBitwidth {
+    Int4 = 4,
+    Int8 = 8,
+}
+
+impl BwFloatBlockBitwidth {
+    pub(crate) fn code_bounds(self) -> (i32, i32) {
+        let half_range = 1 << (self as u32 - 1);
+        (-half_range, half_range - 1)
+    }
+
+    fn block_multiple(self) -> u32 {
+        match self {
+            Self::Int4 => 8,
+            Self::Int8 => 4,
+        }
+    }
+}
+
 /// Safe, owned Rust representation of QNN quantization encoding parameters.
 #[derive(Clone, Debug, PartialEq)]
 pub enum QuantEncoding {
@@ -133,6 +156,13 @@ pub enum QuantEncoding {
         num_blocks_per_axis: u32,
         block_scale_bitwidth: u32,
         block_scales_u8: Vec<u8>,
+    },
+    /// Signed block MatMul weights in an 8-bit container, with an output-major
+    /// `[N, K / block]` affine table.
+    BwFloatBlock {
+        bitwidth: BwFloatBlockBitwidth,
+        block_size: [u32; 4],
+        scale_offsets: Vec<(f32, f32)>,
     },
 }
 
@@ -227,6 +257,25 @@ impl QuantEncoding {
                 h.update((block_scales_u8.len() as u64).to_le_bytes());
                 h.update(block_scales_u8);
             }
+            Self::BwFloatBlock {
+                bitwidth,
+                block_size,
+                scale_offsets,
+            } => {
+                // Preserve the established INT8 identity while separating equal byte payloads.
+                h.update([match bitwidth {
+                    BwFloatBlockBitwidth::Int8 => 7u8,
+                    BwFloatBlockBitwidth::Int4 => 8u8,
+                }]);
+                for &size in block_size {
+                    h.update(size.to_le_bytes());
+                }
+                h.update((scale_offsets.len() as u64).to_le_bytes());
+                for &(scale, offset) in scale_offsets {
+                    h.update(scale.to_le_bytes());
+                    h.update(offset.to_le_bytes());
+                }
+            }
         }
     }
 }
@@ -301,6 +350,11 @@ enum OwnedQuantStorage {
         entries: Box<[Qnn_ScaleOffset_t]>,
         block_scales: Box<[u8]>,
         struct_box: Box<Qnn_BlockwiseExpansion_t>,
+    },
+    BwFloatBlock {
+        bitwidth: BwFloatBlockBitwidth,
+        block_size: Box<[u32; 4]>,
+        entries: Box<[Qnn_FloatScaleOffset_t]>,
     },
 }
 
@@ -396,6 +450,72 @@ impl OwnedQnnTensor {
                     entries,
                     block_scales,
                     struct_box,
+                }
+            }
+            QuantEncoding::BwFloatBlock {
+                bitwidth,
+                block_size,
+                scale_offsets,
+            } => {
+                let expected_bytes = match (dims, *block_size) {
+                    ([1, 1, k, n], [1, 1, block, 1])
+                        if block > 0
+                            && block.is_multiple_of(bitwidth.block_multiple())
+                            && *k > 0
+                            && *n > 0
+                            && k.is_multiple_of(block)
+                            && (k / block).checked_mul(*n).map(|count| count as usize)
+                                == Some(scale_offsets.len()) =>
+                    {
+                        k.checked_mul(*n).map(|count| count as usize)
+                    }
+                    _ => None,
+                };
+                if tensor_type != QNN_TENSOR_TYPE_STATIC
+                    || data_type != QNN_DATATYPE_SFIXED_POINT_8
+                    || expected_bytes.is_none()
+                    || static_bytes.is_some_and(|bytes| Some(bytes.len()) != expected_bytes)
+                    || scale_offsets.iter().any(|&(scale, offset)| {
+                        !scale.is_finite() || scale <= 0.0 || !offset.is_finite()
+                    })
+                {
+                    return Err(QnnError::InvalidConfig {
+                        field: "tensor.quantization",
+                        reason: format!(
+                            "tensor '{name}': BW_FLOAT_BLOCK requires static SFIXED8 [1, 1, K, N] \
+                             weights, complete K blocks with width divisible by {}, K * N coefficient \
+                             bytes, and N * (K / block) finite affine entries with positive scales; \
+                             got tensor_type={tensor_type}, dtype=0x{data_type:04x}, dims={dims:?}, \
+                             bitwidth={bitwidth:?}, block_size={block_size:?}, entries={}, client_bytes={:?}",
+                            bitwidth.block_multiple(),
+                            scale_offsets.len(),
+                            static_bytes.map(<[u8]>::len),
+                        ),
+                    });
+                }
+                let (min, max) = bitwidth.code_bounds();
+                if *bitwidth == BwFloatBlockBitwidth::Int4
+                    && let Some(bytes) = static_bytes
+                    && let Some((index, &code)) = bytes
+                        .iter()
+                        .enumerate()
+                        .find(|&(_, &byte)| !(min..=max).contains(&i32::from(byte as i8)))
+                {
+                    return Err(QnnError::InvalidConfig {
+                        field: "tensor.client_buffer",
+                        reason: format!(
+                            "tensor '{name}': coefficient {index} is 0x{code:02x}; \
+                             sign-extend each INT4 code into its own byte for BW_FLOAT_BLOCK"
+                        ),
+                    });
+                }
+                OwnedQuantStorage::BwFloatBlock {
+                    bitwidth: *bitwidth,
+                    block_size: Box::new(*block_size),
+                    entries: scale_offsets
+                        .iter()
+                        .map(|&(scale, offset)| Qnn_FloatScaleOffset_t { scale, offset })
+                        .collect(),
                 }
             }
         };
@@ -517,6 +637,21 @@ impl OwnedQnnTensor {
                     },
                 }
             }
+            OwnedQuantStorage::BwFloatBlock {
+                bitwidth,
+                block_size,
+                entries,
+            } => Qnn_QuantizeParams_t {
+                encodingDefinition: QNN_DEFINITION_DEFINED,
+                quantizationEncoding: QNN_QUANTIZATION_ENCODING_BW_FLOAT_BLOCK,
+                __bindgen_anon_1: Qnn_QuantizeParams_t__bindgen_ty_1 {
+                    bwFloatBlockEncoding: Qnn_BwFloatBlockEncoding_t {
+                        bitwidth: *bitwidth as u32,
+                        blockSize: block_size.as_mut_ptr(),
+                        floatScaleOffset: entries.as_mut_ptr(),
+                    },
+                },
+            },
         };
 
         let client_buf = match &mut self.static_bytes {
@@ -683,9 +818,12 @@ pub struct QnnSharedContext {
     context_id: String,
     runtime: Arc<QnnRuntime>,
     inner: Mutex<SharedContextInner>,
+    #[cfg(all(windows, target_arch = "aarch64"))]
+    mapped_context: Option<crate::mapped_context::MappedContext>,
 }
 
-// SAFETY: `QnnRuntime` is `Send + Sync` and `inner` is protected by a `Mutex`.
+// SAFETY: `QnnRuntime` is `Send + Sync`, `inner` is protected by a `Mutex`,
+// and the mapped context only shares immutable file bytes and a locked DMA registry.
 unsafe impl Send for QnnSharedContext {}
 unsafe impl Sync for QnnSharedContext {}
 
@@ -721,6 +859,8 @@ impl QnnSharedContext {
                 next_graph_ordinal: 0,
                 stats: SharedContextStats::default(),
             }),
+            #[cfg(all(windows, target_arch = "aarch64"))]
+            mapped_context: None,
         }))
     }
 
@@ -785,12 +925,27 @@ impl QnnSharedContext {
             ));
         }
 
+        Ok(Self::adopt_binary(
+            runtime,
+            ctx_handle,
+            #[cfg(all(windows, target_arch = "aarch64"))]
+            None,
+        ))
+    }
+
+    fn adopt_binary(
+        runtime: Arc<QnnRuntime>,
+        ctx_handle: Qnn_ContextHandle_t,
+        #[cfg(all(windows, target_arch = "aarch64"))] mapped_context: Option<
+            crate::mapped_context::MappedContext,
+        >,
+    ) -> Arc<Self> {
         let context_id = format!(
             "{}:dev{}:bin",
             runtime.backend().provider_name(),
             runtime.config().device_ordinal
         );
-        Ok(Arc::new(Self {
+        Arc::new(Self {
             context_id,
             runtime,
             inner: Mutex::new(SharedContextInner {
@@ -802,7 +957,9 @@ impl QnnSharedContext {
                 next_graph_ordinal: 0,
                 stats: SharedContextStats::default(),
             }),
-        }))
+            #[cfg(all(windows, target_arch = "aarch64"))]
+            mapped_context,
+        })
     }
 
     /// Load a shared `.bin` context binary from disk via [`Self::from_binary`].
@@ -812,6 +969,31 @@ impl QnnSharedContext {
             source,
         })?;
         Self::from_binary(runtime, &bytes)
+    }
+
+    /// Load an HTP context using read-only FastRPC DMA imports from its file.
+    ///
+    /// Requires Windows ARM64, the QNN 2.40+ callback table, the read-only
+    /// QnnSystem metadata API, and a FastRPC driver that supports file-backed
+    /// DMA imports. This is opt-in and does not fall back to copying the
+    /// binary. Use [`Self::from_binary_file`] for normal loading.
+    pub fn from_mapped_binary_file(runtime: Arc<QnnRuntime>, path: &Path) -> Result<Arc<Self>> {
+        #[cfg(all(windows, target_arch = "aarch64"))]
+        {
+            let mapped = crate::mapped_context::MappedContext::load(Arc::clone(&runtime), path)?;
+            Ok(Self::adopt_binary(runtime, mapped.handle(), Some(mapped)))
+        }
+        #[cfg(not(all(windows, target_arch = "aarch64")))]
+        {
+            Err(QnnError::InvalidConfig {
+                field: "context_binary",
+                reason: format!(
+                    "read-only DMA mapping of {} context '{}' requires Windows ARM64 HTP; use from_binary_file instead",
+                    runtime.backend(),
+                    path.display()
+                ),
+            })
+        }
     }
 
     pub fn runtime(&self) -> &Arc<QnnRuntime> {
@@ -861,6 +1043,19 @@ impl QnnSharedContext {
         quant: &QuantEncoding,
         raw_bytes: &[u8],
     ) -> Result<RegisteredContextWeight> {
+        self.register_weight(data_type, dims, quant, raw_bytes)
+            .map(|(weight, _)| weight)
+    }
+
+    /// Return the prepared backing if context registration was attempted but
+    /// declined; the caller can pin it through graph-local finalization.
+    pub(crate) fn register_weight(
+        &self,
+        data_type: Qnn_DataType_t,
+        dims: &[u32],
+        quant: &QuantEncoding,
+        raw_bytes: &[u8],
+    ) -> Result<(RegisteredContextWeight, Option<Box<OwnedQnnTensor>>)> {
         let weight_id = WeightId::compute(data_type, dims, quant, raw_bytes);
         let mut inner = self.inner.lock().expect("QnnSharedContext mutex poisoned");
 
@@ -870,7 +1065,7 @@ impl QnnSharedContext {
                 .stats
                 .deduplicated_bytes_saved
                 .saturating_add(raw_bytes.len() as u64);
-            return Ok(existing);
+            return Ok((existing, None));
         }
 
         if inner.from_binary {
@@ -883,10 +1078,11 @@ impl QnnSharedContext {
         }
 
         let qnn_name = format!("w_shared_{}", weight_id.short_hex());
-        let (is_context_tensor, context_tensor_id) = if inner.context_tensors_supported
+        let (is_context_tensor, context_tensor_id, graph_local_backing) = if inner
+            .context_tensors_supported
             && let Some(create_ctx_tensor) = self.runtime.vtable().tensorCreateContextTensor
         {
-            let mut owned = OwnedQnnTensor::new(
+            let mut owned = Box::new(OwnedQnnTensor::new(
                 0,
                 &qnn_name,
                 QNN_TENSOR_TYPE_STATIC,
@@ -894,19 +1090,20 @@ impl QnnSharedContext {
                 dims,
                 quant,
                 Some(raw_bytes),
-            )?;
+            )?);
             let mut raw_tensor = owned.to_raw_tensor();
             // SAFETY: `owned` remains live and unmoved for the synchronous call.
             let status = unsafe { create_ctx_tensor(inner.context_handle, &mut raw_tensor) };
             if status == QNN_SUCCESS {
                 // SAFETY: `raw_tensor` is V1 and written by QNN with its assigned ID.
                 let assigned_id = unsafe { qnn_tensor_id(&raw_tensor) };
-                (true, assigned_id)
-            } else if (status & 0xFFFF) == 1000 {
-                // Backend returned QNN_COMMON_ERROR_NOT_SUPPORTED for context tensors:
-                // cache this capability and register per-graph with the identical shared name.
+                (true, assigned_id, None)
+            } else if (status & 0xFFFF) == u64::from(crate::ffi::QNN_COMMON_ERROR_NOT_SUPPORTED) {
+                // The rejected registration owns no QNN tensor. Hand its pinned
+                // backing to graph registration rather than staging the bytes again.
                 inner.context_tensors_supported = false;
-                (false, 0)
+                owned.set_id(0);
+                (false, 0, Some(owned))
             } else {
                 return Err(QnnError::from_status(
                     self.runtime.backend(),
@@ -919,7 +1116,7 @@ impl QnnSharedContext {
                 ));
             }
         } else {
-            (false, 0)
+            (false, 0, None)
         };
 
         let entry = RegisteredContextWeight {
@@ -937,7 +1134,7 @@ impl QnnSharedContext {
             .stats
             .unique_weight_bytes
             .saturating_add(raw_bytes.len() as u64);
-        Ok(entry)
+        Ok((entry, graph_local_backing))
     }
 
     /// Create a new QNN graph inside this shared context with backend-specific HTP or GPU
@@ -1198,6 +1395,11 @@ impl nxrt_ep_api::SharedEpContextArtifact for QnnSharedContextArtifact {
 
 impl Drop for QnnSharedContext {
     fn drop(&mut self) {
+        #[cfg(all(windows, target_arch = "aarch64"))]
+        if let Some(mapped) = self.mapped_context.take() {
+            drop(mapped);
+            return;
+        }
         let inner = self
             .inner
             .get_mut()
@@ -1211,6 +1413,18 @@ impl Drop for QnnSharedContext {
             inner.context_handle = std::ptr::null_mut();
         }
     }
+}
+
+#[cfg(all(test, not(all(windows, target_arch = "aarch64"))))]
+#[test]
+fn mapped_context_requires_explicit_platform_support() {
+    let (runtime, _) = crate::mock::mock_runtime(crate::QnnConfig::htp(), false, false, false);
+    let error = QnnSharedContext::from_mapped_binary_file(runtime, Path::new("not-opened.bin"))
+        .expect_err("explicit mapping must not attempt a copied load on unsupported platforms");
+    assert!(
+        matches!(error, QnnError::InvalidConfig { field: "context_binary", reason }
+        if reason.contains("Windows ARM64 HTP") && reason.contains("from_binary_file"))
+    );
 }
 
 fn create_qnn_context(runtime: &QnnRuntime) -> Result<Qnn_ContextHandle_t> {

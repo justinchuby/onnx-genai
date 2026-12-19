@@ -33,6 +33,13 @@ For `float32` Q2_K packed expert projections, the Arm CPU kernel decodes
 coefficients in NEON registers and keeps the scalar kernel's sequential,
 non-FMA FP32 reduction. It does not requantize activations or repack weights.
 
+For streamed `float32` Q8_0 projections on Arm64 with FP16 and dot-product
+instructions, prefill reuses each register-decoded group of four packed
+features across four existing split15 activation rows. It retains the
+single-row kernel's separate even/odd FP32 FMA chains, without changing the
+packed layout, allocating additional weight storage, or changing the
+single-row and partial-tile paths.
+
 For the integer formats it supports, CUDA quantizes each activation row once
 into GPU-private code, scale and (for `q8_k`) 16-code-sum planes in the
 kernel's declared workspace
@@ -51,6 +58,17 @@ out-of-range expert id writes a zero row and is reported like the float path
 sm_80+ batches of at least `max(64, groups)` routes are bucketed by expert on
 the device and projected as expert-grouped tensor-core tiles with the same
 per-element arithmetic.
+
+For multi-row projections on tensor-core devices, CUDA uses pipelined tiles:
+activation codes are staged into shared memory with asynchronous copies while
+the next K step of weights is prefetched into registers. Q4_K/Q5_K/Q6_K tiles
+step half a super-block and fold each super-block in K order; Q8_0/Q4_0/Q5_0
+tiles step four blocks and fold each block in K order, both with the same
+rounded multiplies and adds as the row kernels. Tall 128-row tiles are used
+when the projection fills every SM twice, otherwise 64-row tiles. A bank
+without the load alignment, a q8_0-family bank with an odd number of blocks
+per row, or a device without the shared-memory budget uses the earlier
+tensor-core tiles.
 
 On Windows Arm64, the CPU `PackedGroupedMatMul` integer path can dispatch rows
 in expert order for parallel prefill of at least 128 tokens and 64 output

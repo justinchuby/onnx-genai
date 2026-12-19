@@ -34,12 +34,29 @@ pub(super) fn resize_image(
             *max_patches,
             *pooling_kernel_size,
         )?,
+        Some(DynamicResize::LongestEdgeOpenCv { .. }) => {
+            anyhow::bail!(
+                "OpenCV float resize cannot produce an RGB8 tile; use the unpadded float preprocessing path"
+            )
+        }
         None => (config.width, config.height),
     };
     resize_image_to(image, config, width, height)
 }
 
 fn pixel_area_size(
+    width: u32,
+    height: u32,
+    min_pixels: usize,
+    max_pixels: usize,
+    multiple: usize,
+) -> anyhow::Result<(u32, u32)> {
+    let (width, height) = pixel_area_dimensions(width, height, min_pixels, max_pixels, multiple)?;
+    validate_image_dimensions(width, height, "pixel_area resize")?;
+    Ok((width, height))
+}
+
+pub(super) fn pixel_area_dimensions(
     width: u32,
     height: u32,
     min_pixels: usize,
@@ -64,7 +81,6 @@ fn pixel_area_size(
         resized_height = ((height as f64 * beta / multiple as f64).ceil() as u32).max(1) * multiple;
         resized_width = ((width as f64 * beta / multiple as f64).ceil() as u32).max(1) * multiple;
     }
-    validate_image_dimensions(resized_width, resized_height, "pixel_area resize")?;
     Ok((resized_width, resized_height))
 }
 
@@ -230,16 +246,22 @@ pub(super) fn normalize_tile(
         .try_reserve_exact(element_count)
         .context("failed to allocate normalized image tile")?;
     for channel in 0..CHANNELS {
-        values.extend(image.pixels().map(|pixel| {
-            operations.iter().fold(
-                f32::from(pixel[channel]),
-                |value, operation| match operation {
-                    ValueOp::Divide(divisor) => value / divisor,
-                    ValueOp::Rescale(scale) => value * scale,
-                    ValueOp::Normalize { mean, std } => (value - mean[channel]) / std[channel],
-                },
-            )
-        }));
+        values.extend(
+            image
+                .pixels()
+                .map(|pixel| apply_value_ops(f32::from(pixel[channel]), channel, operations)),
+        );
     }
+
     Ok(values)
+}
+
+pub(super) fn apply_value_ops(input: f32, channel: usize, operations: &[ValueOp]) -> f32 {
+    operations
+        .iter()
+        .fold(input, |value, operation| match operation {
+            ValueOp::Divide(divisor) => value / divisor,
+            ValueOp::Rescale(scale) => value * scale,
+            ValueOp::Normalize { mean, std } => (value - mean[channel]) / std[channel],
+        })
 }

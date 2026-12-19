@@ -46,6 +46,7 @@ name = "pt2_e2e"
 required-features = ["pt2"]
 
 [features]
+ane = ["native-backend", "nxrt-server/ane"]
 default = ["cuda-13000", "nxrt-server/metrics", "native-backend"]
 # Standalone PT2 developer tool; not included in the unified CLI or wheel.
 pt2 = ["dep:onnx-torch-importer", "dep:nxrt-ir", "dep:nxrt-session"]

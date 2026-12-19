@@ -43,6 +43,33 @@ fn classify_encoded_error(source: image::ImageError, index: usize) -> anyhow::Er
 pub(super) struct ImageDecodeBudget {
     remaining_bytes: usize,
 }
+
+fn admitted_decoder(
+    bytes: &[u8],
+    index: usize,
+    remaining_bytes: usize,
+) -> anyhow::Result<(impl ImageDecoder + '_, usize)> {
+    let decoder = ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .with_context(|| format!("identify encoded image {index}"))?
+        .into_decoder()
+        .map_err(|error| classify_encoded_error(error, index))
+        .with_context(|| format!("read encoded image {index} header"))?;
+    let (width, height) = decoder.dimensions();
+    let pixels = u64::from(width) * u64::from(height);
+    ensure!(
+        pixels > 0 && pixels <= MAX_IMAGE_PIXELS as u64,
+        "encoded image {index} declares {width}x{height} pixels, outside the nonempty {MAX_IMAGE_PIXELS}-pixel input limit; reduce the image dimensions"
+    );
+    let required = usize::try_from(decoder.total_bytes())
+        .context("decoded image byte extent exceeds addressable Host memory")?;
+    ensure!(
+        required <= remaining_bytes,
+        "encoded image {index} needs {required} decoded bytes, above the remaining {remaining_bytes}-byte batch budget; reduce the image dimensions or count before decoding"
+    );
+    Ok((decoder, required))
+}
+
 impl ImageDecodeBudget {
     pub(super) fn new() -> Self {
         Self {
@@ -52,28 +79,13 @@ impl ImageDecodeBudget {
         }
     }
 
+    pub(super) fn dimensions(&self, bytes: &[u8]) -> anyhow::Result<(u32, u32)> {
+        let (decoder, _) = admitted_decoder(bytes, 0, self.remaining_bytes)?;
+        Ok(decoder.dimensions())
+    }
+
     pub(super) fn decode(&mut self, bytes: &[u8], index: usize) -> anyhow::Result<DynamicImage> {
-        let decoder = ImageReader::new(std::io::Cursor::new(bytes))
-            .with_guessed_format()
-            .with_context(|| format!("identify encoded image {index}"))?
-            .into_decoder()
-            .map_err(|error| classify_encoded_error(error, index))
-            .with_context(|| format!("read encoded image {index} header"))?;
-        let (width, height) = decoder.dimensions();
-        let pixels = u64::from(width)
-            .checked_mul(u64::from(height))
-            .context("encoded image pixel extent overflows")?;
-        ensure!(
-            pixels > 0 && pixels <= MAX_IMAGE_PIXELS as u64,
-            "encoded image {index} declares {width}x{height} pixels, outside the nonempty {MAX_IMAGE_PIXELS}-pixel input limit; reduce the image dimensions"
-        );
-        let required = usize::try_from(decoder.total_bytes())
-            .context("decoded image byte extent exceeds addressable Host memory")?;
-        ensure!(
-            required <= self.remaining_bytes,
-            "encoded image {index} needs {required} decoded bytes, above the remaining {}-byte batch budget; reduce the image dimensions or count before decoding",
-            self.remaining_bytes
-        );
+        let (decoder, required) = admitted_decoder(bytes, index, self.remaining_bytes)?;
         let image = DynamicImage::from_decoder(decoder)
             .map_err(|error| classify_encoded_error(error, index))
             .with_context(|| format!("decode admitted image {index}"))?;
@@ -84,6 +96,11 @@ impl ImageDecodeBudget {
         self.remaining_bytes -= image.as_bytes().len();
         Ok(image)
     }
+}
+
+/// Read and bound encoded image dimensions without allocating decoded pixels.
+pub fn encoded_image_dimensions(bytes: &[u8]) -> anyhow::Result<(u32, u32)> {
+    ImageDecodeBudget::new().dimensions(bytes)
 }
 
 #[cfg(test)]

@@ -261,6 +261,29 @@ pub fn to_dense_bool(view: &TensorView) -> Result<Vec<u8>> {
     read_strided::<u8>(view, DataType::Bool)
 }
 
+/// Boolean storage is byte-addressed. Keep noncanonical true values as bytes.
+pub(crate) fn borrow_dense_bool<'a>(op: &str, view: &'a TensorView<'_>) -> Result<Cow<'a, [u8]>> {
+    let read = StorageRead::<u8>::new(op, view, DataType::Bool)?;
+    if read.count == 0 {
+        return Ok(Cow::Borrowed(&[]));
+    }
+    if !view.is_contiguous() {
+        return to_dense_bool(view).map(Cow::Owned);
+    }
+    let ptr = view.data_ptr::<u8>();
+    if (ptr as usize).checked_add(read.count).is_none() {
+        return Err(EpError::KernelFailed(format!(
+            "{op}: boolean storage address wraps for shape {:?}; bind a valid host buffer",
+            view.shape
+        )));
+    }
+    // SAFETY: StorageRead validated host storage, byte dtype and addressable
+    // length. The contiguous bytes are live for the input view's borrow.
+    Ok(Cow::Borrowed(unsafe {
+        std::slice::from_raw_parts(ptr, read.count)
+    }))
+}
+
 /// Copy storage elements into an already admitted dense destination without
 /// widening, narrowing or allocating a tensor payload. The owning EP proves
 /// backing bounds and that the destination is disjoint from the source view.

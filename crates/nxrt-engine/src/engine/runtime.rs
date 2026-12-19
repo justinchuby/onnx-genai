@@ -1,6 +1,28 @@
 //! Runtime session, generation, and prefix-connector APIs.
 
 use super::*;
+
+#[cfg(feature = "native-backend")]
+#[derive(Clone, Copy)]
+enum NativePipelineCache {
+    Ordinary,
+    MediaHost,
+    MediaDevice(SessionId),
+}
+
+#[cfg(feature = "native-backend")]
+impl NativePipelineCache {
+    fn is_media(self) -> bool {
+        !matches!(self, Self::Ordinary)
+    }
+
+    fn invocation_owner(self) -> Option<SessionId> {
+        match self {
+            Self::MediaDevice(owner) => Some(owner),
+            _ => None,
+        }
+    }
+}
 #[cfg(feature = "native-backend")]
 use crate::PipelineGenerateRequest;
 
@@ -177,33 +199,19 @@ impl Engine {
     /// Numeric package defaults have one authority:
     /// `package.tokenizer.special_tokens`. Tokenizer assets supply spellings
     /// and chat templates, never an additional numeric stop set.
-    pub(crate) fn default_eos_token_ids(&self) -> anyhow::Result<Vec<TokenId>> {
-        if let Some(tokens) = self
+    pub(crate) fn default_end_token_policy(&self) -> anyhow::Result<EndTokenPolicy> {
+        let tokens = self
             .metadata
             .package
             .as_ref()
             .and_then(|package| package.tokenizer.as_ref())
-            .and_then(|tokenizer| tokenizer.special_tokens.as_ref())
-        {
-            return Ok(tokens.eos_token_id.clone());
-        }
-
-        Ok(self
-            .tokenizer
-            .as_deref()
-            .map(|tokenizer| tokenizer.legacy_eos_token_ids().to_vec())
-            .unwrap_or_default())
-    }
-
-    pub(crate) fn default_end_token_policy(&self) -> anyhow::Result<EndTokenPolicy> {
-        let eot = self
-            .metadata
-            .package
-            .as_ref()
-            .and_then(|p| p.tokenizer.as_ref())
-            .and_then(|t| t.special_tokens.as_ref())
-            .and_then(|t| t.eot_token_id);
-        EndTokenPolicy::new(self.default_eos_token_ids()?, eot)
+            .and_then(|tokenizer| tokenizer.special_tokens.as_ref());
+        EndTokenPolicy::new(
+            tokens
+                .map(|tokens| tokens.eos_token_id.clone())
+                .unwrap_or_default(),
+            tokens.and_then(|tokens| tokens.eot_token_id),
+        )
     }
 
     /// Apply the model's stop condition to a request.
@@ -488,14 +496,48 @@ impl Engine {
             options: request.request.options.clone(),
         };
         self.with_native_parameter_bindings(bindings, |engine| {
-            engine.generate_native_cold_with_callback_with_bound_adapters(
+            let media = engine
+                ._prepared_model
+                .as_ref()
+                .and_then(|model| model.image_input_contract())
+                .is_some_and(|contract| request.inputs.contains_key(contract.encoded_input));
+            let cache = if !media {
+                NativePipelineCache::Ordinary
+            } else if engine
+                .native_session
+                .as_ref()
+                .is_some_and(|native| native.supports_past_snapshots())
+            {
+                // Host can roll back the old physical media boundary, even
+                // though its lexical tokens cannot prove a reusable prefix.
+                NativePipelineCache::MediaHost
+            } else {
+                anyhow::ensure!(
+                    !engine.native_active_session.is_some_and(|id| {
+                        engine.native_default_session != Some(id)
+                            && engine.native_session.as_ref().is_some_and(|native| {
+                                native.current_len() != 0 && !native.supports_past_snapshots()
+                            })
+                    }),
+                    "paired media generation cannot replace the active named Native device state; close the conversation or use a separate worker for stateless media"
+                );
+                NativePipelineCache::MediaDevice(engine.create_native_session_state()?)
+            };
+            let result = engine.generate_native_cold_with_callback_with_bound_adapters(
                 generation,
                 policy,
                 control.as_ref(),
                 admission_callback,
                 callback,
-                Some(request),
-            )
+                Some((request, cache)),
+            );
+            if let Some(id) = cache.invocation_owner() {
+                engine.native_sessions.remove(&id);
+                if engine.native_active_session == Some(id) {
+                    engine.native_active_session = None;
+                }
+            }
+            result
         })
     }
 
@@ -507,8 +549,13 @@ impl Engine {
         control: Option<&crate::pipeline::GenerationControl>,
         mut admission_callback: Option<&mut dyn FnMut()>,
         callback: Option<&mut GenerateTokenCallback<'_>>,
-        mut pipeline_request: Option<PipelineGenerateRequest>,
+        pipeline: Option<(PipelineGenerateRequest, NativePipelineCache)>,
     ) -> anyhow::Result<GenerateResult> {
+        let (mut pipeline_request, cache) = pipeline
+            .map_or((None, NativePipelineCache::Ordinary), |(request, cache)| {
+                (Some(request), cache)
+            });
+        let invocation_owner = cache.invocation_owner();
         self.workflow.discard_committed_output_publications();
         self.resolve_native_speculation_options(&mut request.options);
         reject_native_request_speculation(&request.options)?;
@@ -529,18 +576,14 @@ impl Engine {
         if prompt_tokens.is_empty() && pipeline_request.is_none() {
             anyhow::bail!("prompt must contain at least one token");
         }
-        let prompt_positions = match pipeline_request.as_ref().and_then(|request| {
-            self._prepared_model
-                .as_ref()
-                .and_then(|model| model.image_input_contract())
-                .filter(|contract| request.inputs.contains_key(contract.encoded_input))
-        }) {
-            Some(contract) => prompt_tokens
-                .len()
-                .checked_add(contract.feature_positions)
-                .context("expanded Native prompt positions overflow")?,
-            None => prompt_tokens.len(),
+        let image_positions = match (self._prepared_model.as_ref(), pipeline_request.as_ref()) {
+            (Some(model), Some(request)) => model.image_feature_positions(request)?,
+            _ => 0,
         };
+        let prompt_positions = prompt_tokens
+            .len()
+            .checked_add(image_positions)
+            .context("expanded Native prompt positions overflow")?;
         options.max_context = self.max_context_for_request(&options);
         self.apply_generation_context_limit(prompt_positions, &mut options)?;
         let chain = self
@@ -572,7 +615,10 @@ impl Engine {
             "workflow producer inputs require ordinary per-step Native decode; disable speculative token blocks for this request"
         );
         // Cold describes input reuse, not retirement of newly evaluated state.
-        let retained = self.default_native_session()?;
+        let retained = match invocation_owner {
+            Some(owner) => owner,
+            None => self.default_native_session()?,
+        };
         let next_version = self.next_native_commit_version(retained)?;
         let scheduler_session_id = retained;
         // Admit isolated proposer storage before reset/workspace preparation.
@@ -592,14 +638,14 @@ impl Engine {
                 &prompt_tokens,
                 chain.allocation_scope().clone(),
             )?),
-            Some((NativeSpeculationKind::Qwen4Mtp, width)) => {
+            Some((NativeSpeculationKind::GgufMtp, width)) => {
                 let runner = self
                     .proposer_pool
                     .lock()
                     .map_err(|_| anyhow::anyhow!("proposer pool lock poisoned"))?
                     .mtp()
-                    .context("Qwen4 MTP request has no loaded MTP sidecar in proposer pool; attach one with --mtp-model or POST /v1/speculative")?;
-                Some(crate::native_speculative::NativeSpeculativeExecution::qwen4_mtp(runner, width))
+                    .context("GGUF MTP request has no loaded MTP sidecar in proposer pool; attach one with --mtp-model or POST /v1/speculative")?;
+                Some(crate::native_speculative::NativeSpeculativeExecution::gguf_mtp(runner, width))
             }
             Some((NativeSpeculationKind::DFlash2, width)) => {
                 let runner = self
@@ -783,11 +829,11 @@ impl Engine {
                                     .context("Native n-gram plan lost its prepared proposer")?,
                             )
                         }
-                        NativeSpeculationKind::Qwen4Mtp => {
+                        NativeSpeculationKind::GgufMtp => {
                             crate::native_speculative::NativeSpeculativeDriver::from_execution(
                                 native_session,
                                 prepared_speculation.context(
-                                    "Native Qwen4 MTP cold request lost its prepared proposer",
+                                    "Native GGUF MTP cold request lost its prepared proposer",
                                 )?,
                             )
                         }
@@ -856,7 +902,7 @@ impl Engine {
                 self.last_speculative_stats = stats;
                 if let Ok(mut pool) = self.proposer_pool.lock() {
                     let strategy = match plan.kind {
-                        NativeSpeculationKind::Qwen4Mtp => "mtp",
+                        NativeSpeculationKind::GgufMtp => "mtp",
                         NativeSpeculationKind::DFlash2 => "dflash2",
                         NativeSpeculationKind::Dmtp => "dmtp",
                         NativeSpeculationKind::GgufEagle3 => "eagle3",
@@ -909,11 +955,15 @@ impl Engine {
             if let Some(control) = control {
                 control.require_commit()?;
             }
-            let history = self.admit_native_token_history(
-                chain.allocation_scope().clone(),
-                &prompt_tokens,
-                &result.token_ids,
-            )?;
+            let history = if cache.is_media() {
+                TokenIds::default()
+            } else {
+                self.admit_native_token_history(
+                    chain.allocation_scope().clone(),
+                    &prompt_tokens,
+                    &result.token_ids,
+                )?
+            };
             result.prepare_history(history)
         });
         super::turn_lifecycle::resolve_turn(
@@ -924,12 +974,20 @@ impl Engine {
             result,
             |engine, turn, prepared| {
                 let committed = turn.commit()?;
-                engine
-                    .native_sessions
-                    .get_mut(&retained)
-                    .expect("exclusive Native commit retains its logical owner")
-                    .commit_version = next_version;
+                if invocation_owner.is_none() {
+                    engine
+                        .native_sessions
+                        .get_mut(&retained)
+                        .expect("exclusive Native commit retains its logical owner")
+                        .commit_version = next_version;
+                }
                 let (mut result, history, map) = prepared.complete(committed)?;
+                if invocation_owner.is_some() {
+                    // This decoder boundary contains media rows, not a
+                    // token-only prefix. Never publish it to the request cache.
+                    result.retained_cache_tokens = 0;
+                    return Ok((result, ()));
+                }
                 let stamp = engine.touch_native_session();
                 let state = engine
                     .native_sessions
@@ -937,17 +995,23 @@ impl Engine {
                     .expect("admitted default cache remains until commit");
                 state.tokens = history;
                 state.retained_execution = None;
-                if let Some(map) = map {
+                if cache.is_media() {
+                    state.ngram_checkpoint = None;
+                } else if let Some(map) = map {
                     state.ngram_checkpoint = Some(map);
                 }
                 state.last_access = stamp;
                 engine.native_active_session = Some(retained);
                 engine.evict_native_sessions(retained);
-                result.retained_cache_tokens = engine
-                    .native_session
-                    .as_ref()
-                    .context("committed Native cache is absent")?
-                    .current_len();
+                result.retained_cache_tokens = if cache.is_media() {
+                    0
+                } else {
+                    engine
+                        .native_session
+                        .as_ref()
+                        .context("committed Native cache is absent")?
+                        .current_len()
+                };
                 Ok((result, ()))
             },
             |_, _| Ok(()),

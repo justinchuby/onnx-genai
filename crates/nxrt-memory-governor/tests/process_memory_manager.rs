@@ -910,6 +910,16 @@ fn quarantined_rollback_keeps_charge_and_prevents_reuse() {
     );
     assert_eq!(snapshot.allocations[0].charged_bytes, 256);
 
+    let idle = fixture
+        .manager
+        .register_holder(&fixture.authority, "unrelated request", None)
+        .unwrap();
+    fixture.manager.unregister_holder(&idle).unwrap();
+    assert!(matches!(
+        fixture.manager.unregister_holder(&fixture.holder),
+        Err(AllocationTransactionError::HolderInUse(id)) if id == fixture.holder.id()
+    ));
+
     let second = binding
         .allocate(
             AllocationRequest::managed(

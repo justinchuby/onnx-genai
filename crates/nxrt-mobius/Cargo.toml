@@ -19,7 +19,12 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 
+[features]
+opset-e2e-cuda = ["nxrt-session/cuda"]
+
 [dev-dependencies]
+onnx-std = { workspace = true }
+nxrt-ep-api = { workspace = true }
 nxrt-preprocess = { workspace = true }
 nxrt-ep-cpu = { workspace = true }
 nxrt-ep-qnn = { workspace = true }

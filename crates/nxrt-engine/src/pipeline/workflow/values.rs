@@ -272,6 +272,17 @@ pub(crate) fn literal_element_bytes(
                 let code = nxrt_ep_api::float8_cast::Float8::E4M3FN.encode(*value, options);
                 Ok((vec![code], DataType::Float8E4M3FN))
             }
+            "float8_e5m2" | "fp8_e5m2" => {
+                let options = nxrt_ep_api::float8_cast::CastAttributes::defaults(19)
+                    .resolve(
+                        "Cast",
+                        nxrt_ir::DataType::Float32,
+                        nxrt_ir::DataType::Float8E5M2,
+                    )
+                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+                let code = nxrt_ep_api::float8_cast::Float8::E5M2.encode(*value, options);
+                Ok((vec![code], DataType::Float8E5M2))
+            }
             _ => anyhow::bail!(
                 "floating-point workflow literal is incompatible with declared dtype '{dtype}'"
             ),
@@ -497,26 +508,6 @@ pub(super) fn resolve_workflow_shape(
         .collect()
 }
 
-pub(super) fn resolve_workflow_adapter_shape(
-    contract: &TensorContract,
-    _symbols: &HashMap<String, i64>,
-) -> anyhow::Result<Vec<i64>> {
-    contract
-        .shape
-        .iter()
-        .map(|dimension| match dimension {
-            TensorDimension::Fixed(value) => Ok(*value),
-            // Adapter outputs are produced before their concrete dimensions
-            // exist. A symbol here is a typed dynamic axis, not permission to
-            // borrow an equal-spelled extent from another component artifact
-            // (for example a source image and generated latent that both call
-            // their private axes "height").
-            TensorDimension::Symbol(_) => Ok(-1),
-            TensorDimension::Any => Ok(-1),
-        })
-        .collect()
-}
-
 pub(super) fn workflow_iteration_value(
     index: usize,
     contract: &TensorContract,
@@ -661,6 +652,7 @@ pub(super) fn resolve_component_output_shapes(
     symbols: &HashMap<String, i64>,
     dynamic_symbols: &std::collections::HashSet<String>,
     precomputed_companions: Option<&std::collections::BTreeSet<String>>,
+    dynamic_output_axes: Option<&HashMap<String, Vec<usize>>>,
 ) -> std::collections::BTreeMap<String, Vec<usize>> {
     let mut resolved = std::collections::BTreeMap::new();
     let owned_companions;
@@ -681,10 +673,15 @@ pub(super) fn resolve_component_output_shapes(
         let Some(contract) = declaration.ports.outputs.get(port) else {
             continue;
         };
+        let port_dynamic_axes = dynamic_output_axes.and_then(|map| map.get(port));
         let shape = &contract.shape;
         let mut dims = Vec::with_capacity(shape.len());
         let mut fully_known = true;
-        for dim in shape {
+        for (axis, dim) in shape.iter().enumerate() {
+            if port_dynamic_axes.is_some_and(|axes| axes.contains(&axis)) {
+                fully_known = false;
+                break;
+            }
             match dim {
                 TensorDimension::Fixed(value) if *value >= 0 => dims.push(*value as usize),
                 TensorDimension::Symbol(symbol) if !dynamic_symbols.contains(symbol) => {
@@ -745,6 +742,90 @@ pub(crate) fn validate_workflow_value(
         symbols,
         dynamic_symbols,
     )
+}
+
+/// Validate one component output whose `recurrence_axes` belong to a declared
+/// `Growing` or `Bounded` state cell. Non-recurrence axes still unify strictly
+/// against `symbols` (the invocation's input symbols), while `recurrence_axes`
+/// unify strictly against `recurrence_symbols` across sibling successor outputs
+/// (for example `present_key` and `present_value` must still agree on `kv_seq`).
+pub(super) fn validate_workflow_value_with_recurrence_axes(
+    name: &str,
+    value: &Value,
+    contract: &TensorContract,
+    symbols: &mut HashMap<String, i64>,
+    dynamic_symbols: &std::collections::HashSet<String>,
+    recurrence_axes: &[usize],
+    recurrence_symbols: &mut HashMap<String, i64>,
+) -> anyhow::Result<()> {
+    let dtype = value.dtype();
+    let shape = value.shape();
+    let expected_dtype = workflow_value_dtype(name, &contract.dtype)?;
+    if dtype != expected_dtype {
+        anyhow::bail!(
+            "workflow value '{name}' has dtype {:?}, expected {}",
+            dtype,
+            contract.dtype
+        );
+    }
+    if shape.len() != contract.rank() {
+        anyhow::bail!(
+            "workflow value '{name}' has rank {}, but required shape {:?} has rank {}",
+            shape.len(),
+            contract.shape,
+            contract.rank()
+        );
+    }
+    for (axis, (declared, actual)) in contract.shape.iter().zip(shape).enumerate() {
+        let symbolic_actual = if contract.batch_layout.request_axis() == Some(axis) {
+            let factor = i64::try_from(contract.batch_layout.request_expansion_factor())?;
+            anyhow::ensure!(
+                factor > 0,
+                "workflow value '{name}' has a zero request expansion factor"
+            );
+            if actual % factor != 0 {
+                anyhow::bail!(
+                    "workflow value '{name}' axis {axis} is {actual}, which is not divisible \
+                         by its request expansion factor {factor}"
+                );
+            }
+            actual / factor
+        } else {
+            *actual
+        };
+        let is_recurrence_axis = recurrence_axes.contains(&axis);
+        match declared {
+            TensorDimension::Fixed(expected) if expected != actual => anyhow::bail!(
+                "workflow value '{name}' axis {axis} is {actual}, expected {expected}"
+            ),
+            TensorDimension::Symbol(symbol) if is_recurrence_axis => {
+                match recurrence_symbols.get(symbol) {
+                    Some(expected) if *expected != symbolic_actual => anyhow::bail!(
+                        "workflow value '{name}' axis {axis} binds recurrence symbol '{symbol}' to \
+                         {symbolic_actual}, but sibling successor output already bound it to {expected}"
+                    ),
+                    Some(_) => {}
+                    None => {
+                        recurrence_symbols.insert(symbol.clone(), symbolic_actual);
+                    }
+                }
+            }
+            TensorDimension::Symbol(symbol) if dynamic_symbols.contains(symbol) => {}
+            TensorDimension::Symbol(symbol) => match symbols.get(symbol) {
+                Some(expected) if *expected != symbolic_actual => anyhow::bail!(
+                    "workflow value '{name}' axis {axis} binds symbol '{symbol}' to \
+                         {symbolic_actual}, but it was already {expected}"
+                ),
+                Some(_) => {}
+                None => {
+                    symbols.insert(symbol.clone(), symbolic_actual);
+                }
+            },
+            TensorDimension::Fixed(_) => {}
+            TensorDimension::Any => {}
+        }
+    }
+    Ok(())
 }
 
 /// Resolve the actual numeric Value carrier independently of tensor geometry.
@@ -1006,29 +1087,57 @@ pub(super) fn validate_and_publish_component_outputs(
     values: &mut PipelineTensors,
     component_symbols: &mut HashMap<String, i64>,
     component_dynamic_symbols: &std::collections::HashSet<String>,
+    dynamic_output_axes: Option<&HashMap<String, Vec<usize>>>,
     expected_requests: usize,
 ) -> anyhow::Result<()> {
     let mut pending: Vec<(String, &str, Value)> = Vec::with_capacity(produced.len());
+    let mut recurrence_output_symbols: HashMap<String, i64> = HashMap::new();
     for (port, tensor) in produced {
         let Some(value_ref) = output_bindings.get(&port) else {
             continue;
         };
         if let Some(contract) = declaration.ports.outputs.get(&port) {
-            validate_workflow_value(
-                value_ref,
-                &tensor,
-                contract,
-                component_symbols,
-                component_dynamic_symbols,
-            )?;
+            if let Some(axes) = dynamic_output_axes.and_then(|map| map.get(&port))
+                && !axes.is_empty()
+            {
+                validate_workflow_value_with_recurrence_axes(
+                    value_ref,
+                    &tensor,
+                    contract,
+                    component_symbols,
+                    component_dynamic_symbols,
+                    axes,
+                    &mut recurrence_output_symbols,
+                )?;
+            } else {
+                validate_workflow_value(
+                    value_ref,
+                    &tensor,
+                    contract,
+                    component_symbols,
+                    component_dynamic_symbols,
+                )?;
+            }
         }
         pending.push((port, value_ref.as_str(), tensor));
     }
 
-    let inputs = input_bindings
-        .iter()
-        .filter_map(|(port, value_ref)| values.get(value_ref).map(|value| (port.as_str(), value)))
-        .collect::<Vec<_>>();
+    let has_token_packed_outputs = declaration.ports.outputs.values().any(|contract| {
+        matches!(
+            contract.batch_layout,
+            nxrt_metadata::BatchLayout::TokenPacked { .. }
+        )
+    });
+    let inputs = if has_token_packed_outputs {
+        input_bindings
+            .iter()
+            .filter_map(|(port, value_ref)| {
+                values.get(value_ref).map(|value| (port.as_str(), value))
+            })
+            .collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
     let outputs = pending
         .iter()
         .map(|(port, _, value)| (port.as_str(), value))
@@ -1450,8 +1559,8 @@ pub(super) fn append_workflow_value(
     shape[axis] += next.shape()[axis];
     let dtype = previous.dtype();
     let element_size = dtype.byte_size();
-    let left = previous.to_raw_bytes()?;
-    let right = next.to_raw_bytes()?;
+    let left = previous.as_raw_bytes()?;
+    let right = next.as_raw_bytes()?;
     let mut data = Vec::with_capacity(left.len() + right.len());
     for row in 0..outer {
         data.extend_from_slice(

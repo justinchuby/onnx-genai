@@ -542,13 +542,13 @@ pub(in crate::abi) fn release_status(input: *mut ort::OrtStatus) {
 }
 
 pub(in crate::abi) fn status_error(message: &str) -> *mut ort::OrtStatus {
+    status_with_code(ort::ORT_FAIL, message)
+}
+
+fn status_with_code(code: ort::OrtErrorCode, message: &str) -> *mut ort::OrtStatus {
     let sanitized = message.replace('\0', "\\0");
     let c = CString::new(sanitized).expect("sanitized status has no NUL");
-    Box::into_raw(Box::new(HostStatus {
-        code: ort::ORT_FAIL,
-        msg: c,
-    }))
-    .cast::<ort::OrtStatus>()
+    Box::into_raw(Box::new(HostStatus { code, msg: c })).cast::<ort::OrtStatus>()
 }
 
 /// Translate a status from executing a fused subgraph.
@@ -2102,7 +2102,17 @@ pub(super) unsafe extern "C" fn host_kernel_context_get_output(
         bytes.resize(size, 0);
         value.tensor.dims = Some(HostDims::from_slice(dims));
     }
-    if value.tensor.dims.as_deref() != Some(dims) {
+    if let Some(bound_dims) = value.tensor.dims.as_deref()
+        && bound_dims != dims
+    {
+        if matches!(value.storage, HostOrtValueStorage::Device(_)) {
+            return status_with_code(
+                ort::ORT_INVALID_ARGUMENT,
+                &format!(
+                    "KernelContext_GetOutput: requested shape differs from the existing Device output allocation (requested {dims:?}, bound {bound_dims:?}); correct the bound output extents"
+                ),
+            );
+        }
         return status_error(
             "KernelContext_GetOutput: requested shape differs from the existing output allocation; resolve output geometry before writing",
         );

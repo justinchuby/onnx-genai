@@ -2032,7 +2032,7 @@ where
 /// Project columns `col_start..col_start + col_len` for `rows` tokens into
 /// `dst_ptr` (row stride `dst_stride`, column offset `dst_col_offset`) on the
 /// current worker thread, using 0-ULP fused AVX2+FMA when available and portable
-/// 1-row `gemm_bt_serial` decoding otherwise.
+/// `gemm_bt_serial` decoding otherwise.
 ///
 /// # Safety
 /// `dst_ptr` must be valid for exclusive writes at
@@ -2098,6 +2098,40 @@ pub(super) unsafe fn project_col_strip_serial(
 
     let mut decode_row = rows_meta.decoder();
     let mut stack_w = [0.0f32; 4096];
+    let mut stack_col = [0.0f32; 256];
+
+    // Feed the NEON 8x4 kernel without growing per-worker scratch. Decode each
+    // weight row once and borrow successive token windows from the input.
+    #[cfg(target_arch = "aarch64")]
+    if rows >= 8 && col_len >= 4 && in_features <= stack_w.len() / 4 {
+        let window = stack_col.len() / 4;
+        let input = &input[..rows * in_features];
+        for local in (0..col_len).step_by(4) {
+            let width = (col_len - local).min(4);
+            let col = col_start + local;
+            let weights = &mut stack_w[..width * in_features];
+            for (j, weight) in weights.chunks_exact_mut(in_features).enumerate() {
+                decode_row(col + j, weight)?;
+            }
+            let offsets = bias.map(|b| &b[col..col + width]);
+            for (index, tokens) in input.chunks(window * in_features).enumerate() {
+                let count = tokens.len() / in_features;
+                let output = &mut stack_col[..count * width];
+                super::matmul::gemm_bt_serial(tokens, weights, output, count, in_features, width)?;
+                for (r, values) in output.chunks_exact(width).enumerate() {
+                    let base = (index * window + r) * dst_stride + dst_col_offset + local;
+                    for (j, &value) in values.iter().enumerate() {
+                        let out = offsets.map_or(value, |b| value + b[j]);
+                        // SAFETY: the window stays within rows and local + j
+                        // is inside the caller's exclusive column strip.
+                        unsafe { dst_ptr.add(base + j).write(out) };
+                    }
+                }
+            }
+        }
+        return Ok(());
+    }
+
     let mut heap_w = Vec::new();
     let w_buf: &mut [f32] = if in_features <= stack_w.len() {
         &mut stack_w[..in_features]
@@ -2105,7 +2139,6 @@ pub(super) unsafe fn project_col_strip_serial(
         heap_w.resize(in_features, 0.0);
         &mut heap_w
     };
-    let mut stack_col = [0.0f32; 256];
     let mut heap_col = Vec::new();
     let col_out: &mut [f32] = if rows <= stack_col.len() {
         &mut stack_col[..rows]
@@ -2977,6 +3010,25 @@ unsafe fn dot_q8_0_1row_neon(packed: *const u8, x: *const f32, blocks: usize) ->
 }
 
 #[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn pack_q8_0_scale_bits(
+    p0: *const u8,
+    p1: *const u8,
+    p2: *const u8,
+    p3: *const u8,
+) -> std::arch::aarch64::uint16x4_t {
+    use std::arch::aarch64::*;
+    // SAFETY: Each block starts with an unaligned little-endian FP16 scale.
+    unsafe {
+        let s0 = u64::from(u16::from_le(p0.cast::<u16>().read_unaligned()));
+        let s1 = u64::from(u16::from_le(p1.cast::<u16>().read_unaligned()));
+        let s2 = u64::from(u16::from_le(p2.cast::<u16>().read_unaligned()));
+        let s3 = u64::from(u16::from_le(p3.cast::<u16>().read_unaligned()));
+        vreinterpret_u16_u64(vdup_n_u64(s0 | (s1 << 16) | (s2 << 32) | (s3 << 48)))
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon,fp16,dotprod")]
 unsafe fn dot_q8_0_8rows_neon_sdot_fp16(
     packed: *const u8,
@@ -3003,16 +3055,6 @@ unsafe fn dot_q8_0_8rows_neon_sdot_fp16(
     let mut acc_a1 = vdupq_n_f32(0.0);
     let mut acc_b1 = vdupq_n_f32(0.0);
     let zero = vdupq_n_s32(0);
-    #[inline(always)]
-    unsafe fn pack4_u16(p0: *const u8, p1: *const u8, p2: *const u8, p3: *const u8) -> uint16x4_t {
-        unsafe {
-            let s0 = u64::from(u16::from_le(p0.cast::<u16>().read_unaligned()));
-            let s1 = u64::from(u16::from_le(p1.cast::<u16>().read_unaligned()));
-            let s2 = u64::from(u16::from_le(p2.cast::<u16>().read_unaligned()));
-            let s3 = u64::from(u16::from_le(p3.cast::<u16>().read_unaligned()));
-            vreinterpret_u16_u64(vdup_n_u64(s0 | (s1 << 16) | (s2 << 32) | (s3 << 48)))
-        }
-    }
     macro_rules! step_block {
         ($b:expr, $acc_a:expr, $acc_b:expr) => {{
             let xoff = $b * 32;
@@ -3032,8 +3074,8 @@ unsafe fn dot_q8_0_8rows_neon_sdot_fp16(
             let bp6 = p6.add(boff);
             let bp7 = p7.add(boff);
 
-            let u_a = pack4_u16(bp0, bp1, bp2, bp3);
-            let u_b = pack4_u16(bp4, bp5, bp6, bp7);
+            let u_a = pack_q8_0_scale_bits(bp0, bp1, bp2, bp3);
+            let u_b = pack_q8_0_scale_bits(bp4, bp5, bp6, bp7);
             let sc_a = vmulq_n_f32(vcvt_f32_f16(vreinterpret_f16_u16(u_a)), xs);
             let sc_b = vmulq_n_f32(vcvt_f32_f16(vreinterpret_f16_u16(u_b)), xs);
 
@@ -3144,16 +3186,6 @@ unsafe fn dot_q8_0_4rows_neon_sdot_fp16(
     let mut acc0 = vdupq_n_f32(0.0);
     let mut acc1 = vdupq_n_f32(0.0);
     let zero = vdupq_n_s32(0);
-    #[inline(always)]
-    unsafe fn pack4_u16(p0: *const u8, p1: *const u8, p2: *const u8, p3: *const u8) -> uint16x4_t {
-        unsafe {
-            let s0 = u64::from(u16::from_le(p0.cast::<u16>().read_unaligned()));
-            let s1 = u64::from(u16::from_le(p1.cast::<u16>().read_unaligned()));
-            let s2 = u64::from(u16::from_le(p2.cast::<u16>().read_unaligned()));
-            let s3 = u64::from(u16::from_le(p3.cast::<u16>().read_unaligned()));
-            vreinterpret_u16_u64(vdup_n_u64(s0 | (s1 << 16) | (s2 << 32) | (s3 << 48)))
-        }
-    }
     macro_rules! step_block4 {
         ($b:expr, $acc:expr) => {{
             let xoff = $b * 32;
@@ -3167,7 +3199,7 @@ unsafe fn dot_q8_0_4rows_neon_sdot_fp16(
             let bp1 = p1.add(boff);
             let bp2 = p2.add(boff);
             let bp3 = p3.add(boff);
-            let u = pack4_u16(bp0, bp1, bp2, bp3);
+            let u = pack_q8_0_scale_bits(bp0, bp1, bp2, bp3);
             let scales = vmulq_n_f32(vcvt_f32_f16(vreinterpret_f16_u16(u)), xs);
             let q0a = vld1q_s8(bp0.add(2).cast::<i8>());
             let q0b = vld1q_s8(bp0.add(18).cast::<i8>());
@@ -3449,6 +3481,7 @@ pub(super) unsafe fn project_q8_0_f32_neon(
             let out_ptr = SyncMutPtr(output.as_mut_ptr());
             let tile_cols = 32usize; // 128 B output alignment = 1 Apple Silicon cache line
             let num_tiles = n.div_ceil(tile_cols);
+            let tiled_rows = rows / q8_0_neon_prefill::ROWS * q8_0_neon_prefill::ROWS;
             let run_tile = |tile: usize| {
                 let col_start = tile * tile_cols;
                 let take = (n - col_start).min(tile_cols);
@@ -3457,10 +3490,46 @@ pub(super) unsafe fn project_q8_0_f32_neon(
                 let mut tmp_a = [0.0f32; 4];
                 let mut tmp_b = [0.0f32; 4];
                 let out_base = out_ptr;
+                let write4 = |r: usize, col: usize, values: &[f32; 4]| {
+                    // SAFETY: The tile owns these four columns of row r.
+                    unsafe {
+                        let dst = out_base.0.add(r * n + col);
+                        if let Some(b) = bias {
+                            for i in 0..4 {
+                                *dst.add(i) = values[i] + b[col + i];
+                            }
+                        } else {
+                            std::ptr::copy_nonoverlapping(values.as_ptr(), dst, 4);
+                        }
+                    }
+                };
+                if tiled_rows != 0 {
+                    for local in (0..full4).step_by(4) {
+                        let col = col_start + local;
+                        let weights = &packed[col * row_stride..(col + 4) * row_stride];
+                        for r in (0..tiled_rows).step_by(q8_0_neon_prefill::ROWS) {
+                            let end = r + q8_0_neon_prefill::ROWS;
+                            // SAFETY: fp16+dotprod was detected and these are complete tiles.
+                            let tile = unsafe {
+                                q8_0_neon_prefill::project_tile(
+                                    weights,
+                                    row_stride,
+                                    &xs_all[r * blocks..end * blocks],
+                                    &xh_all[r * k..end * k],
+                                    &xl_all[r * k..end * k],
+                                    blocks,
+                                )
+                            };
+                            for (offset, row) in tile.iter().enumerate() {
+                                write4(r + offset, col, row);
+                            }
+                        }
+                    }
+                }
                 for local in (0..full8).step_by(8) {
                     let col = col_start + local;
                     let w_ptr = unsafe { packed.as_ptr().add(col * row_stride) };
-                    for r in 0..rows {
+                    for r in tiled_rows..rows {
                         unsafe {
                             dot_q8_0_8rows_neon_sdot_fp16(
                                 w_ptr,
@@ -3473,23 +3542,15 @@ pub(super) unsafe fn project_q8_0_f32_neon(
                                 &mut tmp_a,
                                 &mut tmp_b,
                             );
-                            let dst = out_base.0.add(r * n + col);
-                            if let Some(b) = bias {
-                                for i in 0..4 {
-                                    *dst.add(i) = tmp_a[i] + b[col + i];
-                                    *dst.add(4 + i) = tmp_b[i] + b[col + 4 + i];
-                                }
-                            } else {
-                                std::ptr::copy_nonoverlapping(tmp_a.as_ptr(), dst, 4);
-                                std::ptr::copy_nonoverlapping(tmp_b.as_ptr(), dst.add(4), 4);
-                            }
                         }
+                        write4(r, col, &tmp_a);
+                        write4(r, col + 4, &tmp_b);
                     }
                 }
                 if full4 > full8 {
                     let col = col_start + full8;
                     let w_ptr = unsafe { packed.as_ptr().add(col * row_stride) };
-                    for r in 0..rows {
+                    for r in tiled_rows..rows {
                         unsafe {
                             dot_q8_0_4rows_neon_sdot_fp16(
                                 w_ptr,
@@ -3500,15 +3561,8 @@ pub(super) unsafe fn project_q8_0_f32_neon(
                                 blocks,
                                 &mut tmp_a,
                             );
-                            let dst = out_base.0.add(r * n + col);
-                            if let Some(b) = bias {
-                                for i in 0..4 {
-                                    *dst.add(i) = tmp_a[i] + b[col + i];
-                                }
-                            } else {
-                                std::ptr::copy_nonoverlapping(tmp_a.as_ptr(), dst, 4);
-                            }
                         }
+                        write4(r, col, &tmp_a);
                     }
                 }
                 for offset in full4..take {
@@ -4922,6 +4976,49 @@ mod tests {
         (k, packed)
     }
 
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn neon_multi_column_strips_match_single_columns_with_strided_output() {
+        let format = BlockFormat::Onnx(nxrt_ir::dequantize_packed::Format::Q4_0);
+        let bias: Vec<_> = (0..11).map(|i| i as f32 / 13.0).collect();
+        for (rows, k) in [(8, 1024), (65, 93), (379, 896)] {
+            let packed = packed_for_format(format, 1, 11, k);
+            let input: Vec<_> = (0..rows * k)
+                .map(|i| ((i * 37 % 101) as f32 - 50.0) / 17.0)
+                .collect();
+            for offsets in [None, Some(bias.as_slice())] {
+                let meta = PackedProjectionRows::new(format, &packed, &input, rows, k, 11, offsets)
+                    .unwrap();
+                let project = |step: usize| {
+                    let mut dst = vec![f32::NAN; rows * 13];
+                    for col in (0..7).step_by(step) {
+                        // SAFETY: the strip starts at 3 and ends before 10
+                        // in each exclusively owned row of 13 elements.
+                        unsafe {
+                            project_col_strip_serial(
+                                format,
+                                meta,
+                                &input,
+                                rows,
+                                false,
+                                k,
+                                offsets,
+                                2 + col,
+                                step,
+                                13,
+                                3 + col,
+                                dst.as_mut_ptr(),
+                            )
+                        }
+                        .unwrap();
+                    }
+                    dst.into_iter().map(f32::to_bits).collect::<Vec<_>>()
+                };
+                assert_eq!(project(7), project(1));
+            }
+        }
+    }
+
     #[test]
     fn packed_rows_preserve_exact_values_and_bounds_across_full_and_partial_blocks() {
         for format in [
@@ -6239,6 +6336,9 @@ mod tests {
 }
 
 mod fused_fp32;
+
+#[cfg(target_arch = "aarch64")]
+mod q8_0_neon_prefill;
 
 #[cfg(test)]
 mod packed_dot_contract;

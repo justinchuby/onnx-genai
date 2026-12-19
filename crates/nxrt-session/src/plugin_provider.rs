@@ -541,6 +541,29 @@ impl ExecutionProvider for PluginExecutionProvider {
         }
     }
 
+    fn claim_source_graph(
+        &self,
+        graph: &Graph,
+        initializers: &dyn nxrt_ir::graph_rewrite::InitializerResolver,
+    ) -> nxrt_ep_api::Result<Vec<NodeId>> {
+        let cache = nxrt_ir::GraphViewCache::build(graph).map_err(|error| {
+            EpError::KernelFailed(format!(
+                "cannot query '{}' plugin capabilities for this graph: {error}; provide a valid graph",
+                self.name()
+            ))
+        })?;
+        let view = nxrt_ir::GraphView::new(graph, &cache);
+        let claims = nxrt_ep_api::abi::OrtGraphView::new(&view).query_plugin_capabilities(
+            self.library()?,
+            self.identity.spec.registration(),
+            Some(initializers),
+        )?;
+        Ok(claims
+            .into_iter()
+            .flat_map(|claim| claim.node_ids)
+            .collect())
+    }
+
     fn claim_graph(&self, graph: &Graph) -> nxrt_ep_api::Result<Vec<NodeId>> {
         use nxrt_ep_api::Kernel;
         let mut claims = Vec::new();

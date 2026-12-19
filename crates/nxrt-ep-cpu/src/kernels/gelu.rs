@@ -1,12 +1,4 @@
-//! `com.microsoft::Gelu`: the exact (error-function) Gaussian Error Linear
-//! Unit, `0.5·x·(1 + erf(x / √2))`, elementwise for f32.
-//!
-//! Emitted by the optimizer's GELU fusion (`nxrt_optimizer::fusion`),
-//! which collapses the op-by-op `Mul/Div → Erf → Add → Mul` decomposition into
-//! a single node. The error function is the SAME one the standalone `Erf`
-//! kernel uses (`kernels::simd_activations`, which dispatches to the ported
-//! MLAS polynomial on AVX2+FMA and to `libm::erf` otherwise), so the fused op
-//! stays numerically identical to the decomposition it replaces.
+//! CPU GELU for standard ONNX and the exact-only ORT contrib entry point.
 
 use std::borrow::Cow;
 use std::mem::MaybeUninit;
@@ -60,78 +52,26 @@ pub(crate) fn tanh_gelu(x: f32) -> f32 {
     (0.5 * xf * (1.0 + inner.tanh())) as f32
 }
 
-/// Stateless f32 exact-GELU kernel. Carries the static element count (when
-/// known) purely so it can report structural FLOPs (issue #995).
+/// Standard ONNX and contrib use the same execution kernel.
 #[derive(Default)]
 pub struct GeluKernel {
-    /// Output element count if statically known at build time; `None` otherwise
-    /// (never fabricated).
-    flops: Option<u64>,
-}
-
-/// Factory for [`GeluKernel`] (no attributes).
-pub struct GeluFactory;
-
-impl KernelFactory for GeluFactory {
-    fn create(&self, _node: &Node, input_shapes: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
-        let flops = input_shapes.first().map(|s| super::flops::numel(s));
-        Ok(Box::new(GeluKernel { flops }))
-    }
-}
-
-impl Kernel for GeluKernel {
-    fn uses_workspace(&self) -> bool {
-        false
-    }
-
-    fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
-        check_arity("Gelu", inputs, outputs, 1, 1, 1)?;
-        if outputs[0].shape != inputs[0].shape || outputs[0].dtype != inputs[0].dtype {
-            return Err(EpError::KernelFailed(format!(
-                "Gelu: output {:?}{:?} must match input {:?}{:?}",
-                outputs[0].dtype, outputs[0].shape, inputs[0].dtype, inputs[0].shape
-            )));
-        }
-        if inputs[0].dtype == DataType::Float64 {
-            return execute_gelu_f64(false, &inputs[0], &mut outputs[0]);
-        }
-        // Keep the borrowed `x` view strictly scoped so `finish_mapped` runs after
-        // all input borrows drop (sound for aliased / in-place buffers under Miri).
-        let prepared = {
-            let x = to_dense_f32_widen("Gelu", &inputs[0])?;
-            super::simd_activations::prepare_mapped_reading(
-                "Gelu",
-                &mut outputs[0],
-                &x,
-                &[],
-                super::simd_activations::erf_gelu_f32_slice,
-            )?
-        };
-        super::simd_activations::finish_mapped("Gelu", &mut outputs[0], prepared)
-    }
-
-    fn supports_strided_input(&self, _input_idx: usize) -> bool {
-        true
-    }
-
-    fn estimated_flops(&self) -> Option<u64> {
-        self.flops
-    }
-}
-
-/// Standard-domain `ai.onnx::Gelu` (opset 20) kernel honoring the `approximate`
-/// attribute: `"none"` (default) uses the exact erf path, `"tanh"` uses the
-/// tanh approximation. Distinct from [`GeluKernel`] (the `com.microsoft` exact
-/// op) so the contrib op's behavior is untouched.
-pub struct StdGeluKernel {
-    /// `true` for `approximate="tanh"`, `false` for the exact erf path.
     tanh: bool,
     /// Output element count if statically known at build time; `None` otherwise
     /// (never fabricated).
     flops: Option<u64>,
 }
 
-/// Factory for [`StdGeluKernel`], reading the `approximate` attribute.
+/// Exact-only contrib contract (no attributes).
+pub struct GeluFactory;
+
+impl KernelFactory for GeluFactory {
+    fn create(&self, _node: &Node, input_shapes: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
+        let flops = input_shapes.first().map(|s| super::flops::numel(s));
+        Ok(Box::new(GeluKernel { tanh: false, flops }))
+    }
+}
+
+/// Standard ONNX contract, reading the `approximate` attribute.
 pub struct StdGeluFactory;
 
 impl KernelFactory for StdGeluFactory {
@@ -155,7 +95,7 @@ impl KernelFactory for StdGeluFactory {
             }
         };
         let flops = input_shapes.first().map(|s| super::flops::numel(s));
-        Ok(Box::new(StdGeluKernel { tanh, flops }))
+        Ok(Box::new(GeluKernel { tanh, flops }))
     }
 }
 
@@ -282,7 +222,7 @@ fn execute_gelu_f64(tanh: bool, input: &TensorView, output: &mut TensorMut) -> R
     }
 }
 
-impl Kernel for StdGeluKernel {
+impl Kernel for GeluKernel {
     fn uses_workspace(&self) -> bool {
         false
     }
@@ -298,22 +238,26 @@ impl Kernel for StdGeluKernel {
         if inputs[0].dtype == DataType::Float64 {
             return execute_gelu_f64(self.tanh, &inputs[0], &mut outputs[0]);
         }
-        let tanh = self.tanh;
+        // Drop input borrows before writing an aliased output.
         let prepared = {
             let x = to_dense_f32_widen("Gelu", &inputs[0])?;
-            super::simd_activations::prepare_mapped_reading(
-                "Gelu",
-                &mut outputs[0],
-                &x,
-                &[],
-                |x, y| {
-                    if tanh {
-                        super::simd_activations::tanh_gelu_f32_slice(x, y);
-                    } else {
-                        super::simd_activations::erf_gelu_f32_slice(x, y);
-                    }
-                },
-            )?
+            if self.tanh {
+                super::simd_activations::prepare_mapped_reading(
+                    "Gelu",
+                    &mut outputs[0],
+                    &x,
+                    &[],
+                    super::simd_activations::tanh_gelu_f32_slice,
+                )?
+            } else {
+                super::simd_activations::prepare_mapped_reading(
+                    "Gelu",
+                    &mut outputs[0],
+                    &x,
+                    &[],
+                    super::simd_activations::erf_gelu_f32_slice,
+                )?
+            }
         };
         super::simd_activations::finish_mapped("Gelu", &mut outputs[0], prepared)
     }
@@ -410,7 +354,7 @@ mod tests {
         let xs = [-3.0f32, -1.0, -0.5, 0.0, 0.5, 1.0, 2.0, 3.0];
         let a = Owned::f32(&[xs.len()], &xs);
         let mut out = Owned::zeros_f32(&[xs.len()]);
-        StdGeluKernel {
+        GeluKernel {
             tanh: false,
             flops: None,
         }
@@ -426,7 +370,7 @@ mod tests {
         let xs = [-3.0f32, -1.0, -0.5, 0.0, 0.5, 1.0, 2.0, 3.0];
         let a = Owned::f32(&[xs.len()], &xs);
         let mut out = Owned::zeros_f32(&[xs.len()]);
-        StdGeluKernel {
+        GeluKernel {
             tanh: true,
             flops: None,
         }
@@ -551,7 +495,7 @@ mod tests {
             &[1],
             DeviceId::cpu(),
         );
-        let k = StdGeluKernel {
+        let k = GeluKernel {
             tanh: false,
             flops: None,
         };
@@ -595,7 +539,7 @@ mod tests {
         let mut inplace = vals.clone();
         let ptr = inplace.as_mut_ptr();
         let before = PARALLEL_GELU_F64_NATIVE_DISPATCHES.load(Ordering::Relaxed);
-        StdGeluKernel {
+        GeluKernel {
             tanh: true,
             flops: None,
         }

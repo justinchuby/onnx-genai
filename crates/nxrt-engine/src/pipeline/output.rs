@@ -545,9 +545,7 @@ struct OutputPublicationJournalResolutionError {
     operation: &'static str,
 }
 
-/// Complete immutable facts needed to re-admit an output stream. The implicit
-/// legacy contract can carry both a materialized head and an event allocator;
-/// declared output families have one allocator and never use that extra field.
+/// Complete immutable facts needed to re-admit an output stream.
 pub(crate) struct OutputStreamFacts<'a> {
     pub(crate) stream: &'a str,
     pub(crate) head: OutputRevision,
@@ -555,7 +553,6 @@ pub(crate) struct OutputStreamFacts<'a> {
     pub(crate) lineage: OutputLineage,
     pub(crate) closed: bool,
     pub(crate) payload_present: bool,
-    pub(crate) legacy_event_sequence: Option<OutputSequence>,
 }
 impl OutputStreamFacts<'_> {
     pub(crate) fn validate(
@@ -564,11 +561,6 @@ impl OutputStreamFacts<'_> {
         family: Option<&WorkflowOutputFamily>,
     ) -> Result<()> {
         let (head, cursor, lineage) = (self.head.0, self.cursor.0, self.lineage.0);
-        ensure!(
-            family.is_none() || self.legacy_event_sequence.is_none(),
-            "output '{output}' stream '{}' has an implicit legacy event allocator under an explicit family; restore its original complete boundary",
-            self.stream
-        );
         match family {
             Some(WorkflowOutputFamily::Revisions { .. }) => {
                 ensure!(
@@ -652,6 +644,10 @@ impl OutputSelection<'_> {
     }
 }
 
+/// Cap the per-worker idle allocation and cold reservation at 256 KiB.
+/// Only envelope slots are reused. Payload ownership ends with consumption.
+pub(super) const CACHED_PUBLICATIONS: usize = (256 * 1024) / size_of::<WorkflowOutputPublication>();
+
 pub(crate) struct OutputPublicationJournal {
     transaction: TurnTransactionId,
     publication_mode: TurnPublicationMode,
@@ -668,6 +664,23 @@ pub(crate) struct OutputPublicationJournal {
 }
 
 impl OutputPublicationJournal {
+    /// Plan for one envelope per generated token before the first forward.
+    /// Other authored outputs still grow on demand. Aborts drop the journal.
+    #[cfg(feature = "native-backend")]
+    pub(crate) fn prepare_stream_storage(
+        &mut self,
+        storage: &mut Vec<WorkflowOutputPublication>,
+        max_tokens: usize,
+    ) -> Result<()> {
+        ensure!(
+            storage.is_empty() && self.publications.is_empty(),
+            "stream publication storage contains live envelopes; clear the prior response before starting a new journal"
+        );
+        std::mem::swap(&mut self.publications, storage);
+        self.publications.try_reserve_exact(max_tokens.min(CACHED_PUBLICATIONS))
+            .context("reserve streaming publication slots before generation; reduce max_new_tokens or free host memory")
+    }
+
     /// Only the cold-admitted selected PCM participant owns this partition.
     /// Ordinary response journals retain their aggregate materialized outputs.
     pub(crate) fn is_partition_output(&self, output: &str) -> bool {
@@ -767,7 +780,6 @@ impl OutputPublicationJournal {
                 lineage: OutputLineage(baseline.lineage),
                 closed: baseline.closed,
                 payload_present: baseline.payload.is_some(),
-                legacy_event_sequence: baseline.legacy_event_sequence,
             }
             .validate(&output, Some(family))?;
             match family {
@@ -800,7 +812,6 @@ impl OutputPublicationJournal {
                             cursor: baseline.cursor,
                             lineage: baseline.lineage,
                             closed: baseline.closed,
-                            legacy_event_sequence: None,
                             payload: baseline.payload,
                         },
                     );
@@ -1281,7 +1292,6 @@ impl OutputPublicationJournal {
                         cursor: state.cursor,
                         lineage: state.lineage,
                         closed: state.closed,
-                        legacy_event_sequence: state.legacy_event_sequence,
                         payload: state
                             .payload
                             .as_ref()
@@ -1299,7 +1309,6 @@ impl OutputPublicationJournal {
                     cursor: *sequence,
                     lineage: *sequence,
                     closed: false,
-                    legacy_event_sequence: None,
                     payload: None,
                 },
             );
@@ -1312,7 +1321,6 @@ impl OutputPublicationJournal {
                     cursor: stream.sequence,
                     lineage: stream.lineage,
                     closed: stream.closed,
-                    legacy_event_sequence: None,
                     payload: self
                         .revision_payloads
                         .get(identity)
@@ -1353,6 +1361,29 @@ mod tests {
     use super::*;
     use crate::pipeline::TurnTransaction;
     use proptest::prelude::*;
+
+    #[cfg(feature = "native-backend")]
+    #[test]
+    fn stream_storage_caps_the_hint_and_never_overwrites_live_envelopes() -> Result<()> {
+        let mut workflow = revision_workflow(nxrt_metadata::WorkflowPublicationMode::CommitOnly);
+        workflow.outputs.get_mut("answer").unwrap().family = WorkflowOutputFamily::Materialized;
+        let mut journal = OutputPublicationJournal::new(
+            TurnTransactionId(10),
+            &workflow,
+            BTreeMap::new(),
+            &fixture_scope(),
+        )?;
+        let mut storage = Vec::new();
+        journal.prepare_stream_storage(&mut storage, usize::MAX)?;
+        assert_eq!(journal.publications.capacity(), CACHED_PUBLICATIONS);
+        let ptr = journal.publications.as_ptr();
+        journal.publish("answer", None, &WorkflowEmitMode::Replace, Some(value(7)))?;
+        assert!(journal.prepare_stream_storage(&mut storage, 1).is_err());
+        assert_eq!(journal.publications.as_ptr(), ptr);
+        assert_eq!(journal.publications.len(), 1);
+        assert!(storage.is_empty());
+        Ok(())
+    }
 
     #[test]
     fn selected_output_turns_keep_complement_private_and_continue_committed_event_cursor()
@@ -1779,7 +1810,6 @@ mod tests {
             cursor: reference.cursor,
             lineage: reference.lineage,
             closed: reference.closed,
-            legacy_event_sequence: None,
             payload: reference.payload.map(|raw| fixture_value(value(raw))),
         }
     }
@@ -2697,7 +2727,6 @@ mod tests {
                     cursor: 2,
                     lineage: 1,
                     closed: false,
-                    legacy_event_sequence: None,
                     payload: Some(fixture_value(value(1))),
                 },
             )]),
@@ -2749,7 +2778,6 @@ mod tests {
                 ("answer".to_string(), OutputStreamId("answer".to_string())),
                 OutputPublicationBaseline {
                     closed: true,
-                    legacy_event_sequence: None,
                     ..Default::default()
                 },
             )]),
@@ -2939,7 +2967,6 @@ mod tests {
                         cursor: state.cursor,
                         lineage: state.lineage,
                         closed: state.closed,
-                        legacy_event_sequence: state.legacy_event_sequence,
                         payload: state
                             .payload
                             .as_ref()
@@ -2984,7 +3011,6 @@ mod tests {
                         cursor: state.cursor,
                         lineage: state.lineage,
                         closed: state.closed,
-                        legacy_event_sequence: state.legacy_event_sequence,
                         payload: state
                             .payload
                             .as_ref()
@@ -3443,7 +3469,6 @@ mod tests {
                     sequence: 0,
                     lineage: 0,
                     closed: false,
-                    legacy_event_sequence: None,
                 }),
             "a dynamically introduced stream must reconcile to its empty admission baseline"
         );

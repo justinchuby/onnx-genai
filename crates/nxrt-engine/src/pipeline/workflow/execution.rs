@@ -351,6 +351,11 @@ impl WorkflowRuntime {
                             }
                             let produced =
                                 take_bound_component_outputs(component, outputs, values, true)?;
+                            let dynamic_output_axes = self
+                                .plan
+                                .fast_index
+                                .component(component)
+                                .map(|meta| &meta.dynamic_output_axes);
                             validate_and_publish_component_outputs(
                                 component,
                                 declaration,
@@ -360,6 +365,7 @@ impl WorkflowRuntime {
                                 values,
                                 &mut component_symbols,
                                 &EMPTY_SYMBOL_SET,
+                                dynamic_output_axes,
                                 request_count,
                             )?;
                             if let Some(contract) = contract {
@@ -399,10 +405,14 @@ impl WorkflowRuntime {
                         }
                         // Component dimensions are invocation-local. A decoder, for example, may
                         // bind `sequence` to the prompt length in setup and to one in the loop.
-                        // Values crossing the package boundary were already checked there; the
-                        // component contract unifies its own ports without conflating equal
-                        // spelling in separate contract scopes.
+                        // Inputs and ordinary outputs unify strictly within the invocation; only
+                        // the specific `(port, axis)` pairs carrying `Growing`/`Bounded` state
+                        // recurrence (`dynamic_output_axes`) may advance across the component
+                        // boundary while still unifying with sibling successor outputs.
                         let component_dynamic_symbols = &*EMPTY_SYMBOL_SET;
+                        let component_meta = self.plan.fast_index.component(selected_component);
+                        let dynamic_output_axes =
+                            component_meta.map(|meta| &meta.dynamic_output_axes);
                         let prepared = prepare_component_batch_inputs(
                             selected_component,
                             selected_declaration,
@@ -420,17 +430,15 @@ impl WorkflowRuntime {
                         // allocating the map when not on the native backend.
                         let component_output_shapes =
                             if matches!(self.plan.decode_backend, EngineDecodeBackend::Native) {
-                                let precomputed_companions = self
-                                    .plan
-                                    .fast_index
-                                    .component(selected_component)
-                                    .map(|meta| &meta.output_ownership_companions);
+                                let precomputed_companions =
+                                    component_meta.map(|meta| &meta.output_ownership_companions);
                                 resolve_component_output_shapes(
                                     selected_declaration,
                                     &selected_outputs,
                                     &component_symbols,
                                     component_dynamic_symbols,
                                     precomputed_companions,
+                                    dynamic_output_axes,
                                 )
                             } else {
                                 std::collections::BTreeMap::new()
@@ -475,6 +483,7 @@ impl WorkflowRuntime {
                             values,
                             &mut component_symbols,
                             component_dynamic_symbols,
+                            dynamic_output_axes,
                             request_count,
                         )?;
                     }
@@ -579,11 +588,17 @@ impl WorkflowRuntime {
                                 values,
                                 &mut component_symbols,
                                 &EMPTY_SYMBOL_SET,
+                                None,
                                 request_count,
                             )?;
                         } else {
                             let produced =
                                 take_bound_component_outputs(component, outputs, values, true)?;
+                            let dynamic_output_axes = self
+                                .plan
+                                .fast_index
+                                .component(component)
+                                .map(|meta| &meta.dynamic_output_axes);
                             validate_and_publish_component_outputs(
                                 component,
                                 declaration,
@@ -593,6 +608,7 @@ impl WorkflowRuntime {
                                 values,
                                 &mut component_symbols,
                                 &EMPTY_SYMBOL_SET,
+                                dynamic_output_axes,
                                 request_count,
                             )?;
                         }
@@ -638,6 +654,7 @@ impl WorkflowRuntime {
                                 values,
                                 &mut component_symbols,
                                 &EMPTY_SYMBOL_SET,
+                                None,
                                 request_count,
                             )?;
                         } else {
@@ -728,6 +745,41 @@ impl WorkflowRuntime {
                 } else {
                     anyhow::bail!("workflow branch has no case '{key}' and no default");
                 };
+                // Fast path: a no-op branch arm (for example the false side of a
+                // streaming-window trigger) needs zero device->host transfers and
+                // zero branch-scope snapshotting, while still observing the
+                // branch-join checkpoint.
+                if matches!(selected, WorkflowNode::Sequence { nodes } if nodes.is_empty()) {
+                    if !outputs.is_empty() {
+                        let mut updates = Vec::with_capacity(outputs.len());
+                        for (output, phi) in outputs {
+                            let source = if is_default {
+                                phi.default.as_deref()
+                            } else {
+                                phi.cases.get(&key).map(String::as_str)
+                            }
+                            .with_context(|| {
+                                format!(
+                                    "workflow branch output '{output}' has no binding for case '{key}'"
+                                )
+                            })?;
+                            let tensor = values.get(source).with_context(|| {
+                                format!(
+                                    "workflow branch output '{output}' source '{source}' is unavailable"
+                                )
+                            })?;
+                            updates.push((output, source, clone_value(tensor)?));
+                        }
+                        for (output, source, tensor) in updates {
+                            telemetry.execution.alias(source, output);
+                            upsert_tensor_value(values, output, tensor);
+                        }
+                    }
+                    if let Some(host) = host.as_deref_mut() {
+                        host.observe_boundary(GenerationBoundary::AfterBranch)?;
+                    }
+                    return Ok(());
+                }
                 // Run the selected branch directly on `values` with selective
                 // scoping instead of deep-cloning the entire tensor map (which
                 // would copy untouched KV caches on every nested branch).
@@ -743,6 +795,7 @@ impl WorkflowRuntime {
                             written_keys.insert(row_output.clone());
                         }
                     }
+                    written_keys.insert(output);
                 }
                 let pre_keys: HashSet<String> = values.keys().cloned().collect();
                 let mut saved: Vec<(String, Value)> = Vec::new();
@@ -1417,17 +1470,17 @@ impl WorkflowRuntime {
             false,
         )?;
         let output_shapes = if matches!(self.plan.decode_backend, EngineDecodeBackend::Native) {
-            let precomputed_companions = self
-                .plan
-                .fast_index
-                .component(component)
-                .map(|meta| &meta.output_ownership_companions);
+            let component_meta = self.plan.fast_index.component(component);
+            let precomputed_companions =
+                component_meta.map(|meta| &meta.output_ownership_companions);
+            let dynamic_output_axes = component_meta.map(|meta| &meta.dynamic_output_axes);
             resolve_component_output_shapes(
                 declaration,
                 outputs,
                 &component_symbols,
                 component_dynamic_symbols,
                 precomputed_companions,
+                dynamic_output_axes,
             )
         } else {
             std::collections::BTreeMap::new()
@@ -1630,16 +1683,21 @@ impl WorkflowRuntime {
                 })
                 .collect()
         };
-        // Shape-changing outputs cannot be bound to a fixed-size allocation.
-        if selected_outputs.keys().any(|output| {
-            declaration
-                .ports
-                .outputs
-                .get(output)
-                .is_some_and(|contract| {
-                    resolve_workflow_shape(contract, component_symbols).is_err()
-                })
-        }) {
+        // Shape-changing outputs need fresh allocations, as do shared ports
+        // with independent state cells whose outputs can be live together.
+        let component_meta = self.plan.fast_index.component(component);
+        if component_meta.is_some_and(|meta| meta.has_multi_cell_ports)
+            || selected_outputs.keys().any(|output| {
+                component_meta.is_some_and(|meta| meta.dynamic_output_axes.contains_key(output))
+                    || declaration
+                        .ports
+                        .outputs
+                        .get(output)
+                        .is_some_and(|contract| {
+                            resolve_workflow_shape(contract, component_symbols).is_err()
+                        })
+            })
+        {
             return run_eager_outputs();
         }
         let fallback_shared_ports;
@@ -2098,9 +2156,7 @@ impl WorkflowRuntime {
         Ok(())
     }
 
-    // Adapter invocations carry the full component context: its declaration,
-    // both port maps, the tensor pool, and the two symbol scopes it resolves
-    // shapes against. Bundling them would only rename the same seven facts.
+    // Keep the shared WorkflowAdapterExecutor callback signature.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn run_image_preprocess_adapter(
         &self,
@@ -2109,7 +2165,7 @@ impl WorkflowRuntime {
         outputs: &std::collections::BTreeMap<String, String>,
         declaration: &nxrt_metadata::WorkflowComponent,
         values: &mut PipelineTensors,
-        package_symbols: &HashMap<String, i64>,
+        _package_symbols: &HashMap<String, i64>,
         component_symbols: &mut HashMap<String, i64>,
     ) -> anyhow::Result<()> {
         let output_scope = preprocessing_output_scope(component, declaration)?;
@@ -2161,7 +2217,7 @@ impl WorkflowRuntime {
                 pixels.name
             )
         })?;
-        let target_shape = resolve_workflow_adapter_shape(pixel_contract, package_symbols)?;
+        let target_shape = super::super::workflow_adapter_shape(pixel_contract);
         let processor = nxrt_preprocess::image::GroupedVisionPreprocessor::from_input_and_program(
             component,
             &target_shape,

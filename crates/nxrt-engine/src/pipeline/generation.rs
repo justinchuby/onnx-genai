@@ -1742,12 +1742,40 @@ pub(crate) fn verify_emitted_tokens(
     cursor: &super::WorkflowGenerationCursor,
     committed: &[crate::TokenId],
 ) -> anyhow::Result<()> {
-    let emitted = cursor
-        .emitted_tokens(runtime)?
-        .into_iter()
-        .map(|token| u32::try_from(token).context("the workflow emitted a token outside uint32"))
-        .collect::<anyhow::Result<Vec<_>>>()?;
-    assert_streams_agree("tokens", &emitted, committed)
+    let Some(value) = cursor.emitted_token_value(runtime)? else {
+        return assert_streams_agree("tokens", &[], committed);
+    };
+    verify_token_value(value, committed)
+}
+
+fn verify_token_value(value: &Value, committed: &[crate::TokenId]) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        value.dtype() == DataType::Int64,
+        "workflow token output has dtype {:?}; emit Int64 token IDs to match the decoder",
+        value.dtype()
+    );
+    // Raw storage may be unaligned. Compare every position, including the
+    // previously committed prefix, without materializing either token vector.
+    let bytes = value.as_raw_bytes()?;
+    let (tokens, _) = bytes.as_chunks::<8>();
+    anyhow::ensure!(
+        tokens.len() == committed.len(),
+        "workflow emitted {} tokens but the decode core committed {}; emit exactly one token per committed position",
+        tokens.len(),
+        committed.len()
+    );
+    for (i, (word, &expected)) in tokens.iter().zip(committed).enumerate() {
+        let token = u32::try_from(i64::from_ne_bytes(*word)).with_context(|| {
+            format!(
+                "the workflow emitted a token outside uint32 at position {i}; emit a valid token ID"
+            )
+        })?;
+        anyhow::ensure!(
+            token == expected,
+            "workflow emitted token {token} at position {i} while the decode core committed {expected}; emit the selected token at each position"
+        );
+    }
+    Ok(())
 }
 
 pub(super) fn assert_streams_agree(
@@ -1763,20 +1791,23 @@ pub(super) fn assert_streams_agree(
     Ok(())
 }
 
-/// Package inputs that exist only to seed state a service owns.
+/// Package inputs that exist only to seed state a hosted service owns.
 ///
-/// A cell declaring `management: runtime` says its buffer belongs to the
-/// service that runs it — the paged KV cache, the fused session's captured
-/// workspace. Its declared initializer names where a *generic* execution would
-/// get an empty starting tensor, and for a growing cache that tensor has no
-/// shape the interpreter could build: rank is declared, extent is not.
+/// When every `ComponentPort` reader of a `state_service` cell is executed by a
+/// hosted contract in `hosted`, that host owns the cell's backing buffer (the
+/// paged KV cache, the fused session's captured workspace). Leaving its
+/// unconsumed initializer unbound avoids inventing a buffer the host replaces
+/// and avoids failing on a growing cache whose seed declares rank without an
+/// initial extent.
 ///
-/// Materializing one would mean inventing a buffer the executor is about to
-/// replace, and failing to materialize one would refuse a package that is
-/// perfectly well formed. So an input that seeds only runtime-managed cells,
-/// and that no executed step reads, is left unbound: the service supplies the
-/// buffer, exactly as the package says it does.
-pub(crate) fn runtime_managed_seeds(workflow: &WorkflowSpec) -> HashSet<String> {
+/// Conversely, when any `ComponentPort` reader executes generically (including
+/// when `hosted` is empty), the generic interpreter invokes that component
+/// directly and MUST materialize declared literal/default initializers so the
+/// loop seeds the cell before the first iteration.
+pub(crate) fn runtime_managed_seeds(workflow: &WorkflowSpec, hosted: &[&str]) -> HashSet<String> {
+    if hosted.is_empty() {
+        return HashSet::new();
+    }
     let mut consumed = HashSet::new();
     for step in walk_steps(&workflow.steps) {
         if let WorkflowStep::Invoke { inputs, .. } = step {
@@ -1784,18 +1815,28 @@ pub(crate) fn runtime_managed_seeds(workflow: &WorkflowSpec) -> HashSet<String> 
         }
     }
     let mut seeds: HashSet<String> = HashSet::new();
-    let mut non_runtime_seeds: HashSet<String> = HashSet::new();
+    let mut non_hosted_seeds: HashSet<String> = HashSet::new();
     for (_, cell) in nxrt_metadata::state_plan::resolve_state_plan(workflow).cells() {
-        let group_backed = cell.readers.iter().any(|reader| {
-            matches!(
-                reader,
-                nxrt_metadata::state_plan::StateReader::ComponentPort { .. }
-            )
-        });
-        if group_backed {
+        let mut has_component_port = false;
+        let mut all_ports_hosted = true;
+        for reader in &cell.readers {
+            if let nxrt_metadata::state_plan::StateReader::ComponentPort { component, .. } = reader
+            {
+                has_component_port = true;
+                let component_hosted = workflow
+                    .components
+                    .get(component)
+                    .and_then(|declaration| declaration.contract.as_ref())
+                    .is_some_and(|contract| hosted.contains(&contract.id.as_str()));
+                if !component_hosted {
+                    all_ports_hosted = false;
+                }
+            }
+        }
+        if has_component_port && all_ports_hosted {
             seeds.insert(cell.source.binding.clone());
         } else {
-            non_runtime_seeds.insert(cell.source.binding.clone());
+            non_hosted_seeds.insert(cell.source.binding.clone());
         }
     }
     seeds
@@ -1803,7 +1844,7 @@ pub(crate) fn runtime_managed_seeds(workflow: &WorkflowSpec) -> HashSet<String> 
         .filter(|seed| {
             workflow.inputs.contains_key(seed)
                 && !consumed.contains(seed)
-                && !non_runtime_seeds.contains(seed)
+                && !non_hosted_seeds.contains(seed)
         })
         .collect()
 }
@@ -2172,6 +2213,9 @@ fn walk_steps(steps: &[WorkflowStep]) -> Vec<&WorkflowStep> {
         for step in steps {
             into.push(step);
             match step {
+                WorkflowStep::Sequence { steps } => {
+                    collect(steps, into);
+                }
                 WorkflowStep::Loop { setup, steps, .. } => {
                     collect(setup, into);
                     collect(steps, into);
@@ -2191,6 +2235,22 @@ fn walk_steps(steps: &[WorkflowStep]) -> Vec<&WorkflowStep> {
     let mut collected = Vec::new();
     collect(steps, &mut collected);
     collected
+}
+
+#[cfg(test)]
+#[test]
+fn token_verification_checks_the_full_stream_without_truncating_ids() -> anyhow::Result<()> {
+    let ids = [0, u32::MAX, 9];
+    let value = Value::from_slice_i64(&ids.map(i64::from), &[1, 3])?;
+    verify_token_value(&value, &ids)?;
+    assert!(verify_token_value(&value, &[1, u32::MAX, 9]).is_err());
+    assert!(verify_token_value(&value, &ids[..2]).is_err());
+    for invalid in [-1, i64::from(u32::MAX) + 1] {
+        let value = Value::from_slice_i64(&[invalid], &[1])?;
+        assert!(verify_token_value(&value, &[invalid as u32]).is_err());
+    }
+    assert!(verify_token_value(&Value::from_slice_f32(&[0.0], &[1])?, &[0]).is_err());
+    verify_token_value(&Value::from_slice_i64(&[], &[0])?, &[])
 }
 
 #[cfg(test)]

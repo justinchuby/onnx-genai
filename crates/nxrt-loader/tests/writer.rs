@@ -139,6 +139,56 @@ fn external_dump_writes_sidecar_and_round_trips() {
 }
 
 #[test]
+fn uncovered_required_artifact_prevents_model_and_sidecar_writes() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("writer_required_artifact_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let orig = dir.join("m.onnx");
+    let payload = blob();
+    let (mut graph, nodes) = partition_graph();
+    let mut required = graph.node(nodes[1]).clone();
+    required.set_required_runtime_artifact(std::sync::Arc::new(()));
+    let required = graph.replace_node(nodes[1], required);
+    let model = Model::new(&graph);
+    let config = EpContextDumpConfig {
+        enable: true,
+        file_path: None,
+        embed_mode: 0,
+    };
+    let dump = |covered_nodes| {
+        nxrt_loader::dump_ep_context(
+            &model,
+            &orig,
+            &[EpContextPartition {
+                source: "TestEP",
+                ep_sdk_version: "",
+                partition_name: "test",
+                main_context: true,
+                blob: &payload,
+                covered_nodes,
+            }],
+            &config,
+        )
+    };
+    let uncovered = [nodes[0]];
+    let err = dump(&uncovered).unwrap_err();
+    assert!(err.to_string().contains("requires a runtime-only artifact"));
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+
+    let covered = [nodes[0], required];
+    let output = dump(&covered).unwrap();
+    let graph = load_model(&output, &Default::default()).unwrap();
+    let context = ep_context_nodes(&graph).next().unwrap();
+    let resolved = resolve_ep_context(&dir, &context).unwrap();
+    assert_eq!(resolved.bytes(), payload.as_slice());
+    drop(resolved);
+    drop(graph);
+    std::fs::remove_file(output).unwrap();
+    std::fs::remove_file(dir.join("m_ctx_p0_TestEP_test.bin")).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+}
+
+#[test]
 fn multiple_partitions_each_become_one_node() {
     // Two independent partitions in one graph: X→Relu→A (out) and X→Neg→B (out).
     let mut g = Graph::new();

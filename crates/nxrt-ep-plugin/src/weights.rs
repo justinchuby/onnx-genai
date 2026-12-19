@@ -1,6 +1,6 @@
 //! Immutable partition constants: one provider-owned arena per compiled partition.
 
-use crate::ep::EpHandle;
+use crate::{ep::EpHandle, factory::DeviceInitializerOwnership};
 use nxrt_ep_api::{DeviceBuffer, SealedDeviceAllocation, TensorView, tensor::DevicePtr};
 use nxrt_ir::{DataType, Graph, TensorData, ValueId, WeightRef};
 use std::{
@@ -107,27 +107,12 @@ impl WeightPlan {
         if self.tensors.is_empty() {
             return Ok(BoundWeights::default());
         }
-        let bytes = self.bytes.max(1);
-        let (buffer, device) = provider
-            .with(|ep| {
-                ep.allocate(bytes, ALIGNMENT)
-                    .map(|buffer| (buffer, ep.device_id()))
-            })
-            .map_err(|error| format!("allocate {bytes}-byte fusion weight arena: {error}"))?;
-        let mut arena = WeightArena {
-            buffer: Some(buffer),
-            provider: provider.clone(),
-        };
-        let buffer = arena.buffer.as_ref().expect("fresh arena has backing");
-        if buffer.len() < bytes
-            || buffer.alignment() < ALIGNMENT
-            || !(buffer.as_ptr() as usize).is_multiple_of(ALIGNMENT)
-            || buffer.device() != device
-        {
-            return Err(format!(
-                "provider returned invalid fusion weight arena: expected {bytes} bytes aligned to {ALIGNMENT} on {device:?}; inspect its allocation contract"
-            ));
-        }
+        let mut arena = WeightArena::allocate(provider, self.bytes.max(1))?;
+        let device = arena
+            .buffer
+            .as_ref()
+            .expect("fresh arena has backing")
+            .device();
         let copier = provider.with(|ep| ep.host_to_device_copier());
         if !device.is_host_accessible() && copier.is_none() {
             return Err("fusion weights require synchronous host-to-device upload; provide the EP copier before binding device weights".into());
@@ -172,10 +157,11 @@ impl WeightPlan {
 }
 
 impl BoundWeights {
-    pub(crate) fn bind_sealed(
+    pub(crate) fn bind_partition_initializers(
         provider: &EpHandle,
         weights: Vec<crate::graph_reader::BorrowedWeight<'_>>,
         slots: &mut HashMap<ValueId, usize>,
+        ownership: DeviceInitializerOwnership,
     ) -> Result<Self, String> {
         let mut size = 0usize;
         let mut parts = Vec::with_capacity(weights.len());
@@ -189,12 +175,12 @@ impl BoundWeights {
         {
             let offset = size
                 .checked_next_multiple_of(ALIGNMENT)
-                .ok_or("governed initializer alignment overflows; reduce partition weights")?;
+                .ok_or("Device initializer alignment overflows; reduce partition weights")?;
             size = offset
                 .checked_add(bytes.len())
-                .ok_or("governed initializer arena size overflows; reduce partition weights")?;
+                .ok_or("Device initializer arena size overflows; reduce partition weights")?;
             let strides = nxrt_ir::compute_contiguous_strides(&dims)
-                .map_err(|error| format!("governed initializer {id:?} strides: {error}"))?;
+                .map_err(|error| format!("Device initializer {id:?} strides: {error}"))?;
             slots.insert(id, descriptors.len());
             parts.push((offset, bytes));
             descriptors.push(WeightDescriptor {
@@ -203,6 +189,28 @@ impl BoundWeights {
                 strides,
                 offset,
             });
+        }
+        match ownership {
+            DeviceInitializerOwnership::None => {
+                return Err("Device initializer ownership was not enabled for this factory".into());
+            }
+            DeviceInitializerOwnership::Provider => {
+                let mut arena = WeightArena::allocate(provider, size.max(1))?;
+                let buffer = arena.buffer.as_mut().expect("new arena has storage");
+                for (offset, bytes) in parts {
+                    provider
+                        .with(|ep| ep.copy_from_host_at(bytes, buffer, offset))
+                        .map_err(|error| {
+                            format!("upload Device initializer at byte offset {offset}: {error}")
+                        })?;
+                }
+                return Ok(Self {
+                    arena: Some(arena),
+                    descriptors,
+                    sealed: None,
+                });
+            }
+            DeviceInitializerOwnership::Governed => {}
         }
         let (owner, device) = provider
             .with(|ep| {
@@ -236,6 +244,32 @@ struct WeightDescriptor {
 struct WeightArena {
     buffer: Option<DeviceBuffer>,
     provider: EpHandle,
+}
+
+impl WeightArena {
+    fn allocate(provider: &EpHandle, bytes: usize) -> Result<Self, String> {
+        let (buffer, device) = provider
+            .with(|ep| {
+                ep.allocate(bytes, ALIGNMENT)
+                    .map(|buffer| (buffer, ep.device_id()))
+            })
+            .map_err(|error| format!("allocate {bytes}-byte fusion weight arena: {error}"))?;
+        let owner = Self {
+            buffer: Some(buffer),
+            provider: provider.clone(),
+        };
+        let buffer = owner.buffer.as_ref().expect("new arena has storage");
+        if buffer.len() < bytes
+            || buffer.alignment() < ALIGNMENT
+            || !buffer.as_ptr().addr().is_multiple_of(ALIGNMENT)
+            || buffer.device() != device
+        {
+            return Err(format!(
+                "provider returned invalid fusion weight arena: expected {bytes} bytes aligned to {ALIGNMENT} on {device:?}; inspect its allocation contract"
+            ));
+        }
+        Ok(owner)
+    }
 }
 
 impl Drop for WeightArena {

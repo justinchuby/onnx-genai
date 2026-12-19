@@ -62,6 +62,11 @@ impl DecodeBackend for NativeDecodeSession {
             );
         }
         self.check_fixed_attention_context(past_len, token_ids.len())?;
+        if self.route_prefill(token_ids.len()) {
+            return self.run_prefill(token_ids.len(), split_prefill::Output::Greedy, |worker| {
+                worker.decode_argmax(token_ids, 0)
+            });
+        }
         let Some(chunks) = prefill_chunk_plan_with_interactive_cap(
             self.prefill_chunk_size,
             self.interactive_prefill_chunk_cap,
@@ -126,6 +131,10 @@ impl NativeDecodeSession {
         step_inputs: &[(String, Tensor)],
     ) -> anyhow::Result<Option<TokenId>> {
         if token_ids.len() != 1 || !self.captured_step_input_greedy_supported() {
+            return Ok(None);
+        }
+        let rows = self.invocation_sequence_rows(token_ids, step_inputs)?;
+        if !self.cuda_routed_step_capture_eligible(rows, step_inputs) {
             return Ok(None);
         }
         if past_len != self.current_len {
@@ -489,17 +498,27 @@ impl DecodeLoopBackend for NativeLoopAdapter<'_> {
         values: &crate::pipeline::PipelineTensors,
     ) -> bool {
         self.session.step_inputs.iter().any(|binding| {
-            binding.source == NativeStepInputSource::InputsEmbeds
-                || (binding.source == NativeStepInputSource::Routed
-                    && (!binding.has_default
-                        || bindings
-                            .get(&binding.name)
-                            .is_some_and(|name| values.contains_key(name)))
-                    && !self
-                        .session
-                        .request_bindings
-                        .as_ref()
-                        .is_some_and(|frame| frame.contains_input(&binding.name)))
+            if binding.source == NativeStepInputSource::InputsEmbeds {
+                return true;
+            }
+            if self
+                .session
+                .request_bindings
+                .as_ref()
+                .is_some_and(|frame| frame.contains_input(&binding.name))
+            {
+                return false;
+            }
+            let supplied = || {
+                bindings
+                    .get(&binding.name)
+                    .is_some_and(|name| values.contains_key(name))
+            };
+            match binding.source {
+                NativeStepInputSource::Routed => !binding.has_default || supplied(),
+                NativeStepInputSource::PositionIds => supplied(),
+                _ => false,
+            }
         })
     }
 
@@ -552,7 +571,9 @@ impl DecodeLoopBackend for NativeLoopAdapter<'_> {
         for binding in &self.session.step_inputs {
             if !matches!(
                 binding.source,
-                NativeStepInputSource::InputsEmbeds | NativeStepInputSource::Routed
+                NativeStepInputSource::InputsEmbeds
+                    | NativeStepInputSource::PositionIds
+                    | NativeStepInputSource::Routed
             ) || self
                 .session
                 .request_bindings
@@ -565,8 +586,10 @@ impl DecodeLoopBackend for NativeLoopAdapter<'_> {
                 .get(&binding.name)
                 .and_then(|name| values.get(name));
             let Some(source) = source else {
+                // Ordinary text may leave the optional workflow coordinates
+                // unbound; the decoder then generates its usual positions.
                 anyhow::ensure!(
-                    binding.has_default,
+                    binding.has_default || binding.source == NativeStepInputSource::PositionIds,
                     "Native workflow decoder '{component}' step input '{}' has no materialized producer value; bind its required invocation port",
                     binding.name
                 );

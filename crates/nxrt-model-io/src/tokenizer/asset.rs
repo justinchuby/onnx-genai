@@ -29,7 +29,7 @@ impl std::fmt::Debug for PreparedGgufTokenizer {
     }
 }
 impl TokenizerAsset {
-    /// Resolve an ordinary standalone JSON file, including its legacy sidecars.
+    /// Resolve an ordinary standalone tokenizer JSON file.
     pub fn json_file(path: impl Into<PathBuf>) -> Self {
         Self {
             path: path.into(),
@@ -233,7 +233,6 @@ mod tests {
             actual.encode("hello world").unwrap(),
             expected.encode("hello world").unwrap()
         );
-        assert!(actual.legacy_eos_token_ids().is_empty());
     }
     #[test]
     fn malformed_embedded_metadata_errors_name_asset_and_allow_retry() {
@@ -393,10 +392,6 @@ mod tests {
                 assert_eq!(loaded.encode(text).unwrap(), ids);
                 assert_eq!(loaded.decode(&ids).unwrap(), control.decode(&ids).unwrap());
             }
-            assert_eq!(
-                loaded.legacy_eos_token_ids(),
-                control.legacy_eos_token_ids()
-            );
         }
     }
     #[test]

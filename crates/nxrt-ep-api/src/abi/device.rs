@@ -11,9 +11,10 @@ use nxrt_ir::{DataType, DeviceId, Dim, Graph, SymbolId, ValueId, checked_expecte
 use nxrt_ort_sys as ort;
 
 use super::{
+    SubgraphClaim,
     host::{
-        HostKernelContext, HostOrtValue, HostOrtValueStorage, HostTensorTypeAndShapeInfo,
-        check_compute_status, status_error,
+        HostKernelContext, HostKeyValuePairs, HostOrtValue, HostOrtValueStorage,
+        HostTensorTypeAndShapeInfo, check_compute_status, status_error,
     },
     memory_info,
     runtime::{PluginKernelShared, PluginRuntime},
@@ -175,9 +176,14 @@ pub(super) unsafe extern "C" fn create_ep_device(
         return status_error("CreateEpDevice: pass a writable output pointer");
     }
     unsafe { *out = ptr::null_mut() };
-    if !metadata.is_null() || !options.is_null() {
+    // The portable outbound adapter supplies empty ORT dictionaries. They
+    // carry no discovery configuration and are equivalent to null here.
+    // SAFETY: CreateEpDevice's dictionaries come from this host's OrtApi.
+    if !unsafe { HostKeyValuePairs::is_empty_ort(metadata) }
+        || !unsafe { HostKeyValuePairs::is_empty_ort(options) }
+    {
         return status_error(
-            "CreateEpDevice: this Native device profile does not support discovery metadata or options; pass null for both",
+            "CreateEpDevice: this Native device profile does not support discovery metadata or options; pass null or empty dictionaries",
         );
     }
     DISCOVERY.with_borrow_mut(|slot| {
@@ -573,6 +579,69 @@ pub(super) fn kernel_error(reason: impl std::fmt::Display) -> EpError {
     EpError::KernelFailed(format!("Native plugin device execution: {reason}"))
 }
 
+/// Strict Device contracts are flat; only node operands can reference an initializer.
+pub(super) fn referenced_initializers(graph: &Graph) -> HashSet<ValueId> {
+    graph
+        .nodes()
+        .values()
+        .flat_map(|node| node.input_values())
+        .filter(|id| graph.initializers().contains_key(id))
+        .collect()
+}
+
+/// GetCapability reports node membership, not a positional port ABI. Only an
+/// exact complete Strict Device claim can use the model's declared I/O order.
+pub(super) fn canonicalize_complete_claim(
+    graph: &Graph,
+    claims: &mut [SubgraphClaim],
+) -> Result<()> {
+    let node_error = || {
+        kernel_error(
+            "the plugin did not claim the complete graph; strict Device requires one complete claim covering every graph node exactly once without CPU fallback",
+        )
+    };
+    let [claim] = claims else {
+        return Err(node_error());
+    };
+    if !same_unique_members(&claim.node_ids, graph.nodes().keys()) {
+        return Err(node_error());
+    }
+
+    // The Device contract already requires immutable, non-overridable
+    // initializers. Prove the full source boundary before removing the
+    // plugin-owned initializers from the invocation ports.
+    if !same_unique_members(
+        &claim.input_values,
+        graph
+            .inputs()
+            .iter()
+            .copied()
+            .chain(referenced_initializers(graph)),
+    ) {
+        return Err(kernel_error(
+            "strict Device claim inputs do not match the declared inputs and referenced immutable initializers exactly once; check the plugin's complete-graph claim",
+        ));
+    }
+    if !same_unique_members(&claim.output_values, graph.outputs().iter().copied()) {
+        return Err(kernel_error(
+            "strict Device claim outputs do not match the declared graph outputs exactly once; check the plugin's complete-graph claim",
+        ));
+    }
+    claim.input_values = graph.inputs().to_vec();
+    claim.output_values = graph.outputs().to_vec();
+    Ok(())
+}
+
+fn same_unique_members<T: Copy + Eq + std::hash::Hash>(
+    reported: &[T],
+    expected: impl IntoIterator<Item = T>,
+) -> bool {
+    let mut remaining: HashSet<_> = reported.iter().copied().collect();
+    remaining.len() == reported.len()
+        && expected.into_iter().all(|id| remaining.remove(&id))
+        && remaining.is_empty()
+}
+
 #[derive(Clone)]
 struct TensorSpec {
     dtype: DataType,
@@ -760,11 +829,29 @@ impl PartitionTemplate {
             || !inputs.is_disjoint(&outputs)
             || !graph.sparse_initializers().is_empty()
             || !graph.subgraphs().is_empty()
-            || !graph.model_functions.is_empty()
         {
             return Err(kernel_error(
                 "a nonempty graph with distinct explicit inputs and separate outputs is required; use the Host profile for sparse initializers, control flow, or aliases",
             ));
+        }
+        for node in graph.nodes().values() {
+            let key = nxrt_ir::ModelFunctionKey::from_node(node);
+            if graph.model_functions.contains_key(&key)
+                && !nxrt_ir::gguf_functions::verify_model_function_in_catalog(
+                    &graph.model_functions,
+                    &key,
+                )
+                .is_some_and(|(_, tag)| {
+                    node.verified_function_specialization() == Some(tag)
+                        && nxrt_ir::gguf_functions::parse_verified(node).is_some()
+                })
+            {
+                return Err(kernel_error(format!(
+                    "Device local function {}::{} is not a verified canonical packed operation; inline the function or use a plugin that verifies the canonical declaration and executable body",
+                    node.domain(),
+                    node.op_type,
+                )));
+            }
         }
         let constants: HashSet<_> = graph.initializers().keys().copied().collect();
         for (&id, weight) in graph.initializers() {
@@ -792,13 +879,13 @@ impl PartitionTemplate {
         let mut producers = HashMap::new();
         for id in order {
             let node = graph.node(id);
+            // Omitted optional slots have no storage or dependency. Keep the
+            // positions in the plugin graph, but only validate actual edges.
             if node.has_runtime_artifact()
-                || node.inputs().iter().any(|input| {
-                    input.is_none_or(|value| {
-                        !inputs.contains(&value)
-                            && !constants.contains(&value)
-                            && !producers.contains_key(&value)
-                    })
+                || node.input_values().any(|value| {
+                    !inputs.contains(&value)
+                        && !constants.contains(&value)
+                        && !producers.contains_key(&value)
                 })
             {
                 return Err(kernel_error(format!(
@@ -833,16 +920,16 @@ impl PartitionTemplate {
                 if reached.insert(id) {
                     pending.extend(graph.node(id).inputs().iter().flatten().copied());
                 }
-            } else {
+            } else if !constants.contains(&value) {
                 used_inputs.insert(value);
             }
         }
         if reached.len() != graph.nodes().len()
-            || used_inputs != inputs.union(&constants).copied().collect()
+            || used_inputs != inputs
             || inputs.iter().any(|&id| !graph.values().contains(id))
         {
             return Err(kernel_error(
-                "the Device outputs must depend on every node, explicit input and initializer; use one closed region or the Host profile",
+                "the Device outputs must depend on every node and explicit input and have no undeclared dependencies; use one closed region or the Host profile",
             ));
         }
         Ok(Self {
@@ -1162,14 +1249,54 @@ fn quarantine_submission(
     ))
 }
 
+struct ComputeFailure {
+    error: EpError,
+    completed: bool,
+}
+
+impl From<EpError> for ComputeFailure {
+    fn from(error: EpError) -> Self {
+        Self {
+            error,
+            completed: false,
+        }
+    }
+}
+
 fn compute_and_flush(
     context: &mut HostKernelContext<'_>,
     runtime: &PluginRuntime,
     index: usize,
     compute: impl FnOnce(*mut ort::OrtKernelContext) -> ort::OrtStatusPtr,
-) -> Result<()> {
+) -> std::result::Result<(), ComputeFailure> {
     let status = compute(ptr::from_mut(context).cast());
-    check_compute_status(&runtime.path, index, status)?;
+    if let Err(error) = check_compute_status(&runtime.path, index, status) {
+        #[allow(
+            clippy::unnecessary_cast,
+            reason = "OrtErrorCode is platform-dependent"
+        )]
+        const INVALID_ARGUMENT: u32 = ort::ORT_INVALID_ARGUMENT as u32;
+        if matches!(
+            &error,
+            EpError::PluginExecutionFailed {
+                code: INVALID_ARGUMENT,
+                ..
+            }
+        ) && let Some(stream) = &context.stream
+        {
+            return match stream.flush(index) {
+                Ok(()) => Err(ComputeFailure {
+                    error,
+                    completed: true,
+                }),
+                Err(fence) => Err(kernel_error(format!(
+                    "{error}; fencing rejected Device invocation failed: {fence}"
+                ))
+                .into()),
+            };
+        }
+        return Err(error.into());
+    }
     if let Some(stream) = &context.stream {
         stream.flush(index)?;
     }
@@ -1405,7 +1532,7 @@ fn submit(
             };
         }
     }
-    let submitted = (|| {
+    let submitted = (|| -> std::result::Result<(), ComputeFailure> {
         let stream = context.stream.take();
         let uploaded: Result<()> = (|| {
             for (index, src) in &uploads {
@@ -1458,11 +1585,17 @@ fn submit(
         }
         Ok(())
     })();
-    if let Err(error) = submitted {
+    if let Err(failure) = submitted {
+        if failure.completed {
+            // Return the validation error without readback or output publication.
+            // The successful invocation fence allows all owners to be released.
+            *transaction = DeviceTransaction::Idle;
+            return Err(failure.error);
+        }
         return Err(quarantine_submission(
             &mut transaction,
             (state, context, transfer, uploads, completion, inputs),
-            error,
+            failure.error,
         ));
     }
     *transaction = DeviceTransaction::Idle;
@@ -1492,6 +1625,71 @@ fn resident_output(value: HostOrtValue) -> PluginDeviceTensor {
         tensor: value.tensor,
         storage: HostOrtValueStorage::Resident(Rc::new(buffer)),
     })
+}
+
+pub(super) fn upload_resident_input(
+    shared: &Arc<PluginKernelShared>,
+    contract: &Partition,
+    slot: usize,
+    bytes: &[u8],
+) -> Result<PluginDeviceTensor> {
+    let spec = contract.inputs.get(slot).ok_or_else(|| {
+        kernel_error(format!(
+            "cannot upload input {slot}: this invocation has {} input ports; select a compiled input slot",
+            contract.inputs.len()
+        ))
+    })?;
+    if bytes.is_empty() || bytes.len() != spec.len {
+        return Err(kernel_error(format!(
+            "cannot upload input {slot} ({:?} {:?}): expected {} nonempty native-endian bytes, got {}; supply the complete input",
+            spec.dtype,
+            spec.shape,
+            spec.len,
+            bytes.len()
+        )));
+    }
+    let runtime = &shared.runtime;
+    let boundary = runtime.device.as_ref().expect("prepared Device runtime");
+    let mut transaction = boundary.transaction.lock().map_err(|_| {
+        kernel_error("Device transaction lock is poisoned; restart before uploading an input")
+    })?;
+    match *transaction {
+        DeviceTransaction::Idle => {}
+        DeviceTransaction::Acquiring => {
+            return Err(kernel_error(
+                "Device invocation is reserved by an external producer; retry after acquisition",
+            ));
+        }
+        DeviceTransaction::Quarantined => {
+            return Err(kernel_error(
+                "Device invocation has no completion receipt; restart before uploading an input",
+            ));
+        }
+    }
+    let SubmissionInput::Staged(Some(source)) = stage_input(spec, bytes)? else {
+        unreachable!("nonempty input is staged")
+    };
+    let allocator = DeviceAllocator::create(runtime, boundary.info)?;
+    let mut device = allocator
+        .allocate(spec, boundary.info, &mut HashSet::new())?
+        .bind(runtime, spec)?;
+    let transfer = Transfer::create(runtime)?;
+    let action = "resident Host upload";
+    transfer.check_pair(
+        action,
+        memory_info::host_cpu_memory_info().cast(),
+        boundary.info.cast(),
+    )?;
+    // The Device profile guarantees a copy without an invocation stream is
+    // synchronous. On failure retain both endpoints just as submit does.
+    if let Err(error) = transfer.copy(shared.index, action, &source, &mut device) {
+        return Err(quarantine_submission(
+            &mut transaction,
+            (source, device, transfer),
+            error,
+        ));
+    }
+    Ok(resident_output(device))
 }
 
 pub(super) fn execute_prepared_device(
@@ -1965,6 +2163,9 @@ mod tests {
                 if !status.is_null() {
                     return status;
                 }
+                if info.addr() == 4 {
+                    return status_error("fake Compute failed with unproven completion");
+                }
                 if count == 2 && info.addr() != 2 {
                     let mut second = ptr::null_mut();
                     let extent = [if info.addr() == 3 { 2_i64 } else { 1 }];
@@ -2250,6 +2451,30 @@ mod tests {
             SYNCHRONOUS_COPIES.load(std::sync::atomic::Ordering::Relaxed),
             copies + 2
         );
+        let copies = SYNCHRONOUS_COPIES.load(std::sync::atomic::Ordering::Relaxed);
+        let uploads = UPLOADS.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(invocation.upload_input(1, &seed, None).is_err());
+        assert!(invocation.upload_input(0, &seed[..3], None).is_err());
+        let prepared = invocation.upload_input(0, &seed, None).unwrap();
+        for _ in 0..2 {
+            let result = run_single(PluginDeviceInput::Resident(&prepared)).unwrap();
+            let HostOrtValueStorage::Resident(buffer) = &result.0.storage else {
+                unreachable!()
+            };
+            assert_eq!(unsafe { *buffer.token.cast::<u32>() }, 8);
+        }
+        assert_eq!(
+            SYNCHRONOUS_COPIES.load(std::sync::atomic::Ordering::Relaxed),
+            copies + 1,
+        );
+        assert_eq!(UPLOADS.load(std::sync::atomic::Ordering::Relaxed), uploads);
+        assert!(
+            other
+                .prepare_device_invocation(&resident_only[..1])
+                .unwrap()
+                .run(vec![PluginDeviceInput::Resident(&prepared)], None)
+                .is_err()
+        );
         let failed_runtime = Arc::new(runtime(&mut factory, &mut ep, boundary()));
         let failed = super::super::PluginCompiledKernel {
             shared: shared(failed_runtime.clone(), 1),
@@ -2281,9 +2506,14 @@ mod tests {
                 .load(std::sync::atomic::Ordering::Relaxed),
             0
         );
-        for (mode, expected) in [
-            (2, "did not acquire output 1"),
-            (3, "requested shape differs"),
+        for (mode, expected, transaction) in [
+            (
+                2,
+                "did not acquire output 1",
+                DeviceTransaction::Quarantined,
+            ),
+            (3, "requested shape differs", DeviceTransaction::Idle),
+            (4, "unproven completion", DeviceTransaction::Quarantined),
         ] {
             let runtime = Arc::new(runtime(&mut factory, &mut ep, boundary()));
             let kernel = super::super::PluginCompiledKernel {
@@ -2299,7 +2529,7 @@ mod tests {
             assert!(error.contains(expected), "{error}");
             assert_eq!(
                 *runtime.device.as_ref().unwrap().transaction.lock().unwrap(),
-                DeviceTransaction::Quarantined
+                transaction
             );
             assert_eq!(
                 kernel
@@ -2627,7 +2857,18 @@ mod tests {
         };
         let runtime = make_runtime();
         let other_runtime = make_runtime();
-        for fail in [false, true] {
+        let mut no_stream = HostKernelContext::device(vec![], vec![]);
+        let failure = compute_and_flush(&mut no_stream, &runtime, 0, |_| unsafe {
+            host::host_create_status(ort::ORT_INVALID_ARGUMENT, c"invalid index".as_ptr())
+        })
+        .expect_err("an invalid argument without a stream cannot prove completion");
+        assert!(!failure.completed);
+        let mut transaction = DeviceTransaction::Idle;
+        let error = quarantine_submission(&mut transaction, no_stream, failure.error);
+        assert_eq!(transaction, DeviceTransaction::Quarantined);
+        assert!(error.to_string().contains("invalid index"));
+
+        for (fail, invalid) in [(false, false), (true, false), (false, true), (true, true)] {
             let released = Arc::new(AtomicBool::new(false));
             let raw = Box::into_raw(Box::new(FakeStream {
                 table: ort::OrtSyncStreamImpl {
@@ -2710,16 +2951,31 @@ mod tests {
                 assert_eq!(gpu, raw.cast());
                 assert_eq!(api.SyncStream_GetHandle.unwrap()(sync), gpu);
                 (*raw).seen_by_compute = true;
-                ptr::null_mut()
+                if invalid {
+                    host::host_create_status(ort::ORT_INVALID_ARGUMENT, c"invalid index".as_ptr())
+                } else {
+                    ptr::null_mut()
+                }
             });
             if fail {
                 let mut quarantined = DeviceTransaction::Idle;
-                let error = quarantine_submission(&mut quarantined, context, result.unwrap_err());
+                let failure = result.expect_err("failed fence must reject completion");
+                assert!(!failure.completed);
+                let error = quarantine_submission(&mut quarantined, context, failure.error);
                 assert_eq!(quarantined, DeviceTransaction::Quarantined);
                 assert!(error.to_string().contains("OrtSyncStreamImpl.Flush"));
+                if invalid {
+                    assert!(error.to_string().contains("invalid index"));
+                }
                 assert!(!released.load(Ordering::Acquire));
             } else {
-                result.unwrap();
+                if invalid {
+                    let failure = result.expect_err("bad input must not publish an output");
+                    assert!(failure.completed);
+                    assert!(failure.error.to_string().contains("invalid index"));
+                } else {
+                    assert!(result.is_ok());
+                }
                 drop(context);
                 assert!(released.load(Ordering::Acquire));
             }
@@ -2920,6 +3176,49 @@ mod tests {
     }
 
     #[test]
+    fn device_discovery_accepts_empty_ort_dictionaries_but_not_configuration() {
+        let hardware = cpu_hardware_device();
+        let mut factory = ort::OrtEpFactory::default();
+        let factory = ptr::from_mut(&mut factory);
+        DISCOVERY.with_borrow_mut(|slot| {
+            *slot = Some(Discovery {
+                factory,
+                hardware,
+                virtual_hardware: None,
+                devices: HashMap::new(),
+            });
+        });
+        let empty = HostKeyValuePairs::new();
+        let mut nonempty = HostKeyValuePairs::new();
+        nonempty.insert(c"mode".into(), c"unsupported".into());
+        let mut live = ptr::null_mut();
+        // SAFETY: All dictionaries and the registered hardware outlive CreateEpDevice.
+        unsafe {
+            assert!(
+                create_ep_device(factory, hardware, empty.as_ort(), empty.as_ort(), &mut live)
+                    .is_null()
+            );
+            for (metadata, options) in [
+                (empty.as_ort(), nonempty.as_ort()),
+                (nonempty.as_ort(), empty.as_ort()),
+            ] {
+                let mut rejected = live;
+                let status = create_ep_device(factory, hardware, metadata, options, &mut rejected);
+                assert!(!status.is_null());
+                assert!(rejected.is_null());
+                host::release_status(status);
+            }
+        }
+        assert!(
+            DISCOVERY
+                .with_borrow_mut(Option::take)
+                .unwrap()
+                .adopt(live)
+                .is_some()
+        );
+    }
+
+    #[test]
     fn release_ep_device_retires_pending_handle_without_reusing_it() {
         let hardware = cpu_hardware_device();
         let mut factory = ort::OrtEpFactory::default();
@@ -3022,6 +3321,68 @@ mod tests {
                 Err(error) if error.to_string().contains("empty or oversized")
             ));
         }
+    }
+
+    #[test]
+    fn device_attention_boundary_accepts_absent_mask_for_empty_and_growing_kv() {
+        use nxrt_ir::{Node, NodeId, static_shape};
+        let mut graph = Graph::new();
+        graph.set_opset_import("", 29);
+        let sequence = graph.intern_symbol("sequence");
+        let past = graph.intern_symbol("past");
+        let present = graph.intern_symbol("present");
+        let sequence_shape =
+            |width| vec![Dim::Static(1), Dim::Symbolic(sequence), Dim::Static(width)];
+        let kv_shape = |extent| {
+            vec![
+                Dim::Static(1),
+                Dim::Static(3),
+                Dim::Symbolic(extent),
+                Dim::Static(64),
+            ]
+        };
+        let q = graph.create_named_value("q", DataType::Float32, sequence_shape(576));
+        let k = graph.create_named_value("k", DataType::Float32, sequence_shape(192));
+        let v = graph.create_named_value("v", DataType::Float32, sequence_shape(192));
+        let past_k = graph.create_named_value("past_k", DataType::Float32, kv_shape(past));
+        let past_v = graph.create_named_value("past_v", DataType::Float32, kv_shape(past));
+        let y = graph.create_named_value("y", DataType::Float32, sequence_shape(576));
+        let present_k = graph.create_named_value("present_k", DataType::Float32, kv_shape(present));
+        let present_v = graph.create_named_value("present_v", DataType::Float32, kv_shape(present));
+        let mask =
+            graph.create_named_value("unbound_mask", DataType::Bool, static_shape([1, 1, 1, 1]));
+        graph.set_inputs(vec![q, k, v, past_k, past_v]);
+        graph.set_outputs(vec![y, present_k, present_v]);
+        let node = |mask| {
+            Node::new(
+                NodeId(0),
+                "Attention",
+                vec![Some(q), Some(k), Some(v), mask, Some(past_k), Some(past_v)],
+                vec![y, present_k, present_v],
+            )
+        };
+        graph.insert_node(node(None));
+        let template = PartitionTemplate::new(&graph).unwrap();
+        for (s, p, t) in [(3, 0, 3), (1, 3, 4)] {
+            let resolved = template
+                .resolve(
+                    &HashMap::from([(sequence, s), (past, p), (present, t)]),
+                    true,
+                )
+                .unwrap();
+            assert_eq!(resolved.input_count(), 5);
+            assert_eq!(resolved.output_count(), 3);
+            assert_eq!(resolved.inputs[3].shape, [1, 3, p, 64]);
+            assert_eq!(resolved.inputs[4].shape, [1, 3, p, 64]);
+            assert_eq!(resolved.outputs[0].shape, [1, s, 576]);
+            assert_eq!(resolved.outputs[1].shape, [1, 3, t, 64]);
+            assert_eq!(resolved.outputs[2].shape, [1, 3, t, 64]);
+        }
+        graph.replace_node(NodeId(0), node(Some(mask)));
+        assert!(matches!(
+            PartitionTemplate::new(&graph),
+            Err(error) if error.to_string().contains("outside the explicit Device partition")
+        ));
     }
 
     #[test]

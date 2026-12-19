@@ -213,6 +213,7 @@ fn profile(
             },
         }),
         generation_affecting: true,
+        config: Default::default(),
     })
 }
 

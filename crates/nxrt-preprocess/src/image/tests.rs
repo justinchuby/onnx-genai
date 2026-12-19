@@ -2,7 +2,8 @@ use super::*;
 use image::{Rgb, RgbImage};
 
 use crate::image::{
-    ImageTensorData, ImageTilingSummary, TokenExpansionConfig, expand_image_placeholders,
+    ImageGridPlan, ImageTensorData, ImageTilingSummary, TokenExpansionConfig,
+    expand_image_placeholders,
     tiling::select_best_grid,
     transform::{normalize_tile, resize_image, round_to_multiple_ties_even},
 };
@@ -23,6 +24,54 @@ fn token_expansion_config() -> TokenExpansionConfig {
         row_separator_token_id: None,
         column_separator_token_id: None,
     }
+}
+
+#[test]
+fn planned_encoded_image_binds_exact_unpadded_rgb_planes() {
+    use crate::image::PlannedEncodedImage;
+    use std::num::NonZeroUsize;
+
+    for (width, height, expected) in [(13, 9, (12, 8)), (9, 13, (8, 12)), (9, 9, (8, 8))] {
+        let rgb = RgbImage::from_pixel(width, height, Rgb([192, 65, 130]));
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        rgb.write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+        let budget = NonZeroUsize::new(bytes.get_ref().len()).unwrap();
+        let image =
+            PlannedEncodedImage::for_pixel_area_resize(bytes.get_ref(), budget, 2, 2, 16, 200)
+                .unwrap();
+        let grid = image.grid();
+        assert_eq!(grid.pixel_dimensions(), expected);
+        assert_eq!(
+            grid.merged_feature_count(),
+            expected.0 as usize * expected.1 as usize / 16
+        );
+        let (shape, pixels) = image
+            .into_nchw(Interpolation::PillowBicubic, &Normalization::ZeroToOne)
+            .unwrap();
+        assert_eq!(shape, [1, 3, expected.1 as usize, expected.0 as usize]);
+        let plane = expected.0 as usize * expected.1 as usize;
+        assert_eq!(pixels.len(), 3 * plane);
+        for (channel, sample) in pixels.chunks_exact(plane).zip([192u8, 65, 130]) {
+            assert!(channel.iter().all(|&x| x == f32::from(sample) / 255.0));
+        }
+    }
+    let fake_jpeg = b"\xff\xd8\xff\xc0not an image";
+    let tiny_budget = NonZeroUsize::new(8).unwrap();
+    let Err(error) =
+        PlannedEncodedImage::for_pixel_area_resize(fake_jpeg, tiny_budget, 2, 2, 16, 200)
+    else {
+        panic!("oversized file must fail before constructing the JPEG decoder");
+    };
+    assert!(
+        error.to_string().contains("8-byte input budget"),
+        "{error:#}"
+    );
+    let budget = NonZeroUsize::new(fake_jpeg.len()).unwrap();
+    let Err(error) = PlannedEncodedImage::for_pixel_area_resize(fake_jpeg, budget, 2, 2, 16, 200)
+    else {
+        panic!("malformed encoded image must not supply a request grid");
+    };
+    assert!(error.is::<crate::image::InvalidEncodedImage>(), "{error:#}");
 }
 
 #[test]
@@ -1213,6 +1262,79 @@ preprocessing:
         bundle.tensor("image_grid_thw").unwrap().data,
         ImageTensorData::Int64(vec![1, 18, 32])
     );
+    let plan = ImageGridPlan::for_pixel_area_resize((500, 300), 16, 2, 65536, 16777216).unwrap();
+    assert_eq!(plan.pixel_dimensions(), (512, 288));
+    let (width, height) = plan.patch_grid();
+    assert_eq!(bundle.images[0].patch_grid, Some([1, height, width]));
+    assert_eq!(
+        bundle.images[0].image_token_count().unwrap(),
+        Some(plan.merged_feature_count())
+    );
+}
+
+#[test]
+fn image_grid_plan_preserves_rectangular_alignment_and_clipped_windows() {
+    let plan = |pixels| ImageGridPlan::for_pixel_area_resize(pixels, 14, 2, 6272, 3211264).unwrap();
+    for (source, size, patches, merged) in [
+        ((127, 112), (140, 112), (10, 8), (5, 4)),
+        ((112, 127), (112, 140), (8, 10), (4, 5)),
+        ((126, 112), (112, 112), (8, 8), (4, 4)),
+    ] {
+        let resolved = plan(source);
+        assert_eq!(resolved.pixel_dimensions(), size);
+        assert_eq!(resolved.patch_grid(), patches);
+        assert_eq!(resolved.merged_grid(), merged);
+        assert_eq!(resolved.merged_feature_count(), merged.0 * merged.1);
+    }
+
+    let resized_square = plan((256, 256));
+    assert_eq!(resized_square.pixel_dimensions(), (252, 252));
+    assert_eq!(resized_square.merged_feature_count(), 81);
+    let fixed_square = ImageGridPlan::from_resized_dimensions((560, 560), 14, 2).unwrap();
+    assert_eq!(fixed_square.patch_grid(), (40, 40));
+    assert_eq!(fixed_square.patch_count(), 1600);
+    assert_eq!(fixed_square.merged_feature_count(), 400);
+}
+
+#[test]
+fn image_grid_plan_enforces_pixel_bounds_and_complete_merge_groups() {
+    let small = ImageGridPlan::for_pixel_area_resize((64, 32), 14, 2, 6272, 78400).unwrap();
+    assert_eq!(small.pixel_dimensions(), (112, 56));
+    let capped = ImageGridPlan::for_pixel_area_resize((560, 280), 14, 2, 6272, 78400).unwrap();
+    assert_eq!(capped.pixel_dimensions(), (392, 196));
+    assert_eq!(capped.merged_feature_count(), 98);
+
+    assert!(
+        ImageGridPlan::from_resized_dimensions((126, 112), 14, 2)
+            .unwrap_err()
+            .to_string()
+            .contains("not divisible by merge_size")
+    );
+    assert!(
+        ImageGridPlan::for_pixel_area_resize((560, 28), 14, 2, 1, 784)
+            .unwrap_err()
+            .to_string()
+            .contains("outside 1..=784")
+    );
+    assert!(
+        ImageGridPlan::for_pixel_area_resize((112, 112), usize::MAX, 2, 1, 784)
+            .unwrap_err()
+            .to_string()
+            .contains("alignment overflows")
+    );
+}
+
+#[test]
+fn image_grid_plan_resizes_to_the_effective_pixel_cap() {
+    let plan = ImageGridPlan::for_pixel_area_resize((4000, 4194), 14, 2, 6272, 20_000_000)
+        .expect("an aligned resize that crosses the hard cap should be scaled down");
+    assert_eq!(plan.pixel_dimensions(), (3976, 4172));
+    assert_eq!(plan.merged_grid(), (142, 149));
+
+    let tight = ImageGridPlan::for_pixel_area_resize((4000, 4194), 14, 2, 16_700_000, 16_810_000)
+        .expect("an already valid aligned choice must not be reduced below the minimum");
+    assert_eq!(tight.pixel_dimensions(), (4004, 4172));
+    assert_eq!(tight.merged_grid(), (143, 149));
 }
 
 #[test]

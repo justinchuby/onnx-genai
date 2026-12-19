@@ -17,7 +17,7 @@ pub struct TensorContract {
     /// information a runtime needs to move, split, or drop this value during
     /// compaction; scheduler slots, epochs, block tables, and sequence handles
     /// stay runtime-private.
-    #[serde(default, skip_serializing_if = "BatchLayout::is_shared")]
+    #[serde(default)]
     pub batch_layout: BatchLayout,
     /// Which dimensions of this tensor may be padded, and where the truth
     /// about how much of each entry is real is recorded.
@@ -415,43 +415,37 @@ pub enum DeviceKind {
 }
 
 /// Sound, component-centric workflow IR. Tensor math lives in invoked components.
-#[derive(Debug, Clone, PartialEq, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct WorkflowSpec {
     /// Explicit storage lifetime required by private tensor-only invocations.
-    #[serde(default, skip_serializing_if = "workflow_storage_is_reusable")]
+    #[serde(default)]
     pub storage_policy: WorkflowStoragePolicy,
+    #[serde(default, skip_serializing_if = "WorkflowManifest::is_empty")]
     pub manifest: WorkflowManifest,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub inputs: BTreeMap<String, WorkflowInput>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub outputs: BTreeMap<String, WorkflowOutput>,
     /// Visibility of output publications while an admitted turn is still open.
     ///
     /// This is one workflow-wide transaction decision, rather than a property
     /// of an individual emit: one turn has one commit or abort outcome that
     /// reconciles every output stream together.
-    #[serde(default, skip_serializing_if = "workflow_publication_is_commit_only")]
+    #[serde(default)]
     pub publication_mode: WorkflowPublicationMode,
     #[serde(default)]
     #[schemars(with = "BTreeMap<String, WorkflowComponent>")]
     pub components: WorkflowRegistry,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub state: BTreeMap<String, WorkflowStateCell>,
     /// Retry and speculation semantics of every declared external effect domain.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub effects: BTreeMap<String, EffectContract>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub serving: Option<ServingServiceContract>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub steps: Vec<WorkflowStep>,
-}
-
-fn workflow_storage_is_reusable(policy: &WorkflowStoragePolicy) -> bool {
-    *policy == WorkflowStoragePolicy::Reusable
-}
-
-fn workflow_publication_is_commit_only(mode: &WorkflowPublicationMode) -> bool {
-    *mode == WorkflowPublicationMode::CommitOnly
 }
 
 /// Publication visibility selected for every output in a workflow turn.
@@ -826,11 +820,17 @@ pub enum AdapterSourceParameterStorage {
     MetadataProperty { metadata_property: String },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct WorkflowManifest {
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub adapter_abis: BTreeMap<String, String>,
+}
+
+impl WorkflowManifest {
+    pub fn is_empty(&self) -> bool {
+        self.adapter_abis.is_empty()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize, JsonSchema)]
@@ -852,7 +852,7 @@ pub struct WorkflowInput {
     ///
     /// Transport, remote caching, and identity of the supplied value remain
     /// runtime-owned; metadata only declares that the substitution is legal.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(default)]
     pub externally_suppliable: bool,
     /// Optional Jinja template applied by the serving boundary to format caller
     /// prompt text before tokenization (only valid on prompt/negative-prompt
@@ -944,10 +944,7 @@ pub struct WorkflowOutput {
     pub role: WorkflowOutputRole,
     /// The sole publication family for this output boundary.
     /// Defaults to `materialized` when omitted.
-    #[serde(
-        default,
-        skip_serializing_if = "workflow_output_family_is_materialized"
-    )]
+    #[serde(default)]
     pub family: WorkflowOutputFamily,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub value_range: Option<PixelValueRange>,
@@ -960,10 +957,6 @@ pub struct WorkflowOutput {
     /// no model-family identifiers or artifact fingerprints.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub media: Option<MediaOutputContract>,
-}
-
-fn workflow_output_family_is_materialized(family: &WorkflowOutputFamily) -> bool {
-    *family == WorkflowOutputFamily::Materialized
 }
 
 /// Publication semantics selected once for a workflow output.
@@ -1118,6 +1111,16 @@ pub struct WorkflowComponent {
     /// fact a scheduler needs before it may coalesce work.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub batch_capacity: Option<ComponentBatchCapacity>,
+    /// Namespaced, versioned per-component extensions (e.g. accelerator hints
+    /// or domain-specific component contracts) with explicit `required` vs.
+    /// `ignorable` admission.
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "deserialize_extension_map"
+    )]
+    #[schemars(transform = schema_helpers::extension_map)]
+    pub extensions: BTreeMap<String, MetadataExtension>,
 }
 
 /// Batching capacity of one invocation of a component.
@@ -1704,6 +1707,11 @@ pub struct StateGroupContract {
     /// cluster silently corrupts state across a rolling upgrade.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checkpoint: Option<StateCheckpointContract>,
+    /// Optional quantized state storage contract (e.g., FP8/INT8/INT4 KV cache
+    /// storage for long-context or edge serving). Absent means the state uses
+    /// the tensor contract's unquantized element dtype directly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quantization: Option<StateQuantizationContract>,
     #[serde(default)]
     pub ports: BTreeMap<String, BTreeMap<String, StatePortAlias>>,
     /// Compact layer-indexed port templates keyed by component name.
@@ -1790,9 +1798,12 @@ pub struct StatePortTemplate {
     pub output: Option<String>,
     /// Shared tensor contract for the expanded cells and ports.
     pub contract: TensorContract,
-    /// Workflow value seeding each expanded state cell.
+    /// Workflow value seeding each expanded state cell. When omitted, load-time
+    /// expansion synthesizes a canonical zero-valued literal input matching
+    /// `contract` (`package.state_seed.<group>.<role>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(length(min = 1))]
-    pub initializer: String,
+    pub initializer: Option<String>,
     /// Recurrence discipline for each expanded state cell.
     pub recurrence: ShapeRecurrence,
     /// State lifetime scope (defaults to `invocation`).
@@ -1802,13 +1813,46 @@ pub struct StatePortTemplate {
     #[serde(default = "default_invocation_release_boundary")]
     pub release_boundary: StateReleaseBoundary,
     /// Read-write vs. read-only access for this component's binding.
-    #[serde(default, skip_serializing_if = "StatePortAccess::is_read_write")]
+    #[serde(default)]
     pub access: StatePortAccess,
     /// Optional semantic role (`key`, `value`, `combined`, etc.).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role: Option<StatePortRole>,
     /// Selected physical layer indices expanded in order.
     pub layers: LayerIndices,
+}
+
+/// Canonical quantized storage dtype for a state service group.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize, JsonSchema)]
+pub enum StateQuantizationDType {
+    #[serde(rename = "float8_e4m3fn")]
+    Float8E4m3fn,
+    #[serde(rename = "float8_e5m2")]
+    Float8E5m2,
+    #[serde(rename = "int8")]
+    Int8,
+    #[serde(rename = "uint8")]
+    Uint8,
+    #[serde(rename = "int4")]
+    Int4,
+    #[serde(rename = "uint4")]
+    Uint4,
+}
+
+/// Quantized storage contract for a state service group (e.g. FP8/INT8/INT4 KV
+/// caches used in long-context and edge serving).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct StateQuantizationContract {
+    /// Logical quantized element dtype.
+    pub dtype: StateQuantizationDType,
+    /// Number of elements sharing one quantization scale (e.g. 64 or 128).
+    /// Absent means per-head or per-tensor scaling.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_size: Option<std::num::NonZeroUsize>,
+    /// Whether quantization is symmetric around zero (no zero-point offset).
+    #[serde(default)]
+    pub symmetric: bool,
 }
 
 /// The only portable, cross-build path for a state group's contents.
@@ -1861,11 +1905,39 @@ pub enum StateGroupProperties {
         record_format: CompressedRecordFormat,
         /// Whether this compressed layer also carries learned index state
         /// (`index_key` records and `index_carry` state).
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[serde(default)]
         indexed: bool,
         /// Recurrence discipline used by the compressor.
         #[serde(default)]
         recurrence: CompressionRecurrence,
+    },
+    /// Per-group sliding-window and attention-sink geometry for hybrid or
+    /// streaming-window attention layers (supports models with multiple
+    /// distinct window sizes across layer groups).
+    SlidingAttention {
+        /// Maximum number of recent tokens retained in the sliding window.
+        window_size: std::num::NonZeroUsize,
+        /// Leading attention-sink tokens pinned permanently alongside the
+        /// sliding window (StreamingLLM); 0 means no sink tokens.
+        #[serde(default)]
+        sink_tokens: usize,
+    },
+    /// Forward-compatible namespaced state-group properties for future
+    /// attention or recurrent state mechanisms without mutating core `v1`.
+    /// Fails closed unless the runtime explicitly admits `(identity, version)`.
+    Extension {
+        /// Namespaced extension identifier (e.g. `pkg.nxrt.ring-kv`).
+        #[schemars(
+            length(min = 3),
+            regex(pattern = r"^[a-z][a-z0-9_-]*(\.[a-z][a-z0-9_-]*)+$")
+        )]
+        identity: String,
+        /// Exact extension version (e.g. `"1"`).
+        #[schemars(length(min = 1), regex(pattern = r".*\S.*"))]
+        version: String,
+        /// Extension-owned structured configuration payload.
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        config: BTreeMap<String, serde_json::Value>,
     },
 }
 
@@ -1931,7 +2003,7 @@ pub enum StateUpdate {
     /// and the buffer's shape carries the length.
     Append,
     /// Each step replaces the complete state tensor. Its recurrence is either
-    /// invariant or explicitly bounded (schema 1.26+); it is not prefix-sliceable.
+    /// invariant or explicitly bounded; it is not prefix-sliceable.
     ///
     /// This is the common discipline for recurrent accumulators, state-space
     /// carries, and causal-convolution history. The algorithm does not need a
@@ -2095,7 +2167,7 @@ pub struct StatePortAlias {
     /// A read-only binding still names the graph's present output when the
     /// artifact exposes one for kernel ABI reasons, but that output is not a
     /// state transition and must not be aliased back onto the input.
-    #[serde(default, skip_serializing_if = "StatePortAccess::is_read_write")]
+    #[serde(default)]
     pub access: StatePortAccess,
     /// Which half of an attention cache this port pair carries.
     ///
@@ -2336,6 +2408,54 @@ impl WorkflowSpec {
                         let layers = template.layers.resolve(&path)?;
                         let multiple = layers.len() > 1;
                         let slug = role_slug(template.role, template_index);
+                        let initializer = match template.initializer {
+                            Some(init) => init,
+                            None => {
+                                let seed_name = format!(
+                                    "package.state_seed.{group_name}.{component_name}.{slug}.{template_index}"
+                                );
+                                let zero_literal = match template.contract.dtype.as_str() {
+                                    "bool" => LiteralValue::Scalar(ScalarValue::Bool(false)),
+                                    "int64" | "int32" | "int16" | "int8" | "uint64" | "uint32"
+                                    | "uint16" | "uint8" | "int4" | "uint4" => {
+                                        LiteralValue::Scalar(ScalarValue::Integer(0))
+                                    }
+                                    "float32" | "float16" | "bfloat16" | "float8_e4m3fn"
+                                    | "float8_e5m2" => {
+                                        LiteralValue::Scalar(ScalarValue::Float(0.0))
+                                    }
+                                    other => {
+                                        return Err(format!(
+                                            "{path} omits `initializer` for dtype '{other}', which \
+                                             does not support automatic zero-literal synthesis; \
+                                             declare an explicit `initializer` workflow input"
+                                        ));
+                                    }
+                                };
+                                let expected_seed = WorkflowInput {
+                                    contract: template.contract.clone(),
+                                    role: SemanticInputRole::Opaque,
+                                    source: WorkflowInputSource::Literal,
+                                    required: false,
+                                    default: Some(zero_literal),
+                                    present_as: None,
+                                    externally_suppliable: false,
+                                    prompt_template: None,
+                                };
+                                if let Some(existing) = self.inputs.get(&seed_name) {
+                                    if existing != &expected_seed {
+                                        return Err(format!(
+                                            "{path} tried to synthesize zero seed input '{seed_name}', \
+                                             but an incompatible input with that name already exists; \
+                                             declare an explicit `initializer` or rename the colliding input"
+                                        ));
+                                    }
+                                } else {
+                                    self.inputs.insert(seed_name.clone(), expected_seed);
+                                }
+                                seed_name
+                            }
+                        };
                         for layer in layers {
                             let input_port = render_port(
                                 &template.input,
@@ -2399,7 +2519,7 @@ impl WorkflowSpec {
                                     contract: template.contract.clone(),
                                     class: WorkflowStateClass::Semantic,
                                     scope: template.scope.clone(),
-                                    initializer: template.initializer.clone(),
+                                    initializer: initializer.clone(),
                                     recurrence: template.recurrence.clone(),
                                     management: StateManagement::Runtime,
                                     release_boundary: Some(template.release_boundary),

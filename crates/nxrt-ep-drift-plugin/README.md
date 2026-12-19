@@ -74,3 +74,34 @@ large batches or select a different EP for larger matrices. Drift declines
 shapes whose known dimensions exceed that limit for every nonempty feed.
 A nonfinite GPU result does not establish that the exact inverse overflows.
 Any failure leaves the entire output unchanged.
+
+### Single-query attention and mapped inputs on Metal
+
+For eligible single-query attention with more than 256 keys, Drift
+partitions unpacked FP32 KV across 16 workgroups per query head. The
+merge combines their partial results, so changing split boundaries can
+change floating-point rounding. Packed caches keep their capacity-based
+split counts to limit rounding drift through later cache writes.
+
+Rebuild both the Rust plugin and the native Metal backend when testing
+this path. On unified memory, even a small read-only input can borrow an
+existing mapping if its physical layout matches and the graph cannot
+overwrite it. Use a separate `NXRT_DRIFT_METAL_TIMING=1` run to compare
+`mapped_fallback_bytes` after warmup. This counts mapped inputs copied
+on the host. The `in_copies` and `out_copies` counters alone cannot
+establish that all weights stayed mapped.
+
+### Packed SwiGLU on Metal
+
+For a closed pair of Q4_0 or Q8_0 projections with a common input, matching
+formats and dimensions, and unit-alpha Swish on the gate, Drift can consume
+both banks in one shader. The Q4_0 path reads the original 18-byte blocks
+directly and shares activation vectors across both banks. A single-row
+projection schedules each four-column slice independently. Multi-row
+projections can group four slices together. Mixed formats retain separate
+projections and the fused router still requires Q8_0.
+
+Set `NXRT_DRIFT_METAL_TIMING=1` for a separate trace and inspect
+`drift-q4_0-fusions swiglu=` and `graph_nodes=` for the decode graph.
+With the backend library configured as above, run the packed pair and
+router tests with `cargo test --locked -p nxrt-ep-drift-plugin --lib swiglu -- --ignored --test-threads=1`.
