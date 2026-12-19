@@ -69,6 +69,9 @@ struct DriftSearch {
     /// Also try staged input for models opting into direct normalization.
     #[serde(default)]
     compare_staged: bool,
+    /// Also measure the baseline without linear prefill for opted-in models.
+    #[serde(default)]
+    compare_swiglu_only: bool,
     /// Replay an external arrival pattern. Other clients start when this
     /// model publishes its first token. The server does not enforce this order.
     arrival_after_prefill: Option<usize>,
@@ -130,6 +133,8 @@ struct Placement {
     literal: Vec<usize>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     staged: Vec<usize>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    swiglu_only: Vec<usize>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     tile_rows: Vec<(usize, NonZeroUsize)>,
 }
@@ -482,6 +487,12 @@ impl Config {
                 |m: &Model| m.ane_direct_input,
                 |p: &mut Placement, i| p.staged.push(i),
             ),
+            (
+                search.compare_swiglu_only,
+                "compare_swiglu_only / ane_linear",
+                |m: &Model| m.ane_linear,
+                |p: &mut Placement, i| p.swiglu_only.push(i),
+            ),
         ] {
             if !enabled {
                 continue;
@@ -577,6 +588,9 @@ impl Config {
         for &(i, width) in &placement.tile_rows {
             config.to_mut().models[i].ane_tile_rows = width;
         }
+        for &i in &placement.swiglu_only {
+            config.to_mut().models[i].ane_linear = false;
+        }
         for &i in &placement.staged {
             config.to_mut().models[i].ane_direct_input = false;
         }
@@ -629,6 +643,8 @@ struct Model {
     ane_blockwise: bool,
     #[serde(default)]
     ane_direct_input: bool,
+    #[serde(default)]
+    ane_linear: bool,
     #[serde(default = "default_tile_rows")]
     ane_tile_rows: NonZeroUsize,
     #[serde(default)]
@@ -651,6 +667,14 @@ fn default_tile_rows() -> NonZeroUsize {
 }
 
 impl Model {
+    fn profile(&self, decode: bool) -> nxrt_ep_ane::prefill::Profile {
+        nxrt_ep_ane::prefill::Profile {
+            tile_rows: self.ane_tile_rows,
+            linear_prefill: self.ane_linear,
+            ..apple::profile(decode)
+        }
+    }
+
     fn setup_us(&self, config: &Config) -> u64 {
         self.setup_us_per_region
             .unwrap_or(config.setup_us_per_region)
@@ -932,8 +956,7 @@ fn serve(
                 .collect::<Option<std::collections::HashMap<_, _>>>()
         });
     let mut host;
-    let mut profile = apple::profile(model.ane_decode && !split);
-    profile.tile_rows = model.ane_tile_rows;
+    let profile = model.profile(model.ane_decode && !split);
     let (native, prompt, counters, mut decode) =
         if let Some(engine) = engine.as_mut().filter(|_| !split) {
             let native = engine
@@ -2323,6 +2346,7 @@ fn with_workers<T>(
                     identity: ready[i]
                         .identity
                         .context("Apple plan export requires an imported checkpoint")?,
+                    ane_linear: m.ane_linear && !drift.whole.contains(&i),
                     ane_direct_input: m.ane_direct_input && !drift.whole.contains(&i),
                     ane_tile_rows: (!drift.whole.contains(&i)).then_some(m.ane_tile_rows),
                     ane_blockwise: m.ane_blockwise && !drift.whole.contains(&i),
@@ -2373,6 +2397,7 @@ mod tests {
             max_observed_decode_gap_ms: None,
             setup_us_per_region: None,
             ane_blockwise: false,
+            ane_linear: false,
             ane_direct_input: false,
             ane_tile_rows: default_tile_rows(),
             ane_tile_candidates: vec![],
@@ -2793,6 +2818,59 @@ mod tests {
     }
 
     #[test]
+    fn linear_search_preserves_decode_and_limits_alternatives_to_host_paths() -> anyhow::Result<()>
+    {
+        let mut config: Config = serde_json::from_value(json!({
+            "ane_weight_bytes": 1024, "setup_us_per_region": 0, "runs": 1,
+            "models": [model(1), model(1)],
+            "drift_search": {
+                "library": "test.dylib", "eligible": [0,1], "max_sessions": 2,
+                "max_candidates": 10, "include_split": true, "whole_reference": true,
+                "require_drift_decode": true, "compare_swiglu_only": true
+            }
+        }))?;
+        assert!(
+            config
+                .placements()
+                .unwrap_err()
+                .to_string()
+                .contains("ane_linear")
+        );
+        config.models[1].ane_linear = true;
+        let width = NonZeroUsize::new(192).unwrap();
+        config.models[1].ane_tile_candidates.push(width);
+        let plans = config.placements()?;
+        // Two routes for model zero. Model one has whole Drift or a split
+        // with two tile widths and two projection policies.
+        assert_eq!(plans.len(), 10);
+        assert_eq!(plans.iter().filter(|p| p.whole.contains(&1)).count(), 2);
+        assert_eq!(plans.iter().filter(|p| p.swiglu_only == [1]).count(), 4);
+        for p in plans {
+            let trial = config.for_candidate(&p);
+            assert!(!trial.models[0].profile(false).linear_prefill);
+            if p.whole.contains(&1) {
+                assert!(p.swiglu_only.is_empty() && p.tile_rows.is_empty());
+            } else {
+                assert!(p.decode_only.contains(&1));
+                let profile = trial.models[1].profile(false);
+                assert_eq!(profile.linear_prefill, p.swiglu_only.is_empty());
+                assert_eq!(profile.tile_rows == width, !p.tile_rows.is_empty());
+                assert_eq!(profile.min_rows.get(), 2);
+            }
+        }
+        assert!(config.models[1].ane_linear);
+        config.drift_search.as_mut().unwrap().max_candidates = NonZeroUsize::new(9).unwrap();
+        assert!(
+            config
+                .placements()
+                .unwrap_err()
+                .to_string()
+                .contains("max_candidates")
+        );
+        Ok(())
+    }
+
+    #[test]
     fn tile_search_is_per_model_bounded_and_skips_whole_drift() -> anyhow::Result<()> {
         let mut config: Config = serde_json::from_value(json!({
             "ane_weight_bytes": 1024, "setup_us_per_region": 0, "runs": 1,
@@ -2881,6 +2959,7 @@ mod tests {
                 min_pipeline_gain_percent: None,
                 amortize_setup: false,
                 compare_literal: false,
+                compare_swiglu_only: false,
                 compare_staged: false,
                 arrival_after_prefill: None,
                 arrival_mix: None,
@@ -3091,6 +3170,7 @@ mod tests {
                 decode_guard: None,
                 peer_wait_us: None,
                 literal: vec![],
+                swiglu_only: vec![],
                 staged: vec![],
                 tile_rows: vec![],
             };

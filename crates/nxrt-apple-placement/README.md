@@ -24,4 +24,39 @@ file, device options, program sharing checks and binding to engine policies.
    on the primary path, subject to the caller's admission policy. All routes
    use the caller's KV and append journal.
 
+## Selecting prefill projections
+
+Set `ane_linear: true` on a model in the serving probe to include standalone
+and shared-input packed projections alongside SwiGLU. The default is false.
+The EP prices each eligible region for the actual prompt shape. All models
+compete under the same resident weight budget. Single-row decode retains its
+existing policy.
+
+Set `compare_swiglu_only: true` inside `drift_search` to measure both policies
+for each opted-in model. This requires at least one model with `ane_linear`.
+Each such model doubles its Host-capable alternatives, including tile and
+pipeline variants. Whole Drift keeps one alternative per model. Check
+`max_candidates` before expanding the search. The `swiglu_only` list in the
+candidate log identifies model indices with linear prefill disabled for
+that trial. Each exported assignment records the resolved `ane_linear`
+value for replay. Whole Drift requires false.
+
+For two models, keep Drift decode on both and try two tile widths on
+the second model. This yields ten candidates. The first model has two
+routes. The second has one whole Drift route and four split routes.
+
+```python
+plan["models"][1].update(ane_linear=True, ane_tile_candidates=[192])
+plan["drift_search"].update(
+    eligible=[0, 1], max_sessions=2, include_split=True,
+    require_drift_decode=True, whole_reference=True,
+    compare_swiglu_only=True, max_candidates=10,
+)
+```
+
+With no other alternatives, both models need positive decode steps and
+the baseline width must differ from 192. For short-lived deployments,
+enable `amortize_setup` and supply realistic request counts to charge
+first-use compilation and loading in the score.
+
 See the [ANE guide](../nxrt-ep-ane/README.md) for calibration and serving commands.

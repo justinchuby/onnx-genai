@@ -36,6 +36,9 @@ pub struct Assignment {
     /// Use signed blockwise MIL constants for funded Q4_0 projections.
     #[serde(default)]
     pub ane_blockwise: bool,
+    /// Include standalone and shared-input linear projections in prefill costing.
+    #[serde(default)]
+    pub ane_linear: bool,
     /// Enable direct normalization only when included in calibration.
     #[serde(default)]
     pub ane_direct_input: bool,
@@ -151,6 +154,11 @@ impl FleetPlan {
             ensure!(
                 m.path.is_absolute() && m.prompt_rows <= m.context,
                 "model '{}' needs an absolute path and prompt_rows within context. Re-run --serve-plan",
+                m.id
+            );
+            ensure!(
+                !m.ane_linear || !matches!(m.route, Route::Drift),
+                "model '{}' sets ane_linear on a whole Drift route. Re-run --serve-plan or disable ane_linear",
                 m.id
             );
             if let Some(rows) = m.ane_tile_rows {
@@ -346,6 +354,7 @@ impl FleetPlan {
             let mut p = ApplePlacement::new(decode);
             p.prompt_rows = m.prompt_rows;
             p.blockwise = m.ane_blockwise;
+            p.linear_prefill = m.ane_linear;
             p.direct_input = m.ane_direct_input;
             p.decode_pair_us = m.decode_pair_us;
             if let Some(rows) = m.ane_tile_rows {
@@ -470,6 +479,7 @@ impl FleetPlan {
             route,
             workers = ?m.workers,
             ane_blockwise = m.ane_blockwise,
+            ane_linear = m.ane_linear,
             ane_direct_input = m.ane_direct_input,
             ane_tile_rows = ?m.ane_tile_rows,
             context = m.context.get(),
@@ -489,6 +499,7 @@ mod tests {
             workers: None,
             decode_pair_us: None,
             ane_blockwise: false,
+            ane_linear: false,
             ane_direct_input: false,
             ane_tile_rows: None,
             identity: [1; 32],
@@ -580,11 +591,13 @@ mod tests {
         let path = Path::new(".");
         assert!(plan.configure("other", path, &mut base).is_err());
         assert!(plan.configure("local", Path::new(".."), &mut base).is_err());
+        plan.models[0].ane_linear = true;
         plan.models[0].ane_blockwise = true;
         plan.models[0].ane_direct_input = true;
         plan.models[0].ane_tile_rows = NonZeroUsize::new(192);
         let plan_json = serde_json::to_string(&plan)?;
         plan = serde_json::from_str(&plan_json)?;
+        assert!(plan.models[0].ane_linear);
         assert!(plan.models[0].ane_blockwise && plan.models[0].ane_direct_input);
         assert_eq!(plan.models[0].ane_tile_rows, NonZeroUsize::new(192));
         let mut host = base.clone();
@@ -592,8 +605,17 @@ mod tests {
         assert!(host.host_placement.is_some() && !host.gguf_import.fixed_attention);
         assert_eq!(host.native_device, Some(NativeDecodeDevice::Cpu));
         plan.models[0].route = Route::Drift;
+        plan.models[0].ane_linear = false;
         assert!(plan.validate().is_err());
         plan.models[0].ane_tile_rows = None;
+        plan.models[0].ane_linear = true;
+        assert!(
+            plan.validate()
+                .unwrap_err()
+                .to_string()
+                .contains("ane_linear")
+        );
+        plan.models[0].ane_linear = false;
         plan.models[0].workers = NonZeroUsize::new(3);
         assert!(plan.validate().is_err());
         plan.models[0].workers = NonZeroUsize::new(2);
