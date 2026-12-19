@@ -31,21 +31,25 @@ fn strict_symbolic_rocm_applies_rotary_embedding_to_resident_inputs()
         let y = graph.create_named_value("y", DataType::Float32, activation);
         graph.set_inputs(vec![x, cos, sin]);
         graph.set_outputs(vec![y]);
-        let mut operands = vec![Some(x), Some(cos), Some(sin)];
-        if empty_slot {
-            operands.push(None);
-        }
-        let mut node = Node::new(NodeId(0), "RotaryEmbedding", operands, vec![y]);
+        let mut node = Node::new(
+            NodeId(0),
+            "RotaryEmbedding",
+            vec![Some(x), Some(cos), Some(sin)],
+            vec![y],
+        );
         node.attributes
             .insert("num_heads".into(), Attribute::Int(2));
         node.attributes
             .insert("interleaved".into(), Attribute::Int(interleaved));
         node.attributes
             .insert("rotary_embedding_dim".into(), Attribute::Int(rotary_width));
-        graph.insert_node(node);
+        let node = graph.insert_node(node);
         let mut cpu = source(graph.clone())
             .device(DevicePreference::Cpu)
             .build()?;
+        if empty_slot {
+            graph.push_input(node, None);
+        }
         let amd = source(graph).execution_provider(provider.clone()).build()?;
         assert!(amd.execution_provider_fallback_report().is_none());
         assert_eq!(amd.graph().num_nodes(), 1);
