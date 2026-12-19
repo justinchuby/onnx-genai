@@ -78,7 +78,7 @@ impl HostInput {
         inputs: &[TensorView],
         outputs: &mut [TensorMut],
         ctx: KernelExecutionContext<'_>,
-        layouts: &[Option<heads::Heads>],
+        layouts: &output_heads::Layouts,
     ) -> Result<()> {
         // The packed multi-matmul schema admits at most eight banks, each
         // with an optional bias. Keep view descriptors on the stack.
@@ -89,6 +89,7 @@ impl HostInput {
                 "host projection requires an activation and a scale or residual",
             ));
         };
+        let (args, cache) = layouts.bind(args)?;
         let valid = if matches!(
             self,
             Self::Rms(Norm {
@@ -157,9 +158,9 @@ impl HostInput {
         projection.execute_in_context(views, outputs, ctx.for_workspace(Some(scratch)))?;
         // The projection has finished reading its activation. Reuse it one
         // bank at a time, without extending the workspace lifetime or size.
-        for (layout, y) in layouts.iter().zip(outputs) {
+        for (layout, y) in layouts.banks.iter().zip(outputs) {
             if let Some(layout) = layout {
-                layout.reorder_host(y, tmp)?;
+                layout.reorder_host(y, tmp, cache)?;
             }
         }
         Ok(())

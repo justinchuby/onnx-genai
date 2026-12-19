@@ -118,7 +118,7 @@ pub(super) struct Heads {
     pub width: usize,
     sequence: usize,
     heads: usize,
-    dim: usize,
+    pub(super) dim: usize,
 }
 
 impl Heads {
@@ -141,6 +141,11 @@ impl Heads {
     }
 
     pub fn new(b: usize, s: usize, k: usize, count: i64) -> Result<Option<Self>> {
+        let layout = Self::checked(b, s, k, count)?;
+        Ok((s > 1 && layout.heads > 1).then_some(layout))
+    }
+
+    pub(super) fn checked(b: usize, s: usize, k: usize, count: i64) -> Result<Self> {
         let invalid = || {
             error(
                 "invalid head geometry. Use nonzero axes and a head count dividing the projection width",
@@ -150,21 +155,18 @@ impl Heads {
         if b == 0 || s == 0 || k == 0 || heads == 0 || !k.is_multiple_of(heads) {
             return Err(invalid());
         }
-        if s == 1 || heads == 1 {
-            return Ok(None);
-        }
         let rows = b.checked_mul(s).ok_or_else(invalid)?;
         rows.checked_mul(k)
             .and_then(|v| v.checked_mul(4))
             .filter(|&bytes| bytes <= isize::MAX as usize)
             .ok_or_else(invalid)?;
-        Ok(Some(Self {
+        Ok(Self {
             rows,
             width: k,
             sequence: s,
             heads,
             dim: k / heads,
-        }))
+        })
     }
 
     pub fn validate(self, shape: &[usize]) -> Result<()> {

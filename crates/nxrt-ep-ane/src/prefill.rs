@@ -12,6 +12,7 @@ mod output_heads;
 mod packed;
 mod pair;
 mod residual;
+mod rotary;
 use super::{error, probe};
 pub use admission::{Admission, RegionEstimate};
 use half::f16;
@@ -86,7 +87,7 @@ impl Profile {
         if matches!(n.op_type.as_str(), norm::MULTI | norm::LINEAR) {
             return self.linear_prefill
                 && residual::projection_inputs(n).is_some_and(|slot| {
-                    n.inputs()[slot].is_some_and(|id| {
+                    n.inputs()[slot + rotary::cache_inputs(n)].is_some_and(|id| {
                         g.is_constant_initializer(id) && g.value(id).dtype() == DataType::Float32
                     }) && if n.op_type == norm::LINEAR {
                         packed::candidate(g, &residual::plain(n))
@@ -245,7 +246,7 @@ impl Counters {
     }
 
     /// Logical F32 bytes copied between tensors and IOSurfaces. Excludes padding
-    /// and surface reads consumed directly by residual or bias addition.
+    /// and surface reads consumed directly by residual, bias or rotation.
     pub fn staged_bytes(&self) -> usize {
         self.staged_bytes.load(Ordering::Relaxed)
     }
@@ -1281,6 +1282,7 @@ impl Kernel for Projection {
                 ));
             }
         };
+        let (inputs, cache) = self.layouts.bind(inputs)?;
         let [x, weights @ ..] = inputs else {
             return Err(error("ANE projection requires an activation"));
         };
@@ -1464,12 +1466,12 @@ impl Kernel for Projection {
             {
                 let result = surface.as_f32_slice().map_err(error)?;
                 let valid = &result[..count * n];
-                if let Some(Some(layout)) = self.layouts.get(i) {
+                if let Some(Some(layout)) = self.layouts.banks.get(i) {
                     let bias = multi::bias(inputs, i)
                         .map(host::contiguous_f32_slice)
                         .transpose()?;
-                    layout.publish(y, start, valid, bias)?;
-                    if bias.is_none() {
+                    layout.publish(y, start, valid, bias, cache)?;
+                    if bias.is_none() && layout.mode.is_none() {
                         staged_output += valid.len();
                     }
                     continue;
@@ -1597,7 +1599,7 @@ impl ExecutionProvider for MixedPrecisionProvider {
                 .is_none_or(|suffix| !suffix.iter().all(|t| *t == DataType::Float32))
             {
                 return KernelMatch::unsupported(
-                    "expected a Float32 residual or scale after the projection inputs",
+                    "expected Float32 residual, scale or rotary caches after the projection inputs",
                 );
             }
             return self.host.supports_op(
