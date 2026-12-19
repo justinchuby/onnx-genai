@@ -399,7 +399,6 @@ pub(super) fn compatible_revision(op: &str, target: u32) -> bool {
             "CastLike",
             "Constant",
             "DequantizeLinear",
-            "Equal",
             "Identity",
             "If",
             "Loop",
