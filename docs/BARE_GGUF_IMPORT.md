@@ -109,13 +109,13 @@ this opt-in graph does not enable multimodal serving.
 For an explicit Native CPU image request, `WindowedImageSession` pairs
 admitted decoder and projector sources. It accepts one encoded still-image
 prefill with caller-tokenized text and its image delimiters, then text-only
-appends. Supply the admitted original decoder configuration at construction.
-It must declare `vision_start_token_id` and `vision_end_token_id` together in
-the decoder root or in `thinker_config`. Both must identify distinct single
-special tokens in the admitted decoder tokenizer. The tokenized prefill must
-contain one pair immediately around the declared insertion; text-only appends
-must not contain either delimiter. This validates token placement, not how the
-caller rendered the prompt. The same byte-bound image plan
+appends. The decoder's own embedded `tokenizer.chat_template` must render one
+typed image as a literal opener, placeholder and closer, all distinct special
+tokens in its tokenizer. A companion config cannot supply or override these
+roles. Remove the placeholder, keeping the opener and closer immediately around
+the feature insertion. Text-only appends must not contain any of the three
+image tokens. This checks token placement, not how the caller rendered the
+prompt. The same byte-bound image plan
 supplies the projected row count and rotary coordinates. The session returns
 last-row logits and keeps physical KV rows separate from rotary continuation.
 Set `WindowedImageOptions::max_peak_kv_bytes`

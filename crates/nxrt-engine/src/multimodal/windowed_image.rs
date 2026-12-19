@@ -10,37 +10,117 @@ use anyhow::{Context, ensure};
 use nxrt_ep_api::{ExecutionProvider, resources::ExecutionResources};
 use nxrt_ep_cpu::CpuExecutionProvider;
 use nxrt_ir::DataType;
-use nxrt_loader::{AdmittedGgufGroup, AdmittedWeightSource, KeyedWeightFile, OnnxLoadLimits};
+use nxrt_loader::{AdmittedGgufGroup, GgufMetadataValue, KeyedWeightFile, OnnxLoadLimits};
 use nxrt_metadata::{SequenceInputKind, TokenizerArtifactFormat};
 use nxrt_mobius::{
     builder::{Limits, Parameter},
     gguf::{
-        self, BuildOptions, CompanionModelConfig,
+        self, BuildOptions,
         clip::{self, ImageInterpolation, ResolvedWindowedVision},
     },
     models::embedding::{EmbeddingAssembler, EmbeddingTask, SequenceAssembly},
 };
-use nxrt_model_io::{TokenizationOptions, TokenizerAsset, tokenizer_asset::PreparedGgufTokenizer};
+use nxrt_model_io::{
+    ChatMessage, ChatTemplate, TemplateContent, TemplateContentPart, TemplateLimits,
+    TokenizationOptions, TokenizerAsset, tokenizer_asset::PreparedGgufTokenizer,
+};
 use nxrt_preprocess::image::{Interpolation, MAX_IMAGE_PIXELS, Normalization, PlannedEncodedImage};
 use nxrt_session::{DevicePreference, InferenceSession, Tensor};
-use std::{num::NonZeroUsize, sync::Arc};
+use std::{
+    num::{NonZeroU64, NonZeroUsize},
+    sync::Arc,
+};
 
 const LOGITS_INDEX: &str = "logits_indices";
 
 #[derive(Clone, Copy)]
-struct ImageDelimiterIds {
+struct ImagePromptTokens {
     start: i64,
+    placeholder: i64,
     end: i64,
 }
 
-impl ImageDelimiterIds {
-    fn resolve(
-        config: &CompanionModelConfig,
-        model: &PreparedGgufTokenizer,
-    ) -> anyhow::Result<Self> {
-        let (start, end) = config.vision_delimiter_ids()?;
-        let token = |role: &str, id: u32| -> anyhow::Result<i64> {
-            let facts = &model.facts;
+impl ImagePromptTokens {
+    fn resolve(template: &str, model: &PreparedGgufTokenizer) -> anyhow::Result<Self> {
+        const LEFT: &str = "NXRT_IMAGE_PROBE_LEFT";
+        const RIGHT: &str = "NXRT_IMAGE_PROBE_RIGHT";
+        const LIMITS: TemplateLimits = TemplateLimits {
+            max_output_bytes: NonZeroUsize::new(4096).unwrap(),
+            max_operations: NonZeroU64::new(100_000).unwrap(),
+        };
+        fn split(output: &str) -> anyhow::Result<(&str, &str, &str)> {
+            ensure!(
+                output.matches(LEFT).count() == 1 && output.matches(RIGHT).count() == 1,
+                "decoder tokenizer.chat_template must preserve both image probe text anchors exactly once"
+            );
+            let (prefix, rest) = output.split_once(LEFT).expect("checked left anchor");
+            let (middle, suffix) = rest.split_once(RIGHT).context(
+                "decoder tokenizer.chat_template reordered the image probe text anchors",
+            )?;
+            Ok((prefix, middle, suffix))
+        }
+        let tokenizer = &model.tokenizer;
+        let facts = &model.facts;
+        let template = ChatTemplate::from_source_with_special_tokens(
+            template,
+            facts
+                .bos_token_id
+                .and_then(|id| tokenizer.inner().id_to_token(id)),
+            model
+                .primary_eos_token_id
+                .and_then(|id| tokenizer.inner().id_to_token(id)),
+        );
+        let render = |image| {
+            let mut parts = vec![TemplateContentPart::Text { text: LEFT.into() }];
+            if image {
+                parts.push(TemplateContentPart::Image);
+            }
+            parts.push(TemplateContentPart::Text { text: RIGHT.into() });
+            let mut message = ChatMessage::new("user", "");
+            message.content = TemplateContent::Parts(parts);
+            template.render_with_limited_kwargs(
+                &[message],
+                None,
+                true,
+                None,
+                &Default::default(),
+                LIMITS,
+            )
+        };
+        let control = render(false).context("render embedded decoder template without an image")?;
+        let image =
+            render(true).context("render embedded decoder template with one typed image")?;
+        let (before, empty, after) = split(&control)?;
+        let (image_before, middle, image_after) = split(&image)?;
+        ensure!(
+            empty.is_empty() && before == image_before && after == image_after,
+            "decoder tokenizer.chat_template must insert one image span between the probe anchors without changing surrounding text"
+        );
+        let tokens = tokenizer.encode_with_options(
+            middle,
+            TokenizationOptions {
+                add_special: false,
+                parse_special: true,
+            },
+        )?;
+        let &[start, placeholder, end] = tokens.as_slice() else {
+            anyhow::bail!(
+                "decoder tokenizer.chat_template must render an image opener, placeholder and closer as three tokens; rendered {} tokens at the image boundary",
+                tokens.len()
+            );
+        };
+        ensure!(
+            start != placeholder
+                && placeholder != end
+                && start != end
+                && facts
+                    .image_token_id
+                    .is_none_or(|declared| declared == placeholder),
+            "decoder tokenizer.chat_template has conflicting image roles: opener {start}, placeholder {placeholder}, closer {end}, tokenizer image token {:?}; require three distinct tokens and a matching declared placeholder",
+            facts.image_token_id
+        );
+        let mut spellings = String::new();
+        for id in [start, placeholder, end] {
             ensure!(
                 !facts.eos_token_id.contains(&id)
                     && [
@@ -49,44 +129,34 @@ impl ImageDelimiterIds {
                         facts.sep_token_id,
                         facts.pad_token_id,
                         facts.decoder_start_token_id,
-                        facts.image_token_id,
                         facts.audio_token_id,
                         facts.video_token_id,
                     ]
                     .into_iter()
                     .all(|reserved| reserved != Some(id)),
-                "configured image {role} delimiter ID {id} from {:?} collides with a different token role in the decoder tokenizer; select the matching original configuration",
-                config.origin()
+                "decoder tokenizer.chat_template image token ID {id} collides with a different decoder token role"
             );
-            let tokenizer = &model.tokenizer;
-            let spelling = tokenizer.inner().id_to_token(id).with_context(|| {
-                format!(
-                    "configured image {role} delimiter ID {id} from {:?} is absent from the decoder tokenizer; select the matching original configuration",
-                    config.origin()
-                )
-            })?;
+            let spelling = tokenizer.inner().id_to_token(id)
+                .with_context(|| format!("decoder tokenizer.chat_template image token ID {id} is not in the decoder tokenizer"))?;
             ensure!(
-                tokenizer.inner().is_special_token(&spelling)
-                    && tokenizer.encode_with_options(
-                        &spelling,
-                        TokenizationOptions {
-                            add_special: false,
-                            parse_special: true,
-                        },
-                    )? == [id],
-                "configured image {role} delimiter {spelling:?} (ID {id}) from {:?} must be emitted as one original special token; select the matching original configuration",
-                config.origin()
+                tokenizer.inner().is_special_token(&spelling),
+                "decoder tokenizer.chat_template image token ID {id} ({spelling:?}) must be an original special token"
             );
-            Ok(i64::from(id))
-        };
+            spellings.push_str(&spelling);
+        }
+        ensure!(
+            middle == spellings,
+            "decoder tokenizer.chat_template must render the three literal special tokens without normalization"
+        );
         Ok(Self {
-            start: token("start", start)?,
-            end: token("end", end)?,
+            start: i64::from(start),
+            placeholder: i64::from(placeholder),
+            end: i64::from(end),
         })
     }
 
     fn contains(self, id: i64) -> bool {
-        id == self.start || id == self.end
+        [self.start, self.placeholder, self.end].contains(&id)
     }
 
     fn check_span(self, before: &[i64], after: &[i64]) -> anyhow::Result<()> {
@@ -97,7 +167,7 @@ impl ImageDelimiterIds {
                     .iter()
                     .chain(&after[1..])
                     .all(|&id| !self.contains(id)),
-            "image boundary at lexical row {} requires exactly one start/end pair (IDs {} and {}) immediately around the feature insertion; render one image without literal media delimiters elsewhere",
+            "image boundary at lexical row {} requires exactly one start/end pair (IDs {} and {}) immediately around the feature insertion; remove the image placeholder and any extra image tokens",
             before.len(),
             self.start,
             self.end
@@ -151,7 +221,7 @@ pub struct WindowedImageSession {
 
 struct WindowedImagePreparation {
     vision: ResolvedWindowedVision,
-    delimiters: ImageDelimiterIds,
+    delimiters: ImagePromptTokens,
     max_encoded_bytes: NonZeroUsize,
     max_peak_kv_bytes: NonZeroUsize,
     budget: NonZeroUsize,
@@ -168,13 +238,12 @@ struct CacheSlot {
 }
 
 impl WindowedImageSession {
-    /// `prompt_config` is the admitted original model configuration selected
-    /// with the decoder. Requests cannot supply or override its image roles.
+    /// The admitted decoder must own an embedded chat template that proves
+    /// one typed image slot. Companion files cannot override its image roles.
     pub fn new(
         decoder: &AdmittedGgufGroup<'_>,
         projector: &AdmittedGgufGroup<'_>,
         options: WindowedImageOptions,
-        prompt_config: &AdmittedWeightSource,
         cpu: Arc<CpuExecutionProvider>,
     ) -> anyhow::Result<Self> {
         ensure!(
@@ -194,6 +263,13 @@ impl WindowedImageSession {
         )
         .context("resolve the admitted windowed image projector")?;
         let index = decoder.index();
+        let Some(GgufMetadataValue::String(template)) =
+            index.index.metadata.get("tokenizer.chat_template")
+        else {
+            anyhow::bail!(
+                "windowed image requests require decoder-owned tokenizer.chat_template to declare the image boundary; use a decoder with its original typed image template"
+            );
+        };
         let source = &decoder.sources()[index.source_order[0]];
         let asset = TokenizerAsset {
             path: source.source().path().to_path_buf(),
@@ -207,25 +283,18 @@ impl WindowedImageSession {
                 TokenizerArtifactFormat::GgufVocabulary
             },
         };
-        prompt_config.verify_unchanged()?;
-        let config = CompanionModelConfig::parse(
-            prompt_config.bytes(),
-            prompt_config.source().logical_label(),
-            crate::GgufImportPolicy::default().metadata_bytes.get(),
-        )?;
-        let delimiters = ImageDelimiterIds::resolve(&config, &asset.load_from_gguf_source(source)?)
-            .context(
-                "bind model-declared vision delimiter roles to the admitted decoder tokenizer",
-            )?;
-        prompt_config.verify_unchanged()?;
+        let delimiters =
+            ImagePromptTokens::resolve(template, &asset.load_from_gguf_source(source)?)
+                .context("bind decoder-owned image prompt roles to its admitted tokenizer")?;
         let built = gguf::build_mrope_with_logits_indices(decoder, options.build, LOGITS_INDEX)
             .context("build the opt-in MRoPE image decoder")?;
         ensure!(
-            [delimiters.start, delimiters.end]
+            [delimiters.start, delimiters.placeholder, delimiters.end]
                 .into_iter()
                 .all(|id| { usize::try_from(id).is_ok_and(|id| id < built.input_vocab) }),
-            "image delimiter IDs {} and {} must fit the decoder's {}-row embedding table; use the original matching GGUF tokenizer",
+            "image opener, placeholder and closer IDs {}, {} and {} must fit the decoder's {}-row embedding table; use the original matching GGUF tokenizer",
             delimiters.start,
+            delimiters.placeholder,
             delimiters.end,
             built.input_vocab
         );
@@ -422,7 +491,7 @@ impl WindowedImageSession {
             .find(|&(_, &id)| self.preparation.delimiters.contains(id))
         {
             anyhow::bail!(
-                "text continuation token {index} contains reserved image delimiter ID {id}; append text without image delimiters or start a new image request"
+                "text continuation token {index} contains reserved image token ID {id}; append text without image delimiters or placeholders, or start a new image request"
             );
         }
         let count = NonZeroUsize::new(ids.len())
