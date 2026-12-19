@@ -412,6 +412,14 @@
       "retirement": "Remove after establishing a device-derived crossover with parity or ruling out the standalone fold on the tested GPU tiers."
     },
     {
+      "name": "ONNX_GENAI_CUDA_ENABLE_F32_RESIDUAL_RMS_FUSION",
+      "owner": "nxrt-ep-cuda",
+      "scope": "experiment",
+      "purpose": "Opt in to the standalone CUDA FP32 residual Add plus RMSNormalization with the original residual sum as a second output. Requires bench-tuning.",
+      "default": "Unset/off; set to 1 to enable.",
+      "retirement": "Remove after measuring exact full-model parity and a meaningful launch or serving latency crossover, or reject the experiment."
+    },
+    {
       "name": "ONNX_GENAI_CUDA_L2NORM_FUSION",
       "owner": "nxrt-ep-cuda",
       "scope": "experiment",
