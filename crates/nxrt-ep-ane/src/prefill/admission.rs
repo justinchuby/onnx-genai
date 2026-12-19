@@ -27,6 +27,83 @@ impl Profile {
 }
 
 impl Profile {
+    /// Propose one additional prefill bank for a distribution of prompt lengths.
+    /// Keep the baseline estimated savings for each prompt before maximizing
+    /// total savings. Repeated lengths carry their observed frequency.
+    /// Only projections funded at the longest prompt can contribute.
+    /// Recompile and measure the proposed width before deploying it, since
+    /// changing the cap can change the optimized graph.
+    pub fn workload_prefill_tile(
+        self,
+        graph: &Graph,
+        lengths: &[NonZeroUsize],
+        max_rows: NonZeroUsize,
+    ) -> Result<Option<NonZeroUsize>> {
+        self.validate()?;
+        Self::validate_prefill_tile_limit(max_rows)?;
+        let Some(&anchor) = lengths.iter().max() else {
+            return Ok(None);
+        };
+        if self.min_rows.get() == 1
+            || lengths
+                .iter()
+                .any(|n| n.get() < 2 || n.get() > i32::MAX as usize)
+        {
+            return Err(error(
+                "tile search requires a prefill-only profile and multi-token prompts within the signed 32-bit row limit",
+            ));
+        }
+        let mut regions: Vec<_> = graph
+            .nodes()
+            .iter()
+            .filter_map(|(_, n)| {
+                if !self.candidate(graph, n) {
+                    return None;
+                }
+                Some((n, Region::from_graph(graph, n, anchor.get())?))
+            })
+            .collect();
+        if regions.is_empty() {
+            return Ok(None);
+        }
+        let mut caps = std::collections::BTreeSet::new();
+        let limit = max_rows
+            .get()
+            .min(anchor.get().next_multiple_of(TILE_GROUP));
+        for rows in lengths {
+            tiles::workload_caps(rows.get(), limit, &mut caps);
+        }
+        let mut score = |tile_rows, saved: &mut [f64]| {
+            let profile = Self { tile_rows, ..self };
+            saved.fill(0.);
+            for (node, region) in &mut regions {
+                region.rows = anchor.get();
+                if !profile.select(node, region) {
+                    continue;
+                }
+                for (rows, value) in lengths.iter().zip(saved.iter_mut()) {
+                    region.rows = rows.get();
+                    *value += profile.savings_us(node, region);
+                }
+            }
+        };
+        let mut baseline = vec![0.; lengths.len()];
+        score(self.tile_rows, &mut baseline);
+        let mut trial = vec![0.; lengths.len()];
+        let mut best = baseline.iter().sum::<f64>();
+        let mut choice = None;
+        for cap in caps {
+            let width = NonZeroUsize::new(cap).unwrap();
+            score(width, &mut trial);
+            let saved = trial.iter().sum::<f64>();
+            if saved > best && trial.iter().zip(&baseline).all(|(a, b)| a >= b) {
+                best = saved;
+                choice = Some(width);
+            }
+        }
+        Ok(choice)
+    }
+
     /// Pick a single width before compiling the graph when there is no
     /// budget for another trial. Only replace the baseline if launches and
     /// executed rows are both no worse and at least one strictly improves.
@@ -477,8 +554,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn linear_offers_require_an_immutable_supported_bank_and_profitable_prefill() -> Result<()> {
+    fn linear_graph() -> (Graph, NodeId) {
         let mut g = Graph::new();
         g.set_opset_import(nxrt_ir::RUNTIME_DOMAIN, 1);
         let x = g.create_named_value("x", DataType::Float32, nxrt_ir::static_shape([128, 1024]));
@@ -496,13 +572,11 @@ mod tests {
         op.attributes
             .insert("format".into(), Attribute::String(b"gguf:q4_0".to_vec()));
         let id = g.insert_node(op);
-        let base = super::super::tests::profile();
-        let mut p = Profile {
-            linear_prefill: true,
-            ..base
-        };
-        let rows = NonZeroUsize::new(128).unwrap();
-        assert!(p.estimate_regions(&g, rows)?.is_empty());
+        (g, id)
+    }
+
+    fn bind_linear(g: &mut Graph, id: NodeId) {
+        let w = g.node(id).inputs()[1].unwrap();
         g.set_initializer(
             w,
             nxrt_ir::WeightRef::Inline(Arc::new(nxrt_ir::TensorData {
@@ -513,6 +587,62 @@ mod tests {
                 strings: Default::default(),
             })),
         );
+    }
+
+    #[test]
+    fn workload_prices_both_prompts_and_preserves_the_baseline_on_ties() -> Result<()> {
+        let (mut graph, id) = linear_graph();
+        bind_linear(&mut graph, id);
+        let nz = |n| NonZeroUsize::new(n).unwrap();
+        let mut p = Profile {
+            linear_prefill: true,
+            min_rows: nz(2),
+            dispatch_us: 8.,
+            ..super::super::tests::profile()
+        };
+        let cap = nz(480);
+        let long = nz(460);
+        let short = nz(63);
+        assert_eq!(p.workload_prefill_tile(&graph, &[long], cap)?, Some(long));
+        // Three launches at width 160 trade 20 extra rows on the long
+        // prompt for 64 fewer rows on the short one.
+        for lengths in [[long, short], [short, long]] {
+            assert_eq!(
+                p.workload_prefill_tile(&graph, &lengths, cap)?,
+                Some(nz(160))
+            );
+        }
+        p.tile_rows = nz(160);
+        assert_eq!(p.workload_prefill_tile(&graph, &[long, short], cap)?, None);
+        // Repeating the long prompt makes the aggregated saving positive,
+        // but widening to 460 would double the peer's executed rows.
+        assert_eq!(
+            p.workload_prefill_tile(&graph, &[long, short, long], cap)?,
+            None
+        );
+        assert!(
+            p.workload_prefill_tile(&graph, &[long, nz(1)], cap)
+                .is_err()
+        );
+        assert!(p.workload_prefill_tile(&graph, &[long], nz(129)).is_err());
+        p.max_program_bytes = 1;
+        assert_eq!(p.workload_prefill_tile(&graph, &[long], cap)?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn linear_offers_require_an_immutable_supported_bank_and_profitable_prefill() -> Result<()> {
+        let (mut g, id) = linear_graph();
+        let x = g.node(id).inputs()[0].unwrap();
+        let y = g.node(id).outputs()[0].unwrap();
+        let base = super::super::tests::profile();
+        let mut p = Profile {
+            linear_prefill: true,
+            ..base
+        };
+        let rows = NonZeroUsize::new(128).unwrap();
+        assert!(p.estimate_regions(&g, rows)?.is_empty());
+        bind_linear(&mut g, id);
         assert!(p.prefill_boundary().is_none());
         let mut prefill = Profile {
             min_rows: NonZeroUsize::new(2).unwrap(),
