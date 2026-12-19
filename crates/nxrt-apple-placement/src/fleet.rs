@@ -463,6 +463,9 @@ impl FleetPlan {
                 config.host_prefill = Some(nxrt_engine::native_decode::HostPrefill {
                     placement: policy(regions, false, false),
                     calibrate: adaptive,
+                    warmup_rows: (!regions.0.is_empty()
+                        && !matches!(m.route, Route::DecodeGuard { .. }))
+                    .then_some(m.prompt_rows),
                     min_tokens: NonZeroUsize::new(2).unwrap(),
                 });
                 if adaptive {
@@ -668,6 +671,16 @@ mod tests {
         plan.configure("local", path, &mut split)?;
         assert!(split.host_prefill.is_some() && split.gguf_import.fixed_attention);
         assert!(split.prefill_load.is_none());
+        assert_eq!(split.host_prefill.unwrap().warmup_rows, None);
+        plan.models[0].route = Route::Split {
+            regions: Regions(vec![(7, NonZeroUsize::MIN)]),
+        };
+        let mut funded = base.clone();
+        plan.configure("local", path, &mut funded)?;
+        assert_eq!(
+            funded.host_prefill.unwrap().warmup_rows,
+            Some(plan.models[0].prompt_rows)
+        );
         plan.models[0].route = Route::Adaptive {
             regions: Regions(vec![]),
             host_ns: std::num::NonZeroU64::MIN,
