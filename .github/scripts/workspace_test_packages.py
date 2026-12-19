@@ -501,6 +501,7 @@ def linted_packages() -> set[str]:
 GENAI_LAYER_PACKAGES = frozenset(
     {
         "nxrt",
+        "nxrt-apple-placement",
         "nxrt-bench",
         "nxrt-cli",
         "nxrt-comfyui-config",
@@ -3269,6 +3270,13 @@ def _self_test_arms() -> tuple[int, int]:
             {"simulate_inverted_dep": ("nxrt-ep-qnn", "build-dependencies", "nxrt-session")},
             1,
             ["nxrt-ep-qnn", "nxrt-session"],
+        ),
+        (
+            "verify rejects a runtime dependency on the Apple placement client",
+            verify,
+            {"simulate_inverted_dep": ("nxrt-session", "dependencies", "nxrt-apple-placement")},
+            1,
+            ["nxrt-session", "nxrt-apple-placement"],
         ),
         (
             "verify rejects a runtime dependency on the Python product surface",
