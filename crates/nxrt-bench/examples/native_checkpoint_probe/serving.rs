@@ -1428,15 +1428,56 @@ impl Measure {
     }
 }
 
-// Paired serial requests isolate first-use work from both queueing and
-// cross-device contention. The configured minimum protects against a warm
-// compiler cache during search and a cold deployment. Do not add it twice.
-fn setup_charge(config: &Config, assigned: &Assigned, cold: &[Measure], warm: &[Measure]) -> f64 {
-    let mut total = 0.;
+// A guard warms every primary before its serial alternate trial. Retain
+// the whole-fleet observation from the reference instead of timing hot peers
+// as if those resident decoders had no startup cost.
+#[derive(Clone, Copy)]
+enum SetupBasis {
+    Standalone,
+    Guard { model: usize, primary_ms: f64 },
+}
+
+impl SetupBasis {
+    fn for_placement(placement: &Placement, primary_ms: f64) -> Self {
+        match placement.decode_guard {
+            Some(model) => Self::Guard { model, primary_ms },
+            None => Self::Standalone,
+        }
+    }
+}
+
+#[derive(Default, Debug, PartialEq)]
+struct SetupCharge {
+    total_ms: f64,
+    // A compatible prefix borrows both the primary and the funded bank.
+    // Keep its measured first-use work, without another configured floor.
+    #[cfg(feature = "ane")]
+    prefix_ms: f64,
+}
+
+fn setup_charge(
+    config: &Config,
+    assigned: &Assigned,
+    cold: &[Measure],
+    warm: &[Measure],
+    basis: SetupBasis,
+) -> SetupCharge {
+    let mut charge = SetupCharge::default();
+    if let SetupBasis::Guard { primary_ms, .. } = basis {
+        charge.total_ms = primary_ms;
+    }
     for (i, model) in config.models.iter().enumerate() {
+        if matches!(basis, SetupBasis::Guard { model, .. } if model != i) {
+            continue;
+        }
         let excess = (cold[i].service_ms() - warm[i].service_ms()).max(0.);
         let floor = model.setup_us(config) as f64 * assigned[i].len() as f64 / 1000.;
-        let cost = excess.max(floor) / model.expected_requests.get() as f64;
+        let requests = model.expected_requests.get() as f64;
+        let cost = excess.max(floor) / requests;
+        #[cfg(feature = "ane")]
+        if matches!(basis, SetupBasis::Guard { .. }) {
+            charge.prefix_ms = excess / requests;
+        }
         println!(
             "{}",
             json!({
@@ -1444,9 +1485,9 @@ fn setup_charge(config: &Config, assigned: &Assigned, cold: &[Measure], warm: &[
                 "expected_requests": model.expected_requests, "amortized_setup_ms": cost
             })
         );
-        total += cost;
+        charge.total_ms += cost;
     }
-    total
+    charge
 }
 
 /// Shared by calibration and resident replay so a changed objective
@@ -1691,9 +1732,10 @@ fn measure(
     assigned: &Assigned,
     reference: &mut Vec<Vec<u32>>,
     case: PromptCase,
-) -> anyhow::Result<(Option<Score>, f64)> {
+    basis: SetupBasis,
+) -> anyhow::Result<(Option<Score>, SetupCharge)> {
     let (_, cold) = trial_case(workers, Schedule::Serial, "warmup", 0, reference, case)?;
-    let setup_ms = if case.extra.is_none()
+    let charge = if case.extra.is_none()
         && config
             .drift_search
             .as_ref()
@@ -1707,9 +1749,9 @@ fn measure(
             reference,
             case,
         )?;
-        setup_charge(config, assigned, &cold, &warm)
+        setup_charge(config, assigned, &cold, &warm, basis)
     } else {
-        0.
+        SetupCharge::default()
     };
     let schedules = config.schedules();
     let mut samples: Vec<_> = schedules.iter().map(|_| RoundSamples::default()).collect();
@@ -1732,14 +1774,14 @@ fn measure(
         schedules.clone(),
         &medians,
         &eligible,
-        setup_ms,
+        charge.total_ms,
     );
     println!(
         "{}",
         json!({"schedules":schedules,"median_ms":medians,"eligible":eligible,
         "selected_schedule":score.as_ref().filter(|_| config.arrival_mix().is_none()).map(|s|s.schedules[0])})
     );
-    Ok((score, setup_ms))
+    Ok((score, charge))
 }
 
 fn validate_latency(
@@ -1893,6 +1935,7 @@ fn run_budget(config: Config) -> anyhow::Result<()> {
     let mut reference = vec![];
     let mut scores = Vec::new();
     let mut pending = std::collections::VecDeque::from(config.placements()?);
+    let mut primary_setup_ms = 0.;
     #[cfg(feature = "ane")]
     let mut weighted = weighted_prompts::Mix::new(&config);
     while let Some(drift) = pending.pop_front() {
@@ -1947,13 +1990,17 @@ fn run_budget(config: Config) -> anyhow::Result<()> {
                     rejection = "no_feasible_prompt_mix";
                     return Ok(result.0);
                 }
-                let (score, _) = measure(
+                let (score, charge) = measure(
                     &config,
                     workers,
                     assigned,
                     &mut reference,
                     PromptCase::default(),
+                    SetupBasis::for_placement(&drift, primary_setup_ms),
                 )?;
+                if drift.whole.len() == config.models.len() {
+                    primary_setup_ms = charge.total_ms;
+                }
                 if config.drift_search.is_none() {
                     let selected = score
                         .as_ref()
@@ -2505,9 +2552,50 @@ mod tests {
         ];
         // Two funded regions priced at 50 ms each over two requests.
         // The next model shows 60 ms actual excess over ten requests.
-        assert_eq!(setup_charge(&config, &slots, &cold, &warm), 56.);
+        assert_eq!(
+            setup_charge(&config, &slots, &cold, &warm, SetupBasis::Standalone).total_ms,
+            56.
+        );
+        // The guard pays 7 ms for the shared resident fleet plus the
+        // alternate's 50 ms floor. The hot peer's 6 ms must not recur.
+        let guard = setup_charge(
+            &config,
+            &slots,
+            &cold,
+            &warm,
+            SetupBasis::Guard {
+                model: 0,
+                primary_ms: 7.,
+            },
+        );
+        assert_eq!(guard.total_ms, 57.);
+        #[cfg(feature = "ane")]
+        assert_eq!(guard.prefix_ms, 0.);
+        let second = setup_charge(
+            &config,
+            &slots,
+            &cold,
+            &warm,
+            SetupBasis::Guard {
+                model: 1,
+                primary_ms: 7.,
+            },
+        );
+        assert_eq!(second.total_ms, 13.);
+        // Saving 4 ms warm cannot cover the second model's 6 ms startup,
+        // even though ignoring the retained primary would suggest a win.
+        let ranked = ranked_placements(
+            vec![scored_cut(0, 100., 7.), scored_cut(1, 96., second.total_ms)],
+            1.,
+        );
+        assert_eq!(ranked.map(|(_, s)| s.total()).collect::<Vec<_>>(), [107.]);
+        #[cfg(feature = "ane")]
+        assert_eq!(second.prefix_ms, 6.);
         config.models[0].expected_requests = NonZeroU64::new(100).unwrap();
-        assert_eq!(setup_charge(&config, &slots, &cold, &warm), 7.);
+        assert_eq!(
+            setup_charge(&config, &slots, &cold, &warm, SetupBasis::Standalone).total_ms,
+            7.
+        );
     }
 
     #[test]
@@ -3207,11 +3295,12 @@ mod tests {
                 extra: Some(0),
                 force_whole: true,
             },
+            SetupBasis::Standalone,
         )?;
         handle.join().unwrap();
         assert_eq!(reference, [vec![42]]);
         assert!(score.is_some());
-        assert_eq!(setup, 0.);
+        assert_eq!(setup, SetupCharge::default());
         Ok(())
     }
 
