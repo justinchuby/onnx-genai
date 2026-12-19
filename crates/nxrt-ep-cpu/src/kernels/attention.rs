@@ -248,8 +248,8 @@ fn attention25_rejects_head_attributes_for_rank_four() {
 }
 
 /// `[batch, heads, seq, dim]` dense f32 buffer with its resolved dims.
-struct Bhsd {
-    data: Vec<f32>,
+struct Bhsd<'a> {
+    data: Cow<'a, [f32]>,
     batch: usize,
     heads: usize,
     seq: usize,
@@ -262,8 +262,8 @@ struct Bhsd {
 )]
 enum AttentionKv<'a> {
     Dense {
-        key: Bhsd,
-        value: Bhsd,
+        key: Bhsd<'a>,
+        value: Bhsd<'a>,
     },
     Storage {
         key: storage::Cache<'a>,
@@ -309,8 +309,8 @@ impl<'a> AttentionKv<'a> {
         let past_seq = past_key.as_ref().map_or(0, |past| past.seq);
         Ok((
             Self::Dense {
-                key: concat_cache(past_key.as_ref(), &key, "key")?,
-                value: concat_cache(past_value.as_ref(), &value, "value")?,
+                key: concat_cache(past_key.as_ref(), key, "key")?,
+                value: concat_cache(past_value.as_ref(), value, "value")?,
             },
             past_seq,
         ))
@@ -326,14 +326,18 @@ impl<'a> AttentionKv<'a> {
         }
     }
 
-    fn write_present(&self, outputs: &mut [TensorMut<'_>]) -> Result<()> {
+    fn write_present(self, outputs: &mut [TensorMut<'_>]) -> Result<()> {
         match self {
             Self::Dense { key, value } => {
                 if outputs.len() >= 2 {
-                    write_dense_f32_narrow("Attention", &mut outputs[1], &key.data)?;
-                }
-                if outputs.len() >= 3 {
-                    write_dense_f32_narrow("Attention", &mut outputs[2], &value.data)?;
+                    // A present output may overlap either input. Snapshot both
+                    // live sources before the first write. Joined buffers move.
+                    let key = key.data.into_owned();
+                    let value = (outputs.len() >= 3).then(|| value.data.into_owned());
+                    write_dense_f32_narrow("Attention", &mut outputs[1], &key)?;
+                    if let Some(value) = value {
+                        write_dense_f32_narrow("Attention", &mut outputs[2], &value)?;
+                    }
                 }
             }
             Self::Storage { key, value, .. } => {
@@ -435,19 +439,19 @@ fn transpose_bshd_to_bhsd(
     data
 }
 
-/// Materialize a Q/K/V input into a dense `[batch, heads, seq, dim]` f32 buffer.
+/// Borrow or materialize a K/V input as a dense `[batch, heads, seq, dim]` f32 buffer.
 ///
 /// A 4D input `(batch, heads, seq, dim)` is read as-is. A 3D input
 /// `(batch, seq, heads·dim)` is reshaped to `(batch, seq, heads, dim)` and
 /// transposed to `(batch, heads, seq, dim)`; `num_heads` (from the
 /// `q_num_heads`/`kv_num_heads` attributes) is required and must divide the
 /// hidden size.
-fn to_bhsd(view: &TensorView, name: &str, num_heads: Option<usize>) -> Result<Bhsd> {
+fn to_bhsd<'a>(view: &'a TensorView, name: &str, num_heads: Option<usize>) -> Result<Bhsd<'a>> {
     let shape = view.shape;
     match shape.len() {
         4 => {
             let (batch, heads, seq, dim) = (shape[0], shape[1], shape[2], shape[3]);
-            let data = to_dense_f32_widen("Attention", view)?.into_owned();
+            let data = to_dense_f32_widen("Attention", view)?;
             Ok(Bhsd {
                 data,
                 batch,
@@ -476,21 +480,12 @@ fn to_bhsd(view: &TensorView, name: &str, num_heads: Option<usize>) -> Result<Bh
                 )));
             }
             let dim = hidden / heads;
-            // Source is contiguous over (batch, seq, heads, dim); transpose the
-            // seq/heads axes to produce (batch, heads, seq, dim).
             let src = to_dense_f32_widen("Attention", view)?;
-            let mut data = vec![0.0f32; batch * heads * seq * dim];
-            for b in 0..batch {
-                for s in 0..seq {
-                    for h in 0..heads {
-                        for d in 0..dim {
-                            let src_i = ((b * seq + s) * heads + h) * dim + d;
-                            let dst_i = ((b * heads + h) * seq + s) * dim + d;
-                            data[dst_i] = src[src_i];
-                        }
-                    }
-                }
-            }
+            let data = if seq > 1 && heads > 1 {
+                Cow::Owned(transpose_bshd_to_bhsd(&src, batch, heads, seq, dim))
+            } else {
+                src
+            };
             Ok(Bhsd {
                 data,
                 batch,
@@ -508,15 +503,9 @@ fn to_bhsd(view: &TensorView, name: &str, num_heads: Option<usize>) -> Result<Bh
 /// Concatenate an optional past cache `[batch, heads, past_seq, dim]` in front
 /// of `cur` `[batch, heads, cur_seq, dim]` along the sequence axis, returning
 /// the present cache `[batch, heads, past_seq+cur_seq, dim]`.
-fn concat_cache(past: Option<&Bhsd>, cur: &Bhsd, name: &str) -> Result<Bhsd> {
+fn concat_cache<'a>(past: Option<&Bhsd<'_>>, cur: Bhsd<'a>, name: &str) -> Result<Bhsd<'a>> {
     let Some(past) = past else {
-        return Ok(Bhsd {
-            data: cur.data.clone(),
-            batch: cur.batch,
-            heads: cur.heads,
-            seq: cur.seq,
-            dim: cur.dim,
-        });
+        return Ok(cur);
     };
     if past.batch != cur.batch || past.heads != cur.heads || past.dim != cur.dim {
         return Err(EpError::KernelFailed(format!(
@@ -531,7 +520,7 @@ fn concat_cache(past: Option<&Bhsd>, cur: &Bhsd, name: &str) -> Result<Bhsd> {
     let plane = total * dim;
     if plane == 0 || batch == 0 || heads == 0 {
         return Ok(Bhsd {
-            data,
+            data: Cow::Owned(data),
             batch,
             heads,
             seq: total,
@@ -554,7 +543,7 @@ fn concat_cache(past: Option<&Bhsd>, cur: &Bhsd, name: &str) -> Result<Bhsd> {
     }
 
     Ok(Bhsd {
-        data,
+        data: Cow::Owned(data),
         batch,
         heads,
         seq: total,
@@ -1397,7 +1386,7 @@ impl AttentionKernel {
         }
 
         // Publish present KV before writing staged `y_owned` into `outputs[0]`:
-        // `AttentionKv::Storage` retains borrowed references into `past_key`/
+        // Both paths can retain borrowed references into `past_key`/
         // `past_value`/`k`/`v`, which could alias `outputs[0]` when `!direct_out`.
         // (`direct_out` already proved `outputs[0]` is disjoint from every input.)
         operands.write_present(outputs)?;
@@ -1510,6 +1499,80 @@ mod tests {
     use crate::kernels::testutil::Owned;
 
     #[test]
+    fn dense_kv_borrows_layout_compatible_views_and_reorders_other_layouts() {
+        use nxrt_ep_api::{DeviceId, DevicePtr};
+        let data = [-1., 1., 2., 3., 4., 5., 6., 7., 8.0f32];
+        for (shape, heads) in [
+            (&[1, 2, 2, 2][..], None),
+            (&[1, 1, 8][..], Some(2)),
+            (&[1, 4, 2][..], Some(1)),
+        ] {
+            let strides = nxrt_ir::compute_contiguous_strides(shape).unwrap();
+            let view = TensorView::new(
+                DevicePtr(data.as_ptr().cast()),
+                DataType::Float32,
+                shape,
+                &strides,
+                DeviceId::cpu(),
+            )
+            .with_byte_offset(size_of::<f32>());
+            let (kv, past) = AttentionKv::new(&view, &view, None, heads, None).unwrap();
+            let AttentionKv::Dense { key, value } = kv else {
+                panic!("expected dense KV")
+            };
+            assert_eq!(past, 0);
+            for tensor in [key, value] {
+                assert!(matches!(tensor.data, Cow::Borrowed(_)));
+                assert_eq!(tensor.data.as_ptr(), data[1..].as_ptr());
+            }
+        }
+        let view = TensorView::new(
+            DevicePtr(data.as_ptr().cast()),
+            DataType::Float32,
+            &[1, 2, 4],
+            &[8, 4, 1],
+            DeviceId::cpu(),
+        )
+        .with_byte_offset(size_of::<f32>());
+        let key = to_bhsd(&view, "K", Some(2)).unwrap();
+        assert!(matches!(key.data, Cow::Owned(_)));
+        assert_eq!(&*key.data, &[1., 2., 5., 6., 3., 4., 7., 8.]);
+    }
+
+    #[test]
+    fn dense_present_snapshots_both_sources_before_crossed_writes() {
+        use nxrt_ep_api::{DeviceId, DevicePtr, DevicePtrMut};
+        let mut k = [1.0f32, 2.];
+        let mut v = [3.0f32, 4.];
+        let (kp, vp) = (k.as_mut_ptr(), v.as_mut_ptr());
+        let input = |ptr: *mut f32| {
+            TensorView::new(
+                DevicePtr(ptr.cast()),
+                DataType::Float32,
+                &[1, 1, 1, 2],
+                &[2, 2, 2, 1],
+                DeviceId::cpu(),
+            )
+        };
+        let output = |ptr: *mut f32| {
+            TensorMut::new(
+                DevicePtrMut(ptr.cast()),
+                DataType::Float32,
+                &[1, 1, 1, 2],
+                &[2, 2, 2, 1],
+                DeviceId::cpu(),
+            )
+        };
+        let mut y = [0.0f32; 2];
+        let (key, value) = (input(kp), input(vp));
+        let (kv, _) = AttentionKv::new(&key, &value, None, None, None).unwrap();
+        kv.write_present(&mut [output(y.as_mut_ptr()), output(vp), output(kp)])
+            .unwrap();
+        assert_eq!(v, [1., 2.]);
+        assert_eq!(k, [3., 4.]);
+    }
+
+    #[test]
     fn dense_bool_mask_borrows_offset_bytes_and_gathers_strides() {
         let source = Owned::bool_(&[5], &[false, true, false, false, true]);
         let mut view = source.view();
@@ -1592,10 +1655,10 @@ mod tests {
         data
     }
 
-    fn ramp(batch: usize, heads: usize, seq: usize, dim: usize, base: f32) -> Bhsd {
+    fn ramp(batch: usize, heads: usize, seq: usize, dim: usize, base: f32) -> Bhsd<'static> {
         let n = batch * heads * seq * dim;
         Bhsd {
-            data: (0..n).map(|i| base + i as f32 * 0.25).collect(),
+            data: Cow::Owned((0..n).map(|i| base + i as f32 * 0.25).collect()),
             batch,
             heads,
             seq,
@@ -1615,9 +1678,11 @@ mod tests {
     #[test]
     fn concat_cache_handles_the_absent_past_and_degenerate_shapes() {
         let cur = ramp(2, 3, 4, 5, 1000.0);
-        let got = concat_cache(None, &cur, "key").expect("no past is always valid");
+        let original = cur.data.as_ptr();
+        let got = concat_cache(None, cur, "key").expect("no past is always valid");
         assert_eq!(
-            got.data, cur.data,
+            got.data.as_ptr(),
+            original,
             "no past must pass the current step through"
         );
         assert_eq!((got.batch, got.heads, got.seq, got.dim), (2, 3, 4, 5));
@@ -1630,7 +1695,7 @@ mod tests {
         ] {
             let past = ramp(batch, heads, past_seq, dim, 1.0);
             let cur = ramp(batch, heads, cur_seq, dim, 1000.0);
-            let got = concat_cache(Some(&past), &cur, "key").expect("degenerate shapes are valid");
+            let got = concat_cache(Some(&past), cur, "key").expect("degenerate shapes are valid");
             assert_eq!(
                 got.seq,
                 past_seq + cur_seq,
@@ -1655,7 +1720,7 @@ mod tests {
             let past = ramp(batch, heads, past_seq, dim, 1.0);
             let cur = ramp(batch, heads, cur_seq, dim, 1000.0);
             let expected = concat_cache_scalar_reference(&past, &cur);
-            let got = concat_cache(Some(&past), &cur, "key").expect("shapes are compatible");
+            let got = concat_cache(Some(&past), cur, "key").expect("shapes are compatible");
 
             assert_eq!(got.seq, past_seq + cur_seq);
             assert_eq!(got.batch, batch);
