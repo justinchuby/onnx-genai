@@ -62,7 +62,6 @@ runtime_configurable:
 
 ## 相关阅读
 
-- [Native CUDA 解码](../../docs/execution/NATIVE_CUDA_DECODE.md)
 - [[performance/Continuous Batching]]
 - [[performance/Performance Engineering Playbook]]
 - [[execution/CUDA Execution Provider]]

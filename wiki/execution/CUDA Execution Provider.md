@@ -10,7 +10,7 @@ tags:
 status: maintained
 lang: zh-CN
 created: 2026-08-17
-updated: 2026-12-17
+updated: 2026-12-18
 ---
 
 # CUDA Execution Provider
@@ -122,7 +122,7 @@ Governor 批准容量;驻留持有者选择淘汰对象。allocator 不决定哪
 - [`CUDA_EP_STATUS.md`](../../docs/execution/CUDA_EP_STATUS.md)
 - [`CUDA_GRAPH_CAPTURE.md`](../../docs/execution/CUDA_GRAPH_CAPTURE.md)
 - [`CUDA_STRATEGY.md`](../../docs/execution/CUDA_STRATEGY.md)
-- [`NATIVE_CUDA_DECODE.md`](../../docs/execution/NATIVE_CUDA_DECODE.md)
+- [原生 CUDA 与 ORT CUDA 的构建选择](../../docs/build-features.md)
 
 ## 相关笔记
 
