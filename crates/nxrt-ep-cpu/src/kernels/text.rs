@@ -188,6 +188,8 @@ impl Kernel for StringConcatKernel {
     }
 }
 
+/// The pattern is a node attribute. Reuse one anchored matcher for all
+/// elements and subsequent runs, including empty and NUL-containing strings.
 pub struct RegexFullMatchKernel {
     regex: Regex,
 }
@@ -233,8 +235,12 @@ impl Kernel for RegexFullMatchKernel {
     }
 }
 
-/// Rust regex syntax with a small set of RE2 conventions used by ONNX
-/// models. Keep Unicode for literals and dots. Only \C consumes a raw byte.
+/// Support common ONNX RE2 patterns without a C++ dependency. Translation
+/// covers selected escapes. Rust regex rules apply
+/// to the remaining syntax, including flags and nested character classes.
+///
+/// Use a byte matcher so that `\C` can split a UTF-8 sequence. Ordinary
+/// `.` still consumes one Unicode scalar and excludes a newline.
 fn compile_full_match(pattern: &str) -> Result<Regex> {
     let mut translated = String::with_capacity(pattern.len());
     let mut chars = pattern.chars();
@@ -246,6 +252,9 @@ fn compile_full_match(pattern: &str) -> Result<Regex> {
         let Some(escape) = chars.next() else {
             return Err(error("RegexFullMatch: invalid pattern: trailing backslash"));
         };
+        // Consume escapes in pairs so a literal backslash before "w"
+        // stays literal. Bracket expressions also work inside larger classes
+        // such as [\w.-]. RE2 whitespace excludes vertical tab.
         match escape {
             'w' => translated.push_str(r"[0-9A-Za-z_]"),
             'W' => translated.push_str(r"[^0-9A-Za-z_]"),
@@ -253,10 +262,13 @@ fn compile_full_match(pattern: &str) -> Result<Regex> {
             'D' => translated.push_str(r"[^0-9]"),
             's' => translated.push_str(r"[\t\n\f\r ]"),
             'S' => translated.push_str(r"[^\t\n\f\r ]"),
+            // Scope ASCII mode to the boundary so it agrees with \w.
             'b' => translated.push_str(r"(?-u:\b)"),
             'B' => translated.push_str(r"(?-u:\B)"),
+            // Dot-all plus byte mode includes newlines and NUL.
             'C' => translated.push_str(r"(?s-u:.)"),
             'Q' => {
+                // Quoted text bypasses escape translation through \E or EOF.
                 let (literal, rest) = chars
                     .as_str()
                     .split_once(r"\E")
@@ -278,6 +290,8 @@ fn compile_full_match(pattern: &str) -> Result<Regex> {
     // Reject unbalanced groups before wrapping. Otherwise e.g. ")|(" can
     // close the wrapper and put an alternative outside the anchors.
     Regex::new(&translated).map_err(invalid)?;
+    // Anchor the entire alternation with absolute boundaries. Checking the
+    // length of the first match would reject "ab" for the pattern "a|ab".
     Regex::new(&format!(r"\A(?:{translated})\z")).map_err(invalid)
 }
 
@@ -624,6 +638,11 @@ mod tests {
             (r"\d", "١", false),
             (r"[\D]", "١", true),
             (r"\C", "\n", true),
+            (r"\C", "é", false),
+            (r"\Qx+y", "x+y", true),
+            (r"\bé\b", "é", false),
+            (r"(?m)^a$", "a\nb", false),
+            (r"(?m)^a$", "b\na", false),
             (r".", "猫", true),
             (r"a|ab", "ab", true),
             (r"a|ab", "abc", false),
