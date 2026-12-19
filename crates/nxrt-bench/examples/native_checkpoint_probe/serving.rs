@@ -104,14 +104,14 @@ struct DriftSearch {
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 struct Combo {
     owner: Vec<(u32, NonZeroUsize)>,
-    prefix: nxrt_apple_placement::fleet::GuardPrefix,
+    prefixes: Vec<nxrt_apple_placement::fleet::GuardPrefix>,
 }
 
 #[derive(Default, Clone, Debug, PartialEq, Eq, serde::Serialize)]
 struct Placement {
     #[cfg(feature = "ane")]
     #[serde(skip_serializing_if = "Option::is_none")]
-    shorter: Option<Combo>,
+    combination: Option<Combo>,
     #[cfg(feature = "ane")]
     #[serde(skip_serializing_if = "Vec::is_empty")]
     guarded_rows: Vec<NonZeroUsize>,
@@ -145,13 +145,19 @@ impl Placement {
             NoPlacement("replayed guard needs a nonempty subset of its calibrated lengths")
         );
         let mut result = self.clone();
-        if let Some(branch) = &mut result.shorter {
-            branch.prefix.rows.retain(|r| rows.binary_search(r).is_ok());
-            // Do not silently change the funded graph when a whole depth
-            // loses. Reopen a separately ranked single-depth plan instead.
+        if let Some(combo) = &mut result.combination {
+            let mut assigned = 0;
+            for branch in &mut combo.prefixes {
+                branch.rows.retain(|r| rows.binary_search(r).is_ok());
+                ensure!(
+                    !branch.rows.is_empty(),
+                    NoPlacement("one prefill depth lost every length during replay")
+                );
+                assigned += branch.rows.len();
+            }
             ensure!(
-                !branch.prefix.rows.is_empty() && branch.prefix.rows.len() < rows.len(),
-                NoPlacement("one prefill depth lost every length during replay")
+                assigned < rows.len(),
+                NoPlacement("primary prefill depth lost every length during replay")
             );
         }
         result.guarded_rows = rows;
@@ -631,7 +637,7 @@ impl Model {
 
 struct Ready {
     #[cfg(feature = "ane")]
-    shorter: Option<(Arc<Admission>, Arc<Counters>)>,
+    branches: std::collections::BTreeMap<NonZeroUsize, (Arc<Admission>, Arc<Counters>)>,
     #[cfg(feature = "ane")]
     residuals: usize,
     #[cfg(feature = "ane")]
@@ -720,7 +726,7 @@ impl Replay {
 
 struct Target<'a> {
     #[cfg(feature = "ane")]
-    shorter: Option<&'a Combo>,
+    combination: Option<&'a Combo>,
     #[cfg(feature = "ane")]
     anchor: Option<NonZeroUsize>,
     drift: Option<&'a Path>,
@@ -737,7 +743,7 @@ fn serve(
         #[cfg(feature = "ane")]
         anchor,
         #[cfg(feature = "ane")]
-        shorter,
+        combination,
     }: Target<'_>,
     replay: Replay,
     ready: &mpsc::Sender<anyhow::Result<Ready>>,
@@ -825,7 +831,7 @@ fn serve(
         admission_rows
     };
     #[cfg(feature = "ane")]
-    let mut alternate = None;
+    let mut alternates = vec![];
     let mut guard_load = None;
     if let Some(cut) = cut {
         let rows = prompt.len();
@@ -853,22 +859,23 @@ fn serve(
         );
         let policy = fleet_prefix::Prefix::new(model, admission_rows, admission.clone());
         #[cfg(feature = "ane")]
-        let policy = if let Some(combo) = shorter {
+        let policy = if let Some(combo) = combination {
             let mut policy = policy;
             let pool = Arc::new(nxrt_ep_ane::prefill::ProgramPool::default());
-            let alt = Arc::new(Admission::default());
-            let branch = &combo.prefix;
-            let mut other = fleet_prefix::Prefix::new(
-                model,
-                *branch
-                    .rows
-                    .last()
-                    .context("empty shorter prefix. Recalibrate guard lengths")?,
-                alt.clone(),
-            );
-            other.pool = Some(Arc::new(pool.prefix_view(&combo.owner, &branch.regions.0)?));
+            for branch in &combo.prefixes {
+                let alt = Arc::new(Admission::default());
+                let mut other = fleet_prefix::Prefix::new(
+                    model,
+                    *branch
+                        .rows
+                        .last()
+                        .context("empty prefill prefix. Recalibrate guard lengths")?,
+                    alt.clone(),
+                );
+                other.pool = Some(Arc::new(pool.prefix_view(&combo.owner, &branch.regions.0)?));
+                alternates.push((alt, Arc::new(other), branch));
+            }
             policy.pool = Some(pool);
-            alternate = Some((alt, Arc::new(other), branch));
             policy
         } else {
             policy
@@ -877,7 +884,7 @@ fn serve(
         let mut pipeline = nxrt_engine::engine::FixedPipeline::new(cut, Arc::new(policy), false);
         pipeline.prefill_only = !model.ane_decode;
         #[cfg(feature = "ane")]
-        if let Some((_, other, branch)) = &alternate {
+        for (_, other, branch) in &alternates {
             pipeline.add_prefill_route(&branch.rows, branch.cut, other.clone())?;
         }
         target.fixed_pipeline = Some(pipeline);
@@ -977,17 +984,18 @@ fn serve(
     if ready
         .send(Ok(Ready {
             #[cfg(feature = "ane")]
-            shorter: if let Some((alt, other, branch)) = alternate {
-                let prepared = other
-                    .ready
-                    .get()
-                    .context("missing alternate prefix. Reopen the guard")?;
-                let indices = branch.regions.resolve(&prepared.offers)?;
-                alt.commit(indices.iter().map(|&i| &prepared.offers[i]))?;
-                Some((alt, prepared.counters.clone()))
-            } else {
-                None
-            },
+            branches: alternates
+                .into_iter()
+                .map(|(alt, other, branch)| -> anyhow::Result<_> {
+                    let prepared = other
+                        .ready
+                        .get()
+                        .context("missing alternate prefix. Reopen the guard")?;
+                    let indices = branch.regions.resolve(&prepared.offers)?;
+                    alt.commit(indices.iter().map(|&i| &prepared.offers[i]))?;
+                    Ok((branch.cut, (alt, prepared.counters.clone())))
+                })
+                .collect::<anyhow::Result<_>>()?,
             prefix,
             #[cfg(feature = "ane")]
             identity: source.import_identity(),
@@ -1687,11 +1695,11 @@ fn verify(config: &Config, ready: &[Ready], drift: &Placement) -> anyhow::Result
         let (compiled, calls, rows) = entry.counters.snapshot();
         entry.admission.verify_bindings()?;
         #[cfg(feature = "ane")]
-        if let Some((admission, counters)) = &entry.shorter {
+        for (cut, (admission, counters)) in &entry.branches {
             admission.verify_bindings()?;
             println!(
                 "{}",
-                json!({"shorter_model":i,"compiled_calls_rows":counters.snapshot(),"staged_bytes":counters.staged_bytes()})
+                json!({"prefix_model":i,"cut":cut,"compiled_calls_rows":counters.snapshot(),"staged_bytes":counters.staged_bytes()})
             );
         }
         ensure!(
@@ -2080,8 +2088,8 @@ fn with_workers<T>(
                     model,
                     Target {
                         #[cfg(feature = "ane")]
-                        shorter: drift
-                            .shorter
+                        combination: drift
+                            .combination
                             .as_ref()
                             .filter(|_| drift.decode_guard == Some(i)),
                         #[cfg(feature = "ane")]
@@ -2140,7 +2148,11 @@ fn with_workers<T>(
                     Route::Drift
                 } else if drift.decode_guard == Some(i) {
                     Route::DecodeGuard {
-                        shorter: drift.shorter.as_ref().map(|c| c.prefix.clone()),
+                        prefixes: drift
+                            .combination
+                            .as_ref()
+                            .map(|c| c.prefixes.clone())
+                            .unwrap_or_default(),
                         cut: drift.cut(i),
                         extra_rows: if let Some((&anchor, others)) = drift.guarded_rows.split_last()
                         {
@@ -2269,7 +2281,7 @@ mod tests {
     fn ready() -> Ready {
         Ready {
             #[cfg(feature = "ane")]
-            shorter: None,
+            branches: Default::default(),
             prefix: None,
             #[cfg(feature = "ane")]
             identity: None,
@@ -2901,7 +2913,7 @@ mod tests {
             config.models[0].id = Some("first".into());
             assert_eq!(config.placements().unwrap().len(), 9);
             let selected = Placement {
-                shorter: None,
+                combination: None,
                 guarded_rows: vec![],
                 cuts: vec![],
                 prefill_only: vec![],

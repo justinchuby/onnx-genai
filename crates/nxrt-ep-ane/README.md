@@ -1031,25 +1031,29 @@ prompt stay on Drift while longer requests use the alternate during
 peer decode. Check first-token latency separately when setting limits.
 Faster completion of the pair can come at the cost of slower prefill.
 
-To test two prefix depths on the same worker, reserve one extra search
-candidate beyond the individual cuts.
+To test multiple prefix depths on the same worker, reserve one extra
+search candidate beyond the individual cuts.
 
 ```python
-search.update(combine_guard_cuts=True, guard_cut_probes=2, max_candidates=5)
+search.update(combine_guard_cuts=True, guard_cut_probes=4, max_candidates=7)
 ```
 
-This example assumes one whole reference, one full guard and two probes.
-The search compares the deepest admitted cut with shallower cuts measured
-under the same settings. It keeps the cheaper eligible route per length,
-falls back to whole Drift where necessary and ranks at most one combination.
-Both depths must win at least one length. With setup amortization enabled
-the estimate conservatively includes both independent setup charges.
-A winning combination must pass replay with both prefixes open.
+This example assumes one whole reference, one full guard and four probes.
+Each measured cut can own the programs for compatible shallower cuts.
+For each owner the scheduler starts with the whole decoder, considers the
+owner first and then visits eligible alternatives in measurement order.
+An alternative must cover a missing case or save more weighted time than
+its amortized setup. Equal costs keep the earlier route. The score charges
+each retained depth once. This greedy search ranks one combination for
+possible replay alongside the single-depth candidates. Each participating
+depth must retain a length after replay with all its peers resident.
 
-The plan records the shallower cut and its exact lengths in `shorter`.
-Both splits borrow the same fixed KV. Separate stage sessions and residual
-buffers still need host memory. The shallow prefix reuses the leading
-ANE programs of the deeper prefix, so its banks are charged once.
+The `decode_guard.prefixes` array records each alternate cut, its exact
+lengths and its funded regions. Regenerate older multi-depth plans with
+`--serve-plan`. The primary cut serves the remaining approved lengths.
+All cuts borrow the same fixed KV. Separate stage sessions and residual
+buffers still need host memory. Each alternate reuses the leading
+ANE programs of the owner, so its banks are charged once.
 The probe orders funded nodes by graph dependencies because optimized
 node IDs may differ across cuts. Binding checks the bank
 contents, formats, dimensions and execution policy before sharing.

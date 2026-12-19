@@ -2,6 +2,7 @@
 //! Estimates propose experiments only. Admission and replay must validate
 //! the actual executors before deploying their routes.
 use std::num::NonZeroUsize;
+pub mod workload;
 
 /// Exact measured prefill shapes, grouped by the executor that serves them.
 /// A miss leaves the caller on its primary path. The table never extrapolates
