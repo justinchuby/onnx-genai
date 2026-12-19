@@ -220,6 +220,16 @@ pub(crate) fn run_bounded_tiles<F>(shard_limit: usize, num_tiles: usize, f: F)
 where
     F: Fn(usize) + Sync,
 {
+    run_indexed_tiles(shard_limit, num_tiles, |_, tile| f(tile));
+}
+
+/// A logical shard drains tiles sequentially. Its index is exclusive until
+/// the synchronous dispatch joins, even if other workers steal later tiles.
+pub(in crate::kernels) fn run_indexed_tiles(
+    shard_limit: usize,
+    num_tiles: usize,
+    f: impl Fn(usize, usize) + Sync,
+) {
     if num_tiles == 0 {
         return;
     }
@@ -239,14 +249,14 @@ where
             if let Some(ref g) = _guard {
                 g.0.record_tile();
             }
-            f(tile_idx);
+            f(0, tile_idx);
         }
         return;
     }
     let next_tile = std::sync::atomic::AtomicUsize::new(0);
     #[cfg(test)]
     let observer_addr = TEST_SHARD_OBSERVER.with(|cell| cell.get().map(|p| p as usize));
-    let drain_tiles = || {
+    let drain_tiles = |shard| {
         #[cfg(test)]
         let _guard = observer_addr.map(|addr| {
             // SAFETY: `with_shard_observer` keeps `ShardObserver` alive across the
@@ -262,14 +272,12 @@ where
             if let Some(ref g) = _guard {
                 g.0.record_tile();
             }
-            f(tile_idx);
+            f(shard, tile_idx);
         }
     };
     if use_rayon {
         use rayon::prelude::*;
-        (0..active_shards)
-            .into_par_iter()
-            .for_each(|_| drain_tiles());
+        (0..active_shards).into_par_iter().for_each(drain_tiles);
     } else {
         // `for_each_range(active_shards, 1, ...)` publishes at most `active_shards <= shard_limit`
         // tasks (`by_grain = active_shards`), and every published task receives a non-empty
@@ -277,7 +285,7 @@ where
         // runs `(0, active_shards)` inline and `drain_tiles` completes all `0..num_tiles`.
         crate::task_runtime::for_each_range(active_shards, 1, |start, end| {
             if start < end {
-                drain_tiles();
+                drain_tiles(start);
             }
         });
     }
@@ -2639,7 +2647,7 @@ mod tests {
                             &input,
                             rows,
                             false,
-                            k,
+                            &mut [],
                             bias,
                             0,
                             n,

@@ -15,7 +15,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use nxrt_ir::Graph;
+use nxrt_ir::{Graph, WeightRef};
 use nxrt_loader::proto::{ModelProto, decode_model};
 use nxrt_loader::{
     Model as EncoderModel, ModelMetadata, WeightStore, encode_model_proto,
@@ -359,9 +359,17 @@ impl Model {
         changed: &mut std::collections::HashSet<String>,
     ) {
         for (id, weight) in old.initializers() {
-            if new.initializer(*id) != Some(weight)
-                && let Some(name) = old.value(*id).name.as_ref()
-            {
+            let unchanged =
+                new.initializer(*id)
+                    .is_some_and(|candidate| match (weight, candidate) {
+                        (WeightRef::Inline(old), WeightRef::Inline(new))
+                            if Arc::ptr_eq(old, new) =>
+                        {
+                            true
+                        }
+                        _ => weight == candidate,
+                    });
+            if !unchanged && let Some(name) = old.value(*id).name.as_ref() {
                 changed.insert(name.clone());
             }
         }

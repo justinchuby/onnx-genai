@@ -12,7 +12,7 @@ tags:
 status: maintained
 lang: zh-CN
 created: 2026-12-15
-updated: 2026-12-15
+updated: 2026-12-18
 ---
 
 # Continuous Batching
@@ -57,7 +57,7 @@ flowchart LR
 
 - **每槽位独立物理状态（`NativeSlotState`）**：为每个并发槽位持有独立的 `NativePastMap`（涵盖 KV cache 及 GDN/Conv/PLE/QSA 循环/压缩状态）、`current_len` 与 `kv_dirty_rows`。
 - **`O(1)` 指针交换与异常安全守卫（`with_slot_state`）**：切换活跃槽位时直接用 `std::mem::swap` 互换 `past`/`current_len`/`kv_dirty_rows`，零张量拷贝、不重新导入 Metal UMA 共享缓冲。内嵌 `SlotSwapGuard` 在 `Drop` 中无条件换回状态；若前向过程中发生 panic unwind，会立即失活受损槽位并重置共享解码器，避免留下撕裂边界。
-- **准入门槛（加载期 + `slot_continuous_batch_limit`）**：加载期（`native_decode/load.rs`）若检测到存在或无法排除可变语义节点状态，会先把 `requested_slot_batch` 压回 `1`；在此基础上，`slot_continuous_batch_limit` 仅在 `requested_slot_batch >= 2`、`cuda.is_none()`、`supports_past_snapshots()`、`cpu_kv.is_none()` 且 `conditioning_identity.is_none()` 时开放多槽位并发，否则返回 `1`。
+- **什么时候能开多槽**：请求多个 CPU 槽位时，如果模型的各个状态端口都支持独立更新，运行时会让每个槽位持有自己的状态，而不是使用会话级的可选原地 KV 缓冲区。需要会话级原地状态、设备常驻状态、请求专有的条件输入，或无法确认节点状态能隔离时，仍只开放一个槽位。
 - **分级前缀缓存集成**：`assign_row` 只初始化空槽位；在后续分块执行步中、进入 `DecodeRepayPacer` 债务检查之前，管理器会对符合条件的零长度非 `cold_start` 行尝试从 `TieredPrefixStore` 恢复前缀（要求已配置存储、prompt 长于 1 个 block 且解码器支持；恢复 I/O 不计入 prefill 债务预算）。若块导入失败，则记录告警并回退到普通分块 prefill（详见 [[memory/Tiered KV Prefix Cache]]）。
 
 ## 四、自适应分块 Prefill 与 Decode-Repay 节拍器（`DecodeRepayPacer`）

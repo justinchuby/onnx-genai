@@ -306,6 +306,18 @@ impl HipKernel {
         threads: u32,
         args: &mut [Handle],
     ) -> Result<()> {
+        unsafe { self.launch_with_shared(blocks, threads, 0, args) }
+    }
+
+    /// Same requirements as `launch`; shared bytes must cover the kernel's
+    /// dynamically sized thread-block storage.
+    pub(crate) unsafe fn launch_with_shared(
+        &self,
+        blocks: u32,
+        threads: u32,
+        shared: u32,
+        args: &mut [Handle],
+    ) -> Result<()> {
         let _guard = self.device.select()?;
         let status = unsafe {
             (self.device.api.module_launch_kernel)(
@@ -316,7 +328,7 @@ impl HipKernel {
                 threads,
                 1,
                 1,
-                0,
+                shared,
                 self.device.stream(),
                 args.as_mut_ptr(),
                 ptr::null_mut(),
@@ -329,6 +341,14 @@ impl HipKernel {
         let completion = self.device.synchronize_selected();
         launch.and(completion)
     }
+}
+
+pub(crate) fn ptr_arg<T>(arg: &mut T) -> *mut c_void {
+    std::ptr::from_mut(arg).cast()
+}
+
+pub(crate) fn overlaps(x: usize, n: usize, y: usize, m: usize) -> bool {
+    n != 0 && m != 0 && if x <= y { y - x < n } else { x - y < m }
 }
 
 impl Drop for HipKernel {

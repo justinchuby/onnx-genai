@@ -1,0 +1,29 @@
+[package]
+name = "nxrt-ep-ane"
+description = "Apple Neural Engine graph execution provider for nxrt"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
+ane = { git = "https://github.com/computer-graphics-tools/ane", rev = "ff3dfdb0af57d5d6624fc48ba94f9773b2ea547e" }
+nxrt-ep-api.workspace = true
+nxrt-ep-plugin.workspace = true
+nxrt-ir.workspace = true
+nxrt-memory-api.workspace = true
+nxrt-quantization.workspace = true
+half = { workspace = true, features = ["bytemuck"] }
+bytemuck = "1"
+
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dev-dependencies]
+nxrt-session.workspace = true
+nxrt-loader.workspace = true
+nxrt-ep-cpu.workspace = true
+
+[lints]
+workspace = true

@@ -1222,6 +1222,51 @@ fn compatible_nodes_record_effective_source_and_rewritten_helpers_are_distinct()
             .iter()
             .any(|node| node.op_type == "Flatten" && node.source_version.is_none())
     );
+    let distinct = report
+        .changed_nodes
+        .iter()
+        .map(|node| {
+            assert_eq!(node.op_type, graph.node(node.node_id).op_type);
+            node.node_id
+        })
+        .collect::<HashSet<_>>();
+    assert_eq!(report.changed_nodes.len(), distinct.len());
+    assert_eq!(distinct.len(), graph.num_nodes());
+}
+
+#[test]
+fn failed_shape_inference_discards_partial_subgraph_facts() {
+    let mut source = graph(29);
+    let condition = input(&mut source, "condition", DataType::Bool, &[]);
+    let y = output(&mut source, "y", DataType::Float32, &[2]);
+    let owner = node(&mut source, "choose", "If", &[Some(condition)], &[y]);
+    let mut good = graph(29);
+    let x = input(&mut good, "x", DataType::Float32, &[2]);
+    let result = output(&mut good, "result", DataType::Float32, &[2]);
+    good.mark_value_shape_unknown(result);
+    node(&mut good, "identity", "Identity", &[Some(x)], &[result]);
+    source.set_subgraph(owner, "else_branch", good);
+
+    let mut bad = graph(29);
+    let x = input(&mut bad, "x", DataType::Int64, &[2]);
+    let y = output(&mut bad, "y", DataType::Int64, &[2]);
+    node(&mut bad, "identity", "Identity", &[Some(x)], &[y]);
+    source.set_subgraph(owner, "then_branch", bad);
+
+    let mut candidate = source.clone();
+    let mut report = ConvertReport::default();
+    infer_scope(&mut candidate, &source, "model", &mut report);
+    assert!(
+        report
+            .diagnostics()
+            .contains("branch output element types differ"),
+        "{}",
+        report.diagnostics()
+    );
+    let branch = candidate
+        .subgraph(owner, &GraphAttribute::single("else_branch"))
+        .unwrap();
+    assert!(!branch.value_shape_is_known(result));
 }
 
 #[test]

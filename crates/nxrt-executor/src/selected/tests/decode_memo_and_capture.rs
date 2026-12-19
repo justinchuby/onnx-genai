@@ -3386,6 +3386,18 @@ fn capacity_kv_output_shapes_seed_only_for_pinned_capacity_attention() {
         "Attention must not seed present_k/present_v without matching external past_k/past_v bindings"
     );
 
+    // The native decoder binds physical-capacity past KV exactly.
+    let exact = |ptr| ExternalValue {
+        accepts_subshape: false,
+        ..make_ext_val(cap_shape.clone(), ptr)
+    };
+    external.inputs.insert(past_k, exact(0x1000));
+    external.inputs.insert(past_v, exact(0x1400));
+    exec.seed_capacity_kv_output_shapes(&mut resolved, &external);
+    assert_eq!(resolved.get(&present_k), Some(&cap_shape));
+    assert_eq!(resolved.get(&present_v), Some(&cap_shape));
+    resolved.clear();
+
     external
         .inputs
         .insert(past_k, make_ext_val(cap_shape.clone(), 0x1000));

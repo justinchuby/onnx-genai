@@ -574,6 +574,25 @@ impl ExecutionProvider for QnnExecutionProvider {
             .map_or_else(|| Ok(Vec::new()), |ep| ep.claim_graph(graph))
     }
 
+    fn claim_source_graph(
+        &self,
+        graph: &Graph,
+        initializers: &dyn nxrt_ir::graph_rewrite::InitializerResolver,
+    ) -> nxrt_ep_api::Result<Vec<NodeId>> {
+        let shared = self
+            .identity
+            .get_or_init_context()
+            .map_err(|error| EpError::KernelFailed(error.to_string()))?;
+        // Query supported partitions even for exclusive providers. Session
+        // decides whether an unclaimed node can run on another provider.
+        let partitions = partition_graph(&shared, graph, Some(initializers), true)
+            .map_err(|error| EpError::KernelFailed(error.to_string()))?;
+        Ok(partitions
+            .into_iter()
+            .flat_map(|partition| partition.node_ids)
+            .collect())
+    }
+
     fn get_graph_kernel(
         &self,
         request: nxrt_ep_api::GraphKernelRequest<'_>,

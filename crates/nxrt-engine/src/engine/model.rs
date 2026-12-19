@@ -712,6 +712,7 @@ pub(crate) struct Eagle3Model {
 #[cfg(feature = "native-backend")]
 #[derive(Clone)]
 pub(crate) struct SidecarLoadContext {
+    pub(crate) trunk_supports_mtp: bool,
     pub(crate) device: crate::NativeDecodeDevice,
     pub(crate) context_limit: Option<std::num::NonZeroUsize>,
     pub(crate) kv_storage: super::ImportedKvStorage,
@@ -725,12 +726,12 @@ pub(crate) struct SidecarLoadContext {
 }
 
 impl Engine {
-    pub(crate) fn trunk_supports_qwen4_mtp(&self) -> bool {
+    pub(crate) fn trunk_supports_gguf_mtp(&self) -> bool {
         #[cfg(feature = "native-backend")]
         {
-            self.native_session
+            self.sidecar_load_context
                 .as_ref()
-                .is_some_and(|s| s.has_mtp_hidden_output() && s.has_verify_trace_outputs())
+                .is_some_and(|ctx| ctx.trunk_supports_mtp)
         }
         #[cfg(not(feature = "native-backend"))]
         {
@@ -760,13 +761,14 @@ impl Engine {
                 self.native_session
                     .as_ref()
                     .is_some_and(|s| s.has_verify_trajectories())
+                    || self.trunk_supports_gguf_mtp()
             }
             #[cfg(not(feature = "native-backend"))]
             {
                 false
             }
         };
-        let trunk_supports_mtp = self.trunk_supports_qwen4_mtp();
+        let trunk_supports_mtp = self.trunk_supports_gguf_mtp();
         let trunk_supports_dflash2 = self.trunk_supports_dflash2();
         let pool = self
             .proposer_pool
@@ -949,6 +951,7 @@ impl Engine {
             native
                 .reset()
                 .context("reset trunk decoder state after startup plugin warmup")?;
+            native.warmup_prefill_routes(diverse_tokens)?;
             if let Some(mtp) = pool_mtp
                 && let Ok(mut guard) = mtp.lock()
             {
@@ -998,7 +1001,7 @@ impl Engine {
         &mut self,
         mode: SpeculativeMode,
     ) -> anyhow::Result<crate::SpeculativePoolStatus> {
-        let trunk_supports_mtp = self.trunk_supports_qwen4_mtp();
+        let trunk_supports_mtp = self.trunk_supports_gguf_mtp();
         let trunk_supports_dflash2 = self.trunk_supports_dflash2();
         {
             let pool = self
@@ -1011,7 +1014,7 @@ impl Engine {
         Ok(self.speculative_pool_status())
     }
 
-    /// Hot-attach a speculative sidecar GGUF (e.g. Qwen4 MTP or DFlash2) into
+    /// Hot-attach a speculative sidecar GGUF (e.g. GGUF MTP or DFlash2) into
     /// the Engine's proposer pool without reloading the trunk.
     pub fn attach_speculative_sidecar(
         &mut self,
@@ -1035,7 +1038,7 @@ impl Engine {
             let ctx = self.sidecar_load_context.as_ref().context(
                 "hot-attaching GGUF speculative sidecars requires a loaded Native decoder engine",
             )?;
-            let trunk_supports_mtp = self.trunk_supports_qwen4_mtp();
+            let trunk_supports_mtp = self.trunk_supports_gguf_mtp();
             let trunk_supports_dflash2 = self.trunk_supports_dflash2();
             // Pre-validate requested activation mode before mutating the live pool
             // so a bad `activate` parameter never replaces an already-loaded sidecar.
@@ -1091,12 +1094,13 @@ impl Engine {
                 crate::SpeculativeSidecarKind::Mtp => {
                     if !trunk_supports_mtp {
                         anyhow::bail!(
-                            "cannot attach Qwen4 MTP sidecar: loaded trunk does not export mtp_hidden_state and verify trajectories (requires a Plugin/Metal Qwen4Exp GGUF trunk)"
+                            "cannot attach GGUF MTP sidecar: target must export mtp_hidden_state and support prefix-equivalent verification with restorable state; load a compatible Native target"
                         );
                     }
                     let runner =
-                        crate::native_speculative::qwen4_mtp::Qwen4MtpRunner::load_from_gguf(
+                        crate::native_speculative::gguf_mtp::GgufMtpRunner::load_from_gguf(
                             path,
+                            &ctx.trunk_gguf_sources,
                             ctx.device.clone(),
                             ctx.context_limit,
                             ctx.kv_storage,

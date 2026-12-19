@@ -15,97 +15,14 @@ use axum::{
     Json,
     extract::{Query, State},
 };
-use nxrt_engine::{
-    NgramSimpleConfig, SpeculativeMode, SpeculativePoolStatus, SpeculativeSidecarKind,
-};
+use nxrt_engine::{SpeculativePoolStatus, SpeculativeSidecarKind};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use super::*;
 use crate::driver::SpeculativeControlOp;
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct WireSpeculativeOverride {
-    #[serde(rename = "type")]
-    pub kind: String,
-    #[serde(default)]
-    pub draft_max: Option<usize>,
-    #[serde(default)]
-    pub ngram_n: Option<u16>,
-}
-
-/// Parse a wire speculative strategy name + optional `draft_max` into a
-/// [`SpeculativeMode`].
-pub(crate) fn parse_speculative_mode(
-    kind: &str,
-    draft_max: Option<usize>,
-    ngram_n: Option<u16>,
-) -> Result<SpeculativeMode, ApiError> {
-    let normalized = kind.trim().to_ascii_lowercase();
-    match normalized.as_str() {
-        "none" | "plain" | "off" => Ok(SpeculativeMode::None),
-        "mtp" | "qwen4-mtp" | "native-mtp" => {
-            let k = draft_max.unwrap_or(3);
-            if k == 0 || k > 11 {
-                return Err(ApiError::invalid_request(
-                    "speculative.draft_max for mtp must be in 1..=11",
-                ));
-            }
-            Ok(SpeculativeMode::GgufMtp { draft_max: k })
-        }
-        "dflash2" | "dflash" => {
-            let k = draft_max.unwrap_or(7);
-            if k == 0 || k > 11 {
-                return Err(ApiError::invalid_request(
-                    "speculative.draft_max for dflash2 must be in 1..=11",
-                ));
-            }
-            Ok(SpeculativeMode::DFlash2 { draft_max: k })
-        }
-        "dmtp" => {
-            let k = draft_max.unwrap_or(7);
-            if !(2..=11).contains(&k) {
-                return Err(ApiError::invalid_request(
-                    "speculative.draft_max for dmtp must be in 2..=11",
-                ));
-            }
-            Ok(SpeculativeMode::Dmtp { draft_max: k })
-        }
-        "eagle3" | "eagle" => {
-            let k = draft_max.unwrap_or(4);
-            if k == 0 || k > 11 {
-                return Err(ApiError::invalid_request(
-                    "speculative.draft_max for eagle3 must be in 1..=11",
-                ));
-            }
-            Ok(SpeculativeMode::GgufEagle3 { draft_max: k })
-        }
-        "ngram" | "ngram-simple" => {
-            let n = ngram_n.unwrap_or(3);
-            let m = u16::try_from(draft_max.unwrap_or(6)).map_err(|_| {
-                ApiError::invalid_request("speculative.draft_max for ngram-simple exceeds u16")
-            })?;
-            let cfg = NgramSimpleConfig::new(n, m, 1).map_err(|e| {
-                ApiError::invalid_request(format!("invalid ngram-simple speculative config: {e:#}"))
-            })?;
-            Ok(SpeculativeMode::NgramSimple(cfg))
-        }
-        "prompt-lookup" | "lookup" => {
-            let ngram = usize::from(ngram_n.unwrap_or(3));
-            let max_tokens = draft_max.unwrap_or(6);
-            if ngram == 0 || max_tokens == 0 {
-                return Err(ApiError::invalid_request(
-                    "prompt-lookup requires positive ngram and draft_max",
-                ));
-            }
-            Ok(SpeculativeMode::PromptLookup { ngram, max_tokens })
-        }
-        other => Err(ApiError::invalid_request(format!(
-            "unknown speculative type {other:?}; supported types are plain, mtp, dflash2, dmtp, eagle3, ngram-simple, prompt-lookup"
-        ))),
-    }
-}
-
+pub(crate) use nxrt_serving::prompt::parse_speculative_mode;
 /// If `body["model"]` carries a recognized `@<alias>` suffix (e.g.
 /// `qwen4@mtp`, `qwen4@plain`, `qwen4@ngram`), rewrite `body["model"]` to the
 /// base model id and populate `body["speculative"]` when not already set.

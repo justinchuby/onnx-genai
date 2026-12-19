@@ -2,6 +2,10 @@
 //! sampler preparation as chat. Only prompt construction and wire events differ.
 use super::prompt::MixedPrompt;
 use super::*;
+use nxrt_serving::infill::{
+    InfillFile, NativeInput, NativePlan, NativeProbabilities, NativeSubmission,
+    validate_infill_files,
+};
 use serde_json::{Map, Value, json};
 
 struct NativeRequest {
@@ -10,80 +14,20 @@ struct NativeRequest {
     suffix: Option<String>,
     input_extra: Vec<InfillFile>,
     return_tokens: bool,
-    prefill_only: bool,
     probabilities: NativeProbabilities,
     response_fields: Arc<ResponseFields>,
 }
 
-/// Caller-owned file labels and text, never server filesystem paths.
-#[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
-struct InfillFile {
-    #[serde(default = "default_infill_filename")]
-    filename: String,
-    text: String,
-}
-
-fn default_infill_filename() -> String {
-    "tmp".to_owned()
-}
-
-fn validate_infill_files(
-    files: &[InfillFile],
-    config: &crate::ServerConfig,
-) -> Result<(), ApiError> {
-    if files.len() > config.max_infill_files.get() {
-        return Err(ApiError::invalid_request(
-            "input_extra exceeds max_infill_files; send fewer file contexts",
-        ));
-    }
-    let mut bytes = 0usize;
-    for (index, file) in files.iter().enumerate() {
-        if file.filename.len() > config.max_infill_filename_bytes.get() {
-            return Err(ApiError::invalid_request(format!(
-                "input_extra[{index}].filename exceeds max_infill_filename_bytes; shorten this caller-owned label"
-            )));
-        }
-        bytes = bytes
-            .checked_add(file.filename.len())
-            .and_then(|total| total.checked_add(file.text.len()))
-            .ok_or_else(|| {
-                ApiError::invalid_request(
-                    "input_extra UTF-8 byte count overflows; reduce file contexts",
-                )
-            })?;
-        if bytes > config.max_infill_context_bytes.get() {
-            return Err(ApiError::invalid_request(
-                "input_extra exceeds max_infill_context_bytes; shorten the supplied file contexts",
-            ));
+impl NativeRequest {
+    fn input(&self) -> NativeInput<'_> {
+        NativeInput {
+            sampling: &self.sampling,
+            prompt: &self.prompt,
+            suffix: self.suffix.as_deref(),
+            input_extra: &self.input_extra,
+            probabilities: self.probabilities,
         }
     }
-    Ok(())
-}
-
-fn infill_context(
-    request: &NativeRequest,
-    fim: &nxrt_engine::FimConfig,
-    config: &crate::ServerConfig,
-) -> Result<String, ApiError> {
-    let template = match fim.extra_context_template.as_ref() {
-        Some(template) => template,
-        None if request.input_extra.is_empty() => return Ok(String::new()),
-        None => {
-            return Err(ApiError::invalid_request(
-                "input_extra requires package.infill.extra_context_template; select a package declaring file-context serialization or omit input_extra",
-            ));
-        }
-    };
-    validate_infill_files(&request.input_extra, config)?;
-    let kwargs = [(
-        "input_extra".to_owned(),
-        serde_json::to_value(&request.input_extra).map_err(|error| {
-            ApiError::invalid_request(format!("encode input_extra context: {error}"))
-        })?,
-    )]
-    .into_iter()
-    .collect();
-    nxrt_model_io::ChatTemplate::from_source(template.clone()).render_with_limited_kwargs(&[], None, false, None, &kwargs, nxrt_model_io::TemplateLimits { max_output_bytes: config.max_infill_context_bytes, max_operations: config.max_infill_template_operations }).map_err(|error| ApiError::invalid_request(format!("render package.infill.extra_context_template: {error:#}; repair the authored template or reduce input_extra")))
 }
 
 /// Pinned paths traverse objects and retain the entire path as the output key.
@@ -107,16 +51,10 @@ impl ResponseFields {
     }
 }
 
-#[derive(Clone, Copy, Default)]
-struct NativeProbabilities {
-    top: usize,
-    post: bool,
-}
-
 fn parse(
     mut body: Map<String, Value>,
     infill: bool,
-    config: &crate::ServerConfig,
+    config: &nxrt_serving::RuntimeConfig,
     default: Option<&crate::OutputConstraintDefault>,
 ) -> Result<NativeRequest, ApiError> {
     let selected_default = crate::output_defaults::apply_completion_defaults(&mut body, default);
@@ -222,9 +160,6 @@ fn parse(
         })?
         .into_request();
         sampling.startup_constraint = selected_default.clone();
-        let prefill_only = sampling
-            .requested_output_budget()
-            .is_some_and(|(field, budget)| field != "max_completion_tokens" && budget == 0);
         if sampling.has_tool_context() {
             return Err(ApiError::invalid_request(
                 "native completions do not render tools; use /v1/chat/completions for tool calling",
@@ -240,7 +175,6 @@ fn parse(
             suffix,
             input_extra,
             return_tokens,
-            prefill_only,
             probabilities: NativeProbabilities { top, post },
             response_fields,
         })
@@ -266,7 +200,7 @@ impl NativeOutput {
 struct PreparedNative {
     request: NativeRequest,
     handle: Arc<ModelHandle>,
-    operation: NativeOperation,
+    plan: NativePlan,
     metadata: NativeFinalMetadata,
 }
 
@@ -372,15 +306,6 @@ impl NativeFinalMetadata {
     }
 }
 
-enum NativeOperation {
-    Generate {
-        tokens: Vec<u32>,
-        options: Box<GenerateOptions>,
-        fim_config: Option<nxrt_engine::FimConfig>,
-    },
-    Prefill(nxrt_engine::PrefillRequest),
-}
-
 pub(crate) async fn completions(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -406,13 +331,13 @@ pub(super) async fn completions_single(
         )
     })?;
     let super::prompt::PromptBatch { first, rest } =
-        super::prompt::PromptBatch::parse(prompt, state.config.max_completion_prompts)?;
+        super::prompt::PromptBatch::parse(prompt, state.runtime.config.max_completion_prompts)?;
     let prompts = rest.into_iter();
     body.insert("prompt".into(), first);
     let first = parse(
         body,
         false,
-        &state.config,
+        &state.runtime.config,
         handle.output_constraint.as_ref(),
     )?;
     let mut requests = Vec::with_capacity(prompts.len() + 1);
@@ -424,27 +349,23 @@ pub(super) async fn completions_single(
             suffix: None,
             input_extra: Vec::new(),
             return_tokens: first.return_tokens,
-            prefill_only: first.prefill_only,
             probabilities: first.probabilities,
             response_fields: Arc::clone(&first.response_fields),
         });
     }
-    validate_native_request(&first, &state.config)?;
     let ping = crate::SsePingInterval::resolve(&first.sampling, state.config.sse_ping_interval)?;
     // One batch retains one admitted package version across admin reloads.
+    let first = prepare(&state, first, Arc::clone(&handle), None)?;
     let mut prepared = Vec::with_capacity(requests.len() + 1);
-    prepared.push(prepare(&state, first, Arc::clone(&handle))?);
+    prepared.push(first);
     for request in requests {
-        prepared.push(prepare(&state, request, Arc::clone(&handle))?);
-    }
-    let adapter_selection = match &prepared[0].operation {
-        NativeOperation::Generate { options, .. } => options.adapter_selection.clone(),
-        NativeOperation::Prefill(_) => None,
-    };
-    for input in prepared.iter_mut().skip(1) {
-        if let NativeOperation::Generate { options, .. } = &mut input.operation {
-            options.adapter_selection = adapter_selection.clone();
-        }
+        let next = prepare(
+            &state,
+            request,
+            Arc::clone(&handle),
+            Some(&prepared[0].plan),
+        )?;
+        prepared.push(next);
     }
     let mut inputs = prepared.into_iter().enumerate();
     let (index, first) = inputs
@@ -562,179 +483,43 @@ pub(super) async fn infill_single(
     body: Map<String, Value>,
     handle: Arc<ModelHandle>,
 ) -> Result<Response, ApiError> {
-    let request = parse(body, true, &state.config, handle.output_constraint.as_ref())?;
-    validate_native_request(&request, &state.config)?;
+    let request = parse(
+        body,
+        true,
+        &state.runtime.config,
+        handle.output_constraint.as_ref(),
+    )?;
     let ping = crate::SsePingInterval::resolve(&request.sampling, state.config.sse_ping_interval)?;
-    Ok(run(prepare(&state, request, handle)?, 0)
+    Ok(run(prepare(&state, request, handle, None)?, 0)
         .await?
         .response(ping))
-}
-fn validate_native_request(request: &NativeRequest, config: &ServerConfig) -> Result<(), ApiError> {
-    super::completions::validate_request_with_prefill(
-        &request.sampling,
-        config,
-        request.prefill_only,
-    )?;
-    super::llama::validate_extensions(&request.sampling)
 }
 fn prepare(
     state: &AppState,
     request: NativeRequest,
     handle: Arc<ModelHandle>,
+    first: Option<&NativePlan>,
 ) -> Result<PreparedNative, ApiError> {
     let selected_default = request.sampling.startup_constraint.clone();
     let result = (|| {
-        super::llama::validate_slot_selection(&request.sampling, &handle)?;
-        let tokens = match &request.prompt {
-            MixedPrompt::Text(text) if request.suffix.is_some() => {
-                let fim = handle.fim_config.as_ref().ok_or_else(|| {
-                    ApiError::invalid_request(format!(
-                        "model '{}' declares no FIM tokens; select an infill-capable model",
-                        handle.id
-                    ))
-                })?;
-                let mut prompt = infill_context(&request, fim, &state.config)?;
-                let framed = fim.format_prompt(text, request.suffix.as_deref().unwrap_or_default());
-                prompt.try_reserve_exact(framed.len()).map_err(|error| {
-                    ApiError::invalid_request(format!(
-                        "allocate bounded FIM prompt: {error}; reduce input_extra/prefix/suffix"
-                    ))
-                })?;
-                prompt.push_str(&framed);
-                handle.tokenizer.encode(&prompt).map_err(|err| {
-                    ApiError::invalid_request(format!("infill tokenization failed: {err}"))
-                })?
+        let plan = match first {
+            None => {
+                NativePlan::prepare(&state.runtime.config, Arc::clone(&handle), request.input())?
             }
-            prompt => prompt.encode(
-                &handle.tokenizer,
-                nxrt_model_io::TokenizationOptions {
-                    add_special: true,
-                    parse_special: true,
-                },
-            )?,
+            Some(first) => first.prepare_sibling(&state.runtime.config, request.input())?,
         };
-        let prompt_tokens = tokens.len();
-        if tokens.is_empty() {
-            return Err(ApiError::invalid_request(
-                "prompt must encode to at least one token; send nonempty text or token ids",
-            ));
-        }
-        if request.prefill_only {
-            let mut prefill_options = super::completions::build_generate_options_with_tokenizer(
-                &request.sampling,
-                &handle.tokenizer,
-                1,
-            )
-            .map_err(|error| ApiError::invalid_request(error.to_string()))?;
-            crate::lora::apply_request(&request.sampling, &handle, &mut prefill_options, false)?;
-            if handle
-                .model_max_context
-                .is_some_and(|limit| prompt_tokens > limit)
-            {
-                return Err(ApiError::invalid_request(format!(
-                    "prefill prompt contains {prompt_tokens} tokens, exceeding model context {:?}; shorten the prompt",
-                    handle.model_max_context
-                )));
-            }
-            let cold_start = request
-                .sampling
-                .extensions
-                .get("cache_prompt")
-                .and_then(Value::as_bool)
-                == Some(false);
-            prefill_options.resolve_sampling_defaults(
-                handle.generation_defaults.as_ref(),
-                &super::completions::chat_sampling_overrides(&request.sampling),
-            );
-            prefill_options.cold_start = cold_start;
-            let metadata =
-                NativeFinalMetadata::new(&handle, &tokens, &prefill_options, &request, 0)?;
-            return Ok(PreparedNative {
-                metadata,
-                request,
-                operation: NativeOperation::Prefill(nxrt_engine::PrefillRequest {
-                    prompt: GeneratePrompt::TokenIds(tokens),
-                    max_context: handle.model_max_context,
-                    cold_start,
-                }),
-                handle,
-            });
-        }
-        let output_budget = super::completions::admit_output_budget(
-            &request.sampling,
-            prompt_tokens,
-            request
-                .sampling
-                .output_budget(state.config.max_output_tokens),
-            handle.model_max_context,
+        let metadata = NativeFinalMetadata::new(
+            &handle,
+            plan.tokens(),
+            plan.options(),
+            &request,
+            plan.output_budget(),
         )?;
-        let mut options = super::completions::build_generate_options_with_tokenizer(
-            &request.sampling,
-            &handle.tokenizer,
-            output_budget,
-        )
-        .map_err(|err| ApiError::invalid_request(format!("{err:#}")))?;
-        crate::lora::apply_request(&request.sampling, &handle, &mut options, false)?;
-        if request.probabilities.top > 0 {
-            options.top_logprobs = Some(
-                request
-                    .probabilities
-                    .top
-                    .min(handle.tokenizer.inner().get_vocab_size(true)),
-            );
-            options.logprob_source = if request.probabilities.post {
-                nxrt_engine::LogprobSource::Sampling
-            } else {
-                nxrt_engine::LogprobSource::Model
-            };
-        }
-        options.max_constraint_bytes = state.config.replay_buffer_bytes;
-        options.resolve_sampling_defaults(
-            handle.generation_defaults.as_ref(),
-            &super::completions::chat_sampling_overrides(&request.sampling),
-        );
-        options.max_context = handle.model_max_context;
-        crate::reasoning_request::ReasoningRequest::extract(&request.sampling)
-            .map(|controls| {
-                controls.with_defaults(
-                    &state.config.reasoning_defaults,
-                    crate::reasoning_request::DefaultsContext::Raw,
-                )
-            })
-            .and_then(|controls| {
-                controls.apply(
-                    &mut options,
-                    &handle.tokenizer,
-                    nxrt_engine::reasoning::BudgetContext::Raw,
-                )
-            })
-            .map_err(|error| {
-                ApiError::invalid_request(format!("invalid native reasoning controls: {error:#}"))
-            })?;
-        if options.constraint.is_some() || options.reasoning_budget.is_some() {
-            super::completions::validate_request_processors(
-                &options,
-                &handle.tokenizer,
-                super::completions::ProcessorValidation::DriverOwnedBeforeSse,
-            )
-            .map_err(|error| {
-                ApiError::invalid_request(format!(
-                    "invalid native completion constraint: {error:#}"
-                ))
-            })?;
-        }
-        let metadata =
-            NativeFinalMetadata::new(&handle, &tokens, &options, &request, output_budget)?;
-        let fim_config = request.suffix.as_ref().and(handle.fim_config.clone());
         Ok(PreparedNative {
             metadata,
             request,
             handle,
-            operation: NativeOperation::Generate {
-                tokens,
-                options: Box::new(options),
-                fim_config,
-            },
+            plan,
         })
     })();
     result.map_err(|error: ApiError| error.with_startup_constraint(selected_default.as_ref()))
@@ -760,28 +545,19 @@ async fn run(prepared: PreparedNative, index: usize) -> Result<NativeOutput, Api
     let PreparedNative {
         request,
         handle,
-        operation,
+        plan,
         mut metadata,
     } = prepared;
     let response_fields = Arc::clone(&request.response_fields);
-    let (tokens, options, fim_config) = match operation {
-        NativeOperation::Generate {
-            tokens,
-            options,
-            fim_config,
-        } => (tokens, *options, fim_config),
-        NativeOperation::Prefill(input) => {
-            let mut prefill = handle
-                .engine
-                .prefill_on(input, super::llama::selected_slot(&request.sampling)?)
-                .await
-                .map_err(map_generate_submit_error)?;
+    let minimum_indent = plan.options().minimum_indent;
+    let prompt_tokens = plan.tokens().len();
+    let probabilities = (!plan.is_prefill()).then(||ProbabilityOutput::new(request.probabilities, &handle.tokenizer)).transpose()?;
+    let generation = match plan.submit().await.map_err(map_generate_submit_error)? {
+        NativeSubmission::Generate(generation) => generation,
+        NativeSubmission::Prefill(mut prefill) => {
             metadata.slot = handle
                 .engine
-                .native_slots
-                .get(prefill.worker.index())
-                .and_then(Option::as_ref)
-                .map(|_| prefill.worker.index());
+                .slot_index(prefill.worker);
             super::completions::await_driver_admission(prefill.admission).await?;
             let return_progress = request
                 .sampling
@@ -849,43 +625,12 @@ async fn run(prepared: PreparedNative, index: usize) -> Result<NativeOutput, Api
             });
         }
     };
-    let minimum_indent = options.minimum_indent;
-    let probabilities = ProbabilityOutput::new(request.probabilities, &handle.tokenizer)?;
-    let prompt_tokens = tokens.len();
-    let generation = if let Some(fim_config) = fim_config {
-        handle
-            .engine
-            .generate_fim_on(
-                tokens,
-                fim_config,
-                options,
-                crate::driver::GenerationDelivery::from_stream(request.sampling.stream),
-                super::llama::selected_slot(&request.sampling)?,
-            )
-            .await
-    } else {
-        handle
-            .engine
-            .generate_on(
-                None,
-                GenerateRequest {
-                    prompt: GeneratePrompt::TokenIds(tokens),
-                    options,
-                },
-                nxrt_engine::ToolCallPolicy::Disabled,
-                None,
-                crate::driver::GenerationDelivery::from_stream(request.sampling.stream),
-                super::llama::selected_slot(&request.sampling)?,
-            )
-            .await
-    }
-    .map_err(map_generate_submit_error)?;
+    let probabilities = probabilities.ok_or_else(|| ApiError::internal(
+        "native generation was submitted without preparing its probability projection",
+    ))?;
     metadata.slot = handle
         .engine
-        .native_slots
-        .get(generation.worker.index())
-        .and_then(Option::as_ref)
-        .map(|_| generation.worker.index());
+        .slot_index(generation.worker);
     super::completions::await_driver_admission(generation.admission).await?;
     crate::metrics::add_prompt_tokens(prompt_tokens);
     let return_tokens = request.return_tokens;
@@ -1532,7 +1277,7 @@ mod json_schema_tests {
                     .unwrap()
                     .clone(),
                 false,
-                &crate::ServerConfig::default(),
+                &nxrt_serving::RuntimeConfig::default(),
                 None,
             )
             .unwrap();
@@ -1549,7 +1294,7 @@ mod json_schema_tests {
                 .unwrap()
                 .clone(),
             false,
-            &crate::ServerConfig::default(),
+            &nxrt_serving::RuntimeConfig::default(),
             None,
         )
         .unwrap();

@@ -834,6 +834,18 @@ pub struct EngineConfig {
     pub decode_backend: EngineDecodeBackend,
     /// Explicit authored model-package variant. Flat directories reject a selector.
     pub package_variant: Option<String>,
+    /// Optional mixed execution policy for an immutable Native host decoder.
+    #[cfg(feature = "native-backend")]
+    pub host_placement: Option<std::sync::Arc<dyn crate::native_decode::HostPlacement>>,
+    /// Optional Host prefill sibling for an immutable, fixed-state plugin decoder.
+    #[cfg(feature = "native-backend")]
+    pub host_prefill: Option<crate::native_decode::HostPrefill>,
+    /// Share forward pressure across owners that compete for the same devices.
+    #[cfg(feature = "native-backend")]
+    pub prefill_load: Option<std::sync::Arc<crate::native_decode::PrefillParticipant>>,
+    /// Optional layer partition competing with the whole fixed decoder.
+    #[cfg(feature = "native-backend")]
+    pub fixed_pipeline: Option<crate::engine::FixedPipeline>,
     /// Native decoder device override. `None` follows the execution provider in
     /// [`nxrt_ort::SessionOptions`], including `ONNX_GENAI_EP`.
     pub native_device: Option<crate::native_decode_device::NativeDecodeDevice>,
@@ -1126,6 +1138,14 @@ impl Default for EngineConfig {
             __test_hooks: EngineTestHooks::default(),
             decode_backend: EngineDecodeBackend::Native,
             package_variant: None,
+            #[cfg(feature = "native-backend")]
+            host_placement: None,
+            #[cfg(feature = "native-backend")]
+            host_prefill: None,
+            #[cfg(feature = "native-backend")]
+            prefill_load: None,
+            #[cfg(feature = "native-backend")]
+            fixed_pipeline: None,
             native_device: None,
             #[cfg(feature = "native-backend")]
             native_shared_kv_axes: None,

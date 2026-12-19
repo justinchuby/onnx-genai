@@ -1,0 +1,450 @@
+//! Per-session handoff from a global resident-weight planner. Selection is
+//! frozen before the first specialization so an executor never caches a
+//! transient placement while other models are still being admitted.
+use super::*;
+use nxrt_ir::NodeId;
+use std::{num::NonZeroUsize, sync::OnceLock};
+
+#[derive(Clone, Debug)]
+pub struct RegionEstimate {
+    pub node: NodeId,
+    pub weight_bytes: NonZeroUsize,
+    pub prefill_saved_us: f64,
+    pub decode_saved_us: f64,
+}
+
+/// Estimate for the same funded prefill regions at two tile widths.
+/// Excludes staging and host work, which are constant for this comparison.
+#[derive(Clone, Copy, Debug)]
+pub struct TileProposal {
+    pub tile_rows: NonZeroUsize,
+    pub baseline_compute_us: f64,
+    pub proposed_compute_us: f64,
+}
+
+impl TileProposal {
+    /// Validate the search limit before loading any weights.
+    pub fn validate_limit(max_rows: NonZeroUsize) -> Result<()> {
+        if max_rows.get() > i32::MAX as usize || !max_rows.get().is_multiple_of(TILE_GROUP) {
+            return Err(error(format!(
+                "invalid tile cap {max_rows}. Use a signed 32-bit multiple of {TILE_GROUP}"
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Within an interval of equal launch counts, minimize executed rows,
+/// breaking ties toward smaller surfaces. Widths are in aligned groups.
+fn best_width(groups: usize, first: usize, last: usize, full_tiles: usize) -> usize {
+    if first == last || full_tiles == 0 {
+        return first;
+    }
+    // The last dispatch can use any narrower procedure. Within each
+    // descending slot, aligned procedure widths are nondecreasing with
+    // the tile width (including the optional midpoint). For a given slot
+    // only the first tile that covers the tail can minimize total work.
+    let mut best = ((full_tiles + 1) * first, first);
+    for slot in 1..procedure_widths(last * TILE_GROUP, false).count() {
+        let covered = |width: usize| {
+            let tail = procedure_widths(width * TILE_GROUP, false)
+                .nth(slot)
+                .unwrap_or(0);
+            full_tiles * width + tail / TILE_GROUP
+        };
+        let (mut lo, mut hi) = (first, last);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if covered(mid) < groups {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        let total = covered(lo);
+        if total >= groups {
+            best = best.min((total, lo));
+            if total == groups {
+                break;
+            }
+        }
+    }
+    best.1
+}
+
+impl Profile {
+    /// Propose one aligned alternative for a prefill-only session. Re-run
+    /// admission and measure the result before changing the deployment.
+    pub fn suggest_prefill_tile(
+        self,
+        rows: NonZeroUsize,
+        max_rows: NonZeroUsize,
+        weight_bytes: impl IntoIterator<Item = NonZeroUsize>,
+    ) -> Result<Option<TileProposal>> {
+        self.validate()?;
+        let rows = rows.get();
+        TileProposal::validate_limit(max_rows)?;
+        if rows > i32::MAX as usize {
+            return Err(error(format!(
+                "invalid prefill rows {rows}. Use a signed 32-bit prompt length"
+            )));
+        }
+        if self.min_rows.get() == 1 || rows < self.min_rows.get() {
+            return Ok(None);
+        }
+        let (regions, bytes) = weight_bytes
+            .into_iter()
+            .fold((0usize, 0.), |(n, sum), b| (n + 1, sum + b.get() as f64));
+        if regions == 0 {
+            return Ok(None);
+        }
+        // Two FLOPs per parameter per row and two bytes per FP16 parameter.
+        let compute = |tile| {
+            self.dispatch_us * regions as f64 * rows.div_ceil(tile) as f64
+                + executed_rows(rows, tile, false) as f64 * bytes / (self.ane_gflops * 1000.)
+        };
+        let baseline_compute_us = compute(self.tile_rows.get());
+        let mut best = baseline_compute_us;
+        let mut proposal = None;
+        // Group widths by launch count to keep large caps sublinear.
+        let groups = rows.div_ceil(TILE_GROUP);
+        let cap = (max_rows.get() / TILE_GROUP).min(groups);
+        let mut width = 1;
+        while width <= cap {
+            let full_tiles = (groups - 1) / width;
+            let last = (groups - 1).checked_div(full_tiles).unwrap_or(cap).min(cap);
+            let tile = best_width(groups, width, last, full_tiles) * TILE_GROUP;
+            let cost = compute(tile);
+            if cost < best {
+                best = cost;
+                proposal = Some(TileProposal {
+                    tile_rows: NonZeroUsize::new(tile).unwrap(),
+                    baseline_compute_us,
+                    proposed_compute_us: cost,
+                });
+            }
+            width = last + 1;
+        }
+        Ok(proposal)
+    }
+}
+
+impl Region {
+    fn from_graph(g: &Graph, node: &Node, rows: usize) -> Option<Self> {
+        let depth = usize::try_from(node.attr("K")?.as_int()?).ok()?;
+        let mut shapes = vec![vec![rows, depth]];
+        // Preserve optional bias positions in interleaved multi-projections.
+        for slot in &node.inputs()[1..] {
+            shapes.push(
+                slot.and_then(|id| {
+                    g.initializer(id).map(|w| w.dims().to_vec()).or_else(|| {
+                        g.value(id)
+                            .shape()
+                            .iter()
+                            .map(|dim| dim.as_static())
+                            .collect::<Option<Vec<_>>>()
+                    })
+                })
+                .unwrap_or_default(),
+            );
+        }
+
+        Region::parse(node, &shapes)
+    }
+}
+
+impl Profile {
+    /// A full tile amortizes dispatch over the most useful rows and
+    /// incurs no padding. If it loses, shorter tails cannot recover.
+    pub(super) fn can_accelerate_group(self, g: &Graph, node: &Node) -> bool {
+        let Some(rows) = self
+            .min_rows
+            .get()
+            .max(2)
+            .checked_next_multiple_of(self.tile_rows.get())
+        else {
+            return false;
+        };
+        Region::from_graph(g, node, rows).is_some_and(|r| self.select(&r))
+    }
+
+    /// Keep accelerated projections visible when a larger host fusion would
+    /// hide them. Mixed decode sessions retain the host's one-row fusions.
+    pub(super) fn prefill_boundary(self) -> Option<nxrt_ir::graph_rewrite::FusionBoundary> {
+        if !self.linear_prefill || self.min_rows.get() == 1 {
+            return None;
+        }
+        Some(Arc::new(move |graph, source, replacement| {
+            packed::candidate(graph, source)
+                && self.can_accelerate_group(graph, source)
+                && !self.candidate(graph, replacement)
+        }))
+    }
+
+    /// Estimate independent, immutable regions from the actual optimized graph.
+    /// The request supplies the concrete row count for a single prefill.
+    pub fn estimate_regions(self, g: &Graph, rows: NonZeroUsize) -> Result<Vec<RegionEstimate>> {
+        self.validate()?;
+        let mut regions = Vec::new();
+        for (id, node) in g.nodes().iter() {
+            if !self.candidate(g, node) {
+                continue;
+            }
+            let Some(mut region) = Region::from_graph(g, node, rows.get()) else {
+                continue;
+            };
+            let prefill_saved_us = self.savings_us(&region);
+            region.rows = 1;
+            let decode_saved_us = self.savings_us(&region);
+            if prefill_saved_us > 0. || decode_saved_us > 0. {
+                let weight_bytes = NonZeroUsize::new(region.parameters() * 2)
+                    .ok_or_else(|| error("empty projection region in residency plan"))?;
+                regions.push(RegionEstimate {
+                    node: id,
+                    weight_bytes,
+                    prefill_saved_us,
+                    decode_saved_us,
+                });
+            }
+        }
+        regions.sort_by_key(|r| r.node.0);
+        Ok(regions)
+    }
+}
+
+/// Supply a fresh handle to one provider. The caller decides which offers
+/// to accept after model optimization, before requesting the first forward.
+#[derive(Default)]
+pub struct Admission {
+    selected: OnceLock<HashMap<NodeId, Slot>>,
+}
+struct Slot {
+    bytes: usize,
+    binding: OnceLock<BankKey>,
+}
+impl Admission {
+    pub fn commit<'a>(&self, selected: impl IntoIterator<Item = &'a RegionEstimate>) -> Result<()> {
+        let mut slots = HashMap::new();
+        for region in selected {
+            if slots
+                .insert(
+                    region.node,
+                    Slot {
+                        bytes: region.weight_bytes.get(),
+                        binding: OnceLock::new(),
+                    },
+                )
+                .is_some()
+            {
+                return Err(error(format!(
+                    "duplicate ANE placement for {:?}; submit each region once",
+                    region.node
+                )));
+            }
+        }
+        self.selected.set(slots).map_err(|_| {
+            error("ANE placement is already committed; open another session to change it")
+        })
+    }
+    /// Check that every scheduled region was bound to its weights. Use after
+    /// the representative prefill and decode workload has run successfully.
+    pub fn verify_bindings(&self) -> Result<()> {
+        let slots = self
+            .selected
+            .get()
+            .ok_or_else(|| error("cannot verify uncommitted ANE placement"))?;
+        for (node, slot) in slots {
+            if slot.binding.get().is_none() {
+                return Err(error(format!(
+                    "scheduled ANE node {node:?} was never bound; verify the graph, phase lengths and selection profile"
+                )));
+            }
+        }
+        Ok(())
+    }
+    pub(super) fn permits(&self, node: NodeId, bytes: usize, key: &BankKey) -> Result<bool> {
+        let slots = self.selected.get().ok_or_else(|| {
+            error("ANE placement is pending; commit the selected regions before forwarding")
+        })?;
+        let Some(slot) = slots.get(&node) else {
+            return Ok(false);
+        };
+        if slot.bytes != bytes || slot.binding.get_or_init(|| key.clone()) != key {
+            return Err(error(format!(
+                "ANE placement for {node:?} no longer matches its immutable bank; replan for this graph"
+            )));
+        }
+        Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn tile_proposals_trade_dispatches_against_padded_rows() -> Result<()> {
+        let nz = |n| NonZeroUsize::new(n).unwrap();
+        let mut p = super::super::tests::profile();
+        assert!(
+            p.suggest_prefill_tile(nz(449), nz(256), [nz(100)])?
+                .is_none()
+        );
+        p.min_rows = nz(2);
+        let suggest = |bytes| p.suggest_prefill_tile(nz(449), nz(256), [nz(bytes)]);
+        // 160 runs 480 rows in three launches, 256 runs 512 in two.
+        assert_eq!(suggest(100_000_000)?.unwrap().tile_rows, nz(160));
+        assert_eq!(suggest(1_000_000)?.unwrap().tile_rows, nz(256));
+        assert!(p.suggest_prefill_tile(nz(449), nz(256), [])?.is_none());
+        assert!(
+            p.suggest_prefill_tile(nz(84), nz(256), [nz(100)])?
+                .is_none()
+        );
+        assert!(p.suggest_prefill_tile(nz(84), nz(255), [nz(100)]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn wider_tile_can_save_a_padded_tail_at_the_same_launch_count() -> Result<()> {
+        let nz = |n| NonZeroUsize::new(n).unwrap();
+        let mut p = super::super::tests::profile();
+        p.min_rows = nz(2);
+        p.tile_rows = nz(256);
+        for rows in [449, 480] {
+            let proposal = p.suggest_prefill_tile(nz(rows), nz(288), [nz(100_000_000)])?;
+            let proposal = proposal.unwrap();
+            assert_eq!(proposal.tile_rows, nz(288));
+            assert!(proposal.proposed_compute_us < proposal.baseline_compute_us);
+            assert_eq!(executed_rows(rows, 256, false), 512);
+            assert_eq!(executed_rows(rows, 288, false), 480);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn quotient_search_matches_exhaustive_procedure_selection() {
+        for groups in 1..=256 {
+            let rows = (groups - 1) * TILE_GROUP + 1;
+            let mut first = 1;
+            let mut expected = (usize::MAX, first);
+            for last in 1..=groups {
+                let full_tiles = (groups - 1) / last;
+                if (groups - 1) / first != full_tiles {
+                    first = last;
+                    expected = (usize::MAX, first);
+                }
+                expected = expected.min((executed_rows(rows, last * TILE_GROUP, false), last));
+                assert_eq!(
+                    best_width(groups, first, last, full_tiles),
+                    expected.1,
+                    "groups={groups}, interval={first}..={last}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn linear_offers_require_an_immutable_supported_bank_and_profitable_prefill() -> Result<()> {
+        let mut g = Graph::new();
+        g.set_opset_import(nxrt_ir::RUNTIME_DOMAIN, 1);
+        let x = g.create_named_value("x", DataType::Float32, nxrt_ir::static_shape([128, 1024]));
+        let w = g.create_named_value("w", DataType::Uint8, nxrt_ir::static_shape([1024, 32, 18]));
+        let y = g.create_named_value("y", DataType::Float32, nxrt_ir::static_shape([128, 1024]));
+        let mut op = Node::new(
+            NodeId(0),
+            "BlockQuantizedMatMul",
+            vec![Some(x), Some(w)],
+            vec![y],
+        )
+        .with_domain(nxrt_ir::RUNTIME_DOMAIN);
+        op.attributes.insert("K".into(), Attribute::Int(1024));
+        op.attributes.insert("N".into(), Attribute::Int(1024));
+        op.attributes
+            .insert("format".into(), Attribute::String(b"gguf:q4_0".to_vec()));
+        let id = g.insert_node(op);
+        let base = super::super::tests::profile();
+        let mut p = Profile {
+            linear_prefill: true,
+            ..base
+        };
+        let rows = NonZeroUsize::new(128).unwrap();
+        assert!(p.estimate_regions(&g, rows)?.is_empty());
+        g.set_initializer(
+            w,
+            nxrt_ir::WeightRef::Inline(Arc::new(nxrt_ir::TensorData {
+                name: None,
+                dtype: DataType::Uint8,
+                dims: vec![1024, 32, 18],
+                data: vec![0; 1024 * 32 * 18].into(),
+                strings: Default::default(),
+            })),
+        );
+        assert!(p.prefill_boundary().is_none());
+        let mut prefill = Profile {
+            min_rows: NonZeroUsize::new(2).unwrap(),
+            ..p
+        };
+        let fused = Node::new(NodeId(0), "OpaqueFusion", vec![Some(x)], vec![y]);
+        let keep = prefill.prefill_boundary().unwrap();
+        assert!(keep(&g, g.node(id), &fused));
+        assert!(!keep(&g, g.node(id), g.node(id)));
+        prefill.max_program_bytes = 1;
+        assert!(!prefill.prefill_boundary().unwrap()(&g, g.node(id), &fused));
+        prefill.linear_prefill = false;
+        assert!(prefill.prefill_boundary().is_none());
+        let mut peer = PackedTarget {
+            provider: Arc::new(nxrt_ep_cpu::CpuExecutionProvider::new().unwrap()),
+            host_gb_s: 40.,
+            device_gb_s: 200.,
+            dispatch_us: 200.,
+            staging_gb_s: 20.,
+        };
+        assert!(!peer.preserve_boundary(&g, g.node(id)));
+        peer.dispatch_us = 1.;
+        assert!(peer.preserve_boundary(&g, g.node(id)));
+        assert!(base.estimate_regions(&g, rows)?.is_empty());
+        assert!(p.estimate_regions(&g, NonZeroUsize::MIN)?.is_empty());
+        assert!(
+            p.estimate_regions(&g, NonZeroUsize::new(2).unwrap())?
+                .is_empty()
+        );
+        let offers = p.estimate_regions(&g, rows)?;
+        assert_eq!(offers.len(), 1);
+        assert_eq!(offers[0].node, id);
+        assert_eq!(offers[0].weight_bytes.get(), 2 * 1024 * 1024);
+        assert!(offers[0].prefill_saved_us > 0.);
+        assert_eq!(offers[0].decode_saved_us, 0.);
+        p.max_program_bytes = offers[0].weight_bytes.get() - 1;
+        assert!(p.estimate_regions(&g, rows)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn admission_is_one_shot_and_cannot_fund_another_mapping() {
+        let handle = Admission::default();
+        let offer = RegionEstimate {
+            node: NodeId(2),
+            weight_bytes: NonZeroUsize::new(32).unwrap(),
+            prefill_saved_us: 1.,
+            decode_saved_us: 1.,
+        };
+        let mut key = BankKey {
+            banks: Box::new([(1, 16); 3]),
+            op: Operation::SwiGlu {
+                hidden: 3,
+                formats: [Format::Q4_0; 3],
+            },
+            dimensions: [2, 4],
+        };
+        assert!(handle.permits(offer.node, 32, &key).is_err());
+        assert!(handle.commit([&offer, &offer]).is_err());
+        handle.commit([&offer]).unwrap();
+        assert!(handle.verify_bindings().is_err());
+        assert!(handle.commit([]).is_err());
+        assert!(!handle.permits(NodeId(0), 32, &key).unwrap());
+        assert!(handle.permits(offer.node, 64, &key).is_err());
+        assert!(handle.permits(offer.node, 32, &key).unwrap());
+        handle.verify_bindings().unwrap();
+        key.banks[0].0 = 7;
+        assert!(handle.permits(offer.node, 32, &key).is_err());
+    }
+}

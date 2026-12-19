@@ -9,7 +9,7 @@ use crate::{
     MobiusError, Result,
     builder::Limits,
     component::{LinearWeights, TensorBinding},
-    gguf::{mmproj::SUPPORTED_VISION_PROJECTORS, package_functions},
+    gguf::{mmproj::ProjectorRole, package_functions},
     models::clip::{
         self, AttentionWeights, ClassTokenPlacement, ClipDefinition, FfnWeights, LayerWeights,
         NormKind, NormWeights, PositionEmbeddingKind, ResamplerWeights, VisionProjector,
@@ -18,7 +18,7 @@ use crate::{
     nn::Activation,
 };
 use nxrt_loader::{GgufIndex, GgufMetadataValue as M};
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, num::NonZeroUsize};
 
 #[derive(Clone, Copy, Debug)]
 pub struct BuildOptions {
@@ -68,11 +68,79 @@ pub struct ResolvedVision {
     pub module: clip::ClipModel,
     pub image: ImageContract,
     pub projector_type: String,
+    /// Longest-edge, OpenCV float bicubic preprocessing, when declared by the source.
+    pub unpadded: Option<UnpaddedImageContract>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct UnpaddedImageContract {
+    pub max_edge: u32,
+    pub patch_size: usize,
+    pub merge_size: usize,
+    pub row_break: bool,
+    pub end_marker: Option<&'static str>,
 }
 
 pub struct BuiltVision {
     pub model: clip::BuiltClip,
     pub image: ImageContract,
+    pub unpadded: Option<UnpaddedImageContract>,
+}
+
+/// Opt-in windowed projector source and its no-padding pixel-area contract.
+/// Resolving the source does not expose a graph or enable serving admission.
+pub struct ResolvedWindowedVision {
+    module: clip::ClipModel,
+    limits: Limits,
+    window_pixels: usize,
+    full_every: NonZeroUsize,
+    patch_size: usize,
+    pixel_area: (usize, usize),
+    pub interpolation: ImageInterpolation,
+    pub mean: [f32; 3],
+    pub std: [f32; 3],
+}
+
+impl ResolvedWindowedVision {
+    pub fn patch_size(&self) -> usize {
+        self.patch_size
+    }
+
+    pub fn spatial_merge(&self) -> usize {
+        2
+    }
+
+    /// Inclusive pixel area bounds for the header-derived resize plan.
+    pub fn pixel_area(&self) -> (usize, usize) {
+        self.pixel_area
+    }
+
+    /// Compile for the plan's exact `(width, height)` before decoding pixels.
+    /// The graph's input is fixed Float32 `[1, 3, height, width]`; reuse the
+    /// compiled session only for this rectangle. No specializations are cached.
+    pub fn build_for_pixels(&self, pixels: (usize, usize)) -> Result<clip::BuiltClip> {
+        let module = self.module.clone().with_windowed_geometry(
+            pixels,
+            self.window_pixels,
+            self.full_every,
+        )?;
+        let (width, height) = pixels;
+        let (min, max) = self.pixel_area;
+        if width
+            .checked_mul(height)
+            .is_none_or(|area| !(min..=max).contains(&area))
+        {
+            return Err(bad(
+                "clip.vision.image_min_pixels / clip.vision.image_max_pixels",
+                &format!(
+                    "image {width}x{height} is outside the declared pixel area {min}..={max}; resize within the projector contract"
+                ),
+            ));
+        }
+        let mut built = VisionTask::default().build(&module, self.limits)?;
+        package_functions::package_gguf_functions(&mut built.artifact.graph)?;
+        Ok(built)
+    }
 }
 
 fn bad(field: &str, detail: &str) -> MobiusError {
@@ -210,30 +278,6 @@ fn tensor_shape<'a>(t: &'a BTreeMap<String, TensorBinding>, key: &str) -> Result
         .ok_or_else(|| bad(key, "required source tensor missing"))
 }
 
-fn resolve_projector_type(i: &GgufIndex<'_>) -> Result<String> {
-    let canonical = i.metadata.get("clip.vision.projector_type");
-    let legacy = i.metadata.get("clip.projector_type");
-    let selected = canonical.or(legacy).ok_or_else(|| {
-        bad(
-            "clip.vision.projector_type",
-            "required explicit vision projector_type selector missing",
-        )
-    })?;
-    let M::String(name) = selected else {
-        return Err(bad(
-            "clip.vision.projector_type",
-            "expected string projector_type",
-        ));
-    };
-    if !SUPPORTED_VISION_PROJECTORS.contains(name) {
-        return Err(bad(
-            "clip.vision.projector_type",
-            &format!("unsupported vision projector_type '{name}'"),
-        ));
-    }
-    Ok((*name).to_string())
-}
-
 fn default_norm_kind(proj_type: &str, hidden: usize, count: usize) -> NormKind {
     match proj_type {
         "qwen2.5vl_merger" | "pixtral" | "gemma4v" | "gemma4uv" | "lfm3vl" | "glm5v"
@@ -246,6 +290,7 @@ fn default_norm_kind(proj_type: &str, hidden: usize, count: usize) -> NormKind {
 fn resolve_rotary(i: &GgufIndex<'_>, proj_type: &str, head_dim: usize) -> Result<VisionRotary> {
     let theta = opt_number(i, "clip.vision.rope.freq_base")?
         .or(opt_number(i, "clip.vision.rope_theta")?)
+        .or(opt_number(i, "clip.rope.freq_base")?)
         .unwrap_or(10_000.0);
     if !head_dim.is_multiple_of(4) {
         return Ok(VisionRotary::None);
@@ -260,16 +305,19 @@ fn resolve_rotary(i: &GgufIndex<'_>, proj_type: &str, head_dim: usize) -> Result
             theta,
             neox: false,
             swap_hw: false,
+            interleave_freq: true,
         }),
         "llama4" => Ok(VisionRotary::Rope2D {
             theta,
             neox: false,
             swap_hw: true,
+            interleave_freq: false,
         }),
         "gemma4v" | "gemma4uv" => Ok(VisionRotary::Rope2D {
             theta,
             neox: true,
             swap_hw: true,
+            interleave_freq: false,
         }),
         _ => Ok(VisionRotary::None),
     }
@@ -523,6 +571,14 @@ fn infer_spatial_merge(declared: usize, trunk_width: usize, proj_in: usize) -> u
 }
 
 pub fn resolve(i: &GgufIndex<'_>, options: BuildOptions) -> Result<ResolvedVision> {
+    resolve_vision(i, options, false)
+}
+
+fn resolve_vision(
+    i: &GgufIndex<'_>,
+    options: BuildOptions,
+    windowed: bool,
+) -> Result<ResolvedVision> {
     if !matches!(
         i.metadata.get("general.architecture"),
         Some(M::String("clip"))
@@ -549,7 +605,7 @@ pub fn resolve(i: &GgufIndex<'_>, options: BuildOptions) -> Result<ResolvedVisio
         ));
     }
 
-    let proj_type = resolve_projector_type(i)?;
+    let proj_type = ProjectorRole::Vision.require(i)?.to_owned();
     let gelu = boolean(i, "clip.use_gelu", false)? || boolean(i, "clip.vision.use_gelu", false)?;
     let silu = boolean(i, "clip.use_silu", false)? || boolean(i, "clip.vision.use_silu", false)?;
     if gelu && silu {
@@ -810,6 +866,28 @@ pub fn resolve(i: &GgufIndex<'_>, options: BuildOptions) -> Result<ResolvedVisio
     };
     let trunk_width = hidden * tap_mult;
     let projector = resolve_projector(i, &proj_type, &tensors, trunk_width, default_norm)?;
+    let unpadded = match (i.metadata.get("clip.vision.image_resize_algo"), &projector) {
+        (
+            Some(M::String("bicubic_opencv")),
+            VisionProjector::PatchMergerMlp { spatial_merge, .. },
+        ) => {
+            let max_edge =
+                opt_size(i, "clip.vision.preproc_image_size")?.unwrap_or(image.image_size);
+            Some(UnpaddedImageContract {
+                max_edge: u32::try_from(max_edge).map_err(|_| {
+                    bad(
+                        "clip.vision.preproc_image_size",
+                        "longest edge exceeds uint32",
+                    )
+                })?,
+                patch_size: image.patch_size,
+                merge_size: (*spatial_merge).max(1),
+                row_break: tensors.contains_key("v.token_embd.img_break"),
+                end_marker: (proj_type == "pixtral").then_some("[IMG_END]"),
+            })
+        }
+        _ => None,
+    };
     // The legacy separate-projector container records CLIP's own projection
     // dimension here, not the output width of the decoder-side projector.
     let declared_projection = opt_size(i, "clip.vision.projection_dim")?
@@ -826,9 +904,9 @@ pub fn resolve(i: &GgufIndex<'_>, options: BuildOptions) -> Result<ResolvedVisio
         None
     };
 
-    // Fail closed when windowed vision attention is declared (e.g. Qwen2.5-VL n_wa_pattern > 0)
-    // rather than silently substituting global attention over unpermuted patches.
-    if let Some(wa) = opt_size(i, "clip.vision.n_wa_pattern")?
+    // The ordinary API never replaces declared window attention with global attention.
+    if !windowed
+        && let Some(wa) = opt_size(i, "clip.vision.n_wa_pattern")?
         && wa > 0
     {
         return Err(bad(
@@ -845,6 +923,9 @@ pub fn resolve(i: &GgufIndex<'_>, options: BuildOptions) -> Result<ResolvedVisio
         allowed_extra_prefixes.push("mm.a.".to_string());
     }
 
+    let row_break = tensors
+        .contains_key("v.token_embd.img_break")
+        .then(|| "v.token_embd.img_break".to_string());
     let definition = ClipDefinition {
         image_size: image.image_size,
         patch_size: image.patch_size,
@@ -870,6 +951,7 @@ pub fn resolve(i: &GgufIndex<'_>, options: BuildOptions) -> Result<ResolvedVisio
         declared_projection,
         tensors,
         allowed_extra_prefixes,
+        row_break,
     };
 
     Ok(ResolvedVision {
@@ -880,6 +962,99 @@ pub fn resolve(i: &GgufIndex<'_>, options: BuildOptions) -> Result<ResolvedVisio
         )?)?,
         image,
         projector_type: proj_type,
+        unpadded,
+    })
+}
+
+/// Resolve the Qwen2.5 projector for explicit, checked rectangle specialization.
+/// `planner_max_pixels` is the hard ceiling of the caller's image planner
+/// (for example `nxrt_preprocess::image::MAX_IMAGE_PIXELS`).
+pub fn resolve_windowed(
+    i: &GgufIndex<'_>,
+    options: BuildOptions,
+    planner_max_pixels: usize,
+) -> Result<ResolvedWindowedVision> {
+    if ProjectorRole::Vision.require(i)? != "qwen2.5vl_merger" {
+        return Err(bad(
+            "clip.vision.projector_type",
+            "windowed task requires the Qwen2.5 spatial merger",
+        ));
+    }
+    let full_every = opt_size(i, "clip.vision.n_wa_pattern")?
+        .and_then(NonZeroUsize::new)
+        .ok_or_else(|| {
+            bad(
+                "clip.vision.n_wa_pattern",
+                "periodic window schedule must be positive",
+            )
+        })?;
+    let window = opt_size(i, "clip.vision.window_size")?.unwrap_or(112);
+    let resolved = resolve_vision(i, options, true)?;
+    if resolved.module.mlp_spatial_merge() != Some(2) {
+        return Err(bad(
+            "clip.vision.spatial_merge_size",
+            "Qwen2.5 windowed vision requires the source's 2x2 spatial merger",
+        ));
+    }
+    let patch_size = resolved.image.patch_size;
+    let alignment = patch_size
+        .checked_mul(2)
+        .ok_or_else(|| bad("clip.vision.patch_size", "merged pixel edge overflows"))?;
+    let area = alignment
+        .checked_mul(alignment)
+        .ok_or_else(|| bad("clip.vision.patch_size", "merged pixel area overflows"))?;
+    let default_area = |rows| {
+        area.checked_mul(rows).ok_or_else(|| {
+            bad(
+                "clip.vision.patch_size",
+                "aligned image area budget overflows",
+            )
+        })
+    };
+    let supported_max = default_area(46 * 46)?;
+    let declared_max = opt_size(i, "clip.vision.image_max_pixels")?.unwrap_or(supported_max);
+    let max = declared_max.min(planner_max_pixels);
+    let min = opt_size(i, "clip.vision.image_min_pixels")?.unwrap_or(default_area(8)?);
+    let min_groups = min.div_ceil(area);
+    if min == 0 || min > max || min_groups > max / area || declared_max > supported_max {
+        return Err(bad(
+            "clip.vision.image_min_pixels / clip.vision.image_max_pixels",
+            &format!(
+                "declared pixel area {min}..={declared_max} must stay within the supported {supported_max}-pixel maximum, and its intersection with the {planner_max_pixels}-pixel planner ceiling must contain a complete {area}-pixel spatial group; correct the declared range or use a compatible planner"
+            ),
+        ));
+    }
+    // The score bound depends only on the patch count. Construct no graph
+    // until the caller supplies the actual rectangle.
+    let min_width = alignment.checked_mul(min_groups).ok_or_else(|| {
+        bad(
+            "clip.vision.image_min_pixels",
+            "minimum aligned pixel extent overflows",
+        )
+    })?;
+    resolved
+        .module
+        .clone()
+        .with_windowed_geometry((min_width, alignment), window, full_every)
+        .map_err(|error| {
+            bad(
+                "clip.vision.image_min_pixels / clip.vision.window_size",
+                &format!("no windowed graph fits minimum area {min} with window {window}: {error}"),
+            )
+        })?;
+    Ok(ResolvedWindowedVision {
+        module: resolved.module,
+        limits: Limits {
+            max_nodes: options.max_nodes,
+            max_inline_bytes: options.max_inline_bytes,
+        },
+        window_pixels: window,
+        full_every,
+        patch_size,
+        pixel_area: (min, max),
+        interpolation: resolved.image.interpolation,
+        mean: resolved.image.mean,
+        std: resolved.image.std,
     })
 }
 
@@ -895,8 +1070,39 @@ pub fn build_with_batch(
     dynamic_batch: bool,
 ) -> Result<BuiltVision> {
     let resolved = resolve(i, options)?;
+    let model = if resolved.unpadded.is_some() {
+        if dynamic_batch {
+            return Err(bad(
+                "clip.vision.image_resize_algo",
+                "unpadded image grids require a batch-one input",
+            ));
+        }
+        let mut model = VisionTask::default().build_unpadded(
+            &resolved.module,
+            Limits {
+                max_nodes: options.max_nodes,
+                max_inline_bytes: options.max_inline_bytes,
+            },
+        )?;
+        package_functions::package_gguf_functions(&mut model.artifact.graph)?;
+        model
+    } else {
+        build_task(&resolved.module, options, dynamic_batch)?
+    };
+    Ok(BuiltVision {
+        model,
+        image: resolved.image,
+        unpadded: resolved.unpadded,
+    })
+}
+
+fn build_task(
+    module: &clip::ClipModel,
+    options: BuildOptions,
+    dynamic_batch: bool,
+) -> Result<clip::BuiltClip> {
     let mut model = VisionTask::default().build_with_batch(
-        &resolved.module,
+        module,
         Limits {
             max_nodes: options.max_nodes,
             max_inline_bytes: options.max_inline_bytes,
@@ -904,8 +1110,5 @@ pub fn build_with_batch(
         dynamic_batch,
     )?;
     package_functions::package_gguf_functions(&mut model.artifact.graph)?;
-    Ok(BuiltVision {
-        model,
-        image: resolved.image,
-    })
+    Ok(model)
 }

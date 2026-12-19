@@ -14,7 +14,7 @@ use super::block_quantized_matmul::BlockFormat;
 use crate::error::driver_err;
 use crate::runtime::CudaRuntime;
 
-const MODULE: &str = "q8_projection_v3";
+const MODULE: &str = "q8_projection_v5";
 const SOURCE: &str = include_str!("q8_projection.cu");
 const PLANE_ALIGN: usize = 256;
 const WARPS_PER_CTA: u32 = 4;
@@ -165,6 +165,18 @@ impl Q8Format {
         self.arithmetic() == ActivationArithmetic::Q8K || blocks.is_multiple_of(2)
     }
 
+    /// Block-task row entry (`q8t_project_*`) with the argument list of
+    /// [`Self::project_entry`]; it needs a 4-byte aligned bank. Q8_0 keeps the
+    /// warp-per-feature kernel, which already streams its 34-byte blocks at
+    /// full bandwidth.
+    fn task_entry(self) -> Option<&'static str> {
+        match self {
+            Self::Q4_0 => Some("q8t_project_q4_0"),
+            Self::Q5_0 => Some("q8t_project_q5_0"),
+            _ => None,
+        }
+    }
+
     /// Expert-grouped tensor-core entry; every format shares one argument
     /// list (`bsums` is unused by the q8_0 family).
     fn grouped_entry(self) -> &'static str {
@@ -175,6 +187,18 @@ impl Q8Format {
             Self::Q8_0 => "q8_0_grouped_q8_0",
             Self::Q4_0 => "q8_0_grouped_q4_0",
             Self::Q5_0 => "q8_0_grouped_q5_0",
+        }
+    }
+
+    /// Pipelined expert-grouped entry with the argument list of
+    /// [`Self::grouped_entry`] and 64-route tiles; it needs a bank aligned to
+    /// [`Self::pipelined_alignment`].
+    fn pipelined_grouped_entry(self) -> Option<&'static str> {
+        match self {
+            Self::Q4K => Some("q8g_grouped_q4_k"),
+            Self::Q5K => Some("q8g_grouped_q5_k"),
+            Self::Q6K => Some("q8g_grouped_q6_k"),
+            Self::Q8_0 | Self::Q4_0 | Self::Q5_0 => None,
         }
     }
 
@@ -213,6 +237,11 @@ const MMA_TILE_COLS: usize = 64;
 const PIPELINED_TILE_COLS: usize = 128;
 const PIPELINED_THREADS: u32 = 256;
 const PIPELINED_PITCH: usize = 144;
+/// Block-task row kernels (`Q8T_ROWS` in `q8_projection.cu`): output features
+/// per CTA, threads, and the shared-memory budget for their per-block results.
+const TASK_ROWS: usize = 16;
+const TASK_THREADS: u32 = 256;
+const TASK_SHARED_BYTES: usize = 48 << 10;
 const MAX_GRID_Y: usize = 65_535;
 
 #[cfg(test)]
@@ -686,8 +715,45 @@ fn launch_grouped(
         .map_err(|error| driver_err(&format!("launch {scatter_entry}"), error))?;
 
     let entry = p.format.grouped_entry();
-    let project = runtime.nvrtc_function(MODULE, SOURCE, entry)?;
-    let grid_x = u32::try_from(p.n.div_ceil(MMA_TILE_COLS)).map_err(|_| {
+    // Pipelined 64-route tiles when the bank is aligned for their weight
+    // loads and the device grants their shared memory; otherwise the legacy
+    // tensor-core tiles.
+    let pipelined = p.format.pipelined_grouped_entry().filter(|_| {
+        #[cfg(test)]
+        if FORCE_TILE_MI.with(std::cell::Cell::get) == Some(0) {
+            return false;
+        }
+        p.packed
+            .is_multiple_of(p.format.pipelined_alignment() as u64)
+    });
+    let mut chosen = None;
+    if let Some(entry) = pipelined {
+        let function = runtime.nvrtc_function(MODULE, SOURCE, entry)?;
+        let bytes = ((2 * GEMM_TILE_ROWS + PIPELINED_TILE_COLS) * PIPELINED_PITCH) as u32;
+        if runtime
+            .configure_dynamic_shared_memory(&function, bytes)
+            .is_ok()
+        {
+            chosen = Some((entry, function, bytes));
+        }
+    }
+    let (entry, project, tile_cols, threads, shared_mem_bytes) = match chosen {
+        Some((entry, function, bytes)) => (
+            entry,
+            function,
+            PIPELINED_TILE_COLS,
+            PIPELINED_THREADS,
+            bytes,
+        ),
+        None => (
+            entry,
+            runtime.nvrtc_function(MODULE, SOURCE, entry)?,
+            MMA_TILE_COLS,
+            GEMM_THREADS,
+            0,
+        ),
+    };
+    let grid_x = u32::try_from(p.n.div_ceil(tile_cols)).map_err(|_| {
         EpError::KernelFailed(format!(
             "integer activation grouped projection N={} exceeds CUDA gridDim.x; split the projection",
             p.n
@@ -716,11 +782,13 @@ fn launch_grouped(
     unsafe {
         builder.launch(LaunchConfig {
             grid_dim: (grid_x, grid_y, 1),
-            block_dim: (GEMM_THREADS, 1, 1),
-            shared_mem_bytes: 0,
+            block_dim: (threads, 1, 1),
+            shared_mem_bytes,
         })
     }
     .map_err(|error| driver_err(&format!("launch {entry}"), error))?;
+    #[cfg(test)]
+    LAST_ENTRY.with(|last| last.set(Some(entry)));
     Ok(())
 }
 
@@ -788,11 +856,22 @@ pub(super) fn launch(runtime: &CudaRuntime, p: &Q8Projection) -> Result<()> {
     }
     let mut shared_mem_bytes = 0u32;
     let mut pipelined = None;
+    // Single-row Q4_0/Q5_0 projections over a 4-byte aligned bank use the
+    // block-task kernel when its per-CTA results fit shared memory.
+    let task = (!tiled)
+        .then(|| p.format.task_entry())
+        .flatten()
+        .filter(|_| p.packed.is_multiple_of(4) && blocks * TASK_ROWS * 4 <= TASK_SHARED_BYTES);
     let (entry, project) = match chosen {
         Some((mi, entry, function, bytes)) => {
             shared_mem_bytes = bytes;
             pipelined = Some(mi);
             (entry, function)
+        }
+        None if task.is_some() => {
+            let entry = task.expect("checked task entry");
+            shared_mem_bytes = (blocks * TASK_ROWS * 4) as u32;
+            (entry, runtime.nvrtc_function(MODULE, SOURCE, entry)?)
         }
         None => {
             let entry = match (tiled, p.tensor_cores) {
@@ -828,6 +907,15 @@ pub(super) fn launch(runtime: &CudaRuntime, p: &Q8Projection) -> Result<()> {
         let grid_y =
             u32::try_from(p.rows.div_ceil(GEMM_TILE_ROWS)).expect("checked grid_y fits u32");
         ((grid_x, grid_y, 1), GEMM_THREADS)
+    } else if task.is_some() {
+        let grid_x = u32::try_from(p.n.div_ceil(TASK_ROWS)).map_err(|_| {
+            EpError::KernelFailed(format!(
+                "integer activation projection N={} exceeds CUDA gridDim.x; split the projection",
+                p.n
+            ))
+        })?;
+        let grid_y = u32::try_from(p.rows.min(MAX_GRID_Y)).expect("clamped grid_y fits u32");
+        ((grid_x, grid_y, 1), TASK_THREADS)
     } else {
         let grid_x = u32::try_from(p.n.div_ceil(WARPS_PER_CTA as usize)).map_err(|_| {
             EpError::KernelFailed(format!(
@@ -1050,6 +1138,28 @@ mod tests {
             };
             let dp4a_tiles = run(rows, 0, false);
             let rows_kernel: Vec<u8> = (0..rows).flat_map(|row| run(1, row, false)).collect();
+            let row_entry = LAST_ENTRY.with(std::cell::Cell::get);
+            assert_eq!(
+                row_entry,
+                Some(format.task_entry().unwrap_or(format.project_entry())),
+                "{format:?} single-row entry"
+            );
+            // A 2-byte aligned bank keeps the warp-per-feature row kernel
+            // (Q4_K/Q5_K row kernels need 16-byte banks and refuse it).
+            if format.weight_alignment(false) <= 2 {
+                let rows_unaligned: Vec<u8> = (0..rows)
+                    .flat_map(|row| run_with(1, row, false, shifted_ptr + 2))
+                    .collect();
+                assert_eq!(
+                    LAST_ENTRY.with(std::cell::Cell::get),
+                    Some(format.project_entry()),
+                    "{format:?} single-row entry over an unaligned bank"
+                );
+                assert!(
+                    rows_unaligned == rows_kernel,
+                    "{format:?}: row kernels over aligned and unaligned banks differ"
+                );
+            }
             assert!(
                 dp4a_tiles == rows_kernel,
                 "{format:?}: dp4a tiles differ from the row kernel"
@@ -1098,6 +1208,282 @@ mod tests {
         unsafe {
             runtime.free_raw(activation_ptr).unwrap();
             runtime.free_raw(bias_ptr).unwrap();
+        }
+    }
+
+    /// The block-task row kernels against the warp-per-feature row kernel over
+    /// 257 blocks (more than one CTA of tasks), 17 features (a partial final
+    /// CTA, whose last block ends the bank on its 16-bit load), signed weight
+    /// scales, and a non-finite weight scale reported with and without the
+    /// capture override.
+    #[test]
+    fn task_row_kernels_match_row_kernels_and_report_weight_scales() {
+        let Some((_provider, runtime)) = crate::test_support::maybe_native_runtime() else {
+            eprintln!("skipping q8 task kernel test: CUDA runtime unavailable");
+            return;
+        };
+        let (blocks, n) = (257usize, 17usize);
+        let k = blocks * 32;
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let alloc = |bytes: &[u8]| {
+            let ptr = runtime.alloc_raw(bytes.len().max(4)).unwrap();
+            // SAFETY: the fresh allocation covers `bytes`.
+            unsafe { runtime.htod(bytes, ptr).unwrap() };
+            ptr
+        };
+        let activation: Vec<u8> = (0..k)
+            .flat_map(|_| ((next() % 20_001) as f32 / 4096.0 - 2.44).to_ne_bytes())
+            .collect();
+        let bias: Vec<u8> = (0..n)
+            .flat_map(|i| (i as f32 * 0.25 - 2.0).to_ne_bytes())
+            .collect();
+        let activation_ptr = alloc(&activation);
+        let bias_ptr = alloc(&bias);
+        for (format, block_bytes) in [(Q8Format::Q4_0, 18usize), (Q8Format::Q5_0, 22)] {
+            let mut packed: Vec<u8> = (0..n * blocks * block_bytes)
+                .map(|_| next() as u8)
+                .collect();
+            for block in packed.chunks_exact_mut(block_bytes) {
+                // Finite f16 scales of either sign with magnitude in [2^-7, 2^2).
+                let sign = ((next() & 1) as u16) << 15;
+                let bits = sign | (((next() % 9) as u16 + 8) << 10) | (next() as u16 & 0x3ff);
+                block[..2].copy_from_slice(&bits.to_ne_bytes());
+            }
+            let layout = Q8Layout::new(format, 1, k).unwrap();
+            let workspace = runtime.alloc_raw(layout.total).unwrap();
+            let run = |packed: &[u8], shift: usize, status_override: u32| {
+                let mut shifted = vec![0u8; shift];
+                shifted.extend_from_slice(packed);
+                let bank = alloc(&shifted);
+                let output = runtime.alloc_raw(n * 4).unwrap();
+                // SAFETY: the workspace covers its four-byte status word.
+                unsafe { runtime.htod(&[0; 4], workspace).unwrap() };
+                launch(
+                    &runtime,
+                    &Q8Projection {
+                        format,
+                        activation: activation_ptr,
+                        packed: bank + shift as u64,
+                        bias: bias_ptr,
+                        output,
+                        workspace,
+                        layout,
+                        status: workspace,
+                        status_override,
+                        rows: 1,
+                        k,
+                        n,
+                        tensor_cores: false,
+                    },
+                )
+                .unwrap();
+                let entry = LAST_ENTRY.with(std::cell::Cell::get);
+                let mut bytes = vec![0u8; n * 4];
+                let mut status = [0u8; 4];
+                // SAFETY: both reads stay inside their live allocations.
+                unsafe {
+                    runtime.dtoh(&mut bytes, output).unwrap();
+                    runtime.dtoh(&mut status, workspace).unwrap();
+                    runtime.free_raw(output).unwrap();
+                    runtime.free_raw(bank).unwrap();
+                }
+                (bytes, u32::from_ne_bytes(status), entry)
+            };
+            let (task, task_status, task_entry) = run(&packed, 0, 0);
+            let (rows, rows_status, rows_entry) = run(&packed, 2, 0);
+            assert_eq!(task_entry, format.task_entry(), "{format:?} aligned entry");
+            assert_eq!(
+                rows_entry,
+                Some(format.project_entry()),
+                "{format:?} shifted entry"
+            );
+            assert_eq!(
+                (task_status, rows_status),
+                (0, 0),
+                "{format:?} finite bank status"
+            );
+            assert!(task == rows, "{format:?}: task and row kernels differ");
+
+            // +inf weight scale in feature 5, block 200.
+            let offset = (5 * blocks + 200) * block_bytes;
+            packed[offset..offset + 2].copy_from_slice(&0x7c00u16.to_ne_bytes());
+            for status_override in [0, Q8_CAPTURE_ERROR_ARITHMETIC] {
+                let (_, task_status, _) = run(&packed, 0, status_override);
+                let (_, rows_status, _) = run(&packed, 2, status_override);
+                let expected = if status_override == 0 {
+                    4
+                } else {
+                    status_override
+                };
+                assert_eq!(
+                    (task_status, rows_status),
+                    (expected, expected),
+                    "{format:?} non-finite weight scale status (override {status_override})"
+                );
+            }
+            // SAFETY: the workspace is live and unused from here on.
+            unsafe { runtime.free_raw(workspace).unwrap() };
+        }
+        // SAFETY: both allocations are live and unused from here on.
+        unsafe {
+            runtime.free_raw(activation_ptr).unwrap();
+            runtime.free_raw(bias_ptr).unwrap();
+        }
+    }
+
+    /// Pipelined expert-grouped tiles, legacy grouped tiles and the per-route
+    /// row kernel agree bit for bit: skewed experts (one spans two tiles, one
+    /// is empty), an odd super-block count, partial column tiles, and a
+    /// 2-byte shifted bank that keeps the legacy tiles.
+    #[test]
+    fn pipelined_grouped_tiles_match_legacy_tiles_and_route_rows_bitwise() {
+        let Some((_provider, runtime)) = crate::test_support::maybe_native_runtime() else {
+            eprintln!("skipping grouped q8 tile test: CUDA runtime unavailable");
+            return;
+        };
+        if !runtime.capabilities().arch_tier().has_tensor_cores() {
+            eprintln!("skipping grouped q8 tile test: no int8 tensor cores");
+            return;
+        }
+        let (rows, selections, groups, k, n) = (150usize, 2usize, 5usize, 768usize, 200usize);
+        let routes = rows * selections;
+        let mut state = 0xd1b5_4a32_d192_ed03u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let alloc = |bytes: &[u8]| {
+            let ptr = runtime.alloc_raw(bytes.len().max(4)).unwrap();
+            // SAFETY: the fresh allocation covers `bytes`.
+            unsafe { runtime.htod(bytes, ptr).unwrap() };
+            ptr
+        };
+        let activation: Vec<u8> = (0..rows * k)
+            .flat_map(|_| ((next() % 20_001) as f32 / 4096.0 - 2.44).to_ne_bytes())
+            .collect();
+        let activation_ptr = alloc(&activation);
+        let indices: Vec<u8> = (0..routes)
+            .flat_map(|r| [0i32, 0, 1, 3, 0, 4, 1, 0][r % 8].to_ne_bytes())
+            .collect();
+        let indices_ptr = alloc(&indices);
+        let grouping = Q8Grouping::plan(true, routes, groups).expect("grouped tiles");
+        let tables = runtime.alloc_raw(grouping.total).unwrap();
+        for (format, block_bytes, scale_offsets) in [
+            (Q8Format::Q4K, 144usize, &[0usize, 2][..]),
+            (Q8Format::Q5K, 176, &[0, 2][..]),
+            (Q8Format::Q6K, 210, &[208][..]),
+        ] {
+            let mut packed: Vec<u8> = (0..groups * n * (k / 256) * block_bytes)
+                .map(|_| next() as u8)
+                .collect();
+            for block in packed.chunks_exact_mut(block_bytes) {
+                for &offset in scale_offsets {
+                    let bits = (((next() % 9) as u16 + 8) << 10) | (next() as u16 & 0x3ff);
+                    block[offset..offset + 2].copy_from_slice(&bits.to_ne_bytes());
+                }
+            }
+            let mut shifted = vec![0u8; 2];
+            shifted.extend_from_slice(&packed);
+            let (packed_ptr, shifted_ptr) = (alloc(&packed), alloc(&shifted));
+            let layout = Q8Layout::new(format, rows, k).unwrap();
+            let workspace = runtime.alloc_raw(layout.total).unwrap();
+            let run = |bank: CUdeviceptr, grouped: bool| {
+                let output = alloc(&vec![0xffu8; routes * n * 4]);
+                // SAFETY: the workspace covers its four-byte status word.
+                unsafe { runtime.htod(&[0; 4], workspace).unwrap() };
+                launch_routed(
+                    &runtime,
+                    &Q8RoutedProjection {
+                        format,
+                        activation: activation_ptr,
+                        packed: bank,
+                        indices: indices_ptr,
+                        indices_i64: false,
+                        output,
+                        workspace,
+                        layout,
+                        status: workspace,
+                        status_override: 0,
+                        route_status: 0,
+                        route_bit: 0,
+                        rows,
+                        routes,
+                        groups,
+                        selections,
+                        k,
+                        n,
+                        grouping: grouped.then_some((tables, grouping)),
+                    },
+                )
+                .unwrap();
+                let entry = LAST_ENTRY.with(std::cell::Cell::get);
+                let mut bytes = vec![0u8; routes * n * 4];
+                let mut status = [0u8; 4];
+                // SAFETY: both reads stay inside their live allocations.
+                unsafe {
+                    runtime.dtoh(&mut bytes, output).unwrap();
+                    runtime.dtoh(&mut status, workspace).unwrap();
+                    runtime.free_raw(output).unwrap();
+                }
+                assert_eq!(u32::from_ne_bytes(status), 0, "{format:?} status");
+                (bytes, entry)
+            };
+            let (pipelined, pipelined_entry) = run(packed_ptr, true);
+            assert_eq!(pipelined_entry, format.pipelined_grouped_entry());
+            FORCE_TILE_MI.with(|forced| forced.set(Some(0)));
+            let (legacy, legacy_entry) = run(packed_ptr, true);
+            FORCE_TILE_MI.with(|forced| forced.set(None));
+            assert_eq!(legacy_entry, Some(format.grouped_entry()));
+            let (unaligned, unaligned_entry) = run(shifted_ptr + 2, true);
+            let unaligned_expected = if format == Q8Format::Q6K {
+                format.pipelined_grouped_entry()
+            } else {
+                Some(format.grouped_entry())
+            };
+            assert_eq!(
+                unaligned_entry, unaligned_expected,
+                "{format:?} shifted bank"
+            );
+            LAST_ENTRY.with(|last| last.set(None));
+            let (route_rows, _) = run(packed_ptr, false);
+            assert!(
+                pipelined
+                    .chunks_exact(4)
+                    .all(|v| !f32::from_ne_bytes(v.try_into().unwrap()).is_nan()),
+                "{format:?}: pipelined grouped tiles left outputs unwritten"
+            );
+            assert!(
+                pipelined == route_rows,
+                "{format:?}: pipelined grouped tiles differ from route rows"
+            );
+            assert!(
+                legacy == route_rows,
+                "{format:?}: legacy grouped tiles differ from route rows"
+            );
+            assert!(
+                unaligned == route_rows,
+                "{format:?}: shifted-bank grouped tiles differ"
+            );
+            // SAFETY: these allocations are live and unused from here on.
+            unsafe {
+                runtime.free_raw(workspace).unwrap();
+                runtime.free_raw(packed_ptr).unwrap();
+                runtime.free_raw(shifted_ptr).unwrap();
+            }
+        }
+        // SAFETY: these allocations are live and unused from here on.
+        unsafe {
+            runtime.free_raw(tables).unwrap();
+            runtime.free_raw(indices_ptr).unwrap();
+            runtime.free_raw(activation_ptr).unwrap();
         }
     }
 

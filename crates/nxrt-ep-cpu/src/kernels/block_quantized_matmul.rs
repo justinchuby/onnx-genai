@@ -1032,7 +1032,7 @@ impl BlockQuantizedMatMulKernel {
         packed_bytes: usize,
         staging: InputStaging,
     ) -> Result<PreparedProjection> {
-        let projection = PackedProjectionPlan::for_current_pool(self.arithmetic);
+        let projection = PackedProjectionPlan::for_matrix(self.arithmetic, rows, self.k, self.n);
         let (minimum, result_elements) =
             self.execution_workspace_layout(rows, projection, packed_bytes, staging)?;
         Ok(PreparedProjection {
@@ -2029,10 +2029,22 @@ where
     fused_fp32::run_bounded_tiles(shard_limit, num_tiles, f);
 }
 
+pub(super) use fused_fp32::run_indexed_tiles;
+const STRIP_STACK_VALUES: usize = 4096;
+
+/// A four-column tile can borrow unused staging if it exceeds stack capacity.
+pub(super) fn strip_scratch_width(rows: usize, k: usize) -> usize {
+    if cfg!(target_arch = "aarch64") && rows >= 8 && k > STRIP_STACK_VALUES / 4 {
+        k.checked_mul(4).unwrap_or(0)
+    } else {
+        0
+    }
+}
+
 /// Project columns `col_start..col_start + col_len` for `rows` tokens into
 /// `dst_ptr` (row stride `dst_stride`, column offset `dst_col_offset`) on the
 /// current worker thread, using 0-ULP fused AVX2+FMA when available and portable
-/// 1-row `gemm_bt_serial` decoding otherwise.
+/// `gemm_bt_serial` decoding otherwise.
 ///
 /// # Safety
 /// `dst_ptr` must be valid for exclusive writes at
@@ -2045,7 +2057,7 @@ pub(super) unsafe fn project_col_strip_serial(
     input: &[f32],
     rows: usize,
     force_multirow: bool,
-    in_features: usize,
+    scratch: &mut [f32],
     bias: Option<&[f32]>,
     col_start: usize,
     col_len: usize,
@@ -2053,6 +2065,9 @@ pub(super) unsafe fn project_col_strip_serial(
     dst_col_offset: usize,
     dst_ptr: *mut f32,
 ) -> Result<()> {
+    let in_features = rows_meta.in_features;
+    #[cfg(not(target_arch = "aarch64"))]
+    let _ = scratch;
     if rows == 0 || col_len == 0 {
         return Ok(());
     }
@@ -2097,7 +2112,47 @@ pub(super) unsafe fn project_col_strip_serial(
     }
 
     let mut decode_row = rows_meta.decoder();
-    let mut stack_w = [0.0f32; 4096];
+    let mut stack_w = [0.0f32; STRIP_STACK_VALUES];
+    let mut stack_col = [0.0f32; 256];
+
+    // Feed the NEON 8x4 kernel without growing per-worker scratch. Decode each
+    // weight row once and borrow successive token windows from the input.
+    #[cfg(target_arch = "aarch64")]
+    let tile = if scratch.len() > stack_w.len() {
+        scratch
+    } else {
+        &mut stack_w[..]
+    };
+    #[cfg(target_arch = "aarch64")]
+    if rows >= 8 && col_len >= 4 && in_features <= tile.len() / 4 {
+        let window = stack_col.len() / 4;
+        let input = &input[..rows * in_features];
+        for local in (0..col_len).step_by(4) {
+            let width = (col_len - local).min(4);
+            let col = col_start + local;
+            let weights = &mut tile[..width * in_features];
+            for (j, weight) in weights.chunks_exact_mut(in_features).enumerate() {
+                decode_row(col + j, weight)?;
+            }
+            let offsets = bias.map(|b| &b[col..col + width]);
+            for (index, tokens) in input.chunks(window * in_features).enumerate() {
+                let count = tokens.len() / in_features;
+                let output = &mut stack_col[..count * width];
+                super::matmul::gemm_bt_serial(tokens, weights, output, count, in_features, width)?;
+                for (r, values) in output.chunks_exact(width).enumerate() {
+                    let base = (index * window + r) * dst_stride + dst_col_offset + local;
+                    for (j, &value) in values.iter().enumerate() {
+                        let out = offsets.map_or(value, |b| value + b[j]);
+                        // SAFETY: the window stays within rows and local + j
+                        // is inside the caller's exclusive column strip.
+                        unsafe { dst_ptr.add(base + j).write(out) };
+                    }
+                }
+            }
+        }
+        return Ok(());
+    }
+
     let mut heap_w = Vec::new();
     let w_buf: &mut [f32] = if in_features <= stack_w.len() {
         &mut stack_w[..in_features]
@@ -2105,7 +2160,6 @@ pub(super) unsafe fn project_col_strip_serial(
         heap_w.resize(in_features, 0.0);
         &mut heap_w
     };
-    let mut stack_col = [0.0f32; 256];
     let mut heap_col = Vec::new();
     let col_out: &mut [f32] = if rows <= stack_col.len() {
         &mut stack_col[..rows]
@@ -4941,6 +4995,49 @@ mod tests {
             }
         }
         (k, packed)
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn neon_multi_column_strips_match_single_columns_with_strided_output() {
+        let format = BlockFormat::Onnx(nxrt_ir::dequantize_packed::Format::Q4_0);
+        let bias: Vec<_> = (0..11).map(|i| i as f32 / 13.0).collect();
+        for (rows, k) in [(8, 1024), (65, 93), (379, 896)] {
+            let packed = packed_for_format(format, 1, 11, k);
+            let input: Vec<_> = (0..rows * k)
+                .map(|i| ((i * 37 % 101) as f32 - 50.0) / 17.0)
+                .collect();
+            for offsets in [None, Some(bias.as_slice())] {
+                let meta = PackedProjectionRows::new(format, &packed, &input, rows, k, 11, offsets)
+                    .unwrap();
+                let project = |step: usize| {
+                    let mut dst = vec![f32::NAN; rows * 13];
+                    for col in (0..7).step_by(step) {
+                        // SAFETY: the strip starts at 3 and ends before 10
+                        // in each exclusively owned row of 13 elements.
+                        unsafe {
+                            project_col_strip_serial(
+                                format,
+                                meta,
+                                &input,
+                                rows,
+                                false,
+                                &mut [],
+                                offsets,
+                                2 + col,
+                                step,
+                                13,
+                                3 + col,
+                                dst.as_mut_ptr(),
+                            )
+                        }
+                        .unwrap();
+                    }
+                    dst.into_iter().map(f32::to_bits).collect::<Vec<_>>()
+                };
+                assert_eq!(project(7), project(1));
+            }
+        }
     }
 
     #[test]

@@ -85,7 +85,7 @@ pub(crate) async fn props(
     );
     let modalities = handle.multimodal.as_ref();
     let params = json!({
-                "n_predict": state.config.max_output_tokens,
+                "n_predict": state.runtime.config.max_output_tokens,
                 "t_max_predict_ms": -1,
                 "n_indent": options.minimum_indent,
                 "grammar_trigger_collation": nxrt_engine::GrammarCollation::default(),
@@ -147,8 +147,8 @@ pub(crate) async fn props(
         "chat_template_caps": {},
         // Upstream total_slots counts request-processing owners. Native cache
         // state APIs have their own explicit endpoint_slots capability.
-        "total_slots": handle.engine.workers.len(),
-        "endpoint_slots": handle.engine.native_slots.iter().any(Option::is_some), "endpoint_props": state.config.endpoint_props,
+        "total_slots": handle.engine.worker_count(),
+        "endpoint_slots": handle.engine.slot_ids().next().is_some(), "endpoint_props": state.config.endpoint_props,
         "endpoint_metrics": cfg!(feature = "metrics") && state.config.endpoint_metrics,
         "ui": true, "ui_settings": {}, "is_sleeping": false,
         "cors_proxy_enabled": false,
@@ -304,7 +304,7 @@ pub(crate) async fn apply_template(
     if let Some(preview) = super::completions::render_model_media_preview(
         &request,
         &handle,
-        state.config.default_reasoning_effort,
+        state.runtime.config.default_reasoning_effort,
     )
     .map_err(|e| ApiError::invalid_request(format!("apply-template image span failed: {e:#}")))?
     {
@@ -315,69 +315,17 @@ pub(crate) async fn apply_template(
     let prompt = super::completions::render_model_prompt(
         &request,
         &handle,
-        state.config.default_reasoning_effort,
+        state.runtime.config.default_reasoning_effort,
     )
     .map_err(|err| ApiError::invalid_request(format!("apply-template failed: {err}")))?;
     Ok(Json(json!({"prompt": prompt})))
 }
 
-/// Controls that do not change inference may be safely accepted. Every other
-/// unknown field is rejected, rather than reporting success with ignored settings.
 pub(super) fn validate_extensions(request: &ChatCompletionRequest) -> Result<(), ApiError> {
-    request
-        .repetition_penalty()
-        .map_err(|error| ApiError::invalid_request(error.to_string()))?;
-    request
-        .validate_grammar()
-        .map_err(|error| ApiError::invalid_request(format!("{error:#}")))?;
-    if request.repeat_last_n != -1 && usize::try_from(request.repeat_last_n).is_err() {
-        return Err(ApiError::invalid_request(
-            "repeat_last_n must be -1 for full history, 0 to disable all penalties, or a non-negative token count supported by this host",
-        ));
+    if let Some(value) = request.extensions.get("sse_ping_interval") {
+        crate::SsePingInterval::parse(value)?;
     }
-    ChatTemplate::validate_kwargs(&request.chat_template_kwargs)
-        .map_err(|err| ApiError::invalid_request(err.to_string()))?;
-    crate::reasoning_request::ReasoningRequest::extract(request).map_err(|error| {
-        ApiError::invalid_request(format!("invalid reasoning controls: {error:#}"))
-    })?;
-    for (key, value) in &request.extensions {
-        if crate::reasoning_request::ReasoningRequest::is_field(key) {
-            continue;
-        }
-        let accepted = match key.as_str() {
-            // The shared resolver validates the selected spelling. A non-null
-            // canonical repeat_penalty deliberately shadows even a malformed alias.
-            "repetition_penalty" => true,
-            "reasoning_format" => value == "auto" || value == "deepseek",
-            // These opt into optional progress/control facilities, not a different decoding algorithm.
-            "return_progress" | "timings_per_token" => value.is_boolean(),
-            "sse_ping_interval" => {
-                let _ = crate::SsePingInterval::parse(value)?;
-                true
-            }
-            "cache_prompt" | "ignore_eos" => value.is_boolean(),
-            "n_predict" => request.prediction_budget().is_some(),
-            "logit_bias" => value.is_object() || value.is_array(),
-            "dry_penalty_last_n" => value
-                .as_i64()
-                .is_some_and(|n| n == -1 || usize::try_from(n).is_ok()),
-            "backend_sampling" => value == false,
-            "lora" => value.is_array(),
-            "id_slot" => value.as_i64().is_some_and(|id| id >= -1),
-            "n" => value == 1,
-            "user" => value.is_string(),
-            _ => false,
-        };
-        if !accepted {
-            return Err(ApiError::invalid_request(format!(
-                "generation request field '{key}' value {value} is unsupported; remove it or use a supported setting (see /props)"
-            )));
-        }
-    }
-    request
-        .validate_continuation()
-        .map_err(|error| ApiError::invalid_request(format!("{error:#}")))?;
-    Ok(())
+    nxrt_serving::prompt::validate_extensions(request).map_err(Into::into)
 }
 
 /// Upstream currently acknowledges this request without reading a mutation schema.
@@ -477,6 +425,30 @@ async fn poll_model_statuses(
     last.retain(|id, _| present.contains(id));
     true
 }
+fn management_event(
+    event: crate::model_management::ManagementEvent,
+    seen: &mut std::collections::HashMap<String, u64>,
+) -> Option<Value> {
+    use crate::model_management::{ManagementEvent, ModelChange};
+    match event {
+        ManagementEvent::CatalogChanged => Some(json!({"model":"*","event":"models_reload","data":{}})),
+        ManagementEvent::Progress(job) => job.sample_progress(seen,|sample|json!({"model":job.id(),"event":"download_progress","data":{"progress":sample.files,"done":sample.done,"total":sample.total}})),
+        ManagementEvent::Changed{model,change} => {
+            if matches!(change,ModelChange::Removed | ModelChange::DownloadFinished | ModelChange::Downloading) { seen.remove(&model); }
+            let (event,data)=match change {
+                ModelChange::Downloading => ("model_status",json!({"status":"downloading"})),
+                ModelChange::Incomplete => ("model_status",json!({"status":"incomplete"})),
+                ModelChange::Unloaded => ("model_status",json!({"status":"unloaded"})),
+                ModelChange::Removed => ("model_remove",json!({})),
+                ModelChange::DownloadFinished => ("download_finished",json!({})),
+                ModelChange::Paused => ("download_failed",json!({"stopped":true})),
+                ModelChange::DownloadFailed(message) => ("download_failed",json!({"message":message})),
+            };
+            Some(json!({"model":model,"event":event,"data":data}))
+        }
+    }
+}
+
 pub(crate) async fn model_events(State(state): State<AppState>) -> Result<Response, ApiError> {
     use crate::model_management::ManagementEvent;
     state.registry.statuses().map_err(map_registry_error)?;
@@ -492,13 +464,15 @@ pub(crate) async fn model_events(State(state): State<AppState>) -> Result<Respon
         .unwrap_or_default();
     let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(1);
     tokio::spawn(async move {
-        for value in initial {
-            if !send_model_event(&tx, value).await {
+        let mut seen = std::collections::HashMap::new();
+        for event in initial {
+            if let Some(value) = management_event(event, &mut seen)
+                && !send_model_event(&tx, value).await
+            {
                 return;
             }
         }
         let mut last = std::collections::BTreeMap::new();
-        let mut seen = std::collections::HashMap::new();
         let mut pending =
             std::collections::BTreeMap::<String, Arc<crate::model_management::TransferJob>>::new();
         let mut statuses = tokio::time::interval(std::time::Duration::from_secs(1));
@@ -510,24 +484,24 @@ pub(crate) async fn model_events(State(state): State<AppState>) -> Result<Respon
                 _=statuses.tick()=>{if !poll_model_statuses(&state,&mut last,&tx).await {return;}},
                 _=progress.tick(),if !pending.is_empty()=>{
                     for (_,job) in std::mem::take(&mut pending) {
-                        if let Some(value)=ManagementEvent::Progress(job).materialize(&mut seen)
+                        if let Some(value)=management_event(ManagementEvent::Progress(job),&mut seen)
                             && !send_model_event(&tx,value).await {return;}
                     }
                 },
                 event=async {match incoming.as_mut() {Some(receiver)=>receiver.recv().await,None=>std::future::pending().await}}=>{
                     match event {
                         Ok(ManagementEvent::Progress(job))=>{pending.insert(job.id().into(),job);},
-                        Ok(event@ManagementEvent::Protocol(_))=>{
+                        Ok(event)=>{
                             // Flush this model's latest bytes before its lifecycle event.
-                            if let ManagementEvent::Protocol(value)=&event && let Some(model)=value["model"].as_str() && let Some(job)=pending.remove(model)
-                                && let Some(value)=ManagementEvent::Progress(job).materialize(&mut seen) && !send_model_event(&tx,value).await {return;}
-                            if let Some(value)=event.materialize(&mut seen) && !send_model_event(&tx,value).await {return;}
+                            if let ManagementEvent::Changed{model,..}=&event && let Some(job)=pending.remove(model)
+                                && let Some(value)=management_event(ManagementEvent::Progress(job),&mut seen) && !send_model_event(&tx,value).await {return;}
+                            if let Some(value)=management_event(event,&mut seen) && !send_model_event(&tx,value).await {return;}
                         },
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_))=>{
                             pending.clear();seen.clear();
                             if !send_model_event(&tx,json!({"model":"*","event":"models_reload","data":{}})).await {return;}
                             if let Some(manager)=&state.model_manager {
-                                match manager.initial_events() {Ok(values)=>for value in values {if !send_model_event(&tx,value).await {return;}},Err(error)=>{tracing::warn!(error=%error.message,"model status snapshot failed");return;}}
+                                match manager.initial_events() {Ok(values)=>for event in values {if let Some(value)=management_event(event,&mut seen) && !send_model_event(&tx,value).await {return;}},Err(error)=>{tracing::warn!(error=%error.message,"model status snapshot failed");return;}}
                             }
                         },
                         Err(tokio::sync::broadcast::error::RecvError::Closed)=>return,
@@ -557,46 +531,13 @@ pub(super) async fn count_input_tokens(
 ) -> Result<usize, ApiError> {
     validate_extensions(request)?;
     let handle = resolve_model(&state.registry, &request.model).await?;
-    super::completions::count_model_input_tokens(request, &handle, &state.config).await
+    super::completions::count_model_input_tokens(request, &handle, &state.runtime.config)
+        .await
+        .map_err(Into::into)
 }
 
 /// An explicit slot selects a physical executor, independently of conversation IDs.
-pub(super) fn validate_slot_selection(
-    request: &ChatCompletionRequest,
-    handle: &ModelHandle,
-) -> Result<(), ApiError> {
-    if let Some(worker) = selected_slot(request)? {
-        // Request routing selects an admitted processing owner. Retained KV
-        // snapshots are a separate capability, as declared by endpoint_slots.
-        handle.engine.workers.sender_for(worker).map_err(|error| {
-            ApiError::invalid_request(format!(
-                "id_slot={} is unavailable for model '{}': {error}; select an admitted worker below /props total_slots or use id_slot=-1",
-                worker.index(), handle.id
-            ))
-        })?;
-    }
-    Ok(())
-}
-
-pub(super) fn selected_slot(
-    request: &ChatCompletionRequest,
-) -> Result<Option<crate::worker::WorkerId>, ApiError> {
-    match request
-        .extensions
-        .get("id_slot")
-        .and_then(serde_json::Value::as_i64)
-    {
-        None | Some(-1) => Ok(None),
-        Some(value) => usize::try_from(value)
-            .map(crate::worker::WorkerId::new)
-            .map(Some)
-            .map_err(|_| {
-                ApiError::invalid_request(
-                    "id_slot must be -1 or a nonnegative physical slot ID; list GET /slots",
-                )
-            }),
-    }
-}
+pub(super) use nxrt_serving::prompt::validate_slot_selection;
 
 #[cfg(test)]
 mod extension_tests {

@@ -1,7 +1,5 @@
-use std::{
-    sync::atomic::{AtomicU64, Ordering},
-    time::{Duration, Instant},
-};
+pub(crate) use nxrt_serving::metrics::*;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 #[cfg(feature = "metrics")]
 use std::fmt::Write;
@@ -27,65 +25,8 @@ const ENDPOINTS: [&str; 14] = [
     "unknown",
 ];
 const STATUS_CODES: usize = 600;
-const LATENCY_BUCKETS_NS: [u64; 14] = [
-    5_000_000,
-    10_000_000,
-    25_000_000,
-    50_000_000,
-    75_000_000,
-    100_000_000,
-    150_000_000,
-    200_000_000,
-    300_000_000,
-    500_000_000,
-    750_000_000,
-    1_000_000_000,
-    2_500_000_000,
-    5_000_000_000,
-];
-
-struct Histogram {
-    buckets: [AtomicU64; LATENCY_BUCKETS_NS.len()],
-    count: AtomicU64,
-    sum_ns: AtomicU64,
-}
-
-impl Histogram {
-    const fn new() -> Self {
-        Self {
-            buckets: [const { AtomicU64::new(0) }; LATENCY_BUCKETS_NS.len()],
-            count: AtomicU64::new(0),
-            sum_ns: AtomicU64::new(0),
-        }
-    }
-
-    fn observe(&self, duration: Duration) {
-        let ns = duration.as_nanos().min(u64::MAX as u128) as u64;
-        self.count.fetch_add(1, Ordering::Relaxed);
-        self.sum_ns.fetch_add(ns, Ordering::Relaxed);
-        for (bound, bucket) in LATENCY_BUCKETS_NS.iter().zip(&self.buckets) {
-            if ns <= *bound {
-                bucket.fetch_add(1, Ordering::Relaxed);
-            }
-        }
-    }
-}
-
 struct Registry {
     requests: [[AtomicU64; STATUS_CODES]; ENDPOINTS.len()],
-    prompt_tokens: AtomicU64,
-    completion_tokens: AtomicU64,
-    ttft: Histogram,
-    e2e: Histogram,
-    active_sessions: AtomicU64,
-    pending: AtomicU64,
-    batch_size: AtomicU64,
-    codecoded_forward_steps: AtomicU64,
-    codecoded_rows: AtomicU64,
-    codecoded_rows_peak: AtomicU64,
-    codecoded_max_batch: AtomicU64,
-    prefix_cache_hits: AtomicU64,
-    prefix_cache_lookups: AtomicU64,
     rejections: AtomicU64,
     trace_ids: AtomicU64,
 }
@@ -94,19 +35,6 @@ impl Registry {
     const fn new() -> Self {
         Self {
             requests: [const { [const { AtomicU64::new(0) }; STATUS_CODES] }; ENDPOINTS.len()],
-            prompt_tokens: AtomicU64::new(0),
-            completion_tokens: AtomicU64::new(0),
-            ttft: Histogram::new(),
-            e2e: Histogram::new(),
-            active_sessions: AtomicU64::new(0),
-            pending: AtomicU64::new(0),
-            batch_size: AtomicU64::new(0),
-            codecoded_forward_steps: AtomicU64::new(0),
-            codecoded_rows: AtomicU64::new(0),
-            codecoded_rows_peak: AtomicU64::new(0),
-            codecoded_max_batch: AtomicU64::new(0),
-            prefix_cache_hits: AtomicU64::new(0),
-            prefix_cache_lookups: AtomicU64::new(0),
             rejections: AtomicU64::new(0),
             trace_ids: AtomicU64::new(1),
         }
@@ -126,58 +54,6 @@ impl Registry {
 
 static REGISTRY: Registry = Registry::new();
 
-pub(crate) struct GenerationMetrics {
-    started: Instant,
-    first_token_seen: bool,
-}
-
-impl GenerationMetrics {
-    pub(crate) fn start() -> Self {
-        decrement(&REGISTRY.pending);
-        // NOTE (issue #750): this counts *admitted generations*, not sequences
-        // that are actually co-decoded in one batched forward pass. On a backend
-        // that cannot batch (native, or a legacy / non-shared-buffer ORT model)
-        // this gauge still climbs with concurrent requests even though each is
-        // decoded one at a time via the per-request fallback path. That is why
-        // `onnx_genai_batch_size_current` alone never revealed the missing
-        // batching — read `/v1/resources` `batching.supported` for the truth.
-        REGISTRY.batch_size.fetch_add(1, Ordering::Relaxed);
-        Self {
-            started: Instant::now(),
-            first_token_seen: false,
-        }
-    }
-
-    pub(crate) fn token(&mut self) {
-        if !self.first_token_seen {
-            REGISTRY.ttft.observe(self.started.elapsed());
-            self.first_token_seen = true;
-        }
-    }
-
-    pub(crate) fn result(&mut self, completion_tokens: usize, prefix_cache_hit_len: usize) {
-        if completion_tokens > 0 {
-            self.token();
-        }
-        REGISTRY
-            .completion_tokens
-            .fetch_add(completion_tokens as u64, Ordering::Relaxed);
-        REGISTRY
-            .prefix_cache_lookups
-            .fetch_add(1, Ordering::Relaxed);
-        if prefix_cache_hit_len > 0 {
-            REGISTRY.prefix_cache_hits.fetch_add(1, Ordering::Relaxed);
-        }
-    }
-}
-
-impl Drop for GenerationMetrics {
-    fn drop(&mut self) {
-        REGISTRY.e2e.observe(self.started.elapsed());
-        decrement(&REGISTRY.batch_size);
-    }
-}
-
 pub(crate) fn request_finished(path: &str, status: StatusCode) {
     REGISTRY.request_finished(path, status);
 }
@@ -188,102 +64,6 @@ pub(crate) fn request_started() -> u64 {
 
 pub(crate) fn latest_trace_id() -> u64 {
     REGISTRY.trace_ids.load(Ordering::Relaxed).saturating_sub(1)
-}
-
-pub(crate) fn generation_queued() {
-    REGISTRY.pending.fetch_add(1, Ordering::Relaxed);
-}
-
-pub(crate) fn generation_queue_cancelled() {
-    decrement(&REGISTRY.pending);
-}
-
-pub(crate) fn add_prompt_tokens(count: usize) {
-    REGISTRY
-        .prompt_tokens
-        .fetch_add(count as u64, Ordering::Relaxed);
-}
-
-pub(crate) fn active_sessions_added(count: usize) {
-    REGISTRY
-        .active_sessions
-        .fetch_add(count as u64, Ordering::Relaxed);
-}
-
-pub(crate) fn active_sessions_removed(count: usize) {
-    for _ in 0..count {
-        decrement(&REGISTRY.active_sessions);
-    }
-}
-
-pub(crate) fn snapshot() -> MetricsSnapshot {
-    let prompt_tokens = REGISTRY.prompt_tokens.load(Ordering::Relaxed);
-    let completion_tokens = REGISTRY.completion_tokens.load(Ordering::Relaxed);
-    MetricsSnapshot {
-        active_sessions: REGISTRY.active_sessions.load(Ordering::Relaxed),
-        pending_requests: REGISTRY.pending.load(Ordering::Relaxed),
-        current_batch_size: REGISTRY.batch_size.load(Ordering::Relaxed),
-        codecoded_forward_steps: REGISTRY.codecoded_forward_steps.load(Ordering::Relaxed),
-        codecoded_rows: REGISTRY.codecoded_rows.load(Ordering::Relaxed),
-        codecoded_rows_peak: REGISTRY.codecoded_rows_peak.load(Ordering::Relaxed),
-        codecoded_max_batch: REGISTRY.codecoded_max_batch.load(Ordering::Relaxed),
-        prefix_cache_hits: REGISTRY.prefix_cache_hits.load(Ordering::Relaxed),
-        prefix_cache_lookups: REGISTRY.prefix_cache_lookups.load(Ordering::Relaxed),
-        rejections: REGISTRY.rejections.load(Ordering::Relaxed),
-        total_tokens: prompt_tokens.saturating_add(completion_tokens),
-    }
-}
-
-/// Record the rows a batched forward actually carried.
-///
-/// This is the honest counterpart to `batch_size`: that gauge counts admitted
-/// generations, which climbs with concurrency even on a backend that decodes
-/// them one at a time, whereas this only moves when a single forward advanced
-/// several sequences (issue #750).
-///
-/// `steps`/`rows` are cumulative sums, so a caller that only has totals can
-/// report them without inventing a per-step series; `peak_rows` is tracked
-/// separately because a mean cannot recover it.
-pub(crate) fn batch_forwards_observed(steps: u64, rows: u64, peak_rows: usize, max_batch: usize) {
-    if steps == 0 {
-        return;
-    }
-    REGISTRY
-        .codecoded_forward_steps
-        .fetch_add(steps, Ordering::Relaxed);
-    REGISTRY.codecoded_rows.fetch_add(rows, Ordering::Relaxed);
-    REGISTRY
-        .codecoded_rows_peak
-        .fetch_max(peak_rows as u64, Ordering::Relaxed);
-    REGISTRY
-        .codecoded_max_batch
-        .fetch_max(max_batch as u64, Ordering::Relaxed);
-}
-
-pub(crate) struct MetricsSnapshot {
-    pub(crate) active_sessions: u64,
-    pub(crate) pending_requests: u64,
-    pub(crate) total_tokens: u64,
-    pub(crate) current_batch_size: u64,
-    pub(crate) codecoded_forward_steps: u64,
-    pub(crate) codecoded_rows: u64,
-    pub(crate) codecoded_rows_peak: u64,
-    pub(crate) codecoded_max_batch: u64,
-    pub(crate) prefix_cache_hits: u64,
-    pub(crate) prefix_cache_lookups: u64,
-    pub(crate) rejections: u64,
-}
-
-impl MetricsSnapshot {
-    /// Mean fraction of the physical decode batch that carried a sequence, over
-    /// every batched forward this process issued, or `None` before any ran.
-    pub(crate) fn batch_utilization(&self) -> Option<f64> {
-        if self.codecoded_forward_steps == 0 || self.codecoded_max_batch == 0 {
-            return None;
-        }
-        let mean_rows = self.codecoded_rows as f64 / self.codecoded_forward_steps as f64;
-        Some(mean_rows / self.codecoded_max_batch as f64)
-    }
 }
 
 #[cfg(feature = "metrics")]
@@ -304,19 +84,21 @@ pub(crate) fn encode_prometheus() -> String {
             }
         }
     }
+    let snapshot = snapshot();
+    let (ttft, e2e) = latency_snapshots();
     counter(
         &mut output,
         "onnx_genai_prompt_tokens_total",
         "Prompt tokens processed.",
-        REGISTRY.prompt_tokens.load(Ordering::Relaxed),
+        snapshot.prompt_tokens,
     );
     counter(
         &mut output,
         "onnx_genai_completion_tokens_total",
         "Completion tokens generated.",
-        REGISTRY.completion_tokens.load(Ordering::Relaxed),
+        snapshot.completion_tokens,
     );
-    let snapshot = snapshot();
+
     counter(
         &mut output,
         "onnx_genai_tokens_generated_total",
@@ -327,13 +109,13 @@ pub(crate) fn encode_prometheus() -> String {
         &mut output,
         "onnx_genai_time_to_first_token_seconds",
         "Time to first generated token.",
-        &REGISTRY.ttft,
+        &ttft,
     );
     histogram(
         &mut output,
         "onnx_genai_e2e_request_latency_seconds",
         "End-to-end generation latency.",
-        &REGISTRY.e2e,
+        &e2e,
     );
     gauge(
         &mut output,
@@ -353,7 +135,7 @@ pub(crate) fn encode_prometheus() -> String {
         // Counts admitted generations, not sequences co-decoded in one batched
         // pass; it moves even on non-batching backends (issue #750).
         "Current number of admitted generations (not necessarily co-batched).",
-        REGISTRY.batch_size.load(Ordering::Relaxed),
+        snapshot.current_batch_size,
     );
     counter(
         &mut output,
@@ -373,8 +155,8 @@ pub(crate) fn encode_prometheus() -> String {
         "Most sequences ever co-decoded in a single forward pass.",
         snapshot.codecoded_rows_peak,
     );
-    let hits = REGISTRY.prefix_cache_hits.load(Ordering::Relaxed);
-    let lookups = REGISTRY.prefix_cache_lookups.load(Ordering::Relaxed);
+    let hits = snapshot.prefix_cache_hits;
+    let lookups = snapshot.prefix_cache_lookups;
     counter(
         &mut output,
         "onnx_genai_prefix_cache_hits_total",
@@ -401,65 +183,66 @@ pub(crate) fn encode_prometheus() -> String {
         "HTTP requests rejected for overload.",
         REGISTRY.rejections.load(Ordering::Relaxed),
     );
-    output.push_str(&encode_weight_offload());
+    if let Some(snapshot) = nxrt_engine::execution_metrics::provider_offload_stats() {
+        encode_weight_offload(&mut output, snapshot);
+    }
     output
 }
 
-#[cfg(all(feature = "metrics", feature = "native-cuda"))]
-fn encode_weight_offload() -> String {
-    let mut output = String::new();
-    let stats = nxrt_engine::execution_metrics::cuda_offload_stats();
-    counter(
-        &mut output,
-        "onnx_genai_cuda_weight_offload_page_ins_total",
-        "Process-wide cumulative CUDA weight residency page-ins.",
-        stats.page_ins,
-    );
-    counter(
-        &mut output,
-        "onnx_genai_cuda_weight_offload_hits_total",
-        "Process-wide cumulative CUDA weight residency cache hits.",
-        stats.hits,
-    );
-    counter(
-        &mut output,
-        "onnx_genai_cuda_weight_offload_evictions_total",
-        "Process-wide cumulative CUDA weight residency evictions.",
-        stats.evictions,
-    );
-    gauge(
-        &mut output,
-        "onnx_genai_cuda_weight_offload_content_resident_bytes",
-        "Canonical weight content bytes currently held by CUDA residency caches.",
-        stats.content_resident_bytes,
-    );
-    gauge(
-        &mut output,
-        "onnx_genai_cuda_weight_offload_physical_owned_bytes",
-        "Authority-owned physical bytes across live CUDA VMM handle pools.",
-        stats.physical_owned_bytes,
-    );
-    gauge(
-        &mut output,
-        "onnx_genai_cuda_weight_offload_mapped_physical_bytes",
-        "Physical bytes mapped and attributed to CUDA weight residency zones.",
-        stats.mapped_physical_bytes,
-    );
-    output.push_str("# HELP onnx_genai_cuda_weight_offload_hit_rate Process-wide CUDA weight residency hit ratio derived from cumulative hits and page-ins.\n");
-    output.push_str("# TYPE onnx_genai_cuda_weight_offload_hit_rate gauge\n");
-    let lookups = stats.hits + stats.page_ins;
+#[cfg(feature = "metrics")]
+fn encode_weight_offload(
+    output: &mut String,
+    snapshot: nxrt_engine::execution_metrics::ProviderOffloadStats,
+) {
+    let stats = snapshot.stats;
+    let prefix = format!("onnx_genai_{}_weight_offload", snapshot.provider);
+    for (suffix, help, value) in [
+        (
+            "page_ins_total",
+            "Process-wide cumulative weight residency page-ins.",
+            stats.page_ins,
+        ),
+        (
+            "hits_total",
+            "Process-wide cumulative weight residency cache hits.",
+            stats.hits,
+        ),
+        (
+            "evictions_total",
+            "Process-wide cumulative weight residency evictions.",
+            stats.evictions,
+        ),
+    ] {
+        counter(output, &format!("{prefix}_{suffix}"), help, value);
+    }
+    for (suffix, help, value) in [
+        (
+            "content_resident_bytes",
+            "Canonical weight content bytes currently held by residency caches.",
+            stats.content_resident_bytes,
+        ),
+        (
+            "physical_owned_bytes",
+            "Physical bytes owned by the provider's memory authority.",
+            stats.physical_owned_bytes,
+        ),
+        (
+            "mapped_physical_bytes",
+            "Physical bytes mapped and attributed to weight residency zones.",
+            stats.mapped_physical_bytes,
+        ),
+    ] {
+        gauge(output, &format!("{prefix}_{suffix}"), help, value);
+    }
+    let lookups = u128::from(stats.hits) + u128::from(stats.page_ins);
     let hit_rate = if lookups == 0 {
         0.0
     } else {
         stats.hits as f64 / lookups as f64
     };
-    writeln!(output, "onnx_genai_cuda_weight_offload_hit_rate {hit_rate}").expect("String write");
-    output
-}
-
-#[cfg(not(all(feature = "metrics", feature = "native-cuda")))]
-fn encode_weight_offload() -> String {
-    String::new()
+    writeln!(output, "# HELP {prefix}_hit_rate Process-wide weight residency hit ratio derived from cumulative hits and page-ins.").expect("String write");
+    writeln!(output, "# TYPE {prefix}_hit_rate gauge").expect("String write");
+    writeln!(output, "{prefix}_hit_rate {hit_rate}").expect("String write");
 }
 
 /// Name of the gauge that says whether the governor family below is real.
@@ -494,7 +277,9 @@ pub(crate) fn encode_resource_governor_unavailable() -> String {
     output
 }
 
+#[cfg(feature = "metrics")]
 const KV_PAGING_APPLICABLE: &str = "onnx_genai_kv_paging_applicable";
+#[cfg(feature = "metrics")]
 const KV_PAGING_APPLICABLE_HELP: &str = concat!(
     "Whether paged KV is the mechanism the decoder uses: ",
     "1 applicable, 0 not applicable, -1 not yet determined. ",
@@ -779,7 +564,7 @@ mod request_metric_tests {
 }
 
 #[cfg(feature = "metrics")]
-fn histogram(output: &mut String, name: &str, help: &str, histogram: &Histogram) {
+fn histogram(output: &mut String, name: &str, help: &str, histogram: &LatencySnapshot) {
     writeln!(output, "# HELP {name} {help}").expect("String write");
     writeln!(output, "# TYPE {name} histogram").expect("String write");
     for (bound, bucket) in LATENCY_BUCKETS_NS.iter().zip(&histogram.buckets) {
@@ -787,16 +572,16 @@ fn histogram(output: &mut String, name: &str, help: &str, histogram: &Histogram)
             output,
             "{name}_bucket{{le=\"{}\"}} {}",
             *bound as f64 / 1_000_000_000.0,
-            bucket.load(Ordering::Relaxed)
+            bucket
         )
         .expect("String write");
     }
-    let count = histogram.count.load(Ordering::Relaxed);
+    let count = histogram.count;
     writeln!(output, "{name}_bucket{{le=\"+Inf\"}} {count}").expect("String write");
     writeln!(
         output,
         "{name}_sum {}",
-        histogram.sum_ns.load(Ordering::Relaxed) as f64 / 1_000_000_000.0
+        histogram.sum_ns as f64 / 1_000_000_000.0
     )
     .expect("String write");
     writeln!(output, "{name}_count {count}").expect("String write");
@@ -818,78 +603,6 @@ fn endpoint_index(path: &str) -> usize {
         "/v1/debug/trace/perfetto" => 12,
         "/v1/debug/trace" => 11,
         _ => 13,
-    }
-}
-
-fn decrement(value: &AtomicU64) {
-    let _ = value.try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
-        Some(current.saturating_sub(1))
-    });
-}
-
-#[cfg(test)]
-mod batch_occupancy_tests {
-    use super::*;
-
-    fn snapshot_with(steps: u64, rows: u64, peak: u64, max_batch: u64) -> MetricsSnapshot {
-        MetricsSnapshot {
-            active_sessions: 0,
-            pending_requests: 0,
-            total_tokens: 0,
-            current_batch_size: 0,
-            codecoded_forward_steps: steps,
-            codecoded_rows: rows,
-            codecoded_rows_peak: peak,
-            codecoded_max_batch: max_batch,
-            prefix_cache_hits: 0,
-            prefix_cache_lookups: 0,
-            rejections: 0,
-        }
-    }
-
-    #[test]
-    fn utilization_is_unknown_before_any_batched_forward() {
-        // A backend that never batches must not report a fabricated 0.5.
-        assert_eq!(snapshot_with(0, 0, 0, 8).batch_utilization(), None);
-        assert_eq!(snapshot_with(4, 4, 1, 0).batch_utilization(), None);
-    }
-
-    #[test]
-    fn utilization_is_mean_rows_over_the_physical_batch() {
-        // 10 forwards carrying 40 rows on a batch of 8 -> mean 4 rows -> 0.5.
-        assert_eq!(snapshot_with(10, 40, 8, 8).batch_utilization(), Some(0.5));
-        // Serialized decode: every forward carried one row of eight.
-        assert_eq!(snapshot_with(10, 10, 1, 8).batch_utilization(), Some(0.125));
-        // Fully packed.
-        assert_eq!(snapshot_with(10, 80, 8, 8).batch_utilization(), Some(1.0));
-    }
-
-    #[test]
-    fn observing_forwards_accumulates_totals_and_keeps_the_peak() {
-        // Cumulative deltas are added, but the peak is a maximum: averaging it
-        // away would hide that a forward ever carried the whole batch.
-        let before = snapshot();
-        batch_forwards_observed(3, 9, 4, 8);
-        batch_forwards_observed(2, 2, 1, 8);
-        let after = snapshot();
-        assert_eq!(
-            after.codecoded_forward_steps - before.codecoded_forward_steps,
-            5
-        );
-        assert_eq!(after.codecoded_rows - before.codecoded_rows, 11);
-        assert!(after.codecoded_rows_peak >= 4);
-        assert!(after.codecoded_max_batch >= 8);
-    }
-
-    #[test]
-    fn a_zero_step_delta_records_nothing() {
-        let before = snapshot();
-        batch_forwards_observed(0, 0, 0, 8);
-        let after = snapshot();
-        assert_eq!(
-            after.codecoded_forward_steps,
-            before.codecoded_forward_steps
-        );
     }
 }
 
@@ -1001,10 +714,32 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "native-cuda")]
     #[test]
-    fn cuda_weight_offload_metrics_are_process_activity_only() {
-        let output = encode_weight_offload();
+    fn provider_weight_offload_metrics_are_process_activity_only() {
+        use nxrt_engine::execution_metrics::{GlobalOffloadStats, ProviderOffloadStats};
+        let mut output = String::new();
+        encode_weight_offload(
+            &mut output,
+            ProviderOffloadStats {
+                provider: "test_ep",
+                stats: GlobalOffloadStats::default(),
+            },
+        );
+        assert!(output.contains("onnx_genai_test_ep_weight_offload_hit_rate 0\n"));
+        assert!(!output.contains("onnx_genai_cuda_"));
+        output.clear();
+        encode_weight_offload(
+            &mut output,
+            ProviderOffloadStats {
+                provider: "cuda",
+                stats: GlobalOffloadStats {
+                    hits: u64::MAX,
+                    page_ins: u64::MAX,
+                    ..Default::default()
+                },
+            },
+        );
+        assert!(output.contains("onnx_genai_cuda_weight_offload_hit_rate 0.5\n"));
         for expected in [
             "# TYPE onnx_genai_cuda_weight_offload_page_ins_total counter",
             "# TYPE onnx_genai_cuda_weight_offload_hits_total counter",
@@ -1224,4 +959,7 @@ pub(crate) fn encode_llama_execution(
         }
     }
     output
+}
+pub(crate) fn rejections() -> u64 {
+    REGISTRY.rejections.load(Ordering::Relaxed)
 }

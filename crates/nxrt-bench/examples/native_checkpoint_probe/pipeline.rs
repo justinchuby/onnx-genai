@@ -1,0 +1,847 @@
+//! Compare serial and overlapping two-request schedules on one checkpoint.
+use super::apple;
+use anyhow::{Context, Result, ensure};
+use nxrt_engine::engine::FixedResidual;
+use nxrt_engine::{
+    DeviceCompatibilityDomain, DeviceMemoryAuthority, Engine, EngineConfig, EngineDecodeBackend,
+    HostMemoryAuthority, MemoryAuthorityProvider, NativeDecodeDevice, NativePluginHostResources,
+};
+use nxrt_memory_governor::{ProcessMemoryLimits, ProcessMemoryManager};
+use serde::Deserialize;
+use serde_json::json;
+use std::{
+    num::NonZeroUsize,
+    path::{Path, PathBuf},
+    sync::{Arc, OnceLock, mpsc},
+    time::Instant,
+};
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Config {
+    path: PathBuf,
+    library: PathBuf,
+    host_bytes: u64,
+    context: NonZeroUsize,
+    prompts: [String; 2],
+    decode_steps: NonZeroUsize,
+    runs: NonZeroUsize,
+    cuts: Vec<NonZeroUsize>,
+    min_gain_percent: Option<f64>,
+    /// Include two independent mapped decoders under the same total Host cap.
+    #[serde(default)]
+    compare_replicas: bool,
+    #[cfg(feature = "ane")]
+    id: Option<String>,
+    #[cfg(feature = "ane")]
+    decode_pair_us: Option<std::num::NonZeroU16>,
+    cpu_cores: Option<NonZeroUsize>,
+}
+
+impl Config {
+    fn prepare(&self) -> Result<Arc<nxrt_engine::PreparedModel>> {
+        let mut config = EngineConfig {
+            decode_backend: EngineDecodeBackend::Native,
+            native_device: Some(NativeDecodeDevice::Cpu),
+            context_limit: Some(self.context),
+            ..Default::default()
+        };
+        ensure!(
+            self.host_bytes >= 2,
+            "provide a Host budget for both workers"
+        );
+        config.limits.host_ram_limit = nxrt_scheduler::ResourceLimit::Bytes(self.host_bytes / 2);
+        config.gguf_import.fixed_attention = true;
+        Engine::prepare_model_source(&self.path, &config, None, Default::default())
+    }
+}
+
+struct Chunk {
+    stream: usize,
+    decode: bool,
+    hidden: FixedResidual,
+}
+type Slots = [[Option<FixedResidual>; 2]; 2];
+
+struct Reply {
+    chunk: Chunk,
+    token: u32,
+    done: Instant,
+    ms: f64,
+}
+
+fn receive(
+    rx: &mpsc::Receiver<Reply>,
+    slots: &mut Slots,
+    stream: usize,
+    decode: bool,
+) -> Result<(u32, f64, Instant)> {
+    let Reply {
+        chunk,
+        token,
+        ms,
+        done,
+    } = rx.recv()?;
+    ensure!(
+        chunk.stream == stream && chunk.decode == decode,
+        "out-of-order pipeline reply"
+    );
+    slots[stream][usize::from(decode)] = Some(chunk.hidden);
+    Ok((token, ms, done))
+}
+
+fn suffix(
+    config: &Config,
+    cut: usize,
+    rx: mpsc::Receiver<Chunk>,
+    tx: mpsc::SyncSender<Reply>,
+    ready: mpsc::Sender<Slots>,
+) -> Result<()> {
+    let model = config.prepare()?;
+    let device = plugin(config);
+    let mut stage = model.open_fixed_suffix(cut, device)?;
+    let tokenizer = model.tokenizer()?;
+    let buffers = |text: &str| -> Result<_> {
+        let rows = tokenizer
+            .encode(text)
+            .map_err(|e| anyhow::anyhow!("tokenize: {e}"))?
+            .len();
+        Ok([Some(stage.residual(rows)?), Some(stage.residual(1)?)])
+    };
+    let slots = [buffers(&config.prompts[0])?, buffers(&config.prompts[1])?];
+    if ready.send(slots).is_err() {
+        return Ok(());
+    }
+    for mut chunk in rx {
+        let start = Instant::now();
+        let logits = stage.decode(&mut chunk.hidden)?;
+        let vocab = *logits.shape.last().context("missing logits dimension")?;
+        let data = logits
+            .try_as_slice_f32()
+            .context("expected contiguous f32 logits")?;
+        let offset = data
+            .len()
+            .checked_sub(vocab)
+            .context("suffix logits shorter than the vocabulary; check the output shape")?;
+        let token = super::greedy_token(&data[offset..]).context("pipeline suffix logits")?;
+        let done = Instant::now();
+        if tx
+            .send(Reply {
+                chunk,
+                token,
+                done,
+                ms: done.duration_since(start).as_secs_f64() * 1000.,
+            })
+            .is_err()
+        {
+            break;
+        }
+    }
+    Ok(())
+}
+
+struct Candidate {
+    choice: Choice,
+    #[cfg(feature = "ane")]
+    plan: Option<nxrt_apple_placement::fleet::FleetPlan>,
+}
+
+fn prefix(
+    config: &Config,
+    cut: usize,
+    baseline: &Reference,
+    tx: mpsc::SyncSender<Chunk>,
+    rx: mpsc::Receiver<Reply>,
+    ready: mpsc::Receiver<Slots>,
+) -> Result<Option<Candidate>> {
+    let model = config.prepare()?;
+    let tokenizer = model.tokenizer()?;
+    let prompts = config
+        .prompts
+        .iter()
+        .map(|s| {
+            tokenizer
+                .encode(s)
+                .map_err(|e| anyhow::anyhow!("tokenize: {e}"))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    ensure!(
+        prompts.iter().all(|p| !p.is_empty()
+            && p.len()
+                .checked_add(config.decode_steps.get())
+                .is_some_and(|n| n <= config.context.get())),
+        "prompts and decode steps must fit the context"
+    );
+    let mut counters = None;
+    let mut stage = model.open_fixed_prefix(cut, |cpu| {
+        let ep = apple::provider(cpu, apple::profile(true), None)?;
+        counters = Some(ep.counters());
+        Ok(Arc::new(ep))
+    })?;
+    let mut slots = ready.recv()?;
+    let mut reference = None;
+    let mut costs = [Vec::new(), Vec::new()];
+    for round in 0..=config.runs.get() {
+        for overlap in [round % 2 == 1, round % 2 == 0] {
+            let start = Instant::now();
+            let mut predicted = [vec![], vec![]];
+            let mut bytes = 0;
+            let mut front_ms = 0.;
+            let mut back_ms = 0.;
+            let mut decode = start;
+            let mut first_prefix = None;
+            for step in 0..=config.decode_steps.get() {
+                for stream in 0..2 {
+                    // Two credits, one per stream. Only wait for the same stream's
+                    // previous token, so the other suffix may still be running.
+                    if overlap && step > 0 {
+                        let (token, ms, done) = receive(&rx, &mut slots, stream, step > 1)?;
+                        predicted[stream].push(token);
+                        if step == 1 {
+                            // FIFO suffix replies put the second prefill before
+                            // any decode result, even if its prefix ran early.
+                            decode = done;
+                        } else {
+                            back_ms += ms;
+                        }
+                    }
+                    let t = Instant::now();
+                    let is_decode = step != 0;
+                    let (past, ids) = if is_decode {
+                        (
+                            prompts[stream].len() + step - 1,
+                            std::slice::from_ref(&predicted[stream][step - 1]),
+                        )
+                    } else {
+                        (0, prompts[stream].as_slice())
+                    };
+                    let mut hidden = slots[stream][usize::from(is_decode)]
+                        .take()
+                        .context("pipeline credit exhausted")?;
+                    stage.encode(stream, past, ids, &mut hidden)?;
+                    bytes += hidden.byte_len();
+                    if is_decode {
+                        let done = Instant::now();
+                        front_ms += done.duration_since(t).as_secs_f64() * 1000.;
+                        first_prefix.get_or_insert((t, done));
+                    }
+                    tx.send(Chunk {
+                        stream,
+                        decode: is_decode,
+                        hidden,
+                    })
+                    .map_err(|_| anyhow::anyhow!("suffix exited"))?;
+                    if !overlap {
+                        let (token, ms, done) = receive(&rx, &mut slots, stream, is_decode)?;
+                        predicted[stream].push(token);
+                        if is_decode {
+                            back_ms += ms;
+                        } else {
+                            decode = done;
+                        }
+                    }
+                }
+            }
+            if overlap {
+                for (stream, target) in predicted.iter_mut().enumerate() {
+                    let (token, ms, _) = receive(&rx, &mut slots, stream, true)?;
+                    target.push(token);
+                    back_ms += ms;
+                }
+            }
+            let (begin, end) = first_prefix.context("missing decode prefix timing")?;
+            let early = decode.min(end).saturating_duration_since(begin);
+            let elapsed = decode.elapsed().as_secs_f64();
+            let wall = start.elapsed().as_secs_f64();
+            println!(
+                "{}",
+                json!({"round":round,"overlap":overlap,"cut":cut,"wall_ms":wall*1000.,"decode_ms":elapsed*1000.,"front_decode_ms":front_ms,"early_decode_ms":early.as_secs_f64()*1000.,"back_decode_ms":back_ms,"aggregate_decode_tps":2.*config.decode_steps.get() as f64/elapsed,"residual_bytes":bytes,"predicted":predicted})
+            );
+            if round > 0 {
+                costs[usize::from(overlap)].push(wall);
+            }
+            ensure!(
+                reference.get_or_insert_with(|| predicted.clone()) == &predicted,
+                "pipeline changed greedy output"
+            );
+        }
+    }
+    let counters = counters.context("missing stage counters")?;
+    println!(
+        "{}",
+        json!({"ane":counters.snapshot(),"staged_bytes":counters.staged_bytes()})
+    );
+    let serial = median(&mut costs[0]);
+    let parallel = median(&mut costs[1]);
+    let predictions =
+        reference.context("pipeline produced no predictions. Use at least one timed round")?;
+    let matches = predictions == baseline.tokens;
+    if !matches {
+        for (stream, (actual, expected)) in predictions.iter().zip(&baseline.tokens).enumerate() {
+            if let Some(step) = actual.iter().zip(expected).position(|(a, b)| a != b) {
+                println!(
+                    "{}",
+                    json!({"rejected_cut":cut,"stream":stream,"step":step,"expected":expected[step],"actual":actual[step]})
+                );
+            }
+        }
+    }
+    println!(
+        "{}",
+        json!({"cut":cut,"matches_whole":matches,"serial_ms":serial*1000.,"overlap_ms":parallel*1000.})
+    );
+    if !matches {
+        return Ok(None);
+    }
+    Ok(Some(Candidate {
+        #[cfg(feature = "ane")]
+        plan: config
+            .id
+            .as_deref()
+            .map(|id| {
+                let offers =
+                    apple::profile(true).estimate_regions(stage.compiled_graph(), baseline.rows)?;
+                assignment(
+                    config,
+                    baseline,
+                    id,
+                    Some((NonZeroUsize::new(cut).context("empty prefix")?, offers)),
+                    true,
+                )
+            })
+            .transpose()?,
+        choice: Choice {
+            cut,
+            overlap: parallel < serial,
+            seconds: serial.min(parallel),
+        },
+    }))
+}
+
+fn median(samples: &mut [f64]) -> f64 {
+    samples.sort_by(f64::total_cmp);
+    let n = samples.len();
+    (samples[(n - 1) / 2] + samples[n / 2]) / 2.
+}
+
+#[derive(Clone, Copy, serde::Serialize)]
+struct Choice {
+    cut: usize,
+    overlap: bool,
+    seconds: f64,
+}
+
+fn settings(config: &Config) -> EngineConfig {
+    let mut settings = EngineConfig {
+        decode_backend: EngineDecodeBackend::Native,
+        native_device: Some(plugin(config)),
+        context_limit: Some(config.context),
+        ..Default::default()
+    };
+    settings.limits.host_ram_limit = nxrt_scheduler::ResourceLimit::Bytes(config.host_bytes);
+    settings.gguf_import.fixed_attention = true;
+    settings
+}
+
+fn generate(engine: &mut Engine, prompt: &[u32], steps: usize, out: &mut Vec<u32>) -> Result<f64> {
+    let native = engine
+        .native_decode_session_mut()
+        .context("missing whole-model decoder")?;
+    native.reset()?;
+    let mut past = 0;
+    let mut token = 0;
+    let mut decode = Instant::now();
+    for step in 0..=steps {
+        let ids = if step == 0 {
+            prompt
+        } else {
+            std::slice::from_ref(&token)
+        };
+        let logits = native.decode_next_logits(ids, past)?;
+        past += ids.len();
+        let row = logits
+            .iter()
+            .next_back()
+            .context("missing whole-model logits")?;
+        token = super::greedy_token(row)
+            .with_context(|| format!("whole Drift logits at step {step}"))?;
+        out.push(token);
+        drop(logits);
+        if step == 0 {
+            decode = Instant::now();
+        }
+    }
+    Ok(decode.elapsed().as_secs_f64())
+}
+
+struct Reference {
+    serial: Choice,
+    tokens: [Vec<u32>; 2],
+    identity: Option<[u8; 32]>,
+    #[cfg(feature = "ane")]
+    rows: NonZeroUsize,
+}
+
+fn whole(config: &Config) -> Result<Reference> {
+    let target = settings(config);
+    let source = Engine::prepare_model_source(&config.path, &target, None, Default::default())?;
+    let identity = source.import_identity();
+    let mut engine = Engine::from_prepared(source, target)?;
+    let prompts = [
+        engine.tokenize(&config.prompts[0])?,
+        engine.tokenize(&config.prompts[1])?,
+    ];
+    ensure!(
+        prompts.iter().all(|p| !p.is_empty()
+            && p.len()
+                .checked_add(config.decode_steps.get())
+                .is_some_and(|n| n <= config.context.get())),
+        "prompts and decode steps must fit the context"
+    );
+    let mut samples = Vec::new();
+    let mut reference = None;
+    for round in 0..=config.runs.get() {
+        let start = Instant::now();
+        let mut predicted = [vec![], vec![]];
+        let mut elapsed = 0.;
+        for (prompt, out) in prompts.iter().zip(&mut predicted) {
+            elapsed += generate(&mut engine, prompt, config.decode_steps.get(), out)?;
+        }
+        let wall = start.elapsed().as_secs_f64();
+        println!(
+            "{}",
+            json!({"round":round,"cut":0,"wall_ms":wall*1000.,"aggregate_decode_tps":2.*config.decode_steps.get() as f64/elapsed,"predicted":predicted})
+        );
+        ensure!(
+            reference.get_or_insert_with(|| predicted.clone()) == &predicted,
+            "unstable whole-model predictions"
+        );
+        if round > 0 {
+            samples.push(wall);
+        }
+    }
+    Ok(Reference {
+        identity,
+        #[cfg(feature = "ane")]
+        rows: NonZeroUsize::new(prompts[0].len().max(prompts[1].len())).context("empty prompts")?,
+        serial: Choice {
+            cut: 0,
+            overlap: false,
+            seconds: median(&mut samples),
+        },
+        tokens: reference.unwrap(),
+    })
+}
+
+// Both owners share a process budget, immutable source and compiled programs.
+// Mutable KV and residual buffers remain private to each owner.
+struct PairBudget {
+    manager: ProcessMemoryManager,
+    host: OnceLock<HostMemoryAuthority>,
+    device: OnceLock<DeviceMemoryAuthority>,
+}
+
+impl MemoryAuthorityProvider for PairBudget {
+    fn process_memory_manager(&self) -> ProcessMemoryManager {
+        self.manager.clone()
+    }
+    fn host_authority(&self, host: u64, disk: u64) -> Result<HostMemoryAuthority> {
+        let shared = self
+            .host
+            .get_or_init(|| HostMemoryAuthority::new(host, disk));
+        ensure!(
+            (shared.host_limit(), shared.disk_limit()) == (host, disk),
+            "replicas requested different Host or disk limits. Use one shared budget for both workers"
+        );
+        Ok(shared.clone())
+    }
+    fn validate_limit(
+        &self,
+        domain: &DeviceCompatibilityDomain,
+        _: nxrt_engine::ResourceLimit,
+    ) -> Result<()> {
+        ensure!(
+            self.device.get().is_none_or(|v| v.domain() == domain),
+            "replicas requested different devices. Use the same mapped Drift plugin for both workers"
+        );
+        Ok(())
+    }
+    fn authority(
+        &self,
+        domain: &DeviceCompatibilityDomain,
+        bytes: u64,
+    ) -> Result<DeviceMemoryAuthority> {
+        let shared = self
+            .device
+            .get_or_init(|| DeviceMemoryAuthority::new(domain.clone(), bytes));
+        ensure!(
+            shared.domain() == domain && shared.limit_bytes() == bytes,
+            "replica device or budget changed. Use the same mapped Drift plugin and limits for both workers"
+        );
+        Ok(shared.clone())
+    }
+}
+
+fn verify_forwards(engine: &mut Engine, cut: usize, expected: u64) -> Result<()> {
+    let counts = engine
+        .native_decode_session_mut()
+        .context("missing worker")?
+        .fixed_pipeline_counts();
+    let required = (cut != 0).then_some([0, expected, 0]);
+    ensure!(
+        counts == required,
+        "cut {cut} expected whole/split/ineligible counts {required:?}, got {counts:?}. Check fixed attention and the plugin Host bindings before deploying"
+    );
+    Ok(())
+}
+
+fn pairs(engine: &mut Engine) -> Result<usize> {
+    Ok(engine
+        .native_decode_session_mut()
+        .context(
+            "lost Native worker while counting paired calls. Recheck the plugin configuration",
+        )?
+        .fixed_pipeline_pairs())
+}
+
+fn replicas(
+    config: &Config,
+    reference: &Reference,
+    target: EngineConfig,
+    cut: usize,
+) -> Result<(Choice, usize)> {
+    let budget: Arc<dyn MemoryAuthorityProvider> = Arc::new(PairBudget {
+        manager: ProcessMemoryManager::with_limits(ProcessMemoryLimits {
+            host_bytes: config.host_bytes,
+            ..ProcessMemoryLimits::UNLIMITED
+        })?,
+        host: OnceLock::new(),
+        device: OnceLock::new(),
+    });
+    let steps = config.decode_steps.get();
+    let expected = config
+        .runs
+        .get()
+        .checked_add(1)
+        .and_then(|r| r.checked_mul(steps.checked_add(1)?))
+        .context("too many forwards")? as u64;
+    let source = Engine::prepare_model_source(
+        &config.path,
+        &target,
+        Some(budget.clone()),
+        Default::default(),
+    )?;
+    ensure!(
+        source.import_identity() == reference.identity,
+        "checkpoint identity changed during calibration. Restore the original source and tokenizer, then retry"
+    );
+    let mut local = Engine::from_prepared_with_memory_authority_provider(
+        source,
+        target.clone(),
+        budget.clone(),
+    )?;
+    let factory = local.native_worker_factory(config.path.clone(), target, budget, true)?;
+    let prompt = local.tokenize(&config.prompts[0])?;
+    std::thread::scope(|scope| {
+        let (start, requests) = mpsc::sync_channel(0);
+        let (results, replies) = mpsc::sync_channel(0);
+        let worker = scope.spawn(move || -> Result<usize> {
+            let mut remote = factory.build_worker()?;
+            let prompt = remote.tokenize(&config.prompts[1])?;
+            let mut warm = 0;
+            for round in 0..=config.runs.get() {
+                // Let the caller report the original failure on early shutdown.
+                if requests.recv().is_err() {
+                    return Ok(0);
+                }
+                let mut out = Vec::new();
+                generate(&mut remote, &prompt, steps, &mut out)?;
+                if round == 0 {
+                    warm = pairs(&mut remote)?;
+                }
+                if results.send(out).is_err() {
+                    return Ok(0);
+                }
+            }
+            verify_forwards(&mut remote, cut, expected)?;
+            Ok(pairs(&mut remote)? - warm)
+        });
+        let mut warm = 0;
+        let measured = (|| -> Result<Choice> {
+            let mut samples = Vec::new();
+            for round in 0..=config.runs.get() {
+                let begin = Instant::now();
+                start.send(())?;
+                let mut out = Vec::new();
+                generate(&mut local, &prompt, steps, &mut out)?;
+                let predicted = [out, replies.recv()?];
+                let wall = begin.elapsed().as_secs_f64();
+                ensure!(
+                    predicted == reference.tokens,
+                    "concurrent cut {cut} diverged from the serial reference in round {round}; check the mapped checkpoint and plugin"
+                );
+                println!(
+                    "{}",
+                    json!({"round":round,"cut":cut,"replicas":true,"overlap":true,"wall_ms":wall*1000.,"predicted":predicted})
+                );
+                if round > 0 {
+                    samples.push(wall);
+                } else {
+                    warm = pairs(&mut local)?;
+                }
+            }
+            verify_forwards(&mut local, cut, expected)?;
+            Ok(Choice {
+                cut,
+                overlap: true,
+                seconds: median(&mut samples),
+            })
+        })();
+        drop(start);
+        drop(replies);
+        let remote_pairs = worker
+            .join()
+            .map_err(|_| anyhow::anyhow!("replica panicked"))?
+            .context("remote replica failed")?;
+        Ok((measured?, remote_pairs + (pairs(&mut local)? - warm)))
+    })
+}
+
+pub fn run(path: &Path) -> Result<()> {
+    let config: Config = serde_json::from_reader(std::fs::File::open(path)?)?;
+    ensure!(
+        !config.cuts.is_empty() && config.cuts.len() <= 16,
+        "supply 1 to 16 candidate cuts"
+    );
+    let margin = config.min_gain_percent.unwrap_or(3.);
+    ensure!(
+        (0.0..100.).contains(&margin),
+        "min_gain_percent must be in [0,100)"
+    );
+    #[cfg(feature = "ane")]
+    if let Some(id) = &config.id {
+        ensure!(
+            !id.trim().is_empty() && config.compare_replicas,
+            "export requires a nonempty catalog id and compare_replicas=true"
+        );
+    }
+    #[cfg(feature = "ane")]
+    ensure!(
+        config.decode_pair_us.is_none() || config.id.is_some(),
+        "decode_pair_us is a worker trial. Supply a catalog id and compare_replicas=true"
+    );
+    if let Some(cores) = config.cpu_cores {
+        nxrt_engine::interop::set_cpu_decode_thread_budget(Some(cores.get()))
+            .map_err(anyhow::Error::msg)?;
+    }
+    let reference = whole(&config)?;
+    let serial = reference.serial;
+    let direct = if config.compare_replicas {
+        let (parallel, _) = replicas(&config, &reference, settings(&config), 0)?;
+        println!(
+            "{}",
+            json!({"serial_whole_seconds":serial.seconds,"replica_seconds":parallel.seconds})
+        );
+        choose(serial, parallel, 0.)
+    } else {
+        serial
+    };
+    let mut winner = direct;
+    #[cfg(feature = "ane")]
+    let mut deployment = (direct, None);
+    for &candidate in &config.cuts {
+        let cut = candidate.get();
+        let (tx, rx) = mpsc::sync_channel(1);
+        let (reply, out) = mpsc::sync_channel(2);
+        let (ready, wait) = mpsc::channel();
+        let result = std::thread::scope(|scope| {
+            let worker = scope.spawn(|| suffix(&config, cut, rx, reply, ready));
+            let result = prefix(&config, cut, &reference, tx, out, wait);
+            worker
+                .join()
+                .map_err(|_| anyhow::anyhow!("suffix panicked"))??;
+            result
+        })?;
+        let Some(result) = result else { continue };
+        #[cfg(feature = "ane")]
+        if let Some(mut plan) = result.plan {
+            let replay = |plan: &nxrt_apple_placement::fleet::FleetPlan| -> Result<_> {
+                let mut target = settings(&config);
+                plan.configure(&plan.models[0].id, &config.path, &mut target)?;
+                let (measured, pairs) = replicas(&config, &reference, target, cut)?;
+                println!(
+                    "{}",
+                    json!({"replica_cut":cut,"seconds":measured.seconds,"paired_dispatches":pairs,"candidate_plan":plan})
+                );
+                Ok((measured, pairs))
+            };
+            let (mut measured, _) = replay(&plan)?;
+            if let Some(wait) = config.decode_pair_us {
+                plan.models[0].decode_pair_us = Some(wait);
+                let (paired, count) = replay(&plan)?;
+                if count > 0 && choose(measured, paired, margin).seconds < measured.seconds {
+                    measured = paired;
+                } else {
+                    plan.models[0].decode_pair_us = None;
+                }
+            }
+            if measured.seconds < deployment.0.seconds {
+                deployment = (measured, Some(plan));
+            }
+        }
+        if result.choice.seconds < winner.seconds {
+            winner = result.choice;
+        }
+    }
+    let selected = choose(direct, winner, margin);
+    println!(
+        "{}",
+        json!({"selected":selected,"min_gain_percent":margin,"whole_seconds":direct.seconds})
+    );
+    #[cfg(feature = "ane")]
+    if let Some(id) = &config.id {
+        let chosen = choose(direct, deployment.0, margin);
+        let plan = if chosen.cut == 0 {
+            assignment(&config, &reference, id, None, chosen.overlap)?
+        } else {
+            deployment.1.context("missing measured pipeline plan")?
+        };
+        plan.validate()?;
+        println!("{}", json!({"deployment":chosen}));
+        println!("{}", serde_json::to_string(&plan)?);
+    }
+    Ok(())
+}
+
+#[cfg(feature = "ane")]
+fn assignment(
+    config: &Config,
+    reference: &Reference,
+    id: &str,
+    prefix: Option<(NonZeroUsize, Vec<nxrt_ep_ane::prefill::RegionEstimate>)>,
+    concurrent: bool,
+) -> Result<nxrt_apple_placement::fleet::FleetPlan> {
+    use nxrt_apple_placement::fleet::{Assignment, FleetPlan, Regions, Route};
+    let profile = apple::profile(true);
+    let mut bytes = 0u64;
+    let split = prefix.is_some();
+    let route = if let Some((cut, offers)) = prefix {
+        let mut regions = Vec::new();
+        for offer in offers {
+            bytes = bytes
+                .checked_add(offer.weight_bytes.get() as u64)
+                .context("prefix budget overflow")?;
+            regions.push((offer.node.0, offer.weight_bytes));
+        }
+        Route::Pipeline {
+            prefill_only: false,
+            cut,
+            regions: Regions(regions),
+        }
+    } else {
+        Route::Drift
+    };
+    Ok(FleetPlan {
+        cpu_cores: config.cpu_cores,
+        ane_weight_bytes: bytes,
+        ane_max_regions: None,
+        load: Default::default(),
+        models: vec![Assignment {
+            id: id.into(),
+            path: config.path.canonicalize()?,
+            identity: reference
+                .identity
+                .context("export requires an imported checkpoint")?,
+            context: config.context,
+            prompt_rows: reference.rows,
+            ane_blockwise: false,
+            ane_linear: split && profile.linear_prefill,
+            ane_direct_input: split,
+            ane_tile_rows: split.then_some(profile.tile_rows),
+            decode_pair_us: None,
+            workers: NonZeroUsize::new(if concurrent { 2 } else { 1 }),
+            route,
+        }],
+    })
+}
+
+// Apply the margin once against unsplit execution, never between adjacent cuts.
+fn choose(direct: Choice, candidate: Choice, margin: f64) -> Choice {
+    if candidate.seconds < direct.seconds * (1. - margin / 100.) {
+        candidate
+    } else {
+        direct
+    }
+}
+
+#[test]
+fn compare_against_unsplit_with_a_noise_margin() {
+    let direct = Choice {
+        cut: 0,
+        overlap: false,
+        seconds: 1.,
+    };
+    let replicas = Choice {
+        cut: 0,
+        overlap: true,
+        seconds: 0.90,
+    };
+    let faster = choose(direct, replicas, 0.);
+    assert!(faster.overlap);
+    assert!(
+        !choose(
+            direct,
+            Choice {
+                seconds: 1.,
+                ..replicas
+            },
+            0.
+        )
+        .overlap
+    );
+    assert_eq!(
+        choose(
+            faster,
+            Choice {
+                cut: 2,
+                overlap: true,
+                seconds: 0.89
+            },
+            3.
+        )
+        .cut,
+        0
+    );
+    let split = Choice {
+        cut: 4,
+        overlap: true,
+        seconds: 0.99,
+    };
+    assert_eq!(choose(direct, split, 3.).cut, 0);
+    assert_eq!(choose(direct, split, 0.).cut, 4);
+    assert_eq!(
+        choose(
+            direct,
+            Choice {
+                seconds: 0.91,
+                ..split
+            },
+            3.
+        )
+        .cut,
+        4
+    );
+    assert_eq!(median(&mut [92., 90., 110., 94.]), 93.);
+}
+
+fn plugin(config: &Config) -> NativeDecodeDevice {
+    NativeDecodeDevice::Plugin {
+        library: config.library.clone(),
+        registration_name: None,
+        session_options: Default::default(),
+        provider_name: "ml_drift:metal".into(),
+        require_full_graph: true,
+        dimension_overrides: vec![],
+        plugin_host_resources: Some(NativePluginHostResources::MappedWeights),
+    }
+}

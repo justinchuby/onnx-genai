@@ -1,6 +1,39 @@
 //! Runtime session, generation, and prefix-connector APIs.
 
 use super::*;
+
+#[cfg(feature = "native-backend")]
+#[derive(Clone, Copy)]
+enum NativePipelineCache {
+    Ordinary,
+    MediaHost,
+    StatelessMediaHost,
+    MediaDevice(SessionId),
+}
+
+#[cfg(feature = "native-backend")]
+struct NativePipelineInvocation<'a> {
+    request: PipelineGenerateRequest,
+    cache: NativePipelineCache,
+    windowed: Option<(
+        usize,
+        crate::multimodal::windowed_image::WindowedTurnFeatures<'a>,
+    )>,
+}
+
+#[cfg(feature = "native-backend")]
+impl NativePipelineCache {
+    fn is_media(self) -> bool {
+        !matches!(self, Self::Ordinary)
+    }
+
+    fn invocation_owner(self) -> Option<SessionId> {
+        match self {
+            Self::MediaDevice(owner) => Some(owner),
+            _ => None,
+        }
+    }
+}
 #[cfg(feature = "native-backend")]
 use crate::PipelineGenerateRequest;
 
@@ -458,6 +491,216 @@ impl Engine {
     }
 
     #[cfg(feature = "native-backend")]
+    /// Run one stateless text or still-image request on an explicitly prepared
+    /// Native CPU windowed-image Engine. Use the decoder's original delimiter
+    /// tokens for image requests. Coordinates and continuation are derived
+    /// internally; applications cannot bind or override worker inputs.
+    pub fn generate_windowed_cpu(
+        &mut self,
+        request: GenerateRequest,
+        image: Option<crate::multimodal::windowed_image::WindowedImageInput<'_>>,
+        control: Option<crate::GenerationControl>,
+    ) -> anyhow::Result<GenerateResult> {
+        let worker = self
+            ._prepared_model
+            .as_ref()
+            .and_then(|prepared| prepared.windowed_image_worker())
+            .filter(|worker| worker.kv_tier() == nxrt_memory_api::Tier::Host)
+            .context("windowed CPU generation requires a decoder prepared with windowed_image_max_peak_kv_bytes and its original mmproj")?;
+        let image = image.map(|input| worker.plan_image(input)).transpose()?;
+        let cache = if image.is_some() {
+            NativePipelineCache::MediaHost
+        } else {
+            NativePipelineCache::Ordinary
+        };
+        self.generate_windowed_cpu_inner(request, image, cache, control, None, None)
+    }
+
+    /// Execute a model-bound chat image without reparsing its encoded header
+    /// or accepting a replacement prompt or raw workflow inputs. Output
+    /// callbacks fire only after the Native owner commits and the non-reusable
+    /// image state is retired. A pre-commit failure preserves the previous owner.
+    #[cfg(feature = "native-backend")]
+    pub fn generate_prepared_windowed_cpu(
+        &mut self,
+        image: crate::multimodal::windowed_image::PreparedWindowedChatImage,
+        options: GenerateOptions,
+        control: Option<crate::GenerationControl>,
+        admission: Option<&mut dyn FnMut()>,
+        callback: Option<&mut GenerateTokenCallback<'_>>,
+    ) -> anyhow::Result<GenerateResult> {
+        self.worker_for_prepared_windowed_image(&image)?;
+        self.generate_windowed_cpu_inner(
+            GenerateRequest {
+                prompt: GeneratePrompt::TokenIds(image.tokens),
+                options,
+            },
+            Some(image.input),
+            NativePipelineCache::StatelessMediaHost,
+            control,
+            admission,
+            callback,
+        )
+    }
+
+    /// Execute a model-bound image on a dedicated strict eager Native CUDA
+    /// decoder. The CPU produces embeddings and positions for the existing
+    /// eager input bridge; the Device allocator governs KV. No reusable state
+    /// from this request survives success or abort.
+    #[cfg(feature = "native-cuda")]
+    pub fn generate_prepared_windowed_cuda(
+        &mut self,
+        image: crate::multimodal::windowed_image::PreparedWindowedChatImage,
+        mut options: GenerateOptions,
+        control: Option<crate::GenerationControl>,
+    ) -> anyhow::Result<GenerateResult> {
+        self.workflow.require_execution_admitted()?;
+        let worker = self.worker_for_prepared_windowed_image(&image)?;
+        anyhow::ensure!(
+            worker.kv_tier() == nxrt_memory_api::Tier::Device,
+            "disposable windowed CUDA image generation requires windowed_cuda_image_max_peak_kv_bytes on the admitted CUDA decoder"
+        );
+        options.validate()?;
+        self.validate_adapter_request(&options)?;
+        anyhow::ensure!(
+            matches!(options.speculative_mode, None | Some(SpeculativeMode::None))
+                && options.num_speculative_tokens.is_none(),
+            "disposable windowed CUDA image generation does not support speculation; disable speculative_mode and omit num_speculative_tokens"
+        );
+        let native = self
+            .native_session
+            .as_ref()
+            .context("missing governed windowed CUDA decoder")?;
+        anyhow::ensure!(
+            self.native_sessions.is_empty()
+                && self.native_default_session.is_none()
+                && self.native_active_session.is_none()
+                && native.current_len() == 0,
+            "disposable windowed CUDA image generation cannot replace an existing decoder owner; close named sessions or use a dedicated empty Engine"
+        );
+        let hard_max = native.cuda_hard_kv_len().context(
+            "governed windowed CUDA decoder has no loaded physical KV limit; reload the model on Native CUDA",
+        )?;
+        let maximum = options
+            .max_context
+            .map_or(hard_max, |requested| requested.min(hard_max));
+        if image.prompt_rows() >= maximum {
+            return Err(crate::ContextLimitError::ExceededPrompt {
+                maximum,
+                prompt_tokens: image.prompt_rows(),
+            }
+            .into());
+        }
+        // The worker clamps output to the remaining context, then the
+        // existing scheduler admits it once before projection.
+        options.max_context = Some(maximum);
+        let bound = worker.plan(image.tokens, options, Some(image.input), 0, control)?;
+        let owner = self.create_native_session_state()?;
+        let result = self.generate_bound_windowed_image(
+            bound,
+            NativePipelineCache::MediaDevice(owner),
+            None,
+            None,
+        );
+        let retirement = self.close_session(owner).context(
+            "retire disposable windowed CUDA image owner; reload the Engine if retirement fails",
+        );
+        match (result, retirement) {
+            (result, Ok(())) => result,
+            (Ok(_), Err(error)) => Err(error),
+            (Err(error), Err(retirement)) => Err(error.context(format!("{retirement:#}"))),
+        }
+    }
+
+    #[cfg(feature = "native-backend")]
+    fn worker_for_prepared_windowed_image(
+        &self,
+        image: &crate::multimodal::windowed_image::PreparedWindowedChatImage,
+    ) -> anyhow::Result<&crate::multimodal::windowed_image::WindowedImageWorker> {
+        self._prepared_model
+            .as_ref()
+            .filter(|model| Arc::ptr_eq(model, &image.model))
+            .and_then(|model| model.windowed_image_worker())
+            .context("prepared windowed chat image belongs to a different loaded model; prepare the image with this worker's model")
+    }
+
+    #[cfg(feature = "native-backend")]
+    fn generate_windowed_cpu_inner(
+        &mut self,
+        request: GenerateRequest,
+        image: Option<(usize, nxrt_preprocess::image::PlannedEncodedImage<'_>)>,
+        cache: NativePipelineCache,
+        control: Option<crate::GenerationControl>,
+        admission: Option<&mut dyn FnMut()>,
+        callback: Option<&mut GenerateTokenCallback<'_>>,
+    ) -> anyhow::Result<GenerateResult> {
+        self.workflow.require_execution_admitted()?;
+        let worker = self
+            ._prepared_model
+            .as_ref()
+            .and_then(|prepared| prepared.windowed_image_worker())
+            .filter(|worker| worker.kv_tier() == nxrt_memory_api::Tier::Host)
+            .context("windowed CPU generation requires a decoder prepared with windowed_image_max_peak_kv_bytes and its original mmproj")?;
+        request.options.validate()?;
+        self.validate_adapter_request(&request.options)?;
+        reject_native_request_speculation(&request.options)?;
+        anyhow::ensure!(
+            image.is_none() || matches!(&request.prompt, GeneratePrompt::TokenIds(_)),
+            "windowed CPU image insertion requires pretokenized text and its actual vision delimiters"
+        );
+        let tokens = self.tokenize_prompt(&request.prompt)?;
+        let inventory = self.require_tokenizer()?.token_id_inventory();
+        anyhow::ensure!(
+            tokens.iter().all(|&id| inventory.contains(id)),
+            "windowed CPU prompt contains an ID absent from the actual tokenizer; use the admitted tokenizer without virtual media sentinels"
+        );
+        anyhow::ensure!(
+            self.native_active_session.is_none()
+                || self.native_active_session == self.native_default_session,
+            "windowed CPU worker cannot replace an active named session; use a separate stateless worker"
+        );
+        let native = self
+            .native_session
+            .as_mut()
+            .context("windowed CPU worker lost its Native decoder")?;
+        anyhow::ensure!(
+            native.supports_past_snapshots(),
+            "windowed CPU worker requires restorable Host-owned Native state"
+        );
+        let retained = native.past_snapshot_bytes()?;
+        let bound = worker.plan(tokens, request.options, image, retained, control)?;
+        self.generate_bound_windowed_image(bound, cache, admission, callback)
+    }
+
+    #[cfg(feature = "native-backend")]
+    fn generate_bound_windowed_image(
+        &mut self,
+        bound: crate::multimodal::windowed_image::BoundWindowedTurn<'_>,
+        cache: NativePipelineCache,
+        admission: Option<&mut dyn FnMut()>,
+        callback: Option<&mut GenerateTokenCallback<'_>>,
+    ) -> anyhow::Result<GenerateResult> {
+        let (mut request, prompt_rows, features) = bound.into_parts();
+        let control = request.generation_control.take();
+        let generation = GenerateRequest {
+            prompt: request.request.prompt.clone(),
+            options: request.request.options.clone(),
+        };
+        self.generate_native_cold_with_callback_with_bound_adapters(
+            generation,
+            ToolCallPolicy::Disabled,
+            control.as_ref(),
+            admission,
+            callback,
+            Some(NativePipelineInvocation {
+                request,
+                cache,
+                windowed: Some((prompt_rows, features)),
+            }),
+        )
+    }
+
+    #[cfg(feature = "native-backend")]
     pub(super) fn generate_native_pipeline_with_callbacks(
         &mut self,
         mut request: PipelineGenerateRequest,
@@ -474,14 +717,52 @@ impl Engine {
             options: request.request.options.clone(),
         };
         self.with_native_parameter_bindings(bindings, |engine| {
-            engine.generate_native_cold_with_callback_with_bound_adapters(
+            let media = engine
+                ._prepared_model
+                .as_ref()
+                .and_then(|model| model.image_input_contract())
+                .is_some_and(|contract| request.inputs.contains_key(contract.encoded_input));
+            let cache = if !media {
+                NativePipelineCache::Ordinary
+            } else if engine
+                .native_session
+                .as_ref()
+                .is_some_and(|native| native.supports_past_snapshots())
+            {
+                // Host can roll back the old physical media boundary, even
+                // though its lexical tokens cannot prove a reusable prefix.
+                NativePipelineCache::MediaHost
+            } else {
+                anyhow::ensure!(
+                    !engine.native_active_session.is_some_and(|id| {
+                        engine.native_default_session != Some(id)
+                            && engine.native_session.as_ref().is_some_and(|native| {
+                                native.current_len() != 0 && !native.supports_past_snapshots()
+                            })
+                    }),
+                    "paired media generation cannot replace the active named Native device state; close the conversation or use a separate worker for stateless media"
+                );
+                NativePipelineCache::MediaDevice(engine.create_native_session_state()?)
+            };
+            let result = engine.generate_native_cold_with_callback_with_bound_adapters(
                 generation,
                 policy,
                 control.as_ref(),
                 admission_callback,
                 callback,
-                Some(request),
-            )
+                Some(NativePipelineInvocation {
+                    request,
+                    cache,
+                    windowed: None,
+                }),
+            );
+            if let Some(id) = cache.invocation_owner() {
+                engine.native_sessions.remove(&id);
+                if engine.native_active_session == Some(id) {
+                    engine.native_active_session = None;
+                }
+            }
+            result
         })
     }
 
@@ -493,9 +774,16 @@ impl Engine {
         control: Option<&crate::pipeline::GenerationControl>,
         mut admission_callback: Option<&mut dyn FnMut()>,
         callback: Option<&mut GenerateTokenCallback<'_>>,
-        mut pipeline_request: Option<PipelineGenerateRequest>,
+        pipeline: Option<NativePipelineInvocation<'_>>,
     ) -> anyhow::Result<GenerateResult> {
-        self.workflow.discard_committed_output_publications();
+        let (mut pipeline_request, cache, windowed) = pipeline
+            .map_or((None, NativePipelineCache::Ordinary, None), |pipeline| {
+                (Some(pipeline.request), pipeline.cache, pipeline.windowed)
+            });
+        let invocation_owner = cache.invocation_owner();
+        if windowed.is_none() {
+            self.workflow.discard_committed_output_publications();
+        }
         self.resolve_native_speculation_options(&mut request.options);
         reject_native_request_speculation(&request.options)?;
         request.options.validate()?;
@@ -515,20 +803,24 @@ impl Engine {
         if prompt_tokens.is_empty() && pipeline_request.is_none() {
             anyhow::bail!("prompt must contain at least one token");
         }
-        let prompt_positions = match pipeline_request.as_ref().and_then(|request| {
-            self._prepared_model
-                .as_ref()
-                .and_then(|model| model.image_input_contract())
-                .filter(|contract| request.inputs.contains_key(contract.encoded_input))
-        }) {
-            Some(contract) => prompt_tokens
-                .len()
-                .checked_add(contract.feature_positions)
-                .context("expanded Native prompt positions overflow")?,
-            None => prompt_tokens.len(),
+        let prompt_positions = match windowed.as_ref().map(|(rows, _)| *rows) {
+            Some(rows) => rows,
+            None => {
+                let image_positions =
+                    match (self._prepared_model.as_ref(), pipeline_request.as_ref()) {
+                        (Some(model), Some(request)) => model.image_feature_positions(request)?,
+                        _ => 0,
+                    };
+                prompt_tokens
+                    .len()
+                    .checked_add(image_positions)
+                    .context("expanded Native prompt positions overflow")?
+            }
         };
-        options.max_context = self.max_context_for_request(&options);
-        self.apply_generation_context_limit(prompt_positions, &mut options)?;
+        if windowed.is_none() {
+            options.max_context = self.max_context_for_request(&options);
+            self.apply_generation_context_limit(prompt_positions, &mut options)?;
+        }
         let chain = self
             .build_governed_processor_chain(
                 &mut options,
@@ -558,7 +850,10 @@ impl Engine {
             "workflow producer inputs require ordinary per-step Native decode; disable speculative token blocks for this request"
         );
         // Cold describes input reuse, not retirement of newly evaluated state.
-        let retained = self.default_native_session()?;
+        let retained = match invocation_owner {
+            Some(owner) => owner,
+            None => self.default_native_session()?,
+        };
         let next_version = self.next_native_commit_version(retained)?;
         let scheduler_session_id = retained;
         // Admit isolated proposer storage before reset/workspace preparation.
@@ -578,14 +873,14 @@ impl Engine {
                 &prompt_tokens,
                 chain.allocation_scope().clone(),
             )?),
-            Some((NativeSpeculationKind::Qwen4Mtp, width)) => {
+            Some((NativeSpeculationKind::GgufMtp, width)) => {
                 let runner = self
                     .proposer_pool
                     .lock()
                     .map_err(|_| anyhow::anyhow!("proposer pool lock poisoned"))?
                     .mtp()
-                    .context("Qwen4 MTP request has no loaded MTP sidecar in proposer pool; attach one with --mtp-model or POST /v1/speculative")?;
-                Some(crate::native_speculative::NativeSpeculativeExecution::qwen4_mtp(runner, width))
+                    .context("GGUF MTP request has no loaded MTP sidecar in proposer pool; attach one with --mtp-model or POST /v1/speculative")?;
+                Some(crate::native_speculative::NativeSpeculativeExecution::gguf_mtp(runner, width))
             }
             Some((NativeSpeculationKind::DFlash2, width)) => {
                 let runner = self
@@ -652,6 +947,47 @@ impl Engine {
                 return Err(error);
             }
         };
+
+        if let Some((_, planned)) = windowed {
+            // Both the scheduler slot and the original owner's undo are held.
+            // The projector uses its own session and cannot mutate the decoder.
+            let project = (|| {
+                if planned.has_image()
+                    && let Some(control) = control
+                {
+                    control.check(crate::GenerationBoundary::BeforeImageProjection)?;
+                }
+                let request = pipeline_request
+                    .as_mut()
+                    .context("windowed worker lost its bound workflow request")?;
+                let worker = self
+                    ._prepared_model
+                    .as_ref()
+                    .and_then(|prepared| prepared.import())
+                    .and_then(|imported| imported.windowed_image.as_ref())
+                    .context("windowed CPU worker lost its prepared projector")?;
+                let features = worker.project(planned, || {
+                    let resources = self
+                        .governor
+                        .managed_cpu_memory_resources(Default::default())?;
+                    Ok(Arc::new(
+                        nxrt_ep_cpu::CpuExecutionProvider::initialized_with_resources(resources)?,
+                    ))
+                })?;
+                request.inputs.insert("image.features".into(), features);
+                Ok::<_, anyhow::Error>(())
+            })();
+            if let Err(error) = project {
+                self.scheduler.complete(scheduler_session_id);
+                return match turn.abort_before_execution() {
+                    Ok(()) => Err(error),
+                    Err(abort) => Err(error.context(format!(
+                        "discard the unstarted windowed CPU turn: {abort:#}"
+                    ))),
+                };
+            }
+            self.workflow.discard_committed_output_publications();
+        }
 
         let begin_generation = (|| {
             self.prepare_native_semantic_owner(
@@ -769,11 +1105,11 @@ impl Engine {
                                     .context("Native n-gram plan lost its prepared proposer")?,
                             )
                         }
-                        NativeSpeculationKind::Qwen4Mtp => {
+                        NativeSpeculationKind::GgufMtp => {
                             crate::native_speculative::NativeSpeculativeDriver::from_execution(
                                 native_session,
                                 prepared_speculation.context(
-                                    "Native Qwen4 MTP cold request lost its prepared proposer",
+                                    "Native GGUF MTP cold request lost its prepared proposer",
                                 )?,
                             )
                         }
@@ -842,7 +1178,7 @@ impl Engine {
                 self.last_speculative_stats = stats;
                 if let Ok(mut pool) = self.proposer_pool.lock() {
                     let strategy = match plan.kind {
-                        NativeSpeculationKind::Qwen4Mtp => "mtp",
+                        NativeSpeculationKind::GgufMtp => "mtp",
                         NativeSpeculationKind::DFlash2 => "dflash2",
                         NativeSpeculationKind::Dmtp => "dmtp",
                         NativeSpeculationKind::GgufEagle3 => "eagle3",
@@ -895,11 +1231,15 @@ impl Engine {
             if let Some(control) = control {
                 control.require_commit()?;
             }
-            let history = self.admit_native_token_history(
-                chain.allocation_scope().clone(),
-                &prompt_tokens,
-                &result.token_ids,
-            )?;
+            let history = if cache.is_media() {
+                TokenIds::default()
+            } else {
+                self.admit_native_token_history(
+                    chain.allocation_scope().clone(),
+                    &prompt_tokens,
+                    &result.token_ids,
+                )?
+            };
             result.prepare_history(history)
         });
         super::turn_lifecycle::resolve_turn(
@@ -910,12 +1250,20 @@ impl Engine {
             result,
             |engine, turn, prepared| {
                 let committed = turn.commit()?;
-                engine
-                    .native_sessions
-                    .get_mut(&retained)
-                    .expect("exclusive Native commit retains its logical owner")
-                    .commit_version = next_version;
+                if invocation_owner.is_none() {
+                    engine
+                        .native_sessions
+                        .get_mut(&retained)
+                        .expect("exclusive Native commit retains its logical owner")
+                        .commit_version = next_version;
+                }
                 let (mut result, history, map) = prepared.complete(committed)?;
+                if invocation_owner.is_some() {
+                    // This decoder boundary contains media rows, not a
+                    // token-only prefix. Never publish it to the request cache.
+                    result.retained_cache_tokens = 0;
+                    return Ok((result, ()));
+                }
                 let stamp = engine.touch_native_session();
                 let state = engine
                     .native_sessions
@@ -923,20 +1271,33 @@ impl Engine {
                     .expect("admitted default cache remains until commit");
                 state.tokens = history;
                 state.retained_execution = None;
-                if let Some(map) = map {
+                if cache.is_media() {
+                    state.ngram_checkpoint = None;
+                } else if let Some(map) = map {
                     state.ngram_checkpoint = Some(map);
                 }
                 state.last_access = stamp;
                 engine.native_active_session = Some(retained);
                 engine.evict_native_sessions(retained);
-                result.retained_cache_tokens = engine
-                    .native_session
-                    .as_ref()
-                    .context("committed Native cache is absent")?
-                    .current_len();
+                result.retained_cache_tokens = if cache.is_media() {
+                    0
+                } else {
+                    engine
+                        .native_session
+                        .as_ref()
+                        .context("committed Native cache is absent")?
+                        .current_len()
+                };
                 Ok((result, ()))
             },
-            |_, _| Ok(()),
+            |engine, _| {
+                if matches!(cache, NativePipelineCache::StatelessMediaHost) {
+                    engine.reset_session(retained).context(
+                        "stateless image generation committed but its non-reusable Native state could not be retired; reload the worker",
+                    )?;
+                }
+                Ok(())
+            },
             |engine, turn, reason| turn.abort(engine, reason).map(|_| ()),
             |engine| {
                 engine.scheduler.complete(scheduler_session_id);

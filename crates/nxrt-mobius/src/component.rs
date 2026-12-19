@@ -15,6 +15,25 @@ pub struct TensorBinding {
     pub packed_format: Option<String>,
 }
 
+impl TensorBinding {
+    /// GGUF exporters may pad a tensor's outer rank with singleton axes. Keep
+    /// those axes at storage, but remove them only at the semantic boundary.
+    pub(crate) fn trim_leading_singletons(&mut self, rank: usize) {
+        while self.logical_shape.len() > rank && self.logical_shape[0] == 1 {
+            self.logical_shape.remove(0);
+        }
+    }
+
+    pub(crate) fn has_redundant_storage_axes(&self) -> bool {
+        let n = self.storage_shape.len();
+        let m = self.logical_shape.len();
+        self.packed_format.is_none()
+            && n > m
+            && self.storage_shape[..n - m].iter().all(|&d| d == 1)
+            && self.storage_shape[n - m..] == self.logical_shape
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct LinearWeights {
     pub weight: String,

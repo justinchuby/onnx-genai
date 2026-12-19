@@ -3329,7 +3329,7 @@ async fn resources_and_metrics_track_worker1_host_release_without_worker0_comman
 
     handle
         .engine
-        .workers
+        .test_workers()
         .sender_for(crate::worker::WorkerId::new(1))
         .unwrap()
         .send(DriverCommand::Panic)
@@ -3469,9 +3469,9 @@ fn multiple_native_cpu_workers_have_distinct_physical_slots() {
         .expect("resolve Native model")
         .expect("loaded Native model");
     assert_eq!(handle.engine.worker_statuses().len(), 2);
-    assert_eq!(handle.engine.native_slots.len(), 2);
-    let first = handle.engine.native_slots[0].as_ref().unwrap();
-    let second = handle.engine.native_slots[1].as_ref().unwrap();
+    assert_eq!(handle.engine.test_slots().len(), 2);
+    let first = handle.engine.test_slots()[0].as_ref().unwrap();
+    let second = handle.engine.test_slots()[1].as_ref().unwrap();
     assert!(
         !Arc::ptr_eq(first, second),
         "physical status is per owner, not one shared logical slot"
@@ -3480,101 +3480,10 @@ fn multiple_native_cpu_workers_have_distinct_physical_slots() {
 }
 
 #[cfg(feature = "native-backend")]
-pub(crate) fn external_weight_mtp_worker_fixture() -> tempfile::TempDir {
-    use nxrt_loader::proto::onnx;
-    use prost::Message;
-    let source =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-mtp-full");
-    let root = tempfile::tempdir().unwrap();
-    std::fs::create_dir(root.path().join("mtp")).unwrap();
-    for file in [
-        "tokenizer.json",
-        "embedding.f32",
-        "lm_head.f32",
-        "mtp/model.onnx.textproto",
-    ] {
-        std::fs::copy(source.join(file), root.path().join(file)).unwrap();
-    }
-    let metadata = std::fs::read_to_string(source.join("inference_metadata.yaml")).unwrap();
-    std::fs::write(
-        root.path().join("inference_metadata.yaml"),
-        metadata.replace("artifact: model.onnx.textproto", "artifact: model.onnx"),
-    )
-    .unwrap();
-    let bytes = nxrt_loader::read_model_binary(
-        source.join("model.onnx.textproto"),
-        &nxrt_loader::OnnxLoadLimits::default(),
-    )
-    .unwrap();
-    let mut model = onnx::ModelProto::decode(bytes.as_slice()).unwrap();
-    let tensor = model
-        .graph
-        .as_mut()
-        .unwrap()
-        .initializer
-        .iter_mut()
-        .find(|tensor| tensor.name == "transformer.wte.weight")
-        .unwrap();
-    let payload = std::mem::take(&mut tensor.raw_data);
-    assert!(!payload.is_empty());
-    // The exact original tensor payload is unchanged. Padding is real mapped
-    // backing whose full capacity must be preadmitted, not a guessed model bill.
-    let referenced = payload.len();
-    let mut backing = payload;
-    backing.resize(backing.len().max(64 * 1024), 0);
-    std::fs::write(root.path().join("weights.bin"), backing).unwrap();
-    tensor.data_location = onnx::tensor_proto::DataLocation::External as i32;
-    tensor.external_data = [
-        ("location", "weights.bin".to_owned()),
-        ("offset", "0".to_owned()),
-        ("length", referenced.to_string()),
-    ]
-    .into_iter()
-    .map(|(key, value)| onnx::StringStringEntryProto {
-        key: key.into(),
-        value,
-    })
-    .collect();
-    std::fs::write(root.path().join("model.onnx"), model.encode_to_vec()).unwrap();
-    root
-}
-
+#[path = "../../../../tests/fixtures/serving_mtp.rs"]
+mod serving_mtp;
 #[cfg(feature = "native-backend")]
-pub(crate) fn explicit_native_mtp_worker_config(path: &std::path::Path) -> EngineConfig {
-    // Opt into the existing canonical MTP loader without altering the fixture's
-    // false distribution-preserving declaration or the production defaults.
-    let metadata: serde_yaml::Value =
-        serde_yaml::from_slice(&std::fs::read(path.join("inference_metadata.yaml")).unwrap())
-            .unwrap();
-    assert_eq!(
-        metadata["speculative"]["distribution_preserving"].as_bool(),
-        Some(false)
-    );
-    let proposer = metadata["speculative"]["proposer"].as_str().unwrap();
-    let execution = &metadata["speculative"]["proposal_execution"];
-    let head =
-        metadata["pipeline"]["workflow"]["components"][proposer]["implementation"]["artifact"]
-            .as_str()
-            .unwrap();
-    EngineConfig {
-        decode_backend: EngineDecodeBackend::Native,
-        native_device: Some(nxrt_engine::NativeDecodeDevice::Cpu),
-        speculative_mode: nxrt_engine::SpeculativeMode::Mtp(nxrt_engine::MtpConfig {
-            head_model: path.join(head),
-            target_hidden_output: execution["target_hidden"]["output"]
-                .as_str()
-                .unwrap()
-                .into(),
-            embedding_weights: path.join("embedding.f32"),
-            lm_head_weights: path.join("lm_head.f32"),
-            vocab_size: usize::try_from(metadata["model"]["vocab_size"].as_u64().unwrap()).unwrap(),
-            hidden_size: usize::try_from(execution["hidden_size"].as_u64().unwrap()).unwrap(),
-            kv_mode: nxrt_ort::MtpDraftKvMode::HiddenThreaded,
-            num_speculative_tokens: EngineConfig::default().num_speculative_tokens,
-        }),
-        ..Default::default()
-    }
-}
+pub(crate) use serving_mtp::*;
 
 #[cfg(feature = "native-backend")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3606,7 +3515,7 @@ async fn native_parallel_shared_host_quota_rolls_back_failed_model_and_same_load
     let manager = authorities.process_memory_manager();
     let measured = crate::state::build_handle_with_authorities(
         &spec("measure", true),
-        &config,
+        &config.runtime_config(),
         authorities.clone(),
     )
     .unwrap();
@@ -3660,7 +3569,7 @@ async fn native_parallel_shared_host_quota_rolls_back_failed_model_and_same_load
     let automatic_manager = automatic_authorities.process_memory_manager();
     let rejected = crate::state::build_handle_with_authorities(
         &spec("automatic", true),
-        &automatic,
+        &automatic.runtime_config(),
         automatic_authorities,
     );
     let error = match rejected {
@@ -3746,8 +3655,8 @@ async fn native_parallel_shared_host_quota_rolls_back_failed_model_and_same_load
     let retry = router.oneshot(load()).await.unwrap();
     assert!(retry.status().is_success(), "{}", json_body(retry).await);
     let beta = state.registry.lookup_loaded("beta").unwrap().unwrap();
-    assert_eq!(beta.engine.native_slots.len(), 2);
-    assert!(beta.engine.native_slots.iter().all(Option::is_some));
+    assert_eq!(beta.engine.test_slots().len(), 2);
+    assert!(beta.engine.test_slots().iter().all(Option::is_some));
     beta.engine.shutdown();
 }
 
@@ -4322,15 +4231,19 @@ async fn resources_get_and_admin_vram_override_report_governor_state() {
 
 #[tokio::test]
 async fn explicit_max_batch_above_one_is_refused_on_non_batching_backend() {
-    // tiny-llm is a plain past/present model with no shared KV buffer on the CPU
-    // EP, so it cannot batch. An explicit `--max-batch 4` must be refused at
-    // startup (issue #750), not silently accepted and served one-at-a-time.
+    // Native CPU now admits interleaved slots. Explicitly constrain the
+    // decoder to one row, then ask the scheduler for a width it cannot honor.
     let model_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-llm");
     let error = match AppState::load_with_config(
         &model_dir,
         Some("tiny-llm".to_string()),
         ServerConfig {
             parallel: ParallelWorkerCount::ONE,
+            #[cfg(feature = "native-backend")]
+            engine_config: EngineConfig {
+                native_decode_batch: Some(1),
+                ..Default::default()
+            },
             max_batch: Some(4),
             ..ServerConfig::default()
         },
@@ -4752,7 +4665,7 @@ async fn stalled_output_route_does_not_block_another_completion() {
         .try_acquire_owned()
         .unwrap();
     driver
-        .workers
+        .test_workers()
         .primary_sender()
         .expect("driver worker is running")
         .send(DriverCommand::Generate {
@@ -4901,45 +4814,6 @@ fn kv_cache_dtype_rejects_garbage_values() {
             "'{bad}' should be rejected as an invalid KV dtype"
         );
     }
-}
-
-#[cfg(feature = "native-cuda")]
-#[test]
-fn native_device_parser_accepts_cuda_index() {
-    use crate::state::parse_native_device;
-    use nxrt_engine::NativeDecodeDevice;
-
-    assert_eq!(parse_native_device("cpu").unwrap(), NativeDecodeDevice::Cpu);
-    assert_eq!(
-        parse_native_device("cuda").unwrap(),
-        NativeDecodeDevice::Cuda { index: None }
-    );
-    assert_eq!(
-        parse_native_device("cuda:3").unwrap(),
-        NativeDecodeDevice::Cuda { index: Some(3) }
-    );
-    assert!(parse_native_device("webgpu").is_err());
-}
-
-#[cfg(all(feature = "native-backend", not(feature = "native-cuda")))]
-#[test]
-fn native_device_parser_rejects_cuda_without_cuda_feature() {
-    use crate::state::parse_native_device;
-
-    assert!(parse_native_device("cpu").is_ok());
-    // Assert the facts, not the sentence: the message must name the feature that
-    // actually gates this path and give a usable rebuild command. The previous
-    // assertion pinned `'cuda' feature`, a name that no longer exists, so it kept
-    // passing after the rename while the message became unactionable.
-    let message = parse_native_device("cuda:0").unwrap_err();
-    assert!(
-        message.contains("native-cuda"),
-        "message must name the real gating feature: {message}"
-    );
-    assert!(
-        message.contains("--features native-cuda"),
-        "message must give a usable rebuild command: {message}"
-    );
 }
 
 #[test]

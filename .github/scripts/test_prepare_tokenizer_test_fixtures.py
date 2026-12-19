@@ -42,6 +42,13 @@ class FixturePreparationTests(unittest.TestCase):
         fixtures.prepare([self.entry], self.cache, self.output, self.opener)
         self.assertEqual((self.output / "small.txt").read_bytes(), self.payload)
 
+    def test_llama_vocabulary_uses_pinned_public_source(self):
+        self.entry["name"] = "ggml-vocab-qwen35.gguf"
+        fixtures.prepare([self.entry], self.cache, self.output, self.opener)
+        self.opener.open.assert_called_once_with(
+            f"https://raw.githubusercontent.com/ggml-org/llama.cpp/{fixtures.LLAMA_REVISION}/models/ggml-vocab-qwen35.gguf",
+            timeout=45)
+
     def test_corrupt_cached_hash_preserved_and_refused(self):
         self.cache.mkdir()
         bad = b"x" * len(self.payload)
@@ -120,6 +127,7 @@ class FixturePreparationTests(unittest.TestCase):
         fixtures.load_manifest()
         mutations = [lambda d: d.update(revision="main"),
                      lambda d: d.update(dataset="other/repo"),
+                     lambda d: d.update(llama_cpp_revision="master"),
                      lambda d: d["files"][0].update(name="../escape"),
                      lambda d: d["files"][0].update(sha256="0" * 40),
                      lambda d: d["files"].append(d["files"][0]),

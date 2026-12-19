@@ -940,7 +940,7 @@ impl WorkflowGenerationCursor {
             TurnPublicationMode::CommitOnly,
             &runtime.worker.session_allocation_scope,
         )?;
-        let journal = OutputPublicationJournal::new_with_publication_mode(
+        let mut journal = OutputPublicationJournal::new_with_publication_mode(
             transaction.id(),
             &runtime.plan.workflow,
             transaction.output_baselines()?,
@@ -950,6 +950,10 @@ impl WorkflowGenerationCursor {
                 super::output::OutputSelection::All,
                 super::output::OutputSelection::Except,
             ),
+        )?;
+        journal.prepare_stream_storage(
+            &mut destination.queue.borrow_mut(),
+            request.request.options.max_new_tokens,
         )?;
         let turn = NativeResponsePublicationTurn {
             transaction,
@@ -1124,34 +1128,53 @@ impl WorkflowGenerationCursor {
     /// Read through the package's declared outputs, exactly as a completed pass
     /// is: an emit into a row-wise output lands on its rows, and reading the
     /// bare name would find nothing and call that "emitted nothing".
-    pub(crate) fn emitted_tokens(&self, runtime: &WorkflowRuntime) -> anyhow::Result<Vec<i64>> {
+    pub(crate) fn emitted_token_value(
+        &self,
+        runtime: &WorkflowRuntime,
+    ) -> anyhow::Result<Option<&Value>> {
         let workflow = &runtime.plan.workflow;
         let Some((output, declaration)) = workflow
             .outputs
             .iter()
             .find(|(_, output)| output.role == nxrt_metadata::WorkflowOutputRole::Tokens)
         else {
-            return Ok(Vec::new());
+            return Ok(None);
         };
         let mut generation =
             GenerationTokenOutput::new(output, &declaration.contract, workflow.serving.is_none())?;
-        let values = clone_pipeline_tensors(&self.values)?;
-        let outputs =
-            runtime.package_outputs(values, self.telemetry.row_outputs.clone(), Vec::new());
-        let rows = outputs.rows(output);
+        // Read the same declared aggregate or positional row as package_outputs.
+        // Cloning every live workflow value here copies unrelated tensors at
+        // every streaming commit, even when only the token output is needed.
+        let mut rows = self.token_rows(output);
+        let first = rows.next();
         anyhow::ensure!(
-            rows.len() <= 1,
-            "generation cannot flatten multi-row ragged output '{output}'; consume semantic row \
-             streams with the tensor workflow API instead"
+            rows.next().is_none(),
+            "generation cannot flatten multi-row ragged output '{output}'; consume semantic row streams with the tensor workflow API instead"
         );
-        let Some(value) = outputs
-            .aggregate(output)
-            .or_else(|| rows.first().map(|(_, value)| *value))
+        let Some(value) = self
+            .values
+            .get(output)
+            .or_else(|| first.map(|(_, value)| value))
         else {
-            return Ok(Vec::new());
+            return Ok(None);
         };
         generation.validate_chunk(None, value, None, &WorkflowEmitMode::Replace, None)?;
-        value.to_vec_i64().map_err(Into::into)
+        Ok(Some(value))
+    }
+
+    fn token_rows(&self, output: &str) -> impl Iterator<Item = (usize, &Value)> {
+        self.telemetry
+            .row_outputs
+            .get(output)
+            .into_iter()
+            .flatten()
+            .enumerate()
+            .filter_map(|(row, name)| {
+                if name.is_empty() {
+                    return None;
+                }
+                self.values.get(name).map(|value| (row, value))
+            })
     }
 
     /// Tokens the loop emitted, per request-aligned row.
@@ -1172,25 +1195,19 @@ impl WorkflowGenerationCursor {
             .outputs
             .iter()
             .find(|(_, output)| output.role == nxrt_metadata::WorkflowOutputRole::Tokens)
-            .map(|(name, _)| name.clone())
+            .map(|(name, _)| name)
         else {
             return Ok(Vec::new());
         };
-        let values = clone_pipeline_tensors(&self.values)?;
-        let outputs =
-            runtime.package_outputs(values, self.telemetry.row_outputs.clone(), Vec::new());
-        let rows = outputs.rows(&output);
-        if rows.is_empty() {
-            return Ok(outputs
-                .aggregate(&output)
-                .map(|value| value.to_vec_i64())
-                .transpose()?
-                .into_iter()
-                .collect());
-        }
-        let mut emitted = vec![Vec::new(); rows.iter().map(|(row, _)| row + 1).max().unwrap_or(0)];
-        for (row, value) in rows {
+        let mut emitted = Vec::new();
+        for (row, value) in self.token_rows(output) {
+            emitted.resize_with(row + 1, Vec::new);
             emitted[row] = value.to_vec_i64()?;
+        }
+        if emitted.is_empty()
+            && let Some(value) = self.values.get(output)
+        {
+            emitted.push(value.to_vec_i64()?);
         }
         Ok(emitted)
     }

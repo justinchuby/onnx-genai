@@ -866,9 +866,14 @@ impl ResizeKernel {
             ));
         }
         if self.use_fast_nd_path(inputs[0].dtype) {
-            return self.run_fast_nd(inputs, outputs, workspace);
+            self.run_fast_nd(inputs, outputs, workspace)?;
+        } else {
+            self.run_separable(inputs, outputs, workspace)?;
         }
-        self.run_separable(inputs, outputs, workspace)
+        if outputs[0].shape.contains(&0) {
+            return Ok(());
+        }
+        self.runtime.synchronize()
     }
 
     fn plan_separable(
@@ -1113,14 +1118,13 @@ impl ResizeKernel {
         }
         let rank = input.shape.len();
         if rank == 0 || (schedule.pass_axes.is_empty() && !schedule.has_outside) {
-            unsafe {
+            return unsafe {
                 self.runtime.dtod(
                     cuptr(input.data_ptr::<u8>() as *const c_void),
                     cuptr(output.data_ptr_mut::<u8>() as *const c_void),
                     out_bytes,
-                )?;
-            }
-            return self.runtime.synchronize();
+                )
+            };
         }
         let ws_base = if schedule.total_bytes == 0 {
             0u64
@@ -1264,7 +1268,7 @@ impl ResizeKernel {
             }
             .map_err(|e| driver_err("launch Resize tf_crop_and_resize finalize", e))?;
         }
-        self.runtime.synchronize()
+        Ok(())
     }
 
     fn run_fast_nd(
@@ -1430,7 +1434,7 @@ impl ResizeKernel {
             .arg(&interpolation_mode)
             .arg(&coordinate_mode)
             .arg(&nearest_mode);
-        let launch = unsafe {
+        unsafe {
             builder.launch(LaunchConfig {
                 grid_dim: (
                     output_elements.div_ceil(BLOCK as u64).clamp(1, 65_535) as u32,
@@ -1441,8 +1445,8 @@ impl ResizeKernel {
                 shared_mem_bytes: 0,
             })
         }
-        .map_err(|error| driver_err("launch Resize", error));
-        launch.and_then(|_| self.runtime.synchronize())
+        .map_err(|error| driver_err("launch Resize", error))?;
+        Ok(())
     }
 }
 

@@ -374,15 +374,16 @@ impl OutboundGraphReader {
             unsafe { Self::read_constant_initializer_names(api, graph_ptr) }
                 .inspect_err(|reason| trace_metadata_failure("constant provenance", reason))
                 .unwrap_or_default();
-        let initializer_metadata = unsafe {
-            Self::read_initializer_metadata(
-                api,
-                graph_ptr,
-                &constant_initializer_names,
-                read_initializer_payloads,
-            )
+        let initializer_metadata = if read_initializer_payloads {
+            unsafe {
+                Self::read_initializer_metadata(api, graph_ptr, &constant_initializer_names, |_| {
+                    true
+                })
+            }
             .inspect_err(|reason| trace_metadata_failure("numeric payload", reason))
             .unwrap_or_default()
+        } else {
+            HashMap::new()
         };
 
         let mut absent_output_dtypes = HashMap::new();
@@ -826,6 +827,41 @@ impl OutboundGraphReader {
     /// Owned immutable numeric metadata copied within the callback's lifetime.
     pub fn initializer_metadata(&self) -> &HashMap<String, Arc<nxrt_ir::TensorData>> {
         &self.initializer_metadata
+    }
+
+    /// SAFETY: `graph` is the live callback projection used to construct `self`.
+    pub(crate) unsafe fn device_rewrite_metadata(
+        &self,
+        graph: *const ort::OrtGraph,
+    ) -> Result<HashMap<String, Arc<nxrt_ir::TensorData>>, String> {
+        unsafe { self.device_rewrite_metadata_from_api(crate::status::host_api(), graph) }
+    }
+
+    unsafe fn device_rewrite_metadata_from_api(
+        &self,
+        api: *const ort::OrtApi,
+        graph: *const ort::OrtGraph,
+    ) -> Result<HashMap<String, Arc<nxrt_ir::TensorData>>, String> {
+        let names = self
+            .graph
+            .nodes()
+            .values()
+            .flat_map(|node| {
+                crate::shared_shapes::native_shape_operands(node)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|&slot| node.inputs().get(slot).copied().flatten())
+                    .filter_map(|id| self.graph.value(id).name.as_deref())
+            })
+            .collect::<HashSet<_>>();
+        if names.is_empty() {
+            return Ok(HashMap::new());
+        }
+        unsafe {
+            Self::read_initializer_metadata(api, graph, &self.constant_initializer_names, |name| {
+                names.contains(name)
+            })
+        }
     }
 
     /// Map our internal `NodeId` back to the ORT node's index in the original
@@ -1528,9 +1564,9 @@ impl OutboundGraphReader {
         api: *const ort::OrtApi,
         graph: *const ort::OrtGraph,
         constants: &HashSet<String>,
-        read_payloads: bool,
+        read_payload: impl Fn(&str) -> bool,
     ) -> Result<HashMap<String, Arc<nxrt_ir::TensorData>>, String> {
-        if !read_payloads || constants.is_empty() {
+        if constants.is_empty() {
             return Ok(HashMap::new());
         }
         let mut result = HashMap::new();
@@ -1545,7 +1581,7 @@ impl OutboundGraphReader {
             let name = unsafe { CStr::from_ptr(name) }
                 .to_string_lossy()
                 .into_owned();
-            if !constants.contains(&name) {
+            if !constants.contains(&name) || !read_payload(&name) {
                 continue;
             }
             if let Some(tensor) = unsafe { Self::read_numeric_metadata(api, info) }
@@ -2256,7 +2292,7 @@ mod tests {
         let graph = (&bias as *const Fixture).cast();
         let constants = HashSet::from(["bias".into()]);
         let read = |payloads| unsafe {
-            OutboundGraphReader::read_initializer_metadata(&api, graph, &constants, payloads)
+            OutboundGraphReader::read_initializer_metadata(&api, graph, &constants, |_| payloads)
                 .unwrap()
         };
         assert!(read(false).is_empty());
@@ -2307,6 +2343,18 @@ mod tests {
             absent_output_dtypes: HashMap::new(),
         };
         assert_eq!(reader.ownable_partition_initializers(), Some(vec![weight]));
+        assert!(
+            unsafe {
+                reader.device_rewrite_metadata_from_api(&api, (&bias as *const Fixture).cast())
+            }
+            .unwrap()
+            .is_empty()
+        );
+        assert_eq!(
+            bias.initializer_reads.load(Ordering::Relaxed),
+            1,
+            "even a small ordinary weight must not be looked up for Device matching"
+        );
         let mut uploads = 0;
         unsafe {
             reader.with_weight_bytes_from_api(&api, info.cast(), &[weight], |weights| {
@@ -2339,6 +2387,45 @@ mod tests {
         assert_eq!(uploads, 1);
         assert_eq!(large.initializer_reads.load(Ordering::Relaxed), 1);
         assert_eq!(large.data_reads.load(Ordering::Relaxed), 1);
+
+        let mut reader = reader;
+        let mut graph = Graph::new();
+        let x = graph.create_named_value("x", DataType::Float32, nxrt_ir::static_shape([1]));
+        graph.add_input(x);
+        let axes = graph.create_named_value("bias", DataType::Int64, nxrt_ir::static_shape([1]));
+        let y = graph.create_value(DataType::Float32, nxrt_ir::static_shape([1, 1]));
+        let mut node = Node::new(NodeId(0), "Unsqueeze", vec![Some(x), Some(axes)], vec![y]);
+        node.version = Some(13);
+        graph.insert_node(node);
+        reader.graph = graph;
+        for (extent, data, expected_reads) in [
+            (1, [vec![0], 0_i64.to_ne_bytes().to_vec()].concat(), 1),
+            (1, vec![], 1),
+            (65, vec![], 0),
+        ] {
+            let fixture = Fixture {
+                dtype: ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64,
+                dims: vec![extent],
+                device: ort::OrtMemoryInfoDeviceType_CPU,
+                data,
+                initializer_reads: AtomicUsize::new(0),
+                data_reads: AtomicUsize::new(0),
+            };
+            let facts = unsafe {
+                reader.device_rewrite_metadata_from_api(&api, (&fixture as *const Fixture).cast())
+            };
+            if extent > 1 {
+                assert!(facts.unwrap().is_empty());
+            } else if fixture.data.is_empty() {
+                assert!(facts.unwrap_err().contains("initializer 'bias' metadata:"));
+            } else {
+                assert_eq!(facts.unwrap()["bias"].data.as_slice(), 0_i64.to_le_bytes());
+            }
+            assert_eq!(
+                fixture.initializer_reads.load(Ordering::Relaxed),
+                expected_reads
+            );
+        }
 
         for (dtype, dims, device, expected_reads) in [
             (

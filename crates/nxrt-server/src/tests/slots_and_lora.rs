@@ -141,7 +141,7 @@ mod native_slots_http {
         let (entered, entered_rx) = std::sync::mpsc::sync_channel(1);
         let (release, release_rx) = std::sync::mpsc::sync_channel(1);
         driver
-            .workers
+            .test_workers()
             .primary_sender()
             .unwrap()
             .send(DriverCommand::Block {
@@ -461,7 +461,7 @@ mod lora_http {
         let (entered, entered_rx) = std::sync::mpsc::sync_channel(1);
         let (release, release_rx) = std::sync::mpsc::sync_channel(1);
         driver
-            .workers
+            .test_workers()
             .primary_sender()
             .unwrap()
             .send(DriverCommand::Block {
@@ -798,7 +798,7 @@ mod lora_http {
         let (entered, entered_rx) = std::sync::mpsc::sync_channel(1);
         let (release, release_rx) = std::sync::mpsc::sync_channel(1);
         driver
-            .workers
+            .test_workers()
             .primary_sender()
             .unwrap()
             .send(DriverCommand::Block {
@@ -942,14 +942,14 @@ mod lora_http {
             .engine
             .clone();
         driver
-            .workers
+            .test_workers()
             .primary_sender()
             .unwrap()
             .send(DriverCommand::Panic)
             .await
             .unwrap();
         timeout(Duration::from_secs(5), async {
-            while driver.workers.primary_sender().is_ok() {
+            while driver.test_workers().primary_sender().is_ok() {
                 tokio::task::yield_now().await;
             }
         })

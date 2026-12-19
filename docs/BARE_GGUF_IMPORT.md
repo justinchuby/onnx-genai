@@ -1,7 +1,7 @@
 # Bare GGUF in-memory construction
 
-The Native CPU model front door opens a regular immutable GGUF source and builds
-an executable typed graph with canonical inference metadata in memory. Shared
+Native GGUF import opens an immutable GGUF source and builds an executable
+typed graph with canonical inference metadata in memory. Shared
 Rust builders live in `nxrt-mobius`; GGUF is an input frontend. This path
 uses neither a generated ONNX file nor a writable conversion-cache directory.
 Ordinary ONNX/package resolution retains its existing confinement rules.
@@ -13,11 +13,14 @@ require complete typed implementations. Unsupported source semantics
 fail with their actual field. The former bounded graph recipes remain regression
 oracles, rather than the production architecture expansion mechanism.
 
-Native placement resolves once from actual session options and explicit device
-overrides. An unset device is admitted when the canonical resolver selects CPU;
-the prepared capability retains that placement for loading and worker reuse.
-A resolved/explicit accelerator remains outside the current direct-import CPU integration and refuses
-before source admission, without silently selecting CPU.
+The loader resolves the native device from session options and explicit
+overrides before admitting the source, then retains that choice for worker
+reuse. Direct import supports CPU, built-in CUDA in `native-cuda` builds,
+hybrid expert placement, and compatible native plugin placement. The selected
+route must be available and admit the model's graph and weight bindings. An
+unsupported or unavailable device does not silently select CPU. ONNX Runtime
+reference execution uses a compatible model package or exported graph rather
+than the admitted bare GGUF source.
 
 For legacy GGUF companions declaring `clip.has_llava_projector`, the
 `clip.vision.projection_dim` field describes CLIP's own head. The separate
@@ -34,6 +37,145 @@ matching batch-one Float32 NCHW input and rejects grids whose score and mask
 intermediates exceed its 512 MiB feasibility limit. Windowed GGUF admission still
 refuses this profile: the serving path does not yet bind a request's resolved
 grid to the corresponding graph or use its feature count for admission.
+
+For NemoChonk Nano, point `nxrt generate` at the first decoder shard and keep
+the other shard in the same directory. The importer keeps the original packed
+expert banks and uses Float32 KV and recurrent state. Choose a context budget
+appropriate for the available memory; at or below the checkpoint's indexer
+TopK, the graph omits indexer scoring and state because no causal key is
+excluded. Above TopK, sparse selection is supported by the graph, but the
+append-cache fallback can copy growing KV and indexer state; short-context
+performance does not characterize this path.
+
+For text speculation, load the matching standalone draft with `--mtp-model`
+(not as the decoder). The draft consumes the target's normalized hidden rows,
+has its own sparse-MQA cache, and proposes tokens that the target verifies.
+Use `--speculative-aliases` to compare `nemo@mtp` and `nemo@plain` without
+reloading the target. `GET /v1/speculative?model=nemo` reports draft activity.
+Partial acceptance on this target can require recurrent-state replay; enabling
+MTP does not guarantee a throughput improvement.
+
+```sh
+nxrt serve NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf \
+  --backend native --device cpu --model-id nemo --ctx-size 512 \
+  --host-ram-limit 96GiB --parallel 1 --no-mmproj \
+  --mtp-model mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf \
+  --spec-type mtp --spec-draft-max 2 --speculative-aliases
+```
+
+In a Native CPU smoke using the published Q4_K_XL target and Q8_0 draft,
+both aliases returned the same greedy completion text for "What is the
+capital of France?"; MTP accepted 6 of 14 proposals across 10 verification
+steps. This checks verification and rollback, not throughput.
+
+For image requests, replace `--no-mmproj` and the speculative options with
+`--mmproj mmproj-F16.gguf`. Send one `image_url` content part (a `data:image/png;base64,...`
+URL also works) and a text part to `POST /v1/chat/completions`. The Pixtral
+companion uses OpenCV-style float bicubic resize, caps the longest edge, and
+aligns both edges to whole patch-merge groups without square padding. One
+symbolic vision graph uses the actual patch rows and columns for rotary
+coordinates and the channel-major merger. A 279×139 image resizes to 280×140
+and has a 10×5 merged grid: 50 patch features and four learned row separators,
+followed by the lexical `[IMG_END]` token. Context admission uses this actual
+feature count. The published chat template moves a single trailing image ahead
+of the user text. Using the F16 projector on a red-left, blue-right test image
+of that size, NemoChonk answered: "The left side is red, and the right side is
+blue."
+`/apply-template` does not retrieve the image: it returns the span boundary and
+text token count, with `null` for the two counts that depend on image size.
+
+The legacy shared `clip.projector_type=qwen2.5o` names a combination:
+`qwen2.5vl_merger` for vision and `qwen2a` for audio. It is not a valid
+per-modality selector. Explicit modality selectors take precedence.
+Automatic Qwen2A audio admission remains disabled. The Mobius fixed-mel
+projector task accepts caller-preprocessed Float32 mel features for a fixed
+frame count: its numbered stem uses strides 1 and 2, and non-overlapping
+stride-2 average pooling before the final normalization drops an incomplete
+pair. The task reports the exact projected frame count without admitting
+encoded audio. It rejects nonreference block topology and bounds batch-one
+Float32 dense score intermediates to 512 MiB before graph construction.
+This per-shape runtime feasibility check is independent of learned position
+capacity and the importer node, tensor, and inline byte limits; it does not
+guarantee the whole model fits in memory. The vision selection does not bypass
+windowed-projector admission checks. Combined companions must bind
+audio projector weights through `mm.a.*`; unscoped `mm.*` belongs to vision.
+Audio-only companions may use scoped and legacy unscoped names for distinct
+projector slots, but duplicate aliases for the same slot are rejected.
+
+For standalone decoder verification, `nxrt_mobius::gguf::build_mrope` lowers
+declared `qwen2vl.rope.dimension_sections` into an explicit INT64
+`[3, batch, tokens]` position input ordered as temporal, height, width. The
+caller supplies the rotary continuation coordinate independently of the
+physical KV length. Ordinary GGUF builds retain the linear position contract;
+this opt-in graph does not enable multimodal serving.
+
+For an explicit Native CPU image request, `WindowedImageSession` pairs
+admitted decoder and projector sources. It accepts one encoded still-image
+prefill with caller-tokenized text and its image delimiters, then text-only
+appends. The decoder's own embedded `tokenizer.chat_template` must render one
+typed image as a literal opener, placeholder and closer, all distinct special
+tokens in its tokenizer. The complete image probe must contain this triple
+exactly once at the image boundary, and the text control must contain none of
+those tokens. A companion config cannot supply or override these
+roles. Remove the placeholder, keeping the opener and closer immediately around
+the feature insertion. Text-only appends must not contain any of the three
+image tokens. This checks token placement, not how the caller rendered the
+prompt. The same byte-bound image plan
+supplies the projected row count and rotary coordinates. The session returns
+last-row logits and keeps physical KV rows separate from rotary continuation.
+Set `WindowedImageOptions::max_peak_kv_bytes`
+to cap the combined Host payload of committed and replacement K/V tensors.
+Requests exceeding that cap are rejected before allocating the position tape,
+decoding pixels, or executing an append, independently of the physical context
+limit. The cap is not a memory reservation and does not include weights,
+activations, or workspace.
+This API is not a CLI or HTTP serving route and does not admit audio or mixed
+media.
+
+For an explicit Native CPU Engine worker, prepare the original GGUF and its
+windowed `mmproj` with `GgufImportPolicy::windowed_image_max_peak_kv_bytes`.
+Call `Engine::generate_windowed_cpu` with an optional `WindowedImageInput`
+for a stateless image or text request. The Engine binds the prefill tape and
+rotary continuation together after checking the exact splice, context, and
+peak Host KV including retained rollback state. It acquires a scheduler slot
+and the existing Native rollback reservation before decoding pixels or running
+the projector. If projection fails or the caller cancels before projection,
+the prior decoder is not reset.
+The supplied byte slice is bounded before preprocessing;
+this cap is not process RSS accounting. Raw workflow inputs cannot enter this
+route.
+
+To opt into one still image per stateless `/v1/chat/completions` request:
+
+```sh
+nxrt serve /read-only/models/model.gguf --backend native --device cpu \
+  --mmproj /read-only/models/mmproj.gguf \
+  --gguf-windowed-image-max-peak-kv-bytes 1073741824
+```
+
+Send one `image_url` part with text in the user message and request only one
+completion (`n` or `n_cmpl` set to 1, or omitted). The decoder's original template
+must render its image markers, which the server checks before fetching the image.
+Prompt usage counts the exact image features. After a successful turn the
+stateless image KV is retired before response content is published.
+Use a separate ordinary decoder for text-only serving. Responses and Messages
+endpoints do not admit this opt-in image path, nor does it admit audio, mixed
+media, persistent sessions, slots, or CUDA.
+
+The separate Engine-only `GgufImportPolicy::windowed_cuda_image_max_peak_kv_bytes`
+opt-in requires an explicit single-sequence Native CUDA device with governed,
+on-demand Device allocation. Bind the original decoder template and image with
+`PreparedModel::prepare_windowed_chat_prompt` and call
+`Engine::generate_prepared_windowed_cuda` on a dedicated empty Engine. The
+projector and embedding/position producer run on Host; only the decoder runs
+on CUDA, through eager routed inputs without CPU decoder fallback. A request
+retires its logical KV owner on success or failure instead of publishing a
+reusable cache. The worker also enforces the loaded decoder's hard physical
+context before projection and shortens the output budget to the remaining
+context. The byte ceiling bounds the logical KV payload; the Device
+governor separately accounts for actual allocations, including reusable
+physical capacity. This opt-in does not enable CUDA image HTTP, capture,
+speculation, audio, mixed media, or named continuation.
 
 ## Resources
 

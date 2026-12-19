@@ -4,16 +4,25 @@ use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
 use nxrt_ep_api::{
-    Cost, DeviceBuffer, EpConfig, EpError, ExecutionProvider, Fence, Kernel, KernelMatch,
-    NodeRunState, Result, WorkspacePlanning,
+    Cost, DeviceBuffer, EpConfig, EpError, ExecutionProvider, Fence, GraphKernelRequest,
+    GraphKernelScope, Kernel, KernelMatch, NodeRunState, Result, WorkspacePlanning,
 };
-use nxrt_ir::{DataType, DeviceId, DeviceType, GraphView, Node, NodeIndex, Shape, TensorLayout};
+use nxrt_ir::{
+    DataType, DeviceId, DeviceType, Graph, GraphView, Node, NodeId, NodeIndex, Shape, TensorLayout,
+};
 
+use crate::attention::{self, Attention};
 use crate::hip::{CopyKind, HipDevice, HipKernel};
 use crate::hiprtc::HipRtc;
 use crate::matmul::{self, MatMul};
 use crate::migraphx::Migraphx;
-use crate::q8_projection::{Projection, Q8Geometry};
+use crate::rms_norm::{self, RmsNorm};
+use crate::rotary_phase::{self, RotaryPhase};
+use crate::{
+    PackedGeometry,
+    packed_get_rows::GetRows,
+    packed_projection::{Encoding, Projection},
+};
 
 /// Linux AMD GPU provider using the HIP and MIGraphX C libraries.
 pub struct AmdGpuExecutionProvider {
@@ -22,6 +31,13 @@ pub struct AmdGpuExecutionProvider {
     migraphx: Arc<Migraphx>,
     hiprtc: Result<HipRtc>,
     q8_module: OnceLock<Result<Arc<HipKernel>>>,
+    q5_module: OnceLock<Result<Arc<HipKernel>>>,
+    q4_k_module: OnceLock<Result<Arc<HipKernel>>>,
+    q6_k_module: OnceLock<Result<Arc<HipKernel>>>,
+    packed_rows_module: OnceLock<Result<Arc<HipKernel>>>,
+    attention_module: OnceLock<Result<Arc<HipKernel>>>,
+    rms_norm_module: OnceLock<Result<Arc<HipKernel>>>,
+    rotary_phase_module: OnceLock<Result<Arc<HipKernel>>>,
 }
 
 impl AmdGpuExecutionProvider {
@@ -42,26 +58,36 @@ impl AmdGpuExecutionProvider {
             migraphx,
             hiprtc,
             q8_module: OnceLock::new(),
+            q5_module: OnceLock::new(),
+            q4_k_module: OnceLock::new(),
+            q6_k_module: OnceLock::new(),
+            packed_rows_module: OnceLock::new(),
+            attention_module: OnceLock::new(),
+            rms_norm_module: OnceLock::new(),
+            rotary_phase_module: OnceLock::new(),
         })
     }
 
-    fn q8_kernel(&self) -> Result<Arc<HipKernel>> {
-        self.q8_module
+    fn hip_kernel(
+        &self,
+        module: &OnceLock<Result<Arc<HipKernel>>>,
+        source: &str,
+        name: &CStr,
+    ) -> Result<Arc<HipKernel>> {
+        module
             .get_or_init(|| {
                 let compiler = self.hiprtc.as_ref().map_err(|error| {
                     EpError::KernelFailed(format!(
-                        "cannot initialize AMD GPU Q8_0 projection: {error}"
+                        "cannot initialize AMD GPU kernel {name:?}: {error}"
                     ))
                 })?;
-                let source = CStr::from_bytes_with_nul(
-                    concat!(include_str!("q8_projection.hip"), "\0").as_bytes(),
-                )
-                .expect("built-in HIP source contains no NUL");
+                let source = CStr::from_bytes_with_nul(source.as_bytes())
+                    .expect("built-in HIP source contains no NUL");
                 let code = {
                     let _guard = self.hip.select()?;
-                    compiler.compile_for_selected_device(source, c"q8_projection.hip")?
+                    compiler.compile_for_selected_device(source, name)?
                 };
-                HipKernel::load(self.hip.clone(), &code, c"q8_projection").map(Arc::new)
+                HipKernel::load(self.hip.clone(), &code, name).map(Arc::new)
             })
             .as_ref()
             .map(Arc::clone)
@@ -116,12 +142,12 @@ impl AmdGpuExecutionProvider {
     }
 }
 
-fn dense_output_match() -> KernelMatch {
+fn dense_output_match(outputs: usize) -> KernelMatch {
     KernelMatch::Supported {
         workspace_planning: WorkspacePlanning::None,
         cost: Cost::ZERO,
         required_input_layouts: None,
-        output_layouts: vec![TensorLayout::contiguous()],
+        output_layouts: vec![TensorLayout::contiguous(); outputs],
     }
 }
 
@@ -157,6 +183,54 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
         self.sync()
     }
 
+    fn custom_passes(&self) -> Vec<Box<dyn nxrt_ir::graph_rewrite::OptimizationPass>> {
+        if self.hiprtc.is_ok() {
+            vec![Box::new(rotary_phase::Fuse)]
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn claim_graph(&self, graph: &Graph) -> Result<Vec<NodeId>> {
+        let mut claims = Vec::new();
+        for node in graph
+            .nodes()
+            .values()
+            .filter(|node| rotary_phase::matches(node))
+        {
+            rotary_phase::check_node(graph, node, graph.effective_opset(node).unwrap_or(0))?;
+            claims.push(node.id());
+        }
+        Ok(claims)
+    }
+
+    fn get_graph_kernel(
+        &self,
+        request: GraphKernelRequest<'_>,
+        _shapes: &[Vec<usize>],
+        opset: u64,
+    ) -> Result<Box<dyn Kernel>> {
+        if request.scope != GraphKernelScope::Unscoped {
+            return Err(EpError::KernelFailed(
+                "AMD GPU rotary phase is available only through the strict dynamic Device plugin; load the plugin and compile the original closed ONNX region".into(),
+            ));
+        }
+        rotary_phase::check_node(request.graph, request.node, opset)?;
+        if request.inputs != request.node.inputs() {
+            return Err(EpError::KernelFailed(
+                "AMD GPU rotary phase requires the two ordered operands certified by its graph rewrite; recompile the original ONNX region".into(),
+            ));
+        }
+        Ok(Box::new(RotaryPhase {
+            kernel: self.hip_kernel(
+                &self.rotary_phase_module,
+                concat!(include_str!("rotary_phase.hip"), "\0"),
+                c"rotary_phase",
+            )?,
+            device: self.device,
+        }))
+    }
+
     fn supports_op(
         &self,
         node: &Node,
@@ -165,18 +239,51 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
         input_dtypes: &[DataType],
         layouts: &[TensorLayout],
     ) -> KernelMatch {
+        if attention::matches(node) {
+            if let Err(error) = &self.hiprtc {
+                return KernelMatch::unsupported(format!(
+                    "AMD GPU Attention compiler is unavailable: {error}"
+                ));
+            }
+            return match attention::Spec::parse(node, opset)
+                .and_then(|spec| spec.supports_inputs(shapes, input_dtypes, layouts))
+            {
+                Ok(()) => dense_output_match(3),
+                Err(error) => KernelMatch::unsupported(error.to_string()),
+            };
+        }
+        if rms_norm::matches(node) {
+            if let Err(error) = &self.hiprtc {
+                return KernelMatch::unsupported(format!(
+                    "AMD GPU RMSNormalization compiler is unavailable: {error}"
+                ));
+            }
+            return match rms_norm::Spec::parse(node, opset)
+                .and_then(|spec| spec.check_inputs(shapes, input_dtypes, layouts))
+            {
+                Ok(()) => dense_output_match(1),
+                Err(error) => KernelMatch::unsupported(error.to_string()),
+            };
+        }
         if node.domain() == nxrt_ir::gguf_functions::DOMAIN {
             if let Err(error) = &self.hiprtc {
                 return KernelMatch::unsupported(format!(
-                    "AMD GPU packed projection compiler is unavailable: {error}"
+                    "AMD GPU packed kernel compiler is unavailable: {error}"
                 ));
             }
-            if let Err(error) = Q8Geometry::from_node(node, opset)
-                .and_then(|geometry| geometry.check_inputs(shapes, input_dtypes, layouts))
+            if let Err(error) =
+                PackedGeometry::from_node(node, opset).and_then(|geometry| match geometry {
+                    PackedGeometry::Projection(geometry) => {
+                        geometry.check_inputs(shapes, input_dtypes, layouts)
+                    }
+                    PackedGeometry::GetRows(geometry) => {
+                        geometry.check_inputs(shapes, input_dtypes, layouts)
+                    }
+                })
             {
                 return KernelMatch::unsupported(error.to_string());
             }
-            return dense_output_match();
+            return dense_output_match(1);
         }
         if let Err(error) = matmul::check_operator(node, opset) {
             return KernelMatch::unsupported(error.to_string());
@@ -213,21 +320,49 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
                 "AMD GPU MatMul requires contiguous row-major inputs; materialize both operands as dense matrices",
             );
         }
-        dense_output_match()
+        dense_output_match(1)
     }
 
     fn supports_node(&self, view: &GraphView<'_>, index: NodeIndex, opset: u64) -> KernelMatch {
         let node = view.node(index);
+        if attention::matches(node) {
+            let inputs = view.node_inputs(index);
+            return self.supports_op(
+                node,
+                opset,
+                &inputs
+                    .iter()
+                    .map(|slot| {
+                        slot.map(|id| view.value(id).shape().to_vec())
+                            .unwrap_or_default()
+                    })
+                    .collect::<Vec<_>>(),
+                &inputs
+                    .iter()
+                    .map(|slot| {
+                        slot.map(|id| view.value(id).dtype())
+                            .unwrap_or(DataType::Undefined)
+                    })
+                    .collect::<Vec<_>>(),
+                &inputs
+                    .iter()
+                    .map(|slot| {
+                        slot.map(|id| view.value(id).layout.clone())
+                            .unwrap_or_default()
+                    })
+                    .collect::<Vec<_>>(),
+            );
+        }
         if node.domain() == nxrt_ir::gguf_functions::DOMAIN
             && view.graph().opset_import("") != Some(crate::ONNX_OPSET)
         {
             return KernelMatch::unsupported(
-                "AMD GPU packed projections require an ONNX opset-29 model; use the standard conversion policy",
+                "AMD GPU packed operators require an ONNX opset-29 model; use the standard conversion policy",
             );
         }
         let [Some(a), Some(b)] = view.node_inputs(index) else {
             return KernelMatch::unsupported(
-                "AMD GPU projection requires exactly two present inputs",
+                "AMD GPU operator requires exactly two present inputs",
             );
         };
         let inputs = [view.value(*a), view.value(*b)];
@@ -245,8 +380,12 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
         node: &Node,
         opset: u64,
     ) -> Result<Option<Box<dyn NodeRunState>>> {
-        if node.domain() == nxrt_ir::gguf_functions::DOMAIN {
-            Q8Geometry::from_node(node, opset)?;
+        if attention::matches(node) {
+            attention::Spec::parse(node, opset)?;
+        } else if rms_norm::matches(node) {
+            rms_norm::Spec::parse(node, opset)?;
+        } else if node.domain() == nxrt_ir::gguf_functions::DOMAIN {
+            PackedGeometry::from_node(node, opset)?;
         } else {
             matmul::check_operator(node, opset)?;
         }
@@ -259,14 +398,70 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
         shapes: &[Vec<usize>],
         opset: u64,
     ) -> Result<Box<dyn Kernel>> {
+        if attention::matches(node) {
+            return Ok(Box::new(Attention {
+                spec: attention::Spec::parse(node, opset)?,
+                kernel: self.hip_kernel(
+                    &self.attention_module,
+                    concat!(include_str!("attention.hip"), "\0"),
+                    c"causal_attention",
+                )?,
+                device: self.device,
+            }));
+        }
+        if rms_norm::matches(node) {
+            return Ok(Box::new(RmsNorm {
+                spec: rms_norm::Spec::parse(node, opset)?,
+                kernel: self.hip_kernel(
+                    &self.rms_norm_module,
+                    concat!(include_str!("rms_norm.hip"), "\0"),
+                    c"rms_norm",
+                )?,
+                device: self.device,
+            }));
+        }
         if node.domain() == nxrt_ir::gguf_functions::DOMAIN {
-            let geometry = Q8Geometry::from_node(node, opset)?;
-            return Ok(Box::new(Projection::new(
-                geometry,
-                self.q8_kernel()?,
-                self.device,
-                shapes,
-            )?));
+            return match PackedGeometry::from_node(node, opset)? {
+                PackedGeometry::Projection(geometry) => {
+                    macro_rules! source {
+                        ($define:literal) => {
+                            concat!(
+                                $define,
+                                include_str!("packed_block32.hip"),
+                                include_str!("packed_k_block.hip"),
+                                include_str!("packed_projection.hip"),
+                                "\0"
+                            )
+                        };
+                    }
+                    let (module, source) = match geometry.encoding {
+                        Encoding::Q8 => (&self.q8_module, source!("")),
+                        Encoding::Q5 => (&self.q5_module, source!("#define NXRT_PACKED_Q5_0\n")),
+                        Encoding::Q4K => (&self.q4_k_module, source!("#define NXRT_PACKED_Q4_K\n")),
+                        Encoding::Q6K => (&self.q6_k_module, source!("#define NXRT_PACKED_Q6_K\n")),
+                    };
+                    Ok(Box::new(Projection::new(
+                        geometry,
+                        self.hip_kernel(module, source, c"packed_projection")?,
+                        self.device,
+                        shapes,
+                    )?))
+                }
+                PackedGeometry::GetRows(geometry) => Ok(Box::new(GetRows::new(
+                    geometry,
+                    self.hip_kernel(
+                        &self.packed_rows_module,
+                        concat!(
+                            include_str!("packed_block32.hip"),
+                            include_str!("packed_get_rows.hip"),
+                            "\0"
+                        ),
+                        c"packed_get_rows",
+                    )?,
+                    self.hip.clone(),
+                    self.device,
+                )?)),
+            };
         }
         matmul::check_operator(node, opset)?;
         let [lhs, rhs] = shapes else {

@@ -1226,7 +1226,7 @@ fn expanded_registry_catalog_count_is_pinned() {
     let registry = InferenceRegistry::default_registry();
     assert_eq!(
         registry.operator_count(),
-        344,
+        350,
         "shape-inference operator count moved: `left` is the live registry, `right` is this \
          pin. If you added or removed a handler, repin to `left` in the same commit and cover \
          the rule with a test (RULES.md §8); if you did not, a registration changed by \
@@ -1235,7 +1235,7 @@ fn expanded_registry_catalog_count_is_pinned() {
     );
     assert_eq!(
         registry.entry_count(),
-        409,
+        415,
         "shape-inference entry count moved: `left` is the live registry, `right` is this pin. \
          One operator can carry several opset-versioned entries, so this count does not always \
          move in step with the operator count -- read both numbers off the failure rather than \
@@ -2134,6 +2134,140 @@ fn assert_quantized_matmul_shapes(n: &Node, n_in: usize) {
 fn block_quantized_matmul_uses_n_and_preserves_leading_dims() {
     let n = quantized_matmul_node("BlockQuantizedMatMul", "pkg.nxrt._private", 2, 4864);
     assert_quantized_matmul_shapes(&n, 2);
+}
+
+#[test]
+fn normalized_projections_use_input_width_for_scale_and_output_width_for_shape() {
+    for (op, banks) in [
+        ("RmsNormalizedBlockQuantizedMatMul", 1),
+        ("RmsNormalizedBlockQuantizedSwiGLU", 3),
+    ] {
+        let mut n = quantized_matmul_node(op, "pkg.nxrt._private", banks + 2, 32);
+        n.attributes.insert("K".into(), Attribute::Int(64));
+        n.attributes
+            .insert("rms_epsilon".into(), Attribute::Float(1e-5));
+        if banks == 3 {
+            n.attributes.insert("N_ff".into(), Attribute::Int(64));
+            n.attributes.insert(
+                "formats".into(),
+                Attribute::Strings(vec![b"gguf:q4_0".to_vec(); 3]),
+            );
+        }
+        let inputs = |scale| {
+            let mut values = vec![f32in(vec![sym(0), c(64)])];
+            values.extend((0..banks).map(|_| tin(DataType::Uint8, vec![c(64), c(2), c(18)])));
+            values.push(f32in(vec![c(scale)]));
+            values
+        };
+        assert_eq!(out_shape(&run(&n, inputs(64), 1)), vec![sym(0), c(32)]);
+        assert_invalid(
+            try_run(&n, inputs(32), 1).unwrap_err(),
+            op,
+            "rank-one F32 scale",
+        );
+    }
+}
+
+#[test]
+fn normalized_multi_projection_checks_scale_and_preserves_each_width() {
+    let op = "RmsNormalizedBlockQuantizedMultiMatMul";
+    for arity in [5, 6] {
+        let mut n = with_domain(node(op, arity, 2), "pkg.nxrt._private");
+        n.attributes.insert("K".into(), Attribute::Int(64));
+        n.attributes
+            .insert("ns".into(), Attribute::Ints(vec![32, 16]));
+        n.attributes.insert(
+            "formats".into(),
+            Attribute::Strings(vec![b"gguf:q4_0".to_vec(); 2]),
+        );
+        n.attributes
+            .insert("rms_epsilon".into(), Attribute::Float(1e-5));
+        let inputs = |scale| {
+            let mut inputs = vec![
+                f32in(vec![c(1), sym(0), c(64)]),
+                tin(DataType::Uint8, vec![c(32), c(2), c(18)]),
+                NodeIo::default(),
+                tin(DataType::Uint8, vec![c(16), c(2), c(18)]),
+            ];
+            if arity == 6 {
+                inputs.push(f32in(vec![c(16)]));
+            }
+            inputs.push(scale);
+            inputs
+        };
+        let out = run(&n, inputs(f32in(vec![c(64)])), 1);
+        assert_eq!(out_shape(&out), vec![c(1), sym(0), c(32)]);
+        assert_eq!(out_shape(&out[1..]), vec![c(1), sym(0), c(16)]);
+        for scale in [
+            f32in(vec![c(32)]),
+            f32in(vec![c(1), c(64)]),
+            tin(DataType::Float16, vec![c(64)]),
+        ] {
+            assert_invalid(
+                try_run(&n, inputs(scale), 1).unwrap_err(),
+                op,
+                "rank-one F32 scale",
+            );
+        }
+        n.attributes.remove("rms_epsilon");
+        assert_invalid(
+            try_run(&n, inputs(f32in(vec![c(64)])), 1).unwrap_err(),
+            op,
+            "rms_epsilon",
+        );
+    }
+}
+
+#[test]
+fn packed_projection_post_normalization_checks_output_width() {
+    let op = "BlockQuantizedMatMulResidual";
+    let mut n = quantized_matmul_node(op, "pkg.nxrt._private", 4, 64);
+    let shape = vec![sym(0), c(64)];
+    let inputs = |scale| {
+        vec![
+            f32in(vec![sym(0), c(32)]),
+            NodeIo::default(),
+            f32in(shape.clone()),
+            scale,
+        ]
+    };
+    assert!(try_run(&n, inputs(f32in(vec![c(64)])), 1).is_err());
+    n.attributes
+        .insert("post_rms_epsilon".into(), Attribute::Float(0.125));
+    assert_eq!(out_shape(&run(&n, inputs(f32in(vec![c(64)])), 1)), shape);
+    for scale in [
+        f32in(vec![c(32)]),
+        f32in(vec![c(1), c(64)]),
+        tin(DataType::Float16, vec![c(64)]),
+    ] {
+        assert_invalid(
+            try_run(&n, inputs(scale), 1).unwrap_err(),
+            op,
+            "output scale",
+        );
+    }
+}
+
+#[test]
+fn packed_projection_residual_preserves_rows_and_rejects_broadcast() {
+    let op = "BlockQuantizedMatMulResidual";
+    let n = quantized_matmul_node(op, "pkg.nxrt._private", 3, 64);
+    let inputs = |skip| vec![f32in(vec![sym(0), c(8), c(32)]), NodeIo::default(), skip];
+    let shape = vec![sym(0), c(8), c(64)];
+    let result = run(&n, inputs(f32in(shape.clone())), 1);
+    assert_eq!(out_shape(&result), shape);
+    assert_eq!(out_dtype(&result), DataType::Float32);
+    for skip in [
+        f32in(vec![sym(0), c(1), c(64)]),
+        f32in(vec![c(64)]),
+        tin(DataType::Float16, shape),
+    ] {
+        assert_invalid(
+            try_run(&n, inputs(skip), 1).unwrap_err(),
+            op,
+            "without broadcasting",
+        );
+    }
 }
 
 #[test]
@@ -9353,10 +9487,12 @@ const PINNED_CATALOG: &[(&str, &str, u64)] = &[
     ("pkg.nxrt._private", "ArgMax", 1),
     ("pkg.nxrt._private", "ArgSort", 1),
     ("pkg.nxrt._private", "BlockQuantizedMatMul", 1),
+    ("pkg.nxrt._private", "BlockQuantizedMatMulResidual", 1),
     ("pkg.nxrt._private", "BlockQuantizedMoE", 1),
     ("pkg.nxrt._private", "BlockQuantizedMultiMatMul", 1),
     ("pkg.nxrt._private", "BlockQuantizedShortConv", 1),
     ("pkg.nxrt._private", "BlockQuantizedSwiGLU", 1),
+    ("pkg.nxrt._private", "BlockQuantizedSwiGLUResidual", 1),
     ("pkg.nxrt._private", "CompressedSparseAttention", 1),
     ("pkg.nxrt._private", "CountEqual", 1),
     ("pkg.nxrt._private", "CumSum", 1),
@@ -9391,6 +9527,18 @@ const PINNED_CATALOG: &[(&str, &str, u64)] = &[
     ("pkg.nxrt._private", "RmsNorm", 1),
     ("pkg.nxrt._private", "RmsNormBack", 1),
     ("pkg.nxrt._private", "RmsNormMul", 1),
+    ("pkg.nxrt._private", "RmsNormalizedBlockQuantizedMatMul", 1),
+    (
+        "pkg.nxrt._private",
+        "RmsNormalizedBlockQuantizedMultiMatMul",
+        1,
+    ),
+    ("pkg.nxrt._private", "RmsNormalizedBlockQuantizedSwiGLU", 1),
+    (
+        "pkg.nxrt._private",
+        "RmsNormalizedBlockQuantizedSwiGLUResidual",
+        1,
+    ),
     ("pkg.nxrt._private", "Round", 1),
     ("pkg.nxrt._private", "Sgn", 1),
     ("pkg.nxrt._private", "Sigmoid", 1),

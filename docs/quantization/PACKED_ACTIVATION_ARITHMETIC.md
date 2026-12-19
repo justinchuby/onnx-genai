@@ -68,7 +68,15 @@ rounded multiplies and adds as the row kernels. Tall 128-row tiles are used
 when the projection fills every SM twice, otherwise 64-row tiles. A bank
 without the load alignment, a q8_0-family bank with an odd number of blocks
 per row, or a device without the shared-memory budget uses the earlier
-tensor-core tiles.
+tensor-core tiles. Expert-grouped Q4_K/Q5_K/Q6_K projections use the same
+pipelined tiles with 64 routes per tile under the same conditions.
+
+Single-row Q4_0/Q5_0 projections over a 4-byte aligned bank give each CTA 16
+consecutive output features and spread their block dots over its threads; one
+thread per feature then folds the block products in K order with the same
+rounded multiply and add as the warp-per-feature row kernel. Other formats,
+unaligned banks and rows too long for the shared result buffer use the
+warp-per-feature row kernel.
 
 On Windows Arm64, the CPU `PackedGroupedMatMul` integer path can dispatch rows
 in expert order for parallel prefill of at least 128 tokens and 64 output

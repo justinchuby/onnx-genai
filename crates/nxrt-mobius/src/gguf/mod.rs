@@ -18,6 +18,7 @@ mod modern_dense;
 mod modern_hybrid;
 mod modern_moe;
 mod mpt;
+mod nemochonk;
 mod package_functions;
 pub use package_functions::package_gguf_functions;
 mod scaled_dense;
@@ -157,6 +158,47 @@ pub fn build_qwen4_mtp_sidecar(
     )
 }
 
+/// Lower a standalone NemoChonk MTP sidecar to a draft decoder with
+/// token IDs and normalized target hidden rows as its sequence inputs.
+pub fn build_nemochonk_mtp_sidecar(
+    group: &AdmittedGgufGroup<'_>,
+    options: BuildOptions,
+    logits_indices: Option<&str>,
+) -> Result<BuiltModel> {
+    let index = &group.index().index;
+    if !matches!(
+        index.metadata.get("general.architecture"),
+        Some(nxrt_loader::GgufMetadataValue::String("nemochonk"))
+    ) {
+        return Err(MobiusError::InvalidArgument(
+            "NemoChonk MTP requires a sidecar declaring general.architecture=nemochonk".into(),
+        ));
+    }
+    let module = nemochonk::resolve_mtp(index, options)?;
+    let mut model = module.build_mtp(
+        crate::models::decoder::TaskOptions {
+            sequence_source: nxrt_metadata::SequenceInputKind::TokenIds,
+            context_limit: options.context_limit,
+        },
+        crate::builder::Limits {
+            max_nodes: options.max_nodes,
+            max_inline_bytes: options.max_inline_bytes,
+        },
+        logits_indices,
+    )?;
+    package_gguf_functions(&mut model.graph)?;
+    Ok(model)
+}
+
+/// Validate the token and hidden-row boundary before pairing a NemoChonk
+/// target with a standalone draft. Shape alone cannot identify a token table.
+pub fn validate_nemochonk_mtp_pair(
+    target: &nxrt_loader::GgufIndex<'_>,
+    draft: &nxrt_loader::GgufIndex<'_>,
+) -> Result<()> {
+    nemochonk::validate_mtp_pair(target, draft)
+}
+
 /// Build the actual architecture from one canonically admitted complete source group.
 /// Original payload owners, shared split encoding and scalar-role checks stay
 /// coupled to this group. For no-payload graph tooling use inspect_headers.
@@ -168,6 +210,57 @@ pub fn build(group: &AdmittedGgufGroup<'_>, options: BuildOptions) -> Result<Bui
             max_inline_bytes: options.max_inline_bytes,
         },
     )
+}
+
+/// Explicit opt-in graph for a decoder with declared split-half MRoPE sections.
+/// The caller binds INT64 `[3, batch, tokens]` in temporal, height, width order.
+/// Cache input lengths and causal visibility remain physical append order;
+/// continuation positions must come from the caller's rotary cursor, not the
+/// number of cached rows. The ordinary GGUF serving build does not use this API.
+pub fn build_mrope(group: &AdmittedGgufGroup<'_>, options: BuildOptions) -> Result<BuiltModel> {
+    build_mrope_task(group, options, None)
+}
+
+/// Build the same opt-in decoder, projecting only the query rows selected by
+/// the named INT64 logits-indices input. K/V still includes every input row.
+pub fn build_mrope_with_logits_indices(
+    group: &AdmittedGgufGroup<'_>,
+    options: BuildOptions,
+    logits_indices_input: &str,
+) -> Result<BuiltModel> {
+    build_mrope_task(group, options, Some(logits_indices_input))
+}
+
+fn build_mrope_task(
+    group: &AdmittedGgufGroup<'_>,
+    options: BuildOptions,
+    logits_indices_input: Option<&str>,
+) -> Result<BuiltModel> {
+    resolve_mrope(group, options)?.build_with_logits_indices(
+        options.sequence_source,
+        crate::builder::Limits {
+            max_nodes: options.max_nodes,
+            max_inline_bytes: options.max_inline_bytes,
+        },
+        logits_indices_input,
+    )
+}
+
+/// Resolve the opt-in decoder over its original source. Consumers must supply
+/// the three-axis tape and retain physical and rotary progress separately.
+pub fn resolve_mrope(
+    group: &AdmittedGgufGroup<'_>,
+    options: BuildOptions,
+) -> Result<ResolvedDecoder> {
+    let sections = modern_dense::mrope_sections(&group.index().index)?;
+    let mut model = resolve(group, options, None)?;
+    let ResolvedKind::Dense(dense) = &mut model.model else {
+        return Err(MobiusError::InvalidArgument(
+            "GGUF multi-axis rotary task requires the resolved dense decoder".into(),
+        ));
+    };
+    dense.set_rotary_sections(sections)?;
+    Ok(model)
 }
 /// Structural graph inspection only, not executable source-value admission.
 /// The graph remains editable IR; canonical Engine execution uses resolve(group).
@@ -261,6 +354,7 @@ enum ResolvedKind {
     Encoder(Box<crate::models::encoder::NonCausalEncoder>),
     Rwkv(Box<crate::models::rwkv::RwkvDecoder>),
     DsaMhc(Box<crate::models::dsa_mhc::DsaMhcDecoder>),
+    NemoChonk(Box<crate::models::nemochonk::NemoChonk>),
     WavTokenizer(Box<crate::models::wavtokenizer::WavTokenizerDecoder>),
     Hybrid {
         facts: Box<qwen4exp_facts::Qwen4ExpDefinition>,
@@ -278,6 +372,7 @@ impl ResolvedDecoder {
             | ResolvedKind::Encoder(_)
             | ResolvedKind::Rwkv(_)
             | ResolvedKind::DsaMhc(_)
+            | ResolvedKind::NemoChonk(_)
             | ResolvedKind::WavTokenizer(_)
             | ResolvedKind::Hybrid { .. } => Vec::new(),
         };
@@ -472,6 +567,7 @@ impl ResolvedDecoder {
             ResolvedKind::Encoder(module) => module.source_context(),
             ResolvedKind::Rwkv(module) => module.source_context(),
             ResolvedKind::DsaMhc(module) => module.source_context(),
+            ResolvedKind::NemoChonk(module) => module.source_context(),
             ResolvedKind::WavTokenizer(module) => module.source_context(),
             ResolvedKind::Hybrid { facts, .. } => facts.geometry().context,
         }
@@ -506,9 +602,23 @@ impl ResolvedDecoder {
         }
     }
 
+    /// Whether this task can produce target hidden rows without a padded verify graph.
+    pub fn supports_unpadded_mtp_hidden(&self) -> bool {
+        matches!(&self.model, ResolvedKind::NemoChonk(_))
+    }
+
     /// A declared index port selects query rows before the vocabulary
     /// projection. Supply an INT64 vector of query-relative indices, in
     /// output order. The default build returns every query row.
+    ///
+    /// Gemma 4 decoders with KV-shared layers run those layers only on
+    /// `len(indices)` contiguous rows: from the smallest requested row, or the
+    /// chunk's last `len(indices)` rows when that block would overrun it.
+    /// `indices` must be non-empty, `len(indices)` must not exceed the query
+    /// rows, and every requested row must fall in that block. Any order,
+    /// repeats and negative indices are allowed within it. A request outside
+    /// the block is rejected as an out-of-range index. `last_hidden_state`
+    /// then holds each requested row's final hidden state.
     pub fn build_with_logits_indices(
         &self,
         sequence_source: nxrt_metadata::SequenceInputKind,
@@ -670,7 +780,7 @@ impl ResolvedDecoder {
             sequence_source,
             context_limit: self.context_limit,
         };
-        let mut built = match &self.model {
+        let built = match &self.model {
             ResolvedKind::Dense(module) => model::CausalLMTask { options: task }.build_with_inputs(
                 module,
                 limits,
@@ -684,10 +794,21 @@ impl ResolvedDecoder {
                 module.build_with_inputs(task, limits, logits_indices_input, attention_mask_input)
             }
             ResolvedKind::Lfm3(module) => {
-                module.build_with_fixed_kv(task, limits, logits_indices_input, prefer_fixed_qsa)
+                use crate::models::lfm3::CacheProfile;
+                let profile = if prefer_fixed_qsa {
+                    CacheProfile::PreferFixed
+                } else {
+                    CacheProfile::Standard
+                };
+                module
+                    .build_profile(task, limits, logits_indices_input, profile)
+                    .map(|(model, _)| model)
             }
             ResolvedKind::Rwkv(module) => module.build(task, limits, logits_indices_input),
             ResolvedKind::DsaMhc(module) => module.build(task, limits, logits_indices_input),
+            ResolvedKind::NemoChonk(module) => {
+                module.build(task, limits, logits_indices_input, extras.export_mtp_hidden)
+            }
             ResolvedKind::Encoder(_) | ResolvedKind::WavTokenizer(_) => {
                 return Err(MobiusError::InvalidArgument(
                     "non-causal encoder / masked diffusion / wavtokenizer GGUF requires build_encoder() or build_wavtokenizer() rather than the causal KV-cached decoder task".into(),
@@ -715,6 +836,51 @@ impl ResolvedDecoder {
                 )
             }
         }?;
+        self.finish_decoder(built)
+    }
+
+    /// Build a single-sequence decoder with contiguous absolute positions,
+    /// fixed-size replacement K/V and no padding or external mask.
+    pub fn build_fixed_attention(
+        &self,
+        limits: crate::builder::Limits,
+        indices: Option<&str>,
+    ) -> Result<BuiltModel> {
+        self.build_fixed_attention_with_residuals(limits, indices)
+            .map(|(model, _)| model)
+    }
+
+    /// Return the post-block residual edges in source order, scoped to the returned graph.
+    /// Consumers must select boundaries before optimizing or rewriting the graph.
+    pub fn build_fixed_attention_with_residuals(
+        &self,
+        limits: crate::builder::Limits,
+        indices: Option<&str>,
+    ) -> Result<(BuiltModel, Vec<nxrt_ir::ValueId>)> {
+        if self.decision_config().is_some() {
+            return Err(MobiusError::InvalidArgument(
+                "fixed attention does not support decision decoders. Use the standard cache profile".into(),
+            ));
+        }
+        let task = model::CausalLMTask {
+            options: crate::models::decoder::TaskOptions {
+                sequence_source: nxrt_metadata::SequenceInputKind::TokenIds,
+                context_limit: self.context_limit,
+            },
+        };
+        let (model, edges) = match &self.model {
+            ResolvedKind::Dense(module) => task.build_profile(module, limits, indices, None, true)?,
+            ResolvedKind::Lfm3(module) => module.build_profile(
+                task.options, limits, indices, crate::models::lfm3::CacheProfile::FixedWithResiduals,
+            )?,
+            _ => return Err(MobiusError::InvalidArgument(
+                "this decoder cannot build fixed attention. Use the standard cache profile for this topology".into(),
+            )),
+        };
+        Ok((self.finish_decoder(model)?, edges))
+    }
+
+    fn finish_decoder(&self, mut built: BuiltModel) -> Result<BuiltModel> {
         if !self.graph_name.is_empty() {
             built.graph.name = self.graph_name.clone();
         }
@@ -985,6 +1151,14 @@ fn resolve_header_topology(
     {
         return wrap(ResolvedKind::DsaMhc(Box::new(dsa_mhc::resolve(
             index, arch, options,
+        )?)));
+    }
+    if matches!(
+        index.metadata.get("general.architecture"),
+        Some(GgufMetadataValue::String("nemochonk"))
+    ) {
+        return wrap(ResolvedKind::NemoChonk(Box::new(nemochonk::resolve(
+            index, options,
         )?)));
     }
     if let Some(GgufMetadataValue::String(arch)) = index.metadata.get("general.architecture")

@@ -81,6 +81,7 @@ fn extended_stage(stage: &Value, legacy: bool, raw_grammar: bool) -> bool {
     // Request-controlled regular expressions also require the loaded program's
     // budget and cancellation hooks. Recompiling a second matcher is unsafe.
     match stage["type"].as_str() {
+        Some("GgufWordPieceNormalizer" | "GgufWordStart") => true,
         Some("Prepend") => legacy && raw_grammar,
         Some("ByteLevel") => raw_grammar && stage["add_prefix_space"] != false,
         Some("Metaspace") => {
@@ -192,7 +193,8 @@ impl TokenizerProgram {
         let facts = byte_decoder_info(decoder.as_ref());
         // Only byte grammars need a prefix-free encoder. A plain Metaspace
         // tokenizer can keep the upstream immutable prefix stage.
-        if requires_extended(&doc)
+        if doc.get("gguf_wordpiece").is_some()
+            || requires_extended(&doc)
             || ["normalizer", "pre_tokenizer"].iter().any(|key| {
                 extended_stage(
                     &doc[*key],
@@ -449,6 +451,11 @@ impl TokenizerProgram {
     }
     /// Resolve event-level decoding without rebuilding a tokenizer or vocabulary.
     pub fn token_event_decode_contract(&self) -> Option<crate::TokenEventDecodeContract<'_>> {
+        if let Backend::Extended(program) = &self.backend
+            && let Some(events) = &program.wordpiece_events
+        {
+            return crate::TokenEventDecodeContract::new(events.as_ref());
+        }
         match self.gguf_model()? {
             crate::GgufModel::SentencePiece(model) => crate::TokenEventDecodeContract::new(model),
             crate::GgufModel::ByteBpe(model) => crate::TokenEventDecodeContract::new(model),

@@ -496,11 +496,11 @@ struct SharedCopy {
 };
 
 constexpr size_t kMinStagedBytes = 64 * 1024;
-// Borrowed flat inputs can avoid repeated copies below the staging threshold.
-constexpr size_t kMinBorrowableInputBytes = 4 * 1024;
+// Small outputs can use a host copy instead of a separate external port.
+constexpr size_t kSmallPortBytes = 4 * 1024;
 
 bool CanApplySharedCopyOnHost(const SharedCopy &copy) {
-  return copy.packed_bytes <= kMinBorrowableInputBytes && copy.logical &&
+  return copy.packed_bytes <= kSmallPortBytes && copy.logical &&
          copy.logical->buffer &&
          copy.logical->buffer.storageMode == MTLStorageModeShared &&
          copy.logical->Data() != nullptr && copy.packed.handle &&
@@ -1262,13 +1262,17 @@ public:
         }
         for (const auto &[id, ref] : model.input_ids_and_refs) {
           if (!written.contains(id) && !output_ids.contains(id) &&
-              !output_refs.contains(ref))
-            register_flat_port(id, kMinBorrowableInputBytes, /*allow_dense_shape=*/true);
+              !output_refs.contains(ref)) {
+            // Mapped vectors can share their existing slab even when smaller
+            // than a page. Keeping them outside the scratch allocator avoids
+            // re-uploading weights after an intermediate reuses their span.
+            register_flat_port(id, /*min_bytes=*/1, /*allow_dense_shape=*/true);
+          }
         }
         for (const auto &[id, ref] : model.output_ids_and_refs) {
           if (!input_ids.contains(id) && !input_refs.contains(ref) &&
               output_ids.at(id) == 1 && output_refs.at(ref) == 1)
-            register_flat_port(id, kMinBorrowableInputBytes, /*allow_dense_shape=*/false);
+            register_flat_port(id, kSmallPortBytes, /*allow_dense_shape=*/false);
         }
       }
       const bool want_concurrent =

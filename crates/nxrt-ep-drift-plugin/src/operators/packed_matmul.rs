@@ -647,35 +647,31 @@ pub(crate) fn emit_graph_with_gate(
         }
         let (block, _) = format.block();
         let blocks = depth / block;
-        // Fast 32-lane cooperative SIMD-group GEMV for Q4_K and Q6_K (all 32 lanes
-        // cooperate across each 256-element superblock with 4 columns/simdgroup and
-        // 4 simdgroups/workgroup, reusing activation loads 4x across columns).
-        if rows == 1
-            && subgroup
-            && matches!(format, Format::Q4K | Format::Q6K)
+        // Original Q4_0 blocks also support multiple independent input rows.
+        if subgroup
+            && ((format == Format::Q4_0 && rows <= 65535)
+                || (rows == 1 && matches!(format, Format::Q4K | Format::Q6K)))
             && builder.supports_x_workgroup(32)?
         {
             let slices = columns.div_ceil(4);
-            let sg_per_wg = if slices >= 4 && builder.supports_x_workgroup(128)? {
-                4usize
-            } else {
-                1usize
-            };
+            let sg_per_wg = projection_subgroups(builder, format, rows, slices)?;
             let wg_threads = (sg_per_wg * 32) as u32;
             let groups_z = slices.div_ceil(sg_per_wg) as u32;
-            let source = if format == Format::Q4K {
+            let source = if format == Format::Q4_0 {
+                metal_q4_0_projection(columns, blocks, sg_per_wg, false)
+            } else if format == Format::Q4K {
                 metal_q4k_gemv_4col(columns, blocks, matrix.row_bytes, sg_per_wg)
             } else {
                 metal_q6k_gemv_4col(columns, blocks, matrix.row_bytes, sg_per_wg)
             };
-            // SAFETY: reads validated `[1, 1, 1, depth]` FP32 activations and exact
-            // block-aligned packed Q4_K/Q6_K weights (`columns * row_bytes`).
+            // SAFETY: reads validated `[1, 1, rows, depth]` FP32 activations and exact
+            // block-aligned packed Q4_0/Q4_K/Q6_K weights (`columns * row_bytes`).
             let result = unsafe {
                 builder.shader(
                     &source,
                     &[(c"x", &activation), (c"weights", weights)],
                     &[(c"output", Tensor::new(output_wire, Scalar::F32)?)],
-                    Some([wg_threads, 1, groups_z]),
+                    Some([wg_threads, rows as u32, groups_z]),
                     Some([wg_threads, 1, 1]),
                 )
             }?;
@@ -1319,6 +1315,89 @@ impl Kernel for PackedMatMul {
         EXECUTIONS.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
+}
+
+// Single-row Q4_0 has no row parallelism or cross-slice sharing. Schedule
+// each four-column slice independently so narrow projections can fan out.
+// Keep the existing four-subgroup tiles for prefill and K-block formats.
+fn projection_subgroups(
+    builder: &crate::drift::builder::Builder,
+    format: Format,
+    rows: usize,
+    slices: usize,
+) -> Result<usize> {
+    if (format == Format::Q4_0 && rows == 1) || slices < 4 || !builder.supports_x_workgroup(128)? {
+        Ok(1)
+    } else {
+        Ok(4)
+    }
+}
+
+// An original Q4_0 block is one half followed by 16 packed bytes.
+// Four lanes split a block. The low nibbles encode elements 0..15,
+// the high nibbles encode 16..31. Reuse both activation vectors across
+// four output columns. packed_ushort2 only requires half alignment.
+fn metal_q4_0_projection(columns: usize, blocks: usize, sg_per_wg: usize, swiglu: bool) -> String {
+    // Both banks consume the same register-resident low/high activation vectors.
+    let dot = |bank: &str, accumulator: &str| {
+        format!(
+            r#"{{
+      device const Q4Block& block = {bank}[min(col+i, {columns}-1) * {blocks} + b];
+      uchar4 codes = as_type<uchar4>(ushort2(block.values[lane & 3]));
+      float4 low = float4(codes & uchar4(15)) - 8.0f;
+      float4 high = float4(codes >> 4) - 8.0f;
+      {accumulator}[i] = fma(float(block.scale), dot(low, lo) + dot(high, hi), {accumulator}[i]);
+      }}"#
+        )
+    };
+    let gate_dot = dot("weights", "acc");
+    let (up_decl, up_dot, combine) = if swiglu {
+        (
+            r#"device const Q4Block* up = reinterpret_cast<device const Q4Block*>(args.up_weights.GetHandle());
+  float4 up_acc = float4(0.0f);"#,
+            dot("up", "up_acc"),
+            r#"float4 other = float4(simd_sum(up_acc.x),simd_sum(up_acc.y),simd_sum(up_acc.z),simd_sum(up_acc.w));
+  float4 e = exp(-abs(sum));
+  float4 sig = select(e / (1.0f + e), 1.0f / (1.0f + e), sum >= 0.0f);
+  sum = (sum * sig) * other;"#,
+        )
+    } else {
+        ("", String::new(), "")
+    };
+    format!(
+        r#"
+MAIN_FUNCTION($0) {{
+  struct Q4Block {{ half scale; packed_ushort2 values[4]; }};
+  int local = ucl::GetLocalId<0>();
+  int lane = local & 31;
+  int row = ucl::GetGlobalId<1>();
+  int slice = ucl::GetGroupId<2>() * {sg_per_wg} + (local >> 5);
+  int col = slice * 4;
+  if (col >= {columns}) return;
+  device const Q4Block* weights = reinterpret_cast<device const Q4Block*>(args.weights.GetHandle());
+  {up_decl}
+  float4 acc = float4(0.0f);
+  for (int b = lane >> 2; b < {blocks}; b += 8) {{
+    int offset = b * 8 + (lane & 3);
+    float4 lo = args.x.Read(row, 0, offset);
+    float4 hi = args.x.Read(row, 0, offset + 4);
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {{
+      {gate_dot}
+      {up_dot}
+    }}
+  }}
+  float4 sum = float4(simd_sum(acc.x),simd_sum(acc.y),simd_sum(acc.z),simd_sum(acc.w));
+  {combine}
+  if (lane == 0) {{
+    if (col + 1 >= {columns}) sum.y = 0.0f;
+    if (col + 2 >= {columns}) sum.z = 0.0f;
+    if (col + 3 >= {columns}) sum.w = 0.0f;
+    args.output.Write(sum, row, 0, slice);
+  }}
+}}
+"#
+    )
 }
 
 fn metal_q4k_gemv_4col(
@@ -3725,10 +3804,10 @@ MAIN_FUNCTION($0) {{
     )
 }
 
-/// Emit a fused Q8_0 SwiGLU pair (`Swish(x @ W_gate^T) * (x @ W_up^T)`) in one
+/// Emit a fused packed SwiGLU pair (`Swish(x @ W_gate^T) * (x @ W_up^T)`) in one
 /// Metal dispatch, loading `x` once per block across both banks and four columns.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn emit_graph_q8_swiglu(
+pub(crate) fn emit_graph_packed_swiglu(
     builder: &mut crate::drift::builder::Builder,
     gate_node: &Node,
     up_node: &Node,
@@ -3742,17 +3821,22 @@ pub(crate) fn emit_graph_q8_swiglu(
     let gate_m = Matrix::from_node(gate_node)?;
     let up_m = Matrix::from_node(up_node)?;
     let Some((&depth, prefix)) = input_shape.split_last() else {
-        return Err(invalid("Q8_0 SwiGLU needs an activation channel axis"));
+        return Err(invalid("packed SwiGLU needs an activation channel axis"));
     };
     let rows = nxrt_ir::checked_numel(prefix)
-        .ok_or_else(|| invalid("Q8_0 SwiGLU activation row count overflows"))?;
+        .ok_or_else(|| invalid("packed SwiGLU activation row count overflows"))?;
     let Some((&columns, out_prefix)) = output_shape.split_last() else {
-        return Err(invalid("Q8_0 SwiGLU needs an output channel axis"));
+        return Err(invalid("packed SwiGLU needs an output channel axis"));
+    };
+    let Some(format @ (Format::Q4_0 | Format::Q8_0)) = gate_m.format else {
+        return Err(invalid(format!(
+            "packed SwiGLU gate has format {:?}. Use Q4_0 or Q8_0 for both banks",
+            gate_m.format
+        )));
     };
     if gate_m.weights != DataType::Uint8
         || up_m.weights != DataType::Uint8
-        || gate_m.format != Some(Format::Q8_0)
-        || up_m.format != Some(Format::Q8_0)
+        || up_m.format != gate_m.format
         || gate_m.n != columns
         || up_m.n != columns
         || gate_m.k != depth
@@ -3761,9 +3845,12 @@ pub(crate) fn emit_graph_q8_swiglu(
         || rows == 0
         || rows > 8
     {
-        return Err(invalid("Q8_0 SwiGLU geometry or format mismatch"));
+        return Err(invalid(format!(
+            "packed SwiGLU requires matching Q4_0 or Q8_0 banks [{columns}, {depth}] and 1..=8 matching rows, got gate {:?} [{}, {}], up {:?} [{}, {}], input {input_shape:?}, output {output_shape:?}. Use separate projections for incompatible banks",
+            gate_m.format, gate_m.n, gate_m.k, up_m.format, up_m.n, up_m.k
+        )));
     }
-    let (block, _) = Format::Q8_0.block();
+    let (block, _) = format.block();
     let blocks = depth / block;
     let slices = columns.div_ceil(4);
     let sg_per_slice = if slices >= 512 || blocks < 32 {
@@ -3782,7 +3869,15 @@ pub(crate) fn emit_graph_q8_swiglu(
     let output_bhwc =
         super::bhwc(output_shape).ok_or_else(|| invalid("output rank exceeds GPU limits"))?;
     let activation = builder.reshape(activation, activation_wire)?;
-    let (grid, group, source) = if rows >= 2 {
+    let (grid, group, source) = if format == Format::Q4_0 {
+        let groups = projection_subgroups(builder, Format::Q4_0, rows, slices)?;
+        let threads = (groups * 32) as u32;
+        (
+            Some([threads, rows as u32, slices.div_ceil(groups) as u32]),
+            Some([threads, 1, 1]),
+            metal_q4_0_projection(columns, blocks, groups, true),
+        )
+    } else if rows >= 2 {
         if sg_per_slice == 1 {
             let sg_per_wg = if slices >= 4 && builder.supports_x_workgroup(128)? {
                 4usize
@@ -3823,7 +3918,7 @@ pub(crate) fn emit_graph_q8_swiglu(
             metal_q8_swiglu_4col_split(columns, blocks, sg_per_slice),
         )
     };
-    // SAFETY: gate and up Q8_0 bank extents and activation/output shapes were
+    // SAFETY: gate and up packed bank extents and activation/output shapes were
     // validated above; every column index is clamped to `columns - 1`.
     let result = unsafe {
         builder.shader(

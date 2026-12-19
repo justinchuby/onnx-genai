@@ -59,8 +59,8 @@ pub trait InitializerResolver: Send + Sync {
 /// crates or analyses that do not exist yet, and none of the device-independent
 /// Phase-1 passes
 /// (dead-node elimination, constant folding and operator fusion)
-/// need them. The only current service is an optional initializer resolver for
-/// EP-scoped passes that physically rewrite immutable weights.
+/// need them. EP-scoped passes can resolve initializers and honor whether the
+/// rewritten graph must remain serializable.
 ///
 /// It is `#[non_exhaustive]` so the Phase-2b cost-model / EP-registry /
 /// placement fields can be added without breaking downstream construction.
@@ -69,6 +69,7 @@ pub trait InitializerResolver: Send + Sync {
 pub struct PassContext {
     initializer_resolver: Option<Arc<dyn InitializerResolver>>,
     model_path: Option<std::path::PathBuf>,
+    require_serializable_graph: bool,
     // Phase 2b (deferred): pub cost_model: Arc<CostModel>,
     //                      pub ep_registry: Arc<EpRegistry>,
     //                      pub target_devices: Vec<DeviceId>,
@@ -82,6 +83,10 @@ impl std::fmt::Debug for PassContext {
                 &self.initializer_resolver.as_ref().map(|_| "<resolver>"),
             )
             .field("model_path", &self.model_path)
+            .field(
+                "require_serializable_graph",
+                &self.require_serializable_graph,
+            )
             .finish()
     }
 }
@@ -103,6 +108,18 @@ impl PassContext {
     /// The model path associated with this graph, if known.
     pub fn model_path(&self) -> Option<&std::path::Path> {
         self.model_path.as_deref()
+    }
+
+    /// Require portable operators instead of rewrites that rely on in-memory
+    /// artifacts which cannot survive a graph round trip.
+    #[must_use]
+    pub fn with_serializable_graph(mut self) -> Self {
+        self.require_serializable_graph = true;
+        self
+    }
+
+    pub fn requires_serializable_graph(&self) -> bool {
+        self.require_serializable_graph
     }
 
     /// Attach the resolver that exposes inline or externally mapped initializer
@@ -137,10 +154,19 @@ pub struct ClosedReplacement {
     pub replacement: Node,
 }
 
+/// Advisory predicate for optional fusions. Given the unmodified graph, a
+/// source node and the proposed replacement, return true to keep the source
+/// available for later optimization. The replacement has no graph ID yet.
+pub type FusionBoundary = Arc<dyn Fn(&Graph, &Node, &Node) -> bool + Send + Sync>;
+
 /// A graph rewrite that preserves the structural invariants of the IR.
 pub trait OptimizationPass: Send + Sync {
     /// A short, stable name for logging and error messages.
     fn name(&self) -> &str;
+
+    /// Install a preference on passes that can leave individual operations
+    /// exposed. Correctness must never depend on a pass honoring this hint.
+    fn set_fusion_boundary(&mut self, _boundary: FusionBoundary) {}
 
     /// Apply the rewrite in place.
     fn run(&self, graph: &mut Graph, ctx: &PassContext) -> Result<()>;

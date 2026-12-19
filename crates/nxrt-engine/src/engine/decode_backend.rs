@@ -283,7 +283,7 @@ pub(crate) enum NativeSpeculationKind {
     Draft,
     Eagle,
     Mtp,
-    Qwen4Mtp,
+    GgufMtp,
     DFlash2,
     Dmtp,
     GgufEagle3,
@@ -334,7 +334,7 @@ pub(crate) fn native_speculation_plan(
             config.num_speculative_tokens.saturating_add(1),
         ),
         SpeculativeMode::GgufMtp { draft_max } if *draft_max > 0 => {
-            (NativeSpeculationKind::Qwen4Mtp, *draft_max)
+            (NativeSpeculationKind::GgufMtp, *draft_max)
         }
         SpeculativeMode::DFlash2 { draft_max } if *draft_max > 0 => {
             (NativeSpeculationKind::DFlash2, *draft_max)
@@ -353,7 +353,7 @@ pub(crate) fn native_speculation_plan(
         kind,
         NativeSpeculationKind::PromptLookup { .. }
             | NativeSpeculationKind::NgramSimple(_)
-            | NativeSpeculationKind::Qwen4Mtp
+            | NativeSpeculationKind::GgufMtp
             | NativeSpeculationKind::DFlash2
             | NativeSpeculationKind::Dmtp
             | NativeSpeculationKind::GgufEagle3

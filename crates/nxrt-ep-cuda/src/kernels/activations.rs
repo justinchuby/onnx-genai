@@ -263,20 +263,17 @@ impl KernelFactory for Celu28Factory {
                 )
             })?,
         };
-        Ok(Box::new(ActivationKernel {
-            op: ActivationOp::Celu28 { alpha },
-            runtime: self.runtime.clone(),
-        }))
+        Ok(Box::new(ActivationKernel::new(
+            ActivationOp::Celu28 { alpha },
+            self.runtime.clone(),
+        )))
     }
 }
 
 impl KernelFactory for ActivationFactory {
     fn create(&self, node: &Node, _input_shapes: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
         let op = activation_from_node(self.name, node)?;
-        Ok(Box::new(ActivationKernel {
-            op,
-            runtime: self.runtime.clone(),
-        }))
+        Ok(Box::new(ActivationKernel::new(op, self.runtime.clone())))
     }
 }
 
@@ -337,9 +334,87 @@ fn activation_from_node(name: &str, node: &Node) -> Result<ActivationOp> {
 struct ActivationKernel {
     op: ActivationOp,
     runtime: Arc<CudaRuntime>,
+    clip: ClipBounds,
+}
+
+/// Clip's optional `min`/`max` inputs (slots 1 and 2). Graph-constant bounds
+/// are decoded once from their immutable host bytes, so a warmed Clip launches
+/// without a host readback and can be recorded into a CUDA graph.
+#[derive(Debug, Default)]
+struct ClipBounds {
+    prepared: [Option<ClipBound>; 2],
+    warmed: std::sync::atomic::AtomicBool,
+    dynamic: std::sync::atomic::AtomicBool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ClipBound {
+    Float(f32),
+    Int(i64),
+}
+
+impl ClipBound {
+    fn decode(name: &str, input: &nxrt_ep_api::KernelConstantInput<'_>) -> Result<Self> {
+        let elements: usize = input.shape.iter().product();
+        let width = input.dtype.byte_size();
+        if elements != 1 || input.bytes.len() != width {
+            return Err(EpError::KernelFailed(format!(
+                "cuda_ep Clip: constant {name} must hold one {:?} value, got shape {:?} with {} bytes",
+                input.dtype,
+                input.shape,
+                input.bytes.len()
+            )));
+        }
+        let b = input.bytes;
+        Ok(match input.dtype {
+            DataType::Float32 => Self::Float(f32::from_le_bytes([b[0], b[1], b[2], b[3]])),
+            DataType::Float16 => {
+                Self::Float(half::f16::from_bits(u16::from_le_bytes([b[0], b[1]])).to_f32())
+            }
+            DataType::BFloat16 => {
+                Self::Float(half::bf16::from_bits(u16::from_le_bytes([b[0], b[1]])).to_f32())
+            }
+            DataType::Int32 => Self::Int(i32::from_le_bytes([b[0], b[1], b[2], b[3]]) as i64),
+            DataType::Int64 => Self::Int(i64::from_le_bytes(b.try_into().expect("8 bytes"))),
+            other => {
+                return Err(not_implemented(format!(
+                    "Clip with a constant {name} of dtype {other:?} (expected a float or int32/int64 scalar)"
+                )));
+            }
+        })
+    }
 }
 
 impl ActivationKernel {
+    fn new(op: ActivationOp, runtime: Arc<CudaRuntime>) -> Self {
+        Self {
+            op,
+            runtime,
+            clip: ClipBounds::default(),
+        }
+    }
+
+    /// The bound in `slot` (1 = min, 2 = max): the prepared graph constant, or
+    /// a host readback of a runtime value, which never runs during capture.
+    fn clip_bound(
+        &self,
+        slot: usize,
+        read: impl FnOnce() -> Result<ClipBound>,
+    ) -> Result<ClipBound> {
+        if let Some(bound) = self.clip.prepared[slot - 1] {
+            return Ok(bound);
+        }
+        if self.runtime.is_capturing()? {
+            return Err(EpError::KernelFailed(
+                "cuda_ep Clip: a non-constant min/max must be read back to the host, which CUDA graph capture forbids; abort the capture and run this Clip eagerly".into(),
+            ));
+        }
+        self.clip
+            .dynamic
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        read()
+    }
+
     fn read_scalar(&self, name: &str, input: &TensorView) -> Result<f32> {
         FloatDtype::from_onnx(self.op.name(), name, input.dtype)?;
         require_contiguous(self.op.name(), name, input.is_contiguous())?;
@@ -425,7 +500,12 @@ impl ActivationKernel {
                     min.dtype, x.dtype
                 )));
             }
-            lo = self.read_int_scalar("min", min)?;
+            lo = match self
+                .clip_bound(1, || self.read_int_scalar("min", min).map(ClipBound::Int))?
+            {
+                ClipBound::Int(value) => value,
+                ClipBound::Float(_) => unreachable!("integer Clip caches integer bounds"),
+            };
         }
         if let Some(max) = inputs.get(2).filter(|input| !input.is_absent()) {
             if max.dtype != x.dtype {
@@ -434,7 +514,12 @@ impl ActivationKernel {
                     max.dtype, x.dtype
                 )));
             }
-            hi = self.read_int_scalar("max", max)?;
+            hi = match self
+                .clip_bound(2, || self.read_int_scalar("max", max).map(ClipBound::Int))?
+            {
+                ClipBound::Int(value) => value,
+                ClipBound::Float(_) => unreachable!("integer Clip caches integer bounds"),
+            };
         }
         if lo > hi {
             return Err(EpError::KernelFailed(
@@ -528,7 +613,12 @@ impl ActivationKernel {
                         min.dtype, x.dtype
                     )));
                 }
-                p0 = self.read_scalar("min", min)?;
+                p0 = match self
+                    .clip_bound(1, || self.read_scalar("min", min).map(ClipBound::Float))?
+                {
+                    ClipBound::Float(value) => value,
+                    ClipBound::Int(_) => unreachable!("float Clip caches float bounds"),
+                };
             }
             if let Some(max) = inputs.get(2).filter(|input| !input.is_absent()) {
                 if max.dtype != x.dtype {
@@ -537,7 +627,12 @@ impl ActivationKernel {
                         max.dtype, x.dtype
                     )));
                 }
-                p1 = self.read_scalar("max", max)?;
+                p1 = match self
+                    .clip_bound(2, || self.read_scalar("max", max).map(ClipBound::Float))?
+                {
+                    ClipBound::Float(value) => value,
+                    ClipBound::Int(_) => unreachable!("float Clip caches float bounds"),
+                };
             }
             if p0 > p1 {
                 return Err(EpError::KernelFailed(
@@ -585,8 +680,31 @@ impl ActivationKernel {
 }
 
 impl Kernel for ActivationKernel {
+    fn prepare_constant_inputs(
+        &mut self,
+        constants: &[Option<nxrt_ep_api::KernelConstantInput<'_>>],
+        _: &dyn nxrt_ep_api::ExecutionProvider,
+    ) -> Result<()> {
+        if matches!(self.op, ActivationOp::Clip { .. }) {
+            for (slot, name) in [(1, "min"), (2, "max")] {
+                self.clip.prepared[slot - 1] = constants
+                    .get(slot)
+                    .and_then(Option::as_ref)
+                    .map(|input| ClipBound::decode(name, input))
+                    .transpose()?;
+            }
+        }
+        Ok(())
+    }
+
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
-        self.run(inputs, outputs)
+        self.run(inputs, outputs)?;
+        if matches!(self.op, ActivationOp::Clip { .. }) {
+            self.clip
+                .warmed
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        Ok(())
     }
 
     fn supports_strided_input(&self, _idx: usize) -> bool {
@@ -594,9 +712,17 @@ impl Kernel for ActivationKernel {
     }
 
     fn capture_support(&self) -> nxrt_ep_api::CaptureSupport {
-        if matches!(self.op, ActivationOp::Clip { .. }) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if !matches!(self.op, ActivationOp::Clip { .. }) {
+            return nxrt_ep_api::CaptureSupport::Supported;
+        }
+        if self.clip.dynamic.load(Relaxed) {
             nxrt_ep_api::CaptureSupport::unsupported(
-                "Clip reads optional min/max scalars back to the host before launch",
+                "Clip reads non-constant min/max scalars back to the host before launch",
+            )
+        } else if !self.clip.warmed.load(Relaxed) {
+            nxrt_ep_api::CaptureSupport::unsupported(
+                "Clip reads its constant min/max scalars in an eager warmup before capture",
             )
         } else {
             nxrt_ep_api::CaptureSupport::Supported
@@ -673,6 +799,102 @@ mod tests {
 
     fn node(op: &str) -> Node {
         Node::new(NodeId(0), op, vec![], vec![])
+    }
+
+    /// Graph-constant Clip bounds come from their prepared host bytes, so a
+    /// warmed Clip runs without readbacks and admits CUDA-graph capture; a
+    /// runtime bound keeps the per-call readback and declines capture.
+    #[test]
+    fn constant_clip_bounds_are_read_once_and_admit_capture() {
+        use nxrt_ep_api::{DevicePtr, DevicePtrMut};
+        use nxrt_ir::DeviceId;
+        let Some((provider, runtime)) = crate::test_support::maybe_native_runtime() else {
+            eprintln!("skipping Clip capture test: CUDA runtime unavailable");
+            return;
+        };
+        let alloc = |values: &[f32]| {
+            let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_ne_bytes()).collect();
+            let ptr = runtime.alloc_raw(bytes.len()).unwrap();
+            // SAFETY: the fresh allocation covers `bytes`.
+            unsafe { runtime.htod(&bytes, ptr).unwrap() };
+            ptr
+        };
+        let x = alloc(&[-3.0, -0.5, 0.25, 2.0]);
+        let (lo, hi) = (alloc(&[-1.0]), alloc(&[1.0]));
+        let y = runtime.alloc_raw(16).unwrap();
+        let device = DeviceId::cuda(0);
+        let view = |ptr: u64, shape: &'static [usize], strides: &'static [i64]| {
+            TensorView::new(
+                DevicePtr(ptr as usize as *const c_void),
+                DataType::Float32,
+                shape,
+                strides,
+                device,
+            )
+        };
+        let run = |kernel: &ActivationKernel| {
+            let inputs = [view(x, &[4], &[1]), view(lo, &[], &[]), view(hi, &[], &[])];
+            let mut outputs = [TensorMut::new(
+                DevicePtrMut(y as usize as *mut c_void),
+                DataType::Float32,
+                &[4],
+                &[1],
+                device,
+            )];
+            kernel.execute(&inputs, &mut outputs).unwrap();
+            let mut bytes = [0u8; 16];
+            // SAFETY: `y` holds four f32 outputs.
+            unsafe { runtime.dtoh(&mut bytes, y).unwrap() };
+            bytes
+                .chunks_exact(4)
+                .map(|c| f32::from_ne_bytes(c.try_into().unwrap()))
+                .collect::<Vec<_>>()
+        };
+        let clip = || {
+            ActivationKernel::new(
+                ActivationOp::Clip {
+                    min: f32::MIN,
+                    max: f32::MAX,
+                },
+                runtime.clone(),
+            )
+        };
+
+        fn scalar(bytes: &[u8]) -> nxrt_ep_api::KernelConstantInput<'_> {
+            nxrt_ep_api::KernelConstantInput {
+                dtype: DataType::Float32,
+                shape: &[],
+                bytes,
+                immutable_owner: None,
+            }
+        }
+        let (min_bytes, max_bytes) = ((-1.0f32).to_le_bytes(), 1.0f32.to_le_bytes());
+        let mut constant = clip();
+        constant
+            .prepare_constant_inputs(
+                &[None, Some(scalar(&min_bytes)), Some(scalar(&max_bytes))],
+                &provider,
+            )
+            .unwrap();
+        assert!(!constant.capture_support().is_supported());
+        assert_eq!(run(&constant), [-1.0, -0.5, 0.25, 1.0]);
+        assert!(constant.capture_support().is_supported());
+        let readbacks = runtime.forced_synchronization_count();
+        assert_eq!(run(&constant), [-1.0, -0.5, 0.25, 1.0]);
+        // Only the test's own output readback synchronizes: the prepared
+        // bounds are never read from the device.
+        assert_eq!(runtime.forced_synchronization_count(), readbacks + 1);
+
+        let dynamic = clip();
+        assert_eq!(run(&dynamic), [-1.0, -0.5, 0.25, 1.0]);
+        assert!(!dynamic.capture_support().is_supported());
+
+        // SAFETY: the allocations are live and unused from here on.
+        unsafe {
+            for ptr in [x, lo, hi, y] {
+                runtime.free_raw(ptr).unwrap();
+            }
+        }
     }
 
     #[test]

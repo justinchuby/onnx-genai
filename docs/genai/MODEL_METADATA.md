@@ -104,7 +104,7 @@ graph inputs, Phase-2 segment routing generalized to ordered composition, exact
 SHA-256 verification, and identity-free request-aligned selection that compacts with
 every other row-scoped value. The
 normative ABI and reuse/adapt/retire matrix are specified in
-[WORKFLOW_POLICY_COMPONENTS.md](WORKFLOW_POLICY_COMPONENTS.md#parameter-adapters-lora).
+[WORKFLOW_POLICY_COMPONENTS.md](../WORKFLOW_POLICY_COMPONENTS.md#parameter-adapters-lora).
 
 ## Manifest and validation
 
@@ -113,7 +113,7 @@ versions. Capabilities are derived from used features and checked at load. Unkno
 unsupported, unresolved, unordered, or ill-typed documents fail before execution.
 
 Policy artifact port contracts and minimal workflows are specified in
-[WORKFLOW_POLICY_COMPONENTS.md](WORKFLOW_POLICY_COMPONENTS.md). The normative contract
+[WORKFLOW_POLICY_COMPONENTS.md](../WORKFLOW_POLICY_COMPONENTS.md). The normative contract
 is [INFERENCE_METADATA_DECISIONS.md](INFERENCE_METADATA_DECISIONS.md), and the
 practical model-author & builder guide is [AUTHORING_GUIDE.md](AUTHORING_GUIDE.md).
 

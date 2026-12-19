@@ -67,7 +67,22 @@ pub fn quantized_matmul(ctx: &mut InferenceContext) -> Result<(), ShapeInferErro
             detail: "activation input must have rank ≥ 1".into(),
         });
     };
+    if ctx.node.op_type == "RmsNormalizedBlockQuantizedMatMul" {
+        let k = packed_positive_i64_attr(ctx, "K")?;
+        if let Some(actual_k) = last.as_const()
+            && actual_k != k
+        {
+            return Err(ShapeInferError::Invalid {
+                op: ctx.node.op_type.clone(),
+                detail: format!("activation K={actual_k} must equal attribute K={k}"),
+            });
+        }
+        validate_projection_scale(ctx, dtype, k, 2)?;
+    }
     *last = DimExpr::constant(n);
+    if ctx.node.op_type == "BlockQuantizedMatMulResidual" {
+        validate_projection_residual(ctx, dtype, &shape, 2)?;
+    }
     ctx.set_output(0, dtype, shape);
     Ok(())
 }
@@ -106,6 +121,60 @@ fn block_fp8_matmul(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
     let mut output = prefix.to_vec();
     output.push(n.clone());
     ctx.set_output(0, dtype, output);
+    Ok(())
+}
+
+// A residual projection may normalize its private result before addition.
+// The extra scale follows the skip tensor or the input normalization scale.
+fn projection_arity(ctx: &InferenceContext, base: usize) -> Result<usize, ShapeInferError> {
+    let Some(epsilon) = ctx.node.attr("post_rms_epsilon") else {
+        return Ok(base);
+    };
+    let n = packed_positive_i64_attr(ctx, "N")?;
+    if epsilon.as_float().is_none()
+        || ctx.node.inputs().get(base).copied().flatten().is_none()
+        || ctx
+            .input_dtype(base)
+            .is_some_and(|d| d != DataType::Float32)
+        || ctx
+            .input_shape(base)
+            .is_some_and(|s| s.len() != 1 || s[0].as_const().is_some_and(|v| v != n))
+    {
+        return Err(ShapeInferError::Invalid {
+            op: ctx.node.op_type.clone(),
+            detail: format!(
+                "expected float post_rms_epsilon and a rank-one F32 output scale of width {n} at input {base}"
+            ),
+        });
+    }
+    Ok(base + 1)
+}
+
+fn validate_projection_residual(
+    ctx: &InferenceContext,
+    dtype: DataType,
+    shape: &[DimExpr],
+    slot: usize,
+) -> Result<(), ShapeInferError> {
+    if ctx.node.inputs().len() != projection_arity(ctx, slot + 1)?
+        || ctx.node.inputs()[slot].is_none()
+        || dtype != DataType::Float32
+        || ctx.input_dtype(slot).is_some_and(|d| d != dtype)
+        || ctx.input_shape(slot).is_some_and(|skip| {
+            skip.len() != shape.len()
+                || skip
+                    .iter()
+                    .zip(shape)
+                    .any(|(a, b)| matches!((a.as_const(),b.as_const()),(Some(x),Some(y)) if x!=y))
+        })
+    {
+        return Err(ShapeInferError::Invalid {
+            op: ctx.node.op_type.clone(),
+            detail: format!(
+                "expected matching Float32 residual in input {slot}, without broadcasting"
+            ),
+        });
+    }
     Ok(())
 }
 
@@ -210,6 +279,40 @@ fn require_u8_weight_slot(ctx: &InferenceContext, slot: usize) -> Result<(), Sha
     Ok(())
 }
 
+fn validate_projection_scale(
+    ctx: &InferenceContext,
+    dtype: DataType,
+    k: i64,
+    slot: usize,
+) -> Result<(), ShapeInferError> {
+    let arity = if ctx.node.op_type == "RmsNormalizedBlockQuantizedSwiGLUResidual" {
+        projection_arity(ctx, slot + 1)?
+    } else {
+        slot + 1
+    };
+    if ctx.node.inputs().len() != arity
+        || ctx.node.inputs()[slot].is_none()
+        || ctx
+            .node
+            .attr("rms_epsilon")
+            .and_then(Attribute::as_float)
+            .is_none()
+        || dtype != DataType::Float32
+        || ctx.input_dtype(slot).is_some_and(|d| d != dtype)
+        || ctx
+            .input_shape(slot)
+            .is_some_and(|scale| scale.len() != 1 || scale[0].as_const().is_some_and(|v| v != k))
+    {
+        return Err(ShapeInferError::Invalid {
+            op: ctx.node.op_type.clone(),
+            detail: format!(
+                "expected F32 input, rms_epsilon and a rank-one F32 scale of width {k} at input {slot}"
+            ),
+        });
+    }
+    Ok(())
+}
+
 fn packed_quantized_multi_matmul(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
     let k = packed_positive_i64_attr(ctx, "K")?;
     let ns = ctx
@@ -252,6 +355,18 @@ fn packed_quantized_multi_matmul(ctx: &mut InferenceContext) -> Result<(), Shape
             op: ctx.node.op_type.clone(),
             detail: format!("activation K={actual_k} must equal attribute K={k}"),
         });
+    }
+    if ctx.node.op_type == "RmsNormalizedBlockQuantizedMultiMatMul" {
+        let count = ctx.node.inputs().len();
+        if !(2 * ns.len() + 1..=2 * ns.len() + 2).contains(&count) || ctx.num_outputs() != ns.len()
+        {
+            return Err(ShapeInferError::Invalid {
+                op: ctx.node.op_type.clone(),
+                detail: "expected a projection output for each bank and a trailing RMS scale input"
+                    .into(),
+            });
+        }
+        validate_projection_scale(ctx, dtype, k, count - 1)?;
     }
     let out_count = ns.len().min(ctx.num_outputs());
     for (idx, &width) in ns.iter().take(out_count).enumerate() {
@@ -313,6 +428,29 @@ fn packed_quantized_swiglu(ctx: &mut InferenceContext) -> Result<(), ShapeInferE
         });
     }
     *last = DimExpr::constant(n);
+    if matches!(
+        ctx.node.op_type.as_str(),
+        "RmsNormalizedBlockQuantizedSwiGLU" | "RmsNormalizedBlockQuantizedSwiGLUResidual"
+    ) {
+        if !has_down || (ctx.node.op_type == "RmsNormalizedBlockQuantizedSwiGLUResidual" && k != n)
+        {
+            return Err(ShapeInferError::Invalid {
+                op: ctx.node.op_type.clone(),
+                detail: "expected a down projection and matching widths for residual addition"
+                    .into(),
+            });
+        }
+        validate_projection_scale(ctx, dtype, k, 4)?;
+    }
+    if ctx.node.op_type == "BlockQuantizedSwiGLUResidual" {
+        if !has_down {
+            return Err(ShapeInferError::Invalid {
+                op: ctx.node.op_type.clone(),
+                detail: "expected a down projection before residual addition".into(),
+            });
+        }
+        validate_projection_residual(ctx, dtype, &shape, 4)?;
+    }
     ctx.set_output(0, dtype, shape);
     Ok(())
 }
@@ -1813,6 +1951,12 @@ pub fn register(reg: &mut InferenceRegistry) {
     reg.register_through(aten, "linalg_eigh", 1, 1, eigh);
     reg.register(
         "pkg.nxrt._private",
+        "BlockQuantizedMatMulResidual",
+        1,
+        packed_quantized_matmul,
+    );
+    reg.register(
+        "pkg.nxrt._private",
         "BlockQuantizedMatMul",
         1,
         packed_quantized_matmul,
@@ -1822,6 +1966,36 @@ pub fn register(reg: &mut InferenceRegistry) {
         "BlockQuantizedMultiMatMul",
         1,
         packed_quantized_multi_matmul,
+    );
+    reg.register(
+        "pkg.nxrt._private",
+        "RmsNormalizedBlockQuantizedMatMul",
+        1,
+        packed_quantized_matmul,
+    );
+    reg.register(
+        "pkg.nxrt._private",
+        "RmsNormalizedBlockQuantizedSwiGLU",
+        1,
+        packed_quantized_swiglu,
+    );
+    reg.register(
+        "pkg.nxrt._private",
+        "RmsNormalizedBlockQuantizedMultiMatMul",
+        1,
+        packed_quantized_multi_matmul,
+    );
+    reg.register(
+        "pkg.nxrt._private",
+        "RmsNormalizedBlockQuantizedSwiGLUResidual",
+        1,
+        packed_quantized_swiglu,
+    );
+    reg.register(
+        "pkg.nxrt._private",
+        "BlockQuantizedSwiGLUResidual",
+        1,
+        packed_quantized_swiglu,
     );
     reg.register(
         "pkg.nxrt._private",

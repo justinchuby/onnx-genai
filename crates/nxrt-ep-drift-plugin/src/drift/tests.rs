@@ -373,11 +373,16 @@ MAIN_FUNCTION($0) {
 #[test]
 #[ignore = "requires a built Drift v5 Metal backend and a Metal device"]
 fn metal_v5_borrows_two_weight_spans_and_restores_inputs() -> anyhow::Result<()> {
+    check_weight_spans(128)?;
+    check_weight_spans(16_384)
+}
+
+#[cfg(target_os = "macos")]
+fn check_weight_spans(words: i32) -> anyhow::Result<()> {
     use nxrt_ir::{DataType, WeightRef};
     use nxrt_loader::WeightStore;
 
     let device = metal_device()?;
-    let words = 16_384;
     let bytes = words as usize * size_of::<i32>();
     let tensor = Tensor::new([1, 1, 1, words], Scalar::I32)?;
     let mut builder = device.builder()?;
@@ -405,7 +410,9 @@ MAIN_FUNCTION($0) {
     {
         let directory = tempfile::tempdir()?;
         let file = directory.path().join("weights.bin");
-        let mut data = vec![7u8; 2 * bytes];
+        // Include complete pages even when both views are small enough to
+        // share one page. A partial final page would force a copied import.
+        let mut data = vec![7u8; (2 * bytes).max(64 * 1024)];
         data[bytes..].fill(11);
         std::fs::write(&file, data)?;
         let mut store = WeightStore::new();

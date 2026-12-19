@@ -207,7 +207,7 @@ not yet wired) · **🔬 custom** (needs a fused NVRTC/CUTLASS kernel).
 | `Gelu`, `Silu` | `com.microsoft` | ✅ | **NVRTC-custom** | Contrib activation forms (`elementwise.rs`). |
 | `Abs`, `Neg`, `Reciprocal`, `Exp`, `Log`, `Sign`, `Floor`, `Ceil`, `Round`, `Sin`, `Cos`, `Softplus` | `` | ✅ | **NVRTC-custom** | f32/f16/bf16 with CPU-matched formulas (`pointwise.rs`); `Round` uses ties-to-even and `Sign` preserves NaN. |
 | `Tan`, `Sinh`, `Cosh`, `Asin`, `Acos`, `Atan`, `Asinh`, `Acosh`, `Atanh` | `` | ✅ | **NVRTC-custom** | Trigonometric/hyperbolic family (`pointwise.rs`); f32/f16/bf16 with half storage widened to f32 compute, matching the CPU EP's f32-widened reference. |
-| `LeakyRelu`, `Elu`, `HardSigmoid`, `Clip`, `Softsign`, `Selu` | `` | ✅ | **NVRTC-custom** | Attribute/input-driven f32/f16/bf16 activations (`activations.rs`), computed in f32 for half storage. |
+| `LeakyRelu`, `Elu`, `HardSigmoid`, `Clip`, `Softsign`, `Selu` | `` | ✅ | **NVRTC-custom** | Attribute/input-driven f32/f16/bf16 activations (`activations.rs`), computed in f32 for half storage. Session-constant `Clip` min/max inputs are read once, so a warmed `Clip` is captured into CUDA graphs; non-constant bounds are read back each call and run eagerly. |
 | `Swish` (v24), `ThresholdedRelu` (v10) | `` | ✅ | **NVRTC-custom** | Attribute-driven f32/f16/bf16 activations (`activations.rs`); `Swish` is `x·sigmoid(alpha·x)` and `ThresholdedRelu` is `x>alpha ? x : 0` (both `alpha` default `1.0`), computed in f32 for half storage. |
 
 ### Elementwise — logical / comparison
@@ -346,7 +346,7 @@ not yet wired) · **🔬 custom** (needs a fused NVRTC/CUTLASS kernel).
 | `RandomNormal`, `RandomNormalLike`, `RandomUniform`, `RandomUniformLike` | `` | ✅ | **NVRTC** | Standalone nxrt only. FP16/FP32/FP64 since opset 1; BF16 since opset 22. Seeded streams advance per node across calls and shape changes; samples are not required to match other runtimes or devices. CUDA graph capture is declined; managed string Like inputs require the CPU EP. |
 | `QuantizeLinear`, `DequantizeLinear`, `DynamicQuantizeLinear` | `` | ✅ | **NVRTC quantization** | Per-tensor/per-axis constraints and supported integer storage are enforced by each kernel's claim gate. |
 | `QLinearMatMul` | `` | ✅ | **NVRTC quantization** | Int8/Uint8 operands and output. Standalone nxrt accepts a common scale dtype of Float32, Float16, or BFloat16 at opset 10+. Half scales before opset 21 are an nxrt extension, not ONNX conformance. The ORT plugin still requires Float32 scales. FP8 storage is not supported. |
-| `DequantizePacked` | `` | ✅ | **NVRTC block decode** | All 27 opset-29 GGUF profiles decode directly from device-resident UINT8 payloads into FLOAT, FLOAT16, BFLOAT16, or DOUBLE. |
+| `DequantizePacked` | `` | ✅ | **NVRTC block decode** | All 28 registered opset-29 GGUF profiles, including `gguf:f8_e4m3`, decode directly from device-resident UINT8 payloads into FLOAT, FLOAT16, BFLOAT16, or DOUBLE. This does not imply a specialized packed projection for every profile. |
 | `Dropout`, `NonZero` | `` | ✅ | **NVRTC-custom** | Inference Dropout and bounded dynamic-output coordinate extraction; dynamic metadata paths decline capture where host materialization is required. |
 | `Resize`, `GridSample` | `` | ✅ | **NVRTC-custom** | `Resize` supports opset 10–29 nearest/linear/cubic interpolation for Float16/BFloat16/Float32/Float64, all ONNX coordinate transformation modes (`half_pixel`, `pytorch_half_pixel`, `align_corners`, `asymmetric`, `tf_crop_and_resize` with `roi`/`extrapolation_value`, `half_pixel_symmetric`), `antialias`, `exclude_outside`, `cubic_coeff_a`, `axes`, and `keep_aspect_ratio_policy` (`stretch`/`not_larger`/`not_smaller`); `GridSample` supports its implemented sampling subset and fails closed on unsupported policies. |
 | `ConvTranspose` | `` | ✅ | **NVRTC-custom** | Standalone: 1-D/2-D/3-D f16/f32/f64 and opset-22+ bf16; explicit pads, SAME_UPPER/SAME_LOWER, VALID, and explicit output shape. ORT plugin: existing v1 registration and 1-D/2-D f16/f32/bf16 subset. |
@@ -355,6 +355,20 @@ not yet wired) · **🔬 custom** (needs a fused NVRTC/CUTLASS kernel).
 | `linalg_inv`, `linalg_cholesky_ex`, `linalg_solve_triangular`, `linalg_lu_factor_ex`, `linalg_lu_solve`, `linalg_qr`, `linalg_svd`, `linalg_eigh` | `pkg.torch.aten` | ✅ | **NVRTC-custom** | Opset-1 batched linear-algebra kernels for real Float16/BFloat16/Float32/Float64 (f32 opmath for half storage, f64 for f64) and `complex=1` packed `[..., 2]` complex64/complex128 (`linalg_ops.rs`, `linalg_ops.cu`). |
 
 <!-- CUDA_COVERAGE_MATRIX_END -->
+
+Standalone CUDA rewrites a closed `Sigmoid(X)` / `Mul(X, sigmoid)` pair in
+Float16 or BFloat16 to `pkg.nxrt._private.cuda::DecomposedSilu`. It preserves
+both narrow stores and can fuse into SwiGLU. This internal registration is
+not part of the coverage matrix or the ORT plugin registry. Source models must
+use standard `Sigmoid` and `Mul`; sessions configured for EPContext export
+retain those operators so the exported model remains executable after reload.
+Export rejects already-rewritten nodes not covered by an EPContext partition
+rather than writing a private operator or a derived SwiGLU without its required
+runtime artifact. The native alias is bound to the exact rewritten operands,
+configuration, and issuing graph lineage. Public
+`com.microsoft::Silu` keeps its single-op rounding. ORT's internal optimizer
+still uses the contrib spelling with an in-memory marker because its rewrite
+admission requires an advertised schema.
 
 Standalone INT16/UINT16 `QuantizeLinear` and `DequantizeLinear` support scalar
 scales from opset 10, per-axis scales from opset 13, and blocked scales from
@@ -433,10 +447,16 @@ record what each wave landed and are not a statement about today.
   `com.microsoft::FusedAttention`.
 - Deliberate `com.microsoft` non-gaps: `com.microsoft::Inverse`,
   `com.microsoft::MoE`, and `com.microsoft::PackedMultiHeadAttention`.
-- Standalone-only CUDA rewrite target (registered in
+- Standalone-only CUDA rewrite targets (registered in
   `register_standalone_kernels` on the standalone provider rather than the base
   `build_cuda_registry` / ORT plugin projection, so it appears in the
-  base-registry difference): `pkg.nxrt._private::SoftmaxFirstRoutedMoE`.
+  base-registry difference): `pkg.nxrt._private::SoftmaxFirstRoutedMoE` and
+  `pkg.nxrt._private::StorageAttention`. `StorageAttention` reads narrow K/V
+  without widening the full cache and preserves Float32 arithmetic. It uses
+  logical sequence extents and treats a mask only as a visibility input.
+  The rewrite retains original ONNX Attention when graph work observes a
+  present cache; a bound output can expose its physical backing extent. It
+  does not opt into CUDA graph capture or mask-derived capacity.
 - CPU-EP private fusion ops (deliberately EP-local; CUDA uses its own fusion
   and kernel suite such as cuBLASLt, `BlockQuantizedMatMul`,
   `CausalConvWithState`, `SwiGLU`, `QMoE`, `BlockQuantizedMoE`,
@@ -450,7 +470,6 @@ record what each wave landed and are not a statement about today.
   `pkg.nxrt._private::PackedGroupedSwiGLU`,
   `pkg.nxrt._private::PackedExpertMlp`,
   `pkg.nxrt._private::QuantizedRoutedMoE`,
-  `pkg.nxrt._private::StorageAttention`, and
   `nxrt.internal::CompactGroupQueryAttention`.
 - CPU-only GGML-derived compatibility and backward-pass ops registered under
   `pkg.nxrt._private` (not targeted by the CUDA inference path):
@@ -977,7 +996,7 @@ must specify an immutable scalar count equal to K.
 For GGUF, emit a flat UINT8 initializer, opset-29 `DequantizePacked` with
 logical shape `[N,K]`, and a swap transpose. Blocks must fit within each
 row without padding. A redundant FLOAT-to-FLOAT Cast before or after the
-transpose is allowed. All 27 standard GGUF profiles use the same block
+transpose is allowed. All 28 registered GGUF profiles use the same block
 decoder as standalone `DequantizePacked`. Precision-changing casts, shared decoded
 values, shared inline GGUF bytes, or other layouts also retain the original
 graph.
@@ -986,6 +1005,12 @@ CUDA uses these fusions only when the activation is statically known to
 contain one row and launch geometry permits it. CPU can stream decoded
 rows for multiple activation rows. Neither fused path materializes the
 full decoded weight matrix.
+
+For eager `BlockQuantizedMatMul` prefill, CUDA materializes FP32 weight chunks
+and uses the cuBLASLt workspace sized at preparation. If the aligned re-query
+returns an invalid split-K count, CUDA retries the workspace-discovery plan
+and validates that it fits the existing allocation before launch. The direct
+packed path and the prefill threshold are unchanged.
 
 Packed Gather fuses when axis 0 selects whole block-aligned slices, preserving
 the decoded dtype. Packed `GroupedMatMul` fuses unbiassed FLOAT projections

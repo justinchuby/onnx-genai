@@ -121,7 +121,7 @@ async fn hub_download_cache_load_auto_mmproj_executes_native_image_chat_and_expl
     .unwrap();
     let old = state.model_manager.take().unwrap();
     state.model_manager = Some(ModelManager::with_test_hub(
-        old.0.cache.clone(),
+        old.cache_for_test(),
         state.registry.clone(),
         Vec::new(),
         1,
@@ -367,7 +367,7 @@ async fn hub_split_metadata_zero_missing_member_retry_loads_native_qwen4_text_bu
     .unwrap();
     let old = state.model_manager.take().unwrap();
     state.model_manager = Some(ModelManager::with_test_hub(
-        old.0.cache.clone(),
+        old.cache_for_test(),
         state.registry.clone(),
         Vec::new(),
         1,

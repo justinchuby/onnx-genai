@@ -167,7 +167,7 @@ pub(crate) struct TokenEventByteBounds {
 pub(crate) trait TokenEventLexicon: Send + Sync {
     fn policy(&self) -> Option<&TokenEventDecodePolicy>;
     fn vocabulary_len(&self) -> usize;
-    fn token(&self, id: u32) -> Option<&str>;
+    fn token(&self, id: u32) -> Option<std::borrow::Cow<'_, str>>;
     fn normal_bytes(&self, token: &str) -> Result<Vec<u8>, String>;
     fn byte(&self, _id: u32) -> Option<u8> {
         None
@@ -219,7 +219,7 @@ impl<'a> TokenEventDecodeContract<'a> {
             return Ok(TokenEventPiece::SkippedSpecial);
         }
         let bytes = match kind {
-            TokenEventKind::Normal => self.source.normal_bytes(token).map_err(|error| format!("NORMAL token {id}: {error}"))?,
+            TokenEventKind::Normal => self.source.normal_bytes(&token).map_err(|error| format!("NORMAL token {id}: {error}"))?,
             TokenEventKind::Unused => Vec::new(),
             TokenEventKind::Byte => vec![self.source.byte(id).ok_or_else(|| format!("BYTE token {id} lacks its validated byte mapping; restore the declared inventory"))?],
             _ => token.as_bytes().to_vec(),

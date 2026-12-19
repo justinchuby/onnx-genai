@@ -300,7 +300,7 @@ pub struct ServeArgs {
     /// budget thinking and emit no answer. Setting this gives the operator a
     /// floor without overriding clients that do ask. Unset leaves the model's
     /// own default in place. Falls back to ONNX_GENAI_DEFAULT_REASONING_EFFORT.
-    #[arg(long, env = "ONNX_GENAI_DEFAULT_REASONING_EFFORT", value_enum)]
+    #[arg(long, env = "ONNX_GENAI_DEFAULT_REASONING_EFFORT")]
     pub default_reasoning_effort: Option<ReasoningEffort>,
     /// Default thinking token budget: -1 unrestricted, 0 immediate close, N>0 limited.
     #[arg(
@@ -427,6 +427,11 @@ pub struct ServeArgs {
         default_value = "f32"
     )]
     pub kv_cache_dtype: KvDType,
+
+    #[cfg(all(feature = "ane", target_os = "macos", target_arch = "aarch64"))]
+    /// Validated per-model assignments from the Native serving probe.
+    #[arg(long,requires_all=["models_config","drift_metal"],conflicts_with_all=["ane","fixed_attention","model_cache_dir","models_preset"])]
+    pub apple_plan: Option<PathBuf>,
 
     #[command(flatten)]
     pub engine: EngineArgs,
@@ -611,6 +616,25 @@ fn server_config_from_args(args: &ServeArgs) -> anyhow::Result<ServerConfig> {
         max_loaded_memory_bytes,
         reload_source,
         eviction_policy: Default::default(),
+        #[cfg(all(feature = "ane", target_os = "macos", target_arch = "aarch64"))]
+        apple_plan: args
+            .apple_plan
+            .as_ref()
+            .map(|path| -> anyhow::Result<_> {
+                use anyhow::Context;
+                let file = std::fs::File::open(path)
+                    .with_context(|| format!("open --apple-plan {}", path.display()))?;
+                let plan: nxrt_apple_placement::fleet::FleetPlan =
+                    serde_json::from_reader(std::io::BufReader::new(file)).with_context(|| {
+                        format!(
+                            "parse --apple-plan {}. Supply only the final validated JSON object",
+                            path.display()
+                        )
+                    })?;
+                plan.validate()?;
+                Ok(std::sync::Arc::new(plan))
+            })
+            .transpose()?,
         engine_config,
     })
 }
@@ -620,6 +644,19 @@ pub async fn run_serve(invocation: ServeInvocation) -> anyhow::Result<()> {
     let (addr, state) = prepare_serve(invocation).await?;
     tracing::info!(addr = %addr, model = state.model_id(), "starting nxrt server");
     serve(addr, state).await
+}
+
+#[cfg(all(feature = "ane", target_os = "macos", target_arch = "aarch64"))]
+fn resolve_apple_cores(
+    explicit: Option<std::num::NonZeroUsize>,
+    calibrated: Option<std::num::NonZeroUsize>,
+) -> Option<std::num::NonZeroUsize> {
+    if let (Some(requested), Some(planned)) = (explicit, calibrated)
+        && requested != planned
+    {
+        tracing::warn!(%requested,%planned,"CPU budget overrides Apple placement calibration. Recheck latency limits under this budget");
+    }
+    explicit.or(calibrated)
 }
 
 pub(crate) async fn prepare_serve(
@@ -633,8 +670,12 @@ pub(crate) async fn prepare_serve(
             || args.source.model_cache_dir.is_some(),
         "--hf-file requires --hf-repo, --models-preset or a managed --model-cache-dir router source; select a repository-backed source instead of applying it to a local path"
     );
-    args.cpu.apply().map_err(anyhow::Error::msg)?;
     let server_config = server_config_from_args(&args)?;
+    #[cfg(all(feature = "ane", target_os = "macos", target_arch = "aarch64"))]
+    if let Some(plan) = &server_config.apple_plan {
+        args.cpu.cpu_cores = resolve_apple_cores(args.cpu.cpu_cores, plan.cpu_cores);
+    }
+    args.cpu.apply().map_err(anyhow::Error::msg)?;
     let output_mode = startup_output_mode(&args);
     let model_path = args.source.model.take();
     let alias = args.model_id.clone();
@@ -685,8 +726,7 @@ pub(crate) async fn prepare_serve(
             alias,
             preset_path: args.source.models_preset,
             output_mode,
-            #[cfg(test)]
-            hub: None,
+            ..Default::default()
         },
         &options,
     )
@@ -704,6 +744,48 @@ mod tests {
     struct TestCli {
         #[command(flatten)]
         serve: ServeArgs,
+    }
+
+    #[cfg(all(feature = "ane", target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn apple_plan_requires_explicit_catalog_and_trusted_plugin() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("plan.json");
+        let args = [
+            "nxrt",
+            "--models-config",
+            "catalog.json",
+            "--apple-plan",
+            file.to_str().unwrap(),
+            "--drift-metal",
+            "trusted.dylib",
+        ];
+        assert!(TestCli::try_parse_from(&args[..5]).is_err());
+        assert!(TestCli::try_parse_from(args.into_iter().chain(["--fixed-attention"])).is_err());
+        let cli = TestCli::try_parse_from(args)?;
+        std::fs::write(&file, "{}")?;
+        assert!(
+            server_config_from_args(&cli.serve)
+                .unwrap_err()
+                .to_string()
+                .contains("--apple-plan")
+        );
+        std::fs::write(
+            &file,
+            serde_json::to_vec(&serde_json::json!({
+                "ane_weight_bytes":0,"models":[{"id":"test","identity":vec![0;32],"path":dir.path(),"context":64,"prompt_rows":8,"route":"drift"}]
+            }))?,
+        )?;
+        let config = server_config_from_args(&cli.serve)?;
+        let plan = config.apple_plan.unwrap();
+        assert_eq!(plan.models[0].id, "test");
+        assert_eq!(resolve_apple_cores(None, plan.cpu_cores), None);
+        let one = std::num::NonZeroUsize::new(1);
+        let two = std::num::NonZeroUsize::new(2);
+        assert_eq!(resolve_apple_cores(None, two), two);
+        assert_eq!(resolve_apple_cores(one, two), one);
+        assert_eq!(resolve_apple_cores(one, None), one);
+        Ok(())
     }
 
     #[test]

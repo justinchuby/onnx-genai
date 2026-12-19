@@ -10,7 +10,7 @@ tags:
 status: maintained
 lang: zh-CN
 created: 2026-08-17
-updated: 2026-08-19
+updated: 2026-12-18
 ---
 
 # Documentation Guide
@@ -55,7 +55,7 @@ updated: 2026-08-19
 | 问题 | 先读 |
 |---|---|
 | 产品架构是什么? | [`docs/architecture/DESIGN.md`](../../docs/architecture/DESIGN.md) |
-| 原生运行时架构是什么? | [`docs/architecture/ORT2.md`](../../docs/architecture/ORT2.md) |
+| 原生会话、执行器和插件怎样分工？ | [crate 职责边界](../../docs/architecture/CRATE_BOUNDARIES.md) 与 [控制流子图执行](../../docs/architecture/EP_CONTROL_FLOW.md) |
 | 内存现在做了什么? | [`docs/memory/MEMORY_ARCHITECTURE.md`](../../docs/memory/MEMORY_ARCHITECTURE.md) |
 | 提议中的内存模型是什么? | [`docs/memory/MEMORY_MANAGEMENT_MODEL_DESIGN.md`](../../docs/memory/MEMORY_MANAGEMENT_MODEL_DESIGN.md) |
 | weight-offload 的北极星目标是什么? | [`docs/memory/WEIGHT_OFFLOAD.md`](../../docs/memory/WEIGHT_OFFLOAD.md) |

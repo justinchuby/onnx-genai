@@ -29,6 +29,9 @@ type RpcMemAllocFn = unsafe extern "C" fn(heap_id: i32, flags: u32, size: i32) -
 type RpcMemFreeFn = unsafe extern "C" fn(ptr: *mut c_void);
 type RpcMemToFdFn = unsafe extern "C" fn(ptr: *mut c_void) -> i32;
 
+#[cfg(all(windows, target_arch = "aarch64"))]
+type RpcMemRegisterFn = unsafe extern "C" fn(ptr: *mut c_void, size: usize, fd: i32, attrs: i32);
+
 /// Dynamically loaded `rpcmem` allocator (`libcdsprpc.so` / `cdsprpc.dll`).
 pub struct RpcMemLoader {
     alloc: RpcMemAllocFn,
@@ -91,6 +94,21 @@ impl RpcMemLoader {
         }))
     }
 
+    #[cfg(all(windows, target_arch = "aarch64"))]
+    pub(crate) fn read_only_importer(self: Arc<Self>) -> Option<ReadOnlyRpcMem> {
+        // SAFETY: this is the FastRPC import ABI from the same DLL as to_fd.
+        let register = unsafe {
+            *self
+                ._lib
+                .get::<RpcMemRegisterFn>(b"remote_register_buf_attr2\0")
+                .ok()?
+        };
+        Some(ReadOnlyRpcMem {
+            register,
+            loader: self,
+        })
+    }
+
     /// Allocate a zero-copy `rpcmem` buffer of `bytes` bytes.
     pub fn allocate(self: &Arc<Self>, bytes: usize) -> Option<RpcMemBuffer> {
         let size_i32 = i32::try_from(bytes).ok()?;
@@ -115,6 +133,35 @@ impl RpcMemLoader {
             fd,
             len: bytes,
         })
+    }
+}
+
+#[cfg(all(windows, target_arch = "aarch64"))]
+pub(crate) struct ReadOnlyRpcMem {
+    register: RpcMemRegisterFn,
+    loader: Arc<RpcMemLoader>,
+}
+
+#[cfg(all(windows, target_arch = "aarch64"))]
+impl ReadOnlyRpcMem {
+    const ATTRS: i32 = 256 | 512; // RPCMEM_ATTR_IMPORT_BUFFER | RPCMEM_ATTR_READ_ONLY
+
+    /// `ptr..ptr+len` must remain mapped until a successful release.
+    pub(crate) unsafe fn import(&self, ptr: *mut c_void, len: usize) -> i32 {
+        // SAFETY: the caller keeps the immutable host mapping alive.
+        unsafe {
+            (self.register)(ptr, len, 0, Self::ATTRS);
+            (self.loader.to_fd)(ptr)
+        }
+    }
+
+    /// `ptr` and `len` must match an import no longer borrowed by QNN.
+    pub(crate) unsafe fn release(&self, ptr: *mut c_void, len: usize) -> bool {
+        // SAFETY: the caller identified a live import and finished all of its uses.
+        unsafe {
+            (self.register)(ptr, len, -1, Self::ATTRS);
+            (self.loader.to_fd)(ptr) == -1
+        }
     }
 }
 

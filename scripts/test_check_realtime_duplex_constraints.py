@@ -23,6 +23,10 @@ class SourceBindingTests(unittest.TestCase):
             "crates/nxrt-engine/Cargo.toml",
             "crates/nxrt-server/src/realtime.rs",
             "crates/nxrt-server/src/realtime/tools.rs",
+            "crates/nxrt-serving/Cargo.toml",
+            "crates/nxrt-serving/src/realtime.rs",
+            "crates/nxrt-serving/src/realtime/tools.rs",
+            "crates/nxrt-serving/src/realtime/session.rs",
             "crates/nxrt-server/src/realtime/websocket.rs",
             "crates/nxrt-engine/src/realtime.rs",
             "crates/nxrt-engine/src/byte_grammar.rs",
@@ -44,6 +48,14 @@ class SourceBindingTests(unittest.TestCase):
 
     def snapshot(self, **kwargs):
         return driver.source_identity(self.tree, None, self.environment, **kwargs)
+
+    def test_moved_tool_regression_selects_the_serving_package(self):
+        self.assertEqual(driver.test_package(driver.BASELINE), "nxrt-server")
+        self.assertEqual(
+            [case for case in driver.FIXED if driver.test_package(case) == "nxrt-serving"],
+            ["realtime::tools::tests::active_catalog_shares_immutable_schemas_while_defaults_are_replaced"],
+        )
+        self.assertIn("crates/nxrt-serving/src/realtime/tools.rs", self.snapshot()["source_sha256"])
 
     def test_clean_tree_binds_all_tracked_source_and_rejects_dirty_or_new_files(self):
         initial = self.snapshot()

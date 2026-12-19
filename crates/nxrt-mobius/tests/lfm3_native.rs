@@ -690,6 +690,50 @@ fn native_lfm3_logits_indices_selects_requested_rows_and_preserves_full_hidden()
 }
 
 #[test]
+fn explicit_fixed_kv_rejects_capacity_where_a_preference_can_fall_back() {
+    let mut fixture = Fixture::new(true);
+    fixture
+        .facts
+        .iter_mut()
+        .find(|f| f.0 == "lfm3.context_length")
+        .unwrap()
+        .2 = 131_073u32.to_le_bytes().to_vec();
+    let bytes = fixture.bytes();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("capacity.gguf");
+    std::fs::write(&path, &bytes).unwrap();
+    let original = source::open(&path);
+    let group =
+        AdmittedGgufGroup::from_sources(std::slice::from_ref(&original), 1, bytes.len(), || Ok(()))
+            .unwrap();
+    let resolved = gguf::resolve(
+        &group,
+        BuildOptions {
+            context_limit: None,
+            ..options()
+        },
+        None,
+    )
+    .unwrap();
+    let limits = nxrt_mobius::builder::Limits {
+        max_nodes: 100_000,
+        max_inline_bytes: 16 * 1024 * 1024,
+    };
+    let error = resolved.build_fixed_attention(limits, None).err().unwrap();
+    assert!(error.to_string().contains("131073"), "{error}");
+    let preferred = resolved
+        .build_with_cache_profile(SequenceInputKind::TokenIds, limits, None, true)
+        .unwrap();
+    assert!(
+        preferred
+            .decoder
+            .state_groups
+            .iter()
+            .any(|g| g.update == Some(nxrt_metadata::StateUpdate::Append))
+    );
+}
+
+#[test]
 fn native_lfm3_fixed_kv_tensor_scatter_matches_scalar_reference() {
     let fixture = Fixture::new(true);
     let bytes = fixture.bytes();
@@ -701,19 +745,31 @@ fn native_lfm3_fixed_kv_tensor_scatter_matches_scalar_reference() {
         AdmittedGgufGroup::from_sources(std::slice::from_ref(&original), 1, bytes.len(), || Ok(()))
             .unwrap();
     let resolved = gguf::resolve(&group, options(), None).unwrap();
-    let built = resolved
-        .build_with_qsa_profiles_and_valid_tokens(
+    assert!(!resolved.supports_attention_mask());
+    let (built, edges) = resolved
+        .build_fixed_attention_with_residuals(
+            nxrt_mobius::builder::Limits {
+                max_nodes: 100_000,
+                max_inline_bytes: 16 * 1024 * 1024,
+            },
+            None,
+        )
+        .unwrap();
+    let preferred = resolved
+        .build_with_cache_profile(
             SequenceInputKind::TokenIds,
             nxrt_mobius::builder::Limits {
                 max_nodes: 100_000,
                 max_inline_bytes: 16 * 1024 * 1024,
             },
             None,
-            None,
             true,
-            false,
         )
         .unwrap();
+    assert_eq!(preferred.decoder.state_groups, built.decoder.state_groups);
+    assert_eq!(edges.len(), 3);
+    assert!(edges.iter().all(|&id| built.graph.try_value(id).is_some()));
+    assert!(edges.windows(2).all(|pair| pair[0] != pair[1]));
 
     // Fixed-capacity LFM3 emits TensorScatter KV updates with StateAliasing::Permitted.
     let scatter_count = built

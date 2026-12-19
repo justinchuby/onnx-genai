@@ -203,6 +203,138 @@ pub(super) fn attach_vision_and_audio(
     )
 }
 
+pub(super) fn attach_windowed_image(
+    imported: &mut PreparedImport,
+    decoder: nxrt_mobius::gguf::BuiltModel,
+    metadata_document: serde_json::Value,
+    worker: crate::multimodal::windowed_image::WindowedImageWorker,
+    config: &EngineConfig,
+) -> anyhow::Result<()> {
+    let graph_info = decoder.graph_info()?;
+    let graph_contracts = graph_info
+        .inputs
+        .iter()
+        .chain(&graph_info.outputs)
+        .map(|port| {
+            Ok((
+                port.name.clone(),
+                contract(port, port.name != "position_ids")?,
+            ))
+        })
+        .collect::<anyhow::Result<BTreeMap<_, _>>>()?;
+    let embedding = crate::multimodal::windowed_embedding::build_windowed_embedding(
+        decoder.input_embedding.clone(),
+        nxrt_mobius::builder::Limits {
+            max_nodes: config.onnx_load_limits.expanded_nodes.get(),
+            max_inline_bytes: config.gguf_import.graph_bytes.get(),
+        },
+    )?;
+    let producer = nxrt_metadata::decoder_workflow::EmbeddingProducer {
+        name: "embedding".into(),
+        component: component(
+            &embedding.graph,
+            "input_preparation",
+            &["token_ids", "inputs_embeds"],
+        )?,
+        token_input: "token_ids".into(),
+        iteration_input: Some("iteration".into()),
+        embeddings_output: "inputs_embeds".into(),
+        inputs: BTreeMap::from([
+            ("features".into(), "image.features".into()),
+            ("insert_at".into(), "image.insert_at".into()),
+            ("prefill_position_ids".into(), "image.positions".into()),
+            ("position_offset".into(), "image.rotary".into()),
+        ]),
+        outputs: BTreeMap::from([
+            ("inputs_embeds".into(), "image.embeddings".into()),
+            ("position_ids".into(), "image.step_positions".into()),
+            ("next_position".into(), "image.next_rotary".into()),
+        ]),
+        decoder_inputs: BTreeMap::from([("position_ids".into(), "position_ids".into())]),
+    };
+    let mut workflow = nxrt_metadata::decoder_workflow::decoder_workflow_with_embedding_producer(
+        &decoder.decoder_abi(),
+        ComponentImplementation::Graph,
+        &nxrt_metadata::decoder_workflow::DecoderFacts {
+            max_sequence_length: Some(decoder.max_sequence_length),
+            port_contracts: graph_contracts,
+        },
+        producer,
+    )?;
+    workflow.inputs.remove("application.position_ids");
+    let embedding = NativeComponentGraph {
+        graph: embedding.graph,
+        weights: imported.keyed_files.clone(),
+    };
+    let component = &workflow.components["embedding"];
+    let scalar = component.ports.inputs["position_offset"].clone();
+    for (input, contract) in [
+        ("image.features", component.ports.inputs["features"].clone()),
+        (
+            "image.insert_at",
+            component.ports.inputs["insert_at"].clone(),
+        ),
+        (
+            "image.positions",
+            component.ports.inputs["prefill_position_ids"].clone(),
+        ),
+        ("image.initial_rotary", scalar.clone()),
+    ] {
+        workflow
+            .inputs
+            .insert(input.into(), application(input, contract, false));
+    }
+    workflow.state.insert(
+        "image.rotary".into(),
+        WorkflowStateCell {
+            contract: scalar,
+            class: WorkflowStateClass::Semantic,
+            scope: WorkflowStateScope::Invocation,
+            initializer: "image.initial_rotary".into(),
+            recurrence: ShapeRecurrence::Invariant,
+            management: StateManagement::Workflow,
+            release_boundary: None,
+            service_group: None,
+            session: None,
+        },
+    );
+    let carried = workflow
+        .steps
+        .iter_mut()
+        .find_map(|step| match step {
+            WorkflowStep::Loop { carried, .. } => Some(carried),
+            _ => None,
+        })
+        .context("windowed worker decoder lost its declared generation loop")?;
+    carried.push(WorkflowCarry {
+        cell: "image.rotary".into(),
+        initial: None,
+        next: "image.next_rotary".into(),
+    });
+    let graphs = BTreeMap::from([
+        ("embedding".into(), embedding),
+        (
+            "decoder".into(),
+            NativeComponentGraph {
+                graph: decoder.graph.clone(),
+                weights: imported.keyed_files.clone(),
+            },
+        ),
+    ]);
+    finish_paired_workflow(
+        imported,
+        decoder.graph,
+        metadata_document,
+        workflow,
+        &graph_info,
+        graphs,
+        serde_json::Map::new(),
+        config,
+    )?;
+    imported.windowed_image = Some(worker);
+    Ok(())
+}
+
 fn build_audio_preprocessing(
     audio: &nxrt_mobius::gguf::audio_mmproj::AudioContract,
     mel_contract: &TensorContract,
@@ -300,6 +432,20 @@ fn attach_multimodal(
             built.model.projected_width,
             decoder_hidden
         );
+        if let Some(marker) = built.unpadded.and_then(|profile| profile.end_marker) {
+            let ids = imported.tokenizer.encode_with_options(
+                marker,
+                nxrt_model_io::TokenizationOptions {
+                    add_special: false,
+                    parse_special: true,
+                },
+            )?;
+            anyhow::ensure!(
+                ids.len() == 1
+                    && imported.tokenizer.inner().token_to_id(marker) == ids.first().copied(),
+                "mmproj image boundary {marker:?} is not a single declared decoder token; use the companion trained for this tokenizer"
+            );
+        }
         Some(built)
     } else {
         None
@@ -350,13 +496,18 @@ fn attach_multimodal(
         let size = vision.image.image_size;
         let size_i64 =
             i64::try_from(size).context("mmproj image edge exceeds INT64 tensor contracts")?;
+        let edge = if vision.unpadded.is_some() {
+            TensorDimension::Any
+        } else {
+            TensorDimension::Fixed(size_i64)
+        };
         let contract = TensorContract {
             dtype: "float32".into(),
             shape: vec![
                 TensorDimension::Fixed(1),
                 TensorDimension::Fixed(3),
-                TensorDimension::Fixed(size_i64),
-                TensorDimension::Fixed(size_i64),
+                edge.clone(),
+                edge,
             ],
             optional: false,
             batch_layout: BatchLayout::RequestAligned { axis: 0 },
@@ -366,12 +517,20 @@ fn attach_multimodal(
         decode.outputs = Some(vec!["decoded".into()]);
         let mut resize = VisionTransform::new("resize");
         resize.outputs = Some(vec!["resized".into()]);
-        resize.size = Some(VisionSizeSpec::Square(
-            u32::try_from(size).context("vision image edge exceeds uint32")?,
-        ));
-        resize.mode = Some(vision.image.fit.wire().into());
-        resize.interpolation = Some(vision.image.interpolation.wire().into());
-        resize.resize_pad_rgb = Some(vision.image.pad_rgb);
+        if let Some(profile) = vision.unpadded {
+            resize.size = Some(VisionSizeSpec::Square(profile.max_edge));
+            resize.mode = Some("longest_edge_align".into());
+            resize.interpolation = Some("bicubic_opencv".into());
+            resize.patch_size = Some(profile.patch_size);
+            resize.merge_size = Some(profile.merge_size);
+        } else {
+            resize.size = Some(VisionSizeSpec::Square(
+                u32::try_from(size).context("vision image edge exceeds uint32")?,
+            ));
+            resize.mode = Some(vision.image.fit.wire().into());
+            resize.interpolation = Some(vision.image.interpolation.wire().into());
+            resize.resize_pad_rgb = Some(vision.image.pad_rgb);
+        }
         let mut rescale = VisionTransform::new("rescale");
         rescale.outputs = Some(vec!["scaled".into()]);
         rescale.scale = Some(1.0 / 255.0);
@@ -426,7 +585,6 @@ fn attach_multimodal(
         None
     };
 
-    let preprocessing_identity = serde_json::Value::Object(preprocessing_map.clone());
     let graph_info = decoder.graph_info()?;
     let graph_contracts = graph_info
         .inputs
@@ -582,11 +740,15 @@ fn attach_multimodal(
     ]);
 
     let mut setup_branches = Vec::new();
-    let mut vision_patch_rows = None;
+    let mut image_geometry = None;
     let audio_contract_copy = audio.as_ref().map(|a| a.audio);
 
     if let (Some(vision), Some(pixel_contract)) = (vision, pixel_contract) {
-        vision_patch_rows = Some(vision.model.patch_rows);
+        image_geometry = Some(super::prepared_import::ImageInputContract::paired(
+            vision.model.patch_rows,
+            decoder.max_sequence_length,
+            vision.unpadded,
+        ));
         workflow.inputs.insert(
             "image.encoded".into(),
             application(
@@ -853,6 +1015,41 @@ fn attach_multimodal(
         next: next_pos_out.into(),
     });
     workflow.components = components.into();
+    let context = decoder.max_sequence_length;
+    finish_paired_workflow(
+        imported,
+        decoder.graph,
+        metadata_document,
+        workflow,
+        &graph_info,
+        graphs,
+        preprocessing_map,
+        config,
+    )?;
+    imported.image_geometry = image_geometry;
+    if let Some(ac) = audio_contract_copy {
+        imported.audio_geometry = Some(super::prepared_import::PreparedAudioGeometry {
+            max_context: context,
+            sample_rate: ac.sample_rate,
+            hop_length: ac.hop_length.max(1),
+            total_frame_stride: ac.total_frame_stride.max(1),
+        });
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_paired_workflow(
+    imported: &mut PreparedImport,
+    decoder: nxrt_ir::Graph,
+    metadata_document: serde_json::Value,
+    workflow: WorkflowSpec,
+    graph_info: &nxrt_ir::graph_io::ModelGraphInfo,
+    graphs: BTreeMap<String, NativeComponentGraph>,
+    preprocessing_map: serde_json::Map<String, serde_json::Value>,
+    config: &EngineConfig,
+) -> anyhow::Result<()> {
+    let preprocessing_identity = serde_json::Value::Object(preprocessing_map.clone());
     let mut facts = metadata_document
         .as_object()
         .cloned()
@@ -876,7 +1073,7 @@ fn attach_multimodal(
         .context("paired metadata lost actual tokenizer special-token facts")?
         .clone();
     let metadata =
-        nxrt_mobius::metadata::workflow_metadata(workflow, &graph_info, "decoder", facts, &tokens)?;
+        nxrt_mobius::metadata::workflow_metadata(workflow, graph_info, "decoder", facts, &tokens)?;
     metadata.check_json_size(config.gguf_import.metadata_bytes.get())?;
     let final_metadata_document = metadata.document().clone();
     imported.metadata = metadata.into_metadata();
@@ -915,7 +1112,7 @@ fn attach_multimodal(
     crate::state_identity::canonical(&mut hash, &preprocessing_identity)?;
     crate::state_identity::part(&mut hash, b"native-cpu/model-precision");
     imported.identity = hash.finalize().into();
-    imported.graph = decoder.graph;
+    imported.graph = decoder;
     imported.paired_workflow = Some(Arc::new(PreparedWorkflow {
         directory,
         graphs,
@@ -923,17 +1120,6 @@ fn attach_multimodal(
         mapping: Arc::clone(&imported.mapping),
         source_bytes,
     }));
-    if let Some(patch_rows) = vision_patch_rows {
-        imported.image_geometry = Some((patch_rows, decoder.max_sequence_length));
-    }
-    if let Some(ac) = audio_contract_copy {
-        imported.audio_geometry = Some(super::prepared_import::PreparedAudioGeometry {
-            max_context: decoder.max_sequence_length,
-            sample_rate: ac.sample_rate,
-            hop_length: ac.hop_length.max(1),
-            total_frame_stride: ac.total_frame_stride.max(1),
-        });
-    }
     Ok(())
 }
 
@@ -948,12 +1134,9 @@ impl PreparedModel {
         encoded: &[u8],
         options: crate::GenerateOptions,
     ) -> anyhow::Result<crate::PipelineGenerateRequest> {
-        anyhow::ensure!(
-            self.import()
-                .and_then(|imported| imported.image_geometry)
-                .is_some(),
+        let image_contract = self.image_input_contract().context(
             "image_request requires a prepared decoder with an admitted mmproj companion; configure EngineConfig.mmproj at load time"
-        );
+        )?;
         let tokenizer = self.tokenizer()?;
         let mut ids = tokenizer
             .encode(before)
@@ -962,7 +1145,7 @@ impl PreparedModel {
         ids.extend(
             tokenizer
                 .encode_with_options(
-                    after,
+                    &image_contract.suffix_with_end_marker(after),
                     nxrt_model_io::TokenizationOptions {
                         add_special: false,
                         parse_special: true,
@@ -1069,10 +1252,13 @@ impl PreparedModel {
             .encode(before_image)
             .context("tokenize text preceding image span")?;
         let img_insert = ids.len();
+        let image_contract = self
+            .image_input_contract()
+            .context("combined workflow lost its image contract")?;
         ids.extend(
             tokenizer
                 .encode_with_options(
-                    between,
+                    &image_contract.suffix_with_end_marker(between),
                     nxrt_model_io::TokenizationOptions {
                         add_special: false,
                         parse_special: true,
@@ -1137,7 +1323,7 @@ impl PreparedModel {
             return Ok(());
         }
         let bound = image_geom
-            .map(|(_, b)| b)
+            .map(|image| image.context_limit)
             .or_else(|| audio_bound.map(|g| g.max_context))
             .expect("media bound checked");
         anyhow::ensure!(
@@ -1248,11 +1434,7 @@ impl PreparedModel {
                 "an audio insertion boundary was supplied without encoded audio bytes; send both structured span edges or a plain text request"
             );
         }
-        let patches = if has_image {
-            image_geom.map_or(0, |(p, _)| p)
-        } else {
-            0
-        };
+        let patches = self.image_feature_positions(request)?;
         let positions = ids
             .len()
             .checked_add(patches)
@@ -1274,6 +1456,19 @@ impl PreparedModel {
         }
         request.request.options.max_context = Some(maximum);
         Ok(())
+    }
+
+    pub(super) fn image_feature_positions(
+        &self,
+        request: &crate::PipelineGenerateRequest,
+    ) -> anyhow::Result<usize> {
+        let Some(contract) = self.image_input_contract() else {
+            return Ok(0);
+        };
+        match request.inputs.get(contract.encoded_input) {
+            Some(encoded) => contract.feature_positions_for(encoded.as_raw_bytes()?),
+            None => Ok(0),
+        }
     }
 }
 impl Engine {

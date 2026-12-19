@@ -10,55 +10,55 @@ tags:
 status: maintained
 lang: zh-CN
 created: 2026-08-17
-updated: 2026-12-17
+updated: 2026-12-18
 ---
 
 # Repository Map
 
 > [!summary] 回答的问题
-> 在这个庞大的仓库里我该从哪儿开始,以及我要找的概念归属于哪个区域?
+> nxrt 的主要部分如何协作？改某项功能时，从哪里入手？
 
-## 最短而有用的心智模型
+## nxrt 要解决什么问题
 
-`nxrt` 包含两个相关的系统:
+nxrt 正在构建一套**端到端的推理栈**：从模型导入与准备，到图优化、设备放置和执行，
+再到工作流、应用集成和部署。生成式 AI 是其中一类工作负载，同一套基础也能用于
+向量提取、语音识别和其他 ONNX 推理任务。
 
-1. 一个 **GenAI 产品/运行时层**,负责 prompt、生成、调度、KV 状态、pipeline、
-   serving,以及语言绑定。
-2. 一个 **原生 ONNX 运行时层**(`onnx-runtime-*`,常称 **nxrt**),负责图 IR、
-   加载、优化、execution provider、内存规划,以及 session 执行。
+## 两种常见入口
 
-它们在 `nxrt-engine` 中交汇:后者既可驱动 ONNX Runtime,也可驱动原生 nxrt
-backend,同时把生成策略置于两者之上。
+- **运行一张图。** 应用直接用 `InferenceSession` 加载 ONNX，传入张量并读取结果。
+  Session 选择执行提供方（EP）和图的放置，Executor 负责编译和运行。
+- **运行一个任务或工作流。** 通过 CLI、HTTP 或语言绑定请求一个结果。引擎按模型的
+  声明安排预处理、组件调用和状态；对于文生文任务，还会管理采样和生成循环。
 
 ```mermaid
 flowchart TD
-    USER[CLI / Rust / Python / C / HTTP]
-    FACADE[nxrt facade]
-    ENGINE[nxrt-engine]
-    GENAI[Scheduler / KV / metadata / pipelines]
+    USER[Application]
+    DIRECT[Direct ONNX graph API]
+    ENGINE[nxrt-engine · task and workflow orchestration]
+    POLICY[Metadata · preprocessing · scheduling]
     ORT[ONNX Runtime backend]
-    NXRT[nxrt native runtime]
+    SESSION[Native session · placement]
+    EXEC[nxrt-executor]
     EP[CPU / CUDA / plugin EPs]
 
-    USER --> FACADE
+    USER --> DIRECT
     USER --> ENGINE
-    FACADE --> ENGINE
-    ENGINE --> GENAI
+    DIRECT --> SESSION
+    ENGINE --> POLICY
     ENGINE --> ORT
-    ENGINE --> NXRT
-    NXRT --> EP
+    ENGINE --> SESSION --> EXEC --> EP
 ```
 
 ## 顶层区域
 
 | 路径 | 归属内容 |
 |---|---|
-| `crates/onnx-genai-*` | 生成特性、产品表面、元数据、KV、scheduler、server、CLI 与绑定 |
-| `crates/onnx-runtime-*` | 原生 ONNX 运行时、执行、EP、内存、ABI 与互操作 |
+| `crates/nxrt-*` | 生成引擎和产品接口，以及原生 ONNX 运行时、EP 和内存机制。见 [[architecture/Crate Architecture]] |
 | `crates/onnx-torch-importer` | 纯 Rust PyTorch 2.15 `.pt2` 归档到 ONNX IR 14 / opset 29 导入库；独立 CLI 由 `nxrt-cli` 的 `pt2` feature 构建 |
 | `crates/onnx-std*` | ONNX 标准库相关工作 |
 | `docs/` | 正式设计、实测状态、调查与 benchmark 证据 |
-| `wiki/` | 解释性地图与学习笔记;绝非最终权威 |
+| `wiki/` | 学习路径与概念说明 |
 | `scripts/` | 模型构建、benchmark 与运维辅助脚本 |
 | `models/` | 存在时为本地/生成的模型产物;不是运行时契约的来源 |
 | `xtask/` | 仓库维护与开发者任务 |
@@ -83,11 +83,13 @@ flowchart TD
 | GGUF / Mobius 声明式图构建 | `crates/nxrt-mobius`，再看 [[architecture/GGUF and Mobius Graph Construction]] |
 | 模型加载与外部权重 | `crates/nxrt-loader`、`crates/onnx-model-package` |
 | 图优化、形状推断与算子裁剪 | `crates/nxrt-optimizer`、`crates/nxrt-shape-inference`、`crates/nxrt-operator-selection` |
-| 原生 session/executor 与异构代价模型 | `crates/nxrt-session`、`crates/nxrt-cost-model` |
+| 选择 EP、分区与跨设备执行 | `crates/nxrt-session`；显式估算工具在 `crates/nxrt-cost-model` |
+| 已放置的图如何编译和执行 | `crates/nxrt-executor` |
+| 张量、设备绑定和缓冲区的生命周期 | `crates/nxrt-tensor` |
 | execution-provider 契约 | `crates/nxrt-ep-api` |
-| CPU、CUDA、Drift 或 QNN NPU kernel / 插件 | `crates/nxrt-ep-cpu`、`crates/nxrt-ep-cpu-plugin`、`crates/nxrt-ep-cuda`、`crates/nxrt-ep-cuda-plugin`、`crates/nxrt-ep-drift-plugin`、`crates/nxrt-ep-qnn`、`crates/nxrt-qnn-sys`（参见 [[execution/QNN Execution Provider and Heterogeneous NPU Placement]]） |
+| 设备内核与插件 | 按设备查找 `nxrt-ep-cpu`、`nxrt-ep-cuda`、`nxrt-ep-amdgpu`、`nxrt-ep-qnn` 或 `nxrt-ep-drift-plugin`。见 [[execution/Execution Backends]] |
 | plugin EP 导出与互操作 | `crates/nxrt-ep-plugin`、`nxrt-ep-api::abi::extensions` |
-| 内存治理或 VMM | `crates/onnx-runtime-memory-*`,再看 [[memory/Memory Management for Beginners]] |
+| 内存治理或虚拟内存 | `crates/nxrt-memory-governor`、`crates/nxrt-virtual-memory`。见 [[memory/Memory Management for Beginners]] |
 | 追踪与性能分析 | `crates/nxrt-tracer` 与 engine 的 `runtime_trace` |
 | 分布式 collective | `crates/nxrt-comm` |
 | Python/C/DLPack 绑定 | `nxrt-python`（含 `nxrt.genai`）、`*-capi`、`nxrt-dlpack` |
@@ -96,11 +98,11 @@ flowchart TD
 
 | 问题 | 从这里入手 |
 |---|---|
-| 这个项目想成为什么? | [`docs/architecture/DESIGN.md`](../../docs/architecture/DESIGN.md) |
-| nxrt 如何拼接在一起? | [`docs/architecture/ORT2.md`](../../docs/architecture/ORT2.md) |
+| nxrt 的推理栈覆盖哪些环节？ | [推理架构概览](../../docs/architecture/DESIGN.md) |
+| 各层现在如何分工？ | [crate 职责边界](../../docs/architecture/CRATE_BOUNDARIES.md) |
 | 内存实际表现如何? | [`docs/memory/MEMORY_ARCHITECTURE.md`](../../docs/memory/MEMORY_ARCHITECTURE.md) |
 | 提议中的内存契约是什么? | [`docs/memory/MEMORY_MANAGEMENT_MODEL_DESIGN.md`](../../docs/memory/MEMORY_MANAGEMENT_MODEL_DESIGN.md) |
-| 原生 CUDA 路径是什么? | [`docs/execution/NATIVE_CUDA_DECODE.md`](../../docs/execution/NATIVE_CUDA_DECODE.md) |
+| 怎样理解原生 CUDA 的执行路径？ | [[execution/CUDA Execution Provider]] |
 | 模型应如何声明行为? | [`docs/genai/MODEL_METADATA.md`](../../docs/genai/MODEL_METADATA.md) |
 | benchmark 结果在哪里? | [`docs/benchmarks/README.md`](../../docs/benchmarks/README.md) |
 
@@ -110,10 +112,6 @@ flowchart TD
 
 1. 阅读根目录的 [`README.md`](../../README.md),了解产品能力与 CLI 形态。
 2. 阅读 [[architecture/Crate Architecture]]。
-3. 用 [[architecture/Inference Request Lifecycle]] 追踪一次请求。
+3. 要了解模型怎样从文件进入运行时，可以先读 [[architecture/PyTorch PT2 Pure-Rust Importer|PT2 导入]]；要了解生成请求，则读 [[architecture/Inference Request Lifecycle|生成请求生命周期]]。
 4. 在 [[execution/Execution Backends]] 中对比两条路径。
-5. 在信任一份旧的设计笔记之前,先看 [[start/Documentation Guide]]。
-
-> [!warning] 设计文档描述的可能是终点而非现状
-> 有些早期文档仍在描述那些实现此后已经细化过的最初目标。对于当前行为的问题,
-> 优先采信代码、可复现的实测数据,以及明确自证为当前权威的文档。
+5. 用 [[start/Documentation Guide|文档指南]] 查找需要的契约和实测资料。

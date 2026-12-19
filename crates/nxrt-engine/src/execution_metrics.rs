@@ -12,6 +12,30 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+pub use nxrt_ep_api::offload::GlobalOffloadStats;
+
+/// Process-wide activity from a provider's public offload telemetry.
+/// The engine supplies a stable metric namespace independent of model names.
+#[derive(Debug, Clone, Copy)]
+pub struct ProviderOffloadStats {
+    pub provider: &'static str,
+    pub stats: GlobalOffloadStats,
+}
+
+/// Prefer the linked provider when present. Never add counters from different
+/// implementations or trigger plugin discovery during observation.
+#[must_use]
+pub fn provider_offload_stats() -> Option<ProviderOffloadStats> {
+    #[cfg(feature = "native-cuda")]
+    let stats = nxrt_ep_cuda::global_offload_stats();
+    #[cfg(not(feature = "native-cuda"))]
+    let stats = nxrt_ep_api::abi::cuda_plugin::loaded_cuda_offload_stats()?;
+    Some(ProviderOffloadStats {
+        provider: "cuda",
+        stats,
+    })
+}
+
 /// Snapshot of the native CUDA backend's process-wide weight-offload counters.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct CudaOffloadSnapshot {

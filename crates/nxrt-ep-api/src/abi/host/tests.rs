@@ -2075,6 +2075,179 @@ fn projects_graph_and_records_fused_claim_boundaries() {
     assert_eq!(claims[0].input_values, vec![x]);
     assert_eq!(claims[0].output_values, vec![z]);
 }
+
+fn strict_device_port_order_fixture() -> (Graph, SubgraphClaim, [nxrt_ir::ValueId; 2]) {
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 21);
+    let x = graph.create_named_value("x", DataType::Float32, static_shape([2]));
+    let y = graph.create_named_value("y", DataType::Float32, static_shape([4]));
+    let w = graph.create_named_value("weight", DataType::Float32, static_shape([2]));
+    let spare = graph.create_named_value("unused_weight", DataType::Float32, static_shape([2]));
+    let a = graph.create_named_value("a", DataType::Float32, static_shape([2]));
+    let b = graph.create_named_value("b", DataType::Float32, static_shape([2]));
+    let c = graph.create_named_value("c", DataType::Float32, static_shape([2]));
+    graph.set_inputs(vec![y, x]);
+    graph.set_outputs(vec![c, a, b]);
+    for (id, fill) in [(w, 0), (spare, 42)] {
+        graph.set_initializer(
+            id,
+            nxrt_ir::WeightRef::Inline(Arc::new(nxrt_ir::TensorData::from_raw(
+                DataType::Float32,
+                vec![2],
+                vec![fill; 8],
+            ))),
+        );
+    }
+    let add = graph.insert_node(Node::new(NodeId(0), "Add", vec![Some(x), Some(w)], vec![a]));
+    let mut split = Node::new(NodeId(0), "Split", vec![Some(y)], vec![b, c]);
+    split
+        .attributes
+        .insert("num_outputs".into(), Attribute::Int(2));
+    let split = graph.insert_node(split);
+    crate::abi::device::Partition::new(&graph).expect("valid strict Device contract");
+    let support = HostSupportInfo {
+        fused_groups: vec![(vec![add, split], true)],
+    };
+    let [(claim, owns_initializers)]: [(SubgraphClaim, bool); 1] = support
+        .into_claims_with_ownership(&graph, EpId(0))
+        .try_into()
+        .expect("one owned claim");
+    assert!(owns_initializers);
+    assert_eq!(claim.input_values, [x, w, y]);
+    assert_eq!(claim.output_values, [a, b, c]);
+    (graph, claim, [w, spare])
+}
+
+#[test]
+fn strict_device_ports_project_declared_order_without_reordering_kernel_slots() {
+    let (graph, mut claim, [weight, spare]) = strict_device_port_order_fixture();
+    let nodes = claim.node_ids.clone();
+    let [c, a, b] = graph.outputs() else {
+        panic!("fixture declares three outputs");
+    };
+    crate::abi::device::canonicalize_complete_claim(&graph, std::slice::from_mut(&mut claim))
+        .unwrap();
+    assert_eq!(claim.node_ids, nodes);
+    assert_eq!(claim.input_values, graph.inputs());
+    assert_eq!(claim.output_values, [*c, *a, *b]);
+
+    let projected = HostGraph::new_for_claim(&graph, &claim, None, None).unwrap();
+    let value = |id| ptr::from_ref(projected.values[&id].as_ref()).cast::<ort::OrtValueInfo>();
+    let [y, x] = graph.inputs() else {
+        panic!("fixture declares two runtime inputs");
+    };
+    assert_eq!(projected.inputs, [value(*y), value(*x)]);
+    assert_eq!(projected.initializers, [value(weight)]);
+    assert!(projected.values[&spare].initializer().unwrap().is_none());
+    assert_eq!(projected.outputs, [value(*c), value(*a), value(*b)]);
+    let split = &projected.nodes[projected.node_index[&nodes[1]]];
+    assert_eq!(split.outputs, [value(*b), value(*c)]);
+
+    let fused = HostNode::fused(&graph, &claim, 0).unwrap();
+    let fused_ports = fused
+        .owned_values
+        .iter()
+        .map(|value| value.id)
+        .collect::<Vec<_>>();
+    assert_eq!(fused_ports, [*y, *x, *c, *a, *b]);
+}
+
+#[test]
+fn strict_device_ports_allow_only_unused_initializers_not_unused_runtime_inputs() {
+    let (mut graph, claim, _) = strict_device_port_order_fixture();
+    let x = claim.input_values[0];
+    graph.set_node_inputs(claim.node_ids[0], vec![Some(x), Some(x)]);
+    crate::abi::device::Partition::new(&graph).expect("unused weights do not require bindings");
+    assert!(crate::abi::device::referenced_initializers(&graph).is_empty());
+    let mut claims = HostSupportInfo {
+        fused_groups: vec![(claim.node_ids, false)],
+    }
+    .into_claims(&graph, EpId(0));
+    crate::abi::device::canonicalize_complete_claim(&graph, &mut claims).unwrap();
+    let projected = HostGraph::new_for_claim(&graph, &claims[0], None, None).unwrap();
+    assert!(projected.initializers.is_empty());
+
+    let unused_input =
+        graph.create_named_value("unused_input", DataType::Float32, static_shape([2]));
+    graph.add_input(unused_input);
+    let error = crate::abi::device::Partition::new(&graph).err().unwrap();
+    assert!(error.to_string().contains("every node and explicit input"));
+}
+
+#[test]
+fn strict_device_ports_reject_incomplete_extra_or_duplicate_claims() {
+    let (graph, claim, [weight, spare]) = strict_device_port_order_fixture();
+    let checked = |bad: &mut [SubgraphClaim], expected: &str| {
+        let error = crate::abi::device::canonicalize_complete_claim(&graph, bad).unwrap_err();
+        assert!(error.to_string().contains(expected), "{error}");
+    };
+    checked(&mut [], "one complete claim");
+    checked(&mut [claim.clone(), claim.clone()], "one complete claim");
+    let mut bad = claim.clone();
+    bad.node_ids.pop();
+    checked(
+        std::slice::from_mut(&mut bad),
+        "every graph node exactly once",
+    );
+    bad.node_ids = vec![claim.node_ids[0]; claim.node_ids.len()];
+    checked(
+        std::slice::from_mut(&mut bad),
+        "every graph node exactly once",
+    );
+
+    for (inputs, outputs, message) in [
+        (
+            vec![claim.input_values[0], weight],
+            claim.output_values.clone(),
+            "claim inputs",
+        ),
+        (
+            graph.inputs().to_vec(),
+            claim.output_values.clone(),
+            "claim inputs",
+        ),
+        (
+            [claim.input_values.as_slice(), &[graph.outputs()[0]]].concat(),
+            claim.output_values.clone(),
+            "claim inputs",
+        ),
+        (
+            [claim.input_values.as_slice(), &[spare]].concat(),
+            claim.output_values.clone(),
+            "claim inputs",
+        ),
+        (
+            vec![claim.input_values[0], weight, weight],
+            claim.output_values.clone(),
+            "claim inputs",
+        ),
+        (
+            claim.input_values.clone(),
+            graph.outputs()[1..].to_vec(),
+            "claim outputs",
+        ),
+        (
+            claim.input_values.clone(),
+            [claim.output_values.as_slice(), &[weight]].concat(),
+            "claim outputs",
+        ),
+        (
+            claim.input_values.clone(),
+            vec![graph.outputs()[0]; graph.outputs().len()],
+            "claim outputs",
+        ),
+    ] {
+        let mut bad = SubgraphClaim {
+            input_values: inputs.clone(),
+            output_values: outputs.clone(),
+            ..claim.clone()
+        };
+        checked(std::slice::from_mut(&mut bad), message);
+        assert_eq!(bad.input_values, inputs);
+        assert_eq!(bad.output_values, outputs);
+    }
+}
+
 struct ScratchProvider {
     pool: nxrt_memory_governor::HostWorkspacePool,
     loans: AtomicUsize,

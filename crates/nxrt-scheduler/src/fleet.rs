@@ -1,0 +1,294 @@
+//! Provider-independent planning for a fleet of staged executors.
+//! Estimates propose experiments only. Admission and replay must validate
+//! the actual executors before deploying their routes.
+use std::num::NonZeroUsize;
+pub mod workload;
+
+/// Exact measured prefill shapes, grouped by the executor that serves them.
+/// A miss leaves the caller on its primary path. The table never extrapolates
+/// to unseen lengths or chooses a device on behalf of a provider.
+#[derive(Clone, Debug)]
+pub struct PrefillRoutes<T> {
+    index: std::collections::BTreeMap<NonZeroUsize, usize>,
+    routes: Vec<T>,
+}
+impl<T> Default for PrefillRoutes<T> {
+    fn default() -> Self {
+        Self {
+            index: Default::default(),
+            routes: vec![],
+        }
+    }
+}
+
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum RouteError {
+    #[error("empty prefill route. Supply at least one calibrated multi-token length")]
+    Empty,
+    #[error("invalid prefill length {0}. Supply strictly increasing multi-token lengths")]
+    Invalid(NonZeroUsize),
+    #[error("prefill length {0} already has a route. Assign each length to one executor")]
+    Conflict(NonZeroUsize),
+}
+
+impl<T> PrefillRoutes<T> {
+    /// Validate the entire group before adding any of its keys.
+    pub fn insert(&mut self, rows: &[NonZeroUsize], route: T) -> Result<(), RouteError> {
+        if rows.is_empty() {
+            return Err(RouteError::Empty);
+        }
+        let mut previous = NonZeroUsize::MIN;
+        for &n in rows {
+            if n <= previous {
+                return Err(RouteError::Invalid(n));
+            }
+            if self.index.contains_key(&n) {
+                return Err(RouteError::Conflict(n));
+            }
+            previous = n;
+        }
+        self.index
+            .extend(rows.iter().map(|&n| (n, self.routes.len())));
+        self.routes.push(route);
+        Ok(())
+    }
+
+    pub fn get_mut(&mut self, rows: usize) -> Option<&mut T> {
+        self.routes
+            .get_mut(*self.index.get(&NonZeroUsize::new(rows)?)?)
+    }
+
+    /// Transform each executor once, preserving every calibrated mapping.
+    pub fn try_map<U, E>(&self, f: impl FnMut(&T) -> Result<U, E>) -> Result<PrefillRoutes<U>, E> {
+        Ok(PrefillRoutes {
+            index: self.index.clone(),
+            routes: self.routes.iter().map(f).collect::<Result<_, _>>()?,
+        })
+    }
+    pub fn map<U>(&self, f: impl FnMut(&T) -> U) -> PrefillRoutes<U> {
+        PrefillRoutes {
+            index: self.index.clone(),
+            routes: self.routes.iter().map(f).collect(),
+        }
+    }
+}
+
+/// Marginal benefit of an independently placeable region. Several regions
+/// can first become available at the same one-based stage boundary.
+#[derive(Clone, Copy, Debug)]
+pub struct RegionCost {
+    pub boundary: NonZeroUsize,
+    pub resident_bytes: u64,
+    pub savings_ns: u64,
+}
+
+/// The caller supplies the per-owner grant from fleet admission. A prefix
+/// must leave at least one stage for the suffix.
+#[derive(Clone, Copy, Debug)]
+pub struct PrefixSearch<'a> {
+    pub boundaries: usize,
+    pub resident_bytes: u64,
+    pub max_trials: NonZeroUsize,
+    /// Already scheduled by the caller, outside this trial allowance.
+    pub explicit: &'a [NonZeroUsize],
+}
+
+impl PrefixSearch<'_> {
+    /// Spend the resident allowance in dependency order, preserving the
+    /// caller's preference among regions at the same depth.
+    pub fn propose(&self, regions: impl IntoIterator<Item = RegionCost>) -> Vec<NonZeroUsize> {
+        let mut ordered: Vec<_> = regions.into_iter().collect();
+        ordered.sort_by_key(|r| r.boundary);
+        let mut remaining = self.resident_bytes;
+        let mut saved = 0u128;
+        let mut points = vec![];
+        for layer in ordered.chunk_by(|a, b| a.boundary == b.boundary) {
+            let depth = layer[0].boundary;
+            if depth.get() >= self.boundaries {
+                break;
+            }
+            let before = saved;
+            for r in layer {
+                if r.resident_bytes <= remaining && r.savings_ns > 0 {
+                    remaining -= r.resident_bytes;
+                    saved += u128::from(r.savings_ns);
+                }
+            }
+            if saved > before {
+                points.push((depth, saved));
+            }
+        }
+        sample(&points, self.max_trials, self.explicit)
+    }
+
+    /// Explicit fallback for callers with aggregate costs only. Infer a
+    /// uniform density over the known boundaries, never over the byte budget.
+    pub fn uniform(&self, offered_bytes: u128) -> Vec<NonZeroUsize> {
+        if offered_bytes == 0 || self.resident_bytes == 0 || self.boundaries < 2 {
+            return vec![];
+        }
+        let upper = (self.boundaries as u128 * u128::from(self.resident_bytes) / offered_bytes)
+            .clamp(1, (self.boundaries - 1) as u128) as usize;
+        let points: Vec<_> = (1..=upper)
+            .map(|i| (NonZeroUsize::new(i).unwrap(), i as u128))
+            .collect();
+        sample(&points, self.max_trials, self.explicit)
+    }
+}
+
+/// Treat explicit cuts and the deepest useful boundary as anchors. Allocate
+/// remaining trials to the widest unsampled intervals by predicted savings,
+/// then space their targets evenly inside each interval.
+fn sample(
+    points: &[(NonZeroUsize, u128)],
+    probes: NonZeroUsize,
+    explicit: &[NonZeroUsize],
+) -> Vec<NonZeroUsize> {
+    use std::collections::{BinaryHeap, HashSet};
+    let Some(&(last, _)) = points.last() else {
+        return vec![];
+    };
+    let explicit: HashSet<_> = explicit.iter().copied().collect();
+    let mut cuts = vec![];
+    if !explicit.contains(&last) {
+        cuts.push(last);
+    }
+    let mut gaps = BinaryHeap::new();
+    let (mut start, mut base) = (0, 0);
+    for (end, &(depth, cost)) in points.iter().enumerate() {
+        if depth == last || explicit.contains(&depth) {
+            if end > start {
+                gaps.push((cost - base, start, end, 0usize));
+            }
+            start = end + 1;
+            base = cost;
+        }
+    }
+    let mut counts = vec![(0, 0); points.len()];
+    for _ in cuts.len()..probes.get() {
+        let Some((_, start, end, n)) = gaps.pop() else {
+            break;
+        };
+        counts[end] = (start, n + 1);
+        if n + 1 < end - start {
+            let base = if start == 0 { 0 } else { points[start - 1].1 };
+            gaps.push(((points[end].1 - base) / (n as u128 + 2), start, end, n + 1));
+        }
+    }
+    for (end, (mut next, n)) in counts.into_iter().enumerate() {
+        if n > 0 {
+            let base = if next == 0 { 0 } else { points[next - 1].1 };
+            let span = points[end].1 - base;
+            for i in 1..=n {
+                let denom = n as u128 + 1;
+                let target = base + span / denom * i as u128 + (span % denom) * i as u128 / denom;
+                let index = points
+                    .partition_point(|&(_, cost)| cost <= target)
+                    .saturating_sub(1)
+                    .clamp(next, end - (n - i) - 1);
+                cuts.push(points[index].0);
+                next = index + 1;
+            }
+        }
+    }
+    cuts.sort_unstable();
+    cuts
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn n(v: usize) -> NonZeroUsize {
+        NonZeroUsize::new(v).unwrap()
+    }
+    #[test]
+    fn routes_group_shapes_and_reject_conflicts_atomically() {
+        let mut routes = PrefillRoutes::default();
+        routes.insert(&[n(8), n(16)], "first").unwrap();
+        routes.insert(&[n(4)], "second").unwrap();
+        assert_eq!(
+            routes.insert(&[n(3), n(8)], "third"),
+            Err(RouteError::Conflict(n(8)))
+        );
+        assert_eq!(
+            routes.insert(&[n(1)], "decode"),
+            Err(RouteError::Invalid(n(1)))
+        );
+        assert_eq!(
+            routes.insert(&[n(5), n(5)], "bad"),
+            Err(RouteError::Invalid(n(5)))
+        );
+        assert_eq!(routes.insert(&[], "none"), Err(RouteError::Empty));
+        for i in [0, 1, 3, 5, 9] {
+            assert!(routes.get_mut(i).is_none());
+        }
+        routes.insert(&[n(3)], "third").unwrap();
+        let mut calls = 0;
+        let mut workers = routes
+            .try_map(|&id| {
+                calls += 1;
+                Ok::<_, ()>(id.to_string())
+            })
+            .unwrap();
+        assert_eq!(calls, 3);
+        workers.get_mut(16).unwrap().push('!');
+        assert_eq!(workers.get_mut(8).unwrap(), "first!");
+        assert_eq!(workers.map(|s| s.len()).get_mut(3).copied(), Some(5));
+        assert!(
+            routes
+                .try_map(|&id| if id == "second" { Err(id) } else { Ok(id) })
+                .is_err()
+        );
+        assert_eq!(routes.get_mut(4).copied(), Some("second"));
+    }
+
+    #[test]
+    fn sparse_boundaries_follow_marginal_cost_and_weight_budget() {
+        let regions = [
+            (9, 10, 3),
+            (2, 20, 4),
+            (5, 5, 1),
+            (5, 15, 2),
+            (7, 100, 50),
+            (12, 10, 1),
+        ]
+        .map(|(depth, resident_bytes, savings_ns)| RegionCost {
+            boundary: n(depth),
+            resident_bytes,
+            savings_ns,
+        });
+        let cuts = |resident_bytes, probes| {
+            PrefixSearch {
+                boundaries: 12,
+                resident_bytes,
+                max_trials: n(probes),
+                explicit: &[],
+            }
+            .propose(regions)
+        };
+        assert_eq!(cuts(50, 2), [n(2), n(9)]);
+        assert_eq!(cuts(50, 8), [n(2), n(5), n(9)]);
+        assert_eq!(cuts(40, 8), [n(2), n(5)]);
+        assert!(cuts(4, 1).is_empty());
+    }
+
+    #[test]
+    fn fill_uncovered_cost_intervals_without_repeating_explicit_cuts() {
+        let points = (1..=20).map(|i| (n(i), i as u128)).collect::<Vec<_>>();
+        assert_eq!(sample(&points, n(4), &[]), [n(5), n(10), n(15), n(20)]);
+        assert_eq!(sample(&points, n(2), &[n(10)]), [n(15), n(20)]);
+        assert_eq!(sample(&points, n(2), &[n(10), n(20)]), [n(5), n(15)]);
+        for mask in 0..64 {
+            let explicit = (0..6)
+                .filter(|i| mask & (1 << i) != 0)
+                .map(|i| n(i + 1))
+                .collect::<Vec<_>>();
+            for probes in 1..=8 {
+                let chosen = sample(&points[..6], n(probes), &explicit);
+                assert_eq!(chosen.len(), probes.min(6 - explicit.len()));
+                assert!(chosen.windows(2).all(|w| w[0] < w[1]));
+                assert!(chosen.iter().all(|i| !explicit.contains(i) && i.get() <= 6));
+            }
+        }
+    }
+}

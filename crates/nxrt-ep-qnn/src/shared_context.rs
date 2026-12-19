@@ -96,6 +96,28 @@ impl std::fmt::Debug for WeightId {
     }
 }
 
+/// Native signed coefficients supported by HTP `BW_FLOAT_BLOCK` MatMul.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum BwFloatBlockBitwidth {
+    Int4 = 4,
+    Int8 = 8,
+}
+
+impl BwFloatBlockBitwidth {
+    pub(crate) fn code_bounds(self) -> (i32, i32) {
+        let half_range = 1 << (self as u32 - 1);
+        (-half_range, half_range - 1)
+    }
+
+    fn block_multiple(self) -> u32 {
+        match self {
+            Self::Int4 => 8,
+            Self::Int8 => 4,
+        }
+    }
+}
+
 /// Safe, owned Rust representation of QNN quantization encoding parameters.
 #[derive(Clone, Debug, PartialEq)]
 pub enum QuantEncoding {
@@ -135,8 +157,10 @@ pub enum QuantEncoding {
         block_scale_bitwidth: u32,
         block_scales_u8: Vec<u8>,
     },
-    /// Signed 8-bit block MatMul weights. The affine table is output-major `[N, K / block]`.
+    /// Signed block MatMul weights in an 8-bit container, with an output-major
+    /// `[N, K / block]` affine table.
     BwFloatBlock {
+        bitwidth: BwFloatBlockBitwidth,
         block_size: [u32; 4],
         scale_offsets: Vec<(f32, f32)>,
     },
@@ -234,10 +258,15 @@ impl QuantEncoding {
                 h.update(block_scales_u8);
             }
             Self::BwFloatBlock {
+                bitwidth,
                 block_size,
                 scale_offsets,
             } => {
-                h.update([7u8]);
+                // Preserve the established INT8 identity while separating equal byte payloads.
+                h.update([match bitwidth {
+                    BwFloatBlockBitwidth::Int8 => 7u8,
+                    BwFloatBlockBitwidth::Int4 => 8u8,
+                }]);
                 for &size in block_size {
                     h.update(size.to_le_bytes());
                 }
@@ -323,6 +352,7 @@ enum OwnedQuantStorage {
         struct_box: Box<Qnn_BlockwiseExpansion_t>,
     },
     BwFloatBlock {
+        bitwidth: BwFloatBlockBitwidth,
         block_size: Box<[u32; 4]>,
         entries: Box<[Qnn_FloatScaleOffset_t]>,
     },
@@ -423,13 +453,14 @@ impl OwnedQnnTensor {
                 }
             }
             QuantEncoding::BwFloatBlock {
+                bitwidth,
                 block_size,
                 scale_offsets,
             } => {
                 let expected_bytes = match (dims, *block_size) {
                     ([1, 1, k, n], [1, 1, block, 1])
                         if block > 0
-                            && block.is_multiple_of(4)
+                            && block.is_multiple_of(bitwidth.block_multiple())
                             && *k > 0
                             && *n > 0
                             && k.is_multiple_of(block)
@@ -452,16 +483,34 @@ impl OwnedQnnTensor {
                         field: "tensor.quantization",
                         reason: format!(
                             "tensor '{name}': BW_FLOAT_BLOCK requires static SFIXED8 [1, 1, K, N] \
-                             weights, complete K blocks with width divisible by 4, K * N coefficient \
+                             weights, complete K blocks with width divisible by {}, K * N coefficient \
                              bytes, and N * (K / block) finite affine entries with positive scales; \
                              got tensor_type={tensor_type}, dtype=0x{data_type:04x}, dims={dims:?}, \
-                             block_size={block_size:?}, entries={}, client_bytes={:?}",
+                             bitwidth={bitwidth:?}, block_size={block_size:?}, entries={}, client_bytes={:?}",
+                            bitwidth.block_multiple(),
                             scale_offsets.len(),
                             static_bytes.map(<[u8]>::len),
                         ),
                     });
                 }
+                let (min, max) = bitwidth.code_bounds();
+                if *bitwidth == BwFloatBlockBitwidth::Int4
+                    && let Some(bytes) = static_bytes
+                    && let Some((index, &code)) = bytes
+                        .iter()
+                        .enumerate()
+                        .find(|&(_, &byte)| !(min..=max).contains(&i32::from(byte as i8)))
+                {
+                    return Err(QnnError::InvalidConfig {
+                        field: "tensor.client_buffer",
+                        reason: format!(
+                            "tensor '{name}': coefficient {index} is 0x{code:02x}; \
+                             sign-extend each INT4 code into its own byte for BW_FLOAT_BLOCK"
+                        ),
+                    });
+                }
                 OwnedQuantStorage::BwFloatBlock {
+                    bitwidth: *bitwidth,
                     block_size: Box::new(*block_size),
                     entries: scale_offsets
                         .iter()
@@ -589,6 +638,7 @@ impl OwnedQnnTensor {
                 }
             }
             OwnedQuantStorage::BwFloatBlock {
+                bitwidth,
                 block_size,
                 entries,
             } => Qnn_QuantizeParams_t {
@@ -596,7 +646,7 @@ impl OwnedQnnTensor {
                 quantizationEncoding: QNN_QUANTIZATION_ENCODING_BW_FLOAT_BLOCK,
                 __bindgen_anon_1: Qnn_QuantizeParams_t__bindgen_ty_1 {
                     bwFloatBlockEncoding: Qnn_BwFloatBlockEncoding_t {
-                        bitwidth: 8,
+                        bitwidth: *bitwidth as u32,
                         blockSize: block_size.as_mut_ptr(),
                         floatScaleOffset: entries.as_mut_ptr(),
                     },
@@ -768,9 +818,12 @@ pub struct QnnSharedContext {
     context_id: String,
     runtime: Arc<QnnRuntime>,
     inner: Mutex<SharedContextInner>,
+    #[cfg(all(windows, target_arch = "aarch64"))]
+    mapped_context: Option<crate::mapped_context::MappedContext>,
 }
 
-// SAFETY: `QnnRuntime` is `Send + Sync` and `inner` is protected by a `Mutex`.
+// SAFETY: `QnnRuntime` is `Send + Sync`, `inner` is protected by a `Mutex`,
+// and the mapped context only shares immutable file bytes and a locked DMA registry.
 unsafe impl Send for QnnSharedContext {}
 unsafe impl Sync for QnnSharedContext {}
 
@@ -806,6 +859,8 @@ impl QnnSharedContext {
                 next_graph_ordinal: 0,
                 stats: SharedContextStats::default(),
             }),
+            #[cfg(all(windows, target_arch = "aarch64"))]
+            mapped_context: None,
         }))
     }
 
@@ -870,12 +925,27 @@ impl QnnSharedContext {
             ));
         }
 
+        Ok(Self::adopt_binary(
+            runtime,
+            ctx_handle,
+            #[cfg(all(windows, target_arch = "aarch64"))]
+            None,
+        ))
+    }
+
+    fn adopt_binary(
+        runtime: Arc<QnnRuntime>,
+        ctx_handle: Qnn_ContextHandle_t,
+        #[cfg(all(windows, target_arch = "aarch64"))] mapped_context: Option<
+            crate::mapped_context::MappedContext,
+        >,
+    ) -> Arc<Self> {
         let context_id = format!(
             "{}:dev{}:bin",
             runtime.backend().provider_name(),
             runtime.config().device_ordinal
         );
-        Ok(Arc::new(Self {
+        Arc::new(Self {
             context_id,
             runtime,
             inner: Mutex::new(SharedContextInner {
@@ -887,7 +957,9 @@ impl QnnSharedContext {
                 next_graph_ordinal: 0,
                 stats: SharedContextStats::default(),
             }),
-        }))
+            #[cfg(all(windows, target_arch = "aarch64"))]
+            mapped_context,
+        })
     }
 
     /// Load a shared `.bin` context binary from disk via [`Self::from_binary`].
@@ -897,6 +969,31 @@ impl QnnSharedContext {
             source,
         })?;
         Self::from_binary(runtime, &bytes)
+    }
+
+    /// Load an HTP context using read-only FastRPC DMA imports from its file.
+    ///
+    /// Requires Windows ARM64, the QNN 2.40+ callback table, the read-only
+    /// QnnSystem metadata API, and a FastRPC driver that supports file-backed
+    /// DMA imports. This is opt-in and does not fall back to copying the
+    /// binary. Use [`Self::from_binary_file`] for normal loading.
+    pub fn from_mapped_binary_file(runtime: Arc<QnnRuntime>, path: &Path) -> Result<Arc<Self>> {
+        #[cfg(all(windows, target_arch = "aarch64"))]
+        {
+            let mapped = crate::mapped_context::MappedContext::load(Arc::clone(&runtime), path)?;
+            Ok(Self::adopt_binary(runtime, mapped.handle(), Some(mapped)))
+        }
+        #[cfg(not(all(windows, target_arch = "aarch64")))]
+        {
+            Err(QnnError::InvalidConfig {
+                field: "context_binary",
+                reason: format!(
+                    "read-only DMA mapping of {} context '{}' requires Windows ARM64 HTP; use from_binary_file instead",
+                    runtime.backend(),
+                    path.display()
+                ),
+            })
+        }
     }
 
     pub fn runtime(&self) -> &Arc<QnnRuntime> {
@@ -1298,6 +1395,11 @@ impl nxrt_ep_api::SharedEpContextArtifact for QnnSharedContextArtifact {
 
 impl Drop for QnnSharedContext {
     fn drop(&mut self) {
+        #[cfg(all(windows, target_arch = "aarch64"))]
+        if let Some(mapped) = self.mapped_context.take() {
+            drop(mapped);
+            return;
+        }
         let inner = self
             .inner
             .get_mut()
@@ -1311,6 +1413,18 @@ impl Drop for QnnSharedContext {
             inner.context_handle = std::ptr::null_mut();
         }
     }
+}
+
+#[cfg(all(test, not(all(windows, target_arch = "aarch64"))))]
+#[test]
+fn mapped_context_requires_explicit_platform_support() {
+    let (runtime, _) = crate::mock::mock_runtime(crate::QnnConfig::htp(), false, false, false);
+    let error = QnnSharedContext::from_mapped_binary_file(runtime, Path::new("not-opened.bin"))
+        .expect_err("explicit mapping must not attempt a copied load on unsupported platforms");
+    assert!(
+        matches!(error, QnnError::InvalidConfig { field: "context_binary", reason }
+        if reason.contains("Windows ARM64 HTP") && reason.contains("from_binary_file"))
+    );
 }
 
 fn create_qnn_context(runtime: &QnnRuntime) -> Result<Qnn_ContextHandle_t> {

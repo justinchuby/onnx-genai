@@ -3123,6 +3123,17 @@ pub trait ExecutionProvider: Send + Sync {
         Ok(Vec::new())
     }
 
+    /// Query graph-backed support on source IR before provider optimization.
+    /// Providers that produce fused partitions override this to query their
+    /// source claims without compiling or publishing executor artifacts.
+    fn claim_source_graph(
+        &self,
+        graph: &Graph,
+        _initializers: &dyn nxrt_ir::graph_rewrite::InitializerResolver,
+    ) -> Result<Vec<NodeId>> {
+        self.claim_graph(graph)
+    }
+
     /// Compile a previously accepted graph-backed node under its executor's
     /// artifact namespace or an explicitly unscoped ORT callback. Providers
     /// requiring executor-owned artifacts must reject `GraphKernelScope::Unscoped`.

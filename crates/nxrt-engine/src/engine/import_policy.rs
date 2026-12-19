@@ -21,7 +21,16 @@ pub struct GgufImportPolicy {
     /// Explicit original JSON sources consumed by a paired source frontend.
     /// Keys name semantic source roles, never files discovered beside weights.
     pub auxiliary_configs: std::collections::BTreeMap<String, std::path::PathBuf>,
+    /// Request a fixed-capacity unpadded dense attention graph.
+    pub fixed_attention: bool,
     pub kv_storage: ImportedKvStorage,
+    /// Opt in to a Native CPU windowed-image worker with this combined Host KV
+    /// payload ceiling. The ordinary GGUF workflows do not select this mode.
+    pub windowed_image_max_peak_kv_bytes: Option<NonZeroUsize>,
+    /// Opt in, through the Engine API only, to disposable eager Native CUDA
+    /// image generation with this logical Device KV payload ceiling. Actual
+    /// Device allocations remain charged by the Native CUDA governor.
+    pub windowed_cuda_image_max_peak_kv_bytes: Option<NonZeroUsize>,
     pub graph_bytes: NonZeroUsize,
     pub header_bytes: NonZeroUsize,
     pub max_shards: NonZeroUsize,
@@ -33,7 +42,10 @@ impl Default for GgufImportPolicy {
         Self {
             hf_config: None,
             auxiliary_configs: Default::default(),
+            fixed_attention: false,
             kv_storage: ImportedKvStorage::Float32,
+            windowed_image_max_peak_kv_bytes: None,
+            windowed_cuda_image_max_peak_kv_bytes: None,
             graph_bytes: NonZeroUsize::new(1024 * 1024).unwrap(),
             header_bytes: DEFAULT_GGUF_HEADER_BYTES,
             max_shards: DEFAULT_GGUF_MAX_SHARDS,
@@ -44,6 +56,17 @@ impl Default for GgufImportPolicy {
 }
 
 impl GgufImportPolicy {
+    pub(super) fn windowed_image_peak_kv_bytes(&self) -> anyhow::Result<Option<NonZeroUsize>> {
+        anyhow::ensure!(
+            self.windowed_image_max_peak_kv_bytes.is_none()
+                || self.windowed_cuda_image_max_peak_kv_bytes.is_none(),
+            "select exactly one windowed image KV policy: Host for Native CPU or Device for disposable Native CUDA"
+        );
+        Ok(self
+            .windowed_image_max_peak_kv_bytes
+            .or(self.windowed_cuda_image_max_peak_kv_bytes))
+    }
+
     /// Whether an explicit JSON source requires a bare GGUF consumer.
     pub fn has_source_configs(&self) -> bool {
         self.hf_config.is_some() || !self.auxiliary_configs.is_empty()
@@ -55,6 +78,11 @@ pub(crate) struct WorkflowPackageConfig(EngineConfig);
 
 impl WorkflowPackageConfig {
     pub(crate) fn admit(directory: &Path, config: EngineConfig) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            config.gguf_import.windowed_image_peak_kv_bytes()?.is_none(),
+            "workflow package {} cannot select the original GGUF windowed image worker; prepare the original decoder and its mmproj",
+            directory.display()
+        );
         anyhow::ensure!(
             !config.gguf_import.has_source_configs(),
             "workflow package {} has no GGUF source configuration consumer; remove --hf-config/--gguf-source-config or select original GGUF sources",

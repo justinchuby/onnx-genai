@@ -2886,6 +2886,9 @@ fn metal_v5_single_query_attention_reuses_reads_without_touching_masked_keys() -
 #[test]
 #[ignore = "requires the primitive Drift Metal backend"]
 fn metal_v5_shared_attention_mask_bounds_handle_holes_and_empty_rows() -> anyhow::Result<()> {
+    // Smallest block-aligned split-K cache. Even with the last key
+    // visible, ceil-dividing 65 blocks leaves trailing splits empty.
+    check_shared_attention_mask_bound(260)?;
     check_shared_attention_mask_bound(1024)?;
     check_shared_attention_mask_bound(1025)?;
     check_shared_attention_mask_bound(4096)
@@ -2960,6 +2963,21 @@ fn check_shared_attention_mask_bound(keys: i32) -> anyhow::Result<()> {
     host_run(&executable, &mut values, &[0, 1, 2, 3, 4], &[5, 6])?;
     assert_eq!(values[5], [9.; 4]);
     assert_eq!(values[6], [9.; 4]);
+    if keys % 4 == 0 {
+        // Split-K visits both ends of the cache. Positive infinity ties
+        // share mass across splits, while negative infinity has no mass.
+        values[3][0] = 1.;
+        values[1][0] = f32::INFINITY;
+        values[1][last * 4] = f32::INFINITY;
+        host_run(&executable, &mut values, &[0, 1, 2, 3, 4], &[5, 6])?;
+        assert_eq!(values[5], [5.5; 4]);
+        assert_eq!(values[6], [5.5; 4]);
+        values[1][0] = f32::NEG_INFINITY;
+        values[1][last * 4] = f32::NEG_INFINITY;
+        host_run(&executable, &mut values, &[0, 1, 2, 3, 4], &[5, 6])?;
+        assert_eq!(values[5], [0.; 4]);
+        assert_eq!(values[6], [0.; 4]);
+    }
     Ok(())
 }
 
@@ -4921,15 +4939,34 @@ fn metal_v5_whole_graph_q8_short_and_multirow_projection() -> anyhow::Result<()>
 #[test]
 #[ignore = "requires a built Drift v5 Metal backend"]
 fn metal_v5_whole_graph_q8_swiglu_and_scalar_gate() -> anyhow::Result<()> {
+    check_packed_swiglu([nxrt_ir::dequantize_packed::Format::Q8_0; 2], 512, 12)
+}
+
+#[test]
+#[ignore = "requires a built Drift v5 Metal backend"]
+fn metal_v5_whole_graph_q4_0_swiglu_and_scalar_gate() -> anyhow::Result<()> {
+    // Eleven blocks exercise half-aligned rows. Eighteen columns leave a tail
+    // slice while keeping the full input word aligned.
+    use nxrt_ir::dequantize_packed::Format::{Q4_0, Q8_0};
+    check_packed_swiglu([Q4_0; 2], 352, 18)?;
+    // A mismatched pair must remain two independent projections.
+    check_packed_swiglu([Q4_0, Q8_0], 352, 18)
+}
+
+fn check_packed_swiglu(
+    [format, up_format]: [nxrt_ir::dequantize_packed::Format; 2],
+    depth: usize,
+    hidden: usize,
+) -> anyhow::Result<()> {
     use nxrt_ir::{Attribute, DataType, Node, NodeId, static_shape};
 
     let device = metal_device()?;
-    let depth = 512usize;
-    let hidden = 12usize;
+    use nxrt_ir::dequantize_packed::Format;
     let out_cols = 10usize;
-    let make_packed = |cols: usize, k: usize, seed: usize| {
-        let mut packed = vec![0_u8; cols * (k / 32) * 34];
-        for (i, block) in packed.chunks_exact_mut(34).enumerate() {
+    let make_packed = |codec: Format, cols: usize, seed: usize| {
+        let (block_len, block_bytes) = codec.block();
+        let mut packed = vec![0_u8; cols * (depth / block_len) * block_bytes];
+        for (i, block) in packed.chunks_exact_mut(block_bytes).enumerate() {
             let scale = 0.0625 * (1.0 + ((i + seed) % 3) as f32 * 0.5);
             block[..2].copy_from_slice(&half::f16::from_f32(scale).to_bits().to_le_bytes());
             for (j, q) in block[2..].iter_mut().enumerate() {
@@ -4938,11 +4975,11 @@ fn metal_v5_whole_graph_q8_swiglu_and_scalar_gate() -> anyhow::Result<()> {
         }
         packed
     };
-    let p_gate = make_packed(hidden, depth, 1);
-    let p_up = make_packed(hidden, depth, 2);
-    let p_down = make_packed(out_cols, depth, 3);
+    let p_gate = make_packed(format, hidden, 1);
+    let p_up = make_packed(up_format, hidden, 2);
+    let p_down = make_packed(format, out_cols, 3);
 
-    // 1) Fused Q8 SwiGLU pair: Swish(Q8(x, gate)) * Q8(x, up)
+    // Swish(x @ gate.T) * (x @ up.T)
     let mut g_swiglu = ir();
     g_swiglu.set_opset_import(String::new(), 29);
     let x = g_swiglu.create_value(DataType::Float32, static_shape([1, 1, depth]));
@@ -4960,18 +4997,18 @@ fn metal_v5_whole_graph_q8_swiglu_and_scalar_gate() -> anyhow::Result<()> {
         g_swiglu.add_input(id);
     }
     g_swiglu.add_output(y);
-    let add_deq = |g: &mut nxrt_ir::Graph, id: u32, inp, out, cols, k| {
+    let add_deq = |g: &mut nxrt_ir::Graph, id: u32, inp, out, cols, codec: Format| {
         let mut n = Node::new(NodeId(id), "DequantizePacked", vec![Some(inp)], vec![out]);
-        n.attributes.insert(
-            "format".into(),
-            Attribute::String(nxrt_ir::dequantize_packed::Format::Q8_0.name().into()),
-        );
         n.attributes
-            .insert("shape".into(), Attribute::Ints(vec![cols as i64, k as i64]));
+            .insert("format".into(), Attribute::String(codec.name().into()));
+        n.attributes.insert(
+            "shape".into(),
+            Attribute::Ints(vec![cols as i64, depth as i64]),
+        );
         g.insert_node(n);
     };
-    add_deq(&mut g_swiglu, 0, wg, dg, hidden, depth);
-    add_deq(&mut g_swiglu, 1, wu, du, hidden, depth);
+    add_deq(&mut g_swiglu, 0, wg, dg, hidden, format);
+    add_deq(&mut g_swiglu, 1, wu, du, hidden, up_format);
     g_swiglu.insert_node(Node::new(NodeId(2), "Transpose", vec![Some(dg)], vec![tg]));
     g_swiglu.insert_node(Node::new(NodeId(3), "Transpose", vec![Some(du)], vec![tu]));
     g_swiglu.insert_node(Node::new(
@@ -5012,8 +5049,16 @@ fn metal_v5_whole_graph_q8_swiglu_and_scalar_gate() -> anyhow::Result<()> {
         ],
         outputs: &[out_swiglu.span(0..hidden * 4)?],
     }])?;
-    let ref_g = q8_reference(&p_gate, &input);
-    let ref_u = q8_reference(&p_up, &input);
+    let reference = |codec, packed: &[u8], cols| -> anyhow::Result<Vec<f32>> {
+        let mut weights = vec![0.0; cols * depth];
+        nxrt_quantization::dequantize_gguf_rows(codec, packed, cols, depth, &mut weights)?;
+        Ok(weights
+            .chunks_exact(depth)
+            .map(|row| row.iter().zip(&input).map(|(a, b)| a * b).sum())
+            .collect())
+    };
+    let ref_g = reference(format, &p_gate, hidden)?;
+    let ref_u = reference(up_format, &p_up, hidden)?;
     let exp_swiglu: Vec<f32> = ref_g
         .iter()
         .zip(&ref_u)
@@ -5021,10 +5066,10 @@ fn metal_v5_whole_graph_q8_swiglu_and_scalar_gate() -> anyhow::Result<()> {
         .collect();
     assert!(
         max_abs_difference(out_swiglu.host_bytes()?, &exp_swiglu) < 1e-4,
-        "Q8 SwiGLU pair mismatch"
+        "{format:?}/{up_format:?} SwiGLU pair mismatch"
     );
 
-    // 2) Fused Q8 scalar gate epilogue: Q8(x, down) * scalar
+    // Scalar gates fuse only for Q8. Q4 must keep the standalone product.
     let mut g_gate = ir();
     g_gate.set_opset_import(String::new(), 29);
     let x2 = g_gate.create_value(DataType::Float32, static_shape([1, 1, depth]));
@@ -5038,7 +5083,7 @@ fn metal_v5_whole_graph_q8_swiglu_and_scalar_gate() -> anyhow::Result<()> {
         g_gate.add_input(id);
     }
     g_gate.add_output(y2);
-    add_deq(&mut g_gate, 0, wd, dd, out_cols, depth);
+    add_deq(&mut g_gate, 0, wd, dd, out_cols, format);
     g_gate.insert_node(Node::new(NodeId(1), "Transpose", vec![Some(dd)], vec![td]));
     g_gate.insert_node(Node::new(
         NodeId(2),
@@ -5067,13 +5112,13 @@ fn metal_v5_whole_graph_q8_swiglu_and_scalar_gate() -> anyhow::Result<()> {
         ],
         outputs: &[out_gate.span(0..out_cols * 4)?],
     }])?;
-    let exp_gate: Vec<f32> = q8_reference(&p_down, &input)
+    let exp_gate: Vec<f32> = reference(format, &p_down, out_cols)?
         .into_iter()
         .map(|v| v * scalar_val)
         .collect();
     assert!(
         max_abs_difference(out_gate.host_bytes()?, &exp_gate) < 1e-4,
-        "Q8 scalar gate mismatch"
+        "{format:?} scalar gate mismatch"
     );
     Ok(())
 }
@@ -9274,10 +9319,19 @@ fn metal_v5_swish_followed_by_mul_compiles_and_matches() -> anyhow::Result<()> {
 #[test]
 #[ignore = "requires the primitive Drift Metal backend"]
 fn metal_v5_split_k_flash_decode_matches_reference() -> anyhow::Result<()> {
+    // Four, two and one value groups per workgroup. Non-tile-aligned
+    // splits exercise short final tiles and inactive value lanes.
+    for (keys, dim) in [(260, 64), (512, 64), (516, 132), (524, 260)] {
+        check_split_k_flash_decode(keys, dim)?;
+    }
+    Ok(())
+}
+
+fn check_split_k_flash_decode(keys: usize, dim: usize) -> anyhow::Result<()> {
     use nxrt_ir::{DataType, Node, NodeId, static_shape};
 
     let device = metal_device()?;
-    let (heads, kv_heads, keys, dim) = (4usize, 2usize, 512usize, 64usize);
+    let (heads, kv_heads) = (4usize, 2usize);
     let mut graph = ir();
     graph.set_opset_import(String::new(), 23);
     let q = graph.create_value(DataType::Float32, static_shape([1, heads, 1, dim]));
@@ -9391,7 +9445,7 @@ fn metal_v5_split_k_flash_decode_matches_reference() -> anyhow::Result<()> {
     }])?;
     assert!(
         max_abs_difference(bo.host_bytes()?, &expected) < 1e-4,
-        "Split-K FlashDecoding output mismatch"
+        "Split-K FlashDecoding output mismatch for {keys} keys and head width {dim}"
     );
     Ok(())
 }

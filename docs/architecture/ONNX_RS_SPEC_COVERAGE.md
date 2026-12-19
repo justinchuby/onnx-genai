@@ -153,8 +153,7 @@ a protobuf `bytes` field.
 
 All concrete attribute kinds are represented in the shared IR
 ([`node.rs:81-107`](../../crates/nxrt-ir/src/node.rs#L81-L107)) and matched
-by schema checking
-([`check/rules.rs:1171-1188`](../../crates/onnx-std/src/check/rules.rs#L1171-L1188)).
+by [schema checking](../../crates/onnx-std/src/check/rules/schema_types.rs).
 The protobuf checker also validates names, discriminators, populated-union
 conflicts, required message payloads, reference attributes, and duplicate names.
 
@@ -216,7 +215,7 @@ The exact field wiring is:
 names/counts, device name cardinality, node configuration references,
 tensor-name references, known-rank axis ranges, optional dimension-oneof
 handling, and required positive shard counts
-([`check/rules.rs:667-992`](../../crates/onnx-std/src/check/rules.rs#L667-L992)).
+([multi-device checking](../../crates/onnx-std/src/check/rules/multi_device.rs)).
 It recursively checks main/nested/training graphs and function nodes.
 
 Deferred multi-device checker items:

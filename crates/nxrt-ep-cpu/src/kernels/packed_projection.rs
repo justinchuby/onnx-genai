@@ -13,6 +13,8 @@ fn error(message: impl Into<String>) -> EpError {
 #[derive(Clone, Copy, Debug)]
 pub(super) enum PackedProjectionPlan {
     Float32(DecodedProjectionPlan),
+    #[cfg(target_arch = "aarch64")]
+    Strips(ArmStrips),
     Q8_0,
     Q8K,
 }
@@ -24,9 +26,37 @@ impl PackedProjectionPlan {
             ActivationArithmetic::Q8K => Self::Q8K,
         }
     }
+    /// Only an exact matrix shape can omit the transpose region. Routed
+    /// groups can be shorter at execution and keep the general plan.
+    pub(super) fn for_matrix(
+        arithmetic: ActivationArithmetic,
+        rows: usize,
+        k: usize,
+        n: usize,
+    ) -> Self {
+        let plan = Self::for_current_pool(arithmetic);
+        #[cfg(target_arch = "aarch64")]
+        if let Self::Float32(decoded) = plan
+            && rows >= 8
+            && n >= 4
+            && k > 0
+        {
+            return Self::Strips(ArmStrips::new(decoded.shard_limit(), rows, k, n));
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        let _ = (rows, k, n);
+        plan
+    }
     pub(super) fn layout(self, rows: usize, k: usize, n: usize) -> Result<WorkspaceLayout<2>> {
         match self {
             Self::Float32(plan) => plan.layout(rows, k, n),
+            #[cfg(target_arch = "aarch64")]
+            Self::Strips(plan) => WorkspaceLayout::new([
+                std::alloc::Layout::new::<()>(),
+                std::alloc::Layout::array::<f32>(plan.elements()?).map_err(|_| {
+                    error("Arm projection scratch exceeds addressable space; reduce dimensions")
+                })?,
+            ]),
             Self::Q8_0 | Self::Q8K => {
                 let (columns, bytes) = if matches!(self, Self::Q8K) {
                     q8_k::geometry(rows, k, n)?
@@ -52,7 +82,7 @@ impl PackedProjectionPlan {
     ) -> Result<std::alloc::Layout> {
         match self {
             Self::Float32(plan) => plan.maximum_layout(rows, projections),
-            Self::Q8_0 | Self::Q8K => {
+            _ => {
                 let mut bytes = 0;
                 let mut alignment = 1;
                 for (k, n) in projections {
@@ -81,9 +111,108 @@ impl PackedProjectionPlan {
             Self::Float32(plan) => linear_packed_prepared(
                 format, packed, input, rows, k, n, bias, plan, scratch, output,
             ),
+            #[cfg(target_arch = "aarch64")]
+            Self::Strips(plan) => {
+                plan.project(format, packed, input, rows, k, n, bias, scratch, output)
+            }
             Self::Q8_0 => project_q8(format, packed, input, rows, k, n, bias, scratch, output),
             Self::Q8K => q8_k::project(format, packed, input, rows, k, n, bias, scratch, output),
         }
+    }
+}
+
+/// Precompute the same bounded strip schedule and scratch demand for
+/// admission and execution. No full column-major result is materialized.
+#[cfg(target_arch = "aarch64")]
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ArmStrips {
+    chunk: usize,
+    shards: usize,
+    width: usize,
+}
+
+#[cfg(target_arch = "aarch64")]
+impl ArmStrips {
+    fn new(limit: usize, rows: usize, k: usize, n: usize) -> Self {
+        let chunk =
+            super::block_quantized_matmul::choose_fused_col_chunk(n, rows, k, limit).unwrap_or(n);
+        Self {
+            chunk,
+            shards: limit.min(n.div_ceil(chunk)),
+            width: super::block_quantized_matmul::strip_scratch_width(rows, k),
+        }
+    }
+
+    fn elements(self) -> Result<usize> {
+        self.width.checked_mul(self.shards).ok_or_else(|| {
+            error("Arm projection scratch overflow; reduce worker count or input width")
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn project(
+        self,
+        format: BlockFormat,
+        packed: &[u8],
+        input: &[f32],
+        rows: usize,
+        k: usize,
+        n: usize,
+        bias: Option<&[f32]>,
+        scratch: &mut ProjectionScratch<'_>,
+        output: &mut [f32],
+    ) -> Result<()> {
+        use super::block_quantized_matmul::{
+            PackedProjectionRows, project_col_strip_serial, run_indexed_tiles,
+        };
+        use crate::scoped_scratch::{DispatchFailure, ScratchSlots};
+        let meta = PackedProjectionRows::new(format, packed, input, rows, k, n, bias)?;
+        if n < 4 || rows < 8 || rows.checked_mul(n) != Some(output.len()) {
+            return Err(error(format!(
+                "Arm projection destination geometry mismatch for {rows} rows and {n} columns; reprepare the current projection"
+            )));
+        }
+        let slots = ScratchSlots::new(
+            "Arm projection",
+            scratch.initialized_prefix(self.elements()?)?,
+            self.width,
+            self.shards,
+        )?;
+        let dst = crate::strided::SyncMutPtr(output.as_mut_ptr());
+        let failure = DispatchFailure::new();
+        // Keep a final one-to-three column remainder in the previous strip
+        // so every call uses the allocation-free four-column window.
+        let tiles = (n - 4) / self.chunk + 1;
+        run_indexed_tiles(self.shards, tiles, |shard, tile| {
+            let start = tile * self.chunk;
+            let len = if tile + 1 == tiles {
+                n - start
+            } else {
+                self.chunk
+            };
+            // SAFETY: each shard drains tiles sequentially with one exclusive
+            // slot. Tiles partition [0,n) in every output row, the checked
+            // slice covers rows*n values, and all workers join before return.
+            failure.record(unsafe {
+                slots.with_slot(shard, |weights| {
+                    project_col_strip_serial(
+                        format,
+                        meta,
+                        input,
+                        rows,
+                        false,
+                        weights,
+                        bias,
+                        start,
+                        len,
+                        n,
+                        start,
+                        dst.as_ptr(),
+                    )
+                })
+            });
+        });
+        failure.finish()
     }
 }
 

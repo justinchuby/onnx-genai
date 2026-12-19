@@ -269,8 +269,11 @@ impl crate::token_event_decode::TokenEventLexicon for ScoredSentencePiece {
     fn vocabulary_len(&self) -> usize {
         self.inventory.tokens.len()
     }
-    fn token(&self, id: u32) -> Option<&str> {
-        self.inventory.tokens.get(id as usize).map(|v| v.as_ref())
+    fn token(&self, id: u32) -> Option<std::borrow::Cow<'_, str>> {
+        self.inventory
+            .tokens
+            .get(id as usize)
+            .map(|v| std::borrow::Cow::Borrowed(v.as_ref()))
     }
     fn normal_bytes(&self, token: &str) -> Result<Vec<u8>, String> {
         Ok(token.replace('▁', " ").into_bytes())

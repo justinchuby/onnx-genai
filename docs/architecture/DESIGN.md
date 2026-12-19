@@ -1,21 +1,27 @@
-# ONNX GenAI design
+# nxrt inference architecture
+
+nxrt is building an end-to-end inference stack: model import and preparation,
+graph execution and device placement, workflow orchestration, and deployment.
+Applications can run a single ONNX graph directly through the native session
+API. Workflows compose components and describe the preprocessing, state, and
+outputs around them. Generative AI uses these same foundations, alongside
+workloads such as embeddings and speech recognition.
 
 ## Principles
 
-- Metadata is a universal declarative IR; model math lives in ONNX.
+- Workflow metadata declares how components fit together; model math lives in
+  ONNX.
 - Runtime behavior is selected by typed features and capabilities, never model names.
 - Invalid or unsupported packages fail at load and document input cannot panic.
 - Side effects, state, RNG, placement, and package boundaries are explicit.
 
 ## Execution architecture
 
-Every package contains one `pipeline.workflow`, whose manifest, typed package
-boundary, component registry, state declarations, serving contract, and recursive
-control-flow graph are the only orchestration source of truth — and, through
-component ports and state groups, the only serialized graph ABI. A bare
-single-graph decoder is not an exception: the optimized single-model decode path
-recognizes that same workflow, which is the only place a graph ABI is stated,
-which survives as an import-only legacy input.
+An authored package workflow declares its typed inputs and outputs, component
+registry, state, and control flow in `pipeline.workflow`. Component ports and
+state groups define how graphs connect to each other. An execution path
+specialized for a single decoder still uses the declared contract. A caller
+running an ordinary ONNX graph directly uses the inputs and outputs of that graph.
 
 The workflow interpreter executes SSA nodes (`invoke`, `sequence`, `loop`, `branch`,
 `transfer`, `emit`). ONNX components implement sampling, predicates, solvers,
