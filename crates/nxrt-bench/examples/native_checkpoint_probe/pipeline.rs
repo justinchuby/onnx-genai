@@ -925,6 +925,7 @@ fn assignment(
             ane_linear: tile.is_some() && config.ane_linear,
             ane_direct_input: tile.is_some(),
             ane_tile_rows: tile,
+            ane_prefill_widths: vec![],
             decode_pair_us: None,
             workers: NonZeroUsize::new(if concurrent { 2 } else { 1 }),
             route,

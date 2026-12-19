@@ -34,6 +34,7 @@ use std::{
         atomic::{AtomicUsize, Ordering},
     },
 };
+pub use tiles::ExactPrefill;
 use tiles::{executed_rows, procedure_widths};
 
 /// All rates describe sustained throughput, including quantization overhead.
@@ -42,6 +43,8 @@ use tiles::{executed_rows, procedure_widths};
 pub struct Profile {
     /// Nonzero prefill tile shared by all requests on this provider.
     pub tile_rows: std::num::NonZeroUsize,
+    /// Optional measured prefill widths, largest equal to tile_rows.
+    pub exact_prefill: Option<ExactPrefill>,
     /// Restrict mixed precision to large batches or include one-token decode.
     pub min_rows: std::num::NonZeroUsize,
     /// Offer standalone and grouped packed projections for multi-row ANE execution.
@@ -60,6 +63,14 @@ pub struct Profile {
 }
 impl Profile {
     fn validate(self) -> Result<()> {
+        if self
+            .exact_prefill
+            .is_some_and(|shapes| shapes.tile_rows() != self.tile_rows || self.min_rows.get() == 1)
+        {
+            return Err(error(
+                "exact prefill requires a prefill-only profile with tile_rows equal to the largest prompt. Use the default schedule for decode",
+            ));
+        }
         if [
             self.host_gflops,
             self.host_multi_gflops,
@@ -111,6 +122,18 @@ impl Profile {
     fn decode(self, s: &Region) -> bool {
         self.min_rows.get() == 1 && matches!(s.op, Operation::SwiGlu { .. })
     }
+    fn shapes(self, region: &Region) -> Option<ExactPrefill> {
+        self.exact_prefill.filter(|s| {
+            s.tile_rows() == self.tile_rows
+                && (matches!(region.op, Operation::SwiGlu { .. })
+                    || s.widths().all(|rows| {
+                        region
+                            .output_widths()
+                            .iter()
+                            .all(|&width| output_layout(rows.get(), width).is_some())
+                    }))
+        })
+    }
     fn select(self, node: &Node, s: &Region) -> bool {
         self.savings_us(node, s) > 0.
     }
@@ -149,7 +172,10 @@ impl Profile {
             4. * s.rows as f64 * s.staged_width(node) as f64 / (self.staging_gb_s * 1000.);
         let tile = if s.rows == 1 { 1 } else { self.tile_rows.get() };
         let launches = s.rows.div_ceil(tile) as f64;
-        let padded = executed_rows(s.rows, tile, self.decode(s));
+        let padded = self.shapes(s).map_or_else(
+            || executed_rows(s.rows, tile, self.decode(s)),
+            |shapes| s.rows + shapes.schedule(s.rows).1,
+        );
         let padded_ops = 2. * padded as f64 * s.parameters() as f64;
         let ane = self.dispatch_us * launches + staging + padded_ops / (ane_rate * 1000.);
         if s.rows >= self.min_rows.get() && s.parameters() <= self.max_program_bytes / 2 {
@@ -613,7 +639,12 @@ impl Region {
                 Constants::SwiGlu { banks, half, one }
             }
         };
-        let widths = procedure_widths(tile, decode).chain(pair.then_some(2));
+        let exact = shared.exact_prefill;
+        let widths = exact
+            .into_iter()
+            .flat_map(|s| s.widths().map(|w| w.get()))
+            .chain(procedure_widths(tile, decode).take_while(|_| exact.is_none()))
+            .chain(pair.then_some(2));
         let mut feeds = vec![];
         let mut outputs = vec![];
         for rows in widths.clone() {
@@ -1083,6 +1114,7 @@ impl ProgramPool {
             if prior.dimensions != key.dimensions
                 || prior.op != key.op
                 || program.tile != candidate.tile
+                || program.exact_prefill != candidate.exact_prefill
                 || program.blockwise != candidate.blockwise
                 || program.decode != candidate.decode
                 || program.pairing.is_some() != candidate.pairing.is_some()
@@ -1127,6 +1159,7 @@ struct SharedProgram {
     programs: pair::Bank<Option<Vec<Program>>>,
     pairing: Option<Pairing>,
     tile: usize,
+    exact_prefill: Option<ExactPrefill>,
     decode: bool,
     blockwise: bool,
 }
@@ -1397,7 +1430,10 @@ impl Kernel for Projection {
             .get()
             .map(|t| &t[usize::from(r.rows == 1)]);
         let mut start = 0;
-        let (counts, _) = tiles::schedule(r.rows, shared.tile, shared.decode);
+        let (counts, _) = shared.exact_prefill.map_or_else(
+            || tiles::schedule(r.rows, shared.tile, shared.decode),
+            |shapes| shapes.schedule(r.rows),
+        );
         for p in programs
             .iter()
             .zip(counts)
@@ -1760,6 +1796,7 @@ impl ExecutionProvider for MixedPrecisionProvider {
                         programs: Default::default(),
                         pairing,
                         tile: self.profile.tile_rows.get(),
+                        exact_prefill: self.profile.shapes(&region),
                         decode: self.profile.decode(&region),
                         blockwise: self.blockwise,
                     };
@@ -2058,6 +2095,7 @@ mod tests {
                 nxrt_ir::NodeId(node),
                 &key,
                 SharedProgram {
+                    exact_prefill: None,
                     banks: banks.into(),
                     surfaces: pool.pairing.is_none().then(Arc::default),
                     compiled: Arc::default(),
@@ -2145,6 +2183,7 @@ mod tests {
                     nxrt_ir::NodeId(layer),
                     &key,
                     SharedProgram {
+                        exact_prefill: None,
                         banks: banks.into(),
                         surfaces: Some(Arc::clone(&surfaces)),
                         compiled: Arc::default(),
@@ -2223,6 +2262,7 @@ mod tests {
         }
         let bank = nxrt_ir::TensorBytes::from(bytes);
         let shared = Arc::new(SharedProgram {
+            exact_prefill: None,
             banks: vec![bank.clone(); 3].into(),
             surfaces: None,
             compiled: Arc::default(),
@@ -2370,13 +2410,29 @@ mod tests {
         };
         let op = Node::new(NodeId(0), "BlockQuantizedMatMul", vec![], vec![]);
         assert!(p.select(&op, &region));
+        let nz = |n| std::num::NonZeroUsize::new(n).unwrap();
+        p.exact_prefill = ExactPrefill::new(&[nz(128), nz(83)]);
+        assert!(p.validate().is_err());
+        p.min_rows = nz(2);
+        p.validate().unwrap();
+        // A 260-column output is dense at 128 rows but not at 83.
+        assert!(p.shapes(&region).is_none());
+        let baseline = p.savings_us(&op, &region);
+        p.exact_prefill = ExactPrefill::new(&[nz(128), nz(84)]);
+        assert!(p.shapes(&region).is_some());
+        assert!(p.savings_us(&op, &region) > baseline);
         p.tile_rows = std::num::NonZeroUsize::new(127).unwrap();
+        assert!(p.validate().is_err());
         assert!(!p.select(&op, &region));
     }
 
     #[test]
     #[ignore = "requires Apple Neural Engine and IOSurface access"]
     fn shared_linear_publishes_only_valid_rows() -> Result<()> {
+        let exact = ExactPrefill::new(
+            &[433, 379, 307, 84].map(|n| std::num::NonZeroUsize::new(n).unwrap()),
+        );
+        check_linear_bank::<64, 32>(Format::Q8_0, 433, exact)?;
         check_linear_rows::<64, 32>(Format::Q4_0, 128)?;
         check_linear_rows::<64, 32>(Format::Q8_0, 224)?;
         check_linear_rows::<64, 32>(Format::Q8_0, 320)?;
@@ -2387,6 +2443,14 @@ mod tests {
     fn check_linear_rows<const K: usize, const N: usize>(
         format: Format,
         tile: usize,
+    ) -> Result<()> {
+        check_linear_bank::<K, N>(format, tile, None)
+    }
+
+    fn check_linear_bank<const K: usize, const N: usize>(
+        format: Format,
+        tile: usize,
+        exact_prefill: Option<ExactPrefill>,
     ) -> Result<()> {
         // Select N consecutive values from the second half of each input row.
         let (block, size) = format.block();
@@ -2421,6 +2485,7 @@ mod tests {
             let surfaces = Arc::default();
             let programs = banks.each_ref().map(|bank| {
                 Arc::new(SharedProgram {
+                    exact_prefill,
                     banks: Arc::new([bank.clone()]),
                     surfaces: Some(Arc::clone(&surfaces)),
                     compiled: Arc::default(),
@@ -2432,7 +2497,11 @@ mod tests {
                 })
             });
             let counters = Arc::<Counters>::default();
-            let lengths = [tile + 1, 32, 65, 144, 247, 471, 671, 672];
+            let lengths = if exact_prefill.is_some() {
+                [433, 379, 307, 84, 84, 307, 379, 433]
+            } else {
+                [tile + 1, 32, 65, 144, 247, 471, 671, 672]
+            };
             for (index, rows) in lengths.into_iter().enumerate() {
                 let bank = &banks[index % 2];
                 let shared = &programs[index % 2];
@@ -2503,7 +2572,10 @@ mod tests {
                 .iter()
                 .map(|&n| executed_rows(n, tile, false) - n)
                 .sum();
-            assert_eq!(counters.padding_rows(), padded);
+            assert_eq!(
+                counters.padding_rows(),
+                if exact_prefill.is_some() { 0 } else { padded }
+            );
             assert_eq!(counters.staged_bytes(), rows * (K + N) * 4);
             let (allocated, reused) = counters.surface_bytes();
             assert!(allocated > 0);
@@ -2576,6 +2648,7 @@ mod tests {
     pub(super) fn profile() -> Profile {
         Profile {
             tile_rows: std::num::NonZeroUsize::new(128).unwrap(),
+            exact_prefill: None,
             min_rows: std::num::NonZeroUsize::MIN,
             host_gflops: 500.,
             host_multi_gflops: 1000.,

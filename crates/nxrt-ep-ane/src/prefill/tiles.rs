@@ -3,6 +3,51 @@ use super::TILE_GROUP;
 
 const PREFILL_PROCEDURES: usize = 4;
 
+/// A bounded set of single-launch prefill shapes sharing a weight bank.
+/// Keep the largest view first so narrower procedures reuse its surfaces.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExactPrefill([usize; PREFILL_PROCEDURES]);
+
+impl ExactPrefill {
+    /// Use the ordinary tile schedule if the workload does not fit one bank.
+    pub fn new(lengths: &[std::num::NonZeroUsize]) -> Option<Self> {
+        if !(2..=PREFILL_PROCEDURES).contains(&lengths.len()) {
+            return None;
+        }
+        let mut rows = [0; PREFILL_PROCEDURES];
+        for (slot, &n) in rows.iter_mut().zip(lengths) {
+            if !(2..=i32::MAX as usize).contains(&n.get()) {
+                return None;
+            }
+            *slot = n.get();
+        }
+        rows.sort_unstable_by(|a, b| b.cmp(a));
+        (!rows[..lengths.len()].windows(2).any(|w| w[0] == w[1])).then_some(Self(rows))
+    }
+
+    pub fn widths(self) -> impl Iterator<Item = std::num::NonZeroUsize> + Clone {
+        self.0.into_iter().filter_map(std::num::NonZeroUsize::new)
+    }
+
+    pub fn tile_rows(self) -> std::num::NonZeroUsize {
+        std::num::NonZeroUsize::new(self.0[0]).unwrap()
+    }
+
+    // Unknown shapes still use the minimum launch count. Use full tiles
+    // followed by the smallest procedure that covers the remaining rows.
+    pub(super) fn schedule(self, rows: usize) -> (Counts, usize) {
+        let mut counts = [0; SLOTS];
+        counts[0] = rows / self.0[0];
+        let tail = rows % self.0[0];
+        if tail == 0 {
+            return (counts, 0);
+        }
+        let i = self.0.partition_point(|&w| w >= tail) - 1;
+        counts[i] += 1;
+        (counts, self.0[i] - tail)
+    }
+}
+
 // Keep the largest procedure first: its IOSurfaces back all narrower views.
 // Rounding the quarter stride up can leave a spare procedure. Use it to
 // bisect the highest full interval, where a tail would otherwise run a
@@ -187,6 +232,29 @@ mod tests {
                 previous = cost;
             }
         }
+    }
+
+    #[test]
+    fn exact_shapes_share_the_largest_view_and_cover_unknown_lengths() {
+        let nz = |n| std::num::NonZeroUsize::new(n).unwrap();
+        let lengths = [84, 433, 307, 379].map(nz);
+        let shapes = ExactPrefill::new(&lengths).unwrap();
+        let widths = shapes.widths().map(|n| n.get()).collect::<Vec<_>>();
+        assert_eq!(widths, [433, 379, 307, 84]);
+        for width in &widths {
+            assert_eq!(shapes.schedule(*width).1, 0);
+        }
+        for rows in 1..=2000 {
+            let (counts, padding) = shapes.schedule(rows);
+            assert_eq!(counts.iter().sum::<usize>(), rows.div_ceil(433));
+            assert_eq!(
+                widths.iter().zip(counts).map(|(w, n)| w * n).sum::<usize>(),
+                rows + padding
+            );
+        }
+        assert!(ExactPrefill::new(&[nz(1), nz(2)]).is_none());
+        assert!(ExactPrefill::new(&[nz(2), nz(2)]).is_none());
+        assert!(ExactPrefill::new(&[2, 3, 4, 5, 6].map(nz)).is_none());
     }
 
     #[test]

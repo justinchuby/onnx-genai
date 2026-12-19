@@ -842,6 +842,8 @@ struct Ready {
     prefix: Option<Arc<std::sync::OnceLock<fleet_prefix::Prepared>>>,
     #[cfg(feature = "ane")]
     identity: Option<[u8; 32]>,
+    #[cfg(feature = "ane")]
+    exact_prefill: Option<nxrt_ep_ane::prefill::ExactPrefill>,
     tile_offers: Vec<(NonZeroUsize, Vec<RegionEstimate>)>,
     offers: Vec<RegionEstimate>,
     admission: Arc<Admission>,
@@ -1024,6 +1026,19 @@ fn serve(
     #[cfg(feature = "ane")]
     let mut alternates = vec![];
     let mut guard_load = None;
+    let mut profile = model.profile(model.ane_decode && !split);
+    let lengths = if model.weighted_guard()
+        && model.ane_tile_search_max.is_some()
+        && matches!(replay, Replay::Guard(_) | Replay::Wait(..))
+    {
+        let mut lengths = extra_rows.clone();
+        lengths.push(base);
+        lengths
+    } else {
+        vec![]
+    };
+    let shapes = nxrt_ep_ane::prefill::ExactPrefill::new(&lengths);
+    profile.exact_prefill = shapes.filter(|s| s.tile_rows() == profile.tile_rows);
     if let Some(cut) = cut {
         let rows = prompt.len();
         if matches!(replay, Replay::Guard(_) | Replay::Wait(..)) {
@@ -1048,7 +1063,7 @@ fn serve(
             model.ane_decode || rows > 1,
             "prefill cut {cut} requires a multi-token prompt. Supply a longer calibration prompt"
         );
-        let policy = fleet_prefix::Prefix::new(model, demand.clone(), admission.clone());
+        let policy = fleet_prefix::Prefix::new(model, profile, demand.clone(), admission.clone());
         #[cfg(feature = "ane")]
         let policy = if let Some(combo) = combination {
             let mut policy = policy;
@@ -1057,6 +1072,7 @@ fn serve(
                 let alt = Arc::new(Admission::default());
                 let mut other = fleet_prefix::Prefix::new(
                     model,
+                    profile,
                     fleet_prefix::Demand::single(
                         *branch
                             .rows
@@ -1106,7 +1122,6 @@ fn serve(
         None
     };
     let mut host;
-    let profile = model.profile(model.ane_decode && !split);
     let (native, prompt, counters, mut decode) =
         if let Some(engine) = engine.as_mut().filter(|_| !split) {
             let native = engine
@@ -1182,8 +1197,6 @@ fn serve(
         && let Some(probes) = NonZeroUsize::new(model.tile_probes())
     {
         let widths = if model.weighted_guard() {
-            let mut lengths = extra_rows.clone();
-            lengths.push(base);
             profile.workload_tile_candidates(&lengths, max)?
         } else {
             profile.prefill_tile_candidates(demand.anchor, max, probes)?
@@ -1191,6 +1204,7 @@ fn serve(
         for tile_rows in widths {
             let alternative = nxrt_ep_ane::prefill::Profile {
                 tile_rows,
+                exact_prefill: shapes.filter(|s| s.tile_rows() == tile_rows),
                 ..profile
             };
             tile_offers.push((
@@ -1209,6 +1223,8 @@ fn serve(
     let mut loads = vec![counters.clone()];
     if ready
         .send(Ok(Ready {
+            #[cfg(feature = "ane")]
+            exact_prefill: profile.exact_prefill,
             tile_offers,
             #[cfg(feature = "ane")]
             branches: alternates
@@ -2769,6 +2785,11 @@ fn with_workers<T>(
                     ane_linear: m.ane_linear && !drift.whole.contains(&i),
                     ane_direct_input: m.ane_direct_input && !drift.whole.contains(&i),
                     ane_tile_rows: (!drift.whole.contains(&i)).then_some(m.ane_tile_rows),
+                    ane_prefill_widths: ready[i]
+                        .exact_prefill
+                        .into_iter()
+                        .flat_map(|s| s.widths())
+                        .collect(),
                     ane_blockwise: m.ane_blockwise && !drift.whole.contains(&i),
                     id: m.id.clone().with_context(|| {
                         format!("supply an id for model {i} to export the validated placement")
@@ -2871,6 +2892,8 @@ mod tests {
             residuals: 0,
             #[cfg(feature = "ane")]
             offer_depths: None,
+            #[cfg(feature = "ane")]
+            exact_prefill: None,
             tile_offers: vec![],
             offers: vec![RegionEstimate {
                 node: nxrt_ir::NodeId(42),

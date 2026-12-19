@@ -5,6 +5,7 @@ use std::{num::NonZeroUsize, path::Path, sync::Arc};
 pub fn profile(decode: bool) -> Profile {
     Profile {
         tile_rows: NonZeroUsize::new(128).unwrap(),
+        exact_prefill: None,
         min_rows: if decode {
             NonZeroUsize::MIN
         } else {

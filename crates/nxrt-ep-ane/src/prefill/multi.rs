@@ -436,6 +436,7 @@ mod tests {
             vec![raw.clone().into(), raw[32 * 36..].to_vec().into()].into();
         for blockwise in [false, true] {
             let shared = Arc::new(SharedProgram {
+                exact_prefill: None,
                 banks: banks.clone(),
                 surfaces: None,
                 compiled: Arc::default(),

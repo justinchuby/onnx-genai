@@ -49,6 +49,10 @@ pub struct Assignment {
     /// Preserve the procedure width used for costing and execution.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ane_tile_rows: Option<NonZeroUsize>,
+    /// Exact widths compiled together during calibration, including lengths
+    /// later kept on Drift. Empty preserves the general tile schedule.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ane_prefill_widths: Vec<NonZeroUsize>,
     /// Worker topology measured by the paired checkpoint probe.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workers: Option<NonZeroUsize>,
@@ -178,6 +182,16 @@ impl FleetPlan {
                 ensure!(
                     !m.route.whole_drift() && i32::try_from(rows.get()).is_ok(),
                     "model '{}' has ane_tile_rows={rows} but needs an ANE route and a positive signed 32-bit width. Re-run --serve-plan",
+                    m.id
+                );
+            }
+            if !m.ane_prefill_widths.is_empty() {
+                let shapes = nxrt_ep_ane::prefill::ExactPrefill::new(&m.ane_prefill_widths);
+                ensure!(
+                    matches!(&m.route, Route::DecodeGuard { extra_rows, .. } if extra_rows.iter().chain([&m.prompt_rows]).all(|r| m.ane_prefill_widths.contains(r)))
+                        && shapes.is_some_and(|s| Some(s.tile_rows()) == m.ane_tile_rows
+                            && s.tile_rows() <= m.context),
+                    "invalid ane_prefill_widths for '{}'. Recalibrate a single-launch guard covering every routed length within context",
                     m.id
                 );
             }
@@ -366,6 +380,7 @@ impl FleetPlan {
             let mut p = ApplePlacement::new(decode);
             p.prompt_rows = m.prompt_rows;
             p.blockwise = m.ane_blockwise;
+            p.exact_prefill = nxrt_ep_ane::prefill::ExactPrefill::new(&m.ane_prefill_widths);
             p.linear_prefill = m.ane_linear;
             p.direct_input = m.ane_direct_input;
             p.decode_pair_us = m.decode_pair_us;
@@ -498,6 +513,7 @@ impl FleetPlan {
             ane_linear = m.ane_linear,
             ane_direct_input = m.ane_direct_input,
             ane_tile_rows = ?m.ane_tile_rows,
+            ane_prefill_widths = ?m.ane_prefill_widths,
             context = m.context.get(),
             "applied Apple fleet placement"
         );
@@ -518,6 +534,7 @@ mod tests {
             ane_linear: false,
             ane_direct_input: false,
             ane_tile_rows: None,
+            ane_prefill_widths: vec![],
             identity: [1; 32],
             path: std::env::current_dir().unwrap().canonicalize().unwrap(),
             context: NonZeroUsize::new(16).unwrap(),
@@ -797,6 +814,22 @@ mod tests {
             });
         }
         plan.validate()?;
+        let nz = |n| NonZeroUsize::new(n).unwrap();
+        let mut calibrated: FleetPlan = serde_json::from_value(serde_json::to_value(&plan)?)?;
+        calibrated.models[0].ane_tile_rows = Some(nz(4));
+        calibrated.models[0].ane_prefill_widths = vec![nz(4), nz(3), nz(2)];
+        let restored: FleetPlan = serde_json::from_value(serde_json::to_value(&calibrated)?)?;
+        restored.validate()?;
+        assert_eq!(restored.models[0].ane_prefill_widths, [nz(4), nz(3), nz(2)]);
+        for widths in [
+            vec![4, 2],
+            vec![4, 3, 3, 2],
+            vec![5, 3, 2],
+            vec![4, 3, 2, 1],
+        ] {
+            calibrated.models[0].ane_prefill_widths = widths.into_iter().map(nz).collect();
+            assert!(calibrated.validate().is_err());
+        }
         for (row, bytes) in [(4, 1), (3, 2)] {
             let mut invalid: FleetPlan = serde_json::from_value(serde_json::to_value(&plan)?)?;
             if let Route::DecodeGuard { prefixes, .. } = &mut invalid.models[0].route {
