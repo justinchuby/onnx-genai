@@ -151,11 +151,18 @@ mode requires nonzero calls on each requested accelerator. Use
 omit the trailing IDs for autoregressive generation with the model tokenizer.
 
 Use `--ane-tile-rows N` to cap the largest procedure in the probe.
-The provider adds up to three smaller prefill procedures with a spacing
-of one quarter of the cap rounded up to a multiple of 32. Each launch
-uses the smallest shape covering its valid rows. The cost model prices
-the same padded tail, including a one-row tail when decode is enabled.
-The extra procedures increase first compilation work on a cache miss.
+The provider builds up to four prefill procedures. It rounds the quarter
+tile stride up to 32-row alignment. If that leaves a spare slot, the
+provider splits the highest complete stride at its midpoint rounded up
+to 32 rows when possible. A 192-row cap therefore offers 192, 160, 128
+and 64 rows. A 336-token prompt launches 192 and 160 rows, with 16
+padding rows. The default 128-row cap keeps 128, 96, 64 and 32 rows.
+
+Each launch uses the smallest procedure covering its valid rows. The
+cost model prices the same padded tail, including a one-row tail when
+decode is enabled. Narrower procedures reuse the largest procedure's
+IOSurface storage under the same lock. Extra procedures increase first
+compilation work on a cache miss.
 
 ### Standalone projection prefill
 
