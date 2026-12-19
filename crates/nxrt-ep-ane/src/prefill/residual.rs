@@ -110,6 +110,9 @@ impl OptimizationPass for Fuse {
                     g.gc_value_if_orphan(y);
                 }
             }
+            if self.direct_normalization && linear {
+                heads::fold(g, id, self.profile);
+            }
             if let Some(pattern) = post {
                 let mut fused = g.node(id).clone();
                 fused.extend_inputs([Some(pattern.scale)]);
@@ -189,6 +192,7 @@ pub(super) fn plain(n: &Node) -> Node {
     }
     .into();
     node.attributes.remove(norm::POST);
+    node.attributes.remove(heads::HEADS);
     node.set_inputs(
         n.inputs()[..n.inputs().len() - 1 - usize::from(n.attr(norm::POST).is_some())].to_vec(),
     );
@@ -256,7 +260,7 @@ pub(super) fn add(
 
 pub(super) struct Host {
     pub projection: Box<dyn Kernel>,
-    pub norm: Option<norm::Norm>,
+    pub transform: Option<HostInput>,
     pub post: Option<norm::Post>,
 }
 impl Host {
@@ -288,8 +292,8 @@ impl Kernel for Host {
         outputs: &[ep::OutputMetadata<'_>],
     ) -> Result<ep::WorkspacePreparation> {
         use ep::WorkspacePreparation as Plan;
-        let plan = if let Some(norm) = &self.norm {
-            norm.host_workspace(self.projection.as_ref(), self.args(inputs), outputs)?
+        let plan = if let Some(transform) = &self.transform {
+            transform.host_workspace(self.projection.as_ref(), self.args(inputs), outputs)?
         } else {
             self.projection
                 .workspace_requirement(self.args(inputs), outputs)?
@@ -310,11 +314,7 @@ impl Kernel for Host {
         cached: Option<ep::WorkspacePreparation>,
     ) -> Result<ep::WorkspaceExecutionPreparation> {
         use ep::WorkspaceExecutionPreparation as Plan;
-        if self
-            .norm
-            .as_ref()
-            .is_some_and(|n| n.kind != norm::Kind::Linear)
-        {
+        if self.transform.as_ref().is_some_and(|n| !n.linear()) {
             return match cached {
                 Some(plan) => plan,
                 None => self.workspace_requirement(metadata, output_metadata)?,
@@ -322,14 +322,14 @@ impl Kernel for Host {
             .require_ready()
             .map(Plan::Ready);
         }
-        if self.norm.is_some() {
+        if self.transform.is_some() {
             // Live planning sees the original packed bank and dense geometry.
             let x = inputs
                 .first()
-                .ok_or_else(|| error("missing normalized activation. Bind the first input"))?;
+                .ok_or_else(|| error("missing projection activation. Bind the first input"))?;
             host::contiguous_f32_slice(x)?;
         }
-        let plain = self.norm.is_none() && self.post.is_none();
+        let plain = self.transform.is_none() && self.post.is_none();
         let plan = self.projection.workspace_requirement_for_execution(
             self.args(inputs),
             outputs,
@@ -341,8 +341,8 @@ impl Kernel for Host {
             return Ok(plan);
         }
         let combined = |req| -> Result<_> {
-            Ok(self.include(if let Some(norm) = &self.norm {
-                norm.combined(req)?
+            Ok(self.include(if let Some(transform) = &self.transform {
+                transform.combined(req)?
             } else {
                 req
             }))
@@ -373,8 +373,8 @@ impl Kernel for Host {
                 .prepare_host_workspace_admission(self.args(inputs), offer, attempt)?;
         if let ep::HostAdmissionDecision::ReadyWithPreference(req) = decision {
             let mut req = req.requirement();
-            if let Some(norm) = &self.norm {
-                req = norm.combined(req)?;
+            if let Some(transform) = &self.transform {
+                req = transform.combined(req)?;
             }
             return Ok(ep::HostAdmissionDecision::ReadyWithPreference(
                 ep::HostAdmissionRequirement::new(self.include(req))?,
@@ -406,13 +406,12 @@ impl Kernel for Host {
         ctx: ep::resources::KernelExecutionContext<'_>,
     ) -> Result<()> {
         let (inputs, post) = norm::split(self.post.as_ref(), inputs)?;
-        let residual = if let Some(norm) = &self.norm {
-            if norm.kind != norm::Kind::Residual {
-                return norm.run_host(self.projection.as_ref(), inputs, outputs, ctx);
+        let residual = match &self.transform {
+            Some(HostInput::Rms(rms)) if rms.kind == norm::Kind::Residual => inputs.first(),
+            Some(transform @ HostInput::Rms(_)) => {
+                return transform.run_host(self.projection.as_ref(), inputs, outputs, ctx);
             }
-            inputs.first()
-        } else {
-            inputs.last()
+            _ => inputs.last(),
         };
         let (Some(residual), [out]) = (residual, outputs) else {
             return Err(error(
@@ -421,8 +420,8 @@ impl Kernel for Host {
         };
         let vals = skip(residual, out)?;
         let child = ctx.for_workspace(ctx.workspace());
-        if let Some(norm) = &self.norm {
-            norm.run_host(
+        if let Some(transform) = &self.transform {
+            transform.run_host(
                 self.projection.as_ref(),
                 inputs,
                 std::slice::from_mut(out),
@@ -543,7 +542,7 @@ mod tests {
         let projection = cpu.get_kernel(&plain(&n), &[vec![1, 64], vec![32, 2, 18]], 1)?;
         let mut host = Host {
             projection,
-            norm: None,
+            transform: None,
             post: None,
         };
         host.set_constant_inputs(&[false, true, false]);
@@ -594,7 +593,9 @@ mod tests {
         // Reuse the same packed projection with a scale instead of a skip.
         n.op_type = norm::LINEAR.into();
         n.attributes.insert(norm::EPS.into(), Attribute::Float(0.));
-        host.norm = norm::Norm::compile(&cpu, &n, &[vec![1, 64], vec![32, 2, 18], vec![64]], None)?;
+        host.transform =
+            norm::Norm::compile(&cpu, &n, &[vec![1, 64], vec![32, 2, 18], vec![64]], None)?
+                .map(HostInput::Rms);
         let scale = [3f32; 64];
         let inputs = [
             inputs[0],

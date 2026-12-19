@@ -2,7 +2,7 @@
 //! changes: a locked input surface or a temporary from the host workspace.
 use super::*;
 use ep::{
-    OutputMetadata, TensorMetadata, WorkspaceLayout, WorkspacePreparation, WorkspaceRequirement,
+    OutputMetadata, TensorMetadata, WorkspaceLayout, WorkspaceRequirement,
     resources::KernelExecutionContext,
 };
 use std::alloc::Layout;
@@ -150,8 +150,8 @@ pub(super) enum Kind {
 pub(super) struct Norm {
     kernel: Box<dyn Kernel>,
     pub(super) kind: Kind,
-    width: usize,
-    rows: usize,
+    pub(super) width: usize,
+    pub(super) rows: usize,
 }
 impl Norm {
     pub(super) fn compile(
@@ -277,7 +277,7 @@ impl Norm {
         Ok(())
     }
 
-    fn run(
+    pub(super) fn run(
         &self,
         src: ep::DevicePtr,
         count: usize,
@@ -304,115 +304,11 @@ impl Norm {
     }
 }
 
-// The CPU fallback retains the normalized tensor while running the projection.
-// The two kernels execute sequentially and can use the same scratch region.
-impl Norm {
-    fn activation(&self) -> Result<Layout> {
-        let count = self
-            .rows
-            .checked_mul(self.width)
-            .ok_or_else(|| error("host projection activation size overflow"))?;
-        Layout::array::<f32>(count).map_err(error)
-    }
-
-    // Put scratch first so even a preferred upgrade can change alignment
-    // without moving its origin. RMS and projection run sequentially.
-    pub(super) fn combined(
-        &self,
-        projection: WorkspaceRequirement,
-    ) -> Result<WorkspaceRequirement> {
-        let rms = self.requirement()?;
-        let bytes = usize::try_from(
-            rms.capacity
-                .preferred()
-                .max(projection.capacity.preferred()),
-        )
-        .map_err(|_| error("host projection scratch overflow"))?;
-        let scratch = Layout::from_size_align(bytes, rms.alignment.max(projection.alignment))
-            .map_err(error)?;
-        let layout = WorkspaceLayout::new([scratch, self.activation()?])?;
-        Ok(WorkspaceRequirement {
-            capacity: ep::CapacityRange::exact(layout.bytes() as u64),
-            alignment: layout.alignment(),
-            ..projection
-        })
-    }
-
-    pub(super) fn host_workspace(
-        &self,
-        projection: &dyn Kernel,
-        inputs: &[TensorMetadata<'_>],
-        outputs: &[OutputMetadata<'_>],
-    ) -> Result<WorkspacePreparation> {
-        if self.kind == Kind::Linear {
-            return Ok(WorkspacePreparation::Deferred);
-        }
-        let requirement = projection
-            .workspace_requirement(inputs, outputs)?
-            .require_ready()?;
-        Ok(WorkspacePreparation::Ready(self.combined(requirement)?))
-    }
-    pub(super) fn run_host(
-        &self,
-        projection: &dyn Kernel,
-        inputs: &[TensorView],
-        outputs: &mut [TensorMut],
-        ctx: KernelExecutionContext<'_>,
-    ) -> Result<()> {
-        // The packed multi-matmul schema admits at most eight banks, each
-        // with an optional bias. Keep view descriptors on the stack.
-        const BANKS: usize = multi::MAX_BANKS;
-        const PORTS: usize = 1 + 2 * BANKS;
-        let Some((scale, args @ [x, ..])) = inputs.split_last() else {
-            return Err(error(
-                "normalized host projection requires activation and scale",
-            ));
-        };
-        let valid = if matches!(self.kind, Kind::Residual | Kind::SwiGlu) {
-            args.len() == 4 && outputs.len() == 1
-        } else if self.kind == Kind::Linear {
-            args.len() == 2 && outputs.len() == 1
-        } else {
-            multi::supports_arity(args.len(), outputs.len())
-        };
-        if !valid {
-            return Err(error(
-                "invalid normalized projection arity; check weight and bias slots",
-            ));
-        }
-        let src = host::contiguous_f32_slice(x)?;
-        // An optional host upgrade may have been declined. Use the actual
-        // loan, keeping the last whole F32 rows live across both kernels.
-        let tmp = self.activation()?;
-        let bytes = ctx.workspace().map_or(0, |w| w.bytes()).checked_sub(tmp.size())
-            .ok_or_else(|| error("missing normalized activation workspace. Prepare the host projection before execution"))?;
-        let scratch = Layout::from_size_align(bytes - bytes % tmp.align(), 1).map_err(error)?;
-        let [scratch, tmp] = WorkspaceLayout::new([scratch, tmp])?.bind(ctx.workspace())?;
-        if std::mem::size_of_val(src) != tmp.bytes() || x.shape.last() != Some(&self.width) {
-            return Err(error(
-                "normalized host projection input differs from its prepared shape",
-            ));
-        }
-        self.run(
-            ep::DevicePtr(src.as_ptr().cast()),
-            src.len(),
-            *scale,
-            tmp.ptr(),
-            ctx.for_workspace(Some(scratch)),
-        )?;
-        let mut views = [*x; PORTS];
-        let views = &mut views[..args.len()];
-        views.copy_from_slice(args);
-        views[0] = TensorView::new(
-            ep::DevicePtr(tmp.ptr().0),
-            DataType::Float32,
-            x.shape,
-            x.strides,
-            DeviceId::cpu(),
-        );
-        projection.execute_in_context(views, outputs, ctx.for_workspace(Some(scratch)))?;
-        Ok(())
-    }
+pub(super) fn activation(rows: usize, width: usize) -> Result<Layout> {
+    let count = rows
+        .checked_mul(width)
+        .ok_or_else(|| error("host projection activation size overflow"))?;
+    Layout::array::<f32>(count).map_err(error)
 }
 
 /// Normalize a private projection result before residual addition. Reuse one
@@ -468,7 +364,7 @@ impl Post {
             req.alignment,
         )
         .map_err(error)?;
-        let layout = WorkspaceLayout::new([scratch, rms.activation()?])?;
+        let layout = WorkspaceLayout::new([scratch, activation(rms.rows, rms.width)?])?;
         Ok(Some(Self { rms, layout }))
     }
 

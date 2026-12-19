@@ -173,8 +173,8 @@ and concrete dispatch. Both feature dimensions must fit the 8192-channel
 limit used by the lowering, with full blocks along K. A single row stays
 on the host or configured packed target. A small multi-row input can
 also stay on the host when dispatch, staging and padded compute outweigh
-the estimated savings. The profile charges both F32 boundaries
-conservatively, even when a residual consumes the output in place.
+the estimated savings. The profile charges for transfers beyond the work
+already required on the host, including any plain input or output copy.
 
 In prefill-only sessions, the provider asks cooperating host fusions to
 leave a packed projection visible if it can save time at a full tile and
@@ -215,6 +215,19 @@ The single decode step varied from 14.77 to 15.90 ms on 0.5B and
 37.87 to 40.80 ms on 1.5B across the four conditions per model.
 These measurements cover mixed CPU and ANE execution including the
 remaining host attention and multi-projection work.
+
+### Head-major projection inputs
+
+For a private F32 transpose from `[B,H,S,D]` to `[B,S,H,D]` followed by a
+`[0,0,-1]` reshape and a packed residual projection, the provider can
+write each head directly into the token's row in the ANE input surface.
+The transpose result and reshape result must have no other consumers or
+public outputs. The source model stays unchanged.
+
+The staged byte counter still includes the surface write. The cost model
+credits the equivalent host transpose. Host fallback packs the same rows
+in its planned workspace. At sequence length one the layouts coincide
+and the projection reads the original storage directly.
 
 ### Shared-input linear projections
 

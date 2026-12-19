@@ -3,6 +3,9 @@
 mod admission;
 mod calibration;
 pub use calibration::ProjectionDecision;
+mod heads;
+mod host_input;
+use host_input::HostInput;
 mod multi;
 mod norm;
 mod packed;
@@ -352,7 +355,8 @@ impl Region {
         }
     }
 
-    // Match the plain transfers counted by Counters::staged_bytes. RMS writes
+    // Charge only transfers incremental to host work. Head packing replaces
+    // the host transpose, but still counts as a physical staged write. RMS writes
     // straight into the input surface. Residual and bias additions consume
     // their output surfaces during work shared with the host path.
     fn staged_width(&self, node: &Node) -> usize {
@@ -363,6 +367,7 @@ impl Region {
         match node.op_type.as_str() {
             norm::OP => 0,
             norm::LINEAR | norm::SWIGLU | norm::MULTI => output,
+            residual::LINEAR if node.attr(heads::HEADS).is_some() => 0,
             residual::OP | residual::LINEAR => self.k,
             _ => self.k + output,
         }
@@ -1029,6 +1034,7 @@ fn decode_program(bank: &Option<Vec<Program>>, width: usize) -> Result<&Program>
 enum Boundary {
     Plain,
     Residual,
+    Heads(heads::Heads),
     Normalized(norm::Norm),
 }
 struct Projection {
@@ -1080,7 +1086,7 @@ impl Kernel for Projection {
         let (inputs, post) = norm::split(self.post.as_ref(), inputs)?;
         let (inputs, skip, normalization) = match (&self.boundary, inputs, &*outputs) {
             (Boundary::Plain, _, _) => (inputs, None, None),
-            (Boundary::Residual, [args @ .., skip], [out]) => {
+            (Boundary::Residual | Boundary::Heads(_), [args @ .., skip], [out]) => {
                 (args, Some(residual::skip(skip, out)?), None)
             }
             (Boundary::Normalized(norm), [args @ .., scale], _)
@@ -1123,6 +1129,9 @@ impl Kernel for Projection {
         let Some((&depth, prefix)) = x.shape.split_last() else {
             return Err(error("projection activation requires a feature axis"));
         };
+        if let Boundary::Heads(layout) = self.boundary {
+            layout.validate(x.shape)?;
+        }
         if depth != r.k
             || prefix.iter().try_fold(1usize, |n, d| n.checked_mul(*d)) != Some(r.rows)
             || x.dtype != DataType::Float32
@@ -1253,14 +1262,16 @@ impl Kernel for Projection {
             {
                 let src = host::contiguous_f32_slice(x)?;
                 let mut dst = p.input.as_f32_slice_mut().map_err(error)?;
-                let src = &src[start * r.k..start * r.k + values];
-                if let Some((norm, scale)) = normalization {
+                if let Boundary::Heads(layout) = self.boundary {
+                    layout.write(src, start, &mut dst[..values])?;
+                } else if let Some((norm, scale)) = normalization {
+                    let src = &src[start * r.k..start * r.k + values];
                     let dest = dst
                         .get_mut(..values)
                         .ok_or_else(|| error("ANE input surface shorter than its RMS tile"))?;
                     norm.write_surface(src, scale, dest, ctx.for_workspace(ctx.workspace()))?;
                 } else {
-                    dst[..values].copy_from_slice(src);
+                    dst[..values].copy_from_slice(&src[start * r.k..start * r.k + values]);
                 }
                 // A larger procedure may have written the same surface.
                 dst[values..].fill(0.);
@@ -1484,6 +1495,7 @@ impl ExecutionProvider for MixedPrecisionProvider {
         }
         if self.profile.candidate(req.graph, req.node) && req.inputs == req.node.inputs() {
             let residual = residual::projection_inputs(req.node);
+            let heads = heads::Heads::compile(req.node, shapes)?;
             let host = || -> Result<Box<dyn Kernel>> {
                 if let Some(count) = residual {
                     let projection = self.host.get_kernel(
@@ -1493,10 +1505,15 @@ impl ExecutionProvider for MixedPrecisionProvider {
                             .ok_or_else(|| error("missing residual projection weight shapes"))?,
                         v,
                     )?;
-                    let norm = norm::Norm::compile(self.host.as_ref(), req.node, shapes, None)?;
+                    let transform = if let Some(layout) = heads {
+                        Some(HostInput::Heads(layout))
+                    } else {
+                        norm::Norm::compile(self.host.as_ref(), req.node, shapes, None)?
+                            .map(HostInput::Rms)
+                    };
                     Ok(Box::new(residual::Host {
                         projection,
-                        norm,
+                        transform,
                         post: norm::Post::compile(self.host.as_ref(), req.node, shapes)?,
                     }))
                 } else {
@@ -1558,7 +1575,9 @@ impl ExecutionProvider for MixedPrecisionProvider {
                         Some(shared.tile),
                     )? {
                         Some(norm) => Boundary::Normalized(norm),
-                        None if residual.is_some() => Boundary::Residual,
+                        None if residual.is_some() => {
+                            heads.map_or(Boundary::Residual, Boundary::Heads)
+                        }
                         None => Boundary::Plain,
                     },
                     region,
