@@ -4961,10 +4961,11 @@ mod tests {
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-llm");
 
         // Default config (no native_decode_batch) keeps single-sequence capability.
-        let default_engine = Engine::from_dir(
+        let mut default_engine = Engine::from_dir(
             &fixture,
             crate::EngineConfig {
                 decode_backend: EngineDecodeBackend::Native,
+                native_device: Some(crate::NativeDecodeDevice::Cpu),
                 ..Default::default()
             },
         )
@@ -4975,23 +4976,6 @@ mod tests {
                 .max_concurrent_sequences,
             Some(1)
         );
-        drop(default_engine);
-
-        // Requesting native_decode_batch = Some(3) unlocks NativeSlotBatchedDecodeSession.
-        let mut engine = Engine::from_dir(
-            &fixture,
-            crate::EngineConfig {
-                decode_backend: EngineDecodeBackend::Native,
-                native_decode_batch: Some(3),
-                ..Default::default()
-            },
-        )
-        .expect("load tiny-llm multi-slot native engine");
-        assert_eq!(
-            engine.batching_capability().max_concurrent_sequences,
-            Some(3)
-        );
-
         let prompts: Vec<Vec<TokenId>> =
             vec![vec![1, 2, 3, 4], vec![5, 6, 7, 8, 9, 10], vec![2, 4, 6]];
         let make_req = |tokens: &[TokenId]| {
@@ -4999,6 +4983,7 @@ mod tests {
             req.options = GenerateOptions {
                 greedy: true,
                 max_new_tokens: 6,
+                stop_on_eos: false,
                 ..Default::default()
             };
             req
@@ -5007,14 +4992,33 @@ mod tests {
         let expected: Vec<Vec<TokenId>> = prompts
             .iter()
             .map(|tokens| {
-                engine
+                default_engine
                     .generate(make_req(tokens))
                     .expect("single-request reference generation")
                     .token_ids
                     .to_vec()
             })
             .collect();
+        assert!(expected.iter().all(|tokens| tokens.len() == 6));
+        drop(default_engine);
 
+        let mut engine = Engine::from_dir(
+            &fixture,
+            crate::EngineConfig {
+                decode_backend: EngineDecodeBackend::Native,
+                native_device: Some(crate::NativeDecodeDevice::Cpu),
+                native_decode_batch: Some(3),
+                ..Default::default()
+            },
+        )
+        .expect("load tiny-llm multi-slot native engine");
+        let capability = engine.batching_capability();
+        assert_eq!(
+            capability.max_concurrent_sequences(),
+            Some(3),
+            "{}",
+            capability.reason()
+        );
         let batched_requests: Vec<GenerateRequest> = prompts.iter().map(|t| make_req(t)).collect();
         let batched = engine
             .run_continuous_batch(batched_requests, 3)

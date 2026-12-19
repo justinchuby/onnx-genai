@@ -1599,11 +1599,46 @@ impl NativeDecodeSession {
             None
         };
 
+        let requested_slot_batch = if cuda.is_none() {
+            crate::config::resolve_native_decode_batch(cuda_options.decode_batch)?
+        } else {
+            1
+        };
+        // Slots swap the past map, not session-owned KV or mutable node state.
+        // Choose their backing before allocating optional persistent buffers.
+        let requested_slot_batch = if requested_slot_batch >= 2 {
+            match super::node_state::has_execution_state(&mut session) {
+                Ok(false) => requested_slot_batch,
+                Ok(true) => {
+                    tracing::debug!("declining native slot batching: graph has mutable node state");
+                    1
+                }
+                Err(error) => {
+                    tracing::debug!(
+                        %error,
+                        "declining native slot batching: could not inventory graph state"
+                    );
+                    1
+                }
+            }
+        } else {
+            requested_slot_batch
+        };
+        let use_slot_owned_cpu_state = requested_slot_batch >= 2
+            && session.device_id().device_type == DeviceType::Cpu
+            && present_to_past.values().all(|past| {
+                state_bindings
+                    .get(past)
+                    .is_some_and(|binding| binding.exact_cpu_update.is_some())
+            });
+        let use_persistent_cpu_kv =
+            !use_slot_owned_cpu_state && session.device_id().device_type != DeviceType::Cuda;
+
         // Persistent in-place CPU KV: eligible only for pure-attention decoders
         // (no recurrent state pairs, which are replaced wholesale each step and
         // cannot be appended in place) running on the CPU device. Any ineligible
         // KV geometry declines transparently with debug diagnostics.
-        let cpu_kv = if session.device_id().device_type != DeviceType::Cuda
+        let cpu_kv = if use_persistent_cpu_kv
             && state_bindings.replacements().next().is_none()
             && state_pairs.is_empty()
         {
@@ -1618,7 +1653,7 @@ impl NativeDecodeSession {
                 state_scope.as_ref(),
             )?
         } else {
-            if session.device_id().device_type != DeviceType::Cuda && !present_to_past.is_empty() {
+            if use_persistent_cpu_kv && !present_to_past.is_empty() {
                 tracing::debug!(
                     replacement_states = state_bindings.replacements().count(),
                     recurrent_state_pairs = state_pairs.len(),
@@ -1631,8 +1666,8 @@ impl NativeDecodeSession {
         let has_plugin_fused = graph_has_plugin_fused(session.graph());
         let uses_decode_pool = graph_uses_decode_pool(session.graph());
         let compact_gqa = paged_gqa::CompactGqaBinding::resolve(session.graph())?;
-        let cpu_kv = if cpu_kv.is_none()
-            && session.device_id().device_type != DeviceType::Cuda
+        let cpu_kv = if use_persistent_cpu_kv
+            && cpu_kv.is_none()
             && !has_plugin_fused
             && compact_gqa.is_empty()
             && compressed_state.is_empty()
@@ -1746,11 +1781,7 @@ impl NativeDecodeSession {
                 .map(device_sampler::DeviceLogitsSampler::new),
             prefill_progress: None,
             kv_dirty_rows: 0,
-            requested_slot_batch: if cuda.is_none() {
-                crate::config::resolve_native_decode_batch(cuda_options.decode_batch)?
-            } else {
-                1
-            },
+            requested_slot_batch,
             snapshot_funding: None,
             #[cfg(feature = "native-cuda")]
             cuda_owner_recipe: None,
@@ -1818,15 +1849,6 @@ impl NativeDecodeSession {
         };
         if decoder.session.device_id().is_host_accessible() {
             decoder.past = decoder.initial_replacement_map()?;
-        }
-        if decoder.requested_slot_batch >= 2
-            && !matches!(decoder.has_semantic_node_state(), Ok(false))
-        {
-            // Multi-slot continuous batching only swaps `NativePastMap` and
-            // sequence cursors; refuse slot batching when the graph holds
-            // mutable per-node execution state (e.g. seeded RNGs) or when its
-            // node-state inventory cannot be verified.
-            decoder.requested_slot_batch = 1;
         }
         Ok(decoder)
     }
