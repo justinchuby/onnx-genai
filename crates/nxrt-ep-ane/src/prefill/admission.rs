@@ -132,6 +132,19 @@ impl Profile {
         Region::from_graph(g, node, rows).is_some_and(|r| self.select(&r))
     }
 
+    /// Keep accelerated projections visible when a larger host fusion would
+    /// hide them. Mixed decode sessions retain the host's one-row fusions.
+    pub(super) fn prefill_boundary(self) -> Option<nxrt_ir::graph_rewrite::FusionBoundary> {
+        if !self.linear_prefill || self.min_rows.get() == 1 {
+            return None;
+        }
+        Some(Arc::new(move |graph, source, replacement| {
+            packed::candidate(graph, source)
+                && self.can_accelerate_group(graph, source)
+                && !self.candidate(graph, replacement)
+        }))
+    }
+
     /// Estimate independent, immutable regions from the actual optimized graph.
     /// The request supplies the concrete row count for a single prefill.
     pub fn estimate_regions(self, g: &Graph, rows: NonZeroUsize) -> Result<Vec<RegionEstimate>> {
@@ -290,6 +303,19 @@ mod tests {
                 strings: Default::default(),
             })),
         );
+        assert!(p.prefill_boundary().is_none());
+        let mut prefill = Profile {
+            min_rows: NonZeroUsize::new(2).unwrap(),
+            ..p
+        };
+        let fused = Node::new(NodeId(0), "OpaqueFusion", vec![Some(x)], vec![y]);
+        let keep = prefill.prefill_boundary().unwrap();
+        assert!(keep(&g, g.node(id), &fused));
+        assert!(!keep(&g, g.node(id), g.node(id)));
+        prefill.max_program_bytes = 1;
+        assert!(!prefill.prefill_boundary().unwrap()(&g, g.node(id), &fused));
+        prefill.linear_prefill = false;
+        assert!(prefill.prefill_boundary().is_none());
         let mut peer = PackedTarget {
             provider: Arc::new(nxrt_ep_cpu::CpuExecutionProvider::new().unwrap()),
             host_gb_s: 40.,
