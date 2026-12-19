@@ -1336,6 +1336,15 @@ The shared residency budget counts the bank and its setup cost once.
 Decode savings retain their original per-step estimate. This pricing
 applies both to full prefill and to individual prefix cuts.
 
+Set `prune_calibration=True` in the search to stop an individual
+guard trial once a mandatory arrival has an irrecoverable latency or
+decode-rate violation. A single peak miss suffices. Median limits need
+more than half the configured rounds over budget. A majority of rounds
+on all schedules can also establish that a length cannot beat its whole
+reference by the requested margin. Remaining lengths still run, including
+those needed for combination search. Whole references and independent
+replay always complete their measurement rounds.
+
 To search widths for a weighted guard, set `ane_tile_search_max` on
 the guarded model to a multiple of 32 such as 480. Omit
 `ane_tile_candidates` and `split_probes`. The EP proposes widths

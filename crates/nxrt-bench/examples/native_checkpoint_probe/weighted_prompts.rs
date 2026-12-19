@@ -318,7 +318,19 @@ impl Mix {
                 &mut sample.reference,
                 case,
                 SetupBasis::for_placement(placement, self.whole_setup_ms),
-                Calibration::Full,
+                if guard
+                    && !validating
+                    && config
+                        .drift_search
+                        .as_ref()
+                        .is_some_and(|s| s.prune_calibration)
+                {
+                    Calibration::Guard {
+                        ceiling: sample.whole_ms.map(|ms| pipeline_ceiling(ms, margin)),
+                    }
+                } else {
+                    Calibration::Full
+                },
             );
             let (score, charge) = match result {
                 Err(e)
