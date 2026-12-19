@@ -2494,9 +2494,7 @@ fn decode_shaped_residual_graph() -> Graph {
     graph
 }
 
-fn view_shaped_activation_graph() -> Graph {
-    use nxrt_ir::{TensorData, WeightRef};
-
+fn reshaped_activation() -> (Graph, ValueId, ValueId, ValueId) {
     let mut graph = Graph::new();
     graph.set_opset_import(String::new(), 17);
     let x = graph.create_named_value("x", DataType::Float32, static_shape([4]));
@@ -2505,18 +2503,7 @@ fn view_shaped_activation_graph() -> Graph {
     let owned = graph.create_named_value("owned", DataType::Float32, static_shape([4]));
     graph.insert_node(Node::new(NodeId(0), "Relu", vec![Some(x)], vec![owned]));
 
-    let shape = graph.create_named_value("shape", DataType::Int64, static_shape([2]));
-    graph.set_initializer(
-        shape,
-        WeightRef::Inline(
-            TensorData::from_raw(
-                DataType::Int64,
-                vec![2],
-                [2i64, 2].into_iter().flat_map(i64::to_le_bytes).collect(),
-            )
-            .into(),
-        ),
-    );
+    let shape = int64_initializer(&mut graph, "shape", vec![2], &[2, 2]);
     let view = graph.create_named_value("view", DataType::Float32, static_shape([2, 2]));
     graph.insert_node(Node::new(
         NodeId(1),
@@ -2525,6 +2512,82 @@ fn view_shaped_activation_graph() -> Graph {
         vec![view],
     ));
 
+    (graph, owned, shape, view)
+}
+
+#[test]
+fn compute_in_place_requires_the_last_full_streaming_view() {
+    for (streaming, expose_root, sibling, expected) in [
+        (true, false, false, 1),
+        (false, false, false, 0),
+        (true, true, false, 0),
+        (true, false, true, 0),
+    ] {
+        let (mut graph, owned, shape, view) = reshaped_activation();
+        if expose_root {
+            graph.add_output(owned);
+        }
+        if sibling {
+            let other = graph.create_named_value("other", DataType::Float32, static_shape([2, 2]));
+            graph.insert_node(Node::new(
+                NodeId(2),
+                "Reshape",
+                vec![Some(owned), Some(shape)],
+                vec![other],
+            ));
+            graph.add_output(other);
+        }
+        let out = graph.create_named_value("out", DataType::Float32, static_shape([2, 2]));
+        graph.insert_node(Node::new(NodeId(3), "Tanh", vec![Some(view)], vec![out]));
+        graph.add_output(out);
+        let mut reference = build_main_exec(graph.clone());
+        reference.compute_in_place_enabled = false;
+        let mut exec = build_main_exec(graph);
+        exec.set_release_dead_values(streaming);
+        for step in 1..=3 {
+            let x = Tensor::from_f32(&[4], &[-1.0, 0.25, 0.5, step as f32]).unwrap();
+            let inputs = [("x", &x)];
+            let want = reference.run(&inputs).unwrap();
+            let got = exec.run(&inputs).unwrap();
+            assert_eq!(got.len(), want.len());
+            for (a, b) in got.iter().zip(&want) {
+                assert_eq!(a.as_bytes(), b.as_bytes());
+            }
+            assert_eq!(
+                exec.compute_in_place_alias_count,
+                step * expected,
+                "streaming={streaming} expose_root={expose_root} sibling={sibling}"
+            );
+            assert!(exec.streaming_view_refcounts.is_empty());
+            assert!(exec.streaming_dead_view_roots.is_empty());
+        }
+    }
+}
+
+#[test]
+fn compute_in_place_rejects_a_contiguous_prefix_of_a_streaming_root() {
+    let (mut graph, _, _, view) = reshaped_activation();
+    let start = int64_initializer(&mut graph, "start", vec![1], &[0]);
+    let end = int64_initializer(&mut graph, "end", vec![1], &[1]);
+    let prefix = graph.create_value(DataType::Float32, static_shape([1, 2]));
+    graph.insert_node(Node::new(
+        NodeId(2),
+        "Slice",
+        vec![Some(view), Some(start), Some(end)],
+        vec![prefix],
+    ));
+    let out = graph.create_named_value("out", DataType::Float32, static_shape([1, 2]));
+    graph.insert_node(Node::new(NodeId(3), "Tanh", vec![Some(prefix)], vec![out]));
+    graph.add_output(out);
+    let mut exec = build_main_exec(graph);
+    exec.set_release_dead_values(true);
+    let x = Tensor::from_f32(&[4], &[-1.0, 0.0, 1.0, 2.0]).unwrap();
+    assert_eq!(exec.run(&[("x", &x)]).unwrap()[0].to_vec_f32(), [0.0, 0.0]);
+    assert_eq!(exec.compute_in_place_alias_count, 0);
+}
+
+fn view_shaped_activation_graph() -> Graph {
+    let (mut graph, owned, shape, view) = reshaped_activation();
     let live_use = graph.create_named_value("live_use", DataType::Float32, static_shape([4]));
     graph.insert_node(Node::new(
         NodeId(2),
