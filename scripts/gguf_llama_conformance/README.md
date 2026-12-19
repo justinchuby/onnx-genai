@@ -9,8 +9,8 @@ the last prompt ID again, even if the engines predict different IDs.
 Build the existing Native probe and the llama.cpp adapter from the repository root:
 
 ```sh
-cargo build --locked -p nxrt-engine --no-default-features \
-  --features native-backend --example native_checkpoint_probe
+cargo build --locked -p nxrt-bench --no-default-features \
+  --features checkpoint --example native_checkpoint_probe
 
 git clone https://github.com/ggml-org/llama.cpp.git /path/to/llama.cpp
 git -C /path/to/llama.cpp checkout --detach 2d4f84836c8c1d1722496b9eb3d5d99dd1ed1ba5
@@ -98,8 +98,8 @@ the reference with `-DLLAMA_PROBE_METAL=ON`, and use a machine on which both
 runtimes can load the complete checkpoint and access the Metal device.
 
 ```sh
-cargo build --locked --release -p nxrt-engine --no-default-features \
-  --features native-backend --example native_checkpoint_probe
+cargo build --locked --release -p nxrt-bench --no-default-features \
+  --features checkpoint --example native_checkpoint_probe
 cmake -S scripts/gguf_llama_conformance -B /path/to/metal-llama-probe \
   -DLLAMA_CPP_SOURCE=/path/to/llama.cpp -DCMAKE_BUILD_TYPE=Release -DLLAMA_PROBE_METAL=ON
 cmake --build /path/to/metal-llama-probe --target llama_checkpoint_probe

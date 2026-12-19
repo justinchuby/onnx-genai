@@ -4,6 +4,7 @@ Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separatio
 
 ## Owns
 - Continuous batching, request admission, priority/preemption, byte-budgeting, and memory-pressure policy decisions.
+- Fleet admission and bounded placement search over caller-supplied costs and boundaries.
 
 ## Does not own
 - Model execution, tensor/EP kernels, KV backing I/O, or HTTP/SSE transport.

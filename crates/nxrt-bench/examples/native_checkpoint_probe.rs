@@ -196,8 +196,7 @@ enum AneMode {
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-#[path = "../src/apple/provider.rs"]
-mod apple;
+use nxrt_apple_placement::provider as apple;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 #[path = "native_checkpoint_probe/pipeline.rs"]
 mod pipeline;

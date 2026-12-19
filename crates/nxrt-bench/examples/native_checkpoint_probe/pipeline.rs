@@ -143,7 +143,7 @@ fn suffix(
 struct Candidate {
     choice: Choice,
     #[cfg(feature = "ane")]
-    plan: Option<nxrt_engine::apple::fleet::FleetPlan>,
+    plan: Option<nxrt_apple_placement::fleet::FleetPlan>,
 }
 
 fn prefix(
@@ -665,7 +665,7 @@ pub fn run(path: &Path) -> Result<()> {
         let Some(result) = result else { continue };
         #[cfg(feature = "ane")]
         if let Some(mut plan) = result.plan {
-            let replay = |plan: &nxrt_engine::apple::fleet::FleetPlan| -> Result<_> {
+            let replay = |plan: &nxrt_apple_placement::fleet::FleetPlan| -> Result<_> {
                 let mut target = settings(&config);
                 plan.configure(&plan.models[0].id, &config.path, &mut target)?;
                 let (measured, pairs) = replicas(&config, &reference, target, cut)?;
@@ -720,8 +720,8 @@ fn assignment(
     id: &str,
     prefix: Option<(NonZeroUsize, Vec<nxrt_ep_ane::prefill::RegionEstimate>)>,
     concurrent: bool,
-) -> Result<nxrt_engine::apple::fleet::FleetPlan> {
-    use nxrt_engine::apple::fleet::{Assignment, FleetPlan, Regions, Route};
+) -> Result<nxrt_apple_placement::fleet::FleetPlan> {
+    use nxrt_apple_placement::fleet::{Assignment, FleetPlan, Regions, Route};
     let profile = apple::profile(true);
     let mut bytes = 0u64;
     let split = prefix.is_some();

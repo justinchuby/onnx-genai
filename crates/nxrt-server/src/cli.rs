@@ -624,7 +624,7 @@ fn server_config_from_args(args: &ServeArgs) -> anyhow::Result<ServerConfig> {
                 use anyhow::Context;
                 let file = std::fs::File::open(path)
                     .with_context(|| format!("open --apple-plan {}", path.display()))?;
-                let plan: nxrt_engine::apple::fleet::FleetPlan =
+                let plan: nxrt_apple_placement::fleet::FleetPlan =
                     serde_json::from_reader(std::io::BufReader::new(file)).with_context(|| {
                         format!(
                             "parse --apple-plan {}. Supply only the final validated JSON object",

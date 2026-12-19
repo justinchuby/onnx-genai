@@ -1,8 +1,8 @@
 //! Reapply a validated multi-model assignment without spending the global
 //! weight budget a second time on each model's independent local ranking.
 use super::ApplePlacement;
-use crate::{EngineConfig, NativeDecodeDevice, NativePluginHostResources};
 use anyhow::{Context, Result, ensure};
+use nxrt_engine::{EngineConfig, NativeDecodeDevice, NativePluginHostResources};
 use nxrt_ep_ane::prefill::RegionEstimate;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -22,7 +22,7 @@ pub struct FleetPlan {
     pub models: Vec<Assignment>,
     /// Fresh counters shared only by owners of this loaded plan.
     #[serde(skip)]
-    pub load: Arc<crate::native_decode::PrefillLoad>,
+    pub load: Arc<nxrt_engine::native_decode::PrefillLoad>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -351,7 +351,7 @@ impl FleetPlan {
             .iter()
             .any(|m| matches!(m.route, Route::Adaptive { .. } | Route::DecodeGuard { .. }))
         {
-            config.prefill_load = Some(Arc::new(crate::native_decode::PrefillParticipant {
+            config.prefill_load = Some(Arc::new(nxrt_engine::native_decode::PrefillParticipant {
                 model: m.id.clone(),
                 peer_wait_us: self.models.iter().find_map(|entry| match entry.route {
                     Route::DecodeGuard { peer_wait_us, .. } => peer_wait_us,
@@ -368,10 +368,12 @@ impl FleetPlan {
                     _ => vec![],
                 },
                 estimate: match &m.route {
-                    Route::Adaptive { host_ns, .. } => Some(crate::native_decode::PrefillCost {
-                        rows: m.prompt_rows,
-                        ns: *host_ns,
-                    }),
+                    Route::Adaptive { host_ns, .. } => {
+                        Some(nxrt_engine::native_decode::PrefillCost {
+                            rows: m.prompt_rows,
+                            ns: *host_ns,
+                        })
+                    }
                     _ => None,
                 },
             }));
@@ -402,10 +404,10 @@ impl FleetPlan {
                         .context("missing shorter prefix lengths. Recalibrate the plan")?;
                     alternate = Some((branch, other));
                 }
-                let mut pipeline = crate::engine::FixedPipeline::new(*cut, primary, false);
+                let mut pipeline = nxrt_engine::engine::FixedPipeline::new(*cut, primary, false);
                 pipeline.prefill_only = true;
                 if let Some((branch, other)) = alternate {
-                    pipeline.set_shorter_prefix(branch.rows.clone(), branch.cut, other)?;
+                    pipeline.add_prefill_route(&branch.rows, branch.cut, other)?;
                 }
                 config.fixed_pipeline = Some(pipeline);
                 "guarded_pipeline"
@@ -415,7 +417,7 @@ impl FleetPlan {
                 regions,
                 prefill_only,
             } => {
-                let mut pipeline = crate::engine::FixedPipeline::new(
+                let mut pipeline = nxrt_engine::engine::FixedPipeline::new(
                     *cut,
                     policy(regions, !prefill_only, false),
                     false,
@@ -441,7 +443,7 @@ impl FleetPlan {
             | Route::Adaptive { regions, .. }
             | Route::DecodeGuard { regions, .. } => {
                 let adaptive = matches!(m.route, Route::Adaptive { .. });
-                config.host_prefill = Some(crate::native_decode::HostPrefill {
+                config.host_prefill = Some(nxrt_engine::native_decode::HostPrefill {
                     placement: policy(regions, false, false),
                     calibrate: adaptive,
                     min_tokens: NonZeroUsize::new(2).unwrap(),
@@ -552,16 +554,18 @@ mod tests {
             ane_weight_bytes: 10,
             models: vec![assignment("local")],
         };
-        let mut base = EngineConfig::default();
-        base.native_device = Some(NativeDecodeDevice::Plugin {
-            library: "trusted".into(),
-            registration_name: None,
-            session_options: Default::default(),
-            provider_name: "ml_drift:metal".into(),
-            require_full_graph: true,
-            dimension_overrides: vec![],
-            plugin_host_resources: Some(NativePluginHostResources::MappedWeights),
-        });
+        let mut base = EngineConfig {
+            native_device: Some(NativeDecodeDevice::Plugin {
+                library: "trusted".into(),
+                registration_name: None,
+                session_options: Default::default(),
+                provider_name: "ml_drift:metal".into(),
+                require_full_graph: true,
+                dimension_overrides: vec![],
+                plugin_host_resources: Some(NativePluginHostResources::MappedWeights),
+            }),
+            ..EngineConfig::default()
+        };
         plan.check_identity("local", Some([1; 32]))?;
         assert!(plan.check_identity("local", Some([2; 32])).is_err());
         assert!(plan.check_identity("local", None).is_err());

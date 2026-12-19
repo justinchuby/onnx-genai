@@ -7,7 +7,19 @@ license.workspace = true
 repository.workspace = true
 publish = false
 
+[[example]]
+name = "native_checkpoint_probe"
+required-features = ["checkpoint"]
+
 [features]
+checkpoint = [
+    "nxrt-engine/native-backend", "dep:nxrt-session", "dep:nxrt-ir",
+    "dep:nxrt-ep-api", "dep:nxrt-ep-qnn", "dep:nxrt-ep-ane",
+    "dep:nxrt-apple-placement", "dep:nxrt-scheduler", "dep:nxrt-memory-governor",
+    "dep:libc", "dep:serde", "dep:thiserror",
+]
+ane = ["checkpoint"]
+staged-kv-tail-test-probe = ["checkpoint", "nxrt-engine/staged-kv-tail-test-probe"]
 default = ["cuda-13000"]
 bench-ort = ["dep:nxrt-ort"]
 bench-native = [
@@ -74,7 +86,19 @@ cuda-13000 = [
     "cudarc?/cuda-13000",
 ]
 
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
+nxrt-apple-placement = { path = "../nxrt-apple-placement", optional = true }
+nxrt-ep-ane = { path = "../nxrt-ep-ane", optional = true }
+nxrt-memory-governor = { workspace = true, optional = true }
+nxrt-scheduler = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
+thiserror = { workspace = true, optional = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = { version = "0.2", optional = true }
+
 [dependencies]
+nxrt-ep-qnn = { workspace = true, optional = true }
 nxrt-model-io = { workspace = true }
 nxrt-hostmon = { workspace = true, optional = true }
 anyhow = { workspace = true }

@@ -9,7 +9,7 @@ keywords = ["onnx", "llm", "inference", "server"]
 categories = ["web-programming::http-server", "science"]
 
 [features]
-ane = ["native-backend", "nxrt-engine/ane"]
+ane = ["native-backend", "dep:nxrt-apple-placement"]
 # Test-only provider-return/selection gate; no HTTP or CLI surface.
 workflow-test-support = ["nxrt-engine/workflow-test-support"]
 default = ["metrics", "cuda-13000", "native-backend"]
@@ -74,6 +74,9 @@ subtle = "2.6"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 toml = { version = "0.8", default-features = false, features = ["parse"] }
 image = { workspace = true, features = ["png", "jpeg"] }
+
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
+nxrt-apple-placement = { path = "../nxrt-apple-placement", version = "=0.1.0-dev.8", optional = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
