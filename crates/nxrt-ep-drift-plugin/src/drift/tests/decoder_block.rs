@@ -4939,7 +4939,12 @@ fn metal_v5_whole_graph_q8_short_and_multirow_projection() -> anyhow::Result<()>
 #[test]
 #[ignore = "requires a built Drift v5 Metal backend"]
 fn metal_v5_whole_graph_q8_swiglu_and_scalar_gate() -> anyhow::Result<()> {
-    check_packed_swiglu([nxrt_ir::dequantize_packed::Format::Q8_0; 2], 512, 12)
+    check_packed_swiglu(
+        [nxrt_ir::dequantize_packed::Format::Q8_0; 2],
+        512,
+        12,
+        Some(metal_device()?),
+    )
 }
 
 #[test]
@@ -4948,19 +4953,29 @@ fn metal_v5_whole_graph_q4_0_swiglu_and_scalar_gate() -> anyhow::Result<()> {
     // Eleven blocks exercise half-aligned rows. Eighteen columns leave a tail
     // slice while keeping the full input word aligned.
     use nxrt_ir::dequantize_packed::Format::{Q4_0, Q8_0};
-    check_packed_swiglu([Q4_0; 2], 352, 18)?;
+    check_packed_swiglu([Q4_0; 2], 352, 18, Some(metal_device()?))?;
     // A mismatched pair must remain two independent projections.
-    check_packed_swiglu([Q4_0, Q8_0], 352, 18)
+    check_packed_swiglu([Q4_0, Q8_0], 352, 18, Some(metal_device()?))
+}
+
+#[test]
+fn q8_fuses_swiglu_and_scalar_gate() -> anyhow::Result<()> {
+    check_packed_swiglu([nxrt_ir::dequantize_packed::Format::Q8_0; 2], 512, 12, None)
+}
+
+#[test]
+fn q4_0_fuses_swiglu_with_tail_columns() -> anyhow::Result<()> {
+    check_packed_swiglu([nxrt_ir::dequantize_packed::Format::Q4_0; 2], 352, 18, None)
 }
 
 fn check_packed_swiglu(
     [format, up_format]: [nxrt_ir::dequantize_packed::Format; 2],
     depth: usize,
     hidden: usize,
+    device: Option<Device>,
 ) -> anyhow::Result<()> {
     use nxrt_ir::{Attribute, DataType, Node, NodeId, static_shape};
 
-    let device = metal_device()?;
     use nxrt_ir::dequantize_packed::Format;
     let out_cols = 10usize;
     let make_packed = |codec: Format, cols: usize, seed: usize| {
@@ -5030,6 +5045,42 @@ fn check_packed_swiglu(
         vec![Some(sw), Some(mu)],
         vec![y],
     ));
+
+    // Scalar gates fuse only for Q8. Q4 must keep the standalone product.
+    let mut g_gate = ir();
+    g_gate.set_opset_import(String::new(), 29);
+    let x2 = g_gate.create_value(DataType::Float32, static_shape([1, 1, depth]));
+    let wd = g_gate.create_value(DataType::Uint8, static_shape([p_down.len()]));
+    let sc = g_gate.create_value(DataType::Float32, static_shape([1, 1, 1]));
+    let dd = g_gate.create_value(DataType::Float32, static_shape([out_cols, depth]));
+    let td = g_gate.create_value(DataType::Float32, static_shape([depth, out_cols]));
+    let md = g_gate.create_value(DataType::Float32, static_shape([1, 1, out_cols]));
+    let y2 = g_gate.create_value(DataType::Float32, static_shape([1, 1, out_cols]));
+    for id in [x2, wd, sc] {
+        g_gate.add_input(id);
+    }
+    g_gate.add_output(y2);
+    add_deq(&mut g_gate, 0, wd, dd, out_cols, format);
+    g_gate.insert_node(Node::new(NodeId(1), "Transpose", vec![Some(dd)], vec![td]));
+    g_gate.insert_node(Node::new(
+        NodeId(2),
+        "MatMul",
+        vec![Some(x2), Some(td)],
+        vec![md],
+    ));
+    g_gate.insert_node(Node::new(
+        NodeId(3),
+        "Mul",
+        vec![Some(md), Some(sc)],
+        vec![y2],
+    ));
+    let Some(device) = device else {
+        super::assert_single_shader(&g_swiglu)?;
+        if format == Format::Q8_0 {
+            super::assert_single_shader(&g_gate)?;
+        }
+        return Ok(());
+    };
     let exec_swiglu = crate::drift::graph::compile(&device, &g_swiglu)?;
     let input: Vec<f32> = (0..depth)
         .map(|i| ((i * 11 % 23) as f32 - 11.0) / 64.0)
@@ -5069,34 +5120,6 @@ fn check_packed_swiglu(
         "{format:?}/{up_format:?} SwiGLU pair mismatch"
     );
 
-    // Scalar gates fuse only for Q8. Q4 must keep the standalone product.
-    let mut g_gate = ir();
-    g_gate.set_opset_import(String::new(), 29);
-    let x2 = g_gate.create_value(DataType::Float32, static_shape([1, 1, depth]));
-    let wd = g_gate.create_value(DataType::Uint8, static_shape([p_down.len()]));
-    let sc = g_gate.create_value(DataType::Float32, static_shape([1, 1, 1]));
-    let dd = g_gate.create_value(DataType::Float32, static_shape([out_cols, depth]));
-    let td = g_gate.create_value(DataType::Float32, static_shape([depth, out_cols]));
-    let md = g_gate.create_value(DataType::Float32, static_shape([1, 1, out_cols]));
-    let y2 = g_gate.create_value(DataType::Float32, static_shape([1, 1, out_cols]));
-    for id in [x2, wd, sc] {
-        g_gate.add_input(id);
-    }
-    g_gate.add_output(y2);
-    add_deq(&mut g_gate, 0, wd, dd, out_cols, format);
-    g_gate.insert_node(Node::new(NodeId(1), "Transpose", vec![Some(dd)], vec![td]));
-    g_gate.insert_node(Node::new(
-        NodeId(2),
-        "MatMul",
-        vec![Some(x2), Some(td)],
-        vec![md],
-    ));
-    g_gate.insert_node(Node::new(
-        NodeId(3),
-        "Mul",
-        vec![Some(md), Some(sc)],
-        vec![y2],
-    ));
     let exec_gate = crate::drift::graph::compile(&device, &g_gate)?;
     let mut wd_buf = device.allocate(p_down.len(), true)?;
     wd_buf.host_bytes()?.copy_from_slice(&p_down);
