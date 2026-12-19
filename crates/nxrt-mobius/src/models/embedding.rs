@@ -234,34 +234,35 @@ impl EmbeddingAssembler {
             secondary_splice,
         })
     }
-}
-impl Module for EmbeddingAssembler {
-    type Inputs = EmbeddingInputs;
-    type Outputs = EmbeddingValues;
-    fn forward(&self, op: &mut OpBuilder<'_>, input: EmbeddingInputs) -> Result<EmbeddingValues> {
-        op.type_info(&input.token_ids)?;
-        op.type_info(&input.position_offset)?;
-        if let Some(span) = &input.span {
+    fn assemble(
+        &self,
+        op: &mut OpBuilder<'_>,
+        token_ids: Value,
+        span: Option<FeatureSpan>,
+        secondary_span: Option<FeatureSpan>,
+    ) -> Result<Value> {
+        op.type_info(&token_ids)?;
+        if let Some(span) = &span {
             op.type_info(&span.features)?;
             op.type_info(&span.insert_at)?;
             op.type_info(&span.iteration)?;
         }
-        if let Some(span) = &input.secondary_span {
+        if let Some(span) = &secondary_span {
             op.type_info(&span.features)?;
             op.type_info(&span.insert_at)?;
             op.type_info(&span.iteration)?;
         }
 
-        if self.splice.is_some() != input.span.is_some()
-            || self.secondary_splice.is_some() != input.secondary_span.is_some()
+        if self.splice.is_some() != span.is_some()
+            || self.secondary_splice.is_some() != secondary_span.is_some()
         {
             return Err(MobiusError::InvalidArgument(
                 "embedding module's feature span inputs disagree with its resolved assembly contract"
                     .into(),
             ));
         }
-        let embeddings = self.lookup.forward(op, input.token_ids)?;
-        let (embeddings, first_insert_and_rows) = match (&self.splice, input.span) {
+        let embeddings = self.lookup.forward(op, token_ids)?;
+        let (embeddings, first_insert_and_rows) = match (&self.splice, span) {
             (Some(splice), Some(span)) => {
                 let f_shape = op.shape(&span.features)?;
                 let f_rows = op.onnx(
@@ -295,7 +296,7 @@ impl Module for EmbeddingAssembler {
             (None, None) => (embeddings, None),
             _ => unreachable!("assembly contract checked"),
         };
-        let embeddings = match (&self.secondary_splice, input.secondary_span) {
+        let embeddings = match (&self.secondary_splice, secondary_span) {
             (Some(splice), Some(mut span)) => {
                 if let Some((first_at, first_rows)) = first_insert_and_rows {
                     // Both `insert_at` and `secondary_insert_at` are indexed against the original
@@ -321,6 +322,15 @@ impl Module for EmbeddingAssembler {
             (None, None) => embeddings,
             _ => unreachable!("assembly contract checked"),
         };
+        Ok(embeddings)
+    }
+}
+impl Module for EmbeddingAssembler {
+    type Inputs = EmbeddingInputs;
+    type Outputs = EmbeddingValues;
+    fn forward(&self, op: &mut OpBuilder<'_>, input: EmbeddingInputs) -> Result<EmbeddingValues> {
+        op.type_info(&input.position_offset)?;
+        let embeddings = self.assemble(op, input.token_ids, input.span, input.secondary_span)?;
         let positions = SequencePositions.forward(
             op,
             PositionInputs {
@@ -339,6 +349,36 @@ impl Module for EmbeddingAssembler {
 pub struct EmbeddingTask;
 impl EmbeddingTask {
     pub fn build(self, module: &EmbeddingAssembler, limits: Limits) -> Result<GraphArtifact> {
+        self.build_task(module, limits, false)
+    }
+
+    /// Bind one complete admitted prefill tape `[3,1,S]` and its rotary
+    /// continuation. Initialize `position_offset` to that continuation, not
+    /// the prefill's physical row count. The first step routes the tape as
+    /// supplied and leaves this cursor unchanged. Later steps advance the
+    /// same cursor across equal-axis text, while the decoder owns physical KV.
+    pub fn build_with_mrope_prefill(
+        self,
+        module: &EmbeddingAssembler,
+        limits: Limits,
+    ) -> Result<GraphArtifact> {
+        if !matches!(&module.splice, Some(splice) if splice.rows.is_none())
+            || module.secondary_splice.is_some()
+        {
+            return Err(MobiusError::InvalidArgument(
+                "MRoPE embedding preparation requires one complete dynamic prefill feature span"
+                    .into(),
+            ));
+        }
+        self.build_task(module, limits, true)
+    }
+
+    fn build_task(
+        self,
+        module: &EmbeddingAssembler,
+        limits: Limits,
+        mrope_prefill: bool,
+    ) -> Result<GraphArtifact> {
         let mut graph = GraphBuilder::new(limits);
         let tokens = graph.symbol("text_tokens")?;
         let ids = graph.input("token_ids", DataType::Int64, vec![1.into(), tokens])?;
@@ -371,20 +411,46 @@ impl EmbeddingTask {
                     vec![rows, hidden.into()],
                 )?,
                 insert_at: graph.input("secondary_insert_at", DataType::Int64, vec![1.into()])?,
-                iteration: iteration.expect("iteration declared"),
+                iteration: iteration.clone().expect("iteration declared"),
             })
         } else {
             None
         };
-        let outputs = module.forward(
-            &mut graph.ops(),
-            EmbeddingInputs {
-                token_ids: ids,
-                position_offset: offset,
-                span,
-                secondary_span,
-            },
-        )?;
+        let outputs = if mrope_prefill {
+            let rows = graph.symbol("prefill_rows")?;
+            let planned = graph.input(
+                "prefill_position_ids",
+                DataType::Int64,
+                vec![3.into(), 1.into(), rows],
+            )?;
+            let mut op = graph.ops();
+            let embeddings = module.assemble(&mut op, ids, span, secondary_span)?;
+            let PositionValues {
+                positions,
+                next_offset,
+            } = Self::mrope_prefill_positions(
+                &mut op,
+                &embeddings,
+                &offset,
+                &iteration.expect("dynamic prefill has an iteration input"),
+                &planned,
+            )?;
+            EmbeddingValues {
+                embeddings,
+                positions,
+                next_offset,
+            }
+        } else {
+            module.forward(
+                &mut graph.ops(),
+                EmbeddingInputs {
+                    token_ids: ids,
+                    position_offset: offset,
+                    span,
+                    secondary_span,
+                },
+            )?
+        };
         graph.output("inputs_embeds", &outputs.embeddings)?;
         graph.output("position_ids", &outputs.positions)?;
         let next_offset = graph.ops().reshape_to(&outputs.next_offset, &[1])?;
@@ -392,6 +458,76 @@ impl EmbeddingTask {
         Ok(GraphArtifact {
             graph: graph.finish()?,
             source_bindings: vec![module.lookup.table.binding().clone()],
+        })
+    }
+
+    fn mrope_prefill_positions(
+        op: &mut OpBuilder<'_>,
+        embeddings: &Value,
+        offset: &Value,
+        iteration: &Value,
+        planned: &Value,
+    ) -> Result<PositionValues> {
+        let first = op.onnx("Equal", &[Input::Value(iteration), Input::I64(0)], &[])?;
+        let planned_end = op.onnx(
+            "Where",
+            &[
+                Input::Value(&first),
+                Input::Ints(&[i64::MAX]),
+                Input::Ints(&[0]),
+            ],
+            &[],
+        )?;
+        let prefill = op.onnx(
+            "Slice",
+            &[
+                Input::Value(planned),
+                Input::Ints(&[0]),
+                Input::Value(&planned_end),
+                Input::Ints(&[2]),
+            ],
+            &[],
+        )?;
+        let shape = op.shape(embeddings)?;
+        let length = op.onnx(
+            "Gather",
+            &[Input::Value(&shape), Input::Ints(&[1])],
+            &[("axis", Attribute::Int(0))],
+        )?;
+        let text_rows = op.onnx(
+            "Where",
+            &[
+                Input::Value(&first),
+                Input::Ints(&[0]),
+                Input::Value(&length),
+            ],
+            &[],
+        )?;
+        let text_rows = op.reshape_to(&text_rows, &[])?;
+        let next_offset = op.add(offset, &text_rows)?;
+        let text = op.onnx(
+            "Range",
+            &[
+                Input::Value(offset),
+                Input::Value(&next_offset),
+                Input::I64(1),
+            ],
+            &[],
+        )?;
+        let text = op.onnx(
+            "Unsqueeze",
+            &[Input::Value(&text), Input::Ints(&[0, 1])],
+            &[],
+        )?;
+        let text = op.onnx("Tile", &[Input::Value(&text), Input::Ints(&[3, 1, 1])], &[])?;
+        let positions = op.onnx(
+            "Concat",
+            &[Input::Value(&prefill), Input::Value(&text)],
+            &[("axis", Attribute::Int(2))],
+        )?;
+        Ok(PositionValues {
+            positions,
+            next_offset,
         })
     }
 }
