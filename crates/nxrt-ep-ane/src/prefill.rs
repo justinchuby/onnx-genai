@@ -185,7 +185,7 @@ impl Counters {
     }
 
     /// Logical F32 bytes copied between tensors and IOSurfaces. Excludes padding
-    /// and surface reads consumed directly by the fused residual addition.
+    /// and surface reads consumed directly by residual or bias addition.
     pub fn staged_bytes(&self) -> usize {
         self.staged_bytes.load(Ordering::Relaxed)
     }
@@ -630,21 +630,11 @@ impl Region {
                     )
                 })
                 .collect::<Result<_>>()?;
-            let binding = if outputs.len() > 1 {
-                Some(
-                    executable
-                        .bind(&[&input], &outputs.iter().collect::<Vec<_>>())
-                        .map_err(error)?,
-                )
-            } else {
-                None
-            };
             compiled.push(Program {
                 width,
                 executable,
                 input,
                 outputs,
-                binding,
             });
         }
         Ok(compiled)
@@ -833,7 +823,20 @@ struct Program {
     executable: ane::Executable,
     input: ane::TensorData,
     outputs: Box<[ane::TensorData]>,
-    binding: Option<ane::BoundExecution>,
+}
+
+impl Program {
+    fn run(&self) -> std::result::Result<(), ane::Error> {
+        // The bank lock covers input, evaluation and publication. Reuse the
+        // executable's synchronous request cache for every output arity.
+        let mut ports = [&self.outputs[0]; multi::MAX_BANKS];
+        for (port, output) in ports.iter_mut().zip(&self.outputs) {
+            *port = output;
+        }
+        self.executable
+            .run(&[&self.input], Some(&ports[..self.outputs.len()]), None)?;
+        Ok(())
+    }
 }
 // Address identity is valid only while all original owners are retained.
 // A provider has one tile policy, independent of executor shape-cache eviction.
@@ -1145,13 +1148,11 @@ impl Kernel for Projection {
                 |bank, width| {
                     let p = decode_program(bank, width)?;
                     let start = timing.map(|_| std::time::Instant::now());
-                    p.executable
-                        .run(&[&p.input], Some(&[&p.outputs[0]]), None)
-                        .map_err(|e| {
-                            error(format!(
-                                "SwiGLU decode width {width}: {e}. Retry without pairing"
-                            ))
-                        })?;
+                    p.run().map_err(|e| {
+                        error(format!(
+                            "SwiGLU decode width {width}: {e}. Retry without pairing"
+                        ))
+                    })?;
                     if let (Some(t), Some(start)) = (timing, start) {
                         t.run_ns
                             .fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -1218,17 +1219,14 @@ impl Kernel for Projection {
                 dst[values..].fill(0.);
             }
             let run_begin = timing.map(|_| std::time::Instant::now());
-            let _completed = match &p.binding {
-                Some(binding) => binding.submit().and_then(|submission| submission.wait()),
-                None => p.executable.run(&[&p.input], Some(&[&p.outputs[0]]), None),
-            }
-            .map_err(|e| {
+            p.run().map_err(|e| {
                 error(format!(
                     "ANE projection rows {start}..{}: {e}",
                     start + count
                 ))
             })?;
             let output_begin = timing.map(|_| std::time::Instant::now());
+            let mut staged_output = 0;
             for (i, ((y, &n), surface)) in
                 outputs.iter_mut().zip(widths).zip(&p.outputs).enumerate()
             {
@@ -1238,9 +1236,14 @@ impl Kernel for Projection {
                     && let Some(bias) = multi::bias(inputs, i)
                 {
                     multi::publish(y, start * n, valid, bias)?;
-                } else if let Some(skip) = skip {
+                    continue;
+                }
+                if let Some(skip) = skip {
                     residual::add(y, skip, Some((start * n, valid)))?;
-                } else if count == r.rows {
+                    continue;
+                }
+                staged_output += valid.len();
+                if count == r.rows {
                     host::write_dense_f32(y, valid)?;
                 } else {
                     let shape = [valid.len()];
@@ -1265,7 +1268,6 @@ impl Kernel for Projection {
                 t.calls.fetch_add(1, Ordering::Relaxed);
             }
             let staged_input = if normalization.is_none() { values } else { 0 };
-            let staged_output = if skip.is_none() { count * r.n } else { 0 };
             if staged_input + staged_output > 0 {
                 self.counters
                     .staged_bytes

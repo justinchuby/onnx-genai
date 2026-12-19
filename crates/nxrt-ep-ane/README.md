@@ -209,6 +209,12 @@ publishes valid rows in graph order, adding any declared F32 vector
 bias during the write. A missing bias leaves the following weight in
 its original slot. Explicit integer activation modes stay on the host.
 
+Each tile uses the synchronous executable request cache keyed by the bound
+IOSurface IDs. The program bank stays locked until all valid outputs have
+been published. Only outputs copied without arithmetic contribute to
+`ane_staged_bytes`. A group with a mixture of plain and biased outputs
+charges only the plain widths. The cost model still prices every output.
+
 The placement profile prices one input and the sum of output widths.
 The host can already reuse the activation across banks. To estimate
 `host_multi_gflops`, divide twice the product of rows, input width and
@@ -231,10 +237,11 @@ include all three types of region in the new build.
 | 1.5B | 379 | 56 → 84 | 235.79 | 194.42 |
 
 All 96 paired greedy predictions agreed. The smaller groups stayed on
-the host. For the larger model each extra group costs one F32 input
-and three F32 output transfers per tile. In this run the 379-row
-prefill staged about 145 MiB more across the 28 layers. Extra compilation
-and residency also matter for cold or memory-limited deployments.
+the host. For the larger model each extra group used one F32 input
+and three F32 output surfaces per tile. The 379-row prefill exposed
+about 145 MiB more across the 28 layers, including outputs read directly
+for bias addition. Extra compilation and residency also matter for cold
+or memory-limited deployments.
 
 ### Linear output layout
 
@@ -258,12 +265,13 @@ Output publication and F32 bias handling stay unchanged. A host fallback
 uses workspace for the normalized activation. Use `--ane-stage-input`
 to compare against a separate normalization and input copy.
 
-On the same M5 Ultra ABBA probe with 128-row tiles, the 1.5B run staged
-1,486,815,232 bytes across warmups and measured requests, down from
-2,124,021,760 bytes. Each 379-token prefill avoided one input copy of
+On the same M5 Ultra ABBA probe with 128-row tiles, the original
+counter reported 1,486,815,232 bytes for 1.5B across warmups and measured
+requests, down from 2,124,021,760 bytes. Both totals included surface
+reads for bias addition. Each 379-token prefill avoided one input copy of
 `379 × 28 × 1536 × 4` bytes across the layers. The 84- and 379-token
 prefill medians changed from 64.17 to 63.98 ms and 190.18 to 194.16 ms
-respectively. These measurements establish a 30% staging reduction.
+respectively. The input copy savings are independent of bias handling.
 Latency varied with tile size and run order. The 0.5B groups remained
 on the host. All 192 measured last-token logits vectors across both
 models matched the previous build byte for byte.
