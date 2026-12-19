@@ -13,7 +13,45 @@ pub struct RegionEstimate {
     pub decode_saved_us: f64,
 }
 
+impl Region {
+    fn from_graph(g: &Graph, node: &Node, rows: usize) -> Option<Self> {
+        let depth = usize::try_from(node.attr("K")?.as_int()?).ok()?;
+        let mut shapes = vec![vec![rows, depth]];
+        // Preserve optional bias positions in interleaved multi-projections.
+        for slot in &node.inputs()[1..] {
+            shapes.push(
+                slot.and_then(|id| {
+                    g.initializer(id).map(|w| w.dims().to_vec()).or_else(|| {
+                        g.value(id)
+                            .shape()
+                            .iter()
+                            .map(|dim| dim.as_static())
+                            .collect::<Option<Vec<_>>>()
+                    })
+                })
+                .unwrap_or_default(),
+            );
+        }
+
+        Region::parse(node, &shapes)
+    }
+}
+
 impl Profile {
+    /// A full tile amortizes dispatch over the most useful rows and
+    /// incurs no padding. If it loses, shorter tails cannot recover.
+    pub(super) fn can_accelerate_group(self, g: &Graph, node: &Node) -> bool {
+        let Some(rows) = self
+            .min_rows
+            .get()
+            .max(2)
+            .checked_next_multiple_of(self.tile_rows.get())
+        else {
+            return false;
+        };
+        Region::from_graph(g, node, rows).is_some_and(|r| self.select(&r))
+    }
+
     /// Estimate independent, immutable regions from the actual optimized graph.
     /// The request supplies the concrete row count for a single prefill.
     pub fn estimate_regions(self, g: &Graph, rows: NonZeroUsize) -> Result<Vec<RegionEstimate>> {
@@ -23,30 +61,7 @@ impl Profile {
             if !self.candidate(g, node) {
                 continue;
             }
-            let Some(depth) = node
-                .attr("K")
-                .and_then(Attribute::as_int)
-                .and_then(|v| usize::try_from(v).ok())
-            else {
-                continue;
-            };
-            let mut shapes = vec![vec![rows.get(), depth]];
-            // Preserve optional bias positions in interleaved multi-projections.
-            for slot in &node.inputs()[1..] {
-                shapes.push(
-                    slot.and_then(|id| {
-                        g.initializer(id).map(|w| w.dims().to_vec()).or_else(|| {
-                            g.value(id)
-                                .shape()
-                                .iter()
-                                .map(|dim| dim.as_static())
-                                .collect::<Option<Vec<_>>>()
-                        })
-                    })
-                    .unwrap_or_default(),
-                );
-            }
-            let Some(mut region) = Region::parse(node, &shapes) else {
+            let Some(mut region) = Region::from_graph(g, node, rows.get()) else {
                 continue;
             };
             let prefill_saved_us = self.savings_us(&region);

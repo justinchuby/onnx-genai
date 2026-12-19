@@ -241,6 +241,35 @@ fn require_u8_weight_slot(ctx: &InferenceContext, slot: usize) -> Result<(), Sha
     Ok(())
 }
 
+fn validate_projection_scale(
+    ctx: &InferenceContext,
+    dtype: DataType,
+    k: i64,
+    slot: usize,
+) -> Result<(), ShapeInferError> {
+    if ctx.node.inputs().len() != slot + 1
+        || ctx.node.inputs()[slot].is_none()
+        || ctx
+            .node
+            .attr("rms_epsilon")
+            .and_then(Attribute::as_float)
+            .is_none()
+        || dtype != DataType::Float32
+        || ctx.input_dtype(slot).is_some_and(|d| d != dtype)
+        || ctx
+            .input_shape(slot)
+            .is_some_and(|scale| scale.len() != 1 || scale[0].as_const().is_some_and(|v| v != k))
+    {
+        return Err(ShapeInferError::Invalid {
+            op: ctx.node.op_type.clone(),
+            detail: format!(
+                "expected F32 input, rms_epsilon and a rank-one F32 scale of width {k} at input {slot}"
+            ),
+        });
+    }
+    Ok(())
+}
+
 fn packed_quantized_multi_matmul(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
     let k = packed_positive_i64_attr(ctx, "K")?;
     let ns = ctx
@@ -283,6 +312,18 @@ fn packed_quantized_multi_matmul(ctx: &mut InferenceContext) -> Result<(), Shape
             op: ctx.node.op_type.clone(),
             detail: format!("activation K={actual_k} must equal attribute K={k}"),
         });
+    }
+    if ctx.node.op_type == "RmsNormalizedBlockQuantizedMultiMatMul" {
+        let count = ctx.node.inputs().len();
+        if !(2 * ns.len() + 1..=2 * ns.len() + 2).contains(&count) || ctx.num_outputs() != ns.len()
+        {
+            return Err(ShapeInferError::Invalid {
+                op: ctx.node.op_type.clone(),
+                detail: "expected a projection output for each bank and a trailing RMS scale input"
+                    .into(),
+            });
+        }
+        validate_projection_scale(ctx, dtype, k, count - 1)?;
     }
     let out_count = ns.len().min(ctx.num_outputs());
     for (idx, &width) in ns.iter().take(out_count).enumerate() {
@@ -344,26 +385,14 @@ fn packed_quantized_swiglu(ctx: &mut InferenceContext) -> Result<(), ShapeInferE
         });
     }
     *last = DimExpr::constant(n);
-    if ctx.node.op_type == "RmsNormalizedBlockQuantizedSwiGLUResidual"
-        && (!has_down
-            || k != n
-            || ctx.node.inputs().len() != 5
-            || ctx.node.inputs()[4].is_none()
-            || ctx
-                .node
-                .attr("rms_epsilon")
-                .and_then(Attribute::as_float)
-                .is_none()
-            || dtype != DataType::Float32
-            || ctx.input_dtype(4).is_some_and(|d| d != dtype)
-            || ctx.input_shape(4).is_some_and(|scale| {
-                scale.len() != 1 || scale[0].as_const().is_some_and(|v| v != k)
-            }))
-    {
-        return Err(ShapeInferError::Invalid {
-            op:ctx.node.op_type.clone(),
-            detail:"expected matching F32 residual width, down projection, rms_epsilon and a rank-one F32 scale".into(),
-        });
+    if ctx.node.op_type == "RmsNormalizedBlockQuantizedSwiGLUResidual" {
+        if !has_down || k != n {
+            return Err(ShapeInferError::Invalid {
+                op: ctx.node.op_type.clone(),
+                detail: "expected matching residual width and down projection".into(),
+            });
+        }
+        validate_projection_scale(ctx, dtype, k, 4)?;
     }
     if ctx.node.op_type == "BlockQuantizedSwiGLUResidual" {
         if !has_down {
@@ -1887,6 +1916,12 @@ pub fn register(reg: &mut InferenceRegistry) {
     reg.register(
         "pkg.nxrt._private",
         "BlockQuantizedMultiMatMul",
+        1,
+        packed_quantized_multi_matmul,
+    );
+    reg.register(
+        "pkg.nxrt._private",
+        "RmsNormalizedBlockQuantizedMultiMatMul",
         1,
         packed_quantized_multi_matmul,
     );

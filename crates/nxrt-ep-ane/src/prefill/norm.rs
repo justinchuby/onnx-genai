@@ -8,11 +8,17 @@ use ep::{
 use std::alloc::Layout;
 
 pub(super) const OP: &str = "RmsNormalizedBlockQuantizedSwiGLUResidual";
+pub(super) const MULTI: &str = "RmsNormalizedBlockQuantizedMultiMatMul";
 pub(super) const EPS: &str = "rms_epsilon";
 
 pub(super) fn fold(g: &Graph, n: &Node) -> Option<(Node, nxrt_ir::NodeId)> {
-    let [Some(y), _, _, _, Some(skip)] = n.inputs() else {
+    let Some(y) = n.inputs().first()? else {
         return None;
+    };
+    let skip = match n.op_type.as_str() {
+        residual::OP if n.inputs().len() == 5 => Some(n.inputs()[4]?),
+        multi::OP => None,
+        _ => return None,
     };
     let id = g.value(*y).producer()?;
     let norm = g.node(id);
@@ -21,7 +27,9 @@ pub(super) fn fold(g: &Graph, n: &Node) -> Option<(Node, nxrt_ir::NodeId)> {
     };
     let shape = g.value(*x).shape();
     let k = shape.last()?.as_static()?;
-    if x != skip
+    if skip.is_some_and(|id| id != *x || n.attr("N").and_then(Attribute::as_int) != Some(k as i64))
+        || g.value(*x).dtype() != DataType::Float32
+        || g.value(*y).dtype() != DataType::Float32
         || !norm.is_default_domain()
         || norm.op_type != "RMSNormalization"
         || !norm.overload.is_empty()
@@ -32,7 +40,6 @@ pub(super) fn fold(g: &Graph, n: &Node) -> Option<(Node, nxrt_ir::NodeId)> {
         || shape != g.value(*y).shape()
         || k == 0
         || n.attr("K")?.as_int()? != k as i64
-        || n.attr("N")?.as_int()? != k as i64
         || g.value(*scale).shape() != [nxrt_ir::Dim::Static(k)]
         || g.value(*scale).dtype() != DataType::Float32
         || !g.is_constant_initializer(*scale)
@@ -54,9 +61,14 @@ pub(super) fn fold(g: &Graph, n: &Node) -> Option<(Node, nxrt_ir::NodeId)> {
         None => 1e-5,
     };
     let mut fused = n.clone();
-    fused.op_type = OP.into();
     fused.set_input(0, Some(*x));
-    fused.set_input(4, Some(*scale));
+    if skip.is_some() {
+        fused.op_type = OP.into();
+        fused.set_input(4, Some(*scale));
+    } else {
+        fused.op_type = MULTI.into();
+        fused.extend_inputs([Some(*scale)]);
+    }
     fused
         .attributes
         .insert(EPS.into(), Attribute::Float(epsilon));
@@ -65,6 +77,7 @@ pub(super) fn fold(g: &Graph, n: &Node) -> Option<(Node, nxrt_ir::NodeId)> {
 
 pub(super) struct Norm {
     kernel: Box<dyn Kernel>,
+    residual: bool,
     width: usize,
     rows: usize,
 }
@@ -75,23 +88,22 @@ impl Norm {
         shapes: &[Vec<usize>],
         tile: Option<usize>,
     ) -> Result<Option<Self>> {
-        if n.op_type != OP {
+        if !matches!(n.op_type.as_str(), OP | MULTI) {
             return Ok(None);
         }
-        let ([x, _, _, _, scale], [Some(input), _, _, _, Some(weight)]) = (shapes, n.inputs())
-        else {
+        let ([x, .., scale], [Some(input), .., Some(weight)]) = (shapes, n.inputs()) else {
             return Err(error(
-                "normalized SwiGLU requires an activation, three banks and a scale",
+                "normalized projection requires an activation, banks and a scale",
             ));
         };
         let Some((&width, prefix)) = x.split_last() else {
-            return Err(error("normalized SwiGLU requires a final axis"));
+            return Err(error("normalized projection requires a final axis"));
         };
         let total = nxrt_ir::checked_numel(prefix)
-            .ok_or_else(|| error("normalized SwiGLU row count overflow"))?;
+            .ok_or_else(|| error("normalized projection row count overflow"))?;
         if scale.as_slice() != [width] || width == 0 || total == 0 || width > i64::MAX as usize {
             return Err(error(format!(
-                "normalized SwiGLU requires nonempty rows and scale [{width}], got {x:?} and {scale:?}"
+                "normalized projection requires nonempty rows and scale [{width}], got {x:?} and {scale:?}"
             )));
         }
         // Keep normalization local while holding the surface lock. Bound
@@ -106,17 +118,18 @@ impl Norm {
             n.id(),
             "RMSNormalization",
             vec![Some(*input), Some(*weight)],
-            n.output_values().collect(),
+            n.output_values().take(1).collect(),
         );
         let epsilon = n
             .attr(EPS)
             .and_then(Attribute::as_float)
-            .ok_or_else(|| error("normalized SwiGLU requires rms_epsilon"))?;
+            .ok_or_else(|| error("normalized projection requires rms_epsilon"))?;
         rms.attributes
             .insert("epsilon".into(), Attribute::Float(epsilon));
         let kernel = host.get_kernel(&rms, &[vec![rows, width], vec![width]], 23)?;
         Ok(Some(Self {
             kernel,
+            residual: n.op_type == OP,
             width,
             rows,
         }))
@@ -172,7 +185,7 @@ impl Norm {
             || scale.dtype != DataType::Float32
         {
             return Err(error(
-                "invalid normalized SwiGLU tile. Check the F32 activation width and scale",
+                "invalid normalized projection tile. Check the F32 activation width and scale",
             ));
         }
         let shape = [src.len() / k, k];
@@ -199,22 +212,20 @@ impl Norm {
         outputs: &[OutputMetadata<'_>],
     ) -> Result<WorkspaceLayout<2>> {
         let a = self.requirement()?;
+        let (_, args) = inputs
+            .split_last()
+            .ok_or_else(|| error("missing normalization scale"))?;
         let b = projection
-            .workspace_requirement(
-                inputs
-                    .get(..4)
-                    .ok_or_else(|| error("missing host SwiGLU inputs"))?,
-                outputs,
-            )?
+            .workspace_requirement(args, outputs)?
             .require_ready()?;
         let bytes = usize::try_from(a.capacity.preferred().max(b.capacity.preferred()))
-            .map_err(|_| error("host SwiGLU scratch overflow"))?;
+            .map_err(|_| error("host projection scratch overflow"))?;
         let scratch =
             Layout::from_size_align(bytes, a.alignment.max(b.alignment)).map_err(error)?;
         let count = self
             .rows
             .checked_mul(self.width)
-            .ok_or_else(|| error("host SwiGLU activation size overflow"))?;
+            .ok_or_else(|| error("host projection activation size overflow"))?;
         WorkspaceLayout::new([Layout::array::<f32>(count).map_err(error)?, scratch])
     }
     pub(super) fn host_workspace(
@@ -237,38 +248,62 @@ impl Norm {
         outputs: &mut [TensorMut],
         ctx: KernelExecutionContext<'_>,
     ) -> Result<()> {
-        let ([x, gate, up, down, scale], [out]) = (inputs, outputs) else {
+        // The packed multi-matmul schema admits at most eight banks, each
+        // with an optional bias. Keep view descriptors on the stack.
+        const BANKS: usize = multi::MAX_BANKS;
+        const PORTS: usize = 1 + 2 * BANKS;
+        let Some((scale, args @ [x, ..])) = inputs.split_last() else {
             return Err(error(
-                "normalized host SwiGLU expects five inputs and one output",
+                "normalized host projection requires activation and scale",
             ));
         };
-        let skip = residual::skip(x, out)?;
-        let meta = std::array::from_fn::<_, 5, _>(|i| {
-            TensorMetadata::new(inputs[i].dtype, inputs[i].shape, true)
-        });
-        let [tmp, scratch] = self
-            .layout(projection, &meta, &[OutputMetadata::from_view(out)])?
-            .bind(ctx.workspace())?;
-        if std::mem::size_of_val(skip) != tmp.bytes() || x.shape.last() != Some(&self.width) {
+        let valid = if self.residual {
+            args.len() == 4 && outputs.len() == 1
+        } else {
+            multi::supports_arity(args.len(), outputs.len())
+        };
+        if !valid {
             return Err(error(
-                "normalized host SwiGLU input differs from its prepared shape",
+                "invalid normalized projection arity; check weight and bias slots",
             ));
         }
-        let child = ctx.for_workspace(Some(scratch));
-        self.run(skip, *scale, tmp.ptr(), ctx.for_workspace(Some(scratch)))?;
-        let normalized = TensorView::new(
+        let src = if self.residual {
+            residual::skip(x, &outputs[0])?
+        } else {
+            host::contiguous_f32_slice(x)?
+        };
+        let mut meta = [TensorMetadata::new(DataType::Float32, &[], false); PORTS + 1];
+        for (slot, v) in meta.iter_mut().zip(inputs) {
+            *slot = TensorMetadata::new(v.dtype, v.shape, !v.is_absent());
+        }
+        let mut out = [const { OutputMetadata::Absent }; BANKS];
+        for (slot, v) in out.iter_mut().zip(outputs.iter()) {
+            *slot = OutputMetadata::from_view(v);
+        }
+        let [tmp, scratch] = self
+            .layout(projection, &meta[..inputs.len()], &out[..outputs.len()])?
+            .bind(ctx.workspace())?;
+        if std::mem::size_of_val(src) != tmp.bytes() || x.shape.last() != Some(&self.width) {
+            return Err(error(
+                "normalized host projection input differs from its prepared shape",
+            ));
+        }
+        self.run(src, *scale, tmp.ptr(), ctx.for_workspace(Some(scratch)))?;
+        let mut views = [*x; PORTS];
+        let views = &mut views[..args.len()];
+        views.copy_from_slice(args);
+        views[0] = TensorView::new(
             ep::DevicePtr(tmp.ptr().0),
             DataType::Float32,
             x.shape,
             x.strides,
             DeviceId::cpu(),
         );
-        projection.execute_in_context(
-            &[normalized, *gate, *up, *down],
-            std::slice::from_mut(out),
-            child,
-        )?;
-        residual::add(out, skip, None)
+        projection.execute_in_context(views, outputs, ctx.for_workspace(Some(scratch)))?;
+        if self.residual {
+            residual::add(&mut outputs[0], src, None)?;
+        }
+        Ok(())
     }
 }
 

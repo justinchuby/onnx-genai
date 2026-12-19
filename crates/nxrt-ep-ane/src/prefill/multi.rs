@@ -2,6 +2,7 @@
 //! request owns one surface per output. Bias stays in F32 at publication.
 use super::*;
 
+pub(super) const MAX_BANKS: usize = 8;
 pub(super) const OP: &str = "BlockQuantizedMultiMatMul";
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -15,6 +16,7 @@ pub(super) fn candidate(g: &Graph, n: &Node) -> bool {
     let count = n.outputs().len();
     n.domain() == nxrt_ir::RUNTIME_DOMAIN
         && n.op_type == OP
+        && n.overload.is_empty()
         && g.effective_opset(n) == Some(1)
         && supports_arity(n.inputs().len(), count)
         && n.inputs()[0].is_some_and(|id| g.value(id).dtype() == DataType::Float32)
@@ -44,8 +46,8 @@ pub(super) fn bias<'a, 'b>(
 ) -> Option<&'a TensorView<'b>> {
     inputs.get(bias_slot(index)).filter(|v| !v.is_absent())
 }
-fn supports_arity(inputs: usize, outputs: usize) -> bool {
-    outputs >= 2 && (2 * outputs..=2 * outputs + 1).contains(&inputs)
+pub(super) fn supports_arity(inputs: usize, outputs: usize) -> bool {
+    (2..=MAX_BANKS).contains(&outputs) && (2 * outputs..=2 * outputs + 1).contains(&inputs)
 }
 
 impl Group {
@@ -212,10 +214,8 @@ mod tests {
         )
     }
 
-    #[test]
-    fn region_estimates_price_one_input_and_every_output_without_funding_bias() -> Result<()> {
+    fn graph_fixture() -> (Graph, NodeId) {
         use nxrt_ir::{TensorData, WeightRef, static_shape};
-        use std::num::NonZeroUsize;
         let (node, shapes) = fixture();
         let mut graph = Graph::new();
         graph.set_opset_import(nxrt_ir::RUNTIME_DOMAIN, 1);
@@ -240,6 +240,88 @@ mod tests {
             graph.add_output(y);
         }
         let id = graph.insert_node(node);
+
+        (graph, id)
+    }
+
+    #[test]
+    fn fold_only_private_profitable_rms_and_retain_bank_positions() -> Result<()> {
+        use nxrt_ir::{TensorData, WeightRef, graph_rewrite::PassContext, static_shape};
+        for (direct, exposed, slow_host, expected) in [
+            (true, false, true, true),
+            (false, false, true, false),
+            (true, true, true, false),
+            (true, false, false, false),
+        ] {
+            let (mut g, id) = graph_fixture();
+            g.set_opset_import("", 23);
+            let x = g.node(id).inputs()[0].unwrap();
+            let normed = g.create_value(DataType::Float32, static_shape([1, 129, 64]));
+            let scale = g.create_value(DataType::Float32, static_shape([64]));
+            g.set_initializer(
+                scale,
+                WeightRef::Inline(Arc::new(TensorData::from_raw(
+                    DataType::Float32,
+                    vec![64],
+                    vec![0; 256],
+                ))),
+            );
+            let mut rms = Node::new(
+                NodeId(0),
+                "RMSNormalization",
+                vec![Some(x), Some(scale)],
+                vec![normed],
+            );
+            rms.attributes
+                .insert("epsilon".into(), Attribute::Float(0.01));
+            g.insert_node(rms);
+            let mut n = g.node(id).clone();
+            n.set_input(0, Some(normed));
+            g.replace_node(id, n);
+            if exposed {
+                g.add_output(normed);
+            }
+            let profile = Profile {
+                linear_prefill: true,
+                host_multi_gflops: if slow_host { 1. } else { 1000. },
+                ..super::super::tests::profile()
+            };
+            let offers = profile.estimate_regions(&g, std::num::NonZeroUsize::new(129).unwrap())?;
+            residual::Fuse {
+                profile,
+                packed: None,
+                direct_normalization: direct,
+            }
+            .run(&mut g, &PassContext::new())
+            .unwrap();
+            let n = g.node(id);
+            assert_eq!(n.op_type == norm::MULTI, expected);
+            assert_eq!(g.try_value(normed).is_none(), expected);
+            if expected {
+                assert_eq!(n.inputs()[0], Some(x));
+                assert_eq!(n.inputs().last(), Some(&Some(scale)));
+                assert_eq!(n.inputs()[2], None);
+                assert_eq!(n.attr(norm::EPS).unwrap().as_float(), Some(0.01));
+                let host = residual::plain(n);
+                assert_eq!(host.op_type, OP);
+                assert_eq!(host.inputs(), &n.inputs()[..5]);
+                assert!(host.attr(norm::EPS).is_none());
+                let after =
+                    profile.estimate_regions(&g, std::num::NonZeroUsize::new(129).unwrap())?;
+                assert_eq!(offers.len(), 1);
+                assert_eq!(after.len(), 1);
+                assert_eq!(after[0].node, id);
+                assert_eq!(after[0].weight_bytes, offers[0].weight_bytes);
+                assert_eq!(after[0].decode_saved_us, 0.);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn region_estimates_price_one_input_and_every_output_without_funding_bias() -> Result<()> {
+        use std::num::NonZeroUsize;
+        let (graph, id) = graph_fixture();
         let rows = NonZeroUsize::new(129).unwrap();
         let mut p = Profile {
             linear_prefill: true,
@@ -397,12 +479,60 @@ mod tests {
                         assert_eq!(out[i], src[32 + i] + bias[i]);
                     }
                 }
+                // The same compiled banks also accept normalized tiles.
+                // Constant twos have unit RMS-normalized values before scale.
+                let mut fused = node.clone();
+                fused.op_type = norm::MULTI.into();
+                fused.extend_inputs([Some(ValueId(6))]);
+                fused
+                    .attributes
+                    .insert(norm::EPS.into(), Attribute::Float(0.));
+                let mut fused_shapes = shapes.clone();
+                fused_shapes.push(vec![64]);
+                let src = vec![2f32; rows * 64];
+                let scale: Vec<_> = (0..64).map(|i| i as f32 / 8.).collect();
+                let mut views = inputs.to_vec();
+                views[0] = TensorView::new(
+                    ep::DevicePtr(src.as_ptr().cast()),
+                    DataType::Float32,
+                    &shapes[0],
+                    &[64, 1],
+                    DeviceId::cpu(),
+                );
+                views.push(TensorView::new(
+                    ep::DevicePtr(scale.as_ptr().cast()),
+                    DataType::Float32,
+                    &[64],
+                    &[1],
+                    DeviceId::cpu(),
+                ));
+                let cpu = nxrt_ep_cpu::CpuExecutionProvider::new().unwrap();
+                let rms =
+                    norm::Norm::compile(&cpu, &fused, &fused_shapes, Some(shared.tile))?.unwrap();
+                let bytes = rms.requirement()?.capacity.preferred() as usize;
+                let mut scratch = vec![0u32; bytes.div_ceil(4)];
+                let workspace =
+                    ep::WorkspaceView::new(ep::DevicePtrMut(scratch.as_mut_ptr().cast()), bytes);
+                kernel.boundary = Boundary::Normalized(rms);
+                kernel.execute_in_context(
+                    &views,
+                    &mut outputs,
+                    ep::resources::KernelExecutionContext::new(Some(workspace), None),
+                )?;
+                for row in wide[1..].chunks_exact(64) {
+                    assert_eq!(row, scale.as_slice());
+                }
+                for row in narrow[1..].chunks_exact(32) {
+                    for i in 0..32 {
+                        assert_eq!(row[i], scale[32 + i] + bias[i]);
+                    }
+                }
                 for out in [&wide, &narrow] {
                     assert!(out[0].is_nan() && out.last().unwrap().is_nan());
                 }
             }
-            assert_eq!(counters.snapshot(), (1, 4, 224));
-            assert_eq!(counters.staged_bytes(), 224 * (64 + 96) * 4);
+            assert_eq!(counters.snapshot(), (1, 8, 448));
+            assert_eq!(counters.staged_bytes(), 224 * (64 + 96 + 96) * 4);
             let guard = shared.programs.lock(false)?;
             let programs = guard.value.as_ref().unwrap();
             for p in programs {

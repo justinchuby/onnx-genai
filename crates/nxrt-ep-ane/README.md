@@ -236,6 +236,27 @@ and three F32 output transfers per tile. In this run the 379-row
 prefill staged about 145 MiB more across the 28 layers. Extra compilation
 and residency also matter for cold or memory-limited deployments.
 
+### Direct normalization for shared inputs
+
+With direct normalization enabled, the EP can fold a private final-axis
+F32 RMSNormalization into a shared-input projection. It checks the
+immutable scale, bank shapes and estimated savings for a full tile.
+Specialization still checks the actual row count and residency budget.
+The host RMS kernel writes directly into the locked input IOSurface.
+Output publication and F32 bias handling stay unchanged. A host fallback
+uses workspace for the normalized activation. Use `--ane-stage-input`
+to compare against a separate normalization and input copy.
+
+On the same M5 Ultra ABBA probe with 128-row tiles, the 1.5B run staged
+1,486,815,232 bytes across warmups and measured requests, down from
+2,124,021,760 bytes. Each 379-token prefill avoided one input copy of
+`379 × 28 × 1536 × 4` bytes across the layers. The 84- and 379-token
+prefill medians changed from 64.17 to 63.98 ms and 190.18 to 194.16 ms
+respectively. These measurements establish a 30% staging reduction.
+Latency varied with tile size and run order. The 0.5B groups remained
+on the host. All 192 measured last-token logits vectors across both
+models matched the previous build byte for byte.
+
 ### Optional blockwise constants
 
 Add `--ane-blockwise` to the probe with `--ane-fp16` or
