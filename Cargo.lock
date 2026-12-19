@@ -3492,7 +3492,6 @@ dependencies = [
  "nxrt-model-io",
  "nxrt-ort",
  "nxrt-preprocess",
- "nxrt-scheduler",
  "nxrt-serving",
  "prost",
  "regex",

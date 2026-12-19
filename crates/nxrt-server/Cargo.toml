@@ -42,7 +42,6 @@ nxrt-serving.workspace = true
 nxrt-model-io = { workspace = true }
 nxrt-engine = { path = "../nxrt-engine", version = "=0.1.0-dev.8", default-features = false }
 nxrt-metadata = { workspace = true }
-nxrt-scheduler = { workspace = true }
 nxrt-preprocess = { workspace = true }
 tokio = { workspace = true }
 axum = { workspace = true, features = ["multipart"] }

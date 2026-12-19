@@ -10,24 +10,31 @@ use axum::{
 };
 use nxrt_serving::{
     ChatMessage, Runtime,
+    conversation::ConversationError,
     driver::{DriverFailure, DriverFailureKind, GenerateSubmitError},
     prompt::InputError,
 };
 use std::sync::Arc;
 
 fn status(error: anyhow::Error) -> StatusCode {
-    if let Some(InputError::Invalid(_)) = error.downcast_ref() {
-        return StatusCode::BAD_REQUEST;
-    }
-    if matches!(error.downcast_ref(), Some(GenerateSubmitError::Overloaded))
-        || matches!(error.downcast_ref(), Some(InputError::TooManyRequests(_)))
-    {
-        return StatusCode::TOO_MANY_REQUESTS;
-    }
-    let failure = match error.downcast_ref::<GenerateSubmitError>() {
+    // Validation and submission errors arrive wrapped. Admission can also
+    // fail directly after the worker accepts the request.
+    let submission = match error.downcast_ref::<ConversationError>() {
+        Some(ConversationError::Invalid(_) | ConversationError::Input(InputError::Invalid(_))) => {
+            return StatusCode::BAD_REQUEST;
+        }
+        Some(ConversationError::Input(InputError::TooManyRequests(_))) => {
+            return StatusCode::TOO_MANY_REQUESTS;
+        }
+        Some(ConversationError::Unavailable(_)) => return StatusCode::SERVICE_UNAVAILABLE,
+        Some(ConversationError::Submission(submission)) => Some(submission),
+        _ => error.downcast_ref::<GenerateSubmitError>(),
+    };
+    let failure = match submission {
+        Some(GenerateSubmitError::Overloaded) => return StatusCode::TOO_MANY_REQUESTS,
         Some(GenerateSubmitError::Failed(failure)) => Some(failure),
         Some(GenerateSubmitError::DriverStopped) => return StatusCode::SERVICE_UNAVAILABLE,
-        _ => error.downcast_ref::<DriverFailure>(),
+        None => error.downcast_ref::<DriverFailure>(),
     };
     if let Some(failure) = failure {
         match &failure.kind {
@@ -92,4 +99,38 @@ async fn main() -> Result<()> {
         .await;
     runtime.shutdown().await?;
     Ok(served?)
+}
+
+#[test]
+fn maps_wrapped_chat_failures_and_direct_admission_errors() {
+    for (error, expected) in [
+        (
+            ConversationError::from(InputError::Invalid("context limit".into())),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            ConversationError::from(InputError::TooManyRequests("busy".into())),
+            StatusCode::TOO_MANY_REQUESTS,
+        ),
+        (
+            ConversationError::from(GenerateSubmitError::Overloaded),
+            StatusCode::TOO_MANY_REQUESTS,
+        ),
+        (
+            ConversationError::from(GenerateSubmitError::DriverStopped),
+            StatusCode::SERVICE_UNAVAILABLE,
+        ),
+    ] {
+        assert_eq!(status(error.into()), expected);
+    }
+    assert_eq!(
+        status(
+            DriverFailure {
+                kind: DriverFailureKind::InvalidRequest,
+                message: "invalid".into()
+            }
+            .into()
+        ),
+        StatusCode::BAD_REQUEST
+    );
 }
