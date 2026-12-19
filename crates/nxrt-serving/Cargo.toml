@@ -12,25 +12,7 @@ categories = ["science", "asynchronous"]
 test-support = ["dep:axum", "dep:tokio-stream"]
 # Test-only provider-return/selection gate; no HTTP or CLI surface.
 workflow-test-support = ["nxrt-engine/workflow-test-support"]
-default = ["cuda-13000", "native-backend"]
-# Our hand-written CUDA EP plus everything `ort-cuda` provides, and the native
-# backend needed to reach it. Requires a CUDA host to build (e.g. H200).
-native-cuda = [
-    "native-backend",
-    "ort-cuda",
-    "nxrt-engine/native-cuda",
-]
-# ONNX Runtime CUDA only: enable ONNX Runtime's built-in CUDAExecutionProvider
-# (CUDA 13) plus the cudarc GPU sampler in `nxrt-ort`, WITHOUT the
-# nxrt-native CUDA kernel crate. This is what the `nxrt-server` wheel's
-# CUDA build uses; GPU ONNX Runtime comes from the `onnxruntime-gpu` wheel.
-ort-cuda = ["nxrt-engine/ort-cuda"]
-# The engine forwards the CUDA API version to its own runtime dependencies.
-# Use `--no-default-features` and enable exactly one to override CUDA 13.0.
-cuda-12060 = ["nxrt-engine/cuda-12060"]
-cuda-12080 = ["nxrt-engine/cuda-12080"]
-cuda-12090 = ["nxrt-engine/cuda-12090"]
-cuda-13000 = ["nxrt-engine/cuda-13000"]
+default = ["native-backend"]
 # Enables native decoder execution for models containing native-only operators.
 native-backend = ["nxrt-engine/native-backend"]
 
@@ -42,9 +24,6 @@ nxrt-engine = { path = "../nxrt-engine", version = "=0.1.0-dev.8", default-featu
 nxrt-metadata = { workspace = true }
 nxrt-scheduler = { workspace = true }
 onnx-model-package = { workspace = true }
-# default-features = false so callers overriding the default CUDA 13.0 selector
-# with `--no-default-features` do not accidentally unify in a second cudarc CUDA
-# binding version from this inter-crate dependency.
 nxrt-ort = { path = "../nxrt-ort", version = "=0.1.0-dev.8", default-features = false }
 nxrt-preprocess = { workspace = true }
 tokio = { workspace = true }

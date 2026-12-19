@@ -111,7 +111,7 @@ pub mod cli_support {
     };
     pub use crate::startup_source::normalize_server_args;
     #[cfg(feature = "native-backend")]
-    pub use crate::state::parse_native_device;
+    pub use nxrt_engine::native_decode_device::parse_native_device;
 }
 
 /// Request translation helpers converting HTTP DTOs into engine requests.
