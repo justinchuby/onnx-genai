@@ -53,9 +53,10 @@ nxrt version
 ```
 
 If there is no wheel for your platform, build from source using the repository's
-pinned Rust toolchain. Install a C compiler, a C++20 compiler and libclang.
-The CPU EP builds bundled Google RE2 and a C++ bridge for ONNX
-`RegexFullMatch` even when the model does not use that operator.
+pinned Rust toolchain. Native dependencies and binding generation may need
+a C compiler and libclang. The CPU EP uses Rust for
+[`RegexFullMatch`](docs/architecture/STRING_TENSOR_RUNTIME.md) and requires no C++ compiler of its own.
+Drift and C++ conformance tools use C++20.
 
 ```bash
 git clone --recurse-submodules https://github.com/justinchuby/nxrt.git
