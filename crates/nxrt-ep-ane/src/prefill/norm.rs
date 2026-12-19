@@ -785,6 +785,8 @@ mod tests {
                     assert_eq!(fused.attr(POST).unwrap().as_float(), Some(0.25));
                     assert_eq!(fused.outputs(), [Some(sum)]);
                     assert_eq!(fused.op_type, if linear { residual::LINEAR } else { OP });
+                    let region = Region::from_graph(&g, fused, 128).unwrap();
+                    assert_eq!(region.staged_width(fused), if linear { 32 } else { 0 });
                     let plain = residual::plain(fused);
                     assert!(plain.attr(POST).is_none());
                     assert_eq!(plain.inputs().len(), if linear { 2 } else { 4 });
@@ -879,6 +881,33 @@ mod tests {
                 assert!((out[i + 1] - (1. + x * (1. / (x * x + 0.25).sqrt()) * 2.)).abs() < 1e-5);
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn direct_input_can_cross_the_prefill_admission_threshold() -> Result<()> {
+        let (mut g, id, mut profile, [_, _, z, _]) = fixture(true);
+        g.add_output(z);
+        let rows = std::num::NonZeroUsize::new(128).unwrap();
+        // One 32-wide surface costs 16.384 us at 1 GB/s. Leave 20 us
+        // after dispatch and compute, enough for only one transfer.
+        profile.staging_gb_s = 1.;
+        let ops = 2. * 128. * 32. * 32.;
+        profile.dispatch_us =
+            ops / (profile.host_gflops * 1000.) - ops / (profile.ane_gflops * 1000.) - 20.;
+        assert!(profile.estimate_regions(&g, rows)?.is_empty());
+        residual::Fuse {
+            profile,
+            packed: None,
+            direct_normalization: true,
+        }
+        .run(&mut g, &nxrt_ir::graph_rewrite::PassContext::new())
+        .unwrap();
+        assert_eq!(g.node(id).op_type, LINEAR);
+        let offers = profile.estimate_regions(&g, rows)?;
+        assert_eq!(offers.len(), 1);
+        assert!((offers[0].prefill_saved_us - 3.616).abs() < 1e-9);
+        assert_eq!(offers[0].decode_saved_us, 0.);
         Ok(())
     }
 

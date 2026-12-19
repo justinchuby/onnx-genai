@@ -121,6 +121,14 @@ impl Group {
         })
     }
 
+    pub(super) fn staged_width(&self) -> usize {
+        self.widths
+            .iter()
+            .zip(&self.biases)
+            .filter_map(|(&width, &bias)| (!bias).then_some(width))
+            .sum()
+    }
+
     pub fn validate(&self, inputs: &[TensorView], outputs: &[TensorMut]) -> Result<()> {
         if !supports_arity(inputs.len(), outputs.len()) {
             return Err(error(
@@ -313,13 +321,18 @@ mod tests {
                 assert_eq!(after[0].node, id);
                 assert_eq!(after[0].weight_bytes, offers[0].weight_bytes);
                 assert_eq!(after[0].decode_saved_us, 0.);
+                let input_copy_us = 4. * 129. * 64. / (profile.staging_gb_s * 1000.);
+                assert!(
+                    (after[0].prefill_saved_us - offers[0].prefill_saved_us - input_copy_us).abs()
+                        < 1e-9
+                );
             }
         }
         Ok(())
     }
 
     #[test]
-    fn region_estimates_price_one_input_and_every_output_without_funding_bias() -> Result<()> {
+    fn region_estimates_price_one_input_and_only_unbiased_output_copies() -> Result<()> {
         use std::num::NonZeroUsize;
         let (graph, id) = graph_fixture();
         let rows = NonZeroUsize::new(129).unwrap();
@@ -336,7 +349,7 @@ mod tests {
         assert_eq!(offers[0].decode_saved_us, 0.);
         let expected = 2. * 129. * 6144. / 1000.
             - (2. * p.dispatch_us
-                + 4. * 129. * 160. / (p.staging_gb_s * 1000.)
+                + 4. * 129. * (64. + 64.) / (p.staging_gb_s * 1000.)
                 + 2. * 160. * 6144. / (p.ane_gflops * 1000.));
         assert!((offers[0].prefill_saved_us - expected).abs() < 1e-9);
         p.max_program_bytes = 64 * 96 * 2 - 1;
@@ -361,9 +374,9 @@ mod tests {
             host_multi_gflops: 1.,
             ..super::super::tests::profile()
         };
-        assert!(profile.select(&r));
+        assert!(profile.select(&node, &r));
         profile.tile_rows = std::num::NonZeroUsize::new(127).unwrap();
-        assert!(!profile.select(&r));
+        assert!(!profile.select(&node, &r));
     }
 
     #[test]
@@ -493,7 +506,12 @@ mod tests {
                 kernel.set_constant_inputs(&[false, true, true, false, true]);
                 assert!(kernel.execute(&inputs, &mut outputs).is_err());
                 kernel.set_constant_inputs(&[false, true, false, true, false]);
+                let before = counters.staged_bytes();
                 kernel.execute(&inputs, &mut outputs)?;
+                assert_eq!(
+                    counters.staged_bytes() - before,
+                    rows * kernel.region.staged_width(&node) * 4
+                );
                 assert_eq!(&wide[1..=rows * 64], x.as_slice());
                 for (src, out) in x.chunks_exact(64).zip(narrow[1..].chunks_exact(32)) {
                     for i in 0..32 {
@@ -535,11 +553,16 @@ mod tests {
                 let workspace =
                     ep::WorkspaceView::new(ep::DevicePtrMut(scratch.as_mut_ptr().cast()), bytes);
                 kernel.boundary = Boundary::Normalized(rms);
+                let before = counters.staged_bytes();
                 kernel.execute_in_context(
                     &views,
                     &mut outputs,
                     ep::resources::KernelExecutionContext::new(Some(workspace), None),
                 )?;
+                assert_eq!(
+                    counters.staged_bytes() - before,
+                    rows * kernel.region.staged_width(&fused) * 4
+                );
                 for row in wide[1..].chunks_exact(64) {
                     assert_eq!(row, scale.as_slice());
                 }

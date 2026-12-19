@@ -46,6 +46,7 @@ pub struct Profile {
     pub ane_gemv_gflops: f64,
     pub ane_gflops: f64,
     pub dispatch_us: f64,
+    /// Throughput for explicit copies between host tensors and IOSurfaces.
     pub staging_gb_s: f64,
     pub max_program_bytes: usize,
 }
@@ -102,10 +103,10 @@ impl Profile {
     fn decode(self, s: &Region) -> bool {
         self.min_rows.get() == 1 && matches!(s.op, Operation::SwiGlu { .. })
     }
-    fn select(self, s: &Region) -> bool {
-        self.savings_us(s) > 0.
+    fn select(self, node: &Node, s: &Region) -> bool {
+        self.savings_us(node, s) > 0.
     }
-    fn savings_us(self, s: &Region) -> f64 {
+    fn savings_us(self, node: &Node, s: &Region) -> f64 {
         if !matches!(s.op, Operation::SwiGlu { .. }) && (!self.linear_prefill || s.rows == 1) {
             return 0.;
         }
@@ -136,7 +137,8 @@ impl Profile {
             (self.host_gflops, self.ane_gflops)
         };
         let host = ops / (cpu_rate * 1000.);
-        let staging = 4. * s.rows as f64 * (s.k as f64 + s.n as f64) / (self.staging_gb_s * 1000.);
+        let staging =
+            4. * s.rows as f64 * s.staged_width(node) as f64 / (self.staging_gb_s * 1000.);
         let tile = if s.rows == 1 { 1 } else { self.tile_rows.get() };
         let launches = s.rows.div_ceil(tile) as f64;
         let padded = executed_rows(s.rows, tile, self.decode(s));
@@ -347,6 +349,22 @@ impl Region {
         match &self.op {
             Operation::Multi(group) => &group.widths,
             _ => std::slice::from_ref(&self.n),
+        }
+    }
+
+    // Match the plain transfers counted by Counters::staged_bytes. RMS writes
+    // straight into the input surface. Residual and bias additions consume
+    // their output surfaces during work shared with the host path.
+    fn staged_width(&self, node: &Node) -> usize {
+        let output = match &self.op {
+            Operation::Multi(group) => group.staged_width(),
+            _ => self.n,
+        };
+        match node.op_type.as_str() {
+            norm::OP => 0,
+            norm::LINEAR | norm::SWIGLU | norm::MULTI => output,
+            residual::OP | residual::LINEAR => self.k,
+            _ => self.k + output,
         }
     }
 
@@ -1486,7 +1504,7 @@ impl ExecutionProvider for MixedPrecisionProvider {
                 }
             };
             if let Some(region) = Region::parse(req.node, shapes)
-                && self.profile.select(&region)
+                && self.profile.select(req.node, &region)
             {
                 let banks: Arc<[_]> = (0..region.op.formats().len())
                     .map(|i| retained(&req, region.op.weight_slot(i)))
@@ -1975,9 +1993,10 @@ mod tests {
             host_gflops: 1.,
             ..profile()
         };
-        assert!(p.select(&region));
+        let op = Node::new(NodeId(0), "BlockQuantizedMatMul", vec![], vec![]);
+        assert!(p.select(&op, &region));
         p.tile_rows = std::num::NonZeroUsize::new(127).unwrap();
-        assert!(!p.select(&region));
+        assert!(!p.select(&op, &region));
     }
 
     #[test]
@@ -2175,29 +2194,29 @@ mod tests {
         let (op, mut shapes) = fixture();
         let p = profile();
         let long = Region::parse(&op, &shapes).unwrap();
-        assert!(p.select(&long));
+        assert!(p.select(&op, &long));
         assert!(
             !Profile {
                 min_rows: std::num::NonZeroUsize::new(129).unwrap(),
                 ..p
             }
-            .select(&long)
+            .select(&op, &long)
         );
         shapes[0][1] = 1;
-        assert!(!p.select(&Region::parse(&op, &shapes).unwrap()));
+        assert!(!p.select(&op, &Region::parse(&op, &shapes).unwrap()));
         assert!(
             !Profile {
                 staging_gb_s: 0.1,
                 ..p
             }
-            .select(&long)
+            .select(&op, &long)
         );
         assert!(
             !Profile {
                 max_program_bytes: 1024,
                 ..p
             }
-            .select(&long)
+            .select(&op, &long)
         );
         assert!(
             Profile {
