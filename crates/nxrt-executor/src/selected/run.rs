@@ -578,6 +578,7 @@ impl Executor {
         // buffer last run must not leak into this one (buffers may be resized).
         self.views.clear();
         self.pinned.clear();
+        self.bound_present_input_shapes.clear();
         // Sequence values and their zero-copy element-backed tensors are equally
         // run-scoped (element Arcs from a prior run must not leak in).
         self.sequences.clear();
