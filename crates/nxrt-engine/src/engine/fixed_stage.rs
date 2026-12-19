@@ -123,6 +123,9 @@ impl FixedResidual {
 pub struct FixedPipelineStage {
     session: InferenceSession,
     states: Vec<Option<(usize, Vec<Tensor>)>>,
+    seeds: Vec<crate::native_decode::FixedStageSeed>,
+    // One synchronous writer per stage. Only the published values are per stream.
+    scratch: Vec<Tensor>,
     names: Vec<(String, String)>,
     // These state pairs borrow the old tensor and publish a distinct output.
     replacements: Vec<(String, String)>,
@@ -250,11 +253,6 @@ impl PreparedModel {
         let mut state = Vec::new();
         let mut replacements = Vec::new();
         for StagePort { layer, port, alias } in fixed_ports(&io.state_groups)? {
-            ensure!(
-                governed.is_some() || alias,
-                "state '{}' requires distinct output storage. Use an online fixed pipeline with caller-owned states",
-                port.input
-            );
             if (layer >= cut) == tail {
                 let pairs = if alias { &mut state } else { &mut replacements };
                 pairs.push((port.input.clone(), port.output.clone()));
@@ -271,7 +269,7 @@ impl PreparedModel {
             indices.as_deref(),
             governed.is_some(),
         )?;
-        let replacements = state.split_off(aliases);
+        let standalone = governed.is_none();
         let (resources, scope) = match governed {
             Some(pair) => pair,
             None => model.planning.exclusive_cpu_resources()?,
@@ -347,6 +345,12 @@ impl PreparedModel {
                 .execution_provider(provider);
         }
         let session = builder.build().context("compile fixed pipeline stage")?;
+        let seeds = if standalone {
+            crate::native_decode::fixed_stage_seeds(&session, io, &state)?
+        } else {
+            vec![]
+        };
+        let replacements = state.split_off(aliases);
         let alias_producers = if tail {
             state.iter().map(|(past,present)|crate::native_decode::fixed_multi_slot_partition(session.graph(),past,present,"position_ids")
                 .with_context(||format!("suffix cannot prove contiguous writes to {past}. Use whole-graph execution"))).collect::<Result<Vec<_>>>()?
@@ -361,6 +365,8 @@ impl PreparedModel {
                 .any(|port| port.name == "position_ids"),
             session,
             states: vec![],
+            seeds,
+            scratch: vec![],
             alias_producers,
             cut,
             names: state,
@@ -499,19 +505,19 @@ impl FixedPipelineStage {
             .context("start pipeline streams in order")?;
         let mut state = if past == 0 && slot.is_some() {
             let (_, mut saved) = slot.take().unwrap();
-            for tensor in &mut saved {
-                tensor.unique_host_bytes_mut()?.fill(0);
+            for (tensor, seed) in saved.iter_mut().zip(&self.seeds) {
+                seed.initialize(tensor)?;
             }
             saved
         } else if past == 0 {
-            let mut new = Vec::new();
-            for (name, _) in &self.names {
+            let mut new = Vec::with_capacity(self.seeds.len());
+            let allocate = |name: &str| -> Result<Tensor> {
                 let port = self
                     .session
                     .inputs()
                     .iter()
-                    .find(|p| p.name == *name)
-                    .context("missing compiled state input")?;
+                    .find(|p| p.name == name)
+                    .with_context(|| format!("missing compiled state input {name}"))?;
                 let shape = port
                     .shape
                     .iter()
@@ -537,7 +543,19 @@ impl FixedPipelineStage {
                 } else {
                     alloc.zeros(dtype, shape)?
                 };
+                Ok(tensor)
+            };
+            for ((name, _), seed) in self.names.iter().chain(&self.replacements).zip(&self.seeds) {
+                let mut tensor = allocate(name)?;
+                seed.initialize_zeroed(&mut tensor)?;
                 new.push(tensor);
+            }
+            if self.scratch.is_empty() && !self.replacements.is_empty() {
+                self.scratch = self
+                    .replacements
+                    .iter()
+                    .map(|(name, _)| allocate(name))
+                    .collect::<Result<_>>()?;
             }
             new
         } else {
@@ -560,14 +578,27 @@ impl FixedPipelineStage {
         if let Some(name) = &self.indices {
             feeds.push((name, &last));
         }
+        let (cache, history) = state.split_at_mut(self.names.len());
+        feeds.extend(
+            self.replacements
+                .iter()
+                .zip(history.iter())
+                .map(|((name, _), tensor)| (name.as_str(), tensor)),
+        );
         let mut aliases: Vec<_> = self
             .names
             .iter()
-            .zip(&mut state)
+            .zip(cache)
             .map(|((input, output), tensor)| {
                 nxrt_session::ExternalTensorBinding::alias_host(input, output, tensor)
             })
             .collect();
+        aliases.extend(
+            self.replacements
+                .iter()
+                .zip(&mut self.scratch)
+                .map(|((_, output), tensor)| ExternalTensorBinding::output_host(output, tensor)),
+        );
         let outputs =
             Self::run_bound(&mut self.session, self.tail, &feeds, &mut aliases, residual)?;
         let primary = outputs.into_iter().next().context("missing stage output")?;
@@ -575,6 +606,7 @@ impl FixedPipelineStage {
             primary.is_some() == self.tail,
             "unexpected residual binding result"
         );
+        history.swap_with_slice(&mut self.scratch);
         *slot = Some((end, state));
         Ok(primary)
     }
@@ -622,13 +654,12 @@ mod tests {
     use super::*;
     use nxrt_ir::{DataType, Node, NodeId};
 
-    #[test]
-    fn fixed_stage_checks_each_state_group_before_partitioning() -> Result<()> {
-        use nxrt_metadata::{
-            DecoderStateGroup, DecoderStatePort, ShapeRecurrence, StateAliasing, StateKind,
-            StateUpdate,
-        };
-        let group = |name: &str, layer, aliasing| DecoderStateGroup {
+    use nxrt_metadata::{
+        DecoderStateGroup, DecoderStatePort, ShapeRecurrence, StateAliasing, StateKind, StateUpdate,
+    };
+
+    fn group(name: &str, layer: usize, aliasing: StateAliasing) -> DecoderStateGroup {
+        DecoderStateGroup {
             name: name.into(),
             kind: if aliasing == StateAliasing::Permitted {
                 StateKind::FullAttention
@@ -655,7 +686,56 @@ mod tests {
                 layer: Some(layer),
                 initializer: None,
             }],
+        }
+    }
+
+    #[test]
+    fn fixed_stage_restores_declared_history_after_stream_reuse() -> Result<()> {
+        use nxrt_metadata::{
+            DecoderAbi, DecoderStateInitializer, DecoderStateInitializerOrigin, LiteralValue,
+            ScalarValue, TensorDimension,
         };
+        let mut g = Graph::new();
+        g.set_opset_import(String::new(), 18);
+        let [x, y] = ["history", "new_history"].map(|name| {
+            g.create_named_value(name, DataType::Float32, nxrt_ir::static_shape([1, 2]))
+        });
+        g.add_input(x);
+        g.add_output(y);
+        g.insert_node(Node::new(NodeId(0), "Add", vec![Some(x), Some(x)], vec![y]));
+        let session = InferenceSession::builder()
+            .model_graph(g, Arc::new(nxrt_loader::WeightStore::default()))
+            .build()?;
+        let mut io = DecoderAbi {
+            state_groups: vec![group("history", 2, StateAliasing::Forbidden)],
+            ..Default::default()
+        };
+        let ports = [("history".into(), "new_history".into())];
+        let resolve =
+            |io: &DecoderAbi| crate::native_decode::fixed_stage_seeds(&session, io, &ports);
+        assert!(resolve(&io).is_err());
+        let port = &mut io.state_groups[0].ports[0];
+        port.contract.dtype = "float32".into();
+        port.contract.shape = vec![TensorDimension::Fixed(1), TensorDimension::Fixed(2)];
+        port.initializer = Some(DecoderStateInitializer {
+            origin: DecoderStateInitializerOrigin::Literal,
+            contract: port.contract.clone(),
+            value: LiteralValue::Elements(vec![ScalarValue::Float(3.), ScalarValue::Float(-2.)]),
+        });
+        let seeds = resolve(&io)?;
+        let alloc = session.host_tensor_allocator()?;
+        let mut history = alloc.zeros(DataType::Float32, vec![1, 2])?;
+        let expected = alloc.from_f32(&[1, 2], &[3., -2.])?;
+        seeds[0].initialize_zeroed(&mut history)?;
+        assert_eq!(history.as_bytes(), expected.as_bytes());
+        history.unique_host_bytes_mut()?.fill(1);
+        seeds[0].initialize(&mut history)?;
+        assert_eq!(history.as_bytes(), expected.as_bytes());
+        Ok(())
+    }
+
+    #[test]
+    fn fixed_stage_checks_each_state_group_before_partitioning() -> Result<()> {
         let mut groups = [
             group("history", 2, StateAliasing::Forbidden),
             group("cache", 0, StateAliasing::Permitted),

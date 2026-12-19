@@ -447,6 +447,41 @@ fn complete_tail_shape(
         .then_some(())
 }
 
+pub(crate) struct FixedStageSeed(SeedBytes);
+
+impl FixedStageSeed {
+    pub(crate) fn initialize(&self, tensor: &mut Tensor) -> anyhow::Result<()> {
+        self.0.write(tensor.unique_host_bytes_mut()?)
+    }
+
+    pub(crate) fn initialize_zeroed(&self, tensor: &mut Tensor) -> anyhow::Result<()> {
+        if matches!(&self.0, SeedBytes::Scalar(bytes) if bytes.iter().all(|&b| b == 0)) {
+            return Ok(());
+        }
+        self.initialize(tensor)
+    }
+}
+
+/// Resolve standalone stream seeds in stage order using the same contracts
+/// as whole-graph decode. Only exact static shapes can reuse fixed buffers.
+pub(crate) fn fixed_stage_seeds(
+    session: &InferenceSession,
+    io: &DecoderAbi,
+    ports: &[(String, String)],
+) -> anyhow::Result<Vec<FixedStageSeed>> {
+    let pairs = ports.iter().map(|(i, o)| (o.clone(), i.clone())).collect();
+    let mut bindings = NativeStateBindings::resolve(session, Some(io), &pairs)?.0;
+    ports.iter().map(|(input, _)| {
+        let binding = bindings.remove(input)
+            .with_context(|| format!("missing fixed state '{input}'. Use whole-graph execution"))?;
+        anyhow::ensure!(
+            binding.shape.iter().map(|d| d.as_static()).eq(binding.seed_shape.iter().copied().map(Some)),
+            "pipeline state '{input}' needs a static shape matching its initializer. Use whole-graph execution"
+        );
+        Ok(FixedStageSeed(binding.seed))
+    }).collect()
+}
+
 impl NativeStateBindings {
     pub fn resolve(
         session: &InferenceSession,
@@ -966,7 +1001,13 @@ impl NativeStateBinding {
     }
 
     pub(super) fn write_seed(&self, output: &mut [u8]) -> anyhow::Result<()> {
-        match &self.seed {
+        self.seed.write(output)
+    }
+}
+
+impl SeedBytes {
+    pub(crate) fn write(&self, output: &mut [u8]) -> anyhow::Result<()> {
+        match self {
             SeedBytes::Scalar(pattern) => {
                 if let Some(&byte) = pattern.first()
                     && pattern.iter().all(|&b| b == byte)
@@ -989,7 +1030,9 @@ impl NativeStateBinding {
         }
         Ok(())
     }
+}
 
+impl NativeStateBinding {
     pub fn seed(&self, session: &InferenceSession, batch: usize) -> anyhow::Result<Tensor> {
         let mut shape = self.seed_shape.clone();
         if let Some(axis) = self.batch_axis {

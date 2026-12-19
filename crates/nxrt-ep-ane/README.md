@@ -2388,12 +2388,20 @@ as a single partition. Each worker has half the Host allowance. Both
 workers independently prepare the same source and verify program identity
 at handoff. Only fixed, unpadded, batch-one attention is supported.
 
-Each stream keeps its own in-place KV on each worker. Drift allocates a
-shared FP32 residual for each stream and chunk shape. The Host writes
+Each stream keeps its own in-place KV on each worker. Additional invariant
+replacement state must declare a layer and an initializer. Each stage
+borrows the stream's history and writes the next history into separate
+buffers shared across successive invocations of that stage. A successful
+step swaps buffer ownership with that stream. Restarting at position zero
+restores the declared initial values. A suffix with no position-dependent
+operations consumes only its live inputs.
+
+Drift allocates a shared FP32 residual for each stream and chunk shape.
+The Host writes
 directly to this allocation and receives ownership back after consumption.
-Each invocation checks for zero Session upload/download bytes on the KV
-and residual bindings. The reported residual bytes count logical payload,
-including prefill. Check `staged_bytes` for ANE input copies. Logits
+Each invocation checks for zero Session upload/download bytes on the KV,
+history output and residual bindings. The reported residual bytes count
+logical payload, including prefill. Check `staged_bytes` for ANE input copies. Logits
 and token selection stay local to the suffix.
 
 The probe alternates serial and overlapped execution order after warmup.
