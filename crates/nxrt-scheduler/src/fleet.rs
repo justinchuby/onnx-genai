@@ -107,6 +107,26 @@ impl PrefixSearch<'_> {
     /// Spend the resident allowance in dependency order, preserving the
     /// caller's preference among regions at the same depth.
     pub fn propose(&self, regions: impl IntoIterator<Item = RegionCost>) -> Vec<NonZeroUsize> {
+        sample(&self.funded_points(regions), self.max_trials, self.explicit)
+    }
+
+    /// Start at the deepest useful prefix, then use measured feasibility
+    /// to probe the transition to shallower, lower-work placements.
+    pub fn refine(&self, regions: impl IntoIterator<Item = RegionCost>) -> PrefixRefinement {
+        let explicit: std::collections::HashSet<_> = self.explicit.iter().copied().collect();
+        let depths = self
+            .funded_points(regions)
+            .into_iter()
+            .map(|(depth, _)| depth)
+            .filter(|depth| !explicit.contains(depth))
+            .collect();
+        PrefixRefinement::new(depths, self.max_trials)
+    }
+
+    fn funded_points(
+        &self,
+        regions: impl IntoIterator<Item = RegionCost>,
+    ) -> Vec<(NonZeroUsize, u128)> {
         let mut ordered: Vec<_> = regions.into_iter().collect();
         ordered.sort_by_key(|r| r.boundary);
         let mut remaining = self.budget.bytes;
@@ -141,7 +161,7 @@ impl PrefixSearch<'_> {
                 points.push((depth, saved));
             }
         }
-        sample(&points, self.max_trials, self.explicit)
+        points
     }
 
     /// Estimate uniform density when dependency depths are unavailable.
@@ -172,6 +192,60 @@ impl PrefixSearch<'_> {
             .map(|i| (NonZeroUsize::new(i).unwrap(), i as u128))
             .collect();
         sample(&points, self.max_trials, self.explicit)
+    }
+}
+
+/// Bounded search over funded boundaries. Feasibility need not be
+/// monotone. Keep the opposite interval available for later trials.
+pub struct PrefixRefinement {
+    depths: Vec<NonZeroUsize>,
+    remaining: usize,
+    interval: std::ops::Range<usize>,
+    index: usize,
+    deferred: std::collections::BinaryHeap<(usize, usize)>,
+}
+
+impl PrefixRefinement {
+    fn new(depths: Vec<NonZeroUsize>, limit: NonZeroUsize) -> Self {
+        let len = depths.len();
+        Self {
+            depths,
+            remaining: limit.get().min(len),
+            interval: 0..len,
+            index: len.saturating_sub(1),
+            deferred: Default::default(),
+        }
+    }
+
+    pub fn current(&self) -> Option<NonZeroUsize> {
+        (self.remaining != 0).then(|| self.depths[self.index])
+    }
+
+    /// Favor less prefix work after a pass and more after a miss.
+    /// When that interval is exhausted, try the widest unexplored gap.
+    pub fn advance(&mut self, feasible: bool) -> Option<NonZeroUsize> {
+        self.remaining = self.remaining.saturating_sub(1);
+        if self.remaining == 0 {
+            return None;
+        }
+        let left = self.interval.start..self.index;
+        let right = self.index + 1..self.interval.end;
+        let (preferred, other) = if feasible {
+            (left, right)
+        } else {
+            (right, left)
+        };
+        if !other.is_empty() {
+            self.deferred.push((other.len(), other.start));
+        }
+        self.interval = if preferred.is_empty() {
+            let (len, start) = self.deferred.pop()?;
+            start..start + len
+        } else {
+            preferred
+        };
+        self.index = self.interval.start + self.interval.len() / 2;
+        self.current()
     }
 }
 
@@ -240,6 +314,34 @@ mod tests {
     fn n(v: usize) -> NonZeroUsize {
         NonZeroUsize::new(v).unwrap()
     }
+    #[test]
+    fn measured_prefixes_refine_both_sides_without_dropping_other_intervals() {
+        let depths = || (1..=5).map(n).collect();
+        let mut trials = PrefixRefinement::new(depths(), n(3));
+        assert_eq!(trials.current(), Some(n(5)));
+        assert_eq!(trials.advance(true), Some(n(3)));
+        assert_eq!(trials.advance(false), Some(n(4)));
+        assert_eq!(trials.advance(true), None);
+        assert_eq!(trials.current(), None);
+        let mut trials = PrefixRefinement::new(depths(), n(3));
+        assert_eq!(trials.advance(true), Some(n(3)));
+        assert_eq!(trials.advance(true), Some(n(2)));
+        // Explore every combination of pass and miss, including a
+        // non-monotone result and a larger budget than the useful set.
+        for mask in 0..32 {
+            let mut trials = PrefixRefinement::new(depths(), n(usize::MAX));
+            let mut seen = vec![];
+            while let Some(cut) = trials.current() {
+                assert!(!seen.contains(&cut));
+                seen.push(cut);
+                trials.advance(mask & (1 << (cut.get() - 1)) != 0);
+            }
+            seen.sort_unstable();
+            assert_eq!(seen, depths());
+        }
+        assert_eq!(PrefixRefinement::new(vec![], n(1)).current(), None);
+    }
+
     #[test]
     fn routes_group_shapes_and_reject_conflicts_atomically() {
         let mut routes = PrefillRoutes::default();

@@ -43,6 +43,10 @@ impl Mix {
         })
     }
 
+    pub(super) fn needs_alternate(&self) -> bool {
+        self.samples.iter().any(|s| s.whole_ms.is_none())
+    }
+
     // Evaluate each measured owner without opening more sessions. Only one
     // proposed combination consumes a replay slot, regardless of its depth count.
     pub(super) fn combined(&self, config: &Config) -> Option<(Placement, Score)> {

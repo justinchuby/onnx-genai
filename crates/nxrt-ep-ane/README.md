@@ -1216,6 +1216,18 @@ For example, if twenty equal-cost layers fit, four probes give cuts
 5, 10, 15 and 20. If cuts 10 and 20 are already explicit, two additional
 probes give 5 and 15. Explicit cuts are evaluated separately.
 
+If whole Drift misses a hard limit for any weighted prompt, the probe
+uses measured results to refine the guard cuts. This needs known
+dependency depths and at least two cut probes. It starts at the deepest
+funded boundary outside the explicit list and bisects the remaining
+boundaries. A feasible placement favors a shallower cut on the next
+trial. A miss favors a deeper cut. The widest deferred interval is
+available when the preferred side is empty, since performance can vary
+non-monotonically. Each width and wait variant has a separate history.
+The trace reports the next suggestion after each measurement, within
+the same `guard_cut_probes` limit. The final ranking still uses measured
+workload cost across all feasible trials.
+
 These estimates only propose trials. Each prefix gets its own optimized
 graph, residency check and measured score under the same traffic mix.
 A candidate must still pass the token, latency and gain checks. No extra
