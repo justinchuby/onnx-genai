@@ -292,15 +292,9 @@ fn ptr_valid_for_nonempty(ptr: *const u8, align: usize) -> bool {
     !ptr.is_null() && (ptr as usize).is_multiple_of(align)
 }
 
-/// Fast path for strictly-binary `Sub`/`Mul`/`Div` when both operands and the
-/// output share one contiguous shape (no broadcasting) and do not alias. This
-/// is the common decode-time case (SwiGLU `gate * up`, residual `Sub`, etc.) and
-/// runs a single tight per-element loop instead of the general
-/// [`broadcast_apply`] path, which recomputes a multi-axis source index for
-/// every element and allocates an accumulator plus dense staging buffers.
-///
-/// Fast path for same-shape Float32 binary ops where one or both inputs are
-/// 2D row-strided (e.g. `Mul(Swish(gate), Slice(ffn_up))` on Phi-4 prefill).
+/// Evaluate equal-shape Float32 operands directly into dense output.
+/// Accept padded rows and at most one dense matrix transpose, avoiding
+/// the input copies and accumulator of the general broadcast path.
 fn binary_row_strided_f32(op: BinOp, inputs: &[TensorView], output: &mut TensorMut) -> bool {
     if output.dtype != DataType::Float32
         || inputs.len() != 2
@@ -323,14 +317,30 @@ fn binary_row_strided_f32(op: BinOp, inputs: &[TensorView], output: &mut TensorM
     if n == 0 {
         return true;
     }
-    let Some((r0, c0, s0)) = crate::strided::row_strided_layout(inputs[0].shape, inputs[0].strides)
+    let layout = |v: &TensorView<'_>| {
+        if let Some(row) = crate::strided::row_strided_layout(v.shape, v.strides) {
+            return Some((row, false));
+        }
+        // A dense matrix transpose occupies the same span as a compact
+        // row-major matrix. Only the read order differs. Never flatten
+        // across a batch of independent transposes.
+        let [prefix @ .., rows, cols] = v.shape else {
+            return None;
+        };
+        let [.., 1, pitch] = v.strides else {
+            return None;
+        };
+        (prefix.iter().all(|&d| d == 1) && usize::try_from(*pitch).ok()? == *rows)
+            .then_some(((*rows, *cols, *cols), true))
+    };
+    let (Some(((r0, c0, s0), left_t)), Some(((r1, c1, s1), right_t))) =
+        (layout(&inputs[0]), layout(&inputs[1]))
     else {
         return false;
     };
-    let Some((r1, c1, s1)) = crate::strided::row_strided_layout(inputs[1].shape, inputs[1].strides)
-    else {
+    if left_t && right_t {
         return false;
-    };
+    }
     // Align row/col splits: if one operand is fully contiguous (r==1) and the
     // other has r>1 rows of width c, reinterpret the contiguous one as (r, c, c).
     let (rows, cols, lhs_stride, rhs_stride) = if r0 == r1 && c0 == c1 {
@@ -389,6 +399,29 @@ fn binary_row_strided_f32(op: BinOp, inputs: &[TensorView], output: &mut TensorM
         let rhs_base = rhs_sync;
         for (rel_r, out) in dst_run.chunks_exact_mut(cols).enumerate() {
             let r = first_row + rel_r;
+            if left_t || right_t {
+                let (matrix, other, stride) = if left_t {
+                    (lhs_base, rhs_base, rhs_stride)
+                } else {
+                    (rhs_base, lhs_base, lhs_stride)
+                };
+                // SAFETY: the transpose is dense with exactly n elements.
+                // Read just one logical row of the other input, excluding
+                // any padding. Both spans are disjoint from the output.
+                let transposed = unsafe { std::slice::from_raw_parts(matrix.0, n) };
+                let row = unsafe { std::slice::from_raw_parts(other.0.add(r * stride), cols) };
+                for ((dst, &x), column) in
+                    out.iter_mut().zip(row).zip(transposed.chunks_exact(rows))
+                {
+                    let y = column[r];
+                    dst.write(if left_t {
+                        op.apply(y, x)
+                    } else {
+                        op.apply(x, y)
+                    });
+                }
+                continue;
+            }
             // SAFETY: disjoint non-overlapping host f32 rows verified above; never
             // forms a slice over inter-row padding gaps.
             let lhs = unsafe { std::slice::from_raw_parts(lhs_base.0.add(r * lhs_stride), cols) };
@@ -2234,6 +2267,105 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn binary_dense_transpose_with_offset_and_padded_rows_preserves_order() {
+        use nxrt_ep_api::{DevicePtr, DevicePtrMut};
+        use nxrt_ir::DeviceId;
+        for (rows, cols) in [(3usize, 5usize), (65, 1025)] {
+            if cfg!(miri) && rows > 3 {
+                continue;
+            }
+            let n = rows * cols;
+            let shape = [1, rows, cols];
+            let dense = [n as i64, cols as i64, 1];
+            let transposed = [n as i64, 1, rows as i64];
+            let matrix: Vec<_> = (0..=n).map(|i| i as f32).collect();
+            let a = TensorView::new(
+                DevicePtr(matrix.as_ptr().cast()),
+                DataType::Float32,
+                &shape,
+                &transposed,
+                DeviceId::cpu(),
+            )
+            .with_byte_offset(4);
+            for pitch in [cols, cols + 3] {
+                let strides = [(rows * pitch) as i64, pitch as i64, 1];
+                let data: Vec<_> = (0..rows * pitch).map(|i| 1.5 + i as f32).collect();
+                let b = TensorView::new(
+                    DevicePtr(data.as_ptr().cast()),
+                    DataType::Float32,
+                    &shape,
+                    &strides,
+                    DeviceId::cpu(),
+                );
+                for op in [BinOp::Sub, BinOp::Mul, BinOp::Div] {
+                    for flip in [false, true] {
+                        let mut values = vec![f32::NAN; n + 2];
+                        let mut out = TensorMut::new(
+                            DevicePtrMut(values.as_mut_ptr().cast()),
+                            DataType::Float32,
+                            &shape,
+                            &dense,
+                            DeviceId::cpu(),
+                        )
+                        .with_byte_offset(4);
+                        let inputs = if flip { [b, a] } else { [a, b] };
+                        assert!(binary_contiguous(op, &inputs, &mut out));
+                        for (i, got) in values[1..=n].iter().enumerate() {
+                            let (r, c) = (i / cols, i % cols);
+                            let x = matrix[1 + c * rows + r];
+                            let y = data[r * pitch + c];
+                            let expected = if flip { op.apply(y, x) } else { op.apply(x, y) };
+                            assert_eq!(got.to_bits(), expected.to_bits());
+                        }
+                        assert!(values[0].is_nan() && values[n + 1].is_nan());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn binary_transpose_declines_aliases_and_independent_batches() {
+        use nxrt_ep_api::{DevicePtr, DevicePtrMut};
+        use nxrt_ir::DeviceId;
+        let mut storage = [2f32; 25];
+        let ptr = storage.as_mut_ptr();
+        let other = [3f32; 24];
+        for (shape, aliases) in [([1, 3, 4], true), ([2, 3, 4], false)] {
+            let mut dst = [0f32; 24];
+            let a = TensorView::new(
+                DevicePtr(ptr.cast()),
+                DataType::Float32,
+                &shape,
+                &[12, 1, 3],
+                DeviceId::cpu(),
+            );
+            let b = TensorView::new(
+                DevicePtr(other.as_ptr().cast()),
+                DataType::Float32,
+                &shape,
+                &[12, 4, 1],
+                DeviceId::cpu(),
+            );
+            let out_ptr = if aliases {
+                ptr.wrapping_add(1)
+            } else {
+                dst.as_mut_ptr()
+            };
+            let mut out = TensorMut::new(
+                DevicePtrMut(out_ptr.cast()),
+                DataType::Float32,
+                &shape,
+                &[12, 4, 1],
+                DeviceId::cpu(),
+            );
+            assert!(!binary_contiguous(BinOp::Mul, &[a, b], &mut out));
+            assert_eq!(dst, [0.; 24]);
+        }
+        assert_eq!(storage, [2.; 25]);
     }
 
     #[test]
