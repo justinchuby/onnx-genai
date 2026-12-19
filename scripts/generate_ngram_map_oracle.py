@@ -87,7 +87,7 @@ def main():
          short=history[:len(history)//2]
          events=[{'op':'begin','history':history},{'op':'draft','history':history,'sampled':sampled},{'op':'accept','count':0},{'op':'draft','history':history,'sampled':sampled},{'op':'accept','count':min(m,2)},{'op':'draft','history':history+[sampled],'sampled':1},{'op':'begin','history':short},{'op':'draft','history':short,'sampled':sampled},{'op':'begin','history':short},{'op':'begin','history':history},{'op':'draft','history':history,'sampled':sampled},{'op':'begin','history':[]},{'op':'draft','history':[],'sampled':sampled}]
          cases.append({'config':{'n':n,'m':m,'key_only':only,'min_hits':hits,'hash_enabled':hashed},'events':events})
-    cmd=['clang++','-std=c++17','-O0','-I'+str(out),'-I'+str(args.json_include.resolve()),str(out/'driver.cpp'),str(out/'ngram-map.cpp'),'-o',str(out/'oracle')]
+    cmd=['clang++','-std=c++20','-O0','-I'+str(out),'-I'+str(args.json_include.resolve()),str(out/'driver.cpp'),str(out/'ngram-map.cpp'),'-o',str(out/'oracle')]
     build=subprocess.run(cmd,text=True,stdout=subprocess.PIPE,stderr=subprocess.STDOUT);(out/'build.log').write_text(build.stdout);assert build.returncode==0,build.stdout
     run=subprocess.run([str(out/'oracle')],input=''.join(json.dumps(c)+'\n' for c in cases),text=True,stdout=subprocess.PIPE,stderr=subprocess.PIPE);(out/'run.stderr.log').write_text(run.stderr);assert run.returncode==0,run.stderr
     results=[json.loads(line) for line in run.stdout.splitlines()];assert len(results)==len(cases)

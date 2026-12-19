@@ -2039,7 +2039,7 @@ fn main() {
     let nvcc = std::env::var("NVCC").unwrap_or_else(|_| "nvcc".into());
     for src in glob("native-eps/cuda/src/*.cu") {
         Command::new(&nvcc).args([
-            "-O3", "-std=c++17",
+            "-O3", "-std=c++20",
             "-gencode", "arch=compute_90,code=sm_90",   // Hopper H100/H200 (primary)
             "-gencode", "arch=compute_89,code=sm_89",   // Ada L40
             "-gencode", "arch=compute_80,code=sm_80",   // Ampere A100 (fallback)
@@ -3248,7 +3248,7 @@ fn main() {
     let hipcc = env::var("HIPCC").unwrap_or_else(|_| "hipcc".into());
     for src in glob("src/kernels/*.cu") {
         Command::new(&hipcc).args([
-            "-O3", "--std=c++17",
+            "-O3", "--std=c++20",
             "--offload-arch=gfx942",  // MI300X
             "--offload-arch=gfx90a",  // MI250X
             "-c", &src, "-o", &obj,

@@ -25,6 +25,7 @@ fn main() {
     let mut build = cc::Build::new();
     build
         .cpp(true)
+        .std("c++20")
         .define("NDEBUG", None)
         .define("NOMINMAX", None)
         .define("WIN32_LEAN_AND_MEAN", None)
@@ -32,8 +33,6 @@ fn main() {
         .warnings(false);
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
         build.flag("/EHsc").flag("/utf-8");
-    } else {
-        build.std("c++11");
     }
     for source in RE2_SOURCES {
         build.file(format!("vendor/re2/re2/{source}"));

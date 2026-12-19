@@ -169,7 +169,7 @@ def main():
         (scratch / "oracle.cpp").write_text(harness)
         for name in ["ngram-mod.cpp", "ngram-mod.h"]:
             (scratch / name).write_text(sources[name])
-        subprocess.run([args.compiler, "-std=c++17", "-O0", "-I", str(scratch),
+        subprocess.run([args.compiler, "-std=c++20", "-O0", "-I", str(scratch),
                         str(scratch / "oracle.cpp"), str(scratch / "ngram-mod.cpp"),
                         "-o", str(scratch / "oracle")], check=True)
         with (scratch / "input").open("w") as stream:

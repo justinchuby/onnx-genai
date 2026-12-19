@@ -53,8 +53,9 @@ nxrt version
 ```
 
 If there is no wheel for your platform, build from source using the repository's
-pinned Rust toolchain. A C/C++ build toolchain and libclang are needed by native
-dependencies and binding generation.
+pinned Rust toolchain. Install a C compiler, a C++20 compiler and libclang.
+The CPU EP builds bundled Google RE2 and a C++ bridge for ONNX
+`RegexFullMatch` even when the model does not use that operator.
 
 ```bash
 git clone --recurse-submodules https://github.com/justinchuby/nxrt.git
