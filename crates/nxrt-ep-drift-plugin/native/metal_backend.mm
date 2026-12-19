@@ -499,6 +499,55 @@ constexpr size_t kMinStagedBytes = 64 * 1024;
 // Small outputs can use a host copy instead of a separate external port.
 constexpr size_t kSmallPortBytes = 4 * 1024;
 
+// Pack a single spatial plane straight into coherent Metal storage. A
+// slice-major buffer is a transpose of rows of four-word channel groups.
+// Check the active strides before folding H and W into one row index.
+bool PackHostPlane(const ml_drift::TensorDescriptor &descriptor,
+                   const TensorPort &port, const void *input, size_t bytes,
+                   uint8_t *dst, size_t capacity) {
+  using namespace ml_drift;
+  const auto shape = descriptor.GetBHWDCShape();
+  if (descriptor.GetLayout() == Layout::kLinear ||
+      descriptor.GetStorageType() != TensorStorageType::kBuffer ||
+      descriptor.GetDataType() != port.dtype ||
+      (port.dtype != DataType::kFloat32 && port.dtype != DataType::kInt32) ||
+      descriptor.GetBHWCShape() != port.shape || shape.b != 1 || shape.d != 1 ||
+      shape.h <= 0 || shape.w <= 0 || shape.c <= 0 ||
+      bytes >= kMinStagedBytes)
+    return false;
+  const size_t rows = size_t(shape.h) * shape.w;
+  const size_t channels = shape.c;
+  const size_t slices = (channels + 3) / 4;
+  if (rows > bytes / sizeof(uint32_t) ||
+      rows * channels * sizeof(uint32_t) != bytes ||
+      rows * slices * 16 != capacity ||
+      (shape.w > 1 && descriptor.GetLinearIndex(shape, 0, 1, 0, 0, 0, 0) != 4) ||
+      (shape.h > 1 && descriptor.GetLinearIndex(shape, 0, 0, 1, 0, 0, 0) != 4 * shape.w) ||
+      (slices > 1 && descriptor.GetLinearIndex(shape, 0, 0, 0, 0, 1, 0) != int(4 * rows)))
+    return false;
+  const auto *src = static_cast<const uint8_t *>(input);
+  // The descriptor fallback snapshots the source if it aliases this port.
+  if (uintptr_t(dst) - uintptr_t(src) < bytes ||
+      uintptr_t(src) - uintptr_t(dst) < capacity)
+    return false;
+  const size_t stride = channels * sizeof(uint32_t);
+  for (size_t s = 0; s < channels / 4; ++s) {
+    for (size_t r = 0; r < rows; ++r) {
+      std::memcpy(dst, src + r * stride + s * 16, 16);
+      dst += 16;
+    }
+  }
+  const size_t tail = stride % 16;
+  if (tail) {
+    for (size_t r = 0; r < rows; ++r) {
+      std::memset(dst, 0, 16);
+      std::memcpy(dst, src + (r + 1) * stride - tail, tail);
+      dst += 16;
+    }
+  }
+  return true;
+}
+
 bool CanApplySharedCopyOnHost(const SharedCopy &copy) {
   return copy.packed_bytes <= kSmallPortBytes && copy.logical &&
          copy.logical->buffer &&
@@ -1576,7 +1625,7 @@ public:
       size_t host_input_bytes = 0;
       size_t host_mapped_fallback_bytes = 0;
       size_t reused_import_bytes = 0;
-      size_t packed_input_bytes = 0;
+      size_t packed_input_bytes = 0, direct_pack_bytes = 0;
       auto next_mapping = mappings.begin();
       for (size_t i = 0; i < input_ids.size(); ++i) {
         const auto& port = input_ports[i];
@@ -1782,13 +1831,14 @@ public:
           if (!tight) packed_input_bytes += bytes;
           if (mapping) host_mapped_fallback_bytes += bytes;
         }
-        if (!tight) {
+        const auto upload = [&] {
           if (port.dtype == ml_drift::DataType::kInt32)
             descriptor.UploadData(IndexTensor(port.shape, inputs[i]));
           else
             descriptor.UploadData(InputTensor(port.shape, inputs[i]));
-        }
+        };
         if (!buffer_storage) {
+          upload();
           Check("Upload ML Drift Metal texture input",
                 tensor->UploadDescriptorData(descriptor, device_->queue, true));
           continue;
@@ -1796,35 +1846,51 @@ public:
         ml_drift::metal::GPUResourcesWithValue resources;
         Check("Resolve ML Drift Metal input buffer",
               tensor->GetGPUResources(&descriptor, &resources));
-        // A tight single-position buffer already stores the same word order
-        // as the caller. Keep the span only until the copy or staging upload.
-        const auto packed = tight
-            ? absl::MakeConstSpan(static_cast<const uint8_t *>(inputs[i]), bytes)
-            : descriptor.GetData();
-        if (resources.buffers.size() != 1 ||
-            packed.size() != tensor->GetMemorySizeInBytes()) {
-          throw std::runtime_error("ML Drift Metal input buffer or packed size "
-                                   "disagrees with its descriptor");
-        }
+        if (resources.buffers.size() != 1)
+          throw std::runtime_error(
+              "ML Drift Metal input " + std::to_string(i) + " resolved " +
+              std::to_string(resources.buffers.size()) +
+              " buffers. Check the backend layout for a single buffer per port.");
+        const size_t capacity = tensor->GetMemorySizeInBytes();
         const auto &target = resources.buffers.front().second;
         if (!target.handle || target.offset > target.handle.length ||
-            packed.size() > target.handle.length - target.offset) {
+            capacity > target.handle.length - target.offset) {
           throw std::runtime_error(
               "ML Drift Metal input does not fit its allocated buffer");
         }
-        if (target.handle.storageMode == MTLStorageModeShared &&
-            target.handle.contents) {
-          // Native Run serializes the graph and waits for the previous
-          // submission. Shared storage is CPU/GPU coherent and this tensor is
-          // live at graph entry.
-          std::memcpy(static_cast<uint8_t *>(target.handle.contents) +
-                          target.offset,
-                      packed.data(), packed.size());
+        // Run waits for the previous submission before touching shared inputs.
+        auto *dst = target.handle.storageMode == MTLStorageModeShared
+                        ? static_cast<uint8_t *>(target.handle.contents)
+                        : nullptr;
+        if (dst) dst += target.offset;
+        const bool direct = dst && !tight && PackHostPlane(
+            descriptor, port, inputs[i], bytes, dst, capacity);
+        const auto packed_input = [&] {
+          if (!tight) upload();
+          const auto packed = tight
+              ? absl::MakeConstSpan(static_cast<const uint8_t *>(inputs[i]), bytes)
+              : descriptor.GetData();
+          if (packed.size() != capacity)
+            throw std::runtime_error(
+                "ML Drift Metal input " + std::to_string(i) + " packed " +
+                std::to_string(packed.size()) + " bytes for a " +
+                std::to_string(capacity) +
+                " byte tensor. Check the input shape and buffer layout.");
+          return packed;
+        };
+        if (dst) {
+          if (direct) {
+            if (trace) direct_pack_bytes += bytes;
+          } else {
+            const auto packed = packed_input();
+            std::memcpy(dst, packed.data(), packed.size());
+          }
           if (stable && mapping && mapping->cache) {
             stable_imports_.insert_or_assign(
                 input_id, CopiedImport{*mapping->cache, inputs[i], nullptr});
           }
         } else {
+          const auto packed = packed_input();
           id<MTLBuffer> staging =
               [device_->device newBufferWithBytes:packed.data()
                                            length:packed.size()
@@ -2139,7 +2205,7 @@ public:
         std::fprintf(stderr,
                      "drift-metal inputs=%zu outputs=%zu encode_ms=%.3f "
                      "port_bind_ms=%.3f output_bind_ms=%.3f input_bind_ms=%.3f "
-                     "host_input_bytes=%zu mapped_fallback_bytes=%zu reused_import_bytes=%zu repacked_bytes=%zu "
+                     "host_input_bytes=%zu mapped_fallback_bytes=%zu reused_import_bytes=%zu repacked_bytes=%zu direct_pack_bytes=%zu "
                      "input_encode_ms=%.3f "
                      "graph_encode_ms=%.3f output_encode_ms=%.3f "
                      "submissions=%zu wait_ms=%.3f gpu_ms=%.3f read_ms=%.3f "
@@ -2151,7 +2217,7 @@ public:
                      milliseconds(outputs_bound - begin),
                      milliseconds(ports_bound - outputs_bound),
                      host_input_bytes, host_mapped_fallback_bytes, reused_import_bytes,
-                     packed_input_bytes,
+                     packed_input_bytes, direct_pack_bytes,
                      milliseconds(inputs_encoded - ports_bound),
                      milliseconds(graph_encoded - inputs_encoded),
                      milliseconds(encoded - graph_encoded),

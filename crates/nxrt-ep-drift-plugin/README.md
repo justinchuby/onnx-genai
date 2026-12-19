@@ -96,6 +96,13 @@ overwrite it. Use a separate `NXRT_DRIFT_METAL_TIMING=1` run to compare
 on the host. The `in_copies` and `out_copies` counters alone cannot
 establish that all weights stayed mapped.
 
+For host inputs requiring layout conversion, `direct_pack_bytes` counts the
+logical bytes within `repacked_bytes` written directly into shared Metal
+storage. Eligible single-batch FP32 and INT32 planes below the staging
+threshold use four-word channel slices with zero-filled tail lanes. The
+logical input still needs a layout conversion. This path skips the temporary
+packed descriptor and its subsequent copy.
+
 ### Packed SwiGLU on Metal
 
 For a closed pair of Q4_0 or Q8_0 projections with a common input, matching
