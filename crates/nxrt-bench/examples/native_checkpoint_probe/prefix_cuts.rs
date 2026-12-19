@@ -6,28 +6,63 @@ pub(super) fn proposals(
     placement: &Placement,
     ready: &[Ready],
     assigned: &Assigned,
-) -> Vec<Placement> {
+) -> anyhow::Result<Vec<Placement>> {
+    use nxrt_scheduler::fleet::{PrefixCoverage, PrefixSearch, RegionCost};
     let Some(search) = &config.drift_search else {
-        return vec![];
+        return Ok(vec![]);
     };
     if !placement.cuts.is_empty() || placement.recovery.is_some() {
-        return vec![];
+        return Ok(vec![]);
     }
     let (i, probes) = if let Some(i) = placement.decode_guard {
         (i, search.guard_cut_probes)
     } else if let [i] = placement.decode_only.as_slice() {
         (*i, config.models[*i].split_cut_probes)
     } else {
-        return vec![];
+        return Ok(vec![]);
     };
-    let Some(probes) = probes else { return vec![] };
+    let Some(probes) = probes else {
+        return Ok(vec![]);
+    };
     let full = &ready[i];
-    // Only infer ordinary cuts when the fixed KV graph provides a
-    // dependency depth for every offer. A full handoff alone is weaker.
-    let cuts = if placement.decode_guard.is_none() && full.offer_depths.is_none() {
+    let model = &config.models[i];
+    let coverage = if placement.decode_guard.is_some() {
+        PrefixCoverage::Partial
+    } else {
+        PrefixCoverage::Complete
+    };
+    let search = PrefixSearch {
+        boundaries: full.residuals,
+        budget: ResidencyBudget {
+            bytes: assigned[i]
+                .iter()
+                .map(|(_, bytes)| bytes.get() as u64)
+                .sum(),
+            max_regions: config.ane_max_regions,
+        },
+        coverage,
+        max_trials: probes,
+        explicit: &model.prefill_cuts,
+    };
+    let cuts = if full.tokens < 2 {
         vec![]
     } else {
-        suggest_cuts(full, &assigned[i], probes, &config.models[i].prefill_cuts)
+        let offers = full.offers.iter().map(|r| model.offer(config, r));
+        if let Some(depths) = &full.offer_depths {
+            let regions = depths
+                .iter()
+                .zip(offers)
+                .map(|(&boundary, offer)| {
+                    Ok(RegionCost {
+                        boundary,
+                        offer: offer?,
+                    })
+                })
+                .collect::<anyhow::Result<Vec<_>>>()?;
+            search.propose(regions)
+        } else {
+            search.uniform(offers.collect::<anyhow::Result<Vec<_>>>()?)
+        }
     };
     let key = if placement.decode_guard.is_some() {
         "guard_cut_model"
@@ -38,9 +73,10 @@ pub(super) fn proposals(
         "{}",
         json!({(key):i,"residuals":full.residuals,"offer_depths":full.offer_depths,"suggested_cuts":cuts})
     );
-    cuts.into_iter()
+    Ok(cuts
+        .into_iter()
         .map(|cut| placement.with_cut(i, cut, true))
-        .collect()
+        .collect())
 }
 
 /// Estimate the earliest residual cut for each optimized region from the
@@ -106,44 +142,6 @@ pub(super) fn offer_depths(
         .iter()
         .map(|r| depths.get(&r.node).copied())
         .collect())
-}
-
-pub(super) fn suggest_cuts(
-    ready: &Ready,
-    assigned: &[(u32, NonZeroUsize)],
-    probes: NonZeroUsize,
-    explicit: &[NonZeroUsize],
-) -> Vec<NonZeroUsize> {
-    use nxrt_scheduler::fleet::{PrefixSearch, RegionCost};
-    if ready.tokens < 2 {
-        return vec![];
-    }
-    let search = PrefixSearch {
-        boundaries: ready.residuals,
-        resident_bytes: assigned.iter().map(|(_, bytes)| bytes.get() as u64).sum(),
-        max_trials: probes,
-        explicit,
-    };
-    if let Some(depths) = &ready.offer_depths {
-        search.propose(
-            depths
-                .iter()
-                .zip(&ready.offers)
-                .map(|(&boundary, region)| RegionCost {
-                    boundary,
-                    resident_bytes: region.weight_bytes.get() as u64,
-                    savings_ns: (region.prefill_saved_us * 1000.).round() as u64,
-                }),
-        )
-    } else {
-        search.uniform(
-            ready
-                .offers
-                .iter()
-                .map(|r| r.weight_bytes.get() as u128)
-                .sum(),
-        )
-    }
 }
 
 #[cfg(test)]

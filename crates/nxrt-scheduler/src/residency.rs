@@ -20,7 +20,7 @@ pub struct ResidencyOffer {
 }
 
 impl ResidencyOffer {
-    fn benefit(self) -> u64 {
+    pub(crate) fn benefit(self) -> u64 {
         self.prefill_savings_ns
             .saturating_add(self.decode_savings_ns)
             .saturating_sub(self.setup_ns)

@@ -1,6 +1,7 @@
 //! Provider-independent planning for a fleet of staged executors.
 //! Estimates propose experiments only. Admission and replay must validate
 //! the actual executors before deploying their routes.
+use crate::residency::{ResidencyBudget, ResidencyOffer};
 use std::num::NonZeroUsize;
 pub mod workload;
 
@@ -78,8 +79,16 @@ impl<T> PrefillRoutes<T> {
 #[derive(Clone, Copy, Debug)]
 pub struct RegionCost {
     pub boundary: NonZeroUsize,
-    pub resident_bytes: u64,
-    pub savings_ns: u64,
+    pub offer: ResidencyOffer,
+}
+
+/// Whether to sample beyond the first region that cannot be funded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrefixCoverage {
+    /// Independent regions may still pay off after an earlier miss.
+    Partial,
+    /// Every profitable region through the boundary must fit.
+    Complete,
 }
 
 /// The caller supplies the per-owner grant from fleet admission. A prefix
@@ -87,7 +96,8 @@ pub struct RegionCost {
 #[derive(Clone, Copy, Debug)]
 pub struct PrefixSearch<'a> {
     pub boundaries: usize,
-    pub resident_bytes: u64,
+    pub budget: ResidencyBudget,
+    pub coverage: PrefixCoverage,
     pub max_trials: NonZeroUsize,
     /// Already scheduled by the caller, outside this trial allowance.
     pub explicit: &'a [NonZeroUsize],
@@ -99,20 +109,33 @@ impl PrefixSearch<'_> {
     pub fn propose(&self, regions: impl IntoIterator<Item = RegionCost>) -> Vec<NonZeroUsize> {
         let mut ordered: Vec<_> = regions.into_iter().collect();
         ordered.sort_by_key(|r| r.boundary);
-        let mut remaining = self.resident_bytes;
+        let mut remaining = self.budget.bytes;
+        let mut slots = self
+            .budget
+            .max_regions
+            .map_or(usize::MAX, NonZeroUsize::get);
         let mut saved = 0u128;
         let mut points = vec![];
-        for layer in ordered.chunk_by(|a, b| a.boundary == b.boundary) {
+        'layers: for layer in ordered.chunk_by(|a, b| a.boundary == b.boundary) {
             let depth = layer[0].boundary;
             if depth.get() >= self.boundaries {
                 break;
             }
             let before = saved;
             for r in layer {
-                if r.resident_bytes <= remaining && r.savings_ns > 0 {
-                    remaining -= r.resident_bytes;
-                    saved += u128::from(r.savings_ns);
+                let gain = r.offer.benefit();
+                if gain == 0 {
+                    continue;
                 }
+                if slots == 0 || r.offer.bytes.get() > remaining {
+                    if self.coverage == PrefixCoverage::Complete {
+                        break 'layers;
+                    }
+                    continue;
+                }
+                slots -= 1;
+                remaining -= r.offer.bytes.get();
+                saved += u128::from(gain);
             }
             if saved > before {
                 points.push((depth, saved));
@@ -121,14 +144,30 @@ impl PrefixSearch<'_> {
         sample(&points, self.max_trials, self.explicit)
     }
 
-    /// Explicit fallback for callers with aggregate costs only. Infer a
-    /// uniform density over the known boundaries, never over the byte budget.
-    pub fn uniform(&self, offered_bytes: u128) -> Vec<NonZeroUsize> {
-        if offered_bytes == 0 || self.resident_bytes == 0 || self.boundaries < 2 {
+    /// Estimate uniform density when dependency depths are unavailable.
+    /// Aggregate costs cannot establish complete coverage.
+    pub fn uniform(&self, offers: impl IntoIterator<Item = ResidencyOffer>) -> Vec<NonZeroUsize> {
+        if self.coverage == PrefixCoverage::Complete
+            || self.budget.bytes == 0
+            || self.boundaries < 2
+        {
             return vec![];
         }
-        let upper = (self.boundaries as u128 * u128::from(self.resident_bytes) / offered_bytes)
-            .clamp(1, (self.boundaries - 1) as u128) as usize;
+        let (count, bytes) = offers
+            .into_iter()
+            .filter(|offer| offer.benefit() > 0)
+            .fold((0u128, 0u128), |(count, bytes), offer| {
+                (count + 1, bytes + u128::from(offer.bytes.get()))
+            });
+        if count == 0 {
+            return vec![];
+        }
+        let boundaries = self.boundaries as u128;
+        let mut upper = boundaries * u128::from(self.budget.bytes) / bytes;
+        if let Some(limit) = self.budget.max_regions {
+            upper = upper.min(boundaries * limit.get() as u128 / count);
+        }
+        let upper = upper.clamp(1, boundaries - 1) as usize;
         let points: Vec<_> = (1..=upper)
             .map(|i| (NonZeroUsize::new(i).unwrap(), i as u128))
             .collect();
@@ -254,13 +293,21 @@ mod tests {
         ]
         .map(|(depth, resident_bytes, savings_ns)| RegionCost {
             boundary: n(depth),
-            resident_bytes,
-            savings_ns,
+            offer: ResidencyOffer {
+                bytes: std::num::NonZeroU64::new(resident_bytes).unwrap(),
+                prefill_savings_ns: savings_ns,
+                decode_savings_ns: 0,
+                setup_ns: 0,
+            },
         });
         let cuts = |resident_bytes, probes| {
             PrefixSearch {
                 boundaries: 12,
-                resident_bytes,
+                budget: ResidencyBudget {
+                    bytes: resident_bytes,
+                    max_regions: None,
+                },
+                coverage: PrefixCoverage::Partial,
                 max_trials: n(probes),
                 explicit: &[],
             }
@@ -270,6 +317,73 @@ mod tests {
         assert_eq!(cuts(50, 8), [n(2), n(5), n(9)]);
         assert_eq!(cuts(40, 8), [n(2), n(5)]);
         assert!(cuts(4, 1).is_empty());
+    }
+
+    #[test]
+    fn complete_prefix_stops_before_a_partly_funded_layer() {
+        let regions = [
+            // A zero net benefit cannot spend either resource.
+            (1, 90, 5, 0, 5),
+            (1, 10, 5, 1, 5),
+            (2, 10, 5, 0, 0),
+            (2, 20, 5, 0, 0),
+            (3, 1, 5, 0, 0),
+        ]
+        .map(
+            |(boundary, bytes, prefill_savings_ns, decode_savings_ns, setup_ns)| RegionCost {
+                boundary: n(boundary),
+                offer: ResidencyOffer {
+                    bytes: std::num::NonZeroU64::new(bytes).unwrap(),
+                    prefill_savings_ns,
+                    decode_savings_ns,
+                    setup_ns,
+                },
+            },
+        );
+        let cuts = |bytes, slots, coverage| {
+            PrefixSearch {
+                boundaries: 4,
+                budget: ResidencyBudget {
+                    bytes,
+                    max_regions: Some(n(slots)),
+                },
+                coverage,
+                max_trials: n(4),
+                explicit: &[],
+            }
+            .propose(regions)
+        };
+        assert_eq!(cuts(39, 4, PrefixCoverage::Complete), [n(1)]);
+        assert_eq!(cuts(39, 4, PrefixCoverage::Partial), [n(1), n(2), n(3)]);
+        assert_eq!(cuts(41, 2, PrefixCoverage::Complete), [n(1)]);
+        assert_eq!(cuts(41, 2, PrefixCoverage::Partial), [n(1), n(2)]);
+        assert_eq!(cuts(40, 3, PrefixCoverage::Complete), [n(1), n(2)]);
+        assert_eq!(cuts(41, 4, PrefixCoverage::Complete), [n(1), n(2), n(3)]);
+    }
+
+    #[test]
+    fn uniform_trials_respect_slots_and_need_partial_coverage() {
+        let mut search = PrefixSearch {
+            boundaries: 10,
+            budget: ResidencyBudget {
+                bytes: 100,
+                max_regions: Some(n(2)),
+            },
+            coverage: PrefixCoverage::Partial,
+            max_trials: n(1),
+            explicit: &[],
+        };
+        let mut offers = [ResidencyOffer {
+            bytes: std::num::NonZeroU64::MIN,
+            prefill_savings_ns: 1,
+            decode_savings_ns: 0,
+            setup_ns: 0,
+        }; 6];
+        offers[0].setup_ns = 1;
+        assert_eq!(search.uniform(offers), [n(4)]);
+        assert!(search.uniform([offers[0]]).is_empty());
+        search.coverage = PrefixCoverage::Complete;
+        assert!(search.uniform(offers).is_empty());
     }
 
     #[test]
