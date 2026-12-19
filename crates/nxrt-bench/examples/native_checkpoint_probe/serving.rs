@@ -22,7 +22,7 @@ use nxrt_scheduler::residency::{ResidencyBudget, ResidencyOffer, plan_residency}
 use serde::Deserialize;
 use serde_json::json;
 use std::{
-    num::{NonZeroU64, NonZeroUsize},
+    num::{NonZeroU32, NonZeroU64, NonZeroUsize},
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -358,9 +358,12 @@ impl Config {
             ensure!(
                 (m.max_decode_gap_ms.is_none()
                     && m.max_observed_decode_gap_ms.is_none()
-                    && m.decode_gap_cost.is_none())
+                    && m.decode_gap_cost.is_none()
+                    && m.decode_rate_cost.is_none()
+                    && m.min_decode_tps.is_none()
+                    && m.min_observed_decode_tps.is_none())
                     || m.decode_steps > 0,
-                "model {i} needs positive decode_steps to measure decode gap limits or costs"
+                "model {i} needs positive decode_steps to measure decode gaps or sustained rates"
             );
         }
         let mut plans = vec![Placement::default()];
@@ -706,6 +709,13 @@ impl Config {
 
 #[derive(Clone, Copy, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
+struct DecodeRateCost {
+    target_tps: NonZeroU32,
+    weight_percent: NonZeroU32,
+}
+
+#[derive(Clone, Copy, Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
 struct LatencyCost {
     target_ms: u32,
     weight_percent: std::num::NonZeroU32,
@@ -715,7 +725,7 @@ impl LatencyCost {
     fn sample(self, observed_ms: f64) -> LatencySample {
         LatencySample {
             observed_ms,
-            target_ms: self.target_ms,
+            target_ms: f64::from(self.target_ms),
             weight_percent: self.weight_percent,
         }
     }
@@ -734,6 +744,9 @@ struct Model {
     expected_requests: NonZeroU64,
     first_token_cost: Option<LatencyCost>,
     decode_gap_cost: Option<LatencyCost>,
+    decode_rate_cost: Option<DecodeRateCost>,
+    min_decode_tps: Option<NonZeroU32>,
+    min_observed_decode_tps: Option<NonZeroU32>,
     completion_cost: Option<LatencyCost>,
     max_completion_ms: Option<NonZeroU64>,
     max_observed_completion_ms: Option<NonZeroU64>,
@@ -1298,6 +1311,7 @@ fn serve(
         let before = Instant::now();
         let primary_prefill =
             (case.force_whole && !extra.is_empty()) || replay.primary_prefill(alternate);
+        let mut first_token = before;
         let mut last_token = before;
         let mut worst_gap_ms = 0f64;
         for step in 0..=model.decode_steps {
@@ -1347,7 +1361,8 @@ fn serve(
                         "prefix handoff lost cursor"
                     );
                 }
-                last_token = Instant::now();
+                first_token = Instant::now();
+                last_token = first_token;
                 if results.send(Ok(Event::Prefilled)).is_err() {
                     return Ok(());
                 }
@@ -1357,7 +1372,7 @@ fn serve(
                 last_token = now;
             }
         }
-        let decode_ms = before.elapsed().as_secs_f64() * 1000. - prefill_ms - handoff_ms;
+        let decode_ms = (last_token - first_token).as_secs_f64() * 1000.;
         if let Some(cut) = cut {
             let whole = if primary_prefill {
                 predicted.len() as u64
@@ -1798,6 +1813,11 @@ impl RoundSamples {
                     model
                         .decode_gap_cost
                         .map(|c| c.sample(request.worst_gap_ms)),
+                    model.decode_rate_cost.map(|cost| LatencySample {
+                        observed_ms: request.decode_ms,
+                        target_ms: model.decode_budget_ms(cost.target_tps),
+                        weight_percent: cost.weight_percent,
+                    }),
                     completion,
                 ]
                 .into_iter()
@@ -1832,6 +1852,7 @@ impl RoundSamples {
 struct LatencySamples {
     first: Vec<f64>,
     gaps: Vec<f64>,
+    decode: Vec<f64>,
     completion: Vec<f64>,
 }
 
@@ -1841,8 +1862,8 @@ fn median(samples: &mut [f64]) -> f64 {
 }
 
 struct LatencyBounds {
-    median: Option<NonZeroU64>,
-    peak: Option<NonZeroU64>,
+    median: Option<f64>,
+    peak: Option<f64>,
 }
 
 struct LatencyCheck {
@@ -1852,31 +1873,41 @@ struct LatencyCheck {
 }
 
 impl LatencyBounds {
+    fn milliseconds(median: Option<NonZeroU64>, peak: Option<NonZeroU64>) -> Self {
+        Self {
+            median: median.map(|n| n.get() as f64),
+            peak: peak.map(|n| n.get() as f64),
+        }
+    }
+
     fn check(&self, samples: &mut [f64]) -> LatencyCheck {
         let median = median(samples);
         // Computing the median sorts the same set of measured requests.
         let peak = samples[samples.len() - 1];
-        let pass = self.median.is_none_or(|limit| median <= limit.get() as f64)
-            && self.peak.is_none_or(|limit| peak <= limit.get() as f64);
+        let pass = self.median.is_none_or(|limit| median <= limit)
+            && self.peak.is_none_or(|limit| peak <= limit);
         LatencyCheck { median, peak, pass }
     }
 }
 
 impl Model {
-    fn latency_bounds(&self) -> [LatencyBounds; 3] {
+    // The first token comes from prefill. The remaining N predictions
+    // span exactly N gaps, independent of prompt length or queue time.
+    fn decode_budget_ms(&self, tps: NonZeroU32) -> f64 {
+        self.decode_steps as f64 * 1000. / f64::from(tps.get())
+    }
+
+    fn latency_bounds(&self) -> [LatencyBounds; 4] {
         [
+            LatencyBounds::milliseconds(self.max_first_token_ms, self.max_observed_first_token_ms),
+            LatencyBounds::milliseconds(self.max_decode_gap_ms, self.max_observed_decode_gap_ms),
             LatencyBounds {
-                median: self.max_first_token_ms,
-                peak: self.max_observed_first_token_ms,
+                median: self.min_decode_tps.map(|tps| self.decode_budget_ms(tps)),
+                peak: self
+                    .min_observed_decode_tps
+                    .map(|tps| self.decode_budget_ms(tps)),
             },
-            LatencyBounds {
-                median: self.max_decode_gap_ms,
-                peak: self.max_observed_decode_gap_ms,
-            },
-            LatencyBounds {
-                median: self.max_completion_ms,
-                peak: self.max_observed_completion_ms,
-            },
+            LatencyBounds::milliseconds(self.max_completion_ms, self.max_observed_completion_ms),
         ]
     }
 }
@@ -1885,21 +1916,30 @@ impl LatencySamples {
     fn record(&mut self, request: &Measure) {
         self.first.push(request.first_token_ms());
         self.gaps.push(request.worst_gap_ms);
+        self.decode.push(request.decode_ms);
         self.completion.push(request.completion_ms());
     }
 
     fn meets(&mut self, model: &Model, index: usize, schedule: Schedule, phase: &str) -> bool {
-        let [first_limit, gap_limit, completion_limit] = model.latency_bounds();
+        let [first_limit, gap_limit, decode_limit, completion_limit] = model.latency_bounds();
         let first = first_limit.check(&mut self.first);
         let gap = gap_limit.check(&mut self.gaps);
         let completion = completion_limit.check(&mut self.completion);
-        let pass = first.pass && gap.pass && completion.pass;
+        let decode = decode_limit.check(&mut self.decode);
+        let pass = first.pass && gap.pass && decode.pass && completion.pass;
+        let rate = |ms: f64| {
+            (model.decode_steps > 0 && ms > 0.).then(|| model.decode_steps as f64 * 1000. / ms)
+        };
         println!(
             "{}",
             json!({
                 "latency_check":phase,"model":index,"schedule":schedule,
                 "first_token_cost":model.first_token_cost,"decode_gap_cost":model.decode_gap_cost,
                 "median_first_token_ms":first.median,"median_worst_gap_ms":gap.median,
+                "decode_rate_cost":model.decode_rate_cost,
+                "median_decode_ms":decode.median,"decode_tps_at_median":rate(decode.median),
+                "observed_min_decode_tps":rate(decode.peak),
+                "min_decode_tps":model.min_decode_tps,"min_observed_decode_tps":model.min_observed_decode_tps,
                 "completion_cost":model.completion_cost,
                 "median_completion_ms":completion.median,"max_completion_ms":model.max_completion_ms,
                 "observed_completion_ms":completion.peak,"max_observed_completion_ms":model.max_observed_completion_ms,
@@ -2833,6 +2873,9 @@ mod tests {
             expected_requests: NonZeroU64::new(expected_requests).unwrap(),
             first_token_cost: None,
             decode_gap_cost: None,
+            decode_rate_cost: None,
+            min_decode_tps: None,
+            min_observed_decode_tps: None,
             completion_cost: None,
             max_completion_ms: None,
             max_observed_completion_ms: None,
@@ -3910,6 +3953,10 @@ mod tests {
         };
         config.models[1].first_token_cost = Some(cost);
         config.models[0].decode_gap_cost = Some(cost);
+        config.models[0].decode_rate_cost = Some(DecodeRateCost {
+            target_tps: NonZeroU32::new(500).unwrap(),
+            weight_percent: cost.weight_percent,
+        });
         let winner = |config: &Config, queues: [f64; 3]| -> anyhow::Result<_> {
             let mut probes = split_probes::Samples::new(config, &base).unwrap();
             let request = |prefill_ms, queue_ms| Measure {
@@ -4791,6 +4838,59 @@ mod tests {
         let (second, arrival, _) = rx.recv()?;
         assert_eq!((first, second), (0, 1));
         assert!(arrival >= finish);
+        Ok(())
+    }
+
+    #[test]
+    fn sustained_decode_charges_only_post_prefill_time_and_checks_every_schedule()
+    -> anyhow::Result<()> {
+        let mut config: Config = serde_json::from_value(json!({
+            "ane_weight_bytes":0, "runs":3, "setup_us_per_region":0,
+            "models":[model(1)]
+        }))?;
+        let m = &mut config.models[0];
+        m.decode_steps = 5;
+        m.min_decode_tps = NonZeroU32::new(200);
+        m.decode_rate_cost = Some(serde_json::from_value(
+            json!({"target_tps":400,"weight_percent":200}),
+        )?);
+        let mut samples = RoundSamples::default();
+        let request = |decode_ms| Measure {
+            guard_alternate: None,
+            queue_ms: 10.,
+            prefill_ms: 30.,
+            handoff_ms: 5.,
+            decode_ms,
+            worst_gap_ms: 9.,
+            predicted: vec![42; 6],
+        };
+        // Five gaps have a 12.5 ms soft budget. Paired costs are
+        // 117, 125 and 100. The median duration meets 200 tok/s exactly.
+        for (wall, duration) in [(82., 30.), (100., 25.), (100., 12.)] {
+            samples.record(&config, wall, &[request(duration)])?;
+        }
+        assert_eq!(
+            samples.summarize(&config, Schedule::Concurrent, "calibration"),
+            (117., true)
+        );
+        config.models[0].min_observed_decode_tps = NonZeroU32::new(170);
+        assert_eq!(
+            samples.summarize(&config, Schedule::Concurrent, "guard_trial"),
+            (117., false)
+        );
+        config.models[0].min_observed_decode_tps = None;
+        config.models[0].min_decode_tps = NonZeroU32::new(201);
+        assert!(
+            !samples
+                .summarize(&config, Schedule::Concurrent, "validation")
+                .1
+        );
+        config.models[0].decode_steps = 0;
+        assert!(config.placements().is_err());
+        assert!(
+            serde_json::from_value::<DecodeRateCost>(json!({"target_tps":0,"weight_percent":1}))
+                .is_err()
+        );
         Ok(())
     }
 

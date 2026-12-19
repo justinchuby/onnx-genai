@@ -8,7 +8,7 @@ use std::num::NonZeroU32;
 #[derive(Clone, Copy, Debug)]
 pub struct LatencySample {
     pub observed_ms: f64,
-    pub target_ms: u32,
+    pub target_ms: f64,
     pub weight_percent: NonZeroU32,
 }
 
@@ -43,10 +43,10 @@ fn price_ms(
     }
     let mut cost = wall_ms;
     for sample in latencies {
-        if !valid(sample.observed_ms) {
+        if !valid(sample.observed_ms) || !valid(sample.target_ms) {
             return None;
         }
-        let over = (sample.observed_ms - f64::from(sample.target_ms)).max(0.);
+        let over = (sample.observed_ms - sample.target_ms).max(0.);
         cost += over.min(max_reduction_ms) * (f64::from(sample.weight_percent.get()) / 100.);
     }
     cost.is_finite().then_some(cost)
@@ -299,7 +299,7 @@ mod tests {
     fn price_only_excess_latency_and_preserve_wall_only_by_default() {
         let sample = |observed_ms| LatencySample {
             observed_ms,
-            target_ms: 50,
+            target_ms: 50.,
             weight_percent: NonZeroU32::new(25).unwrap(),
         };
         assert_eq!(round_cost_ms(100., []), Some(100.));
@@ -308,6 +308,16 @@ mod tests {
         for bad in [-1., f64::NAN, f64::INFINITY] {
             assert!(round_cost_ms(bad, []).is_none());
             assert!(round_cost_ms(10., [sample(bad)]).is_none());
+            assert!(
+                round_cost_ms(
+                    10.,
+                    [LatencySample {
+                        target_ms: bad,
+                        ..sample(20.)
+                    }]
+                )
+                .is_none()
+            );
         }
         assert!(round_cost_ms(f64::MAX, [sample(f64::MAX)]).is_none());
     }
@@ -316,7 +326,7 @@ mod tests {
     fn phase_price_caps_each_penalty_at_the_work_that_can_move() {
         let sample = |observed_ms| LatencySample {
             observed_ms,
-            target_ms: 50,
+            target_ms: 50.,
             weight_percent: NonZeroU32::new(200).unwrap(),
         };
         let metrics = [sample(45.), sample(53.), sample(90.)];

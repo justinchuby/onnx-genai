@@ -1031,6 +1031,27 @@ Calibration and paired guard replay use the same formula. A soft target
 never overrides a failed latency gate. The exported plan contains the
 chosen routes, so changing objectives requires a fresh calibration.
 
+For a sustained decode target, use tokens per second. The measurement
+starts when the first prediction is ready after handoff and ends at
+the last prediction. A request with `decode_steps=N` has N gaps.
+Queue time, prefill and handoff remain in the first-token and completion
+metrics. The worst gap is still measured independently.
+
+```python
+large.update(min_decode_tps=215, min_observed_decode_tps=200,
+             decode_rate_cost={"target_tps": 225, "weight_percent": 100})
+```
+
+These optional settings require positive integer rates and at least one
+decode step. Each schedule must meet `min_decode_tps` at its median
+decode duration and `min_observed_decode_tps` at its longest duration.
+The trace reports `decode_tps_at_median` and `observed_min_decode_tps`.
+For 48 steps at 225 tokens/s, the soft budget is 213.33 ms. At weight
+100 a 220 ms decode adds 6.67 ms to that round. This penalty enters
+measured placement scores and replay. It does not raise the estimated
+benefit of moving prefill alone. Throughput can change when live traffic
+differs from the calibration workload.
+
 To account for when each request finishes, set `completion_cost` on the
 models whose responses matter. The clock starts at that request's own
 arrival and includes queueing, prefill, handoff and all decode steps.
