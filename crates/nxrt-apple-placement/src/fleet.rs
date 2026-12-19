@@ -19,6 +19,9 @@ pub struct FleetPlan {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cpu_cores: Option<NonZeroUsize>,
     pub ane_weight_bytes: u64,
+    /// Count each owner's resident regions once, including shared worker banks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ane_max_regions: Option<NonZeroUsize>,
     pub models: Vec<Assignment>,
     /// Fresh counters shared only by owners of this loaded plan.
     #[serde(skip)]
@@ -152,6 +155,7 @@ impl FleetPlan {
             );
         }
         let mut remaining = self.ane_weight_bytes;
+        let mut remaining_regions = self.ane_max_regions.map_or(usize::MAX, NonZeroUsize::get);
         let mut ids = HashSet::new();
         for m in &self.models {
             ensure!(
@@ -287,6 +291,9 @@ impl FleetPlan {
                     m.id
                 );
             }
+            remaining_regions = remaining_regions.checked_sub(regions.0.len()).with_context(|| format!(
+                "model '{}' needs {} ANE regions but only {remaining_regions} remain in the shared region budget. Re-run --serve-plan", m.id, regions.0.len()
+            ))?;
             let mut seen = HashSet::new();
             for &(node, bytes) in &regions.0 {
                 ensure!(
@@ -532,6 +539,7 @@ mod tests {
             cpu_cores: None,
             load: Default::default(),
             ane_weight_bytes: 19,
+            ane_max_regions: None,
             models: vec![assignment("a"), assignment("b")],
         };
         assert!(
@@ -541,6 +549,16 @@ mod tests {
                 .contains("shared ANE budget")
         );
         plan.ane_weight_bytes = 20;
+        plan.validate().unwrap();
+        plan.ane_max_regions = Some(NonZeroUsize::MIN);
+        let replay: FleetPlan =
+            serde_json::from_slice(&serde_json::to_vec(&plan).unwrap()).unwrap();
+        let error = replay.validate().unwrap_err().to_string();
+        assert!(
+            error.contains("model 'b'") && error.contains("shared region budget"),
+            "{error}"
+        );
+        plan.ane_max_regions = NonZeroUsize::new(2);
         plan.validate().unwrap();
         plan.models[1].id = "a".into();
         assert!(plan.validate().is_err());
@@ -583,6 +601,7 @@ mod tests {
             cpu_cores: None,
             load: Default::default(),
             ane_weight_bytes: 10,
+            ane_max_regions: None,
             models: vec![assignment("local")],
         };
         let mut base = EngineConfig {

@@ -481,8 +481,12 @@ The ANE provider estimates positive time savings for eligible SwiGLU regions
 in the compiled graph using the actual prompt length and a one-row decode.
 The scheduler multiplies the two estimates by expected traffic over a common
 horizon, subtracts setup time once per region, and ranks by savings per byte.
-It compares the resulting packing with the best single region. This heuristic
-assumes additive gains. It does not predict contention. Admission is frozen
+By default it compares the resulting packing with the best single region.
+An optional positive `ane_max_regions` also limits resident regions across
+models when compilation resources are scarce. With a binding count limit the
+scheduler also tries ranking by total savings and by savings relative to the
+larger share of the two budgets. These estimates assume additive gains and
+exclude contention. Admission is frozen
 before specialization and validated against the observed weight bindings.
 Unused regions stay on the host. The caller selects Drift candidates explicitly.
 
