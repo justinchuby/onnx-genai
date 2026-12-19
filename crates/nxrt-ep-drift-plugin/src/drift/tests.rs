@@ -117,8 +117,9 @@ fn device() -> Device {
     Device::open_device(Api::from_test_table(test_table()), 0).unwrap()
 }
 
-// Exercise whole-graph lowering in CPU-only CI. A numerical comparison alone
+// Exercise whole-graph lowering in macOS CI without a GPU. Numerical checks alone
 // cannot tell whether Drift silently fell back to several separate shaders.
+#[cfg(target_os = "macos")]
 fn assert_single_shader(graph: &nxrt_ir::Graph) -> anyhow::Result<()> {
     thread_local! {
         static PORTS: std::cell::RefCell<Vec<(usize, usize)>> = const { std::cell::RefCell::new(Vec::new()) };

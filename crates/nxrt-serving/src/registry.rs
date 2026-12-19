@@ -1063,9 +1063,60 @@ impl ModelRegistry {
         &self,
     ) -> Result<Vec<(String, crate::driver::WorkerRuntimeStatus)>, RegistryError> {
         let inner = self.read()?;
+        Ok(Self::collect_workers(&inner))
+    }
+
+    pub(crate) fn health(&self) -> Result<crate::RuntimeHealthSnapshot, RegistryError> {
+        use nxrt_engine::MemoryAuthorityProvider as _;
+        let (default_model, loading, workers) = {
+            let inner = self.read()?;
+            let loading = inner
+                .default_id
+                .as_ref()
+                .is_some_and(|id| inner.available.loading.contains_key(id));
+            (
+                inner.default_id.clone(),
+                loading,
+                Self::collect_workers(&inner),
+            )
+        };
+        let memory = self
+            .authority_provider
+            .process_memory_manager()
+            .release_health()
+            .map_err(|_| RegistryError)?;
+        let mut report = crate::RuntimeHealthSnapshot {
+            state: crate::RuntimeHealth::Healthy,
+            ready: false,
+            default_model,
+            workers,
+            quarantined_bytes: 0,
+            quarantined_allocations: 0,
+            pending_release_bytes: 0,
+            oldest_pending_release: Default::default(),
+            device_losses: memory.device_losses,
+            completion_unknown: memory.completion_unknown,
+            lost_mechanisms: 0,
+        };
+        for m in memory.mechanisms {
+            report.quarantined_bytes = report.quarantined_bytes.saturating_add(m.quarantined_bytes);
+            report.quarantined_allocations += m.quarantined_allocations;
+            report.pending_release_bytes = report
+                .pending_release_bytes
+                .saturating_add(m.queued_release_bytes);
+            report.oldest_pending_release =
+                report.oldest_pending_release.max(m.oldest_queued_release);
+            report.lost_mechanisms +=
+                usize::from(m.lifecycle == nxrt_memory_api::MechanismLifecycle::DeviceLost);
+        }
+        report.classify(self.is_stopping(), loading);
+        Ok(report)
+    }
+
+    fn collect_workers(inner: &RegistryInner) -> Vec<(String, crate::driver::WorkerRuntimeStatus)> {
         let mut model_ids = inner.models.keys().cloned().collect::<Vec<_>>();
         model_ids.sort();
-        Ok(model_ids
+        model_ids
             .into_iter()
             .flat_map(|model_id| {
                 inner.models[&model_id]
@@ -1074,7 +1125,7 @@ impl ModelRegistry {
                     .into_iter()
                     .map(move |status| (model_id.clone(), status))
             })
-            .collect())
+            .collect()
     }
 
     /// Build a registry from a list of specs, loading the eager ones immediately.

@@ -54,3 +54,7 @@ path = "tests/trait_cabi_parity.rs"
 
 [lints]
 workspace = true
+
+[[example]]
+name = "conformance_host"
+crate-type = ["cdylib"]

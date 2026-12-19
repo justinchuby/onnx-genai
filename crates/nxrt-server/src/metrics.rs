@@ -518,6 +518,101 @@ pub(crate) fn encode_resource_governor(snapshot: &GovernorSnapshot) -> String {
 }
 
 #[cfg(feature = "metrics")]
+pub(crate) fn encode_health(report: &nxrt_serving::RuntimeHealthSnapshot) -> String {
+    use nxrt_serving::{RuntimeHealth, worker::WorkerHealth};
+    let mut output = String::new();
+    let mut inflight = 0;
+    let mut callbacks = 0;
+    let mut failed = 0;
+    let mut age = 0;
+    for (_, status) in &report.workers {
+        let worker = status.worker;
+        inflight += worker.active_turns as u64;
+        callbacks += worker.active_callbacks as u64;
+        failed += u64::from(worker.health == WorkerHealth::Failed);
+        if worker.active_turns != 0 || worker.active_callbacks != 0 {
+            age = age.max(worker.progress_age.as_secs());
+        }
+    }
+    for state in [
+        RuntimeHealth::Healthy,
+        RuntimeHealth::Degraded,
+        RuntimeHealth::Recovering,
+        RuntimeHealth::Unhealthy,
+    ] {
+        gauge(
+            &mut output,
+            &format!("onnx_genai_runtime_{}", state.as_str()),
+            "One when the runtime is in this health state.",
+            u64::from(report.state == state),
+        );
+    }
+    for (name, help, value) in [
+        (
+            "runtime_ready",
+            "Default model can serve or lazy-load.",
+            u64::from(report.ready),
+        ),
+        ("worker_failed", "Failed workers still registered.", failed),
+        (
+            "worker_inflight_requests",
+            "Queued and active worker turns.",
+            inflight,
+        ),
+        (
+            "worker_active_callbacks",
+            "Active worker event deliveries including backpressure.",
+            callbacks,
+        ),
+        (
+            "worker_last_progress_seconds",
+            "Oldest busy worker progress age in seconds, zero when idle.",
+            age,
+        ),
+        (
+            "memory_quarantined_bytes",
+            "Bytes retained by quarantined allocations.",
+            report.quarantined_bytes,
+        ),
+        (
+            "memory_quarantined_allocations",
+            "Quarantined allocations.",
+            report.quarantined_allocations as u64,
+        ),
+        (
+            "memory_pending_release_bytes",
+            "Original bytes pending release settlement.",
+            report.pending_release_bytes,
+        ),
+        (
+            "memory_oldest_pending_release_seconds",
+            "Age of oldest unsettled release in seconds.",
+            report.oldest_pending_release.as_secs(),
+        ),
+        (
+            "device_lost_mechanisms",
+            "Mechanisms awaiting context termination after loss.",
+            report.lost_mechanisms as u64,
+        ),
+    ] {
+        gauge(&mut output, &format!("onnx_genai_{name}"), help, value);
+    }
+    counter(
+        &mut output,
+        "onnx_genai_device_lost_total",
+        "Device loss notifications to the process memory manager.",
+        report.device_losses,
+    );
+    counter(
+        &mut output,
+        "onnx_genai_memory_completion_unknown_total",
+        "Managed releases with unproven stream or DMA completion.",
+        report.completion_unknown,
+    );
+    output
+}
+
+#[cfg(feature = "metrics")]
 fn counter(output: &mut String, name: &str, help: &str, value: u64) {
     writeln!(output, "# HELP {name} {help}").expect("String write");
     writeln!(output, "# TYPE {name} counter").expect("String write");
