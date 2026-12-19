@@ -125,7 +125,7 @@ Quantized formats and MoE: [`SUB4BIT_QUANT.md`](quantization/SUB4BIT_QUANT.md),
 [`CPU_QUANT_HALF_GEMM_SCOPING.md`](quantization/CPU_QUANT_HALF_GEMM_SCOPING.md),
 [`MOE_SUPPORT.md`](quantization/MOE_SUPPORT.md),
 [`MOE_EXPERT_PARALLELISM.md`](quantization/MOE_EXPERT_PARALLELISM.md),
-[`PROJECTION_FUSION.md`](quantization/PROJECTION_FUSION.md).
+and [legacy CPU gate/up fusion](architecture/MICROSOFT_DOMAIN_LOWERING.md#legacy-cpu-gateup-projection-fusion).
 
 ### `models/`
 For GGUF import coverage, start with [Mobius architecture coverage](genai/MOBIUS_ARCHITECTURE_COVERAGE.md).
