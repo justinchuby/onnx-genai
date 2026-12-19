@@ -1045,7 +1045,7 @@ fn run_probe() -> anyhow::Result<()> {
             );
             println!(
                 "{}",
-                serde_json::json!({"ane_surface_bytes":stats.surface_bytes().0,"ane_reused_surface_bytes":stats.surface_bytes().1,"ane_programs":compiled,"ane_calls":calls,"ane_rows":rows,"ane_staged_bytes":stats.staged_bytes(),"packed_calls":stats.packed_calls()})
+                serde_json::json!({"ane_surface_bytes":stats.surface_bytes().0,"ane_reused_surface_bytes":stats.surface_bytes().1,"ane_programs":compiled,"ane_calls":calls,"ane_rows":rows,"ane_padding_rows":stats.padding_rows(),"ane_staged_bytes":stats.staged_bytes(),"packed_calls":stats.packed_calls()})
             );
             ensure!(
                 calls > 0,

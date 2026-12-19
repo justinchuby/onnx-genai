@@ -2163,7 +2163,7 @@ fn verify(config: &Config, ready: &[Ready], drift: &Placement) -> anyhow::Result
             admission.verify_bindings()?;
             println!(
                 "{}",
-                json!({"prefix_model":i,"cut":cut,"compiled_calls_rows":counters.snapshot(),"staged_bytes":counters.staged_bytes()})
+                json!({"prefix_model":i,"cut":cut,"compiled_calls_rows":counters.snapshot(),"padding_rows":counters.padding_rows(),"staged_bytes":counters.staged_bytes()})
             );
         }
         ensure!(
@@ -2173,7 +2173,7 @@ fn verify(config: &Config, ready: &[Ready], drift: &Placement) -> anyhow::Result
         let packed = entry.counters.packed_calls();
         println!(
             "{}",
-            json!({"model":i,"whole_drift":drift.whole.contains(&i),"pipeline_cut":drift.cut(i),"split":drift.decode_only.contains(&i),"compiled":compiled,"calls":calls,"rows":rows,"drift_calls":packed,"staged_bytes":entry.counters.staged_bytes()})
+            json!({"model":i,"whole_drift":drift.whole.contains(&i),"pipeline_cut":drift.cut(i),"split":drift.decode_only.contains(&i),"compiled":compiled,"calls":calls,"rows":rows,"drift_calls":packed,"padding_rows":entry.counters.padding_rows(),"staged_bytes":entry.counters.staged_bytes()})
         );
         ensure!(
             drift.whole.contains(&i)
