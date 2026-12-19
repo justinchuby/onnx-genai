@@ -1149,11 +1149,64 @@ fn direct_matmul_source(graph: &Graph, transpose: &Node) -> Option<(NodeId, Valu
 }
 
 #[derive(Clone, Copy)]
+enum ProjectionRhs {
+    Transposed(ValueId),
+    Column,
+}
+
+#[derive(Clone, Copy)]
 struct ProjectionPort {
     weights: ValueId,
-    rhs: ValueId,
+    rhs: ProjectionRhs,
     layout: Tensor,
     output: ValueId,
+}
+
+// A [K, 1] column and a [1, K] row have identical dense storage. A
+// singleton-axis transpose can disappear before projection pairing.
+fn column_projection(graph: &Graph, node: &Node) -> Option<(ValueId, ProjectionPort)> {
+    if !node.is_default_domain()
+        || node.op_type != "MatMul"
+        || !node.overload.is_empty()
+        || node.has_runtime_artifact()
+        || !node.attributes.is_empty()
+    {
+        return None;
+    }
+    let ([Some(left), Some(rhs)], [Some(output)]) = (node.inputs(), node.outputs()) else {
+        return None;
+    };
+    if !graph.inputs().contains(rhs)
+        || graph.value(*rhs).producer().is_some()
+        || graph.outputs().contains(rhs)
+        || graph.uses(*rhs).len() != 1
+        || [left, rhs, output]
+            .into_iter()
+            .any(|&id| graph.value(id).dtype() != DataType::Float32)
+    {
+        return None;
+    }
+    let [1, 1, rows, inner] = tensor(graph, *left).ok()?.shape() else {
+        return None;
+    };
+    // The ordered column kernel handles one row and complete 8-float4 tiles.
+    // Multi-row MatMul keeps its native prefill accumulation.
+    if rows != 1
+        || inner % 32 != 0
+        || logical_shape(graph, *rhs).ok()? != [inner as usize, 1]
+        || tensor(graph, *output).ok()?.shape() != [1, 1, rows, 1]
+    {
+        return None;
+    }
+    Some((
+        *left,
+        ProjectionPort {
+            weights: *rhs,
+            rhs: ProjectionRhs::Column,
+            layout: Tensor::new([1, 1, 1, inner], Scalar::F32).ok()?,
+            output: *output,
+        },
+    ))
 }
 
 fn pair_ordered_matmuls(
@@ -1162,12 +1215,20 @@ fn pair_ordered_matmuls(
     separate: &mut HashMap<NodeId, ValueId>,
     skipped: &mut std::collections::HashSet<NodeId>,
 ) -> Result<HashMap<NodeId, [ProjectionPort; 2]>> {
+    if separate.is_empty() {
+        return Ok(HashMap::new());
+    }
     let mut by_activation = HashMap::<_, Vec<_>>::new();
     for &id in order {
+        let node = graph.node(id);
         let Some(&right) = separate.get(&id) else {
+            if !skipped.contains(&id)
+                && let Some((left, port)) = column_projection(graph, node)
+            {
+                by_activation.entry(left).or_default().push((id, port));
+            }
             continue;
         };
-        let node = graph.node(id);
         let left = node.inputs()[0].expect("validated MatMul input");
         let output = node.outputs()[0].expect("validated MatMul output");
         // Both matrices must be ready at the first projection. A static
@@ -1200,7 +1261,7 @@ fn pair_ordered_matmuls(
             id,
             ProjectionPort {
                 weights,
-                rhs: right,
+                rhs: ProjectionRhs::Transposed(right),
                 layout,
                 output,
             },
@@ -1222,6 +1283,7 @@ fn pair_ordered_matmuls(
             continue;
         };
         if columns < 4
+            || (matches!(gate.rhs, ProjectionRhs::Column) && columns % 4 != 0)
             || tensor(graph, gate.output)?.shape() != [1, 1, rows, 1]
             || graph.outputs().contains(&gate.output)
         {
@@ -3022,7 +3084,12 @@ fn compile_graph(
         }
     }
     let mut ordered_weight_layouts = HashMap::new();
-    for [wide, _] in paired_matmuls.values() {
+    for [wide, gate] in paired_matmuls.values() {
+        // A direct column is private by construction. Bind its backing as a
+        // single channel row so the shader needs no physical reshape.
+        if matches!(gate.rhs, ProjectionRhs::Column) {
+            ordered_weight_layouts.insert(gate.weights, gate.layout);
+        }
         let [1, 1, _, inner] = wide.layout.shape() else {
             continue;
         };
@@ -3030,9 +3097,10 @@ fn compile_graph(
         // vector-aligned and the transpose is its only logical consumer.
         if inner % 4 == 0
             && !graph.outputs().contains(&wide.weights)
-            && !graph.outputs().contains(&wide.rhs)
+            && let ProjectionRhs::Transposed(rhs) = wide.rhs
+            && !graph.outputs().contains(&rhs)
             && graph.uses(wide.weights).len() == 1
-            && graph.uses(wide.rhs).len() == 1
+            && graph.uses(rhs).len() == 1
             && let Ok(words) = i32::try_from(wide.layout.bytes / 4)
         {
             ordered_weight_layouts
@@ -5231,6 +5299,7 @@ fn compile_graph(
                 &router_weights,
                 &scalar_weights,
                 flat_router_weights,
+                matches!(gate.rhs, ProjectionRhs::Column),
                 &input_shape,
                 &swiglu_out_shape,
                 router_out_shape,
@@ -5406,31 +5475,31 @@ MAIN_FUNCTION($0) {{
             let left = bind_value(graph, &mut builder, &mut values, left)?;
             let right = bind_value(graph, &mut builder, &mut values, wide.weights)?;
             let scalar = bind_value(graph, &mut builder, &mut values, gate.weights)?;
-            let source = crate::region::matmul_shader::TRANSPOSED_RHS_SUBGROUP_PAIR;
-            let flat_rhs;
-            let (right, source) = if ordered_weight_layouts.contains_key(&wide.weights) {
-                flat_rhs = source.replace(
-                    "args.right.Read(column, 0, k)",
-                    "args.right.Read(0, 0, column * inner_slices + k)",
-                );
-                (right.storage_view()?, flat_rhs.as_str())
+            let flat = ordered_weight_layouts.contains_key(&wide.weights);
+            let right = if flat {
+                right.storage_view()?
             } else {
-                (builder.reshape(&right, wide.layout.shape())?, source)
+                builder.reshape(&right, wide.layout.shape())?
             };
             let scalar = builder.reshape(&scalar, gate.layout.shape())?;
             let output_wire = tensor(graph, wide.output)?;
             let gate_wire = tensor(graph, gate.output)?;
             let columns = output_wire.shape()[3] as u32;
+            let source = crate::region::matmul_shader::projection_pair(
+                columns,
+                flat,
+                matches!(gate.rhs, ProjectionRhs::Column),
+            );
             // SAFETY: one disjoint subgroup writes each wide slice or the gate.
             let result = unsafe {
                 builder.shader(
-                    source,
+                    &source,
                     &[
-                        (c"left", &left),
-                        (c"right", &right),
+                        (c"x", &left),
+                        (c"router_weights", &right),
                         (c"scalar_weights", &scalar),
                     ],
-                    &[(c"output", output_wire), (c"scalar", gate_wire)],
+                    &[(c"out_router", output_wire), (c"out_scalar", gate_wire)],
                     Some([32, output_wire.shape()[2] as u32, columns.div_ceil(4) + 1]),
                     Some([32, 1, 1]),
                 )
@@ -13897,6 +13966,68 @@ impl Kernel for GraphKernel {
         }
         Ok(())
     }
+}
+
+#[cfg(test)]
+#[test]
+fn paired_projection_reuses_only_a_private_column() {
+    use nxrt_ir::static_shape;
+    let mut graph = Graph::new();
+    graph.set_opset_import(String::new(), 29);
+    let mut value = |shape| graph.create_value(DataType::Float32, static_shape(shape));
+    let x = value([1, 32]);
+    let column = value([32, 1]);
+    let wide = value([4, 32]);
+    let tr = value([32, 4]);
+    let raw = value([1, 1]);
+    let gate = value([1, 1]);
+    let scores = value([1, 4]);
+    for input in [x, column, wide] {
+        graph.add_input(input);
+    }
+    graph.add_output(gate);
+    graph.add_output(scores);
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "MatMul",
+        vec![Some(x), Some(column)],
+        vec![raw],
+    ));
+    graph.insert_node(Node::new(NodeId(1), "Sigmoid", vec![Some(raw)], vec![gate]));
+    graph.insert_node(Node::new(
+        NodeId(2),
+        "Transpose",
+        vec![Some(wide)],
+        vec![tr],
+    ));
+    graph.insert_node(Node::new(
+        NodeId(3),
+        "MatMul",
+        vec![Some(x), Some(tr)],
+        vec![scores],
+    ));
+    let pairs = |g: &Graph| {
+        let (id, weight, _) = direct_matmul_source(g, g.node(NodeId(2))).unwrap();
+        pair_ordered_matmuls(
+            g,
+            &[NodeId(0), NodeId(1), NodeId(2), NodeId(3)],
+            &mut HashMap::from([(id, weight)]),
+            &mut Default::default(),
+        )
+        .unwrap()
+    };
+    let [router, scalar] = pairs(&graph)[&NodeId(0)];
+    assert_eq!(router.output, scores);
+    assert_eq!(scalar.output, gate);
+    assert_eq!(scalar.weights, column);
+    assert_eq!(scalar.layout.shape(), [1, 1, 1, 32]);
+    let mut prefill = graph.clone();
+    for (id, cols) in [(x, 32), (raw, 1), (gate, 1), (scores, 4)] {
+        prefill.value_mut(id).set_shape(static_shape([3, cols]));
+    }
+    assert!(pairs(&prefill).is_empty());
+    graph.add_output(column);
+    assert!(pairs(&graph).is_empty());
 }
 
 #[cfg(test)]

@@ -3936,10 +3936,8 @@ pub(crate) fn emit_graph_packed_swiglu(
     builder.reshape(&result[0], output_bhwc)
 }
 
-/// Fuse single-row Q8_0 SwiGLU (`shared_expert` `[512+512, 2048]`) with a
-/// paired FP32 transposed-RHS MatMul (`MoE router` `[256, 2048]` + optional
-/// `shared_expert_gate` `[1, 2048]`) sharing the exact same activation into one
-/// dispatch (`-40` dispatches across all 40 MoE layers).
+/// Fuse single-row Q8_0 SwiGLU with the wide and scalar FP32 projections
+/// that consume the same activation.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_graph_q8_swiglu_router(
     builder: &mut crate::drift::builder::Builder,
@@ -3951,6 +3949,7 @@ pub(crate) fn emit_graph_q8_swiglu_router(
     router_weights: &crate::drift::builder::Value,
     scalar_weights: &crate::drift::builder::Value,
     flat_router_weights: bool,
+    direct_column: bool,
     input_shape: &[usize],
     swiglu_out_shape: &[usize],
     router_out_shape: [i32; 4],
@@ -3993,10 +3992,13 @@ pub(crate) fn emit_graph_q8_swiglu_router(
     let blocks = depth / 32;
     let swiglu_slices = columns / 4;
     let router_slices = router_cols / 4;
-    // Give each router float4 slice and the scalar gate their own full 64-thread
-    // workgroup (8 iterations over inner_slices=512 instead of 64 iterations on
-    // 8 threads) so the router branch finishes in lockstep with the SwiGLU WGs.
-    let router_wgs = router_slices + 1;
+    // Ordered dots need one SIMD group per slice, including the scalar.
+    // The existing transposed pair uses both groups to reduce each slice.
+    let router_wgs = if direct_column {
+        (router_slices + 1).div_ceil(2)
+    } else {
+        router_slices + 1
+    };
     let total_wgs = swiglu_slices + router_wgs;
     let act_wire = builder.reshape(activation, [1, 1, 1, depth as i32])?;
     let sw_out_wire = Tensor::new([1, 1, 1, columns as i32], Scalar::F32)?;
@@ -4011,28 +4013,17 @@ pub(crate) fn emit_graph_q8_swiglu_router(
             format!("args.router_weights.Read({c}, 0, k)")
         }
     };
-    let rr0 = read_router_col("c0");
-    let rr1 = read_router_col("c1");
-    let rr2 = read_router_col("c2");
-    let rr3 = read_router_col("c3");
-    let projection = q8_swiglu_split_body(columns, blocks, 2);
-    let source = format!(
-        r#"
-MAIN_FUNCTION($0) {{
-  struct Q8Block {{ half scale; packed_char4 values[8]; }};
-  threadgroup float4 pg[2];
-  threadgroup float4 pu[2];
-  int local = ucl::GetLocalId<0>();
-  int part = local & 31;
-  int sg = local >> 5;
-  int group_id = ucl::GetGroupId<2>();
-  if (group_id < {swiglu_slices}) {{
-    int slice = group_id;
-    int row = 0;
-{projection}
-  }} else {{
-    int rslice = group_id - {swiglu_slices};
-    int inner_slices = args.x.Slices();
+    let router = if direct_column {
+        let body =
+            crate::region::matmul_shader::ordered_router_body(router_slices, flat_router_weights);
+        format!("    int slice = rslice * 2 + sg;\n{body}")
+    } else {
+        let rr0 = read_router_col("c0");
+        let rr1 = read_router_col("c1");
+        let rr2 = read_router_col("c2");
+        let rr3 = read_router_col("c3");
+        format!(
+            r#"
     if (rslice == {router_slices}) {{
       float partial = 0.0f;
       for (int k = local; k < inner_slices; k += 64) {{
@@ -4074,6 +4065,28 @@ MAIN_FUNCTION($0) {{
         args.out_router.Write(sum, 0, 0, rslice);
       }}
     }}
+"#
+        )
+    };
+    let projection = q8_swiglu_split_body(columns, blocks, 2);
+    let source = format!(
+        r#"
+MAIN_FUNCTION($0) {{
+  struct Q8Block {{ half scale; packed_char4 values[8]; }};
+  threadgroup float4 pg[2];
+  threadgroup float4 pu[2];
+  int local = ucl::GetLocalId<0>();
+  int part = local & 31;
+  int sg = local >> 5;
+  int group_id = ucl::GetGroupId<2>();
+  if (group_id < {swiglu_slices}) {{
+    int slice = group_id;
+    int row = 0;
+{projection}
+  }} else {{
+    int rslice = group_id - {swiglu_slices};
+    int inner_slices = args.x.Slices();
+{router}
   }}
 }}
 "#

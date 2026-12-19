@@ -83,24 +83,10 @@ MAIN_FUNCTION($0) {
 }
 "#;
 
-// Lanes cooperatively read each contiguous tile, then add its dot products
-// in K order. Shuffles distribute only independent dot products.
-pub(crate) const TRANSPOSED_RHS_ORDERED_TILES: &str = r#"
-MAIN_FUNCTION($0) {
-  int lane = ucl::GetGlobalId<0>();
-  int slice = ucl::GetGlobalId<2>();
-  int column = slice * 4 + lane / 8;
-  int tile_lane = lane % 8;
-  int inner_slices = args.left.Slices();
-  float sum = 0.0f;
-  for (int first = 0; first < inner_slices; first += 8) {
-    int k = first + tile_lane;
-    float partial = 0.0f;
-    if (column < args.output.Channels() && k < inner_slices) {
-      float4 weight = args.right.Read(column, 0, k);
-      float4 x = args.left.Read(0, 0, k);
-      partial = dot(weight, x);
-    }
+// Keep all ordered projection shaders on one eight-lane reduction.
+macro_rules! ordered_tile {
+    () => {
+        r#"
     float p1 = ucl::SubGroupShuffleDown(partial, 1u);
     float p2 = ucl::SubGroupShuffleDown(partial, 2u);
     float p3 = ucl::SubGroupShuffleDown(partial, 3u);
@@ -116,6 +102,88 @@ MAIN_FUNCTION($0) {
     sum += p5;
     sum += p6;
     sum += p7;
+"#
+    };
+}
+
+// A direct column would otherwise use a native FP32 matrix product.
+// Preserve its four-dot accumulation and the wide projection's eight-dot
+// order. Read one tile ahead so the next loads can overlap the shuffles.
+// The caller guarantees full tiles and four output channels per slice.
+pub(crate) fn ordered_router_body(router_slices: usize, flat: bool) -> String {
+    let read_weight = if flat {
+        "args.router_weights.Read(0, 0, c0 * inner_slices + k)"
+    } else {
+        "args.router_weights.Read(c0, 0, k)"
+    };
+    format!(
+        r#"
+    if (slice > {router_slices}) return;
+    if (slice == {router_slices}) {{
+      float sum = 0.0f;
+      int lane = part % 4;
+      int k = lane;
+      float4 weight = args.scalar_weights.Read(0, 0, k);
+      float4 x = args.x.Read(0, 0, k);
+      for (int first = 0; first < inner_slices; first += 4) {{
+        float v = dot(weight, x);
+        k = min(first + lane + 4, inner_slices - 1);
+        weight = args.scalar_weights.Read(0, 0, k);
+        x = args.x.Read(0, 0, k);
+        sum += v;
+        sum += ucl::SubGroupShuffleDown(v, 1u);
+        sum += ucl::SubGroupShuffleDown(v, 2u);
+        sum += ucl::SubGroupShuffleDown(v, 3u);
+      }}
+      if (part == 0) {{
+        float gate = 1.0f / (1.0f + exp(-sum));
+        args.out_scalar.Write(float4(gate, 0.0f, 0.0f, 0.0f), 0, 0, 0);
+      }}
+    }} else {{
+      int c0 = slice * 4 + part / 8;
+      int lane = part % 8;
+      int k = lane;
+      float4 weight = {read_weight};
+      float4 x = args.x.Read(0, 0, k);
+      float sum = 0.0f;
+      for (int first = 0; first < inner_slices; first += 8) {{
+        float partial = dot(weight, x);
+        k = min(first + lane + 8, inner_slices - 1);
+        weight = {read_weight};
+        x = args.x.Read(0, 0, k);
+{ordered_tile}
+      }}
+      float4 result = ucl::Init<float4>(
+          ucl::SubGroupBroadcast(sum, 0u), ucl::SubGroupBroadcast(sum, 8u),
+          ucl::SubGroupBroadcast(sum, 16u), ucl::SubGroupBroadcast(sum, 24u));
+      if (part == 0) args.out_router.Write(result, 0, 0, slice);
+    }}"#,
+        ordered_tile = ordered_tile!(),
+    )
+}
+
+// Lanes cooperatively read each contiguous tile, then add its dot products
+// in K order. Shuffles distribute only independent dot products.
+pub(crate) const TRANSPOSED_RHS_ORDERED_TILES: &str = concat!(
+    r#"
+MAIN_FUNCTION($0) {
+  int lane = ucl::GetGlobalId<0>();
+  int slice = ucl::GetGlobalId<2>();
+  int column = slice * 4 + lane / 8;
+  int tile_lane = lane % 8;
+  int inner_slices = args.left.Slices();
+  float sum = 0.0f;
+  for (int first = 0; first < inner_slices; first += 8) {
+    int k = first + tile_lane;
+    float partial = 0.0f;
+    if (column < args.output.Channels() && k < inner_slices) {
+      float4 weight = args.right.Read(column, 0, k);
+      float4 x = args.left.Read(0, 0, k);
+      partial = dot(weight, x);
+    }
+"#,
+    ordered_tile!(),
+    r#"
   }
   float4 result = ucl::Init<float4>(
       ucl::SubGroupBroadcast(sum, 0u), ucl::SubGroupBroadcast(sum, 8u),
@@ -124,17 +192,49 @@ MAIN_FUNCTION($0) {
     args.output.Write(result, 0, 0, slice);
   }
 }
-"#;
+"#
+);
 
-pub(crate) const TRANSPOSED_RHS_SUBGROUP_PAIR: &str = r#"
+pub(crate) fn projection_pair(
+    columns: u32,
+    flat: bool,
+    direct_column: bool,
+) -> std::borrow::Cow<'static, str> {
+    if direct_column {
+        let body = ordered_router_body(columns as usize / 4, flat);
+        format!(
+            r#"
+MAIN_FUNCTION($0) {{
+    int slice = ucl::GetGlobalId<2>();
+    int part = ucl::GetGlobalId<0>();
+    int inner_slices = args.x.Slices();
+{body}
+}}
+"#
+        )
+        .into()
+    } else if flat {
+        TRANSPOSED_RHS_SUBGROUP_PAIR
+            .replace(
+                "args.router_weights.Read(column, 0, k)",
+                "args.router_weights.Read(0, 0, column * inner_slices + k)",
+            )
+            .into()
+    } else {
+        TRANSPOSED_RHS_SUBGROUP_PAIR.into()
+    }
+}
+
+const TRANSPOSED_RHS_SUBGROUP_PAIR: &str = concat!(
+    r#"
 MAIN_FUNCTION($0) {
   int lane = ucl::GetGlobalId<0>();
   int row = ucl::GetGlobalId<1>();
   int slice = ucl::GetGlobalId<2>();
-  bool is_scalar = slice == args.output.Slices();
+  bool is_scalar = slice == args.out_router.Slices();
   int column = is_scalar ? lane / 8 : slice * 4 + lane / 8;
   int tile_lane = lane % 8;
-  int inner_slices = args.left.Slices();
+  int inner_slices = args.x.Slices();
   float sum = 0.0f;
   if (is_scalar) {
     for (int first = 0; first < inner_slices; first += 8) {
@@ -142,31 +242,19 @@ MAIN_FUNCTION($0) {
       float partial = 0.0f;
       if (column == 0 && k < inner_slices) {
         float4 weight = args.scalar_weights.Read(0, 0, k);
-        float4 x = args.left.Read(row, 0, k);
+        float4 x = args.x.Read(row, 0, k);
         partial = dot(weight, x);
       }
-      float p1 = ucl::SubGroupShuffleDown(partial, 1u);
-      float p2 = ucl::SubGroupShuffleDown(partial, 2u);
-      float p3 = ucl::SubGroupShuffleDown(partial, 3u);
-      float p4 = ucl::SubGroupShuffleDown(partial, 4u);
-      float p5 = ucl::SubGroupShuffleDown(partial, 5u);
-      float p6 = ucl::SubGroupShuffleDown(partial, 6u);
-      float p7 = ucl::SubGroupShuffleDown(partial, 7u);
-      sum += partial;
-      sum += p1;
-      sum += p2;
-      sum += p3;
-      sum += p4;
-      sum += p5;
-      sum += p6;
-      sum += p7;
+"#,
+    ordered_tile!(),
+    r#"
     }
   } else {
     // Accumulate lane-local partials before one subgroup reduction.
-    if (column < args.output.Channels()) {
+    if (column < args.out_router.Channels()) {
       for (int k = tile_lane; k < inner_slices; k += 8) {
-        float4 weight = args.right.Read(column, 0, k);
-        float4 x = args.left.Read(row, 0, k);
+        float4 weight = args.router_weights.Read(column, 0, k);
+        float4 x = args.x.Read(row, 0, k);
         sum += dot(weight, x);
       }
     }
@@ -180,10 +268,11 @@ MAIN_FUNCTION($0) {
   if (lane == 0) {
     if (is_scalar) {
       float4 gate = 1.0f / (ucl::Init<float4>(1.0f) + exp(-result));
-      args.scalar.Write(gate, row, 0, 0);
+      args.out_scalar.Write(gate, row, 0, 0);
     } else {
-      args.output.Write(result, row, 0, slice);
+      args.out_router.Write(result, row, 0, slice);
     }
   }
 }
-"#;
+"#
+);

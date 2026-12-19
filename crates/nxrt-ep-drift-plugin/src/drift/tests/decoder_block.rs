@@ -6225,10 +6225,15 @@ fn metal_v5_whole_graph_rms_rotary_and_scatter_pair() -> anyhow::Result<()> {
 
 #[test]
 fn swiglu_router_fuses_transposed_row_gate() -> anyhow::Result<()> {
-    check_swiglu_router(None)
+    check_swiglu_router(true, None)
 }
 
-fn check_swiglu_router(device: Option<Device>) -> anyhow::Result<()> {
+#[test]
+fn swiglu_router_fuses_direct_column_gate() -> anyhow::Result<()> {
+    check_swiglu_router(false, None)
+}
+
+fn check_swiglu_router(transpose: bool, device: Option<Device>) -> anyhow::Result<()> {
     use nxrt_ir::{Attribute, DataType, Node, NodeId, RUNTIME_DOMAIN, static_shape};
     // Fused Q8SwiGluRouter: Q8 SwiGLU ([16, 1024]) + FP32 router ([16, 1024]) + FP32 sigmoid gate ([1, 1024]).
     let depth = 1024usize;
@@ -6264,7 +6269,10 @@ fn check_swiglu_router(device: Option<Device>) -> anyhow::Result<()> {
     let wg = g.create_value(DataType::Uint8, static_shape([p_gate.len()]));
     let wu = g.create_value(DataType::Uint8, static_shape([p_up.len()]));
     let wr = g.create_value(DataType::Float32, static_shape([rt_cols, depth]));
-    let ws = g.create_value(DataType::Float32, static_shape([1, depth]));
+    let ws = g.create_value(
+        DataType::Float32,
+        static_shape(if transpose { [1, depth] } else { [depth, 1] }),
+    );
     for id in [x, wg, wu, wr, ws] {
         g.add_input(id);
     }
@@ -6284,8 +6292,13 @@ fn check_swiglu_router(device: Option<Device>) -> anyhow::Result<()> {
         vec![Some(x), Some(wrt)],
         vec![rt_out],
     ));
-    let wst = g.create_value(DataType::Float32, static_shape([depth, 1]));
-    g.insert_node(Node::new(NodeId(2), "Transpose", vec![Some(ws)], vec![wst]));
+    let wst = if transpose {
+        let wst = g.create_value(DataType::Float32, static_shape([depth, 1]));
+        g.insert_node(Node::new(NodeId(2), "Transpose", vec![Some(ws)], vec![wst]));
+        wst
+    } else {
+        ws
+    };
     g.insert_node(Node::new(
         NodeId(3),
         "MatMul",
@@ -6333,7 +6346,6 @@ fn check_swiglu_router(device: Option<Device>) -> anyhow::Result<()> {
     let Some(device) = device else {
         return super::assert_single_shader(&g);
     };
-    let exec = crate::drift::graph::compile(&device, &g)?;
     let bx = shared(&device, &x_in)?;
     let mut bwg = device.allocate(p_gate.len(), true)?;
     bwg.host_bytes()?.copy_from_slice(&p_gate);
@@ -6341,46 +6353,49 @@ fn check_swiglu_router(device: Option<Device>) -> anyhow::Result<()> {
     bwu.host_bytes()?.copy_from_slice(&p_up);
     let bwr = shared(&device, &w_rt)?;
     let bws = shared(&device, &w_sc)?;
-    let mut o_sw = device.allocate(sw_cols * 4, true)?;
-    let mut o_rt = device.allocate(rt_cols * 4, true)?;
-    let mut o_sc = device.allocate(4, true)?;
-    device.execute(&[Dispatch {
-        executable: &exec,
-        inputs: &[
-            bx.span(0..x_in.len() * 4)?,
-            bwg.span(0..p_gate.len())?,
-            bwu.span(0..p_up.len())?,
-            bwr.span(0..w_rt.len() * 4)?,
-            bws.span(0..w_sc.len() * 4)?,
-        ],
-        outputs: &[
-            o_sw.span(0..sw_cols * 4)?,
-            o_rt.span(0..rt_cols * 4)?,
-            o_sc.span(0..4)?,
-        ],
-    }])?;
-
-    // At this geometry standalone SwiGLU uses two subgroups. Adding the
-    // router must preserve its Q8 block accumulation and activation exactly.
-    g.set_outputs(vec![sw_out]);
-    g.set_inputs(vec![x, wg, wu]);
-    for id in (0..5).rev() {
-        g.remove_node(NodeId(id));
+    // Bind every activation edge to the same buffer. Distinct graph inputs
+    // separate the branches without changing any tensor contents.
+    let inputs = [
+        bx.span(0..x_in.len() * 4)?,
+        bwg.span(0..p_gate.len())?,
+        bwu.span(0..p_up.len())?,
+        bwr.span(0..w_rt.len() * 4)?,
+        bws.span(0..w_sc.len() * 4)?,
+        bx.span(0..x_in.len() * 4)?,
+        bx.span(0..x_in.len() * 4)?,
+    ];
+    let run = |graph: &nxrt_ir::Graph| -> anyhow::Result<_> {
+        let executable = crate::drift::graph::compile(&device, graph)?;
+        let sw = device.allocate(sw_cols * 4, true)?;
+        let rt = device.allocate(rt_cols * 4, true)?;
+        let sc = device.allocate(4, true)?;
+        device.execute(&[Dispatch {
+            executable: &executable,
+            inputs: &inputs[..graph.inputs().len()],
+            outputs: &[
+                sw.span(0..sw_cols * 4)?,
+                rt.span(0..rt_cols * 4)?,
+                sc.span(0..4)?,
+            ],
+        }])?;
+        Ok((sw, rt, sc))
+    };
+    let (mut o_sw, mut o_rt, mut o_sc) = run(&g)?;
+    // First isolate SwiGLU, leaving the two projections paired. Then
+    // isolate the scalar gate as well to exercise all three schedules.
+    for outputs in [&[rt_out, sc_raw][..], &[sc_raw][..]] {
+        let input = g.create_value(DataType::Float32, static_shape([1, 1, depth]));
+        g.add_input(input);
+        for &output in outputs {
+            g.replace_input(g.value(output).producer().unwrap(), 0, Some(input));
+        }
+        let (mut ref_sw, mut ref_rt, mut ref_sc) = run(&g)?;
+        assert_eq!(o_sw.host_bytes()?, ref_sw.host_bytes()?, "SwiGLU");
+        if !transpose {
+            assert_eq!(o_rt.host_bytes()?, ref_rt.host_bytes()?, "router");
+            assert_eq!(o_sc.host_bytes()?, ref_sc.host_bytes()?, "gate");
+        }
     }
-    g.gc_value_if_orphan(wr);
-    g.gc_value_if_orphan(ws);
-    let standalone = crate::drift::graph::compile(&device, &g)?;
-    let mut reference = device.allocate(sw_cols * 4, true)?;
-    device.execute(&[Dispatch {
-        executable: &standalone,
-        inputs: &[
-            bx.span(0..x_in.len() * 4)?,
-            bwg.span(0..p_gate.len())?,
-            bwu.span(0..p_up.len())?,
-        ],
-        outputs: &[reference.span(0..sw_cols * 4)?],
-    }])?;
-    assert_eq!(o_sw.host_bytes()?, reference.host_bytes()?);
 
     let ref_g = q8_reference(&p_gate, &x_in);
     let ref_u = q8_reference(&p_up, &x_in);
@@ -6419,7 +6434,8 @@ fn check_swiglu_router(device: Option<Device>) -> anyhow::Result<()> {
 fn metal_v5_whole_graph_swiglu_router_and_rotary_pair() -> anyhow::Result<()> {
     use nxrt_ir::{Attribute, DataType, Node, NodeId, WeightRef, static_shape};
 
-    check_swiglu_router(Some(metal_device()?))?;
+    check_swiglu_router(true, Some(metal_device()?))?;
+    check_swiglu_router(false, Some(metal_device()?))?;
     let device = metal_device()?;
     let add_i64 = |g: &mut nxrt_ir::Graph, vals: &[i64]| {
         let id = g.create_value(DataType::Int64, static_shape([vals.len()]));
