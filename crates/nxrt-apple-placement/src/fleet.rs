@@ -554,16 +554,18 @@ mod tests {
             ane_weight_bytes: 10,
             models: vec![assignment("local")],
         };
-        let mut base = EngineConfig::default();
-        base.native_device = Some(NativeDecodeDevice::Plugin {
-            library: "trusted".into(),
-            registration_name: None,
-            session_options: Default::default(),
-            provider_name: "ml_drift:metal".into(),
-            require_full_graph: true,
-            dimension_overrides: vec![],
-            plugin_host_resources: Some(NativePluginHostResources::MappedWeights),
-        });
+        let mut base = EngineConfig {
+            native_device: Some(NativeDecodeDevice::Plugin {
+                library: "trusted".into(),
+                registration_name: None,
+                session_options: Default::default(),
+                provider_name: "ml_drift:metal".into(),
+                require_full_graph: true,
+                dimension_overrides: vec![],
+                plugin_host_resources: Some(NativePluginHostResources::MappedWeights),
+            }),
+            ..EngineConfig::default()
+        };
         plan.check_identity("local", Some([1; 32]))?;
         assert!(plan.check_identity("local", Some([2; 32])).is_err());
         assert!(plan.check_identity("local", None).is_err());
